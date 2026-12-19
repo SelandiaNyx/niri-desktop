@@ -14,7 +14,7 @@
 
 use gtk4::prelude::*;
 use selandia_design::tr;
-use selandia_ipc::UiLocale;
+use selandia_ipc::{StudioTab, UiLocale};
 use selandia_sys::{
     RemoteSecurityReport, RemoteServiceKind, SystemOpsError, control_remote_service_via_polkit,
     is_remote_service_installed, probe_remote_and_security, restart_xdg_portal_user,
@@ -51,11 +51,11 @@ pub(super) fn build_remote_services_card(
     let rem_cards_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     rem_body.append(&rem_cards_box);
 
-    let init_sshd_installed = is_remote_service_installed(RemoteServiceKind::Sshd);
+    // Avoid blocking the GTK main thread with synchronous PATH/unit-file probing on card build.
     populate_remote_cards(
         &rem_cards_box,
         &initial.remote_security,
-        init_sshd_installed,
+        None,
         None,
         runtime,
         coord,
@@ -72,7 +72,7 @@ pub(super) fn build_remote_services_card(
                 populate_remote_cards(
                     &box_init,
                     &rep,
-                    sshd_inst,
+                    Some(sshd_inst),
                     Some(portal_ok),
                     &rt_init,
                     &coord_init,
@@ -100,7 +100,7 @@ pub(super) fn build_remote_services_card(
                     populate_remote_cards(
                         &box_done,
                         &rep,
-                        sshd_inst,
+                        Some(sshd_inst),
                         Some(portal_ok),
                         &rt_done,
                         &coord_done,
@@ -267,7 +267,7 @@ fn build_remote_service_action_button(
                             populate_remote_cards(
                                 &box_done,
                                 &rep,
-                                sshd_inst,
+                                Some(sshd_inst),
                                 Some(portal_ok),
                                 &rt_done,
                                 &coord_done,
@@ -324,10 +324,27 @@ fn build_remote_service_action_button(
     btn
 }
 
+fn build_install_jump_button(
+    coord: &DomainCoordinator,
+    tooltip: &str,
+    locale: UiLocale,
+) -> gtk4::Button {
+    let btn = gtk4::Button::with_label(tr(locale, "前往安装", "Find Package"));
+    btn.add_css_class("nyx-pill-btn");
+    btn.set_valign(gtk4::Align::Center);
+    btn.set_tooltip_text(Some(tooltip));
+    set_pointer(&btn);
+    let coord_jump = coord.clone();
+    btn.connect_clicked(move |_| {
+        coord_jump.navigate_to(StudioTab::PackagesSecurity, "pkg-repo-search");
+    });
+    btn
+}
+
 fn populate_remote_cards(
     container: &gtk4::Box,
     rep: &RemoteSecurityReport,
-    sshd_installed: bool,
+    sshd_installed: Option<bool>,
     portal_ok: Option<bool>,
     rt: &StudioRuntime,
     coord: &DomainCoordinator,
@@ -335,14 +352,14 @@ fn populate_remote_cards(
 ) {
     clear_box_children(container);
 
-    let ssh_badge = if !sshd_installed {
-        (BadgeKind::Warn, tr(locale, "未安装", "Not installed"))
-    } else if rep.sshd_active {
-        (BadgeKind::Ok, tr(locale, "运行中", "Active"))
-    } else if rep.ssh_agent_socket_present {
-        (BadgeKind::Neutral, tr(locale, "仅密钥代理", "Agent Only"))
-    } else {
-        (BadgeKind::Neutral, tr(locale, "待机", "Standby"))
+    let ssh_badge = match sshd_installed {
+        None => (BadgeKind::Neutral, tr(locale, "检测中…", "Checking…")),
+        Some(false) => (BadgeKind::Warn, tr(locale, "未安装", "Not installed")),
+        Some(true) if rep.sshd_active => (BadgeKind::Ok, tr(locale, "运行中", "Active")),
+        Some(true) if rep.ssh_agent_socket_present => {
+            (BadgeKind::Neutral, tr(locale, "仅密钥代理", "Agent Only"))
+        }
+        Some(true) => (BadgeKind::Neutral, tr(locale, "待机", "Standby")),
     };
 
     let ts_badge = if rep.tailscale_active {
@@ -359,15 +376,20 @@ fn populate_remote_cards(
         None => (BadgeKind::Neutral, tr(locale, "检测中…", "Checking…")),
     };
 
-    let ssh_sub = if !sshd_installed {
-        tr(
+    let ssh_sub = match sshd_installed {
+        None => tr(
             locale,
-            "未安装 SSH 服务端 (sshd.service)，安装后可在此直接启停管理。",
-            "SSH server (sshd.service) is not installed on this system.",
+            "正在异步探测 SSH 服务端与密钥代理状态…",
+            "Checking SSH daemon (sshd.service) and agent status...",
         )
-        .to_string()
-    } else {
-        match locale {
+        .to_string(),
+        Some(false) => tr(
+            locale,
+            "未安装 SSH 服务端 (sshd.service)，可通过软件仓库搜索安装 openssh 后在此直接启停管理。",
+            "SSH server (sshd.service) is not installed; install openssh from Repo Search to manage it here.",
+        )
+        .to_string(),
+        Some(true) => match locale {
             UiLocale::ZhCn => format!(
                 "sshd.service：{} · 密钥代理套接字：{}",
                 if rep.sshd_active { "运行中" } else { "未启用" },
@@ -378,20 +400,28 @@ fn populate_remote_cards(
                 if rep.sshd_active { "Active" } else { "Inactive" },
                 if rep.ssh_agent_socket_present { "Present" } else { "Inactive" }
             ),
-        }
+        },
     };
 
-    let ssh_action = if sshd_installed {
-        Some(build_remote_service_action_button(
+    let ssh_action = match sshd_installed {
+        Some(true) => Some(build_remote_service_action_button(
             RemoteServiceKind::Sshd,
             rep.sshd_active,
             container,
             rt,
             coord,
             locale,
-        ))
-    } else {
-        None
+        )),
+        Some(false) => Some(build_install_jump_button(
+            coord,
+            tr(
+                locale,
+                "前往软件仓库搜索安装 openssh",
+                "Open Package Repo Search to install openssh",
+            ),
+            locale,
+        )),
+        None => None,
     };
 
     let ts_action = if rep.tailscale_installed {
@@ -404,7 +434,15 @@ fn populate_remote_cards(
             locale,
         ))
     } else {
-        None
+        Some(build_install_jump_button(
+            coord,
+            tr(
+                locale,
+                "前往软件仓库搜索安装 tailscale",
+                "Open Package Repo Search to install tailscale",
+            ),
+            locale,
+        ))
     };
 
     let portal_btn = gtk4::Button::with_label(tr(locale, "重启门户", "Restart Portal"));
@@ -447,7 +485,7 @@ fn populate_remote_cards(
                             populate_remote_cards(
                                 &box_done,
                                 &rep,
-                                sshd_inst,
+                                Some(sshd_inst),
                                 Some(portal_ok),
                                 &rt_done,
                                 &coord_done,

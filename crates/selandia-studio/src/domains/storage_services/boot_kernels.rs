@@ -27,14 +27,20 @@ use selandia_sys::{
     set_default_kernel_via_polkit,
 };
 
+use super::{RefreshSlot, RefreshWeakSlot, confirm_suggested};
 use crate::domains::{
-    BadgeKind, DomainCoordinator, build_section_card, clear_box_children, confirm_destructive,
-    configure_ellipsize, set_badge_state, set_pointer,
+    BadgeKind, DomainCoordinator, build_section_card, clear_box_children, configure_ellipsize,
+    set_badge_state, set_pointer,
 };
 use crate::runtime::StudioRuntime;
 
-type BootRefreshSlot = Rc<std::cell::RefCell<Option<Rc<dyn Fn()>>>>;
+type BootRefreshSlot = RefreshSlot;
+type BootRefreshWeakSlot = RefreshWeakSlot;
 pub(super) type BootStatusCallback = Rc<dyn Fn(&BootKernelStatus)>;
+
+fn default_snapshot_description(locale: UiLocale) -> &'static str {
+    tr(locale, "工作室系统快照", "Selandia Studio Snapshot")
+}
 
 fn bootloader_label(kind: BootloaderKind, locale: UiLocale) -> &'static str {
     match kind {
@@ -138,17 +144,18 @@ pub(super) fn build_boot_kernels_card(
     body.append(&status_lbl);
 
     let refresh_slot: BootRefreshSlot = Rc::new(std::cell::RefCell::new(None));
+    let refresh_slot_weak: BootRefreshWeakSlot = Rc::downgrade(&refresh_slot);
 
     let populate_fn: Rc<dyn Fn(&BootKernelStatus)> = {
-        let l_badge = loader_badge;
+        let l_badge = loader_badge.clone();
         let bl_lbl = bl_val_lbl;
         let run_lbl = run_val_lbl;
         let def_lbl = def_val_lbl;
         let list_box = kernels_list_box;
-        let st_lbl = status_lbl;
+        let st_lbl = status_lbl.clone();
         let rt_c = runtime.clone();
         let coord_c = coord.clone();
-        let slot_c = Rc::clone(&refresh_slot);
+        let slot_w = refresh_slot_weak;
         let notify_boot = Rc::clone(&on_boot_status);
 
         Rc::new(move |status: &BootKernelStatus| {
@@ -260,7 +267,7 @@ pub(super) fn build_boot_kernels_card(
                     let rt_btn = rt_c.clone();
                     let coord_btn = coord_c.clone();
                     let st_btn = st_lbl.clone();
-                    let slot_btn = Rc::clone(&slot_c);
+                    let slot_btn = slot_w.clone();
 
                     set_btn.connect_clicked(move |btn| {
                         let body_txt = match loc {
@@ -275,15 +282,16 @@ pub(super) fn build_boot_kernels_card(
                         let rt_w = rt_btn.clone();
                         let coord_w = coord_btn.clone();
                         let st_w = st_btn.clone();
-                        let slot_w = Rc::clone(&slot_btn);
+                        let slot_inner = slot_btn.clone();
                         let kid = kernel_id.clone();
                         let kdisp = kernel_disp.clone();
 
-                        confirm_destructive(
+                        confirm_suggested(
                             Some(btn),
                             tr(loc, "更改默认启动内核？", "Change Default Boot Kernel?"),
                             &body_txt,
                             tr(loc, "鉴权并应用", "Authorize & Apply"),
+                            loc,
                             move || {
                                 btn_c.set_sensitive(false);
                                 st_w.remove_css_class("error");
@@ -296,7 +304,7 @@ pub(super) fn build_boot_kernels_card(
                                 let btn_done = btn_c.clone();
                                 let coord_done = coord_w.clone();
                                 let st_done = st_w.clone();
-                                let slot_done = Rc::clone(&slot_w);
+                                let slot_done = slot_inner.clone();
                                 let kdisp_done = kdisp.clone();
 
                                 coord_w.spawn_scoped(
@@ -331,7 +339,9 @@ pub(super) fn build_boot_kernels_card(
                                                 };
                                                 st_done.set_text(&msg);
                                                 coord_done.toast(&msg);
-                                                if let Some(ref f) = *slot_done.borrow() {
+                                                if let Some(slot) = slot_done.upgrade()
+                                                    && let Some(ref f) = *slot.borrow()
+                                                {
                                                     f();
                                                 }
                                             }
@@ -362,6 +372,7 @@ pub(super) fn build_boot_kernels_card(
                                     },
                                 );
                             },
+                            || {},
                         );
                     });
                 }
@@ -376,30 +387,53 @@ pub(super) fn build_boot_kernels_card(
         let rt = runtime.clone();
         let coord_c = coord.clone();
         let pop = Rc::clone(&populate_fn);
+        let btn_rf = refresh_btn.clone();
+        let badge_rf = loader_badge;
+        let st_rf = status_lbl;
         Rc::new(move || {
+            btn_rf.set_sensitive(false);
+            let btn_done = btn_rf.clone();
+            let badge_done = badge_rf.clone();
+            let st_done = st_rf.clone();
             let pop_done = Rc::clone(&pop);
+            let coord_done = coord_c.clone();
             coord_c.spawn_scoped(
                 &rt,
                 async move {
                     tokio::task::spawn_blocking(probe_boot_and_kernels)
                         .await
-                        .unwrap_or_else(|_| BootKernelStatus {
-                            bootloader: BootloaderKind::Unknown,
-                            running_kernel: String::new(),
-                            cmdline: String::new(),
-                            installed_kernels: Vec::new(),
-                            grub_default_entry: None,
-                            snapper_available: false,
-                            snapper_configs: Vec::new(),
-                        })
+                        .map_err(|e| e.to_string())
                 },
-                move |status| {
-                    pop_done(&status);
+                move |res| {
+                    btn_done.set_sensitive(true);
+                    match res {
+                        Ok(status) => pop_done(&status),
+                        Err(err) => {
+                            set_badge_state(
+                                &badge_done,
+                                BadgeKind::Warn,
+                                tr(loc, "探测失败", "Probe Failed"),
+                            );
+                            st_done.add_css_class("error");
+                            let msg = match loc {
+                                UiLocale::ZhCn => format!("读取引导器与内核信息失败：{err}"),
+                                UiLocale::EnUs => format!("Failed probing bootloader & kernels: {err}"),
+                            };
+                            st_done.set_text(&msg);
+                            coord_done.toast(&msg);
+                        }
+                    }
                 },
             );
         })
     };
     *refresh_slot.borrow_mut() = Some(Rc::clone(&refresh_boot));
+    {
+        let slot_clear = Rc::clone(&refresh_slot);
+        card.connect_destroy(move |_| {
+            *slot_clear.borrow_mut() = None;
+        });
+    }
     refresh_boot();
 
     {
@@ -444,6 +478,11 @@ pub(super) fn build_snapper_card(
     snap_cfg_dd.add_css_class("nyx-user-content");
     snap_cfg_dd.set_visible(false);
     set_pointer(&snap_cfg_dd);
+    snap_cfg_dd.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "Snapper 子卷配置",
+        "Snapper configuration",
+    ))]);
     snap_cfg_dd.set_tooltip_text(Some(tr(
         loc,
         "选择要创建快照的 Snapper 子卷配置",
@@ -459,6 +498,11 @@ pub(super) fn build_snapper_card(
         .hexpand(true)
         .sensitive(false)
         .build();
+    snap_desc_entry.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "快照描述信息",
+        "Snapshot description",
+    ))]);
 
     let btn_snap_create =
         gtk4::Button::with_label(tr(loc, "立即创建系统快照", "Create Snapshot Now"));
@@ -550,10 +594,14 @@ pub(super) fn build_snapper_card(
         let coord_c = coord.clone();
         let list_w = snap_list_box;
         let badge_w = snap_badge;
+        let btn_rf = btn_snap_refresh.clone();
         Rc::new(move || {
+            btn_rf.set_sensitive(false);
+            let btn_done = btn_rf.clone();
             let list_done = list_w.clone();
             let badge_done = badge_w.clone();
             coord_c.spawn_scoped(&rt, probe_snapper_snapshots(12), move |snaps| {
+                btn_done.set_sensitive(true);
                 populate_snapper_ui(&list_done, &badge_done, &snaps, loc);
             });
         })
@@ -597,7 +645,7 @@ pub(super) fn build_snapper_card(
             };
             let raw_desc = entry_w.text().trim().to_string();
             let desc = if raw_desc.is_empty() {
-                "Selandia Studio Snapshot".to_string()
+                default_snapshot_description(loc).to_string()
             } else {
                 raw_desc
             };
@@ -615,6 +663,7 @@ pub(super) fn build_snapper_card(
             let entry_done = entry_w.clone();
             let st_done = st_w.clone();
             let rt_done = rt.clone();
+            let cfgs_done = Rc::clone(&cfgs_ref);
             let coord_done = coord_c.clone();
             let ref_done = Rc::clone(&ref_snap);
 
@@ -633,8 +682,9 @@ pub(super) fn build_snapper_card(
                     .unwrap_or_else(|e| Err((false, e.to_string())))
                 },
                 move |res| {
-                    btn_done.set_sensitive(!rt_done.read_only_mode);
-                    entry_done.set_sensitive(!rt_done.read_only_mode);
+                    let can_create = !rt_done.read_only_mode && !cfgs_done.borrow().is_empty();
+                    btn_done.set_sensitive(can_create);
+                    entry_done.set_sensitive(can_create);
                     match res {
                         Ok(num) => {
                             st_done.remove_css_class("error");
@@ -776,6 +826,12 @@ mod tests {
                 let s = localize_snapper_type(st, loc);
                 assert_eq!(validate_single_language_copy(loc, s), Ok(()));
             }
+            let def_desc = default_snapshot_description(loc);
+            assert_eq!(
+                validate_single_language_copy(loc, def_desc),
+                Ok(()),
+                "default snapshot desc violation for {loc:?}: {def_desc:?}"
+            );
             for s in [
                 tr(loc, "Btrfs 系统快照与一键创建", "Btrfs Snapper Snapshots"),
                 tr(

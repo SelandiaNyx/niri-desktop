@@ -4,7 +4,7 @@
 //! - **Owns**:
 //!   1. Visual ZRAM memory compression configurator powered by
 //!      `selandia_sys::{probe_power_hardware_status, apply_zram_config_via_polkit}`:
-//!      live `/dev/zram0` activation badge, current `zram-size` expression & compression algorithm,
+//!      live `/dev/zram*` activation badge (dynamically probed from `/proc/swaps`), current `zram-size` expression & compression algorithm,
 //!      4 capacity presets (`min(ram / 2, 4096)`, `min(ram / 2, 8192)`, `ram / 2`, `ram`),
 //!      3 compression algorithm selectors (`zstd`, `lz4`, `lzo-rle`), and graceful explanation
 //!      when `zram-generator` is not yet installed.
@@ -19,24 +19,48 @@
 //!     user click/toggle and never during `read_only_mode` or unit tests.
 
 use std::cell::{Cell, RefCell};
+use std::fs;
 use std::path::Path;
 use std::rc::Rc;
 
 use gtk4::prelude::*;
 use selandia_design::tr;
-use selandia_ipc::UiLocale;
+use selandia_ipc::{StudioTab, UiLocale};
 use selandia_sys::{
     PowerHardwareStatus, SystemOpsError, apply_zram_config_via_polkit, probe_power_hardware_status,
     toggle_system_maintenance_unit_via_polkit,
 };
 
+use super::{confirm_destructive_with_cancel, confirm_suggested};
 use crate::domains::{
     BadgeKind, DomainCoordinator, build_section_card, configure_ellipsize, set_badge_state,
     set_pill_active, set_pointer,
 };
 use crate::runtime::StudioRuntime;
 
-type ZramStatusApplier = Rc<dyn Fn(&PowerHardwareStatus, bool)>;
+type ZramStatusApplier = Rc<dyn Fn(&PowerHardwareStatus, bool, &[String])>;
+
+/// Dynamically discover active `/dev/zram*` swap devices from `/proc/swaps` instead of
+/// hardcoding `/dev/zram0` (Rule 1: handles multi-zram or custom device numbering).
+fn detect_active_zram_devices_from_swaps(raw: &str) -> Vec<String> {
+    raw.lines()
+        .skip(1)
+        .filter_map(|line| {
+            let dev = line.split_whitespace().next()?;
+            if dev.starts_with("/dev/zram") {
+                Some(dev.to_string())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn probe_active_zram_devices() -> Vec<String> {
+    fs::read_to_string("/proc/swaps")
+        .map(|s| detect_active_zram_devices_from_swaps(&s))
+        .unwrap_or_default()
+}
 
 const ZRAM_SIZE_PRESETS: &[(&str, &str, &str)] = &[
     ("min(ram / 2, 4096)", "轻量化 (上限 4GiB)", "Balanced (max 4 GiB)"),
@@ -195,16 +219,32 @@ pub(super) fn build_zram_maint_card(
     );
     let missing_lbl = gtk4::Label::new(Some(tr(
         loc,
-        "未检测到 /usr/lib/systemd/system-generators/zram-generator。您仍可预先保存配置至 /etc/systemd/zram-generator.conf，安装对应 ZRAM 生成器软件包后重启即可生效。",
-        "zram-generator is not currently installed on this system. You can still write /etc/systemd/zram-generator.conf now; install zram-generator via pacman to activate compressed ZRAM swap.",
+        "未检测到 zram-generator 组件。您仍可预先保存配置至 /etc/systemd/zram-generator.conf，安装组件后重启即可生效。",
+        "zram-generator is not currently installed. You can save /etc/systemd/zram-generator.conf now or open Repo Search to install zram-generator.",
     )));
     missing_lbl.add_css_class("nyx-caption");
     missing_lbl.set_halign(gtk4::Align::Start);
     missing_lbl.set_xalign(0.0);
     missing_lbl.set_wrap(true);
     missing_lbl.set_hexpand(true);
+    let install_zram_btn = gtk4::Button::with_label(tr(loc, "前往安装", "Find Package"));
+    install_zram_btn.add_css_class("nyx-pill-btn");
+    install_zram_btn.set_valign(gtk4::Align::Center);
+    install_zram_btn.set_tooltip_text(Some(tr(
+        loc,
+        "前往软件仓库搜索安装 zram-generator",
+        "Open Package Repo Search to install zram-generator",
+    )));
+    set_pointer(&install_zram_btn);
+    {
+        let coord_jump = coord.clone();
+        install_zram_btn.connect_clicked(move |_| {
+            coord_jump.navigate_to(StudioTab::PackagesSecurity, "pkg-repo-search");
+        });
+    }
     missing_banner.append(&missing_badge);
     missing_banner.append(&missing_lbl);
+    missing_banner.append(&install_zram_btn);
     body.append(&missing_banner);
 
     // Visual ZRAM Configurator Pane
@@ -266,7 +306,15 @@ pub(super) fn build_zram_maint_card(
     algo_hdr.set_halign(gtk4::Align::Start);
     algo_col.append(&algo_hdr);
 
-    let algo_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let algo_box = gtk4::FlowBox::builder()
+        .selection_mode(gtk4::SelectionMode::None)
+        .min_children_per_line(1)
+        .max_children_per_line(3)
+        .column_spacing(8)
+        .row_spacing(6)
+        .homogeneous(false)
+        .hexpand(true)
+        .build();
     let algo_buttons: Rc<RefCell<Vec<(&'static str, gtk4::Button)>>> =
         Rc::new(RefCell::new(Vec::new()));
     for &(algo, zh_desc, en_desc) in ZRAM_ALGO_PRESETS {
@@ -277,7 +325,10 @@ pub(super) fn build_zram_maint_card(
             false,
             algo == "zstd",
         );
-        algo_box.append(&btn);
+        algo_box.insert(&btn, -1);
+        if let Some(child) = algo_box.last_child() {
+            child.set_focusable(false);
+        }
         algo_buttons.borrow_mut().push((algo, btn));
     }
     algo_col.append(&algo_box);
@@ -419,7 +470,7 @@ pub(super) fn build_zram_maint_card(
     let generator_installed = Rc::new(Cell::new(true));
 
     let apply_status: ZramStatusApplier = {
-        let z_badge = zram_badge;
+        let z_badge = zram_badge.clone();
         let d_lbl = dev_val_lbl;
         let e_lbl = expr_val_lbl;
         let a_lbl = algo_val_lbl;
@@ -436,7 +487,7 @@ pub(super) fn build_zram_maint_card(
         let guard = Rc::clone(&updating_switches);
         let ro = runtime.read_only_mode;
 
-        Rc::new(move |st: &PowerHardwareStatus, gen_ok: bool| {
+        Rc::new(move |st: &PowerHardwareStatus, gen_ok: bool, zram_devs: &[String]| {
             gen_flag.set(gen_ok);
             miss_box.set_visible(!gen_ok);
 
@@ -456,11 +507,19 @@ pub(super) fn build_zram_maint_card(
                 );
             }
 
-            d_lbl.set_text(if st.zram_active {
-                tr(loc, "已挂载 /dev/zram0", "Active (/dev/zram0)")
+            let dev_text = if st.zram_active {
+                if zram_devs.is_empty() {
+                    tr(loc, "已激活压缩交换", "Active (ZRAM swap)").to_string()
+                } else {
+                    match loc {
+                        UiLocale::ZhCn => format!("已挂载 {}", zram_devs.join(", ")),
+                        UiLocale::EnUs => format!("Active ({})", zram_devs.join(", ")),
+                    }
+                }
             } else {
-                tr(loc, "未运行", "Inactive")
-            });
+                tr(loc, "未运行", "Inactive").to_string()
+            };
+            d_lbl.set_text(&dev_text);
             e_lbl.set_text(if st.zram_size_expr.trim().is_empty() {
                 tr(loc, "未配置", "Not configured")
             } else {
@@ -521,37 +580,48 @@ pub(super) fn build_zram_maint_card(
         let rt = runtime.clone();
         let coord_c = coord.clone();
         let applier = Rc::clone(&apply_status);
+        let btn_rf = refresh_btn.clone();
+        let st_rf = status_lbl.clone();
+        let z_badge_rf = zram_badge;
         Rc::new(move || {
+            btn_rf.set_sensitive(false);
+            let btn_done = btn_rf.clone();
+            let st_done = st_rf.clone();
+            let badge_done = z_badge_rf.clone();
             let applier_done = Rc::clone(&applier);
+            let coord_done = coord_c.clone();
             coord_c.spawn_scoped(
                 &rt,
                 async move {
                     tokio::task::spawn_blocking(|| {
-                        (probe_power_hardware_status(), is_zram_generator_installed())
-                    })
-                    .await
-                    .unwrap_or_else(|_| {
                         (
-                            PowerHardwareStatus {
-                                battery_name: None,
-                                battery_percent: None,
-                                battery_status: None,
-                                charge_threshold_supported: false,
-                                charge_threshold_end: None,
-                                handle_power_key: selandia_sys::PowerKeyAction::Poweroff,
-                                handle_lid_switch: selandia_sys::PowerKeyAction::Suspend,
-                                zram_size_expr: String::new(),
-                                zram_algo: String::new(),
-                                zram_active: false,
-                                oomd_active: false,
-                                fstrim_timer_active: false,
-                            },
-                            false,
+                            probe_power_hardware_status(),
+                            is_zram_generator_installed(),
+                            probe_active_zram_devices(),
                         )
                     })
+                    .await
+                    .map_err(|e| e.to_string())
                 },
-                move |(st, gen_ok)| {
-                    applier_done(&st, gen_ok);
+                move |res| {
+                    btn_done.set_sensitive(true);
+                    match res {
+                        Ok((st, gen_ok, devs)) => applier_done(&st, gen_ok, &devs),
+                        Err(err) => {
+                            set_badge_state(
+                                &badge_done,
+                                BadgeKind::Warn,
+                                tr(loc, "探测失败", "Probe Failed"),
+                            );
+                            st_done.add_css_class("error");
+                            let msg = match loc {
+                                UiLocale::ZhCn => format!("探测 ZRAM 与维护服务状态失败：{err}"),
+                                UiLocale::EnUs => format!("Failed probing ZRAM & maintenance status: {err}"),
+                            };
+                            st_done.set_text(&msg);
+                            coord_done.toast(&msg);
+                        }
+                    }
                 },
             );
         })
@@ -562,7 +632,7 @@ pub(super) fn build_zram_maint_card(
         refresh_btn.connect_clicked(move |_| ref_fn());
     }
 
-    // Wire Apply ZRAM Config button
+    // Wire Apply ZRAM Config button (with confirmation dialog and no Tokio-worker blocking fallback)
     {
         let rt = runtime.clone();
         let coord_c = coord.clone();
@@ -570,7 +640,6 @@ pub(super) fn build_zram_maint_card(
         let sel_al = Rc::clone(&selected_algo);
         let st_lbl = status_lbl.clone();
         let applier = Rc::clone(&apply_status);
-        let gen_flag = Rc::clone(&generator_installed);
 
         apply_zram_btn.connect_clicked(move |btn| {
             if rt.read_only_mode {
@@ -578,89 +647,123 @@ pub(super) fn build_zram_maint_card(
             }
             let expr = sel_sz.borrow().clone();
             let algo = sel_al.borrow().clone();
-            let gen_was_ok = gen_flag.get();
+            let heading = tr(loc, "应用 ZRAM 内存压缩配置？", "Apply ZRAM Configuration?");
+            let body = match loc {
+                UiLocale::ZhCn => format!(
+                    "将通过 Polkit 授权写入 /etc/systemd/zram-generator.conf（容量：{expr}，算法：{algo}），并自动备份原配置。是否继续？"
+                ),
+                UiLocale::EnUs => format!(
+                    "Requests Polkit authorization to update /etc/systemd/zram-generator.conf (size: {expr}, algorithm: {algo}) with automatic backup. Continue?"
+                ),
+            };
+            let btn_run = btn.clone();
+            let rt_run = rt.clone();
+            let coord_run = coord_c.clone();
+            let st_run = st_lbl.clone();
+            let applier_run = Rc::clone(&applier);
 
-            btn.set_sensitive(false);
-            st_lbl.remove_css_class("error");
-            st_lbl.set_text(tr(
+            confirm_suggested(
+                Some(btn),
+                heading,
+                &body,
+                tr(loc, "授权应用", "Authorize & Apply"),
                 loc,
-                "正在请求系统鉴权并写入 ZRAM 配置…",
-                "Requesting Polkit authentication to apply ZRAM configuration...",
-            ));
+                move || {
+                    btn_run.set_sensitive(false);
+                    st_run.remove_css_class("error");
+                    st_run.set_text(tr(
+                        loc,
+                        "正在请求系统鉴权并写入 ZRAM 配置…",
+                        "Requesting Polkit authentication to apply ZRAM configuration...",
+                    ));
 
-            let btn_done = btn.clone();
-            let rt_done = rt.clone();
-            let coord_done = coord_c.clone();
-            let st_done = st_lbl.clone();
-            let applier_done = Rc::clone(&applier);
+                    let btn_done = btn_run.clone();
+                    let rt_done = rt_run.clone();
+                    let coord_done = coord_run.clone();
+                    let st_done = st_run.clone();
+                    let applier_done = Rc::clone(&applier_run);
+                    let expr_bg = expr.clone();
+                    let algo_bg = algo.clone();
 
-            coord_c.spawn_scoped(
-                &rt,
-                async move {
-                    tokio::task::spawn_blocking(move || {
-                        let res = apply_zram_config_via_polkit(&expr, &algo)
-                            .map_err(|e| (matches!(e, SystemOpsError::PermissionDenied(_)), e.to_string()));
-                        let probed = probe_power_hardware_status();
-                        let gen_ok = is_zram_generator_installed();
-                        (res, probed, gen_ok)
-                    })
-                    .await
-                    .unwrap_or_else(|e| {
-                        (
-                            Err((false, e.to_string())),
-                            probe_power_hardware_status(),
-                            gen_was_ok,
-                        )
-                    })
-                },
-                move |(res, probed, gen_ok)| {
-                    btn_done.set_sensitive(!rt_done.read_only_mode);
-                    applier_done(&probed, gen_ok);
-                    match res {
-                        Ok(()) => {
-                            st_done.remove_css_class("error");
-                            let msg = if gen_ok {
-                                tr(
-                                    loc,
-                                    "已写入 /etc/systemd/zram-generator.conf 并触发重载。",
-                                    "Applied /etc/systemd/zram-generator.conf and reloaded ZRAM.",
-                                )
-                            } else {
-                                tr(
-                                    loc,
-                                    "已保存 /etc/systemd/zram-generator.conf，安装对应 ZRAM 生成器软件包后即可激活。",
-                                    "Saved /etc/systemd/zram-generator.conf; install zram-generator via pacman to activate.",
-                                )
+                    coord_run.spawn_scoped(
+                        &rt_run,
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                let res = apply_zram_config_via_polkit(&expr_bg, &algo_bg).map_err(|e| {
+                                    (matches!(e, SystemOpsError::PermissionDenied(_)), e.to_string())
+                                });
+                                let probed = probe_power_hardware_status();
+                                let gen_ok = is_zram_generator_installed();
+                                let devs = probe_active_zram_devices();
+                                (res, probed, gen_ok, devs)
+                            })
+                            .await
+                            .map_err(|e| e.to_string())
+                        },
+                        move |join_res| {
+                            btn_done.set_sensitive(!rt_done.read_only_mode);
+                            let (res, probed, gen_ok, devs) = match join_res {
+                                Ok(tuple) => tuple,
+                                Err(err) => {
+                                    st_done.add_css_class("error");
+                                    let msg = match loc {
+                                        UiLocale::ZhCn => format!("ZRAM 后台任务异常：{err}"),
+                                        UiLocale::EnUs => format!("ZRAM task error: {err}"),
+                                    };
+                                    st_done.set_text(&msg);
+                                    coord_done.toast(&msg);
+                                    return;
+                                }
                             };
-                            st_done.set_text(msg);
-                            coord_done.toast(msg);
-                        }
-                        Err((true, _)) => {
-                            st_done.remove_css_class("error");
-                            let msg = tr(
-                                loc,
-                                "已取消管理员鉴权，ZRAM 配置保持不变。",
-                                "Polkit authorization cancelled; ZRAM config unchanged.",
-                            );
-                            st_done.set_text(msg);
-                            coord_done.toast(msg);
-                        }
-                        Err((false, err)) => {
-                            st_done.add_css_class("error");
-                            let msg = match loc {
-                                UiLocale::ZhCn => format!("应用 ZRAM 配置失败：{err}"),
-                                UiLocale::EnUs => format!("Failed applying ZRAM config: {err}"),
-                            };
-                            st_done.set_text(&msg);
-                            coord_done.toast(&msg);
-                        }
-                    }
+                            applier_done(&probed, gen_ok, &devs);
+                            match res {
+                                Ok(()) => {
+                                    st_done.remove_css_class("error");
+                                    let msg = if gen_ok {
+                                        tr(
+                                            loc,
+                                            "已写入 /etc/systemd/zram-generator.conf 并触发重载。",
+                                            "Applied /etc/systemd/zram-generator.conf and reloaded ZRAM.",
+                                        )
+                                    } else {
+                                        tr(
+                                            loc,
+                                            "已保存 /etc/systemd/zram-generator.conf，安装 zram-generator 后即可激活。",
+                                            "Saved /etc/systemd/zram-generator.conf; install zram-generator to activate.",
+                                        )
+                                    };
+                                    st_done.set_text(msg);
+                                    coord_done.toast(msg);
+                                }
+                                Err((true, _)) => {
+                                    st_done.remove_css_class("error");
+                                    let msg = tr(
+                                        loc,
+                                        "已取消管理员鉴权，ZRAM 配置保持不变。",
+                                        "Polkit authorization cancelled; ZRAM config unchanged.",
+                                    );
+                                    st_done.set_text(msg);
+                                    coord_done.toast(msg);
+                                }
+                                Err((false, err)) => {
+                                    st_done.add_css_class("error");
+                                    let msg = match loc {
+                                        UiLocale::ZhCn => format!("应用 ZRAM 配置失败：{err}"),
+                                        UiLocale::EnUs => format!("Failed applying ZRAM config: {err}"),
+                                    };
+                                    st_done.set_text(&msg);
+                                    coord_done.toast(&msg);
+                                }
+                            }
+                        },
+                    );
                 },
+                || {},
             );
         });
     }
 
-    // Wire Maintenance Guard switches (`systemd-oomd.service`, `fstrim.timer`)
+    // Wire Maintenance Guard switches (`systemd-oomd.service`, `fstrim.timer`) with confirmation
     for (sw, unit, zh_name, en_name) in [
         (
             oomd_switch,
@@ -689,75 +792,128 @@ pub(super) fn build_zram_maint_card(
             if rt.read_only_mode {
                 return glib::Propagation::Stop;
             }
-            sw_w.set_sensitive(false);
-            st_lbl.remove_css_class("error");
-            st_lbl.set_text(&match loc {
-                UiLocale::ZhCn => format!("正在请求鉴权以切换 {unit}…"),
-                UiLocale::EnUs => format!("Requesting authentication to toggle {unit}..."),
-            });
+            let heading = match (want, loc) {
+                (true, UiLocale::ZhCn) => format!("启用 {unit_label}？"),
+                (false, UiLocale::ZhCn) => format!("停用 {unit_label}？"),
+                (true, UiLocale::EnUs) => format!("Enable {unit_label}?"),
+                (false, UiLocale::EnUs) => format!("Disable {unit_label}?"),
+            };
+            let body = match loc {
+                UiLocale::ZhCn => format!("将通过 Polkit 管理员鉴权切换系统单元 {unit} 的运行与开机自启状态。是否继续？"),
+                UiLocale::EnUs => format!("Requests Polkit authorization to toggle system unit {unit}. Continue?"),
+            };
+            let accept = if want {
+                tr(loc, "授权启用", "Authorize & Enable")
+            } else {
+                tr(loc, "授权停用", "Authorize & Disable")
+            };
+            let sw_run = sw_w.clone();
+            let sw_cancel = sw_w.clone();
+            let guard_cancel = Rc::clone(&guard);
+            let rt_run = rt.clone();
+            let coord_run = coord_c.clone();
+            let st_run = st_lbl.clone();
+            let applier_run = Rc::clone(&applier);
 
-            let sw_done = sw_w.clone();
-            let rt_done = rt.clone();
-            let coord_done = coord_c.clone();
-            let st_done = st_lbl.clone();
-            let applier_done = Rc::clone(&applier);
+            let do_toggle = move || {
+                sw_run.set_sensitive(false);
+                st_run.remove_css_class("error");
+                st_run.set_text(&match loc {
+                    UiLocale::ZhCn => format!("正在请求鉴权以切换 {unit}…"),
+                    UiLocale::EnUs => format!("Requesting authentication to toggle {unit}..."),
+                });
 
-            coord_c.spawn_scoped(
-                &rt,
-                async move {
-                    tokio::task::spawn_blocking(move || {
-                        let res = toggle_system_maintenance_unit_via_polkit(unit, want)
-                            .map_err(|e| (matches!(e, SystemOpsError::PermissionDenied(_)), e.to_string()));
-                        let probed = probe_power_hardware_status();
-                        let gen_ok = is_zram_generator_installed();
-                        (res, probed, gen_ok)
-                    })
-                    .await
-                    .unwrap_or_else(|e| {
-                        (
-                            Err((false, e.to_string())),
-                            probe_power_hardware_status(),
-                            is_zram_generator_installed(),
-                        )
-                    })
-                },
-                move |(res, probed, gen_ok)| {
-                    sw_done.set_sensitive(!rt_done.read_only_mode);
-                    applier_done(&probed, gen_ok);
-                    match res {
-                        Ok(()) => {
-                            st_done.remove_css_class("error");
-                            let msg = match (want, loc) {
-                                (true, UiLocale::ZhCn) => format!("已开启 {unit_label}"),
-                                (false, UiLocale::ZhCn) => format!("已关闭 {unit_label}"),
-                                (true, UiLocale::EnUs) => format!("Enabled {unit_label}"),
-                                (false, UiLocale::EnUs) => format!("Disabled {unit_label}"),
-                            };
-                            st_done.set_text(&msg);
-                            coord_done.toast(&msg);
+                let sw_done = sw_run.clone();
+                let rt_done = rt_run.clone();
+                let coord_done = coord_run.clone();
+                let st_done = st_run.clone();
+                let applier_done = Rc::clone(&applier_run);
+
+                coord_run.spawn_scoped(
+                    &rt_run,
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            let res = toggle_system_maintenance_unit_via_polkit(unit, want).map_err(|e| {
+                                (matches!(e, SystemOpsError::PermissionDenied(_)), e.to_string())
+                            });
+                            let probed = probe_power_hardware_status();
+                            let gen_ok = is_zram_generator_installed();
+                            let devs = probe_active_zram_devices();
+                            (res, probed, gen_ok, devs)
+                        })
+                        .await
+                        .map_err(|e| e.to_string())
+                    },
+                    move |join_res| {
+                        sw_done.set_sensitive(!rt_done.read_only_mode);
+                        let (res, probed, gen_ok, devs) = match join_res {
+                            Ok(tuple) => tuple,
+                            Err(err) => {
+                                st_done.add_css_class("error");
+                                let msg = match loc {
+                                    UiLocale::ZhCn => format!("切换 {unit_label} 后台任务异常：{err}"),
+                                    UiLocale::EnUs => format!("Maintenance task error for {unit_label}: {err}"),
+                                };
+                                st_done.set_text(&msg);
+                                coord_done.toast(&msg);
+                                return;
+                            }
+                        };
+                        applier_done(&probed, gen_ok, &devs);
+                        match res {
+                            Ok(()) => {
+                                st_done.remove_css_class("error");
+                                let msg = match (want, loc) {
+                                    (true, UiLocale::ZhCn) => format!("已开启 {unit_label}"),
+                                    (false, UiLocale::ZhCn) => format!("已关闭 {unit_label}"),
+                                    (true, UiLocale::EnUs) => format!("Enabled {unit_label}"),
+                                    (false, UiLocale::EnUs) => format!("Disabled {unit_label}"),
+                                };
+                                st_done.set_text(&msg);
+                                coord_done.toast(&msg);
+                            }
+                            Err((true, _)) => {
+                                st_done.remove_css_class("error");
+                                let msg = tr(
+                                    loc,
+                                    "已取消管理员鉴权，服务状态保持不变。",
+                                    "Polkit authorization cancelled; maintenance unit unchanged.",
+                                );
+                                st_done.set_text(msg);
+                                coord_done.toast(msg);
+                            }
+                            Err((false, err)) => {
+                                st_done.add_css_class("error");
+                                let msg = match loc {
+                                    UiLocale::ZhCn => format!("切换 {unit_label} 失败：{err}"),
+                                    UiLocale::EnUs => format!("Failed toggling {unit_label}: {err}"),
+                                };
+                                st_done.set_text(&msg);
+                                coord_done.toast(&msg);
+                            }
                         }
-                        Err((true, _)) => {
-                            st_done.remove_css_class("error");
-                            let msg = tr(
-                                loc,
-                                "已取消管理员鉴权，服务状态保持不变。",
-                                "Polkit authorization cancelled; maintenance unit unchanged.",
-                            );
-                            st_done.set_text(msg);
-                            coord_done.toast(msg);
-                        }
-                        Err((false, err)) => {
-                            st_done.add_css_class("error");
-                            let msg = match loc {
-                                UiLocale::ZhCn => format!("切换 {unit_label} 失败：{err}"),
-                                UiLocale::EnUs => format!("Failed toggling {unit_label}: {err}"),
-                            };
-                            st_done.set_text(&msg);
-                            coord_done.toast(&msg);
-                        }
-                    }
-                },
-            );
+                    },
+                );
+            };
+            let on_cancel = move || {
+                guard_cancel.set(true);
+                sw_cancel.set_active(!want);
+                sw_cancel.set_state(!want);
+                guard_cancel.set(false);
+            };
+            if want {
+                confirm_suggested(Some(sw_w), &heading, &body, accept, loc, do_toggle, on_cancel);
+            } else {
+                confirm_destructive_with_cancel(
+                    Some(sw_w),
+                    &heading,
+                    &body,
+                    accept,
+                    loc,
+                    do_toggle,
+                    on_cancel,
+                );
+            }
             glib::Propagation::Stop
         });
     }
@@ -834,5 +990,19 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn detect_active_zram_devices_parses_proc_swaps_dynamically() {
+        let sample = "Filename\t\t\t\tType\t\tSize\tUsed\tPriority\n\
+/dev/nvme0n1p2                          partition\t4194300\t0\t-2\n\
+/dev/zram1                              partition\t8388604\t1024\t100\n\
+/dev/zram2                              partition\t4194300\t0\t100\n";
+        assert_eq!(
+            detect_active_zram_devices_from_swaps(sample),
+            vec!["/dev/zram1".to_string(), "/dev/zram2".to_string()]
+        );
+        assert!(detect_active_zram_devices_from_swaps("Filename Type Size Used Priority\n").is_empty());
+        assert!(detect_active_zram_devices_from_swaps("").is_empty());
     }
 }

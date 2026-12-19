@@ -14,7 +14,7 @@
 //!   when `NetworkManager` or `nmcli` is absent; disables all mutating controls in `read_only_mode`.
 
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 use gtk4::prelude::*;
@@ -34,11 +34,39 @@ use crate::domains::{
     confirm_destructive, make_pill_button, safe_icon, set_badge_state, set_pill_active,
     set_pointer,
 };
-use crate::i18n_helpers::sanitize_external_device_label;
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
 type NetUiRenderer = Rc<dyn Fn(Option<&NetworkStatus>, &[WifiAccessPoint])>;
 type NetUiRendererSlot = Rc<RefCell<Option<NetUiRenderer>>>;
+type NetUiRendererWeakSlot = Weak<RefCell<Option<NetUiRenderer>>>;
+
+/// Helper to read both status and visible AP list without masking D-Bus errors as offline/empty.
+async fn fetch_nm_state_checked(
+    nm: &NetworkManagerClient,
+    fetch_aps: bool,
+) -> Result<(NetworkStatus, Vec<WifiAccessPoint>), String> {
+    let st = nm
+        .status()
+        .await
+        .map_err(|e| format!("NetworkManager status error: {e}"))?;
+    let aps = if fetch_aps && st.wifi_enabled {
+        nm.list_access_points()
+            .await
+            .map_err(|e| format!("Wi-Fi AP list error: {e}"))?
+    } else {
+        Vec::new()
+    };
+    Ok((st, aps))
+}
+
+/// Locale-pure field prefixes for active interface rows (prevents CJK `：` leaking into `en_US`).
+pub(super) fn iface_label_prefixes(locale: UiLocale) -> (&'static str, &'static str, &'static str) {
+    (
+        tr(locale, "IPv4：", "IPv4:"),
+        tr(locale, "DNS：", "DNS:"),
+        tr(locale, "IPv6：", "IPv6:"),
+    )
+}
 
 /// Build Card `"net-wifi"` (Wi-Fi radio, SSIDs, active interfaces, and 5-tier DNS presets).
 pub(super) fn build_wifi_and_interfaces_card(
@@ -228,7 +256,15 @@ pub(super) fn build_wifi_and_interfaces_card(
     dns_section_lbl.set_halign(gtk4::Align::Start);
     net_body.append(&dns_section_lbl);
 
-    let dns_pills_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let dns_pills_row = gtk4::FlowBox::builder()
+        .selection_mode(gtk4::SelectionMode::None)
+        .homogeneous(false)
+        .row_spacing(6)
+        .column_spacing(6)
+        .max_children_per_line(5)
+        .min_children_per_line(1)
+        .hexpand(true)
+        .build();
     let mut dns_buttons: Vec<(DnsPreset, gtk4::Button)> = Vec::with_capacity(DnsPreset::ALL.len());
     for preset in DnsPreset::ALL {
         let btn = make_pill_button(dns_preset_button_label(preset, loc), false);
@@ -238,7 +274,11 @@ pub(super) fn build_wifi_and_interfaces_card(
         } else {
             dns_preset_tooltip(preset, loc)
         }));
-        dns_pills_row.append(&btn);
+        dns_pills_row.insert(&btn, -1);
+        if let Some(child) = dns_pills_row.last_child() {
+            // Prevent FlowBoxChild double-Tab focus trap; focus lands directly on the pill button.
+            child.set_focusable(false);
+        }
         dns_buttons.push((preset, btn));
     }
     net_body.append(&dns_pills_row);
@@ -284,8 +324,12 @@ pub(super) fn build_wifi_and_interfaces_card(
 
             let matched_preset = primary.and_then(|p| {
                 detect_matching_dns_preset(&p.dns_servers).or_else(|| {
-                    let is_router_dhcp = p.gateway.is_some()
-                        && p.dns_servers.first() == p.gateway.as_ref();
+                    // Only infer DHCP automatic DNS when the list is empty or matches the single
+                    // gateway address (multi-server custom configs should never be mislabelled).
+                    let is_router_dhcp = p.dns_servers.is_empty()
+                        || (p.dns_servers.len() == 1
+                            && p.gateway.is_some()
+                            && p.dns_servers.first() == p.gateway.as_ref());
                     is_router_dhcp.then_some(DnsPreset::AutomaticDhcp)
                 })
             });
@@ -328,7 +372,18 @@ pub(super) fn build_wifi_and_interfaces_card(
             );
         })
     };
-    *sync_hooks.refresh_interfaces.borrow_mut() = Some(Rc::clone(&refresh_interfaces));
+    *sync_hooks.refresh_interfaces.borrow_mut() = Some(Rc::downgrade(&refresh_interfaces));
+    {
+        let keep_ref_ifaces = Rc::clone(&refresh_interfaces);
+        let hook_slot = Rc::clone(&sync_hooks.refresh_interfaces);
+        type LocalVoidSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+        let holder: LocalVoidSlot =
+            Rc::new(RefCell::new(Some(keep_ref_ifaces)));
+        net_card.connect_destroy(move |_| {
+            *holder.borrow_mut() = None;
+            *hook_slot.borrow_mut() = None;
+        });
+    }
 
     refresh_interfaces();
     {
@@ -386,6 +441,7 @@ pub(super) fn build_wifi_and_interfaces_card(
             let busy_bg = Rc::clone(&busy_d);
             let btns_bg = Rc::clone(&btns_d);
             let render_bg = Rc::clone(&render_d);
+            let conn_bg = Rc::clone(&conn_d);
             let fb_bg = fb_d.clone();
 
             confirm_destructive(Some(clicked_btn), heading, &body, accept, move || {
@@ -402,6 +458,8 @@ pub(super) fn build_wifi_and_interfaces_card(
                 let conn_run = conn_name.clone();
                 let busy_done = Rc::clone(&busy_bg);
                 let btns_done = Rc::clone(&btns_bg);
+                let conn_done = conn_bg;
+                let ro_done = rt_bg.read_only_mode;
                 let render_done = Rc::clone(&render_bg);
                 let fb_done = fb_bg.clone();
                 let coord_done = coord_bg.clone();
@@ -427,8 +485,9 @@ pub(super) fn build_wifi_and_interfaces_card(
                                 coord_done.toast(msg);
                             }
                             Err(SystemOpsError::PermissionDenied(_)) => {
+                                let can_mod = !ro_done && conn_done.borrow().is_some();
                                 for (_, b) in btns_done.iter() {
-                                    b.set_sensitive(true);
+                                    b.set_sensitive(can_mod);
                                 }
                                 let msg = tr(
                                     loc,
@@ -439,8 +498,9 @@ pub(super) fn build_wifi_and_interfaces_card(
                                 coord_done.toast(msg);
                             }
                             Err(err) => {
+                                let can_mod = !ro_done && conn_done.borrow().is_some();
                                 for (_, b) in btns_done.iter() {
-                                    b.set_sensitive(true);
+                                    b.set_sensitive(can_mod);
                                 }
                                 let msg = match loc {
                                     UiLocale::ZhCn => format!("DNS 切换失败：{err}"),
@@ -457,6 +517,7 @@ pub(super) fn build_wifi_and_interfaces_card(
     }
 
     let render_net_slot: NetUiRendererSlot = Rc::new(RefCell::new(None));
+    let render_net_weak: NetUiRendererWeakSlot = Rc::downgrade(&render_net_slot);
     let render_net_ui: NetUiRenderer = {
         let rt = runtime.clone();
         let coord_c = coord.clone();
@@ -469,7 +530,7 @@ pub(super) fn build_wifi_and_interfaces_card(
         let suppress_nm = Rc::clone(&suppress_nm_switch);
         let ssid_list_box = ssid_list_box;
         let feedback_lbl = net_feedback_lbl.clone();
-        let net_slot = Rc::clone(&render_net_slot);
+        let net_slot_w = render_net_weak.clone();
         let hooks_c = sync_hooks.clone();
 
         Rc::new(move |status_opt, aps| {
@@ -477,6 +538,7 @@ pub(super) fn build_wifi_and_interfaces_card(
                 suppress_nm.set(true);
                 wifi_switch.set_sensitive(!rt.read_only_mode);
                 wifi_switch.set_active(st.wifi_enabled);
+                wifi_switch.set_state(st.wifi_enabled);
                 suppress_nm.set(false);
                 disconnect_btn.set_sensitive(!rt.read_only_mode && st.connected && st.wifi_enabled);
 
@@ -533,6 +595,7 @@ pub(super) fn build_wifi_and_interfaces_card(
             } else {
                 suppress_nm.set(true);
                 wifi_switch.set_active(false);
+                wifi_switch.set_state(false);
                 wifi_switch.set_sensitive(false);
                 suppress_nm.set(false);
                 disconnect_btn.set_sensitive(false);
@@ -559,33 +622,43 @@ pub(super) fn build_wifi_and_interfaces_card(
                 &rt,
                 &feedback_lbl,
                 &coord_c,
-                &net_slot,
+                &net_slot_w,
                 &hooks_c,
                 loc,
             );
         })
     };
     *render_net_slot.borrow_mut() = Some(Rc::clone(&render_net_ui));
+    {
+        let slot_clear = Rc::clone(&render_net_slot);
+        net_card.connect_destroy(move |_| {
+            *slot_clear.borrow_mut() = None;
+        });
+    }
     render_net_ui(initial.network_status.as_ref(), &initial.wifi_aps);
 
     // Wire Wi-Fi radio switch, scan button, and disconnect button
     {
         let rt = runtime.clone();
         let sup = Rc::clone(&suppress_nm_switch);
-        let render_n = Rc::clone(&render_net_ui);
+        let slot_n = render_net_weak.clone();
         let hooks_c = sync_hooks.clone();
         let coord_c = coord.clone();
         wifi_switch.connect_state_set(move |sw, enabled| {
-            if sup.get() || rt.read_only_mode {
+            if sup.get() {
                 return glib::Propagation::Proceed;
+            }
+            if rt.read_only_mode {
+                return glib::Propagation::Stop;
             }
             sw.set_sensitive(false);
             let sw_done = sw.clone();
             let sup_done = Rc::clone(&sup);
-            let render_done = Rc::clone(&render_n);
+            let slot_done = slot_n.clone();
             let hooks_done = hooks_c.clone();
             let coord_done = coord_c.clone();
-            rt.spawn_on_main(
+            coord_c.spawn_scoped(
+                &rt,
                 async move {
                     let nm = NetworkManagerClient::connect_system()
                         .await
@@ -594,25 +667,29 @@ pub(super) fn build_wifi_and_interfaces_card(
                         .await
                         .map_err(|e| e.to_string())?;
                     tokio::time::sleep(Duration::from_millis(250)).await;
-                    let st = nm.status().await.ok();
-                    let aps = if enabled {
-                        nm.list_access_points().await.unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    };
-                    Ok::<_, String>((st, aps))
+                    fetch_nm_state_checked(&nm, enabled).await
                 },
                 move |res| {
                     sw_done.set_sensitive(true);
                     match res {
                         Ok((st, aps)) => {
-                            render_done(st.as_ref(), &aps);
+                            if let Some(slot) = slot_done.upgrade()
+                                && let Some(ref f) = *slot.borrow()
+                            {
+                                f(Some(&st), &aps);
+                            }
+                            coord_done.toast(if enabled {
+                                tr(loc, "Wi-Fi 无线开关已开启。", "Wi-Fi radio enabled.")
+                            } else {
+                                tr(loc, "Wi-Fi 无线开关已关闭。", "Wi-Fi radio disabled.")
+                            });
                             hooks_done.trigger_interfaces();
                             hooks_done.trigger_profiles();
                         }
                         Err(err) => {
                             sup_done.set(true);
                             sw_done.set_active(!enabled);
+                            sw_done.set_state(!enabled);
                             sup_done.set(false);
                             coord_done.toast(&match loc {
                                 UiLocale::ZhCn => format!("切换 Wi-Fi 开关失败：{err}"),
@@ -622,12 +699,12 @@ pub(super) fn build_wifi_and_interfaces_card(
                     }
                 },
             );
-            glib::Propagation::Proceed
+            glib::Propagation::Stop
         });
     }
     {
         let rt = runtime.clone();
-        let render_n = Rc::clone(&render_net_ui);
+        let slot_n = render_net_weak.clone();
         let hooks_c = sync_hooks.clone();
         let fb_lbl = net_feedback_lbl.clone();
         let coord_c = coord.clone();
@@ -639,37 +716,59 @@ pub(super) fn build_wifi_and_interfaces_card(
                 "Scanning wireless channels...",
             ));
             let read_only = rt.read_only_mode;
-            let render_done = Rc::clone(&render_n);
+            let slot_done = slot_n.clone();
             let hooks_done = hooks_c.clone();
             let fb_done = fb_lbl.clone();
             let btn_done = btn.clone();
             let coord_done = coord_c.clone();
-            rt.spawn_on_main(
+            coord_c.spawn_scoped(
+                &rt,
                 async move {
                     let nm = NetworkManagerClient::connect_system()
                         .await
                         .map_err(|e| e.to_string())?;
-                    if !read_only {
-                        let _ = nm.request_wifi_scan().await;
-                        tokio::time::sleep(Duration::from_millis(380)).await;
-                    }
-                    let st = nm.status().await.ok();
-                    let aps = nm.list_access_points().await.unwrap_or_default();
-                    Ok::<_, String>((st, aps))
+                    let scan_err = if !read_only {
+                        let e = nm.request_wifi_scan().await.err().map(|x| x.to_string());
+                        if e.is_none() {
+                            tokio::time::sleep(Duration::from_millis(380)).await;
+                        }
+                        e
+                    } else {
+                        None
+                    };
+                    let (st, aps) = fetch_nm_state_checked(&nm, true).await?;
+                    Ok::<_, String>((st, aps, scan_err))
                 },
                 move |res| {
                     btn_done.set_sensitive(true);
                     match res {
-                        Ok((st, aps)) => {
-                            fb_done.set_text(&match loc {
-                                UiLocale::ZhCn => {
-                                    format!("扫描完成，发现 {} 个无线网络。", aps.len())
-                                }
-                                UiLocale::EnUs => {
-                                    format!("Scan complete: {} wireless networks found.", aps.len())
-                                }
-                            });
-                            render_done(st.as_ref(), &aps);
+                        Ok((st, aps, scan_err)) => {
+                            if let Some(err) = scan_err {
+                                let msg = match loc {
+                                    UiLocale::ZhCn => {
+                                        format!("主动扫描失败（已保留 {} 个缓存热点）：{err}", aps.len())
+                                    }
+                                    UiLocale::EnUs => {
+                                        format!("Active scan failed (showing {} cached): {err}", aps.len())
+                                    }
+                                };
+                                fb_done.set_text(&msg);
+                                coord_done.toast(&msg);
+                            } else {
+                                fb_done.set_text(&match loc {
+                                    UiLocale::ZhCn => {
+                                        format!("扫描完成，发现 {} 个无线网络。", aps.len())
+                                    }
+                                    UiLocale::EnUs => {
+                                        format!("Scan complete: {} wireless networks found.", aps.len())
+                                    }
+                                });
+                            }
+                            if let Some(slot) = slot_done.upgrade()
+                                && let Some(ref f) = *slot.borrow()
+                            {
+                                f(Some(&st), &aps);
+                            }
                             hooks_done.trigger_interfaces();
                         }
                         Err(err) => {
@@ -687,7 +786,7 @@ pub(super) fn build_wifi_and_interfaces_card(
     }
     {
         let rt = runtime.clone();
-        let render_n = Rc::clone(&render_net_ui);
+        let slot_n = render_net_weak;
         let hooks_c = sync_hooks.clone();
         let fb_lbl = net_feedback_lbl;
         let coord_c = coord.clone();
@@ -695,43 +794,69 @@ pub(super) fn build_wifi_and_interfaces_card(
             if rt.read_only_mode {
                 return;
             }
-            btn.set_sensitive(false);
-            let btn_done = btn.clone();
-            let render_done = Rc::clone(&render_n);
-            let hooks_done = hooks_c.clone();
-            let fb_done = fb_lbl.clone();
-            let coord_done = coord_c.clone();
-            rt.spawn_on_main(
-                async move {
-                    let nm = NetworkManagerClient::connect_system()
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    nm.disconnect_wifi().await.map_err(|e| e.to_string())?;
-                    let st = nm.status().await.ok();
-                    let aps = nm.list_access_points().await.unwrap_or_default();
-                    Ok::<_, String>((st, aps))
-                },
-                move |res| {
-                    btn_done.set_sensitive(true);
-                    match res {
-                        Ok((st, aps)) => {
-                            let msg =
-                                tr(loc, "已断开无线连接。", "Disconnected wireless network.");
-                            fb_done.set_text(msg);
-                            coord_done.toast(msg);
-                            render_done(st.as_ref(), &aps);
-                            hooks_done.trigger_interfaces();
-                            hooks_done.trigger_profiles();
-                        }
-                        Err(err) => {
-                            let msg = match loc {
-                                UiLocale::ZhCn => format!("断开无线网络失败：{err}"),
-                                UiLocale::EnUs => format!("Failed disconnecting Wi-Fi: {err}"),
-                            };
-                            fb_done.set_text(&msg);
-                            coord_done.toast(&msg);
-                        }
-                    }
+            let btn_run = btn.clone();
+            let rt_run = rt.clone();
+            let slot_run = slot_n.clone();
+            let hooks_run = hooks_c.clone();
+            let fb_run = fb_lbl.clone();
+            let coord_run = coord_c.clone();
+            confirm_destructive(
+                Some(btn),
+                tr(loc, "断开当前 Wi-Fi 连接？", "Disconnect Active Wi-Fi?"),
+                tr(
+                    loc,
+                    "断开后正在进行的下载、SSH 会话或在线通话可能会中断。是否继续？",
+                    "Active downloads, SSH sessions, or calls over Wi-Fi may be interrupted. Continue?",
+                ),
+                tr(loc, "断开连接", "Disconnect"),
+                move || {
+                    btn_run.set_sensitive(false);
+                    let btn_done = btn_run.clone();
+                    let slot_done = slot_run.clone();
+                    let hooks_done = hooks_run.clone();
+                    let fb_done = fb_run.clone();
+                    let coord_done = coord_run.clone();
+                    coord_run.spawn_scoped(
+                        &rt_run,
+                        async move {
+                            let nm = NetworkManagerClient::connect_system()
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            nm.disconnect_wifi().await.map_err(|e| e.to_string())?;
+                            fetch_nm_state_checked(&nm, true).await
+                        },
+                        move |res| {
+                            btn_done.set_sensitive(true);
+                            match res {
+                                Ok((st, aps)) => {
+                                    let msg = tr(
+                                        loc,
+                                        "已断开无线连接。",
+                                        "Disconnected wireless network.",
+                                    );
+                                    fb_done.set_text(msg);
+                                    coord_done.toast(msg);
+                                    if let Some(slot) = slot_done.upgrade()
+                                        && let Some(ref f) = *slot.borrow()
+                                    {
+                                        f(Some(&st), &aps);
+                                    }
+                                    hooks_done.trigger_interfaces();
+                                    hooks_done.trigger_profiles();
+                                }
+                                Err(err) => {
+                                    let msg = match loc {
+                                        UiLocale::ZhCn => format!("断开无线网络失败：{err}"),
+                                        UiLocale::EnUs => {
+                                            format!("Failed disconnecting Wi-Fi: {err}")
+                                        }
+                                    };
+                                    fb_done.set_text(&msg);
+                                    coord_done.toast(&msg);
+                                }
+                            }
+                        },
+                    );
                 },
             );
         });
@@ -791,29 +916,33 @@ pub(super) fn build_saved_profiles_card(
     type ProfilesRenderer = Rc<dyn Fn(&[NmSavedConnection])>;
     type ProfilesRendererSlot = Rc<RefCell<Option<ProfilesRenderer>>>;
     let render_slot: ProfilesRendererSlot = Rc::new(RefCell::new(None));
+    let render_slot_weak = Rc::downgrade(&render_slot);
 
     let refresh_profiles: Rc<dyn Fn()> = {
         let rt_r = runtime.clone();
         let coord_r = coord.clone();
         let btn_r = refresh_btn.clone();
-        let slot_r = Rc::clone(&render_slot);
+        let slot_r = render_slot_weak;
         Rc::new(move || {
             btn_r.set_sensitive(false);
             let btn_done = btn_r.clone();
-            let slot_done = Rc::clone(&slot_r);
+            let slot_done = slot_r.clone();
             coord_r.spawn_scoped(
                 &rt_r,
                 async move { probe_nm_saved_connections().await },
                 move |profiles| {
                     btn_done.set_sensitive(true);
-                    if let Some(ref render_fn) = *slot_done.borrow() {
+                    if let Some(slot) = slot_done.upgrade()
+                        && let Some(ref render_fn) = *slot.borrow()
+                    {
                         render_fn(&profiles);
                     }
                 },
             );
         })
     };
-    *sync_hooks.refresh_profiles.borrow_mut() = Some(Rc::clone(&refresh_profiles));
+    *sync_hooks.refresh_profiles.borrow_mut() = Some(Rc::downgrade(&refresh_profiles));
+    let refresh_profiles_weak = Rc::downgrade(&refresh_profiles);
 
     let render_profiles: ProfilesRenderer = {
         let list_w = list_box;
@@ -821,7 +950,7 @@ pub(super) fn build_saved_profiles_card(
         let rt_c = runtime.clone();
         let coord_c = coord.clone();
         let hooks_c = sync_hooks.clone();
-        let ref_self = Rc::clone(&refresh_profiles);
+        let ref_self = refresh_profiles_weak;
 
         Rc::new(move |profiles: &[NmSavedConnection]| {
             clear_box_children(&list_w);
@@ -955,7 +1084,7 @@ pub(super) fn build_saved_profiles_card(
                     let rt_ac = rt_c.clone();
                     let coord_ac = coord_c.clone();
                     let hooks_ac = hooks_c.clone();
-                    let ref_ac = Rc::clone(&ref_self);
+                    let ref_ac = ref_self.clone();
                     let sync_flag = Rc::clone(&syncing_ac);
 
                     ac_sw.connect_state_set(move |sw, want| {
@@ -970,7 +1099,7 @@ pub(super) fn build_saved_profiles_card(
                         let sync_done = Rc::clone(&sync_flag);
                         let coord_done = coord_ac.clone();
                         let hooks_done = hooks_ac.clone();
-                        let ref_done = Rc::clone(&ref_ac);
+                        let ref_done = ref_ac.clone();
                         let uuid_run = uuid_ac.clone();
                         let name_disp = name_ac.clone();
 
@@ -999,7 +1128,9 @@ pub(super) fn build_saved_profiles_card(
                                                 format!("Disabled autoconnect for \"{name_disp}\".")
                                             }
                                         });
-                                        ref_done();
+                                        if let Some(rf) = ref_done.upgrade() {
+                                            rf();
+                                        }
                                         hooks_done.trigger_vpn();
                                     }
                                     Err(err) => {
@@ -1036,6 +1167,12 @@ pub(super) fn build_saved_profiles_card(
                 toggle_btn.set_sensitive(!rt_c.read_only_mode);
                 if rt_c.read_only_mode {
                     toggle_btn.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+                } else {
+                    toggle_btn.set_tooltip_text(Some(if conn.is_active {
+                        tr(loc, "断开此活跃网络连接", "Disconnect this active network profile")
+                    } else {
+                        tr(loc, "激活并连接此网络配置", "Activate and connect this saved profile")
+                    }));
                 }
                 set_pointer(&toggle_btn);
                 {
@@ -1045,56 +1182,87 @@ pub(super) fn build_saved_profiles_card(
                     let rt_tg = rt_c.clone();
                     let coord_tg = coord_c.clone();
                     let hooks_tg = hooks_c.clone();
-                    let ref_tg = Rc::clone(&ref_self);
+                    let ref_tg = ref_self.clone();
 
                     toggle_btn.connect_clicked(move |btn| {
                         if rt_tg.read_only_mode {
                             return;
                         }
-                        btn.set_sensitive(false);
-                        let btn_done = btn.clone();
-                        let coord_done = coord_tg.clone();
-                        let hooks_done = hooks_tg.clone();
-                        let ref_done = Rc::clone(&ref_tg);
+                        let btn_run = btn.clone();
+                        let rt_run = rt_tg.clone();
+                        let coord_run = coord_tg.clone();
+                        let hooks_run = hooks_tg.clone();
+                        let ref_run = ref_tg.clone();
                         let uuid_run = uuid_tg.clone();
                         let name_disp = name_tg.clone();
+                        let do_toggle = move || {
+                            btn_run.set_sensitive(false);
+                            let btn_done = btn_run.clone();
+                            let coord_done = coord_run.clone();
+                            let hooks_done = hooks_run.clone();
+                            let ref_done = ref_run.clone();
+                            let name_toast = name_disp.clone();
 
-                        coord_tg.spawn_scoped(
-                            &rt_tg,
-                            async move { set_nm_connection_active(&uuid_run, want_up).await },
-                            move |res| {
-                                btn_done.set_sensitive(true);
-                                match res {
-                                    Ok(()) => {
-                                        coord_done.toast(&match (want_up, loc) {
-                                            (true, UiLocale::ZhCn) => {
-                                                format!("已连接网络配置“{name_disp}”。")
+                            coord_run.spawn_scoped(
+                                &rt_run,
+                                async move { set_nm_connection_active(&uuid_run, want_up).await },
+                                move |res| {
+                                    btn_done.set_sensitive(true);
+                                    match res {
+                                        Ok(()) => {
+                                            coord_done.toast(&match (want_up, loc) {
+                                                (true, UiLocale::ZhCn) => {
+                                                    format!("已连接网络配置“{name_toast}”。")
+                                                }
+                                                (false, UiLocale::ZhCn) => {
+                                                    format!("已断开网络配置“{name_toast}”。")
+                                                }
+                                                (true, UiLocale::EnUs) => {
+                                                    format!("Connected \"{name_toast}\".")
+                                                }
+                                                (false, UiLocale::EnUs) => {
+                                                    format!("Disconnected \"{name_toast}\".")
+                                                }
+                                            });
+                                            if let Some(rf) = ref_done.upgrade() {
+                                                rf();
                                             }
-                                            (false, UiLocale::ZhCn) => {
-                                                format!("已断开网络配置“{name_disp}”。")
-                                            }
-                                            (true, UiLocale::EnUs) => {
-                                                format!("Connected \"{name_disp}\".")
-                                            }
-                                            (false, UiLocale::EnUs) => {
-                                                format!("Disconnected \"{name_disp}\".")
-                                            }
-                                        });
-                                        ref_done();
-                                        hooks_done.trigger_interfaces();
-                                        hooks_done.trigger_vpn();
+                                            hooks_done.trigger_interfaces();
+                                            hooks_done.trigger_vpn();
+                                        }
+                                        Err(err) => {
+                                            coord_done.toast(&match loc {
+                                                UiLocale::ZhCn => {
+                                                    format!("切换连接状态失败：{err}")
+                                                }
+                                                UiLocale::EnUs => {
+                                                    format!("Failed toggling connection: {err}")
+                                                }
+                                            });
+                                        }
                                     }
-                                    Err(err) => {
-                                        coord_done.toast(&match loc {
-                                            UiLocale::ZhCn => format!("切换连接状态失败：{err}"),
-                                            UiLocale::EnUs => {
-                                                format!("Failed toggling connection: {err}")
-                                            }
-                                        });
-                                    }
-                                }
-                            },
-                        );
+                                },
+                            );
+                        };
+                        if want_up {
+                            do_toggle();
+                        } else {
+                            let heading = match loc {
+                                UiLocale::ZhCn => format!("断开网络配置“{name_tg}”？"),
+                                UiLocale::EnUs => format!("Disconnect Profile \"{name_tg}\"?"),
+                            };
+                            confirm_destructive(
+                                Some(btn),
+                                &heading,
+                                tr(
+                                    loc,
+                                    "断开活跃连接可能导致 SSH 会话、下载或远程访问中断。是否继续？",
+                                    "Disconnecting an active profile may interrupt SSH sessions, downloads, or remote access. Continue?",
+                                ),
+                                tr(loc, "断开连接", "Disconnect"),
+                                do_toggle,
+                            );
+                        }
                     });
                 }
                 row.append(&toggle_btn);
@@ -1126,7 +1294,7 @@ pub(super) fn build_saved_profiles_card(
                     let rt_del = rt_c.clone();
                     let coord_del = coord_c.clone();
                     let hooks_del = hooks_c.clone();
-                    let ref_del = Rc::clone(&ref_self);
+                    let ref_del = ref_self.clone();
 
                     del_btn.connect_clicked(move |btn| {
                         if rt_del.read_only_mode {
@@ -1146,7 +1314,7 @@ pub(super) fn build_saved_profiles_card(
                         let rt_bg = rt_del.clone();
                         let coord_bg = coord_del.clone();
                         let hooks_bg = hooks_del.clone();
-                        let ref_bg = Rc::clone(&ref_del);
+                        let ref_bg = ref_del.clone();
                         let uuid_run = uuid_del.clone();
                         let name_disp = name_del.clone();
 
@@ -1155,7 +1323,7 @@ pub(super) fn build_saved_profiles_card(
                             let btn_done = btn_run.clone();
                             let coord_done = coord_bg.clone();
                             let hooks_done = hooks_bg.clone();
-                            let ref_done = Rc::clone(&ref_bg);
+                            let ref_done = ref_bg.clone();
                             coord_bg.spawn_scoped(
                                 &rt_bg,
                                 async move { delete_nm_saved_connection(&uuid_run).await },
@@ -1171,7 +1339,9 @@ pub(super) fn build_saved_profiles_card(
                                                     format!("Deleted profile \"{name_disp}\".")
                                                 }
                                             });
-                                            ref_done();
+                                            if let Some(rf) = ref_done.upgrade() {
+                                                rf();
+                                            }
                                             hooks_done.trigger_vpn();
                                         }
                                         Err(err) => {
@@ -1198,6 +1368,18 @@ pub(super) fn build_saved_profiles_card(
     };
 
     *render_slot.borrow_mut() = Some(render_profiles);
+    {
+        let slot_clear = Rc::clone(&render_slot);
+        type LocalVoidSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+        let holder: LocalVoidSlot =
+            Rc::new(RefCell::new(Some(Rc::clone(&refresh_profiles))));
+        let hook_slot = Rc::clone(&sync_hooks.refresh_profiles);
+        card.connect_destroy(move |_| {
+            *slot_clear.borrow_mut() = None;
+            *holder.borrow_mut() = None;
+            *hook_slot.borrow_mut() = None;
+        });
+    }
     refresh_profiles();
     {
         let rf = Rc::clone(&refresh_profiles);
@@ -1375,8 +1557,9 @@ fn rebuild_interface_list(
         }
         info_col.append(&top_line);
 
+        let (v4_prefix, dns_prefix, v6_prefix) = iface_label_prefixes(locale);
         let net_line = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-        let v4_key = gtk4::Label::new(Some("IPv4："));
+        let v4_key = gtk4::Label::new(Some(v4_prefix));
         v4_key.add_css_class("nyx-caption");
         net_line.append(&v4_key);
 
@@ -1406,7 +1589,7 @@ fn rebuild_interface_list(
         info_col.append(&net_line);
 
         let dns_line = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        let dns_key = gtk4::Label::new(Some("DNS："));
+        let dns_key = gtk4::Label::new(Some(dns_prefix));
         dns_key.add_css_class("nyx-caption");
         dns_line.append(&dns_key);
 
@@ -1424,7 +1607,7 @@ fn rebuild_interface_list(
         }
 
         if let Some(first_v6) = iface.ipv6_addrs.first() {
-            let v6_key = gtk4::Label::new(Some("IPv6："));
+            let v6_key = gtk4::Label::new(Some(v6_prefix));
             v6_key.add_css_class("nyx-caption");
             let v6_val = gtk4::Label::new(Some(first_v6));
             v6_val.add_css_class("nyx-caption");
@@ -1475,7 +1658,7 @@ fn rebuild_wifi_list(
     rt: &StudioRuntime,
     feedback_lbl: &gtk4::Label,
     coord: &DomainCoordinator,
-    net_slot: &NetUiRendererSlot,
+    net_slot: &NetUiRendererWeakSlot,
     hooks: &NetSyncHooks,
     locale: UiLocale,
 ) {
@@ -1496,7 +1679,8 @@ fn rebuild_wifi_list(
         return;
     }
 
-    for (idx, ap) in aps.iter().take(10).enumerate() {
+    const MAX_VISIBLE_APS: usize = 10;
+    for ap in aps.iter().take(MAX_VISIBLE_APS) {
         let card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
         card.add_css_class("nyx-subcard");
         if ap.active {
@@ -1512,10 +1696,19 @@ fn rebuild_wifi_list(
             "network-wireless-signal-ok-symbolic"
         });
 
-        let ssid_disp =
-            sanitize_external_device_label(&ap.ssid, "无线网络", "Wireless Network", idx, locale);
+        // Preserve real Wi-Fi SSIDs verbatim and tag `.nyx-user-content` so strict
+        // single-language auditing permits real network names.
+        let ssid_trimmed = ap.ssid.trim();
+        let ssid_disp = if ssid_trimmed.is_empty() {
+            tr(locale, "隐藏网络", "Hidden Network").to_string()
+        } else {
+            ssid_trimmed.to_string()
+        };
         let ssid_lbl = gtk4::Label::new(Some(&ssid_disp));
         ssid_lbl.add_css_class("nyx-nav-title");
+        if !ssid_trimmed.is_empty() {
+            ssid_lbl.add_css_class("nyx-user-content");
+        }
         ssid_lbl.set_halign(gtk4::Align::Start);
         ssid_lbl.set_hexpand(true);
         configure_ellipsize(&ssid_lbl, 36);
@@ -1571,6 +1764,11 @@ fn rebuild_wifi_list(
             .show_peek_icon(true)
             .hexpand(true)
             .build();
+        pass_entry.update_property(&[gtk4::accessible::Property::Label(tr(
+            locale,
+            "Wi-Fi 连接密码",
+            "Wi-Fi passphrase",
+        ))]);
         let confirm_conn_btn = gtk4::Button::with_label(tr(locale, "确认连接", "Connect Now"));
         confirm_conn_btn.add_css_class("nyx-action-primary");
         if rt.read_only_mode {
@@ -1578,6 +1776,14 @@ fn rebuild_wifi_list(
             confirm_conn_btn.set_tooltip_text(Some(tr(locale, "只读预览模式", "Read-only preview")));
         }
         set_pointer(&confirm_conn_btn);
+        {
+            let btn_enter = confirm_conn_btn.clone();
+            pass_entry.connect_activate(move |_| {
+                if btn_enter.is_sensitive() {
+                    btn_enter.emit_clicked();
+                }
+            });
+        }
         pass_row.append(&pass_entry);
         pass_row.append(&confirm_conn_btn);
         pass_revealer.set_child(Some(&pass_row));
@@ -1586,11 +1792,13 @@ fn rebuild_wifi_list(
         let is_active = ap.active;
         let is_open = ap.security == WifiSecurity::Open;
         let ssid_owned = ap.ssid.clone();
+        let ssid_title = ssid_disp.clone();
         let rt_c = rt.clone();
         let fb_c = feedback_lbl.clone();
         let rev_c = pass_revealer.clone();
+        let entry_focus = pass_entry.clone();
         let coord_c = coord.clone();
-        let slot_c = Rc::clone(net_slot);
+        let slot_c = net_slot.clone();
         let hooks_c = hooks.clone();
 
         action_btn.connect_clicked(move |btn| {
@@ -1598,44 +1806,70 @@ fn rebuild_wifi_list(
                 if rt_c.read_only_mode {
                     return;
                 }
-                btn.set_sensitive(false);
-                let btn_done = btn.clone();
-                let fb_done = fb_c.clone();
-                let coord_done = coord_c.clone();
-                let slot_done = Rc::clone(&slot_c);
-                let hooks_done = hooks_c.clone();
-                rt_c.spawn_on_main(
-                    async move {
-                        let nm = NetworkManagerClient::connect_system()
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        nm.disconnect_wifi().await.map_err(|e| e.to_string())?;
-                        let st = nm.status().await.ok();
-                        let aps = nm.list_access_points().await.unwrap_or_default();
-                        Ok::<_, String>((st, aps))
-                    },
-                    move |res| {
-                        btn_done.set_sensitive(true);
-                        match res {
-                            Ok((st, aps)) => {
-                                let msg = tr(locale, "已断开无线网络。", "Disconnected Wi-Fi.");
-                                fb_done.set_text(msg);
-                                coord_done.toast(msg);
-                                if let Some(ref f) = *slot_done.borrow() {
-                                    f(st.as_ref(), &aps);
+                let heading = match locale {
+                    UiLocale::ZhCn => format!("断开 Wi-Fi“{ssid_title}”？"),
+                    UiLocale::EnUs => format!("Disconnect Wi-Fi \"{ssid_title}\"?"),
+                };
+                let btn_run = btn.clone();
+                let rt_run = rt_c.clone();
+                let fb_run = fb_c.clone();
+                let coord_run = coord_c.clone();
+                let slot_run = slot_c.clone();
+                let hooks_run = hooks_c.clone();
+                confirm_destructive(
+                    Some(btn),
+                    &heading,
+                    tr(
+                        locale,
+                        "断开后当前通过该无线网络进行的连接可能会中断。是否继续？",
+                        "Disconnecting may interrupt active transfers or SSH sessions. Continue?",
+                    ),
+                    tr(locale, "断开连接", "Disconnect"),
+                    move || {
+                        btn_run.set_sensitive(false);
+                        let btn_done = btn_run.clone();
+                        let fb_done = fb_run.clone();
+                        let coord_done = coord_run.clone();
+                        let slot_done = slot_run.clone();
+                        let hooks_done = hooks_run.clone();
+                        coord_run.spawn_scoped(
+                            &rt_run,
+                            async move {
+                                let nm = NetworkManagerClient::connect_system()
+                                    .await
+                                    .map_err(|e| e.to_string())?;
+                                nm.disconnect_wifi().await.map_err(|e| e.to_string())?;
+                                fetch_nm_state_checked(&nm, true).await
+                            },
+                            move |res| {
+                                btn_done.set_sensitive(true);
+                                match res {
+                                    Ok((st, aps)) => {
+                                        let msg =
+                                            tr(locale, "已断开无线连接。", "Disconnected Wi-Fi.");
+                                        fb_done.set_text(msg);
+                                        coord_done.toast(msg);
+                                        if let Some(slot) = slot_done.upgrade()
+                                            && let Some(ref f) = *slot.borrow()
+                                        {
+                                            f(Some(&st), &aps);
+                                        }
+                                        hooks_done.trigger_interfaces();
+                                        hooks_done.trigger_profiles();
+                                    }
+                                    Err(err) => {
+                                        let msg = match locale {
+                                            UiLocale::ZhCn => format!("断开无线网络失败：{err}"),
+                                            UiLocale::EnUs => {
+                                                format!("Failed disconnecting Wi-Fi: {err}")
+                                            }
+                                        };
+                                        fb_done.set_text(&msg);
+                                        coord_done.toast(&msg);
+                                    }
                                 }
-                                hooks_done.trigger_interfaces();
-                                hooks_done.trigger_profiles();
-                            }
-                            Err(err) => {
-                                let msg = match locale {
-                                    UiLocale::ZhCn => format!("断开无线网络失败：{err}"),
-                                    UiLocale::EnUs => format!("Failed disconnecting Wi-Fi: {err}"),
-                                };
-                                fb_done.set_text(&msg);
-                                coord_done.toast(&msg);
-                            }
-                        }
+                            },
+                        );
                     },
                 );
             } else if is_open {
@@ -1647,9 +1881,10 @@ fn rebuild_wifi_list(
                 let btn_done = btn.clone();
                 let fb_done = fb_c.clone();
                 let coord_done = coord_c.clone();
-                let slot_done = Rc::clone(&slot_c);
+                let slot_done = slot_c.clone();
                 let hooks_done = hooks_c.clone();
-                rt_c.spawn_on_main(
+                coord_c.spawn_scoped(
+                    &rt_c,
                     async move {
                         let nm = NetworkManagerClient::connect_system()
                             .await
@@ -1657,9 +1892,7 @@ fn rebuild_wifi_list(
                         nm.connect_wifi(&target, None)
                             .await
                             .map_err(|e| e.to_string())?;
-                        let st = nm.status().await.ok();
-                        let aps = nm.list_access_points().await.unwrap_or_default();
-                        Ok::<_, String>((st, aps))
+                        fetch_nm_state_checked(&nm, true).await
                     },
                     move |res| {
                         btn_done.set_sensitive(true);
@@ -1668,8 +1901,10 @@ fn rebuild_wifi_list(
                                 let msg = tr(locale, "已连接开放网络。", "Connected.");
                                 fb_done.set_text(msg);
                                 coord_done.toast(msg);
-                                if let Some(ref f) = *slot_done.borrow() {
-                                    f(st.as_ref(), &aps);
+                                if let Some(slot) = slot_done.upgrade()
+                                    && let Some(ref f) = *slot.borrow()
+                                {
+                                    f(Some(&st), &aps);
                                 }
                                 hooks_done.trigger_interfaces();
                                 hooks_done.trigger_profiles();
@@ -1686,7 +1921,11 @@ fn rebuild_wifi_list(
                     },
                 );
             } else {
-                rev_c.set_reveal_child(!rev_c.reveals_child());
+                let will_reveal = !rev_c.reveals_child();
+                rev_c.set_reveal_child(will_reveal);
+                if will_reveal {
+                    entry_focus.grab_focus();
+                }
             }
         });
 
@@ -1696,7 +1935,7 @@ fn rebuild_wifi_list(
         let entry_psk = pass_entry;
         let rev_psk = pass_revealer;
         let coord_psk = coord.clone();
-        let slot_psk = Rc::clone(net_slot);
+        let slot_psk = net_slot.clone();
         let hooks_psk = hooks.clone();
         confirm_conn_btn.connect_clicked(move |btn| {
             if rt_psk.read_only_mode {
@@ -1716,14 +1955,15 @@ fn rebuild_wifi_list(
             let rev_done = rev_psk.clone();
             let btn_done = btn.clone();
             let coord_done = coord_psk.clone();
-            let slot_done = Rc::clone(&slot_psk);
+            let slot_done = slot_psk.clone();
             let hooks_done = hooks_psk.clone();
             fb_done.set_text(tr(
                 locale,
                 "正在验证并连接无线网络…",
                 "Authenticating Wi-Fi...",
             ));
-            rt_psk.spawn_on_main(
+            coord_psk.spawn_scoped(
+                &rt_psk,
                 async move {
                     let nm = NetworkManagerClient::connect_system()
                         .await
@@ -1731,9 +1971,7 @@ fn rebuild_wifi_list(
                     nm.connect_wifi(&target, pwd_opt.as_deref())
                         .await
                         .map_err(|e| e.to_string())?;
-                    let st = nm.status().await.ok();
-                    let aps = nm.list_access_points().await.unwrap_or_default();
-                    Ok::<_, String>((st, aps))
+                    fetch_nm_state_checked(&nm, true).await
                 },
                 move |res| {
                     btn_done.set_sensitive(true);
@@ -1744,8 +1982,10 @@ fn rebuild_wifi_list(
                             let msg = tr(locale, "已成功激活无线连接。", "Wi-Fi connected.");
                             fb_done.set_text(msg);
                             coord_done.toast(msg);
-                            if let Some(ref f) = *slot_done.borrow() {
-                                f(st.as_ref(), &aps);
+                            if let Some(slot) = slot_done.upgrade()
+                                && let Some(ref f) = *slot.borrow()
+                            {
+                                f(Some(&st), &aps);
                             }
                             hooks_done.trigger_interfaces();
                             hooks_done.trigger_profiles();
@@ -1766,5 +2006,18 @@ fn rebuild_wifi_list(
         });
 
         container.append(&card);
+    }
+
+    if aps.len() > MAX_VISIBLE_APS {
+        let extra = aps.len() - MAX_VISIBLE_APS;
+        let more_lbl = gtk4::Label::new(Some(&match locale {
+            UiLocale::ZhCn => format!("已按信号强度显示前 {MAX_VISIBLE_APS} 个热点，另有 {extra} 个较弱热点未展开。"),
+            UiLocale::EnUs => format!("Showing strongest {MAX_VISIBLE_APS} networks (+{extra} more out of range/weaker)."),
+        }));
+        more_lbl.add_css_class("nyx-caption");
+        more_lbl.set_halign(gtk4::Align::Start);
+        more_lbl.set_xalign(0.0);
+        more_lbl.set_wrap(true);
+        container.append(&more_lbl);
     }
 }

@@ -35,7 +35,7 @@ use crate::i18n_helpers::localize_systemd_unit_label;
 use crate::runtime::StudioRuntime;
 
 use super::systemd_units::{build_unit_inspector_button, enablement_badge_spec};
-use super::{LogJumpFn, RefreshSlot};
+use super::{LogJumpFn, RefreshSlot, RefreshWeakSlot};
 
 /// Build `"services-timers"` (User + System systemd timers & scheduled tasks card).
 pub(super) fn build_timers_panel_card(
@@ -84,6 +84,11 @@ pub(super) fn build_timers_panel_card(
         ))
         .hexpand(true)
         .build();
+    search_entry.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "搜索定时器或关联服务名称",
+        "Filter systemd timers",
+    ))]);
     body.append(&search_entry);
 
     let scroll = gtk4::ScrolledWindow::builder()
@@ -114,6 +119,7 @@ pub(super) fn build_timers_panel_card(
 
     let cached_timers: Rc<RefCell<Vec<SystemdTimerInfo>>> = Rc::new(RefCell::new(Vec::new()));
     let reload_slot: RefreshSlot = Rc::new(RefCell::new(None));
+    let reload_slot_weak: RefreshWeakSlot = Rc::downgrade(&reload_slot);
 
     let render_filtered: Rc<dyn Fn()> = {
         let timers_ref = Rc::clone(&cached_timers);
@@ -122,7 +128,7 @@ pub(super) fn build_timers_panel_card(
         let badge_w = count_badge.clone();
         let rt_c = runtime.clone();
         let coord_c = coord.clone();
-        let slot_c = Rc::clone(&reload_slot);
+        let slot_w = reload_slot_weak;
         let jump_c = Rc::clone(jump_to_unit_logs);
         Rc::new(move || {
             let kw = search_w.text().trim().to_ascii_lowercase();
@@ -143,7 +149,7 @@ pub(super) fn build_timers_panel_card(
                 &filtered,
                 &rt_c,
                 &coord_c,
-                &slot_c,
+                &slot_w,
                 &jump_c,
                 loc,
             );
@@ -158,10 +164,13 @@ pub(super) fn build_timers_panel_card(
         let seq_ref = Rc::clone(&fetch_seq);
         let timers_ref = Rc::clone(&cached_timers);
         let render_fn = Rc::clone(&render_filtered);
+        let btn_rf = refresh_btn.clone();
         Rc::new(move || {
             let scope = scope_ref.get();
             let seq = seq_ref.get().wrapping_add(1);
             seq_ref.set(seq);
+            btn_rf.set_sensitive(false);
+            let btn_done = btn_rf.clone();
             let seq_check = Rc::clone(&seq_ref);
             let timers_done = Rc::clone(&timers_ref);
             let render_done = Rc::clone(&render_fn);
@@ -169,12 +178,19 @@ pub(super) fn build_timers_panel_card(
                 if seq_check.get() != seq {
                     return;
                 }
+                btn_done.set_sensitive(true);
                 *timers_done.borrow_mut() = timers;
                 render_done();
             });
         })
     };
     *reload_slot.borrow_mut() = Some(Rc::clone(&reload_timers));
+    {
+        let slot_clear = Rc::clone(&reload_slot);
+        card.connect_destroy(move |_| {
+            *slot_clear.borrow_mut() = None;
+        });
+    }
     reload_timers();
 
     {
@@ -206,15 +222,17 @@ pub(super) fn build_timers_panel_card(
         refresh_btn.connect_clicked(move |_| rel());
     }
     {
-        let render_fn = Rc::clone(&render_filtered);
+        let render_weak = Rc::downgrade(&render_filtered);
         let search_seq = Rc::new(Cell::new(0_u64));
         search_entry.connect_search_changed(move |_| {
             let seq = search_seq.get().wrapping_add(1);
             search_seq.set(seq);
             let seq_check = Rc::clone(&search_seq);
-            let r = Rc::clone(&render_fn);
+            let r_w = render_weak.clone();
             glib::timeout_add_local_once(Duration::from_millis(120), move || {
-                if seq_check.get() == seq {
+                if seq_check.get() == seq
+                    && let Some(r) = r_w.upgrade()
+                {
                     r();
                 }
             });
@@ -354,7 +372,7 @@ fn populate_timer_rows(
     timers: &[SystemdTimerInfo],
     rt: &StudioRuntime,
     coord: &DomainCoordinator,
-    reload_slot: &RefreshSlot,
+    reload_slot: &RefreshWeakSlot,
     jump_to_logs: &LogJumpFn,
     locale: UiLocale,
 ) {
@@ -372,7 +390,8 @@ fn populate_timer_rows(
         return;
     }
 
-    for timer in timers.iter().take(40) {
+    const MAX_VISIBLE_TIMERS: usize = 40;
+    for timer in timers.iter().take(MAX_VISIBLE_TIMERS) {
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         row.add_css_class("nyx-subcard");
 
@@ -403,11 +422,8 @@ fn populate_timer_rows(
         }
         hdr.append(&state_badge);
 
-        let raw_en = if timer.enabled_state == "unknown" {
-            None
-        } else {
-            Some(timer.enabled_state.as_str())
-        };
+        // Preserve `"unknown"` instead of collapsing it into `None` (which mislabels as `"Static"`).
+        let raw_en = Some(timer.enabled_state.as_str());
         let (en_kind, en_txt, is_enabled_state, non_toggle_reason) =
             enablement_badge_spec(raw_en, true, locale);
         let enable_badge = gtk4::Label::new(None);
@@ -483,7 +499,7 @@ fn populate_timer_rows(
             let activates = timer.activates.clone();
             let rt_c = rt.clone();
             let coord_c = coord.clone();
-            let slot_c = Rc::clone(reload_slot);
+            let slot_c = reload_slot.clone();
 
             let do_trigger: Rc<dyn Fn(gtk4::Button)> = {
                 let act_unit = activates.clone();
@@ -493,8 +509,9 @@ fn populate_timer_rows(
                     let u_async = u.clone();
                     let btn_done = btn_w.clone();
                     let coord_done = coord_c.clone();
-                    let slot_done = Rc::clone(&slot_c);
-                    rt_c.spawn_on_main(
+                    let slot_done = slot_c.clone();
+                    coord_c.spawn_scoped(
+                        &rt_c,
                         async move {
                             trigger_timer_now(scope, &u_async).await.map_err(|e| {
                                 (matches!(e, SystemOpsError::PermissionDenied(_)), e.to_string())
@@ -508,7 +525,9 @@ fn populate_timer_rows(
                                         UiLocale::ZhCn => format!("已触发执行：{u}"),
                                         UiLocale::EnUs => format!("Triggered {u}"),
                                     });
-                                    if let Some(ref f) = *slot_done.borrow() {
+                                    if let Some(slot) = slot_done.upgrade()
+                                        && let Some(ref f) = *slot.borrow()
+                                    {
                                         f();
                                     }
                                 }
@@ -595,7 +614,7 @@ fn populate_timer_rows(
             let unit = timer.unit.clone();
             let rt_c = rt.clone();
             let coord_c = coord.clone();
-            let slot_c = Rc::clone(reload_slot);
+            let slot_c = reload_slot.clone();
 
             let do_toggle: Rc<dyn Fn(gtk4::Button)> = {
                 let u_name = unit.clone();
@@ -605,8 +624,9 @@ fn populate_timer_rows(
                     let u_async = u.clone();
                     let btn_done = btn_w.clone();
                     let coord_done = coord_c.clone();
-                    let slot_done = Rc::clone(&slot_c);
-                    rt_c.spawn_on_main(
+                    let slot_done = slot_c.clone();
+                    coord_c.spawn_scoped(
+                        &rt_c,
                         async move {
                             toggle_timer_enabled(scope, &u_async, want_enable)
                                 .await
@@ -627,7 +647,9 @@ fn populate_timer_rows(
                                         (true, UiLocale::EnUs) => format!("Enabled timer {u}"),
                                         (false, UiLocale::EnUs) => format!("Disabled timer {u}"),
                                     });
-                                    if let Some(ref f) = *slot_done.borrow() {
+                                    if let Some(slot) = slot_done.upgrade()
+                                        && let Some(ref f) = *slot.borrow()
+                                    {
                                         f();
                                     }
                                 }
@@ -719,6 +741,23 @@ fn populate_timer_rows(
 
         row.append(&actions_strip);
         container.append(&row);
+    }
+
+    if timers.len() > MAX_VISIBLE_TIMERS {
+        let extra = timers.len() - MAX_VISIBLE_TIMERS;
+        let more_lbl = gtk4::Label::new(Some(&match locale {
+            UiLocale::ZhCn => {
+                format!("已显示前 {MAX_VISIBLE_TIMERS} 个定时任务，另有 {extra} 项未展开，请使用上方搜索缩小范围。")
+            }
+            UiLocale::EnUs => {
+                format!("Showing first {MAX_VISIBLE_TIMERS} timers (+{extra} more). Filter above to narrow results.")
+            }
+        }));
+        more_lbl.add_css_class("nyx-caption");
+        more_lbl.set_halign(gtk4::Align::Start);
+        more_lbl.set_xalign(0.0);
+        more_lbl.set_wrap(true);
+        container.append(&more_lbl);
     }
 }
 

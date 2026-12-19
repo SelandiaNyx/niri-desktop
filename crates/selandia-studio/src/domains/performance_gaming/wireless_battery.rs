@@ -429,6 +429,7 @@ pub fn build_wireless_battery_card(
     // Async Probe + Polkit State Wiring
     // ------------------------------------------------------------------------
     let refresh_slot: RefreshSlot = Rc::new(RefCell::new(None));
+    let refresh_slot_weak = Rc::downgrade(&refresh_slot);
     let busy_polkit = Rc::new(Cell::new(false));
     let probing = Rc::new(Cell::new(false));
     let syncing_bluez = Rc::new(Cell::new(false));
@@ -437,62 +438,86 @@ pub fn build_wireless_battery_card(
         let rt_u = runtime.clone();
         let coord_u = coord.clone();
         let busy_u = Rc::clone(&busy_polkit);
-        let slot_u = Rc::clone(&refresh_slot);
+        let slot_w = refresh_slot_weak.clone();
         let udev_b = udev_btn.clone();
 
         Rc::new(move |trigger_btn: Option<gtk4::Button>| {
             if rt_u.read_only_mode || busy_u.get() {
                 return;
             }
-            busy_u.set(true);
-            udev_b.set_sensitive(false);
-            if let Some(ref btn) = trigger_btn {
-                btn.set_sensitive(false);
-            }
+            let parent_w = trigger_btn.clone().unwrap_or_else(|| udev_b.clone());
+            let busy_run = Rc::clone(&busy_u);
+            let udev_run = udev_b.clone();
+            let rt_run = rt_u.clone();
+            let coord_run = coord_u.clone();
+            let slot_run = slot_w.clone();
+            let trig_run = trigger_btn;
 
-            let busy_done = Rc::clone(&busy_u);
-            let coord_done = coord_u.clone();
-            let slot_done = Rc::clone(&slot_u);
-            let udev_done = udev_b.clone();
-            let rt_done = rt_u.clone();
+            super::confirm_suggested(
+                Some(&parent_w),
+                tr(loc, "安装无线外设 udev 权限规则？", "Install Peripheral udev Rules?"),
+                tr(
+                    loc,
+                    "将通过 Polkit 管理员授权安装 65-selandia-rgb.rules 并刷新 udev，以允许当前会话安全读取受支持的无线外设电量。是否继续？",
+                    "Requests Polkit authorization to install 65-selandia-rgb.rules and reload udev for non-root peripheral battery access. Continue?",
+                ),
+                tr(loc, "授权安装", "Authorize & Install"),
+                loc,
+                move || {
+                    busy_run.set(true);
+                    udev_run.set_sensitive(false);
+                    if let Some(ref btn) = trig_run {
+                        btn.set_sensitive(false);
+                    }
 
-            coord_u.spawn_scoped(
-                &rt_u,
-                async move {
-                    tokio::task::spawn_blocking(install_peripheral_udev_rules_via_polkit)
-                        .await
-                        .map_err(|e| SystemOpsError::CommandFailed(e.to_string()))?
+                    let busy_done = Rc::clone(&busy_run);
+                    let coord_done = coord_run.clone();
+                    let slot_done = slot_run.clone();
+                    let udev_done = udev_run.clone();
+                    let rt_done = rt_run.clone();
+
+                    coord_run.spawn_scoped(
+                        &rt_run,
+                        async move {
+                            tokio::task::spawn_blocking(install_peripheral_udev_rules_via_polkit)
+                                .await
+                                .map_err(|e| SystemOpsError::CommandFailed(e.to_string()))?
+                        },
+                        move |res| {
+                            busy_done.set(false);
+                            udev_done.set_sensitive(!rt_done.read_only_mode);
+                            if let Some(btn) = trig_run {
+                                btn.set_sensitive(!rt_done.read_only_mode);
+                            }
+                            match res {
+                                Ok(()) => {
+                                    coord_done.toast(tr(
+                                        loc,
+                                        "已安装无线外设 udev 权限规则并刷新设备，正在重新读取电量。",
+                                        "Installed peripheral udev rules and reloaded devices; refreshing battery telemetry.",
+                                    ));
+                                }
+                                Err(ref err) => {
+                                    let msg = format_polkit_err(
+                                        err,
+                                        "已取消 Polkit 授权，外设权限规则未变更。",
+                                        "Polkit authentication cancelled; peripheral udev rules unchanged.",
+                                        "安装外设权限规则失败",
+                                        "Failed installing peripheral udev rules",
+                                        loc,
+                                    );
+                                    coord_done.toast(&msg);
+                                }
+                            }
+                            if let Some(slot) = slot_done.upgrade()
+                                && let Some(ref rf) = *slot.borrow()
+                            {
+                                rf();
+                            }
+                        },
+                    );
                 },
-                move |res| {
-                    busy_done.set(false);
-                    udev_done.set_sensitive(!rt_done.read_only_mode);
-                    if let Some(btn) = trigger_btn {
-                        btn.set_sensitive(!rt_done.read_only_mode);
-                    }
-                    match res {
-                        Ok(()) => {
-                            coord_done.toast(tr(
-                                loc,
-                                "已安装无线外设 udev 权限规则并刷新设备，正在重新读取电量。",
-                                "Installed peripheral udev rules and reloaded devices; refreshing battery telemetry.",
-                            ));
-                        }
-                        Err(ref err) => {
-                            let msg = format_polkit_err(
-                                err,
-                                "已取消 Polkit 授权，外设权限规则未变更。",
-                                "Polkit authentication cancelled; peripheral udev rules unchanged.",
-                                "安装外设权限规则失败",
-                                "Failed installing peripheral udev rules",
-                                loc,
-                            );
-                            coord_done.toast(&msg);
-                        }
-                    }
-                    if let Some(ref rf) = *slot_done.borrow() {
-                        rf();
-                    }
-                },
+                || {},
             );
         })
     };
@@ -620,6 +645,7 @@ pub fn build_wireless_battery_card(
                         let kind = battery_percent_badge_kind(pct);
                         let bar = gtk4::ProgressBar::new();
                         bar.add_css_class("nyx-meter");
+                        bar.update_property(&[gtk4::accessible::Property::Label(display_name)]);
                         match kind {
                             BadgeKind::Warn => bar.add_css_class("warn"),
                             BadgeKind::Err => bar.add_css_class("err"),
@@ -789,19 +815,25 @@ pub fn build_wireless_battery_card(
         })
     };
     *refresh_slot.borrow_mut() = Some(Rc::clone(&run_refresh));
+    {
+        let slot_clear = Rc::clone(&refresh_slot);
+        card.connect_destroy(move |_| {
+            *slot_clear.borrow_mut() = None;
+        });
+    }
 
     {
         let rf = Rc::clone(&run_refresh);
         refresh_btn.connect_clicked(move |_| rf());
     }
 
-    // Wire Section B Row 1: BlueZ Experimental Polkit Switch
+    // Wire Section B Row 1: BlueZ Experimental Polkit Switch (with restart warning dialog)
     {
         let rt_run = runtime.clone();
         let coord_run = coord.clone();
         let sync_c = Rc::clone(&syncing_bluez);
         let busy_c = Rc::clone(&busy_polkit);
-        let slot_c = Rc::clone(&refresh_slot);
+        let slot_w = refresh_slot_weak;
 
         bluez_switch.connect_state_set(move |sw, desired| {
             if sync_c.get() {
@@ -810,67 +842,131 @@ pub fn build_wireless_battery_card(
             if rt_run.read_only_mode || busy_c.get() {
                 return glib::Propagation::Stop;
             }
-            busy_c.set(true);
-            sw.set_sensitive(false);
+            let (heading, body, accept) = if desired {
+                (
+                    tr(
+                        loc,
+                        "开启 BlueZ 实验电量报告？",
+                        "Enable BlueZ Battery Reporting?",
+                    ),
+                    tr(
+                        loc,
+                        "将通过 Polkit 更新 BlueZ 配置并重启 bluetooth.service，已连接的蓝牙设备会短暂断开后重连。是否继续？",
+                        "Updates BlueZ config via Polkit and restarts bluetooth.service. Connected Bluetooth devices will briefly disconnect. Continue?",
+                    ),
+                    tr(loc, "授权并重启", "Authorize & Restart"),
+                )
+            } else {
+                (
+                    tr(
+                        loc,
+                        "关闭 BlueZ 实验电量报告？",
+                        "Disable BlueZ Battery Reporting?",
+                    ),
+                    tr(
+                        loc,
+                        "将通过 Polkit 关闭 BlueZ 实验协议并重启 bluetooth.service，已连接的蓝牙设备会短暂断开。是否继续？",
+                        "Disables BlueZ experimental mode via Polkit and restarts bluetooth.service. Connected Bluetooth devices will briefly disconnect. Continue?",
+                    ),
+                    tr(loc, "关闭并重启", "Disable & Restart"),
+                )
+            };
 
-            let sw_done = sw.clone();
-            let sync_done = Rc::clone(&sync_c);
-            let busy_done = Rc::clone(&busy_c);
-            let coord_done = coord_run.clone();
-            let slot_done = Rc::clone(&slot_c);
+            let sw_run = sw.clone();
+            let sw_cancel = sw.clone();
+            let sync_cancel = Rc::clone(&sync_c);
+            let sync_fin = Rc::clone(&sync_c);
+            let busy_fin = Rc::clone(&busy_c);
+            let rt_inner = rt_run.clone();
+            let coord_fin = coord_run.clone();
+            let slot_fin = slot_w.clone();
 
-            coord_run.spawn_scoped(
-                &rt_run,
-                async move {
-                    tokio::task::spawn_blocking(move || set_bluez_experimental_via_polkit(desired))
+            let do_toggle = move || {
+                busy_fin.set(true);
+                sw_run.set_sensitive(false);
+
+                let sw_done = sw_run.clone();
+                let sync_done = Rc::clone(&sync_fin);
+                let busy_done = Rc::clone(&busy_fin);
+                let coord_done = coord_fin.clone();
+                let slot_done = slot_fin.clone();
+
+                coord_fin.spawn_scoped(
+                    &rt_inner,
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            set_bluez_experimental_via_polkit(desired)
+                        })
                         .await
                         .map_err(|e| SystemOpsError::CommandFailed(e.to_string()))?
-                },
-                move |res| {
-                    busy_done.set(false);
-                    sw_done.set_sensitive(true);
-                    match res {
-                        Ok(()) => {
-                            sync_done.set(true);
-                            sw_done.set_active(desired);
-                            sw_done.set_state(desired);
-                            sync_done.set(false);
-                            let msg = if desired {
-                                tr(
+                    },
+                    move |res| {
+                        busy_done.set(false);
+                        // Leave sensitivity controlled by the subsequent `apply_snapshot` refresh.
+                        match res {
+                            Ok(()) => {
+                                sync_done.set(true);
+                                sw_done.set_active(desired);
+                                sw_done.set_state(desired);
+                                sync_done.set(false);
+                                let msg = if desired {
+                                    tr(
+                                        loc,
+                                        "已开启 BlueZ 蓝牙电量报告并平滑重启蓝牙服务。",
+                                        "Enabled BlueZ battery reporting and restarted bluetooth.service.",
+                                    )
+                                } else {
+                                    tr(
+                                        loc,
+                                        "已关闭 BlueZ 实验电量报告并重载蓝牙服务。",
+                                        "Disabled BlueZ Experimental battery reporting.",
+                                    )
+                                };
+                                coord_done.toast(msg);
+                            }
+                            Err(ref err) => {
+                                sync_done.set(true);
+                                sw_done.set_active(!desired);
+                                sw_done.set_state(!desired);
+                                sync_done.set(false);
+                                let msg = format_polkit_err(
+                                    err,
+                                    "已取消 Polkit 授权，蓝牙电量配置未变更。",
+                                    "Polkit authentication cancelled; BlueZ setting unchanged.",
+                                    "更新蓝牙电量协议失败",
+                                    "Failed updating BlueZ experimental setting",
                                     loc,
-                                    "已开启 BlueZ 蓝牙电量报告并平滑重启蓝牙服务。",
-                                    "Enabled BlueZ battery reporting and restarted bluetooth.service.",
-                                )
-                            } else {
-                                tr(
-                                    loc,
-                                    "已关闭 BlueZ 实验电量报告并重载蓝牙服务。",
-                                    "Disabled BlueZ Experimental battery reporting.",
-                                )
-                            };
-                            coord_done.toast(msg);
+                                );
+                                coord_done.toast(&msg);
+                            }
                         }
-                        Err(ref err) => {
-                            sync_done.set(true);
-                            sw_done.set_active(!desired);
-                            sw_done.set_state(!desired);
-                            sync_done.set(false);
-                            let msg = format_polkit_err(
-                                err,
-                                "已取消 Polkit 授权，蓝牙电量配置未变更。",
-                                "Polkit authentication cancelled; BlueZ setting unchanged.",
-                                "更新蓝牙电量协议失败",
-                                "Failed updating BlueZ experimental setting",
-                                loc,
-                            );
-                            coord_done.toast(&msg);
+                        if let Some(slot) = slot_done.upgrade()
+                            && let Some(ref rf) = *slot.borrow()
+                        {
+                            rf();
                         }
-                    }
-                    if let Some(ref rf) = *slot_done.borrow() {
-                        rf();
-                    }
-                },
-            );
+                    },
+                );
+            };
+            let on_cancel = move || {
+                sync_cancel.set(true);
+                sw_cancel.set_active(!desired);
+                sw_cancel.set_state(!desired);
+                sync_cancel.set(false);
+            };
+            if desired {
+                super::confirm_suggested(Some(sw), heading, body, accept, loc, do_toggle, on_cancel);
+            } else {
+                super::confirm_destructive_with_cancel(
+                    Some(sw),
+                    heading,
+                    body,
+                    accept,
+                    loc,
+                    do_toggle,
+                    on_cancel,
+                );
+            }
             glib::Propagation::Stop
         });
     }

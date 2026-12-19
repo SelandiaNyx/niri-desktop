@@ -24,7 +24,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::path::Path;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use gtk4::prelude::*;
 use selandia_design::tr;
@@ -43,6 +43,7 @@ use crate::domains::{
 use crate::runtime::StudioRuntime;
 
 type RefreshSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+type RefreshWeakSlot = Weak<RefCell<Option<Rc<dyn Fn()>>>>;
 
 /// UI filter category for `"perf-hwmon-matrix"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,6 +187,9 @@ pub fn build_hwmon_matrix_card(
     for f in HwmonFilter::ALL {
         let btn = make_pill_button(f.label(loc), f == HwmonFilter::All);
         filter_bar.insert(&btn, -1);
+        if let Some(child) = filter_bar.last_child() {
+            child.set_focusable(false);
+        }
         filter_btns.borrow_mut().push((f, btn));
     }
     body.append(&filter_bar);
@@ -218,8 +222,8 @@ pub fn build_hwmon_matrix_card(
         let data_r = Rc::clone(&cached_sensors);
         let probed_r = Rc::clone(&probed_once);
         let filt_r = Rc::clone(&active_filter);
-        let lb = list_box;
-        let cb = count_badge;
+        let lb = list_box.clone();
+        let cb = count_badge.clone();
 
         Rc::new(move || {
             clear_box_children(&lb);
@@ -315,6 +319,7 @@ pub fn build_hwmon_matrix_card(
                     bar.set_fraction(frac);
                     bar.set_size_request(96, -1);
                     bar.set_valign(gtk4::Align::Center);
+                    bar.update_property(&[gtk4::accessible::Property::Label(&sensor.label)]);
 
                     let val_badge = gtk4::Label::new(None);
                     set_badge_state(&val_badge, kind, &format!("{temp_c:.1}°C"));
@@ -333,9 +338,14 @@ pub fn build_hwmon_matrix_card(
                     bar.set_fraction((f64::from(rpm) / 3500.0).clamp(0.0, 1.0));
                     bar.set_size_request(96, -1);
                     bar.set_valign(gtk4::Align::Center);
+                    bar.update_property(&[gtk4::accessible::Property::Label(&sensor.label)]);
 
                     let rpm_badge = gtk4::Label::new(None);
-                    set_badge_state(&rpm_badge, BadgeKind::Accent, &format!("{rpm} RPM"));
+                    let rpm_txt = match loc {
+                        UiLocale::ZhCn => format!("{rpm} 转/分"),
+                        UiLocale::EnUs => format!("{rpm} RPM"),
+                    };
+                    set_badge_state(&rpm_badge, BadgeKind::Accent, &rpm_txt);
                     rpm_badge.add_css_class("nyx-tabular");
 
                     row.append(&bar);
@@ -367,21 +377,56 @@ pub fn build_hwmon_matrix_card(
         let cache_r = Rc::clone(&cached_sensors);
         let probed_r = Rc::clone(&probed_once);
         let render_fn = Rc::clone(&render_sensors);
+        let btn_w = refresh_btn.clone();
+        let cb_w = count_badge;
+        let lb_w = list_box;
         Rc::new(move || {
+            btn_w.set_sensitive(false);
             let cache_done = Rc::clone(&cache_r);
             let probed_done = Rc::clone(&probed_r);
             let render_done = Rc::clone(&render_fn);
+            let btn_fin = btn_w.clone();
+            let cb_fin = cb_w.clone();
+            let lb_fin = lb_w.clone();
+            let coord_fin = coord_p.clone();
             coord_p.spawn_scoped(
                 &rt_p,
                 async move {
                     tokio::task::spawn_blocking(probe_all_hwmon_sensors)
                         .await
-                        .unwrap_or_default()
+                        .map_err(|e| e.to_string())
                 },
-                move |sensors| {
-                    *cache_done.borrow_mut() = sensors;
-                    probed_done.set(true);
-                    render_done();
+                move |res| {
+                    btn_fin.set_sensitive(true);
+                    match res {
+                        Ok(sensors) => {
+                            *cache_done.borrow_mut() = sensors;
+                            probed_done.set(true);
+                            render_done();
+                        }
+                        Err(err) => {
+                            set_badge_state(
+                                &cb_fin,
+                                BadgeKind::Err,
+                                tr(loc, "探测失败", "Probe Failed"),
+                            );
+                            let msg = match loc {
+                                UiLocale::ZhCn => format!("采集 hwmon 传感器失败：{err}"),
+                                UiLocale::EnUs => format!("Failed probing hwmon sensors: {err}"),
+                            };
+                            if !probed_done.get() {
+                                clear_box_children(&lb_fin);
+                                let err_lbl = gtk4::Label::new(Some(&msg));
+                                err_lbl.add_css_class("nyx-caption");
+                                err_lbl.add_css_class("nyx-user-content");
+                                err_lbl.set_halign(gtk4::Align::Start);
+                                err_lbl.set_xalign(0.0);
+                                err_lbl.set_wrap(true);
+                                lb_fin.append(&err_lbl);
+                            }
+                            coord_fin.toast(&msg);
+                        }
+                    }
                 },
             );
         })
@@ -517,8 +562,9 @@ pub fn build_usb_power_card(
     logind_title.set_halign(gtk4::Align::Start);
     logind_title.set_hexpand(true);
 
-    let logind_file_badge = gtk4::Label::new(Some("50-selandia-power.conf"));
+    let logind_file_badge = gtk4::Label::new(Some(tr(loc, "电源策略", "Power Policy")));
     logind_file_badge.add_css_class("nyx-badge");
+    logind_file_badge.set_tooltip_text(Some("50-selandia-power.conf"));
     logind_hdr.append(&logind_title);
     logind_hdr.append(&logind_file_badge);
     logind_box.append(&logind_hdr);
@@ -571,10 +617,16 @@ pub fn build_usb_power_card(
 
     logind_grid.attach(&pk_lbl, 0, 0, 1, 1);
     logind_grid.attach(&pk_dd, 1, 0, 1, 1);
-    logind_grid.attach(&lid_lbl, 2, 0, 1, 1);
-    logind_grid.attach(&lid_dd, 3, 0, 1, 1);
-    logind_grid.attach(&apply_logind_btn, 4, 0, 1, 1);
+    logind_grid.attach(&lid_lbl, 0, 1, 1, 1);
+    logind_grid.attach(&lid_dd, 1, 1, 1, 1);
+
+    let logind_action_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let logind_spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    logind_spacer.set_hexpand(true);
+    logind_action_row.append(&logind_spacer);
+    logind_action_row.append(&apply_logind_btn);
     logind_box.append(&logind_grid);
+    logind_box.append(&logind_action_row);
 
     let logind_note = gtk4::Label::new(Some(tr(
         loc,
@@ -592,22 +644,27 @@ pub fn build_usb_power_card(
     // Async state hydration & Polkit wiring
     // ------------------------------------------------------------------------
     let refresh_slot: RefreshSlot = Rc::new(RefCell::new(None));
+    let refresh_weak: RefreshWeakSlot = Rc::downgrade(&refresh_slot);
     let busy_usb = Rc::new(Cell::new(false));
     let busy_bat = Rc::new(Cell::new(false));
     let busy_logind = Rc::new(Cell::new(false));
+    // Track whether `logind` dropdowns should be hydrated from the next probe snapshot so
+    // background USB/battery refreshes never clobber unsaved dropdown selections.
+    let should_sync_logind = Rc::new(Cell::new(true));
 
     let apply_snapshot: Rc<dyn Fn(&UsbPowerSnapshot)> = {
         let rt_c = runtime.clone();
         let coord_c = coord.clone();
         let usb_lb = usb_list_box;
-        let usb_cb = usb_count_badge;
+        let usb_cb = usb_count_badge.clone();
         let bat_box_w = bat_content;
         let bat_b = bat_badge;
         let pk_w = pk_dd.clone();
         let lid_w = lid_dd.clone();
         let b_usb = Rc::clone(&busy_usb);
         let b_bat = Rc::clone(&busy_bat);
-        let ref_slot = Rc::clone(&refresh_slot);
+        let sync_logind_r = Rc::clone(&should_sync_logind);
+        let ref_slot = refresh_weak.clone();
 
         Rc::new(move |snap: &UsbPowerSnapshot| {
             // 1. USB Peripherals
@@ -719,7 +776,7 @@ pub fn build_usb_power_card(
                         let rt_run = rt_c.clone();
                         let coord_run = coord_c.clone();
                         let b_flag = Rc::clone(&b_usb);
-                        let slot_c = Rc::clone(&ref_slot);
+                        let slot_c = ref_slot.clone();
                         let syncing = Rc::new(Cell::new(false));
 
                         sw.connect_state_set(move |switch, desired| {
@@ -729,73 +786,149 @@ pub fn build_usb_power_card(
                             if rt_run.read_only_mode || b_flag.get() {
                                 return glib::Propagation::Stop;
                             }
-                            b_flag.set(true);
-                            switch.set_sensitive(false);
 
-                            let vid_bg = vid.clone();
-                            let pid_bg = pid.clone();
-                            let prod_fin = prod.clone();
-                            let sw_fin = switch.clone();
-                            let sync_fin = Rc::clone(&syncing);
-                            let b_fin = Rc::clone(&b_flag);
-                            let coord_fin = coord_run.clone();
-                            let slot_fin = Rc::clone(&slot_c);
+                            let revert_sw = switch.clone();
+                            let revert_sync = Rc::clone(&syncing);
+                            let cancel_fn = move || {
+                                revert_sync.set(true);
+                                revert_sw.set_active(!desired);
+                                revert_sw.set_state(!desired);
+                                revert_sync.set(false);
+                            };
 
-                            coord_run.spawn_scoped(
-                                &rt_run,
-                                async move {
-                                    tokio::task::spawn_blocking(move || {
-                                        set_usb_no_autosuspend_via_polkit(&vid_bg, &pid_bg, desired)
-                                    })
-                                    .await
-                                    .map_err(|e| SystemOpsError::CommandFailed(e.to_string()))?
-                                },
-                                move |res| {
-                                    b_fin.set(false);
-                                    sw_fin.set_sensitive(true);
-                                    match res {
-                                        Ok(()) => {
-                                            sync_fin.set(true);
-                                            sw_fin.set_active(desired);
-                                            sw_fin.set_state(desired);
-                                            sync_fin.set(false);
-                                            let msg = match (desired, loc) {
-                                                (true, UiLocale::ZhCn) => format!(
-                                                    "已锁定 {prod_fin} 防休眠断连（已写入 udev 规则）。"
-                                                ),
-                                                (false, UiLocale::ZhCn) => format!(
-                                                    "已恢复 {prod_fin} 自动休眠节能策略。"
-                                                ),
-                                                (true, UiLocale::EnUs) => format!(
-                                                    "Locked {prod_fin} against USB autosuspend via udev."
-                                                ),
-                                                (false, UiLocale::EnUs) => format!(
-                                                    "Restored USB autosuspend for {prod_fin}."
-                                                ),
-                                            };
-                                            coord_fin.toast(&msg);
+                            let sw_run = switch.clone();
+                            let sync_run = Rc::clone(&syncing);
+                            let vid_run = vid.clone();
+                            let pid_run = pid.clone();
+                            let prod_run = prod.clone();
+                            let rt_exec = rt_run.clone();
+                            let coord_exec = coord_run.clone();
+                            let b_exec = Rc::clone(&b_flag);
+                            let slot_exec = slot_c.clone();
+
+                            let exec_fn = move || {
+                                if b_exec.replace(true) {
+                                    return;
+                                }
+                                sw_run.set_sensitive(false);
+
+                                let vid_bg = vid_run.clone();
+                                let pid_bg = pid_run.clone();
+                                let prod_fin = prod_run.clone();
+                                let sw_fin = sw_run.clone();
+                                let sync_fin = sync_run;
+                                let b_fin = Rc::clone(&b_exec);
+                                let coord_fin = coord_exec.clone();
+                                let slot_fin = slot_exec;
+
+                                coord_exec.spawn_scoped(
+                                    &rt_exec,
+                                    async move {
+                                        tokio::task::spawn_blocking(move || {
+                                            set_usb_no_autosuspend_via_polkit(
+                                                &vid_bg, &pid_bg, desired,
+                                            )
+                                        })
+                                        .await
+                                        .map_err(|e| SystemOpsError::CommandFailed(e.to_string()))?
+                                    },
+                                    move |res| {
+                                        b_fin.set(false);
+                                        sw_fin.set_sensitive(true);
+                                        match res {
+                                            Ok(()) => {
+                                                sync_fin.set(true);
+                                                sw_fin.set_active(desired);
+                                                sw_fin.set_state(desired);
+                                                sync_fin.set(false);
+                                                let msg = match (desired, loc) {
+                                                    (true, UiLocale::ZhCn) => format!(
+                                                        "已锁定 {prod_fin} 防休眠断连（已写入 udev 规则）。"
+                                                    ),
+                                                    (false, UiLocale::ZhCn) => format!(
+                                                        "已恢复 {prod_fin} 自动休眠节能策略。"
+                                                    ),
+                                                    (true, UiLocale::EnUs) => format!(
+                                                        "Locked {prod_fin} against USB autosuspend via udev."
+                                                    ),
+                                                    (false, UiLocale::EnUs) => format!(
+                                                        "Restored USB autosuspend for {prod_fin}."
+                                                    ),
+                                                };
+                                                coord_fin.toast(&msg);
+                                            }
+                                            Err(ref err) => {
+                                                sync_fin.set(true);
+                                                sw_fin.set_active(!desired);
+                                                sw_fin.set_state(!desired);
+                                                sync_fin.set(false);
+                                                let msg = format_polkit_err(
+                                                    err,
+                                                    "已取消 Polkit 授权，USB 电源策略未变更。",
+                                                    "Polkit authentication cancelled; USB power unchanged.",
+                                                    "更新 USB 防休眠规则失败",
+                                                    "Failed updating USB autosuspend rule",
+                                                    loc,
+                                                );
+                                                coord_fin.toast(&msg);
+                                            }
                                         }
-                                        Err(ref err) => {
-                                            sync_fin.set(true);
-                                            sw_fin.set_active(!desired);
-                                            sw_fin.set_state(!desired);
-                                            sync_fin.set(false);
-                                            let msg = format_polkit_err(
-                                                err,
-                                                "已取消 Polkit 授权，USB 电源策略未变更。",
-                                                "Polkit authentication cancelled; USB power unchanged.",
-                                                "更新 USB 防休眠规则失败",
-                                                "Failed updating USB autosuspend rule",
-                                                loc,
-                                            );
-                                            coord_fin.toast(&msg);
+                                        if let Some(rc) = slot_fin.upgrade()
+                                            && let Some(ref f) = *rc.borrow()
+                                        {
+                                            f();
                                         }
+                                    },
+                                );
+                            };
+
+                            if desired {
+                                let heading = match loc {
+                                    UiLocale::ZhCn => {
+                                        format!("锁定 {prod} 防止自动休眠？")
                                     }
-                                    if let Some(ref f) = *slot_fin.borrow() {
-                                        f();
+                                    UiLocale::EnUs => {
+                                        format!("Prevent USB autosuspend for {prod}?")
                                     }
-                                },
-                            );
+                                };
+                                let body = tr(
+                                    loc,
+                                    "将通过 Polkit 写入持久 udev 规则并保持该外设常供电，可随时在此处撤销。",
+                                    "Writes a persistent udev rule via Polkit to keep this device powered on. Reversible at any time.",
+                                );
+                                super::confirm_suggested(
+                                    Some(switch),
+                                    &heading,
+                                    body,
+                                    tr(loc, "授权锁定", "Authorize & Lock"),
+                                    loc,
+                                    exec_fn,
+                                    cancel_fn,
+                                );
+                            } else {
+                                let heading = match loc {
+                                    UiLocale::ZhCn => {
+                                        format!("恢复 {prod} 自动休眠节能策略？")
+                                    }
+                                    UiLocale::EnUs => {
+                                        format!("Restore USB autosuspend for {prod}?")
+                                    }
+                                };
+                                let body = tr(
+                                    loc,
+                                    "将通过 Polkit 移除该外设的防休眠规则。无线接收器或音频外设可能出现短暂断连。",
+                                    "Removes the udev lock via Polkit. Wireless receivers or audio interfaces may briefly disconnect when idle.",
+                                );
+                                super::confirm_destructive_with_cancel(
+                                    Some(switch),
+                                    &heading,
+                                    body,
+                                    tr(loc, "授权恢复", "Authorize & Restore"),
+                                    loc,
+                                    exec_fn,
+                                    cancel_fn,
+                                );
+                            }
                             glib::Propagation::Stop
                         });
                     }
@@ -873,11 +1006,7 @@ pub fn build_usb_power_card(
                             set_badge_state(
                                 &persist_badge,
                                 BadgeKind::Ok,
-                                tr(
-                                    loc,
-                                    "开机持久化已启用 (98-selandia-battery-threshold.conf)",
-                                    "Boot Persistence Active",
-                                ),
+                                tr(loc, "开机持久化已启用", "Boot Persistence Active"),
                             );
                         } else {
                             set_badge_state(
@@ -890,6 +1019,11 @@ pub fn build_usb_power_card(
                                 ),
                             );
                         }
+                        persist_badge.set_tooltip_text(Some(tr(
+                            loc,
+                            "每次应用充电上限均通过 98-selandia-battery-threshold.conf 在开机时自动生效",
+                            "Threshold updates always install 98-selandia-battery-threshold.conf for boot persistence",
+                        )));
                         info_row.append(&persist_badge);
                         bat_box_w.append(&info_row);
 
@@ -916,93 +1050,115 @@ pub fn build_usb_power_card(
                                 let rt_run = rt_c.clone();
                                 let coord_run = coord_c.clone();
                                 let b_flag = Rc::clone(&b_bat);
-                                let slot_c = Rc::clone(&ref_slot);
-                                btn.connect_clicked(move |_| {
+                                let slot_c = ref_slot.clone();
+                                btn.connect_clicked(move |clicked| {
                                     if rt_run.read_only_mode || b_flag.get() {
                                         return;
                                     }
-                                    b_flag.set(true);
+                                    let heading = match loc {
+                                        UiLocale::ZhCn => {
+                                            format!("将 {bat_owned} 充电上限设为 {pct}%？")
+                                        }
+                                        UiLocale::EnUs => {
+                                            format!("Set {bat_owned} charge limit to {pct}%?")
+                                        }
+                                    };
+                                    let body = tr(
+                                        loc,
+                                        "将通过 Polkit 写入 sysfs 阈值及 98-selandia-battery-threshold.conf 开机持久化规则，可随时改回 100%。",
+                                        "Writes the sysfs threshold and 98-selandia-battery-threshold.conf via Polkit for boot persistence. Change back to 100% at any time.",
+                                    );
                                     let bat_bg = bat_owned.clone();
-                                    let coord_fin = coord_run.clone();
-                                    let b_fin = Rc::clone(&b_flag);
-                                    let slot_fin = Rc::clone(&slot_c);
-                                    coord_run.spawn_scoped(
-                                        &rt_run,
-                                        async move {
-                                            tokio::task::spawn_blocking(move || {
-                                                set_battery_charge_threshold_via_polkit(&bat_bg, pct)
-                                            })
-                                            .await
-                                            .map_err(|e| {
-                                                SystemOpsError::CommandFailed(e.to_string())
-                                            })?
-                                        },
-                                        move |res| {
-                                            b_fin.set(false);
-                                            match res {
-                                                Ok(()) => {
-                                                    let msg = match loc {
-                                                        UiLocale::ZhCn => format!(
-                                                            "已设置电池充电上限为 {pct}% 并写入开机持久化配置。"
-                                                        ),
-                                                        UiLocale::EnUs => format!(
-                                                            "Set battery charge limit to {pct}% and persisted across boots."
-                                                        ),
-                                                    };
-                                                    coord_fin.toast(&msg);
-                                                }
-                                                Err(ref err) => {
-                                                    let msg = format_polkit_err(
-                                                        err,
-                                                        "已取消 Polkit 授权，电池充电上限未变更。",
-                                                        "Polkit authentication cancelled; charge limit unchanged.",
-                                                        "设置电池充电上限失败",
-                                                        "Failed setting battery charge limit",
-                                                        loc,
-                                                    );
-                                                    coord_fin.toast(&msg);
-                                                }
+                                    let rt_exec = rt_run.clone();
+                                    let coord_exec = coord_run.clone();
+                                    let b_exec = Rc::clone(&b_flag);
+                                    let slot_exec = slot_c.clone();
+                                    super::confirm_suggested(
+                                        Some(clicked),
+                                        &heading,
+                                        body,
+                                        tr(loc, "授权并应用", "Authorize & Apply"),
+                                        loc,
+                                        move || {
+                                            if b_exec.replace(true) {
+                                                return;
                                             }
-                                            if let Some(ref f) = *slot_fin.borrow() {
-                                                f();
-                                            }
+                                            let coord_fin = coord_exec.clone();
+                                            let b_fin = Rc::clone(&b_exec);
+                                            let slot_fin = slot_exec;
+                                            coord_exec.spawn_scoped(
+                                                &rt_exec,
+                                                async move {
+                                                    tokio::task::spawn_blocking(move || {
+                                                        set_battery_charge_threshold_via_polkit(
+                                                            &bat_bg, pct,
+                                                        )
+                                                    })
+                                                    .await
+                                                    .map_err(|e| {
+                                                        SystemOpsError::CommandFailed(e.to_string())
+                                                    })?
+                                                },
+                                                move |res| {
+                                                    b_fin.set(false);
+                                                    match res {
+                                                        Ok(()) => {
+                                                            let msg = match loc {
+                                                                UiLocale::ZhCn => format!(
+                                                                    "已设置电池充电上限为 {pct}% 并写入开机持久化配置。"
+                                                                ),
+                                                                UiLocale::EnUs => format!(
+                                                                    "Set battery charge limit to {pct}% and persisted across boots."
+                                                                ),
+                                                            };
+                                                            coord_fin.toast(&msg);
+                                                        }
+                                                        Err(ref err) => {
+                                                            let msg = format_polkit_err(
+                                                                err,
+                                                                "已取消 Polkit 授权，电池充电上限未变更。",
+                                                                "Polkit authentication cancelled; charge limit unchanged.",
+                                                                "设置电池充电上限失败",
+                                                                "Failed setting battery charge limit",
+                                                                loc,
+                                                            );
+                                                            coord_fin.toast(&msg);
+                                                        }
+                                                    }
+                                                    if let Some(rc) = slot_fin.upgrade()
+                                                        && let Some(ref f) = *rc.borrow()
+                                                    {
+                                                        f();
+                                                    }
+                                                },
+                                            );
                                         },
+                                        || {},
                                     );
                                 });
                             }
                             ctrl_row.append(&btn);
                         }
-
-                        let persist_chk = gtk4::CheckButton::with_label(tr(
-                            loc,
-                            "开机自动恢复上限 (98-selandia-battery-threshold.conf)",
-                            "Persist threshold across boots",
-                        ));
-                        persist_chk.set_active(true);
-                        persist_chk.set_sensitive(false);
-                        persist_chk.set_tooltip_text(Some(tr(
-                            loc,
-                            "每次应用充电上限均通过 98-selandia-battery-threshold.conf 在开机时自动生效",
-                            "Threshold updates always install 98-selandia-battery-threshold.conf for boot persistence",
-                        )));
-                        ctrl_row.append(&persist_chk);
                         bat_box_w.append(&ctrl_row);
                     }
                 }
             }
 
-            // 3. Sync `logind` Dropdowns to live probed values
-            if let Some(idx) = PowerKeyAction::ALL
-                .iter()
-                .position(|a| *a == pwr.handle_power_key)
-            {
-                pk_w.set_selected(idx as u32);
-            }
-            if let Some(idx) = PowerKeyAction::ALL
-                .iter()
-                .position(|a| *a == pwr.handle_lid_switch)
-            {
-                lid_w.set_selected(idx as u32);
+            // 3. Sync `logind` Dropdowns only on initial load or after an explicit save so
+            // unrelated USB/battery refreshes do not clobber unsaved selections.
+            if sync_logind_r.replace(false) {
+                if let Some(idx) = PowerKeyAction::ALL
+                    .iter()
+                    .position(|a| *a == pwr.handle_power_key)
+                {
+                    pk_w.set_selected(idx as u32);
+                }
+                if let Some(idx) = PowerKeyAction::ALL
+                    .iter()
+                    .position(|a| *a == pwr.handle_lid_switch)
+                {
+                    lid_w.set_selected(idx as u32);
+                }
             }
         })
     };
@@ -1011,24 +1167,48 @@ pub fn build_usb_power_card(
         let rt_r = runtime.clone();
         let coord_r = coord.clone();
         let apply_fn = Rc::clone(&apply_snapshot);
+        let btn_r = refresh_btn.clone();
+        let usb_cb_r = usb_count_badge;
         Rc::new(move || {
+            btn_r.set_sensitive(false);
             let apply_done = Rc::clone(&apply_fn);
+            let btn_fin = btn_r.clone();
+            let usb_cb_fin = usb_cb_r.clone();
+            let coord_fin = coord_r.clone();
             coord_r.spawn_scoped(
                 &rt_r,
                 async move {
                     tokio::task::spawn_blocking(probe_usb_power_snapshot)
                         .await
-                        .ok()
+                        .map_err(|e| e.to_string())
                 },
-                move |snap_opt| {
-                    if let Some(ref snap) = snap_opt {
-                        apply_done(snap);
+                move |res| {
+                    btn_fin.set_sensitive(true);
+                    match res {
+                        Ok(ref snap) => apply_done(snap),
+                        Err(err) => {
+                            set_badge_state(
+                                &usb_cb_fin,
+                                BadgeKind::Err,
+                                tr(loc, "探测失败", "Probe Failed"),
+                            );
+                            coord_fin.toast(&match loc {
+                                UiLocale::ZhCn => format!("刷新 USB 与电源状态失败：{err}"),
+                                UiLocale::EnUs => format!("Failed probing USB & power state: {err}"),
+                            });
+                        }
                     }
                 },
             );
         })
     };
     *refresh_slot.borrow_mut() = Some(Rc::clone(&run_refresh));
+    {
+        let slot_clear = Rc::clone(&refresh_slot);
+        card.connect_destroy(move |_| {
+            *slot_clear.borrow_mut() = None;
+        });
+    }
 
     {
         let rf = Rc::clone(&run_refresh);
@@ -1042,7 +1222,8 @@ pub fn build_usb_power_card(
         let pk_w = pk_dd;
         let lid_w = lid_dd;
         let b_flag = Rc::clone(&busy_logind);
-        let slot_c = Rc::clone(&refresh_slot);
+        let sync_logind_w = should_sync_logind;
+        let slot_c = refresh_weak;
 
         apply_logind_btn.connect_clicked(move |btn| {
             if rt_run.read_only_mode || b_flag.get() {
@@ -1057,57 +1238,96 @@ pub fn build_usb_power_card(
                 .copied()
                 .unwrap_or(PowerKeyAction::Suspend);
 
-            b_flag.set(true);
-            btn.set_sensitive(false);
-            let btn_fin = btn.clone();
-            let b_fin = Rc::clone(&b_flag);
-            let coord_fin = coord_run.clone();
-            let slot_fin = Rc::clone(&slot_c);
+            let heading = match loc {
+                UiLocale::ZhCn => "应用新的电源键与合盖策略？".to_string(),
+                UiLocale::EnUs => "Apply new power button & lid policy?".to_string(),
+            };
+            let body = match loc {
+                UiLocale::ZhCn => format!(
+                    "电源键将设为「{}」，合盖动作将设为「{}」。将通过 Polkit 写入 50-selandia-power.conf 并平滑重载 logind。",
+                    pk_action.label(true),
+                    lid_action.label(true)
+                ),
+                UiLocale::EnUs => format!(
+                    "Power button: {}, Lid close: {}. Writes 50-selandia-power.conf via Polkit and reloads logind without ending your session.",
+                    pk_action.label(false),
+                    lid_action.label(false)
+                ),
+            };
+            let btn_exec = btn.clone();
+            let rt_exec = rt_run.clone();
+            let coord_exec = coord_run.clone();
+            let b_exec = Rc::clone(&b_flag);
+            let sync_exec = Rc::clone(&sync_logind_w);
+            let slot_exec = slot_c.clone();
 
-            coord_run.spawn_scoped(
-                &rt_run,
-                async move {
-                    tokio::task::spawn_blocking(move || {
-                        apply_logind_power_policy_via_polkit(pk_action, lid_action)
-                    })
-                    .await
-                    .map_err(|e| SystemOpsError::CommandFailed(e.to_string()))?
-                },
-                move |res| {
-                    b_fin.set(false);
-                    btn_fin.set_sensitive(true);
-                    match res {
-                        Ok(()) => {
-                            let msg = match loc {
-                                UiLocale::ZhCn => format!(
-                                    "已应用 logind 电源策略：电源键「{}」，合盖「{}」。",
-                                    pk_action.label(true),
-                                    lid_action.label(true)
-                                ),
-                                UiLocale::EnUs => format!(
-                                    "Applied logind policy: Power Key = {}, Lid Close = {}.",
-                                    pk_action.label(false),
-                                    lid_action.label(false)
-                                ),
-                            };
-                            coord_fin.toast(&msg);
-                        }
-                        Err(ref err) => {
-                            let msg = format_polkit_err(
-                                err,
-                                "已取消 Polkit 授权，logind 电源策略未变更。",
-                                "Polkit authentication cancelled; logind power policy unchanged.",
-                                "应用 logind 电源策略失败",
-                                "Failed applying logind power policy",
-                                loc,
-                            );
-                            coord_fin.toast(&msg);
-                        }
+            super::confirm_suggested(
+                Some(btn),
+                &heading,
+                &body,
+                tr(loc, "授权并应用", "Authorize & Apply"),
+                loc,
+                move || {
+                    if b_exec.replace(true) {
+                        return;
                     }
-                    if let Some(ref f) = *slot_fin.borrow() {
-                        f();
-                    }
+                    btn_exec.set_sensitive(false);
+                    let btn_fin = btn_exec.clone();
+                    let b_fin = Rc::clone(&b_exec);
+                    let coord_fin = coord_exec.clone();
+                    let sync_fin = sync_exec;
+                    let slot_fin = slot_exec;
+
+                    coord_exec.spawn_scoped(
+                        &rt_exec,
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                apply_logind_power_policy_via_polkit(pk_action, lid_action)
+                            })
+                            .await
+                            .map_err(|e| SystemOpsError::CommandFailed(e.to_string()))?
+                        },
+                        move |res| {
+                            b_fin.set(false);
+                            btn_fin.set_sensitive(true);
+                            match res {
+                                Ok(()) => {
+                                    sync_fin.set(true);
+                                    let msg = match loc {
+                                        UiLocale::ZhCn => format!(
+                                            "已应用 logind 电源策略：电源键「{}」，合盖「{}」。",
+                                            pk_action.label(true),
+                                            lid_action.label(true)
+                                        ),
+                                        UiLocale::EnUs => format!(
+                                            "Applied logind policy: Power Key = {}, Lid Close = {}.",
+                                            pk_action.label(false),
+                                            lid_action.label(false)
+                                        ),
+                                    };
+                                    coord_fin.toast(&msg);
+                                }
+                                Err(ref err) => {
+                                    let msg = format_polkit_err(
+                                        err,
+                                        "已取消 Polkit 授权，logind 电源策略未变更。",
+                                        "Polkit authentication cancelled; logind power policy unchanged.",
+                                        "应用 logind 电源策略失败",
+                                        "Failed applying logind power policy",
+                                        loc,
+                                    );
+                                    coord_fin.toast(&msg);
+                                }
+                            }
+                            if let Some(rc) = slot_fin.upgrade()
+                                && let Some(ref f) = *rc.borrow()
+                            {
+                                f();
+                            }
+                        },
+                    );
                 },
+                || {},
             );
         });
     }
@@ -1187,16 +1407,7 @@ mod tests {
                     "当前未检测到内建电池（台式机环境已自动跳过电池充电上限配置）。",
                     "No built-in battery detected (battery charge limit skipped on desktop hardware).",
                 ),
-                tr(
-                    loc,
-                    "开机持久化已启用 (98-selandia-battery-threshold.conf)",
-                    "Boot Persistence Active",
-                ),
-                tr(
-                    loc,
-                    "开机自动恢复上限 (98-selandia-battery-threshold.conf)",
-                    "Persist threshold across boots",
-                ),
+                tr(loc, "开机持久化已启用", "Boot Persistence Active"),
                 tr(
                     loc,
                     "电源键与笔记本合盖策略 (logind)",

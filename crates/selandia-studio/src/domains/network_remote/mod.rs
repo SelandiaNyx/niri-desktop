@@ -20,8 +20,9 @@
 //!        restart.
 //! - **Does NOT own**: Other Studio domains, `domains/mod.rs`, `search_jump.rs`, or `selandia-sys`.
 //! - **Fault-isolation & safety boundaries**: Each sub-tab owns its own vertical `ScrolledWindow`;
-//!   cross-subtab refresh callbacks (`NetSyncHooks`) are optional weak closures that never panic
-//!   or block if a sibling sub-tab is hidden.
+//!   cross-subtab refresh callbacks (`NetSyncHooks`) store `Weak<dyn Fn()>` closures so sibling
+//!   sub-tabs never form strong `Rc` retention cycles and never panic or block if a sibling is
+//!   hidden or already destroyed.
 
 pub mod bluetooth_devices;
 pub mod remote_services;
@@ -29,9 +30,10 @@ pub mod vpn_proxy_hosts;
 pub mod wifi_interfaces;
 
 use std::cell::RefCell;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use gtk4::prelude::*;
+use libadwaita::prelude::*;
 use selandia_design::tr;
 use selandia_ipc::UiLocale;
 
@@ -42,10 +44,10 @@ use crate::domains::{
 };
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
-type VoidHook = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+type VoidHook = Rc<RefCell<Option<Weak<dyn Fn()>>>>;
 
 /// Weakly coupled refresh callbacks keeping active interfaces, saved profiles, and VPN/WireGuard
-/// views synchronized across Sub-tab 1 and Sub-tab 2.
+/// views synchronized across Sub-tab 1 and Sub-tab 2 without creating strong `Rc` cycles.
 #[derive(Clone, Default)]
 pub(super) struct NetSyncHooks {
     pub refresh_interfaces: VoidHook,
@@ -55,25 +57,113 @@ pub(super) struct NetSyncHooks {
 
 impl NetSyncHooks {
     pub fn trigger_interfaces(&self) {
-        let cb = self.refresh_interfaces.borrow().clone();
+        let cb = self
+            .refresh_interfaces
+            .borrow()
+            .as_ref()
+            .and_then(Weak::upgrade);
         if let Some(f) = cb {
             f();
         }
     }
 
     pub fn trigger_profiles(&self) {
-        let cb = self.refresh_profiles.borrow().clone();
+        let cb = self
+            .refresh_profiles
+            .borrow()
+            .as_ref()
+            .and_then(Weak::upgrade);
         if let Some(f) = cb {
             f();
         }
     }
 
     pub fn trigger_vpn(&self) {
-        let cb = self.refresh_vpn.borrow().clone();
+        let cb = self.refresh_vpn.borrow().as_ref().and_then(Weak::upgrade);
         if let Some(f) = cb {
             f();
         }
     }
+}
+
+/// Show a calm `Suggested`-appearance confirmation dialog for reversible privileged changes.
+/// Keeps red `Destructive` styling strictly reserved for disruptive or irreversible actions.
+pub(super) fn confirm_suggested<F, C>(
+    parent: Option<&impl IsA<gtk4::Widget>>,
+    heading: &str,
+    body: &str,
+    accept_label: &str,
+    locale: UiLocale,
+    on_confirm: F,
+    on_cancel: C,
+) where
+    F: FnOnce() + 'static,
+    C: FnOnce() + 'static,
+{
+    let dialog = libadwaita::AlertDialog::builder()
+        .heading(heading)
+        .body(body)
+        .build();
+    dialog.add_response("cancel", tr(locale, "取消", "Cancel"));
+    dialog.add_response("confirm", accept_label);
+    dialog.set_response_appearance("confirm", libadwaita::ResponseAppearance::Suggested);
+    dialog.set_default_response(Some("cancel"));
+    dialog.set_close_response("cancel");
+
+    let confirm_slot = Rc::new(RefCell::new(Some(on_confirm)));
+    let cancel_slot = Rc::new(RefCell::new(Some(on_cancel)));
+    let confirm_cb = Rc::clone(&confirm_slot);
+    let cancel_cb = Rc::clone(&cancel_slot);
+    dialog.connect_response(None, move |_dlg, response| {
+        if response == "confirm" {
+            if let Some(f) = confirm_cb.borrow_mut().take() {
+                f();
+            }
+        } else if let Some(c) = cancel_cb.borrow_mut().take() {
+            c();
+        }
+    });
+    dialog.present(parent);
+}
+
+/// Show a `Destructive`-appearance confirmation dialog with an explicit cancel callback
+/// (useful for `gtk4::Switch` controls that must revert state when the user dismisses).
+pub(super) fn confirm_destructive_with_cancel<F, C>(
+    parent: Option<&impl IsA<gtk4::Widget>>,
+    heading: &str,
+    body: &str,
+    accept_label: &str,
+    locale: UiLocale,
+    on_confirm: F,
+    on_cancel: C,
+) where
+    F: FnOnce() + 'static,
+    C: FnOnce() + 'static,
+{
+    let dialog = libadwaita::AlertDialog::builder()
+        .heading(heading)
+        .body(body)
+        .build();
+    dialog.add_response("cancel", tr(locale, "取消", "Cancel"));
+    dialog.add_response("confirm", accept_label);
+    dialog.set_response_appearance("confirm", libadwaita::ResponseAppearance::Destructive);
+    dialog.set_default_response(Some("cancel"));
+    dialog.set_close_response("cancel");
+
+    let confirm_slot = Rc::new(RefCell::new(Some(on_confirm)));
+    let cancel_slot = Rc::new(RefCell::new(Some(on_cancel)));
+    let confirm_cb = Rc::clone(&confirm_slot);
+    let cancel_cb = Rc::clone(&cancel_slot);
+    dialog.connect_response(None, move |_dlg, response| {
+        if response == "confirm" {
+            if let Some(f) = confirm_cb.borrow_mut().take() {
+                f();
+            }
+        } else if let Some(c) = cancel_cb.borrow_mut().take() {
+            c();
+        }
+    });
+    dialog.present(parent);
 }
 
 pub(super) fn subtab_labels(loc: UiLocale) -> [(&'static str, &'static str, &'static str); 4] {
@@ -430,6 +520,53 @@ mod tests {
                     "copy audit failed ({ipc_loc}): {extra:?}"
                 );
             }
+            let (p4, pdns, p6) = wifi_interfaces::iface_label_prefixes(ipc_loc);
+            for p in [p4, pdns, p6] {
+                assert_eq!(
+                    validate_single_language_copy(des_loc, p),
+                    Ok(()),
+                    "prefix audit failed ({ipc_loc}): {p:?}"
+                );
+            }
+            if ipc_loc == UiLocale::EnUs {
+                assert!(!p4.contains('：') && !pdns.contains('：') && !p6.contains('：'));
+            }
         }
+    }
+
+    #[test]
+    fn vpn_active_count_uses_deduplicated_union_across_kernel_wg_and_nm_profiles() {
+        let wg = vec![selandia_sys::WireGuardInterfaceInfo {
+            interface: "wg0".into(),
+            operstate: "up".into(),
+            listen_port: Some(51820),
+            public_key: None,
+            peers: Vec::new(),
+            telemetry_limited: true,
+        }];
+        let nm = vec![
+            selandia_sys::NmSavedConnection {
+                uuid: "1111".into(),
+                name: "Office OpenVPN".into(),
+                conn_type: "vpn".into(),
+                device: Some("tun0".into()),
+                state: Some("activated".into()),
+                autoconnect: false,
+                is_active: true,
+                is_vpn_or_tunnel: true,
+            },
+            selandia_sys::NmSavedConnection {
+                uuid: "2222".into(),
+                name: "wg0-nm".into(),
+                conn_type: "wireguard".into(),
+                device: Some("wg0".into()),
+                state: Some("activated".into()),
+                autoconnect: true,
+                is_active: true,
+                is_vpn_or_tunnel: true,
+            },
+        ];
+        // wg0 (kernel + NM) counts once, plus tun0 (OpenVPN) -> 2 active tunnels.
+        assert_eq!(vpn_proxy_hosts::count_active_vpn_tunnels(&wg, &nm), 2);
     }
 }

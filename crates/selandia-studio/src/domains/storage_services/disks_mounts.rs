@@ -33,7 +33,7 @@ use crate::domains::{
 use crate::i18n_helpers::format_bytes_compact;
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
-use super::RefreshSlot;
+use super::{RefreshSlot, RefreshWeakSlot};
 
 /// Build `"storage-mounts"` (mounted partitions, NVMe thermals, UDisks2 removable drives).
 pub(super) fn build_mounts_card(
@@ -79,6 +79,7 @@ pub(super) fn build_mounts_card(
     disk_body.append(&storage_status);
 
     let refresh_storage_slot: RefreshSlot = Rc::new(std::cell::RefCell::new(None));
+    let refresh_storage_weak: RefreshWeakSlot = Rc::downgrade(&refresh_storage_slot);
     populate_storage_ui(
         &mounts_box,
         &thermals_box,
@@ -87,7 +88,7 @@ pub(super) fn build_mounts_card(
         runtime,
         &storage_status,
         coord,
-        &refresh_storage_slot,
+        &refresh_storage_weak,
         loc,
     );
 
@@ -99,8 +100,11 @@ pub(super) fn build_mounts_card(
         let r_box = removable_box;
         let st_lbl = storage_status;
         let h_badge = hero_badge.clone();
-        let slot_r = Rc::clone(&refresh_storage_slot);
+        let btn_rf = refresh_storage_btn.clone();
+        let slot_r = refresh_storage_weak;
         Rc::new(move || {
+            btn_rf.set_sensitive(false);
+            let btn_done = btn_rf.clone();
             let rt_c = rt.clone();
             let coord_done = coord_c.clone();
             let m_done = m_box.clone();
@@ -108,12 +112,21 @@ pub(super) fn build_mounts_card(
             let r_done = r_box.clone();
             let st_done = st_lbl.clone();
             let h_done = h_badge.clone();
-            let slot_done = Rc::clone(&slot_r);
+            let slot_done = slot_r.clone();
             coord_c.spawn_scoped(&rt, probe_storage_overview(), move |ov| {
-                h_done.set_text(&match loc {
-                    UiLocale::ZhCn => format!("{} 个挂载分区", ov.mounts.len()),
-                    UiLocale::EnUs => format!("{} Active Mounts", ov.mounts.len()),
-                });
+                btn_done.set_sensitive(true);
+                // Preserve the trailing `"· M Units"` half of Domain 7's hero badge.
+                let prev = h_done.text().to_string();
+                let unit_suffix = prev.split(" · ").nth(1);
+                let mount_head = match loc {
+                    UiLocale::ZhCn => format!("{} 个分区", ov.mounts.len()),
+                    UiLocale::EnUs => format!("{} Mounts", ov.mounts.len()),
+                };
+                let next_badge = match unit_suffix {
+                    Some(sfx) => format!("{mount_head} · {sfx}"),
+                    None => mount_head,
+                };
+                h_done.set_text(&next_badge);
                 populate_storage_ui(
                     &m_done,
                     &t_done,
@@ -129,6 +142,12 @@ pub(super) fn build_mounts_card(
         })
     };
     *refresh_storage_slot.borrow_mut() = Some(Rc::clone(&refresh_storage));
+    {
+        let slot_clear = Rc::clone(&refresh_storage_slot);
+        disk_card.connect_destroy(move |_| {
+            *slot_clear.borrow_mut() = None;
+        });
+    }
     {
         let ref_fn = Rc::clone(&refresh_storage);
         refresh_storage_btn.connect_clicked(move |_| ref_fn());
@@ -146,18 +165,27 @@ fn populate_storage_ui(
     rt: &StudioRuntime,
     status_lbl: &gtk4::Label,
     coord: &DomainCoordinator,
-    storage_refresh_slot: &RefreshSlot,
+    storage_refresh_slot: &RefreshWeakSlot,
     locale: UiLocale,
 ) {
     clear_box_children(mounts_box);
     clear_box_children(thermals_box);
     clear_box_children(removable_box);
 
-    for sensor in ov.nvme_thermals.iter().take(4) {
+    const MAX_NVME_PILLS: usize = 4;
+    for sensor in ov.nvme_thermals.iter().take(MAX_NVME_PILLS) {
         let pill = gtk4::Label::new(Some(&format!("NVMe {:.0}°C", sensor.temp_c)));
         pill.add_css_class("nyx-badge");
         pill.add_css_class("nyx-tabular");
+        pill.set_tooltip_text(Some(&format!("{} · {}", sensor.subsystem, sensor.label)));
         thermals_box.append(&pill);
+    }
+    if ov.nvme_thermals.len() > MAX_NVME_PILLS {
+        let extra = ov.nvme_thermals.len() - MAX_NVME_PILLS;
+        let more = gtk4::Label::new(Some(&format!("+{extra}")));
+        more.add_css_class("nyx-badge");
+        more.add_css_class("nyx-tabular");
+        thermals_box.append(&more);
     }
 
     if ov.mounts.is_empty() {
@@ -181,6 +209,8 @@ fn populate_storage_ui(
             m_lbl.add_css_class("nyx-user-content");
             m_lbl.set_halign(gtk4::Align::Start);
             m_lbl.set_hexpand(true);
+            m_lbl.set_tooltip_text(Some(&mp_str));
+            configure_ellipsize(&m_lbl, 38);
 
             let v_lbl = gtk4::Label::new(Some(&format!(
                 "{} / {} ({:.0}%)",
@@ -194,6 +224,7 @@ fn populate_storage_ui(
 
             let pb = gtk4::ProgressBar::new();
             pb.add_css_class("nyx-meter");
+            pb.update_property(&[gtk4::accessible::Property::Label(&mp_str)]);
             if d.usage_percent >= 96.0 {
                 pb.add_css_class("err");
             } else if d.usage_percent >= 90.0 {
@@ -224,11 +255,18 @@ fn populate_storage_ui(
             let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
             row.add_css_class("nyx-subcard");
 
-            let dev_lbl = gtk4::Label::new(Some(&rem.block_device));
+            let display_name = if rem.label.trim().is_empty() {
+                rem.block_device.clone()
+            } else {
+                format!("{} ({})", rem.label.trim(), rem.block_device)
+            };
+            let dev_lbl = gtk4::Label::new(Some(&display_name));
             dev_lbl.add_css_class("nyx-nav-title");
             dev_lbl.add_css_class("nyx-user-content");
             dev_lbl.set_halign(gtk4::Align::Start);
             dev_lbl.set_hexpand(true);
+            dev_lbl.set_tooltip_text(Some(&display_name));
+            configure_ellipsize(&dev_lbl, 38);
 
             let sz_badge = gtk4::Label::new(Some(&format_bytes_compact(rem.size_bytes)));
             sz_badge.add_css_class("nyx-badge");
@@ -261,71 +299,105 @@ fn populate_storage_ui(
             set_pointer(&act_btn);
 
             let dev_path = rem.block_device.clone();
+            let dev_title = display_name;
             let rt_c = rt.clone();
             let st_c = status_lbl.clone();
             let coord_c = coord.clone();
-            let slot_c = Rc::clone(storage_refresh_slot);
+            let slot_c = storage_refresh_slot.clone();
             act_btn.connect_clicked(move |btn| {
                 if rt_c.read_only_mode {
                     return;
                 }
-                btn.set_sensitive(false);
-                let btn_done = btn.clone();
+                let btn_run = btn.clone();
                 let dev = dev_path.clone();
-                let st_done = st_c.clone();
-                let coord_done = coord_c.clone();
-                let slot_done = Rc::clone(&slot_c);
-                rt_c.spawn_on_main(
-                    async move {
-                        if is_mounted {
-                            udisks2_unmount_removable(&dev)
-                                .await
-                                .map(|()| None)
-                                .map_err(|e| e.to_string())
-                        } else {
-                            udisks2_mount_removable(&dev)
-                                .await
-                                .map(Some)
-                                .map_err(|e| e.to_string())
-                        }
-                    },
-                    move |res| {
-                        btn_done.set_sensitive(true);
-                        match res {
-                            Ok(Some(mp)) => {
-                                let msg = match locale {
-                                    UiLocale::ZhCn => format!("已挂载到 {mp}"),
-                                    UiLocale::EnUs => format!("Mounted at {mp}"),
-                                };
-                                st_done.set_text(&msg);
-                                coord_done.toast(&msg);
-                                if let Some(ref f) = *slot_done.borrow() {
-                                    f();
+                let rt_run = rt_c.clone();
+                let st_run = st_c.clone();
+                let coord_run = coord_c.clone();
+                let slot_run = slot_c.clone();
+                let do_op = move || {
+                    btn_run.set_sensitive(false);
+                    let btn_done = btn_run.clone();
+                    let st_done = st_run.clone();
+                    let coord_done = coord_run.clone();
+                    let slot_done = slot_run.clone();
+                    coord_run.spawn_scoped(
+                        &rt_run,
+                        async move {
+                            if is_mounted {
+                                udisks2_unmount_removable(&dev)
+                                    .await
+                                    .map(|()| None)
+                                    .map_err(|e| e.to_string())
+                            } else {
+                                udisks2_mount_removable(&dev)
+                                    .await
+                                    .map(Some)
+                                    .map_err(|e| e.to_string())
+                            }
+                        },
+                        move |res| {
+                            btn_done.set_sensitive(true);
+                            match res {
+                                Ok(Some(mp)) => {
+                                    let msg = match locale {
+                                        UiLocale::ZhCn => format!("已挂载到 {mp}"),
+                                        UiLocale::EnUs => format!("Mounted at {mp}"),
+                                    };
+                                    st_done.set_text(&msg);
+                                    coord_done.toast(&msg);
+                                    if let Some(slot) = slot_done.upgrade()
+                                        && let Some(ref f) = *slot.borrow()
+                                    {
+                                        f();
+                                    }
+                                }
+                                Ok(None) => {
+                                    let msg = tr(
+                                        locale,
+                                        "已安全卸载移动设备。",
+                                        "Device ejected safely.",
+                                    );
+                                    st_done.set_text(msg);
+                                    coord_done.toast(msg);
+                                    if let Some(slot) = slot_done.upgrade()
+                                        && let Some(ref f) = *slot.borrow()
+                                    {
+                                        f();
+                                    }
+                                }
+                                Err(err) => {
+                                    let msg = match locale {
+                                        UiLocale::ZhCn => format!("移动设备操作失败：{err}"),
+                                        UiLocale::EnUs => {
+                                            format!("Removable drive action failed: {err}")
+                                        }
+                                    };
+                                    st_done.set_text(&msg);
+                                    coord_done.toast(&msg);
                                 }
                             }
-                            Ok(None) => {
-                                let msg = tr(
-                                    locale,
-                                    "已安全卸载移动设备。",
-                                    "Device ejected safely.",
-                                );
-                                st_done.set_text(msg);
-                                coord_done.toast(msg);
-                                if let Some(ref f) = *slot_done.borrow() {
-                                    f();
-                                }
-                            }
-                            Err(err) => {
-                                let msg = match locale {
-                                    UiLocale::ZhCn => format!("移动设备操作失败：{err}"),
-                                    UiLocale::EnUs => format!("Removable drive action failed: {err}"),
-                                };
-                                st_done.set_text(&msg);
-                                coord_done.toast(&msg);
-                            }
-                        }
-                    },
-                );
+                        },
+                    );
+                };
+                if is_mounted {
+                    let heading = match locale {
+                        UiLocale::ZhCn => format!("卸载并安全弹出 {dev_title}？"),
+                        UiLocale::EnUs => format!("Unmount & Eject {dev_title}?"),
+                    };
+                    confirm_destructive(
+                        Some(btn),
+                        &heading,
+                        tr(
+                            locale,
+                            "请确认没有正在进行的文件拷贝或打开的文件，卸载后即可安全拔出设备。是否继续？",
+                            "Make sure no files are actively being written to this drive before unmounting. Continue?",
+                        ),
+                        tr(locale, "安全弹出", "Eject"),
+                        do_op,
+                    );
+                } else {
+                    do_op();
+                }
             });
 
             row.append(&dev_lbl);
@@ -432,7 +504,10 @@ pub(super) fn build_smart_fstab_card(
         let d_box = drives_box;
         let f_box = fstab_box;
         let badge = summary_badge;
+        let btn_rf = refresh_btn.clone();
         Rc::new(move || {
+            btn_rf.set_sensitive(false);
+            let btn_done = btn_rf.clone();
             let d_done = d_box.clone();
             let f_done = f_box.clone();
             let badge_done = badge.clone();
@@ -440,6 +515,7 @@ pub(super) fn build_smart_fstab_card(
                 &rt,
                 async move { tokio::join!(probe_block_devices_health(), probe_fstab_mounts()) },
                 move |(health, fstab)| {
+                    btn_done.set_sensitive(true);
                     set_badge_state(
                         &badge_done,
                         BadgeKind::Ok,
@@ -796,8 +872,8 @@ pub(super) fn build_cleaner_card(
     thumb_pane.add_css_class("nyx-subcard");
     let thumb_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
     thumb_col.set_hexpand(true);
-    let thumb_title =
-        gtk4::Label::new(Some(tr(loc, "缩略图缓存 (~/.cache/thumbnails)", "Thumbnail Cache")));
+    let thumb_title = gtk4::Label::new(Some(tr(loc, "缩略图缓存", "Thumbnail Cache")));
+    thumb_title.set_tooltip_text(Some("~/.cache/thumbnails"));
     thumb_title.add_css_class("nyx-nav-title");
     thumb_title.set_halign(gtk4::Align::Start);
     let thumb_sub = gtk4::Label::new(Some(&format_cache_stat(
@@ -820,8 +896,8 @@ pub(super) fn build_cleaner_card(
     trash_pane.add_css_class("nyx-subcard");
     let trash_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
     trash_col.set_hexpand(true);
-    let trash_title =
-        gtk4::Label::new(Some(tr(loc, "用户回收站 (~/.local/share/Trash)", "Recycle Trash")));
+    let trash_title = gtk4::Label::new(Some(tr(loc, "用户回收站", "Recycle Trash")));
+    trash_title.set_tooltip_text(Some("~/.local/share/Trash"));
     trash_title.add_css_class("nyx-nav-title");
     trash_title.set_halign(gtk4::Align::Start);
     let trash_sub = gtk4::Label::new(Some(&format_cache_stat(
@@ -865,7 +941,8 @@ pub(super) fn build_cleaner_card(
             let sub_done = sub_lbl.clone();
             let badge_done = badge.clone();
             let coord_done = coord_c.clone();
-            rt.spawn_on_main(
+            coord_c.spawn_scoped(
+                &rt,
                 async move {
                     tokio::task::spawn_blocking(|| {
                         let freed =
@@ -939,7 +1016,8 @@ pub(super) fn build_cleaner_card(
                     let sub_fin = sub_done.clone();
                     let badge_fin = badge_done.clone();
                     let coord_fin = coord_done.clone();
-                    rt_bg.spawn_on_main(
+                    coord_done.spawn_scoped(
+                        &rt_bg,
                         async move {
                             tokio::task::spawn_blocking(|| {
                                 let freed = clean_user_cache(SafeCacheTarget::Trash)
