@@ -36,6 +36,7 @@ pub mod db;
 pub mod dbus_services;
 pub mod deep_kernel;
 pub mod desktop_appearance;
+pub mod desktop_modes;
 pub mod device_tree;
 pub mod flatpak_containers;
 pub mod fs_safe;

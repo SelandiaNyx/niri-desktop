@@ -17,10 +17,16 @@
 //! - Uses GTK 4.12 API floor only; zero `var(--*)` / `color-mix()` / `:root` / `@media` CSS.
 //! - Never auto-opens URLs returned by QR scanning.
 //! - Never spawns a background daemon or modifies compositor config files.
+//! - Calls `glib::set_prgname(Some("selandia-capture"))` before `gtk4::init()` so Wayland
+//!   `app_id` matches Niri floating window rules even when invoked through a renamed symlink.
+//! - Runs OCR and QR subprocesses strictly off the GTK main thread via `gio::spawn_blocking` with
+//!   an RAII [`ScanInFlightGuard`] so clicking OCR/QR never freezes dragging or close shortcuts.
 
 use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use cairo::{Filter, ImageSurface};
@@ -35,6 +41,61 @@ use crate::output::{
 };
 use crate::qr_scan::{format_qr_error_toast, format_qr_result_toast, scan_png_bytes_for_qr};
 use crate::theme::CaptureTheme;
+
+/// Explicit Wayland `app_id` / GLib `prgname` matching `niri/conf/windows.kdl` floating rules.
+pub const CAPTURE_PRGNAME: &str = "selandia-capture";
+
+/// Set GLib `prgname` explicitly to [`CAPTURE_PRGNAME`] before `gtk4::init()` so Niri floating
+/// window rules match reliably even when `selandia-capture` is invoked via a symlink or wrapper.
+pub fn ensure_capture_prgname() {
+    if glib::prgname().as_deref() != Some(CAPTURE_PRGNAME) {
+        glib::set_prgname(Some(CAPTURE_PRGNAME));
+    }
+}
+
+/// Thread-safe RAII in-flight guard preventing overlapping async OCR/QR worker invocations.
+#[derive(Debug, Clone, Default)]
+pub struct ScanInFlightGuard {
+    busy: Arc<AtomicBool>,
+}
+
+/// RAII token that clears [`ScanInFlightGuard`] automatically on drop (including early returns).
+pub struct ScanInFlightPermit {
+    busy: Arc<AtomicBool>,
+}
+
+impl ScanInFlightGuard {
+    /// Create an idle guard (`is_busy() == false`).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Return `true` when an async OCR/QR scan is currently running.
+    pub fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::Acquire)
+    }
+
+    /// Attempt to acquire the single active scan slot without blocking.
+    pub fn try_acquire(&self) -> Option<ScanInFlightPermit> {
+        if self
+            .busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            Some(ScanInFlightPermit {
+                busy: Arc::clone(&self.busy),
+            })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for ScanInFlightPermit {
+    fn drop(&mut self) {
+        self.busy.store(false, Ordering::Release);
+    }
+}
 
 /// Minimum floating sticker opacity (`25%`).
 pub const PIN_OPACITY_MIN: f64 = 0.25;
@@ -204,6 +265,7 @@ pub fn run_pin_window(
     source_name: Option<&str>,
     initial: PinViewState,
 ) -> Result<CaptureResult, CaptureError> {
+    ensure_capture_prgname();
     gtk4::init().map_err(|_| CaptureError::NoDisplay)?;
     let display = gdk4::Display::default().ok_or(CaptureError::NoDisplay)?;
     let capture_theme = CaptureTheme::load_active();
@@ -284,6 +346,17 @@ pub fn run_pin_window(
     overlay.add_overlay(&badge_label);
 
     let toast_gen = Rc::new(Cell::new(0_u64));
+    let show_badge_sticky = {
+        let lbl = badge_label.clone();
+        let seq = Rc::clone(&toast_gen);
+        Rc::new(move |msg: &str| {
+            // Bump generation so any earlier auto-hide timer cannot clear the sticky status badge.
+            let ticket = seq.get().wrapping_add(1);
+            seq.set(ticket);
+            lbl.set_text(msg);
+            lbl.set_visible(true);
+        })
+    };
     let show_badge = {
         let lbl = badge_label.clone();
         let seq = Rc::clone(&toast_gen);
@@ -299,6 +372,16 @@ pub fn run_pin_window(
                     lbl_hide.set_visible(false);
                 }
             });
+        })
+    };
+    let scan_guard = ScanInFlightGuard::new();
+    let scan_buttons: Rc<RefCell<Vec<gtk4::Button>>> = Rc::new(RefCell::new(Vec::new()));
+    let set_scan_buttons_sensitive = {
+        let btns = Rc::clone(&scan_buttons);
+        Rc::new(move |sensitive: bool| {
+            for b in btns.borrow().iter() {
+                b.set_sensitive(sensitive);
+            }
         })
     };
 
@@ -359,62 +442,107 @@ pub fn run_pin_window(
     let do_ocr = {
         let bytes = Rc::clone(&png_cache);
         let badge = Rc::clone(&show_badge);
+        let badge_sticky = Rc::clone(&show_badge_sticky);
         let counters = Rc::clone(&outcome);
-        Rc::new(move || match run_ocr_on_png_bytes(&bytes, None, true) {
-            Ok(ocr) => {
-                let count = ocr.text.chars().count();
-                {
-                    let mut c = counters.borrow_mut();
-                    c.copied_ocr_text |= ocr.copied_to_clipboard;
-                    c.ocr_language = Some(ocr.language_used.clone());
-                    c.ocr_text = Some(ocr.text);
+        let guard = scan_guard.clone();
+        let set_btns = Rc::clone(&set_scan_buttons_sensitive);
+        Rc::new(move || {
+            let Some(permit) = guard.try_acquire() else {
+                badge(tr(locale, "正在识别，请稍候…", "Scanning, please wait..."));
+                return;
+            };
+            set_btns(false);
+            badge_sticky(tr(locale, "识别中…", "Scanning..."));
+            let png_owned = bytes.as_ref().clone();
+            let badge_done = Rc::clone(&badge);
+            let counters_done = Rc::clone(&counters);
+            let set_btns_done = Rc::clone(&set_btns);
+            glib::MainContext::default().spawn_local(async move {
+                let res = gio::spawn_blocking(move || run_ocr_on_png_bytes(&png_owned, None, true))
+                    .await;
+                drop(permit);
+                set_btns_done(true);
+                match res {
+                    Ok(Ok(ocr)) => {
+                        let count = ocr.text.chars().count();
+                        {
+                            let mut c = counters_done.borrow_mut();
+                            c.copied_ocr_text |= ocr.copied_to_clipboard;
+                            c.ocr_language = Some(ocr.language_used.clone());
+                            c.ocr_text = Some(ocr.text);
+                        }
+                        let msg = if count == 0 {
+                            tr(locale, "未识别到文字", "No text recognized").to_string()
+                        } else if ocr.copied_to_clipboard {
+                            match locale {
+                                UiLocale::ZhCn => format!("已复制 {count} 字"),
+                                UiLocale::EnUs => format!("Copied {count} chars"),
+                            }
+                        } else {
+                            match locale {
+                                UiLocale::ZhCn => format!("已识别 {count} 字，剪贴板不可用"),
+                                UiLocale::EnUs => {
+                                    format!("Recognized {count} chars (clipboard unavailable)")
+                                }
+                            }
+                        };
+                        badge_done(&msg);
+                    }
+                    Ok(Err(CaptureError::MissingTool(_))) => {
+                        badge_done(tr(locale, "未检测到识字组件", "OCR tool not installed"));
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        badge_done(tr(locale, "文字识别失败", "OCR failed"));
+                    }
                 }
-                let msg = if count == 0 {
-                    tr(locale, "未识别到文字", "No text recognized").to_string()
-                } else if ocr.copied_to_clipboard {
-                    match locale {
-                        UiLocale::ZhCn => format!("已复制 {count} 字"),
-                        UiLocale::EnUs => format!("Copied {count} chars"),
-                    }
-                } else {
-                    match locale {
-                        UiLocale::ZhCn => format!("已识别 {count} 字，剪贴板不可用"),
-                        UiLocale::EnUs => format!("Recognized {count} chars (clipboard unavailable)"),
-                    }
-                };
-                badge(&msg);
-            }
-            Err(CaptureError::MissingTool(_)) => {
-                badge(tr(
-                    locale,
-                    "未检测到识字组件",
-                    "OCR tool not installed",
-                ));
-            }
-            Err(_) => {
-                badge(tr(locale, "文字识别失败", "OCR failed"));
-            }
+            });
         })
     };
 
     let do_qr = {
         let bytes = Rc::clone(&png_cache);
         let badge = Rc::clone(&show_badge);
+        let badge_sticky = Rc::clone(&show_badge_sticky);
         let counters = Rc::clone(&outcome);
-        Rc::new(move || match scan_png_bytes_for_qr(&bytes, true) {
-            Ok(res) => {
-                if let Some(primary) = res.primary() {
-                    let mut c = counters.borrow_mut();
-                    c.qr_text = Some(primary.preferred_copy_text().to_string());
-                    c.qr_kind = Some(primary.kind_slug().to_string());
-                    c.qr_summary = Some(primary.summary(locale));
-                    c.copied_qr_text |= res.copied_to_clipboard;
+        let guard = scan_guard;
+        let set_btns = set_scan_buttons_sensitive;
+        Rc::new(move || {
+            let Some(permit) = guard.try_acquire() else {
+                badge(tr(locale, "正在识别，请稍候…", "Scanning, please wait..."));
+                return;
+            };
+            set_btns(false);
+            badge_sticky(tr(locale, "扫码中…", "Scanning..."));
+            let png_owned = bytes.as_ref().clone();
+            let badge_done = Rc::clone(&badge);
+            let counters_done = Rc::clone(&counters);
+            let set_btns_done = Rc::clone(&set_btns);
+            glib::MainContext::default().spawn_local(async move {
+                let res = gio::spawn_blocking(move || scan_png_bytes_for_qr(&png_owned, true)).await;
+                drop(permit);
+                set_btns_done(true);
+                match res {
+                    Ok(Ok(qr)) => {
+                        if let Some(primary) = qr.primary() {
+                            let mut c = counters_done.borrow_mut();
+                            c.qr_text = Some(primary.preferred_copy_text().to_string());
+                            c.qr_kind = Some(primary.kind_slug().to_string());
+                            c.qr_summary = Some(primary.summary(locale));
+                            c.copied_qr_text |= qr.copied_to_clipboard;
+                        }
+                        badge_done(&format_qr_result_toast(locale, &qr));
+                    }
+                    Ok(Err(err)) => {
+                        badge_done(&format_qr_error_toast(locale, &err));
+                    }
+                    Err(_) => {
+                        badge_done(&format_qr_error_toast(
+                            locale,
+                            &CaptureError::CommandFailed("worker aborted".into()),
+                        ));
+                    }
                 }
-                badge(&format_qr_result_toast(locale, &res));
-            }
-            Err(err) => {
-                badge(&format_qr_error_toast(locale, &err));
-            }
+            });
         })
     };
 
@@ -498,6 +626,8 @@ pub fn run_pin_window(
         let f = Rc::clone(&do_qr);
         qr_btn.connect_clicked(move |_| f());
     }
+    scan_buttons.borrow_mut().push(ocr_btn.clone());
+    scan_buttons.borrow_mut().push(qr_btn.clone());
 
     let close_btn = make_pin_btn(
         "✕",
@@ -732,6 +862,9 @@ pub fn collect_pin_ui_copy(locale: UiLocale) -> Vec<String> {
         tr(locale, "无可用保存目录", "No save directory available").to_string(),
         tr(locale, "已保存图片", "Image saved").to_string(),
         tr(locale, "保存失败", "Save failed").to_string(),
+        tr(locale, "识别中…", "Scanning...").to_string(),
+        tr(locale, "扫码中…", "Scanning...").to_string(),
+        tr(locale, "正在识别，请稍候…", "Scanning, please wait...").to_string(),
         tr(locale, "未识别到文字", "No text recognized").to_string(),
         tr(locale, "未检测到识字组件", "OCR tool not installed").to_string(),
         tr(locale, "文字识别失败", "OCR failed").to_string(),
@@ -814,6 +947,60 @@ mod tests {
         assert_eq!(st.window_dimensions(320, 200), (640, 400));
         let tiny = PinViewState::new(1.0, 0.25);
         assert_eq!(tiny.window_dimensions(80, 40), (PIN_MIN_WINDOW_PX, PIN_MIN_WINDOW_PX));
+    }
+
+    #[test]
+    fn ensure_capture_prgname_sets_exact_niri_rule_id() {
+        ensure_capture_prgname();
+        assert_eq!(glib::prgname().as_deref(), Some(CAPTURE_PRGNAME));
+        // Idempotent second call keeps the exact same prgname.
+        ensure_capture_prgname();
+        assert_eq!(glib::prgname().as_deref(), Some(CAPTURE_PRGNAME));
+    }
+
+    #[test]
+    fn scan_in_flight_guard_blocks_overlap_and_releases_on_drop() {
+        let guard = ScanInFlightGuard::new();
+        assert!(!guard.is_busy());
+
+        let permit = guard.try_acquire().expect("first acquire must succeed");
+        assert!(guard.is_busy());
+        assert!(guard.try_acquire().is_none());
+
+        drop(permit);
+        assert!(!guard.is_busy());
+
+        // Subsequent acquire succeeds after RAII release.
+        let permit2 = guard.try_acquire().expect("re-acquire after drop must succeed");
+        assert!(guard.is_busy());
+        drop(permit2);
+        assert!(!guard.is_busy());
+    }
+
+    #[test]
+    fn scan_in_flight_guard_allows_exactly_one_concurrent_thread() {
+        let guard = ScanInFlightGuard::new();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let wins = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let g = guard.clone();
+            let b = Arc::clone(&barrier);
+            let w = Arc::clone(&wins);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                if let Some(_permit) = g.try_acquire() {
+                    w.fetch_add(1, Ordering::AcqRel);
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(wins.load(Ordering::Acquire), 1);
+        assert!(!guard.is_busy());
     }
 
     #[test]

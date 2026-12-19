@@ -9,9 +9,11 @@
 //! - [`quick_tiles`]: Card 2 (`"home-quick"`) 2×4 quick-control tiles, wireless battery status
 //!   chip, 4-tile live Wave 1–2 subsystem telemetry strip (`VPN`, `System Proxy`, `Echo-Cancel`,
 //!   `Systemd Timers`), and Card 3 (`"home-launchpad"`) plain-language domain shortcuts.
+//! - [`modes_card`]: `"home-modes"` 1-click desktop scene switcher (`Focus / Gaming /
+//!   Presentation / Eco`) with atomic pre-mode snapshot Undo.
 //!
 //! **Card IDs & `Ctrl+K` Anchors**: Preserves all 4 registered anchors (`"home-overview"`,
-//! `"home-autofix"`, `"home-quick"`, `"home-launchpad"`).
+//! `"home-autofix"`, `"home-quick"`, `"home-launchpad"`) and adds `"home-modes"`.
 //! **Writes & Fault Isolation (Rules 1, 2, 3)**: Read-only probes run off-thread inside
 //! `DomainCoordinator::spawn_scoped` with explicit timeouts and never mutate system configs;
 //! mutating controls honor `runtime.read_only_mode` and require explicit `confirm_destructive` +
@@ -19,6 +21,7 @@
 
 pub mod auto_fixes;
 pub mod hero_overview;
+pub mod modes_card;
 pub mod quick_tiles;
 
 use gtk4::prelude::*;
@@ -70,6 +73,11 @@ pub fn build_home_dashboard_domain(
     let (ov_card, ov_body) = hero_overview::build_overview_card(runtime, initial, coord, loc);
     coord.register_card("home-overview", &scroller, &ov_card);
     page.append(&ov_card);
+
+    // Quick Scene Modes ("home-modes"): 1-click Focus / Gaming / Presentation / Eco + Undo
+    let modes_card = modes_card::build_desktop_modes_card(runtime, coord, loc);
+    coord.register_card("home-modes", &scroller, &modes_card);
+    page.append(&modes_card);
 
     // Card 2: Quick Controls ("home-quick") + Wave 1-2 Deep Cockpit Status Strip
     let quick = quick_tiles::build_quick_controls_card(runtime, initial, coord, loc);

@@ -9,7 +9,7 @@
 //! Does NOT own screencopy transport (`selandia-wayland`), CSS generation (`theme.rs`), or vector
 //! redaction kernels (`annotations.rs`).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::f64::consts::PI;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -255,6 +255,7 @@ pub fn run_region_overlay(
     snap_solver: SnapSolver,
     args: &RegionArgs,
 ) -> Result<CaptureResult, CaptureError> {
+    crate::pin_window::ensure_capture_prgname();
     gtk4::init().map_err(|_| CaptureError::NoDisplay)?;
     let display = gdk4::Display::default().ok_or(CaptureError::NoDisplay)?;
     let capture_theme = CaptureTheme::load_active();
@@ -327,6 +328,7 @@ pub fn run_edit_window(
     copy_on_save: bool,
 ) -> Result<CaptureResult, CaptureError> {
     let base_surface = load_image_file_to_surface(file_path)?;
+    crate::pin_window::ensure_capture_prgname();
     gtk4::init().map_err(|_| CaptureError::NoDisplay)?;
     let display = gdk4::Display::default().ok_or(CaptureError::NoDisplay)?;
     let capture_theme = CaptureTheme::load_active();
@@ -694,15 +696,43 @@ fn run_overlay_ui(
     toast_label.set_visible(false);
     root_overlay.add_overlay(&toast_label);
 
+    let toast_gen = Rc::new(Cell::new(0_u64));
+    let show_toast_sticky = {
+        let toast = toast_label.clone();
+        let seq = Rc::clone(&toast_gen);
+        Rc::new(move |msg: &str| {
+            // Bump generation so prior auto-hide timers cannot dismiss an active "Scanning..." pill.
+            let ticket = seq.get().wrapping_add(1);
+            seq.set(ticket);
+            toast.set_text(msg);
+            toast.set_visible(true);
+        })
+    };
     let show_toast = {
         let toast = toast_label.clone();
+        let seq = Rc::clone(&toast_gen);
         Rc::new(move |msg: &str| {
+            let ticket = seq.get().wrapping_add(1);
+            seq.set(ticket);
             toast.set_text(msg);
             toast.set_visible(true);
             let toast_hide = toast.clone();
+            let seq_hide = Rc::clone(&seq);
             glib::timeout_add_local_once(Duration::from_millis(2400), move || {
-                toast_hide.set_visible(false);
+                if seq_hide.get() == ticket {
+                    toast_hide.set_visible(false);
+                }
             });
+        })
+    };
+    let scan_guard = crate::pin_window::ScanInFlightGuard::new();
+    let scan_buttons: Rc<RefCell<Vec<gtk4::Button>>> = Rc::new(RefCell::new(Vec::new()));
+    let set_scan_buttons_sensitive = {
+        let btns = Rc::clone(&scan_buttons);
+        Rc::new(move |sensitive: bool| {
+            for b in btns.borrow().iter() {
+                b.set_sensitive(sensitive);
+            }
         })
     };
 
@@ -871,25 +901,46 @@ fn run_overlay_ui(
 
     append_toolbar_sep(&toolbar);
 
-    // Shared finish closures for 1-click OCR, QR, Pin, Copy, Save, Cancel.
+    // Shared finish closures for 1-click async OCR, async QR, Pin, Copy, Save, Cancel.
     let do_qr = {
         let st_c = Rc::clone(&state);
         let toast_c = Rc::clone(&show_toast);
+        let toast_sticky_c = Rc::clone(&show_toast_sticky);
+        let guard = scan_guard.clone();
+        let set_btns = Rc::clone(&set_scan_buttons_sensitive);
         Rc::new(move || {
+            let Some(permit) = guard.try_acquire() else {
+                toast_c(tr(locale, "正在识别，请稍候…", "Scanning, please wait..."));
+                return;
+            };
             let png_bytes = {
                 let st = st_c.borrow();
                 match st.render_final_png() {
                     Ok((b, _, _)) => b,
                     Err(_) => {
+                        drop(permit);
                         toast_c(format_ocr_render_error_toast(locale));
                         return;
                     }
                 }
             };
-            match scan_png_bytes_for_qr(&png_bytes, true) {
-                Ok(res) => toast_c(&format_qr_result_toast(locale, &res)),
-                Err(err) => toast_c(&format_qr_error_toast(locale, &err)),
-            }
+            set_btns(false);
+            toast_sticky_c(tr(locale, "扫码中…", "Scanning..."));
+            let toast_done = Rc::clone(&toast_c);
+            let set_btns_done = Rc::clone(&set_btns);
+            glib::MainContext::default().spawn_local(async move {
+                let res = gio::spawn_blocking(move || scan_png_bytes_for_qr(&png_bytes, true)).await;
+                drop(permit);
+                set_btns_done(true);
+                match res {
+                    Ok(Ok(qr)) => toast_done(&format_qr_result_toast(locale, &qr)),
+                    Ok(Err(err)) => toast_done(&format_qr_error_toast(locale, &err)),
+                    Err(_) => toast_done(&format_qr_error_toast(
+                        locale,
+                        &CaptureError::CommandFailed("worker aborted".into()),
+                    )),
+                }
+            });
         })
     };
 
@@ -941,32 +992,58 @@ fn run_overlay_ui(
     let do_ocr = {
         let st_c = Rc::clone(&state);
         let toast_c = Rc::clone(&show_toast);
+        let toast_sticky_c = Rc::clone(&show_toast_sticky);
+        let guard = scan_guard;
+        let set_btns = set_scan_buttons_sensitive;
         Rc::new(move || {
+            let Some(permit) = guard.try_acquire() else {
+                toast_c(tr(locale, "正在识别，请稍候…", "Scanning, please wait..."));
+                return;
+            };
             let (png_bytes, lang_pref) = {
                 let st = st_c.borrow();
                 match st.render_final_png() {
                     Ok((b, _, _)) => (b, st.ocr_lang.clone()),
                     Err(_e) => {
+                        drop(permit);
                         toast_c(format_ocr_render_error_toast(locale));
                         return;
                     }
                 }
             };
-            match run_ocr_on_png_bytes(&png_bytes, lang_pref.as_deref(), true) {
-                Ok(ocr) => {
-                    let count = ocr.text.chars().count();
-                    let msg = format_ocr_result_toast(
-                        locale,
-                        count,
-                        &ocr.language_used,
-                        ocr.copied_to_clipboard,
-                    );
-                    toast_c(&msg);
+            set_btns(false);
+            toast_sticky_c(tr(locale, "识别中…", "Scanning..."));
+            let toast_done = Rc::clone(&toast_c);
+            let set_btns_done = Rc::clone(&set_btns);
+            glib::MainContext::default().spawn_local(async move {
+                let res = gio::spawn_blocking(move || {
+                    run_ocr_on_png_bytes(&png_bytes, lang_pref.as_deref(), true)
+                })
+                .await;
+                drop(permit);
+                set_btns_done(true);
+                match res {
+                    Ok(Ok(ocr)) => {
+                        let count = ocr.text.chars().count();
+                        let msg = format_ocr_result_toast(
+                            locale,
+                            count,
+                            &ocr.language_used,
+                            ocr.copied_to_clipboard,
+                        );
+                        toast_done(&msg);
+                    }
+                    Ok(Err(err)) => {
+                        toast_done(&format_ocr_error_toast(locale, &err));
+                    }
+                    Err(_) => {
+                        toast_done(&format_ocr_error_toast(
+                            locale,
+                            &CaptureError::CommandFailed("worker aborted".into()),
+                        ));
+                    }
                 }
-                Err(err) => {
-                    toast_c(&format_ocr_error_toast(locale, &err));
-                }
-            }
+            });
         })
     };
 
@@ -1099,6 +1176,8 @@ fn run_overlay_ui(
         let do_qr_c = Rc::clone(&do_qr);
         qr_btn.connect_clicked(move |_| do_qr_c());
     }
+    scan_buttons.borrow_mut().push(ocr_btn.clone());
+    scan_buttons.borrow_mut().push(qr_btn.clone());
     toolbar.append(&qr_btn);
 
     let pin_btn = gtk4::Button::with_label(tr(locale, "贴图", "Pin"));
