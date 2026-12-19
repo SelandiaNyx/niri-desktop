@@ -89,7 +89,7 @@ impl StudioSupervisor {
         let running_pid = self.active_pid.load(Ordering::SeqCst);
         if should_spawn_cold_studio(running_pid, studio_window_present) {
             self.pending_forward = None;
-            if let Some(mut ch) = spawn_studio_child(tab_opt, card_id, false) {
+            if let Some(ch) = spawn_studio_child(tab_opt, card_id, false) {
                 let pid = ch.id().unwrap_or(0);
                 self.active_pid.store(pid, Ordering::SeqCst);
                 let (kill_tx, kill_rx) = oneshot::channel::<()>();
@@ -97,37 +97,13 @@ impl StudioSupervisor {
 
                 let pid_slot = Arc::clone(&self.active_pid);
                 let ui_tx_exit = self.ui_tx.clone();
-                tokio::spawn(async move {
-                    tokio::select! {
-                        _ = ch.wait() => {}
-                        res = kill_rx => {
-                            if res.is_err() {
-                                // `detach()` dropped the sender during shell restart: leave Studio
-                                // running cleanly inside `app.slice` without sending SIGTERM.
-                                return;
-                            }
-                            if pid > 0 {
-                                // SAFETY: `pid` is our live child process and has not been reaped yet.
-                                unsafe {
-                                    let _ = libc::kill(pid as libc::pid_t, libc::SIGTERM);
-                                }
-                            }
-                            let exited = tokio::time::timeout(
-                                Duration::from_millis(800),
-                                ch.wait(),
-                            )
-                            .await;
-                            if exited.is_err() {
-                                let _ = ch.kill().await;
-                                let _ = ch.wait().await;
-                            }
-                        }
-                    }
-                    let _ = pid_slot.compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst);
-                    let _ = ui_tx_exit.send(UiEvent::StudioProcessExited {
-                        pid: (pid > 0).then_some(pid),
-                    });
-                });
+                tokio::spawn(supervise_studio_child(
+                    ch,
+                    pid,
+                    pid_slot,
+                    ui_tx_exit,
+                    kill_rx,
+                ));
             } else {
                 let _ = self.ui_tx.send(UiEvent::StudioProcessExited { pid: None });
             }
@@ -163,11 +139,63 @@ impl StudioSupervisor {
     /// `selandia-shell` daemon restart (preserving `app.slice` cgroup isolation).
     pub(super) fn detach(&mut self) {
         self.pending_forward = None;
-        // Dropping `kill_tx` causes `kill_rx` to resolve with `Err(RecvError)` — check in select
-        // arm would treat `Err` as ready! Keep `kill_tx` intact only by clearing without sending,
-        // or handle `Ok(())` explicitly inside the wait task.
+        // Dropping `kill_tx` causes `kill_rx` to resolve with `Err(RecvError)`. The supervisor
+        // task explicitly keeps `ch` alive and awaits exit without sending SIGTERM/SIGKILL.
         let _ = self.kill_tx.take();
     }
+}
+
+/// Supervise a live `selandia-studio` child process until it exits or receives an explicit `Ok(())`
+/// close signal on `kill_rx`. If `kill_tx` is dropped via [`StudioSupervisor::detach`], the task
+/// disarms cancellation and waits passively so `ch` is NEVER killed on shell restart.
+async fn supervise_studio_child(
+    mut ch: Child,
+    pid: u32,
+    pid_slot: Arc<AtomicU32>,
+    ui_tx_exit: mpsc::UnboundedSender<UiEvent>,
+    kill_rx: oneshot::Receiver<()>,
+) {
+    let mut kill_rx = Some(kill_rx);
+    loop {
+        tokio::select! {
+            _ = ch.wait() => {
+                break;
+            }
+            res = async {
+                match kill_rx.as_mut() {
+                    Some(rx) => rx.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match res {
+                    Err(_) => {
+                        // `detach()` dropped `kill_tx`: disarm cancellation and keep `ch` alive
+                        // until it exits naturally (never drop `Child` with `kill_on_drop`!).
+                        kill_rx = None;
+                    }
+                    Ok(()) => {
+                        if pid > 0 {
+                            // SAFETY: `pid` is our live child process and has not been reaped yet.
+                            unsafe {
+                                let _ = libc::kill(pid as libc::pid_t, libc::SIGTERM);
+                            }
+                        }
+                        let exited =
+                            tokio::time::timeout(Duration::from_millis(800), ch.wait()).await;
+                        if exited.is_err() {
+                            let _ = ch.kill().await;
+                            let _ = ch.wait().await;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let _ = pid_slot.compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst);
+    let _ = ui_tx_exit.send(UiEvent::StudioProcessExited {
+        pid: (pid > 0).then_some(pid),
+    });
 }
 
 /// Thread-safe handle to spawn `selandia-lock` at most once and notify `WallpaperWorker` of
@@ -603,7 +631,9 @@ fn spawn_studio_child(
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .kill_on_drop(true);
+            // Never SIGKILL an isolated `selandia-studio` instance when `selandia-shell` restarts;
+            // explicit closes send SIGTERM via `supervise_studio_child`.
+            .kill_on_drop(false);
         cmd.spawn().ok()
     };
 
@@ -615,4 +645,44 @@ fn spawn_studio_child(
         return spawn_with(&fallback.program, &fallback.args);
     }
     None
+}
+
+#[cfg(test)]
+mod studio_detach_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn supervisor_detach_never_kills_live_child_even_with_kill_on_drop() {
+        let child = Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id().expect("child pid");
+        let pid_slot = Arc::new(AtomicU32::new(pid));
+        let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
+        let (kill_tx, kill_rx) = oneshot::channel();
+        let task = tokio::spawn(supervise_studio_child(
+            child,
+            pid,
+            Arc::clone(&pid_slot),
+            ui_tx,
+            kill_rx,
+        ));
+
+        // Simulate `StudioSupervisor::detach()` dropping `kill_tx` during shell restart.
+        drop(kill_tx);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        // Child MUST still be alive (`kill(pid, 0) == 0`).
+        // SAFETY: probe-only signal 0 checks existence of our own test child.
+        let alive = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        assert_eq!(alive, 0, "detach() must not SIGKILL live child pid {pid}");
+
+        // Clean up test child so no orphan remains.
+        unsafe {
+            let _ = libc::kill(pid as libc::pid_t, libc::SIGTERM);
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
 }

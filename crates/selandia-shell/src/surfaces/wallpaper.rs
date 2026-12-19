@@ -299,7 +299,7 @@ impl WallpaperSurface {
         let fallback_bg = theme_fallback_rgb(theme);
 
         if let Some(p_str) = path
-            && Path::new(p_str).is_file()
+            && !p_str.is_empty()
         {
             if let Some(cached_tex) = self
                 .texture_cache

@@ -414,6 +414,7 @@ impl NotificationDrawerSurface {
             let win_ref = window.clone();
             let search_ref = search_entry.clone();
             let dnd_focus_ref = dnd_btn.clone();
+            let clear_btn_ref = clear_btn.clone();
             let fq_ref = Rc::clone(&filter_query);
             let key_ctrl = gtk4::EventControllerKey::new();
             key_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
@@ -437,10 +438,9 @@ impl NotificationDrawerSurface {
                             let _ = dnd_focus_ref.grab_focus();
                             return glib::Propagation::Stop;
                         }
-                    } else if !matches!(
-                        keyval,
-                        gdk4::Key::Up | gdk4::Key::Down | gdk4::Key::Return | gdk4::Key::KP_Enter
-                    ) {
+                    } else if !matches!(keyval, gdk4::Key::Up | gdk4::Key::Down) {
+                        // Do not intercept Return/KP_Enter inside the filter entry so IME
+                        // candidate confirmation (e.g. Fcitx5 Pinyin) never triggers a card action.
                         return glib::Propagation::Proceed;
                     }
                 } else if keyval == gdk4::Key::Escape
@@ -473,6 +473,7 @@ impl NotificationDrawerSurface {
                     &sel_ref,
                     &scroller_ref,
                     &cards_box_ref,
+                    &clear_btn_ref,
                     &tx,
                 ) {
                     glib::Propagation::Stop
@@ -917,6 +918,7 @@ impl NotificationDrawerSurface {
                 &self.selected_card_idx,
                 &self.scroller,
                 &self.cards_box,
+                &self.clear_btn,
                 &self.ui_tx,
             );
         }
@@ -949,6 +951,7 @@ fn dispatch_notification_key(
     sel_ref: &Rc<Cell<usize>>,
     scroller: &gtk4::ScrolledWindow,
     cards_box: &gtk4::Box,
+    clear_btn: &gtk4::Button,
     tx: &UnboundedSender<UiEvent>,
 ) -> bool {
     if keyval == gdk4::Key::Escape {
@@ -1024,10 +1027,11 @@ fn dispatch_notification_key(
         return true;
     }
 
-    // `c`/`C`: clear all notifications (ignored cleanly when list is already empty)
+    // `c`/`C`: route through the exact same 2-step armed confirmation button as clicking Clear
+    // so accidental keypresses never wipe all notification history immediately.
     if keyval == gdk4::Key::c || keyval == gdk4::Key::C {
         if !rows_ref.borrow().is_empty() {
-            let _ = tx.send(UiEvent::ClearAllNotifications);
+            clear_btn.emit_clicked();
         }
         return true;
     }
@@ -1250,6 +1254,7 @@ fn sync_drawer_card_widgets(
             r.app_name.hash(&mut h);
             r.summary.hash(&mut h);
             r.body.hash(&mut h);
+            r.read.hash(&mut h);
             r.actions.hash(&mut h);
         }
     }
@@ -1418,7 +1423,9 @@ fn build_notification_card_widget(
     let close_btn = gtk4::Button::from_icon_name("window-close-symbolic");
     close_btn.add_css_class("nyx-icon-btn");
     close_btn.set_cursor_from_name(Some("pointer"));
-    close_btn.set_tooltip_text(Some(tr(loc, "移除通知", "Dismiss")));
+    let dismiss_tip = tr(loc, "移除通知", "Dismiss");
+    close_btn.set_tooltip_text(Some(dismiss_tip));
+    close_btn.update_property(&[gtk4::accessible::Property::Label(dismiss_tip)]);
     {
         let db_id = notif.id;
         let ext_id = notif.external_id;

@@ -56,9 +56,15 @@ pub fn surface_is_frame_preparing(window: &gtk4::ApplicationWindow) -> bool {
     timings.is_some_and(|t| !t.is_complete() && t.result() == gdk4::FrameResult::Preparing)
 }
 
+/// Upper bound on `24ms` retries while waiting for an incomplete frame (~1.06s).
+const MAX_FRAME_WAIT_RETRIES: u8 = 44;
+/// Hard upper bound on `24ms` retries while `GDK_FRAME_PREPARING` remains stuck (~3.0s) so
+/// DPMS-off or unplugged monitors can never spin the main loop forever.
+const MAX_PREPARING_WAIT_RETRIES: u8 = 125;
+
 /// Hide `win` cleanly only once no Wayland frame is in-flight (`!surface_has_incomplete_frame`),
-/// deferring up to ~1.5s (and always deferring while `GDK_FRAME_PREPARING`) if a frame is active.
-/// In headless unit tests without an active frame clock, hides synchronously.
+/// deferring up to ~1.06s for incomplete frames and ~3.0s for stuck `GDK_FRAME_PREPARING`.
+/// In headless unit tests without an active frame clock or unmapped surfaces, hides synchronously.
 pub fn unmap_window_when_frame_idle<V, F>(
     win: gtk4::ApplicationWindow,
     still_valid: V,
@@ -79,13 +85,31 @@ pub fn unmap_window_when_frame_idle<V, F>(
         if !still_valid() {
             return;
         }
+        if !win.is_mapped() {
+            if win.is_visible() {
+                win.set_visible(false);
+            }
+            on_unmapped();
+            return;
+        }
         let preparing = surface_is_frame_preparing(&win);
         let incomplete = preparing || surface_has_incomplete_frame(&win);
-        if win.is_visible() && (preparing || (retries < 44 && incomplete)) {
+        let should_wait = if preparing {
+            retries < MAX_PREPARING_WAIT_RETRIES
+        } else {
+            retries < MAX_FRAME_WAIT_RETRIES && incomplete
+        };
+        if win.is_visible() && should_wait {
             glib::timeout_add_local_once(Duration::from_millis(24), move || {
                 step(win, still_valid, on_unmapped, retries.saturating_add(1));
             });
             return;
+        }
+        if preparing && retries >= MAX_PREPARING_WAIT_RETRIES {
+            tracing::warn!(
+                retries,
+                "forcing layer-shell unmap after GDK_FRAME_PREPARING retry ceiling"
+            );
         }
         if win.is_visible() {
             win.set_visible(false);
@@ -184,11 +208,13 @@ pub fn resolve_monitor_height_px() -> i32 {
 }
 
 /// Anchor a flyout drawer (`Quick Deck`, `Notification Drawer`, or `AI Drawer`) beside the docked `Nyx Rail`
-/// with harmonized `10px`/`12px` Spatial Glass gaps across all 4 `DockEdge`s (`Left`, `Right`, `Top`, `Bottom`).
-pub fn anchor_flyout_for_kind(
+/// with Spatial Glass margins harmonized to `island_margin_px` / `island_gap_px` across all 4 `DockEdge`s.
+pub fn anchor_flyout_for_kind_with_metrics(
     window: &impl IsA<gtk4::Window>,
     rail_edge: DockEdge,
     kind: FlyoutKind,
+    island_margin_px: i32,
+    island_gap_px: i32,
 ) {
     if !gtk4_layer_shell::is_supported() {
         return;
@@ -201,74 +227,85 @@ pub fn anchor_flyout_for_kind(
         win.set_margin(edge, 0);
     }
 
+    let edge_gap = island_gap_px.clamp(6, 18);
+    let outer_margin = island_margin_px.clamp(6, 18).max(edge_gap);
     let stretch_vertical = matches!(kind, FlyoutKind::NotificationDrawer | FlyoutKind::AiDrawer);
 
     match rail_edge {
         DockEdge::Left => {
             win.set_anchor(Edge::Left, true);
             win.set_anchor(Edge::Bottom, true);
-            win.set_margin(Edge::Left, 10);
-            win.set_margin(Edge::Bottom, 12);
+            win.set_margin(Edge::Left, edge_gap);
+            win.set_margin(Edge::Bottom, outer_margin);
             if stretch_vertical {
                 win.set_anchor(Edge::Top, true);
-                win.set_margin(Edge::Top, 12);
+                win.set_margin(Edge::Top, outer_margin);
             }
         }
         DockEdge::Right => {
             win.set_anchor(Edge::Right, true);
             win.set_anchor(Edge::Bottom, true);
-            win.set_margin(Edge::Right, 10);
-            win.set_margin(Edge::Bottom, 12);
+            win.set_margin(Edge::Right, edge_gap);
+            win.set_margin(Edge::Bottom, outer_margin);
             if stretch_vertical {
                 win.set_anchor(Edge::Top, true);
-                win.set_margin(Edge::Top, 12);
+                win.set_margin(Edge::Top, outer_margin);
             }
         }
         DockEdge::Top => {
             win.set_anchor(Edge::Top, true);
-            win.set_margin(Edge::Top, 10);
+            win.set_margin(Edge::Top, edge_gap);
             match kind {
                 FlyoutKind::AiDrawer => {
                     win.set_anchor(Edge::Left, true);
                     win.set_anchor(Edge::Bottom, true);
-                    win.set_margin(Edge::Left, 12);
-                    win.set_margin(Edge::Bottom, 12);
+                    win.set_margin(Edge::Left, outer_margin);
+                    win.set_margin(Edge::Bottom, outer_margin);
                 }
                 FlyoutKind::NotificationDrawer => {
                     win.set_anchor(Edge::Right, true);
                     win.set_anchor(Edge::Bottom, true);
-                    win.set_margin(Edge::Right, 12);
-                    win.set_margin(Edge::Bottom, 12);
+                    win.set_margin(Edge::Right, outer_margin);
+                    win.set_margin(Edge::Bottom, outer_margin);
                 }
                 FlyoutKind::QuickDeck => {
                     win.set_anchor(Edge::Right, true);
-                    win.set_margin(Edge::Right, 12);
+                    win.set_margin(Edge::Right, outer_margin);
                 }
             }
         }
         DockEdge::Bottom => {
             win.set_anchor(Edge::Bottom, true);
-            win.set_margin(Edge::Bottom, 10);
+            win.set_margin(Edge::Bottom, edge_gap);
             match kind {
                 FlyoutKind::AiDrawer => {
                     win.set_anchor(Edge::Left, true);
                     win.set_anchor(Edge::Top, true);
-                    win.set_margin(Edge::Left, 12);
-                    win.set_margin(Edge::Top, 12);
+                    win.set_margin(Edge::Left, outer_margin);
+                    win.set_margin(Edge::Top, outer_margin);
                 }
                 FlyoutKind::NotificationDrawer => {
                     win.set_anchor(Edge::Right, true);
                     win.set_anchor(Edge::Top, true);
-                    win.set_margin(Edge::Right, 12);
-                    win.set_margin(Edge::Top, 12);
+                    win.set_margin(Edge::Right, outer_margin);
+                    win.set_margin(Edge::Top, outer_margin);
                 }
                 FlyoutKind::QuickDeck => {
                     win.set_anchor(Edge::Right, true);
-                    win.set_margin(Edge::Right, 12);
+                    win.set_margin(Edge::Right, outer_margin);
                 }
             }
         }
     }
+}
+
+/// Anchor a flyout drawer beside the docked `Nyx Rail` using default `10px`/`12px` Spatial Glass spacing.
+pub fn anchor_flyout_for_kind(
+    window: &impl IsA<gtk4::Window>,
+    rail_edge: DockEdge,
+    kind: FlyoutKind,
+) {
+    anchor_flyout_for_kind_with_metrics(window, rail_edge, kind, 12, 10);
 }
 
 /// Backwards-compatible wrapper around [`anchor_flyout_for_kind`].

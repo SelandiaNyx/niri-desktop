@@ -61,6 +61,7 @@ pub(crate) struct AiChatView {
     live_think: Rc<RefCell<Option<gtk4::Label>>>,
     live_think_expander: Rc<RefCell<Option<gtk4::Expander>>>,
     live_flush_scheduled: Rc<Cell<bool>>,
+    live_flush_timer: Rc<RefCell<Option<glib::SourceId>>>,
 }
 
 impl AiChatView {
@@ -68,7 +69,8 @@ impl AiChatView {
         let scroller = gtk4::ScrolledWindow::new();
         scroller.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
         scroller.set_vexpand(true);
-        scroller.set_min_content_height(260);
+        // Keep a compact minimum so expanded endpoint settings never push input offscreen at 720p.
+        scroller.set_min_content_height(140);
 
         let messages_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
         messages_box.set_margin_end(8);
@@ -81,6 +83,7 @@ impl AiChatView {
             live_think: Rc::new(RefCell::new(None)),
             live_think_expander: Rc::new(RefCell::new(None)),
             live_flush_scheduled: Rc::new(Cell::new(false)),
+            live_flush_timer: Rc::new(RefCell::new(None)),
         }
     }
 
@@ -89,6 +92,9 @@ impl AiChatView {
     }
 
     pub(crate) fn clear_live_widgets(&self) {
+        if let Some(src) = self.live_flush_timer.borrow_mut().take() {
+            src.remove();
+        }
         self.live_flush_scheduled.set(false);
         *self.live_body.borrow_mut() = None;
         *self.live_think.borrow_mut() = None;
@@ -104,6 +110,7 @@ impl AiChatView {
             return;
         }
         let flush_flag = Rc::clone(&self.live_flush_scheduled);
+        let timer_slot = Rc::clone(&self.live_flush_timer);
         let live_body_ref = Rc::clone(&self.live_body);
         let live_think_ref = Rc::clone(&self.live_think);
         let live_exp_ref = Rc::clone(&self.live_think_expander);
@@ -113,7 +120,8 @@ impl AiChatView {
         let content_ref = Rc::clone(&streaming.streaming_content);
         let scroller = self.scroller.clone();
         let loc_ref = Rc::clone(locale);
-        glib::timeout_add_local_once(Duration::from_millis(33), move || {
+        let src = glib::timeout_add_local_once(Duration::from_millis(33), move || {
+            *timer_slot.borrow_mut() = None;
             flush_flag.set(false);
             if *stream_conv.borrow() != *active_conv.borrow() {
                 return;
@@ -149,6 +157,7 @@ impl AiChatView {
                 });
             }
         });
+        *self.live_flush_timer.borrow_mut() = Some(src);
     }
 
     pub(crate) fn render_messages(&self, params: ChatRenderParams<'_>) {

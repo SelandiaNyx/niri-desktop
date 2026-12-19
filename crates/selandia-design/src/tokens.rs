@@ -607,7 +607,36 @@ impl DesignPreset {
                 (sunken, bg, low, card, high, highest)
             };
 
-        // Primary ink MUST achieve >= 7.0:1 WCAG AAA against EVERY surface elevation (sunken -> highest).
+        let mut elevation = self.elevation;
+        let sanitized_opacity = opacity_override
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(MIN_OPACITY_OVERRIDE, MAX_OPACITY_OVERRIDE));
+        if let Some(op) = sanitized_opacity {
+            // Preserve the preset's positive elevation offsets (`rail <= deck <= studio`) so
+            // lowering `opacity_override` never inverts Deck below Rail or crushes Studio glass.
+            let deck_delta = (self.elevation.deck_opacity - self.elevation.rail_opacity).max(0.0);
+            let studio_delta =
+                (self.elevation.studio_opacity - self.elevation.rail_opacity).max(0.0);
+            let osd_delta = (self.elevation.osd_opacity - self.elevation.rail_opacity).max(0.0);
+            elevation.rail_opacity = op;
+            elevation.deck_opacity =
+                (op + deck_delta).clamp(MIN_OPACITY_OVERRIDE, MAX_OPACITY_OVERRIDE);
+            elevation.studio_opacity =
+                (op + studio_delta).clamp(MIN_OPACITY_OVERRIDE, MAX_OPACITY_OVERRIDE);
+            elevation.osd_opacity =
+                (op + osd_delta).clamp(MIN_OPACITY_OVERRIDE, MAX_OPACITY_OVERRIDE);
+            elevation.terminal_opacity = op;
+        }
+
+        // Guard primary, secondary, and muted inks against BOTH opaque surface tiers AND
+        // worst-case opposite-luminance sRGB alpha compositing (`#FFFFFF` wallpaper for Dark,
+        // `#000000` wallpaper for Light) at the active translucent rail/island opacity.
+        let worst_wallpaper = if dark { Rgb::WHITE } else { Rgb::BLACK };
+        let worst_glass_card =
+            surface_card.composite_over_srgb(f64::from(elevation.rail_opacity), worst_wallpaper);
+
+        // Primary ink achieves >= 7.0:1 WCAG AAA against every opaque tier and worst-case glass
+        // (gracefully reaching pure `#FFFFFF`/`#000000` for >= 4.7:1 AA even at extreme 65% glass).
         let mut ink = raw.ink;
         for surf in [
             surface_sunken,
@@ -616,18 +645,27 @@ impl DesignPreset {
             surface_card,
             surface_high,
             surface_highest,
+            worst_glass_card,
         ] {
             ink = ink.enforce_contrast(ink_pole, surf, WCAG_AAA_NORMAL);
         }
 
-        // Secondary ink achieves >= 7.0:1 on background/card; muted ink achieves >= 4.5:1 across surfaces.
+        // Secondary ink achieves >= 7.0:1 on opaque tiers and >= 4.5:1 on worst-case glass;
+        // muted ink achieves >= 4.5:1 across all opaque tiers and worst-case glass.
         let mut ink_secondary = raw.muted.mix(ink, 0.35);
         for surf in [background, surface_card, surface_high] {
             ink_secondary = ink_secondary.enforce_contrast(ink_pole, surf, WCAG_AAA_NORMAL);
         }
+        ink_secondary = ink_secondary.enforce_contrast(ink_pole, worst_glass_card, WCAG_AA_NORMAL);
 
         let mut ink_muted = raw.muted;
-        for surf in [background, surface_card, surface_high, surface_highest] {
+        for surf in [
+            background,
+            surface_card,
+            surface_high,
+            surface_highest,
+            worst_glass_card,
+        ] {
             ink_muted = ink_muted.enforce_contrast(ink_pole, surf, WCAG_AA_NORMAL);
         }
 
@@ -696,19 +734,6 @@ impl DesignPreset {
             error,
             dark_mode: dark,
         });
-
-        let mut elevation = self.elevation;
-        let sanitized_opacity = opacity_override
-            .filter(|v| v.is_finite())
-            .map(|v| v.clamp(MIN_OPACITY_OVERRIDE, MAX_OPACITY_OVERRIDE));
-        if let Some(op) = sanitized_opacity {
-            elevation.rail_opacity = op;
-            elevation.deck_opacity = (op - 0.02).clamp(MIN_OPACITY_OVERRIDE, MAX_OPACITY_OVERRIDE);
-            elevation.studio_opacity =
-                (op + 0.02).clamp(MIN_OPACITY_OVERRIDE, MAX_OPACITY_OVERRIDE);
-            elevation.osd_opacity = op;
-            elevation.terminal_opacity = op;
-        }
 
         let sanitized_scale = font_scale
             .filter(|v| v.is_finite())

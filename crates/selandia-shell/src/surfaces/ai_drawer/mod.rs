@@ -81,11 +81,13 @@ impl AiDrawerSurface {
         let loc = model.locale();
         let window = gtk4::ApplicationWindow::new(app);
         window.set_title(Some(tr(loc, "Selandia AI 智能助手", "Selandia AI Assistant")));
+        // `KeyboardMode::OnDemand` lets users interact with side-by-side windows while keeping
+        // the AI drawer visible for reference instead of locking global keyboard input.
         init_layer_window(
             &window,
             "selandia-ai",
             Layer::Overlay,
-            KeyboardMode::Exclusive,
+            KeyboardMode::OnDemand,
         );
         anchor_flyout_for_kind(&window, model.snapshot.rail_edge, FlyoutKind::AiDrawer);
 
@@ -762,7 +764,7 @@ impl AiDrawerSurface {
 
     fn sync_session_dropdown(&self, model: &ShellModel, loc: UiLocale) {
         let mgr = AiSessionManager::new(&model.store);
-        let convs: Vec<AiConversationRow> = mgr.list_conversations(None, 40).unwrap_or_default();
+        let convs: Vec<AiConversationRow> = mgr.list_conversations(None, 500).unwrap_or_default();
 
         self.suppress_session_signal.set(true);
         if convs.is_empty() {

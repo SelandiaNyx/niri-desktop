@@ -170,7 +170,8 @@ pub(crate) fn read_existing_non_symlink(path: &Path) -> Result<Option<String>, D
     }
 }
 
-/// Reject writing if `path` itself or its parent directory is a symbolic link.
+/// Reject writing if `path` itself, its parent directory, or any existing ancestor directory is a
+/// symbolic link (preventing symlink traversal attacks anywhere along the target chain).
 pub(crate) fn reject_if_symlink_target(path: &Path) -> Result<(), DesignWriteError> {
     if let Ok(meta) = fs::symlink_metadata(path)
         && meta.file_type().is_symlink()
@@ -181,15 +182,23 @@ pub(crate) fn reject_if_symlink_target(path: &Path) -> Result<(), DesignWriteErr
         path: path.to_path_buf(),
         source: io::Error::new(io::ErrorKind::InvalidInput, "missing parent directory"),
     })?;
-    if let Ok(pmeta) = fs::symlink_metadata(parent)
-        && pmeta.file_type().is_symlink()
-    {
-        return Err(DesignWriteError::SymlinkRejected(parent.to_path_buf()));
+    let mut cursor = parent;
+    loop {
+        if let Ok(pmeta) = fs::symlink_metadata(cursor)
+            && pmeta.file_type().is_symlink()
+        {
+            return Err(DesignWriteError::SymlinkRejected(cursor.to_path_buf()));
+        }
+        match cursor.parent() {
+            Some(next) if next != cursor && !next.as_os_str().is_empty() => cursor = next,
+            _ => break,
+        }
     }
     Ok(())
 }
 
-/// Atomically write UTF-8 `content` to `path` via temp file + `fsync` + `rename`.
+/// Atomically write UTF-8 `content` to `path` via exclusive temp file (`O_CREAT|O_EXCL`) +
+/// file `fsync` + `rename` + best-effort parent directory `fsync`.
 pub(crate) fn atomic_write_text(path: &Path, content: &str) -> Result<(), DesignWriteError> {
     reject_if_symlink_target(path)?;
     let parent = path.parent().ok_or_else(|| DesignWriteError::Io {
@@ -200,26 +209,52 @@ pub(crate) fn atomic_write_text(path: &Path, content: &str) -> Result<(), Design
         path: parent.to_path_buf(),
         source,
     })?;
+    reject_if_symlink_target(path)?;
 
-    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(
-        ".{}.tmp-{}-{}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("theme"),
-        std::process::id(),
-        seq
-    );
-    let tmp_path = parent.join(tmp_name);
-    let write_res = (|| -> io::Result<()> {
-        let mut file = OpenOptions::new()
+    let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("theme");
+    let mut tmp_path = PathBuf::new();
+    let mut file_opt = None;
+    let mut last_err = None;
+    for _ in 0..32 {
+        let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{stem}.tmp-{}-{seq}", std::process::id()));
+        match OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o644)
-            .open(&tmp_path)?;
+            .open(&candidate)
+        {
+            Ok(f) => {
+                tmp_path = candidate;
+                file_opt = Some(f);
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                last_err = Some(err);
+            }
+            Err(source) => {
+                return Err(DesignWriteError::Io {
+                    path: candidate,
+                    source,
+                });
+            }
+        }
+    }
+    let Some(mut file) = file_opt else {
+        return Err(DesignWriteError::Io {
+            path: parent.to_path_buf(),
+            source: last_err.unwrap_or_else(|| {
+                io::Error::new(io::ErrorKind::AlreadyExists, "failed to allocate temp file")
+            }),
+        });
+    };
+
+    let write_res = (|| -> io::Result<()> {
         file.write_all(content.as_bytes())?;
         file.sync_all()?;
         Ok(())
     })();
+    drop(file);
     if let Err(source) = write_res {
         let _ = fs::remove_file(&tmp_path);
         return Err(DesignWriteError::Io {
@@ -233,6 +268,9 @@ pub(crate) fn atomic_write_text(path: &Path, content: &str) -> Result<(), Design
             path: path.to_path_buf(),
             source,
         });
+    }
+    if let Ok(dir) = fs::File::open(parent) {
+        let _ = dir.sync_all();
     }
     Ok(())
 }

@@ -613,6 +613,7 @@ fn build_wireless_battery_device_row(
 
     if !dev.needs_udev_permission {
         row.set_cursor_from_name(Some("pointer"));
+        row.set_focusable(true);
         set_accessible_tooltip(
             &row,
             tr(
@@ -628,6 +629,23 @@ fn build_wireless_battery_device_row(
             send_open_studio_card(&tx, StudioTab::PerformanceGaming, "perf-wireless-battery");
         });
         row.add_controller(click);
+        let tx_key = ui_tx.clone();
+        let key_ctl = gtk4::EventControllerKey::new();
+        key_ctl.connect_key_pressed(move |_, keyval, _, _| {
+            if matches!(
+                keyval,
+                gdk4::Key::Return | gdk4::Key::KP_Enter | gdk4::Key::space
+            ) {
+                send_open_studio_card(
+                    &tx_key,
+                    StudioTab::PerformanceGaming,
+                    "perf-wireless-battery",
+                );
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        row.add_controller(key_ctl);
     }
 
     row

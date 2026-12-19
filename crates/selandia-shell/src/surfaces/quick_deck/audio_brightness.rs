@@ -339,7 +339,7 @@ impl AudioBrightnessSection {
                 empty.set_halign(gtk4::Align::Start);
                 self.sink_list_box.append(&empty);
             } else {
-                for sink in &model.audio.sinks {
+                for sink in model.audio.sinks.iter().take(12) {
                     let row_text = format!(
                         "{}{} ({}%)",
                         if sink.is_default { "● " } else { "○ " },

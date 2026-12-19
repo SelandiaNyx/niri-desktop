@@ -182,6 +182,7 @@ impl AiSettingsPanel {
                 } else {
                     "pan-down-symbolic"
                 }));
+                btn.update_state(&[gtk4::accessible::State::Expanded(Some(next))]);
                 if next {
                     btn.add_css_class("active");
                     let _ = ep.grab_focus();
@@ -250,6 +251,7 @@ impl AiSettingsPanel {
             let md_e = model_entry.clone();
             let env_e = api_env_entry.clone();
             let fb_lbl = cfg_feedback_label.clone();
+            let status_lbl_save = provider_status_label.clone();
             let fb_state = Rc::clone(&cfg_feedback_state);
             let rev = config_revealer.clone();
             let toggle_btn = config_toggle_btn.clone();
@@ -311,9 +313,15 @@ impl AiSettingsPanel {
 
                 *fb_state.borrow_mut() = Some(CfgFeedback::Saved);
                 apply_cfg_feedback(&fb_lbl, Some(&CfgFeedback::Saved), cur_loc);
-                rev.set_reveal_child(false);
+                status_lbl_save.set_text(tr(
+                    cur_loc,
+                    "接口配置已保存",
+                    "Endpoint configuration saved",
+                ));
                 toggle_btn.remove_css_class("active");
+                toggle_btn.update_state(&[gtk4::accessible::State::Expanded(Some(false))]);
                 toggle_icon.set_icon_name(Some("pan-down-symbolic"));
+                rev.set_reveal_child(false);
                 let _ = tx.send(UiEvent::AiSaveWorkspaceConfig(Box::new(ws)));
                 let _ = pv_focus.grab_focus();
             });

@@ -168,9 +168,30 @@ impl Rgb {
         }
     }
 
-    /// Alpha-composite `self` at `alpha` over opaque `backdrop`.
+    /// Alpha-composite `self` at `alpha` over opaque `backdrop` in OKLab perceptual space.
     pub fn composite_over(self, alpha: f64, backdrop: Self) -> Self {
         backdrop.mix(self, alpha.clamp(0.0, 1.0))
+    }
+
+    /// Alpha-composite `self` at `alpha` over opaque `backdrop` using sRGB Porter-Duff blending,
+    /// matching compositor/Cairo translucent surface blending over arbitrary wallpapers.
+    pub fn composite_over_srgb(self, alpha: f64, backdrop: Self) -> Self {
+        let a = if alpha.is_nan() {
+            0.0
+        } else {
+            alpha.clamp(0.0, 1.0)
+        };
+        let inv = 1.0 - a;
+        let blend = |fg: u8, bg: u8| -> u8 {
+            (f64::from(fg) * a + f64::from(bg) * inv)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        Self::new(
+            blend(self.r, backdrop.r),
+            blend(self.g, backdrop.g),
+            blend(self.b, backdrop.b),
+        )
     }
 
     /// Guarantee `>= min_ratio` WCAG contrast against `background` by binary-searching

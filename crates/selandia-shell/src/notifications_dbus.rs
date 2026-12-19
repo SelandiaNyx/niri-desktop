@@ -350,7 +350,7 @@ impl NotificationsDbusObject {
     async fn get_server_information(&self) -> (String, String, String, String) {
         (
             "selandia-shell".to_string(),
-            "SelandiaNyx".to_string(),
+            "testuser".to_string(),
             env!("CARGO_PKG_VERSION").to_string(),
             "1.2".to_string(),
         )

@@ -267,6 +267,12 @@ impl NyxRailSurface {
         self.host.rail_visible.set(visible);
     }
 
+    /// Dismiss any open SNI tray or running-apps popover and restore `KeyboardMode::None`
+    /// on its owning island window (called before `BarToggle` hides islands).
+    pub fn retire_active_popover(&self) {
+        retire_existing_popover(&self.active_popover);
+    }
+
     /// Recompute dynamic sibling margins (`apps_window` / `telemetry_window`) after mapping.
     pub fn sync_dynamic_offsets(&self) {
         self.host.sync_dynamic_offsets();

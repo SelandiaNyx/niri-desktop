@@ -53,6 +53,19 @@ impl ShellCoordinator {
         if target_mon.is_some() {
             sync_window_monitor(&self.wallpaper.window, target_mon.as_ref());
             self.rail.sync_monitor(target_mon.as_ref());
+            // Rebind all secondary overlays/drawers on hotplug so none stay pinned to a vanished monitor.
+            for win in [
+                &self.quick_deck.window,
+                &self.notif_drawer.window,
+                &self.ai_drawer.window,
+                &self.omniray.window,
+                &self.osd.window,
+                &self.toast.window,
+                &self.power.window,
+                &self.polkit.window,
+            ] {
+                sync_window_monitor(win, target_mon.as_ref());
+            }
             if !self.wallpaper_external_active {
                 if !self.wallpaper.window.is_visible() {
                     self.wallpaper.window.set_visible(true);
@@ -341,7 +354,14 @@ impl ShellCoordinator {
             }
             let preparing = surface_is_frame_preparing(&win);
             let incomplete = preparing || surface_has_incomplete_frame(&win);
-            if preparing || (frame_wait_retries < 44 && incomplete) {
+            let should_wait = if !win.is_mapped() {
+                false
+            } else if preparing {
+                frame_wait_retries < 125
+            } else {
+                frame_wait_retries < 44 && incomplete
+            };
+            if should_wait {
                 Self::schedule_deferred_unmap_step(
                     &strong,
                     key,
@@ -352,6 +372,13 @@ impl ShellCoordinator {
                     frame_wait_retries.saturating_add(1),
                 );
                 return;
+            }
+            if preparing && win.is_mapped() && frame_wait_retries >= 125 {
+                tracing::warn!(
+                    surface = key,
+                    retries = frame_wait_retries,
+                    "forcing deferred unmap after GDK_FRAME_PREPARING retry ceiling"
+                );
             }
             if gtk4_layer_shell::is_supported() && win.keyboard_mode() != KeyboardMode::None {
                 win.set_keyboard_mode(KeyboardMode::None);
@@ -920,8 +947,9 @@ impl ShellCoordinator {
             visible: target_open,
         });
 
-        let need_deck_timer =
-            !this.model.ephemeral && (this.is_quick_deck_open() || this.is_rail_open());
+        let need_deck_timer = !this.model.ephemeral
+            && (this.is_quick_deck_open()
+                || (this.is_rail_open() && this.model.snapshot.rail_show_telemetry));
         let all_interactive_closed = !target_open && this.open_interactive.is_empty();
         if all_interactive_closed {
             this.idle_theme_trim_scheduled = true;
@@ -960,7 +988,10 @@ impl ShellCoordinator {
                 return glib::ControlFlow::Break;
             };
             let mut guard = strong.borrow_mut();
-            if guard.model.ephemeral || (!guard.is_quick_deck_open() && !guard.is_rail_open()) {
+            if guard.model.ephemeral
+                || (!guard.is_quick_deck_open()
+                    && !(guard.is_rail_open() && guard.model.snapshot.rail_show_telemetry))
+            {
                 guard.deck_telemetry_timer = None;
                 return glib::ControlFlow::Break;
             }

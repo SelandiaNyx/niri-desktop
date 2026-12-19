@@ -391,10 +391,10 @@ impl MediaTelemetrySection {
                     push_waveform_sample(&mut self.gpu_history.borrow_mut(), gpu.busy_percent);
                 }
             }
-            if self.cpu_wave.is_visible() {
+            if self.cpu_wave.is_mapped() {
                 self.cpu_wave.queue_draw();
             }
-            if self.gpu_wave.is_visible() {
+            if self.gpu_wave.is_mapped() {
                 self.gpu_wave.queue_draw();
             }
         } else {
@@ -406,7 +406,7 @@ impl MediaTelemetrySection {
             self.tele_gpu_val.set_tooltip_text(None);
             self.tele_mem_val.set_text("--");
             self.tele_mem_val.set_tooltip_text(None);
-            self.gpu_wave.set_visible(true);
+            self.gpu_wave.set_visible(false);
         }
     }
 }
@@ -424,19 +424,25 @@ pub(super) fn push_waveform_sample(buf: &mut VecDeque<f32>, val: f32) {
 }
 
 pub(super) fn compute_telemetry_sample_signature(tele: &SystemTelemetrySnapshot) -> u64 {
+    // Quantize floating-point metrics to 0.1% / 0.1°C / 0.1W so sub-pixel sensor jitter does not
+    // force spurious waveform pushes every 1.5s.
+    let q10 = |v: f32| -> i32 {
+        if v.is_finite() {
+            (v * 10.0).round() as i32
+        } else {
+            i32::MIN
+        }
+    };
     let mut h = DefaultHasher::new();
-    tele.cpu.usage_percent.to_bits().hash(&mut h);
+    q10(tele.cpu.usage_percent).hash(&mut h);
     tele.cpu.cur_freq_mhz.hash(&mut h);
-    tele.cpu
-        .package_temp_c
-        .map(f32::to_bits)
-        .hash(&mut h);
+    tele.cpu.package_temp_c.map(q10).hash(&mut h);
     tele.memory.used_bytes.hash(&mut h);
     if let Some(gpu) = tele.primary_gpu() {
-        gpu.busy_percent.to_bits().hash(&mut h);
+        q10(gpu.busy_percent).hash(&mut h);
         gpu.vram_used_bytes.hash(&mut h);
         gpu.cur_freq_mhz.hash(&mut h);
-        gpu.power_watts.map(f32::to_bits).hash(&mut h);
+        gpu.power_watts.map(q10).hash(&mut h);
     }
     h.finish()
 }
@@ -464,11 +470,17 @@ pub(super) fn draw_compact_waveform(
     cr.close_path();
     let _ = cr.save();
     cr.clip_preserve();
+    // Adaptive translucent well matching light/dark glass aesthetics instead of heavy fixed 0.88 slab.
+    let well_alpha = if sunken_rgb.relative_luminance() > 0.4 {
+        0.62
+    } else {
+        0.74
+    };
     cr.set_source_rgba(
         f64::from(sunken_rgb.r) / 255.0,
         f64::from(sunken_rgb.g) / 255.0,
         f64::from(sunken_rgb.b) / 255.0,
-        0.88,
+        well_alpha,
     );
     let _ = cr.fill();
 

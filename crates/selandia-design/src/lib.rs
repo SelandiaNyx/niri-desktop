@@ -33,10 +33,11 @@ pub use writers::{
     DesignWriteError, Fcitx5ThemeBundle, GnomePortalSettings, ThemeTargetPaths,
     map_accent_to_gnome_portal_name, render_alacritty_toml, render_btop_theme, render_cava_theme,
     render_fcitx5_theme, render_fish_theme, render_kdeglobals, render_mpv_conf,
-    render_mpv_osc_conf, render_niri_kdl, render_nvim_palette_lua, render_qt6ct_color_scheme,
+    render_mpv_osc_conf, render_niri_kdl, render_niri_kdl_with_rail_style,
+    render_nvim_palette_lua, render_qt6ct_color_scheme,
     render_qt6ct_conf, render_yazi_theme_toml, resolve_gnome_portal_settings,
     signal_nvim_theme_reload, sync_gnome_desktop_portal_settings, sync_gtk_settings_ini,
-    write_cross_app_themes,
+    sync_kdeglobals, sync_qt6ct_conf, write_cross_app_themes,
 };
 
 #[cfg(test)]
@@ -585,5 +586,215 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn all_18_presets_worst_case_glass_contrast_and_elevation_hierarchy() {
+        for preset in all_presets() {
+            for mode in ColorMode::ALL {
+                let worst_wallpaper = if mode.is_dark() {
+                    Rgb::WHITE
+                } else {
+                    Rgb::BLACK
+                };
+
+                // 1. Default calibrated glass: ink >= 7.0 AAA and muted >= 4.5 AA over worst wallpaper!
+                let default_t = preset.resolve(mode, EyeCareMode::Standard, false);
+                let comp_def = default_t.roles.surface_card.composite_over_srgb(
+                    f64::from(default_t.elevation.rail_opacity),
+                    worst_wallpaper,
+                );
+                assert!(
+                    default_t.roles.ink.contrast_ratio(comp_def) >= WCAG_AAA_NORMAL,
+                    "{} {:?} default rail_opacity={:.2}: ink CR {:.2} < 7.0 over worst wallpaper",
+                    preset.id,
+                    mode,
+                    default_t.elevation.rail_opacity,
+                    default_t.roles.ink.contrast_ratio(comp_def)
+                );
+                assert!(
+                    default_t.roles.ink_muted.contrast_ratio(comp_def) >= WCAG_AA_NORMAL,
+                    "{} {:?} default rail_opacity={:.2}: muted CR {:.2} < 4.5 over worst wallpaper",
+                    preset.id,
+                    mode,
+                    default_t.elevation.rail_opacity,
+                    default_t.roles.ink_muted.contrast_ratio(comp_def)
+                );
+                assert!(
+                    default_t.elevation.rail_opacity <= default_t.elevation.deck_opacity
+                        && default_t.elevation.deck_opacity <= default_t.elevation.studio_opacity,
+                    "{} {:?} elevation hierarchy inverted",
+                    preset.id,
+                    mode
+                );
+
+                // 2. Full 65%..=100% opacity override sweep: no inversion & ink/muted >= 4.5 AA.
+                for pct in (65..=100).step_by(5) {
+                    let op = pct as f32 / 100.0;
+                    let t = preset.resolve_with_overrides(
+                        mode,
+                        EyeCareMode::Standard,
+                        false,
+                        Some(op),
+                        None,
+                    );
+                    assert!(
+                        t.elevation.rail_opacity <= t.elevation.deck_opacity
+                            && t.elevation.deck_opacity <= t.elevation.studio_opacity,
+                        "{} {:?} op={op:.2}: hierarchy inverted ({:.2} / {:.2} / {:.2})",
+                        preset.id,
+                        mode,
+                        t.elevation.rail_opacity,
+                        t.elevation.deck_opacity,
+                        t.elevation.studio_opacity
+                    );
+                    let comp = t
+                        .roles
+                        .surface_card
+                        .composite_over_srgb(f64::from(t.elevation.rail_opacity), worst_wallpaper);
+                    assert!(
+                        t.roles.ink.contrast_ratio(comp) >= WCAG_AA_NORMAL,
+                        "{} {:?} op={op:.2}: ink CR {:.2} < 4.5 over worst wallpaper",
+                        preset.id,
+                        mode,
+                        t.roles.ink.contrast_ratio(comp)
+                    );
+                    assert!(
+                        t.roles.ink_muted.contrast_ratio(comp) >= WCAG_AA_NORMAL,
+                        "{} {:?} op={op:.2}: muted CR {:.2} < 4.5 over worst wallpaper",
+                        preset.id,
+                        mode,
+                        t.roles.ink_muted.contrast_ratio(comp)
+                    );
+                    if pct >= 82 {
+                        assert!(
+                            t.roles.ink.contrast_ratio(comp) >= WCAG_AAA_NORMAL,
+                            "{} {:?} op={op:.2}: ink CR {:.2} < 7.0 AAA",
+                            preset.id,
+                            mode,
+                            t.roles.ink.contrast_ratio(comp)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn all_108_preset_mode_archetype_css_zero_warnings_and_polarity_tokens() {
+        let mut count = 0usize;
+        for preset in all_presets() {
+            for mode in ColorMode::ALL {
+                for profile in CornerProfile::ALL {
+                    count += 1;
+                    let theme = preset
+                        .resolve(mode, EyeCareMode::Comfort, false)
+                        .with_corner_profile(profile);
+                    let css = generate_shell_gtk4_css(&theme);
+
+                    // Polarity-aware hover/active tokens must be present and meet AA vs foregrounds.
+                    let extract_hex = |var: &str| -> Rgb {
+                        let needle = format!("{var}: #");
+                        let pos = css.find(&needle).unwrap_or_else(|| panic!("missing {var}"));
+                        Rgb::from_hex(&css[pos + needle.len() - 1..pos + needle.len() + 6]).unwrap()
+                    };
+                    let err_hover = extract_hex("--nyx-error-hover");
+                    let acc_active = extract_hex("--nyx-accent-active");
+                    assert!(
+                        err_hover.contrast_ratio(theme.roles.on_error)
+                            >= WCAG_AA_NORMAL.min(theme.roles.error.contrast_ratio(theme.roles.on_error)),
+                        "{} {:?} {:?}: --nyx-error-hover regressed contrast",
+                        preset.id,
+                        mode,
+                        profile
+                    );
+                    assert!(
+                        acc_active.contrast_ratio(theme.roles.on_accent)
+                            >= WCAG_AA_NORMAL.min(theme.roles.accent.contrast_ratio(theme.roles.on_accent)),
+                        "{} {:?} {:?}: --nyx-accent-active regressed contrast",
+                        preset.id,
+                        mode,
+                        profile
+                    );
+
+                    // SoftTactile must never force a 2px accent spine on top/bottom rails or Fcitx5 SVG.
+                    if profile == CornerProfile::SoftTactile {
+                        assert_eq!(theme.geometry.accent_spine_px, 0);
+                        assert!(
+                            !css.contains("border-bottom: 2px solid var(--nyx-accent);"),
+                            "{} {:?}: SoftTactile leaked 2px bottom accent spine",
+                            preset.id,
+                            mode
+                        );
+                        let fcitx = render_fcitx5_theme(&theme, 1.0).unwrap();
+                        assert!(
+                            !fcitx.files["highlight.svg"].contains("width=\"2"),
+                            "SoftTactile Fcitx5 highlight.svg leaked accent spine"
+                        );
+                    }
+
+                    // Telemetry tag floor must be >= 10px for readability.
+                    assert!(
+                        !css.contains("font-size: 9px;"),
+                        "{} {:?} {:?}: found tiny 9px font-size",
+                        preset.id,
+                        mode,
+                        profile
+                    );
+
+                    // GTK4 CssProvider must parse with 0 errors / 0 warnings.
+                    let errs = {
+                        let _guard = GTK_CSS_TEST_LOCK.lock().unwrap();
+                        let provider = gtk4::glib::Object::new::<gtk4::CssProvider>();
+                        let errors: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+                        let errors_clone = Rc::clone(&errors);
+                        provider.connect_parsing_error(move |_p, sec, err| {
+                            errors_clone.borrow_mut().push(format!(
+                                "line {}: {}",
+                                sec.start_location().lines() + 1,
+                                err
+                            ));
+                        });
+                        provider.load_from_string(&css);
+                        errors.borrow().clone()
+                    };
+                    assert!(
+                        errs.is_empty(),
+                        "GTK4 CSS error in {} {:?} {:?}: {:?}",
+                        preset.id,
+                        mode,
+                        profile,
+                        errs
+                    );
+                }
+            }
+        }
+        assert_eq!(count, 108);
+    }
+
+    #[test]
+    fn writers_preserve_user_ini_sections_and_respect_unified_spine_radius() {
+        let light = default_preset().resolve(ColorMode::Light, EyeCareMode::Standard, false);
+        let dark = default_preset().resolve(ColorMode::Dark, EyeCareMode::Standard, false);
+
+        let existing_kde = "[Shortcuts]\nCopy=Ctrl+Shift+C\n[General]\nUserPref=keep\nColorScheme=Old\n";
+        let merged_kde = sync_kdeglobals(Some(existing_kde), &dark);
+        assert!(merged_kde.contains("[Shortcuts]\nCopy=Ctrl+Shift+C"));
+        assert!(merged_kde.contains("UserPref=keep"));
+        assert!(merged_kde.contains("ColorScheme=SelandiaNyxDark"));
+        assert!(!merged_kde.contains("ColorScheme=Old"));
+        assert!(merged_kde.contains(",-1,5,400,0,0,0,0,0"));
+
+        let existing_qt = "[Troubleshooting]\nforce_raster_widgets=0\n[Appearance]\nstyle=Windows\n";
+        let merged_qt = sync_qt6ct_conf(Some(existing_qt), &light, std::path::Path::new("/tmp/s.conf"));
+        assert!(merged_qt.contains("[Troubleshooting]\nforce_raster_widgets=0"));
+        assert!(merged_qt.contains("style=Fusion"));
+        assert!(!merged_qt.contains("style=Windows"));
+        assert!(merged_qt.contains(",-1,5,400,0,0,0,0,0"));
+
+        let flush_kdl = render_niri_kdl_with_rail_style(&dark, true);
+        assert!(flush_kdl.contains("match namespace=\"^selandia-rail$\"\n    geometry-corner-radius 0"));
+        assert!(flush_kdl.contains("match namespace=\"^selandia-rail-[a-z]+$\"\n    geometry-corner-radius 12"));
+        assert!(flush_kdl.contains("architectural_crisp"));
     }
 }

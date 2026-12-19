@@ -591,7 +591,7 @@ fn multi_island_live_reparenting_empty_ws_dots_and_telemetry_micro_meters() {
                     sysfs_card_path: PathBuf::from("/sys/class/drm/card1"),
                     sysfs_device_path: PathBuf::from("/sys/class/drm/card1/device"),
                     render_node: None,
-                    pci_bdf: "0000:03:00.0".into(),
+                    pci_bdf: "0000:00:02.0".into(),
                     vendor_id: "0x8086".into(),
                     device_id: "0xe20b".into(),
                     driver: "xe".into(),

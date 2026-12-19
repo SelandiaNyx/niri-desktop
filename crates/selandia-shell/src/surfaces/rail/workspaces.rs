@@ -172,6 +172,7 @@ impl WorkspacesSection {
                 ws.id.hash(&mut hasher);
                 ws.idx.hash(&mut hasher);
                 ws.name.hash(&mut hasher);
+                ws.output.hash(&mut hasher);
                 ws.is_urgent.hash(&mut hasher);
                 ws.is_active.hash(&mut hasher);
                 ws.is_focused.hash(&mut hasher);

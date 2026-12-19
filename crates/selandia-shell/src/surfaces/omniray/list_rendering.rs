@@ -165,6 +165,7 @@ pub(crate) fn populate_omni_listbox(
         title_lbl.set_halign(gtk4::Align::Start);
         title_lbl.set_ellipsize(pango::EllipsizeMode::End);
         title_lbl.set_single_line_mode(true);
+        title_lbl.set_tooltip_text(Some(&primary));
 
         hbox.append(&img);
         hbox.append(&title_lbl);

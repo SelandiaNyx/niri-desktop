@@ -430,6 +430,8 @@ impl TelemetryState {
         if self.ephemeral {
             return;
         }
+        // Reap finished background task handles so repeated reloads never leak `JoinHandle`s.
+        bg_tasks.retain(|h| !h.is_finished());
         let fresh_state = load_user_desktop_state();
         drop(self.idle_watcher.take());
         self.idle_watcher = start_idle_watcher(
@@ -578,7 +580,7 @@ pub(super) fn primary_output_name(
 ) -> Option<String> {
     live.focused_workspace()
         .and_then(|w| w.output.clone())
-        .or_else(|| outputs.keys().next().cloned())
+        .or_else(|| outputs.keys().min().cloned())
 }
 
 pub(super) fn primary_output_dims(
@@ -697,14 +699,35 @@ fn start_idle_watcher(
 }
 
 fn persist_performance_json<T: serde::Serialize>(perf: &T) {
+    use std::io::Write;
     let path = state_root_dir().join("performance.json");
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return;
+    }
     if let Ok(json) = serde_json::to_string_pretty(perf) {
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, format!("{json}\n")).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = path.with_extension(format!("json.tmp-{}-{nanos}", std::process::id()));
+        let ok = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .and_then(|mut f| {
+                f.write_all(format!("{json}\n").as_bytes())?;
+                f.sync_all()
+            })
+            .is_ok();
+        if ok {
+            if std::fs::rename(&tmp, &path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 }

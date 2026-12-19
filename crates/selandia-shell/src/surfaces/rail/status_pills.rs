@@ -567,7 +567,7 @@ impl CenterZoneSection {
         self.perf_mode_badge.set_visible(show_perf_badge);
         self.awake_dot.set_visible(model.snapshot.idle_inhibited);
         self.activity_capsule
-            .set_visible(mpris_playing || show_perf_badge || model.snapshot.idle_inhibited);
+            .set_visible(mpris_visible || show_perf_badge || model.snapshot.idle_inhibited);
     }
 }
 
@@ -926,13 +926,20 @@ pub(super) fn render_recording_pill(
         record_pill_btn.set_label(&label);
         record_pill_btn.set_size_request(-1, dims.pod_btn_dim);
     } else {
-        let rec_icon = gtk4::Image::from_icon_name(resolve_first_available_icon(&[
-            "media-record-symbolic",
-            "radio-checked-symbolic",
-            "media-playback-stop-symbolic",
-        ]));
+        // Reuse the existing `gtk4::Image` child across 1s elapsed ticks to avoid widget churn.
+        let rec_icon = record_pill_btn
+            .child()
+            .and_then(|c| c.downcast::<gtk4::Image>().ok())
+            .unwrap_or_else(|| {
+                let img = gtk4::Image::from_icon_name(resolve_first_available_icon(&[
+                    "media-record-symbolic",
+                    "radio-checked-symbolic",
+                    "media-playback-stop-symbolic",
+                ]));
+                record_pill_btn.set_child(Some(&img));
+                img
+            });
         rec_icon.set_pixel_size(if rail_w <= 46 { 12 } else { 16 });
-        record_pill_btn.set_child(Some(&rec_icon));
         record_pill_btn.set_size_request(dims.compact_record_dim, dims.compact_record_dim.min(28));
     }
     let tip = match loc {
@@ -940,10 +947,10 @@ pub(super) fn render_recording_pill(
         UiLocale::EnUs => format!("Recording {mm:02}:{ss:02} · Click to stop & save"),
     };
     set_accessible_tooltip(record_pill_btn, &tip);
-    if secs.is_multiple_of(2) {
+    // Keep `.pulsing` continuously active while recording so CSS `@keyframes nyx-record-pulse`
+    // animates smoothly without fighting a 1s class-toggle reset.
+    if !record_pill_btn.has_css_class("pulsing") {
         record_pill_btn.add_css_class("pulsing");
-    } else {
-        record_pill_btn.remove_css_class("pulsing");
     }
     record_pill_btn.set_visible(true);
 }

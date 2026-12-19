@@ -43,7 +43,7 @@ use crate::state::{QuickDeckSection, ShellModel, UiEvent};
 use crate::surfaces::{
     FlyoutKind, anchor_flyout_for_kind, animate_revealer_close, animate_revealer_open,
     init_layer_window, install_reliable_focus_grab, resolve_first_available_icon,
-    trigger_reliable_focus_grab,
+    resolve_monitor_height_px, trigger_reliable_focus_grab,
 };
 
 pub struct QuickDeckSurface {
@@ -159,7 +159,16 @@ impl QuickDeckSurface {
         card.append(&media_telemetry.mpris_card);
         card.append(&media_telemetry.tele_card);
 
-        revealer.set_child(Some(&card));
+        let outer_scroll = gtk4::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk4::PolicyType::Never)
+            .vscrollbar_policy(gtk4::PolicyType::Automatic)
+            .propagate_natural_height(true)
+            .propagate_natural_width(true)
+            .max_content_height((resolve_monitor_height_px() - 64).clamp(420, 920))
+            .build();
+        outer_scroll.set_child(Some(&card));
+
+        revealer.set_child(Some(&outer_scroll));
         window.set_child(Some(&revealer));
 
         install_reliable_focus_grab(&window, &audio_brightness.vol_scale, &pending_focus);
@@ -367,6 +376,7 @@ pub(super) fn apply_expander_pair(revealer: &gtk4::Revealer, btn: &gtk4::Button,
     } else {
         "pan-down-symbolic"
     });
+    btn.update_state(&[gtk4::accessible::State::Expanded(Some(open))]);
     set_active_class(btn, open);
 }
 
