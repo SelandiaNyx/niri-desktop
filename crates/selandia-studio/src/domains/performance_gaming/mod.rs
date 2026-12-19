@@ -1115,7 +1115,7 @@ fn build_cockpit_card(
         let rt_timer = runtime.clone();
         let coord_timer = coord.clone();
         let expected_gen = coord.generation();
-        let badge_timer = sampler_badge.clone();
+        let badge_timer = sampler_badge.downgrade();
         let apply_timer = Rc::clone(&apply_telemetry_ui);
 
         let start_timer = {
@@ -1150,18 +1150,22 @@ fn build_cockpit_card(
                         && sc.is_visible()
                         && *active_tab_ref.borrow() == StudioTab::PerformanceGaming;
                     if !domain_visible {
-                        set_badge_state(
-                            &badge_timer,
-                            BadgeKind::Neutral,
-                            tr(loc, "后台已休眠", "Paused"),
-                        );
+                        if let Some(b) = badge_timer.upgrade() {
+                            set_badge_state(
+                                &b,
+                                BadgeKind::Neutral,
+                                tr(loc, "后台已休眠", "Paused"),
+                            );
+                        }
                         return glib::ControlFlow::Continue;
                     }
-                    set_badge_state(
-                        &badge_timer,
-                        BadgeKind::Ok,
-                        tr(loc, "实时监控中", "Live Telemetry"),
-                    );
+                    if let Some(b) = badge_timer.upgrade() {
+                        set_badge_state(
+                            &b,
+                            BadgeKind::Ok,
+                            tr(loc, "实时监控中", "Live Telemetry"),
+                        );
+                    }
                     let hw = Arc::clone(&rt_timer.hw_monitor);
                     let apply_done = Rc::clone(&apply_timer);
                     coord_timer.spawn_scoped(
@@ -1193,16 +1197,14 @@ fn build_cockpit_card(
         let start_on_map = start_timer.clone();
         cockpit_card.connect_map(move |_| start_on_map());
         let tid_unmap = Rc::clone(&timer_id);
-        let badge_unmap = sampler_badge;
+        let badge_unmap = sampler_badge.downgrade();
         cockpit_card.connect_unmap(move |_| {
             if let Some(id) = tid_unmap.borrow_mut().take() {
                 id.remove();
             }
-            set_badge_state(
-                &badge_unmap,
-                BadgeKind::Neutral,
-                tr(loc, "后台已休眠", "Paused"),
-            );
+            if let Some(b) = badge_unmap.upgrade() {
+                set_badge_state(&b, BadgeKind::Neutral, tr(loc, "后台已休眠", "Paused"));
+            }
         });
         let tid_destroy = Rc::clone(&timer_id);
         cockpit_card.connect_destroy(move |_| {

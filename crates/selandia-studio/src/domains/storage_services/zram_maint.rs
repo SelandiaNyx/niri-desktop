@@ -219,7 +219,7 @@ pub(super) fn build_zram_maint_card(
     );
     let missing_lbl = gtk4::Label::new(Some(tr(
         loc,
-        "未检测到 zram-generator 组件。您仍可预先保存配置至 /etc/systemd/zram-generator.conf，安装组件后重启即可生效。",
+        "未检测到 ZRAM 生成器组件。您仍可预先保存配置至 /etc/systemd/zram-generator.conf，安装对应软件包后重启即可生效。",
         "zram-generator is not currently installed. You can save /etc/systemd/zram-generator.conf now or open Repo Search to install zram-generator.",
     )));
     missing_lbl.add_css_class("nyx-caption");
@@ -232,7 +232,7 @@ pub(super) fn build_zram_maint_card(
     install_zram_btn.set_valign(gtk4::Align::Center);
     install_zram_btn.set_tooltip_text(Some(tr(
         loc,
-        "前往软件仓库搜索安装 zram-generator",
+        "前往软件仓库搜索安装 ZRAM 生成器软件包",
         "Open Package Repo Search to install zram-generator",
     )));
     set_pointer(&install_zram_btn);
@@ -728,7 +728,7 @@ pub(super) fn build_zram_maint_card(
                                     } else {
                                         tr(
                                             loc,
-                                            "已保存 /etc/systemd/zram-generator.conf，安装 zram-generator 后即可激活。",
+                                            "已保存 /etc/systemd/zram-generator.conf，安装对应 ZRAM 生成器软件包后即可激活。",
                                             "Saved /etc/systemd/zram-generator.conf; install zram-generator to activate.",
                                         )
                                     };
@@ -961,8 +961,18 @@ mod tests {
                 ),
                 tr(
                     loc,
-                    "未检测到 /usr/lib/systemd/system-generators/zram-generator。您仍可预先保存配置至 /etc/systemd/zram-generator.conf，安装对应 ZRAM 生成器软件包后重启即可生效。",
-                    "zram-generator is not currently installed on this system. You can still write /etc/systemd/zram-generator.conf now; install zram-generator via pacman to activate compressed ZRAM swap.",
+                    "未检测到 ZRAM 生成器组件。您仍可预先保存配置至 /etc/systemd/zram-generator.conf，安装对应软件包后重启即可生效。",
+                    "zram-generator is not currently installed. You can save /etc/systemd/zram-generator.conf now or open Repo Search to install zram-generator.",
+                ),
+                tr(
+                    loc,
+                    "前往软件仓库搜索安装 ZRAM 生成器软件包",
+                    "Open Package Repo Search to install zram-generator",
+                ),
+                tr(
+                    loc,
+                    "已保存 /etc/systemd/zram-generator.conf，安装对应 ZRAM 生成器软件包后即可激活。",
+                    "Saved /etc/systemd/zram-generator.conf; install zram-generator to activate.",
                 ),
                 tr(loc, "应用 ZRAM 配置", "Apply ZRAM Config"),
                 tr(loc, "内存溢出防卡死保护", "OOM Freeze Protection"),

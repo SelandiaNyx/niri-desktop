@@ -177,6 +177,7 @@ fn populate_storage_ui(
         let pill = gtk4::Label::new(Some(&format!("NVMe {:.0}°C", sensor.temp_c)));
         pill.add_css_class("nyx-badge");
         pill.add_css_class("nyx-tabular");
+        pill.add_css_class("nyx-user-content");
         pill.set_tooltip_text(Some(&format!("{} · {}", sensor.subsystem, sensor.label)));
         thermals_box.append(&pill);
     }
