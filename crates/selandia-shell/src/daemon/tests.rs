@@ -1755,3 +1755,190 @@ fn wallpaper_color_field_ready_updates_scrim_without_mutating_user_opacity_overr
         assert_eq!(coord.borrow().last_applied_scrim_key, prev_key);
     });
 }
+
+#[test]
+fn desktop_mode_reports_subrequest_errors_retains_snapshot_on_partial_undo_and_preserves_night_light_fields()
+{
+    crate::run_on_gtk_test_thread(|| {
+        if gtk4::init().is_err() {
+            return;
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _enter = rt.enter();
+
+        let app = gtk4::Application::builder()
+            .application_id("com.selandianyx.Shell.DesktopModeFixTest")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+
+        let store = StateStore::open_in_memory().unwrap();
+        let user_state = UserDesktopState {
+            night_light: selandia_sys::apps_and_store::MigratedNightLightState {
+                enabled: false,
+                kelvin: 3650,
+                schedule: true,
+                start_hour: 20,
+                end_hour: 6,
+            },
+            ..UserDesktopState::default()
+        };
+        let mut model = ShellModel::new(true, store, user_state);
+        model.snapshot.rail_visible = false;
+        model.snapshot.dnd_enabled = false;
+        model.night_light_enabled = false;
+        model.night_light_kelvin = 3650;
+
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel::<BackendCommand>();
+        let (notif_sig_tx, _notif_sig_rx) = mpsc::unbounded_channel();
+        let backend = BackendHandle {
+            cmd_tx,
+            notif_sig_tx,
+            brightness: BrightnessController::spawn_with_backend(
+                BrightnessBackend::Unavailable,
+                Duration::ZERO,
+            ),
+        };
+        let (ui_tx, _ui_rx) = mpsc::unbounded_channel::<UiEvent>();
+        let (event_tx, _) = broadcast::channel::<DaemonEvent>(16);
+
+        let coord = ShellCoordinator::build(&app, model, backend, ui_tx, event_tx);
+        coord.borrow().wallpaper.window.set_visible(false);
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "selandia-desktop-mode-fix-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let snap_path = temp_dir.join("desktop-mode-snapshot.json");
+
+        // 1. Applying `focus` preserves custom `user_state.night_light` schedule/hours
+        //    and persists the snapshot to `snap_path`.
+        let apply_resp = super::ipc_dispatch::handle_desktop_mode_with_dispatch(
+            &coord,
+            "focus",
+            &snap_path,
+            true,
+            handle_ipc_request,
+        );
+        assert!(
+            matches!(apply_resp, DaemonResponse::Ack { ref message } if message.starts_with("mode=focus applied=")),
+            "expected Ack for focus apply, got {apply_resp:?}"
+        );
+        assert!(snap_path.exists(), "expected undo snapshot saved after focus");
+        {
+            let g = coord.borrow();
+            assert!(g.model.user_state.night_light.schedule);
+            assert_eq!(g.model.user_state.night_light.start_hour, 20);
+            assert_eq!(g.model.user_state.night_light.end_hour, 6);
+        }
+
+        // 2. Partial failure during `focus` returns DaemonResponse::Error with accurate counts.
+        let mut call_idx = 0usize;
+        let partial_apply = super::ipc_dispatch::handle_desktop_mode_with_dispatch(
+            &coord,
+            "gaming",
+            &snap_path,
+            true,
+            |rc, req| {
+                call_idx += 1;
+                if call_idx == 1 {
+                    DaemonResponse::Error {
+                        code: ErrorCode::SubsystemUnavailable,
+                        message: "synthetic apply error".to_string(),
+                    }
+                } else {
+                    handle_ipc_request(rc, req)
+                }
+            },
+        );
+        match partial_apply {
+            DaemonResponse::Error { code, message } => {
+                assert_eq!(code, ErrorCode::InternalError);
+                assert!(message.contains("partial_failure"), "got: {message}");
+                assert!(message.contains("failed=1"), "got: {message}");
+                assert!(message.contains("synthetic apply error"), "got: {message}");
+            }
+            other => panic!("expected Error on partial gaming apply, got {other:?}"),
+        }
+
+        // 3. Partial failure during `undo` returns Error AND RETAINS the undo snapshot file!
+        let mut undo_call_idx = 0usize;
+        let partial_undo = super::ipc_dispatch::handle_desktop_mode_with_dispatch(
+            &coord,
+            "undo",
+            &snap_path,
+            true,
+            |rc, req| {
+                undo_call_idx += 1;
+                if undo_call_idx == 1 {
+                    DaemonResponse::Error {
+                        code: ErrorCode::SubsystemUnavailable,
+                        message: "synthetic undo error".to_string(),
+                    }
+                } else {
+                    handle_ipc_request(rc, req)
+                }
+            },
+        );
+        assert!(undo_call_idx >= 1, "expected undo to dispatch at least one sub-request");
+        match partial_undo {
+            DaemonResponse::Error { code, message } => {
+                assert_eq!(code, ErrorCode::InternalError);
+                assert!(message.contains("mode=undo partial_failure"), "got: {message}");
+                assert!(message.contains("failed=1"), "got: {message}");
+            }
+            other => panic!("expected Error on partial undo, got {other:?}"),
+        }
+        assert!(
+            snap_path.exists(),
+            "undo snapshot MUST be retained when any restore sub-request fails"
+        );
+
+        // 4. Clean `undo` succeeds, preserves night-light schedule/hours, and removes snapshot.
+        let clean_undo = super::ipc_dispatch::handle_desktop_mode_with_dispatch(
+            &coord,
+            "undo",
+            &snap_path,
+            true,
+            handle_ipc_request,
+        );
+        assert!(
+            matches!(clean_undo, DaemonResponse::Ack { ref message } if message.starts_with("mode=undo applied=")),
+            "expected Ack on clean undo, got {clean_undo:?}"
+        );
+        assert!(
+            !snap_path.exists(),
+            "undo snapshot MUST be removed after all restore sub-requests succeed"
+        );
+        {
+            let g = coord.borrow();
+            assert!(g.model.user_state.night_light.schedule);
+            assert_eq!(g.model.user_state.night_light.start_hour, 20);
+            assert_eq!(g.model.user_state.night_light.end_hour, 6);
+            assert_eq!(g.model.night_light_kelvin, 3650);
+        }
+
+        // 5. Invalid mode still returns Error(InvalidArgument).
+        let bad_resp = super::ipc_dispatch::handle_desktop_mode_with_dispatch(
+            &coord,
+            "not-a-mode",
+            &snap_path,
+            true,
+            handle_ipc_request,
+        );
+        assert!(matches!(
+            bad_resp,
+            DaemonResponse::Error {
+                code: ErrorCode::InvalidArgument,
+                ..
+            }
+        ));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    });
+}

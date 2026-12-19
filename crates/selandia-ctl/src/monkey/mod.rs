@@ -36,7 +36,9 @@ pub(crate) use self::helpers::write_report_atomic;
 use self::helpers::{
     close_all_interactive_surfaces, connect_client, fetch_snapshot, wait_for_reclaim_settled,
 };
-use self::malformed_ipc::{run_malformed_ipc_fuzz, run_studio_card_validation_fuzz};
+use self::malformed_ipc::{
+    run_desktop_mode_validation_fuzz, run_malformed_ipc_fuzz, run_studio_card_validation_fuzz,
+};
 use self::stage1_surfaces::run_stage_1_surface_thrash;
 use self::stage2_input::run_stage_2_input_and_focus;
 use self::stage3_dbus_sni::run_stage_3_dbus_notification_and_sni_tray;
@@ -134,15 +136,21 @@ pub async fn run_monkey_suite(
         run_stage_1_surface_thrash(&config, &mut client, &mut rng, initial_snapshot.locale).await?;
     let malformed_outcome = run_malformed_ipc_fuzz(&config, &mut client, &mut s1_lat).await?;
     let card_outcome = run_studio_card_validation_fuzz(&config, &mut client, &mut s1_lat).await?;
+    let mode_fuzz_outcome =
+        run_desktop_mode_validation_fuzz(&config, &mut client, &mut s1_lat).await?;
     close_all_interactive_surfaces(&mut client, &config.socket_path).await?;
 
     // Fold Stage 1B framing & validation invariants into Stage 1 so `stages.len()` stays 5
     // for backward compatibility with existing JSON report consumers.
-    stage1.operations += malformed_outcome.probes_executed + card_outcome.probes_executed;
+    stage1.operations += malformed_outcome.probes_executed
+        + card_outcome.probes_executed
+        + mode_fuzz_outcome.probes_executed;
     stage1.invariants_verified.extend(malformed_outcome.invariants);
     stage1.invariants_verified.extend(card_outcome.invariants);
+    stage1.invariants_verified.extend(mode_fuzz_outcome.invariants);
     stage1.failures.extend(malformed_outcome.failures);
     stage1.failures.extend(card_outcome.failures);
+    stage1.failures.extend(mode_fuzz_outcome.failures);
     stage1.latency = s1_lat.summarize();
     stage1.passed = stage1.failures.is_empty();
 
