@@ -454,8 +454,25 @@ fn kill_process_group_and_reap(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// Adaptive poll interval for waiting on the isolated `zbarimg` worker subprocess.
+///
+/// Fast QR codes resolve within tens of milliseconds, while pathological 4K images drop to a
+/// lower wake rate (`25ms`) to avoid unnecessary polling CPU. Always invoke from a worker thread
+/// (`gio::spawn_blocking`), never from the GTK main loop.
+pub(crate) fn qr_poll_interval(elapsed: Duration) -> Duration {
+    if elapsed < Duration::from_millis(50) {
+        Duration::from_millis(5)
+    } else if elapsed < Duration::from_millis(250) {
+        Duration::from_millis(15)
+    } else {
+        Duration::from_millis(25)
+    }
+}
+
 /// Run an isolated binary with `env_clear()`, minimal `LC_ALL=C`, `process_group(0)`, bounded
 /// stdout/stderr readers, and strict timeout + process-group kill/reap.
+///
+/// Must be called on a background worker thread (never directly on the GTK main loop).
 fn run_isolated_bounded(
     bin_path: &Path,
     args: &[&std::ffi::OsStr],
@@ -502,12 +519,14 @@ fn run_isolated_bounded(
             .ok()
     });
 
-    let deadline = Instant::now() + timeout;
+    let started = Instant::now();
+    let deadline = started + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {
-                if Instant::now() >= deadline {
+                let now = Instant::now();
+                if now >= deadline {
                     kill_process_group_and_reap(&mut child);
                     if let Some(h) = stdout_handle {
                         let _ = h.join();
@@ -520,7 +539,7 @@ fn run_isolated_bounded(
                         timeout.as_millis()
                     )));
                 }
-                thread::sleep(Duration::from_millis(12));
+                thread::sleep(qr_poll_interval(now.saturating_duration_since(started)));
             }
             Err(err) => {
                 kill_process_group_and_reap(&mut child);
@@ -820,6 +839,16 @@ mod tests {
         );
         assert!(matches!(res, Err(CaptureError::CommandFailed(_))));
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn qr_poll_interval_scales_responsively() {
+        assert_eq!(qr_poll_interval(Duration::from_millis(0)), Duration::from_millis(5));
+        assert_eq!(qr_poll_interval(Duration::from_millis(49)), Duration::from_millis(5));
+        assert_eq!(qr_poll_interval(Duration::from_millis(50)), Duration::from_millis(15));
+        assert_eq!(qr_poll_interval(Duration::from_millis(249)), Duration::from_millis(15));
+        assert_eq!(qr_poll_interval(Duration::from_millis(250)), Duration::from_millis(25));
+        assert_eq!(qr_poll_interval(Duration::from_secs(2)), Duration::from_millis(25));
     }
 
     #[test]
