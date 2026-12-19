@@ -236,6 +236,18 @@ pub enum UiEvent {
     ToggleMicMute,
     SetOveramp(bool),
     SelectSink(String),
+    SetSinkInputVolume {
+        stream_index: u32,
+        percent: u16,
+    },
+    SetSinkInputMute {
+        stream_index: u32,
+        muted: bool,
+    },
+    MoveSinkInput {
+        stream_index: u32,
+        sink_name: String,
+    },
     SetBrightnessPercent(u8),
     StepBrightness(i16),
     BrightnessUpdated(u8),
@@ -280,6 +292,16 @@ pub enum UiEvent {
     CycleWallpaper,
     SetWallpaper(String),
     MediaControl(MediaCommand),
+    RefreshMprisPlayers,
+    SelectMprisPlayer(String),
+    MprisSeek {
+        bus_name: Option<String>,
+        position_us: i64,
+    },
+    MprisPlayerControl {
+        bus_name: String,
+        command: MediaCommand,
+    },
     ToggleScreenRecord,
     TriggerOcrCapture,
     TriggerColorPick,
@@ -396,6 +418,7 @@ pub enum UiEvent {
     BluetoothUpdated(BluetoothSnapshot),
     WirelessBatteriesUpdated(WirelessBatterySnapshot),
     MprisUpdated(Option<MprisTrackInfo>),
+    MprisPlayersUpdated(Vec<MprisTrackInfo>),
     HardwareSampled(SystemTelemetrySnapshot),
     WaylandClipboardCaptured {
         mime_type: String,
@@ -476,6 +499,18 @@ pub enum BackendCommand {
     ToggleMicMute,
     SetOveramp(bool),
     SelectSink(String),
+    SetSinkInputVolume {
+        stream_index: u32,
+        percent: u16,
+    },
+    SetSinkInputMute {
+        stream_index: u32,
+        muted: bool,
+    },
+    MoveSinkInput {
+        stream_index: u32,
+        sink_name: String,
+    },
 
     SetNightLight {
         enabled: bool,
@@ -505,6 +540,16 @@ pub enum BackendCommand {
     SetIdleInhibited(bool),
     MediaControl(MediaCommand),
     RefreshMpris,
+    RefreshMprisPlayers,
+    SelectMprisPlayer(String),
+    MprisSeek {
+        bus_name: Option<String>,
+        position_us: i64,
+    },
+    MprisPlayerControl {
+        bus_name: String,
+        command: MediaCommand,
+    },
     SampleHardwareOnce,
 
     PublishClipboard {

@@ -489,6 +489,99 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
                 .backend
                 .send(BackendCommand::SelectSink(name));
         }
+        UiEvent::SetSinkInputVolume {
+            stream_index,
+            percent,
+        } => {
+            let mut guard = rc_coord.borrow_mut();
+            let max_v = if guard.model.audio.overamp_enabled {
+                150
+            } else {
+                100
+            };
+            let clamped = percent.min(max_v);
+            if let Some(s) = guard
+                .model
+                .audio
+                .sink_inputs
+                .iter_mut()
+                .find(|s| s.index == stream_index)
+            {
+                s.volume_percent = clamped;
+            }
+            if guard.is_quick_deck_open() {
+                guard.quick_deck.sync_sliders_only(&guard.model);
+            }
+            guard.backend.send(BackendCommand::SetSinkInputVolume {
+                stream_index,
+                percent: clamped,
+            });
+        }
+        UiEvent::SetSinkInputMute {
+            stream_index,
+            muted,
+        } => {
+            let mut guard = rc_coord.borrow_mut();
+            if let Some(s) = guard
+                .model
+                .audio
+                .sink_inputs
+                .iter_mut()
+                .find(|s| s.index == stream_index)
+            {
+                s.muted = muted;
+            }
+            if guard.is_quick_deck_open() {
+                guard.quick_deck.sync_sliders_only(&guard.model);
+            }
+            guard.backend.send(BackendCommand::SetSinkInputMute {
+                stream_index,
+                muted,
+            });
+        }
+        UiEvent::MoveSinkInput {
+            stream_index,
+            sink_name,
+        } => {
+            rc_coord.borrow().backend.send(BackendCommand::MoveSinkInput {
+                stream_index,
+                sink_name,
+            });
+        }
+        UiEvent::RefreshMprisPlayers => {
+            let guard = rc_coord.borrow();
+            if !guard.model.ephemeral {
+                guard.backend.send(BackendCommand::RefreshMprisPlayers);
+            }
+        }
+        UiEvent::SelectMprisPlayer(bus_name) => {
+            let guard = rc_coord.borrow();
+            if !guard.model.ephemeral {
+                guard
+                    .backend
+                    .send(BackendCommand::SelectMprisPlayer(bus_name));
+            }
+        }
+        UiEvent::MprisSeek {
+            bus_name,
+            position_us,
+        } => {
+            let guard = rc_coord.borrow();
+            if !guard.model.ephemeral {
+                guard.backend.send(BackendCommand::MprisSeek {
+                    bus_name,
+                    position_us,
+                });
+            }
+        }
+        UiEvent::MprisPlayerControl { bus_name, command } => {
+            let guard = rc_coord.borrow();
+            if !guard.model.ephemeral {
+                guard
+                    .backend
+                    .send(BackendCommand::MprisPlayerControl { bus_name, command });
+            }
+        }
         UiEvent::SetBrightnessPercent(pct) => {
             let mut guard = rc_coord.borrow_mut();
             let clamped = guard.backend.brightness.set_percent(pct);
@@ -1051,6 +1144,10 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
             if guard.is_quick_deck_open() {
                 guard.quick_deck.sync_from_model(&guard.model);
             }
+        }
+        UiEvent::MprisPlayersUpdated(tracks) => {
+            let guard = rc_coord.borrow();
+            guard.quick_deck.update_mpris_players(tracks, &guard.model);
         }
         UiEvent::HardwareSampled(tele) => {
             let mut guard = rc_coord.borrow_mut();

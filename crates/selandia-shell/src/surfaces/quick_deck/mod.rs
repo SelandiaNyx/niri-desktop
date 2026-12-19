@@ -20,6 +20,7 @@
 mod audio_brightness;
 mod connectivity;
 mod media_telemetry;
+mod per_app_mixer;
 mod power_theme;
 
 #[cfg(test)]
@@ -125,28 +126,45 @@ impl QuickDeckSurface {
             &audio_brightness.sink_expand_btn,
             &audio_brightness.sink_revealer,
             [
+                (&audio_brightness.per_app_mixer.revealer, &audio_brightness.per_app_mixer.expand_btn),
                 (&connectivity.wifi_revealer, &connectivity.wifi_expand_btn),
                 (&connectivity.bt_revealer, &connectivity.bt_expand_btn),
             ],
             None,
+            false,
+        );
+        wire_accordion_button(
+            &audio_brightness.per_app_mixer.expand_btn,
+            &audio_brightness.per_app_mixer.revealer,
+            [
+                (&audio_brightness.sink_revealer, &audio_brightness.sink_expand_btn),
+                (&connectivity.wifi_revealer, &connectivity.wifi_expand_btn),
+                (&connectivity.bt_revealer, &connectivity.bt_expand_btn),
+            ],
+            None,
+            true,
         );
         wire_accordion_button(
             &connectivity.wifi_expand_btn,
             &connectivity.wifi_revealer,
             [
                 (&audio_brightness.sink_revealer, &audio_brightness.sink_expand_btn),
+                (&audio_brightness.per_app_mixer.revealer, &audio_brightness.per_app_mixer.expand_btn),
                 (&connectivity.bt_revealer, &connectivity.bt_expand_btn),
             ],
             Some((ui_tx.clone(), UiEvent::RefreshWifiScan)),
+            false,
         );
         wire_accordion_button(
             &connectivity.bt_expand_btn,
             &connectivity.bt_revealer,
             [
                 (&audio_brightness.sink_revealer, &audio_brightness.sink_expand_btn),
+                (&audio_brightness.per_app_mixer.revealer, &audio_brightness.per_app_mixer.expand_btn),
                 (&connectivity.wifi_revealer, &connectivity.wifi_expand_btn),
             ],
             Some((ui_tx.clone(), UiEvent::RefreshBluetooth)),
+            false,
         );
 
         card.append(&bento_grid);
@@ -158,6 +176,8 @@ impl QuickDeckSurface {
         let media_telemetry = MediaTelemetrySection::build(model, gap, jump_icon, &ui_tx);
         card.append(&media_telemetry.mpris_card);
         card.append(&media_telemetry.tele_card);
+
+        media_telemetry.bind_window_lifecycle(&window, &ui_tx);
 
         let outer_scroll = gtk4::ScrolledWindow::builder()
             .hscrollbar_policy(gtk4::PolicyType::Never)
@@ -181,9 +201,10 @@ impl QuickDeckSurface {
                 header.pwr_btn.clone().upcast(),
             ],
             vec![
+                audio_brightness.mic_mute_btn.clone().upcast(),
                 audio_brightness.overamp_btn.clone().upcast(),
+                audio_brightness.per_app_mixer.expand_btn.clone().upcast(),
                 audio_brightness.sink_expand_btn.clone().upcast(),
-                audio_brightness.audio_studio_btn.clone().upcast(),
             ],
             vec![
                 audio_brightness.night_light_btn.clone().upcast(),
@@ -221,6 +242,7 @@ impl QuickDeckSurface {
                 media_telemetry.mpris_prev_btn.clone().upcast(),
                 media_telemetry.mpris_play_btn.clone().upcast(),
                 media_telemetry.mpris_next_btn.clone().upcast(),
+                media_telemetry.mpris_player_btn.clone().upcast(),
             ],
         ];
         install_deck_keyboard_controller(
@@ -262,7 +284,9 @@ impl QuickDeckSurface {
     }
 
     pub fn expanded_section(&self) -> QuickDeckSection {
-        if self.audio_brightness.sink_revealer.reveals_child() {
+        if self.audio_brightness.sink_revealer.reveals_child()
+            || self.audio_brightness.per_app_mixer.revealer.reveals_child()
+        {
             QuickDeckSection::Audio
         } else if self.connectivity.wifi_revealer.reveals_child() {
             QuickDeckSection::Wifi
@@ -273,9 +297,18 @@ impl QuickDeckSurface {
         }
     }
 
+    pub fn update_mpris_players(
+        &self,
+        tracks: Vec<selandia_sys::MprisTrackInfo>,
+        model: &ShellModel,
+    ) {
+        self.media_telemetry.update_mpris_players(tracks, model);
+    }
+
     pub fn expand_section(&self, section: QuickDeckSection) {
         self.audio_brightness
             .set_sink_expanded(section == QuickDeckSection::Audio);
+        self.audio_brightness.set_apps_expanded(false);
         self.connectivity
             .set_wifi_expanded(section == QuickDeckSection::Wifi);
         self.connectivity
@@ -331,6 +364,7 @@ impl QuickDeckSurface {
 
     pub fn collapse_expanders(&self) {
         self.audio_brightness.set_sink_expanded(false);
+        self.audio_brightness.set_apps_expanded(false);
         self.connectivity.set_wifi_expanded(false);
         self.connectivity.set_bt_expanded(false);
     }
@@ -430,8 +464,9 @@ pub(super) fn build_studio_jump_button(
 fn wire_accordion_button(
     btn: &gtk4::Button,
     own_rev: &gtk4::Revealer,
-    others: [(&gtk4::Revealer, &gtk4::Button); 2],
+    others: [(&gtk4::Revealer, &gtk4::Button); 3],
     on_open_event: Option<(UnboundedSender<UiEvent>, UiEvent)>,
+    own_is_text_chip: bool,
 ) {
     let btn_ref = btn.clone();
     let own_ref = own_rev.clone();
@@ -439,12 +474,27 @@ fn wire_accordion_button(
     let o0_btn = others[0].1.clone();
     let o1_rev = others[1].0.clone();
     let o1_btn = others[1].1.clone();
+    let o2_rev = others[2].0.clone();
+    let o2_btn = others[2].1.clone();
     btn.connect_clicked(move |_| {
         let next = !own_ref.reveals_child();
-        apply_expander_pair(&own_ref, &btn_ref, next);
+        if own_is_text_chip {
+            own_ref.set_reveal_child(next);
+            btn_ref.update_state(&[gtk4::accessible::State::Expanded(Some(next))]);
+            set_active_class(&btn_ref, next);
+        } else {
+            apply_expander_pair(&own_ref, &btn_ref, next);
+        }
         if next {
-            apply_expander_pair(&o0_rev, &o0_btn, false);
-            apply_expander_pair(&o1_rev, &o1_btn, false);
+            for (r, b) in [(&o0_rev, &o0_btn), (&o1_rev, &o1_btn), (&o2_rev, &o2_btn)] {
+                if b.has_css_class("nyx-chip") {
+                    r.set_reveal_child(false);
+                    b.update_state(&[gtk4::accessible::State::Expanded(Some(false))]);
+                    set_active_class(b, false);
+                } else {
+                    apply_expander_pair(r, b, false);
+                }
+            }
             if let Some((ref tx, ref ev)) = on_open_event {
                 let _ = tx.send(ev.clone());
             }
@@ -466,6 +516,8 @@ fn install_deck_keyboard_controller(
     let bs = audio_brightness.bright_scale.clone();
     let sink_rev = audio_brightness.sink_revealer.clone();
     let sink_btn = audio_brightness.sink_expand_btn.clone();
+    let apps_rev = audio_brightness.per_app_mixer.revealer.clone();
+    let apps_btn = audio_brightness.per_app_mixer.expand_btn.clone();
     let wifi_rev = connectivity.wifi_revealer.clone();
     let wifi_btn = connectivity.wifi_expand_btn.clone();
     let bt_rev = connectivity.bt_revealer.clone();
@@ -477,7 +529,12 @@ fn install_deck_keyboard_controller(
         let shift = state.contains(gdk4::ModifierType::SHIFT_MASK);
 
         if keyval == gdk4::Key::Escape {
-            let collapsed_anchor = if sink_rev.reveals_child() {
+            let collapsed_anchor = if apps_rev.reveals_child() {
+                apps_rev.set_reveal_child(false);
+                apps_btn.update_state(&[gtk4::accessible::State::Expanded(Some(false))]);
+                set_active_class(&apps_btn, false);
+                Some(apps_btn.clone())
+            } else if sink_rev.reveals_child() {
                 apply_expander_pair(&sink_rev, &sink_btn, false);
                 Some(sink_btn.clone())
             } else if wifi_rev.reveals_child() {

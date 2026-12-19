@@ -19,14 +19,20 @@
 use std::env;
 use std::time::Duration;
 
-use selandia_sys::{AudioController, AudioSnapshot, BrightnessBackend, BrightnessController, UserDesktopState};
+use selandia_ipc::MediaCommand;
+use selandia_sys::dbus_services::select_mpris_track;
+use selandia_sys::{
+    AudioController, AudioSnapshot, BrightnessBackend, BrightnessController, MprisController,
+    UserDesktopState,
+};
 use selandia_wayland::NightLightController;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::state::UiEvent;
 
-/// Runtime controller bundle for PipeWire audio, backlight/DDC-CI brightness, and Night Light LUT.
+/// Runtime controller bundle for PipeWire audio, backlight/DDC-CI brightness, Night Light LUT,
+/// and per-app / multi-player MPRIS 2.0 Quick Deck controls.
 pub(super) struct AudioBrightnessState {
     audio: AudioController,
     latest_audio_snap: AudioSnapshot,
@@ -34,7 +40,10 @@ pub(super) struct AudioBrightnessState {
     audio_sub_task: Option<JoinHandle<()>>,
     _brightness: BrightnessController,
     night_light_tx: Option<std::sync::mpsc::Sender<(bool, u32)>>,
+    mpris: Option<MprisController>,
+    selected_mpris_bus: Option<String>,
     ephemeral: bool,
+    host_safe_dbus: bool,
     allow_compositor_connect: bool,
     ui_tx: mpsc::UnboundedSender<UiEvent>,
 }
@@ -101,6 +110,14 @@ impl AudioBrightnessState {
             let _ = tx.send((true, u32::from(user_state.night_light.kelvin)));
         }
 
+        let is_private_probe = env::var("SELANDIA_PRIVATE_PROBE").ok().as_deref() == Some("1");
+        let host_safe_dbus = !ephemeral
+            || is_private_probe
+            || env::var("DBUS_SESSION_BUS_ADDRESS")
+                .ok()
+                .is_some_and(|a| {
+                    a.contains("/tmp/") || a.contains("selandia-") || a.contains("private")
+                });
         Self {
             audio,
             latest_audio_snap: AudioSnapshot::default(),
@@ -108,7 +125,10 @@ impl AudioBrightnessState {
             audio_sub_task,
             _brightness: brightness,
             night_light_tx,
+            mpris: None,
+            selected_mpris_bus: None,
             ephemeral,
+            host_safe_dbus,
             allow_compositor_connect,
             ui_tx: ui_tx.clone(),
         }
@@ -167,6 +187,116 @@ impl AudioBrightnessState {
     pub(super) async fn select_sink(&self, sink_name: &str) {
         if !self.ephemeral && self.audio.set_default_sink(sink_name).await.is_ok() {
             self.publish_cached_snapshot().await;
+        }
+    }
+
+    pub(super) async fn set_sink_input_volume(&self, stream_index: u32, percent: u16) {
+        if !self.ephemeral
+            && self
+                .audio
+                .set_sink_input_volume(stream_index, percent)
+                .await
+                .is_ok()
+            && let Ok(snap) = self.audio.refresh_snapshot().await
+        {
+            let _ = self.ui_tx.send(UiEvent::AudioUpdated(snap));
+        }
+    }
+
+    pub(super) async fn set_sink_input_mute(&self, stream_index: u32, muted: bool) {
+        if !self.ephemeral
+            && self
+                .audio
+                .set_sink_input_mute(stream_index, muted)
+                .await
+                .is_ok()
+            && let Ok(snap) = self.audio.refresh_snapshot().await
+        {
+            let _ = self.ui_tx.send(UiEvent::AudioUpdated(snap));
+        }
+    }
+
+    pub(super) async fn move_sink_input_to_sink(&self, stream_index: u32, sink_name: &str) {
+        if !self.ephemeral
+            && self
+                .audio
+                .move_sink_input_to_sink(stream_index, sink_name)
+                .await
+                .is_ok()
+            && let Ok(snap) = self.audio.refresh_snapshot().await
+        {
+            let _ = self.ui_tx.send(UiEvent::AudioUpdated(snap));
+        }
+    }
+
+    async fn ensure_mpris(&mut self) -> Option<MprisController> {
+        if self.ephemeral || !self.host_safe_dbus {
+            return None;
+        }
+        if let Some(ref mp) = self.mpris {
+            return Some(mp.clone());
+        }
+        let mp = MprisController::connect_session().await.ok()?;
+        self.mpris = Some(mp.clone());
+        Some(mp)
+    }
+
+    pub(super) async fn refresh_mpris_players(&mut self) {
+        let Some(mp) = self.ensure_mpris().await else {
+            return;
+        };
+        match mp.list_tracks().await {
+            Ok(tracks) => {
+                let selected =
+                    select_mpris_track(&tracks, self.selected_mpris_bus.as_deref()).cloned();
+                let _ = self.ui_tx.send(UiEvent::MprisPlayersUpdated(tracks));
+                let _ = self.ui_tx.send(UiEvent::MprisUpdated(selected));
+            }
+            Err(_) => {
+                self.mpris = None;
+            }
+        }
+    }
+
+    pub(super) async fn select_mpris_player(&mut self, bus_name: String) {
+        self.selected_mpris_bus = Some(bus_name.clone());
+        self.refresh_mpris_players().await;
+    }
+
+    pub(super) async fn dispatch_mpris_command(&mut self, bus_name: String, command: MediaCommand) {
+        let Some(mp) = self.ensure_mpris().await else {
+            return;
+        };
+        if mp.dispatch(command, Some(&bus_name)).await.is_err() {
+            self.mpris = None;
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(55)).await;
+        if let Ok(tracks) = mp.list_tracks().await {
+            let selected = select_mpris_track(&tracks, Some(&bus_name)).cloned();
+            let _ = self.ui_tx.send(UiEvent::MprisPlayersUpdated(tracks));
+            let _ = self.ui_tx.send(UiEvent::MprisUpdated(selected));
+        }
+    }
+
+    pub(super) async fn seek_mpris_position(
+        &mut self,
+        bus_name: Option<String>,
+        position_us: i64,
+    ) {
+        let Some(mp) = self.ensure_mpris().await else {
+            return;
+        };
+        let target = bus_name.or_else(|| self.selected_mpris_bus.clone());
+        if mp.set_position(target.as_deref(), position_us).await.is_err() {
+            self.mpris = None;
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        if let Ok(tracks) = mp.list_tracks().await {
+            let selected = select_mpris_track(&tracks, target.as_deref()).cloned();
+            let _ = self.ui_tx.send(UiEvent::MprisPlayersUpdated(tracks));
+            let _ = self.ui_tx.send(UiEvent::MprisUpdated(selected));
         }
     }
 

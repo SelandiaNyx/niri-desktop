@@ -22,6 +22,7 @@ use selandia_design::tr;
 use selandia_ipc::{StudioTab, UiLocale};
 use tokio::sync::mpsc::UnboundedSender;
 
+use super::per_app_mixer::PerAppMixerSection;
 use super::{
     apply_expander_pair, build_studio_jump_button, make_ellipsized_list_row,
     set_accessible_tooltip, set_active_class,
@@ -29,16 +30,19 @@ use super::{
 use crate::state::{ShellModel, UiEvent};
 use crate::surfaces::clear_box_children;
 
-/// Tactile Audio Volume + Display Brightness card with inline sink selector & Studio jumps.
+/// Tactile Audio Volume + Display Brightness card with mic mute pill, inline sink selector,
+/// collapsible per-app mixer, and Studio deep-jumps.
 pub(super) struct AudioBrightnessSection {
     pub card: gtk4::Box,
     pub vol_mute_btn: gtk4::Button,
+    pub mic_mute_btn: gtk4::Button,
     pub vol_scale: gtk4::Scale,
     pub vol_value_label: gtk4::Label,
     pub overamp_btn: gtk4::Button,
     pub sink_expand_btn: gtk4::Button,
     pub audio_studio_btn: gtk4::Button,
     pub sink_revealer: gtk4::Revealer,
+    pub per_app_mixer: PerAppMixerSection,
     sink_list_box: gtk4::Box,
     pub bright_scale: gtk4::Scale,
     pub bright_value_label: gtk4::Label,
@@ -97,6 +101,16 @@ impl AudioBrightnessSection {
         vol_value_label.add_css_class("nyx-telemetry-value");
         vol_value_label.set_width_chars(4);
 
+        let mic_mute_btn = gtk4::Button::from_icon_name("microphone-sensitivity-high-symbolic");
+        mic_mute_btn.add_css_class("nyx-icon-btn");
+        mic_mute_btn.set_cursor_from_name(Some("pointer"));
+        {
+            let tx = ui_tx.clone();
+            mic_mute_btn.connect_clicked(move |_| {
+                let _ = tx.send(UiEvent::ToggleMicMute);
+            });
+        }
+
         let overamp_btn = gtk4::Button::with_label("150%");
         overamp_btn.add_css_class("nyx-chip");
         overamp_btn.set_cursor_from_name(Some("pointer"));
@@ -113,6 +127,8 @@ impl AudioBrightnessSection {
                 let _ = tx.send(UiEvent::SetOveramp(next));
             });
         }
+
+        let per_app_mixer = PerAppMixerSection::build(model, ui_tx.clone());
 
         let sink_expand_btn = gtk4::Button::from_icon_name("pan-down-symbolic");
         sink_expand_btn.add_css_class("nyx-icon-btn");
@@ -135,11 +151,21 @@ impl AudioBrightnessSection {
         vol_row.append(&vol_mute_btn);
         vol_row.append(&vol_scale);
         vol_row.append(&vol_value_label);
-        vol_row.append(&overamp_btn);
-        vol_row.append(&sink_expand_btn);
         vol_row.append(&audio_studio_btn);
+
+        let audio_tools_row = gtk4::Box::new(gtk4::Orientation::Horizontal, sub_gap);
+        audio_tools_row.append(&mic_mute_btn);
+        audio_tools_row.append(&overamp_btn);
+        let tools_spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        tools_spacer.set_hexpand(true);
+        audio_tools_row.append(&tools_spacer);
+        audio_tools_row.append(&per_app_mixer.expand_btn);
+        audio_tools_row.append(&sink_expand_btn);
+
         card.append(&vol_row);
+        card.append(&audio_tools_row);
         card.append(&sink_revealer);
+        card.append(&per_app_mixer.revealer);
 
         // Row 2: Brightness Icon + Slider + Value + Night Light Chip + Studio Display Jump
         let bright_row = gtk4::Box::new(gtk4::Orientation::Horizontal, sub_gap);
@@ -196,12 +222,14 @@ impl AudioBrightnessSection {
         Self {
             card,
             vol_mute_btn,
+            mic_mute_btn,
             vol_scale,
             vol_value_label,
             overamp_btn,
             sink_expand_btn,
             audio_studio_btn,
             sink_revealer,
+            per_app_mixer,
             sink_list_box,
             bright_scale,
             bright_value_label,
@@ -220,10 +248,15 @@ impl AudioBrightnessSection {
     pub(super) fn set_reduced_motion(&self, reduced_motion: bool) {
         self.sink_revealer
             .set_transition_duration(if reduced_motion { 0 } else { 150 });
+        self.per_app_mixer.set_reduced_motion(reduced_motion);
     }
 
     pub(super) fn set_sink_expanded(&self, open: bool) {
         apply_expander_pair(&self.sink_revealer, &self.sink_expand_btn, open);
+    }
+
+    pub(super) fn set_apps_expanded(&self, open: bool) {
+        self.per_app_mixer.set_expanded(open);
     }
 
     /// Lightweight slider/mute/overamp update during rapid drag or key step events without tearing down sink lists.
@@ -251,8 +284,24 @@ impl AudioBrightnessSection {
             } else {
                 "audio-volume-high-symbolic"
             });
+        self.mic_mute_btn
+            .set_icon_name(if model.snapshot.mic_muted {
+                "microphone-sensitivity-muted-symbolic"
+            } else {
+                "microphone-sensitivity-high-symbolic"
+            });
+        set_active_class(&self.mic_mute_btn, model.snapshot.mic_muted);
+        set_accessible_tooltip(
+            &self.mic_mute_btn,
+            if model.snapshot.mic_muted {
+                tr(loc, "取消麦克风静音", "Unmute Microphone")
+            } else {
+                tr(loc, "静音麦克风", "Mute Microphone")
+            },
+        );
         set_accessible_tooltip(&self.vol_mute_btn, tr(loc, "静音切换", "Toggle Mute"));
         set_accessible_tooltip(&self.vol_scale, tr(loc, "系统音量", "System Volume"));
+        self.per_app_mixer.sync_values_only(model);
 
         self.bright_scale.set_sensitive(model.brightness_available);
         if model.brightness_available {
@@ -306,6 +355,7 @@ impl AudioBrightnessSection {
         );
 
         self.sync_sliders_only(model);
+        self.per_app_mixer.sync_from_model(model);
         set_active_class(&self.night_light_btn, model.night_light_enabled);
         let nl_lbl = match loc {
             UiLocale::ZhCn => format!("{}K 夜览", model.night_light_kelvin),
