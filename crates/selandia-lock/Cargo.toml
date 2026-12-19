@@ -12,9 +12,8 @@ workspace = true
 
 [dependencies]
 cairo-rs = { workspace = true, features = ["png"] }
-gdk4 = { workspace = true }
+gdk-pixbuf = { workspace = true }
 glib = { workspace = true }
-gtk4 = { workspace = true }
 libc = { workspace = true }
 pango = { workspace = true }
 selandia-design = { workspace = true }

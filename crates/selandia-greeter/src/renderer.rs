@@ -15,7 +15,7 @@ use std::path::Path;
 
 use cairo::{Context, Format, ImageSurface, LinearGradient, Operator, RadialGradient};
 use glib::translate::{FromGlibPtrFull, ToGlibPtr};
-use gtk4::gdk_pixbuf::{Colorspace, InterpType, Pixbuf};
+use gdk_pixbuf::{Colorspace, InterpType, Pixbuf};
 use pango::{Alignment, AttrFontFeatures, AttrInt, AttrList, EllipsizeMode, FontDescription, Weight};
 use selandia_design::{ResolvedTheme, Rgb, WCAG_AA_NORMAL, tr};
 use selandia_ipc::UiLocale;
