@@ -1105,7 +1105,9 @@ impl ShellCoordinator {
         if self.applied_display_css_provider != self.css_provider {
             self.flush_display_css_provider();
             self.rail.apply_geometry_and_edge(&self.model, true);
-            self.rail.sync_from_model(&self.model);
+            // Pure theme/CSS swaps only need palette sync + redraw; full widget rebuilds
+            // (`sync_from_model`) churn icons/Pango/GL atlases and inflate swapchain DMA-BUFs.
+            self.rail.sync_theme_only(&self.model);
             if self.open_interactive.contains("selandia-deck") {
                 self.quick_deck.sync_theme_only(&self.model);
             }

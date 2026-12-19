@@ -786,6 +786,20 @@ fn execute_monkey_probe(
                         }
                         guard.flush_deferred_theme_housekeeping();
                     }
+                    // Also reclaim inactive, already-unmapped OSD/Toast surfaces so transient
+                    // `DesktopMode` or notification bursts never pin DMA-BUFs across health probes.
+                    let idle_transient_wins = [
+                        (!guard.osd.is_active(), guard.osd.window.clone()),
+                        (!guard.toast.is_active(), guard.toast.window.clone()),
+                    ];
+                    for (inactive, win) in idle_transient_wins {
+                        if inactive && !win.is_visible() && !win.is_mapped() && win.is_realized() {
+                            if let Some(ref mut mgr) = guard.blur_mgr {
+                                mgr.release_window_blur(win.upcast_ref());
+                            }
+                            WidgetExt::unrealize(&win);
+                        }
+                    }
                 }
             }
             if !deferred_unmaps.is_empty() {
