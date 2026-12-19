@@ -23,7 +23,6 @@
 //!   paths; never runs `pkexec` or writes `/etc` during read-only probes or unit tests.
 
 use std::collections::{BTreeMap, HashSet};
-use std::env;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
@@ -629,13 +628,7 @@ pub struct SystemProxyConfig {
 }
 
 fn xdg_config_home() -> PathBuf {
-    if let Some(dir) = env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        PathBuf::from(dir)
-    } else if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
-        PathBuf::from(home).join(".config")
-    } else {
-        PathBuf::from("/tmp/.config")
-    }
+    crate::fs_safe::resolve_xdg_dir_private_fallback("XDG_CONFIG_HOME", ".config", "config")
 }
 
 /// Resolve the isolated drop-in path (`$XDG_CONFIG_HOME/environment.d/60-selandia-proxy.conf`).
@@ -1428,6 +1421,7 @@ pub async fn apply_etc_hosts_entries_via_polkit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::env;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn unique_tmp_dir(tag: &str) -> PathBuf {

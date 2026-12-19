@@ -78,49 +78,35 @@ fn unique_capture_path(dir: &Path, prefix: &str, ext: &str) -> PathBuf {
     }
 }
 
+const CAPTURE_INTERACTIVE_TIMEOUT: Duration = Duration::from_secs(120);
+const CAPTURE_TOOL_TIMEOUT: Duration = Duration::from_secs(15);
+const CAPTURE_OCR_TIMEOUT: Duration = Duration::from_secs(30);
+
 fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), CaptureError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let seq = CAPTURE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("capture.tmp");
-    let tmp = parent.join(format!(".{file_name}.tmp-{}-{seq}", std::process::id()));
-    if let Err(err) = fs::write(&tmp, bytes) {
-        let _ = fs::remove_file(&tmp);
-        return Err(CaptureError::Io(err));
-    }
-    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-    if let Err(err) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(CaptureError::Io(err));
-    }
+    // Use `O_CREAT|O_EXCL|O_NOFOLLOW` with `0o600` before writing so screenshots/swatches are
+    // never briefly world-readable under the process umask.
+    crate::fs_safe::atomic_write_bytes_strict(path, bytes, 0o600, true)?;
     Ok(())
 }
 
-/// Default screenshot directory (`~/Pictures/Screenshots`).
+/// Default screenshot directory (`~/Pictures/Screenshots`, or UID-private `0700` fallback).
 pub fn default_screenshots_dir() -> PathBuf {
-    if let Some(pic) = env::var_os("XDG_PICTURES_DIR").filter(|v| !v.is_empty()) {
-        return PathBuf::from(pic).join("Screenshots");
-    }
-    if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(home).join("Pictures/Screenshots");
-    }
-    PathBuf::from("/tmp/Screenshots")
+    crate::fs_safe::resolve_xdg_dir_private_fallback(
+        "XDG_PICTURES_DIR",
+        "Pictures",
+        "screenshots",
+    )
+    .join("Screenshots")
 }
 
-/// Default hardware screen recordings directory (`~/Videos/Recordings`).
+/// Default hardware screen recordings directory (`~/Videos/Recordings`, or UID-private `0700` fallback).
 pub fn default_recordings_dir() -> PathBuf {
-    if let Some(vid) = env::var_os("XDG_VIDEOS_DIR").filter(|v| !v.is_empty()) {
-        return PathBuf::from(vid).join("Recordings");
-    }
-    if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(home).join("Videos/Recordings");
-    }
-    PathBuf::from("/tmp/Recordings")
+    crate::fs_safe::resolve_xdg_dir_private_fallback(
+        "XDG_VIDEOS_DIR",
+        "Videos",
+        "recordings",
+    )
+    .join("Recordings")
 }
 
 // ============================================================================
@@ -384,10 +370,15 @@ pub async fn select_region_slurp() -> Result<String, CaptureError> {
     if !command_in_path("slurp") {
         return Err(CaptureError::MissingTool("slurp".into()));
     }
-    let out = Command::new("slurp")
-        .stdin(Stdio::null())
-        .output()
-        .await?;
+    let out = tokio::time::timeout(
+        CAPTURE_INTERACTIVE_TIMEOUT,
+        Command::new("slurp")
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| CaptureError::CommandFailed("slurp timed out".into()))??;
     if !out.status.success() {
         return Err(CaptureError::Cancelled);
     }
@@ -412,13 +403,18 @@ pub async fn capture_region_screenshot(
         fs::create_dir_all(&target_dir)?;
         let planned_path = unique_capture_path(&target_dir, "Screenshot", "png");
         let args = build_selandia_capture_region_args(&planned_path, open_in_satty);
-        let out = Command::new(&bin)
-            .args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .await?;
+        let out = tokio::time::timeout(
+            CAPTURE_INTERACTIVE_TIMEOUT,
+            Command::new(&bin)
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .map_err(|_| CaptureError::CommandFailed("selandia-capture timed out".into()))??;
         return parse_selandia_capture_region_output(
             &out.stdout,
             &out.stderr,
@@ -437,16 +433,25 @@ pub async fn capture_region_screenshot(
     let saved_path = unique_capture_path(&target_dir, "Screenshot", "png");
 
     if open_in_satty && command_in_path("satty") {
-        let grim_out = Command::new("grim")
-            .args(["-g", &geometry, "-"])
-            .stdin(Stdio::null())
-            .output()
-            .await?;
+        let grim_out = tokio::time::timeout(
+            CAPTURE_TOOL_TIMEOUT,
+            Command::new("grim")
+                .args(["-g", &geometry, "-"])
+                .stdin(Stdio::null())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .map_err(|_| CaptureError::CommandFailed("grim timed out".into()))??;
         if !grim_out.status.success() || grim_out.stdout.is_empty() {
             return Err(CaptureError::CommandFailed(
                 String::from_utf8_lossy(&grim_out.stderr).trim().to_string(),
             ));
         }
+
+        // Persist raw capture atomically BEFORE spawning satty and propagate any write failure
+        // instead of falsely reporting `saved_path` as saved.
+        write_bytes_atomic(&saved_path, &grim_out.stdout)?;
 
         let mut satty_cmd = Command::new("satty");
         satty_cmd
@@ -472,8 +477,6 @@ pub async fn capture_region_screenshot(
         tokio::spawn(async move {
             let _ = child.wait().await;
         });
-        // Also persist the raw capture atomically so the file exists cleanly even if Satty closes unsaved.
-        let _ = write_bytes_atomic(&saved_path, &grim_out.stdout);
 
         return Ok(RegionScreenshotOutcome {
             geometry,
@@ -483,12 +486,17 @@ pub async fn capture_region_screenshot(
         });
     }
 
-    let grim_out = Command::new("grim")
-        .args(["-g", &geometry])
-        .arg(&saved_path)
-        .stdin(Stdio::null())
-        .output()
-        .await?;
+    let grim_out = tokio::time::timeout(
+        CAPTURE_TOOL_TIMEOUT,
+        Command::new("grim")
+            .args(["-g", &geometry])
+            .arg(&saved_path)
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| CaptureError::CommandFailed("grim timed out".into()))??;
     if !grim_out.status.success() {
         if saved_path.exists() && fs::metadata(&saved_path).is_ok_and(|m| m.len() == 0) {
             let _ = fs::remove_file(&saved_path);
@@ -571,12 +579,17 @@ async fn copy_bytes_to_wl_clipboard(mime_type: &str, bytes: &[u8]) -> Result<(),
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .kill_on_drop(true)
         .spawn()?;
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(bytes).await?;
+        tokio::time::timeout(CAPTURE_TOOL_TIMEOUT, stdin.write_all(bytes))
+            .await
+            .map_err(|_| CaptureError::CommandFailed("wl-copy write timed out".into()))??;
         let _ = stdin.shutdown().await;
     }
-    let status = child.wait().await?;
+    let status = tokio::time::timeout(CAPTURE_TOOL_TIMEOUT, child.wait())
+        .await
+        .map_err(|_| CaptureError::CommandFailed("wl-copy timed out".into()))??;
     if status.success() {
         Ok(())
     } else {
@@ -970,11 +983,16 @@ pub async fn list_installed_tesseract_langs() -> Result<Vec<String>, CaptureErro
     if !command_in_path("tesseract") {
         return Err(CaptureError::MissingTool("tesseract".into()));
     }
-    let out = Command::new("tesseract")
-        .arg("--list-langs")
-        .stdin(Stdio::null())
-        .output()
-        .await?;
+    let out = tokio::time::timeout(
+        CAPTURE_TOOL_TIMEOUT,
+        Command::new("tesseract")
+            .arg("--list-langs")
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| CaptureError::CommandFailed("tesseract --list-langs timed out".into()))??;
     let combined = format!(
         "{}\n{}",
         String::from_utf8_lossy(&out.stdout),
@@ -1027,14 +1045,19 @@ pub async fn run_png_bytes_ocr(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()?;
 
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(png_bytes).await?;
+        tokio::time::timeout(CAPTURE_OCR_TIMEOUT, stdin.write_all(png_bytes))
+            .await
+            .map_err(|_| CaptureError::CommandFailed("tesseract stdin timed out".into()))??;
         let _ = stdin.shutdown().await;
     }
 
-    let out = child.wait_with_output().await?;
+    let out = tokio::time::timeout(CAPTURE_OCR_TIMEOUT, child.wait_with_output())
+        .await
+        .map_err(|_| CaptureError::CommandFailed("tesseract timed out".into()))??;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(CaptureError::CommandFailed(format!(
@@ -1058,13 +1081,18 @@ pub async fn run_screen_ocr(
 ) -> Result<OcrOutcome, CaptureError> {
     if let Some(bin) = resolve_selandia_capture_binary() {
         let args = build_selandia_capture_ocr_args(preferred_lang);
-        let out = Command::new(&bin)
-            .args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .await?;
+        let out = tokio::time::timeout(
+            CAPTURE_INTERACTIVE_TIMEOUT,
+            Command::new(&bin)
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .map_err(|_| CaptureError::CommandFailed("selandia-capture OCR timed out".into()))??;
         let mut outcome = parse_selandia_capture_ocr_output(
             &out.stdout,
             &out.stderr,
@@ -1088,11 +1116,16 @@ pub async fn run_screen_ocr(
     }
 
     let geometry = select_region_slurp().await?;
-    let grim_out = Command::new("grim")
-        .args(["-g", &geometry, "-"])
-        .stdin(Stdio::null())
-        .output()
-        .await?;
+    let grim_out = tokio::time::timeout(
+        CAPTURE_TOOL_TIMEOUT,
+        Command::new("grim")
+            .args(["-g", &geometry, "-"])
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| CaptureError::CommandFailed("grim timed out".into()))??;
     if !grim_out.status.success() || grim_out.stdout.is_empty() {
         return Err(CaptureError::CommandFailed(
             String::from_utf8_lossy(&grim_out.stderr).trim().to_string(),

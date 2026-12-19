@@ -364,53 +364,12 @@ pub fn resolve_pam_service_in(pam_dir: &Path) -> &'static str {
     "login"
 }
 
-/// Resolve the effective OS username for `geteuid()` using thread-safe `libc::getpwuid_r`.
+/// Resolve the calling effective user's name strictly via `getpwuid_r` with `ERANGE` retry.
+/// Never falls back to untrusted `$USER` / `$LOGNAME` environment variables.
 pub fn current_username() -> Result<String, PamError> {
-    // SAFETY: `geteuid` takes no arguments and is always thread-safe.
-    let uid = unsafe { libc::geteuid() };
-    let mut pwd = libc::passwd {
-        pw_name: ptr::null_mut(),
-        pw_passwd: ptr::null_mut(),
-        pw_uid: 0,
-        pw_gid: 0,
-        pw_gecos: ptr::null_mut(),
-        pw_dir: ptr::null_mut(),
-        pw_shell: ptr::null_mut(),
-    };
-    let mut result: *mut libc::passwd = ptr::null_mut();
-    let mut buf = vec![0_u8; 4096];
-
-    // SAFETY: `pwd`, `buf`, and `result` are stack/heap-owned valid writable locations for `getpwuid_r`.
-    let rc = unsafe {
-        libc::getpwuid_r(
-            uid,
-            &raw mut pwd,
-            buf.as_mut_ptr().cast::<c_char>(),
-            buf.len(),
-            &raw mut result,
-        )
-    };
-    if rc == 0 && !result.is_null() && !pwd.pw_name.is_null() {
-        // SAFETY: `pwd.pw_name` points into `buf` as a valid NUL-terminated string when `rc == 0`.
-        let name = unsafe { CStr::from_ptr(pwd.pw_name) }
-            .to_string_lossy()
-            .into_owned();
-        if !name.is_empty() {
-            return Ok(name);
-        }
-    }
-
-    for var in ["USER", "LOGNAME"] {
-        if let Ok(val) = std::env::var(var)
-            && !val.trim().is_empty()
-        {
-            return Ok(val);
-        }
-    }
-
-    Err(PamError::Rejected {
+    crate::fs_safe::current_username_trusted().map_err(|err| PamError::Rejected {
         code: PAM_PERM_DENIED,
-        message: format!("unable to resolve username for uid {uid}"),
+        message: format!("unable to resolve trusted username via getpwuid_r: {err}"),
         prompts_info: Vec::new(),
     })
 }
@@ -423,14 +382,20 @@ pub fn authenticate_current_user(password: &[u8]) -> Result<Vec<String>, PamErro
     verify_user_password(service, &username, password)
 }
 
-/// Authenticate the current effective user asynchronously on Tokio's blocking pool, zeroizing `password`.
+/// Authenticate the current effective user asynchronously on Tokio's blocking pool without
+/// cloning `password` into an un-zeroized buffer (ownership transfers directly to `ZeroizingBytes`
+/// inside `verify_user_password_async`).
 pub async fn authenticate_current_user_async(password: Vec<u8>) -> Result<Vec<String>, PamError> {
-    let secret = ZeroizingBytes::new(password);
     let service = resolve_pam_service().to_string();
-    let username = current_username()?;
-    let inner = secret.as_slice().to_vec();
-    drop(secret);
-    verify_user_password_async(service, username, inner).await
+    let username = match current_username() {
+        Ok(u) => u,
+        Err(err) => {
+            // Ensure the secret buffer is wiped even on early username resolution error.
+            let _wipe = ZeroizingBytes::new(password);
+            return Err(err);
+        }
+    };
+    verify_user_password_async(service, username, password).await
 }
 
 #[cfg(test)]

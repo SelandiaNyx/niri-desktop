@@ -11,9 +11,7 @@
 //!    game clients never request fragile `128`/`256` buffers under shader compilation load.
 
 use std::collections::HashMap;
-use std::env;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -87,13 +85,7 @@ pub struct AudioGuardApplyOutcome {
 }
 
 fn xdg_config_home() -> PathBuf {
-    if let Some(dir) = env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        PathBuf::from(dir)
-    } else if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
-        PathBuf::from(home).join(".config")
-    } else {
-        PathBuf::from("/tmp/.config")
-    }
+    crate::fs_safe::resolve_xdg_dir_private_fallback("XDG_CONFIG_HOME", ".config", "config")
 }
 
 pub fn default_wireplumber_usb_guard_path() -> PathBuf {
@@ -359,13 +351,7 @@ pub fn render_pipewire_pulse_wine_guard_conf() -> String {
 }
 
 fn atomic_write_conf(path: &Path, content: &str) -> Result<(), SystemOpsError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension(format!("conf.tmp.{}", std::process::id()));
-    fs::write(&tmp, content.as_bytes())?;
-    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644));
-    fs::rename(&tmp, path)?;
+    crate::fs_safe::atomic_write_bytes_strict(path, content.as_bytes(), 0o644, true)?;
     Ok(())
 }
 
@@ -376,6 +362,7 @@ async fn run_cmd_stdout_timeout(program: &str, args: &[&str], timeout_secs: u64)
             .args(args)
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
+            .kill_on_drop(true)
             .output(),
     )
     .await
@@ -486,6 +473,7 @@ pub async fn apply_audio_xrun_guard(enable: bool) -> Result<AudioGuardApplyOutco
                 .args(["-n", "settings", "0", "clock.force-quantum", "512"])
                 .env("LC_ALL", "C")
                 .stdin(Stdio::null())
+                .kill_on_drop(true)
                 .status(),
         )
         .await
@@ -507,6 +495,7 @@ pub async fn apply_audio_xrun_guard(enable: bool) -> Result<AudioGuardApplyOutco
             ])
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
+            .kill_on_drop(true)
             .status(),
     )
     .await

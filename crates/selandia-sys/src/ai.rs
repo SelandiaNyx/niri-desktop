@@ -4,7 +4,6 @@
 use std::env;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -371,27 +370,11 @@ impl AiWorkspaceConfig {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), AiError> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let mut bytes = serde_json::to_vec_pretty(self)?;
         bytes.push(b'\n');
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let tmp = parent.join(format!(
-            ".ai-workspace.json.tmp-{}-{}",
-            std::process::id(),
-            nonce
-        ));
-        fs::write(&tmp, &bytes)?;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-        if let Err(err) = fs::rename(&tmp, path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(AiError::Io(err));
-        }
+        // Create temp file atomically with `O_CREAT|O_EXCL|O_NOFOLLOW` and `0o600` before writing
+        // bytes so inline `api_key` values are never world-readable even briefly.
+        crate::fs_safe::atomic_write_bytes_strict(path, &bytes, 0o600, true)?;
         Ok(())
     }
 
@@ -1057,8 +1040,16 @@ pub fn stream_chat_completion(
         if task_cancel.is_cancelled() {
             return;
         }
+        // `-q` MUST be the first argument to ignore `~/.curlrc` (prevents proxy/trace exfiltration
+        // of bearer headers). Restrict both initial requests and redirects to HTTP/HTTPS.
         let mut child = match Command::new("curl")
             .args([
+                "-q",
+                "--disable",
+                "--proto",
+                "=http,https",
+                "--proto-redir",
+                "=http,https",
                 "-sS",
                 "-N",
                 "--no-buffer",
@@ -1117,6 +1108,9 @@ pub fn stream_chat_completion(
         };
         let stderr_pipe = child.stderr.take();
 
+        const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
+        const MAX_RESPONSE_TEXT_BYTES: usize = 16 * 1024 * 1024;
+
         let mut reader = BufReader::new(stdout);
         let mut raw_line = Vec::with_capacity(512);
         let mut full_text = String::new();
@@ -1135,16 +1129,42 @@ pub fn stream_chat_completion(
                     let _ = child.kill().await;
                     return;
                 }
-                res = reader.read_until(b'\n', &mut raw_line) => res,
+                res = async {
+                    use tokio::io::AsyncReadExt;
+                    let mut limited = (&mut reader).take((MAX_SSE_LINE_BYTES + 1) as u64);
+                    limited.read_until(b'\n', &mut raw_line).await
+                } => res,
             };
 
             match read_res {
                 Ok(0) => break,
+                Ok(n) if n > MAX_SSE_LINE_BYTES => {
+                    let _ = tx
+                        .send(AiStreamEvent::Error(
+                            "AI stream line exceeded 1 MiB safety limit".into(),
+                        ))
+                        .await;
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return;
+                }
                 Ok(_) => {
                     let text_line = String::from_utf8_lossy(&raw_line);
                     for chunk in parse_sse_or_ndjson_events(&text_line) {
                         match chunk {
                             ParsedStreamChunk::Delta(delta) => {
+                                if full_text.len().saturating_add(delta.len())
+                                    > MAX_RESPONSE_TEXT_BYTES
+                                {
+                                    let _ = tx
+                                        .send(AiStreamEvent::Error(
+                                            "AI response exceeded 16 MiB safety limit".into(),
+                                        ))
+                                        .await;
+                                    let _ = child.kill().await;
+                                    let _ = child.wait().await;
+                                    return;
+                                }
                                 full_text.push_str(&delta);
                                 let send_ok = tokio::select! {
                                     biased;
@@ -1192,6 +1212,8 @@ pub fn stream_chat_completion(
                         }
                     }
                     if done_emitted {
+                        // Terminate `curl` immediately on SSE `Done` so keepalive proxies cannot stall `wait()`.
+                        let _ = child.kill().await;
                         break;
                     }
                 }

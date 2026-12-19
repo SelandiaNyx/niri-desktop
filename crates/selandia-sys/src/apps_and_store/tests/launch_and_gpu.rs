@@ -123,7 +123,7 @@ fn launch_plan_uses_systemd_user_scope_when_active_and_falls_back_cleanly() {
             sysfs_card_path: tmp.join("missing0"),
             sysfs_device_path: tmp.join("missing0/device"),
             render_node: None,
-            pci_bdf: "0000:03:00.0".into(),
+            pci_bdf: "0000:0a:00.0".into(),
             vendor_id: "8086".into(),
             device_id: "e20b".into(),
             driver: "xe".into(),
@@ -158,7 +158,7 @@ fn launch_plan_uses_systemd_user_scope_when_active_and_falls_back_cleanly() {
     assert_eq!(
         fallback.env_overrides,
         vec![
-            ("DRI_PRIME", "pci-0000_03_00_0".to_string()),
+            ("DRI_PRIME", "pci-0000_0a_00_0".to_string()),
             ("MESA_VK_DEVICE_SELECT", "8086:e20b".to_string()),
         ]
     );
@@ -231,9 +231,9 @@ fn gpu_offload_env_handles_all_multi_vendor_and_single_gpu_topologies() {
     .unwrap();
     fs::write(amd_soc_sib.join("vendor"), "0x1022\n").unwrap();
 
-    // Realistic AMD discrete Radeon RX sysfs (`0000:03:00.0`) with Navi switch + `pcie_bw`
+    // Realistic AMD discrete Radeon RX sysfs (`0000:0a:00.0`) with Navi switch + `pcie_bw`
     let navi_sw = tmp.join("devices/pci0000:00/0000:00:01.1/0000:01:00.0/0000:02:00.0");
-    let amd_dgpu_dev = navi_sw.join("0000:03:00.0");
+    let amd_dgpu_dev = navi_sw.join("0000:0a:00.0");
     fs::create_dir_all(&amd_dgpu_dev).unwrap();
     fs::write(navi_sw.join("vendor"), "0x1002\n").unwrap();
     fs::write(navi_sw.join("class"), "0x060400\n").unwrap();
@@ -266,7 +266,7 @@ fn gpu_offload_env_handles_all_multi_vendor_and_single_gpu_topologies() {
     let intel_arc = mk_gpu(
         "card1",
         tmp.join("missing/intel_arc"),
-        "0000:03:00.0",
+        "0000:0a:00.0",
         "8086",
         "e20b",
         "xe",
@@ -282,7 +282,7 @@ fn gpu_offload_env_handles_all_multi_vendor_and_single_gpu_topologies() {
     let amd_dgpu = mk_gpu(
         "card1",
         amd_dgpu_dev,
-        "0000:03:00.0",
+        "0000:0a:00.0",
         "1002",
         "744c",
         "amdgpu",
@@ -338,7 +338,7 @@ fn gpu_offload_env_handles_all_multi_vendor_and_single_gpu_topologies() {
     assert_eq!(
         spec_dgpu.env_overrides,
         vec![
-            ("DRI_PRIME", "pci-0000_03_00_0".to_string()),
+            ("DRI_PRIME", "pci-0000_0a_00_0".to_string()),
             ("MESA_VK_DEVICE_SELECT", "8086:e20b".to_string()),
         ]
     );
@@ -371,7 +371,7 @@ fn gpu_offload_env_handles_all_multi_vendor_and_single_gpu_topologies() {
     assert_eq!(
         spec_amd_dgpu.env_overrides,
         vec![
-            ("DRI_PRIME", "pci-0000_03_00_0".to_string()),
+            ("DRI_PRIME", "pci-0000_0a_00_0".to_string()),
             ("MESA_VK_DEVICE_SELECT", "1002:744c".to_string()),
         ]
     );
@@ -524,7 +524,7 @@ fn gpu_offload_env_handles_all_multi_vendor_and_single_gpu_topologies() {
     .unwrap();
     assert_eq!(
         spec_dup_dgpu.env_overrides,
-        vec![("DRI_PRIME", "pci-0000_03_00_0".to_string())]
+        vec![("DRI_PRIME", "pci-0000_0a_00_0".to_string())]
     );
     let spec_no_igpu = build_app_launch_spec_with_gpus(
         &app_default,
@@ -574,7 +574,7 @@ fn app_launch_profile_wraps_gamemode_mangohud_wayland_custom_env_and_gpu_offload
             sysfs_card_path: tmp.join("missing1"),
             sysfs_device_path: tmp.join("missing1/device"),
             render_node: None,
-            pci_bdf: "0000:03:00.0".into(),
+            pci_bdf: "0000:0a:00.0".into(),
             vendor_id: "8086".into(),
             device_id: "e20b".into(),
             driver: "xe".into(),
@@ -625,7 +625,7 @@ fn app_launch_profile_wraps_gamemode_mangohud_wayland_custom_env_and_gpu_offload
     assert_eq!(
         spec.env_overrides,
         vec![
-            ("DRI_PRIME", "pci-0000_03_00_0".to_string()),
+            ("DRI_PRIME", "pci-0000_0a_00_0".to_string()),
             ("MESA_VK_DEVICE_SELECT", "8086:e20b".to_string()),
             ("PROTON_ENABLE_WAYLAND", "1".to_string()),
             ("SDL_VIDEODRIVER", "wayland".to_string()),

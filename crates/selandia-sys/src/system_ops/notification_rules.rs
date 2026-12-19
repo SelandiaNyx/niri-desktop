@@ -580,6 +580,20 @@ struct CompiledNotificationRule {
     urgency: Option<CompiledPattern>,
 }
 
+/// Validate a notification rule pattern using the exact custom AST regex compiler used at
+/// runtime by [`NotificationRuleEngine`].
+///
+/// Empty patterns are accepted as "unset". Returns a concise syntax/feature error for constructs
+/// not supported by the bounded-backtracking engine (e.g., PCRE2 lookarounds, `{m,n}` braces
+/// unless literal, unmatched delimiters, or nesting past `MAX_REGEX_DEPTH`), so callers like Studio
+/// never accept patterns via PCRE2 that the daemon would silently mark invalid.
+pub fn validate_notification_regex(pattern: &str) -> Result<(), String> {
+    if pattern.is_empty() {
+        return Ok(());
+    }
+    CompiledPattern::compile(pattern, true).map(|_| ())
+}
+
 /// SwayNC-compatible compiled notification rule engine persisted in `StateStore` / JSON.
 pub struct NotificationRuleEngine {
     rules: Vec<CompiledNotificationRule>,
@@ -952,6 +966,23 @@ mod tests {
 
         let dotall_pat = CompiledPattern::compile("(?s)a.b", false).unwrap();
         assert!(dotall_pat.is_match_notempty("a\nb"));
+    }
+
+    #[test]
+    fn validate_notification_regex_matches_runtime_compiler() {
+        assert!(validate_notification_regex("").is_ok());
+        assert!(validate_notification_regex("^(?i)(discord|vesktop)$").is_ok());
+        assert!(validate_notification_regex(r"PANIC:\s+\d+").is_ok());
+        assert!(validate_notification_regex("[a-z0-9_-]+").is_ok());
+        assert!(validate_notification_regex("(?:foo|bar)").is_ok());
+
+        // Reject unmatched delimiters, dangling quantifiers, unsupported PCRE2 lookarounds, and excessive nesting.
+        assert!(validate_notification_regex("(unclosed").is_err());
+        assert!(validate_notification_regex("extra)").is_err());
+        assert!(validate_notification_regex("[unclosed").is_err());
+        assert!(validate_notification_regex("*leading").is_err());
+        assert!(validate_notification_regex("(?=lookahead)foo").is_err());
+        assert!(validate_notification_regex(&format!("{}a{}", "(".repeat(80), ")".repeat(80))).is_err());
     }
 
     #[test]

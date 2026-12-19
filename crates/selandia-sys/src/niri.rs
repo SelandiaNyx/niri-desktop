@@ -9,8 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -1937,50 +1936,16 @@ pub async fn atomic_write_kdl_validated(
 }
 
 fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    let pid = std::process::id();
-    for _ in 0..16 {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let tmp = parent.join(format!(
-            ".{}.selandia-tmp-{}-{}-{}",
-            target
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("config.kdl"),
-            pid,
-            nonce,
-            seq
-        ));
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o644)
-            .open(&tmp)
-        {
-            Ok(mut file) => {
-                if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(err);
-                }
-                if let Err(err) = fs::rename(&tmp, target) {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(err);
-                }
-                return Ok(());
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "failed to create unique atomic temp file",
-    ))
+    // Preserve Stow/chezmoi dotfile symlinks by writing atomically to the canonical target
+    // and retaining the existing file's POSIX permission mode when present.
+    let effective_target = match fs::symlink_metadata(target) {
+        Ok(meta) if meta.file_type().is_symlink() => fs::canonicalize(target)?,
+        _ => target.to_path_buf(),
+    };
+    let mode = fs::metadata(&effective_target)
+        .map(|m| m.permissions().mode() & 0o777)
+        .unwrap_or(0o644);
+    crate::fs_safe::atomic_write_bytes_strict(&effective_target, bytes, mode, false)
 }
 
 /// Transactional Niri KDL configuration snapshot manager (`recovery-snapshots/`).

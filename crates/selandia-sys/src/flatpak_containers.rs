@@ -1889,7 +1889,7 @@ Session:\tRUNNING
 Container:\tRUNNING
 Vendor type:\tMAINLINE
 IP address:\t192.168.240.112
-Session user:\tSelandiaNyx(1000)
+Session user:\tsample-user(1000)
 Wayland display:\twayland-1
 ";
         let st = parse_waydroid_status_output(status_fixture, true);

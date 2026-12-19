@@ -65,6 +65,18 @@ impl DnsPreset {
             Self::AliDns => &["223.5.5.5", "223.6.6.6"],
         }
     }
+
+    /// Return the static IPv6 DNS servers paired with this preset (`[]` restores automatic DNS).
+    /// Setting both `ipv4.dns`/`ipv6.dns` prevents ISP IPv6 DNS leaks on dual-stack hosts.
+    pub const fn ipv6_servers(&self) -> &'static [&'static str] {
+        match self {
+            Self::AutomaticDhcp => &[],
+            Self::Cloudflare => &["2606:4700:4700::1111", "2606:4700:4700::1001"],
+            Self::Quad9 => &["2620:fe::fe", "2620:fe::9"],
+            Self::Google => &["2001:4860:4860::8888", "2001:4860:4860::8844"],
+            Self::AliDns => &["2400:3200::1", "2400:3200:baba::1"],
+        }
+    }
 }
 
 /// Strictly allowlisted system remote-access services controllable via Polkit.
@@ -507,17 +519,20 @@ pub fn detect_matching_dns_preset(dns_servers: &[String]) -> Option<DnsPreset> {
     None
 }
 
-/// Build validated `nmcli` arguments for updating IPv4 DNS settings on `connection_name`.
+/// Build validated `nmcli` arguments for updating BOTH IPv4 and IPv6 DNS settings on
+/// `connection_name` so dual-stack hosts do not leak DNS queries over ISP IPv6 nameservers
+/// when a custom DNS preset is active.
 pub fn build_nmcli_dns_modify_args(
     connection_name: &str,
     preset: DnsPreset,
 ) -> Result<Vec<String>, SystemOpsError> {
     let valid_conn = validate_nm_connection_name(connection_name)?;
     let servers = preset.ipv4_servers();
-    let (dns_value, ignore_auto_dns) = if servers.is_empty() {
-        (String::new(), "no")
+    let v6_servers = preset.ipv6_servers();
+    let (dns_value, v6_dns_value, ignore_auto_dns) = if servers.is_empty() {
+        (String::new(), String::new(), "no")
     } else {
-        (servers.join(" "), "yes")
+        (servers.join(" "), v6_servers.join(" "), "yes")
     };
     Ok(vec![
         "connection".to_string(),
@@ -527,6 +542,10 @@ pub fn build_nmcli_dns_modify_args(
         "ipv4.dns".to_string(),
         dns_value,
         "ipv4.ignore-auto-dns".to_string(),
+        ignore_auto_dns.to_string(),
+        "ipv6.dns".to_string(),
+        v6_dns_value,
+        "ipv6.ignore-auto-dns".to_string(),
         ignore_auto_dns.to_string(),
     ])
 }
@@ -582,15 +601,45 @@ pub async fn apply_nm_connection_dns(
             return Err(classify_nmcli_failure(&mod_out, "nmcli connection modify"));
         }
 
-        let mut up_cmd = Command::new("nmcli");
-        up_cmd
-            .args(["connection", "up", "id", &conn_owned])
+        // Prefer `nmcli device reapply` when we can resolve the active device so live TCP flows stay up;
+        // fall back to `nmcli connection up id <conn>` if reapply fails or no device matches.
+        let mut reapplied = false;
+        if let Ok(dev_out) = Command::new("nmcli")
+            .args(["-t", "-f", "DEVICE,CONNECTION", "device", "status"])
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
-            .kill_on_drop(true);
-        let up_out = up_cmd.output().await?;
-        if !up_out.status.success() {
-            return Err(classify_nmcli_failure(&up_out, "nmcli connection up"));
+            .kill_on_drop(true)
+            .output()
+            .await
+            && dev_out.status.success()
+            && let Some(dev_name) = String::from_utf8_lossy(&dev_out.stdout)
+                .lines()
+                .find_map(|l| {
+                    let (dev, conn) = l.split_once(':')?;
+                    (conn == conn_owned && !dev.is_empty()).then(|| dev.to_string())
+                })
+            && let Ok(re_out) = Command::new("nmcli")
+                .args(["device", "reapply", &dev_name])
+                .env("LC_ALL", "C")
+                .stdin(Stdio::null())
+                .kill_on_drop(true)
+                .output()
+                .await
+            && re_out.status.success()
+        {
+            reapplied = true;
+        }
+        if !reapplied {
+            let mut up_cmd = Command::new("nmcli");
+            up_cmd
+                .args(["connection", "up", "id", &conn_owned])
+                .env("LC_ALL", "C")
+                .stdin(Stdio::null())
+                .kill_on_drop(true);
+            let up_out = up_cmd.output().await?;
+            if !up_out.status.success() {
+                return Err(classify_nmcli_failure(&up_out, "nmcli connection up"));
+            }
         }
         Ok(())
     })
@@ -657,34 +706,18 @@ pub async fn control_remote_service_via_polkit(
     }
 
     let args = build_remote_service_polkit_args(service, enable);
-    let mut cmd = Command::new("pkexec");
-    cmd.args(&args)
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
-
-    let out = tokio::time::timeout(Duration::from_secs(60), cmd.output())
+    crate::polkit::run_pkexec_strict_async(&args, Duration::from_secs(60), unit)
         .await
-        .map_err(|_| {
-            SystemOpsError::CommandFailed(format!(
-                "timed out waiting for Polkit authorization to {} {unit}",
-                if enable { "enable" } else { "disable" }
-            ))
-        })??;
-
-    if !out.status.success() {
-        let code = out.status.code().unwrap_or(-1);
-        if matches!(code, 126 | 127) {
-            return Err(SystemOpsError::PermissionDenied(
-                "Polkit authentication cancelled or dismissed".into(),
-            ));
-        }
-        return Err(SystemOpsError::CommandFailed(
-            format_command_failure_detail(&out, "pkexec systemctl"),
-        ));
-    }
-
-    Ok(())
+        .map(|_| ())
+        .map_err(|err| match err {
+            crate::polkit::PkexecError::Dismissed => {
+                SystemOpsError::PermissionDenied("Polkit authentication cancelled or dismissed".into())
+            }
+            crate::polkit::PkexecError::AuthOrExecFailed(detail) => {
+                SystemOpsError::PermissionDenied(detail)
+            }
+            other => SystemOpsError::CommandFailed(other.to_string()),
+        })
 }
 
 /// Restart the current user's `xdg-desktop-portal.service` (`systemctl --user restart ...`,
@@ -830,6 +863,10 @@ nameserver not-an-ip
                 "1.1.1.1 1.0.0.1",
                 "ipv4.ignore-auto-dns",
                 "yes",
+                "ipv6.dns",
+                "2606:4700:4700::1111 2606:4700:4700::1001",
+                "ipv6.ignore-auto-dns",
+                "yes",
             ]
         );
         assert_eq!(
@@ -842,6 +879,10 @@ nameserver not-an-ip
                 "ipv4.dns",
                 "",
                 "ipv4.ignore-auto-dns",
+                "no",
+                "ipv6.dns",
+                "",
+                "ipv6.ignore-auto-dns",
                 "no",
             ]
         );

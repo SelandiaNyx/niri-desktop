@@ -24,8 +24,7 @@ pub mod storage_and_packages;
 
 use std::env;
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -91,44 +90,9 @@ pub(crate) fn atomic_write_file(
     bytes: &[u8],
     mode: u32,
 ) -> std::io::Result<()> {
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    let pid = std::process::id();
-    let ts_ms = current_unix_ms();
-    let base_name = target
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("file");
-
-    for _ in 0..16 {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = parent.join(format!(".{base_name}.selandia-ops-tmp-{pid}-{ts_ms}-{seq}"));
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .open(&tmp)
-        {
-            Ok(mut file) => {
-                if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(err);
-                }
-                if let Err(err) = fs::rename(&tmp, target) {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(err);
-                }
-                return Ok(());
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "failed to create unique atomic temp file",
-    ))
+    // Delegate to `fs_safe::atomic_write_bytes_strict` for `O_NOFOLLOW`, `create_new(true)`,
+    // explicit `fchmod`, file+dir `sync_all()`, and no symlink overwrite on managed files.
+    crate::fs_safe::atomic_write_bytes_strict(target, bytes, mode, false)
 }
 
 pub(crate) struct TempStageDir(pub(crate) PathBuf);
@@ -141,7 +105,8 @@ impl Drop for TempStageDir {
 
 pub(crate) fn create_unique_stage_dir(prefix: &str) -> std::io::Result<TempStageDir> {
     static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
-    let base = env::temp_dir();
+    // Stage inside a UID-private `0o700` runtime/temp directory rather than directly under shared `/tmp`.
+    let base = crate::fs_safe::private_runtime_or_temp_dir("stages")?;
     let pid = std::process::id();
     let ts_ms = current_unix_ms();
     for _ in 0..32 {
@@ -223,7 +188,7 @@ pub use kdl_and_prefs::{
 };
 pub use notification_rules::{
     NotificationEvalInput, NotificationRule, NotificationRuleAction, NotificationRuleDecision,
-    NotificationRuleEngine,
+    NotificationRuleEngine, validate_notification_regex,
 };
 pub use storage_and_packages::{
     ArchPackageReport, ContainerVirtReport, InstalledPackageInfo, JournalLogEntry,

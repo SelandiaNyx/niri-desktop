@@ -40,25 +40,45 @@ const POLKIT_PACKAGE_OP_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_OUTPUT_TAIL_LINES: usize = 32;
 const MAX_OUTPUT_TAIL_BYTES: usize = 4096;
 
-/// Critical base, kernel, desktop, and privilege packages protected from accidental uninstallation.
+/// Critical base, kernel, boot-chain, desktop, and privilege packages protected from accidental uninstallation.
 pub const PROTECTED_CORE_PACKAGES: &[&str] = &[
     "base",
     "linux",
     "linux-lts",
     "linux-zen",
+    "linux-cachyos",
+    "linux-hardened",
+    "linux-rt",
+    "linux-rt-lts",
     "glibc",
     "systemd",
     "systemd-libs",
+    "util-linux",
     "pacman",
     "bash",
     "coreutils",
     "filesystem",
+    "openssl",
+    "pam",
+    "shadow",
+    "dbus",
+    "dbus-broker",
+    "dbus-broker-units",
+    "iproute2",
+    "mkinitcpio",
+    "dracut",
+    "booster",
+    "grub",
+    "limine",
+    "refind",
+    "efibootmgr",
+    "mesa",
+    "wayland",
     "niri",
     "gtk4",
     "libadwaita",
     "polkit",
     "sudo",
-    "grub",
     "networkmanager",
 ];
 

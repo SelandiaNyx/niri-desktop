@@ -35,10 +35,7 @@ mod tests;
 use std::env;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::process::Stdio;
 use std::time::Duration;
-
-use tokio::process::Command;
 
 use crate::system_ops::SystemOpsError;
 
@@ -74,18 +71,15 @@ pub(super) fn strip_ansi_escapes(raw: &str) -> String {
 }
 
 fn is_polkit_auth_denial(code: i32, stderr: &str) -> bool {
-    // Polkit uses 126 when the auth dialog is dismissed/cancelled and 127 when auth fails or
-    // pkexec cannot invoke the agent/target.
-    if matches!(code, 126 | 127) {
+    // Only exit code 126 means the user dismissed/cancelled the Polkit dialog; 127 indicates
+    // helper/agent/exec failure (mapped distinctly inside `crate::polkit::PkexecError`).
+    if code == 126 {
         return true;
     }
     let lower = stderr.to_ascii_lowercase();
     lower.contains("authentication cancelled")
         || lower.contains("authentication canceled")
-        || lower.contains("authentication failed")
-        || lower.contains("not authorized")
         || lower.contains("dismissed")
-        || lower.contains("interactive authentication required")
 }
 
 pub(super) struct CapturedCommandOutput {
@@ -100,34 +94,37 @@ pub(super) async fn run_pkexec_captured(
     timeout: Duration,
     op_label: &str,
 ) -> Result<CapturedCommandOutput, SystemOpsError> {
-    if !command_in_path("pkexec") {
-        return Err(SystemOpsError::CommandFailed(
-            "pkexec is not available for privileged system operations".into(),
-        ));
-    }
-
-    let mut cmd = Command::new("pkexec");
-    cmd.args(args)
-        .env("LC_ALL", "C")
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
-
-    let out = tokio::time::timeout(timeout, cmd.output())
-        .await
-        .map_err(|_| {
-            SystemOpsError::CommandFailed(format!(
-                "timed out after {}s while running {op_label}",
-                timeout.as_secs()
-            ))
-        })??;
+    let out = match crate::polkit::run_pkexec_async(args, timeout, op_label).await {
+        Ok(o) => o,
+        Err(crate::polkit::PkexecError::NotFound) => {
+            return Err(SystemOpsError::CommandFailed(
+                "pkexec is not available for privileged system operations".into(),
+            ));
+        }
+        Err(crate::polkit::PkexecError::Dismissed) => {
+            return Err(SystemOpsError::PermissionDenied(
+                "Polkit authentication cancelled or dismissed".into(),
+            ));
+        }
+        Err(crate::polkit::PkexecError::AuthOrExecFailed(msg)) => {
+            return Err(SystemOpsError::PermissionDenied(msg));
+        }
+        Err(other) => return Err(SystemOpsError::CommandFailed(other.to_string())),
+    };
 
     let code = out.status.code().unwrap_or(-1);
     let stderr_str = String::from_utf8_lossy(&out.stderr);
-    if !out.status.success() && is_polkit_auth_denial(code, &stderr_str) {
-        return Err(SystemOpsError::PermissionDenied(
-            "Polkit authentication cancelled or denied".into(),
-        ));
+    if !out.status.success() {
+        if code == 127 {
+            return Err(SystemOpsError::PermissionDenied(
+                crate::polkit::PkexecError::from_exit(127, stderr_str.trim()).to_string(),
+            ));
+        }
+        if is_polkit_auth_denial(code, &stderr_str) {
+            return Err(SystemOpsError::PermissionDenied(
+                "Polkit authentication cancelled or dismissed".into(),
+            ));
+        }
     }
 
     Ok(CapturedCommandOutput {
@@ -177,7 +174,8 @@ pub use catalog_store::{
 pub use firewall_ports::{
     FirewallBackendKind, FirewallPortRule, FirewallRulesSnapshot, ListeningPortInfo,
     apply_firewall_port_rule_via_polkit, build_apply_firewall_port_rule_args,
-    build_delete_ufw_rule_args, delete_ufw_rule_via_polkit, parse_firewalld_list_ports,
+    build_delete_firewalld_port_rule_args, build_delete_ufw_rule_args,
+    delete_firewalld_port_rule_via_polkit, delete_ufw_rule_via_polkit, parse_firewalld_list_ports,
     parse_ss_tulpn_output, parse_ufw_status_numbered, parse_ufw_user_rules, probe_firewall_rules,
     probe_listening_ports,
 };

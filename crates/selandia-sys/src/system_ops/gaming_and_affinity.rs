@@ -19,8 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -967,13 +966,15 @@ if [ -z "$cpulist" ]; then
     fi
 fi
 lxc_cfg="/var/lib/waydroid/lxc/waydroid/config"
-if [ -f "$lxc_cfg" ]; then
-    tmp="${lxc_cfg}.selandia-tmp.$$"
+if [ -f "$lxc_cfg" ] && [ ! -L "$lxc_cfg" ]; then
+    mode=$(stat -c %a "$lxc_cfg" 2>/dev/null || printf '0644')
+    tmp=$(mktemp "${lxc_cfg}.selandia-tmp.XXXXXX")
+    trap 'rm -f "$tmp"' EXIT
     grep -v -E '^[[:space:]]*lxc\.cgroup2\.cpuset\.cpus[[:space:]]*=' "$lxc_cfg" > "$tmp" || true
     if [ -n "$cpulist" ]; then
         printf 'lxc.cgroup2.cpuset.cpus = %s\n' "$cpulist" >> "$tmp"
     fi
-    chmod 0644 "$tmp"
+    chmod "$mode" "$tmp"
     mv -f "$tmp" "$lxc_cfg"
 fi
 if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files waydroid-container.service >/dev/null 2>&1; then
@@ -997,31 +998,30 @@ pub fn apply_waydroid_container_cpu_affinity(
         ));
     }
     let cpulist = validate_strict_cpulist(cpus)?;
-    let output = std::process::Command::new("pkexec")
-        .args([
-            "/usr/bin/sh",
-            "-euc",
-            WAYDROID_CPUSET_PKEXEC_SCRIPT,
-            "selandia-waydroid-cpuset",
-            &cpulist,
-        ])
-        .stdin(Stdio::null())
-        .output()?;
-
-    if !output.status.success() {
-        let code = output.status.code().unwrap_or(-1);
-        if code == 126 || code == 127 {
-            return Err(SystemOpsError::PermissionDenied(
-                "Polkit authentication cancelled".into(),
-            ));
+    let args = vec![
+        "/usr/bin/sh".to_string(),
+        "-euc".to_string(),
+        WAYDROID_CPUSET_PKEXEC_SCRIPT.to_string(),
+        "selandia-waydroid-cpuset".to_string(),
+        cpulist,
+    ];
+    crate::polkit::run_pkexec_strict_sync(
+        &args,
+        Duration::from_secs(60),
+        "Waydroid cgroup cpuset update",
+    )
+    .map_err(|err| match err {
+        crate::polkit::PkexecError::NotFound => SystemOpsError::CommandFailed(
+            "pkexec is not installed for privileged Waydroid cgroup cpuset update".into(),
+        ),
+        crate::polkit::PkexecError::Dismissed => {
+            SystemOpsError::PermissionDenied("Polkit authentication cancelled".into())
         }
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(SystemOpsError::CommandFailed(if stderr.is_empty() {
-            format!("pkexec exited with status {code}")
-        } else {
-            stderr
-        }));
-    }
+        crate::polkit::PkexecError::AuthOrExecFailed(msg) => {
+            SystemOpsError::PermissionDenied(msg)
+        }
+        other => SystemOpsError::CommandFailed(other.to_string()),
+    })?;
 
     let effective_cpuset = read_waydroid_effective_cpuset();
     let container_procs = fs::read_to_string("/sys/fs/cgroup/lxc.payload.waydroid/cgroup.procs")
@@ -1073,28 +1073,31 @@ pub fn apply_privileged_pids_cpu_affinity(
         return Err(SystemOpsError::Validation("empty CPU list".into()));
     }
 
-    let mut cmd = std::process::Command::new("pkexec");
-    cmd.args([
-        "/usr/bin/sh",
-        "-euc",
-        PRIVILEGED_PIDS_TASKSET_SCRIPT,
-        "selandia-pin-pids",
-        &cpulist,
-    ])
-    .args(&clean_pids)
-    .stdin(Stdio::null());
-
-    let output = cmd.output()?;
-    if !output.status.success() {
-        let code = output.status.code().unwrap_or(-1);
-        if code == 126 || code == 127 {
-            return Err(SystemOpsError::PermissionDenied(
-                "Polkit authentication cancelled".into(),
-            ));
+    let mut args = vec![
+        "/usr/bin/sh".to_string(),
+        "-euc".to_string(),
+        PRIVILEGED_PIDS_TASKSET_SCRIPT.to_string(),
+        "selandia-pin-pids".to_string(),
+        cpulist,
+    ];
+    args.extend(clean_pids);
+    let output = crate::polkit::run_pkexec_strict_sync(
+        &args,
+        Duration::from_secs(60),
+        "privileged PID pinning",
+    )
+    .map_err(|err| match err {
+        crate::polkit::PkexecError::NotFound => SystemOpsError::CommandFailed(
+            "pkexec or taskset is unavailable for privileged PID pinning".into(),
+        ),
+        crate::polkit::PkexecError::Dismissed => {
+            SystemOpsError::PermissionDenied("Polkit authentication cancelled".into())
         }
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(SystemOpsError::CommandFailed(stderr));
-    }
+        crate::polkit::PkexecError::AuthOrExecFailed(msg) => {
+            SystemOpsError::PermissionDenied(msg)
+        }
+        other => SystemOpsError::CommandFailed(other.to_string()),
+    })?;
     let count = String::from_utf8_lossy(&output.stdout)
         .trim()
         .parse::<usize>()
@@ -1682,7 +1685,7 @@ horizontal_stretch=0
 fps
 frametime=1
 gpu_stats
-pci_dev=0000:03:00.0
+pci_dev=0000:0a:00.0
 position=top-right
 fps_limit=158
 toggle_hud=Shift_R+F12
@@ -1693,7 +1696,7 @@ toggle_hud=Shift_R+F12
         assert!(probed.config_exists);
         assert_eq!(probed.active_preset, MangoHudPreset::Horizontal);
         assert_eq!(probed.position, MangoHudPosition::TopRight);
-        assert_eq!(probed.pci_dev.as_deref(), Some("0000:03:00.0"));
+        assert_eq!(probed.pci_dev.as_deref(), Some("0000:0a:00.0"));
 
         // Switch through all 4 presets and verify roundtrip detection + preserved overrides
         for (preset, pos, expected_tokens) in [
@@ -1721,20 +1724,20 @@ toggle_hud=Shift_R+F12
             let applied = apply_mangohud_preset_at(&conf_path, preset, pos, None).unwrap();
             assert_eq!(applied.active_preset, preset);
             assert_eq!(applied.position, pos);
-            assert_eq!(applied.pci_dev.as_deref(), Some("0000:03:00.0"));
+            assert_eq!(applied.pci_dev.as_deref(), Some("0000:0a:00.0"));
 
             let raw = fs::read_to_string(&conf_path).unwrap();
             for tok in expected_tokens {
                 assert!(raw.contains(tok), "missing '{tok}' in {preset:?}:\n{raw}");
             }
-            assert!(raw.contains("pci_dev=0000:03:00.0"));
+            assert!(raw.contains("pci_dev=0000:0a:00.0"));
             assert!(raw.contains("fps_limit=158"));
             assert!(raw.contains("toggle_hud=Shift_R+F12"));
 
             let re_probed = probe_mangohud_status_at(&conf_path);
             assert_eq!(re_probed.active_preset, preset);
             assert_eq!(re_probed.position, pos);
-            assert_eq!(re_probed.pci_dev.as_deref(), Some("0000:03:00.0"));
+            assert_eq!(re_probed.pci_dev.as_deref(), Some("0000:0a:00.0"));
         }
 
         let _ = fs::remove_dir_all(&tmp);
