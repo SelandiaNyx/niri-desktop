@@ -19,8 +19,10 @@ dry_run=false
 config_path="${XDG_CONFIG_HOME:-$HOME/.config}/niri/conf/render-guard.kdl"
 guard_tmp_file=""
 
+# Resolve shared GPU topology helper through symlinks (matches niri/scripts/gpu-run).
+SCRIPT_SELF="$(readlink -f -- "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(dirname -- "${SCRIPT_SELF}")"
 # shellcheck source=lib-gpu-topology.sh
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 if [[ -r "${SCRIPT_DIR}/lib-gpu-topology.sh" ]]; then
     source "${SCRIPT_DIR}/lib-gpu-topology.sh"
 else
@@ -66,19 +68,86 @@ while [[ $# -gt 0 ]]; do
 done
 
 # Read optional user/local `xe-vrr-matches.conf` match lines without hardcoding personal game titles.
-# Only lines beginning with `match ` are accepted so malformed lines cannot corrupt render-guard.kdl.
+# Enforces quote/raw-string-aware lexical safety (only single-line `match ...` statements with
+# balanced quotes and zero `{`, `}`, `;`, `/*`, `*/`, or `//` outside quotes) so malformed entries
+# cannot break out of the surrounding `window-rule { ... }` block or markers.
 collect_xe_vrr_match_lines() {
     local matches_file="$1"
     [[ -f "${matches_file}" && -r "${matches_file}" ]] || return 0
-    local line trimmed
-    while IFS= read -r line || [[ -n "${line}" ]]; do
-        line="${line%$'\r'}"
-        trimmed="${line#"${line%%[![:space:]]*}"}"
-        [[ -z "${trimmed}" || "${trimmed}" == \#* || "${trimmed}" == //* ]] && continue
-        if [[ "${trimmed}" == match\ * ]]; then
-            printf '    %s\n' "${trimmed}"
-        fi
-    done < "${matches_file}"
+    if command -v awk >/dev/null 2>&1; then
+        LC_ALL=C awk '
+            {
+                s = $0
+                sub(/\r$/, "", s)
+                sub(/^[[:space:]]+/, "", s)
+                sub(/[[:space:]]+$/, "", s)
+                if (s == "" || s ~ /^#/ || s ~ /^\/\//) next
+                if (s !~ /^match[[:space:]]+/) {
+                    printf "niri-render-guard warning: ignoring non-match line %d in xe-vrr-matches.conf\n", NR > "/dev/stderr"
+                    next
+                }
+                n = length(s)
+                in_dq = 0
+                in_raw = 0
+                raw_hashes = 0
+                bad = 0
+                i = 1
+                while (i <= n) {
+                    c = substr(s, i, 1)
+                    c2 = (i < n) ? substr(s, i, 2) : ""
+                    if (in_raw) {
+                        if (c == "\"") {
+                            ok_end = 1
+                            if (i + raw_hashes <= n) {
+                                for (h = 1; h <= raw_hashes; h++) {
+                                    if (substr(s, i + h, 1) != "#") { ok_end = 0; break }
+                                }
+                            } else {
+                                ok_end = 0
+                            }
+                            if (ok_end) {
+                                in_raw = 0
+                                i += 1 + raw_hashes
+                                continue
+                            }
+                        }
+                        i++
+                        continue
+                    }
+                    if (in_dq) {
+                        if (c == "\\" && i < n) { i += 2; continue }
+                        if (c == "\"") { in_dq = 0 }
+                        i++
+                        continue
+                    }
+                    prev_c = (i > 1) ? substr(s, i - 1, 1) : ""
+                    if (prev_c !~ /[A-Za-z0-9_]/ && (c == "r" || c == "#")) {
+                        raw_pfx = (c == "r") ? 1 : 0
+                        k = i + raw_pfx
+                        h = 0
+                        while (k + h <= n && substr(s, k + h, 1) == "#") h++
+                        if (((raw_pfx == 1 && h >= 1) || (raw_pfx == 0 && h >= 1)) && k + h <= n && substr(s, k + h, 1) == "\"") {
+                            in_raw = 1
+                            raw_hashes = h
+                            i = k + h + 1
+                            continue
+                        }
+                    }
+                    if (c == "\"") { in_dq = 1; i++; continue }
+                    if (c == "{" || c == "}" || c == ";" || c2 == "/*" || c2 == "*/" || c2 == "//") {
+                        bad = 1
+                        break
+                    }
+                    i++
+                }
+                if (bad || in_dq || in_raw) {
+                    printf "niri-render-guard warning: ignoring malformed match line %d in xe-vrr-matches.conf\n", NR > "/dev/stderr"
+                    next
+                }
+                printf "    %s\n", s
+            }
+        ' "${matches_file}"
+    fi
 }
 
 strip_legacy_guard_from_sibling_local() {
@@ -310,16 +379,35 @@ guard_main() {
     # optional `conf/xe-vrr-matches.conf` (see `xe-vrr-matches.conf.example`), or opt out anytime
     # via SELANDIA_DISABLE_XE_VRR_QUIRK=1.
     local xe_quirk_block=""
-    local xe_matches_file xe_match_lines
+    local xe_matches_file xe_match_lines candidate_quirk quirk_valid
     if [[ "${display_driver}" == "xe" && "${SELANDIA_DISABLE_XE_VRR_QUIRK:-0}" != "1" ]]; then
         xe_matches_file="$(dirname -- "${real_path}")/xe-vrr-matches.conf"
         xe_match_lines="$(collect_xe_vrr_match_lines "${xe_matches_file}")"
         if [[ -n "${xe_match_lines}" ]]; then
-            xe_quirk_block=$'\n'"// 仅在检测到主显示显卡使用 Intel xe 驱动且存在 xe-vrr-matches.conf 时注入：规避 DRM Page flip busy (EBUSY) 卡顿。
-window-rule {
+            candidate_quirk="window-rule {
 ${xe_match_lines}
     variable-refresh-rate false
 }"
+            quirk_valid=1
+            if command -v niri >/dev/null 2>&1; then
+                guard_tmp_file="$(mktemp "${TMPDIR:-/tmp}/selandia-xe-quirk.XXXXXX.kdl")" || quirk_valid=0
+                if (( quirk_valid == 1 )); then
+                    if printf '%s\n' "${candidate_quirk}" > "${guard_tmp_file}"; then
+                        if ! timeout --kill-after=2s 5s niri validate -c "${guard_tmp_file}" >/dev/null 2>&1; then
+                            printf 'niri-render-guard warning: xe-vrr-matches.conf failed niri validate; omitting xe VRR quirk while preserving render-drm-device.\n' >&2
+                            quirk_valid=0
+                        fi
+                    else
+                        quirk_valid=0
+                    fi
+                    rm -f -- "${guard_tmp_file}" 2>/dev/null || true
+                    guard_tmp_file=""
+                fi
+            fi
+            if (( quirk_valid == 1 )); then
+                xe_quirk_block=$'\n'"// 仅在检测到主显示显卡使用 Intel xe 驱动且存在 xe-vrr-matches.conf 时注入：规避 DRM Page flip busy (EBUSY) 卡顿。
+${candidate_quirk}"
+            fi
         fi
     fi
 

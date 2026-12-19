@@ -1083,12 +1083,25 @@ run_config_checks() {
         else
             step_fail "niri-render-guard.sh unexpectedly emitted window-rule without xe-vrr-matches.conf: ${rg_out}"
         fi
-        printf '# comment\nmatch app-id="^example-app$"\nbad syntax line\n' > "${s_cfg}/xe-vrr-matches.conf"
-        if rg_out="$(SELANDIA_DRI_BY_PATH_DIR="${s_dri}" SELANDIA_PCI_SYSFS_DIR="${s_pci}" timeout --kill-after=2s 5s "${root}/tools/niri-render-guard.sh" --dry-run --config "${s_cfg}/render-guard.kdl")" \
-            && [[ "${rg_out}" == *'match app-id="^example-app$"'* && "${rg_out}" != *"bad syntax line"* ]]; then
-            step_ok "niri-render-guard.sh consumes validated match lines from optional xe-vrr-matches.conf"
+        printf '# comment\nmatch app-id="^example-app$"\nmatch app-id=r#"^regex-[a-z]{2,4}$"#\nmatch app-id="^bad$" }\nmatch app-id="^unclosed\nbad syntax line\n' > "${s_cfg}/xe-vrr-matches.conf"
+        local rg_link="${synth_tmp}/rg-link"
+        ln -sfn -- "${root}/tools/niri-render-guard.sh" "${rg_link}"
+        if rg_out="$(SELANDIA_DRI_BY_PATH_DIR="${s_dri}" SELANDIA_PCI_SYSFS_DIR="${s_pci}" timeout --kill-after=2s 5s "${rg_link}" --dry-run --config "${s_cfg}/render-guard.kdl" 2>/dev/null)" \
+            && [[ "${rg_out}" == *'match app-id="^example-app$"'* ]] \
+            && [[ "${rg_out}" == *'match app-id=r#"^regex-[a-z]{2,4}$"#'* ]] \
+            && [[ "${rg_out}" != *"^bad$"* ]] \
+            && [[ "${rg_out}" != *"^unclosed"* ]] \
+            && [[ "${rg_out}" != *"bad syntax line"* ]]; then
+            step_ok "niri-render-guard.sh rejects KDL breakout/malformed lines and resolves helper via symlink"
         else
-            step_fail "niri-render-guard.sh failed xe-vrr-matches.conf validation: ${rg_out}"
+            step_fail "niri-render-guard.sh failed xe-vrr-matches.conf breakout/symlink validation: ${rg_out}"
+        fi
+        # Also verify the live non-dry-run output file parses cleanly with niri validate.
+        if SELANDIA_DRI_BY_PATH_DIR="${s_dri}" SELANDIA_PCI_SYSFS_DIR="${s_pci}" timeout --kill-after=2s 5s "${rg_link}" --config "${s_cfg}/render-guard.kdl" 2>/dev/null \
+            && timeout --kill-after=2s 5s "${niri_bin}" validate -c "${s_cfg}/render-guard.kdl" >/dev/null 2>&1; then
+            step_ok "niri-render-guard.sh produces niri-valid render-guard.kdl despite breakout inputs"
+        else
+            step_fail "niri-render-guard.sh produced invalid render-guard.kdl under breakout inputs"
         fi
         if rg_out="$(SELANDIA_DISABLE_XE_VRR_QUIRK=1 SELANDIA_DRI_BY_PATH_DIR="${s_dri}" SELANDIA_PCI_SYSFS_DIR="${s_pci}" timeout --kill-after=2s 5s "${root}/tools/niri-render-guard.sh" --dry-run --config "${s_cfg}/render-guard.kdl")" \
             && [[ "${rg_out}" != *"window-rule"* ]]; then
