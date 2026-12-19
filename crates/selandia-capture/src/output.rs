@@ -2,13 +2,16 @@
 //! Wayland clipboard integration (`wl-copy`), and offline Tesseract OCR (`chi_sim+eng` -> `eng`).
 
 use std::env;
-use std::fs;
-use std::io::{Cursor, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::ffi::CStr;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{Cursor, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cairo::{Format, ImageSurface};
 use selandia_wayland::CapturedFrame;
@@ -18,6 +21,11 @@ use crate::cli::SaveTarget;
 use crate::error::CaptureError;
 
 static ATOMIC_SEQ: AtomicU64 = AtomicU64::new(0);
+
+const WL_COPY_TIMEOUT: Duration = Duration::from_secs(5);
+const TESSERACT_LIST_TIMEOUT: Duration = Duration::from_secs(5);
+const TESSERACT_OCR_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_TESSERACT_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 
 /// Result of offline Tesseract OCR execution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,15 +46,58 @@ pub fn command_in_path(bin: &str) -> bool {
     })
 }
 
-/// Resolve the default screenshots directory (`$XDG_PICTURES_DIR/Screenshots` or `~/Pictures/Screenshots`).
+pub(crate) fn current_unix_home_dir() -> Option<PathBuf> {
+    // SAFETY: `getuid()` is thread-safe and infallible.
+    let uid = unsafe { libc::getuid() };
+    let mut pwd = unsafe { std::mem::zeroed::<libc::passwd>() };
+    let mut result: *mut libc::passwd = ptr::null_mut();
+    let mut cap = 4096_usize;
+    const MAX_CAP: usize = 1024 * 1024;
+    loop {
+        let mut buf = vec![0_u8; cap];
+        // SAFETY: `pwd`, `buf`, and `result` are valid allocations for `getpwuid_r`.
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                &raw mut pwd,
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &raw mut result,
+            )
+        };
+        if rc == libc::ERANGE {
+            cap = cap.checked_mul(2)?;
+            if cap > MAX_CAP {
+                return None;
+            }
+            continue;
+        }
+        if rc != 0 || result.is_null() || pwd.pw_dir.is_null() {
+            return None;
+        }
+        // SAFETY: `pwd.pw_dir` points to a NUL-terminated C string inside `buf`.
+        let dir = unsafe { CStr::from_ptr(pwd.pw_dir) }
+            .to_string_lossy()
+            .into_owned();
+        return (!dir.is_empty()).then(|| PathBuf::from(dir));
+    }
+}
+
+/// Resolve the default screenshots directory (`$XDG_PICTURES_DIR/Screenshots`, `$HOME/Pictures/Screenshots`,
+/// or `getpwuid_r` home). Never falls back to world-writable `/tmp/Screenshots`.
 pub fn default_screenshots_dir() -> PathBuf {
     if let Some(pic) = env::var_os("XDG_PICTURES_DIR").filter(|v| !v.is_empty()) {
         return PathBuf::from(pic).join("Screenshots");
     }
-    if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(home).join("Pictures/Screenshots");
+    if let Some(home) = env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(current_unix_home_dir)
+    {
+        return home.join("Pictures/Screenshots");
     }
-    PathBuf::from("/tmp/Screenshots")
+    // Fail closed with empty path rather than exposing user screenshots in shared `/tmp`.
+    PathBuf::new()
 }
 
 /// Format local wall-clock timestamp `YYYYMMDD_HHMMSS` using thread-safe `libc::localtime_r`.
@@ -92,7 +143,14 @@ pub fn unique_screenshot_path(dir: &Path) -> PathBuf {
 pub fn resolve_save_path(target: &SaveTarget) -> Option<PathBuf> {
     match target {
         SaveTarget::None => None,
-        SaveTarget::DefaultDir => Some(unique_screenshot_path(&default_screenshots_dir())),
+        SaveTarget::DefaultDir => {
+            let dir = default_screenshots_dir();
+            if dir.as_os_str().is_empty() {
+                None
+            } else {
+                Some(unique_screenshot_path(&dir))
+            }
+        }
         SaveTarget::Path(path) => {
             if path.is_dir() || path.to_string_lossy().ends_with('/') {
                 Some(unique_screenshot_path(path))
@@ -103,26 +161,48 @@ pub fn resolve_save_path(target: &SaveTarget) -> Option<PathBuf> {
     }
 }
 
-/// Atomically persist raw bytes to `path` via same-directory temporary file + `0o600` permissions + `rename`.
+/// Atomically persist raw bytes to `path` via same-directory temp file created with `O_CREAT |
+/// O_EXCL | 0o600` (zero TOCTOU window where screenshot bytes exist world-readable), `sync_all`,
+/// atomic `rename`, and best-effort parent directory fsync.
 pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<PathBuf, CaptureError> {
+    if path.as_os_str().is_empty() {
+        return Err(CaptureError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "cannot save screenshot: no private destination directory resolved",
+        )));
+    }
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
+    if !parent.exists() {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
+    }
 
     let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("Screenshot.png");
-    let tmp = parent.join(format!(".{file_name}.tmp-{}-{seq}", std::process::id()));
+    let tmp = parent.join(format!(
+        ".{file_name}.tmp-{}-{seq}-{nanos:x}",
+        std::process::id()
+    ));
 
     let write_res = (|| -> Result<(), CaptureError> {
-        let mut f = fs::File::create(&tmp)?;
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
         Ok(())
     })();
 
@@ -136,7 +216,101 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<PathBuf, CaptureE
         return Err(CaptureError::Io(err));
     }
 
+    if let Ok(dir_fd) = fs::File::open(parent) {
+        let _ = dir_fd.sync_all();
+    }
+
     Ok(path.to_path_buf())
+}
+
+fn run_command_with_timeout(
+    program: &str,
+    args: &[&str],
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+    max_stdout: usize,
+) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), CaptureError> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(if stdin_bytes.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let writer_handle = if let Some(data) = stdin_bytes {
+        let owned = data.to_vec();
+        child.stdin.take().and_then(|mut stdin| {
+            thread::Builder::new()
+                .name("selandia-capture-stdin".to_string())
+                .spawn(move || {
+                    let _ = stdin.write_all(&owned);
+                })
+                .ok()
+        })
+    } else {
+        None
+    };
+
+    let stdout_handle = child.stdout.take().and_then(|stdout| {
+        thread::Builder::new()
+            .name("selandia-capture-stdout".to_string())
+            .spawn(move || -> std::io::Result<Vec<u8>> {
+                let mut buf = Vec::new();
+                stdout.take(max_stdout as u64).read_to_end(&mut buf)?;
+                Ok(buf)
+            })
+            .ok()
+    });
+    let stderr_handle = child.stderr.take().and_then(|stderr| {
+        thread::Builder::new()
+            .name("selandia-capture-stderr".to_string())
+            .spawn(move || -> std::io::Result<Vec<u8>> {
+                let mut buf = Vec::new();
+                stderr.take(64 * 1024).read_to_end(&mut buf)?;
+                Ok(buf)
+            })
+            .ok()
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(CaptureError::CommandFailed(format!(
+                        "{program} timed out after {}ms",
+                        timeout.as_millis()
+                    )));
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(CaptureError::Io(err));
+            }
+        }
+    };
+
+    if let Some(h) = writer_handle {
+        let _ = h.join();
+    }
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .and_then(Result::ok)
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .and_then(Result::ok)
+        .unwrap_or_default();
+    Ok((status, stdout, stderr))
 }
 
 // ============================================================================
@@ -248,24 +422,18 @@ fn pixbuf_to_argb32_surface(pb: &gtk4::gdk_pixbuf::Pixbuf) -> Result<ImageSurfac
 // Wayland Clipboard (`wl-copy`) & Offline Tesseract OCR (`chi_sim+eng` -> `eng`)
 // ============================================================================
 
-/// Publish raw bytes with `mime_type` to the Wayland clipboard via `wl-copy`.
+/// Publish raw bytes with `mime_type` to the Wayland clipboard via `wl-copy` with bounded timeout.
 pub fn copy_bytes_to_wl_clipboard(mime_type: &str, bytes: &[u8]) -> Result<(), CaptureError> {
     if !command_in_path("wl-copy") {
         return Err(CaptureError::MissingTool("wl-copy".into()));
     }
-    let mut child = Command::new("wl-copy")
-        .args(["--type", mime_type])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(bytes)?;
-        drop(stdin);
-    }
-
-    let status = child.wait()?;
+    let (status, _, _) = run_command_with_timeout(
+        "wl-copy",
+        &["--type", mime_type],
+        Some(bytes),
+        WL_COPY_TIMEOUT,
+        4096,
+    )?;
     if status.success() {
         Ok(())
     } else {
@@ -304,19 +472,22 @@ pub fn parse_tesseract_list_langs(stdout: &str) -> Vec<String> {
     langs
 }
 
-/// Query installed Tesseract traineddata packs on the host.
+/// Query installed Tesseract traineddata packs on the host with bounded timeout.
 pub fn list_installed_tesseract_langs() -> Result<Vec<String>, CaptureError> {
     if !command_in_path("tesseract") {
         return Err(CaptureError::MissingTool("tesseract".into()));
     }
-    let out = Command::new("tesseract")
-        .arg("--list-langs")
-        .stdin(Stdio::null())
-        .output()?;
+    let (_, stdout, stderr) = run_command_with_timeout(
+        "tesseract",
+        &["--list-langs"],
+        None,
+        TESSERACT_LIST_TIMEOUT,
+        256 * 1024,
+    )?;
     let combined = format!(
         "{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+        String::from_utf8_lossy(&stdout),
+        String::from_utf8_lossy(&stderr)
     );
     Ok(parse_tesseract_list_langs(&combined))
 }
@@ -352,8 +523,8 @@ pub fn resolve_ocr_language_spec(preferred: Option<&str>, installed: &[String]) 
     }
 }
 
-/// Run offline Tesseract OCR on in-memory PNG bytes (`tesseract stdin stdout -l <lang>`),
-/// optionally copying recognized text directly to the Wayland clipboard.
+/// Run offline Tesseract OCR on in-memory PNG bytes (`tesseract stdin stdout -l <lang>`)
+/// with bounded timeout and output cap, optionally copying recognized text to the clipboard.
 pub fn run_ocr_on_png_bytes(
     png_bytes: &[u8],
     preferred_lang: Option<&str>,
@@ -362,27 +533,21 @@ pub fn run_ocr_on_png_bytes(
     let installed = list_installed_tesseract_langs()?;
     let lang_spec = resolve_ocr_language_spec(preferred_lang, &installed);
 
-    let mut child = Command::new("tesseract")
-        .args(["stdin", "stdout", "-l", &lang_spec])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(png_bytes)?;
-        drop(stdin);
-    }
-
-    let out = child.wait_with_output()?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let (status, stdout, stderr) = run_command_with_timeout(
+        "tesseract",
+        &["stdin", "stdout", "-l", &lang_spec],
+        Some(png_bytes),
+        TESSERACT_OCR_TIMEOUT,
+        MAX_TESSERACT_OUTPUT_BYTES,
+    )?;
+    if !status.success() {
+        let stderr_str = String::from_utf8_lossy(&stderr).trim().to_string();
         return Err(CaptureError::CommandFailed(format!(
-            "tesseract -l {lang_spec} failed: {stderr}"
+            "tesseract -l {lang_spec} failed: {stderr_str}"
         )));
     }
 
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let text = String::from_utf8_lossy(&stdout).trim().to_string();
     let mut copied_to_clipboard = false;
     if copy_text && !text.is_empty() {
         copied_to_clipboard = copy_text_to_clipboard(&text).is_ok();
@@ -449,5 +614,17 @@ mod tests {
         // Pixel (3, 1) is (200, 210, 220, 255) -> [220, 210, 200, 255]
         let off = stride + 3 * 4;
         assert_eq!(&data[off..off + 4], &[220, 210, 200, 255]);
+
+        let dir = env::temp_dir().join(format!(
+            "selandia-capture-atomic-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let target = dir.join("shot.png");
+        write_bytes_atomic(&target, &png_bytes).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), png_bytes);
+        assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_ne!(default_screenshots_dir(), Path::new("/tmp/Screenshots"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

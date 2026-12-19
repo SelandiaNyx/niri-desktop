@@ -259,7 +259,7 @@ impl SnapSolver {
         let mut output_rects: BTreeMap<String, (RectF, f64)> = BTreeMap::new();
 
         if let Some(raw) = outputs_json {
-            // Niri 26.04 emits an object map `{ "DP-6": { ... } }`; also tolerate an array `[ { ... } ]`.
+            // Niri 26.04 emits an object map `{ "HDMI-A-1": { ... } }`; also tolerate an array `[ { ... } ]`.
             if let Ok(map) = serde_json::from_str::<BTreeMap<String, NiriOutputRaw>>(raw) {
                 for (key, out) in map {
                     if let Some(log) = out.logical {
@@ -728,17 +728,51 @@ fn reconstruct_scrolling_strip_targets(
 }
 
 fn run_niri_msg_json(args: &[&str]) -> Option<String> {
-    let out = Command::new("niri")
+    use std::io::Read;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let mut child = Command::new("niri")
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .spawn()
         .ok()?;
-    if !out.status.success() {
+    let stdout = child.stdout.take()?;
+    let reader = thread::Builder::new()
+        .name("selandia-capture-niri".to_string())
+        .spawn(move || -> std::io::Result<Vec<u8>> {
+            let mut buf = Vec::new();
+            stdout.take(4 * 1024 * 1024).read_to_end(&mut buf)?;
+            Ok(buf)
+        })
+        .ok()?;
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    if !status.success() {
         return None;
     }
-    String::from_utf8(out.stdout).ok()
+    let bytes = reader.join().ok()?.ok()?;
+    String::from_utf8(bytes).ok()
 }
 
 #[cfg(test)]
@@ -746,15 +780,15 @@ mod tests {
     use super::*;
 
     const SAMPLE_OUTPUTS_JSON: &str = r#"{
-        "DP-6": {
-            "name": "DP-6",
+        "HDMI-A-1": {
+            "name": "HDMI-A-1",
             "logical": { "x": 0, "y": 0, "width": 3072, "height": 1728, "scale": 1.25, "transform": "Normal" }
         }
     }"#;
 
     const SAMPLE_WORKSPACES_JSON: &str = r#"[
-        { "id": 1, "idx": 1, "output": "DP-6", "is_active": true, "is_focused": true },
-        { "id": 2, "idx": 2, "output": "DP-6", "is_active": false, "is_focused": false }
+        { "id": 1, "idx": 1, "output": "HDMI-A-1", "is_active": true, "is_focused": true },
+        { "id": 2, "idx": 2, "output": "HDMI-A-1", "is_active": false, "is_focused": false }
     ]"#;
 
     const SAMPLE_WINDOWS_JSON: &str = r#"[
@@ -842,9 +876,9 @@ mod tests {
         assert_eq!(hover_ed.id, "window:19");
         assert_eq!(hover_ed.kind, SnapTargetKind::TiledWindow);
 
-        // In output gap margin outside windows -> falls back to output DP-6.
+        // In output gap margin outside windows -> falls back to output HDMI-A-1.
         let hover_gap = solver.hover_target(4.0, 4.0).unwrap();
-        assert_eq!(hover_gap.id, "output:DP-6");
+        assert_eq!(hover_gap.id, "output:HDMI-A-1");
         assert_eq!(hover_gap.kind, SnapTargetKind::Output);
 
         // Focused window resolves to #19.

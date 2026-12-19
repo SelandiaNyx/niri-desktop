@@ -10,6 +10,7 @@ use std::ffi::CStr;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::ptr;
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 use wayland_client::protocol::{wl_buffer, wl_output, wl_registry, wl_shm, wl_shm_pool};
@@ -26,6 +27,9 @@ use crate::wlr::zwlr_screencopy_v1::{
 
 /// Upper safety bound for a single captured shm buffer (256 MiB, ample for 8K RGBA).
 pub const MAX_SCREENCOPY_BYTES: usize = 256 * 1024 * 1024;
+
+/// Maximum wall-clock wait for compositor `buffer_done` or `ready` frame events before aborting.
+const SCREENCOPY_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Errors returned by the pure-Rust `zwlr_screencopy_manager_v1` capture engine.
 #[derive(Debug, Error)]
@@ -751,8 +755,14 @@ impl ShmBufferMem {
             ));
         }
 
-        // SAFETY: `name` is a valid NUL-terminated C string; `MFD_CLOEXEC` prevents FD leaks.
-        let raw_fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+        // SAFETY: `name` is a valid NUL-terminated C string; `MFD_CLOEXEC | MFD_ALLOW_SEALING`
+        // prevents FD leaks and lets us seal buffer dimensions against `SIGBUS`.
+        let raw_fd = unsafe {
+            libc::memfd_create(
+                name.as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        };
         if raw_fd < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -762,6 +772,19 @@ impl ShmBufferMem {
         // SAFETY: `fd` is a valid writable memfd and `len` fits in `off_t`.
         let rc = unsafe { libc::ftruncate(fd.as_raw_fd(), len as libc::off_t) };
         if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Seal against shrink/grow (never `F_SEAL_WRITE` because the compositor writes the
+        // captured framebuffer into this SHM pool during `zwlr_screencopy_frame_v1.copy`).
+        // SAFETY: `fd` was created with `MFD_ALLOW_SEALING`.
+        let seal_rc = unsafe {
+            libc::fcntl(
+                fd.as_raw_fd(),
+                libc::F_ADD_SEALS,
+                libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL,
+            )
+        };
+        if seal_rc < 0 {
             return Err(io::Error::last_os_error());
         }
 
@@ -912,10 +935,14 @@ struct ActiveFrameState {
 
 struct ScreencopyState {
     shm: Option<wl_shm::WlShm>,
+    shm_global_name: Option<u32>,
     screencopy_manager: Option<ZwlrScreencopyManagerV1>,
+    screencopy_global_name: Option<u32>,
     screencopy_version: u32,
     xdg_output_manager: Option<ZxdgOutputManagerV1>,
+    xdg_output_global_name: Option<u32>,
     outputs: BTreeMap<u32, OutputRecord>,
+    active_capture_output_global: Option<u32>,
     frame: ActiveFrameState,
 }
 
@@ -923,11 +950,48 @@ impl ScreencopyState {
     fn new() -> Self {
         Self {
             shm: None,
+            shm_global_name: None,
             screencopy_manager: None,
+            screencopy_global_name: None,
             screencopy_version: 0,
             xdg_output_manager: None,
+            xdg_output_global_name: None,
             outputs: BTreeMap::new(),
+            active_capture_output_global: None,
             frame: ActiveFrameState::default(),
+        }
+    }
+
+    fn handle_global_remove(&mut self, name: u32) {
+        if let Some(rec) = self.outputs.remove(&name) {
+            if let Some(xdg) = rec.xdg_output {
+                xdg.destroy();
+            }
+            if rec.wl_output.version() >= 3 {
+                rec.wl_output.release();
+            }
+            if self.active_capture_output_global == Some(name) {
+                self.frame.failed = true;
+            }
+        }
+        if self.shm_global_name == Some(name) {
+            self.shm_global_name = None;
+            self.shm = None;
+            self.frame.failed = true;
+        }
+        if self.screencopy_global_name == Some(name) {
+            self.screencopy_global_name = None;
+            self.screencopy_version = 0;
+            if let Some(mgr) = self.screencopy_manager.take() {
+                mgr.destroy();
+            }
+            self.frame.failed = true;
+        }
+        if self.xdg_output_global_name == Some(name) {
+            self.xdg_output_global_name = None;
+            if let Some(mgr) = self.xdg_output_manager.take() {
+                mgr.destroy();
+            }
         }
     }
 }
@@ -941,14 +1005,14 @@ impl Dispatch<wl_registry::WlRegistry, ()> for ScreencopyState {
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
-        if let wl_registry::Event::Global {
-            name,
-            interface,
-            version,
-        } = event
-        {
-            match interface.as_str() {
+        match event {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } => match interface.as_str() {
                 "wl_shm" if state.shm.is_none() => {
+                    state.shm_global_name = Some(name);
                     state.shm = Some(registry.bind::<wl_shm::WlShm, _, _>(
                         name,
                         version.min(1),
@@ -958,6 +1022,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for ScreencopyState {
                 }
                 "zwlr_screencopy_manager_v1" if state.screencopy_manager.is_none() => {
                     let bound_ver = version.min(3);
+                    state.screencopy_global_name = Some(name);
                     state.screencopy_version = bound_ver;
                     state.screencopy_manager =
                         Some(registry.bind::<ZwlrScreencopyManagerV1, _, _>(
@@ -968,6 +1033,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for ScreencopyState {
                         ));
                 }
                 "zxdg_output_manager_v1" if state.xdg_output_manager.is_none() => {
+                    state.xdg_output_global_name = Some(name);
                     state.xdg_output_manager = Some(registry.bind::<ZxdgOutputManagerV1, _, _>(
                         name,
                         version.min(3),
@@ -985,7 +1051,11 @@ impl Dispatch<wl_registry::WlRegistry, ()> for ScreencopyState {
                     state.outputs.insert(name, OutputRecord::new(name, output));
                 }
                 _ => {}
+            },
+            wl_registry::Event::GlobalRemove { name } => {
+                state.handle_global_remove(name);
             }
+            _ => {}
         }
     }
 }
@@ -1185,7 +1255,8 @@ impl ScreencopyClient {
         self.state.outputs.values().map(OutputRecord::to_info).collect()
     }
 
-    /// Resolve an output by connector name (e.g., `"DP-6"`), or pick the primary/first output when `None`.
+    /// Resolve an output by connector name (e.g., `"HDMI-A-1"`), or deterministically pick the
+    /// primary output (closest to logical origin `(0, 0)`, then lexicographical name) when `None`.
     fn resolve_output_key(&self, output_name: Option<&str>) -> Result<u32, ScreencopyError> {
         if let Some(target) = output_name {
             for (&key, rec) in &self.state.outputs {
@@ -1197,10 +1268,67 @@ impl ScreencopyClient {
         }
         self.state
             .outputs
-            .keys()
-            .next()
-            .copied()
+            .iter()
+            .min_by_key(|(key, rec)| {
+                let info = rec.to_info();
+                (
+                    info.logical_x != 0 || info.logical_y != 0,
+                    info.logical_x.unsigned_abs().saturating_add(info.logical_y.unsigned_abs()),
+                    info.name,
+                    **key,
+                )
+            })
+            .map(|(&key, _)| key)
             .ok_or(ScreencopyError::NoOutputs)
+    }
+
+    fn dispatch_step_with_deadline(&mut self, deadline: Instant) -> Result<(), ScreencopyError> {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(ScreencopyError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "timed out waiting for Wayland screencopy frame event",
+            )));
+        }
+        self.conn.flush()?;
+        if let Some(guard) = self.event_queue.prepare_read() {
+            let remain_ms = deadline
+                .saturating_duration_since(now)
+                .as_millis()
+                .clamp(1, i32::MAX as u128) as i32;
+            let mut pfd = libc::pollfd {
+                fd: guard.connection_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `pfd` references the live Wayland display socket FD for this single poll call.
+            let prc = unsafe { libc::poll(&raw mut pfd, 1, remain_ms) };
+            if prc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    drop(guard);
+                    return Ok(());
+                }
+                return Err(ScreencopyError::Io(err));
+            }
+            if prc == 0 {
+                drop(guard);
+                return Err(ScreencopyError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out waiting for Wayland screencopy socket readiness",
+                )));
+            }
+            if (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                match guard.read() {
+                    Ok(_) => {}
+                    Err(wayland_client::backend::WaylandError::Io(err))
+                        if err.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(err) => return Err(ScreencopyError::Backend(err)),
+                }
+            }
+        }
+        self.event_queue.dispatch_pending(&mut self.state)?;
+        Ok(())
     }
 
     /// Capture an entire Wayland output (by connector name, or the primary output if `None`).
@@ -1220,8 +1348,11 @@ impl ScreencopyClient {
         let qh = self.event_queue.handle();
 
         self.state.frame = ActiveFrameState::default();
+        self.state.active_capture_output_global = Some(key);
         let frame = manager.capture_output(i32::from(overlay_cursor), &wl_out, &qh, ());
-        self.finish_frame_capture(frame, &info, info.logical_region())
+        let res = self.finish_frame_capture(frame, &info, info.logical_region());
+        self.state.active_capture_output_global = None;
+        res
     }
 
     /// Capture a logical sub-region on a specific Wayland output (or the first output intersecting `region`).
@@ -1273,6 +1404,7 @@ impl ScreencopyClient {
         let qh = self.event_queue.handle();
 
         self.state.frame = ActiveFrameState::default();
+        self.state.active_capture_output_global = Some(key);
         let frame = manager.capture_output_region(
             i32::from(overlay_cursor),
             &wl_out,
@@ -1283,7 +1415,9 @@ impl ScreencopyClient {
             &qh,
             (),
         );
-        self.finish_frame_capture(frame, &info, clipped)
+        let res = self.finish_frame_capture(frame, &info, clipped);
+        self.state.active_capture_output_global = None;
+        res
     }
 
     /// Capture every connected Wayland output in sequence.
@@ -1305,7 +1439,9 @@ impl ScreencopyClient {
         output: &OutputInfo,
         logical_bounds: CaptureRegion,
     ) -> Result<CapturedFrame, ScreencopyError> {
-        // Wait for buffer parameters (`buffer_done` on v3+, or first `buffer` event on v1/v2).
+        // Wait for buffer parameters (`buffer_done` on v3+, or first `buffer` event on v1/v2)
+        // with a strict wall-clock deadline so a stalled compositor or unplugged output never hangs.
+        let deadline = Instant::now() + SCREENCOPY_FRAME_TIMEOUT;
         let needs_buffer_done = self.state.screencopy_version >= 3;
         while !self.state.frame.failed {
             let ready_to_copy = if needs_buffer_done {
@@ -1316,7 +1452,11 @@ impl ScreencopyClient {
             if ready_to_copy {
                 break;
             }
-            self.event_queue.blocking_dispatch(&mut self.state)?;
+            if let Err(err) = self.dispatch_step_with_deadline(deadline) {
+                frame.destroy();
+                let _ = self.conn.flush();
+                return Err(err);
+            }
         }
 
         if self.state.frame.failed {
@@ -1357,7 +1497,13 @@ impl ScreencopyClient {
         self.conn.flush()?;
 
         while !self.state.frame.ready && !self.state.frame.failed {
-            self.event_queue.blocking_dispatch(&mut self.state)?;
+            if let Err(err) = self.dispatch_step_with_deadline(deadline) {
+                frame.destroy();
+                buffer.destroy();
+                pool.destroy();
+                let _ = self.conn.flush();
+                return Err(err);
+            }
         }
 
         let failed = self.state.frame.failed;
@@ -1382,9 +1528,13 @@ impl ScreencopyClient {
         )?;
 
         // Normalize rotated/flipped raw buffers only if compositor returned pre-transform axes.
+        // For square 90°/270° buffers (`width == height`), orientation cannot be inferred from
+        // aspect ratio alone so we trust the compositor's pre-transformed layout.
+        let is_square = offer.width == offer.height && logical_bounds.width == logical_bounds.height;
         let needs_transform = output.transform != OutputTransform::Normal
             && (!output.transform.swaps_dimensions()
-                || ((offer.width > offer.height) != (logical_bounds.width > logical_bounds.height)));
+                || (!is_square
+                    && (offer.width > offer.height) != (logical_bounds.width > logical_bounds.height)));
 
         let (rgba, width, height) = if needs_transform {
             apply_output_transform_rgba(&raw_rgba, offer.width, offer.height, output.transform)?

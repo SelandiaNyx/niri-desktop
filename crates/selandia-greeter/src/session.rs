@@ -1,14 +1,33 @@
 //! FreeDesktop `.desktop` session discovery (`/usr/share/wayland-sessions` & `/usr/share/xsessions`),
-//! spec-compliant `Exec=` command parser (quotes, escapes, field codes), and `/etc/passwd` login
-//! account enumeration.
+//! spec-compliant `Exec=` command parser (quotes, escapes, field codes), and login account
+//! enumeration across `/etc/passwd`, `/etc/login.defs`, and NSS (`getent passwd` for
+//! `systemd-homed`, SSSD, and LDAP) with bounded timeouts.
 
 use std::collections::HashSet;
 use std::env;
 use std::fs;
+use std::io::{self, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
+
+/// Default minimum UID when `/etc/login.defs` is absent or omits `UID_MIN`.
+const DEFAULT_UID_MIN: u32 = 1000;
+/// Default maximum UID when `/etc/login.defs` is absent or omits `UID_MAX`.
+const DEFAULT_UID_MAX: u32 = 60_000;
+/// Standard `systemd-homed` dynamic UID range (`60001..=60513` per systemd UID allocation spec).
+const SYSTEMD_HOMED_UID_MIN: u32 = 60_001;
+const SYSTEMD_HOMED_UID_MAX: u32 = 60_513;
+/// Reserved `nobody` UID that must never appear as an interactive login user.
+const NOBODY_UID: u32 = 65_534;
+/// Bound NSS `getent passwd` lookup so unreachable LDAP/SSSD cannot stall the greeter UI.
+const GETENT_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Cap `getent passwd` output (2 MiB) so massive directory listings cannot exhaust memory.
+const GETENT_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 /// Universal prompt-only fallback username when `/etc/passwd` contains no regular users (`1000..65534`)
 /// and neither `--user` nor greeter `default_user` config specifies an account.
@@ -531,10 +550,119 @@ pub fn default_session_index(sessions: &[DesktopSession]) -> usize {
     0
 }
 
-/// Discover regular human login accounts from `/etc/passwd` and select the initial user index.
+/// Discover regular human login accounts from `/etc/passwd` and NSS (`getent passwd`, supporting
+/// `systemd-homed`, SSSD, and LDAP) respecting `/etc/login.defs` UID bounds, then select the initial
+/// user index. Falls back to pure username-input mode (`DEFAULT_GREETER_USER = ""`) if none exist.
 pub fn discover_login_users(preferred_user: Option<&str>) -> (Vec<LoginUser>, usize) {
-    let raw = fs::read_to_string("/etc/passwd").unwrap_or_default();
-    parse_login_users_from_passwd(&raw, preferred_user)
+    let uid_range = fs::read_to_string("/etc/login.defs")
+        .ok()
+        .map(|s| parse_login_defs_uid_range(&s))
+        .unwrap_or((DEFAULT_UID_MIN, DEFAULT_UID_MAX));
+
+    let mut combined = fs::read_to_string("/etc/passwd").unwrap_or_default();
+    if let Some(nss_out) = run_getent_passwd_bounded(GETENT_TIMEOUT, GETENT_MAX_BYTES) {
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str(&nss_out);
+    }
+
+    parse_login_users_with_uid_range(&combined, uid_range, preferred_user)
+}
+
+/// Parse `UID_MIN` and `UID_MAX` from `/etc/login.defs`, falling back to `(1000, 60000)`.
+pub fn parse_login_defs_uid_range(content: &str) -> (u32, u32) {
+    let mut uid_min = DEFAULT_UID_MIN;
+    let mut uid_max = DEFAULT_UID_MAX;
+    for raw in content.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(key) = parts.next() else {
+            continue;
+        };
+        let Some(val) = parts.next() else {
+            continue;
+        };
+        match key {
+            "UID_MIN" => {
+                if let Ok(parsed) = val.parse::<u32>() {
+                    uid_min = parsed;
+                }
+            }
+            "UID_MAX" => {
+                if let Ok(parsed) = val.parse::<u32>() {
+                    uid_max = parsed;
+                }
+            }
+            _ => {}
+        }
+    }
+    if uid_max < uid_min {
+        (DEFAULT_UID_MIN, DEFAULT_UID_MAX)
+    } else {
+        (uid_min, uid_max)
+    }
+}
+
+fn is_human_login_uid(uid: u32, uid_range: (u32, u32)) -> bool {
+    if uid == 0 || uid >= NOBODY_UID {
+        return false;
+    }
+    (uid_range.0..=uid_range.1).contains(&uid)
+        || (SYSTEMD_HOMED_UID_MIN..=SYSTEMD_HOMED_UID_MAX).contains(&uid)
+}
+
+/// Query NSS (`getent passwd`) with a bounded wall-clock timeout and stdout byte cap.
+/// Gracefully returns `None` when `getent` is absent, times out, or fails.
+fn run_getent_passwd_bounded(timeout: Duration, max_bytes: usize) -> Option<String> {
+    let mut child = Command::new("getent")
+        .arg("passwd")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    let stdout = child.stdout.take()?;
+    let reader = thread::Builder::new()
+        .name("selandia-greeter-getent".to_string())
+        .spawn(move || -> io::Result<Vec<u8>> {
+            let mut limited = stdout.take(max_bytes as u64);
+            let mut buf = Vec::new();
+            limited.read_to_end(&mut buf)?;
+            Ok(buf)
+        })
+        .ok()?;
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let bytes = reader.join().ok()?.ok()?;
+                if !status.success() {
+                    return None;
+                }
+                return Some(String::from_utf8_lossy(&bytes).into_owned());
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    drop(reader);
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
 }
 
 /// Parse regular human login accounts (`1000 <= uid < 65534` with interactive shell) from
@@ -542,6 +670,17 @@ pub fn discover_login_users(preferred_user: Option<&str>) -> (Vec<LoginUser>, us
 /// or an empty prompt-only fallback (`DEFAULT_GREETER_USER`) when none exist.
 pub fn parse_login_users_from_passwd(
     passwd_content: &str,
+    preferred_user: Option<&str>,
+) -> (Vec<LoginUser>, usize) {
+    // Preserve backward-compatible 1000..65534 window when invoked directly without login.defs.
+    parse_login_users_with_uid_range(passwd_content, (DEFAULT_UID_MIN, NOBODY_UID - 1), preferred_user)
+}
+
+/// Parse deduplicated human login accounts from passwd/NSS text using an explicit `UID_MIN..=UID_MAX`
+/// range (always also admitting `systemd-homed` UIDs `60001..=60513` and excluding `nobody`).
+pub fn parse_login_users_with_uid_range(
+    passwd_content: &str,
+    uid_range: (u32, u32),
     preferred_user: Option<&str>,
 ) -> (Vec<LoginUser>, usize) {
     let mut users = Vec::new();
@@ -563,7 +702,10 @@ pub fn parse_login_users_from_passwd(
         let gecos = fields[4].split(',').next().unwrap_or("").trim();
         let shell = fields[6].trim();
 
-        if username.is_empty() || !(1000..65534).contains(&uid) || !is_interactive_shell(shell) {
+        if username.is_empty()
+            || !is_human_login_uid(uid, uid_range)
+            || !is_interactive_shell(shell)
+        {
             continue;
         }
         if seen.insert(username.to_string()) {
@@ -794,5 +936,35 @@ nobody:x:65534:65534:Nobody:/:/usr/bin/nologin
         assert_eq!(sys_fb.len(), 1);
         assert_eq!(sys_fb[sys_idx].username, "");
         assert_eq!(sys_fb[sys_idx].uid, None);
+    }
+
+    #[test]
+    fn login_defs_and_systemd_homed_nss_enumeration_work_and_deduplicate() {
+        let defs = "\
+# Comment
+UID_MIN 1000
+UID_MAX 60000
+SYS_UID_MAX 999
+";
+        assert_eq!(parse_login_defs_uid_range(defs), (1000, 60000));
+        assert_eq!(parse_login_defs_uid_range("UID_MIN 5000\nUID_MAX 100"), (1000, 60000));
+
+        let merged = "\
+root:x:0:0:root:/root:/usr/bin/bash
+alice:x:1000:1000:Alice:/home/alice:/usr/bin/fish
+homeduser:x:60123:60123:Homed User:/home/homeduser:/usr/bin/bash
+alice:x:1000:1000:Alice Duplicate:/home/alice:/usr/bin/fish
+nobody:x:65534:65534:Nobody:/:/usr/bin/nologin
+";
+        let (users, idx) = parse_login_users_with_uid_range(merged, (1000, 60000), None);
+        assert_eq!(users.len(), 2);
+        assert_eq!(users[idx].username, "alice");
+        assert_eq!(users[1].username, "homeduser");
+        assert_eq!(users[1].uid, Some(60123));
+
+        // Pure username-input fallback when no regular or homed users exist.
+        let (empty, empty_idx) = parse_login_users_with_uid_range("root:x:0:0:r:/root:/bin/bash\n", (1000, 60000), None);
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty[empty_idx].username, DEFAULT_GREETER_USER);
     }
 }

@@ -285,7 +285,7 @@ mod tests {
         fs::write(dir.join("language.json"), r#"{"ui_language":"zh_CN"}"#).unwrap();
         fs::write(
             dir.join("greeter.json"),
-            r#"{"default_user":"SelandiaNyx","default_session":"niri-session"}"#,
+            r#"{"default_user":"alice","default_session":"niri-session"}"#,
         )
         .unwrap();
 
@@ -297,7 +297,7 @@ mod tests {
         assert_eq!(cfg.theme.preset_id, "nyx_architectural");
         assert_eq!(cfg.theme.mode, ColorMode::Dark);
         assert_eq!(cfg.locale, UiLocale::ZhCn);
-        assert_eq!(cfg.default_user.as_deref(), Some("SelandiaNyx"));
+        assert_eq!(cfg.default_user.as_deref(), Some("alice"));
         assert_eq!(cfg.default_session.as_deref(), Some("niri-session"));
 
         let _ = fs::remove_dir_all(&dir);

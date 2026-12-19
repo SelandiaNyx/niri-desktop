@@ -113,6 +113,90 @@ fn error_feedback_message(locale: UiLocale, failed_attempts: u32) -> String {
     }
 }
 
+/// Map a raw `LockAuthError` / PAM status string into a clean, single-language, non-sensitive
+/// user-facing message explaining actionable failure causes (lockout, expiry, missing user,
+/// worker spawn failure) without ever echoing unexpected raw text that could leak sensitive state.
+pub fn sanitize_pam_error_message(locale: UiLocale, raw: &str) -> Option<String> {
+    let clean: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(240)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if clean.trim().is_empty() {
+        return None;
+    }
+
+    if clean.contains("faillock")
+        || clean.contains("account locked")
+        || clean.contains("locked out")
+        || clean.contains("too many failed")
+        || clean.contains("temporarily locked")
+    {
+        return Some(
+            tr(
+                locale,
+                "账户已被临时锁定，请稍后再试或切换终端检查",
+                "Account temporarily locked; wait and retry or check from a TTY",
+            )
+            .to_string(),
+        );
+    }
+    if clean.contains("expired") || clean.contains("must change") || clean.contains("new_authtok") {
+        return Some(
+            tr(
+                locale,
+                "密码或账户已过期，请切换终端更新凭据",
+                "Password or account expired; update credentials from a TTY",
+            )
+            .to_string(),
+        );
+    }
+    if clean.contains("maxtries") || clean.contains("maximum number of tries") {
+        return Some(
+            tr(
+                locale,
+                "已达到最大验证次数，请稍后再试",
+                "Maximum verification attempts reached; try again later",
+            )
+            .to_string(),
+        );
+    }
+    if clean.contains("unable to resolve current posix username")
+        || clean.contains("missingusername")
+    {
+        return Some(
+            tr(
+                locale,
+                "无法解析当前系统用户名，无法启动认证",
+                "Unable to resolve current Unix username for authentication",
+            )
+            .to_string(),
+        );
+    }
+    if clean.contains("failed to spawn") || clean.contains("thread") {
+        return Some(
+            tr(
+                locale,
+                "无法创建认证线程，请检查系统资源后重试",
+                "Could not start authentication worker; check system resources and retry",
+            )
+            .to_string(),
+        );
+    }
+    if clean.contains("pam service") || clean.contains("module is unknown") {
+        return Some(
+            tr(
+                locale,
+                "系统认证服务配置异常，请检查认证模块",
+                "Authentication service error; verify system PAM configuration",
+            )
+            .to_string(),
+        );
+    }
+    None
+}
+
 fn footer_hint_label(locale: UiLocale, username: &str) -> String {
     match locale {
         UiLocale::ZhCn => format!("@{username}   ·   Esc 清空   ·   Enter 解锁"),
@@ -1029,6 +1113,17 @@ pub fn paint_lockscreen_frame(
     backdrop: &BackdropCache,
     params: &LockFrameParams<'_>,
 ) -> Result<(), RenderError> {
+    paint_lockscreen_frame_with_detail(cr, backdrop, params, None)
+}
+
+/// Paint a lockscreen frame with an optional sanitized, single-language PAM error detail string
+/// (e.g., lockout or expiry guidance) while preserving the existing `LockFrameParams` signature.
+pub fn paint_lockscreen_frame_with_detail(
+    cr: &Context,
+    backdrop: &BackdropCache,
+    params: &LockFrameParams<'_>,
+    error_detail: Option<&str>,
+) -> Result<(), RenderError> {
     let (pw, ph) = backdrop.dimensions();
     let w = f64::from(pw);
     let h = f64::from(ph);
@@ -1196,7 +1291,10 @@ pub fn paint_lockscreen_frame(
         failed_attempts, ..
     } = params.auth_state
     {
-        let err_msg = error_feedback_message(locale, failed_attempts);
+        let err_msg = match error_detail.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(detail) => detail.to_string(),
+            None => error_feedback_message(locale, failed_attempts),
+        };
         draw_error_feedback_pill(
             cr,
             center_x,
@@ -1818,6 +1916,17 @@ pub fn render_into_shm_buffer(
     backdrop: &BackdropCache,
     params: &LockFrameParams<'_>,
 ) -> Result<(), RenderError> {
+    render_into_shm_buffer_with_detail(shm_slice, backdrop, params, None)
+}
+
+/// Render a lockscreen frame into an `ARGB8888` SHM buffer with an optional sanitized PAM status
+/// message shown inside the error feedback pill.
+pub fn render_into_shm_buffer_with_detail(
+    shm_slice: &mut [u8],
+    backdrop: &BackdropCache,
+    params: &LockFrameParams<'_>,
+    error_detail: Option<&str>,
+) -> Result<(), RenderError> {
     let (pw, ph) = backdrop.dimensions();
     let stride = Format::ARgb32
         .stride_for_width(pw as u32)
@@ -1844,7 +1953,7 @@ pub fn render_into_shm_buffer(
     let surf = unsafe { ImageSurface::from_raw_full(raw_surf) }?;
     {
         let cr = Context::new(&surf)?;
-        paint_lockscreen_frame(&cr, backdrop, params)?;
+        paint_lockscreen_frame_with_detail(&cr, backdrop, params, error_detail)?;
     }
     surf.flush();
     Ok(())
@@ -1898,7 +2007,7 @@ mod tests {
             for preset in all_presets() {
                 for mode in [ColorMode::Dark, ColorMode::Light] {
                     let theme = preset.resolve(mode, EyeCareMode::Comfort, false);
-                    let strings = collect_lockscreen_copy(locale, &theme, &clock, "SelandiaNyx", 2);
+                    let strings = collect_lockscreen_copy(locale, &theme, &clock, "alice", 2);
                     for s in &strings {
                         assert!(!s.contains("EXT-SESSION-LOCK"));
                         assert_eq!(
@@ -1938,7 +2047,7 @@ mod tests {
                 ] {
                     let params = LockFrameParams {
                         theme: &theme,
-                        username: "SelandiaNyx",
+                        username: "alice",
                         clock: &clock,
                         auth_state: state,
                         caps_lock_active: true,
@@ -2000,7 +2109,7 @@ mod tests {
         let mut shm = vec![0_u8; 640 * 360 * 4];
         let params = LockFrameParams {
             theme: &theme,
-            username: "SelandiaNyx",
+            username: "alice",
             clock: &clock,
             auth_state: AuthVisualState::Idle { breath_phase: 0.0 },
             caps_lock_active: true,
@@ -2080,7 +2189,7 @@ mod tests {
         let mut shm = vec![0_u8; 640 * 360 * 4];
         let params = LockFrameParams {
             theme: &light_theme,
-            username: "SelandiaNyx",
+            username: "alice",
             clock: &clock,
             auth_state: AuthVisualState::Idle { breath_phase: 0.0 },
             caps_lock_active: false,
@@ -2147,7 +2256,7 @@ mod tests {
         let mut shm = vec![0_u8; 640 * 360 * 4];
         let params = LockFrameParams {
             theme: &unblurred,
-            username: "SelandiaNyx",
+            username: "alice",
             clock: &clock,
             auth_state: AuthVisualState::Typing { char_count: 16 },
             caps_lock_active: true,
@@ -2157,5 +2266,42 @@ mod tests {
         };
         render_into_shm_buffer(&mut shm, &backdrop, &params).unwrap();
         assert_eq!(shm[3], 0xFF);
+    }
+
+    #[test]
+    fn sanitize_pam_error_message_maps_actionable_statuses_without_leaking_raw_text() {
+        let locked_zh =
+            sanitize_pam_error_message(UiLocale::ZhCn, "Account locked by pam_faillock").unwrap();
+        assert_eq!(
+            validate_single_language_copy(UiLocale::ZhCn, &locked_zh),
+            Ok(())
+        );
+        let locked_en =
+            sanitize_pam_error_message(UiLocale::EnUs, "Account locked by pam_faillock").unwrap();
+        assert_eq!(
+            validate_single_language_copy(UiLocale::EnUs, &locked_en),
+            Ok(())
+        );
+
+        let expired_en =
+            sanitize_pam_error_message(UiLocale::EnUs, "Authentication token expired").unwrap();
+        assert!(expired_en.to_ascii_lowercase().contains("expired"));
+
+        let spawn_zh = sanitize_pam_error_message(
+            UiLocale::ZhCn,
+            "failed to spawn selandia-lock-pam thread: EAGAIN",
+        )
+        .unwrap();
+        assert_eq!(
+            validate_single_language_copy(UiLocale::ZhCn, &spawn_zh),
+            Ok(())
+        );
+
+        // Arbitrary unexpected text must NOT be echoed back verbatim (secret-leak guard).
+        assert_eq!(
+            sanitize_pam_error_message(UiLocale::EnUs, "unexpected-secret-token-xyz"),
+            None
+        );
+        assert_eq!(sanitize_pam_error_message(UiLocale::ZhCn, "   \n\t  "), None);
     }
 }

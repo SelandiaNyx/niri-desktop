@@ -156,8 +156,8 @@ fn check_screencopy_math() -> Result<String, CaptureError> {
 }
 
 fn check_magnetic_snap() -> Result<String, CaptureError> {
-    let outputs = r#"{"DP-6":{"name":"DP-6","logical":{"x":0,"y":0,"width":3072,"height":1728,"scale":1.25,"transform":"Normal"}}}"#;
-    let workspaces = r#"[{"id":1,"idx":1,"output":"DP-6","is_active":true,"is_focused":true}]"#;
+    let outputs = r#"{"HDMI-A-1":{"name":"HDMI-A-1","logical":{"x":0,"y":0,"width":3072,"height":1728,"scale":1.25,"transform":"Normal"}}}"#;
+    let workspaces = r#"[{"id":1,"idx":1,"output":"HDMI-A-1","is_active":true,"is_focused":true}]"#;
     let windows = r#"[
         {"id":19,"title":"Editor","app_id":"antigravity","workspace_id":1,"is_focused":true,"is_floating":false,
          "layout":{"pos_in_scrolling_layout":[1,1],"tile_size":[1512.0,1640.0],"window_size":[1512,1640],"tile_pos_in_workspace_view":[16.0,44.0],"window_offset_in_tile":[0.0,0.0]}},

@@ -2,18 +2,22 @@
 //! async server bridge, and ergonomic `WallpaperdClient` / `WallpaperdSubscriber`.
 
 use std::env;
-use std::fs;
+use std::ffi::CStr;
+use std::fs::{self, DirBuilder};
 use std::io;
 use std::os::fd::RawFd;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::ptr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::sync::{Semaphore, broadcast, mpsc, oneshot, watch};
 
 use crate::crossfade::DEFAULT_CROSSFADE_MS;
 use crate::fit::{WallpaperFitMode, WallpaperLayer};
@@ -25,17 +29,102 @@ pub const DEFAULT_SOCKET_FILENAME: &str = "selandia-wallpaperd.sock";
 /// Safety cap for a single incoming NDJSON request line (64 KiB).
 const MAX_IPC_LINE_BYTES: usize = 64 * 1024;
 
-/// Resolve the default IPC socket path: `$XDG_RUNTIME_DIR/selandia-wallpaperd.sock`
-/// (with per-UID fallback under `/tmp` if `XDG_RUNTIME_DIR` is unset).
-pub fn default_socket_path() -> PathBuf {
-    if let Some(dir) = env::var_os("XDG_RUNTIME_DIR")
-        && !dir.is_empty()
-    {
-        return PathBuf::from(dir).join(DEFAULT_SOCKET_FILENAME);
+/// Maximum simultaneous connected IPC clients (command + subscriber) to prevent unbounded task growth.
+const MAX_CONCURRENT_IPC_CLIENTS: usize = 32;
+
+/// Per-request read timeout for non-subscribed IPC connections so idle/stalled clients release slots.
+const IPC_CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Write timeout so a slow/stalled reader cannot wedge IPC handlers or subscriber tasks.
+const IPC_CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Timeout when probing whether an existing socket path belongs to a live daemon.
+const STALE_SOCKET_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+
+static BIND_STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn current_uid() -> u32 {
+    // SAFETY: `getuid()` is thread-safe and infallible.
+    unsafe { libc::getuid() }
+}
+
+fn current_unix_home_dir() -> Option<PathBuf> {
+    let uid = current_uid();
+    let mut pwd = unsafe { std::mem::zeroed::<libc::passwd>() };
+    let mut result: *mut libc::passwd = ptr::null_mut();
+    let mut cap = 4096_usize;
+    const MAX_CAP: usize = 1024 * 1024;
+    loop {
+        let mut buf = vec![0_u8; cap];
+        // SAFETY: `pwd`, `buf`, and `result` are valid allocations for `getpwuid_r`.
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                &raw mut pwd,
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &raw mut result,
+            )
+        };
+        if rc == libc::ERANGE {
+            cap = cap.checked_mul(2)?;
+            if cap > MAX_CAP {
+                return None;
+            }
+            continue;
+        }
+        if rc != 0 || result.is_null() || pwd.pw_dir.is_null() {
+            return None;
+        }
+        // SAFETY: `pwd.pw_dir` points to a NUL-terminated C string inside `buf`.
+        let dir = unsafe { CStr::from_ptr(pwd.pw_dir) }
+            .to_string_lossy()
+            .into_owned();
+        return (!dir.is_empty()).then(|| PathBuf::from(dir));
     }
-    // SAFETY: `getuid()` is always safe and side-effect free.
-    let uid = unsafe { libc::getuid() };
-    PathBuf::from(format!("/tmp/selandia-wallpaperd-{uid}.sock"))
+}
+
+/// Strictly resolve a private per-user IPC socket path without ever falling back to world-writable
+/// `/tmp`: prefers `$XDG_RUNTIME_DIR`, then verified `0700` `/run/user/<uid>`, then
+/// `$XDG_STATE_HOME/selandia-wallpaperd/` or `$HOME/.local/state/selandia-wallpaperd/`.
+pub fn resolve_default_socket_path() -> io::Result<PathBuf> {
+    if let Some(dir) = env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) {
+        return Ok(PathBuf::from(dir).join(DEFAULT_SOCKET_FILENAME));
+    }
+    let uid = current_uid();
+    let run_user = PathBuf::from(format!("/run/user/{uid}"));
+    if let Ok(meta) = fs::symlink_metadata(&run_user)
+        && meta.file_type().is_dir()
+        && meta.uid() == uid
+        && (meta.mode() & 0o077) == 0
+    {
+        return Ok(run_user.join(DEFAULT_SOCKET_FILENAME));
+    }
+    if let Some(state) = env::var_os("XDG_STATE_HOME").filter(|d| !d.is_empty()) {
+        return Ok(PathBuf::from(state)
+            .join("selandia-wallpaperd")
+            .join(DEFAULT_SOCKET_FILENAME));
+    }
+    if let Some(home) = env::var_os("HOME")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .or_else(current_unix_home_dir)
+    {
+        return Ok(home
+            .join(".local/state/selandia-wallpaperd")
+            .join(DEFAULT_SOCKET_FILENAME));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "cannot resolve private IPC socket directory (XDG_RUNTIME_DIR, /run/user/<uid>, XDG_STATE_HOME, and HOME are all unavailable)",
+    ))
+}
+
+/// Resolve the default IPC socket path: `$XDG_RUNTIME_DIR/selandia-wallpaperd.sock`, falling back
+/// to `/run/user/<uid>/selandia-wallpaperd.sock` (never shared `/tmp`).
+pub fn default_socket_path() -> PathBuf {
+    resolve_default_socket_path()
+        .unwrap_or_else(|_| PathBuf::from(format!("/run/user/{}/{DEFAULT_SOCKET_FILENAME}", current_uid())))
 }
 
 /// Normalize output selectors: `None`, `""`, `"ALL"`, `"*"` all mean "all outputs".
@@ -80,7 +169,7 @@ pub enum IpcError {
 pub struct LoadRequest {
     /// Filesystem path to the video or static image file.
     pub path: String,
-    /// Optional target Wayland output name (e.g. `"DP-6"`). `None` or `"ALL"` targets all outputs.
+    /// Optional target Wayland output name (e.g. `"HDMI-A-1"`). `None` or `"ALL"` targets all outputs.
     #[serde(default)]
     pub output: Option<String>,
     #[serde(default)]
@@ -291,32 +380,106 @@ pub struct IncomingIpcCommand {
     pub reply_tx: oneshot::Sender<IpcResponse>,
 }
 
-/// Prepare and bind a private (`0o600`) Unix socket listener, rejecting symlinks and
-/// refusing to clobber a live running daemon.
+/// Prepare and bind a private (`0o600`) Unix socket listener without a permission race:
+/// - creates missing parent directories with `0o700`,
+/// - refuses symlinks, non-socket files, and sockets owned by another UID,
+/// - only unlinks a stale socket when `connect` returns `ConnectionRefused`/`NotFound`
+///   (never on transient timeout under load),
+/// - stages the bind inside a `0o700` sibling directory and atomically renames into place if the
+///   target parent directory is group/world-accessible (zero `umask` mutation, zero race window).
 pub async fn bind_private_socket(socket_path: &Path) -> Result<UnixListener, IpcError> {
-    if let Some(parent) = socket_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
+    let uid = current_uid();
+    let parent = socket_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !parent.exists() {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
     }
 
     if let Ok(meta) = fs::symlink_metadata(socket_path) {
         if meta.file_type().is_symlink() {
             return Err(IpcError::RefusedSymlink(socket_path.to_path_buf()));
         }
-        // Probe if a live daemon is already responding on this socket.
-        if tokio::time::timeout(Duration::from_millis(120), UnixStream::connect(socket_path))
-            .await
-            .is_ok_and(|res| res.is_ok())
-        {
-            return Err(IpcError::AlreadyRunning(socket_path.to_path_buf()));
+        if !meta.file_type().is_socket() {
+            return Err(IpcError::Io(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "refusing to unlink non-socket path {}",
+                    socket_path.display()
+                ),
+            )));
         }
-        fs::remove_file(socket_path)?;
+        if meta.uid() != uid {
+            return Err(IpcError::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to unlink socket owned by another UID at {}",
+                    socket_path.display()
+                ),
+            )));
+        }
+        // Probe if a live daemon is listening; ONLY treat `ConnectionRefused`/`NotFound` as stale.
+        match tokio::time::timeout(STALE_SOCKET_PROBE_TIMEOUT, UnixStream::connect(socket_path))
+            .await
+        {
+            Ok(Ok(_)) | Err(_) => {
+                return Err(IpcError::AlreadyRunning(socket_path.to_path_buf()));
+            }
+            Ok(Err(err))
+                if err.kind() == io::ErrorKind::ConnectionRefused
+                    || err.kind() == io::ErrorKind::NotFound =>
+            {
+                fs::remove_file(socket_path)?;
+            }
+            Ok(Err(err)) => return Err(IpcError::Io(err)),
+        }
     }
 
-    let listener = UnixListener::bind(socket_path)?;
-    fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600))?;
-    Ok(listener)
+    let parent_meta = fs::metadata(parent)?;
+    let parent_is_private = parent_meta.uid() == uid && (parent_meta.mode() & 0o077) == 0;
+    if parent_is_private {
+        let listener = UnixListener::bind(socket_path)?;
+        fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600))?;
+        return Ok(listener);
+    }
+
+    // Shared parent dir (e.g., explicit `--socket /tmp/custom.sock`): bind inside a private
+    // `0o700` sibling directory, set `0o600`, then atomically rename into `socket_path` so no
+    // other local user can connect between `bind()` and `chmod(0600)`.
+    let seq = BIND_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stage_dir = parent.join(format!(
+        ".selandia-wp-bind-{}-{seq}",
+        std::process::id()
+    ));
+    DirBuilder::new().mode(0o700).create(&stage_dir)?;
+    let staged_sock = stage_dir.join("s");
+    let res = (|| -> Result<UnixListener, IpcError> {
+        let listener = UnixListener::bind(&staged_sock)?;
+        fs::set_permissions(&staged_sock, fs::Permissions::from_mode(0o600))?;
+        fs::rename(&staged_sock, socket_path)?;
+        Ok(listener)
+    })();
+    let _ = fs::remove_dir_all(&stage_dir);
+    res
+}
+
+/// Remove `socket_path` on shutdown only if it still refers to the exact `(dev, ino)` socket
+/// inode we bound at startup (prevents deleting a replacement daemon's socket).
+fn remove_owned_socket_if_matching(socket_path: &Path, expected_id: Option<(u64, u64)>) {
+    let Some((exp_dev, exp_ino)) = expected_id else {
+        return;
+    };
+    if let Ok(meta) = fs::symlink_metadata(socket_path)
+        && meta.file_type().is_socket()
+        && meta.dev() == exp_dev
+        && meta.ino() == exp_ino
+    {
+        let _ = fs::remove_file(socket_path);
+    }
 }
 
 /// Wake a `poll(2)`-driven daemon loop by writing a single non-blocking byte to a pipe fd.
@@ -331,6 +494,8 @@ fn trigger_wakeup_fd(fd: Option<RawFd>) {
 }
 
 /// Run the NDJSON Unix socket accept loop until `shutdown_rx` signals `true`.
+/// Enforces a hard cap of `MAX_CONCURRENT_IPC_CLIENTS` simultaneous connections and removes the
+/// socket path on exit only if its `(dev, ino)` still matches the bound socket.
 pub async fn run_ipc_server(
     listener: UnixListener,
     socket_path: PathBuf,
@@ -339,6 +504,12 @@ pub async fn run_ipc_server(
     mut shutdown_rx: watch::Receiver<bool>,
     wakeup_fd: Option<RawFd>,
 ) {
+    let bound_id = fs::symlink_metadata(&socket_path)
+        .ok()
+        .filter(|m| m.file_type().is_socket())
+        .map(|m| (m.dev(), m.ino()));
+    let client_slots = Arc::new(Semaphore::new(MAX_CONCURRENT_IPC_CLIENTS));
+
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => {
@@ -349,10 +520,19 @@ pub async fn run_ipc_server(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _addr)) => {
+                        let Ok(permit) = Arc::clone(&client_slots).try_acquire_owned() else {
+                            tracing::warn!(
+                                cap = MAX_CONCURRENT_IPC_CLIENTS,
+                                "rejecting excess wallpaperd IPC client connection"
+                            );
+                            drop(stream);
+                            continue;
+                        };
                         let cmd_tx = cmd_tx.clone();
                         let event_tx = event_tx.clone();
                         let conn_shutdown = shutdown_rx.clone();
                         tokio::spawn(async move {
+                            let _permit = permit;
                             handle_ipc_connection(
                                 stream,
                                 cmd_tx,
@@ -372,7 +552,7 @@ pub async fn run_ipc_server(
         }
     }
 
-    let _ = fs::remove_file(&socket_path);
+    remove_owned_socket_if_matching(&socket_path, bound_id);
 }
 
 async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
@@ -418,8 +598,12 @@ async fn write_ndjson<W: AsyncWriteExt + Unpin, T: Serialize>(
     let mut bytes = serde_json::to_vec(value)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
     bytes.push(b'\n');
-    writer.write_all(&bytes).await?;
-    writer.flush().await
+    tokio::time::timeout(IPC_CLIENT_WRITE_TIMEOUT, async {
+        writer.write_all(&bytes).await?;
+        writer.flush().await
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "IPC write timed out"))?
 }
 
 async fn handle_ipc_connection(
@@ -434,15 +618,30 @@ async fn handle_ipc_connection(
     let mut line_buf = Vec::with_capacity(512);
 
     loop {
-        let line = match read_bounded_line(&mut reader, &mut line_buf).await {
-            Ok(Some(line)) if line.is_empty() => continue,
-            Ok(Some(line)) => line,
-            Ok(None) => return,
-            Err(err) => {
+        let line = match tokio::time::timeout(
+            IPC_CLIENT_READ_TIMEOUT,
+            read_bounded_line(&mut reader, &mut line_buf),
+        )
+        .await
+        {
+            Ok(Ok(Some(line))) if line.is_empty() => continue,
+            Ok(Ok(Some(line))) => line,
+            Ok(Ok(None)) => return,
+            Ok(Err(err)) => {
                 let _ = write_ndjson(
                     &mut writer,
                     &IpcResponse::Error {
                         message: err.to_string(),
+                    },
+                )
+                .await;
+                return;
+            }
+            Err(_) => {
+                let _ = write_ndjson(
+                    &mut writer,
+                    &IpcResponse::Error {
+                        message: "IPC client read timed out".to_string(),
                     },
                 )
                 .await;
@@ -729,7 +928,7 @@ mod tests {
             IpcRequest::Shutdown,
             IpcRequest::Load(LoadRequest {
                 path: "/wallpapers/miku.mp4".to_string(),
-                output: Some("DP-6".to_string()),
+                output: Some("HDMI-A-1".to_string()),
                 fit_mode: Some(WallpaperFitMode::Cover),
                 finite_playback: Some(true),
                 crossfade_ms: Some(300),
@@ -742,7 +941,7 @@ mod tests {
             IpcRequest::SetAudio {
                 muted: Some(true),
                 volume: Some(60),
-                output: Some("DP-6".to_string()),
+                output: Some("HDMI-A-1".to_string()),
             },
             IpcRequest::SetSpeed {
                 speed: 1.25,
@@ -772,15 +971,46 @@ mod tests {
         }
 
         let eof = WallpaperEvent::VideoEof {
-            output: "DP-6".to_string(),
+            output: "HDMI-A-1".to_string(),
             path: "/wallpapers/miku.mp4".to_string(),
         };
         let eof_json = serde_json::to_string(&eof).unwrap();
         assert_eq!(
             eof_json,
-            r#"{"event":"video_eof","output":"DP-6","path":"/wallpapers/miku.mp4"}"#
+            r#"{"event":"video_eof","output":"HDMI-A-1","path":"/wallpapers/miku.mp4"}"#
         );
         let decoded_eof: WallpaperEvent = serde_json::from_str(&eof_json).unwrap();
         assert_eq!(decoded_eof, eof);
+    }
+
+    #[tokio::test]
+    async fn bind_private_socket_refuses_regular_file_and_sets_0600_without_tmp_fallback() {
+        let dir = env::temp_dir().join(format!(
+            "selandia-wp-ipc-unit-{}-{}",
+            std::process::id(),
+            BIND_STAGE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Non-socket regular file must NOT be unlinked.
+        let regular = dir.join("not-a-socket");
+        fs::write(&regular, b"keep-me").unwrap();
+        assert!(bind_private_socket(&regular).await.is_err());
+        assert_eq!(fs::read(&regular).unwrap(), b"keep-me");
+
+        // Staged bind inside a shared directory still yields a `0o600` socket accepting connects.
+        let sock = dir.join("wp.sock");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let listener = bind_private_socket(&sock).await.unwrap();
+        let meta = fs::symlink_metadata(&sock).unwrap();
+        assert!(meta.file_type().is_socket());
+        assert_eq!(meta.mode() & 0o777, 0o600);
+        drop(listener);
+        let _ = fs::remove_dir_all(&dir);
+
+        // Default socket path must never fall back to shared `/tmp`.
+        let def = default_socket_path();
+        assert!(!def.starts_with("/tmp"));
     }
 }

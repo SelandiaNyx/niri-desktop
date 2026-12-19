@@ -53,14 +53,17 @@ pub struct LockVisualConfig {
     pub locale: UiLocale,
 }
 
-fn state_dir() -> PathBuf {
+/// Resolve the user's private state directory strictly from `$XDG_STATE_HOME`, `$HOME`, or
+/// reentrant `getpwuid_r`. Never falls back to world-writable `/tmp/selandia-niri` because
+/// another local user could poison theme/locale/wallpaper state in a shared temp directory.
+fn state_dir() -> Option<PathBuf> {
     if let Some(xdg) = env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(xdg).join("selandia-niri");
+        return Some(PathBuf::from(xdg).join("selandia-niri"));
     }
     if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(home).join(".local/state/selandia-niri");
+        return Some(PathBuf::from(home).join(".local/state/selandia-niri"));
     }
-    PathBuf::from("/tmp/selandia-niri")
+    crate::security::current_unix_home_dir().map(|h| h.join(".local/state/selandia-niri"))
 }
 
 fn is_supported_image_file(path: &Path) -> bool {
@@ -144,7 +147,24 @@ pub fn load_visual_config_with_overrides(
     locale_override: Option<UiLocale>,
     corner_profile_override: Option<CornerProfile>,
 ) -> LockVisualConfig {
-    let dir = state_dir();
+    let Some(dir) = state_dir() else {
+        // Safe fail-closed default config when neither XDG_STATE_HOME, HOME, nor passwd dir exists.
+        let preset = preset_override
+            .and_then(find_preset)
+            .unwrap_or_else(default_preset);
+        let mode = mode_override.unwrap_or(ColorMode::Dark);
+        let mut theme = preset.resolve(mode, EyeCareMode::Comfort, false);
+        if let Some(profile) = corner_profile_override {
+            theme = theme.with_corner_profile(profile);
+        }
+        return LockVisualConfig {
+            theme,
+            wallpaper_path: wallpaper_override
+                .filter(|p| is_supported_image_file(p))
+                .map(Path::to_path_buf),
+            locale: locale_override.unwrap_or_else(UiLocale::from_env),
+        };
+    };
     load_visual_config_from_dir_with_corner_profile(
         &dir,
         preset_override,
@@ -286,8 +306,12 @@ fn resolve_active_wallpaper(state_dir: &Path, mode: ColorMode) -> Option<PathBuf
     }
 
     let asset_filename = format!("niri/assets/miku/{lock_basename}");
-    if let Some(home) = env::var_os("HOME") {
-        let cfg_asset = PathBuf::from(&home).join(".config").join(&asset_filename);
+    if let Some(home) = env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(crate::security::current_unix_home_dir)
+    {
+        let cfg_asset = home.join(".config").join(&asset_filename);
         if cfg_asset.is_file() {
             return Some(cfg_asset);
         }
@@ -529,6 +553,23 @@ mod tests {
         let cfg_explicit_opaque = load_visual_config_from_dir(&tmp, None, None, None, None);
         assert_eq!(cfg_explicit_opaque.theme.opacity_override, Some(1.0));
 
+        // Explicit `custom_opacity: false` MUST pass `Some(false)` even alongside a non-default
+        // hand-edited `opacity`, overriding it back to preset glass (`None`).
+        fs::write(
+            tmp.join("appearance.json"),
+            r#"{"preset":"nyx_architectural","color_mode":"dark","opacity":0.82,"custom_opacity":false}"#,
+        )
+        .unwrap();
+        let cfg_explicit_disabled = load_visual_config_from_dir(&tmp, None, None, None, None);
+        assert_eq!(cfg_explicit_disabled.theme.opacity_override, None);
+
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn state_dir_never_falls_back_to_shared_tmp() {
+        if let Some(dir) = state_dir() {
+            assert_ne!(dir, Path::new("/tmp/selandia-niri"));
+        }
     }
 }

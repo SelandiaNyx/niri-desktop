@@ -2,7 +2,7 @@
 //! and multi-service PAM unlock authentication (`selandia-lock` -> `swaylock` -> `login`).
 
 use std::ffi::CStr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{Ordering, compiler_fence};
 
@@ -76,7 +76,23 @@ pub fn current_unix_username() -> Option<String> {
     resolve_unix_username_with_initial_cap(uid, 4096)
 }
 
+/// Resolve the current POSIX home directory via `getuid()` + reentrant `getpwuid_r`
+/// (retrying with doubled buffer capacity on `ERANGE`, never trusting `$HOME` when unset).
+pub(crate) fn current_unix_home_dir() -> Option<PathBuf> {
+    // SAFETY: `getuid()` is thread-safe and infallible.
+    let uid = unsafe { libc::getuid() };
+    resolve_unix_passwd_field(uid, 4096, |pwd| pwd.pw_dir).map(PathBuf::from)
+}
+
 fn resolve_unix_username_with_initial_cap(uid: libc::uid_t, initial_cap: usize) -> Option<String> {
+    resolve_unix_passwd_field(uid, initial_cap, |pwd| pwd.pw_name)
+}
+
+fn resolve_unix_passwd_field(
+    uid: libc::uid_t,
+    initial_cap: usize,
+    pick: fn(&libc::passwd) -> *mut libc::c_char,
+) -> Option<String> {
     let mut pwd = unsafe { std::mem::zeroed::<libc::passwd>() };
     let mut result: *mut libc::passwd = ptr::null_mut();
     let mut cap = initial_cap.max(1);
@@ -102,15 +118,15 @@ fn resolve_unix_username_with_initial_cap(uid: libc::uid_t, initial_cap: usize) 
             cap = next;
             continue;
         }
-        if rc != 0 || result.is_null() || pwd.pw_name.is_null() {
+        let field_ptr = pick(&pwd);
+        if rc != 0 || result.is_null() || field_ptr.is_null() {
             return None;
         }
-        // SAFETY: `pwd.pw_name` points to a NUL-terminated C string inside `buf`.
-        return Some(
-            unsafe { CStr::from_ptr(pwd.pw_name) }
-                .to_string_lossy()
-                .into_owned(),
-        );
+        // SAFETY: `field_ptr` points to a NUL-terminated C string inside `buf`.
+        let text = unsafe { CStr::from_ptr(field_ptr) }
+            .to_string_lossy()
+            .into_owned();
+        return (!text.is_empty()).then_some(text);
     }
 }
 

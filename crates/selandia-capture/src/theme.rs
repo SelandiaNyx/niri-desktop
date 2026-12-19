@@ -13,7 +13,7 @@ use std::path::PathBuf;
 
 use selandia_design::{
     ColorMode, CornerProfile, EyeCareMode, ResolvedTheme, Rgb, UiLocale, default_preset,
-    find_preset, generate_shell_gtk4_css,
+    find_preset, generate_shell_gtk4_css, resolve_opacity_override,
 };
 use serde::Deserialize;
 
@@ -31,6 +31,7 @@ struct AppearanceJson {
     corner_profile: Option<String>,
     reduced_motion: Option<bool>,
     opacity: Option<f32>,
+    custom_opacity: Option<bool>,
     font_scale: Option<f32>,
     font_size: Option<f32>,
     locale: Option<String>,
@@ -52,7 +53,12 @@ impl CaptureTheme {
     /// Load the active Selandia desktop theme & UI locale, gracefully falling back to
     /// `selandia_design::default_preset()` when state JSON is absent.
     pub fn load_active() -> Self {
-        let dir = state_dir();
+        let Some(dir) = state_dir() else {
+            return Self {
+                theme: default_preset().resolve(ColorMode::Dark, EyeCareMode::Comfort, false),
+                locale: resolve_locale(&LanguageJson::default(), &AppearanceJson::default()),
+            };
+        };
         let lang_json: LanguageJson = fs::read_to_string(dir.join("language.json"))
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
@@ -82,12 +88,15 @@ impl CaptureTheme {
         let font_scale = app_json
             .font_scale
             .or_else(|| app_json.font_size.map(|px| px / 14.0));
+        let opacity_override = app_json
+            .opacity
+            .and_then(|op| resolve_opacity_override(op, app_json.custom_opacity));
 
         let mut theme = preset.resolve_with_overrides(
             mode,
             eye_care,
             reduced_motion,
-            app_json.opacity,
+            opacity_override,
             font_scale,
         );
         if let Some(profile) = app_json
@@ -376,14 +385,16 @@ label.nyx-capture-meta {{
     }
 }
 
-fn state_dir() -> PathBuf {
+/// Resolve the user's private state directory strictly from `$XDG_STATE_HOME`, `$HOME`, or
+/// reentrant `getpwuid_r` — never falling back to world-writable `/tmp/selandia-niri`.
+fn state_dir() -> Option<PathBuf> {
     if let Some(xdg) = env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(xdg).join("selandia-niri");
+        return Some(PathBuf::from(xdg).join("selandia-niri"));
     }
     if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(home).join(".local/state/selandia-niri");
+        return Some(PathBuf::from(home).join(".local/state/selandia-niri"));
     }
-    PathBuf::from("/tmp/selandia-niri")
+    crate::output::current_unix_home_dir().map(|h| h.join(".local/state/selandia-niri"))
 }
 
 fn resolve_locale(lang: &LanguageJson, app: &AppearanceJson) -> UiLocale {

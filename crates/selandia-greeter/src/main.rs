@@ -264,7 +264,7 @@ fn run_self_test(opts: &CliOptions) -> Result<(), String> {
     let server = MockGreetdServer::spawn(
         mock_sock,
         MockGreetdConfig {
-            expected_username: "SelandiaNyx".to_string(),
+            expected_username: "alice".to_string(),
             expected_password: "nyx-self-test-secret".to_string(),
             info_banner: None,
             expected_otp: None,
@@ -275,7 +275,7 @@ fn run_self_test(opts: &CliOptions) -> Result<(), String> {
     let mut wrong_pw = b"bad-pass".to_vec();
     let bad_res = drive_initial_login(
         server.socket_path(),
-        "SelandiaNyx",
+        "alice",
         &mut wrong_pw,
         active_session.command.clone(),
         active_session.session_env(),
@@ -294,7 +294,7 @@ fn run_self_test(opts: &CliOptions) -> Result<(), String> {
     let mut good_pw = b"nyx-self-test-secret".to_vec();
     let ok_res = drive_initial_login(
         server.socket_path(),
-        "SelandiaNyx",
+        "alice",
         &mut good_pw,
         active_session.command.clone(),
         active_session.session_env(),
@@ -603,7 +603,7 @@ mod tests {
 
         let valid = parse_args_from([
             "--user",
-            "SelandiaNyx",
+            "alice",
             "--session",
             "niri-session",
             "--config-dir",
@@ -631,7 +631,7 @@ mod tests {
         ])
         .expect("valid CLI flags");
 
-        assert_eq!(valid.user.as_deref(), Some("SelandiaNyx"));
+        assert_eq!(valid.user.as_deref(), Some("alice"));
         assert_eq!(valid.session.as_deref(), Some("niri-session"));
         assert_eq!(valid.config_dir, Some(PathBuf::from("/etc/selandia-greeter")));
         assert_eq!(valid.preview_png, Some(PathBuf::from("/tmp/greeter.png")));

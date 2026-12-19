@@ -2647,7 +2647,7 @@ mod tests {
                 for mode in [ColorMode::Dark, ColorMode::Light] {
                     let theme = preset.resolve(mode, EyeCareMode::Comfort, false);
                     let strings =
-                        collect_greeter_copy(locale, &theme, &clock, "SelandiaNyx", "Niri", 2);
+                        collect_greeter_copy(locale, &theme, &clock, "alice", "Niri", 2);
                     for s in &strings {
                         assert_eq!(
                             validate_single_language_copy(locale, s),
@@ -2736,7 +2736,7 @@ mod tests {
         ] {
             let params = GreeterFrameParams {
                 theme: &theme,
-                username: "SelandiaNyx",
+                username: "alice",
                 multiple_users: true,
                 session_name: "Niri",
                 session_kind: SessionKind::Wayland,
@@ -2783,7 +2783,7 @@ mod tests {
         ));
         let params = GreeterFrameParams {
             theme: &theme,
-            username: "SelandiaNyx",
+            username: "alice",
             multiple_users: false,
             session_name: "Niri",
             session_kind: SessionKind::Wayland,
@@ -2860,7 +2860,7 @@ mod tests {
             let mut shm = vec![0_u8; 960 * 540 * 4];
             let params = GreeterFrameParams {
                 theme: &unblurred,
-                username: "SelandiaNyx",
+                username: "alice",
                 multiple_users: true,
                 session_name: "Niri",
                 session_kind: SessionKind::Wayland,
