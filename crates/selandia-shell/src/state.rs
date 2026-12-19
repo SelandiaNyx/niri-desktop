@@ -921,7 +921,7 @@ pub fn resolve_initial_theme(user_state: &UserDesktopState) -> ResolvedTheme {
         .unwrap_or(EyeCareMode::Comfort);
     let opacity_override = resolve_opacity_override(
         user_state.appearance.opacity as f32,
-        user_state.appearance.custom_opacity.then_some(true),
+        user_state.appearance.custom_opacity,
     );
     let font_scale = user_state.appearance.font_scale;
     let valid_scale = (font_scale.is_finite() && (0.85..=1.35).contains(&font_scale))
@@ -1215,7 +1215,7 @@ mod tests {
         user_state.appearance.reduced_motion = true;
         user_state.appearance.icon_theme = Some("Tela-dark".to_string());
         user_state.appearance.opacity = 0.95;
-        user_state.appearance.custom_opacity = false;
+        user_state.appearance.custom_opacity = Some(false);
 
         let resolved = resolve_initial_theme(&user_state);
         assert_eq!(resolved.preset_id, "nyx_architectural");
@@ -1231,17 +1231,23 @@ mod tests {
         let mut user_state = UserDesktopState::default();
         user_state.appearance.preset = "nyx_architectural".to_string();
         user_state.appearance.opacity = 1.0;
-        user_state.appearance.custom_opacity = false;
+        user_state.appearance.custom_opacity = None;
         assert_eq!(resolve_initial_theme(&user_state).opacity_override, None);
 
+        // Legacy non-default opacity without `custom_opacity` is preserved.
         user_state.appearance.opacity = 0.84;
         assert_eq!(
             resolve_initial_theme(&user_state).opacity_override,
             Some(0.84)
         );
 
+        // Explicit `custom_opacity: Some(false)` overrides even a non-default opacity.
+        user_state.appearance.custom_opacity = Some(false);
+        assert_eq!(resolve_initial_theme(&user_state).opacity_override, None);
+
+        // Explicit `custom_opacity: Some(true)` honors `1.0`.
         user_state.appearance.opacity = 1.0;
-        user_state.appearance.custom_opacity = true;
+        user_state.appearance.custom_opacity = Some(true);
         assert_eq!(
             resolve_initial_theme(&user_state).opacity_override,
             Some(1.0)

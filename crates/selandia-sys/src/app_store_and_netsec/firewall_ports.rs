@@ -622,6 +622,7 @@ pub fn build_delete_firewalld_port_rule_args(target: &str) -> Result<Vec<String>
     if let Some(svc) = clean.strip_prefix("service:") {
         if svc.is_empty()
             || svc.len() > 64
+            || svc.starts_with('-')
             || !svc
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))

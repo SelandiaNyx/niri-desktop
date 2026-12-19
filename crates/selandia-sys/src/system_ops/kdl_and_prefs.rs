@@ -1087,7 +1087,7 @@ pub struct AppearanceConfigFile {
     #[serde(default = "default_true_val")]
     pub rail_show_telemetry: bool,
     #[serde(default)]
-    pub custom_opacity: bool,
+    pub custom_opacity: Option<bool>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -1141,7 +1141,7 @@ impl Default for AppearanceConfigFile {
             rail_edge: DockEdge::Left,
             rail_style: selandia_ipc::RailStyle::FloatingIslands,
             rail_show_telemetry: true,
-            custom_opacity: false,
+            custom_opacity: None,
             extra: Map::new(),
         }
     }

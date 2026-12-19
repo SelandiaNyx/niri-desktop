@@ -304,14 +304,14 @@ fn run_self_test() -> Result<(), String> {
         }
 
         // Verify native EOF subscriber delivery
-        harness.emit_video_eof("HDMI-A-1", "/wallpapers/selftest-4k.mp4");
+        harness.emit_video_eof("SELFTEST-OUT-1", "/wallpapers/selftest-4k.mp4");
         let eof_ev = tokio::time::timeout(Duration::from_secs(2), subscriber.next_event())
             .await
             .map_err(|_| "timed out waiting for VideoEof event".to_string())?
             .map_err(|e| format!("subscriber read failed: {e}"))?;
         if eof_ev
             != Some(WallpaperEvent::VideoEof {
-                output: "HDMI-A-1".to_string(),
+                output: "SELFTEST-OUT-1".to_string(),
                 path: "/wallpapers/selftest-4k.mp4".to_string(),
             })
         {

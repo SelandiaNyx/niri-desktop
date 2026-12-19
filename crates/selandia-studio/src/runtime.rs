@@ -88,10 +88,8 @@ impl ActiveThemeConfig {
         let reduced_motion = app_file.reduced_motion;
         // Honor explicit `custom_opacity` AND genuine non-default legacy `opacity` values while
         // ignoring historical `0.95` / `1.0` defaults so frosted presets stay translucent.
-        let opacity_override = resolve_opacity_override(
-            app_file.opacity as f32,
-            app_file.custom_opacity.then_some(true),
-        );
+        let opacity_override =
+            resolve_opacity_override(app_file.opacity as f32, app_file.custom_opacity);
         let font_scale = app_file
             .font_scale
             .clamp(MIN_FONT_SCALE, MAX_FONT_SCALE);
@@ -714,7 +712,7 @@ impl StudioRuntime {
             app_cfg.rail_style = rail_style;
             app_cfg.rail_show_telemetry = rail_show_telemetry;
             app_cfg.opacity = f64::from(opacity);
-            app_cfg.custom_opacity = custom_opacity;
+            app_cfg.custom_opacity = Some(custom_opacity);
             app_cfg.font_scale = font_scale;
             let _ = app_cfg.save_to(&app_path);
 
@@ -799,7 +797,7 @@ impl StudioRuntime {
                     app_cfg.rail_style = rail_style;
                     app_cfg.rail_show_telemetry = rail_show_telemetry;
                     app_cfg.opacity = f64::from(opacity);
-                    app_cfg.custom_opacity = custom_opacity;
+                    app_cfg.custom_opacity = Some(custom_opacity);
                     app_cfg.font_scale = font_scale;
                     let _ = app_cfg.save_to(&app_path);
 
@@ -1548,7 +1546,7 @@ mod tests {
             corner_profile: Some(CornerProfile::ArchitecturalCrisp.as_str().into()),
             reduced_motion: true,
             opacity: 9.9,
-            custom_opacity: true,
+            custom_opacity: Some(true),
             font_scale: 0.1,
             rail_edge: DockEdge::Right,
             ..AppearanceConfigFile::default()
@@ -1613,7 +1611,7 @@ mod tests {
 
         let legacy_opaque = AppearanceConfigFile {
             opacity: 1.0,
-            custom_opacity: false,
+            custom_opacity: None,
             ..AppearanceConfigFile::default()
         };
         assert_eq!(
@@ -1624,7 +1622,7 @@ mod tests {
 
         let legacy_custom = AppearanceConfigFile {
             opacity: 0.82,
-            custom_opacity: false,
+            custom_opacity: None,
             ..AppearanceConfigFile::default()
         };
         assert_eq!(
@@ -1633,9 +1631,21 @@ mod tests {
             Some(0.82)
         );
 
+        // Explicit `custom_opacity: false` suppresses even a non-default hand-edited opacity.
+        let explicit_disabled = AppearanceConfigFile {
+            opacity: 0.82,
+            custom_opacity: Some(false),
+            ..AppearanceConfigFile::default()
+        };
+        assert_eq!(
+            ActiveThemeConfig::from_files(&user_state, &explicit_disabled, &lang_file, 1.0)
+                .opacity_override,
+            None
+        );
+
         let explicit_opaque = AppearanceConfigFile {
             opacity: 1.0,
-            custom_opacity: true,
+            custom_opacity: Some(true),
             ..AppearanceConfigFile::default()
         };
         assert_eq!(

@@ -192,10 +192,8 @@ impl ShellCoordinator {
                 .then(|| app_cfg.mono_font.clone());
             disk_mono_size = ((app_cfg.mono_size - 11.5).abs() > 0.05).then_some(app_cfg.mono_size as f32);
 
-            let op_override = resolve_opacity_override(
-                app_cfg.opacity as f32,
-                app_cfg.custom_opacity.then_some(true),
-            );
+            let op_override =
+                resolve_opacity_override(app_cfg.opacity as f32, app_cfg.custom_opacity);
             let disk_locale = UiLocale::try_from_code(&lang_cfg.ui_language);
 
             ThemeUpdateParams {
@@ -409,10 +407,10 @@ impl ShellCoordinator {
             self.model.user_state.appearance.icon_theme = resolved.icon_theme_override.clone();
             if let Some(op) = target_opacity {
                 self.model.user_state.appearance.opacity = f64::from(op);
-                self.model.user_state.appearance.custom_opacity = true;
+                self.model.user_state.appearance.custom_opacity = Some(true);
             } else if effective_params.clear_opacity_override || preset_switching {
                 self.model.user_state.appearance.opacity = 0.95;
-                self.model.user_state.appearance.custom_opacity = false;
+                self.model.user_state.appearance.custom_opacity = Some(false);
             }
         }
 
@@ -521,10 +519,10 @@ impl ShellCoordinator {
                 app_cfg.reduced_motion = self.model.theme.reduced_motion;
                 if let Some(op) = target_opacity {
                     app_cfg.opacity = f64::from(op);
-                    app_cfg.custom_opacity = true;
+                    app_cfg.custom_opacity = Some(true);
                 } else if effective_params.clear_opacity_override || preset_switching {
                     app_cfg.opacity = 0.95;
-                    app_cfg.custom_opacity = false;
+                    app_cfg.custom_opacity = Some(false);
                 }
                 app_cfg.font_scale = self.model.theme.font_scale;
                 app_cfg.rail_edge = self.model.snapshot.rail_edge;

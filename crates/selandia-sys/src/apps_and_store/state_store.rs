@@ -87,7 +87,7 @@ pub struct MigratedAppearanceState {
     #[serde(default = "default_true_flag")]
     pub rail_show_telemetry: bool,
     #[serde(default)]
-    pub custom_opacity: bool,
+    pub custom_opacity: Option<bool>,
 }
 
 fn default_true_flag() -> bool {
@@ -144,7 +144,7 @@ impl Default for MigratedAppearanceState {
             rail_edge: DockEdge::Left,
             rail_style: RailStyle::FloatingIslands,
             rail_show_telemetry: true,
-            custom_opacity: false,
+            custom_opacity: None,
         }
     }
 }

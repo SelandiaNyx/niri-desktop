@@ -67,12 +67,14 @@ const CPU_EPP_PKEXEC_SCRIPT: &str =
 const CPU_POWERSAVE_THEN_EPP_PKEXEC_SCRIPT: &str =
     "for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do if [ -w \"$f\" ]; then printf \"powersave\" > \"$f\"; fi; done; for f in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do if [ -w \"$f\" ]; then printf \"%s\" \"$1\" > \"$f\"; fi; done";
 const CPU_TURBO_PKEXEC_SCRIPT: &str = "printf \"%s\" \"$1\" > \"$2\"";
-// Back up and roll back `/etc/default/scx` if `systemctl enable`/`restart` fails.
+// Back up `/etc/default/scx` and remember prior unit enablement so failures roll back cleanly.
 const SCX_SWITCH_PKEXEC_SCRIPT: &str = "\
 orig=\"\"; if [ -f /etc/default/scx ]; then orig=$(mktemp); cp -p /etc/default/scx \"$orig\"; fi; \
+was_en=0; if systemctl is-enabled --quiet \"$2\" 2>/dev/null; then was_en=1; fi; \
 cleanup() { rm -f \"$orig\"; }; trap cleanup EXIT; \
 install -Dm0644 \"$1\" /etc/default/scx; \
 if ! (systemctl enable \"$2\" && systemctl restart \"$2\"); then \
+  if [ \"$was_en\" -eq 0 ]; then systemctl disable \"$2\" >/dev/null 2>&1 || true; fi; \
   if [ -n \"$orig\" ]; then install -Dm0644 \"$orig\" /etc/default/scx; else rm -f /etc/default/scx; fi; \
   exit 1; \
 fi";
@@ -1929,6 +1931,8 @@ SCX_FLAGS='-s 700 -S'
         )
         .unwrap();
         assert_eq!(lavd_args[0], "/usr/bin/sh");
+        assert!(lavd_args[2].contains("systemctl is-enabled --quiet \"$2\""));
+        assert!(lavd_args[2].contains("systemctl disable \"$2\""));
         assert_eq!(lavd_args.last().map(String::as_str), Some("scx.service"));
 
         let _ = fs::remove_dir_all(&tmp);

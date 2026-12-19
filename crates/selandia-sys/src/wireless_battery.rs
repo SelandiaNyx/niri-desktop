@@ -2740,6 +2740,11 @@ AutoEnable=true
         );
         assert!(rendered.contains("ATTRS{idVendor}==\"0cf2\", ATTRS{idProduct}==\"7750\""));
         assert!(rendered.contains("ATTRS{idVendor}==\"0416\", ATTRS{idProduct}==\"5021\""));
+        assert_eq!(
+            rendered,
+            include_str!("../../../systemd/udev/65-selandia-rgb.rules"),
+            "wireless_battery.rs udev template drifted from systemd/udev/65-selandia-rgb.rules"
+        );
         validate_ini_or_conf_text(rendered).unwrap();
 
         let tmp = unique_tmp_dir("udev-rules");

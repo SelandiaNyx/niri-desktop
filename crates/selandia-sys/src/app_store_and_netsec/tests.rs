@@ -356,6 +356,7 @@ Status: active
     assert!(build_delete_firewalld_port_rule_args("0/tcp").is_err());
     assert!(build_delete_firewalld_port_rule_args("80/icmp").is_err());
     assert!(build_delete_firewalld_port_rule_args("service:bad;id").is_err());
+    assert!(build_delete_firewalld_port_rule_args("service:-ssh").is_err());
     let rm_port = build_delete_firewalld_port_rule_args("8080/tcp").unwrap();
     assert_eq!(rm_port.last().map(String::as_str), Some("--remove-port=8080/tcp"));
     let rm_svc = build_delete_firewalld_port_rule_args("service:ssh").unwrap();
