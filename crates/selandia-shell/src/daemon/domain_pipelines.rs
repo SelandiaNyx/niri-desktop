@@ -27,10 +27,13 @@
 use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gtk4::prelude::*;
-use selandia_design::tr;
+use selandia_design::{
+    ColorFieldDamper, ColorFieldFrame, DampedColorOutput, MAX_OPACITY_OVERRIDE,
+    MIN_OPACITY_OVERRIDE, ResolvedTheme, Rgb, tr,
+};
 use selandia_ipc::{DaemonEvent, OsdPayload, ShellSurface, SurfaceAction, UiLocale};
 use selandia_sys::{
     AiSessionManager, AiStreamEvent, AiWorkspaceConfig, NewNotification, NotificationEvalInput,
@@ -258,6 +261,167 @@ pub(crate) fn is_stale_wallpaper_color_result(
     false
 }
 
+/// Maximum elapsed step time (`seconds`) passed into `ColorFieldDamper::step` so suspend/resume
+/// gaps do not feed extreme deltas into the temporal smoother.
+pub(crate) const MAX_DAMPER_DT_SECS: f64 = 5.0;
+
+/// Maximum adaptive glass opacity reinforcement applied over extreme wallpaper edges.
+pub(crate) const MAX_ADAPTIVE_SCRIM_BOOST: f32 = 0.14;
+
+/// Dark-mode edge luminance threshold (`p95`) above which glass scrim gently thickens.
+pub(crate) const DARK_MODE_BRIGHT_EDGE_THRESHOLD: f32 = 0.65;
+
+/// Light-mode edge luminance threshold (`p95`) below which frosted backing gently reinforces.
+pub(crate) const LIGHT_MODE_DARK_EDGE_THRESHOLD: f32 = 0.35;
+
+/// Convert a normalized luminance `0.0..=1.0` to integer permille `0..=1000`.
+#[inline]
+pub(crate) fn unit_f32_to_permille(v: f32) -> u16 {
+    if !v.is_finite() {
+        return 0;
+    }
+    (v.clamp(0.0, 1.0) * 1000.0).round() as u16
+}
+
+/// Convert integer permille `0..=1000` back into normalized luminance `0.0..=1.0`.
+#[inline]
+pub(crate) fn permille_to_unit_f32(v: u16) -> f32 {
+    (f32::from(v) / 1000.0).clamp(0.0, 1.0)
+}
+
+/// Compute bounded ephemeral glass opacity boost `[0.0, +0.14]` from 4-edge `p95` wallpaper luminance
+/// (`[top, bottom, left, right]`) to preserve text legibility over extreme bright/dark backdrops.
+///
+/// - **Dark mode**: ramps smoothly when the brightest edge strip exceeds `0.65`.
+/// - **Light mode**: ramps smoothly when the darkest edge strip drops below `0.35`.
+/// - Non-finite inputs are ignored safely (`0.0`).
+pub(crate) fn adaptive_scrim_opacity_boost(edge_luma_p95: [f32; 4], is_dark: bool) -> f32 {
+    if is_dark {
+        let max_edge = edge_luma_p95
+            .into_iter()
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 1.0))
+            .fold(0.0_f32, f32::max);
+        if max_edge <= DARK_MODE_BRIGHT_EDGE_THRESHOLD {
+            0.0
+        } else {
+            let span = 1.0 - DARK_MODE_BRIGHT_EDGE_THRESHOLD;
+            ((max_edge - DARK_MODE_BRIGHT_EDGE_THRESHOLD) / span * MAX_ADAPTIVE_SCRIM_BOOST)
+                .clamp(0.0, MAX_ADAPTIVE_SCRIM_BOOST)
+        }
+    } else {
+        let min_edge = edge_luma_p95
+            .into_iter()
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 1.0))
+            .fold(1.0_f32, f32::min);
+        if min_edge >= LIGHT_MODE_DARK_EDGE_THRESHOLD {
+            0.0
+        } else {
+            ((LIGHT_MODE_DARK_EDGE_THRESHOLD - min_edge) / LIGHT_MODE_DARK_EDGE_THRESHOLD
+                * MAX_ADAPTIVE_SCRIM_BOOST)
+                .clamp(0.0, MAX_ADAPTIVE_SCRIM_BOOST)
+        }
+    }
+}
+
+/// Emit valid GTK 4.12 static CSS overriding only glass layer-shell `background-color` opacity
+/// when `boost > 0.001`; returns an empty string otherwise so static presets stay untouched.
+pub(crate) fn generate_adaptive_scrim_css(theme: &ResolvedTheme, boost: f32) -> String {
+    if !boost.is_finite() || boost <= 0.001 {
+        return String::new();
+    }
+    let b = boost.clamp(0.0, MAX_ADAPTIVE_SCRIM_BOOST);
+    let r = &theme.roles;
+    let e = &theme.elevation;
+    let rail_op = (e.rail_opacity + b).clamp(MIN_OPACITY_OVERRIDE, MAX_OPACITY_OVERRIDE);
+    let deck_op = (e.deck_opacity + b).clamp(MIN_OPACITY_OVERRIDE, MAX_OPACITY_OVERRIDE);
+    let osd_op = (e.osd_opacity + b).clamp(MIN_OPACITY_OVERRIDE, MAX_OPACITY_OVERRIDE);
+    let rail_bg = r.surface_low.to_rgba_css(rail_op);
+    let island_bg = r.surface_card.to_rgba_css(rail_op);
+    let deck_bg = r.surface_card.to_rgba_css(deck_op);
+    let osd_bg = r.surface_highest.to_rgba_css(osd_op);
+    format!(
+        ".nyx-rail {{ background-color: {rail_bg}; }}\n\
+         .nyx-rail-island {{ background-color: {island_bg}; }}\n\
+         .nyx-quick-deck, .nyx-notification-drawer, .nyx-omniray, .nyx-ai-drawer {{ background-color: {deck_bg}; }}\n\
+         .nyx-osd-pill, .nyx-toast {{ background-color: {osd_bg}; }}\n"
+    )
+}
+
+/// Return `true` only when `incoming` seed list differs from `existing` (case-insensitive hex).
+pub(crate) fn should_persist_dynamic_seeds(existing: &[String], incoming: &[String]) -> bool {
+    if existing.len() != incoming.len() {
+        return true;
+    }
+    existing
+        .iter()
+        .zip(incoming.iter())
+        .any(|(a, b)| !a.trim().eq_ignore_ascii_case(b.trim()))
+}
+
+/// Return `true` when the damped seed both passed the damper's deadzone/scene-cut gate AND differs
+/// from the currently active `wallpaper_seed`.
+pub(crate) fn should_apply_damped_seed(
+    active_seed: Option<&str>,
+    damped_seed_hex: &str,
+    damper_changed: bool,
+) -> bool {
+    damper_changed
+        && active_seed.is_none_or(|cur| !cur.trim().eq_ignore_ascii_case(damped_seed_hex.trim()))
+}
+
+/// Synthesize a compact 16-bin luminance histogram peaking at `mean_luma` so upstream
+/// `mean_luma_permille` updates still participate in `ColorFieldDamper`'s Bhattacharyya detector.
+fn synthesize_luma_hist(mean_luma: Option<f32>) -> [f32; 16] {
+    let Some(luma) = mean_luma.filter(|v| v.is_finite()) else {
+        return [1.0 / 16.0; 16];
+    };
+    let mut hist = [0.0_f32; 16];
+    let idx = (luma.clamp(0.0, 1.0) * 15.0).round() as usize;
+    hist[idx.min(15)] = 1.0;
+    hist
+}
+
+/// Parse hex seed strings and step `ColorFieldDamper` with clamped `dt_secs` (`0.0..=5.0`).
+///
+/// When `upstream_scene_cut` is explicitly set (e.g., by `selandia-wallpaperd` on video cut or
+/// initial load), resets the damper and passes `dt_secs = 0.0` so the new scene snaps immediately
+/// while seeding the damper cleanly for subsequent continuous frames.
+pub(crate) fn step_wallpaper_color_damper(
+    damper: &mut ColorFieldDamper,
+    seeds_hex: &[String],
+    edge_luma_p95: Option<[f32; 4]>,
+    mean_luma: Option<f32>,
+    upstream_scene_cut: bool,
+    dt_secs: f64,
+) -> Option<DampedColorOutput> {
+    let seeds: Vec<Rgb> = seeds_hex
+        .iter()
+        .filter_map(|s| Rgb::from_hex(s).ok())
+        .collect();
+    if seeds.is_empty() {
+        return None;
+    }
+    let frame = ColorFieldFrame {
+        seeds,
+        edge_luma_p95: edge_luma_p95.unwrap_or([0.12; 4]),
+        mean_luma: mean_luma.unwrap_or(0.12).clamp(0.0, 1.0),
+        luma_hist: synthesize_luma_hist(mean_luma),
+    };
+    if upstream_scene_cut {
+        damper.reset();
+        Some(damper.step(&frame, 0.0))
+    } else {
+        let clamped_dt = if dt_secs.is_finite() {
+            dt_secs.clamp(0.0, MAX_DAMPER_DT_SECS)
+        } else {
+            0.0
+        };
+        Some(damper.step(&frame, clamped_dt))
+    }
+}
+
 /// Lightweight scaled RGBA8 decoder invoked ONLY on SHA-256 cache miss inside the shared
 /// `selandia_design::extract_or_load_cached_color_field` helper.
 fn decode_scaled_rgba_pixbuf(path: &Path) -> Option<(Vec<u8>, u32, u32)> {
@@ -326,10 +490,15 @@ impl ShellCoordinator {
             ) {
                 let seeds_hex: Vec<String> = frame.seeds.iter().map(|c| c.to_hex()).collect();
                 if !seeds_hex.is_empty() {
+                    let edge_luma_p95_permille = frame.edge_luma_p95.map(unit_f32_to_permille);
+                    let mean_luma_permille = unit_f32_to_permille(frame.mean_luma);
                     let _ = ui_tx.send(UiEvent::WallpaperColorFieldReady {
                         generation: Some(generation_id),
                         path: path_owned,
                         seeds_hex,
+                        edge_luma_p95_permille: Some(edge_luma_p95_permille),
+                        mean_luma_permille: Some(mean_luma_permille),
+                        scene_cut: true,
                     });
                 }
             }
@@ -532,6 +701,9 @@ pub(super) fn handle_wallpaper_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>
             generation,
             path,
             seeds_hex,
+            edge_luma_p95_permille,
+            mean_luma_permille,
+            scene_cut,
         } => {
             if seeds_hex.is_empty() {
                 return;
@@ -547,28 +719,64 @@ pub(super) fn handle_wallpaper_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>
                 ) {
                     return;
                 }
-                guard.model.user_state.appearance.dynamic_seeds = seeds_hex.clone();
-                if !guard.model.ephemeral {
-                    let app_path = selandia_sys::AppearanceConfigFile::default_path();
-                    let mut app_cfg = selandia_sys::AppearanceConfigFile::load_from(&app_path);
-                    app_cfg.dynamic_seeds = seeds_hex.clone();
-                    let _ = app_cfg.save_to(&app_path);
+
+                let edge_luma =
+                    edge_luma_p95_permille.map(|arr| arr.map(permille_to_unit_f32));
+                let mean_luma = mean_luma_permille.map(permille_to_unit_f32);
+                guard.last_edge_luma_p95 = edge_luma;
+
+                let dt_secs = guard
+                    .last_damper_step
+                    .map_or(0.0, |t| t.elapsed().as_secs_f64().clamp(0.0, MAX_DAMPER_DT_SECS));
+                guard.last_damper_step = Some(Instant::now());
+
+                let Some(damped) = step_wallpaper_color_damper(
+                    &mut guard.color_damper,
+                    &seeds_hex,
+                    edge_luma,
+                    mean_luma,
+                    scene_cut,
+                    dt_secs,
+                ) else {
+                    return;
+                };
+
+                // Skip redundant `appearance.json` disk writes when candidate seeds did not change.
+                if should_persist_dynamic_seeds(
+                    &guard.model.user_state.appearance.dynamic_seeds,
+                    &seeds_hex,
+                ) {
+                    guard.model.user_state.appearance.dynamic_seeds = seeds_hex.clone();
+                    if !guard.model.ephemeral {
+                        let app_path = selandia_sys::AppearanceConfigFile::default_path();
+                        let mut app_cfg = selandia_sys::AppearanceConfigFile::load_from(&app_path);
+                        if should_persist_dynamic_seeds(&app_cfg.dynamic_seeds, &seeds_hex) {
+                            app_cfg.dynamic_seeds = seeds_hex.clone();
+                            let _ = app_cfg.save_to(&app_path);
+                        }
+                    }
                 }
-                guard
-                    .model
-                    .user_state
-                    .appearance
-                    .dynamic_palette_active
-                    .then(|| seeds_hex[0].clone())
+
+                sync_adaptive_scrim_provider(&mut guard);
+
+                let damped_hex = damped.seed.to_hex();
+                (guard.model.user_state.appearance.dynamic_palette_active
+                    && should_apply_damped_seed(
+                        guard.model.user_state.appearance.wallpaper_seed.as_deref(),
+                        &damped_hex,
+                        damped.changed,
+                    ))
+                .then_some(damped_hex)
             };
             if let Some(primary_seed) = should_apply_dynamic {
-                let _ = rc_coord
-                    .borrow_mut()
-                    .apply_theme_and_settings_live(ThemeUpdateParams {
-                        dynamic_palette: Some(true),
-                        wallpaper_seed: Some(primary_seed),
-                        ..ThemeUpdateParams::default()
-                    });
+                let mut guard = rc_coord.borrow_mut();
+                let _ = guard.apply_theme_and_settings_live(ThemeUpdateParams {
+                    dynamic_palette: Some(true),
+                    wallpaper_seed: Some(primary_seed),
+                    ..ThemeUpdateParams::default()
+                });
+                sync_adaptive_scrim_provider(&mut guard);
+                drop(guard);
                 schedule_deferred_theme_housekeeping(rc_coord);
             }
         }
@@ -576,6 +784,30 @@ pub(super) fn handle_wallpaper_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>
             tracing::error!("unexpected non-wallpaper UiEvent routed to handle_wallpaper_ui_event");
         }
     }
+}
+
+fn sync_adaptive_scrim_provider(guard: &mut ShellCoordinator) {
+    let boost = guard.last_edge_luma_p95.map_or(0.0, |edges| {
+        adaptive_scrim_opacity_boost(edges, guard.model.theme.mode.is_dark())
+    });
+    let card_bits = u32::from_be_bytes([
+        0,
+        guard.model.theme.roles.surface_card.r,
+        guard.model.theme.roles.surface_card.g,
+        guard.model.theme.roles.surface_card.b,
+    ]);
+    let next_key = (
+        (boost * 1000.0).round() as u32,
+        guard.model.theme.mode.is_dark(),
+        card_bits,
+    );
+    if guard.last_applied_scrim_key == Some(next_key) {
+        return;
+    }
+    let css = generate_adaptive_scrim_css(&guard.model.theme, boost);
+    guard.adaptive_scrim_provider.load_from_string(&css);
+    guard.last_applied_scrim_key = Some(next_key);
+    guard.drain_css_errors();
 }
 
 /// Handle MPRIS playback forwarding, hardware screen recording state, and OCR capture outcomes.
@@ -919,50 +1151,6 @@ pub(super) fn handle_app_or_clipboard_event(
                     label,
                     progress: None,
                 });
-            }
-        }
-        UiEvent::WallpaperColorFieldReady {
-            generation,
-            path,
-            seeds_hex,
-        } => {
-            if seeds_hex.is_empty() {
-                return;
-            }
-            let should_apply_dynamic = {
-                let mut guard = rc_coord.borrow_mut();
-                if is_stale_wallpaper_color_result(
-                    guard.wallpaper_color_gen,
-                    guard.expected_wallpaper_color_path.as_deref(),
-                    guard.model.snapshot.wallpaper_path.as_deref(),
-                    generation,
-                    &path,
-                ) {
-                    return;
-                }
-                guard.model.user_state.appearance.dynamic_seeds = seeds_hex.clone();
-                if !guard.model.ephemeral {
-                    let app_path = selandia_sys::AppearanceConfigFile::default_path();
-                    let mut app_cfg = selandia_sys::AppearanceConfigFile::load_from(&app_path);
-                    app_cfg.dynamic_seeds = seeds_hex.clone();
-                    let _ = app_cfg.save_to(&app_path);
-                }
-                guard
-                    .model
-                    .user_state
-                    .appearance
-                    .dynamic_palette_active
-                    .then(|| seeds_hex[0].clone())
-            };
-            if let Some(primary_seed) = should_apply_dynamic {
-                let _ = rc_coord
-                    .borrow_mut()
-                    .apply_theme_and_settings_live(ThemeUpdateParams {
-                        dynamic_palette: Some(true),
-                        wallpaper_seed: Some(primary_seed),
-                        ..ThemeUpdateParams::default()
-                    });
-                schedule_deferred_theme_housekeeping(rc_coord);
             }
         }
         _ => {
