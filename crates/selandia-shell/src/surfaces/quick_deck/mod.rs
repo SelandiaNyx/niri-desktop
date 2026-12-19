@@ -21,7 +21,7 @@
 
 mod audio_brightness;
 mod connectivity;
-mod focus_timer;
+pub(crate) mod focus_timer;
 mod media_telemetry;
 mod per_app_mixer;
 mod power_theme;

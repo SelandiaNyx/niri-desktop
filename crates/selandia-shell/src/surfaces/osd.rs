@@ -17,8 +17,8 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::state::UiEvent;
 use crate::surfaces::{
-    init_layer_window, notification_bell_icon_name, perf_mode_icon_name, resolve_monitor_height_px,
-    wallpaper_icon_name,
+    init_layer_window, notification_bell_icon_name, perf_mode_icon_name,
+    resolve_first_available_icon, resolve_monitor_height_px, wallpaper_icon_name,
 };
 use crate::wayland_bridge::{apply_empty_input_region, install_click_through_guard};
 
@@ -244,6 +244,22 @@ impl MicroOsdSurface {
         );
     }
 
+    /// Display a crisp, non-focus-stealing confirmation pill after a Desktop Mode apply or Undo.
+    pub fn show_desktop_mode(&self, mode_key: &str, locale: UiLocale) {
+        let (icon_name, title, status_label) = format_desktop_mode_osd(mode_key, locale);
+        self.swatch_dot.set_visible(false);
+        self.icon_image.set_visible(true);
+        self.title_label.remove_css_class("nyx-user-content");
+        self.apply_volume_tone(VolumeOsdTone::Normal);
+
+        self.icon_image.set_icon_name(Some(icon_name));
+        self.title_label.set_text(title);
+        self.level_bar.set_visible(false);
+        self.value_label.set_width_chars(-1);
+        self.value_label.set_text(status_label);
+        self.present_and_arm_hide();
+    }
+
     /// Show or update the click-through Micro-OSD pill without touching keyboard/pointer focus.
     pub fn show_payload(&self, payload: &OsdPayload) {
         let loc = self.locale.get();
@@ -442,6 +458,10 @@ impl MicroOsdSurface {
             }
         }
 
+        self.present_and_arm_hide();
+    }
+
+    fn present_and_arm_hide(&self) {
         self.active.set(true);
         self.unmap_seq.set(self.unmap_seq.get().wrapping_add(1));
         self.window.set_opacity(1.0);
@@ -502,6 +522,60 @@ impl MicroOsdSurface {
                 self.value_label.add_css_class("dim");
             }
         }
+    }
+}
+
+/// Resolve `(symbolic_icon_name, title, status_label)` for Desktop Mode switch OSD feedback.
+/// Guaranteed strictly single-language for both `UiLocale::ZhCn` and `UiLocale::EnUs`.
+pub(crate) fn format_desktop_mode_osd(
+    mode_key: &str,
+    locale: UiLocale,
+) -> (&'static str, &'static str, &'static str) {
+    let norm = mode_key.trim().to_ascii_lowercase();
+    let title = tr(locale, "桌面模式", "Desktop Mode");
+    match norm.as_str() {
+        "focus" | "work" | "study" => (
+            resolve_first_available_icon(&[
+                "weather-clear-night-symbolic",
+                "notifications-disabled-symbolic",
+            ]),
+            title,
+            tr(locale, "专注模式", "Focus"),
+        ),
+        "gaming" | "game" => (
+            resolve_first_available_icon(&["input-gaming-symbolic", "applications-games-symbolic"]),
+            title,
+            tr(locale, "游戏模式", "Gaming"),
+        ),
+        "presentation" | "present" | "meeting" => (
+            resolve_first_available_icon(&[
+                "video-display-symbolic",
+                "preferences-desktop-display-symbolic",
+            ]),
+            title,
+            tr(locale, "演示模式", "Presentation"),
+        ),
+        "eco" | "saver" | "battery" => (
+            resolve_first_available_icon(&[
+                "power-profile-power-saver-symbolic",
+                "battery-good-symbolic",
+            ]),
+            title,
+            tr(locale, "节能模式", "Eco"),
+        ),
+        "undo" | "restore" => (
+            resolve_first_available_icon(&["edit-undo-symbolic", "view-refresh-symbolic"]),
+            title,
+            tr(locale, "已恢复先前模式", "Restored"),
+        ),
+        _ => (
+            resolve_first_available_icon(&[
+                "preferences-desktop-display-symbolic",
+                "dialog-information-symbolic",
+            ]),
+            title,
+            tr(locale, "已切换", "Updated"),
+        ),
     }
 }
 
@@ -641,6 +715,109 @@ mod tests {
             });
             assert!(osd.is_active());
             assert_eq!(osd.unmap_seq.get(), seq1.wrapping_add(1));
+
+            osd.hide_immediately();
+            assert!(!osd.is_active());
+            assert!(osd.hide_timer.borrow().is_none());
+            osd.window.set_visible(false);
+        });
+    }
+
+    #[test]
+    fn desktop_mode_osd_copy_is_strictly_single_language_and_non_focus_stealing() {
+        use selandia_design::validate_single_language_copy;
+
+        let cases = [
+            ("focus", "专注模式", "Focus"),
+            ("gaming", "游戏模式", "Gaming"),
+            ("presentation", "演示模式", "Presentation"),
+            ("eco", "节能模式", "Eco"),
+            ("undo", "已恢复先前模式", "Restored"),
+            ("restore", "已恢复先前模式", "Restored"),
+            ("unknown", "已切换", "Updated"),
+        ];
+        for (key, zh_val, en_val) in cases {
+            let (icon_zh, title_zh, val_zh) = format_desktop_mode_osd(key, UiLocale::ZhCn);
+            let (icon_en, title_en, val_en) = format_desktop_mode_osd(key, UiLocale::EnUs);
+            assert!(!icon_zh.is_empty());
+            assert_eq!(icon_zh, icon_en);
+            assert_eq!(val_zh, zh_val);
+            assert_eq!(val_en, en_val);
+            assert_eq!(validate_single_language_copy(UiLocale::ZhCn, title_zh), Ok(()));
+            assert_eq!(validate_single_language_copy(UiLocale::ZhCn, val_zh), Ok(()));
+            assert_eq!(validate_single_language_copy(UiLocale::EnUs, title_en), Ok(()));
+            assert_eq!(validate_single_language_copy(UiLocale::EnUs, val_en), Ok(()));
+        }
+
+        crate::run_on_gtk_test_thread(|| {
+            if gtk4::init().is_err() {
+                return;
+            }
+            let app = gtk4::Application::builder()
+                .application_id("com.selandianyx.Shell.OsdDesktopModeUnit")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(None::<&gio::Cancellable>).unwrap();
+            let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
+            let osd = MicroOsdSurface::new(&app, true, UiLocale::ZhCn, ui_tx);
+
+            osd.show_desktop_mode("focus", UiLocale::ZhCn);
+            assert!(osd.is_active());
+            assert!(!osd.level_bar.property::<bool>("visible"));
+            assert_eq!(osd.title_label.text().as_str(), "桌面模式");
+            assert_eq!(osd.value_label.text().as_str(), "专注模式");
+            assert!(!osd.pill.can_target());
+
+            osd.show_desktop_mode("undo", UiLocale::EnUs);
+            assert!(osd.is_active());
+            assert_eq!(osd.title_label.text().as_str(), "Desktop Mode");
+            assert_eq!(osd.value_label.text().as_str(), "Restored");
+            assert_eq!(
+                validate_single_language_copy(UiLocale::EnUs, osd.value_label.text().as_str()),
+                Ok(())
+            );
+
+            osd.hide_immediately();
+            osd.window.set_visible(false);
+        });
+    }
+
+    #[test]
+    fn desktop_mode_osd_handles_aliases_case_insensitivity_and_fallback() {
+        assert_eq!(format_desktop_mode_osd("  FOCUS ", UiLocale::EnUs).2, "Focus");
+        assert_eq!(format_desktop_mode_osd("work", UiLocale::ZhCn).2, "专注模式");
+        assert_eq!(format_desktop_mode_osd("GAME", UiLocale::ZhCn).2, "游戏模式");
+        assert_eq!(format_desktop_mode_osd("meeting", UiLocale::EnUs).2, "Presentation");
+        assert_eq!(format_desktop_mode_osd("battery", UiLocale::ZhCn).2, "节能模式");
+        assert_eq!(format_desktop_mode_osd("RESTORE", UiLocale::ZhCn).2, "已恢复先前模式");
+        assert_eq!(format_desktop_mode_osd("custom-xyz", UiLocale::EnUs).2, "Updated");
+    }
+
+    #[test]
+    fn desktop_mode_osd_replaces_timer_and_keeps_click_through_guard() {
+        crate::run_on_gtk_test_thread(|| {
+            if gtk4::init().is_err() {
+                return;
+            }
+            let app = gtk4::Application::builder()
+                .application_id("com.selandianyx.Shell.OsdDesktopModeTimerUnit")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(None::<&gio::Cancellable>).unwrap();
+            let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
+            let osd = MicroOsdSurface::new(&app, true, UiLocale::ZhCn, ui_tx);
+
+            osd.show_desktop_mode("gaming", UiLocale::ZhCn);
+            assert!(osd.is_active());
+            assert!(osd.hide_timer.borrow().is_some());
+            assert!(!osd.pill.can_target());
+            let seq1 = osd.unmap_seq.get();
+
+            osd.show_desktop_mode("eco", UiLocale::ZhCn);
+            assert!(osd.is_active());
+            assert_eq!(osd.unmap_seq.get(), seq1.wrapping_add(1));
+            assert_eq!(osd.value_label.text().as_str(), "节能模式");
+            assert!(!osd.swatch_dot.property::<bool>("visible"));
 
             osd.hide_immediately();
             assert!(!osd.is_active());

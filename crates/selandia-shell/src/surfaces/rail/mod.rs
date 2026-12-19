@@ -52,6 +52,7 @@ use telemetry::TelemetryPod;
 use workspaces::WorkspacesSection;
 
 use crate::state::{ShellModel, UiEvent};
+use crate::surfaces::quick_deck::focus_timer::{RailBadgeCallback, subscribe_rail_badge};
 use crate::surfaces::{collect_widget_copy_strings, count_real_widgets};
 
 /// Apply both visual hover tooltip and screen-reader accessible label to a rail control widget.
@@ -124,6 +125,7 @@ pub struct NyxRailSurface {
     layout: LayoutReflowController,
     active_popover: ActiveRailPopoverSlot,
     locale: Rc<Cell<UiLocale>>,
+    _focus_timer_sub: RailBadgeCallback,
 }
 
 impl NyxRailSurface {
@@ -200,7 +202,13 @@ impl NyxRailSurface {
             wireless_batt_box: controls.wireless_batt_box.clone(),
             wireless_batt_icon: controls.wireless_batt_icon.clone(),
         };
-        let layout = LayoutReflowController::new(current_edge, current_rail_w, reflow_targets);
+        let layout = LayoutReflowController::new(current_edge.clone(), current_rail_w.clone(), reflow_targets);
+        let focus_timer_sub = subscribe_rail_badge(center.make_focus_timer_listener(
+            host.clone(),
+            current_edge,
+            current_rail_w,
+            Rc::clone(&locale),
+        ));
 
         let mut surface = Self {
             window,
@@ -214,6 +222,7 @@ impl NyxRailSurface {
             layout,
             active_popover,
             locale,
+            _focus_timer_sub: focus_timer_sub,
         };
 
         surface.apply_geometry_and_edge(model, false);
@@ -334,6 +343,11 @@ impl NyxRailSurface {
                 self.rebuild_tray(model);
             }
             self.sync_telemetry_island_state(model);
+            self.center.sync_focus_timer_from_cache(
+                self.layout.current_edge.get().is_horizontal(),
+                self.layout.current_rail_w.get(),
+                self.locale.get(),
+            );
             self.host.sync_dynamic_offsets();
         }
     }
@@ -403,6 +417,11 @@ impl NyxRailSurface {
         self.sync_recording_pill(model);
         self.controls.sync_from_model(model, loc);
         self.center.sync_activity_capsule(model, loc);
+        self.center.sync_focus_timer_from_cache(
+            self.layout.current_edge.get().is_horizontal(),
+            self.layout.current_rail_w.get(),
+            loc,
+        );
         self.sync_telemetry(model);
         self.sync_telemetry_island_state(model);
         self.host.sync_dynamic_offsets();

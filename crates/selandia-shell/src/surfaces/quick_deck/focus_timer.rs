@@ -38,6 +38,60 @@ use super::{set_accessible_tooltip, set_active_class};
 use crate::notifications_dbus::IncomingDbusNotification;
 use crate::state::{ShellModel, UiEvent};
 
+/// Read-only ambient summary published to `Nyx Rail` while a focus or break session is running.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FocusTimerRailBadge {
+    pub remaining_mmss: String,
+    pub is_break: bool,
+    pub running: bool,
+}
+
+type RailBadgeFn = dyn Fn(Option<FocusTimerRailBadge>);
+
+/// Main-thread subscriber callback receiving ambient Rail badge updates (`None` when stopped/paused).
+pub(crate) type RailBadgeCallback = Rc<RailBadgeFn>;
+
+thread_local! {
+    static RAIL_BADGE_LISTENERS: RefCell<Vec<std::rc::Weak<RailBadgeFn>>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// Register a weak-referenced listener invoked whenever the Focus Timer's ambient Rail badge
+/// changes (start, pause, tick, skip, reset, preset change, completion, or drop).
+///
+/// The caller retains the returned `Rc` handle for the lifetime of the listener; destroyed
+/// listeners are automatically pruned on the next lookup or notification.
+pub(crate) fn subscribe_rail_badge(cb: RailBadgeCallback) -> RailBadgeCallback {
+    let weak = Rc::downgrade(&cb);
+    RAIL_BADGE_LISTENERS.with(|slot| {
+        let mut list = slot.borrow_mut();
+        list.retain(|w| w.strong_count() > 0);
+        list.push(weak);
+    });
+    cb
+}
+
+fn has_rail_badge_listeners() -> bool {
+    RAIL_BADGE_LISTENERS.with(|slot| {
+        let mut list = slot.borrow_mut();
+        list.retain(|w| w.strong_count() > 0);
+        !list.is_empty()
+    })
+}
+
+fn notify_rail_badge_listeners(badge: Option<FocusTimerRailBadge>) {
+    RAIL_BADGE_LISTENERS.with(|slot| {
+        let mut list = slot.borrow_mut();
+        list.retain(|w| w.strong_count() > 0);
+        let alive: Vec<RailBadgeCallback> =
+            list.iter().filter_map(std::rc::Weak::upgrade).collect();
+        drop(list);
+        for cb in alive {
+            cb(badge.clone());
+        }
+    });
+}
+
 /// Dedicated high private notification ID paired with `sync_tag` so background completion alerts
 /// coalesce cleanly and never collide with low external D-Bus notification IDs.
 pub(super) const FOCUS_TIMER_NOTIF_EXT_ID: u32 = 0x7F00_0701;
@@ -250,6 +304,19 @@ impl FocusTimerState {
         (self.elapsed_at(now).as_secs_f64() / total).clamp(0.0, 1.0)
     }
 
+    /// Build a compact read-only summary for the ambient `Nyx Rail` timer pill.
+    /// Returns `None` whenever the timer is stopped or paused so the Rail stays cleanly hidden.
+    pub(crate) fn rail_badge_at(&self, now: Instant) -> Option<FocusTimerRailBadge> {
+        if !self.is_running() {
+            return None;
+        }
+        Some(FocusTimerRailBadge {
+            remaining_mmss: format_countdown_mm_ss(self.remaining_at(now)),
+            is_break: self.phase == FocusPhase::Break,
+            running: true,
+        })
+    }
+
     pub(super) fn start_at(&mut self, now: Instant) {
         if self.running_since.is_none() {
             self.running_since = Some(now);
@@ -454,6 +521,7 @@ struct FocusTimerRuntime {
     is_mapped: Rc<Cell<bool>>,
     ui_tick_id: Rc<RefCell<Option<glib::SourceId>>>,
     bg_oneshot_id: Rc<RefCell<Option<glib::SourceId>>>,
+    last_rail_badge: Rc<RefCell<Option<FocusTimerRailBadge>>>,
     ui_tx: UnboundedSender<UiEvent>,
     icon: gtk4::Image,
     title_lbl: gtk4::Label,
@@ -500,7 +568,21 @@ impl FocusTimerRuntime {
         let remaining = st.remaining_at(now);
         let progress = st.progress_at(now);
         let completed = st.completed_sessions();
+        let next_badge = st.rail_badge_at(now);
         drop(st);
+
+        let badge_changed = {
+            let mut last = self.last_rail_badge.borrow_mut();
+            if *last != next_badge {
+                *last = next_badge.clone();
+                true
+            } else {
+                false
+            }
+        };
+        if badge_changed {
+            notify_rail_badge_listeners(next_badge);
+        }
 
         self.icon.set_icon_name(Some(preset.icon_name()));
         self.title_lbl
@@ -586,13 +668,13 @@ impl FocusTimerRuntime {
             return;
         }
 
-        if self.is_mapped.get() {
+        if self.is_mapped.get() || has_rail_badge_listeners() {
             self.stop_bg_oneshot();
             if self.ui_tick_id.borrow().is_none() {
                 let rt = self.clone();
                 let src = glib::timeout_add_local(Duration::from_secs(1), move || {
                     let tick_now = Instant::now();
-                    if !rt.is_mapped.get() {
+                    if !rt.is_mapped.get() && !has_rail_badge_listeners() {
                         rt.ui_tick_id.borrow_mut().take();
                         return glib::ControlFlow::Break;
                     }
@@ -636,7 +718,7 @@ impl FocusTimerRuntime {
 }
 
 /// Compact collapsible Focus / Pomodoro & 20-20-20 Eye-Break capsule for Quick Deck.
-pub(super) struct FocusTimerSection {
+pub(crate) struct FocusTimerSection {
     pub card: gtk4::Box,
     pub preset_cycle_btn: gtk4::Button,
     pub play_pause_btn: gtk4::Button,
@@ -649,7 +731,7 @@ pub(super) struct FocusTimerSection {
 }
 
 impl FocusTimerSection {
-    pub(super) fn build(model: &ShellModel, ui_tx: &UnboundedSender<UiEvent>) -> Self {
+    pub(crate) fn build(model: &ShellModel, ui_tx: &UnboundedSender<UiEvent>) -> Self {
         Self::build_with_state(model, Rc::new(RefCell::new(FocusTimerState::new())), ui_tx)
     }
 
@@ -769,6 +851,7 @@ impl FocusTimerSection {
             is_mapped: Rc::new(Cell::new(false)),
             ui_tick_id: Rc::new(RefCell::new(None)),
             bg_oneshot_id: Rc::new(RefCell::new(None)),
+            last_rail_badge: Rc::new(RefCell::new(None)),
             ui_tx: ui_tx.clone(),
             icon,
             title_lbl,
@@ -888,12 +971,12 @@ impl FocusTimerSection {
     }
 
     #[cfg(test)]
-    pub(super) fn has_ui_tick(&self) -> bool {
+    pub(crate) fn has_ui_tick(&self) -> bool {
         self.rt.ui_tick_id.borrow().is_some()
     }
 
     #[cfg(test)]
-    pub(super) fn has_bg_oneshot(&self) -> bool {
+    pub(crate) fn has_bg_oneshot(&self) -> bool {
         self.rt.bg_oneshot_id.borrow().is_some()
     }
 
@@ -929,5 +1012,74 @@ impl Drop for FocusTimerSection {
     fn drop(&mut self) {
         self.rt.stop_ui_tick();
         self.rt.stop_bg_oneshot();
+        if self.rt.last_rail_badge.borrow_mut().take().is_some() {
+            notify_rail_badge_listeners(None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod rail_badge_tests {
+    use super::*;
+
+    #[test]
+    fn focus_timer_rail_badge_none_when_idle_or_paused_and_some_when_running() {
+        let t0 = Instant::now();
+        let mut st = FocusTimerState::new();
+        assert_eq!(st.rail_badge_at(t0), None);
+
+        st.start_at(t0);
+        let running = st.rail_badge_at(t0 + Duration::from_secs(65)).unwrap();
+        assert!(running.running);
+        assert!(!running.is_break);
+        assert_eq!(running.remaining_mmss, "23:55");
+
+        st.pause_at(t0 + Duration::from_secs(65));
+        assert_eq!(st.rail_badge_at(t0 + Duration::from_secs(120)), None);
+    }
+
+    #[test]
+    fn focus_timer_rail_badge_tracks_break_phase_and_resets_to_none_on_completion() {
+        let t0 = Instant::now();
+        let mut st = FocusTimerState::new();
+        st.set_preset(FocusPreset::EyeBreak);
+        st.start_at(t0);
+
+        let work = st.rail_badge_at(t0).unwrap();
+        assert!(!work.is_break);
+        assert_eq!(work.remaining_mmss, "20:00");
+
+        let break_phase = st.skip_phase_at(t0 + Duration::from_secs(10));
+        assert_eq!(break_phase, FocusPhase::Break);
+        let rest = st.rail_badge_at(t0 + Duration::from_secs(10)).unwrap();
+        assert!(rest.running);
+        assert!(rest.is_break);
+        assert_eq!(rest.remaining_mmss, "00:20");
+
+        assert!(st.advance_if_due_at(t0 + Duration::from_secs(30)).is_some());
+        assert_eq!(st.rail_badge_at(t0 + Duration::from_secs(30)), None);
+    }
+
+    #[test]
+    fn focus_timer_rail_badge_subscription_prunes_dropped_listeners() {
+        let seen = Rc::new(RefCell::new(Vec::<Option<FocusTimerRailBadge>>::new()));
+        let seen_clone = Rc::clone(&seen);
+        let sub = subscribe_rail_badge(Rc::new(move |badge| {
+            seen_clone.borrow_mut().push(badge);
+        }));
+        assert!(has_rail_badge_listeners());
+
+        let sample = FocusTimerRailBadge {
+            remaining_mmss: "10:00".to_string(),
+            is_break: false,
+            running: true,
+        };
+        notify_rail_badge_listeners(Some(sample.clone()));
+        assert_eq!(*seen.borrow(), vec![Some(sample)]);
+
+        drop(sub);
+        notify_rail_badge_listeners(None);
+        // Dropped listener must not receive updates after pruning.
+        assert_eq!(seen.borrow().len(), 1);
     }
 }

@@ -672,6 +672,8 @@ where
                     ),
                 };
             }
+            let loc = rc_coord.borrow().model.locale();
+            rc_coord.borrow().osd.show_desktop_mode("undo", loc);
             DaemonResponse::Ack {
                 message: format!("mode=undo applied={applied}"),
             }
@@ -726,6 +728,11 @@ where
                 ),
             };
         }
+        let loc = rc_coord.borrow().model.locale();
+        rc_coord
+            .borrow()
+            .osd
+            .show_desktop_mode(profile.as_slug(), loc);
         DaemonResponse::Ack {
             message: format!("mode={} applied={applied}", profile.as_slug()),
         }

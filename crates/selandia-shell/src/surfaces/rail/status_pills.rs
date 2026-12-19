@@ -15,24 +15,26 @@
 //! - 4-way `DockEdge` orientation reflow & Layer-Shell anchoring (`layout_reflow`).
 //! - Hardware telemetry cells (`telemetry`) or SNI tray icons (`sni_tray_ui`).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use gtk4::prelude::*;
 use selandia_design::tr;
-use selandia_ipc::{MediaCommand, PerfMode, ShellSurface, SurfaceAction, UiLocale};
+use selandia_ipc::{DockEdge, MediaCommand, PerfMode, ShellSurface, SurfaceAction, UiLocale};
 use selandia_sys::{
     MprisPlaybackStatus, WirelessBatteryDevice, WirelessChargingState,
 };
 use tokio::sync::mpsc::UnboundedSender;
 
+use super::islands::RailIslandHost;
 use super::layout_reflow::RailCellDims;
 use super::set_accessible_tooltip;
 use crate::state::{
     QuickDeckSection, ShellModel, UiEvent, local_clock_parts, month_en_short, weekday_short,
 };
+use crate::surfaces::quick_deck::focus_timer::{FocusTimerRailBadge, RailBadgeCallback};
 use crate::surfaces::{
     notification_bell_icon_name, perf_mode_icon_name, resolve_first_available_icon,
 };
@@ -64,17 +66,23 @@ pub(super) struct CenterZoneSection {
     pub record_pill_btn: gtk4::Button,
     pub recording_state: Rc<Cell<(bool, u64)>>,
     pub activity_capsule: gtk4::Box,
+    pub focus_timer_btn: gtk4::Button,
+    pub focus_timer_box: gtk4::Box,
+    pub focus_timer_icon: gtk4::Image,
+    pub focus_timer_label: gtk4::Label,
+    pub focus_timer_badge: Rc<RefCell<Option<FocusTimerRailBadge>>>,
     pub mpris_btn: gtk4::Button,
     pub perf_mode_badge: gtk4::Image,
     pub dnd_dot: gtk4::Image,
     pub mic_muted_dot: gtk4::Image,
     pub awake_dot: gtk4::Image,
     capsule_sig: Cell<u64>,
-    last_dnd_visible: Cell<bool>,
-    last_mic_muted_visible: Cell<bool>,
-    last_awake_visible: Cell<bool>,
-    last_perf_visible: Cell<bool>,
-    last_mpris_visible: Cell<bool>,
+    last_dnd_visible: Rc<Cell<bool>>,
+    last_mic_muted_visible: Rc<Cell<bool>>,
+    last_awake_visible: Rc<Cell<bool>>,
+    last_perf_visible: Rc<Cell<bool>>,
+    last_mpris_visible: Rc<Cell<bool>>,
+    last_focus_timer_visible: Rc<Cell<bool>>,
 }
 
 /// End-zone Quick Controls Pod and System Actions Pod widgets.
@@ -256,6 +264,37 @@ pub(super) fn build_center_zone(
     activity_capsule.set_halign(gtk4::Align::Center);
     activity_capsule.set_valign(gtk4::Align::Center);
 
+    let focus_timer_btn = gtk4::Button::new();
+    focus_timer_btn.add_css_class("nyx-pill");
+    focus_timer_btn.add_css_class("nyx-icon-btn");
+    focus_timer_btn.add_css_class("nyx-telemetry-cell");
+    focus_timer_btn.set_cursor_from_name(Some("pointer"));
+    focus_timer_btn.set_visible(false);
+    let focus_timer_box = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
+    focus_timer_box.set_halign(gtk4::Align::Center);
+    focus_timer_box.set_valign(gtk4::Align::Center);
+    let focus_timer_icon = gtk4::Image::from_icon_name(resolve_first_available_icon(&[
+        "alarm-symbolic",
+        "preferences-system-time-symbolic",
+    ]));
+    focus_timer_icon.set_pixel_size(12);
+    let focus_timer_label = gtk4::Label::new(None);
+    focus_timer_label.add_css_class("nyx-tabular");
+    focus_timer_label.add_css_class("nyx-telemetry-val");
+    focus_timer_box.append(&focus_timer_icon);
+    focus_timer_box.append(&focus_timer_label);
+    focus_timer_btn.set_child(Some(&focus_timer_box));
+    {
+        let tx = ui_tx.clone();
+        focus_timer_btn.connect_clicked(move |_| {
+            let _ = tx.send(UiEvent::Surface {
+                surface: ShellSurface::QuickDeck,
+                action: SurfaceAction::Toggle,
+            });
+        });
+    }
+    let focus_timer_badge: Rc<RefCell<Option<FocusTimerRailBadge>>> = Rc::new(RefCell::new(None));
+
     let mpris_btn = gtk4::Button::from_icon_name("media-playback-start-symbolic");
     mpris_btn.add_css_class("nyx-icon-btn");
     mpris_btn.set_cursor_from_name(Some("pointer"));
@@ -286,6 +325,7 @@ pub(super) fn build_center_zone(
     awake_dot.set_pixel_size(12);
     awake_dot.set_visible(false);
 
+    activity_capsule.append(&focus_timer_btn);
     activity_capsule.append(&mpris_btn);
     activity_capsule.append(&perf_mode_badge);
     activity_capsule.append(&dnd_dot);
@@ -303,17 +343,23 @@ pub(super) fn build_center_zone(
         record_pill_btn,
         recording_state,
         activity_capsule,
+        focus_timer_btn,
+        focus_timer_box,
+        focus_timer_icon,
+        focus_timer_label,
+        focus_timer_badge,
         mpris_btn,
         perf_mode_badge,
         dnd_dot,
         mic_muted_dot,
         awake_dot,
         capsule_sig: Cell::new(0),
-        last_dnd_visible: Cell::new(false),
-        last_mic_muted_visible: Cell::new(false),
-        last_awake_visible: Cell::new(false),
-        last_perf_visible: Cell::new(false),
-        last_mpris_visible: Cell::new(false),
+        last_dnd_visible: Rc::new(Cell::new(false)),
+        last_mic_muted_visible: Rc::new(Cell::new(false)),
+        last_awake_visible: Rc::new(Cell::new(false)),
+        last_perf_visible: Rc::new(Cell::new(false)),
+        last_mpris_visible: Rc::new(Cell::new(false)),
+        last_focus_timer_visible: Rc::new(Cell::new(false)),
     }
 }
 
@@ -656,12 +702,111 @@ impl CenterZoneSection {
     }
 
     fn update_capsule_visibility(&self) {
-        let any = self.last_mpris_visible.get()
+        let any = self.last_focus_timer_visible.get()
+            || self.last_mpris_visible.get()
             || self.last_perf_visible.get()
             || self.last_dnd_visible.get()
             || self.last_mic_muted_visible.get()
             || self.last_awake_visible.get();
         self.activity_capsule.set_visible(any);
+    }
+
+    /// Update the ambient Focus Timer pill from an explicit badge (`None` hides cleanly).
+    #[cfg(test)]
+    pub fn sync_focus_timer_badge(
+        &self,
+        badge: Option<&FocusTimerRailBadge>,
+        horizontal: bool,
+        rail_w: i32,
+        loc: UiLocale,
+    ) {
+        *self.focus_timer_badge.borrow_mut() = badge.filter(|b| b.running).cloned();
+        apply_focus_timer_badge_widgets(
+            badge,
+            horizontal,
+            rail_w,
+            loc,
+            &self.focus_timer_btn,
+            &self.focus_timer_box,
+            &self.focus_timer_icon,
+            &self.focus_timer_label,
+            &self.last_focus_timer_visible,
+            &self.activity_capsule,
+            &self.last_mpris_visible,
+            &self.last_perf_visible,
+            &self.last_dnd_visible,
+            &self.last_mic_muted_visible,
+            &self.last_awake_visible,
+        );
+    }
+
+    /// Re-render the cached Focus Timer pill after a locale, width, or 4-edge orientation change.
+    pub fn sync_focus_timer_from_cache(&self, horizontal: bool, rail_w: i32, loc: UiLocale) {
+        let cached = self.focus_timer_badge.borrow().clone();
+        apply_focus_timer_badge_widgets(
+            cached.as_ref(),
+            horizontal,
+            rail_w,
+            loc,
+            &self.focus_timer_btn,
+            &self.focus_timer_box,
+            &self.focus_timer_icon,
+            &self.focus_timer_label,
+            &self.last_focus_timer_visible,
+            &self.activity_capsule,
+            &self.last_mpris_visible,
+            &self.last_perf_visible,
+            &self.last_dnd_visible,
+            &self.last_mic_muted_visible,
+            &self.last_awake_visible,
+        );
+    }
+
+    /// Build a self-contained main-thread subscription callback for `focus_timer::subscribe_rail_badge`.
+    pub(super) fn make_focus_timer_listener(
+        &self,
+        host: RailIslandHost,
+        current_edge: Rc<Cell<DockEdge>>,
+        current_rail_w: Rc<Cell<i32>>,
+        locale: Rc<Cell<UiLocale>>,
+    ) -> RailBadgeCallback {
+        let badge_slot = Rc::clone(&self.focus_timer_badge);
+        let btn = self.focus_timer_btn.clone();
+        let inner = self.focus_timer_box.clone();
+        let icon = self.focus_timer_icon.clone();
+        let label = self.focus_timer_label.clone();
+        let last_focus = Rc::clone(&self.last_focus_timer_visible);
+        let capsule = self.activity_capsule.clone();
+        let last_mpris = Rc::clone(&self.last_mpris_visible);
+        let last_perf = Rc::clone(&self.last_perf_visible);
+        let last_dnd = Rc::clone(&self.last_dnd_visible);
+        let last_mic = Rc::clone(&self.last_mic_muted_visible);
+        let last_awake = Rc::clone(&self.last_awake_visible);
+
+        Rc::new(move |badge: Option<FocusTimerRailBadge>| {
+            let prev_vis = last_focus.get();
+            *badge_slot.borrow_mut() = badge.as_ref().filter(|b| b.running).cloned();
+            apply_focus_timer_badge_widgets(
+                badge.as_ref(),
+                current_edge.get().is_horizontal(),
+                current_rail_w.get(),
+                locale.get(),
+                &btn,
+                &inner,
+                &icon,
+                &label,
+                &last_focus,
+                &capsule,
+                &last_mpris,
+                &last_perf,
+                &last_dnd,
+                &last_mic,
+                &last_awake,
+            );
+            if prev_vis != last_focus.get() {
+                host.sync_dynamic_offsets();
+            }
+        })
     }
 
     pub fn sync_activity_capsule(&self, model: &ShellModel, loc: UiLocale) {
@@ -1153,6 +1298,93 @@ pub(super) fn render_recording_pill(
         record_pill_btn.add_css_class("pulsing");
     }
     record_pill_btn.set_visible(true);
+}
+
+/// Strictly single-language tooltip copy for the ambient `Nyx Rail` Focus Timer pill.
+pub(super) fn format_focus_timer_rail_tooltip(badge: &FocusTimerRailBadge, loc: UiLocale) -> String {
+    match (badge.is_break, loc) {
+        (false, UiLocale::ZhCn) => {
+            format!("专注计时 · 剩余 {} · 点击打开快捷控制舱", badge.remaining_mmss)
+        }
+        (true, UiLocale::ZhCn) => {
+            format!("休息计时 · 剩余 {} · 点击打开快捷控制舱", badge.remaining_mmss)
+        }
+        (false, UiLocale::EnUs) => {
+            format!("Focus timer · {} left · Click for Quick Deck", badge.remaining_mmss)
+        }
+        (true, UiLocale::EnUs) => {
+            format!("Break timer · {} left · Click for Quick Deck", badge.remaining_mmss)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_focus_timer_badge_widgets(
+    badge: Option<&FocusTimerRailBadge>,
+    horizontal: bool,
+    rail_w: i32,
+    loc: UiLocale,
+    btn: &gtk4::Button,
+    inner: &gtk4::Box,
+    icon: &gtk4::Image,
+    label: &gtk4::Label,
+    last_focus_visible: &Cell<bool>,
+    capsule: &gtk4::Box,
+    last_mpris_visible: &Cell<bool>,
+    last_perf_visible: &Cell<bool>,
+    last_dnd_visible: &Cell<bool>,
+    last_mic_muted_visible: &Cell<bool>,
+    last_awake_visible: &Cell<bool>,
+) {
+    let active_badge = badge.filter(|b| b.running);
+    let Some(b) = active_badge else {
+        btn.set_visible(false);
+        btn.remove_css_class("active");
+        btn.remove_css_class("warn");
+        btn.set_tooltip_text(None);
+        last_focus_visible.set(false);
+        let any = last_mpris_visible.get()
+            || last_perf_visible.get()
+            || last_dnd_visible.get()
+            || last_mic_muted_visible.get()
+            || last_awake_visible.get();
+        capsule.set_visible(any);
+        return;
+    };
+
+    let icon_name = if b.is_break {
+        resolve_first_available_icon(&[
+            "preferences-desktop-display-symbolic",
+            "weather-clear-symbolic",
+        ])
+    } else {
+        resolve_first_available_icon(&["alarm-symbolic", "preferences-system-time-symbolic"])
+    };
+    icon.set_icon_name(Some(icon_name));
+    label.set_text(&b.remaining_mmss);
+    inner.set_orientation(if horizontal {
+        gtk4::Orientation::Horizontal
+    } else {
+        gtk4::Orientation::Vertical
+    });
+    inner.set_spacing(if horizontal { 4 } else { 1 });
+    let dims = RailCellDims::for_rail(rail_w);
+    btn.set_size_request(
+        if horizontal { -1 } else { dims.pod_btn_dim },
+        if horizontal { dims.pod_btn_dim } else { -1 },
+    );
+
+    if b.is_break {
+        btn.remove_css_class("active");
+        btn.add_css_class("warn");
+    } else {
+        btn.remove_css_class("warn");
+        btn.add_css_class("active");
+    }
+    set_accessible_tooltip(btn, &format_focus_timer_rail_tooltip(b, loc));
+    btn.set_visible(true);
+    last_focus_visible.set(true);
+    capsule.set_visible(true);
 }
 
 fn format_wireless_device_tooltip_line(dev: &WirelessBatteryDevice, loc: UiLocale) -> String {
