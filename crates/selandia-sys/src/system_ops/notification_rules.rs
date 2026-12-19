@@ -842,9 +842,376 @@ impl NotificationRuleEngine {
     }
 }
 
+/// Escape regex metacharacters so an arbitrary application name matches literally inside
+/// [`CompiledPattern`] without triggering syntax errors or unintended wildcards.
+pub fn escape_regex_literal(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        if matches!(
+            ch,
+            '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '^' | '$' | '|'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Build a deterministic, collision-resistant rule ID for silencing a specific `app_name`.
+pub fn silence_app_rule_id(app_name: &str) -> String {
+    let trimmed = app_name.trim();
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    let mut has_non_ascii = false;
+    for ch in trimmed.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else {
+            if !ch.is_ascii() {
+                has_non_ascii = true;
+            }
+            if !prev_dash && !slug.is_empty() {
+                slug.push('-');
+                prev_dash = true;
+            }
+        }
+    }
+    let slug = slug.trim_matches('-');
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in trimmed.to_lowercase().as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    if slug.is_empty() {
+        format!("silence-app-{h:08x}")
+    } else if has_non_ascii {
+        format!("silence-app-{slug}-{:06x}", h & 0x00ff_ffff)
+    } else {
+        format!("silence-app-{slug}")
+    }
+}
+
+/// Construct a [`NotificationRule`] that mutes popups for `app_name` while still archiving
+/// notifications in the drawer (`NotificationRuleAction::MuteToDrawer`).
+pub fn build_silence_app_rule(app_name: &str) -> Result<NotificationRule, SystemOpsError> {
+    let trimmed = app_name.trim();
+    if trimmed.is_empty() {
+        return Err(SystemOpsError::Validation(
+            "cannot silence an empty application name".to_string(),
+        ));
+    }
+    let pat = format!("^(?i)(?:{})$", escape_regex_literal(trimmed));
+    validate_notification_regex(&pat).map_err(SystemOpsError::Validation)?;
+    Ok(NotificationRule {
+        id: silence_app_rule_id(trimmed),
+        name: trimmed.to_string(),
+        enabled: true,
+        app_name_regex: Some(pat),
+        summary_regex: None,
+        body_regex: None,
+        category_regex: None,
+        desktop_entry_regex: None,
+        urgency_regex: None,
+        action: NotificationRuleAction::MuteToDrawer,
+    })
+}
+
+/// Idempotently upsert a 1-click "Silence app" (`MuteToDrawer`) rule into `rules`.
+///
+/// If a rule with the same deterministic ID or exact normalized `app_name_regex` already exists,
+/// it is updated in place (`enabled = true`, `action = MuteToDrawer`) instead of creating duplicates.
+pub fn upsert_silence_app_rule(
+    rules: &mut Vec<NotificationRule>,
+    app_name: &str,
+) -> Result<NotificationRule, SystemOpsError> {
+    let candidate = build_silence_app_rule(app_name)?;
+    if let Some(existing) = rules.iter_mut().find(|r| {
+        r.id == candidate.id
+            || (r.summary_regex.is_none()
+                && r.body_regex.is_none()
+                && r.category_regex.is_none()
+                && r.desktop_entry_regex.is_none()
+                && r.urgency_regex.is_none()
+                && r.app_name_regex
+                    .as_deref()
+                    .is_some_and(|p| p == candidate.app_name_regex.as_deref().unwrap_or("")))
+    }) {
+        existing.enabled = true;
+        existing.action = NotificationRuleAction::MuteToDrawer;
+        existing.app_name_regex.clone_from(&candidate.app_name_regex);
+        if existing.name.trim().is_empty() {
+            existing.name.clone_from(&candidate.name);
+        }
+        return Ok(existing.clone());
+    }
+    rules.push(candidate.clone());
+    Ok(candidate)
+}
+
+/// Load notification rules from `store`/`json_path`, upsert a `MuteToDrawer` rule for `app_name`,
+/// and persist atomically to both targets provided.
+pub fn silence_app_in_store(
+    app_name: &str,
+    store: Option<&mut StateStore>,
+    json_path: Option<&Path>,
+) -> Result<NotificationRule, SystemOpsError> {
+    let engine = NotificationRuleEngine::load(store.as_deref(), json_path);
+    let mut list = engine.rules();
+    let rule = upsert_silence_app_rule(&mut list, app_name)?;
+    NotificationRuleEngine::new(list).save(store, json_path)?;
+    Ok(rule)
+}
+
+/// Convenience helper for background tasks: upsert a `MuteToDrawer` rule for `app_name` in the
+/// default `StateStore` SQLite DB and `$XDG_STATE_HOME/selandia-niri/notification_rules.json`.
+pub fn silence_app_default(app_name: &str) -> Result<NotificationRule, SystemOpsError> {
+    let mut store = StateStore::open_wal(crate::db::default_state_db_path()).ok();
+    let json_path = NotificationRuleEngine::default_json_path();
+    silence_app_in_store(app_name, store.as_mut(), Some(&json_path))
+}
+
+const MAX_DND_SCHEDULE_BYTES: u64 = 64 * 1024;
+
+fn default_quiet_start_min() -> u16 {
+    23 * 60
+}
+
+fn default_quiet_end_min() -> u16 {
+    8 * 60
+}
+
+/// Fault-isolated quiet-hours schedule configuration persisted in `dnd_schedule.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DndScheduleConfig {
+    #[serde(default)]
+    pub quiet_hours_enabled: bool,
+    /// Daily start time as minutes past midnight in `[0, 1439]` (default `23:00` = `1380`).
+    #[serde(default = "default_quiet_start_min")]
+    pub start_minute: u16,
+    /// Daily end time as minutes past midnight in `[0, 1439]` (default `08:00` = `480`).
+    #[serde(default = "default_quiet_end_min")]
+    pub end_minute: u16,
+}
+
+impl Default for DndScheduleConfig {
+    fn default() -> Self {
+        Self {
+            quiet_hours_enabled: false,
+            start_minute: default_quiet_start_min(),
+            end_minute: default_quiet_end_min(),
+        }
+    }
+}
+
+impl DndScheduleConfig {
+    /// Clamp minute fields into `[0, 1439]`.
+    pub fn sanitized(mut self) -> Self {
+        self.start_minute = self.start_minute.min(1439);
+        self.end_minute = self.end_minute.min(1439);
+        self
+    }
+
+    /// Return `true` when `minute_of_day` falls inside the active quiet-hours window.
+    ///
+    /// Properly handles midnight wrap-around (`start_minute > end_minute`, e.g. `23:00..08:00`).
+    /// Zero-length windows (`start_minute == end_minute`) evaluate to `false`.
+    pub fn is_quiet_at_minute(&self, minute_of_day: u16) -> bool {
+        if !self.quiet_hours_enabled {
+            return false;
+        }
+        let m = minute_of_day % 1440;
+        let s = self.start_minute.min(1439);
+        let e = self.end_minute.min(1439);
+        if s == e {
+            false
+        } else if s < e {
+            m >= s && m < e
+        } else {
+            m >= s || m < e
+        }
+    }
+}
+
+/// Default path for the fault-isolated quiet-hours configuration file.
+pub fn default_dnd_schedule_path() -> PathBuf {
+    state_root_dir().join("dnd_schedule.json")
+}
+
+/// Load [`DndScheduleConfig`] from `path`, safely degrading to defaults on missing, unreadable,
+/// oversized, or corrupt JSON files.
+pub fn load_dnd_schedule_from(path: &Path) -> DndScheduleConfig {
+    let Ok(meta) = fs::metadata(path) else {
+        return DndScheduleConfig::default();
+    };
+    if !meta.is_file() || meta.len() > MAX_DND_SCHEDULE_BYTES {
+        return DndScheduleConfig::default();
+    }
+    let Ok(bytes) = fs::read(path) else {
+        return DndScheduleConfig::default();
+    };
+    serde_json::from_slice::<DndScheduleConfig>(&bytes)
+        .map(DndScheduleConfig::sanitized)
+        .unwrap_or_default()
+}
+
+/// Atomically persist [`DndScheduleConfig`] to `path` with owner-only `0600` permissions.
+pub fn save_dnd_schedule_to(path: &Path, cfg: &DndScheduleConfig) -> Result<(), SystemOpsError> {
+    let clean = cfg.clone().sanitized();
+    let mut bytes = serde_json::to_vec_pretty(&clean)?;
+    bytes.push(b'\n');
+    atomic_write_file(path, &bytes, 0o600)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn silence_app_upsert_escapes_metachars_and_is_idempotent() {
+        let mut rules = Vec::new();
+        let r1 = upsert_silence_app_rule(&mut rules, "Visual Studio (Code)").unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(r1.action, NotificationRuleAction::MuteToDrawer);
+
+        // Repeated upsert (even different casing) updates in place instead of duplicating.
+        let mut disabled = rules.clone();
+        disabled[0].enabled = false;
+        disabled[0].action = NotificationRuleAction::ShowNormal;
+        let r2 = upsert_silence_app_rule(&mut disabled, "visual studio (code)").unwrap();
+        assert_eq!(disabled.len(), 1);
+        assert!(r2.enabled);
+        assert_eq!(r2.action, NotificationRuleAction::MuteToDrawer);
+
+        // Empty / whitespace-only app names are rejected cleanly.
+        assert!(upsert_silence_app_rule(&mut rules, "   ").is_err());
+
+        // Distinct non-ASCII app names get distinct IDs.
+        let zh1 = silence_app_rule_id("微信");
+        let zh2 = silence_app_rule_id("企业微信");
+        assert_ne!(zh1, zh2);
+    }
+
+    #[test]
+    fn silence_app_in_store_persists_and_mutes_only_target_app() {
+        let dir = std::env::temp_dir().join(format!(
+            "selandia-notif-rule-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let json_path = dir.join("notification_rules.json");
+        let mut store = StateStore::open_in_memory().unwrap();
+
+        silence_app_in_store("app.chat+v2", Some(&mut store), Some(&json_path)).unwrap();
+        let engine = NotificationRuleEngine::load(Some(&store), Some(&json_path));
+
+        let muted = engine.evaluate(&NotificationEvalInput {
+            app_name: "App.Chat+V2",
+            summary: "Ping",
+            body: "Hi",
+            category: "",
+            desktop_entry: "",
+            urgency: 1,
+        });
+        assert!(!muted.show_popup && muted.archive_to_drawer);
+
+        // Regex metachars must NOT match arbitrary characters (`appXchatYv2`).
+        let unrelated = engine.evaluate(&NotificationEvalInput {
+            app_name: "appXchatYv2",
+            summary: "Ping",
+            body: "Hi",
+            category: "",
+            desktop_entry: "",
+            urgency: 1,
+        });
+        assert!(unrelated.show_popup && unrelated.archive_to_drawer);
+
+        // Second silence call for same app keeps total rule count at 1.
+        silence_app_in_store("app.chat+v2", Some(&mut store), Some(&json_path)).unwrap();
+        assert_eq!(
+            NotificationRuleEngine::load(Some(&store), Some(&json_path))
+                .rules()
+                .len(),
+            1
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dnd_schedule_handles_midnight_wrap_and_corrupt_json() {
+        // Midnight wrap-around: 23:00..08:00
+        let night = DndScheduleConfig {
+            quiet_hours_enabled: true,
+            start_minute: 23 * 60,
+            end_minute: 8 * 60,
+        };
+        assert!(night.is_quiet_at_minute(23 * 60));
+        assert!(night.is_quiet_at_minute(23 * 60 + 59));
+        assert!(night.is_quiet_at_minute(0));
+        assert!(night.is_quiet_at_minute(7 * 60 + 59));
+        assert!(!night.is_quiet_at_minute(8 * 60));
+        assert!(!night.is_quiet_at_minute(12 * 60));
+        assert!(!night.is_quiet_at_minute(22 * 60 + 59));
+
+        // Same-day window: 09:00..17:00
+        let day = DndScheduleConfig {
+            quiet_hours_enabled: true,
+            start_minute: 9 * 60,
+            end_minute: 17 * 60,
+        };
+        assert!(!day.is_quiet_at_minute(8 * 60 + 59));
+        assert!(day.is_quiet_at_minute(9 * 60));
+        assert!(day.is_quiet_at_minute(16 * 60 + 59));
+        assert!(!day.is_quiet_at_minute(17 * 60));
+
+        // Zero-length or disabled window is always inactive.
+        assert!(
+            !DndScheduleConfig {
+                quiet_hours_enabled: true,
+                start_minute: 600,
+                end_minute: 600,
+            }
+            .is_quiet_at_minute(600)
+        );
+        assert!(
+            !DndScheduleConfig {
+                quiet_hours_enabled: false,
+                start_minute: 23 * 60,
+                end_minute: 8 * 60,
+            }
+            .is_quiet_at_minute(0)
+        );
+
+        // Missing, corrupt, and oversized files safely fall back to default.
+        let dir = std::env::temp_dir().join(format!("selandia-dnd-sched-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("dnd_schedule.json");
+        assert_eq!(load_dnd_schedule_from(&path), DndScheduleConfig::default());
+
+        fs::write(&path, "{not valid json!!!").unwrap();
+        assert_eq!(load_dnd_schedule_from(&path), DndScheduleConfig::default());
+
+        // Atomic save sanitizes out-of-range minutes and round-trips cleanly.
+        let cfg = DndScheduleConfig {
+            quiet_hours_enabled: true,
+            start_minute: 9999,
+            end_minute: 420,
+        };
+        save_dnd_schedule_to(&path, &cfg).unwrap();
+        let loaded = load_dnd_schedule_from(&path);
+        assert!(loaded.quiet_hours_enabled);
+        assert_eq!(loaded.start_minute, 1439);
+        assert_eq!(loaded.end_minute, 420);
+
+        let big = vec![b' '; (MAX_DND_SCHEDULE_BYTES + 16) as usize];
+        fs::write(&path, big).unwrap();
+        assert_eq!(load_dnd_schedule_from(&path), DndScheduleConfig::default());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn swaync_notification_rule_engine_regex_persistence_and_notempty_work() {
