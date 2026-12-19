@@ -152,7 +152,7 @@ pub struct WallpaperSurface {
     texture_cache: Rc<RefCell<Vec<(String, gdk4::Texture)>>>,
     display_prefs: Rc<RefCell<WallpaperDisplayPrefs>>,
     last_path: Option<String>,
-    using_procedural: bool,
+    using_procedural: Rc<Cell<bool>>,
 }
 
 impl WallpaperSurface {
@@ -215,7 +215,7 @@ impl WallpaperSurface {
             texture_cache: Rc::new(RefCell::new(Vec::with_capacity(MAX_WALLPAPER_CACHE))),
             display_prefs: Rc::new(RefCell::new(initial_display)),
             last_path: None,
-            using_procedural: true,
+            using_procedural: Rc::new(Cell::new(true)),
         };
         surface.apply_wallpaper(model.snapshot.wallpaper_path.as_deref(), &model.theme, false);
         surface
@@ -230,7 +230,7 @@ impl WallpaperSurface {
     }
 
     pub fn is_using_procedural(&self) -> bool {
-        self.using_procedural
+        self.using_procedural.get()
     }
 
     pub fn has_active_paintable(&self) -> bool {
@@ -256,7 +256,7 @@ impl WallpaperSurface {
         self.pic_b.set_paintable(gdk4::Paintable::NONE);
         self.texture_cache.borrow_mut().clear();
         self.last_path = None;
-        self.using_procedural = true;
+        self.using_procedural.set(true);
         if self.window.is_visible() {
             self.window.set_visible(false);
         }
@@ -282,7 +282,7 @@ impl WallpaperSurface {
     pub fn apply_wallpaper(&mut self, path: Option<&str>, theme: &ResolvedTheme, animate: bool) {
         if path.is_some()
             && self.last_path.as_deref() == path
-            && !self.using_procedural
+            && !self.using_procedural.get()
             && self.has_active_paintable()
         {
             return;
@@ -308,7 +308,7 @@ impl WallpaperSurface {
                 .find(|(k, _)| k == p_str)
                 .map(|(_, t)| t.clone())
             {
-                self.using_procedural = false;
+                self.using_procedural.set(false);
                 let wrapped = AdaptedWallpaperPaintable::new(
                     cached_tex,
                     self.display_prefs.borrow().clone(),
@@ -346,14 +346,13 @@ impl WallpaperSurface {
                 };
                 active_pic.set_paintable(Some(&wrapped));
             }
-            self.using_procedural = false;
-
             let path_owned = p_str.to_string();
             let stack = self.stack.clone();
             let pic_a = self.pic_a.clone();
             let pic_b = self.pic_b.clone();
             let active_slot = Rc::clone(&self.active_slot_is_a);
             let load_seq_ref = Rc::clone(&self.load_seq);
+            let proc_ref = Rc::clone(&self.using_procedural);
             let cache_ref = Rc::clone(&self.texture_cache);
             let prefs_ref = Rc::clone(&self.display_prefs);
             let fallback_theme = theme.clone();
@@ -381,6 +380,7 @@ impl WallpaperSurface {
                         }
                         cache.push((path_owned, tex.clone()));
                     }
+                    proc_ref.set(false);
                     let wrapped =
                         AdaptedWallpaperPaintable::new(tex, cur_prefs, fallback_bg, false);
                     commit_paintable_swap(
@@ -394,6 +394,7 @@ impl WallpaperSurface {
                         duration_ms,
                     );
                 } else {
+                    proc_ref.set(true);
                     let fallback =
                         build_procedural_backdrop_texture(&fallback_theme).upcast::<gdk4::Texture>();
                     let wrapped =
@@ -413,7 +414,7 @@ impl WallpaperSurface {
             return;
         }
 
-        self.using_procedural = true;
+        self.using_procedural.set(true);
         let fallback = build_procedural_backdrop_texture(theme).upcast::<gdk4::Texture>();
         let wrapped = AdaptedWallpaperPaintable::new(
             fallback,

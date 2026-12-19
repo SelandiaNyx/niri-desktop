@@ -170,8 +170,12 @@ pub(crate) fn read_existing_non_symlink(path: &Path) -> Result<Option<String>, D
     }
 }
 
-/// Reject writing if `path` itself, its parent directory, or any existing ancestor directory is a
-/// symbolic link (preventing symlink traversal attacks anywhere along the target chain).
+/// Reject writing if `path` itself or its immediate parent directory is a symbolic link, OR if
+/// any higher ancestor directory is a symbolic link NOT owned by the current effective UID.
+///
+/// Allowing UID-owned higher ancestor symlinks preserves legitimate dotfiles/Stow/repo layouts
+/// (e.g. `~/.config/niri -> ~/.../niri`) while still blocking leaf/parent swaps and foreign-UID
+/// symlink traversal attacks.
 pub(crate) fn reject_if_symlink_target(path: &Path) -> Result<(), DesignWriteError> {
     if let Ok(meta) = fs::symlink_metadata(path)
         && meta.file_type().is_symlink()
@@ -182,16 +186,24 @@ pub(crate) fn reject_if_symlink_target(path: &Path) -> Result<(), DesignWriteErr
         path: path.to_path_buf(),
         source: io::Error::new(io::ErrorKind::InvalidInput, "missing parent directory"),
     })?;
+    if let Ok(pmeta) = fs::symlink_metadata(parent)
+        && pmeta.file_type().is_symlink()
+    {
+        return Err(DesignWriteError::SymlinkRejected(parent.to_path_buf()));
+    }
+    use std::os::unix::fs::MetadataExt;
+    let current_uid = fs::metadata("/proc/self").ok().map(|m| m.uid());
     let mut cursor = parent;
-    loop {
-        if let Ok(pmeta) = fs::symlink_metadata(cursor)
-            && pmeta.file_type().is_symlink()
+    while let Some(next) = cursor.parent() {
+        if next == cursor || next.as_os_str().is_empty() {
+            break;
+        }
+        cursor = next;
+        if let Ok(ameta) = fs::symlink_metadata(cursor)
+            && ameta.file_type().is_symlink()
+            && current_uid.is_none_or(|uid| ameta.uid() != uid)
         {
             return Err(DesignWriteError::SymlinkRejected(cursor.to_path_buf()));
-        }
-        match cursor.parent() {
-            Some(next) if next != cursor && !next.as_os_str().is_empty() => cursor = next,
-            _ => break,
         }
     }
     Ok(())
@@ -321,10 +333,22 @@ mod tests {
 
         let dir_link = sandbox.join("dir-link");
         std::os::unix::fs::symlink(sandbox.join("a"), &dir_link).unwrap();
+        // Immediate parent symlink is still rejected.
         assert!(matches!(
             atomic_write_text(&dir_link.join("child.conf"), "x"),
             Err(DesignWriteError::SymlinkRejected(_))
         ));
+        // Higher UID-owned ancestor symlink (e.g. `~/.config/niri -> <repo>/niri`) MUST succeed
+        // when the immediate parent dir (`b`) and target leaf (`theme.kdl`) are real entries.
+        let ancestor_target = dir_link.join("b/via-ancestor.conf");
+        atomic_write_text(&ancestor_target, "ok = true\n")
+            .expect("UID-owned ancestor symlink must be permitted for Stow/repo dotfiles");
+        assert_eq!(
+            read_existing_non_symlink(&ancestor_target)
+                .unwrap()
+                .as_deref(),
+            Some("ok = true\n")
+        );
 
         let _ = fs::remove_dir_all(&sandbox);
     }

@@ -544,15 +544,36 @@ impl OmniRaySurface {
                 }
 
                 if keyval == gdk4::Key::Tab || keyval == gdk4::Key::ISO_Left_Tab {
-                    if !ctrl && !shift && keyval == gdk4::Key::Tab {
-                        // Allow Tab to enter preview pane action/swatch buttons when present
-                        // instead of trapping keyboard-only users out of copy controls.
-                        if let Some(btn) = find_first_focusable_button(&preview_ref) {
-                            let _ = btn.grab_focus();
-                            return glib::Propagation::Stop;
+                    let backward = shift || keyval == gdk4::Key::ISO_Left_Tab;
+                    if !ctrl && !alt {
+                        let btns = collect_focusable_buttons(&preview_ref);
+                        if !btns.is_empty() {
+                            let focused_idx = GtkWindowExt::focus(&win_ref).and_then(|f| {
+                                btns.iter().position(|b| {
+                                    f == *b.upcast_ref::<gtk4::Widget>() || f.is_ancestor(b)
+                                })
+                            });
+                            if let Some(pos) = focused_idx {
+                                // Step cleanly across all preview buttons, wrapping back to search entry.
+                                if backward {
+                                    if pos > 0 {
+                                        let _ = btns[pos - 1].grab_focus();
+                                    } else {
+                                        let _ = entry_ref.grab_focus();
+                                    }
+                                } else if pos + 1 < btns.len() {
+                                    let _ = btns[pos + 1].grab_focus();
+                                } else {
+                                    let _ = entry_ref.grab_focus();
+                                }
+                                return glib::Propagation::Stop;
+                            } else if !backward {
+                                let _ = btns[0].grab_focus();
+                                return glib::Propagation::Stop;
+                            }
                         }
                     }
-                    let next_m = if shift || keyval == gdk4::Key::ISO_Left_Tab {
+                    let next_m = if backward {
                         mode_ref.get().prev()
                     } else {
                         mode_ref.get().next()
@@ -1343,25 +1364,25 @@ fn activate_omni_item(
     }
 }
 
-fn find_first_focusable_button(root: &impl IsA<gtk4::Widget>) -> Option<gtk4::Button> {
-    fn walk(w: &gtk4::Widget) -> Option<gtk4::Button> {
+fn collect_focusable_buttons(root: &impl IsA<gtk4::Widget>) -> Vec<gtk4::Button> {
+    fn walk(w: &gtk4::Widget, out: &mut Vec<gtk4::Button>) {
         if let Ok(btn) = w.clone().downcast::<gtk4::Button>()
             && btn.is_visible()
             && btn.is_sensitive()
             && btn.is_focusable()
         {
-            return Some(btn);
+            out.push(btn);
+            return;
         }
         let mut child = w.first_child();
         while let Some(c) = child {
-            if let Some(hit) = walk(&c) {
-                return Some(hit);
-            }
+            walk(&c, out);
             child = c.next_sibling();
         }
-        None
     }
-    walk(root.as_ref())
+    let mut out = Vec::new();
+    walk(root.as_ref(), &mut out);
+    out
 }
 
 #[cfg(test)]

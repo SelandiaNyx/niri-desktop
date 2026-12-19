@@ -113,8 +113,10 @@ pub(super) struct RailIslandHost {
     pub has_running_apps: Rc<Cell<bool>>,
     pub has_telemetry_or_tray: Rc<Cell<bool>>,
     pub rail_visible: Rc<Cell<bool>>,
-    /// Monotonic generation cancelling stale deferred island hides/remaps on rapid hot-switches.
-    layout_gen: Rc<Cell<u64>>,
+    /// Monotonic generation cancelling stale deferred edge/style remaps ONLY on layout changes.
+    remap_gen: Rc<Cell<u64>>,
+    /// Per-island monotonic generations cancelling stale deferred hides without aborting remaps.
+    hide_gens: [Rc<Cell<u64>>; 5],
 }
 
 impl RailIslandHost {
@@ -252,7 +254,8 @@ impl RailIslandHost {
             has_running_apps: Rc::new(Cell::new(false)),
             has_telemetry_or_tray: Rc::new(Cell::new(true)),
             rail_visible: Rc::new(Cell::new(true)),
-            layout_gen: Rc::new(Cell::new(0)),
+            remap_gen: Rc::new(Cell::new(0)),
+            hide_gens: std::array::from_fn(|_| Rc::new(Cell::new(0))),
         };
 
         // Wire reactive `GdkSurface::connect_layout` on `nav_window`, `center_window`, and
@@ -478,30 +481,42 @@ impl RailIslandHost {
         }
     }
 
-    fn bump_layout_gen(&self) -> u64 {
-        let next = self.layout_gen.get().wrapping_add(1);
-        self.layout_gen.set(next);
+    fn bump_remap_gen(&self) -> u64 {
+        let next = self.remap_gen.get().wrapping_add(1);
+        self.remap_gen.set(next);
         next
     }
 
-    fn defer_hide_island(&self, win: &gtk4::ApplicationWindow, layout_id: u64) {
-        if !win.is_visible() {
-            return;
-        }
-        let gen_ref = Rc::clone(&self.layout_gen);
-        unmap_window_when_frame_idle(win.clone(), move || gen_ref.get() == layout_id, || {});
+    fn island_hide_gen(&self, idx: usize) -> &Rc<Cell<u64>> {
+        &self.hide_gens[idx]
     }
 
-    fn defer_remap_island(&self, win: &gtk4::ApplicationWindow, layout_id: u64) {
+    fn bump_hide_gen(&self, idx: usize) -> u64 {
+        let slot = self.island_hide_gen(idx);
+        let next = slot.get().wrapping_add(1);
+        slot.set(next);
+        next
+    }
+
+    fn defer_hide_island(&self, idx: usize, win: &gtk4::ApplicationWindow) {
         if !win.is_visible() {
             return;
         }
-        let gen_ref = Rc::clone(&self.layout_gen);
+        let hide_id = self.bump_hide_gen(idx);
+        let gen_ref = Rc::clone(self.island_hide_gen(idx));
+        unmap_window_when_frame_idle(win.clone(), move || gen_ref.get() == hide_id, || {});
+    }
+
+    fn defer_remap_island(&self, win: &gtk4::ApplicationWindow, remap_id: u64) {
+        if !win.is_visible() {
+            return;
+        }
+        let gen_ref = Rc::clone(&self.remap_gen);
         let win_remap = win.clone();
         let host_remap = self.clone();
         unmap_window_when_frame_idle(
             win.clone(),
-            move || gen_ref.get() == layout_id,
+            move || gen_ref.get() == remap_id,
             move || {
                 if host_remap.rail_visible.get() {
                     win_remap.set_visible(true);
@@ -522,7 +537,7 @@ impl RailIslandHost {
         island_gap: i32,
         remap_for_layout_change: bool,
     ) {
-        let layout_id = self.bump_layout_gen();
+        let remap_id = self.bump_remap_gen();
         self.active_style.set(style);
         self.active_edge.set(edge);
         self.active_inset.set(inset);
@@ -643,12 +658,12 @@ impl RailIslandHost {
                 }
 
                 self.sync_dynamic_offsets();
-                self.sync_visibility_with_gen(layout_id);
+                self.sync_visibility();
 
                 if remap_for_layout_change {
                     for win in self.all_windows() {
                         if win.is_visible() {
-                            self.defer_remap_island(win, layout_id);
+                            self.defer_remap_island(win, remap_id);
                         }
                     }
                 }
@@ -656,13 +671,13 @@ impl RailIslandHost {
             RailStyle::UnifiedSpine => {
                 // Frame-clock-safe hide for the 4 secondary island windows; stretch `nav_window`
                 // (`selandia-rail`) along all 3 edges.
-                for secondary in [
-                    &self.apps_window,
-                    &self.center_window,
-                    &self.telemetry_window,
-                    &self.end_window,
+                for (idx, secondary) in [
+                    (1, &self.apps_window),
+                    (2, &self.center_window),
+                    (3, &self.telemetry_window),
+                    (4, &self.end_window),
                 ] {
-                    self.defer_hide_island(secondary, layout_id);
+                    self.defer_hide_island(idx, secondary);
                 }
                 self.nav_window.set_default_size(
                     if horizontal { 0 } else { rail_w },
@@ -712,7 +727,7 @@ impl RailIslandHost {
                 }
 
                 if remap_for_layout_change && self.nav_window.is_visible() {
-                    self.defer_remap_island(&self.nav_window, layout_id);
+                    self.defer_remap_island(&self.nav_window, remap_id);
                 }
             }
         }
@@ -751,17 +766,12 @@ impl RailIslandHost {
     /// Synchronize visibility of all 5 island windows with `rail_visible`, `active_style`, and
     /// elastic content flags (`has_running_apps`, `has_telemetry_or_tray`).
     pub fn sync_visibility(&self) {
-        let layout_id = self.bump_layout_gen();
-        self.sync_visibility_with_gen(layout_id);
-    }
-
-    fn sync_visibility_with_gen(&self, layout_id: u64) {
         let vis = self.rail_visible.get();
         if !vis {
-            for win in self.all_windows() {
+            for (idx, win) in self.all_windows().into_iter().enumerate() {
                 // Skip if the window is already retiring (opacity 0.0 via `BarToggle`'s deferred unmap).
                 if win.is_visible() && win.opacity() > 0.01 {
-                    self.defer_hide_island(win, layout_id);
+                    self.defer_hide_island(idx, win);
                 }
             }
             return;
@@ -769,6 +779,7 @@ impl RailIslandHost {
 
         match self.active_style.get() {
             RailStyle::FloatingIslands => {
+                self.bump_hide_gen(0);
                 self.nav_window.set_opacity(1.0);
                 self.nav_window.set_can_target(true);
                 if !self.nav_window.is_visible() {
@@ -777,15 +788,17 @@ impl RailIslandHost {
 
                 let show_apps = self.has_running_apps.get();
                 if show_apps {
+                    self.bump_hide_gen(1);
                     self.apps_window.set_opacity(1.0);
                     self.apps_window.set_can_target(true);
                     if !self.apps_window.is_visible() {
                         self.apps_window.set_visible(true);
                     }
                 } else {
-                    self.defer_hide_island(&self.apps_window, layout_id);
+                    self.defer_hide_island(1, &self.apps_window);
                 }
 
+                self.bump_hide_gen(2);
                 self.center_window.set_opacity(1.0);
                 self.center_window.set_can_target(true);
                 if !self.center_window.is_visible() {
@@ -794,15 +807,17 @@ impl RailIslandHost {
 
                 let show_tele = self.has_telemetry_or_tray.get();
                 if show_tele {
+                    self.bump_hide_gen(3);
                     self.telemetry_window.set_opacity(1.0);
                     self.telemetry_window.set_can_target(true);
                     if !self.telemetry_window.is_visible() {
                         self.telemetry_window.set_visible(true);
                     }
                 } else {
-                    self.defer_hide_island(&self.telemetry_window, layout_id);
+                    self.defer_hide_island(3, &self.telemetry_window);
                 }
 
+                self.bump_hide_gen(4);
                 self.end_window.set_opacity(1.0);
                 self.end_window.set_can_target(true);
                 if !self.end_window.is_visible() {
@@ -811,18 +826,19 @@ impl RailIslandHost {
                 self.sync_dynamic_offsets();
             }
             RailStyle::UnifiedSpine => {
+                self.bump_hide_gen(0);
                 self.nav_window.set_opacity(1.0);
                 self.nav_window.set_can_target(true);
                 if !self.nav_window.is_visible() {
                     self.nav_window.set_visible(true);
                 }
-                for secondary in [
-                    &self.apps_window,
-                    &self.center_window,
-                    &self.telemetry_window,
-                    &self.end_window,
+                for (idx, secondary) in [
+                    (1, &self.apps_window),
+                    (2, &self.center_window),
+                    (3, &self.telemetry_window),
+                    (4, &self.end_window),
                 ] {
-                    self.defer_hide_island(secondary, layout_id);
+                    self.defer_hide_island(idx, secondary);
                 }
             }
         }

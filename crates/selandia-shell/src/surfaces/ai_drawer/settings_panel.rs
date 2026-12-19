@@ -51,6 +51,7 @@ pub(crate) struct AiSettingsPanel {
     save_cfg_btn: gtk4::Button,
     cfg_feedback_label: gtk4::Label,
     cfg_feedback_state: Rc<RefCell<Option<CfgFeedback>>>,
+    save_notice_until: Rc<Cell<Option<std::time::Instant>>>,
     workspace_cache: Rc<RefCell<AiWorkspaceConfig>>,
 }
 
@@ -64,6 +65,7 @@ impl AiSettingsPanel {
         let loc = locale.get();
         let workspace_cache = Rc::new(RefCell::new(model.ai_workspace.clone()));
         let cfg_feedback_state: Rc<RefCell<Option<CfgFeedback>>> = Rc::new(RefCell::new(None));
+        let save_notice_until: Rc<Cell<Option<std::time::Instant>>> = Rc::new(Cell::new(None));
 
         let status_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         status_row.add_css_class("nyx-bento-card");
@@ -253,6 +255,8 @@ impl AiSettingsPanel {
             let fb_lbl = cfg_feedback_label.clone();
             let status_lbl_save = provider_status_label.clone();
             let fb_state = Rc::clone(&cfg_feedback_state);
+            let save_until_ref = Rc::clone(&save_notice_until);
+            let ws_restore = Rc::clone(&workspace_cache);
             let rev = config_revealer.clone();
             let toggle_btn = config_toggle_btn.clone();
             let toggle_icon = config_toggle_icon.clone();
@@ -313,11 +317,54 @@ impl AiSettingsPanel {
 
                 *fb_state.borrow_mut() = Some(CfgFeedback::Saved);
                 apply_cfg_feedback(&fb_lbl, Some(&CfgFeedback::Saved), cur_loc);
+                save_until_ref.set(Some(
+                    std::time::Instant::now() + std::time::Duration::from_millis(2500),
+                ));
                 status_lbl_save.set_text(tr(
                     cur_loc,
                     "接口配置已保存",
                     "Endpoint configuration saved",
                 ));
+                {
+                    let status_restore = status_lbl_save.clone();
+                    let until_restore = Rc::clone(&save_until_ref);
+                    let ws_r = Rc::clone(&ws_restore);
+                    let loc_r = Rc::clone(&loc_ref);
+                    glib::timeout_add_local_once(
+                        std::time::Duration::from_millis(2600),
+                        move || {
+                            if until_restore
+                                .get()
+                                .is_some_and(|t| std::time::Instant::now() < t)
+                            {
+                                return;
+                            }
+                            until_restore.set(None);
+                            let l = loc_r.get();
+                            if let Some(profile) = ws_r.borrow().active_profile_entry() {
+                                let pr = profile.settings.inferred_preset();
+                                let pname = preset_single_lang_label(pr, l);
+                                if l.is_zh() {
+                                    if profile.settings.model.is_empty() {
+                                        status_restore
+                                            .set_text(&format!("当前推理服务：{pname}（默认）"));
+                                    } else {
+                                        status_restore
+                                            .set_text(&format!("当前推理服务：{pname}"));
+                                    }
+                                } else {
+                                    let m = if profile.settings.model.is_empty() {
+                                        "default"
+                                    } else {
+                                        &profile.settings.model
+                                    };
+                                    status_restore
+                                        .set_text(&format!("Provider: {pname} · {m}"));
+                                }
+                            }
+                        },
+                    );
+                }
                 toggle_btn.remove_css_class("active");
                 toggle_btn.update_state(&[gtk4::accessible::State::Expanded(Some(false))]);
                 toggle_icon.set_icon_name(Some("pan-down-symbolic"));
@@ -345,6 +392,7 @@ impl AiSettingsPanel {
             save_cfg_btn,
             cfg_feedback_label,
             cfg_feedback_state,
+            save_notice_until,
             workspace_cache,
         }
     }
@@ -459,6 +507,15 @@ impl AiSettingsPanel {
             loc,
         );
 
+        // Preserve the transient "Endpoint configuration saved" banner for ~2.5s so an immediate
+        // `AiSaveWorkspaceConfig` -> `sync_from_model` roundtrip never clobbers the confirmation.
+        if self
+            .save_notice_until
+            .get()
+            .is_some_and(|until| std::time::Instant::now() < until)
+        {
+            return;
+        }
         // Keep arbitrary ASCII model identifiers out of `zh_CN` status text so strict
         // single-language copy audits remain 100% pure Chinese.
         if let Some(profile) = model.ai_workspace.active_profile_entry() {
