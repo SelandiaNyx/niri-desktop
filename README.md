@@ -13,7 +13,7 @@
 ### 1.1 自适应空间布局、通用硬件探测与 `Spatial Rail`
 - **硬件零写死与通用缩放网格（Rule 1）**：全面兼容 Intel（`xe` / `i915`）、AMD（`amdgpu`）、NVIDIA（`nvidia` / `nouveau`）单显/双显/混合显卡，兼容 Intel 混合大小核与 AMD/Intel 同构多核（含/不含 SMT/超线程），并自动适配任意分辨率、刷新率与 DPI 缩放（`1.0×` / `1.25×` / `1.5×` / `2.0×`，其中 `3840×2160 @ 1.25×` 为高刷 4K 校准参考基线）。
 - **Spatial Glass v2 光学多段悬浮岛与四向即时重排 (`Left` / `Right` / `Top` / `Bottom`)**：正式会话中默认由零 GTK 的 **`niridesk-stage --role full`** 在单一紧贴边栏表面（`niridesk-stage-rail`）上统一渲染 **5 岛悬浮架构 (`RailStyle::FloatingIslands`)** 与经典连续通栏 (`UnifiedSpine`)，内置 `dlopen` Pango/Cairo 文字图集、强制 `adaptive_fade` Squircle Snell 折射、Hash 增量 HiDPI SNI 托盘图标槽位与严格事件驱动 **Idle 0 FPS**；接管后 `niridesk-shell` 自动挂起并 `unrealize` 其 5 座 GTK4 悬浮岛（`niridesk-shell` 常驻 DMA-BUF 降至 `0`），而在 Stage 异常退出、`--ephemeral` 或设置 `NIRIDESK_DISABLE_STAGE_RAIL=1` 时无缝自动回退至 GTK4 5 岛（`niridesk-rail{,-apps,-center,-telemetry,-end}`）。支持通过 **`niridesk-ctl rail-style <floating_islands|unified_spine> [--telemetry|--no-telemetry]`** 或 Studio 外观页热切换形态，并通过 `niridesk-ctl dock-edge <left|right|top|bottom>` 实时重排四向停靠。
-- **二维空间工作区、滚轮直控、运行中应用栏与原生 SNI 系统托盘**：`Spatial Rail` 集成 Niri 工作区与横向滚动列指示点 (`WorkspaceColumnPips`)、**工作区滚轮步进 (`110ms` 节流) 与音量按钮受限滚轮步进 (`[0..=100]` / `[0..=150]`)**、`3px` Cairo 微仪表负荷条（`telemetry.rs` `set_content_height(3)`，规范/注释目标 `2px`）、多显示器热插拔自适应重绑（`Wallpaper` 与 `Rail` 随 `monitors().items-changed` 实时迁移）、实时运行窗口图标栏、原生 Freedesktop/KDE `StatusNotifierWatcher` + `com.canonical.dbusmenu` 系统托盘以及硬件录屏状态胶囊。按 `Super+J` 可一键切换沉浸自动隐藏。
+- **二维空间工作区、滚轮直控、运行中应用栏与原生 SNI 系统托盘**：`Spatial Rail` 集成 Niri 工作区与横向滚动列指示点 (`WorkspaceColumnPips`)、**工作区滚轮步进 (`110ms` 节流) 与音量按钮受限滚轮步进 (`[0..=100]` / `[0..=150]`)**、`3px` Cairo 微仪表负荷条（`telemetry.rs` `set_content_height(3)`，规范/注释目标 `2px`）、GTK4 回退层的显示器变更重绑（注：`niridesk-stage` 当前为单静态壁纸 + 单 Rail 表面 `wl_output = None`，真正的 Per-Output 多显示器 `OutputManager` 架构因待物理副屏硬件验证而暂置为 Deferred 搁置项）、实时运行窗口图标栏、原生 Freedesktop/KDE `StatusNotifierWatcher` + `com.canonical.dbusmenu` 系统托盘以及硬件录屏状态胶囊。按 `Super+J` 可一键切换沉浸自动隐藏。
 - **纯净单语界面实时切换 (`zh_CN` / `en_US`)**：全桌面图层、锁屏、登录器与 Studio 11 页（`Home` + 10 大控制域）严格遵循纯净单语排版规范（简体中文模式零冗余英文拼接，English 模式零残留汉字），支持 `niridesk-ctl locale <zh_CN|en_US|toggle>` 实时热切换。
 - **三大结构几何原型、18 套 WCAG AAA 预设与跨生态同步**：
   1. **`ArchitecturalCrisp`（建筑锐角）**：`48px` 贴边侧栏、`12/8/6/4px` 几何圆角、`1px` 细边框与 `2px` 强调脊线。
@@ -51,7 +51,7 @@ NiriDesk/
 │   ├── niridesk-stage/    # Phase 2 零 GTK / 零 libmpv / 零 tiny-skia 单 EGL/GLES 3.2 光学舞台（1.6 MiB：4K 静态壁纸 + 单边光学 Spatial Rail + Pango/Cairo dlopen 文字图集 + Hash 增量 HiDPI SNI 托盘槽 + 1/4 Dual-Kawase + 64×36 异步 PBO + 解析弹簧 + 强制 adaptive_fade Squircle Snell + 严格 Idle 0 FPS + main_device 显式验卡 + 被动 PipeWire FFT）
 │   ├── niridesk-sys/      # 全系统后端中枢：
 │   │   └── src/
-│   │       ├── system_ops/       # 模块化 6 子模块：kdl_and_prefs / notification_rules / gaming_and_affinity / storage_and_packages / config_manager (含 5 项隔离 drop-in) / health_audit (深化 Layer 6/7)
+│   │       ├── system_ops/       # 模块化 7 子模块：kdl_and_prefs / notification_rules / gaming_and_affinity / storage_and_packages / config_manager (含 5 项隔离 drop-in) / health_audit (深化 Layer 6/7) / keyring_audit (6 态密钥环解锁诊断与独立 PAM 自动解锁修复)
 │   │       ├── wallpaper_engine/ # 模块化 9 核心子模块 + tests/*：mod / state / scanner / scene_props / policies / wallpaperd_client / external_backends / mpv_ipc / controller
 │   │       ├── apps_and_store/   # 模块化 11 子模块：desktop_scanner / frecency_rank / launch_spec (通用 GPU 分流 + AppLaunchProfile) / omniray_colors / omniray_eval / state_store / tests/*
 │   │       ├── app_store_and_netsec/ # 模块化 6 子模块：catalog_store (32 款精选) / repo_upgrade / firewall_ports / account_greeter / mod / tests

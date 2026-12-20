@@ -1167,6 +1167,8 @@ pub struct RemoteSecurityReport {
     pub ufw_conf_enabled: Option<bool>,
     pub firewalld_active: bool,
     pub keyring_active: bool,
+    #[serde(default)]
+    pub keyring_audit: super::keyring_audit::KeyringAuditReport,
 }
 
 pub fn parse_ufw_conf_enabled(conf_path: &Path) -> Option<bool> {
@@ -1203,14 +1205,8 @@ pub async fn probe_remote_and_security() -> RemoteSecurityReport {
         .is_some_and(|p| !p.is_empty() && Path::new(&p).exists());
     let ufw_conf_enabled = parse_ufw_conf_enabled(Path::new("/etc/ufw/ufw.conf"));
 
-    let keyring_active = if let Ok(conn) = Connection::session().await
-        && let Ok(dbus) = zbus::fdo::DBusProxy::new(&conn).await
-        && let Ok(name) = zbus::names::BusName::try_from("org.freedesktop.secrets")
-    {
-        dbus.name_has_owner(name).await.unwrap_or(false)
-    } else {
-        false
-    };
+    let keyring_audit = super::keyring_audit::probe_keyring_audit().await;
+    let keyring_active = keyring_audit.state == super::keyring_audit::KeyringUnlockState::Unlocked;
 
     RemoteSecurityReport {
         tailscale_installed,
@@ -1221,6 +1217,7 @@ pub async fn probe_remote_and_security() -> RemoteSecurityReport {
         ufw_conf_enabled,
         firewalld_active,
         keyring_active,
+        keyring_audit,
     }
 }
 

@@ -264,10 +264,7 @@ choose_profile_interactive() {
     done
 }
 
-# Show guided bilingual suite picker when run interactively without explicit --profile or --yes.
-if ! "${profile_explicit}" && ! "${confirmed}" && [[ -t 0 && -t 1 ]]; then
-    choose_profile_interactive
-fi
+# (Interactive suite picker is invoked inside Main Flow only when executed directly.)
 
 # ------------------------------------------------------------------------------
 # Section 1 · Universal Hardware & Host Probing (Read-Only, Zero Hardcoding)
@@ -932,11 +929,17 @@ print_bootstrap_plan() {
     printf '\n%s==> %s\n' "${prefix}" "$(msg_tr 'Planned System-Level Templates & Services' '计划部署系统级模板与系统服务')"
     printf '  [install 0755] /usr/local/bin/niridesk-greeter <- target/release/niridesk-greeter\n'
     if "${no_greeter}"; then
-        printf '  [skip]         /etc/greetd/{config.toml,niri-greeter.kdl} (--no-greeter)\n'
+        printf '  [skip]         /etc/greetd/{config.toml,niri-greeter.kdl} & /etc/pam.d/greetd-greeter (--no-greeter)\n'
     else
         printf '  [install 0644] /etc/greetd/config.toml <- systemd/greetd/config.toml\n'
         printf '  [install 0644] /etc/greetd/niri-greeter.kdl <- systemd/greetd/niri-greeter.kdl\n'
+        if [[ -e /etc/pam.d/greetd-greeter || -L /etc/pam.d/greetd-greeter ]]; then
+            printf '  [keep]         /etc/pam.d/greetd-greeter already exists (will NOT overwrite)\n'
+        else
+            printf '  [create 0644]  /etc/pam.d/greetd-greeter <- systemd/greetd/pam-greetd-greeter (isolates greeter from keyring init)\n'
+        fi
     fi
+    print_keyring_pam_plan
     printf '  [install 0644] /etc/udev/rules.d/65-niridesk-rgb.rules <- systemd/udev/65-niridesk-rgb.rules (+ udevadm reload)\n'
     printf '  [install 0644] /etc/tmpfiles.d/99-niridesk-thp-madvise.conf <- systemd/tmpfiles/99-niridesk-thp-madvise.conf (+ systemd-tmpfiles --create)\n'
 
@@ -976,6 +979,202 @@ print_bootstrap_plan() {
         printf '  Display Mgr:   skipped (--no-greeter)\n'
     else
         printf '  Display Mgr:   will disable conflicting sddm/gdm/lightdm if enabled, and enable greetd.service\n'
+    fi
+}
+
+# ------------------------------------------------------------------------------
+# Section 4b · Idempotent GNOME Keyring PAM Auto-Unlock Helpers
+# ------------------------------------------------------------------------------
+PAM_GNOME_KEYRING_SO="${PAM_GNOME_KEYRING_SO:-/usr/lib/security/pam_gnome_keyring.so}"
+
+pam_file_has_keyring_rule() {
+    local pam_file="$1"
+    local rule_type="$2"
+    local require_auto_start="${3:-false}"
+    [[ -r "${pam_file}" ]] || return 1
+    LC_ALL=C awk -v rtype="${rule_type}" -v req_auto="${require_auto_start}" '
+        {
+            line = $0
+            sub(/#.*/, "", line)
+            n = split(line, f, /[[:space:]]+/)
+            if (n < 3) next
+            t = f[1]
+            sub(/^-/, "", t)
+            if (t != rtype) next
+            has_mod = 0
+            has_auto = 0
+            for (i = 2; i <= n; i++) {
+                if (f[i] == "pam_gnome_keyring.so" || f[i] ~ /\/pam_gnome_keyring\.so$/) has_mod = 1
+                if (f[i] == "auto_start") has_auto = 1
+            }
+            if (has_mod && (req_auto != "true" || has_auto)) {
+                found = 1
+                exit 0
+            }
+        }
+        END { exit(found ? 0 : 1) }
+    ' "${pam_file}"
+}
+
+# Preserve every existing line in `/etc/pam.d/greetd`, inserting only missing
+# `pam_gnome_keyring.so` `auth` / `session ... auto_start` lines right after
+# `system-local-login` (or after the final rule of that type). Idempotent.
+render_greetd_pam_with_keyring() {
+    local src_file="$1"
+    local need_auth=1 need_session=1
+    pam_file_has_keyring_rule "${src_file}" auth false && need_auth=0
+    pam_file_has_keyring_rule "${src_file}" session true && need_session=0
+
+    if (( need_auth == 0 && need_session == 0 )); then
+        cat -- "${src_file}"
+        return 0
+    fi
+
+    LC_ALL=C awk -v need_auth="${need_auth}" -v need_session="${need_session}" '
+        {
+            lines[NR] = $0
+            clean = $0
+            sub(/#.*/, "", clean)
+            n = split(clean, f, /[[:space:]]+/)
+            if (n >= 2) {
+                t = f[1]
+                sub(/^-/, "", t)
+                if (t == "auth") {
+                    last_auth = NR
+                    if (clean ~ /system-local-login/) anchor_auth = NR
+                } else if (t == "session") {
+                    last_session = NR
+                    if (clean ~ /system-local-login/) anchor_session = NR
+                }
+            }
+        }
+        END {
+            ins_auth = (anchor_auth > 0) ? anchor_auth : last_auth
+            ins_session = (anchor_session > 0) ? anchor_session : last_session
+            for (i = 1; i <= NR; i++) {
+                print lines[i]
+                if (need_auth && ins_auth == i) {
+                    print "auth       optional     pam_gnome_keyring.so"
+                    need_auth = 0
+                }
+                if (need_session && ins_session == i) {
+                    print "session    optional     pam_gnome_keyring.so auto_start"
+                    need_session = 0
+                }
+            }
+            if (need_auth) {
+                print "auth       optional     pam_gnome_keyring.so"
+            }
+            if (need_session) {
+                print "session    optional     pam_gnome_keyring.so auto_start"
+            }
+        }
+    ' "${src_file}"
+}
+
+# Preserve every existing line in `/etc/pam.d/passwd`, inserting
+# `password optional pam_gnome_keyring.so` after `system-auth` (or last password line).
+render_passwd_pam_with_keyring() {
+    local src_file="$1"
+    if pam_file_has_keyring_rule "${src_file}" password false; then
+        cat -- "${src_file}"
+        return 0
+    fi
+
+    LC_ALL=C awk '
+        {
+            lines[NR] = $0
+            clean = $0
+            sub(/#.*/, "", clean)
+            n = split(clean, f, /[[:space:]]+/)
+            if (n >= 2) {
+                t = f[1]
+                sub(/^-/, "", t)
+                if (t == "password") {
+                    last_pw = NR
+                    if (clean ~ /system-auth/) anchor_pw = NR
+                }
+            }
+        }
+        END {
+            ins_pw = (anchor_pw > 0) ? anchor_pw : last_pw
+            done_pw = 0
+            for (i = 1; i <= NR; i++) {
+                print lines[i]
+                if (!done_pw && ins_pw == i) {
+                    print "password\toptional\tpam_gnome_keyring.so"
+                    done_pw = 1
+                }
+            }
+            if (!done_pw) {
+                print "password\toptional\tpam_gnome_keyring.so"
+            }
+        }
+    ' "${src_file}"
+}
+
+print_keyring_pam_plan() {
+    if [[ ! -f "${PAM_GNOME_KEYRING_SO}" ]]; then
+        printf '  [skip]         Keyring PAM auto-unlock (%s not present; graceful degrade)\n' "${PAM_GNOME_KEYRING_SO}"
+        return 0
+    fi
+    if ! "${no_greeter}"; then
+        if [[ -r /etc/pam.d/greetd ]]; then
+            if pam_file_has_keyring_rule /etc/pam.d/greetd auth false && pam_file_has_keyring_rule /etc/pam.d/greetd session true; then
+                printf '  [ok]           /etc/pam.d/greetd already unlocks GNOME Keyring on login\n'
+            else
+                printf '  [patch 0644]   /etc/pam.d/greetd (backup + preserve existing rules + add pam_gnome_keyring.so auth/session)\n'
+            fi
+        else
+            printf '  [pending]      /etc/pam.d/greetd (will patch after greetd package install if pam_gnome_keyring.so is present)\n'
+        fi
+    fi
+    if [[ -r /etc/pam.d/passwd ]]; then
+        if pam_file_has_keyring_rule /etc/pam.d/passwd password false; then
+            printf '  [ok]           /etc/pam.d/passwd already syncs GNOME Keyring password\n'
+        else
+            printf '  [patch 0644]   /etc/pam.d/passwd (backup + preserve existing rules + add pam_gnome_keyring.so password)\n'
+        fi
+    fi
+}
+
+configure_keyring_pam_autounlock() {
+    if [[ ! -f "${PAM_GNOME_KEYRING_SO}" ]]; then
+        printf '  [skip] %s not found; skipping GNOME Keyring PAM auto-unlock.\n' "${PAM_GNOME_KEYRING_SO}"
+        return 0
+    fi
+
+    local tmp_pam=""
+    if ! "${no_greeter}" && [[ -r /etc/pam.d/greetd ]]; then
+        if pam_file_has_keyring_rule /etc/pam.d/greetd auth false && pam_file_has_keyring_rule /etc/pam.d/greetd session true; then
+            printf '  [ok] /etc/pam.d/greetd already configures pam_gnome_keyring.so\n'
+        else
+            tmp_pam="$(make_temp_file "niridesk-pam-greetd")"
+            render_greetd_pam_with_keyring /etc/pam.d/greetd > "${tmp_pam}"
+            if pam_file_has_keyring_rule "${tmp_pam}" auth false && pam_file_has_keyring_rule "${tmp_pam}" session true; then
+                backup_system_file_if_present /etc/pam.d/greetd
+                sudo install -Dm0644 -o root -g root -- "${tmp_pam}" /etc/pam.d/greetd
+                printf '  [ok] patched /etc/pam.d/greetd with pam_gnome_keyring.so (preserving existing rules)\n'
+            else
+                printf '  [warn] skipped /etc/pam.d/greetd patch: generated output failed self-check\n' >&2
+            fi
+        fi
+    fi
+
+    if [[ -r /etc/pam.d/passwd ]]; then
+        if pam_file_has_keyring_rule /etc/pam.d/passwd password false; then
+            printf '  [ok] /etc/pam.d/passwd already configures pam_gnome_keyring.so\n'
+        else
+            tmp_pam="$(make_temp_file "niridesk-pam-passwd")"
+            render_passwd_pam_with_keyring /etc/pam.d/passwd > "${tmp_pam}"
+            if pam_file_has_keyring_rule "${tmp_pam}" password false; then
+                backup_system_file_if_present /etc/pam.d/passwd
+                sudo install -Dm0644 -o root -g root -- "${tmp_pam}" /etc/pam.d/passwd
+                printf '  [ok] patched /etc/pam.d/passwd with pam_gnome_keyring.so (preserving existing rules)\n'
+            else
+                printf '  [warn] skipped /etc/pam.d/passwd patch: generated output failed self-check\n' >&2
+            fi
+        fi
     fi
 }
 
@@ -1200,7 +1399,9 @@ run_live_bootstrap() {
     if ! "${no_greeter}"; then
         install_system_template "${root}/systemd/greetd/config.toml" /etc/greetd/config.toml 0644 false || true
         install_system_template "${root}/systemd/greetd/niri-greeter.kdl" /etc/greetd/niri-greeter.kdl 0644 false || true
+        install_system_template "${root}/systemd/greetd/pam-greetd-greeter" /etc/pam.d/greetd-greeter 0644 true || true
     fi
+    configure_keyring_pam_autounlock
 
     if install_system_template "${root}/systemd/udev/65-niridesk-rgb.rules" /etc/udev/rules.d/65-niridesk-rgb.rules 0644 false; then
         if command -v udevadm >/dev/null 2>&1; then
@@ -1355,20 +1556,26 @@ run_live_bootstrap() {
 # ------------------------------------------------------------------------------
 # Main Flow
 # ------------------------------------------------------------------------------
-detect_distro_info
-detect_cpu_info
-detect_multilib_state
-detect_gpu_info
-detect_peripherals_and_audio
-detect_firewall_state
-detect_snapper_state
-build_package_plan
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    # Show guided bilingual suite picker when run interactively without explicit --profile or --yes.
+    if ! "${profile_explicit}" && ! "${confirmed}" && [[ -t 0 && -t 1 ]]; then
+        choose_profile_interactive
+    fi
+    detect_distro_info
+    detect_cpu_info
+    detect_multilib_state
+    detect_gpu_info
+    detect_peripherals_and_audio
+    detect_firewall_state
+    detect_snapper_state
+    build_package_plan
 
-print_bootstrap_plan
+    print_bootstrap_plan
 
-if "${dry_run}"; then
-    printf '\n[dry-run] Complete; no packages, files, or services were modified (sudo not invoked).\n'
-    exit 0
+    if "${dry_run}"; then
+        printf '\n[dry-run] Complete; no packages, files, or services were modified (sudo not invoked).\n'
+        exit 0
+    fi
+
+    run_live_bootstrap
 fi
-
-run_live_bootstrap

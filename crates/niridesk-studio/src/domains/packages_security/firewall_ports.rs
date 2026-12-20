@@ -22,8 +22,9 @@ use niridesk_design::tr;
 use niridesk_ipc::{StudioTab, UiLocale};
 use niridesk_sys::{
     FirewallBackendKind, FirewallPortRule, FirewallRulesSnapshot, HostFirewallBackend,
-    ListeningPortInfo, RemoteSecurityReport, SystemOpsError, apply_firewall_port_rule_via_polkit,
-    build_delete_firewalld_port_rule_args, delete_firewalld_port_rule_via_polkit,
+    KeyringAuditReport, KeyringUnlockState, ListeningPortInfo, RemoteSecurityReport,
+    SystemOpsError, apply_firewall_port_rule_via_polkit, build_delete_firewalld_port_rule_args,
+    configure_greetd_keyring_pam_via_polkit, delete_firewalld_port_rule_via_polkit,
     delete_ufw_rule_via_polkit, detect_installed_host_firewall,
     install_official_packages_via_polkit, probe_firewall_rules, probe_listening_ports,
     probe_remote_and_security, toggle_host_firewall_via_polkit,
@@ -162,6 +163,100 @@ pub(super) fn classify_firewall_rule_delete(
         }
         _ => FirewallRuleDeleteKind::None,
     }
+}
+
+pub(super) fn format_keyring_security_summary(
+    audit: &KeyringAuditReport,
+    loc: UiLocale,
+) -> (String, &'static str, bool) {
+    let badge = match audit.state {
+        KeyringUnlockState::Unlocked => tr(loc, "已解锁", "Unlocked"),
+        KeyringUnlockState::Locked => tr(loc, "已锁定", "Locked"),
+        KeyringUnlockState::LoginCollectionMissing => tr(loc, "未创建", "Missing"),
+        KeyringUnlockState::ServiceInactive => tr(loc, "未运行", "Inactive"),
+        KeyringUnlockState::NotInstalled => tr(loc, "未安装", "Not Installed"),
+        KeyringUnlockState::Indeterminate => tr(loc, "无法判定", "Indeterminate"),
+    };
+
+    let base_desc = match audit.state {
+        KeyringUnlockState::Unlocked => tr(
+            loc,
+            "登录密钥环已解锁，浏览器与桌面应用可直接读取机密存储且无须重复输入密码。",
+            "Login keyring is unlocked; browsers and desktop apps can access secrets without password prompts.",
+        ),
+        KeyringUnlockState::Locked => tr(
+            loc,
+            "登录密钥环当前处于锁定状态，启动浏览器或同步应用时将弹出密码授权框。",
+            "Login keyring is currently locked; launching browsers or sync apps will prompt for a password.",
+        ),
+        KeyringUnlockState::LoginCollectionMissing => tr(
+            loc,
+            "机密服务在线，但尚未创建默认登录密钥环集合（首次保存机密时将自动建立）。",
+            "Secret Service is active, but no Login Collection exists yet (created on first saved secret).",
+        ),
+        KeyringUnlockState::ServiceInactive => tr(
+            loc,
+            "已检测到密钥环组件，但当前 D-Bus 会话总线上的机密服务未运行。",
+            "Keyring binaries are installed, but org.freedesktop.secrets currently has no active D-Bus owner.",
+        ),
+        KeyringUnlockState::NotInstalled => tr(
+            loc,
+            "未检测到密钥环守护程序与 PAM 模块（最小化系统已安全降级）。",
+            "Keyring daemon and PAM module are not installed (gracefully degraded on minimal systems).",
+        ),
+        KeyringUnlockState::Indeterminate => tr(
+            loc,
+            "无法访问 D-Bus 会话总线或读取登录密钥环锁定属性，当前状态无法判定。",
+            "Unable to query session D-Bus or Login Collection lock state; status is indeterminate.",
+        ),
+    };
+
+    let pam_note = if audit.pam.pam_module_installed && audit.pam.greetd_pam_present {
+        if audit.pam.greetd_autounlock_ready() && audit.pam.passwd_sync_configured {
+            if audit.pam.greeter_pam_isolated {
+                Some(tr(
+                    loc,
+                    "greetd 登录 PAM 自动解锁、登录器隔离与账户改密同步均已就绪。",
+                    "greetd PAM auto-unlock, greeter isolation, and password sync are all configured.",
+                ))
+            } else {
+                Some(tr(
+                    loc,
+                    "greetd 登录 PAM 自动解锁与改密同步已就绪（可补充独立登录器 PAM 隔离以消除日志提示）。",
+                    "greetd PAM auto-unlock and password sync are active (optional greeter PAM isolation available).",
+                ))
+            }
+        } else if audit.pam.greetd_autounlock_ready() {
+            Some(tr(
+                loc,
+                "greetd 登录 PAM 自动解锁已就绪；建议补充账户改密同步以防日后密码失配。",
+                "greetd PAM auto-unlock is ready; consider adding password-change sync in /etc/pam.d/passwd.",
+            ))
+        } else {
+            Some(tr(
+                loc,
+                "检测到 greetd 登录栈尚未接入 pam_gnome_keyring.so，重启登录后可能需要手动解锁。",
+                "greetd PAM stack does not hook pam_gnome_keyring.so yet; logins may require manual unlock.",
+            ))
+        }
+    } else {
+        None
+    };
+
+    let desc = match pam_note {
+        Some(note) => match loc {
+            UiLocale::ZhCn => format!("{base_desc} {note}"),
+            UiLocale::EnUs => format!("{base_desc} {note}"),
+        },
+        None => base_desc.to_string(),
+    };
+
+    let pam_missing_for_greetd = audit.pam.pam_module_installed
+        && audit.pam.greetd_pam_present
+        && !audit.pam.greetd_autounlock_ready();
+    let ok = audit.state == KeyringUnlockState::Unlocked && !pam_missing_for_greetd;
+
+    (desc, badge, ok)
 }
 
 pub(super) fn build_security_card(
@@ -369,11 +464,19 @@ fn populate_security_rows(
         )
     };
 
-    let sec_rows = [
+    let (keyring_desc, keyring_badge, keyring_ok) =
+        format_keyring_security_summary(&rs.keyring_audit, loc);
+
+    let sec_rows: [(&str, &str, String, &'static str, bool); 4] = [
         (
             "security-high-symbolic",
             tr(loc, "主机网络防火墙 (UFW / firewalld)", "Host Firewall (UFW / firewalld)"),
-            fw_desc,
+            fw_desc.to_string(),
+            if fw_ok {
+                tr(loc, "已保护", "Protected")
+            } else {
+                tr(loc, "建议开启", "Recommended")
+            },
             fw_ok,
         ),
         (
@@ -391,18 +494,21 @@ fn populate_security_rows(
                     "桌面守护进程当前离线，Polkit 内嵌代理未在会话中运行。",
                     "Shell daemon is offline; embedded Polkit agent is currently inactive.",
                 )
+            }
+            .to_string(),
+            if polkit_ok {
+                tr(loc, "已保护", "Protected")
+            } else {
+                tr(loc, "建议开启", "Recommended")
             },
             polkit_ok,
         ),
         (
             "channel-secure-symbolic",
             tr(loc, "会话加密密钥环服务", "Session Secret Keyring"),
-            if rs.keyring_active {
-                tr(loc, "D-Bus 机密存储服务已在线。", "Secret Service keyring is active on session D-Bus.")
-            } else {
-                tr(loc, "密钥环待登录会话按需唤醒。", "Secret keyring activates on demand.")
-            },
-            rs.keyring_active,
+            keyring_desc,
+            keyring_badge,
+            keyring_ok,
         ),
         (
             "view-conceal-symbolic",
@@ -419,12 +525,18 @@ fn populate_security_rows(
                     "未检测到运行中的 Niri 合成器或投屏屏蔽图层规则。",
                     "Running Niri compositor or screencast block-out layer rules not detected.",
                 )
+            }
+            .to_string(),
+            if screencast_ok {
+                tr(loc, "已保护", "Protected")
+            } else {
+                tr(loc, "建议开启", "Recommended")
             },
             screencast_ok,
         ),
     ];
 
-    for (idx, (icon_name, title_txt, desc_txt, ok)) in sec_rows.into_iter().enumerate() {
+    for (idx, (icon_name, title_txt, desc_txt, badge_txt, ok)) in sec_rows.into_iter().enumerate() {
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
         row.add_css_class("nd-subcard");
         let icon = safe_icon(Some(icon_name), "emblem-system-symbolic");
@@ -434,7 +546,7 @@ fn populate_security_rows(
         let t = gtk4::Label::new(Some(title_txt));
         t.add_css_class("nd-nav-title");
         t.set_halign(gtk4::Align::Start);
-        let d = gtk4::Label::new(Some(desc_txt));
+        let d = gtk4::Label::new(Some(&desc_txt));
         d.add_css_class("nd-caption");
         d.set_halign(gtk4::Align::Start);
         d.set_wrap(true);
@@ -442,11 +554,7 @@ fn populate_security_rows(
         col.append(&t);
         col.append(&d);
 
-        let badge = gtk4::Label::new(Some(if ok {
-            tr(loc, "已保护", "Protected")
-        } else {
-            tr(loc, "建议开启", "Recommended")
-        }));
+        let badge = gtk4::Label::new(Some(badge_txt));
         badge.add_css_class("nd-badge");
         if ok {
             badge.add_css_class("nd-badge-ok");
@@ -647,6 +755,159 @@ fn populate_security_rows(
                 }
             });
             row.append(&fw_btn);
+        }
+
+        // Independent Keyring PAM auto-unlock remediation (strictly decoupled from Polkit check).
+        if idx == 2 && rs.keyring_audit.pam.can_apply_pam_remediation() {
+            let kr_btn = make_pill_button(
+                tr(loc, "配置自动解锁", "Configure Auto-Unlock"),
+                false,
+            );
+            if rt.read_only_mode {
+                kr_btn.set_sensitive(false);
+                kr_btn.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+            } else if fw_busy.get() {
+                kr_btn.set_sensitive(false);
+            } else {
+                kr_btn.set_tooltip_text(Some(tr(
+                    loc,
+                    "通过 Polkit 备份并安全补全 /etc/pam.d/greetd、登录器隔离与账户改密同步，绝不触碰已有密钥环文件",
+                    "Back up and idempotently patch /etc/pam.d/greetd, greetd-greeter, and passwd via Polkit without touching login.keyring",
+                )));
+            }
+
+            let sb_c = sec_body.downgrade();
+            let rt_c = rt.clone();
+            let coord_c = coord.clone();
+            let rs_c = Rc::clone(rs_ref);
+            let bk_c = Rc::clone(bk_ref);
+            let bk_loaded_c = Rc::clone(bk_loaded_ref);
+            let pk_c = Rc::clone(pk_ref);
+            let sc_c = Rc::clone(sc_ref);
+            let busy_c = Rc::clone(fw_busy);
+            let hooks_c = hooks.clone();
+            kr_btn.connect_clicked(move |btn| {
+                if rt_c.read_only_mode || busy_c.get() {
+                    return;
+                }
+                let heading = tr(
+                    loc,
+                    "配置登录密钥环 PAM 自动解锁？",
+                    "Configure Login Keyring PAM Auto-Unlock?",
+                );
+                let body = tr(
+                    loc,
+                    "将通过 Polkit 先备份原文件再向 /etc/pam.d/greetd 与 /etc/pam.d/passwd 幂等补充 pam_gnome_keyring.so，并创建独立的 /etc/pam.d/greetd-greeter 隔离登录器进程。原有 PAM 规则与用户密钥环文件均保持原样，下次登录起生效。",
+                    "Requests Polkit authorization to back up and idempotently add pam_gnome_keyring.so to /etc/pam.d/greetd and /etc/pam.d/passwd, plus create /etc/pam.d/greetd-greeter for greeter isolation. Existing PAM rules and login.keyring remain untouched; takes effect on next login.",
+                );
+                let accept = tr(loc, "授权配置", "Configure PAM");
+
+                let btn_run = btn.downgrade();
+                let sb_run = sb_c.clone();
+                let rt_run = rt_c.clone();
+                let coord_run = coord_c.clone();
+                let rs_run = Rc::clone(&rs_c);
+                let bk_run = Rc::clone(&bk_c);
+                let bk_loaded_run = Rc::clone(&bk_loaded_c);
+                let pk_run = Rc::clone(&pk_c);
+                let sc_run = Rc::clone(&sc_c);
+                let busy_run = Rc::clone(&busy_c);
+                let hooks_run = hooks_c.clone();
+
+                confirm_suggested_action(Some(btn), heading, body, accept, move || {
+                    if busy_run.replace(true) {
+                        return;
+                    }
+                    if let Some(b) = btn_run.upgrade() {
+                        b.set_sensitive(false);
+                    }
+                    let btn_done = btn_run.clone();
+                    let sb_done = sb_run.clone();
+                    let rt_done = rt_run.clone();
+                    let coord_done = coord_run.clone();
+                    let rs_done = Rc::clone(&rs_run);
+                    let bk_done = Rc::clone(&bk_run);
+                    let bk_loaded_done = Rc::clone(&bk_loaded_run);
+                    let pk_done = Rc::clone(&pk_run);
+                    let sc_done = Rc::clone(&sc_run);
+                    let busy_done = Rc::clone(&busy_run);
+                    let hooks_done = hooks_run.clone();
+
+                    coord_run.spawn_scoped(
+                        &rt_run,
+                        async move {
+                            let outcome = configure_greetd_keyring_pam_via_polkit().await?;
+                            let new_rs = probe_remote_and_security().await;
+                            Ok::<(niridesk_sys::KeyringPamApplyOutcome, RemoteSecurityReport), SystemOpsError>(
+                                (outcome, new_rs),
+                            )
+                        },
+                        move |res| {
+                            busy_done.set(false);
+                            if let Some(b) = btn_done.upgrade() {
+                                b.set_sensitive(true);
+                            }
+                            match res {
+                                Ok((outcome, new_rs)) => {
+                                    *rs_done.borrow_mut() = new_rs.clone();
+                                    let cur_bk = *bk_done.borrow();
+                                    let cur_loaded = bk_loaded_done.get();
+                                    if let Some(sb_w) = sb_done.upgrade() {
+                                        populate_security_rows(
+                                            &sb_w,
+                                            &new_rs,
+                                            cur_bk,
+                                            cur_loaded,
+                                            pk_done.get(),
+                                            sc_done.get(),
+                                            &busy_done,
+                                            &rt_done,
+                                            &coord_done,
+                                            &rs_done,
+                                            &bk_done,
+                                            &bk_loaded_done,
+                                            &pk_done,
+                                            &sc_done,
+                                            &hooks_done,
+                                            loc,
+                                        );
+                                    }
+                                    if outcome.already_configured {
+                                        coord_done.toast(tr(
+                                            loc,
+                                            "登录密钥环 PAM 配置已全部就绪。",
+                                            "Keyring PAM auto-unlock is already configured.",
+                                        ));
+                                    } else {
+                                        coord_done.toast(tr(
+                                            loc,
+                                            "已备份并更新 PAM 密钥环自动解锁配置，下次登录起生效。",
+                                            "Backed up and updated PAM keyring auto-unlock; takes effect on next login.",
+                                        ));
+                                    }
+                                }
+                                Err(SystemOpsError::PermissionDenied(_)) => {
+                                    coord_done.toast(tr(
+                                        loc,
+                                        "已取消 Polkit 授权，PAM 配置未变更。",
+                                        "Polkit authentication cancelled; PAM configuration unchanged.",
+                                    ));
+                                }
+                                Err(err) => {
+                                    let msg = match loc {
+                                        UiLocale::ZhCn => format!("更新密钥环 PAM 配置失败：{err}"),
+                                        UiLocale::EnUs => {
+                                            format!("Failed updating keyring PAM config: {err}")
+                                        }
+                                    };
+                                    coord_done.toast(&msg);
+                                }
+                            }
+                        },
+                    );
+                });
+            });
+            row.append(&kr_btn);
         }
 
         sec_body.append(&row);

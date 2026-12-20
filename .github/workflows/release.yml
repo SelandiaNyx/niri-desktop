@@ -69,14 +69,16 @@ jobs:
           cargo build --workspace --release --locked
           stat -c '%n %s' target/release/niridesk-{shell,studio,ctl,lock,wallpaperd,stage,greeter,capture,rgb}
 
-      - name: Verify zero libddcutil linkage & headless self-tests
+      - name: Verify zero libddcutil/stage-GTK linkage & headless self-tests
         run: |
           for bin in niridesk-shell niridesk-studio niridesk-ctl niridesk-lock niridesk-wallpaperd niridesk-stage niridesk-greeter niridesk-capture niridesk-rgb; do
             path="./target/release/$bin"
             ! readelf -d "$path" | grep -qi libddcutil
             ! ldd "$path" | grep -qi libddcutil
           done
+          ! ldd ./target/release/niridesk-stage | grep -Ei 'libgtk-4|libgdk-4|libadwaita|libmpv|libglycin|libgdk_pixbuf'
           ./target/release/niridesk-lock --self-test
+          ./target/release/niridesk-shell --self-test
           ./target/release/niridesk-wallpaperd --self-test
           ./target/release/niridesk-stage --self-test
           ./target/release/niridesk-greeter --self-test
@@ -123,7 +125,7 @@ jobs:
           sed -i "s|^source=.*|source=(\"niridesk-${ver}-x86_64.tar.zst\")|" "$work/PKGBUILD"
           sed -i "s|^sha256sums=.*|sha256sums=('${sha}')|" "$work/PKGBUILD"
           chown -R builder:builder "$work"
-          su builder -c "cd '$work' && makepkg -f --noconfirm"
+          su builder -c "cd '$work' && makepkg -fd --noconfirm"
           mkdir -p pacman-repo/x86_64
           cp "$work"/*.pkg.tar.zst release-artifacts/
           cp "$work"/*.pkg.tar.zst pacman-repo/x86_64/

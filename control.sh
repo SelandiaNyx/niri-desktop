@@ -319,6 +319,7 @@ print_system_cutover() {
         "/etc/udev/rules.d/65-niridesk-rgb.rules|${root}/systemd/udev/65-niridesk-rgb.rules|0644|udev-rgb"
         "/etc/greetd/config.toml|${root}/systemd/greetd/config.toml|0644|greetd-cfg"
         "/etc/greetd/niri-greeter.kdl|${root}/systemd/greetd/niri-greeter.kdl|0644|greetd-kdl"
+        "/etc/pam.d/greetd-greeter|${root}/systemd/greetd/pam-greetd-greeter|0644|greetd-pam"
         "/etc/systemd/system/snapper-cleanup.service.d/10-retry-lock.conf|${root}/systemd/system/snapper-cleanup-retry.conf|0644|snapper-dropin"
         "/etc/tmpfiles.d/99-niridesk-thp-madvise.conf|${root}/systemd/tmpfiles/99-niridesk-thp-madvise.conf|0644|thp-tmpfiles"
     )
@@ -401,6 +402,26 @@ print_system_cutover() {
         printf '  [legacy] /etc/systemd/zram-generator.conf present (consider migrating to /etc/systemd/zram-generator.conf.d/50-niridesk.conf via Studio)\n'
     else
         printf '  [not configured] /etc/systemd/zram-generator.conf.d/50-niridesk.conf (configure in Studio -> Storage & Services or ./bootstrap.sh)\n'
+    fi
+
+    if [[ -f /usr/lib/security/pam_gnome_keyring.so ]]; then
+        if [[ -r /etc/pam.d/greetd ]]; then
+            if grep -Eq '^[[:space:]]*-?auth[[:space:]].*pam_gnome_keyring\.so' /etc/pam.d/greetd \
+                && grep -Eq '^[[:space:]]*-?session[[:space:]].*pam_gnome_keyring\.so.*auto_start' /etc/pam.d/greetd; then
+                printf '  [ok] /etc/pam.d/greetd (GNOME Keyring PAM login auto-unlock configured)\n'
+            else
+                printf '  [not configured] /etc/pam.d/greetd missing pam_gnome_keyring.so auth/session (configure in Studio -> Packages & Security or ./bootstrap.sh)\n'
+            fi
+        fi
+        if [[ -r /etc/pam.d/passwd ]]; then
+            if grep -Eq '^[[:space:]]*-?password[[:space:]].*pam_gnome_keyring\.so' /etc/pam.d/passwd; then
+                printf '  [ok] /etc/pam.d/passwd (GNOME Keyring password sync configured)\n'
+            else
+                printf '  [not configured] /etc/pam.d/passwd missing pam_gnome_keyring.so password sync (configure in Studio -> Packages & Security or ./bootstrap.sh)\n'
+            fi
+        fi
+    else
+        printf '  [info] /usr/lib/security/pam_gnome_keyring.so not installed (skipping Keyring PAM check)\n'
     fi
 
     if [[ -e /etc/sysctl.d/99-niridesk-studio.conf ]]; then

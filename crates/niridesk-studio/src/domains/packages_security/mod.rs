@@ -1039,4 +1039,88 @@ mod tests {
             FirewallRuleDeleteKind::FirewalldUnsupported
         );
     }
+
+    #[test]
+    fn keyring_six_state_summary_copy_and_ok_flag_are_pure_and_accurate() {
+        use niridesk_sys::{KeyringAuditReport, KeyringPamStatus, KeyringUnlockState};
+
+        let all_states = [
+            KeyringUnlockState::NotInstalled,
+            KeyringUnlockState::ServiceInactive,
+            KeyringUnlockState::LoginCollectionMissing,
+            KeyringUnlockState::Locked,
+            KeyringUnlockState::Unlocked,
+            KeyringUnlockState::Indeterminate,
+        ];
+        let pam_variants = [
+            KeyringPamStatus::default(),
+            KeyringPamStatus {
+                pam_module_installed: true,
+                greetd_pam_present: true,
+                greetd_auth_configured: false,
+                greetd_session_configured: false,
+                greeter_pam_isolated: false,
+                passwd_pam_present: true,
+                passwd_sync_configured: false,
+            },
+            KeyringPamStatus {
+                pam_module_installed: true,
+                greetd_pam_present: true,
+                greetd_auth_configured: true,
+                greetd_session_configured: true,
+                greeter_pam_isolated: false,
+                passwd_pam_present: true,
+                passwd_sync_configured: true,
+            },
+            KeyringPamStatus {
+                pam_module_installed: true,
+                greetd_pam_present: true,
+                greetd_auth_configured: true,
+                greetd_session_configured: true,
+                greeter_pam_isolated: true,
+                passwd_pam_present: true,
+                passwd_sync_configured: true,
+            },
+        ];
+
+        for state in all_states {
+            for pam in &pam_variants {
+                let audit = KeyringAuditReport {
+                    state,
+                    daemon_installed: state != KeyringUnlockState::NotInstalled,
+                    service_has_owner: matches!(
+                        state,
+                        KeyringUnlockState::LoginCollectionMissing
+                            | KeyringUnlockState::Locked
+                            | KeyringUnlockState::Unlocked
+                    ),
+                    login_collection_path: None,
+                    login_keyring_file_exists: matches!(
+                        state,
+                        KeyringUnlockState::Locked | KeyringUnlockState::Unlocked
+                    ),
+                    pam: pam.clone(),
+                };
+                for loc in UiLocale::ALL {
+                    let (desc, badge, ok) =
+                        super::firewall_ports::format_keyring_security_summary(&audit, loc);
+                    assert_eq!(
+                        validate_single_language_copy(loc, &desc),
+                        Ok(()),
+                        "keyring desc violated {loc:?} copy purity: {desc:?}"
+                    );
+                    assert_eq!(
+                        validate_single_language_copy(loc, badge),
+                        Ok(()),
+                        "keyring badge violated {loc:?} copy purity: {badge:?}"
+                    );
+                    let expect_ok = state == KeyringUnlockState::Unlocked
+                        && !(pam.pam_module_installed
+                            && pam.greetd_pam_present
+                            && !pam.greetd_autounlock_ready());
+                    assert_eq!(ok, expect_ok);
+                }
+            }
+        }
+    }
 }

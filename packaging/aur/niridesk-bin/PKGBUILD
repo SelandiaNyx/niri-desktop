@@ -57,6 +57,9 @@ sha256sums=('SKIP')
 
 package() {
   local root="${srcdir}/niridesk-${pkgver}-x86_64"
+  if [[ ! -d "${root}" ]]; then
+    root="${srcdir}/niridesk-${pkgver//_/-}-x86_64"
+  fi
 
   local bin
   for bin in \

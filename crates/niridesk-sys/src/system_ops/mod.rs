@@ -10,6 +10,8 @@
 //! - `config_manager`: Categorized user & `/etc` config catalog, LCS unified diff, syntax checks,
 //!   backup/undo manager, and staged Polkit `/etc` writer.
 //! - `health_audit`: 7-layer read-only system health audit and transactional Factory Defaults reset.
+//! - `keyring_audit`: 6-state GNOME Keyring unlock diagnostics and idempotent `greetd`/`passwd` PAM
+//!   auto-unlock remediation via Polkit.
 //!
 //! This `mod.rs` owns ONLY `SystemOpsError`, shared atomic/path/KDL staging primitives, and the
 //! backward-compatible `pub use` / `pub(crate) use` re-export surface so external crates need
@@ -19,6 +21,7 @@ pub mod config_manager;
 pub mod gaming_and_affinity;
 pub mod health_audit;
 pub mod kdl_and_prefs;
+pub mod keyring_audit;
 pub mod notification_rules;
 pub mod storage_and_packages;
 
@@ -185,6 +188,13 @@ pub use kdl_and_prefs::{
     AppearanceConfigFile, DefaultAppRole, DesktopSettingsKdl, InputSettingsKdl,
     LanguageConfigFile, is_valid_iana_timezone, list_available_timezones, query_default_apps,
     read_system_timezone, set_default_app, set_system_timezone,
+};
+pub use keyring_audit::{
+    GREETD_GREETER_PAM_TEMPLATE, KeyringAuditReport, KeyringPamApplyOutcome, KeyringPamStatus,
+    KeyringUnlockState, PAM_GNOME_KEYRING_MODULE_PATH, classify_keyring_state,
+    configure_greetd_keyring_pam_via_polkit, default_login_keyring_file_path,
+    inspect_keyring_pam_status_in, pam_text_has_keyring_rule, probe_keyring_audit,
+    render_greetd_pam_with_keyring, render_passwd_pam_with_keyring,
 };
 pub use notification_rules::{
     NotificationEvalInput, NotificationRule, NotificationRuleAction, NotificationRuleDecision,

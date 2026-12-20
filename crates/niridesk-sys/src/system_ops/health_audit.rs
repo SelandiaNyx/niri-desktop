@@ -852,6 +852,11 @@ pub(crate) async fn run_seven_layer_health_audit_with_roots(
     // --- Layer 7: Security, Polkit & Niri/Session Config Integrity ---
     let firewall_ok =
         (sec.ufw_service_active && sec.ufw_conf_enabled == Some(true)) || sec.firewalld_active;
+    let keyring_state = sec.keyring_audit.state;
+    let keyring_locked_or_needs_pam = keyring_state == super::keyring_audit::KeyringUnlockState::Locked
+        || (sec.keyring_audit.pam.pam_module_installed
+            && sec.keyring_audit.pam.greetd_pam_present
+            && !sec.keyring_audit.pam.greetd_autounlock_ready());
     let kdl_invalid = !niri_guards.invalid.is_empty();
     let kdl_missing = !niri_guards.missing.is_empty();
     let env_invalid = !session_env.invalid.is_empty();
@@ -888,7 +893,7 @@ pub(crate) async fn run_seven_layer_health_audit_with_roots(
 
     let layer7_sev = if kdl_invalid || env_invalid {
         AuditSeverity::Error
-    } else if !polkitd_ok || !firewall_ok || kdl_missing {
+    } else if !polkitd_ok || !firewall_ok || keyring_locked_or_needs_pam || kdl_missing {
         AuditSeverity::Warn
     } else {
         AuditSeverity::Ok
@@ -903,6 +908,16 @@ pub(crate) async fn run_seven_layer_health_audit_with_roots(
     if !polkitd_ok {
         layer7_hints_zh.push("Polkit 权限服务未运行，系统级配置鉴权将不可用".to_string());
         layer7_hints_en.push("Polkit authority service is inactive; privileged config writes will be unavailable".to_string());
+    }
+    if keyring_state == super::keyring_audit::KeyringUnlockState::Locked {
+        layer7_hints_zh.push("登录密钥环当前处于锁定状态，浏览器启动可能弹出密码框；可在「软件包与安全」配置 PAM 自动解锁".to_string());
+        layer7_hints_en.push("Login keyring is currently locked so browsers may prompt for a password; configure PAM auto-unlock in Packages & Security".to_string());
+    } else if sec.keyring_audit.pam.pam_module_installed
+        && sec.keyring_audit.pam.greetd_pam_present
+        && !sec.keyring_audit.pam.greetd_autounlock_ready()
+    {
+        layer7_hints_zh.push("greetd 登录栈尚未接入 pam_gnome_keyring.so，重启登录可能弹出密钥环授权框；可在「软件包与安全」一键补全".to_string());
+        layer7_hints_en.push("greetd PAM stack lacks pam_gnome_keyring.so so logins may prompt for keyring unlock; configure it in Packages & Security".to_string());
     }
     if kdl_invalid {
         layer7_hints_zh.push(format!(
@@ -945,7 +960,7 @@ pub(crate) async fn run_seven_layer_health_audit_with_roots(
             "Polkit：{}，防火墙保护：{}，密钥环：{}，Niri 守护配置：{}，会话环境规则：{}",
             if polkitd_ok { "运行中" } else { "未运行" },
             if firewall_ok { "已开启" } else { "未开启" },
-            if sec.keyring_active { "已就绪" } else { "未激活" },
+            keyring_state.short_label(true),
             niri_guards_zh,
             session_env_zh
         ),
@@ -953,7 +968,7 @@ pub(crate) async fn run_seven_layer_health_audit_with_roots(
             "Polkit: {}, Firewall: {}, Secret Keyring: {}, Niri guards: {}, Session env: {}",
             if polkitd_ok { "active" } else { "inactive" },
             if firewall_ok { "enabled" } else { "disabled" },
-            if sec.keyring_active { "ready" } else { "inactive" },
+            keyring_state.short_label(false),
             niri_guards_en,
             session_env_en
         ),

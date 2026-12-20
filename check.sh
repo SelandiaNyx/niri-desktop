@@ -842,6 +842,7 @@ run_config_checks() {
         "systemd/udev/65-niridesk-rgb.rules"
         "systemd/greetd/config.toml"
         "systemd/greetd/niri-greeter.kdl"
+        "systemd/greetd/pam-greetd-greeter"
         "systemd/system/snapper-cleanup-retry.conf"
         "systemd/tmpfiles/99-niridesk-thp-madvise.conf"
         "portals/niri-portals.conf"
@@ -1210,6 +1211,47 @@ run_config_checks() {
         step_ok "control.sh --dry-run bootstrap --yes --profile desktop"
     else
         step_fail "control.sh --dry-run bootstrap --yes --profile desktop: ${boot_out}"
+    fi
+
+    # Verify bootstrap.sh Keyring PAM patchers preserve custom user rules and remain idempotent.
+    local pam_tmp=""
+    if pam_tmp="$(mktemp -d 2>/dev/null)"; then
+        cat > "${pam_tmp}/greetd.in" <<'EOF'
+#%PAM-1.0
+auth       required     pam_securetty.so
+auth       sufficient   pam_u2f.so cue
+auth       include      system-local-login
+account    include      system-local-login
+session    include      system-local-login
+EOF
+        cat > "${pam_tmp}/passwd.in" <<'EOF'
+#%PAM-1.0
+auth        include     system-auth
+account     include     system-auth
+password    include     system-auth
+EOF
+        if (
+            set --
+            # shellcheck source=bootstrap.sh
+            source "${root}/bootstrap.sh"
+            render_greetd_pam_with_keyring "${pam_tmp}/greetd.in" > "${pam_tmp}/greetd.p1"
+            render_greetd_pam_with_keyring "${pam_tmp}/greetd.p1" > "${pam_tmp}/greetd.p2"
+            render_passwd_pam_with_keyring "${pam_tmp}/passwd.in" > "${pam_tmp}/passwd.p1"
+            render_passwd_pam_with_keyring "${pam_tmp}/passwd.p1" > "${pam_tmp}/passwd.p2"
+            cmp -s "${pam_tmp}/greetd.p1" "${pam_tmp}/greetd.p2"
+            cmp -s "${pam_tmp}/passwd.p1" "${pam_tmp}/passwd.p2"
+            grep -q 'pam_u2f\.so cue' "${pam_tmp}/greetd.p1"
+            pam_file_has_keyring_rule "${pam_tmp}/greetd.p1" auth false
+            pam_file_has_keyring_rule "${pam_tmp}/greetd.p1" session true
+            pam_file_has_keyring_rule "${pam_tmp}/passwd.p1" password false
+        ); then
+            step_ok "bootstrap.sh Keyring PAM patchers preserve custom rules and are strictly idempotent"
+        else
+            step_fail "bootstrap.sh Keyring PAM patcher idempotency/preservation check failed"
+        fi
+        rm -rf -- "${pam_tmp}"
+    else
+        step_fail "mktemp -d failed for Keyring PAM patcher check"
     fi
 
     # Test control.sh's ACTUAL unit renderers with hostile paths (space, apostrophe, &, \, %, $),
