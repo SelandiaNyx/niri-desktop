@@ -79,6 +79,7 @@ fn selandia_wallpaperd_primary_load_pause_live_updates_eof_and_teardown_work_end
 
         let mut ctrl = WallpaperBackendController::new(&state_path, init_state);
         ctrl.set_wallpaperd_socket_path(&sock_path);
+        ctrl.set_stage_enabled(false);
         let eof_notify = ctrl.wallpaperd_eof_notifier();
 
         let action = ctrl

@@ -38,7 +38,9 @@ void main() {
 }
 "#;
 
-/// Aspect-preserving cover blit shader sampling a static wallpaper texture into the scene FBO.
+/// Aspect-aware static wallpaper shader supporting `Auto`/`Cover`/`Contain`/`Stretch`/`Center`,
+/// normalized alignment (`u_align`), linear zoom (`u_zoom`), solid fallback (`u_bg_color`), and
+/// optional Dual-Kawase ambient blur fill (`u_blur_tex`) matching `selandia-sys` display semantics.
 pub const WALLPAPER_COVER_FS: &str = r#"#version 320 es
 precision highp float;
 
@@ -46,30 +48,60 @@ in vec2 v_uv;
 out vec4 frag_color;
 
 uniform sampler2D u_tex;
-uniform vec2 u_src_size;
-uniform vec2 u_dst_size;
+uniform sampler2D u_blur_tex;
+uniform vec2 u_img_size;
+uniform vec2 u_view_size;
+uniform int u_fit_mode;
+uniform vec2 u_align;
+uniform float u_zoom;
+uniform vec3 u_bg_color;
+uniform int u_blur_backdrop;
 uniform float u_flip_y;
 
 void main() {
-    vec2 src = max(u_src_size, vec2(1.0));
-    vec2 dst = max(u_dst_size, vec2(1.0));
-    float src_aspect = src.x / src.y;
-    float dst_aspect = dst.x / dst.y;
+    vec2 img = max(u_img_size, vec2(1.0));
+    vec2 view = max(u_view_size, vec2(1.0));
 
-    vec2 uv = v_uv;
-    if (dst_aspect > src_aspect) {
-        float scale = src_aspect / dst_aspect;
-        uv.y = (uv.y - 0.5) * scale + 0.5;
+    int eff_mode = u_fit_mode;
+    if (eff_mode == 0) {
+        float r_img = img.x / img.y;
+        float r_view = view.x / view.y;
+        float mismatch = max(r_img / r_view, r_view / r_img);
+        eff_mode = (mismatch <= 1.35) ? 1 : 2;
+    }
+
+    vec2 base_size;
+    if (eff_mode == 1) {
+        float scale = max(view.x / img.x, view.y / img.y);
+        base_size = img * scale;
+    } else if (eff_mode == 2) {
+        float scale = min(view.x / img.x, view.y / img.y);
+        base_size = img * scale;
+    } else if (eff_mode == 3) {
+        base_size = view;
     } else {
-        float scale = dst_aspect / src_aspect;
-        uv.x = (uv.x - 0.5) * scale + 0.5;
+        float scale = min(min(view.x / img.x, view.y / img.y), 1.0);
+        base_size = img * scale;
     }
 
-    if (u_flip_y > 0.5) {
-        uv.y = 1.0 - uv.y;
+    vec2 draw_size = max(base_size * clamp(u_zoom, 0.5, 2.5), vec2(1.0));
+    vec2 align = clamp(u_align, vec2(0.0), vec2(1.0));
+    vec2 origin = (view - draw_size) * align;
+
+    vec2 screen_uv = vec2(v_uv.x, (u_flip_y > 0.5) ? (1.0 - v_uv.y) : v_uv.y);
+    vec2 img_uv = (screen_uv * view - origin) / draw_size;
+
+    if (img_uv.x < 0.0 || img_uv.x > 1.0 || img_uv.y < 0.0 || img_uv.y > 1.0) {
+        if (u_blur_backdrop != 0) {
+            vec3 ambient = texture(u_blur_tex, clamp(v_uv, vec2(0.0), vec2(1.0))).rgb;
+            frag_color = vec4(mix(ambient * 0.72, u_bg_color, 0.28), 1.0);
+        } else {
+            frag_color = vec4(u_bg_color, 1.0);
+        }
+        return;
     }
 
-    frag_color = texture(u_tex, clamp(uv, vec2(0.0), vec2(1.0)));
+    frag_color = vec4(texture(u_tex, img_uv).rgb, 1.0);
 }
 "#;
 
@@ -399,6 +431,22 @@ mod tests {
         assert!(RAIL_OPTICAL_STAGE_FS.contains("uniform float u_fft[32];"));
         assert!(RAIL_OPTICAL_STAGE_FS.contains("uniform sampler2D u_blur_tex;"));
         assert!(RAIL_OPTICAL_STAGE_FS.contains("smoothstep(refract_band, 0.0, -d)"));
+        for uniform in [
+            "uniform vec2 u_img_size;",
+            "uniform vec2 u_view_size;",
+            "uniform int u_fit_mode;",
+            "uniform vec2 u_align;",
+            "uniform float u_zoom;",
+            "uniform vec3 u_bg_color;",
+            "uniform int u_blur_backdrop;",
+            "uniform sampler2D u_blur_tex;",
+        ] {
+            assert!(
+                WALLPAPER_COVER_FS.contains(uniform),
+                "WALLPAPER_COVER_FS missing required uniform: {uniform}"
+            );
+        }
+        assert!(WALLPAPER_COVER_FS.contains("1.35"));
     }
 
     #[test]

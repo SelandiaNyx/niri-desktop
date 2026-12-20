@@ -206,6 +206,7 @@ async fn run_backend_worker(
 
     let wp_eof_notify = wallpaper.eof_notify.clone();
     let wp_color_notify = wallpaper.color_field_notify.clone();
+    let wp_stage_color_notify = wallpaper.stage_color_field_notify.clone();
     let mut clean_shutdown_done = false;
 
     loop {
@@ -216,6 +217,9 @@ async fn run_backend_worker(
             }
             _ = wp_color_notify.notified(), if !ephemeral => {
                 wallpaper.on_color_field_notified();
+            }
+            _ = wp_stage_color_notify.notified(), if !ephemeral => {
+                wallpaper.on_stage_color_field_notified();
             }
             Some(locked) = locker_state_rx.recv(), if !ephemeral => {
                 wallpaper.on_screen_locked_changed(locked).await;
@@ -252,8 +256,11 @@ async fn run_backend_worker(
                 }
             }
             Some((live, focus_changed)) = telemetry.niri_live_rx.recv() => {
-                let perf_transitioned = telemetry.process_niri_live(live, focus_changed).await;
+                let (perf_transitioned, stage_adjacent) = telemetry.process_niri_live(live, focus_changed).await;
                 let env = telemetry.wallpaper_env(audio_disp.audio(), audio_disp.latest_snap());
+                if let Some(adjacent) = stage_adjacent {
+                    wallpaper.sync_stage_window_adjacent(adjacent).await;
+                }
                 wallpaper.sync_on_niri_live(perf_transitioned, &env).await;
             }
             Some(_audio_snap) = audio_disp.recv_snapshot() => {
@@ -467,6 +474,12 @@ async fn run_backend_worker(
                             let env = telemetry.wallpaper_env(audio_disp.audio(), audio_disp.latest_snap());
                             wallpaper.reload_display(&env).await;
                         }
+                    }
+                    BackendCommand::StageSyncWindowAdjacent(adjacent) => {
+                        wallpaper.sync_stage_window_adjacent(adjacent).await;
+                    }
+                    BackendCommand::StageSyncTheme(req) => {
+                        wallpaper.sync_stage_theme(&req).await;
                     }
                     BackendCommand::ToggleScreenRecord => {
                         screen_recorder.toggle().await;

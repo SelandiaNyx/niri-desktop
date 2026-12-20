@@ -44,7 +44,7 @@
 
 | 类别 | Crate | 职责 |
 | :--- | :--- | :--- |
-| 核心库 (4) | `selandia-ipc` | `b"SN"` 8 字节帧头小端序双编码（Bincode / JSON）Unix Socket 协议（含 `SetRailStyle` 与 `OpenStudioCard` 深跳转总线） |
+| 核心库 (4) | `selandia-ipc` | `b"SN"` 8 字节帧头小端序双编码（Bincode / JSON）Unix Socket 协议（含 `SetRailStyle` 与 `OpenStudioCard` 深跳转总线）+ **`stage.rs` (`selandia-stage` 零 `tokio` NDJSON IPC 协议：`LoadWallpaper`/`SetDisplayPrefs`/`SetTheme`/`SetWindowAdjacent`/`ColorFieldUpdated`)** |
 | 核心库 (4) | `selandia-design` | 18 预设 × 深浅（`108` 态 × 2 矩阵 + 极端毛玻璃校验）、`css_flatten` GTK 4.12 静态展平 CSS、3 级 WCAG AAA + `apca` `|Lc|` 对比度护盾、`color_field/` 壁纸动态色场 + `ColorFieldDamper` + 自适应 `edge_luma_p95` 遮罩 + 共享 SHA-256 缓存 + 8 情绪变体、**`stage_uniforms.rs`（256 B `std140` `ThemeUniformBlock`、强制 `adaptive_fade` 与 `StageUiResidencePolicy`）**、`.nyxtheme` 主题包 (`theme_pack.rs`)、本地时钟与 NOAA 太阳昼夜调度 (`day_night_schedule.rs`)、持久化 `hue_nudge_deg`/`chroma_scale` 与模块化 `writers/`（31 文件双极性跨生态同步器） |
 | 核心库 (4) | `selandia-sys` | Niri IPC、安全与提权原语（**`fs_safe.rs`** & **`polkit.rs`**）、模块化 `system_ops/`、`wallpaper_engine/`、`apps_and_store/` 与 `app_store_and_netsec/`、全系统深度控制后端（`flatpak_containers`/`device_tree`/`arch_mirrors_bundle`/`resource_io`/`arch_maintenance`/`audio_profiles`/`desktop_appearance`/`input_devices`/`net_advanced`/`timers_smart`/`window_rules`/`deep_kernel`/`hardware_control`/`audio_guard`/`autostart`/`kernel_tunables`/`net_control`/`process_ctrl`/`system_identity`/`systemd_ctrl`）、通用多厂商 GPU/APU 遥测与分流、D-Bus/SNI、壁纸/截图编排与深化 7 层健康体检 |
 | 核心库 (4) | `selandia-wayland` | 纯 Rust Wayland 协议层（剪贴板、虚拟键鼠、空闲抑制、Gamma 色温、背景模糊、`zwlr_screencopy_manager_v1`、**`zwp_linux_dmabuf_v1`、`wp_presentation` 与无唤醒 `dmabuf_device.rs`**） |
@@ -53,7 +53,7 @@
 | 原生组件 (9) | `selandia-ctl` | `<0.5ms` Unix Socket CLI 控制器（含 `windows`/`commands`/`theme-toggle`/`night-light-toggle`/`mode`、`rail-style` 与 `studio <tab> --card <id>`）、原生 `bash`/`fish`/`zsh` 补全 (`completions.rs`) 与模块化 **10 子模块 `src/monkey/`**（含 Stage 1B、Stage 5A 与 Wave 2–5 探针） |
 | 原生组件 (9) | `selandia-lock` | 原生 `ext-session-lock-v1` + `libpam` 会话锁屏（已移除未用 `gtk4`/`gdk4` 改用 `gdk-pixbuf`，内置 MPRIS 正在播放/多电池/Caps-Lock-XKB `media_status.rs`） |
 | 原生组件 (9) | `selandia-wallpaperd` | 原生 `zwlr_layer_shell_v1` + `libmpv` FFI + `EGL/GLES 3.2` 动态壁纸守护进程（含防重复洗牌 `ShuffleDeck` 与多屏同步协同） |
-| 原生组件 (9) | `selandia-stage` | **Phase 2 零 GTK / 零 `libmpv` / 零 `tiny-skia` 单 `EGL/GLES 3.2` 光学舞台**（`1.06 MiB`：4K 静态壁纸 + 1/4 Dual-Kawase + `64×36` 异步 PBO + 解析弹簧 + 强制 `adaptive_fade` Squircle Snell + 扫描线圆角模糊 + `main_device` 显式验卡 + 强制 `eglSwapInterval(0)` / 每表面 `wl_surface::frame` + 被动 PipeWire FFT） |
+| 原生组件 (9) | `selandia-stage` | **Phase 2 零 GTK / 零 `libmpv` / 零 `tiny-skia` 单 `EGL/GLES 3.2` 光学舞台**（`1.35 MiB`，支持 `--role wallpaper|full` 与 `$XDG_RUNTIME_DIR/selandia-stage.sock` 非阻塞 IPC：实机接管 4K 静态壁纸 + 1/4 Dual-Kawase + `64×36` 异步 PBO `ColorFieldUpdated` + 解析弹簧 + Niri 窗口贴边强制 `adaptive_fade` Squircle Snell + 扫描线圆角模糊 + `main_device` 显式验卡 + 强制 `eglSwapInterval(0)` / 每表面 `wl_surface::frame` + 被动 PipeWire FFT） |
 | 原生组件 (9) | `selandia-greeter` | 原生 Wayland `greetd` 登录界面（已移除未用 `gtk4`/`gdk4` 改用 `gdk-pixbuf`，内置动态多电池徽章 `power_badge.rs`） |
 | 原生组件 (9) | `selandia-capture` | 原生 `zwlr_screencopy_manager_v1` 截图、磁吸选区、矢量标注、Pin-to-Screen 悬浮贴图 (`pin_window.rs`) 与异步离线二维码/OCR (`qr_scan.rs`) |
 | 原生组件 (9) | `selandia-rgb` | 零常驻纯 Rust `hidraw` ARGB 灯效（Track 1B 动态主题同步与 `rgb mode`）与 Razer HyperSpeed 鼠标控制器 |

@@ -112,6 +112,7 @@ pub(super) struct TelemetryState {
     latest_niri_state: NiriLiveState,
     last_primary_dims: Option<(u32, u32)>,
     last_occluded: bool,
+    last_stage_window_adjacent: Option<bool>,
     pub(super) niri_live_rx: mpsc::UnboundedReceiver<(NiriLiveState, bool)>,
     pub(super) niri_outputs_rx: mpsc::UnboundedReceiver<()>,
 
@@ -243,6 +244,7 @@ impl TelemetryState {
             latest_niri_state,
             last_primary_dims,
             last_occluded: false,
+            last_stage_window_adjacent: None,
             niri_live_rx,
             niri_outputs_rx,
             perf_orchestrator,
@@ -314,13 +316,13 @@ impl TelemetryState {
     }
 
     /// Apply an incoming Niri live state snapshot, running dynamic performance classification on
-    /// window focus changes and updating occlusion tracking. Returns `true` when dynamic perf
-    /// mode transitioned.
+    /// window focus changes and updating occlusion & stage window-adjacency tracking.
+    /// Returns `(perf_transitioned, stage_adjacent_changed)`.
     pub(super) async fn process_niri_live(
         &mut self,
         live: NiriLiveState,
         focus_changed: bool,
-    ) -> bool {
+    ) -> (bool, Option<bool>) {
         if self.niri_outputs.is_empty()
             && let Some(ref niri) = self.niri_client
             && let Ok(outs) = niri.outputs().await
@@ -355,9 +357,17 @@ impl TelemetryState {
             }
         }
 
+        let adjacent = has_adjacent_window_on_active_workspace(&live);
+        let stage_adjacent_changed = if self.last_stage_window_adjacent != Some(adjacent) {
+            self.last_stage_window_adjacent = Some(adjacent);
+            Some(adjacent)
+        } else {
+            None
+        };
+
         self.last_occluded = compute_output_occlusion(&live, &self.niri_outputs, None);
         self.latest_niri_state = live;
-        perf_transitioned
+        (perf_transitioned, stage_adjacent_changed)
     }
 
     pub(super) async fn apply_perf_mode(&mut self, mode: PerfMode, auto_enabled: bool) {
@@ -572,6 +582,20 @@ impl TelemetryState {
         drop(self.idle_watcher.take());
         drop(self.clipboard_daemon.take());
     }
+}
+
+/// Return `true` when any active workspace contains at least one window.
+///
+/// In Niri's scrolling tiling compositor, tiled, maximized, and fullscreen windows sit flush
+/// against the Rail edge so `selandia-stage` uses this signal to smoothly drive adaptive rail fade.
+pub(crate) fn has_adjacent_window_on_active_workspace(live: &NiriLiveState) -> bool {
+    live.workspaces.iter().any(|ws| {
+        ws.is_active
+            && live
+                .windows
+                .values()
+                .any(|w| w.workspace_id == Some(ws.id))
+    })
 }
 
 pub(super) fn primary_output_name(

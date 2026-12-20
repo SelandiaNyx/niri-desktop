@@ -3,6 +3,7 @@
 
 pub mod framing;
 pub mod protocol;
+pub mod stage;
 pub mod transport;
 
 pub use framing::{
@@ -14,6 +15,11 @@ pub use protocol::{
     MediaCommand, MonkeyAction, MonkeyProbeReport, OsdPayload, PROTOCOL_VERSION, PerfMode,
     RailStyle, RpcRequestEnvelope, RpcResponseEnvelope, ShellStateSnapshot, ShellSurface,
     StudioTab, SurfaceAction, UiLocale, default_socket_path, is_valid_studio_card_id,
+};
+pub use stage::{
+    DEFAULT_STAGE_BG_COLOR, DEFAULT_STAGE_SOCKET_FILENAME, MAX_STAGE_IPC_LINE_BYTES,
+    StageDisplayPrefs, StageEvent, StageRequest, StageResponse, StageRole, StageWallpaperFitMode,
+    default_stage_socket_path, resolve_default_stage_socket_path,
 };
 pub use transport::{
     IpcClient, IpcEventStream, IpcServerHandle, bind_unix_listener, spawn_ipc_server,

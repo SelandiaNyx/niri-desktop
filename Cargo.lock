@@ -980,6 +980,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "selandia-design",
+ "selandia-ipc",
  "selandia-wayland",
  "serde",
  "serde_json",

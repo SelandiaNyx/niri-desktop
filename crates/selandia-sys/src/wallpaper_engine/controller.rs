@@ -45,6 +45,7 @@ use super::state::{
     WallpaperAudioConfig, WallpaperDisplayPrefs, WallpaperEnginePrefs, WallpaperFitMode,
     WallpaperSelectionEntry, WallpaperStateFile,
 };
+use super::stage_client::{StageEvent, StageRequest, StageSession, is_stage_supported_image, to_stage_display_prefs};
 use super::wallpaperd_client::{
     WallpaperdClient, WallpaperdEvent, WallpaperdSession,
 };
@@ -57,6 +58,9 @@ use super::{
 pub enum WallpaperRenderAction {
     /// Static image handled natively by `selandia-shell` GTK4 GPU crossfade surface (`0` child procs).
     NativeGtkCrossfade { image_path: PathBuf },
+    /// Static `.png`/`.jpg`/`.jpeg`/`.webp` image rendered by zero-GTK `selandia-stage`
+    /// (allowing `selandia-shell` to reclaim GTK4's 4K wallpaper DMA-BUF).
+    NativeStage { pid: u32, image_path: PathBuf },
     /// Live video rendered natively by `selandia-wallpaperd` (libmpv + EGL/GLES 3.2 GPU crossfade).
     NativeWallpaperd {
         pid: u32,
@@ -99,6 +103,7 @@ pub struct WallpaperPauseState {
 pub struct WallpaperBackendController {
     state_path: PathBuf,
     pub(crate) state: WallpaperStateFile,
+    pub(crate) stage: StageSession,
     pub(crate) wallpaperd: WallpaperdSession,
     pub(crate) active_renderer: Option<ManagedExternalRenderer>,
     screen_locked: bool,
@@ -113,6 +118,7 @@ impl WallpaperBackendController {
         Self {
             state_path: state_path.into(),
             state,
+            stage: StageSession::new(),
             wallpaperd: WallpaperdSession::new(),
             active_renderer: None,
             screen_locked: false,
@@ -147,6 +153,66 @@ impl WallpaperBackendController {
             fallback: preview.map(|p| p.to_string_lossy().into_owned()),
         });
         let _ = self.save_state();
+    }
+
+    /// Return the configured `selandia-stage` NDJSON IPC socket path.
+    pub fn stage_socket_path(&self) -> &Path {
+        self.stage.socket_path()
+    }
+
+    /// Override the `selandia-stage` NDJSON IPC socket path (defaults to `$XDG_RUNTIME_DIR/selandia-stage.sock`).
+    pub fn set_stage_socket_path(&mut self, socket_path: impl Into<PathBuf>) {
+        self.stage.set_socket_path(socket_path);
+    }
+
+    /// Enable or disable `selandia-stage` delegation (disabled in `--ephemeral` & isolated tests).
+    pub fn set_stage_enabled(&mut self, enabled: bool) {
+        self.stage.set_enabled(enabled);
+    }
+
+    /// Return `true` when `selandia-stage` delegation is enabled.
+    pub fn is_stage_enabled(&self) -> bool {
+        self.stage.is_enabled()
+    }
+
+    /// Return `true` when the active static wallpaper is rendered by `selandia-stage`.
+    pub fn is_using_stage(&self) -> bool {
+        self.stage.is_active()
+    }
+
+    /// Return `true` when this controller itself auto-started the running `selandia-stage` process.
+    pub fn stage_spawned_by_self(&self) -> bool {
+        self.stage.spawned_by_self()
+    }
+
+    /// Return a shared [`Notify`] woken immediately whenever `selandia-stage` pushes
+    /// `StageEvent::ColorFieldUpdated`.
+    pub fn stage_color_field_notifier(&self) -> Arc<Notify> {
+        self.stage.color_field_notifier()
+    }
+
+    /// Take the latest `StageEvent::ColorFieldUpdated` pushed by `selandia-stage`.
+    pub fn take_latest_stage_color_field(&self) -> Option<StageEvent> {
+        self.stage.take_latest_color_field()
+    }
+
+    /// Update `selandia-stage` window-adjacency hint (cached for future auto-spawns and sent
+    /// immediately when `selandia-stage` is currently active).
+    pub async fn set_stage_window_adjacent(&mut self, adjacent: bool) {
+        self.stage.set_window_adjacent(adjacent).await;
+    }
+
+    /// Forward a `StageRequest::SetTheme` or `StageRequest::SetRailEdge` message to
+    /// `selandia-stage` if currently active (best-effort no-op otherwise).
+    pub async fn set_stage_theme(&self, req: &StageRequest) {
+        if let Err(err) = self.stage.set_theme(req).await {
+            tracing::debug!(?err, "failed to sync theme/edge to selandia-stage");
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_stage_binary_override(&mut self, override_bin: Option<Option<PathBuf>>) {
+        self.stage.set_binary_override(override_bin);
     }
 
     /// Return the configured `selandia-wallpaperd` NDJSON IPC socket path.
@@ -204,6 +270,7 @@ impl WallpaperBackendController {
     pub fn active_renderer_pid(&self) -> Option<u32> {
         self.wallpaperd
             .active_pid()
+            .or_else(|| self.stage.active_pid())
             .or_else(|| self.active_renderer.as_ref().map(|r| r.pid))
     }
 
@@ -216,7 +283,7 @@ impl WallpaperBackendController {
     }
 
     pub fn has_external_renderer(&self) -> bool {
-        self.wallpaperd.is_active() || self.active_renderer.is_some()
+        self.stage.is_active() || self.wallpaperd.is_active() || self.active_renderer.is_some()
     }
 
     pub fn is_playing_video_renderer(&self) -> bool {
@@ -232,9 +299,11 @@ impl WallpaperBackendController {
         self.scheduler.note_step(now_ms);
     }
 
-    /// Reap any stale managed `selandia-wallpaperd`, `mpvpaper`, or `linux-wallpaperengine`
-    /// process left behind by a previous crashed shell instance (verified via `/proc/<pid>/cmdline`).
+    /// Reap any stale managed `selandia-stage`, `selandia-wallpaperd`, `mpvpaper`, or
+    /// `linux-wallpaperengine` process left behind by a previous crashed shell instance
+    /// (verified via `/proc/<pid>/cmdline`).
     pub fn reap_stale_managed_renderer() {
+        super::stage_client::reap_stale_stage_pid();
         reap_stale_managed_renderer_pid();
     }
 
@@ -247,6 +316,9 @@ impl WallpaperBackendController {
     /// Check whether the active external renderer exited; returns `(backdrop_fallback, clean_video_eof)`
     /// where `clean_video_eof` is `true` when legacy `mpvpaper` exited cleanly (`rc == 0`) in finite playback mode.
     pub fn poll_external_renderer_exited_with_status(&mut self) -> Option<(Option<PathBuf>, bool)> {
+        if let Some(image_fallback) = self.stage.poll_exited() {
+            return Some((Some(image_fallback), false));
+        }
         if let Some(fallback) = self.wallpaperd.poll_exited() {
             return Some((fallback, false));
         }
@@ -441,19 +513,21 @@ impl WallpaperBackendController {
         )
     }
 
-    /// Terminate any active live wallpaper renderer (`selandia-wallpaperd`, `mpvpaper`, or
-    /// `linux-wallpaperengine`) cleanly so a static backdrop or replacement renderer can take over.
+    /// Terminate any active live/stage wallpaper renderer (`selandia-stage`, `selandia-wallpaperd`,
+    /// `mpvpaper`, or `linux-wallpaperengine`) cleanly so a replacement renderer can take over.
     pub async fn stop_external_renderer(&mut self) {
         stop_legacy_child_renderer(&mut self.active_renderer).await;
         self.wallpaperd.shutdown(true).await;
+        self.stage.shutdown(true).await;
     }
 
     /// Graceful teardown intended for `selandia-shell` daemon exit: stops any managed legacy child
-    /// renderer, aborts the `selandia-wallpaperd` event subscriber, and sends `Shutdown` to
-    /// `selandia-wallpaperd` if this controller spawned it (leaving zero orphan sockets).
+    /// renderer, aborts event subscribers, and sends `Shutdown` to self-spawned `selandia-wallpaperd`
+    /// / `selandia-stage` daemons (leaving zero orphan sockets).
     pub async fn shutdown_on_exit(&mut self) {
         stop_legacy_child_renderer(&mut self.active_renderer).await;
         self.wallpaperd.shutdown(false).await;
+        self.stage.shutdown(false).await;
     }
 
     async fn apply_video_via_wallpaperd(
@@ -487,9 +561,10 @@ impl WallpaperBackendController {
             .await?;
         let pid = active_state.pid;
 
-        // Tear down any legacy `mpvpaper`/`linux-wallpaperengine` child AFTER `Load` succeeds.
+        // Tear down any prior renderer ONLY AFTER `selandia-wallpaperd` Load succeeds (zero black flash).
         stop_legacy_child_renderer(&mut self.active_renderer).await;
         self.wallpaperd.set_active(active_state);
+        self.stage.shutdown(false).await;
         self.record_selection(item.canonical_key.clone(), "live", preview.as_deref());
 
         Ok(WallpaperRenderAction::NativeWallpaperd {
@@ -526,6 +601,45 @@ impl WallpaperBackendController {
         let preview = item.effective_preview_image().map(Path::to_path_buf);
         match item.kind {
             WallpaperKind::Image => {
+                if self.stage.is_enabled()
+                    && is_stage_supported_image(&item.media_path)
+                    && item.media_path.is_file()
+                    && self.stage.is_available().await
+                {
+                    let stage_display = to_stage_display_prefs(&effective_display);
+                    match self
+                        .stage
+                        .send_load(
+                            &item.canonical_key,
+                            &item.media_path,
+                            output_name,
+                            stage_display,
+                        )
+                        .await
+                    {
+                        Ok(pid) => {
+                            // Load new renderer FIRST, tear down prior video renderer AFTER `Ok`.
+                            stop_legacy_child_renderer(&mut self.active_renderer).await;
+                            self.wallpaperd.shutdown(false).await;
+                            self.record_selection(
+                                item.media_path.to_string_lossy().into_owned(),
+                                "preview",
+                                preview.as_deref(),
+                            );
+                            return Ok(WallpaperRenderAction::NativeStage {
+                                pid,
+                                image_path: item.media_path.clone(),
+                            });
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                ?err,
+                                path = %item.media_path.display(),
+                                "selandia-stage LoadWallpaper failed; falling back to GTK4 crossfade"
+                            );
+                        }
+                    }
+                }
                 self.stop_external_renderer().await;
                 self.record_selection(
                     item.media_path.to_string_lossy().into_owned(),
@@ -627,6 +741,7 @@ impl WallpaperBackendController {
             )
             .await
         {
+            self.stage.shutdown(false).await;
             return Ok(action);
         }
 
@@ -789,6 +904,19 @@ impl WallpaperBackendController {
                     output_dims,
                 )
                 .await;
+        }
+
+        if self.stage.is_active()
+            && let Some((item_key, output_name)) = self.stage.active_target()
+        {
+            let display = self
+                .state
+                .effective_display_for_output(Some(&item_key), output_name.as_deref());
+            return self
+                .stage
+                .set_display_prefs(to_stage_display_prefs(&display))
+                .await
+                .is_ok();
         }
 
         let Some((kind, item_key, cached_dims, sock_opt, out_name_opt)) =

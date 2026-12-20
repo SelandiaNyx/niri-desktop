@@ -1062,6 +1062,27 @@ impl ShellCoordinator {
                     light: Box::new(light_theme),
                     active_is_dark: dark,
                 });
+                self.backend.send(BackendCommand::StageSyncTheme(Box::new(
+                    selandia_ipc::stage::StageRequest::SetTheme {
+                        preset_id: resolved.preset_id.clone(),
+                        dark,
+                        eye_care: Some(resolved.eye_care.as_str().to_string()),
+                        corner_profile: Some(resolved.corner_profile.as_str().to_string()),
+                        reduced_motion: resolved.reduced_motion,
+                        opacity_override: resolved.opacity_override,
+                        optical_frost_ring: resolved.optical_frost_ring,
+                        dynamic_seed_hex: target_dynamic.then(|| target_seed.to_hex()),
+                        dynamic_variant: target_dynamic
+                            .then(|| target_variant.as_str().to_string()),
+                    },
+                )));
+            }
+            if edge_changed || explicit_empty_reload {
+                self.backend.send(BackendCommand::StageSyncTheme(Box::new(
+                    selandia_ipc::stage::StageRequest::SetRailEdge {
+                        edge: target_edge.as_slug().to_string(),
+                    },
+                )));
             }
             if explicit_empty_reload {
                 // Full `Super+Ctrl+R` desktop hot-reload: refresh wallpaper display prefs, Niri

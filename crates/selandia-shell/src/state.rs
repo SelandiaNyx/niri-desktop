@@ -596,6 +596,8 @@ pub enum BackendCommand {
     WallpaperCycleNext,
     WallpaperApplyPath(String),
     WallpaperReloadDisplay,
+    StageSyncWindowAdjacent(bool),
+    StageSyncTheme(Box<selandia_ipc::stage::StageRequest>),
     ToggleScreenRecord,
     RunScreenOcr {
         preferred_lang: Option<String>,

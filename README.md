@@ -125,7 +125,7 @@ Selandia's Niri/
 ./control.sh repair               # install 的等价修复别名（重建链接与用户单元并刷新渲染守护）
 ./control.sh build                # 仅编译 cargo build --workspace --release 并更新 ~/.local/bin 软链接
 ./control.sh status               # 只读审计 Arch 依赖包、全部 9 个原生二进制、配置软链接、systemd 与系统级 cutover 状态
-./control.sh check                # 运行完整自检 (niri validate + 154 条键位去重 + 10 脚本 shellcheck + hostile-path systemd-analyze + clippy + 888 tests + 8 端 self-test)
+./control.sh check                # 运行完整自检 (niri validate + 154 条键位去重 + 10 脚本 shellcheck + hostile-path systemd-analyze + clippy + 902 tests + 8 端 self-test)
 ./control.sh clean-cache          # 清理过期 Cargo 调试构建缓存（优先 cargo-sweep --time 14，未装则安全清理 target/debug 并严格保留 target/release）
 ./control.sh print-cutover        # 只读核查可选系统级文件（greetd / udev RGB / THP tmpfiles / snapper drop-in + ZRAM 50-selandia.conf / sysctl / BT Experimental）并输出手动 sudo 指引
 ./control.sh print-sudo-cleanup   # 检查逆向依赖并输出精确的 sudo pacman -Rn 清理命令（绝不自动执行 sudo）
@@ -188,8 +188,8 @@ Selandia's Niri/
 ## 6. 验证与 5 阶段 Chaos Monkey 自动化压测
 
 ```bash
-./check.sh --config   # 校验 niri/config.kdl（含无本地文件全新克隆）& preview.kdl & niri-greeter.kdl、FileChooser=gtk;、5/5 悬浮岛规则对等、154 条键位去重、334 个 .rs / 0 Python、10 脚本 shellcheck 零警告、hostile-path systemd-analyze 及无损脚本自检矩阵
-./check.sh --tests    # cargo clippy -D warnings + 13-crate 全工作区 888 项测试 + 全部 8 个原生组件 --self-test（含 selandia-stage）
+./check.sh --config   # 校验 niri/config.kdl（含无本地文件全新克隆）& preview.kdl & niri-greeter.kdl、FileChooser=gtk;、5/5 悬浮岛规则对等、154 条键位去重、338 个 .rs / 0 Python、10 脚本 shellcheck 零警告、hostile-path systemd-analyze 及无损脚本自检矩阵
+./check.sh --tests    # cargo clippy -D warnings + 13-crate 全工作区 902 项测试 + 全部 8 个原生组件 --self-test（含 selandia-stage）
 ./check.sh            # 全量配置 + 编译测试 + 27 项核心运行 CLI 工具与 12 个官方运行包 + 当前活跃 Niri 会话健康检查
 ```
 

@@ -1,24 +1,31 @@
 //! Zero-`gdk-pixbuf` / zero-`libglycin` static image decoder and procedural fallback generator.
 //!
 //! # Responsibilities
-//! - Sniffs image format strictly via magic bytes ([`ImageFormat`]).
-//! - Decodes PNG via runtime `dlopen("libpng16.so.16")` simplified API (`png_image_*`) and WebP
-//!   via runtime `dlopen("libwebp.so.7")` (`WebPDecodeRGBA` / `WebPFree`), enforcing
-//!   [`MAX_DECODED_PIXELS`] (64 MP) against decompression bombs.
+//! - Sniffs image format strictly via magic bytes ([`ImageFormat`]) with extension fallback for
+//!   [`load_static_image_rgba`].
+//! - Decodes PNG via runtime `dlopen("libpng16.so.16")` simplified API (`png_image_*`), JPEG via
+//!   runtime `dlopen("libturbojpeg.so.0")` (`tjInitDecompress` / `tjDecompressHeader3` /
+//!   `tjDecompress2`), and WebP via runtime `dlopen("libwebp.so.7")` (`WebPDecodeRGBA` /
+//!   `WebPFree`), enforcing [`MAX_DECODED_PIXELS`] (64 MP) and [`MAX_COMPRESSED_FILE_BYTES`]
+//!   (128 MiB) against decompression bombs.
 //! - Synthesizes deterministic zero-I/O wallpaper textures via
 //!   [`generate_procedural_wallpaper_rgba`] for instant smoke testing or missing wallpaper fallback.
 //!
 //! # Non-Responsibilities
 //! - Does NOT initialize GTK4, GDK4, `gdk-pixbuf`, `libglycin`, or `libmpv`.
+//! - Does NOT decode animated/vector/next-gen formats (SVG/GIF/AVIF/JXL) — returns explicit errors
+//!   so `selandia-shell` can gracefully fall back to GTK4.
 //!
 //! # Safety & Invariants
 //! - `PngImage` layout verified against `/usr/include/libpng16/png.h` (`size_of == 104`,
 //!   exact field offsets asserted at compile time).
-//! - Always invokes `png_image_free` on error paths when `opaque` is non-null.
+//! - TurboJPEG constants (`TJPF_RGBA = 7`, `TJFLAG_FASTDCT = 2048`, `TJSAMP_444 = 0`) and
+//!   function signatures verified directly against `/usr/include/turbojpeg.h`.
+//! - Always invokes `png_image_free` / `tjDestroy` / `WebPFree` on every return path.
 
 #![allow(non_camel_case_types, dead_code)]
 
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_uchar, c_ulong, c_void};
 use std::path::Path;
 
 use selandia_design::ResolvedTheme;
@@ -28,8 +35,17 @@ use super::DynLib;
 /// Hard safety cap against malformed huge dimensions / decompression bombs (64 megapixels).
 pub const MAX_DECODED_PIXELS: usize = 64 * 1024 * 1024;
 
+/// Hard cap on compressed JPEG/WebP file bytes read into memory (128 MiB).
+pub const MAX_COMPRESSED_FILE_BYTES: u64 = 128 * 1024 * 1024;
+
 const PNG_IMAGE_VERSION: u32 = 1;
 const PNG_FORMAT_RGBA: u32 = 3;
+
+// Verified directly against `/usr/include/turbojpeg.h`.
+const TJPF_RGBA: c_int = 7;
+const TJFLAG_FASTDCT: c_int = 2048;
+#[cfg(test)]
+const TJSAMP_444: c_int = 0;
 
 /// Decoded tightly packed sRGB `RGBA8` pixel buffer (top-down row order).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,24 +125,75 @@ impl PngImage {
     }
 }
 
-/// Decode a PNG or WebP image file into tightly packed `RGBA8` pixels.
+/// Returns `true` when `path`'s extension is one of the static formats decoded natively by
+/// `selandia-stage` (`.png`, `.jpg`, `.jpeg`, `.webp`).
+pub fn is_supported_static_image_path(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref(),
+        Some("png" | "jpg" | "jpeg" | "webp")
+    )
+}
+
+/// Probe runtime availability of `libpng16.so.16`, `libturbojpeg.so.0`, and `libwebp.so.7`.
+pub fn probe_image_codecs() -> Vec<(&'static str, Result<(), String>)> {
+    ["libpng16.so.16", "libturbojpeg.so.0", "libwebp.so.7"]
+        .into_iter()
+        .map(|soname| (soname, DynLib::open(soname).map(|_| ())))
+        .collect()
+}
+
+/// Decode a static PNG, JPEG, or WebP wallpaper file into tightly packed `RGBA8` pixels.
 ///
-/// Fails cleanly on missing files, oversized images (`> MAX_DECODED_PIXELS`), unsupported formats
-/// (such as JPEG when no external decoder is bound), or missing runtime libraries.
-pub fn decode_image_file(path: &Path) -> Result<DecodedRgbaImage, String> {
+/// Dispatches strictly by leading magic bytes with lowercase extension fallback. Returns crisp
+/// errors for unsupported formats (such as SVG, GIF, AVIF, JXL), missing files, oversized images
+/// (`> MAX_DECODED_PIXELS`), or missing runtime codec libraries.
+pub fn load_static_image_rgba(path: &Path) -> Result<DecodedRgbaImage, String> {
     let header = read_header(path, 16)?;
-    match sniff_image_format(&header) {
+    let fmt = match sniff_image_format(&header) {
+        ImageFormat::Unknown => match path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("png") => ImageFormat::Png,
+            Some("jpg" | "jpeg") => ImageFormat::Jpeg,
+            Some("webp") => ImageFormat::Webp,
+            _ => ImageFormat::Unknown,
+        },
+        detected => detected,
+    };
+
+    match fmt {
         ImageFormat::Png => decode_png_file(path),
+        ImageFormat::Jpeg => decode_jpeg_rgba_via_turbojpeg(path),
         ImageFormat::Webp => decode_webp_file(path),
-        ImageFormat::Jpeg => Err(format!(
-            "unsupported image format JPEG for '{}' (stage runtime decoder supports PNG and WebP)",
-            path.display()
-        )),
         ImageFormat::Unknown => Err(format!(
-            "unrecognized image magic bytes in '{}'",
+            "unsupported static image format for '{}' (selandia-stage supports PNG, JPEG, WebP)",
             path.display()
         )),
     }
+}
+
+/// Backward-compatible alias for [`load_static_image_rgba`].
+pub fn decode_image_file(path: &Path) -> Result<DecodedRgbaImage, String> {
+    load_static_image_rgba(path)
+}
+
+fn read_bounded_file(path: &Path) -> Result<Vec<u8>, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|err| format!("failed to stat '{}': {err}", path.display()))?;
+    if meta.len() > MAX_COMPRESSED_FILE_BYTES {
+        return Err(format!(
+            "image file '{}' ({} bytes) exceeds safety limit ({MAX_COMPRESSED_FILE_BYTES} bytes)",
+            path.display(),
+            meta.len()
+        ));
+    }
+    std::fs::read(path).map_err(|err| format!("failed to read '{}': {err}", path.display()))
 }
 
 fn read_header(path: &Path, len: usize) -> Result<Vec<u8>, String> {
@@ -214,9 +281,191 @@ fn decode_png_file(path: &Path) -> Result<DecodedRgbaImage, String> {
     })
 }
 
+struct TjHandleGuard {
+    handle: *mut c_void,
+    destroy_fn: unsafe extern "C" fn(*mut c_void) -> c_int,
+}
+
+impl Drop for TjHandleGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            // SAFETY: `self.handle` was created by `tjInitDecompress` / `tjInitCompress`.
+            unsafe {
+                let _ = (self.destroy_fn)(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+fn tj_error_string(
+    err_fn: unsafe extern "C" fn(*mut c_void) -> *mut c_char,
+    handle: *mut c_void,
+) -> String {
+    // SAFETY: `tjGetErrorStr2` returns a valid NUL-terminated static or handle-local string.
+    let ptr = unsafe { err_fn(handle) };
+    if ptr.is_null() {
+        "unknown TurboJPEG error".to_string()
+    } else {
+        unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+type TjInitFn = unsafe extern "C" fn() -> *mut c_void;
+type TjDecompressHeader3Fn = unsafe extern "C" fn(
+    *mut c_void,
+    *const c_uchar,
+    c_ulong,
+    *mut c_int,
+    *mut c_int,
+    *mut c_int,
+    *mut c_int,
+) -> c_int;
+type TjDecompress2Fn = unsafe extern "C" fn(
+    *mut c_void,
+    *const c_uchar,
+    c_ulong,
+    *mut c_uchar,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+) -> c_int;
+type TjDestroyFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+type TjGetErrorStr2Fn = unsafe extern "C" fn(*mut c_void) -> *mut c_char;
+#[cfg(test)]
+type TjCompress2Fn = unsafe extern "C" fn(
+    *mut c_void,
+    *const c_uchar,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+    *mut *mut c_uchar,
+    *mut c_ulong,
+    c_int,
+    c_int,
+    c_int,
+) -> c_int;
+#[cfg(test)]
+type TjFreeFn = unsafe extern "C" fn(*mut c_uchar);
+
+/// Decode a JPEG file to tightly packed top-down `RGBA8` pixels via runtime `dlopen("libturbojpeg.so.0")`.
+pub fn decode_jpeg_rgba_via_turbojpeg(path: &Path) -> Result<DecodedRgbaImage, String> {
+    let data = read_bounded_file(path)?;
+    let lib = DynLib::open("libturbojpeg.so.0")?;
+    // SAFETY: Signatures match `/usr/include/turbojpeg.h` on x86_64 Linux.
+    let (init_dec, dec_hdr3, dec2, destroy, err_str2): (
+        TjInitFn,
+        TjDecompressHeader3Fn,
+        TjDecompress2Fn,
+        TjDestroyFn,
+        TjGetErrorStr2Fn,
+    ) = unsafe {
+        (
+            lib.symbol_fn("tjInitDecompress")?,
+            lib.symbol_fn("tjDecompressHeader3")?,
+            lib.symbol_fn("tjDecompress2")?,
+            lib.symbol_fn("tjDestroy")?,
+            lib.symbol_fn("tjGetErrorStr2")?,
+        )
+    };
+
+    // SAFETY: `tjInitDecompress` takes no parameters and returns NULL on failure.
+    let raw_handle = unsafe { init_dec() };
+    if raw_handle.is_null() {
+        return Err(format!(
+            "libturbojpeg tjInitDecompress failed for '{}': {}",
+            path.display(),
+            tj_error_string(err_str2, std::ptr::null_mut())
+        ));
+    }
+    let guard = TjHandleGuard {
+        handle: raw_handle,
+        destroy_fn: destroy,
+    };
+
+    let mut w: c_int = 0;
+    let mut h: c_int = 0;
+    let mut subsamp: c_int = 0;
+    let mut colorspace: c_int = 0;
+    // SAFETY: `data` is readable for `data.len()` bytes; output integers are valid locals.
+    let hdr_rc = unsafe {
+        dec_hdr3(
+            guard.handle,
+            data.as_ptr(),
+            data.len() as c_ulong,
+            &mut w,
+            &mut h,
+            &mut subsamp,
+            &mut colorspace,
+        )
+    };
+    if hdr_rc != 0 {
+        return Err(format!(
+            "libturbojpeg header decode failed for '{}': {}",
+            path.display(),
+            tj_error_string(err_str2, guard.handle)
+        ));
+    }
+    if w <= 0 || h <= 0 {
+        return Err(format!(
+            "invalid JPEG dimensions {w}x{h} in '{}'",
+            path.display()
+        ));
+    }
+
+    let pixels = (w as usize)
+        .checked_mul(h as usize)
+        .ok_or_else(|| "JPEG dimensions overflow usize".to_string())?;
+    if pixels > MAX_DECODED_PIXELS {
+        return Err(format!(
+            "JPEG dimensions {w}x{h} exceed safety limit ({MAX_DECODED_PIXELS} pixels)"
+        ));
+    }
+    let byte_len = pixels
+        .checked_mul(4)
+        .ok_or_else(|| "JPEG RGBA buffer size overflow".to_string())?;
+    let pitch = w
+        .checked_mul(4)
+        .ok_or_else(|| "JPEG row pitch overflow c_int".to_string())?;
+    let mut rgba = vec![0u8; byte_len];
+
+    // SAFETY: `rgba` is sized exactly `w * h * 4` matching `pitch = w * 4` and `TJPF_RGBA`
+    // (alpha guaranteed opaque 255 by libjpeg-turbo).
+    let dec_rc = unsafe {
+        dec2(
+            guard.handle,
+            data.as_ptr(),
+            data.len() as c_ulong,
+            rgba.as_mut_ptr(),
+            w,
+            pitch,
+            h,
+            TJPF_RGBA,
+            TJFLAG_FASTDCT,
+        )
+    };
+    if dec_rc != 0 {
+        return Err(format!(
+            "libturbojpeg decompress failed for '{}': {}",
+            path.display(),
+            tj_error_string(err_str2, guard.handle)
+        ));
+    }
+
+    Ok(DecodedRgbaImage {
+        width: w as u32,
+        height: h as u32,
+        rgba,
+    })
+}
+
 fn decode_webp_file(path: &Path) -> Result<DecodedRgbaImage, String> {
-    let data =
-        std::fs::read(path).map_err(|err| format!("failed to read '{}': {err}", path.display()))?;
+    let data = read_bounded_file(path)?;
     let lib = DynLib::open("libwebp.so.7")?;
     // SAFETY: Signatures match `/usr/include/webp/decode.h` and `/usr/include/webp/types.h`.
     let (webp_decode_rgba, webp_free): (
@@ -447,5 +696,88 @@ mod tests {
         let has_variance = img.rgba.as_chunks::<4>().0.iter().any(|px| px.as_slice() != first);
         assert!(has_variance, "procedural wallpaper must contain tonal variance");
         assert!(img.rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+    }
+
+    #[test]
+    fn supported_extension_filter_accepts_png_jpeg_webp_only() {
+        for ok in ["a.png", "b.JPG", "c.jpeg", "/x/d.WeBp"] {
+            assert!(is_supported_static_image_path(Path::new(ok)), "{ok}");
+        }
+        for no in ["a.svg", "b.gif", "c.avif", "d.jxl", "e.mp4", "noext"] {
+            assert!(!is_supported_static_image_path(Path::new(no)), "{no}");
+        }
+    }
+
+    #[test]
+    fn decodes_real_jpeg_fixture_via_libturbojpeg() {
+        let lib = DynLib::open("libturbojpeg.so.0").expect("libturbojpeg.so.0 must be installed");
+        let (init_cmp, cmp2, tj_free, destroy): (TjInitFn, TjCompress2Fn, TjFreeFn, TjDestroyFn) =
+            unsafe {
+            (
+                lib.symbol_fn("tjInitCompress").unwrap(),
+                lib.symbol_fn("tjCompress2").unwrap(),
+                lib.symbol_fn("tjFree").unwrap(),
+                lib.symbol_fn("tjDestroy").unwrap(),
+            )
+        };
+
+        let src: [u8; 16] = [
+            220, 40, 40, 255, // top-left red
+            40, 220, 40, 255, // top-right green
+            40, 60, 220, 255, // bottom-left blue
+            220, 220, 220, 255, // bottom-right white
+        ];
+        let handle = unsafe { init_cmp() };
+        assert!(!handle.is_null());
+        let guard = TjHandleGuard {
+            handle,
+            destroy_fn: destroy,
+        };
+        let mut jpeg_ptr: *mut c_uchar = std::ptr::null_mut();
+        let mut jpeg_size: c_ulong = 0;
+        let rc = unsafe {
+            cmp2(
+                guard.handle,
+                src.as_ptr(),
+                2,
+                8,
+                2,
+                TJPF_RGBA,
+                &mut jpeg_ptr,
+                &mut jpeg_size,
+                TJSAMP_444,
+                98,
+                0,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert!(!jpeg_ptr.is_null() && jpeg_size > 0);
+        let jpeg_bytes = unsafe { std::slice::from_raw_parts(jpeg_ptr, jpeg_size as usize) }.to_vec();
+        unsafe { tj_free(jpeg_ptr) };
+        drop(guard);
+
+        let tmp_path = std::env::temp_dir().join(format!(
+            "selandia-stage-test-{}-{}.jpg",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&tmp_path, &jpeg_bytes).expect("write fixture jpeg");
+
+        let decoded = load_static_image_rgba(&tmp_path).expect("decode jpeg via libturbojpeg");
+        let _ = std::fs::remove_file(&tmp_path);
+
+        assert_eq!(decoded.width, 2);
+        assert_eq!(decoded.height, 2);
+        assert_eq!(decoded.rgba.len(), 16);
+        for (got, want) in decoded.rgba.as_chunks::<4>().0.iter().zip(src.as_chunks::<4>().0) {
+            assert_eq!(got[3], 255, "decoded JPEG alpha must be opaque");
+            for ch in 0..3 {
+                let diff = got[ch].abs_diff(want[ch]);
+                assert!(diff <= 20, "channel {ch} mismatch: got={got:?} want={want:?}");
+            }
+        }
     }
 }

@@ -13,6 +13,9 @@
 //!   decisions, and `PlaylistInterval`/`PlaylistOrder`/`PlaylistTrigger` scheduling & shuffle.
 //! - `shuffle_bag`: Deterministic Fisher-Yates anti-repeat shuffle deck (`ShuffleDeck`), pure
 //!   `pick_next_anti_repeat` helper, and zero-hardcode multi-monitor sync/distinct-shuffle helpers.
+//! - `stage_client`: Native `selandia-stage` NDJSON IPC client (re-exporting `selandia_ipc::stage`
+//!   without leaking EGL/GLES links into `selandia-sys`), FD-clean auto-spawn, `ColorFieldUpdated`
+//!   event subscription, and ownership-aware shutdown.
 //! - `wallpaperd_client`: Native `selandia-wallpaperd` NDJSON IPC client, auto-spawn/reap lifecycle,
 //!   background event subscription, and instantaneous `VideoEof` notification.
 //! - `external_backends`: Legacy `mpvpaper` fallback (CLI builder, lifecycle) and
@@ -31,6 +34,7 @@ pub mod policies;
 pub mod scanner;
 pub mod scene_props;
 pub mod shuffle_bag;
+pub mod stage_client;
 pub mod state;
 pub mod wallpaperd_client;
 
@@ -45,6 +49,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub use stage_client::{
+    StageClient, StageDisplayPrefs, StageEvent, StageRequest, StageResponse, StageRole,
+    StageSubscriber, StageWallpaperFitMode, default_stage_socket_path, is_stage_supported_image,
+};
 pub use wallpaperd_client::{
     WallpaperdClient, WallpaperdEvent, WallpaperdFitMode, WallpaperdLayer,
     WallpaperdLoadRequest, WallpaperdSetFitModeRequest, WallpaperdSubscriber,

@@ -247,9 +247,10 @@ impl WallpaperSurface {
         self.texture_cache.borrow().len()
     }
 
-    /// Release retained static wallpaper textures and cancel in-flight decodes once an external
-    /// `Layer::Background` renderer (`selandia-wallpaperd` / `mpvpaper` / `linux-wallpaperengine`)
-    /// owns the screen.
+    /// Release retained static wallpaper textures, cancel in-flight decodes, and safely unrealize
+    /// GTK4's `64 MiB` (`2 × 32 MiB` @ 4K) wallpaper DMA-BUF surface once an external
+    /// `Layer::Background` renderer (`selandia-stage` / `selandia-wallpaperd` / `mpvpaper` /
+    /// `linux-wallpaperengine`) owns the screen.
     pub fn suspend_for_external(&mut self) {
         self.load_seq.set(self.load_seq.get().wrapping_add(1));
         self.pic_a.set_paintable(gdk4::Paintable::NONE);
@@ -257,10 +258,34 @@ impl WallpaperSurface {
         self.texture_cache.borrow_mut().clear();
         self.last_path = None;
         self.using_procedural.set(true);
+        let was_gl = crate::wayland_bridge::window_uses_gl_renderer(&self.window);
         if self.window.is_visible() {
             self.window.set_visible(false);
         }
         self.window.set_opacity(1.0);
+        if self.window.is_realized() && !self.window.is_visible() {
+            if !self.window.is_mapped() {
+                WidgetExt::unrealize(&self.window);
+                if was_gl {
+                    crate::wayland_bridge::schedule_gl_dmabuf_reclaim();
+                }
+                crate::daemon::trim_allocator_memory();
+            } else {
+                // Defer `unrealize` until after the active frame finishes unmapping so GTK4 never
+                // violates `GDK_FRAME_PREPARING`.
+                let win = self.window.clone();
+                glib::idle_add_local_once(move || {
+                    if !win.is_visible() && !win.is_mapped() && win.is_realized() {
+                        let deferred_was_gl = crate::wayland_bridge::window_uses_gl_renderer(&win);
+                        WidgetExt::unrealize(&win);
+                        if deferred_was_gl {
+                            crate::wayland_bridge::schedule_gl_dmabuf_reclaim();
+                        }
+                        crate::daemon::trim_allocator_memory();
+                    }
+                });
+            }
+        }
     }
 
     /// Update fit mode, alignment, zoom, blur backdrop, or background color immediately

@@ -17,13 +17,15 @@
 //! - [`ffi`]: Zero-`bindgen` C FFI (`libEGL`, `libGLESv2`, `libwayland-egl`) + lazy `dlopen` loaders.
 //! - [`egl_device`]: Explicit `main_device` EGL selection, DRM FD hygiene, `GbmDeviceProbe`.
 //! - [`gpu_pipeline`]: Single-context Dual-Kawase blur pyramid, async PBO color-field, rail renderer.
+//! - [`ipc_server`]: Pure non-blocking Unix-domain NDJSON IPC server polled inside `libc::poll()`.
 //! - [`wayland_host`]: Pure `wayland-client` event loop, `--smoke-nested` harness, and daemon mode.
-//! - [`self_test`]: Headless-safe 7-check architectural invariant verifier.
+//! - [`self_test`]: Headless-safe 8-check architectural invariant verifier.
 
 pub mod cli;
 pub mod egl_device;
 pub mod ffi;
 pub mod gpu_pipeline;
+pub mod ipc_server;
 pub mod layout;
 pub mod physics;
 pub mod self_test;
@@ -37,6 +39,7 @@ pub use egl_device::{
     GbmDeviceProbe, StageEglContext, StageWindowSurface, probe_gbm_platform_availability,
 };
 pub use gpu_pipeline::{PipelineTelemetry, StageGpuPipeline};
+pub use ipc_server::StageIpcServer;
 pub use layout::{
     IntRect, PointerHitResult, StagePillSpec, StageSurfaceGeometry, compute_rail_layout,
 };

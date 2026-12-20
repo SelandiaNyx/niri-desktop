@@ -50,6 +50,7 @@ pub(super) struct WallpaperWorker {
     library: Arc<RwLock<WallpaperLibrarySnapshot>>,
     pub(super) eof_notify: Arc<Notify>,
     pub(super) color_field_notify: Arc<Notify>,
+    pub(super) stage_color_field_notify: Arc<Notify>,
     pub(super) boot_rx: oneshot::Receiver<()>,
     pub(super) boot_done: bool,
     boot_retry_left: u8,
@@ -64,13 +65,18 @@ impl WallpaperWorker {
         if !ephemeral {
             WallpaperBackendController::reap_stale_managed_renderer();
         }
-        let controller = if ephemeral {
+        let mut controller = if ephemeral {
             WallpaperBackendController::new(PathBuf::from("/dev/null"), WallpaperStateFile::default())
         } else {
             WallpaperBackendController::from_default_state()
         };
+        if ephemeral {
+            // Never spawn, connect to, or shut down a host `selandia-stage` daemon in tests.
+            controller.set_stage_enabled(false);
+        }
         let eof_notify = controller.wallpaperd_eof_notifier();
         let color_field_notify = controller.wallpaperd_color_field_notifier();
+        let stage_color_field_notify = controller.stage_color_field_notifier();
         let library = Arc::new(RwLock::new(WallpaperLibrarySnapshot::default()));
         let (boot_tx, boot_rx) = oneshot::channel::<()>();
 
@@ -95,6 +101,7 @@ impl WallpaperWorker {
             library,
             eof_notify,
             color_field_notify,
+            stage_color_field_notify,
             boot_rx,
             boot_done: ephemeral,
             boot_retry_left: if ephemeral { 0 } else { 2 },
@@ -141,8 +148,8 @@ impl WallpaperWorker {
                     env.primary_output.as_deref(),
                 );
             let _ = self.ui_tx.send(UiEvent::WallpaperDisplayUpdated(eff_disp));
-            if sel.mode == "live" || item.kind != WallpaperKind::Image {
-                if let Ok(act) = self
+            if !self.ephemeral {
+                match self
                     .controller
                     .apply_wallpaper_for_output(
                         &item,
@@ -152,17 +159,34 @@ impl WallpaperWorker {
                     )
                     .await
                 {
-                    self.boot_retry_left = 0;
-                    dispatch_wallpaper_render_action(act, &self.ui_tx);
-                    let _ = self
-                        .controller
-                        .sync_smart_mute(
-                            env.audio,
-                            env.audio_snap,
-                            env.perf_mode,
-                            env.gaming_mute_wallpaper,
-                        )
-                        .await;
+                    Ok(act) => {
+                        self.boot_retry_left = 0;
+                        dispatch_wallpaper_render_action(act, &self.ui_tx);
+                        if item.kind != WallpaperKind::Image {
+                            let _ = self
+                                .controller
+                                .sync_smart_mute(
+                                    env.audio,
+                                    env.audio_snap,
+                                    env.perf_mode,
+                                    env.gaming_mute_wallpaper,
+                                )
+                                .await;
+                        }
+                    }
+                    Err(err) if item.kind == WallpaperKind::Image => {
+                        tracing::warn!(
+                            ?err,
+                            "boot static wallpaper apply failed; keeping GTK4 backdrop"
+                        );
+                        self.boot_retry_left = 0;
+                        let _ = self.ui_tx.send(UiEvent::WallpaperBackdropUpdated {
+                            image_path: Some(item.media_path),
+                            external_active: false,
+                            fallback_notice: None,
+                        });
+                    }
+                    Err(_) => {}
                 }
             } else {
                 self.boot_retry_left = 0;
@@ -196,6 +220,49 @@ impl WallpaperWorker {
                 scene_cut,
             });
         }
+    }
+
+    /// Forward `selandia-stage` `ColorFieldUpdated` event to the GTK loop's `ColorFieldDamper`.
+    pub(super) fn on_stage_color_field_notified(&self) {
+        if let Some(selandia_sys::StageEvent::ColorFieldUpdated {
+            path,
+            seeds_hex,
+            edge_luma_p95_permille,
+            mean_luma_permille,
+            scene_cut,
+        }) = self.controller.take_latest_stage_color_field()
+            && !seeds_hex.is_empty()
+        {
+            // Reorder `[top, right, bottom, left]` (Stage UBO) -> `[top, bottom, left, right]` (Shell).
+            let reordered = [
+                edge_luma_p95_permille[0],
+                edge_luma_p95_permille[2],
+                edge_luma_p95_permille[3],
+                edge_luma_p95_permille[1],
+            ];
+            let _ = self.ui_tx.send(UiEvent::WallpaperColorFieldReady {
+                generation: None,
+                path,
+                seeds_hex,
+                edge_luma_p95_permille: Some(reordered),
+                mean_luma_permille: Some(mean_luma_permille),
+                scene_cut,
+            });
+        }
+    }
+
+    pub(super) async fn sync_stage_window_adjacent(&mut self, adjacent: bool) {
+        if self.ephemeral {
+            return;
+        }
+        self.controller.set_stage_window_adjacent(adjacent).await;
+    }
+
+    pub(super) async fn sync_stage_theme(&self, req: &selandia_ipc::stage::StageRequest) {
+        if self.ephemeral {
+            return;
+        }
+        self.controller.set_stage_theme(req).await;
     }
 
     /// Instant zero-latency playlist advancement when `selandia-wallpaperd` pushes `VideoEof`.
@@ -693,6 +760,13 @@ pub(super) fn dispatch_wallpaper_render_action(
             let _ = ui_tx.send(UiEvent::WallpaperBackdropUpdated {
                 image_path: Some(image_path),
                 external_active: false,
+                fallback_notice: None,
+            });
+        }
+        WallpaperRenderAction::NativeStage { image_path, .. } => {
+            let _ = ui_tx.send(UiEvent::WallpaperBackdropUpdated {
+                image_path: Some(image_path),
+                external_active: true,
                 fallback_notice: None,
             });
         }

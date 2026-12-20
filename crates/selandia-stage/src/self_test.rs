@@ -1,4 +1,4 @@
-//! Headless-safe 7-check self-test suite for `selandia-stage --self-test`.
+//! Headless-safe 8-check self-test suite for `selandia-stage --self-test`.
 //!
 //! # Responsibilities
 //! - Executes strictly without `WAYLAND_DISPLAY` or `DISPLAY` so CI and minimal Arch hosts can
@@ -9,7 +9,8 @@
 //!   4. `glsl_shaders_and_cpu_sdf_parity`
 //!   5. `dmabuf_sysfs_and_d3cold_guard`
 //!   6. `passive_pipewire_fft_and_silence_gate`
-//!   7. `zero_forbidden_libraries_in_process`
+//!   7. `ipc_protocol_and_image_codecs`
+//!   8. `zero_forbidden_libraries_in_process`
 //!
 //! # Non-Responsibilities
 //! - Does NOT open `/dev/dri/*` nodes, connect to Wayland, or initialize EGL contexts.
@@ -19,16 +20,21 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use selandia_design::{ColorMode, EyeCareMode, ThemeUniformBlock, all_presets};
+use selandia_ipc::stage::{
+    StageDisplayPrefs, StageEvent, StageRequest, StageResponse, StageRole, StageWallpaperFitMode,
+};
 use selandia_wayland::dmabuf_device::{
     decode_dmabuf_dev_t, encode_dev_t_le, parse_open_drm_render_fds, resolve_render_node_in_dir,
 };
 use serde::Serialize;
 
 use crate::cli::StageEdge;
+use crate::ffi::image_io::probe_image_codecs;
 use crate::ffi::pipewire::{
     FFT_BAND_COUNT, FFT_WINDOW_LEN, PASSIVE_MONITOR_PROPERTIES, SILENCE_TIMEOUT, SilenceGate,
     SpscAudioRing, compute_fft32_bands,
 };
+use crate::ipc_server::StageIpcServer;
 use crate::layout::{PointerHitResult, compute_rail_layout};
 use crate::physics::{AdaptiveRefractionController, AnalyticalSpring, SpringParams};
 use crate::shaders::{
@@ -62,9 +68,9 @@ const FORBIDDEN_LIBRARY_SUBSTRINGS: &[&str] = &[
     "libgdk_pixbuf",
 ];
 
-/// Run all 7 headless-safe Phase 2 self-tests and return a structured report.
+/// Run all 8 headless-safe Phase 2 self-tests and return a structured report.
 pub fn run_self_test() -> Result<StageSelfTestReport, String> {
-    let mut checks = Vec::with_capacity(7);
+    let mut checks = Vec::with_capacity(8);
 
     checks.push(check_result(
         "theme_ubo_256b_and_adaptive_fade",
@@ -89,6 +95,10 @@ pub fn run_self_test() -> Result<StageSelfTestReport, String> {
     checks.push(check_result(
         "passive_pipewire_fft_and_silence_gate",
         check_passive_pipewire_fft_and_silence_gate(),
+    ));
+    checks.push(check_result(
+        "ipc_protocol_and_image_codecs",
+        check_ipc_protocol_and_image_codecs(),
     ));
 
     let forbidden_libs_found = scan_proc_maps_for_forbidden_libs()?;
@@ -387,6 +397,80 @@ fn check_passive_pipewire_fft_and_silence_gate() -> Result<String, String> {
     ))
 }
 
+fn check_ipc_protocol_and_image_codecs() -> Result<String, String> {
+    // 1. Verify StageRequest / StageResponse / StageEvent JSON wire round-trips.
+    let req = StageRequest::LoadWallpaper {
+        path: "/sample.jpg".to_string(),
+        display: StageDisplayPrefs {
+            fit_mode: StageWallpaperFitMode::Auto,
+            align_x: 0.5,
+            align_y: 0.5,
+            zoom: 1.0,
+            bg_color: "#0c1117".to_string(),
+            blur_backdrop: true,
+        },
+    };
+    let req_json = serde_json::to_string(&req).map_err(|e| e.to_string())?;
+    let req_back: StageRequest = serde_json::from_str(&req_json).map_err(|e| e.to_string())?;
+    if req_back != req {
+        return Err("StageRequest JSON round-trip mismatch".to_string());
+    }
+
+    let resp = StageResponse::Pong {
+        pid: 1,
+        role: StageRole::Wallpaper,
+        bound_render_node: None,
+        main_device_matches: true,
+        swap_interval: 0,
+        active_wallpaper: None,
+        window_adjacent: false,
+        adaptive_fade: 1.0,
+    };
+    let resp_json = serde_json::to_string(&resp).map_err(|e| e.to_string())?;
+    let resp_back: StageResponse = serde_json::from_str(&resp_json).map_err(|e| e.to_string())?;
+    if resp_back != resp {
+        return Err("StageResponse JSON round-trip mismatch".to_string());
+    }
+
+    let ev = StageEvent::ColorFieldUpdated {
+        path: "/sample.jpg".to_string(),
+        seeds_hex: vec!["#39c5bb".to_string()],
+        edge_luma_p95_permille: [100, 120, 140, 160],
+        mean_luma_permille: 130,
+        scene_cut: true,
+    };
+    let ev_json = serde_json::to_string(&ev).map_err(|e| e.to_string())?;
+    let ev_back: StageEvent = serde_json::from_str(&ev_json).map_err(|e| e.to_string())?;
+    if ev_back != ev {
+        return Err("StageEvent JSON round-trip mismatch".to_string());
+    }
+
+    // 2. Verify symlink-refusing socket guard without leaving any temp artifacts behind.
+    let dir = make_temp_dir("selftest-ipc");
+    let target = dir.join("target.txt");
+    let link = dir.join("stage.sock");
+    std::fs::write(&target, "guard").map_err(|e| e.to_string())?;
+    symlink(&target, &link).map_err(|e| e.to_string())?;
+    let sym_res = StageIpcServer::bind(link);
+    let _ = std::fs::remove_dir_all(&dir);
+    if !matches!(sym_res, Err(ref msg) if msg.contains("symlink")) {
+        return Err("StageIpcServer failed to refuse symlink path".to_string());
+    }
+
+    // 3. Probe runtime image codecs (libpng16, libturbojpeg, libwebp).
+    let mut codec_summary = Vec::new();
+    for (soname, res) in probe_image_codecs() {
+        match res {
+            Ok(()) => codec_summary.push(format!("{soname}=ok")),
+            Err(err) => return Err(format!("image codec probe failed for {soname}: {err}")),
+        }
+    }
+    Ok(format!(
+        "NDJSON round-trip ok, symlink guard ok, codecs: {}",
+        codec_summary.join(", ")
+    ))
+}
+
 fn scan_proc_maps_for_forbidden_libs() -> Result<Vec<String>, String> {
     let maps = std::fs::read_to_string("/proc/self/maps")
         .map_err(|err| format!("failed to read /proc/self/maps: {err}"))?;
@@ -421,10 +505,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn headless_self_test_suite_passes_all_7_checks() {
-        let report = run_self_test().expect("all 7 self-test checks must pass");
+    fn headless_self_test_suite_passes_all_8_checks() {
+        let report = run_self_test().expect("all 8 self-test checks must pass");
         assert!(report.ok);
-        assert_eq!(report.checks.len(), 7);
+        assert_eq!(report.checks.len(), 8);
         assert!(report.forbidden_libs_found.is_empty());
     }
 }

@@ -9,6 +9,7 @@
 
 mod mpv_ipc;
 mod playlist_and_scenes;
+mod stage_e2e;
 mod wallpaperd_e2e;
 
 use std::env;

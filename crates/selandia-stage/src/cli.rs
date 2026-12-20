@@ -16,6 +16,7 @@
 use std::path::PathBuf;
 
 use selandia_design::{StageUiResidencePolicy, UiGtkRendererPreference};
+use selandia_ipc::stage::StageRole;
 
 /// Screen edge where the Stage optical rail anchors via `zwlr_layer_surface_v1`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -91,6 +92,7 @@ impl Default for SmokeNestedOptions {
 /// Options for the long-running `selandia-stage` daemon mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StageDaemonOptions {
+    pub role: StageRole,
     pub socket_path: Option<PathBuf>,
     pub edge: StageEdge,
     pub wallpaper_path: Option<PathBuf>,
@@ -105,6 +107,7 @@ pub struct StageDaemonOptions {
 impl Default for StageDaemonOptions {
     fn default() -> Self {
         Self {
+            role: StageRole::Full,
             socket_path: None,
             edge: StageEdge::Left,
             wallpaper_path: None,
@@ -139,9 +142,10 @@ OPTIONS:
     -V, --version                      Print version and exit
         --self-test                    Run headless physics, layout, shader, and FFI self-checks
         --smoke-nested                 Run isolated nested compositor smoke test
+        --role <wallpaper|full>        Daemon surface role: full (default) or wallpaper-only
         --socket <PATH>                Override IPC socket path (daemon mode)
         --edge <left|right|top|bottom> Anchor edge for the optical rail (default: left)
-        --wallpaper <PATH>             Optional static PNG/WebP wallpaper image path
+        --wallpaper <PATH>             Optional static PNG/JPEG/WebP wallpaper image path
         --residence <POLICY>           UI residence: balanced_resident (default), eco_on_demand,
                                        ultra_low_latency
         --ui-renderer <PREF>           UI renderer: vulkan_first (default), gl_forced, auto
@@ -182,6 +186,12 @@ where
             }
             "--smoke-nested" => {
                 smoke_nested = true;
+            }
+            "--role" => {
+                let val = next_value(&items, &mut idx, "--role")?;
+                daemon.role = StageRole::from_slug(val).ok_or_else(|| {
+                    format!("invalid --role value '{val}' (expected wallpaper|full)")
+                })?;
             }
             "--socket" => {
                 let val = next_value(&items, &mut idx, "--socket")?;
@@ -334,6 +344,7 @@ mod tests {
         let mode = parse_stage_cli(Vec::<String>::new()).expect("empty args parse");
         match mode {
             StageRunMode::Daemon(opts) => {
+                assert_eq!(opts.role, StageRole::Full);
                 assert_eq!(opts.residence_policy, StageUiResidencePolicy::BalancedResident);
                 assert_eq!(opts.ui_renderer_pref, UiGtkRendererPreference::VulkanFirst);
                 assert_eq!(opts.edge, StageEdge::Left);
@@ -341,6 +352,22 @@ mod tests {
             }
             other => panic!("expected Daemon, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_daemon_role_and_socket_flags() {
+        let mode = parse_stage_cli(["--role", "wallpaper", "--socket", "/run/user/1000/s.sock"])
+            .expect("daemon role flags parse");
+        match mode {
+            StageRunMode::Daemon(opts) => {
+                assert_eq!(opts.role, StageRole::Wallpaper);
+                assert_eq!(opts.socket_path, Some(PathBuf::from("/run/user/1000/s.sock")));
+            }
+            other => panic!("expected Daemon, got {other:?}"),
+        }
+        assert!(parse_stage_cli(["--role", "invalid"]).is_err());
+        assert!(parse_stage_cli(["--role"]).is_err());
+        assert!(parse_stage_cli(["--socket"]).is_err());
     }
 
     #[test]

@@ -661,7 +661,7 @@ is_release_binary_stale() {
             done
             ;;
         selandia-stage)
-            for c in selandia-stage selandia-design selandia-wayland; do
+            for c in selandia-stage selandia-design selandia-ipc selandia-wayland; do
                 [[ -d "${root}/crates/${c}" ]] && probe_paths+=("${root}/crates/${c}")
             done
             ;;

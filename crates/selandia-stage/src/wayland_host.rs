@@ -23,12 +23,18 @@
 //!   BEFORE destroying Wayland proxies and disconnecting [`Connection`].
 
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
-use selandia_design::{ColorMode, EyeCareMode, default_preset};
+use selandia_design::{
+    ColorMode, CornerProfile, DynamicThemeRequest, DynamicVariant, EyeCareMode, ResolvedTheme, Rgb,
+    default_preset, find_preset, parse_dynamic_preset_id, resolve_dynamic_theme,
+};
+use selandia_ipc::stage::{
+    StageEvent, StageRequest, StageResponse, StageRole, resolve_default_stage_socket_path,
+};
 use selandia_wayland::dmabuf_device::decode_dmabuf_dev_t;
 use selandia_wayland::idle_and_effects::{
     BlurRegionRect, SurfaceBlurEffect, capabilities_support_blur,
@@ -65,9 +71,10 @@ use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum
 
 use crate::cli::{SmokeNestedOptions, StageDaemonOptions, StageEdge};
 use crate::egl_device::StageEglContext;
-use crate::ffi::image_io::{decode_image_file, generate_procedural_wallpaper_rgba};
+use crate::ffi::image_io::{generate_procedural_wallpaper_rgba, load_static_image_rgba};
 use crate::ffi::pipewire::PipewireMonitor;
 use crate::gpu_pipeline::StageGpuPipeline;
+use crate::ipc_server::StageIpcServer;
 use crate::layout::{PointerHitResult, StageSurfaceGeometry, compute_rail_layout};
 use crate::physics::{AdaptiveRefractionController, AnalyticalSpring, SpringParams};
 
@@ -77,14 +84,75 @@ const RAIL_NAMESPACE: &str = "selandia-rail";
 const WALLPAPER_NAMESPACE: &str = "selandia-wallpaper";
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+static SIGNAL_PIPE_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+
+struct SignalPipe {
+    read_fd: RawFd,
+    write_fd: RawFd,
+}
+
+impl SignalPipe {
+    fn create() -> Result<Self, String> {
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid 2-element stack array; `O_NONBLOCK | O_CLOEXEC` prevents leaks
+        // and blocking inside signal handler or poll drain.
+        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
+        if rc != 0 {
+            return Err(format!(
+                "pipe2 for signal self-pipe failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        SIGNAL_PIPE_WRITE_FD.store(fds[1], Ordering::Release);
+        Ok(Self {
+            read_fd: fds[0],
+            write_fd: fds[1],
+        })
+    }
+
+    fn read_fd(&self) -> RawFd {
+        self.read_fd
+    }
+
+    fn drain(&self) {
+        let mut buf = [0u8; 64];
+        loop {
+            // SAFETY: `self.read_fd` is a valid non-blocking pipe read end owned by `self`.
+            let n = unsafe { libc::read(self.read_fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                break;
+            }
+        }
+    }
+}
+
+impl Drop for SignalPipe {
+    fn drop(&mut self) {
+        SIGNAL_PIPE_WRITE_FD.store(-1, Ordering::Release);
+        // SAFETY: `read_fd` and `write_fd` are owned exclusively by `self` and closed once.
+        unsafe {
+            libc::close(self.read_fd);
+            libc::close(self.write_fd);
+        }
+    }
+}
 
 extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
     SHUTDOWN_REQUESTED.store(true, Ordering::Release);
+    let fd = SIGNAL_PIPE_WRITE_FD.load(Ordering::Acquire);
+    if fd >= 0 {
+        let byte = 1u8;
+        // SAFETY: `write(2)` is async-signal-safe; ignoring short/EAGAIN result on full pipe.
+        unsafe {
+            let _ = libc::write(fd, (&raw const byte).cast(), 1);
+        }
+    }
 }
 
-fn install_shutdown_handlers() {
+fn install_shutdown_handlers() -> Result<SignalPipe, String> {
     SHUTDOWN_REQUESTED.store(false, Ordering::Release);
-    // SAFETY: `handle_shutdown_signal` only performs an async-signal-safe atomic store.
+    let pipe = SignalPipe::create()?;
+    // SAFETY: `handle_shutdown_signal` only performs atomic operations and async-signal-safe `write`.
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
         sa.sa_sigaction = handle_shutdown_signal as *const () as usize;
@@ -93,6 +161,7 @@ fn install_shutdown_handlers() {
         let _ = libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
         let _ = libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
     }
+    Ok(pipe)
 }
 
 /// JSON report emitted by `selandia-stage --smoke-nested`.
@@ -174,8 +243,10 @@ struct StageWaylandState {
 
     blur_supported: bool,
     bg_configured: bool,
+    bg_closed: bool,
     bg_logical_w: i32,
     bg_logical_h: i32,
+    bg_needs_redraw: bool,
     rail_configured: bool,
     rail_logical_w: i32,
     rail_logical_h: i32,
@@ -187,6 +258,8 @@ struct StageWaylandState {
     main_device_dev_t: Option<u64>,
     dmabuf_feedback_done: bool,
 
+    bg_frame_cb_pending: bool,
+    bg_frame_cb_ready: bool,
     rail_frame_cb_pending: bool,
     rail_frame_cb_ready: bool,
     in_idle_phase: bool,
@@ -222,8 +295,10 @@ impl StageWaylandState {
             _outputs: Vec::new(),
             blur_supported: false,
             bg_configured: false,
+            bg_closed: false,
             bg_logical_w: 1280,
             bg_logical_h: 720,
+            bg_needs_redraw: false,
             rail_configured: false,
             rail_logical_w: 72,
             rail_logical_h: 720,
@@ -232,6 +307,8 @@ impl StageWaylandState {
             fractional_scale_120: 120,
             main_device_dev_t: None,
             dmabuf_feedback_done: false,
+            bg_frame_cb_pending: false,
+            bg_frame_cb_ready: false,
             rail_frame_cb_pending: false,
             rail_frame_cb_ready: false,
             in_idle_phase: false,
@@ -444,12 +521,13 @@ impl Dispatch<ZwlrLayerSurfaceV1, SurfaceKind> for StageWaylandState {
                 layer_surface.ack_configure(serial);
                 match kind {
                     SurfaceKind::Background => {
-                        if width > 0 {
-                            state.bg_logical_w = width as i32;
+                        let new_w = if width > 0 { width as i32 } else { state.bg_logical_w };
+                        let new_h = if height > 0 { height as i32 } else { state.bg_logical_h };
+                        if new_w != state.bg_logical_w || new_h != state.bg_logical_h {
+                            state.bg_needs_redraw = true;
                         }
-                        if height > 0 {
-                            state.bg_logical_h = height as i32;
-                        }
+                        state.bg_logical_w = new_w;
+                        state.bg_logical_h = new_h;
                         state.bg_configured = true;
                     }
                     SurfaceKind::Rail => {
@@ -463,9 +541,10 @@ impl Dispatch<ZwlrLayerSurfaceV1, SurfaceKind> for StageWaylandState {
                     }
                 }
             }
-            zwlr_layer_surface_v1::Event::Closed if *kind == SurfaceKind::Rail => {
-                state.rail_closed = true;
-            }
+            zwlr_layer_surface_v1::Event::Closed => match kind {
+                SurfaceKind::Background => state.bg_closed = true,
+                SurfaceKind::Rail => state.rail_closed = true,
+            },
             _ => {}
         }
     }
@@ -497,8 +576,10 @@ impl Dispatch<WpFractionalScaleV1, ()> for StageWaylandState {
     ) {
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event
             && scale > 0
+            && scale != state.fractional_scale_120
         {
             state.fractional_scale_120 = scale;
+            state.bg_needs_redraw = true;
             state.needs_redraw = true;
         }
     }
@@ -576,14 +657,23 @@ impl Dispatch<wl_callback::WlCallback, SurfaceKind> for StageWaylandState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_callback::Event::Done { .. } = event
-            && *kind == SurfaceKind::Rail
-        {
-            if state.in_idle_phase {
-                state.stray_frame_cbs += 1;
+        if let wl_callback::Event::Done { .. } = event {
+            match kind {
+                SurfaceKind::Background => {
+                    if state.in_idle_phase {
+                        state.stray_frame_cbs += 1;
+                    }
+                    state.bg_frame_cb_pending = false;
+                    state.bg_frame_cb_ready = true;
+                }
+                SurfaceKind::Rail => {
+                    if state.in_idle_phase {
+                        state.stray_frame_cbs += 1;
+                    }
+                    state.rail_frame_cb_pending = false;
+                    state.rail_frame_cb_ready = true;
+                }
             }
-            state.rail_frame_cb_pending = false;
-            state.rail_frame_cb_ready = true;
         }
     }
 }
@@ -675,8 +765,9 @@ struct StageSessionObjects {
     bg_wl_surface: wl_surface::WlSurface,
     bg_layer_surface: ZwlrLayerSurfaceV1,
     bg_viewport: Option<WpViewport>,
-    rail_wl_surface: wl_surface::WlSurface,
-    rail_layer_surface: ZwlrLayerSurfaceV1,
+    bg_frac_scale: Option<WpFractionalScaleV1>,
+    rail_wl_surface: Option<wl_surface::WlSurface>,
+    rail_layer_surface: Option<ZwlrLayerSurfaceV1>,
     rail_viewport: Option<WpViewport>,
     rail_blur_effect: Option<SurfaceBlurEffect>,
     rail_frac_scale: Option<WpFractionalScaleV1>,
@@ -684,6 +775,7 @@ struct StageSessionObjects {
 }
 
 fn setup_stage_session(
+    role: StageRole,
     edge: StageEdge,
     rail_width_px: i32,
     margin_px: i32,
@@ -729,61 +821,96 @@ fn setup_stage_session(
     bg_layer_surface.set_exclusive_zone(-1);
     bg_layer_surface.set_keyboard_interactivity(KeyboardInteractivity::None);
     bg_layer_surface.set_size(0, 0);
-    bg_wl_surface.commit();
-
-    // 2. Single tight-edge optical Rail surface.
-    let initial_ez = exclusive_zone_override.unwrap_or(rail_width_px + margin_px);
-    let thickness = (rail_width_px + margin_px + shadow_pad_px).max(16);
-    let rail_wl_surface = compositor.create_surface(&qh, ());
-    state.rail_surface_id = Some(rail_wl_surface.id());
-
-    let rail_layer_surface = layer_shell.get_layer_surface(
-        &rail_wl_surface,
-        None,
-        Layer::Top,
-        RAIL_NAMESPACE.to_string(),
-        &qh,
-        SurfaceKind::Rail,
-    );
-    rail_layer_surface.set_anchor(edge_anchor(edge));
-    if edge.is_vertical() {
-        rail_layer_surface.set_size(thickness as u32, 0);
-    } else {
-        rail_layer_surface.set_size(0, thickness as u32);
-    }
-    rail_layer_surface.set_exclusive_zone(initial_ez);
-    rail_layer_surface.set_keyboard_interactivity(KeyboardInteractivity::None);
 
     let bg_viewport = state
         .viewporter
         .as_ref()
         .map(|vp| vp.get_viewport(&bg_wl_surface, &qh, ()));
-    let rail_viewport = state
-        .viewporter
-        .as_ref()
-        .map(|vp| vp.get_viewport(&rail_wl_surface, &qh, ()));
-    let rail_frac_scale = state
-        .fractional_mgr
-        .as_ref()
-        .map(|fm| fm.get_fractional_scale(&rail_wl_surface, &qh, ()));
-    let rail_blur_effect = state
-        .bg_effect_mgr
-        .as_ref()
-        .map(|mgr| SurfaceBlurEffect::bind(mgr, &rail_wl_surface, &qh));
+    let bg_frac_scale = if role == StageRole::Wallpaper {
+        state
+            .fractional_mgr
+            .as_ref()
+            .map(|fm| fm.get_fractional_scale(&bg_wl_surface, &qh, ()))
+    } else {
+        None
+    };
 
-    // Request surface DMA-BUF feedback BEFORE EGL initialization (Edge Gate B).
-    let mut dmabuf_feedback = state
-        .dmabuf
-        .as_ref()
-        .map(|d| d.get_surface_feedback(&rail_wl_surface, &qh, FeedbackSource::Surface));
+    // 2. Optional single tight-edge optical Rail surface (`StageRole::Full` only).
+    let (
+        rail_wl_surface,
+        rail_layer_surface,
+        rail_viewport,
+        rail_frac_scale,
+        rail_blur_effect,
+        mut dmabuf_feedback,
+    ) = if role == StageRole::Full {
+        let initial_ez = exclusive_zone_override.unwrap_or(rail_width_px + margin_px);
+        let thickness = (rail_width_px + margin_px + shadow_pad_px).max(16);
+        let rail_wl_surface = compositor.create_surface(&qh, ());
+        state.rail_surface_id = Some(rail_wl_surface.id());
 
-    rail_wl_surface.commit();
+        let rail_layer_surface = layer_shell.get_layer_surface(
+            &rail_wl_surface,
+            None,
+            Layer::Top,
+            RAIL_NAMESPACE.to_string(),
+            &qh,
+            SurfaceKind::Rail,
+        );
+        rail_layer_surface.set_anchor(edge_anchor(edge));
+        if edge.is_vertical() {
+            rail_layer_surface.set_size(thickness as u32, 0);
+        } else {
+            rail_layer_surface.set_size(0, thickness as u32);
+        }
+        rail_layer_surface.set_exclusive_zone(initial_ez);
+        rail_layer_surface.set_keyboard_interactivity(KeyboardInteractivity::None);
 
-    // Roundtrip until both surfaces are configured and `main_device` feedback completes.
+        let rail_viewport = state
+            .viewporter
+            .as_ref()
+            .map(|vp| vp.get_viewport(&rail_wl_surface, &qh, ()));
+        let rail_frac_scale = state
+            .fractional_mgr
+            .as_ref()
+            .map(|fm| fm.get_fractional_scale(&rail_wl_surface, &qh, ()));
+        let rail_blur_effect = state
+            .bg_effect_mgr
+            .as_ref()
+            .map(|mgr| SurfaceBlurEffect::bind(mgr, &rail_wl_surface, &qh));
+
+        // Request surface DMA-BUF feedback BEFORE EGL initialization (Edge Gate B).
+        let dmabuf_feedback = state
+            .dmabuf
+            .as_ref()
+            .map(|d| d.get_surface_feedback(&rail_wl_surface, &qh, FeedbackSource::Surface));
+
+        bg_wl_surface.commit();
+        rail_wl_surface.commit();
+        (
+            Some(rail_wl_surface),
+            Some(rail_layer_surface),
+            rail_viewport,
+            rail_frac_scale,
+            rail_blur_effect,
+            dmabuf_feedback,
+        )
+    } else {
+        // Wallpaper-only role: zero `selandia-rail` surface created!
+        let dmabuf_feedback = state
+            .dmabuf
+            .as_ref()
+            .map(|d| d.get_surface_feedback(&bg_wl_surface, &qh, FeedbackSource::Surface));
+        bg_wl_surface.commit();
+        (None, None, None, None, None, dmabuf_feedback)
+    };
+
+    // Roundtrip until active surfaces are configured and `main_device` feedback completes.
     for _ in 0..4 {
         eq.roundtrip(&mut state)
             .map_err(|err| format!("wayland configure roundtrip failed: {err}"))?;
-        if state.bg_configured && state.rail_configured && state.dmabuf_feedback_done {
+        let rail_ready = role == StageRole::Wallpaper || state.rail_configured;
+        if state.bg_configured && rail_ready && state.dmabuf_feedback_done {
             break;
         }
     }
@@ -816,13 +943,15 @@ fn setup_stage_session(
         0.0,
     );
     let effective_ez = exclusive_zone_override.unwrap_or(layout.exclusive_zone);
-    rail_layer_surface.set_exclusive_zone(effective_ez);
-    if edge.is_vertical() {
-        rail_layer_surface.set_size(layout.surface_width as u32, 0);
-    } else {
-        rail_layer_surface.set_size(0, layout.surface_height as u32);
+    if let Some(rail_layer_surface) = rail_layer_surface.as_ref() {
+        rail_layer_surface.set_exclusive_zone(effective_ez);
+        if edge.is_vertical() {
+            rail_layer_surface.set_size(layout.surface_width as u32, 0);
+        } else {
+            rail_layer_surface.set_size(0, layout.surface_height as u32);
+        }
+        state.layout = Some(layout.clone());
     }
-    state.layout = Some(layout.clone());
 
     let session = StageSessionObjects {
         conn,
@@ -833,6 +962,7 @@ fn setup_stage_session(
         bg_wl_surface,
         bg_layer_surface,
         bg_viewport,
+        bg_frac_scale,
         rail_wl_surface,
         rail_layer_surface,
         rail_viewport,
@@ -849,6 +979,7 @@ pub fn run_smoke_nested(opts: &SmokeNestedOptions) -> Result<StageSmokeReport, S
     let theme = default_preset().resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
 
     let (mut session, mut layout, effective_ez) = setup_stage_session(
+        StageRole::Full,
         opts.edge,
         opts.rail_width_px,
         opts.margin_px,
@@ -868,6 +999,11 @@ pub fn run_smoke_nested(opts: &SmokeNestedOptions) -> Result<StageSmokeReport, S
         .state
         .phys_size(layout.surface_width, layout.surface_height);
 
+    let rail_wl_surface = session
+        .rail_wl_surface
+        .clone()
+        .ok_or_else(|| "full stage session missing rail surface".to_string())?;
+
     // SAFETY: `wl_surface` handles live in `session` and outlive both EGL surfaces.
     let bg_surface = unsafe {
         egl.create_window_surface(
@@ -877,19 +1013,15 @@ pub fn run_smoke_nested(opts: &SmokeNestedOptions) -> Result<StageSmokeReport, S
         )?
     };
     let mut rail_surface = unsafe {
-        egl.create_window_surface(
-            session.rail_wl_surface.id().as_ptr().cast(),
-            rail_phys_w,
-            rail_phys_h,
-        )?
+        egl.create_window_surface(rail_wl_surface.id().as_ptr().cast(), rail_phys_w, rail_phys_h)?
     };
 
     egl.make_current(&rail_surface)?;
     // SAFETY: `rail_surface` context is current on this thread.
-    let mut pipeline = unsafe { StageGpuPipeline::new()? };
+    let mut pipeline = unsafe { StageGpuPipeline::new_for_role(StageRole::Full)? };
 
     let wallpaper_img = match opts.wallpaper_path.as_deref() {
-        Some(path) => match decode_image_file(path) {
+        Some(path) => match load_static_image_rgba(path) {
             Ok(img) => img,
             Err(err) => {
                 tracing::warn!(%err, path = %path.display(), "wallpaper decode failed; using procedural fallback");
@@ -926,7 +1058,7 @@ pub fn run_smoke_nested(opts: &SmokeNestedOptions) -> Result<StageSmokeReport, S
         &session.state,
         &session.compositor,
         &session.qh,
-        &session.rail_wl_surface,
+        &rail_wl_surface,
         session.rail_blur_effect.as_ref(),
         &layout,
     );
@@ -973,7 +1105,7 @@ pub fn run_smoke_nested(opts: &SmokeNestedOptions) -> Result<StageSmokeReport, S
                 &session.state,
                 &session.compositor,
                 &session.qh,
-                &session.rail_wl_surface,
+                &rail_wl_surface,
                 session.rail_blur_effect.as_ref(),
                 &layout,
             );
@@ -1017,15 +1149,13 @@ pub fn run_smoke_nested(opts: &SmokeNestedOptions) -> Result<StageSmokeReport, S
         // idle produces strictly 0 stray callbacks).
         let req_frame_cb = frame_idx + 1 < opts.frames;
         if req_frame_cb {
-            let _cb = session
-                .rail_wl_surface
-                .frame(&session.qh, SurfaceKind::Rail);
+            let _cb = rail_wl_surface.frame(&session.qh, SurfaceKind::Rail);
             session.state.rail_frame_cb_pending = true;
             session.state.rail_frame_cb_ready = false;
         }
 
         if let Some(pres) = session.state.presentation.as_ref() {
-            let _fb = pres.feedback(&session.rail_wl_surface, &session.qh, ());
+            let _fb = pres.feedback(&rail_wl_surface, &session.qh, ());
             session.state.presentation_pending += 1;
         }
 
@@ -1188,11 +1318,186 @@ pub fn run_smoke_nested(opts: &SmokeNestedOptions) -> Result<StageSmokeReport, S
     Ok(report)
 }
 
-/// Run the long-lived zero-GTK `selandia-stage` optical daemon until `SIGINT`/`SIGTERM`.
+/// Resolve a `StageRequest::SetTheme` payload against static presets or dynamic OKLCH seeds.
+#[allow(clippy::too_many_arguments)]
+fn resolve_stage_theme_request(
+    preset_id: &str,
+    dark: bool,
+    eye_care: Option<&str>,
+    corner_profile: Option<&str>,
+    reduced_motion: bool,
+    opacity_override: Option<f32>,
+    optical_frost_ring: bool,
+    dynamic_seed_hex: Option<&str>,
+    dynamic_variant: Option<&str>,
+) -> Result<ResolvedTheme, String> {
+    let mode = if dark {
+        ColorMode::Dark
+    } else {
+        ColorMode::Light
+    };
+    let parsed_eye = match eye_care {
+        Some(raw) => EyeCareMode::from_slug(raw)
+            .ok_or_else(|| format!("invalid eye_care mode '{raw}'"))?,
+        None => EyeCareMode::Comfort,
+    };
+    let parsed_corner = match corner_profile {
+        Some(raw) => Some(
+            CornerProfile::from_slug(raw)
+                .ok_or_else(|| format!("invalid corner_profile '{raw}'"))?,
+        ),
+        None => None,
+    };
+    let parsed_variant = match dynamic_variant {
+        Some(raw) => Some(
+            DynamicVariant::from_slug(raw)
+                .ok_or_else(|| format!("invalid dynamic_variant '{raw}'"))?,
+        ),
+        None => None,
+    };
+
+    if let Some(seed_hex) = dynamic_seed_hex {
+        let seed = Rgb::from_hex(seed_hex)
+            .map_err(|err| format!("invalid dynamic_seed_hex '{seed_hex}': {err}"))?;
+        let req = DynamicThemeRequest {
+            seed,
+            variant: parsed_variant.unwrap_or(DynamicVariant::TonalSpot),
+            mode,
+            eye_care: parsed_eye,
+            corner_profile: parsed_corner.unwrap_or(CornerProfile::SoftTactile),
+            reduced_motion,
+            opacity_override,
+            font_scale: None,
+            optical_frost_ring,
+        };
+        return Ok(resolve_dynamic_theme(&req));
+    }
+
+    if let Some((variant, seed)) = parse_dynamic_preset_id(preset_id) {
+        let req = DynamicThemeRequest {
+            seed,
+            variant: parsed_variant.unwrap_or(variant),
+            mode,
+            eye_care: parsed_eye,
+            corner_profile: parsed_corner.unwrap_or(CornerProfile::SoftTactile),
+            reduced_motion,
+            opacity_override,
+            font_scale: None,
+            optical_frost_ring,
+        };
+        return Ok(resolve_dynamic_theme(&req));
+    }
+
+    let preset = find_preset(preset_id)
+        .ok_or_else(|| format!("unknown theme preset '{preset_id}'"))?;
+    let mut theme = preset.resolve_with_overrides(
+        mode,
+        parsed_eye,
+        reduced_motion,
+        opacity_override,
+        None,
+    );
+    if let Some(cp) = parsed_corner {
+        theme = theme.with_corner_profile(cp);
+    }
+    theme = theme.with_optical_frost_ring(optical_frost_ring);
+    Ok(theme)
+}
+
+fn poll_daemon_once(
+    conn: &Connection,
+    eq: &mut EventQueue<StageWaylandState>,
+    state: &mut StageWaylandState,
+    signal_pipe: &SignalPipe,
+    ipc_server: &mut StageIpcServer,
+    timeout_ms: i32,
+) -> Result<(), String> {
+    conn.flush()
+        .map_err(|err| format!("wayland flush failed: {err}"))?;
+    ipc_server.flush_pending_writes();
+
+    let Some(guard) = eq.prepare_read() else {
+        eq.dispatch_pending(state)
+            .map_err(|err| format!("wayland dispatch failed: {err}"))?;
+        ipc_server.accept_pending();
+        return Ok(());
+    };
+
+    let client_fds = ipc_server.client_fds();
+    let mut pfds = Vec::with_capacity(3 + client_fds.len());
+    pfds.push(libc::pollfd {
+        fd: guard.connection_fd().as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    pfds.push(libc::pollfd {
+        fd: signal_pipe.read_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    pfds.push(libc::pollfd {
+        fd: ipc_server.listener_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    for (cfd, wants_out) in &client_fds {
+        let mut events = libc::POLLIN;
+        if *wants_out {
+            events |= libc::POLLOUT;
+        }
+        pfds.push(libc::pollfd {
+            fd: *cfd,
+            events,
+            revents: 0,
+        });
+    }
+
+    // SAFETY: Every FD in `pfds` is valid for the duration of this call (`guard`, `signal_pipe`,
+    // and `ipc_server` all outlive `libc::poll`).
+    let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
+    if rc > 0 && (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+        match guard.read() {
+            Ok(_) => {}
+            Err(WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(format!("wayland read failed: {e}")),
+        }
+    } else {
+        drop(guard);
+    }
+
+    if rc > 0 && (pfds[1].revents & libc::POLLIN) != 0 {
+        signal_pipe.drain();
+    }
+    if rc > 0 && (pfds[2].revents & libc::POLLIN) != 0 {
+        ipc_server.accept_pending();
+    }
+    if rc > 0 {
+        ipc_server.flush_pending_writes();
+    }
+
+    eq.dispatch_pending(state)
+        .map_err(|err| format!("wayland dispatch failed: {err}"))?;
+    Ok(())
+}
+
+/// Run the long-lived zero-GTK `selandia-stage` optical daemon until `SIGINT`/`SIGTERM` or
+/// [`StageRequest::Shutdown`].
+///
+/// Uses a single `libc::poll()` loop watching the Wayland display FD, non-blocking NDJSON IPC
+/// socket + client FDs, and signal self-pipe with ZERO `tokio` runtime threads. Blocks with
+/// timeout `-1` when settled (`~0.00%` idle CPU, `0` stray `wl_surface::frame` callbacks).
 pub fn run_daemon(opts: &StageDaemonOptions) -> Result<(), String> {
-    install_shutdown_handlers();
+    let signal_pipe = install_shutdown_handlers()?;
+    let socket_path = match opts.socket_path.clone() {
+        Some(path) => path,
+        None => resolve_default_stage_socket_path()
+            .map_err(|err| format!("failed to resolve private stage IPC socket path: {err}"))?,
+    };
+    let mut ipc_server = StageIpcServer::bind(socket_path.clone())?;
 
     tracing::info!(
+        role = opts.role.as_str(),
+        socket = %socket_path.display(),
         residence = opts.residence_policy.as_str(),
         ui_renderer = opts.ui_renderer_pref.as_str(),
         edge = opts.edge.as_str(),
@@ -1200,40 +1505,57 @@ pub fn run_daemon(opts: &StageDaemonOptions) -> Result<(), String> {
         "starting selandia-stage daemon"
     );
 
-    let theme = default_preset().resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
-    let (mut session, mut layout, _ez) = setup_stage_session(opts.edge, 52, 4, 16, None)?;
+    let mut theme = default_preset().resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
+    let mut active_edge = opts.edge;
+    let (mut session, mut layout, _ez) =
+        setup_stage_session(opts.role, active_edge, 52, 4, 16, None)?;
 
     let wl_display_ptr = session.conn.backend().display_ptr().cast();
+    // SAFETY: `wl_display_ptr` stays alive inside `session.conn` until after EGL objects drop.
     let egl = unsafe { StageEglContext::new(wl_display_ptr, session.state.main_device_dev_t)? };
 
     let (bg_phys_w, bg_phys_h) = session
         .state
         .phys_size(session.state.bg_logical_w, session.state.bg_logical_h);
-    let (rail_phys_w, rail_phys_h) = session
-        .state
-        .phys_size(layout.surface_width, layout.surface_height);
-
-    let bg_surface = unsafe {
+    // SAFETY: `bg_wl_surface` lives in `session` and outlives `bg_surface`.
+    let mut bg_surface = unsafe {
         egl.create_window_surface(
             session.bg_wl_surface.id().as_ptr().cast(),
             bg_phys_w,
             bg_phys_h,
         )?
     };
-    let mut rail_surface = unsafe {
-        egl.create_window_surface(
-            session.rail_wl_surface.id().as_ptr().cast(),
-            rail_phys_w,
-            rail_phys_h,
-        )?
+
+    let mut rail_surface = if let Some(rail_wl) = session.rail_wl_surface.as_ref() {
+        let (rail_phys_w, rail_phys_h) = session
+            .state
+            .phys_size(layout.surface_width, layout.surface_height);
+        // SAFETY: `rail_wl` lives in `session` and outlives `rail_surface`.
+        Some(unsafe {
+            egl.create_window_surface(rail_wl.id().as_ptr().cast(), rail_phys_w, rail_phys_h)?
+        })
+    } else {
+        None
     };
 
-    egl.make_current(&rail_surface)?;
-    let mut pipeline = unsafe { StageGpuPipeline::new()? };
+    if let Some(ref rs) = rail_surface {
+        egl.make_current(rs)?;
+    } else {
+        egl.make_current(&bg_surface)?;
+    }
+    // SAFETY: A valid EGL surface/context is current on this thread.
+    let mut pipeline = unsafe { StageGpuPipeline::new_for_role(opts.role)? };
 
+    let mut active_wallpaper: Option<String> = None;
+    let mut pending_color_field_path: Option<String> = None;
     let wallpaper_img = match opts.wallpaper_path.as_deref() {
-        Some(path) => match decode_image_file(path) {
-            Ok(img) => img,
+        Some(path) => match load_static_image_rgba(path) {
+            Ok(img) => {
+                let p = path.to_string_lossy().into_owned();
+                active_wallpaper = Some(p.clone());
+                pending_color_field_path = Some(p);
+                img
+            }
             Err(err) => {
                 tracing::warn!(%err, path = %path.display(), "wallpaper decode failed; using procedural fallback");
                 generate_procedural_wallpaper_rgba(
@@ -1249,70 +1571,373 @@ pub fn run_daemon(opts: &StageDaemonOptions) -> Result<(), String> {
             &theme,
         ),
     };
-    pipeline.upload_wallpaper(wallpaper_img)?;
+    pipeline.reload_wallpaper(wallpaper_img, &pipeline.display_prefs().clone())?;
     pipeline.ensure_blur_pyramid(bg_phys_w, bg_phys_h)?;
 
+    // Paint initial static background wallpaper surface.
     egl.make_current(&bg_surface)?;
     if let Some(vp) = session.bg_viewport.as_ref() {
         vp.set_destination(session.state.bg_logical_w, session.state.bg_logical_h);
     }
     pipeline.render_background_surface(bg_phys_w, bg_phys_h, &theme);
+    let _bg_cb = session
+        .bg_wl_surface
+        .frame(&session.qh, SurfaceKind::Background);
+    session.state.bg_frame_cb_pending = true;
+    session.state.bg_frame_cb_ready = false;
     egl.swap_buffers(&bg_surface)?;
 
-    egl.make_current(&rail_surface)?;
-    if let Some(vp) = session.rail_viewport.as_ref() {
-        vp.set_destination(layout.surface_width, layout.surface_height);
-    }
-    apply_rail_regions(
-        &session.state,
-        &session.compositor,
-        &session.qh,
-        &session.rail_wl_surface,
-        session.rail_blur_effect.as_ref(),
-        &layout,
-    );
-
-    let mut fft_monitor = match PipewireMonitor::try_start() {
-        Ok(mon) => Some(mon),
-        Err(err) => {
-            tracing::warn!(%err, "passive PipeWire FFT monitor unavailable; continuing without audio aura");
-            None
+    if let (Some(rs), Some(rail_wl)) = (rail_surface.as_ref(), session.rail_wl_surface.as_ref()) {
+        egl.make_current(rs)?;
+        if let Some(vp) = session.rail_viewport.as_ref() {
+            vp.set_destination(layout.surface_width, layout.surface_height);
         }
+        apply_rail_regions(
+            &session.state,
+            &session.compositor,
+            &session.qh,
+            rail_wl,
+            session.rail_blur_effect.as_ref(),
+            &layout,
+        );
+    }
+
+    // Start passive PipeWire FFT monitor ONLY in `Full` role (keeps `Wallpaper` ultra-lean).
+    let mut fft_monitor = if opts.role == StageRole::Full {
+        match PipewireMonitor::try_start() {
+            Ok(mon) => Some(mon),
+            Err(err) => {
+                tracing::warn!(%err, "passive PipeWire FFT monitor unavailable; continuing without audio aura");
+                None
+            }
+        }
+    } else {
+        None
     };
 
-    let adaptive_ctrl = AdaptiveRefractionController::new(false);
+    let bound_render_node = egl
+        .bound_render_node()
+        .map(|p| p.to_string_lossy().into_owned());
+    let main_device_matches = egl.main_device_matches_bound();
+    let swap_interval = egl.swap_interval();
+
+    let mut adaptive_ctrl = AdaptiveRefractionController::new(false);
+    let mut window_adjacent = false;
+    let mut fade_settling = false;
     let mut morph_spring = AnalyticalSpring::new(0.0, SpringParams::SPATIAL_GLASS);
     let mut last_tick = Instant::now();
-    let mut dirty = true;
+    let mut bg_dirty = false;
+    let mut rail_dirty = opts.role == StageRole::Full;
+    let mut shutdown_via_ipc = false;
 
-    while !SHUTDOWN_REQUESTED.load(Ordering::Acquire) && !session.state.rail_closed {
+    while !SHUTDOWN_REQUESTED.load(Ordering::Acquire)
+        && !shutdown_via_ipc
+        && !session.state.bg_closed
+        && !(opts.role == StageRole::Full && session.state.rail_closed)
+    {
+        // 1. Drain and dispatch pending IPC requests from all connected clients.
+        let requests = ipc_server.read_pending_requests();
+        for (client_id, req) in requests {
+            match req {
+                StageRequest::Ping => {
+                    ipc_server.send_response(
+                        client_id,
+                        &StageResponse::Pong {
+                            pid: std::process::id(),
+                            role: opts.role,
+                            bound_render_node: bound_render_node.clone(),
+                            main_device_matches,
+                            swap_interval,
+                            active_wallpaper: active_wallpaper.clone(),
+                            window_adjacent,
+                            adaptive_fade: adaptive_ctrl.fade_factor(),
+                        },
+                    );
+                }
+                StageRequest::Subscribe => {
+                    ipc_server.mark_subscriber(client_id);
+                    ipc_server.send_response(client_id, &StageResponse::Subscribed);
+                }
+                StageRequest::LoadWallpaper { path, display } => {
+                    if path.is_empty() || path.contains('\0') {
+                        ipc_server.send_response(
+                            client_id,
+                            &StageResponse::Error {
+                                message: "invalid empty or NUL-containing wallpaper path".to_string(),
+                            },
+                        );
+                        continue;
+                    }
+                    match load_static_image_rgba(Path::new(&path)) {
+                        Ok(img) => {
+                            let width = img.width;
+                            let height = img.height;
+                            egl.make_current(&bg_surface)?;
+                            match pipeline.reload_wallpaper(img, &display) {
+                                Ok(()) => {
+                                    active_wallpaper = Some(path.clone());
+                                    pending_color_field_path = Some(path.clone());
+                                    bg_dirty = true;
+                                    rail_dirty = opts.role == StageRole::Full;
+                                    ipc_server.send_response(
+                                        client_id,
+                                        &StageResponse::Ok {
+                                            message: Some(format!("loaded {width}x{height}")),
+                                        },
+                                    );
+                                    ipc_server.broadcast_event(&StageEvent::WallpaperLoaded {
+                                        path,
+                                        width,
+                                        height,
+                                    });
+                                }
+                                Err(err) => {
+                                    ipc_server.send_response(
+                                        client_id,
+                                        &StageResponse::Error { message: err },
+                                    );
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            ipc_server.send_response(
+                                client_id,
+                                &StageResponse::Error { message: err },
+                            );
+                        }
+                    }
+                }
+                StageRequest::SetDisplayPrefs { display } => {
+                    pipeline.set_display_prefs(&display);
+                    bg_dirty = true;
+                    ipc_server.send_response(
+                        client_id,
+                        &StageResponse::Ok { message: None },
+                    );
+                }
+                StageRequest::SetTheme {
+                    preset_id,
+                    dark,
+                    eye_care,
+                    corner_profile,
+                    reduced_motion,
+                    opacity_override,
+                    optical_frost_ring,
+                    dynamic_seed_hex,
+                    dynamic_variant,
+                } => match resolve_stage_theme_request(
+                    &preset_id,
+                    dark,
+                    eye_care.as_deref(),
+                    corner_profile.as_deref(),
+                    reduced_motion,
+                    opacity_override,
+                    optical_frost_ring,
+                    dynamic_seed_hex.as_deref(),
+                    dynamic_variant.as_deref(),
+                ) {
+                    Ok(resolved) => {
+                        theme = resolved;
+                        bg_dirty = true;
+                        rail_dirty = opts.role == StageRole::Full;
+                        ipc_server.send_response(
+                            client_id,
+                            &StageResponse::Ok {
+                                message: Some(theme.preset_id.clone()),
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        ipc_server.send_response(
+                            client_id,
+                            &StageResponse::Error { message: err },
+                        );
+                    }
+                },
+                StageRequest::SetWindowAdjacent { adjacent } => {
+                    window_adjacent = adjacent;
+                    adaptive_ctrl.set_window_adjacent(adjacent, theme.reduced_motion);
+                    fade_settling = !adaptive_ctrl.is_settled();
+                    if opts.role == StageRole::Full {
+                        rail_dirty = true;
+                    }
+                    ipc_server.send_response(
+                        client_id,
+                        &StageResponse::Ok { message: None },
+                    );
+                    ipc_server.broadcast_event(&StageEvent::AdaptiveFadeChanged {
+                        window_adjacent,
+                        adaptive_fade: adaptive_ctrl.fade_factor(),
+                    });
+                }
+                StageRequest::SetRailEdge { edge } => match StageEdge::from_slug(&edge) {
+                    Some(new_edge) => {
+                        active_edge = new_edge;
+                        if let (Some(rail_layer), Some(rail_wl)) = (
+                            session.rail_layer_surface.as_ref(),
+                            session.rail_wl_surface.as_ref(),
+                        ) {
+                            layout = compute_rail_layout(
+                                active_edge,
+                                session.state.bg_logical_w,
+                                session.state.bg_logical_h,
+                                52,
+                                4,
+                                16,
+                                morph_spring.position(),
+                            );
+                            rail_layer.set_anchor(edge_anchor(active_edge));
+                            if active_edge.is_vertical() {
+                                rail_layer.set_size(layout.surface_width as u32, 0);
+                            } else {
+                                rail_layer.set_size(0, layout.surface_height as u32);
+                            }
+                            rail_layer.set_exclusive_zone(layout.exclusive_zone);
+                            rail_wl.commit();
+                            session.state.layout = Some(layout.clone());
+                            rail_dirty = true;
+                        }
+                        ipc_server.send_response(
+                            client_id,
+                            &StageResponse::Ok {
+                                message: Some(active_edge.as_str().to_string()),
+                            },
+                        );
+                    }
+                    None => {
+                        ipc_server.send_response(
+                            client_id,
+                            &StageResponse::Error {
+                                message: format!(
+                                    "invalid rail edge '{edge}' (expected left|right|top|bottom)"
+                                ),
+                            },
+                        );
+                    }
+                },
+                StageRequest::Shutdown => {
+                    ipc_server.send_response(
+                        client_id,
+                        &StageResponse::Ok {
+                            message: Some("shutting down".to_string()),
+                        },
+                    );
+                    ipc_server.flush_pending_writes();
+                    shutdown_via_ipc = true;
+                    break;
+                }
+            }
+        }
+        if shutdown_via_ipc {
+            break;
+        }
+
         let now = Instant::now();
         let elapsed = now.duration_since(last_tick);
         last_tick = now;
         let dt = elapsed.as_secs_f32().clamp(1.0 / 240.0, 0.25);
+
+        if session.state.bg_needs_redraw {
+            session.state.bg_needs_redraw = false;
+            bg_dirty = true;
+        }
+
+        // Advance AdaptiveRefractionController and broadcast exact settled fade once complete.
+        if fade_settling {
+            let _ = adaptive_ctrl.step(dt, theme.reduced_motion);
+            if opts.role == StageRole::Full {
+                rail_dirty = true;
+            }
+            if adaptive_ctrl.is_settled() {
+                fade_settling = false;
+                ipc_server.broadcast_event(&StageEvent::AdaptiveFadeChanged {
+                    window_adjacent,
+                    adaptive_fade: adaptive_ctrl.fade_factor(),
+                });
+            }
+        }
 
         let fft32 = fft_monitor
             .as_mut()
             .map_or([0.0_f32; 32], |mon| mon.poll_fft32(elapsed));
         let audio_active = fft32.iter().any(|&v| v > 0.01);
 
-        if session.state.needs_redraw {
+        if session.state.needs_redraw && opts.role == StageRole::Full {
             session.state.needs_redraw = false;
             morph_spring.set_target(if session.state.pointer_on_rail {
                 0.08
             } else {
                 0.0
             });
-            dirty = true;
+            rail_dirty = true;
         }
 
-        let morph = morph_spring.step(dt, theme.reduced_motion);
-        let animating = !morph_spring.is_settled() || audio_active;
+        let morph = if opts.role == StageRole::Full {
+            morph_spring.step(dt, theme.reduced_motion)
+        } else {
+            0.0
+        };
+        let rail_animating =
+            opts.role == StageRole::Full && (!morph_spring.is_settled() || audio_active);
 
-        if (dirty || animating) && !session.state.rail_frame_cb_pending {
-            dirty = false;
+        // 2. Render background wallpaper surface when dirty (zero stray frame callbacks on idle).
+        if bg_dirty && !session.state.bg_frame_cb_pending {
+            bg_dirty = false;
+            let (bw, bh) = session
+                .state
+                .phys_size(session.state.bg_logical_w, session.state.bg_logical_h);
+            egl.make_current(&bg_surface)?;
+            if bw != bg_surface.width() || bh != bg_surface.height() {
+                egl.resize_window_surface(&mut bg_surface, bw, bh);
+            }
+            pipeline.ensure_blur_pyramid(bw, bh)?;
+            if let Some(vp) = session.bg_viewport.as_ref() {
+                vp.set_destination(session.state.bg_logical_w, session.state.bg_logical_h);
+            }
+            pipeline.render_background_surface(bw, bh, &theme);
+            let _cb = session
+                .bg_wl_surface
+                .frame(&session.qh, SurfaceKind::Background);
+            session.state.bg_frame_cb_pending = true;
+            session.state.bg_frame_cb_ready = false;
+            egl.swap_buffers(&bg_surface)?;
+        }
+
+        // 3. Poll non-blocking async `64×36` PBO readback fence (zero `glFinish()`!).
+        if pipeline.has_pending_pbo_readback() {
+            if let Some(frame) = pipeline.poll_color_field_ready() {
+                if let Some(cf_path) = pending_color_field_path.take() {
+                    let seeds_hex = frame.seeds.iter().map(|c| c.to_hex()).collect();
+                    let edge_luma_p95_permille = pipeline.edge_luma_p95_ubo_permille();
+                    let mean_luma_permille =
+                        (frame.mean_luma.clamp(0.0, 1.0) * 1000.0).round() as u16;
+                    let scene_cut = pipeline.last_color_field_scene_cut();
+                    ipc_server.broadcast_event(&StageEvent::ColorFieldUpdated {
+                        path: cf_path,
+                        seeds_hex,
+                        edge_luma_p95_permille,
+                        mean_luma_permille,
+                        scene_cut,
+                    });
+                }
+                if opts.role == StageRole::Full {
+                    rail_dirty = true;
+                }
+            }
+        } else {
+            pending_color_field_path = None;
+        }
+
+        // 4. Render single tight-edge optical rail surface (`StageRole::Full` only).
+        if let (Some(rs), Some(rail_wl)) =
+            (rail_surface.as_mut(), session.rail_wl_surface.as_ref())
+            && (rail_dirty || rail_animating)
+            && !session.state.rail_frame_cb_pending
+        {
+            rail_dirty = false;
+            egl.make_current(rs)?;
             layout = compute_rail_layout(
-                opts.edge,
+                active_edge,
                 session.state.bg_logical_w,
                 session.state.bg_logical_h,
                 52,
@@ -1324,8 +1949,8 @@ pub fn run_daemon(opts: &StageDaemonOptions) -> Result<(), String> {
             let (cur_w, cur_h) = session
                 .state
                 .phys_size(layout.surface_width, layout.surface_height);
-            if cur_w != rail_surface.width() || cur_h != rail_surface.height() {
-                egl.resize_window_surface(&mut rail_surface, cur_w, cur_h);
+            if cur_w != rs.width() || cur_h != rs.height() {
+                egl.resize_window_surface(rs, cur_w, cur_h);
             }
             if let Some(vp) = session.rail_viewport.as_ref() {
                 vp.set_destination(layout.surface_width, layout.surface_height);
@@ -1334,19 +1959,21 @@ pub fn run_daemon(opts: &StageDaemonOptions) -> Result<(), String> {
                 &session.state,
                 &session.compositor,
                 &session.qh,
-                &session.rail_wl_surface,
+                rail_wl,
                 session.rail_blur_effect.as_ref(),
                 &layout,
             );
-            pipeline.step_async_color_field(f64::from(dt), false);
             let cursor_xy = if session.state.pointer_on_rail {
                 [session.state.cursor_x as f32, session.state.cursor_y as f32]
             } else {
-                [layout.rail_width_px as f32 * 0.5, layout.surface_height as f32 * 0.5]
+                [
+                    layout.rail_width_px as f32 * 0.5,
+                    layout.surface_height as f32 * 0.5,
+                ]
             };
             let _ = pipeline.render_rail_surface(
-                rail_surface.width(),
-                rail_surface.height(),
+                rs.width(),
+                rs.height(),
                 &layout,
                 &theme,
                 adaptive_ctrl.fade_factor(),
@@ -1354,30 +1981,43 @@ pub fn run_daemon(opts: &StageDaemonOptions) -> Result<(), String> {
                 cursor_xy,
                 &fft32,
             );
-            if animating {
-                let _cb = session
-                    .rail_wl_surface
-                    .frame(&session.qh, SurfaceKind::Rail);
+            if rail_animating || fade_settling {
+                let _cb = rail_wl.frame(&session.qh, SurfaceKind::Rail);
                 session.state.rail_frame_cb_pending = true;
                 session.state.rail_frame_cb_ready = false;
             }
-            egl.swap_buffers(&rail_surface)?;
+            egl.swap_buffers(rs)?;
         }
 
-        poll_wayland_once(
+        // 5. Block cleanly inside `libc::poll()` with timeout `-1` when completely idle/settled.
+        let active_pbo = pipeline.has_pending_pbo_readback();
+        let timeout_ms = if active_pbo || fade_settling || rail_animating {
+            4
+        } else if fft_monitor.is_some() {
+            250
+        } else {
+            -1
+        };
+
+        poll_daemon_once(
             &session.conn,
             &mut session.eq,
             &mut session.state,
-            Duration::from_millis(if animating { 16 } else { 250 }),
+            &signal_pipe,
+            &mut ipc_server,
+            timeout_ms,
         )?;
     }
 
+    // Strict teardown order: PipeWire -> GL pipeline -> EGL surfaces -> EGL context -> Wayland -> IPC -> pipe.
     drop(fft_monitor);
     drop(pipeline);
     drop(rail_surface);
     drop(bg_surface);
     drop(egl);
     destroy_session_objects(session);
+    drop(ipc_server);
+    drop(signal_pipe);
     Ok(())
 }
 
@@ -1392,11 +2032,18 @@ fn destroy_session_objects(session: StageSessionObjects) {
     if let Some(vp) = session.rail_viewport {
         vp.destroy();
     }
+    if let Some(rail_layer) = session.rail_layer_surface {
+        rail_layer.destroy();
+    }
+    if let Some(rail_wl) = session.rail_wl_surface {
+        rail_wl.destroy();
+    }
+    if let Some(fs) = session.bg_frac_scale {
+        fs.destroy();
+    }
     if let Some(vp) = session.bg_viewport {
         vp.destroy();
     }
-    session.rail_layer_surface.destroy();
-    session.rail_wl_surface.destroy();
     session.bg_layer_surface.destroy();
     session.bg_wl_surface.destroy();
     let _ = session.compositor;

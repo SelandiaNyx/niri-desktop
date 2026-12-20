@@ -12,8 +12,9 @@ use std::time::Duration;
 
 use selandia_ipc::StudioTab;
 use selandia_sys::{
-    BrightnessController, NiriLogicalOutput, NiriOutput, NiriOutputMode, UserDesktopState,
-    WallpaperKind, WallpaperLibrarySnapshot, WallpaperRenderAction, WallpaperStateFile,
+    BrightnessController, NiriLiveState, NiriLogicalOutput, NiriOutput, NiriOutputMode, NiriWindow,
+    NiriWindowLayout, NiriWorkspace, UserDesktopState, WallpaperKind, WallpaperLibrarySnapshot,
+    WallpaperRenderAction, WallpaperStateFile,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -22,7 +23,7 @@ use super::launchers::{
     should_spawn_cold_studio,
 };
 use super::run_backend_worker;
-use super::telemetry_workers::primary_output_dims;
+use super::telemetry_workers::{has_adjacent_window_on_active_workspace, primary_output_dims};
 use super::wallpaper::{dispatch_wallpaper_render_action, resolve_wallpaper_item_for_path};
 use crate::state::{BackendCommand, UiEvent};
 
@@ -143,6 +144,71 @@ fn dispatch_wallpaper_render_action_handles_native_wallpaperd_cleanly() {
         }
         _ => panic!("expected UiEvent::WallpaperBackdropUpdated"),
     }
+}
+
+#[test]
+fn dispatch_wallpaper_render_action_handles_native_stage_cleanly() {
+    let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
+    dispatch_wallpaper_render_action(
+        WallpaperRenderAction::NativeStage {
+            pid: 9001,
+            image_path: PathBuf::from("/wallpapers/hero.png"),
+        },
+        &ui_tx,
+    );
+    match ui_rx.try_recv().expect("expected WallpaperBackdropUpdated") {
+        UiEvent::WallpaperBackdropUpdated {
+            image_path,
+            external_active,
+            fallback_notice,
+        } => {
+            assert_eq!(image_path, Some(PathBuf::from("/wallpapers/hero.png")));
+            assert!(external_active);
+            assert!(fallback_notice.is_none());
+        }
+        _ => panic!("expected UiEvent::WallpaperBackdropUpdated"),
+    }
+}
+
+#[test]
+fn adjacent_window_detector_checks_only_active_workspace() {
+    let make_ws = |id: u64, is_active: bool| NiriWorkspace {
+        id,
+        idx: id as u8,
+        name: None,
+        output: Some("OUT-1".to_string()),
+        is_urgent: false,
+        is_active,
+        is_focused: is_active,
+        active_window_id: None,
+    };
+    let make_win = |id: u64, workspace_id: u64| NiriWindow {
+        id,
+        title: Some("Term".to_string()),
+        app_id: Some("Alacritty".to_string()),
+        pid: Some(1234),
+        workspace_id: Some(workspace_id),
+        is_focused: false,
+        is_floating: false,
+        is_urgent: false,
+        layout: NiriWindowLayout::default(),
+        focus_timestamp: None,
+    };
+
+    // Empty workspace -> false.
+    let mut live = NiriLiveState {
+        workspaces: vec![make_ws(1, true), make_ws(2, false)],
+        ..NiriLiveState::default()
+    };
+    assert!(!has_adjacent_window_on_active_workspace(&live));
+
+    // Window only on inactive workspace -> false.
+    live.windows.insert(10, make_win(10, 2));
+    assert!(!has_adjacent_window_on_active_workspace(&live));
+
+    // Window on active workspace -> true.
+    live.windows.insert(11, make_win(11, 1));
+    assert!(has_adjacent_window_on_active_workspace(&live));
 }
 
 #[test]

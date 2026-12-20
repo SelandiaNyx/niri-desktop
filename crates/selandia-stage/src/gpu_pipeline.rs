@@ -24,10 +24,11 @@
 use std::ffi::{CStr, CString, c_void};
 
 use selandia_design::color_field::{
-    ColorFieldDamper, ColorFieldDampingConfig, SAMPLE_HEIGHT, SAMPLE_WIDTH,
+    ColorFieldDamper, ColorFieldDampingConfig, ColorFieldFrame, SAMPLE_HEIGHT, SAMPLE_WIDTH,
     extract_color_field_from_rgba,
 };
 use selandia_design::{ResolvedTheme, ThemeUniformBlock};
+use selandia_ipc::stage::{StageDisplayPrefs, StageRole, StageWallpaperFitMode};
 
 use crate::ffi::gles::{
     GL_ALREADY_SIGNALED, GL_BLEND, GL_CLAMP_TO_EDGE, GL_COLOR_ATTACHMENT0, GL_COLOR_BUFFER_BIT,
@@ -37,7 +38,7 @@ use crate::ffi::gles::{
     GL_PACK_ALIGNMENT, GL_PIXEL_PACK_BUFFER, GL_READ_FRAMEBUFFER, GL_RGBA, GL_RGBA8,
     GL_SCISSOR_TEST, GL_STENCIL_TEST, GL_STREAM_READ, GL_SYNC_FLUSH_COMMANDS_BIT,
     GL_SYNC_GPU_COMMANDS_COMPLETE, GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_TEXTURE_MIN_FILTER,
-    GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_TEXTURE0, GL_TRIANGLE_STRIP, GL_TRUE,
+    GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_TEXTURE0, GL_TEXTURE1, GL_TRIANGLE_STRIP, GL_TRUE,
     GL_UNIFORM_BUFFER, GL_UNPACK_ALIGNMENT, GL_UNSIGNED_BYTE, GL_VERTEX_SHADER, GLenum, GLint,
     GLsizeiptr, GLsync, GLuint, glActiveTexture, glAttachShader, glBindBuffer, glBindBufferBase,
     glBindFramebuffer, glBindTexture, glBindVertexArray, glBlitFramebuffer, glBufferData,
@@ -48,8 +49,8 @@ use crate::ffi::gles::{
     glGenTextures, glGenVertexArrays, glGetError, glGetProgramInfoLog, glGetProgramiv,
     glGetShaderInfoLog, glGetShaderiv, glGetUniformBlockIndex, glGetUniformLocation, glLinkProgram,
     glMapBufferRange, glPixelStorei, glReadPixels, glShaderSource, glTexImage2D, glTexParameteri,
-    glUniform1f, glUniform1fv, glUniform1i, glUniform2f, glUniform4fv, glUniformBlockBinding,
-    glUnmapBuffer, glUseProgram, glViewport,
+    glUniform1f, glUniform1fv, glUniform1i, glUniform2f, glUniform3f, glUniform4fv,
+    glUniformBlockBinding, glUnmapBuffer, glUseProgram, glViewport,
 };
 use crate::ffi::image_io::DecodedRgbaImage;
 use crate::layout::StageSurfaceGeometry;
@@ -140,8 +141,14 @@ impl OffscreenTarget {
 
 struct WallpaperLocs {
     u_tex: GLint,
-    u_src_size: GLint,
-    u_dst_size: GLint,
+    u_blur_tex: GLint,
+    u_img_size: GLint,
+    u_view_size: GLint,
+    u_fit_mode: GLint,
+    u_align: GLint,
+    u_zoom: GLint,
+    u_bg_color: GLint,
+    u_blur_backdrop: GLint,
     u_flip_y: GLint,
 }
 
@@ -176,6 +183,7 @@ pub struct PipelineTelemetry {
 /// Single-context GLES 3.2 pipeline implementing wallpaper cover, Dual-Kawase blur, async PBO
 /// color-field sampling, and Squircle Snell bevel rail rendering.
 pub struct StageGpuPipeline {
+    role: StageRole,
     vao: GLuint,
     theme_ubo: GLuint,
 
@@ -186,11 +194,13 @@ pub struct StageGpuPipeline {
     blur_up_prog: GLuint,
     blur_up_locs: BlurLocs,
     rail_prog: GLuint,
-    rail_locs: RailLocs,
+    rail_locs: Option<RailLocs>,
 
     wallpaper_tex: GLuint,
     wallpaper_w: i32,
     wallpaper_h: i32,
+    wallpaper_generation: u64,
+    display: StageDisplayPrefs,
 
     quarter_src: Option<OffscreenTarget>,
     lvl8: Option<OffscreenTarget>,
@@ -198,12 +208,16 @@ pub struct StageGpuPipeline {
     blur_out: Option<OffscreenTarget>,
     color_field_fbo: OffscreenTarget,
     blur_dirty: bool,
+    pending_color_field_enqueue: bool,
 
     pbos: [GLuint; PBO_SLOTS],
     fences: [GLsync; PBO_SLOTS],
     pbo_in_flight: [bool; PBO_SLOTS],
+    pbo_generation: [u64; PBO_SLOTS],
     pbo_write_slot: usize,
     color_damper: ColorFieldDamper,
+    ready_color_field: Option<ColorFieldFrame>,
+    last_scene_cut: bool,
 
     pbo_readbacks_ok: u64,
     /// `[top, right, bottom, left]` matching [`ThemeUniformBlock::edge_luma_p95`].
@@ -215,39 +229,107 @@ pub struct StageGpuPipeline {
 }
 
 impl StageGpuPipeline {
-    /// Compile shaders and allocate the VAO, 256-byte UBO, `64×36` color-field target, and
-    /// double-buffered async PBOs on the currently bound GLES 3.2/3.0 context.
+    /// Compile the full Stage pipeline (wallpaper + Dual-Kawase + PBO color-field + optical rail).
     ///
     /// # Safety
     /// A valid EGL/GLES 3.0+ context must be current on the calling thread.
     pub unsafe fn new() -> Result<Self, String> {
+        unsafe { Self::new_for_role(StageRole::Full) }
+    }
+
+    /// Compile shaders and allocate GPU resources tailored to `role`.
+    ///
+    /// Always compiles the wallpaper aspect-fit shader, Dual-Kawase blur pyramid, and `64×36`
+    /// async PBO color-field pipeline; compiles `RAIL_OPTICAL_STAGE_FS` only when
+    /// `role == StageRole::Full`.
+    ///
+    /// # Safety
+    /// A valid EGL/GLES 3.0+ context must be current on the calling thread.
+    pub unsafe fn new_for_role(role: StageRole) -> Result<Self, String> {
         let wallpaper_prog =
             unsafe { link_program(FULLSCREEN_QUAD_VS, WALLPAPER_COVER_FS, "wallpaper_cover")? };
-        let blur_down_prog =
-            unsafe { link_program(FULLSCREEN_QUAD_VS, DUAL_KAWASE_DOWN_FS, "dual_kawase_down")? };
-        let blur_up_prog =
-            unsafe { link_program(FULLSCREEN_QUAD_VS, DUAL_KAWASE_UP_FS, "dual_kawase_up")? };
-        let rail_prog =
-            unsafe { link_program(FULLSCREEN_QUAD_VS, RAIL_OPTICAL_STAGE_FS, "rail_optical")? };
-
-        // Bind `ThemeUniformBlock` explicitly to std140 binding point `0`.
-        let ubo_idx = unsafe { glGetUniformBlockIndex(rail_prog, c"ThemeUniformBlock".as_ptr()) };
-        if ubo_idx == GL_INVALID_INDEX {
-            unsafe {
-                glDeleteProgram(wallpaper_prog);
-                glDeleteProgram(blur_down_prog);
-                glDeleteProgram(blur_up_prog);
-                glDeleteProgram(rail_prog);
+        let blur_down_prog = match unsafe {
+            link_program(FULLSCREEN_QUAD_VS, DUAL_KAWASE_DOWN_FS, "dual_kawase_down")
+        } {
+            Ok(p) => p,
+            Err(err) => {
+                unsafe { glDeleteProgram(wallpaper_prog) };
+                return Err(err);
             }
-            return Err("ThemeUniformBlock missing in rail_optical shader".to_string());
-        }
-        unsafe { glUniformBlockBinding(rail_prog, ubo_idx, 0) };
+        };
+        let blur_up_prog =
+            match unsafe { link_program(FULLSCREEN_QUAD_VS, DUAL_KAWASE_UP_FS, "dual_kawase_up") } {
+                Ok(p) => p,
+                Err(err) => {
+                    unsafe {
+                        glDeleteProgram(wallpaper_prog);
+                        glDeleteProgram(blur_down_prog);
+                    }
+                    return Err(err);
+                }
+            };
+
+        let (rail_prog, rail_locs) = if role == StageRole::Full {
+            let prog = match unsafe {
+                link_program(FULLSCREEN_QUAD_VS, RAIL_OPTICAL_STAGE_FS, "rail_optical")
+            } {
+                Ok(p) => p,
+                Err(err) => {
+                    unsafe {
+                        glDeleteProgram(wallpaper_prog);
+                        glDeleteProgram(blur_down_prog);
+                        glDeleteProgram(blur_up_prog);
+                    }
+                    return Err(err);
+                }
+            };
+            // Bind `ThemeUniformBlock` explicitly to std140 binding point `0`.
+            let ubo_idx = unsafe { glGetUniformBlockIndex(prog, c"ThemeUniformBlock".as_ptr()) };
+            if ubo_idx == GL_INVALID_INDEX {
+                unsafe {
+                    glDeleteProgram(wallpaper_prog);
+                    glDeleteProgram(blur_down_prog);
+                    glDeleteProgram(blur_up_prog);
+                    glDeleteProgram(prog);
+                }
+                return Err("ThemeUniformBlock missing in rail_optical shader".to_string());
+            }
+            unsafe { glUniformBlockBinding(prog, ubo_idx, 0) };
+            let locs = unsafe {
+                let mut u_pills = uniform_loc(prog, c"u_pills");
+                if u_pills < 0 {
+                    u_pills = uniform_loc(prog, c"u_pills[0]");
+                }
+                let mut u_fft = uniform_loc(prog, c"u_fft");
+                if u_fft < 0 {
+                    u_fft = uniform_loc(prog, c"u_fft[0]");
+                }
+                RailLocs {
+                    u_pills,
+                    u_pill_count: uniform_loc(prog, c"u_pill_count"),
+                    u_smin_k: uniform_loc(prog, c"u_smin_k"),
+                    u_cursor: uniform_loc(prog, c"u_cursor"),
+                    u_fft,
+                    u_blur_tex: uniform_loc(prog, c"u_blur_tex"),
+                    u_resolution: uniform_loc(prog, c"u_resolution"),
+                }
+            };
+            (prog, Some(locs))
+        } else {
+            (0, None)
+        };
 
         let wallpaper_locs = unsafe {
             WallpaperLocs {
                 u_tex: uniform_loc(wallpaper_prog, c"u_tex"),
-                u_src_size: uniform_loc(wallpaper_prog, c"u_src_size"),
-                u_dst_size: uniform_loc(wallpaper_prog, c"u_dst_size"),
+                u_blur_tex: uniform_loc(wallpaper_prog, c"u_blur_tex"),
+                u_img_size: uniform_loc(wallpaper_prog, c"u_img_size"),
+                u_view_size: uniform_loc(wallpaper_prog, c"u_view_size"),
+                u_fit_mode: uniform_loc(wallpaper_prog, c"u_fit_mode"),
+                u_align: uniform_loc(wallpaper_prog, c"u_align"),
+                u_zoom: uniform_loc(wallpaper_prog, c"u_zoom"),
+                u_bg_color: uniform_loc(wallpaper_prog, c"u_bg_color"),
+                u_blur_backdrop: uniform_loc(wallpaper_prog, c"u_blur_backdrop"),
                 u_flip_y: uniform_loc(wallpaper_prog, c"u_flip_y"),
             }
         };
@@ -265,25 +347,6 @@ impl StageGpuPipeline {
                 u_offset: uniform_loc(blur_up_prog, c"u_offset"),
             }
         };
-        let rail_locs = unsafe {
-            let mut u_pills = uniform_loc(rail_prog, c"u_pills");
-            if u_pills < 0 {
-                u_pills = uniform_loc(rail_prog, c"u_pills[0]");
-            }
-            let mut u_fft = uniform_loc(rail_prog, c"u_fft");
-            if u_fft < 0 {
-                u_fft = uniform_loc(rail_prog, c"u_fft[0]");
-            }
-            RailLocs {
-                u_pills,
-                u_pill_count: uniform_loc(rail_prog, c"u_pill_count"),
-                u_smin_k: uniform_loc(rail_prog, c"u_smin_k"),
-                u_cursor: uniform_loc(rail_prog, c"u_cursor"),
-                u_fft,
-                u_blur_tex: uniform_loc(rail_prog, c"u_blur_tex"),
-                u_resolution: uniform_loc(rail_prog, c"u_resolution"),
-            }
-        };
 
         let mut vao: GLuint = 0;
         let mut theme_ubo: GLuint = 0;
@@ -295,16 +358,18 @@ impl StageGpuPipeline {
         unsafe {
             glGenVertexArrays(1, &mut vao);
 
-            glGenBuffers(1, &mut theme_ubo);
-            glBindBuffer(GL_UNIFORM_BUFFER, theme_ubo);
-            glBufferData(
-                GL_UNIFORM_BUFFER,
-                THEME_UBO_BYTES as GLsizeiptr,
-                zero_ubo.as_ptr().cast::<c_void>(),
-                GL_DYNAMIC_DRAW,
-            );
-            glBindBufferBase(GL_UNIFORM_BUFFER, 0, theme_ubo);
-            glBindBuffer(GL_UNIFORM_BUFFER, 0);
+            if role == StageRole::Full {
+                glGenBuffers(1, &mut theme_ubo);
+                glBindBuffer(GL_UNIFORM_BUFFER, theme_ubo);
+                glBufferData(
+                    GL_UNIFORM_BUFFER,
+                    THEME_UBO_BYTES as GLsizeiptr,
+                    zero_ubo.as_ptr().cast::<c_void>(),
+                    GL_DYNAMIC_DRAW,
+                );
+                glBindBufferBase(GL_UNIFORM_BUFFER, 0, theme_ubo);
+                glBindBuffer(GL_UNIFORM_BUFFER, 0);
+            }
 
             glGenBuffers(PBO_SLOTS as i32, pbos.as_mut_ptr());
             for &pbo in &pbos {
@@ -349,6 +414,7 @@ impl StageGpuPipeline {
         }
 
         Ok(Self {
+            role,
             vao,
             theme_ubo,
             wallpaper_prog,
@@ -362,17 +428,23 @@ impl StageGpuPipeline {
             wallpaper_tex,
             wallpaper_w: 1,
             wallpaper_h: 1,
+            wallpaper_generation: 0,
+            display: StageDisplayPrefs::default(),
             quarter_src: None,
             lvl8: None,
             lvl16: None,
             blur_out: None,
             color_field_fbo,
             blur_dirty: true,
+            pending_color_field_enqueue: false,
             pbos,
             fences: [std::ptr::null_mut(); PBO_SLOTS],
             pbo_in_flight: [false; PBO_SLOTS],
+            pbo_generation: [0; PBO_SLOTS],
             pbo_write_slot: 0,
             color_damper: ColorFieldDamper::new(ColorFieldDampingConfig::default()),
+            ready_color_field: None,
+            last_scene_cut: false,
             pbo_readbacks_ok: 0,
             last_edge_luma_p95_ubo: [0.12; 4],
             last_mean_luma: 0.12,
@@ -380,6 +452,57 @@ impl StageGpuPipeline {
             last_effective_refraction_px: 0.0,
             last_fresnel_strength: 0.0,
         })
+    }
+
+    pub fn role(&self) -> StageRole {
+        self.role
+    }
+
+    /// Update wallpaper display uniforms without re-decoding or re-uploading the texture (`< 1 ms`).
+    pub fn set_display_prefs(&mut self, display: &StageDisplayPrefs) {
+        self.display = display.sanitized();
+    }
+
+    pub fn display_prefs(&self) -> &StageDisplayPrefs {
+        &self.display
+    }
+
+    /// Upload a new static wallpaper, update display preferences, drop CPU pixels immediately, and
+    /// schedule Dual-Kawase + async `64×36` PBO color-field refresh (zero `glFinish()`).
+    pub fn reload_wallpaper(
+        &mut self,
+        img: DecodedRgbaImage,
+        display: &StageDisplayPrefs,
+    ) -> Result<(), String> {
+        self.display = display.sanitized();
+        self.upload_wallpaper(img)?;
+        self.wallpaper_generation = self.wallpaper_generation.wrapping_add(1).max(1);
+        // Drop any cached frame belonging to an older wallpaper generation.
+        self.ready_color_field = None;
+        self.pending_color_field_enqueue = true;
+        Ok(())
+    }
+
+    pub fn has_pending_pbo_readback(&self) -> bool {
+        self.pending_color_field_enqueue || self.pbo_in_flight.iter().any(|&f| f)
+    }
+
+    /// Return the latest harvested `[top, right, bottom, left]` edge luminance p95 in `0..=1000`.
+    pub fn edge_luma_p95_ubo_permille(&self) -> [u16; 4] {
+        self.last_edge_luma_p95_ubo
+            .map(|v| (v.clamp(0.0, 1.0) * 1000.0).round() as u16)
+    }
+
+    pub fn last_color_field_scene_cut(&self) -> bool {
+        self.last_scene_cut
+    }
+
+    /// Poll non-blocking `glClientWaitSync(0)` PBO fences and return the extracted
+    /// [`ColorFieldFrame`] once ready (also updating `last_edge_luma_p95_ubo` remapped to
+    /// `[top, right, bottom, left]`). Strictly zero `glFinish()`.
+    pub fn poll_color_field_ready(&mut self) -> Option<ColorFieldFrame> {
+        self.step_async_color_field(0.016, false);
+        self.ready_color_field.take()
     }
 
     /// Upload a decoded static wallpaper to the GPU and **immediately drop** the CPU pixel buffer.
@@ -468,27 +591,41 @@ impl StageGpuPipeline {
             glBindVertexArray(self.vao);
 
             // Step 1: cover-fit static wallpaper directly into `quarter_src` (u_flip_y=1 puts
-            // screen top at v_uv.y=1 matching Wayland EGL surfaces).
+            // screen top at v_uv.y=1 matching Wayland EGL surfaces). Bind `wallpaper_tex` on unit 1
+            // with `u_blur_backdrop=0` to avoid any FBO feedback loop with `blur_out`.
             glBindFramebuffer(GL_FRAMEBUFFER, q_src.fbo);
             glViewport(0, 0, q_src.width, q_src.height);
             glUseProgram(self.wallpaper_prog);
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, self.wallpaper_tex);
             glUniform1i(self.wallpaper_locs.u_tex, 0);
+            glActiveTexture(GL_TEXTURE1);
+            glBindTexture(GL_TEXTURE_2D, self.wallpaper_tex);
+            glUniform1i(self.wallpaper_locs.u_blur_tex, 1);
             glUniform2f(
-                self.wallpaper_locs.u_src_size,
+                self.wallpaper_locs.u_img_size,
                 self.wallpaper_w as f32,
                 self.wallpaper_h as f32,
             );
             glUniform2f(
-                self.wallpaper_locs.u_dst_size,
+                self.wallpaper_locs.u_view_size,
                 bg_w.max(1) as f32,
                 bg_h.max(1) as f32,
             );
+            glUniform1i(
+                self.wallpaper_locs.u_fit_mode,
+                StageWallpaperFitMode::Cover.as_shader_int(),
+            );
+            glUniform2f(self.wallpaper_locs.u_align, 0.5, 0.5);
+            glUniform1f(self.wallpaper_locs.u_zoom, 1.0);
+            let bg_rgb = self.display.bg_color_rgb_f32();
+            glUniform3f(self.wallpaper_locs.u_bg_color, bg_rgb[0], bg_rgb[1], bg_rgb[2]);
+            glUniform1i(self.wallpaper_locs.u_blur_backdrop, 0);
             glUniform1f(self.wallpaper_locs.u_flip_y, 1.0);
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 
             // Step 2: downsample quarter_src -> lvl8 -> lvl16.
+            glActiveTexture(GL_TEXTURE0);
             glUseProgram(self.blur_down_prog);
             glUniform1i(self.blur_down_locs.u_tex, 0);
             glUniform1f(self.blur_down_locs.u_offset, 1.5);
@@ -558,7 +695,43 @@ impl StageGpuPipeline {
         }
 
         self.blur_dirty = false;
+        if self.pending_color_field_enqueue {
+            self.enqueue_color_field_pbo();
+        }
         Ok(())
+    }
+
+    fn enqueue_color_field_pbo(&mut self) {
+        // Never snapshot `color_field_fbo` while `blur_dirty` is set (would read previous wallpaper).
+        if self.blur_dirty || self.pbo_in_flight[self.pbo_write_slot] {
+            return;
+        }
+        let slot = self.pbo_write_slot;
+        // SAFETY: Valid current GLES context; `pbos[slot]` holds `COLOR_FIELD_BYTES` bytes.
+        unsafe {
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, self.color_field_fbo.fbo);
+            glBindBuffer(GL_PIXEL_PACK_BUFFER, self.pbos[slot]);
+            glPixelStorei(GL_PACK_ALIGNMENT, 1);
+            glReadPixels(
+                0,
+                0,
+                self.color_field_fbo.width,
+                self.color_field_fbo.height,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                std::ptr::null_mut(),
+            );
+            let fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+            glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            if !fence.is_null() {
+                self.fences[slot] = fence;
+                self.pbo_in_flight[slot] = true;
+                self.pbo_generation[slot] = self.wallpaper_generation;
+                self.pbo_write_slot = (slot + 1) % PBO_SLOTS;
+                self.pending_color_field_enqueue = false;
+            }
+        }
     }
 
     /// Poll completed async PBO readbacks (non-blocking `glClientWaitSync(timeout = 0)`) and
@@ -585,6 +758,11 @@ impl StageGpuPipeline {
                 self.fences[slot] = std::ptr::null_mut();
                 self.pbo_in_flight[slot] = false;
 
+                // Discard stale readbacks from superseded wallpaper generations without stalling.
+                if self.pbo_generation[slot] != self.wallpaper_generation {
+                    continue;
+                }
+
                 // SAFETY: Fence signaled completion; map the 9,216-byte PBO read-only.
                 unsafe {
                     glBindBuffer(GL_PIXEL_PACK_BUFFER, self.pbos[slot]);
@@ -601,7 +779,7 @@ impl StageGpuPipeline {
                             SAMPLE_WIDTH as u32,
                             SAMPLE_HEIGHT as u32,
                         );
-                        let _damped = self.color_damper.step(&frame, dt_secs);
+                        let damped = self.color_damper.step(&frame, dt_secs);
                         // Remap `ColorFieldFrame` `[top, bottom, left, right]` to
                         // `ThemeUniformBlock` `[top, right, bottom, left]`.
                         self.last_edge_luma_p95_ubo = [
@@ -611,6 +789,8 @@ impl StageGpuPipeline {
                             frame.edge_luma_p95[2],
                         ];
                         self.last_mean_luma = frame.mean_luma;
+                        self.last_scene_cut = damped.scene_cut;
+                        self.ready_color_field = Some(frame);
                         self.pbo_readbacks_ok += 1;
                     }
                     let _ = glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
@@ -620,37 +800,15 @@ impl StageGpuPipeline {
         }
 
         // 2. Enqueue a fresh async DMA transfer into the next free PBO slot.
-        if enqueue_new && !self.pbo_in_flight[self.pbo_write_slot] {
-            let slot = self.pbo_write_slot;
-            // SAFETY: Valid current GLES context; `pbos[slot]` holds `COLOR_FIELD_BYTES` bytes.
-            unsafe {
-                glBindFramebuffer(GL_READ_FRAMEBUFFER, self.color_field_fbo.fbo);
-                glBindBuffer(GL_PIXEL_PACK_BUFFER, self.pbos[slot]);
-                glPixelStorei(GL_PACK_ALIGNMENT, 1);
-                glReadPixels(
-                    0,
-                    0,
-                    self.color_field_fbo.width,
-                    self.color_field_fbo.height,
-                    GL_RGBA,
-                    GL_UNSIGNED_BYTE,
-                    std::ptr::null_mut(),
-                );
-                let fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-                glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-                glBindFramebuffer(GL_FRAMEBUFFER, 0);
-                if !fence.is_null() {
-                    self.fences[slot] = fence;
-                    self.pbo_in_flight[slot] = true;
-                    self.pbo_write_slot = (slot + 1) % PBO_SLOTS;
-                }
-            }
+        if enqueue_new || self.pending_color_field_enqueue {
+            self.enqueue_color_field_pbo();
         }
     }
 
-    /// Render the opaque aspect-cover static wallpaper onto the currently bound background surface.
-    pub fn render_background_surface(&self, phys_w: i32, phys_h: i32, theme: &ResolvedTheme) {
-        let bg = theme.roles.background;
+    /// Render the opaque aspect-adapted static wallpaper onto the currently bound background surface.
+    pub fn render_background_surface(&self, phys_w: i32, phys_h: i32, _theme: &ResolvedTheme) {
+        let bg_rgb = self.display.bg_color_rgb_f32();
+        let blur_tex = self.blur_out.as_ref().map_or(self.wallpaper_tex, |t| t.tex);
         // SAFETY: Caller made the background `StageWindowSurface` current.
         unsafe {
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -659,30 +817,44 @@ impl StageGpuPipeline {
             glDisable(GL_DEPTH_TEST);
             glDisable(GL_STENCIL_TEST);
             glDisable(GL_SCISSOR_TEST);
-            glClearColor(
-                f32::from(bg.r) / 255.0,
-                f32::from(bg.g) / 255.0,
-                f32::from(bg.b) / 255.0,
-                1.0,
-            );
+            glClearColor(bg_rgb[0], bg_rgb[1], bg_rgb[2], 1.0);
             glClear(GL_COLOR_BUFFER_BIT);
             glBindVertexArray(self.vao);
             glUseProgram(self.wallpaper_prog);
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, self.wallpaper_tex);
             glUniform1i(self.wallpaper_locs.u_tex, 0);
+            glActiveTexture(GL_TEXTURE1);
+            glBindTexture(GL_TEXTURE_2D, blur_tex);
+            glUniform1i(self.wallpaper_locs.u_blur_tex, 1);
             glUniform2f(
-                self.wallpaper_locs.u_src_size,
+                self.wallpaper_locs.u_img_size,
                 self.wallpaper_w as f32,
                 self.wallpaper_h as f32,
             );
             glUniform2f(
-                self.wallpaper_locs.u_dst_size,
+                self.wallpaper_locs.u_view_size,
                 phys_w.max(1) as f32,
                 phys_h.max(1) as f32,
             );
+            glUniform1i(
+                self.wallpaper_locs.u_fit_mode,
+                self.display.fit_mode.as_shader_int(),
+            );
+            glUniform2f(
+                self.wallpaper_locs.u_align,
+                self.display.align_x as f32,
+                self.display.align_y as f32,
+            );
+            glUniform1f(self.wallpaper_locs.u_zoom, self.display.zoom as f32);
+            glUniform3f(self.wallpaper_locs.u_bg_color, bg_rgb[0], bg_rgb[1], bg_rgb[2]);
+            glUniform1i(
+                self.wallpaper_locs.u_blur_backdrop,
+                i32::from(self.display.blur_backdrop && self.blur_out.is_some()),
+            );
             glUniform1f(self.wallpaper_locs.u_flip_y, 1.0);
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            glActiveTexture(GL_TEXTURE0);
         }
     }
 
@@ -730,6 +902,9 @@ impl StageGpuPipeline {
         }
 
         let blur_tex = self.blur_out.as_ref().map_or(self.wallpaper_tex, |t| t.tex);
+        let Some(rail_locs) = self.rail_locs.as_ref() else {
+            return block;
+        };
 
         // SAFETY: Caller made the rail `StageWindowSurface` current; UBO and shader handles valid.
         unsafe {
@@ -755,25 +930,25 @@ impl StageGpuPipeline {
             glUseProgram(self.rail_prog);
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, blur_tex);
-            glUniform1i(self.rail_locs.u_blur_tex, 0);
-            if self.rail_locs.u_pills >= 0 {
-                glUniform4fv(self.rail_locs.u_pills, MAX_PILLS as i32, pills_packed.as_ptr());
+            glUniform1i(rail_locs.u_blur_tex, 0);
+            if rail_locs.u_pills >= 0 {
+                glUniform4fv(rail_locs.u_pills, MAX_PILLS as i32, pills_packed.as_ptr());
             }
-            if self.rail_locs.u_pill_count >= 0 {
-                glUniform1i(self.rail_locs.u_pill_count, pill_count as i32);
+            if rail_locs.u_pill_count >= 0 {
+                glUniform1i(rail_locs.u_pill_count, pill_count as i32);
             }
-            if self.rail_locs.u_smin_k >= 0 {
-                glUniform1f(self.rail_locs.u_smin_k, smin_k.max(0.0));
+            if rail_locs.u_smin_k >= 0 {
+                glUniform1f(rail_locs.u_smin_k, smin_k.max(0.0));
             }
-            if self.rail_locs.u_cursor >= 0 {
-                glUniform2f(self.rail_locs.u_cursor, cursor_xy[0], cursor_xy[1]);
+            if rail_locs.u_cursor >= 0 {
+                glUniform2f(rail_locs.u_cursor, cursor_xy[0], cursor_xy[1]);
             }
-            if self.rail_locs.u_fft >= 0 {
-                glUniform1fv(self.rail_locs.u_fft, 32, fft32.as_ptr());
+            if rail_locs.u_fft >= 0 {
+                glUniform1fv(rail_locs.u_fft, 32, fft32.as_ptr());
             }
-            if self.rail_locs.u_resolution >= 0 {
+            if rail_locs.u_resolution >= 0 {
                 glUniform2f(
-                    self.rail_locs.u_resolution,
+                    rail_locs.u_resolution,
                     layout.surface_width.max(1) as f32,
                     layout.surface_height.max(1) as f32,
                 );
