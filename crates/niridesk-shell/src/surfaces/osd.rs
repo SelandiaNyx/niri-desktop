@@ -709,7 +709,7 @@ mod tests {
     #[test]
     fn osd_burst_coalescing_replaces_timer_and_hide_immediately_clears_active() {
         crate::run_on_gtk_test_thread(|| {
-            if gtk4::init().is_err() {
+            if !crate::init_gtk_test_display() {
                 return;
             }
             let app = gtk4::Application::builder()
@@ -769,7 +769,7 @@ mod tests {
         }
 
         crate::run_on_gtk_test_thread(|| {
-            if gtk4::init().is_err() {
+            if !crate::init_gtk_test_display() {
                 return;
             }
             let app = gtk4::Application::builder()
@@ -815,7 +815,7 @@ mod tests {
     #[test]
     fn desktop_mode_osd_replaces_timer_and_keeps_click_through_guard() {
         crate::run_on_gtk_test_thread(|| {
-            if gtk4::init().is_err() {
+            if !crate::init_gtk_test_display() {
                 return;
             }
             let app = gtk4::Application::builder()

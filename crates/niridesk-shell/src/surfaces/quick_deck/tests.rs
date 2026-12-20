@@ -232,7 +232,7 @@ fn wireless_batteries_card_visibility_sig_locale_and_copy_purity() {
     assert_ne!(s1, s3);
 
     crate::run_on_gtk_test_thread(move || {
-        if gtk4::init().is_err() {
+        if !crate::init_gtk_test_display() {
             return;
         }
         let app = gtk4::Application::builder()
@@ -303,7 +303,7 @@ fn wireless_batteries_card_visibility_sig_locale_and_copy_purity() {
 #[test]
 fn quick_deck_deep_jump_buttons_close_deck_and_emit_valid_open_studio_card() {
     crate::run_on_gtk_test_thread(move || {
-        if gtk4::init().is_err() {
+        if !crate::init_gtk_test_display() {
             return;
         }
         let app = gtk4::Application::builder()
@@ -459,7 +459,7 @@ fn quick_deck_cairo_waveforms_clamp_dedup_and_render_cleanly() {
     }
 
     crate::run_on_gtk_test_thread(move || {
-        if gtk4::init().is_err() {
+        if !crate::init_gtk_test_display() {
             return;
         }
         let app = gtk4::Application::builder()
@@ -493,7 +493,7 @@ fn quick_deck_cairo_waveforms_clamp_dedup_and_render_cleanly() {
 #[test]
 fn quick_deck_all_widgets_and_tooltips_obey_strict_single_language_copy() {
     crate::run_on_gtk_test_thread(move || {
-        if gtk4::init().is_err() {
+        if !crate::init_gtk_test_display() {
             return;
         }
         let app = gtk4::Application::builder()
@@ -719,7 +719,7 @@ fn per_app_mixer_signature_diff_and_copy_purity() {
 fn quick_deck_mixer_mic_mute_and_mpris2_widgets_wire_and_stay_locale_pure() {
     use niridesk_sys::SinkInputInfo;
     crate::run_on_gtk_test_thread(move || {
-        if gtk4::init().is_err() {
+        if !crate::init_gtk_test_display() {
             return;
         }
         let app = gtk4::Application::builder()
@@ -1066,7 +1066,7 @@ fn focus_timer_all_helpers_obey_strict_single_language_copy() {
 #[test]
 fn focus_timer_widget_zero_timers_when_idle_or_paused_and_swaps_on_unmap() {
     crate::run_on_gtk_test_thread(move || {
-        if gtk4::init().is_err() {
+        if !crate::init_gtk_test_display() {
             return;
         }
         let store = StateStore::open_in_memory().unwrap();
@@ -1115,7 +1115,7 @@ fn focus_timer_survives_unrealize_rebuild_with_exact_remaining_time() {
     use std::time::{Duration, Instant};
 
     crate::run_on_gtk_test_thread(move || {
-        if gtk4::init().is_err() {
+        if !crate::init_gtk_test_display() {
             return;
         }
         let store = StateStore::open_in_memory().unwrap();
@@ -1147,7 +1147,7 @@ fn focus_timer_survives_unrealize_rebuild_with_exact_remaining_time() {
 #[test]
 fn focus_timer_quick_deck_accordion_and_strict_copy_in_both_locales() {
     crate::run_on_gtk_test_thread(move || {
-        if gtk4::init().is_err() {
+        if !crate::init_gtk_test_display() {
             return;
         }
         let app = gtk4::Application::builder()

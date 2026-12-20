@@ -519,7 +519,7 @@ fn notification_filter_matches_app_summary_and_body_case_insensitively() {
 #[test]
 fn drawer_reuses_unchanged_cards_groups_stacks_and_handles_number_shortcuts() {
     crate::run_on_gtk_test_thread(|| {
-        if gtk4::init().is_err() {
+        if !crate::init_gtk_test_display() {
             return;
         }
         let app = gtk4::Application::builder()

@@ -359,6 +359,11 @@ pub fn validate_all_studio_stylesheets_live() -> Result<usize, String> {
 ///    asserting `niridesk_design::validate_single_language_copy` passes with **0 violations**.
 pub fn run_self_test() -> Result<(), String> {
     libadwaita::init().map_err(|e| format!("Failed to initialize GTK4 / Libadwaita: {e}"))?;
+    if gtk4::gdk::Display::default().is_none() {
+        return Err(
+            "No active Wayland/X11 display available for niridesk-studio --self-test".to_string(),
+        );
+    }
 
     let (maj, min, mic) = linked_adwaita_version();
     if maj != 1 || min < 5 {
@@ -735,6 +740,12 @@ pub fn run_studio(args: StudioCliArgs) -> Result<(), String> {
 }
 
 #[cfg(test)]
+pub(crate) fn init_adw_test_display() -> bool {
+    // GTK 4.22+ / Libadwaita may return `Ok(())` from `init()` without a live GdkDisplay.
+    libadwaita::init().is_ok() && gtk4::gdk::Display::default().is_some()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use niridesk_sys::NiriKeybind;
@@ -826,7 +837,7 @@ mod tests {
 
     #[test]
     fn studio_shell_navigate_to_card_switches_tab_and_survives_hydration() {
-        if libadwaita::init().is_err() {
+        if !crate::init_adw_test_display() {
             return;
         }
         let (runtime, fast_initial) = StudioRuntime::initialize_fast(true);

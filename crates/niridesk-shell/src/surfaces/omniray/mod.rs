@@ -2519,7 +2519,7 @@ mod tests {
     #[test]
     fn texture_lru_cache_evicts_oldest_and_calc_mode_detects_equals_prefix() {
         crate::run_on_gtk_test_thread(|| {
-            if gtk4::init().is_err() {
+            if !crate::init_gtk_test_display() {
                 return;
             }
             // 1. Verify LRU eviction keeps recently used entry #1 and evicts entry #2
@@ -2785,7 +2785,7 @@ mod tests {
         }
 
         crate::run_on_gtk_test_thread(|| {
-            if gtk4::init().is_err() {
+            if !crate::init_gtk_test_display() {
                 return;
             }
             let app = gtk4::Application::builder()

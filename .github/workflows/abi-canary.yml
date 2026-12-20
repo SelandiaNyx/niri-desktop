@@ -21,10 +21,14 @@ jobs:
           pacman -Syu --noconfirm --needed \
             base-devel git rust niri \
             gtk4 gtk4-layer-shell libadwaita pango cairo librsvg libxkbcommon \
+            libpng libjpeg-turbo libwebp \
             sqlite pam libpulse polkit mpv
 
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
+
+      - name: Mark workspace as git safe.directory inside container
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
       - name: Build release workspace & audit dynamic ELF linkage
         run: |

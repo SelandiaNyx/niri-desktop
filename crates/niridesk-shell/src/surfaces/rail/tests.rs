@@ -97,7 +97,7 @@ fn volume_scroll_clamps_to_100_normal_and_150_overamp_bounds() {
 #[test]
 fn rail_scroll_controllers_are_attached_with_discrete_step_flags() {
     crate::run_on_gtk_test_thread(|| {
-        if gtk4::init().is_err() {
+        if !crate::init_gtk_test_display() {
             return;
         }
         let app = gtk4::Application::builder()
@@ -169,7 +169,7 @@ fn rail_scroll_controllers_are_attached_with_discrete_step_flags() {
 #[test]
 fn four_edge_and_width_presets_reflow_clock_recording_workspaces_and_telemetry_cleanly() {
     crate::run_on_gtk_test_thread(|| {
-        if gtk4::init().is_err() {
+        if !crate::init_gtk_test_display() {
             return;
         }
         let app = gtk4::Application::builder()
@@ -354,7 +354,7 @@ fn wireless_battery_pill_visibility_severity_tooltip_and_4edge_reflow() {
     );
 
     crate::run_on_gtk_test_thread(|| {
-        if gtk4::init().is_err() {
+        if !crate::init_gtk_test_display() {
             return;
         }
         let app = gtk4::Application::builder()
@@ -453,7 +453,7 @@ fn floating_island_app_budget_scales_safely_from_720p_to_4k() {
 #[test]
 fn multi_island_live_reparenting_empty_ws_dots_and_telemetry_micro_meters() {
     crate::run_on_gtk_test_thread(|| {
-        if gtk4::init().is_err() {
+        if !crate::init_gtk_test_display() {
             return;
         }
         let app = gtk4::Application::builder()
@@ -717,7 +717,7 @@ fn activity_capsule_sig_changes_only_on_visible_state_deltas() {
 #[test]
 fn rail_micro_status_pills_workspace_counts_and_brightness_scroll_work_cleanly() {
     crate::run_on_gtk_test_thread(|| {
-        if gtk4::init().is_err() {
+        if !crate::init_gtk_test_display() {
             return;
         }
         let app = gtk4::Application::builder()
@@ -893,7 +893,7 @@ fn focus_timer_rail_pill_tooltip_copy_purity_work_and_break() {
 #[test]
 fn focus_timer_rail_pill_visibility_click_reflow_and_zero_timer_when_stopped() {
     crate::run_on_gtk_test_thread(|| {
-        if gtk4::init().is_err() {
+        if !crate::init_gtk_test_display() {
             return;
         }
         let app = gtk4::Application::builder()
@@ -969,7 +969,7 @@ fn focus_timer_rail_pill_visibility_click_reflow_and_zero_timer_when_stopped() {
 #[test]
 fn focus_timer_rail_pill_hides_when_running_flag_is_false() {
     crate::run_on_gtk_test_thread(|| {
-        if gtk4::init().is_err() {
+        if !crate::init_gtk_test_display() {
             return;
         }
         let app = gtk4::Application::builder()

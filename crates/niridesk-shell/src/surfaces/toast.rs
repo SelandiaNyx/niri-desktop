@@ -676,7 +676,7 @@ mod tests {
     #[test]
     fn toast_hover_resets_on_clear_and_card_preserves_unchanged_items() {
         crate::run_on_gtk_test_thread(|| {
-            if gtk4::init().is_err() {
+            if !crate::init_gtk_test_display() {
                 return;
             }
             let app = gtk4::Application::builder()
@@ -738,7 +738,7 @@ mod tests {
     #[test]
     fn toast_queue_caps_at_max_visible_pauses_on_hover_and_removes_by_id() {
         crate::run_on_gtk_test_thread(|| {
-            if gtk4::init().is_err() {
+            if !crate::init_gtk_test_display() {
                 return;
             }
             let app = gtk4::Application::builder()
@@ -783,7 +783,7 @@ mod tests {
     #[test]
     fn toast_card_shows_otp_copy_pill_only_when_code_present() {
         crate::run_on_gtk_test_thread(|| {
-            if gtk4::init().is_err() {
+            if !crate::init_gtk_test_display() {
                 return;
             }
             let (ui_tx, _ui_rx) = mpsc::unbounded_channel();

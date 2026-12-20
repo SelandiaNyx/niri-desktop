@@ -220,6 +220,13 @@ pub fn linked_toolkit_versions() -> (u32, u32, u32, u32, u32, u32) {
 }
 
 #[cfg(test)]
+pub(crate) fn init_gtk_test_display() -> bool {
+    // GTK 4.22+ `gtk_init_check()` may return `Ok(())` even without a Wayland/X11 display,
+    // leaving `gdk4::Display::default() == None` where widget/icon-theme calls SIGSEGV.
+    gtk4::init().is_ok() && gdk4::Display::default().is_some()
+}
+
+#[cfg(test)]
 pub(crate) fn run_on_gtk_test_thread<R: Send + 'static>(
     f: impl FnOnce() -> R + Send + 'static,
 ) -> R {

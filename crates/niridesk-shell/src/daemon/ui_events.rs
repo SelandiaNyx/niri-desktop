@@ -1412,7 +1412,7 @@ mod tests {
     #[test]
     fn apply_desktop_mode_ui_event_routes_through_ipc_without_refcell_panic() {
         crate::run_on_gtk_test_thread(|| {
-            if gtk4::init().is_err() {
+            if !crate::init_gtk_test_display() {
                 return;
             }
             let rt = tokio::runtime::Builder::new_current_thread()

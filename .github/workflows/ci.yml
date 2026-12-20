@@ -26,13 +26,17 @@ jobs:
           pacman -Syu --noconfirm --needed \
             git rust niri shellcheck \
             gtk4 gtk4-layer-shell libadwaita pango cairo librsvg libxkbcommon \
+            libpng libjpeg-turbo libwebp \
             sqlite pam libpulse polkit mpv \
             wl-clipboard libnotify tesseract tesseract-data-eng \
             qt6ct papirus-icon-theme noto-fonts noto-fonts-cjk ttf-jetbrains-mono-nerd \
             pipewire wireplumber alacritty fish lua
 
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
+
+      - name: Mark workspace as git safe.directory inside container
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
       - name: Validate Niri KDL, Rule 1/3 guards & shell scripts
         run: ./check.sh --config
@@ -49,7 +53,7 @@ jobs:
       - name: Workspace unit & integration tests (all 13 crates)
         run: cargo test --workspace --locked
 
-      - name: Build release workspace & enforce zero libddcutil SONAME linkage
+      - name: Build release workspace & enforce linkage hygiene (zero libddcutil, zero GTK in stage)
         run: |
           cargo build --workspace --release --locked
           for bin in niridesk-shell niridesk-studio niridesk-ctl niridesk-lock niridesk-wallpaperd niridesk-stage niridesk-greeter niridesk-capture niridesk-rgb; do
@@ -64,10 +68,15 @@ jobs:
               exit 1
             fi
           done
+          if ldd ./target/release/niridesk-stage | grep -Ei 'libgtk-4|libgdk-4|libadwaita|libmpv|libglycin|libgdk_pixbuf'; then
+            echo "FAIL: niridesk-stage links forbidden UI/media library" >&2
+            exit 1
+          fi
 
       - name: Headless native component self-tests
         run: |
           ./target/release/niridesk-lock --self-test
+          ./target/release/niridesk-shell --self-test
           ./target/release/niridesk-wallpaperd --self-test
           ./target/release/niridesk-stage --self-test
           ./target/release/niridesk-greeter --self-test

@@ -347,6 +347,9 @@ pub fn run_self_test() -> Result<(), String> {
 pub fn run_render_showcase(out_dir: &Path) -> Result<Vec<std::path::PathBuf>, String> {
     fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
     gtk4::init().map_err(|e| format!("gtk4::init failed: {e}"))?;
+    if gdk4::Display::default().is_none() {
+        return Err("no active Wayland/X11 display available for render showcase".to_string());
+    }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)

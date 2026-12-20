@@ -102,7 +102,7 @@ fn hw_diagnostics_prompt_composition_and_user_bubble_split_are_lossless() {
 #[test]
 fn hw_diagnostics_chip_runs_off_thread_and_obeys_single_language_copy() {
     crate::run_on_gtk_test_thread(|| {
-        if gtk4::init().is_err() {
+        if !crate::init_gtk_test_display() {
             return;
         }
 
@@ -350,7 +350,7 @@ fn format_reply_telemetry_passes_strict_single_language_copy_across_ranges() {
 #[test]
 fn assistant_bubble_shows_copy_code_pill_only_when_code_exists_and_telemetry_badge() {
     crate::run_on_gtk_test_thread(|| {
-        if gtk4::init().is_err() {
+        if !crate::init_gtk_test_display() {
             return;
         }
         let app = gtk4::Application::builder()

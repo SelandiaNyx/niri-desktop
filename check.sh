@@ -367,18 +367,42 @@ check_rust_production_guards() {
 check_config_script_rule1_guards() {
     local files=()
     local f rel
-    while IFS= read -r f; do
-        [[ -f "${root}/${f}" ]] || continue
-        rel="${f}"
-        case "${rel}" in
-            check.sh|*.example|niri/monitor.kdl|niri/conf/display-settings.kdl|niri/conf/render-guard.kdl|niri/conf/xe-vrr-matches.conf)
-                continue
-                ;;
-            niri/config.kdl|niri/preview.kdl|niri/conf/*.kdl|niri/scripts/*|systemd/*|portals/*|tools/*|bootstrap.sh|control.sh|install.sh)
-                files+=("${root}/${rel}")
-                ;;
-        esac
-    done < <(git -C "${root}" ls-files 2>/dev/null)
+    local list_cmd_ok=0
+    if git -c safe.directory="${root}" -C "${root}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        list_cmd_ok=1
+        while IFS= read -r f; do
+            [[ -f "${root}/${f}" ]] || continue
+            rel="${f}"
+            case "${rel}" in
+                check.sh|*.example|niri/monitor.kdl|niri/conf/display-settings.kdl|niri/conf/render-guard.kdl|niri/conf/xe-vrr-matches.conf)
+                    continue
+                    ;;
+                niri/config.kdl|niri/preview.kdl|niri/conf/*.kdl|niri/scripts/*|systemd/*|portals/*|tools/*|bootstrap.sh|control.sh|install.sh)
+                    files+=("${root}/${rel}")
+                    ;;
+            esac
+        done < <(git -c safe.directory="${root}" -C "${root}" ls-files 2>/dev/null)
+    fi
+    # Clean fallback for extracted source tarballs without `.git` metadata.
+    if (( list_cmd_ok == 0 )); then
+        local scan_roots=() cand
+        for cand in "${root}/niri" "${root}/systemd" "${root}/portals" "${root}/tools" "${root}/bootstrap.sh" "${root}/control.sh" "${root}/install.sh"; do
+            [[ -e "${cand}" ]] && scan_roots+=("${cand}")
+        done
+        if (( ${#scan_roots[@]} > 0 )); then
+            while IFS= read -r -d '' f; do
+                rel="${f#"${root}/"}"
+                case "${rel}" in
+                    check.sh|*.example|niri/monitor.kdl|niri/conf/display-settings.kdl|niri/conf/render-guard.kdl|niri/conf/xe-vrr-matches.conf)
+                        continue
+                        ;;
+                    niri/config.kdl|niri/preview.kdl|niri/conf/*.kdl|niri/scripts/*|systemd/*|portals/*|tools/*|bootstrap.sh|control.sh|install.sh)
+                        files+=("${f}")
+                        ;;
+                esac
+            done < <(find "${scan_roots[@]}" -type f -print0 | LC_ALL=C sort -z)
+        fi
+    fi
 
     if (( ${#files[@]} == 0 )); then
         step_fail "No config/script files discovered for Rule 1 scan"
@@ -596,12 +620,16 @@ check_niri_edge_isolation() {
     local niri_bin="$1"
 
     # 1. Machine-local configs must never be tracked in git.
-    local tracked_local=""
-    tracked_local="$(git -C "${root}" ls-files -- niri/monitor.kdl niri/conf/display-settings.kdl niri/conf/render-guard.kdl niri/conf/xe-vrr-matches.conf 2>/dev/null || true)"
-    if [[ -z "${tracked_local}" ]]; then
-        step_ok "Machine-local Niri configs are untracked in git"
+    if git -c safe.directory="${root}" -C "${root}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        local tracked_local=""
+        tracked_local="$(git -c safe.directory="${root}" -C "${root}" ls-files -- niri/monitor.kdl niri/conf/display-settings.kdl niri/conf/render-guard.kdl niri/conf/xe-vrr-matches.conf 2>/dev/null || true)"
+        if [[ -z "${tracked_local}" ]]; then
+            step_ok "Machine-local Niri configs are untracked in git"
+        else
+            step_fail "Machine-local Niri config(s) must be git-untracked: ${tracked_local//$'\n'/ }"
+        fi
     else
-        step_fail "Machine-local Niri config(s) must be git-untracked: ${tracked_local//$'\n'/ }"
+        printf '  [INFO] Not a git worktree; skipped git ls-files check for machine-local Niri configs.\n'
     fi
 
     # 2. Generic templates for machine-local files must exist.
@@ -1234,8 +1262,10 @@ run_config_checks() {
 
             printf '%s\n' "${rendered_shell}" > "${unit_tmp}/systemd/user/niridesk-shell.service"
             printf '%s\n' "${rendered_guard}" > "${unit_tmp}/systemd/user/niri.service.d/10-gpu-render-guard.conf"
+            mkdir -p -- "${unit_tmp}/run"
+            chmod 0700 -- "${unit_tmp}/run"
 
-            verify_out="$(XDG_CONFIG_HOME="${unit_tmp}" timeout --kill-after=2s 10s systemd-analyze --user verify \
+            verify_out="$(env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR="${unit_tmp}/run" XDG_CONFIG_HOME="${unit_tmp}" timeout --kill-after=2s 10s systemd-analyze --user verify \
                 "${unit_tmp}/systemd/user/niri.service" \
                 "${unit_tmp}/systemd/user/niridesk-shell.service" \
                 "${unit_tmp}/systemd/user/niridesk-niri.target" 2>&1)" || verify_rc=$?

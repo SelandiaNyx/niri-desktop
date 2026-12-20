@@ -653,7 +653,7 @@ mod tests {
     #[test]
     fn mixed_media_suspend_releases_textures_and_resume_seeds_active_slot() {
         crate::run_on_gtk_test_thread(|| {
-            if gtk4::init().is_err() {
+            if !crate::init_gtk_test_display() {
                 return;
             }
             let app = gtk4::Application::builder()

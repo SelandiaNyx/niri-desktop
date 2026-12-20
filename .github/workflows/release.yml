@@ -35,12 +35,16 @@ jobs:
           pacman -Syu --noconfirm --needed \
             git rust niri zstd gnupg pacman-contrib \
             gtk4 gtk4-layer-shell libadwaita pango cairo librsvg libxkbcommon \
+            libpng libjpeg-turbo libwebp \
             sqlite pam libpulse polkit mpv
 
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           fetch-depth: 0
+
+      - name: Mark workspace as git safe.directory inside container
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
       - name: Resolve release metadata & SOURCE_DATE_EPOCH
         id: meta
@@ -148,7 +152,7 @@ jobs:
           done
 
       - name: Upload workflow build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: niridesk-release-${{ steps.meta.outputs.version }}
           path: |
@@ -172,7 +176,7 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - name: Download release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: niridesk-release-${{ needs.build-release.outputs.version }}
           path: pages-stage

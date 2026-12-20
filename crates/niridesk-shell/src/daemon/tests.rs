@@ -355,7 +355,7 @@ fn populate_model_fixtures_for_locale(model: &mut ShellModel, locale: UiLocale) 
 #[test]
 fn every_surface_widget_tree_obeys_strict_single_language_copy_in_zh_and_en() {
     crate::run_on_gtk_test_thread(|| {
-        if gtk4::init().is_err() {
+        if !crate::init_gtk_test_display() {
             return;
         }
 
@@ -675,7 +675,7 @@ fn every_surface_widget_tree_obeys_strict_single_language_copy_in_zh_and_en() {
 #[test]
 fn four_way_dock_edge_reflow_studio_mod_i_and_notification_rules_are_exact() {
     crate::run_on_gtk_test_thread(|| {
-        if gtk4::init().is_err() {
+        if !crate::init_gtk_test_display() {
             return;
         }
 
@@ -1687,7 +1687,7 @@ fn adaptive_scrim_opacity_boost_and_css_protect_dark_and_light_edges() {
 #[test]
 fn wallpaper_color_field_ready_updates_scrim_without_mutating_user_opacity_override() {
     crate::run_on_gtk_test_thread(|| {
-        if gtk4::init().is_err() {
+        if !crate::init_gtk_test_display() {
             return;
         }
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -1771,7 +1771,7 @@ fn wallpaper_color_field_ready_updates_scrim_without_mutating_user_opacity_overr
 fn desktop_mode_reports_subrequest_errors_retains_snapshot_on_partial_undo_and_preserves_night_light_fields()
 {
     crate::run_on_gtk_test_thread(|| {
-        if gtk4::init().is_err() {
+        if !crate::init_gtk_test_display() {
             return;
         }
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -1957,7 +1957,7 @@ fn desktop_mode_reports_subrequest_errors_retains_snapshot_on_partial_undo_and_p
 #[test]
 fn hidden_drawers_defer_sync_rail_reports_strip_rebuild_and_desktop_mode_suppresses_sub_osd() {
     crate::run_on_gtk_test_thread(|| {
-        if gtk4::init().is_err() {
+        if !crate::init_gtk_test_display() {
             return;
         }
         let app = gtk4::Application::builder()

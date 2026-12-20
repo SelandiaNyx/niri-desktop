@@ -1898,7 +1898,7 @@ mod tests {
 
     #[test]
     fn coordinator_unwraps_viewport_handles_hidden_cards_and_audits_ancestors() {
-        if libadwaita::init().is_err() {
+        if !crate::init_adw_test_display() {
             return;
         }
         let toast_overlay = libadwaita::ToastOverlay::new();
