@@ -240,6 +240,7 @@ impl ShellCoordinator {
         &mut self,
         keep_ns: &str,
     ) -> Vec<(&'static str, u64, gtk4::ApplicationWindow)> {
+        self.rail.retire_active_popover();
         let mut unmaps = Vec::new();
         let candidates: [(&'static str, gtk4::ApplicationWindow); 5] = [
             ("niridesk-omniray", self.omniray.window.clone()),

@@ -214,7 +214,7 @@ window-rule {{
     }}
 }}
 layer-rule {{
-    match namespace="^niridesk-(deck|omniray|ai|notifications|island)$"
+    match namespace="^niridesk-(deck|omniray|ai|notifications|island|tray-menu)$"
     geometry-corner-radius {deck_r}
     shadow {{ on; softness {sh_blur}; spread {sh_spread}; offset x=0 y={sh_y}; color "{shadow_hex}"; }}
     background-effect {{
@@ -955,7 +955,7 @@ mod tests {
                     "missing Studio app-id window-rule:\n{kdl}"
                 );
                 assert!(
-                    kdl.contains(r#"match namespace="^niridesk-(deck|omniray|ai|notifications|island)$""#),
+                    kdl.contains(r#"match namespace="^niridesk-(deck|omniray|ai|notifications|island|tray-menu)$""#),
                     "missing Tier 1 floating drawer layer-rule:\n{kdl}"
                 );
                 assert!(

@@ -287,11 +287,12 @@ impl TraySection {
         popover.set_has_arrow(true);
         popover.set_autohide(true);
 
-        let menu_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-        menu_box.set_margin_top(6);
-        menu_box.set_margin_bottom(6);
-        menu_box.set_margin_start(6);
-        menu_box.set_margin_end(6);
+        let menu_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        menu_box.add_css_class("nd-tray-menu-list");
+        menu_box.set_margin_top(4);
+        menu_box.set_margin_bottom(4);
+        menu_box.set_margin_start(4);
+        menu_box.set_margin_end(4);
 
         let pop_close = popover.clone();
         let ctx = DbusMenuRenderCtx {
@@ -331,7 +332,7 @@ impl TraySection {
         root: &TrayMenuNode,
         locale: UiLocale,
         edge: DockEdge,
-        rail_w: i32,
+        _rail_w: i32,
         anchor_xy: Option<(i32, i32)>,
     ) {
         self.dismiss_standalone_menu();
@@ -344,47 +345,23 @@ impl TraySection {
             &win,
             "niridesk-tray-menu",
             Layer::Overlay,
-            KeyboardMode::OnDemand,
+            KeyboardMode::Exclusive,
         );
-        if gtk4_layer_shell::is_supported() {
-            let mon = gdk4::Display::default().and_then(|d| resolve_primary_gdk_monitor(&d));
-            sync_window_monitor(&win, mon.as_ref());
-            let offset = rail_w + 14;
-            let (ax, ay) = anchor_xy.unwrap_or((offset, 120));
-            match edge {
-                DockEdge::Left => {
-                    win.set_anchor(Edge::Left, true);
-                    win.set_anchor(Edge::Top, true);
-                    win.set_margin(Edge::Left, offset);
-                    win.set_margin(Edge::Top, ay.clamp(16, 1600));
-                }
-                DockEdge::Right => {
-                    win.set_anchor(Edge::Right, true);
-                    win.set_anchor(Edge::Top, true);
-                    win.set_margin(Edge::Right, offset);
-                    win.set_margin(Edge::Top, ay.clamp(16, 1600));
-                }
-                DockEdge::Top => {
-                    win.set_anchor(Edge::Top, true);
-                    win.set_anchor(Edge::Left, true);
-                    win.set_margin(Edge::Top, offset);
-                    win.set_margin(Edge::Left, ax.clamp(16, 3000));
-                }
-                DockEdge::Bottom => {
-                    win.set_anchor(Edge::Bottom, true);
-                    win.set_anchor(Edge::Left, true);
-                    win.set_margin(Edge::Bottom, offset);
-                    win.set_margin(Edge::Left, ax.clamp(16, 3000));
-                }
-            }
-        }
 
-        let frame = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-        frame.add_css_class("nd-quick-deck");
-        frame.set_margin_top(8);
-        frame.set_margin_bottom(8);
-        frame.set_margin_start(8);
-        frame.set_margin_end(8);
+        let mon = gdk4::Display::default().and_then(|d| resolve_primary_gdk_monitor(&d));
+        let (mon_w, mon_h) = mon
+            .as_ref()
+            .map(|m| {
+                let g = m.geometry();
+                (g.width().max(320), g.height().max(240))
+            })
+            .unwrap_or((1920, 1080));
+
+        let frame = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        frame.add_css_class("nd-tray-menu-card");
+
+        let menu_list = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        menu_list.add_css_class("nd-tray-menu-list");
 
         let slot_for_close = Rc::clone(&self.standalone_menu);
         let win_for_close = win.clone();
@@ -395,6 +372,9 @@ impl TraySection {
                 .is_some_and(|w| w == &win_for_close);
             if matches {
                 let _ = slot_for_close.borrow_mut().take();
+            }
+            if gtk4_layer_shell::is_supported() {
+                win_for_close.set_keyboard_mode(KeyboardMode::None);
             }
             win_for_close.set_visible(false);
             win_for_close.close();
@@ -407,15 +387,50 @@ impl TraySection {
             tx: &self.ui_tx,
         };
         let mut added = 0usize;
-        append_dbusmenu_children(&frame, &root.children, &ctx, 0, &mut added);
+        append_dbusmenu_children(&menu_list, &root.children, &ctx, 0, &mut added);
         if added == 0 {
             let empty = gtk4::Label::new(Some(tr(locale, "暂无可用菜单项", "No menu items")));
             empty.add_css_class("nd-caption");
-            frame.append(&empty);
+            menu_list.append(&empty);
         }
 
-        // Keyboard `Esc` dismissal + focus-loss auto-dismiss.
+        let max_menu_h = (mon_h * 7 / 10).clamp(240, 680);
+        let scroller = gtk4::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk4::PolicyType::Never)
+            .vscrollbar_policy(gtk4::PolicyType::Automatic)
+            .propagate_natural_width(true)
+            .propagate_natural_height(true)
+            .max_content_height(max_menu_h)
+            .child(&menu_list)
+            .build();
+        frame.append(&scroller);
+
+        // Measure the real rendered menu card before anchoring so centering & screen-edge clamping
+        // work identically across 1080p, 1440p, and fractional-HiDPI 4K monitors.
+        let (_, nat_w, _, _) = frame.measure(gtk4::Orientation::Horizontal, -1);
+        let (_, nat_h, _, _) = frame.measure(gtk4::Orientation::Vertical, nat_w.max(184));
+        let menu_w = nat_w.clamp(184, 340);
+        let menu_h = nat_h.clamp(44, max_menu_h + 16);
+
+        if gtk4_layer_shell::is_supported() {
+            sync_window_monitor(&win, mon.as_ref());
+            win.set_exclusive_zone(0);
+            let placement = compute_standalone_tray_menu_placement(
+                edge, mon_w, mon_h, menu_w, menu_h, anchor_xy,
+            );
+            win.set_anchor(Edge::Top, placement.anchor_top);
+            win.set_anchor(Edge::Bottom, placement.anchor_bottom);
+            win.set_anchor(Edge::Left, placement.anchor_left);
+            win.set_anchor(Edge::Right, placement.anchor_right);
+            win.set_margin(Edge::Top, placement.margin_top);
+            win.set_margin(Edge::Bottom, placement.margin_bottom);
+            win.set_margin(Edge::Left, placement.margin_left);
+            win.set_margin(Edge::Right, placement.margin_right);
+        }
+
+        // Keyboard `Esc` dismissal + guarded focus-loss auto-dismiss.
         let key_ctrl = gtk4::EventControllerKey::new();
+        key_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
         let close_esc = Rc::clone(&close_fn);
         key_ctrl.connect_key_pressed(move |_, key, _, _| {
             if key == gdk4::Key::Escape {
@@ -426,9 +441,16 @@ impl TraySection {
         });
         win.add_controller(key_ctrl);
 
+        let had_active_focus = Rc::new(Cell::new(false));
         let close_unfocus = Rc::clone(&close_fn);
         win.connect_is_active_notify(move |w| {
-            if !w.is_active() && w.is_visible() {
+            if !w.is_visible() {
+                had_active_focus.set(false);
+                return;
+            }
+            if w.is_active() {
+                had_active_focus.set(true);
+            } else if had_active_focus.replace(false) {
                 close_unfocus();
             }
         });
@@ -436,6 +458,103 @@ impl TraySection {
         win.set_child(Some(&frame));
         *self.standalone_menu.borrow_mut() = Some(win.clone());
         win.present();
+    }
+}
+
+/// Layer-shell anchor flags and margins for the standalone Stage SNI tray menu (`niridesk-tray-menu`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StandaloneTrayMenuPlacement {
+    pub anchor_top: bool,
+    pub anchor_bottom: bool,
+    pub anchor_left: bool,
+    pub anchor_right: bool,
+    pub margin_top: i32,
+    pub margin_bottom: i32,
+    pub margin_left: i32,
+    pub margin_right: i32,
+}
+
+/// Compute exact Layer-Shell anchors and margins for `niridesk-tray-menu` across all 4 `DockEdge`s.
+///
+/// IMPORTANT: Because `niridesk-tray-menu` runs on `Layer::Overlay` with `exclusive_zone = 0`,
+/// Niri already offsets it past `niridesk-stage-rail`'s reserved exclusive zone (`rail_w + margin`).
+/// Never add `rail_w` again here — a crisp `6px` bridge gap places the menu right beside the tray
+/// icon while centering along the rail axis and clamping strictly within monitor logical bounds.
+pub(crate) fn compute_standalone_tray_menu_placement(
+    edge: DockEdge,
+    mon_w: i32,
+    mon_h: i32,
+    menu_w: i32,
+    menu_h: i32,
+    anchor_xy: Option<(i32, i32)>,
+) -> StandaloneTrayMenuPlacement {
+    const BRIDGE_GAP_PX: i32 = 6;
+    const OUTER_MARGIN_PX: i32 = 8;
+
+    let safe_w = mon_w.max(320);
+    let safe_h = mon_h.max(240);
+    let mw = menu_w.clamp(160, (safe_w - 2 * OUTER_MARGIN_PX).max(160));
+    let mh = menu_h.clamp(44, (safe_h - 2 * OUTER_MARGIN_PX).max(44));
+    let max_left = (safe_w - mw - OUTER_MARGIN_PX).max(OUTER_MARGIN_PX);
+    let max_top = (safe_h - mh - OUTER_MARGIN_PX).max(OUTER_MARGIN_PX);
+
+    match edge {
+        DockEdge::Top => {
+            let ax = anchor_xy
+                .map(|(x, _)| x)
+                .unwrap_or(safe_w - mw / 2 - OUTER_MARGIN_PX);
+            StandaloneTrayMenuPlacement {
+                anchor_top: true,
+                anchor_bottom: false,
+                anchor_left: true,
+                anchor_right: false,
+                margin_top: BRIDGE_GAP_PX,
+                margin_bottom: 0,
+                margin_left: (ax - mw / 2).clamp(OUTER_MARGIN_PX, max_left),
+                margin_right: 0,
+            }
+        }
+        DockEdge::Bottom => {
+            let ax = anchor_xy
+                .map(|(x, _)| x)
+                .unwrap_or(safe_w - mw / 2 - OUTER_MARGIN_PX);
+            StandaloneTrayMenuPlacement {
+                anchor_top: false,
+                anchor_bottom: true,
+                anchor_left: true,
+                anchor_right: false,
+                margin_top: 0,
+                margin_bottom: BRIDGE_GAP_PX,
+                margin_left: (ax - mw / 2).clamp(OUTER_MARGIN_PX, max_left),
+                margin_right: 0,
+            }
+        }
+        DockEdge::Left => {
+            let ay = anchor_xy.map(|(_, y)| y).unwrap_or(120);
+            StandaloneTrayMenuPlacement {
+                anchor_top: true,
+                anchor_bottom: false,
+                anchor_left: true,
+                anchor_right: false,
+                margin_top: (ay - 18).clamp(OUTER_MARGIN_PX, max_top),
+                margin_bottom: 0,
+                margin_left: BRIDGE_GAP_PX,
+                margin_right: 0,
+            }
+        }
+        DockEdge::Right => {
+            let ay = anchor_xy.map(|(_, y)| y).unwrap_or(120);
+            StandaloneTrayMenuPlacement {
+                anchor_top: true,
+                anchor_bottom: false,
+                anchor_left: false,
+                anchor_right: true,
+                margin_top: (ay - 18).clamp(OUTER_MARGIN_PX, max_top),
+                margin_bottom: 0,
+                margin_left: 0,
+                margin_right: BRIDGE_GAP_PX,
+            }
+        }
     }
 }
 
@@ -750,4 +869,76 @@ fn tray_anchor_coords(btn: &gtk4::Button, local_xy: Option<(f64, f64)>) -> (i32,
     local_xy
         .map(|(lx, ly)| (lx.round() as i32, ly.round() as i32))
         .unwrap_or((0, 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standalone_tray_menu_uses_crisp_bridge_gap_centers_on_icon_and_clamps_to_monitor() {
+        // Top rail on 4K@1.25x (3072x1728 logical), Steam icon near x=2630, menu 240x360.
+        let top = compute_standalone_tray_menu_placement(
+            DockEdge::Top,
+            3072,
+            1728,
+            240,
+            360,
+            Some((2630, 24)),
+        );
+        assert!(top.anchor_top && top.anchor_left && !top.anchor_bottom && !top.anchor_right);
+        // Must NEVER double-count rail_w on top of exclusive_zone=0: strictly 6px bridge gap!
+        assert_eq!(top.margin_top, 6);
+        assert_eq!(top.margin_left, 2630 - 120);
+
+        // Rightmost icon near edge on 1366x768 laptop must clamp cleanly inside monitor bounds.
+        let top_edge = compute_standalone_tray_menu_placement(
+            DockEdge::Top,
+            1366,
+            768,
+            260,
+            300,
+            Some((1350, 20)),
+        );
+        assert_eq!(top_edge.margin_top, 6);
+        assert_eq!(top_edge.margin_left, 1366 - 260 - 8);
+
+        // Bottom rail preserves 6px bridge gap above bottom rail and centers on icon.
+        let bottom = compute_standalone_tray_menu_placement(
+            DockEdge::Bottom,
+            1920,
+            1080,
+            220,
+            280,
+            Some((1600, 24)),
+        );
+        assert!(bottom.anchor_bottom && bottom.anchor_left && !bottom.anchor_top);
+        assert_eq!(bottom.margin_bottom, 6);
+        assert_eq!(bottom.margin_left, 1600 - 110);
+
+        // Left & Right vertical rails preserve 6px perpendicular gap and clamp vertically.
+        let left = compute_standalone_tray_menu_placement(
+            DockEdge::Left,
+            1920,
+            1080,
+            220,
+            400,
+            Some((24, 960)),
+        );
+        assert!(left.anchor_left && left.anchor_top && !left.anchor_right);
+        assert_eq!(left.margin_left, 6);
+        assert_eq!(left.margin_top, 1080 - 400 - 8);
+
+        let right = compute_standalone_tray_menu_placement(
+            DockEdge::Right,
+            1920,
+            1080,
+            220,
+            200,
+            Some((24, 300)),
+        );
+        assert!(right.anchor_right && right.anchor_top && !right.anchor_left);
+        assert_eq!(right.margin_right, 6);
+        assert_eq!(right.margin_top, 282);
+    }
 }

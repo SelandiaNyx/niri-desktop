@@ -1234,14 +1234,28 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
             menu_path,
             root,
         } => {
-            let guard = rc_coord.borrow();
-            guard.rail.present_tray_menu(
-                &registered_id,
-                &menu_path,
-                &root,
-                guard.model.locale(),
-                guard.last_stage_tray_anchor,
-            );
+            let sibling_unmaps = {
+                let mut guard = rc_coord.borrow_mut();
+                let unmaps = if !guard.open_interactive.is_empty() {
+                    let u = guard.close_sibling_overlays("niridesk-tray-menu");
+                    guard.sync_snapshot_surfaces();
+                    guard.sync_compositor_blur_all();
+                    u
+                } else {
+                    Vec::new()
+                };
+                guard.rail.present_tray_menu(
+                    &registered_id,
+                    &menu_path,
+                    &root,
+                    guard.model.locale(),
+                    guard.last_stage_tray_anchor,
+                );
+                unmaps
+            };
+            for (key, seq, win) in sibling_unmaps {
+                ShellCoordinator::schedule_deferred_unmap(rc_coord, key, seq, win);
+            }
         }
 
         // Native AI Assistant Drawer pipeline

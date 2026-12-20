@@ -574,7 +574,8 @@ button.nd-record-pill.pulsing {{
 .nd-notification-drawer,
 .nd-omniray,
 .nd-ai-drawer,
-.nd-dynamic-island {{
+.nd-dynamic-island,
+.nd-tray-menu-card {{
   background-color: {deck_bg};
   background-image: {glass_sheen};
   color: var(--nd-ink);
@@ -582,6 +583,11 @@ button.nd-record-pill.pulsing {{
   border-radius: {deck_r}px;
   box-shadow: {floating_rim};
   padding: {gap}px;
+}}
+
+.nd-tray-menu-card {{
+  padding: 6px;
+  min-width: 184px;
 }}
 
 .nd-dynamic-island {{
@@ -1281,6 +1287,17 @@ button.nd-menu-row {{
   padding: 6px 10px;
   min-height: 28px;
   {motion_fast}
+}}
+
+.nd-tray-menu-list button.nd-menu-row {{
+  padding: 3px 10px;
+  min-height: 22px;
+}}
+
+.nd-tray-menu-list separator {{
+  min-height: 1px;
+  margin: 3px 4px;
+  background-color: var(--nd-border-subtle);
 }}
 
 button.nd-menu-row:hover {{
