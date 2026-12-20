@@ -273,6 +273,10 @@ impl RailIslandHost {
             });
         }
 
+        for win_ref in host.all_windows() {
+            crate::wayland_bridge::register_gl_reclaim_surface(win_ref);
+        }
+
         host
     }
 
@@ -501,7 +505,11 @@ impl RailIslandHost {
     fn defer_hide_island(&self, idx: usize, win: &gtk4::ApplicationWindow) {
         if !win.is_visible() {
             if win.is_realized() && !win.is_mapped() && !self.island_should_be_visible(idx) {
+                let was_gl = crate::wayland_bridge::window_uses_gl_renderer(win);
                 WidgetExt::unrealize(win);
+                if was_gl {
+                    crate::wayland_bridge::schedule_gl_dmabuf_reclaim();
+                }
             }
             return;
         }
@@ -524,7 +532,11 @@ impl RailIslandHost {
                         && !win_reclaim.is_mapped()
                         && win_reclaim.is_realized()
                     {
+                        let was_gl = crate::wayland_bridge::window_uses_gl_renderer(&win_reclaim);
                         WidgetExt::unrealize(&win_reclaim);
+                        if was_gl {
+                            crate::wayland_bridge::schedule_gl_dmabuf_reclaim();
+                        }
                         crate::daemon::trim_allocator_memory();
                     }
                 });

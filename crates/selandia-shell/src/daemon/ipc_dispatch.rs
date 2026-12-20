@@ -24,7 +24,7 @@
 //! - `SetClockTimezone` validates IANA timezone identifiers via `selandia_sys::is_valid_iana_timezone`
 //!   and persists to `language.json` only when `!model.ephemeral`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -480,7 +480,11 @@ pub(super) fn handle_ipc_request(
             }
 
             guard.rail.refresh_clock();
-            guard.notif_drawer.sync_from_model(&guard.model);
+            if guard.is_notif_drawer_open() {
+                guard.notif_drawer.sync_from_model(&guard.model);
+            } else {
+                guard.notif_drawer_dirty = true;
+            }
             let _ = guard
                 .event_tx
                 .send(DaemonEvent::StateUpdated(Box::new(guard.model.snapshot.clone())));
@@ -578,6 +582,38 @@ fn elapsed_us_and_record(rc_coord: &Rc<RefCell<ShellCoordinator>>, started: Inst
     rc_coord.borrow_mut().model.last_dispatch_latency_us = elapsed_us;
 }
 
+thread_local! {
+    static SUPPRESS_SUB_OSD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Returns `true` while dispatching compound `DesktopMode` sub-requests so individual
+/// `DND`/`IdleInhibit`/`PerfSet` handlers do not flash redundant intermediate OSD pills right
+/// before `DesktopMode` presents its unified confirmation pill.
+pub(super) fn is_sub_osd_suppressed() -> bool {
+    SUPPRESS_SUB_OSD.with(Cell::get)
+}
+
+struct SuppressSubOsdGuard {
+    prev: bool,
+}
+
+impl SuppressSubOsdGuard {
+    fn enter() -> Self {
+        let prev = SUPPRESS_SUB_OSD.with(|flag| {
+            let old = flag.get();
+            flag.set(true);
+            old
+        });
+        Self { prev }
+    }
+}
+
+impl Drop for SuppressSubOsdGuard {
+    fn drop(&mut self) {
+        SUPPRESS_SUB_OSD.with(|flag| flag.set(self.prev));
+    }
+}
+
 /// Dispatch all planned `DesktopMode` sub-requests while counting successes and recording every
 /// `DaemonResponse::Error` instead of discarding failures.
 fn dispatch_desktop_mode_sub_requests<F>(
@@ -588,6 +624,7 @@ fn dispatch_desktop_mode_sub_requests<F>(
 where
     F: FnMut(&Rc<RefCell<ShellCoordinator>>, DaemonRequest) -> DaemonResponse,
 {
+    let _suppress = SuppressSubOsdGuard::enter();
     let mut applied = 0usize;
     let mut errors = Vec::new();
     for sub in sub_reqs {
@@ -792,13 +829,20 @@ fn execute_monkey_probe(
                         (!guard.osd.is_active(), guard.osd.window.clone()),
                         (!guard.toast.is_active(), guard.toast.window.clone()),
                     ];
+                    let mut reclaimed_any_gl = false;
                     for (inactive, win) in idle_transient_wins {
                         if inactive && !win.is_visible() && !win.is_mapped() && win.is_realized() {
                             if let Some(ref mut mgr) = guard.blur_mgr {
                                 mgr.release_window_blur(win.upcast_ref());
                             }
+                            if crate::wayland_bridge::window_uses_gl_renderer(&win) {
+                                reclaimed_any_gl = true;
+                            }
                             WidgetExt::unrealize(&win);
                         }
+                    }
+                    if reclaimed_any_gl {
+                        crate::wayland_bridge::schedule_gl_dmabuf_reclaim();
                     }
                 }
             }

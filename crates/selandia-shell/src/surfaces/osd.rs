@@ -633,7 +633,11 @@ fn schedule_osd_reclaim(
             && !win.is_mapped()
             && win.is_realized()
         {
+            let was_gl = crate::wayland_bridge::window_uses_gl_renderer(&win);
             WidgetExt::unrealize(&win);
+            if was_gl {
+                crate::wayland_bridge::schedule_gl_dmabuf_reclaim();
+            }
             crate::daemon::trim_allocator_memory();
         }
     });

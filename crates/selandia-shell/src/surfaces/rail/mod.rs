@@ -331,7 +331,11 @@ impl NyxRailSurface {
 
     /// Re-apply `DockEdge` / `RailStyle` orientation, Layer-Shell anchoring, exclusive-zone setup,
     /// and unmap/remap when layout geometry changes so Niri immediately re-allocates bounds.
-    pub fn apply_geometry_and_edge(&mut self, model: &ShellModel, debounce: bool) {
+    ///
+    /// Returns `true` when item strips (`workspaces`, `running_apps`, `tray`) were already rebuilt
+    /// during this call so callers can follow up with [`Self::sync_non_strip_from_model`] instead
+    /// of tearing down and rebuilding all three strips a second time in the same turn.
+    pub fn apply_geometry_and_edge(&mut self, model: &ShellModel, debounce: bool) -> bool {
         self.host.rail_visible.set(model.snapshot.rail_visible);
         let outcome = self.layout.apply(model, debounce);
         if outcome.applied_immediately {
@@ -350,6 +354,7 @@ impl NyxRailSurface {
             );
             self.host.sync_dynamic_offsets();
         }
+        outcome.applied_immediately && outcome.rebuild_strips
     }
 
     pub fn root_orientation(&self) -> gtk4::Orientation {
@@ -409,8 +414,12 @@ impl NyxRailSurface {
         self.sync_telemetry_island_state(model);
     }
 
-    /// Synchronize workspaces, running apps dock, SNI tray, recording pill, and localized tooltips from `model`.
-    pub fn sync_from_model(&self, model: &ShellModel) {
+    /// Synchronize rail locale, titles, telemetry palette, clock, recording pill, controls,
+    /// activity capsule, and dynamic offsets WITHOUT rebuilding workspace/app/tray widget strips.
+    ///
+    /// Used immediately after [`Self::apply_geometry_and_edge`] returns `true` (strips already
+    /// rebuilt) so `SetDockEdge` and `SetRailStyle` never perform redundant double strip rebuilds.
+    pub fn sync_non_strip_from_model(&self, model: &ShellModel) {
         let loc = model.locale();
         self.locale.set(loc);
         self.host.set_titles(loc);
@@ -422,9 +431,6 @@ impl NyxRailSurface {
 
         self.workspaces.sync_brand_tooltip(loc);
         self.refresh_clock();
-        self.rebuild_workspaces(model);
-        self.rebuild_running_apps(model);
-        self.rebuild_tray(model);
         self.sync_recording_pill(model);
         self.controls.sync_from_model(model, loc);
         self.center.sync_activity_capsule(model, loc);
@@ -436,6 +442,16 @@ impl NyxRailSurface {
         self.sync_telemetry(model);
         self.sync_telemetry_island_state(model);
         self.host.sync_dynamic_offsets();
+    }
+
+    /// Synchronize workspaces, running apps dock, SNI tray, recording pill, and localized tooltips from `model`.
+    pub fn sync_from_model(&self, model: &ShellModel) {
+        let loc = model.locale();
+        self.locale.set(loc);
+        self.rebuild_workspaces(model);
+        self.rebuild_running_apps(model);
+        self.rebuild_tray(model);
+        self.sync_non_strip_from_model(model);
     }
 
     /// Update the glanceable `Nyx Rail` wireless peripheral battery pill from `model`.

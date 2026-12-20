@@ -73,8 +73,11 @@ impl ShellCoordinator {
                 self.wallpaper.window.queue_draw();
             }
             self.rail.set_rail_visible(self.model.snapshot.rail_visible);
-            self.rail.apply_geometry_and_edge(&self.model, false);
-            self.rail.sync_from_model(&self.model);
+            if self.rail.apply_geometry_and_edge(&self.model, false) {
+                self.rail.sync_non_strip_from_model(&self.model);
+            } else {
+                self.rail.sync_from_model(&self.model);
+            }
             self.rail.sync_dynamic_offsets();
         }
         self.omniray.sync_monitor_placement();
@@ -418,7 +421,11 @@ impl ShellCoordinator {
                     ok
                 };
                 if should_unrealize {
+                    let was_gl = crate::wayland_bridge::window_uses_gl_renderer(&win_reclaim);
                     WidgetExt::unrealize(&win_reclaim);
+                    if was_gl {
+                        crate::wayland_bridge::schedule_gl_dmabuf_reclaim();
+                    }
                     trim_allocator_memory();
                 }
             });

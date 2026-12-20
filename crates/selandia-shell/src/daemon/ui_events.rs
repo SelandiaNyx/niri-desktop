@@ -88,8 +88,14 @@ fn apply_perf_state_change(
     let auto_enabled = guard.model.snapshot.perf_auto;
     let osd_p = guard.model.format_osds_for_perf();
     guard.rail.sync_from_model(&guard.model);
-    guard.quick_deck.sync_from_model(&guard.model);
-    guard.osd.show_payload(&osd_p);
+    if guard.is_quick_deck_open() {
+        guard.quick_deck.sync_from_model(&guard.model);
+    } else {
+        guard.quick_deck_dirty = true;
+    }
+    if !super::ipc_dispatch::is_sub_osd_suppressed() {
+        guard.osd.show_payload(&osd_p);
+    }
     let _ = guard
         .event_tx
         .send(DaemonEvent::PerfModeChanged { mode, auto_enabled });
@@ -618,7 +624,11 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
             if !guard.model.ephemeral {
                 persist_night_light_json(&guard.model.user_state.night_light);
             }
-            guard.quick_deck.sync_from_model(&guard.model);
+            if guard.is_quick_deck_open() {
+                guard.quick_deck.sync_from_model(&guard.model);
+            } else {
+                guard.quick_deck_dirty = true;
+            }
             guard
                 .backend
                 .send(BackendCommand::SetNightLight { enabled: en, kelvin });
@@ -648,6 +658,8 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
             }
             if guard.is_quick_deck_open() {
                 guard.quick_deck.sync_from_model(&guard.model);
+            } else {
+                guard.quick_deck_dirty = true;
             }
             guard.backend.send(BackendCommand::SetNightLight {
                 enabled,
@@ -681,7 +693,11 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
             if let Some(ref mut st) = guard.model.network_status {
                 st.wifi_enabled = next;
             }
-            guard.quick_deck.sync_from_model(&guard.model);
+            if guard.is_quick_deck_open() {
+                guard.quick_deck.sync_from_model(&guard.model);
+            } else {
+                guard.quick_deck_dirty = true;
+            }
             guard.backend.send(BackendCommand::SetWifiEnabled(next));
         }
         UiEvent::RefreshWifiScan => {
@@ -689,6 +705,8 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
             guard.model.wifi_scanning = true;
             if guard.is_quick_deck_open() {
                 guard.quick_deck.sync_from_model(&guard.model);
+            } else {
+                guard.quick_deck_dirty = true;
             }
             guard.backend.send(BackendCommand::RequestWifiScan);
         }
@@ -716,7 +734,11 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
             if let Some(ref mut ad) = guard.model.bluetooth.adapter {
                 ad.powered = next;
             }
-            guard.quick_deck.sync_from_model(&guard.model);
+            if guard.is_quick_deck_open() {
+                guard.quick_deck.sync_from_model(&guard.model);
+            } else {
+                guard.quick_deck_dirty = true;
+            }
             guard
                 .backend
                 .send(BackendCommand::SetBluetoothPowered(next));
@@ -785,21 +807,31 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
             guard.rail.sync_notification_badge_only(&guard.model);
             if guard.is_quick_deck_open() {
                 guard.quick_deck.sync_from_model(&guard.model);
+            } else {
+                guard.quick_deck_dirty = true;
             }
             if guard.is_surface_key_open("selandia-notifications") {
                 guard.notif_drawer.sync_header_only(&guard.model);
             } else {
                 guard.notif_drawer_dirty = true;
             }
-            guard.osd.show_payload(&OsdPayload::DoNotDisturb { enabled: dnd });
+            if !super::ipc_dispatch::is_sub_osd_suppressed() {
+                guard.osd.show_payload(&OsdPayload::DoNotDisturb { enabled: dnd });
+            }
         }
         UiEvent::ToggleIdleInhibit => {
             let mut guard = rc_coord.borrow_mut();
             guard.model.snapshot.idle_inhibited = !guard.model.snapshot.idle_inhibited;
             let inh = guard.model.snapshot.idle_inhibited;
             guard.rail.sync_from_model(&guard.model);
-            guard.quick_deck.sync_from_model(&guard.model);
-            guard.osd.show_payload(&OsdPayload::IdleInhibit { active: inh });
+            if guard.is_quick_deck_open() {
+                guard.quick_deck.sync_from_model(&guard.model);
+            } else {
+                guard.quick_deck_dirty = true;
+            }
+            if !super::ipc_dispatch::is_sub_osd_suppressed() {
+                guard.osd.show_payload(&OsdPayload::IdleInhibit { active: inh });
+            }
             let _ = guard
                 .event_tx
                 .send(DaemonEvent::IdleInhibitChanged { inhibited: inh });
@@ -1113,6 +1145,8 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
             guard.rail.sync_from_model(&guard.model);
             if guard.is_quick_deck_open() {
                 guard.quick_deck.sync_from_model(&guard.model);
+            } else {
+                guard.quick_deck_dirty = true;
             }
         }
         UiEvent::NetworkUpdated {
@@ -1126,6 +1160,8 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
             guard.rail.sync_from_model(&guard.model);
             if guard.is_quick_deck_open() {
                 guard.quick_deck.sync_from_model(&guard.model);
+            } else {
+                guard.quick_deck_dirty = true;
             }
         }
         UiEvent::BluetoothUpdated(bt_snap) => {
@@ -1134,6 +1170,8 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
             guard.rail.sync_from_model(&guard.model);
             if guard.is_quick_deck_open() {
                 guard.quick_deck.sync_from_model(&guard.model);
+            } else {
+                guard.quick_deck_dirty = true;
             }
             if !guard.model.ephemeral {
                 guard.last_wireless_refresh = Some(Instant::now());
@@ -1144,7 +1182,11 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
             let mut guard = rc_coord.borrow_mut();
             guard.model.wireless_batteries = wb_snap;
             guard.rail.sync_from_model(&guard.model);
-            guard.quick_deck.sync_from_model(&guard.model);
+            if guard.is_quick_deck_open() {
+                guard.quick_deck.sync_from_model(&guard.model);
+            } else {
+                guard.quick_deck_dirty = true;
+            }
         }
         UiEvent::MprisUpdated(track_opt) => {
             let mut guard = rc_coord.borrow_mut();
@@ -1152,6 +1194,8 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
             guard.rail.sync_from_model(&guard.model);
             if guard.is_quick_deck_open() {
                 guard.quick_deck.sync_from_model(&guard.model);
+            } else {
+                guard.quick_deck_dirty = true;
             }
         }
         UiEvent::MprisPlayersUpdated(tracks) => {
@@ -1164,6 +1208,8 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
             guard.rail.sync_telemetry(&guard.model);
             if guard.is_quick_deck_open() {
                 guard.quick_deck.sync_from_model(&guard.model);
+            } else {
+                guard.quick_deck_dirty = true;
             }
         }
         UiEvent::WaylandClipboardCaptured { mime_type, bytes } => {
@@ -1253,6 +1299,8 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
             guard.rail.sync_from_model(&guard.model);
             if guard.is_quick_deck_open() {
                 guard.quick_deck.sync_from_model(&guard.model);
+            } else {
+                guard.quick_deck_dirty = true;
             }
         }
         UiEvent::DesktopAppsUpdated(apps) => {

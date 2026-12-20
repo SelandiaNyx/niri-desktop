@@ -1123,6 +1123,7 @@ fn four_way_dock_edge_reflow_studio_mod_i_and_notification_rules_are_exact() {
             .unwrap();
         assert!(coord.borrow().css_cache.len() > cache_before);
         assert_eq!(coord.borrow().css_cache.len(), 2);
+        let first_provider = coord.borrow().css_provider.clone();
         coord
             .borrow_mut()
             .apply_theme_and_settings_live(ThemeUpdateParams {
@@ -1131,9 +1132,19 @@ fn four_way_dock_edge_reflow_studio_mod_i_and_notification_rules_are_exact() {
             })
             .unwrap();
         assert!(
-            coord.borrow().css_cache.len() <= 2,
-            "lazy CSS provider cache must stay bounded at LRU(2)"
+            coord.borrow().css_cache.len() <= super::theme_engine::MAX_DYNAMIC_CSS_CACHE_ENTRIES,
+            "dynamic CSS provider cache must stay bounded at MAX_DYNAMIC_CSS_CACHE_ENTRIES ({})",
+            super::theme_engine::MAX_DYNAMIC_CSS_CACHE_ENTRIES
         );
+        // Switching back to the prior polarity hits the expanded LRU cache with zero reparse.
+        coord
+            .borrow_mut()
+            .apply_theme_and_settings_live(ThemeUpdateParams {
+                dark: Some(true),
+                ..ThemeUpdateParams::default()
+            })
+            .unwrap();
+        assert_eq!(coord.borrow().css_provider, first_provider);
 
         // 5. Verify Wave 3B-2: Toast expiry (`Expired`) + Drawer dismissal (`DismissedByUser`)
         //    emits D-Bus `NotificationClosed` exactly ONCE!
@@ -1940,5 +1951,106 @@ fn desktop_mode_reports_subrequest_errors_retains_snapshot_on_partial_undo_and_p
         ));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    });
+}
+
+#[test]
+fn hidden_drawers_defer_sync_rail_reports_strip_rebuild_and_desktop_mode_suppresses_sub_osd() {
+    crate::run_on_gtk_test_thread(|| {
+        if gtk4::init().is_err() {
+            return;
+        }
+        let app = gtk4::Application::builder()
+            .application_id("com.selandianyx.Shell.Stage5FixUnit")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+
+        let store = StateStore::open_in_memory().unwrap();
+        let model = ShellModel::new(true, store, UserDesktopState::default());
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let (notif_sig_tx, _notif_sig_rx) = mpsc::unbounded_channel();
+        let backend = BackendHandle {
+            cmd_tx,
+            notif_sig_tx,
+            brightness: BrightnessController::spawn_with_backend(
+                BrightnessBackend::Unavailable,
+                Duration::ZERO,
+            ),
+        };
+        let (ui_tx, _ui_rx) = mpsc::unbounded_channel::<UiEvent>();
+        let (event_tx, _) = broadcast::channel::<DaemonEvent>(16);
+        let coord = ShellCoordinator::build(&app, model, backend, ui_tx, event_tx);
+        coord.borrow().wallpaper.window.set_visible(false);
+
+        // 1. Rail `apply_geometry_and_edge` returns `true` when edge/style changes (strips rebuilt)
+        //    and `false` on repeated unchanged calls; `sync_non_strip_from_model` updates cleanly.
+        {
+            let mut g = coord.borrow_mut();
+            g.model.snapshot.rail_edge = DockEdge::Right;
+            let s = &mut *g;
+            assert!(s.rail.apply_geometry_and_edge(&s.model, false));
+            assert!(!s.rail.apply_geometry_and_edge(&s.model, false));
+            s.rail.sync_non_strip_from_model(&s.model);
+            s.model.snapshot.rail_edge = DockEdge::Left;
+            assert!(s.rail.apply_geometry_and_edge(&s.model, false));
+        }
+
+        // 2. Hidden `QuickDeck` & `NotificationDrawer` mark dirty flags instead of eager rebuild.
+        coord.borrow_mut().quick_deck_dirty = false;
+        handle_ui_event(&coord, UiEvent::SetPerfMode(PerfMode::Performance));
+        assert!(coord.borrow().quick_deck_dirty);
+
+        coord.borrow_mut().quick_deck_dirty = false;
+        coord.borrow_mut().notif_drawer_dirty = false;
+        handle_ui_event(&coord, UiEvent::ToggleDnd);
+        assert!(coord.borrow().quick_deck_dirty);
+        assert!(coord.borrow().notif_drawer_dirty);
+
+        coord.borrow_mut().quick_deck_dirty = false;
+        handle_ui_event(&coord, UiEvent::ToggleIdleInhibit);
+        assert!(coord.borrow().quick_deck_dirty);
+
+        coord.borrow_mut().notif_drawer_dirty = false;
+        let _ = handle_ipc_request(
+            &coord,
+            DaemonRequest::SetClockTimezone {
+                sync_with_system: true,
+                timezone: None,
+            },
+        );
+        assert!(coord.borrow().notif_drawer_dirty);
+
+        // 3. `DesktopMode` suppresses intermediate OSDs inside sub-request dispatch and restores
+        //    the flag afterward even before returning.
+        assert!(!super::ipc_dispatch::is_sub_osd_suppressed());
+        let mut saw_suppressed = false;
+        let mut sub_calls = 0usize;
+        let snap_path = std::env::temp_dir().join(format!(
+            "selandia-dm-suppress-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&snap_path);
+        let resp = super::ipc_dispatch::handle_desktop_mode_with_dispatch(
+            &coord,
+            "focus",
+            &snap_path,
+            false,
+            |rc, req| {
+                sub_calls += 1;
+                if super::ipc_dispatch::is_sub_osd_suppressed() {
+                    saw_suppressed = true;
+                }
+                handle_ipc_request(rc, req)
+            },
+        );
+        assert!(matches!(resp, DaemonResponse::Ack { .. }));
+        assert!(sub_calls >= 1);
+        assert!(saw_suppressed, "expected DesktopMode sub-requests to suppress intermediate OSD");
+        assert!(!super::ipc_dispatch::is_sub_osd_suppressed());
+
+        // Cleanup OSD window timer from unit test so headless test exits cleanly.
+        coord.borrow().osd.hide_immediately();
+        let _ = std::fs::remove_file(&snap_path);
     });
 }

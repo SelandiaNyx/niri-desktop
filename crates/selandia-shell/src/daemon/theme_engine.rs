@@ -948,7 +948,12 @@ impl ShellCoordinator {
             self.flush_display_css_provider();
         }
         if theme_changed || explicit_empty_reload {
+            crate::wayland_bridge::cancel_pending_gl_dmabuf_reclaim();
             self.last_theme_css_swap = Some(Instant::now());
+        } else if (edge_changed || rail_style_changed || locale_changed)
+            && crate::wayland_bridge::window_uses_gl_renderer(&self.rail.window)
+        {
+            crate::wayland_bridge::schedule_gl_dmabuf_reclaim();
         }
 
         if explicit_empty_reload
@@ -958,7 +963,7 @@ impl ShellCoordinator {
             || !in_theme_burst
         {
             // Reflow Nyx Rail (`debounce = false` when edge, rail style, or full reload runs!)
-            self.rail.apply_geometry_and_edge(
+            let rebuilt_strips = self.rail.apply_geometry_and_edge(
                 &self.model,
                 !(explicit_empty_reload || edge_changed || rail_style_changed),
             );
@@ -988,7 +993,11 @@ impl ShellCoordinator {
             } else if locale_changed {
                 self.sync_visible_on_locale_change();
             } else if theme_changed || edge_changed || rail_style_changed {
-                self.rail.sync_from_model(&self.model);
+                if rebuilt_strips {
+                    self.rail.sync_non_strip_from_model(&self.model);
+                } else {
+                    self.rail.sync_from_model(&self.model);
+                }
                 if self.is_quick_deck_open() {
                     self.quick_deck.sync_theme_only(&self.model);
                 }
@@ -1102,7 +1111,9 @@ impl ShellCoordinator {
     }
 
     pub(super) fn flush_deferred_theme_housekeeping(&mut self) {
+        let mut flushed_css = false;
         if self.applied_display_css_provider != self.css_provider {
+            flushed_css = true;
             self.flush_display_css_provider();
             self.rail.apply_geometry_and_edge(&self.model, true);
             // Pure theme/CSS swaps only need palette sync + redraw; full widget rebuilds
@@ -1119,6 +1130,9 @@ impl ShellCoordinator {
                 let theme = self.model.theme.clone();
                 self.wallpaper.apply_wallpaper(None, &theme, false);
             }
+        }
+        if flushed_css && crate::wayland_bridge::window_uses_gl_renderer(&self.rail.window) {
+            crate::wayland_bridge::schedule_gl_dmabuf_reclaim();
         }
         if self.idle_theme_trim_scheduled {
             self.idle_theme_trim_scheduled = false;
