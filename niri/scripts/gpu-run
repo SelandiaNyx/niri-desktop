@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Selandia Nyx · Universal Zero-Python Per-Application GPU Launcher
+# NiriDesk · Universal Zero-Python Per-Application GPU Launcher
 # Responsibility: Dynamically probes /dev/dri/by-path/pci-*-render and sysfs to route
 #   individual applications onto iGPU, dGPU, or an explicit PCI render node across
 #   Intel (xe/i915), AMD (amdgpu), and NVIDIA (nvidia/nouveau) on any x86_64 Arch host.
@@ -46,12 +46,12 @@ discover_gpus() {
     GPU_VENDORS=()
     GPU_DEVICES=()
     GPU_BYPATHS=()
-    local dri_by_path_dir="${SELANDIA_DRI_BY_PATH_DIR:-/dev/dri/by-path}"
-    local pci_sysfs_dir="${SELANDIA_PCI_SYSFS_DIR:-/sys/bus/pci/devices}"
+    local dri_by_path_dir="${NIRIDESK_DRI_BY_PATH_DIR:-/dev/dri/by-path}"
+    local pci_sysfs_dir="${NIRIDESK_PCI_SYSFS_DIR:-/sys/bus/pci/devices}"
     local entry base slot sys_dev pci_class vendor device driver_link driver kind
     [[ -d "${dri_by_path_dir}" ]] || return 0
     for entry in "${dri_by_path_dir}"/pci-*-render; do
-        if [[ -n "${SELANDIA_DRI_BY_PATH_DIR:-}" ]]; then
+        if [[ -n "${NIRIDESK_DRI_BY_PATH_DIR:-}" ]]; then
             [[ -e "${entry}" ]] || continue
         else
             [[ -c "${entry}" ]] || continue

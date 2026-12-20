@@ -1,4 +1,4 @@
-// Selandia Nyx · Native Studio, Application & Privacy Window Rules
+// NiriDesk · Native Studio, Application & Privacy Window Rules
 // Responsibility: General desktop app, Studio dialog, and privacy window-rules.
 // Isolation boundary: Game/launcher rules live in `conf/window-rules-games.kdl`; driver-scoped
 //   workarounds live in `conf/render-guard.kdl`; user overrides live in `conf/local.kdl`.
@@ -8,10 +8,10 @@ window-rule {
     draw-border-with-background false
 }
 
-// 10-Domain Spatial Studio (selandia-studio) — floating toplevel so native GTK4 file/font dialogs stack cleanly;
+// 10-Domain Spatial Studio (niridesk-studio) — floating toplevel so native GTK4 file/font dialogs stack cleanly;
 // radius, shadow & background-effect blur are owned by generated theme/theme.kdl so opaque presets stay solid.
 window-rule {
-    match app-id=r#"^(com\.selandianyx\.Studio|org\.selandia\.Studio)$"#
+    match app-id=r#"^(org\.niridesk\.Studio|niridesk-studio)$"#
     open-floating true
     default-column-width { fixed 1120; }
     default-window-height { fixed 760; }
@@ -27,9 +27,9 @@ window-rule {
     default-window-height { fixed 680; }
 }
 
-// Standalone native screenshot annotation & redaction window (`selandia-capture edit <file>`)
+// Standalone native screenshot annotation & redaction window (`niridesk-capture edit <file>`)
 window-rule {
-    match app-id=r#"^(selandia-capture|com\.selandianyx\.Capture|org\.selandia\.Capture)$"#
+    match app-id=r#"^(niridesk-capture|org\.niridesk\.Capture)$"#
     open-floating true
 }
 

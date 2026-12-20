@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
-# Selandia Nyx · Universal Zero-Python Niri render-drm-device Topology Guard
+# NiriDesk · Universal Zero-Python Niri render-drm-device Topology Guard
 # Responsibility:
 #   - Executed via systemd/niri.service.d/10-gpu-render-guard.conf (ExecStartPre) before Niri reads config.kdl.
-#   - Manages ONLY the `// BEGIN SELANDIA-RENDER-GUARD` .. `// END SELANDIA-RENDER-GUARD` block in conf/render-guard.kdl
+#   - Manages ONLY the `// BEGIN NIRIDESK-RENDER-GUARD` .. `// END NIRIDESK-RENDER-GUARD` block in conf/render-guard.kdl
 #     (initializes parent dir and file cleanly on fresh hosts when absent).
 #   - Re-pins to the connected discrete GPU on multi-GPU hosts if PCIe topology shifts, and unpins on single-GPU hosts.
-#   - Performs zero-duplication migration: strips any legacy SELANDIA-RENDER-GUARD block from sibling conf/local.kdl.
+#   - Performs zero-duplication migration: strips any legacy NIRIDESK-RENDER-GUARD block from sibling conf/local.kdl.
 # Boundaries & Fault Isolation:
 #   - Never touches user overrides in conf/local.kdl (outside legacy guard markers) or Studio binds in conf/custom-binds.kdl.
 #   - Zero disk writes on normal boots when the managed marker block already matches.
 #   - Non-fatal exit 0 with stderr warning on unexpected failure so Niri never fails to launch.
 set -uo pipefail
 
-BEGIN_MARKER="// BEGIN SELANDIA-RENDER-GUARD"
-END_MARKER="// END SELANDIA-RENDER-GUARD"
+BEGIN_MARKER="// BEGIN NIRIDESK-RENDER-GUARD"
+END_MARKER="// END NIRIDESK-RENDER-GUARD"
 
 dry_run=false
 config_path="${XDG_CONFIG_HOME:-$HOME/.config}/niri/conf/render-guard.kdl"
@@ -165,7 +165,7 @@ strip_legacy_guard_from_sibling_local() {
     fi
 
     if "${dry_run}"; then
-        printf '[dry-run] Would strip legacy SELANDIA-RENDER-GUARD block from %s.\n' "${sibling_real}"
+        printf '[dry-run] Would strip legacy NIRIDESK-RENDER-GUARD block from %s.\n' "${sibling_real}"
         return 0
     fi
 
@@ -233,12 +233,12 @@ guard_main() {
         discrete_flags=()
         connected_flags=()
         driver_names=()
-        local dri_by_path_dir="${SELANDIA_DRI_BY_PATH_DIR:-/dev/dri/by-path}"
-        local pci_sysfs_dir="${SELANDIA_PCI_SYSFS_DIR:-/sys/bus/pci/devices}"
+        local dri_by_path_dir="${NIRIDESK_DRI_BY_PATH_DIR:-/dev/dri/by-path}"
+        local pci_sysfs_dir="${NIRIDESK_PCI_SYSFS_DIR:-/sys/bus/pci/devices}"
         local entry base slot sys_dev pci_class vendor device is_igpu connected status_file drv_link drv_name
         [[ -d "${dri_by_path_dir}" ]] || return 0
         for entry in "${dri_by_path_dir}"/pci-*-render; do
-            if [[ -n "${SELANDIA_DRI_BY_PATH_DIR:-}" ]]; then
+            if [[ -n "${NIRIDESK_DRI_BY_PATH_DIR:-}" ]]; then
                 [[ -e "${entry}" ]] || continue
             else
                 [[ -c "${entry}" ]] || continue
@@ -285,7 +285,7 @@ guard_main() {
     scan_drm_nodes
 
     # Guard against early-boot udev/module-probe race where dGPU (e.g. xe) has not finished probing yet.
-    if (( ${#by_paths[@]} <= 1 )) && [[ "${original}" == *"render-drm-device"* || -n "${SELANDIA_PREFERRED_RENDER_BY_PATH:-}" ]]; then
+    if (( ${#by_paths[@]} <= 1 )) && [[ "${original}" == *"render-drm-device"* || -n "${NIRIDESK_PREFERRED_RENDER_BY_PATH:-}" ]]; then
         if command -v udevadm >/dev/null 2>&1; then
             udevadm settle --timeout=2 >/dev/null 2>&1 || true
         fi
@@ -300,7 +300,7 @@ guard_main() {
 
     local selected=""
     local display_driver=""
-    local preferred="${SELANDIA_PREFERRED_RENDER_BY_PATH:-}"
+    local preferred="${NIRIDESK_PREFERRED_RENDER_BY_PATH:-}"
     local i
 
     # Identify active primary display GPU driver (works on both single-GPU and multi-GPU machines).
@@ -323,7 +323,7 @@ guard_main() {
     fi
 
     if (( ${#by_paths[@]} > 1 )); then
-        # 1. Discrete + connected (preferring SELANDIA_PREFERRED_RENDER_BY_PATH if matched)
+        # 1. Discrete + connected (preferring NIRIDESK_PREFERRED_RENDER_BY_PATH if matched)
         if [[ -n "${preferred}" ]]; then
             for i in "${!by_paths[@]}"; do
                 if (( discrete_flags[i] == 1 && connected_flags[i] == 1 )) && [[ "${by_paths[$i]}" == "${preferred}" ]]; then
@@ -377,10 +377,10 @@ guard_main() {
     # Optional driver-scoped Intel `xe` VRR workaround (DRM Page flip busy / EBUSY).
     # No personal game list is hardcoded here; hosts experiencing `xe` VRR EBUSY can populate
     # optional `conf/xe-vrr-matches.conf` (see `xe-vrr-matches.conf.example`), or opt out anytime
-    # via SELANDIA_DISABLE_XE_VRR_QUIRK=1.
+    # via NIRIDESK_DISABLE_XE_VRR_QUIRK=1.
     local xe_quirk_block=""
     local xe_matches_file xe_match_lines candidate_quirk quirk_valid
-    if [[ "${display_driver}" == "xe" && "${SELANDIA_DISABLE_XE_VRR_QUIRK:-0}" != "1" ]]; then
+    if [[ "${display_driver}" == "xe" && "${NIRIDESK_DISABLE_XE_VRR_QUIRK:-0}" != "1" ]]; then
         xe_matches_file="$(dirname -- "${real_path}")/xe-vrr-matches.conf"
         xe_match_lines="$(collect_xe_vrr_match_lines "${xe_matches_file}")"
         if [[ -n "${xe_match_lines}" ]]; then
@@ -390,7 +390,7 @@ ${xe_match_lines}
 }"
             quirk_valid=1
             if command -v niri >/dev/null 2>&1; then
-                guard_tmp_file="$(mktemp "${TMPDIR:-/tmp}/selandia-xe-quirk.XXXXXX.kdl")" || quirk_valid=0
+                guard_tmp_file="$(mktemp "${TMPDIR:-/tmp}/niridesk-xe-quirk.XXXXXX.kdl")" || quirk_valid=0
                 if (( quirk_valid == 1 )); then
                     if printf '%s\n' "${candidate_quirk}" > "${guard_tmp_file}"; then
                         if ! timeout --kill-after=2s 5s niri validate -c "${guard_tmp_file}" >/dev/null 2>&1; then
@@ -431,7 +431,7 @@ ${END_MARKER}"
     fi
 
     local default_header
-    default_header=$'// Selandia Niri · Auto-Managed GPU Render Guard & Driver Quirk Isolation\n// Responsibility: Holds the machine-local primary `render-drm-device` pin and driver-scoped VRR workarounds.\n// Isolation boundary: Managed exclusively by tools/niri-render-guard.sh; never touches conf/local.kdl or conf/custom-binds.kdl.'
+    default_header=$'// NiriDesk · Auto-Managed GPU Render Guard & Driver Quirk Isolation\n// Responsibility: Holds the machine-local primary `render-drm-device` pin and driver-scoped VRR workarounds.\n// Isolation boundary: Managed exclusively by tools/niri-render-guard.sh; never touches conf/local.kdl or conf/custom-binds.kdl.'
 
     local updated=""
     if [[ "${original}" == *"${BEGIN_MARKER}"*"${END_MARKER}"* ]]; then

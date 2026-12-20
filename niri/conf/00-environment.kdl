@@ -1,4 +1,4 @@
-// Selandia Niri · Session Environment Variables
+// NiriDesk · Session Environment Variables
 // Responsibility: Exports Wayland-native toolkit, Qt/GTK, and Fcitx 5 text-input-v3 defaults.
 // Isolation boundary: Never overrides `DISPLAY` (managed by Niri `xwayland-satellite`) and
 //   remains strictly separated from startup hooks, GPU routing, and machine-local overrides.

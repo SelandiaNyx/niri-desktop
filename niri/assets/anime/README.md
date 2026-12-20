@@ -1,6 +1,6 @@
-# Selandia Nyx · Mascot & Anime SVG Assets (`niri/assets/anime/`)
+# NiriDesk · Mascot & Anime SVG Assets (`niri/assets/anime/`)
 
-Optional mascot artwork and symbolic SVG stickers shipped for **Selandia Nyx** (`selandia-shell`, `selandia-studio`, and `selandia-lock`). All files listed below exist directly in this directory; legacy `lock-bg*.png` wallpapers from older prototypes are no longer used (backgrounds are managed by `selandia-wallpaperd` and `selandia-lock`).
+Optional mascot artwork and symbolic SVG stickers shipped for **NiriDesk** (`niridesk-shell`, `niridesk-studio`, and `niridesk-lock`). All files listed below exist directly in this directory; legacy `lock-bg*.png` wallpapers from older prototypes are no longer used (backgrounds are managed by `niridesk-wallpaperd` and `niridesk-lock`).
 
 ## Raster Mascot Sprites & Avatars (`.png`)
 - Full-body & form variants:

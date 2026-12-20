@@ -1,4 +1,4 @@
-// Selandia Nyx · Isolated Nested Compositor & Chaos Monkey Harness Config
+// NiriDesk · Isolated Nested Compositor & Chaos Monkey Harness Config
 // Usage: niri --config niri/preview.kdl
 // Deliberately omits conf/01-startup.kdl so nested runs NEVER touch host systemd --user or D-Bus activation env.
 include "conf/input.kdl"

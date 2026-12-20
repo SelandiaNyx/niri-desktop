@@ -1,4 +1,4 @@
-// Selandia Niri · Appearance Index (Modular Includes) & Compositor Surface Defaults
+// NiriDesk · Appearance Index (Modular Includes) & Compositor Surface Defaults
 // Responsibility: Aggregates `layout.kdl`, `animations.kdl`, and `layer-rules.kdl`, plus blur & overview defaults.
 // Isolation boundary: Color tokens, corner radii, and focus-ring styles are owned separately by `theme/theme.kdl`.
 include "layout.kdl"

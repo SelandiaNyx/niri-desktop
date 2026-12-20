@@ -1,22 +1,22 @@
 #!/bin/sh
-# Selandia Nyx · Fast POSIX Dispatcher for `selandia-ctl`
-# Responsibility: Resolves and `exec`s `selandia-ctl` via SELANDIA_CTL_BIN, $XDG_BIN_HOME,
+# NiriDesk · Fast POSIX Dispatcher for `niridesk-ctl`
+# Responsibility: Resolves and `exec`s `niridesk-ctl` via NIRIDESK_CTL_BIN, $XDG_BIN_HOME,
 #   workspace target/{release,debug}, or PATH (<0.2ms fast path, zero Bash startup overhead).
 # Boundary: Keybind launcher shim only; never modifies configs or spawns background daemons.
 # Safety: Uses `set -eu` and quoted expansions to handle spaces/apostrophes in repo paths safely.
 set -eu
 bin_home="${XDG_BIN_HOME:-$HOME/.local/bin}"
-if [ -n "${SELANDIA_CTL_BIN:-}" ] && [ -x "${SELANDIA_CTL_BIN}" ]; then
-    exec "${SELANDIA_CTL_BIN}" "$@"
+if [ -n "${NIRIDESK_CTL_BIN:-}" ] && [ -x "${NIRIDESK_CTL_BIN}" ]; then
+    exec "${NIRIDESK_CTL_BIN}" "$@"
 fi
-if [ -x "${bin_home}/selandia-ctl" ]; then
-    exec "${bin_home}/selandia-ctl" "$@"
+if [ -x "${bin_home}/niridesk-ctl" ]; then
+    exec "${bin_home}/niridesk-ctl" "$@"
 fi
 script_path="$(readlink -f -- "$0")"
 repo_root="${script_path%/niri/scripts/desktop}"
-for candidate in "${repo_root}/target/release/selandia-ctl" "${repo_root}/target/debug/selandia-ctl"; do
+for candidate in "${repo_root}/target/release/niridesk-ctl" "${repo_root}/target/debug/niridesk-ctl"; do
     if [ -x "${candidate}" ]; then
         exec "${candidate}" "$@"
     fi
 done
-exec selandia-ctl "$@"
+exec niridesk-ctl "$@"

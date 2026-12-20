@@ -1,0 +1,344 @@
+//! End-to-end isolated unit tests for `niridesk-stage` NDJSON IPC client & controller wiring.
+//!
+//! Spawns a local mock Unix-domain NDJSON `Stage` server inside a private temp directory so zero
+//! host GPU/Wayland/EGL resources or host `niridesk-stage` daemons are ever touched.
+
+use std::fs;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use niridesk_ipc::stage::{StageEvent, StageRequest, StageResponse, StageRole, StageWallpaperFitMode};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixListener;
+use tokio::sync::broadcast;
+
+use super::super::controller::{WallpaperBackendController, WallpaperRenderAction};
+use super::super::scanner::WallpaperKind;
+use super::super::stage_client::{is_stage_supported_image, to_stage_display_prefs};
+use super::super::state::{WallpaperDisplayPrefs, WallpaperStateFile};
+use super::{TempTestDir, make_test_item};
+
+struct MockStageServer {
+    recorded: Arc<Mutex<Vec<StageRequest>>>,
+    events_tx: broadcast::Sender<StageEvent>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl MockStageServer {
+    async fn start(sock_path: &Path, emit_color_on_load: bool) -> Self {
+        let listener = UnixListener::bind(sock_path).expect("bind mock stage socket");
+        let recorded = Arc::new(Mutex::new(Vec::<StageRequest>::new()));
+        let (events_tx, _) = broadcast::channel::<StageEvent>(16);
+
+        let rec_srv = Arc::clone(&recorded);
+        let tx_srv = events_tx.clone();
+        let sock_owned = sock_path.to_path_buf();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let rec = Arc::clone(&rec_srv);
+                let tx = tx_srv.clone();
+                let mut rx = tx_srv.subscribe();
+                let sock_del = sock_owned.clone();
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut lines = BufReader::new(r).lines();
+                    let mut subscribed = false;
+                    loop {
+                        tokio::select! {
+                            ev = rx.recv(), if subscribed => {
+                                if let Ok(ev) = ev {
+                                    let line = serde_json::to_string(&ev).unwrap() + "\n";
+                                    if w.write_all(line.as_bytes()).await.is_err() {
+                                        break;
+                                    }
+                                    let _ = w.flush().await;
+                                }
+                            }
+                            line_res = lines.next_line() => {
+                                let Ok(Some(raw)) = line_res else {
+                                    break;
+                                };
+                                let req: StageRequest = serde_json::from_str(raw.trim()).unwrap();
+                                rec.lock().unwrap().push(req.clone());
+                                let resp = match req {
+                                    StageRequest::Ping => StageResponse::Pong {
+                                        pid: std::process::id(),
+                                        role: StageRole::Wallpaper,
+                                        bound_render_node: None,
+                                        main_device_matches: true,
+                                        swap_interval: 0,
+                                        active_wallpaper: None,
+                                        window_adjacent: false,
+                                        adaptive_fade: 1.0,
+                                    },
+                                    StageRequest::Subscribe => {
+                                        subscribed = true;
+                                        StageResponse::Subscribed
+                                    }
+                                    StageRequest::LoadWallpaper { path, .. } => {
+                                        if emit_color_on_load {
+                                            let _ = tx.send(StageEvent::ColorFieldUpdated {
+                                                path,
+                                                seeds_hex: vec!["#39c5bb".to_string()],
+                                                edge_luma_p95_permille: [110, 220, 330, 440],
+                                                mean_luma_permille: 250,
+                                                scene_cut: true,
+                                            });
+                                        }
+                                        StageResponse::Ok {
+                                            message: Some("loaded".to_string()),
+                                        }
+                                    }
+                                    StageRequest::SetDisplayPrefs { .. }
+                                    | StageRequest::SetTheme { .. }
+                                    | StageRequest::SetWindowAdjacent { .. }
+                                    | StageRequest::SetRailEdge { .. } => {
+                                        StageResponse::Ok { message: None }
+                                    }
+                                    StageRequest::Shutdown => {
+                                        let line = serde_json::to_string(&StageResponse::Ok {
+                                            message: Some("shutting down".to_string()),
+                                        })
+                                        .unwrap()
+                                            + "\n";
+                                        let _ = w.write_all(line.as_bytes()).await;
+                                        let _ = w.flush().await;
+                                        let _ = fs::remove_file(&sock_del);
+                                        break;
+                                    }
+                                };
+                                let line = serde_json::to_string(&resp).unwrap() + "\n";
+                                if w.write_all(line.as_bytes()).await.is_err() {
+                                    break;
+                                }
+                                let _ = w.flush().await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        Self {
+            recorded,
+            events_tx,
+            task,
+        }
+    }
+
+    fn requests(&self) -> Vec<StageRequest> {
+        self.recorded.lock().unwrap().clone()
+    }
+
+    fn stop(self) {
+        self.task.abort();
+        drop(self.events_tx);
+    }
+}
+
+#[test]
+fn stage_image_format_and_display_pref_helpers_work() {
+    assert!(is_stage_supported_image(Path::new("/a/b.png")));
+    assert!(is_stage_supported_image(Path::new("/a/b.JPG")));
+    assert!(is_stage_supported_image(Path::new("/a/b.jpeg")));
+    assert!(is_stage_supported_image(Path::new("/a/b.WebP")));
+
+    assert!(!is_stage_supported_image(Path::new("/a/b.svg")));
+    assert!(!is_stage_supported_image(Path::new("/a/b.gif")));
+    assert!(!is_stage_supported_image(Path::new("/a/b.avif")));
+    assert!(!is_stage_supported_image(Path::new("/a/b.jxl")));
+    assert!(!is_stage_supported_image(Path::new("/a/b.bmp")));
+    assert!(!is_stage_supported_image(Path::new("/a/b.mp4")));
+    assert!(!is_stage_supported_image(Path::new("/a/noext")));
+
+    let prefs = WallpaperDisplayPrefs {
+        mode: "contain".to_string(),
+        align_x: -1.0,
+        align_y: 1.0,
+        zoom: 1.5,
+        blur_backdrop: false,
+        bg_color: "#112233".to_string(),
+        transition: "fade".to_string(),
+        duration: 0.6,
+    };
+    let stage_prefs = to_stage_display_prefs(&prefs);
+    assert_eq!(stage_prefs.fit_mode, StageWallpaperFitMode::Contain);
+    assert!((stage_prefs.align_x - 0.0).abs() < 1e-6);
+    assert!((stage_prefs.align_y - 1.0).abs() < 1e-6);
+    assert!((stage_prefs.zoom - 1.5).abs() < 1e-6);
+    assert_eq!(stage_prefs.bg_color, "#112233");
+    assert!(!stage_prefs.blur_backdrop);
+
+    let center = to_stage_display_prefs(&WallpaperDisplayPrefs::default());
+    assert!((center.align_x - 0.5).abs() < 1e-6);
+    assert!((center.align_y - 0.5).abs() < 1e-6);
+}
+
+#[test]
+fn stage_load_color_field_prefs_adjacent_theme_svg_fallback_and_shutdown() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let dir = TempTestDir::new("niridesk-stage-e2e");
+    let sock = dir.path().join("niridesk-stage.sock");
+    let state_path = dir.path().join("wallpaper.json");
+    let png = dir.path().join("hero.png");
+    let jpg = dir.path().join("alt.jpg");
+    let svg = dir.path().join("vector.svg");
+    fs::write(&png, b"\x89PNG\r\n\x1a\n").unwrap();
+    fs::write(&jpg, b"\xff\xd8\xff\xe0").unwrap();
+    fs::write(&svg, b"<svg/>").unwrap();
+
+    let png_item = make_test_item("hero", WallpaperKind::Image, &png, Some(png.clone()));
+    let jpg_item = make_test_item("alt", WallpaperKind::Image, &jpg, Some(jpg.clone()));
+    let svg_item = make_test_item("vec", WallpaperKind::Image, &svg, Some(svg.clone()));
+
+    rt.block_on(async {
+        let srv = MockStageServer::start(&sock, true).await;
+
+        let mut ctrl = WallpaperBackendController::new(&state_path, WallpaperStateFile::default());
+        ctrl.set_stage_socket_path(&sock);
+        ctrl.set_stage_binary_override(Some(None));
+        let color_notify = ctrl.stage_color_field_notifier();
+
+        // Cache adjacency before `stage` starts so it syncs immediately upon Load.
+        ctrl.set_stage_window_adjacent(true).await;
+
+        let act = ctrl
+            .apply_wallpaper_for_output(&png_item, Some("OUT-1"), Some((1920, 1080)), None)
+            .await
+            .expect("apply png via mock stage");
+        assert_eq!(
+            act,
+            WallpaperRenderAction::NativeStage {
+                pid: std::process::id(),
+                image_path: png.clone(),
+            }
+        );
+        assert!(ctrl.is_using_stage());
+        assert!(ctrl.has_external_renderer());
+        assert!(!ctrl.is_playing_video_renderer());
+
+        tokio::time::timeout(Duration::from_secs(2), color_notify.notified())
+            .await
+            .expect("ColorFieldUpdated must notify subscriber");
+        let ev = ctrl
+            .take_latest_stage_color_field()
+            .expect("latest ColorFieldUpdated payload");
+        assert_eq!(
+            ev,
+            StageEvent::ColorFieldUpdated {
+                path: png.to_string_lossy().into_owned(),
+                seeds_hex: vec!["#39c5bb".to_string()],
+                edge_luma_p95_permille: [110, 220, 330, 440],
+                mean_luma_permille: 250,
+                scene_cut: true,
+            }
+        );
+
+        // Verify `Subscribe` preceded `LoadWallpaper` and cached `SetWindowAdjacent(true)` arrived.
+        let reqs = srv.requests();
+        let sub_idx = reqs
+            .iter()
+            .position(|r| matches!(r, StageRequest::Subscribe))
+            .expect("Subscribe must be sent");
+        let load_idx = reqs
+            .iter()
+            .position(|r| matches!(r, StageRequest::LoadWallpaper { .. }))
+            .expect("LoadWallpaper must be sent");
+        assert!(
+            sub_idx < load_idx,
+            "Subscribe must precede LoadWallpaper to prevent missed ColorFieldUpdated events"
+        );
+        assert!(
+            reqs.iter()
+                .any(|r| matches!(r, StageRequest::SetWindowAdjacent { adjacent: true }))
+        );
+
+        // `apply_display_live` forwards `SetDisplayPrefs` while stage is active.
+        ctrl.state_mut().display.mode = "stretch".to_string();
+        assert!(ctrl.apply_display_live(Some((1920, 1080))).await);
+        assert!(srv.requests().iter().any(|r| matches!(
+            r,
+            StageRequest::SetDisplayPrefs { display }
+                if display.fit_mode == StageWallpaperFitMode::Stretch
+        )));
+
+        // `set_stage_theme` forwards `SetTheme`.
+        let theme_req = StageRequest::SetTheme {
+            preset_id: "miku_blueprint".to_string(),
+            dark: true,
+            eye_care: Some("comfort".to_string()),
+            corner_profile: Some("soft_tactile".to_string()),
+            reduced_motion: false,
+            opacity_override: None,
+            optical_frost_ring: true,
+            dynamic_seed_hex: None,
+            dynamic_variant: None,
+        };
+        ctrl.set_stage_theme(&theme_req).await;
+        assert!(srv.requests().contains(&theme_req));
+
+        // JPG also routes to `NativeStage`.
+        let jpg_act = ctrl
+            .apply_wallpaper_for_output(&jpg_item, Some("OUT-1"), Some((1920, 1080)), None)
+            .await
+            .unwrap();
+        assert!(matches!(jpg_act, WallpaperRenderAction::NativeStage { .. }));
+
+        // Exotic `.svg` falls back cleanly to `NativeGtkCrossfade` and stops stage.
+        let svg_act = ctrl
+            .apply_wallpaper_for_output(&svg_item, Some("OUT-1"), Some((1920, 1080)), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            svg_act,
+            WallpaperRenderAction::NativeGtkCrossfade { image_path: svg }
+        );
+        assert!(!ctrl.is_using_stage());
+        srv.stop();
+
+        // Ownership-aware shutdown: self-spawned daemon receives Shutdown and socket unlinks.
+        let owned_sock = dir.path().join("owned-stage.sock");
+        let owned_srv = MockStageServer::start(&owned_sock, false).await;
+        ctrl.set_stage_socket_path(&owned_sock);
+        let _ = ctrl
+            .apply_wallpaper_for_output(&png_item, Some("OUT-1"), Some((1920, 1080)), None)
+            .await
+            .unwrap();
+        ctrl.stage.spawned_by_self = true;
+        ctrl.stage.spawned_pid = None;
+        ctrl.shutdown_on_exit().await;
+        assert!(!ctrl.is_using_stage());
+        assert!(!ctrl.stage_spawned_by_self());
+        for _ in 0..30 {
+            if !owned_sock.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            !owned_sock.exists(),
+            "self-spawned niridesk-stage shutdown must unlink socket cleanly"
+        );
+        owned_srv.stop();
+
+        // When binary override is `None` and socket does not exist, falls back cleanly to GTK4.
+        let missing_sock = dir.path().join("missing-stage.sock");
+        ctrl.set_stage_socket_path(&missing_sock);
+        let fallback_act = ctrl
+            .apply_wallpaper_for_output(&png_item, Some("OUT-1"), Some((1920, 1080)), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            fallback_act,
+            WallpaperRenderAction::NativeGtkCrossfade { image_path: png }
+        );
+    });
+}

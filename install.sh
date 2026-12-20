@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Selandia Nyx · Zero-Python Compatibility Installer Entrypoint
+# NiriDesk · Zero-Python Compatibility Installer Entrypoint
 # Forwards cleanly to ./control.sh (`install` by default).
 set -euo pipefail
 

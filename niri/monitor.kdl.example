@@ -1,4 +1,4 @@
-// Selandia Niri · Machine-Local Manual Fallback Monitor Defaults (Template)
+// NiriDesk · Machine-Local Manual Fallback Monitor Defaults (Template)
 // Responsibility: Copy to `niri/monitor.kdl` (git-ignored) to define hand-authored fallback
 //   `output` rules when `conf/display-settings.kdl` has no override for a connected monitor
 //   (Niri adopts the first matching `output` rule).

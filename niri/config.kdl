@@ -1,4 +1,4 @@
-// Selandia Nyx Spatial Desktop · Niri >= 26.04 Modular Entry Manifest
+// NiriDesk Spatial Desktop · Niri >= 26.04 Modular Entry Manifest
 // Niri adopts the first matching output rule, so conf/display-settings.kdl MUST stay first.
 include optional=true "conf/display-settings.kdl"
 
@@ -18,7 +18,7 @@ include "conf/workspaces.kdl"
 include "conf/windows.kdl"
 include "conf/window-rules-games.kdl"
 
-// 5. Modular keybindings routed via <0.5ms selandia-ctl IPC
+// 5. Modular keybindings routed via <0.5ms niridesk-ctl IPC
 include "conf/binds.kdl"
 
 // 6. Distributed edge configs (zero cross-blast radius: hardware guard, Studio custom binds, Studio custom window rules, and pure user overrides)
@@ -27,7 +27,7 @@ include optional=true "conf/custom-binds.kdl"
 include optional=true "conf/custom-window-rules.kdl"
 include optional=true "conf/local.kdl"
 
-// 7. Studio-managed desktop settings, authoritative selandia-design theme, & locale overrides (theme after desktop-settings so focus-ring tokens are not clobbered)
+// 7. Studio-managed desktop settings, authoritative niridesk-design theme, & locale overrides (theme after desktop-settings so focus-ring tokens are not clobbered)
 include optional=true "conf/desktop-settings.kdl"
 include optional=true "theme/theme.kdl"
 include optional=true "conf/language.kdl"

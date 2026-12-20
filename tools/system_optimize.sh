@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Selandia Nyx · Safe Arch Package Cleanup & Experience Enhancer Helper
+# NiriDesk · Safe Arch Package Cleanup & Experience Enhancer Helper
 # Inspects superseded legacy desktop packages (Eww, Anyrun, SwayNC, Swaybg, Swayidle, Swaylock,
 # Cliphist, Wlsunset, GTK3 Layer-Shell, and legacy tray tools) with reverse-dependency safety,
 # and installs curated non-overlapping official Arch enhancers via full sync (pacman -Syu --needed).
@@ -14,7 +14,7 @@ usage() {
 Usage: ./tools/system_optimize.sh [--dry-run|--cleanup|--install|--all|--porcelain-cleanup] [--execute]
 
   --dry-run            Inspect and print exact sudo pacman commands without executing sudo (default)
-  --cleanup            Target obsolete packages superseded by Native Rust Nyx Spatial Architecture
+  --cleanup            Target obsolete packages superseded by Native Rust NiriDesk Spatial Architecture
   --install            Target curated optional official Arch experience packages
   --all                Target both cleanup and optional experience packages
   --porcelain-cleanup  Print machine-readable TSV cleanup records (REMOVE/RETAIN/FALLBACK) without sudo
@@ -62,10 +62,10 @@ if ! command -v pacman >/dev/null 2>&1; then
     exit 0
 fi
 
-# Superseded by selandia-shell, selandia-studio, selandia-ctl, selandia-lock, and selandia-wayland.
+# Superseded by niridesk-shell, niridesk-studio, niridesk-ctl, niridesk-lock, and niridesk-wayland.
 # Note: `bluez-utils` (`bluetoothctl`) and `brightnessctl` (laptop backlight fallback) are actively used by
 # bootstrap/Studio and are NOT obsolete. `grim`/`slurp`/`satty` are optional legacy capture/annotation
-# fallbacks when native `selandia-capture` is absent; `swaylock` is tracked separately as an emergency lock fallback.
+# fallbacks when native `niridesk-capture` is absent; `swaylock` is tracked separately as an emergency lock fallback.
 OBSOLETE_CANDIDATES=(
     eww
     gtk-layer-shell
@@ -176,7 +176,7 @@ for note in "${retained_notes[@]}"; do
     printf '[retain] %s is still required by user applications: %s\n' "${pkg}" "${deps}"
 done
 for pkg in "${fallback_installed[@]}"; do
-    printf '[fallback] %s is kept as emergency lock fallback for selandia-ctl (remove manually only after verifying selandia-lock)\n' "${pkg}"
+    printf '[fallback] %s is kept as emergency lock fallback for niridesk-ctl (remove manually only after verifying niridesk-lock)\n' "${pkg}"
 done
 
 to_install=()

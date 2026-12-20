@@ -1,4 +1,4 @@
-# Selandia Nyx Spatial Architecture · Official Arch Linux Package Manifest
+# NiriDesk Spatial Architecture · Official Arch Linux Package Manifest
 # Bare lines below are required official Arch repository packages (0 required AUR packages, 0 Python/GTK3).
 #
 # Superseded legacy packages (no longer required; inspect safely with `./control.sh print-sudo-cleanup`):
@@ -12,7 +12,7 @@ niri
 xwayland-satellite
 alacritty
 
-# Native GTK4 + Layer-Shell + Libadwaita + libmpv + System FFI Libraries Linked by selandia-*
+# Native GTK4 + Layer-Shell + Libadwaita + libmpv + System FFI Libraries Linked by niridesk-*
 gtk4
 gtk4-layer-shell
 libadwaita
@@ -27,7 +27,7 @@ polkit
 mpv
 
 # Wayland Utilities, Offline OCR, Networking & XDG Portals
-# Note: screenshot/region capture & annotation are provided natively by `selandia-capture` (zwlr_screencopy_manager_v1).
+# Note: screenshot/region capture & annotation are provided natively by `niridesk-capture` (zwlr_screencopy_manager_v1).
 curl
 wl-clipboard
 libnotify
@@ -66,11 +66,11 @@ ttf-jetbrains-mono-nerd
 
 # Optional official Arch `extra` enhancers & modern companions (excluded from required transactions; 0 AUR required):
 # optional repo ddcutil | on-demand DDC/CI external monitor brightness CLI (zero libddcutil SONAME coupling)
-# optional repo greetd | native Wayland display manager hosting `selandia-greeter`
+# optional repo greetd | native Wayland display manager hosting `niridesk-greeter`
 # optional repo nautilus | GTK4 graphical file manager (`Mod+E` primary)
-# optional repo yazi | fast terminal file manager with live Selandia theme sync (`y`)
+# optional repo yazi | fast terminal file manager with live NiriDesk theme sync (`y`)
 # optional repo zed | GPU-accelerated native code editor (`zeditor`)
-# optional repo neovim | flagship terminal editor with `SIGUSR1` live Selandia theme sync
+# optional repo neovim | flagship terminal editor with `SIGUSR1` live NiriDesk theme sync
 # optional repo fd | fast file finder for Neovim & Yazi workflows
 # optional repo fzf | fuzzy finder for terminal & Yazi navigation
 # optional repo lazygit | terminal Git UI companion
@@ -98,7 +98,7 @@ ttf-jetbrains-mono-nerd
 # Documented under `#` comments so `./control.sh status` and `./control.sh install` continue checking
 # only the strict core required manifest above without breaking backwards compatibility.
 #
-# bootstrap core greetd | native Wayland display manager hosting `selandia-greeter`
+# bootstrap core greetd | native Wayland display manager hosting `niridesk-greeter`
 # bootstrap core zram-generator | compressed ZRAM swap (/etc/systemd/zram-generator.conf)
 # bootstrap core ufw | host firewall (enabled only when neither ufw nor firewalld is active)
 # bootstrap core power-profiles-daemon | hardware CPU EPP & power profiles
@@ -107,7 +107,7 @@ ttf-jetbrains-mono-nerd
 # bootstrap core lm_sensors | motherboard CPU/fan thermal telemetry
 # bootstrap core tesseract-data-chi_sim | Simplified Chinese offline OCR language pack
 # bootstrap core bluez-utils | Bluetooth pairing & diagnostic CLI (`bluetoothctl`)
-# bootstrap core fish | modern interactive shell with live Selandia theme sync
+# bootstrap core fish | modern interactive shell with live NiriDesk theme sync
 # bootstrap core base-devel | native Arch compiler toolchain & pkgconf
 # bootstrap core git | Git version control
 #
@@ -116,11 +116,11 @@ ttf-jetbrains-mono-nerd
 # bootstrap gui loupe | GTK4 image viewer
 # bootstrap gui evince | GTK PDF & document viewer
 # bootstrap gui file-roller | archive manager
-# bootstrap gui btop | terminal resource monitor with live Selandia theme sync
+# bootstrap gui btop | terminal resource monitor with live NiriDesk theme sync
 # bootstrap gui nvtop | unified GPU monitor (Intel Arc / AMD / NVIDIA)
 # bootstrap gui zed | GPU-accelerated native code editor (`zeditor`)
-# bootstrap gui neovim | flagship terminal editor with `SIGUSR1` live Selandia theme sync
-# bootstrap gui yazi | fast terminal file manager with live Selandia theme sync
+# bootstrap gui neovim | flagship terminal editor with `SIGUSR1` live NiriDesk theme sync
+# bootstrap gui yazi | fast terminal file manager with live NiriDesk theme sync
 # bootstrap gui ffmpeg | multimedia & video wallpaper thumbnail engine
 # bootstrap gui xdg-user-dirs | standard XDG home directories (Documents/Pictures/Downloads)
 #

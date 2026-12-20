@@ -1,4 +1,4 @@
-// Selandia Niri · Keybindings — Windows, Columns & Tiling
+// NiriDesk · Keybindings — Windows, Columns & Tiling
 // Responsibility: Built-in window focus, column sizing, stacking/tabbing, and floating/overview binds.
 // Isolation boundary: Core domain slice under `conf/binds/`; user custom binds live in `conf/custom-binds.kdl`.
 binds {

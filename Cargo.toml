@@ -1,19 +1,19 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/selandia-ipc",
-    "crates/selandia-design",
-    "crates/selandia-sys",
-    "crates/selandia-wayland",
-    "crates/selandia-shell",
-    "crates/selandia-studio",
-    "crates/selandia-ctl",
-    "crates/selandia-lock",
-    "crates/selandia-wallpaperd",
-    "crates/selandia-greeter",
-    "crates/selandia-capture",
-    "crates/selandia-rgb",
-    "crates/selandia-stage",
+    "crates/niridesk-ipc",
+    "crates/niridesk-design",
+    "crates/niridesk-sys",
+    "crates/niridesk-wayland",
+    "crates/niridesk-shell",
+    "crates/niridesk-studio",
+    "crates/niridesk-ctl",
+    "crates/niridesk-lock",
+    "crates/niridesk-wallpaperd",
+    "crates/niridesk-greeter",
+    "crates/niridesk-capture",
+    "crates/niridesk-rgb",
+    "crates/niridesk-stage",
 ]
 
 [workspace.package]
@@ -29,12 +29,12 @@ unused_must_use = "deny"
 
 [workspace.dependencies]
 # Internal workspace crates
-selandia-ipc = { path = "crates/selandia-ipc" }
-selandia-design = { path = "crates/selandia-design" }
-selandia-sys = { path = "crates/selandia-sys" }
-selandia-wayland = { path = "crates/selandia-wayland" }
-selandia-wallpaperd = { path = "crates/selandia-wallpaperd" }
-selandia-rgb = { path = "crates/selandia-rgb" }
+niridesk-ipc = { path = "crates/niridesk-ipc" }
+niridesk-design = { path = "crates/niridesk-design" }
+niridesk-sys = { path = "crates/niridesk-sys" }
+niridesk-wayland = { path = "crates/niridesk-wayland" }
+niridesk-wallpaperd = { path = "crates/niridesk-wallpaperd" }
+niridesk-rgb = { path = "crates/niridesk-rgb" }
 
 # Serialization & RPC
 serde = { version = "1.0.229", features = ["derive"] }
@@ -101,9 +101,9 @@ codegen-units = 1
 strip = "symbols"
 opt-level = 3
 
-[profile.release.package.selandia-studio]
+[profile.release.package.niridesk-studio]
 # Optimize the 88k-LoC All-in-One Studio crate for code size (`-Os`) to trim `.text` footprint
-# without touching peak speed of `selandia-shell`, `selandia-wallpaperd`, or `selandia-ctl`.
+# without touching peak speed of `niridesk-shell`, `niridesk-wallpaperd`, or `niridesk-ctl`.
 # Must explicitly keep `strip = "symbols"` so Cargo's package override does not leave `.symtab`/`.strtab`.
 opt-level = "s"
 strip = "symbols"

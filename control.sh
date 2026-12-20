@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Selandia Nyx Spatial Architecture · Zero-Python Desktop Lifecycle Controller
+# NiriDesk Spatial Architecture · Zero-Python Desktop Lifecycle Controller
 # Manages native Rust workspace builds, atomic ~/.local/bin symlinks, ~/.config/niri &
 # systemd user unit deployment, safe rollback backups, and read-only sudo cleanup guidance.
 # Allow `check.sh` to source rendering helpers directly without enabling `-e` or running CLI dispatch.
@@ -12,7 +12,7 @@ config_home="${XDG_CONFIG_HOME:-$HOME/.config}"
 data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
 state_home="${XDG_STATE_HOME:-$HOME/.local/state}"
 bin_home="${XDG_BIN_HOME:-$HOME/.local/bin}"
-state_dir="${state_home}/selandia-niri"
+state_dir="${state_home}/niridesk"
 originals_manifest="${state_dir}/deployment-originals.tsv"
 
 detect_ui_language() {
@@ -58,13 +58,13 @@ run_with_timeout() {
 usage() {
     if [[ "${ui_lang}" == "zh_CN" ]]; then
         cat <<'HELP'
-Selandia Nyx · 原生 Rust 空间桌面控制脚本（零 Python）
+NiriDesk · 原生 Rust 空间桌面控制脚本（零 Python）
 用法: ./control.sh [install|repair|build|update|status|doctor|check|clean-cache|bootstrap|uninstall|print-sudo-cleanup|print-cutover] [选项]
 无参数且在交互终端运行时显示菜单。
 
 操作命令:
   install / repair    构建 13-crate Rust release 工作区、原子链接全部 9 个原生组件并部署 Niri 与 systemd 用户单元
-  build               仅构建 cargo build --workspace --release 并原子链接 ~/.local/bin/{selandia-shell,selandia-studio,selandia-ctl,selandia-lock,selandia-wallpaperd,selandia-stage,selandia-greeter,selandia-capture,selandia-rgb}
+  build               仅构建 cargo build --workspace --release 并原子链接 ~/.local/bin/{niridesk-shell,niridesk-studio,niridesk-ctl,niridesk-lock,niridesk-wallpaperd,niridesk-stage,niridesk-greeter,niridesk-capture,niridesk-rgb}
   update              重新构建并同步本地配置，同时打印完整 Arch 包更新命令（绝不擅自自动执行 sudo）
   status / doctor     只读检查 Arch 依赖包、全部 9 个原生组件链接、配置文件、systemd 用户单元与可选系统级部署状态
   check               调用 ./check.sh 运行完整配置、Clippy、测试与全部原生组件自检
@@ -83,13 +83,13 @@ Selandia Nyx · 原生 Rust 空间桌面控制脚本（零 Python）
 HELP
     else
         cat <<'HELP'
-Selandia Nyx · Zero-Python Native Rust Spatial Desktop Controller
+NiriDesk · Zero-Python Native Rust Spatial Desktop Controller
 Usage: ./control.sh [install|repair|build|update|status|doctor|check|clean-cache|bootstrap|uninstall|print-sudo-cleanup|print-cutover] [OPTIONS]
 No arguments in an interactive terminal opens the action menu.
 
 COMMANDS:
   install / repair    Build 13-crate release workspace, atomically link all 9 binaries, and deploy Niri & systemd user units
-  build               Run cargo build --workspace --release and atomically link ~/.local/bin/{selandia-shell,selandia-studio,selandia-ctl,selandia-lock,selandia-wallpaperd,selandia-stage,selandia-greeter,selandia-capture,selandia-rgb}
+  build               Run cargo build --workspace --release and atomically link ~/.local/bin/{niridesk-shell,niridesk-studio,niridesk-ctl,niridesk-lock,niridesk-wallpaperd,niridesk-stage,niridesk-greeter,niridesk-capture,niridesk-rgb}
   update              Rebuild & redeploy local configuration and print full Arch upgrade command (never runs sudo unprompted)
   status / doctor     Read-only audit of Arch packages, all 9 native binaries, Niri symlinks, systemd user units & optional system cutover
   check               Delegate to ./check.sh ([--config|--tests|all])
@@ -113,7 +113,7 @@ choose_action_interactive() {
     local choice
     while true; do
         printf '\n%s\n' \
-            "$(msg_tr 'Selandia Nyx · Spatial Desktop Controller' 'Selandia Nyx · 原生空间桌面管理')" \
+            "$(msg_tr 'NiriDesk · Spatial Desktop Controller' 'NiriDesk · 原生空间桌面管理')" \
             "$(msg_tr '  1) Install (build + link + deploy)' '  1) 安装（编译 + 链接 + 部署）')" \
             "$(msg_tr '  2) Build all 8 release binaries only' '  2) 仅编译并链接全部 8 个原生 Rust 组件')" \
             "$(msg_tr '  3) Update configuration & binaries' '  3) 更新编译产物与本地配置')" \
@@ -168,15 +168,15 @@ systemd_escape_dq() {
 
 render_shell_service() {
     local tpl exec_path quoted_exec
-    tpl="$(<"${root}/systemd/selandia-shell.service.in")"
-    exec_path="${bin_home}/selandia-shell"
+    tpl="$(<"${root}/systemd/niridesk-shell.service.in")"
+    exec_path="${bin_home}/niridesk-shell"
     quoted_exec="$(systemd_escape_dq "${exec_path}")"
     # systemd rejects special characters (e.g. `'`, `&`, `$`, `\`, `%`) directly in ExecStart argv[0];
     # delegate via `/usr/bin/env --` whenever exec_path contains anything outside safe path chars.
     if [[ "${exec_path}" =~ [^A-Za-z0-9._/@:+-] ]]; then
         quoted_exec="/usr/bin/env -- ${quoted_exec}"
     fi
-    replace_literal "${tpl}" '@BIN_DIR@/selandia-shell' "${quoted_exec}"
+    replace_literal "${tpl}" '@BIN_DIR@/niridesk-shell' "${quoted_exec}"
     printf '\n'
 }
 
@@ -307,7 +307,7 @@ print_sudo_cleanup() {
     if (( ${#fallback_notes[@]} > 0 )); then
         local fb
         for fb in "${fallback_notes[@]}"; do
-            printf '  [fallback] %s — %s\n' "${fb}" "$(msg_tr 'kept as emergency lock fallback for selandia-ctl (remove manually only after verifying selandia-lock)' '保留为 selandia-ctl 应急锁屏回退（确认 selandia-lock 可用后再手动移除）')"
+            printf '  [fallback] %s — %s\n' "${fb}" "$(msg_tr 'kept as emergency lock fallback for niridesk-ctl (remove manually only after verifying niridesk-lock)' '保留为 niridesk-ctl 应急锁屏回退（确认 niridesk-lock 可用后再手动移除）')"
         done
     fi
 }
@@ -315,12 +315,12 @@ print_sudo_cleanup() {
 print_system_cutover() {
     printf '%s\n' "$(msg_tr '==> Optional System-Level Cutover Status (read-only; never runs sudo):' '==> 可选系统级部署状态（只读检查，绝不自动执行 sudo）：')"
     local entries=(
-        "/usr/local/bin/selandia-greeter|${root}/target/release/selandia-greeter|0755|greeter-bin"
-        "/etc/udev/rules.d/65-selandia-rgb.rules|${root}/systemd/udev/65-selandia-rgb.rules|0644|udev-rgb"
+        "/usr/local/bin/niridesk-greeter|${root}/target/release/niridesk-greeter|0755|greeter-bin"
+        "/etc/udev/rules.d/65-niridesk-rgb.rules|${root}/systemd/udev/65-niridesk-rgb.rules|0644|udev-rgb"
         "/etc/greetd/config.toml|${root}/systemd/greetd/config.toml|0644|greetd-cfg"
         "/etc/greetd/niri-greeter.kdl|${root}/systemd/greetd/niri-greeter.kdl|0644|greetd-kdl"
         "/etc/systemd/system/snapper-cleanup.service.d/10-retry-lock.conf|${root}/systemd/system/snapper-cleanup-retry.conf|0644|snapper-dropin"
-        "/etc/tmpfiles.d/99-selandia-thp-madvise.conf|${root}/systemd/tmpfiles/99-selandia-thp-madvise.conf|0644|thp-tmpfiles"
+        "/etc/tmpfiles.d/99-niridesk-thp-madvise.conf|${root}/systemd/tmpfiles/99-niridesk-thp-madvise.conf|0644|thp-tmpfiles"
     )
 
     local manual_cmds=()
@@ -384,10 +384,10 @@ print_system_cutover() {
             printf '    sudo systemctl daemon-reload\n'
         fi
         if "${needs_tmpfiles_apply}"; then
-            printf '    sudo systemd-tmpfiles --create /etc/tmpfiles.d/99-selandia-thp-madvise.conf\n'
+            printf '    sudo systemd-tmpfiles --create /etc/tmpfiles.d/99-niridesk-thp-madvise.conf\n'
         fi
         if "${needs_greetd_enable}"; then
-            printf '    # Optional (switch display manager to greetd + selandia-greeter): sudo systemctl enable greetd.service\n'
+            printf '    # Optional (switch display manager to greetd + niridesk-greeter): sudo systemctl enable greetd.service\n'
         fi
     else
         printf '  %s\n' "$(msg_tr 'All optional system-level cutover files are deployed and up to date.' '所有可选系统级文件均已部署且与仓库一致。')"
@@ -395,18 +395,18 @@ print_system_cutover() {
 
     # Additional bootstrap/Studio-managed system tunables (read-only status; never overwritten blindly).
     printf '%s\n' "$(msg_tr '  [info] Additional Studio/bootstrap system drop-ins (read-only):' '  [信息] Studio / bootstrap 管理的扩展系统 drop-in（只读）：')"
-    if [[ -e /etc/systemd/zram-generator.conf.d/50-selandia.conf ]]; then
-        printf '  [ok] /etc/systemd/zram-generator.conf.d/50-selandia.conf (Studio isolated ZRAM drop-in present)\n'
+    if [[ -e /etc/systemd/zram-generator.conf.d/50-niridesk.conf ]]; then
+        printf '  [ok] /etc/systemd/zram-generator.conf.d/50-niridesk.conf (Studio isolated ZRAM drop-in present)\n'
     elif [[ -e /etc/systemd/zram-generator.conf ]]; then
-        printf '  [legacy] /etc/systemd/zram-generator.conf present (consider migrating to /etc/systemd/zram-generator.conf.d/50-selandia.conf via Studio)\n'
+        printf '  [legacy] /etc/systemd/zram-generator.conf present (consider migrating to /etc/systemd/zram-generator.conf.d/50-niridesk.conf via Studio)\n'
     else
-        printf '  [not configured] /etc/systemd/zram-generator.conf.d/50-selandia.conf (configure in Studio -> Storage & Services or ./bootstrap.sh)\n'
+        printf '  [not configured] /etc/systemd/zram-generator.conf.d/50-niridesk.conf (configure in Studio -> Storage & Services or ./bootstrap.sh)\n'
     fi
 
-    if [[ -e /etc/sysctl.d/99-selandia-studio.conf ]]; then
-        printf '  [ok] /etc/sysctl.d/99-selandia-studio.conf (Studio VM/gaming sysctl drop-in present)\n'
+    if [[ -e /etc/sysctl.d/99-niridesk-studio.conf ]]; then
+        printf '  [ok] /etc/sysctl.d/99-niridesk-studio.conf (Studio VM/gaming sysctl drop-in present)\n'
     else
-        printf '  [not configured] /etc/sysctl.d/99-selandia-studio.conf (configure in Studio -> Performance & Gaming or ./bootstrap.sh)\n'
+        printf '  [not configured] /etc/sysctl.d/99-niridesk-studio.conf (configure in Studio -> Performance & Gaming or ./bootstrap.sh)\n'
     fi
 
     if [[ -r /etc/bluetooth/main.conf ]]; then
@@ -420,7 +420,7 @@ print_system_cutover() {
     fi
 }
 
-BINARIES=(selandia-shell selandia-studio selandia-ctl selandia-lock selandia-wallpaperd selandia-stage selandia-greeter selandia-capture selandia-rgb)
+BINARIES=(niridesk-shell niridesk-studio niridesk-ctl niridesk-lock niridesk-wallpaperd niridesk-stage niridesk-greeter niridesk-capture niridesk-rgb)
 
 install_shell_completions() {
     local ctl_bin="$1"
@@ -431,9 +431,9 @@ install_shell_completions() {
 
     local spec shell_name dst tmp_comp
     for spec in \
-        "bash:${data_home}/bash-completion/completions/selandia-ctl" \
-        "fish:${config_home}/fish/completions/selandia-ctl.fish" \
-        "zsh:${data_home}/zsh/site-functions/_selandia-ctl"; do
+        "bash:${data_home}/bash-completion/completions/niridesk-ctl" \
+        "fish:${config_home}/fish/completions/niridesk-ctl.fish" \
+        "zsh:${data_home}/zsh/site-functions/_niridesk-ctl"; do
         shell_name="${spec%%:*}"
         dst="${spec#*:}"
         tmp_comp="$(mktemp)"
@@ -459,9 +459,9 @@ build_and_link_binaries() {
         for b in "${BINARIES[@]}"; do
             printf '[dry-run] link %s/%s -> %s/target/release/%s\n' "${bin_home}" "${b}" "${root}" "${b}"
         done
-        printf '[dry-run] install bash completion -> %s/bash-completion/completions/selandia-ctl\n' "${data_home}"
-        printf '[dry-run] install fish completion -> %s/fish/completions/selandia-ctl.fish\n' "${config_home}"
-        printf '[dry-run] install zsh completion -> %s/zsh/site-functions/_selandia-ctl\n' "${data_home}"
+        printf '[dry-run] install bash completion -> %s/bash-completion/completions/niridesk-ctl\n' "${data_home}"
+        printf '[dry-run] install fish completion -> %s/fish/completions/niridesk-ctl.fish\n' "${config_home}"
+        printf '[dry-run] install zsh completion -> %s/zsh/site-functions/_niridesk-ctl\n' "${data_home}"
         return 0
     fi
 
@@ -481,7 +481,7 @@ build_and_link_binaries() {
         printf '  linked %s -> %s\n' "${dst_bin}" "${src_bin}"
     done
 
-    install_shell_completions "${root}/target/release/selandia-ctl"
+    install_shell_completions "${root}/target/release/niridesk-ctl"
 }
 
 reload_user_systemd() {
@@ -526,13 +526,13 @@ deploy_configs() {
     # Managed symlink pairs: rel_key | source_target
     local link_keys=(
         "niri"
-        "systemd/user/selandia-niri.target"
+        "systemd/user/niridesk-niri.target"
         "xdg-desktop-portal/niri-portals.conf"
         "xdg-desktop-portal-wlr/config"
     )
     local link_targets=(
         "${root}/niri"
-        "${root}/systemd/selandia-niri.target"
+        "${root}/systemd/niridesk-niri.target"
         "${root}/portals/niri-portals.conf"
         "${root}/portals/xdg-desktop-portal-wlr.conf"
     )
@@ -563,7 +563,7 @@ deploy_configs() {
 
     # Managed generated unit files: rel_key | rendered_text
     local text_keys=(
-        "systemd/user/selandia-shell.service"
+        "systemd/user/niridesk-shell.service"
         "systemd/user/niri.service.d/10-gpu-render-guard.conf"
     )
     local text_payloads=(
@@ -595,12 +595,12 @@ deploy_configs() {
         printf '  wrote %s\n' "${dest}"
     done
 
-    # Retire legacy pre-Nyx multi-daemon systemd unit files cleanly if present
+    # Retire legacy pre-NiriDesk multi-daemon systemd unit files cleanly if present
     local obsolete_units=(
-        "systemd/user/selandia-niri@.service"
-        "systemd/user/selandia-lock@.service"
-        "systemd/user/swaync.service.d/10-selandia.conf"
-        "systemd/user/selandia-niri@wallpaper.service.d/10-audio-order.conf"
+        "systemd/user/niridesk@.service"
+        "systemd/user/niridesk-lock@.service"
+        "systemd/user/swaync.service.d/10-niridesk.conf"
+        "systemd/user/niridesk@wallpaper.service.d/10-audio-order.conf"
     )
     for rel in "${obsolete_units[@]}"; do
         dest="${config_home}/${rel}"
@@ -640,43 +640,43 @@ is_release_binary_stale() {
     [[ -f "${root}/Cargo.lock" ]] && probe_paths+=("${root}/Cargo.lock")
     local c
     case "${bin_name}" in
-        selandia-ctl)
-            for c in selandia-ctl selandia-design selandia-ipc; do
+        niridesk-ctl)
+            for c in niridesk-ctl niridesk-design niridesk-ipc; do
                 [[ -d "${root}/crates/${c}" ]] && probe_paths+=("${root}/crates/${c}")
             done
             ;;
-        selandia-studio)
-            for c in selandia-studio selandia-design selandia-ipc selandia-sys selandia-wallpaperd selandia-wayland selandia-rgb; do
+        niridesk-studio)
+            for c in niridesk-studio niridesk-design niridesk-ipc niridesk-sys niridesk-wallpaperd niridesk-wayland niridesk-rgb; do
                 [[ -d "${root}/crates/${c}" ]] && probe_paths+=("${root}/crates/${c}")
             done
             ;;
-        selandia-lock|selandia-shell)
-            for c in "${bin_name}" selandia-design selandia-ipc selandia-sys selandia-wayland selandia-wallpaperd; do
+        niridesk-lock|niridesk-shell)
+            for c in "${bin_name}" niridesk-design niridesk-ipc niridesk-sys niridesk-wayland niridesk-wallpaperd; do
                 [[ -d "${root}/crates/${c}" ]] && probe_paths+=("${root}/crates/${c}")
             done
             ;;
-        selandia-wallpaperd)
-            for c in selandia-wallpaperd selandia-wayland; do
+        niridesk-wallpaperd)
+            for c in niridesk-wallpaperd niridesk-wayland; do
                 [[ -d "${root}/crates/${c}" ]] && probe_paths+=("${root}/crates/${c}")
             done
             ;;
-        selandia-stage)
-            for c in selandia-stage selandia-design selandia-ipc selandia-wayland; do
+        niridesk-stage)
+            for c in niridesk-stage niridesk-design niridesk-ipc niridesk-wayland; do
                 [[ -d "${root}/crates/${c}" ]] && probe_paths+=("${root}/crates/${c}")
             done
             ;;
-        selandia-greeter)
-            for c in selandia-greeter selandia-lock selandia-design selandia-ipc selandia-sys selandia-wayland selandia-wallpaperd; do
+        niridesk-greeter)
+            for c in niridesk-greeter niridesk-lock niridesk-design niridesk-ipc niridesk-sys niridesk-wayland niridesk-wallpaperd; do
                 [[ -d "${root}/crates/${c}" ]] && probe_paths+=("${root}/crates/${c}")
             done
             ;;
-        selandia-capture)
-            for c in selandia-capture selandia-design selandia-wayland; do
+        niridesk-capture)
+            for c in niridesk-capture niridesk-design niridesk-wayland; do
                 [[ -d "${root}/crates/${c}" ]] && probe_paths+=("${root}/crates/${c}")
             done
             ;;
-        selandia-rgb)
-            for c in selandia-rgb selandia-design; do
+        niridesk-rgb)
+            for c in niridesk-rgb niridesk-design; do
                 [[ -d "${root}/crates/${c}" ]] && probe_paths+=("${root}/crates/${c}")
             done
             ;;
@@ -744,8 +744,8 @@ print_pac_residuals_status() {
         "$(msg_tr 'pending residual(s)' '个待处理残留')" \
         "${preview}" \
         "$(msg_tr \
-            'inspect/merge in Selandia Studio -> Configs & Audit (pacnew-resolver)' \
-            '可在 Selandia Studio -> 配置管理与体检 (pacnew-resolver) 中对比处理')"
+            'inspect/merge in NiriDesk Studio -> Configs & Audit (pacnew-resolver)' \
+            '可在 NiriDesk Studio -> 配置管理与体检 (pacnew-resolver) 中对比处理')"
 }
 
 run_status() {
@@ -798,7 +798,7 @@ run_status() {
     printf '%s\n' "$(msg_tr '==> 3. Configuration & systemd User Units' '==> 3. 配置文件与 systemd 用户单元')"
     local check_links=(
         "${config_home}/niri|${root}/niri"
-        "${config_home}/systemd/user/selandia-niri.target|${root}/systemd/selandia-niri.target"
+        "${config_home}/systemd/user/niridesk-niri.target|${root}/systemd/niridesk-niri.target"
         "${config_home}/xdg-desktop-portal/niri-portals.conf|${root}/portals/niri-portals.conf"
         "${config_home}/xdg-desktop-portal-wlr/config|${root}/portals/xdg-desktop-portal-wlr.conf"
     )
@@ -817,7 +817,7 @@ run_status() {
         fi
     done
 
-    local shell_unit="${config_home}/systemd/user/selandia-shell.service"
+    local shell_unit="${config_home}/systemd/user/niridesk-shell.service"
     local guard_unit="${config_home}/systemd/user/niri.service.d/10-gpu-render-guard.conf"
     check_rendered_unit_status "${shell_unit}" "$(render_shell_service)"
     check_rendered_unit_status "${guard_unit}" "$(render_gpu_guard_dropin)"
@@ -827,9 +827,9 @@ run_status() {
     command -v systemctl >/dev/null 2>&1 && has_systemctl=true
     if "${has_systemctl}"; then
         local active_state main_pid mem_bytes rss_kib child_count
-        active_state="$(run_with_timeout 5 systemctl --user show selandia-shell.service -p ActiveState --value 2>/dev/null || printf 'unavailable')"
+        active_state="$(run_with_timeout 5 systemctl --user show niridesk-shell.service -p ActiveState --value 2>/dev/null || printf 'unavailable')"
         if [[ "${active_state}" == "active" ]]; then
-            main_pid="$(run_with_timeout 5 systemctl --user show selandia-shell.service -p MainPID --value 2>/dev/null || printf '0')"
+            main_pid="$(run_with_timeout 5 systemctl --user show niridesk-shell.service -p MainPID --value 2>/dev/null || printf '0')"
             rss_kib=""
             child_count="0"
             if [[ "${main_pid}" =~ ^[1-9][0-9]*$ ]] && [[ -r "/proc/${main_pid}/status" ]]; then
@@ -840,14 +840,14 @@ run_status() {
                 fi
             fi
             if [[ "${rss_kib}" =~ ^[0-9]+$ ]]; then
-                printf '  [ok] selandia-shell.service: active (PID=%s, RSS=%s MiB, children=%s)\n' \
+                printf '  [ok] niridesk-shell.service: active (PID=%s, RSS=%s MiB, children=%s)\n' \
                     "${main_pid}" "$(( (rss_kib + 512) / 1024 ))" "${child_count}"
             else
-                mem_bytes="$(run_with_timeout 5 systemctl --user show selandia-shell.service -p MemoryCurrent --value 2>/dev/null || printf '')"
-                printf '  [ok] selandia-shell.service: active (PID=%s, cgroup_mem=%s)\n' "${main_pid}" "${mem_bytes:-unknown}"
+                mem_bytes="$(run_with_timeout 5 systemctl --user show niridesk-shell.service -p MemoryCurrent --value 2>/dev/null || printf '')"
+                printf '  [ok] niridesk-shell.service: active (PID=%s, cgroup_mem=%s)\n' "${main_pid}" "${mem_bytes:-unknown}"
             fi
         else
-            printf '  [info] selandia-shell.service: %s\n' "${active_state}"
+            printf '  [info] niridesk-shell.service: %s\n' "${active_state}"
         fi
     else
         printf '  [info] %s\n' "$(msg_tr 'systemctl unavailable; skipped live systemd service checks' '未检测到 systemctl，已跳过用户态服务状态探测')"
@@ -911,8 +911,8 @@ run_status() {
 run_uninstall() {
     local managed_rels=(
         "niri"
-        "systemd/user/selandia-niri.target"
-        "systemd/user/selandia-shell.service"
+        "systemd/user/niridesk-niri.target"
+        "systemd/user/niridesk-shell.service"
         "systemd/user/niri.service.d/10-gpu-render-guard.conf"
         "xdg-desktop-portal/niri-portals.conf"
         "xdg-desktop-portal-wlr/config"
@@ -946,7 +946,7 @@ run_uninstall() {
     if ! "${confirmed}"; then
         [[ -t 0 ]] || fail "Pass --yes to confirm non-interactive uninstall."
         local answer=""
-        read -r -p "$(msg_tr 'Stop selandia-shell and restore previous configuration? [y/N] ' '停止 selandia-shell 并恢复原配置？ [y/N] ')" answer || exit 0
+        read -r -p "$(msg_tr 'Stop niridesk-shell and restore previous configuration? [y/N] ' '停止 niridesk-shell 并恢复原配置？ [y/N] ')" answer || exit 0
         case "${answer}" in
             y|Y|yes|YES) ;;
             *) printf '%s\n' "$(msg_tr 'Cancelled.' '已取消。')"; exit 0 ;;
@@ -954,8 +954,8 @@ run_uninstall() {
     fi
 
     if command -v systemctl >/dev/null 2>&1; then
-        run_with_timeout 10 systemctl --user stop selandia-niri.target selandia-shell.service >/dev/null 2>&1 || true
-        run_with_timeout 10 systemctl --user disable selandia-shell.service selandia-niri.target >/dev/null 2>&1 || true
+        run_with_timeout 10 systemctl --user stop niridesk-niri.target niridesk-shell.service >/dev/null 2>&1 || true
+        run_with_timeout 10 systemctl --user disable niridesk-shell.service niridesk-niri.target >/dev/null 2>&1 || true
     fi
 
     local ts archive_dir
@@ -992,7 +992,7 @@ run_uninstall() {
     done
 
     reload_user_systemd
-    printf '%s\n' "$(msg_tr 'Uninstall complete. Packages and user data in ~/.local/state/selandia-niri were preserved.' '卸载完成。已保留系统软件包及 ~/.local/state/selandia-niri 中的用户数据。')"
+    printf '%s\n' "$(msg_tr 'Uninstall complete. Packages and user data in ~/.local/state/niridesk were preserved.' '卸载完成。已保留系统软件包及 ~/.local/state/niridesk 中的用户数据。')"
 }
 
 control_main() {
@@ -1136,7 +1136,7 @@ control_main() {
             printf '\n'
             print_sudo_cleanup
             if ! "${dry_run}"; then
-                printf '\n%s\n' "$(msg_tr 'Done. Start or reload with "systemctl --user restart selandia-shell.service" (or press Super+Ctrl+R in Niri).' '部署完成。在 Niri 会话中可执行 "systemctl --user restart selandia-shell.service" 或按 Super+Ctrl+R 热重载。')"
+                printf '\n%s\n' "$(msg_tr 'Done. Start or reload with "systemctl --user restart niridesk-shell.service" (or press Super+Ctrl+R in Niri).' '部署完成。在 Niri 会话中可执行 "systemctl --user restart niridesk-shell.service" 或按 Super+Ctrl+R 热重载。')"
             fi
             ;;
         uninstall)

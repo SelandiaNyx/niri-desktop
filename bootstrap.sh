@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Selandia Nyx Spatial Architecture · Zero-to-Desktop Arch Linux Bootstrap Installer
+# NiriDesk Spatial Architecture · Zero-to-Desktop Arch Linux Bootstrap Installer
 #
 # Responsibility:
 #   - Provides a one-command guided & automated zero-to-desktop installer starting from a
@@ -10,26 +10,26 @@
 #   - Syncs official Arch packages safely via `pacman -Syu --needed` (never `pacman -Sy <pkg>`),
 #     builds & deploys all 8 Rust binaries + user configs via `./control.sh install --no-packages`,
 #     configures PipeWire/WirePlumber audio XRUN headroom & XDG dirs, and applies system templates
-#     (`/usr/local/bin/selandia-greeter`, `greetd`, `udev`, `tmpfiles`, `zram`, `sysctl`, `snapper`)
+#     (`/usr/local/bin/niridesk-greeter`, `greetd`, `udev`, `tmpfiles`, `zram`, `sysctl`, `snapper`)
 #     plus essential system services.
 #
 # Managed Targets:
 #   - Optional `/etc/pacman.conf` (`[multilib]` enabled with timestamped backup on `gaming` profile)
-#   - `/usr/local/bin/selandia-greeter` (0755)
+#   - `/usr/local/bin/niridesk-greeter` (0755)
 #   - `/etc/greetd/config.toml` & `/etc/greetd/niri-greeter.kdl` (0644, unless `--no-greeter`)
-#   - `/etc/udev/rules.d/65-selandia-rgb.rules` (0644) + `udevadm` reload
-#   - `/etc/tmpfiles.d/99-selandia-thp-madvise.conf` (0644) + `systemd-tmpfiles --create`
-#   - `/etc/systemd/zram-generator.conf.d/50-selandia.conf` (0644, created ONLY if absent and no legacy `/etc/systemd/zram-generator.conf` exists)
-#   - `/etc/sysctl.d/99-selandia-studio.conf` (0644, created ONLY if absent)
+#   - `/etc/udev/rules.d/65-niridesk-rgb.rules` (0644) + `udevadm` reload
+#   - `/etc/tmpfiles.d/99-niridesk-thp-madvise.conf` (0644) + `systemd-tmpfiles --create`
+#   - `/etc/systemd/zram-generator.conf.d/50-niridesk.conf` (0644, created ONLY if absent and no legacy `/etc/systemd/zram-generator.conf` exists)
+#   - `/etc/sysctl.d/99-niridesk-studio.conf` (0644, created ONLY if absent)
 #   - `/etc/systemd/system/snapper-cleanup.service.d/10-retry-lock.conf` (0644, ONLY if `snapper` installed)
-#   - `${XDG_CONFIG_HOME:-~/.config}/pipewire/pipewire-pulse.conf.d/51-selandia-wine-audio.conf`
-#   - `${XDG_CONFIG_HOME:-~/.config}/wireplumber/wireplumber.conf.d/51-selandia-usb-audio-guard.conf` (if >=96kHz USB sink detected and absent)
+#   - `${XDG_CONFIG_HOME:-~/.config}/pipewire/pipewire-pulse.conf.d/51-niridesk-wine-audio.conf`
+#   - `${XDG_CONFIG_HOME:-~/.config}/wireplumber/wireplumber.conf.d/51-niridesk-usb-audio-guard.conf` (if >=96kHz USB sink detected and absent)
 #
 # Boundaries & Safety Invariants:
 #   - Never runs as raw root (`EUID == 0`) in live mode so Cargo artifacts & XDG dotfiles stay user-owned.
 #   - Never executes `sudo` or mutates files/services when `--dry-run` is passed.
 #   - Never performs Arch partial upgrades (`pacman -Sy <pkg>`).
-#   - Never overwrites user-customized `/etc/systemd/zram-generator.conf(.d/50-selandia.conf)` or `/etc/sysctl.d/99-selandia-studio.conf`.
+#   - Never overwrites user-customized `/etc/systemd/zram-generator.conf(.d/50-niridesk.conf)` or `/etc/sysctl.d/99-niridesk-studio.conf`.
 #   - Never stops an active graphical display manager mid-session (`greetd` uses `enable` without `--now`).
 set -euo pipefail
 
@@ -37,7 +37,7 @@ root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 config_home="${XDG_CONFIG_HOME:-$HOME/.config}"
 state_home="${XDG_STATE_HOME:-$HOME/.local/state}"
 bin_home="${XDG_BIN_HOME:-$HOME/.local/bin}"
-state_dir="${state_home}/selandia-niri"
+state_dir="${state_home}/niridesk"
 
 # Temporary files created during rendering are cleaned up on exit/interrupt.
 BOOTSTRAP_TMP_FILES=()
@@ -111,7 +111,7 @@ run_with_timeout() {
 usage() {
     if [[ "${ui_lang}" == "zh_CN" ]]; then
         cat <<'HELP'
-Selandia Nyx · x86_64 Arch Linux 零基础一键桌面引导安装器 (Zero-to-Desktop)
+NiriDesk · x86_64 Arch Linux 零基础一键桌面引导安装器 (Zero-to-Desktop)
 
 用法:
   ./bootstrap.sh [选项]
@@ -119,7 +119,7 @@ Selandia Nyx · x86_64 Arch Linux 零基础一键桌面引导安装器 (Zero-to-
 
 选项:
   --profile <suite>   选择安装方案: minimal | desktop (默认) | gaming | creator
-                        - minimal: 仅 Niri + Selandia Studio + 核心驱动与系统服务
+                        - minimal: 仅 Niri + NiriDesk Studio + 核心驱动与系统服务
                         - desktop: 完整日常桌面（核心 + Firefox/Nautilus/Zed/Neovim/Yazi 等）
                         - gaming:  游戏全能版（完整桌面 + 自动启用 [multilib] + Steam/Lutris/MangoHud/GameMode/scx/Wine）
                         - creator: 创作办公版（完整桌面 + OBS Studio / GIMP / LibreOffice）
@@ -133,7 +133,7 @@ Selandia Nyx · x86_64 Arch Linux 零基础一键桌面引导安装器 (Zero-to-
 HELP
     else
         cat <<'HELP'
-Selandia Nyx · Zero-to-Desktop x86_64 Arch Linux Bootstrap Installer
+NiriDesk · Zero-to-Desktop x86_64 Arch Linux Bootstrap Installer
 
 Usage:
   ./bootstrap.sh [OPTIONS]
@@ -141,7 +141,7 @@ Usage:
 
 Options:
   --profile <suite>   Select suite: minimal | desktop (default) | gaming | creator
-                        - minimal: Niri + Selandia Studio + hardware drivers & system services only
+                        - minimal: Niri + NiriDesk Studio + hardware drivers & system services only
                         - desktop: Full everyday desktop (Core + Firefox/Nautilus/Zed/Neovim/Yazi/etc.)
                         - gaming:  Gaming all-rounder (Desktop + auto [multilib] + Steam/Lutris/MangoHud/GameMode/scx/Wine)
                         - creator: Creator & office (Desktop + OBS Studio / GIMP / LibreOffice)
@@ -234,13 +234,13 @@ choose_profile_interactive() {
     local choice
     printf '\n'
     printf '========================================================================\n'
-    printf '  Selandia Nyx · Arch Linux 零基础一键桌面引导安装器 (Zero-to-Desktop)\n'
-    printf '  Automated Hardware Drivers · Niri Desktop · Selandia Studio · IME\n'
+    printf '  NiriDesk · Arch Linux 零基础一键桌面引导安装器 (Zero-to-Desktop)\n'
+    printf '  Automated Hardware Drivers · Niri Desktop · NiriDesk Studio · IME\n'
     printf '========================================================================\n'
     printf '\n'
     printf '请选择最适合您的安装方案 / Choose your desktop suite:\n\n'
     printf '  1. 完整日常桌面 [推荐] · Full Everyday Desktop [Recommended]\n'
-    printf '     Niri + Selandia Studio + 浏览器/文件管理/看图/PDF/终端/Zed/Neovim/中文输入法\n\n'
+    printf '     Niri + NiriDesk Studio + 浏览器/文件管理/看图/PDF/终端/Zed/Neovim/中文输入法\n\n'
     printf '  2. 游戏全能版 [桌面 + Steam/Lutris/MangoHud/GameMode/scx] · Gaming Suite\n'
     printf '     完整桌面 + 自动开启 [multilib] 32位库 + Steam/Lutris/Wine-Staging/录屏\n\n'
     printf '  3. 创作办公版 [桌面 + OBS/GIMP/LibreOffice] · Creator & Office Suite\n'
@@ -291,7 +291,7 @@ detect_distro_info() {
         if "${dry_run}"; then
             printf '[warn] Expected x86_64 architecture, detected %s.\n' "${HOST_ARCH}" >&2
         else
-            fail "Unsupported architecture ${HOST_ARCH}; Selandia Niri targets x86_64 Arch Linux."
+            fail "Unsupported architecture ${HOST_ARCH}; NiriDesk targets x86_64 Arch Linux."
         fi
     fi
     if ! "${HAS_PACMAN}" && ! "${dry_run}" && ! "${skip_packages}"; then
@@ -770,7 +770,7 @@ detect_snapper_state() {
 
 render_zram_conf() {
     cat <<'EOF'
-# Managed by Selandia Niri · Compressed ZRAM Swap
+# Managed by NiriDesk · Compressed ZRAM Swap
 [zram0]
 zram-size = min(ram / 2, 16384)
 compression-algorithm = zstd
@@ -779,7 +779,7 @@ EOF
 
 render_sysctl_studio_conf() {
     cat <<'EOF'
-# Managed by Selandia Studio · Virtual Memory & Gaming Mapping Tunables
+# Managed by NiriDesk Studio · Virtual Memory & Gaming Mapping Tunables
 vm.swappiness = 60
 vm.max_map_count = 1048576
 vm.vfs_cache_pressure = 50
@@ -788,7 +788,7 @@ EOF
 
 render_pipewire_pulse_wine_conf() {
     cat <<'EOF'
-# Managed by Selandia Studio — Universal Wine/Proton/Game PipeWire-Pulse Buffer Floor
+# Managed by NiriDesk Studio — Universal Wine/Proton/Game PipeWire-Pulse Buffer Floor
 # Prevents PulseAudio clients (e.g. Wine/Wwise) from requesting fragile 128/256 quanta
 # under heavy GPU/shader compilation load while keeping latency at ~10.67 ms.
 pulse.properties = {
@@ -807,7 +807,7 @@ escape_spa_json_str() {
 
 render_wireplumber_usb_guard_conf() {
     local idx escaped_name
-    printf '# Managed by Selandia Bootstrap — Universal High-Rate USB Audio Headroom Guard\n'
+    printf '# Managed by NiriDesk Bootstrap — Universal High-Rate USB Audio Headroom Guard\n'
     printf '# Scales ALSA headroom proportionally for >= 96 kHz USB sinks (~10.67 ms cushion)\n'
     printf '# while leaving standard 48 kHz USB headsets untouched at native low latency.\n'
     printf 'monitor.alsa.rules = [\n'
@@ -845,7 +845,7 @@ atomic_write_user_file() {
     if [[ -L "${dest}" ]]; then
         rm -f -- "${dest}"
     fi
-    tmp_file="$(mktemp "${parent}/.tmp-selandia.XXXXXX")"
+    tmp_file="$(mktemp "${parent}/.tmp-niridesk.XXXXXX")"
     printf '%s\n' "${content}" > "${tmp_file}"
     chmod 0644 -- "${tmp_file}"
     mv -f -- "${tmp_file}" "${dest}"
@@ -861,7 +861,7 @@ print_bootstrap_plan() {
     fi
 
     printf '\n'
-    printf '%s==> %s\n' "${prefix}" "$(msg_tr 'Selandia Nyx · Zero-to-Desktop Execution Plan' 'Selandia Nyx · 一键零基础桌面安装计划')"
+    printf '%s==> %s\n' "${prefix}" "$(msg_tr 'NiriDesk · Zero-to-Desktop Execution Plan' 'NiriDesk · 一键零基础桌面安装计划')"
     printf '  Host Distro:   %s (id=%s, arch=%s, kernel=%s)\n' "${DISTRO_NAME}" "${DISTRO_ID}" "${HOST_ARCH}" "${HOST_KERNEL}"
     printf '  Profile:       %s (no_greeter=%s, no_reboot=%s, dry_run=%s)\n' "${profile}" "${no_greeter}" "${no_reboot}" "${dry_run}"
     printf '  CPU:           %s (%s, %s threads, topology=%s, microcode=%s)\n' \
@@ -923,34 +923,34 @@ print_bootstrap_plan() {
     "${offline_mode}" && ctl_preview="${ctl_preview} --offline"
     "${dry_run}" && ctl_preview="${ctl_preview} --dry-run"
     printf '  Delegate: %s\n' "${ctl_preview}"
-    printf '  User Audio Guard: %s/pipewire/pipewire-pulse.conf.d/51-selandia-wine-audio.conf (512/48000 floor)\n' "${config_home}"
+    printf '  User Audio Guard: %s/pipewire/pipewire-pulse.conf.d/51-niridesk-wine-audio.conf (512/48000 floor)\n' "${config_home}"
     if (( ${#HIGH_RATE_USB_LONGNAMES[@]} > 0 )); then
-        printf '  User USB Guard:   %s/wireplumber/wireplumber.conf.d/51-selandia-usb-audio-guard.conf (create if absent)\n' "${config_home}"
+        printf '  User USB Guard:   %s/wireplumber/wireplumber.conf.d/51-niridesk-usb-audio-guard.conf (create if absent)\n' "${config_home}"
     fi
     printf '  XDG Dirs:         xdg-user-dirs-update\n'
 
     printf '\n%s==> %s\n' "${prefix}" "$(msg_tr 'Planned System-Level Templates & Services' '计划部署系统级模板与系统服务')"
-    printf '  [install 0755] /usr/local/bin/selandia-greeter <- target/release/selandia-greeter\n'
+    printf '  [install 0755] /usr/local/bin/niridesk-greeter <- target/release/niridesk-greeter\n'
     if "${no_greeter}"; then
         printf '  [skip]         /etc/greetd/{config.toml,niri-greeter.kdl} (--no-greeter)\n'
     else
         printf '  [install 0644] /etc/greetd/config.toml <- systemd/greetd/config.toml\n'
         printf '  [install 0644] /etc/greetd/niri-greeter.kdl <- systemd/greetd/niri-greeter.kdl\n'
     fi
-    printf '  [install 0644] /etc/udev/rules.d/65-selandia-rgb.rules <- systemd/udev/65-selandia-rgb.rules (+ udevadm reload)\n'
-    printf '  [install 0644] /etc/tmpfiles.d/99-selandia-thp-madvise.conf <- systemd/tmpfiles/99-selandia-thp-madvise.conf (+ systemd-tmpfiles --create)\n'
+    printf '  [install 0644] /etc/udev/rules.d/65-niridesk-rgb.rules <- systemd/udev/65-niridesk-rgb.rules (+ udevadm reload)\n'
+    printf '  [install 0644] /etc/tmpfiles.d/99-niridesk-thp-madvise.conf <- systemd/tmpfiles/99-niridesk-thp-madvise.conf (+ systemd-tmpfiles --create)\n'
 
-    if [[ -e /etc/systemd/zram-generator.conf.d/50-selandia.conf || -L /etc/systemd/zram-generator.conf.d/50-selandia.conf ]]; then
-        printf '  [keep]         /etc/systemd/zram-generator.conf.d/50-selandia.conf already exists (will NOT overwrite)\n'
+    if [[ -e /etc/systemd/zram-generator.conf.d/50-niridesk.conf || -L /etc/systemd/zram-generator.conf.d/50-niridesk.conf ]]; then
+        printf '  [keep]         /etc/systemd/zram-generator.conf.d/50-niridesk.conf already exists (will NOT overwrite)\n'
     elif [[ -e /etc/systemd/zram-generator.conf || -L /etc/systemd/zram-generator.conf ]]; then
         printf '  [keep]         legacy /etc/systemd/zram-generator.conf already exists (will NOT overwrite)\n'
     else
-        printf '  [create 0644]  /etc/systemd/zram-generator.conf.d/50-selandia.conf (zstd, min(ram / 2, 16384))\n'
+        printf '  [create 0644]  /etc/systemd/zram-generator.conf.d/50-niridesk.conf (zstd, min(ram / 2, 16384))\n'
     fi
-    if [[ -e /etc/sysctl.d/99-selandia-studio.conf || -L /etc/sysctl.d/99-selandia-studio.conf ]]; then
-        printf '  [keep]         /etc/sysctl.d/99-selandia-studio.conf already exists (will NOT overwrite)\n'
+    if [[ -e /etc/sysctl.d/99-niridesk-studio.conf || -L /etc/sysctl.d/99-niridesk-studio.conf ]]; then
+        printf '  [keep]         /etc/sysctl.d/99-niridesk-studio.conf already exists (will NOT overwrite)\n'
     else
-        printf '  [create 0644]  /etc/sysctl.d/99-selandia-studio.conf (vm.max_map_count=1048576, swappiness=60, vfs_cache_pressure=50) + sysctl --load\n'
+        printf '  [create 0644]  /etc/sysctl.d/99-niridesk-studio.conf (vm.max_map_count=1048576, swappiness=60, vfs_cache_pressure=50) + sysctl --load\n'
     fi
     if "${SNAPPER_PRESENT}"; then
         printf '  [install 0644] /etc/systemd/system/snapper-cleanup.service.d/10-retry-lock.conf <- systemd/system/snapper-cleanup-retry.conf\n'
@@ -983,7 +983,7 @@ print_bootstrap_plan() {
 # Section 5 · Live Mutating Steps (Never Invoked Under --dry-run)
 # ------------------------------------------------------------------------------
 BACKUP_TS="$(date -u +%Y%m%dT%H%M%SZ)"
-SYS_BACKUP_ROOT="/var/backups/selandia-niri/${BACKUP_TS}"
+SYS_BACKUP_ROOT="/var/backups/niridesk/${BACKUP_TS}"
 
 backup_system_file_if_present() {
     local dest="$1"
@@ -1006,7 +1006,7 @@ enable_multilib_repo() {
     backup_system_file_if_present /etc/pacman.conf
 
     local tmp_conf
-    tmp_conf="$(make_temp_file "selandia-pacman-conf")"
+    tmp_conf="$(make_temp_file "niridesk-pacman-conf")"
     LC_ALL=C awk '
         BEGIN { state = 0; enabled = 0 }
         {
@@ -1155,7 +1155,7 @@ run_live_bootstrap() {
     # Step 3: User-level PipeWire/WirePlumber XRUN guards & XDG user directories.
     printf '%s\n' "$(msg_tr '==> Configuring user PipeWire audio guard & XDG directories...' '==> 正在配置用户态 PipeWire 防爆音地板与 XDG 标准目录...')"
     local audio_changed=false
-    local pulse_conf="${config_home}/pipewire/pipewire-pulse.conf.d/51-selandia-wine-audio.conf"
+    local pulse_conf="${config_home}/pipewire/pipewire-pulse.conf.d/51-niridesk-wine-audio.conf"
     local pulse_body
     pulse_body="$(render_pipewire_pulse_wine_conf)"
     if [[ ! -f "${pulse_conf}" || -L "${pulse_conf}" ]] || [[ "$(<"${pulse_conf}")" != "${pulse_body}" ]]; then
@@ -1167,7 +1167,7 @@ run_live_bootstrap() {
     fi
 
     if (( ${#HIGH_RATE_USB_LONGNAMES[@]} > 0 )); then
-        local wp_conf="${config_home}/wireplumber/wireplumber.conf.d/51-selandia-usb-audio-guard.conf"
+        local wp_conf="${config_home}/wireplumber/wireplumber.conf.d/51-niridesk-usb-audio-guard.conf"
         if [[ ! -e "${wp_conf}" && ! -L "${wp_conf}" ]]; then
             local wp_body
             wp_body="$(render_wireplumber_usb_guard_conf)"
@@ -1194,43 +1194,43 @@ run_live_bootstrap() {
     printf '%s\n' "$(msg_tr '==> Installing system templates (/usr/local/bin, /etc)...' '==> 正在部署系统级模板文件（/usr/local/bin 与 /etc）...')"
     sudo -v || fail "sudo authentication expired or failed."
 
-    local greeter_bin="${root}/target/release/selandia-greeter"
-    install_system_template "${greeter_bin}" /usr/local/bin/selandia-greeter 0755 false || true
+    local greeter_bin="${root}/target/release/niridesk-greeter"
+    install_system_template "${greeter_bin}" /usr/local/bin/niridesk-greeter 0755 false || true
 
     if ! "${no_greeter}"; then
         install_system_template "${root}/systemd/greetd/config.toml" /etc/greetd/config.toml 0644 false || true
         install_system_template "${root}/systemd/greetd/niri-greeter.kdl" /etc/greetd/niri-greeter.kdl 0644 false || true
     fi
 
-    if install_system_template "${root}/systemd/udev/65-selandia-rgb.rules" /etc/udev/rules.d/65-selandia-rgb.rules 0644 false; then
+    if install_system_template "${root}/systemd/udev/65-niridesk-rgb.rules" /etc/udev/rules.d/65-niridesk-rgb.rules 0644 false; then
         if command -v udevadm >/dev/null 2>&1; then
             sudo udevadm control --reload-rules || true
             sudo udevadm trigger --subsystem-match=hidraw --subsystem-match=usb || true
         fi
     fi
 
-    install_system_template "${root}/systemd/tmpfiles/99-selandia-thp-madvise.conf" /etc/tmpfiles.d/99-selandia-thp-madvise.conf 0644 false || true
+    install_system_template "${root}/systemd/tmpfiles/99-niridesk-thp-madvise.conf" /etc/tmpfiles.d/99-niridesk-thp-madvise.conf 0644 false || true
     if command -v systemd-tmpfiles >/dev/null 2>&1; then
-        sudo systemd-tmpfiles --create /etc/tmpfiles.d/99-selandia-thp-madvise.conf || true
+        sudo systemd-tmpfiles --create /etc/tmpfiles.d/99-niridesk-thp-madvise.conf || true
     fi
 
     local zram_tmp zram_created=false
     if [[ -e /etc/systemd/zram-generator.conf || -L /etc/systemd/zram-generator.conf ]] || sudo test -e /etc/systemd/zram-generator.conf || sudo test -L /etc/systemd/zram-generator.conf; then
         printf '  [keep] legacy /etc/systemd/zram-generator.conf already exists; leaving untouched.\n'
     else
-        zram_tmp="$(make_temp_file "selandia-zram")"
+        zram_tmp="$(make_temp_file "niridesk-zram")"
         render_zram_conf > "${zram_tmp}"
-        if install_system_template "${zram_tmp}" /etc/systemd/zram-generator.conf.d/50-selandia.conf 0644 true; then
+        if install_system_template "${zram_tmp}" /etc/systemd/zram-generator.conf.d/50-niridesk.conf 0644 true; then
             zram_created=true
         fi
     fi
 
     local sysctl_tmp
-    sysctl_tmp="$(make_temp_file "selandia-sysctl")"
+    sysctl_tmp="$(make_temp_file "niridesk-sysctl")"
     render_sysctl_studio_conf > "${sysctl_tmp}"
-    if install_system_template "${sysctl_tmp}" /etc/sysctl.d/99-selandia-studio.conf 0644 true; then
+    if install_system_template "${sysctl_tmp}" /etc/sysctl.d/99-niridesk-studio.conf 0644 true; then
         if command -v sysctl >/dev/null 2>&1; then
-            sudo sysctl --load=/etc/sysctl.d/99-selandia-studio.conf || true
+            sudo sysctl --load=/etc/sysctl.d/99-niridesk-studio.conf || true
         fi
     fi
 
@@ -1292,7 +1292,7 @@ run_live_bootstrap() {
             printf '  [keep] /etc/bluetooth/main.conf is a symlink; skipping Experimental patch to avoid replacing dotfile link.\n' >&2
         elif [[ -f /etc/bluetooth/main.conf ]] && ! grep -Eq '^[[:space:]]*Experimental[[:space:]]*=[[:space:]]*true' /etc/bluetooth/main.conf; then
             local bt_tmp
-            bt_tmp="$(make_temp_file "selandia-bt-main")"
+            bt_tmp="$(make_temp_file "niridesk-bt-main")"
             if grep -Eq '^[[:space:]]*#[[:space:]]*Experimental[[:space:]]*=' /etc/bluetooth/main.conf; then
                 sed -E '0,/^[[:space:]]*#[[:space:]]*Experimental[[:space:]]*=.*/s//Experimental = true/' /etc/bluetooth/main.conf > "${bt_tmp}"
             elif grep -Eq '^\[General\]' /etc/bluetooth/main.conf; then
@@ -1323,19 +1323,19 @@ run_live_bootstrap() {
     fi
 
     # Step 6: Summary & optional reboot offer.
-    local greeter_note="greetd + /usr/local/bin/selandia-greeter"
+    local greeter_note="greetd + /usr/local/bin/niridesk-greeter"
     "${no_greeter}" && greeter_note="skipped (--no-greeter)"
     printf '\n'
     printf '========================================================================\n'
-    printf '%s\n' "$(msg_tr '  Selandia Nyx Zero-to-Desktop Bootstrap Complete!' '  Selandia Nyx 一键全桌面部署全部完成！')"
+    printf '%s\n' "$(msg_tr '  NiriDesk Zero-to-Desktop Bootstrap Complete!' '  NiriDesk 一键全桌面部署全部完成！')"
     printf '========================================================================\n'
-    printf '  - Binaries:   %s/{selandia-shell,selandia-studio,selandia-ctl,...}\n' "${bin_home}"
+    printf '  - Binaries:   %s/{niridesk-shell,niridesk-studio,niridesk-ctl,...}\n' "${bin_home}"
     printf '  - Greeter:    %s\n' "${greeter_note}"
     printf '  - Chinese IME: fcitx5 + fcitx5-rime (Wayland text-input-v3 ready)\n'
     if [[ ":${PATH}:" != *":${bin_home}:"* ]]; then
         printf '  - PATH Note:  Add %s to your shell PATH if needed (e.g. fish_add_path %s)\n' "${bin_home}" "${bin_home}"
     fi
-    printf '  - Quick Tip:  Run selandia-studio inside Niri for All-in-One OS control & 1-click checks.\n'
+    printf '  - Quick Tip:  Run niridesk-studio inside Niri for All-in-One OS control & 1-click checks.\n'
 
     if ! "${no_reboot}" && ! "${confirmed}" && [[ -t 0 && -t 1 ]] && "${is_booted}"; then
         local rb=""

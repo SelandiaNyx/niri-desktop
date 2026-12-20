@@ -1,0 +1,32 @@
+[package]
+name = "niridesk-shell"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Native GTK4 + Layer-Shell spatial desktop daemon (Spatial Rail, Quick Deck, Omni-Ray, Notifications, OSD, Wallpaper)"
+
+[lints]
+workspace = true
+
+[dependencies]
+bincode = { workspace = true }
+cairo-rs = { workspace = true }
+gdk4 = { workspace = true }
+gio = { workspace = true }
+glib = { workspace = true }
+gtk4 = { workspace = true }
+gtk4-layer-shell = { workspace = true }
+libc = { workspace = true }
+pango = { workspace = true }
+niridesk-design = { workspace = true }
+niridesk-ipc = { workspace = true }
+niridesk-sys = { workspace = true }
+niridesk-wayland = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+zbus = { workspace = true }

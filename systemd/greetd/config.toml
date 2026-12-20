@@ -1,4 +1,4 @@
-# Selandia Nyx · greetd Display Manager Configuration
+# NiriDesk · greetd Display Manager Configuration
 # Install target: /etc/greetd/config.toml
 
 [terminal]

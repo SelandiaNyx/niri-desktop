@@ -1,0 +1,134 @@
+# Maintainer: SelandiaNyx <https://github.com/SelandiaNyx/niri-desktop>
+# Source-built Arch Linux x86_64 package for NiriDesk Spatial Desktop (Niri 26.04+).
+# Boundary: Installs binaries to /usr/bin, systemd user units to /usr/lib/systemd/user,
+#   udev/tmpfiles to /usr/lib, and default templates to /usr/share/niridesk.
+#   Never mutates user ~/.config/niri or /etc/greetd directly.
+
+pkgname=niridesk
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Native Rust + GTK4 Spatial Desktop Environment & All-in-One Studio for Niri on x86_64 Arch Linux'
+arch=('x86_64')
+url='https://github.com/SelandiaNyx/niri-desktop'
+license=('MIT')
+depends=(
+  'alacritty'
+  'cairo'
+  'gtk4'
+  'gtk4-layer-shell'
+  'libadwaita'
+  'libnotify'
+  'libpulse'
+  'librsvg'
+  'libxkbcommon'
+  'mpv'
+  'niri'
+  'noto-fonts'
+  'noto-fonts-cjk'
+  'pam'
+  'pango'
+  'papirus-icon-theme'
+  'pipewire'
+  'polkit'
+  'qt6ct'
+  'sqlite'
+  'ttf-jetbrains-mono-nerd'
+  'wireplumber'
+  'wl-clipboard'
+  'xdg-utils'
+)
+makedepends=(
+  'cargo'
+  'git'
+  'rust'
+)
+optdepends=(
+  'ddcutil: on-demand DDC/CI external monitor brightness control (zero libddcutil SONAME linkage)'
+  'greetd: native Wayland display manager for niridesk-greeter'
+  'tesseract: offline OCR text recognition in niridesk-capture'
+  'tesseract-data-eng: English OCR language pack'
+  'tesseract-data-chi_sim: Simplified Chinese OCR language pack'
+  'gpu-screen-recorder: hardware VA-API/NVENC screen recording'
+  'power-profiles-daemon: CPU EPP and 4-stage performance profiles'
+  'scx-scheds: sched_ext low-latency BPF schedulers'
+  'mangohud: in-game telemetry overlay presets'
+  'gamemode: automatic CPU/GPU game performance mode'
+  'ffmpeg: video wallpaper thumbnail extraction'
+)
+install='niridesk.install'
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "${srcdir}/niri-desktop-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "${CARCH}-unknown-linux-gnu"
+}
+
+build() {
+  cd "${srcdir}/niri-desktop-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  export RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=x86-64"
+  cargo build --workspace --release --frozen
+}
+
+package() {
+  cd "${srcdir}/niri-desktop-${pkgver}"
+
+  local bin
+  for bin in \
+    niridesk-shell \
+    niridesk-studio \
+    niridesk-ctl \
+    niridesk-lock \
+    niridesk-wallpaperd \
+    niridesk-stage \
+    niridesk-greeter \
+    niridesk-capture \
+    niridesk-rgb; do
+    install -Dm0755 "target/release/${bin}" "${pkgdir}/usr/bin/${bin}"
+  done
+
+  # Native shell completions for niridesk-ctl (bash, fish, zsh)
+  local tmp_comp shell_spec shell_name rel_dst
+  for shell_spec in \
+    "bash:share/bash-completion/completions/niridesk-ctl" \
+    "fish:share/fish/vendor_completions.d/niridesk-ctl.fish" \
+    "zsh:share/zsh/site-functions/_niridesk-ctl"; do
+    shell_name="${shell_spec%%:*}"
+    rel_dst="${shell_spec#*:}"
+    tmp_comp="$(mktemp)"
+    if "target/release/niridesk-ctl" completions "${shell_name}" > "${tmp_comp}" && [[ -s "${tmp_comp}" ]]; then
+      install -Dm0644 -- "${tmp_comp}" "${pkgdir}/usr/${rel_dst}"
+    fi
+    rm -f -- "${tmp_comp}"
+  done
+
+  # Render systemd user units pointing at /usr/bin and /usr/share/niridesk
+  install -dm0755 "${pkgdir}/usr/lib/systemd/user/niri.service.d"
+  sed 's|@BIN_DIR@|/usr/bin|g' systemd/niridesk-shell.service.in \
+    > "${pkgdir}/usr/lib/systemd/user/niridesk-shell.service"
+  chmod 0644 "${pkgdir}/usr/lib/systemd/user/niridesk-shell.service"
+  install -Dm0644 systemd/niridesk-niri.target \
+    "${pkgdir}/usr/lib/systemd/user/niridesk-niri.target"
+  sed 's|@RENDERGUARD@|/usr/share/niridesk/tools/niri-render-guard.sh|g' \
+    systemd/niri.service.d/10-gpu-render-guard.conf.in \
+    > "${pkgdir}/usr/lib/systemd/user/niri.service.d/10-gpu-render-guard.conf"
+  chmod 0644 "${pkgdir}/usr/lib/systemd/user/niri.service.d/10-gpu-render-guard.conf"
+
+  # Packaged udev & tmpfiles templates in /usr/lib (admin /etc overrides always take precedence)
+  install -Dm0644 systemd/udev/65-niridesk-rgb.rules \
+    "${pkgdir}/usr/lib/udev/rules.d/65-niridesk-rgb.rules"
+  install -Dm0644 systemd/tmpfiles/99-niridesk-thp-madvise.conf \
+    "${pkgdir}/usr/lib/tmpfiles.d/99-niridesk-thp-madvise.conf"
+
+  # Read-only reference configs, scripts, portals & greetd templates under /usr/share/niridesk
+  install -dm0755 "${pkgdir}/usr/share/niridesk"
+  cp -a niri portals tools packages.txt "${pkgdir}/usr/share/niridesk/"
+  cp -a systemd/greetd systemd/system "${pkgdir}/usr/share/niridesk/"
+
+  if [[ -f LICENSE ]]; then
+    install -Dm0644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  fi
+}

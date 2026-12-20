@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Selandia Nyx · Shared PCI GPU Topology Classifier Library (Zero-Python)
+# NiriDesk · Shared PCI GPU Topology Classifier Library (Zero-Python)
 # Responsibility: Single source of truth for `read_sysfs_line` and `classify_pci_gpu_kind`,
 #   shared by `tools/niri-render-guard.sh` and `niri/scripts/gpu-run` so Intel, AMD (including
 #   Ryzen APUs on non-`00` buses with >2GiB UMA carveouts), and NVIDIA classification never drifts.

@@ -1,0 +1,24 @@
+[package]
+name = "niridesk-wallpaperd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Zero-child-process native Wayland layer-shell + libmpv + EGL/GLES 3.2 GPU crossfade wallpaper daemon"
+
+[lints]
+workspace = true
+
+[dependencies]
+libc = { workspace = true }
+niridesk-design = { workspace = true }
+niridesk-wayland = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+wayland-client = { workspace = true }
+wayland-protocols = { workspace = true }
+wayland-protocols-wlr = { workspace = true }

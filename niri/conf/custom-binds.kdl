@@ -1,6 +1,6 @@
-// Selandia Niri · Studio-Managed Custom Keybinds
+// NiriDesk · Studio-Managed Custom Keybinds
 // Responsibility: Exclusively stores custom keybinds created, validated (`niri validate`), and
-//   persisted by Selandia Studio (`crates/selandia-sys/src/system_identity.rs`).
+//   persisted by NiriDesk Studio (`crates/niridesk-sys/src/system_identity.rs`).
 // Does NOT touch: Core modular keybinds (`conf/binds/*.kdl`), GPU render guard
 //   (`conf/render-guard.kdl`), or user manual overrides (`conf/local.kdl`).
 // Fault-isolation boundary: Safe to delete, clear, or reset independently without affecting

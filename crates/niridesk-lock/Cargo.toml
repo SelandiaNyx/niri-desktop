@@ -1,0 +1,29 @@
+[package]
+name = "niridesk-lock"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Native ext-session-lock-v1 + libpam + libxkbcommon + Cairo/Pango Wayland session locker"
+
+[lints]
+workspace = true
+
+[dependencies]
+cairo-rs = { workspace = true, features = ["png"] }
+gdk-pixbuf = { workspace = true }
+glib = { workspace = true }
+libc = { workspace = true }
+pango = { workspace = true }
+niridesk-design = { workspace = true }
+niridesk-ipc = { workspace = true }
+niridesk-sys = { workspace = true }
+niridesk-wayland = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+wayland-client = { workspace = true }
+wayland-protocols = { workspace = true }

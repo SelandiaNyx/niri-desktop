@@ -1,4 +1,4 @@
-// Managed by Selandia native desktop settings.
+// Managed by NiriDesk native desktop settings.
 // Responsibility: Stores Studio-toggled desktop behavior (e.g., focus-follows-mouse, layout overrides).
 // Isolation boundary: Safe to reset via Studio factory defaults without affecting `display-settings.kdl`,
 //   `render-guard.kdl`, `custom-binds.kdl`, or user overrides in `local.kdl`.

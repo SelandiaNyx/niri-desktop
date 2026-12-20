@@ -39,9 +39,9 @@ jobs:
 
       - name: Validate Arch & AUR PKGBUILDs syntax
         run: |
-          bash -n packaging/arch/selandia-nyx/PKGBUILD
-          bash -n packaging/arch/selandia-nyx/selandia-nyx.install
-          bash -n packaging/aur/selandia-nyx-bin/PKGBUILD
+          bash -n packaging/arch/niridesk/PKGBUILD
+          bash -n packaging/arch/niridesk/niridesk.install
+          bash -n packaging/aur/niridesk-bin/PKGBUILD
 
       - name: Clippy (-D warnings across all workspace targets)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -52,7 +52,7 @@ jobs:
       - name: Build release workspace & enforce zero libddcutil SONAME linkage
         run: |
           cargo build --workspace --release --locked
-          for bin in selandia-shell selandia-studio selandia-ctl selandia-lock selandia-wallpaperd selandia-stage selandia-greeter selandia-capture selandia-rgb; do
+          for bin in niridesk-shell niridesk-studio niridesk-ctl niridesk-lock niridesk-wallpaperd niridesk-stage niridesk-greeter niridesk-capture niridesk-rgb; do
             path="./target/release/$bin"
             test -x "$path"
             if readelf -d "$path" | grep -qi libddcutil; then
@@ -67,9 +67,9 @@ jobs:
 
       - name: Headless native component self-tests
         run: |
-          ./target/release/selandia-lock --self-test
-          ./target/release/selandia-wallpaperd --self-test
-          ./target/release/selandia-stage --self-test
-          ./target/release/selandia-greeter --self-test
-          ./target/release/selandia-capture --self-test
-          ./target/release/selandia-rgb --self-test
+          ./target/release/niridesk-lock --self-test
+          ./target/release/niridesk-wallpaperd --self-test
+          ./target/release/niridesk-stage --self-test
+          ./target/release/niridesk-greeter --self-test
+          ./target/release/niridesk-capture --self-test
+          ./target/release/niridesk-rgb --self-test

@@ -1,4 +1,4 @@
-// Selandia Niri · Workspaces Configuration
+// NiriDesk · Workspaces Configuration
 // Responsibility: Declares optional static named workspaces while keeping dynamic numbering intact.
 // Isolation boundary: Workspace naming only; isolated from window rules and keybindings.
 // Niri natively manages dynamic numbered workspaces (1, 2, 3, 4, 5...) in order.

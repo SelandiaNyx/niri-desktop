@@ -63,67 +63,67 @@ jobs:
       - name: Build x86-64 baseline release binaries
         run: |
           cargo build --workspace --release --locked
-          stat -c '%n %s' target/release/selandia-{shell,studio,ctl,lock,wallpaperd,stage,greeter,capture,rgb}
+          stat -c '%n %s' target/release/niridesk-{shell,studio,ctl,lock,wallpaperd,stage,greeter,capture,rgb}
 
       - name: Verify zero libddcutil linkage & headless self-tests
         run: |
-          for bin in selandia-shell selandia-studio selandia-ctl selandia-lock selandia-wallpaperd selandia-stage selandia-greeter selandia-capture selandia-rgb; do
+          for bin in niridesk-shell niridesk-studio niridesk-ctl niridesk-lock niridesk-wallpaperd niridesk-stage niridesk-greeter niridesk-capture niridesk-rgb; do
             path="./target/release/$bin"
             ! readelf -d "$path" | grep -qi libddcutil
             ! ldd "$path" | grep -qi libddcutil
           done
-          ./target/release/selandia-lock --self-test
-          ./target/release/selandia-wallpaperd --self-test
-          ./target/release/selandia-stage --self-test
-          ./target/release/selandia-greeter --self-test
-          ./target/release/selandia-capture --self-test
-          ./target/release/selandia-rgb --self-test
+          ./target/release/niridesk-lock --self-test
+          ./target/release/niridesk-wallpaperd --self-test
+          ./target/release/niridesk-stage --self-test
+          ./target/release/niridesk-greeter --self-test
+          ./target/release/niridesk-capture --self-test
+          ./target/release/niridesk-rgb --self-test
 
       - name: Package portable x86_64 tarball (.tar.zst) & SHA256SUMS
         run: |
           ver="${{ steps.meta.outputs.version }}"
-          stage="dist/selandia-nyx-${ver}-x86_64"
-          mkdir -p "$stage/bin" "$stage/share/selandia-nyx" "$stage/lib/systemd/user/niri.service.d" \
+          stage="dist/niridesk-${ver}-x86_64"
+          mkdir -p "$stage/bin" "$stage/share/niridesk" "$stage/lib/systemd/user/niri.service.d" \
                    "$stage/lib/udev/rules.d" "$stage/lib/tmpfiles.d"
-          for bin in selandia-shell selandia-studio selandia-ctl selandia-lock selandia-wallpaperd selandia-stage selandia-greeter selandia-capture selandia-rgb; do
+          for bin in niridesk-shell niridesk-studio niridesk-ctl niridesk-lock niridesk-wallpaperd niridesk-stage niridesk-greeter niridesk-capture niridesk-rgb; do
             install -Dm0755 "target/release/$bin" "$stage/bin/$bin"
           done
-          sed 's|@BIN_DIR@|/usr/bin|g' systemd/selandia-shell.service.in \
-            > "$stage/lib/systemd/user/selandia-shell.service"
-          install -Dm0644 systemd/selandia-niri.target "$stage/lib/systemd/user/selandia-niri.target"
-          sed 's|@RENDERGUARD@|/usr/share/selandia-nyx/tools/niri-render-guard.sh|g' \
+          sed 's|@BIN_DIR@|/usr/bin|g' systemd/niridesk-shell.service.in \
+            > "$stage/lib/systemd/user/niridesk-shell.service"
+          install -Dm0644 systemd/niridesk-niri.target "$stage/lib/systemd/user/niridesk-niri.target"
+          sed 's|@RENDERGUARD@|/usr/share/niridesk/tools/niri-render-guard.sh|g' \
             systemd/niri.service.d/10-gpu-render-guard.conf.in \
             > "$stage/lib/systemd/user/niri.service.d/10-gpu-render-guard.conf"
-          install -Dm0644 systemd/udev/65-selandia-rgb.rules "$stage/lib/udev/rules.d/65-selandia-rgb.rules"
-          install -Dm0644 systemd/tmpfiles/99-selandia-thp-madvise.conf "$stage/lib/tmpfiles.d/99-selandia-thp-madvise.conf"
-          cp -a niri portals tools packages.txt "$stage/share/selandia-nyx/"
-          cp -a systemd/greetd systemd/system "$stage/share/selandia-nyx/"
+          install -Dm0644 systemd/udev/65-niridesk-rgb.rules "$stage/lib/udev/rules.d/65-niridesk-rgb.rules"
+          install -Dm0644 systemd/tmpfiles/99-niridesk-thp-madvise.conf "$stage/lib/tmpfiles.d/99-niridesk-thp-madvise.conf"
+          cp -a niri portals tools packages.txt "$stage/share/niridesk/"
+          cp -a systemd/greetd systemd/system "$stage/share/niridesk/"
           mkdir -p release-artifacts
           tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
-            -C dist -cf - "selandia-nyx-${ver}-x86_64" \
-            | zstd -19 -T0 -o "release-artifacts/selandia-nyx-${ver}-x86_64.tar.zst"
-          (cd release-artifacts && sha256sum "selandia-nyx-${ver}-x86_64.tar.zst" > SHA256SUMS)
+            -C dist -cf - "niridesk-${ver}-x86_64" \
+            | zstd -19 -T0 -o "release-artifacts/niridesk-${ver}-x86_64.tar.zst"
+          (cd release-artifacts && sha256sum "niridesk-${ver}-x86_64.tar.zst" > SHA256SUMS)
 
       - name: Build Arch .pkg.tar.zst & pacman repository database
         run: |
           ver="${{ steps.meta.outputs.version }}"
           useradd -m builder || true
-          work=/tmp/selandia-pkgbuild
+          work=/tmp/niridesk-pkgbuild
           rm -rf "$work"
           mkdir -p "$work"
-          cp packaging/aur/selandia-nyx-bin/PKGBUILD "$work/PKGBUILD"
-          cp packaging/arch/selandia-nyx/selandia-nyx.install "$work/selandia-nyx.install"
-          cp "release-artifacts/selandia-nyx-${ver}-x86_64.tar.zst" "$work/"
+          cp packaging/aur/niridesk-bin/PKGBUILD "$work/PKGBUILD"
+          cp packaging/arch/niridesk/niridesk.install "$work/niridesk.install"
+          cp "release-artifacts/niridesk-${ver}-x86_64.tar.zst" "$work/"
           sha="$(awk '{print $1}' release-artifacts/SHA256SUMS)"
           sed -i "s|^pkgver=.*|pkgver=${ver//-/_}|" "$work/PKGBUILD"
-          sed -i "s|^source=.*|source=(\"selandia-nyx-${ver}-x86_64.tar.zst\")|" "$work/PKGBUILD"
+          sed -i "s|^source=.*|source=(\"niridesk-${ver}-x86_64.tar.zst\")|" "$work/PKGBUILD"
           sed -i "s|^sha256sums=.*|sha256sums=('${sha}')|" "$work/PKGBUILD"
           chown -R builder:builder "$work"
           su builder -c "cd '$work' && makepkg -f --noconfirm"
           mkdir -p pacman-repo/x86_64
           cp "$work"/*.pkg.tar.zst release-artifacts/
           cp "$work"/*.pkg.tar.zst pacman-repo/x86_64/
-          repo-add pacman-repo/x86_64/selandia-nyx.db.tar.zst pacman-repo/x86_64/*.pkg.tar.zst
+          repo-add pacman-repo/x86_64/niridesk.db.tar.zst pacman-repo/x86_64/*.pkg.tar.zst
           (cd release-artifacts && sha256sum *.tar.zst > SHA256SUMS)
 
       - name: Optional GPG signing (runs only when GPG_PRIVATE_KEY secret is configured)
@@ -135,10 +135,10 @@ jobs:
             echo "[INFO] GPG_PRIVATE_KEY secret not configured; skipping detached GPG signatures."
             exit 0
           fi
-          export GNUPGHOME=/tmp/selandia-gnupg
+          export GNUPGHOME=/tmp/niridesk-gnupg
           mkdir -p "$GNUPGHOME" && chmod 700 "$GNUPGHOME"
           printf '%s\n' "${GPG_PRIVATE_KEY}" | gpg --batch --import
-          for f in release-artifacts/*.tar.zst release-artifacts/SHA256SUMS pacman-repo/x86_64/*.pkg.tar.zst pacman-repo/x86_64/selandia-nyx.db.tar.zst; do
+          for f in release-artifacts/*.tar.zst release-artifacts/SHA256SUMS pacman-repo/x86_64/*.pkg.tar.zst pacman-repo/x86_64/niridesk.db.tar.zst; do
             [[ -f "$f" ]] || continue
             if [[ -n "${GPG_PASSPHRASE}" ]]; then
               printf '%s' "${GPG_PASSPHRASE}" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --detach-sign --armor "$f"
@@ -150,7 +150,7 @@ jobs:
       - name: Upload workflow build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: selandia-nyx-release-${{ steps.meta.outputs.version }}
+          name: niridesk-release-${{ steps.meta.outputs.version }}
           path: |
             release-artifacts/*
             pacman-repo/**
@@ -174,7 +174,7 @@ jobs:
       - name: Download release artifacts
         uses: actions/download-artifact@v4
         with:
-          name: selandia-nyx-release-${{ needs.build-release.outputs.version }}
+          name: niridesk-release-${{ needs.build-release.outputs.version }}
           path: pages-stage
 
       - name: Upload Pages artifact

@@ -1,4 +1,4 @@
-// Selandia Niri · Keybindings — Workspaces, Monitors & Mouse Navigation
+// NiriDesk · Keybindings — Workspaces, Monitors & Mouse Navigation
 // Responsibility: Built-in workspace switching, monitor focus/move, and mouse scroll/drag binds.
 // Isolation boundary: Core domain slice under `conf/binds/`; user custom binds live in `conf/custom-binds.kdl`.
 binds {

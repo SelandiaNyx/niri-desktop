@@ -1,0 +1,11 @@
+# NiriDesk · User Session Target for Niri Spatial Desktop
+# Responsibility: Anchors niridesk-shell.service to niri.service and graphical-session.target.
+# Boundary: Deployed as ~/.config/systemd/user/niridesk-niri.target symlink; user-session only.
+# Safety: PartOf + Requisite ensure clean shutdown with Niri without dangling background processes.
+[Unit]
+Description=NiriDesk Spatial Desktop (Niri)
+Requisite=niri.service
+Requires=graphical-session.target
+After=niri.service graphical-session.target
+PartOf=niri.service graphical-session.target
+Wants=niridesk-shell.service

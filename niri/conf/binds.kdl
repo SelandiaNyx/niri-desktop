@@ -1,4 +1,4 @@
-// Selandia Niri · Keybindings Index (Modular Includes)
+// NiriDesk · Keybindings Index (Modular Includes)
 // Responsibility: Aggregates core built-in keybinding slices under `conf/binds/`.
 // Isolation boundary: Studio-managed user custom keybinds live separately in `conf/custom-binds.kdl`.
 include "binds/apps.kdl"

@@ -1,13 +1,13 @@
-// Selandia Niri · Keybindings — Capture, Media, Performance & System
+// NiriDesk · Keybindings — Capture, Media, Performance & System
 // Responsibility: Built-in screenshot/OCR/record, audio/brightness, power/lock, and performance shortcuts.
 // Isolation boundary: Core domain slice under `conf/binds/`; user custom binds live in `conf/custom-binds.kdl`.
 binds {
-    // 原生截图、取色与离线识字（Niri 截图 + selandia-capture 原生区域/标注 + tesseract 识字）
+    // 原生截图、取色与离线识字（Niri 截图 + niridesk-capture 原生区域/标注 + tesseract 识字）
     Print repeat=false hotkey-overlay-title="全屏截图（复制到剪贴板）" { screenshot-screen write-to-disk=false show-pointer=false; }
     Ctrl+Print repeat=false hotkey-overlay-title="全屏截图并保存" { screenshot-screen show-pointer=false; }
     Alt+Print repeat=false hotkey-overlay-title="当前窗口截图并保存" { screenshot-window; }
     Mod+Shift+S hotkey-overlay-title="交互截图（选区 / 窗口 / 屏幕）" repeat=false { screenshot; }
-    Mod+Ctrl+S hotkey-overlay-title="选区截图并置顶贴图" repeat=false { spawn-sh "if [ -x \"${XDG_BIN_HOME:-$HOME/.local/bin}/selandia-capture\" ]; then exec \"${XDG_BIN_HOME:-$HOME/.local/bin}/selandia-capture\" region --pin --copy; else exec selandia-capture region --pin --copy; fi"; }
+    Mod+Ctrl+S hotkey-overlay-title="选区截图并置顶贴图" repeat=false { spawn-sh "if [ -x \"${XDG_BIN_HOME:-$HOME/.local/bin}/niridesk-capture\" ]; then exec \"${XDG_BIN_HOME:-$HOME/.local/bin}/niridesk-capture\" region --pin --copy; else exec niridesk-capture region --pin --copy; fi"; }
     Mod+Shift+C hotkey-overlay-title="原生屏幕取色" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" color-pick"; }
     Mod+Shift+O hotkey-overlay-title="屏幕识字" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" ocr"; }
     Mod+Shift+R hotkey-overlay-title="屏幕录制" repeat=false { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" record"; }

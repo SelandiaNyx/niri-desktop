@@ -1,17 +1,17 @@
-// Selandia Nyx Spatial Architecture · Static Structural Layer-Shell Rules
+// NiriDesk Spatial Architecture · Static Structural Layer-Shell Rules
 // Responsibility: Screencast privacy block-out, wallpaper/capture overlay stacking, and surface placement.
 // Isolation boundary: Dynamic radii, shadows, and blur/xray/noise flags are owned exclusively by generated theme/theme.kdl.
 
 // Screencast & screen-share privacy block-out for sensitive overlays (Quick Deck, OSD, Toast, Notifications, Omni-Ray, Polkit, AI)
 layer-rule {
-    match namespace="^selandia-(deck|osd|toast|notifications|omniray|ai|polkit)$"
+    match namespace="^niridesk-(deck|osd|toast|notifications|omniray|ai|polkit)$"
     block-out-from "screencast"
 }
 
-// Native frozen-frame screenshot, magnetic snap & annotation overlay (`selandia-capture`):
+// Native frozen-frame screenshot, magnetic snap & annotation overlay (`niridesk-capture`):
 // keep pixel-exact unblurred rendering without corner clipping, shadow, or screencast block-out interference.
 layer-rule {
-    match namespace="^selandia-capture$"
+    match namespace="^niridesk-capture$"
     geometry-corner-radius 0
     shadow { off; }
     background-effect {
@@ -19,8 +19,8 @@ layer-rule {
     }
 }
 
-// Embed native wallpaper daemon (`selandia-wallpaperd`) layer inside Niri Overview backdrop
+// Embed native wallpaper daemon (`niridesk-wallpaperd`) layer inside Niri Overview backdrop
 layer-rule {
-    match namespace="^selandia-wallpaper$"
+    match namespace="^niridesk-wallpaper$"
     place-within-backdrop true
 }

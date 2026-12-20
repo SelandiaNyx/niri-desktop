@@ -694,6 +694,233 @@ dependencies = [
 ]
 
 [[package]]
+name = "niridesk-capture"
+version = "0.1.0"
+dependencies = [
+ "cairo-rs",
+ "gdk4",
+ "gio",
+ "glib",
+ "gtk4",
+ "gtk4-layer-shell",
+ "libc",
+ "niridesk-design",
+ "niridesk-wayland",
+ "pango",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "niridesk-ctl"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "niridesk-design",
+ "niridesk-ipc",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "wayland-client",
+ "wayland-protocols-misc",
+ "wayland-protocols-wlr",
+ "zbus",
+]
+
+[[package]]
+name = "niridesk-design"
+version = "0.1.0"
+dependencies = [
+ "gtk4",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
+name = "niridesk-greeter"
+version = "0.1.0"
+dependencies = [
+ "cairo-rs",
+ "gdk-pixbuf",
+ "glib",
+ "libc",
+ "niridesk-design",
+ "niridesk-ipc",
+ "niridesk-lock",
+ "niridesk-sys",
+ "niridesk-wayland",
+ "pango",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tracing",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-wlr",
+]
+
+[[package]]
+name = "niridesk-ipc"
+version = "0.1.0"
+dependencies = [
+ "bincode",
+ "libc",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "niridesk-lock"
+version = "0.1.0"
+dependencies = [
+ "cairo-rs",
+ "gdk-pixbuf",
+ "glib",
+ "libc",
+ "niridesk-design",
+ "niridesk-ipc",
+ "niridesk-sys",
+ "niridesk-wayland",
+ "pango",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "wayland-client",
+ "wayland-protocols",
+]
+
+[[package]]
+name = "niridesk-rgb"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "niridesk-design",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "niridesk-shell"
+version = "0.1.0"
+dependencies = [
+ "bincode",
+ "cairo-rs",
+ "gdk4",
+ "gio",
+ "glib",
+ "gtk4",
+ "gtk4-layer-shell",
+ "libc",
+ "niridesk-design",
+ "niridesk-ipc",
+ "niridesk-sys",
+ "niridesk-wayland",
+ "pango",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "zbus",
+]
+
+[[package]]
+name = "niridesk-stage"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "niridesk-design",
+ "niridesk-ipc",
+ "niridesk-wayland",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tracing",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-wlr",
+]
+
+[[package]]
+name = "niridesk-studio"
+version = "0.1.0"
+dependencies = [
+ "cairo-rs",
+ "gdk4",
+ "gio",
+ "glib",
+ "gtk4",
+ "libadwaita",
+ "niridesk-design",
+ "niridesk-ipc",
+ "niridesk-rgb",
+ "niridesk-sys",
+ "pango",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "zbus",
+]
+
+[[package]]
+name = "niridesk-sys"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "niridesk-ipc",
+ "niridesk-wallpaperd",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "zbus",
+]
+
+[[package]]
+name = "niridesk-wallpaperd"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "niridesk-design",
+ "niridesk-wayland",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-wlr",
+]
+
+[[package]]
+name = "niridesk-wayland"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-misc",
+ "wayland-protocols-wlr",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -833,233 +1060,6 @@ name = "scoped-tls"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e1cf6437eb19a8f4a6cc0f7dca544973b0b78843adbfeb3683d1a94a0024a294"
-
-[[package]]
-name = "selandia-capture"
-version = "0.1.0"
-dependencies = [
- "cairo-rs",
- "gdk4",
- "gio",
- "glib",
- "gtk4",
- "gtk4-layer-shell",
- "libc",
- "pango",
- "selandia-design",
- "selandia-wayland",
- "serde",
- "serde_json",
- "thiserror",
- "tracing",
-]
-
-[[package]]
-name = "selandia-ctl"
-version = "0.1.0"
-dependencies = [
- "libc",
- "selandia-design",
- "selandia-ipc",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "wayland-client",
- "wayland-protocols-misc",
- "wayland-protocols-wlr",
- "zbus",
-]
-
-[[package]]
-name = "selandia-design"
-version = "0.1.0"
-dependencies = [
- "gtk4",
- "serde",
- "thiserror",
-]
-
-[[package]]
-name = "selandia-greeter"
-version = "0.1.0"
-dependencies = [
- "cairo-rs",
- "gdk-pixbuf",
- "glib",
- "libc",
- "pango",
- "selandia-design",
- "selandia-ipc",
- "selandia-lock",
- "selandia-sys",
- "selandia-wayland",
- "serde",
- "serde_json",
- "thiserror",
- "tracing",
- "wayland-client",
- "wayland-protocols",
- "wayland-protocols-wlr",
-]
-
-[[package]]
-name = "selandia-ipc"
-version = "0.1.0"
-dependencies = [
- "bincode",
- "libc",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "selandia-lock"
-version = "0.1.0"
-dependencies = [
- "cairo-rs",
- "gdk-pixbuf",
- "glib",
- "libc",
- "pango",
- "selandia-design",
- "selandia-ipc",
- "selandia-sys",
- "selandia-wayland",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tracing",
- "wayland-client",
- "wayland-protocols",
-]
-
-[[package]]
-name = "selandia-rgb"
-version = "0.1.0"
-dependencies = [
- "libc",
- "selandia-design",
- "serde",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
-name = "selandia-shell"
-version = "0.1.0"
-dependencies = [
- "bincode",
- "cairo-rs",
- "gdk4",
- "gio",
- "glib",
- "gtk4",
- "gtk4-layer-shell",
- "libc",
- "pango",
- "selandia-design",
- "selandia-ipc",
- "selandia-sys",
- "selandia-wayland",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tracing",
- "zbus",
-]
-
-[[package]]
-name = "selandia-stage"
-version = "0.1.0"
-dependencies = [
- "libc",
- "selandia-design",
- "selandia-ipc",
- "selandia-wayland",
- "serde",
- "serde_json",
- "thiserror",
- "tracing",
- "wayland-client",
- "wayland-protocols",
- "wayland-protocols-wlr",
-]
-
-[[package]]
-name = "selandia-studio"
-version = "0.1.0"
-dependencies = [
- "cairo-rs",
- "gdk4",
- "gio",
- "glib",
- "gtk4",
- "libadwaita",
- "pango",
- "selandia-design",
- "selandia-ipc",
- "selandia-rgb",
- "selandia-sys",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tracing",
- "zbus",
-]
-
-[[package]]
-name = "selandia-sys"
-version = "0.1.0"
-dependencies = [
- "libc",
- "rusqlite",
- "selandia-ipc",
- "selandia-wallpaperd",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tracing",
- "zbus",
-]
-
-[[package]]
-name = "selandia-wallpaperd"
-version = "0.1.0"
-dependencies = [
- "libc",
- "selandia-design",
- "selandia-wayland",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tracing",
- "wayland-client",
- "wayland-protocols",
- "wayland-protocols-wlr",
-]
-
-[[package]]
-name = "selandia-wayland"
-version = "0.1.0"
-dependencies = [
- "libc",
- "thiserror",
- "tokio",
- "tracing",
- "wayland-client",
- "wayland-protocols",
- "wayland-protocols-misc",
- "wayland-protocols-wlr",
-]
 
 [[package]]
 name = "semver"

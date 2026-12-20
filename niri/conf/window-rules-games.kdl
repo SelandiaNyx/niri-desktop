@@ -1,4 +1,4 @@
-// Selandia Niri · Universal GPU-Agnostic Gaming & Launcher Window Rules
+// NiriDesk · Universal GPU-Agnostic Gaming & Launcher Window Rules
 // Responsibility: Universal fullscreen/VRR matching rules for Steam, Wine/Proton, launchers, and Waydroid.
 // Isolation boundary:
 //   - General fullscreen games default to on-demand VRR across AMD / NVIDIA / Intel.

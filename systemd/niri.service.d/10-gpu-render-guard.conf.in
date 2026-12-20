@@ -1,4 +1,4 @@
-# Selandia Nyx · niri.service GPU Render Guard Drop-in Template
+# NiriDesk · niri.service GPU Render Guard Drop-in Template
 # Responsibility: Invokes tools/niri-render-guard.sh before Niri parses config.kdl so multi-GPU
 #   PCIe shifts are reconciled in conf/render-guard.kdl before compositor initialization.
 # Boundary: Rendered by control.sh using literal substitution and systemd double-quote escaping.

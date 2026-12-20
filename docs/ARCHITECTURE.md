@@ -1,42 +1,42 @@
-# Selandia Nyx · 空间架构、All-in-One 控制面与模块化规范 (Architecture)
+# NiriDesk · 空间架构、All-in-One 控制面与模块化规范 (Architecture)
 
 > 关联治理与仓库地图：[../AGENTS.md](../AGENTS.md) · [FILE_MAP.md](FILE_MAP.md) · [../README.md](../README.md)
 
 ---
 
-## 1. 空间人机交互设计 (Nyx Spatial HCI)
+## 1. 空间人机交互设计 (NiriDesk Spatial HCI)
 
-面向任意 `x86_64` Arch Linux 桌面与多分辨率缩放工作流（全面兼容 `1.0×` / `1.25×` / `1.5×` / `2.0×` DPI 网格，其中 `3840×2160 @ 1.25×` 逻辑视口 `3072×1728` 为高刷 4K 校准参考基线），Selandia Nyx 采用四向自适应边缘侧栏与渐进式分层抽屉体系：
+面向任意 `x86_64` Arch Linux 桌面与多分辨率缩放工作流（全面兼容 `1.0×` / `1.25×` / `1.5×` / `2.0×` DPI 网格，其中 `3840×2160 @ 1.25×` 逻辑视口 `3072×1728` 为高刷 4K 校准参考基线），NiriDesk 采用四向自适应边缘侧栏与渐进式分层抽屉体系：
 
-1. **Spatial Glass v2 多段悬浮岛四向自适应侧栏 `Nyx Rail` (`selandia-rail*`)**：
-   - 默认采用 **多段分离式悬浮岛架构 (`RailStyle::FloatingIslands`)**：由 5 个独立合成器原生 `zwlr_layer_shell_v1` 表面组成（`selandia-rail` 导航与工作区岛、`selandia-rail-apps` 弹性运行应用岛、`selandia-rail-center` 居中时钟与动态活动岛、`selandia-rail-telemetry` 硬件遥测与 SNI 托盘岛、`selandia-rail-end` 系统控制岛），并支持通过 Studio Domain 1 或 `selandia-ctl rail-style` 随时无重建热切换至经典连续通栏模式 (`RailStyle::UnifiedSpine`)。
-   - **单一排他区与 100% 原始壁纸透出**：悬浮岛模式下仅由单边锚定的 `selandia-rail-center` 持有唯一 `auto_exclusive_zone_enable()`（精准预留 `rail_w + inset`），其余 4 岛均设 `exclusive_zone = -1` 避免 Niri 重复叠加排他区；岛间不存在任何透明宿主窗口，100% 透出未模糊的原始壁纸且鼠标点击直达壁纸/桌面；`niri/theme/theme.kdl` 以 `match namespace="^selandia-rail(-[a-z]+)?$"` 为每座岛单独应用硬件圆角裁剪、分层毛玻璃背景模糊与柔和空间阴影，并连同 `popups` 一并圆角毛玻璃化。
-   - **全屏宽自适应与细节微交互**：支持 `Left` / `Right` / `Top` / `Bottom` 四向即时重排与显示器热插拔自动重绑；通过 `GdkSurface::connect_layout` 动态跟踪岛屿主轴尺寸、按屏幕跨度预算限制运行应用岛最大图标数防止碰撞中央岛；工作区条带支持空工作区自动折叠为微点 (`.nyx-ws-dot`)、`110ms` 节流离散滚轮步进 (`UiEvent::StepWorkspace`)，音量按钮支持 `[0..=100]` / `[0..=150]` 滚轮调节，4 格遥测内嵌 `3px` Cairo 实时微仪表条（`telemetry.rs` `set_content_height(3)`，规范/注释目标 `2px`）并支持右键深跳 Studio。
+1. **Spatial Glass v2 多段悬浮岛四向自适应侧栏 `Spatial Rail` (`niridesk-rail*`)**：
+   - 默认采用 **多段分离式悬浮岛架构 (`RailStyle::FloatingIslands`)**：由 5 个独立合成器原生 `zwlr_layer_shell_v1` 表面组成（`niridesk-rail` 导航与工作区岛、`niridesk-rail-apps` 弹性运行应用岛、`niridesk-rail-center` 居中时钟与动态活动岛、`niridesk-rail-telemetry` 硬件遥测与 SNI 托盘岛、`niridesk-rail-end` 系统控制岛），并支持通过 Studio Domain 1 或 `niridesk-ctl rail-style` 随时无重建热切换至经典连续通栏模式 (`RailStyle::UnifiedSpine`)。
+   - **单一排他区与 100% 原始壁纸透出**：悬浮岛模式下仅由单边锚定的 `niridesk-rail-center` 持有唯一 `auto_exclusive_zone_enable()`（精准预留 `rail_w + inset`），其余 4 岛均设 `exclusive_zone = -1` 避免 Niri 重复叠加排他区；岛间不存在任何透明宿主窗口，100% 透出未模糊的原始壁纸且鼠标点击直达壁纸/桌面；`niri/theme/theme.kdl` 以 `match namespace="^niridesk-rail(-[a-z]+)?$"` 为每座岛单独应用硬件圆角裁剪、分层毛玻璃背景模糊与柔和空间阴影，并连同 `popups` 一并圆角毛玻璃化。
+   - **全屏宽自适应与细节微交互**：支持 `Left` / `Right` / `Top` / `Bottom` 四向即时重排与显示器热插拔自动重绑；通过 `GdkSurface::connect_layout` 动态跟踪岛屿主轴尺寸、按屏幕跨度预算限制运行应用岛最大图标数防止碰撞中央岛；工作区条带支持空工作区自动折叠为微点 (`.nd-ws-dot`)、`110ms` 节流离散滚轮步进 (`UiEvent::StepWorkspace`)，音量按钮支持 `[0..=100]` / `[0..=150]` 滚轮调节，4 格遥测内嵌 `3px` Cairo 实时微仪表条（`telemetry.rs` `set_content_height(3)`，规范/注释目标 `2px`）并支持右键深跳 Studio。
 2. **渐进式披露表面层级 (Progressive Disclosure)**：
-   - **Tier 0 (`Nyx Rail`)**：常驻核心状态、运行应用、系统托盘与边缘快速触发器。
-   - **Tier 1 (`AI Assistant Drawer` `selandia-ai` & `Quick Control Deck` `selandia-deck`)**：
-     - `selandia-ai` (`Mod+A`, `420px`)：跟随 `Nyx Rail` 停靠边锚定的原生 AI 助手抽屉（5 模块化实现），连接 SQLite 多轮对话历史与 OpenAI/Gemini/DeepSeek/Ollama 流式接口，支持附带剪贴板、系统状态与 **`gio::spawn_blocking` 离主线程零 PII 脱敏硬件诊断上下文芯片**（16 KiB 上限，调用 `generate_sanitized_diagnostic_report`）。
-     - `selandia-deck` (`Mod+Shift+A`, `384px`)：Quick Deck 2.0 提供 `100%/150%` 音量、麦克风静音胶囊、**可折叠 Per-App PipeWire 单应用混音器 (`per_app_mixer.rs`)**、DDC/CI 或内建背光亮度与夜览、Wi-Fi / 蓝牙内联展开、无线外设电量卡片、四档性能模式、原型/主题深浅切换、**MPRIS 2.0 进度条/多播放器/有界 CPU `MemoryTexture` (`LRU(4)`) 专辑封面**、**基于 `Instant` 的零空转番茄钟与 20-20-20 护眼计时胶囊 (`focus_timer.rs`，同步至 Rail 环境实时胶囊)**，以及一键 `OpenStudioCard` 深跳入口。
-     - **Tier 2 (`All-in-One Selandia Studio` · `selandia-studio`)**：`1120×760` 独立浮动窗口（`com.selandianyx.Studio`），左侧采用**图标分组导航栏**（系统总览 / 日常体验 / 连接与性能 / 系统与底层），长控制域全部拆分为可复用的 **`build_subtab_workspace` 页内分段子标签工作区**，全面覆盖全 OS 用户态与 `/etc` 系统级底层控制（`jump_cards_audited = 90`）：
-       - **Home (`Home` · 系统总览，默认落地页)**：整机状态总览、基于 7 层体检的**一键修复条**、**有界 `.pacnew`/`.pacsave` 注意力横幅**、**一键桌面场景模式 (`modes_card.rs`: Focus / Gaming / Presentation / Eco + 1-Click Undo 快照，联动 OSD 与最佳努力 `selandia-rgb`)**、无线外设电量修复条、2×4 常用快捷控制磁贴 + **4 磁贴实时子系统遥测条**与 2×2 快速直达工作台。
+   - **Tier 0 (`Spatial Rail`)**：常驻核心状态、运行应用、系统托盘与边缘快速触发器。
+   - **Tier 1 (`AI Assistant Drawer` `niridesk-ai` & `Quick Control Deck` `niridesk-deck`)**：
+     - `niridesk-ai` (`Mod+A`, `420px`)：跟随 `Spatial Rail` 停靠边锚定的原生 AI 助手抽屉（5 模块化实现），连接 SQLite 多轮对话历史与 OpenAI/Gemini/DeepSeek/Ollama 流式接口，支持附带剪贴板、系统状态与 **`gio::spawn_blocking` 离主线程零 PII 脱敏硬件诊断上下文芯片**（16 KiB 上限，调用 `generate_sanitized_diagnostic_report`）。
+     - `niridesk-deck` (`Mod+Shift+A`, `384px`)：Quick Deck 2.0 提供 `100%/150%` 音量、麦克风静音胶囊、**可折叠 Per-App PipeWire 单应用混音器 (`per_app_mixer.rs`)**、DDC/CI 或内建背光亮度与夜览、Wi-Fi / 蓝牙内联展开、无线外设电量卡片、四档性能模式、原型/主题深浅切换、**MPRIS 2.0 进度条/多播放器/有界 CPU `MemoryTexture` (`LRU(4)`) 专辑封面**、**基于 `Instant` 的零空转番茄钟与 20-20-20 护眼计时胶囊 (`focus_timer.rs`，同步至 Rail 环境实时胶囊)**，以及一键 `OpenStudioCard` 深跳入口。
+     - **Tier 2 (`All-in-One NiriDesk Studio` · `niridesk-studio`)**：`1120×760` 独立浮动窗口（`org.niridesk.Studio`），左侧采用**图标分组导航栏**（系统总览 / 日常体验 / 连接与性能 / 系统与底层），长控制域全部拆分为可复用的 **`build_subtab_workspace` 页内分段子标签工作区**，全面覆盖全 OS 用户态与 `/etc` 系统级底层控制（`jump_cards_audited = 90`）：
+       - **Home (`Home` · 系统总览，默认落地页)**：整机状态总览、基于 7 层体检的**一键修复条**、**有界 `.pacnew`/`.pacsave` 注意力横幅**、**一键桌面场景模式 (`modes_card.rs`: Focus / Gaming / Presentation / Eco + 1-Click Undo 快照，联动 OSD 与最佳努力 `niridesk-rgb`)**、无线外设电量修复条、2×4 常用快捷控制磁贴 + **4 磁贴实时子系统遥测条**与 2×2 快速直达工作台。
      - **Domain 1 (`Appearance`，4 分段子标签：主题与配色 / 侧栏、语言与动效 / 字体、图标与生态同步 / 系统身份、账户与登录)**：3 原型与 18 套 WCAG AAA 预设、4 向侧栏与纯净中英切换、**Fontconfig UI/等宽/Nerd Font 字体 + XDG 图标 + 光标主题大小 (`conf/input.kdl` + GTK `settings.ini` + `gsettings`)**、9 目标跨生态同步、系统身份 / RFC-1123 主机名 / NTP / 双时区及账户 `chsh` + 一键同步 `greetd` 登录壁纸。
      - **Domain 2 (`Wallpapers`，4 分段子标签：壁纸画廊 / 画面与交互参数 / 播放列表与定时 / 多屏分配与智能策略)**：本地 SHA-256 去重 + Steam Workshop `431960` 画廊（96 缩略图 LRU）、动态场景 `project.json` 参数、播完 EOF/定时/防重复洗牌播放列表、**动态多屏逐显示器壁纸与填充覆盖 (`outputs.<connector>`)** 及全屏智能暂停静音。
      - **Domain 3 (`DisplayInput`，5 分段子标签：显示与画布 / 亮度与护眼 / 布局与动效 / 输入与硬件设备 / 默认应用与灯效)**：Cairo 多显示器空间画布（10s 自动回退）、DDC/CI 与内建背光/硬件夜览、Niri 平铺与动效、**`/proc/bus/input/devices` 输入硬件检测器 + `Fcitx5` 实时诊断与重启**、4 核心 + 5 扩展 XDG MIME 默认应用、主板 ARGB / Razer 无线鼠标外设控制。
-     - **Domain 4 (`AudioCapture`，4 分段子标签：设备与配置文件 / 混音与防爆音护盾 / 截图与硬件录屏 / 识字与取色历史)**：PipeWire 路由与 `150%` 增益、**声卡配置文件与蓝牙编码切换（`LDAC`/`aptX`/`AAC`/`SBC-XQ`/`SBC`/`HFP`）**、**隔离 PipeWire WebRTC 回声消除/降噪 (`52-selandia-echo-cancel.conf`) 与 `EasyEffects` 检测**、安全 `512` 游戏量子 + 高采样率 USB (`>= 96 kHz`) / Wine 防爆音护盾、混音器、原生截图/录屏、离线 OCR 与 24 色取色板。
-     - **Domain 5 (`NetworkRemote`，4 分段子标签：网络与连接 / VPN、代理与 Hosts / 蓝牙与设备 / 远程与门户)**：Wi-Fi、活跃接口与 5 档 DNS 预设、**NetworkManager 已保存配置管理**、**WireGuard 隧道与 NM VPN**、**隔离代理 `~/.config/environment.d/60-selandia-proxy.conf`**、**可视化 `/etc/hosts` 隔离区块 (`# BEGIN SELANDIA HOSTS`)**、BlueZ 蓝牙与电量、`sshd`/`tailscaled` Polkit 启停与 `XDG Portal` 重启。
+     - **Domain 4 (`AudioCapture`，4 分段子标签：设备与配置文件 / 混音与防爆音护盾 / 截图与硬件录屏 / 识字与取色历史)**：PipeWire 路由与 `150%` 增益、**声卡配置文件与蓝牙编码切换（`LDAC`/`aptX`/`AAC`/`SBC-XQ`/`SBC`/`HFP`）**、**隔离 PipeWire WebRTC 回声消除/降噪 (`52-niridesk-echo-cancel.conf`) 与 `EasyEffects` 检测**、安全 `512` 游戏量子 + 高采样率 USB (`>= 96 kHz`) / Wine 防爆音护盾、混音器、原生截图/录屏、离线 OCR 与 24 色取色板。
+     - **Domain 5 (`NetworkRemote`，4 分段子标签：网络与连接 / VPN、代理与 Hosts / 蓝牙与设备 / 远程与门户)**：Wi-Fi、活跃接口与 5 档 DNS 预设、**NetworkManager 已保存配置管理**、**WireGuard 隧道与 NM VPN**、**隔离代理 `~/.config/environment.d/60-niridesk-proxy.conf`**、**可视化 `/etc/hosts` 隔离区块 (`# BEGIN NIRIDESK HOSTS`)**、BlueZ 蓝牙与电量、`sshd`/`tailscaled` Polkit 启停与 `XDG Portal` 重启。
      - **Domain 6 (`PerformanceGaming`，5 分段子标签：性能与调度 / 监控与传感器 / 游戏与绑核 / 任务管理器 / 外设与电源)**：4 档性能模式 + 实时 `sched_ext`/`scx` 调度器热切换 + CPU 调速器/EPP/睿频控制；CPU+GPU 实时波形 + GPU PCIe/ReBAR/Vulkan/VA-API 硬件深度 + **零子进程网络 RX/TX 与物理盘 Read/Write + IOPS 双波形 (`io_monitor.rs`)** + 全系统 `hwmon` 温度与风扇 RPM 矩阵 + **可检索 PCIe/IOMMU/USB 设备树与一键复制零 PII 脱敏诊断报告 (`device_tree_ui.rs`)**；MangoHud 4 预设 + 多厂商核显/独显单应用路由、P/E/HT/Waydroid 绑核与 **统一单应用启动配方 (`GameMode`/`MangoHud`/`Force Wayland`/`custom_env` 写入 `app_launch_profiles.json`)**；2s 实时 `/proc` 与 GPU 任务管理器（含 **零特权单进程 Disk I/O、有界 `/proc/<pid>/fd` 与 TCP/UDP 套接字检视**）；无线外设电量中心 + USB 防休眠断连 + 笔记本电池充电上限 + `logind` 电源键/合盖策略。
-     - **Domain 7 (`StorageServices`，4 分段子标签：磁盘与内存优化 / 内核引导与快照 / 系统服务与定时任务 / 实时系统日志)**：磁盘/NVMe/UDisks2 + **物理盘 SMART/NVMe 健康与只读 `/etc/fstab` 检验** + 可视化 ZRAM 隔离 drop-in (`/etc/systemd/zram-generator.conf.d/50-selandia.conf`) 与 `systemd-oomd`/`fstrim.timer` 维护开关 + 缓存清理；GRUB/`systemd-boot` 内核切换 + Snapper 一键创建快照；User+System Polkit Systemd 管理 + **User+System `.timer` 定时任务管理与立即触发** + `systemd-analyze` 启动分析；`journalctl` 实时日志。
+     - **Domain 7 (`StorageServices`，4 分段子标签：磁盘与内存优化 / 内核引导与快照 / 系统服务与定时任务 / 实时系统日志)**：磁盘/NVMe/UDisks2 + **物理盘 SMART/NVMe 健康与只读 `/etc/fstab` 检验** + 可视化 ZRAM 隔离 drop-in (`/etc/systemd/zram-generator.conf.d/50-niridesk.conf`) 与 `systemd-oomd`/`fstrim.timer` 维护开关 + 缓存清理；GRUB/`systemd-boot` 内核切换 + Snapper 一键创建快照；User+System Polkit Systemd 管理 + **User+System `.timer` 定时任务管理与立即触发** + `systemd-analyze` 启动分析；`journalctl` 实时日志。
      - **Domain 8 (`PackagesSecurity`，5 分段子标签：精选软件商店 / 仓库与滚更 / 已装软件与自启 / 防火墙与端口 / 容器与虚拟化)**：6 大类 32 款精选 GUI 软件商店；更新前自动 Snapper 快照安全 `pacman -Syu`（内置 **38 项核心受保护包护盾** `PROTECTED_CORE_PACKAGES`）+ 实时 Arch/AUR 搜索 + **Arch `/etc/pacman.d/mirrorlist` 有界延迟测速与 Polkit 一键重排**；已装应用统一控制、XDG 自启与 **内置 Flatseal 风格 Flatpak 应用管理及可视化沙箱权限治理 (`flatpak override --user`)**；主机防火墙（支持 `UFW` 与 `firewalld` `--remove-port` 删除）+ 实时监听端口与进程归属表 + 端口规则增删；Docker/Podman/Waydroid/Libvirt Polkit 控制 + **实时 Docker/Podman 容器启停重启、80 行脱敏日志及 Waydroid Android 子应用启动器**。
      - **Domain 9 (`NotificationsKeybinds`，3 分段子标签：通知规则与历史 / 快捷键管理与矩阵 / 应用窗口规则)**：单应用通知正则/紧急度规则 CRUD、**SQLite 通知历史与实时测试通知发送**、可视化自定义 Niri 快捷键管理器（冲突检测后隔离写回 `conf/custom-binds.kdl`）、可搜索全局快捷键矩阵、**可视化 Niri 应用窗口规则构建器（校验后隔离写入 `conf/custom-window-rules.kdl`）**。
-     - **Domain 10 (`ConfigsAudit`，4 分段子标签：内核与模块调优 / 全系统配置编辑 / 健康体检与 Pacnew / 备份与出厂重置)**：THP `madvise` / `sysctl` / `pacman.conf` 快速调优 + 零子进程 `/proc/modules` 浏览器与隔离 `modules-load.d`/`modprobe.d` 黑名单治理 + **隔离用户会话环境变量编辑器 (`~/.config/environment.d/61-selandia-user-env.conf`)**；全 OS 三分类配置编辑器（全面纳管 Wave 1–6 隔离 drop-in，含 Polkit 编辑 `/etc`、统一 Diff、校验、备份与撤销）；深化 Layer 6/7 的 7 层健康体检 + Arch `.pacnew`/`.pacsave` 扫描与 Polkit 事务合并/清理；KDL 快照、两步出厂恢复、本地 `.bak` 归档浏览清理与 **防 Tar-Slip 便携式 `.tar.gz` 跨机迁移配置包导出/预览/导入**。
-     - 后台异步探测统一经由 `DomainCoordinator::spawn_scoped` 执行代际防陈旧与弱引用自动取消；`Ctrl+K` 全局搜索、Omni-Ray `>` 与 `selandia-ctl studio <tab> --card <id>` 统一通过 `register_card_in_subtab` 与单实例激活自动切换目标子标签后再滚动并高亮目标卡片。
+     - **Domain 10 (`ConfigsAudit`，4 分段子标签：内核与模块调优 / 全系统配置编辑 / 健康体检与 Pacnew / 备份与出厂重置)**：THP `madvise` / `sysctl` / `pacman.conf` 快速调优 + 零子进程 `/proc/modules` 浏览器与隔离 `modules-load.d`/`modprobe.d` 黑名单治理 + **隔离用户会话环境变量编辑器 (`~/.config/environment.d/61-niridesk-user-env.conf`)**；全 OS 三分类配置编辑器（全面纳管 Wave 1–6 隔离 drop-in，含 Polkit 编辑 `/etc`、统一 Diff、校验、备份与撤销）；深化 Layer 6/7 的 7 层健康体检 + Arch `.pacnew`/`.pacsave` 扫描与 Polkit 事务合并/清理；KDL 快照、两步出厂恢复、本地 `.bak` 归档浏览清理与 **防 Tar-Slip 便携式 `.tar.gz` 跨机迁移配置包导出/预览/导入**。
+     - 后台异步探测统一经由 `DomainCoordinator::spawn_scoped` 执行代际防陈旧与弱引用自动取消；`Ctrl+K` 全局搜索、Omni-Ray `>` 与 `niridesk-ctl studio <tab> --card <id>` 统一通过 `register_card_in_subtab` 与单实例激活自动切换目标子标签后再滚动并高亮目标卡片。
    - **瞬时交互与状态浮层 (`Omni-Ray` / `Notifications` / `Toast` / `Micro-OSD` / `Power` / `Polkit`)**：
      - 所有快捷键唤起的交互浮层统一使用 `KeyboardMode::Exclusive` + `present()` + 初始焦点锁定，关闭时立即切回 `KeyboardMode::None`；`QuickDeck`、`AiDrawer` 与 `Notifications` 抽屉外层 `GtkRevealer` 统一采用 `Crossfade` 过渡以避免动画期 Wayland dmabuf 重分配抖动。
-     - `selandia-osd`：`Layer::Overlay` + `KeyboardMode::None` + **`0×0` 空 `cairo::Region` 输入区域**（配合启动期 `MicroOsdSurface` 样本预热及 `20×20` 取色对比环），鼠标点击 100% 穿透、键盘焦点永不丢失。
-     - `selandia-osd|toast|notifications|omniray|polkit|ai|deck`：在 Niri `layer-rules.kdl`（静态结构与隐私规则）中统一声明 `block-out-from "screencast"`，动态圆角/阴影/模糊令牌由 `theme.kdl` 独占管理，录屏与屏幕共享时自动隐蔽敏感浮层。
+     - `niridesk-osd`：`Layer::Overlay` + `KeyboardMode::None` + **`0×0` 空 `cairo::Region` 输入区域**（配合启动期 `MicroOsdSurface` 样本预热及 `20×20` 取色对比环），鼠标点击 100% 穿透、键盘焦点永不丢失。
+     - `niridesk-osd|toast|notifications|omniray|polkit|ai|deck`：在 Niri `layer-rules.kdl`（静态结构与隐私规则）中统一声明 `block-out-from "screencast"`，动态圆角/阴影/模糊令牌由 `theme.kdl` 独占管理，录屏与屏幕共享时自动隐蔽敏感浮层。
      - **Omni-Ray 2.0、剪贴板 2.0 与智能通知中心 2.0**：`Omni-Ray` 后台每 20 秒增量检测 XDG `.desktop` 目录变更并经 `BoundedIconCache` (256 上限) 管理图标；支持前缀路由（`:` 350+ 双语表情/颜文字 `omniray_emoji.rs`、`;` 故障隔离片段 `omniray_snippets.rs`、`.` 有界异步 `$HOME` 文件快跳 `power_modes.rs`、`!` UID 过滤 `/proc` 进程管理、Unix 时间戳/时区求值、模糊窗口切换 `Ctrl+W` 关闭）、剪贴板 2.0（`Ctrl+P` 固定、`All/Pinned/Text/Links/Images` 分类过滤、异步内联 `tesseract` 图片 OCR 与安全本地粘贴转换 `clipboard_ops.rs`），以及 **`>` 命令面板（21 项即时 OS 动作含 5 项桌面模式直切 + 88 项 Studio 设置项）**；`NotificationDrawer`（`surfaces/notifications/{mod,grouping,otp_extract,dnd_schedule,tests}.rs`）支持应用折叠堆叠、双语 2FA/OTP 一键复制胶囊（限宽/限行 Toast 与 UTF-8 全角空白安全有界扫描消除 120ms 绘制阻塞）、定时 DND 贪睡与静默时段手动覆盖锁存、一键静音应用与 `Ctrl+F` 检索。
-   - **守护进程、Wayland 帧安全与 Systemd 应用隔离**：`selandia-shell.service` 运行于 `Slice=session.slice` 并配置 `Environment=MALLOC_ARENA_MAX=2`（已移除未用的 `libadwaita` 依赖），启用 `ConditionEnvironment=WAYLAND_DISPLAY` + `ConditionEnvironment=NIRI_SOCKET`、`KillMode=process` + `OOMPolicy=continue` 与 `Restart=on-failure` (`StartLimitBurst=5`/`30s`)；`surfaces_lifecycle.rs` 在隐藏浮层前通过 `surface_is_frame_preparing`/`surface_has_incomplete_frame`/`pending_unmaps` 等待帧时钟完成提交，延后至下一 idle 回合清空 `wl_region` 输入掩码，并在 unmap `350ms` 后对空闲浮层、OSD 与 Toast 执行 `WidgetExt::unrealize` + `malloc_trim(0)` 回收 EGL 交换链与 DMA-BUF；`audio.rs` 关闭订阅时同步回收 `pactl subscribe` 子进程杜绝 cgroup 孤儿泄漏；通过 Omni-Ray / Dock / Quick Deck / Studio 启动的桌面应用以及 `selandia-shell` 拉起的 `selandia-studio` 均经 `systemd-run --user --scope --slice=app.slice --quiet --collect` 隔离运行，重启或重载 `selandia-shell` 绝不误杀用户应用与控制中心。
-   - **门户路由与通用多卡/APU 合成规则**：`portals/niri-portals.conf` 优先路由 `xdg-desktop-portal-gnome` 并显式固定 **`org.freedesktop.impl.portal.FileChooser=gtk;`**（保留 `wlr`/`gtk` 回退，保障无 Nautilus 的 `minimal` 安装可用）；`appearance.kdl` 与 `theme.kdl` 同步 18 预设配色 `insert-hint` 渐变与毛玻璃参数（默认值 `appearance.kdl`：`noise 0.018; saturation 1.16`；预设生成 `theme.kdl`：`saturation 1.18; noise 0.016`），`windows.kdl` 与 `window-rules-games.kdl` 声明通用跨显卡游戏与桌面窗口规则；`hardware.rs`（含 `amdgpu` `drm-engine-*`/`gpu_busy_percent`/`pp_dpm_sclk` 与有界 `nvidia-smi` `800ms`/`8KiB` 回退）、`apps_and_store/launch_spec.rs`、`niri/scripts/gpu-run`（专有 NVIDIA offload 省略 `DRI_PRIME`）与 `tools/niri-render-guard.sh`（后二者共同 `source` **`tools/lib-gpu-topology.sh`**）统一采用通用多厂商 GPU 与 AMD Ryzen APU 拓扑探测；特定驱动规避（如 Intel `xe` EBUSY VRR workaround）**无硬编码个人游戏名单**，仅在检测到主卡为 `xe`、未设 `SELANDIA_DISABLE_XE_VRR_QUIRK=1` 且存在可选 `conf/xe-vrr-matches.conf`（模板见 `xe-vrr-matches.conf.example`）时经 `niri validate` 后注入 git-ignore 的 `conf/render-guard.kdl`。
+   - **守护进程、Wayland 帧安全与 Systemd 应用隔离**：`niridesk-shell.service` 运行于 `Slice=session.slice` 并配置 `Environment=MALLOC_ARENA_MAX=2`（已移除未用的 `libadwaita` 依赖），启用 `ConditionEnvironment=WAYLAND_DISPLAY` + `ConditionEnvironment=NIRI_SOCKET`、`KillMode=process` + `OOMPolicy=continue` 与 `Restart=on-failure` (`StartLimitBurst=5`/`30s`)；`surfaces_lifecycle.rs` 在隐藏浮层前通过 `surface_is_frame_preparing`/`surface_has_incomplete_frame`/`pending_unmaps` 等待帧时钟完成提交，延后至下一 idle 回合清空 `wl_region` 输入掩码，并在 unmap `350ms` 后对空闲浮层、OSD 与 Toast 执行 `WidgetExt::unrealize` + `malloc_trim(0)` 回收 EGL 交换链与 DMA-BUF；`audio.rs` 关闭订阅时同步回收 `pactl subscribe` 子进程杜绝 cgroup 孤儿泄漏；通过 Omni-Ray / Dock / Quick Deck / Studio 启动的桌面应用以及 `niridesk-shell` 拉起的 `niridesk-studio` 均经 `systemd-run --user --scope --slice=app.slice --quiet --collect` 隔离运行，重启或重载 `niridesk-shell` 绝不误杀用户应用与控制中心。
+   - **门户路由与通用多卡/APU 合成规则**：`portals/niri-portals.conf` 优先路由 `xdg-desktop-portal-gnome` 并显式固定 **`org.freedesktop.impl.portal.FileChooser=gtk;`**（保留 `wlr`/`gtk` 回退，保障无 Nautilus 的 `minimal` 安装可用）；`appearance.kdl` 与 `theme.kdl` 同步 18 预设配色 `insert-hint` 渐变与毛玻璃参数（默认值 `appearance.kdl`：`noise 0.018; saturation 1.16`；预设生成 `theme.kdl`：`saturation 1.18; noise 0.016`），`windows.kdl` 与 `window-rules-games.kdl` 声明通用跨显卡游戏与桌面窗口规则；`hardware.rs`（含 `amdgpu` `drm-engine-*`/`gpu_busy_percent`/`pp_dpm_sclk` 与有界 `nvidia-smi` `800ms`/`8KiB` 回退）、`apps_and_store/launch_spec.rs`、`niri/scripts/gpu-run`（专有 NVIDIA offload 省略 `DRI_PRIME`）与 `tools/niri-render-guard.sh`（后二者共同 `source` **`tools/lib-gpu-topology.sh`**）统一采用通用多厂商 GPU 与 AMD Ryzen APU 拓扑探测；特定驱动规避（如 Intel `xe` EBUSY VRR workaround）**无硬编码个人游戏名单**，仅在检测到主卡为 `xe`、未设 `NIRIDESK_DISABLE_XE_VRR_QUIRK=1` 且存在可选 `conf/xe-vrr-matches.conf`（模板见 `xe-vrr-matches.conf.example`）时经 `niri validate` 后注入 git-ignore 的 `conf/render-guard.kdl`。
 
 ---
 
@@ -44,19 +44,19 @@
 
 | 类别 | Crate | 职责 |
 | :--- | :--- | :--- |
-| 核心库 (4) | `selandia-ipc` | `b"SN"` 8 字节帧头小端序双编码（Bincode / JSON）Unix Socket 协议（含 `SetRailStyle` 与 `OpenStudioCard` 深跳转总线）+ **`stage.rs` (`selandia-stage` 零 `tokio` NDJSON IPC 协议：`LoadWallpaper`/`SetDisplayPrefs`/`SetTheme`/`SetWindowAdjacent`/`ColorFieldUpdated`)** |
-| 核心库 (4) | `selandia-design` | 18 预设 × 深浅（`108` 态 × 2 矩阵 + 极端毛玻璃校验）、`css_flatten` GTK 4.12 静态展平 CSS、3 级 WCAG AAA + `apca` `|Lc|` 对比度护盾、`color_field/` 壁纸动态色场 + `ColorFieldDamper` + 自适应 `edge_luma_p95` 遮罩 + 共享 SHA-256 缓存 + 8 情绪变体、**`stage_uniforms.rs`（256 B `std140` `ThemeUniformBlock`、强制 `adaptive_fade` 与 `StageUiResidencePolicy`）**、`.nyxtheme` 主题包 (`theme_pack.rs`)、本地时钟与 NOAA 太阳昼夜调度 (`day_night_schedule.rs`)、持久化 `hue_nudge_deg`/`chroma_scale` 与模块化 `writers/`（31 文件双极性跨生态同步器） |
-| 核心库 (4) | `selandia-sys` | Niri IPC、安全与提权原语（**`fs_safe.rs`** & **`polkit.rs`**）、模块化 `system_ops/`、`wallpaper_engine/`、`apps_and_store/` 与 `app_store_and_netsec/`、全系统深度控制后端（`flatpak_containers`/`device_tree`/`arch_mirrors_bundle`/`resource_io`/`arch_maintenance`/`audio_profiles`/`desktop_appearance`/`input_devices`/`net_advanced`/`timers_smart`/`window_rules`/`deep_kernel`/`hardware_control`/`audio_guard`/`autostart`/`kernel_tunables`/`net_control`/`process_ctrl`/`system_identity`/`systemd_ctrl`）、通用多厂商 GPU/APU 遥测与分流、D-Bus/SNI、壁纸/截图编排与深化 7 层健康体检 |
-| 核心库 (4) | `selandia-wayland` | 纯 Rust Wayland 协议层（剪贴板、虚拟键鼠、空闲抑制、Gamma 色温、背景模糊、`zwlr_screencopy_manager_v1`、**`zwp_linux_dmabuf_v1`、`wp_presentation` 与无唤醒 `dmabuf_device.rs`**） |
-| 原生组件 (9) | `selandia-shell` | 常驻空间桌面守护进程（零 `libadwaita` 依赖、惰性 `LRU(2)` CSS、`350ms` 空闲浮层 `unrealize` + 零 `unsafe` `GdkGLContext` DMA-BUF 三步回收；7 子模块 `backend/` + 8 子模块 `daemon/` + 模块化 `surfaces/{rail[9 含 islands.rs],quick_deck,omniray,ai_drawer}/` 等） |
-| 原生组件 (9) | `selandia-studio` | All-in-One 11 页（`Home` 系统总览 + 10 大全模块化控制域分段子标签工作区）GTK4/Libadwaita 全系统控制中枢（`com.selandianyx.Studio`） |
-| 原生组件 (9) | `selandia-ctl` | `<0.5ms` Unix Socket CLI 控制器（含 `windows`/`commands`/`theme-toggle`/`night-light-toggle`/`mode`、`rail-style` 与 `studio <tab> --card <id>`）、原生 `bash`/`fish`/`zsh` 补全 (`completions.rs`) 与模块化 **10 子模块 `src/monkey/`**（含 Stage 1B、Stage 5A 与 Wave 2–5 探针） |
-| 原生组件 (9) | `selandia-lock` | 原生 `ext-session-lock-v1` + `libpam` 会话锁屏（已移除未用 `gtk4`/`gdk4` 改用 `gdk-pixbuf`，内置 MPRIS 正在播放/多电池/Caps-Lock-XKB `media_status.rs`） |
-| 原生组件 (9) | `selandia-wallpaperd` | 原生 `zwlr_layer_shell_v1` + `libmpv` FFI + `EGL/GLES 3.2` 动态壁纸守护进程（含防重复洗牌 `ShuffleDeck` 与多屏同步协同） |
-| 原生组件 (9) | `selandia-stage` | **Phase 2 零 GTK / 零 `libmpv` / 零 `tiny-skia` 单 `EGL/GLES 3.2` 光学舞台**（`1.35 MiB`，支持 `--role wallpaper|full` 与 `$XDG_RUNTIME_DIR/selandia-stage.sock` 非阻塞 IPC：实机接管 4K 静态壁纸 + 1/4 Dual-Kawase + `64×36` 异步 PBO `ColorFieldUpdated` + 解析弹簧 + Niri 窗口贴边强制 `adaptive_fade` Squircle Snell + 扫描线圆角模糊 + `main_device` 显式验卡 + 强制 `eglSwapInterval(0)` / 每表面 `wl_surface::frame` + 被动 PipeWire FFT） |
-| 原生组件 (9) | `selandia-greeter` | 原生 Wayland `greetd` 登录界面（已移除未用 `gtk4`/`gdk4` 改用 `gdk-pixbuf`，内置动态多电池徽章 `power_badge.rs`） |
-| 原生组件 (9) | `selandia-capture` | 原生 `zwlr_screencopy_manager_v1` 截图、磁吸选区、矢量标注、Pin-to-Screen 悬浮贴图 (`pin_window.rs`) 与异步离线二维码/OCR (`qr_scan.rs`) |
-| 原生组件 (9) | `selandia-rgb` | 零常驻纯 Rust `hidraw` ARGB 灯效（Track 1B 动态主题同步与 `rgb mode`）与 Razer HyperSpeed 鼠标控制器 |
+| 核心库 (4) | `niridesk-ipc` | `b"ND"` 8 字节帧头小端序双编码（Bincode / JSON）Unix Socket 协议（含 `SetRailStyle` 与 `OpenStudioCard` 深跳转总线）+ **`stage.rs` (`niridesk-stage` 零 `tokio` NDJSON IPC 协议：`LoadWallpaper`/`SetDisplayPrefs`/`SetTheme`/`SetWindowAdjacent`/`ColorFieldUpdated`)** |
+| 核心库 (4) | `niridesk-design` | 18 预设 × 深浅（`108` 态 × 2 矩阵 + 极端毛玻璃校验）、`css_flatten` GTK 4.12 静态展平 CSS、3 级 WCAG AAA + `apca` `|Lc|` 对比度护盾、`color_field/` 壁纸动态色场 + `ColorFieldDamper` + 自适应 `edge_luma_p95` 遮罩 + 共享 SHA-256 缓存 + 8 情绪变体、**`stage_uniforms.rs`（256 B `std140` `ThemeUniformBlock`、强制 `adaptive_fade` 与 `StageUiResidencePolicy`）**、`.ndtheme` 主题包 (`theme_pack.rs`)、本地时钟与 NOAA 太阳昼夜调度 (`day_night_schedule.rs`)、持久化 `hue_nudge_deg`/`chroma_scale` 与模块化 `writers/`（31 文件双极性跨生态同步器） |
+| 核心库 (4) | `niridesk-sys` | Niri IPC、安全与提权原语（**`fs_safe.rs`** & **`polkit.rs`**）、模块化 `system_ops/`、`wallpaper_engine/`、`apps_and_store/` 与 `app_store_and_netsec/`、全系统深度控制后端（`flatpak_containers`/`device_tree`/`arch_mirrors_bundle`/`resource_io`/`arch_maintenance`/`audio_profiles`/`desktop_appearance`/`input_devices`/`net_advanced`/`timers_smart`/`window_rules`/`deep_kernel`/`hardware_control`/`audio_guard`/`autostart`/`kernel_tunables`/`net_control`/`process_ctrl`/`system_identity`/`systemd_ctrl`）、通用多厂商 GPU/APU 遥测与分流、D-Bus/SNI、壁纸/截图编排与深化 7 层健康体检 |
+| 核心库 (4) | `niridesk-wayland` | 纯 Rust Wayland 协议层（剪贴板、虚拟键鼠、空闲抑制、Gamma 色温、背景模糊、`zwlr_screencopy_manager_v1`、**`zwp_linux_dmabuf_v1`、`wp_presentation` 与无唤醒 `dmabuf_device.rs`**） |
+| 原生组件 (9) | `niridesk-shell` | 常驻空间桌面守护进程（零 `libadwaita` 依赖、惰性 `LRU(2)` CSS、`350ms` 空闲浮层 `unrealize` + 零 `unsafe` `GdkGLContext` DMA-BUF 三步回收；7 子模块 `backend/` + 8 子模块 `daemon/` + 模块化 `surfaces/{rail[9 含 islands.rs],quick_deck,omniray,ai_drawer}/` 等） |
+| 原生组件 (9) | `niridesk-studio` | All-in-One 11 页（`Home` 系统总览 + 10 大全模块化控制域分段子标签工作区）GTK4/Libadwaita 全系统控制中枢（`org.niridesk.Studio`） |
+| 原生组件 (9) | `niridesk-ctl` | `<0.5ms` Unix Socket CLI 控制器（含 `windows`/`commands`/`theme-toggle`/`night-light-toggle`/`mode`、`rail-style` 与 `studio <tab> --card <id>`）、原生 `bash`/`fish`/`zsh` 补全 (`completions.rs`) 与模块化 **10 子模块 `src/monkey/`**（含 Stage 1B、Stage 5A 与 Wave 2–5 探针） |
+| 原生组件 (9) | `niridesk-lock` | 原生 `ext-session-lock-v1` + `libpam` 会话锁屏（已移除未用 `gtk4`/`gdk4` 改用 `gdk-pixbuf`，内置 MPRIS 正在播放/多电池/Caps-Lock-XKB `media_status.rs`） |
+| 原生组件 (9) | `niridesk-wallpaperd` | 原生 `zwlr_layer_shell_v1` + `libmpv` FFI + `EGL/GLES 3.2` 动态壁纸守护进程（含防重复洗牌 `ShuffleDeck` 与多屏同步协同） |
+| 原生组件 (9) | `niridesk-stage` | **Phase 2 零 GTK / 零 `libmpv` / 零 `tiny-skia` 单 `EGL/GLES 3.2` 光学舞台**（`1.35 MiB`，支持 `--role wallpaper|full` 与 `$XDG_RUNTIME_DIR/niridesk-stage.sock` 非阻塞 IPC：实机接管 4K 静态壁纸 + 1/4 Dual-Kawase + `64×36` 异步 PBO `ColorFieldUpdated` + 解析弹簧 + Niri 窗口贴边强制 `adaptive_fade` Squircle Snell + 扫描线圆角模糊 + `main_device` 显式验卡 + 强制 `eglSwapInterval(0)` / 每表面 `wl_surface::frame` + 被动 PipeWire FFT） |
+| 原生组件 (9) | `niridesk-greeter` | 原生 Wayland `greetd` 登录界面（已移除未用 `gtk4`/`gdk4` 改用 `gdk-pixbuf`，内置动态多电池徽章 `power_badge.rs`） |
+| 原生组件 (9) | `niridesk-capture` | 原生 `zwlr_screencopy_manager_v1` 截图、磁吸选区、矢量标注、Pin-to-Screen 悬浮贴图 (`pin_window.rs`) 与异步离线二维码/OCR (`qr_scan.rs`) |
+| 原生组件 (9) | `niridesk-rgb` | 零常驻纯 Rust `hidraw` ARGB 灯效（Track 1B 动态主题同步与 `rgb mode`）与 Razer HyperSpeed 鼠标控制器 |
 
 每个文件与子模块的详细职责边界及依赖关系见 [FILE_MAP.md](FILE_MAP.md)。
 
@@ -66,39 +66,39 @@
 
 | 协议 / 系统接口 | 版本 | 承载 Crate | 用途 |
 | :--- | :--- | :--- | :--- |
-| `zwlr_layer_shell_v1` | v5 | `selandia-shell` / `selandia-wallpaperd` / `selandia-capture` / `selandia-greeter` | 承载桌面空间图层、原生 GPU 壁纸层、冻结截图浮层与 `greetd` 登录层 |
-| `ext_session_lock_manager_v1` | v1 | `selandia-lock` | 合成器级安全锁屏（三缓冲 SHM、三角 PDF 抖动磨砂玻璃、磨砂错误胶囊、`--corner-profile`），热插拔自动补锁 |
-| `wp_fractional_scale_manager_v1` + `wp_viewporter` | v1 | `selandia-lock` / `selandia-greeter` / `selandia-wallpaperd` / `gtk4` | 任意小数缩放（如 `1.25×` / `1.5×`）下物理像素点对点锐利渲染 |
-| `zwlr_screencopy_manager_v1` + `zxdg_output_manager_v1` | v1–v3 | `selandia-wayland` / `selandia-capture` | 纯 Rust 合成器帧缓冲零子进程截图、变换校正与逻辑/物理裁剪 |
-| `ext_data_control_manager_v1` / `zwlr_data_control_manager_v1` | v1 / v2 | `selandia-wayland` | 事件驱动剪贴板捕获（16 MiB 上限，`O_NONBLOCK` 管道，自动过滤密码管理器隐私条目） |
-| `zwp_virtual_keyboard_manager_v1` | v1 | `selandia-wayland` / `selandia-ctl` | 剪贴板回车自动粘贴（终端 `Ctrl+Shift+V` / GUI `Ctrl+V`）及 Monkey 真实键盘控制门禁 |
-| `zwlr_virtual_pointer_manager_v1` | v2 | `selandia-wayland` / `selandia-ctl` | Monkey 自动化移动、点击与滚轮压测 |
-| `ext_idle_notifier_v1` + `zwp_idle_inhibit_manager_v1` | v2 / v1 | `selandia-wayland` | 锁屏 / 息屏 (`PowerOffMonitors`) / 挂起三级空闲定时器与常亮唤醒抑制 |
-| `zwlr_gamma_control_manager_v1` | v1 | `selandia-wayland` | `2500K–6500K` sRGB 感知色温硬件 Gamma LUT |
-| `ext_background_effect_manager_v1` | v1 | `selandia-wayland` & Niri KDL | Niri 26.04 原生合成器毛玻璃模糊 (`blur` + `xray`) |
-| `org.kde.StatusNotifierWatcher` + `com.canonical.dbusmenu` | SNI / v3 | `selandia-sys` / `selandia-shell` | 原生系统托盘宿主、ARGB32 图标解码、递归右键菜单与 `NameOwnerChanged` 生命周期管理 |
-| `$NIRI_SOCKET` JSON IPC | 26.04 | `selandia-sys` / `selandia-capture` | 解析 `{"Ok": ...}` 信封、`EventStream` 实时工作区/窗口列状态、取色、动态输出配置与磁吸窗口矩形 |
-| `$GREETD_SOCK` & Linux `hidraw` `ioctl` | v1 / `HIDIOC*` | `selandia-greeter` / `selandia-rgb` | `greetd` PAM 登录会话握手；非特权 `uaccess` 主板 ARGB 与 Razer 无线鼠标配置 |
+| `zwlr_layer_shell_v1` | v5 | `niridesk-shell` / `niridesk-wallpaperd` / `niridesk-capture` / `niridesk-greeter` | 承载桌面空间图层、原生 GPU 壁纸层、冻结截图浮层与 `greetd` 登录层 |
+| `ext_session_lock_manager_v1` | v1 | `niridesk-lock` | 合成器级安全锁屏（三缓冲 SHM、三角 PDF 抖动磨砂玻璃、磨砂错误胶囊、`--corner-profile`），热插拔自动补锁 |
+| `wp_fractional_scale_manager_v1` + `wp_viewporter` | v1 | `niridesk-lock` / `niridesk-greeter` / `niridesk-wallpaperd` / `gtk4` | 任意小数缩放（如 `1.25×` / `1.5×`）下物理像素点对点锐利渲染 |
+| `zwlr_screencopy_manager_v1` + `zxdg_output_manager_v1` | v1–v3 | `niridesk-wayland` / `niridesk-capture` | 纯 Rust 合成器帧缓冲零子进程截图、变换校正与逻辑/物理裁剪 |
+| `ext_data_control_manager_v1` / `zwlr_data_control_manager_v1` | v1 / v2 | `niridesk-wayland` | 事件驱动剪贴板捕获（16 MiB 上限，`O_NONBLOCK` 管道，自动过滤密码管理器隐私条目） |
+| `zwp_virtual_keyboard_manager_v1` | v1 | `niridesk-wayland` / `niridesk-ctl` | 剪贴板回车自动粘贴（终端 `Ctrl+Shift+V` / GUI `Ctrl+V`）及 Monkey 真实键盘控制门禁 |
+| `zwlr_virtual_pointer_manager_v1` | v2 | `niridesk-wayland` / `niridesk-ctl` | Monkey 自动化移动、点击与滚轮压测 |
+| `ext_idle_notifier_v1` + `zwp_idle_inhibit_manager_v1` | v2 / v1 | `niridesk-wayland` | 锁屏 / 息屏 (`PowerOffMonitors`) / 挂起三级空闲定时器与常亮唤醒抑制 |
+| `zwlr_gamma_control_manager_v1` | v1 | `niridesk-wayland` | `2500K–6500K` sRGB 感知色温硬件 Gamma LUT |
+| `ext_background_effect_manager_v1` | v1 | `niridesk-wayland` & Niri KDL | Niri 26.04 原生合成器毛玻璃模糊 (`blur` + `xray`) |
+| `org.kde.StatusNotifierWatcher` + `com.canonical.dbusmenu` | SNI / v3 | `niridesk-sys` / `niridesk-shell` | 原生系统托盘宿主、ARGB32 图标解码、递归右键菜单与 `NameOwnerChanged` 生命周期管理 |
+| `$NIRI_SOCKET` JSON IPC | 26.04 | `niridesk-sys` / `niridesk-capture` | 解析 `{"Ok": ...}` 信封、`EventStream` 实时工作区/窗口列状态、取色、动态输出配置与磁吸窗口矩形 |
+| `$GREETD_SOCK` & Linux `hidraw` `ioctl` | v1 / `HIDIOC*` | `niridesk-greeter` / `niridesk-rgb` | `greetd` PAM 登录会话握手；非特权 `uaccess` 主板 ARGB 与 Razer 无线鼠标配置 |
 
 ---
 
-## 4. IPC 双编码帧协议 (`selandia-ipc` & `selandia-wallpaperd`)
+## 4. IPC 双编码帧协议 (`niridesk-ipc` & `niridesk-wallpaperd`)
 
-- **主桌面端点 (`selandia-ipc`)**：`$XDG_RUNTIME_DIR/selandia-shell.sock`（Unix Domain Stream Socket，文件权限 `0600`）；支持 `SetRailStyle { style, show_telemetry }` 与 `OpenStudioCard { tab, card_id }`（经 `is_valid_studio_card_id` `^[a-z0-9_-]{1,64}$` 校验）串联 `Omni-Ray`、`Quick Deck`、`Nyx Rail`、`selandia-ctl` 与 `selandia-studio`。
-- **8 字节帧头 (`crates/selandia-ipc/src/framing.rs`)**：
-  - `bytes[0..2]`：2 字节魔数 **`b"SN"`** (`FRAME_MAGIC`)
+- **主桌面端点 (`niridesk-ipc`)**：`$XDG_RUNTIME_DIR/niridesk-shell.sock`（Unix Domain Stream Socket，文件权限 `0600`）；支持 `SetRailStyle { style, show_telemetry }` 与 `OpenStudioCard { tab, card_id }`（经 `is_valid_studio_card_id` `^[a-z0-9_-]{1,64}$` 校验）串联 `Omni-Ray`、`Quick Deck`、`Spatial Rail`、`niridesk-ctl` 与 `niridesk-studio`。
+- **8 字节帧头 (`crates/niridesk-ipc/src/framing.rs`)**：
+  - `bytes[0..2]`：2 字节魔数 **`b"ND"`** (`FRAME_MAGIC`)
   - `bytes[2]`：协议版本 `PROTOCOL_VERSION` (`1`)
   - `bytes[3]`：编码标志 `WireCodec`（`1 = Bincode`，`2 = Json`）
   - `bytes[4..8]`：**小端序 `u32`** 负载字节长度（`MAX_FRAME_BYTES = 8 MiB`；`Bincode` 启用 `.reject_trailing_bytes()` 拒收尾随垃圾字节；异步读取从 `64 KiB` 渐进扩容防恶意帧头 OOM）
-- **性能特征**：`selandia-ctl` 使用单线程 `current_thread` Tokio 运行时与默认 `Bincode` 编码，单次 CLI 启动 + Unix Socket 往返中位耗时 **`< 0.5 ms`**。
-- **壁纸守护进程端点 (`selandia-wallpaperd`)**：`$XDG_RUNTIME_DIR/selandia-wallpaperd.sock`（模式 `0600`），采用轻量 NDJSON 请求/事件协议（`load`、`set_paused`、`set_audio`、`set_speed`、`set_fit_mode`、`set_layer`、`subscribe`、`video_eof`）。
+- **性能特征**：`niridesk-ctl` 使用单线程 `current_thread` Tokio 运行时与默认 `Bincode` 编码，单次 CLI 启动 + Unix Socket 往返中位耗时 **`< 0.5 ms`**。
+- **壁纸守护进程端点 (`niridesk-wallpaperd`)**：`$XDG_RUNTIME_DIR/niridesk-wallpaperd.sock`（模式 `0600`），采用轻量 NDJSON 请求/事件协议（`load`、`set_paused`、`set_audio`、`set_speed`、`set_fit_mode`、`set_layer`、`subscribe`、`video_eof`）。
 
 ---
 
-## 5. GTK 4.12 静态展平样式表、动态色场与单语排版规范 (`selandia-design`)
+## 5. GTK 4.12 静态展平样式表、动态色场与单语排版规范 (`niridesk-design`)
 
-- **GTK 4.12 展平 CSS 零警告与单一真源规范**：Shell、Studio 与 Capture 的全部共享 CSS（含 `.nyx-swatch-fg-light` / `.nyx-swatch-fg-dark`）统一由 `selandia-design::{gtk_css,css_flatten}` 在生成期经预乘 Alpha OKLab 静态展平为纯 `#RRGGBB`/`rgba(...)` 与 GTK 4.12 `@define-color` 实色方言（0 `var(--*)`、0 `color-mix()`、0 `:root`、0 `@media`）；严禁输出 Web 属性，确保 **`108` 态 × 2 矩阵** 与 **18 预设极端毛玻璃矩阵** 在 `gtk4::CssProvider` 下 **0 错误、0 警告**，同时兼容 GTK `4.12+` 与 `libadwaita 1.5+`。
-- **壁纸动态取色、光学中性霜环与双极性跨生态同步**：`color_field/` 提供纯 Rust `Wu + OKLab WSMeans` 五候选种子提取、OKLCH 测地阻尼与共享 SHA-256 磁盘缓存（供 `selandia-shell` 后台代际/路径防竞态抽色与 `selandia-wallpaperd` 视频首帧一次性 `64×36` FBO 采样复用）；开启光学中性霜环时 `theme.kdl` `focus-ring` 切为 `#ffffff94` (Dark) / `#101e247a` (Light)；通过 `write_cross_app_themes_pair` 事务同步 31 个跨生态文件且绝不静默退回静态预设。
+- **GTK 4.12 展平 CSS 零警告与单一真源规范**：Shell、Studio 与 Capture 的全部共享 CSS（含 `.nd-swatch-fg-light` / `.nd-swatch-fg-dark`）统一由 `niridesk-design::{gtk_css,css_flatten}` 在生成期经预乘 Alpha OKLab 静态展平为纯 `#RRGGBB`/`rgba(...)` 与 GTK 4.12 `@define-color` 实色方言（0 `var(--*)`、0 `color-mix()`、0 `:root`、0 `@media`）；严禁输出 Web 属性，确保 **`108` 态 × 2 矩阵** 与 **18 预设极端毛玻璃矩阵** 在 `gtk4::CssProvider` 下 **0 错误、0 警告**，同时兼容 GTK `4.12+` 与 `libadwaita 1.5+`。
+- **壁纸动态取色、光学中性霜环与双极性跨生态同步**：`color_field/` 提供纯 Rust `Wu + OKLab WSMeans` 五候选种子提取、OKLCH 测地阻尼与共享 SHA-256 磁盘缓存（供 `niridesk-shell` 后台代际/路径防竞态抽色与 `niridesk-wallpaperd` 视频首帧一次性 `64×36` FBO 采样复用）；开启光学中性霜环时 `theme.kdl` `focus-ring` 切为 `#ffffff94` (Dark) / `#101e247a` (Light)；通过 `write_cross_app_themes_pair` 事务同步 31 个跨生态文件且绝不静默退回静态预设。
 - **纯净单语排版规范 (`UiLocale`)**：`zh_CN` 模式下仅允许纯中文与技术专有名词缩写（如 `Wi-Fi`、`PipeWire`、`VRR`、`NVMe`、`Fcitx5`），严禁中英双语拼接；`en_US` 模式下严禁残留任何中日韩字符。
 - **等宽数字防抖动**：所有时钟、百分比、温度、频率与功耗标签强制启用 `font-feature-settings: "tnum" 1, "zero" 1;`。
 
@@ -107,11 +107,11 @@
 ## 6. 高内聚模块化与分布式故障隔离（Rule 3 架构原则）
 
 1. **四大工作区核心模块全面高内聚拆分**：
-   - **`selandia-design` (`src/writers/`)**：按职责拆分为 `atomic_io`、`niri_gtk_qt`、`terminals_editors`、`im_media_monitors` 与 `mod.rs` 门面，统一 31 文件防符号链接穿透原子写出。
-   - **`selandia-sys`（全面高内聚模块化）**：包含共享安全原语 **`fs_safe.rs`**（可信 `getpwuid_r` / 严格 XDG / `O_NOFOLLOW` 原子写 / `0o700` 私有目录 / 图像魔数）与 **`polkit.rs`**（`env_clear()` 净化 `pkexec` 与有界同步/异步子进程捕获）；`system_ops/` 下辖 6 个高内聚子模块；`wallpaper_engine/` 拆分为 9 核心模块 + 4 测试模块；`apps_and_store/` 拆分为 11 模块；`app_store_and_netsec/` 拆分为 6 模块（含 **38** 核心包保护与 `firewalld` 删除）；并与 `flatpak_containers`、`device_tree`、`arch_mirrors_bundle`、`resource_io`、`net_advanced`、`audio_profiles`、`input_devices`、`arch_maintenance`、`timers_smart`、`desktop_appearance`、`window_rules`、`audio_guard`、`autostart`、`kernel_tunables`、`net_control`、`process_ctrl`、`system_identity`、`systemd_ctrl`、`deep_kernel`、`hardware_control`、`wireless_battery` 等专职后端模块并行，确保每个系统能力独立校验、独立测试与优雅降级。
-   - **`selandia-ctl` (`src/monkey/` 10 子模块)**：将混沌压测套件拆分为 `mod`、`types`、`helpers`、`malformed_ipc`、`stage1_surfaces`、`stage2_input`、`stage3_dbus_sni`、`stage4_clipboard`、`stage5_themes_edges` 与 `tests`。
-   - **`selandia-shell`（`src/backend/` + `src/daemon/` + `src/surfaces/` 全模块化）**：将后端桥拆分为 7 子模块，将常驻调度核拆分为 8 子模块，并将复杂表面拆分为 `surfaces/rail/`（9 子模块，含 `islands.rs` 多段悬浮岛主机）、`surfaces/quick_deck/`（6 子模块）、`surfaces/omniray/`（4 子模块）与 `surfaces/ai_drawer/`（5 子模块），严守 GTK4 主线程 `RefCell` 借用安全、`mpsc`/`oneshot` 异步隔离与帧时钟安全退隐契约。
-   - **`selandia-studio` (`src/domains/`)**：全部 11 页（`home_dashboard/` + 10 个控制域目录）均按分段子标签与卡片职责拆分为独立子模块，通过 `DomainCoordinator::spawn_scoped` 与 `register_card_in_subtab` 实现无跨卡串扰的异步刷新与精确 `Ctrl+K` / `--card` 跳转。
+   - **`niridesk-design` (`src/writers/`)**：按职责拆分为 `atomic_io`、`niri_gtk_qt`、`terminals_editors`、`im_media_monitors` 与 `mod.rs` 门面，统一 31 文件防符号链接穿透原子写出。
+   - **`niridesk-sys`（全面高内聚模块化）**：包含共享安全原语 **`fs_safe.rs`**（可信 `getpwuid_r` / 严格 XDG / `O_NOFOLLOW` 原子写 / `0o700` 私有目录 / 图像魔数）与 **`polkit.rs`**（`env_clear()` 净化 `pkexec` 与有界同步/异步子进程捕获）；`system_ops/` 下辖 6 个高内聚子模块；`wallpaper_engine/` 拆分为 9 核心模块 + 4 测试模块；`apps_and_store/` 拆分为 11 模块；`app_store_and_netsec/` 拆分为 6 模块（含 **38** 核心包保护与 `firewalld` 删除）；并与 `flatpak_containers`、`device_tree`、`arch_mirrors_bundle`、`resource_io`、`net_advanced`、`audio_profiles`、`input_devices`、`arch_maintenance`、`timers_smart`、`desktop_appearance`、`window_rules`、`audio_guard`、`autostart`、`kernel_tunables`、`net_control`、`process_ctrl`、`system_identity`、`systemd_ctrl`、`deep_kernel`、`hardware_control`、`wireless_battery` 等专职后端模块并行，确保每个系统能力独立校验、独立测试与优雅降级。
+   - **`niridesk-ctl` (`src/monkey/` 10 子模块)**：将混沌压测套件拆分为 `mod`、`types`、`helpers`、`malformed_ipc`、`stage1_surfaces`、`stage2_input`、`stage3_dbus_sni`、`stage4_clipboard`、`stage5_themes_edges` 与 `tests`。
+   - **`niridesk-shell`（`src/backend/` + `src/daemon/` + `src/surfaces/` 全模块化）**：将后端桥拆分为 7 子模块，将常驻调度核拆分为 8 子模块，并将复杂表面拆分为 `surfaces/rail/`（9 子模块，含 `islands.rs` 多段悬浮岛主机）、`surfaces/quick_deck/`（6 子模块）、`surfaces/omniray/`（4 子模块）与 `surfaces/ai_drawer/`（5 子模块），严守 GTK4 主线程 `RefCell` 借用安全、`mpsc`/`oneshot` 异步隔离与帧时钟安全退隐契约。
+   - **`niridesk-studio` (`src/domains/`)**：全部 11 页（`home_dashboard/` + 10 个控制域目录）均按分段子标签与卡片职责拆分为独立子模块，通过 `DomainCoordinator::spawn_scoped` 与 `register_card_in_subtab` 实现无跨卡串扰的异步刷新与精确 `Ctrl+K` / `--card` 跳转。
 2. **Niri 机器本地配置隔离、边缘四向物理隔离与运行时 drop-in / 迁移包安全边界（Zero Cross-Blast Radius）**：
    - **机器本地配置与模板隔离**：`niri/monitor.kdl`、`niri/conf/display-settings.kdl`、`niri/conf/render-guard.kdl` 与 `niri/conf/xe-vrr-matches.conf` 均已被 `.gitignore` 取消追踪，仅随仓库提交硬件无关模板（`monitor.kdl.example`、`conf/{display-settings,render-guard}.kdl.example`、`conf/xe-vrr-matches.conf.example`），新克隆无需本地硬件文件即可通过 `niri validate -c niri/config.kdl`。
    - `niri/config.kdl` 第 6 段将边缘覆盖彻底解耦为四份互不干扰的 `optional=true` 文件：
@@ -119,4 +119,4 @@
      - `conf/custom-binds.kdl`：仅由 Studio Domain 9 (`system_identity.rs`) 经全树 `niri validate` 后维护；
      - `conf/custom-window-rules.kdl`：仅由 Studio Domain 9 (`window_rules.rs`) 经全树 `niri validate -c` 后维护；
      - `conf/local.kdl`：纯净保留给用户手动个人覆盖。
-   - 用户与系统级扩展均采用独立 drop-in、独立状态文件或受管区块隔离（`60-selandia-proxy.conf`、`61-selandia-user-env.conf`、`app_launch_profiles.json`、`~/.local/share/flatpak/overrides/`、`51-selandia-usb-audio-guard.conf`、`51-selandia-wine-audio.conf`、`52-selandia-echo-cancel.conf`、`99-selandia-thp-madvise.conf`、`/etc/systemd/zram-generator.conf.d/50-selandia.conf`、`/etc/systemd/logind.conf.d/50-selandia-power.conf`、`/etc/sysctl.d/99-selandia-studio.conf`、`/etc/modules-load.d/99-selandia-studio.conf`、`/etc/modprobe.d/99-selandia-blacklist.conf` 与 `/etc/hosts` `# BEGIN SELANDIA HOSTS` 区间），配合 `arch_maintenance.rs` 的 `.pacnew`/`.pacsave` 安全合并与 `arch_mirrors_bundle.rs` 的便携 `.tar.gz` 迁移包白名单/防 Tar-Slip 校验，任意边缘配置缺失或损坏均 **100% 仅影响自身极小功能域**。完整故障隔离矩阵见 [FILE_MAP.md](FILE_MAP.md#5-分布式故障隔离与爆炸半径矩阵rule-32-证明表)。
+   - 用户与系统级扩展均采用独立 drop-in、独立状态文件或受管区块隔离（`60-niridesk-proxy.conf`、`61-niridesk-user-env.conf`、`app_launch_profiles.json`、`~/.local/share/flatpak/overrides/`、`51-niridesk-usb-audio-guard.conf`、`51-niridesk-wine-audio.conf`、`52-niridesk-echo-cancel.conf`、`99-niridesk-thp-madvise.conf`、`/etc/systemd/zram-generator.conf.d/50-niridesk.conf`、`/etc/systemd/logind.conf.d/50-niridesk-power.conf`、`/etc/sysctl.d/99-niridesk-studio.conf`、`/etc/modules-load.d/99-niridesk-studio.conf`、`/etc/modprobe.d/99-niridesk-blacklist.conf` 与 `/etc/hosts` `# BEGIN NIRIDESK HOSTS` 区间），配合 `arch_maintenance.rs` 的 `.pacnew`/`.pacsave` 安全合并与 `arch_mirrors_bundle.rs` 的便携 `.tar.gz` 迁移包白名单/防 Tar-Slip 校验，任意边缘配置缺失或损坏均 **100% 仅影响自身极小功能域**。完整故障隔离矩阵见 [FILE_MAP.md](FILE_MAP.md#5-分布式故障隔离与爆炸半径矩阵rule-32-证明表)。

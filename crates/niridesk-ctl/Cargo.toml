@@ -1,0 +1,24 @@
+[package]
+name = "niridesk-ctl"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Sub-millisecond Unix socket CLI controller & 5-stage chaos monkey harness for NiriDesk Shell"
+
+[lints]
+workspace = true
+
+[dependencies]
+libc = { workspace = true }
+niridesk-design = { workspace = true }
+niridesk-ipc = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+wayland-client = { workspace = true }
+wayland-protocols-misc = { workspace = true }
+wayland-protocols-wlr = { workspace = true }
+zbus = { workspace = true }

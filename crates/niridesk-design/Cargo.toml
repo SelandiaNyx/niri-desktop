@@ -1,0 +1,18 @@
+[package]
+name = "niridesk-design"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Architectural design presets, WCAG AAA contrast math, GTK4 4.24 CSS generator, and cross-app theme writers"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+gtk4 = { workspace = true }

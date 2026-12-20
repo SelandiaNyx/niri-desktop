@@ -29,7 +29,7 @@ jobs:
       - name: Build release workspace & audit dynamic ELF linkage
         run: |
           cargo build --workspace --release --locked
-          for bin in selandia-shell selandia-studio selandia-ctl selandia-lock selandia-wallpaperd selandia-stage selandia-greeter selandia-capture selandia-rgb; do
+          for bin in niridesk-shell niridesk-studio niridesk-ctl niridesk-lock niridesk-wallpaperd niridesk-stage niridesk-greeter niridesk-capture niridesk-rgb; do
             path="./target/release/$bin"
             echo "=== Auditing $bin ==="
             if ldd "$path" | grep -i "not found"; then
@@ -44,21 +44,21 @@ jobs:
 
       - name: Verify minimum GTK 4.12 / Libadwaita 1.5 ABI symbols
         run: |
-          if nm -D ./target/release/selandia-shell | grep -E "gdk_wayland_surface_force_next_commit|gdk_frame_timings_get_result"; then
-            echo "FAIL: static GTK >=4.18/4.24 symbol leaked into selandia-shell" >&2
+          if nm -D ./target/release/niridesk-shell | grep -E "gdk_wayland_surface_force_next_commit|gdk_frame_timings_get_result"; then
+            echo "FAIL: static GTK >=4.18/4.24 symbol leaked into niridesk-shell" >&2
             exit 1
           fi
-          if nm -D ./target/release/selandia-studio | grep -E "adw_toast_overlay_dismiss_all"; then
-            echo "FAIL: static Libadwaita >=1.7 symbol leaked into selandia-studio" >&2
+          if nm -D ./target/release/niridesk-studio | grep -E "adw_toast_overlay_dismiss_all"; then
+            echo "FAIL: static Libadwaita >=1.7 symbol leaked into niridesk-studio" >&2
             exit 1
           fi
 
       - name: Run headless component self-tests on latest Arch rolling
         run: |
-          ./target/release/selandia-lock --self-test
-          ./target/release/selandia-wallpaperd --self-test
-          ./target/release/selandia-stage --self-test
-          ./target/release/selandia-greeter --self-test
-          ./target/release/selandia-capture --self-test
-          ./target/release/selandia-rgb --self-test
+          ./target/release/niridesk-lock --self-test
+          ./target/release/niridesk-wallpaperd --self-test
+          ./target/release/niridesk-stage --self-test
+          ./target/release/niridesk-greeter --self-test
+          ./target/release/niridesk-capture --self-test
+          ./target/release/niridesk-rgb --self-test
           ./check.sh --config

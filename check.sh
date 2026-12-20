@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Selandia Nyx Spatial Architecture · Zero-Python Verification & Diagnostics Gate
+# NiriDesk Spatial Architecture · Zero-Python Verification & Diagnostics Gate
 # Usage: ./check.sh [--config|--tests|all]
 set -uo pipefail
 
@@ -331,7 +331,7 @@ check_rust_production_guards() {
                 if (code_with_str ~ /pci-0000_00_02_0|pci-0000_03_00_0|0000:00:02\.0|0000:03:00\.0|\/home\/SelandiaNyx|"(HDMI-A-1|eDP-1)"/) {
                     printf "HARDCODE\t%s\t%d\t%s\n", FILENAME, FNR, $0
                 } else if (code_with_str ~ /"DP-6"/) {
-                    if (FILENAME ~ /crates\/selandia-wallpaperd\/src\/(daemon|main)\.rs$/) {
+                    if (FILENAME ~ /crates\/niridesk-wallpaperd\/src\/(daemon|main)\.rs$/) {
                         printf "HARNESS_NOTE\t%s\t%d\t%s\n", FILENAME, FNR, $0
                     } else {
                         printf "HARDCODE\t%s\t%d\t%s\n", FILENAME, FNR, $0
@@ -441,9 +441,9 @@ check_config_script_rule1_guards() {
 }
 
 # Spatial Glass v2 Rail-Island Parity Guard:
-# Ensures every `selandia-rail*` namespace created in islands.rs matches theme.kdl's layer-rule regex.
+# Ensures every `niridesk-rail*` namespace created in islands.rs matches theme.kdl's layer-rule regex.
 check_rail_island_layer_rule_parity() {
-    local islands_rs="${root}/crates/selandia-shell/src/surfaces/rail/islands.rs"
+    local islands_rs="${root}/crates/niridesk-shell/src/surfaces/rail/islands.rs"
     local theme_kdl="${root}/niri/theme/theme.kdl"
     [[ -f "${islands_rs}" && -f "${theme_kdl}" ]] || {
         step_fail "Missing islands.rs or theme.kdl for rail-island layer-rule parity check"
@@ -456,7 +456,7 @@ check_rail_island_layer_rule_parity() {
     done < <(LC_ALL=C awk '
         /init_layer_window\(/ { in_call = 1 }
         in_call {
-            if (match($0, /"selandia-rail(-[a-z]+)?"/)) {
+            if (match($0, /"niridesk-rail(-[a-z]+)?"/)) {
                 print substr($0, RSTART + 1, RLENGTH - 2)
                 in_call = 0
             } else if ($0 ~ /\);/) {
@@ -467,7 +467,7 @@ check_rail_island_layer_rule_parity() {
 
     local rail_regex=""
     rail_regex="$(LC_ALL=C awk '
-        match($0, /match[[:space:]]+namespace="\^selandia-rail[^"]*"/) {
+        match($0, /match[[:space:]]+namespace="\^niridesk-rail[^"]*"/) {
             s = substr($0, RSTART, RLENGTH)
             sub(/^match[[:space:]]+namespace="/, "", s)
             sub(/"$/, "", s)
@@ -477,11 +477,11 @@ check_rail_island_layer_rule_parity() {
     ' "${theme_kdl}")"
 
     if (( ${#namespaces[@]} < 5 )); then
-        step_fail "Expected 5 selandia-rail* island namespaces in islands.rs, found ${#namespaces[@]}: ${namespaces[*]}"
+        step_fail "Expected 5 niridesk-rail* island namespaces in islands.rs, found ${#namespaces[@]}: ${namespaces[*]}"
         return 0
     fi
     if [[ -z "${rail_regex}" ]]; then
-        step_fail "Missing selandia-rail layer-rule regex in niri/theme/theme.kdl"
+        step_fail "Missing niridesk-rail layer-rule regex in niri/theme/theme.kdl"
         return 0
     fi
 
@@ -808,14 +808,14 @@ run_config_checks() {
     local required_files=(
         "niri/theme/theme.kdl"
         "niri/theme/alacritty.toml"
-        "systemd/selandia-niri.target"
-        "systemd/selandia-shell.service.in"
+        "systemd/niridesk-niri.target"
+        "systemd/niridesk-shell.service.in"
         "systemd/niri.service.d/10-gpu-render-guard.conf.in"
-        "systemd/udev/65-selandia-rgb.rules"
+        "systemd/udev/65-niridesk-rgb.rules"
         "systemd/greetd/config.toml"
         "systemd/greetd/niri-greeter.kdl"
         "systemd/system/snapper-cleanup-retry.conf"
-        "systemd/tmpfiles/99-selandia-thp-madvise.conf"
+        "systemd/tmpfiles/99-niridesk-thp-madvise.conf"
         "portals/niri-portals.conf"
         "portals/xdg-desktop-portal-wlr.conf"
         "packages.txt"
@@ -1060,13 +1060,13 @@ run_config_checks() {
         ln -sfn -- "${root}/niri" "${s_link}"
 
         local nv_out="" ig_out="" rg_out=""
-        if nv_out="$(SELANDIA_DRI_BY_PATH_DIR="${s_dri}" SELANDIA_PCI_SYSFS_DIR="${s_pci}" timeout --kill-after=2s 5s "${s_link}/scripts/gpu-run" --env dgpu)" \
+        if nv_out="$(NIRIDESK_DRI_BY_PATH_DIR="${s_dri}" NIRIDESK_PCI_SYSFS_DIR="${s_pci}" timeout --kill-after=2s 5s "${s_link}/scripts/gpu-run" --env dgpu)" \
             && [[ "${nv_out}" == *"__NV_PRIME_RENDER_OFFLOAD=1"* && "${nv_out}" != *"DRI_PRIME="* ]]; then
             step_ok "gpu-run synthetic NVIDIA offload omits DRI_PRIME (via symlink)"
         else
             step_fail "gpu-run synthetic NVIDIA offload failed: ${nv_out}"
         fi
-        if ig_out="$(SELANDIA_DRI_BY_PATH_DIR="${s_dri}" SELANDIA_PCI_SYSFS_DIR="${s_pci}" timeout --kill-after=2s 5s "${s_link}/scripts/gpu-run" --env igpu)" \
+        if ig_out="$(NIRIDESK_DRI_BY_PATH_DIR="${s_dri}" NIRIDESK_PCI_SYSFS_DIR="${s_pci}" timeout --kill-after=2s 5s "${s_link}/scripts/gpu-run" --env igpu)" \
             && [[ "${ig_out}" == DRI_PRIME=pci-* ]]; then
             step_ok "gpu-run synthetic Mesa/xe iGPU routing emits DRI_PRIME"
         else
@@ -1077,7 +1077,7 @@ run_config_checks() {
         rm -rf -- "${s_pci}/0000:01:00.0/drm/card1/card1-DP-1/status"
         mkdir -p -- "${s_pci}/0000:00:02.0/drm/card0/card0-DP-1"
         printf 'connected\n' > "${s_pci}/0000:00:02.0/drm/card0/card0-DP-1/status"
-        if rg_out="$(SELANDIA_DRI_BY_PATH_DIR="${s_dri}" SELANDIA_PCI_SYSFS_DIR="${s_pci}" timeout --kill-after=2s 5s "${root}/tools/niri-render-guard.sh" --dry-run --config "${s_cfg}/render-guard.kdl")" \
+        if rg_out="$(NIRIDESK_DRI_BY_PATH_DIR="${s_dri}" NIRIDESK_PCI_SYSFS_DIR="${s_pci}" timeout --kill-after=2s 5s "${root}/tools/niri-render-guard.sh" --dry-run --config "${s_cfg}/render-guard.kdl")" \
             && [[ "${rg_out}" != *"window-rule"* ]]; then
             step_ok "niri-render-guard.sh injects no hardcoded xe game list when xe-vrr-matches.conf is absent"
         else
@@ -1086,7 +1086,7 @@ run_config_checks() {
         printf '# comment\nmatch app-id="^example-app$"\nmatch app-id=r#"^regex-[a-z]{2,4}$"#\nmatch app-id="^bad$" }\nmatch app-id="^unclosed\nbad syntax line\n' > "${s_cfg}/xe-vrr-matches.conf"
         local rg_link="${synth_tmp}/rg-link"
         ln -sfn -- "${root}/tools/niri-render-guard.sh" "${rg_link}"
-        if rg_out="$(SELANDIA_DRI_BY_PATH_DIR="${s_dri}" SELANDIA_PCI_SYSFS_DIR="${s_pci}" timeout --kill-after=2s 5s "${rg_link}" --dry-run --config "${s_cfg}/render-guard.kdl" 2>/dev/null)" \
+        if rg_out="$(NIRIDESK_DRI_BY_PATH_DIR="${s_dri}" NIRIDESK_PCI_SYSFS_DIR="${s_pci}" timeout --kill-after=2s 5s "${rg_link}" --dry-run --config "${s_cfg}/render-guard.kdl" 2>/dev/null)" \
             && [[ "${rg_out}" == *'match app-id="^example-app$"'* ]] \
             && [[ "${rg_out}" == *'match app-id=r#"^regex-[a-z]{2,4}$"#'* ]] \
             && [[ "${rg_out}" != *"^bad$"* ]] \
@@ -1097,17 +1097,17 @@ run_config_checks() {
             step_fail "niri-render-guard.sh failed xe-vrr-matches.conf breakout/symlink validation: ${rg_out}"
         fi
         # Also verify the live non-dry-run output file parses cleanly with niri validate.
-        if SELANDIA_DRI_BY_PATH_DIR="${s_dri}" SELANDIA_PCI_SYSFS_DIR="${s_pci}" timeout --kill-after=2s 5s "${rg_link}" --config "${s_cfg}/render-guard.kdl" 2>/dev/null \
+        if NIRIDESK_DRI_BY_PATH_DIR="${s_dri}" NIRIDESK_PCI_SYSFS_DIR="${s_pci}" timeout --kill-after=2s 5s "${rg_link}" --config "${s_cfg}/render-guard.kdl" 2>/dev/null \
             && timeout --kill-after=2s 5s "${niri_bin}" validate -c "${s_cfg}/render-guard.kdl" >/dev/null 2>&1; then
             step_ok "niri-render-guard.sh produces niri-valid render-guard.kdl despite breakout inputs"
         else
             step_fail "niri-render-guard.sh produced invalid render-guard.kdl under breakout inputs"
         fi
-        if rg_out="$(SELANDIA_DISABLE_XE_VRR_QUIRK=1 SELANDIA_DRI_BY_PATH_DIR="${s_dri}" SELANDIA_PCI_SYSFS_DIR="${s_pci}" timeout --kill-after=2s 5s "${root}/tools/niri-render-guard.sh" --dry-run --config "${s_cfg}/render-guard.kdl")" \
+        if rg_out="$(NIRIDESK_DISABLE_XE_VRR_QUIRK=1 NIRIDESK_DRI_BY_PATH_DIR="${s_dri}" NIRIDESK_PCI_SYSFS_DIR="${s_pci}" timeout --kill-after=2s 5s "${root}/tools/niri-render-guard.sh" --dry-run --config "${s_cfg}/render-guard.kdl")" \
             && [[ "${rg_out}" != *"window-rule"* ]]; then
-            step_ok "niri-render-guard.sh honors SELANDIA_DISABLE_XE_VRR_QUIRK=1"
+            step_ok "niri-render-guard.sh honors NIRIDESK_DISABLE_XE_VRR_QUIRK=1"
         else
-            step_fail "niri-render-guard.sh failed SELANDIA_DISABLE_XE_VRR_QUIRK=1 opt-out: ${rg_out}"
+            step_fail "niri-render-guard.sh failed NIRIDESK_DISABLE_XE_VRR_QUIRK=1 opt-out: ${rg_out}"
         fi
         rm -rf -- "${synth_tmp}"
     else
@@ -1192,12 +1192,12 @@ run_config_checks() {
             step_fail "mktemp -d failed for systemd-analyze verification"
         else
             local verify_rc=0 verify_out="" hostile_root="" hostile_bin="" rendered_shell="" rendered_guard=""
-            hostile_root="${unit_tmp}/R&D Selandia's %100 \$Path \\ Dir"
+            hostile_root="${unit_tmp}/R&D NiriDesk's %100 \$Path \\ Dir"
             hostile_bin="${unit_tmp}/bin & 'app' %1 \$x \\ y"
             mkdir -p -- "${unit_tmp}/systemd/user/niri.service.d" "${hostile_root}/systemd/niri.service.d"
-            cp -- "${root}/systemd/selandia-shell.service.in" "${hostile_root}/systemd/selandia-shell.service.in"
+            cp -- "${root}/systemd/niridesk-shell.service.in" "${hostile_root}/systemd/niridesk-shell.service.in"
             cp -- "${root}/systemd/niri.service.d/10-gpu-render-guard.conf.in" "${hostile_root}/systemd/niri.service.d/10-gpu-render-guard.conf.in"
-            cp -- "${root}/systemd/selandia-niri.target" "${unit_tmp}/systemd/user/selandia-niri.target"
+            cp -- "${root}/systemd/niridesk-niri.target" "${unit_tmp}/systemd/user/niridesk-niri.target"
             printf '[Unit]\nDescription=Niri stub\n[Service]\nExecStart=/usr/bin/true\n' > "${unit_tmp}/systemd/user/niri.service"
 
             local render_pair_ok=1
@@ -1221,8 +1221,8 @@ run_config_checks() {
             fi
 
             local expected_shell_exec expected_guard_exec
-            expected_shell_exec='ExecStart=/usr/bin/env -- "'"${unit_tmp}/bin & 'app' %%1 \$\$x \\\\ y/selandia-shell"'"'
-            expected_guard_exec='ExecStartPre=-/usr/bin/bash "'"${unit_tmp}/R&D Selandia's %%100 \$\$Path \\\\ Dir/tools/niri-render-guard.sh"'"'
+            expected_shell_exec='ExecStart=/usr/bin/env -- "'"${unit_tmp}/bin & 'app' %%1 \$\$x \\\\ y/niridesk-shell"'"'
+            expected_guard_exec='ExecStartPre=-/usr/bin/bash "'"${unit_tmp}/R&D NiriDesk's %%100 \$\$Path \\\\ Dir/tools/niri-render-guard.sh"'"'
 
             if (( render_pair_ok == 1 )) \
                 && [[ "${rendered_shell}" != *"@BIN_DIR@"* && "${rendered_shell}" == *"${expected_shell_exec}"* ]] \
@@ -1232,13 +1232,13 @@ run_config_checks() {
                 step_fail "control.sh unit renderer hostile-path regression: shell=[${rendered_shell}] guard=[${rendered_guard}]"
             fi
 
-            printf '%s\n' "${rendered_shell}" > "${unit_tmp}/systemd/user/selandia-shell.service"
+            printf '%s\n' "${rendered_shell}" > "${unit_tmp}/systemd/user/niridesk-shell.service"
             printf '%s\n' "${rendered_guard}" > "${unit_tmp}/systemd/user/niri.service.d/10-gpu-render-guard.conf"
 
             verify_out="$(XDG_CONFIG_HOME="${unit_tmp}" timeout --kill-after=2s 10s systemd-analyze --user verify \
                 "${unit_tmp}/systemd/user/niri.service" \
-                "${unit_tmp}/systemd/user/selandia-shell.service" \
-                "${unit_tmp}/systemd/user/selandia-niri.target" 2>&1)" || verify_rc=$?
+                "${unit_tmp}/systemd/user/niridesk-shell.service" \
+                "${unit_tmp}/systemd/user/niridesk-niri.target" 2>&1)" || verify_rc=$?
 
             rm -rf -- "${unit_tmp}"
 
@@ -1323,18 +1323,18 @@ run_rust_tests() {
         step_fail "cargo test --workspace --offline"
     fi
 
-    run_component_self_test "selandia-lock" true
-    run_component_self_test "selandia-shell" false
-    run_component_self_test "selandia-wallpaperd" true
-    run_component_self_test "selandia-stage" true
-    run_component_self_test "selandia-greeter" true
-    run_component_self_test "selandia-capture" true
-    run_component_self_test "selandia-rgb" true
+    run_component_self_test "niridesk-lock" true
+    run_component_self_test "niridesk-shell" false
+    run_component_self_test "niridesk-wallpaperd" true
+    run_component_self_test "niridesk-stage" true
+    run_component_self_test "niridesk-greeter" true
+    run_component_self_test "niridesk-capture" true
+    run_component_self_test "niridesk-rgb" true
 
     if [[ -n "${WAYLAND_DISPLAY:-}" || -n "${DISPLAY:-}" ]]; then
-        run_component_self_test "selandia-studio" false
+        run_component_self_test "niridesk-studio" false
     else
-        printf '  [SKIP] selandia-studio --self-test (requires active WAYLAND_DISPLAY or DISPLAY)\n'
+        printf '  [SKIP] niridesk-studio --self-test (requires active WAYLAND_DISPLAY or DISPLAY)\n'
     fi
 }
 
@@ -1383,19 +1383,19 @@ run_runtime_and_session_checks() {
     fi
 
     local capture_bin=""
-    if [[ -x "${XDG_BIN_HOME:-$HOME/.local/bin}/selandia-capture" ]]; then
-        capture_bin="${XDG_BIN_HOME:-$HOME/.local/bin}/selandia-capture"
-    elif capture_bin="$(resolve_workspace_bin "selandia-capture")"; then
+    if [[ -x "${XDG_BIN_HOME:-$HOME/.local/bin}/niridesk-capture" ]]; then
+        capture_bin="${XDG_BIN_HOME:-$HOME/.local/bin}/niridesk-capture"
+    elif capture_bin="$(resolve_workspace_bin "niridesk-capture")"; then
         :
-    elif capture_bin="$(command -v selandia-capture 2>/dev/null || true)" && [[ -n "${capture_bin}" && -x "${capture_bin}" ]]; then
+    elif capture_bin="$(command -v niridesk-capture 2>/dev/null || true)" && [[ -n "${capture_bin}" && -x "${capture_bin}" ]]; then
         :
     else
         capture_bin=""
     fi
     if [[ -n "${capture_bin}" ]]; then
-        step_ok "binary available: selandia-capture (${capture_bin#"${root}/"})"
+        step_ok "binary available: niridesk-capture (${capture_bin#"${root}/"})"
     else
-        step_fail "required native binary missing: selandia-capture (checked ~/.local/bin, target/{release,debug}, PATH; run ./control.sh build)"
+        step_fail "required native binary missing: niridesk-capture (checked ~/.local/bin, target/{release,debug}, PATH; run ./control.sh build)"
     fi
 
     if command -v pacman >/dev/null 2>&1; then
@@ -1437,20 +1437,20 @@ run_runtime_and_session_checks() {
         else
             step_fail "niri msg outputs"
         fi
-        if timeout --kill-after=2s 5s systemctl --user is-active --quiet selandia-niri.target; then
-            step_ok "selandia-niri.target is active"
+        if timeout --kill-after=2s 5s systemctl --user is-active --quiet niridesk-niri.target; then
+            step_ok "niridesk-niri.target is active"
         else
-            step_fail "selandia-niri.target is inactive (journalctl --user -u selandia-niri.target)"
+            step_fail "niridesk-niri.target is inactive (journalctl --user -u niridesk-niri.target)"
         fi
-        if timeout --kill-after=2s 5s systemctl --user is-active --quiet selandia-shell.service; then
-            step_ok "selandia-shell.service is active"
+        if timeout --kill-after=2s 5s systemctl --user is-active --quiet niridesk-shell.service; then
+            step_ok "niridesk-shell.service is active"
         else
-            step_fail "selandia-shell.service is inactive (journalctl --user -u selandia-shell.service)"
+            step_fail "niridesk-shell.service is inactive (journalctl --user -u niridesk-shell.service)"
         fi
         if timeout --kill-after=2s 5s "${root}/niri/scripts/desktop" ping >/dev/null; then
-            step_ok "selandia-ctl ping (<0.5ms Unix socket RPC)"
+            step_ok "niridesk-ctl ping (<0.5ms Unix socket RPC)"
         else
-            step_fail "selandia-ctl ping failed against selandia-shell.sock"
+            step_fail "niridesk-ctl ping failed against niridesk-shell.sock"
         fi
     else
         printf '  [INFO] Outside active Niri session (NIRI_SOCKET unset); skipped live service checks.\n'

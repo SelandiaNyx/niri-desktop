@@ -1,4 +1,4 @@
-// Selandia Niri · Universal Input, Cursor & Gesture Defaults
+// NiriDesk · Universal Input, Cursor & Gesture Defaults
 // Responsibility: Configures hardware-agnostic keyboard, touchpad, mouse, and hot-corner defaults.
 // Isolation boundary: `focus-follows-mouse` is delegated to `conf/desktop-settings.kdl` so Studio
 //   can toggle it safely without clobbering base input settings.
@@ -23,7 +23,7 @@ input {
 
 cursor {
     // Use Adwaita (shipped via official `adwaita-cursors`, pulled in by `gtk4`) as universal default;
-    // override via Selandia Studio Domain 1 once custom cursor themes (e.g. Bibata) are installed.
+    // override via NiriDesk Studio Domain 1 once custom cursor themes (e.g. Bibata) are installed.
     xcursor-theme "Adwaita"
     xcursor-size 24
     // 注意：部分 Wine 原生 Wayland 游戏在启用 hide-when-typing 时可能出现视角跳变，可在控制中心桌面设置关闭。

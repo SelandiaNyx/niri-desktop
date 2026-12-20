@@ -1,4 +1,4 @@
-// Selandia Niri · Pure User Manual Overrides
+// NiriDesk · Pure User Manual Overrides
 // Responsibility: Reserved solely for hand-authored machine-local Niri overrides (custom window
 //   rules, personal compositor tweaks, or one-off workarounds written directly by the user).
 // Does NOT contain: Auto-managed GPU render guard (`conf/render-guard.kdl`), Studio-managed

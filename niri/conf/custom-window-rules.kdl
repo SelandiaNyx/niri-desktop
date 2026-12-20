@@ -1,6 +1,6 @@
-// Selandia Niri · Studio-Managed Custom Window Rules
+// NiriDesk · Studio-Managed Custom Window Rules
 // Responsibility: Exclusively stores per-application window rules created, validated (`niri validate`),
-//   and persisted by Selandia Studio (`crates/selandia-sys/src/window_rules.rs`).
+//   and persisted by NiriDesk Studio (`crates/niridesk-sys/src/window_rules.rs`).
 // Does NOT touch: Native desktop/privacy rules (`conf/windows.kdl`), universal game rules
 //   (`conf/window-rules-games.kdl`), GPU render guard (`conf/render-guard.kdl`), or user overrides (`conf/local.kdl`).
 // Fault-isolation boundary: Safe to delete, clear, or reset independently without affecting

@@ -1,4 +1,4 @@
-// Selandia Niri · Scrollable-Tiling Layout & Borders
+// NiriDesk · Scrollable-Tiling Layout & Borders
 // Responsibility: Defines column geometry, gaps, struts, and default border/shadow structure.
 // Isolation boundary: Focus-ring & tab-indicator colors are owned by generated theme/theme.kdl;
 //   gaps / column-width / center rules are overridden by conf/desktop-settings.kdl.
@@ -17,7 +17,7 @@ layout {
         proportion 0.75
         proportion 1.0
     }
-    // Leave outer struts at 0: selandia-rail reserves panel margin cleanly via layer-shell exclusive zone.
+    // Leave outer struts at 0: niridesk-rail reserves panel margin cleanly via layer-shell exclusive zone.
     focus-ring {
         width 2
     }
