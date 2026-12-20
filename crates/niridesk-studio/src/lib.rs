@@ -741,8 +741,11 @@ pub fn run_studio(args: StudioCliArgs) -> Result<(), String> {
 
 #[cfg(test)]
 pub(crate) fn init_adw_test_display() -> bool {
-    // GTK 4.22+ / Libadwaita may return `Ok(())` from `init()` without a live GdkDisplay.
-    libadwaita::init().is_ok() && gtk4::gdk::Display::default().is_some()
+    // Check `gtk4::init()` + `Display::default()` BEFORE `libadwaita::init()` so headless CI
+    // never triggers `adw_init()` icon-theme Gtk-CRITICAL warnings or SIGSEGV on GTK 4.22+.
+    gtk4::init().is_ok()
+        && gtk4::gdk::Display::default().is_some()
+        && libadwaita::init().is_ok()
 }
 
 #[cfg(test)]

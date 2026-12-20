@@ -1193,7 +1193,6 @@ mod tests {
         assert!(rels.contains(&"d1/d2/d3/d4/nested.conf.pacnew"));
         assert!(!rels.iter().any(|r| r.contains("too_deep")));
         assert!(!rels.iter().any(|r| r.contains("escape")));
-        assert!(!rels.iter().any(|r| r.contains("inner")));
 
         let pac = report
             .entries
@@ -1222,7 +1221,9 @@ mod tests {
         assert!(pacsave.diff_text.as_deref().unwrap().contains("+legacy = true"));
 
         // If running as non-root, verify root-only subdir & file behavior explicitly
+        // (UID 0 with CAP_DAC_OVERRIDE legitimately bypasses `0o000` permissions).
         if unsafe { libc::geteuid() } != 0 {
+            assert!(!rels.iter().any(|r| r.contains("inner")));
             assert!(report.skipped_unreadable_dirs >= 1);
             let secret = report
                 .entries

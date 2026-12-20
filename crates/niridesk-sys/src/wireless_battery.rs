@@ -2589,13 +2589,23 @@ mod tests {
             fs::set_permissions(&node, fs::Permissions::from_mode(0o000)).unwrap();
         }
 
-        let probed = probe_razer_hidraw_devices_in(&sysfs, &dev);
-        assert_eq!(probed.len(), 1);
-        assert_eq!(probed[0].source, WirelessBatterySource::RazerHidraw);
-        assert_eq!(probed[0].percent, None);
-        assert!(probed[0].needs_udev_permission);
-        assert_eq!(probed[0].vid_pid.as_deref(), Some("1532:00c5"));
-        assert_eq!(probed[0].kind, WirelessDeviceKind::Mouse);
+        // Candidate discovery & interface deduplication work regardless of UID.
+        let candidates = scan_razer_hidraw_candidates_in(&sysfs, &dev);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].vid_pid, "1532:00c5");
+        assert_eq!(infer_razer_kind(&candidates[0].name), WirelessDeviceKind::Mouse);
+
+        // UID 0 (with CAP_DAC_OVERRIDE) bypasses `0o000` DAC permission denial on mock files,
+        // so assert `needs_udev_permission` only when running as an unprivileged user.
+        if unsafe { libc::geteuid() } != 0 {
+            let probed = probe_razer_hidraw_devices_in(&sysfs, &dev);
+            assert_eq!(probed.len(), 1);
+            assert_eq!(probed[0].source, WirelessBatterySource::RazerHidraw);
+            assert_eq!(probed[0].percent, None);
+            assert!(probed[0].needs_udev_permission);
+            assert_eq!(probed[0].vid_pid.as_deref(), Some("1532:00c5"));
+            assert_eq!(probed[0].kind, WirelessDeviceKind::Mouse);
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }

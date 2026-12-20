@@ -1811,9 +1811,21 @@ USB: 3-10.4 (1532:00c5) 480 Mbps
     #[test]
     fn probes_live_host_pcie_usb_and_sanitized_report_readonly() {
         let pcie = probe_pcie_devices();
-        assert!(!pcie.is_empty(), "expected live host PCIe devices");
+        let host_has_pcie = fs::read_dir("/sys/bus/pci/devices")
+            .ok()
+            .is_some_and(|mut it| it.next().is_some());
+        if host_has_pcie {
+            assert!(!pcie.is_empty(), "expected live host PCIe devices");
+        }
         let usb = probe_usb_tree();
-        assert!(!usb.is_empty(), "expected live host USB nodes");
+        // Headless VMs and CI containers frequently have no USB host controllers.
+        let host_has_usb = fs::read_dir("/sys/bus/usb/devices").ok().is_some_and(|it| {
+            it.flatten()
+                .any(|entry| entry.path().join("idVendor").is_file())
+        });
+        if host_has_usb {
+            assert!(!usb.is_empty(), "expected live host USB nodes");
+        }
 
         let report = generate_sanitized_diagnostic_report();
         assert!(report.contains("# NiriDesk Sanitized Diagnostic Report"));

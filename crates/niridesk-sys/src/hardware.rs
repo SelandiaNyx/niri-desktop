@@ -1899,10 +1899,15 @@ mod tests {
         thread::sleep(Duration::from_millis(25));
         let snap = monitor.sample().expect("sample live hardware telemetry");
 
-        // CPU checks (`intel_pstate` Core Ultra 7 270K Plus)
+        // CPU checks (generic across physical hosts and cpufreq-less VMs/containers)
         assert!(snap.cpu.usage_percent >= 0.0 && snap.cpu.usage_percent <= 100.0);
         assert!(!snap.cpu.per_core_percent.is_empty());
-        assert!(snap.cpu.max_freq_mhz > 0);
+        let host_has_cpufreq = Path::new("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq")
+            .is_file()
+            || Path::new("/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq").is_file();
+        if host_has_cpufreq {
+            assert!(snap.cpu.max_freq_mhz > 0);
+        }
         assert!(
             snap.cpu
                 .package_temp_c
