@@ -25,8 +25,7 @@ use niridesk_ipc::{StudioTab, UiLocale};
 use niridesk_sys::{GpuDeviceInfo, discover_gpus};
 
 use crate::domains::{
-    BadgeKind, DomainCoordinator, build_section_card, configure_ellipsize, safe_icon,
-    set_badge_state, set_pointer,
+    BadgeKind, DomainCoordinator, build_section_card, safe_icon, set_badge_state, set_pointer,
 };
 use crate::i18n_helpers::format_bytes_compact;
 use crate::runtime::{StudioInitialData, StudioRuntime};
@@ -255,21 +254,30 @@ struct StatTile {
 }
 
 fn build_stat_tile(kind: OverviewStatKind, coord: &DomainCoordinator, loc: UiLocale) -> StatTile {
-    let inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-    inner.set_hexpand(true);
+    let col = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
+    col.set_hexpand(true);
 
+    let top_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    top_row.set_hexpand(true);
     let icon = safe_icon(Some(kind.icon_name()), "computer-symbolic");
-    icon.set_pixel_size(20);
-    icon.set_valign(gtk4::Align::Start);
+    icon.set_pixel_size(14);
+    icon.set_valign(gtk4::Align::Center);
     icon.add_css_class("nd-home-stat-icon");
 
-    let col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-    col.set_hexpand(true);
     let key_lbl = gtk4::Label::new(Some(kind.key_label(loc)));
     key_lbl.add_css_class("nd-overline");
-    key_lbl.set_halign(gtk4::Align::Start);
+    key_lbl.set_halign(gtk4::Align::Fill);
+    key_lbl.set_xalign(0.0);
+    key_lbl.set_hexpand(true);
+    key_lbl.set_single_line_mode(true);
+    key_lbl.set_ellipsize(pango::EllipsizeMode::End);
+    key_lbl.set_width_chars(1);
+
+    top_row.append(&icon);
+    top_row.append(&key_lbl);
+
     let value = gtk4::Label::new(None);
-    value.add_css_class("nd-nav-title");
+    value.add_css_class("nd-row-title");
     if matches!(
         kind,
         OverviewStatKind::Memory
@@ -279,17 +287,26 @@ fn build_stat_tile(kind: OverviewStatKind, coord: &DomainCoordinator, loc: UiLoc
     ) {
         value.add_css_class("nd-tabular");
     }
-    value.set_halign(gtk4::Align::Start);
-    configure_ellipsize(&value, 34);
+    value.set_halign(gtk4::Align::Fill);
+    value.set_xalign(0.0);
+    value.set_hexpand(true);
+    value.set_single_line_mode(true);
+    value.set_ellipsize(pango::EllipsizeMode::End);
+    value.set_width_chars(1);
+
     let caption = gtk4::Label::new(None);
     caption.add_css_class("nd-caption");
     if matches!(kind, OverviewStatKind::Memory | OverviewStatKind::SystemDisk) {
         caption.add_css_class("nd-tabular");
     }
-    caption.set_halign(gtk4::Align::Start);
-    configure_ellipsize(&caption, 40);
+    caption.set_halign(gtk4::Align::Fill);
+    caption.set_xalign(0.0);
+    caption.set_hexpand(true);
+    caption.set_single_line_mode(true);
+    caption.set_ellipsize(pango::EllipsizeMode::End);
+    caption.set_width_chars(1);
 
-    col.append(&key_lbl);
+    col.append(&top_row);
     col.append(&value);
     let meter = kind.has_meter().then(|| {
         let pb = gtk4::ProgressBar::new();
@@ -300,18 +317,8 @@ fn build_stat_tile(kind: OverviewStatKind, coord: &DomainCoordinator, loc: UiLoc
     });
     col.append(&caption);
 
-    let arrow = safe_icon(Some("go-next-symbolic"), "pan-end-symbolic");
-    arrow.set_pixel_size(14);
-    arrow.set_valign(gtk4::Align::Center);
-    arrow.add_css_class("nd-quick-tile-arrow");
-
-    inner.append(&icon);
-    inner.append(&col);
-    inner.append(&arrow);
-
-    let root = gtk4::Button::builder().child(&inner).build();
-    root.add_css_class("nd-subcard");
-    root.add_css_class("nd-home-stat");
+    let root = gtk4::Button::builder().child(&col).build();
+    root.add_css_class("nd-tile");
     root.add_css_class("nd-home-stat-btn");
     root.set_hexpand(true);
     let tip = kind.tooltip(loc);
@@ -434,8 +441,8 @@ pub(super) fn build_overview_card(
     ov_actions.append(&session_badge);
 
     let stats_grid = gtk4::Grid::builder()
-        .column_spacing(10)
-        .row_spacing(10)
+        .column_spacing(8)
+        .row_spacing(8)
         .column_homogeneous(true)
         .hexpand(true)
         .build();
@@ -618,8 +625,8 @@ pub(super) fn build_overview_card(
     .into_iter()
     .enumerate()
     {
-        let col = (idx % 2) as i32;
-        let row = (idx / 2) as i32;
+        let col = (idx % 4) as i32;
+        let row = (idx / 4) as i32;
         stats_grid.attach(&tile.root, col, row, 1, 1);
     }
     ov_body.append(&stats_grid);

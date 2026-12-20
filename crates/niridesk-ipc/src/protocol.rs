@@ -430,7 +430,7 @@ impl StudioTab {
             (Self::PerformanceGaming, UiLocale::EnUs) => "Performance & Gaming",
             (Self::StorageServices, UiLocale::EnUs) => "Storage & Services",
             (Self::PackagesSecurity, UiLocale::EnUs) => "Packages & Security",
-            (Self::NotificationsKeybinds, UiLocale::EnUs) => "Notifications & Keybinds",
+            (Self::NotificationsKeybinds, UiLocale::EnUs) => "Notifications & Keys",
             (Self::ConfigsAudit, UiLocale::EnUs) => "Configs & System Audit",
         }
     }

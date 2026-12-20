@@ -38,7 +38,8 @@ use niridesk_sys::{
 };
 
 use crate::domains::{
-    BadgeKind, DomainCoordinator, build_section_card, confirm_action, make_pill_button, safe_icon,
+    BadgeKind, DomainCoordinator, build_form_grid, build_group_label, build_list, build_list_row,
+    build_section_card, build_segmented, confirm_action, make_pill_button, safe_icon,
     set_badge_state, set_pill_active, set_pointer,
 };
 use crate::i18n_helpers::{default_app_role_copy, format_desktop_app_label};
@@ -108,12 +109,9 @@ pub(super) fn build_core_default_apps_card(
     apps_status_badge.add_css_class("nd-badge");
     apps_actions.append(&apps_status_badge);
 
-    let apps_grid = gtk4::Grid::builder()
-        .column_spacing(12)
-        .row_spacing(8)
-        .column_homogeneous(true)
-        .hexpand(true)
-        .build();
+    let apps_grid = build_form_grid();
+    let left_list = build_list();
+    let right_list = build_list();
 
     for (r_idx, role) in CORE_DEFAULT_APP_ROLES.into_iter().enumerate() {
         let (role_title, icon_name) = default_app_role_copy(role, loc);
@@ -121,14 +119,12 @@ pub(super) fn build_core_default_apps_card(
         let candidates =
             filter_apps_for_core_role(&initial.desktop_apps, role, current_id.as_deref(), loc);
 
-        let row_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        row_box.add_css_class("nd-subcard");
-
-        let icon = safe_icon(Some(icon_name), "applications-system-symbolic");
-        let lbl = gtk4::Label::new(Some(role_title));
-        lbl.add_css_class("nd-nav-title");
-        lbl.set_halign(gtk4::Align::Start);
-        lbl.set_hexpand(true);
+        let row = build_list_row(Some(icon_name), role_title, None, false);
+        let target_list = if r_idx % 2 == 0 {
+            &left_list
+        } else {
+            &right_list
+        };
 
         if candidates.is_empty() {
             let empty_dd =
@@ -139,10 +135,8 @@ pub(super) fn build_core_default_apps_card(
                 "系统中未检测到匹配此角色的桌面应用",
                 "No desktop application candidates detected for this role",
             )));
-            row_box.append(&icon);
-            row_box.append(&lbl);
-            row_box.append(&empty_dd);
-            apps_grid.attach(&row_box, (r_idx % 2) as i32, (r_idx / 2) as i32, 1, 1);
+            row.trailing.append(&empty_dd);
+            target_list.append(&row.root);
             continue;
         }
 
@@ -158,7 +152,7 @@ pub(super) fn build_core_default_apps_card(
         dd.set_enable_search(true);
         dd.set_search_match_mode(gtk4::StringFilterMatchMode::Substring);
         dd.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
-            lbl.upcast_ref(),
+            row.title.upcast_ref(),
         ])]);
         set_pointer(&dd);
         if runtime.read_only_mode {
@@ -218,12 +212,12 @@ pub(super) fn build_core_default_apps_card(
             );
         });
 
-        row_box.append(&icon);
-        row_box.append(&lbl);
-        row_box.append(&dd);
-        apps_grid.attach(&row_box, (r_idx % 2) as i32, (r_idx / 2) as i32, 1, 1);
+        row.trailing.append(&dd);
+        target_list.append(&row.root);
     }
 
+    apps_grid.attach(&left_list, 0, 0, 1, 1);
+    apps_grid.attach(&right_list, 1, 0, 1, 1);
     apps_body.append(&apps_grid);
     apps_card
 }
@@ -252,12 +246,11 @@ pub(super) fn build_extended_default_apps_card(
     actions.append(&status_badge);
     actions.append(&refresh_btn);
 
-    let grid = gtk4::Grid::builder()
-        .column_spacing(12)
-        .row_spacing(8)
-        .column_homogeneous(true)
-        .hexpand(true)
-        .build();
+    let grid = build_form_grid();
+    let left_list = build_list();
+    left_list.set_valign(gtk4::Align::Start);
+    let right_list = build_list();
+    right_list.set_valign(gtk4::Align::Start);
 
     struct ExtendedRoleRow {
         role: ExtendedMimeRole,
@@ -285,20 +278,7 @@ pub(super) fn build_extended_default_apps_card(
             _ => None,
         };
 
-        let row_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        row_box.add_css_class("nd-subcard");
-
-        let icon = safe_icon(Some(icon_name), "applications-multimedia-symbolic");
-        let text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
-        text_col.set_hexpand(true);
-        let lbl = gtk4::Label::new(Some(title_txt));
-        lbl.add_css_class("nd-nav-title");
-        lbl.set_halign(gtk4::Align::Start);
-        let sub = gtk4::Label::new(Some(mime_cap_txt));
-        sub.add_css_class("nd-caption");
-        sub.set_halign(gtk4::Align::Start);
-        text_col.append(&lbl);
-        text_col.append(&sub);
+        let row = build_list_row(Some(icon_name), title_txt, Some(mime_cap_txt), false);
 
         let initial_candidates = build_initial_extended_candidates(
             &desktop_apps,
@@ -319,7 +299,7 @@ pub(super) fn build_extended_default_apps_card(
         dd.set_enable_search(true);
         dd.set_search_match_mode(gtk4::StringFilterMatchMode::Substring);
         dd.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
-            lbl.upcast_ref(),
+            row.title.upcast_ref(),
         ])]);
         set_pointer(&dd);
         if runtime.read_only_mode || ids_cell.borrow().is_empty() {
@@ -385,10 +365,12 @@ pub(super) fn build_extended_default_apps_card(
             });
         }
 
-        row_box.append(&icon);
-        row_box.append(&text_col);
-        row_box.append(&dd);
-        grid.attach(&row_box, (r_idx % 2) as i32, (r_idx / 2) as i32, 1, 1);
+        row.trailing.append(&dd);
+        if r_idx < 3 {
+            left_list.append(&row.root);
+        } else {
+            right_list.append(&row.root);
+        }
 
         role_widgets.push(ExtendedRoleRow {
             role,
@@ -398,6 +380,8 @@ pub(super) fn build_extended_default_apps_card(
         });
     }
 
+    grid.attach(&left_list, 0, 0, 1, 1);
+    grid.attach(&right_list, 1, 0, 1, 1);
     body.append(&grid);
 
     let role_widgets_rc = Rc::new(role_widgets);
@@ -1061,12 +1045,15 @@ pub(super) fn build_hardware_rgb_card(
         Rc::new(Cell::new(init_razer.map(|d| d.permissions.status)));
 
     // Graceful empty-hardware notice shown when neither ENE ARGB nor Razer mouse is attached
-    let empty_hw_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    empty_hw_box.add_css_class("nd-subcard");
+    let empty_hw_box = build_list();
+    let empty_hw_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    empty_hw_row.add_css_class("nd-row");
     let empty_hw_icon = safe_icon(
         Some("preferences-desktop-peripherals-symbolic"),
         "emblem-system-symbolic",
     );
+    empty_hw_icon.set_pixel_size(16);
+    empty_hw_icon.add_css_class("nd-nav-icon");
     let empty_hw_lbl = gtk4::Label::new(Some(tr(
         loc,
         "当前主机未检测到受支持的直连主板 ARGB 控制器或 Razer 无线鼠标；连接对应设备后点击「重新扫描」即可显示专属控制面板。",
@@ -1076,27 +1063,24 @@ pub(super) fn build_hardware_rgb_card(
     empty_hw_lbl.set_halign(gtk4::Align::Start);
     empty_hw_lbl.set_wrap(true);
     empty_hw_lbl.set_xalign(0.0);
-    empty_hw_box.append(&empty_hw_icon);
-    empty_hw_box.append(&empty_hw_lbl);
+    empty_hw_row.append(&empty_hw_icon);
+    empty_hw_row.append(&empty_hw_lbl);
+    empty_hw_box.append(&empty_hw_row);
     empty_hw_box.set_visible(init_ene.is_none() && init_razer.is_none());
     rgb_body.append(&empty_hw_box);
 
     // ========================================================================
     // Subsection A: Motherboard ARGB (`0cf2:7750` ENE MS-ARGB)
     // ========================================================================
-    let ene_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    ene_box.add_css_class("nd-subcard");
+    let ene_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     ene_box.set_visible(init_ene.is_some());
 
     let ene_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let ene_icon = safe_icon(Some("preferences-color-symbolic"), "weather-clear-symbolic");
-    let ene_title = gtk4::Label::new(Some(tr(
+    let ene_title = build_group_label(tr(
         loc,
         "主板 ARGB 灯效",
         "Motherboard ARGB (0cf2:7750 ENE MS-ARGB)",
-    )));
-    ene_title.add_css_class("nd-nav-title");
-    ene_title.set_halign(gtk4::Align::Start);
+    ));
     ene_title.set_hexpand(true);
 
     let (ene_kind, ene_txt, ene_tip) = format_ene_status_badge(init_ene, loc);
@@ -1104,10 +1088,11 @@ pub(super) fn build_hardware_rgb_card(
     set_badge_state(&ene_status_badge, ene_kind, &ene_txt);
     ene_status_badge.set_tooltip_text(Some(&ene_tip));
 
-    ene_hdr.append(&ene_icon);
     ene_hdr.append(&ene_title);
     ene_hdr.append(&ene_status_badge);
     ene_box.append(&ene_hdr);
+
+    let ene_list = build_list();
 
     let init_accent = RgbColor::from(runtime.theme_state.borrow().resolved.roles.accent);
     let argb_color: Rc<Cell<RgbColor>> = Rc::new(Cell::new(init_accent));
@@ -1115,13 +1100,16 @@ pub(super) fn build_hardware_rgb_card(
     let argb_mode: Rc<Cell<RgbMode>> = Rc::new(Cell::new(RgbMode::Static));
     let argb_brightness: Rc<Cell<u8>> = Rc::new(Cell::new(80));
 
-    let ene_color_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let color_lbl = gtk4::Label::new(Some(tr(loc, "灯光颜色：", "Color:")));
-    color_lbl.add_css_class("nd-caption");
+    let ene_color_row = build_list_row(
+        Some("preferences-color-symbolic"),
+        tr(loc, "灯光颜色来源", "Lighting Color Source"),
+        None,
+        false,
+    );
 
     let argb_swatch = gtk4::DrawingArea::builder()
-        .content_width(22)
-        .content_height(22)
+        .content_width(20)
+        .content_height(20)
         .valign(gtk4::Align::Center)
         .build();
     {
@@ -1156,47 +1144,55 @@ pub(super) fn build_hardware_rgb_card(
     argb_hex_lbl.add_css_class("nd-badge");
     argb_hex_lbl.add_css_class("nd-tabular");
 
-    let src_choices = [
-        (ArgbColorSource::ThemeAccent, tr(loc, "主题强调色", "Theme Accent")),
-        (ArgbColorSource::ThemeSecondary, tr(loc, "主题辅助色", "Theme Secondary")),
-        (ArgbColorSource::WarmWhite, tr(loc, "纯净暖白", "Warm White")),
+    let src_opts: [(ArgbColorSource, &str, Option<&str>); 3] = [
+        (
+            ArgbColorSource::ThemeAccent,
+            tr(loc, "主题强调色", "Theme Accent"),
+            None,
+        ),
+        (
+            ArgbColorSource::ThemeSecondary,
+            tr(loc, "主题辅助色", "Secondary"),
+            None,
+        ),
+        (
+            ArgbColorSource::WarmWhite,
+            tr(loc, "纯净暖白", "Warm White"),
+            None,
+        ),
     ];
-    let src_btns: Rc<RefCell<Vec<(ArgbColorSource, gtk4::Button)>>> =
-        Rc::new(RefCell::new(Vec::new()));
-    let src_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-    for (src, lbl) in src_choices {
-        let btn = make_pill_button(lbl, src == ArgbColorSource::ThemeAccent);
-        src_box.append(&btn);
-        src_btns.borrow_mut().push((src, btn));
-    }
+    let src_seg = {
+        let src_state = Rc::clone(&argb_color_src);
+        let c_state = Rc::clone(&argb_color);
+        let swatch = argb_swatch.clone();
+        let hex_lbl = argb_hex_lbl.clone();
+        let rt_c = runtime.clone();
+        build_segmented(&src_opts, ArgbColorSource::ThemeAccent, move |target_src| {
+            src_state.set(target_src);
+            let next_color = match target_src {
+                ArgbColorSource::ThemeAccent => {
+                    RgbColor::from(rt_c.theme_state.borrow().resolved.roles.accent)
+                }
+                ArgbColorSource::ThemeSecondary => {
+                    RgbColor::from(rt_c.theme_state.borrow().resolved.roles.secondary)
+                }
+                ArgbColorSource::WarmWhite => RgbColor::new(0xF4, 0xF4, 0xF0),
+            };
+            c_state.set(next_color);
+            hex_lbl.set_text(&next_color.to_hex());
+            swatch.queue_draw();
+        })
+    };
 
-    let mode_spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-    mode_spacer.set_hexpand(true);
-
-    let mode_lbl = gtk4::Label::new(Some(tr(loc, "灯效模式：", "Mode:")));
-    mode_lbl.add_css_class("nd-caption");
-
-    let mode_choices = [RgbMode::Static, RgbMode::Breath, RgbMode::Off];
-    let mode_btns: Rc<RefCell<Vec<(RgbMode, gtk4::Button)>>> = Rc::new(RefCell::new(Vec::new()));
-    let mode_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-    for m in mode_choices {
-        let btn = make_pill_button(format_rgb_mode_label(m, loc), m == RgbMode::Static);
-        mode_box.append(&btn);
-        mode_btns.borrow_mut().push((m, btn));
-    }
-
-    ene_color_row.append(&color_lbl);
-    ene_color_row.append(&argb_swatch);
-    ene_color_row.append(&argb_hex_lbl);
-    ene_color_row.append(&src_box);
-    ene_color_row.append(&mode_spacer);
-    ene_color_row.append(&mode_lbl);
-    ene_color_row.append(&mode_box);
-    ene_box.append(&ene_color_row);
+    ene_color_row.trailing.append(&argb_swatch);
+    ene_color_row.trailing.append(&argb_hex_lbl);
+    ene_color_row.trailing.append(&src_seg.container);
+    ene_list.append(&ene_color_row.root);
 
     let ene_bright_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-    let ene_bright_lbl = gtk4::Label::new(Some(tr(loc, "灯光亮度：", "Brightness:")));
-    ene_bright_lbl.add_css_class("nd-caption");
+    ene_bright_row.add_css_class("nd-row");
+    let ene_bright_lbl = gtk4::Label::new(Some(tr(loc, "灯光亮度", "Brightness")));
+    ene_bright_lbl.add_css_class("nd-row-title");
     ene_bright_lbl.set_width_chars(11);
     ene_bright_lbl.set_xalign(0.0);
 
@@ -1223,12 +1219,30 @@ pub(super) fn build_hardware_rgb_card(
     ene_bright_ro.set_width_chars(5);
     ene_bright_ro.set_xalign(1.0);
 
+    let ene_mode_row = build_list_row(None, tr(loc, "灯效模式", "Lighting Mode"), None, false);
+    let mode_opts: [(RgbMode, &str, Option<&str>); 3] = [
+        (RgbMode::Static, format_rgb_mode_label(RgbMode::Static, loc), None),
+        (RgbMode::Breath, format_rgb_mode_label(RgbMode::Breath, loc), None),
+        (RgbMode::Off, format_rgb_mode_label(RgbMode::Off, loc), None),
+    ];
+    let mode_seg = {
+        let m_state = Rc::clone(&argb_mode);
+        let br_scale = ene_bright_scale.clone();
+        build_segmented(&mode_opts, RgbMode::Static, move |target_mode| {
+            m_state.set(target_mode);
+            br_scale.set_opacity(if target_mode == RgbMode::Off { 0.5 } else { 1.0 });
+        })
+    };
+    ene_mode_row.trailing.append(&mode_seg.container);
+    ene_list.append(&ene_mode_row.root);
+
     ene_bright_row.append(&ene_bright_lbl);
     ene_bright_row.append(&ene_bright_scale);
     ene_bright_row.append(&ene_bright_ro);
-    ene_box.append(&ene_bright_row);
+    ene_list.append(&ene_bright_row);
 
     let ene_act_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    ene_act_row.add_css_class("nd-row");
     let ene_feedback = gtk4::Label::new(Some(tr(
         loc,
         "仅在点击同步或应用时向硬件发送灯效指令，页面加载保持完全只读。",
@@ -1278,36 +1292,10 @@ pub(super) fn build_hardware_rgb_card(
     ene_act_row.append(&ene_feedback);
     ene_act_row.append(&sync_theme_btn);
     ene_act_row.append(&apply_ene_btn);
-    ene_box.append(&ene_act_row);
+    ene_list.append(&ene_act_row);
+    ene_box.append(&ene_list);
     rgb_body.append(&ene_box);
 
-    for (src, btn) in src_btns.borrow().iter() {
-        let target_src = *src;
-        let all_s = Rc::clone(&src_btns);
-        let src_state = Rc::clone(&argb_color_src);
-        let c_state = Rc::clone(&argb_color);
-        let swatch = argb_swatch.clone();
-        let hex_lbl = argb_hex_lbl.clone();
-        let rt_c = runtime.clone();
-        btn.connect_clicked(move |_| {
-            src_state.set(target_src);
-            for (s, b) in all_s.borrow().iter() {
-                set_pill_active(b, *s == target_src);
-            }
-            let next_color = match target_src {
-                ArgbColorSource::ThemeAccent => {
-                    RgbColor::from(rt_c.theme_state.borrow().resolved.roles.accent)
-                }
-                ArgbColorSource::ThemeSecondary => {
-                    RgbColor::from(rt_c.theme_state.borrow().resolved.roles.secondary)
-                }
-                ArgbColorSource::WarmWhite => RgbColor::new(0xF4, 0xF4, 0xF0),
-            };
-            c_state.set(next_color);
-            hex_lbl.set_text(&next_color.to_hex());
-            swatch.queue_draw();
-        });
-    }
     {
         let src_state = Rc::clone(&argb_color_src);
         let c_state = Rc::clone(&argb_color);
@@ -1332,19 +1320,6 @@ pub(super) fn build_hardware_rgb_card(
             }
         });
     }
-    for (mode_val, btn) in mode_btns.borrow().iter() {
-        let target_mode = *mode_val;
-        let all_m = Rc::clone(&mode_btns);
-        let m_state = Rc::clone(&argb_mode);
-        let br_scale = ene_bright_scale.clone();
-        btn.connect_clicked(move |_| {
-            m_state.set(target_mode);
-            for (m, b) in all_m.borrow().iter() {
-                set_pill_active(b, *m == target_mode);
-            }
-            br_scale.set_opacity(if target_mode == RgbMode::Off { 0.5 } else { 1.0 });
-        });
-    }
     {
         let br_state = Rc::clone(&argb_brightness);
         let ro = ene_bright_ro;
@@ -1363,8 +1338,8 @@ pub(super) fn build_hardware_rgb_card(
         let br_state = Rc::clone(&argb_brightness);
         let c_state = Rc::clone(&argb_color);
         let src_state = Rc::clone(&argb_color_src);
-        let all_s = Rc::clone(&src_btns);
-        let all_m = Rc::clone(&mode_btns);
+        let src_seg_c = src_seg;
+        let mode_seg_c = mode_seg;
         let swatch = argb_swatch.clone();
         let hex_lbl = argb_hex_lbl.clone();
         let br_scale = ene_bright_scale.clone();
@@ -1400,8 +1375,8 @@ pub(super) fn build_hardware_rgb_card(
             let c_done = Rc::clone(&c_state);
             let src_done = Rc::clone(&src_state);
             let m_done = Rc::clone(&m_state);
-            let all_s_done = Rc::clone(&all_s);
-            let all_m_done = Rc::clone(&all_m);
+            let src_seg_done = src_seg_c.clone();
+            let mode_seg_done = mode_seg_c.clone();
             let swatch_done = swatch.clone();
             let hex_done = hex_lbl.clone();
             let br_scale_done = br_scale.clone();
@@ -1426,12 +1401,8 @@ pub(super) fn build_hardware_rgb_card(
                             c_done.set(theme_colors.accent);
                             src_done.set(ArgbColorSource::ThemeAccent);
                             m_done.set(plan.mode);
-                            for (s, b) in all_s_done.borrow().iter() {
-                                set_pill_active(b, *s == ArgbColorSource::ThemeAccent);
-                            }
-                            for (m, b) in all_m_done.borrow().iter() {
-                                set_pill_active(b, *m == plan.mode);
-                            }
+                            src_seg_done.set_active(ArgbColorSource::ThemeAccent);
+                            mode_seg_done.set_active(plan.mode);
                             br_scale_done.set_opacity(1.0);
                             hex_done.set_text(&theme_colors.accent_hex);
                             swatch_done.queue_draw();
@@ -1550,22 +1521,15 @@ pub(super) fn build_hardware_rgb_card(
     // ========================================================================
     // Subsection B: Razer DeathAdder V3 HyperSpeed (`1532:00c5`)
     // ========================================================================
-    let razer_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    razer_box.add_css_class("nd-subcard");
+    let razer_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     razer_box.set_visible(init_razer.is_some());
 
     let razer_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let razer_icon = safe_icon(
-        Some("input-mouse-symbolic"),
-        "preferences-desktop-peripherals-symbolic",
-    );
-    let razer_title = gtk4::Label::new(Some(tr(
+    let razer_title = build_group_label(tr(
         loc,
         "Razer 炼狱蝰蛇 V3 极速版",
         "Razer DeathAdder V3 HyperSpeed (1532:00c5)",
-    )));
-    razer_title.add_css_class("nd-nav-title");
-    razer_title.set_halign(gtk4::Align::Start);
+    ));
     razer_title.set_hexpand(true);
 
     let (batt_kind, batt_txt) = format_razer_battery_badge(None, razer_access.get(), loc);
@@ -1579,7 +1543,6 @@ pub(super) fn build_hardware_rgb_card(
     set_badge_state(&razer_status_badge, rz_kind, &rz_txt);
     razer_status_badge.set_tooltip_text(Some(&rz_tip));
 
-    razer_hdr.append(&razer_icon);
     razer_hdr.append(&razer_title);
     razer_hdr.append(&razer_batt_badge);
     razer_hdr.append(&razer_status_badge);
@@ -1597,16 +1560,19 @@ pub(super) fn build_hardware_rgb_card(
     ));
     razer_box.append(&razer_udev_hint);
 
+    let razer_list = build_list();
+
     let razer_dpi: Rc<Cell<u16>> = Rc::new(Cell::new(1600));
     let razer_polling: Rc<Cell<PollingRate>> = Rc::new(Cell::new(PollingRate::Hz1000));
     let razer_sleep: Rc<Cell<u16>> = Rc::new(Cell::new(300));
     let suppress_razer_ui: Rc<Cell<bool>> = Rc::new(Cell::new(false));
 
-    let dpi_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let dpi_lbl = gtk4::Label::new(Some(tr(loc, "传感器 DPI：", "Sensor DPI:")));
-    dpi_lbl.add_css_class("nd-caption");
-    dpi_lbl.set_width_chars(11);
-    dpi_lbl.set_xalign(0.0);
+    let dpi_row = build_list_row(
+        Some("input-mouse-symbolic"),
+        tr(loc, "传感器 DPI", "Sensor DPI"),
+        None,
+        false,
+    );
 
     let dpi_preset_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
     let dpi_preset_btns: Rc<RefCell<Vec<(u16, gtk4::Button)>>> = Rc::new(RefCell::new(Vec::new()));
@@ -1644,33 +1610,30 @@ pub(super) fn build_hardware_rgb_card(
         "Set exact Razer mouse sensor DPI (100–26000)",
     )));
 
-    let poll_spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-    poll_spacer.set_hexpand(true);
+    dpi_row.trailing.append(&dpi_preset_box);
+    dpi_row.trailing.append(&dpi_spin);
+    razer_list.append(&dpi_row.root);
 
-    let poll_lbl = gtk4::Label::new(Some(tr(loc, "USB 回报率：", "Polling Rate:")));
-    poll_lbl.add_css_class("nd-caption");
-
-    let poll_choices = [PollingRate::Hz125, PollingRate::Hz500, PollingRate::Hz1000];
-    let poll_btns: Rc<RefCell<Vec<(PollingRate, gtk4::Button)>>> = Rc::new(RefCell::new(Vec::new()));
-    let poll_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-    for rate in poll_choices {
-        let btn = make_pill_button(&format!("{} Hz", rate.as_hz()), rate == PollingRate::Hz1000);
-        btn.add_css_class("nd-tabular");
-        poll_box.append(&btn);
-        poll_btns.borrow_mut().push((rate, btn));
-    }
-
-    dpi_row.append(&dpi_lbl);
-    dpi_row.append(&dpi_preset_box);
-    dpi_row.append(&dpi_spin);
-    dpi_row.append(&poll_spacer);
-    dpi_row.append(&poll_lbl);
-    dpi_row.append(&poll_box);
-    razer_box.append(&dpi_row);
+    let poll_row = build_list_row(None, tr(loc, "USB 回报率", "USB Polling Rate"), None, false);
+    let poll_opts: [(PollingRate, &str, Option<&str>); 3] = [
+        (PollingRate::Hz125, "125 Hz", None),
+        (PollingRate::Hz500, "500 Hz", None),
+        (PollingRate::Hz1000, "1000 Hz", None),
+    ];
+    let poll_seg = {
+        let p_state = Rc::clone(&razer_polling);
+        build_segmented(&poll_opts, PollingRate::Hz1000, move |target_rate| {
+            p_state.set(target_rate);
+        })
+    };
+    poll_seg.container.add_css_class("nd-tabular");
+    poll_row.trailing.append(&poll_seg.container);
+    razer_list.append(&poll_row.root);
 
     let sleep_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-    let sleep_lbl = gtk4::Label::new(Some(tr(loc, "无线休眠延时：", "Idle Sleep:")));
-    sleep_lbl.add_css_class("nd-caption");
+    sleep_row.add_css_class("nd-row");
+    let sleep_lbl = gtk4::Label::new(Some(tr(loc, "无线休眠延时", "Idle Sleep")));
+    sleep_lbl.add_css_class("nd-row-title");
     sleep_lbl.set_width_chars(11);
     sleep_lbl.set_xalign(0.0);
 
@@ -1707,9 +1670,10 @@ pub(super) fn build_hardware_rgb_card(
     sleep_row.append(&sleep_lbl);
     sleep_row.append(&sleep_scale);
     sleep_row.append(&sleep_ro);
-    razer_box.append(&sleep_row);
+    razer_list.append(&sleep_row);
 
     let razer_act_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    razer_act_row.add_css_class("nd-row");
     let razer_feedback = gtk4::Label::new(Some(tr(
         loc,
         "支持板载 DPI、USB 回报率与无线休眠写入；电量在设备可读时自动刷新。",
@@ -1755,7 +1719,8 @@ pub(super) fn build_hardware_rgb_card(
     razer_act_row.append(&razer_feedback);
     razer_act_row.append(&read_razer_btn);
     razer_act_row.append(&apply_razer_btn);
-    razer_box.append(&razer_act_row);
+    razer_list.append(&razer_act_row);
+    razer_box.append(&razer_list);
     rgb_body.append(&razer_box);
 
     for (preset, btn) in dpi_preset_btns.borrow().iter() {
@@ -1789,17 +1754,6 @@ pub(super) fn build_hardware_rgb_card(
             }
         });
     }
-    for (rate, btn) in poll_btns.borrow().iter() {
-        let target_rate = *rate;
-        let all_p = Rc::clone(&poll_btns);
-        let p_state = Rc::clone(&razer_polling);
-        btn.connect_clicked(move |_| {
-            p_state.set(target_rate);
-            for (r, b) in all_p.borrow().iter() {
-                set_pill_active(b, *r == target_rate);
-            }
-        });
-    }
     {
         let s_state = Rc::clone(&razer_sleep);
         let ro = sleep_ro.clone();
@@ -1823,7 +1777,7 @@ pub(super) fn build_hardware_rgb_card(
         let sup = Rc::clone(&suppress_razer_ui);
         let spin_w = dpi_spin.clone();
         let dpi_btns = Rc::clone(&dpi_preset_btns);
-        let poll_bs = Rc::clone(&poll_btns);
+        let poll_seg_w = poll_seg;
         let sl_adj = sleep_adj.clone();
         let sl_ro = sleep_ro.clone();
         Rc::new(move |status: &MouseStatus| {
@@ -1841,9 +1795,7 @@ pub(super) fn build_hardware_rgb_card(
             }
             if let Ok(rate) = PollingRate::from_hz(status.polling_rate_hz) {
                 poll_s.set(rate);
-                for (r, b) in poll_bs.borrow().iter() {
-                    set_pill_active(b, *r == rate);
-                }
+                poll_seg_w.set_active(rate);
             }
             let sleep_val = status
                 .idle_sleep_seconds

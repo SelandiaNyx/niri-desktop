@@ -41,8 +41,7 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 
 use crate::domains::{
-    DomainCoordinator, SubtabSpec, build_domain_hero, build_subtab_workspace,
-    create_subtab_scroller,
+    DomainCoordinator, SubtabSpec, build_domain_frame, create_subtab_scroller,
 };
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
@@ -133,32 +132,6 @@ pub fn build_storage_services_domain(
     initial: &StudioInitialData,
     coord: &DomainCoordinator,
 ) -> gtk4::ScrolledWindow {
-    // Outer non-scrolling shell keeps `hero` + segmented sub-tab bar fixed above the active
-    // sub-tab `ScrolledWindow` viewport while preserving the `-> gtk4::ScrolledWindow` signature.
-    let outer_scroller = gtk4::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk4::PolicyType::Never)
-        .vscrollbar_policy(gtk4::PolicyType::Never)
-        .hexpand(true)
-        .vexpand(true)
-        .build();
-    outer_scroller.add_css_class("nd-studio-viewport");
-
-    let outer_page = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
-    outer_page.set_hexpand(true);
-    outer_page.set_vexpand(true);
-    outer_page.set_margin_top(16);
-    outer_page.set_margin_start(20);
-    outer_page.set_margin_end(20);
-
-    let outer_clamp = libadwaita::Clamp::builder()
-        .maximum_size(1180)
-        .tightening_threshold(880)
-        .hexpand(true)
-        .vexpand(true)
-        .child(&outer_page)
-        .build();
-    outer_scroller.set_child(Some(&outer_clamp));
-
     let (disks_scroller, disks_page) = create_subtab_scroller();
     let (boot_scroller, boot_page) = create_subtab_scroller();
     let (services_scroller, services_page) = create_subtab_scroller();
@@ -166,24 +139,43 @@ pub fn build_storage_services_domain(
 
     let loc = runtime.theme_state.borrow().locale;
 
-    let mount_cnt = initial.storage_overview.mounts.len();
+    let fs_cnt = disks_mounts::count_unique_filesystems(&initial.storage_overview.mounts);
     let svc_cnt = initial.systemd_services.len();
     let hero_badge_txt = match loc {
-        UiLocale::ZhCn => format!("{mount_cnt} 个分区 · {svc_cnt} 项服务"),
-        UiLocale::EnUs => format!("{mount_cnt} Mounts · {svc_cnt} Units"),
+        UiLocale::ZhCn => format!("{fs_cnt} 个文件系统 · {svc_cnt} 项服务"),
+        UiLocale::EnUs => format!("{fs_cnt} Disks · {svc_cnt} Units"),
     };
 
-    let (hero, hero_badge) = build_domain_hero(
-        tr(loc, "存储、引导、服务与日志", "STORAGE, BOOT, SERVICES & LOGS"),
-        tr(loc, "存储与服务", "Storage & Services"),
-        tr(
-            loc,
-            "监控磁盘空间、SMART 健康与 fstab 挂载、ZRAM 压缩、内核引导与系统快照，统一控制 systemd 服务、定时任务与实时日志。",
-            "Monitor disk usage, SMART health, fstab mounts, ZRAM compression, boot kernels, and snapshots; control systemd units, timers, boot profile, and live logs.",
+    let subtabs: [SubtabSpec<'_>; 4] = [
+        (
+            "disks-zram",
+            tr(loc, "磁盘与内存优化", "Disks & ZRAM"),
+            "drive-harddisk-symbolic",
+            disks_scroller.clone().upcast::<gtk4::Widget>(),
         ),
-        &hero_badge_txt,
-    );
-    outer_page.append(&hero);
+        (
+            "boot-snap",
+            tr(loc, "内核引导与快照", "Boot & Snaps"),
+            "system-reboot-symbolic",
+            boot_scroller.clone().upcast::<gtk4::Widget>(),
+        ),
+        (
+            "services",
+            tr(loc, "系统服务与定时任务", "Services & Timers"),
+            "system-run-symbolic",
+            services_scroller.clone().upcast::<gtk4::Widget>(),
+        ),
+        (
+            "logs",
+            tr(loc, "实时系统日志", "Logs"),
+            "text-x-generic-symbolic",
+            logs_scroller.clone().upcast::<gtk4::Widget>(),
+        ),
+    ];
+    let frame = build_domain_frame(&hero_badge_txt, &subtabs, coord);
+    let outer_scroller = frame.outer_scroller;
+    let pane = frame.pane;
+    let hero_badge = frame.status_badge;
 
     // Sub-tab 1 ("disks-zram")
     let disk_card = disks_mounts::build_mounts_card(runtime, initial, coord, &hero_badge, loc);
@@ -218,37 +210,6 @@ pub fn build_storage_services_domain(
     services_page.append(&svc_card);
     services_page.append(&timers_card);
     services_page.append(&boot_card);
-
-    // Build 4-Sub-Tab Workspace and register every card anchor
-    let subtabs: [SubtabSpec<'_>; 4] = [
-        (
-            "disks-zram",
-            tr(loc, "磁盘与内存优化", "Disks & ZRAM"),
-            "drive-harddisk-symbolic",
-            disks_scroller.clone().upcast::<gtk4::Widget>(),
-        ),
-        (
-            "boot-snap",
-            tr(loc, "内核引导与快照", "Boot & Snapshots"),
-            "system-reboot-symbolic",
-            boot_scroller.clone().upcast::<gtk4::Widget>(),
-        ),
-        (
-            "services",
-            tr(loc, "系统服务与定时任务", "Services & Timers"),
-            "system-run-symbolic",
-            services_scroller.clone().upcast::<gtk4::Widget>(),
-        ),
-        (
-            "logs",
-            tr(loc, "实时系统日志", "System Logs"),
-            "text-x-generic-symbolic",
-            logs_scroller.clone().upcast::<gtk4::Widget>(),
-        ),
-    ];
-    let pane = build_subtab_workspace(&subtabs);
-    coord.bind_stack_motion(&pane.stack);
-    outer_page.append(&pane.container);
 
     coord.register_card_in_subtab(
         "storage-mounts",
@@ -341,9 +302,9 @@ mod tests {
                     "Monitor disk usage, SMART health, fstab mounts, ZRAM compression, boot kernels, and snapshots; control systemd units, timers, boot profile, and live logs.",
                 ),
                 tr(loc, "磁盘与内存优化", "Disks & ZRAM"),
-                tr(loc, "内核引导与快照", "Boot & Snapshots"),
+                tr(loc, "内核引导与快照", "Boot & Snaps"),
                 tr(loc, "系统服务与定时任务", "Services & Timers"),
-                tr(loc, "实时系统日志", "System Logs"),
+                tr(loc, "实时系统日志", "Logs"),
             ] {
                 assert_eq!(
                     validate_single_language_copy(loc, s),

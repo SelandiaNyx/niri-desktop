@@ -32,8 +32,9 @@ use niridesk_sys::{
 };
 
 use crate::domains::{
-    BadgeKind, DomainCoordinator, build_section_card, clear_box_children, configure_ellipsize,
-    make_pill_button, set_badge_state, set_pill_active, set_pointer,
+    BadgeKind, DomainCoordinator, SegmentedControl, build_group_label, build_list, build_list_row,
+    build_section_card, build_segmented, clear_box_children, configure_ellipsize, make_pill_button,
+    set_badge_state, set_pointer,
 };
 use crate::i18n_helpers::format_bytes_compact;
 use crate::runtime::{StudioInitialData, StudioRuntime};
@@ -80,6 +81,22 @@ pub fn scx_pill_label(choice: ScxSchedulerChoice, loc: UiLocale) -> &'static str
         ScxSchedulerChoice::ScxRusty => tr(loc, "scx_rusty (多核均衡)", "scx_rusty (Multi-Core)"),
         ScxSchedulerChoice::ScxFlash => tr(loc, "scx_flash (极速交互)", "scx_flash (Low Jitter)"),
     }
+}
+
+/// Compact segmented-button label (`EEVDF` / `scx_lavd` / `scx_bpfland` / `scx_rusty` / `scx_flash`);
+/// full description is shown in tooltips and the caption line below.
+fn scx_short_label(choice: ScxSchedulerChoice) -> &'static str {
+    match choice {
+        ScxSchedulerChoice::DefaultEevdf => "EEVDF",
+        ScxSchedulerChoice::ScxLavd => "scx_lavd",
+        ScxSchedulerChoice::ScxBpfland => "scx_bpfland",
+        ScxSchedulerChoice::ScxRusty => "scx_rusty",
+        ScxSchedulerChoice::ScxFlash => "scx_flash",
+    }
+}
+
+fn scx_full_tooltip(choice: ScxSchedulerChoice, loc: UiLocale) -> String {
+    format!("{} — {}", scx_pill_label(choice, loc), choice.desc(loc.is_zh()))
 }
 
 /// Pure single-language display label for common Linux `cpufreq` governors.
@@ -248,82 +265,194 @@ pub fn build_scx_silicon_card(
 
     let scx_badge = gtk4::Label::new(None);
     set_badge_state(&scx_badge, BadgeKind::Neutral, tr(loc, "探测中…", "Probing..."));
-    let btn_refresh = make_pill_button(tr(loc, "刷新", "Refresh"), false);
-    btn_refresh.set_tooltip_text(Some(tr(
-        loc,
-        "重新读取内核 sched_ext 状态与处理器调频参数",
-        "Re-probe live sched_ext and CPU silicon parameters",
-    )));
-    actions.append(&scx_badge);
-    actions.append(&btn_refresh);
-
-    // ------------------------------------------------------------------------
-    // Section 1: Live `sched_ext` (`scx`) Kernel Scheduler Switcher
-    // ------------------------------------------------------------------------
-    let scx_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    scx_box.add_css_class("nd-subcard");
-
-    let scx_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let scx_title = gtk4::Label::new(Some(tr(
-        loc,
-        "sched_ext 内核调度器切换",
-        "Live sched_ext (scx) Kernel Scheduler",
-    )));
-    scx_title.add_css_class("nd-nav-title");
-    scx_title.set_halign(gtk4::Align::Start);
-    scx_title.set_hexpand(true);
-
+    let scx_ops_badge = gtk4::Label::new(None);
+    scx_ops_badge.add_css_class("nd-badge");
+    scx_ops_badge.add_css_class("nd-user-content");
+    scx_ops_badge.set_visible(false);
     let scx_service_badge = gtk4::Label::new(None);
     set_badge_state(
         &scx_service_badge,
         BadgeKind::Neutral,
         tr(loc, "读取服务状态…", "Checking service..."),
     );
-    let scx_ops_badge = gtk4::Label::new(None);
-    scx_ops_badge.add_css_class("nd-badge");
-    scx_ops_badge.add_css_class("nd-user-content");
-    scx_ops_badge.set_visible(false);
+    let btn_refresh = make_pill_button(tr(loc, "刷新", "Refresh"), false);
+    btn_refresh.set_tooltip_text(Some(tr(
+        loc,
+        "重新读取内核 sched_ext 状态与处理器调频参数",
+        "Re-probe live sched_ext and CPU silicon parameters",
+    )));
+    actions.append(&scx_ops_badge);
+    actions.append(&scx_service_badge);
+    actions.append(&scx_badge);
+    actions.append(&btn_refresh);
 
-    scx_hdr.append(&scx_title);
-    scx_hdr.append(&scx_ops_badge);
-    scx_hdr.append(&scx_service_badge);
-    scx_box.append(&scx_hdr);
+    // Unified single borderless `.nd-list` combining `sched_ext` segmented switcher and CPU
+    // silicon controls (governor / EPP / Turbo Boost), eliminating nested `.nd-subcard` boxes.
+    let silicon_list = build_list();
 
-    let scx_flow = gtk4::FlowBox::builder()
-        .selection_mode(gtk4::SelectionMode::None)
-        .row_spacing(6)
-        .column_spacing(6)
-        .max_children_per_line(5)
-        .hexpand(true)
-        .build();
+    // State slots shared by segmented callbacks and snapshot refresher
+    let busy_scx = Rc::new(Cell::new(false));
+    let busy_cpu = Rc::new(Cell::new(false));
+    let current_scx_choice = Rc::new(Cell::new(ScxSchedulerChoice::DefaultEevdf));
+    let turbo_syncing = Rc::new(Cell::new(false));
+    let refresh_slot: RefreshSlot = Rc::new(RefCell::new(None));
+    let refresh_slot_weak = Rc::downgrade(&refresh_slot);
+    let scx_seg_slot: Rc<RefCell<Option<SegmentedControl<ScxSchedulerChoice>>>> =
+        Rc::new(RefCell::new(None));
 
-    let scx_buttons: Rc<RefCell<Vec<(ScxSchedulerChoice, gtk4::Button)>>> =
-        Rc::new(RefCell::new(Vec::new()));
-    for choice in ScxSchedulerChoice::ALL {
-        let active = choice == ScxSchedulerChoice::DefaultEevdf;
-        let btn = make_pill_button(scx_pill_label(choice, loc), active);
-        if runtime.read_only_mode {
-            btn.set_sensitive(false);
-            btn.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
-        } else {
-            btn.set_tooltip_text(Some(choice.desc(loc.is_zh())));
-        }
-        scx_flow.insert(&btn, -1);
-        if let Some(child) = scx_flow.last_child() {
-            child.set_focusable(false);
-        }
-        scx_buttons.borrow_mut().push((choice, btn));
+    // Row 1: `sched_ext` kernel scheduler segmented switcher + 1-line live description
+    let scx_row = build_list_row(
+        None,
+        tr(loc, "sched_ext 内核调度器", "sched_ext Scheduler"),
+        Some(ScxSchedulerChoice::DefaultEevdf.desc(loc.is_zh())),
+        false,
+    );
+    let scx_desc_lbl = scx_row
+        .subtitle
+        .clone()
+        .unwrap_or_else(|| gtk4::Label::new(None));
+
+    let scx_tips: Vec<String> = ScxSchedulerChoice::ALL
+        .iter()
+        .map(|&c| {
+            if runtime.read_only_mode {
+                tr(loc, "只读预览模式", "Read-only preview").to_string()
+            } else {
+                scx_full_tooltip(c, loc)
+            }
+        })
+        .collect();
+    let scx_opts: Vec<(ScxSchedulerChoice, &str, Option<&str>)> = ScxSchedulerChoice::ALL
+        .iter()
+        .zip(scx_tips.iter())
+        .map(|(&choice, tip)| (choice, scx_short_label(choice), Some(tip.as_str())))
+        .collect();
+
+    let scx_seg = {
+        let rt_run = runtime.clone();
+        let coord_run = coord.clone();
+        let busy_s = Rc::clone(&busy_scx);
+        let cur_scx = Rc::clone(&current_scx_choice);
+        let seg_lock = Rc::clone(&scx_seg_slot);
+        let badge_w = scx_badge.clone();
+        let slot_w = refresh_slot_weak.clone();
+        let card_weak = card.downgrade();
+
+        build_segmented(&scx_opts, ScxSchedulerChoice::DefaultEevdf, move |target| {
+            if rt_run.read_only_mode || busy_s.get() {
+                if let Some(seg) = seg_lock.borrow().as_ref() {
+                    seg.set_active(cur_scx.get());
+                }
+                return;
+            }
+            if cur_scx.get() == target {
+                return;
+            }
+            let target_lbl = scx_pill_label(target, loc);
+            let body_txt = match loc {
+                UiLocale::ZhCn => format!(
+                    "将通过 Polkit 管理员授权挂载并切换内核调度器至“{target_lbl}”（可随时切回默认 EEVDF）。是否继续？"
+                ),
+                UiLocale::EnUs => format!(
+                    "Requests Polkit authorization to attach kernel scheduler \"{target_lbl}\" (reversible back to EEVDF anytime). Continue?"
+                ),
+            };
+            let rt_inner = rt_run.clone();
+            let coord_fin = coord_run.clone();
+            let busy_fin = Rc::clone(&busy_s);
+            let seg_inner = Rc::clone(&seg_lock);
+            let seg_cancel = Rc::clone(&seg_lock);
+            let cur_cancel = Rc::clone(&cur_scx);
+            let badge_fin = badge_w.clone();
+            let slot_fin = slot_w.clone();
+            let parent_w = card_weak.upgrade();
+
+            super::confirm_suggested(
+                parent_w.as_ref(),
+                tr(loc, "切换 sched_ext 内核调度器？", "Switch sched_ext Scheduler?"),
+                &body_txt,
+                tr(loc, "授权切换", "Authorize & Switch"),
+                loc,
+                move || {
+                    busy_fin.set(true);
+                    if let Some(seg) = seg_inner.borrow().as_ref() {
+                        seg.set_sensitive(false);
+                    }
+                    set_badge_state(
+                        &badge_fin,
+                        BadgeKind::Neutral,
+                        tr(loc, "正在挂载调度器…", "Attaching scheduler..."),
+                    );
+                    let badge_done = badge_fin.clone();
+                    let busy_done = Rc::clone(&busy_fin);
+                    let coord_done = coord_fin.clone();
+                    let slot_done = slot_fin.clone();
+
+                    coord_fin.spawn_scoped(
+                        &rt_inner,
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                switch_scx_scheduler_via_polkit(target)
+                            })
+                            .await
+                            .map_err(|e| SystemOpsError::CommandFailed(e.to_string()))?
+                        },
+                        move |res| {
+                            busy_done.set(false);
+                            match res {
+                                Ok(()) => {
+                                    let label = scx_pill_label(target, loc);
+                                    let msg = match loc {
+                                        UiLocale::ZhCn => format!("已切换内核调度器：{label}"),
+                                        UiLocale::EnUs => {
+                                            format!("Switched kernel scheduler: {label}")
+                                        }
+                                    };
+                                    coord_done.toast(&msg);
+                                }
+                                Err(ref err) => {
+                                    set_badge_state(
+                                        &badge_done,
+                                        BadgeKind::Err,
+                                        tr(loc, "切换失败", "Failed"),
+                                    );
+                                    let msg = format_polkit_outcome_err(
+                                        err,
+                                        "已取消 Polkit 授权，内核调度器未变更。",
+                                        "Polkit authentication cancelled; scheduler unchanged.",
+                                        "切换 sched_ext 调度器失败",
+                                        "Failed switching sched_ext scheduler",
+                                        loc,
+                                    );
+                                    coord_done.toast(&msg);
+                                }
+                            }
+                            if let Some(slot) = slot_done.upgrade()
+                                && let Some(ref f) = *slot.borrow()
+                            {
+                                f();
+                            }
+                        },
+                    );
+                },
+                move || {
+                    if let Some(seg) = seg_cancel.borrow().as_ref() {
+                        seg.set_active(cur_cancel.get());
+                    }
+                },
+            );
+        })
+    };
+    scx_seg.container.add_css_class("nd-tabular");
+    if runtime.read_only_mode {
+        scx_seg.set_sensitive(false);
     }
-    scx_box.append(&scx_flow);
-
-    let scx_desc_lbl = gtk4::Label::new(Some(ScxSchedulerChoice::DefaultEevdf.desc(loc.is_zh())));
-    scx_desc_lbl.add_css_class("nd-caption");
-    scx_desc_lbl.set_halign(gtk4::Align::Start);
-    scx_desc_lbl.set_xalign(0.0);
-    scx_desc_lbl.set_wrap(true);
-    scx_box.append(&scx_desc_lbl);
+    *scx_seg_slot.borrow_mut() = Some(scx_seg.clone());
+    scx_row.trailing.append(&scx_seg.container);
+    silicon_list.append(&scx_row.root);
 
     let scx_hint_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    scx_hint_row.add_css_class("nd-row");
     scx_hint_row.set_visible(false);
     let scx_hint_lbl = gtk4::Label::new(None);
     scx_hint_lbl.add_css_class("nd-caption");
@@ -346,25 +475,24 @@ pub fn build_scx_silicon_card(
     }
     scx_hint_row.append(&scx_hint_lbl);
     scx_hint_row.append(&scx_install_btn);
-    scx_box.append(&scx_hint_row);
+    silicon_list.append(&scx_hint_row);
 
-    body.append(&scx_box);
-
-    // ------------------------------------------------------------------------
-    // Section 2: CPU Silicon Governor, EPP & Turbo Boost Control
-    // ------------------------------------------------------------------------
-    let cpu_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    cpu_box.add_css_class("nd-subcard");
-
-    let cpu_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let cpu_title = gtk4::Label::new(Some(tr(
-        loc,
-        "处理器调速器、EPP 与睿频加速",
-        "CPU Silicon Governor, EPP & Turbo Boost",
-    )));
-    cpu_title.add_css_class("nd-nav-title");
-    cpu_title.set_halign(gtk4::Align::Start);
-    cpu_title.set_hexpand(true);
+    // Row 2: Processor & Scaling Driver telemetry row
+    let cpu_info_row = build_list_row(
+        None,
+        tr(loc, "处理器与调频驱动", "Processor & Scaling Driver"),
+        Some(if initial.cpu_topology.model_name.trim().is_empty() {
+            "—"
+        } else {
+            initial.cpu_topology.model_name.trim()
+        }),
+        false,
+    );
+    let cpu_model_val = cpu_info_row
+        .subtitle
+        .clone()
+        .unwrap_or_else(|| gtk4::Label::new(None));
+    cpu_model_val.add_css_class("nd-user-content");
 
     let cpu_freq_badge = gtk4::Label::new(Some("—"));
     cpu_freq_badge.add_css_class("nd-badge");
@@ -375,36 +503,16 @@ pub fn build_scx_silicon_card(
     cpu_driver_badge.add_css_class("nd-badge");
     cpu_driver_badge.add_css_class("nd-user-content");
 
-    cpu_hdr.append(&cpu_title);
-    cpu_hdr.append(&cpu_freq_badge);
-    cpu_hdr.append(&cpu_driver_badge);
-    cpu_box.append(&cpu_hdr);
+    cpu_info_row.trailing.append(&cpu_freq_badge);
+    cpu_info_row.trailing.append(&cpu_driver_badge);
+    silicon_list.append(&cpu_info_row.root);
 
-    // Processor model & driver subtitle
-    let cpu_model_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let cpu_model_key = gtk4::Label::new(Some(tr(loc, "处理器与调频驱动：", "Processor & Driver:")));
-    cpu_model_key.add_css_class("nd-caption");
-    let cpu_model_val = gtk4::Label::new(Some(
-        if initial.cpu_topology.model_name.trim().is_empty() {
-            "—"
-        } else {
-            initial.cpu_topology.model_name.trim()
-        },
-    ));
-    cpu_model_val.add_css_class("nd-caption");
-    cpu_model_val.add_css_class("nd-user-content");
-    cpu_model_val.set_halign(gtk4::Align::Start);
-    cpu_model_val.set_hexpand(true);
-    configure_ellipsize(&cpu_model_val, 54);
-    cpu_model_row.append(&cpu_model_key);
-    cpu_model_row.append(&cpu_model_val);
-    cpu_box.append(&cpu_model_row);
-
-    // Dynamic Governor + EPP rows container
-    let gov_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let gov_key = gtk4::Label::new(Some(tr(loc, "调频策略：", "Governor:")));
-    gov_key.add_css_class("nd-caption");
-    gov_key.set_width_chars(14);
+    // Row 3: CPU Governor compact list row
+    let gov_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    gov_row.add_css_class("nd-row");
+    let gov_key = gtk4::Label::new(Some(tr(loc, "调频策略", "Governor")));
+    gov_key.add_css_class("nd-row-title");
+    gov_key.set_width_chars(12);
     gov_key.set_xalign(0.0);
     let gov_flow = gtk4::FlowBox::builder()
         .selection_mode(gtk4::SelectionMode::None)
@@ -415,12 +523,14 @@ pub fn build_scx_silicon_card(
         .build();
     gov_row.append(&gov_key);
     gov_row.append(&gov_flow);
-    cpu_box.append(&gov_row);
+    silicon_list.append(&gov_row);
 
-    let epp_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let epp_key = gtk4::Label::new(Some(tr(loc, "EPP 能效：", "EPP Policy:")));
-    epp_key.add_css_class("nd-caption");
-    epp_key.set_width_chars(14);
+    // Row 4: CPU EPP Policy compact list row
+    let epp_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    epp_row.add_css_class("nd-row");
+    let epp_key = gtk4::Label::new(Some(tr(loc, "EPP 能效", "EPP Policy")));
+    epp_key.add_css_class("nd-row-title");
+    epp_key.set_width_chars(12);
     epp_key.set_xalign(0.0);
     let epp_flow = gtk4::FlowBox::builder()
         .selection_mode(gtk4::SelectionMode::None)
@@ -432,8 +542,11 @@ pub fn build_scx_silicon_card(
     epp_row.append(&epp_key);
     epp_row.append(&epp_flow);
     epp_row.set_visible(false);
-    cpu_box.append(&epp_row);
+    silicon_list.append(&epp_row);
 
+    let epp_hint_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    epp_hint_row.add_css_class("nd-row");
+    epp_hint_row.set_visible(false);
     let epp_hint_lbl = gtk4::Label::new(Some(tr(
         loc,
         "当前性能优先调速器已自动锁定硬件最高性能；点选均衡或节能 EPP 档位将自动切回动态调频并生效。",
@@ -444,24 +557,24 @@ pub fn build_scx_silicon_card(
     epp_hint_lbl.set_hexpand(true);
     epp_hint_lbl.set_xalign(0.0);
     epp_hint_lbl.set_wrap(true);
-    epp_hint_lbl.set_visible(false);
-    cpu_box.append(&epp_hint_lbl);
+    epp_hint_row.append(&epp_hint_lbl);
+    silicon_list.append(&epp_hint_row);
 
-    // Turbo Boost row
-    let turbo_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let turbo_key = gtk4::Label::new(Some(tr(loc, "睿频加速：", "Turbo Boost:")));
-    turbo_key.add_css_class("nd-caption");
-    turbo_key.set_width_chars(14);
-    turbo_key.set_xalign(0.0);
-
-    let turbo_state_lbl = gtk4::Label::new(Some(tr(
-        loc,
-        "正在检测处理器睿频接口…",
-        "Probing processor turbo interface...",
-    )));
-    turbo_state_lbl.add_css_class("nd-caption");
-    turbo_state_lbl.set_halign(gtk4::Align::Start);
-    turbo_state_lbl.set_hexpand(true);
+    // Row 5: Turbo Boost compact list row
+    let turbo_row = build_list_row(
+        None,
+        tr(loc, "睿频加速", "Turbo Boost"),
+        Some(tr(
+            loc,
+            "正在检测处理器睿频接口…",
+            "Probing processor turbo interface...",
+        )),
+        false,
+    );
+    let turbo_state_lbl = turbo_row
+        .subtitle
+        .clone()
+        .unwrap_or_else(|| gtk4::Label::new(None));
 
     let turbo_switch = gtk4::Switch::builder()
         .active(false)
@@ -469,37 +582,32 @@ pub fn build_scx_silicon_card(
         .valign(gtk4::Align::Center)
         .build();
     turbo_switch.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
-        turbo_key.upcast_ref(),
+        turbo_row.title.upcast_ref(),
     ])]);
     set_pointer(&turbo_switch);
     if runtime.read_only_mode {
         turbo_switch.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
     }
 
-    turbo_row.append(&turbo_key);
-    turbo_row.append(&turbo_state_lbl);
-    turbo_row.append(&turbo_switch);
-    cpu_box.append(&turbo_row);
+    turbo_row.trailing.append(&turbo_switch);
+    silicon_list.append(&turbo_row.root);
 
+    let cpu_fallback_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    cpu_fallback_row.add_css_class("nd-row");
+    cpu_fallback_row.set_visible(false);
     let cpu_fallback_lbl = gtk4::Label::new(None);
     cpu_fallback_lbl.add_css_class("nd-caption");
     cpu_fallback_lbl.set_halign(gtk4::Align::Start);
     cpu_fallback_lbl.set_xalign(0.0);
     cpu_fallback_lbl.set_wrap(true);
-    cpu_fallback_lbl.set_visible(false);
-    cpu_box.append(&cpu_fallback_lbl);
+    cpu_fallback_row.append(&cpu_fallback_lbl);
+    silicon_list.append(&cpu_fallback_row);
 
-    body.append(&cpu_box);
+    body.append(&silicon_list);
 
     // ------------------------------------------------------------------------
     // Live state binding & async refresh slot
     // ------------------------------------------------------------------------
-    let busy_scx = Rc::new(Cell::new(false));
-    let busy_cpu = Rc::new(Cell::new(false));
-    let current_scx_choice = Rc::new(Cell::new(ScxSchedulerChoice::DefaultEevdf));
-    let turbo_syncing = Rc::new(Cell::new(false));
-    let refresh_slot: RefreshSlot = Rc::new(RefCell::new(None));
-    let refresh_slot_weak = Rc::downgrade(&refresh_slot);
     let init_cpu_model = initial.cpu_topology.model_name.trim().to_string();
 
     let apply_snapshot: Rc<dyn Fn(&SiliconSnapshot)> = {
@@ -508,7 +616,7 @@ pub fn build_scx_silicon_card(
         let scx_b = scx_badge.clone();
         let scx_svc_b = scx_service_badge;
         let scx_ops_b = scx_ops_badge;
-        let scx_btns = Rc::clone(&scx_buttons);
+        let scx_seg_c = scx_seg;
         let scx_desc = scx_desc_lbl;
         let scx_hint_r = scx_hint_row;
         let scx_hint = scx_hint_lbl;
@@ -523,10 +631,11 @@ pub fn build_scx_silicon_card(
         let g_flow = gov_flow;
         let e_row = epp_row;
         let e_flow = epp_flow;
-        let e_hint = epp_hint_lbl;
+        let e_hint = epp_hint_row;
         let t_lbl = turbo_state_lbl;
         let t_sw = turbo_switch.clone();
         let t_sync = Rc::clone(&turbo_syncing);
+        let fb_row = cpu_fallback_row;
         let fb_lbl = cpu_fallback_lbl;
         let busy_cp = Rc::clone(&busy_cpu);
         let ref_slot_w = refresh_slot_weak.clone();
@@ -580,21 +689,24 @@ pub fn build_scx_silicon_card(
             }
 
             let mut missing_any_scx = false;
-            for (choice, btn) in scx_btns.borrow().iter() {
-                set_pill_active(btn, *choice == scx.active_choice);
-                let installed = scx.installed_schedulers.contains(choice);
-                let usable = *choice == ScxSchedulerChoice::DefaultEevdf
+            scx_seg_c.set_active(scx.active_choice);
+            for choice in ScxSchedulerChoice::ALL {
+                let installed = scx.installed_schedulers.contains(&choice);
+                let usable = choice == ScxSchedulerChoice::DefaultEevdf
                     || (scx.kernel_supported && installed);
-                if *choice != ScxSchedulerChoice::DefaultEevdf && !installed {
+                if choice != ScxSchedulerChoice::DefaultEevdf && !installed {
                     missing_any_scx = true;
                 }
                 if rt_c.read_only_mode {
-                    btn.set_sensitive(false);
-                    btn.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+                    scx_seg_c.set_option_sensitive(choice, false);
+                    scx_seg_c.set_option_tooltip(
+                        choice,
+                        Some(tr(loc, "只读预览模式", "Read-only preview")),
+                    );
                 } else if busy_s.get() {
-                    btn.set_sensitive(false);
+                    scx_seg_c.set_option_sensitive(choice, false);
                 } else if !usable {
-                    btn.set_sensitive(false);
+                    scx_seg_c.set_option_sensitive(choice, false);
                     let tip = if !scx.kernel_supported {
                         tr(
                             loc,
@@ -608,13 +720,16 @@ pub fn build_scx_silicon_card(
                             "Scheduler binary not installed (install scx-scheds)",
                         )
                     };
-                    btn.set_tooltip_text(Some(tip));
+                    scx_seg_c.set_option_tooltip(choice, Some(tip));
                 } else {
-                    btn.set_sensitive(true);
-                    btn.set_tooltip_text(Some(choice.desc(loc.is_zh())));
+                    scx_seg_c.set_option_sensitive(choice, true);
+                    let full_tip = scx_full_tooltip(choice, loc);
+                    scx_seg_c.set_option_tooltip(choice, Some(&full_tip));
                 }
             }
-            scx_desc.set_text(scx.active_choice.desc(loc.is_zh()));
+            let desc_txt = scx.active_choice.desc(loc.is_zh());
+            scx_desc.set_text(desc_txt);
+            scx_desc.set_tooltip_text(Some(desc_txt));
 
             if !scx.kernel_supported {
                 scx_hint.set_text(tr(
@@ -981,9 +1096,9 @@ pub fn build_scx_silicon_card(
                     "提示：虚拟机或部分固件受限处理器不暴露 cpufreq 调节接口，已安全降级为只读展示。",
                     "Note: this CPU or VM does not expose cpufreq controls; silicon tuning is safely disabled.",
                 ));
-                fb_lbl.set_visible(true);
+                fb_row.set_visible(true);
             } else {
-                fb_lbl.set_visible(false);
+                fb_row.set_visible(false);
             }
         })
     };
@@ -1040,118 +1155,6 @@ pub fn build_scx_silicon_card(
     {
         let rf = Rc::clone(&run_refresh);
         btn_refresh.connect_clicked(move |_| rf());
-    }
-
-    // Wire the 5 `sched_ext` segmented pill buttons with confirmation
-    for (choice, btn) in scx_buttons.borrow().iter() {
-        let target = *choice;
-        let rt_run = runtime.clone();
-        let coord_run = coord.clone();
-        let busy_s = Rc::clone(&busy_scx);
-        let cur_scx = Rc::clone(&current_scx_choice);
-        let btns_lock = Rc::clone(&scx_buttons);
-        let badge_w = scx_badge.clone();
-        let slot_w = refresh_slot_weak.clone();
-
-        btn.connect_clicked(move |clicked| {
-            if rt_run.read_only_mode || busy_s.get() {
-                return;
-            }
-            if cur_scx.get() == target {
-                coord_run.toast(tr(
-                    loc,
-                    "当前已处于该调度器。",
-                    "Already running this scheduler.",
-                ));
-                return;
-            }
-            let target_lbl = scx_pill_label(target, loc);
-            let body = match loc {
-                UiLocale::ZhCn => format!(
-                    "将通过 Polkit 管理员授权挂载并切换内核调度器至“{target_lbl}”（可随时切回默认 EEVDF）。是否继续？"
-                ),
-                UiLocale::EnUs => format!(
-                    "Requests Polkit authorization to attach kernel scheduler \"{target_lbl}\" (reversible back to EEVDF anytime). Continue?"
-                ),
-            };
-            let rt_inner = rt_run.clone();
-            let coord_fin = coord_run.clone();
-            let busy_fin = Rc::clone(&busy_s);
-            let btns_inner = Rc::clone(&btns_lock);
-            let badge_fin = badge_w.clone();
-            let slot_fin = slot_w.clone();
-
-            super::confirm_suggested(
-                Some(clicked),
-                tr(loc, "切换 sched_ext 内核调度器？", "Switch sched_ext Scheduler?"),
-                &body,
-                tr(loc, "授权切换", "Authorize & Switch"),
-                loc,
-                move || {
-                    busy_fin.set(true);
-                    for (_, sibling_btn) in btns_inner.borrow().iter() {
-                        sibling_btn.set_sensitive(false);
-                    }
-                    set_badge_state(
-                        &badge_fin,
-                        BadgeKind::Neutral,
-                        tr(loc, "正在挂载调度器…", "Attaching scheduler..."),
-                    );
-                    let badge_done = badge_fin.clone();
-                    let busy_done = Rc::clone(&busy_fin);
-                    let coord_done = coord_fin.clone();
-                    let slot_done = slot_fin.clone();
-
-                    coord_fin.spawn_scoped(
-                        &rt_inner,
-                        async move {
-                            tokio::task::spawn_blocking(move || {
-                                switch_scx_scheduler_via_polkit(target)
-                            })
-                            .await
-                            .map_err(|e| SystemOpsError::CommandFailed(e.to_string()))?
-                        },
-                        move |res| {
-                            busy_done.set(false);
-                            match res {
-                                Ok(()) => {
-                                    let label = scx_pill_label(target, loc);
-                                    let msg = match loc {
-                                        UiLocale::ZhCn => format!("已切换内核调度器：{label}"),
-                                        UiLocale::EnUs => {
-                                            format!("Switched kernel scheduler: {label}")
-                                        }
-                                    };
-                                    coord_done.toast(&msg);
-                                }
-                                Err(ref err) => {
-                                    set_badge_state(
-                                        &badge_done,
-                                        BadgeKind::Err,
-                                        tr(loc, "切换失败", "Failed"),
-                                    );
-                                    let msg = format_polkit_outcome_err(
-                                        err,
-                                        "已取消 Polkit 授权，内核调度器未变更。",
-                                        "Polkit authentication cancelled; scheduler unchanged.",
-                                        "切换 sched_ext 调度器失败",
-                                        "Failed switching sched_ext scheduler",
-                                        loc,
-                                    );
-                                    coord_done.toast(&msg);
-                                }
-                            }
-                            if let Some(slot) = slot_done.upgrade()
-                                && let Some(ref f) = *slot.borrow()
-                            {
-                                f();
-                            }
-                        },
-                    );
-                },
-                || {},
-            );
-        });
     }
 
     // Wire Turbo Boost Polkit switch with confirmation & clean revert
@@ -1280,17 +1283,14 @@ pub fn build_gpu_depth_strip(
     coord: &DomainCoordinator,
     loc: UiLocale,
 ) -> gtk4::Box {
-    let strip = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    strip.add_css_class("nd-subcard");
+    let strip = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
 
     let hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let title = gtk4::Label::new(Some(tr(
+    let title = build_group_label(tr(
         loc,
         "显卡总线、ReBAR 与硬件加速深度",
         "GPU Silicon, PCIe Link & Acceleration Depth",
-    )));
-    title.add_css_class("nd-nav-title");
-    title.set_halign(gtk4::Align::Start);
+    ));
     title.set_hexpand(true);
 
     let count_badge = gtk4::Label::new(Some(tr(loc, "探测中…", "Probing...")));
@@ -1303,7 +1303,9 @@ pub fn build_gpu_depth_strip(
     hdr.append(&refresh_btn);
     strip.append(&hdr);
 
-    let list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    let list_box = build_list();
+    let loading_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    loading_row.add_css_class("nd-row");
     let loading_lbl = gtk4::Label::new(Some(tr(
         loc,
         "正在枚举 PCIe 链路、ReBAR、Vulkan 与 VA-API 硬件加速信息…",
@@ -1313,7 +1315,8 @@ pub fn build_gpu_depth_strip(
     loading_lbl.set_halign(gtk4::Align::Start);
     loading_lbl.set_xalign(0.0);
     loading_lbl.set_wrap(true);
-    list_box.append(&loading_lbl);
+    loading_row.append(&loading_lbl);
+    list_box.append(&loading_row);
     strip.append(&list_box);
 
     let render_gpus: RenderGpusFn = {
@@ -1327,6 +1330,8 @@ pub fn build_gpu_depth_strip(
             });
 
             if gpus.is_empty() {
+                let empty_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+                empty_row.add_css_class("nd-row");
                 let empty = gtk4::Label::new(Some(tr(
                     loc,
                     "未检测到受支持的 DRM 显卡设备。",
@@ -1334,13 +1339,14 @@ pub fn build_gpu_depth_strip(
                 )));
                 empty.add_css_class("nd-caption");
                 empty.set_halign(gtk4::Align::Start);
-                lb.append(&empty);
+                empty_row.append(&empty);
+                lb.append(&empty_row);
                 return;
             }
 
             for gpu in gpus {
                 let card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-                card.add_css_class("nd-stream-row");
+                card.add_css_class("nd-row");
 
                 // Top line: Model name + PCI BDF + Driver + ReBAR badge
                 let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
@@ -1349,7 +1355,7 @@ pub fn build_gpu_depth_strip(
                 } else {
                     gpu.model_name.trim()
                 }));
-                name_lbl.add_css_class("nd-nav-title");
+                name_lbl.add_css_class("nd-row-title");
                 name_lbl.add_css_class("nd-user-content");
                 name_lbl.set_halign(gtk4::Align::Start);
                 name_lbl.set_hexpand(true);

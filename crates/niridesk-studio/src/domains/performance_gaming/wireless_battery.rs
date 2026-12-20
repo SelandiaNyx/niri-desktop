@@ -44,8 +44,9 @@ use niridesk_sys::{
 
 use super::hwmon_usb_power::format_polkit_err;
 use crate::domains::{
-    BadgeKind, DomainCoordinator, build_section_card, clear_box_children, configure_ellipsize,
-    make_pill_button, safe_icon, set_badge_state, set_pointer,
+    BadgeKind, DomainCoordinator, build_group_label, build_list, build_section_card,
+    clear_box_children, configure_ellipsize, make_pill_button, safe_icon, set_badge_state,
+    set_pointer,
 };
 use crate::runtime::StudioRuntime;
 
@@ -246,17 +247,14 @@ pub fn build_wireless_battery_card(
     // ------------------------------------------------------------------------
     // Section A: Detected Wireless Devices with Battery / Permission Status
     // ------------------------------------------------------------------------
-    let devices_section = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    devices_section.add_css_class("nd-subcard");
+    let devices_section = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
 
     let devices_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let devices_title = gtk4::Label::new(Some(tr(
+    let devices_title = build_group_label(tr(
         loc,
         "已检测无线外设电量",
         "Detected Wireless Peripheral Batteries",
-    )));
-    devices_title.add_css_class("nd-nav-title");
-    devices_title.set_halign(gtk4::Align::Start);
+    ));
     devices_title.set_hexpand(true);
 
     let upower_badge = gtk4::Label::new(Some(tr(loc, "UPower：探测中", "UPower: Probing")));
@@ -265,7 +263,9 @@ pub fn build_wireless_battery_card(
     devices_hdr.append(&upower_badge);
     devices_section.append(&devices_hdr);
 
-    let devices_list = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    let devices_list = build_list();
+    let init_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    init_row.add_css_class("nd-row");
     let init_lbl = gtk4::Label::new(Some(tr(
         loc,
         "正在后台探测 UPower、蓝牙 BlueZ、内核电源接口与 Razer 无线外设…",
@@ -275,32 +275,30 @@ pub fn build_wireless_battery_card(
     init_lbl.set_halign(gtk4::Align::Start);
     init_lbl.set_xalign(0.0);
     init_lbl.set_wrap(true);
-    devices_list.append(&init_lbl);
+    init_row.append(&init_lbl);
+    devices_list.append(&init_row);
     devices_section.append(&devices_list);
     body.append(&devices_section);
 
     // ------------------------------------------------------------------------
     // Section B: One-Click System Readiness Controls
     // ------------------------------------------------------------------------
-    let readiness_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    readiness_box.add_css_class("nd-subcard");
-
-    let readiness_title = gtk4::Label::new(Some(tr(
+    body.append(&build_group_label(tr(
         loc,
         "系统无线电量协议与权限控制",
         "System Readiness Controls",
     )));
-    readiness_title.add_css_class("nd-nav-title");
-    readiness_title.set_halign(gtk4::Align::Start);
-    readiness_box.append(&readiness_title);
+    let readiness_box = build_list();
 
     // Row 1: BlueZ Experimental Battery Reporting
     let bluez_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-    bluez_row.add_css_class("nd-stream-row");
+    bluez_row.add_css_class("nd-row");
     let bluez_icon = safe_icon(
         Some("bluetooth-active-symbolic"),
         "network-bluetooth-symbolic",
     );
+    bluez_icon.set_pixel_size(16);
+    bluez_icon.add_css_class("nd-nav-icon");
     let bluez_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
     bluez_col.set_hexpand(true);
     let bluez_lbl = gtk4::Label::new(Some(tr(
@@ -308,7 +306,7 @@ pub fn build_wireless_battery_card(
         "蓝牙电量报告 (BlueZ)",
         "Bluetooth Battery Reporting (BlueZ)",
     )));
-    bluez_lbl.add_css_class("nd-nav-title");
+    bluez_lbl.add_css_class("nd-row-title");
     bluez_lbl.set_halign(gtk4::Align::Start);
     let bluez_desc = gtk4::Label::new(Some(tr(
         loc,
@@ -344,8 +342,10 @@ pub fn build_wireless_battery_card(
 
     // Row 2: Universal Peripheral udev uaccess Rules
     let udev_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-    udev_row.add_css_class("nd-stream-row");
+    udev_row.add_css_class("nd-row");
     let udev_icon = safe_icon(Some("security-high-symbolic"), "emblem-system-symbolic");
+    udev_icon.set_pixel_size(16);
+    udev_icon.add_css_class("nd-nav-icon");
     let udev_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
     udev_col.set_hexpand(true);
     let udev_lbl = gtk4::Label::new(Some(tr(
@@ -353,7 +353,7 @@ pub fn build_wireless_battery_card(
         "无线外设 udev uaccess 权限规则",
         "Wireless Peripheral udev uaccess Rules",
     )));
-    udev_lbl.add_css_class("nd-nav-title");
+    udev_lbl.add_css_class("nd-row-title");
     udev_lbl.set_halign(gtk4::Align::Start);
     let udev_desc = gtk4::Label::new(Some(tr(
         loc,
@@ -394,18 +394,15 @@ pub fn build_wireless_battery_card(
     // ------------------------------------------------------------------------
     // Section C: Unreported 2.4GHz USB Peripherals (hidden when empty)
     // ------------------------------------------------------------------------
-    let unreported_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    unreported_box.add_css_class("nd-subcard");
+    let unreported_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     unreported_box.set_visible(false);
 
     let unrep_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let unrep_title = gtk4::Label::new(Some(tr(
+    let unrep_title = build_group_label(tr(
         loc,
         "未公开标准电量接口的 2.4GHz USB 外设",
         "Unreported 2.4GHz USB Wireless Peripherals",
-    )));
-    unrep_title.add_css_class("nd-nav-title");
-    unrep_title.set_halign(gtk4::Align::Start);
+    ));
     unrep_title.set_hexpand(true);
     let unrep_count_badge = gtk4::Label::new(None);
     unrep_count_badge.add_css_class("nd-badge");
@@ -414,7 +411,7 @@ pub fn build_wireless_battery_card(
     unrep_hdr.append(&unrep_count_badge);
     unreported_box.append(&unrep_hdr);
 
-    let unreported_list = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    let unreported_list = build_list();
     unreported_box.append(&unreported_list);
 
     let unreported_note = gtk4::Label::new(Some(unreported_caption_copy(loc)));
@@ -557,8 +554,10 @@ pub fn build_wireless_battery_card(
             clear_box_children(&dev_list);
             if snap.devices.is_empty() {
                 let empty_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-                empty_row.add_css_class("nd-stream-row");
+                empty_row.add_css_class("nd-row");
                 let icon = safe_icon(Some("battery-good-symbolic"), "input-mouse-symbolic");
+                icon.set_pixel_size(16);
+                icon.add_css_class("nd-nav-icon");
                 let empty_lbl = gtk4::Label::new(Some(tr(
                     loc,
                     "暂未检测到带有电量报告的无线外设。本中心会自动支持 UPower、内核 HID、蓝牙 BlueZ 与 Razer 无线外设。",
@@ -575,9 +574,11 @@ pub fn build_wireless_battery_card(
             } else {
                 for dev in &snap.devices {
                     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-                    row.add_css_class("nd-stream-row");
+                    row.add_css_class("nd-row");
 
                     let icon = safe_icon(Some(dev.kind.icon_name()), "battery-good-symbolic");
+                    icon.set_pixel_size(16);
+                    icon.add_css_class("nd-nav-icon");
                     icon.set_pixel_size(20);
                     icon.set_valign(gtk4::Align::Center);
 
@@ -760,11 +761,14 @@ pub fn build_wireless_battery_card(
                 });
                 for p in &snap.unreported_peripherals {
                     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-                    row.add_css_class("nd-stream-row");
+                    row.add_css_class("nd-row");
+                    row.add_css_class("compact");
 
                     let icon = safe_icon(Some(p.kind.icon_name()), "input-gaming-symbolic");
+                    icon.set_pixel_size(16);
+                    icon.add_css_class("nd-nav-icon");
                     let name_lbl = gtk4::Label::new(Some(&p.name));
-                    name_lbl.add_css_class("nd-nav-title");
+                    name_lbl.add_css_class("nd-row-title");
                     name_lbl.add_css_class("nd-user-content");
                     name_lbl.set_halign(gtk4::Align::Start);
                     name_lbl.set_hexpand(true);

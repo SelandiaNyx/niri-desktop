@@ -47,6 +47,8 @@ pub const fn archetype_css_class(profile: CornerProfile) -> &'static str {
 }
 
 /// Pure single-language `(title, description, short_badge)` for a `CornerProfile` in `locale`.
+/// Density (control heights, row heights, font sizes) stays frozen across all 3 archetypes so
+/// switching geometry changes visual character (corners, borders, spine, shadow) without density jitter.
 pub const fn archetype_labels(
     profile: CornerProfile,
     locale: UiLocale,
@@ -54,39 +56,42 @@ pub const fn archetype_labels(
     match (profile, locale) {
         (CornerProfile::ArchitecturalCrisp, UiLocale::ZhCn) => (
             "建筑锐角",
-            "48px 悬浮岛栏，8px 精密折角卡片与双色强调脊线",
+            "48px 悬浮岛栏，8px 精密折角与双色强调脊线",
             "48px 建筑锐角",
         ),
         (CornerProfile::SoftTactile, UiLocale::ZhCn) => (
             "温润触感",
-            "52px 悬浮岛栏，圆润胶囊控件与舒展卡片间距",
+            "52px 悬浮岛栏，14px 柔和圆角与胶囊控件",
             "52px 温润触感",
         ),
         (CornerProfile::TechnicalChamfer, UiLocale::ZhCn) => (
             "工程切角",
-            "44px 紧凑侧栏，2px 利落切角边框与高密度排版",
+            "44px 紧致侧栏，2px 利落切角边框与硬朗轮廓",
             "44px 工程切角",
         ),
         (CornerProfile::ArchitecturalCrisp, UiLocale::EnUs) => (
             "Architectural Crisp",
-            "48px crisp island rail, 8px architectural cards, and dual accent spine",
+            "48px crisp island rail, 8px corners, and dual accent spine",
             "48px Crisp",
         ),
         (CornerProfile::SoftTactile, UiLocale::EnUs) => (
             "Soft Tactile",
-            "52px floating island rail, pill controls, and airy spacing",
+            "52px floating island rail, 14px soft corners, and pill controls",
             "52px Tactile",
         ),
         (CornerProfile::TechnicalChamfer, UiLocale::EnUs) => (
             "Technical Chamfer",
-            "44px compact HUD strip, 2px chamfered frames, and tight grid",
+            "44px compact HUD rail, 2px chamfered frames, and crisp lines",
             "44px Chamfer",
         ),
     }
 }
 
-/// Generate the complete GTK 4.24.2 CSS for `niridesk-studio` combining `niridesk-design`
-/// base tokens with asymmetric 240px rail, domain cards, `<kbd>` badges, and `Ctrl+K` jump bar.
+/// Generate the complete GTK 4.12+ static flattened CSS for `niridesk-studio` combining
+/// `niridesk-design` base tokens with fixed `240px` rail, 3-tier surface system
+/// (`.nd-domain-card` / borderless `.nd-list` > `.nd-row` / `.nd-tile`), GTK content-box
+/// calibrated control heights (`28px` compact / `32px` default), unified `.nd-segmented` radio
+/// bars, `.nd-disclosure` expanders, and `Ctrl+K` jump overlay.
 pub fn generate_studio_css(theme: &ResolvedTheme) -> String {
     let mut css = generate_shell_gtk4_css(theme);
     let g = &theme.geometry;
@@ -95,19 +100,15 @@ pub fn generate_studio_css(theme: &ResolvedTheme) -> String {
     // Honor `g.accent_spine_px` faithfully: `0` in `SoftTactile` omits harsh vertical side stripes,
     // while `ArchitecturalCrisp` / `TechnicalChamfer` render crisp `3px` architectural spines.
     let spine_w = g.accent_spine_px;
-    let nav_pad_v: u32 = match theme.corner_profile {
-        CornerProfile::ArchitecturalCrisp => 6,
-        CornerProfile::SoftTactile => 7,
-        CornerProfile::TechnicalChamfer => 5,
-    };
-    let card_pad = match theme.corner_profile {
-        CornerProfile::ArchitecturalCrisp => 14,
-        CornerProfile::SoftTactile => 18,
-        CornerProfile::TechnicalChamfer => 10,
+    // Freeze density across archetypes: only Chamfer shaves 2px off outer card padding (`14px` vs `16px`).
+    let card_pad: u32 = match theme.corner_profile {
+        CornerProfile::ArchitecturalCrisp => 16,
+        CornerProfile::SoftTactile => 16,
+        CornerProfile::TechnicalChamfer => 14,
     };
     let nav_radius = match theme.corner_profile {
         CornerProfile::ArchitecturalCrisp => 6,
-        CornerProfile::SoftTactile => 12,
+        CornerProfile::SoftTactile => 10,
         CornerProfile::TechnicalChamfer => 2,
     };
     let pill_r = g.pill_radius_px;
@@ -116,6 +117,7 @@ pub fn generate_studio_css(theme: &ResolvedTheme) -> String {
     } else {
         pill_r.saturating_sub(2).max(2)
     };
+    let seg_inner_r = g.control_radius_px.saturating_sub(2).max(2);
     let card_r = g.card_radius_px;
     let ctrl_r = g.control_radius_px;
     let win_r = g.window_radius_px;
@@ -143,17 +145,23 @@ pub fn generate_studio_css(theme: &ResolvedTheme) -> String {
     } else {
         "transform: scale(0.985);"
     };
-    let hero_shadow = if theme.mode.is_dark() {
-        "0 2px 10px rgba(0, 0, 0, 0.22), inset 0 1px 0 var(--nd-specular-top)"
+    let hero_shadow = if theme.corner_profile == CornerProfile::TechnicalChamfer {
+        "none"
+    } else if theme.mode.is_dark() {
+        "0 2px 8px rgba(0, 0, 0, 0.18), inset 0 1px 0 var(--nd-specular-top)"
     } else {
-        "0 2px 8px rgba(15, 23, 32, 0.06), inset 0 1px 0 var(--nd-specular-top)"
+        "0 2px 6px rgba(15, 23, 32, 0.05), inset 0 1px 0 var(--nd-specular-top)"
     };
-    let card_shadow = if theme.mode.is_dark() {
+    let card_shadow = if theme.corner_profile == CornerProfile::TechnicalChamfer {
+        "none"
+    } else if theme.mode.is_dark() {
         "0 1px 4px rgba(0, 0, 0, 0.16), inset 0 1px 0 var(--nd-specular-top)"
     } else {
         "0 1px 3px rgba(15, 23, 32, 0.05), inset 0 1px 0 var(--nd-specular-top)"
     };
-    let subcard_shadow = if theme.mode.is_dark() {
+    let subcard_shadow = if theme.corner_profile == CornerProfile::TechnicalChamfer {
+        "none"
+    } else if theme.mode.is_dark() {
         "inset 0 1px 0 rgba(255, 255, 255, 0.04)"
     } else {
         "0 1px 2px rgba(15, 23, 32, 0.04), inset 0 1px 0 rgba(255, 255, 255, 0.62)"
@@ -182,15 +190,18 @@ pub fn generate_studio_css(theme: &ResolvedTheme) -> String {
     let badge_tint = if theme.mode.is_dark() { 16 } else { 10 };
     let flash_wash_tint = if theme.mode.is_dark() { 14 } else { 9 };
 
-    // `.nd-nav-title` serves as both rail item title and sub-card heading across 170+ widgets:
-    // keep it at `1.0×` base size (`13.5px` default) so headings always outrank `12px` captions.
-    let nav_title_px = ((theme.base_size_px * 1.0).max(12.5) * 10.0).round() / 10.0;
-    let nav_sub_px = ((theme.base_size_px * 0.76).max(9.5) * 10.0).round() / 10.0;
-    let badge_px = ((theme.base_size_px * 0.76).max(9.5) * 10.0).round() / 10.0;
+    // Typographic hierarchy anchored to `theme.base_size_px` (`13.5px` default):
+    // body / row title 13.5px (weight 500), nav item 13px (weight 500 / selected 600),
+    // compact controls 12.5px (weight 500), captions 12px, overlines/badges 11px, big metrics 18px.
+    let row_title_px = ((theme.base_size_px * 1.0).max(12.5) * 10.0).round() / 10.0;
+    let nav_title_px = ((theme.base_size_px * 0.96).max(12.0) * 10.0).round() / 10.0;
+    let ctrl_sm_px = ((theme.base_size_px * 0.92).max(11.5) * 10.0).round() / 10.0;
+    let nav_sub_px = ((theme.base_size_px * 0.81).max(10.5) * 10.0).round() / 10.0;
+    let badge_px = ((theme.base_size_px * 0.81).max(10.5) * 10.0).round() / 10.0;
     let kbd_px = ((theme.base_size_px * 0.79).max(10.0) * 10.0).round() / 10.0;
-    let metric_big_px = ((theme.base_size_px * 1.43).max(16.0) * 10.0).round() / 10.0;
-    let metric_sm_px = ((theme.base_size_px * 0.86).max(10.5) * 10.0).round() / 10.0;
-    let code_px = ((theme.base_size_px * 0.86).max(10.5) * 10.0).round() / 10.0;
+    let metric_big_px = ((theme.base_size_px * 1.33).max(16.0) * 10.0).round() / 10.0;
+    let metric_sm_px = ((theme.base_size_px * 0.88).max(11.0) * 10.0).round() / 10.0;
+    let code_px = ((theme.base_size_px * 0.88).max(11.0) * 10.0).round() / 10.0;
 
     let studio_extra = format!(
         r#"
@@ -209,14 +220,14 @@ window.nd-studio-window {{
 .nd-studio-rail {{
   background-color: var(--nd-surface-low);
   border-right: 1px solid var(--nd-border-subtle);
-  min-width: 240px;
-  padding: 10px 10px;
+  min-width: 224px;
+  padding: 8px 8px;
 }}
 
 window.nd-studio-window.archetype-soft .nd-studio-rail {{
   background-color: var(--nd-surface-card);
   border-right: 1px solid var(--nd-border-subtle);
-  padding: 12px 12px;
+  padding: 8px 8px;
 }}
 
 window.nd-studio-window.archetype-soft .nd-domain-card {{
@@ -225,7 +236,7 @@ window.nd-studio-window.archetype-soft .nd-domain-card {{
 
 window.nd-studio-window.archetype-chamfer .nd-studio-rail {{
   background-color: var(--nd-sunken);
-  border-right: 2px solid var(--nd-border-strong);
+  border-right: 1px solid var(--nd-border-strong);
   padding: 8px 8px;
 }}
 
@@ -239,8 +250,9 @@ window.nd-studio-window.archetype-chamfer .nd-domain-hero {{
   color: var(--nd-ink-secondary);
   border: 1px solid var(--nd-border-strong);
   border-radius: {ctrl_r}px;
-  padding: 5px 10px;
-  min-height: 30px;
+  padding: 4px 8px;
+  min-height: 22px;
+  font-size: {ctrl_sm_px}px;
   {motion}
 }}
 
@@ -276,7 +288,7 @@ window.nd-studio-window.archetype-chamfer .nd-domain-hero {{
 .nd-nav-list > row.nd-nav-group-row:hover,
 .nd-nav-list > row.nd-nav-group-row:selected {{
   background-color: transparent;
-  margin: 8px 0 2px 0;
+  margin: 10px 0 2px 0;
   padding: 0;
 }}
 
@@ -301,12 +313,14 @@ window.nd-studio-window.archetype-chamfer .nd-domain-hero {{
   color: var(--nd-accent);
 }}
 
+/* 32px outer height nav rows: min-height 20 + pad 5*2 + border 1*2 = 32px */
 .nd-nav-row {{
   background-color: transparent;
   color: var(--nd-ink-secondary);
   border: 1px solid transparent;
   border-radius: {nav_radius}px;
-  padding: {nav_row_pad_v}px 10px;
+  padding: 5px 10px;
+  min-height: 20px;
   {motion}
 }}
 
@@ -336,8 +350,25 @@ window.nd-studio-window.archetype-chamfer .nd-domain-hero {{
 
 .nd-nav-title {{
   font-size: {nav_title_px}px;
-  font-weight: 700;
+  font-weight: 500;
   color: var(--nd-ink);
+}}
+
+.nd-nav-list > row:selected .nd-nav-title,
+.nd-nav-row.active .nd-nav-title {{
+  font-weight: 600;
+}}
+
+/* Decoupled in-card row/subsection title (calm weight 500 instead of shouting 700 bold) */
+.nd-row-title {{
+  font-size: {row_title_px}px;
+  font-weight: 500;
+  color: var(--nd-ink);
+}}
+
+.nd-row.selected .nd-row-title,
+button.nd-row.selected .nd-row-title {{
+  font-weight: 600;
 }}
 
 .nd-nav-subtitle {{
@@ -348,8 +379,64 @@ window.nd-studio-window.archetype-chamfer .nd-domain-hero {{
 .nd-rail-footer-card {{
   background-color: var(--nd-sunken);
   border: 1px solid var(--nd-border-subtle);
-  border-radius: {card_r}px;
-  padding: 7px 10px;
+  border-radius: {ctrl_r}px;
+  padding: 4px 8px;
+}}
+
+.nd-rail-status-line {{
+  background-color: var(--nd-sunken);
+  border: 1px solid var(--nd-border-subtle);
+  border-radius: {ctrl_r}px;
+  padding: 3px 8px;
+  min-height: 18px;
+}}
+
+.nd-status-dot {{
+  background-color: var(--nd-ink-muted);
+  border-radius: 999px;
+  min-width: 7px;
+  min-height: 7px;
+}}
+
+.nd-status-dot.ok {{
+  background-color: var(--nd-success);
+}}
+
+.nd-status-dot.warn {{
+  background-color: var(--nd-warning);
+}}
+
+.nd-status-dot.err {{
+  background-color: var(--nd-error);
+}}
+
+/* Compact 28px icon-only HeaderBar actions (Theme Dark/Light & Locale toggle) */
+button.nd-header-icon-btn {{
+  background-image: none;
+  background-color: var(--nd-surface-high);
+  color: var(--nd-ink);
+  border: 1px solid var(--nd-border-strong);
+  border-radius: {ctrl_r}px;
+  padding: 4px;
+  min-width: 18px;
+  min-height: 18px;
+  {motion}
+}}
+
+button.nd-header-icon-btn:hover {{
+  background-color: var(--nd-surface-highest);
+  border-color: var(--nd-accent);
+  color: var(--nd-accent);
+}}
+
+button.nd-header-icon-btn:active {{
+  background-color: var(--nd-sunken);
+  {press_scale}
+}}
+
+button.nd-header-icon-btn:focus-visible {{
+  outline: 2px solid var(--nd-accent);
+  outline-offset: 1px;
 }}
 
 /* Editorial Asymmetric Content Viewport */
@@ -358,7 +445,19 @@ window.nd-studio-window.archetype-chamfer .nd-domain-hero {{
 }}
 
 .nd-domain-page {{
-  padding: 16px 20px 26px 20px;
+  padding: 12px 20px 24px 20px;
+}}
+
+/* Compact single-line Context Bar (32px height: subtab bar on left + live status badge on right) */
+.nd-context-bar {{
+  min-height: 32px;
+  padding: 0;
+}}
+
+/* Compact Home Overview top greeting + health status strip (no oversized hero box) */
+.nd-home-header {{
+  padding: 2px 2px 4px 2px;
+  min-height: 36px;
 }}
 
 .nd-domain-hero {{
@@ -366,10 +465,11 @@ window.nd-studio-window.archetype-chamfer .nd-domain-hero {{
   border: {border_w}px solid var(--nd-border-strong);
   {hero_spine_rule}
   border-radius: {card_r}px;
-  padding: 14px 18px;
+  padding: 10px 14px;
   box-shadow: {hero_shadow};
 }}
 
+/* T1 Surface: Domain Section Card (sole bordered elevated section container) */
 .nd-domain-card {{
   background-color: var(--nd-surface-card);
   color: var(--nd-ink);
@@ -392,6 +492,272 @@ window.nd-studio-window.archetype-chamfer .nd-domain-hero {{
   box-shadow: 0 0 0 3px color-mix(in oklab, var(--nd-accent) 22%, transparent);
 }}
 
+/* T2a Surface: Borderless Hairline-Separated List & Rows (eliminates Russian-doll boxes) */
+.nd-list {{
+  background-color: var(--nd-surface-high);
+  border: none;
+  border-radius: {ctrl_r}px;
+  padding: 0;
+}}
+
+.nd-list > .nd-row,
+.nd-list > button.nd-row {{
+  background-image: none;
+  background-color: transparent;
+  color: var(--nd-ink);
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+  padding: 6px 12px;
+  min-height: 24px;
+  {motion}
+}}
+
+.nd-list > .nd-row:first-child,
+.nd-list > button.nd-row:first-child {{
+  border-top-left-radius: {ctrl_r}px;
+  border-top-right-radius: {ctrl_r}px;
+}}
+
+.nd-list > .nd-row:last-child,
+.nd-list > button.nd-row:last-child {{
+  border-bottom-left-radius: {ctrl_r}px;
+  border-bottom-right-radius: {ctrl_r}px;
+}}
+
+.nd-list > .nd-row:not(:last-child),
+.nd-list > button.nd-row:not(:last-child) {{
+  border-bottom: 1px solid var(--nd-border-subtle);
+}}
+
+.nd-list > .nd-row.compact,
+.nd-list > button.nd-row.compact {{
+  padding: 4px 10px;
+  min-height: 22px;
+}}
+
+.nd-list > button.nd-row:hover,
+.nd-list > .nd-row.interactive:hover {{
+  background-color: var(--nd-glass-hover);
+}}
+
+.nd-list > button.nd-row:active {{
+  background-color: var(--nd-sunken);
+}}
+
+.nd-list > button.nd-row:focus-visible,
+.nd-list > .nd-row:focus-visible {{
+  outline: 2px solid var(--nd-accent);
+  outline-offset: -2px;
+}}
+
+.nd-list > .nd-row.selected,
+.nd-list > button.nd-row.selected {{
+  background-color: var(--nd-accent-container);
+  color: var(--nd-on-accent-container);
+  {selected_spine_rule}
+}}
+
+.nd-radio-dot {{
+  background-color: transparent;
+  border: 1px solid var(--nd-ink-muted);
+  border-radius: 999px;
+  min-width: 8px;
+  min-height: 8px;
+  {motion}
+}}
+
+.nd-radio-dot.active {{
+  background-color: var(--nd-accent);
+  border-color: var(--nd-accent);
+}}
+
+/* T2b Surface: Grid Tiles (ONLY inside FlowBox/Grid, never stacked as full-width banners) */
+.nd-tile-grid > flowboxchild {{
+  padding: 0;
+  margin: 0;
+  background-color: transparent;
+  border: none;
+}}
+
+.nd-tile,
+button.nd-tile {{
+  background-image: none;
+  background-color: var(--nd-surface-high);
+  color: var(--nd-ink);
+  border: 1px solid var(--nd-border-subtle);
+  border-radius: {ctrl_r}px;
+  box-shadow: {subcard_shadow};
+  padding: 10px 12px;
+  {motion}
+}}
+
+button.nd-tile:hover,
+.nd-tile:hover {{
+  border-color: var(--nd-border-strong);
+}}
+
+button.nd-tile:hover {{
+  background-color: var(--nd-surface-highest);
+  border-color: var(--nd-accent);
+}}
+
+button.nd-tile:active {{
+  background-color: var(--nd-sunken);
+  {press_scale}
+}}
+
+button.nd-tile:focus-visible,
+.nd-tile:focus-visible {{
+  outline: 2px solid var(--nd-accent);
+  outline-offset: -2px;
+}}
+
+.nd-tile.selected,
+button.nd-tile.selected,
+.nd-tile.active,
+button.nd-tile.active {{
+  background-color: var(--nd-accent-container);
+  color: var(--nd-on-accent-container);
+  border-color: var(--nd-accent);
+  {selected_spine_rule}
+}}
+
+/* T2c Surface: Recessed Inset (code editors, log viewers, visual canvases) */
+.nd-inset {{
+  background-color: var(--nd-sunken);
+  border: none;
+  border-radius: {ctrl_r}px;
+  padding: 8px 10px;
+}}
+
+/* In-card Group Label (replaces nested subcards for sectioning inside a card) */
+.nd-group-label {{
+  font-size: {nav_sub_px}px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  color: var(--nd-ink-muted);
+  margin-top: 4px;
+  margin-bottom: 0;
+}}
+
+/* Unified Segmented 1-of-N Radio Control (28px outer height: 16 + 4 + 2 + bar 4 + 2 = 28px)
+ * NOTE: GTK4 `GtkToggleButton` has CSS node name `button.toggle` (not `togglebutton`). */
+.nd-segmented {{
+  background-color: var(--nd-sunken);
+  border: 1px solid var(--nd-border-strong);
+  border-radius: {ctrl_r}px;
+  padding: 2px;
+}}
+
+button.toggle.nd-seg-btn {{
+  background-image: none;
+  background-color: transparent;
+  color: var(--nd-ink-secondary);
+  border: 1px solid transparent;
+  border-radius: {seg_inner_r}px;
+  box-shadow: none;
+  padding: 2px 9px;
+  min-height: 16px;
+  font-size: {ctrl_sm_px}px;
+  font-weight: 500;
+  {motion}
+}}
+
+button.toggle.nd-seg-btn:hover {{
+  background-color: var(--nd-surface-high);
+  color: var(--nd-ink);
+}}
+
+button.toggle.nd-seg-btn:checked {{
+  background-color: var(--nd-accent);
+  color: var(--nd-on-accent);
+  border-color: var(--nd-accent);
+  font-weight: 600;
+}}
+
+button.toggle.nd-seg-btn:checked:hover {{
+  background-color: var(--nd-accent-hover);
+  color: var(--nd-on-accent);
+}}
+
+button.toggle.nd-seg-btn:disabled {{
+  opacity: 0.45;
+}}
+
+/* Keep active choice legible even in read-only preview or disabled states */
+button.toggle.nd-seg-btn:checked:disabled {{
+  opacity: 0.75;
+}}
+
+button.toggle.nd-seg-btn:focus-visible {{
+  outline: 2px solid var(--nd-accent);
+  outline-offset: 1px;
+}}
+
+/* Progressive Disclosure (`.nd-disclosure`: Revealer-backed ToggleButton + legacy GtkExpander) */
+.nd-disclosure,
+expander-widget.nd-disclosure {{
+  background-color: transparent;
+  border: none;
+}}
+
+button.toggle.nd-disclosure-toggle {{
+  background-image: none;
+  background-color: var(--nd-surface-high);
+  color: var(--nd-ink-secondary);
+  border: 1px solid var(--nd-border-subtle);
+  border-radius: {ctrl_r}px;
+  box-shadow: none;
+  padding: 5px 10px;
+  min-height: 20px;
+  font-weight: 500;
+  {motion}
+}}
+
+button.toggle.nd-disclosure-toggle:hover {{
+  background-color: var(--nd-surface-highest);
+  border-color: var(--nd-border-strong);
+  color: var(--nd-ink);
+}}
+
+button.toggle.nd-disclosure-toggle:checked {{
+  background-color: var(--nd-surface-highest);
+  border-color: var(--nd-border-strong);
+  color: var(--nd-ink);
+}}
+
+button.toggle.nd-disclosure-toggle:focus-visible {{
+  outline: 2px solid var(--nd-accent);
+  outline-offset: -2px;
+}}
+
+.nd-disclosure-arrow {{
+  color: var(--nd-ink-muted);
+}}
+
+expander-widget.nd-disclosure > box > title {{
+  background-color: var(--nd-surface-high);
+  border-radius: {ctrl_r}px;
+  padding: 6px 10px;
+  min-height: 20px;
+  color: var(--nd-ink-secondary);
+  font-weight: 500;
+  {motion}
+}}
+
+expander-widget.nd-disclosure > box > title:hover {{
+  background-color: var(--nd-surface-highest);
+  color: var(--nd-ink);
+}}
+
+expander-widget.nd-disclosure > box > title > expander {{
+  color: var(--nd-ink-muted);
+  min-width: 14px;
+  min-height: 14px;
+}}
+
+/* Legacy `.nd-subcard` tightened as soft transition alias while domains migrate to `.nd-list`/`.nd-tile` */
 .nd-subcard,
 button.nd-subcard {{
   background-image: none;
@@ -400,7 +766,7 @@ button.nd-subcard {{
   border: 1px solid var(--nd-border-subtle);
   border-radius: {ctrl_r}px;
   box-shadow: {subcard_shadow};
-  padding: 10px 12px;
+  padding: 8px 10px;
   {motion}
 }}
 
@@ -496,15 +862,19 @@ button.nd-subcard.selected {{
   outline-offset: -2px;
 }}
 
-/* Tactile Pills, Danger Actions, Swatches, Status Badges & <kbd> Keycaps */
+/* Tactile Pills, Danger Actions, Swatches, Status Badges & <kbd> Keycaps
+ * GTK CSS content-box calibration:
+ * - Compact `.nd-pill-btn`: min-height 18 + pad 4*2 + border 1*2 = 28px outer
+ * - Default `.nd-action-primary` / `.nd-action-danger`: min-height 22 + pad 4*2 + border 1*2 = 32px outer */
 .nd-pill-btn {{
   background-color: var(--nd-surface-high);
   color: var(--nd-ink);
   border: 1px solid var(--nd-border-strong);
   border-radius: {pill_r}px;
   padding: 4px 10px;
-  min-height: 28px;
-  font-weight: 600;
+  min-height: 18px;
+  font-size: {ctrl_sm_px}px;
+  font-weight: 500;
   {motion}
 }}
 
@@ -518,7 +888,18 @@ button.nd-subcard.selected {{
   background-color: var(--nd-accent);
   color: var(--nd-on-accent);
   border-color: var(--nd-accent);
-  font-weight: 700;
+  font-weight: 600;
+}}
+
+.nd-pill-btn.active:disabled,
+.nd-pill-btn:checked:disabled {{
+  opacity: 0.72;
+}}
+
+.nd-pill-btn.icon-only {{
+  padding: 4px;
+  min-width: 18px;
+  min-height: 18px;
 }}
 
 .nd-action-primary {{
@@ -526,9 +907,9 @@ button.nd-subcard.selected {{
   color: var(--nd-on-accent);
   border: 1px solid var(--nd-accent);
   border-radius: {ctrl_r}px;
-  padding: 6px 13px;
-  min-height: 30px;
-  font-weight: 700;
+  padding: 4px 12px;
+  min-height: 22px;
+  font-weight: 600;
   {motion}
 }}
 
@@ -541,9 +922,10 @@ button.nd-subcard.selected {{
   color: var(--nd-error);
   border: 1px solid var(--nd-error);
   border-radius: {ctrl_r}px;
-  padding: 5px 11px;
-  min-height: 28px;
-  font-weight: 700;
+  padding: 4px 10px;
+  min-height: 18px;
+  font-size: {ctrl_sm_px}px;
+  font-weight: 600;
   {motion}
 }}
 
@@ -600,8 +982,9 @@ menubutton.nd-cpu-menu > button {{
   border: 1px solid var(--nd-border-strong);
   border-radius: {pill_r}px;
   padding: 4px 10px;
-  min-height: 28px;
-  font-weight: 600;
+  min-height: 18px;
+  font-size: {ctrl_sm_px}px;
+  font-weight: 500;
   {motion}
 }}
 
@@ -643,13 +1026,13 @@ menubutton.nd-cpu-menu.active > button {{
 .nd-badge {{
   font-family: "{mono}", "{cjk}", monospace;
   font-size: {badge_px}px;
-  font-weight: 700;
+  font-weight: 600;
   font-feature-settings: "tnum" 1, "zero" 1;
   background-color: var(--nd-sunken);
   color: var(--nd-ink-secondary);
   border: 1px solid var(--nd-border-strong);
   border-radius: {pill_r}px;
-  padding: 2px 7px;
+  padding: 1px 6px;
 }}
 
 .nd-badge-accent {{
@@ -727,6 +1110,7 @@ progressbar.nd-meter trough {{
   background-color: var(--nd-sunken);
   border: 1px solid var(--nd-border-strong);
   border-radius: {pill_r}px;
+  min-width: 48px;
   min-height: 8px;
 }}
 
@@ -866,10 +1250,10 @@ button.nd-nav-back-btn {{
   background-color: var(--nd-surface-high);
   color: var(--nd-ink);
   border: 1px solid var(--nd-border-strong);
-  border-radius: {pill_r}px;
-  padding: 4px 8px;
-  min-width: 28px;
-  min-height: 28px;
+  border-radius: {ctrl_r}px;
+  padding: 4px;
+  min-width: 18px;
+  min-height: 18px;
   {motion}
 }}
 
@@ -991,13 +1375,13 @@ button.nd-launch-card {{
 }}
 
 button.nd-quick-tile {{
-  padding: 12px 12px 11px 12px;
-  min-height: 72px;
+  padding: 8px 10px;
+  min-height: 44px;
 }}
 
 button.nd-launch-card {{
-  padding: 14px 16px;
-  min-height: 64px;
+  padding: 10px 12px;
+  min-height: 44px;
 }}
 
 button.nd-quick-tile:hover,
@@ -1039,12 +1423,12 @@ button.nd-quick-tile.active .nd-quick-tile-icon {{
   color: var(--nd-accent);
 }}
 
-/* Reusable in-page segmented sub-tab bar (`build_subtab_bar`) with concentric inner radii */
+/* Reusable in-page segmented sub-tab bar (32px outer height: 2px bar pad + 1px bar border + 26px inner item) */
 .nd-subtab-bar {{
   background-color: var(--nd-sunken);
   border: 1px solid var(--nd-border-strong);
   border-radius: {pill_r}px;
-  padding: 3px;
+  padding: 2px;
 }}
 
 button.nd-subtab-btn {{
@@ -1054,9 +1438,10 @@ button.nd-subtab-btn {{
   border: 1px solid transparent;
   border-radius: {subtab_inner_r}px;
   box-shadow: none;
-  padding: 4px 11px;
-  min-height: 28px;
-  font-weight: 600;
+  padding: 4px 10px;
+  min-height: 16px;
+  font-size: {ctrl_sm_px}px;
+  font-weight: 500;
   {motion}
 }}
 
@@ -1082,7 +1467,9 @@ button.nd-subtab-btn:focus-visible {{
   outline-offset: 1px;
 }}
 "#,
+        row_title_px = row_title_px,
         nav_title_px = nav_title_px,
+        ctrl_sm_px = ctrl_sm_px,
         nav_sub_px = nav_sub_px,
         badge_px = badge_px,
         kbd_px = kbd_px,
@@ -1103,10 +1490,10 @@ button.nd-subtab-btn:focus-visible {{
         card_r = card_r,
         ctrl_r = ctrl_r,
         nav_radius = nav_radius,
-        nav_row_pad_v = nav_pad_v.saturating_sub(1),
         card_pad = card_pad,
         pill_r = pill_r,
         subtab_inner_r = subtab_inner_r,
+        seg_inner_r = seg_inner_r,
         win_r = win_r,
         border_w = border_w,
         motion = motion,
@@ -1185,6 +1572,21 @@ mod tests {
                         ".nd-nav-icon",
                         ".nd-subtab-bar",
                         ".nd-subtab-btn.active",
+                        ".nd-list",
+                        ".nd-row",
+                        ".nd-row-title",
+                        ".nd-tile",
+                        ".nd-tile-grid",
+                        ".nd-inset",
+                        ".nd-group-label",
+                        ".nd-context-bar",
+                        ".nd-segmented",
+                        ".nd-seg-btn",
+                        ".nd-disclosure",
+                        ".nd-radio-dot",
+                        ".nd-home-header",
+                        ".nd-rail-status-line",
+                        ".nd-header-icon-btn",
                     ] {
                         assert!(css.contains(cls), "missing {cls} in {}", preset.id);
                     }

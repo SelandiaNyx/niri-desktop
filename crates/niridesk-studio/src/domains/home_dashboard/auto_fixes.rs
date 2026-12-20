@@ -941,7 +941,7 @@ pub(super) fn attach_autofix_strips(
     summary_icon.set_pixel_size(20);
     summary_icon.add_css_class("nd-autofix-icon");
     let summary_lbl = gtk4::Label::new(None);
-    summary_lbl.add_css_class("nd-nav-title");
+    summary_lbl.add_css_class("nd-row-title");
     summary_lbl.set_halign(gtk4::Align::Fill);
     summary_lbl.set_hexpand(true);
     summary_lbl.set_wrap(true);
@@ -994,7 +994,7 @@ pub(super) fn attach_autofix_strips(
         "发现待处理的 .pacnew / .pacsave 配置残留",
         "Pending .pacnew / .pacsave Config Residuals",
     )));
-    pacnew_title.add_css_class("nd-nav-title");
+    pacnew_title.add_css_class("nd-row-title");
     pacnew_title.set_halign(gtk4::Align::Start);
     configure_ellipsize(&pacnew_title, 48);
 
@@ -1327,7 +1327,7 @@ pub(super) fn attach_autofix_strips(
                     "检测到无线外设电量节点缺少当前会话读取权限",
                     "Wireless peripheral battery node lacks desktop session read access",
                 )));
-                title.add_css_class("nd-nav-title");
+                title.add_css_class("nd-row-title");
                 title.set_halign(gtk4::Align::Start);
                 configure_ellipsize(&title, 48);
 
@@ -1392,7 +1392,7 @@ pub(super) fn attach_autofix_strips(
                     "未开启 BlueZ 蓝牙外设电量报告",
                     "Bluetooth Battery Reporting (BlueZ) is Disabled",
                 )));
-                title.add_css_class("nd-nav-title");
+                title.add_css_class("nd-row-title");
                 title.set_halign(gtk4::Align::Start);
                 configure_ellipsize(&title, 48);
 

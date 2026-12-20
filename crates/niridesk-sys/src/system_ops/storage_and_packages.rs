@@ -381,8 +381,10 @@ pub async fn probe_storage_overview() -> StorageOverview {
                 }
                 let mp_path = PathBuf::from(&mp);
                 if seen_mps.insert(mp_path.clone())
-                    && let Ok(stat) = sample_disk_statvfs(&mp_path)
+                    && let Ok(mut stat) = sample_disk_statvfs(&mp_path)
                 {
+                    stat.device = dev;
+                    stat.fs_type = fstype.to_string();
                     mounts.push(stat);
                 }
             }

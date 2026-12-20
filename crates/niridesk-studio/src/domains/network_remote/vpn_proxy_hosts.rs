@@ -37,8 +37,9 @@ use niridesk_sys::{
 use super::wifi_interfaces::connection_type_label;
 use super::{NetSyncHooks, confirm_destructive_with_cancel, confirm_suggested};
 use crate::domains::{
-    BadgeKind, DomainCoordinator, build_section_card, clear_box_children, configure_ellipsize,
-    confirm_destructive, labeled_field, safe_icon, set_badge_state, set_pointer,
+    BadgeKind, DomainCoordinator, build_disclosure, build_form_grid, build_group_label, build_list,
+    build_section_card, clear_box_children, configure_ellipsize, confirm_destructive,
+    labeled_field, safe_icon, set_badge_state, set_disclosure_expanded, set_pointer,
 };
 use crate::i18n_helpers::format_bytes_compact;
 use crate::runtime::StudioRuntime;
@@ -79,19 +80,16 @@ pub(super) fn build_vpn_wireguard_card(
     actions.append(&status_badge);
     actions.append(&refresh_btn);
 
-    let wg_hdr = gtk4::Label::new(Some(tr(
+    body.append(&build_group_label(tr(
         loc,
         "内核 WireGuard 接口与对端节点",
         "WireGuard Kernel Interfaces & Peers",
     )));
-    wg_hdr.add_css_class("nd-nav-title");
-    wg_hdr.set_halign(gtk4::Align::Start);
-    body.append(&wg_hdr);
 
-    let wg_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    let wg_box = build_list();
     {
         let loading = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        loading.add_css_class("nd-subcard");
+        loading.add_css_class("nd-row");
         let lbl = gtk4::Label::new(Some(tr(
             loc,
             "正在探测 WireGuard 内核接口与隧道状态…",
@@ -103,21 +101,13 @@ pub(super) fn build_vpn_wireguard_card(
     }
     body.append(&wg_box);
 
-    let sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
-    sep.set_margin_top(4);
-    sep.set_margin_bottom(2);
-    body.append(&sep);
-
-    let nm_vpn_hdr = gtk4::Label::new(Some(tr(
+    body.append(&build_group_label(tr(
         loc,
         "NetworkManager VPN 与隧道配置",
         "Saved VPN & Tunnel Profiles",
     )));
-    nm_vpn_hdr.add_css_class("nd-nav-title");
-    nm_vpn_hdr.set_halign(gtk4::Align::Start);
-    body.append(&nm_vpn_hdr);
 
-    let nm_vpn_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    let nm_vpn_box = build_list();
     body.append(&nm_vpn_box);
 
     type VpnRenderer = Rc<dyn Fn(&[WireGuardInterfaceInfo], &[NmSavedConnection])>;
@@ -183,7 +173,7 @@ pub(super) fn build_vpn_wireguard_card(
             clear_box_children(&wg_w);
             if wg_ifaces.is_empty() {
                 let empty = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-                empty.add_css_class("nd-subcard");
+                empty.add_css_class("nd-row");
                 let lbl = gtk4::Label::new(Some(tr(
                     loc,
                     "当前未检测到活跃的 WireGuard 内核接口。",
@@ -197,7 +187,7 @@ pub(super) fn build_vpn_wireguard_card(
             } else {
                 for iface in wg_ifaces {
                     let iface_card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-                    iface_card.add_css_class("nd-subcard");
+                    iface_card.add_css_class("nd-row");
                     let is_up = iface.operstate.eq_ignore_ascii_case("up");
                     if is_up {
                         iface_card.add_css_class("selected");
@@ -205,8 +195,10 @@ pub(super) fn build_vpn_wireguard_card(
 
                     let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
                     let icon = safe_icon(Some("network-vpn-symbolic"), "network-wired-symbolic");
+                    icon.set_pixel_size(16);
+                    icon.add_css_class("nd-nav-icon");
                     let dev_lbl = gtk4::Label::new(Some(&iface.interface));
-                    dev_lbl.add_css_class("nd-nav-title");
+                    dev_lbl.add_css_class("nd-row-title");
                     dev_lbl.add_css_class("nd-tabular");
                     dev_lbl.add_css_class("nd-user-content");
                     dev_lbl.set_halign(gtk4::Align::Start);
@@ -311,7 +303,7 @@ pub(super) fn build_vpn_wireguard_card(
             clear_box_children(&nm_w);
             if vpn_profiles.is_empty() {
                 let empty = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-                empty.add_css_class("nd-subcard");
+                empty.add_css_class("nd-row");
                 let lbl = gtk4::Label::new(Some(tr(
                     loc,
                     "暂未检测到已保存的 VPN 或 WireGuard 隧道配置；导入配置后可在此一键启停。",
@@ -327,18 +319,20 @@ pub(super) fn build_vpn_wireguard_card(
 
             for conn in vpn_profiles {
                 let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-                row.add_css_class("nd-subcard");
+                row.add_css_class("nd-row");
                 if conn.is_active {
                     row.add_css_class("selected");
                 }
 
                 let icon = safe_icon(Some("network-vpn-symbolic"), "network-wired-symbolic");
+                icon.set_pixel_size(16);
+                icon.add_css_class("nd-nav-icon");
                 let col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
                 col.set_hexpand(true);
 
                 let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
                 let name_lbl = gtk4::Label::new(Some(&conn.name));
-                name_lbl.add_css_class("nd-nav-title");
+                name_lbl.add_css_class("nd-row-title");
                 name_lbl.add_css_class("nd-user-content");
                 name_lbl.set_halign(gtk4::Align::Start);
                 name_lbl.set_tooltip_text(Some(&conn.uuid));
@@ -639,12 +633,7 @@ pub(super) fn build_proxy_card(
     actions.append(&state_badge);
     actions.append(&sw_box);
 
-    let grid = gtk4::Grid::builder()
-        .column_spacing(12)
-        .row_spacing(10)
-        .column_homogeneous(true)
-        .hexpand(true)
-        .build();
+    let grid = build_form_grid();
 
     let http_entry = gtk4::Entry::builder()
         .placeholder_text(tr(
@@ -732,7 +721,8 @@ pub(super) fn build_proxy_card(
         1,
         1,
     );
-    body.append(&grid);
+    let proxy_form_box = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+    proxy_form_box.append(&grid);
 
     let action_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let feedback_lbl = gtk4::Label::new(Some(tr(
@@ -759,7 +749,15 @@ pub(super) fn build_proxy_card(
     action_row.append(&feedback_lbl);
     action_row.append(&disable_btn);
     action_row.append(&save_btn);
-    body.append(&action_row);
+    proxy_form_box.append(&action_row);
+
+    let proxy_disclosure = build_disclosure(
+        tr(loc, "手动代理服务器与免代理列表", "Manual Proxy Server & Bypass List"),
+        None,
+        false,
+        &proxy_form_box,
+    );
+    body.append(&proxy_disclosure);
 
     let syncing_sw = Rc::new(Cell::new(false));
 
@@ -773,6 +771,7 @@ pub(super) fn build_proxy_card(
         let all_w = all_entry.clone();
         let no_w = no_proxy_entry.clone();
         let dis_w = disable_btn.clone();
+        let disc_w = proxy_disclosure.clone();
         let ro = runtime.read_only_mode;
 
         Rc::new(move |cfg: &SystemProxyConfig, populate_fields: bool| {
@@ -786,6 +785,7 @@ pub(super) fn build_proxy_card(
 
             if cfg.enabled {
                 set_badge_state(&badge_w, BadgeKind::Ok, tr(loc, "已启用", "Active"));
+                set_disclosure_expanded(&disc_w, true);
             } else {
                 set_badge_state(&badge_w, BadgeKind::Neutral, tr(loc, "未启用", "Disabled"));
             }
@@ -1047,6 +1047,7 @@ pub(super) fn build_proxy_card(
         let mark_invalid = mark_invalid_proxy_fields;
         let fb_sw = feedback_lbl;
         let applier = Rc::clone(&apply_ui);
+        let disc_sw = proxy_disclosure;
 
         enable_switch.connect_state_set(move |sw, want| {
             if sync_w.get() {
@@ -1060,6 +1061,7 @@ pub(super) fn build_proxy_card(
 
             let candidate = collect(want);
             if want && let Err(err) = validate_system_proxy_config(&candidate) {
+                set_disclosure_expanded(&disc_sw, true);
                 mark_invalid(&candidate);
                 fb_sw.add_css_class("error");
                 let msg = match loc {
@@ -1215,10 +1217,10 @@ pub(super) fn build_hosts_card(
     actions.append(&dirty_badge);
     actions.append(&refresh_btn);
 
-    let hosts_list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    let hosts_list_box = build_list();
     {
         let probe_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        probe_row.add_css_class("nd-subcard");
+        probe_row.add_css_class("nd-row");
         let lbl = gtk4::Label::new(Some(tr(
             loc,
             "正在读取 /etc/hosts 自定义映射区块…",
@@ -1230,9 +1232,8 @@ pub(super) fn build_hosts_card(
     }
     body.append(&hosts_list_box);
 
-    // Two-line responsive builder prevents horizontal overflow in narrow `en_US` tiled panes.
+    // Two-line responsive builder folded in a disclosure prevents overflow and keeps Hosts concise.
     let builder_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    builder_box.add_css_class("nd-subcard");
     let builder_row1 = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let builder_row2 = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
 
@@ -1303,7 +1304,13 @@ pub(super) fn build_hosts_card(
     builder_row2.append(&add_entry_btn);
     builder_box.append(&builder_row1);
     builder_box.append(&builder_row2);
-    body.append(&builder_box);
+    let hosts_builder_disc = build_disclosure(
+        tr(loc, "添加自定义 Hosts 映射", "Add Custom Hosts Entry"),
+        None,
+        false,
+        &builder_box,
+    );
+    body.append(&hosts_builder_disc);
 
     let footer_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let feedback_lbl = gtk4::Label::new(Some(tr(
@@ -1429,11 +1436,11 @@ pub(super) fn build_hosts_card(
             clear_box_children(&list_w);
             if draft.is_empty() {
                 let empty = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-                empty.add_css_class("nd-subcard");
+                empty.add_css_class("nd-row");
                 let lbl = gtk4::Label::new(Some(tr(
                     loc,
-                    "当前未配置自定义 Hosts 映射。请在下方填写地址与主机名后添加。",
-                    "No custom Hosts entries configured yet. Add an IP and hostname below.",
+                    "当前未配置自定义 Hosts 映射。展开下方添加栏即可新增条目。",
+                    "No custom Hosts entries configured yet. Expand the editor below to add entries.",
                 )));
                 lbl.add_css_class("nd-caption");
                 lbl.set_xalign(0.0);
@@ -1445,7 +1452,7 @@ pub(super) fn build_hosts_card(
 
             for (idx, entry) in draft.iter().enumerate() {
                 let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-                row.add_css_class("nd-subcard");
+                row.add_css_class("nd-row");
 
                 let ip_pill = gtk4::Label::new(Some(&entry.ip));
                 ip_pill.add_css_class("nd-badge");
@@ -1455,7 +1462,7 @@ pub(super) fn build_hosts_card(
                 row.append(&ip_pill);
 
                 let hosts_lbl = gtk4::Label::new(Some(&entry.hostnames.join("  ")));
-                hosts_lbl.add_css_class("nd-nav-title");
+                hosts_lbl.add_css_class("nd-row-title");
                 hosts_lbl.add_css_class("nd-user-content");
                 hosts_lbl.set_halign(gtk4::Align::Start);
                 hosts_lbl.set_hexpand(true);

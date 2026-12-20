@@ -62,6 +62,7 @@ pub(super) enum FilterChip {
 }
 
 impl FilterChip {
+    #[cfg(test)]
     const ALL: [Self; 8] = [
         Self::All,
         Self::LocalOnly,
@@ -70,6 +71,18 @@ impl FilterChip {
         Self::Video,
         Self::Scene,
         Self::FavoritesOnly,
+        Self::PlaylistOnly,
+    ];
+
+    /// Primary source/type options exposed in the compact gallery filter DropDown
+    /// (favorites is an orthogonal toggle chip so users can combine e.g. Local + Favorites).
+    const DROPDOWN: [Self; 7] = [
+        Self::All,
+        Self::LocalOnly,
+        Self::WorkshopOnly,
+        Self::StaticImage,
+        Self::Video,
+        Self::Scene,
         Self::PlaylistOnly,
     ];
 
@@ -110,6 +123,7 @@ pub(super) fn build_gallery_card(
     loc: UiLocale,
 ) -> gtk4::Box {
     let active_chip = Rc::new(Cell::new(FilterChip::All));
+    let favorites_only_filter = Rc::new(Cell::new(false));
     let visible_limit = Rc::new(Cell::new(72_usize));
 
     let (gal_card, gal_actions, gal_body) = build_section_card(
@@ -134,68 +148,132 @@ pub(super) fn build_gallery_card(
     set_pointer(&cycle_btn);
     gal_actions.append(&cycle_btn);
 
-    // Strictly fixed local wallpaper toolbar (wrapping FlowBox + SearchEntry prevents overflow)
-    let local_bar = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    local_bar.set_hexpand(true);
-
-    let local_actions_flow = gtk4::FlowBox::builder()
-        .selection_mode(gtk4::SelectionMode::None)
-        .min_children_per_line(1)
-        .max_children_per_line(4)
-        .column_spacing(6)
-        .row_spacing(6)
-        .homogeneous(false)
-        .hexpand(true)
-        .build();
-
-    let import_file_btn = gtk4::Button::with_label(tr(loc, "导入本地壁纸", "Import Wallpaper"));
-    import_file_btn.add_css_class("nd-action-primary");
-    set_pointer(&import_file_btn);
-    local_actions_flow.insert(&import_file_btn, -1);
-
-    let open_dir_btn = gtk4::Button::with_label(tr(loc, "打开目录", "Open Folder"));
-    open_dir_btn.add_css_class("nd-pill-btn");
-    set_pointer(&open_dir_btn);
-    local_actions_flow.insert(&open_dir_btn, -1);
-
-    let rescan_btn = gtk4::Button::with_label(tr(loc, "重新扫描", "Rescan"));
-    rescan_btn.add_css_class("nd-pill-btn");
-    set_pointer(&rescan_btn);
-    local_actions_flow.insert(&rescan_btn, -1);
-
-    let dedupe_btn = gtk4::Button::with_label(tr(loc, "清理重复…", "Remove Duplicates…"));
-    dedupe_btn.add_css_class("nd-action-danger");
-    set_pointer(&dedupe_btn);
-    local_actions_flow.insert(&dedupe_btn, -1);
-    set_flow_children_unfocusable(&local_actions_flow);
+    // Compact 2-row toolbar (~72px total instead of 5 stacked bars):
+    // Row 1: [SearchEntry hexpand] [Type DropDown] [Favorites Toggle] [Import Primary] [⋯ Menu]
+    // Row 2: [Workshop Rating Toggles] ... [Local Directory Badge]
+    let toolbar_row1 = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    toolbar_row1.set_hexpand(true);
 
     let search_entry = gtk4::SearchEntry::builder()
         .placeholder_text(tr(
             loc,
             "搜索壁纸标题、标签或工坊编号…",
-            "Search wallpaper title, tag, or Workshop ID...",
+            "Search title, tag, or Workshop ID...",
         ))
         .hexpand(true)
-        .build();
-    local_bar.append(&local_actions_flow);
-    local_bar.append(&search_entry);
-    gal_body.append(&local_bar);
-
-    // Locked directory badge + Steam Workshop rating filter toggles
-    let meta_strip = gtk4::FlowBox::builder()
-        .selection_mode(gtk4::SelectionMode::None)
-        .min_children_per_line(1)
-        .max_children_per_line(2)
-        .column_spacing(10)
-        .row_spacing(6)
-        .homogeneous(false)
-        .hexpand(true)
+        .valign(gtk4::Align::Center)
         .build();
 
-    let dir_group = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let fixed_dir_lbl = gtk4::Label::new(Some(tr(loc, "本地目录（固定）", "Local directory (fixed)")));
-    fixed_dir_lbl.add_css_class("nd-caption");
-    dir_group.append(&fixed_dir_lbl);
+    let dd_labels: Vec<&str> = FilterChip::DROPDOWN.iter().map(|c| c.label(loc)).collect();
+    let type_dd = gtk4::DropDown::from_strings(&dd_labels);
+    type_dd.set_selected(0);
+    type_dd.set_valign(gtk4::Align::Center);
+    type_dd.set_tooltip_text(Some(tr(
+        loc,
+        "按壁纸来源或媒体类型筛选",
+        "Filter wallpapers by source or media type",
+    )));
+    type_dd.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "筛选类型",
+        "Filter Type",
+    ))]);
+    set_pointer(&type_dd);
+    let suppress_type_dd = Rc::new(Cell::new(false));
+
+    let fav_filter_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    let fav_filter_icon = safe_icon(Some("non-starred-symbolic"), "starred-symbolic");
+    fav_filter_icon.set_pixel_size(14);
+    let fav_filter_lbl = gtk4::Label::new(Some(tr(loc, "收藏", "Favorites")));
+    fav_filter_box.append(&fav_filter_icon);
+    fav_filter_box.append(&fav_filter_lbl);
+    let fav_filter_btn = gtk4::ToggleButton::builder()
+        .child(&fav_filter_box)
+        .valign(gtk4::Align::Center)
+        .build();
+    fav_filter_btn.add_css_class("nd-pill-btn");
+    fav_filter_btn.set_tooltip_text(Some(tr(
+        loc,
+        "仅显示已收藏的壁纸",
+        "Show favorited wallpapers only",
+    )));
+    set_pointer(&fav_filter_btn);
+
+    let import_file_btn = gtk4::Button::with_label(tr(loc, "导入壁纸", "Import"));
+    import_file_btn.add_css_class("nd-action-primary");
+    import_file_btn.set_valign(gtk4::Align::Center);
+    import_file_btn.set_tooltip_text(Some(tr(
+        loc,
+        "导入本地图片或视频壁纸至本地壁纸目录",
+        "Import local image or video wallpaper into the local library",
+    )));
+    set_pointer(&import_file_btn);
+
+    // Secondary library maintenance actions folded into a `⋯` MenuButton popover
+    let open_dir_btn = gtk4::Button::with_label(tr(loc, "打开本地目录", "Open Folder"));
+    open_dir_btn.add_css_class("nd-pill-btn");
+    open_dir_btn.set_halign(gtk4::Align::Fill);
+    set_pointer(&open_dir_btn);
+
+    let rescan_btn = gtk4::Button::with_label(tr(loc, "重新扫描壁纸库", "Rescan Library"));
+    rescan_btn.add_css_class("nd-pill-btn");
+    rescan_btn.set_halign(gtk4::Align::Fill);
+    set_pointer(&rescan_btn);
+
+    let dedupe_btn = gtk4::Button::with_label(tr(loc, "清理重复文件…", "Remove Duplicates…"));
+    dedupe_btn.add_css_class("nd-action-danger");
+    dedupe_btn.set_halign(gtk4::Align::Fill);
+    set_pointer(&dedupe_btn);
+
+    let more_pop_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    more_pop_box.add_css_class("nd-cpu-popover-body");
+    more_pop_box.append(&open_dir_btn);
+    more_pop_box.append(&rescan_btn);
+    more_pop_box.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+    more_pop_box.append(&dedupe_btn);
+
+    let more_popover = gtk4::Popover::builder().child(&more_pop_box).build();
+    let more_icon = safe_icon(Some("view-more-symbolic"), "open-menu-symbolic");
+    more_icon.set_pixel_size(16);
+    let more_menu_btn = gtk4::MenuButton::builder()
+        .child(&more_icon)
+        .popover(&more_popover)
+        .valign(gtk4::Align::Center)
+        .build();
+    more_menu_btn.add_css_class("nd-cpu-menu");
+    let more_tip = tr(loc, "更多壁纸库操作", "More library actions");
+    more_menu_btn.set_tooltip_text(Some(more_tip));
+    more_menu_btn.update_property(&[gtk4::accessible::Property::Label(more_tip)]);
+    set_pointer(&more_menu_btn);
+
+    toolbar_row1.append(&search_entry);
+    toolbar_row1.append(&type_dd);
+    toolbar_row1.append(&fav_filter_btn);
+    toolbar_row1.append(&import_file_btn);
+    toolbar_row1.append(&more_menu_btn);
+    gal_body.append(&toolbar_row1);
+
+    // Row 2: Steam Workshop multi-select rating toggles + fixed local directory badge
+    let toolbar_row2 = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    toolbar_row2.set_hexpand(true);
+
+    let rating_group = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    rating_group.set_valign(gtk4::Align::Center);
+    let rating_lbl = gtk4::Label::new(Some(tr(loc, "工坊分级", "Workshop rating")));
+    rating_lbl.add_css_class("nd-caption");
+    rating_lbl.set_margin_end(2);
+    rating_group.append(&rating_lbl);
+
+    let init_rf = initial.wallpaper_state.rating_filter.clone();
+    let rf_everyone_btn = make_pill_button(tr(loc, "全年龄", "Everyone"), init_rf.everyone);
+    let rf_question_btn = make_pill_button(tr(loc, "轻度", "Questionable"), init_rf.questionable);
+    let rf_mature_btn = make_pill_button(tr(loc, "成人", "Mature"), init_rf.mature);
+    rating_group.append(&rf_everyone_btn);
+    rating_group.append(&rf_question_btn);
+    rating_group.append(&rf_mature_btn);
+
+    let row2_spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    row2_spacer.set_hexpand(true);
 
     let fixed_dir_path = default_local_wallpapers_dir();
     let fixed_dir_full = fixed_dir_path.display().to_string();
@@ -211,47 +289,13 @@ pub(super) fn build_gallery_card(
     let fixed_dir_badge = gtk4::Label::new(Some(&fixed_dir_display));
     fixed_dir_badge.add_css_class("nd-badge");
     fixed_dir_badge.add_css_class("nd-user-content");
+    fixed_dir_badge.set_valign(gtk4::Align::Center);
     fixed_dir_badge.set_tooltip_text(Some(&fixed_dir_full));
-    dir_group.append(&fixed_dir_badge);
 
-    let rating_group = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let rating_lbl = gtk4::Label::new(Some(tr(loc, "工坊分级", "Workshop rating")));
-    rating_lbl.add_css_class("nd-caption");
-    rating_group.append(&rating_lbl);
-
-    let init_rf = initial.wallpaper_state.rating_filter.clone();
-    let rf_everyone_btn = make_pill_button(tr(loc, "全年龄", "Everyone"), init_rf.everyone);
-    let rf_question_btn = make_pill_button(tr(loc, "轻度", "Questionable"), init_rf.questionable);
-    let rf_mature_btn = make_pill_button(tr(loc, "成人", "Mature"), init_rf.mature);
-    rating_group.append(&rf_everyone_btn);
-    rating_group.append(&rf_question_btn);
-    rating_group.append(&rf_mature_btn);
-
-    meta_strip.insert(&dir_group, -1);
-    meta_strip.insert(&rating_group, -1);
-    set_flow_children_unfocusable(&meta_strip);
-    gal_body.append(&meta_strip);
-
-    // Source & media-type filter chips
-    let filter_row = gtk4::FlowBox::builder()
-        .selection_mode(gtk4::SelectionMode::None)
-        .min_children_per_line(1)
-        .max_children_per_line(8)
-        .column_spacing(6)
-        .row_spacing(6)
-        .homogeneous(false)
-        .hexpand(true)
-        .build();
-
-    let chip_buttons: Rc<RefCell<Vec<(FilterChip, gtk4::Button)>>> =
-        Rc::new(RefCell::new(Vec::new()));
-    for chip in FilterChip::ALL {
-        let btn = make_pill_button(chip.label(loc), chip == FilterChip::All);
-        filter_row.insert(&btn, -1);
-        chip_buttons.borrow_mut().push((chip, btn));
-    }
-    set_flow_children_unfocusable(&filter_row);
-    gal_body.append(&filter_row);
+    toolbar_row2.append(&rating_group);
+    toolbar_row2.append(&row2_spacer);
+    toolbar_row2.append(&fixed_dir_badge);
+    gal_body.append(&toolbar_row2);
 
     // Split Gallery (left) + Inspector Pane (right)
     let split = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
@@ -260,43 +304,57 @@ pub(super) fn build_gallery_card(
     let gallery_scroll = gtk4::ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Never)
         .vscrollbar_policy(gtk4::PolicyType::Automatic)
-        .min_content_height(340)
-        .max_content_height(430)
+        .min_content_height(460)
+        .max_content_height(540)
         .hexpand(true)
         .build();
-    gallery_scroll.add_css_class("nd-code-scroll");
+    gallery_scroll.add_css_class("nd-inset");
 
     let flow = gtk4::FlowBox::builder()
-        .max_children_per_line(3)
-        .min_children_per_line(2)
+        .max_children_per_line(4)
+        .min_children_per_line(1)
         .selection_mode(gtk4::SelectionMode::None)
         .column_spacing(8)
         .row_spacing(8)
         .homogeneous(true)
         .hexpand(true)
         .valign(gtk4::Align::Start)
-        .margin_top(8)
-        .margin_bottom(8)
-        .margin_start(8)
-        .margin_end(8)
         .build();
+    flow.add_css_class("nd-tile-grid");
     gallery_scroll.set_child(Some(&flow));
 
-    // Right Inspector Pane
+    // Right Inspector Pane (borderless recessed `.nd-inset` clamped to 280px so high-res previews
+    // never steal width from the multi-column gallery FlowBox).
     let inspector = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    inspector.add_css_class("nd-subcard");
-    inspector.set_size_request(264, -1);
+    inspector.add_css_class("nd-inset");
+    inspector.set_size_request(280, -1);
+    inspector.set_hexpand(false);
+    inspector.set_valign(gtk4::Align::Start);
 
     let insp_pic = gtk4::Picture::builder()
-        .content_fit(gtk4::ContentFit::Contain)
+        .content_fit(gtk4::ContentFit::Cover)
         .can_shrink(true)
-        .hexpand(true)
+        .hexpand(false)
+        .vexpand(false)
         .build();
-    insp_pic.set_size_request(242, 136);
+    insp_pic.set_size_request(260, 146);
     insp_pic.set_overflow(gtk4::Overflow::Hidden);
+    let insp_pic_vclamp = libadwaita::Clamp::builder()
+        .orientation(gtk4::Orientation::Vertical)
+        .maximum_size(146)
+        .tightening_threshold(146)
+        .child(&insp_pic)
+        .build();
+    let insp_pic_frame = libadwaita::Clamp::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .maximum_size(260)
+        .tightening_threshold(260)
+        .hexpand(false)
+        .child(&insp_pic_vclamp)
+        .build();
 
     let insp_title = gtk4::Label::new(Some(tr(loc, "未选择壁纸", "No Wallpaper Selected")));
-    insp_title.add_css_class("nd-nav-title");
+    insp_title.add_css_class("nd-row-title");
     insp_title.add_css_class("nd-user-content");
     insp_title.set_halign(gtk4::Align::Start);
     configure_ellipsize(&insp_title, 26);
@@ -323,23 +381,12 @@ pub(super) fn build_gallery_card(
     insp_tags.set_halign(gtk4::Align::Start);
     configure_ellipsize(&insp_tags, 32);
 
-    // Per-wallpaper fit override chips
-    let item_fit_hdr = gtk4::Label::new(Some(tr(
-        loc,
-        "此壁纸独立适配：",
-        "Per-wallpaper fit:",
-    )));
+    // Compact per-wallpaper fit override DropDown (replaces 6-button pill grid)
+    let item_fit_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let item_fit_hdr = gtk4::Label::new(Some(tr(loc, "独立适配", "Fit")));
     item_fit_hdr.add_css_class("nd-caption");
-    item_fit_hdr.set_halign(gtk4::Align::Start);
+    item_fit_hdr.set_valign(gtk4::Align::Center);
 
-    let item_fit_flow = gtk4::FlowBox::builder()
-        .selection_mode(gtk4::SelectionMode::None)
-        .max_children_per_line(3)
-        .min_children_per_line(2)
-        .column_spacing(4)
-        .row_spacing(4)
-        .homogeneous(false)
-        .build();
     let item_fit_choices: [(Option<WallpaperFitMode>, &str); 6] = [
         (None, tr(loc, "跟随全局", "Global")),
         (
@@ -363,13 +410,25 @@ pub(super) fn build_gallery_card(
             fit_mode_label(WallpaperFitMode::Center, loc),
         ),
     ];
-    type FitOverrideButtons = Rc<RefCell<Vec<(Option<WallpaperFitMode>, gtk4::Button)>>>;
-    let item_fit_btns: FitOverrideButtons = Rc::new(RefCell::new(Vec::new()));
-    for (mode_opt, lbl) in item_fit_choices {
-        let b = make_pill_button(lbl, mode_opt.is_none());
-        item_fit_flow.insert(&b, -1);
-        item_fit_btns.borrow_mut().push((mode_opt, b));
-    }
+    let item_fit_labels: Vec<&str> = item_fit_choices.iter().map(|(_, l)| *l).collect();
+    let item_fit_dd = gtk4::DropDown::from_strings(&item_fit_labels);
+    item_fit_dd.set_selected(0);
+    item_fit_dd.set_hexpand(true);
+    item_fit_dd.set_valign(gtk4::Align::Center);
+    item_fit_dd.set_tooltip_text(Some(tr(
+        loc,
+        "为此壁纸单独覆盖全局画面适配模式",
+        "Override the global fit mode for this wallpaper",
+    )));
+    item_fit_dd.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "此壁纸独立适配",
+        "Per-wallpaper fit",
+    ))]);
+    set_pointer(&item_fit_dd);
+    let suppress_fit_dd = Rc::new(Cell::new(false));
+    item_fit_row.append(&item_fit_hdr);
+    item_fit_row.append(&item_fit_dd);
 
     let insp_fit_hint = gtk4::Label::new(None);
     insp_fit_hint.add_css_class("nd-caption");
@@ -377,36 +436,42 @@ pub(super) fn build_gallery_card(
     insp_fit_hint.set_wrap(true);
     insp_fit_hint.set_xalign(0.0);
 
-    let insp_btn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let fav_btn_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    fav_btn_box.set_halign(gtk4::Align::Center);
-    let fav_icon = safe_icon(Some("non-starred-symbolic"), "starred-symbolic");
-    let fav_lbl = gtk4::Label::new(Some(tr(loc, "收藏", "Favorite")));
-    fav_btn_box.append(&fav_icon);
-    fav_btn_box.append(&fav_lbl);
-    let fav_btn = gtk4::Button::builder().child(&fav_btn_box).build();
-    fav_btn.add_css_class("nd-pill-btn");
-    fav_btn.set_tooltip_text(Some(tr(loc, "收藏此壁纸", "Add to favorites")));
-    set_pointer(&fav_btn);
-
+    // Compact single action bar: [Apply Primary (hexpand)] [★ Favorite icon] [+ Playlist icon]
+    let insp_btn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let apply_wp_btn = gtk4::Button::with_label(tr(loc, "应用此壁纸", "Apply Wallpaper"));
     apply_wp_btn.add_css_class("nd-action-primary");
     apply_wp_btn.set_hexpand(true);
     set_pointer(&apply_wp_btn);
 
-    insp_btn_row.append(&fav_btn);
-    insp_btn_row.append(&apply_wp_btn);
+    let fav_icon = safe_icon(Some("non-starred-symbolic"), "starred-symbolic");
+    fav_icon.set_pixel_size(16);
+    let fav_btn = gtk4::Button::builder().child(&fav_icon).build();
+    fav_btn.add_css_class("nd-pill-btn");
+    fav_btn.add_css_class("icon-only");
+    fav_btn.set_valign(gtk4::Align::Center);
+    let init_fav_tip = tr(loc, "收藏此壁纸", "Add to favorites");
+    fav_btn.set_tooltip_text(Some(init_fav_tip));
+    fav_btn.update_property(&[gtk4::accessible::Property::Label(init_fav_tip)]);
+    set_pointer(&fav_btn);
 
-    let playlist_lbl = gtk4::Label::new(Some(tr(loc, "加入播放列表", "Add to Playlist")));
-    let playlist_btn = gtk4::Button::builder().child(&playlist_lbl).build();
+    let playlist_icon = safe_icon(Some("list-add-symbolic"), "view-list-symbolic");
+    playlist_icon.set_pixel_size(16);
+    let playlist_btn = gtk4::Button::builder().child(&playlist_icon).build();
     playlist_btn.add_css_class("nd-pill-btn");
-    playlist_btn.set_hexpand(true);
-    playlist_btn.set_tooltip_text(Some(tr(
+    playlist_btn.add_css_class("icon-only");
+    playlist_btn.set_valign(gtk4::Align::Center);
+    let init_pl_tip = tr(
         loc,
-        "将此壁纸加入或移出轮播播放队列",
-        "Add or remove this wallpaper from the playlist queue",
-    )));
+        "将此壁纸加入轮播播放队列",
+        "Add this wallpaper to the playlist queue",
+    );
+    playlist_btn.set_tooltip_text(Some(init_pl_tip));
+    playlist_btn.update_property(&[gtk4::accessible::Property::Label(init_pl_tip)]);
     set_pointer(&playlist_btn);
+
+    insp_btn_row.append(&apply_wp_btn);
+    insp_btn_row.append(&fav_btn);
+    insp_btn_row.append(&playlist_btn);
 
     let insp_status = gtk4::Label::new(Some(tr(
         loc,
@@ -418,23 +483,21 @@ pub(super) fn build_gallery_card(
     insp_status.set_wrap(true);
     insp_status.set_xalign(0.0);
 
-    inspector.append(&insp_pic);
+    inspector.append(&insp_pic_frame);
     inspector.append(&insp_title);
     inspector.append(&insp_badges);
     inspector.append(&insp_meta);
     inspector.append(&insp_tags);
-    inspector.append(&item_fit_hdr);
-    inspector.append(&item_fit_flow);
+    inspector.append(&item_fit_row);
     inspector.append(&insp_fit_hint);
     inspector.append(&insp_btn_row);
-    inspector.append(&playlist_btn);
     inspector.append(&insp_status);
 
     let gallery_col = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     gallery_col.set_hexpand(true);
 
     let empty_gallery_box = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
-    empty_gallery_box.add_css_class("nd-subcard");
+    empty_gallery_box.add_css_class("nd-inset");
     empty_gallery_box.set_hexpand(true);
     empty_gallery_box.set_vexpand(true);
     empty_gallery_box.set_valign(gtk4::Align::Center);
@@ -471,8 +534,17 @@ pub(super) fn build_gallery_card(
     set_pointer(&load_more_btn);
     gallery_col.append(&load_more_btn);
 
+    let inspector_clamp = libadwaita::Clamp::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .maximum_size(280)
+        .tightening_threshold(280)
+        .hexpand(false)
+        .valign(gtk4::Align::Start)
+        .child(&inspector)
+        .build();
+
     split.append(&gallery_col);
-    split.append(&inspector);
+    split.append(&inspector_clamp);
     gal_body.append(&split);
 
     type TileWidgetMap = Rc<RefCell<HashMap<String, (gtk4::Button, gtk4::Image, gtk4::Label)>>>;
@@ -487,7 +559,8 @@ pub(super) fn build_gallery_card(
         let rt = runtime.clone();
         let sh = shared.clone();
         let fk_ref = Rc::clone(&filtered_keys);
-        let item_fit_ref = Rc::clone(&item_fit_btns);
+        let item_fit_dd_w = item_fit_dd.clone();
+        let sup_fit_dd = Rc::clone(&suppress_fit_dd);
         let insp_pic = insp_pic.clone();
         let insp_seq_ref = Rc::clone(&insp_pic_seq);
         let insp_title = insp_title.clone();
@@ -499,9 +572,8 @@ pub(super) fn build_gallery_card(
         let insp_fit_hint = insp_fit_hint.clone();
         let fav_btn = fav_btn.clone();
         let fav_icon_insp = fav_icon.clone();
-        let fav_lbl_insp = fav_lbl.clone();
         let pl_btn_insp = playlist_btn.clone();
-        let pl_lbl_insp = playlist_lbl.clone();
+        let pl_icon_insp = playlist_icon.clone();
         let apply_btn = apply_wp_btn.clone();
         let apply_busy_ref = Rc::clone(&apply_busy);
         let insp_status_ref = insp_status.clone();
@@ -554,6 +626,7 @@ pub(super) fn build_gallery_card(
                 insp_meta.set_text("");
                 insp_tags.set_text("");
                 insp_fit_hint.set_text("");
+                item_fit_dd_w.set_sensitive(false);
                 apply_btn.set_sensitive(false);
                 fav_btn.set_sensitive(false);
                 pl_btn_insp.set_sensitive(false);
@@ -563,6 +636,7 @@ pub(super) fn build_gallery_card(
 
             insp_pic.set_visible(true);
             insp_badges.set_visible(true);
+            item_fit_dd_w.set_sensitive(true);
             apply_btn.set_sensitive(!apply_busy_ref.get());
             fav_btn.set_sensitive(true);
             pl_btn_insp.set_sensitive(true);
@@ -591,20 +665,22 @@ pub(super) fn build_gallery_card(
                 UiLocale::EnUs => format!("Tags: {tags_txt}"),
             });
 
-            for (opt, btn) in item_fit_ref.borrow().iter() {
-                set_pill_active(btn, *opt == per_override);
-            }
+            let fit_idx = item_fit_choices
+                .iter()
+                .position(|(opt, _)| *opt == per_override)
+                .unwrap_or(0) as u32;
+            sup_fit_dd.set(true);
+            item_fit_dd_w.set_selected(fit_idx);
+            sup_fit_dd.set(false);
             let effective = resolve_effective_fit_mode(
                 eff_disp.fit_mode(),
                 item.dimensions,
                 sh.primary_out_dims,
             );
             insp_pic.set_content_fit(match effective {
-                WallpaperFitMode::Cover => gtk4::ContentFit::Cover,
+                WallpaperFitMode::Cover | WallpaperFitMode::Auto => gtk4::ContentFit::Cover,
                 WallpaperFitMode::Stretch => gtk4::ContentFit::Fill,
-                WallpaperFitMode::Contain | WallpaperFitMode::Center | WallpaperFitMode::Auto => {
-                    gtk4::ContentFit::Contain
-                }
+                WallpaperFitMode::Contain | WallpaperFitMode::Center => gtk4::ContentFit::Contain,
             });
             insp_fit_hint.set_text(&format_inspector_fit_hint(
                 eff_disp.fit_mode(),
@@ -612,8 +688,8 @@ pub(super) fn build_gallery_card(
                 loc,
             ));
 
-            sync_favorite_button(&fav_btn, &fav_icon_insp, &fav_lbl_insp, item.favorite, loc);
-            sync_playlist_button(&pl_btn_insp, &pl_lbl_insp, in_playlist, loc);
+            sync_favorite_button(&fav_btn, &fav_icon_insp, item.favorite, loc);
+            sync_playlist_button(&pl_btn_insp, &pl_icon_insp, in_playlist, loc);
             if matches!(item.kind, WallpaperKind::Scene | WallpaperKind::Web) && !lwe_installed {
                 insp_status_ref.set_text(tr(
                     loc,
@@ -648,6 +724,7 @@ pub(super) fn build_gallery_card(
         let pics_ref = Rc::clone(&tile_pics);
         let g_seq_ref = Rc::clone(&gallery_seq);
         let chip_ref = Rc::clone(&active_chip);
+        let fav_only_ref = Rc::clone(&favorites_only_filter);
         let limit_ref = Rc::clone(&visible_limit);
         let search_w = search_entry.clone();
         let flow_w = flow.clone();
@@ -669,6 +746,7 @@ pub(super) fn build_gallery_card(
             g_seq_ref.set(g_seq);
 
             let chip = chip_ref.get();
+            let fav_only = fav_only_ref.get();
             let filter = WallpaperLibraryFilter {
                 kind: match chip {
                     FilterChip::All
@@ -686,7 +764,7 @@ pub(super) fn build_gallery_card(
                     _ => None,
                 },
                 aspect: None,
-                favorites_only: chip == FilterChip::FavoritesOnly,
+                favorites_only: fav_only || chip == FilterChip::FavoritesOnly,
                 query: search_w.text().to_string(),
             };
 
@@ -821,6 +899,7 @@ pub(super) fn build_gallery_card(
                     .borrow_mut()
                     .insert(item.canonical_key.clone(), (tile, fav_icon, active_badge));
             }
+            set_flow_children_unfocusable(&flow_w);
 
             drop(st_guard);
             drop(items_guard);
@@ -838,7 +917,7 @@ pub(super) fn build_gallery_card(
         let fk_ref = Rc::clone(&filtered_keys);
         let tw_ref = Rc::clone(&tile_widgets);
         let pl_btn_c = playlist_btn.clone();
-        let pl_lbl_c = playlist_lbl.clone();
+        let pl_icon_c = playlist_icon.clone();
 
         shared.set_gallery_refresh_hook(Rc::new(move || {
             if chip_ref.get() == FilterChip::PlaylistOnly {
@@ -854,7 +933,7 @@ pub(super) fn build_gallery_card(
                 (in_pl, app)
             };
             if !fk_ref.borrow().is_empty() {
-                sync_playlist_button(&pl_btn_c, &pl_lbl_c, sel_in_pl, loc);
+                sync_playlist_button(&pl_btn_c, &pl_icon_c, sel_in_pl, loc);
             }
             for (k, (tile_b, _, badge_lbl)) in tw_ref.borrow().iter() {
                 let is_cur = applied_key.as_deref() == Some(k.as_str());
@@ -1009,7 +1088,10 @@ pub(super) fn build_gallery_card(
         let rt = runtime.clone();
         let sh = shared.clone();
         let chip_ref = Rc::clone(&active_chip);
-        let all_c = Rc::clone(&chip_buttons);
+        let fav_only_ref = Rc::clone(&favorites_only_filter);
+        let type_dd_w = type_dd.clone();
+        let sup_dd = Rc::clone(&suppress_type_dd);
+        let fav_filter_w = fav_filter_btn.clone();
         let reb = Rc::clone(&rebuild_gallery);
         let status_lbl = insp_status.clone();
         let coord_outer = coord.clone();
@@ -1046,7 +1128,10 @@ pub(super) fn build_gallery_card(
             let rt_c = rt.clone();
             let sh_c = sh.clone();
             let chip_c = Rc::clone(&chip_ref);
-            let all_chips = Rc::clone(&all_c);
+            let fav_only_c = Rc::clone(&fav_only_ref);
+            let type_dd_c = type_dd_w.clone();
+            let sup_dd_c = Rc::clone(&sup_dd);
+            let fav_btn_c = fav_filter_w.clone();
             let reb_c = Rc::clone(&reb);
             let status_c = status_lbl.clone();
             let import_btn_w = btn.clone();
@@ -1079,7 +1164,10 @@ pub(super) fn build_gallery_card(
                 let st_snap = sh_c.wp_state.borrow().clone();
                 let sh_done = sh_c.clone();
                 let chip_done = Rc::clone(&chip_c);
-                let chips_done = Rc::clone(&all_chips);
+                let fav_only_done = Rc::clone(&fav_only_c);
+                let type_dd_done = type_dd_c.clone();
+                let sup_dd_done = Rc::clone(&sup_dd_c);
+                let fav_btn_done = fav_btn_c.clone();
                 let reb_done = Rc::clone(&reb_c);
                 let status_done = status_c.clone();
                 let btn_done = import_btn_w.clone();
@@ -1143,8 +1231,12 @@ pub(super) fn build_gallery_card(
                         }
                         *sh_done.selected_key.borrow_mut() = Some(key);
                         chip_done.set(FilterChip::LocalOnly);
-                        for (c, b) in chips_done.borrow().iter() {
-                            set_pill_active(b, *c == FilterChip::LocalOnly);
+                        fav_only_done.set(false);
+                        sup_dd_done.set(true);
+                        type_dd_done.set_selected(1); // LocalOnly
+                        sup_dd_done.set(false);
+                        if fav_btn_done.is_active() {
+                            fav_btn_done.set_active(false);
                         }
                         reb_done();
                         sh_done.trigger_outputs_refresh();
@@ -1188,7 +1280,9 @@ pub(super) fn build_gallery_card(
         let rt_dir = runtime.clone();
         let coord_dir = coord.clone();
         let status_lbl = insp_status.clone();
+        let pop = more_popover.clone();
         open_dir_btn.connect_clicked(move |_| {
+            pop.popdown();
             let dir = default_local_wallpapers_dir();
             if ro {
                 status_lbl.set_text(tr(
@@ -1249,14 +1343,21 @@ pub(super) fn build_gallery_card(
     // Wire `Rescan` and `Remove Duplicates…`
     {
         let rescan_fn = Rc::clone(&trigger_rescan);
-        rescan_btn.connect_clicked(move |_| rescan_fn(None));
+        let pop = more_popover.clone();
+        rescan_btn.connect_clicked(move |_| {
+            pop.popdown();
+            rescan_fn(None);
+        });
     }
     {
         let rt = runtime.clone();
         let rescan_fn = Rc::clone(&trigger_rescan);
         let status_lbl = insp_status.clone();
         let coord_c = coord.clone();
+        let pop = more_popover;
+        let anchor_btn = more_menu_btn;
         dedupe_btn.connect_clicked(move |btn| {
+            pop.popdown();
             if rt.read_only_mode {
                 let msg = tr(
                     loc,
@@ -1269,6 +1370,7 @@ pub(super) fn build_gallery_card(
             }
             btn.set_sensitive(false);
             let btn_done = btn.clone();
+            let anchor_done = anchor_btn.clone();
             let rt_c = rt.clone();
             let rescan_c = Rc::clone(&rescan_fn);
             let status_c = status_lbl.clone();
@@ -1315,7 +1417,7 @@ pub(super) fn build_gallery_card(
                     let rescan_del = Rc::clone(&rescan_c);
                     let status_del = status_c.clone();
                     let coord_del = coord_done.clone();
-                    confirm_destructive(Some(&btn_done), &heading, &body, accept, move || {
+                    confirm_destructive(Some(&anchor_done), &heading, &body, accept, move || {
                         btn_confirm.set_sensitive(false);
                         let paths: Vec<PathBuf> = dups.into_iter().map(|(p, _)| p).collect();
                         let btn_fin = btn_confirm.clone();
@@ -1372,8 +1474,11 @@ pub(super) fn build_gallery_card(
     // Wire `Clear Filters` button
     {
         let chip_ref = Rc::clone(&active_chip);
+        let fav_only_ref = Rc::clone(&favorites_only_filter);
         let limit_ref = Rc::clone(&visible_limit);
-        let all_c = Rc::clone(&chip_buttons);
+        let type_dd_w = type_dd.clone();
+        let sup_dd = Rc::clone(&suppress_type_dd);
+        let fav_filter_w = fav_filter_btn.clone();
         let st_ref = Rc::clone(&shared.wp_state);
         let search_w = search_entry.clone();
         let rf_e = rf_everyone_btn;
@@ -1382,9 +1487,13 @@ pub(super) fn build_gallery_card(
         let save_rf = Rc::clone(&persist_rating_filter);
         clear_filters_btn.connect_clicked(move |_| {
             chip_ref.set(FilterChip::All);
+            fav_only_ref.set(false);
             limit_ref.set(72);
-            for (c, b) in all_c.borrow().iter() {
-                set_pill_active(b, *c == FilterChip::All);
+            sup_dd.set(true);
+            type_dd_w.set_selected(0);
+            sup_dd.set(false);
+            if fav_filter_w.is_active() {
+                fav_filter_w.set_active(false);
             }
             {
                 let mut g = st_ref.borrow_mut();
@@ -1410,19 +1519,40 @@ pub(super) fn build_gallery_card(
         });
     }
 
-    // Wire filter chips & search
-    for (chip, btn) in chip_buttons.borrow().iter() {
-        let target = *chip;
+    // Wire type/source DropDown, Favorites toggle, & search
+    {
         let chip_ref = Rc::clone(&active_chip);
         let limit_ref = Rc::clone(&visible_limit);
-        let all_c = Rc::clone(&chip_buttons);
+        let sup_dd = Rc::clone(&suppress_type_dd);
         let reb = Rc::clone(&rebuild_gallery);
-        btn.connect_clicked(move |_| {
+        type_dd.connect_selected_notify(move |dd| {
+            if sup_dd.get() {
+                return;
+            }
+            let idx = dd.selected() as usize;
+            let target = FilterChip::DROPDOWN
+                .get(idx)
+                .copied()
+                .unwrap_or(FilterChip::All);
             chip_ref.set(target);
             limit_ref.set(72);
-            for (c, b) in all_c.borrow().iter() {
-                set_pill_active(b, *c == target);
-            }
+            reb();
+        });
+    }
+    {
+        let fav_only_ref = Rc::clone(&favorites_only_filter);
+        let limit_ref = Rc::clone(&visible_limit);
+        let icon_w = fav_filter_icon;
+        let reb = Rc::clone(&rebuild_gallery);
+        fav_filter_btn.connect_toggled(move |tb| {
+            let active = tb.is_active();
+            fav_only_ref.set(active);
+            icon_w.set_icon_name(Some(if active {
+                "starred-symbolic"
+            } else {
+                "non-starred-symbolic"
+            }));
+            limit_ref.set(72);
             reb();
         });
     }
@@ -1444,13 +1574,25 @@ pub(super) fn build_gallery_card(
         });
     }
 
-    // Wire Per-Wallpaper Alignment Override chips in Inspector
-    for (mode_opt, btn) in item_fit_btns.borrow().iter() {
-        let target_opt = *mode_opt;
+    // Wire Per-Wallpaper Alignment Override DropDown in Inspector
+    {
         let rt = runtime.clone();
         let sh = shared.clone();
         let upd = Rc::clone(&update_inspector);
-        btn.connect_clicked(move |_| {
+        let sup_fit = Rc::clone(&suppress_fit_dd);
+        let modes: [Option<WallpaperFitMode>; 6] = [
+            None,
+            Some(WallpaperFitMode::Auto),
+            Some(WallpaperFitMode::Contain),
+            Some(WallpaperFitMode::Cover),
+            Some(WallpaperFitMode::Stretch),
+            Some(WallpaperFitMode::Center),
+        ];
+        item_fit_dd.connect_selected_notify(move |dd| {
+            if sup_fit.get() {
+                return;
+            }
+            let target_opt = modes.get(dd.selected() as usize).copied().flatten();
             let Some(key) = sh.selected_key.borrow().clone() else {
                 return;
             };
@@ -1490,10 +1632,9 @@ pub(super) fn build_gallery_card(
         let rt = runtime.clone();
         let sh = shared.clone();
         let tw_ref = Rc::clone(&tile_widgets);
-        let chip_ref = Rc::clone(&active_chip);
+        let fav_only_ref = Rc::clone(&favorites_only_filter);
         let reb = Rc::clone(&rebuild_gallery);
         let fav_icon_c = fav_icon;
-        let fav_lbl_c = fav_lbl;
 
         fav_btn.connect_clicked(move |btn| {
             let Some(key) = sh.selected_key.borrow().clone() else {
@@ -1517,8 +1658,8 @@ pub(super) fn build_gallery_card(
                     let _ = guard.save_state();
                 });
             }
-            sync_favorite_button(btn, &fav_icon_c, &fav_lbl_c, now_fav, loc);
-            if chip_ref.get() == FilterChip::FavoritesOnly && !now_fav {
+            sync_favorite_button(btn, &fav_icon_c, now_fav, loc);
+            if fav_only_ref.get() && !now_fav {
                 reb();
             } else if let Some((_, star_img, _)) = tw_ref.borrow().get(&key) {
                 star_img.set_visible(now_fav);
@@ -1532,7 +1673,7 @@ pub(super) fn build_gallery_card(
         let sh = shared.clone();
         let chip_ref = Rc::clone(&active_chip);
         let reb = Rc::clone(&rebuild_gallery);
-        let pl_lbl_c = playlist_lbl;
+        let pl_icon_c = playlist_icon;
 
         playlist_btn.connect_clicked(move |btn| {
             let Some(key) = sh.selected_key.borrow().clone() else {
@@ -1554,7 +1695,7 @@ pub(super) fn build_gallery_card(
                 let in_list = g.toggle_playlist_item(&key, mode);
                 (in_list, g.playlist.items.clone())
             };
-            sync_playlist_button(btn, &pl_lbl_c, now_in, loc);
+            sync_playlist_button(btn, &pl_icon_c, now_in, loc);
             if !rt.read_only_mode {
                 let ctrl = Arc::clone(&rt.wallpaper_ctrl);
                 let sock = rt.socket_path.clone();
@@ -1863,22 +2004,39 @@ fn build_gallery_tile(
 
     let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
     let pic = gtk4::Picture::builder()
-        .content_fit(gtk4::ContentFit::Contain)
+        .content_fit(gtk4::ContentFit::Cover)
         .can_shrink(true)
         .hexpand(true)
+        .vexpand(false)
         .build();
-    pic.set_size_request(152, 86);
+    pic.set_size_request(164, 92);
     pic.set_overflow(gtk4::Overflow::Hidden);
+    // Clamp Picture's natural size to thumbnail proportions so FlowBox packs 3–4 columns
+    // instead of expanding natural width from raw texture dimensions and collapsing to 1 column.
+    let pic_vclamp = libadwaita::Clamp::builder()
+        .orientation(gtk4::Orientation::Vertical)
+        .maximum_size(96)
+        .tightening_threshold(96)
+        .child(&pic)
+        .build();
+    let pic_hclamp = libadwaita::Clamp::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .maximum_size(184)
+        .tightening_threshold(184)
+        .child(&pic_vclamp)
+        .build();
 
     let meta_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
     let title_txt = localize_wallpaper_title(item, idx, locale);
     let title_lbl = gtk4::Label::new(Some(&title_txt));
     title_lbl.add_css_class("nd-caption");
     title_lbl.add_css_class("nd-user-content");
-    title_lbl.set_halign(gtk4::Align::Start);
+    title_lbl.set_halign(gtk4::Align::Fill);
+    title_lbl.set_xalign(0.0);
     title_lbl.set_hexpand(true);
+    title_lbl.set_width_chars(1);
     title_lbl.set_tooltip_text(Some(&title_txt));
-    configure_ellipsize(&title_lbl, 13);
+    configure_ellipsize(&title_lbl, 16);
 
     let fav_icon = safe_icon(Some("starred-symbolic"), "emblem-favorite-symbolic");
     fav_icon.set_pixel_size(13);
@@ -1889,15 +2047,17 @@ fn build_gallery_tile(
     active_badge.add_css_class("nd-badge-accent");
     active_badge.set_visible(is_applied);
 
-    let tag_lbl = gtk4::Label::new(Some(wallpaper_kind_label(item.kind, locale)));
-    tag_lbl.add_css_class("nd-badge");
-
     meta_row.append(&title_lbl);
     meta_row.append(&fav_icon);
     meta_row.append(&active_badge);
-    meta_row.append(&tag_lbl);
+    // Highlight dynamic/video wallpapers without repeating "Static" badges across static photos.
+    if item.kind != WallpaperKind::Image {
+        let tag_lbl = gtk4::Label::new(Some(wallpaper_kind_label(item.kind, locale)));
+        tag_lbl.add_css_class("nd-badge");
+        meta_row.append(&tag_lbl);
+    }
 
-    vbox.append(&pic);
+    vbox.append(&pic_hclamp);
     vbox.append(&meta_row);
     btn.set_child(Some(&vbox));
 
@@ -1919,7 +2079,6 @@ fn build_gallery_tile(
 fn sync_favorite_button(
     btn: &gtk4::Button,
     icon: &gtk4::Image,
-    label: &gtk4::Label,
     favorite: bool,
     locale: UiLocale,
 ) {
@@ -1928,41 +2087,43 @@ fn sync_favorite_button(
     } else {
         "non-starred-symbolic"
     }));
-    label.set_text(if favorite {
-        tr(locale, "已收藏", "Favorited")
-    } else {
-        tr(locale, "收藏", "Favorite")
-    });
-    btn.set_tooltip_text(Some(if favorite {
-        tr(locale, "取消收藏壁纸", "Remove from favorites")
+    let tip = if favorite {
+        tr(locale, "已收藏 · 点击取消收藏", "Favorited · Click to remove")
     } else {
         tr(locale, "收藏此壁纸", "Add to favorites")
-    }));
+    };
+    btn.set_tooltip_text(Some(tip));
+    btn.update_property(&[gtk4::accessible::Property::Label(tip)]);
     set_pill_active(btn, favorite);
 }
 
 fn sync_playlist_button(
     btn: &gtk4::Button,
-    lbl: &gtk4::Label,
+    icon: &gtk4::Image,
     in_playlist: bool,
     locale: UiLocale,
 ) {
     set_pill_active(btn, in_playlist);
-    if in_playlist {
-        lbl.set_text(tr(locale, "✓ 播放列表中", "✓ In Playlist"));
-        btn.set_tooltip_text(Some(tr(
-            locale,
-            "从轮播队列移除此壁纸",
-            "Remove this wallpaper from the playlist queue",
-        )));
+    icon.set_icon_name(Some(if in_playlist {
+        "object-select-symbolic"
     } else {
-        lbl.set_text(tr(locale, "加入播放列表", "Add to Playlist"));
-        btn.set_tooltip_text(Some(tr(
+        "list-add-symbolic"
+    }));
+    let tip = if in_playlist {
+        tr(
             locale,
-            "将此壁纸加入轮播播放队列",
+            "已在播放列表中 · 点击移出轮播队列",
+            "In playlist · Click to remove from rotation queue",
+        )
+    } else {
+        tr(
+            locale,
+            "加入轮播播放列表",
             "Add this wallpaper to the playlist queue",
-        )));
-    }
+        )
+    };
+    btn.set_tooltip_text(Some(tip));
+    btn.update_property(&[gtk4::accessible::Property::Label(tip)]);
 }
 
 #[cfg(test)]

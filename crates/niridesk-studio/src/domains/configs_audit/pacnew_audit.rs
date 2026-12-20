@@ -40,8 +40,8 @@ use super::{
 };
 use crate::domains::home_dashboard::{deep_link_destination_label, deep_link_for_audit_item};
 use crate::domains::{
-    BadgeKind, DomainCoordinator, build_section_card, clear_box_children, confirm_destructive,
-    configure_ellipsize, make_pill_button, set_badge_state,
+    BadgeKind, DomainCoordinator, build_list, build_section_card, clear_box_children,
+    confirm_destructive, configure_ellipsize, make_pill_button, set_badge_state,
 };
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
@@ -206,9 +206,11 @@ pub(super) fn build_health_audit_card(
                 &format_hero_audit_badge(rep.ok_count, rep.items.len(), loc),
             );
 
+            let audit_list = build_list();
             for item in &rep.items {
                 let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-                row.add_css_class("nd-stream-row");
+                row.add_css_class("nd-row");
+                row.add_css_class("compact");
                 row.set_hexpand(true);
 
                 let idx_pill = gtk4::Label::new(Some(&format!("{:02}", item.layer_index)));
@@ -233,7 +235,7 @@ pub(super) fn build_health_audit_card(
                 );
                 let hdr_line = format!("{layer_txt} — {title_txt}");
                 let t_lbl = gtk4::Label::new(Some(&hdr_line));
-                t_lbl.add_css_class("nd-nav-title");
+                t_lbl.add_css_class("nd-row-title");
                 t_lbl.set_halign(gtk4::Align::Start);
                 configure_ellipsize(&t_lbl, 64);
 
@@ -287,8 +289,9 @@ pub(super) fn build_health_audit_card(
                     jump_btn.connect_clicked(move |_| coord_j.navigate_to(tab, card_id));
                     row.append(&jump_btn);
                 }
-                rows_w.append(&row);
+                audit_list.append(&row);
             }
+            rows_w.append(&audit_list);
         })
     };
 
@@ -388,12 +391,12 @@ pub(super) fn build_pacnew_resolver_card(
 
     // Collapsible Unified Diff Inspector Panel
     let diff_panel = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    diff_panel.add_css_class("nd-subcard");
+    diff_panel.add_css_class("nd-inset");
     diff_panel.set_visible(false);
 
     let diff_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let diff_title = gtk4::Label::new(Some(tr(loc, "差异预览", "Unified Diff Preview")));
-    diff_title.add_css_class("nd-nav-title");
+    diff_title.add_css_class("nd-row-title");
     let diff_target_lbl = gtk4::Label::new(None);
     diff_target_lbl.add_css_class("nd-caption");
     diff_target_lbl.add_css_class("nd-user-content");
@@ -499,7 +502,7 @@ pub(super) fn build_pacnew_resolver_card(
                 meta_w.set_text(&summary);
 
                 let err_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-                err_row.add_css_class("nd-subcard");
+                err_row.add_css_class("nd-inset");
                 let err_badge = gtk4::Label::new(Some(tr(loc, "错误", "Error")));
                 err_badge.add_css_class("nd-badge");
                 err_badge.add_css_class("nd-badge-err");
@@ -543,7 +546,7 @@ pub(super) fn build_pacnew_resolver_card(
             if rep.entries.is_empty() {
                 dp.set_visible(false);
                 let ok_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-                ok_row.add_css_class("nd-subcard");
+                ok_row.add_css_class("nd-inset");
                 let ok_badge = gtk4::Label::new(Some(tr(loc, "干净", "Clean")));
                 ok_badge.add_css_class("nd-badge");
                 ok_badge.add_css_class("nd-badge-ok");
@@ -563,9 +566,11 @@ pub(super) fn build_pacnew_resolver_card(
             }
 
             let action_busy_tip = tr(loc, "正在执行另一项操作，请稍候", "Another operation is in progress");
+            let pac_list = build_list();
             for entry in &rep.entries {
                 let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-                row.add_css_class("nd-stream-row");
+                row.add_css_class("nd-row");
+                row.add_css_class("compact");
                 row.set_hexpand(true);
 
                 let col = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
@@ -583,7 +588,7 @@ pub(super) fn build_pacnew_resolver_card(
 
                 let pac_disp = entry.pac_path.display().to_string();
                 let pac_lbl = gtk4::Label::new(Some(&pac_disp));
-                pac_lbl.add_css_class("nd-nav-title");
+                pac_lbl.add_css_class("nd-row-title");
                 pac_lbl.add_css_class("nd-user-content");
                 pac_lbl.set_halign(gtk4::Align::Start);
                 configure_ellipsize(&pac_lbl, 42);
@@ -993,8 +998,9 @@ pub(super) fn build_pacnew_resolver_card(
 
                 row.append(&col);
                 row.append(&btn_box);
-                lb.append(&row);
+                pac_list.append(&row);
             }
+            lb.append(&pac_list);
         });
         *self_render_slot.borrow_mut() = Some(Rc::downgrade(&render_rc));
         render_rc

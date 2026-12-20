@@ -22,8 +22,8 @@ use niridesk_ipc::UiLocale;
 
 use super::AppearanceSyncHooks;
 use crate::domains::{
-    DomainCoordinator, build_section_card, configure_ellipsize, make_pill_button, set_pill_active,
-    set_pointer,
+    DomainCoordinator, append_tile_to_grid, build_list, build_list_row, build_section_card,
+    build_segmented, build_tile_grid, configure_ellipsize, set_pointer,
 };
 use crate::runtime::{ActiveThemeConfig, StudioRuntime};
 use crate::style::archetype_labels;
@@ -96,12 +96,12 @@ pub(super) fn build_archetypes_card(
         }
         set_pointer(&btn);
 
-        let inner = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        let inner = gtk4::Box::new(gtk4::Orientation::Vertical, 5);
         inner.set_hexpand(true);
 
         let diagram = gtk4::DrawingArea::builder()
-            .content_width(200)
-            .content_height(82)
+            .content_width(180)
+            .content_height(64)
             .hexpand(true)
             .build();
         let rt_for_draw = runtime.clone();
@@ -120,10 +120,12 @@ pub(super) fn build_archetypes_card(
 
         let title_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         let lbl_title = gtk4::Label::new(Some(title_txt));
-        lbl_title.set_halign(gtk4::Align::Start);
+        lbl_title.set_halign(gtk4::Align::Fill);
+        lbl_title.set_xalign(0.0);
         lbl_title.set_hexpand(true);
-        lbl_title.add_css_class("nd-nav-title");
-        configure_ellipsize(&lbl_title, 24);
+        lbl_title.set_width_chars(1);
+        lbl_title.add_css_class("nd-row-title");
+        configure_ellipsize(&lbl_title, 20);
 
         let badge = gtk4::Label::new(Some(badge_txt));
         badge.add_css_class("nd-badge");
@@ -132,10 +134,14 @@ pub(super) fn build_archetypes_card(
 
         let lbl_desc = gtk4::Label::new(Some(desc_txt));
         lbl_desc.add_css_class("nd-caption");
-        lbl_desc.set_halign(gtk4::Align::Start);
+        lbl_desc.set_halign(gtk4::Align::Fill);
         lbl_desc.set_xalign(0.0);
-        lbl_desc.set_wrap(true);
+        lbl_desc.set_hexpand(true);
+        lbl_desc.set_width_chars(1);
+        lbl_desc.set_tooltip_text(Some(desc_txt));
+        configure_ellipsize(&lbl_desc, 26);
 
+        btn.set_tooltip_text(Some(desc_txt));
         inner.append(&diagram);
         inner.append(&title_row);
         inner.append(&lbl_desc);
@@ -213,63 +219,47 @@ pub(super) fn build_presets_card(
     });
     preset_actions.append(&wcag_badge);
 
-    // Row A: Dark/Light Polarity + Eye-Care
-    let row_mode_eye = gtk4::FlowBox::builder()
-        .min_children_per_line(1)
-        .max_children_per_line(2)
-        .selection_mode(gtk4::SelectionMode::None)
-        .column_spacing(12)
-        .row_spacing(8)
-        .homogeneous(false)
-        .hexpand(true)
-        .build();
+    // Borderless `.nd-list` for Polarity, Eye Care, and Surface Opacity / Font Scale
+    let controls_list = build_list();
 
-    let mode_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-    let mode_lbl = gtk4::Label::new(Some(tr(loc, "明暗模式", "Mode")));
-    mode_lbl.add_css_class("nd-caption");
-    let btn_dark = make_pill_button(ColorMode::Dark.label(loc), init_cfg.mode == ColorMode::Dark);
-    let btn_light =
-        make_pill_button(ColorMode::Light.label(loc), init_cfg.mode == ColorMode::Light);
-    mode_box.append(&mode_lbl);
-    mode_box.append(&btn_dark);
-    mode_box.append(&btn_light);
+    let mode_row = build_list_row(None, tr(loc, "明暗极性", "Color Mode"), None, false);
+    let mode_opts: [(ColorMode, &str, Option<&str>); 2] = [
+        (ColorMode::Dark, ColorMode::Dark.label(loc), None),
+        (ColorMode::Light, ColorMode::Light.label(loc), None),
+    ];
+    let mode_seg = {
+        let rt = runtime.clone();
+        let coord_c = coord.clone();
+        let hooks_c = hooks.clone();
+        build_segmented(&mode_opts, init_cfg.mode, move |mode| {
+            rt.theme_state.borrow_mut().mode = mode;
+            hooks_c.sync_theme_change(&rt, &coord_c, false);
+        })
+    };
+    mode_row.trailing.append(&mode_seg.container);
+    controls_list.append(&mode_row.root);
 
-    let eye_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-    let eye_lbl = gtk4::Label::new(Some(tr(loc, "护眼色调", "Eye Care")));
-    eye_lbl.add_css_class("nd-caption");
-    let btn_eye_std = make_pill_button(
-        EyeCareMode::Standard.label(loc),
-        init_cfg.eye_care == EyeCareMode::Standard,
-    );
-    let btn_eye_com = make_pill_button(
-        EyeCareMode::Comfort.label(loc),
-        init_cfg.eye_care == EyeCareMode::Comfort,
-    );
-    let btn_eye_warm = make_pill_button(
-        EyeCareMode::NightWarm.label(loc),
-        init_cfg.eye_care == EyeCareMode::NightWarm,
-    );
-    eye_box.append(&eye_lbl);
-    eye_box.append(&btn_eye_std);
-    eye_box.append(&btn_eye_com);
-    eye_box.append(&btn_eye_warm);
+    let eye_row = build_list_row(None, tr(loc, "护眼色调", "Eye Care"), None, false);
+    let eye_opts: [(EyeCareMode, &str, Option<&str>); 3] = [
+        (EyeCareMode::Standard, EyeCareMode::Standard.label(loc), None),
+        (EyeCareMode::Comfort, EyeCareMode::Comfort.label(loc), None),
+        (EyeCareMode::NightWarm, EyeCareMode::NightWarm.label(loc), None),
+    ];
+    let eye_seg = {
+        let rt = runtime.clone();
+        let coord_c = coord.clone();
+        let hooks_c = hooks.clone();
+        build_segmented(&eye_opts, init_cfg.eye_care, move |ec| {
+            rt.theme_state.borrow_mut().eye_care = ec;
+            hooks_c.sync_theme_change(&rt, &coord_c, false);
+        })
+    };
+    eye_row.trailing.append(&eye_seg.container);
+    controls_list.append(&eye_row.root);
 
-    row_mode_eye.insert(&mode_box, -1);
-    row_mode_eye.insert(&eye_box, -1);
-    let mut flow_idx = 0;
-    while let Some(child) = row_mode_eye.child_at_index(flow_idx) {
-        child.set_focusable(false);
-        flow_idx += 1;
-    }
-    preset_body.append(&row_mode_eye);
-
-    // Row B: Surface Opacity (`65%..100%`) & Font Scale (`85%..135%`) Sliders
-    let sliders_grid = gtk4::Grid::builder()
-        .column_spacing(16)
-        .row_spacing(6)
-        .column_homogeneous(true)
-        .hexpand(true)
-        .build();
+    let sliders_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 16);
+    sliders_row.add_css_class("nd-row");
+    sliders_row.set_hexpand(true);
 
     let init_op_pct = (init_cfg
         .opacity_override
@@ -277,7 +267,8 @@ pub(super) fn build_presets_card(
         * 100.0)
         .round();
     let op_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let op_lbl = gtk4::Label::new(Some(tr(loc, "面板不透明度：", "Surface Opacity:")));
+    op_box.set_hexpand(true);
+    let op_lbl = gtk4::Label::new(Some(tr(loc, "面板不透明度", "Surface Opacity")));
     op_lbl.add_css_class("nd-caption");
     let op_adj = gtk4::Adjustment::new(f64::from(init_op_pct), 65.0, 100.0, 1.0, 5.0, 0.0);
     let op_scale = gtk4::Scale::new(gtk4::Orientation::Horizontal, Some(&op_adj));
@@ -297,14 +288,17 @@ pub(super) fn build_presets_card(
     set_pointer(&op_scale);
     let op_val_lbl = gtk4::Label::new(Some(&format!("{init_op_pct:.0}%")));
     op_val_lbl.add_css_class("nd-metric-sm");
-    op_val_lbl.set_width_chars(5);
+    op_val_lbl.add_css_class("nd-tabular");
+    op_val_lbl.set_width_chars(4);
+    op_val_lbl.set_xalign(1.0);
     op_box.append(&op_lbl);
     op_box.append(&op_scale);
     op_box.append(&op_val_lbl);
 
     let init_fs_pct = (init_cfg.font_scale * 100.0).round();
     let fs_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let fs_lbl = gtk4::Label::new(Some(tr(loc, "界面字号缩放：", "Font Scale:")));
+    fs_box.set_hexpand(true);
+    let fs_lbl = gtk4::Label::new(Some(tr(loc, "界面字号缩放", "Font Scale")));
     fs_lbl.add_css_class("nd-caption");
     let fs_adj = gtk4::Adjustment::new(f64::from(init_fs_pct), 85.0, 135.0, 5.0, 10.0, 0.0);
     let fs_scale = gtk4::Scale::new(gtk4::Orientation::Horizontal, Some(&fs_adj));
@@ -324,18 +318,21 @@ pub(super) fn build_presets_card(
     set_pointer(&fs_scale);
     let fs_val_lbl = gtk4::Label::new(Some(&format!("{init_fs_pct:.0}%")));
     fs_val_lbl.add_css_class("nd-metric-sm");
-    fs_val_lbl.set_width_chars(5);
+    fs_val_lbl.add_css_class("nd-tabular");
+    fs_val_lbl.set_width_chars(4);
+    fs_val_lbl.set_xalign(1.0);
     fs_box.append(&fs_lbl);
     fs_box.append(&fs_scale);
     fs_box.append(&fs_val_lbl);
 
-    sliders_grid.attach(&op_box, 0, 0, 1, 1);
-    sliders_grid.attach(&fs_box, 1, 0, 1, 1);
-    preset_body.append(&sliders_grid);
+    sliders_row.append(&op_box);
+    sliders_row.append(&fs_box);
+    controls_list.append(&sliders_row);
+    preset_body.append(&controls_list);
 
-    // Live Typography, Action & Surface Elevation Preview Strip
+    // Live Typography, Action & Surface Elevation Preview Strip (single borderless `.nd-inset`)
     let preview_outer = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    preview_outer.add_css_class("nd-rail-footer-card");
+    preview_outer.add_css_class("nd-inset");
     let prev_hdr_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let prev_title = gtk4::Label::new(Some(tr(
         loc,
@@ -352,15 +349,14 @@ pub(super) fn build_presets_card(
     prev_hdr_row.append(&prev_meta);
 
     let prev_card = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
-    prev_card.add_css_class("nd-subcard");
-    let prev_text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
+    let prev_text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
     prev_text_col.set_hexpand(true);
     let prev_headline = gtk4::Label::new(Some(tr(
         loc,
         "桌面空间设计系统与等宽数字样本",
         "Spatial Surface Design & Tabular Readout",
     )));
-    prev_headline.add_css_class("nd-section-title");
+    prev_headline.add_css_class("nd-row-title");
     prev_headline.set_halign(gtk4::Align::Start);
     let prev_body = gtk4::Label::new(Some(tr(
         loc,
@@ -378,7 +374,7 @@ pub(super) fn build_presets_card(
     prev_text_col.append(&prev_body);
     prev_text_col.append(&prev_mono);
 
-    let prev_samples_col = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    let prev_samples_col = gtk4::Box::new(gtk4::Orientation::Vertical, 5);
     prev_samples_col.set_valign(gtk4::Align::Center);
     let prev_btn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     prev_btn_row.set_halign(gtk4::Align::End);
@@ -417,13 +413,8 @@ pub(super) fn build_presets_card(
     preview_outer.append(&prev_card);
     preset_body.append(&preview_outer);
 
-    // 3x6 Grid of ALL 18 Curated WCAG AAA Presets
-    let preset_grid = gtk4::Grid::builder()
-        .column_spacing(10)
-        .row_spacing(10)
-        .column_homogeneous(true)
-        .hexpand(true)
-        .build();
+    // Responsive 4-Column Tile Grid of ALL 18 Curated WCAG AAA Presets
+    let preset_grid = build_tile_grid(4);
 
     type PresetButtonItem = (
         &'static str,
@@ -433,23 +424,26 @@ pub(super) fn build_presets_card(
     );
     let preset_buttons: Rc<RefCell<Vec<PresetButtonItem>>> = Rc::new(RefCell::new(Vec::new()));
 
-    for (idx, preset) in all_presets().iter().enumerate() {
+    for preset in all_presets() {
         let p_btn = gtk4::Button::new();
         p_btn.add_css_class("nd-preset-card");
         if preset.id == init_cfg.preset_id {
             p_btn.add_css_class("selected");
         }
+        p_btn.set_tooltip_text(Some(preset.tagline(loc)));
         set_pointer(&p_btn);
 
-        let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 5);
+        let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
         vbox.set_hexpand(true);
 
-        let top_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let top_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
         let p_title = gtk4::Label::new(Some(preset.label(loc)));
-        p_title.add_css_class("nd-nav-title");
-        p_title.set_halign(gtk4::Align::Start);
+        p_title.add_css_class("nd-row-title");
+        p_title.set_halign(gtk4::Align::Fill);
+        p_title.set_xalign(0.0);
         p_title.set_hexpand(true);
-        configure_ellipsize(&p_title, 16);
+        p_title.set_width_chars(1);
+        configure_ellipsize(&p_title, 13);
 
         let p_tag = gtk4::Label::new(Some(preset.corner_profile.label(loc)));
         p_tag.add_css_class("nd-badge");
@@ -458,12 +452,15 @@ pub(super) fn build_presets_card(
 
         let p_tagline = gtk4::Label::new(Some(preset.tagline(loc)));
         p_tagline.add_css_class("nd-caption");
-        p_tagline.set_halign(gtk4::Align::Start);
-        configure_ellipsize(&p_tagline, 24);
+        p_tagline.set_halign(gtk4::Align::Fill);
+        p_tagline.set_xalign(0.0);
+        p_tagline.set_hexpand(true);
+        p_tagline.set_width_chars(1);
+        configure_ellipsize(&p_tagline, 18);
 
         let swatch_bar = gtk4::DrawingArea::builder()
-            .content_width(136)
-            .content_height(38)
+            .content_width(110)
+            .content_height(26)
             .hexpand(true)
             .build();
         let cached_resolved = Rc::new(RefCell::new(preset.resolve(
@@ -482,7 +479,7 @@ pub(super) fn build_presets_card(
         vbox.append(&swatch_bar);
         p_btn.set_child(Some(&vbox));
 
-        preset_grid.attach(&p_btn, (idx % 3) as i32, (idx / 3) as i32, 1, 1);
+        append_tile_to_grid(&preset_grid, &p_btn, 210);
         preset_buttons
             .borrow_mut()
             .push((preset.id, p_btn, swatch_bar, cached_resolved));
@@ -504,39 +501,6 @@ pub(super) fn build_presets_card(
                 guard.corner_override = None;
                 guard.opacity_override = None;
             }
-            hooks_c.sync_theme_change(&rt, &coord_c, false);
-        });
-    }
-
-    // Wire Dark / Light Polarity & Eye Care pills
-    {
-        let rt = runtime.clone();
-        let coord_c = coord.clone();
-        let hooks_c = hooks.clone();
-        btn_dark.connect_clicked(move |_| {
-            rt.theme_state.borrow_mut().mode = ColorMode::Dark;
-            hooks_c.sync_theme_change(&rt, &coord_c, false);
-        });
-    }
-    {
-        let rt = runtime.clone();
-        let coord_c = coord.clone();
-        let hooks_c = hooks.clone();
-        btn_light.connect_clicked(move |_| {
-            rt.theme_state.borrow_mut().mode = ColorMode::Light;
-            hooks_c.sync_theme_change(&rt, &coord_c, false);
-        });
-    }
-    for (btn, ec) in [
-        (&btn_eye_std, EyeCareMode::Standard),
-        (&btn_eye_com, EyeCareMode::Comfort),
-        (&btn_eye_warm, EyeCareMode::NightWarm),
-    ] {
-        let rt = runtime.clone();
-        let coord_c = coord.clone();
-        let hooks_c = hooks.clone();
-        btn.connect_clicked(move |_| {
-            rt.theme_state.borrow_mut().eye_care = ec;
             hooks_c.sync_theme_change(&rt, &coord_c, false);
         });
     }
@@ -604,11 +568,8 @@ pub(super) fn build_presets_card(
     {
         let wcag_w = wcag_badge;
         let meta_w = prev_meta;
-        let dark_w = btn_dark;
-        let light_w = btn_light;
-        let eye_std_w = btn_eye_std;
-        let eye_com_w = btn_eye_com;
-        let eye_warm_w = btn_eye_warm;
+        let mode_seg_w = mode_seg;
+        let eye_seg_w = eye_seg;
         let op_sc_w = op_scale;
         let op_lbl_w = op_val_lbl;
         let fs_sc_w = fs_scale;
@@ -633,11 +594,8 @@ pub(super) fn build_presets_card(
             }
             meta_w.set_text(&format_preview_meta(cfg));
 
-            set_pill_active(&dark_w, cfg.mode == ColorMode::Dark);
-            set_pill_active(&light_w, cfg.mode == ColorMode::Light);
-            set_pill_active(&eye_std_w, cfg.eye_care == EyeCareMode::Standard);
-            set_pill_active(&eye_com_w, cfg.eye_care == EyeCareMode::Comfort);
-            set_pill_active(&eye_warm_w, cfg.eye_care == EyeCareMode::NightWarm);
+            mode_seg_w.set_active(cfg.mode);
+            eye_seg_w.set_active(cfg.eye_care);
 
             let op_pct = f64::from(
                 (cfg.opacity_override

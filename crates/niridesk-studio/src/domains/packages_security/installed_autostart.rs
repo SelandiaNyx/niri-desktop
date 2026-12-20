@@ -36,9 +36,9 @@ use super::shared::{
     spawn_terminal_command_with_refresh,
 };
 use crate::domains::{
-    DesktopAppIndex, DomainCoordinator, app_icon_widget, build_section_card, clear_box_children,
-    confirm_destructive, configure_ellipsize, make_pill_button, score_search_match,
-    set_pill_active, set_pointer,
+    DesktopAppIndex, DomainCoordinator, app_icon_widget, build_list, build_section_card,
+    clear_box_children, confirm_destructive, configure_ellipsize, make_pill_button,
+    score_search_match, set_pill_active, set_pointer,
 };
 use crate::i18n_helpers::format_bytes_compact;
 use crate::runtime::StudioRuntime;
@@ -491,14 +491,16 @@ fn populate_desktop_apps_tab(
         return;
     }
 
+    let apps_list = build_list();
     for (_, app) in matched.into_iter().take(display_cap) {
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        row.add_css_class("nd-subcard");
+        row.add_css_class("nd-row");
+        row.add_css_class("compact");
 
         let icon_w = app_icon_widget(
             app.icon.as_deref(),
             "application-x-executable-symbolic",
-            28,
+            24,
         );
         row.append(&icon_w);
 
@@ -514,7 +516,7 @@ fn populate_desktop_apps_tab(
         col.set_hexpand(true);
 
         let title_lbl = gtk4::Label::new(Some(title_text));
-        title_lbl.add_css_class("nd-nav-title");
+        title_lbl.add_css_class("nd-row-title");
         title_lbl.add_css_class("nd-user-content");
         title_lbl.set_halign(gtk4::Align::Start);
         configure_ellipsize(&title_lbl, 40);
@@ -658,8 +660,9 @@ fn populate_desktop_apps_tab(
 
         row.append(&launch_btn);
         row.append(&manage_btn);
-        container.append(&row);
+        apps_list.append(&row);
     }
+    container.append(&apps_list);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -888,11 +891,11 @@ fn build_app_manage_popover(
 
     // 1. Autostart Toggle Section
     let auto_card = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    auto_card.add_css_class("nd-subcard");
+    auto_card.add_css_class("nd-inset");
     let auto_col = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
     auto_col.set_hexpand(true);
     let auto_title = gtk4::Label::new(Some(tr(loc, "开机自启", "Autostart on Login")));
-    auto_title.add_css_class("nd-nav-title");
+    auto_title.add_css_class("nd-row-title");
     auto_title.set_halign(gtk4::Align::Start);
 
     let initial_auto_entry = shared
@@ -1010,9 +1013,9 @@ fn build_app_manage_popover(
 
     // 2. GPU Routing Policy Section
     let gpu_card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    gpu_card.add_css_class("nd-subcard");
+    gpu_card.add_css_class("nd-inset");
     let gpu_title = gtk4::Label::new(Some(tr(loc, "显卡运行策略", "GPU Routing Policy")));
-    gpu_title.add_css_class("nd-nav-title");
+    gpu_title.add_css_class("nd-row-title");
     gpu_title.set_halign(gtk4::Align::Start);
     gpu_card.append(&gpu_title);
 
@@ -1129,10 +1132,10 @@ fn build_app_manage_popover(
 
     // 3. CPU Core Affinity Dynamic Presets Section
     let cpu_card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    cpu_card.add_css_class("nd-subcard");
+    cpu_card.add_css_class("nd-inset");
     let cpu_head = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let cpu_title = gtk4::Label::new(Some(tr(loc, "CPU 核心绑定", "CPU Core Affinity")));
-    cpu_title.add_css_class("nd-nav-title");
+    cpu_title.add_css_class("nd-row-title");
     cpu_title.set_halign(gtk4::Align::Start);
     cpu_title.set_hexpand(true);
 
@@ -1558,15 +1561,17 @@ fn populate_autostart_tab(
         return;
     }
 
+    let auto_list = build_list();
     for (_, entry) in matched.into_iter().take(display_cap) {
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-        row.add_css_class("nd-subcard");
+        row.add_css_class("nd-row");
+        row.add_css_class("compact");
 
         let resolved_icon = resolve_autostart_icon(entry, &desktop_apps, &app_index);
         let icon_w = app_icon_widget(
             resolved_icon.as_deref(),
             "application-x-executable-symbolic",
-            28,
+            24,
         );
         row.append(&icon_w);
 
@@ -1581,7 +1586,7 @@ fn populate_autostart_tab(
         col.set_hexpand(true);
 
         let title_lbl = gtk4::Label::new(Some(&entry.name));
-        title_lbl.add_css_class("nd-nav-title");
+        title_lbl.add_css_class("nd-row-title");
         title_lbl.add_css_class("nd-user-content");
         title_lbl.set_halign(gtk4::Align::Start);
         configure_ellipsize(&title_lbl, 40);
@@ -1741,8 +1746,9 @@ fn populate_autostart_tab(
         });
 
         row.append(&sw);
-        container.append(&row);
+        auto_list.append(&row);
     }
+    container.append(&auto_list);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1842,12 +1848,14 @@ fn populate_arch_packages_tab(
         return;
     }
 
+    let pkgs_list = build_list();
     for (_, pkg) in matched.into_iter().take(display_cap) {
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-        row.add_css_class("nd-subcard");
+        row.add_css_class("nd-row");
+        row.add_css_class("compact");
 
         let resolved_icon = app_index.resolve_icon_for_package(&pkg.name);
-        let icon_w = app_icon_widget(Some(&resolved_icon), "package-x-generic-symbolic", 24);
+        let icon_w = app_icon_widget(Some(&resolved_icon), "package-x-generic-symbolic", 22);
         row.append(&icon_w);
 
         let col = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
@@ -1856,7 +1864,7 @@ fn populate_arch_packages_tab(
 
         let head_line = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         let name_lbl = gtk4::Label::new(Some(&pkg.name));
-        name_lbl.add_css_class("nd-nav-title");
+        name_lbl.add_css_class("nd-row-title");
         name_lbl.add_css_class("nd-user-content");
         name_lbl.set_halign(gtk4::Align::Start);
         configure_ellipsize(&name_lbl, 34);
@@ -2009,8 +2017,9 @@ fn populate_arch_packages_tab(
             );
         });
         row.append(&uninstall_btn);
-        container.append(&row);
+        pkgs_list.append(&row);
     }
+    container.append(&pkgs_list);
 }
 
 pub(super) fn format_browser_summary(

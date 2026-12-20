@@ -39,15 +39,14 @@ use niridesk_sys::{
 };
 
 use crate::domains::{
-    BadgeKind, DomainCoordinator, build_section_card, clear_box_children, configure_ellipsize,
-    make_pill_button, safe_icon, set_badge_state, set_pill_active, set_pointer,
+    BadgeKind, DomainCoordinator, build_list, build_section_card, build_segmented,
+    clear_box_children, configure_ellipsize, make_pill_button, safe_icon, set_badge_state,
+    set_pointer,
 };
 use crate::i18n_helpers::localize_wallpaper_title;
 use crate::runtime::{StudioInitialData, StudioRuntime, write_json_atomic};
 
-use super::{
-    WallpaperDomainShared, build_toggle_subcard, fit_mode_label, set_flow_children_unfocusable,
-};
+use super::{WallpaperDomainShared, build_toggle_subcard, fit_mode_label};
 
 const MAX_OUTPUT_DROPDOWN_ITEMS: usize = 200;
 
@@ -90,7 +89,7 @@ pub(super) fn build_output_assignment_card(
     out_actions.append(&refresh_btn);
 
     let banner_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    banner_box.add_css_class("nd-subcard");
+    banner_box.add_css_class("nd-inset");
     let banner_lbl = gtk4::Label::new(None);
     banner_lbl.add_css_class("nd-caption");
     banner_lbl.set_halign(gtk4::Align::Start);
@@ -100,8 +99,7 @@ pub(super) fn build_output_assignment_card(
     banner_box.append(&banner_lbl);
     out_body.append(&banner_box);
 
-    let outputs_list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
-    outputs_list_box.set_hexpand(true);
+    let outputs_list_box = build_list();
     out_body.append(&outputs_list_box);
 
     let live_outputs: Rc<RefCell<Vec<NiriOutput>>> =
@@ -312,8 +310,8 @@ pub(super) fn build_output_assignment_card(
                     .filter(|s| !s.trim().is_empty());
                 let fit_override = ov.and_then(WallpaperOutputOverride::parsed_fit_mode);
 
-                let card = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-                card.add_css_class("nd-subcard");
+                let card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+                card.add_css_class("nd-row");
                 card.set_hexpand(true);
 
                 // Top header: Monitor connector, hardware resolution/scale, and assignment status
@@ -321,7 +319,7 @@ pub(super) fn build_output_assignment_card(
                 let icon = safe_icon(Some("video-display-symbolic"), "preferences-desktop-display-symbolic");
                 let hw_desc = format_output_hardware_summary(&out);
                 let hw_lbl = gtk4::Label::new(Some(&hw_desc));
-                hw_lbl.add_css_class("nd-nav-title");
+                hw_lbl.add_css_class("nd-row-title");
                 hw_lbl.add_css_class("nd-user-content");
                 hw_lbl.set_halign(gtk4::Align::Start);
                 hw_lbl.set_hexpand(true);
@@ -401,52 +399,70 @@ pub(super) fn build_output_assignment_card(
                 assign_row.append(&reset_out_btn);
                 card.append(&assign_row);
 
-                // Per-display fit mode pills
-                let fit_flow = gtk4::FlowBox::builder()
-                    .selection_mode(gtk4::SelectionMode::None)
-                    .min_children_per_line(1)
-                    .max_children_per_line(7)
-                    .column_spacing(6)
-                    .row_spacing(6)
-                    .homogeneous(false)
-                    .hexpand(true)
-                    .build();
+                // Per-display fit mode segmented bar
+                let fit_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
                 let fit_hdr = gtk4::Label::new(Some(tr(loc, "显示器适配", "Display Fit")));
                 fit_hdr.add_css_class("nd-caption");
-                fit_flow.insert(&fit_hdr, -1);
+                fit_hdr.set_valign(gtk4::Align::Center);
+                fit_row.append(&fit_hdr);
 
-                let fit_choices: [(Option<WallpaperFitMode>, &str); 6] = [
-                    (None, tr(loc, "跟随全局", "Global")),
+                let fit_opts: [(Option<WallpaperFitMode>, &str, Option<&str>); 6] = [
+                    (None, tr(loc, "跟随全局", "Global"), None),
                     (
                         Some(WallpaperFitMode::Auto),
                         fit_mode_label(WallpaperFitMode::Auto, loc),
+                        None,
                     ),
                     (
                         Some(WallpaperFitMode::Contain),
                         fit_mode_label(WallpaperFitMode::Contain, loc),
+                        None,
                     ),
                     (
                         Some(WallpaperFitMode::Cover),
                         fit_mode_label(WallpaperFitMode::Cover, loc),
+                        None,
                     ),
                     (
                         Some(WallpaperFitMode::Stretch),
                         fit_mode_label(WallpaperFitMode::Stretch, loc),
+                        None,
                     ),
                     (
                         Some(WallpaperFitMode::Center),
                         fit_mode_label(WallpaperFitMode::Center, loc),
+                        None,
                     ),
                 ];
-                type FitModeButtons = Rc<RefCell<Vec<(Option<WallpaperFitMode>, gtk4::Button)>>>;
-                let fit_btns: FitModeButtons = Rc::new(RefCell::new(Vec::new()));
-                for (opt, lbl) in fit_choices {
-                    let b = make_pill_button(lbl, opt == fit_override);
-                    fit_flow.insert(&b, -1);
-                    fit_btns.borrow_mut().push((opt, b));
-                }
-                set_flow_children_unfocusable(&fit_flow);
-                card.append(&fit_flow);
+                let fit_seg = {
+                    let sh_f = sh.clone();
+                    let rt_f = rt.clone();
+                    let out_name_f = out.name.clone();
+                    let persist_f = Rc::clone(&persist_fn);
+                    let fit_badge_c = fit_badge.clone();
+                    let reset_btn_c = reset_out_btn.clone();
+                    build_segmented(&fit_opts, fit_override, move |target_opt| {
+                        let (has_any_ov, g_fit) = {
+                            let mut g = sh_f.wp_state.borrow_mut();
+                            g.set_output_fit_mode(&out_name_f, target_opt);
+                            (
+                                g.output_override(&out_name_f).is_some(),
+                                g.display.fit_mode(),
+                            )
+                        };
+                        reset_btn_c.set_sensitive(has_any_ov);
+                        let (bkind, btxt) = match target_opt {
+                            Some(m) => (BadgeKind::Accent, fit_mode_label(m, loc)),
+                            None => (BadgeKind::Neutral, fit_mode_label(g_fit, loc)),
+                        };
+                        set_badge_state(&fit_badge_c, bkind, btxt);
+                        if !rt_f.read_only_mode {
+                            persist_f(out_name_f.clone(), None, false);
+                        }
+                    })
+                };
+                fit_row.append(&fit_seg.container);
+                card.append(&fit_row);
 
                 // Wire Dropdown change (`set_selected` already ran before connecting this signal)
                 {
@@ -568,40 +584,6 @@ pub(super) fn build_output_assignment_card(
                             && let Some(ref f) = *slot.borrow()
                         {
                             f();
-                        }
-                    });
-                }
-
-                // Wire Per-Display Fit pills
-                for (mode_opt, btn) in fit_btns.borrow().iter() {
-                    let target_opt = *mode_opt;
-                    let all_f = Rc::clone(&fit_btns);
-                    let sh_f = sh.clone();
-                    let rt_f = rt.clone();
-                    let out_name_f = out.name.clone();
-                    let persist_f = Rc::clone(&persist_fn);
-                    let fit_badge_c = fit_badge.clone();
-                    let reset_btn_c = reset_out_btn.clone();
-                    btn.connect_clicked(move |_| {
-                        for (m, b) in all_f.borrow().iter() {
-                            set_pill_active(b, *m == target_opt);
-                        }
-                        let (has_any_ov, g_fit) = {
-                            let mut g = sh_f.wp_state.borrow_mut();
-                            g.set_output_fit_mode(&out_name_f, target_opt);
-                            (
-                                g.output_override(&out_name_f).is_some(),
-                                g.display.fit_mode(),
-                            )
-                        };
-                        reset_btn_c.set_sensitive(has_any_ov);
-                        let (bkind, btxt) = match target_opt {
-                            Some(m) => (BadgeKind::Accent, fit_mode_label(m, loc)),
-                            None => (BadgeKind::Neutral, fit_mode_label(g_fit, loc)),
-                        };
-                        set_badge_state(&fit_badge_c, bkind, btxt);
-                        if !rt_f.read_only_mode {
-                            persist_f(out_name_f.clone(), None, false);
                         }
                     });
                 }
@@ -962,12 +944,7 @@ pub(super) fn build_smart_policies_card(
     );
     pol_actions.append(&pause_badge);
 
-    let grid = gtk4::Grid::builder()
-        .column_spacing(12)
-        .row_spacing(10)
-        .column_homogeneous(true)
-        .hexpand(true)
-        .build();
+    let policies_list = build_list();
 
     let (manual_card, manual_sw) = build_toggle_subcard(
         tr(loc, "手动暂停动态壁纸播放", "Pause Live Wallpaper Playback"),
@@ -1031,12 +1008,12 @@ pub(super) fn build_smart_policies_card(
         initial.user_state.performance.gaming_mute_wallpaper,
     );
 
-    grid.attach(&manual_card, 0, 0, 2, 1);
-    grid.attach(&fs_card, 0, 1, 1, 1);
-    grid.attach(&mute_card, 1, 1, 1, 1);
-    grid.attach(&gp_card, 0, 2, 1, 1);
-    grid.attach(&gm_card, 1, 2, 1, 1);
-    pol_body.append(&grid);
+    policies_list.append(&manual_card);
+    policies_list.append(&fs_card);
+    policies_list.append(&mute_card);
+    policies_list.append(&gp_card);
+    policies_list.append(&gm_card);
+    pol_body.append(&policies_list);
 
     // Persister for `wallpaper.json` smart pause/mute fields
     let persist_wp_policies: Rc<dyn Fn()> = {

@@ -5,9 +5,10 @@
 //!   - Quick screenshot triggers (`capture_region_screenshot` with inline annotation toggle,
 //!     Niri `FocusedWindow` & `FocusedScreen` captures).
 //!   - Hardware screen recording controls (`ScreenRecorderController` via `gpu-screen-recorder`:
-//!     target selector, FPS pills `30/60/120/144`, codec selector `Auto/AV1/HEVC/H.264`, desktop
-//!     audio & microphone toggles, and graceful install link to `PackagesSecurity`).
-//!   - Output path readout + "Open Folder" launcher.
+//!     target selector, `build_segmented` FPS choice over `RecordFps::ALL`, codec selector
+//!     `Auto/AV1/HEVC/H.264`, desktop audio & microphone toggles, and graceful install link to
+//!     `PackagesSecurity`), laid out as two responsive `.nd-list` option columns.
+//!   - Output path readout + icon-only "Open Folder" launcher.
 //! - **Does NOT own**: Audio mixing/profiles (`devices_profiles.rs`, `mixer_guard.rs`) or offline
 //!   OCR & 24-color swatch history (`ocr_colors.rs`).
 //! - **Fault-isolation boundaries**: Disables recording/capture triggers cleanly when
@@ -26,12 +27,16 @@ use niridesk_sys::{
     is_niridesk_capture_available, trigger_niri_screenshot,
 };
 
-use super::{configure_flow_unfocusable, set_switch_pointer};
+use super::{build_icon_pill, set_switch_pointer};
 use crate::domains::{
-    BadgeKind, DomainCoordinator, build_section_card, make_pill_button, set_badge_state,
-    set_pill_active, set_pointer,
+    BadgeKind, DomainCoordinator, append_tile_to_grid, build_group_label, build_list,
+    build_list_row, build_section_card, build_segmented, build_tile_grid, make_pill_button,
+    set_badge_state, set_pointer,
 };
 use crate::runtime::{StudioInitialData, StudioRuntime};
+
+/// Minimum width of each recorder option column before the grid reflows to a single column.
+const REC_OPTION_COLUMN_MIN_WIDTH: i32 = 320;
 
 pub(super) fn build_capture_record_card(
     runtime: &StudioRuntime,
@@ -78,41 +83,39 @@ pub(super) fn build_capture_record_card(
     );
     cap_actions.append(&rec_badge);
 
-    // Subsection A: Screenshot + Native Annotation
-    let shot_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    shot_box.add_css_class("nd-subcard");
-    let shot_lbl = gtk4::Label::new(Some(tr(loc, "快速截图：", "Screenshots:")));
-    shot_lbl.add_css_class("nd-nav-title");
+    // Subsection A: Screenshot + Native Annotation (two calm list rows, no nested subcard)
+    let shot_list = build_list();
+    let shot_row = build_list_row(
+        Some("camera-photo-symbolic"),
+        tr(loc, "快速截图", "Screenshots"),
+        None,
+        false,
+    );
 
-    let btn_shot_region =
-        gtk4::Button::with_label(tr(loc, "框选区域截图", "Region Screenshot"));
+    let btn_shot_region = gtk4::Button::with_label(tr(loc, "框选区域", "Region"));
     btn_shot_region.add_css_class("nd-action-primary");
+    btn_shot_region.set_valign(gtk4::Align::Center);
+    btn_shot_region.set_tooltip_text(Some(tr(loc, "框选区域截图", "Region Screenshot")));
     set_pointer(&btn_shot_region);
 
-    let btn_shot_win = gtk4::Button::with_label(tr(loc, "当前聚焦窗口", "Focused Window"));
-    btn_shot_win.add_css_class("nd-pill-btn");
-    set_pointer(&btn_shot_win);
+    let btn_shot_win = make_pill_button(tr(loc, "窗口", "Window"), false);
+    btn_shot_win.set_valign(gtk4::Align::Center);
+    btn_shot_win.set_tooltip_text(Some(tr(loc, "截取当前聚焦窗口", "Capture the focused window")));
 
-    let btn_shot_screen = gtk4::Button::with_label(tr(loc, "整个显示器屏幕", "Full Display"));
-    btn_shot_screen.add_css_class("nd-pill-btn");
-    set_pointer(&btn_shot_screen);
-
-    let annotate_spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-    annotate_spacer.set_hexpand(true);
-    let annotate_lbl = gtk4::Label::new(Some(tr(
+    let btn_shot_screen = make_pill_button(tr(loc, "全屏", "Screen"), false);
+    btn_shot_screen.set_valign(gtk4::Align::Center);
+    btn_shot_screen.set_tooltip_text(Some(tr(
         loc,
-        "截图后打开标注编辑器",
-        "Open Annotation Editor",
+        "截取当前显示器整个屏幕",
+        "Capture the entire focused display",
     )));
-    annotate_lbl.add_css_class("nd-caption");
-    let annotate_switch = gtk4::Switch::builder()
-        .active(true)
-        .valign(gtk4::Align::Center)
-        .build();
-    annotate_switch.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
-        annotate_lbl.upcast_ref(),
-    ])]);
-    annotate_switch.set_tooltip_text(Some(if native_capture_available {
+
+    shot_row.trailing.append(&btn_shot_region);
+    shot_row.trailing.append(&btn_shot_win);
+    shot_row.trailing.append(&btn_shot_screen);
+    shot_list.append(&shot_row.root);
+
+    let annotate_tip = if native_capture_available {
         tr(
             loc,
             "框选截图完成后在 niridesk-capture 原生标注画布中编辑并复制",
@@ -124,21 +127,28 @@ pub(super) fn build_capture_record_card(
             "区域截图完成后自动打开标注编辑器",
             "Open annotation editor automatically after region capture",
         )
-    }));
+    };
+    let annotate_row = build_list_row(
+        Some("document-edit-symbolic"),
+        tr(loc, "截图后打开标注编辑器", "Open Annotation Editor"),
+        Some(annotate_tip),
+        false,
+    );
+    let annotate_switch = gtk4::Switch::builder()
+        .active(true)
+        .valign(gtk4::Align::Center)
+        .build();
+    annotate_switch.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[annotate_row
+        .title
+        .upcast_ref()])]);
+    annotate_switch.set_tooltip_text(Some(annotate_tip));
     set_switch_pointer(&annotate_switch);
-
-    shot_box.append(&shot_lbl);
-    shot_box.append(&btn_shot_region);
-    shot_box.append(&btn_shot_win);
-    shot_box.append(&btn_shot_screen);
-    shot_box.append(&annotate_spacer);
-    shot_box.append(&annotate_lbl);
-    shot_box.append(&annotate_switch);
-    cap_body.append(&shot_box);
+    annotate_row.trailing.append(&annotate_switch);
+    shot_list.append(&annotate_row.root);
+    cap_body.append(&shot_list);
 
     // Subsection B: Hardware Screen Recorder (`gpu-screen-recorder`)
-    let rec_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    rec_box.add_css_class("nd-subcard");
+    cap_body.append(&build_group_label(tr(loc, "硬件录屏", "Hardware Recording")));
 
     let rec_cfg: Rc<RefCell<ScreenRecorderConfig>> = Rc::new(RefCell::new(ScreenRecorderConfig {
         target: RecordTarget::Screen,
@@ -149,25 +159,29 @@ pub(super) fn build_capture_record_card(
         output_dir: default_recordings_dir(),
     }));
 
-    let rec_top = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let rec_title = gtk4::Label::new(Some(tr(
-        loc,
-        "硬件加速屏幕录制 (gpu-screen-recorder)",
-        "Hardware Screen Recorder (gpu-screen-recorder)",
-    )));
-    rec_title.add_css_class("nd-nav-title");
-    rec_title.set_halign(gtk4::Align::Start);
-    rec_title.set_hexpand(true);
+    let rec_head_list = build_list();
+    let rec_head = build_list_row(
+        Some("media-record-symbolic"),
+        tr(loc, "硬件加速屏幕录制", "Hardware Screen Recorder"),
+        Some(tr(
+            loc,
+            "gpu-screen-recorder · VA-API 硬件编码",
+            "gpu-screen-recorder · VA-API hardware encoding",
+        )),
+        false,
+    );
 
     let rec_toggle_btn =
         gtk4::Button::with_label(tr(loc, "开始硬件录屏", "Start Recording"));
     rec_toggle_btn.add_css_class("nd-action-primary");
+    rec_toggle_btn.set_valign(gtk4::Align::Center);
     rec_toggle_btn.set_sensitive(false);
     if runtime.read_only_mode {
         rec_toggle_btn.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
     }
     set_pointer(&rec_toggle_btn);
     let rec_install_btn = make_pill_button(tr(loc, "前往商店安装", "Install in Store"), false);
+    rec_install_btn.set_valign(gtk4::Align::Center);
     rec_install_btn.set_visible(false);
     rec_install_btn.set_tooltip_text(Some(tr(
         loc,
@@ -180,19 +194,16 @@ pub(super) fn build_capture_record_card(
             coord_jump.navigate_to(niridesk_ipc::StudioTab::PackagesSecurity, "pkg-app-store");
         });
     }
-    rec_top.append(&rec_title);
-    rec_top.append(&rec_install_btn);
-    rec_top.append(&rec_toggle_btn);
+    rec_head.trailing.append(&rec_install_btn);
+    rec_head.trailing.append(&rec_toggle_btn);
+    rec_head_list.append(&rec_head.root);
 
-    let rec_opts = gtk4::FlowBox::builder()
-        .selection_mode(gtk4::SelectionMode::None)
-        .min_children_per_line(1)
-        .max_children_per_line(6)
-        .column_spacing(8)
-        .row_spacing(6)
-        .homogeneous(false)
-        .hexpand(true)
-        .build();
+    // Recorder options: two responsive `.nd-list` columns (capture format | audio sources) that
+    // reflow to one column on narrow windows. The whole grid is disabled while recording.
+    let rec_opts = build_tile_grid(2);
+    let fmt_list = build_list();
+    let audio_list = build_list();
+
     let target_labels = [
         tr(loc, "全屏画面", "Full Screen"),
         tr(loc, "当前窗口", "Focused Window"),
@@ -200,6 +211,7 @@ pub(super) fn build_capture_record_card(
     ];
     let rec_target_dd = gtk4::DropDown::from_strings(&target_labels);
     rec_target_dd.set_selected(0);
+    rec_target_dd.set_valign(gtk4::Align::Center);
     rec_target_dd.update_property(&[gtk4::accessible::Property::Label(tr(
         loc,
         "录屏采集目标",
@@ -211,18 +223,34 @@ pub(super) fn build_capture_record_card(
         "Choose full screen, focused window, or portal capture target",
     )));
     set_pointer(&rec_target_dd);
+    let target_row = build_list_row(None, tr(loc, "录制目标", "Target"), None, false);
+    target_row.trailing.append(&rec_target_dd);
+    fmt_list.append(&target_row.root);
 
-    let fps_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-    let fps_btns: Rc<RefCell<Vec<(RecordFps, gtk4::Button)>>> = Rc::new(RefCell::new(Vec::new()));
-    for fps in RecordFps::ALL {
-        let b = make_pill_button(&format!("{} FPS", fps.as_u32()), fps == RecordFps::Fps60);
-        fps_box.append(&b);
-        fps_btns.borrow_mut().push((fps, b));
-    }
+    let fps_labels: Vec<String> = RecordFps::ALL
+        .iter()
+        .map(|f| format!("{} FPS", f.as_u32()))
+        .collect();
+    let fps_opts: Vec<(RecordFps, &str, Option<&str>)> = RecordFps::ALL
+        .iter()
+        .zip(fps_labels.iter())
+        .map(|(f, l)| (*f, l.as_str(), None))
+        .collect();
+    let fps_seg = {
+        let cfg = Rc::clone(&rec_cfg);
+        build_segmented(&fps_opts, RecordFps::Fps60, move |fps| {
+            cfg.borrow_mut().fps = fps;
+        })
+    };
+    fps_seg.container.add_css_class("nd-tabular");
+    let fps_row = build_list_row(None, tr(loc, "帧率", "Frame Rate"), None, false);
+    fps_row.trailing.append(&fps_seg.container);
+    fmt_list.append(&fps_row.root);
 
     let codec_labels = [tr(loc, "自动编码", "Auto Codec"), "AV1", "HEVC", "H.264"];
     let rec_codec_dd = gtk4::DropDown::from_strings(&codec_labels);
     rec_codec_dd.set_selected(0);
+    rec_codec_dd.set_valign(gtk4::Align::Center);
     rec_codec_dd.update_property(&[gtk4::accessible::Property::Label(tr(
         loc,
         "硬件编码格式",
@@ -234,41 +262,52 @@ pub(super) fn build_capture_record_card(
         "Choose hardware video codec (Auto, AV1, HEVC, or H.264)",
     )));
     set_pointer(&rec_codec_dd);
+    let codec_row = build_list_row(None, tr(loc, "视频编码", "Video Codec"), None, false);
+    codec_row.trailing.append(&rec_codec_dd);
+    fmt_list.append(&codec_row.root);
 
-    let rec_desk_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let rec_desk_lbl = gtk4::Label::new(Some(tr(loc, "系统内录声", "Desktop Audio")));
-    rec_desk_lbl.add_css_class("nd-caption");
+    let rec_desk_row = build_list_row(
+        Some("audio-speakers-symbolic"),
+        tr(loc, "系统内录声", "Desktop Audio"),
+        None,
+        false,
+    );
     let rec_desk_sw = gtk4::Switch::builder()
         .active(true)
         .valign(gtk4::Align::Center)
         .build();
-    rec_desk_sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
-        rec_desk_lbl.upcast_ref(),
-    ])]);
+    rec_desk_sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[rec_desk_row
+        .title
+        .upcast_ref()])]);
     set_switch_pointer(&rec_desk_sw);
-    rec_desk_box.append(&rec_desk_lbl);
-    rec_desk_box.append(&rec_desk_sw);
+    rec_desk_row.trailing.append(&rec_desk_sw);
+    audio_list.append(&rec_desk_row.root);
 
-    let rec_mic_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let rec_mic_lbl = gtk4::Label::new(Some(tr(loc, "录制麦克风", "Microphone")));
-    rec_mic_lbl.add_css_class("nd-caption");
+    let rec_mic_row = build_list_row(
+        Some("audio-input-microphone-symbolic"),
+        tr(loc, "录制麦克风", "Microphone"),
+        None,
+        false,
+    );
     let rec_mic_sw = gtk4::Switch::builder()
         .active(false)
         .valign(gtk4::Align::Center)
         .build();
-    rec_mic_sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
-        rec_mic_lbl.upcast_ref(),
-    ])]);
+    rec_mic_sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[rec_mic_row
+        .title
+        .upcast_ref()])]);
     set_switch_pointer(&rec_mic_sw);
-    rec_mic_box.append(&rec_mic_lbl);
-    rec_mic_box.append(&rec_mic_sw);
+    rec_mic_row.trailing.append(&rec_mic_sw);
+    audio_list.append(&rec_mic_row.root);
 
-    rec_opts.insert(&rec_target_dd, -1);
-    rec_opts.insert(&fps_box, -1);
-    rec_opts.insert(&rec_codec_dd, -1);
-    rec_opts.insert(&rec_desk_box, -1);
-    rec_opts.insert(&rec_mic_box, -1);
-    configure_flow_unfocusable(&rec_opts);
+    let fmt_col = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    fmt_col.set_valign(gtk4::Align::Start);
+    fmt_col.append(&fmt_list);
+    let audio_col = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    audio_col.set_valign(gtk4::Align::Start);
+    audio_col.append(&audio_list);
+    append_tile_to_grid(&rec_opts, &fmt_col, REC_OPTION_COLUMN_MIN_WIDTH);
+    append_tile_to_grid(&rec_opts, &audio_col, REC_OPTION_COLUMN_MIN_WIDTH);
 
     {
         // Probe PATH availability and authoritative shell `recording_active` state off the GTK main thread.
@@ -364,9 +403,8 @@ pub(super) fn build_capture_record_card(
         );
     }
 
-    rec_box.append(&rec_top);
-    rec_box.append(&rec_opts);
-    cap_body.append(&rec_box);
+    cap_body.append(&rec_head_list);
+    cap_body.append(&rec_opts);
 
     // Output status line + Open Folder
     let last_capture_dir: Rc<RefCell<std::path::PathBuf>> =
@@ -381,17 +419,22 @@ pub(super) fn build_capture_record_card(
         "Saved screenshot and recording paths appear here after capture.",
     )));
     cap_status_lbl.add_css_class("nd-caption");
-    cap_status_lbl.set_halign(gtk4::Align::Start);
+    cap_status_lbl.set_halign(gtk4::Align::Fill);
+    cap_status_lbl.set_xalign(0.0);
     cap_status_lbl.set_hexpand(true);
+    cap_status_lbl.set_single_line_mode(true);
     cap_status_lbl.set_ellipsize(pango::EllipsizeMode::Middle);
-    cap_status_lbl.set_max_width_chars(76);
+    cap_status_lbl.set_width_chars(1);
 
-    let open_cap_dir_btn = make_pill_button(tr(loc, "打开目录", "Open Folder"), false);
-    open_cap_dir_btn.set_tooltip_text(Some(tr(
-        loc,
-        "在文件管理器中打开最近的截图或录屏保存目录",
-        "Open the screenshot or recording output folder",
-    )));
+    let open_cap_dir_btn = build_icon_pill(
+        "folder-open-symbolic",
+        "folder-symbolic",
+        tr(
+            loc,
+            "在文件管理器中打开最近的截图或录屏保存目录",
+            "Open the screenshot or recording output folder",
+        ),
+    );
     {
         let dir_ref = Rc::clone(&last_capture_dir);
         let coord_open = coord.clone();
@@ -505,17 +548,6 @@ pub(super) fn build_capture_record_card(
                 2 => RecordTarget::Portal,
                 _ => RecordTarget::Screen,
             };
-        });
-    }
-    for (fps, btn) in fps_btns.borrow().iter() {
-        let target_fps = *fps;
-        let cfg = Rc::clone(&rec_cfg);
-        let all_f = Rc::clone(&fps_btns);
-        btn.connect_clicked(move |_| {
-            cfg.borrow_mut().fps = target_fps;
-            for (f, b) in all_f.borrow().iter() {
-                set_pill_active(b, *f == target_fps);
-            }
         });
     }
     {

@@ -28,11 +28,11 @@ use niridesk_sys::{
     set_nm_connection_active, set_nm_connection_autoconnect,
 };
 
-use super::NetSyncHooks;
+use super::{NetSyncHooks, confirm_destructive_with_cancel};
 use crate::domains::{
-    BadgeKind, DomainCoordinator, build_section_card, clear_box_children, configure_ellipsize,
-    confirm_destructive, make_pill_button, safe_icon, set_badge_state, set_pill_active,
-    set_pointer,
+    BadgeKind, DomainCoordinator, SegmentedControl, build_group_label, build_list, build_list_row,
+    build_section_card, build_segmented, clear_box_children, configure_ellipsize,
+    confirm_destructive, safe_icon, set_badge_state, set_pointer,
 };
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
@@ -79,7 +79,7 @@ pub(super) fn build_wifi_and_interfaces_card(
 ) -> gtk4::Box {
     let suppress_nm_switch = Rc::new(Cell::new(false));
 
-    let (net_card, net_actions, net_body) = build_section_card(
+    let (net_card, _net_actions, net_body) = build_section_card(
         tr(loc, "无线网络与有线连接", "Wi-Fi & Wired Connections"),
         Some(tr(
             loc,
@@ -88,20 +88,66 @@ pub(super) fn build_wifi_and_interfaces_card(
         )),
     );
 
+    // Single borderless `.nd-list` unifying connection telemetry, Wi-Fi radio/scan controls, and
+    // discovered hotspots (eliminates three-layer card -> subcard -> bordered-row nesting).
+    let conn_list = build_list();
+
+    // Row 0: Primary connection status & VPN badge
+    let telemetry_strip = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    telemetry_strip.add_css_class("nd-row");
+
+    let net_icon = safe_icon(
+        Some("network-wired-activated-symbolic"),
+        "network-wireless-symbolic",
+    );
+    net_icon.set_pixel_size(16);
+    net_icon.add_css_class("nd-nav-icon");
+    let net_meta_col = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
+    net_meta_col.set_hexpand(true);
+
+    let net_primary_lbl = gtk4::Label::new(None);
+    net_primary_lbl.add_css_class("nd-row-title");
+    net_primary_lbl.set_halign(gtk4::Align::Start);
+
+    let net_sub_lbl = gtk4::Label::new(None);
+    net_sub_lbl.add_css_class("nd-caption");
+    net_sub_lbl.add_css_class("nd-tabular");
+    net_sub_lbl.set_halign(gtk4::Align::Start);
+
+    net_meta_col.append(&net_primary_lbl);
+    net_meta_col.append(&net_sub_lbl);
+
+    let vpn_badge = gtk4::Label::new(Some(tr(loc, "VPN：待命", "VPN: Standby")));
+    vpn_badge.add_css_class("nd-badge");
+    vpn_badge.set_valign(gtk4::Align::Center);
+
+    telemetry_strip.append(&net_icon);
+    telemetry_strip.append(&net_meta_col);
+    telemetry_strip.append(&vpn_badge);
+    conn_list.append(&telemetry_strip);
+
+    // Row 1: Wi-Fi Radio Switch + Scan icon button + Disconnect button
     let wifi_init_on = initial
         .network_status
         .as_ref()
         .is_some_and(|s| s.wifi_enabled);
-    let wifi_switch_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let wifi_sw_lbl = gtk4::Label::new(Some(tr(loc, "Wi-Fi 开关", "Wi-Fi Radio")));
-    wifi_sw_lbl.add_css_class("nd-caption");
+    let wifi_ctrl_row = build_list_row(
+        Some("network-wireless-symbolic"),
+        tr(loc, "Wi-Fi 无线开关", "Wi-Fi Radio"),
+        Some(tr(
+            loc,
+            "扫描周边热点，点击热点可连接已保存网络或输入密码认证",
+            "Scan nearby hotspots; select any network to connect or enter a passphrase",
+        )),
+        false,
+    );
     let wifi_switch = gtk4::Switch::builder()
         .active(wifi_init_on)
         .sensitive(initial.network_status.is_some() && !runtime.read_only_mode)
         .valign(gtk4::Align::Center)
         .build();
     wifi_switch.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
-        wifi_sw_lbl.upcast_ref()
+        wifi_ctrl_row.title.upcast_ref(),
     ])]);
     if runtime.read_only_mode {
         wifi_switch.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
@@ -114,8 +160,12 @@ pub(super) fn build_wifi_and_interfaces_card(
     }
     set_pointer(&wifi_switch);
 
-    let scan_wifi_btn = gtk4::Button::with_label(tr(loc, "扫描热点", "Scan Wi-Fi"));
-    scan_wifi_btn.add_css_class("nd-pill-btn");
+    let scan_wifi_tip = tr(loc, "扫描周边 Wi-Fi 热点", "Scan nearby Wi-Fi networks");
+    let scan_wifi_btn = gtk4::Button::from_icon_name("view-refresh-symbolic");
+    scan_wifi_btn.add_css_class("nd-icon-btn");
+    scan_wifi_btn.set_valign(gtk4::Align::Center);
+    scan_wifi_btn.set_tooltip_text(Some(scan_wifi_tip));
+    scan_wifi_btn.update_property(&[gtk4::accessible::Property::Label(scan_wifi_tip)]);
     set_pointer(&scan_wifi_btn);
 
     let disconnect_wifi_btn = gtk4::Button::with_label(tr(loc, "断开无线", "Disconnect"));
@@ -138,44 +188,12 @@ pub(super) fn build_wifi_and_interfaces_card(
     }
     set_pointer(&disconnect_wifi_btn);
 
-    wifi_switch_box.append(&wifi_sw_lbl);
-    wifi_switch_box.append(&wifi_switch);
-    net_actions.append(&wifi_switch_box);
-    net_actions.append(&scan_wifi_btn);
-    net_actions.append(&disconnect_wifi_btn);
+    wifi_ctrl_row.trailing.append(&scan_wifi_btn);
+    wifi_ctrl_row.trailing.append(&disconnect_wifi_btn);
+    wifi_ctrl_row.trailing.append(&wifi_switch);
+    conn_list.append(&wifi_ctrl_row.root);
 
-    let telemetry_strip = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
-    telemetry_strip.add_css_class("nd-subcard");
-
-    let net_icon = safe_icon(
-        Some("network-wired-activated-symbolic"),
-        "network-wireless-symbolic",
-    );
-    let net_meta_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-    net_meta_col.set_hexpand(true);
-
-    let net_primary_lbl = gtk4::Label::new(None);
-    net_primary_lbl.add_css_class("nd-nav-title");
-    net_primary_lbl.set_halign(gtk4::Align::Start);
-
-    let net_sub_lbl = gtk4::Label::new(None);
-    net_sub_lbl.add_css_class("nd-caption");
-    net_sub_lbl.add_css_class("nd-tabular");
-    net_sub_lbl.set_halign(gtk4::Align::Start);
-
-    net_meta_col.append(&net_primary_lbl);
-    net_meta_col.append(&net_sub_lbl);
-
-    let vpn_badge = gtk4::Label::new(Some(tr(loc, "VPN：待命", "VPN: Standby")));
-    vpn_badge.add_css_class("nd-badge");
-
-    telemetry_strip.append(&net_icon);
-    telemetry_strip.append(&net_meta_col);
-    telemetry_strip.append(&vpn_badge);
-    net_body.append(&telemetry_strip);
-
-    let ssid_list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    net_body.append(&ssid_list_box);
+    net_body.append(&conn_list);
 
     let net_feedback_lbl = gtk4::Label::new(Some(tr(
         loc,
@@ -187,22 +205,15 @@ pub(super) fn build_wifi_and_interfaces_card(
     configure_ellipsize(&net_feedback_lbl, 92);
     net_body.append(&net_feedback_lbl);
 
-    let iface_sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
-    iface_sep.set_margin_top(4);
-    iface_sep.set_margin_bottom(2);
-    net_body.append(&iface_sep);
-
     let iface_hdr_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let iface_hdr_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
     iface_hdr_col.set_hexpand(true);
 
-    let iface_hdr_title = gtk4::Label::new(Some(tr(
+    let iface_hdr_title = build_group_label(tr(
         loc,
         "活跃网络接口与 DNS 控制",
         "Active Interfaces & Quick DNS",
-    )));
-    iface_hdr_title.add_css_class("nd-nav-title");
-    iface_hdr_title.set_halign(gtk4::Align::Start);
+    ));
 
     let target_conn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let target_conn_prefix = gtk4::Label::new(Some(tr(loc, "当前配置：", "Active Profile:")));
@@ -234,10 +245,10 @@ pub(super) fn build_wifi_and_interfaces_card(
     iface_hdr_row.append(&refresh_ifaces_btn);
     net_body.append(&iface_hdr_row);
 
-    let iface_list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    let iface_list_box = build_list();
     {
         let loading_card = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        loading_card.add_css_class("nd-subcard");
+        loading_card.add_css_class("nd-row");
         let loading_lbl = gtk4::Label::new(Some(tr(
             loc,
             "正在探测活跃网络接口、网关与 DNS 配置…",
@@ -251,37 +262,23 @@ pub(super) fn build_wifi_and_interfaces_card(
     }
     net_body.append(&iface_list_box);
 
-    let dns_section_lbl = gtk4::Label::new(Some(tr(loc, "一键 DNS 解析切换", "Quick DNS Presets")));
-    dns_section_lbl.add_css_class("nd-caption");
-    dns_section_lbl.set_halign(gtk4::Align::Start);
-    net_body.append(&dns_section_lbl);
+    let dns_list = build_list();
+    let dns_row = build_list_row(
+        Some("network-server-symbolic"),
+        tr(loc, "DNS 解析预设", "Quick DNS Preset"),
+        None,
+        false,
+    );
 
-    let dns_pills_row = gtk4::FlowBox::builder()
-        .selection_mode(gtk4::SelectionMode::None)
-        .homogeneous(false)
-        .row_spacing(6)
-        .column_spacing(6)
-        .max_children_per_line(5)
-        .min_children_per_line(1)
-        .hexpand(true)
-        .build();
-    let mut dns_buttons: Vec<(DnsPreset, gtk4::Button)> = Vec::with_capacity(DnsPreset::ALL.len());
-    for preset in DnsPreset::ALL {
-        let btn = make_pill_button(dns_preset_button_label(preset, loc), false);
-        btn.set_sensitive(false);
-        btn.set_tooltip_text(Some(if runtime.read_only_mode {
-            tr(loc, "只读预览模式", "Read-only preview")
-        } else {
-            dns_preset_tooltip(preset, loc)
-        }));
-        dns_pills_row.insert(&btn, -1);
-        if let Some(child) = dns_pills_row.last_child() {
-            // Prevent FlowBoxChild double-Tab focus trap; focus lands directly on the pill button.
-            child.set_focusable(false);
-        }
-        dns_buttons.push((preset, btn));
-    }
-    net_body.append(&dns_pills_row);
+    let active_nm_conn: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let dns_busy = Rc::new(Cell::new(false));
+    let applied_dns: Rc<Cell<DnsPreset>> = Rc::new(Cell::new(DnsPreset::AutomaticDhcp));
+    let dns_seg_slot: Rc<RefCell<Option<SegmentedControl<DnsPreset>>>> =
+        Rc::new(RefCell::new(None));
+
+    type InterfaceUiRenderer = Rc<dyn Fn(&[NetworkInterfaceSummary])>;
+    let render_interfaces_slot: Rc<RefCell<Option<InterfaceUiRenderer>>> =
+        Rc::new(RefCell::new(None));
 
     let dns_feedback_lbl = gtk4::Label::new(Some(tr(
         loc,
@@ -291,119 +288,39 @@ pub(super) fn build_wifi_and_interfaces_card(
     dns_feedback_lbl.add_css_class("nd-caption");
     dns_feedback_lbl.set_halign(gtk4::Align::Start);
     configure_ellipsize(&dns_feedback_lbl, 92);
-    net_body.append(&dns_feedback_lbl);
 
-    type InterfaceUiRenderer = Rc<dyn Fn(&[NetworkInterfaceSummary])>;
-    let active_nm_conn: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
-    let dns_busy = Rc::new(Cell::new(false));
-    let dns_buttons_rc = Rc::new(dns_buttons);
-    let render_interfaces_ui: InterfaceUiRenderer = {
-        let list_box = iface_list_box;
-        let conn_lbl = target_conn_lbl;
-        let conn_slot = Rc::clone(&active_nm_conn);
-        let busy_flag = Rc::clone(&dns_busy);
-        let btns = Rc::clone(&dns_buttons_rc);
-        let coord_c = coord.clone();
-        let read_only = runtime.read_only_mode;
-        Rc::new(move |ifaces| {
-            rebuild_interface_list(&list_box, ifaces, &coord_c, loc);
-            let primary = primary_active_nm_connection(ifaces);
-            *conn_slot.borrow_mut() = primary.map(|i| i.connection.clone());
-
-            if let Some(p) = primary {
-                conn_lbl.add_css_class("nd-user-content");
-                conn_lbl.set_text(&p.connection);
+    let dns_opts: Vec<(DnsPreset, &str, Option<&str>)> = DnsPreset::ALL
+        .iter()
+        .map(|&preset| {
+            let tip = if runtime.read_only_mode {
+                tr(loc, "只读预览模式", "Read-only preview")
             } else {
-                conn_lbl.remove_css_class("nd-user-content");
-                conn_lbl.set_text(tr(
-                    loc,
-                    "未检测到活跃网络配置（仅只读展示）",
-                    "No active NetworkManager profile",
-                ));
-            }
-
-            let matched_preset = primary.and_then(|p| {
-                detect_matching_dns_preset(&p.dns_servers).or_else(|| {
-                    // Only infer DHCP automatic DNS when the list is empty or matches the single
-                    // gateway address (multi-server custom configs should never be mislabelled).
-                    let is_router_dhcp = p.dns_servers.is_empty()
-                        || (p.dns_servers.len() == 1
-                            && p.gateway.is_some()
-                            && p.dns_servers.first() == p.gateway.as_ref());
-                    is_router_dhcp.then_some(DnsPreset::AutomaticDhcp)
-                })
-            });
-
-            let can_modify = !read_only && primary.is_some() && !busy_flag.get();
-            for (preset, btn) in btns.iter() {
-                set_pill_active(btn, matched_preset == Some(*preset));
-                btn.set_sensitive(can_modify);
-                if read_only {
-                    btn.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
-                } else if primary.is_none() {
-                    btn.set_tooltip_text(Some(tr(
-                        loc,
-                        "当前无活跃网络连接可修改 DNS",
-                        "No active NetworkManager connection available",
-                    )));
-                } else {
-                    btn.set_tooltip_text(Some(dns_preset_tooltip(*preset, loc)));
-                }
-            }
+                dns_preset_tooltip(preset, loc)
+            };
+            (preset, dns_preset_button_label(preset, loc), Some(tip))
         })
-    };
-
-    let refresh_interfaces: Rc<dyn Fn()> = {
-        let rt_r = runtime.clone();
-        let coord_r = coord.clone();
-        let render_fn = Rc::clone(&render_interfaces_ui);
-        let refresh_btn = refresh_ifaces_btn.clone();
-        Rc::new(move || {
-            refresh_btn.set_sensitive(false);
-            let btn_done = refresh_btn.clone();
-            let render_done = Rc::clone(&render_fn);
-            coord_r.spawn_scoped(
-                &rt_r,
-                async move { probe_network_interfaces().await },
-                move |ifaces| {
-                    btn_done.set_sensitive(true);
-                    render_done(&ifaces);
-                },
-            );
-        })
-    };
-    *sync_hooks.refresh_interfaces.borrow_mut() = Some(Rc::downgrade(&refresh_interfaces));
-    {
-        let keep_ref_ifaces = Rc::clone(&refresh_interfaces);
-        let hook_slot = Rc::clone(&sync_hooks.refresh_interfaces);
-        type LocalVoidSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
-        let holder: LocalVoidSlot =
-            Rc::new(RefCell::new(Some(keep_ref_ifaces)));
-        net_card.connect_destroy(move |_| {
-            *holder.borrow_mut() = None;
-            *hook_slot.borrow_mut() = None;
-        });
-    }
-
-    refresh_interfaces();
-    {
-        let rf = Rc::clone(&refresh_interfaces);
-        refresh_ifaces_btn.connect_clicked(move |_| rf());
-    }
-
-    for &(preset, ref btn) in dns_buttons_rc.iter() {
+        .collect();
+    let dns_seg = {
         let rt_d = runtime.clone();
         let coord_d = coord.clone();
         let conn_d = Rc::clone(&active_nm_conn);
         let busy_d = Rc::clone(&dns_busy);
-        let btns_d = Rc::clone(&dns_buttons_rc);
-        let render_d = Rc::clone(&render_interfaces_ui);
+        let applied_d = Rc::clone(&applied_dns);
+        let seg_d = Rc::clone(&dns_seg_slot);
+        let render_d = Rc::clone(&render_interfaces_slot);
         let fb_d = dns_feedback_lbl.clone();
-        btn.connect_clicked(move |clicked_btn| {
+        let card_weak = net_card.downgrade();
+        build_segmented(&dns_opts, DnsPreset::AutomaticDhcp, move |preset| {
             if rt_d.read_only_mode || busy_d.get() {
+                if let Some(seg) = seg_d.borrow().as_ref() {
+                    seg.set_active(applied_d.get());
+                }
                 return;
             }
             let Some(conn_name) = conn_d.borrow().clone() else {
+                if let Some(seg) = seg_d.borrow().as_ref() {
+                    seg.set_active(applied_d.get());
+                }
                 return;
             };
             let heading = tr(loc, "切换网络 DNS 解析预设？", "Switch Network DNS Preset?");
@@ -439,81 +356,213 @@ pub(super) fn build_wifi_and_interfaces_card(
             let rt_bg = rt_d.clone();
             let coord_bg = coord_d.clone();
             let busy_bg = Rc::clone(&busy_d);
-            let btns_bg = Rc::clone(&btns_d);
+            let seg_bg = Rc::clone(&seg_d);
+            let applied_bg = Rc::clone(&applied_d);
             let render_bg = Rc::clone(&render_d);
             let conn_bg = Rc::clone(&conn_d);
             let fb_bg = fb_d.clone();
 
-            confirm_destructive(Some(clicked_btn), heading, &body, accept, move || {
-                busy_bg.set(true);
-                for (_, b) in btns_bg.iter() {
-                    b.set_sensitive(false);
-                }
-                fb_bg.set_text(tr(
+            let seg_cancel = Rc::clone(&seg_d);
+            let applied_cancel = Rc::clone(&applied_d);
+            let parent_w = card_weak.upgrade();
+
+            confirm_destructive_with_cancel(
+                parent_w.as_ref(),
+                heading,
+                &body,
+                accept,
+                loc,
+                move || {
+                    busy_bg.set(true);
+                    if let Some(seg) = seg_bg.borrow().as_ref() {
+                        seg.set_sensitive(false);
+                    }
+                    fb_bg.set_text(tr(
+                        loc,
+                        "正在应用 DNS 预设并刷新网络连接…",
+                        "Applying DNS preset and reactivating connection...",
+                    ));
+
+                    let conn_run = conn_name.clone();
+                    let busy_done = Rc::clone(&busy_bg);
+                    let seg_done = Rc::clone(&seg_bg);
+                    let applied_done = Rc::clone(&applied_bg);
+                    let conn_done = conn_bg;
+                    let ro_done = rt_bg.read_only_mode;
+                    let render_done = Rc::clone(&render_bg);
+                    let fb_done = fb_bg.clone();
+                    let coord_done = coord_bg.clone();
+
+                    coord_bg.spawn_scoped(
+                        &rt_bg,
+                        async move {
+                            apply_nm_connection_dns(&conn_run, preset).await?;
+                            let ifaces = probe_network_interfaces().await;
+                            Ok::<Vec<NetworkInterfaceSummary>, SystemOpsError>(ifaces)
+                        },
+                        move |res| {
+                            busy_done.set(false);
+                            match res {
+                                Ok(ifaces) => {
+                                    if let Some(ref render_fn) = *render_done.borrow() {
+                                        render_fn(&ifaces);
+                                    }
+                                    let msg = tr(
+                                        loc,
+                                        "DNS 预设已应用并刷新网络连接。",
+                                        "DNS preset applied and connection refreshed.",
+                                    );
+                                    fb_done.set_text(msg);
+                                    coord_done.toast(msg);
+                                }
+                                Err(SystemOpsError::PermissionDenied(_)) => {
+                                    let can_mod = !ro_done && conn_done.borrow().is_some();
+                                    if let Some(seg) = seg_done.borrow().as_ref() {
+                                        seg.set_active(applied_done.get());
+                                        seg.set_sensitive(can_mod);
+                                    }
+                                    let msg = tr(
+                                        loc,
+                                        "已取消授权，DNS 配置未变更。",
+                                        "Authorization cancelled; DNS settings unchanged.",
+                                    );
+                                    fb_done.set_text(msg);
+                                    coord_done.toast(msg);
+                                }
+                                Err(err) => {
+                                    let can_mod = !ro_done && conn_done.borrow().is_some();
+                                    if let Some(seg) = seg_done.borrow().as_ref() {
+                                        seg.set_active(applied_done.get());
+                                        seg.set_sensitive(can_mod);
+                                    }
+                                    let msg = match loc {
+                                        UiLocale::ZhCn => format!("DNS 切换失败：{err}"),
+                                        UiLocale::EnUs => format!("Failed switching DNS: {err}"),
+                                    };
+                                    fb_done.set_text(&msg);
+                                    coord_done.toast(&msg);
+                                }
+                            }
+                        },
+                    );
+                },
+                move || {
+                    if let Some(seg) = seg_cancel.borrow().as_ref() {
+                        seg.set_active(applied_cancel.get());
+                    }
+                },
+            );
+        })
+    };
+    dns_seg.container.add_css_class("nd-tabular");
+    dns_seg.set_sensitive(false);
+    *dns_seg_slot.borrow_mut() = Some(dns_seg.clone());
+    dns_row.trailing.append(&dns_seg.container);
+    dns_list.append(&dns_row.root);
+    net_body.append(&dns_list);
+    net_body.append(&dns_feedback_lbl);
+
+    let render_interfaces_ui: InterfaceUiRenderer = {
+        let list_box = iface_list_box;
+        let conn_lbl = target_conn_lbl;
+        let conn_slot = Rc::clone(&active_nm_conn);
+        let busy_flag = Rc::clone(&dns_busy);
+        let applied_slot = Rc::clone(&applied_dns);
+        let seg = dns_seg;
+        let coord_c = coord.clone();
+        let read_only = runtime.read_only_mode;
+        Rc::new(move |ifaces| {
+            rebuild_interface_list(&list_box, ifaces, &coord_c, loc);
+            let primary = primary_active_nm_connection(ifaces);
+            *conn_slot.borrow_mut() = primary.map(|i| i.connection.clone());
+
+            if let Some(p) = primary {
+                conn_lbl.add_css_class("nd-user-content");
+                conn_lbl.set_text(&p.connection);
+            } else {
+                conn_lbl.remove_css_class("nd-user-content");
+                conn_lbl.set_text(tr(
                     loc,
-                    "正在应用 DNS 预设并刷新网络连接…",
-                    "Applying DNS preset and reactivating connection...",
+                    "未检测到活跃网络配置（仅只读展示）",
+                    "No active NetworkManager profile",
                 ));
+            }
 
-                let conn_run = conn_name.clone();
-                let busy_done = Rc::clone(&busy_bg);
-                let btns_done = Rc::clone(&btns_bg);
-                let conn_done = conn_bg;
-                let ro_done = rt_bg.read_only_mode;
-                let render_done = Rc::clone(&render_bg);
-                let fb_done = fb_bg.clone();
-                let coord_done = coord_bg.clone();
-
-                coord_bg.spawn_scoped(
-                    &rt_bg,
-                    async move {
-                        apply_nm_connection_dns(&conn_run, preset).await?;
-                        let ifaces = probe_network_interfaces().await;
-                        Ok::<Vec<NetworkInterfaceSummary>, SystemOpsError>(ifaces)
-                    },
-                    move |res| {
-                        busy_done.set(false);
-                        match res {
-                            Ok(ifaces) => {
-                                render_done(&ifaces);
-                                let msg = tr(
-                                    loc,
-                                    "DNS 预设已应用并刷新网络连接。",
-                                    "DNS preset applied and connection refreshed.",
-                                );
-                                fb_done.set_text(msg);
-                                coord_done.toast(msg);
-                            }
-                            Err(SystemOpsError::PermissionDenied(_)) => {
-                                let can_mod = !ro_done && conn_done.borrow().is_some();
-                                for (_, b) in btns_done.iter() {
-                                    b.set_sensitive(can_mod);
-                                }
-                                let msg = tr(
-                                    loc,
-                                    "已取消授权，DNS 配置未变更。",
-                                    "Authorization cancelled; DNS settings unchanged.",
-                                );
-                                fb_done.set_text(msg);
-                                coord_done.toast(msg);
-                            }
-                            Err(err) => {
-                                let can_mod = !ro_done && conn_done.borrow().is_some();
-                                for (_, b) in btns_done.iter() {
-                                    b.set_sensitive(can_mod);
-                                }
-                                let msg = match loc {
-                                    UiLocale::ZhCn => format!("DNS 切换失败：{err}"),
-                                    UiLocale::EnUs => format!("Failed switching DNS: {err}"),
-                                };
-                                fb_done.set_text(&msg);
-                                coord_done.toast(&msg);
-                            }
-                        }
-                    },
-                );
+            let matched_preset = primary.and_then(|p| {
+                detect_matching_dns_preset(&p.dns_servers).or_else(|| {
+                    // Only infer DHCP automatic DNS when the list is empty or matches the single
+                    // gateway address (multi-server custom configs should never be mislabelled).
+                    let is_router_dhcp = p.dns_servers.is_empty()
+                        || (p.dns_servers.len() == 1
+                            && p.gateway.is_some()
+                            && p.dns_servers.first() == p.gateway.as_ref());
+                    is_router_dhcp.then_some(DnsPreset::AutomaticDhcp)
+                })
             });
+
+            if let Some(p) = matched_preset {
+                applied_slot.set(p);
+                seg.set_active(p);
+            }
+
+            let can_modify = !read_only && primary.is_some() && !busy_flag.get();
+            seg.set_sensitive(can_modify);
+            for preset in DnsPreset::ALL {
+                let tip = if read_only {
+                    tr(loc, "只读预览模式", "Read-only preview")
+                } else if primary.is_none() {
+                    tr(
+                        loc,
+                        "当前无活跃网络连接可修改 DNS",
+                        "No active NetworkManager connection available",
+                    )
+                } else {
+                    dns_preset_tooltip(preset, loc)
+                };
+                seg.set_option_tooltip(preset, Some(tip));
+            }
+        })
+    };
+    *render_interfaces_slot.borrow_mut() = Some(Rc::clone(&render_interfaces_ui));
+
+    let refresh_interfaces: Rc<dyn Fn()> = {
+        let rt_r = runtime.clone();
+        let coord_r = coord.clone();
+        let render_fn = Rc::clone(&render_interfaces_ui);
+        let refresh_btn = refresh_ifaces_btn.clone();
+        Rc::new(move || {
+            refresh_btn.set_sensitive(false);
+            let btn_done = refresh_btn.clone();
+            let render_done = Rc::clone(&render_fn);
+            coord_r.spawn_scoped(
+                &rt_r,
+                async move { probe_network_interfaces().await },
+                move |ifaces| {
+                    btn_done.set_sensitive(true);
+                    render_done(&ifaces);
+                },
+            );
+        })
+    };
+    *sync_hooks.refresh_interfaces.borrow_mut() = Some(Rc::downgrade(&refresh_interfaces));
+    {
+        let keep_ref_ifaces = Rc::clone(&refresh_interfaces);
+        let hook_slot = Rc::clone(&sync_hooks.refresh_interfaces);
+        let render_slot_clear = Rc::clone(&render_interfaces_slot);
+        type LocalVoidSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+        let holder: LocalVoidSlot =
+            Rc::new(RefCell::new(Some(keep_ref_ifaces)));
+        net_card.connect_destroy(move |_| {
+            *holder.borrow_mut() = None;
+            *hook_slot.borrow_mut() = None;
+            *render_slot_clear.borrow_mut() = None;
         });
+    }
+
+    refresh_interfaces();
+    {
+        let rf = Rc::clone(&refresh_interfaces);
+        refresh_ifaces_btn.connect_clicked(move |_| rf());
     }
 
     let render_net_slot: NetUiRendererSlot = Rc::new(RefCell::new(None));
@@ -528,7 +577,7 @@ pub(super) fn build_wifi_and_interfaces_card(
         let wifi_switch = wifi_switch.clone();
         let disconnect_btn = disconnect_wifi_btn.clone();
         let suppress_nm = Rc::clone(&suppress_nm_switch);
-        let ssid_list_box = ssid_list_box;
+        let ssid_list_box = conn_list;
         let feedback_lbl = net_feedback_lbl.clone();
         let net_slot_w = render_net_weak.clone();
         let hooks_c = sync_hooks.clone();
@@ -897,10 +946,10 @@ pub(super) fn build_saved_profiles_card(
     actions.append(&count_badge);
     actions.append(&refresh_btn);
 
-    let list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    let list_box = build_list();
     {
         let probe_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        probe_row.add_css_class("nd-subcard");
+        probe_row.add_css_class("nd-row");
         let probe_lbl = gtk4::Label::new(Some(tr(
             loc,
             "正在读取已保存的网络配置…",
@@ -968,7 +1017,7 @@ pub(super) fn build_saved_profiles_card(
 
             if profiles.is_empty() {
                 let empty = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-                empty.add_css_class("nd-subcard");
+                empty.add_css_class("nd-row");
                 let lbl = gtk4::Label::new(Some(tr(
                     loc,
                     "未检测到已保存的 NetworkManager 配置（或 NetworkManager 服务未运行）。",
@@ -984,20 +1033,22 @@ pub(super) fn build_saved_profiles_card(
 
             for conn in profiles {
                 let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-                row.add_css_class("nd-subcard");
+                row.add_css_class("nd-row");
                 if conn.is_active {
                     row.add_css_class("selected");
                 }
 
                 let icon_name = connection_icon_name(&conn.conn_type);
                 let icon = safe_icon(Some(icon_name), "network-wired-activated-symbolic");
+                icon.set_pixel_size(16);
+                icon.add_css_class("nd-nav-icon");
 
                 let info_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
                 info_col.set_hexpand(true);
 
                 let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
                 let name_lbl = gtk4::Label::new(Some(&conn.name));
-                name_lbl.add_css_class("nd-nav-title");
+                name_lbl.add_css_class("nd-row-title");
                 name_lbl.add_css_class("nd-user-content");
                 name_lbl.set_halign(gtk4::Align::Start);
                 name_lbl.set_tooltip_text(Some(&conn.uuid));
@@ -1419,16 +1470,12 @@ fn connection_icon_name(conn_type: &str) -> &'static str {
 
 pub(super) fn dns_preset_button_label(preset: DnsPreset, locale: UiLocale) -> &'static str {
     match (preset, locale) {
-        (DnsPreset::AutomaticDhcp, UiLocale::ZhCn) => "自动获取",
-        (DnsPreset::Cloudflare, UiLocale::ZhCn) => "快速解析 1.1.1.1",
-        (DnsPreset::Quad9, UiLocale::ZhCn) => "安全解析 9.9.9.9",
-        (DnsPreset::Google, UiLocale::ZhCn) => "通用解析 8.8.8.8",
-        (DnsPreset::AliDns, UiLocale::ZhCn) => "国内解析 223.5.5.5",
-        (DnsPreset::AutomaticDhcp, UiLocale::EnUs) => "Automatic DHCP",
-        (DnsPreset::Cloudflare, UiLocale::EnUs) => "Cloudflare 1.1.1.1",
-        (DnsPreset::Quad9, UiLocale::EnUs) => "Quad9 9.9.9.9",
-        (DnsPreset::Google, UiLocale::EnUs) => "Google 8.8.8.8",
-        (DnsPreset::AliDns, UiLocale::EnUs) => "AliDNS 223.5.5.5",
+        (DnsPreset::AutomaticDhcp, UiLocale::ZhCn) => "自动",
+        (DnsPreset::AutomaticDhcp, UiLocale::EnUs) => "Auto",
+        (DnsPreset::Cloudflare, _) => "1.1.1.1",
+        (DnsPreset::Quad9, _) => "9.9.9.9",
+        (DnsPreset::Google, _) => "8.8.8.8",
+        (DnsPreset::AliDns, _) => "223.5.5.5",
     }
 }
 
@@ -1503,7 +1550,7 @@ fn rebuild_interface_list(
     let visible = select_display_interfaces(interfaces);
     if visible.is_empty() {
         let empty = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        empty.add_css_class("nd-subcard");
+        empty.add_css_class("nd-row");
         let lbl = gtk4::Label::new(Some(tr(
             locale,
             "当前未检测到活跃的网络接口或地址分配。",
@@ -1519,7 +1566,7 @@ fn rebuild_interface_list(
 
     for iface in visible {
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-        row.add_css_class("nd-subcard");
+        row.add_css_class("nd-row");
 
         let preferred_icon = match iface.kind.as_str() {
             "wifi" => "network-wireless-symbolic",
@@ -1527,13 +1574,15 @@ fn rebuild_interface_list(
             _ => "network-wired-activated-symbolic",
         };
         let icon = safe_icon(Some(preferred_icon), "network-wired-activated-symbolic");
+        icon.set_pixel_size(16);
+        icon.add_css_class("nd-nav-icon");
 
         let info_col = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
         info_col.set_hexpand(true);
 
         let top_line = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         let dev_lbl = gtk4::Label::new(Some(&iface.device));
-        dev_lbl.add_css_class("nd-nav-title");
+        dev_lbl.add_css_class("nd-row-title");
         dev_lbl.add_css_class("nd-tabular");
         dev_lbl.add_css_class("nd-user-content");
         dev_lbl.set_halign(gtk4::Align::Start);
@@ -1651,6 +1700,20 @@ fn rebuild_interface_list(
     }
 }
 
+/// Remove all children in `list` after the first `keep` pinned rows (status + Wi-Fi radio).
+fn clear_list_after(list: &gtk4::Box, keep: usize) {
+    let mut cur = list.first_child();
+    let mut idx = 0_usize;
+    while let Some(child) = cur {
+        let next = child.next_sibling();
+        if idx >= keep {
+            list.remove(&child);
+        }
+        idx += 1;
+        cur = next;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rebuild_wifi_list(
     container: &gtk4::Box,
@@ -1662,18 +1725,22 @@ fn rebuild_wifi_list(
     hooks: &NetSyncHooks,
     locale: UiLocale,
 ) {
-    clear_box_children(container);
+    clear_list_after(container, 2);
     if aps.is_empty() {
-        let empty = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-        empty.add_css_class("nd-subcard");
+        let empty = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        empty.add_css_class("nd-row");
         let lbl = gtk4::Label::new(Some(tr(
             locale,
-            "当前无可见 Wi-Fi 列表（正使用高速有线网络连接或无线网卡已关闭）。",
-            "No visible Wi-Fi networks (connected via wired Ethernet or Wi-Fi radio is off).",
+            "当前无可见 Wi-Fi 热点（正使用有线网络或无线开关已关闭）。",
+            "No visible Wi-Fi networks (wired Ethernet active or Wi-Fi radio off).",
         )));
         lbl.add_css_class("nd-caption");
         lbl.set_xalign(0.0);
-        lbl.set_wrap(true);
+        lbl.set_single_line_mode(true);
+        lbl.set_ellipsize(pango::EllipsizeMode::End);
+        lbl.set_width_chars(1);
+        lbl.set_hexpand(true);
+        lbl.set_tooltip_text(Some(&lbl.text()));
         empty.append(&lbl);
         container.append(&empty);
         return;
@@ -1682,7 +1749,7 @@ fn rebuild_wifi_list(
     const MAX_VISIBLE_APS: usize = 10;
     for ap in aps.iter().take(MAX_VISIBLE_APS) {
         let card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-        card.add_css_class("nd-subcard");
+        card.add_css_class("nd-row");
         if ap.active {
             card.add_css_class("selected");
         }
@@ -1695,6 +1762,8 @@ fn rebuild_wifi_list(
         } else {
             "network-wireless-signal-ok-symbolic"
         });
+        sig_icon.set_pixel_size(16);
+        sig_icon.add_css_class("nd-nav-icon");
 
         // Preserve real Wi-Fi SSIDs verbatim and tag `.nd-user-content` so strict
         // single-language auditing permits real network names.
@@ -1705,7 +1774,7 @@ fn rebuild_wifi_list(
             ssid_trimmed.to_string()
         };
         let ssid_lbl = gtk4::Label::new(Some(&ssid_disp));
-        ssid_lbl.add_css_class("nd-nav-title");
+        ssid_lbl.add_css_class("nd-row-title");
         if !ssid_trimmed.is_empty() {
             ssid_lbl.add_css_class("nd-user-content");
         }

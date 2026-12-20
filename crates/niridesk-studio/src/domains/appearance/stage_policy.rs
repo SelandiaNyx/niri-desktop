@@ -15,9 +15,6 @@
 //!     `UiLocale::ZhCn` and `UiLocale::EnUs`.
 //!   - In `read_only_mode`, disk writes and systemd restarts are skipped safely.
 
-use std::cell::RefCell;
-use std::rc::Rc;
-
 use gtk4::prelude::*;
 use niridesk_design::{StageUiResidencePolicy, UiGtkRendererPreference, tr};
 use niridesk_ipc::UiLocale;
@@ -25,8 +22,8 @@ use niridesk_sys::{SystemdUnitAction, control_systemd_user_unit};
 
 use super::AppearanceSyncHooks;
 use crate::domains::{
-    BadgeKind, DomainCoordinator, build_section_card, make_pill_button, set_badge_state,
-    set_pill_active, set_pointer,
+    BadgeKind, DomainCoordinator, build_list, build_list_row, build_section_card, build_segmented,
+    set_badge_state, set_pointer,
 };
 use crate::runtime::{ActiveThemeConfig, StudioRuntime};
 
@@ -64,66 +61,12 @@ pub(super) fn build_stage_policy_card(
         )),
     );
 
-    let state_badge = gtk4::Label::new(Some(init_cfg.stage_ui_residence.label(loc)));
-    state_badge.add_css_class("nd-badge");
-    state_badge.add_css_class("nd-badge-ok");
-    actions.append(&state_badge);
-
-    // 1. Stage UI Residence Policy (`BalancedResident` / `EcoOnDemand` / `UltraLowLatency`)
-    let residence_pane = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    residence_pane.add_css_class("nd-subcard");
-
-    let res_title = gtk4::Label::new(Some(tr(loc, "面板常驻与内存策略", "Panel Residence Policy")));
-    res_title.add_css_class("nd-nav-title");
-    res_title.set_halign(gtk4::Align::Start);
-    residence_pane.append(&res_title);
-
-    let res_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    res_row.set_hexpand(true);
-    let res_buttons: Rc<RefCell<Vec<(StageUiResidencePolicy, gtk4::Button)>>> =
-        Rc::new(RefCell::new(Vec::new()));
-    for policy in StageUiResidencePolicy::ALL {
-        let btn = make_pill_button(policy.label(loc), init_cfg.stage_ui_residence == policy);
-        btn.set_tooltip_text(Some(policy.description(loc)));
-        res_row.append(&btn);
-        res_buttons.borrow_mut().push((policy, btn));
-    }
-    residence_pane.append(&res_row);
-
-    let res_desc = gtk4::Label::new(Some(init_cfg.stage_ui_residence.description(loc)));
-    res_desc.add_css_class("nd-caption");
-    res_desc.set_halign(gtk4::Align::Start);
-    res_desc.set_xalign(0.0);
-    res_desc.set_wrap(true);
-    residence_pane.append(&res_desc);
-    body.append(&residence_pane);
-
-    // 2. GTK4 Renderer Preference (`VulkanFirst` / `GlForced` / `Auto`) + User-Service Restart Action
-    let renderer_pane = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    renderer_pane.add_css_class("nd-subcard");
-
-    let ren_title = gtk4::Label::new(Some(tr(loc, "界面渲染后端优先级", "GTK4 Renderer Backend")));
-    ren_title.add_css_class("nd-nav-title");
-    ren_title.set_halign(gtk4::Align::Start);
-    renderer_pane.append(&ren_title);
-
-    let ren_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    ren_row.set_hexpand(true);
-    let ren_buttons: Rc<RefCell<Vec<(UiGtkRendererPreference, gtk4::Button)>>> =
-        Rc::new(RefCell::new(Vec::new()));
-    for pref in UiGtkRendererPreference::ALL {
-        let btn = make_pill_button(pref.label(loc), init_cfg.ui_gtk_renderer == pref);
-        btn.set_tooltip_text(Some(pref.description(loc)));
-        ren_row.append(&btn);
-        ren_buttons.borrow_mut().push((pref, btn));
-    }
-
     let restart_btn = gtk4::Button::with_label(tr(
         loc,
         "重启桌面服务以应用",
         "Restart Shell to Apply",
     ));
-    restart_btn.add_css_class("nd-pill");
+    restart_btn.add_css_class("nd-action-primary");
     restart_btn.set_hexpand(false);
     restart_btn.set_visible(false);
     restart_btn.set_tooltip_text(Some(tr(
@@ -135,43 +78,51 @@ pub(super) fn build_stage_policy_card(
     if runtime.read_only_mode {
         restart_btn.set_sensitive(false);
     }
-    ren_row.append(&restart_btn);
-    renderer_pane.append(&ren_row);
+    actions.append(&restart_btn);
 
-    let ren_desc = gtk4::Label::new(Some(init_cfg.ui_gtk_renderer.description(loc)));
-    ren_desc.add_css_class("nd-caption");
-    ren_desc.set_halign(gtk4::Align::Start);
-    ren_desc.set_xalign(0.0);
-    ren_desc.set_wrap(true);
-    renderer_pane.append(&ren_desc);
-    body.append(&renderer_pane);
+    let state_badge = gtk4::Label::new(Some(init_cfg.stage_ui_residence.label(loc)));
+    state_badge.add_css_class("nd-badge");
+    state_badge.add_css_class("nd-badge-ok");
+    actions.append(&state_badge);
 
     let status_lbl = gtk4::Label::new(Some(&format_stage_policy_summary(&init_cfg)));
     status_lbl.add_css_class("nd-caption");
     status_lbl.set_halign(gtk4::Align::Start);
     status_lbl.set_xalign(0.0);
     status_lbl.set_wrap(true);
-    body.append(&status_lbl);
 
-    // Wire StageUiResidencePolicy pills (live apply!)
-    for (policy, btn) in res_buttons.borrow().iter() {
-        let target = *policy;
+    // Unified hairline-grouped list for Residence Policy & GTK4 Renderer Backend
+    let policy_list = build_list();
+
+    // 1. Stage UI Residence Policy (`BalancedResident` / `EcoOnDemand` / `UltraLowLatency`)
+    let res_lr = build_list_row(
+        None,
+        tr(loc, "面板常驻与内存策略", "Panel Residence Policy"),
+        Some(init_cfg.stage_ui_residence.description(loc)),
+        false,
+    );
+    let res_desc = res_lr
+        .subtitle
+        .clone()
+        .expect("residence row subtitle created");
+    res_desc.set_wrap(true);
+
+    let res_opts: Vec<(StageUiResidencePolicy, &str, Option<&str>)> = StageUiResidencePolicy::ALL
+        .iter()
+        .map(|&p| (p, p.label(loc), Some(p.description(loc))))
+        .collect();
+    let res_seg = {
         let rt = runtime.clone();
         let coord_c = coord.clone();
-        let res_btns_c = Rc::clone(&res_buttons);
         let res_desc_c = res_desc.clone();
         let badge_c = state_badge.clone();
         let st_c = status_lbl.clone();
-
-        btn.connect_clicked(move |_| {
+        build_segmented(&res_opts, init_cfg.stage_ui_residence, move |target| {
             let (cfg_snapshot, renderer) = {
                 let mut g = rt.theme_state.borrow_mut();
                 g.stage_ui_residence = target;
                 (g.clone(), g.ui_gtk_renderer)
             };
-            for (p, b) in res_btns_c.borrow().iter() {
-                set_pill_active(b, *p == target);
-            }
             res_desc_c.set_text(target.description(loc));
             set_badge_state(&badge_c, BadgeKind::Ok, target.label(loc));
             st_c.set_text(&format_stage_policy_summary(&cfg_snapshot));
@@ -181,28 +132,40 @@ pub(super) fn build_stage_policy_card(
                 "已更新桌面面板常驻内存策略并实时生效。",
                 "Updated panel residence policy and applied live.",
             ));
-        });
-    }
+        })
+    };
+    res_lr.trailing.append(&res_seg.container);
+    policy_list.append(&res_lr.root);
 
-    // Wire UiGtkRendererPreference pills (persists immediately; shows restart action button when changed)
-    for (pref, btn) in ren_buttons.borrow().iter() {
-        let target = *pref;
+    // 2. GTK4 Renderer Preference (`VulkanFirst` / `GlForced` / `Auto`)
+    let ren_lr = build_list_row(
+        None,
+        tr(loc, "界面渲染后端优先级", "GTK4 Renderer Backend"),
+        Some(init_cfg.ui_gtk_renderer.description(loc)),
+        false,
+    );
+    let ren_desc = ren_lr
+        .subtitle
+        .clone()
+        .expect("renderer row subtitle created");
+    ren_desc.set_wrap(true);
+
+    let ren_opts: Vec<(UiGtkRendererPreference, &str, Option<&str>)> = UiGtkRendererPreference::ALL
+        .iter()
+        .map(|&p| (p, p.label(loc), Some(p.description(loc))))
+        .collect();
+    let ren_seg = {
         let rt = runtime.clone();
         let coord_c = coord.clone();
-        let ren_btns_c = Rc::clone(&ren_buttons);
         let ren_desc_c = ren_desc.clone();
         let restart_c = restart_btn.clone();
         let st_c = status_lbl.clone();
-
-        btn.connect_clicked(move |_| {
+        build_segmented(&ren_opts, init_cfg.ui_gtk_renderer, move |target| {
             let (cfg_snapshot, residence) = {
                 let mut g = rt.theme_state.borrow_mut();
                 g.ui_gtk_renderer = target;
                 (g.clone(), g.stage_ui_residence)
             };
-            for (p, b) in ren_btns_c.borrow().iter() {
-                set_pill_active(b, *p == target);
-            }
             ren_desc_c.set_text(target.description(loc));
             restart_c.set_visible(target != boot_renderer);
             st_c.set_text(&format_stage_policy_summary(&cfg_snapshot));
@@ -212,8 +175,13 @@ pub(super) fn build_stage_policy_card(
                 "已保存渲染后端偏好，重启桌面服务后生效。",
                 "Saved renderer preference; restart the desktop shell to apply.",
             ));
-        });
-    }
+        })
+    };
+    ren_lr.trailing.append(&ren_seg.container);
+    policy_list.append(&ren_lr.root);
+
+    body.append(&policy_list);
+    body.append(&status_lbl);
 
     // Wire safe user-level `systemctl --user restart niridesk-shell.service` button
     {
@@ -264,19 +232,15 @@ pub(super) fn build_stage_policy_card(
 
     // Keep synchronized when external theme/config reloads update `ActiveThemeConfig`.
     {
-        let res_ref = Rc::clone(&res_buttons);
-        let ren_ref = Rc::clone(&ren_buttons);
+        let res_seg_w = res_seg;
+        let ren_seg_w = ren_seg;
         let res_desc_w = res_desc;
         let ren_desc_w = ren_desc;
         let badge_w = state_badge;
         let st_w = status_lbl;
         hooks.register_theme_updater(move |cfg| {
-            for (p, b) in res_ref.borrow().iter() {
-                set_pill_active(b, *p == cfg.stage_ui_residence);
-            }
-            for (p, b) in ren_ref.borrow().iter() {
-                set_pill_active(b, *p == cfg.ui_gtk_renderer);
-            }
+            res_seg_w.set_active(cfg.stage_ui_residence);
+            ren_seg_w.set_active(cfg.ui_gtk_renderer);
             res_desc_w.set_text(cfg.stage_ui_residence.description(cfg.locale));
             ren_desc_w.set_text(cfg.ui_gtk_renderer.description(cfg.locale));
             set_badge_state(&badge_w, BadgeKind::Ok, cfg.stage_ui_residence.label(cfg.locale));

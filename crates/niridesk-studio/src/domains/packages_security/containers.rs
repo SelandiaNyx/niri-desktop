@@ -32,7 +32,7 @@ use super::shared::{
     AppControlShared, DomainSyncHooks, confirm_suggested_action, set_flow_children_unfocusable,
 };
 use crate::domains::{
-    BadgeKind, DesktopAppIndex, DomainCoordinator, app_icon_widget, build_section_card,
+    BadgeKind, DesktopAppIndex, DomainCoordinator, app_icon_widget, build_list, build_section_card,
     clear_box_children, confirm_destructive, configure_ellipsize, make_pill_button,
     score_search_match, set_badge_state, set_pointer,
 };
@@ -288,12 +288,12 @@ fn populate_virt_grid(
         virt_items.into_iter().enumerate()
     {
         let cell = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-        cell.add_css_class("nd-subcard");
+        cell.add_css_class("nd-tile");
 
         let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         let icon_w = app_icon_widget(Some(icon_name), "computer-symbolic", 20);
         let t_lbl = gtk4::Label::new(Some(name));
-        t_lbl.add_css_class("nd-nav-title");
+        t_lbl.add_css_class("nd-row-title");
         t_lbl.set_halign(gtk4::Align::Start);
         t_lbl.set_hexpand(true);
 
@@ -685,7 +685,7 @@ pub(super) fn build_live_containers_card(
 
             if rep.containers.is_empty() {
                 let empty_box = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
-                empty_box.add_css_class("nd-subcard");
+                empty_box.add_css_class("nd-inset");
                 let docker_perm_denied = rep.docker_error.as_deref().is_some_and(|e| {
                     let lower = e.to_ascii_lowercase();
                     lower.contains("permission denied") || lower.contains("docker.sock")
@@ -736,9 +736,11 @@ pub(super) fn build_live_containers_card(
 
             let ro = rt_c.read_only_mode;
             let is_busy = busy_ref.get();
+            let cont_list = build_list();
             for cont in &rep.containers {
                 let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-                row.add_css_class("nd-subcard");
+                row.add_css_class("nd-row");
+                row.add_css_class("compact");
 
                 let rt_badge = gtk4::Label::new(Some(cont.runtime.label()));
                 rt_badge.add_css_class("nd-badge");
@@ -751,7 +753,7 @@ pub(super) fn build_live_containers_card(
                 info_col.set_hexpand(true);
 
                 let name_lbl = gtk4::Label::new(Some(&cont.name));
-                name_lbl.add_css_class("nd-nav-title");
+                name_lbl.add_css_class("nd-row-title");
                 name_lbl.add_css_class("nd-user-content");
                 name_lbl.set_halign(gtk4::Align::Start);
                 configure_ellipsize(&name_lbl, 28);
@@ -883,8 +885,9 @@ pub(super) fn build_live_containers_card(
                 }
                 row.append(&logs_btn);
 
-                list_w.append(&row);
+                cont_list.append(&row);
             }
+            list_w.append(&cont_list);
         })
     };
     *render_containers_slot.borrow_mut() = Some(Rc::clone(&render_containers_ui));
@@ -955,7 +958,7 @@ pub(super) fn build_live_containers_card(
 
             if !probed && !rt_c.read_only_mode {
                 let note = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
-                note.add_css_class("nd-subcard");
+                note.add_css_class("nd-inset");
                 let lbl = gtk4::Label::new(Some(tr(
                     loc,
                     "正在后台探测 Waydroid 会话与已安装 Android 应用…",
@@ -970,7 +973,7 @@ pub(super) fn build_live_containers_card(
 
             if !wd.session_status.session_running {
                 let note = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
-                note.add_css_class("nd-subcard");
+                note.add_css_class("nd-inset");
                 let lbl = gtk4::Label::new(Some(tr(
                     loc,
                     "Waydroid Android 会话当前未运行；启动会话并点击刷新即可浏览与启动已安装安卓应用。",
@@ -987,7 +990,7 @@ pub(super) fn build_live_containers_card(
 
             if wd.apps.is_empty() {
                 let note = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
-                note.add_css_class("nd-subcard");
+                note.add_css_class("nd-inset");
                 let lbl = gtk4::Label::new(Some(tr(
                     loc,
                     "Waydroid 会话已运行，暂未检测到已安装的 Android 应用。",
@@ -1051,7 +1054,7 @@ pub(super) fn build_live_containers_card(
                     let matches = filter_waydroid_apps(&report.apps, &q);
                     if matches.is_empty() {
                         let empty_box = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
-                        empty_box.add_css_class("nd-subcard");
+                        empty_box.add_css_class("nd-inset");
                         let lbl = gtk4::Label::new(Some(tr(
                             loc,
                             "未找到匹配的 Waydroid 应用。",
@@ -1067,10 +1070,10 @@ pub(super) fn build_live_containers_card(
 
                     for app in matches {
                         let tile = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-                        tile.add_css_class("nd-subcard");
+                        tile.add_css_class("nd-tile");
 
                         let icon_path_str = app.icon_path.as_deref().and_then(|p| p.to_str());
-                        let ic = app_icon_widget(icon_path_str, &fb_icon, 28);
+                        let ic = app_icon_widget(icon_path_str, &fb_icon, 24);
                         tile.append(&ic);
 
                         let col = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
@@ -1078,7 +1081,7 @@ pub(super) fn build_live_containers_card(
                         col.set_hexpand(true);
 
                         let n_lbl = gtk4::Label::new(Some(&app.name));
-                        n_lbl.add_css_class("nd-nav-title");
+                        n_lbl.add_css_class("nd-row-title");
                         n_lbl.add_css_class("nd-user-content");
                         n_lbl.set_halign(gtk4::Align::Start);
                         configure_ellipsize(&n_lbl, 24);
@@ -1439,7 +1442,7 @@ fn build_container_logs_popover(
     title_col.set_hexpand(true);
 
     let title_lbl = gtk4::Label::new(Some(&cont.name));
-    title_lbl.add_css_class("nd-nav-title");
+    title_lbl.add_css_class("nd-row-title");
     title_lbl.add_css_class("nd-user-content");
     title_lbl.set_halign(gtk4::Align::Start);
     configure_ellipsize(&title_lbl, 34);

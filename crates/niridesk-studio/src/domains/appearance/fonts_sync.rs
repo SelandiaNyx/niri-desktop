@@ -35,8 +35,9 @@ use niridesk_sys::{
 
 use super::AppearanceSyncHooks;
 use crate::domains::{
-    BadgeKind, DomainCoordinator, build_section_card, configure_ellipsize, make_pill_button,
-    safe_icon, set_badge_state, set_pill_active, set_pointer,
+    BadgeKind, DomainCoordinator, append_tile_to_grid, build_group_label, build_list,
+    build_section_card, build_tile_grid, configure_ellipsize, make_pill_button, safe_icon,
+    set_badge_state, set_pill_active, set_pointer,
 };
 use crate::runtime::{EcoSyncState, StudioRuntime};
 
@@ -130,14 +131,17 @@ pub(super) fn build_fonts_themes_card(
     };
 
     // ========================================================================
-    // Subcard 1: UI Sans-Serif Font & Monospace Terminal Font
+    // Group 1: UI Sans-Serif Font & Monospace Terminal Font (hairline `.nd-list`)
     // ========================================================================
-    let fonts_pane = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
-    fonts_pane.add_css_class("nd-subcard");
+    body.append(&build_group_label(tr(loc, "字体排版", "Typography")));
+    let fonts_list = build_list();
+
+    let ui_font_row = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    ui_font_row.add_css_class("nd-row");
 
     let ui_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let ui_title = gtk4::Label::new(Some(tr(loc, "系统界面字体", "UI Interface Font")));
-    ui_title.add_css_class("nd-nav-title");
+    ui_title.add_css_class("nd-row-title");
     ui_title.set_halign(gtk4::Align::Start);
     ui_title.set_hexpand(true);
     let ui_active_badge = gtk4::Label::new(Some("…"));
@@ -145,7 +149,7 @@ pub(super) fn build_fonts_themes_card(
     ui_active_badge.add_css_class("nd-user-content");
     ui_hdr.append(&ui_title);
     ui_hdr.append(&ui_active_badge);
-    fonts_pane.append(&ui_hdr);
+    ui_font_row.append(&ui_hdr);
 
     let ui_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     ui_row.set_hexpand(true);
@@ -171,7 +175,7 @@ pub(super) fn build_fonts_themes_card(
     ui_row.append(&ui_dd);
     ui_row.append(&ui_size_spin);
     ui_row.append(&apply_ui_btn);
-    fonts_pane.append(&ui_row);
+    ui_font_row.append(&ui_row);
 
     let ui_specimen = gtk4::Label::new(Some(tr(
         loc,
@@ -182,14 +186,15 @@ pub(super) fn build_fonts_themes_card(
     ui_specimen.set_halign(gtk4::Align::Start);
     ui_specimen.set_xalign(0.0);
     ui_specimen.set_wrap(true);
-    fonts_pane.append(&ui_specimen);
+    ui_font_row.append(&ui_specimen);
+    fonts_list.append(&ui_font_row);
 
-    let sep_font = gtk4::Separator::new(gtk4::Orientation::Horizontal);
-    fonts_pane.append(&sep_font);
+    let mono_font_row = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    mono_font_row.add_css_class("nd-row");
 
     let mono_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let mono_title = gtk4::Label::new(Some(tr(loc, "等宽与终端字体", "Monospace & Terminal Font")));
-    mono_title.add_css_class("nd-nav-title");
+    mono_title.add_css_class("nd-row-title");
     mono_title.set_halign(gtk4::Align::Start);
     mono_title.set_hexpand(true);
     let mono_active_badge = gtk4::Label::new(Some("…"));
@@ -197,7 +202,7 @@ pub(super) fn build_fonts_themes_card(
     mono_active_badge.add_css_class("nd-user-content");
     mono_hdr.append(&mono_title);
     mono_hdr.append(&mono_active_badge);
-    fonts_pane.append(&mono_hdr);
+    mono_font_row.append(&mono_hdr);
 
     let mono_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     mono_row.set_hexpand(true);
@@ -223,24 +228,28 @@ pub(super) fn build_fonts_themes_card(
     mono_row.append(&mono_dd);
     mono_row.append(&mono_size_spin);
     mono_row.append(&apply_mono_btn);
-    fonts_pane.append(&mono_row);
+    mono_font_row.append(&mono_row);
 
     let mono_specimen = gtk4::Label::new(Some("0123456789 · -> != >= <= { } [ ]"));
     mono_specimen.add_css_class("nd-metric-sm");
     mono_specimen.set_halign(gtk4::Align::Start);
-    fonts_pane.append(&mono_specimen);
+    mono_font_row.append(&mono_specimen);
+    fonts_list.append(&mono_font_row);
 
-    body.append(&fonts_pane);
+    body.append(&fonts_list);
 
     // ========================================================================
-    // Subcard 2: XDG Icon Theme
+    // Group 2: XDG Icon Theme & XCursor Theme/Size (hairline `.nd-list`)
     // ========================================================================
-    let icon_pane = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    icon_pane.add_css_class("nd-subcard");
+    body.append(&build_group_label(tr(loc, "图标与指针", "Icons & Cursor")));
+    let assets_list = build_list();
+
+    let icon_row_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    icon_row_box.add_css_class("nd-row");
 
     let icon_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let icon_title = gtk4::Label::new(Some(tr(loc, "XDG 图标主题", "XDG Icon Theme")));
-    icon_title.add_css_class("nd-nav-title");
+    icon_title.add_css_class("nd-row-title");
     icon_title.set_halign(gtk4::Align::Start);
     icon_title.set_hexpand(true);
     let icon_active_badge = gtk4::Label::new(Some("…"));
@@ -248,7 +257,7 @@ pub(super) fn build_fonts_themes_card(
     icon_active_badge.add_css_class("nd-user-content");
     icon_hdr.append(&icon_title);
     icon_hdr.append(&icon_active_badge);
-    icon_pane.append(&icon_hdr);
+    icon_row_box.append(&icon_hdr);
 
     let icon_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     icon_row.set_hexpand(true);
@@ -262,7 +271,7 @@ pub(super) fn build_fonts_themes_card(
     }
     icon_row.append(&icon_dd);
     icon_row.append(&apply_icon_btn);
-    icon_pane.append(&icon_row);
+    icon_row_box.append(&icon_row);
 
     let icon_preview_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
     for icon_name in [
@@ -272,7 +281,7 @@ pub(super) fn build_fonts_themes_card(
         "preferences-system-symbolic",
     ] {
         let img = safe_icon(Some(icon_name), "emblem-system-symbolic");
-        img.set_pixel_size(18);
+        img.set_pixel_size(16);
         icon_preview_row.append(&img);
     }
     let icon_meta_lbl = gtk4::Label::new(Some("…"));
@@ -281,18 +290,15 @@ pub(super) fn build_fonts_themes_card(
     icon_meta_lbl.set_halign(gtk4::Align::Start);
     configure_ellipsize(&icon_meta_lbl, 64);
     icon_preview_row.append(&icon_meta_lbl);
-    icon_pane.append(&icon_preview_row);
-    body.append(&icon_pane);
+    icon_row_box.append(&icon_preview_row);
+    assets_list.append(&icon_row_box);
 
-    // ========================================================================
-    // Subcard 3: XCursor Theme & Size (`conf/input.kdl` + GTK + gsettings)
-    // ========================================================================
-    let cursor_pane = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    cursor_pane.add_css_class("nd-subcard");
+    let cursor_row_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    cursor_row_box.add_css_class("nd-row");
 
     let cursor_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let cursor_title = gtk4::Label::new(Some(tr(loc, "鼠标指针主题与大小", "Cursor Theme & Size")));
-    cursor_title.add_css_class("nd-nav-title");
+    cursor_title.add_css_class("nd-row-title");
     cursor_title.set_halign(gtk4::Align::Start);
     cursor_title.set_hexpand(true);
     let cursor_active_badge = gtk4::Label::new(Some("…"));
@@ -300,7 +306,7 @@ pub(super) fn build_fonts_themes_card(
     cursor_active_badge.add_css_class("nd-user-content");
     cursor_hdr.append(&cursor_title);
     cursor_hdr.append(&cursor_active_badge);
-    cursor_pane.append(&cursor_hdr);
+    cursor_row_box.append(&cursor_hdr);
 
     let cursor_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     cursor_row.set_hexpand(true);
@@ -314,7 +320,7 @@ pub(super) fn build_fonts_themes_card(
     }
     cursor_row.append(&cursor_dd);
     cursor_row.append(&apply_cursor_btn);
-    cursor_pane.append(&cursor_row);
+    cursor_row_box.append(&cursor_row);
 
     let cursor_size_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let cursor_size_lbl = gtk4::Label::new(Some(tr(loc, "指针尺寸：", "Cursor Size:")));
@@ -337,8 +343,10 @@ pub(super) fn build_fonts_themes_card(
     )));
     set_pointer(&cursor_size_spin);
     cursor_size_row.append(&cursor_size_spin);
-    cursor_pane.append(&cursor_size_row);
-    body.append(&cursor_pane);
+    cursor_row_box.append(&cursor_size_row);
+    assets_list.append(&cursor_row_box);
+
+    body.append(&assets_list);
 
     let status_lbl = gtk4::Label::new(Some(tr(
         loc,
@@ -1003,30 +1011,25 @@ pub(super) fn build_ecosystem_sync_card(
         "mpv",
         "Fish",
     ];
-    let eco_flow = gtk4::FlowBox::builder()
-        .max_children_per_line(5)
-        .min_children_per_line(3)
-        .selection_mode(gtk4::SelectionMode::None)
-        .column_spacing(8)
-        .row_spacing(8)
-        .homogeneous(true)
-        .hexpand(true)
-        .build();
+    let eco_flow = build_tile_grid(5);
+    eco_flow.set_min_children_per_line(3);
 
     let eco_chip_labels: Rc<RefCell<Vec<(&'static str, gtk4::Label)>>> =
         Rc::new(RefCell::new(Vec::new()));
     for target_name in eco_targets {
         let chip = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        chip.add_css_class("nd-subcard");
+        chip.add_css_class("nd-tile");
         let name_lbl = gtk4::Label::new(Some(target_name));
-        name_lbl.add_css_class("nd-nav-title");
+        name_lbl.add_css_class("nd-row-title");
         name_lbl.set_halign(gtk4::Align::Start);
         name_lbl.set_hexpand(true);
+        name_lbl.set_width_chars(1);
+        configure_ellipsize(&name_lbl, 12);
         let status_lbl = gtk4::Label::new(Some(tr(loc, "检测中…", "Checking…")));
         status_lbl.add_css_class("nd-badge");
         chip.append(&name_lbl);
         chip.append(&status_lbl);
-        eco_flow.insert(&chip, -1);
+        append_tile_to_grid(&eco_flow, &chip, 140);
         eco_chip_labels
             .borrow_mut()
             .push((target_name, status_lbl));

@@ -46,8 +46,7 @@ use self::installed_autostart::build_installed_browser_card;
 use self::repo_upgrade::{build_inventory_card, build_repo_search_card};
 use self::shared::{AppControlShared, DomainSyncHooks, format_hero_pkg_badge};
 use crate::domains::{
-    DesktopAppIndex, DomainCoordinator, SubtabSpec, build_domain_hero, build_subtab_workspace,
-    create_subtab_scroller,
+    DesktopAppIndex, DomainCoordinator, SubtabSpec, build_domain_frame, create_subtab_scroller,
 };
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
@@ -58,63 +57,9 @@ pub fn build_packages_security_domain(
 ) -> gtk4::ScrolledWindow {
     let loc = runtime.theme_state.borrow().locale;
 
-    let outer_scroller = gtk4::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk4::PolicyType::Never)
-        .vscrollbar_policy(gtk4::PolicyType::Never)
-        .hexpand(true)
-        .vexpand(true)
-        .build();
-    outer_scroller.add_css_class("nd-studio-viewport");
-
-    let outer_box = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
-    outer_box.set_hexpand(true);
-    outer_box.set_vexpand(true);
-    outer_box.set_margin_top(16);
-    outer_box.set_margin_start(20);
-    outer_box.set_margin_end(20);
-
-    let outer_clamp = libadwaita::Clamp::builder()
-        .maximum_size(1180)
-        .tightening_threshold(880)
-        .hexpand(true)
-        .vexpand(true)
-        .child(&outer_box)
-        .build();
-    outer_scroller.set_child(Some(&outer_clamp));
-
     let hero_badge_txt = format_hero_pkg_badge(initial.arch_packages.installed_count, loc);
-    let (hero, hero_badge) = build_domain_hero(
-        tr(loc, "软件商店、滚更、容器与安全", "APP STORE, UPGRADE, CONTAINERS & SECURITY"),
-        tr(loc, "软件与安全", "Packages & Security"),
-        tr(
-            loc,
-            "精选软件商店一键装卸、快照护航全系统更新、自启与显卡 CPU 策略、监听端口审计及容器引擎控制。",
-            "Curated GUI app store, Snapper-guarded system upgrades, autostart and GPU/CPU policies, port firewall rules, and containers.",
-        ),
-        &hero_badge_txt,
-    );
-    outer_box.append(&hero);
 
-    let need_cpu_probe = initial.cpu_topology.all_online_ids.is_empty();
-    let shared = AppControlShared {
-        desktop_apps: Rc::new(RefCell::new(initial.desktop_apps.clone())),
-        app_index: Rc::new(RefCell::new(DesktopAppIndex::from_apps(&initial.desktop_apps))),
-        installed_pkgs: Rc::new(RefCell::new(
-            initial.arch_packages.installed_packages.clone(),
-        )),
-        orphan_pkgs: Rc::new(RefCell::new(initial.arch_packages.orphan_packages.clone())),
-        autostart_entries: Rc::new(RefCell::new(Vec::new())),
-        gpu_prefs: Rc::new(RefCell::new(initial.gpu_app_prefs.clone())),
-        cpu_prefs: Rc::new(RefCell::new(initial.cpu_affinity_prefs.clone())),
-        cpu_topo: Rc::new(RefCell::new(initial.cpu_topology.clone())),
-        curated_entries: Rc::new(RefCell::new(Vec::new())),
-        curated_loaded: Rc::new(Cell::new(false)),
-        pkg_op_busy: Rc::new(Cell::new(false)),
-        aur_helper: Rc::new(RefCell::new(initial.arch_packages.aur_helper.clone())),
-    };
-    let hooks = DomainSyncHooks::new(hero_badge);
-
-    // Build 5 independent ScrolledWindow sub-tab pages (single outer Clamp — no double clamping!)
+    // Build 5 independent ScrolledWindow sub-tab pages inside unified Context Bar frame
     let (store_scroller, store_page) = create_subtab_scroller();
     let (repo_scroller, repo_page) = create_subtab_scroller();
     let (installed_scroller, installed_page) = create_subtab_scroller();
@@ -154,9 +99,29 @@ pub fn build_packages_security_domain(
         ),
     ];
 
-    let pane = build_subtab_workspace(&subtabs);
-    coord.bind_stack_motion(&pane.stack);
-    outer_box.append(&pane.container);
+    let frame = build_domain_frame(&hero_badge_txt, &subtabs, coord);
+    let outer_scroller = frame.outer_scroller;
+    let pane = frame.pane;
+    let hero_badge = frame.status_badge;
+
+    let need_cpu_probe = initial.cpu_topology.all_online_ids.is_empty();
+    let shared = AppControlShared {
+        desktop_apps: Rc::new(RefCell::new(initial.desktop_apps.clone())),
+        app_index: Rc::new(RefCell::new(DesktopAppIndex::from_apps(&initial.desktop_apps))),
+        installed_pkgs: Rc::new(RefCell::new(
+            initial.arch_packages.installed_packages.clone(),
+        )),
+        orphan_pkgs: Rc::new(RefCell::new(initial.arch_packages.orphan_packages.clone())),
+        autostart_entries: Rc::new(RefCell::new(Vec::new())),
+        gpu_prefs: Rc::new(RefCell::new(initial.gpu_app_prefs.clone())),
+        cpu_prefs: Rc::new(RefCell::new(initial.cpu_affinity_prefs.clone())),
+        cpu_topo: Rc::new(RefCell::new(initial.cpu_topology.clone())),
+        curated_entries: Rc::new(RefCell::new(Vec::new())),
+        curated_loaded: Rc::new(Cell::new(false)),
+        pkg_op_busy: Rc::new(Cell::new(false)),
+        aur_helper: Rc::new(RefCell::new(initial.arch_packages.aur_helper.clone())),
+    };
+    let hooks = DomainSyncHooks::new(hero_badge);
 
     // Sub-tab 1: "store" -> "pkg-app-store"
     let store_card = build_app_store_card(runtime, coord, &shared, &hooks, loc);

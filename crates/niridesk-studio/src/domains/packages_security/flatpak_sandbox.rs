@@ -281,7 +281,7 @@ pub(super) fn build_flatpak_sandbox_card(
             let sel_opt = sel_ref.borrow().clone();
             let Some((sel_id, sel_scope)) = sel_opt else {
                 let empty_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-                empty_box.add_css_class("nd-subcard");
+                empty_box.add_css_class("nd-inset");
                 let empty_lbl = gtk4::Label::new(Some(tr(
                     loc,
                     "请从左侧列表选择一款 Flatpak 应用以查看并调整其沙盒权限。",
@@ -307,14 +307,14 @@ pub(super) fn build_flatpak_sandbox_card(
             };
 
             // Selected app summary header
-            let head_card = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-            head_card.add_css_class("nd-subcard");
+            let head_card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+            head_card.add_css_class("nd-inset");
 
             let top_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
             let icon_w = app_icon_widget(
                 Some(app_info.app_id.as_str()),
                 "application-x-executable-symbolic",
-                32,
+                28,
             );
             top_row.append(&icon_w);
 
@@ -323,7 +323,7 @@ pub(super) fn build_flatpak_sandbox_card(
             meta_col.set_hexpand(true);
 
             let title_lbl = gtk4::Label::new(Some(&app_info.name));
-            title_lbl.add_css_class("nd-nav-title");
+            title_lbl.add_css_class("nd-row-title");
             title_lbl.add_css_class("nd-user-content");
             title_lbl.set_halign(gtk4::Align::Start);
             configure_ellipsize(&title_lbl, 34);
@@ -762,9 +762,10 @@ pub(super) fn build_flatpak_sandbox_card(
                 }
             }
             let raw_wrap = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-            raw_wrap.add_css_class("nd-subcard");
+            raw_wrap.add_css_class("nd-inset");
             raw_wrap.append(&raw_lbl);
             raw_exp.set_child(Some(&raw_wrap));
+            raw_exp.add_css_class("nd-disclosure");
 
             // 10 visual Flatseal-style sandbox switches
             if let Some(perms) = perms_opt {
@@ -781,7 +782,7 @@ pub(super) fn build_flatpak_sandbox_card(
                 for (idx, perm) in FlatpakPermission::ALL.into_iter().enumerate() {
                     let (icon_name, title, desc) = flatpak_permission_meta(perm, loc);
                     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-                    row.add_css_class("nd-subcard");
+                    row.add_css_class("nd-tile");
 
                     let ic = safe_icon(Some(icon_name), "security-high-symbolic");
                     ic.set_pixel_size(18);
@@ -791,7 +792,7 @@ pub(super) fn build_flatpak_sandbox_card(
                     let txt_col = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
                     txt_col.set_hexpand(true);
                     let t_lbl = gtk4::Label::new(Some(title));
-                    t_lbl.add_css_class("nd-nav-title");
+                    t_lbl.add_css_class("nd-row-title");
                     t_lbl.set_halign(gtk4::Align::Start);
                     let d_lbl = gtk4::Label::new(Some(desc));
                     d_lbl.add_css_class("nd-caption");
@@ -1103,7 +1104,7 @@ pub(super) fn build_flatpak_sandbox_card(
                 col.add_css_class("nd-user-content");
                 col.set_hexpand(true);
                 let n_lbl = gtk4::Label::new(Some(&app.name));
-                n_lbl.add_css_class("nd-nav-title");
+                n_lbl.add_css_class("nd-row-title");
                 n_lbl.add_css_class("nd-user-content");
                 n_lbl.set_halign(gtk4::Align::Start);
                 configure_ellipsize(&n_lbl, 22);
@@ -1124,7 +1125,7 @@ pub(super) fn build_flatpak_sandbox_card(
                 row_inner.append(&sc_badge);
 
                 let btn = gtk4::Button::builder().child(&row_inner).build();
-                btn.add_css_class("nd-subcard");
+                btn.add_css_class("nd-tile");
                 if is_sel {
                     btn.add_css_class("selected");
                 }
@@ -1190,7 +1191,7 @@ pub(super) fn build_flatpak_sandbox_card(
                 *insp_slot.borrow_mut() = None;
                 *list_slot.borrow_mut() = None;
                 let note = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-                note.add_css_class("nd-subcard");
+                note.add_css_class("nd-inset");
                 let lbl = gtk4::Label::new(Some(tr(
                     loc,
                     "只读预览模式：已跳过实时 Flatpak 扫描。",
@@ -1211,7 +1212,7 @@ pub(super) fn build_flatpak_sandbox_card(
                 *insp_slot.borrow_mut() = None;
                 *list_slot.borrow_mut() = None;
                 let note = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-                note.add_css_class("nd-subcard");
+                note.add_css_class("nd-inset");
                 let lbl = gtk4::Label::new(Some(tr(
                     loc,
                     "正在后台扫描已安装的 Flatpak 应用…",
@@ -1245,7 +1246,7 @@ pub(super) fn build_flatpak_sandbox_card(
 
             if !rep.flatpak_installed {
                 let guide = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-                guide.add_css_class("nd-subcard");
+                guide.add_css_class("nd-inset");
                 let ic = safe_icon(Some("package-x-generic-symbolic"), "emblem-system-symbolic");
                 ic.set_pixel_size(24);
                 ic.set_valign(gtk4::Align::Center);
@@ -1258,7 +1259,7 @@ pub(super) fn build_flatpak_sandbox_card(
                     "当前系统尚未安装 Flatpak 运行时",
                     "Flatpak is not installed on this system",
                 )));
-                h_lbl.add_css_class("nd-nav-title");
+                h_lbl.add_css_class("nd-row-title");
                 h_lbl.set_halign(gtk4::Align::Start);
 
                 let d_lbl = gtk4::Label::new(Some(tr(
@@ -1294,7 +1295,7 @@ pub(super) fn build_flatpak_sandbox_card(
 
             if let Some(ref err) = rep.error {
                 let err_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-                err_box.add_css_class("nd-subcard");
+                err_box.add_css_class("nd-inset");
                 let err_lbl = gtk4::Label::new(Some(err));
                 err_lbl.add_css_class("nd-caption");
                 err_lbl.add_css_class("nd-user-content");
@@ -1307,7 +1308,7 @@ pub(super) fn build_flatpak_sandbox_card(
 
             if rep.apps.is_empty() {
                 let empty_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-                empty_box.add_css_class("nd-subcard");
+                empty_box.add_css_class("nd-inset");
                 let empty_lbl = gtk4::Label::new(Some(tr(
                     loc,
                     "已检测到 Flatpak 运行时，当前尚未安装任何应用。",

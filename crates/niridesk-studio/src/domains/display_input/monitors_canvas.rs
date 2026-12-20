@@ -29,8 +29,8 @@ use niridesk_sys::{
 };
 
 use crate::domains::{
-    DomainCoordinator, build_section_card, labeled_field, make_pill_button, set_pill_active,
-    set_pointer,
+    DomainCoordinator, SegmentedControl, build_list, build_list_row, build_section_card,
+    build_segmented, labeled_field, set_pointer,
 };
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
@@ -232,11 +232,27 @@ pub(super) fn build_monitors_canvas_card(
     align_badge.add_css_class("nd-badge-ok");
     canvas_actions.append(&align_badge);
 
+    let apply_display_btn =
+        gtk4::Button::with_label(tr(loc, "应用显示设置", "Apply Display Mode"));
+    apply_display_btn.add_css_class("nd-action-primary");
+    apply_display_btn.set_sensitive(false);
+    if runtime.read_only_mode {
+        apply_display_btn.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+    } else {
+        apply_display_btn.set_tooltip_text(Some(tr(
+            loc,
+            "修改显示器参数后点击应用，将在 10 秒内要求确认以防黑屏",
+            "Modify display parameters, then apply with 10s safety auto-revert",
+        )));
+    }
+    set_pointer(&apply_display_btn);
+    canvas_actions.append(&apply_display_btn);
+
     let canvas_frame = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-    canvas_frame.add_css_class("nd-canvas-frame");
+    canvas_frame.add_css_class("nd-inset");
     let canvas = gtk4::DrawingArea::builder()
-        .content_width(740)
-        .content_height(180)
+        .content_width(480)
+        .content_height(164)
         .hexpand(true)
         .build();
 
@@ -332,26 +348,61 @@ pub(super) fn build_monitors_canvas_card(
     row_top.append(&labeled_field(tr(loc, "屏幕旋转", "Rotation"), &tf_dropdown));
     canvas_body.append(&row_top);
 
-    let row_scale_vrr = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-    row_scale_vrr.set_hexpand(true);
+    let controls_list = build_list();
 
-    let scale_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-    let scale_lbl = gtk4::Label::new(Some(tr(loc, "缩放：", "Scale:")));
-    scale_lbl.add_css_class("nd-caption");
-    scale_box.append(&scale_lbl);
-
-    let scale_btns: Rc<RefCell<Vec<(f64, gtk4::Button)>>> = Rc::new(RefCell::new(Vec::new()));
+    let scale_row = build_list_row(
+        None,
+        tr(loc, "显示缩放比例", "Display Scale"),
+        None,
+        false,
+    );
     let init_scale = monitors.borrow()[0].scale;
-    for sc in SCALE_PRESETS {
-        let btn = make_pill_button(&format!("{sc:.2}x"), (sc - init_scale).abs() < 0.02);
-        btn.add_css_class("nd-tabular");
-        scale_box.append(&btn);
-        scale_btns.borrow_mut().push((sc, btn));
-    }
+    let init_scale_idx = SCALE_PRESETS
+        .iter()
+        .position(|&sc| (sc - init_scale).abs() < 0.02)
+        .unwrap_or(0);
+    let scale_labels: Vec<String> = SCALE_PRESETS.iter().map(|sc| format!("{sc:.2}x")).collect();
+    let scale_tips: Vec<String> = SCALE_PRESETS
+        .iter()
+        .map(|sc| match loc {
+            UiLocale::ZhCn => format!("将所选显示器逻辑缩放设为 {sc:.2} 倍"),
+            UiLocale::EnUs => format!("Set selected display logical scale to {sc:.2}x"),
+        })
+        .collect();
+    let scale_opts: Vec<(usize, &str, Option<&str>)> = scale_labels
+        .iter()
+        .zip(scale_tips.iter())
+        .enumerate()
+        .map(|(idx, (lbl, tip))| (idx, lbl.as_str(), Some(tip.as_str())))
+        .collect();
+    type ScaleRefreshSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+    let scale_seg_slot: Rc<RefCell<Option<SegmentedControl<usize>>>> = Rc::new(RefCell::new(None));
+    let scale_refresh_slot: ScaleRefreshSlot = Rc::new(RefCell::new(None));
+    let scale_seg = {
+        let mons = Rc::clone(&monitors);
+        let sel = Rc::clone(&selected_idx);
+        let ref_slot = Rc::clone(&scale_refresh_slot);
+        build_segmented(&scale_opts, init_scale_idx, move |idx| {
+            let target_scale = SCALE_PRESETS[idx];
+            if let Some(m) = mons.borrow_mut().get_mut(sel.get()) {
+                m.scale = target_scale;
+            }
+            if let Some(ref refresh) = *ref_slot.borrow() {
+                refresh();
+            }
+        })
+    };
+    scale_seg.container.add_css_class("nd-tabular");
+    *scale_seg_slot.borrow_mut() = Some(scale_seg.clone());
+    scale_row.trailing.append(&scale_seg.container);
+    controls_list.append(&scale_row.root);
 
-    let vrr_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let vrr_lbl = gtk4::Label::new(Some(tr(loc, "VRR 可变刷新率：", "VRR:")));
-    vrr_lbl.add_css_class("nd-caption");
+    let vrr_row = build_list_row(
+        None,
+        tr(loc, "可变刷新率 (VRR)", "Variable Refresh Rate (VRR)"),
+        None,
+        false,
+    );
     let init_vrr_supported = monitors.borrow()[0].raw.vrr_supported;
     let init_vrr_enabled = init_vrr_supported && monitors.borrow()[0].vrr_enabled;
     let vrr_switch = gtk4::Switch::builder()
@@ -367,26 +418,9 @@ pub(super) fn build_monitors_canvas_card(
     vrr_ondemand_btn.set_sensitive(!runtime.read_only_mode && init_vrr_supported && init_vrr_enabled);
     set_pointer(&vrr_ondemand_btn);
 
-    vrr_box.append(&vrr_lbl);
-    vrr_box.append(&vrr_switch);
-    vrr_box.append(&vrr_ondemand_btn);
-
-    let apply_display_btn =
-        gtk4::Button::with_label(tr(loc, "应用显示设置", "Apply Display Mode"));
-    apply_display_btn.add_css_class("nd-action-primary");
-    apply_display_btn.set_sensitive(false);
-    if runtime.read_only_mode {
-        apply_display_btn.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
-    } else {
-        apply_display_btn.set_tooltip_text(Some(tr(
-            loc,
-            "修改显示器参数后点击应用，将在 10 秒内要求确认以防黑屏",
-            "Modify display parameters, then apply with 10s safety auto-revert",
-        )));
-    }
-    set_pointer(&apply_display_btn);
-
-    vrr_switch.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[vrr_lbl.upcast_ref()])]);
+    vrr_switch.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+        vrr_row.title.upcast_ref(),
+    ])]);
     vrr_switch.set_tooltip_text(Some(if init_vrr_supported {
         tr(
             loc,
@@ -401,14 +435,10 @@ pub(super) fn build_monitors_canvas_card(
         )
     }));
 
-    let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-    spacer.set_hexpand(true);
-
-    row_scale_vrr.append(&scale_box);
-    row_scale_vrr.append(&vrr_box);
-    row_scale_vrr.append(&spacer);
-    row_scale_vrr.append(&apply_display_btn);
-    canvas_body.append(&row_scale_vrr);
+    vrr_row.trailing.append(&vrr_ondemand_btn);
+    vrr_row.trailing.append(&vrr_switch);
+    controls_list.append(&vrr_row.root);
+    canvas_body.append(&controls_list);
 
     let display_status_lbl = gtk4::Label::new(Some(tr(
         loc,
@@ -430,7 +460,7 @@ pub(super) fn build_monitors_canvas_card(
         let canvas_ref = canvas.clone();
         let hero_badge = hero_badge.clone();
         let status_lbl = display_status_lbl.clone();
-        let scale_btns = Rc::clone(&scale_btns);
+        let scale_seg_r = Rc::clone(&scale_seg_slot);
         let apply_btn_r = apply_display_btn.clone();
         let active_rev_r = Rc::clone(&coord.active_revert_dialog);
 
@@ -464,14 +494,19 @@ pub(super) fn build_monitors_canvas_card(
                 ),
             });
 
-            for (sc, btn) in scale_btns.borrow().iter() {
-                set_pill_active(btn, (*sc - m.scale).abs() < 0.02);
+            if let Some(idx) = SCALE_PRESETS
+                .iter()
+                .position(|&sc| (sc - m.scale).abs() < 0.02)
+                && let Some(seg) = scale_seg_r.borrow().as_ref()
+            {
+                seg.set_active(idx);
             }
             let dirty = monitors_differ(&guard, &base_r.borrow());
             apply_btn_r.set_sensitive(!rt_r.read_only_mode && !active_rev_r.get() && dirty);
             canvas_ref.queue_draw();
         })
     };
+    *scale_refresh_slot.borrow_mut() = Some(Rc::clone(&refresh_canvas_readouts));
 
     // Drag gesture on canvas
     {
@@ -622,18 +657,6 @@ pub(super) fn build_monitors_canvas_card(
             let idx = (dd.selected() as usize).min(TRANSFORM_SLUGS.len() - 1);
             if let Some(m) = mons.borrow_mut().get_mut(sel.get()) {
                 m.transform = TRANSFORM_SLUGS[idx].to_string();
-            }
-            refresh();
-        });
-    }
-    for (sc, btn) in scale_btns.borrow().iter() {
-        let target_scale = *sc;
-        let mons = Rc::clone(&monitors);
-        let sel = Rc::clone(&selected_idx);
-        let refresh = Rc::clone(&refresh_canvas_readouts);
-        btn.connect_clicked(move |_| {
-            if let Some(m) = mons.borrow_mut().get_mut(sel.get()) {
-                m.scale = target_scale;
             }
             refresh();
         });

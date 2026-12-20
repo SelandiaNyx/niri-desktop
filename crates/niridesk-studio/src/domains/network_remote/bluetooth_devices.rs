@@ -28,8 +28,9 @@ use niridesk_sys::{
 use super::super::performance_gaming::wireless_battery::bluez_experimental_status_copy;
 use super::{confirm_destructive_with_cancel, confirm_suggested};
 use crate::domains::{
-    BadgeKind, DomainCoordinator, build_section_card, clear_box_children, configure_ellipsize,
-    confirm_destructive, make_pill_button, safe_icon, set_badge_state, set_pointer,
+    BadgeKind, DomainCoordinator, build_list, build_list_row, build_section_card,
+    clear_box_children, configure_ellipsize, confirm_destructive, make_pill_button, safe_icon,
+    set_badge_state, set_pointer,
 };
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
@@ -119,18 +120,17 @@ pub(super) fn build_bluetooth_card(
     bt_actions.append(&bt_refresh_btn);
 
     // Compact 1-line BlueZ Experimental battery reporting toggle + jump to Wireless Battery Hub
-    let bluez_exp_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    bluez_exp_row.add_css_class("nd-subcard");
-    let bluez_exp_icon = safe_icon(Some("battery-good-symbolic"), "network-bluetooth-symbolic");
-    let bluez_exp_lbl = gtk4::Label::new(Some(tr(
-        loc,
-        "蓝牙电量报告 (BlueZ 实验协议)",
-        "Bluetooth Battery Reporting (BlueZ Experimental)",
-    )));
-    bluez_exp_lbl.add_css_class("nd-nav-title");
-    bluez_exp_lbl.set_halign(gtk4::Align::Start);
-    bluez_exp_lbl.set_hexpand(true);
-    configure_ellipsize(&bluez_exp_lbl, 44);
+    let bluez_exp_list = build_list();
+    let bluez_exp_row = build_list_row(
+        Some("battery-good-symbolic"),
+        tr(
+            loc,
+            "蓝牙电量报告 (BlueZ 实验协议)",
+            "Bluetooth Battery Reporting (BlueZ Experimental)",
+        ),
+        None,
+        false,
+    );
 
     let bluez_exp_badge = gtk4::Label::new(Some(tr(loc, "探测中…", "Probing...")));
     bluez_exp_badge.add_css_class("nd-badge");
@@ -143,7 +143,7 @@ pub(super) fn build_bluetooth_card(
         .valign(gtk4::Align::Center)
         .build();
     bluez_exp_switch.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
-        bluez_exp_lbl.upcast_ref(),
+        bluez_exp_row.title.upcast_ref(),
     ])]);
     set_pointer(&bluez_exp_switch);
 
@@ -161,14 +161,13 @@ pub(super) fn build_bluetooth_card(
         });
     }
 
-    bluez_exp_row.append(&bluez_exp_icon);
-    bluez_exp_row.append(&bluez_exp_lbl);
-    bluez_exp_row.append(&bluez_exp_badge);
-    bluez_exp_row.append(&bluez_exp_switch);
-    bluez_exp_row.append(&wireless_hub_btn);
-    bt_body.append(&bluez_exp_row);
+    bluez_exp_row.trailing.append(&bluez_exp_badge);
+    bluez_exp_row.trailing.append(&bluez_exp_switch);
+    bluez_exp_row.trailing.append(&wireless_hub_btn);
+    bluez_exp_list.append(&bluez_exp_row.root);
+    bt_body.append(&bluez_exp_list);
 
-    let bt_devices_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    let bt_devices_box = build_list();
     bt_body.append(&bt_devices_box);
 
     // Hold `render_bt_ui` in `render_bt_slot`, clear it on card destroy, and pass only `Weak`
@@ -761,11 +760,13 @@ fn rebuild_bt_devices(
     clear_box_children(container);
     if devices.is_empty() {
         let empty = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-        empty.add_css_class("nd-subcard");
+        empty.add_css_class("nd-row");
         let icon = safe_icon(
             Some("network-bluetooth-activated-symbolic"),
             "network-bluetooth-symbolic",
         );
+        icon.set_pixel_size(16);
+        icon.add_css_class("nd-nav-icon");
         let lbl = gtk4::Label::new(Some(tr(
             locale,
             "暂无已配对蓝牙外设。开启蓝牙开关并点击搜索外设即可连接无线耳机、手柄与键鼠。",
@@ -783,12 +784,14 @@ fn rebuild_bt_devices(
 
     for dev in devices {
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-        row.add_css_class("nd-subcard");
+        row.add_css_class("nd-row");
         if dev.connected {
             row.add_css_class("selected");
         }
 
         let icon = safe_icon(Some(&dev.icon), "network-bluetooth-symbolic");
+        icon.set_pixel_size(16);
+        icon.add_css_class("nd-nav-icon");
         let text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
         text_col.set_hexpand(true);
 
@@ -803,7 +806,7 @@ fn rebuild_bt_devices(
             }
         };
         let name_lbl = gtk4::Label::new(Some(&disp_name));
-        name_lbl.add_css_class("nd-nav-title");
+        name_lbl.add_css_class("nd-row-title");
         if !dev.name.trim().is_empty() {
             name_lbl.add_css_class("nd-user-content");
         }

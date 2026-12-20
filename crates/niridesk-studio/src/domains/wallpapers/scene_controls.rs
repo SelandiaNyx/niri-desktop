@@ -29,16 +29,16 @@ use niridesk_sys::{
 };
 
 use crate::domains::{
-    DomainCoordinator, build_section_card, confirm_destructive, configure_ellipsize,
-    make_pill_button, set_pill_active, set_pointer,
+    DomainCoordinator, build_group_label, build_list, build_list_row, build_section_card,
+    build_segmented, confirm_destructive, configure_ellipsize, make_pill_button, set_pill_active,
+    set_pointer,
 };
 use crate::i18n_helpers::localize_wallpaper_title;
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
 use super::{
     WallpaperDomainShared, build_fit_slider_card, build_toggle_subcard, fit_mode_label,
-    fit_mode_tooltip, resolve_primary_output_info, set_flow_children_unfocusable,
-    sync_audio_mute_visual,
+    fit_mode_tooltip, resolve_primary_output_info, sync_audio_mute_visual,
 };
 
 pub(super) fn build_display_fit_card(
@@ -79,132 +79,7 @@ pub(super) fn build_display_fit_card(
     let init_disp = initial.wallpaper_state.display.clone();
     let init_mode = init_disp.fit_mode();
 
-    let mode_row = gtk4::FlowBox::builder()
-        .selection_mode(gtk4::SelectionMode::None)
-        .min_children_per_line(1)
-        .max_children_per_line(6)
-        .column_spacing(6)
-        .row_spacing(6)
-        .homogeneous(false)
-        .hexpand(true)
-        .build();
-    let mode_lbl = gtk4::Label::new(Some(tr(loc, "默认适配模式", "Default Fit Mode")));
-    mode_lbl.add_css_class("nd-nav-title");
-    mode_lbl.set_valign(gtk4::Align::Center);
-    mode_row.insert(&mode_lbl, -1);
-
-    let global_mode_btns: Rc<RefCell<Vec<(WallpaperFitMode, gtk4::Button)>>> =
-        Rc::new(RefCell::new(Vec::new()));
-    for mode in WallpaperFitMode::ALL {
-        let btn = make_pill_button(fit_mode_label(mode, loc), mode == init_mode);
-        btn.set_tooltip_text(Some(fit_mode_tooltip(mode, loc)));
-        mode_row.insert(&btn, -1);
-        global_mode_btns.borrow_mut().push((mode, btn));
-    }
-    set_flow_children_unfocusable(&mode_row);
-    fit_body.append(&mode_row);
-
-    let mode_desc_lbl = gtk4::Label::new(Some(fit_mode_tooltip(init_mode, loc)));
-    mode_desc_lbl.add_css_class("nd-caption");
-    mode_desc_lbl.set_halign(gtk4::Align::Start);
-    mode_desc_lbl.set_wrap(true);
-    mode_desc_lbl.set_xalign(0.0);
-    fit_body.append(&mode_desc_lbl);
-
-    let global_sliders_hint = gtk4::Label::new(Some(tr(
-        loc,
-        "下方位置与缩放滑块作用于全部壁纸：",
-        "Applies to all wallpapers (global position & zoom):",
-    )));
-    global_sliders_hint.add_css_class("nd-caption");
-    global_sliders_hint.set_halign(gtk4::Align::Start);
-    fit_body.append(&global_sliders_hint);
-
-    let sliders_grid = gtk4::Grid::builder()
-        .column_spacing(12)
-        .row_spacing(8)
-        .column_homogeneous(true)
-        .hexpand(true)
-        .build();
-
-    let (ax_card, ax_scale, ax_val_lbl) = build_fit_slider_card(
-        tr(loc, "水平位置（左 / 中 / 右）", "Horizontal Position"),
-        -100.0,
-        100.0,
-        1.0,
-        (init_disp.clamped_align_x() * 100.0).round(),
-        format_signed_percent((init_disp.clamped_align_x() * 100.0).round() as i32),
-    );
-    ax_scale.add_mark(0.0, gtk4::PositionType::Bottom, Some("0%"));
-
-    let (ay_card, ay_scale, ay_val_lbl) = build_fit_slider_card(
-        tr(loc, "垂直位置（上 / 中 / 下）", "Vertical Position"),
-        -100.0,
-        100.0,
-        1.0,
-        (init_disp.clamped_align_y() * 100.0).round(),
-        format_signed_percent((init_disp.clamped_align_y() * 100.0).round() as i32),
-    );
-    ay_scale.add_mark(0.0, gtk4::PositionType::Bottom, Some("0%"));
-
-    let (zm_card, zm_scale, zm_val_lbl) = build_fit_slider_card(
-        tr(loc, "画面缩放比例", "Zoom Scale"),
-        50.0,
-        250.0,
-        5.0,
-        (init_disp.clamped_zoom() * 100.0).round(),
-        format!("{}%", (init_disp.clamped_zoom() * 100.0).round() as i32),
-    );
-    zm_scale.add_mark(100.0, gtk4::PositionType::Bottom, Some("100%"));
-
-    sliders_grid.attach(&ax_card, 0, 0, 1, 1);
-    sliders_grid.attach(&ay_card, 1, 0, 1, 1);
-    sliders_grid.attach(&zm_card, 2, 0, 1, 1);
-    fit_body.append(&sliders_grid);
-
-    let blur_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-    blur_row.add_css_class("nd-subcard");
-    let blur_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-    blur_col.set_hexpand(true);
-    let blur_title = gtk4::Label::new(Some(tr(
-        loc,
-        "留白区域模糊背景填充（静态壁纸）",
-        "Blurred Ambient Fill for Letterbox Bars (Static)",
-    )));
-    blur_title.add_css_class("nd-nav-title");
-    blur_title.set_halign(gtk4::Align::Start);
-    blur_title.set_wrap(true);
-    blur_title.set_xalign(0.0);
-    let blur_sub = gtk4::Label::new(Some(tr(
-        loc,
-        "当竖屏或非宽屏图片使用“完整显示 / 原始居中”时，用柔和 GPU 模糊延伸画面替代纯黑边。",
-        "Fill exposed margins on portrait or non-16:9 images with a soft GPU-blurred backdrop instead of solid dark bars.",
-    )));
-    blur_sub.add_css_class("nd-caption");
-    blur_sub.set_halign(gtk4::Align::Start);
-    blur_sub.set_wrap(true);
-    blur_sub.set_xalign(0.0);
-    blur_col.append(&blur_title);
-    blur_col.append(&blur_sub);
-
-    let blur_switch = gtk4::Switch::builder()
-        .active(init_disp.blur_backdrop)
-        .valign(gtk4::Align::Center)
-        .build();
-    blur_switch.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
-        blur_title.upcast_ref(),
-    ])]);
-    blur_switch.set_tooltip_text(Some(tr(
-        loc,
-        "在非全屏比例壁纸两侧填充模糊背景替代纯黑边",
-        "Fill non-16:9 margins with soft GPU-blurred backdrop instead of black bars",
-    )));
-    set_pointer(&blur_switch);
-    blur_row.append(&blur_col);
-    blur_row.append(&blur_switch);
-    fit_body.append(&blur_row);
-
-    // Debounced live display-prefs persister
+    // Debounced live display-prefs persister (defined before segmented controls)
     let display_sync_seq = Rc::new(Cell::new(0_u64));
     let persist_display_and_sync: Rc<dyn Fn(u64)> = {
         let rt = runtime.clone();
@@ -273,21 +148,115 @@ pub(super) fn build_display_fit_card(
         })
     };
 
-    for (mode, btn) in global_mode_btns.borrow().iter() {
-        let target_mode = *mode;
-        let all_m = Rc::clone(&global_mode_btns);
+    // Borderless `.nd-list` for Default Fit Mode + Blurred Ambient Fill
+    let fit_list = build_list();
+    let mode_list_row = build_list_row(
+        None,
+        tr(loc, "默认适配模式", "Default Fit Mode"),
+        Some(fit_mode_tooltip(init_mode, loc)),
+        false,
+    );
+    let mode_desc_lbl = mode_list_row
+        .subtitle
+        .clone()
+        .unwrap_or_else(|| gtk4::Label::new(None));
+    let mode_opts: Vec<(WallpaperFitMode, &str, Option<&str>)> = WallpaperFitMode::ALL
+        .iter()
+        .map(|&m| (m, fit_mode_label(m, loc), Some(fit_mode_tooltip(m, loc))))
+        .collect();
+    let mode_seg = {
         let st_ref = Rc::clone(&shared.wp_state);
-        let desc_lbl = mode_desc_lbl.clone();
+        let desc_lbl = mode_desc_lbl;
         let sync_fn = Rc::clone(&persist_display_and_sync);
-        btn.connect_clicked(move |_| {
-            for (m, b) in all_m.borrow().iter() {
-                set_pill_active(b, *m == target_mode);
-            }
+        build_segmented(&mode_opts, init_mode, move |target_mode| {
             st_ref.borrow_mut().display.mode = target_mode.as_str().to_string();
-            desc_lbl.set_text(fit_mode_tooltip(target_mode, loc));
+            let tip = fit_mode_tooltip(target_mode, loc);
+            desc_lbl.set_text(tip);
+            desc_lbl.set_tooltip_text(Some(tip));
             sync_fn(0);
-        });
-    }
+        })
+    };
+    mode_list_row.trailing.append(&mode_seg.container);
+    fit_list.append(&mode_list_row.root);
+
+    let blur_list_row = build_list_row(
+        None,
+        tr(
+            loc,
+            "留白区域模糊背景填充（静态壁纸）",
+            "Blurred Ambient Fill for Letterbox Bars (Static)",
+        ),
+        Some(tr(
+            loc,
+            "当竖屏或非宽屏图片使用“完整显示 / 原始居中”时，用柔和 GPU 模糊延伸画面替代纯黑边。",
+            "Fill exposed margins on portrait or non-16:9 images with a soft GPU-blurred backdrop instead of solid dark bars.",
+        )),
+        false,
+    );
+    let blur_switch = gtk4::Switch::builder()
+        .active(init_disp.blur_backdrop)
+        .valign(gtk4::Align::Center)
+        .build();
+    blur_switch.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+        blur_list_row.title.upcast_ref(),
+    ])]);
+    blur_switch.set_tooltip_text(Some(tr(
+        loc,
+        "在非全屏比例壁纸两侧填充模糊背景替代纯黑边",
+        "Fill non-16:9 margins with soft GPU-blurred backdrop instead of black bars",
+    )));
+    set_pointer(&blur_switch);
+    blur_list_row.trailing.append(&blur_switch);
+    fit_list.append(&blur_list_row.root);
+    fit_body.append(&fit_list);
+
+    fit_body.append(&build_group_label(tr(
+        loc,
+        "全局位置与缩放",
+        "Global Position & Zoom",
+    )));
+
+    let sliders_grid = gtk4::Grid::builder()
+        .column_spacing(10)
+        .row_spacing(8)
+        .column_homogeneous(true)
+        .hexpand(true)
+        .build();
+
+    let (ax_card, ax_scale, ax_val_lbl) = build_fit_slider_card(
+        tr(loc, "水平位置（左 / 中 / 右）", "Horizontal Position"),
+        -100.0,
+        100.0,
+        1.0,
+        (init_disp.clamped_align_x() * 100.0).round(),
+        format_signed_percent((init_disp.clamped_align_x() * 100.0).round() as i32),
+    );
+    ax_scale.add_mark(0.0, gtk4::PositionType::Bottom, Some("0%"));
+
+    let (ay_card, ay_scale, ay_val_lbl) = build_fit_slider_card(
+        tr(loc, "垂直位置（上 / 中 / 下）", "Vertical Position"),
+        -100.0,
+        100.0,
+        1.0,
+        (init_disp.clamped_align_y() * 100.0).round(),
+        format_signed_percent((init_disp.clamped_align_y() * 100.0).round() as i32),
+    );
+    ay_scale.add_mark(0.0, gtk4::PositionType::Bottom, Some("0%"));
+
+    let (zm_card, zm_scale, zm_val_lbl) = build_fit_slider_card(
+        tr(loc, "画面缩放比例", "Zoom Scale"),
+        50.0,
+        250.0,
+        5.0,
+        (init_disp.clamped_zoom() * 100.0).round(),
+        format!("{}%", (init_disp.clamped_zoom() * 100.0).round() as i32),
+    );
+    zm_scale.add_mark(100.0, gtk4::PositionType::Bottom, Some("100%"));
+
+    sliders_grid.attach(&ax_card, 0, 0, 1, 1);
+    sliders_grid.attach(&ay_card, 1, 0, 1, 1);
+    sliders_grid.attach(&zm_card, 2, 0, 1, 1);
+    fit_body.append(&sliders_grid);
 
     let suppress_slider_sync = Rc::new(Cell::new(false));
     {
@@ -426,198 +395,6 @@ pub(super) fn build_scene_engine_card(
         scene_body.append(&preview_notice);
     }
 
-    // Layer toggle + FPS pills row
-    let engine_top_row = gtk4::FlowBox::builder()
-        .selection_mode(gtk4::SelectionMode::None)
-        .min_children_per_line(1)
-        .max_children_per_line(2)
-        .column_spacing(12)
-        .row_spacing(6)
-        .homogeneous(false)
-        .hexpand(true)
-        .build();
-    let layer_group = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let layer_lbl = gtk4::Label::new(Some(tr(loc, "渲染层级", "Layer")));
-    layer_lbl.add_css_class("nd-caption");
-    layer_group.append(&layer_lbl);
-
-    let layer_bottom_btn = make_pill_button(
-        tr(loc, "底部交互层（支持 X-Ray）", "Bottom (X-Ray Input)"),
-        init_layer_is_bottom,
-    );
-    let layer_bg_btn = make_pill_button(
-        tr(loc, "背景概览层", "Background (Overview)"),
-        !init_layer_is_bottom,
-    );
-    layer_group.append(&layer_bottom_btn);
-    layer_group.append(&layer_bg_btn);
-
-    let fps_group = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let fps_lbl = gtk4::Label::new(Some(tr(loc, "帧率上限", "Target FPS")));
-    fps_lbl.add_css_class("nd-caption");
-    fps_group.append(&fps_lbl);
-
-    let fps_choices: [u32; 5] = [30, 60, 120, 144, 160];
-    let fps_btns: Rc<RefCell<Vec<(u32, gtk4::Button)>>> = Rc::new(RefCell::new(Vec::new()));
-    for fps in fps_choices {
-        let b = make_pill_button(&format!("{fps} FPS"), init_eng.fps == fps);
-        b.add_css_class("nd-tabular");
-        fps_group.append(&b);
-        fps_btns.borrow_mut().push((fps, b));
-    }
-    fps_group.set_sensitive(lwe_installed);
-    layer_group.set_sensitive(lwe_installed || shared.backends.has_video_backend());
-    engine_top_row.insert(&layer_group, -1);
-    engine_top_row.insert(&fps_group, -1);
-    set_flow_children_unfocusable(&engine_top_row);
-    scene_body.append(&engine_top_row);
-
-    // Playback Speed (0.25x..2.00x) + Wallpaper Audio Volume (0%..100%) & Mute
-    let playback_audio_grid = gtk4::Grid::builder()
-        .column_spacing(12)
-        .row_spacing(8)
-        .column_homogeneous(true)
-        .hexpand(true)
-        .build();
-
-    let init_speed = if init_eng.speed.is_finite() {
-        init_eng.speed.clamp(0.25, 2.0)
-    } else {
-        1.0
-    };
-    let (speed_card, speed_scale, speed_val_lbl) = build_fit_slider_card(
-        tr(loc, "壁纸播放速率", "Playback Speed"),
-        0.25,
-        2.0,
-        0.05,
-        init_speed,
-        format!("{init_speed:.2}×"),
-    );
-    speed_scale.add_mark(1.0, gtk4::PositionType::Bottom, Some("1.0×"));
-    if let Some(top_row) = speed_card.first_child()
-        && let Ok(top_box) = top_row.downcast::<gtk4::Box>()
-    {
-        let reset_spd_btn = gtk4::Button::with_label(tr(loc, "重置", "Reset"));
-        reset_spd_btn.add_css_class("nd-pill-btn");
-        set_pointer(&reset_spd_btn);
-        let spd_s = speed_scale.clone();
-        reset_spd_btn.connect_clicked(move |_| {
-            spd_s.set_value(1.0);
-        });
-        top_box.append(&reset_spd_btn);
-    }
-
-    let init_audio = initial.wallpaper_state.audio.clone();
-    let audio_card = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-    audio_card.add_css_class("nd-subcard");
-    audio_card.set_hexpand(true);
-    let audio_top = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let audio_title = gtk4::Label::new(Some(tr(loc, "壁纸音频音量", "Wallpaper Audio Volume")));
-    audio_title.add_css_class("nd-caption");
-    audio_title.set_halign(gtk4::Align::Start);
-    audio_title.set_hexpand(true);
-    let audio_vol_lbl = gtk4::Label::new(Some(&format!("{}%", init_audio.volume.min(100))));
-    audio_vol_lbl.add_css_class("nd-badge");
-    audio_vol_lbl.add_css_class("nd-tabular");
-    let audio_mute_lbl = gtk4::Label::new(Some(tr(loc, "静音", "Mute")));
-    audio_mute_lbl.add_css_class("nd-caption");
-    let audio_mute_sw = gtk4::Switch::builder()
-        .active(init_audio.muted)
-        .valign(gtk4::Align::Center)
-        .build();
-    audio_mute_sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
-        audio_mute_lbl.upcast_ref(),
-    ])]);
-    set_pointer(&audio_mute_sw);
-    audio_top.append(&audio_title);
-    audio_top.append(&audio_vol_lbl);
-    audio_top.append(&audio_mute_lbl);
-    audio_top.append(&audio_mute_sw);
-
-    let audio_adj =
-        gtk4::Adjustment::new(f64::from(init_audio.volume.min(100)), 0.0, 100.0, 5.0, 10.0, 0.0);
-    let audio_scale = gtk4::Scale::new(gtk4::Orientation::Horizontal, Some(&audio_adj));
-    audio_scale.add_css_class("nd-tactile-slider");
-    audio_scale.set_draw_value(false);
-    audio_scale.set_hexpand(true);
-    audio_scale.update_property(&[gtk4::accessible::Property::Label(tr(
-        loc,
-        "壁纸音频音量滑块",
-        "Wallpaper audio volume slider",
-    ))]);
-    set_pointer(&audio_scale);
-    sync_audio_mute_visual(&audio_scale, &audio_vol_lbl, init_audio.muted);
-    audio_card.append(&audio_top);
-    audio_card.append(&audio_scale);
-
-    playback_audio_grid.attach(&speed_card, 0, 0, 1, 1);
-    playback_audio_grid.attach(&audio_card, 1, 0, 1, 1);
-    scene_body.append(&playback_audio_grid);
-
-    // Interactive switches: Mouse (X-Ray / eye tracking), Parallax, Particles
-    let eng_switches_grid = gtk4::Grid::builder()
-        .column_spacing(10)
-        .row_spacing(8)
-        .column_homogeneous(true)
-        .hexpand(true)
-        .build();
-
-    let (mouse_card, mouse_switch) = build_toggle_subcard(
-        tr(loc, "鼠标交互（X-Ray / 眼动）", "Mouse Input (X-Ray / Eye)"),
-        tr(
-            loc,
-            "将桌面光标坐标传递给动态场景",
-            "Forward pointer motion to live scenes",
-        ),
-        init_eng.mouse,
-    );
-    let (parallax_card, parallax_switch) = build_toggle_subcard(
-        tr(loc, "视差效果", "Depth Parallax"),
-        tr(
-            loc,
-            "随光标轻微平移多层景深画面",
-            "Shift depth layers with cursor offset",
-        ),
-        init_eng.parallax,
-    );
-    let (particles_card, particles_switch) = build_toggle_subcard(
-        tr(loc, "粒子特效", "Particle Effects"),
-        tr(
-            loc,
-            "渲染花瓣、光点、雪花等动态粒子",
-            "Render petals, glow dust, and snow particles",
-        ),
-        init_eng.particles,
-    );
-    eng_switches_grid.attach(&mouse_card, 0, 0, 1, 1);
-    eng_switches_grid.attach(&parallax_card, 1, 0, 1, 1);
-    eng_switches_grid.attach(&particles_card, 2, 0, 1, 1);
-    eng_switches_grid.set_sensitive(lwe_installed);
-    scene_body.append(&eng_switches_grid);
-
-    // Per-scene dynamic `project.json` properties container
-    let scene_props_hdr_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let scene_props_hdr = gtk4::Label::new(Some(tr(
-        loc,
-        "当前选中场景自定义属性",
-        "Selected Scene Properties",
-    )));
-    scene_props_hdr.add_css_class("nd-nav-title");
-    scene_props_hdr.set_halign(gtk4::Align::Start);
-    scene_props_hdr_row.append(&scene_props_hdr);
-
-    let scene_props_item_badge = gtk4::Label::new(None);
-    scene_props_item_badge.add_css_class("nd-badge");
-    scene_props_item_badge.add_css_class("nd-user-content");
-    scene_props_item_badge.set_visible(false);
-    scene_props_hdr_row.append(&scene_props_item_badge);
-    scene_body.append(&scene_props_hdr_row);
-
-    let scene_props_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    scene_props_box.set_hexpand(true);
-    scene_props_box.set_sensitive(lwe_installed);
-    scene_body.append(&scene_props_box);
-
     // Debounced live scene-engine & `scene_properties` persister + IPC reload
     let scene_sync_seq = Rc::new(Cell::new(0_u64));
     let persist_scene_and_sync: Rc<dyn Fn(u64)> = {
@@ -695,44 +472,206 @@ pub(super) fn build_scene_engine_card(
         })
     };
 
-    // Wire engine layer pills, FPS pills, speed slider, audio controls, and interactive switches
-    {
+    // Borderless `.nd-list` for Render Layer + Target FPS segmented controls
+    let engine_list = build_list();
+
+    let layer_row = build_list_row(
+        None,
+        tr(loc, "渲染层级", "Render Layer"),
+        Some(tr(
+            loc,
+            "底部交互层支持 X-Ray 光标交互，背景概览层在多工作区概览中保持显示。",
+            "Bottom layer enables X-Ray pointer input; Background remains visible in Niri overview.",
+        )),
+        false,
+    );
+    let layer_opts: [(bool, &str, Option<&str>); 2] = [
+        (true, tr(loc, "底部交互层", "Bottom"), Some(tr(loc, "支持 X-Ray 鼠标交互", "Enables X-Ray pointer input"))),
+        (false, tr(loc, "背景概览层", "Background"), Some(tr(loc, "在概览视图中常驻显示", "Visible during overview"))),
+    ];
+    let layer_seg = {
         let st_ref = Rc::clone(&shared.wp_state);
-        let b_bot = layer_bottom_btn.clone();
-        let b_bg = layer_bg_btn.clone();
         let sync_fn = Rc::clone(&persist_scene_and_sync);
-        layer_bottom_btn.connect_clicked(move |_| {
-            set_pill_active(&b_bot, true);
-            set_pill_active(&b_bg, false);
-            st_ref.borrow_mut().engine.layer = "bottom".to_string();
+        build_segmented(&layer_opts, init_layer_is_bottom, move |is_bottom| {
+            st_ref.borrow_mut().engine.layer = if is_bottom {
+                "bottom".to_string()
+            } else {
+                "background".to_string()
+            };
             sync_fn(0);
-        });
-    }
-    {
+        })
+    };
+    layer_seg.set_sensitive(lwe_installed || shared.backends.has_video_backend());
+    layer_row.trailing.append(&layer_seg.container);
+    engine_list.append(&layer_row.root);
+
+    let fps_row = build_list_row(
+        None,
+        tr(loc, "目标帧率上限", "Target FPS Limit"),
+        None,
+        false,
+    );
+    let fps_choices: [u32; 5] = [30, 60, 120, 144, 160];
+    let fps_labels: Vec<String> = fps_choices.iter().map(|f| format!("{f}")).collect();
+    let fps_opts: Vec<(u32, &str, Option<&str>)> = fps_choices
+        .iter()
+        .zip(fps_labels.iter())
+        .map(|(&f, l)| (f, l.as_str(), None))
+        .collect();
+    let fps_seg = {
         let st_ref = Rc::clone(&shared.wp_state);
-        let b_bot = layer_bottom_btn.clone();
-        let b_bg = layer_bg_btn.clone();
         let sync_fn = Rc::clone(&persist_scene_and_sync);
-        layer_bg_btn.connect_clicked(move |_| {
-            set_pill_active(&b_bot, false);
-            set_pill_active(&b_bg, true);
-            st_ref.borrow_mut().engine.layer = "background".to_string();
-            sync_fn(0);
-        });
-    }
-    for (fps, btn) in fps_btns.borrow().iter() {
-        let target_fps = *fps;
-        let all_f = Rc::clone(&fps_btns);
-        let st_ref = Rc::clone(&shared.wp_state);
-        let sync_fn = Rc::clone(&persist_scene_and_sync);
-        btn.connect_clicked(move |_| {
-            for (f, b) in all_f.borrow().iter() {
-                set_pill_active(b, *f == target_fps);
-            }
+        build_segmented(&fps_opts, init_eng.fps, move |target_fps| {
             st_ref.borrow_mut().engine.fps = target_fps;
             sync_fn(0);
+        })
+    };
+    fps_seg.container.add_css_class("nd-tabular");
+    fps_seg.set_sensitive(lwe_installed);
+    fps_row.trailing.append(&fps_seg.container);
+    engine_list.append(&fps_row.root);
+    scene_body.append(&engine_list);
+
+    // Playback Speed (0.25x..2.00x) + Wallpaper Audio Volume (0%..100%) & Mute
+    let playback_audio_grid = gtk4::Grid::builder()
+        .column_spacing(10)
+        .row_spacing(8)
+        .column_homogeneous(true)
+        .hexpand(true)
+        .build();
+
+    let init_speed = if init_eng.speed.is_finite() {
+        init_eng.speed.clamp(0.25, 2.0)
+    } else {
+        1.0
+    };
+    let (speed_card, speed_scale, speed_val_lbl) = build_fit_slider_card(
+        tr(loc, "壁纸播放速率", "Playback Speed"),
+        0.25,
+        2.0,
+        0.05,
+        init_speed,
+        format!("{init_speed:.2}×"),
+    );
+    speed_scale.add_mark(1.0, gtk4::PositionType::Bottom, Some("1.0×"));
+    if let Some(top_row) = speed_card.first_child()
+        && let Ok(top_box) = top_row.downcast::<gtk4::Box>()
+    {
+        let reset_spd_btn = gtk4::Button::with_label(tr(loc, "重置", "Reset"));
+        reset_spd_btn.add_css_class("nd-pill-btn");
+        set_pointer(&reset_spd_btn);
+        let spd_s = speed_scale.clone();
+        reset_spd_btn.connect_clicked(move |_| {
+            spd_s.set_value(1.0);
         });
+        top_box.append(&reset_spd_btn);
     }
+
+    let init_audio = initial.wallpaper_state.audio.clone();
+    let audio_card = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    audio_card.add_css_class("nd-inset");
+    audio_card.set_hexpand(true);
+    let audio_top = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let audio_title = gtk4::Label::new(Some(tr(loc, "壁纸音频音量", "Wallpaper Audio Volume")));
+    audio_title.add_css_class("nd-caption");
+    audio_title.set_halign(gtk4::Align::Start);
+    audio_title.set_hexpand(true);
+    let audio_vol_lbl = gtk4::Label::new(Some(&format!("{}%", init_audio.volume.min(100))));
+    audio_vol_lbl.add_css_class("nd-badge");
+    audio_vol_lbl.add_css_class("nd-tabular");
+    let audio_mute_lbl = gtk4::Label::new(Some(tr(loc, "静音", "Mute")));
+    audio_mute_lbl.add_css_class("nd-caption");
+    let audio_mute_sw = gtk4::Switch::builder()
+        .active(init_audio.muted)
+        .valign(gtk4::Align::Center)
+        .build();
+    audio_mute_sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+        audio_mute_lbl.upcast_ref(),
+    ])]);
+    set_pointer(&audio_mute_sw);
+    audio_top.append(&audio_title);
+    audio_top.append(&audio_vol_lbl);
+    audio_top.append(&audio_mute_lbl);
+    audio_top.append(&audio_mute_sw);
+
+    let audio_adj =
+        gtk4::Adjustment::new(f64::from(init_audio.volume.min(100)), 0.0, 100.0, 5.0, 10.0, 0.0);
+    let audio_scale = gtk4::Scale::new(gtk4::Orientation::Horizontal, Some(&audio_adj));
+    audio_scale.add_css_class("nd-tactile-slider");
+    audio_scale.set_draw_value(false);
+    audio_scale.set_hexpand(true);
+    audio_scale.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "壁纸音频音量滑块",
+        "Wallpaper audio volume slider",
+    ))]);
+    set_pointer(&audio_scale);
+    sync_audio_mute_visual(&audio_scale, &audio_vol_lbl, init_audio.muted);
+    audio_card.append(&audio_top);
+    audio_card.append(&audio_scale);
+
+    playback_audio_grid.attach(&speed_card, 0, 0, 1, 1);
+    playback_audio_grid.attach(&audio_card, 1, 0, 1, 1);
+    scene_body.append(&playback_audio_grid);
+
+    // Interactive switches consolidated into a single borderless `.nd-list`
+    let eng_switches_list = build_list();
+    let (mouse_card, mouse_switch) = build_toggle_subcard(
+        tr(loc, "鼠标交互（X-Ray / 眼动）", "Mouse Input (X-Ray / Eye)"),
+        tr(
+            loc,
+            "将桌面光标坐标传递给动态场景",
+            "Forward pointer motion to live scenes",
+        ),
+        init_eng.mouse,
+    );
+    let (parallax_card, parallax_switch) = build_toggle_subcard(
+        tr(loc, "视差效果", "Depth Parallax"),
+        tr(
+            loc,
+            "随光标轻微平移多层景深画面",
+            "Shift depth layers with cursor offset",
+        ),
+        init_eng.parallax,
+    );
+    let (particles_card, particles_switch) = build_toggle_subcard(
+        tr(loc, "粒子特效", "Particle Effects"),
+        tr(
+            loc,
+            "渲染花瓣、光点、雪花等动态粒子",
+            "Render petals, glow dust, and snow particles",
+        ),
+        init_eng.particles,
+    );
+    eng_switches_list.append(&mouse_card);
+    eng_switches_list.append(&parallax_card);
+    eng_switches_list.append(&particles_card);
+    eng_switches_list.set_sensitive(lwe_installed);
+    scene_body.append(&eng_switches_list);
+
+    // Per-scene dynamic `project.json` properties container
+    let scene_props_hdr_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let scene_props_hdr = build_group_label(tr(
+        loc,
+        "当前选中场景自定义属性",
+        "Selected Scene Properties",
+    ));
+    scene_props_hdr.set_valign(gtk4::Align::Center);
+    scene_props_hdr_row.append(&scene_props_hdr);
+
+    let scene_props_item_badge = gtk4::Label::new(None);
+    scene_props_item_badge.add_css_class("nd-badge");
+    scene_props_item_badge.add_css_class("nd-user-content");
+    scene_props_item_badge.set_visible(false);
+    scene_props_hdr_row.append(&scene_props_item_badge);
+    scene_body.append(&scene_props_hdr_row);
+
+    let scene_props_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    scene_props_box.set_hexpand(true);
+    scene_props_box.set_sensitive(lwe_installed);
+    scene_body.append(&scene_props_box);
+
+    // Wire speed slider, audio controls, and interactive switches
     {
         let st_ref = Rc::clone(&shared.wp_state);
         let lbl = speed_val_lbl;
@@ -989,10 +928,10 @@ pub(super) fn build_scene_engine_card(
                             matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
                         });
                         let card = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-                        card.add_css_class("nd-subcard");
+                        card.add_css_class("nd-inset");
                         card.set_hexpand(true);
                         let lbl = gtk4::Label::new(Some(&label_text));
-                        lbl.add_css_class("nd-nav-title");
+                        lbl.add_css_class("nd-row-title");
                         if !is_scheme {
                             lbl.add_css_class("nd-user-content");
                         }
@@ -1075,10 +1014,10 @@ pub(super) fn build_scene_engine_card(
                     ScenePropertyKind::Combo { default, options } => {
                         let cur = saved_val.unwrap_or(default);
                         let card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-                        card.add_css_class("nd-subcard");
+                        card.add_css_class("nd-inset");
                         card.set_hexpand(true);
                         let lbl = gtk4::Label::new(Some(&label_text));
-                        lbl.add_css_class("nd-nav-title");
+                        lbl.add_css_class("nd-row-title");
                         if !is_scheme {
                             lbl.add_css_class("nd-user-content");
                         }
@@ -1124,7 +1063,7 @@ pub(super) fn build_scene_engine_card(
                     ScenePropertyKind::Color { default } => {
                         let cur = saved_val.unwrap_or(default);
                         let card = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-                        card.add_css_class("nd-subcard");
+                        card.add_css_class("nd-inset");
                         card.set_hexpand(true);
 
                         let rgb_state = Rc::new(Cell::new(parse_lwe_rgb_tuple(&cur)));
@@ -1233,7 +1172,7 @@ pub(super) fn build_scene_engine_card(
                     ScenePropertyKind::Text { default } => {
                         let cur = saved_val.unwrap_or(default);
                         let card = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-                        card.add_css_class("nd-subcard");
+                        card.add_css_class("nd-inset");
                         card.set_hexpand(true);
                         let lbl = gtk4::Label::new(Some(&label_text));
                         lbl.add_css_class("nd-caption");

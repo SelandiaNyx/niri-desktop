@@ -30,8 +30,9 @@ use niridesk_sys::{
 };
 
 use crate::domains::{
-    BadgeKind, DomainCoordinator, build_section_card, clear_box_children, configure_ellipsize,
-    make_pill_button, score_search_match, set_badge_state, set_pill_active, set_pointer,
+    BadgeKind, DomainCoordinator, build_disclosure, build_group_label, build_list,
+    build_section_card, clear_box_children, configure_ellipsize, make_pill_button,
+    score_search_match, set_badge_state, set_pill_active, set_pointer,
 };
 use crate::runtime::StudioRuntime;
 
@@ -227,22 +228,18 @@ pub fn build_device_tree_card(
         .hexpand(true)
         .child(&preview_lbl)
         .build();
-    preview_scroller.add_css_class("nd-subcard");
+    preview_scroller.add_css_class("nd-inset");
 
-    let preview_expander = gtk4::Expander::builder()
-        .label(tr(
-            loc,
-            "预览脱敏诊断报告",
-            "Preview Sanitized Diagnostic Report",
-        ))
-        .expanded(false)
-        .child(&preview_scroller)
-        .build();
-    set_pointer(&preview_expander);
+    let preview_expander = build_disclosure(
+        tr(loc, "预览脱敏诊断报告", "Preview Sanitized Diagnostic Report"),
+        None,
+        false,
+        &preview_scroller,
+    );
     body.append(&preview_expander);
 
     // Scrollable device tree list
-    let list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    let list_box = build_list();
     let loading_lbl = gtk4::Label::new(Some(tr(
         loc,
         "正在后台扫描 PCIe / IOMMU 与 USB 硬件设备树…",
@@ -327,14 +324,13 @@ pub fn build_device_tree_card(
 
             if filt.includes_pcie() && !matched_pcie.is_empty() {
                 let pcie_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-                pcie_hdr.set_margin_top(2);
-                let h_lbl = gtk4::Label::new(Some(tr(
+                pcie_hdr.add_css_class("nd-row");
+                pcie_hdr.add_css_class("compact");
+                let h_lbl = build_group_label(tr(
                     loc,
                     "PCIe 与 IOMMU 设备",
                     "PCIe & IOMMU Devices",
-                )));
-                h_lbl.add_css_class("nd-nav-title");
-                h_lbl.set_halign(gtk4::Align::Start);
+                ));
                 h_lbl.set_hexpand(true);
 
                 let h_cnt = gtk4::Label::new(Some(&match loc {
@@ -349,11 +345,12 @@ pub fn build_device_tree_card(
 
                 for dev in matched_pcie {
                     let row = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-                    row.add_css_class("nd-stream-row");
+                    row.add_css_class("nd-row");
+                    row.add_css_class("compact");
 
                     let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
                     let dev_lbl = gtk4::Label::new(Some(&dev.device_name));
-                    dev_lbl.add_css_class("nd-nav-title");
+                    dev_lbl.add_css_class("nd-row-title");
                     dev_lbl.add_css_class("nd-user-content");
                     dev_lbl.set_halign(gtk4::Align::Start);
                     dev_lbl.set_hexpand(true);
@@ -431,14 +428,7 @@ pub fn build_device_tree_card(
 
             if filt.includes_usb() && !matched_usb.is_empty() {
                 let usb_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-                usb_hdr.set_margin_top(6);
-                let h_lbl = gtk4::Label::new(Some(tr(
-                    loc,
-                    "USB 拓扑与传输速率",
-                    "USB Topology & Bus Speeds",
-                )));
-                h_lbl.add_css_class("nd-nav-title");
-                h_lbl.set_halign(gtk4::Align::Start);
+                let h_lbl = build_group_label(tr(loc, "USB 拓扑与传输速率", "USB Topology & Bus Speeds"));
                 h_lbl.set_hexpand(true);
 
                 let h_cnt = gtk4::Label::new(Some(&match loc {
@@ -447,20 +437,23 @@ pub fn build_device_tree_card(
                 }));
                 h_cnt.add_css_class("nd-badge");
                 h_cnt.add_css_class("nd-tabular");
+                usb_hdr.add_css_class("nd-row");
+                usb_hdr.add_css_class("compact");
                 usb_hdr.append(&h_lbl);
                 usb_hdr.append(&h_cnt);
                 lb.append(&usb_hdr);
 
                 for usb in matched_usb {
                     let row = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-                    row.add_css_class("nd-stream-row");
+                    row.add_css_class("nd-row");
+                    row.add_css_class("compact");
 
                     let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
                     let title_lbl = gtk4::Label::new(Some(&format!(
                         "{} · {}",
                         usb.manufacturer, usb.product_name
                     )));
-                    title_lbl.add_css_class("nd-nav-title");
+                    title_lbl.add_css_class("nd-row-title");
                     title_lbl.add_css_class("nd-user-content");
                     title_lbl.set_halign(gtk4::Align::Start);
                     title_lbl.set_hexpand(true);

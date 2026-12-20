@@ -46,8 +46,8 @@ use niridesk_sys::{
 };
 
 use crate::domains::{
-    BadgeKind, DomainCoordinator, SubtabSpec, SubtabSwitchFn, build_domain_hero,
-    build_subtab_workspace, configure_ellipsize, create_subtab_scroller, set_pointer,
+    BadgeKind, DomainCoordinator, SubtabSpec, SubtabSwitchFn, build_domain_frame, build_list_row,
+    create_subtab_scroller, set_pointer,
 };
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
@@ -291,47 +291,11 @@ pub fn build_wallpapers_domain(
 ) -> gtk4::ScrolledWindow {
     let loc = runtime.theme_state.borrow().locale;
 
-    let outer_scroller = gtk4::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk4::PolicyType::Never)
-        .vscrollbar_policy(gtk4::PolicyType::Never)
-        .hexpand(true)
-        .vexpand(true)
-        .build();
-    outer_scroller.add_css_class("nd-studio-viewport");
-
-    let outer_box = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
-    outer_box.set_hexpand(true);
-    outer_box.set_vexpand(true);
-    outer_box.set_margin_top(16);
-    outer_box.set_margin_start(20);
-    outer_box.set_margin_end(20);
-
-    let outer_clamp = libadwaita::Clamp::builder()
-        .maximum_size(1180)
-        .tightening_threshold(880)
-        .hexpand(true)
-        .vexpand(true)
-        .child(&outer_box)
-        .build();
-    outer_scroller.set_child(Some(&outer_clamp));
-
     let total_count = initial.wallpaper_library.items.len();
     let hero_badge_txt = match loc {
         UiLocale::ZhCn => format!("壁纸库 {total_count} 项"),
         UiLocale::EnUs => format!("{total_count} Items"),
     };
-
-    let (hero, hero_badge) = build_domain_hero(
-        tr(loc, "桌面背景与动态工坊", "BACKDROP & WORKSHOP"),
-        tr(loc, "壁纸与创意工坊", "Wallpapers & Workshop"),
-        tr(
-            loc,
-            "管理高清静态壁纸、niridesk-wallpaperd 硬件加速视频壁纸、Steam 创意工坊作品、多屏独立分配与智能暂停策略。",
-            "Manage static backdrops, niridesk-wallpaperd GPU video wallpapers, Steam Workshop 431960 items, per-display assignment, and smart policies.",
-        ),
-        &hero_badge_txt,
-    );
-    outer_box.append(&hero);
 
     let (gal_scroller, gal_page) = create_subtab_scroller();
     let (scene_scroller, scene_page) = create_subtab_scroller();
@@ -365,9 +329,10 @@ pub fn build_wallpapers_domain(
             out_scroller.clone().upcast::<gtk4::Widget>(),
         ),
     ];
-    let pane = build_subtab_workspace(&subtabs);
-    coord.bind_stack_motion(&pane.stack);
-    outer_box.append(&pane.container);
+    let frame = build_domain_frame(&hero_badge_txt, &subtabs, coord);
+    let outer_scroller = frame.outer_scroller;
+    let pane = frame.pane;
+    let hero_badge = frame.status_badge;
 
     let shared = WallpaperDomainShared::new(initial, hero_badge, Rc::clone(&pane.switch_to));
 
@@ -452,41 +417,31 @@ pub(super) fn set_flow_children_unfocusable(flow: &gtk4::FlowBox) {
     }
 }
 
+/// Build a borderless `.nd-row` switch row for inclusion inside a [`crate::domains::build_list`].
 pub(super) fn build_toggle_subcard(
     title: &str,
     subtitle: &str,
     active: bool,
 ) -> (gtk4::Box, gtk4::Switch) {
-    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    row.add_css_class("nd-subcard");
-    row.set_hexpand(true);
-    let col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-    col.set_hexpand(true);
-    let t_lbl = gtk4::Label::new(Some(title));
-    t_lbl.add_css_class("nd-nav-title");
-    t_lbl.set_halign(gtk4::Align::Start);
-    configure_ellipsize(&t_lbl, 28);
-    let s_lbl = gtk4::Label::new(Some(subtitle));
-    s_lbl.add_css_class("nd-caption");
-    s_lbl.set_halign(gtk4::Align::Start);
-    s_lbl.set_wrap(true);
-    s_lbl.set_xalign(0.0);
-    col.append(&t_lbl);
-    col.append(&s_lbl);
+    let row = build_list_row(None, title, Some(subtitle), false);
     let sw = gtk4::Switch::builder()
         .active(active)
         .valign(gtk4::Align::Center)
         .build();
     sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
-        t_lbl.upcast_ref(),
+        row.title.upcast_ref(),
     ])]);
     sw.set_tooltip_text(Some(subtitle));
     set_pointer(&sw);
-    row.append(&col);
-    row.append(&sw);
-    (row, sw)
+    row.trailing.append(&sw);
+    let root_box = row
+        .root
+        .downcast::<gtk4::Box>()
+        .expect("non-activatable ListRow root is always a gtk4::Box");
+    (root_box, sw)
 }
 
+/// Build a borderless recessed `.nd-inset` slider cell for 2/3-column slider grids.
 pub(super) fn build_fit_slider_card(
     title: &str,
     min: f64,
@@ -496,7 +451,7 @@ pub(super) fn build_fit_slider_card(
     initial_badge: String,
 ) -> (gtk4::Box, gtk4::Scale, gtk4::Label) {
     let card = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-    card.add_css_class("nd-subcard");
+    card.add_css_class("nd-inset");
     card.set_hexpand(true);
 
     let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);

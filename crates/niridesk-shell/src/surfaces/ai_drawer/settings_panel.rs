@@ -68,7 +68,7 @@ impl AiSettingsPanel {
         let save_notice_until: Rc<Cell<Option<std::time::Instant>>> = Rc::new(Cell::new(None));
 
         let status_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        status_row.add_css_class("nd-bento-card");
+        status_row.add_css_class("nd-ai-status-strip");
         let provider_status_label =
             gtk4::Label::new(Some(tr(loc, "推理服务：Ollama", "Provider: Ollama")));
         provider_status_label.add_css_class("nd-caption");

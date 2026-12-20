@@ -32,8 +32,9 @@ use niridesk_sys::{
 };
 
 use crate::domains::{
-    BadgeKind, DomainCoordinator, build_section_card, clear_box_children, confirm_destructive,
-    configure_ellipsize, make_pill_button, set_badge_state, set_pill_active, set_pointer,
+    BadgeKind, DomainCoordinator, build_disclosure, build_list, build_section_card,
+    clear_box_children, confirm_destructive, configure_ellipsize, make_pill_button,
+    set_badge_state, set_pill_active, set_pointer,
 };
 use crate::i18n_helpers::{localize_systemd_description, localize_systemd_unit_label};
 use crate::runtime::{StudioInitialData, StudioRuntime};
@@ -741,9 +742,11 @@ fn populate_systemd_rows(
     }
 
     const MAX_VISIBLE_UNITS: usize = 28;
+    let units_list = build_list();
     for svc in services.iter().take(MAX_VISIBLE_UNITS) {
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        row.add_css_class("nd-subcard");
+        row.add_css_class("nd-row");
+        row.add_css_class("compact");
 
         let col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
         col.set_hexpand(true);
@@ -751,7 +754,7 @@ fn populate_systemd_rows(
         let hdr_line = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         let unit_disp = localize_systemd_unit_label(&svc.unit, locale);
         let u_lbl = gtk4::Label::new(Some(&unit_disp));
-        u_lbl.add_css_class("nd-nav-title");
+        u_lbl.add_css_class("nd-row-title");
         u_lbl.add_css_class("nd-user-content");
         u_lbl.set_halign(gtk4::Align::Start);
         u_lbl.set_tooltip_text(Some(&svc.unit));
@@ -884,8 +887,9 @@ fn populate_systemd_rows(
         actions_strip.append(&def_btn);
 
         row.append(&actions_strip);
-        container.append(&row);
+        units_list.append(&row);
     }
+    container.append(&units_list);
 
     if services.len() > MAX_VISIBLE_UNITS {
         let extra = services.len() - MAX_VISIBLE_UNITS;
@@ -1258,7 +1262,7 @@ fn populate_boot_profile_ui(
 
         for (stage_lbl, stage_ms) in &active_stages {
             let pane = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-            pane.add_css_class("nd-subcard");
+            pane.add_css_class("nd-tile");
 
             let hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
             let k_lbl = gtk4::Label::new(Some(stage_lbl));
@@ -1301,15 +1305,6 @@ fn populate_boot_profile_ui(
         return;
     }
 
-    let sub_hdr = gtk4::Label::new(Some(tr(
-        locale,
-        "启动耗时前十服务单元",
-        "Top 10 Slowest Startup Units",
-    )));
-    sub_hdr.add_css_class("nd-overline");
-    sub_hdr.set_halign(gtk4::Align::Start);
-    container.append(&sub_hdr);
-
     let max_ms = top_units
         .iter()
         .map(|e| e.duration_ms)
@@ -1317,14 +1312,25 @@ fn populate_boot_profile_ui(
         .unwrap_or(1)
         .max(1);
 
-    let list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 5);
+    let list_box = build_list();
+    let blame_disc = build_disclosure(
+        tr(
+            locale,
+            "展开启动耗时前十服务单元",
+            "Top 10 Slowest Startup Units",
+        ),
+        None,
+        false,
+        &list_box,
+    );
     for entry in top_units {
         let row = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-        row.add_css_class("nd-subcard");
+        row.add_css_class("nd-row");
+        row.add_css_class("compact");
 
         let top_line = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         let u_lbl = gtk4::Label::new(Some(&entry.unit));
-        u_lbl.add_css_class("nd-nav-title");
+        u_lbl.add_css_class("nd-row-title");
         u_lbl.add_css_class("nd-user-content");
         u_lbl.set_halign(gtk4::Align::Start);
         u_lbl.set_hexpand(true);
@@ -1377,7 +1383,7 @@ fn populate_boot_profile_ui(
         row.append(&pb);
         list_box.append(&row);
     }
-    container.append(&list_box);
+    container.append(&blame_disc);
 }
 
 #[cfg(test)]

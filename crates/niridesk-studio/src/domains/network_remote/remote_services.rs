@@ -22,8 +22,8 @@ use niridesk_sys::{
 };
 
 use crate::domains::{
-    BadgeKind, DomainCoordinator, build_section_card, clear_box_children, confirm_destructive,
-    safe_icon, set_badge_state, set_pointer,
+    BadgeKind, DomainCoordinator, build_list, build_list_row, build_section_card,
+    clear_box_children, confirm_destructive, set_badge_state, set_pointer,
 };
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
@@ -48,7 +48,7 @@ pub(super) fn build_remote_services_card(
     set_pointer(&refresh_rem_btn);
     rem_actions.append(&refresh_rem_btn);
 
-    let rem_cards_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    let rem_cards_box = build_list();
     rem_body.append(&rem_cards_box);
 
     // Avoid blocking the GTK main thread with synchronous PATH/unit-file probing on card build.
@@ -555,33 +555,15 @@ fn populate_remote_cards(
     ];
 
     for (icon_name, title_txt, sub_txt, (badge_kind, badge_text), action_btn) in items {
-        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-        row.add_css_class("nd-subcard");
-        let icon = safe_icon(Some(icon_name), "network-wired-activated-symbolic");
-        let col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-        col.set_hexpand(true);
-
-        let t = gtk4::Label::new(Some(title_txt));
-        t.add_css_class("nd-nav-title");
-        t.set_halign(gtk4::Align::Start);
-        let s = gtk4::Label::new(Some(&sub_txt));
-        s.add_css_class("nd-caption");
-        s.set_halign(gtk4::Align::Start);
-        s.set_wrap(true);
-        s.set_xalign(0.0);
-        col.append(&t);
-        col.append(&s);
-
+        let row = build_list_row(Some(icon_name), title_txt, Some(&sub_txt), false);
         let badge = gtk4::Label::new(None);
         badge.set_valign(gtk4::Align::Center);
         set_badge_state(&badge, badge_kind, badge_text);
 
-        row.append(&icon);
-        row.append(&col);
-        row.append(&badge);
+        row.trailing.append(&badge);
         if let Some(btn) = action_btn {
-            row.append(&btn);
+            row.trailing.append(&btn);
         }
-        container.append(&row);
+        container.append(&row.root);
     }
 }

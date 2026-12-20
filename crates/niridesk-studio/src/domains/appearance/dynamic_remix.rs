@@ -37,7 +37,8 @@ use niridesk_sys::WallpaperStateFile;
 
 use super::AppearanceSyncHooks;
 use crate::domains::{
-    DomainCoordinator, build_section_card, make_pill_button, set_pill_active, set_pointer,
+    DomainCoordinator, build_group_label, build_list, build_list_row, build_section_card,
+    make_pill_button, set_pill_active, set_pointer,
 };
 use crate::runtime::{ActiveThemeConfig, StudioRuntime};
 
@@ -140,80 +141,59 @@ pub(super) fn build_dynamic_remix_card(
 
     let updating_ui = Rc::new(Cell::new(false));
 
-    // Toggle 1: Follow Wallpaper Dynamic Palette
-    let follow_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
-    follow_row.add_css_class("nd-inline-row");
-    let follow_text = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-    follow_text.set_hexpand(true);
-    let follow_title = gtk4::Label::new(Some(tr(
-        loc,
-        "跟随壁纸动态取色",
-        "Follow Wallpaper Palette",
-    )));
-    follow_title.add_css_class("nd-row-title");
-    follow_title.set_halign(gtk4::Align::Start);
-    let follow_desc = gtk4::Label::new(Some(tr(
-        loc,
-        "开启后由当前壁纸动态生成全桌面色阶；关闭或点击下方预设立即恢复精选静态主题。",
-        "Synthesize desktop colors from your wallpaper; disable or click any curated preset to restore static themes.",
-    )));
-    follow_desc.add_css_class("nd-caption");
-    follow_desc.set_halign(gtk4::Align::Start);
-    follow_desc.set_wrap(true);
-    follow_text.append(&follow_title);
-    follow_text.append(&follow_desc);
+    // Consolidated borderless `.nd-list`: Follow Wallpaper + Frost Ring + 5 Seed Swatches
+    let toggles_list = build_list();
 
+    let follow_row = build_list_row(
+        None,
+        tr(loc, "跟随壁纸动态取色", "Follow Wallpaper Palette"),
+        Some(tr(
+            loc,
+            "开启后由当前壁纸动态生成全桌面色阶；关闭或点击下方预设立即恢复精选静态主题。",
+            "Synthesize desktop colors from your wallpaper; disable or click any curated preset to restore static themes.",
+        )),
+        false,
+    );
     let follow_switch = gtk4::Switch::new();
     follow_switch.set_valign(gtk4::Align::Center);
     follow_switch.set_active(init_cfg.dynamic_palette_active);
+    follow_switch.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+        follow_row.title.upcast_ref(),
+    ])]);
     set_pointer(&follow_switch);
-    follow_row.append(&follow_text);
-    follow_row.append(&follow_switch);
-    body.append(&follow_row);
+    follow_row.trailing.append(&follow_switch);
+    toggles_list.append(&follow_row.root);
 
-    // Toggle 2: Optical Neutral Frost Ring
-    let frost_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
-    frost_row.add_css_class("nd-inline-row");
-    let frost_text = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-    frost_text.set_hexpand(true);
-    let frost_title = gtk4::Label::new(Some(tr(
-        loc,
-        "光学中性霜环焦点框",
-        "Optical Neutral Frost Ring",
-    )));
-    frost_title.add_css_class("nd-row-title");
-    frost_title.set_halign(gtk4::Align::Start);
-    let frost_desc = gtk4::Label::new(Some(tr(
-        loc,
-        "窗口聚焦环改用半透明光学磨砂白/深墨霜环，在多彩动态壁纸下永不与画面色块冲突。",
-        "Use a translucent optical frost window focus ring that harmonizes cleanly over vivid dynamic wallpapers.",
-    )));
-    frost_desc.add_css_class("nd-caption");
-    frost_desc.set_halign(gtk4::Align::Start);
-    frost_desc.set_wrap(true);
-    frost_text.append(&frost_title);
-    frost_text.append(&frost_desc);
-
+    let frost_row = build_list_row(
+        None,
+        tr(loc, "光学中性霜环焦点框", "Optical Neutral Frost Ring"),
+        Some(tr(
+            loc,
+            "窗口聚焦环改用半透明光学磨砂白/深墨霜环，在多彩动态壁纸下永不与画面色块冲突。",
+            "Use a translucent optical frost window focus ring that harmonizes cleanly over vivid dynamic wallpapers.",
+        )),
+        false,
+    );
     let frost_switch = gtk4::Switch::new();
     frost_switch.set_valign(gtk4::Align::Center);
     frost_switch.set_active(init_cfg.effective_optical_frost_ring());
+    frost_switch.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+        frost_row.title.upcast_ref(),
+    ])]);
     set_pointer(&frost_switch);
-    frost_row.append(&frost_text);
-    frost_row.append(&frost_switch);
-    body.append(&frost_row);
+    frost_row.trailing.append(&frost_switch);
+    toggles_list.append(&frost_row.root);
 
-    // Row 3: 5 Candidate Seed Dots + Auto Extract button
-    let seed_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-    seed_row.set_margin_top(4);
-    let seed_lbl = gtk4::Label::new(Some(tr(loc, "候选主色种子", "Wallpaper Seed Swatches")));
-    seed_lbl.add_css_class("nd-row-title");
-    seed_lbl.set_halign(gtk4::Align::Start);
-    seed_lbl.set_hexpand(true);
-    seed_row.append(&seed_lbl);
+    let seed_row = build_list_row(
+        None,
+        tr(loc, "候选主色种子", "Wallpaper Seed Swatches"),
+        None,
+        false,
+    );
 
     let seeds_state: Rc<RefCell<[Rgb; 5]>> =
         Rc::new(RefCell::new(normalized_five_seeds(&init_cfg.dynamic_seeds)));
-    let seed_dots_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let seed_dots_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let mut seed_areas: Vec<(usize, gtk4::Button, gtk4::DrawingArea)> = Vec::with_capacity(5);
 
     for idx in 0..5 {
@@ -221,8 +201,8 @@ pub(super) fn build_dynamic_remix_card(
         btn.add_css_class("flat");
         set_pointer(&btn);
         let area = gtk4::DrawingArea::builder()
-            .content_width(28)
-            .content_height(28)
+            .content_width(24)
+            .content_height(24)
             .build();
         let seeds_for_draw = Rc::clone(&seeds_state);
         let rt_for_draw = runtime.clone();
@@ -232,7 +212,7 @@ pub(super) fn build_dynamic_remix_card(
             let selected = cfg.dynamic_palette_active && cfg.effective_seed_rgb() == rgb;
             let cx = f64::from(w) * 0.5;
             let cy = f64::from(h) * 0.5;
-            let radius = (cx.min(cy) - 3.5).max(6.0);
+            let radius = (cx.min(cy) - 3.0).max(6.0);
 
             cr.arc(cx, cy, radius, 0.0, std::f64::consts::TAU);
             cr.set_source_rgb(
@@ -244,7 +224,7 @@ pub(super) fn build_dynamic_remix_card(
 
             if selected {
                 let ring = cfg.resolved.roles.ink;
-                cr.arc(cx, cy, radius + 2.2, 0.0, std::f64::consts::TAU);
+                cr.arc(cx, cy, radius + 2.0, 0.0, std::f64::consts::TAU);
                 cr.set_source_rgba(
                     f64::from(ring.r) / 255.0,
                     f64::from(ring.g) / 255.0,
@@ -262,15 +242,12 @@ pub(super) fn build_dynamic_remix_card(
 
     let auto_btn = make_pill_button(tr(loc, "重新提取", "Re-extract"), false);
     seed_dots_box.append(&auto_btn);
-    seed_row.append(&seed_dots_box);
-    body.append(&seed_row);
+    seed_row.trailing.append(&seed_dots_box);
+    toggles_list.append(&seed_row.root);
+    body.append(&toggles_list);
 
     // Row 4: 8 OKLCH Mood Variant Pills in wrapping FlowBox
-    let mood_lbl = gtk4::Label::new(Some(tr(loc, "情绪色彩变体", "Color Mood Variant")));
-    mood_lbl.add_css_class("nd-caption");
-    mood_lbl.set_halign(gtk4::Align::Start);
-    mood_lbl.set_margin_top(4);
-    body.append(&mood_lbl);
+    body.append(&build_group_label(tr(loc, "情绪色彩变体", "Color Mood Variant")));
 
     let mood_flow = gtk4::FlowBox::builder()
         .selection_mode(gtk4::SelectionMode::None)
@@ -279,26 +256,36 @@ pub(super) fn build_dynamic_remix_card(
         .max_children_per_line(8)
         .homogeneous(false)
         .build();
+    mood_flow.add_css_class("nd-tile-grid");
     let mut mood_buttons: Vec<(DynamicVariant, gtk4::Button)> = Vec::with_capacity(8);
     for variant in DynamicVariant::ALL {
         let btn = make_pill_button(
             variant.label(loc),
             init_cfg.dynamic_palette_active && init_cfg.dynamic_variant == variant,
         );
-        mood_flow.insert(&btn, -1);
+        let fbc = gtk4::FlowBoxChild::new();
+        fbc.set_focusable(false);
+        fbc.set_child(Some(&btn));
+        mood_flow.insert(&fbc, -1);
         mood_buttons.push((variant, btn));
     }
     body.append(&mood_flow);
 
-    // Row 5: Live 3-Tier Contrast Shield Telemetry Strip (Background / Card / Elevated)
+    // Row 5: Live 3-Tier Contrast Shield Telemetry Strip (wrapping FlowBox inside `.nd-inset`)
     let init_shield = compute_contrast_shield(&init_cfg.resolved);
-    let shield_strip = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    shield_strip.add_css_class("nd-subcard");
-    shield_strip.set_margin_top(6);
+    let shield_strip = gtk4::FlowBox::builder()
+        .selection_mode(gtk4::SelectionMode::None)
+        .homogeneous(false)
+        .min_children_per_line(1)
+        .max_children_per_line(5)
+        .column_spacing(8)
+        .row_spacing(6)
+        .hexpand(true)
+        .build();
+    shield_strip.add_css_class("nd-inset");
     let shield_lbl_title = gtk4::Label::new(Some(tr(loc, "对比度护盾", "Contrast Shield")));
     shield_lbl_title.add_css_class("nd-caption");
     shield_lbl_title.set_halign(gtk4::Align::Start);
-    shield_strip.append(&shield_lbl_title);
 
     let tier_bg_lbl = gtk4::Label::new(Some(&format_tier_metric_text(
         tr(loc, "背景", "Bg"),
@@ -336,13 +323,19 @@ pub(super) fn build_dynamic_remix_card(
         tr(loc, "霜环：随主色同步", "Ring: Synced Accent")
     }));
     frost_mode_lbl.add_css_class("nd-badge");
-    frost_mode_lbl.set_hexpand(true);
-    frost_mode_lbl.set_halign(gtk4::Align::End);
 
-    shield_strip.append(&tier_bg_lbl);
-    shield_strip.append(&tier_card_lbl);
-    shield_strip.append(&tier_high_lbl);
-    shield_strip.append(&frost_mode_lbl);
+    for w in [
+        shield_lbl_title.upcast_ref::<gtk4::Widget>(),
+        tier_bg_lbl.upcast_ref(),
+        tier_card_lbl.upcast_ref(),
+        tier_high_lbl.upcast_ref(),
+        frost_mode_lbl.upcast_ref(),
+    ] {
+        let fbc = gtk4::FlowBoxChild::new();
+        fbc.set_focusable(false);
+        fbc.set_child(Some(w));
+        shield_strip.insert(&fbc, -1);
+    }
     body.append(&shield_strip);
 
     // Row 6: Fine Hue Nudge (-30°..+30°) & Chroma Scale (50%..135%) Controls + Apply/Reset

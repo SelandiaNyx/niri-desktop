@@ -43,8 +43,8 @@ use niridesk_sys::{
 
 use super::{BoolTriggerSlot, ConfigsAuditHooks};
 use crate::domains::{
-    BadgeKind, DomainCoordinator, build_section_card, clear_box_children, confirm_destructive,
-    configure_ellipsize, make_pill_button, set_badge_state,
+    BadgeKind, DomainCoordinator, build_list, build_section_card, clear_box_children,
+    confirm_destructive, configure_ellipsize, make_pill_button, set_badge_state,
 };
 use crate::i18n_helpers::format_bytes_compact;
 use crate::runtime::{ActiveThemeConfig, StudioInitialData, StudioRuntime};
@@ -264,9 +264,11 @@ pub(super) fn build_snapshots_and_factory_card(
             };
             let busy_tip = tr(loc, "正在执行另一项快照操作，请稍候", "Another snapshot operation is in progress");
 
+            let snaps_list = build_list();
             for (idx, snap) in list.iter().take(display_cap).enumerate() {
                 let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-                row.add_css_class("nd-stream-row");
+                row.add_css_class("nd-row");
+                row.add_css_class("compact");
                 row.set_hexpand(true);
 
                 let col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
@@ -274,7 +276,7 @@ pub(super) fn build_snapshots_and_factory_card(
 
                 let disp_title = localize_snapshot_title(snap, idx, loc);
                 let t_lbl = gtk4::Label::new(Some(&disp_title));
-                t_lbl.add_css_class("nd-nav-title");
+                t_lbl.add_css_class("nd-row-title");
                 t_lbl.set_halign(gtk4::Align::Start);
                 configure_ellipsize(&t_lbl, 44);
 
@@ -569,8 +571,9 @@ pub(super) fn build_snapshots_and_factory_card(
                 row.append(&col);
                 row.append(&btn_restore);
                 row.append(&btn_del_snap);
-                list_w.append(&row);
+                snaps_list.append(&row);
             }
+            list_w.append(&snaps_list);
 
             if list.len() > INITIAL_SNAPSHOT_CAP {
                 let foot = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
@@ -981,12 +984,12 @@ pub(super) fn build_config_backups_card(
 
     // Collapsible Backup Content Preview Panel
     let preview_panel = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    preview_panel.add_css_class("nd-subcard");
+    preview_panel.add_css_class("nd-inset");
     preview_panel.set_visible(false);
 
     let prev_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let prev_title = gtk4::Label::new(Some(tr(loc, "备份内容预览", "Backup Content Preview")));
-    prev_title.add_css_class("nd-nav-title");
+    prev_title.add_css_class("nd-row-title");
     let prev_path_lbl = gtk4::Label::new(None);
     prev_path_lbl.add_css_class("nd-caption");
     prev_path_lbl.add_css_class("nd-user-content");
@@ -1101,9 +1104,11 @@ pub(super) fn build_config_backups_card(
                 INITIAL_BACKUP_CAP
             };
 
+            let backups_list = build_list();
             for item in list.iter().take(display_cap) {
                 let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-                row.add_css_class("nd-stream-row");
+                row.add_css_class("nd-row");
+                row.add_css_class("compact");
                 row.set_hexpand(true);
 
                 let col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
@@ -1111,7 +1116,7 @@ pub(super) fn build_config_backups_card(
 
                 let title_line = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
                 let spec_lbl = gtk4::Label::new(Some(&item.spec_id));
-                spec_lbl.add_css_class("nd-nav-title");
+                spec_lbl.add_css_class("nd-row-title");
                 spec_lbl.add_css_class("nd-user-content");
                 spec_lbl.set_halign(gtk4::Align::Start);
                 configure_ellipsize(&spec_lbl, 34);
@@ -1277,8 +1282,9 @@ pub(super) fn build_config_backups_card(
                 row.append(&col);
                 row.append(&btn_prev);
                 row.append(&btn_del);
-                lb.append(&row);
+                backups_list.append(&row);
             }
+            lb.append(&backups_list);
 
             if list.len() > INITIAL_BACKUP_CAP || capped_at_fetch {
                 let foot = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
@@ -1521,12 +1527,12 @@ pub(super) fn build_portable_bundle_card(
 
     // Preview panel (hidden until a bundle is previewed)
     let preview_panel = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    preview_panel.add_css_class("nd-subcard");
+    preview_panel.add_css_class("nd-inset");
     preview_panel.set_visible(false);
 
     let prev_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let prev_title = gtk4::Label::new(Some(tr(loc, "迁移包内容清单预览", "Bundle Manifest Preview")));
-    prev_title.add_css_class("nd-nav-title");
+    prev_title.add_css_class("nd-row-title");
     let prev_path_lbl = gtk4::Label::new(None);
     prev_path_lbl.add_css_class("nd-caption");
     prev_path_lbl.add_css_class("nd-user-content");

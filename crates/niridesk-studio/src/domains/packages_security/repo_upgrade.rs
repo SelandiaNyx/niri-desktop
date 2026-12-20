@@ -38,7 +38,7 @@ use super::shared::{
     toast_polkit_package_error,
 };
 use crate::domains::{
-    BadgeKind, DesktopAppIndex, DomainCoordinator, app_icon_widget, build_section_card,
+    BadgeKind, DesktopAppIndex, DomainCoordinator, app_icon_widget, build_list, build_section_card,
     clear_box_children, confirm_destructive, configure_ellipsize, make_pill_button, safe_icon,
     set_badge_state, set_pointer,
 };
@@ -111,7 +111,7 @@ pub(super) fn build_repo_search_card(
     // 1. One-Click Safe System Upgrade Strip
     // ========================================================================
     let upgrade_strip = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    upgrade_strip.add_css_class("nd-subcard");
+    upgrade_strip.add_css_class("nd-inset");
 
     let upg_top = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
     let upg_icon = safe_icon(
@@ -129,7 +129,7 @@ pub(super) fn build_repo_search_card(
         "一键安全全系统更新",
         "One-Click Safe System Upgrade",
     )));
-    upg_title.add_css_class("nd-nav-title");
+    upg_title.add_css_class("nd-row-title");
     upg_title.set_halign(gtk4::Align::Start);
 
     let upg_desc = gtk4::Label::new(Some(tr(
@@ -388,7 +388,7 @@ pub(super) fn build_repo_search_card(
         "实时软件源与 AUR 检索",
         "Live Arch Repo & AUR Search",
     )));
-    search_hdr.add_css_class("nd-nav-title");
+    search_hdr.add_css_class("nd-group-label");
     search_hdr.set_halign(gtk4::Align::Start);
     repo_body.append(&search_hdr);
 
@@ -499,6 +499,7 @@ pub(super) fn build_repo_search_card(
             let idx = shared_c.app_index.borrow().clone();
             let has_aur_helper = helper_opt.is_some();
 
+            let res_list = build_list();
             for item in results {
                 let row = build_repo_result_row(
                     &item,
@@ -511,8 +512,9 @@ pub(super) fn build_repo_search_card(
                     &res_ref,
                     loc,
                 );
-                list_w.append(&row);
+                res_list.append(&row);
             }
+            list_w.append(&res_list);
         })
     };
 
@@ -623,7 +625,8 @@ fn build_repo_result_row(
     loc: UiLocale,
 ) -> gtk4::Box {
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-    row.add_css_class("nd-subcard");
+    row.add_css_class("nd-row");
+    row.add_css_class("compact");
 
     let resolved_icon = app_index.resolve_icon_for_package(&item.name);
     let icon_w = app_icon_widget(Some(&resolved_icon), "package-x-generic-symbolic", 24);
@@ -643,7 +646,7 @@ fn build_repo_result_row(
     top.append(&repo_badge);
 
     let name_lbl = gtk4::Label::new(Some(&item.name));
-    name_lbl.add_css_class("nd-nav-title");
+    name_lbl.add_css_class("nd-row-title");
     name_lbl.add_css_class("nd-user-content");
     name_lbl.set_halign(gtk4::Align::Start);
     configure_ellipsize(&name_lbl, 28);
@@ -1511,9 +1514,11 @@ fn build_mirrorlist_card(
 
             let is_busy = busy_r.get();
             let total_rows = entries.len();
+            let mirrors_list = build_list();
             for (idx, entry) in entries.iter().enumerate() {
                 let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-                row.add_css_class("nd-subcard");
+                row.add_css_class("nd-row");
+                row.add_css_class("compact");
                 row.set_hexpand(true);
 
                 let toggle = gtk4::Switch::builder()
@@ -1561,7 +1566,7 @@ fn build_mirrorlist_card(
                 col.set_hexpand(true);
 
                 let url_lbl = gtk4::Label::new(Some(&entry.url));
-                url_lbl.add_css_class("nd-nav-title");
+                url_lbl.add_css_class("nd-row-title");
                 url_lbl.add_css_class("nd-user-content");
                 url_lbl.set_halign(gtk4::Align::Start);
                 url_lbl.set_tooltip_text(Some(&entry.url));
@@ -1644,8 +1649,9 @@ fn build_mirrorlist_card(
 
                 row.append(&up_btn);
                 row.append(&dn_btn);
-                lb.append(&row);
+                mirrors_list.append(&row);
             }
+            lb.append(&mirrors_list);
         })
     };
 
@@ -2133,7 +2139,7 @@ fn populate_pkg_summary_grid(grid: &gtk4::Grid, rep: &ArchPackageReport, locale:
     ];
     for (col_idx, (title, value, tip)) in cells.into_iter().enumerate() {
         let cell = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-        cell.add_css_class("nd-subcard");
+        cell.add_css_class("nd-tile");
         cell.set_tooltip_text(Some(tip));
         let cap = gtk4::Label::new(Some(title));
         cap.add_css_class("nd-caption");
@@ -2183,7 +2189,7 @@ fn populate_pending_updates_expander(
         .hexpand(true)
         .child(&lbl)
         .build();
-    scroller.add_css_class("nd-subcard");
+    scroller.add_css_class("nd-inset");
     exp.set_child(Some(&scroller));
     exp.set_visible(true);
 }
@@ -2203,9 +2209,11 @@ fn populate_optional_tools(
     clear_box_children(container);
     let has_aur_helper = shared.aur_helper.borrow().is_some();
 
+    let tools_list = build_list();
     for tool in &rep.optional_tools {
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-        row.add_css_class("nd-subcard");
+        row.add_css_class("nd-row");
+        row.add_css_class("compact");
 
         let resolved_icon = app_index.resolve_icon_for_package(&tool.package_name);
         let icon_w = app_icon_widget(Some(&resolved_icon), "package-x-generic-symbolic", 22);
@@ -2215,7 +2223,7 @@ fn populate_optional_tools(
         col.set_hexpand(true);
 
         let title = gtk4::Label::new(Some(tool.label(locale.is_zh())));
-        title.add_css_class("nd-nav-title");
+        title.add_css_class("nd-row-title");
         title.set_halign(gtk4::Align::Start);
 
         let sub = gtk4::Label::new(Some(&tool.package_name));
@@ -2309,8 +2317,9 @@ fn populate_optional_tools(
             row.append(&install_btn);
         }
 
-        container.append(&row);
+        tools_list.append(&row);
     }
+    container.append(&tools_list);
 }
 
 #[cfg(test)]

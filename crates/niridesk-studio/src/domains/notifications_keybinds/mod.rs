@@ -35,8 +35,7 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 
 use crate::domains::{
-    DomainCoordinator, SubtabSpec, build_domain_hero, build_subtab_workspace,
-    create_subtab_scroller,
+    DomainCoordinator, SubtabSpec, build_domain_frame, create_subtab_scroller,
 };
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
@@ -80,54 +79,11 @@ pub fn build_notifications_keybinds_domain(
 ) -> gtk4::ScrolledWindow {
     let loc = runtime.theme_state.borrow().locale;
 
-    let outer_scroller = gtk4::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk4::PolicyType::Never)
-        .vscrollbar_policy(gtk4::PolicyType::Never)
-        .hexpand(true)
-        .vexpand(true)
-        .build();
-    outer_scroller.add_css_class("nd-studio-viewport");
-
-    let outer_box = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
-    outer_box.set_hexpand(true);
-    outer_box.set_vexpand(true);
-    outer_box.set_margin_top(16);
-    outer_box.set_margin_start(20);
-    outer_box.set_margin_end(20);
-
-    let outer_clamp = libadwaita::Clamp::builder()
-        .maximum_size(1180)
-        .tightening_threshold(880)
-        .hexpand(true)
-        .vexpand(true)
-        .child(&outer_box)
-        .build();
-    outer_scroller.set_child(Some(&outer_clamp));
-
     let hero_badge_txt = if loc.is_zh() {
         format!("{} 项快捷键", initial.keybinds.len())
     } else {
         format!("{} Shortcuts", initial.keybinds.len())
     };
-    let (hero, hero_badge) = build_domain_hero(
-        tr(
-            loc,
-            "通知规则、快捷键与窗口行为",
-            "NOTIFICATIONS, KEYBINDS & WINDOW RULES",
-        ),
-        tr(
-            loc,
-            "通知、快捷键与窗口规则",
-            "Notifications, Keybinds & Window Rules",
-        ),
-        tr(
-            loc,
-            "配置应用级通知过滤规则与历史测试、带冲突提示的自定义快捷键，以及按应用定制的 Niri 窗口行为与隐私规则。",
-            "Configure per-app notification filtering and live history testing, conflict-aware custom Niri keybinds, and visual per-app window rules.",
-        ),
-        &hero_badge_txt,
-    );
-    outer_box.append(&hero);
 
     let (notif_scroller, notif_page) = create_subtab_scroller();
     let (keybinds_scroller, keybinds_page) = create_subtab_scroller();
@@ -155,9 +111,10 @@ pub fn build_notifications_keybinds_domain(
         ),
     ];
 
-    let pane = build_subtab_workspace(&subtabs);
-    coord.bind_stack_motion(&pane.stack);
-    outer_box.append(&pane.container);
+    let frame = build_domain_frame(&hero_badge_txt, &subtabs, coord);
+    let outer_scroller = frame.outer_scroller;
+    let pane = frame.pane;
+    let hero_badge = frame.status_badge;
 
     // Sub-tab 1 ("notifications"): "notif-rules" + "notif-history"
     let refresh_history_hook: RefreshHistoryHook = Rc::new(RefCell::new(None));

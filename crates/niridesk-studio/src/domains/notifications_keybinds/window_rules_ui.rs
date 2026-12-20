@@ -35,8 +35,9 @@ use niridesk_sys::{
 
 use super::set_flow_children_unfocusable;
 use crate::domains::{
-    DomainCoordinator, build_section_card, clear_box_children, configure_ellipsize,
-    confirm_destructive, make_pill_button, set_pointer,
+    DomainCoordinator, build_disclosure, build_list, build_section_card, clear_box_children,
+    configure_ellipsize, confirm_destructive, make_pill_button, set_disclosure_expanded,
+    set_pointer,
 };
 use crate::runtime::StudioRuntime;
 
@@ -306,19 +307,19 @@ pub(super) fn build_window_rules_card(
     count_badge.add_css_class("nd-tabular");
     hdr.append(&count_badge);
 
-    // Builder Subcard
-    let builder_box = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
-    builder_box.add_css_class("nd-subcard");
-
-    let builder_title = gtk4::Label::new(Some(tr(
-        loc,
-        "新建或编辑应用窗口规则",
-        "Create or Edit Application Window Rule",
-    )));
-    builder_title.add_css_class("nd-nav-title");
-    builder_title.set_halign(gtk4::Align::Start);
-    builder_title.set_wrap(true);
-    builder_box.append(&builder_title);
+    // Collapsible Builder Disclosure (keeps active custom window rules visible above the fold)
+    let builder_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    builder_box.add_css_class("nd-inset");
+    let builder_disc = build_disclosure(
+        tr(
+            loc,
+            "新建或编辑应用窗口规则（含 4 套常用模板）",
+            "Create or Edit Application Window Rule (4 Starter Templates)",
+        ),
+        None,
+        false,
+        &builder_box,
+    );
 
     // Row 0: 4 compact 1-click starter template pills (wrapping FlowBox avoids clipping at 880px)
     let templates_row = gtk4::FlowBox::builder()
@@ -628,7 +629,7 @@ pub(super) fn build_window_rules_card(
     action_row.append(&btn_save_rule);
     builder_box.append(&action_row);
 
-    body.append(&builder_box);
+    body.append(&builder_disc);
 
     // Rules List
     let rules_list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
@@ -898,10 +899,12 @@ pub(super) fn build_window_rules_card(
 
             let ro = rt_base.read_only_mode;
             let is_busy = busy_base.get();
+            let rules_list = build_list();
 
             for rule in snapshot {
                 let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-                row.add_css_class("nd-stream-row");
+                row.add_css_class("nd-row");
+                row.add_css_class("compact");
                 row.set_hexpand(true);
 
                 let title_str = if rule.name.trim().is_empty() {
@@ -931,7 +934,7 @@ pub(super) fn build_window_rules_card(
                 text_col.set_hexpand(true);
 
                 let t_lbl = gtk4::Label::new(Some(&title_str));
-                t_lbl.add_css_class("nd-nav-title");
+                t_lbl.add_css_class("nd-row-title");
                 t_lbl.add_css_class("nd-user-content");
                 t_lbl.set_halign(gtk4::Align::Start);
                 configure_ellipsize(&t_lbl, 40);
@@ -1056,11 +1059,15 @@ pub(super) fn build_window_rules_card(
                     let b_save = save_btn_weak.clone();
                     let b_cancel = b_cancel_edit.clone();
                     let st_lbl = status_weak.clone();
+                    let disc_w = builder_disc.downgrade();
                     let ro_e = ro;
 
                     edit_btn.connect_clicked(move |_| {
                         if ro_e {
                             return;
+                        }
+                        if let Some(d) = disc_w.upgrade() {
+                            set_disclosure_expanded(&d, true);
                         }
                         *eid.borrow_mut() = Some(rule_c.id.clone());
                         if let Some(w) = ne.upgrade() {
@@ -1432,8 +1439,9 @@ pub(super) fn build_window_rules_card(
 
                 row.append(&edit_btn);
                 row.append(&del_btn);
-                list_w.append(&row);
+                rules_list.append(&row);
             }
+            list_w.append(&rules_list);
         })
     };
     *rebuild_slot.borrow_mut() = Some(Rc::clone(&rebuild_rules_fn));

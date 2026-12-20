@@ -9,12 +9,14 @@ window-rule {
 }
 
 // 10-Domain Spatial Studio (niridesk-studio) — floating toplevel so native GTK4 file/font dialogs stack cleanly;
-// radius, shadow & background-effect blur are owned by generated theme/theme.kdl so opaque presets stay solid.
+// empty `default-column-width`/`default-window-height` delegate initial sizing to GTK4's monitor-adaptive
+// window geometry (Rule 1: scales cleanly from 1366x768 laptops to 1440p/4K displays).
+// Radius, shadow & background-effect blur are owned by generated theme/theme.kdl so opaque presets stay solid.
 window-rule {
     match app-id=r#"^(org\.niridesk\.Studio|niridesk-studio)$"#
     open-floating true
-    default-column-width { fixed 1120; }
-    default-window-height { fixed 760; }
+    default-column-width {}
+    default-window-height {}
     border { off; }
     focus-ring { off; }
 }

@@ -33,8 +33,8 @@ use niridesk_sys::{
 
 use super::{confirm_destructive_with_cancel, confirm_suggested};
 use crate::domains::{
-    BadgeKind, DomainCoordinator, build_section_card, configure_ellipsize, set_badge_state,
-    set_pill_active, set_pointer,
+    BadgeKind, DomainCoordinator, build_list, build_section_card, configure_ellipsize,
+    set_badge_state, set_pill_active, set_pointer,
 };
 use crate::runtime::StudioRuntime;
 
@@ -114,7 +114,7 @@ fn make_two_line_pill(top_txt: &str, sub_txt: &str, top_user_content: bool, sub_
     col.set_halign(gtk4::Align::Start);
 
     let top = gtk4::Label::new(Some(top_txt));
-    top.add_css_class("nd-nav-title");
+    top.add_css_class("nd-row-title");
     if top_user_content {
         top.add_css_class("nd-user-content");
     }
@@ -176,7 +176,7 @@ pub(super) fn build_zram_maint_card(
 
     let make_stat_cell = |cap_txt: &str, init_val: &str| -> (gtk4::Box, gtk4::Label) {
         let cell = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-        cell.add_css_class("nd-subcard");
+        cell.add_css_class("nd-tile");
         let cap = gtk4::Label::new(Some(cap_txt));
         cap.add_css_class("nd-caption");
         cap.set_halign(gtk4::Align::Start);
@@ -209,7 +209,7 @@ pub(super) fn build_zram_maint_card(
 
     // Optional missing `zram-generator` notice banner (revealed if missing)
     let missing_banner = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    missing_banner.add_css_class("nd-subcard");
+    missing_banner.add_css_class("nd-inset");
     missing_banner.set_visible(false);
     let missing_badge = gtk4::Label::new(None);
     set_badge_state(
@@ -249,7 +249,7 @@ pub(super) fn build_zram_maint_card(
 
     // Visual ZRAM Configurator Pane
     let cfg_pane = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
-    cfg_pane.add_css_class("nd-subcard");
+    cfg_pane.add_css_class("nd-inset");
 
     let selected_size = Rc::new(RefCell::new("min(ram / 2, 4096)".to_string()));
     let selected_algo = Rc::new(RefCell::new("zstd".to_string()));
@@ -366,12 +366,12 @@ pub(super) fn build_zram_maint_card(
 
     let make_maint_row = |title_txt: &str, desc_txt: &str, unit: &'static str| {
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-        row.add_css_class("nd-subcard");
+        row.add_css_class("nd-row");
 
         let col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
         col.set_hexpand(true);
         let t_lbl = gtk4::Label::new(Some(title_txt));
-        t_lbl.add_css_class("nd-nav-title");
+        t_lbl.add_css_class("nd-row-title");
         t_lbl.set_halign(gtk4::Align::Start);
         let d_lbl = gtk4::Label::new(Some(desc_txt));
         d_lbl.add_css_class("nd-caption");
@@ -426,8 +426,10 @@ pub(super) fn build_zram_maint_card(
         ),
         "fstrim.timer",
     );
-    body.append(&oomd_row);
-    body.append(&fstrim_row);
+    let maint_list = build_list();
+    maint_list.append(&oomd_row);
+    maint_list.append(&fstrim_row);
+    body.append(&maint_list);
 
     let status_lbl = gtk4::Label::new(Some(tr(
         loc,

@@ -35,7 +35,7 @@ use super::shared::{
     toast_polkit_package_error,
 };
 use crate::domains::{
-    DomainCoordinator, build_section_card, clear_box_children, confirm_destructive,
+    DomainCoordinator, build_list, build_section_card, clear_box_children, confirm_destructive,
     configure_ellipsize, make_pill_button, safe_icon, set_pointer,
 };
 use crate::runtime::{StudioInitialData, StudioRuntime};
@@ -536,15 +536,16 @@ fn populate_security_rows(
         ),
     ];
 
+    let sec_list = build_list();
     for (idx, (icon_name, title_txt, desc_txt, badge_txt, ok)) in sec_rows.into_iter().enumerate() {
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-        row.add_css_class("nd-subcard");
+        row.add_css_class("nd-row");
         let icon = safe_icon(Some(icon_name), "emblem-system-symbolic");
         let col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
         col.set_hexpand(true);
 
         let t = gtk4::Label::new(Some(title_txt));
-        t.add_css_class("nd-nav-title");
+        t.add_css_class("nd-row-title");
         t.set_halign(gtk4::Align::Start);
         let d = gtk4::Label::new(Some(&desc_txt));
         d.add_css_class("nd-caption");
@@ -910,8 +911,9 @@ fn populate_security_rows(
             row.append(&kr_btn);
         }
 
-        sec_body.append(&row);
+        sec_list.append(&row);
     }
+    sec_body.append(&sec_list);
 }
 
 pub(super) fn build_ports_rules_card(
@@ -957,14 +959,14 @@ pub(super) fn build_ports_rules_card(
         "实时监听端口与所属进程",
         "Live Listening Sockets & Processes",
     )));
-    ports_hdr.add_css_class("nd-nav-title");
+    ports_hdr.add_css_class("nd-group-label");
     ports_hdr.set_halign(gtk4::Align::Start);
     ports_body.append(&ports_hdr);
 
     let ports_list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 5);
     {
         let probe_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        probe_row.add_css_class("nd-subcard");
+        probe_row.add_css_class("nd-inset");
         let probe_lbl = gtk4::Label::new(Some(tr(
             loc,
             "正在探测监听中的 TCP/UDP 端口…",
@@ -1001,7 +1003,7 @@ pub(super) fn build_ports_rules_card(
         "防火墙端口规则管理",
         "Firewall Port Rules Manager",
     )));
-    fw_hdr_title.add_css_class("nd-nav-title");
+    fw_hdr_title.add_css_class("nd-group-label");
     fw_hdr_title.set_halign(gtk4::Align::Start);
     fw_hdr_title.set_hexpand(true);
 
@@ -1027,7 +1029,7 @@ pub(super) fn build_ports_rules_card(
         .homogeneous(false)
         .hexpand(true)
         .build();
-    builder_row.add_css_class("nd-subcard");
+    builder_row.add_css_class("nd-inset");
 
     let port_entry = gtk4::Entry::builder()
         .placeholder_text(tr(loc, "端口（如 8080）", "Port (e.g. 8080)"))
@@ -1085,7 +1087,7 @@ pub(super) fn build_ports_rules_card(
     let rules_list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 5);
     {
         let loading_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        loading_row.add_css_class("nd-subcard");
+        loading_row.add_css_class("nd-inset");
         let loading_lbl = gtk4::Label::new(Some(tr(
             loc,
             "正在读取防火墙端口规则…",
@@ -1133,7 +1135,7 @@ pub(super) fn build_ports_rules_card(
 
             if ports.is_empty() {
                 let empty_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-                empty_row.add_css_class("nd-subcard");
+                empty_row.add_css_class("nd-inset");
                 let empty_lbl = gtk4::Label::new(Some(tr(
                     loc,
                     "未检测到正在监听的 TCP/UDP 端口。",
@@ -1146,9 +1148,11 @@ pub(super) fn build_ports_rules_card(
                 return;
             }
 
+            let ports_list = build_list();
             for info in ports {
                 let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-                row.add_css_class("nd-subcard");
+                row.add_css_class("nd-row");
+                row.add_css_class("compact");
 
                 let proto_upper = if info.proto.eq_ignore_ascii_case("tcp") {
                     "TCP"
@@ -1164,7 +1168,7 @@ pub(super) fn build_ports_rules_card(
 
                 let ep_txt = format_listening_endpoint(&info);
                 let ep_lbl = gtk4::Label::new(Some(&ep_txt));
-                ep_lbl.add_css_class("nd-nav-title");
+                ep_lbl.add_css_class("nd-row-title");
                 ep_lbl.add_css_class("nd-tabular");
                 ep_lbl.add_css_class("nd-user-content");
                 ep_lbl.set_halign(gtk4::Align::Start);
@@ -1196,8 +1200,9 @@ pub(super) fn build_ports_rules_card(
                 configure_ellipsize(&owner_lbl, 30);
                 row.append(&owner_lbl);
 
-                list_w.append(&row);
+                ports_list.append(&row);
             }
+            list_w.append(&ports_list);
         })
     };
 
@@ -1309,7 +1314,7 @@ pub(super) fn build_ports_rules_card(
 
             if snap.backend == FirewallBackendKind::None {
                 let none_row = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-                none_row.add_css_class("nd-subcard");
+                none_row.add_css_class("nd-inset");
                 let none_lbl = gtk4::Label::new(Some(tr(
                     loc,
                     "未检测到 UFW 或 firewalld 防火墙组件；可一键安装官方 ufw 软件包，或前往「仓库与滚更」搜索安装 ufw / firewalld。",
@@ -1464,7 +1469,7 @@ pub(super) fn build_ports_rules_card(
 
             if snap.rules.is_empty() {
                 let empty_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-                empty_row.add_css_class("nd-subcard");
+                empty_row.add_css_class("nd-inset");
                 let empty_msg = if snap.backend == FirewallBackendKind::Firewalld && !snap.active {
                     tr(
                         loc,
@@ -1495,9 +1500,11 @@ pub(super) fn build_ports_rules_card(
             }
 
             let backend_kind = snap.backend;
+            let rules_list = build_list();
             for rule in snap.rules {
                 let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-                row.add_css_class("nd-subcard");
+                row.add_css_class("nd-row");
+                row.add_css_class("compact");
 
                 if let Some(num) = rule.rule_num {
                     let num_txt = format!("#{num}");
@@ -1509,7 +1516,7 @@ pub(super) fn build_ports_rules_card(
                 }
 
                 let target_lbl = gtk4::Label::new(Some(&rule.target));
-                target_lbl.add_css_class("nd-nav-title");
+                target_lbl.add_css_class("nd-row-title");
                 target_lbl.add_css_class("nd-tabular");
                 target_lbl.add_css_class("nd-user-content");
                 target_lbl.set_halign(gtk4::Align::Start);
@@ -1776,8 +1783,9 @@ pub(super) fn build_ports_rules_card(
                     FirewallRuleDeleteKind::None => {}
                 }
 
-                rules_w.append(&row);
+                rules_list.append(&row);
             }
+            rules_w.append(&rules_list);
         }));
     }
 

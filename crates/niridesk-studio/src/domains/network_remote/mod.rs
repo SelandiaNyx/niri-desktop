@@ -38,8 +38,7 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 
 use crate::domains::{
-    BadgeKind, DomainCoordinator, SubtabSpec, build_domain_hero, build_subtab_workspace,
-    create_subtab_scroller,
+    BadgeKind, DomainCoordinator, SubtabSpec, build_domain_frame, create_subtab_scroller,
     set_badge_state,
 };
 use crate::runtime::{StudioInitialData, StudioRuntime};
@@ -199,52 +198,11 @@ pub fn build_network_remote_domain(
 ) -> gtk4::ScrolledWindow {
     let loc = runtime.theme_state.borrow().locale;
 
-    let outer_scroller = gtk4::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk4::PolicyType::Never)
-        .vscrollbar_policy(gtk4::PolicyType::Never)
-        .hexpand(true)
-        .vexpand(true)
-        .build();
-    outer_scroller.add_css_class("nd-studio-viewport");
-
-    let outer_box = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
-    outer_box.set_hexpand(true);
-    outer_box.set_vexpand(true);
-    outer_box.set_margin_top(16);
-    outer_box.set_margin_start(20);
-    outer_box.set_margin_end(20);
-
-    let outer_clamp = libadwaita::Clamp::builder()
-        .maximum_size(1180)
-        .tightening_threshold(880)
-        .hexpand(true)
-        .vexpand(true)
-        .child(&outer_box)
-        .build();
-    outer_scroller.set_child(Some(&outer_clamp));
-
     let init_net_summary = match initial.network_status {
         Some(ref st) if st.connected => tr(loc, "网络已连通", "Connected").to_string(),
         Some(_) => tr(loc, "未连接网络", "Disconnected").to_string(),
         None => tr(loc, "网络服务未连接", "NetworkManager Unavailable").to_string(),
     };
-
-    let (hero, hero_badge) = build_domain_hero(
-        tr(loc, "网络连接与远程协作", "CONNECTIVITY & REMOTE"),
-        tr(loc, "网络与远程", "Network & Remote"),
-        tr(
-            loc,
-            "管理无线与有线网络、已保存配置、VPN 与系统代理、自定义 Hosts、蓝牙外设及 SSH 远程门户。",
-            "Manage Wi-Fi, saved profiles, WireGuard/VPN tunnels, system proxy, /etc/hosts, Bluetooth, and remote portals.",
-        ),
-        &init_net_summary,
-    );
-    if initial.network_status.is_none() {
-        set_badge_state(&hero_badge, BadgeKind::Warn, &init_net_summary);
-    } else if initial.network_status.as_ref().is_some_and(|s| s.connected) {
-        set_badge_state(&hero_badge, BadgeKind::Ok, &init_net_summary);
-    }
-    outer_box.append(&hero);
 
     let (net_scroller, net_page) = create_subtab_scroller();
     let (vpn_scroller, vpn_page) = create_subtab_scroller();
@@ -278,9 +236,15 @@ pub fn build_network_remote_domain(
             rem_scroller.clone().upcast::<gtk4::Widget>(),
         ),
     ];
-    let pane = build_subtab_workspace(&subtabs);
-    coord.bind_stack_motion(&pane.stack);
-    outer_box.append(&pane.container);
+    let frame = build_domain_frame(&init_net_summary, &subtabs, coord);
+    let outer_scroller = frame.outer_scroller;
+    let pane = frame.pane;
+    let hero_badge = frame.status_badge;
+    if initial.network_status.is_none() {
+        set_badge_state(&hero_badge, BadgeKind::Warn, &init_net_summary);
+    } else if initial.network_status.as_ref().is_some_and(|s| s.connected) {
+        set_badge_state(&hero_badge, BadgeKind::Ok, &init_net_summary);
+    }
 
     let sync_hooks = NetSyncHooks::default();
 

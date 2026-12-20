@@ -37,8 +37,9 @@ use niridesk_sys::{
 };
 
 use crate::domains::{
-    BadgeKind, DomainCoordinator, build_section_card, clear_box_children, configure_ellipsize,
-    make_pill_button, set_badge_state, set_pill_active, set_pointer,
+    BadgeKind, DomainCoordinator, build_disclosure, build_group_label, build_list, build_list_row,
+    build_section_card, clear_box_children, configure_ellipsize, make_pill_button, set_badge_state,
+    set_pill_active, set_pointer,
 };
 use crate::runtime::StudioRuntime;
 
@@ -194,7 +195,9 @@ pub fn build_hwmon_matrix_card(
     }
     body.append(&filter_bar);
 
-    let list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    let list_box = build_list();
+    let init_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    init_row.add_css_class("nd-row");
     let init_lbl = gtk4::Label::new(Some(tr(
         loc,
         "正在后台采集全系统 hwmon 传感器数据…",
@@ -202,7 +205,8 @@ pub fn build_hwmon_matrix_card(
     )));
     init_lbl.add_css_class("nd-caption");
     init_lbl.set_halign(gtk4::Align::Start);
-    list_box.append(&init_lbl);
+    init_row.append(&init_lbl);
+    list_box.append(&init_row);
 
     let list_scroller = gtk4::ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Never)
@@ -280,7 +284,8 @@ pub fn build_hwmon_matrix_card(
 
             for sensor in visible {
                 let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-                row.add_css_class("nd-subcard");
+                row.add_css_class("nd-row");
+                row.add_css_class("compact");
 
                 let cat_badge = gtk4::Label::new(Some(sensor.category.label(loc.is_zh())));
                 cat_badge.add_css_class("nd-badge");
@@ -290,7 +295,7 @@ pub fn build_hwmon_matrix_card(
                 let info_col = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
                 info_col.set_hexpand(true);
                 let lbl = gtk4::Label::new(Some(&sensor.label));
-                lbl.add_css_class("nd-nav-title");
+                lbl.add_css_class("nd-row-title");
                 lbl.add_css_class("nd-user-content");
                 lbl.set_halign(gtk4::Align::Start);
                 configure_ellipsize(&lbl, 34);
@@ -468,29 +473,16 @@ pub fn build_usb_power_card(
     actions.append(&refresh_btn);
 
     // ------------------------------------------------------------------------
-    // Section 1: USB Peripheral Anti-Disconnect Manager
+    // Section 1: USB Peripheral Anti-Disconnect Manager (default collapsed disclosure)
     // ------------------------------------------------------------------------
-    let usb_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    usb_box.add_css_class("nd-subcard");
-
-    let usb_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let usb_title = gtk4::Label::new(Some(tr(
-        loc,
-        "USB 外设防休眠断连 (udev 持久规则)",
-        "USB Peripheral Anti-Autosuspend (udev Rules)",
-    )));
-    usb_title.add_css_class("nd-nav-title");
-    usb_title.set_halign(gtk4::Align::Start);
-    usb_title.set_hexpand(true);
-
     let usb_count_badge = gtk4::Label::new(Some(tr(loc, "探测中…", "Probing...")));
     usb_count_badge.add_css_class("nd-badge");
     usb_count_badge.add_css_class("nd-tabular");
-    usb_hdr.append(&usb_title);
-    usb_hdr.append(&usb_count_badge);
-    usb_box.append(&usb_hdr);
+    actions.prepend(&usb_count_badge);
 
-    let usb_list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    let usb_list_box = build_list();
+    let usb_loading_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    usb_loading_row.add_css_class("nd-row");
     let usb_loading = gtk4::Label::new(Some(tr(
         loc,
         "正在枚举物理 USB 外设与电源控制状态…",
@@ -498,7 +490,8 @@ pub fn build_usb_power_card(
     )));
     usb_loading.add_css_class("nd-caption");
     usb_loading.set_halign(gtk4::Align::Start);
-    usb_list_box.append(&usb_loading);
+    usb_loading_row.append(&usb_loading);
+    usb_list_box.append(&usb_loading_row);
 
     let usb_scroller = gtk4::ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Never)
@@ -508,23 +501,27 @@ pub fn build_usb_power_card(
         .hexpand(true)
         .child(&usb_list_box)
         .build();
-    usb_box.append(&usb_scroller);
-    body.append(&usb_box);
+    let usb_disc = build_disclosure(
+        tr(
+            loc,
+            "USB 外设防休眠断连 (udev 持久规则)",
+            "USB Peripheral Anti-Autosuspend (udev Rules)",
+        ),
+        None,
+        false,
+        &usb_scroller,
+    );
+    body.append(&usb_disc);
 
     // ------------------------------------------------------------------------
     // Section 2: Laptop Battery Charge Limit (graceful fallback on desktop)
     // ------------------------------------------------------------------------
-    let bat_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    bat_box.add_css_class("nd-subcard");
-
     let bat_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let bat_title = gtk4::Label::new(Some(tr(
+    let bat_title = build_group_label(tr(
         loc,
         "笔记本电池充电上限保护",
         "Laptop Battery Charge Limit",
-    )));
-    bat_title.add_css_class("nd-nav-title");
-    bat_title.set_halign(gtk4::Align::Start);
+    ));
     bat_title.set_hexpand(true);
 
     let bat_badge = gtk4::Label::new(Some(tr(loc, "探测中…", "Probing...")));
@@ -532,9 +529,11 @@ pub fn build_usb_power_card(
     bat_badge.add_css_class("nd-tabular");
     bat_hdr.append(&bat_title);
     bat_hdr.append(&bat_badge);
-    bat_box.append(&bat_hdr);
+    body.append(&bat_hdr);
 
-    let bat_content = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    let bat_content = build_list();
+    let bat_init_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    bat_init_row.add_css_class("nd-row");
     let bat_init_lbl = gtk4::Label::new(Some(tr(
         loc,
         "正在检测电源供给与电池充电上限接口…",
@@ -542,24 +541,19 @@ pub fn build_usb_power_card(
     )));
     bat_init_lbl.add_css_class("nd-caption");
     bat_init_lbl.set_halign(gtk4::Align::Start);
-    bat_content.append(&bat_init_lbl);
-    bat_box.append(&bat_content);
-    body.append(&bat_box);
+    bat_init_row.append(&bat_init_lbl);
+    bat_content.append(&bat_init_row);
+    body.append(&bat_content);
 
     // ------------------------------------------------------------------------
     // Section 3: Hardware Power Button & Lid Policy (`logind`)
     // ------------------------------------------------------------------------
-    let logind_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    logind_box.add_css_class("nd-subcard");
-
     let logind_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let logind_title = gtk4::Label::new(Some(tr(
+    let logind_title = build_group_label(tr(
         loc,
         "电源键与笔记本合盖策略 (logind)",
         "Hardware Power Button & Lid Policy (logind)",
-    )));
-    logind_title.add_css_class("nd-nav-title");
-    logind_title.set_halign(gtk4::Align::Start);
+    ));
     logind_title.set_hexpand(true);
 
     let logind_file_badge = gtk4::Label::new(Some(tr(loc, "电源策略", "Power Policy")));
@@ -567,42 +561,45 @@ pub fn build_usb_power_card(
     logind_file_badge.set_tooltip_text(Some("50-niridesk-power.conf"));
     logind_hdr.append(&logind_title);
     logind_hdr.append(&logind_file_badge);
-    logind_box.append(&logind_hdr);
+    body.append(&logind_hdr);
 
     let action_labels: Vec<&'static str> = PowerKeyAction::ALL
         .iter()
         .map(|a| a.label(loc.is_zh()))
         .collect();
 
-    let logind_grid = gtk4::Grid::builder()
-        .column_spacing(12)
-        .row_spacing(8)
-        .hexpand(true)
-        .build();
-
-    let pk_lbl = gtk4::Label::new(Some(tr(loc, "电源键按下动作：", "Power Button Action:")));
-    pk_lbl.add_css_class("nd-caption");
-    pk_lbl.set_halign(gtk4::Align::Start);
+    let logind_list = build_list();
+    let pk_row = build_list_row(
+        None,
+        tr(loc, "电源键按下动作", "Power Button Action"),
+        None,
+        false,
+    );
     let pk_dd = gtk4::DropDown::from_strings(&action_labels);
-    pk_dd.set_hexpand(true);
     pk_dd.update_property(&[gtk4::accessible::Property::Label(tr(
         loc,
         "电源键按下动作",
         "Power Button Action",
     ))]);
     set_pointer(&pk_dd);
+    pk_row.trailing.append(&pk_dd);
+    logind_list.append(&pk_row.root);
 
-    let lid_lbl = gtk4::Label::new(Some(tr(loc, "笔记本合盖动作：", "Laptop Lid Close Action:")));
-    lid_lbl.add_css_class("nd-caption");
-    lid_lbl.set_halign(gtk4::Align::Start);
+    let lid_row = build_list_row(
+        None,
+        tr(loc, "笔记本合盖动作", "Laptop Lid Close Action"),
+        None,
+        false,
+    );
     let lid_dd = gtk4::DropDown::from_strings(&action_labels);
-    lid_dd.set_hexpand(true);
     lid_dd.update_property(&[gtk4::accessible::Property::Label(tr(
         loc,
         "笔记本合盖动作",
         "Laptop Lid Close Action",
     ))]);
     set_pointer(&lid_dd);
+    lid_row.trailing.append(&lid_dd);
+    logind_list.append(&lid_row.root);
 
     let apply_logind_btn = gtk4::Button::with_label(tr(loc, "应用电源策略", "Apply Power Policy"));
     apply_logind_btn.add_css_class("nd-action-primary");
@@ -615,19 +612,8 @@ pub fn build_usb_power_card(
         apply_logind_btn.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
     }
 
-    logind_grid.attach(&pk_lbl, 0, 0, 1, 1);
-    logind_grid.attach(&pk_dd, 1, 0, 1, 1);
-    logind_grid.attach(&lid_lbl, 0, 1, 1, 1);
-    logind_grid.attach(&lid_dd, 1, 1, 1, 1);
-
     let logind_action_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let logind_spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-    logind_spacer.set_hexpand(true);
-    logind_action_row.append(&logind_spacer);
-    logind_action_row.append(&apply_logind_btn);
-    logind_box.append(&logind_grid);
-    logind_box.append(&logind_action_row);
-
+    logind_action_row.add_css_class("nd-row");
     let logind_note = gtk4::Label::new(Some(tr(
         loc,
         "通过 Polkit 写入独立配置 50-niridesk-power.conf 并平滑重载 logind，不会中断当前桌面会话。",
@@ -636,9 +622,12 @@ pub fn build_usb_power_card(
     logind_note.add_css_class("nd-caption");
     logind_note.set_halign(gtk4::Align::Start);
     logind_note.set_xalign(0.0);
+    logind_note.set_hexpand(true);
     logind_note.set_wrap(true);
-    logind_box.append(&logind_note);
-    body.append(&logind_box);
+    logind_action_row.append(&logind_note);
+    logind_action_row.append(&apply_logind_btn);
+    logind_list.append(&logind_action_row);
+    body.append(&logind_list);
 
     // ------------------------------------------------------------------------
     // Async state hydration & Polkit wiring
@@ -686,7 +675,8 @@ pub fn build_usb_power_card(
             } else {
                 for dev in &snap.usb_devices {
                     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-                    row.add_css_class("nd-stream-row");
+                    row.add_css_class("nd-row");
+                    row.add_css_class("compact");
 
                     let info_col = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
                     info_col.set_hexpand(true);
@@ -697,7 +687,7 @@ pub fn build_usb_power_card(
                         format!("{} · {}", dev.manufacturer.trim(), dev.product_name.trim())
                     };
                     let title_lbl = gtk4::Label::new(Some(&title_txt));
-                    title_lbl.add_css_class("nd-nav-title");
+                    title_lbl.add_css_class("nd-row-title");
                     title_lbl.add_css_class("nd-user-content");
                     title_lbl.set_halign(gtk4::Align::Start);
                     configure_ellipsize(&title_lbl, 34);

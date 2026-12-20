@@ -30,7 +30,7 @@ use niridesk_sys::{
 
 use super::set_flow_children_unfocusable;
 use crate::domains::{
-    DomainCoordinator, build_section_card, clear_box_children, configure_ellipsize,
+    DomainCoordinator, build_list, build_section_card, clear_box_children, configure_ellipsize,
     confirm_destructive, make_pill_button, set_pill_active, set_pointer,
 };
 use crate::i18n_helpers::{
@@ -210,13 +210,14 @@ pub(super) fn build_keybinds_matrix_card(
 
     let custom_expander = gtk4::Expander::builder()
         .label(tr(loc, "管理自定义快捷键", "Manage Custom Keybinds"))
-        .expanded(true)
+        .expanded(false)
         .hexpand(true)
         .build();
+    custom_expander.add_css_class("nd-disclosure");
     set_pointer(&custom_expander);
 
     let custom_panel = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    custom_panel.add_css_class("nd-subcard");
+    custom_panel.add_css_class("nd-inset");
 
     // Responsive 2-row form prevents clipping at `tightening_threshold(880)` in `en_US`.
     let custom_entries_flow = gtk4::FlowBox::builder()
@@ -498,9 +499,11 @@ pub(super) fn build_keybinds_matrix_card(
                 total_filtered.min(INITIAL_KEYBIND_CAP)
             };
 
+            let kb_list = build_list();
             for kb in filtered.into_iter().take(visible_count) {
                 let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-                row.add_css_class("nd-stream-row");
+                row.add_css_class("nd-row");
+                row.add_css_class("compact");
                 row.set_hexpand(true);
 
                 let chord_txt = localize_keychord_badge(&kb.chord, loc);
@@ -511,7 +514,7 @@ pub(super) fn build_keybinds_matrix_card(
 
                 let title_txt = localize_keybind_title(kb, loc);
                 let title_lbl = gtk4::Label::new(Some(&title_txt));
-                title_lbl.add_css_class("nd-nav-title");
+                title_lbl.add_css_class("nd-row-title");
                 title_lbl.set_halign(gtk4::Align::Start);
                 title_lbl.set_hexpand(true);
                 configure_ellipsize(&title_lbl, 46);
@@ -546,8 +549,9 @@ pub(super) fn build_keybinds_matrix_card(
                 src_badge.set_valign(gtk4::Align::Center);
                 row.append(&src_badge);
 
-                rows_container.append(&row);
+                kb_list.append(&row);
             }
+            rows_container.append(&kb_list);
 
             if total_filtered > visible_count {
                 let foot_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
@@ -699,9 +703,11 @@ pub(super) fn build_keybinds_matrix_card(
 
             let ro = rt_base.read_only_mode;
             let is_busy = busy_base.get();
+            let custom_list = build_list();
             for entry in snapshot {
                 let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-                row.add_css_class("nd-stream-row");
+                row.add_css_class("nd-row");
+                row.add_css_class("compact");
                 row.set_hexpand(true);
 
                 let kbd_lbl = gtk4::Label::new(Some(&entry.chord));
@@ -716,7 +722,7 @@ pub(super) fn build_keybinds_matrix_card(
 
                 if !entry.title.trim().is_empty() {
                     let t_lbl = gtk4::Label::new(Some(entry.title.trim()));
-                    t_lbl.add_css_class("nd-nav-title");
+                    t_lbl.add_css_class("nd-row-title");
                     t_lbl.add_css_class("nd-user-content");
                     t_lbl.set_halign(gtk4::Align::Start);
                     configure_ellipsize(&t_lbl, 36);
@@ -973,8 +979,9 @@ pub(super) fn build_keybinds_matrix_card(
                 });
 
                 row.append(&del_btn);
-                list_w.append(&row);
+                custom_list.append(&row);
             }
+            list_w.append(&custom_list);
         })
     };
     *custom_rows_slot.borrow_mut() = Some(Rc::clone(&rebuild_custom_rows_fn));

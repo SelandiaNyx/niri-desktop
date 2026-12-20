@@ -28,12 +28,14 @@ use niridesk_sys::{
 };
 
 use super::{
-    AudioDomainShared, apply_mute_and_overamp_visuals, clamp_volume_percent,
-    configure_flow_unfocusable, set_switch_pointer,
+    AudioDomainShared, MuteKind, append_row_caption, apply_mute_and_overamp_visuals,
+    build_compact_dropdown, build_icon_pill, build_list_note_row, build_mute_toggle,
+    clamp_volume_percent, set_switch_pointer, sync_mute_button,
 };
 use crate::domains::{
-    BadgeKind, DomainCoordinator, build_section_card, clear_box_children, configure_ellipsize,
-    make_pill_button, safe_icon, set_badge_state, set_pill_active, set_pointer,
+    BadgeKind, DomainCoordinator, SegmentedControl, build_list, build_list_row,
+    build_section_card, build_segmented, clear_box_children, safe_icon, set_badge_state,
+    set_pointer,
 };
 use crate::i18n_helpers::{localize_audio_device_name, localize_audio_stream_name};
 use crate::runtime::{StudioInitialData, StudioRuntime};
@@ -74,148 +76,148 @@ pub(super) fn build_quantum_guard_card(
     clock_badge.add_css_class("nd-tabular");
     in_actions.append(&clock_badge);
 
-    let quantum_row = gtk4::FlowBox::builder()
-        .selection_mode(gtk4::SelectionMode::None)
-        .min_children_per_line(1)
-        .max_children_per_line(5)
-        .column_spacing(6)
-        .row_spacing(6)
-        .homogeneous(false)
-        .hexpand(true)
-        .build();
-    let q_lbl = gtk4::Label::new(Some(tr(loc, "PipeWire 采样缓冲帧", "Clock Quantum")));
-    q_lbl.add_css_class("nd-caption");
-    q_lbl.set_valign(gtk4::Align::Center);
-    quantum_row.insert(&q_lbl, -1);
+    // Row grammar: one `.nd-list` with two rows — quantum segmented + anti-crackle guard switch.
+    let tune_list = build_list();
+
+    let quantum_row = build_list_row(
+        None,
+        tr(loc, "PipeWire 采样缓冲帧", "Clock Quantum"),
+        Some(&format_quantum_caption(init_q, init_rate, loc)),
+        false,
+    );
+    let quantum_caption = quantum_row
+        .subtitle
+        .clone()
+        .unwrap_or_else(|| gtk4::Label::new(None));
 
     let quantum_choices: [Option<u32>; 4] = [None, Some(256), Some(512), Some(1024)];
-    let quantum_btns: Vec<(Option<u32>, gtk4::Button)> = quantum_choices
+    let quantum_tips: Vec<String> = quantum_choices
         .iter()
-        .map(|q_opt| {
-            let lbl = format_quantum_choice_label(*q_opt, init_rate, loc);
-            let b = make_pill_button(&lbl, *q_opt == initial.audio_snapshot.clock.force_quantum);
-            b.add_css_class("nd-tabular");
-            quantum_row.insert(&b, -1);
-            (*q_opt, b)
-        })
+        .map(|q| format_quantum_choice_label(*q, init_rate, loc))
         .collect();
-    configure_flow_unfocusable(&quantum_row);
-    let quantum_btns_rc = Rc::new(quantum_btns);
+    let quantum_opts: Vec<(Option<u32>, &str, Option<&str>)> = quantum_choices
+        .iter()
+        .zip(quantum_tips.iter())
+        .map(|(q, tip)| (*q, format_quantum_short_label(*q, loc), Some(tip.as_str())))
+        .collect();
 
-    for (q_opt, btn) in quantum_btns_rc.iter() {
-        let target_q = *q_opt;
+    // The applied value is tracked separately so a rejected / read-only click can snap the
+    // segmented control back to the real PipeWire state without re-firing `on_select`.
+    let applied_q: Rc<Cell<Option<u32>>> =
+        Rc::new(Cell::new(initial.audio_snapshot.clock.force_quantum));
+    let seg_slot: Rc<RefCell<Option<SegmentedControl<Option<u32>>>>> = Rc::new(RefCell::new(None));
+    let quantum_seg = {
         let rt = runtime.clone();
-        let all_q = Rc::clone(&quantum_btns_rc);
         let c_badge = clock_badge.clone();
+        let cap_lbl = quantum_caption.clone();
         let coord_c = coord.clone();
         let shared_c = shared.clone();
-        btn.connect_clicked(move |_| {
-            if rt.read_only_mode {
-                coord_c.toast(tr(
-                    loc,
-                    "只读预览模式：无法更改缓冲帧。",
-                    "Read-only preview mode.",
-                ));
-                return;
-            }
-            let audio_c = rt.audio.clone();
-            let c_badge_done = c_badge.clone();
-            let all_q_done = Rc::clone(&all_q);
-            let coord_done = coord_c.clone();
-            let sh = shared_c.clone();
-            coord_c.spawn_scoped(
-                &rt,
-                async move {
-                    let set_res = audio_c
-                        .set_pipewire_force_quantum(target_q)
-                        .await
-                        .map_err(|e| e.to_string());
-                    let snap = audio_c.refresh_snapshot().await.ok();
-                    (set_res, snap)
-                },
-                move |(set_res, snap_opt)| {
-                    if let Err(err) = set_res {
-                        coord_done.toast(&match loc {
-                            UiLocale::ZhCn => format!("切换 PipeWire 缓冲帧失败：{err}"),
-                            UiLocale::EnUs => format!("Failed setting PipeWire quantum: {err}"),
-                        });
+        let applied = Rc::clone(&applied_q);
+        let slot = Rc::clone(&seg_slot);
+        build_segmented(
+            &quantum_opts,
+            initial.audio_snapshot.clock.force_quantum,
+            move |target_q| {
+                if rt.read_only_mode {
+                    coord_c.toast(tr(
+                        loc,
+                        "只读预览模式：无法更改缓冲帧。",
+                        "Read-only preview mode.",
+                    ));
+                    if let Some(seg) = slot.borrow().as_ref() {
+                        seg.set_active(applied.get());
                     }
-                    if let Some(ref s) = snap_opt {
-                        let q = s.clock.force_quantum.or(s.clock.quantum).unwrap_or(1024);
-                        let r = s.clock.rate.unwrap_or(48_000);
-                        c_badge_done.set_text(&format!("{q} · {r}Hz"));
-                        for (opt, b) in all_q_done.iter() {
-                            b.set_label(&format_quantum_choice_label(*opt, r, loc));
-                            set_pill_active(b, *opt == s.clock.force_quantum);
+                    return;
+                }
+                let audio_c = rt.audio.clone();
+                let c_badge_done = c_badge.clone();
+                let cap_done = cap_lbl.clone();
+                let coord_done = coord_c.clone();
+                let sh = shared_c.clone();
+                let applied_done = Rc::clone(&applied);
+                let slot_done = Rc::clone(&slot);
+                coord_c.spawn_scoped(
+                    &rt,
+                    async move {
+                        let set_res = audio_c
+                            .set_pipewire_force_quantum(target_q)
+                            .await
+                            .map_err(|e| e.to_string());
+                        let snap = audio_c.refresh_snapshot().await.ok();
+                        (set_res, snap)
+                    },
+                    move |(set_res, snap_opt)| {
+                        if let Err(err) = set_res {
+                            coord_done.toast(&match loc {
+                                UiLocale::ZhCn => format!("切换 PipeWire 缓冲帧失败：{err}"),
+                                UiLocale::EnUs => format!("Failed setting PipeWire quantum: {err}"),
+                            });
                         }
-                        sh.apply_snapshot(s);
-                    }
-                },
-            );
-        });
-    }
-    in_body.append(&quantum_row);
+                        if let Some(ref s) = snap_opt {
+                            let q = s.clock.force_quantum.or(s.clock.quantum).unwrap_or(1024);
+                            let r = s.clock.rate.unwrap_or(48_000);
+                            c_badge_done.set_text(&format!("{q} · {r}Hz"));
+                            cap_done.set_text(&format_quantum_caption(q, r, loc));
+                            applied_done.set(s.clock.force_quantum);
+                            sh.apply_snapshot(s);
+                        }
+                        if let Some(seg) = slot_done.borrow().as_ref() {
+                            seg.set_active(applied_done.get());
+                        }
+                    },
+                );
+            },
+        )
+    };
+    quantum_seg.container.add_css_class("nd-tabular");
+    quantum_row.trailing.append(&quantum_seg.container);
+    *seg_slot.borrow_mut() = Some(quantum_seg.clone());
+    tune_list.append(&quantum_row.root);
 
-    // Keep clock badge & quantum pills synced with incoming AudioSnapshot updates
+    // Keep clock badge, caption & quantum segmented synced with incoming AudioSnapshot updates
     {
         let cb = clock_badge.clone();
-        let all_q = Rc::clone(&quantum_btns_rc);
+        let cap_lbl = quantum_caption;
+        let seg = quantum_seg;
+        let applied = Rc::clone(&applied_q);
         shared.on_snapshot(Rc::new(move |snap: &AudioSnapshot| {
             let q = snap.clock.force_quantum.or(snap.clock.quantum).unwrap_or(1024);
             let r = snap.clock.rate.unwrap_or(48_000);
             cb.set_text(&format!("{q} · {r}Hz"));
-            for (opt, b) in all_q.iter() {
-                b.set_label(&format_quantum_choice_label(*opt, r, loc));
-                set_pill_active(b, *opt == snap.clock.force_quantum);
+            cap_lbl.set_text(&format_quantum_caption(q, r, loc));
+            applied.set(snap.clock.force_quantum);
+            seg.set_active(snap.clock.force_quantum);
+            for opt in quantum_choices {
+                seg.set_option_tooltip(opt, Some(&format_quantum_choice_label(opt, r, loc)));
             }
         }));
     }
 
     // Universal High-Rate USB & Gaming Anti-Crackle Guard (Rule 1 + Rule 2)
-    let guard_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-    guard_row.add_css_class("nd-subcard");
-    guard_row.set_hexpand(true);
-
-    let guard_text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
-    guard_text_col.set_hexpand(true);
-
-    let guard_title_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let guard_title = gtk4::Label::new(Some(tr(
-        loc,
-        "高采样率 USB 与游戏防爆音保护",
-        "High-Rate USB & Gaming Anti-Crackle Guard",
-    )));
-    guard_title.add_css_class("nd-nav-title");
-    guard_title.set_halign(gtk4::Align::Start);
+    let guard_row = build_list_row(
+        None,
+        tr(
+            loc,
+            "高采样率 USB 与游戏防爆音保护",
+            "High-Rate USB & Gaming Anti-Crackle Guard",
+        ),
+        Some(tr(
+            loc,
+            "自动按 USB 硬件采样率等比扩展 ALSA 缓冲余量，并为 Wine 游戏设置 10.7ms 安全底线。",
+            "Proportionally scales ALSA headroom for >= 96 kHz USB sinks (~10.7 ms) and sets a 512/48000 floor for Wine/games.",
+        )),
+        false,
+    );
 
     let guard_badge = gtk4::Label::new(Some(tr(loc, "检测中", "Probing")));
     guard_badge.add_css_class("nd-badge");
     guard_badge.add_css_class("nd-tabular");
-    guard_title_row.append(&guard_title);
-    guard_title_row.append(&guard_badge);
-
-    let guard_desc = gtk4::Label::new(Some(tr(
-        loc,
-        "自动按 USB 硬件采样率等比扩展 ALSA 缓冲余量，并为 Wine 游戏设置 10.7ms 安全底线。",
-        "Proportionally scales ALSA headroom for >= 96 kHz USB sinks (~10.7 ms) and sets a 512/48000 floor for Wine/games.",
-    )));
-    guard_desc.add_css_class("nd-caption");
-    guard_desc.set_halign(gtk4::Align::Start);
-    guard_desc.set_wrap(true);
-    guard_desc.set_xalign(0.0);
 
     let guard_hw_lbl = gtk4::Label::new(None);
-    guard_hw_lbl.add_css_class("nd-caption");
     guard_hw_lbl.add_css_class("nd-tabular");
     guard_hw_lbl.add_css_class("nd-user-content");
-    guard_hw_lbl.set_halign(gtk4::Align::Start);
-    guard_hw_lbl.set_wrap(true);
-    guard_hw_lbl.set_xalign(0.0);
     guard_hw_lbl.set_visible(false);
-
-    guard_text_col.append(&guard_title_row);
-    guard_text_col.append(&guard_desc);
-    guard_text_col.append(&guard_hw_lbl);
+    append_row_caption(&guard_row, &guard_hw_lbl);
 
     let guard_switch = gtk4::Switch::new();
     guard_switch.set_valign(gtk4::Align::Center);
@@ -230,9 +232,10 @@ pub(super) fn build_quantum_guard_card(
         guard_switch.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
     }
 
-    guard_row.append(&guard_text_col);
-    guard_row.append(&guard_switch);
-    in_body.append(&guard_row);
+    guard_row.trailing.append(&guard_badge);
+    guard_row.trailing.append(&guard_switch);
+    tune_list.append(&guard_row.root);
+    in_body.append(&tune_list);
 
     let guard_suppress = Rc::new(Cell::new(false));
     let render_guard_status = {
@@ -248,6 +251,7 @@ pub(super) fn build_quantum_guard_card(
             set_badge_state(&badge_w, kind, badge_txt);
             if let Some(hw_summary) = format_audio_guard_hw_summary(st, loc) {
                 hw_w.set_text(&hw_summary);
+                hw_w.set_tooltip_text(Some(&hw_summary));
                 hw_w.set_visible(true);
             } else {
                 hw_w.set_visible(false);
@@ -371,14 +375,16 @@ pub(super) fn build_stream_mixer_card(
     )));
     stream_count_badge.add_css_class("nd-badge");
 
-    let refresh_audio_btn = gtk4::Button::with_label(tr(loc, "刷新音频列表", "Refresh Audio"));
-    refresh_audio_btn.add_css_class("nd-pill-btn");
-    set_pointer(&refresh_audio_btn);
+    let refresh_audio_btn = build_icon_pill(
+        "view-refresh-symbolic",
+        "emblem-synchronizing-symbolic",
+        tr(loc, "刷新音频列表", "Refresh Audio"),
+    );
 
     mix_actions.append(&stream_count_badge);
     mix_actions.append(&refresh_audio_btn);
 
-    let streams_list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    let streams_list_box = build_list();
     mix_body.append(&streams_list_box);
 
     let stream_mixer_cache: Rc<RefCell<StreamMixerCache>> =
@@ -467,11 +473,7 @@ fn sync_stream_mixer_in_place(
                 );
                 w.app_lbl.set_text(&app_txt);
                 w.mute_btn.set_active(stream.muted);
-                w.mute_btn.set_label(if stream.muted {
-                    tr(locale, "已静音", "Muted")
-                } else {
-                    tr(locale, "发声中", "Playing")
-                });
+                sync_mute_button(&w.mute_btn, MuteKind::Stream, stream.muted, locale);
                 let max_ceil = f64::from(rt.audio.max_volume_percent().max(stream.volume_percent));
                 if (w.adj.upper() - max_ceil).abs() > f64::EPSILON {
                     w.adj.set_upper(max_ceil);
@@ -503,21 +505,11 @@ fn sync_stream_mixer_in_place(
     cache.sink_names = new_sink_names;
     clear_box_children(container);
     if streams.is_empty() {
-        let empty_card = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-        empty_card.add_css_class("nd-subcard");
-        let icon = gtk4::Image::from_icon_name("multimedia-volume-control-symbolic");
-        let lbl = gtk4::Label::new(Some(tr(
+        container.append(&build_list_note_row(tr(
             locale,
             "当前没有正在播放声音的应用程序。当应用发声时，此处将显示独立音量滑杆与声卡切换菜单。",
             "No applications are currently playing audio. Active playback streams appear here automatically.",
         )));
-        lbl.add_css_class("nd-caption");
-        lbl.set_wrap(true);
-        lbl.set_xalign(0.0);
-        lbl.set_hexpand(true);
-        empty_card.append(&icon);
-        empty_card.append(&lbl);
-        container.append(&empty_card);
         return;
     }
 
@@ -526,45 +518,29 @@ fn sync_stream_mixer_in_place(
         .enumerate()
         .map(|(i, s)| localize_audio_device_name(&s.description, false, i, locale))
         .collect();
-    let sink_refs: Vec<&str> = sink_labels.iter().map(String::as_str).collect();
 
     for stream in streams {
-        let row_card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-        row_card.add_css_class("nd-subcard");
-
-        let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        let icon = safe_icon(stream.icon_name.as_deref(), "audio-speakers-symbolic");
-
+        // One compact `.nd-row` per stream: [app icon | app — media …] → [mute][slider][%][route]
         let app_txt = localize_audio_stream_name(
             &stream.app_name,
             stream.media_name.as_deref(),
             stream.pid,
             locale,
         );
-        let app_lbl = gtk4::Label::new(Some(&app_txt));
-        app_lbl.add_css_class("nd-nav-title");
+        let row = build_list_row(None, &app_txt, None, false);
+        let app_lbl = row.title.clone();
         app_lbl.add_css_class("nd-user-content");
-        app_lbl.set_halign(gtk4::Align::Start);
-        app_lbl.set_hexpand(true);
-        configure_ellipsize(&app_lbl, 44);
-
-        top.append(&icon);
-        top.append(&app_lbl);
         if let Some(pid) = stream.pid.filter(|&p| p > 0) {
-            let pid_badge = gtk4::Label::new(Some(&format!("PID {pid}")));
-            pid_badge.add_css_class("nd-badge");
-            top.append(&pid_badge);
+            app_lbl.set_tooltip_text(Some(&format!("{app_txt} · PID {pid}")));
+        }
+        if let Some(inner) = row.root.downcast_ref::<gtk4::Box>() {
+            let icon = safe_icon(stream.icon_name.as_deref(), "audio-speakers-symbolic");
+            icon.set_pixel_size(16);
+            icon.set_valign(gtk4::Align::Center);
+            inner.prepend(&icon);
         }
 
-        let controls = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        let s_mute = gtk4::ToggleButton::with_label(if stream.muted {
-            tr(locale, "已静音", "Muted")
-        } else {
-            tr(locale, "发声中", "Playing")
-        });
-        s_mute.add_css_class("nd-pill-btn");
-        s_mute.set_active(stream.muted);
-        set_pointer(&s_mute);
+        let s_mute = build_mute_toggle(MuteKind::Stream, stream.muted, locale);
 
         let max_ceil = f64::from(rt.audio.max_volume_percent().max(stream.volume_percent));
         let s_adj =
@@ -572,7 +548,9 @@ fn sync_stream_mixer_in_place(
         let s_scale = gtk4::Scale::new(gtk4::Orientation::Horizontal, Some(&s_adj));
         s_scale.add_css_class("nd-tactile-slider");
         s_scale.set_draw_value(false);
-        s_scale.set_hexpand(true);
+        s_scale.set_hexpand(false);
+        s_scale.set_size_request(STREAM_SLIDER_WIDTH, -1);
+        s_scale.set_valign(gtk4::Align::Center);
         s_scale.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
             app_lbl.upcast_ref(),
         ])]);
@@ -585,7 +563,9 @@ fn sync_stream_mixer_in_place(
 
         let s_val = gtk4::Label::new(Some(&format!("{}%", stream.volume_percent)));
         s_val.add_css_class("nd-metric-sm");
-        s_val.set_width_chars(5);
+        s_val.add_css_class("nd-tabular");
+        s_val.set_width_chars(4);
+        s_val.set_xalign(1.0);
         apply_mute_and_overamp_visuals(
             &s_mute,
             &s_scale,
@@ -629,11 +609,7 @@ fn sync_stream_mixer_in_place(
             let s_adj_c = s_adj.clone();
             s_mute.connect_toggled(move |tb| {
                 let muted = tb.is_active();
-                tb.set_label(if muted {
-                    tr(locale, "已静音", "Muted")
-                } else {
-                    tr(locale, "发声中", "Playing")
-                });
+                sync_mute_button(tb, MuteKind::Stream, muted, locale);
                 apply_mute_and_overamp_visuals(
                     tb,
                     &s_scale_c,
@@ -654,12 +630,12 @@ fn sync_stream_mixer_in_place(
             });
         }
 
-        controls.append(&s_mute);
-        controls.append(&s_scale);
-        controls.append(&s_val);
+        row.trailing.append(&s_mute);
+        row.trailing.append(&s_scale);
+        row.trailing.append(&s_val);
 
-        let route_dd_opt = if !sink_refs.is_empty() {
-            let route_dd = gtk4::DropDown::from_strings(&sink_refs);
+        let route_dd_opt = if !sink_labels.is_empty() {
+            let route_dd = build_compact_dropdown(&sink_labels, ROUTE_DROPDOWN_MAX_CHARS);
             route_dd.add_css_class("nd-user-content");
             route_dd.update_property(&[gtk4::accessible::Property::Label(tr(
                 locale,
@@ -671,7 +647,6 @@ fn sync_stream_mixer_in_place(
                 "将该音频流热切换至指定输出设备",
                 "Route this audio stream to a specific output sink",
             )));
-            set_pointer(&route_dd);
             if let Some(cur_sink_pos) = sinks.iter().position(|s| s.index == stream.sink_index) {
                 route_dd.set_selected(cur_sink_pos as u32);
             }
@@ -692,15 +667,13 @@ fn sync_stream_mixer_in_place(
                     });
                 }
             });
-            controls.append(&route_dd);
+            row.trailing.append(&route_dd);
             Some(route_dd)
         } else {
             None
         };
 
-        row_card.append(&top);
-        row_card.append(&controls);
-        container.append(&row_card);
+        container.append(&row.root);
 
         cache.rows.insert(
             stream.index,
@@ -720,6 +693,32 @@ pub(super) fn format_stream_count(count: usize, locale: UiLocale) -> String {
     match locale {
         UiLocale::ZhCn => format!("{count} 个活动音频流"),
         UiLocale::EnUs => format!("{count} Active Streams"),
+    }
+}
+
+/// Fixed width of a per-app stream slider so long app titles ellipsize instead of squeezing it.
+const STREAM_SLIDER_WIDTH: i32 = 160;
+
+/// Closed-state character budget of the per-stream output route DropDown.
+const ROUTE_DROPDOWN_MAX_CHARS: i32 = 18;
+
+/// Short segmented label for a quantum choice (full latency description lives in the tooltip).
+pub(super) fn format_quantum_short_label(q_opt: Option<u32>, locale: UiLocale) -> &'static str {
+    match q_opt {
+        None => tr(locale, "自动", "Auto"),
+        Some(256) => "256",
+        Some(512) => "512",
+        Some(1024) => "1024",
+        Some(_) => tr(locale, "自定义", "Custom"),
+    }
+}
+
+/// One-line live caption under the quantum row: current frames, sample rate and buffer latency.
+pub(super) fn format_quantum_caption(quantum: u32, rate_hz: u32, locale: UiLocale) -> String {
+    let ms = f64::from(quantum) * 1000.0 / f64::from(rate_hz.max(1));
+    match locale {
+        UiLocale::ZhCn => format!("当前 {quantum} 帧 · {rate_hz} Hz · 延迟 {ms:.1}ms"),
+        UiLocale::EnUs => format!("Now {quantum} frames · {rate_hz} Hz · {ms:.1}ms latency"),
     }
 }
 
@@ -809,6 +808,33 @@ mod tests {
             format_quantum_choice_label(Some(1024), 48000, UiLocale::ZhCn),
             "1024 (21.3ms 节能)"
         );
+
+        assert_eq!(format_quantum_short_label(None, UiLocale::ZhCn), "自动");
+        assert_eq!(format_quantum_short_label(None, UiLocale::EnUs), "Auto");
+        assert_eq!(format_quantum_short_label(Some(512), UiLocale::EnUs), "512");
+        assert_eq!(
+            format_quantum_caption(512, 48000, UiLocale::ZhCn),
+            "当前 512 帧 · 48000 Hz · 延迟 10.7ms"
+        );
+        assert_eq!(
+            format_quantum_caption(1024, 48000, UiLocale::EnUs),
+            "Now 1024 frames · 48000 Hz · 21.3ms latency"
+        );
+        // Zero sample rate must never divide by zero.
+        assert!(format_quantum_caption(256, 0, UiLocale::EnUs).contains("256000.0ms"));
+        for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+            let d_loc = match loc {
+                UiLocale::ZhCn => niridesk_design::UiLocale::ZhCn,
+                UiLocale::EnUs => niridesk_design::UiLocale::EnUs,
+            };
+            assert_eq!(
+                niridesk_design::validate_single_language_copy(
+                    d_loc,
+                    &format_quantum_caption(512, 48000, loc)
+                ),
+                Ok(())
+            );
+        }
     }
 
     #[test]

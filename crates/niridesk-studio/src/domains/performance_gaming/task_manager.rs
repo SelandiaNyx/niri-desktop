@@ -33,9 +33,9 @@ use niridesk_sys::{
 };
 
 use crate::domains::{
-    BadgeKind, DesktopAppIndex, DomainCoordinator, app_icon_widget, build_section_card,
-    clear_box_children, configure_ellipsize, confirm_destructive, make_pill_button,
-    score_search_match, set_badge_state, set_pill_active, set_pointer,
+    BadgeKind, DesktopAppIndex, DomainCoordinator, app_icon_widget, build_list,
+    build_section_card, clear_box_children, configure_ellipsize, confirm_destructive,
+    make_pill_button, score_search_match, set_badge_state, set_pill_active, set_pointer,
 };
 use crate::i18n_helpers::{format_bytes_compact, localize_process_label};
 use crate::runtime::{StudioInitialData, StudioRuntime};
@@ -156,7 +156,7 @@ pub fn build_task_manager_card(
     proc_count_bar.append(&btn_proc_expand);
     proc_body.append(&proc_count_bar);
 
-    let proc_list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 5);
+    let proc_list_box = build_list();
     let proc_scroller = gtk4::ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Never)
         .vscrollbar_policy(gtk4::PolicyType::Automatic)
@@ -728,13 +728,14 @@ fn populate_process_rows(
 
     let self_pid = std::process::id() as i32;
     for (_, proc, icon_spec, friendly) in filtered.into_iter().take(limit) {
-        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-        row.add_css_class("nd-subcard");
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        row.add_css_class("nd-row");
+        row.add_css_class("compact");
 
         let icon_w = app_icon_widget(
             icon_spec.as_deref(),
             "application-x-executable-symbolic",
-            24,
+            20,
         );
         row.append(&icon_w);
 
@@ -753,7 +754,7 @@ fn populate_process_rows(
         info_col.set_hexpand(true);
 
         let name_lbl = gtk4::Label::new(Some(&title_text));
-        name_lbl.add_css_class("nd-nav-title");
+        name_lbl.add_css_class("nd-row-title");
         name_lbl.add_css_class("nd-user-content");
         name_lbl.set_halign(gtk4::Align::Start);
         configure_ellipsize(&name_lbl, 34);
@@ -1191,12 +1192,14 @@ fn build_process_manage_popover(
     head.append(&pid_badge);
     root.append(&head);
 
+    let pop_list = build_list();
+
     let detail_card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    detail_card.add_css_class("nd-subcard");
+    detail_card.add_css_class("nd-row");
 
     let detail_head = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let detail_title = gtk4::Label::new(Some(tr(loc, "进程详情与内核拓扑", "Process Telemetry")));
-    detail_title.add_css_class("nd-nav-title");
+    detail_title.add_css_class("nd-row-title");
     detail_title.set_halign(gtk4::Align::Start);
     detail_title.set_hexpand(true);
 
@@ -1253,11 +1256,11 @@ fn build_process_manage_popover(
     detail_grid.attach(&cgroup_val, 1, 4, 3, 1);
 
     detail_card.append(&detail_grid);
-    root.append(&detail_card);
+    pop_list.append(&detail_card);
 
-    // Per-Process Disk I/O & Open FD Breakdown card
+    // Per-Process Disk I/O & Open FD Breakdown row
     let io_fd_card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    io_fd_card.add_css_class("nd-subcard");
+    io_fd_card.add_css_class("nd-row");
 
     let io_fd_head = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let io_fd_title = gtk4::Label::new(Some(tr(
@@ -1265,7 +1268,7 @@ fn build_process_manage_popover(
         "磁盘读写与文件描述符 FD",
         "Disk I/O & Open FD Breakdown",
     )));
-    io_fd_title.add_css_class("nd-nav-title");
+    io_fd_title.add_css_class("nd-row-title");
     io_fd_title.set_halign(gtk4::Align::Start);
     io_fd_title.set_hexpand(true);
 
@@ -1320,11 +1323,11 @@ fn build_process_manage_popover(
     io_fd_note_lbl.set_wrap(true);
     io_fd_note_lbl.set_visible(false);
     io_fd_card.append(&io_fd_note_lbl);
-    root.append(&io_fd_card);
+    pop_list.append(&io_fd_card);
 
-    // Active TCP/UDP Sockets card
+    // Active TCP/UDP Sockets row
     let sockets_card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    sockets_card.add_css_class("nd-subcard");
+    sockets_card.add_css_class("nd-row");
 
     let sock_head = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let sock_title = gtk4::Label::new(Some(tr(
@@ -1332,7 +1335,7 @@ fn build_process_manage_popover(
         "活跃 TCP / UDP 套接字",
         "Active TCP / UDP Sockets",
     )));
-    sock_title.add_css_class("nd-nav-title");
+    sock_title.add_css_class("nd-row-title");
     sock_title.set_halign(gtk4::Align::Start);
     sock_title.set_hexpand(true);
 
@@ -1353,12 +1356,12 @@ fn build_process_manage_popover(
         .child(&sock_list_box)
         .build();
     sockets_card.append(&sock_scroller);
-    root.append(&sockets_card);
+    pop_list.append(&sockets_card);
 
     let prio_card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    prio_card.add_css_class("nd-subcard");
+    prio_card.add_css_class("nd-row");
     let prio_title = gtk4::Label::new(Some(tr(loc, "进程优先级预设", "Process Priority Presets")));
-    prio_title.add_css_class("nd-nav-title");
+    prio_title.add_css_class("nd-row-title");
     prio_title.set_halign(gtk4::Align::Start);
     prio_card.append(&prio_title);
 
@@ -1390,12 +1393,12 @@ fn build_process_manage_popover(
         prio_btns.borrow_mut().push((nice_val_preset, b));
     }
     prio_card.append(&prio_row);
-    root.append(&prio_card);
+    pop_list.append(&prio_card);
 
     let aff_card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    aff_card.add_css_class("nd-subcard");
+    aff_card.add_css_class("nd-row");
     let aff_title = gtk4::Label::new(Some(tr(loc, "即时 CPU 绑核", "Live CPU Core Affinity")));
-    aff_title.add_css_class("nd-nav-title");
+    aff_title.add_css_class("nd-row-title");
     aff_title.set_halign(gtk4::Align::Start);
     aff_card.append(&aff_title);
 
@@ -1418,12 +1421,12 @@ fn build_process_manage_popover(
         }
     }
     aff_card.append(&aff_flow);
-    root.append(&aff_card);
+    pop_list.append(&aff_card);
 
     let state_card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    state_card.add_css_class("nd-subcard");
+    state_card.add_css_class("nd-row");
     let state_title = gtk4::Label::new(Some(tr(loc, "进程状态控制", "Process State Control")));
-    state_title.add_css_class("nd-nav-title");
+    state_title.add_css_class("nd-row-title");
     state_title.set_halign(gtk4::Align::Start);
     state_card.append(&state_title);
 
@@ -1441,7 +1444,8 @@ fn build_process_manage_popover(
     ctrl_row.append(&ctrl_spacer);
     ctrl_row.append(&force_kill_btn);
     state_card.append(&ctrl_row);
-    root.append(&state_card);
+    pop_list.append(&state_card);
+    root.append(&pop_list);
 
     let readonly_note_lbl = gtk4::Label::new(Some(tr(
         loc,

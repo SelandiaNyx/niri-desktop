@@ -239,10 +239,10 @@ pub fn generate_shell_gtk4_css(theme: &ResolvedTheme) -> String {
         "transform: scale(0.96);"
     };
 
-    let headline_px = (theme.base_size_px * 1.52).round();
-    let title_px = (theme.base_size_px * 1.15).round();
-    let caption_px = (theme.base_size_px * 0.86).max(11.0).round();
-    let overline_px = (theme.base_size_px * 0.78).max(10.0).round();
+    let headline_px = (theme.base_size_px * 1.48).round();
+    let title_px = (theme.base_size_px * 1.11).round();
+    let caption_px = (theme.base_size_px * 0.88).max(11.5).round();
+    let overline_px = (theme.base_size_px * 0.81).max(10.5).round();
     let telem_tag_px = (theme.base_size_px * 0.72).max(10.0).round();
     let telem_val_px = (theme.base_size_px * 0.74).max(10.0).round();
 
@@ -584,19 +584,49 @@ button.nd-record-pill.pulsing {{
 }}
 
 .nd-ai-bubble {{
-  background-color: var(--nd-surface-high);
+  background-color: transparent;
   color: var(--nd-ink);
-  border: {border_w}px solid var(--nd-border-subtle);
+  border: none;
   border-radius: {card_r}px;
-  box-shadow: {specular_ctrl};
-  padding: 10px 12px;
+  box-shadow: none;
+  padding: 4px 2px;
   {motion_fast}
 }}
 
 .nd-ai-bubble.user {{
   background-color: var(--nd-accent-container);
   color: var(--nd-on-accent-container);
-  border-color: var(--nd-accent);
+  border: {border_w}px solid var(--nd-border-subtle);
+  padding: 8px 12px;
+}}
+
+.nd-ai-status-strip {{
+  background-color: transparent;
+  border-bottom: {border_w}px solid var(--nd-border-subtle);
+  padding: 2px 2px 6px 2px;
+}}
+
+.nd-ai-drawer button.nd-icon-btn {{
+  min-width: 18px;
+  min-height: 18px;
+  padding: 4px;
+}}
+
+.nd-ai-drawer button.nd-action-btn,
+.nd-ai-drawer button.nd-chip {{
+  min-height: 18px;
+  padding: 4px 8px;
+  font-size: {caption_px}px;
+}}
+
+.nd-ai-drawer textview.nd-omniray-entry {{
+  padding: 0px;
+  min-height: 0px;
+}}
+
+.nd-ai-drawer .nd-code-preview {{
+  font-size: 12px;
+  padding: 8px 10px;
 }}
 
 .nd-bento-card {{
@@ -630,7 +660,7 @@ window.nd-studio-window {{
 
 .nd-section-title {{
   font-size: {title_px}px;
-  font-weight: 700;
+  font-weight: 600;
   color: var(--nd-ink);
 }}
 
@@ -661,14 +691,14 @@ scale.nd-tactile-slider trough {{
   background-color: var(--nd-sunken);
   border: {border_w}px solid var(--nd-border-strong);
   border-radius: {pill_r}px;
-  min-height: 8px;
+  min-height: 4px;
 }}
 
 .nd-tactile-slider highlight,
 scale.nd-tactile-slider highlight {{
   background-color: var(--nd-accent);
   border-radius: {pill_r}px;
-  min-height: 8px;
+  min-height: 4px;
 }}
 
 .nd-tactile-slider slider,
@@ -676,9 +706,9 @@ scale.nd-tactile-slider slider {{
   background-color: var(--nd-ink);
   border: 2px solid var(--nd-accent);
   border-radius: {pill_r}px;
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.28);
-  min-width: 16px;
-  min-height: 16px;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.26);
+  min-width: 14px;
+  min-height: 14px;
   margin: -5px 0;
   {motion_fast}
 }}
@@ -854,13 +884,15 @@ tooltip.background {{
   opacity: 1;
 }}
 
-/* Cohesive Native GTK4 Stock Controls (Switches, Inputs, Dropdowns, Scrollbars, Separators, Toasts) */
+/* Cohesive Native GTK4 Stock Controls (Switches, Inputs, Dropdowns, Scrollbars, Separators, Toasts)
+ * NOTE: GTK CSS `min-width`/`min-height` constrain the content box (excluding padding & border).
+ * Outer height = min-height + 2*padding_v + 2*border -> 40x22 switch, 32px entry/dropdown. */
 switch {{
   background-color: var(--nd-sunken);
   border: 1px solid var(--nd-border-strong);
   border-radius: {pill_r}px;
-  min-width: 42px;
-  min-height: 22px;
+  min-width: 34px;
+  min-height: 16px;
   padding: 2px;
   {motion_fast}
 }}
@@ -901,7 +933,7 @@ spinbutton {{
   border: 1px solid var(--nd-border-strong);
   border-radius: {ctrl_r}px;
   padding: 4px 10px;
-  min-height: 30px;
+  min-height: 22px;
   {motion_fast}
 }}
 
@@ -927,7 +959,7 @@ dropdown > button {{
   border-radius: {ctrl_r}px;
   box-shadow: {specular_ctrl};
   padding: 4px 10px;
-  min-height: 30px;
+  min-height: 22px;
   {motion_fast}
 }}
 
@@ -1575,7 +1607,7 @@ levelbar.nd-osd-level block.empty {{
         card_r = g.card_radius_px,
         studio_bg = studio_bg,
         headline_px = headline_px,
-        headline_weight = theme.headline_weight,
+        headline_weight = theme.headline_weight.min(600),
         title_px = title_px,
         overline_px = overline_px,
         tracking = theme.overline_tracking_px,

@@ -1,6 +1,7 @@
-//! `1120×760` Editorial Asymmetric `AdwApplicationWindow` (`org.niridesk.Studio`):
-//! - `240px` Left Navigation Rail grouped into human sections (Overview / Everyday / Connectivity &
-//!   Performance / System & Internals) with crisp symbolic icons + live Footer Card
+//! `1280×840` (monitor-adaptive `960×640..1280×840`) Editorial Asymmetric `AdwApplicationWindow`
+//! (`org.niridesk.Studio`):
+//! - Fixed `240px` Left Navigation Rail grouped into human sections (Overview / Everyday /
+//!   Connectivity & Performance / System & Internals) with crisp symbolic icons + single-line status strip
 //! - Strict single-language UI (`UiLocale::ZhCn` pure Chinese vs `UiLocale::EnUs` pure English)
 //!   with instant live in-place language re-rendering and async system hydration
 //! - Instant `Ctrl+K` Command & Setting Jump Bar overlay
@@ -44,11 +45,43 @@ use crate::runtime::{StudioInitialData, StudioRuntime};
 use crate::search_jump::{
     JumpAction, JumpItem, ScoredJumpItem, build_jump_catalog, search_jump_catalog,
 };
-use crate::style::{archetype_css_class, archetype_labels, generate_studio_css};
+use crate::style::{archetype_css_class, generate_studio_css};
 
-pub const STUDIO_WINDOW_WIDTH: i32 = 1120;
-pub const STUDIO_WINDOW_HEIGHT: i32 = 760;
+pub const STUDIO_WINDOW_WIDTH: i32 = 1280;
+pub const STUDIO_WINDOW_HEIGHT: i32 = 840;
+pub const STUDIO_MIN_WIDTH: i32 = 960;
+pub const STUDIO_MIN_HEIGHT: i32 = 640;
 pub const LEFT_RAIL_WIDTH: i32 = 240;
+
+/// Compute monitor-adaptive logical window dimensions clamped to `960×640 .. 1280×840`
+/// (`70%` width × `80%` height of the largest connected monitor, falling back to `1280×840`
+/// in headless/offscreen runs) so Studio fits 1366×768 laptops as well as 1440p/4K displays.
+pub fn compute_adaptive_window_size() -> (i32, i32) {
+    let mut best_w = 0_i32;
+    let mut best_h = 0_i32;
+    if let Some(display) = gdk4::Display::default() {
+        let monitors = display.monitors();
+        for idx in 0..monitors.n_items() {
+            if let Some(obj) = monitors.item(idx)
+                && let Ok(mon) = obj.downcast::<gdk4::Monitor>()
+            {
+                let geom = mon.geometry();
+                if geom.width() * geom.height() > best_w * best_h {
+                    best_w = geom.width();
+                    best_h = geom.height();
+                }
+            }
+        }
+    }
+    if best_w <= 0 || best_h <= 0 {
+        return (STUDIO_WINDOW_WIDTH, STUDIO_WINDOW_HEIGHT);
+    }
+    let w = ((f64::from(best_w) * 0.70).round() as i32)
+        .clamp(STUDIO_MIN_WIDTH, STUDIO_WINDOW_WIDTH);
+    let h = ((f64::from(best_h) * 0.80).round() as i32)
+        .clamp(STUDIO_MIN_HEIGHT, STUDIO_WINDOW_HEIGHT);
+    (w, h)
+}
 
 pub type ToggleJumpFn = Rc<dyn Fn(Option<&str>)>;
 type RefreshJumpLocaleFn = Rc<dyn Fn(UiLocale)>;
@@ -358,20 +391,21 @@ fn format_niri_version_badge(niri_version: Option<&str>, loc: UiLocale) -> Strin
     tr(loc, "Niri Wayland", "Niri Wayland").to_string()
 }
 
-fn format_ipc_status_badge(online: bool, pid: Option<u32>, loc: UiLocale) -> String {
+fn format_ipc_status_line(online: bool, pid: Option<u32>, loc: UiLocale) -> String {
     if online {
         let p = pid.unwrap_or(0);
         if loc.is_zh() {
-            format!("在线 · PID {p}")
+            format!("桌面守护在线 · PID {p}")
         } else {
-            format!("Online · PID {p}")
+            format!("Daemon Online · PID {p}")
         }
     } else {
-        tr(loc, "直连系统", "Direct Mode").to_string()
+        tr(loc, "直连系统模式", "Direct System Mode").to_string()
     }
 }
 
-/// Build the complete `1120×760` 11-page (`Home` + 10 domains) `AdwApplicationWindow`.
+/// Build the complete monitor-adaptive (`960×640..1280×840`) 11-page (`Home` + 10 domains)
+/// `AdwApplicationWindow`.
 pub fn build_studio_window(
     app: Option<&libadwaita::Application>,
     runtime: &StudioRuntime,
@@ -380,8 +414,9 @@ pub fn build_studio_window(
 ) -> StudioShell {
     let init_cfg = runtime.theme_state.borrow().clone();
     let init_loc = init_cfg.locale;
+    let (init_w, init_h) = compute_adaptive_window_size();
 
-    // Install Studio GTK 4.24.2 CssProvider at APPLICATION priority
+    // Install Studio GTK 4.12+ flattened CssProvider at APPLICATION priority
     let css_provider = gtk4::CssProvider::new();
     css_provider.load_from_string(&generate_studio_css(&init_cfg.resolved));
     if let Some(display) = gdk4::Display::default() {
@@ -396,13 +431,13 @@ pub fn build_studio_window(
         Some(adw_app) => libadwaita::ApplicationWindow::builder()
             .application(adw_app)
             .title(format_window_title(init_loc))
-            .default_width(STUDIO_WINDOW_WIDTH)
-            .default_height(STUDIO_WINDOW_HEIGHT)
+            .default_width(init_w)
+            .default_height(init_h)
             .build(),
         None => libadwaita::ApplicationWindow::builder()
             .title(format_window_title(init_loc))
-            .default_width(STUDIO_WINDOW_WIDTH)
-            .default_height(STUDIO_WINDOW_HEIGHT)
+            .default_width(init_w)
+            .default_height(init_h)
             .build(),
     };
     window.add_css_class("nd-studio-window");
@@ -444,8 +479,11 @@ pub fn build_studio_window(
     hdr_brand.add_css_class("nd-overline");
     let hdr_sep = gtk4::Label::new(Some("/"));
     hdr_sep.add_css_class("nd-caption");
-    let hdr_active_domain = gtk4::Label::new(Some(domain_descriptor(initial_tab).title(init_loc)));
+    let init_desc = domain_descriptor(initial_tab);
+    let hdr_active_domain = gtk4::Label::new(Some(init_desc.title(init_loc)));
     hdr_active_domain.add_css_class("nd-nav-title");
+    hdr_active_domain.set_tooltip_text(Some(init_desc.subtitle(init_loc)));
+    header_title_box.set_tooltip_text(Some(init_desc.subtitle(init_loc)));
     header_title_box.append(&hdr_brand);
     header_title_box.append(&hdr_sep);
     header_title_box.append(&hdr_active_domain);
@@ -469,13 +507,6 @@ pub fn build_studio_window(
     niri_badge.add_css_class("nd-tabular");
     header_bar.pack_start(&niri_badge);
 
-    let hdr_mode_label = |mode: niridesk_design::ColorMode, loc: UiLocale| -> &'static str {
-        if mode.is_dark() {
-            tr(loc, "浅色", "Light")
-        } else {
-            tr(loc, "深色", "Dark")
-        }
-    };
     let hdr_mode_tip = |mode: niridesk_design::ColorMode, loc: UiLocale| -> &'static str {
         if mode.is_dark() {
             tr(loc, "切换为浅色模式", "Switch to Light mode")
@@ -492,31 +523,23 @@ pub fn build_studio_window(
     };
     let init_mode = runtime.theme_state.borrow().mode;
     let hdr_quick_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let hdr_mode_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 5);
     let hdr_mode_icon = safe_icon(Some(hdr_mode_icon_name(init_mode)), "weather-clear-symbolic");
-    hdr_mode_icon.set_pixel_size(16);
-    let hdr_mode_lbl = gtk4::Label::new(Some(hdr_mode_label(init_mode, init_loc)));
-    hdr_mode_box.append(&hdr_mode_icon);
-    hdr_mode_box.append(&hdr_mode_lbl);
-    let hdr_mode_btn = gtk4::Button::builder().child(&hdr_mode_box).build();
-    hdr_mode_btn.add_css_class("nd-pill-btn");
+    hdr_mode_icon.set_pixel_size(15);
+    let hdr_mode_btn = gtk4::Button::builder().child(&hdr_mode_icon).build();
+    hdr_mode_btn.add_css_class("nd-header-icon-btn");
     let mode_tip = hdr_mode_tip(init_mode, init_loc);
     hdr_mode_btn.set_tooltip_text(Some(mode_tip));
     hdr_mode_btn.update_property(&[gtk4::accessible::Property::Label(mode_tip)]);
     set_pointer(&hdr_mode_btn);
 
-    let hdr_loc_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 5);
     let hdr_loc_icon = safe_icon(
         Some("preferences-desktop-locale-symbolic"),
         "preferences-system-symbolic",
     );
-    hdr_loc_icon.set_pixel_size(16);
-    let hdr_loc_lbl = gtk4::Label::new(Some(tr(init_loc, "英文", "Chinese")));
-    hdr_loc_box.append(&hdr_loc_icon);
-    hdr_loc_box.append(&hdr_loc_lbl);
-    let hdr_loc_btn = gtk4::Button::builder().child(&hdr_loc_box).build();
-    hdr_loc_btn.add_css_class("nd-pill-btn");
-    let loc_tip = tr(init_loc, "切换界面语言", "Switch interface language");
+    hdr_loc_icon.set_pixel_size(15);
+    let hdr_loc_btn = gtk4::Button::builder().child(&hdr_loc_icon).build();
+    hdr_loc_btn.add_css_class("nd-header-icon-btn");
+    let loc_tip = tr(init_loc, "切换界面语言为英文", "Switch language to Chinese");
     hdr_loc_btn.set_tooltip_text(Some(loc_tip));
     hdr_loc_btn.update_property(&[gtk4::accessible::Property::Label(loc_tip)]);
     set_pointer(&hdr_loc_btn);
@@ -527,34 +550,37 @@ pub fn build_studio_window(
 
     toolbar_view.add_top_bar(&header_bar);
 
-    // Main Asymmetric Split Body (`240px` Left Architectural Rail + Content Stack)
+    // Main Asymmetric Split Body (Fixed `240px` Left Rail + Non-Homogeneous Content Stack)
     let split_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     split_box.set_hexpand(true);
     split_box.set_vexpand(true);
 
-    // --- Left Architectural Navigation Rail (`240px`) ---
-    // HeaderBar already carries `NiriDesk Studio / <Active Domain>`, so the rail opens cleanly
-    // with the `Ctrl+K` quick-jump bar followed by compact single-line navigation rows that fit
-    // all 14 entries comfortably inside `760px` without unnecessary scrolling.
+    // --- Left Architectural Navigation Rail (Fixed `240px`, invariant across ZH/EN) ---
     let left_rail = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     left_rail.add_css_class("nd-studio-rail");
     left_rail.set_size_request(LEFT_RAIL_WIDTH, -1);
+    left_rail.set_hexpand(false);
     left_rail.set_vexpand(true);
 
     // Quick Search / Jump Trigger inside Left Rail
     let rail_jump_btn = gtk4::Button::new();
     rail_jump_btn.add_css_class("nd-jump-trigger");
+    rail_jump_btn.set_focus_on_click(false);
     set_pointer(&rail_jump_btn);
-    let rj_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let rj_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let rj_icon = safe_icon(Some("system-search-symbolic"), "edit-find-symbolic");
+    rj_icon.set_pixel_size(14);
     let rj_lbl = gtk4::Label::new(Some(tr(
         init_loc,
         "搜索设置或快捷键…",
         "Search settings...",
     )));
-    rj_lbl.set_halign(gtk4::Align::Start);
+    rj_lbl.set_halign(gtk4::Align::Fill);
+    rj_lbl.set_xalign(0.0);
     rj_lbl.set_hexpand(true);
-    configure_ellipsize(&rj_lbl, 16);
+    rj_lbl.set_single_line_mode(true);
+    rj_lbl.set_ellipsize(pango::EllipsizeMode::End);
+    rj_lbl.set_width_chars(1);
     let rj_kbd = gtk4::Label::new(Some("Ctrl+K"));
     rj_kbd.add_css_class("nd-kbd");
     rj_row.append(&rj_icon);
@@ -567,6 +593,7 @@ pub fn build_studio_window(
     let nav_scroll = gtk4::ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Never)
         .vscrollbar_policy(gtk4::PolicyType::Automatic)
+        .propagate_natural_width(false)
         .propagate_natural_height(false)
         .vexpand(true)
         .build();
@@ -580,44 +607,35 @@ pub fn build_studio_window(
     nav_scroll.set_child(Some(&nav_list));
     left_rail.append(&nav_scroll);
 
-    // Live Footer Card: Structural Archetype + Daemon Connection Status
-    let footer_card = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-    footer_card.add_css_class("nd-rail-footer-card");
+    // Compact Single-Line Live Daemon Status Strip (24px)
+    let footer_line = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    footer_line.add_css_class("nd-rail-status-line");
+    footer_line.set_valign(gtk4::Align::Center);
 
-    let (_, _, init_arch_short) = archetype_labels(init_cfg.resolved.corner_profile, init_loc);
-    let footer_arch_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let footer_arch_key = gtk4::Label::new(Some(tr(init_loc, "几何骨架", "Archetype")));
-    footer_arch_key.add_css_class("nd-overline");
-    footer_arch_key.set_halign(gtk4::Align::Start);
-    footer_arch_key.set_hexpand(true);
-    let footer_arch_val = gtk4::Label::new(Some(init_arch_short));
-    footer_arch_val.add_css_class("nd-badge");
-    footer_arch_val.add_css_class("nd-badge-accent");
-    footer_arch_row.append(&footer_arch_key);
-    footer_arch_row.append(&footer_arch_val);
-
-    let footer_ipc_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let footer_ipc_key = gtk4::Label::new(Some(tr(init_loc, "桌面守护", "Shell IPC")));
-    footer_ipc_key.add_css_class("nd-overline");
-    footer_ipc_key.set_halign(gtk4::Align::Start);
-    footer_ipc_key.set_hexpand(true);
-
-    let ipc_init_txt =
-        format_ipc_status_badge(initial.daemon_online, initial.daemon_pid, init_loc);
-    let footer_ipc_val = gtk4::Label::new(Some(&ipc_init_txt));
-    footer_ipc_val.add_css_class("nd-badge");
-    footer_ipc_val.add_css_class("nd-tabular");
+    let footer_ipc_dot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    footer_ipc_dot.add_css_class("nd-status-dot");
     if initial.daemon_online {
-        footer_ipc_val.add_css_class("nd-badge-ok");
+        footer_ipc_dot.add_css_class("ok");
     }
-    footer_ipc_row.append(&footer_ipc_key);
-    footer_ipc_row.append(&footer_ipc_val);
+    footer_ipc_dot.set_valign(gtk4::Align::Center);
 
-    footer_card.append(&footer_arch_row);
-    footer_card.append(&footer_ipc_row);
-    left_rail.append(&footer_card);
+    let ipc_init_txt = format_ipc_status_line(initial.daemon_online, initial.daemon_pid, init_loc);
+    let footer_ipc_val = gtk4::Label::new(Some(&ipc_init_txt));
+    footer_ipc_val.add_css_class("nd-caption");
+    footer_ipc_val.add_css_class("nd-tabular");
+    footer_ipc_val.set_halign(gtk4::Align::Fill);
+    footer_ipc_val.set_xalign(0.0);
+    footer_ipc_val.set_hexpand(true);
+    footer_ipc_val.set_single_line_mode(true);
+    footer_ipc_val.set_ellipsize(pango::EllipsizeMode::End);
+    footer_ipc_val.set_width_chars(1);
+    footer_ipc_val.set_tooltip_text(Some(&ipc_init_txt));
 
-    // --- Right Content Stack (All 10 Production Domains) ---
+    footer_line.append(&footer_ipc_dot);
+    footer_line.append(&footer_ipc_val);
+    left_rail.append(&footer_line);
+
+    // --- Right Content Stack (Non-Homogeneous so widest inactive domain NEVER stretches window!) ---
     let stack = gtk4::Stack::builder()
         .transition_type(if init_cfg.reduced_motion {
             gtk4::StackTransitionType::None
@@ -625,6 +643,8 @@ pub fn build_studio_window(
             gtk4::StackTransitionType::Crossfade
         })
         .transition_duration(120)
+        .hhomogeneous(false)
+        .vhomogeneous(false)
         .hexpand(true)
         .vexpand(true)
         .build();
@@ -652,6 +672,7 @@ pub fn build_studio_window(
         let nl = nav_list.clone();
         let active_ref = Rc::clone(&coord.active_tab);
         let hdr_lbl = hdr_active_domain.clone();
+        let hdr_box = header_title_box.clone();
         let sup = Rc::clone(&suppress_nav_signal);
         let theme_ref = Rc::clone(&runtime.theme_state);
         let rows_ref = Rc::clone(&tab_row_map);
@@ -664,7 +685,10 @@ pub fn build_studio_window(
                 st.set_visible_child_name(tab.as_slug());
             }
             let loc = theme_ref.borrow().locale;
-            hdr_lbl.set_text(domain_descriptor(tab).title(loc));
+            let desc = domain_descriptor(tab);
+            hdr_lbl.set_text(desc.title(loc));
+            hdr_lbl.set_tooltip_text(Some(desc.subtitle(loc)));
+            hdr_box.set_tooltip_text(Some(desc.subtitle(loc)));
             let row_opt = rows_ref.borrow().get(&tab).cloned();
             if let Some(row) = row_opt {
                 sup.set(true);
@@ -927,6 +951,7 @@ pub fn build_studio_window(
     }
 
     let niri_badge_h = niri_badge.downgrade();
+    let footer_ipc_dot_h = footer_ipc_dot.downgrade();
     let footer_ipc_h = footer_ipc_val.downgrade();
     let hdr_mode_m = hdr_mode_btn.clone();
     let hdr_loc_m = hdr_loc_btn.clone();
@@ -960,13 +985,9 @@ pub fn build_studio_window(
         let niri_badge_w = niri_badge.downgrade();
         let hdr_mode_w = hdr_mode_btn.downgrade();
         let hdr_mode_icon_w = hdr_mode_icon.downgrade();
-        let hdr_mode_lbl_w = hdr_mode_lbl.downgrade();
         let hdr_loc_w = hdr_loc_btn.downgrade();
-        let hdr_loc_lbl_w = hdr_loc_lbl.downgrade();
         let rj_lbl_w = rj_lbl.downgrade();
-        let footer_arch_key_w = footer_arch_key.downgrade();
-        let footer_arch_val_w = footer_arch_val.downgrade();
-        let footer_ipc_key_w = footer_ipc_key.downgrade();
+        let footer_ipc_dot_w = footer_ipc_dot.downgrade();
         let footer_ipc_val_w = footer_ipc_val.downgrade();
 
         Rc::new(move || {
@@ -994,50 +1015,33 @@ pub fn build_studio_window(
                     loc,
                 ));
             }
-            let mode_lbl = hdr_mode_label(cfg.mode, loc);
             let mode_t = hdr_mode_tip(cfg.mode, loc);
             if let Some(w) = hdr_mode_icon_w.upgrade() {
                 w.set_icon_name(Some(hdr_mode_icon_name(cfg.mode)));
-            }
-            if let Some(w) = hdr_mode_lbl_w.upgrade() {
-                w.set_text(mode_lbl);
             }
             if let Some(w) = hdr_mode_w.upgrade() {
                 w.set_tooltip_text(Some(mode_t));
                 w.update_property(&[gtk4::accessible::Property::Label(mode_t)]);
             }
-            if let Some(w) = hdr_loc_lbl_w.upgrade() {
-                w.set_text(tr(loc, "英文", "Chinese"));
-            }
             if let Some(w) = hdr_loc_w.upgrade() {
-                let loc_t = tr(loc, "切换界面语言", "Switch interface language");
+                let loc_t = tr(loc, "切换界面语言为英文", "Switch language to Chinese");
                 w.set_tooltip_text(Some(loc_t));
                 w.update_property(&[gtk4::accessible::Property::Label(loc_t)]);
             }
             if let Some(w) = rj_lbl_w.upgrade() {
                 w.set_text(tr(loc, "搜索设置或快捷键…", "Search settings..."));
             }
-            if let Some(w) = footer_arch_key_w.upgrade() {
-                w.set_text(tr(loc, "几何骨架", "Archetype"));
-            }
-            if let Some(w) = footer_arch_val_w.upgrade() {
-                let (_, _, arch_short) = archetype_labels(cfg.resolved.corner_profile, loc);
-                w.set_text(arch_short);
-            }
-            if let Some(w) = footer_ipc_key_w.upgrade() {
-                w.set_text(tr(loc, "桌面守护", "Shell IPC"));
+            if let Some(dot) = footer_ipc_dot_w.upgrade() {
+                if data.daemon_online {
+                    dot.add_css_class("ok");
+                } else {
+                    dot.remove_css_class("ok");
+                }
             }
             if let Some(w) = footer_ipc_val_w.upgrade() {
-                w.set_text(&format_ipc_status_badge(
-                    data.daemon_online,
-                    data.daemon_pid,
-                    loc,
-                ));
-                if data.daemon_online {
-                    w.add_css_class("nd-badge-ok");
-                } else {
-                    w.remove_css_class("nd-badge-ok");
-                }
+                let line = format_ipc_status_line(data.daemon_online, data.daemon_pid, loc);
+                w.set_text(&line);
+                w.set_tooltip_text(Some(&line));
             }
 
             // 2. Rebuild the grouped Left Navigation Rail rows + both lookup maps atomically
@@ -1063,7 +1067,9 @@ pub fn build_studio_window(
                             hdr.set_halign(gtk4::Align::Fill);
                             hdr.set_hexpand(true);
                             hdr.set_xalign(0.0);
-                            configure_ellipsize(&hdr, 24);
+                            hdr.set_single_line_mode(true);
+                            hdr.set_ellipsize(pango::EllipsizeMode::End);
+                            hdr.set_width_chars(1);
                             row.set_child(Some(&hdr));
                             nl.append(&row);
                         }
@@ -1091,7 +1097,7 @@ pub fn build_studio_window(
                             )]);
                             set_pointer(&row);
 
-                            let item_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+                            let item_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
                             item_box.add_css_class("nd-nav-row");
                             if tab == StudioTab::Home {
                                 item_box.add_css_class("nd-nav-row-home");
@@ -1099,16 +1105,22 @@ pub fn build_studio_window(
 
                             let icon =
                                 safe_icon(Some(desc.icon_name), "applications-system-symbolic");
-                            icon.set_pixel_size(16);
+                            icon.set_pixel_size(15);
                             icon.add_css_class("nd-nav-icon");
                             icon.set_valign(gtk4::Align::Center);
 
+                            // Lock `width_chars = 1` + `Align::Fill` + `xalign(0.0)` + `hexpand` +
+                            // `ellipsize` inside `nav_scroll(propagate_natural_width = false)` so
+                            // rail stays identically `240px` across ZhCn/EnUs without collapsing.
                             let title = gtk4::Label::new(Some(desc.title(loc)));
                             title.add_css_class("nd-nav-title");
-                            title.set_halign(gtk4::Align::Start);
+                            title.set_halign(gtk4::Align::Fill);
+                            title.set_xalign(0.0);
                             title.set_hexpand(true);
                             title.set_valign(gtk4::Align::Center);
-                            configure_ellipsize(&title, 18);
+                            title.set_single_line_mode(true);
+                            title.set_ellipsize(pango::EllipsizeMode::End);
+                            title.set_width_chars(1);
 
                             item_box.append(&icon);
                             item_box.append(&title);
@@ -1175,29 +1187,18 @@ pub fn build_studio_window(
             {
                 let prov_c = prov.clone();
                 let win_weak = win.downgrade();
-                let arch_lbl = footer_arch_val_w.clone();
                 let stack_weak = st.downgrade();
                 let mode_btn_weak = hdr_mode_w.clone();
                 let mode_icon_weak = hdr_mode_icon_w.clone();
-                let mode_lbl_weak = hdr_mode_lbl_w.clone();
 
                 let coord_theme = coord_r.clone();
                 coord_r.on_theme_changed(move |new_cfg| {
                     coord_theme.set_reduced_motion(new_cfg.reduced_motion);
                     prov_c.load_from_string(&generate_studio_css(&new_cfg.resolved));
-                    let (_, _, short_tag) =
-                        archetype_labels(new_cfg.resolved.corner_profile, new_cfg.locale);
-                    if let Some(lbl_w) = arch_lbl.upgrade() {
-                        lbl_w.set_text(short_tag);
-                    }
                     if let Some(mb) = mode_btn_weak.upgrade() {
-                        let lbl = hdr_mode_label(new_cfg.mode, new_cfg.locale);
                         let tip = hdr_mode_tip(new_cfg.mode, new_cfg.locale);
                         if let Some(mi) = mode_icon_weak.upgrade() {
                             mi.set_icon_name(Some(hdr_mode_icon_name(new_cfg.mode)));
-                        }
-                        if let Some(ml) = mode_lbl_weak.upgrade() {
-                            ml.set_text(lbl);
                         }
                         mb.set_tooltip_text(Some(tip));
                         mb.update_property(&[gtk4::accessible::Property::Label(tip)]);
@@ -1244,6 +1245,7 @@ pub fn build_studio_window(
 
     // Populate initial 11 pages & grouped rail immediately
     rebuild_all_fn();
+    gtk4::prelude::GtkWindowExt::set_focus(&window, gtk4::Widget::NONE);
 
     // Direct synchronous `set_locale_fn` (for external callers, self-test, and screenshot runner)
     let set_locale_fn: Rc<dyn Fn(UiLocale)> = {
@@ -1380,17 +1382,17 @@ pub fn build_studio_window(
                     loc,
                 ));
             }
-            if let Some(fi) = footer_ipc_h.upgrade() {
-                fi.set_text(&format_ipc_status_badge(
-                    data_snap.daemon_online,
-                    data_snap.daemon_pid,
-                    loc,
-                ));
+            if let Some(dot) = footer_ipc_dot_h.upgrade() {
                 if data_snap.daemon_online {
-                    fi.add_css_class("nd-badge-ok");
+                    dot.add_css_class("ok");
                 } else {
-                    fi.remove_css_class("nd-badge-ok");
+                    dot.remove_css_class("ok");
                 }
+            }
+            if let Some(fi) = footer_ipc_h.upgrade() {
+                let line = format_ipc_status_line(data_snap.daemon_online, data_snap.daemon_pid, loc);
+                fi.set_text(&line);
+                fi.set_tooltip_text(Some(&line));
             }
             let prev_transition = stack_now.transition_type();
             stack_now.set_transition_type(gtk4::StackTransitionType::None);
@@ -1461,6 +1463,7 @@ pub fn build_studio_window(
     if !runtime.read_only_mode {
         let sock = runtime.socket_path.clone();
         let rt_hb = runtime.clone();
+        let ipc_dot_weak = footer_ipc_dot.downgrade();
         let ipc_lbl_weak = footer_ipc_val.downgrade();
         let win_weak = window.downgrade();
 
@@ -1472,6 +1475,7 @@ pub fn build_studio_window(
                 return glib::ControlFlow::Continue;
             }
             let s_path = sock.clone();
+            let dot_weak = ipc_dot_weak.clone();
             let lbl_weak = ipc_lbl_weak.clone();
             let win_done = win_weak.clone();
             let loc_now = rt_hb.theme_state.borrow().locale;
@@ -1496,12 +1500,20 @@ pub fn build_studio_window(
                     }
                     match resp_opt {
                         Some(DaemonResponse::Pong { pid, .. }) => {
-                            lbl_done.set_text(&format_ipc_status_badge(true, Some(pid), loc_now));
-                            lbl_done.add_css_class("nd-badge-ok");
+                            let line = format_ipc_status_line(true, Some(pid), loc_now);
+                            lbl_done.set_text(&line);
+                            lbl_done.set_tooltip_text(Some(&line));
+                            if let Some(d) = dot_weak.upgrade() {
+                                d.add_css_class("ok");
+                            }
                         }
                         _ => {
-                            lbl_done.set_text(&format_ipc_status_badge(false, None, loc_now));
-                            lbl_done.remove_css_class("nd-badge-ok");
+                            let line = format_ipc_status_line(false, None, loc_now);
+                            lbl_done.set_text(&line);
+                            lbl_done.set_tooltip_text(Some(&line));
+                            if let Some(d) = dot_weak.upgrade() {
+                                d.remove_css_class("ok");
+                            }
                         }
                     }
                 },
@@ -2114,6 +2126,16 @@ pub fn schedule_screenshot_capture_sequence(
         .window
         .set_size_request(STUDIO_WINDOW_WIDTH, STUDIO_WINDOW_HEIGHT);
     shell.window.set_resizable(false);
+    // Disable both outer and inner sub-tab stack crossfade transitions during screenshot capture
+    // so rapid sequential sub-tab shots never capture mid-fade ghosting.
+    {
+        let mut cfg = runtime.theme_state.borrow_mut();
+        cfg.reduced_motion = true;
+        cfg.recompute();
+    }
+    let snap = runtime.theme_state.borrow().clone();
+    shell.coord.set_reduced_motion(true);
+    shell.coord.notify_theme_changed(&snap);
     shell
         .stack
         .set_transition_type(gtk4::StackTransitionType::None);
@@ -2155,11 +2177,46 @@ pub fn schedule_screenshot_capture_sequence(
         ),
         (
             "studio-05-audio-capture.png",
-            Box::new(|s, _| s.switch_tab(StudioTab::AudioCapture)),
+            Box::new(|s, _| {
+                s.switch_tab(StudioTab::AudioCapture);
+                s.coord.reveal_card_subtab_silent("audio-master");
+            }),
+        ),
+        (
+            "studio-05b-audio-mixer.png",
+            Box::new(|s, _| {
+                s.switch_tab(StudioTab::AudioCapture);
+                s.coord.reveal_card_subtab_silent("audio-input-quantum");
+            }),
+        ),
+        (
+            "studio-05c-audio-capture-rec.png",
+            Box::new(|s, _| {
+                s.switch_tab(StudioTab::AudioCapture);
+                s.coord.reveal_card_subtab_silent("capture-center");
+            }),
+        ),
+        (
+            "studio-05d-audio-ocr-colors.png",
+            Box::new(|s, _| {
+                s.switch_tab(StudioTab::AudioCapture);
+                s.coord.reveal_card_subtab_silent("capture-ocr-swatches");
+            }),
+        ),
+        (
+            "studio-05e-audio-devices-en.png",
+            Box::new(|s, _| {
+                s.set_locale(UiLocale::EnUs);
+                s.switch_tab(StudioTab::AudioCapture);
+                s.coord.reveal_card_subtab_silent("audio-master");
+            }),
         ),
         (
             "studio-06-network-remote.png",
-            Box::new(|s, _| s.switch_tab(StudioTab::NetworkRemote)),
+            Box::new(|s, _| {
+                s.set_locale(UiLocale::ZhCn);
+                s.switch_tab(StudioTab::NetworkRemote);
+            }),
         ),
         (
             "studio-07-performance-gaming.png",
@@ -2193,28 +2250,42 @@ pub fn schedule_screenshot_capture_sequence(
     let steps_rc = Rc::new(steps);
     let idx_cell = Rc::new(Cell::new(0_usize));
     let wait_ticks = Rc::new(Cell::new(0_u32));
-    let ready_after_prep = Rc::new(Cell::new(false));
+    // Wait until GTK's `WidgetPaintable::invalidate-contents` fires (or fallback tick budget)
+    // after each tab/sub-tab switch so screenshots never capture a stale cached frame.
+    let contents_dirty = Rc::new(Cell::new(false));
+    {
+        let dirty_flag = Rc::clone(&contents_dirty);
+        paintable.connect_invalidate_contents(move |_| {
+            dirty_flag.set(true);
+        });
+    }
+    let settle_ticks = Rc::new(Cell::new(0_u32));
     let app_c = app.clone();
     let shell_c = shell.clone();
     let rt_c = runtime.clone();
 
-    glib::timeout_add_local_once(Duration::from_millis(280), move || {
+    glib::timeout_add_local_once(Duration::from_millis(320), move || {
         if let Some((_, prep)) = steps_rc.first() {
+            contents_dirty.set(false);
+            settle_ticks.set(0);
             prep(&shell_c, &rt_c);
+            GtkWindowExt::set_focus(&shell_c.window, gtk4::Widget::NONE);
+            shell_c.window.queue_resize();
             shell_c.window.queue_draw();
         }
 
         let steps_loop = Rc::clone(&steps_rc);
         let idx_loop = Rc::clone(&idx_cell);
         let wait_loop = Rc::clone(&wait_ticks);
-        let ready_loop = Rc::clone(&ready_after_prep);
+        let dirty_loop = Rc::clone(&contents_dirty);
+        let settle_loop = Rc::clone(&settle_ticks);
         let app_loop = app_c.clone();
         let shell_loop = shell_c.clone();
         let rt_loop = rt_c.clone();
         let dir_loop = out_dir.clone();
         let paintable_loop = paintable.clone();
 
-        glib::timeout_add_local(Duration::from_millis(75), move || {
+        glib::timeout_add_local(Duration::from_millis(85), move || {
             let cur = idx_loop.get();
             let Some((filename, _)) = steps_loop.get(cur) else {
                 shell_loop.window.close();
@@ -2222,7 +2293,11 @@ pub fn schedule_screenshot_capture_sequence(
                 return glib::ControlFlow::Break;
             };
 
-            if !ready_loop.replace(true) {
+            let ticks = settle_loop.get() + 1;
+            settle_loop.set(ticks);
+            // Wait at least 2 ticks AND either a fresh paintable invalidation or 4 ticks (~340ms)
+            // so Stack/locale rebuilds always finish laying out and painting before snapshot.
+            if ticks < 2 || (!dirty_loop.get() && ticks < 4) {
                 shell_loop.window.queue_draw();
                 return glib::ControlFlow::Continue;
             }
@@ -2232,7 +2307,8 @@ pub fn schedule_screenshot_capture_sequence(
                 Ok(Some((w, h))) => {
                     println!("RENDERED: {} ({w}x{h})", dst.display());
                     wait_loop.set(0);
-                    ready_loop.set(false);
+                    dirty_loop.set(false);
+                    settle_loop.set(0);
                 }
                 Ok(None) => {
                     let tries = wait_loop.get() + 1;
@@ -2252,7 +2328,11 @@ pub fn schedule_screenshot_capture_sequence(
             let next = cur + 1;
             idx_loop.set(next);
             if let Some((_, next_prep)) = steps_loop.get(next) {
+                dirty_loop.set(false);
+                settle_loop.set(0);
                 next_prep(&shell_loop, &rt_loop);
+                GtkWindowExt::set_focus(&shell_loop.window, gtk4::Widget::NONE);
+                shell_loop.window.queue_resize();
                 shell_loop.window.queue_draw();
                 glib::ControlFlow::Continue
             } else {

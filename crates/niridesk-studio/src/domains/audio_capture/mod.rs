@@ -20,6 +20,11 @@
 //!    - `"capture-ocr-swatches"`: Offline `niridesk-capture` / `tesseract` OCR & 24-color swatches.
 //!
 //! - **Does NOT own**: `domains/mod.rs`, `window.rs`, `search_jump.rs`, or `niridesk-sys` backends.
+//! - **Visual grammar (P1 density pilot)**: every sub-tab uses the unified row grammar from
+//!   `domains/mod.rs` — borderless hairline `build_list` + `build_list_row`, `build_segmented` for
+//!   1-of-N choices, `build_disclosure` for secondary options, and `build_tile_grid` for responsive
+//!   2-column layouts. Nested bordered `.nd-subcard` boxes are intentionally not used here. Shared
+//!   compact helpers (icon-only mute toggles, ellipsizing dropdowns, note rows) live in this file.
 //! - **Fault-isolation & lifecycle**: Each sub-tab owns an isolated `ScrolledWindow` registered via
 //!   `coord.register_card_in_subtab`; a single `runtime.audio.subscribe()` stream feeds registered
 //!   listeners and aborts cleanly on `outer_scroller.connect_destroy`.
@@ -38,8 +43,8 @@ use niridesk_ipc::UiLocale;
 use niridesk_sys::{AudioSnapshot, pulse_library_version};
 
 use crate::domains::{
-    DomainCoordinator, SubtabSpec, build_domain_hero, build_subtab_workspace,
-    create_subtab_scroller, set_pointer,
+    DomainCoordinator, SubtabSpec, build_domain_frame, create_subtab_scroller, safe_icon,
+    set_pointer,
 };
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
@@ -151,16 +156,192 @@ pub(super) fn clamp_volume_percent(raw: f64) -> u16 {
     raw.round().clamp(0.0, 150.0) as u16
 }
 
-pub(super) fn configure_flow_unfocusable(flow: &gtk4::FlowBox) {
-    let mut idx = 0;
-    while let Some(child) = flow.child_at_index(idx) {
-        child.set_focusable(false);
-        idx += 1;
+pub(super) fn set_switch_pointer(sw: &gtk4::Switch) {
+    set_pointer(sw);
+}
+
+// ============================================================================
+// Compact Row-Grammar Helpers shared by all 4 audio sub-tabs
+// ============================================================================
+//
+// WHY: every sub-tab now follows the unified T2a row grammar (`build_list` + `.nd-row`) instead of
+// stacking full-width `.nd-subcard` banners. These helpers keep the icon-only mute toggles, compact
+// ellipsizing dropdowns and inline note rows pixel-identical across devices, mixer, capture and OCR.
+
+/// Which audio endpoint an icon-only mute toggle controls (drives icon + tooltip copy).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MuteKind {
+    Output,
+    Microphone,
+    Stream,
+}
+
+/// Symbolic icon for a mute toggle. Microphone uses the dedicated muted-sensitivity glyph so a
+/// muted mic is never visually confused with a muted speaker.
+pub(super) const fn mute_icon_name(kind: MuteKind, muted: bool) -> &'static str {
+    match (kind, muted) {
+        (MuteKind::Microphone, false) => "audio-input-microphone-symbolic",
+        (MuteKind::Microphone, true) => "microphone-sensitivity-muted-symbolic",
+        (_, false) => "audio-volume-high-symbolic",
+        (_, true) => "audio-volume-muted-symbolic",
     }
 }
 
-pub(super) fn set_switch_pointer(sw: &gtk4::Switch) {
-    set_pointer(sw);
+/// Pure single-language tooltip / accessible label describing the action a click performs.
+pub(super) fn mute_action_label(kind: MuteKind, muted: bool, loc: UiLocale) -> &'static str {
+    match (kind, muted) {
+        (MuteKind::Output, false) => tr(loc, "静音主输出", "Mute output"),
+        (MuteKind::Output, true) => tr(loc, "取消主输出静音", "Unmute output"),
+        (MuteKind::Microphone, false) => tr(loc, "静音麦克风", "Mute microphone"),
+        (MuteKind::Microphone, true) => tr(loc, "取消麦克风静音", "Unmute microphone"),
+        (MuteKind::Stream, false) => tr(loc, "静音该应用", "Mute this app"),
+        (MuteKind::Stream, true) => tr(loc, "取消该应用静音", "Unmute this app"),
+    }
+}
+
+/// Swap the glyph, tooltip and accessible label of an icon-only mute toggle in place.
+/// Works for both `gtk4::Button` and `gtk4::ToggleButton` (subclass of `Button`).
+pub(super) fn sync_mute_button(
+    btn: &impl IsA<gtk4::Button>,
+    kind: MuteKind,
+    muted: bool,
+    loc: UiLocale,
+) {
+    let fallback = if muted {
+        "audio-volume-muted-symbolic"
+    } else {
+        "audio-volume-high-symbolic"
+    };
+    let img = safe_icon(Some(mute_icon_name(kind, muted)), fallback);
+    img.set_pixel_size(16);
+    let b = btn.upcast_ref::<gtk4::Button>();
+    b.set_child(Some(&img));
+    let tip = mute_action_label(kind, muted, loc);
+    b.set_tooltip_text(Some(tip));
+    b.update_property(&[gtk4::accessible::Property::Label(tip)]);
+}
+
+/// Compact `28px` icon-only mute button (`.nd-pill-btn.icon-only`).
+pub(super) fn build_mute_button(kind: MuteKind, muted: bool, loc: UiLocale) -> gtk4::Button {
+    let btn = gtk4::Button::new();
+    btn.add_css_class("nd-pill-btn");
+    btn.add_css_class("icon-only");
+    btn.set_valign(gtk4::Align::Center);
+    set_pointer(&btn);
+    sync_mute_button(&btn, kind, muted, loc);
+    btn
+}
+
+/// Compact `28px` icon-only mute toggle (`.nd-pill-btn.icon-only`, `:checked` == muted).
+pub(super) fn build_mute_toggle(kind: MuteKind, muted: bool, loc: UiLocale) -> gtk4::ToggleButton {
+    let btn = gtk4::ToggleButton::new();
+    btn.add_css_class("nd-pill-btn");
+    btn.add_css_class("icon-only");
+    btn.set_valign(gtk4::Align::Center);
+    btn.set_active(muted);
+    set_pointer(&btn);
+    sync_mute_button(&btn, kind, muted, loc);
+    btn
+}
+
+/// Compact `28px` icon-only action button (refresh / copy / open folder) with a mandatory
+/// single-language tooltip doubling as its accessible label.
+pub(super) fn build_icon_pill(icon_name: &str, fallback: &str, tooltip: &str) -> gtk4::Button {
+    let img = safe_icon(Some(icon_name), fallback);
+    img.set_pixel_size(16);
+    let btn = gtk4::Button::builder().child(&img).build();
+    btn.add_css_class("nd-pill-btn");
+    btn.add_css_class("icon-only");
+    btn.set_valign(gtk4::Align::Center);
+    btn.set_tooltip_text(Some(tooltip));
+    btn.update_property(&[gtk4::accessible::Property::Label(tooltip)]);
+    set_pointer(&btn);
+    btn
+}
+
+/// `DropDown` whose closed button ellipsizes long hardware/profile names at `max_chars` (so it never
+/// widens its row or the Studio window), while the popup list still shows every full label.
+pub(super) fn build_compact_dropdown(labels: &[String], max_chars: i32) -> gtk4::DropDown {
+    let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let dd = gtk4::DropDown::from_strings(&refs);
+    dd.set_valign(gtk4::Align::Center);
+
+    let make_factory = |ellipsize: bool| {
+        let factory = gtk4::SignalListItemFactory::new();
+        factory.connect_setup(move |_, obj| {
+            if let Some(item) = obj.downcast_ref::<gtk4::ListItem>() {
+                let lbl = gtk4::Label::new(None);
+                lbl.set_halign(gtk4::Align::Start);
+                lbl.set_xalign(0.0);
+                if ellipsize {
+                    lbl.set_ellipsize(pango::EllipsizeMode::End);
+                    lbl.set_width_chars(1);
+                    lbl.set_max_width_chars(max_chars.max(4));
+                }
+                item.set_child(Some(&lbl));
+            }
+        });
+        factory.connect_bind(|_, obj| {
+            if let Some(item) = obj.downcast_ref::<gtk4::ListItem>()
+                && let Some(str_obj) = item.item().and_downcast::<gtk4::StringObject>()
+                && let Some(lbl) = item.child().and_downcast::<gtk4::Label>()
+            {
+                lbl.set_text(&str_obj.string());
+            }
+        });
+        factory
+    };
+    dd.set_factory(Some(&make_factory(true)));
+    dd.set_list_factory(Some(&make_factory(false)));
+    set_pointer(&dd);
+    dd
+}
+
+/// Remove every child of a `.nd-list` after the first `keep` rows (e.g. preserve a pinned master
+/// volume row while rebuilding the device rows below it).
+pub(super) fn clear_list_after(list: &gtk4::Box, keep: usize) {
+    let mut idx = 0_usize;
+    let mut child = list.first_child();
+    while let Some(c) = child {
+        let next = c.next_sibling();
+        if idx >= keep {
+            list.remove(&c);
+        }
+        idx += 1;
+        child = next;
+    }
+}
+
+/// Calm inline caption row for empty / unavailable states inside a `.nd-list` (no giant empty box).
+pub(super) fn build_list_note_row(text: &str) -> gtk4::Box {
+    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    row.add_css_class("nd-row");
+    let lbl = gtk4::Label::new(Some(text));
+    lbl.add_css_class("nd-caption");
+    lbl.set_wrap(true);
+    lbl.set_xalign(0.0);
+    lbl.set_hexpand(true);
+    // Bounded natural width so an empty-state note never forces a responsive grid to 1 column;
+    // the label still wraps across the full allocated width.
+    lbl.set_max_width_chars(NOTE_ROW_MAX_CHARS);
+    row.append(&lbl);
+    row
+}
+
+/// Natural-width cap (chars) for wrapping note-row captions.
+const NOTE_ROW_MAX_CHARS: i32 = 40;
+
+/// Attach an extra single-line caption under a [`crate::domains::ListRow`]'s title/subtitle column.
+pub(super) fn append_row_caption(row: &crate::domains::ListRow, caption: &gtk4::Label) {
+    caption.add_css_class("nd-caption");
+    caption.set_halign(gtk4::Align::Fill);
+    caption.set_xalign(0.0);
+    caption.set_single_line_mode(true);
+    caption.set_ellipsize(pango::EllipsizeMode::End);
+    caption.set_width_chars(1);
+    if let Some(col) = row.title.parent().and_downcast::<gtk4::Box>() {
+        col.append(caption);
+    }
 }
 
 fn subtab_labels(loc: UiLocale) -> [(&'static str, &'static str, &'static str); 4] {
@@ -188,6 +369,11 @@ fn subtab_labels(loc: UiLocale) -> [(&'static str, &'static str, &'static str); 
     ]
 }
 
+/// Short Context Bar status badge (`PipeWire · <volume>%`).
+pub(super) fn format_audio_context_badge(volume_percent: u16) -> String {
+    format!("PipeWire · {volume_percent}%")
+}
+
 /// Construct Domain 4 (`AudioCapture`) as a 4-sub-tab workspace wrapped in the outer viewport.
 pub fn build_audio_capture_domain(
     runtime: &StudioRuntime,
@@ -196,47 +382,11 @@ pub fn build_audio_capture_domain(
 ) -> gtk4::ScrolledWindow {
     let loc = runtime.theme_state.borrow().locale;
 
-    let outer_scroller = gtk4::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk4::PolicyType::Never)
-        .vscrollbar_policy(gtk4::PolicyType::Never)
-        .hexpand(true)
-        .vexpand(true)
-        .build();
-    outer_scroller.add_css_class("nd-studio-viewport");
-
-    let outer_box = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
-    outer_box.set_hexpand(true);
-    outer_box.set_vexpand(true);
-    outer_box.set_margin_top(16);
-    outer_box.set_margin_start(20);
-    outer_box.set_margin_end(20);
-
-    let outer_clamp = libadwaita::Clamp::builder()
-        .maximum_size(1180)
-        .tightening_threshold(880)
-        .hexpand(true)
-        .vexpand(true)
-        .child(&outer_box)
-        .build();
-    outer_scroller.set_child(Some(&outer_clamp));
-
     let pa_ver = pulse_library_version();
     let active_vol = initial
         .audio_snapshot
         .active_sink()
         .map_or(initial.shell_snapshot.audio_volume_percent, |s| s.volume_percent);
-
-    let (hero, hero_badge) = build_domain_hero(
-        tr(loc, "音频架构、编码与屏幕捕获", "AUDIO, CODECS & CAPTURE"),
-        tr(loc, "音频与录屏", "Audio & Capture"),
-        tr(
-            loc,
-            "管理 PipeWire 声卡配置与蓝牙编码、WebRTC 降噪、防爆音缓冲、应用混音，以及硬件录屏与离线识字。",
-            "Manage PipeWire card profiles, Bluetooth codecs, WebRTC echo-cancel, anti-crackle mixer, VA-API recording, and offline OCR.",
-        ),
-        &format!("PipeWire · libpulse {pa_ver} · {active_vol}%"),
-    );
-    outer_box.append(&hero);
 
     let (devices_scroller, devices_page) = create_subtab_scroller();
     let (mixer_scroller, mixer_page) = create_subtab_scroller();
@@ -270,9 +420,17 @@ pub fn build_audio_capture_domain(
             ocr_scroller.clone().upcast::<gtk4::Widget>(),
         ),
     ];
-    let pane = build_subtab_workspace(&subtabs);
-    coord.bind_stack_motion(&pane.stack);
-    outer_box.append(&pane.container);
+    let frame = build_domain_frame(
+        &format_audio_context_badge(active_vol),
+        &subtabs,
+        coord,
+    );
+    let outer_scroller = frame.outer_scroller;
+    let pane = frame.pane;
+    let hero_badge = frame.status_badge;
+    // Full libpulse version lives in the tooltip so the short badge never crowds the sub-tab bar.
+    let badge_tip = format!("PipeWire · libpulse {pa_ver}");
+    hero_badge.set_tooltip_text(Some(&badge_tip));
 
     let shared = AudioDomainShared::new();
 
@@ -354,16 +512,12 @@ pub fn build_audio_capture_domain(
     );
     ocr_page.append(&ocr_colors_card);
 
-    // Update hero badge whenever an AudioSnapshot arrives
+    // Update context badge whenever an AudioSnapshot arrives
     {
         let hb = hero_badge;
-        let pa_ver_c = pa_ver;
         shared.on_snapshot(Rc::new(move |snap: &AudioSnapshot| {
             if let Some(sink) = snap.active_sink() {
-                hb.set_text(&format!(
-                    "PipeWire · libpulse {} · {}%",
-                    pa_ver_c, sink.volume_percent
-                ));
+                hb.set_text(&format_audio_context_badge(sink.volume_percent));
             }
         }));
     }
@@ -443,5 +597,31 @@ mod tests {
         assert!(mic_untracked.muted);
         assert!(!mic_untracked.overamp);
         assert!((mic_untracked.scale_opacity() - 0.45).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn mute_toggle_icons_and_labels_are_distinct_and_single_language() {
+        for kind in [MuteKind::Output, MuteKind::Microphone, MuteKind::Stream] {
+            assert_ne!(mute_icon_name(kind, false), mute_icon_name(kind, true));
+            for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+                let d_loc = match loc {
+                    UiLocale::ZhCn => niridesk_design::UiLocale::ZhCn,
+                    UiLocale::EnUs => niridesk_design::UiLocale::EnUs,
+                };
+                for muted in [false, true] {
+                    assert_eq!(
+                        niridesk_design::validate_single_language_copy(
+                            d_loc,
+                            mute_action_label(kind, muted, loc)
+                        ),
+                        Ok(())
+                    );
+                }
+            }
+        }
+        assert_ne!(
+            mute_icon_name(MuteKind::Microphone, true),
+            mute_icon_name(MuteKind::Output, true)
+        );
     }
 }

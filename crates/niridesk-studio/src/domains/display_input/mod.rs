@@ -52,8 +52,7 @@ use self::lighting_color::build_lighting_color_card;
 use self::monitors_canvas::{build_monitors_canvas_card, initial_monitors_and_hero_summary};
 use self::niri_layout::build_niri_layout_card;
 use crate::domains::{
-    DomainCoordinator, SubtabSpec, build_domain_hero, build_subtab_workspace,
-    create_subtab_scroller,
+    DomainCoordinator, SubtabSpec, build_disclosure, build_domain_frame, create_subtab_scroller,
 };
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
@@ -95,42 +94,7 @@ pub fn build_display_input_domain(
 ) -> gtk4::ScrolledWindow {
     let loc = runtime.theme_state.borrow().locale;
 
-    let outer_scroller = gtk4::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk4::PolicyType::Never)
-        .vscrollbar_policy(gtk4::PolicyType::Never)
-        .hexpand(true)
-        .vexpand(true)
-        .build();
-    outer_scroller.add_css_class("nd-studio-viewport");
-
-    let outer_box = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
-    outer_box.set_hexpand(true);
-    outer_box.set_vexpand(true);
-    outer_box.set_margin_top(16);
-    outer_box.set_margin_start(20);
-    outer_box.set_margin_end(20);
-
-    let outer_clamp = libadwaita::Clamp::builder()
-        .maximum_size(1180)
-        .tightening_threshold(880)
-        .hexpand(true)
-        .vexpand(true)
-        .child(&outer_box)
-        .build();
-    outer_scroller.set_child(Some(&outer_clamp));
-
     let (initial_monitors, first_summary) = initial_monitors_and_hero_summary(initial);
-    let (hero, hero_badge) = build_domain_hero(
-        tr(loc, "显示、外设与默认应用", "DISPLAYS, INPUT & DEFAULTS"),
-        tr(loc, "显示与输入设备", "Displays & Input"),
-        tr(
-            loc,
-            "管理多显示器拓扑、高刷缩放与 VRR、硬件亮度夜灯、滚动平铺参数、键鼠输入硬件诊断及默认应用。",
-            "Configure multi-monitor layout, refresh rate, fractional scaling, VRR, night light, scrolling tiling, input hardware, and default apps.",
-        ),
-        &first_summary,
-    );
-    outer_box.append(&hero);
 
     let (monitors_scroller, monitors_page) = create_subtab_scroller();
     let (lighting_scroller, lighting_page) = create_subtab_scroller();
@@ -172,9 +136,10 @@ pub fn build_display_input_domain(
         ),
     ];
 
-    let pane = build_subtab_workspace(&subtabs);
-    coord.bind_stack_motion(&pane.stack);
-    outer_box.append(&pane.container);
+    let frame = build_domain_frame(&first_summary, &subtabs, coord);
+    let outer_scroller = frame.outer_scroller;
+    let pane = frame.pane;
+    let hero_badge = frame.status_badge;
 
     // Sub-tab 1 ("monitors"): "display-canvas"
     let canvas_card =
@@ -229,7 +194,13 @@ pub fn build_display_input_domain(
         &input_scroller,
         &hw_input_card,
     );
-    input_page.append(&hw_input_card);
+    let hw_input_disc = build_disclosure(
+        tr(loc, "已连接输入硬件检查器", "Connected Input Hardware Inspector"),
+        None,
+        false,
+        &hw_input_card,
+    );
+    input_page.append(&hw_input_disc);
 
     let fcitx_card = build_fcitx5_diagnostics_card(runtime, coord, loc);
     coord.register_card_in_subtab(
@@ -239,7 +210,13 @@ pub fn build_display_input_domain(
         &input_scroller,
         &fcitx_card,
     );
-    input_page.append(&fcitx_card);
+    let fcitx_disc = build_disclosure(
+        tr(loc, "Fcitx5 输入法实时诊断", "Fcitx5 Input Method Diagnostics"),
+        None,
+        false,
+        &fcitx_card,
+    );
+    input_page.append(&fcitx_disc);
 
     // Sub-tab 5 ("apps-rgb"): "default-apps" + "default-apps-media" + "hardware-rgb-peripherals"
     let apps_card = build_core_default_apps_card(runtime, initial, coord, loc);

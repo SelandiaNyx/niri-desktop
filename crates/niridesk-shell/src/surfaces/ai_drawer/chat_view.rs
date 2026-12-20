@@ -205,16 +205,20 @@ impl AiChatView {
             return;
         }
 
+        let mut prev_is_user: Option<bool> = None;
         for msg in rows {
             if msg.role == "system" {
                 continue;
             }
             let is_user = msg.role == "user";
+            let show_role_header = prev_is_user != Some(is_user);
+            prev_is_user = Some(is_user);
             let duration_ms = (!is_user)
                 .then(|| params.streaming.reply_durations_ms.borrow().get(&msg.id).copied())
                 .flatten();
             let (bubble, _, _, _) = build_message_bubble(
                 is_user,
+                show_role_header,
                 &msg.content,
                 None,
                 false,
@@ -235,6 +239,7 @@ impl AiChatView {
             };
             let (bubble, body_lbl, think_lbl, think_exp) = build_message_bubble(
                 false,
+                prev_is_user != Some(false),
                 &live_text,
                 Some(reasoning.as_str()),
                 true,
@@ -575,8 +580,10 @@ fn build_inline_copy_pill(
     btn
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_message_bubble(
     is_user: bool,
+    show_role_header: bool,
     content: &str,
     reasoning: Option<&str>,
     is_live: bool,
@@ -597,32 +604,37 @@ fn build_message_bubble(
         card.set_margin_start(48);
     }
 
-    let hdr_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let role_lbl = gtk4::Label::new(Some(if is_user {
-        tr(locale, "提问", "You")
-    } else {
-        tr(locale, "AI 回复", "Assistant")
-    }));
-    role_lbl.add_css_class("nd-overline");
-    role_lbl.set_hexpand(true);
-    role_lbl.set_halign(gtk4::Align::Start);
-    hdr_row.append(&role_lbl);
+    if show_role_header || is_live || !is_user {
+        let hdr_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let role_lbl = gtk4::Label::new(Some(if is_user {
+            tr(locale, "提问", "You")
+        } else {
+            tr(locale, "AI 回复", "Assistant")
+        }));
+        role_lbl.add_css_class("nd-overline");
+        role_lbl.set_hexpand(true);
+        role_lbl.set_halign(gtk4::Align::Start);
+        if !show_role_header {
+            role_lbl.set_text("");
+        }
+        hdr_row.append(&role_lbl);
 
-    if is_live {
-        let spinner = gtk4::Spinner::new();
-        spinner.start();
-        hdr_row.append(&spinner);
-    } else if !is_user {
-        let telemetry_text =
-            format_reply_telemetry(content.chars().count(), duration_ms, locale);
-        let telemetry_lbl = gtk4::Label::new(Some(&telemetry_text));
-        telemetry_lbl.add_css_class("nd-caption");
-        telemetry_lbl.set_halign(gtk4::Align::End);
-        telemetry_lbl.set_valign(gtk4::Align::Center);
-        apply_tabular_numerals(&telemetry_lbl);
-        hdr_row.append(&telemetry_lbl);
+        if is_live {
+            let spinner = gtk4::Spinner::new();
+            spinner.start();
+            hdr_row.append(&spinner);
+        } else if !is_user {
+            let telemetry_text =
+                format_reply_telemetry(content.chars().count(), duration_ms, locale);
+            let telemetry_lbl = gtk4::Label::new(Some(&telemetry_text));
+            telemetry_lbl.add_css_class("nd-caption");
+            telemetry_lbl.set_halign(gtk4::Align::End);
+            telemetry_lbl.set_valign(gtk4::Align::Center);
+            apply_tabular_numerals(&telemetry_lbl);
+            hdr_row.append(&telemetry_lbl);
+        }
+        card.append(&hdr_row);
     }
-    card.append(&hdr_row);
 
     let mut think_lbl_out = None;
     let mut think_exp_out = None;

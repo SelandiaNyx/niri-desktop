@@ -570,10 +570,10 @@ struct QuickTileWidgets {
 }
 
 fn build_quick_tile(kind: QuickTile, loc: UiLocale) -> QuickTileWidgets {
-    let col = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let col = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let icon = safe_icon(Some(kind.icon_name()), "emblem-system-symbolic");
-    icon.set_pixel_size(22);
+    icon.set_pixel_size(18);
     icon.add_css_class("nd-quick-tile-icon");
     icon.set_halign(gtk4::Align::Start);
     icon.set_hexpand(true);
@@ -585,15 +585,18 @@ fn build_quick_tile(kind: QuickTile, loc: UiLocale) -> QuickTileWidgets {
     top.append(&badge);
 
     let title = gtk4::Label::new(Some(kind.title(loc)));
-    title.add_css_class("nd-nav-title");
-    title.set_halign(gtk4::Align::Start);
+    title.add_css_class("nd-row-title");
+    title.set_halign(gtk4::Align::Fill);
+    title.set_xalign(0.0);
     title.set_hexpand(true);
-    configure_ellipsize(&title, 16);
+    title.set_single_line_mode(true);
+    title.set_ellipsize(pango::EllipsizeMode::End);
+    title.set_width_chars(1);
     let title_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
     title_row.append(&title);
     if kind.navigates() {
         let arrow = safe_icon(Some("go-next-symbolic"), "pan-end-symbolic");
-        arrow.set_pixel_size(14);
+        arrow.set_pixel_size(13);
         arrow.add_css_class("nd-quick-tile-arrow");
         title_row.append(&arrow);
     }
@@ -648,10 +651,13 @@ fn build_cockpit_tile(signal: CockpitSignal, loc: UiLocale) -> CockpitTileWidget
     icon.set_valign(gtk4::Align::Center);
 
     let title = gtk4::Label::new(Some(signal.title(loc)));
-    title.add_css_class("nd-nav-title");
-    title.set_halign(gtk4::Align::Start);
+    title.add_css_class("nd-row-title");
+    title.set_halign(gtk4::Align::Fill);
+    title.set_xalign(0.0);
     title.set_hexpand(true);
-    configure_ellipsize(&title, 20);
+    title.set_single_line_mode(true);
+    title.set_ellipsize(pango::EllipsizeMode::End);
+    title.set_width_chars(1);
 
     let arrow = safe_icon(Some("go-next-symbolic"), "pan-end-symbolic");
     arrow.set_pixel_size(12);
@@ -670,9 +676,12 @@ fn build_cockpit_tile(signal: CockpitSignal, loc: UiLocale) -> CockpitTileWidget
 
     let detail = gtk4::Label::new(Some(tr(loc, "正在读取状态…", "Reading state...")));
     detail.add_css_class("nd-caption");
-    detail.set_halign(gtk4::Align::Start);
+    detail.set_halign(gtk4::Align::Fill);
+    detail.set_xalign(0.0);
     detail.set_hexpand(true);
-    configure_ellipsize(&detail, 22);
+    detail.set_single_line_mode(true);
+    detail.set_ellipsize(pango::EllipsizeMode::End);
+    detail.set_width_chars(1);
 
     bottom.append(&badge);
     bottom.append(&detail);
@@ -681,7 +690,7 @@ fn build_cockpit_tile(signal: CockpitSignal, loc: UiLocale) -> CockpitTileWidget
     col.append(&bottom);
 
     let btn = gtk4::Button::builder().child(&col).build();
-    btn.add_css_class("nd-subcard");
+    btn.add_css_class("nd-tile");
     btn.set_hexpand(true);
     btn.set_tooltip_text(Some(signal.hint(loc)));
     btn.update_property(&[gtk4::accessible::Property::Label(signal.title(loc))]);

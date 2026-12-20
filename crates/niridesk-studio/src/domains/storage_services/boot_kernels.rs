@@ -29,8 +29,8 @@ use niridesk_sys::{
 
 use super::{RefreshSlot, RefreshWeakSlot, confirm_suggested};
 use crate::domains::{
-    BadgeKind, DomainCoordinator, build_section_card, clear_box_children, configure_ellipsize,
-    set_badge_state, set_pointer,
+    BadgeKind, DomainCoordinator, build_list, build_section_card, clear_box_children,
+    configure_ellipsize, set_badge_state, set_pointer,
 };
 use crate::runtime::StudioRuntime;
 
@@ -99,7 +99,7 @@ pub(super) fn build_boot_kernels_card(
 
     let make_info_cell = |cap_txt: &str| -> (gtk4::Box, gtk4::Label) {
         let cell = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-        cell.add_css_class("nd-subcard");
+        cell.add_css_class("nd-tile");
         let cap = gtk4::Label::new(Some(cap_txt));
         cap.add_css_class("nd-caption");
         cap.set_halign(gtk4::Align::Start);
@@ -194,17 +194,19 @@ pub(super) fn build_boot_kernels_card(
             }
 
             let unsupported_bl = status.bootloader == BootloaderKind::Unknown;
+            let kernels_list = build_list();
 
             for entry in &status.installed_kernels {
                 let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-                row.add_css_class("nd-subcard");
+                row.add_css_class("nd-row");
+                row.add_css_class("compact");
 
                 let info_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
                 info_col.set_hexpand(true);
 
                 let top_line = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
                 let name_lbl = gtk4::Label::new(Some(&entry.display_name));
-                name_lbl.add_css_class("nd-nav-title");
+                name_lbl.add_css_class("nd-row-title");
                 name_lbl.add_css_class("nd-user-content");
                 name_lbl.set_halign(gtk4::Align::Start);
                 name_lbl.set_tooltip_text(Some(&entry.display_name));
@@ -378,8 +380,9 @@ pub(super) fn build_boot_kernels_card(
                 }
 
                 row.append(&set_btn);
-                list_box.append(&row);
+                kernels_list.append(&row);
             }
+            list_box.append(&kernels_list);
         })
     };
 
@@ -470,7 +473,7 @@ pub(super) fn build_snapper_card(
     snap_actions.append(&btn_snap_refresh);
 
     let snap_create_pane = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    snap_create_pane.add_css_class("nd-subcard");
+    snap_create_pane.add_css_class("nd-inset");
     let snap_create_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     snap_create_row.set_hexpand(true);
 
@@ -763,9 +766,11 @@ fn populate_snapper_ui(
     };
     set_badge_state(badge, BadgeKind::Ok, &badge_txt);
 
+    let snaps_list = build_list();
     for snap in snapshots {
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        row.add_css_class("nd-subcard");
+        row.add_css_class("nd-row");
+        row.add_css_class("compact");
 
         let id_lbl = gtk4::Label::new(Some(&format!("#{}", snap.id)));
         id_lbl.add_css_class("nd-badge");
@@ -786,7 +791,7 @@ fn populate_snapper_ui(
             snap.description.clone()
         };
         let desc_lbl = gtk4::Label::new(Some(&desc_txt));
-        desc_lbl.add_css_class("nd-nav-title");
+        desc_lbl.add_css_class("nd-row-title");
         desc_lbl.add_css_class("nd-user-content");
         desc_lbl.set_halign(gtk4::Align::Start);
         desc_lbl.set_hexpand(true);
@@ -802,8 +807,9 @@ fn populate_snapper_ui(
         row.append(&type_lbl);
         row.append(&desc_lbl);
         row.append(&date_lbl);
-        container.append(&row);
+        snaps_list.append(&row);
     }
+    container.append(&snaps_list);
 }
 
 #[cfg(test)]

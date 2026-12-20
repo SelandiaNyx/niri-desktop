@@ -30,14 +30,14 @@ use niridesk_sys::wallpaper_engine::pick_next_anti_repeat;
 use niridesk_sys::{PlaylistInterval, PlaylistOrder, PlaylistTrigger, WallpaperLibraryFilter};
 
 use crate::domains::{
-    BadgeKind, DomainCoordinator, build_section_card, clear_box_children, confirm_destructive,
-    configure_ellipsize, make_pill_button, safe_icon, set_badge_state, set_pill_active,
-    set_pointer,
+    BadgeKind, DomainCoordinator, build_group_label, build_list, build_list_row,
+    build_section_card, build_segmented, clear_box_children, confirm_destructive,
+    configure_ellipsize, make_pill_button, safe_icon, set_badge_state, set_pointer,
 };
 use crate::i18n_helpers::{localize_wallpaper_title, wallpaper_kind_label};
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
-use super::{WallpaperDomainShared, set_flow_children_unfocusable, sync_audio_mute_visual};
+use super::{WallpaperDomainShared, sync_audio_mute_visual};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RotationOption {
@@ -103,86 +103,28 @@ pub(super) fn build_playlist_schedule_card(
     pl_clear_btn.set_sensitive(!runtime.read_only_mode && !init_pl.items.is_empty());
     play_actions.append(&pl_clear_btn);
 
-    // Rotation mode pills (`Off / On Finish / 5m / 15m / 30m / 1h`) + Shuffle switch
-    let timer_row = gtk4::FlowBox::builder()
-        .selection_mode(gtk4::SelectionMode::None)
-        .min_children_per_line(1)
-        .max_children_per_line(2)
-        .column_spacing(12)
-        .row_spacing(6)
-        .homogeneous(false)
-        .hexpand(true)
-        .build();
-    let timer_pills_flow = gtk4::FlowBox::builder()
-        .selection_mode(gtk4::SelectionMode::None)
-        .min_children_per_line(1)
-        .max_children_per_line(7)
-        .column_spacing(6)
-        .row_spacing(6)
-        .homogeneous(false)
-        .hexpand(true)
-        .build();
-    let timer_lbl = gtk4::Label::new(Some(tr(loc, "自动轮播方式", "Rotation Mode")));
-    timer_lbl.add_css_class("nd-caption");
-    timer_pills_flow.insert(&timer_lbl, -1);
-
-    let timer_choices: [(RotationOption, &'static str, &'static str); 6] = [
-        (RotationOption::Off, "关闭", "Off"),
-        (RotationOption::OnFinish, "播完切换", "On Finish"),
-        (
-            RotationOption::Interval(PlaylistInterval::Min5),
-            "5分钟",
-            "5 min",
-        ),
-        (
-            RotationOption::Interval(PlaylistInterval::Min15),
-            "15分钟",
-            "15 min",
-        ),
-        (
-            RotationOption::Interval(PlaylistInterval::Min30),
-            "30分钟",
-            "30 min",
-        ),
-        (
-            RotationOption::Interval(PlaylistInterval::Hour1),
-            "1小时",
-            "1 hour",
-        ),
-    ];
+    // Schedule switches & hint constructed first so `persist_playlist_state` can reference them.
     let init_trigger = init_pl.trigger_mode();
-    type TimerButtonList = Rc<RefCell<Vec<(RotationOption, gtk4::Button)>>>;
-    let timer_btns: TimerButtonList = Rc::new(RefCell::new(Vec::new()));
-    for (opt, zh_t, en_t) in timer_choices {
-        let is_cur = match opt {
-            RotationOption::Off => !init_pl.enabled,
-            RotationOption::OnFinish => {
-                init_pl.enabled && init_trigger == PlaylistTrigger::Finished
-            }
-            RotationOption::Interval(iv) => {
-                init_pl.enabled
-                    && init_trigger == PlaylistTrigger::Timer
-                    && init_pl.minutes == iv.minutes()
-            }
-        };
-        let b = make_pill_button(tr(loc, zh_t, en_t), is_cur);
-        timer_pills_flow.insert(&b, -1);
-        timer_btns.borrow_mut().push((opt, b));
-    }
-    set_flow_children_unfocusable(&timer_pills_flow);
+    let init_rotation = if !init_pl.enabled {
+        RotationOption::Off
+    } else if init_trigger == PlaylistTrigger::Finished {
+        RotationOption::OnFinish
+    } else {
+        match init_pl.minutes {
+            5 => RotationOption::Interval(PlaylistInterval::Min5),
+            15 => RotationOption::Interval(PlaylistInterval::Min15),
+            30 => RotationOption::Interval(PlaylistInterval::Min30),
+            60 => RotationOption::Interval(PlaylistInterval::Hour1),
+            _ => RotationOption::Interval(PlaylistInterval::Min15),
+        }
+    };
 
     let init_shuffle_on = PlaylistOrder::from_legacy(&init_pl.order) == PlaylistOrder::Shuffle;
-    let shuffle_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-    let shuffle_lbl = gtk4::Label::new(Some(tr(loc, "随机轮播顺序", "Shuffle Order")));
-    shuffle_lbl.add_css_class("nd-caption");
     let shuffle_switch = gtk4::Switch::builder()
         .active(init_shuffle_on)
         .sensitive(init_pl.enabled)
         .valign(gtk4::Align::Center)
         .build();
-    shuffle_switch.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
-        shuffle_lbl.upcast_ref(),
-    ])]);
     shuffle_switch.set_tooltip_text(Some(tr(
         loc,
         "按随机顺序轮播已加入队列的壁纸",
@@ -190,32 +132,17 @@ pub(super) fn build_playlist_schedule_card(
     )));
     set_pointer(&shuffle_switch);
 
-    let anti_repeat_lbl = gtk4::Label::new(Some(tr(loc, "智能防重随机", "Anti-Repeat Shuffle")));
-    anti_repeat_lbl.add_css_class("nd-caption");
     let anti_repeat_switch = gtk4::Switch::builder()
         .active(init_pl.anti_repeat)
         .sensitive(init_pl.enabled && init_shuffle_on)
         .valign(gtk4::Align::Center)
         .build();
-    anti_repeat_switch.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
-        anti_repeat_lbl.upcast_ref(),
-    ])]);
     anti_repeat_switch.set_tooltip_text(Some(tr(
         loc,
         "使用洗牌袋算法在全部轮播候选播放一遍后再重洗，避免连续重复",
         "Use a Fisher-Yates shuffle deck so every candidate plays once before reshuffling with zero back-to-back repeats",
     )));
     set_pointer(&anti_repeat_switch);
-
-    shuffle_box.append(&shuffle_lbl);
-    shuffle_box.append(&shuffle_switch);
-    shuffle_box.append(&anti_repeat_lbl);
-    shuffle_box.append(&anti_repeat_switch);
-
-    timer_row.insert(&timer_pills_flow, -1);
-    timer_row.insert(&shuffle_box, -1);
-    set_flow_children_unfocusable(&timer_row);
-    play_body.append(&timer_row);
 
     let finish_hint_lbl = gtk4::Label::new(Some(&format_finish_fallback_hint(
         init_pl.minutes,
@@ -226,80 +153,6 @@ pub(super) fn build_playlist_schedule_card(
     finish_hint_lbl.set_wrap(true);
     finish_hint_lbl.set_xalign(0.0);
     finish_hint_lbl.set_visible(init_pl.is_finite_playback());
-    play_body.append(&finish_hint_lbl);
-
-    // Curated Playlist Queue container
-    let queue_hdr_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let queue_hdr_lbl = gtk4::Label::new(Some(tr(loc, "轮播播放队列", "Curated Playlist Queue")));
-    queue_hdr_lbl.add_css_class("nd-nav-title");
-    queue_hdr_lbl.set_halign(gtk4::Align::Start);
-    queue_hdr_lbl.set_hexpand(true);
-    let browse_gal_btn = make_pill_button(tr(loc, "前往壁纸画廊添加", "Add from Gallery"), false);
-    browse_gal_btn.set_tooltip_text(Some(tr(
-        loc,
-        "跳转到壁纸画廊浏览并加入轮播队列",
-        "Switch to Gallery sub-tab to add wallpapers",
-    )));
-    {
-        let sw = Rc::clone(&shared.switch_subtab);
-        browse_gal_btn.connect_clicked(move |_| sw("gallery"));
-    }
-    queue_hdr_row.append(&queue_hdr_lbl);
-    queue_hdr_row.append(&browse_gal_btn);
-    play_body.append(&queue_hdr_row);
-
-    let queue_list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    queue_list_box.set_hexpand(true);
-    play_body.append(&queue_list_box);
-
-    // Synchronized Wallpaper Audio Volume & Mute quick row
-    let init_audio = initial.wallpaper_state.audio.clone();
-    let audio_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-    audio_row.add_css_class("nd-subcard");
-    let audio_title = gtk4::Label::new(Some(tr(loc, "壁纸音频音量", "Wallpaper Audio Volume")));
-    audio_title.add_css_class("nd-nav-title");
-    audio_title.set_halign(gtk4::Align::Start);
-
-    let init_vol = f64::from(init_audio.volume.min(100));
-    let audio_adj = gtk4::Adjustment::new(init_vol, 0.0, 100.0, 5.0, 10.0, 0.0);
-    let audio_scale = gtk4::Scale::new(gtk4::Orientation::Horizontal, Some(&audio_adj));
-    audio_scale.add_css_class("nd-tactile-slider");
-    audio_scale.set_draw_value(false);
-    audio_scale.set_hexpand(true);
-    audio_scale.update_property(&[gtk4::accessible::Property::Label(tr(
-        loc,
-        "壁纸音频音量滑块",
-        "Wallpaper audio volume slider",
-    ))]);
-    set_pointer(&audio_scale);
-    let audio_vol_lbl = gtk4::Label::new(Some(&format!("{}%", init_audio.volume.min(100))));
-    audio_vol_lbl.add_css_class("nd-metric-sm");
-    audio_vol_lbl.add_css_class("nd-tabular");
-    audio_vol_lbl.set_width_chars(5);
-    sync_audio_mute_visual(&audio_scale, &audio_vol_lbl, init_audio.muted);
-
-    let audio_mute_lbl = gtk4::Label::new(Some(tr(loc, "壁纸静音", "Mute")));
-    audio_mute_lbl.add_css_class("nd-caption");
-    let audio_mute_sw = gtk4::Switch::builder()
-        .active(init_audio.muted)
-        .valign(gtk4::Align::Center)
-        .build();
-    audio_mute_sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
-        audio_mute_lbl.upcast_ref(),
-    ])]);
-    audio_mute_sw.set_tooltip_text(Some(tr(
-        loc,
-        "静音所有动态与视频壁纸音频输出",
-        "Mute audio output for all video and dynamic wallpapers",
-    )));
-    set_pointer(&audio_mute_sw);
-
-    audio_row.append(&audio_title);
-    audio_row.append(&audio_scale);
-    audio_row.append(&audio_vol_lbl);
-    audio_row.append(&audio_mute_lbl);
-    audio_row.append(&audio_mute_sw);
-    play_body.append(&audio_row);
 
     // Persister for playlist config + items
     let persist_playlist_state: Rc<dyn Fn()> = {
@@ -373,6 +226,147 @@ pub(super) fn build_playlist_schedule_card(
         })
     };
 
+    // Borderless `.nd-list` for Rotation Mode segmented bar, Shuffle Order, Anti-Repeat & Audio
+    let sched_list = build_list();
+
+    let rot_row = build_list_row(
+        None,
+        tr(loc, "自动轮播方式", "Rotation Mode"),
+        None,
+        false,
+    );
+    let timer_opts: [(RotationOption, &str, Option<&str>); 6] = [
+        (RotationOption::Off, tr(loc, "关闭", "Off"), None),
+        (RotationOption::OnFinish, tr(loc, "播完", "On Finish"), Some(tr(loc, "视频播完后自动切换下一张", "Advance when video finishes"))),
+        (RotationOption::Interval(PlaylistInterval::Min5), tr(loc, "5分", "5m"), None),
+        (RotationOption::Interval(PlaylistInterval::Min15), tr(loc, "15分", "15m"), None),
+        (RotationOption::Interval(PlaylistInterval::Min30), tr(loc, "30分", "30m"), None),
+        (RotationOption::Interval(PlaylistInterval::Hour1), tr(loc, "1时", "1h"), None),
+    ];
+    let rot_seg = {
+        let st_ref = Rc::clone(&shared.wp_state);
+        let save = Rc::clone(&persist_playlist_state);
+        build_segmented(&timer_opts, init_rotation, move |target_opt| {
+            {
+                let mut g = st_ref.borrow_mut();
+                match target_opt {
+                    RotationOption::Off => g.playlist.enabled = false,
+                    RotationOption::OnFinish => {
+                        g.playlist.enabled = true;
+                        g.playlist.trigger = PlaylistTrigger::Finished.as_legacy_str().to_string();
+                    }
+                    RotationOption::Interval(iv) => {
+                        g.playlist.enabled = true;
+                        g.playlist.trigger = PlaylistTrigger::Timer.as_legacy_str().to_string();
+                        g.playlist.minutes = iv.minutes();
+                    }
+                }
+            }
+            save();
+        })
+    };
+    rot_seg.container.add_css_class("nd-tabular");
+    rot_row.trailing.append(&rot_seg.container);
+    sched_list.append(&rot_row.root);
+
+    let shuf_row = build_list_row(
+        None,
+        tr(loc, "随机轮播顺序", "Shuffle Order"),
+        Some(tr(
+            loc,
+            "按随机顺序轮播已加入队列的壁纸；可开启右侧防重随机算法避免连续重复。",
+            "Randomize rotation order; enable Anti-Repeat on the right for zero back-to-back repeats.",
+        )),
+        false,
+    );
+    shuffle_switch.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+        shuf_row.title.upcast_ref(),
+    ])]);
+    let anti_lbl = gtk4::Label::new(Some(tr(loc, "防重随机", "Anti-Repeat")));
+    anti_lbl.add_css_class("nd-caption");
+    anti_repeat_switch.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+        anti_lbl.upcast_ref(),
+    ])]);
+    shuf_row.trailing.append(&shuffle_switch);
+    shuf_row.trailing.append(&anti_lbl);
+    shuf_row.trailing.append(&anti_repeat_switch);
+    sched_list.append(&shuf_row.root);
+
+    // Synchronized Wallpaper Audio Volume & Mute row inside the same `.nd-list`
+    let init_audio = initial.wallpaper_state.audio.clone();
+    let audio_row = build_list_row(
+        Some("audio-volume-high-symbolic"),
+        tr(loc, "壁纸音频音量", "Wallpaper Audio Volume"),
+        None,
+        false,
+    );
+    let init_vol = f64::from(init_audio.volume.min(100));
+    let audio_adj = gtk4::Adjustment::new(init_vol, 0.0, 100.0, 5.0, 10.0, 0.0);
+    let audio_scale = gtk4::Scale::new(gtk4::Orientation::Horizontal, Some(&audio_adj));
+    audio_scale.add_css_class("nd-tactile-slider");
+    audio_scale.set_draw_value(false);
+    audio_scale.set_size_request(180, -1);
+    audio_scale.set_valign(gtk4::Align::Center);
+    audio_scale.update_property(&[gtk4::accessible::Property::Label(tr(
+        loc,
+        "壁纸音频音量滑块",
+        "Wallpaper audio volume slider",
+    ))]);
+    set_pointer(&audio_scale);
+    let audio_vol_lbl = gtk4::Label::new(Some(&format!("{}%", init_audio.volume.min(100))));
+    audio_vol_lbl.add_css_class("nd-metric-sm");
+    audio_vol_lbl.add_css_class("nd-tabular");
+    audio_vol_lbl.set_width_chars(4);
+    audio_vol_lbl.set_xalign(1.0);
+    sync_audio_mute_visual(&audio_scale, &audio_vol_lbl, init_audio.muted);
+
+    let audio_mute_lbl = gtk4::Label::new(Some(tr(loc, "静音", "Mute")));
+    audio_mute_lbl.add_css_class("nd-caption");
+    let audio_mute_sw = gtk4::Switch::builder()
+        .active(init_audio.muted)
+        .valign(gtk4::Align::Center)
+        .build();
+    audio_mute_sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+        audio_mute_lbl.upcast_ref(),
+    ])]);
+    audio_mute_sw.set_tooltip_text(Some(tr(
+        loc,
+        "静音所有动态与视频壁纸音频输出",
+        "Mute audio output for all video and dynamic wallpapers",
+    )));
+    set_pointer(&audio_mute_sw);
+
+    audio_row.trailing.append(&audio_scale);
+    audio_row.trailing.append(&audio_vol_lbl);
+    audio_row.trailing.append(&audio_mute_lbl);
+    audio_row.trailing.append(&audio_mute_sw);
+    sched_list.append(&audio_row.root);
+
+    play_body.append(&sched_list);
+    play_body.append(&finish_hint_lbl);
+
+    // Curated Playlist Queue container (`.nd-list`)
+    let queue_hdr_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let queue_hdr_lbl = build_group_label(tr(loc, "轮播播放队列", "Curated Playlist Queue"));
+    queue_hdr_lbl.set_hexpand(true);
+    queue_hdr_lbl.set_valign(gtk4::Align::Center);
+    let browse_gal_btn = make_pill_button(tr(loc, "前往壁纸画廊添加", "Add from Gallery"), false);
+    browse_gal_btn.set_tooltip_text(Some(tr(
+        loc,
+        "跳转到壁纸画廊浏览并加入轮播队列",
+        "Switch to Gallery sub-tab to add wallpapers",
+    )));
+    {
+        let sw = Rc::clone(&shared.switch_subtab);
+        browse_gal_btn.connect_clicked(move |_| sw("gallery"));
+    }
+    queue_hdr_row.append(&queue_hdr_lbl);
+    queue_hdr_row.append(&browse_gal_btn);
+    play_body.append(&queue_hdr_row);
+
+    let queue_list_box = build_list();
+    play_body.append(&queue_list_box);
+
     // Queue list builder uses a Weak self-reference slot so move/remove buttons rebuild cleanly
     // without forming a strong `rebuild_slot -> rebuild_queue_list -> rebuild_slot` Rc cycle.
     use std::cell::RefCell;
@@ -413,9 +407,11 @@ pub(super) fn build_playlist_schedule_card(
             );
 
             if queue_len == 0 {
-                let empty_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-                empty_row.add_css_class("nd-subcard");
+                let empty_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+                empty_row.add_css_class("nd-row");
                 let icon = safe_icon(Some("view-list-symbolic"), "media-playlist-repeat-symbolic");
+                icon.set_pixel_size(16);
+                icon.add_css_class("nd-nav-icon");
                 let msg = gtk4::Label::new(Some(tr(
                     loc,
                     "当前轮播队列为空。不指定队列时，开启轮播将按整个壁纸库自动切换；您也可以在画廊中勾选壁纸加入专属播放列表。",
@@ -438,7 +434,7 @@ pub(super) fn build_playlist_schedule_card(
                 });
 
                 let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-                row.add_css_class("nd-subcard");
+                row.add_css_class("nd-row");
                 row.set_hexpand(true);
 
                 let idx_badge = gtk4::Label::new(Some(&format!("#{}", idx + 1)));
@@ -454,10 +450,12 @@ pub(super) fn build_playlist_schedule_card(
                         .to_string(),
                 };
                 let title_lbl = gtk4::Label::new(Some(&title_str));
-                title_lbl.add_css_class("nd-nav-title");
+                title_lbl.add_css_class("nd-row-title");
                 title_lbl.add_css_class("nd-user-content");
-                title_lbl.set_halign(gtk4::Align::Start);
+                title_lbl.set_halign(gtk4::Align::Fill);
+                title_lbl.set_xalign(0.0);
                 title_lbl.set_hexpand(true);
+                title_lbl.set_width_chars(1);
                 title_lbl.set_tooltip_text(Some(&entry.path));
                 configure_ellipsize(&title_lbl, 34);
 
@@ -469,12 +467,14 @@ pub(super) fn build_playlist_schedule_card(
 
                 let up_btn = gtk4::Button::from_icon_name("go-up-symbolic");
                 up_btn.add_css_class("nd-pill-btn");
+                up_btn.add_css_class("icon-only");
                 up_btn.set_tooltip_text(Some(tr(loc, "上移一位", "Move up in queue")));
                 up_btn.set_sensitive(idx > 0);
                 set_pointer(&up_btn);
 
                 let down_btn = gtk4::Button::from_icon_name("go-down-symbolic");
                 down_btn.add_css_class("nd-pill-btn");
+                down_btn.add_css_class("icon-only");
                 down_btn.set_tooltip_text(Some(tr(loc, "下移一位", "Move down in queue")));
                 down_btn.set_sensitive(idx + 1 < queue_len);
                 set_pointer(&down_btn);
@@ -845,35 +845,7 @@ pub(super) fn build_playlist_schedule_card(
         });
     }
 
-    // Wire Rotation Mode pills & Shuffle switch
-    for (opt, btn) in timer_btns.borrow().iter() {
-        let target_opt = *opt;
-        let all_t = Rc::clone(&timer_btns);
-        let st_ref = Rc::clone(&shared.wp_state);
-        let save = Rc::clone(&persist_playlist_state);
-
-        btn.connect_clicked(move |_| {
-            for (o, b) in all_t.borrow().iter() {
-                set_pill_active(b, *o == target_opt);
-            }
-            {
-                let mut g = st_ref.borrow_mut();
-                match target_opt {
-                    RotationOption::Off => g.playlist.enabled = false,
-                    RotationOption::OnFinish => {
-                        g.playlist.enabled = true;
-                        g.playlist.trigger = PlaylistTrigger::Finished.as_legacy_str().to_string();
-                    }
-                    RotationOption::Interval(iv) => {
-                        g.playlist.enabled = true;
-                        g.playlist.trigger = PlaylistTrigger::Timer.as_legacy_str().to_string();
-                        g.playlist.minutes = iv.minutes();
-                    }
-                }
-            }
-            save();
-        });
-    }
+    // Wire Shuffle & Anti-Repeat switches
     {
         let st_ref = Rc::clone(&shared.wp_state);
         let save = Rc::clone(&persist_playlist_state);

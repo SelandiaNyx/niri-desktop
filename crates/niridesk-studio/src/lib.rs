@@ -152,7 +152,7 @@ pub const STUDIO_DOMAINS: [StudioDomainDescriptor; 11] = [
         tab: StudioTab::NotificationsKeybinds,
         icon_name: "input-keyboard-symbolic",
         title_zh: "通知与快捷键",
-        title_en: "Notifications & Keybinds",
+        title_en: "Notifications & Keys",
         subtitle_zh: "通知过滤规则与全局快捷键矩阵",
         subtitle_en: "Notification rules and shortcut matrix",
     },
@@ -457,12 +457,73 @@ pub fn run_self_test() -> Result<(), String> {
     shell.switch_tab(StudioTab::Home);
 
     // 3. Audit EVERY widget across all 11 pages in `UiLocale::ZhCn` (100% pure Chinese)
+    //    and assert every domain obeys the horizontal minimum-width budget (`<= 728px`).
+    const MAX_DOMAIN_MIN_WIDTH_PX: i32 = 728;
+    let mut max_domain_min_w = 0_i32;
+    let mut width_violations: Vec<String> = Vec::new();
+    let describe_culprit = |root: &gtk4::Widget| -> String {
+        fn find_deepest(w: &gtk4::Widget, limit: i32) -> Option<(i32, gtk4::Widget)> {
+            if !w.property::<bool>("visible") {
+                return None;
+            }
+            let (mw, _, _, _) = w.measure(gtk4::Orientation::Horizontal, -1);
+            if mw <= limit {
+                return None;
+            }
+            let mut ch = w.first_child();
+            while let Some(c) = ch {
+                if let Some(deeper) = find_deepest(&c, limit) {
+                    return Some(deeper);
+                }
+                ch = c.next_sibling();
+            }
+            Some((mw, w.clone()))
+        }
+        let Some((mw, node)) = find_deepest(root, MAX_DOMAIN_MIN_WIDTH_PX) else {
+            return String::new();
+        };
+        let classes = node.css_classes();
+        let cls_str: Vec<&str> = classes.iter().map(|s| s.as_str()).collect();
+        let mut kids: Vec<String> = Vec::new();
+        let mut ch = node.first_child();
+        while let Some(c) = ch {
+            if c.property::<bool>("visible") {
+                let (cmw, _, _, _) = c.measure(gtk4::Orientation::Horizontal, -1);
+                let lbl = c
+                    .downcast_ref::<gtk4::Label>()
+                    .map(|l| format!(":{:?}", l.text()))
+                    .or_else(|| {
+                        c.downcast_ref::<gtk4::Button>()
+                            .and_then(|b| b.label())
+                            .map(|s| format!(":{:?}", s))
+                    })
+                    .unwrap_or_default();
+                kids.push(format!("{}({cmw}px{lbl})", c.type_().name()));
+            }
+            ch = c.next_sibling();
+        }
+        format!(
+            "{}({mw}px .{}) -> [{}]",
+            node.type_().name(),
+            cls_str.join("."),
+            kids.join(", ")
+        )
+    };
+
     shell.set_locale(UiLocale::ZhCn);
     for tab in StudioTab::ALL {
-        if shell.stack.child_by_name(tab.as_slug()).is_none() {
+        let Some(page) = shell.stack.child_by_name(tab.as_slug()) else {
             return Err(format!("Missing stack child for domain {tab:?} in ZhCn"));
-        }
+        };
         shell.switch_tab(tab);
+        let (min_w, _, _, _) = page.measure(gtk4::Orientation::Horizontal, -1);
+        max_domain_min_w = max_domain_min_w.max(min_w);
+        if min_w > MAX_DOMAIN_MIN_WIDTH_PX {
+            width_violations.push(format!(
+                "{tab:?}(ZhCn)={min_w}px [{}]",
+                describe_culprit(&page)
+            ));
+        }
     }
     shell.open_jump_bar(Some("VRR"));
     let (zh_checked, zh_violations) =
@@ -490,10 +551,24 @@ pub fn run_self_test() -> Result<(), String> {
     // 4. Switch live to `UiLocale::EnUs` and audit EVERY widget across all 11 pages (0 CJK!)
     shell.set_locale(UiLocale::EnUs);
     for tab in StudioTab::ALL {
-        if shell.stack.child_by_name(tab.as_slug()).is_none() {
+        let Some(page) = shell.stack.child_by_name(tab.as_slug()) else {
             return Err(format!("Missing stack child for domain {tab:?} in EnUs"));
-        }
+        };
         shell.switch_tab(tab);
+        let (min_w, _, _, _) = page.measure(gtk4::Orientation::Horizontal, -1);
+        max_domain_min_w = max_domain_min_w.max(min_w);
+        if min_w > MAX_DOMAIN_MIN_WIDTH_PX {
+            width_violations.push(format!(
+                "{tab:?}(EnUs)={min_w}px [{}]",
+                describe_culprit(&page)
+            ));
+        }
+    }
+    if !width_violations.is_empty() {
+        return Err(format!(
+            "Domains exceeding horizontal min-width budget {MAX_DOMAIN_MIN_WIDTH_PX}px:\n  {}",
+            width_violations.join("\n  ")
+        ));
     }
     shell.open_jump_bar(Some("audio"));
     let (en_checked, en_violations) =
@@ -582,7 +657,7 @@ pub fn run_self_test() -> Result<(), String> {
     shell.window.close();
 
     println!(
-        "SELF-TEST PASSED: app_id={APP_ID} window={STUDIO_WINDOW_WIDTH}x{STUDIO_WINDOW_HEIGHT} libadwaita={maj}.{min}.{mic} domains={} presets={} css_validated={css_count} fast_init_ms={fast_ms} widgets={widget_count} zh_strings_audited={zh_checked} en_strings_audited={en_checked} jump_cards_audited={jump_cards_audited} keybinds={} wallpapers={}",
+        "SELF-TEST PASSED: app_id={APP_ID} window={STUDIO_WINDOW_WIDTH}x{STUDIO_WINDOW_HEIGHT} max_domain_min_w={max_domain_min_w} libadwaita={maj}.{min}.{mic} domains={} presets={} css_validated={css_count} fast_init_ms={fast_ms} widgets={widget_count} zh_strings_audited={zh_checked} en_strings_audited={en_checked} jump_cards_audited={jump_cards_audited} keybinds={} wallpapers={}",
         STUDIO_DOMAINS.len(),
         all_presets().len(),
         initial.keybinds.len(),
@@ -669,6 +744,11 @@ pub fn run_studio(args: StudioCliArgs) -> Result<(), String> {
 
         app.connect_activate(move |adw_app| {
             let (runtime, initial) = StudioRuntime::initialize(true);
+            {
+                let mut cfg = runtime.theme_state.borrow_mut();
+                cfg.reduced_motion = true;
+                cfg.recompute();
+            }
             let shell = build_studio_window(Some(adw_app), &runtime, &initial, default_tab);
             shell.window.set_visible(true);
             schedule_screenshot_capture_sequence(adw_app, &shell, &runtime, out_dir.clone());

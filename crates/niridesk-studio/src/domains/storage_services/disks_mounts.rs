@@ -27,8 +27,9 @@ use niridesk_sys::{
 };
 
 use crate::domains::{
-    BadgeKind, DomainCoordinator, build_section_card, clear_box_children, confirm_destructive,
-    configure_ellipsize, set_badge_state, set_pointer,
+    BadgeKind, DomainCoordinator, append_tile_to_grid, build_disclosure, build_group_label,
+    build_list, build_list_row, build_section_card, build_tile_grid, clear_box_children,
+    confirm_destructive, set_badge_state, set_pointer,
 };
 use crate::i18n_helpers::format_bytes_compact;
 use crate::runtime::{StudioInitialData, StudioRuntime};
@@ -118,9 +119,10 @@ pub(super) fn build_mounts_card(
                 // Preserve the trailing `"· M Units"` half of Domain 7's hero badge.
                 let prev = h_done.text().to_string();
                 let unit_suffix = prev.split(" · ").nth(1);
+                let fs_cnt = count_unique_filesystems(&ov.mounts);
                 let mount_head = match loc {
-                    UiLocale::ZhCn => format!("{} 个分区", ov.mounts.len()),
-                    UiLocale::EnUs => format!("{} Mounts", ov.mounts.len()),
+                    UiLocale::ZhCn => format!("{fs_cnt} 个文件系统"),
+                    UiLocale::EnUs => format!("{fs_cnt} Disks"),
                 };
                 let next_badge = match unit_suffix {
                     Some(sfx) => format!("{mount_head} · {sfx}"),
@@ -154,6 +156,57 @@ pub(super) fn build_mounts_card(
     }
 
     disk_card
+}
+
+/// Group `/proc/mounts` entries by backing block device (Rule 1: deduplicates Btrfs subvolumes
+/// and bind mounts cleanly across any Arch Linux storage layout without size-matching hacks).
+struct GroupedFilesystem<'a> {
+    primary: &'a niridesk_sys::DiskTelemetry,
+    sub_mounts: Vec<String>,
+}
+
+pub(super) fn count_unique_filesystems(mounts: &[niridesk_sys::DiskTelemetry]) -> usize {
+    group_mounts_by_device(mounts).len()
+}
+
+fn group_mounts_by_device(mounts: &[niridesk_sys::DiskTelemetry]) -> Vec<GroupedFilesystem<'_>> {
+    let mut groups: Vec<(String, Vec<&niridesk_sys::DiskTelemetry>)> = Vec::new();
+    for m in mounts {
+        let key = if !m.device.trim().is_empty() {
+            m.device.trim().to_string()
+        } else {
+            m.mount_point.display().to_string()
+        };
+        if let Some((_, list)) = groups.iter_mut().find(|(k, _)| *k == key) {
+            list.push(m);
+        } else {
+            groups.push((key, vec![m]));
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(_, entries)| {
+            let primary = entries
+                .iter()
+                .copied()
+                .min_by_key(|d| {
+                    let mp = d.mount_point.display().to_string();
+                    let is_root = if mp == "/" { 0_usize } else { 1_usize };
+                    (is_root, mp.len(), mp)
+                })
+                .unwrap_or(entries[0]);
+            let mut sub_mounts: Vec<String> = entries
+                .iter()
+                .map(|d| d.mount_point.display().to_string())
+                .collect();
+            sub_mounts.sort();
+            sub_mounts.dedup();
+            GroupedFilesystem {
+                primary,
+                sub_mounts,
+            }
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -200,18 +253,57 @@ fn populate_storage_ui(
         empty.set_wrap(true);
         mounts_box.append(&empty);
     } else {
-        for d in &ov.mounts {
-            let d_row = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-            d_row.add_css_class("nd-subcard");
-            let d_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let grouped = group_mounts_by_device(&ov.mounts);
+        let fs_list = build_list();
+        let mut extra_subvols: Vec<(String, Vec<String>)> = Vec::new();
+
+        for g in &grouped {
+            let d = g.primary;
             let mp_str = d.mount_point.display().to_string();
-            let m_lbl = gtk4::Label::new(Some(&mp_str));
-            m_lbl.add_css_class("nd-nav-title");
-            m_lbl.add_css_class("nd-user-content");
-            m_lbl.set_halign(gtk4::Align::Start);
-            m_lbl.set_hexpand(true);
-            m_lbl.set_tooltip_text(Some(&mp_str));
-            configure_ellipsize(&m_lbl, 38);
+            let short_dev = d
+                .device
+                .trim()
+                .strip_prefix("/dev/")
+                .unwrap_or(d.device.trim());
+            let mut meta_parts: Vec<String> = Vec::new();
+            if !d.fs_type.trim().is_empty() {
+                meta_parts.push(d.fs_type.trim().to_string());
+            }
+            if !short_dev.is_empty() {
+                meta_parts.push(short_dev.to_string());
+            }
+            if g.sub_mounts.len() > 1 {
+                let cnt = g.sub_mounts.len();
+                meta_parts.push(match locale {
+                    UiLocale::ZhCn => format!("{cnt} 个子卷挂载点"),
+                    UiLocale::EnUs => format!("{cnt} subvolume mounts"),
+                });
+                extra_subvols.push((mp_str.clone(), g.sub_mounts.clone()));
+            }
+            let sub_meta = (!meta_parts.is_empty()).then(|| meta_parts.join(" · "));
+
+            let row = build_list_row(
+                Some("drive-harddisk-symbolic"),
+                &mp_str,
+                sub_meta.as_deref(),
+                false,
+            );
+            row.title.add_css_class("nd-user-content");
+            if let Some(ref sub_lbl) = row.subtitle {
+                sub_lbl.add_css_class("nd-user-content");
+            }
+
+            let pb = gtk4::ProgressBar::new();
+            pb.add_css_class("nd-meter");
+            pb.set_size_request(140, -1);
+            pb.set_valign(gtk4::Align::Center);
+            pb.update_property(&[gtk4::accessible::Property::Label(&mp_str)]);
+            if d.usage_percent >= 96.0 {
+                pb.add_css_class("err");
+            } else if d.usage_percent >= 90.0 {
+                pb.add_css_class("warn");
+            }
+            pb.set_fraction(f64::from(d.usage_percent / 100.0).clamp(0.0, 1.0));
 
             let v_lbl = gtk4::Label::new(Some(&format!(
                 "{} / {} ({:.0}%)",
@@ -220,57 +312,86 @@ fn populate_storage_ui(
                 d.usage_percent
             )));
             v_lbl.add_css_class("nd-metric-sm");
-            d_hdr.append(&m_lbl);
-            d_hdr.append(&v_lbl);
+            v_lbl.set_width_chars(22);
+            v_lbl.set_xalign(1.0);
+            v_lbl.set_valign(gtk4::Align::Center);
 
-            let pb = gtk4::ProgressBar::new();
-            pb.add_css_class("nd-meter");
-            pb.update_property(&[gtk4::accessible::Property::Label(&mp_str)]);
-            if d.usage_percent >= 96.0 {
-                pb.add_css_class("err");
-            } else if d.usage_percent >= 90.0 {
-                pb.add_css_class("warn");
+            row.trailing.append(&pb);
+            row.trailing.append(&v_lbl);
+            fs_list.append(&row.root);
+        }
+        mounts_box.append(&fs_list);
+
+        if !extra_subvols.is_empty() {
+            let total_mps: usize = extra_subvols.iter().map(|(_, v)| v.len()).sum();
+            let chips_flow = gtk4::FlowBox::builder()
+                .selection_mode(gtk4::SelectionMode::None)
+                .homogeneous(false)
+                .min_children_per_line(1)
+                .max_children_per_line(6)
+                .column_spacing(6)
+                .row_spacing(6)
+                .hexpand(true)
+                .build();
+            for (_, mps) in &extra_subvols {
+                for mp in mps {
+                    let chip = gtk4::Label::new(Some(mp));
+                    chip.add_css_class("nd-badge");
+                    chip.add_css_class("nd-user-content");
+                    chip.set_tooltip_text(Some(mp));
+                    let fbc = gtk4::FlowBoxChild::new();
+                    fbc.set_focusable(false);
+                    fbc.set_child(Some(&chip));
+                    chips_flow.insert(&fbc, -1);
+                }
             }
-            pb.set_fraction(f64::from(d.usage_percent / 100.0).clamp(0.0, 1.0));
-            d_row.append(&d_hdr);
-            d_row.append(&pb);
-            mounts_box.append(&d_row);
+            let badge_txt = match locale {
+                UiLocale::ZhCn => format!("{total_mps} 个挂载点"),
+                UiLocale::EnUs => format!("{total_mps} mounts"),
+            };
+            let exp = build_disclosure(
+                tr(locale, "展开全部子卷与共享挂载点", "All Subvolume & Shared Mount Points"),
+                Some(&badge_txt),
+                false,
+                &chips_flow,
+            );
+            mounts_box.append(&exp);
         }
     }
 
     if ov.removable_drives.is_empty() {
-        let rem_empty = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        rem_empty.add_css_class("nd-subcard");
         let lbl = gtk4::Label::new(Some(tr(
             locale,
             "当前未插入可移动 USB 或外置存储设备（插入后支持 UDisks2 一键挂载与安全弹出）。",
             "No removable USB or external drives detected (UDisks2 mount and eject appear automatically when connected).",
         )));
         lbl.add_css_class("nd-caption");
+        lbl.set_halign(gtk4::Align::Start);
         lbl.set_xalign(0.0);
         lbl.set_wrap(true);
-        rem_empty.append(&lbl);
-        removable_box.append(&rem_empty);
+        removable_box.append(&lbl);
     } else {
+        let rem_list = build_list();
         for rem in &ov.removable_drives {
-            let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-            row.add_css_class("nd-subcard");
-
             let display_name = if rem.label.trim().is_empty() {
                 rem.block_device.clone()
             } else {
                 format!("{} ({})", rem.label.trim(), rem.block_device)
             };
-            let dev_lbl = gtk4::Label::new(Some(&display_name));
-            dev_lbl.add_css_class("nd-nav-title");
-            dev_lbl.add_css_class("nd-user-content");
-            dev_lbl.set_halign(gtk4::Align::Start);
-            dev_lbl.set_hexpand(true);
-            dev_lbl.set_tooltip_text(Some(&display_name));
-            configure_ellipsize(&dev_lbl, 38);
+            let row = build_list_row(
+                Some("drive-removable-media-symbolic"),
+                &display_name,
+                rem.mountpoint.as_deref(),
+                false,
+            );
+            row.title.add_css_class("nd-user-content");
+            if let Some(ref s) = row.subtitle {
+                s.add_css_class("nd-user-content");
+            }
 
             let sz_badge = gtk4::Label::new(Some(&format_bytes_compact(rem.size_bytes)));
             sz_badge.add_css_class("nd-badge");
+            sz_badge.add_css_class("nd-tabular");
 
             let is_mounted = rem.mountpoint.is_some();
             let act_btn = gtk4::Button::with_label(if is_mounted {
@@ -401,11 +522,11 @@ fn populate_storage_ui(
                 }
             });
 
-            row.append(&dev_lbl);
-            row.append(&sz_badge);
-            row.append(&act_btn);
-            removable_box.append(&row);
+            row.trailing.append(&sz_badge);
+            row.trailing.append(&act_btn);
+            rem_list.append(&row.root);
         }
+        removable_box.append(&rem_list);
     }
 }
 
@@ -437,13 +558,11 @@ pub(super) fn build_smart_fstab_card(
     actions.append(&summary_badge);
     actions.append(&refresh_btn);
 
-    let drives_hdr = gtk4::Label::new(Some(tr(
+    let drives_hdr = build_group_label(tr(
         loc,
         "物理存储设备与 SMART 健康状态",
         "Physical Block Devices & SMART Health",
-    )));
-    drives_hdr.add_css_class("nd-overline");
-    drives_hdr.set_halign(gtk4::Align::Start);
+    ));
     body.append(&drives_hdr);
 
     let drives_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
@@ -457,26 +576,6 @@ pub(super) fn build_smart_fstab_card(
     drives_box.append(&drives_loading);
     body.append(&drives_box);
 
-    let fstab_hdr_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let fstab_hdr = gtk4::Label::new(Some(tr(
-        loc,
-        "/etc/fstab 静态挂载表（只读）",
-        "Read-Only /etc/fstab Mount Table",
-    )));
-    fstab_hdr.add_css_class("nd-overline");
-    fstab_hdr.set_halign(gtk4::Align::Start);
-    fstab_hdr.set_hexpand(true);
-
-    let ro_badge = gtk4::Label::new(None);
-    set_badge_state(
-        &ro_badge,
-        BadgeKind::Accent,
-        tr(loc, "只读安全核查", "Read-Only"),
-    );
-    fstab_hdr_row.append(&fstab_hdr);
-    fstab_hdr_row.append(&ro_badge);
-    body.append(&fstab_hdr_row);
-
     let fstab_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     let fstab_loading = gtk4::Label::new(Some(tr(
         loc,
@@ -486,7 +585,13 @@ pub(super) fn build_smart_fstab_card(
     fstab_loading.add_css_class("nd-caption");
     fstab_loading.set_halign(gtk4::Align::Start);
     fstab_box.append(&fstab_loading);
-    body.append(&fstab_box);
+    let fstab_exp = build_disclosure(
+        tr(loc, "/etc/fstab 静态挂载表（只读）", "Read-Only /etc/fstab Mount Table"),
+        Some(tr(loc, "只读核查", "Read-Only")),
+        false,
+        &fstab_box,
+    );
+    body.append(&fstab_exp);
 
     let safety_note = gtk4::Label::new(Some(tr(
         loc,
@@ -650,34 +755,28 @@ fn populate_block_health_ui(
         return;
     }
 
+    let list = build_list();
     for dev in &report.devices {
-        let row = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-        row.add_css_class("nd-subcard");
-
-        let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        let model_lbl = gtk4::Label::new(Some(&dev.model));
-        model_lbl.add_css_class("nd-nav-title");
-        model_lbl.add_css_class("nd-user-content");
-        model_lbl.set_halign(gtk4::Align::Start);
-        model_lbl.set_hexpand(true);
-        model_lbl.set_tooltip_text(Some(&dev.model));
-        configure_ellipsize(&model_lbl, 34);
-        top.append(&model_lbl);
-
-        let dev_pill = gtk4::Label::new(Some(&dev.dev_path));
-        dev_pill.add_css_class("nd-badge");
-        dev_pill.add_css_class("nd-user-content");
-        top.append(&dev_pill);
-
-        let media_pill = gtk4::Label::new(Some(drive_media_badge(dev.media_kind, locale)));
-        media_pill.add_css_class("nd-badge");
-        top.append(&media_pill);
-
+        let mut sub_parts = Vec::new();
+        sub_parts.push(dev.dev_path.clone());
+        sub_parts.push(drive_media_badge(dev.media_kind, locale).to_string());
         if dev.size_bytes > 0 {
-            let sz_pill = gtk4::Label::new(Some(&format_bytes_compact(dev.size_bytes)));
-            sz_pill.add_css_class("nd-badge");
-            sz_pill.add_css_class("nd-tabular");
-            top.append(&sz_pill);
+            sub_parts.push(format_bytes_compact(dev.size_bytes));
+        }
+        let meta = format_drive_meta_line(dev);
+        if !meta.is_empty() {
+            sub_parts.push(meta);
+        }
+        let sub_str = sub_parts.join(" · ");
+        let row = build_list_row(
+            Some("drive-harddisk-symbolic"),
+            &dev.model,
+            Some(&sub_str),
+            false,
+        );
+        row.title.add_css_class("nd-user-content");
+        if let Some(ref s) = row.subtitle {
+            s.add_css_class("nd-user-content");
         }
 
         if let Some(temp) = dev.temp_c {
@@ -692,31 +791,12 @@ fn populate_block_health_ui(
             let t_lbl = gtk4::Label::new(None);
             set_badge_state(&t_lbl, kind, &format!("{temp:.0}°C"));
             t_lbl.add_css_class("nd-tabular");
-            top.append(&t_lbl);
-        }
-
-        let (smart_kind, smart_txt, smart_tip) = smart_status_badge_spec(dev.smart_status, locale);
-        let smart_pill = gtk4::Label::new(None);
-        set_badge_state(&smart_pill, smart_kind, smart_txt);
-        smart_pill.set_tooltip_text(Some(smart_tip));
-        top.append(&smart_pill);
-        row.append(&top);
-
-        let bottom = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        let meta = format_drive_meta_line(dev);
-        if !meta.is_empty() {
-            let meta_lbl = gtk4::Label::new(Some(&meta));
-            meta_lbl.add_css_class("nd-caption");
-            meta_lbl.add_css_class("nd-user-content");
-            meta_lbl.set_halign(gtk4::Align::Start);
-            meta_lbl.set_hexpand(true);
-            configure_ellipsize(&meta_lbl, 52);
-            bottom.append(&meta_lbl);
+            row.trailing.append(&t_lbl);
         }
 
         if let Some(wear) = dev.nvme_wear_percent_used {
             let wear_txt = match locale {
-                UiLocale::ZhCn => format!("寿命消耗 {wear}%"),
+                UiLocale::ZhCn => format!("损耗 {wear}%"),
                 UiLocale::EnUs => format!("Wear {wear}%"),
             };
             let w_lbl = gtk4::Label::new(None);
@@ -732,25 +812,25 @@ fn populate_block_health_ui(
                 &wear_txt,
             );
             w_lbl.add_css_class("nd-tabular");
-            bottom.append(&w_lbl);
+            row.trailing.append(&w_lbl);
         }
 
         if let Some(poh) = dev.power_on_hours {
-            let poh_txt = match locale {
-                UiLocale::ZhCn => format!("通电 {poh}h"),
-                UiLocale::EnUs => format!("Power-On {poh}h"),
-            };
+            let poh_txt = format!("{poh}h");
             let p_lbl = gtk4::Label::new(Some(&poh_txt));
             p_lbl.add_css_class("nd-caption");
             p_lbl.add_css_class("nd-tabular");
-            bottom.append(&p_lbl);
+            row.trailing.append(&p_lbl);
         }
 
-        if bottom.first_child().is_some() {
-            row.append(&bottom);
-        }
-        container.append(&row);
+        let (smart_kind, smart_txt, smart_tip) = smart_status_badge_spec(dev.smart_status, locale);
+        let smart_pill = gtk4::Label::new(None);
+        set_badge_state(&smart_pill, smart_kind, smart_txt);
+        smart_pill.set_tooltip_text(Some(smart_tip));
+        row.trailing.append(&smart_pill);
+        list.append(&row.root);
     }
+    container.append(&list);
 }
 
 fn populate_fstab_ui(container: &gtk4::Box, entries: &[FstabEntry], locale: UiLocale) {
@@ -768,40 +848,31 @@ fn populate_fstab_ui(container: &gtk4::Box, entries: &[FstabEntry], locale: UiLo
         return;
     }
 
+    let list = build_list();
     for entry in entries {
-        let row = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-        row.add_css_class("nd-subcard");
-
-        let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        let mp_lbl = gtk4::Label::new(Some(&entry.mountpoint));
-        mp_lbl.add_css_class("nd-nav-title");
-        mp_lbl.add_css_class("nd-user-content");
-        mp_lbl.set_halign(gtk4::Align::Start);
-        mp_lbl.set_hexpand(true);
-        configure_ellipsize(&mp_lbl, 34);
-        top.append(&mp_lbl);
+        let src_txt = match &entry.live_source {
+            Some(live) if live != &entry.source => format!("{} ({live})", entry.source),
+            _ => entry.source.clone(),
+        };
+        let sub_txt = format!("{} · {} · {}", entry.fs_type, src_txt, entry.options);
+        let row = build_list_row(None, &entry.mountpoint, Some(&sub_txt), false);
+        row.root.add_css_class("compact");
+        row.title.add_css_class("nd-user-content");
+        if let Some(ref s) = row.subtitle {
+            s.add_css_class("nd-user-content");
+        }
 
         let fs_pill = gtk4::Label::new(Some(&entry.fs_type));
         fs_pill.add_css_class("nd-badge");
         fs_pill.add_css_class("nd-user-content");
-        top.append(&fs_pill);
-
-        let dp_lbl = gtk4::Label::new(Some(&format!("{}/{}", entry.dump, entry.pass)));
-        dp_lbl.add_css_class("nd-caption");
-        dp_lbl.add_css_class("nd-tabular");
-        dp_lbl.set_tooltip_text(Some(tr(
-            locale,
-            "dump 备份标记 / fsck 开机检查顺序",
-            "dump flag / fsck pass order",
-        )));
-        top.append(&dp_lbl);
+        row.trailing.append(&fs_pill);
 
         let live_badge = gtk4::Label::new(None);
         if entry.live_mounted {
             set_badge_state(
                 &live_badge,
                 BadgeKind::Ok,
-                tr(locale, "实时已挂载", "Mounted"),
+                tr(locale, "已挂载", "Mounted"),
             );
         } else {
             set_badge_state(
@@ -810,34 +881,10 @@ fn populate_fstab_ui(container: &gtk4::Box, entries: &[FstabEntry], locale: UiLo
                 tr(locale, "未挂载", "Not Mounted"),
             );
         }
-        top.append(&live_badge);
-        row.append(&top);
-
-        let sub = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        let src_txt = match &entry.live_source {
-            Some(live) if live != &entry.source => format!("{} ({live})", entry.source),
-            _ => entry.source.clone(),
-        };
-        let src_lbl = gtk4::Label::new(Some(&src_txt));
-        src_lbl.add_css_class("nd-caption");
-        src_lbl.add_css_class("nd-user-content");
-        src_lbl.set_halign(gtk4::Align::Start);
-        src_lbl.set_tooltip_text(Some(&src_txt));
-        configure_ellipsize(&src_lbl, 36);
-
-        let opts_lbl = gtk4::Label::new(Some(&entry.options));
-        opts_lbl.add_css_class("nd-caption");
-        opts_lbl.add_css_class("nd-user-content");
-        opts_lbl.set_halign(gtk4::Align::End);
-        opts_lbl.set_hexpand(true);
-        opts_lbl.set_tooltip_text(Some(&entry.options));
-        configure_ellipsize(&opts_lbl, 44);
-
-        sub.append(&src_lbl);
-        sub.append(&opts_lbl);
-        row.append(&sub);
-        container.append(&row);
+        row.trailing.append(&live_badge);
+        list.append(&row.root);
     }
+    container.append(&list);
 }
 
 /// Build `"storage-cleaner"` (symlink-safe thumbnail cache & user trash cleaner).
@@ -861,21 +908,16 @@ pub(super) fn build_cleaner_card(
     clean_status_badge.add_css_class("nd-badge-ok");
     clean_actions.append(&clean_status_badge);
 
-    let clean_grid = gtk4::Grid::builder()
-        .column_spacing(12)
-        .row_spacing(8)
-        .column_homogeneous(true)
-        .hexpand(true)
-        .build();
+    let clean_grid = build_tile_grid(2);
 
     let ci = &initial.cache_inspection;
     let thumb_pane = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-    thumb_pane.add_css_class("nd-subcard");
+    thumb_pane.add_css_class("nd-tile");
     let thumb_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
     thumb_col.set_hexpand(true);
     let thumb_title = gtk4::Label::new(Some(tr(loc, "缩略图缓存", "Thumbnail Cache")));
     thumb_title.set_tooltip_text(Some("~/.cache/thumbnails"));
-    thumb_title.add_css_class("nd-nav-title");
+    thumb_title.add_css_class("nd-row-title");
     thumb_title.set_halign(gtk4::Align::Start);
     let thumb_sub = gtk4::Label::new(Some(&format_cache_stat(
         ci.thumbnails_bytes,
@@ -894,12 +936,12 @@ pub(super) fn build_cleaner_card(
     thumb_pane.append(&btn_clean_thumb);
 
     let trash_pane = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-    trash_pane.add_css_class("nd-subcard");
+    trash_pane.add_css_class("nd-tile");
     let trash_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
     trash_col.set_hexpand(true);
     let trash_title = gtk4::Label::new(Some(tr(loc, "用户回收站", "Recycle Trash")));
     trash_title.set_tooltip_text(Some("~/.local/share/Trash"));
-    trash_title.add_css_class("nd-nav-title");
+    trash_title.add_css_class("nd-row-title");
     trash_title.set_halign(gtk4::Align::Start);
     let trash_sub = gtk4::Label::new(Some(&format_cache_stat(
         ci.trash_bytes,
@@ -917,8 +959,8 @@ pub(super) fn build_cleaner_card(
     trash_pane.append(&trash_col);
     trash_pane.append(&btn_clean_trash);
 
-    clean_grid.attach(&thumb_pane, 0, 0, 1, 1);
-    clean_grid.attach(&trash_pane, 1, 0, 1, 1);
+    append_tile_to_grid(&clean_grid, &thumb_pane, 0);
+    append_tile_to_grid(&clean_grid, &trash_pane, 0);
     clean_body.append(&clean_grid);
 
     if runtime.read_only_mode {

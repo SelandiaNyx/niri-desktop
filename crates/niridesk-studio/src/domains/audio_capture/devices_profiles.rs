@@ -3,10 +3,11 @@
 //! Built-in WebRTC Echo-Cancel / Noise Suppression Guard.
 //!
 //! - **What this file owns**:
-//!   1. Card `"audio-master"`: Master output volume/mute/`150%` over-amplification, default output
-//!      sink cards, microphone input gain/mute, and default input source cards.
-//!   2. Card `"audio-card-profiles"`: Dynamic `pactl -f json list cards` profile inspector with
-//!      1-click Bluetooth A2DP/HFP codec pills and full per-card profile selector dropdowns.
+//!   1. Card `"audio-master"`: Side-by-side Output | Input `.nd-list` columns — pinned level rows
+//!      (icon-only mute + slider + readout), radio-style default sink/source rows, `150%` over-amp.
+//!   2. Card `"audio-card-profiles"`: Dynamic `pactl -f json list cards` profile inspector — one
+//!      hairline row per card with a compact ellipsizing profile DropDown and, for Bluetooth cards,
+//!      an indented `build_segmented` codec line (LDAC / aptX / AAC / SBC-XQ / SBC / HFP).
 //!   3. Card `"audio-echo-cancel"`: Isolated `~/.config/pipewire/pipewire.conf.d/52-niridesk-echo-cancel.conf`
 //!      manager (`libpipewire-module-echo-cancel` + WebRTC NS/AGC/HPF/VAD + `monitor.mode`),
 //!      graceful `systemctl --user try-restart pipewire.service`, and read-only `EasyEffects` status.
@@ -31,12 +32,15 @@ use niridesk_sys::{
 };
 
 use super::{
-    AudioDomainShared, apply_mute_and_overamp_visuals, clamp_volume_percent,
-    configure_flow_unfocusable, set_switch_pointer,
+    AudioDomainShared, MuteKind, apply_mute_and_overamp_visuals, build_compact_dropdown,
+    build_icon_pill, build_list_note_row, build_mute_button, clamp_volume_percent,
+    clear_list_after, set_switch_pointer, sync_mute_button,
 };
 use crate::domains::{
-    BadgeKind, DomainCoordinator, build_section_card, clear_box_children, configure_ellipsize,
-    make_pill_button, safe_icon, set_badge_state, set_pointer,
+    BadgeKind, DomainCoordinator, append_tile_to_grid, build_disclosure, build_group_label,
+    build_list, build_list_row, build_radio_dot, build_section_card, build_segmented,
+    build_tile_grid, clear_box_children, make_pill_button, safe_icon, set_badge_state,
+    set_pointer,
 };
 use crate::i18n_helpers::localize_audio_device_name;
 use crate::runtime::{StudioInitialData, StudioRuntime};
@@ -99,24 +103,24 @@ pub(super) fn build_devices_routing_card(
     overamp_box.append(&overamp_lbl);
     overamp_box.append(&overamp_switch);
 
-    let refresh_btn = make_pill_button(tr(loc, "刷新设备", "Refresh"), false);
-    refresh_btn.set_tooltip_text(Some(tr(
-        loc,
-        "重新读取输出设备、麦克风与声卡配置状态",
-        "Refresh sinks, microphones, and audio card profiles",
-    )));
+    let refresh_btn = build_icon_pill(
+        "view-refresh-symbolic",
+        "emblem-synchronizing-symbolic",
+        tr(
+            loc,
+            "重新读取输出设备、麦克风与声卡配置状态",
+            "Refresh sinks, microphones, and audio card profiles",
+        ),
+    );
     out_actions.append(&overamp_box);
     out_actions.append(&refresh_btn);
 
-    // Master Output slider & sinks list
-    let master_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-    let mute_btn = gtk4::Button::with_label(if init_muted {
-        tr(loc, "已静音", "Muted")
-    } else {
-        tr(loc, "主音量", "Master Volume")
-    });
-    mute_btn.add_css_class("nd-pill-btn");
-    set_pointer(&mute_btn);
+    // Layout: two side-by-side `.nd-list` columns (Output | Input) inside a responsive tile grid
+    // (auto-reflows to 1 column below ~700px). Row 1 of each list is the pinned level row
+    // (icon-only mute + 4px slider + mono readout); device rows below are radio-style choices.
+    let master_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    master_row.add_css_class("nd-row");
+    let mute_btn = build_mute_button(MuteKind::Output, init_muted, loc);
 
     let init_max = if overamp_switch.is_active() {
         150.0
@@ -142,7 +146,8 @@ pub(super) fn build_devices_routing_card(
 
     let vol_readout = gtk4::Label::new(Some(&format!("{active_vol}%")));
     vol_readout.add_css_class("nd-metric-sm");
-    vol_readout.set_width_chars(5);
+    vol_readout.add_css_class("nd-tabular");
+    vol_readout.set_width_chars(4);
     vol_readout.set_xalign(1.0);
     apply_mute_and_overamp_visuals(
         &mute_btn,
@@ -156,34 +161,18 @@ pub(super) fn build_devices_routing_card(
     master_row.append(&mute_btn);
     master_row.append(&vol_scale);
     master_row.append(&vol_readout);
-    out_body.append(&master_row);
 
-    let sinks_list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    out_body.append(&sinks_list_box);
+    let sinks_list_box = build_list();
+    sinks_list_box.append(&master_row);
 
-    // Microphone Input slider & sources list
-    let mic_hdr = gtk4::Label::new(Some(tr(
-        loc,
-        "麦克风与录音输入设备",
-        "Microphones & Recording Inputs",
-    )));
-    mic_hdr.add_css_class("nd-nav-title");
-    mic_hdr.set_halign(gtk4::Align::Start);
-    mic_hdr.set_margin_top(6);
-    out_body.append(&mic_hdr);
-
+    // Microphone Input level row & sources list
     let active_src = initial.audio_snapshot.active_source();
     let init_mic_vol = active_src.map_or(100, |s| s.volume_percent);
     let init_mic_muted = active_src.is_some_and(|s| s.muted);
 
-    let mic_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-    let mic_mute_btn = gtk4::Button::with_label(if init_mic_muted {
-        tr(loc, "麦克风已静音", "Mic Muted")
-    } else {
-        tr(loc, "麦克风增益", "Mic Gain")
-    });
-    mic_mute_btn.add_css_class("nd-pill-btn");
-    set_pointer(&mic_mute_btn);
+    let mic_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    mic_row.add_css_class("nd-row");
+    let mic_mute_btn = build_mute_button(MuteKind::Microphone, init_mic_muted, loc);
 
     let mic_adj = gtk4::Adjustment::new(f64::from(init_mic_vol), 0.0, 120.0, 1.0, 5.0, 0.0);
     let mic_scale = gtk4::Scale::new(gtk4::Orientation::Horizontal, Some(&mic_adj));
@@ -204,7 +193,8 @@ pub(super) fn build_devices_routing_card(
 
     let mic_readout = gtk4::Label::new(Some(&format!("{init_mic_vol}%")));
     mic_readout.add_css_class("nd-metric-sm");
-    mic_readout.set_width_chars(5);
+    mic_readout.add_css_class("nd-tabular");
+    mic_readout.set_width_chars(4);
     mic_readout.set_xalign(1.0);
     apply_mute_and_overamp_visuals(
         &mic_mute_btn,
@@ -218,10 +208,24 @@ pub(super) fn build_devices_routing_card(
     mic_row.append(&mic_mute_btn);
     mic_row.append(&mic_scale);
     mic_row.append(&mic_readout);
-    out_body.append(&mic_row);
 
-    let sources_list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    out_body.append(&sources_list_box);
+    let sources_list_box = build_list();
+    sources_list_box.append(&mic_row);
+
+    let out_col = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    out_col.set_valign(gtk4::Align::Start);
+    out_col.append(&build_group_label(tr(loc, "输出设备", "Output Devices")));
+    out_col.append(&sinks_list_box);
+
+    let in_col = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    in_col.set_valign(gtk4::Align::Start);
+    in_col.append(&build_group_label(tr(loc, "输入设备", "Input Devices")));
+    in_col.append(&sources_list_box);
+
+    let routing_grid = build_tile_grid(2);
+    append_tile_to_grid(&routing_grid, &out_col, ROUTING_COLUMN_MIN_WIDTH);
+    append_tile_to_grid(&routing_grid, &in_col, ROUTING_COLUMN_MIN_WIDTH);
+    out_body.append(&routing_grid);
 
     // Snapshot listener for devices/routing card
     {
@@ -239,11 +243,7 @@ pub(super) fn build_devices_routing_card(
 
         shared.on_snapshot(Rc::new(move |snap: &AudioSnapshot| {
             if let Some(sink) = snap.active_sink() {
-                mute_b.set_label(if sink.muted {
-                    tr(loc, "已静音", "Muted")
-                } else {
-                    tr(loc, "主音量", "Master Volume")
-                });
+                sync_mute_button(&mute_b, MuteKind::Output, sink.muted, loc);
                 let displayed_vol = if !vol_s.state_flags().contains(gtk4::StateFlags::ACTIVE) {
                     vol_a.set_value(f64::from(sink.volume_percent));
                     vol_r.set_text(&format!("{}%", sink.volume_percent));
@@ -262,11 +262,7 @@ pub(super) fn build_devices_routing_card(
             }
 
             if let Some(src) = snap.active_source() {
-                mic_b.set_label(if src.muted {
-                    tr(loc, "麦克风已静音", "Mic Muted")
-                } else {
-                    tr(loc, "麦克风增益", "Mic Gain")
-                });
+                sync_mute_button(&mic_b, MuteKind::Microphone, src.muted, loc);
                 let displayed_mic = if !mic_s.state_flags().contains(gtk4::StateFlags::ACTIVE) {
                     mic_a.set_value(f64::from(src.volume_percent));
                     mic_r.set_text(&format!("{}%", src.volume_percent));
@@ -464,62 +460,76 @@ pub(super) fn build_devices_routing_card(
     out_card
 }
 
+/// Minimum width of each Output / Input routing column before the tile grid reflows to 1 column.
+const ROUTING_COLUMN_MIN_WIDTH: i32 = 340;
+
+/// Natural-width cap (chars) for device titles so the 2-column routing grid can form.
+const DEVICE_TITLE_MAX_CHARS: i32 = 26;
+
+/// Closed-state character budget of the per-card profile DropDown (popup still lists full labels).
+const PROFILE_DROPDOWN_MAX_CHARS: i32 = 24;
+
+/// Build one radio-style device choice row: `[● dot] [device icon] [name …] → [mono volume%]`.
+/// The default device carries `.selected` (accent tint + spine) instead of a full outline box.
+fn build_device_choice_row(
+    icon: &gtk4::Image,
+    name: &str,
+    is_default: bool,
+    volume_percent: u16,
+) -> crate::domains::ListRow {
+    let row = build_list_row(None, name, None, true);
+    row.title.add_css_class("nd-user-content");
+    // Cap the title's *natural* width: `FlowBox` picks its column count from children's natural
+    // widths, so an uncapped ellipsizing title (natural == full text) would collapse the
+    // Output | Input grid to one column on roomy windows. Long names still ellipsize + tooltip.
+    row.title.set_max_width_chars(DEVICE_TITLE_MAX_CHARS);
+    if let Some(inner) = row
+        .button
+        .as_ref()
+        .and_then(|b| b.child())
+        .and_downcast::<gtk4::Box>()
+    {
+        icon.set_pixel_size(16);
+        icon.add_css_class("nd-nav-icon");
+        icon.set_valign(gtk4::Align::Center);
+        inner.prepend(icon);
+        inner.prepend(&build_radio_dot(is_default));
+    }
+    if is_default {
+        row.root.add_css_class("selected");
+    }
+    let vol = gtk4::Label::new(Some(&format!("{volume_percent}%")));
+    vol.add_css_class("nd-metric-sm");
+    vol.add_css_class("nd-tabular");
+    row.trailing.append(&vol);
+    row
+}
+
 fn rebuild_sink_cards(
     container: &gtk4::Box,
     sinks: &[SinkInfo],
     rt: &StudioRuntime,
     locale: UiLocale,
 ) {
-    clear_box_children(container);
+    // Row 0 is the pinned master level row; rebuild only the device rows below it.
+    clear_list_after(container, 1);
     if sinks.is_empty() {
-        let empty = gtk4::Label::new(Some(tr(
+        container.append(&build_list_note_row(tr(
             locale,
             "当前未检测到 PipeWire 输出设备。",
             "No active PipeWire output devices detected.",
         )));
-        empty.add_css_class("nd-caption");
-        empty.set_halign(gtk4::Align::Start);
-        container.append(&empty);
         return;
     }
 
     for (idx, sink) in sinks.iter().enumerate() {
-        let btn = gtk4::Button::new();
-        btn.add_css_class("nd-subcard");
-        if sink.is_default {
-            btn.add_css_class("selected");
-        }
-        set_pointer(&btn);
-
-        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
         let icon = safe_icon(sink.icon_name.as_deref(), "audio-speakers-symbolic");
-
         let disp_name = localize_audio_device_name(&sink.description, false, idx, locale);
-        let title = gtk4::Label::new(Some(&disp_name));
-        title.add_css_class("nd-nav-title");
-        title.add_css_class("nd-user-content");
-        title.set_halign(gtk4::Align::Start);
-        title.set_hexpand(true);
-        configure_ellipsize(&title, 48);
-
-        let badge_txt = if sink.is_default {
-            match locale {
-                UiLocale::ZhCn => format!("默认输出 · {}%", sink.volume_percent),
-                UiLocale::EnUs => format!("Default · {}%", sink.volume_percent),
-            }
-        } else {
-            format!("{}%", sink.volume_percent)
+        let row = build_device_choice_row(&icon, &disp_name, sink.is_default, sink.volume_percent);
+        let Some(btn) = row.button else {
+            continue;
         };
-        let badge = gtk4::Label::new(Some(&badge_txt));
-        badge.add_css_class("nd-badge");
-        if sink.is_default {
-            badge.add_css_class("nd-badge-accent");
-        }
-
-        row.append(&icon);
-        row.append(&title);
-        row.append(&badge);
-        btn.set_child(Some(&row));
+        btn.update_property(&[gtk4::accessible::Property::Label(&disp_name)]);
 
         let sink_name = sink.name.clone();
         let rt_c = rt.clone();
@@ -536,7 +546,7 @@ fn rebuild_sink_cards(
             });
         });
 
-        container.append(&btn);
+        container.append(&row.root);
     }
 }
 
@@ -546,7 +556,7 @@ fn rebuild_source_cards(
     rt: &StudioRuntime,
     locale: UiLocale,
 ) {
-    clear_box_children(container);
+    clear_list_after(container, 1);
     let phys_sources: Vec<&SourceInfo> = sources.iter().filter(|s| !s.is_monitor).collect();
     let list_to_show: Vec<&SourceInfo> = if phys_sources.is_empty() {
         sources.iter().collect()
@@ -554,50 +564,25 @@ fn rebuild_source_cards(
         phys_sources
     };
     if list_to_show.is_empty() {
-        let empty = gtk4::Label::new(Some(tr(
+        container.append(&build_list_note_row(tr(
             locale,
             "未检测到可用麦克风或音频输入设备。",
             "No microphone or audio input devices detected.",
         )));
-        empty.add_css_class("nd-caption");
-        empty.set_halign(gtk4::Align::Start);
-        container.append(&empty);
         return;
     }
 
     for (idx, src) in list_to_show.into_iter().enumerate() {
-        let btn = gtk4::Button::new();
-        btn.add_css_class("nd-subcard");
-        if src.is_default {
-            btn.add_css_class("selected");
-        }
-        set_pointer(&btn);
-
-        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-        let icon = gtk4::Image::from_icon_name("audio-input-microphone-symbolic");
-
+        let icon = safe_icon(
+            Some("audio-input-microphone-symbolic"),
+            "audio-input-microphone-symbolic",
+        );
         let disp_name = localize_audio_device_name(&src.description, true, idx, locale);
-        let title = gtk4::Label::new(Some(&disp_name));
-        title.add_css_class("nd-nav-title");
-        title.add_css_class("nd-user-content");
-        title.set_halign(gtk4::Align::Start);
-        title.set_hexpand(true);
-        configure_ellipsize(&title, 48);
-
-        let badge = gtk4::Label::new(Some(if src.is_default {
-            tr(locale, "默认麦克风", "Default Mic")
-        } else {
-            tr(locale, "输入源", "Input")
-        }));
-        badge.add_css_class("nd-badge");
-        if src.is_default {
-            badge.add_css_class("nd-badge-accent");
-        }
-
-        row.append(&icon);
-        row.append(&title);
-        row.append(&badge);
-        btn.set_child(Some(&row));
+        let row = build_device_choice_row(&icon, &disp_name, src.is_default, src.volume_percent);
+        let Some(btn) = row.button else {
+            continue;
+        };
+        btn.update_property(&[gtk4::accessible::Property::Label(&disp_name)]);
 
         let src_name = src.name.clone();
         let rt_c = rt.clone();
@@ -614,7 +599,7 @@ fn rebuild_source_cards(
             });
         });
 
-        container.append(&btn);
+        container.append(&row.root);
     }
 }
 
@@ -791,11 +776,15 @@ pub(super) fn build_card_profiles_card(
     card_badge.add_css_class("nd-badge");
     card_badge.add_css_class("nd-tabular");
 
-    let refresh_btn = make_pill_button(tr(loc, "刷新声卡", "Refresh Cards"), false);
+    let refresh_btn = build_icon_pill(
+        "view-refresh-symbolic",
+        "emblem-synchronizing-symbolic",
+        tr(loc, "重新扫描声卡与蓝牙编码器", "Rescan audio cards and Bluetooth codecs"),
+    );
     actions.append(&card_badge);
     actions.append(&refresh_btn);
 
-    let list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    let list_box = build_list();
     body.append(&list_box);
 
     let last_sig: Rc<RefCell<Option<Vec<String>>>> = Rc::new(RefCell::new(None));
@@ -825,36 +814,27 @@ pub(super) fn build_card_profiles_card(
                 clear_box_children(&lw);
 
                 if !probe.pactl_available {
-                    let msg = gtk4::Label::new(Some(tr(
+                    lw.append(&build_list_note_row(tr(
                         loc,
                         "未检测到音频控制工具，无法读取声卡配置文件。",
                         "pactl was not found in PATH; card profile controls are unavailable.",
                     )));
-                    msg.add_css_class("nd-caption");
-                    msg.set_halign(gtk4::Align::Start);
-                    lw.append(&msg);
                     return;
                 }
                 if !probe.pipewire_online {
-                    let msg = gtk4::Label::new(Some(tr(
+                    lw.append(&build_list_note_row(tr(
                         loc,
                         "PipeWire 音频服务当前离线，请启动用户音频服务后刷新。",
                         "PipeWire daemon is currently offline; start PipeWire and refresh.",
                     )));
-                    msg.add_css_class("nd-caption");
-                    msg.set_halign(gtk4::Align::Start);
-                    lw.append(&msg);
                     return;
                 }
                 if probe.cards.is_empty() {
-                    let msg = gtk4::Label::new(Some(tr(
+                    lw.append(&build_list_note_row(tr(
                         loc,
                         "当前未发现可用的硬件或蓝牙声卡。",
                         "No hardware or Bluetooth audio cards were detected.",
                     )));
-                    msg.add_css_class("nd-caption");
-                    msg.set_halign(gtk4::Align::Start);
-                    lw.append(&msg);
                     return;
                 }
 
@@ -876,14 +856,11 @@ pub(super) fn build_card_profiles_card(
             if rt_c.read_only_mode {
                 set_badge_state(&badge_w, BadgeKind::Neutral, tr(loc, "预览模式", "Preview"));
                 clear_box_children(&list_w);
-                let note = gtk4::Label::new(Some(tr(
+                list_w.append(&build_list_note_row(tr(
                     loc,
                     "只读预览模式下不实时扫描音频声卡。",
                     "Audio card profile probing is paused in read-only preview mode.",
                 )));
-                note.add_css_class("nd-caption");
-                note.set_halign(gtk4::Align::Start);
-                list_w.append(&note);
                 return;
             }
             probed_r.set(true);
@@ -950,151 +927,158 @@ fn build_single_card_profile_row(
     shared: &AudioDomainShared,
     loc: UiLocale,
 ) -> gtk4::Box {
-    let box_card = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    box_card.add_css_class("nd-subcard");
+    // One hairline-separated `.nd-row` unit per card: the headline line (icon | name + bus/profile
+    // caption | compact profile DropDown) plus, for Bluetooth cards, an indented codec segmented line.
+    let box_card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    box_card.add_css_class("nd-row");
 
-    let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let icon = safe_icon(card_info.icon_name.as_deref(), card_info.bus.icon_name());
-
-    let title_col = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
-    title_col.set_hexpand(true);
-
-    let name_lbl = gtk4::Label::new(Some(&card_info.description));
-    name_lbl.add_css_class("nd-nav-title");
-    name_lbl.add_css_class("nd-user-content");
-    name_lbl.set_halign(gtk4::Align::Start);
-    configure_ellipsize(&name_lbl, 46);
-    title_col.append(&name_lbl);
-
-    let card_id_lbl = gtk4::Label::new(Some(&card_info.name));
-    card_id_lbl.add_css_class("nd-caption");
-    card_id_lbl.add_css_class("nd-user-content");
-    card_id_lbl.set_halign(gtk4::Align::Start);
-    configure_ellipsize(&card_id_lbl, 52);
-    title_col.append(&card_id_lbl);
-
-    let bus_badge = gtk4::Label::new(Some(card_info.bus.label(loc.is_zh())));
-    bus_badge.add_css_class("nd-badge");
-    if card_info.is_bluetooth() {
-        bus_badge.add_css_class("nd-badge-accent");
-    }
-
-    top.append(&icon);
-    top.append(&title_col);
-    top.append(&bus_badge);
-
-    if let Some(ref bt_addr) = card_info.bluetooth_address {
-        let mac_badge = gtk4::Label::new(Some(bt_addr));
-        mac_badge.add_css_class("nd-badge");
-        mac_badge.add_css_class("nd-tabular");
-        mac_badge.add_css_class("nd-user-content");
-        top.append(&mac_badge);
-    }
-
+    let mut sub_parts: Vec<String> = vec![card_info.bus.label(loc.is_zh()).to_string()];
+    let mut sub_is_user = false;
     if let Some(active_prof) = card_info.active_profile_info() {
         let (prof_txt, is_user) = localize_card_profile_label(active_prof, loc);
-        let active_badge = gtk4::Label::new(Some(&prof_txt));
-        active_badge.add_css_class("nd-badge");
-        active_badge.add_css_class("nd-badge-ok");
-        if is_user {
-            active_badge.add_css_class("nd-user-content");
-        }
-        top.append(&active_badge);
+        sub_parts.push(prof_txt);
+        sub_is_user |= is_user;
     }
-    box_card.append(&top);
+    if let Some(ref bt_addr) = card_info.bluetooth_address {
+        sub_parts.push(bt_addr.clone());
+        sub_is_user = true;
+    }
+    let subtitle = sub_parts.join(" · ");
 
-    // Quick Bluetooth Codec Pill Switcher (only for Bluetooth cards with >=1 codec profile)
+    let head = build_list_row(None, &card_info.description, Some(&subtitle), false);
+    // The outer unit owns `.nd-row` padding + hairline; the inner headline line must not double it.
+    head.root.remove_css_class("nd-row");
+    head.title.add_css_class("nd-user-content");
+    if sub_is_user && let Some(ref sub_lbl) = head.subtitle {
+        sub_lbl.add_css_class("nd-user-content");
+    }
+    if let Some(inner) = head.root.downcast_ref::<gtk4::Box>() {
+        let icon = safe_icon(card_info.icon_name.as_deref(), card_info.bus.icon_name());
+        icon.set_pixel_size(16);
+        icon.add_css_class("nd-nav-icon");
+        icon.set_valign(gtk4::Align::Center);
+        inner.prepend(&icon);
+    }
+    box_card.append(&head.root);
+
+    // Quick Bluetooth Codec segmented switcher (only for Bluetooth cards with >=1 codec profile)
     let bt_codec_profiles: Vec<&AudioCardProfileInfo> = card_info
         .profiles
         .iter()
         .filter(|p| (p.available || p.active) && p.bluetooth_codec.is_some())
         .collect();
     if card_info.is_bluetooth() && !bt_codec_profiles.is_empty() {
-        let codec_flow = gtk4::FlowBox::builder()
-            .selection_mode(gtk4::SelectionMode::None)
-            .min_children_per_line(1)
-            .max_children_per_line(8)
-            .column_spacing(6)
-            .row_spacing(6)
-            .homogeneous(false)
-            .hexpand(true)
-            .build();
-        let codec_lbl = gtk4::Label::new(Some(tr(loc, "蓝牙编码器：", "Codec:")));
+        let codec_line = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        // Align under the card name (16px icon + 10px row spacing).
+        codec_line.set_margin_start(26);
+        let codec_lbl = gtk4::Label::new(Some(tr(loc, "蓝牙编码器", "Codec")));
         codec_lbl.add_css_class("nd-caption");
         codec_lbl.set_valign(gtk4::Align::Center);
-        codec_flow.insert(&codec_lbl, -1);
+        codec_line.append(&codec_lbl);
 
-        for prof in bt_codec_profiles {
-            let short = prof
-                .bluetooth_codec
-                .map(BluetoothCodecKind::short_label)
-                .unwrap_or("A2DP");
-            let pill = make_pill_button(short, prof.active);
-            pill.set_tooltip_text(Some(&prof.description));
+        // `(profile_name, short_label)` owned for the async apply closure.
+        let codec_specs: Rc<Vec<(String, String)>> = Rc::new(
+            bt_codec_profiles
+                .iter()
+                .map(|p| {
+                    let short = match p.bluetooth_codec {
+                        Some(BluetoothCodecKind::AptxHd) => "aptX HD".to_string(),
+                        Some(kind) => kind.short_label().to_string(),
+                        None => "A2DP".to_string(),
+                    };
+                    (p.name.clone(), short)
+                })
+                .collect(),
+        );
+        // Tooltips use the localized profile label (never raw vendor descriptions) so the strict
+        // single-language audit stays clean.
+        let codec_tips: Vec<Option<String>> = bt_codec_profiles
+            .iter()
+            .map(|p| {
+                let (txt, is_user) = localize_card_profile_label(p, loc);
+                (!is_user).then_some(txt)
+            })
+            .collect();
+        let opts: Vec<(usize, &str, Option<&str>)> = codec_specs
+            .iter()
+            .zip(codec_tips.iter())
+            .enumerate()
+            .map(|(i, ((_, short), tip))| (i, short.as_str(), tip.as_deref()))
+            .collect();
+        let active_idx = bt_codec_profiles
+            .iter()
+            .position(|p| p.active)
+            .unwrap_or(usize::MAX);
 
-            let rt_c = rt.clone();
-            let coord_c = coord.clone();
-            let shared_c = shared.clone();
-            let c_name = card_info.name.clone();
-            let p_name = prof.name.clone();
-            pill.connect_clicked(move |btn| {
-                if rt_c.read_only_mode {
-                    return;
-                }
-                btn.set_sensitive(false);
-                let btn_done = btn.clone();
-                let audio_c = rt_c.audio.clone();
-                let sh = shared_c.clone();
-                let cd = coord_c.clone();
-                let cn = c_name.clone();
-                let pn = p_name.clone();
-                coord_c.spawn_scoped(
-                    &rt_c,
-                    async move {
-                        let res = set_card_profile(&cn, &pn).await.map_err(|e| e.to_string());
-                        let snap = audio_c.refresh_snapshot().await.ok();
-                        (res, snap)
-                    },
-                    move |(res, snap_opt)| {
-                        btn_done.set_sensitive(true);
-                        match res {
-                            Ok(()) => {
-                                cd.toast(&match loc {
-                                    UiLocale::ZhCn => format!("已切换蓝牙编码器：{short}"),
-                                    UiLocale::EnUs => format!("Switched codec to {short}"),
-                                });
-                            }
-                            Err(err) => {
-                                cd.toast(&match loc {
-                                    UiLocale::ZhCn => format!("切换声卡配置失败：{err}"),
-                                    UiLocale::EnUs => format!("Failed switching profile: {err}"),
-                                });
-                            }
+        let line_weak = codec_line.downgrade();
+        let rt_c = rt.clone();
+        let coord_c = coord.clone();
+        let shared_c = shared.clone();
+        let c_name = card_info.name.clone();
+        let specs_c = Rc::clone(&codec_specs);
+        let seg = build_segmented(&opts, active_idx, move |idx| {
+            if rt_c.read_only_mode {
+                return;
+            }
+            let Some((p_name, short)) = specs_c.get(idx).cloned() else {
+                return;
+            };
+            if let Some(line) = line_weak.upgrade() {
+                line.set_sensitive(false);
+            }
+            let line_done = line_weak.clone();
+            let audio_c = rt_c.audio.clone();
+            let sh = shared_c.clone();
+            let cd = coord_c.clone();
+            let cn = c_name.clone();
+            coord_c.spawn_scoped(
+                &rt_c,
+                async move {
+                    let res = set_card_profile(&cn, &p_name).await.map_err(|e| e.to_string());
+                    let snap = audio_c.refresh_snapshot().await.ok();
+                    (res, snap)
+                },
+                move |(res, snap_opt)| {
+                    if let Some(line) = line_done.upgrade() {
+                        line.set_sensitive(true);
+                    }
+                    match res {
+                        Ok(()) => {
+                            cd.toast(&match loc {
+                                UiLocale::ZhCn => format!("已切换蓝牙编码器：{short}"),
+                                UiLocale::EnUs => format!("Switched codec to {short}"),
+                            });
                         }
-                        if let Some(ref s) = snap_opt {
-                            sh.apply_snapshot(s);
+                        Err(err) => {
+                            cd.toast(&match loc {
+                                UiLocale::ZhCn => format!("切换声卡配置失败：{err}"),
+                                UiLocale::EnUs => format!("Failed switching profile: {err}"),
+                            });
                         }
-                        sh.trigger_cards_refresh();
-                    },
-                );
-            });
-            codec_flow.insert(&pill, -1);
+                    }
+                    if let Some(ref s) = snap_opt {
+                        sh.apply_snapshot(s);
+                    }
+                    sh.trigger_cards_refresh();
+                },
+            );
+        });
+        // Codec identifiers (LDAC / aptX / SBC-XQ) are technical tokens, not UI copy.
+        seg.container.add_css_class("nd-user-content");
+        if rt.read_only_mode {
+            seg.set_sensitive(false);
         }
-        configure_flow_unfocusable(&codec_flow);
-        box_card.append(&codec_flow);
+        codec_line.append(&seg.container);
+        box_card.append(&codec_line);
     }
 
-    // Full Card Profile Selector DropDown
+    // Full Card Profile Selector (compact ellipsizing DropDown in the headline's trailing slot)
     let selectable_profiles: Vec<&AudioCardProfileInfo> = card_info
         .profiles
         .iter()
         .filter(|p| p.available || p.active)
         .collect();
     if !selectable_profiles.is_empty() {
-        let prof_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        let prof_lbl = gtk4::Label::new(Some(tr(loc, "工作模式", "Profile")));
-        prof_lbl.add_css_class("nd-caption");
-
         let mut labels: Vec<String> = Vec::with_capacity(selectable_profiles.len());
         let mut prof_names: Vec<String> = Vec::with_capacity(selectable_profiles.len());
         let mut active_idx = 0_u32;
@@ -1115,18 +1099,19 @@ fn build_single_card_profile_row(
                 active_idx = i as u32;
             }
         }
-        let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-        let dd = gtk4::DropDown::from_strings(&label_refs);
+        let dd = build_compact_dropdown(&labels, PROFILE_DROPDOWN_MAX_CHARS);
         if any_unlocalized {
             dd.add_css_class("nd-user-content");
         }
-        dd.set_hexpand(true);
+        dd.set_tooltip_text(Some(tr(loc, "切换声卡工作模式", "Switch card profile")));
         dd.update_property(&[gtk4::accessible::Property::Label(tr(
             loc,
             "声卡工作模式",
             "Audio Card Profile",
         ))]);
-        set_pointer(&dd);
+        if rt.read_only_mode {
+            dd.set_sensitive(false);
+        }
 
         let sup = Rc::new(Cell::new(true));
         dd.set_selected(active_idx);
@@ -1185,9 +1170,7 @@ fn build_single_card_profile_row(
             );
         });
 
-        prof_row.append(&prof_lbl);
-        prof_row.append(&dd);
-        box_card.append(&prof_row);
+        head.trailing.append(&dd);
     }
 
     box_card
@@ -1271,19 +1254,8 @@ pub(super) fn build_echo_cancel_card(
     actions.append(&status_badge);
     actions.append(&main_switch);
 
-    // WebRTC DSP tuning toggles
+    // WebRTC DSP tuning toggles (progressive disclosure: collapsed by default)
     let opts_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    opts_box.add_css_class("nd-subcard");
-
-    let opts_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let opts_title = gtk4::Label::new(Some(tr(
-        loc,
-        "WebRTC 声学处理参数",
-        "WebRTC Processing Options",
-    )));
-    opts_title.add_css_class("nd-nav-title");
-    opts_title.set_halign(gtk4::Align::Start);
-    opts_title.set_hexpand(true);
 
     let apply_btn = make_pill_button(
         tr(loc, "应用并重载 PipeWire", "Apply & Reload PipeWire"),
@@ -1292,9 +1264,6 @@ pub(super) fn build_echo_cancel_card(
     if runtime.read_only_mode {
         apply_btn.set_sensitive(false);
     }
-    opts_hdr.append(&opts_title);
-    opts_hdr.append(&apply_btn);
-    opts_box.append(&opts_hdr);
 
     let make_opt_check = |label_zh: &'static str, label_en: &'static str, init: bool| {
         let chk = gtk4::CheckButton::with_label(tr(loc, label_zh, label_en));
@@ -1323,60 +1292,96 @@ pub(super) fn build_echo_cancel_card(
         true,
     );
 
-    let checks_grid = gtk4::Grid::builder()
+    let checks_grid = gtk4::FlowBox::builder()
+        .selection_mode(gtk4::SelectionMode::None)
+        .homogeneous(false)
+        .min_children_per_line(1)
+        .max_children_per_line(2)
         .column_spacing(14)
         .row_spacing(6)
-        .column_homogeneous(true)
         .hexpand(true)
         .build();
-    checks_grid.attach(&chk_ns, 0, 0, 1, 1);
-    checks_grid.attach(&chk_monitor, 1, 0, 1, 1);
-    checks_grid.attach(&chk_agc, 0, 1, 1, 1);
-    checks_grid.attach(&chk_hpf_vad, 1, 1, 1, 1);
+    for chk in [&chk_ns, &chk_monitor, &chk_agc, &chk_hpf_vad] {
+        let fbc = gtk4::FlowBoxChild::new();
+        fbc.set_focusable(false);
+        fbc.set_child(Some(chk));
+        checks_grid.insert(&fbc, -1);
+    }
     opts_box.append(&checks_grid);
 
+    let conf_path_text: Rc<RefCell<String>> = Rc::new(RefCell::new(
+        default_echo_cancel_conf_path().display().to_string(),
+    ));
     let conf_path_lbl = gtk4::Label::new(Some(&format!(
         "{} {}",
         tr(loc, "独立配置文件：", "Drop-in path:"),
-        default_echo_cancel_conf_path().display()
+        conf_path_text.borrow()
     )));
     conf_path_lbl.add_css_class("nd-caption");
+    conf_path_lbl.add_css_class("nd-tabular");
     conf_path_lbl.add_css_class("nd-user-content");
-    conf_path_lbl.set_halign(gtk4::Align::Start);
-    conf_path_lbl.set_wrap(true);
+    conf_path_lbl.set_halign(gtk4::Align::Fill);
+    conf_path_lbl.set_hexpand(true);
     conf_path_lbl.set_xalign(0.0);
-    opts_box.append(&conf_path_lbl);
-    body.append(&opts_box);
+    conf_path_lbl.set_single_line_mode(true);
+    conf_path_lbl.set_ellipsize(pango::EllipsizeMode::Middle);
+    conf_path_lbl.set_width_chars(1);
 
-    // EasyEffects read-only compatibility row
-    let ee_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-    ee_row.add_css_class("nd-subcard");
-    let ee_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-    ee_col.set_hexpand(true);
-    let ee_title = gtk4::Label::new(Some(tr(
-        loc,
-        "EasyEffects 兼容检测（只读）",
-        "EasyEffects Detection (Read-Only)",
-    )));
-    ee_title.add_css_class("nd-nav-title");
-    ee_title.set_halign(gtk4::Align::Start);
-    let ee_desc = gtk4::Label::new(Some(tr(
-        loc,
-        "检测系统中是否安装了第三方 EasyEffects，避免双重降噪导致人声失真。",
-        "Detects whether third-party EasyEffects is installed or running to avoid double noise suppression.",
-    )));
-    ee_desc.add_css_class("nd-caption");
-    ee_desc.set_halign(gtk4::Align::Start);
-    ee_desc.set_wrap(true);
-    ee_desc.set_xalign(0.0);
-    ee_col.append(&ee_title);
-    ee_col.append(&ee_desc);
+    let copy_path_btn = build_icon_pill(
+        "edit-copy-symbolic",
+        "edit-copy-symbolic",
+        tr(loc, "复制配置文件路径", "Copy drop-in path"),
+    );
+    {
+        let path_ref = Rc::clone(&conf_path_text);
+        let coord_c = coord.clone();
+        copy_path_btn.connect_clicked(move |_| {
+            if let Some(display) = gdk4::Display::default() {
+                display.clipboard().set_text(&path_ref.borrow());
+            }
+            coord_c.toast(tr(loc, "已复制配置文件路径。", "Copied drop-in path."));
+        });
+    }
 
+    let path_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    path_row.append(&conf_path_lbl);
+    path_row.append(&copy_path_btn);
+    path_row.append(&apply_btn);
+    opts_box.append(&path_row);
+
+    let opts_disclosure = build_disclosure(
+        tr(loc, "WebRTC 声学处理参数", "WebRTC Processing Options"),
+        None,
+        false,
+        &opts_box,
+    );
+    body.append(&opts_disclosure);
+
+    // EasyEffects read-only compatibility row (single calm list row, no nested subcard)
+    let ee_list = build_list();
+    let ee_row = build_list_row(
+        Some("audio-x-generic-symbolic"),
+        tr(
+            loc,
+            "EasyEffects 兼容检测（只读）",
+            "EasyEffects Detection (Read-Only)",
+        ),
+        Some(tr(
+            loc,
+            "检测系统中是否安装了第三方 EasyEffects，避免双重降噪导致人声失真。",
+            "Detects whether third-party EasyEffects is installed or running to avoid double noise suppression.",
+        )),
+        false,
+    );
     let ee_badge = gtk4::Label::new(Some(tr(loc, "检测中…", "Probing...")));
     ee_badge.add_css_class("nd-badge");
-    ee_row.append(&ee_col);
-    ee_row.append(&ee_badge);
-    body.append(&ee_row);
+    ee_row.trailing.append(&ee_badge);
+    ee_list.append(&ee_row.root);
+    body.append(&ee_list);
+    let ee_desc = ee_row
+        .subtitle
+        .clone()
+        .unwrap_or_else(|| gtk4::Label::new(None));
 
     let suppress_sw = Rc::new(Cell::new(false));
     let render_status = {
@@ -1392,6 +1397,7 @@ pub(super) fn build_echo_cancel_card(
         let eb = ee_badge.clone();
         let ed = ee_desc;
         let path_w = conf_path_lbl;
+        let path_txt = Rc::clone(&conf_path_text);
         let ro_mode = runtime.read_only_mode;
 
         Rc::new(move |st: &EchoCancelStatus| {
@@ -1423,33 +1429,37 @@ pub(super) fn build_echo_cancel_card(
             let (kind, b_txt) = format_echo_cancel_badge(st, loc);
             set_badge_state(&sb, kind, b_txt);
             app_btn.set_sensitive(controls_ok && st.conf_installed);
+            *path_txt.borrow_mut() = st.conf_path.display().to_string();
             path_w.set_text(&format!(
                 "{} {}",
                 tr(loc, "独立配置文件：", "Drop-in path:"),
                 st.conf_path.display()
             ));
+            path_w.set_tooltip_text(Some(&st.conf_path.display().to_string()));
 
             let (ee_kind, ee_txt) = format_easyeffects_badge(&st.easyeffects, loc);
             set_badge_state(&eb, ee_kind, ee_txt);
-            if st.easyeffects.running && st.conf_installed {
-                ed.set_text(tr(
+            let ee_msg = if st.easyeffects.running && st.conf_installed {
+                tr(
                     loc,
                     "EasyEffects 当前也在运行；建议只保留一种麦克风降噪方案以获得更清晰音质。",
                     "EasyEffects is also running; consider keeping only one active denoiser to preserve voice clarity.",
-                ));
+                )
             } else if st.easyeffects.installed {
-                ed.set_text(tr(
+                tr(
                     loc,
                     "已检测到 EasyEffects，当前无需改动即可与本机原生模块各自独立存在。",
                     "EasyEffects is installed; it stays isolated and untouched by NiriDesk's PipeWire drop-in.",
-                ));
+                )
             } else {
-                ed.set_text(tr(
+                tr(
                     loc,
                     "未检测到 EasyEffects，直接使用 PipeWire 原生 WebRTC 降噪与回声消除即可。",
                     "EasyEffects is not installed; PipeWire's built-in WebRTC engine handles noise suppression directly.",
-                ));
-            }
+                )
+            };
+            ed.set_text(ee_msg);
+            ed.set_tooltip_text(Some(ee_msg));
         })
     };
 

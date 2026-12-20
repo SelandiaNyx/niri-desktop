@@ -28,8 +28,9 @@ use niridesk_sys::{
 };
 
 use crate::domains::{
-    BadgeKind, DomainCoordinator, build_section_card, clear_box_children, confirm_destructive,
-    configure_ellipsize, make_pill_button, set_badge_state, set_pill_active, set_pointer,
+    BadgeKind, DomainCoordinator, build_list, build_section_card, clear_box_children,
+    confirm_destructive, configure_ellipsize, make_pill_button, set_badge_state, set_pill_active,
+    set_pointer,
 };
 use crate::i18n_helpers::localize_systemd_unit_label;
 use crate::runtime::StudioRuntime;
@@ -391,9 +392,11 @@ fn populate_timer_rows(
     }
 
     const MAX_VISIBLE_TIMERS: usize = 40;
+    let timers_list = build_list();
     for timer in timers.iter().take(MAX_VISIBLE_TIMERS) {
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        row.add_css_class("nd-subcard");
+        row.add_css_class("nd-row");
+        row.add_css_class("compact");
 
         let info_col = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
         info_col.set_hexpand(true);
@@ -401,7 +404,7 @@ fn populate_timer_rows(
         let hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         let unit_disp = localize_systemd_unit_label(&timer.unit, locale);
         let u_lbl = gtk4::Label::new(Some(&unit_disp));
-        u_lbl.add_css_class("nd-nav-title");
+        u_lbl.add_css_class("nd-row-title");
         u_lbl.add_css_class("nd-user-content");
         u_lbl.set_halign(gtk4::Align::Start);
         u_lbl.set_tooltip_text(Some(&timer.unit));
@@ -740,8 +743,9 @@ fn populate_timer_rows(
         actions_strip.append(&def_btn);
 
         row.append(&actions_strip);
-        container.append(&row);
+        timers_list.append(&row);
     }
+    container.append(&timers_list);
 
     if timers.len() > MAX_VISIBLE_TIMERS {
         let extra = timers.len() - MAX_VISIBLE_TIMERS;

@@ -31,8 +31,9 @@ use niridesk_sys::{
 
 use super::{RefreshHistoryHook, set_flow_children_unfocusable};
 use crate::domains::{
-    BadgeKind, DomainCoordinator, build_section_card, clear_box_children, configure_ellipsize,
-    confirm_destructive, make_pill_button, set_badge_state, set_pill_active, set_pointer,
+    BadgeKind, DomainCoordinator, build_disclosure, build_list, build_section_card,
+    clear_box_children, configure_ellipsize, confirm_destructive, make_pill_button,
+    set_badge_state, set_pill_active, set_pointer,
 };
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
@@ -524,8 +525,9 @@ pub(super) fn build_notification_rules_card(
         Rc::new(RefCell::new(initial.notification_rules.clone()));
     let rules_busy = Rc::new(Cell::new(false));
 
-    // Responsive 2-row form prevents clipping at `tightening_threshold(880)` in `en_US`.
-    let form_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    // Compact inset form for creating new rules.
+    let form_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    form_box.add_css_class("nd-inset");
     form_box.set_hexpand(true);
 
     let form_entries_flow = gtk4::FlowBox::builder()
@@ -720,9 +722,11 @@ pub(super) fn build_notification_rules_card(
             let total = snapshot.len();
             let ro = rt_base.read_only_mode;
             let is_busy = busy_ref.get();
+            let rules_list = build_list();
             for (idx, rule) in snapshot.iter().enumerate() {
                 let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-                row.add_css_class("nd-stream-row");
+                row.add_css_class("nd-row");
+                row.add_css_class("compact");
                 row.set_hexpand(true);
 
                 let (disp_title, title_is_user, disp_pattern, pat_is_user) =
@@ -749,7 +753,7 @@ pub(super) fn build_notification_rules_card(
                 text_col.set_hexpand(true);
 
                 let t_lbl = gtk4::Label::new(Some(&disp_title));
-                t_lbl.add_css_class("nd-nav-title");
+                t_lbl.add_css_class("nd-row-title");
                 if title_is_user {
                     t_lbl.add_css_class("nd-user-content");
                 }
@@ -1109,8 +1113,9 @@ pub(super) fn build_notification_rules_card(
                 row.append(&up_btn);
                 row.append(&down_btn);
                 row.append(&del_btn);
-                list_container.append(&row);
+                rules_list.append(&row);
             }
+            list_container.append(&rules_list);
         })
     };
     *rebuild_slot.borrow_mut() = Some(Rc::clone(&rebuild_rules_fn));
@@ -1312,22 +1317,22 @@ pub(super) fn build_notification_history_and_test_card(
     let btn_refresh = make_pill_button(tr(loc, "刷新历史", "Refresh History"), false);
     hdr.append(&btn_refresh);
 
-    // Live Test Notification Subcard
-    let test_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    test_box.add_css_class("nd-subcard");
+    // Live Test Notification Disclosure (collapsed by default so history sits above the fold)
+    let test_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    test_box.set_hexpand(true);
+    let test_disc = build_disclosure(
+        tr(
+            loc,
+            "发送测试桌面通知（实时检验规则与紧急度覆盖）",
+            "Send Test Desktop Notification (Verify Filter & Urgency Rules Live)",
+        ),
+        None,
+        false,
+        &test_box,
+    );
 
-    let test_hdr = gtk4::Label::new(Some(tr(
-        loc,
-        "发送测试桌面通知（实时检验规则与紧急度覆盖）",
-        "Send Test Desktop Notification (Verify Filter & Urgency Rules Live)",
-    )));
-    test_hdr.add_css_class("nd-nav-title");
-    test_hdr.set_halign(gtk4::Align::Start);
-    test_hdr.set_wrap(true);
-    test_box.append(&test_hdr);
-
-    // Responsive 2-row form prevents clipping at `tightening_threshold(880)` in `en_US`.
-    let test_form_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    let test_form_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    test_form_box.add_css_class("nd-inset");
     test_form_box.set_hexpand(true);
 
     let test_entries_flow = gtk4::FlowBox::builder()
@@ -1440,7 +1445,7 @@ pub(super) fn build_notification_history_and_test_card(
     test_status_lbl.set_wrap(true);
     test_box.append(&test_status_lbl);
 
-    body.append(&test_box);
+    body.append(&test_disc);
 
     // History Search Filter
     let hist_search = gtk4::SearchEntry::builder()
@@ -1547,9 +1552,11 @@ pub(super) fn build_notification_history_and_test_card(
                 return;
             }
 
+            let hist_list = build_list();
             for item in filtered.into_iter().take(HISTORY_FETCH_LIMIT) {
                 let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-                row.add_css_class("nd-stream-row");
+                row.add_css_class("nd-row");
+                row.add_css_class("compact");
                 row.set_hexpand(true);
 
                 let text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
@@ -1574,7 +1581,7 @@ pub(super) fn build_notification_history_and_test_card(
                     item.summary.trim()
                 };
                 let sum_lbl = gtk4::Label::new(Some(sum_txt));
-                sum_lbl.add_css_class("nd-nav-title");
+                sum_lbl.add_css_class("nd-row-title");
                 if !item.summary.trim().is_empty() {
                     sum_lbl.add_css_class("nd-user-content");
                 }
@@ -1626,8 +1633,9 @@ pub(super) fn build_notification_history_and_test_card(
                     row.append(&ts_lbl);
                 }
 
-                list_w.append(&row);
+                hist_list.append(&row);
             }
+            list_w.append(&hist_list);
         })
     };
 

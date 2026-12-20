@@ -33,7 +33,10 @@ use niridesk_design::{
 use niridesk_ipc::UiLocale;
 
 use super::AppearanceSyncHooks;
-use crate::domains::{DomainCoordinator, build_section_card, make_pill_button, set_pill_active};
+use crate::domains::{
+    DomainCoordinator, build_list, build_list_row, build_section_card, build_segmented,
+    make_pill_button,
+};
 use crate::runtime::{ActiveThemeConfig, StudioRuntime};
 
 fn pack_from_active_cfg(cfg: &ActiveThemeConfig) -> ThemePack {
@@ -156,49 +159,27 @@ pub(super) fn build_theme_packs_and_schedule_card(
     pack_hint.set_wrap(true);
     body.append(&pack_hint);
 
-    // Separator spacing before scheduler
-    let sched_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    sched_box.add_css_class("nd-subcard");
-    sched_box.set_margin_top(6);
-
-    let sched_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let sched_title = gtk4::Label::new(Some(tr(loc, "本地昼夜自动极性计划", "Local Day/Night Polarity Schedule")));
-    sched_title.add_css_class("nd-row-title");
-    sched_title.set_halign(gtk4::Align::Start);
-    sched_title.set_hexpand(true);
-    let apply_now_btn = make_pill_button(tr(loc, "立即按计划应用", "Apply Now"), false);
-    sched_hdr.append(&sched_title);
-    sched_hdr.append(&apply_now_btn);
-    sched_box.append(&sched_hdr);
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SchedMode {
+        Off,
+        Fixed,
+        Solar,
+    }
 
     let sched_path = default_schedule_path();
     let initial_sched = sched_path
         .as_deref()
         .map(load_day_night_schedule)
         .unwrap_or(DayNightSchedule::Off);
+    let init_mode = match initial_sched {
+        DayNightSchedule::Off => SchedMode::Off,
+        DayNightSchedule::FixedClock { .. } => SchedMode::Fixed,
+        DayNightSchedule::SolarLatitude { .. } => SchedMode::Solar,
+    };
     let current_sched: Rc<RefCell<DayNightSchedule>> = Rc::new(RefCell::new(initial_sched));
     let updating = Rc::new(Cell::new(false));
 
-    // Mode switcher pills
-    let mode_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let btn_off = make_pill_button(
-        tr(loc, "关闭", "Off"),
-        matches!(initial_sched, DayNightSchedule::Off),
-    );
-    let btn_fixed = make_pill_button(
-        tr(loc, "定时切换", "Fixed Clock"),
-        matches!(initial_sched, DayNightSchedule::FixedClock { .. }),
-    );
-    let btn_solar = make_pill_button(
-        tr(loc, "太阳高度角", "Solar Latitude (NOAA)"),
-        matches!(initial_sched, DayNightSchedule::SolarLatitude { .. }),
-    );
-    mode_row.append(&btn_off);
-    mode_row.append(&btn_fixed);
-    mode_row.append(&btn_solar);
-    sched_box.append(&mode_row);
-
-    // Fixed Clock controls
+    // Fixed Clock controls row
     let (init_day_h, init_day_m, init_night_h, init_night_m) = match initial_sched {
         DayNightSchedule::FixedClock {
             day_start_min,
@@ -212,6 +193,7 @@ pub(super) fn build_theme_packs_and_schedule_card(
         _ => (7.0, 0.0, 19.0, 0.0),
     };
     let fixed_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    fixed_row.add_css_class("nd-row");
     let day_lbl = gtk4::Label::new(Some(tr(loc, "浅色开始", "Day Start")));
     day_lbl.add_css_class("nd-caption");
     let day_h_spin = gtk4::SpinButton::with_range(0.0, 23.0, 1.0);
@@ -238,14 +220,14 @@ pub(super) fn build_theme_packs_and_schedule_card(
     fixed_row.append(&night_sep);
     fixed_row.append(&night_m_spin);
     fixed_row.set_visible(matches!(initial_sched, DayNightSchedule::FixedClock { .. }));
-    sched_box.append(&fixed_row);
 
-    // Solar Latitude controls
+    // Solar Latitude controls row
     let init_lat = match initial_sched {
         DayNightSchedule::SolarLatitude { latitude_deg } => latitude_deg,
         _ => 35.0,
     };
     let solar_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    solar_row.add_css_class("nd-row");
     let lat_lbl = gtk4::Label::new(Some(tr(loc, "本地纬度（度）", "Latitude (deg)")));
     lat_lbl.add_css_class("nd-caption");
     let lat_spin = gtk4::SpinButton::with_range(-89.0, 89.0, 0.5);
@@ -263,16 +245,17 @@ pub(super) fn build_theme_packs_and_schedule_card(
     solar_row.append(&lat_spin);
     solar_row.append(&solar_note);
     solar_row.set_visible(matches!(initial_sched, DayNightSchedule::SolarLatitude { .. }));
-    sched_box.append(&solar_row);
 
-    // Live transition preview badge
+    // Live transition preview row (always last visible row in `.nd-list` so hairlines stay clean)
+    let preview_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    preview_row.add_css_class("nd-row");
+    preview_row.add_css_class("compact");
     let preview_lbl = gtk4::Label::new(Some(&format_schedule_preview(&initial_sched, loc)));
-    preview_lbl.add_css_class("nd-badge");
+    preview_lbl.add_css_class("nd-caption");
     preview_lbl.add_css_class("nd-tabular");
     preview_lbl.set_halign(gtk4::Align::Start);
-    sched_box.append(&preview_lbl);
-
-    body.append(&sched_box);
+    preview_lbl.set_hexpand(true);
+    preview_row.append(&preview_lbl);
 
     // Helper closure to commit schedule changes & persist atomically
     let commit_schedule = {
@@ -280,16 +263,10 @@ pub(super) fn build_theme_packs_and_schedule_card(
         let preview_w = preview_lbl.clone();
         let fixed_w = fixed_row.clone();
         let solar_w = solar_row.clone();
-        let off_b = btn_off.clone();
-        let fixed_b = btn_fixed.clone();
-        let solar_b = btn_solar.clone();
         let path_c = sched_path;
         let coord_c = coord.clone();
         Rc::new(move |next: DayNightSchedule| {
             *sched_ref.borrow_mut() = next;
-            set_pill_active(&off_b, matches!(next, DayNightSchedule::Off));
-            set_pill_active(&fixed_b, matches!(next, DayNightSchedule::FixedClock { .. }));
-            set_pill_active(&solar_b, matches!(next, DayNightSchedule::SolarLatitude { .. }));
             fixed_w.set_visible(matches!(next, DayNightSchedule::FixedClock { .. }));
             solar_w.set_visible(matches!(next, DayNightSchedule::SolarLatitude { .. }));
             preview_w.set_text(&format_schedule_preview(&next, loc));
@@ -308,35 +285,68 @@ pub(super) fn build_theme_packs_and_schedule_card(
         })
     };
 
-    {
-        let c = Rc::clone(&commit_schedule);
-        btn_off.connect_clicked(move |_| c(DayNightSchedule::Off));
-    }
-    {
+    // Unified hairline-grouped scheduler list (no nested `.nd-subcard`)
+    let sched_list = build_list();
+
+    let mode_lr = build_list_row(
+        None,
+        tr(loc, "本地昼夜自动极性计划", "Local Day/Night Polarity Schedule"),
+        None,
+        false,
+    );
+    let mode_opts = [
+        (
+            SchedMode::Off,
+            tr(loc, "关闭", "Off"),
+            Some(tr(loc, "关闭自动极性切换", "Disable automatic polarity switching")),
+        ),
+        (
+            SchedMode::Fixed,
+            tr(loc, "定时切换", "Fixed Clock"),
+            Some(tr(loc, "按固定时间切换深浅模式", "Switch dark/light polarity at fixed hours")),
+        ),
+        (
+            SchedMode::Solar,
+            tr(loc, "太阳高度角", "Solar"),
+            Some(tr(
+                loc,
+                "按本地纬度与天文太阳高度角估算日出日落",
+                "Estimate local sunrise and sunset from latitude (NOAA)",
+            )),
+        ),
+    ];
+    let mode_seg = {
         let c = Rc::clone(&commit_schedule);
         let dh = day_h_spin.clone();
         let dm = day_m_spin.clone();
         let nh = night_h_spin.clone();
         let nm = night_m_spin.clone();
-        btn_fixed.connect_clicked(move |_| {
-            let ds = (dh.value() as u16) * 60 + (dm.value() as u16);
-            let ns = (nh.value() as u16) * 60 + (nm.value() as u16);
-            let safe_ns = if ds == ns { (ns + 720) % 1440 } else { ns };
-            c(DayNightSchedule::FixedClock {
-                day_start_min: ds,
-                night_start_min: safe_ns,
-            });
-        });
-    }
-    {
-        let c = Rc::clone(&commit_schedule);
         let ls = lat_spin.clone();
-        btn_solar.connect_clicked(move |_| {
-            c(DayNightSchedule::SolarLatitude {
+        build_segmented(&mode_opts, init_mode, move |mode| match mode {
+            SchedMode::Off => c(DayNightSchedule::Off),
+            SchedMode::Fixed => {
+                let ds = (dh.value() as u16) * 60 + (dm.value() as u16);
+                let ns = (nh.value() as u16) * 60 + (nm.value() as u16);
+                let safe_ns = if ds == ns { (ns + 720) % 1440 } else { ns };
+                c(DayNightSchedule::FixedClock {
+                    day_start_min: ds,
+                    night_start_min: safe_ns,
+                });
+            }
+            SchedMode::Solar => c(DayNightSchedule::SolarLatitude {
                 latitude_deg: ls.value(),
-            });
-        });
-    }
+            }),
+        })
+    };
+    let apply_now_btn = make_pill_button(tr(loc, "立即按计划应用", "Apply Now"), false);
+    mode_lr.trailing.append(&mode_seg.container);
+    mode_lr.trailing.append(&apply_now_btn);
+
+    sched_list.append(&mode_lr.root);
+    sched_list.append(&fixed_row);
+    sched_list.append(&solar_row);
+    sched_list.append(&preview_row);
+    body.append(&sched_list);
 
     // Wire fixed clock spin buttons
     let on_fixed_change = {

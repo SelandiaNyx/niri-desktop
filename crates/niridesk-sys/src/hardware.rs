@@ -92,6 +92,12 @@ pub struct MemoryTelemetry {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DiskTelemetry {
     pub mount_point: PathBuf,
+    /// Backing block device / source from `/proc/mounts` (e.g. `/dev/nvme0n1p2`), empty if unknown.
+    #[serde(default)]
+    pub device: String,
+    /// Kernel filesystem type from `/proc/mounts` (e.g. `btrfs`, `ext4`, `xfs`, `vfat`), empty if unknown.
+    #[serde(default)]
+    pub fs_type: String,
     pub total_bytes: u64,
     pub available_bytes: u64,
     pub used_bytes: u64,
@@ -1709,6 +1715,8 @@ pub fn sample_disk_statvfs(mount_point: impl AsRef<Path>) -> io::Result<DiskTele
 
     Ok(DiskTelemetry {
         mount_point: path.to_path_buf(),
+        device: String::new(),
+        fs_type: String::new(),
         total_bytes,
         available_bytes,
         used_bytes,

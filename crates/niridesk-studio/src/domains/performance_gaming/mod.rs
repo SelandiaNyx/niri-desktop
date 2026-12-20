@@ -56,9 +56,10 @@ use niridesk_ipc::{DaemonRequest, IpcClient, PerfMode, StudioTab, UiLocale};
 use niridesk_sys::{CpuTopologyInfo, SystemTelemetrySnapshot, state_root_dir};
 
 use crate::domains::{
-    BadgeKind, DesktopAppIndex, DomainCoordinator, SubtabSpec, build_domain_hero,
-    build_section_card, build_subtab_workspace, configure_ellipsize, create_subtab_scroller,
-    make_pill_button, set_badge_state, set_pill_active, set_pointer,
+    BadgeKind, DesktopAppIndex, DomainCoordinator, SubtabSpec, append_tile_to_grid,
+    build_disclosure, build_domain_frame, build_section_card, build_tile_grid,
+    configure_ellipsize, create_subtab_scroller, make_pill_button, set_badge_state,
+    set_pill_active, set_pointer,
 };
 use crate::i18n_helpers::{format_bytes_compact, perf_mode_copy};
 use crate::runtime::{StudioInitialData, StudioRuntime, write_json_atomic};
@@ -181,30 +182,6 @@ pub fn build_performance_gaming_domain(
 ) -> gtk4::ScrolledWindow {
     let loc = runtime.theme_state.borrow().locale;
 
-    let outer_scroller = gtk4::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk4::PolicyType::Never)
-        .vscrollbar_policy(gtk4::PolicyType::Never)
-        .hexpand(true)
-        .vexpand(true)
-        .build();
-    outer_scroller.add_css_class("nd-studio-viewport");
-
-    let outer_box = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
-    outer_box.set_hexpand(true);
-    outer_box.set_vexpand(true);
-    outer_box.set_margin_top(16);
-    outer_box.set_margin_start(20);
-    outer_box.set_margin_end(20);
-
-    let outer_clamp = libadwaita::Clamp::builder()
-        .maximum_size(1180)
-        .tightening_threshold(880)
-        .hexpand(true)
-        .vexpand(true)
-        .child(&outer_box)
-        .build();
-    outer_scroller.set_child(Some(&outer_clamp));
-
     let init_mode = initial.shell_snapshot.perf_mode;
     let (mode_title, _, _) = perf_mode_copy(init_mode, loc);
     let init_hero_badge = format_perf_hero_badge(mode_title, initial.shell_snapshot.perf_auto, loc);
@@ -216,14 +193,6 @@ pub fn build_performance_gaming_domain(
         .map(|g| g.info.model_name.trim())
         .filter(|s| !s.is_empty());
     let hero_desc = format_perf_hero_desc(primary_gpu_name, loc);
-
-    let (hero, hero_badge) = build_domain_hero(
-        tr(loc, "硬件调度、传感器与进程", "KERNEL, SILICON & HARDWARE"),
-        tr(loc, "性能与硬件", "Performance & Hardware"),
-        &hero_desc,
-        &init_hero_badge,
-    );
-    outer_box.append(&hero);
 
     // Build 5 independent sub-tab viewports, each with its own vertical `ScrolledWindow`
     let (sched_scroller, sched_page) = create_subtab_scroller();
@@ -265,9 +234,11 @@ pub fn build_performance_gaming_domain(
             power_usb_scroller.clone().upcast::<gtk4::Widget>(),
         ),
     ];
-    let pane = build_subtab_workspace(&subtabs);
-    coord.bind_stack_motion(&pane.stack);
-    outer_box.append(&pane.container);
+    let frame = build_domain_frame(&init_hero_badge, &subtabs, coord);
+    let outer_scroller = frame.outer_scroller;
+    let pane = frame.pane;
+    let hero_badge = frame.status_badge;
+    hero_badge.set_tooltip_text(Some(&hero_desc));
 
     let app_index_rc: Rc<DesktopAppIndex> =
         Rc::new(DesktopAppIndex::from_apps(&initial.desktop_apps));
@@ -329,7 +300,17 @@ pub fn build_performance_gaming_domain(
         &sensors_scroller,
         &hwmon_card,
     );
-    sensors_page.append(&hwmon_card);
+    let hwmon_disc = build_disclosure(
+        tr(
+            loc,
+            "全系统 hwmon 温度与风扇矩阵",
+            "Full-System hwmon Thermal & Fan Matrix",
+        ),
+        None,
+        false,
+        &hwmon_card,
+    );
+    sensors_page.append(&hwmon_disc);
 
     let device_tree_card = device_tree_ui::build_device_tree_card(runtime, coord, loc);
     coord.register_card_in_subtab(
@@ -339,7 +320,13 @@ pub fn build_performance_gaming_domain(
         &sensors_scroller,
         &device_tree_card,
     );
-    sensors_page.append(&device_tree_card);
+    let device_tree_disc = build_disclosure(
+        tr(loc, "PCIe / IOMMU 与 USB 设备拓扑树", "PCIe / IOMMU & USB Device Tree"),
+        None,
+        false,
+        &device_tree_card,
+    );
+    sensors_page.append(&device_tree_disc);
 
     // ========================================================================
     // Sub-tab 3 ("gaming"): "perf-mangohud" + "perf-gpu-routing" ("perf-app-profiles")
@@ -510,61 +497,61 @@ fn build_perf_modes_card(
     perf_actions.append(&sched_badge);
     perf_actions.append(&auto_box);
 
-    let mode_grid = gtk4::Grid::builder()
-        .column_spacing(10)
-        .row_spacing(10)
-        .column_homogeneous(true)
-        .hexpand(true)
-        .build();
+    let mode_grid = build_tile_grid(4);
 
     let mode_buttons: Rc<RefCell<Vec<(PerfMode, gtk4::Button)>>> =
         Rc::new(RefCell::new(Vec::new()));
 
-    for (idx, mode) in PerfMode::ALL.into_iter().enumerate() {
+    for mode in PerfMode::ALL {
         let (title, desc, css_slug) = perf_mode_copy(mode, loc);
         let btn = gtk4::Button::new();
-        btn.add_css_class("nd-archetype-card");
+        btn.add_css_class("nd-tile");
         btn.add_css_class(css_slug);
         if mode == init_mode {
             btn.add_css_class("selected");
         }
         set_pointer(&btn);
 
-        let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
         let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        top.set_valign(gtk4::Align::Center);
         let t_lbl = gtk4::Label::new(Some(title));
-        t_lbl.add_css_class("nd-nav-title");
+        t_lbl.add_css_class("nd-row-title");
         t_lbl.set_halign(gtk4::Align::Start);
         t_lbl.set_hexpand(true);
+        configure_ellipsize(&t_lbl, 16);
 
         let q_tag = gtk4::Label::new(Some(&match loc {
             UiLocale::ZhCn => format!("{} 帧", mode.pipewire_quantum()),
-            UiLocale::EnUs => format!("{} frames", mode.pipewire_quantum()),
+            UiLocale::EnUs => format!("{}f", mode.pipewire_quantum()),
         }));
         q_tag.add_css_class("nd-badge");
         q_tag.add_css_class("nd-tabular");
-        q_tag.set_tooltip_text(Some(tr(
-            loc,
-            "PipeWire 音频缓冲采样帧数（数值越小延迟越低）",
-            "PipeWire audio buffer quantum in frames (lower = less latency)",
-        )));
+        q_tag.set_valign(gtk4::Align::Center);
         top.append(&t_lbl);
         top.append(&q_tag);
 
-        let d_lbl = gtk4::Label::new(Some(desc));
-        d_lbl.add_css_class("nd-caption");
-        d_lbl.set_halign(gtk4::Align::Start);
-        configure_ellipsize(&d_lbl, 26);
+        btn.set_child(Some(&top));
 
-        vbox.append(&top);
-        vbox.append(&d_lbl);
-        btn.set_child(Some(&vbox));
-
+        let full_tip = match loc {
+            UiLocale::ZhCn => format!(
+                "{title} · {} 帧缓冲\n{desc}",
+                mode.pipewire_quantum()
+            ),
+            UiLocale::EnUs => format!(
+                "{title} · {} frames quantum\n{desc}",
+                mode.pipewire_quantum()
+            ),
+        };
         if runtime.read_only_mode {
             btn.set_sensitive(false);
-            btn.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+            btn.set_tooltip_text(Some(&match loc {
+                UiLocale::ZhCn => format!("只读预览模式\n{full_tip}"),
+                UiLocale::EnUs => format!("Read-only preview\n{full_tip}"),
+            }));
+        } else {
+            btn.set_tooltip_text(Some(&full_tip));
         }
-        mode_grid.attach(&btn, idx as i32, 0, 1, 1);
+        append_tile_to_grid(&mode_grid, &btn, 160);
         mode_buttons.borrow_mut().push((mode, btn));
     }
     if runtime.read_only_mode {
@@ -813,10 +800,10 @@ fn build_cockpit_card(
 
     // Left Pane: CPU
     let cpu_pane = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    cpu_pane.add_css_class("nd-subcard");
+    cpu_pane.add_css_class("nd-tile");
     let cpu_header = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let cpu_name_lbl = gtk4::Label::new(Some(tr(loc, "处理器", "Processor")));
-    cpu_name_lbl.add_css_class("nd-nav-title");
+    cpu_name_lbl.add_css_class("nd-row-title");
     cpu_name_lbl.set_halign(gtk4::Align::Start);
     cpu_name_lbl.set_hexpand(true);
     configure_ellipsize(&cpu_name_lbl, 34);
@@ -883,7 +870,7 @@ fn build_cockpit_card(
 
     // Right Pane: GPU
     let gpu_pane = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    gpu_pane.add_css_class("nd-subcard");
+    gpu_pane.add_css_class("nd-tile");
     let gpu_header = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let gpu_name_lbl = gtk4::Label::new(Some(
         initial
@@ -894,7 +881,7 @@ fn build_cockpit_card(
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| tr(loc, "显卡设备", "Graphics Processor")),
     ));
-    gpu_name_lbl.add_css_class("nd-nav-title");
+    gpu_name_lbl.add_css_class("nd-row-title");
     gpu_name_lbl.add_css_class("nd-user-content");
     gpu_name_lbl.set_halign(gtk4::Align::Start);
     gpu_name_lbl.set_hexpand(true);

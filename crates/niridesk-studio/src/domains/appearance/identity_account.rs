@@ -30,8 +30,9 @@ use niridesk_sys::{
 };
 
 use crate::domains::{
-    BadgeKind, DomainCoordinator, build_section_card, configure_ellipsize, confirm_destructive,
-    make_pill_button, set_badge_state, set_pill_active, set_pointer,
+    BadgeKind, DomainCoordinator, build_group_label, build_list, build_list_row,
+    build_section_card, configure_ellipsize, confirm_destructive, make_pill_button,
+    set_badge_state, set_pill_active, set_pointer,
 };
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
@@ -45,6 +46,14 @@ const QUICK_TIMEZONES: &[(&str, &str, &str)] = &[
     ("Europe/London", "英国伦敦", "London"),
     ("UTC", "协调世界时", "UTC"),
 ];
+
+fn set_flow_children_unfocusable(flow: &gtk4::FlowBox) {
+    let mut idx = 0;
+    while let Some(child) = flow.child_at_index(idx) {
+        child.set_focusable(false);
+        idx += 1;
+    }
+}
 
 pub(super) fn localized_timezone_label(tz_id: &str, loc: UiLocale) -> String {
     for &(iana, zh, en) in QUICK_TIMEZONES {
@@ -136,9 +145,9 @@ pub(super) fn build_timezone_card(
     }
     tz_actions.append(&mode_badge);
 
-    // Universal System Identity, Hostname & NTP Sync Section
-    let identity_pane = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
-    identity_pane.add_css_class("nd-subcard");
+    // Universal System Identity strip (`.nd-inset`) + Hostname & NTP Sync list (`.nd-list`)
+    let id_inset = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    id_inset.add_css_class("nd-inset");
 
     let id_grid = gtk4::Grid::builder()
         .column_spacing(12)
@@ -153,7 +162,7 @@ pub(super) fn build_timezone_card(
         cap.add_css_class("nd-caption");
         cap.set_halign(gtk4::Align::Start);
         let val = gtk4::Label::new(Some(init_val));
-        val.add_css_class(if mono { "nd-metric-sm" } else { "nd-nav-title" });
+        val.add_css_class(if mono { "nd-metric-sm" } else { "nd-row-title" });
         val.add_css_class("nd-user-content");
         val.set_halign(gtk4::Align::Start);
         configure_ellipsize(&val, 28);
@@ -173,12 +182,17 @@ pub(super) fn build_timezone_card(
     id_grid.attach(&kern_cell, 1, 0, 1, 1);
     id_grid.attach(&arch_cell, 2, 0, 1, 1);
     id_grid.attach(&loc_cell, 3, 0, 1, 1);
-    identity_pane.append(&id_grid);
+    id_inset.append(&id_grid);
+    tz_body.append(&id_inset);
+
+    let identity_list = build_list();
 
     let host_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    host_row.add_css_class("nd-row");
     host_row.set_hexpand(true);
-    let host_lbl = gtk4::Label::new(Some(tr(loc, "系统主机名：", "System Hostname:")));
-    host_lbl.add_css_class("nd-caption");
+    let host_lbl = gtk4::Label::new(Some(tr(loc, "系统主机名", "System Hostname")));
+    host_lbl.add_css_class("nd-row-title");
+    host_lbl.set_halign(gtk4::Align::Start);
     let host_entry = gtk4::Entry::builder()
         .placeholder_text(tr(
             loc,
@@ -208,29 +222,21 @@ pub(super) fn build_timezone_card(
     host_row.append(&host_lbl);
     host_row.append(&host_entry);
     host_row.append(&apply_host_btn);
-    identity_pane.append(&host_row);
+    identity_list.append(&host_row);
 
-    let ntp_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    ntp_row.set_hexpand(true);
-    let ntp_text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-    ntp_text_col.set_hexpand(true);
-    let ntp_lbl = gtk4::Label::new(Some(tr(
-        loc,
-        "网络自动校时 (NTP)",
-        "Network Time Sync (NTP)",
-    )));
-    ntp_lbl.add_css_class("nd-nav-title");
-    ntp_lbl.set_halign(gtk4::Align::Start);
-    let ntp_sub = gtk4::Label::new(Some(tr(
-        loc,
-        "开启后系统将自动与网络时间服务器同步校准时钟",
-        "Automatically synchronize the OS clock with network time servers",
-    )));
-    ntp_sub.add_css_class("nd-caption");
-    ntp_sub.set_halign(gtk4::Align::Start);
-    ntp_sub.set_wrap(true);
-    ntp_text_col.append(&ntp_lbl);
-    ntp_text_col.append(&ntp_sub);
+    let ntp_lr = build_list_row(
+        None,
+        tr(loc, "网络自动校时 (NTP)", "Network Time Sync (NTP)"),
+        Some(tr(
+            loc,
+            "开启后系统将自动与网络时间服务器同步校准时钟",
+            "Automatically synchronize the OS clock with network time servers",
+        )),
+        false,
+    );
+    if let Some(ref sub) = ntp_lr.subtitle {
+        sub.set_wrap(true);
+    }
 
     let ntp_badge = gtk4::Label::new(Some(tr(loc, "检测中…", "Checking…")));
     ntp_badge.add_css_class("nd-badge");
@@ -242,7 +248,7 @@ pub(super) fn build_timezone_card(
         .valign(gtk4::Align::Center)
         .build();
     ntp_switch.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
-        ntp_lbl.upcast_ref(),
+        ntp_lr.title.upcast_ref(),
     ])]);
     ntp_switch.set_tooltip_text(Some(if runtime.read_only_mode {
         ro_tip
@@ -255,22 +261,21 @@ pub(super) fn build_timezone_card(
     }));
     set_pointer(&ntp_switch);
 
-    ntp_row.append(&ntp_text_col);
-    ntp_row.append(&ntp_badge);
-    ntp_row.append(&ntp_switch);
-    identity_pane.append(&ntp_row);
-    tz_body.append(&identity_pane);
+    ntp_lr.trailing.append(&ntp_badge);
+    ntp_lr.trailing.append(&ntp_switch);
+    identity_list.append(&ntp_lr.root);
+    tz_body.append(&identity_list);
 
-    // Live Dual-Clock Preview Grid
+    // Live Dual-Clock Preview Grid (`.nd-inset`)
     let preview_grid = gtk4::Grid::builder()
-        .column_spacing(12)
+        .column_spacing(10)
         .row_spacing(8)
         .column_homogeneous(true)
         .hexpand(true)
         .build();
 
-    let sys_preview = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-    sys_preview.add_css_class("nd-subcard");
+    let sys_preview = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
+    sys_preview.add_css_class("nd-inset");
     let sys_p_title = gtk4::Label::new(Some(tr(
         loc,
         "系统全局时间（浏览器与应用）",
@@ -279,7 +284,7 @@ pub(super) fn build_timezone_card(
     sys_p_title.add_css_class("nd-caption");
     sys_p_title.set_halign(gtk4::Align::Start);
     let sys_p_time = gtk4::Label::new(Some(&format_live_clock_preview(&init_sys_tz, loc)));
-    sys_p_time.add_css_class("nd-nav-title");
+    sys_p_time.add_css_class("nd-row-title");
     sys_p_time.add_css_class("nd-tabular");
     sys_p_time.set_halign(gtk4::Align::Start);
     let sys_p_tz = gtk4::Label::new(Some(&localized_timezone_label(&init_sys_tz, loc)));
@@ -289,8 +294,8 @@ pub(super) fn build_timezone_card(
     sys_preview.append(&sys_p_time);
     sys_preview.append(&sys_p_tz);
 
-    let bar_preview = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-    bar_preview.add_css_class("nd-subcard");
+    let bar_preview = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
+    bar_preview.add_css_class("nd-inset");
     let bar_p_title = gtk4::Label::new(Some(tr(
         loc,
         "状态栏、日历与锁屏显示时间",
@@ -300,7 +305,7 @@ pub(super) fn build_timezone_card(
     bar_p_title.set_halign(gtk4::Align::Start);
     let init_eff_bar_tz = if init_sync { &init_sys_tz } else { &init_clock_tz };
     let bar_p_time = gtk4::Label::new(Some(&format_live_clock_preview(init_eff_bar_tz, loc)));
-    bar_p_time.add_css_class("nd-nav-title");
+    bar_p_time.add_css_class("nd-row-title");
     bar_p_time.add_css_class("nd-tabular");
     bar_p_time.set_halign(gtk4::Align::Start);
     let bar_p_tz = gtk4::Label::new(Some(&if init_sync {
@@ -321,9 +326,13 @@ pub(super) fn build_timezone_card(
     preview_grid.attach(&bar_preview, 1, 0, 1, 1);
     tz_body.append(&preview_grid);
 
-    // Section A: OS System Timezone Selector
+    // Dual Timezone Controls in one hairline-grouped `.nd-list`
+    tz_body.append(&build_group_label(tr(loc, "时区配置", "Timezone Controls")));
+    let tz_list = build_list();
+
+    // Row A: OS System Timezone Selector
     let sys_pane = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    sys_pane.add_css_class("nd-subcard");
+    sys_pane.add_css_class("nd-row");
 
     let sys_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let sys_lbl = gtk4::Label::new(Some(tr(
@@ -331,7 +340,7 @@ pub(super) fn build_timezone_card(
         "系统全局时区",
         "System Global Timezone",
     )));
-    sys_lbl.add_css_class("nd-nav-title");
+    sys_lbl.add_css_class("nd-row-title");
     sys_lbl.set_halign(gtk4::Align::Start);
     sys_lbl.set_hexpand(true);
 
@@ -361,6 +370,7 @@ pub(super) fn build_timezone_card(
         sys_pills_flow.insert(&btn, -1);
         sys_pill_buttons.borrow_mut().push((iana, btn));
     }
+    set_flow_children_unfocusable(&sys_pills_flow);
     sys_pane.append(&sys_pills_flow);
 
     let sys_drop_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
@@ -392,11 +402,11 @@ pub(super) fn build_timezone_card(
     sys_drop_row.append(&sys_drop_lbl);
     sys_drop_row.append(&sys_dropdown);
     sys_pane.append(&sys_drop_row);
-    tz_body.append(&sys_pane);
+    tz_list.append(&sys_pane);
 
-    // Section B: Status Bar & Lockscreen Display Timezone
+    // Row B: Status Bar & Lockscreen Display Timezone
     let bar_pane = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    bar_pane.add_css_class("nd-subcard");
+    bar_pane.add_css_class("nd-row");
 
     let bar_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let bar_hdr_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
@@ -406,7 +416,7 @@ pub(super) fn build_timezone_card(
         "状态栏时钟与系统时区同步",
         "Sync Status Bar Clock with System Timezone",
     )));
-    bar_lbl.add_css_class("nd-nav-title");
+    bar_lbl.add_css_class("nd-row-title");
     bar_lbl.set_halign(gtk4::Align::Start);
     let bar_sub = gtk4::Label::new(Some(tr(
         loc,
@@ -454,6 +464,7 @@ pub(super) fn build_timezone_card(
         bar_pills_flow.insert(&btn, -1);
         bar_pill_buttons.borrow_mut().push((iana, btn));
     }
+    set_flow_children_unfocusable(&bar_pills_flow);
     manual_box.append(&bar_pills_flow);
 
     let bar_drop_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
@@ -489,7 +500,8 @@ pub(super) fn build_timezone_card(
     bar_drop_row.append(&bar_dropdown);
     manual_box.append(&bar_drop_row);
     bar_pane.append(&manual_box);
-    tz_body.append(&bar_pane);
+    tz_list.append(&bar_pane);
+    tz_body.append(&tz_list);
 
     let tz_status_lbl = gtk4::Label::new(Some(tr(
         loc,
@@ -1184,9 +1196,9 @@ pub(super) fn build_user_account_card(
     role_badge.add_css_class("nd-badge");
     actions.append(&role_badge);
 
-    // 1. Account identity & groups subcard
+    // 1. Account identity & groups inset strip
     let id_pane = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    id_pane.add_css_class("nd-subcard");
+    id_pane.add_css_class("nd-inset");
 
     let id_grid = gtk4::Grid::builder()
         .column_spacing(12)
@@ -1238,12 +1250,14 @@ pub(super) fn build_user_account_card(
     id_pane.append(&groups_row);
     body.append(&id_pane);
 
-    // 2. Login Shell Switcher subcard
-    let shell_pane = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    shell_pane.add_css_class("nd-subcard");
+    // 2. Login Shell & greetd Greeter Wallpaper Sync in one hairline `.nd-list`
+    let account_list = build_list();
+
+    let shell_pane = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    shell_pane.add_css_class("nd-row");
 
     let shell_title = gtk4::Label::new(Some(tr(loc, "默认登录终端切换", "Default Login Shell")));
-    shell_title.add_css_class("nd-nav-title");
+    shell_title.add_css_class("nd-row-title");
     shell_title.set_halign(gtk4::Align::Start);
     let shell_sub = gtk4::Label::new(Some(tr(
         loc,
@@ -1289,11 +1303,10 @@ pub(super) fn build_user_account_card(
     shell_ctrl_row.append(&shell_dropdown);
     shell_ctrl_row.append(&apply_shell_btn);
     shell_pane.append(&shell_ctrl_row);
-    body.append(&shell_pane);
+    account_list.append(&shell_pane);
 
-    // 3. One-Click `greetd` Greeter Wallpaper Sync subcard
-    let greeter_pane = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    greeter_pane.add_css_class("nd-subcard");
+    let greeter_pane = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    greeter_pane.add_css_class("nd-row");
 
     let greeter_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let greeter_title = gtk4::Label::new(Some(tr(
@@ -1301,7 +1314,7 @@ pub(super) fn build_user_account_card(
         "greetd 登录界面壁纸同步",
         "greetd Login Screen Wallpaper Sync",
     )));
-    greeter_title.add_css_class("nd-nav-title");
+    greeter_title.add_css_class("nd-row-title");
     greeter_title.set_halign(gtk4::Align::Start);
     greeter_title.set_hexpand(true);
 
@@ -1364,7 +1377,8 @@ pub(super) fn build_user_account_card(
     greeter_pane.append(&greeter_hdr);
     greeter_pane.append(&greeter_sub);
     greeter_pane.append(&greeter_btn_row);
-    body.append(&greeter_pane);
+    account_list.append(&greeter_pane);
+    body.append(&account_list);
 
     let status_lbl = gtk4::Label::new(Some(tr(
         loc,

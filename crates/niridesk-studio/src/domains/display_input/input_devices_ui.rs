@@ -30,8 +30,9 @@ use niridesk_sys::{
 };
 
 use crate::domains::{
-    BadgeKind, DomainCoordinator, build_section_card, clear_box_children, configure_ellipsize,
-    labeled_field, make_pill_button, safe_icon, set_badge_state, set_pill_active, set_pointer,
+    BadgeKind, DomainCoordinator, build_form_grid, build_group_label, build_list, build_list_row,
+    build_section_card, build_segmented, clear_box_children, configure_ellipsize, make_pill_button,
+    set_badge_state, set_pointer,
 };
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
@@ -235,8 +236,10 @@ pub(super) fn build_input_settings_card(
     set_pointer(&save_input_btn);
     in_actions.append(&save_input_btn);
 
-    // Keyboard row: XKB Layout + Repeat Delay + Repeat Rate + NumLock
-    let kb_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    // Keyboard section: `.nd-group-label` + borderless `.nd-list`
+    in_body.append(&build_group_label(tr(loc, "键盘设置", "Keyboard")));
+    let kb_list = build_list();
+
     let (xkb_codes_vec, xkb_labels_vec, init_xkb_idx) = {
         let cfg = input_cfg.borrow();
         build_xkb_options(&cfg.xkb_layout, &cfg.xkb_variant, loc)
@@ -254,6 +257,15 @@ pub(super) fn build_input_settings_card(
     )));
     set_pointer(&xkb_dd);
 
+    let xkb_row = build_list_row(
+        Some("input-keyboard-symbolic"),
+        tr(loc, "XKB 键盘布局", "XKB Layout"),
+        None,
+        false,
+    );
+    xkb_row.trailing.append(&xkb_dd);
+    kb_list.append(&xkb_row.root);
+
     let init_delay = input_cfg.borrow().repeat_delay_ms.clamp(150, 800);
     let delay_adj = gtk4::Adjustment::new(f64::from(init_delay), 150.0, 800.0, 25.0, 50.0, 0.0);
     let delay_scale = gtk4::Scale::new(gtk4::Orientation::Horizontal, Some(&delay_adj));
@@ -268,6 +280,23 @@ pub(super) fn build_input_settings_card(
     set_pointer(&delay_scale);
     let delay_ro = gtk4::Label::new(Some(&format!("{init_delay}ms")));
     delay_ro.add_css_class("nd-metric-sm");
+    delay_ro.add_css_class("nd-tabular");
+    delay_ro.set_width_chars(6);
+    delay_ro.set_xalign(1.0);
+
+    let delay_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    delay_row.add_css_class("nd-row");
+    let delay_lbl = gtk4::Label::new(Some(tr(loc, "连发延迟", "Repeat Delay")));
+    delay_lbl.add_css_class("nd-row-title");
+    delay_lbl.set_width_chars(12);
+    delay_lbl.set_xalign(0.0);
+    delay_scale.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+        delay_lbl.upcast_ref(),
+    ])]);
+    delay_row.append(&delay_lbl);
+    delay_row.append(&delay_scale);
+    delay_row.append(&delay_ro);
+    kb_list.append(&delay_row);
 
     let init_rate = input_cfg.borrow().repeat_rate.clamp(15, 80);
     let rate_adj = gtk4::Adjustment::new(f64::from(init_rate), 15.0, 80.0, 5.0, 10.0, 0.0);
@@ -283,47 +312,65 @@ pub(super) fn build_input_settings_card(
     set_pointer(&rate_scale);
     let rate_ro = gtk4::Label::new(Some(&format!("{init_rate}Hz")));
     rate_ro.add_css_class("nd-metric-sm");
+    rate_ro.add_css_class("nd-tabular");
+    rate_ro.set_width_chars(6);
+    rate_ro.set_xalign(1.0);
 
-    let numlock_lbl = gtk4::Label::new(Some(tr(loc, "开机启用数字小键盘", "NumLock")));
-    numlock_lbl.add_css_class("nd-caption");
+    let rate_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    rate_row.add_css_class("nd-row");
+    let rate_lbl = gtk4::Label::new(Some(tr(loc, "连发速率", "Repeat Rate")));
+    rate_lbl.add_css_class("nd-row-title");
+    rate_lbl.set_width_chars(12);
+    rate_lbl.set_xalign(0.0);
+    rate_scale.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+        rate_lbl.upcast_ref(),
+    ])]);
+    rate_row.append(&rate_lbl);
+    rate_row.append(&rate_scale);
+    rate_row.append(&rate_ro);
+    kb_list.append(&rate_row);
+
+    let numlock_row = build_list_row(
+        None,
+        tr(loc, "开机启用数字小键盘", "NumLock at Startup"),
+        Some(tr(
+            loc,
+            "桌面会话启动时自动开启 NumLock",
+            "Enable NumLock automatically at session startup",
+        )),
+        false,
+    );
     let numlock_sw = gtk4::Switch::builder()
         .active(input_cfg.borrow().numlock)
         .valign(gtk4::Align::Center)
         .build();
-    numlock_sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[numlock_lbl.upcast_ref()])]);
+    numlock_sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+        numlock_row.title.upcast_ref(),
+    ])]);
     numlock_sw.set_tooltip_text(Some(tr(
         loc,
         "桌面会话启动时自动开启 NumLock",
         "Enable NumLock automatically at session startup",
     )));
     set_pointer(&numlock_sw);
+    numlock_row.trailing.append(&numlock_sw);
+    kb_list.append(&numlock_row.root);
+    in_body.append(&kb_list);
 
-    kb_row.append(&labeled_field(tr(loc, "XKB 键盘布局", "XKB Layout"), &xkb_dd));
-    kb_row.append(&labeled_field(tr(loc, "连发延迟", "Repeat Delay"), &delay_scale));
-    kb_row.append(&delay_ro);
-    kb_row.append(&labeled_field(tr(loc, "连发速率", "Repeat Rate"), &rate_scale));
-    kb_row.append(&rate_ro);
-    kb_row.append(&numlock_lbl);
-    kb_row.append(&numlock_sw);
-    in_body.append(&kb_row);
-
-    // Mouse & Touchpad row
-    let ptr_grid = gtk4::Grid::builder()
-        .column_spacing(12)
-        .row_spacing(8)
-        .column_homogeneous(true)
-        .hexpand(true)
-        .build();
+    // Mouse & Touchpad 2-column borderless form grid
+    let ptr_grid = build_form_grid();
 
     let mouse_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    mouse_box.add_css_class("nd-subcard");
-    let mouse_title = gtk4::Label::new(Some(tr(loc, "外接鼠标设置", "Mouse Pointer")));
-    mouse_title.add_css_class("nd-nav-title");
-    mouse_title.set_halign(gtk4::Align::Start);
+    mouse_box.set_valign(gtk4::Align::Start);
+    mouse_box.append(&build_group_label(tr(loc, "外接鼠标设置", "Mouse Pointer")));
+    let mouse_list = build_list();
 
     let m_speed_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let m_speed_lbl = gtk4::Label::new(Some(tr(loc, "指针速度：", "Speed:")));
-    m_speed_lbl.add_css_class("nd-caption");
+    m_speed_row.add_css_class("nd-row");
+    let m_speed_lbl = gtk4::Label::new(Some(tr(loc, "指针速度", "Speed")));
+    m_speed_lbl.add_css_class("nd-row-title");
+    m_speed_lbl.set_width_chars(8);
+    m_speed_lbl.set_xalign(0.0);
     let init_ms = input_cfg.borrow().mouse_accel_speed.clamp(-1.0, 1.0);
     let m_speed_adj = gtk4::Adjustment::new(init_ms, -1.0, 1.0, 0.05, 0.2, 0.0);
     let m_speed_scale = gtk4::Scale::new(gtk4::Orientation::Horizontal, Some(&m_speed_adj));
@@ -341,35 +388,78 @@ pub(super) fn build_input_settings_card(
     set_pointer(&m_speed_scale);
     let m_speed_ro = gtk4::Label::new(Some(&format!("{init_ms:+.2}")));
     m_speed_ro.add_css_class("nd-metric-sm");
+    m_speed_ro.add_css_class("nd-tabular");
+    m_speed_ro.set_width_chars(5);
+    m_speed_ro.set_xalign(1.0);
     m_speed_row.append(&m_speed_lbl);
     m_speed_row.append(&m_speed_scale);
     m_speed_row.append(&m_speed_ro);
+    mouse_list.append(&m_speed_row);
 
-    let m_opts_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let m_profile_row = build_list_row(
+        None,
+        tr(loc, "加速曲线", "Accel Profile"),
+        None,
+        false,
+    );
     let is_flat = input_cfg.borrow().mouse_accel_profile == "flat";
-    let m_flat_btn = make_pill_button(tr(loc, "原始无加速", "Flat Profile"), is_flat);
-    let m_adap_btn = make_pill_button(tr(loc, "自适应加速", "Adaptive"), !is_flat);
-    let m_nat_lbl = gtk4::Label::new(Some(tr(loc, "自然滚动", "Natural Scroll")));
-    m_nat_lbl.add_css_class("nd-caption");
+    let accel_opts: [(bool, &str, Option<&str>); 2] = [
+        (
+            true,
+            tr(loc, "无加速", "Flat"),
+            Some(tr(
+                loc,
+                "原始 1:1 无加速度曲线（适合 FPS 游戏）",
+                "Raw 1:1 flat pointer response without acceleration",
+            )),
+        ),
+        (
+            false,
+            tr(loc, "自适应", "Adaptive"),
+            Some(tr(
+                loc,
+                "按移动速度平滑动态加速指针",
+                "Dynamically accelerate pointer movement based on speed",
+            )),
+        ),
+    ];
+    let m_accel_seg = {
+        let cfg = Rc::clone(&input_cfg);
+        build_segmented(&accel_opts, is_flat, move |flat| {
+            cfg.borrow_mut().mouse_accel_profile = if flat { "flat" } else { "adaptive" }.into();
+        })
+    };
+    m_profile_row.trailing.append(&m_accel_seg.container);
+    mouse_list.append(&m_profile_row.root);
+
+    let m_nat_row = build_list_row(
+        None,
+        tr(loc, "自然滚动", "Natural Scroll"),
+        None,
+        false,
+    );
     let m_nat_sw = gtk4::Switch::builder()
         .active(input_cfg.borrow().mouse_natural_scroll)
         .valign(gtk4::Align::Center)
         .build();
-    m_nat_sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[m_nat_lbl.upcast_ref()])]);
+    m_nat_sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+        m_nat_row.title.upcast_ref(),
+    ])]);
     m_nat_sw.set_tooltip_text(Some(tr(
         loc,
         "反转外接鼠标滚轮方向",
         "Reverse physical mouse wheel scroll direction",
     )));
     set_pointer(&m_nat_sw);
-    m_opts_row.append(&m_flat_btn);
-    m_opts_row.append(&m_adap_btn);
-    m_opts_row.append(&m_nat_lbl);
-    m_opts_row.append(&m_nat_sw);
+    m_nat_row.trailing.append(&m_nat_sw);
+    mouse_list.append(&m_nat_row.root);
 
-    let cur_hide_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let cur_hide_lbl = gtk4::Label::new(Some(tr(loc, "静止隐藏光标：", "Hide Cursor:")));
-    cur_hide_lbl.add_css_class("nd-caption");
+    let cur_hide_row = build_list_row(
+        None,
+        tr(loc, "静止隐藏光标", "Hide Cursor"),
+        None,
+        false,
+    );
     let cur_hide_choices = [
         tr(loc, "从不隐藏", "Never"),
         tr(loc, "3 秒后隐藏", "After 3 Seconds"),
@@ -390,12 +480,15 @@ pub(super) fn build_input_settings_card(
         "Hide inactive cursor delay",
     ))]);
     set_pointer(&cur_hide_dd);
-    cur_hide_row.append(&cur_hide_lbl);
-    cur_hide_row.append(&cur_hide_dd);
+    cur_hide_row.trailing.append(&cur_hide_dd);
+    mouse_list.append(&cur_hide_row.root);
 
-    let warp_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let warp_lbl = gtk4::Label::new(Some(tr(loc, "聚焦跟随光标：", "Warp to Focus:")));
-    warp_lbl.add_css_class("nd-caption");
+    let warp_row = build_list_row(
+        None,
+        tr(loc, "聚焦跟随光标", "Warp to Focus"),
+        None,
+        false,
+    );
     let warp_choices = [
         tr(loc, "关闭", "Off"),
         tr(loc, "标准", "Standard"),
@@ -419,24 +512,21 @@ pub(super) fn build_input_settings_card(
         "Automatically warp pointer into newly focused windows",
     )));
     set_pointer(&warp_dd);
-    warp_row.append(&warp_lbl);
-    warp_row.append(&warp_dd);
-
-    mouse_box.append(&mouse_title);
-    mouse_box.append(&m_speed_row);
-    mouse_box.append(&m_opts_row);
-    mouse_box.append(&cur_hide_row);
-    mouse_box.append(&warp_row);
+    warp_row.trailing.append(&warp_dd);
+    mouse_list.append(&warp_row.root);
+    mouse_box.append(&mouse_list);
 
     let tp_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    tp_box.add_css_class("nd-subcard");
-    let tp_title = gtk4::Label::new(Some(tr(loc, "触控板手势设置", "Touchpad Gestures")));
-    tp_title.add_css_class("nd-nav-title");
-    tp_title.set_halign(gtk4::Align::Start);
+    tp_box.set_valign(gtk4::Align::Start);
+    tp_box.append(&build_group_label(tr(loc, "触控板手势设置", "Touchpad Gestures")));
+    let tp_list = build_list();
 
     let tp_speed_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let tp_speed_lbl = gtk4::Label::new(Some(tr(loc, "触控速度：", "Speed:")));
-    tp_speed_lbl.add_css_class("nd-caption");
+    tp_speed_row.add_css_class("nd-row");
+    let tp_speed_lbl = gtk4::Label::new(Some(tr(loc, "触控速度", "Speed")));
+    tp_speed_lbl.add_css_class("nd-row-title");
+    tp_speed_lbl.set_width_chars(8);
+    tp_speed_lbl.set_xalign(0.0);
     let init_ts = input_cfg.borrow().touchpad_accel_speed.clamp(-1.0, 1.0);
     let tp_speed_adj = gtk4::Adjustment::new(init_ts, -1.0, 1.0, 0.05, 0.2, 0.0);
     let tp_speed_scale = gtk4::Scale::new(gtk4::Orientation::Horizontal, Some(&tp_speed_adj));
@@ -454,39 +544,60 @@ pub(super) fn build_input_settings_card(
     set_pointer(&tp_speed_scale);
     let tp_speed_ro = gtk4::Label::new(Some(&format!("{init_ts:+.2}")));
     tp_speed_ro.add_css_class("nd-metric-sm");
+    tp_speed_ro.add_css_class("nd-tabular");
+    tp_speed_ro.set_width_chars(5);
+    tp_speed_ro.set_xalign(1.0);
     tp_speed_row.append(&tp_speed_lbl);
     tp_speed_row.append(&tp_speed_scale);
     tp_speed_row.append(&tp_speed_ro);
+    tp_list.append(&tp_speed_row);
 
-    let tp_opts_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let tp_tap_lbl = gtk4::Label::new(Some(tr(loc, "轻点点击", "Tap to Click")));
-    tp_tap_lbl.add_css_class("nd-caption");
+    let tp_tap_row = build_list_row(None, tr(loc, "轻点点击", "Tap to Click"), None, false);
     let tp_tap_sw = gtk4::Switch::builder()
         .active(input_cfg.borrow().touchpad_tap)
         .valign(gtk4::Align::Center)
         .build();
-    tp_tap_sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[tp_tap_lbl.upcast_ref()])]);
-    tp_tap_sw.set_tooltip_text(Some(tr(loc, "轻点触控板实现鼠标左键点击", "Tap touchpad to left-click")));
+    tp_tap_sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+        tp_tap_row.title.upcast_ref(),
+    ])]);
+    tp_tap_sw.set_tooltip_text(Some(tr(
+        loc,
+        "轻点触控板实现鼠标左键点击",
+        "Tap touchpad to left-click",
+    )));
     set_pointer(&tp_tap_sw);
+    tp_tap_row.trailing.append(&tp_tap_sw);
+    tp_list.append(&tp_tap_row.root);
 
-    let tp_dwt_lbl = gtk4::Label::new(Some(tr(loc, "打字防误触", "Disable While Typing")));
-    tp_dwt_lbl.add_css_class("nd-caption");
+    let tp_dwt_row = build_list_row(
+        None,
+        tr(loc, "打字防误触", "Disable While Typing"),
+        None,
+        false,
+    );
     let tp_dwt_sw = gtk4::Switch::builder()
         .active(input_cfg.borrow().touchpad_dwt)
         .valign(gtk4::Align::Center)
         .build();
-    tp_dwt_sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[tp_dwt_lbl.upcast_ref()])]);
-    tp_dwt_sw.set_tooltip_text(Some(tr(loc, "键盘输入期间暂时禁用触控板", "Disable touchpad while typing")));
+    tp_dwt_sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+        tp_dwt_row.title.upcast_ref(),
+    ])]);
+    tp_dwt_sw.set_tooltip_text(Some(tr(
+        loc,
+        "键盘输入期间暂时禁用触控板",
+        "Disable touchpad while typing",
+    )));
     set_pointer(&tp_dwt_sw);
+    tp_dwt_row.trailing.append(&tp_dwt_sw);
+    tp_list.append(&tp_dwt_row.root);
 
-    let tp_nat_lbl = gtk4::Label::new(Some(tr(loc, "自然滚动", "Natural")));
-    tp_nat_lbl.add_css_class("nd-caption");
+    let tp_nat_row = build_list_row(None, tr(loc, "自然滚动", "Natural Scroll"), None, false);
     let tp_nat_sw = gtk4::Switch::builder()
         .active(input_cfg.borrow().touchpad_natural_scroll)
         .valign(gtk4::Align::Center)
         .build();
     tp_nat_sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
-        tp_nat_lbl.upcast_ref(),
+        tp_nat_row.title.upcast_ref(),
     ])]);
     tp_nat_sw.set_tooltip_text(Some(tr(
         loc,
@@ -494,17 +605,10 @@ pub(super) fn build_input_settings_card(
         "Invert touchpad scrolling to natural content direction",
     )));
     set_pointer(&tp_nat_sw);
+    tp_nat_row.trailing.append(&tp_nat_sw);
+    tp_list.append(&tp_nat_row.root);
 
-    tp_opts_row.append(&tp_tap_lbl);
-    tp_opts_row.append(&tp_tap_sw);
-    tp_opts_row.append(&tp_dwt_lbl);
-    tp_opts_row.append(&tp_dwt_sw);
-    tp_opts_row.append(&tp_nat_lbl);
-    tp_opts_row.append(&tp_nat_sw);
-
-    let tp_map_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let tp_map_lbl = gtk4::Label::new(Some(tr(loc, "多指轻点映射：", "Tap Map:")));
-    tp_map_lbl.add_css_class("nd-caption");
+    let tp_map_row = build_list_row(None, tr(loc, "多指轻点映射", "Tap Map"), None, false);
     let tp_map_choices = [
         tr(loc, "默认映射", "Default Mapping"),
         tr(loc, "双指右键·三指中键", "2-Finger Right · 3-Finger Middle"),
@@ -523,13 +627,9 @@ pub(super) fn build_input_settings_card(
         "Touchpad multi-finger tap button map",
     ))]);
     set_pointer(&tp_map_dd);
-    tp_map_row.append(&tp_map_lbl);
-    tp_map_row.append(&tp_map_dd);
-
-    tp_box.append(&tp_title);
-    tp_box.append(&tp_speed_row);
-    tp_box.append(&tp_opts_row);
-    tp_box.append(&tp_map_row);
+    tp_map_row.trailing.append(&tp_map_dd);
+    tp_list.append(&tp_map_row.root);
+    tp_box.append(&tp_list);
 
     ptr_grid.attach(&mouse_box, 0, 0, 1, 1);
     ptr_grid.attach(&tp_box, 1, 0, 1, 1);
@@ -581,26 +681,6 @@ pub(super) fn build_input_settings_card(
             let v = ((sc.value() * 20.0).round() / 20.0).clamp(-1.0, 1.0);
             cfg.borrow_mut().mouse_accel_speed = v;
             ro.set_text(&format!("{v:+.2}"));
-        });
-    }
-    {
-        let cfg = Rc::clone(&input_cfg);
-        let fb = m_flat_btn.clone();
-        let ab = m_adap_btn.clone();
-        m_flat_btn.connect_clicked(move |_| {
-            cfg.borrow_mut().mouse_accel_profile = "flat".into();
-            set_pill_active(&fb, true);
-            set_pill_active(&ab, false);
-        });
-    }
-    {
-        let cfg = Rc::clone(&input_cfg);
-        let fb = m_flat_btn;
-        let ab = m_adap_btn.clone();
-        m_adap_btn.connect_clicked(move |_| {
-            cfg.borrow_mut().mouse_accel_profile = "adaptive".into();
-            set_pill_active(&fb, false);
-            set_pill_active(&ab, true);
         });
     }
     {
@@ -785,7 +865,9 @@ pub(super) fn build_connected_input_devices_card(
     actions.append(&count_badge);
     actions.append(&refresh_btn);
 
-    let list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    let list_box = build_list();
+    let initial_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    initial_row.add_css_class("nd-row");
     let initial_caption = gtk4::Label::new(Some(tr(
         loc,
         "正在读取内核输入设备列表…",
@@ -793,7 +875,8 @@ pub(super) fn build_connected_input_devices_card(
     )));
     initial_caption.add_css_class("nd-caption");
     initial_caption.set_halign(gtk4::Align::Start);
-    list_box.append(&initial_caption);
+    initial_row.append(&initial_caption);
+    list_box.append(&initial_row);
     body.append(&list_box);
 
     let probing = Rc::new(Cell::new(false));
@@ -834,7 +917,7 @@ pub(super) fn build_connected_input_devices_card(
                     clear_box_children(&list_done);
                     if devices.is_empty() {
                         let empty = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-                        empty.add_css_class("nd-subcard");
+                        empty.add_css_class("nd-row");
                         let lbl = gtk4::Label::new(Some(tr(
                             loc,
                             "未检测到可识别的键盘、鼠标、触控板、手柄或数位板设备。",
@@ -848,39 +931,34 @@ pub(super) fn build_connected_input_devices_card(
                     } else {
                         for dev in &devices {
                             let (cat_label, icon_name) = input_category_copy(dev.category, loc);
-                            let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-                            row.add_css_class("nd-subcard");
-
-                            let icon = safe_icon(Some(icon_name), "input-keyboard-symbolic");
-                            icon.set_pixel_size(18);
-                            icon.set_valign(gtk4::Align::Center);
-
-                            let col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-                            col.set_hexpand(true);
-
-                            let name_lbl = gtk4::Label::new(Some(&dev.name));
-                            name_lbl.add_css_class("nd-nav-title");
-                            name_lbl.add_css_class("nd-user-content");
-                            name_lbl.set_halign(gtk4::Align::Start);
-                            configure_ellipsize(&name_lbl, 46);
-
-                            let meta_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-                            let node_lbl = gtk4::Label::new(Some(&dev.dev_node()));
-                            node_lbl.add_css_class("nd-caption");
-                            node_lbl.add_css_class("nd-tabular");
-                            node_lbl.add_css_class("nd-user-content");
-                            meta_row.append(&node_lbl);
-
-                            if dev.vendor_id != 0 || dev.product_id != 0 {
-                                let vid_lbl = gtk4::Label::new(Some(&dev.vid_pid()));
-                                vid_lbl.add_css_class("nd-caption");
-                                vid_lbl.add_css_class("nd-tabular");
-                                vid_lbl.add_css_class("nd-user-content");
-                                meta_row.append(&vid_lbl);
+                            let meta_txt = if dev.vendor_id != 0 || dev.product_id != 0 {
+                                format!("{} · {}", dev.dev_node(), dev.vid_pid())
+                            } else {
+                                dev.dev_node()
+                            };
+                            let row = build_list_row(
+                                Some(icon_name),
+                                &dev.name,
+                                Some(&meta_txt),
+                                false,
+                            );
+                            row.title.add_css_class("nd-user-content");
+                            if let Some(ref sub) = row.subtitle {
+                                sub.add_css_class("nd-tabular");
+                                sub.add_css_class("nd-user-content");
                             }
 
-                            col.append(&name_lbl);
-                            col.append(&meta_row);
+                            if dev.is_virtual {
+                                let virt_badge =
+                                    gtk4::Label::new(Some(tr(loc, "虚拟设备", "Virtual")));
+                                set_badge_state(
+                                    &virt_badge,
+                                    BadgeKind::Warn,
+                                    tr(loc, "虚拟设备", "Virtual"),
+                                );
+                                virt_badge.set_valign(gtk4::Align::Center);
+                                row.trailing.append(&virt_badge);
+                            }
 
                             let cat_badge = gtk4::Label::new(Some(cat_label));
                             set_badge_state(&cat_badge, BadgeKind::Accent, cat_label);
@@ -891,21 +969,9 @@ pub(super) fn build_connected_input_devices_card(
                             set_badge_state(&bus_badge, BadgeKind::Neutral, bus_txt);
                             bus_badge.set_valign(gtk4::Align::Center);
 
-                            row.append(&icon);
-                            row.append(&col);
-                            if dev.is_virtual {
-                                let virt_badge = gtk4::Label::new(Some(tr(loc, "虚拟设备", "Virtual")));
-                                set_badge_state(
-                                    &virt_badge,
-                                    BadgeKind::Warn,
-                                    tr(loc, "虚拟设备", "Virtual"),
-                                );
-                                virt_badge.set_valign(gtk4::Align::Center);
-                                row.append(&virt_badge);
-                            }
-                            row.append(&cat_badge);
-                            row.append(&bus_badge);
-                            list_done.append(&row);
+                            row.trailing.append(&cat_badge);
+                            row.trailing.append(&bus_badge);
+                            list_done.append(&row.root);
                         }
                     }
 
@@ -981,57 +1047,40 @@ pub(super) fn build_fcitx5_diagnostics_card(
     actions.append(&prefs_btn);
     actions.append(&restart_btn);
 
-    // 3-column summary cells
-    let summary_grid = gtk4::Grid::builder()
-        .column_spacing(10)
-        .row_spacing(8)
-        .column_homogeneous(true)
-        .hexpand(true)
-        .build();
+    // Borderless `.nd-list` summarizing daemon state, profile group, default IM, IM chips & env
+    let diag_list = build_list();
 
-    let make_cell = |cap_txt: &str, init_val: &str| -> (gtk4::Box, gtk4::Label) {
-        let cell = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-        cell.add_css_class("nd-subcard");
-        let cap = gtk4::Label::new(Some(cap_txt));
-        cap.add_css_class("nd-caption");
-        cap.set_halign(gtk4::Align::Start);
+    let make_kv_row = |title_txt: &str, init_val: &str| -> gtk4::Label {
+        let row = build_list_row(None, title_txt, None, false);
         let val = gtk4::Label::new(Some(init_val));
-        val.add_css_class("nd-nav-title");
-        val.set_halign(gtk4::Align::Start);
-        configure_ellipsize(&val, 28);
-        cell.append(&cap);
-        cell.append(&val);
-        (cell, val)
+        val.add_css_class("nd-caption");
+        val.add_css_class("nd-tabular");
+        val.set_halign(gtk4::Align::End);
+        configure_ellipsize(&val, 32);
+        row.trailing.append(&val);
+        diag_list.append(&row.root);
+        val
     };
 
-    let (svc_cell, svc_val) = make_cell(
+    let svc_val = make_kv_row(
         tr(loc, "守护进程状态", "Daemon State"),
         tr(loc, "探测中…", "Probing…"),
     );
-    let (grp_cell, grp_val) = make_cell(
+    let grp_val = make_kv_row(
         tr(loc, "活动方案组与默认键盘", "Active Group & Layout"),
         tr(loc, "等待读取", "Pending"),
     );
-    let (def_cell, def_val) = make_cell(
+    let def_val = make_kv_row(
         tr(loc, "默认输入法引擎", "Default Input Method"),
         tr(loc, "等待读取", "Pending"),
     );
-    summary_grid.attach(&svc_cell, 0, 0, 1, 1);
-    summary_grid.attach(&grp_cell, 1, 0, 1, 1);
-    summary_grid.attach(&def_cell, 2, 0, 1, 1);
-    body.append(&summary_grid);
 
-    // Configured input methods box
-    let im_wrap = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    im_wrap.add_css_class("nd-subcard");
-    let im_hdr = gtk4::Label::new(Some(tr(
-        loc,
-        "已配置输入法方案 (~/.config/fcitx5/profile)",
-        "Configured Input Methods (~/.config/fcitx5/profile)",
-    )));
-    im_hdr.add_css_class("nd-nav-title");
-    im_hdr.set_halign(gtk4::Align::Start);
-
+    let im_row = build_list_row(
+        None,
+        tr(loc, "已配置输入法方案", "Configured Input Methods"),
+        Some("~/.config/fcitx5/profile"),
+        false,
+    );
     let im_chips = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let im_placeholder = gtk4::Label::new(Some(tr(
         loc,
@@ -1040,7 +1089,11 @@ pub(super) fn build_fcitx5_diagnostics_card(
     )));
     im_placeholder.add_css_class("nd-caption");
     im_chips.append(&im_placeholder);
+    im_row.trailing.append(&im_chips);
+    diag_list.append(&im_row.root);
 
+    let env_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    env_row.add_css_class("nd-row");
     let env_lbl = gtk4::Label::new(Some(tr(
         loc,
         "Wayland 输入协议与环境变量正在检测中…",
@@ -1050,11 +1103,10 @@ pub(super) fn build_fcitx5_diagnostics_card(
     env_lbl.set_halign(gtk4::Align::Start);
     env_lbl.set_wrap(true);
     env_lbl.set_xalign(0.0);
+    env_row.append(&env_lbl);
+    diag_list.append(&env_row);
 
-    im_wrap.append(&im_hdr);
-    im_wrap.append(&im_chips);
-    im_wrap.append(&env_lbl);
-    body.append(&im_wrap);
+    body.append(&diag_list);
 
     let busy_slot = Rc::new(Cell::new(false));
     let refresh_slot: RefreshHook = Rc::new(RefCell::new(None));

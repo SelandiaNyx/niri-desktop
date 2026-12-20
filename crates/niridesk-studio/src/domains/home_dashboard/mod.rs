@@ -43,7 +43,7 @@ pub use quick_tiles::{
     classify_timers_signal, classify_vpn_signal,
 };
 
-use crate::domains::{DomainCoordinator, build_domain_hero, create_domain_scroller};
+use crate::domains::{DomainCoordinator, build_home_header, create_domain_scroller};
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
 /// Build the `Home` overview dashboard page (`StudioTab::Home`).
@@ -56,8 +56,7 @@ pub fn build_home_dashboard_domain(
     let (scroller, page) = create_domain_scroller();
     page.add_css_class("nd-home-page");
 
-    let (hero, hero_badge) = build_domain_hero(
-        tr(loc, "系统总览", "SYSTEM OVERVIEW"),
+    let (hero, hero_badge) = build_home_header(
         tr(loc, "欢迎回来", "Welcome back"),
         tr(
             loc,

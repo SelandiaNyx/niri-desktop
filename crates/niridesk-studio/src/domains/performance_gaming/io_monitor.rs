@@ -189,11 +189,11 @@ pub fn build_net_disk_io_card(
     // Left Pane: Network RX / TX Waveform + Per-Interface Badges
     // ------------------------------------------------------------------------
     let net_pane = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    net_pane.add_css_class("nd-subcard");
+    net_pane.add_css_class("nd-tile");
 
     let net_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let net_title = gtk4::Label::new(Some(tr(loc, "网络接口吞吐", "Network Interfaces")));
-    net_title.add_css_class("nd-nav-title");
+    net_title.add_css_class("nd-row-title");
     net_title.set_halign(gtk4::Align::Start);
     net_title.set_hexpand(true);
 
@@ -258,7 +258,7 @@ pub fn build_net_disk_io_card(
     // Right Pane: Physical Disk Read / Write + IOPS Waveform + Per-Disk Badges
     // ------------------------------------------------------------------------
     let disk_pane = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    disk_pane.add_css_class("nd-subcard");
+    disk_pane.add_css_class("nd-tile");
 
     let disk_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let disk_title = gtk4::Label::new(Some(tr(
@@ -266,7 +266,7 @@ pub fn build_net_disk_io_card(
         "物理磁盘读写与 IOPS",
         "Physical Disk I/O & IOPS",
     )));
-    disk_title.add_css_class("nd-nav-title");
+    disk_title.add_css_class("nd-row-title");
     disk_title.set_halign(gtk4::Align::Start);
     disk_title.set_hexpand(true);
 

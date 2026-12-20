@@ -130,8 +130,8 @@ pub(super) fn build_desktop_modes_card(
     actions.append(&undo_btn);
 
     let grid = gtk4::Grid::builder()
-        .column_spacing(10)
-        .row_spacing(10)
+        .column_spacing(8)
+        .row_spacing(8)
         .column_homogeneous(true)
         .hexpand(true)
         .build();
@@ -146,12 +146,12 @@ pub(super) fn build_desktop_modes_card(
         row.set_valign(gtk4::Align::Center);
 
         let icon = safe_icon(Some(mode.icon_name()), mode.icon_fallback());
-        icon.set_pixel_size(18);
+        icon.set_pixel_size(16);
         icon.add_css_class("nd-quick-tile-icon");
         icon.set_valign(gtk4::Align::Center);
 
         let title = gtk4::Label::new(Some(mode.title(loc)));
-        title.add_css_class("nd-nav-title");
+        title.add_css_class("nd-row-title");
         title.set_valign(gtk4::Align::Center);
         configure_ellipsize(&title, 16);
 
@@ -159,7 +159,7 @@ pub(super) fn build_desktop_modes_card(
         row.append(&title);
 
         let btn = gtk4::Button::builder().child(&row).build();
-        btn.add_css_class("nd-pill-btn");
+        btn.add_css_class("nd-tile");
         btn.set_hexpand(true);
         btn.set_tooltip_text(Some(if ro {
             tr(loc, "只读预览模式", "Read-only preview")

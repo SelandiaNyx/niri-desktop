@@ -41,9 +41,10 @@ use super::{
     set_flow_children_unfocusable,
 };
 use crate::domains::{
-    BadgeKind, DomainCoordinator, build_section_card, clear_box_children, confirm_destructive,
-    configure_ellipsize, make_pill_button, score_search_match, set_badge_state, set_pill_active,
-    set_pointer,
+    BadgeKind, DomainCoordinator, build_disclosure, build_list, build_list_row,
+    build_section_card, clear_box_children, confirm_destructive, configure_ellipsize,
+    make_pill_button,
+    score_search_match, set_badge_state, set_pill_active, set_pointer,
 };
 use crate::i18n_helpers::format_bytes_compact;
 use crate::runtime::StudioRuntime;
@@ -187,36 +188,25 @@ pub(super) fn build_kernel_tunables_card(
     tunables_status_lbl.set_wrap(true);
     tunables_status_lbl.set_xalign(0.0);
 
-    // Row 1: Transparent Huge Pages (THP) — stacked cleanly with wrapping FlowBox for 880px `en_US`.
-    let thp_row = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    thp_row.add_css_class("nd-stream-row");
-    thp_row.set_hexpand(true);
+    // Unified 3-row borderless hairline list (eliminates 3 nested `.nd-stream-row` boxes
+    // and oversized full-width stretched buttons).
+    let tunables_list = build_list();
 
-    let thp_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-    thp_col.set_hexpand(true);
-    let thp_title = gtk4::Label::new(Some(tr(loc, "透明大页模式", "Transparent Huge Pages")));
-    thp_title.add_css_class("nd-nav-title");
-    thp_title.set_halign(gtk4::Align::Start);
-    let thp_desc = gtk4::Label::new(Some(tr(
-        loc,
-        "适合游戏与日常兼顾，避免跨核页表抖动。",
-        "Recommended madvise mode balances gaming frame pacing and memory throughput, avoiding TLB stalls.",
-    )));
-    thp_desc.add_css_class("nd-caption");
-    thp_desc.set_halign(gtk4::Align::Start);
-    thp_desc.set_wrap(true);
-    thp_desc.set_xalign(0.0);
-    thp_col.append(&thp_title);
-    thp_col.append(&thp_desc);
-
-    let thp_btn_flow = gtk4::FlowBox::builder()
-        .selection_mode(gtk4::SelectionMode::None)
-        .row_spacing(6)
-        .column_spacing(6)
-        .max_children_per_line(6)
-        .hexpand(true)
-        .build();
-    let btn_thp_madvise = make_pill_button(tr(loc, "按需推荐", "On-Demand (madvise)"), false);
+    // Row 1: Transparent Huge Pages (THP)
+    let thp_row = build_list_row(
+        None,
+        tr(loc, "透明大页模式", "Transparent Huge Pages"),
+        Some(tr(
+            loc,
+            "适合游戏与日常兼顾，避免跨核页表抖动。",
+            "Recommended madvise mode balances gaming frame pacing and memory throughput.",
+        )),
+        false,
+    );
+    let thp_seg = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
+    thp_seg.add_css_class("nd-segmented");
+    thp_seg.add_css_class("linked");
+    let btn_thp_madvise = make_pill_button(tr(loc, "按需推荐", "madvise"), false);
     let btn_thp_always = make_pill_button(tr(loc, "全局常开", "Always"), false);
     let btn_thp_never = make_pill_button(tr(loc, "已关闭", "Disabled"), false);
     for b in [&btn_thp_madvise, &btn_thp_always, &btn_thp_never] {
@@ -224,49 +214,32 @@ pub(super) fn build_kernel_tunables_card(
         if runtime.read_only_mode {
             b.set_tooltip_text(Some(ro_tip));
         }
-        thp_btn_flow.insert(b, -1);
+        thp_seg.append(b);
     }
-    set_flow_children_unfocusable(&thp_btn_flow);
-    thp_row.append(&thp_col);
-    thp_row.append(&thp_btn_flow);
-    tune_body.append(&thp_row);
+    thp_row.trailing.append(&thp_seg);
+    tunables_list.append(&thp_row.root);
 
     // Row 2: Memory & Game Mapping Presets (`vm.swappiness` & `vm.max_map_count`)
-    let vm_row = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    vm_row.add_css_class("nd-stream-row");
-    vm_row.set_hexpand(true);
-
-    let vm_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-    vm_col.set_hexpand(true);
-    let vm_title = gtk4::Label::new(Some(tr(
-        loc,
-        "内存与游戏映射预设",
-        "Memory & Game Mapping Presets",
-    )));
-    vm_title.add_css_class("nd-nav-title");
-    vm_title.set_halign(gtk4::Align::Start);
-    let vm_readout_lbl = gtk4::Label::new(Some(tr(
-        loc,
-        "正在读取当前内存映射参数…",
-        "Reading active VM mapping parameters...",
-    )));
-    vm_readout_lbl.add_css_class("nd-caption");
+    let vm_row = build_list_row(
+        None,
+        tr(loc, "内存与游戏映射预设", "Memory & Game Mapping Presets"),
+        Some(tr(
+            loc,
+            "正在读取当前内存映射参数…",
+            "Reading active VM mapping parameters...",
+        )),
+        false,
+    );
+    let vm_readout_lbl = vm_row
+        .subtitle
+        .expect("vm_row built with subtitle");
     vm_readout_lbl.add_css_class("nd-tabular");
-    vm_readout_lbl.set_halign(gtk4::Align::Start);
-    vm_readout_lbl.set_wrap(true);
-    vm_readout_lbl.set_xalign(0.0);
-    vm_col.append(&vm_title);
-    vm_col.append(&vm_readout_lbl);
 
-    let vm_btn_flow = gtk4::FlowBox::builder()
-        .selection_mode(gtk4::SelectionMode::None)
-        .row_spacing(6)
-        .column_spacing(6)
-        .max_children_per_line(6)
-        .hexpand(true)
-        .build();
-    let btn_vm_balanced = make_pill_button(tr(loc, "均衡默认", "Balanced Default"), false);
-    let btn_vm_gaming = make_pill_button(tr(loc, "游戏高映射", "Gaming High-Map"), false);
+    let vm_seg = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
+    vm_seg.add_css_class("nd-segmented");
+    vm_seg.add_css_class("linked");
+    let btn_vm_balanced = make_pill_button(tr(loc, "均衡默认", "Balanced"), false);
+    let btn_vm_gaming = make_pill_button(tr(loc, "游戏高映射", "Gaming"), false);
     btn_vm_balanced.set_tooltip_text(Some(tr(
         loc,
         "vm.swappiness=60，vm.max_map_count=262144，vm.vfs_cache_pressure=100",
@@ -282,46 +255,29 @@ pub(super) fn build_kernel_tunables_card(
         if runtime.read_only_mode {
             b.set_tooltip_text(Some(ro_tip));
         }
-        vm_btn_flow.insert(b, -1);
+        vm_seg.append(b);
     }
-    set_flow_children_unfocusable(&vm_btn_flow);
-    vm_row.append(&vm_col);
-    vm_row.append(&vm_btn_flow);
-    tune_body.append(&vm_row);
+    vm_row.trailing.append(&vm_seg);
+    tunables_list.append(&vm_row.root);
 
     // Row 3: Pacman ParallelDownloads & Color
-    let pac_row = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    pac_row.add_css_class("nd-stream-row");
-    pac_row.set_hexpand(true);
-
-    let pac_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-    pac_col.set_hexpand(true);
-    let pac_title = gtk4::Label::new(Some(tr(
-        loc,
-        "Pacman 并行下载与彩色输出",
-        "Pacman Parallel Downloads & Color",
-    )));
-    pac_title.add_css_class("nd-nav-title");
-    pac_title.set_halign(gtk4::Align::Start);
-    let pac_desc = gtk4::Label::new(Some(tr(
-        loc,
-        "完整保留全部软件源、仓库签名与注释，仅调整并行连接数与彩色输出。",
-        "Preserves all repositories, SigLevel, and comments; updates ParallelDownloads and Color in /etc/pacman.conf.",
-    )));
-    pac_desc.add_css_class("nd-caption");
-    pac_desc.set_halign(gtk4::Align::Start);
-    pac_desc.set_wrap(true);
-    pac_desc.set_xalign(0.0);
-    pac_col.append(&pac_title);
-    pac_col.append(&pac_desc);
-
-    let pac_ctrl_flow = gtk4::FlowBox::builder()
-        .selection_mode(gtk4::SelectionMode::None)
-        .row_spacing(6)
-        .column_spacing(6)
-        .max_children_per_line(10)
-        .hexpand(true)
-        .build();
+    let pac_row = build_list_row(
+        None,
+        tr(
+            loc,
+            "Pacman 并行下载与彩色输出",
+            "Pacman Parallel Downloads & Color",
+        ),
+        Some(tr(
+            loc,
+            "完整保留全部软件源、仓库签名与注释，仅调整并行连接数与彩色输出。",
+            "Preserves all repositories and comments; updates ParallelDownloads and Color.",
+        )),
+        false,
+    );
+    let pac_seg = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
+    pac_seg.add_css_class("nd-segmented");
+    pac_seg.add_css_class("linked");
     let btn_pd_5 = make_pill_button("5", false);
     let btn_pd_8 = make_pill_button("8", false);
     let btn_pd_10 = make_pill_button("10", false);
@@ -338,7 +294,7 @@ pub(super) fn build_kernel_tunables_card(
 
     let color_wrap = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     color_wrap.set_valign(gtk4::Align::Center);
-    let pac_color_lbl = gtk4::Label::new(Some(tr(loc, "彩色输出", "Color")));
+    let pac_color_lbl = gtk4::Label::new(Some(tr(loc, "彩色", "Color")));
     pac_color_lbl.add_css_class("nd-caption");
     let pac_color_switch = gtk4::Switch::new();
     pac_color_switch.set_valign(gtk4::Align::Center);
@@ -351,7 +307,9 @@ pub(super) fn build_kernel_tunables_card(
     color_wrap.append(&pac_color_lbl);
     color_wrap.append(&pac_color_switch);
 
-    let btn_apply_pac = make_pill_button(tr(loc, "应用设置", "Apply"), true);
+    let btn_apply_pac = gtk4::Button::with_label(tr(loc, "应用", "Apply"));
+    btn_apply_pac.add_css_class("nd-action-primary");
+    set_pointer(&btn_apply_pac);
     for b in [&btn_pd_5, &btn_pd_8, &btn_pd_10, &btn_apply_pac] {
         b.set_sensitive(false);
         if runtime.read_only_mode {
@@ -361,17 +319,16 @@ pub(super) fn build_kernel_tunables_card(
     pd_spin.set_sensitive(false);
     pac_color_switch.set_sensitive(false);
 
-    pac_ctrl_flow.insert(&btn_pd_5, -1);
-    pac_ctrl_flow.insert(&btn_pd_8, -1);
-    pac_ctrl_flow.insert(&btn_pd_10, -1);
-    pac_ctrl_flow.insert(&pd_spin, -1);
-    pac_ctrl_flow.insert(&color_wrap, -1);
-    pac_ctrl_flow.insert(&btn_apply_pac, -1);
-    set_flow_children_unfocusable(&pac_ctrl_flow);
+    pac_seg.append(&btn_pd_5);
+    pac_seg.append(&btn_pd_8);
+    pac_seg.append(&btn_pd_10);
+    pac_row.trailing.append(&pac_seg);
+    pac_row.trailing.append(&pd_spin);
+    pac_row.trailing.append(&color_wrap);
+    pac_row.trailing.append(&btn_apply_pac);
+    tunables_list.append(&pac_row.root);
 
-    pac_row.append(&pac_col);
-    pac_row.append(&pac_ctrl_flow);
-    tune_body.append(&pac_row);
+    tune_body.append(&tunables_list);
     tune_body.append(&tunables_status_lbl);
 
     let op_busy = Rc::new(Cell::new(false));
@@ -907,15 +864,24 @@ pub(super) fn build_kernel_modules_card(
     actions.append(&refresh_btn);
 
     // ------------------------------------------------------------------------
-    // Section 1: Isolated Drop-In Policies (Boot Auto-Load & Safety-Guarded Blacklist)
+    // Section 1: Isolated Drop-In Policies (collapsed disclosure so live modules sit above fold)
     // ------------------------------------------------------------------------
-    // Vertical stack so Auto-Load and Blacklist subcards keep full width at 880px in `en_US`.
-    let policy_stack = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+    let policy_stack = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     policy_stack.set_hexpand(true);
+    let policy_disc = build_disclosure(
+        tr(
+            loc,
+            "开机自动加载与模块黑名单策略",
+            "Boot Auto-Load & Blacklist Drop-In Policies",
+        ),
+        None,
+        false,
+        &policy_stack,
+    );
 
-    // Auto-Load subcard
-    let autoload_card = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    autoload_card.add_css_class("nd-subcard");
+    // Auto-Load inset
+    let autoload_card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    autoload_card.add_css_class("nd-inset");
 
     let autoload_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let autoload_title = gtk4::Label::new(Some(tr(
@@ -923,7 +889,7 @@ pub(super) fn build_kernel_modules_card(
         "开机自动加载模块",
         "Boot Auto-Load Modules",
     )));
-    autoload_title.add_css_class("nd-nav-title");
+    autoload_title.add_css_class("nd-row-title");
     autoload_title.set_halign(gtk4::Align::Start);
     autoload_title.set_hexpand(true);
     let autoload_count_badge = gtk4::Label::new(Some(if loc.is_zh() { "0 项" } else { "0" }));
@@ -974,9 +940,9 @@ pub(super) fn build_kernel_modules_card(
     autoload_add_row.append(&btn_add_autoload);
     autoload_card.append(&autoload_add_row);
 
-    // Blacklist subcard
-    let blacklist_card = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    blacklist_card.add_css_class("nd-subcard");
+    // Blacklist inset
+    let blacklist_card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    blacklist_card.add_css_class("nd-inset");
 
     let blacklist_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let blacklist_title = gtk4::Label::new(Some(tr(
@@ -984,7 +950,7 @@ pub(super) fn build_kernel_modules_card(
         "安全受控模块黑名单",
         "Protected Module Blacklist",
     )));
-    blacklist_title.add_css_class("nd-nav-title");
+    blacklist_title.add_css_class("nd-row-title");
     blacklist_title.set_halign(gtk4::Align::Start);
     blacklist_title.set_hexpand(true);
     let blacklist_count_badge = gtk4::Label::new(Some(if loc.is_zh() { "0 项" } else { "0" }));
@@ -1038,7 +1004,7 @@ pub(super) fn build_kernel_modules_card(
 
     policy_stack.append(&autoload_card);
     policy_stack.append(&blacklist_card);
-    body.append(&policy_stack);
+    body.append(&policy_disc);
 
     let kmod_status_lbl = gtk4::Label::new(Some(tr(
         loc,
@@ -1629,9 +1595,11 @@ pub(super) fn build_kernel_modules_card(
                 return;
             }
 
+            let mod_list = build_list();
             for (_score, m) in filtered.iter().take(MAX_RENDERED_MODULES) {
                 let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-                row.add_css_class("nd-stream-row");
+                row.add_css_class("nd-row");
+                row.add_css_class("compact");
                 row.set_hexpand(true);
 
                 let col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
@@ -1639,7 +1607,7 @@ pub(super) fn build_kernel_modules_card(
 
                 let top_line = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
                 let name_lbl = gtk4::Label::new(Some(&m.name));
-                name_lbl.add_css_class("nd-nav-title");
+                name_lbl.add_css_class("nd-row-title");
                 name_lbl.add_css_class("nd-user-content");
                 name_lbl.set_halign(gtk4::Align::Start);
                 configure_ellipsize(&name_lbl, 30);
@@ -1785,8 +1753,9 @@ pub(super) fn build_kernel_modules_card(
                 row.append(&col);
                 row.append(&btn_al);
                 row.append(&btn_bl);
-                lb.append(&row);
+                mod_list.append(&row);
             }
+            lb.append(&mod_list);
 
             if total_matches > MAX_RENDERED_MODULES {
                 let cap_note = gtk4::Label::new(Some(&if loc.is_zh() {
@@ -2335,9 +2304,11 @@ pub(super) fn build_user_env_card(
                 return;
             }
 
+            let env_list = build_list();
             for item in &list {
                 let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-                row.add_css_class("nd-stream-row");
+                row.add_css_class("nd-row");
+                row.add_css_class("compact");
                 row.set_hexpand(true);
 
                 let key_badge = gtk4::Label::new(Some(&item.key));
@@ -2452,8 +2423,9 @@ pub(super) fn build_user_env_card(
 
                 row.append(&edit_btn);
                 row.append(&del_btn);
-                lb.append(&row);
+                env_list.append(&row);
             }
+            lb.append(&env_list);
         })
     };
 

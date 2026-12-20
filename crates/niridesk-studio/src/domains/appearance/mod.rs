@@ -42,8 +42,7 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 
 use crate::domains::{
-    DomainCoordinator, SubtabSpec, build_domain_hero, build_subtab_workspace,
-    create_subtab_scroller,
+    DomainCoordinator, SubtabSpec, build_disclosure, build_domain_frame, create_subtab_scroller,
 };
 use crate::runtime::{ActiveThemeConfig, StudioInitialData, StudioRuntime};
 
@@ -82,6 +81,16 @@ pub(super) fn format_wcag_contrast_badge(ratio: f64, locale: UiLocale) -> String
     }
 }
 
+fn compact_theme_badge_label(resolved: &niridesk_design::ResolvedTheme, locale: UiLocale) -> String {
+    let raw = resolved.label(locale);
+    let short = match locale {
+        UiLocale::ZhCn => raw,
+        UiLocale::EnUs => raw.strip_prefix("NiriDesk ").unwrap_or(raw),
+    };
+    let ratio = resolved.roles.ink.contrast_ratio(resolved.roles.surface_card);
+    format!("{short} · {}", format_wcag_contrast_badge(ratio, locale))
+}
+
 impl AppearanceSyncHooks {
     fn new(hero_badge: gtk4::Label) -> Self {
         Self {
@@ -96,16 +105,9 @@ impl AppearanceSyncHooks {
     }
 
     fn apply_ui_updates(&self, cfg: &ActiveThemeConfig) {
-        let ratio = cfg
-            .resolved
-            .roles
-            .ink
-            .contrast_ratio(cfg.resolved.roles.surface_card);
-        self.hero_badge.set_text(&format!(
-            "{} · {}",
-            cfg.resolved.label(cfg.locale),
-            format_wcag_contrast_badge(ratio, cfg.locale)
-        ));
+        let badge_txt = compact_theme_badge_label(&cfg.resolved, cfg.locale);
+        self.hero_badge.set_text(&badge_txt);
+        self.hero_badge.set_tooltip_text(Some(&badge_txt));
         let callbacks: Vec<ThemeUpdater> = self.updaters.borrow().iter().cloned().collect();
         for cb in callbacks {
             cb(cfg);
@@ -162,17 +164,17 @@ pub(super) fn subtab_labels(loc: UiLocale) -> [(&'static str, &'static str, &'st
         ),
         (
             "layout",
-            tr(loc, "侧栏、语言与动效", "Rail, Language & Motion"),
+            tr(loc, "侧栏与动效", "Rail & Motion"),
             "preferences-desktop-display-symbolic",
         ),
         (
             "fonts-sync",
-            tr(loc, "字体、图标与生态同步", "Fonts, Icons & Sync"),
+            tr(loc, "字体与同步", "Fonts & Sync"),
             "preferences-desktop-font-symbolic",
         ),
         (
             "identity",
-            tr(loc, "系统身份、账户与登录", "Identity, Account & Login"),
+            tr(loc, "身份与登录", "Identity & Login"),
             "system-users-symbolic",
         ),
     ]
@@ -187,52 +189,7 @@ pub fn build_appearance_domain(
     let init_cfg = runtime.theme_state.borrow().clone();
     let loc = init_cfg.locale;
 
-    let outer_scroller = gtk4::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk4::PolicyType::Never)
-        .vscrollbar_policy(gtk4::PolicyType::Never)
-        .hexpand(true)
-        .vexpand(true)
-        .build();
-    outer_scroller.add_css_class("nd-studio-viewport");
-
-    let outer_box = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
-    outer_box.set_hexpand(true);
-    outer_box.set_vexpand(true);
-    outer_box.set_margin_top(16);
-    outer_box.set_margin_start(20);
-    outer_box.set_margin_end(20);
-
-    let outer_clamp = libadwaita::Clamp::builder()
-        .maximum_size(1180)
-        .tightening_threshold(880)
-        .hexpand(true)
-        .vexpand(true)
-        .child(&outer_box)
-        .build();
-    outer_scroller.set_child(Some(&outer_clamp));
-
-    let init_contrast = init_cfg
-        .resolved
-        .roles
-        .ink
-        .contrast_ratio(init_cfg.resolved.roles.surface_card);
-    let init_hero_badge = format!(
-        "{} · {}",
-        init_cfg.resolved.label(loc),
-        format_wcag_contrast_badge(init_contrast, loc)
-    );
-
-    let (hero, hero_badge) = build_domain_hero(
-        tr(loc, "桌面个性化", "PERSONALIZATION"),
-        tr(loc, "外观与主题", "Appearance & Themes"),
-        tr(
-            loc,
-            "定制桌面几何圆角、高对比度主题配色、侧栏停靠方向、界面语言、系统字体与图标指针主题。",
-            "Customize structural geometry, WCAG AAA themes, dock orientation, language, system fonts, icons, and cursor themes.",
-        ),
-        &init_hero_badge,
-    );
-    outer_box.append(&hero);
+    let init_hero_badge = compact_theme_badge_label(&init_cfg.resolved, loc);
 
     let (themes_scroller, themes_page) = create_subtab_scroller();
     let (layout_scroller, layout_page) = create_subtab_scroller();
@@ -266,9 +223,10 @@ pub fn build_appearance_domain(
             identity_scroller.clone().upcast::<gtk4::Widget>(),
         ),
     ];
-    let pane = build_subtab_workspace(&subtabs);
-    coord.bind_stack_motion(&pane.stack);
-    outer_box.append(&pane.container);
+    let frame = build_domain_frame(&init_hero_badge, &subtabs, coord);
+    let outer_scroller = frame.outer_scroller;
+    let pane = frame.pane;
+    let hero_badge = frame.status_badge;
 
     let hooks = AppearanceSyncHooks::new(hero_badge);
 
@@ -295,7 +253,13 @@ pub fn build_appearance_domain(
 
     let packs_sched_card =
         theme_packs_schedule::build_theme_packs_and_schedule_card(runtime, coord, &hooks, loc);
-    themes_page.append(&packs_sched_card);
+    let packs_sched_disclosure = build_disclosure(
+        tr(loc, "便携主题包与昼夜自动极性", "Theme Packs & Day/Night Schedule"),
+        None,
+        false,
+        &packs_sched_card,
+    );
+    themes_page.append(&packs_sched_disclosure);
 
     let preset_card = themes_presets::build_presets_card(runtime, coord, &hooks, loc);
     coord.register_card_in_subtab(
@@ -307,7 +271,7 @@ pub fn build_appearance_domain(
     );
     themes_page.append(&preset_card);
 
-    // Sub-tab 2 ("layout"): "appearance-shell-layout" + "appearance-stage-policy"
+    // Sub-tab 2 ("layout"): "appearance-shell-layout" + collapsible "appearance-stage-policy"
     let layout_card = shell_layout::build_shell_layout_card(runtime, initial, coord, &hooks, loc);
     coord.register_card_in_subtab(
         "appearance-shell-layout",
@@ -319,6 +283,16 @@ pub fn build_appearance_domain(
     layout_page.append(&layout_card);
 
     let stage_policy_card = stage_policy::build_stage_policy_card(runtime, coord, &hooks, loc);
+    let stage_policy_disclosure = build_disclosure(
+        tr(
+            loc,
+            "高级：渲染引擎与常驻内存策略",
+            "Advanced: Stage Engine & Residence Policy",
+        ),
+        Some(init_cfg.stage_ui_residence.label(loc)),
+        false,
+        &stage_policy_card,
+    );
     coord.register_card_in_subtab(
         "appearance-stage-policy",
         &pane.switch_to,
@@ -326,7 +300,7 @@ pub fn build_appearance_domain(
         &layout_scroller,
         &stage_policy_card,
     );
-    layout_page.append(&stage_policy_card);
+    layout_page.append(&stage_policy_disclosure);
 
     // Sub-tab 3 ("fonts-sync"): "appearance-fonts-themes" + "appearance-ecosystem"
     let fonts_themes_card = fonts_sync::build_fonts_themes_card(runtime, coord, loc);

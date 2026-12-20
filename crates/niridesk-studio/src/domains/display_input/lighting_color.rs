@@ -22,7 +22,10 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{BrightnessBackend, state_root_dir};
 
-use crate::domains::{BadgeKind, build_section_card, make_pill_button, set_badge_state, set_pointer};
+use crate::domains::{
+    BadgeKind, build_list, build_list_row, build_section_card, build_segmented, safe_icon,
+    set_badge_state, set_pointer,
+};
 use crate::runtime::{StudioInitialData, StudioRuntime, write_json_atomic};
 
 /// Format the localized backend status badge text for `BrightnessBackend`.
@@ -70,9 +73,16 @@ pub(super) fn build_lighting_color_card(
     }
     lum_actions.append(&backend_badge);
 
+    let lum_list = build_list();
+
     let bright_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-    let bright_lbl = gtk4::Label::new(Some(tr(loc, "屏幕亮度：", "Brightness:")));
-    bright_lbl.set_width_chars(12);
+    bright_row.add_css_class("nd-row");
+    let bright_icon = safe_icon(Some("display-brightness-symbolic"), "weather-clear-symbolic");
+    bright_icon.set_pixel_size(16);
+    bright_icon.add_css_class("nd-nav-icon");
+    let bright_lbl = gtk4::Label::new(Some(tr(loc, "屏幕亮度", "Brightness")));
+    bright_lbl.add_css_class("nd-row-title");
+    bright_lbl.set_width_chars(10);
     bright_lbl.set_xalign(0.0);
 
     let bright_adj = gtk4::Adjustment::new(
@@ -113,6 +123,7 @@ pub(super) fn build_lighting_color_card(
 
     let bright_val_lbl = gtk4::Label::new(Some(&format!("{}%", initial.brightness_percent)));
     bright_val_lbl.add_css_class("nd-metric-sm");
+    bright_val_lbl.add_css_class("nd-tabular");
     bright_val_lbl.set_width_chars(5);
     bright_val_lbl.set_xalign(1.0);
 
@@ -141,37 +152,49 @@ pub(super) fn build_lighting_color_card(
         });
     }
 
+    bright_row.append(&bright_icon);
     bright_row.append(&bright_lbl);
     bright_row.append(&bright_scale);
     bright_row.append(&bright_val_lbl);
-    lum_body.append(&bright_row);
+    lum_list.append(&bright_row);
 
     let nl_state = Rc::new(RefCell::new(initial.user_state.night_light));
-    let nl_top = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-    let nl_lbl = gtk4::Label::new(Some(tr(loc, "护眼夜灯：", "Night Light:")));
-    nl_lbl.set_width_chars(12);
-    nl_lbl.set_xalign(0.0);
+    let nl_toggle_row = build_list_row(
+        Some("weather-clear-night-symbolic"),
+        tr(loc, "护眼夜灯滤镜", "Night Light Filter"),
+        Some(tr(
+            loc,
+            "开启暖色温硬件伽马过滤，降低夜间蓝光刺激",
+            "Apply warm hardware gamma tint to reduce evening blue light",
+        )),
+        false,
+    );
 
     let nl_switch = gtk4::Switch::builder()
         .active(initial.user_state.night_light.enabled)
         .valign(gtk4::Align::Center)
         .build();
-    nl_switch.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[nl_lbl.upcast_ref()])]);
+    nl_switch.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+        nl_toggle_row.title.upcast_ref(),
+    ])]);
     nl_switch.set_tooltip_text(Some(tr(
         loc,
         "开启或关闭护眼色温滤镜",
         "Toggle Kelvin warm night light filter",
     )));
     set_pointer(&nl_switch);
+    nl_toggle_row.trailing.append(&nl_switch);
+    lum_list.append(&nl_toggle_row.root);
 
-    let kelvin_adj = gtk4::Adjustment::new(
-        f64::from(initial.user_state.night_light.kelvin.clamp(2500, 6500)),
-        2500.0,
-        6500.0,
-        100.0,
-        500.0,
-        0.0,
-    );
+    let kelvin_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    kelvin_row.add_css_class("nd-row");
+    let kelvin_lbl = gtk4::Label::new(Some(tr(loc, "色温档位", "Color Temp")));
+    kelvin_lbl.add_css_class("nd-row-title");
+    kelvin_lbl.set_width_chars(10);
+    kelvin_lbl.set_xalign(0.0);
+
+    let init_kelvin = initial.user_state.night_light.kelvin.clamp(2500, 6500);
+    let kelvin_adj = gtk4::Adjustment::new(f64::from(init_kelvin), 2500.0, 6500.0, 100.0, 500.0, 0.0);
     let kelvin_scale = gtk4::Scale::new(gtk4::Orientation::Horizontal, Some(&kelvin_adj));
     kelvin_scale.add_css_class("nd-tactile-slider");
     kelvin_scale.set_draw_value(false);
@@ -189,27 +212,43 @@ pub(super) fn build_lighting_color_card(
         kelvin_scale.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
     }
 
-    let kelvin_val_lbl =
-        gtk4::Label::new(Some(&format!("{}K", initial.user_state.night_light.kelvin)));
+    let kelvin_val_lbl = gtk4::Label::new(Some(&format!("{init_kelvin}K")));
     kelvin_val_lbl.add_css_class("nd-metric-sm");
+    kelvin_val_lbl.add_css_class("nd-tabular");
     kelvin_val_lbl.set_width_chars(6);
     kelvin_val_lbl.set_xalign(1.0);
 
-    let nl_pills = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    for preset_k in [3200_u16, 4200, 5200, 6500] {
-        let kb = make_pill_button(&format!("{preset_k}K"), false);
-        kb.add_css_class("nd-tabular");
+    let kelvin_presets: [(u16, &str, &str); 4] = [
+        (3200, "3200K", tr(loc, "深夜暖琥珀色温 (3200K)", "Deep warm amber (3200K)")),
+        (4200, "4200K", tr(loc, "夜间舒适护眼色温 (4200K)", "Comfortable evening warm (4200K)")),
+        (5200, "5200K", tr(loc, "柔和自然暖色温 (5200K)", "Soft neutral warm (5200K)")),
+        (6500, "6500K", tr(loc, "标准日光白点 (6500K)", "Standard daylight white point (6500K)")),
+    ];
+    let nearest_k = kelvin_presets
+        .iter()
+        .min_by_key(|(k, _, _)| k.abs_diff(init_kelvin))
+        .map_or(4200, |(k, _, _)| *k);
+    let kelvin_opts: Vec<(u16, &str, Option<&str>)> = kelvin_presets
+        .iter()
+        .map(|&(k, lbl, tip)| (k, lbl, Some(tip)))
+        .collect();
+    let kelvin_seg = {
         let adj_c = kelvin_adj.clone();
-        kb.connect_clicked(move |_| adj_c.set_value(f64::from(preset_k)));
-        nl_pills.append(&kb);
+        build_segmented(&kelvin_opts, nearest_k, move |preset_k| {
+            adj_c.set_value(f64::from(preset_k));
+        })
+    };
+    kelvin_seg.container.add_css_class("nd-tabular");
+    if runtime.read_only_mode {
+        kelvin_seg.set_sensitive(false);
     }
 
-    nl_top.append(&nl_lbl);
-    nl_top.append(&nl_switch);
-    nl_top.append(&kelvin_scale);
-    nl_top.append(&kelvin_val_lbl);
-    nl_top.append(&nl_pills);
-    lum_body.append(&nl_top);
+    kelvin_row.append(&kelvin_lbl);
+    kelvin_row.append(&kelvin_scale);
+    kelvin_row.append(&kelvin_val_lbl);
+    kelvin_row.append(&kelvin_seg.container);
+    lum_list.append(&kelvin_row);
+    lum_body.append(&lum_list);
 
     let nl_seq = Rc::new(Cell::new(0_u64));
     let persist_nl: Rc<dyn Fn(u64)> = {
@@ -278,10 +317,14 @@ pub(super) fn build_lighting_color_card(
         let nl_ref = Rc::clone(&nl_state);
         let val_lbl = kelvin_val_lbl;
         let save = Rc::clone(&persist_nl);
+        let seg_c = kelvin_seg;
         kelvin_scale.connect_value_changed(move |sc| {
             let clamped = ((sc.value() / 50.0).round() as u16 * 50).clamp(2500, 6500);
             val_lbl.set_text(&format!("{clamped}K"));
             nl_ref.borrow_mut().kelvin = clamped;
+            if [3200, 4200, 5200, 6500].contains(&clamped) {
+                seg_c.set_active(clamped);
+            }
             save(150);
         });
     }
