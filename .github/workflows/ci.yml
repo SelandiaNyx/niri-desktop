@@ -51,7 +51,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Workspace unit & integration tests (all 13 crates)
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
       - name: Build release workspace & enforce linkage hygiene (zero libddcutil, zero GTK in stage)
         run: |
