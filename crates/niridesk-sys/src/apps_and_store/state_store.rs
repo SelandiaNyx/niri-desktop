@@ -100,6 +100,18 @@ pub struct MigratedAppearanceState {
     pub rail_show_telemetry: bool,
     #[serde(default)]
     pub custom_opacity: Option<bool>,
+    #[serde(default = "default_stage_ui_residence")]
+    pub stage_ui_residence: String,
+    #[serde(default = "default_ui_gtk_renderer")]
+    pub ui_gtk_renderer: String,
+}
+
+fn default_stage_ui_residence() -> String {
+    "balanced_resident".into()
+}
+
+fn default_ui_gtk_renderer() -> String {
+    "vulkan_first".into()
 }
 
 fn default_true_flag() -> bool {
@@ -163,6 +175,8 @@ impl Default for MigratedAppearanceState {
             rail_style: RailStyle::FloatingIslands,
             rail_show_telemetry: true,
             custom_opacity: None,
+            stage_ui_residence: default_stage_ui_residence(),
+            ui_gtk_renderer: default_ui_gtk_renderer(),
         }
     }
 }

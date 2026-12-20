@@ -51,6 +51,7 @@ pub(super) struct WallpaperWorker {
     pub(super) eof_notify: Arc<Notify>,
     pub(super) color_field_notify: Arc<Notify>,
     pub(super) stage_color_field_notify: Arc<Notify>,
+    pub(super) stage_rail_event_notify: Arc<Notify>,
     pub(super) boot_rx: oneshot::Receiver<()>,
     pub(super) boot_done: bool,
     boot_retry_left: u8,
@@ -77,6 +78,7 @@ impl WallpaperWorker {
         let eof_notify = controller.wallpaperd_eof_notifier();
         let color_field_notify = controller.wallpaperd_color_field_notifier();
         let stage_color_field_notify = controller.stage_color_field_notifier();
+        let stage_rail_event_notify = controller.stage_rail_event_notifier();
         let library = Arc::new(RwLock::new(WallpaperLibrarySnapshot::default()));
         let (boot_tx, boot_rx) = oneshot::channel::<()>();
 
@@ -102,6 +104,7 @@ impl WallpaperWorker {
             eof_notify,
             color_field_notify,
             stage_color_field_notify,
+            stage_rail_event_notify,
             boot_rx,
             boot_done: ephemeral,
             boot_retry_left: if ephemeral { 0 } else { 2 },
@@ -258,11 +261,85 @@ impl WallpaperWorker {
         self.controller.set_stage_window_adjacent(adjacent).await;
     }
 
-    pub(super) async fn sync_stage_theme(&self, req: &niridesk_ipc::stage::StageRequest) {
+    pub(super) async fn sync_stage_theme(&mut self, req: &niridesk_ipc::stage::StageRequest) {
         if self.ephemeral {
             return;
         }
         self.controller.set_stage_theme(req).await;
+    }
+
+    /// Launch (or attach to) `niridesk-stage --role full` at boot in non-ephemeral sessions so
+    /// Stage takes over the optical Spatial Rail and `niridesk-shell` can unrealize its 5 GTK4
+    /// rail islands. Failures degrade cleanly to GTK4's built-in `SpatialRailSurface`.
+    pub(super) async fn start_stage_rail_if_enabled(&mut self, edge: &str) {
+        if self.ephemeral || !self.controller.is_stage_enabled() {
+            return;
+        }
+        match self.controller.ensure_stage_rail_started(edge).await {
+            Ok(pid) => {
+                tracing::info!(pid, edge, "niridesk-stage --role full attached for optical rail");
+                let _ = self
+                    .ui_tx
+                    .send(UiEvent::StageRailStateChanged { active: true });
+            }
+            Err(err) => {
+                tracing::info!(
+                    ?err,
+                    "niridesk-stage optical rail unavailable; keeping native GTK4 SpatialRailSurface"
+                );
+            }
+        }
+    }
+
+    /// Forward buffered `StageEvent::{RailAction, NeedTrayIcon}` events onto the GTK main thread.
+    pub(super) fn on_stage_rail_events_notified(&self) {
+        for ev in self.controller.drain_stage_rail_events() {
+            match ev {
+                niridesk_sys::StageEvent::RailAction { action } => {
+                    let _ = self.ui_tx.send(UiEvent::StageRailAction(action));
+                }
+                niridesk_sys::StageEvent::NeedTrayIcon {
+                    item_id,
+                    icon_hash,
+                    target_px,
+                } => {
+                    let _ = self.ui_tx.send(UiEvent::StageNeedTrayIcon {
+                        item_id,
+                        icon_hash,
+                        target_px,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) async fn sync_stage_rail_state(&self, state: &niridesk_ipc::stage::StageRailState) {
+        if self.ephemeral {
+            return;
+        }
+        if let Err(err) = self.controller.sync_stage_rail_state(state).await {
+            tracing::debug!(?err, "failed to push SyncRailState to niridesk-stage");
+        }
+    }
+
+    pub(super) async fn upload_stage_tray_icon(
+        &self,
+        icon_hash: u64,
+        width: u16,
+        height: u16,
+        rgba_b64: String,
+    ) {
+        if self.ephemeral {
+            return;
+        }
+        if let Err(err) = self
+            .controller
+            .upload_stage_tray_icon(icon_hash, width, height, rgba_b64)
+            .await
+        {
+            tracing::debug!(?err, icon_hash, "failed to upload HiDPI tray icon to niridesk-stage");
+        }
     }
 
     /// Instant zero-latency playlist advancement when `niridesk-wallpaperd` pushes `VideoEof`.
@@ -358,6 +435,15 @@ impl WallpaperWorker {
 
         if advance_on_video_finish {
             self.advance_playlist_once(env).await;
+        }
+
+        if self.controller.poll_stage_rail_exited() {
+            tracing::warn!(
+                "niridesk-stage --role full exited unexpectedly; falling back to GTK4 SpatialRailSurface"
+            );
+            let _ = self
+                .ui_tx
+                .send(UiEvent::StageRailStateChanged { active: false });
         }
     }
 

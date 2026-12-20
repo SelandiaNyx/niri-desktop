@@ -53,7 +53,9 @@ use crate::ffi::gles::{
     glUniformBlockBinding, glUnmapBuffer, glUseProgram, glViewport,
 };
 use crate::ffi::image_io::DecodedRgbaImage;
+use crate::ffi::text_atlas::TextAtlas;
 use crate::layout::StageSurfaceGeometry;
+use crate::rail::{RailSceneLayout, RailUiOverlayPass, TrayIconCache};
 use crate::shaders::{
     DUAL_KAWASE_DOWN_FS, DUAL_KAWASE_UP_FS, FULLSCREEN_QUAD_VS, RAIL_OPTICAL_STAGE_FS,
     WALLPAPER_COVER_FS,
@@ -195,6 +197,7 @@ pub struct StageGpuPipeline {
     blur_up_locs: BlurLocs,
     rail_prog: GLuint,
     rail_locs: Option<RailLocs>,
+    rail_ui_overlay: Option<RailUiOverlayPass>,
 
     wallpaper_tex: GLuint,
     wallpaper_w: i32,
@@ -407,6 +410,12 @@ impl StageGpuPipeline {
 
         let color_field_fbo = unsafe { OffscreenTarget::new(SAMPLE_WIDTH as i32, SAMPLE_HEIGHT as i32) }?;
 
+        let rail_ui_overlay = if role == StageRole::Full {
+            Some(unsafe { RailUiOverlayPass::new()? })
+        } else {
+            None
+        };
+
         // Drain any stale init error so subsequent checks reflect live pipeline health.
         let init_err = unsafe { glGetError() };
         if init_err != GL_NO_ERROR {
@@ -425,6 +434,7 @@ impl StageGpuPipeline {
             blur_up_locs,
             rail_prog,
             rail_locs,
+            rail_ui_overlay,
             wallpaper_tex,
             wallpaper_w: 1,
             wallpaper_h: 1,
@@ -957,6 +967,24 @@ impl StageGpuPipeline {
         }
 
         block
+    }
+
+    /// Render the Milestone 3 optical rail UI overlay (rounded fills, 3px micro-meter bars,
+    /// hash-cached HiDPI tray icons, and Pango/Cairo LRU text atlas) on top of the optical rail.
+    pub fn render_rail_ui_overlay(
+        &mut self,
+        phys_w: i32,
+        phys_h: i32,
+        scene: &RailSceneLayout,
+        text_atlas: &mut TextAtlas,
+        tray_icons: &mut TrayIconCache,
+    ) {
+        if let Some(overlay) = self.rail_ui_overlay.as_mut() {
+            // SAFETY: Caller has the rail EGL surface current and `self.vao` is live.
+            unsafe {
+                overlay.render_overlay(self.vao, phys_w, phys_h, scene, text_atlas, tray_icons);
+            }
+        }
     }
 
     pub fn telemetry(&self) -> PipelineTelemetry {

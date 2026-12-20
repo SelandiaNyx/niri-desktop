@@ -28,6 +28,7 @@ pub mod gpu_pipeline;
 pub mod ipc_server;
 pub mod layout;
 pub mod physics;
+pub mod rail;
 pub mod self_test;
 pub mod shaders;
 pub mod wayland_host;

@@ -9,8 +9,8 @@
 `~/.config/niri` 以符号链接指向本仓库的 `niri/` 目录。Niri 26.04 会在 KDL 文件保存后自动热加载合成器配置，但为防止语法错误影响运行会话，任何手动编辑后均应运行：
 
 ```bash
-./check.sh --config         # <2s 完成 config.kdl + preview.kdl + custom-{window-rules,binds}.kdl + local.kdl + niri-greeter.kdl 校验、FileChooser=gtk;、5/5 悬浮岛规则对等、154 条键位去重、338 个 .rs / 0 Python、10 脚本 shellcheck、hostile-path systemd-analyze 及无损脚本自检矩阵
-./check.sh --tests          # clippy -D warnings + 13-crate 全工作区 902 项测试 + 全部 8 个原生组件 --self-test（lock / shell / wallpaperd / stage / greeter / capture / rgb / studio）
+./check.sh --config         # <2s 完成 config.kdl + preview.kdl + custom-{window-rules,binds}.kdl + local.kdl + niri-greeter.kdl 校验、FileChooser=gtk;、5/5 悬浮岛规则对等、154 条键位去重、347 个 .rs (340 src) / 0 Python、10 脚本 shellcheck、hostile-path systemd-analyze 及无损脚本自检矩阵
+./check.sh --tests          # clippy -D warnings + 13-crate 全工作区 916 项测试 + 全部 8 个原生组件 --self-test（lock / shell / wallpaperd / stage 9/9 / greeter / capture / rgb / studio 91 cards）
 ./control.sh clean-cache    # 清理过期 Cargo 调试构建缓存（优先 cargo-sweep --time 14，否则安全清理 target/debug 并保留 target/release）
 ./control.sh repair         # install 的等价修复别名（重建链接与用户单元并刷新渲染守护）
 ./control.sh status         # 检查全部 9 个 ~/.local/bin 软链接与源码过期状态、systemd 单元模板漂移、可选工具及系统级 cutover 状态
@@ -31,7 +31,8 @@
   niridesk-ctl night-light-toggle     # 直切夜览色温
   niridesk-ctl mode focus             # 一键桌面场景模式（focus | gaming | presentation | eco | undo）
   niridesk-ctl windows                # 直开 Omni-Ray 模糊窗口切换（Ctrl+W 关闭）
-  niridesk-ctl commands               # 直开 Omni-Ray 命令面板（21 OS 动作 + 88 Studio 设置项）
+  niridesk-ctl commands               # 直开 Omni-Ray 命令面板（21 OS 动作 + 89 Studio 设置项）
+  niridesk-ctl studio appearance --card appearance-stage-policy  # 直达 Domain 1 Phase 2 舞台驻留与 GTK4 渲染器策略卡片
   niridesk-ctl completions fish       # 生成原生 shell 补全（bash | fish | zsh；control.sh 与 PKGBUILD 自动安装）
   ```
 - **深跳直达 Studio 指定域与卡片（`OpenStudioCard`）**：

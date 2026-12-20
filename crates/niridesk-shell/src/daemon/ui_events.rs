@@ -31,6 +31,7 @@ use super::domain_pipelines::{
     handle_ai_ui_event, handle_app_or_clipboard_event, handle_media_or_capture_event,
     handle_notification_ui_event, handle_wallpaper_ui_event,
 };
+use super::stage_rail_bridge::{handle_stage_rail_action, schedule_or_cancel_eco_idle_trim};
 use super::surfaces_lifecycle::schedule_coalesced_ui_flush;
 use super::theme_engine::{ThemeUpdateParams, schedule_deferred_theme_housekeeping};
 use super::{STUDIO_APP_ID, ShellCoordinator};
@@ -71,6 +72,7 @@ fn finish_omniray_sibling_unmaps(
     for (sib_key, sib_seq, sib_win) in sibling_unmaps {
         ShellCoordinator::schedule_deferred_unmap(rc_coord, sib_key, sib_seq, sib_win);
     }
+    schedule_or_cancel_eco_idle_trim(rc_coord);
 }
 
 fn apply_perf_state_change(
@@ -88,6 +90,7 @@ fn apply_perf_state_change(
     let auto_enabled = guard.model.snapshot.perf_auto;
     let osd_p = guard.model.format_osds_for_perf();
     guard.rail.sync_from_model(&guard.model);
+    guard.sync_stage_rail_if_changed();
     if guard.is_quick_deck_open() {
         guard.quick_deck.sync_from_model(&guard.model);
     } else {
@@ -273,37 +276,47 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
                 }
                 guard.model.snapshot.rail_visible = next;
                 guard.rail.set_rail_visible_flag(next);
-                let keyed: Vec<(&'static str, gtk4::ApplicationWindow, bool)> = guard
-                    .rail
-                    .keyed_windows()
-                    .into_iter()
-                    .map(|(k, w)| (k, w.clone(), guard.rail.island_should_be_visible(k)))
-                    .collect();
                 let mut pending_unmaps: Vec<(&'static str, u64, gtk4::ApplicationWindow)> =
                     Vec::new();
-                for (key, win, should_show) in keyed {
-                    if next && should_show {
-                        guard.present_layer_surface(key, &win, KeyboardMode::None);
-                        let _ = guard.event_tx.send(DaemonEvent::SurfaceVisibilityChanged {
-                            surface: key.to_string(),
-                            visible: true,
-                        });
-                    } else if win.is_visible() {
-                        let seq = guard.prepare_retire_layer_surface(key, &win);
-                        pending_unmaps.push((key, seq, win));
-                        let _ = guard.event_tx.send(DaemonEvent::SurfaceVisibilityChanged {
-                            surface: key.to_string(),
-                            visible: false,
-                        });
-                    } else if !next {
-                        let _ = guard.event_tx.send(DaemonEvent::SurfaceVisibilityChanged {
-                            surface: key.to_string(),
-                            visible: false,
-                        });
+                if guard.stage_rail_active {
+                    guard.sync_stage_rail_if_changed();
+                    let _ = guard.event_tx.send(DaemonEvent::SurfaceVisibilityChanged {
+                        surface: "niridesk-rail".to_string(),
+                        visible: next,
+                    });
+                } else {
+                    let keyed: Vec<(&'static str, gtk4::ApplicationWindow, bool)> = guard
+                        .rail
+                        .keyed_windows()
+                        .into_iter()
+                        .map(|(k, w)| (k, w.clone(), guard.rail.island_should_be_visible(k)))
+                        .collect();
+                    for (key, win, should_show) in keyed {
+                        if next && should_show {
+                            guard.present_layer_surface(key, &win, KeyboardMode::None);
+                            let _ = guard.event_tx.send(DaemonEvent::SurfaceVisibilityChanged {
+                                surface: key.to_string(),
+                                visible: true,
+                            });
+                        } else if win.is_visible() {
+                            let seq = guard.prepare_retire_layer_surface(key, &win);
+                            pending_unmaps.push((key, seq, win));
+                            let _ = guard.event_tx.send(DaemonEvent::SurfaceVisibilityChanged {
+                                surface: key.to_string(),
+                                visible: false,
+                            });
+                        } else if !next {
+                            let _ = guard.event_tx.send(DaemonEvent::SurfaceVisibilityChanged {
+                                surface: key.to_string(),
+                                visible: false,
+                            });
+                        }
                     }
                 }
                 if next {
-                    guard.rail.sync_dynamic_offsets();
+                    if !guard.stage_rail_active {
+                        guard.rail.sync_dynamic_offsets();
+                    }
                     if !guard.model.ephemeral && guard.model.snapshot.rail_show_telemetry {
                         guard.backend.send(BackendCommand::SampleHardwareOnce);
                     }
@@ -393,6 +406,7 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
             let mut guard = rc_coord.borrow_mut();
             guard.model.snapshot.active_workspace_id = Some(u64::from(idx));
             guard.rail.sync_from_model(&guard.model);
+            guard.sync_stage_rail_if_changed();
             guard.backend.send(BackendCommand::FocusWorkspaceIndex(idx));
         }
         UiEvent::StepWorkspace(dir) => {
@@ -429,6 +443,7 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
             let clamped = pct.min(max_v);
             guard.model.snapshot.audio_volume_percent = clamped;
             guard.rail.sync_from_model(&guard.model);
+            guard.sync_stage_rail_if_changed();
             guard.quick_deck.sync_sliders_only(&guard.model);
             guard.backend.send(BackendCommand::SetVolumePercent(clamped));
         }
@@ -444,6 +459,7 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
             guard.model.snapshot.audio_volume_percent = next;
             let muted = guard.model.snapshot.audio_muted;
             guard.rail.sync_from_model(&guard.model);
+            guard.sync_stage_rail_if_changed();
             guard.quick_deck.sync_sliders_only(&guard.model);
             guard.osd.show_payload(&OsdPayload::Volume {
                 percent: next,
@@ -458,6 +474,7 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
             let pct = guard.model.snapshot.audio_volume_percent;
             let muted = guard.model.snapshot.audio_muted;
             guard.rail.sync_from_model(&guard.model);
+            guard.sync_stage_rail_if_changed();
             guard.quick_deck.sync_sliders_only(&guard.model);
             guard.osd.show_payload(&OsdPayload::Volume {
                 percent: pct,
@@ -470,6 +487,7 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
             let mut guard = rc_coord.borrow_mut();
             guard.model.snapshot.mic_muted = !guard.model.snapshot.mic_muted;
             let muted = guard.model.snapshot.mic_muted;
+            guard.sync_stage_rail_if_changed();
             guard.osd.show_payload(&OsdPayload::MicMute { muted });
             guard.backend.send(BackendCommand::ToggleMicMute);
         }
@@ -592,12 +610,14 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
             let mut guard = rc_coord.borrow_mut();
             let clamped = guard.backend.brightness.set_percent(pct);
             guard.model.snapshot.brightness_percent = clamped;
+            guard.sync_stage_rail_if_changed();
             guard.quick_deck.sync_sliders_only(&guard.model);
         }
         UiEvent::StepBrightness(delta) => {
             let mut guard = rc_coord.borrow_mut();
             let next = guard.backend.brightness.step(delta);
             guard.model.snapshot.brightness_percent = next;
+            guard.sync_stage_rail_if_changed();
             let out_name = guard.backend.brightness.output_name().map(str::to_string);
             guard.quick_deck.sync_sliders_only(&guard.model);
             guard.osd.show_payload(&OsdPayload::Brightness {
@@ -609,6 +629,7 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
             let mut guard = rc_coord.borrow_mut();
             let clamped = pct.min(100);
             guard.model.snapshot.brightness_percent = clamped;
+            guard.sync_stage_rail_if_changed();
             if guard.is_quick_deck_open() {
                 guard.quick_deck.sync_sliders_only(&guard.model);
             }
@@ -805,6 +826,7 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
                 guard.toast.clear_all();
             }
             guard.rail.sync_notification_badge_only(&guard.model);
+            guard.sync_stage_rail_if_changed();
             if guard.is_quick_deck_open() {
                 guard.quick_deck.sync_from_model(&guard.model);
             } else {
@@ -996,6 +1018,7 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
                     u32::try_from(items.len()).unwrap_or(u32::MAX);
                 guard.model.tray_items = items;
                 guard.rail_tray_dirty = true;
+                guard.stage_rail_dirty = true;
             }
             schedule_coalesced_ui_flush(rc_coord);
         }
@@ -1010,6 +1033,7 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
                 &menu_path,
                 &root,
                 guard.model.locale(),
+                guard.last_stage_tray_anchor,
             );
         }
 
@@ -1128,26 +1152,33 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
             guard.model.omni_data_gen = guard.model.omni_data_gen.wrapping_add(1);
             guard.sync_snapshot_surfaces();
             guard.rail.sync_from_model(&guard.model);
+            guard.stage_rail_dirty = true;
             if guard.is_omniray_open() && guard.omniray.current_mode() == OmniMode::Windows {
                 guard.omniray.refresh_results(&guard.model);
             }
+            drop(guard);
+            schedule_coalesced_ui_flush(rc_coord);
         }
         UiEvent::AudioUpdated(audio_snap) => {
-            let mut guard = rc_coord.borrow_mut();
-            if let Some(sink) = audio_snap.active_sink() {
-                guard.model.snapshot.audio_volume_percent = sink.volume_percent;
-                guard.model.snapshot.audio_muted = sink.muted;
+            {
+                let mut guard = rc_coord.borrow_mut();
+                if let Some(sink) = audio_snap.active_sink() {
+                    guard.model.snapshot.audio_volume_percent = sink.volume_percent;
+                    guard.model.snapshot.audio_muted = sink.muted;
+                }
+                if let Some(src) = audio_snap.active_source() {
+                    guard.model.snapshot.mic_muted = src.muted;
+                }
+                guard.model.audio = audio_snap;
+                guard.rail.sync_from_model(&guard.model);
+                guard.stage_rail_dirty = true;
+                if guard.is_quick_deck_open() {
+                    guard.quick_deck.sync_from_model(&guard.model);
+                } else {
+                    guard.quick_deck_dirty = true;
+                }
             }
-            if let Some(src) = audio_snap.active_source() {
-                guard.model.snapshot.mic_muted = src.muted;
-            }
-            guard.model.audio = audio_snap;
-            guard.rail.sync_from_model(&guard.model);
-            if guard.is_quick_deck_open() {
-                guard.quick_deck.sync_from_model(&guard.model);
-            } else {
-                guard.quick_deck_dirty = true;
-            }
+            schedule_coalesced_ui_flush(rc_coord);
         }
         UiEvent::NetworkUpdated {
             status,
@@ -1179,38 +1210,50 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
             }
         }
         UiEvent::WirelessBatteriesUpdated(wb_snap) => {
-            let mut guard = rc_coord.borrow_mut();
-            guard.model.wireless_batteries = wb_snap;
-            guard.rail.sync_from_model(&guard.model);
-            if guard.is_quick_deck_open() {
-                guard.quick_deck.sync_from_model(&guard.model);
-            } else {
-                guard.quick_deck_dirty = true;
+            {
+                let mut guard = rc_coord.borrow_mut();
+                guard.model.wireless_batteries = wb_snap;
+                guard.rail.sync_from_model(&guard.model);
+                guard.stage_rail_dirty = true;
+                if guard.is_quick_deck_open() {
+                    guard.quick_deck.sync_from_model(&guard.model);
+                } else {
+                    guard.quick_deck_dirty = true;
+                }
             }
+            schedule_coalesced_ui_flush(rc_coord);
         }
         UiEvent::MprisUpdated(track_opt) => {
-            let mut guard = rc_coord.borrow_mut();
-            guard.model.mpris = track_opt;
-            guard.rail.sync_from_model(&guard.model);
-            if guard.is_quick_deck_open() {
-                guard.quick_deck.sync_from_model(&guard.model);
-            } else {
-                guard.quick_deck_dirty = true;
+            {
+                let mut guard = rc_coord.borrow_mut();
+                guard.model.mpris = track_opt;
+                guard.rail.sync_from_model(&guard.model);
+                guard.stage_rail_dirty = true;
+                if guard.is_quick_deck_open() {
+                    guard.quick_deck.sync_from_model(&guard.model);
+                } else {
+                    guard.quick_deck_dirty = true;
+                }
             }
+            schedule_coalesced_ui_flush(rc_coord);
         }
         UiEvent::MprisPlayersUpdated(tracks) => {
             let guard = rc_coord.borrow();
             guard.quick_deck.update_mpris_players(tracks, &guard.model);
         }
         UiEvent::HardwareSampled(tele) => {
-            let mut guard = rc_coord.borrow_mut();
-            guard.model.telemetry = Some(tele);
-            guard.rail.sync_telemetry(&guard.model);
-            if guard.is_quick_deck_open() {
-                guard.quick_deck.sync_from_model(&guard.model);
-            } else {
-                guard.quick_deck_dirty = true;
+            {
+                let mut guard = rc_coord.borrow_mut();
+                guard.model.telemetry = Some(tele);
+                guard.rail.sync_telemetry(&guard.model);
+                guard.stage_rail_dirty = true;
+                if guard.is_quick_deck_open() {
+                    guard.quick_deck.sync_from_model(&guard.model);
+                } else {
+                    guard.quick_deck_dirty = true;
+                }
             }
+            schedule_coalesced_ui_flush(rc_coord);
         }
         UiEvent::WaylandClipboardCaptured { mime_type, bytes } => {
             rc_coord
@@ -1297,6 +1340,7 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
                 }
             }
             guard.rail.sync_from_model(&guard.model);
+            guard.sync_stage_rail_if_changed();
             if guard.is_quick_deck_open() {
                 guard.quick_deck.sync_from_model(&guard.model);
             } else {
@@ -1320,6 +1364,36 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
         }
         UiEvent::MonitorsChanged => {
             rc_coord.borrow_mut().handle_monitors_changed();
+        }
+        UiEvent::StageRailStateChanged { active } => {
+            rc_coord.borrow_mut().handle_stage_rail_lifecycle(active);
+        }
+        UiEvent::StageRailAction(action) => {
+            handle_stage_rail_action(rc_coord, action);
+        }
+        UiEvent::StageNeedTrayIcon {
+            item_id,
+            icon_hash,
+            target_px,
+        } => {
+            rc_coord
+                .borrow_mut()
+                .handle_stage_need_tray_icon(&item_id, icon_hash, target_px);
+        }
+        UiEvent::SetStageUiResidencePolicy(policy) => {
+            {
+                let mut guard = rc_coord.borrow_mut();
+                guard.residence_policy = policy;
+                guard.model.user_state.appearance.stage_ui_residence =
+                    policy.as_str().to_string();
+                if !guard.model.ephemeral {
+                    let app_path = niridesk_sys::AppearanceConfigFile::default_path();
+                    let mut app_cfg = niridesk_sys::AppearanceConfigFile::load_from(&app_path);
+                    app_cfg.stage_ui_residence = policy.as_str().to_string();
+                    let _ = app_cfg.save_to(&app_path);
+                }
+            }
+            schedule_or_cancel_eco_idle_trim(rc_coord);
         }
     }
 }

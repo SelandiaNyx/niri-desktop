@@ -185,6 +185,15 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         },
         StaticCardSpec {
             tab: StudioTab::Appearance,
+            card_id: "appearance-stage-policy",
+            zh: "渲染引擎与常驻内存策略",
+            en: "Stage Engine & UI Residence Policy",
+            sub_zh: "调节桌面面板常驻均衡、按需节能、极速预热策略以及 Vulkan 或 OpenGL 渲染后端优先级",
+            sub_en: "Configure Balanced Resident, Eco On-Demand, Ultra-Low Latency, and Vulkan or OpenGL renderer preference",
+            kw: "stage rail residence balanced eco ultra low latency memory vram vulkan opengl gl gtk renderer 渲染 引擎 常驻 内存 显存 节能 极速 预热 后端",
+        },
+        StaticCardSpec {
+            tab: StudioTab::Appearance,
             card_id: "appearance-fonts-themes",
             zh: "系统字体、图标与指针主题",
             en: "System Fonts, Icons & Cursor Theme",

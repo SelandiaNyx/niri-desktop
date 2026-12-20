@@ -20,8 +20,9 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gtk4::prelude::*;
+use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use niridesk_design::tr;
-use niridesk_ipc::UiLocale;
+use niridesk_ipc::{DockEdge, UiLocale};
 use niridesk_sys::{
     SniItemSnapshot, SniItemStatus, SniScrollOrientation, TrayMenuNode, TrayMenuToggleType,
 };
@@ -30,7 +31,10 @@ use tokio::sync::mpsc::UnboundedSender;
 use super::layout_reflow::RailCellDims;
 use super::{ActiveRailPopoverSlot, present_rail_popover, retire_existing_popover};
 use crate::state::{ShellModel, UiEvent};
-use crate::surfaces::{clear_box_children, resolve_first_available_icon};
+use crate::surfaces::{
+    clear_box_children, init_layer_window, resolve_first_available_icon,
+    resolve_primary_gdk_monitor, sync_window_monitor,
+};
 
 /// Native SNI system tray pod and dynamic icon search path cache.
 pub(super) struct TraySection {
@@ -38,13 +42,14 @@ pub(super) struct TraySection {
     tray_buttons: Rc<RefCell<HashMap<String, gtk4::Button>>>,
     tray_sig: Rc<Cell<u64>>,
     added_icon_search_paths: Rc<RefCell<HashSet<PathBuf>>>,
+    standalone_menu: Rc<RefCell<Option<gtk4::Window>>>,
     ui_tx: UnboundedSender<UiEvent>,
 }
 
 struct DbusMenuRenderCtx<'a> {
     registered_id: &'a str,
     menu_path: &'a str,
-    popover: &'a gtk4::Popover,
+    on_close: Rc<dyn Fn()>,
     tx: &'a UnboundedSender<UiEvent>,
 }
 
@@ -61,6 +66,7 @@ pub(super) fn build(ui_tx: &UnboundedSender<UiEvent>) -> TraySection {
         tray_buttons: Rc::new(RefCell::new(HashMap::new())),
         tray_sig: Rc::new(Cell::new(0)),
         added_icon_search_paths: Rc::new(RefCell::new(HashSet::new())),
+        standalone_menu: Rc::new(RefCell::new(None)),
         ui_tx: ui_tx.clone(),
     }
 }
@@ -287,10 +293,11 @@ impl TraySection {
         menu_box.set_margin_start(6);
         menu_box.set_margin_end(6);
 
+        let pop_close = popover.clone();
         let ctx = DbusMenuRenderCtx {
             registered_id,
             menu_path,
-            popover: &popover,
+            on_close: Rc::new(move || pop_close.popdown()),
             tx: &self.ui_tx,
         };
         let mut added = 0usize;
@@ -304,6 +311,131 @@ impl TraySection {
 
         popover.set_child(Some(&menu_box));
         present_rail_popover(&popover, &anchor_btn, rail_window, active_popover);
+    }
+
+    /// Dismiss any transient standalone Stage tray menu window cleanly.
+    pub fn dismiss_standalone_menu(&self) {
+        if let Some(win) = self.standalone_menu.borrow_mut().take() {
+            win.set_visible(false);
+            win.close();
+        }
+    }
+
+    /// Open a lightweight transient Layer-Shell popup window for `com.canonical.dbusmenu` when
+    /// `niridesk-stage --role full` owns the optical rail (so GTK4 rail islands remain unrealized).
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_standalone_menu(
+        &self,
+        registered_id: &str,
+        menu_path: &str,
+        root: &TrayMenuNode,
+        locale: UiLocale,
+        edge: DockEdge,
+        rail_w: i32,
+        anchor_xy: Option<(i32, i32)>,
+    ) {
+        self.dismiss_standalone_menu();
+
+        let win = gtk4::Window::new();
+        win.set_decorated(false);
+        win.set_resizable(false);
+        win.add_css_class("nd-popover-surface");
+        init_layer_window(
+            &win,
+            "niridesk-tray-menu",
+            Layer::Overlay,
+            KeyboardMode::OnDemand,
+        );
+        if gtk4_layer_shell::is_supported() {
+            let mon = gdk4::Display::default().and_then(|d| resolve_primary_gdk_monitor(&d));
+            sync_window_monitor(&win, mon.as_ref());
+            let offset = rail_w + 14;
+            let (ax, ay) = anchor_xy.unwrap_or((offset, 120));
+            match edge {
+                DockEdge::Left => {
+                    win.set_anchor(Edge::Left, true);
+                    win.set_anchor(Edge::Top, true);
+                    win.set_margin(Edge::Left, offset);
+                    win.set_margin(Edge::Top, ay.clamp(16, 1600));
+                }
+                DockEdge::Right => {
+                    win.set_anchor(Edge::Right, true);
+                    win.set_anchor(Edge::Top, true);
+                    win.set_margin(Edge::Right, offset);
+                    win.set_margin(Edge::Top, ay.clamp(16, 1600));
+                }
+                DockEdge::Top => {
+                    win.set_anchor(Edge::Top, true);
+                    win.set_anchor(Edge::Left, true);
+                    win.set_margin(Edge::Top, offset);
+                    win.set_margin(Edge::Left, ax.clamp(16, 3000));
+                }
+                DockEdge::Bottom => {
+                    win.set_anchor(Edge::Bottom, true);
+                    win.set_anchor(Edge::Left, true);
+                    win.set_margin(Edge::Bottom, offset);
+                    win.set_margin(Edge::Left, ax.clamp(16, 3000));
+                }
+            }
+        }
+
+        let frame = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        frame.add_css_class("nd-quick-deck");
+        frame.set_margin_top(8);
+        frame.set_margin_bottom(8);
+        frame.set_margin_start(8);
+        frame.set_margin_end(8);
+
+        let slot_for_close = Rc::clone(&self.standalone_menu);
+        let win_for_close = win.clone();
+        let close_fn: Rc<dyn Fn()> = Rc::new(move || {
+            let matches = slot_for_close
+                .borrow()
+                .as_ref()
+                .is_some_and(|w| w == &win_for_close);
+            if matches {
+                let _ = slot_for_close.borrow_mut().take();
+            }
+            win_for_close.set_visible(false);
+            win_for_close.close();
+        });
+
+        let ctx = DbusMenuRenderCtx {
+            registered_id,
+            menu_path,
+            on_close: Rc::clone(&close_fn),
+            tx: &self.ui_tx,
+        };
+        let mut added = 0usize;
+        append_dbusmenu_children(&frame, &root.children, &ctx, 0, &mut added);
+        if added == 0 {
+            let empty = gtk4::Label::new(Some(tr(locale, "暂无可用菜单项", "No menu items")));
+            empty.add_css_class("nd-caption");
+            frame.append(&empty);
+        }
+
+        // Keyboard `Esc` dismissal + focus-loss auto-dismiss.
+        let key_ctrl = gtk4::EventControllerKey::new();
+        let close_esc = Rc::clone(&close_fn);
+        key_ctrl.connect_key_pressed(move |_, key, _, _| {
+            if key == gdk4::Key::Escape {
+                close_esc();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        win.add_controller(key_ctrl);
+
+        let close_unfocus = Rc::clone(&close_fn);
+        win.connect_is_active_notify(move |w| {
+            if !w.is_active() && w.is_visible() {
+                close_unfocus();
+            }
+        });
+
+        win.set_child(Some(&frame));
+        *self.standalone_menu.borrow_mut() = Some(win.clone());
+        win.present();
     }
 }
 
@@ -385,10 +517,10 @@ fn append_dbusmenu_children(
         let rid = ctx.registered_id.to_string();
         let mp = ctx.menu_path.to_string();
         let item_id = node.id;
-        let pop_c = ctx.popover.clone();
+        let close_c = Rc::clone(&ctx.on_close);
         let tx_c = ctx.tx.clone();
         row_btn.connect_clicked(move |_| {
-            pop_c.popdown();
+            close_c();
             let _ = tx_c.send(UiEvent::TrayMenuClick {
                 registered_id: rid.clone(),
                 menu_path: mp.clone(),

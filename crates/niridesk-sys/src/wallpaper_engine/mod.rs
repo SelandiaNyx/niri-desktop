@@ -50,8 +50,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use stage_client::{
-    StageClient, StageDisplayPrefs, StageEvent, StageRequest, StageResponse, StageRole,
-    StageSubscriber, StageWallpaperFitMode, default_stage_socket_path, is_stage_supported_image,
+    MAX_STAGE_TRAY_ICON_PX, StageClient, StageDisplayPrefs, StageEvent, StageRailAction,
+    StageRailApp, StageRailState, StageRailTrayItem, StageRailWorkspace, StageRequest,
+    StageResponse, StageRole, StageSubscriber, StageWallpaperFitMode, decode_rgba_base64,
+    default_stage_socket_path, encode_rgba_base64, is_stage_supported_image,
 };
 pub use wallpaperd_client::{
     WallpaperdClient, WallpaperdEvent, WallpaperdFitMode, WallpaperdLayer,

@@ -246,11 +246,15 @@ void main() {
     }
 
     vec3 field = squircle_sdf_grad(px - u_pills[0].xy, u_pills[0].zw, radius, squircle_p);
+    int best_pill = 0;
     for (int i = 1; i < 6; ++i) {
         if (i >= count) {
             break;
         }
         vec3 next_pill = squircle_sdf_grad(px - u_pills[i].xy, u_pills[i].zw, radius, squircle_p);
+        if (next_pill.x < field.x) {
+            best_pill = i;
+        }
         if (u_smin_k > 0.01) {
             field = smin_sdf_grad(field, next_pill, u_smin_k);
         } else if (next_pill.x < field.x) {
@@ -260,63 +264,180 @@ void main() {
 
     float d = field.x;
     vec2 normal = field.yz;
+    bool is_dark = motion_flags.y >= 0.5;
 
-    // Anti-aliased pill silhouette mask + subtle interior ambient shadow outside d > 0.
+    // Soft downward-offset Spatial Glass v2 drop shadow (matching Niri layer shadow softness).
+    vec2 sh_px = px - vec2(0.0, 3.5);
+    float d_sh = squircle_sdf_grad(sh_px - u_pills[0].xy, u_pills[0].zw, radius, squircle_p).x;
+    for (int i = 1; i < 6; ++i) {
+        if (i >= count) {
+            break;
+        }
+        d_sh = min(d_sh, squircle_sdf_grad(sh_px - u_pills[i].xy, u_pills[i].zw, radius, squircle_p).x);
+    }
+    float shadow_peak = is_dark ? 0.28 : 0.13;
+    float shadow_alpha = smoothstep(14.0, 0.0, max(d_sh, 0.0)) * exp(-max(d_sh, 0.0) * 0.24) * shadow_peak;
+
+    // Anti-aliased pill silhouette mask.
     float mask = 1.0 - smoothstep(-0.75, 0.75, d);
-    float shadow_alpha = (1.0 - mask) * exp(-max(d, 0.0) * 0.22) * 0.20 * (1.0 - motion_flags.y * 0.25);
-
     if (mask <= 0.001) {
         frag_color = vec4(0.0, 0.0, 0.0, shadow_alpha);
         return;
     }
 
+    // Per-island normalized vertical coordinate [0 = top edge, 1 = bottom edge] for glass sheen.
+    vec4 pill_box = u_pills[best_pill];
+    float local_y = clamp((px.y - (pill_box.y - pill_box.w)) / max(pill_box.w * 2.0, 1.0), 0.0, 1.0);
+
     // Zero center distortion: refraction is strictly confined to the narrow bevel band.
-    float refract_band = max(bevel_w * 6.0, 6.0);
+    float refract_band = max(bevel_w * 5.0, 5.0);
     float bevel_profile = smoothstep(refract_band, 0.0, -d);
     float snell_ratio = clamp(1.0 - 1.0 / ior, 0.0, 0.65);
     vec2 offset_px = normal * (eff_refract_px * snell_ratio * bevel_profile);
     vec2 offset_uv = offset_px / res;
 
-    // Chromatic micro-dispersion strictly coupled to effective refraction (0 when adaptive_fade == 0).
+    // Subtle bevel optical refraction strictly coupled to adaptive_fade (0 when window_adjacent).
     float disp_scale = 0.08 * adaptive_fade;
     vec2 base_uv = clamp(v_uv + offset_uv, vec2(0.0), vec2(1.0));
     vec2 r_uv = clamp(v_uv + offset_uv * (1.0 + disp_scale), vec2(0.0), vec2(1.0));
     vec2 b_uv = clamp(v_uv + offset_uv * (1.0 - disp_scale), vec2(0.0), vec2(1.0));
-
     vec3 refracted = vec3(
         texture(u_blur_tex, r_uv).r,
         texture(u_blur_tex, base_uv).g,
         texture(u_blur_tex, b_uv).b
     );
 
-    // Blend refracted background with contrast-safe theme glass card tint.
-    vec3 glass_rgb = mix(refracted, surface_card_rgba.rgb, glass_opacity);
+    // True translucent Spatial Glass v2 card body letting Niri's live ext_background_effect_v1
+    // window + wallpaper blur shine right through!
+    float body_alpha = clamp(glass_opacity, 0.56, 0.94);
+    vec3 glass_rgb = mix(
+        surface_card_rgba.rgb,
+        refracted,
+        bevel_profile * adaptive_fade * (is_dark ? 0.22 : 0.14)
+    );
+
+    // Spatial Glass v2 top-to-bottom specular glass sheen (mirrors gtk_css.rs `.nd-rail-island`).
+    if (is_dark) {
+        float top_sheen = smoothstep(0.42, 0.0, local_y) * 0.075 + 0.012;
+        float bot_shade = smoothstep(0.55, 1.0, local_y) * 0.045;
+        glass_rgb = clamp(glass_rgb + vec3(top_sheen) - vec3(bot_shade), vec3(0.0), vec3(1.0));
+    } else {
+        float top_sheen = smoothstep(0.46, 0.0, local_y) * 0.30 + 0.06;
+        glass_rgb = clamp(mix(glass_rgb, vec3(1.0), top_sheen), vec3(0.0), vec3(1.0));
+    }
 
     // Pointer-reactive Fresnel specular rim, attenuated cleanly by adaptive_fade.
     vec2 to_cursor = u_cursor - px;
     vec2 light_dir = normalize(to_cursor + vec2(1e-4, 1e-4));
     float cursor_dist = length(to_cursor);
-    float cursor_falloff = exp(-cursor_dist * 0.0045);
+    float cursor_falloff = exp(-cursor_dist * 0.005);
     float facing = clamp(dot(normal, light_dir) * 0.5 + 0.5, 0.0, 1.0);
-    float edge_band = smoothstep(bevel_w * 2.5, 0.0, abs(d));
+    float edge_band = smoothstep(bevel_w * 2.4, 0.0, abs(d));
     float fresnel = edge_band * pow(1.0 - abs(dot(normal, light_dir)) * 0.5, 2.0);
-    vec3 rim_glow = rim_highlight_rgba.rgb * fresnel * fresnel_strength * (0.45 + 0.55 * cursor_falloff * facing);
-
-    // Crisp 1 px structural hairline remains visible even when adaptive_fade == 0.0.
-    float hairline = 1.0 - smoothstep(0.0, bevel_w, abs(d + 0.5 * bevel_w));
-    vec3 final_rgb = mix(glass_rgb + rim_glow, border_rgba.rgb, hairline * border_rgba.a);
+    vec3 rim_glow = rim_highlight_rgba.rgb * fresnel * fresnel_strength * (0.35 + 0.65 * cursor_falloff * facing);
 
     // Subtle passive FFT energy sheen mapped along the surface major axis.
+    vec3 fft_glow = vec3(0.0);
     if (fft_scale > 0.01) {
         float axis_t = (res.y >= res.x) ? (px.y / res.y) : (px.x / res.x);
         int bin = clamp(int(axis_t * 31.0), 0, 31);
         float energy = clamp(u_fft[bin], 0.0, 1.0) * fft_scale;
         vec3 aura = mix(accent_rgba.rgb, accent_secondary_rgba.rgb, axis_t);
-        final_rgb += aura * energy * edge_band * 0.14;
+        fft_glow = aura * energy * edge_band * 0.14;
     }
 
-    float out_alpha = max(mask * max(glass_opacity, 0.90), shadow_alpha);
-    frag_color = vec4(final_rgb * mask, out_alpha);
+    // Build strictly premultiplied RGBA glass body (`0 <= rgb <= a <= 1`).
+    vec3 body_rgb = clamp(glass_rgb + rim_glow + fft_glow, vec3(0.0), vec3(1.0));
+    vec4 island = vec4(body_rgb * body_alpha, body_alpha);
+
+    // Inner 1 px top-edge specular sheen (`box-shadow: inset 0 1px 0 ...` parity — top & upper
+    // bevel only so side/bottom edges stay razor-clean without any double-border look).
+    float inner_ring = 1.0 - smoothstep(0.0, 1.0, abs(d + bevel_w + 0.45));
+    float top_bias = pow(clamp(-normal.y, 0.0, 1.0), 1.8);
+    float inner_a = inner_ring * top_bias * (is_dark ? 0.20 : 0.48);
+    vec4 inner_premul = vec4(rim_highlight_rgba.rgb * inner_a, inner_a);
+    island = inner_premul + island * (1.0 - inner_premul.a);
+
+    // Crisp 1 px structural outer hairline remains visible even when adaptive_fade == 0.0.
+    float hairline = 1.0 - smoothstep(0.0, bevel_w, abs(d + 0.5 * bevel_w));
+    float border_a = hairline * clamp(border_rgba.a * 0.72, 0.14, 0.65);
+    vec4 border_premul = vec4(border_rgba.rgb * border_a, border_a);
+    island = border_premul + island * (1.0 - border_premul.a);
+
+    // Premultiplied anti-aliased edge composited OVER the soft external drop shadow.
+    vec4 island_masked = island * mask;
+    vec4 shadow_premul = vec4(0.0, 0.0, 0.0, shadow_alpha);
+    frag_color = island_masked + shadow_premul * (1.0 - island_masked.a);
+}
+"#;
+
+/// Zero-VBO instanced-style UI quad vertex shader placing one logical pixel rectangle
+/// `u_rect = (x, y, w, h)` inside `u_resolution` with normalized UVs `u_uv_rect = (u0, v0, u1, v1)`.
+pub const UI_QUAD_VS: &str = r#"#version 320 es
+precision highp float;
+
+uniform vec4 u_rect;
+uniform vec4 u_uv_rect;
+uniform vec2 u_resolution;
+
+out vec2 v_local_px;
+out vec2 v_uv;
+
+void main() {
+    vec2 corner = vec2(
+        (gl_VertexID == 1 || gl_VertexID == 3) ? 1.0 : 0.0,
+        (gl_VertexID >= 2) ? 1.0 : 0.0
+    );
+    vec2 px = u_rect.xy + corner * u_rect.zw;
+    vec2 res = max(u_resolution, vec2(1.0));
+    vec2 ndc = vec2(
+        (px.x / res.x) * 2.0 - 1.0,
+        1.0 - (px.y / res.y) * 2.0
+    );
+    v_local_px = corner * u_rect.zw;
+    v_uv = mix(u_uv_rect.xy, u_uv_rect.zw, corner);
+    gl_Position = vec4(ndc, 0.0, 1.0);
+}
+"#;
+
+/// Anti-aliased SDF rounded rectangle fill shader for active pills, hover states, pips, and
+/// `3px` micro-meter bars (strictly zero `dFdx`/`dFdy`).
+pub const UI_ROUNDED_FILL_FS: &str = r#"#version 320 es
+precision highp float;
+
+in vec2 v_local_px;
+in vec2 v_uv;
+out vec4 frag_color;
+
+uniform vec2 u_size;
+uniform float u_radius;
+uniform vec4 u_color;
+
+void main() {
+    vec2 half_sz = max(u_size * 0.5, vec2(0.5));
+    float r = clamp(u_radius, 0.0, min(half_sz.x, half_sz.y));
+    vec2 p = abs(v_local_px - half_sz) - (half_sz - vec2(r));
+    float d = length(max(p, vec2(0.0))) + min(max(p.x, p.y), 0.0) - r;
+    float aa = 1.0 - smoothstep(-0.75, 0.75, d);
+    float a = u_color.a * aa;
+    frag_color = vec4(u_color.rgb * a, a);
+}
+"#;
+
+/// Premultiplied RGBA8 sprite shader sampling either the `512×512` `TextAtlas` or a HiDPI tray icon.
+pub const UI_SPRITE_FS: &str = r#"#version 320 es
+precision highp float;
+
+in vec2 v_local_px;
+in vec2 v_uv;
+out vec4 frag_color;
+
+uniform sampler2D u_tex;
+uniform float u_alpha;
+
+void main() {
+    vec4 s = texture(u_tex, v_uv);
+    frag_color = s * clamp(u_alpha, 0.0, 1.0);
 }
 "#;
 

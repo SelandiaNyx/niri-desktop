@@ -30,6 +30,7 @@ pub mod dynamic_remix;
 pub mod fonts_sync;
 pub mod identity_account;
 pub mod shell_layout;
+pub mod stage_policy;
 pub mod theme_packs_schedule;
 pub mod themes_presets;
 
@@ -306,7 +307,7 @@ pub fn build_appearance_domain(
     );
     themes_page.append(&preset_card);
 
-    // Sub-tab 2 ("layout"): "appearance-shell-layout"
+    // Sub-tab 2 ("layout"): "appearance-shell-layout" + "appearance-stage-policy"
     let layout_card = shell_layout::build_shell_layout_card(runtime, initial, coord, &hooks, loc);
     coord.register_card_in_subtab(
         "appearance-shell-layout",
@@ -316,6 +317,16 @@ pub fn build_appearance_domain(
         &layout_card,
     );
     layout_page.append(&layout_card);
+
+    let stage_policy_card = stage_policy::build_stage_policy_card(runtime, coord, &hooks, loc);
+    coord.register_card_in_subtab(
+        "appearance-stage-policy",
+        &pane.switch_to,
+        "layout",
+        &layout_scroller,
+        &stage_policy_card,
+    );
+    layout_page.append(&stage_policy_card);
 
     // Sub-tab 3 ("fonts-sync"): "appearance-fonts-themes" + "appearance-ecosystem"
     let fonts_themes_card = fonts_sync::build_fonts_themes_card(runtime, coord, loc);

@@ -539,6 +539,12 @@ impl ShellCoordinator {
             self.model.user_state.appearance.optical_frost_ring = app_cfg.optical_frost_ring;
             self.model.user_state.appearance.hue_nudge_deg = app_cfg.hue_nudge_deg;
             self.model.user_state.appearance.chroma_scale = app_cfg.chroma_scale;
+            self.model.user_state.appearance.stage_ui_residence = app_cfg.stage_ui_residence.clone();
+            self.model.user_state.appearance.ui_gtk_renderer = app_cfg.ui_gtk_renderer.clone();
+            self.residence_policy = niridesk_design::StageUiResidencePolicy::from_slug(
+                &app_cfg.stage_ui_residence,
+            )
+            .unwrap_or_default();
 
             ThemeUpdateParams {
                 preset: find_preset(&app_cfg.preset).map(|p| p.id.to_string()),
@@ -1084,6 +1090,7 @@ impl ShellCoordinator {
                     },
                 )));
             }
+            self.sync_stage_rail_if_changed();
             if explicit_empty_reload {
                 // Full `Super+Ctrl+R` desktop hot-reload: refresh wallpaper display prefs, Niri
                 // KDL config, performance policy, idle power timers, and installed `.desktop` apps.
@@ -1163,6 +1170,7 @@ impl ShellCoordinator {
 }
 
 pub(super) fn schedule_deferred_theme_housekeeping(rc_coord: &Rc<RefCell<ShellCoordinator>>) {
+    super::stage_rail_bridge::schedule_or_cancel_eco_idle_trim(rc_coord);
     if !rc_coord.borrow().has_pending_theme_housekeeping() {
         return;
     }

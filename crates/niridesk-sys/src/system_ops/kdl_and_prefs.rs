@@ -1105,8 +1105,19 @@ pub struct AppearanceConfigFile {
     pub rail_show_telemetry: bool,
     #[serde(default)]
     pub custom_opacity: Option<bool>,
+    #[serde(default = "default_stage_ui_residence")]
+    pub stage_ui_residence: String,
+    #[serde(default = "default_ui_gtk_renderer")]
+    pub ui_gtk_renderer: String,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+fn default_stage_ui_residence() -> String {
+    "balanced_resident".to_string()
+}
+fn default_ui_gtk_renderer() -> String {
+    "vulkan_first".to_string()
 }
 
 fn default_niridesk_preset() -> String {
@@ -1165,6 +1176,8 @@ impl Default for AppearanceConfigFile {
             rail_style: niridesk_ipc::RailStyle::FloatingIslands,
             rail_show_telemetry: true,
             custom_opacity: None,
+            stage_ui_residence: default_stage_ui_residence(),
+            ui_gtk_renderer: default_ui_gtk_renderer(),
             extra: Map::new(),
         }
     }
@@ -1194,6 +1207,34 @@ impl AppearanceConfigFile {
             .chroma_scale
             .filter(|v| v.is_finite())
             .map(|v| v.clamp(0.50, 1.35));
+        clamped.stage_ui_residence = match clamped
+            .stage_ui_residence
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "balanced_resident" | "balanced-resident" | "balanced" | "resident" => {
+                "balanced_resident".to_string()
+            }
+            "eco_on_demand" | "eco-on-demand" | "eco" | "on_demand" | "on-demand" => {
+                "eco_on_demand".to_string()
+            }
+            "ultra_low_latency" | "ultra-low-latency" | "ultra" | "prewarm" => {
+                "ultra_low_latency".to_string()
+            }
+            _ => default_stage_ui_residence(),
+        };
+        clamped.ui_gtk_renderer = match clamped
+            .ui_gtk_renderer
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "vulkan_first" | "vulkan-first" | "vulkan" => "vulkan_first".to_string(),
+            "gl_forced" | "gl-forced" | "gl" | "opengl" => "gl_forced".to_string(),
+            "auto" | "automatic" => "auto".to_string(),
+            _ => default_ui_gtk_renderer(),
+        };
         let mut bytes = serde_json::to_vec_pretty(&clamped)?;
         bytes.push(b'\n');
         atomic_write_file(path, &bytes, 0o644)?;

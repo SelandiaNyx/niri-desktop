@@ -614,6 +614,16 @@ pub(crate) const STUDIO_SETTINGS: &[StudioSettingEntry] = &[
     },
     StudioSettingEntry {
         tab: StudioTab::Appearance,
+        card_id: "appearance-stage-policy",
+        icon_name: "preferences-system-symbolic",
+        title_zh: "渲染引擎与常驻内存策略",
+        title_en: "Stage Engine & UI Residence Policy",
+        subtitle_zh: "配置面板常驻均衡、按需节能、极速预热与 Vulkan 或 OpenGL 渲染后端优先级",
+        subtitle_en: "Configure Balanced Resident, Eco On-Demand, Ultra-Low Latency, and Vulkan/OpenGL GTK4 renderer",
+        keywords: "stage residence balanced eco ultra low latency memory vulkan opengl gl gtk renderer 渲染 引擎 常驻 内存 节能 极速 预热 后端",
+    },
+    StudioSettingEntry {
+        tab: StudioTab::Appearance,
         card_id: "appearance-fonts-themes",
         icon_name: "font-x-generic-symbolic",
         title_zh: "系统字体、图标与指针主题",
@@ -1515,6 +1525,7 @@ mod tests {
 
         let expected_wave5_6 = [
             ("home-modes", StudioTab::Home),
+            ("appearance-stage-policy", StudioTab::Appearance),
             ("pkg-flatpak-sandbox", StudioTab::PackagesSecurity),
             ("pkg-live-containers", StudioTab::PackagesSecurity),
             ("pkg-mirrorlist", StudioTab::PackagesSecurity),
@@ -1533,7 +1544,7 @@ mod tests {
             let found = STUDIO_SETTINGS
                 .iter()
                 .find(|s| s.card_id == expected_id)
-                .unwrap_or_else(|| panic!("missing Wave 5-6 card_id '{expected_id}'"));
+                .unwrap_or_else(|| panic!("missing Studio parity card_id '{expected_id}'"));
             assert_eq!(
                 found.tab, expected_tab,
                 "unexpected StudioTab for '{expected_id}'"
@@ -1542,8 +1553,8 @@ mod tests {
 
         assert_eq!(
             STUDIO_SETTINGS.len(),
-            88,
-            "expected full 100% parity (88 unique Studio cards) in STUDIO_SETTINGS"
+            89,
+            "expected full 100% parity (89 unique Studio cards) in STUDIO_SETTINGS"
         );
     }
 

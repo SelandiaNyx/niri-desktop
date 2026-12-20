@@ -21,7 +21,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use niridesk_design::{ColorMode, EyeCareMode, ThemeUniformBlock, all_presets};
 use niridesk_ipc::stage::{
-    StageDisplayPrefs, StageEvent, StageRequest, StageResponse, StageRole, StageWallpaperFitMode,
+    StageDisplayPrefs, StageEvent, StageRailAction, StageRailState, StageRailTrayItem,
+    StageRequest, StageResponse, StageRole, StageWallpaperFitMode, decode_rgba_base64,
+    encode_rgba_base64,
 };
 use niridesk_wayland::dmabuf_device::{
     decode_dmabuf_dev_t, encode_dev_t_le, parse_open_drm_render_fds, resolve_render_node_in_dir,
@@ -38,8 +40,8 @@ use crate::ipc_server::StageIpcServer;
 use crate::layout::{PointerHitResult, compute_rail_layout};
 use crate::physics::{AdaptiveRefractionController, AnalyticalSpring, SpringParams};
 use crate::shaders::{
-    DUAL_KAWASE_DOWN_FS, DUAL_KAWASE_UP_FS, FULLSCREEN_QUAD_VS, RAIL_OPTICAL_STAGE_FS,
-    WALLPAPER_COVER_FS, cpu_smin, cpu_squircle_sdf_grad,
+    DUAL_KAWASE_DOWN_FS, DUAL_KAWASE_UP_FS, FULLSCREEN_QUAD_VS, RAIL_OPTICAL_STAGE_FS, UI_QUAD_VS,
+    UI_ROUNDED_FILL_FS, UI_SPRITE_FS, WALLPAPER_COVER_FS, cpu_smin, cpu_squircle_sdf_grad,
 };
 
 /// Result of one named self-test check.
@@ -99,6 +101,10 @@ pub fn run_self_test() -> Result<StageSelfTestReport, String> {
     checks.push(check_result(
         "ipc_protocol_and_image_codecs",
         check_ipc_protocol_and_image_codecs(),
+    ));
+    checks.push(check_result(
+        "text_atlas_tray_cache_and_rail_idle_0fps",
+        check_text_atlas_tray_cache_and_rail_idle(),
     ));
 
     let forbidden_libs_found = scan_proc_maps_for_forbidden_libs()?;
@@ -271,6 +277,9 @@ fn check_glsl_shaders_and_sdf() -> Result<String, String> {
         ("DUAL_KAWASE_DOWN_FS", DUAL_KAWASE_DOWN_FS),
         ("DUAL_KAWASE_UP_FS", DUAL_KAWASE_UP_FS),
         ("RAIL_OPTICAL_STAGE_FS", RAIL_OPTICAL_STAGE_FS),
+        ("UI_QUAD_VS", UI_QUAD_VS),
+        ("UI_ROUNDED_FILL_FS", UI_ROUNDED_FILL_FS),
+        ("UI_SPRITE_FS", UI_SPRITE_FS),
     ] {
         if src.contains("dFdx") || src.contains("dFdy") {
             return Err(format!("{name} uses forbidden screen-space derivatives"));
@@ -425,6 +434,11 @@ fn check_ipc_protocol_and_image_codecs() -> Result<String, String> {
         active_wallpaper: None,
         window_adjacent: false,
         adaptive_fade: 1.0,
+        wallpaper_visible: true,
+        rail_visible: true,
+        rail_style: "floating_islands".to_string(),
+        dock_edge: "left".to_string(),
+        output_scale_120: 150,
     };
     let resp_json = serde_json::to_string(&resp).map_err(|e| e.to_string())?;
     let resp_back: StageResponse = serde_json::from_str(&resp_json).map_err(|e| e.to_string())?;
@@ -471,6 +485,104 @@ fn check_ipc_protocol_and_image_codecs() -> Result<String, String> {
     ))
 }
 
+fn check_text_atlas_tray_cache_and_rail_idle() -> Result<String, String> {
+    use crate::ffi::text_atlas::{ATLAS_HEIGHT, ATLAS_WIDTH, TextAtlas};
+    use crate::rail::{StageRailController, target_icon_phys_px};
+
+    // 1. Live dlopen Pango/Cairo atlas (falls back cleanly if absent) + LRU eviction + scale reset.
+    let mut atlas = TextAtlas::new(150, 24);
+    let color = [237, 248, 248, 255];
+    let first = atlas
+        .get_or_rasterize("05:45", 13.0, true, true, color)
+        .ok_or_else(|| "TextAtlas failed to rasterize clock label".to_string())?;
+    if first.x + first.width > ATLAS_WIDTH || first.y + first.height > ATLAS_HEIGHT {
+        return Err("TextAtlas allocated out-of-bounds glyph slot".to_string());
+    }
+    let _ = atlas.drain_uploads();
+    let _hit = atlas
+        .get_or_rasterize("05:45", 13.0, true, true, color)
+        .ok_or_else(|| "TextAtlas cache hit failed".to_string())?;
+    if atlas.cache_hits != 1 || !atlas.drain_uploads().is_empty() {
+        return Err("stationary text must hit LRU cache with 0 re-uploads".to_string());
+    }
+    for i in 0..32 {
+        let _ = atlas.get_or_rasterize(&format!("{i}%"), 10.0, false, true, color);
+    }
+    if atlas.entry_count() > 24 {
+        return Err("TextAtlas exceeded max LRU capacity".to_string());
+    }
+    atlas.set_scale_120(240);
+    if atlas.entry_count() != 0 {
+        return Err("TextAtlas failed to invalidate on HiDPI scale change".to_string());
+    }
+
+    // 2. Headless fallback bitmap rasterizer check (graceful zero-dlopen degradation).
+    let mut fb = TextAtlas::new_fallback_only(120, 16);
+    if fb
+        .get_or_rasterize("ND", 12.0, true, true, color)
+        .is_none()
+    {
+        return Err("fallback bitmap rasterizer failed".to_string());
+    }
+
+    // 3. Hash-incremental HiDPI tray icon cache + base64 roundtrip + Idle 0 FPS controller.
+    let px = target_icon_phys_px(150);
+    if px != 26 {
+        return Err(format!("expected 26px physical icon target at 1.25x, got {px}"));
+    }
+    let raw_icon = vec![0xAA_u8; usize::from(px) * usize::from(px) * 4];
+    let encoded = encode_rgba_base64(&raw_icon);
+    let decoded = decode_rgba_base64(&encoded, px, px)?;
+    if decoded != raw_icon {
+        return Err("tray icon base64 round-trip mismatch".to_string());
+    }
+
+    let mut ctrl = StageRailController::new(StageEdge::Top, 150);
+    let theme = niridesk_design::default_preset().resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
+    let state = StageRailState {
+        dock_edge: "top".to_string(),
+        tray_items: vec![StageRailTrayItem {
+            item_id: ":1.1/StatusNotifierItem".to_string(),
+            label: "Fcitx5".to_string(),
+            has_menu: true,
+            icon_hash: 0xC0FFEE,
+        }],
+        ..StageRailState::default()
+    };
+    let (_geom, missing) = ctrl.apply_state(state.clone(), false);
+    if missing.len() != 1 || missing[0].target_px != 26 {
+        return Err("expected exactly 1 HiDPI NeedTrayIcon on first cache miss".to_string());
+    }
+    ctrl.icons.insert_uploaded(0xC0FFEE, px, px, decoded)?;
+    let _ = ctrl.rebuild_scene(&theme, StageEdge::Top, 3072, 1728, 4, 16);
+    if ctrl.needs_frame(false, false, false) {
+        return Err("Idle 0 FPS violated: settled rail still requested redraw".to_string());
+    }
+    let (_g2, missing2) = ctrl.apply_state(state, false);
+    if !missing2.is_empty() || ctrl.needs_frame(false, false, false) {
+        return Err("identical SyncRailState triggered spurious icon fetch or redraw".to_string());
+    }
+
+    let action_ev = StageEvent::RailAction {
+        action: StageRailAction::FocusWorkspace { idx: 2 },
+    };
+    let roundtrip: StageEvent =
+        serde_json::from_str(&serde_json::to_string(&action_ev).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    if roundtrip != action_ev {
+        return Err("StageEvent::RailAction round-trip mismatch".to_string());
+    }
+
+    let mode_str = if atlas.uses_pango_cairo() {
+        "pango+cairo_dlopen"
+    } else {
+        "bitmap_fallback"
+    };
+    Ok(format!(
+        "atlas={mode_str} lru_ok fallback_ok hidpi_icon={px}px idle_0fps=ok"
+    ))
+}
+
 fn scan_proc_maps_for_forbidden_libs() -> Result<Vec<String>, String> {
     let maps = std::fs::read_to_string("/proc/self/maps")
         .map_err(|err| format!("failed to read /proc/self/maps: {err}"))?;
@@ -505,10 +617,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn headless_self_test_suite_passes_all_8_checks() {
-        let report = run_self_test().expect("all 8 self-test checks must pass");
+    fn headless_self_test_suite_passes_all_9_checks() {
+        let report = run_self_test().expect("all 9 self-test checks must pass");
         assert!(report.ok);
-        assert_eq!(report.checks.len(), 8);
+        assert_eq!(report.checks.len(), 9);
         assert!(report.forbidden_libs_found.is_empty());
     }
 }

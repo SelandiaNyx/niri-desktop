@@ -138,6 +138,17 @@ unsafe extern "C" {
         r#type: GLenum,
         pixels: *const c_void,
     );
+    pub fn glTexSubImage2D(
+        target: GLenum,
+        level: GLint,
+        xoffset: GLint,
+        yoffset: GLint,
+        width: GLsizei,
+        height: GLsizei,
+        format: GLenum,
+        r#type: GLenum,
+        pixels: *const c_void,
+    );
     pub fn glTexParameteri(target: GLenum, pname: GLenum, param: GLint);
     pub fn glActiveTexture(texture: GLenum);
 

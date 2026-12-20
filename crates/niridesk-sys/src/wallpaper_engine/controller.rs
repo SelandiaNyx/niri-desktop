@@ -45,7 +45,10 @@ use super::state::{
     WallpaperAudioConfig, WallpaperDisplayPrefs, WallpaperEnginePrefs, WallpaperFitMode,
     WallpaperSelectionEntry, WallpaperStateFile,
 };
-use super::stage_client::{StageEvent, StageRequest, StageSession, is_stage_supported_image, to_stage_display_prefs};
+use super::stage_client::{
+    StageEvent, StageRailState, StageRequest, StageRole, StageSession, is_stage_supported_image,
+    to_stage_display_prefs,
+};
 use super::wallpaperd_client::{
     WallpaperdClient, WallpaperdEvent, WallpaperdSession,
 };
@@ -204,10 +207,64 @@ impl WallpaperBackendController {
 
     /// Forward a `StageRequest::SetTheme` or `StageRequest::SetRailEdge` message to
     /// `niridesk-stage` if currently active (best-effort no-op otherwise).
-    pub async fn set_stage_theme(&self, req: &StageRequest) {
+    pub async fn set_stage_theme(&mut self, req: &StageRequest) {
         if let Err(err) = self.stage.set_theme(req).await {
             tracing::debug!(?err, "failed to sync theme/edge to niridesk-stage");
         }
+    }
+
+    /// Override the role passed when auto-spawning `niridesk-stage` (`Full` by default).
+    pub fn set_stage_desired_role(&mut self, role: StageRole) {
+        self.stage.set_desired_role(role);
+    }
+
+    /// Return the configured role used when auto-spawning `niridesk-stage`.
+    pub fn stage_desired_role(&self) -> StageRole {
+        self.stage.desired_role()
+    }
+
+    /// Ensure `niridesk-stage --role full` is running and subscribed so it can host the optical rail.
+    pub async fn ensure_stage_rail_started(&mut self, edge: &str) -> Result<u32, WallpaperError> {
+        self.stage.ensure_rail_running(edge).await
+    }
+
+    /// Return `true` when `niridesk-stage` currently owns the optical Spatial Rail surface.
+    pub fn is_stage_rail_active(&self) -> bool {
+        self.stage.is_rail_active()
+    }
+
+    /// Return a shared [`Notify`] woken immediately on `StageEvent::{RailAction, NeedTrayIcon}`.
+    pub fn stage_rail_event_notifier(&self) -> Arc<Notify> {
+        self.stage.rail_event_notifier()
+    }
+
+    /// Drain buffered `StageEvent::{RailAction, NeedTrayIcon}` events pushed by `niridesk-stage`.
+    pub fn drain_stage_rail_events(&self) -> Vec<StageEvent> {
+        self.stage.drain_rail_events()
+    }
+
+    /// Synchronize metadata-only `StageRailState` (zero pixels) to `niridesk-stage`.
+    pub async fn sync_stage_rail_state(&self, state: &StageRailState) -> Result<(), WallpaperError> {
+        self.stage.sync_rail_state(state).await
+    }
+
+    /// Upload a HiDPI straight-RGBA8 SNI tray icon to `niridesk-stage` after `NeedTrayIcon`.
+    pub async fn upload_stage_tray_icon(
+        &self,
+        icon_hash: u64,
+        width: u16,
+        height: u16,
+        rgba_b64: String,
+    ) -> Result<(), WallpaperError> {
+        self.stage
+            .upload_tray_icon(icon_hash, width, height, rgba_b64)
+            .await
+    }
+
+    /// Detect unexpected `niridesk-stage` exit while hosting the optical rail so `niridesk-shell`
+    /// can immediately restore its GTK4 `SpatialRailSurface` fallback.
+    pub fn poll_stage_rail_exited(&mut self) -> bool {
+        self.stage.poll_rail_exited()
     }
 
     #[cfg(test)]
@@ -513,12 +570,13 @@ impl WallpaperBackendController {
         )
     }
 
-    /// Terminate any active live/stage wallpaper renderer (`niridesk-stage`, `niridesk-wallpaperd`,
-    /// `mpvpaper`, or `linux-wallpaperengine`) cleanly so a replacement renderer can take over.
+    /// Terminate any active live/stage wallpaper renderer (`niridesk-stage` wallpaper slot,
+    /// `niridesk-wallpaperd`, `mpvpaper`, or `linux-wallpaperengine`) cleanly so a replacement
+    /// renderer can take over (keeping `niridesk-stage --role full` rail alive via `ClearWallpaper`).
     pub async fn stop_external_renderer(&mut self) {
         stop_legacy_child_renderer(&mut self.active_renderer).await;
         self.wallpaperd.shutdown(true).await;
-        self.stage.shutdown(true).await;
+        self.stage.clear_wallpaper_or_shutdown(true).await;
     }
 
     /// Graceful teardown intended for `niridesk-shell` daemon exit: stops any managed legacy child
@@ -564,7 +622,7 @@ impl WallpaperBackendController {
         // Tear down any prior renderer ONLY AFTER `niridesk-wallpaperd` Load succeeds (zero black flash).
         stop_legacy_child_renderer(&mut self.active_renderer).await;
         self.wallpaperd.set_active(active_state);
-        self.stage.shutdown(false).await;
+        self.stage.clear_wallpaper_or_shutdown(false).await;
         self.record_selection(item.canonical_key.clone(), "live", preview.as_deref());
 
         Ok(WallpaperRenderAction::NativeWallpaperd {
@@ -741,7 +799,7 @@ impl WallpaperBackendController {
             )
             .await
         {
-            self.stage.shutdown(false).await;
+            self.stage.clear_wallpaper_or_shutdown(false).await;
             return Ok(action);
         }
 

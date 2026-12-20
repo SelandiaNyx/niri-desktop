@@ -583,6 +583,11 @@ mod tests {
                 active_wallpaper: None,
                 window_adjacent: false,
                 adaptive_fade: 1.0,
+                wallpaper_visible: true,
+                rail_visible: false,
+                rail_style: "floating_islands".to_string(),
+                dock_edge: "left".to_string(),
+                output_scale_120: 120,
             },
         );
 

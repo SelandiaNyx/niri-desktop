@@ -1,9 +1,13 @@
 //! Binary entrypoint for `niridesk-shell`, the unified GTK4 + `gtk4-layer-shell` desktop daemon.
 //!
 //! Parses CLI run modes (`Help`, `Version`, `SelfTest`, `RenderShowcase`, `Daemon`) and configures
-//! single-threaded pre-GTK environment invariants (`GSK_RENDERER=gl` to share one EGL context across
-//! surfaces; `GTK_A11Y=none` when the AT-SPI socket is unreachable or `--ephemeral` is active).
-//! Does NOT own surface widgets (`surfaces/`), IPC daemon loops (`daemon.rs`), or Wayland bridges.
+//! single-threaded pre-GTK environment invariants:
+//! - Honors persisted [`niridesk_design::UiGtkRendererPreference`] when `GSK_RENDERER` is unset
+//!   (`VulkanFirst` default lets GTK 4.16+ pick Vulkan first with automatic OpenGL fallback on
+//!   non-Vulkan systems; `GlForced` sets `GSK_RENDERER=gl` for driver troubleshooting).
+//! - Defaults `GTK_A11Y=none` when the AT-SPI socket is unreachable or `--ephemeral` is active.
+//!
+//! Does NOT own surface widgets (`surfaces/`), IPC daemon loops (`daemon/`), or Wayland bridges.
 
 use std::env;
 use std::fs;
@@ -11,21 +15,35 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::ExitCode;
 
+use niridesk_design::UiGtkRendererPreference;
 use niridesk_shell::{
     APP_ID, SHELL_HELP, ShellRunMode, linked_toolkit_versions, parse_shell_cli,
     run_render_showcase, run_self_test, run_shell_daemon,
 };
 
 /// Configure GTK4 runtime environment safely at single-threaded entry:
-/// 1. Default `GSK_RENDERER=gl` when unset so all 9 layer-shell surfaces share one lightweight
-///    EGL context instead of allocating 9 separate 4-image Vulkan WSI `/dmabuf:` swapchains.
+/// 1. When `GSK_RENDERER` is unset, consult persisted `appearance.json -> ui_gtk_renderer`:
+///    - `VulkanFirst` (Phase 2 default) & `Auto`: leave `GSK_RENDERER` unset so GTK 4.16+ selects
+///      Vulkan first and automatically falls back to OpenGL (`ngl`/`gl`) on machines without
+///      Vulkan drivers (`AGENTS.md` Rule 1).
+///    - `GlForced`: set `GSK_RENDERER=gl` explicitly for driver compatibility troubleshooting.
 /// 2. Default `GTK_A11Y=none` when the AT-SPI socket is unreachable or in `--ephemeral` tests
 ///    so GTK4 never emits `Gtk-CRITICAL **: Unable to connect to the accessibility bus`.
 fn configure_gtk_runtime_before_threads(ephemeral: bool) {
     if env::var_os("GSK_RENDERER").is_none() {
-        // SAFETY: Single-threaded process entry before Tokio or GTK initialization.
-        unsafe {
-            env::set_var("GSK_RENDERER", "gl");
+        let pref = if ephemeral {
+            UiGtkRendererPreference::VulkanFirst
+        } else {
+            let cfg = niridesk_sys::AppearanceConfigFile::load_from(
+                &niridesk_sys::AppearanceConfigFile::default_path(),
+            );
+            UiGtkRendererPreference::from_slug(&cfg.ui_gtk_renderer).unwrap_or_default()
+        };
+        if pref == UiGtkRendererPreference::GlForced {
+            // SAFETY: Single-threaded process entry before Tokio or GTK initialization.
+            unsafe {
+                env::set_var("GSK_RENDERER", "gl");
+            }
         }
     }
 

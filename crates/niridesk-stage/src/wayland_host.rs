@@ -33,7 +33,8 @@ use niridesk_design::{
     default_preset, find_preset, parse_dynamic_preset_id, resolve_dynamic_theme,
 };
 use niridesk_ipc::stage::{
-    StageEvent, StageRequest, StageResponse, StageRole, resolve_default_stage_socket_path,
+    StageEvent, StageRequest, StageResponse, StageRole, decode_rgba_base64,
+    resolve_default_stage_socket_path,
 };
 use niridesk_wayland::dmabuf_device::decode_dmabuf_dev_t;
 use niridesk_wayland::idle_and_effects::{
@@ -73,14 +74,25 @@ use crate::cli::{SmokeNestedOptions, StageDaemonOptions, StageEdge};
 use crate::egl_device::StageEglContext;
 use crate::ffi::image_io::{generate_procedural_wallpaper_rgba, load_static_image_rgba};
 use crate::ffi::pipewire::PipewireMonitor;
+use crate::ffi::text_atlas::{DEFAULT_MAX_ATLAS_ENTRIES, TextAtlas};
 use crate::gpu_pipeline::StageGpuPipeline;
 use crate::ipc_server::StageIpcServer;
 use crate::layout::{PointerHitResult, StageSurfaceGeometry, compute_rail_layout};
 use crate::physics::{AdaptiveRefractionController, AnalyticalSpring, SpringParams};
+use crate::rail::{
+    BTN_MIDDLE, BTN_RIGHT, StageRailController, rail_cross_thickness_px, rail_edge_margin_px,
+};
+
+const RAIL_SHADOW_PAD_PX: i32 = 14;
 
 const BTN_LEFT: u32 = 0x110;
 const SQUIRCLE_P: f32 = 4.0;
-const RAIL_NAMESPACE: &str = "niridesk-rail";
+/// Dedicated Layer-Shell namespace for Stage's single tight-edge optical rail.
+///
+/// Intentionally distinct from GTK4's `^niridesk-rail(-[a-z]+)?$` fallback namespaces so Niri's
+/// per-island `layer-rule` (`blur true` + rectangular `shadow`) never blurs or casts a box shadow
+/// across the transparent click-through gaps between Stage's 5 squircle optical glass islands.
+const RAIL_NAMESPACE: &str = "niridesk-stage-rail";
 const WALLPAPER_NAMESPACE: &str = "niridesk-wallpaper";
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -239,7 +251,8 @@ struct StageWaylandState {
     dmabuf: Option<ZwpLinuxDmabufV1>,
     seat: Option<wl_seat::WlSeat>,
     pointer: Option<wl_pointer::WlPointer>,
-    _outputs: Vec<wl_output::WlOutput>,
+    outputs: Vec<(u32, wl_output::WlOutput)>,
+    outputs_changed: bool,
 
     blur_supported: bool,
     bg_configured: bool,
@@ -254,6 +267,7 @@ struct StageWaylandState {
 
     rail_surface_id: Option<wayland_client::backend::ObjectId>,
     fractional_scale_120: u32,
+    scale_changed: bool,
 
     main_device_dev_t: Option<u64>,
     dmabuf_feedback_done: bool,
@@ -277,6 +291,8 @@ struct StageWaylandState {
     pill_clicks: u32,
     gap_clicks: u32,
     shadow_pad_clicks: u32,
+    pending_pointer_buttons: Vec<(u32, f64, f64)>,
+    pending_pointer_scrolls: Vec<(f64, f64, f64)>,
     needs_redraw: bool,
 }
 
@@ -292,7 +308,8 @@ impl StageWaylandState {
             dmabuf: None,
             seat: None,
             pointer: None,
-            _outputs: Vec::new(),
+            outputs: Vec::new(),
+            outputs_changed: false,
             blur_supported: false,
             bg_configured: false,
             bg_closed: false,
@@ -305,6 +322,7 @@ impl StageWaylandState {
             rail_closed: false,
             rail_surface_id: None,
             fractional_scale_120: 120,
+            scale_changed: false,
             main_device_dev_t: None,
             dmabuf_feedback_done: false,
             bg_frame_cb_pending: false,
@@ -324,6 +342,8 @@ impl StageWaylandState {
             pill_clicks: 0,
             gap_clicks: 0,
             shadow_pad_clicks: 0,
+            pending_pointer_buttons: Vec::new(),
+            pending_pointer_scrolls: Vec::new(),
             needs_redraw: false,
         }
     }
@@ -356,43 +376,54 @@ impl Dispatch<wl_registry::WlRegistry, ()> for StageWaylandState {
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
-        let wl_registry::Event::Global {
-            name,
-            interface,
-            version,
-        } = event
-        else {
-            return;
-        };
-        match interface.as_str() {
-            "wl_compositor" if state.compositor.is_none() => {
-                state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
-            }
-            "zwlr_layer_shell_v1" if state.layer_shell.is_none() => {
-                state.layer_shell = Some(registry.bind(name, version.min(4), qh, ()));
-            }
-            "ext_background_effect_manager_v1" if state.bg_effect_mgr.is_none() => {
-                state.bg_effect_mgr = Some(registry.bind(name, version.min(1), qh, ()));
-            }
-            "wp_fractional_scale_manager_v1" if state.fractional_mgr.is_none() => {
-                state.fractional_mgr = Some(registry.bind(name, version.min(1), qh, ()));
-            }
-            "wp_viewporter" if state.viewporter.is_none() => {
-                state.viewporter = Some(registry.bind(name, version.min(1), qh, ()));
-            }
-            "wp_presentation" if state.presentation.is_none() => {
-                state.presentation = Some(registry.bind(name, version.min(2), qh, ()));
-            }
-            "zwp_linux_dmabuf_v1" if state.dmabuf.is_none() && version >= 4 => {
-                // Bind <= v5 so `main_device` is emitted cleanly on v4/v5/v6+ compositors.
-                state.dmabuf = Some(registry.bind(name, version.min(5), qh, ()));
-            }
-            "wl_seat" if state.seat.is_none() => {
-                state.seat = Some(registry.bind(name, version.min(7), qh, ()));
-            }
-            "wl_output" => {
-                let out = registry.bind(name, version.min(4), qh, ());
-                state._outputs.push(out);
+        match event {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } => match interface.as_str() {
+                "wl_compositor" if state.compositor.is_none() => {
+                    state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                }
+                "zwlr_layer_shell_v1" if state.layer_shell.is_none() => {
+                    state.layer_shell = Some(registry.bind(name, version.min(4), qh, ()));
+                }
+                "ext_background_effect_manager_v1" if state.bg_effect_mgr.is_none() => {
+                    state.bg_effect_mgr = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "wp_fractional_scale_manager_v1" if state.fractional_mgr.is_none() => {
+                    state.fractional_mgr = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "wp_viewporter" if state.viewporter.is_none() => {
+                    state.viewporter = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "wp_presentation" if state.presentation.is_none() => {
+                    state.presentation = Some(registry.bind(name, version.min(2), qh, ()));
+                }
+                "zwp_linux_dmabuf_v1" if state.dmabuf.is_none() && version >= 4 => {
+                    // Bind <= v5 so `main_device` is emitted cleanly on v4/v5/v6+ compositors.
+                    state.dmabuf = Some(registry.bind(name, version.min(5), qh, ()));
+                }
+                "wl_seat" if state.seat.is_none() => {
+                    state.seat = Some(registry.bind(name, version.min(7), qh, ()));
+                }
+                "wl_output" => {
+                    let out = registry.bind(name, version.min(4), qh, ());
+                    state.outputs.push((name, out));
+                    state.outputs_changed = true;
+                    state.bg_needs_redraw = true;
+                    state.needs_redraw = true;
+                }
+                _ => {}
+            },
+            wl_registry::Event::GlobalRemove { name } => {
+                let before = state.outputs.len();
+                state.outputs.retain(|(n, _)| *n != name);
+                if state.outputs.len() != before {
+                    state.outputs_changed = true;
+                    state.bg_needs_redraw = true;
+                    state.needs_redraw = true;
+                }
             }
             _ => {}
         }
@@ -479,24 +510,41 @@ impl Dispatch<wl_pointer::WlPointer, ()> for StageWaylandState {
                 ..
             } => {
                 if state.pointer_on_rail
-                    && button == BTN_LEFT
                     && matches!(btn_state, WEnum::Value(wl_pointer::ButtonState::Pressed))
-                    && let Some(layout) = state.layout.as_ref()
                 {
-                    match layout.hit_test(state.cursor_x, state.cursor_y) {
-                        PointerHitResult::Pill(_) => {
-                            state.pill_clicks += 1;
-                            state.needs_redraw = true;
+                    if matches!(button, BTN_LEFT | BTN_RIGHT | BTN_MIDDLE) {
+                        state
+                            .pending_pointer_buttons
+                            .push((button, state.cursor_x, state.cursor_y));
+                    }
+                    if button == BTN_LEFT
+                        && let Some(layout) = state.layout.as_ref()
+                    {
+                        match layout.hit_test(state.cursor_x, state.cursor_y) {
+                            PointerHitResult::Pill(_) => {
+                                state.pill_clicks += 1;
+                                state.needs_redraw = true;
+                            }
+                            PointerHitResult::TransparentGap => {
+                                state.gap_clicks += 1;
+                            }
+                            PointerHitResult::ShadowPad => {
+                                state.shadow_pad_clicks += 1;
+                            }
+                            PointerHitResult::Outside => {}
                         }
-                        PointerHitResult::TransparentGap => {
-                            state.gap_clicks += 1;
-                        }
-                        PointerHitResult::ShadowPad => {
-                            state.shadow_pad_clicks += 1;
-                        }
-                        PointerHitResult::Outside => {}
                     }
                 }
+            }
+            wl_pointer::Event::Axis { axis, value, .. }
+                if state.pointer_on_rail
+                    && matches!(axis, WEnum::Value(wl_pointer::Axis::VerticalScroll))
+                    && value.is_finite()
+                    && value.abs() > 0.01 =>
+            {
+                state
+                    .pending_pointer_scrolls
+                    .push((value, state.cursor_x, state.cursor_y));
             }
             _ => {}
         }
@@ -579,6 +627,7 @@ impl Dispatch<WpFractionalScaleV1, ()> for StageWaylandState {
             && scale != state.fractional_scale_120
         {
             state.fractional_scale_120 = scale;
+            state.scale_changed = true;
             state.bg_needs_redraw = true;
             state.needs_redraw = true;
         }
@@ -1507,8 +1556,10 @@ pub fn run_daemon(opts: &StageDaemonOptions) -> Result<(), String> {
 
     let mut theme = default_preset().resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
     let mut active_edge = opts.edge;
+    let init_cross = rail_cross_thickness_px(&theme, active_edge);
+    let init_margin = rail_edge_margin_px(&theme);
     let (mut session, mut layout, _ez) =
-        setup_stage_session(opts.role, active_edge, 52, 4, 16, None)?;
+        setup_stage_session(opts.role, active_edge, init_cross, init_margin, RAIL_SHADOW_PAD_PX, None)?;
 
     let wl_display_ptr = session.conn.backend().display_ptr().cast();
     // SAFETY: `wl_display_ptr` stays alive inside `session.conn` until after EGL objects drop.
@@ -1625,6 +1676,17 @@ pub fn run_daemon(opts: &StageDaemonOptions) -> Result<(), String> {
     let mut window_adjacent = false;
     let mut fade_settling = false;
     let mut morph_spring = AnalyticalSpring::new(0.0, SpringParams::SPATIAL_GLASS);
+    let mut rail_ctrl = StageRailController::new(active_edge, session.state.fractional_scale_120);
+    let mut text_atlas = if opts.role == StageRole::Full {
+        Some(TextAtlas::new(
+            session.state.fractional_scale_120,
+            DEFAULT_MAX_ATLAS_ENTRIES,
+        ))
+    } else {
+        None
+    };
+    let mut wallpaper_visible = true;
+    let mut rail_hidden_committed = false;
     let mut last_tick = Instant::now();
     let mut bg_dirty = false;
     let mut rail_dirty = opts.role == StageRole::Full;
@@ -1651,6 +1713,11 @@ pub fn run_daemon(opts: &StageDaemonOptions) -> Result<(), String> {
                             active_wallpaper: active_wallpaper.clone(),
                             window_adjacent,
                             adaptive_fade: adaptive_ctrl.fade_factor(),
+                            wallpaper_visible,
+                            rail_visible: opts.role == StageRole::Full && rail_ctrl.rail_visible(),
+                            rail_style: rail_ctrl.rail_style().to_string(),
+                            dock_edge: active_edge.as_str().to_string(),
+                            output_scale_120: session.state.fractional_scale_120,
                         },
                     );
                 }
@@ -1677,6 +1744,7 @@ pub fn run_daemon(opts: &StageDaemonOptions) -> Result<(), String> {
                                 Ok(()) => {
                                     active_wallpaper = Some(path.clone());
                                     pending_color_field_path = Some(path.clone());
+                                    wallpaper_visible = true;
                                     bg_dirty = true;
                                     rail_dirty = opts.role == StageRole::Full;
                                     ipc_server.send_response(
@@ -1707,9 +1775,27 @@ pub fn run_daemon(opts: &StageDaemonOptions) -> Result<(), String> {
                         }
                     }
                 }
+                StageRequest::ClearWallpaper => {
+                    // Detach `Layer::Background` buffer without killing `niridesk-stage --role full`,
+                    // allowing `niridesk-wallpaperd` to present live video while `niridesk-rail` stays live.
+                    wallpaper_visible = false;
+                    active_wallpaper = None;
+                    pending_color_field_path = None;
+                    bg_dirty = false;
+                    session.bg_wl_surface.attach(None, 0, 0);
+                    session.bg_wl_surface.commit();
+                    ipc_server.send_response(
+                        client_id,
+                        &StageResponse::Ok {
+                            message: Some("wallpaper cleared".to_string()),
+                        },
+                    );
+                }
                 StageRequest::SetDisplayPrefs { display } => {
                     pipeline.set_display_prefs(&display);
-                    bg_dirty = true;
+                    if wallpaper_visible {
+                        bg_dirty = true;
+                    }
                     ipc_server.send_response(
                         client_id,
                         &StageResponse::Ok { message: None },
@@ -1737,9 +1823,44 @@ pub fn run_daemon(opts: &StageDaemonOptions) -> Result<(), String> {
                     dynamic_variant.as_deref(),
                 ) {
                     Ok(resolved) => {
+                        let prev_cross = rail_cross_thickness_px(&theme, active_edge);
+                        let prev_margin = rail_edge_margin_px(&theme);
                         theme = resolved;
-                        bg_dirty = true;
-                        rail_dirty = opts.role == StageRole::Full;
+                        if wallpaper_visible {
+                            bg_dirty = true;
+                        }
+                        if opts.role == StageRole::Full {
+                            let next_cross = rail_cross_thickness_px(&theme, active_edge);
+                            let next_margin = rail_edge_margin_px(&theme);
+                            if (next_cross != prev_cross || next_margin != prev_margin)
+                                && let (Some(rail_layer), Some(rail_wl)) = (
+                                    session.rail_layer_surface.as_ref(),
+                                    session.rail_wl_surface.as_ref(),
+                                )
+                            {
+                                let scene = rail_ctrl.rebuild_scene(
+                                    &theme,
+                                    active_edge,
+                                    session.state.bg_logical_w,
+                                    session.state.bg_logical_h,
+                                    next_margin,
+                                    RAIL_SHADOW_PAD_PX,
+                                );
+                                layout = scene.geometry.clone();
+                                if active_edge.is_vertical() {
+                                    rail_layer.set_size(layout.surface_width as u32, 0);
+                                } else {
+                                    rail_layer.set_size(0, layout.surface_height as u32);
+                                }
+                                if rail_ctrl.rail_visible() {
+                                    rail_layer.set_exclusive_zone(layout.exclusive_zone);
+                                }
+                                rail_wl.commit();
+                                session.state.layout = Some(layout.clone());
+                            }
+                            rail_ctrl.mark_dirty();
+                            rail_dirty = true;
+                        }
                         ipc_server.send_response(
                             client_id,
                             &StageResponse::Ok {
@@ -1777,24 +1898,29 @@ pub fn run_daemon(opts: &StageDaemonOptions) -> Result<(), String> {
                             session.rail_layer_surface.as_ref(),
                             session.rail_wl_surface.as_ref(),
                         ) {
-                            layout = compute_rail_layout(
+                            let scene = rail_ctrl.rebuild_scene(
+                                &theme,
                                 active_edge,
                                 session.state.bg_logical_w,
                                 session.state.bg_logical_h,
-                                52,
-                                4,
-                                16,
-                                morph_spring.position(),
+                                rail_edge_margin_px(&theme),
+                                RAIL_SHADOW_PAD_PX,
                             );
+                            layout = scene.geometry.clone();
                             rail_layer.set_anchor(edge_anchor(active_edge));
                             if active_edge.is_vertical() {
                                 rail_layer.set_size(layout.surface_width as u32, 0);
                             } else {
                                 rail_layer.set_size(0, layout.surface_height as u32);
                             }
-                            rail_layer.set_exclusive_zone(layout.exclusive_zone);
+                            rail_layer.set_exclusive_zone(if rail_ctrl.rail_visible() {
+                                layout.exclusive_zone
+                            } else {
+                                0
+                            });
                             rail_wl.commit();
                             session.state.layout = Some(layout.clone());
+                            rail_ctrl.mark_dirty();
                             rail_dirty = true;
                         }
                         ipc_server.send_response(
@@ -1812,6 +1938,95 @@ pub fn run_daemon(opts: &StageDaemonOptions) -> Result<(), String> {
                                     "invalid rail edge '{edge}' (expected left|right|top|bottom)"
                                 ),
                             },
+                        );
+                    }
+                },
+                StageRequest::SyncRailState { state } => {
+                    let prev_edge = active_edge;
+                    let (geom_changed, missing_icons) =
+                        rail_ctrl.apply_state(*state, theme.reduced_motion);
+                    if let Some(next_edge) = StageEdge::from_slug(&rail_ctrl.state().dock_edge) {
+                        active_edge = next_edge;
+                    }
+                    if opts.role == StageRole::Full {
+                        if geom_changed || active_edge != prev_edge {
+                            if let (Some(rail_layer), Some(rail_wl)) = (
+                                session.rail_layer_surface.as_ref(),
+                                session.rail_wl_surface.as_ref(),
+                            ) {
+                                let scene = rail_ctrl.rebuild_scene(
+                                    &theme,
+                                    active_edge,
+                                    session.state.bg_logical_w,
+                                    session.state.bg_logical_h,
+                                    rail_edge_margin_px(&theme),
+                                    RAIL_SHADOW_PAD_PX,
+                                );
+                                layout = scene.geometry.clone();
+                                rail_layer.set_anchor(edge_anchor(active_edge));
+                                if active_edge.is_vertical() {
+                                    rail_layer.set_size(layout.surface_width as u32, 0);
+                                } else {
+                                    rail_layer.set_size(0, layout.surface_height as u32);
+                                }
+                                if rail_ctrl.rail_visible() {
+                                    rail_hidden_committed = false;
+                                    rail_layer.set_exclusive_zone(layout.exclusive_zone);
+                                } else {
+                                    rail_layer.set_exclusive_zone(0);
+                                    rail_wl.attach(None, 0, 0);
+                                    rail_hidden_committed = true;
+                                }
+                                rail_wl.commit();
+                                session.state.layout = Some(layout.clone());
+                            }
+                            rail_ctrl.mark_dirty();
+                        }
+                        if rail_ctrl.needs_frame(false, false, theme.reduced_motion) {
+                            rail_dirty = true;
+                        }
+                        for req_icon in missing_icons {
+                            ipc_server.broadcast_event(&StageEvent::NeedTrayIcon {
+                                item_id: req_icon.item_id,
+                                icon_hash: req_icon.icon_hash,
+                                target_px: req_icon.target_px,
+                            });
+                        }
+                    }
+                    ipc_server.send_response(
+                        client_id,
+                        &StageResponse::Ok { message: None },
+                    );
+                }
+                StageRequest::UploadTrayIcon {
+                    icon_hash,
+                    width,
+                    height,
+                    rgba_b64,
+                } => match decode_rgba_base64(&rgba_b64, width, height) {
+                    Ok(rgba) => match rail_ctrl.icons.insert_uploaded(icon_hash, width, height, rgba)
+                    {
+                        Ok(()) => {
+                            if opts.role == StageRole::Full {
+                                rail_ctrl.mark_dirty();
+                                rail_dirty = true;
+                            }
+                            ipc_server.send_response(
+                                client_id,
+                                &StageResponse::Ok { message: None },
+                            );
+                        }
+                        Err(err) => {
+                            ipc_server.send_response(
+                                client_id,
+                                &StageResponse::Error { message: err },
+                            );
+                        }
+                    },
+                    Err(err) => {
+                        ipc_server.send_response(
+                            client_id,
+                            &StageResponse::Error { message: err },
                         );
                     }
                 },
@@ -1837,9 +2052,61 @@ pub fn run_daemon(opts: &StageDaemonOptions) -> Result<(), String> {
         last_tick = now;
         let dt = elapsed.as_secs_f32().clamp(1.0 / 240.0, 0.25);
 
+        // Handle HiDPI fractional scale changes cleanly (invalidates glyph & tray icon caches).
+        if session.state.scale_changed {
+            session.state.scale_changed = false;
+            if let Some(atlas) = text_atlas.as_mut() {
+                atlas.set_scale_120(session.state.fractional_scale_120);
+            }
+            if opts.role == StageRole::Full {
+                let missing = rail_ctrl.set_scale_120(session.state.fractional_scale_120);
+                for req_icon in missing {
+                    ipc_server.broadcast_event(&StageEvent::NeedTrayIcon {
+                        item_id: req_icon.item_id,
+                        icon_hash: req_icon.icon_hash,
+                        target_px: req_icon.target_px,
+                    });
+                }
+                rail_ctrl.mark_dirty();
+                rail_dirty = true;
+            }
+        }
+
+        if session.state.outputs_changed {
+            session.state.outputs_changed = false;
+            if opts.role == StageRole::Full {
+                rail_ctrl.mark_dirty();
+                rail_dirty = true;
+            }
+        }
+
         if session.state.bg_needs_redraw {
             session.state.bg_needs_redraw = false;
-            bg_dirty = true;
+            if wallpaper_visible {
+                bg_dirty = true;
+            }
+        }
+
+        // Dispatch pointer clicks & throttled wheel events to `niridesk-shell` via `StageEvent::RailAction`.
+        if opts.role == StageRole::Full {
+            let pending_btns = std::mem::take(&mut session.state.pending_pointer_buttons);
+            let pending_scrolls = std::mem::take(&mut session.state.pending_pointer_scrolls);
+            if let Some(scene) = rail_ctrl.last_scene().cloned() {
+                for (btn, px, py) in pending_btns {
+                    if let Some(action) = rail_ctrl.input.handle_button_press(&scene, btn, px, py) {
+                        ipc_server.broadcast_event(&StageEvent::RailAction { action });
+                        rail_dirty = true;
+                    }
+                }
+                for (dy, px, py) in pending_scrolls {
+                    if let Some(action) =
+                        rail_ctrl.input.handle_wheel_scroll(&scene, dy, px, py, now)
+                    {
+                        ipc_server.broadcast_event(&StageEvent::RailAction { action });
+                        rail_dirty = true;
+                    }
+                }
+            }
         }
 
         // Advance AdaptiveRefractionController and broadcast exact settled fade once complete.
@@ -1864,24 +2131,47 @@ pub fn run_daemon(opts: &StageDaemonOptions) -> Result<(), String> {
 
         if session.state.needs_redraw && opts.role == StageRole::Full {
             session.state.needs_redraw = false;
+            let hover_changed = if session.state.pointer_on_rail {
+                if let Some(scene) = rail_ctrl.last_scene().cloned() {
+                    rail_ctrl
+                        .input
+                        .update_hover(&scene, session.state.cursor_x, session.state.cursor_y)
+                } else {
+                    true
+                }
+            } else {
+                rail_ctrl.input.clear_hover()
+            };
             morph_spring.set_target(if session.state.pointer_on_rail {
                 0.08
             } else {
                 0.0
             });
-            rail_dirty = true;
+            // Only dirty the rail when pointer entered/left, hovered item changed, or Fresnel cursor moved on rail.
+            if hover_changed || session.state.pointer_on_rail || !morph_spring.is_settled() {
+                rail_dirty = true;
+            }
         }
 
-        let morph = if opts.role == StageRole::Full {
+        let _morph = if opts.role == StageRole::Full {
             morph_spring.step(dt, theme.reduced_motion)
         } else {
             0.0
         };
-        let rail_animating =
-            opts.role == StageRole::Full && (!morph_spring.is_settled() || audio_active);
+        let ws_animating = if opts.role == StageRole::Full {
+            rail_ctrl.step_animations(dt, theme.reduced_motion)
+        } else {
+            false
+        };
+        let rail_needs_continuous = opts.role == StageRole::Full
+            && rail_ctrl.rail_visible()
+            && (!morph_spring.is_settled()
+                || fade_settling
+                || ws_animating
+                || (audio_active && !theme.reduced_motion));
 
         // 2. Render background wallpaper surface when dirty (zero stray frame callbacks on idle).
-        if bg_dirty && !session.state.bg_frame_cb_pending {
+        if wallpaper_visible && bg_dirty && !session.state.bg_frame_cb_pending {
             bg_dirty = false;
             let (bw, bh) = session
                 .state
@@ -1920,7 +2210,7 @@ pub fn run_daemon(opts: &StageDaemonOptions) -> Result<(), String> {
                         scene_cut,
                     });
                 }
-                if opts.role == StageRole::Full {
+                if opts.role == StageRole::Full && rail_ctrl.rail_visible() {
                     rail_dirty = true;
                 }
             }
@@ -1928,23 +2218,27 @@ pub fn run_daemon(opts: &StageDaemonOptions) -> Result<(), String> {
             pending_color_field_path = None;
         }
 
-        // 4. Render single tight-edge optical rail surface (`StageRole::Full` only).
+        // 4. Render single tight-edge optical rail surface (`StageRole::Full` only, strict Idle 0 FPS).
         if let (Some(rs), Some(rail_wl)) =
             (rail_surface.as_mut(), session.rail_wl_surface.as_ref())
-            && (rail_dirty || rail_animating)
+            && rail_ctrl.rail_visible()
+            && !rail_hidden_committed
+            && (rail_dirty || rail_needs_continuous)
             && !session.state.rail_frame_cb_pending
         {
             rail_dirty = false;
             egl.make_current(rs)?;
-            layout = compute_rail_layout(
-                active_edge,
-                session.state.bg_logical_w,
-                session.state.bg_logical_h,
-                52,
-                4,
-                16,
-                morph,
-            );
+            let scene = rail_ctrl
+                .rebuild_scene(
+                    &theme,
+                    active_edge,
+                    session.state.bg_logical_w,
+                    session.state.bg_logical_h,
+                    rail_edge_margin_px(&theme),
+                    RAIL_SHADOW_PAD_PX,
+                )
+                .clone();
+            layout = scene.geometry.clone();
             session.state.layout = Some(layout.clone());
             let (cur_w, cur_h) = session
                 .state
@@ -1981,7 +2275,17 @@ pub fn run_daemon(opts: &StageDaemonOptions) -> Result<(), String> {
                 cursor_xy,
                 &fft32,
             );
-            if rail_animating || fade_settling {
+            if let Some(atlas) = text_atlas.as_mut() {
+                pipeline.render_rail_ui_overlay(
+                    rs.width(),
+                    rs.height(),
+                    &scene,
+                    atlas,
+                    &mut rail_ctrl.icons,
+                );
+            }
+            // Strict Idle 0 FPS: only arm `wl_surface::frame` if another animation/FFT frame is genuinely needed.
+            if rail_needs_continuous {
                 let _cb = rail_wl.frame(&session.qh, SurfaceKind::Rail);
                 session.state.rail_frame_cb_pending = true;
                 session.state.rail_frame_cb_ready = false;
@@ -1991,9 +2295,9 @@ pub fn run_daemon(opts: &StageDaemonOptions) -> Result<(), String> {
 
         // 5. Block cleanly inside `libc::poll()` with timeout `-1` when completely idle/settled.
         let active_pbo = pipeline.has_pending_pbo_readback();
-        let timeout_ms = if active_pbo || fade_settling || rail_animating {
+        let timeout_ms = if active_pbo || fade_settling || rail_needs_continuous {
             4
-        } else if fft_monitor.is_some() {
+        } else if fft_monitor.is_some() && rail_ctrl.rail_visible() && !theme.reduced_motion {
             250
         } else {
             -1

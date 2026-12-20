@@ -17,8 +17,9 @@ static JSON_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 use niridesk_design::{
     ColorMode, CornerProfile, DynamicThemeRequest, DynamicVariant, EyeCareMode, MAX_CHROMA_SCALE,
     MAX_FONT_SCALE, MAX_HUE_NUDGE_DEG, MAX_OPACITY_OVERRIDE, MIN_CHROMA_SCALE, MIN_FONT_SCALE,
-    MIN_HUE_NUDGE_DEG, MIN_OPACITY_OVERRIDE, ResolvedTheme, Rgb, ThemeTargetPaths, default_preset,
-    find_preset, parse_dynamic_preset_id, resolve_dynamic_theme_pair, resolve_opacity_override,
+    MIN_HUE_NUDGE_DEG, MIN_OPACITY_OVERRIDE, ResolvedTheme, Rgb, StageUiResidencePolicy,
+    ThemeTargetPaths, UiGtkRendererPreference, default_preset, find_preset,
+    parse_dynamic_preset_id, resolve_dynamic_theme_pair, resolve_opacity_override,
     solve_dynamic_theme_tuned, write_cross_app_themes_pair,
 };
 use niridesk_ipc::{
@@ -73,6 +74,8 @@ pub struct ActiveThemeConfig {
     pub optical_frost_ring: Option<bool>,
     pub hue_nudge_deg: Option<f32>,
     pub chroma_scale: Option<f32>,
+    pub stage_ui_residence: StageUiResidencePolicy,
+    pub ui_gtk_renderer: UiGtkRendererPreference,
     pub resolved: ResolvedTheme,
 }
 
@@ -177,6 +180,10 @@ impl ActiveThemeConfig {
             optical_frost_ring,
             hue_nudge_deg,
             chroma_scale,
+            stage_ui_residence: StageUiResidencePolicy::from_slug(&app_file.stage_ui_residence)
+                .unwrap_or_default(),
+            ui_gtk_renderer: UiGtkRendererPreference::from_slug(&app_file.ui_gtk_renderer)
+                .unwrap_or_default(),
             resolved: preset
                 .resolve(mode, eye_care, reduced_motion)
                 .with_icon_theme(app_file.icon_theme.clone()),
@@ -1141,6 +1148,54 @@ impl StudioRuntime {
             {
                 tracing::debug!(%err, "SetRailStyle IPC failed");
             }
+        });
+    }
+
+    /// Persist `StageUiResidencePolicy` & `UiGtkRendererPreference` to `appearance.json` and
+    /// trigger an explicit live `ReloadTheme` on `niridesk-shell` so residence policy applies
+    /// immediately (while renderer backend changes persist cleanly for the next shell restart).
+    pub fn persist_stage_policy_and_reload(
+        &self,
+        residence: StageUiResidencePolicy,
+        renderer: UiGtkRendererPreference,
+    ) {
+        if self.read_only_mode {
+            return;
+        }
+        let sock = self.socket_path.clone();
+        let write_lock = Arc::clone(&self.theme_write_lock);
+        self.tokio_rt.spawn(async move {
+            let _guard = write_lock.lock().await;
+            let app_path = AppearanceConfigFile::default_path();
+            let mut app_cfg = AppearanceConfigFile::load_from(&app_path);
+            app_cfg.stage_ui_residence = residence.as_str().to_string();
+            app_cfg.ui_gtk_renderer = renderer.as_str().to_string();
+            if let Err(err) = app_cfg.save_to(&app_path) {
+                tracing::warn!(?err, path = %app_path.display(), "failed saving stage policy");
+            }
+            let reload_req = DaemonRequest::ReloadTheme {
+                preset: None,
+                dark: None,
+                eye_care: None,
+                corner_profile: None,
+                rail_edge: None,
+                locale: None,
+                opacity_override: None,
+                font_scale: None,
+                reduced_motion: None,
+                clear_opacity_override: false,
+                dynamic_palette: None,
+                wallpaper_seed: None,
+                dynamic_variant: None,
+                optical_frost_ring: None,
+                hue_nudge_deg: None,
+                chroma_scale: None,
+            };
+            let _ = tokio::time::timeout(
+                Duration::from_millis(600),
+                IpcClient::send_oneshot(&sock, reload_req),
+            )
+            .await;
         });
     }
 

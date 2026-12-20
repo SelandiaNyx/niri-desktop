@@ -195,6 +195,7 @@ impl ShellCoordinator {
             });
 
             self.rail.sync_notification_badge_only(&self.model);
+            self.stage_rail_dirty = true;
             self.notif_drawer_dirty = true;
         }
 
@@ -867,6 +868,7 @@ pub(super) fn handle_media_or_capture_event(
             guard.model.snapshot.recording_active = active;
             guard.model.recording_elapsed_ms = elapsed_ms;
             guard.rail.sync_recording_pill(&guard.model);
+            guard.sync_stage_rail_if_changed();
             let loc = guard.model.locale();
 
             if let Some(err_msg) = error {
@@ -1165,6 +1167,7 @@ fn sync_notification_unread_and_drawer(guard: &mut ShellCoordinator) {
     guard.model.snapshot.unread_notifications =
         guard.model.store.unread_notification_count().unwrap_or(0);
     guard.rail.sync_notification_badge_only(&guard.model);
+    guard.sync_stage_rail_if_changed();
     guard.notif_drawer_dirty = true;
     if guard.is_surface_key_open("niridesk-notifications") {
         guard.notif_drawer_dirty = false;
@@ -1230,6 +1233,7 @@ pub(super) fn handle_notification_ui_event(
             guard.model.snapshot.unread_notifications =
                 guard.model.store.unread_notification_count().unwrap_or(0);
             guard.rail.sync_notification_badge_only(&guard.model);
+            guard.sync_stage_rail_if_changed();
             if guard.is_surface_key_open("niridesk-notifications") {
                 guard.notif_drawer.sync_header_only(&guard.model);
             } else {
@@ -1241,6 +1245,7 @@ pub(super) fn handle_notification_ui_event(
             let _ = guard.model.store.mark_all_notifications_read();
             guard.model.snapshot.unread_notifications = 0;
             guard.rail.sync_notification_badge_only(&guard.model);
+            guard.sync_stage_rail_if_changed();
             if guard.is_surface_key_open("niridesk-notifications") {
                 guard.notif_drawer_dirty = false;
                 guard.notif_drawer.sync_from_model(&guard.model);
@@ -1268,6 +1273,7 @@ pub(super) fn handle_notification_ui_event(
                 }
                 guard.toast.clear_all();
                 guard.rail.sync_notification_badge_only(&guard.model);
+                guard.sync_stage_rail_if_changed();
                 if guard.is_surface_key_open("niridesk-notifications") {
                     guard.notif_drawer_dirty = false;
                     guard.notif_drawer.sync_from_model(&guard.model);
@@ -1297,6 +1303,7 @@ pub(super) fn handle_notification_ui_event(
                 guard.model.snapshot.unread_notifications =
                     guard.model.store.unread_notification_count().unwrap_or(0);
                 guard.rail.sync_notification_badge_only(&guard.model);
+                guard.stage_rail_dirty = true;
                 guard.notif_drawer_dirty = true;
             }
             schedule_coalesced_ui_flush(rc_coord);

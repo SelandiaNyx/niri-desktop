@@ -40,6 +40,26 @@ pub const MAX_STAGE_IPC_LINE_BYTES: usize = 64 * 1024;
 /// Default backdrop hex color used when letterboxing or invalid hex colors are supplied.
 pub const DEFAULT_STAGE_BG_COLOR: &str = "#0c1117";
 
+/// Maximum physical edge dimension (in pixels) permitted for a hash-cached SNI tray icon upload.
+/// At `64×64×4 = 16,384 B` raw RGBA8 (~21.8 KiB base64), every upload stays well under `MAX_STAGE_IPC_LINE_BYTES`.
+pub const MAX_STAGE_TRAY_ICON_PX: u16 = 64;
+
+/// Maximum number of workspaces synced onto the Stage optical rail.
+pub const MAX_STAGE_RAIL_WORKSPACES: usize = 12;
+
+/// Maximum number of running application pills synced onto the Stage optical rail.
+pub const MAX_STAGE_RAIL_APPS: usize = 8;
+
+/// Maximum number of visible SNI tray icons synced onto the Stage optical rail.
+pub const MAX_STAGE_RAIL_TRAY_ITEMS: usize = 8;
+
+/// Maximum number of symbolic/brand UI icon slots synced onto the Stage optical rail.
+pub const MAX_STAGE_RAIL_UI_ICONS: usize = 20;
+
+fn default_one_u8() -> u8 {
+    1
+}
+
 fn default_align_center() -> f64 {
     0.5
 }
@@ -54,6 +74,123 @@ fn default_bg_color() -> String {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_rail_style() -> String {
+    "floating_islands".to_string()
+}
+
+fn default_dock_edge() -> String {
+    "left".to_string()
+}
+
+fn default_locale() -> String {
+    "zh_CN".to_string()
+}
+
+fn default_perf_mode() -> String {
+    "balanced".to_string()
+}
+
+fn default_scale_120() -> u32 {
+    120
+}
+
+fn sanitize_label(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|ch| !ch.is_control())
+        .take(max_chars)
+        .collect()
+}
+
+/// Zero-dependency RFC 4648 base64 encoder for compact HiDPI RGBA8 tray icon payloads.
+pub fn encode_rgba_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    let (chunks, rem) = bytes.as_chunks::<3>();
+    for chunk in chunks {
+        let n = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        out.push(TABLE[(n & 0x3f) as usize] as char);
+    }
+    match rem.len() {
+        1 => {
+            let n = (rem[0] as u32) << 16;
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        2 => {
+            let n = ((rem[0] as u32) << 16) | ((rem[1] as u32) << 8);
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Decode and validate a base64-encoded RGBA8 tray icon payload strictly matching `width × height × 4`.
+pub fn decode_rgba_base64(b64: &str, width: u16, height: u16) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 || width > MAX_STAGE_TRAY_ICON_PX || height > MAX_STAGE_TRAY_ICON_PX
+    {
+        return Err(format!(
+            "tray icon dimensions {width}x{height} out of bounds (1..={MAX_STAGE_TRAY_ICON_PX})"
+        ));
+    }
+    let expected_len = usize::from(width) * usize::from(height) * 4;
+    let raw = b64.as_bytes();
+    if !raw.len().is_multiple_of(4) || raw.len() > expected_len.div_ceil(3) * 4 + 4 {
+        return Err("invalid base64 length for tray icon RGBA payload".to_string());
+    }
+    let decode_byte = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(expected_len);
+    let (quads, _) = raw.as_chunks::<4>();
+    for (idx, chunk) in quads.iter().enumerate() {
+        let is_last = (idx + 1) * 4 == raw.len();
+        let a = decode_byte(chunk[0]).ok_or_else(|| "invalid base64 character".to_string())?;
+        let b = decode_byte(chunk[1]).ok_or_else(|| "invalid base64 character".to_string())?;
+        let pad_c = chunk[2] == b'=';
+        let pad_d = chunk[3] == b'=';
+        if (pad_c || pad_d) && !is_last {
+            return Err("unexpected base64 padding before final quantum".to_string());
+        }
+        if pad_c && !pad_d {
+            return Err("malformed base64 padding".to_string());
+        }
+        out.push((a << 2) | (b >> 4));
+        if !pad_c {
+            let c = decode_byte(chunk[2]).ok_or_else(|| "invalid base64 character".to_string())?;
+            out.push((b << 4) | (c >> 2));
+            if !pad_d {
+                let d =
+                    decode_byte(chunk[3]).ok_or_else(|| "invalid base64 character".to_string())?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    if out.len() != expected_len {
+        return Err(format!(
+            "decoded RGBA length {} != expected {} ({width}x{height}x4)",
+            out.len(),
+            expected_len
+        ));
+    }
+    Ok(out)
 }
 
 fn current_uid() -> u32 {
@@ -347,6 +484,377 @@ impl StageDisplayPrefs {
     }
 }
 
+/// Compact workspace descriptor synced into `niridesk-stage`'s optical rail.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageRailWorkspace {
+    #[serde(default)]
+    pub id: u64,
+    #[serde(default)]
+    pub idx: u8,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub occupied: bool,
+    #[serde(default)]
+    pub column_count: u8,
+}
+
+/// Compact running application pill descriptor synced into `niridesk-stage`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageRailApp {
+    #[serde(default)]
+    pub window_id: u64,
+    #[serde(default)]
+    pub app_id: String,
+    #[serde(default)]
+    pub title: String,
+    /// Short 1–2 character monogram or compact fallback label rendered inside the app pill.
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub focused: bool,
+    /// Number of live windows grouped under this `app_id` (rendered as `1..=4` indicator pips).
+    #[serde(default = "default_one_u8")]
+    pub window_count: u8,
+    /// Optional content hash for hash-incremental HiDPI app icon lookup.
+    #[serde(default)]
+    pub icon_hash: Option<u64>,
+}
+
+/// Compact symbolic/brand UI icon slot synced into `niridesk-stage` via hash-incremental upload.
+///
+/// Typical `slot` names: `"brand"`, `"vol"`, `"net"`, `"bt"`, `"batt"`, `"perf"`, `"notif"`,
+/// `"ai"`, `"deck"`, `"power"`, `"media"`, `"mic_muted"`, `"awake"`, `"timer"`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageRailUiIcon {
+    #[serde(default)]
+    pub slot: String,
+    #[serde(default)]
+    pub icon_hash: u64,
+}
+
+/// Compact SNI system tray item descriptor synced into `niridesk-stage`.
+///
+/// Strictly carries metadata + `icon_hash` (never raw pixel arrays) so routine `SyncRailState`
+/// frames stay sub-2 KiB; Stage emits [`StageEvent::NeedTrayIcon`] only on texture cache miss
+/// or output scale change.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageRailTrayItem {
+    #[serde(default)]
+    pub item_id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub has_menu: bool,
+    #[serde(default)]
+    pub icon_hash: u64,
+}
+
+/// Complete sanitized rail state snapshot pushed from `niridesk-shell` to `niridesk-stage`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageRailState {
+    #[serde(default = "default_true")]
+    pub rail_visible: bool,
+    #[serde(default = "default_rail_style")]
+    pub rail_style: String,
+    #[serde(default = "default_dock_edge")]
+    pub dock_edge: String,
+    #[serde(default = "default_locale")]
+    pub locale: String,
+    #[serde(default)]
+    pub workspaces: Vec<StageRailWorkspace>,
+    #[serde(default)]
+    pub apps: Vec<StageRailApp>,
+    #[serde(default)]
+    pub clock_primary: String,
+    #[serde(default)]
+    pub clock_secondary: Option<String>,
+    #[serde(default)]
+    pub recording_active: bool,
+    #[serde(default)]
+    pub recording_label: Option<String>,
+    #[serde(default)]
+    pub focus_timer_label: Option<String>,
+    #[serde(default)]
+    pub media_playing: bool,
+    #[serde(default)]
+    pub media_label: Option<String>,
+    #[serde(default = "default_true")]
+    pub show_telemetry: bool,
+    #[serde(default)]
+    pub cpu_pct: u8,
+    #[serde(default)]
+    pub gpu_pct: u8,
+    #[serde(default)]
+    pub mem_pct: u8,
+    #[serde(default)]
+    pub net_pct: u8,
+    /// Compact formatted throughput label matching GTK4 Spatial Rail (e.g. `"0K"`, `"2.4M"`).
+    #[serde(default)]
+    pub net_label: Option<String>,
+    #[serde(default)]
+    pub tray_items: Vec<StageRailTrayItem>,
+    #[serde(default)]
+    pub tray_total_count: u16,
+    #[serde(default)]
+    pub volume_pct: u8,
+    #[serde(default)]
+    pub volume_muted: bool,
+    #[serde(default)]
+    pub mic_muted: bool,
+    #[serde(default)]
+    pub net_connected: bool,
+    #[serde(default)]
+    pub net_wifi: bool,
+    #[serde(default)]
+    pub bt_enabled: bool,
+    #[serde(default)]
+    pub bt_connected: bool,
+    #[serde(default)]
+    pub idle_inhibited: bool,
+    #[serde(default)]
+    pub brightness_pct: Option<u8>,
+    #[serde(default)]
+    pub wireless_battery_pct: Option<u8>,
+    #[serde(default)]
+    pub unread_notifications: u16,
+    #[serde(default)]
+    pub dnd_enabled: bool,
+    #[serde(default = "default_perf_mode")]
+    pub perf_mode: String,
+    /// Hash-only descriptors for themed HiDPI brand & symbolic UI icons (never raw pixels).
+    #[serde(default)]
+    pub ui_icons: Vec<StageRailUiIcon>,
+}
+
+impl Default for StageRailState {
+    fn default() -> Self {
+        Self {
+            rail_visible: true,
+            rail_style: default_rail_style(),
+            dock_edge: default_dock_edge(),
+            locale: default_locale(),
+            workspaces: vec![StageRailWorkspace {
+                id: 1,
+                idx: 1,
+                name: None,
+                active: true,
+                occupied: false,
+                column_count: 0,
+            }],
+            apps: Vec::new(),
+            clock_primary: "00:00".to_string(),
+            clock_secondary: None,
+            recording_active: false,
+            recording_label: None,
+            focus_timer_label: None,
+            media_playing: false,
+            media_label: None,
+            show_telemetry: true,
+            cpu_pct: 0,
+            gpu_pct: 0,
+            mem_pct: 0,
+            net_pct: 0,
+            net_label: None,
+            tray_items: Vec::new(),
+            tray_total_count: 0,
+            volume_pct: 50,
+            volume_muted: false,
+            mic_muted: false,
+            net_connected: true,
+            net_wifi: false,
+            bt_enabled: false,
+            bt_connected: false,
+            idle_inhibited: false,
+            brightness_pct: None,
+            wireless_battery_pct: None,
+            unread_notifications: 0,
+            dnd_enabled: false,
+            perf_mode: default_perf_mode(),
+            ui_icons: Vec::new(),
+        }
+    }
+}
+
+impl StageRailState {
+    /// Look up the themed HiDPI icon hash for a named symbolic/brand slot (e.g. `"brand"`, `"vol"`).
+    pub fn ui_icon_hash(&self, slot: &str) -> Option<u64> {
+        self.ui_icons
+            .iter()
+            .find(|ic| ic.slot == slot && ic.icon_hash != 0)
+            .map(|ic| ic.icon_hash)
+    }
+    /// Return a defensive copy bounding list sizes, string lengths, and numeric percentages.
+    pub fn sanitized(&self) -> Self {
+        let rail_style = match self.rail_style.trim().to_ascii_lowercase().as_str() {
+            "unified_spine" | "unified-spine" | "spine" => "unified_spine".to_string(),
+            _ => "floating_islands".to_string(),
+        };
+        let dock_edge = match self.dock_edge.trim().to_ascii_lowercase().as_str() {
+            "right" => "right".to_string(),
+            "top" => "top".to_string(),
+            "bottom" => "bottom".to_string(),
+            _ => "left".to_string(),
+        };
+        let locale = match self.locale.trim() {
+            "en_US" | "en" | "en-US" => "en_US".to_string(),
+            _ => "zh_CN".to_string(),
+        };
+        let perf_mode = match self.perf_mode.trim().to_ascii_lowercase().as_str() {
+            "power_saver" | "powersaver" | "power-saver" => "power_saver".to_string(),
+            "performance" => "performance".to_string(),
+            "gaming" => "gaming".to_string(),
+            _ => "balanced".to_string(),
+        };
+
+        let workspaces = self
+            .workspaces
+            .iter()
+            .take(MAX_STAGE_RAIL_WORKSPACES)
+            .map(|ws| StageRailWorkspace {
+                id: ws.id,
+                idx: ws.idx.clamp(1, 99),
+                name: ws
+                    .name
+                    .as_deref()
+                    .map(|n| sanitize_label(n, 24))
+                    .filter(|s| !s.is_empty()),
+                active: ws.active,
+                occupied: ws.occupied,
+                column_count: ws.column_count.min(12),
+            })
+            .collect();
+
+        let apps = self
+            .apps
+            .iter()
+            .take(MAX_STAGE_RAIL_APPS)
+            .map(|app| StageRailApp {
+                window_id: app.window_id,
+                app_id: sanitize_label(&app.app_id, 64),
+                title: sanitize_label(&app.title, 64),
+                label: sanitize_label(&app.label, 4),
+                focused: app.focused,
+                window_count: app.window_count.clamp(1, 12),
+                icon_hash: app.icon_hash.filter(|&h| h != 0),
+            })
+            .collect();
+
+        let tray_items = self
+            .tray_items
+            .iter()
+            .take(MAX_STAGE_RAIL_TRAY_ITEMS)
+            .filter(|t| !t.item_id.is_empty())
+            .map(|t| StageRailTrayItem {
+                item_id: sanitize_label(&t.item_id, 128),
+                label: sanitize_label(&t.label, 48),
+                has_menu: t.has_menu,
+                icon_hash: t.icon_hash,
+            })
+            .collect();
+
+        let ui_icons = self
+            .ui_icons
+            .iter()
+            .take(MAX_STAGE_RAIL_UI_ICONS)
+            .filter(|ic| !ic.slot.is_empty() && ic.icon_hash != 0)
+            .map(|ic| StageRailUiIcon {
+                slot: sanitize_label(&ic.slot, 24),
+                icon_hash: ic.icon_hash,
+            })
+            .collect();
+
+        Self {
+            rail_visible: self.rail_visible,
+            rail_style,
+            dock_edge,
+            locale,
+            workspaces,
+            apps,
+            clock_primary: sanitize_label(&self.clock_primary, 16),
+            clock_secondary: self
+                .clock_secondary
+                .as_deref()
+                .map(|s| sanitize_label(s, 24))
+                .filter(|s| !s.is_empty()),
+            recording_active: self.recording_active,
+            recording_label: self
+                .recording_label
+                .as_deref()
+                .map(|s| sanitize_label(s, 16))
+                .filter(|s| !s.is_empty()),
+            focus_timer_label: self
+                .focus_timer_label
+                .as_deref()
+                .map(|s| sanitize_label(s, 20))
+                .filter(|s| !s.is_empty()),
+            media_playing: self.media_playing,
+            media_label: self
+                .media_label
+                .as_deref()
+                .map(|s| sanitize_label(s, 32))
+                .filter(|s| !s.is_empty()),
+            show_telemetry: self.show_telemetry,
+            cpu_pct: self.cpu_pct.min(100),
+            gpu_pct: self.gpu_pct.min(100),
+            mem_pct: self.mem_pct.min(100),
+            net_pct: self.net_pct.min(100),
+            net_label: self
+                .net_label
+                .as_deref()
+                .map(|s| sanitize_label(s, 12))
+                .filter(|s| !s.is_empty()),
+            tray_items,
+            tray_total_count: self.tray_total_count.min(999),
+            volume_pct: self.volume_pct.min(150),
+            volume_muted: self.volume_muted,
+            mic_muted: self.mic_muted,
+            net_connected: self.net_connected,
+            net_wifi: self.net_wifi,
+            bt_enabled: self.bt_enabled,
+            bt_connected: self.bt_connected,
+            idle_inhibited: self.idle_inhibited,
+            brightness_pct: self.brightness_pct.map(|v| v.min(100)),
+            wireless_battery_pct: self.wireless_battery_pct.map(|v| v.min(100)),
+            unread_notifications: self.unread_notifications.min(999),
+            dnd_enabled: self.dnd_enabled,
+            perf_mode,
+            ui_icons,
+        }
+    }
+}
+
+/// Interactive rail event forwarded from `niridesk-stage` back to `niridesk-shell` for execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum StageRailAction {
+    OpenLauncher,
+    OpenStudioAppearance,
+    BarToggle,
+    FocusWorkspace { idx: u8 },
+    StepWorkspace { delta: i8 },
+    FocusWindow { window_id: u64 },
+    CloseWindow { window_id: u64 },
+    ToggleClockDrawer,
+    ToggleRecording,
+    MediaPlayPause,
+    OpenQuickDeck,
+    OpenQuickDeckSection { section: String },
+    OpenNotifications,
+    ToggleDnd,
+    OpenAiDrawer,
+    OpenPowerMenu,
+    OpenStudioCard { tab: String, card_id: String },
+    StepVolume { delta_pct: i8 },
+    StepBrightness { delta_pct: i8 },
+    ToggleMute,
+    CyclePerfMode,
+    ActivateTrayItem { item_id: String, x: i32, y: i32 },
+    ContextMenuTrayItem { item_id: String, x: i32, y: i32 },
+}
+
 /// NDJSON request message sent from clients to `niridesk-stage`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -357,6 +865,9 @@ pub enum StageRequest {
         #[serde(default)]
         display: StageDisplayPrefs,
     },
+    /// Hide/clear the `Layer::Background` wallpaper surface so `niridesk-wallpaperd` can present
+    /// live video without terminating a `StageRole::Full` daemon hosting the optical rail.
+    ClearWallpaper,
     SetDisplayPrefs {
         display: StageDisplayPrefs,
     },
@@ -384,6 +895,17 @@ pub enum StageRequest {
     SetRailEdge {
         edge: String,
     },
+    /// Push updated workspaces, running apps, clock, telemetry, and hash-only tray metadata.
+    SyncRailState {
+        state: Box<StageRailState>,
+    },
+    /// Upload HiDPI RGBA8 pixels for one hash-keyed tray/app icon strictly on cache miss.
+    UploadTrayIcon {
+        icon_hash: u64,
+        width: u16,
+        height: u16,
+        rgba_b64: String,
+    },
     Subscribe,
     Shutdown,
 }
@@ -401,6 +923,16 @@ pub enum StageResponse {
         active_wallpaper: Option<String>,
         window_adjacent: bool,
         adaptive_fade: f32,
+        #[serde(default = "default_true")]
+        wallpaper_visible: bool,
+        #[serde(default)]
+        rail_visible: bool,
+        #[serde(default = "default_rail_style")]
+        rail_style: String,
+        #[serde(default = "default_dock_edge")]
+        dock_edge: String,
+        #[serde(default = "default_scale_120")]
+        output_scale_120: u32,
     },
     Ok {
         #[serde(default)]
@@ -434,6 +966,16 @@ pub enum StageEvent {
         window_adjacent: bool,
         adaptive_fade: f32,
     },
+    /// User interaction on the Stage optical rail delegated back to `niridesk-shell`.
+    RailAction {
+        action: StageRailAction,
+    },
+    /// Emitted strictly on cache miss or HiDPI scale change to request physical-sized icon pixels.
+    NeedTrayIcon {
+        item_id: String,
+        icon_hash: u64,
+        target_px: u16,
+    },
 }
 
 #[cfg(test)]
@@ -458,6 +1000,7 @@ mod tests {
                     blur_backdrop: false,
                 },
             },
+            StageRequest::ClearWallpaper,
             StageRequest::SetDisplayPrefs {
                 display: StageDisplayPrefs::default(),
             },
@@ -475,6 +1018,84 @@ mod tests {
             StageRequest::SetWindowAdjacent { adjacent: true },
             StageRequest::SetRailEdge {
                 edge: "right".to_string(),
+            },
+            StageRequest::SyncRailState {
+                state: Box::new(StageRailState {
+                    rail_visible: true,
+                    rail_style: "floating_islands".to_string(),
+                    dock_edge: "top".to_string(),
+                    locale: "zh_CN".to_string(),
+                    workspaces: vec![
+                        StageRailWorkspace {
+                            id: 10,
+                            idx: 1,
+                            name: Some("main".to_string()),
+                            active: true,
+                            occupied: true,
+                            column_count: 2,
+                        },
+                        StageRailWorkspace {
+                            id: 11,
+                            idx: 2,
+                            name: None,
+                            active: false,
+                            occupied: false,
+                            column_count: 0,
+                        },
+                    ],
+                    apps: vec![StageRailApp {
+                        window_id: 42,
+                        app_id: "Alacritty".to_string(),
+                        title: "fish".to_string(),
+                        label: "AL".to_string(),
+                        focused: true,
+                        window_count: 2,
+                        icon_hash: Some(0x1234_5678),
+                    }],
+                    clock_primary: "05:45".to_string(),
+                    clock_secondary: Some("12/20".to_string()),
+                    recording_active: true,
+                    recording_label: Some("00:12".to_string()),
+                    focus_timer_label: Some("24:59".to_string()),
+                    media_playing: true,
+                    media_label: Some("Track".to_string()),
+                    show_telemetry: true,
+                    cpu_pct: 22,
+                    gpu_pct: 14,
+                    mem_pct: 41,
+                    net_pct: 5,
+                    net_label: Some("1.2M".to_string()),
+                    tray_items: vec![StageRailTrayItem {
+                        item_id: ":1.42/StatusNotifierItem".to_string(),
+                        label: "Fcitx5".to_string(),
+                        has_menu: true,
+                        icon_hash: 0xDEAD_BEEF_CAFE_0001,
+                    }],
+                    tray_total_count: 4,
+                    volume_pct: 80,
+                    volume_muted: false,
+                    mic_muted: true,
+                    net_connected: true,
+                    net_wifi: false,
+                    bt_enabled: true,
+                    bt_connected: true,
+                    idle_inhibited: true,
+                    brightness_pct: Some(70),
+                    wireless_battery_pct: Some(92),
+                    unread_notifications: 3,
+                    dnd_enabled: false,
+                    perf_mode: "performance".to_string(),
+                    ui_icons: vec![StageRailUiIcon {
+                        slot: "brand".to_string(),
+                        icon_hash: 0xABCD_0001,
+                    }],
+                }),
+            },
+            StageRequest::UploadTrayIcon {
+                icon_hash: 0xDEAD_BEEF_CAFE_0001,
+                width: 2,
+                height: 2,
+                rgba_b64: encode_rgba_base64(&[255; 16]),
             },
             StageRequest::Subscribe,
             StageRequest::Shutdown,
@@ -506,6 +1127,11 @@ mod tests {
                 active_wallpaper: Some("/a.png".to_string()),
                 window_adjacent: true,
                 adaptive_fade: 0.0,
+                wallpaper_visible: true,
+                rail_visible: false,
+                rail_style: "floating_islands".to_string(),
+                dock_edge: "left".to_string(),
+                output_scale_120: 150,
             },
             StageResponse::Ok {
                 message: Some("loaded".to_string()),
@@ -539,12 +1165,74 @@ mod tests {
                 window_adjacent: true,
                 adaptive_fade: 0.0,
             },
+            StageEvent::RailAction {
+                action: StageRailAction::FocusWorkspace { idx: 2 },
+            },
+            StageEvent::RailAction {
+                action: StageRailAction::ContextMenuTrayItem {
+                    item_id: ":1.42/StatusNotifierItem".to_string(),
+                    x: 1200,
+                    y: 28,
+                },
+            },
+            StageEvent::RailAction {
+                action: StageRailAction::OpenStudioCard {
+                    tab: "performance-gaming".to_string(),
+                    card_id: "perf-cockpit".to_string(),
+                },
+            },
+            StageEvent::NeedTrayIcon {
+                item_id: ":1.42/StatusNotifierItem".to_string(),
+                icon_hash: 0xDEAD_BEEF_CAFE_0001,
+                target_px: 36,
+            },
         ];
         for ev in events {
             let line = serde_json::to_string(&ev).expect("serialize StageEvent");
             let parsed: StageEvent = serde_json::from_str(&line).expect("parse StageEvent");
             assert_eq!(parsed, ev);
         }
+    }
+
+    #[test]
+    fn rail_state_sanitized_and_rgba_base64_enforce_strict_bounds() {
+        let raw = StageRailState {
+            rail_style: "INVALID".to_string(),
+            dock_edge: "diagonal".to_string(),
+            cpu_pct: 250,
+            volume_pct: 220,
+            clock_primary: "12:34\n\x1b[31m".to_string(),
+            workspaces: (0..20)
+                .map(|i| StageRailWorkspace {
+                    id: i as u64,
+                    idx: i as u8,
+                    name: None,
+                    active: i == 0,
+                    occupied: true,
+                    column_count: 99,
+                })
+                .collect(),
+            ..StageRailState::default()
+        };
+        let clean = raw.sanitized();
+        assert_eq!(clean.rail_style, "floating_islands");
+        assert_eq!(clean.dock_edge, "left");
+        assert_eq!(clean.cpu_pct, 100);
+        assert_eq!(clean.volume_pct, 150);
+        assert_eq!(clean.clock_primary, "12:34[31m");
+        assert_eq!(clean.workspaces.len(), MAX_STAGE_RAIL_WORKSPACES);
+        assert_eq!(clean.workspaces[0].idx, 1);
+        assert_eq!(clean.workspaces[0].column_count, 12);
+
+        // Base64 RGBA roundtrip & strict validation
+        let pixels: Vec<u8> = (0..(4 * 4 * 4)).map(|v| (v * 7) as u8).collect();
+        let encoded = encode_rgba_base64(&pixels);
+        let decoded = decode_rgba_base64(&encoded, 4, 4).expect("decode 4x4 rgba");
+        assert_eq!(decoded, pixels);
+        assert!(decode_rgba_base64(&encoded, 0, 4).is_err());
+        assert!(decode_rgba_base64(&encoded, MAX_STAGE_TRAY_ICON_PX + 1, 4).is_err());
+        assert!(decode_rgba_base64(&encoded, 3, 4).is_err());
+        assert!(decode_rgba_base64("!!!bad!!!", 1, 1).is_err());
     }
 
     #[test]

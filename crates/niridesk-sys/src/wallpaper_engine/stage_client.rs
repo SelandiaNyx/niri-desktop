@@ -30,6 +30,7 @@
 //!   `SIGTERM` if a self-spawned daemon fails to exit in time).
 //! - Only terminates/unlinks `niridesk-stage` on shell exit when `spawned_by_self` is `true`.
 
+use std::collections::VecDeque;
 use std::env;
 use std::fs;
 use std::io;
@@ -40,8 +41,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub use niridesk_ipc::stage::{
-    MAX_STAGE_IPC_LINE_BYTES, StageDisplayPrefs, StageEvent, StageRequest, StageResponse,
-    StageRole, StageWallpaperFitMode, default_stage_socket_path,
+    MAX_STAGE_IPC_LINE_BYTES, MAX_STAGE_TRAY_ICON_PX, StageDisplayPrefs, StageEvent,
+    StageRailAction, StageRailApp, StageRailState, StageRailTrayItem, StageRailWorkspace,
+    StageRequest, StageResponse, StageRole, StageWallpaperFitMode, decode_rgba_base64,
+    default_stage_socket_path, encode_rgba_base64,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -299,6 +302,57 @@ impl StageClient {
         }
     }
 
+    /// Clear the active static wallpaper texture without shutting down `niridesk-stage --role full`.
+    pub async fn clear_wallpaper(&self) -> Result<(), WallpaperError> {
+        match self.send_request(&StageRequest::ClearWallpaper).await? {
+            StageResponse::Ok { .. } => Ok(()),
+            StageResponse::Error { message } => Err(WallpaperError::Io(io::Error::other(message))),
+            other => Err(WallpaperError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected response to ClearWallpaper: {other:?}"),
+            ))),
+        }
+    }
+
+    /// Synchronize compact metadata-only Spatial Rail state (strictly zero icon pixel arrays).
+    pub async fn sync_rail_state(&self, state: &StageRailState) -> Result<(), WallpaperError> {
+        let req = StageRequest::SyncRailState {
+            state: Box::new(state.clone()),
+        };
+        match self.send_request(&req).await? {
+            StageResponse::Ok { .. } => Ok(()),
+            StageResponse::Error { message } => Err(WallpaperError::Io(io::Error::other(message))),
+            other => Err(WallpaperError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected response to SyncRailState: {other:?}"),
+            ))),
+        }
+    }
+
+    /// Upload a HiDPI straight-RGBA8 SNI tray icon on Stage cache miss (`NeedTrayIcon`).
+    pub async fn upload_tray_icon(
+        &self,
+        icon_hash: u64,
+        width: u16,
+        height: u16,
+        rgba_b64: String,
+    ) -> Result<(), WallpaperError> {
+        let req = StageRequest::UploadTrayIcon {
+            icon_hash,
+            width,
+            height,
+            rgba_b64,
+        };
+        match self.send_request(&req).await? {
+            StageResponse::Ok { .. } => Ok(()),
+            StageResponse::Error { message } => Err(WallpaperError::Io(io::Error::other(message))),
+            other => Err(WallpaperError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected response to UploadTrayIcon: {other:?}"),
+            ))),
+        }
+    }
+
     /// Update wallpaper scaling, alignment, zoom, backdrop color, and blur preference live.
     pub async fn set_display_prefs(&self, display: StageDisplayPrefs) -> Result<(), WallpaperError> {
         let req = StageRequest::SetDisplayPrefs {
@@ -435,29 +489,77 @@ pub(crate) struct StageSession {
     socket: PathBuf,
     binary_override: Option<Option<PathBuf>>,
     enabled: bool,
+    desired_role: StageRole,
+    desired_edge: String,
+    active_role: Option<StageRole>,
+    rail_running: bool,
+    rail_pid: Option<u32>,
+    rail_exit_pending: bool,
     pub(crate) spawned_by_self: bool,
     pub(crate) spawned_pid: Option<u32>,
     pub(crate) active: Option<ActiveStageState>,
     last_window_adjacent: Option<bool>,
+    last_theme_req: Option<StageRequest>,
     latest_color_field: Arc<Mutex<Option<StageEvent>>>,
     color_field_notify: Arc<Notify>,
+    pending_rail_events: Arc<Mutex<VecDeque<StageEvent>>>,
+    rail_event_notify: Arc<Notify>,
     sub_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl StageSession {
     pub(crate) fn new() -> Self {
+        let disable_rail = env::var("NIRIDESK_DISABLE_STAGE_RAIL")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         Self {
             socket: default_stage_socket_path(),
             binary_override: None,
             enabled: true,
+            desired_role: if disable_rail {
+                StageRole::Wallpaper
+            } else {
+                StageRole::Full
+            },
+            desired_edge: "left".to_string(),
+            active_role: None,
+            rail_running: false,
+            rail_pid: None,
+            rail_exit_pending: false,
             spawned_by_self: false,
             spawned_pid: None,
             active: None,
             last_window_adjacent: None,
+            last_theme_req: None,
             latest_color_field: Arc::new(Mutex::new(None)),
             color_field_notify: Arc::new(Notify::new()),
+            pending_rail_events: Arc::new(Mutex::new(VecDeque::with_capacity(32))),
+            rail_event_notify: Arc::new(Notify::new()),
             sub_task: None,
         }
+    }
+
+    pub(crate) fn set_desired_role(&mut self, role: StageRole) {
+        self.desired_role = role;
+    }
+
+    pub(crate) fn desired_role(&self) -> StageRole {
+        self.desired_role
+    }
+
+    pub(crate) fn is_rail_active(&self) -> bool {
+        self.rail_running
+    }
+
+    pub(crate) fn rail_event_notifier(&self) -> Arc<Notify> {
+        Arc::clone(&self.rail_event_notify)
+    }
+
+    pub(crate) fn drain_rail_events(&self) -> Vec<StageEvent> {
+        self.pending_rail_events
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default()
     }
 
     pub(crate) fn set_enabled(&mut self, enabled: bool) {
@@ -547,6 +649,12 @@ impl StageSession {
             return None;
         }
         let old = self.active.take()?;
+        if self.rail_running {
+            self.rail_running = false;
+            self.rail_pid = None;
+            self.active_role = None;
+            self.rail_exit_pending = true;
+        }
         if let Some(task) = self.sub_task.take() {
             task.abort();
         }
@@ -558,8 +666,35 @@ impl StageSession {
         Some(old.image_path)
     }
 
+    /// Detect unexpected `niridesk-stage` rail daemon exit even when wallpaper is handled by
+    /// `niridesk-wallpaperd` or cleared, signaling `niridesk-shell` to restore GTK4 Rail.
+    pub(crate) fn poll_rail_exited(&mut self) -> bool {
+        if std::mem::take(&mut self.rail_exit_pending) {
+            return true;
+        }
+        if !self.rail_running {
+            return false;
+        }
+        let pid = self.rail_pid.unwrap_or(0);
+        if pid > 1 && is_process_alive(pid) {
+            return false;
+        }
+        self.rail_running = false;
+        self.rail_pid = None;
+        self.active_role = None;
+        if let Some(task) = self.sub_task.take() {
+            task.abort();
+        }
+        if self.spawned_pid == Some(pid) {
+            self.spawned_by_self = false;
+            self.spawned_pid = None;
+            let _ = fs::remove_file(runtime_stage_pid_path());
+        }
+        true
+    }
+
     /// Probe for an already-running `niridesk-stage` on `self.socket`, or spawn a detached
-    /// `--role wallpaper` instance with strict FD hygiene (`close_range(3, u32::MAX, 0)`).
+    /// instance in `self.desired_role` with strict FD hygiene (`close_range(3, u32::MAX, 0)`).
     pub(crate) async fn ensure_running(&mut self) -> Result<u32, WallpaperError> {
         if !self.enabled {
             return Err(WallpaperError::Io(io::Error::new(
@@ -568,7 +703,10 @@ impl StageSession {
             )));
         }
         let probe_client = self.client().with_timeout(Duration::from_millis(350));
-        if let Ok((pid, _role)) = probe_client.ping().await {
+        if let Ok((pid, role)) = probe_client.ping().await {
+            self.active_role = Some(role);
+            self.rail_pid = Some(pid);
+            self.rail_running = role == StageRole::Full;
             return Ok(pid);
         }
 
@@ -581,9 +719,11 @@ impl StageSession {
 
         let mut cmd = std::process::Command::new(&bin);
         cmd.arg("--role")
-            .arg(StageRole::Wallpaper.as_str())
+            .arg(self.desired_role.as_str())
             .arg("--socket")
             .arg(&self.socket)
+            .arg("--edge")
+            .arg(&self.desired_edge)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -617,9 +757,12 @@ impl StageSession {
         let deadline = Instant::now() + STAGE_READY_TIMEOUT;
         let ready_client = self.client().with_timeout(Duration::from_millis(200));
         while Instant::now() < deadline {
-            if let Ok((pid, _role)) = ready_client.ping().await {
+            if let Ok((pid, role)) = ready_client.ping().await {
                 self.spawned_by_self = true;
                 self.spawned_pid = Some(pid);
+                self.active_role = Some(role);
+                self.rail_pid = Some(pid);
+                self.rail_running = role == StageRole::Full;
                 write_runtime_stage_pid(pid);
                 return Ok(pid);
             }
@@ -644,6 +787,42 @@ impl StageSession {
         )))
     }
 
+    /// Ensure `niridesk-stage` is running with `StageRole::Full` and its
+    /// event subscriber is active so `RailAction` / `NeedTrayIcon` events flow cleanly.
+    pub(crate) async fn ensure_rail_running(&mut self, edge: &str) -> Result<u32, WallpaperError> {
+        if self.desired_role != StageRole::Full {
+            return Err(WallpaperError::InvalidConfig(
+                "niridesk-stage rail role disabled by configuration".to_string(),
+            ));
+        }
+        if matches!(edge, "left" | "right" | "top" | "bottom") {
+            self.desired_edge = edge.to_string();
+        }
+        let pid = self.ensure_running().await?;
+        self.ensure_subscriber().await;
+        if !self.rail_running {
+            return Err(WallpaperError::InvalidConfig(format!(
+                "connected niridesk-stage role {:?} does not host the optical rail",
+                self.active_role
+            )));
+        }
+        if let Some(adjacent) = self.last_window_adjacent {
+            let _ = self
+                .client()
+                .with_timeout(Duration::from_millis(450))
+                .set_window_adjacent(adjacent)
+                .await;
+        }
+        if let Some(ref theme_req) = self.last_theme_req {
+            let _ = self
+                .client()
+                .with_timeout(Duration::from_millis(600))
+                .set_theme(theme_req)
+                .await;
+        }
+        Ok(pid)
+    }
+
     pub(crate) async fn ensure_subscriber(&mut self) {
         if self
             .sub_task
@@ -659,14 +838,28 @@ impl StageSession {
 
         let latest_color_field = Arc::clone(&self.latest_color_field);
         let color_field_notify = Arc::clone(&self.color_field_notify);
+        let pending_rail_events = Arc::clone(&self.pending_rail_events);
+        let rail_event_notify = Arc::clone(&self.rail_event_notify);
 
         self.sub_task = Some(tokio::spawn(async move {
             while let Ok(Some(event)) = subscriber.next_event().await {
-                if matches!(event, StageEvent::ColorFieldUpdated { .. }) {
-                    if let Ok(mut slot) = latest_color_field.lock() {
-                        *slot = Some(event);
+                match event {
+                    StageEvent::ColorFieldUpdated { .. } => {
+                        if let Ok(mut slot) = latest_color_field.lock() {
+                            *slot = Some(event);
+                        }
+                        color_field_notify.notify_one();
                     }
-                    color_field_notify.notify_one();
+                    StageEvent::RailAction { .. } | StageEvent::NeedTrayIcon { .. } => {
+                        if let Ok(mut queue) = pending_rail_events.lock() {
+                            if queue.len() >= 128 {
+                                queue.pop_front();
+                            }
+                            queue.push_back(event);
+                        }
+                        rail_event_notify.notify_one();
+                    }
+                    StageEvent::WallpaperLoaded { .. } | StageEvent::AdaptiveFadeChanged { .. } => {}
                 }
             }
         }));
@@ -687,8 +880,12 @@ impl StageSession {
         self.ensure_subscriber().await;
 
         if let Err(err) = self.client().load_wallpaper(image_path, display).await {
-            // Do not leave a freshly auto-spawned daemon idling with no loaded wallpaper.
-            if !was_spawned_before && self.spawned_by_self && self.active.is_none() {
+            // Do not leave a freshly auto-spawned wallpaper-only daemon idling with no loaded wallpaper.
+            if !was_spawned_before
+                && self.spawned_by_self
+                && self.active.is_none()
+                && !self.rail_running
+            {
                 self.shutdown(false).await;
             }
             return Err(err);
@@ -724,8 +921,19 @@ impl StageSession {
             .await
     }
 
-    pub(crate) async fn set_theme(&self, req: &StageRequest) -> Result<(), WallpaperError> {
-        if !self.enabled || !self.is_active() {
+    pub(crate) async fn set_theme(&mut self, req: &StageRequest) -> Result<(), WallpaperError> {
+        match req {
+            StageRequest::SetTheme { .. } => {
+                self.last_theme_req = Some(req.clone());
+            }
+            StageRequest::SetRailEdge { edge } => {
+                if matches!(edge.as_str(), "left" | "right" | "top" | "bottom") {
+                    self.desired_edge = edge.clone();
+                }
+            }
+            _ => {}
+        }
+        if !self.enabled || (!self.is_active() && !self.rail_running) {
             return Ok(());
         }
         self.client()
@@ -736,7 +944,7 @@ impl StageSession {
 
     pub(crate) async fn set_window_adjacent(&mut self, adjacent: bool) {
         self.last_window_adjacent = Some(adjacent);
-        if !self.enabled || !self.is_active() {
+        if !self.enabled || (!self.is_active() && !self.rail_running) {
             return;
         }
         let _ = self
@@ -746,6 +954,53 @@ impl StageSession {
             .await;
     }
 
+    pub(crate) async fn sync_rail_state(
+        &self,
+        state: &StageRailState,
+    ) -> Result<(), WallpaperError> {
+        if !self.enabled || !self.rail_running {
+            return Ok(());
+        }
+        self.client()
+            .with_timeout(Duration::from_millis(450))
+            .sync_rail_state(state)
+            .await
+    }
+
+    pub(crate) async fn upload_tray_icon(
+        &self,
+        icon_hash: u64,
+        width: u16,
+        height: u16,
+        rgba_b64: String,
+    ) -> Result<(), WallpaperError> {
+        if !self.enabled || !self.rail_running {
+            return Ok(());
+        }
+        self.client()
+            .with_timeout(Duration::from_millis(600))
+            .upload_tray_icon(icon_hash, width, height, rgba_b64)
+            .await
+    }
+
+    /// Clear ONLY Stage's wallpaper surface when `StageRole::Full` hosts the live optical rail
+    /// (preserving the rail seamlessly across `Static -> Video` or `Static -> SVG` switches), or
+    /// fall back to full daemon shutdown when running in legacy `--role wallpaper` mode.
+    pub(crate) async fn clear_wallpaper_or_shutdown(&mut self, include_external_active: bool) {
+        if self.rail_running {
+            let had_wallpaper = self.active.take().is_some();
+            if self.enabled && had_wallpaper {
+                let _ = self
+                    .client()
+                    .with_timeout(Duration::from_millis(450))
+                    .clear_wallpaper()
+                    .await;
+            }
+            return;
+        }
+        self.shutdown(include_external_active).await;
+    }
+
     pub(crate) async fn shutdown(&mut self, include_external_active: bool) {
         if let Some(task) = self.sub_task.take() {
             task.abort();
@@ -753,8 +1008,14 @@ impl StageSession {
         let spawned_by_self = self.spawned_by_self;
         let spawned_pid = self.spawned_pid;
         let active = self.active.take();
-        let should_send_shutdown =
-            self.enabled && (spawned_by_self || (include_external_active && active.is_some()));
+        let was_rail_running = self.rail_running;
+        self.rail_running = false;
+        self.rail_pid = None;
+        self.active_role = None;
+        self.rail_exit_pending = false;
+        let should_send_shutdown = self.enabled
+            && (spawned_by_self
+                || (include_external_active && (active.is_some() || was_rail_running)));
 
         if should_send_shutdown {
             let client = self.client().with_timeout(Duration::from_millis(450));

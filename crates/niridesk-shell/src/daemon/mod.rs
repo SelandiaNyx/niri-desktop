@@ -28,6 +28,7 @@
 mod domain_pipelines;
 mod ipc_dispatch;
 mod runtime;
+mod stage_rail_bridge;
 mod surfaces_lifecycle;
 mod theme_engine;
 mod ui_events;
@@ -44,7 +45,9 @@ use std::time::{Duration, Instant};
 
 use gtk4::prelude::*;
 use gtk4_layer_shell::KeyboardMode;
-use niridesk_design::{ColorFieldDamper, ColorFieldDampingConfig, generate_shell_gtk4_css};
+use niridesk_design::{
+    ColorFieldDamper, ColorFieldDampingConfig, StageUiResidencePolicy, generate_shell_gtk4_css,
+};
 use niridesk_ipc::{DaemonEvent, MonkeyProbeReport};
 use niridesk_sys::{BrightnessBackend, ProcessHealth};
 use tokio::sync::{broadcast, mpsc};
@@ -129,6 +132,13 @@ pub struct ShellCoordinator {
     pub ui_flush_scheduled: bool,
     pub next_ai_request_id: u64,
     pub active_ai_request_id: Option<u64>,
+    /// `true` while `niridesk-stage --role full` owns the optical Spatial Rail (GTK4 rail suspended).
+    pub stage_rail_active: bool,
+    pub stage_rail_dirty: bool,
+    pub last_stage_rail_state: Option<niridesk_ipc::stage::StageRailState>,
+    pub last_stage_tray_anchor: Option<(i32, i32)>,
+    pub residence_policy: StageUiResidencePolicy,
+    pub eco_idle_trim_timer: Option<glib::SourceId>,
 
     // Real GTK4 Spatial Surfaces
     pub wallpaper: WallpaperSurface,
@@ -232,6 +242,10 @@ impl ShellCoordinator {
         rail.set_rail_visible(model.snapshot.rail_visible);
 
         let applied_display_css_provider = css_provider.clone();
+        let initial_residence = StageUiResidencePolicy::from_slug(
+            &model.user_state.appearance.stage_ui_residence,
+        )
+        .unwrap_or_default();
         let mut coord = ShellCoordinator {
             model,
             css_provider,
@@ -282,6 +296,12 @@ impl ShellCoordinator {
             ui_flush_scheduled: false,
             next_ai_request_id: 1,
             active_ai_request_id: None,
+            stage_rail_active: false,
+            stage_rail_dirty: false,
+            last_stage_rail_state: None,
+            last_stage_tray_anchor: None,
+            residence_policy: initial_residence,
+            eco_idle_trim_timer: None,
             wallpaper,
             rail,
             quick_deck,
@@ -314,7 +334,9 @@ impl ShellCoordinator {
                 let Some(strong) = weak_coord.upgrade() else {
                     return glib::ControlFlow::Break;
                 };
-                strong.borrow().rail.refresh_clock();
+                let mut guard = strong.borrow_mut();
+                guard.rail.refresh_clock();
+                guard.sync_stage_rail_if_changed();
                 glib::ControlFlow::Continue
             });
         }
@@ -340,6 +362,7 @@ impl ShellCoordinator {
                 rc.borrow().backend.send(BackendCommand::SampleHardwareOnce);
                 Self::sync_deck_telemetry_timer(&rc, true);
             }
+            stage_rail_bridge::schedule_or_cancel_eco_idle_trim(&rc);
         }
 
         if let Some(display) = gdk4::Display::default() {

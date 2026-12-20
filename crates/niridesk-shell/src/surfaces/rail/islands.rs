@@ -113,6 +113,9 @@ pub(super) struct RailIslandHost {
     pub has_running_apps: Rc<Cell<bool>>,
     pub has_telemetry_or_tray: Rc<Cell<bool>>,
     pub rail_visible: Rc<Cell<bool>>,
+    /// `true` while `niridesk-stage --role full` owns the optical Spatial Rail so all 5 GTK4
+    /// rail islands remain hidden and unrealized (reclaiming 5 EGL/Vulkan swapchains).
+    pub stage_suspended: Rc<Cell<bool>>,
     /// Monotonic generation cancelling stale deferred edge/style remaps ONLY on layout changes.
     remap_gen: Rc<Cell<u64>>,
     /// Per-island monotonic generations cancelling stale deferred hides without aborting remaps.
@@ -254,6 +257,7 @@ impl RailIslandHost {
             has_running_apps: Rc::new(Cell::new(false)),
             has_telemetry_or_tray: Rc::new(Cell::new(true)),
             rail_visible: Rc::new(Cell::new(true)),
+            stage_suspended: Rc::new(Cell::new(false)),
             remap_gen: Rc::new(Cell::new(0)),
             hide_gens: std::array::from_fn(|_| Rc::new(Cell::new(0))),
         };
@@ -569,6 +573,9 @@ pub(crate) fn compute_island_should_be_visible(
 
 impl RailIslandHost {
     pub(super) fn island_should_be_visible(&self, idx: usize) -> bool {
+        if self.stage_suspended.get() {
+            return false;
+        }
         compute_island_should_be_visible(
             self.rail_visible.get(),
             self.active_style.get(),
@@ -576,6 +583,27 @@ impl RailIslandHost {
             self.has_telemetry_or_tray.get(),
             idx,
         )
+    }
+
+    /// Suspend or restore all 5 GTK4 Rail island windows during `niridesk-stage --role full` handoff.
+    ///
+    /// When `suspended == true`, waits for frame-idle on each mapped island, unmaps it cleanly, and
+    /// calls `WidgetExt::unrealize` + GL DMA-BUF reclaim + `malloc_trim(0)`. When `false`, restores
+    /// GTK4 Rail immediately for zero-downtime fallback if `niridesk-stage` exits.
+    pub fn set_stage_suspended(&self, suspended: bool) {
+        if self.stage_suspended.get() == suspended {
+            return;
+        }
+        self.stage_suspended.set(suspended);
+        let _ = self.bump_remap_gen();
+        if suspended {
+            for (idx, win) in self.all_windows().into_iter().enumerate() {
+                self.defer_hide_island(idx, win);
+            }
+        } else {
+            self.sync_visibility();
+            self.sync_dynamic_offsets();
+        }
     }
 
     fn defer_remap_island(&self, idx: usize, win: &gtk4::ApplicationWindow, remap_id: u64) {
@@ -836,15 +864,21 @@ impl RailIslandHost {
         }
     }
 
-    /// Synchronize visibility of all 5 island windows with `rail_visible`, `active_style`, and
-    /// elastic content flags (`has_running_apps`, `has_telemetry_or_tray`).
+    /// Synchronize visibility of all 5 island windows with `rail_visible`, `stage_suspended`,
+    /// `active_style`, and elastic content flags (`has_running_apps`, `has_telemetry_or_tray`).
     pub fn sync_visibility(&self) {
-        let vis = self.rail_visible.get();
+        let vis = self.rail_visible.get() && !self.stage_suspended.get();
         if !vis {
             for (idx, win) in self.all_windows().into_iter().enumerate() {
                 // Skip if the window is already retiring (opacity 0.0 via `BarToggle`'s deferred unmap).
                 if win.is_visible() && win.opacity() > 0.01 {
                     self.defer_hide_island(idx, win);
+                } else if !win.is_visible() && win.is_realized() && !win.is_mapped() {
+                    let was_gl = crate::wayland_bridge::window_uses_gl_renderer(win);
+                    WidgetExt::unrealize(win);
+                    if was_gl {
+                        crate::wayland_bridge::schedule_gl_dmabuf_reclaim();
+                    }
                 }
             }
             return;

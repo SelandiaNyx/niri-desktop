@@ -1,6 +1,6 @@
 # NiriDesk · 架构演进与工程交接文档 (Handover)
 
-> **工程治理与仓库地图**：改动代码或配置前请先阅读 [AGENTS.md](AGENTS.md)（三大最高工程准则）与 [docs/FILE_MAP.md](docs/FILE_MAP.md)（全仓 12-Crate、模块化子系统与分布式故障隔离地图）。
+> **工程治理与仓库地图**：改动代码或配置前请先阅读 [AGENTS.md](AGENTS.md)（三大最高工程准则）与 [docs/FILE_MAP.md](docs/FILE_MAP.md)（全仓 13-Crate、模块化子系统与分布式故障隔离地图）。
 
 ## 原生 Rust + GTK4 空间桌面架构全景
 
@@ -9,22 +9,22 @@ NiriDesk 采用 **13 个纯 Rust 2024 Cargo 工作区 Crate（4 大核心库 + 9
 
 | 架构维度 | 原生工程实现 |
 | :--- | :--- |
-| 常驻桌面守护进程 | 单一 `niridesk-shell` 进程（GTK4 + Tokio 事件循环，已移除冗余 `libadwaita` 链接、设 `MALLOC_ARENA_MAX=2`、惰性 `LRU(2)` CSS、无启动预热、隐藏浮层 `350ms` `unrealize`/`malloc_trim(0)` 回收，隐藏态 0% 硬件遥测轮询；通过 `systemd-run --user --scope --slice=app.slice` 隔离 Studio 与桌面应用） |
+| 常驻桌面守护进程 | 双进程协同架构：`niridesk-shell`（GTK4 + Tokio 事件循环，默认 `UiGtkRendererPreference::VulkanFirst` + `StageUiResidencePolicy::BalancedResident`，支持 `EcoOnDemand` 30s 空闲深度回收与 `UltraLowLatency` 浮层保留；已移除冗余 `libadwaita` 链接、设 `MALLOC_ARENA_MAX=2`、惰性 `LRU(2)` CSS、无启动预热、隐藏浮层 `350ms` `unrealize`/`malloc_trim(0)` 回收，隐藏态 0% 硬件遥测轮询；通过 `systemd-run --user --scope --slice=app.slice` 隔离 Studio 与桌面应用）+ `niridesk-stage --role full`（零 GTK 单 `EGL/GLES 3.2` 光学舞台） |
 | 快捷键 RPC 调度延迟 | **`< 0.5 ms`**（`niri/scripts/desktop` 直接 `exec` `niridesk-ctl`，8 字节帧头 `b"ND"` + 版本 + 编码 + 小端长度，`Bincode`/`Json` Unix Socket） |
-| 侧栏布局与停靠形态 | **Spatial Glass v2 多段悬浮岛 `Spatial Rail`**（默认 5 岛独立 Layer-Shell 表面，岛间 100% 透出原始壁纸并支持穿透点击，可一键经 `SetRailStyle` / `niridesk-ctl rail-style` 热切换至经典连续侧栏 `UnifiedSpine`），支持四向即时重排、空工作区微点折叠、滚轮工作区/音量直控、`3px` Cairo 微仪表负荷条（`telemetry.rs` `set_content_height(3)`，规范/注释目标 `2px`）、无线电量与原生 SNI 系统托盘 |
-| 系统设置工作台 | **11 页 All-in-One Studio (`niridesk-studio`)**：`Home` 系统总览（含一键修复、`.pacnew` 横幅与 **一键桌面场景模式 `modes_card.rs`**）+ 10 大分段子标签控制域，`<60ms` 非阻塞呈现 + `Ctrl+K` / `--card` 子标签感知深跳转（`jump_cards_audited = 90`） |
-| 命令面板与快捷联动 | **Omni-Ray `>` 命令与设置面板**（覆盖 **21 项即时 OS 动作** [含 5 项桌面模式直切] + **88 项 Studio 设置项**）、前缀模式（`:` 表情 / `;` 片段 / `.` 文件快跳 / `!` 进程 / 模糊窗口 `Ctrl+W` / 剪贴板 2.0）与 **Quick Deck 2.0 一键深跳转**，统一经 `OpenStudioCard` IPC 直达指定标签与卡片 |
+| 侧栏布局与停靠形态 | **Spatial Glass v2 光学多段悬浮岛 `Spatial Rail`**（正式会话默认由 `niridesk-stage --role full` 经单边 `niridesk-stage-rail` 承载 5 岛与 `UnifiedSpine` 渲染、Pango/Cairo `dlopen` 文字图集、Hash 增量 HiDPI SNI 托盘图标槽与严格 Idle 0 FPS，接管后自动挂起并 `unrealize` GTK4 5 岛；Stage 退出/`--ephemeral`/`NIRIDESK_DISABLE_STAGE_RAIL=1` 时无缝自动回退至 GTK4 5 岛独立 Layer-Shell 表面），支持四向即时重排、滚轮工作区/音量直控、独立 `Layer::Overlay` `DBusMenu` 托盘右键菜单与无线电量状态 |
+| 系统设置工作台 | **11 页 All-in-One Studio (`niridesk-studio`)**：`Home` 系统总览（含一键修复、`.pacnew` 横幅与 **一键桌面场景模式 `modes_card.rs`**）+ 10 大分段子标签控制域（含 Domain 1 `appearance-stage-policy` 舞台驻留与 GTK4 渲染器策略），`<60ms` 非阻塞呈现 + `Ctrl+K` / `--card` 子标签感知深跳转（`jump_cards_audited = 91`） |
+| 命令面板与快捷联动 | **Omni-Ray `>` 命令与设置面板**（覆盖 **21 项即时 OS 动作** [含 5 项桌面模式直切] + **89 项 Studio 设置项**）、前缀模式（`:` 表情 / `;` 片段 / `.` 文件快跳 / `!` 进程 / 模糊窗口 `Ctrl+W` / 剪贴板 2.0）与 **Quick Deck 2.0 一键深跳转**，统一经 `OpenStudioCard` IPC 直达指定标签与卡片 |
 | 界面语言体系 | `UiLocale::{ZhCn, EnUs}` 纯净单语实时切换（内建 `validate_single_language_copy` 编译/自检门禁） |
 | 运行时包依赖 | 全仓 `*.py = 0`，核心依赖全部来自 Arch 官方仓库（0 必需 AUR 包，0 `bindgen`/`cmake` 构建依赖） |
 
 ---
 
-### 二、 12-Crate 原生工作区职责边界
+### 二、 13-Crate 原生工作区职责边界
 
 #### 核心库 Crate（4 个）
 
 1. **`crates/niridesk-ipc/`**：
-   - 基于 `$XDG_RUNTIME_DIR/niridesk-shell.sock`（`0600` 权限，陈旧套接字安全重绑）的 8 字节帧头（`[b'S', b'N', version, codec, len_le0..4]`，小端序 `u32` 长度上限 `8 MiB`，`Bincode` 启用 `.reject_trailing_bytes()` 拒收尾随垃圾字节，异步读取从 `64 KiB` 渐进扩容）双编码（`WireCodec::Bincode` 默认路径 + `WireCodec::Json` 调试兼容）RPC 与 `SubscribeEvents` 实时事件流。
+   - 基于 `$XDG_RUNTIME_DIR/niridesk-shell.sock`（`0600` 权限，陈旧套接字安全重绑）的 8 字节帧头（`[b'N', b'D', version, codec, len_le0..4]`，小端序 `u32` 长度上限 `8 MiB`，`Bincode` 启用 `.reject_trailing_bytes()` 拒收尾随垃圾字节，异步读取从 `64 KiB` 渐进扩容）双编码（`WireCodec::Bincode` 默认路径 + `WireCodec::Json` 调试兼容）RPC 与 `SubscribeEvents` 实时事件流；并在 `stage.rs` 定义零 `tokio` 的 `niridesk-stage` NDJSON 协议（含 `ClearWallpaper`、`SyncRailState`、`UploadTrayIcon`、`StageEvent::{RailAction, NeedTrayIcon}` 与 RFC 4648 base64 RGBA8 编解码）。
    - 定义 `UiLocale`、`DockEdge`、`RailStyle`（`FloatingIslands` 默认 / `UnifiedSpine`）、11 页 `StudioTab`（`Home` + 10 域，兼容 25+ 历史别名）、`ShellSurface`、扩展 `DaemonRequest`（含 `SetRailStyle { style, show_telemetry }`、`OpenStudioCard { tab, card_id }` 与 `is_valid_studio_card_id` `^[a-z0-9_-]{1,64}$` 校验、`ReloadTheme`、`SetDockEdge`、`SetLocale`、`ScreenRecordToggle`、`OcrCapture`、`SetClockTimezone`）及 `ShellStateSnapshot` 完整状态快照协议。
 2. **`crates/niridesk-design/`**：
    - 定义 `ArchitecturalCrisp` (`48px`)、`SoftTactile` (`52px`)、`TechnicalChamfer` (`44px`) 三大几何原型与 **18 套深/浅双模预设（36 种组合）**。
@@ -52,8 +52,8 @@ NiriDesk 采用 **13 个纯 Rust 2024 Cargo 工作区 Crate（4 大核心库 + 9
 5. **`crates/niridesk-shell/`**：
    - 统一 `org.niridesk.Shell` 空间守护进程，将调度核、后端桥与交互表面全面模块化：
      - `src/backend/`（7 模块）：`mod`、`dbus_bridge`、`audio_brightness`、`telemetry_workers`、`wallpaper`、`launchers`（`systemd-run --user --scope --slice=app.slice` Studio 隔离与 `--tab`/`--card` 传递）与 `tests`。
-     - `src/daemon/`（8 模块）：`mod`、`surfaces_lifecycle`（帧时钟感知延迟 offscreen unmap `surface_is_frame_preparing`/`pending_unmaps` + next-idle `wl_region` 掩码 + `open_studio_card`）、`theme_engine`、`domain_pipelines`、`ui_events`、`ipc_dispatch`、`runtime` 与 `tests`。
-     - `src/surfaces/`：模块化 `rail/`（9 模块，含 `islands.rs` 5 岛原生悬浮侧栏与热切换）、`quick_deck/`（6 模块，含升级示波器级 Cairo 波形与一键深跳 Studio 卡片）、`omniray/`（4 模块，含按屏幕高度自适应定位与 `>` 命令面板 87 Studio 卡片 + 14 OS 动作）、`ai_drawer/`（5 模块，含 `gio::spawn_blocking` 离主线程脱敏诊断芯片），以及 `notifications`、`osd`、`toast`、`power`、`polkit`、`wallpaper`。
+     - `src/daemon/`（9 模块）：`mod`、`surfaces_lifecycle`（帧时钟感知延迟 offscreen unmap `surface_is_frame_preparing`/`pending_unmaps` + next-idle `wl_region` 掩码 + 策略驱动 `unrealize` + `open_studio_card`）、`stage_rail_bridge`（`StageRailState` 去重同步、FNV-1a Hash 增量 HiDPI SNI 图标渲染与 `UploadTrayIcon`、17 项 `StageRailAction` 分发、`StageUiResidencePolicy::EcoOnDemand` 30s 深度回收）、`theme_engine`、`domain_pipelines`、`ui_events`、`ipc_dispatch`、`runtime` 与 `tests`。
+     - `src/surfaces/`：模块化 `rail/`（9 模块，含 `islands.rs` 5 岛原生悬浮侧栏/Stage 接管挂起回退 与 `sni_tray_ui.rs::present_standalone_menu` 独立 `Layer::Overlay` `DBusMenu` 浮层）、`quick_deck/`（8 模块）、`omniray/`（6 模块，含 `>` 命令面板 21 OS 动作 + 89 Studio 设置项）、`ai_drawer/`（5 模块，含 `gio::spawn_blocking` 离主线程脱敏诊断芯片），以及 `notifications`、`osd`、`toast`、`power`、`polkit`、`wallpaper`。
 6. **`crates/niridesk-studio/`**：
    - `org.niridesk.Studio` (`1120×760` `AdwApplicationWindow`)，涵盖 `Home` 总览 + 10 大全模块化控制域目录（`src/domains/*`）与页内分段子标签工作区（包裹非宽度传播横向 `GtkScrolledWindow` 杜绝 `en_US` 溢出），支持 `Ctrl+K` 子标签感知跳转与 `--tab` / `--card` 命令行及单实例深跳转直达。
 7. **`crates/niridesk-ctl/`**：
@@ -68,8 +68,8 @@ NiriDesk 采用 **13 个纯 Rust 2024 Cargo 工作区 Crate（4 大核心库 + 9
     - 原生 `zwlr_screencopy_manager_v1` 全屏冻结截图、12px Niri 窗口磁吸、8× 放大镜取色、10 种矢量标注/脱敏与离线 Tesseract OCR 套件。
 12. **`crates/niridesk-rgb/`**：
     - 零常驻纯 Rust Linux `hidraw` 主板 ARGB (`0cf2:7750` / `0416:5021`) 与 Razer DeathAdder V3 HyperSpeed (`1532:00c5` 无线 / `1532:00c4` 有线) 控制器；`65-niridesk-rgb.rules` 将 `1532:*` `uaccess` ACL 严格收束至鼠标 HID 接口 (`bInterfaceClass=03 / SubClass=01 / Protocol=02`)，避免暴露键盘原始 HID，缺硬件时零错误安全跳过。
-13. **`crates/niridesk-stage/`（Phase 2 Milestone 1–2 光学舞台底座与实时静态壁纸接管）**：
-    - 零 GTK4 / 零 `libadwaita` / 零 `libmpv` / 零 `gdk-pixbuf` / 零 `libglycin` / 零 `tiny-skia` 的 **`1.35 MiB`** 单 `EGL 1.5 / GLES 3.2` 原生 Wayland 光学舞台进程（支持 `--role wallpaper|full` 与 `$XDG_RUNTIME_DIR/niridesk-stage.sock` 零 `tokio` 非阻塞 NDJSON IPC 服务，运行时 `dlopen` `libpng16`/`libturbojpeg`/`libwebp` 零硬链接解码）：内置 `main_device` 显式验卡（0 副卡打开）、强制 `eglSwapInterval(0)` + 每表面 `wl_surface::frame` 调度（静息 `0.00%` CPU / `0` 杂散帧回调）、4K 静态壁纸（单 32 MiB DMA-BUF，上传后即释 CPU 缓冲）+ 1/4 Dual-Kawase 模糊 + `64×36` 异步 PBO `ColorFieldUpdated` 推送（0 `glFinish` 阻塞）、解析弹簧 + 强制 `adaptive_fade` Squircle (`p=4`) Snell 折射（实时联动 Niri 窗口贴边归零）、扫描线圆角 `ext_background_effect_v1` 模糊 + 仅胶囊 `set_input_region` + `exclusive_zone = rail_w + margin`、被动 `node.passive=true` PipeWire FFT 与 8/8 无头 `--self-test`。
+13. **`crates/niridesk-stage/`（Phase 2 Milestone 1–3 光学舞台：静态壁纸 + 单边光学 `Spatial Rail` 全接管）**：
+    - 零 GTK4 / 零 `libadwaita` / 零 `libmpv` / 零 `gdk-pixbuf` / 零 `libglycin` / 零 `tiny-skia` 的 **`1.6 MiB`** 单 `EGL 1.5 / GLES 3.2` 原生 Wayland 光学舞台进程（支持 `--role wallpaper|full` 与 `$XDG_RUNTIME_DIR/niridesk-stage.sock` 零 `tokio` 非阻塞 NDJSON IPC 服务，运行时 `dlopen` `libpng16`/`libturbojpeg`/`libwebp` 与 Pango/Cairo `512×512` LRU 文字图集 + 5×7 ASCII 回退）：内置 `main_device` 显式验卡（0 副卡打开）、强制 `eglSwapInterval(0)` + 每表面 `wl_surface::frame` 严格事件驱动 **Idle 0 FPS** 调度（实机 4K 5 秒静置 `0` CPU ticks）、4K 静态壁纸 + 单紧贴边栏光学 `Spatial Rail`（命名空间 `niridesk-stage-rail` 规避 Niri 岛间透明缝隙双模糊、`FloatingIslands`/`UnifiedSpine` × 4 向停靠、Hash 增量 HiDPI SNI 托盘图标纹理槽缓存、全指针/滚轮交互回传、`ClearWallpaper` 保持 Rail 存活）、1/4 Dual-Kawase 模糊 + `64×36` 异步 PBO `ColorFieldUpdated` 推送、解析弹簧 + 强制 `adaptive_fade` Squircle (`p=4`) Snell 折射（Niri 窗口贴边严格归 `0.0`）、被动 `node.passive=true` PipeWire FFT 与 **9/9** 无头 `--self-test`。
 
 ---
 
@@ -82,13 +82,17 @@ NiriDesk 采用 **13 个纯 Rust 2024 Cargo 工作区 Crate（4 大核心库 + 9
 - **`portals/niri-portals.conf`**：显式固定 `org.freedesktop.impl.portal.FileChooser=gtk;`，确保无 Nautilus 的 `minimal` 安装同样拥有可用文件选择器。
 - **`niri/scripts/`、`tools/`、`bootstrap.sh`、`control.sh`、`check.sh`**：
   - 全套 **10 个**纯 Bash/POSIX 脚本（含共享 GPU 拓扑分类库 **`tools/lib-gpu-topology.sh`**，被 `tools/niri-render-guard.sh` 与 `niri/scripts/gpu-run` 共同 `source`；`gpu-run` 对专有 NVIDIA PRIME offload 省略 `DRI_PRIME`），通过 `bash -n` 与 `shellcheck --severity=warning` 零警告门禁；`control.sh` 修复了 Bash 5.3 `patsub_replacement` 单元渲染问题并支持 `repair` 别名与扩展版 `print-cutover`（含 `zram-generator.conf.d/50-niridesk.conf`、`99-niridesk-studio.conf`、Bluetooth `Experimental = true`）。
-- **Phase 0 + Phase 1 + Waves 2–12 + Phase 2 Milestone 1–2 演进与当前验证基线**：
-  - 全仓 **`338` 个 `.rs` 文件**（`331` 非空 `crates/*/src`、`310` 生产文件、**`154` 条唯一键位**、**`0` `.py`**、**`0` `libddcutil`**）、GTK `>= 4.12` / Adw `>= 1.5` ABI 底线、全工作区 **`902` 项测试全绿**（`902 passed / 0 failed / 0 ignored`）；`check.sh --config`、`clippy -D warnings` 与 **8 端 `--self-test`（含 `niridesk-stage` 8/8）**全绿。
-  - **Phase 2 Milestone 2 实机接管总账（4K@160Hz，真实 `niridesk-shell + niridesk-stage` 联跑）**：`niridesk-stage --role wallpaper` 自动接管静态壁纸并推送 `64×36` PBO `ColorFieldUpdated` 与 Niri 窗口贴边 `adaptive_fade=0.0`；`niridesk-shell` 退隐 `unrealize` GTK4 壁纸后其 DMA-BUF 由 **`65.56 MiB → 1.75 MiB`（-97.3%）**，`niridesk-stage` 仅占 **`1 FD / 32.00 MiB`**（`15.24 MiB Private_Dirty` / `5` 线程 / `0` 副卡 FD），**全系统 4K DMA-BUF 总账再腰斩至 `33.75 MiB`（`11 FDs`，较 Phase 0 前 `206.64 MiB` 下降 `-83.7%`）**；全系统 `Private_Dirty = 81.15 MiB`（双上下文过渡态，Milestone 3 迁移 Rail 后将进一步下探至 `~52–56 MiB`）。
+- **Phase 0 + Phase 1 + Waves 2–12 + Phase 2 Milestone 1–3 演进与当前验证基线**：
+  - 全仓 **`347` 个 `.rs` 文件**（`340` 非空 `crates/*/src`、`319` 生产文件、**`154` 条唯一键位**、**`0` `.py`**、**`0` `libddcutil`**）、GTK `>= 4.12` / Adw `>= 1.5` ABI 底线、全工作区 **`916` 项测试全绿**（`916 passed / 0 failed / 0 ignored`）；`check.sh`（`all` 模式）、`clippy -D warnings` 与 **8 端 `--self-test`（含 `niridesk-stage` 9/9、`niridesk-studio` `jump_cards_audited = 91`）**全绿。
+  - **Phase 2 Milestone 3 实机接管总账（4K@160Hz `DP-6` `1.25×`，真实 `niridesk-shell + niridesk-stage --role full` 联跑，`niridesk-wallpaperd` 未运行）**：
+    - `niridesk-stage --role full`（`1.7 MiB`，48 槽 HiDPI 品牌/应用/Symbolic/SNI 图标缓存 + Niri `ext_background_effect_v1` 真实时窗口毛玻璃）统一接管 `niridesk-wallpaper` + 单边光学 `niridesk-stage-rail`（`swap_interval = 0`、`main_device_matches = true`、仅绑定主卡 `/dev/dri/renderD129`、0 副卡 FD、`5s` 空闲 `0` CPU ticks）：`PSS = 32.84 MiB`、`Private_Dirty = 24.30 MiB`、`DMA-BUF = 3 (36.00 MiB)`（4K 壁纸 `32 MiB` + 单边 Rail `2×2 MiB`）。
+    - `niridesk-shell`（默认 `UiGtkRendererPreference::VulkanFirst` + `StageUiResidencePolicy::BalancedResident`）在 Stage 接管后挂起并 `unrealize` 全部 5 座 GTK4 Rail 岛与 GTK4 壁纸：`PSS = 65.47 MiB`（较 M2 `98.49 MiB` `-33.5%`）、`Private_Dirty = 45.28 MiB`（较 M2 `73.54 MiB` `-38.4%`）、**`DMA-BUF = 0 (0.00 MiB)`**（较 M2 `7 FDs` 降为 `0`）。
+    - **全系统合并总账（`niridesk-shell + niridesk-stage`）**：**`PSS = 98.31 MiB`**（较 M2 `119.13 MiB` `-17.5%`）、**`Private_Dirty = 69.58 MiB`**（较 M2 `89.14 MiB` `-21.9%`）、**`DMA-BUF = 3 FDs (36.00 MiB)`**（较 M2 `8 FDs` `-62.5%`）。
+  - **Phase 2 Milestone 3 3 轮冷启隔离 Chaos Monkey（默认 `VulkanFirst`，连续 2 轮 `passed=true`）**：确认轮 `3852 ops`、`7.83 s`、`p50=0.105 ms`、`p95=2.229 ms`、`p99=6.937 ms`、**`Stage 5 p99=24.21 ms`**、**全局 `max=47.204 ms`**、`RSS delta=+4,648 KiB`、`FD delta=+0`、`24/24` 畸形 IPC 与 `22/22` `OpenStudioCard` 探测通过、`0` GTK/Niri 警告、`0 B` stderr。
   - **Waves 2–9 核心新增模块与体验闭环**：
     - **Quick Deck 2.0**：可折叠 PipeWire 单应用混音 (`per_app_mixer.rs`)、麦克风静音胶囊、MPRIS 2.0 进度条/多播放器/有界 CPU `MemoryTexture` (`LRU(4)`) 封面、`Instant` 零空转番茄钟/20-20-20 护眼计时 (`focus_timer.rs`) 同步至 Rail 环境胶囊。
     - **Smart Notifications 2.0**：模块化 `surfaces/notifications/{mod,grouping,otp_extract,dnd_schedule,tests}.rs`、应用折叠堆叠、双语 2FA/OTP 一键复制胶囊（UTF-8 `\u{3000}` 全角空白安全边界）、定时 DND 贪睡 + 静默时段手动覆盖锁存、一键静音应用；限宽/限行 Toast 绘制与有界 OTP 扫描将 Stage 3 `120–135 ms` 绘制阻塞降至 **`7.54 ms`**。
-    - **Omni-Ray Power Modes 2.0 & 剪贴板 2.0**：`:` 350+ 双语表情/颜文字 (`omniray_emoji.rs`)、`;` 故障隔离片段 (`omniray_snippets.rs`)、`.` 有界异步 `$HOME` 文件快跳 (`power_modes.rs`)、`!` UID 过滤 `/proc` 进程管理、Unix 时间戳/时区求值、模糊窗口模式 (`Ctrl+W` 关闭)、剪贴板 2.0（`Ctrl+P` 固定、`All/Pinned/Text/Links/Images` 分类过滤、异步内联 `tesseract` 图片 OCR 与安全本地粘贴转换 `clipboard_ops.rs`），以及 `>` 命令面板（**21 项 OS 动作含 5 项桌面模式直切 + 88 项 Studio 设置项**）。
+    - **Omni-Ray Power Modes 2.0 & 剪贴板 2.0**：`:` 350+ 双语表情/颜文字 (`omniray_emoji.rs`)、`;` 故障隔离片段 (`omniray_snippets.rs`)、`.` 有界异步 `$HOME` 文件快跳 (`power_modes.rs`)、`!` UID 过滤 `/proc` 进程管理、Unix 时间戳/时区求值、模糊窗口模式 (`Ctrl+W` 关闭)、剪贴板 2.0（`Ctrl+P` 固定、`All/Pinned/Text/Links/Images` 分类过滤、异步内联 `tesseract` 图片 OCR 与安全本地粘贴转换 `clipboard_ops.rs`），以及 `>` 命令面板（**21 项 OS 动作含 5 项桌面模式直切 + 89 项 Studio 设置项**）。
     - **动态色彩生态 2.0 & 桌面场景模式**：`.ndtheme` 可移植主题包 (`theme_pack.rs`)、3 级 WCAG AAA + APCA `|Lc|` 对比度护盾、持久化 `hue_nudge_deg`/`chroma_scale`、`ColorFieldDamper` + 自适应 `edge_luma_p95` 遮罩、零网络本地时钟/NOAA 太阳昼夜调度 (`day_night_schedule.rs`，含手动覆盖锁存)、一键桌面模式（`desktop_modes.rs` + Home `modes_card.rs` + OSD + `niridesk-rgb` 最佳努力联动）、壁纸防重复洗牌 `ShuffleDeck` (`shuffle_bag.rs`) 与 4 条验证通过的窗口规则启动模板 (`window_rules_ui.rs`)。
     - **Capture / Power / Lock / Greeter / RGB / CTL**：`niridesk-capture` 悬浮贴图 (`pin_window.rs`) + 异步离线二维码/OCR (`qr_scan.rs`)；模块化 `surfaces/power/{mod,inhibitors,tests}.rs`（`/proc/uptime`、`systemd-inhibit` 横幅、UEFI 重启、3s 可取消倒计时）；`niridesk-lock` (`media_status.rs`) 与 `niridesk-greeter` (`power_badge.rs`) **双端移除未用 `gtk4`/`gdk4` 依赖改用 `gdk-pixbuf`（`0` `libgtk`/`libgdk-4` 链接）**；`niridesk-rgb` Track 1B 动态同步与 `rgb mode`；`niridesk-ctl` 直达子命令（`windows`/`commands`/`theme-toggle`/`night-light-toggle`/`mode`）、原生 `bash`/`fish`/`zsh` 补全 (`completions.rs`，由 `control.sh` 与 PKGBUILD 自动安装) 及 Wave 2–5 Monkey 探针。
   - **Wave 12 Stage-5 GL DMA-BUF 三步回收与主循环减负（`wayland_bridge.rs` / `theme_engine.rs` / `rail` / `ui_events.rs` / `ipc_dispatch.rs`）**：零 `unsafe`、`LOW` 优先级 `GdkGLContext` 瞬态切换 + 队列泵送回收 Mesa `dri2_wl` 滞留 `4 MiB` 弹窗及改尺寸 Rail `/dmabuf:` FD（非 GL 后端静默 no-op）；消除 `SetDockEdge`/`SetRailStyle` 双重条带重建、隐藏 `QuickDeck`/`NotificationDrawer` 急切重建与 `DesktopMode` 中间 OSD 闪烁。

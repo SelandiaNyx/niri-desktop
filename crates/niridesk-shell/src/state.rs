@@ -490,6 +490,18 @@ pub enum UiEvent {
     WallpaperDisplayUpdated(WallpaperDisplayPrefs),
     DesktopAppsUpdated(Vec<DesktopAppEntry>),
     MonitorsChanged,
+
+    // Phase 2 M3: `niridesk-stage --role full` Optical Rail & UI Residence Policy
+    StageRailStateChanged {
+        active: bool,
+    },
+    StageRailAction(niridesk_ipc::stage::StageRailAction),
+    StageNeedTrayIcon {
+        item_id: String,
+        icon_hash: u64,
+        target_px: u16,
+    },
+    SetStageUiResidencePolicy(niridesk_design::StageUiResidencePolicy),
 }
 
 /// Commands dispatched from the GTK4 main loop to the background Tokio `BackendWorker`.
@@ -598,6 +610,13 @@ pub enum BackendCommand {
     WallpaperReloadDisplay,
     StageSyncWindowAdjacent(bool),
     StageSyncTheme(Box<niridesk_ipc::stage::StageRequest>),
+    StageSyncRailState(Box<niridesk_ipc::stage::StageRailState>),
+    StageUploadTrayIcon {
+        icon_hash: u64,
+        width: u16,
+        height: u16,
+        rgba_b64: String,
+    },
     ToggleScreenRecord,
     RunScreenOcr {
         preferred_lang: Option<String>,

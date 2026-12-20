@@ -451,16 +451,17 @@ fn lerp_rgba_oklch(from: [f32; 4], to: [f32; 4], w: f64) -> [f32; 4] {
     ]
 }
 
-/// Process residence policy for the GTK UI satellite (`niridesk-ui-gtk`).
+/// Process residence policy for the GTK UI host (`niridesk-shell`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StageUiResidencePolicy {
-    /// Keep the UI process resident in memory for sub-2 ms Omni-Ray summoning (default).
+    /// Keep the UI host resident in memory for sub-2 ms Omni-Ray summoning (default).
     #[default]
     BalancedResident,
-    /// Opt-in idle exit after 30 seconds to minimize memory footprint.
+    /// Opt-in deep reclaim of hidden overlay surfaces and CSS caches after 30 s idle while
+    /// keeping hotkeys, IPC, and notifications live.
     EcoOnDemand,
-    /// Opt-in pre-realized windows and pipelines for minimum summon latency.
+    /// Opt-in pre-realized overlay windows and pipelines for minimum summon latency.
     UltraLowLatency,
 }
 
@@ -511,7 +512,7 @@ impl StageUiResidencePolicy {
                 "保持面板进程常驻内存，确保瞬时呼出与极低延迟交互。"
             }
             (Self::EcoOnDemand, UiLocale::ZhCn) => {
-                "面板闲置三十秒后自动退出以节省内存，下次唤起时重新启动。"
+                "面板闲置三十秒后深度释放隐藏窗口与样式缓存以节省内存，同时保持快捷键与通知即时响应。"
             }
             (Self::UltraLowLatency, UiLocale::ZhCn) => {
                 "预先初始化面板窗口与渲染管线，优先保障最快响应速度。"
@@ -520,7 +521,7 @@ impl StageUiResidencePolicy {
                 "Keep the panel process resident in memory for instant sub-2 ms Omni-Ray summoning."
             }
             (Self::EcoOnDemand, UiLocale::EnUs) => {
-                "Exit the panel process after 30 seconds idle to save memory and relaunch on demand."
+                "Release hidden panel surfaces and style caches after 30 seconds idle to save memory while keeping hotkeys and notifications live."
             }
             (Self::UltraLowLatency, UiLocale::EnUs) => {
                 "Pre-realize panel windows and render pipelines to prioritize minimum summon latency."
@@ -529,7 +530,7 @@ impl StageUiResidencePolicy {
     }
 }
 
-/// GTK4 renderer backend preference for `niridesk-ui-gtk`.
+/// GTK4 renderer backend preference for `niridesk-shell`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UiGtkRendererPreference {

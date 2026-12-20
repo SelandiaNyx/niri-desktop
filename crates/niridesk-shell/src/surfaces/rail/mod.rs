@@ -249,6 +249,9 @@ impl SpatialRailSurface {
 
     /// Whether the named island window should be mapped while the rail itself is visible.
     pub fn island_should_be_visible(&self, key: &str) -> bool {
+        if self.host.stage_suspended.get() {
+            return false;
+        }
         match self.host.active_style.get() {
             RailStyle::UnifiedSpine => key == "niridesk-rail",
             RailStyle::FloatingIslands => match key {
@@ -258,6 +261,22 @@ impl SpatialRailSurface {
                 _ => false,
             },
         }
+    }
+
+    /// Suspend or restore all 5 GTK4 Rail island windows when `niridesk-stage --role full`
+    /// takes ownership of (or releases) the optical Spatial Rail.
+    pub fn set_stage_suspended(&self, suspended: bool) {
+        if suspended {
+            self.retire_active_popover();
+        } else {
+            self.tray.dismiss_standalone_menu();
+        }
+        self.host.set_stage_suspended(suspended);
+    }
+
+    /// Return `true` while GTK4's Spatial Rail islands are suspended for `niridesk-stage --role full`.
+    pub fn is_stage_suspended(&self) -> bool {
+        self.host.stage_suspended.get()
     }
 
     /// Active rail layout style (`FloatingIslands` vs `UnifiedSpine`).
@@ -280,6 +299,7 @@ impl SpatialRailSurface {
     /// on its owning island window (called before `BarToggle` hides islands).
     pub fn retire_active_popover(&self) {
         retire_existing_popover(&self.active_popover);
+        self.tray.dismiss_standalone_menu();
     }
 
     /// Recompute dynamic sibling margins (`apps_window` / `telemetry_window`) after mapping.
@@ -304,6 +324,9 @@ impl SpatialRailSurface {
 
     /// Count active GTK4 widgets across the primary navigation surface and all sibling islands.
     pub fn widget_count(&self) -> u32 {
+        if self.host.stage_suspended.get() {
+            return 0;
+        }
         match self.host.active_style.get() {
             RailStyle::FloatingIslands => self
                 .host
@@ -534,14 +557,29 @@ impl SpatialRailSurface {
         );
     }
 
-    /// Open a styled GTK4 `Popover` menu for a fetched `com.canonical.dbusmenu` tree.
+    /// Open a styled GTK4 `Popover` menu for a fetched `com.canonical.dbusmenu` tree
+    /// (falling back cleanly to a transient standalone Layer-Shell popup when `niridesk-stage`
+    /// owns the optical rail and GTK4 rail islands are suspended).
     pub fn present_tray_menu(
         &self,
         registered_id: &str,
         menu_path: &str,
         root: &TrayMenuNode,
         locale: UiLocale,
+        stage_anchor_xy: Option<(i32, i32)>,
     ) {
+        if self.host.stage_suspended.get() {
+            self.tray.present_standalone_menu(
+                registered_id,
+                menu_path,
+                root,
+                locale,
+                self.layout.current_edge.get(),
+                self.layout.current_rail_w.get(),
+                stage_anchor_xy,
+            );
+            return;
+        }
         self.tray.present_menu(
             registered_id,
             menu_path,

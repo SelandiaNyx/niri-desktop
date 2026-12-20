@@ -23,6 +23,7 @@ pub mod egl;
 pub mod gles;
 pub mod image_io;
 pub mod pipewire;
+pub mod text_atlas;
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr::NonNull;

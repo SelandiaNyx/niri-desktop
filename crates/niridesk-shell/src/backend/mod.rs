@@ -177,6 +177,11 @@ async fn run_backend_worker(
     .await;
 
     let mut wallpaper = WallpaperWorker::start(ephemeral, &ui_tx);
+    if !ephemeral {
+        wallpaper
+            .start_stage_rail_if_enabled(user_state.appearance.rail_edge.as_slug())
+            .await;
+    }
     let mut studio = StudioSupervisor::new(ephemeral, ui_tx.clone());
     let mut screen_recorder = ScreenRecorderState::new(ephemeral, ui_tx.clone());
     let (theme_written_tx, mut theme_written_rx) = mpsc::unbounded_channel::<()>();
@@ -207,6 +212,7 @@ async fn run_backend_worker(
     let wp_eof_notify = wallpaper.eof_notify.clone();
     let wp_color_notify = wallpaper.color_field_notify.clone();
     let wp_stage_color_notify = wallpaper.stage_color_field_notify.clone();
+    let wp_stage_rail_notify = wallpaper.stage_rail_event_notify.clone();
     let mut clean_shutdown_done = false;
 
     loop {
@@ -220,6 +226,9 @@ async fn run_backend_worker(
             }
             _ = wp_stage_color_notify.notified(), if !ephemeral => {
                 wallpaper.on_stage_color_field_notified();
+            }
+            _ = wp_stage_rail_notify.notified(), if !ephemeral => {
+                wallpaper.on_stage_rail_events_notified();
             }
             Some(locked) = locker_state_rx.recv(), if !ephemeral => {
                 wallpaper.on_screen_locked_changed(locked).await;
@@ -480,6 +489,19 @@ async fn run_backend_worker(
                     }
                     BackendCommand::StageSyncTheme(req) => {
                         wallpaper.sync_stage_theme(&req).await;
+                    }
+                    BackendCommand::StageSyncRailState(state) => {
+                        wallpaper.sync_stage_rail_state(&state).await;
+                    }
+                    BackendCommand::StageUploadTrayIcon {
+                        icon_hash,
+                        width,
+                        height,
+                        rgba_b64,
+                    } => {
+                        wallpaper
+                            .upload_stage_tray_icon(icon_hash, width, height, rgba_b64)
+                            .await;
                     }
                     BackendCommand::ToggleScreenRecord => {
                         screen_recorder.toggle().await;

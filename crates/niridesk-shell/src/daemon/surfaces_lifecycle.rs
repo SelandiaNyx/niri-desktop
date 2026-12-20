@@ -36,6 +36,10 @@ use gtk4::prelude::*;
 use gtk4_layer_shell::{KeyboardMode, LayerShell};
 use niridesk_ipc::{DaemonEvent, ShellSurface, StudioTab, SurfaceAction};
 
+use super::stage_rail_bridge::{
+    overlay_retire_unrealize_delay, schedule_or_cancel_eco_idle_trim,
+    should_unrealize_overlay_on_retire,
+};
 use super::theme_engine::{schedule_deferred_theme_housekeeping, trim_allocator_memory};
 use super::{STUDIO_APP_ID, ShellCoordinator};
 use crate::state::{BackendCommand, OmniMode};
@@ -398,37 +402,43 @@ impl ShellCoordinator {
             {
                 surf.set_input_region(None);
             }
+            let residence_policy = guard.residence_policy;
             drop(guard);
 
-            // Reclaim hidden overlay Mesa EGL swapchain / DMA-BUF buffers after a short idle
-            // window so closed drawers never pin tens of MiB of GPU memory indefinitely.
-            let weak_reclaim = Rc::downgrade(&strong);
-            let win_reclaim = win.clone();
-            glib::timeout_add_local_once(Duration::from_millis(350), move || {
-                let Some(s) = weak_reclaim.upgrade() else {
-                    return;
-                };
-                let should_unrealize = {
-                    let mut g = s.borrow_mut();
-                    let ok = !g.is_surface_key_open(key)
-                        && g.surface_unmap_seq.get(key).copied() == Some(seq)
-                        && !win_reclaim.is_visible()
-                        && !win_reclaim.is_mapped()
-                        && win_reclaim.is_realized();
-                    if ok && let Some(ref mut mgr) = g.blur_mgr {
-                        mgr.release_window_blur(win_reclaim.upcast_ref());
+            // Reclaim hidden overlay Mesa EGL / Vulkan swapchain / DMA-BUF buffers according to
+            // the active `StageUiResidencePolicy` (`UltraLowLatency` keeps primary overlays warm;
+            // `BalancedResident` unrealizes after 350ms; `EcoOnDemand` unrealizes after 120ms).
+            if should_unrealize_overlay_on_retire(residence_policy, key) {
+                let weak_reclaim = Rc::downgrade(&strong);
+                let win_reclaim = win.clone();
+                let reclaim_delay = overlay_retire_unrealize_delay(residence_policy);
+                glib::timeout_add_local_once(reclaim_delay, move || {
+                    let Some(s) = weak_reclaim.upgrade() else {
+                        return;
+                    };
+                    let should_unrealize = {
+                        let mut g = s.borrow_mut();
+                        let ok = should_unrealize_overlay_on_retire(g.residence_policy, key)
+                            && !g.is_surface_key_open(key)
+                            && g.surface_unmap_seq.get(key).copied() == Some(seq)
+                            && !win_reclaim.is_visible()
+                            && !win_reclaim.is_mapped()
+                            && win_reclaim.is_realized();
+                        if ok && let Some(ref mut mgr) = g.blur_mgr {
+                            mgr.release_window_blur(win_reclaim.upcast_ref());
+                        }
+                        ok
+                    };
+                    if should_unrealize {
+                        let was_gl = crate::wayland_bridge::window_uses_gl_renderer(&win_reclaim);
+                        WidgetExt::unrealize(&win_reclaim);
+                        if was_gl {
+                            crate::wayland_bridge::schedule_gl_dmabuf_reclaim();
+                        }
+                        trim_allocator_memory();
                     }
-                    ok
-                };
-                if should_unrealize {
-                    let was_gl = crate::wayland_bridge::window_uses_gl_renderer(&win_reclaim);
-                    WidgetExt::unrealize(&win_reclaim);
-                    if was_gl {
-                        crate::wayland_bridge::schedule_gl_dmabuf_reclaim();
-                    }
-                    trim_allocator_memory();
-                }
-            });
+                });
+            }
         });
     }
 
@@ -647,6 +657,7 @@ impl ShellCoordinator {
         for (key, seq, win) in sibling_unmaps {
             Self::schedule_deferred_unmap(rc_self, key, seq, win);
         }
+        schedule_or_cancel_eco_idle_trim(rc_self);
         true
     }
 
@@ -786,6 +797,7 @@ impl ShellCoordinator {
             for (key, seq, win) in sibling_unmaps {
                 Self::schedule_deferred_unmap(rc_self, key, seq, win);
             }
+            schedule_or_cancel_eco_idle_trim(rc_self);
             return target_open;
         }
 
@@ -927,6 +939,7 @@ impl ShellCoordinator {
                         this.model.snapshot.unread_notifications = 0;
                         this.rail
                             .sync_notification_badge(0, this.model.snapshot.dnd_enabled);
+                        this.sync_stage_rail_if_changed();
                     }
                     if this.notif_drawer_dirty || had_unread {
                         this.notif_drawer_dirty = false;
@@ -1001,6 +1014,7 @@ impl ShellCoordinator {
         if all_interactive_closed {
             schedule_deferred_theme_housekeeping(rc_self);
         }
+        schedule_or_cancel_eco_idle_trim(rc_self);
         target_open
     }
 
@@ -1035,11 +1049,15 @@ impl ShellCoordinator {
         this.deck_telemetry_timer = Some(src);
     }
 
-    /// Flush deferred rail tray, notification drawer, and Omni-Ray clipboard refreshes.
+    /// Flush deferred rail tray, Stage rail state, notification drawer, and Omni-Ray clipboard refreshes.
     pub fn flush_pending_ui_refreshes(&mut self) {
         if self.rail_tray_dirty {
             self.rail_tray_dirty = false;
             self.rail.sync_tray_only(&self.model);
+        }
+        if self.stage_rail_dirty {
+            self.stage_rail_dirty = false;
+            self.sync_stage_rail_if_changed();
         }
         if self.notif_drawer_dirty && self.is_surface_key_open("niridesk-notifications") {
             self.notif_drawer_dirty = false;
@@ -1061,7 +1079,10 @@ pub(super) fn schedule_coalesced_ui_flush(rc_coord: &Rc<RefCell<ShellCoordinator
         let mut guard = rc_coord.borrow_mut();
         let need_notif =
             guard.notif_drawer_dirty && guard.is_surface_key_open("niridesk-notifications");
-        if (!need_notif && !guard.omniray_clip_dirty && !guard.rail_tray_dirty)
+        if (!need_notif
+            && !guard.omniray_clip_dirty
+            && !guard.rail_tray_dirty
+            && !guard.stage_rail_dirty)
             || guard.ui_flush_scheduled
         {
             return;

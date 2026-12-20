@@ -8,7 +8,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use niridesk_ipc::stage::{StageEvent, StageRequest, StageResponse, StageRole, StageWallpaperFitMode};
+use niridesk_ipc::stage::{
+    StageEvent, StageRailAction, StageRailState, StageRequest, StageResponse, StageRole,
+    StageWallpaperFitMode, encode_rgba_base64,
+};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tokio::sync::broadcast;
@@ -27,6 +30,14 @@ struct MockStageServer {
 
 impl MockStageServer {
     async fn start(sock_path: &Path, emit_color_on_load: bool) -> Self {
+        Self::start_with_role(sock_path, StageRole::Wallpaper, emit_color_on_load).await
+    }
+
+    async fn start_with_role(
+        sock_path: &Path,
+        role: StageRole,
+        emit_color_on_load: bool,
+    ) -> Self {
         let listener = UnixListener::bind(sock_path).expect("bind mock stage socket");
         let recorded = Arc::new(Mutex::new(Vec::<StageRequest>::new()));
         let (events_tx, _) = broadcast::channel::<StageEvent>(16);
@@ -67,13 +78,18 @@ impl MockStageServer {
                                 let resp = match req {
                                     StageRequest::Ping => StageResponse::Pong {
                                         pid: std::process::id(),
-                                        role: StageRole::Wallpaper,
+                                        role,
                                         bound_render_node: None,
                                         main_device_matches: true,
                                         swap_interval: 0,
                                         active_wallpaper: None,
                                         window_adjacent: false,
                                         adaptive_fade: 1.0,
+                                        wallpaper_visible: true,
+                                        rail_visible: role == StageRole::Full,
+                                        rail_style: "floating_islands".to_string(),
+                                        dock_edge: "left".to_string(),
+                                        output_scale_120: 150,
                                     },
                                     StageRequest::Subscribe => {
                                         subscribed = true;
@@ -93,10 +109,13 @@ impl MockStageServer {
                                             message: Some("loaded".to_string()),
                                         }
                                     }
-                                    StageRequest::SetDisplayPrefs { .. }
+                                    StageRequest::ClearWallpaper
+                                    | StageRequest::SetDisplayPrefs { .. }
                                     | StageRequest::SetTheme { .. }
                                     | StageRequest::SetWindowAdjacent { .. }
-                                    | StageRequest::SetRailEdge { .. } => {
+                                    | StageRequest::SetRailEdge { .. }
+                                    | StageRequest::SyncRailState { .. }
+                                    | StageRequest::UploadTrayIcon { .. } => {
                                         StageResponse::Ok { message: None }
                                     }
                                     StageRequest::Shutdown => {
@@ -340,5 +359,129 @@ fn stage_load_color_field_prefs_adjacent_theme_svg_fallback_and_shutdown() {
             fallback_act,
             WallpaperRenderAction::NativeGtkCrossfade { image_path: png }
         );
+    });
+}
+
+#[test]
+fn stage_full_role_keeps_rail_alive_across_clear_wallpaper_and_routes_rail_events() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let dir = TempTestDir::new("niridesk-stage-full-e2e");
+    let sock = dir.path().join("niridesk-stage-full.sock");
+    let state_path = dir.path().join("wallpaper.json");
+    let png = dir.path().join("hero.png");
+    let svg = dir.path().join("vector.svg");
+    fs::write(&png, b"\x89PNG\r\n\x1a\n").unwrap();
+    fs::write(&svg, b"<svg/>").unwrap();
+
+    let png_item = make_test_item("hero", WallpaperKind::Image, &png, Some(png.clone()));
+    let svg_item = make_test_item("vec", WallpaperKind::Image, &svg, Some(svg.clone()));
+
+    rt.block_on(async {
+        let srv = MockStageServer::start_with_role(&sock, StageRole::Full, false).await;
+        let mut ctrl = WallpaperBackendController::new(&state_path, WallpaperStateFile::default());
+        ctrl.set_stage_socket_path(&sock);
+        ctrl.set_stage_binary_override(Some(None));
+        ctrl.set_stage_desired_role(StageRole::Full);
+        let rail_notify = ctrl.stage_rail_event_notifier();
+
+        let pid = ctrl
+            .ensure_stage_rail_started("left")
+            .await
+            .expect("start full-role stage rail");
+        assert_eq!(pid, std::process::id());
+        assert!(ctrl.is_stage_rail_active());
+
+        // Sync metadata-only rail state & upload a 2x2 HiDPI tray icon.
+        let state = StageRailState {
+            rail_visible: true,
+            clock_primary: "14:30".to_string(),
+            clock_secondary: Some("周六".to_string()),
+            ..StageRailState::default()
+        };
+        ctrl.sync_stage_rail_state(&state).await.unwrap();
+        let b64 = encode_rgba_base64(&[255; 16]);
+        ctrl.upload_stage_tray_icon(42, 2, 2, b64)
+            .await
+            .unwrap();
+
+        // Broadcast RailAction + NeedTrayIcon from mock Stage -> verify wakeup and drain.
+        let _ = srv.events_tx.send(StageEvent::RailAction {
+            action: StageRailAction::OpenLauncher,
+        });
+        let _ = srv.events_tx.send(StageEvent::NeedTrayIcon {
+            item_id: "fcitx5".to_string(),
+            icon_hash: 42,
+            target_px: 36,
+        });
+        tokio::time::timeout(Duration::from_secs(2), rail_notify.notified())
+            .await
+            .expect("rail events must notify subscriber");
+        let mut events = Vec::new();
+        for _ in 0..20 {
+            events.extend(ctrl.drain_stage_rail_events());
+            if events.len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(events.contains(&StageEvent::RailAction {
+            action: StageRailAction::OpenLauncher,
+        }));
+        assert!(events.contains(&StageEvent::NeedTrayIcon {
+            item_id: "fcitx5".to_string(),
+            icon_hash: 42,
+            target_px: 36,
+        }));
+
+        // Load static PNG on Stage, then switch to unsupported SVG: must send ClearWallpaper
+        // (NOT Shutdown) so `is_stage_rail_active()` remains true without flicker!
+        let _ = ctrl
+            .apply_wallpaper_for_output(&png_item, Some("OUT-1"), Some((1920, 1080)), None)
+            .await
+            .unwrap();
+        assert!(ctrl.is_using_stage());
+        let svg_act = ctrl
+            .apply_wallpaper_for_output(&svg_item, Some("OUT-1"), Some((1920, 1080)), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            svg_act,
+            WallpaperRenderAction::NativeGtkCrossfade { image_path: svg }
+        );
+        assert!(!ctrl.is_using_stage());
+        assert!(
+            ctrl.is_stage_rail_active(),
+            "StageRole::Full rail must stay alive across ClearWallpaper transitions"
+        );
+        assert!(
+            srv.requests()
+                .iter()
+                .any(|r| matches!(r, StageRequest::ClearWallpaper))
+        );
+        assert!(
+            !srv.requests()
+                .iter()
+                .any(|r| matches!(r, StageRequest::Shutdown)),
+            "ClearWallpaper transition must NOT shut down StageRole::Full"
+        );
+
+        // Even with wallpaper cleared, `set_stage_window_adjacent` & `set_stage_theme` still forward!
+        ctrl.set_stage_window_adjacent(true).await;
+        assert!(
+            srv.requests()
+                .iter()
+                .any(|r| matches!(r, StageRequest::SetWindowAdjacent { adjacent: true }))
+        );
+
+        // Shell exit still tears down Stage cleanly.
+        ctrl.stage.spawned_by_self = true;
+        ctrl.stage.spawned_pid = None;
+        ctrl.shutdown_on_exit().await;
+        assert!(!ctrl.is_stage_rail_active());
+        srv.stop();
     });
 }
