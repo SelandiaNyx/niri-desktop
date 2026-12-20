@@ -87,7 +87,10 @@ impl RailInputState {
             (RailHitTarget::Clock, BTN_LEFT) => Some(StageRailAction::ToggleClockDrawer),
             (RailHitTarget::Clock, BTN_RIGHT) => Some(StageRailAction::OpenQuickDeck),
             (RailHitTarget::Recording, BTN_LEFT) => Some(StageRailAction::ToggleRecording),
-            (RailHitTarget::MediaPlayPause, BTN_LEFT) => Some(StageRailAction::MediaPlayPause),
+            (RailHitTarget::MediaCapsule, BTN_LEFT | BTN_RIGHT) => {
+                Some(StageRailAction::ToggleMediaIsland)
+            }
+            (RailHitTarget::MediaCapsule, BTN_MIDDLE) => Some(StageRailAction::MediaPlayPause),
             (RailHitTarget::TelemetryCpuGpuMem, BTN_LEFT | BTN_RIGHT) => {
                 Some(StageRailAction::OpenStudioCard {
                     tab: "performance-gaming".to_string(),
@@ -297,5 +300,59 @@ mod tests {
             input.handle_button_press(&scene, BTN_RIGHT, tx, ty),
             Some(StageRailAction::ContextMenuTrayItem { .. })
         ));
+    }
+
+    #[test]
+    fn paused_media_capsule_stays_visible_with_progress_bar_and_toggle_hover_actions() {
+        let theme = default_preset().resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
+        let state = StageRailState {
+            media_present: true,
+            media_playing: false,
+            media_label: Some("Nightcall".to_string()),
+            media_progress_permille: Some(650),
+            media_island_open: false,
+            ..StageRailState::default()
+        };
+        let scene = build_rail_scene_layout(
+            &state,
+            &theme,
+            StageEdge::Top,
+            1920,
+            1080,
+            8,
+            14,
+            None,
+            0.0,
+        );
+        let media_box = scene
+            .hit_boxes
+            .iter()
+            .find(|b| b.target == RailHitTarget::MediaCapsule)
+            .expect("paused media capsule must stay visible");
+        assert!(
+            scene.texts.iter().any(|t| t.text.contains("Nightcall")),
+            "collapsed capsule should display track title"
+        );
+        assert!(
+            scene
+                .meters
+                .iter()
+                .any(|m| (m.fill_fraction - 0.65).abs() < 0.01),
+            "collapsed capsule should render micro progress bar"
+        );
+
+        let mut input = RailInputState::new();
+        let mx = f64::from(media_box.rect.x + media_box.rect.width / 2);
+        let my = f64::from(media_box.rect.y + media_box.rect.height / 2);
+        assert!(input.update_hover(&scene, mx, my));
+        assert_eq!(input.hovered, Some(RailHitTarget::MediaCapsule));
+        assert_eq!(
+            input.handle_button_press(&scene, BTN_LEFT, mx, my),
+            Some(StageRailAction::ToggleMediaIsland)
+        );
+        assert_eq!(
+            input.handle_button_press(&scene, BTN_MIDDLE, mx, my),
+            Some(StageRailAction::MediaPlayPause)
+        );
     }
 }

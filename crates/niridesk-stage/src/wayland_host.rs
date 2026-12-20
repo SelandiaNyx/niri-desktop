@@ -2131,6 +2131,10 @@ pub fn run_daemon(opts: &StageDaemonOptions) -> Result<(), String> {
 
         if session.state.needs_redraw && opts.role == StageRole::Full {
             session.state.needs_redraw = false;
+            let prev_media_hover = matches!(
+                rail_ctrl.input.hovered,
+                Some(crate::rail::RailHitTarget::MediaCapsule)
+            );
             let hover_changed = if session.state.pointer_on_rail {
                 if let Some(scene) = rail_ctrl.last_scene().cloned() {
                     rail_ctrl
@@ -2142,6 +2146,17 @@ pub fn run_daemon(opts: &StageDaemonOptions) -> Result<(), String> {
             } else {
                 rail_ctrl.input.clear_hover()
             };
+            let next_media_hover = matches!(
+                rail_ctrl.input.hovered,
+                Some(crate::rail::RailHitTarget::MediaCapsule)
+            );
+            if prev_media_hover != next_media_hover {
+                ipc_server.broadcast_event(&StageEvent::RailAction {
+                    action: niridesk_ipc::stage::StageRailAction::HoverMediaIsland {
+                        entered: next_media_hover,
+                    },
+                });
+            }
             morph_spring.set_target(if session.state.pointer_on_rail {
                 0.08
             } else {

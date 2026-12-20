@@ -134,6 +134,7 @@ async fn prewarm_overlay_surfaces_async(rc_coord: &Rc<RefCell<ShellCoordinator>>
         }
         for (win, active) in [
             (&guard.quick_deck.window, guard.is_quick_deck_open()),
+            (&guard.dynamic_island.window, guard.is_dynamic_island_open()),
             (&guard.omniray.window, guard.is_omniray_open()),
             (&guard.notif_drawer.window, guard.is_notif_drawer_open()),
             (&guard.ai_drawer.window, guard.is_ai_drawer_open()),
@@ -165,6 +166,7 @@ async fn prewarm_overlay_surfaces_async(rc_coord: &Rc<RefCell<ShellCoordinator>>
             (2000_u64, arm_surface_after_paint(&guard.notif_drawer.window)),
             (500, arm_surface_after_paint(&guard.ai_drawer.window)),
             (500, arm_surface_after_paint(&guard.quick_deck.window)),
+            (350, arm_surface_after_paint(&guard.dynamic_island.window)),
             (500, arm_surface_after_paint(&guard.toast.window)),
             (500, arm_surface_after_paint(&guard.omniray.window)),
             (300, arm_surface_after_paint(&guard.osd.window)),
@@ -190,6 +192,7 @@ async fn prewarm_overlay_surfaces_async(rc_coord: &Rc<RefCell<ShellCoordinator>>
             let guard = rc_coord.borrow();
             for (win, active) in [
                 (&guard.quick_deck.window, guard.is_quick_deck_open()),
+                (&guard.dynamic_island.window, guard.is_dynamic_island_open()),
                 (&guard.omniray.window, guard.is_omniray_open()),
                 (&guard.notif_drawer.window, guard.is_notif_drawer_open()),
                 (&guard.ai_drawer.window, guard.is_ai_drawer_open()),
@@ -222,6 +225,7 @@ async fn prewarm_overlay_surfaces_async(rc_coord: &Rc<RefCell<ShellCoordinator>>
         }
         for (win, active) in [
             (&guard.quick_deck.window, guard.is_quick_deck_open()),
+            (&guard.dynamic_island.window, guard.is_dynamic_island_open()),
             (&guard.omniray.window, guard.is_omniray_open()),
             (&guard.notif_drawer.window, guard.is_notif_drawer_open()),
             (&guard.ai_drawer.window, guard.is_ai_drawer_open()),
@@ -247,8 +251,13 @@ async fn prewarm_overlay_surfaces_async(rc_coord: &Rc<RefCell<ShellCoordinator>>
         let mut any_incomplete = false;
         {
             let guard = rc_coord.borrow();
-            let entries: [(&'static str, &gtk4::ApplicationWindow, bool); 8] = [
+            let entries: [(&'static str, &gtk4::ApplicationWindow, bool); 9] = [
                 ("niridesk-deck", &guard.quick_deck.window, guard.is_quick_deck_open()),
+                (
+                    "niridesk-island",
+                    &guard.dynamic_island.window,
+                    guard.is_dynamic_island_open(),
+                ),
                 ("niridesk-omniray", &guard.omniray.window, guard.is_omniray_open()),
                 (
                     "niridesk-notifications",

@@ -1,6 +1,7 @@
 //! Spatial GTK4 4.24 + `gtk4-layer-shell` 1.3 surfaces for `niridesk-shell`:
 //! - [`rail`]: Docked `Spatial Rail` (`niridesk-rail`, 4-way `DockEdge`, Niri workspaces + running apps dock, clock, SNI tray, recording pill)
 //! - [`quick_deck`]: Edge-anchored `Quick Control Deck` (`niridesk-deck`, `KeyboardMode::Exclusive`, sliders, 2×3 bento, MPRIS, telemetry)
+//! - [`dynamic_island`]: Center-anchored expandable `Dynamic Island` (`niridesk-island`, hover-expand + click-toggle MPRIS media controls, interactive scrubber, state-adaptive ±15s seek / prev-next)
 //! - [`omniray`]: Floating `Omni-Ray` (`niridesk-omniray`, `KeyboardMode::Exclusive`, `760×480` Apps / Clipboard / Windows / Calc + live preview)
 //! - [`notifications`]: `Notification & Calendar Drawer` (`niridesk-notifications`, `KeyboardMode::Exclusive`, full keyboard nav + calendar + history)
 //! - [`ai_drawer`]: Native `AI Assistant Drawer` (`niridesk-ai`, `KeyboardMode::Exclusive`, multi-turn SQLite sessions + SSE/NDJSON streaming)
@@ -11,6 +12,8 @@
 //! - [`polkit`]: Native `Polkit Authentication Dialog` (`niridesk-polkit`, `KeyboardMode::Exclusive`)
 
 pub mod ai_drawer;
+pub mod dynamic_island;
+pub(crate) mod mpris_shared;
 pub mod notifications;
 pub mod omniray;
 pub mod osd;
@@ -333,6 +336,40 @@ pub fn anchor_flyout_for_kind_with_metrics(
                     win.set_margin(Edge::Right, outer_margin);
                 }
             }
+        }
+    }
+}
+
+/// Anchor the expandable `Dynamic Island` centered directly beside the active `DockEdge` rail
+/// with `exclusive_zone = 0` so expanding never shifts tiled Niri windows and a `6px` bridge gap
+/// lets the pointer glide smoothly from the collapsed center pill into the expanded card.
+pub fn anchor_dynamic_island(window: &impl IsA<gtk4::Window>, rail_edge: DockEdge) {
+    if !gtk4_layer_shell::is_supported() {
+        return;
+    }
+    let win = window.as_ref();
+    win.set_exclusive_zone(0);
+    for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
+        win.set_anchor(edge, false);
+        win.set_margin(edge, 0);
+    }
+    let bridge_gap = 6;
+    match rail_edge {
+        DockEdge::Top => {
+            win.set_anchor(Edge::Top, true);
+            win.set_margin(Edge::Top, bridge_gap);
+        }
+        DockEdge::Bottom => {
+            win.set_anchor(Edge::Bottom, true);
+            win.set_margin(Edge::Bottom, bridge_gap);
+        }
+        DockEdge::Left => {
+            win.set_anchor(Edge::Left, true);
+            win.set_margin(Edge::Left, bridge_gap);
+        }
+        DockEdge::Right => {
+            win.set_anchor(Edge::Right, true);
+            win.set_margin(Edge::Right, bridge_gap);
         }
     }
 }

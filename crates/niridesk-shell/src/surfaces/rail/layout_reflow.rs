@@ -282,8 +282,10 @@ impl RailReflowTargets {
             rail_w,
             self.locale.get(),
         );
-        self.mpris_btn
-            .set_size_request(dims.pod_btn_dim, dims.pod_btn_dim);
+        self.mpris_btn.set_size_request(
+            if horizontal { -1 } else { dims.pod_btn_dim },
+            dims.pod_btn_dim,
+        );
         for btn in &self.pod_buttons {
             btn.set_size_request(dims.pod_btn_dim, dims.pod_btn_dim);
         }

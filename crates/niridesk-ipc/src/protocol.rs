@@ -588,6 +588,7 @@ pub enum ShellSurface {
     Launcher,
     Clipboard,
     QuickDeck,
+    DynamicIsland,
     AiDrawer,
     Studio(Option<StudioTab>),
     Notifications,
@@ -600,6 +601,7 @@ impl ShellSurface {
         match self {
             Self::Launcher | Self::Clipboard => "niridesk-omniray",
             Self::QuickDeck => "niridesk-deck",
+            Self::DynamicIsland => "niridesk-island",
             Self::AiDrawer => "niridesk-ai",
             Self::Studio(_) => "niridesk-studio",
             Self::Notifications => "niridesk-notifications",

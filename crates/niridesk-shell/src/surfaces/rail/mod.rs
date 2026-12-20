@@ -456,7 +456,11 @@ impl SpatialRailSurface {
         self.refresh_clock();
         self.sync_recording_pill(model);
         self.controls.sync_from_model(model, loc);
-        self.center.sync_activity_capsule(model, loc);
+        self.center.sync_activity_capsule(
+            model,
+            loc,
+            self.layout.current_edge.get().is_horizontal(),
+        );
         self.center.sync_focus_timer_from_cache(
             self.layout.current_edge.get().is_horizontal(),
             self.layout.current_rail_w.get(),

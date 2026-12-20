@@ -404,6 +404,12 @@ async fn run_backend_worker(
                     } => {
                         audio_disp.seek_mpris_position(bus_name, position_us).await;
                     }
+                    BackendCommand::MprisSeekRelative {
+                        bus_name,
+                        offset_us,
+                    } => {
+                        audio_disp.seek_mpris_relative(bus_name, offset_us).await;
+                    }
                     BackendCommand::MprisPlayerControl { bus_name, command } => {
                         audio_disp.dispatch_mpris_command(bus_name, command).await;
                     }

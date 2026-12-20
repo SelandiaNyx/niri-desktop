@@ -301,10 +301,18 @@ pub enum UiEvent {
         bus_name: Option<String>,
         position_us: i64,
     },
+    MprisSeekRelative {
+        bus_name: Option<String>,
+        offset_us: i64,
+    },
     MprisPlayerControl {
         bus_name: String,
         command: MediaCommand,
     },
+    DynamicIslandRailClick,
+    DynamicIslandRailHover(bool),
+    DynamicIslandSurfaceHover(bool),
+    DynamicIslandPromotePin,
     ToggleScreenRecord,
     TriggerOcrCapture,
     TriggerColorPick,
@@ -566,6 +574,10 @@ pub enum BackendCommand {
     MprisSeek {
         bus_name: Option<String>,
         position_us: i64,
+    },
+    MprisSeekRelative {
+        bus_name: Option<String>,
+        offset_us: i64,
     },
     MprisPlayerControl {
         bus_name: String,
@@ -1208,6 +1220,7 @@ pub struct ShellModel {
     pub bluetooth: BluetoothSnapshot,
     pub wireless_batteries: WirelessBatterySnapshot,
     pub mpris: Option<MprisTrackInfo>,
+    pub mpris_synced_at: Option<Instant>,
     pub telemetry: Option<SystemTelemetrySnapshot>,
     pub tray_items: Vec<SniItemSnapshot>,
     pub ai_workspace: AiWorkspaceConfig,
@@ -1329,6 +1342,7 @@ impl ShellModel {
             bluetooth: BluetoothSnapshot::default(),
             wireless_batteries: WirelessBatterySnapshot::default(),
             mpris: None,
+            mpris_synced_at: None,
             telemetry: None,
             tray_items: Vec::new(),
             ai_workspace,

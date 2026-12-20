@@ -430,15 +430,16 @@ fn build_ui_icon_specs(model: &ShellModel) -> Vec<UiIconSpec> {
         });
     }
 
-    if model
-        .mpris
-        .as_ref()
-        .is_some_and(|t| t.status == MprisPlaybackStatus::Playing)
-    {
+    if let Some(ref track) = model.mpris {
+        let (icon_name, tint) = match track.status {
+            MprisPlaybackStatus::Playing => ("audio-x-generic-symbolic", r.accent),
+            MprisPlaybackStatus::Paused => ("media-playback-pause-symbolic", r.ink_muted),
+            MprisPlaybackStatus::Stopped => ("media-playback-start-symbolic", r.ink_muted),
+        };
         specs.push(UiIconSpec {
             slot: "media",
-            icon_name: "media-playback-pause-symbolic",
-            tint: Some(r.accent),
+            icon_name,
+            tint: Some(tint),
             brand_svg: false,
         });
     }
@@ -562,8 +563,9 @@ pub(crate) fn build_stage_rail_state(model: &ShellModel) -> StageRailState {
     let recording_active = model.snapshot.recording_active;
     let recording_label = recording_active.then(|| format_recording_mmss(model.recording_elapsed_ms));
 
-    let (media_playing, media_label) = match model.mpris.as_ref() {
-        Some(track) if track.status == MprisPlaybackStatus::Playing => {
+    let (media_present, media_playing, media_label, media_progress_permille) = match model.mpris.as_ref() {
+        Some(track) => {
+            let playing = track.status == MprisPlaybackStatus::Playing;
             let lbl = if !track.title.trim().is_empty() {
                 Some(track.title.trim().to_string())
             } else if !track.player_identity.trim().is_empty() {
@@ -571,10 +573,28 @@ pub(crate) fn build_stage_rail_state(model: &ShellModel) -> StageRailState {
             } else {
                 None
             };
-            (true, lbl)
+            let progress_permille = track.length_us.filter(|&l| l > 0).map(|len_us| {
+                let extra_us = if playing {
+                    model
+                        .mpris_synced_at
+                        .map_or(0_i64, |t| i64::try_from(t.elapsed().as_micros()).unwrap_or(0))
+                } else {
+                    0
+                };
+                let est_us = track.position_us.max(0).saturating_add(extra_us).clamp(0, len_us);
+                // Quantize to 1% increments (`0..=100` * 10) so Idle 0 FPS stays crisp.
+                let pct = ((est_us as f64 / len_us as f64) * 100.0).round().clamp(0.0, 100.0) as u16;
+                pct * 10
+            });
+            (true, playing, lbl, progress_permille)
         }
-        _ => (false, None),
+        None => (false, false, None, None),
     };
+    let media_island_open = model
+        .snapshot
+        .open_surfaces
+        .iter()
+        .any(|s| s == "niridesk-island");
 
     let (cpu_pct, gpu_pct, mem_pct, net_pct, net_label) = if model.snapshot.rail_show_telemetry {
         extract_telemetry_metrics(model.telemetry.as_ref())
@@ -655,8 +675,11 @@ pub(crate) fn build_stage_rail_state(model: &ShellModel) -> StageRailState {
         recording_active,
         recording_label,
         focus_timer_label: None,
+        media_present,
         media_playing,
         media_label,
+        media_progress_permille,
+        media_island_open,
         show_telemetry: model.snapshot.rail_show_telemetry,
         cpu_pct,
         gpu_pct,
@@ -1310,6 +1333,12 @@ pub(crate) fn handle_stage_rail_action(
         }
         StageRailAction::MediaPlayPause => {
             handle_ui_event(rc_coord, UiEvent::MediaControl(MediaCommand::PlayPause));
+        }
+        StageRailAction::ToggleMediaIsland => {
+            handle_ui_event(rc_coord, UiEvent::DynamicIslandRailClick);
+        }
+        StageRailAction::HoverMediaIsland { entered } => {
+            handle_ui_event(rc_coord, UiEvent::DynamicIslandRailHover(entered));
         }
         StageRailAction::OpenQuickDeck => {
             handle_ui_event(rc_coord, UiEvent::OpenQuickDeck(QuickDeckSection::None));

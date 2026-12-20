@@ -2,9 +2,9 @@
 // Responsibility: Screencast privacy block-out, wallpaper/capture overlay stacking, and surface placement.
 // Isolation boundary: Dynamic radii, shadows, and blur/xray/noise flags are owned exclusively by generated theme/theme.kdl.
 
-// Screencast & screen-share privacy block-out for sensitive overlays (Quick Deck, OSD, Toast, Notifications, Omni-Ray, Polkit, AI)
+// Screencast & screen-share privacy block-out for sensitive overlays (Quick Deck, Dynamic Island, OSD, Toast, Notifications, Omni-Ray, Polkit, AI)
 layer-rule {
-    match namespace="^niridesk-(deck|osd|toast|notifications|omniray|ai|polkit)$"
+    match namespace="^niridesk-(deck|osd|toast|notifications|omniray|ai|polkit|island)$"
     block-out-from "screencast"
 }
 

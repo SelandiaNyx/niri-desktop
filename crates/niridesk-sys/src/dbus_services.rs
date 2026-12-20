@@ -1234,12 +1234,11 @@ impl MprisController {
         Ok(tracks)
     }
 
-    /// Return the primary active (`Playing` or `Paused`) MPRIS media player track.
+    /// Return the primary eligible MPRIS media player track (`Playing` > `Paused` > `Stopped`),
+    /// retaining paused or finished tracks so users can resume or skip previous/next.
     pub async fn active_track(&self) -> Result<Option<MprisTrackInfo>, DbusServiceError> {
         let tracks = self.list_tracks().await?;
-        Ok(tracks
-            .into_iter()
-            .find(|t| t.status != MprisPlaybackStatus::Stopped || !t.title.is_empty()))
+        Ok(select_mpris_track(&tracks, None).cloned())
     }
 
     /// Return the preferred MPRIS track when `preferred_bus` is still present, falling back
@@ -1303,33 +1302,61 @@ impl MprisController {
         Ok(())
     }
 
-    /// Seek an MPRIS player relatively by `offset_us` microseconds (`org.mpris.MediaPlayer2.Player.Seek`).
+    /// Seek an MPRIS player relatively by `offset_us` microseconds (`org.mpris.MediaPlayer2.Player.Seek`),
+    /// automatically falling back to clamped `SetPosition` for players that reject relative `Seek`.
     pub async fn seek_relative(
         &self,
         target_bus: Option<&str>,
         offset_us: i64,
     ) -> Result<(), DbusServiceError> {
-        let resolved_bus = match target_bus {
-            Some(b) if !is_excluded_mpris_bus_name(b) => b.to_string(),
-            _ => self
-                .active_track()
-                .await?
-                .map(|t| t.bus_name)
-                .ok_or_else(|| DbusServiceError::Rejected("no active MPRIS media player".into()))?,
-        };
+        let tracks = self.list_tracks().await?;
+        let track = select_mpris_track(&tracks, target_bus)
+            .cloned()
+            .ok_or_else(|| DbusServiceError::Rejected("no active MPRIS media player".into()))?;
         let player_proxy = Proxy::new(
             &self.conn,
-            resolved_bus.as_str(),
+            track.bus_name.as_str(),
             "/org/mpris/MediaPlayer2",
             "org.mpris.MediaPlayer2.Player",
         )
         .await?;
-        player_proxy.call::<_, _, ()>("Seek", &(offset_us,)).await?;
-        Ok(())
+        if player_proxy.call::<_, _, ()>("Seek", &(offset_us,)).await.is_ok() {
+            return Ok(());
+        }
+        // Fallback for players whose `Seek` is unsupported or errors at track bounds:
+        // compute clamped target timestamp and issue `SetPosition`.
+        let clamped_us = clamp_mpris_seek_position_us(
+            track.position_us.max(0).saturating_add(offset_us),
+            track.length_us,
+        );
+        let meta: HashMap<String, OwnedVariant> = player_proxy
+            .get_property("Metadata")
+            .await
+            .unwrap_or_default();
+        if let Some(track_id_str) = meta
+            .get("mpris:trackid")
+            .and_then(|v| {
+                OwnedObjectPath::try_from(v.clone())
+                    .ok()
+                    .map(|p| p.to_string())
+                    .or_else(|| variant_as_str(v))
+            })
+            .filter(|id| !id.is_empty() && !id.ends_with("/NoTrack"))
+            && let Ok(track_obj) = ObjectPath::try_from(track_id_str.as_str())
+        {
+            player_proxy
+                .call::<_, _, ()>("SetPosition", &(track_obj, clamped_us))
+                .await?;
+            return Ok(());
+        }
+        Err(DbusServiceError::Rejected(format!(
+            "player '{}' rejected Seek({offset_us}) and exposed no usable mpris:trackid",
+            track.player_identity
+        )))
     }
 
-    /// Subscribe to real-time MPRIS player `PropertiesChanged` and `NameOwnerChanged` signals on
-    /// the session bus, emitting coalesced `active_track()` updates with zero polling overhead.
+    /// Subscribe to real-time MPRIS player `PropertiesChanged`, `Seeked`, and `NameOwnerChanged`
+    /// signals on the session bus, emitting coalesced `active_track()` updates with zero polling.
     pub async fn subscribe_active_track(
         &self,
     ) -> Result<(mpsc::Receiver<Option<MprisTrackInfo>>, tokio::task::JoinHandle<()>), DbusServiceError>
@@ -1347,6 +1374,7 @@ impl MprisController {
         {
             for rule in [
                 "type='signal',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/mpris/MediaPlayer2'",
+                "type='signal',interface='org.mpris.MediaPlayer2.Player',member='Seeked',path='/org/mpris/MediaPlayer2'",
                 "type='signal',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0namespace='org.mpris.MediaPlayer2'",
             ] {
                 let _ = dbus_proxy.call::<_, _, ()>("AddMatch", &(rule,)).await;
@@ -1372,6 +1400,11 @@ impl MprisController {
                     && header
                         .path()
                         .is_some_and(|p| p.as_str() == "/org/mpris/MediaPlayer2"))
+                    || (iface == "org.mpris.MediaPlayer2.Player"
+                        && member == "Seeked"
+                        && header
+                            .path()
+                            .is_some_and(|p| p.as_str() == "/org/mpris/MediaPlayer2"))
                     || (iface == "org.freedesktop.DBus" && member == "NameOwnerChanged");
                 if !relevant {
                     continue;

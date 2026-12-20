@@ -72,6 +72,8 @@ pub(super) struct CenterZoneSection {
     pub focus_timer_label: gtk4::Label,
     pub focus_timer_badge: Rc<RefCell<Option<FocusTimerRailBadge>>>,
     pub mpris_btn: gtk4::Button,
+    pub mpris_icon: gtk4::Image,
+    pub mpris_title_label: gtk4::Label,
     pub perf_mode_badge: gtk4::Image,
     pub dnd_dot: gtk4::Image,
     pub mic_muted_dot: gtk4::Image,
@@ -295,15 +297,51 @@ pub(super) fn build_center_zone(
     }
     let focus_timer_badge: Rc<RefCell<Option<FocusTimerRailBadge>>> = Rc::new(RefCell::new(None));
 
-    let mpris_btn = gtk4::Button::from_icon_name("media-playback-start-symbolic");
-    mpris_btn.add_css_class("nd-icon-btn");
+    let mpris_btn = gtk4::Button::new();
+    mpris_btn.add_css_class("nd-rail-media-pill");
     mpris_btn.set_cursor_from_name(Some("pointer"));
     mpris_btn.set_visible(false);
+    let mpris_inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 5);
+    mpris_inner.set_halign(gtk4::Align::Center);
+    mpris_inner.set_valign(gtk4::Align::Center);
+    let mpris_icon = gtk4::Image::from_icon_name("audio-x-generic-symbolic");
+    mpris_icon.set_pixel_size(14);
+    let mpris_title_label = gtk4::Label::new(None);
+    mpris_title_label.add_css_class("nd-caption");
+    mpris_title_label.add_css_class("nd-user-content");
+    mpris_title_label.set_ellipsize(pango::EllipsizeMode::End);
+    mpris_title_label.set_single_line_mode(true);
+    mpris_title_label.set_max_width_chars(14);
+    mpris_title_label.set_visible(false);
+    mpris_inner.append(&mpris_icon);
+    mpris_inner.append(&mpris_title_label);
+    mpris_btn.set_child(Some(&mpris_inner));
     {
         let tx = ui_tx.clone();
         mpris_btn.connect_clicked(move |_| {
+            let _ = tx.send(UiEvent::DynamicIslandRailClick);
+        });
+    }
+    {
+        let tx = ui_tx.clone();
+        let mid = gtk4::GestureClick::new();
+        mid.set_button(2);
+        mid.connect_released(move |_, _, _, _| {
             let _ = tx.send(UiEvent::MediaControl(MediaCommand::PlayPause));
         });
+        mpris_btn.add_controller(mid);
+    }
+    {
+        let motion = gtk4::EventControllerMotion::new();
+        let tx_enter = ui_tx.clone();
+        motion.connect_enter(move |_, _, _| {
+            let _ = tx_enter.send(UiEvent::DynamicIslandRailHover(true));
+        });
+        let tx_leave = ui_tx.clone();
+        motion.connect_leave(move |_| {
+            let _ = tx_leave.send(UiEvent::DynamicIslandRailHover(false));
+        });
+        mpris_btn.add_controller(motion);
     }
 
     let perf_mode_badge =
@@ -349,6 +387,8 @@ pub(super) fn build_center_zone(
         focus_timer_label,
         focus_timer_badge,
         mpris_btn,
+        mpris_icon,
+        mpris_title_label,
         perf_mode_badge,
         dnd_dot,
         mic_muted_dot,
@@ -809,26 +849,32 @@ impl CenterZoneSection {
         })
     }
 
-    pub fn sync_activity_capsule(&self, model: &ShellModel, loc: UiLocale) {
+    pub fn sync_activity_capsule(&self, model: &ShellModel, loc: UiLocale, horizontal: bool) {
         let mpris_playing = model
             .mpris
             .as_ref()
             .is_some_and(|t| t.status == MprisPlaybackStatus::Playing);
-        let mpris_visible = model.mpris.as_ref().is_some_and(|t| {
-            matches!(
-                t.status,
-                MprisPlaybackStatus::Playing | MprisPlaybackStatus::Paused
-            )
+        // Keep the Dynamic Island media pill visible for Playing, Paused, AND Stopped players
+        // so paused or just-finished tracks can still be resumed or skipped previous/next.
+        let mpris_visible = model.mpris.is_some();
+        let island_open = model
+            .snapshot
+            .open_surfaces
+            .iter()
+            .any(|s| s == "niridesk-island");
+        let (mpris_title, mpris_artist) = model.mpris.as_ref().map_or(("", ""), |t| {
+            let title = if t.title.trim().is_empty() {
+                t.player_identity.trim()
+            } else {
+                t.title.trim()
+            };
+            (title, t.artist.trim())
         });
-        let (mpris_title, mpris_artist) = model
-            .mpris
-            .as_ref()
-            .map_or(("", ""), |t| (t.title.as_str(), t.artist.as_str()));
         let dnd_enabled = model.snapshot.dnd_enabled;
         let mic_muted = model.snapshot.mic_muted;
         let idle_inhibited = model.snapshot.idle_inhibited;
 
-        let sig = compute_activity_capsule_sig(
+        let mut sig = compute_activity_capsule_sig(
             loc,
             dnd_enabled,
             mic_muted,
@@ -839,6 +885,7 @@ impl CenterZoneSection {
             mpris_title,
             mpris_artist,
         );
+        sig ^= (u64::from(horizontal) << 62) ^ (u64::from(island_open) << 61);
         if self.capsule_sig.get() == sig {
             return;
         }
@@ -857,21 +904,35 @@ impl CenterZoneSection {
             tr(loc, "常亮防休眠已开启", "Stay Awake Enabled"),
         );
 
-        self.mpris_btn.set_icon_name(if mpris_playing {
-            "media-playback-pause-symbolic"
+        let icon_name = match model.mpris.as_ref().map(|t| t.status) {
+            Some(MprisPlaybackStatus::Playing) => "audio-x-generic-symbolic",
+            Some(MprisPlaybackStatus::Paused) => "media-playback-pause-symbolic",
+            Some(MprisPlaybackStatus::Stopped) | None => "media-playback-start-symbolic",
+        };
+        self.mpris_icon.set_icon_name(Some(icon_name));
+        self.mpris_title_label.set_text(mpris_title);
+        self.mpris_title_label
+            .set_visible(horizontal && mpris_visible && !mpris_title.is_empty());
+        if mpris_playing || island_open {
+            self.mpris_btn.add_css_class("active");
         } else {
-            "media-playback-start-symbolic"
-        });
+            self.mpris_btn.remove_css_class("active");
+        }
         self.mpris_btn.set_visible(mpris_visible);
         let mpris_tip = if let Some(ref track) = model.mpris {
+            let summary = if track.artist.trim().is_empty() {
+                mpris_title.to_string()
+            } else {
+                format!("{mpris_title} — {}", track.artist.trim())
+            };
             match loc {
-                UiLocale::ZhCn => format!("{} — {}（点击播放或暂停）", track.title, track.artist),
+                UiLocale::ZhCn => format!("{summary}（点击或悬停展开灵动岛 · 中键播放暂停）"),
                 UiLocale::EnUs => {
-                    format!("{} — {} (Click to play/pause)", track.title, track.artist)
+                    format!("{summary} (Click or hover to expand Dynamic Island · Middle-click play/pause)")
                 }
             }
         } else {
-            tr(loc, "媒体播放控制", "Media Playback").to_string()
+            tr(loc, "媒体灵动岛", "Media Dynamic Island").to_string()
         };
         set_accessible_tooltip(&self.mpris_btn, &mpris_tip);
 

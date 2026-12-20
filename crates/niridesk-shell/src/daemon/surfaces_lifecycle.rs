@@ -43,6 +43,7 @@ use super::stage_rail_bridge::{
 use super::theme_engine::{schedule_deferred_theme_housekeeping, trim_allocator_memory};
 use super::{STUDIO_APP_ID, ShellCoordinator};
 use crate::state::{BackendCommand, OmniMode};
+use crate::surfaces::dynamic_island::IslandOpenTrigger;
 use crate::surfaces::{
     resolve_primary_gdk_monitor, surface_has_incomplete_frame, surface_is_frame_preparing,
     sync_window_monitor,
@@ -60,6 +61,7 @@ impl ShellCoordinator {
             // Rebind all secondary overlays/drawers on hotplug so none stay pinned to a vanished monitor.
             for win in [
                 &self.quick_deck.window,
+                &self.dynamic_island.window,
                 &self.notif_drawer.window,
                 &self.ai_drawer.window,
                 &self.omniray.window,
@@ -91,6 +93,12 @@ impl ShellCoordinator {
             self.quick_deck_anchor_dirty = false;
         } else {
             self.quick_deck_anchor_dirty = true;
+        }
+        if self.is_dynamic_island_open() {
+            self.dynamic_island.update_anchor(&self.model);
+            self.dynamic_island_anchor_dirty = false;
+        } else {
+            self.dynamic_island_anchor_dirty = true;
         }
         if self.is_notif_drawer_open() {
             self.notif_drawer.update_anchor(&self.model);
@@ -233,9 +241,10 @@ impl ShellCoordinator {
         keep_ns: &str,
     ) -> Vec<(&'static str, u64, gtk4::ApplicationWindow)> {
         let mut unmaps = Vec::new();
-        let candidates: [(&'static str, gtk4::ApplicationWindow); 4] = [
+        let candidates: [(&'static str, gtk4::ApplicationWindow); 5] = [
             ("niridesk-omniray", self.omniray.window.clone()),
             ("niridesk-deck", self.quick_deck.window.clone()),
+            ("niridesk-island", self.dynamic_island.window.clone()),
             ("niridesk-notifications", self.notif_drawer.window.clone()),
             ("niridesk-ai", self.ai_drawer.window.clone()),
         ];
@@ -248,6 +257,12 @@ impl ShellCoordinator {
                 "niridesk-deck" => {
                     self.quick_deck.animate_close(true);
                     self.quick_deck.collapse_expanders();
+                }
+                "niridesk-island" => {
+                    self.cancel_island_hover_timers();
+                    self.island_open_trigger = None;
+                    self.island_opened_at = None;
+                    self.dynamic_island.animate_close(true);
                 }
                 "niridesk-notifications" => self.notif_drawer.animate_close(true),
                 "niridesk-ai" => self.ai_drawer.animate_close(true),
@@ -442,10 +457,20 @@ impl ShellCoordinator {
         });
     }
 
+    pub(super) fn cancel_island_hover_timers(&mut self) {
+        if let Some(src) = self.island_hover_open_timer.take() {
+            src.remove();
+        }
+        if let Some(src) = self.island_hover_close_timer.take() {
+            src.remove();
+        }
+    }
+
     pub(super) fn sync_compositor_blur_all(&mut self) {
         let blur_on = self.model.theme.elevation.niri_blur_enabled;
         let rail_vis = self.is_rail_open();
         let deck_vis = self.is_quick_deck_open();
+        let island_vis = self.is_dynamic_island_open();
         let omni_vis = self.is_omniray_open();
         let notif_vis = self.is_notif_drawer_open();
         let ai_vis = self.is_ai_drawer_open();
@@ -465,6 +490,7 @@ impl ShellCoordinator {
         }
         for (win, vis) in [
             (&self.quick_deck.window, deck_vis),
+            (&self.dynamic_island.window, island_vis),
             (&self.omniray.window, omni_vis),
             (&self.notif_drawer.window, notif_vis),
             (&self.ai_drawer.window, ai_vis),
@@ -489,6 +515,8 @@ impl ShellCoordinator {
         self.rail_tray_dirty = false;
         self.quick_deck.sync_from_model(&self.model);
         self.quick_deck_dirty = false;
+        self.dynamic_island.sync_from_model(&self.model);
+        self.dynamic_island_dirty = false;
         self.omniray.refresh_results(&self.model);
         self.omniray_clip_dirty = false;
         self.omniray_locale_dirty = false;
@@ -518,6 +546,12 @@ impl ShellCoordinator {
             self.quick_deck_dirty = false;
         } else {
             self.quick_deck_dirty = true;
+        }
+        if self.is_dynamic_island_open() {
+            self.dynamic_island.sync_from_model(&self.model);
+            self.dynamic_island_dirty = false;
+        } else {
+            self.dynamic_island_dirty = true;
         }
         if self.is_omniray_open() {
             self.omniray.refresh_results(&self.model);
@@ -599,9 +633,10 @@ impl ShellCoordinator {
     /// Studio, without forcing an immediate swapchain unmap (`GDK_FRAME_PREPARING`).
     fn flush_retired_overlays_for_external_focus(&mut self) {
         self.flush_pending_keyboard_modes();
-        let overlay_windows: [(&'static str, gtk4::ApplicationWindow); 4] = [
+        let overlay_windows: [(&'static str, gtk4::ApplicationWindow); 5] = [
             ("niridesk-omniray", self.omniray.window.clone()),
             ("niridesk-deck", self.quick_deck.window.clone()),
+            ("niridesk-island", self.dynamic_island.window.clone()),
             ("niridesk-notifications", self.notif_drawer.window.clone()),
             ("niridesk-ai", self.ai_drawer.window.clone()),
         ];
@@ -830,6 +865,7 @@ impl ShellCoordinator {
                 ShellSurface::Launcher
                     | ShellSurface::Clipboard
                     | ShellSurface::QuickDeck
+                    | ShellSurface::DynamicIsland
                     | ShellSurface::AiDrawer
                     | ShellSurface::Notifications
                     | ShellSurface::PowerMenu
@@ -896,6 +932,51 @@ impl ShellCoordinator {
                         Duration::from_millis(165)
                     };
                     pending_unmap = Some(("niridesk-deck", seq, win, delay));
+                }
+            }
+            ShellSurface::DynamicIsland => {
+                let win = this.dynamic_island.window.clone();
+                let fast = this.model.ephemeral || this.model.theme.reduced_motion;
+                this.cancel_island_hover_timers();
+                if target_open {
+                    let trigger = this
+                        .island_open_trigger
+                        .unwrap_or(IslandOpenTrigger::PinnedClick);
+                    this.island_open_trigger = Some(trigger);
+                    this.island_opened_at = Some(Instant::now());
+                    if this.dynamic_island_anchor_dirty {
+                        this.dynamic_island.update_anchor(&this.model);
+                        this.dynamic_island_anchor_dirty = false;
+                    }
+                    this.dynamic_island.sync_from_model(&this.model);
+                    this.dynamic_island_dirty = false;
+                    if !this.model.ephemeral {
+                        this.backend.send(BackendCommand::RefreshMprisPlayers);
+                    }
+                    let kb_mode = match trigger {
+                        IslandOpenTrigger::Hover => KeyboardMode::OnDemand,
+                        IslandOpenTrigger::PinnedClick => KeyboardMode::Exclusive,
+                    };
+                    this.present_layer_surface("niridesk-island", &win, kb_mode);
+                    this.dynamic_island.animate_open(fast);
+                    if kb_mode == KeyboardMode::Exclusive {
+                        this.dynamic_island.grab_initial_focus();
+                    }
+                } else {
+                    this.island_open_trigger = None;
+                    this.island_opened_at = None;
+                    this.dynamic_island.animate_close(fast);
+                    let seq = this.prepare_retire_layer_surface_internal(
+                        "niridesk-island",
+                        &win,
+                        !fast,
+                    );
+                    let delay = if fast {
+                        Duration::from_millis(48)
+                    } else {
+                        Duration::from_millis(135)
+                    };
+                    pending_unmap = Some(("niridesk-island", seq, win, delay));
                 }
             }
             ShellSurface::AiDrawer => {
@@ -988,6 +1069,12 @@ impl ShellCoordinator {
         }
 
         this.sync_snapshot_surfaces();
+        if matches!(surface, ShellSurface::DynamicIsland)
+            || sibling_unmaps.iter().any(|(k, _, _)| *k == "niridesk-island")
+        {
+            this.rail.sync_from_model(&this.model);
+            this.sync_stage_rail_if_changed();
+        }
         this.sync_compositor_blur_all();
         let _ = this.event_tx.send(DaemonEvent::SurfaceVisibilityChanged {
             surface: ns,
@@ -1047,6 +1134,41 @@ impl ShellCoordinator {
             glib::ControlFlow::Continue
         });
         this.deck_telemetry_timer = Some(src);
+    }
+
+    /// Lightweight `2s` progress sync timer updating the collapsed Stage rail's 1%-quantized media
+    /// micro-progress bar ONLY while media is actively playing with a known duration (`0%` idle CPU).
+    pub(super) fn sync_island_rail_progress_timer(rc_self: &Rc<RefCell<Self>>, active: bool) {
+        let mut this = rc_self.borrow_mut();
+        if !active || this.model.ephemeral {
+            if let Some(src) = this.island_rail_progress_timer.take() {
+                src.remove();
+            }
+            return;
+        }
+        if this.island_rail_progress_timer.is_some() {
+            return;
+        }
+        let weak = Rc::downgrade(rc_self);
+        let src = glib::timeout_add_local(Duration::from_secs(2), move || {
+            let Some(strong) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            let mut guard = strong.borrow_mut();
+            let still_playing = !guard.model.ephemeral
+                && guard.is_rail_open()
+                && guard.model.mpris.as_ref().is_some_and(|t| {
+                    t.status == niridesk_sys::MprisPlaybackStatus::Playing
+                        && t.length_us.is_some_and(|l| l > 0)
+                });
+            if !still_playing {
+                guard.island_rail_progress_timer = None;
+                return glib::ControlFlow::Break;
+            }
+            guard.sync_stage_rail_if_changed();
+            glib::ControlFlow::Continue
+        });
+        this.island_rail_progress_timer = Some(src);
     }
 
     /// Flush deferred rail tray, Stage rail state, notification drawer, and Omni-Ray clipboard refreshes.

@@ -577,10 +577,19 @@ pub struct StageRailState {
     pub recording_label: Option<String>,
     #[serde(default)]
     pub focus_timer_label: Option<String>,
+    /// `true` whenever any eligible MPRIS media player exists (Playing, Paused, or Stopped).
+    #[serde(default)]
+    pub media_present: bool,
     #[serde(default)]
     pub media_playing: bool,
     #[serde(default)]
     pub media_label: Option<String>,
+    /// Normalized playback progress in permille (`0..=1000`, quantized to 1% steps for Idle 0 FPS).
+    #[serde(default)]
+    pub media_progress_permille: Option<u16>,
+    /// `true` while the expanded Dynamic Island overlay (`niridesk-island`) is open.
+    #[serde(default)]
+    pub media_island_open: bool,
     #[serde(default = "default_true")]
     pub show_telemetry: bool,
     #[serde(default)]
@@ -650,8 +659,11 @@ impl Default for StageRailState {
             recording_active: false,
             recording_label: None,
             focus_timer_label: None,
+            media_present: false,
             media_playing: false,
             media_label: None,
+            media_progress_permille: None,
+            media_island_open: false,
             show_telemetry: true,
             cpu_pct: 0,
             gpu_pct: 0,
@@ -790,12 +802,15 @@ impl StageRailState {
                 .as_deref()
                 .map(|s| sanitize_label(s, 20))
                 .filter(|s| !s.is_empty()),
+            media_present: self.media_present || self.media_playing,
             media_playing: self.media_playing,
             media_label: self
                 .media_label
                 .as_deref()
                 .map(|s| sanitize_label(s, 32))
                 .filter(|s| !s.is_empty()),
+            media_progress_permille: self.media_progress_permille.map(|v| v.min(1000)),
+            media_island_open: self.media_island_open,
             show_telemetry: self.show_telemetry,
             cpu_pct: self.cpu_pct.min(100),
             gpu_pct: self.gpu_pct.min(100),
@@ -840,6 +855,10 @@ pub enum StageRailAction {
     ToggleClockDrawer,
     ToggleRecording,
     MediaPlayPause,
+    /// Click on the collapsed center media capsule: toggles/promotes the expanded Dynamic Island.
+    ToggleMediaIsland,
+    /// Pointer enter/leave transition on the collapsed center media capsule for hover-expand.
+    HoverMediaIsland { entered: bool },
     OpenQuickDeck,
     OpenQuickDeckSection { section: String },
     OpenNotifications,
@@ -1057,8 +1076,11 @@ mod tests {
                     recording_active: true,
                     recording_label: Some("00:12".to_string()),
                     focus_timer_label: Some("24:59".to_string()),
+                    media_present: true,
                     media_playing: true,
                     media_label: Some("Track".to_string()),
+                    media_progress_permille: Some(420),
+                    media_island_open: true,
                     show_telemetry: true,
                     cpu_pct: 22,
                     gpu_pct: 14,

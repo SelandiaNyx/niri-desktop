@@ -300,6 +300,27 @@ impl AudioBrightnessState {
         }
     }
 
+    pub(super) async fn seek_mpris_relative(
+        &mut self,
+        bus_name: Option<String>,
+        offset_us: i64,
+    ) {
+        let Some(mp) = self.ensure_mpris().await else {
+            return;
+        };
+        let target = bus_name.or_else(|| self.selected_mpris_bus.clone());
+        if mp.seek_relative(target.as_deref(), offset_us).await.is_err() {
+            self.mpris = None;
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        if let Ok(tracks) = mp.list_tracks().await {
+            let selected = select_mpris_track(&tracks, target.as_deref()).cloned();
+            let _ = self.ui_tx.send(UiEvent::MprisPlayersUpdated(tracks));
+            let _ = self.ui_tx.send(UiEvent::MprisUpdated(selected));
+        }
+    }
+
     async fn publish_cached_snapshot(&self) {
         let snap = self.audio.cached_snapshot().await;
         let _ = self.ui_tx.send(UiEvent::AudioUpdated(snap));

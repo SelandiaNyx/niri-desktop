@@ -569,11 +569,12 @@ button.nd-record-pill.pulsing {{
   {record_pulse_anim}
 }}
 
-/* Edge-Anchored Quick Control Deck, AI Drawer & Flyouts */
+/* Edge-Anchored Quick Control Deck, Dynamic Island, AI Drawer & Flyouts */
 .nd-quick-deck,
 .nd-notification-drawer,
 .nd-omniray,
-.nd-ai-drawer {{
+.nd-ai-drawer,
+.nd-dynamic-island {{
   background-color: {deck_bg};
   background-image: {glass_sheen};
   color: var(--nd-ink);
@@ -581,6 +582,121 @@ button.nd-record-pill.pulsing {{
   border-radius: {deck_r}px;
   box-shadow: {floating_rim};
   padding: {gap}px;
+}}
+
+.nd-dynamic-island {{
+  padding: 12px 14px;
+}}
+
+.nd-island-art {{
+  background-color: var(--nd-sunken);
+  border: {border_w}px solid var(--nd-border-subtle);
+  border-radius: {card_r}px;
+}}
+
+.nd-island-title {{
+  font-size: {title_px}px;
+  font-weight: 700;
+  color: var(--nd-ink);
+}}
+
+.nd-island-status-dot {{
+  min-width: 6px;
+  min-height: 6px;
+  border-radius: 999px;
+  background-color: var(--nd-ink-muted);
+}}
+
+.nd-island-status-dot.playing {{
+  background-color: var(--nd-accent);
+}}
+
+button.nd-island-transport-btn {{
+  background-color: transparent;
+  color: var(--nd-ink);
+  border: {border_w}px solid transparent;
+  border-radius: {pill_r}px;
+  min-height: 30px;
+  min-width: 34px;
+  padding: 4px 10px;
+  {motion_fast}
+}}
+
+button.nd-island-transport-btn:hover {{
+  background-color: var(--nd-glass-hover);
+  border-color: var(--nd-border-subtle);
+}}
+
+button.nd-island-transport-btn:active {{
+  background-color: var(--nd-glass-press);
+}}
+
+button.nd-island-transport-btn:focus-visible {{
+  outline: 2px solid var(--nd-accent);
+  outline-offset: 1px;
+}}
+
+button.nd-island-transport-btn:disabled {{
+  opacity: 0.42;
+}}
+
+button.nd-island-play-btn {{
+  background-color: var(--nd-accent);
+  color: var(--nd-on-accent);
+  border: none;
+  border-radius: {pill_r}px;
+  min-width: 44px;
+  min-height: 34px;
+  padding: 4px 14px;
+  {motion_fast}
+}}
+
+button.nd-island-play-btn:hover {{
+  background-color: var(--nd-accent-hover);
+}}
+
+button.nd-island-play-btn:active {{
+  background-color: var(--nd-accent-active);
+}}
+
+button.nd-island-play-btn:focus-visible {{
+  outline: 2px solid var(--nd-accent);
+  outline-offset: 2px;
+}}
+
+button.nd-island-play-btn:disabled {{
+  opacity: 0.42;
+}}
+
+.nd-island-seek-lbl {{
+  font-size: {caption_px}px;
+  font-weight: 600;
+}}
+
+scale.nd-island-scrubber trough {{
+  min-height: 4px;
+}}
+
+scale.nd-island-scrubber slider {{
+  min-width: 12px;
+  min-height: 12px;
+  margin: -4px;
+}}
+
+button.nd-rail-media-pill {{
+  background-color: var(--nd-sunken);
+  color: var(--nd-ink);
+  border: {border_w}px solid var(--nd-border-subtle);
+  border-radius: {pill_r}px;
+  padding: 2px 8px;
+  {motion_fast}
+}}
+
+button.nd-rail-media-pill:hover,
+button.nd-rail-media-pill.active {{
+  background-color: var(--nd-accent-container);
+  color: var(--nd-on-accent-container);
+  border-color: var(--nd-accent);
 }}
 
 .nd-ai-bubble {{

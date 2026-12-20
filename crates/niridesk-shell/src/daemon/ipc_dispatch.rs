@@ -799,8 +799,9 @@ fn execute_monkey_probe(
             {
                 let mut guard = rc_coord.borrow_mut();
                 if guard.open_interactive.is_empty() {
-                    let candidates: [(&'static str, gtk4::ApplicationWindow); 6] = [
+                    let candidates: [(&'static str, gtk4::ApplicationWindow); 7] = [
                         ("niridesk-deck", guard.quick_deck.window.clone()),
+                        ("niridesk-island", guard.dynamic_island.window.clone()),
                         ("niridesk-omniray", guard.omniray.window.clone()),
                         ("niridesk-notifications", guard.notif_drawer.window.clone()),
                         ("niridesk-ai", guard.ai_drawer.window.clone()),
@@ -893,6 +894,9 @@ fn execute_monkey_probe(
                     }
                     ShellSurface::QuickDeck if guard.is_quick_deck_open() => {
                         should_close = guard.quick_deck.handle_synthetic_key(keyval);
+                    }
+                    ShellSurface::DynamicIsland if guard.is_dynamic_island_open() => {
+                        should_close = guard.dynamic_island.handle_synthetic_key(keyval);
                     }
                     ShellSurface::AiDrawer if guard.is_ai_drawer_open() => {
                         should_close = guard.ai_drawer.handle_synthetic_key(keyval, &guard.model);

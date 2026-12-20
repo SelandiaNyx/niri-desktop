@@ -38,6 +38,9 @@ use super::{STUDIO_APP_ID, ShellCoordinator};
 use crate::state::{
     BackendCommand, OmniMode, QuickDeckSection, UiEvent, next_archetype_preset_id,
 };
+use crate::surfaces::dynamic_island::{
+    IslandOpenTrigger, IslandPillClickOutcome, resolve_rail_pill_click,
+};
 
 fn open_or_switch_omniray(
     rc_coord: &Rc<RefCell<ShellCoordinator>>,
@@ -377,6 +380,10 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
                     ShellSurface::QuickDeck,
                 ),
                 (
+                    rc_coord.borrow().is_dynamic_island_open(),
+                    ShellSurface::DynamicIsland,
+                ),
+                (
                     rc_coord.borrow().is_notif_drawer_open(),
                     ShellSurface::Notifications,
                 ),
@@ -598,12 +605,212 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
                 });
             }
         }
+        UiEvent::MprisSeekRelative {
+            bus_name,
+            offset_us,
+        } => {
+            let guard = rc_coord.borrow();
+            if !guard.model.ephemeral {
+                guard.backend.send(BackendCommand::MprisSeekRelative {
+                    bus_name,
+                    offset_us,
+                });
+            }
+        }
         UiEvent::MprisPlayerControl { bus_name, command } => {
             let guard = rc_coord.borrow();
             if !guard.model.ephemeral {
                 guard
                     .backend
                     .send(BackendCommand::MprisPlayerControl { bus_name, command });
+            }
+        }
+        UiEvent::DynamicIslandRailClick => {
+            let outcome = {
+                let guard = rc_coord.borrow();
+                let elapsed_ms = guard
+                    .island_opened_at
+                    .map_or(u64::MAX, |t| t.elapsed().as_millis() as u64);
+                resolve_rail_pill_click(
+                    guard.is_dynamic_island_open(),
+                    guard.island_open_trigger,
+                    elapsed_ms,
+                )
+            };
+            match outcome {
+                IslandPillClickOutcome::OpenPinned => {
+                    {
+                        let mut guard = rc_coord.borrow_mut();
+                        guard.cancel_island_hover_timers();
+                        guard.island_open_trigger = Some(IslandOpenTrigger::PinnedClick);
+                    }
+                    let _ = ShellCoordinator::set_surface_visibility(
+                        rc_coord,
+                        &ShellSurface::DynamicIsland,
+                        SurfaceAction::Open,
+                        false,
+                    );
+                }
+                IslandPillClickOutcome::PromoteHoverToPinned => {
+                    {
+                        let mut guard = rc_coord.borrow_mut();
+                        guard.cancel_island_hover_timers();
+                        guard.island_open_trigger = Some(IslandOpenTrigger::PinnedClick);
+                        let win = guard.dynamic_island.window.clone();
+                        guard.present_layer_surface(
+                            "niridesk-island",
+                            &win,
+                            KeyboardMode::Exclusive,
+                        );
+                        guard.dynamic_island.grab_initial_focus();
+                    }
+                    ShellCoordinator::schedule_keyboard_mode_flush(rc_coord);
+                }
+                IslandPillClickOutcome::Close => {
+                    let _ = ShellCoordinator::set_surface_visibility(
+                        rc_coord,
+                        &ShellSurface::DynamicIsland,
+                        SurfaceAction::Close,
+                        false,
+                    );
+                }
+            }
+        }
+        UiEvent::DynamicIslandRailHover(entered) => {
+            let mut guard = rc_coord.borrow_mut();
+            guard.island_rail_hovered = entered;
+            if entered {
+                if let Some(src) = guard.island_hover_close_timer.take() {
+                    src.remove();
+                }
+                let can_hover_open = !guard.is_dynamic_island_open()
+                    && guard.open_interactive.is_empty()
+                    && guard.model.mpris.is_some()
+                    && guard.island_hover_open_timer.is_none();
+                if can_hover_open {
+                    let weak = Rc::downgrade(rc_coord);
+                    let src = glib::timeout_add_local_once(Duration::from_millis(180), move || {
+                        let Some(strong) = weak.upgrade() else {
+                            return;
+                        };
+                        let should_open = {
+                            let mut g = strong.borrow_mut();
+                            g.island_hover_open_timer = None;
+                            let ok = g.island_rail_hovered
+                                && !g.is_dynamic_island_open()
+                                && g.open_interactive.is_empty()
+                                && g.model.mpris.is_some();
+                            if ok {
+                                g.island_open_trigger = Some(IslandOpenTrigger::Hover);
+                            }
+                            ok
+                        };
+                        if should_open {
+                            let _ = ShellCoordinator::set_surface_visibility(
+                                &strong,
+                                &ShellSurface::DynamicIsland,
+                                SurfaceAction::Open,
+                                false,
+                            );
+                        }
+                    });
+                    guard.island_hover_open_timer = Some(src);
+                }
+            } else {
+                if let Some(src) = guard.island_hover_open_timer.take() {
+                    src.remove();
+                }
+                let should_schedule_close = guard.is_dynamic_island_open()
+                    && guard.island_open_trigger == Some(IslandOpenTrigger::Hover)
+                    && !guard.dynamic_island.is_pointer_inside()
+                    && !guard.dynamic_island.is_scrubbing()
+                    && guard.island_hover_close_timer.is_none();
+                if should_schedule_close {
+                    let weak = Rc::downgrade(rc_coord);
+                    let src = glib::timeout_add_local_once(Duration::from_millis(320), move || {
+                        let Some(strong) = weak.upgrade() else {
+                            return;
+                        };
+                        let still_close = {
+                            let mut g = strong.borrow_mut();
+                            g.island_hover_close_timer = None;
+                            g.is_dynamic_island_open()
+                                && g.island_open_trigger == Some(IslandOpenTrigger::Hover)
+                                && !g.island_rail_hovered
+                                && !g.dynamic_island.is_pointer_inside()
+                                && !g.dynamic_island.is_scrubbing()
+                        };
+                        if still_close {
+                            let _ = ShellCoordinator::set_surface_visibility(
+                                &strong,
+                                &ShellSurface::DynamicIsland,
+                                SurfaceAction::Close,
+                                false,
+                            );
+                        }
+                    });
+                    guard.island_hover_close_timer = Some(src);
+                }
+            }
+        }
+        UiEvent::DynamicIslandSurfaceHover(entered) => {
+            let mut guard = rc_coord.borrow_mut();
+            if entered {
+                if let Some(src) = guard.island_hover_close_timer.take() {
+                    src.remove();
+                }
+            } else {
+                let should_schedule_close = guard.is_dynamic_island_open()
+                    && guard.island_open_trigger == Some(IslandOpenTrigger::Hover)
+                    && !guard.island_rail_hovered
+                    && !guard.dynamic_island.is_pointer_inside()
+                    && !guard.dynamic_island.is_scrubbing()
+                    && guard.island_hover_close_timer.is_none();
+                if should_schedule_close {
+                    let weak = Rc::downgrade(rc_coord);
+                    let src = glib::timeout_add_local_once(Duration::from_millis(280), move || {
+                        let Some(strong) = weak.upgrade() else {
+                            return;
+                        };
+                        let still_close = {
+                            let mut g = strong.borrow_mut();
+                            g.island_hover_close_timer = None;
+                            g.is_dynamic_island_open()
+                                && g.island_open_trigger == Some(IslandOpenTrigger::Hover)
+                                && !g.island_rail_hovered
+                                && !g.dynamic_island.is_pointer_inside()
+                                && !g.dynamic_island.is_scrubbing()
+                        };
+                        if still_close {
+                            let _ = ShellCoordinator::set_surface_visibility(
+                                &strong,
+                                &ShellSurface::DynamicIsland,
+                                SurfaceAction::Close,
+                                false,
+                            );
+                        }
+                    });
+                    guard.island_hover_close_timer = Some(src);
+                }
+            }
+        }
+        UiEvent::DynamicIslandPromotePin => {
+            let promoted = {
+                let mut guard = rc_coord.borrow_mut();
+                guard.cancel_island_hover_timers();
+                if guard.is_dynamic_island_open()
+                    && guard.island_open_trigger == Some(IslandOpenTrigger::Hover)
+                {
+                    guard.island_open_trigger = Some(IslandOpenTrigger::PinnedClick);
+                    let win = guard.dynamic_island.window.clone();
+                    guard.present_layer_surface("niridesk-island", &win, KeyboardMode::Exclusive);
+                    true
+                } else {
+                    false
+                }
+            };
+            if promoted {
+                ShellCoordinator::schedule_keyboard_mode_flush(rc_coord);
             }
         }
         UiEvent::SetBrightnessPercent(pct) => {
@@ -1224,8 +1431,9 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
             schedule_coalesced_ui_flush(rc_coord);
         }
         UiEvent::MprisUpdated(track_opt) => {
-            {
+            let need_prog_timer = {
                 let mut guard = rc_coord.borrow_mut();
+                guard.model.mpris_synced_at = track_opt.as_ref().map(|_| Instant::now());
                 guard.model.mpris = track_opt;
                 guard.rail.sync_from_model(&guard.model);
                 guard.stage_rail_dirty = true;
@@ -1234,12 +1442,29 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
                 } else {
                     guard.quick_deck_dirty = true;
                 }
-            }
+                if guard.is_dynamic_island_open() {
+                    guard.dynamic_island.sync_from_model(&guard.model);
+                } else {
+                    guard.dynamic_island_dirty = true;
+                }
+                !guard.model.ephemeral
+                    && guard.is_rail_open()
+                    && guard.model.mpris.as_ref().is_some_and(|t| {
+                        t.status == niridesk_sys::MprisPlaybackStatus::Playing
+                            && t.length_us.is_some_and(|l| l > 0)
+                    })
+            };
+            ShellCoordinator::sync_island_rail_progress_timer(rc_coord, need_prog_timer);
             schedule_coalesced_ui_flush(rc_coord);
         }
         UiEvent::MprisPlayersUpdated(tracks) => {
             let guard = rc_coord.borrow();
-            guard.quick_deck.update_mpris_players(tracks, &guard.model);
+            guard
+                .quick_deck
+                .update_mpris_players(tracks.clone(), &guard.model);
+            guard
+                .dynamic_island
+                .update_mpris_players(tracks, &guard.model);
         }
         UiEvent::HardwareSampled(tele) => {
             {

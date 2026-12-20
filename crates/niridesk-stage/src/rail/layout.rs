@@ -36,7 +36,7 @@ pub enum RailHitTarget {
     AppWindow(u64),
     Clock,
     Recording,
-    MediaPlayPause,
+    MediaCapsule,
     TelemetryCpuGpuMem,
     TelemetryNet,
     TrayItem(String),
@@ -272,14 +272,45 @@ pub fn build_rail_scene_layout(
         approx.clamp(82, 148)
     };
     let mut activity_span = 0_i32;
+    let media_visible = state.media_present || state.media_playing;
+    let media_short_title: Option<String> = if media_visible && !vertical {
+        state
+            .media_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                let mut chars = s.chars();
+                let head: String = chars.by_ref().take(12).collect();
+                if chars.next().is_some() {
+                    format!("{head}…")
+                } else {
+                    head
+                }
+            })
+    } else {
+        None
+    };
+    let media_span = if !media_visible {
+        0
+    } else if let Some(ref short) = media_short_title {
+        // Estimate CJK chars (~12px) vs ASCII (~7px) for balanced pill sizing without clipping.
+        let text_w: i32 = short
+            .chars()
+            .map(|c| if c.is_ascii() { 7 } else { 12 })
+            .sum();
+        (28 + text_w).clamp(72, 164)
+    } else {
+        28
+    };
     if state.recording_active {
         activity_span += if vertical { 24 } else { 62 };
     }
     if state.focus_timer_label.is_some() {
         activity_span += if vertical { 34 } else { 58 };
     }
-    if state.media_playing {
-        activity_span += 26;
+    if media_visible {
+        activity_span += media_span + 2;
     }
     if state.mic_muted {
         activity_span += 20;
@@ -440,7 +471,7 @@ pub fn build_rail_scene_layout(
     let mut fills = Vec::with_capacity(56);
     let mut texts = Vec::with_capacity(32);
     let mut icons = Vec::with_capacity(28);
-    let mut meters = Vec::with_capacity(4);
+    let mut meters = Vec::with_capacity(5);
 
     let btn_cross = (rail_w - 10).clamp(28, 36);
     let btn_cross_inset = (rail_w - btn_cross) / 2;
@@ -855,20 +886,103 @@ pub fn build_rail_scene_layout(
                 ccur += tm_span + 2;
             }
 
-            if state.media_playing {
-                push_icon_button(
-                    &mut fills,
-                    &mut icons,
-                    &mut hit_boxes,
-                    ccur,
-                    24,
-                    14,
-                    "media",
-                    RailHitTarget::MediaPlayPause,
-                    Some(accent_soft_f),
-                    hover_f,
-                );
-                ccur += 26;
+            if media_visible {
+                let max_rem = (center_pos + actual_center_len - inner_pad - ccur).max(24);
+                let pill_span = media_span.min(max_rem);
+                let pill_rect = make_rect(ccur, pill_span, btn_cross_inset, btn_cross);
+                let is_hovered = hovered_target == Some(&RailHitTarget::MediaCapsule);
+                let fill_rgba = if state.media_island_open || state.media_playing {
+                    accent_soft_f
+                } else if is_hovered {
+                    hover_f
+                } else {
+                    subtle_cell_f
+                };
+                fills.push(RailFillRect {
+                    rect: pill_rect,
+                    radius_px: inner_r,
+                    rgba: fill_rgba,
+                });
+
+                let icon_px = 14_i32;
+                let has_prog = state.media_progress_permille.is_some();
+                let vertical_shift = if has_prog && !vertical { -2 } else { 0 };
+                let icon_cross_inset = ((rail_w - icon_px) / 2 + vertical_shift).max(2);
+
+                if !vertical && pill_span >= 54 {
+                    let icon_rect = make_rect(ccur + 7, icon_px, icon_cross_inset, icon_px);
+                    if let Some(h) = state.ui_icon_hash("media") {
+                        icons.push(RailIconDraw {
+                            rect: icon_rect,
+                            icon_hash: h,
+                            fallback_badge: false,
+                        });
+                    }
+                    if let Some(ref short) = media_short_title {
+                        let txt_x = ccur + 24;
+                        let txt_w = (pill_span - 30).max(16);
+                        let txt_rect =
+                            make_rect(txt_x, txt_w, btn_cross_inset, (btn_cross - 3).max(14));
+                        texts.push(RailTextDraw {
+                            rect: txt_rect,
+                            text: short.clone(),
+                            logical_px: 10.5,
+                            bold: state.media_playing,
+                            mono: false,
+                            color_rgba: if state.media_playing { ink_u8 } else { muted_u8 },
+                        });
+                    }
+                } else {
+                    let icon_rect = make_rect(
+                        ccur + (pill_span - icon_px) / 2,
+                        icon_px,
+                        (rail_w - icon_px) / 2,
+                        icon_px,
+                    );
+                    if let Some(h) = state.ui_icon_hash("media") {
+                        icons.push(RailIconDraw {
+                            rect: icon_rect,
+                            icon_hash: h,
+                            fallback_badge: false,
+                        });
+                    }
+                }
+
+                if let Some(permille) = state.media_progress_permille {
+                    let bar_rect = if vertical {
+                        let bar_w = (btn_cross - 10).max(14);
+                        IntRect::new(
+                            track_origin_cross + (rail_w - bar_w) / 2,
+                            ccur + pill_span - 5,
+                            bar_w,
+                            2,
+                        )
+                    } else {
+                        let bar_w = (pill_span - 16).max(14);
+                        IntRect::new(
+                            ccur + 8,
+                            track_origin_cross + btn_cross_inset + btn_cross - 4,
+                            bar_w,
+                            2,
+                        )
+                    };
+                    meters.push(RailMeterBar {
+                        track_rect: bar_rect,
+                        fill_fraction: f32::from(permille.min(1000)) / 1000.0,
+                        fill_rgba: if state.media_playing {
+                            accent_f
+                        } else {
+                            muted_dot_f
+                        },
+                        track_rgba: trough_f,
+                    });
+                }
+
+                hit_boxes.push(RailHitBox {
+                    rect: pill_rect,
+                    target: RailHitTarget::MediaCapsule,
+                });
+                ccur += pill_span + 2;
             }
 
             if state.mic_muted {

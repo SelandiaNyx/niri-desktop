@@ -133,9 +133,10 @@ pub(super) async fn fetch_tree(
     }
 }
 
-const INTERACTIVE_OVERLAY_NAMESPACES: [&str; 6] = [
+const INTERACTIVE_OVERLAY_NAMESPACES: [&str; 7] = [
     "niridesk-omniray",
     "niridesk-deck",
+    "niridesk-island",
     "niridesk-notifications",
     "niridesk-ai",
     "niridesk-power",
@@ -217,6 +218,7 @@ pub(super) async fn close_all_interactive_surfaces(
         ShellSurface::Launcher,
         ShellSurface::Clipboard,
         ShellSurface::QuickDeck,
+        ShellSurface::DynamicIsland,
         ShellSurface::AiDrawer,
         ShellSurface::Studio(None),
         ShellSurface::Notifications,

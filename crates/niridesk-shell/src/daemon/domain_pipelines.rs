@@ -345,7 +345,7 @@ pub(crate) fn generate_adaptive_scrim_css(theme: &ResolvedTheme, boost: f32) -> 
     format!(
         ".nd-rail {{ background-color: {rail_bg}; }}\n\
          .nd-rail-island {{ background-color: {island_bg}; }}\n\
-         .nd-quick-deck, .nd-notification-drawer, .nd-omniray, .nd-ai-drawer {{ background-color: {deck_bg}; }}\n\
+         .nd-quick-deck, .nd-notification-drawer, .nd-omniray, .nd-ai-drawer, .nd-dynamic-island {{ background-color: {deck_bg}; }}\n\
          .nd-osd-pill, .nd-toast {{ background-color: {osd_bg}; }}\n"
     )
 }

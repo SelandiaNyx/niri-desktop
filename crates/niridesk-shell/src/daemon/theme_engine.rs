@@ -979,6 +979,12 @@ impl ShellCoordinator {
             } else if edge_changed {
                 self.quick_deck_anchor_dirty = true;
             }
+            if self.is_dynamic_island_open() {
+                self.dynamic_island.update_anchor(&self.model);
+                self.dynamic_island_anchor_dirty = false;
+            } else if edge_changed {
+                self.dynamic_island_anchor_dirty = true;
+            }
             if self.is_notif_drawer_open() {
                 self.notif_drawer.update_anchor(&self.model);
                 self.notif_anchor_dirty = false;

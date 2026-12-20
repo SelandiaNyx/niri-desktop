@@ -2,7 +2,10 @@
 //! - `Spatial Rail` (`niridesk-rail`): 1.25× integer-aligned edge spine, vertical Niri workspaces + 2D column pips,
 //!   stacked tabular clock, activity capsule, and bottom hardware/audio/notification pod.
 //! - `Quick Control Deck` (`niridesk-deck`): `384px` bento control deck with inline PipeWire/Wi-Fi/BlueZ expanders,
-//!   `4200K` Night Light, 4-stage `PerfMode` + `AUTO`, live archetype hot-swap, MPRIS, and on-demand Arc B580 telemetry.
+//!   `4200K` Night Light, 4-stage `PerfMode` + `AUTO`, live archetype hot-swap, MPRIS, and on-demand GPU telemetry.
+//! - `Dynamic Island` (`niridesk-island`): `368px` hover/click expandable MPRIS media capsule with live scrubber,
+//!   playback-state-adaptive flanking transport (`±15s` seek while playing vs `Previous/Next` when paused/stopped),
+//!   and multi-player switcher.
 //! - `Omni-Ray` (`niridesk-omniray`): `760×480` Apps / Clipboard / Windows / Calc launcher with `440px` live preview
 //!   and terminal-aware `VirtualKeyboard` auto-paste.
 //! - `Notification & Calendar Drawer` (`niridesk-notifications`) + `Toast Overlay` (`niridesk-toast`) +
@@ -79,6 +82,23 @@ impl LayerSurfaceSpec {
             namespace: "niridesk-deck",
             layer: Layer::Overlay,
             keyboard_mode: KeyboardMode::Exclusive,
+            exclusive_zone: 0,
+            anchors,
+        }
+    }
+
+    /// Expandable Dynamic Island media capsule (`niridesk-island`, `Layer::Overlay`, centered on dock edge).
+    pub const fn dynamic_island(edge: DockEdge) -> Self {
+        let anchors = match edge {
+            DockEdge::Top => [false, false, true, false],
+            DockEdge::Bottom => [false, false, false, true],
+            DockEdge::Left => [true, false, false, false],
+            DockEdge::Right => [false, true, false, false],
+        };
+        Self {
+            namespace: "niridesk-island",
+            layer: Layer::Overlay,
+            keyboard_mode: KeyboardMode::OnDemand,
             exclusive_zone: 0,
             anchors,
         }
@@ -284,6 +304,11 @@ mod tests {
             LayerSurfaceSpec::quick_deck(cfg.rail_edge).keyboard_mode,
             KeyboardMode::Exclusive
         );
+        let island = LayerSurfaceSpec::dynamic_island(cfg.rail_edge);
+        assert_eq!(island.namespace, "niridesk-island");
+        assert_eq!(island.layer, Layer::Overlay);
+        assert_eq!(island.keyboard_mode, KeyboardMode::OnDemand);
+        assert_eq!(island.exclusive_zone, 0);
         assert_eq!(
             LayerSurfaceSpec::notifications(cfg.rail_edge).keyboard_mode,
             KeyboardMode::Exclusive

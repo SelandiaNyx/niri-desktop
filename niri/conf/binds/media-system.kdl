@@ -45,6 +45,7 @@ binds {
     Mod+Shift+N allow-when-locked=true repeat=false hotkey-overlay-title="媒体：下一曲" { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" media next"; }
     Mod+Shift+B allow-when-locked=true repeat=false hotkey-overlay-title="媒体：上一曲" { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" media previous"; }
     Mod+Shift+P allow-when-locked=true repeat=false hotkey-overlay-title="媒体：播放 / 暂停" { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" media play-pause"; }
+    Mod+M repeat=false hotkey-overlay-title="灵动岛：展开 / 收起媒体控制" { spawn-sh "\"${XDG_CONFIG_HOME:-$HOME/.config}/niri/scripts/desktop\" island"; }
 
     // 会话安全快捷键
     Mod+Escape allow-inhibiting=false repeat=false hotkey-overlay-title="切换快捷键独占抑制" { toggle-keyboard-shortcuts-inhibit; }

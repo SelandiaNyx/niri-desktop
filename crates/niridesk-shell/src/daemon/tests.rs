@@ -2054,3 +2054,111 @@ fn hidden_drawers_defer_sync_rail_reports_strip_rebuild_and_desktop_mode_suppres
         let _ = std::fs::remove_file(&snap_path);
     });
 }
+
+#[test]
+fn dynamic_island_daemon_lifecycle_click_promote_sibling_exclusion_and_stage_projection() {
+    crate::run_on_gtk_test_thread(|| {
+        if !crate::init_gtk_test_display() {
+            return;
+        }
+        let app = gtk4::Application::builder()
+            .application_id("org.niridesk.Shell.DynamicIslandDaemonTest")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let store = StateStore::open_in_memory().unwrap();
+        let model = ShellModel::new(true, store, UserDesktopState::default());
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let (notif_sig_tx, _notif_sig_rx) = mpsc::unbounded_channel();
+        let backend = BackendHandle {
+            cmd_tx,
+            notif_sig_tx,
+            brightness: BrightnessController::spawn_with_backend(
+                BrightnessBackend::Unavailable,
+                Duration::ZERO,
+            ),
+        };
+        let (ui_tx, _ui_rx) = mpsc::unbounded_channel::<UiEvent>();
+        let (event_tx, _) = broadcast::channel::<DaemonEvent>(16);
+        let coord = ShellCoordinator::build(&app, model, backend, ui_tx, event_tx);
+        coord.borrow().wallpaper.window.set_visible(false);
+
+        // 1. Finished (`Stopped`) track stays present in Stage rail projection with 100% progress.
+        handle_ui_event(
+            &coord,
+            UiEvent::MprisUpdated(Some(MprisTrackInfo {
+                bus_name: "org.mpris.MediaPlayer2.mpv".to_string(),
+                player_identity: "mpv".to_string(),
+                title: "Encore".to_string(),
+                artist: "Artist".to_string(),
+                album: String::new(),
+                art_url: None,
+                status: MprisPlaybackStatus::Stopped,
+                position_us: 180_000_000,
+                length_us: Some(180_000_000),
+            })),
+        );
+        {
+            let g = coord.borrow();
+            let stage_state = super::stage_rail_bridge::build_stage_rail_state(&g.model);
+            assert!(stage_state.media_present);
+            assert!(!stage_state.media_playing);
+            assert_eq!(stage_state.media_label.as_deref(), Some("Encore"));
+            assert_eq!(stage_state.media_progress_permille, Some(1000));
+            assert!(!stage_state.media_island_open);
+        }
+
+        // 2. Clicking the rail pill expands Dynamic Island in PinnedClick mode & flips stage highlight.
+        handle_ui_event(&coord, UiEvent::DynamicIslandRailClick);
+        {
+            let g = coord.borrow();
+            assert!(g.is_dynamic_island_open());
+            assert_eq!(
+                g.island_open_trigger,
+                Some(crate::surfaces::dynamic_island::IslandOpenTrigger::PinnedClick)
+            );
+            let stage_state = super::stage_rail_bridge::build_stage_rail_state(&g.model);
+            assert!(stage_state.media_island_open);
+        }
+
+        // 3. Opening QuickDeck mutually excludes Dynamic Island cleanly.
+        let _ = ShellCoordinator::set_surface_visibility(
+            &coord,
+            &ShellSurface::QuickDeck,
+            SurfaceAction::Open,
+            false,
+        );
+        assert!(coord.borrow().is_quick_deck_open());
+        assert!(!coord.borrow().is_dynamic_island_open());
+
+        // 4. Fresh Hover open + immediate rail click promotes Hover -> PinnedClick (does NOT slam shut).
+        {
+            let mut g = coord.borrow_mut();
+            g.island_open_trigger =
+                Some(crate::surfaces::dynamic_island::IslandOpenTrigger::Hover);
+        }
+        let _ = ShellCoordinator::set_surface_visibility(
+            &coord,
+            &ShellSurface::DynamicIsland,
+            SurfaceAction::Open,
+            false,
+        );
+        assert!(coord.borrow().is_dynamic_island_open());
+        assert!(!coord.borrow().is_quick_deck_open());
+        assert_eq!(
+            coord.borrow().island_open_trigger,
+            Some(crate::surfaces::dynamic_island::IslandOpenTrigger::Hover)
+        );
+        handle_ui_event(&coord, UiEvent::DynamicIslandRailClick);
+        assert!(coord.borrow().is_dynamic_island_open());
+        assert_eq!(
+            coord.borrow().island_open_trigger,
+            Some(crate::surfaces::dynamic_island::IslandOpenTrigger::PinnedClick)
+        );
+
+        // 5. Clicking rail pill again collapses cleanly.
+        handle_ui_event(&coord, UiEvent::DynamicIslandRailClick);
+        assert!(!coord.borrow().is_dynamic_island_open());
+        assert_eq!(coord.borrow().island_open_trigger, None);
+    });
+}

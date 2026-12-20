@@ -1403,6 +1403,13 @@ fn parse_subcommand(cmd: &str, rest: &[String]) -> Result<CliCommand, CliParseEr
             ShellSurface::QuickDeck,
             DaemonRequest::QuickDeck,
         ),
+        "island" | "dynamic-island" => {
+            let action = parse_surface_action_flag(cmd, rest)?.unwrap_or(SurfaceAction::Toggle);
+            Ok(CliCommand::Rpc(DaemonRequest::Surface {
+                surface: ShellSurface::DynamicIsland,
+                action,
+            }))
+        }
         "ai" | "ai-drawer" => wrap_surface_or_default(
             cmd,
             rest,
@@ -1526,7 +1533,7 @@ fn parse_subcommand(cmd: &str, rest: &[String]) -> Result<CliCommand, CliParseEr
                 return Err(CliParseError::InvalidArgument {
                     command: cmd.to_string(),
                     reason:
-                        "missing surface name (launcher|clipboard|quick|ai|studio|notifications|power)"
+                        "missing surface name (launcher|clipboard|quick|island|ai|studio|notifications|power)"
                             .to_string(),
                 });
             };
@@ -1534,6 +1541,7 @@ fn parse_subcommand(cmd: &str, rest: &[String]) -> Result<CliCommand, CliParseEr
                 "launcher" | "omniray" => ShellSurface::Launcher,
                 "clipboard" => ShellSurface::Clipboard,
                 "quick" | "deck" | "quick-deck" => ShellSurface::QuickDeck,
+                "island" | "dynamic-island" => ShellSurface::DynamicIsland,
                 "ai" | "ai-drawer" => ShellSurface::AiDrawer,
                 "studio" | "control" => ShellSurface::Studio(None),
                 "notifications" => ShellSurface::Notifications,

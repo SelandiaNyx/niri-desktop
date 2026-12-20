@@ -56,6 +56,7 @@ use crate::backend::BackendHandle;
 use crate::state::{BackendCommand, ShellModel, UiEvent};
 use crate::surfaces::ai_drawer::AiDrawerSurface;
 use crate::surfaces::count_real_widgets;
+use crate::surfaces::dynamic_island::{DynamicIslandSurface, IslandOpenTrigger};
 use crate::surfaces::notifications::NotificationDrawerSurface;
 use crate::surfaces::omniray::OmniRaySurface;
 use crate::surfaces::osd::MicroOsdSurface;
@@ -109,12 +110,20 @@ pub struct ShellCoordinator {
     pub omniray_clip_dirty: bool,
     pub rail_tray_dirty: bool,
     pub quick_deck_dirty: bool,
+    pub dynamic_island_dirty: bool,
     pub omniray_locale_dirty: bool,
     pub power_locale_dirty: bool,
     pub polkit_locale_dirty: bool,
     pub quick_deck_anchor_dirty: bool,
+    pub dynamic_island_anchor_dirty: bool,
     pub notif_anchor_dirty: bool,
     pub ai_anchor_dirty: bool,
+    pub island_open_trigger: Option<IslandOpenTrigger>,
+    pub island_opened_at: Option<Instant>,
+    pub island_rail_hovered: bool,
+    pub island_hover_open_timer: Option<glib::SourceId>,
+    pub island_hover_close_timer: Option<glib::SourceId>,
+    pub island_rail_progress_timer: Option<glib::SourceId>,
     pub procedural_wallpaper_dirty: bool,
     pub wallpaper_external_active: bool,
     /// Monotonic generation guard for background static wallpaper color extraction (prevents stale
@@ -144,6 +153,7 @@ pub struct ShellCoordinator {
     pub wallpaper: WallpaperSurface,
     pub rail: SpatialRailSurface,
     pub quick_deck: QuickDeckSurface,
+    pub dynamic_island: DynamicIslandSurface,
     pub omniray: OmniRaySurface,
     pub notif_drawer: NotificationDrawerSurface,
     pub ai_drawer: AiDrawerSurface,
@@ -228,6 +238,7 @@ impl ShellCoordinator {
         let wallpaper = WallpaperSurface::new(app, &model);
         let rail = SpatialRailSurface::new(app, &model, ui_tx.clone());
         let quick_deck = QuickDeckSurface::new(app, &model, ui_tx.clone());
+        let dynamic_island = DynamicIslandSurface::new(app, &model, ui_tx.clone());
         let omniray = OmniRaySurface::new(app, &model, ui_tx.clone());
         let notif_drawer = NotificationDrawerSurface::new(app, &model, ui_tx.clone());
         let ai_drawer = AiDrawerSurface::new(app, &model, ui_tx.clone());
@@ -279,12 +290,20 @@ impl ShellCoordinator {
             omniray_clip_dirty: false,
             rail_tray_dirty: false,
             quick_deck_dirty: false,
+            dynamic_island_dirty: false,
             omniray_locale_dirty: false,
             power_locale_dirty: false,
             polkit_locale_dirty: false,
             quick_deck_anchor_dirty: false,
+            dynamic_island_anchor_dirty: false,
             notif_anchor_dirty: false,
             ai_anchor_dirty: false,
+            island_open_trigger: None,
+            island_opened_at: None,
+            island_rail_hovered: false,
+            island_hover_open_timer: None,
+            island_hover_close_timer: None,
+            island_rail_progress_timer: None,
             procedural_wallpaper_dirty: false,
             wallpaper_external_active: false,
             wallpaper_color_gen: 0,
@@ -305,6 +324,7 @@ impl ShellCoordinator {
             wallpaper,
             rail,
             quick_deck,
+            dynamic_island,
             omniray,
             notif_drawer,
             ai_drawer,
@@ -395,6 +415,11 @@ impl ShellCoordinator {
     }
 
     #[inline]
+    pub fn is_dynamic_island_open(&self) -> bool {
+        self.open_interactive.contains("niridesk-island")
+    }
+
+    #[inline]
     pub fn is_omniray_open(&self) -> bool {
         self.open_interactive.contains("niridesk-omniray")
     }
@@ -427,6 +452,7 @@ impl ShellCoordinator {
             | "niridesk-rail-telemetry"
             | "niridesk-rail-end" => self.is_rail_open() && self.rail.island_should_be_visible(key),
             "niridesk-deck" => self.is_quick_deck_open(),
+            "niridesk-island" => self.is_dynamic_island_open(),
             "niridesk-omniray" => self.is_omniray_open(),
             "niridesk-notifications" => self.is_notif_drawer_open(),
             "niridesk-ai" => self.is_ai_drawer_open(),
@@ -480,6 +506,9 @@ impl ShellCoordinator {
         }
         if self.is_quick_deck_open() {
             total = total.saturating_add(count_real_widgets(&self.quick_deck.window));
+        }
+        if self.is_dynamic_island_open() {
+            total = total.saturating_add(count_real_widgets(&self.dynamic_island.window));
         }
         if self.is_omniray_open() {
             total = total.saturating_add(count_real_widgets(&self.omniray.window));
