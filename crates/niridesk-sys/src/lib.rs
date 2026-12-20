@@ -50,6 +50,7 @@ pub mod niri;
 pub mod pam;
 pub mod polkit;
 pub mod process_ctrl;
+pub mod process_tree;
 pub mod resource_io;
 pub mod sni_tray;
 pub mod system_identity;
@@ -318,6 +319,12 @@ pub use process_ctrl::{
     ProcStatusFields, ProcessDetailInfo, build_pkexec_renice_args, inspect_process_detail,
     parse_proc_cgroup_path, parse_proc_stat_nice, parse_proc_status_fields, set_process_nice,
     suspend_or_resume_process, verify_user_controllable_pid,
+};
+pub use process_tree::{
+    CgroupGroupUnit, GroupOpSummary, MAX_PROCESS_TREE_DEPTH, ProcessAppIdentity, ProcessGroup,
+    ProcessGroupSort, ProcessTreeNode, SubprocessRole, apply_cpu_affinity_to_group,
+    build_process_groups, classify_subprocess_role, extract_cgroup_grouping_unit,
+    suspend_or_resume_process_group, terminate_user_process_group,
 };
 pub use resource_io::{
     DiskIoRate, FdCategory, MAX_PROCESS_FD_INSPECT, NetInterfaceIoRate, NetInterfaceKind,

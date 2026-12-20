@@ -33,13 +33,35 @@ use super::{SystemOpsError, atomic_write_file, command_in_path, current_unix_ms}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProcessEntry {
     pub pid: i32,
+    #[serde(default)]
+    pub ppid: i32,
     pub uid: u32,
     pub owned_by_current_user: bool,
     pub name: String,
     pub cmdline: String,
     pub cpu_percent: f32,
     pub rss_kib: u64,
+    /// Kernel proportional set size (PSS) from `/proc/<pid>/smaps_rollup` when readable
+    /// (user-owned non-kernel processes). `None` for kernel threads or processes belonging
+    /// to other UIDs where Linux denies unprivileged `smaps_rollup` access.
+    #[serde(default)]
+    pub pss_kib: Option<u64>,
+    /// Primary cgroup v2 path (`0::<path>`) or hybrid fallback from `/proc/<pid>/cgroup`.
+    #[serde(default)]
+    pub cgroup_path: String,
     pub uses_drm_gpu: bool,
+}
+
+impl ProcessEntry {
+    /// True physical memory footprint for aggregation: kernel PSS when available (proportional
+    /// share of shared libraries/COW pages so summing a multi-process app group never double-counts
+    /// 2–3×), gracefully falling back to `rss_kib` for privileged or kernel processes.
+    pub const fn effective_mem_kib(&self) -> u64 {
+        match self.pss_kib {
+            Some(pss) => pss,
+            None => self.rss_kib,
+        }
+    }
 }
 
 /// Zero-spawn `/proc/<pid>/{stat,status,cmdline,fd}` top CPU & RSS process sampler
@@ -66,25 +88,58 @@ impl ProcessSampler {
             prev_sampled_at: None,
             clk_tck,
         };
-        let _ = s.sample_top_processes(1);
+        s.seed_proc_ticks();
         s
     }
 
+    /// Lightweight startup seed reading only `/proc/<pid>/stat` so the first real sample
+    /// computes accurate CPU% deltas without paying `smaps_rollup`/`fd` cost twice.
+    fn seed_proc_ticks(&mut self) {
+        let now = Instant::now();
+        let mut ticks = HashMap::with_capacity(256);
+        let mut stat_buf = String::with_capacity(512);
+        let mut scratch_path = PathBuf::with_capacity(64);
+        if let Ok(dir) = fs::read_dir("/proc") {
+            for item in dir.flatten() {
+                let fname = item.file_name();
+                let Some(pid_str) = fname.to_str() else {
+                    continue;
+                };
+                let Ok(pid) = pid_str.parse::<i32>() else {
+                    continue;
+                };
+                if pid <= 0 {
+                    continue;
+                }
+                scratch_path.clear();
+                scratch_path.push(item.path());
+                scratch_path.push("stat");
+                if let Some((_, _, proc_ticks, start_ticks)) =
+                    read_proc_stat_with_buf(&scratch_path, &mut stat_buf)
+                {
+                    ticks.insert(pid, (start_ticks, proc_ticks));
+                }
+            }
+        }
+        self.prev_proc_ticks = ticks;
+        self.prev_sampled_at = Some(now);
+    }
+
     /// Sample ALL live processes directly from `/proc`, sorted by `cpu_percent DESC`,
-    /// then `rss_kib DESC`, then `pid ASC`.
+    /// then `effective_mem_kib DESC`, then `pid ASC`.
     pub fn sample_all_processes(&mut self) -> Vec<ProcessEntry> {
         let mut entries = self.collect_all_processes();
         entries.sort_unstable_by(|a, b| {
             b.cpu_percent
                 .partial_cmp(&a.cpu_percent)
                 .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| b.rss_kib.cmp(&a.rss_kib))
+                .then_with(|| b.effective_mem_kib().cmp(&a.effective_mem_kib()))
                 .then_with(|| a.pid.cmp(&b.pid))
         });
         entries
     }
 
-    /// Sample live processes directly from `/proc`, returning `(top_by_cpu, top_by_rss)`.
+    /// Sample live processes directly from `/proc`, returning `(top_by_cpu, top_by_mem)`.
     pub fn sample_top_processes(&mut self, limit: usize) -> (Vec<ProcessEntry>, Vec<ProcessEntry>) {
         let mut entries = self.collect_all_processes();
 
@@ -94,7 +149,11 @@ impl ProcessSampler {
                 .cpu_percent
                 .partial_cmp(&entries[a].cpu_percent)
                 .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| entries[b].rss_kib.cmp(&entries[a].rss_kib))
+                .then_with(|| {
+                    entries[b]
+                        .effective_mem_kib()
+                        .cmp(&entries[a].effective_mem_kib())
+                })
         });
         let by_cpu: Vec<ProcessEntry> = cpu_order
             .into_iter()
@@ -102,7 +161,11 @@ impl ProcessSampler {
             .map(|idx| entries[idx].clone())
             .collect();
 
-        entries.sort_unstable_by(|a, b| b.rss_kib.cmp(&a.rss_kib).then_with(|| a.pid.cmp(&b.pid)));
+        entries.sort_unstable_by(|a, b| {
+            b.effective_mem_kib()
+                .cmp(&a.effective_mem_kib())
+                .then_with(|| a.pid.cmp(&b.pid))
+        });
         entries.truncate(limit);
 
         (by_cpu, entries)
@@ -121,6 +184,8 @@ impl ProcessSampler {
         let mut entries = Vec::with_capacity(256);
         let mut stat_buf = String::with_capacity(512);
         let mut status_buf = String::with_capacity(1536);
+        let mut smaps_buf = String::with_capacity(1024);
+        let mut cgroup_buf = String::with_capacity(256);
         let mut cmd_buf = Vec::with_capacity(512);
         let mut scratch_path = PathBuf::with_capacity(64);
 
@@ -141,7 +206,7 @@ impl ProcessSampler {
                 scratch_path.clear();
                 scratch_path.push(&proc_dir);
                 scratch_path.push("stat");
-                let Some((comm, proc_ticks, start_ticks)) =
+                let Some((comm, ppid, proc_ticks, start_ticks)) =
                     read_proc_stat_with_buf(&scratch_path, &mut stat_buf)
                 else {
                     continue;
@@ -174,7 +239,22 @@ impl ProcessSampler {
                 let cmdline = read_proc_cmdline_with_buf(&scratch_path, &mut cmd_buf)
                     .unwrap_or_else(|| comm.clone());
 
-                let uses_drm_gpu = if uid == current_uid {
+                scratch_path.clear();
+                scratch_path.push(&proc_dir);
+                scratch_path.push("cgroup");
+                let cgroup_path = read_proc_cgroup_with_buf(&scratch_path, &mut cgroup_buf);
+
+                let owned = uid == current_uid;
+                let pss_kib = if owned && rss_kib > 0 {
+                    scratch_path.clear();
+                    scratch_path.push(&proc_dir);
+                    scratch_path.push("smaps_rollup");
+                    read_proc_smaps_rollup_pss_with_buf(&scratch_path, &mut smaps_buf)
+                } else {
+                    None
+                };
+
+                let uses_drm_gpu = if owned {
                     scratch_path.clear();
                     scratch_path.push(&proc_dir);
                     scratch_path.push("fd");
@@ -185,12 +265,15 @@ impl ProcessSampler {
 
                 entries.push(ProcessEntry {
                     pid,
+                    ppid,
                     uid,
-                    owned_by_current_user: uid == current_uid,
+                    owned_by_current_user: owned,
                     name: comm,
                     cmdline,
                     cpu_percent,
                     rss_kib,
+                    pss_kib,
+                    cgroup_path,
                     uses_drm_gpu,
                 });
             }
@@ -202,7 +285,10 @@ impl ProcessSampler {
     }
 }
 
-fn read_proc_stat_with_buf(stat_path: &Path, buf: &mut String) -> Option<(String, u64, u64)> {
+fn read_proc_stat_with_buf(
+    stat_path: &Path,
+    buf: &mut String,
+) -> Option<(String, i32, u64, u64)> {
     use std::io::Read;
 
     buf.clear();
@@ -210,16 +296,52 @@ fn read_proc_stat_with_buf(stat_path: &Path, buf: &mut String) -> Option<(String
     parse_proc_stat_fields(buf)
 }
 
-fn parse_proc_stat_fields(raw: &str) -> Option<(String, u64, u64)> {
+fn parse_proc_stat_fields(raw: &str) -> Option<(String, i32, u64, u64)> {
     let open = raw.find('(')?;
     let (comm_and_before, after_paren) = raw.rsplit_once(") ")?;
     let comm = comm_and_before[open + 1..].to_string();
     let mut fields = after_paren.split_whitespace();
-    // Fields after `) `: 0=state, ..., 11=utime (14), 12=stime (15), ..., 19=starttime (22)
-    let utime: u64 = fields.nth(11)?.parse().ok()?;
+    // Fields after `) `: 0=state (#3), 1=ppid (#4), ..., 11=utime (#14), 12=stime (#15), ..., 19=starttime (#22)
+    let ppid: i32 = fields.nth(1)?.parse().ok()?;
+    let utime: u64 = fields.nth(9)?.parse().ok()?;
     let stime: u64 = fields.next()?.parse().ok()?;
     let starttime: u64 = fields.nth(6)?.parse().ok()?;
-    Some((comm, utime.saturating_add(stime), starttime))
+    Some((comm, ppid, utime.saturating_add(stime), starttime))
+}
+
+fn read_proc_cgroup_with_buf(cgroup_path: &Path, buf: &mut String) -> String {
+    use std::io::Read;
+
+    buf.clear();
+    let Ok(file) = fs::File::open(cgroup_path) else {
+        return String::new();
+    };
+    if file.take(2048).read_to_string(buf).is_err() {
+        return String::new();
+    }
+    crate::process_ctrl::parse_proc_cgroup_path(buf)
+}
+
+/// Parse kernel `Pss:` (in KiB) from `/proc/<pid>/smaps_rollup` output.
+pub fn parse_proc_smaps_rollup_pss_kib(raw: &str) -> Option<u64> {
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("Pss:") {
+            return rest.split_whitespace().next()?.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+fn read_proc_smaps_rollup_pss_with_buf(smaps_path: &Path, buf: &mut String) -> Option<u64> {
+    use std::io::Read;
+
+    buf.clear();
+    fs::File::open(smaps_path)
+        .ok()?
+        .take(2048)
+        .read_to_string(buf)
+        .ok()?;
+    parse_proc_smaps_rollup_pss_kib(buf)
 }
 
 fn read_proc_status_with_buf(status_path: &Path, buf: &mut String) -> Option<(u32, u64)> {
@@ -1668,6 +1790,25 @@ mod tests {
 
         let all_procs = sampler.sample_all_processes();
         assert!(all_procs.len() >= top_cpu.len());
+        let self_pid = std::process::id() as i32;
+        let me = all_procs
+            .iter()
+            .find(|p| p.pid == self_pid)
+            .expect("self process must appear in live sample");
+        assert!(me.ppid > 0, "expected parsed PPid > 0");
+        assert!(me.owned_by_current_user);
+        assert!(me.effective_mem_kib() > 0);
+
+        let stat_sample = "9876 (Web Content (GPU) 1) S 1000 9876 9876 0 -1 4194304 100 0 0 0 120 45 0 0 15 -5 12 0 123456 99999\n";
+        let (comm, ppid, ticks, start) = parse_proc_stat_fields(stat_sample).unwrap();
+        assert_eq!(comm, "Web Content (GPU) 1");
+        assert_eq!(ppid, 1000);
+        assert_eq!(ticks, 165);
+        assert_eq!(start, 123456);
+
+        let smaps = "563eb740c000-7ffec1097000 ---p 00000000 00:00 0 [rollup]\nRss: 2556 kB\nPss: 362 kB\nPss_Dirty: 124 kB\n";
+        assert_eq!(parse_proc_smaps_rollup_pss_kib(smaps), Some(362));
+        assert_eq!(parse_proc_smaps_rollup_pss_kib("Rss: 2556 kB\n"), None);
     }
 
     #[test]

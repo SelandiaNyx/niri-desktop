@@ -715,12 +715,15 @@ mod tests {
 
         let waydroid_py = ProcessEntry {
             pid: 2082,
+            ppid: 1,
             name: "python3".into(),
             cmdline: "python3 /usr/bin/waydroid".into(),
             uid: 1000,
             owned_by_current_user: true,
             cpu_percent: 0.0,
             rss_kib: 39_500,
+            pss_kib: None,
+            cgroup_path: String::new(),
             uses_drm_gpu: false,
         };
         assert_eq!(
@@ -730,12 +733,15 @@ mod tests {
 
         let waydroid_hal = ProcessEntry {
             pid: 2306,
+            ppid: 1,
             name: "health@2.0-serv".into(),
             cmdline: "/vendor/bin/hw/android.hardware.health@2.0-service.waydroid".into(),
             uid: 1000,
             owned_by_current_user: true,
             cpu_percent: 0.0,
             rss_kib: 5_600,
+            pss_kib: None,
+            cgroup_path: String::new(),
             uses_drm_gpu: false,
         };
         assert_eq!(
@@ -745,12 +751,15 @@ mod tests {
 
         let waydroid_composer = ProcessEntry {
             pid: 25375,
+            ppid: 1,
             name: "composer@2.1-se".into(),
             cmdline: "/vendor/bin/hw/android.hardware.graphics.composer@2.1-service --desktop_file_hint=Waydroid.desktop".into(),
             uid: 1000,
             owned_by_current_user: true,
             cpu_percent: 0.0,
             rss_kib: 8_000,
+            pss_kib: None,
+            cgroup_path: String::new(),
             uses_drm_gpu: true,
         };
         assert_eq!(
@@ -760,12 +769,15 @@ mod tests {
 
         let azurlane_proc = ProcessEntry {
             pid: 9999,
+            ppid: 1,
             name: "azurlane".into(),
             cmdline: "com.bilibili.azurlane".into(),
             uid: 1000,
             owned_by_current_user: true,
             cpu_percent: 12.0,
             rss_kib: 900_000,
+            pss_kib: None,
+            cgroup_path: String::new(),
             uses_drm_gpu: true,
         };
         assert_eq!(
@@ -778,24 +790,30 @@ mod tests {
 
         let rg_proc = ProcessEntry {
             pid: 48176,
+            ppid: 1,
             name: "rg".into(),
             cmdline: "rg -i waydroid".into(),
             uid: 1000,
             owned_by_current_user: true,
             cpu_percent: 0.1,
             rss_kib: 4_000,
+            pss_kib: None,
+            cgroup_path: String::new(),
             uses_drm_gpu: false,
         };
         assert_eq!(idx.resolve_for_process(&rg_proc, UiLocale::ZhCn).1, None);
 
         let chrome_proc = ProcessEntry {
             pid: 1234,
+            ppid: 1,
             name: "chrome".into(),
             cmdline: "/opt/google/chrome/chrome --type=renderer".into(),
             uid: 1000,
             owned_by_current_user: true,
             cpu_percent: 3.2,
             rss_kib: 512_000,
+            pss_kib: None,
+            cgroup_path: String::new(),
             uses_drm_gpu: true,
         };
         assert_eq!(

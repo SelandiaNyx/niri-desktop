@@ -558,6 +558,93 @@ button.nd-header-icon-btn:focus-visible {{
   {selected_spine_rule}
 }}
 
+/* Windows-style Grouped Process Tree Rows inside `.nd-list` */
+.nd-list > .nd-proc-group {{
+  background-color: transparent;
+  border: none;
+  padding: 0;
+}}
+
+.nd-list > .nd-proc-group:not(:last-child) {{
+  border-bottom: 1px solid var(--nd-border-subtle);
+}}
+
+.nd-proc-group-row {{
+  background-color: transparent;
+  color: var(--nd-ink);
+  padding: 5px 10px;
+  min-height: 28px;
+  {motion}
+}}
+
+.nd-proc-group-row:hover {{
+  background-color: var(--nd-glass-hover);
+}}
+
+.nd-proc-group-row.expanded {{
+  background-color: var(--nd-surface-highest);
+}}
+
+button.nd-proc-chevron {{
+  background-image: none;
+  background-color: transparent;
+  color: var(--nd-ink-secondary);
+  border: none;
+  border-radius: {ctrl_r}px;
+  padding: 2px;
+  min-width: 20px;
+  min-height: 20px;
+  {motion}
+}}
+
+button.nd-proc-chevron:hover {{
+  background-color: var(--nd-glass-hover);
+  color: var(--nd-ink);
+}}
+
+button.nd-proc-chevron:focus-visible {{
+  outline: 2px solid var(--nd-accent);
+  outline-offset: 1px;
+}}
+
+.nd-proc-count-badge {{
+  background-color: var(--nd-accent-container);
+  color: var(--nd-on-accent-container);
+  border-radius: {pill_r}px;
+  padding: 1px 6px;
+  font-size: {badge_px}px;
+  font-weight: 600;
+}}
+
+.nd-proc-children {{
+  background-color: var(--nd-sunken);
+  border-top: 1px solid var(--nd-border-subtle);
+  padding: 2px 0;
+}}
+
+.nd-proc-child-row {{
+  background-color: transparent;
+  color: var(--nd-ink);
+  padding: 3px 10px;
+  min-height: 24px;
+  {motion}
+}}
+
+.nd-proc-child-row:not(:last-child) {{
+  border-bottom: 1px solid var(--nd-border-subtle);
+}}
+
+.nd-proc-child-row:hover {{
+  background-color: var(--nd-glass-hover);
+}}
+
+.nd-proc-tree-guide {{
+  color: var(--nd-ink-muted);
+  font-size: {badge_px}px;
+  font-weight: 500;
+  min-width: 14px;
+}}
+
 .nd-radio-dot {{
   background-color: transparent;
   border: 1px solid var(--nd-ink-muted);

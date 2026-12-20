@@ -1102,6 +1102,48 @@ impl DesktopAppIndex {
             .map(|m| m.desktop_id.as_str())
     }
 
+    /// Resolve structured application identity (`app_key`, localized `display_name`, `icon`,
+    /// and whether a real `.desktop` entry matched) for Windows-style grouped process trees.
+    pub fn resolve_process_app_identity(
+        &self,
+        proc: &ProcessEntry,
+        locale: UiLocale,
+    ) -> Option<niridesk_sys::ProcessAppIdentity> {
+        if let Some(meta) = self.resolve_meta_for_process(proc) {
+            let display_name = if locale.is_zh() {
+                meta.name_zh
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(meta.name_en.as_str())
+                    .to_string()
+            } else {
+                meta.name_en.clone()
+            };
+            let app_key = meta
+                .desktop_id
+                .trim()
+                .trim_end_matches(".desktop")
+                .to_ascii_lowercase();
+            return Some(niridesk_sys::ProcessAppIdentity {
+                app_key,
+                display_name,
+                icon: meta.icon.clone(),
+                is_desktop_app: true,
+            });
+        }
+
+        let comm_lower = proc.name.trim().to_ascii_lowercase();
+        let cmd_lower = proc.cmdline.to_ascii_lowercase();
+        semantic_process_icon(&comm_lower, &cmd_lower).map(|icon| {
+            niridesk_sys::ProcessAppIdentity {
+                app_key: String::new(),
+                display_name: proc.name.clone(),
+                icon: Some(icon.to_string()),
+                is_desktop_app: false,
+            }
+        })
+    }
+
     /// Resolve `(icon_spec, friendly_display_name)` for a live `/proc` process entry.
     pub fn resolve_for_process(
         &self,

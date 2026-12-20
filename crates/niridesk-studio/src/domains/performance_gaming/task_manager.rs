@@ -17,6 +17,7 @@
 //!   paths carry `"nd-user-content"`.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::Duration;
@@ -41,20 +42,39 @@ use crate::i18n_helpers::{format_bytes_compact, localize_process_label};
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
 type ProcRefreshSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
-type ProcRefreshWeakSlot = Weak<RefCell<Option<Rc<dyn Fn()>>>>;
+pub(super) type ProcRefreshWeakSlot = Weak<RefCell<Option<Rc<dyn Fn()>>>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProcSortMode {
+pub(super) enum ProcSortMode {
     Cpu,
     Ram,
     Name,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProcScopeFilter {
+pub(super) enum ProcScopeFilter {
     User,
     All,
     GpuOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcViewMode {
+    GroupedTree,
+    FlatList,
+}
+
+pub(super) struct ProcessRowContext<'a> {
+    pub rt: &'a StudioRuntime,
+    pub status_lbl: &'a gtk4::Label,
+    pub coord: &'a DomainCoordinator,
+    pub cpu_topo: &'a Rc<CpuTopologyInfo>,
+    pub refresh_slot: &'a ProcRefreshWeakSlot,
+    pub render_slot: &'a ProcRefreshWeakSlot,
+    pub active_popovers: &'a Rc<Cell<u32>>,
+    pub pending_render: &'a Rc<Cell<bool>>,
+    pub locale: UiLocale,
+    pub self_pid: i32,
 }
 
 struct ProcessViewOptions<'a> {
@@ -65,6 +85,7 @@ struct ProcessViewOptions<'a> {
 }
 
 const DEFAULT_PROCESS_DISPLAY_CAP: usize = 160;
+pub(super) const DEFAULT_GROUP_DISPLAY_CAP: usize = 96;
 
 /// Build Card `"perf-processes"` for Sub-Tab 4 (`"tasks"`).
 ///
@@ -83,14 +104,16 @@ pub fn build_task_manager_card(
         tr(loc, "实时进程与显卡任务管理器", "Live Process & GPU Task Manager"),
         Some(tr(
             loc,
-            "完整浏览并搜索当前用户与系统进程（含应用图标、CPU、内存与 DRM 显卡占用），支持优先级调节、核心绑定、暂停恢复与安全终止。",
-            "Browse and filter all user or system processes with app icons, CPU, RAM, and DRM GPU usage, plus priority, CPU pinning, pause/resume, and termination.",
+            "默认按应用分组树状聚合真实 CPU、按比例内存与 DRM 显卡占用，展开可见子进程树；支持整组及单进程核心绑定、优先级调节、暂停恢复与安全终止。",
+            "Groups multi-process apps into an expandable tree with true CPU, proportional RAM, and DRM GPU totals, plus per-group and per-process pinning, priority, pause/resume, and termination.",
         )),
     );
 
     let proc_sort = Rc::new(Cell::new(ProcSortMode::Cpu));
     let proc_scope = Rc::new(Cell::new(ProcScopeFilter::User));
+    let proc_view_mode = Rc::new(Cell::new(ProcViewMode::GroupedTree));
     let proc_show_all = Rc::new(Cell::new(false));
+    let expanded_groups: Rc<RefCell<HashSet<String>>> = Rc::new(RefCell::new(HashSet::new()));
     let all_procs_rc: Rc<RefCell<Vec<ProcessEntry>>> =
         Rc::new(RefCell::new(initial.top_cpu_procs.clone()));
 
@@ -144,15 +167,30 @@ pub fn build_task_manager_card(
     proc_toolbar.append(&btn_scope_gpu);
     proc_body.append(&proc_toolbar);
 
-    let proc_count_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let proc_count_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let proc_count_lbl = gtk4::Label::new(None);
     proc_count_lbl.add_css_class("nd-caption");
     proc_count_lbl.add_css_class("nd-tabular");
     proc_count_lbl.set_halign(gtk4::Align::Start);
     proc_count_lbl.set_hexpand(true);
+    configure_ellipsize(&proc_count_lbl, 28);
+    let btn_view_tree = make_pill_button(tr(loc, "分组树", "Grouped"), true);
+    btn_view_tree.set_tooltip_text(Some(tr(
+        loc,
+        "按应用/服务分组树状展示，自动汇总整组真实 CPU 与内存占用",
+        "Group multi-process apps into an expandable tree with true aggregated CPU & RAM",
+    )));
+    let btn_view_flat = make_pill_button(tr(loc, "平铺", "Flat"), false);
+    btn_view_flat.set_tooltip_text(Some(tr(
+        loc,
+        "平铺显示每个独立进程与 PID",
+        "Show every individual process and PID in a flat list",
+    )));
     let btn_proc_expand = make_pill_button(tr(loc, "展开全部", "Show All"), false);
     btn_proc_expand.set_visible(false);
     proc_count_bar.append(&proc_count_lbl);
+    proc_count_bar.append(&btn_view_tree);
+    proc_count_bar.append(&btn_view_flat);
     proc_count_bar.append(&btn_proc_expand);
     proc_body.append(&proc_count_bar);
 
@@ -195,7 +233,9 @@ pub fn build_task_manager_card(
         let topo_ref = Rc::clone(cpu_topo_rc);
         let sort_c = Rc::clone(&proc_sort);
         let scope_c = Rc::clone(&proc_scope);
+        let view_c = Rc::clone(&proc_view_mode);
         let show_all_c = Rc::clone(&proc_show_all);
+        let expanded_c = Rc::clone(&expanded_groups);
         let search_w = proc_search.clone();
         let list_w = proc_list_box;
         let count_w = proc_count_lbl;
@@ -209,29 +249,52 @@ pub fn build_task_manager_card(
         Rc::new(move || {
             let procs_guard = procs_ref.borrow();
             let q = search_w.text().trim().to_lowercase();
-            let opts = ProcessViewOptions {
-                scope: scope_c.get(),
-                sort: sort_c.get(),
-                query: &q,
-                show_all: show_all_c.get(),
+            let ctx = ProcessRowContext {
+                rt: &rt,
+                status_lbl: &st_lbl,
+                coord: &coord_c,
+                cpu_topo: &topo_ref,
+                refresh_slot: &slot_r,
+                render_slot: &render_slot_r,
+                active_popovers: &pop_cnt_r,
+                pending_render: &pend_r,
+                locale: loc,
+                self_pid: std::process::id() as i32,
             };
-            populate_process_rows(
-                &list_w,
-                &count_w,
-                &expand_w,
-                &procs_guard,
-                &idx_ref,
-                &topo_ref,
-                &opts,
-                &rt,
-                &st_lbl,
-                &coord_c,
-                &slot_r,
-                &render_slot_r,
-                &pop_cnt_r,
-                &pend_r,
-                loc,
-            );
+            match view_c.get() {
+                ProcViewMode::GroupedTree => {
+                    super::task_manager_tree::populate_grouped_process_tree(
+                        &list_w,
+                        &count_w,
+                        &expand_w,
+                        &procs_guard,
+                        &idx_ref,
+                        scope_c.get(),
+                        sort_c.get(),
+                        &q,
+                        show_all_c.get(),
+                        &expanded_c,
+                        &ctx,
+                    );
+                }
+                ProcViewMode::FlatList => {
+                    let opts = ProcessViewOptions {
+                        scope: scope_c.get(),
+                        sort: sort_c.get(),
+                        query: &q,
+                        show_all: show_all_c.get(),
+                    };
+                    populate_process_rows(
+                        &list_w,
+                        &count_w,
+                        &expand_w,
+                        &procs_guard,
+                        &idx_ref,
+                        &opts,
+                        &ctx,
+                    );
+                }
+            }
         })
     };
     *render_procs_slot.borrow_mut() = Some(Rc::clone(&render_procs));
@@ -430,6 +493,34 @@ pub fn build_task_manager_card(
         });
     }
     {
+        let view_c = Rc::clone(&proc_view_mode);
+        let show_all_c = Rc::clone(&proc_show_all);
+        let b_tree = btn_view_tree.clone();
+        let b_flat = btn_view_flat.clone();
+        let render_fn = Rc::clone(&render_procs);
+        btn_view_tree.connect_clicked(move |_| {
+            view_c.set(ProcViewMode::GroupedTree);
+            show_all_c.set(false);
+            set_pill_active(&b_tree, true);
+            set_pill_active(&b_flat, false);
+            render_fn();
+        });
+    }
+    {
+        let view_c = Rc::clone(&proc_view_mode);
+        let show_all_c = Rc::clone(&proc_show_all);
+        let b_tree = btn_view_tree;
+        let b_flat = btn_view_flat.clone();
+        let render_fn = Rc::clone(&render_procs);
+        btn_view_flat.connect_clicked(move |_| {
+            view_c.set(ProcViewMode::FlatList);
+            show_all_c.set(false);
+            set_pill_active(&b_tree, false);
+            set_pill_active(&b_flat, true);
+            render_fn();
+        });
+    }
+    {
         let show_all_c = Rc::clone(&proc_show_all);
         let render_fn = Rc::clone(&render_procs);
         btn_proc_expand.connect_clicked(move |_| {
@@ -558,24 +649,41 @@ pub fn build_task_manager_card(
     proc_card
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) fn format_mem_badge_tooltip(proc: &ProcessEntry, locale: UiLocale) -> String {
+    let eff = format_bytes_compact(proc.effective_mem_kib().saturating_mul(1024));
+    let rss = format_bytes_compact(proc.rss_kib.saturating_mul(1024));
+    match locale {
+        UiLocale::ZhCn => {
+            if proc.pss_kib.is_some() && proc.rss_kib > proc.effective_mem_kib() {
+                format!("真实按比例内存：{eff}（常驻内存：{rss}）")
+            } else if proc.pss_kib.is_some() {
+                format!("真实按比例内存：{eff}")
+            } else {
+                format!("常驻内存：{eff}（受权限限制按常驻内存估算）")
+            }
+        }
+        UiLocale::EnUs => {
+            if proc.pss_kib.is_some() && proc.rss_kib > proc.effective_mem_kib() {
+                format!("Proportional memory: {eff} (resident: {rss})")
+            } else if proc.pss_kib.is_some() {
+                format!("Proportional memory: {eff}")
+            } else {
+                format!("Resident memory: {eff} (privileged fallback estimate)")
+            }
+        }
+    }
+}
+
 fn populate_process_rows(
     container: &gtk4::Box,
     count_lbl: &gtk4::Label,
     expand_btn: &gtk4::Button,
     procs: &[ProcessEntry],
     app_index: &DesktopAppIndex,
-    cpu_topo: &Rc<CpuTopologyInfo>,
     opts: &ProcessViewOptions<'_>,
-    rt: &StudioRuntime,
-    status_lbl: &gtk4::Label,
-    coord: &DomainCoordinator,
-    refresh_slot: &ProcRefreshWeakSlot,
-    render_slot: &ProcRefreshWeakSlot,
-    active_popovers: &Rc<Cell<u32>>,
-    pending_render: &Rc<Cell<bool>>,
-    locale: UiLocale,
+    ctx: &ProcessRowContext<'_>,
 ) {
+    let locale = ctx.locale;
     clear_box_children(container);
     if procs.is_empty() {
         count_lbl.set_text(tr(locale, "当前暂无进程数据", "No process data"));
@@ -635,7 +743,7 @@ fn populate_process_rows(
                         .partial_cmp(&a.1.cpu_percent)
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
-                .then_with(|| b.1.rss_kib.cmp(&a.1.rss_kib))
+                .then_with(|| b.1.effective_mem_kib().cmp(&a.1.effective_mem_kib()))
                 .then_with(|| a.1.pid.cmp(&b.1.pid))
             });
         }
@@ -646,7 +754,7 @@ fn populate_process_rows(
                 } else {
                     std::cmp::Ordering::Equal
                 };
-                rel.then_with(|| b.1.rss_kib.cmp(&a.1.rss_kib))
+                rel.then_with(|| b.1.effective_mem_kib().cmp(&a.1.effective_mem_kib()))
                     .then_with(|| a.1.pid.cmp(&b.1.pid))
             });
         }
@@ -726,224 +834,264 @@ fn populate_process_rows(
         return;
     }
 
-    let self_pid = std::process::id() as i32;
     for (_, proc, icon_spec, friendly) in filtered.into_iter().take(limit) {
-        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        row.add_css_class("nd-row");
-        row.add_css_class("compact");
-
-        let icon_w = app_icon_widget(
+        let row = build_process_row_widget(
+            proc,
             icon_spec.as_deref(),
-            "application-x-executable-symbolic",
-            20,
+            friendly.as_deref(),
+            None,
+            None,
+            ctx,
         );
-        row.append(&icon_w);
-
-        let title_text = match friendly {
-            Some(ref app_title)
-                if !app_title.eq_ignore_ascii_case(proc.name.trim()) =>
-            {
-                format!("{app_title} ({})", proc.name.trim())
-            }
-            Some(app_title) => app_title,
-            None => localize_process_label(&proc.name, &proc.cmdline, proc.pid, locale),
-        };
-
-        let info_col = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
-        info_col.add_css_class("nd-user-content");
-        info_col.set_hexpand(true);
-
-        let name_lbl = gtk4::Label::new(Some(&title_text));
-        name_lbl.add_css_class("nd-row-title");
-        name_lbl.add_css_class("nd-user-content");
-        name_lbl.set_halign(gtk4::Align::Start);
-        configure_ellipsize(&name_lbl, 34);
-        info_col.append(&name_lbl);
-
-        let cmd_clean = proc.cmdline.trim();
-        if !cmd_clean.is_empty() && cmd_clean != title_text {
-            let cmd_lbl = gtk4::Label::new(Some(cmd_clean));
-            cmd_lbl.add_css_class("nd-caption");
-            cmd_lbl.add_css_class("nd-user-content");
-            cmd_lbl.set_halign(gtk4::Align::Start);
-            configure_ellipsize(&cmd_lbl, 46);
-            info_col.append(&cmd_lbl);
-        }
-        if !cmd_clean.is_empty() {
-            info_col.set_tooltip_text(Some(cmd_clean));
-        }
-        row.append(&info_col);
-
-        if proc.uses_drm_gpu {
-            let gpu_pill = gtk4::Label::new(Some("DRM GPU"));
-            gpu_pill.add_css_class("nd-badge");
-            gpu_pill.add_css_class("nd-badge-accent");
-            row.append(&gpu_pill);
-        }
-
-        let pid_pill = gtk4::Label::new(Some(&format!("PID {}", proc.pid)));
-        pid_pill.add_css_class("nd-badge");
-        pid_pill.add_css_class("nd-tabular");
-
-        let cpu_pill = gtk4::Label::new(Some(&format!("CPU {:.1}%", proc.cpu_percent)));
-        cpu_pill.add_css_class("nd-badge");
-        cpu_pill.add_css_class("nd-tabular");
-
-        let rss_pill = gtk4::Label::new(Some(&format_bytes_compact(proc.rss_kib * 1024)));
-        rss_pill.add_css_class("nd-badge");
-        rss_pill.add_css_class("nd-tabular");
-
-        row.append(&pid_pill);
-        row.append(&cpu_pill);
-        row.append(&rss_pill);
-
-        let is_user_controllable =
-            proc.owned_by_current_user && proc.pid > 1 && proc.pid != self_pid;
-        let inspect_btn = gtk4::MenuButton::builder()
-            .label(if is_user_controllable {
-                tr(locale, "控制", "Manage")
-            } else {
-                tr(locale, "详情", "Inspect")
-            })
-            .valign(gtk4::Align::Center)
-            .build();
-        inspect_btn.add_css_class("nd-cpu-menu");
-        if rt.read_only_mode {
-            inspect_btn.set_sensitive(false);
-            inspect_btn.set_tooltip_text(Some(tr(locale, "只读预览模式", "Read-only preview")));
-        } else {
-            set_pointer(&inspect_btn);
-            inspect_btn.set_tooltip_text(Some(if is_user_controllable {
-                tr(
-                    locale,
-                    "查看进程读写、文件描述符与套接字详情，调节优先级、绑定核心或暂停/恢复",
-                    "Inspect process I/O, open FDs, and sockets, adjust priority, pin cores, or pause/resume",
-                )
-            } else {
-                tr(
-                    locale,
-                    "只读查看进程拓扑、磁盘读写、文件描述符与活跃网络连接",
-                    "Read-only inspection of process telemetry, disk I/O, open FDs, and sockets",
-                )
-            }));
-            let proc_owned = proc.clone();
-            let icon_owned = icon_spec.clone();
-            let title_owned = title_text.clone();
-            let topo_c = Rc::clone(cpu_topo);
-            let rt_c = rt.clone();
-            let st_c = status_lbl.clone();
-            let coord_c = coord.clone();
-            let ref_slot_c = refresh_slot.clone();
-            let ren_slot_c = render_slot.clone();
-            let pop_cnt_c = Rc::clone(active_popovers);
-            let pend_c = Rc::clone(pending_render);
-
-            inspect_btn.set_create_popup_func(move |mb| {
-                let pop = build_process_manage_popover(
-                    mb,
-                    &proc_owned,
-                    icon_owned.as_deref(),
-                    &title_owned,
-                    is_user_controllable,
-                    &topo_c,
-                    &rt_c,
-                    &st_c,
-                    &coord_c,
-                    &ref_slot_c,
-                    &ren_slot_c,
-                    &pop_cnt_c,
-                    &pend_c,
-                    locale,
-                );
-                mb.set_popover(Some(&pop));
-            });
-        }
-        row.append(&inspect_btn);
-
-        let can_kill = !rt.read_only_mode && is_user_controllable;
-        let kill_btn = gtk4::Button::with_label(tr(locale, "结束进程", "Terminate"));
-        kill_btn.add_css_class("nd-action-danger");
-        kill_btn.set_sensitive(can_kill);
-        if rt.read_only_mode {
-            kill_btn.set_tooltip_text(Some(tr(locale, "只读预览模式", "Read-only preview")));
-        } else if can_kill {
-            set_pointer(&kill_btn);
-            let target_pid = proc.pid;
-            let disp_name = localize_process_label(&proc.name, &proc.cmdline, target_pid, locale);
-            let rt_c = rt.clone();
-            let st_c = status_lbl.clone();
-            let coord_c = coord.clone();
-            let slot_c = refresh_slot.clone();
-            kill_btn.connect_clicked(move |btn| {
-                if rt_c.read_only_mode {
-                    return;
-                }
-                let heading = match locale {
-                    UiLocale::ZhCn => format!("结束进程 {disp_name} (PID {target_pid})？"),
-                    UiLocale::EnUs => format!("Terminate {disp_name} (PID {target_pid})?"),
-                };
-                let body = tr(
-                    locale,
-                    "将向该用户进程发送终止信号 (SIGTERM)，未保存的数据可能会丢失。",
-                    "This sends SIGTERM to terminate the user process; unsaved work may be lost.",
-                );
-                let accept = tr(locale, "结束进程", "Terminate");
-                let btn_confirm = btn.clone();
-                let rt_bg = rt_c.clone();
-                let st_done = st_c.clone();
-                let coord_done = coord_c.clone();
-                let slot_done = slot_c.clone();
-                confirm_destructive(Some(btn), &heading, body, accept, move || {
-                    btn_confirm.set_sensitive(false);
-                    let btn_fin = btn_confirm.clone();
-                    let st_fin = st_done.clone();
-                    let coord_fin = coord_done.clone();
-                    let slot_fin = slot_done.clone();
-                    coord_done.spawn_scoped(
-                        &rt_bg,
-                        async move {
-                            tokio::task::spawn_blocking(move || {
-                                terminate_user_process(target_pid, false).map_err(|e| e.to_string())
-                            })
-                            .await
-                            .map_err(|e| e.to_string())?
-                        },
-                        move |res| match res {
-                            Ok(()) => {
-                                let msg = match locale {
-                                    UiLocale::ZhCn => {
-                                        format!("已向进程 PID {target_pid} 发送退出信号。")
-                                    }
-                                    UiLocale::EnUs => {
-                                        format!("Sent termination signal to PID {target_pid}.")
-                                    }
-                                };
-                                st_fin.set_text(&msg);
-                                coord_fin.toast(&msg);
-                                if let Some(rc) = slot_fin.upgrade()
-                                    && let Some(ref f) = *rc.borrow()
-                                {
-                                    f();
-                                }
-                            }
-                            Err(err) => {
-                                btn_fin.set_sensitive(true);
-                                let msg = match locale {
-                                    UiLocale::ZhCn => format!("结束进程失败：{err}"),
-                                    UiLocale::EnUs => format!("Failed terminating process: {err}"),
-                                };
-                                st_fin.set_text(&msg);
-                                coord_fin.toast(&msg);
-                            }
-                        },
-                    );
-                });
-            });
-        }
-        row.append(&kill_btn);
-
         container.append(&row);
     }
+}
+
+/// Build a single process row (used for flat mode, single-process groups, and indented tree
+/// children inside multi-process groups) sharing the exact same Manage popover and Terminate flow.
+pub(super) fn build_process_row_widget(
+    proc: &ProcessEntry,
+    icon_spec: Option<&str>,
+    friendly: Option<&str>,
+    role_tag: Option<&str>,
+    indent_depth: Option<(u8, bool)>,
+    ctx: &ProcessRowContext<'_>,
+) -> gtk4::Box {
+    let locale = ctx.locale;
+    let is_child = indent_depth.is_some();
+    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, if is_child { 6 } else { 8 });
+    if let Some((depth, is_last)) = indent_depth {
+        row.add_css_class("nd-proc-child-row");
+        let guide = gtk4::Label::new(Some(if is_last { "└─" } else { "├─" }));
+        guide.add_css_class("nd-proc-tree-guide");
+        guide.set_margin_start(14 + i32::from(depth) * 14);
+        guide.set_valign(gtk4::Align::Center);
+        row.append(&guide);
+    } else {
+        row.add_css_class("nd-row");
+        row.add_css_class("compact");
+    }
+
+    let icon_w = app_icon_widget(
+        icon_spec,
+        "application-x-executable-symbolic",
+        if is_child { 16 } else { 20 },
+    );
+    row.append(&icon_w);
+
+    let base_title = match friendly {
+        Some(app_title) if !app_title.eq_ignore_ascii_case(proc.name.trim()) => {
+            format!("{app_title} ({})", proc.name.trim())
+        }
+        Some(app_title) => app_title.to_string(),
+        None => localize_process_label(&proc.name, &proc.cmdline, proc.pid, locale),
+    };
+    let title_text = match role_tag {
+        Some(role) if is_child => format!("{base_title} · {role}"),
+        _ => base_title,
+    };
+
+    let info_col = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
+    info_col.add_css_class("nd-user-content");
+    info_col.set_hexpand(true);
+
+    let name_lbl = gtk4::Label::new(Some(&title_text));
+    name_lbl.add_css_class("nd-row-title");
+    name_lbl.add_css_class("nd-user-content");
+    name_lbl.set_halign(gtk4::Align::Start);
+    configure_ellipsize(&name_lbl, if is_child { 22 } else { 32 });
+    info_col.append(&name_lbl);
+
+    let cmd_clean = proc.cmdline.trim();
+    if !cmd_clean.is_empty() && cmd_clean != title_text {
+        let cmd_lbl = gtk4::Label::new(Some(cmd_clean));
+        cmd_lbl.add_css_class("nd-caption");
+        cmd_lbl.add_css_class("nd-user-content");
+        cmd_lbl.set_halign(gtk4::Align::Start);
+        configure_ellipsize(&cmd_lbl, if is_child { 34 } else { 44 });
+        info_col.append(&cmd_lbl);
+    }
+    if !cmd_clean.is_empty() {
+        info_col.set_tooltip_text(Some(cmd_clean));
+    }
+    row.append(&info_col);
+
+    if proc.uses_drm_gpu {
+        let gpu_pill = gtk4::Label::new(Some("DRM GPU"));
+        gpu_pill.add_css_class("nd-badge");
+        gpu_pill.add_css_class("nd-badge-accent");
+        row.append(&gpu_pill);
+    }
+
+    let pid_pill = gtk4::Label::new(Some(&format!("PID {}", proc.pid)));
+    pid_pill.add_css_class("nd-badge");
+    pid_pill.add_css_class("nd-tabular");
+
+    let cpu_pill = gtk4::Label::new(Some(&format!("CPU {:.1}%", proc.cpu_percent)));
+    cpu_pill.add_css_class("nd-badge");
+    cpu_pill.add_css_class("nd-tabular");
+
+    let mem_pill = gtk4::Label::new(Some(&format_bytes_compact(
+        proc.effective_mem_kib().saturating_mul(1024),
+    )));
+    mem_pill.add_css_class("nd-badge");
+    mem_pill.add_css_class("nd-tabular");
+    mem_pill.set_tooltip_text(Some(&format_mem_badge_tooltip(proc, locale)));
+
+    row.append(&pid_pill);
+    row.append(&cpu_pill);
+    row.append(&mem_pill);
+
+    let is_user_controllable =
+        proc.owned_by_current_user && proc.pid > 1 && proc.pid != ctx.self_pid;
+    let inspect_btn = gtk4::MenuButton::builder()
+        .label(if is_user_controllable {
+            tr(locale, "控制", "Manage")
+        } else {
+            tr(locale, "详情", "Inspect")
+        })
+        .valign(gtk4::Align::Center)
+        .build();
+    inspect_btn.add_css_class("nd-cpu-menu");
+    if ctx.rt.read_only_mode {
+        inspect_btn.set_sensitive(false);
+        inspect_btn.set_tooltip_text(Some(tr(locale, "只读预览模式", "Read-only preview")));
+    } else {
+        set_pointer(&inspect_btn);
+        inspect_btn.set_tooltip_text(Some(if is_user_controllable {
+            tr(
+                locale,
+                "查看进程读写、文件描述符与套接字详情，调节优先级、绑定核心或暂停/恢复",
+                "Inspect process I/O, open FDs, and sockets, adjust priority, pin cores, or pause/resume",
+            )
+        } else {
+            tr(
+                locale,
+                "只读查看进程拓扑、磁盘读写、文件描述符与活跃网络连接",
+                "Read-only inspection of process telemetry, disk I/O, open FDs, and sockets",
+            )
+        }));
+        let proc_owned = proc.clone();
+        let icon_owned = icon_spec.map(ToOwned::to_owned);
+        let title_owned = title_text;
+        let topo_c = Rc::clone(ctx.cpu_topo);
+        let rt_c = ctx.rt.clone();
+        let st_c = ctx.status_lbl.clone();
+        let coord_c = ctx.coord.clone();
+        let ref_slot_c = ctx.refresh_slot.clone();
+        let ren_slot_c = ctx.render_slot.clone();
+        let pop_cnt_c = Rc::clone(ctx.active_popovers);
+        let pend_c = Rc::clone(ctx.pending_render);
+
+        inspect_btn.set_create_popup_func(move |mb| {
+            let pop = build_process_manage_popover(
+                mb,
+                &proc_owned,
+                icon_owned.as_deref(),
+                &title_owned,
+                is_user_controllable,
+                &topo_c,
+                &rt_c,
+                &st_c,
+                &coord_c,
+                &ref_slot_c,
+                &ren_slot_c,
+                &pop_cnt_c,
+                &pend_c,
+                locale,
+            );
+            mb.set_popover(Some(&pop));
+        });
+    }
+    row.append(&inspect_btn);
+
+    let can_kill = !ctx.rt.read_only_mode && is_user_controllable;
+    let kill_btn = gtk4::Button::with_label(if is_child {
+        tr(locale, "结束", "End")
+    } else {
+        tr(locale, "结束进程", "Terminate")
+    });
+    kill_btn.add_css_class("nd-action-danger");
+    kill_btn.set_sensitive(can_kill);
+    if ctx.rt.read_only_mode {
+        kill_btn.set_tooltip_text(Some(tr(locale, "只读预览模式", "Read-only preview")));
+    } else if can_kill {
+        set_pointer(&kill_btn);
+        let target_pid = proc.pid;
+        let disp_name = localize_process_label(&proc.name, &proc.cmdline, target_pid, locale);
+        let rt_c = ctx.rt.clone();
+        let st_c = ctx.status_lbl.clone();
+        let coord_c = ctx.coord.clone();
+        let slot_c = ctx.refresh_slot.clone();
+        kill_btn.connect_clicked(move |btn| {
+            if rt_c.read_only_mode {
+                return;
+            }
+            let heading = match locale {
+                UiLocale::ZhCn => format!("结束进程 {disp_name} (PID {target_pid})？"),
+                UiLocale::EnUs => format!("Terminate {disp_name} (PID {target_pid})?"),
+            };
+            let body = tr(
+                locale,
+                "将向该用户进程发送终止信号 (SIGTERM)，未保存的数据可能会丢失。",
+                "This sends SIGTERM to terminate the user process; unsaved work may be lost.",
+            );
+            let accept = tr(locale, "结束进程", "Terminate");
+            let btn_confirm = btn.clone();
+            let rt_bg = rt_c.clone();
+            let st_done = st_c.clone();
+            let coord_done = coord_c.clone();
+            let slot_done = slot_c.clone();
+            confirm_destructive(Some(btn), &heading, body, accept, move || {
+                btn_confirm.set_sensitive(false);
+                let btn_fin = btn_confirm.clone();
+                let st_fin = st_done.clone();
+                let coord_fin = coord_done.clone();
+                let slot_fin = slot_done.clone();
+                coord_done.spawn_scoped(
+                    &rt_bg,
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            terminate_user_process(target_pid, false).map_err(|e| e.to_string())
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?
+                    },
+                    move |res| match res {
+                        Ok(()) => {
+                            let msg = match locale {
+                                UiLocale::ZhCn => {
+                                    format!("已向进程 PID {target_pid} 发送退出信号。")
+                                }
+                                UiLocale::EnUs => {
+                                    format!("Sent termination signal to PID {target_pid}.")
+                                }
+                            };
+                            st_fin.set_text(&msg);
+                            coord_fin.toast(&msg);
+                            if let Some(rc) = slot_fin.upgrade()
+                                && let Some(ref f) = *rc.borrow()
+                            {
+                                f();
+                            }
+                        }
+                        Err(err) => {
+                            btn_fin.set_sensitive(true);
+                            let msg = match locale {
+                                UiLocale::ZhCn => format!("结束进程失败：{err}"),
+                                UiLocale::EnUs => format!("Failed terminating process: {err}"),
+                            };
+                            st_fin.set_text(&msg);
+                            coord_fin.toast(&msg);
+                        }
+                    },
+                );
+            });
+        });
+    }
+    row.append(&kill_btn);
+
+    row
 }
 
 fn format_nice_value(nice: i32) -> String {
@@ -963,7 +1111,7 @@ fn process_priority_presets(locale: UiLocale) -> [(i32, &'static str); 4] {
     ]
 }
 
-fn build_process_affinity_presets(
+pub(super) fn build_process_affinity_presets(
     topo: &CpuTopologyInfo,
     locale: UiLocale,
 ) -> Vec<(String, Vec<u32>)> {

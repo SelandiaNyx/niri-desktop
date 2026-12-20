@@ -41,6 +41,7 @@ pub mod hwmon_usb_power;
 pub mod io_monitor;
 pub mod silicon_scx;
 pub mod task_manager;
+pub mod task_manager_tree;
 pub mod wireless_battery;
 
 use std::cell::RefCell;
