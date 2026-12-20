@@ -63,10 +63,10 @@ Selandia Nyx · 原生 Rust 空间桌面控制脚本（零 Python）
 无参数且在交互终端运行时显示菜单。
 
 操作命令:
-  install / repair    构建 12-crate Rust release 工作区、原子链接全部 8 个原生组件并部署 Niri 与 systemd 用户单元
-  build               仅构建 cargo build --workspace --release 并原子链接 ~/.local/bin/{selandia-shell,selandia-studio,selandia-ctl,selandia-lock,selandia-wallpaperd,selandia-greeter,selandia-capture,selandia-rgb}
+  install / repair    构建 13-crate Rust release 工作区、原子链接全部 9 个原生组件并部署 Niri 与 systemd 用户单元
+  build               仅构建 cargo build --workspace --release 并原子链接 ~/.local/bin/{selandia-shell,selandia-studio,selandia-ctl,selandia-lock,selandia-wallpaperd,selandia-stage,selandia-greeter,selandia-capture,selandia-rgb}
   update              重新构建并同步本地配置，同时打印完整 Arch 包更新命令（绝不擅自自动执行 sudo）
-  status / doctor     只读检查 Arch 依赖包、全部 8 个原生组件链接、配置文件、systemd 用户单元与可选系统级部署状态
+  status / doctor     只读检查 Arch 依赖包、全部 9 个原生组件链接、配置文件、systemd 用户单元与可选系统级部署状态
   check               调用 ./check.sh 运行完整配置、Clippy、测试与全部原生组件自检
   clean-cache         清理过期 Cargo 调试构建缓存（优先 cargo-sweep，未装则安全清理 target/debug 并严格保留 target/release）
   bootstrap           调用 ./bootstrap.sh 执行从零到完整桌面的全自动引导安装（硬件驱动、软件套件、构建与系统服务）
@@ -88,10 +88,10 @@ Usage: ./control.sh [install|repair|build|update|status|doctor|check|clean-cache
 No arguments in an interactive terminal opens the action menu.
 
 COMMANDS:
-  install / repair    Build 12-crate release workspace, atomically link all 8 binaries, and deploy Niri & systemd user units
-  build               Run cargo build --workspace --release and atomically link ~/.local/bin/{selandia-shell,selandia-studio,selandia-ctl,selandia-lock,selandia-wallpaperd,selandia-greeter,selandia-capture,selandia-rgb}
+  install / repair    Build 13-crate release workspace, atomically link all 9 binaries, and deploy Niri & systemd user units
+  build               Run cargo build --workspace --release and atomically link ~/.local/bin/{selandia-shell,selandia-studio,selandia-ctl,selandia-lock,selandia-wallpaperd,selandia-stage,selandia-greeter,selandia-capture,selandia-rgb}
   update              Rebuild & redeploy local configuration and print full Arch upgrade command (never runs sudo unprompted)
-  status / doctor     Read-only audit of Arch packages, all 8 native binaries, Niri symlinks, systemd user units & optional system cutover
+  status / doctor     Read-only audit of Arch packages, all 9 native binaries, Niri symlinks, systemd user units & optional system cutover
   check               Delegate to ./check.sh ([--config|--tests|all])
   clean-cache         Prune stale Cargo debug cache (uses cargo-sweep if installed, otherwise safely clears target/debug while preserving target/release)
   bootstrap           Delegate to ./bootstrap.sh for zero-to-desktop Arch setup (auto hardware drivers, suites, build & system cutover)
@@ -420,7 +420,7 @@ print_system_cutover() {
     fi
 }
 
-BINARIES=(selandia-shell selandia-studio selandia-ctl selandia-lock selandia-wallpaperd selandia-greeter selandia-capture selandia-rgb)
+BINARIES=(selandia-shell selandia-studio selandia-ctl selandia-lock selandia-wallpaperd selandia-stage selandia-greeter selandia-capture selandia-rgb)
 
 install_shell_completions() {
     local ctl_bin="$1"
@@ -657,6 +657,11 @@ is_release_binary_stale() {
             ;;
         selandia-wallpaperd)
             for c in selandia-wallpaperd selandia-wayland; do
+                [[ -d "${root}/crates/${c}" ]] && probe_paths+=("${root}/crates/${c}")
+            done
+            ;;
+        selandia-stage)
+            for c in selandia-stage selandia-design selandia-wayland; do
                 [[ -d "${root}/crates/${c}" ]] && probe_paths+=("${root}/crates/${c}")
             done
             ;;

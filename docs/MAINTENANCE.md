@@ -9,11 +9,11 @@
 `~/.config/niri` 以符号链接指向本仓库的 `niri/` 目录。Niri 26.04 会在 KDL 文件保存后自动热加载合成器配置，但为防止语法错误影响运行会话，任何手动编辑后均应运行：
 
 ```bash
-./check.sh --config         # <2s 完成 config.kdl + preview.kdl + custom-{window-rules,binds}.kdl + local.kdl + niri-greeter.kdl 校验、FileChooser=gtk;、5/5 悬浮岛规则对等、154 条键位去重、316 个 .rs / 0 Python、10 脚本 shellcheck、hostile-path systemd-analyze 及无损脚本自检矩阵
-./check.sh --tests          # clippy -D warnings + 12-crate 全工作区 850+ 项测试 + 全部 7 个原生组件 --self-test（lock / shell / wallpaperd / greeter / capture / rgb / studio）
+./check.sh --config         # <2s 完成 config.kdl + preview.kdl + custom-{window-rules,binds}.kdl + local.kdl + niri-greeter.kdl 校验、FileChooser=gtk;、5/5 悬浮岛规则对等、154 条键位去重、334 个 .rs / 0 Python、10 脚本 shellcheck、hostile-path systemd-analyze 及无损脚本自检矩阵
+./check.sh --tests          # clippy -D warnings + 13-crate 全工作区 888 项测试 + 全部 8 个原生组件 --self-test（lock / shell / wallpaperd / stage / greeter / capture / rgb / studio）
 ./control.sh clean-cache    # 清理过期 Cargo 调试构建缓存（优先 cargo-sweep --time 14，否则安全清理 target/debug 并保留 target/release）
 ./control.sh repair         # install 的等价修复别名（重建链接与用户单元并刷新渲染守护）
-./control.sh status         # 检查全部 8 个 ~/.local/bin 软链接与源码过期状态、systemd 单元模板漂移、可选工具及系统级 cutover 状态
+./control.sh status         # 检查全部 9 个 ~/.local/bin 软链接与源码过期状态、systemd 单元模板漂移、可选工具及系统级 cutover 状态
 ./control.sh print-cutover  # 仅只读核查可选系统级文件（greeter、udev 规则、greetd、snapper drop-in、THP tmpfiles）与扩展 drop-in（ZRAM 50-selandia.conf、99-selandia-studio.conf、BT Experimental）并打印手动 sudo 指引
 ```
 
@@ -135,11 +135,12 @@ dbus-run-session -- bash -c '
 
 ## 5. 全原生组件无头 `--self-test` 独立回归
 
-全部 7 个面向界面/图形/硬件的原生二进制均支持零副作用无头 `--self-test` 独立验证：
+全部 8 个面向界面/图形/硬件的原生二进制均支持零副作用无头 `--self-test` 独立验证：
 
 ```bash
 env -u WAYLAND_DISPLAY -u DISPLAY selandia-lock --self-test
 env -u WAYLAND_DISPLAY -u DISPLAY selandia-wallpaperd --self-test
+env -u WAYLAND_DISPLAY -u DISPLAY selandia-stage --self-test
 env -u WAYLAND_DISPLAY -u DISPLAY selandia-greeter --self-test
 env -u WAYLAND_DISPLAY -u DISPLAY selandia-capture --self-test
 env -u WAYLAND_DISPLAY -u DISPLAY selandia-rgb --self-test

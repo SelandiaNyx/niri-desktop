@@ -13,6 +13,7 @@ members = [
     "crates/selandia-greeter",
     "crates/selandia-capture",
     "crates/selandia-rgb",
+    "crates/selandia-stage",
 ]
 
 [workspace.package]

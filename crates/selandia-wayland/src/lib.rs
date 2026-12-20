@@ -6,6 +6,7 @@
 //!   `zwlr-gamma-control-v1` Kelvin Night Light controller, and `ext-background-effect-v1` blur helper.
 //! - [`screencopy`]: Native `zwlr_screencopy_manager_v1` + `zxdg_output_manager_v1` `memfd` + `wl_shm`
 //!   screen capture engine (replaces `grim`).
+//! - [`dmabuf_device`]: `D3cold`-safe DMA-BUF `dev_t` decoder and DRM render-node resolver.
 //!
 //! All protocol bindings are compiled from embedded XML inside `wayland-protocols`,
 //! `wayland-protocols-wlr`, and `wayland-protocols-misc` without requiring
@@ -15,6 +16,7 @@ pub use wayland_client;
 pub use wayland_client::Proxy;
 
 pub mod clipboard;
+pub mod dmabuf_device;
 pub mod idle_and_effects;
 pub mod screencopy;
 pub mod virtual_input;
@@ -23,6 +25,10 @@ pub use clipboard::{
     ClipboardContentKind, ClipboardDaemonHandle, ClipboardEngine, ClipboardError, ClipboardEvent,
     DataControlProtocol, MAX_CLIPBOARD_BYTES, PASSWORD_MANAGER_HINT_MIME, is_secret_selection,
     select_preferred_mime,
+};
+pub use dmabuf_device::{
+    DrmRenderNodeInfo, decode_dmabuf_dev_t, encode_dev_t_le, parse_open_drm_render_fds,
+    resolve_render_node_for_dev_t, resolve_render_node_in_dir,
 };
 pub use idle_and_effects::{
     BlurRegionRect, EffectsError, GammaRampTable, IdleEvent, IdlePowerSchedule, IdleStage,
@@ -41,9 +47,9 @@ pub use virtual_input::{
     is_terminal_app_id, paste_chord_for_app,
 };
 
-/// Official staging & unstable Wayland protocols (`ext-session-lock-v1`, `ext-idle-notify-v1`,
+/// Official stable, staging & unstable Wayland protocols (`ext-session-lock-v1`, `ext-idle-notify-v1`,
 /// `ext-data-control-v1`, `ext-foreign-toplevel-list-v1`, `ext-workspace-v1`, `ext-background-effect-v1`,
-/// `idle-inhibit`, `fractional-scale`, `viewporter`, `xdg-output`).
+/// `idle-inhibit`, `fractional-scale`, `linux-dmabuf-v1`, `presentation-time`, `viewporter`, `xdg-output`).
 pub mod official {
     pub use wayland_protocols::ext::background_effect::v1::client as ext_background_effect_v1;
     pub use wayland_protocols::ext::data_control::v1::client as ext_data_control_v1;
@@ -53,6 +59,8 @@ pub mod official {
     pub use wayland_protocols::ext::workspace::v1::client as ext_workspace_v1;
     pub use wayland_protocols::wp::fractional_scale::v1::client as wp_fractional_scale_v1;
     pub use wayland_protocols::wp::idle_inhibit::zv1::client as zwp_idle_inhibit_v1;
+    pub use wayland_protocols::wp::linux_dmabuf::zv1::client as zwp_linux_dmabuf_v1;
+    pub use wayland_protocols::wp::presentation_time::client as wp_presentation;
     pub use wayland_protocols::wp::viewporter::client as wp_viewporter;
     pub use wayland_protocols::xdg::xdg_output::zv1::client as zxdg_output_v1;
 }
@@ -85,7 +93,7 @@ pub struct ProtocolDescriptor {
 }
 
 /// Return verified compile-time descriptors for all Wayland protocol managers used by Selandia Nyx.
-pub fn supported_protocol_descriptors() -> [ProtocolDescriptor; 13] {
+pub fn supported_protocol_descriptors() -> [ProtocolDescriptor; 15] {
     use wayland_client::Proxy;
 
     [
@@ -141,6 +149,14 @@ pub fn supported_protocol_descriptors() -> [ProtocolDescriptor; 13] {
             interface_name: official::wp_viewporter::wp_viewporter::WpViewporter::interface().name,
             max_known_version: official::wp_viewporter::wp_viewporter::WpViewporter::interface().version,
         },
+        ProtocolDescriptor {
+            interface_name: official::zwp_linux_dmabuf_v1::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1::interface().name,
+            max_known_version: official::zwp_linux_dmabuf_v1::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1::interface().version,
+        },
+        ProtocolDescriptor {
+            interface_name: official::wp_presentation::wp_presentation::WpPresentation::interface().name,
+            max_known_version: official::wp_presentation::wp_presentation::WpPresentation::interface().version,
+        },
     ]
 }
 
@@ -165,6 +181,9 @@ mod tests {
         assert!(names.contains(&"ext_background_effect_manager_v1"));
         assert!(names.contains(&"wp_fractional_scale_manager_v1"));
         assert!(names.contains(&"wp_viewporter"));
+        assert!(names.contains(&"zwp_linux_dmabuf_v1"));
+        assert!(names.contains(&"wp_presentation"));
+        assert_eq!(descriptors.len(), 15);
         for d in descriptors {
             assert!(d.max_known_version >= 1);
         }

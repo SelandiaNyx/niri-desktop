@@ -46,13 +46,13 @@ jobs:
       - name: Clippy (-D warnings across all workspace targets)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Workspace unit & integration tests (all 12 crates)
+      - name: Workspace unit & integration tests (all 13 crates)
         run: cargo test --workspace --locked
 
       - name: Build release workspace & enforce zero libddcutil SONAME linkage
         run: |
           cargo build --workspace --release --locked
-          for bin in selandia-shell selandia-studio selandia-ctl selandia-lock selandia-wallpaperd selandia-greeter selandia-capture selandia-rgb; do
+          for bin in selandia-shell selandia-studio selandia-ctl selandia-lock selandia-wallpaperd selandia-stage selandia-greeter selandia-capture selandia-rgb; do
             path="./target/release/$bin"
             test -x "$path"
             if readelf -d "$path" | grep -qi libddcutil; then
@@ -69,6 +69,7 @@ jobs:
         run: |
           ./target/release/selandia-lock --self-test
           ./target/release/selandia-wallpaperd --self-test
+          ./target/release/selandia-stage --self-test
           ./target/release/selandia-greeter --self-test
           ./target/release/selandia-capture --self-test
           ./target/release/selandia-rgb --self-test

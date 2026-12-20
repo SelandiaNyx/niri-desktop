@@ -12,6 +12,7 @@ pub mod day_night_schedule;
 pub mod gtk_css;
 pub mod i18n;
 pub mod presets;
+pub mod stage_uniforms;
 pub mod theme_pack;
 pub mod tokens;
 pub mod writers;
@@ -58,6 +59,7 @@ pub use i18n::{
     validate_single_language_copy,
 };
 pub use presets::{PRESETS, all_presets, default_preset, find_preset};
+pub use stage_uniforms::{StageUiResidencePolicy, ThemeUniformBlock, UiGtkRendererPreference};
 pub use tokens::{
     ColorMode, CornerGeometry, CornerProfile, DesignPreset, ElevationTokens, EyeCareMode,
     MAX_FONT_SCALE, MAX_OPACITY_OVERRIDE, MIN_FONT_SCALE, MIN_OPACITY_OVERRIDE, RawPalette,

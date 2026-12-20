@@ -5,7 +5,7 @@
 ## 原生 Rust + GTK4 空间桌面架构全景
 
 ### 一、 架构概览
-Selandia Nyx 采用 **12 个纯 Rust 2024 Cargo 工作区 Crate（4 大核心库 + 8 个原生可执行组件）** 与 **纯 Bash 会话/生命周期脚本** 构建面向 **所有 `x86_64` Arch Linux 系发行版及任意硬件拓扑** 的 Wayland 原生空间桌面栈，运行于 **Arch Linux (`Niri >= 26.04`, `GTK >= 4.12` [参考校准机 `4.24`], `gtk4-layer-shell >= 1.0`, `libadwaita >= 1.5` [仅 Studio])**：
+Selandia Nyx 采用 **13 个纯 Rust 2024 Cargo 工作区 Crate（4 大核心库 + 9 个原生可执行组件）** 与 **纯 Bash 会话/生命周期脚本** 构建面向 **所有 `x86_64` Arch Linux 系发行版及任意硬件拓扑** 的 Wayland 原生空间桌面栈，运行于 **Arch Linux (`Niri >= 26.04`, `GTK >= 4.12` [参考校准机 `4.24`], `gtk4-layer-shell >= 1.0`, `libadwaita >= 1.5` [仅 Studio])**：
 
 | 架构维度 | 原生工程实现 |
 | :--- | :--- |
@@ -47,7 +47,7 @@ Selandia Nyx 采用 **12 个纯 Rust 2024 Cargo 工作区 Crate（4 大核心库
      - `arch_maintenance.rs` & `kernel_tunables.rs` & `systemd_ctrl.rs` & `timers_smart.rs` & `process_ctrl.rs`（`.pacnew` 扫描合并、`/proc/modules` 与 `modules-load.d`/`modprobe.d`、ZRAM/THP/sysctl、Systemd 服务与定时器、SMART/只读 `fstab`）；
      - `audio.rs` & `audio_guard.rs` & `audio_profiles.rs` & `brightness.rs` & `desktop_appearance.rs` & `input_devices.rs` & `net_control.rs` & `net_advanced.rs` & `window_rules.rs` & `system_identity.rs` & `autostart.rs` & `dbus_services.rs` & `sni_tray.rs` & `ai.rs` & `capture.rs` & `db.rs` & `pam.rs` & `telemetry.rs`。
 
-#### 原生桌面与系统组件 Crate（8 个可执行组件）
+#### 原生桌面与系统组件 Crate（9 个可执行组件）
 
 5. **`crates/selandia-shell/`**：
    - 统一 `com.selandianyx.Shell` 空间守护进程，将调度核、后端桥与交互表面全面模块化：
@@ -68,6 +68,8 @@ Selandia Nyx 采用 **12 个纯 Rust 2024 Cargo 工作区 Crate（4 大核心库
     - 原生 `zwlr_screencopy_manager_v1` 全屏冻结截图、12px Niri 窗口磁吸、8× 放大镜取色、10 种矢量标注/脱敏与离线 Tesseract OCR 套件。
 12. **`crates/selandia-rgb/`**：
     - 零常驻纯 Rust Linux `hidraw` 主板 ARGB (`0cf2:7750` / `0416:5021`) 与 Razer DeathAdder V3 HyperSpeed (`1532:00c5` 无线 / `1532:00c4` 有线) 控制器；`65-selandia-rgb.rules` 将 `1532:*` `uaccess` ACL 严格收束至鼠标 HID 接口 (`bInterfaceClass=03 / SubClass=01 / Protocol=02`)，避免暴露键盘原始 HID，缺硬件时零错误安全跳过。
+13. **`crates/selandia-stage/`（Phase 2 Milestone 1 光学舞台底座）**：
+    - 零 GTK4 / 零 `libadwaita` / 零 `libmpv` / 零 `gdk-pixbuf` / 零 `libglycin` / 零 `tiny-skia` 的 `1.06 MiB` 单 `EGL 1.5 / GLES 3.2` 原生 Wayland 光学舞台进程：内置 `main_device` 显式验卡（非打开式 sysfs 探测 + `EGL_PLATFORM_WAYLAND_KHR` / `GBM` 回退，0 副卡打开）、强制 `eglSwapInterval(0)` + 每表面 `wl_surface::frame` 调度（静息 `0.018%` CPU / `0` 杂散帧回调）、4K 静态壁纸（上传后即释放 CPU 缓冲）+ 1/4 Dual-Kawase 模糊 + `64×36` 异步 PBO（0 `glFinish` 阻塞）、解析弹簧 + 强制 `adaptive_fade` Squircle (`p=4`) Snell 折射（贴边归零杜绝 WCAG 坍塌）、扫描线圆角 `ext_background_effect_v1` 模糊（消除圆角矩形模糊小耳朵）+ 仅胶囊 `set_input_region`（`pill_clicks=3 / gap_clicks=0` 实测 100% 穿透）+ `exclusive_zone = rail_w + margin`、被动 `node.passive=true` PipeWire FFT 与 7/7 无头 `--self-test`。
 
 ---
 
@@ -80,8 +82,9 @@ Selandia Nyx 采用 **12 个纯 Rust 2024 Cargo 工作区 Crate（4 大核心库
 - **`portals/niri-portals.conf`**：显式固定 `org.freedesktop.impl.portal.FileChooser=gtk;`，确保无 Nautilus 的 `minimal` 安装同样拥有可用文件选择器。
 - **`niri/scripts/`、`tools/`、`bootstrap.sh`、`control.sh`、`check.sh`**：
   - 全套 **10 个**纯 Bash/POSIX 脚本（含共享 GPU 拓扑分类库 **`tools/lib-gpu-topology.sh`**，被 `tools/niri-render-guard.sh` 与 `niri/scripts/gpu-run` 共同 `source`；`gpu-run` 对专有 NVIDIA PRIME offload 省略 `DRI_PRIME`），通过 `bash -n` 与 `shellcheck --severity=warning` 零警告门禁；`control.sh` 修复了 Bash 5.3 `patsub_replacement` 单元渲染问题并支持 `repair` 别名与扩展版 `print-cutover`（含 `zram-generator.conf.d/50-selandia.conf`、`99-selandia-studio.conf`、Bluetooth `Experimental = true`）。
-- **Phase 0 + Phase 1 + Waves 2–12 演进与当前验证基线**：
-  - 全仓 **`316` 个 tracked `.rs` 文件**（`310` 非空、`291` 生产文件、**`154` 条唯一键位**、**`0` `.py`**、**`0` `libddcutil`**）、GTK `>= 4.12` / Adw `>= 1.5` ABI 底线、全工作区 **`852` 项测试全绿**（`852 passed / 0 failed / 0 ignored`）；`check.sh --config`、`clippy -D warnings` 与 7 端 `--self-test` 全绿。
+- **Phase 0 + Phase 1 + Waves 2–12 + Phase 2 Milestone 1 演进与当前验证基线**：
+  - 全仓 **`334` 个 `.rs` 文件**（`327` 非空 `crates/*/src`、`307` 生产文件、**`154` 条唯一键位**、**`0` `.py`**、**`0` `libddcutil`**）、GTK `>= 4.12` / Adw `>= 1.5` ABI 底线、全工作区 **`888` 项测试全绿**（`888 passed / 0 failed / 0 ignored`）；`check.sh --config`、`clippy -D warnings` 与 **8 端 `--self-test`（含 `selandia-stage`）**全绿。
+  - **Phase 2 Milestone 1 (`selandia-stage`) 4 条硬约束实机落地**：砍掉 `tiny-skia` 双后端；`selandia-ui-gtk` 默认常驻 Vulkan 优先（`StageUiResidencePolicy::BalancedResident` / `UiGtkRendererPreference::VulkanFirst`，Eco 仅作手动档）；Snell 折射强制内置 `adaptive_fade`（贴边归零）；强制 `eglSwapInterval(0)` + 每表面 `wl_surface::frame` + `zwp_linux_dmabuf_feedback_v1::main_device` 显式验卡（实测 `16.66 MiB Private_Dirty` / `20.36 MiB PSS` / `5` 线程 / `0` 副卡 FD / `0` `glFinish` / `pill_clicks=3, gap_clicks=0`）。
   - **Waves 2–9 核心新增模块与体验闭环**：
     - **Quick Deck 2.0**：可折叠 PipeWire 单应用混音 (`per_app_mixer.rs`)、麦克风静音胶囊、MPRIS 2.0 进度条/多播放器/有界 CPU `MemoryTexture` (`LRU(4)`) 封面、`Instant` 零空转番茄钟/20-20-20 护眼计时 (`focus_timer.rs`) 同步至 Rail 环境胶囊。
     - **Smart Notifications 2.0**：模块化 `surfaces/notifications/{mod,grouping,otp_extract,dnd_schedule,tests}.rs`、应用折叠堆叠、双语 2FA/OTP 一键复制胶囊（UTF-8 `\u{3000}` 全角空白安全边界）、定时 DND 贪睡 + 静默时段手动覆盖锁存、一键静音应用；限宽/限行 Toast 绘制与有界 OTP 扫描将 Stage 3 `120–135 ms` 绘制阻塞降至 **`7.54 ms`**。

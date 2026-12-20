@@ -975,6 +975,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "selandia-stage"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "selandia-design",
+ "selandia-wayland",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tracing",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-wlr",
+]
+
+[[package]]
 name = "selandia-studio"
 version = "0.1.0"
 dependencies = [

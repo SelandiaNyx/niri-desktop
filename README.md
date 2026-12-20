@@ -2,9 +2,9 @@
 
 **Selandia Nyx** 是面向 **所有 `x86_64` Arch Linux 系发行版（Arch Linux、EndeavourOS、CachyOS、Garuda、Manjaro 等）与任意 CPU / GPU / 显示器硬件** 构建的纯原生 **Rust 2024 + GTK `>= 4.12`（参考校准机 `4.24`）+ `gtk4-layer-shell` `>= 1.0` + `libadwaita` `>= 1.5`（仅 Studio）** 空间桌面环境（全仓无 Python 运行时依赖，0 必需 AUR 包，0 `libddcutil` 硬链接依赖，无需额外第三方状态栏、通知、锁屏、截图或剪贴板后台服务）。
 
-整套桌面由 **12 个原生 Rust Crate** 与 **一键从零部署引导器 `bootstrap.sh`** 协同构成：常驻空间守护进程 `selandia-shell`、**All-in-One 全系统控制中枢 `selandia-studio`**（`Home` 系统总览 + 10 大控制域 + 页内分段子标签，深入 Linux 内核与硬件底层又像现代控制台般简单直观）、`<0.5ms` CLI 控制器 `selandia-ctl`、原生 `ext-session-lock-v1` + `libpam` 会话锁 `selandia-lock`、GPU 交叉淡入动态壁纸守护进程 `selandia-wallpaperd`、原生 `greetd` 登录界面 `selandia-greeter`、纯 Rust 截图标注与 OCR 套件 `selandia-capture`，以及零常驻 `hidraw` 硬件灯效/外设控制器 `selandia-rgb`。
+整套桌面由 **13 个原生 Rust Crate** 与 **一键从零部署引导器 `bootstrap.sh`** 协同构成：常驻空间守护进程 `selandia-shell`、**All-in-One 全系统控制中枢 `selandia-studio`**（`Home` 系统总览 + 10 大控制域 + 页内分段子标签，深入 Linux 内核与硬件底层又像现代控制台般简单直观）、`<0.5ms` CLI 控制器 `selandia-ctl`、原生 `ext-session-lock-v1` + `libpam` 会话锁 `selandia-lock`、GPU 交叉淡入动态壁纸守护进程 `selandia-wallpaperd`、Phase 2 零 GTK 单 `EGL/GLES 3.2` 光学舞台进程 **`selandia-stage`**（强制 `adaptive_fade` Snell 折射、`eglSwapInterval(0)` + 每表面 `wl_surface::frame`、`zwp_linux_dmabuf_feedback_v1::main_device` 显式验卡、被动 PipeWire FFT 与 `256 B std140` UBO）、原生 `greetd` 登录界面 `selandia-greeter`、纯 Rust 截图标注与 OCR 套件 `selandia-capture`，以及零常驻 `hidraw` 硬件灯效/外设控制器 `selandia-rgb`。
 
-> **工程治理与仓库地图**：任何开发者或 AI 代理在修改代码或配置前，请先阅读 [AGENTS.md](AGENTS.md)（三大最高工程准则）与 [docs/FILE_MAP.md](docs/FILE_MAP.md)（全仓 12-Crate、模块化子系统、分布式 KDL 与故障隔离地图）。
+> **工程治理与仓库地图**：任何开发者或 AI 代理在修改代码或配置前，请先阅读 [AGENTS.md](AGENTS.md)（三大最高工程准则）与 [docs/FILE_MAP.md](docs/FILE_MAP.md)（全仓 13-Crate、模块化子系统、分布式 KDL 与故障隔离地图）。
 
 ---
 
@@ -39,15 +39,16 @@
 
 ---
 
-## 2. 12-Crate 工作区与分布式配置拓扑
+## 2. 13-Crate 工作区与分布式配置拓扑
 
 ```text
 Selandia's Niri/
 ├── AGENTS.md              # 最高工程准则（规则 1 通用适配 / 规则 2 All-in-One Studio / 规则 3 模块化与隔离文档）
-├── crates/                # 12 个纯 Rust 2024 Crate（完整文件职责见 docs/FILE_MAP.md）
+├── crates/                # 13 个纯 Rust 2024 Crate（完整文件职责见 docs/FILE_MAP.md）
 │   ├── selandia-ipc/      # 8-byte (b"SN" + ver + codec + LE len) framed Bincode/Json Unix socket RPC、SetRailStyle、11 页 StudioTab、UiLocale 与事件流
-│   ├── selandia-design/   # 3 种几何原型 × 18 套 WCAG AAA 深浅预设、OKLab 展平 GTK 4.12 CSS、APCA 辅助、Wu+WSMeans 壁纸动态色场与共享 SHA-256 缓存、光学中性霜环、单语文案校验与 writers/ 31 文件双极性同步器
-│   ├── selandia-wayland/  # 纯 Rust data-control 剪贴板、虚拟键鼠、idle-notify、gamma LUT、screencopy 帧缓冲捕获
+│   ├── selandia-design/   # 3 种几何原型 × 18 套 WCAG AAA 深浅预设、OKLab 展平 GTK 4.12 CSS、APCA 辅助、Wu+WSMeans 壁纸动态色场与共享 SHA-256 缓存、256 B std140 ThemeUniformBlock & StageUiResidencePolicy、光学中性霜环、单语文案校验与 writers/ 31 文件双极性同步器
+│   ├── selandia-wayland/  # 纯 Rust data-control 剪贴板、虚拟键鼠、idle-notify、gamma LUT、screencopy、zwp_linux_dmabuf_v1 / wp_presentation 与 D3cold 无打开 dmabuf_device 探测
+│   ├── selandia-stage/    # Phase 2 零 GTK / 零 libmpv / 零 tiny-skia 单 EGL/GLES 3.2 光学舞台（1.06 MiB：4K 静态壁纸 + 1/4 Dual-Kawase + 64×36 异步 PBO + 解析弹簧 + 强制 adaptive_fade Squircle Snell + 扫描线圆角模糊 + main_device 显式验卡 + 被动 PipeWire FFT）
 │   ├── selandia-sys/      # 全系统后端中枢：
 │   │   └── src/
 │   │       ├── system_ops/       # 模块化 6 子模块：kdl_and_prefs / notification_rules / gaming_and_affinity / storage_and_packages / config_manager (含 5 项隔离 drop-in) / health_audit (深化 Layer 6/7)
@@ -120,11 +121,11 @@ Selandia's Niri/
 
 ```bash
 ./control.sh bootstrap            # 等价调用 ./bootstrap.sh（一键零基础安装）
-./control.sh install              # 编译 12-crate release、原子链接 ~/.local/bin 全部 8 个二进制并部署 Niri 与 systemd 用户服务
+./control.sh install              # 编译 13-crate release、原子链接 ~/.local/bin 全部 9 个二进制并部署 Niri 与 systemd 用户服务
 ./control.sh repair               # install 的等价修复别名（重建链接与用户单元并刷新渲染守护）
 ./control.sh build                # 仅编译 cargo build --workspace --release 并更新 ~/.local/bin 软链接
-./control.sh status               # 只读审计 Arch 依赖包、全部 8 个原生二进制、配置软链接、systemd 与系统级 cutover 状态
-./control.sh check                # 运行完整自检 (niri validate + 154 条键位去重 + 10 脚本 shellcheck + hostile-path systemd-analyze + clippy + 850+ tests + 7 端 self-test)
+./control.sh status               # 只读审计 Arch 依赖包、全部 9 个原生二进制、配置软链接、systemd 与系统级 cutover 状态
+./control.sh check                # 运行完整自检 (niri validate + 154 条键位去重 + 10 脚本 shellcheck + hostile-path systemd-analyze + clippy + 888 tests + 8 端 self-test)
 ./control.sh clean-cache          # 清理过期 Cargo 调试构建缓存（优先 cargo-sweep --time 14，未装则安全清理 target/debug 并严格保留 target/release）
 ./control.sh print-cutover        # 只读核查可选系统级文件（greetd / udev RGB / THP tmpfiles / snapper drop-in + ZRAM 50-selandia.conf / sysctl / BT Experimental）并输出手动 sudo 指引
 ./control.sh print-sudo-cleanup   # 检查逆向依赖并输出精确的 sudo pacman -Rn 清理命令（绝不自动执行 sudo）
@@ -187,8 +188,8 @@ Selandia's Niri/
 ## 6. 验证与 5 阶段 Chaos Monkey 自动化压测
 
 ```bash
-./check.sh --config   # 校验 niri/config.kdl（含无本地文件全新克隆）& preview.kdl & niri-greeter.kdl、FileChooser=gtk;、5/5 悬浮岛规则对等、154 条键位去重、316 个 .rs / 0 Python、10 脚本 shellcheck 零警告、hostile-path systemd-analyze 及无损脚本自检矩阵
-./check.sh --tests    # cargo clippy -D warnings + 12-crate 全工作区 850+ 项测试 + 全部 7 个原生组件 --self-test
+./check.sh --config   # 校验 niri/config.kdl（含无本地文件全新克隆）& preview.kdl & niri-greeter.kdl、FileChooser=gtk;、5/5 悬浮岛规则对等、154 条键位去重、334 个 .rs / 0 Python、10 脚本 shellcheck 零警告、hostile-path systemd-analyze 及无损脚本自检矩阵
+./check.sh --tests    # cargo clippy -D warnings + 13-crate 全工作区 888 项测试 + 全部 8 个原生组件 --self-test（含 selandia-stage）
 ./check.sh            # 全量配置 + 编译测试 + 27 项核心运行 CLI 工具与 12 个官方运行包 + 当前活跃 Niri 会话健康检查
 ```
 

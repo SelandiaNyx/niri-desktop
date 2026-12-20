@@ -65,6 +65,7 @@ package() {
     selandia-ctl \
     selandia-lock \
     selandia-wallpaperd \
+    selandia-stage \
     selandia-greeter \
     selandia-capture \
     selandia-rgb; do

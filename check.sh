@@ -1326,6 +1326,7 @@ run_rust_tests() {
     run_component_self_test "selandia-lock" true
     run_component_self_test "selandia-shell" false
     run_component_self_test "selandia-wallpaperd" true
+    run_component_self_test "selandia-stage" true
     run_component_self_test "selandia-greeter" true
     run_component_self_test "selandia-capture" true
     run_component_self_test "selandia-rgb" true

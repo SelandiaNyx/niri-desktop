@@ -1,6 +1,6 @@
 # Selandia Nyx · 全仓库文件职责与分布式故障隔离地图 (`FILE_MAP.md`)
 
-> **导航入口**：本文档遵循 [../AGENTS.md](../AGENTS.md) **规则 1 / 2 / 3** 编写，面向初次接手本项目的人类开发者与 AI 代理，提供全仓库目录结构、12 个 Rust Crate（重点覆盖 `selandia-sys` 与 `selandia-studio` `Home` + 10 大控制域）、分布式 Niri KDL 配置树、User/System Drop-in 模板，以及**分布式故障爆炸半径隔离矩阵**的权威地图。
+> **导航入口**：本文档遵循 [../AGENTS.md](../AGENTS.md) **规则 1 / 2 / 3** 编写，面向初次接手本项目的人类开发者与 AI 代理，提供全仓库目录结构、13 个 Rust Crate（重点覆盖 `selandia-sys`、`selandia-stage` 与 `selandia-studio` `Home` + 10 大控制域）、分布式 Niri KDL 配置树、User/System Drop-in 模板，以及**分布式故障爆炸半径隔离矩阵**的权威地图。
 > 关联文档：[README.md](../README.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [GPU_MONITORING.md](GPU_MONITORING.md) · [INSTALL.md](INSTALL.md) · [MAINTENANCE.md](MAINTENANCE.md)
 
 ---
@@ -14,7 +14,7 @@
 | `bootstrap.sh` | **从最小化 Arch Linux 一键直达完整桌面引导安装器**（支持交互 4 档套装选择及 `--profile minimal\|desktop\|gaming\|creator`、`--yes`、`--dry-run`、`--no-greeter`、`--no-reboot`、`--no-packages`、`--offline`）：动态探测 CPU 微码与 Intel/AMD/NVIDIA 显卡驱动、自动启用 `[multilib]`、完整 `pacman -Syu --needed` 安装桌面/中文输入法/常用 GUI 软件、编译安装全套 Rust 二进制与用户态配置、自动检测 `>= 96 kHz` USB 声卡生成防爆音护盾、并安全部署 `greetd`/udev/THP/ZRAM/`sysctl`/`UFW` 与系统服务 | 严禁 `pacman -Sy <pkg>`；完整保留宿主既有 ZRAM/UFW 配置；支持 `--dry-run` 零副作用预演 |
 | `control.sh` | 零 Python 生命周期管理器（`bootstrap`/`install`/`repair`/`build`/`update`/`status`/`doctor`/`check`/`clean-cache`/`uninstall`/`print-sudo-cleanup`/`print-cutover`；`clean-cache` 优先调用 `cargo-sweep --time 14`，未装时安全清理 `target/debug` 并保留 `target/release`；`print-cutover` 额外只读检查 `zram-generator.conf.d/50-selandia.conf`、`99-selandia-studio.conf` 与 Bluetooth `Experimental = true`；单元渲染器免疫 Bash 5.3 `patsub_replacement`） | 仅 `bootstrap` 经用户确认后执行特权安装；日常命令绝不自动执行 `sudo`，不破坏 `~/.local/state/selandia-niri/` |
 | `install.sh` | 兼容旧习惯的极薄入口脚本，直接转发至 `control.sh` | 仅转发参数，不持有独立安装逻辑 |
-| `check.sh` | 零 Python 确定性验证门禁（`--config` / `--tests` / `all`）：Niri KDL 校验（含无本地文件全新克隆验证与 `preview.kdl` 禁用 `recent-windows`）、0 `.py` 扫描、**10 个**脚本 `shellcheck`、5/5 悬浮岛命名空间对等、**154** 条唯一键位、**316** tracked `.rs` / **310** 非空 / **291** 生产文件门禁、`packages.txt` ↔ `bootstrap.sh` 套装一致、`FileChooser=gtk;`、Rule 1 扫描、hostile-path `systemd-analyze`、Clippy `-D warnings`、**850+** 项单测、7 组件 `--self-test`、`niri-render-guard.sh` 越界防护与 `gpu-run` NVIDIA offload 检查（`ddcutil` 为可选 `[INFO]` 探测） | 严禁写死特定宿主机 PCI 地址或显示器名称 |
+| `check.sh` | 零 Python 确定性验证门禁（`--config` / `--tests` / `all`）：Niri KDL 校验（含无本地文件全新克隆验证与 `preview.kdl` 禁用 `recent-windows`）、0 `.py` 扫描、**10 个**脚本 `shellcheck`、5/5 悬浮岛命名空间对等、**154** 条唯一键位、**334** `.rs` / **327** 非空 / **307** 生产文件门禁、`packages.txt` ↔ `bootstrap.sh` 套装一致、`FileChooser=gtk;`、Rule 1 扫描、hostile-path `systemd-analyze`、Clippy `-D warnings`、**888** 项单测、**8 组件** `--self-test`、`niri-render-guard.sh` 越界防护与 `gpu-run` NVIDIA offload 检查（`ddcutil` 为可选 `[INFO]` 探测） | 严禁写死特定宿主机 PCI 地址或显示器名称 |
 | `packages.txt` | 纯 Arch 官方仓库核心依赖清单（**45** 个必需包，`ddcutil` 移至可选增强行 + **36** 条 `# bootstrap {core,gui,gaming,creator}` 套装注释含 `upower`，0 必需 AUR 包，0 Python/GTK3） | 与 `bootstrap.sh` / `control.sh` / `check.sh` 联动校验 |
 | `packaging/` | Arch Linux `x86-64` 基准打包目录：`arch/selandia-nyx/{PKGBUILD,selandia-nyx.install}`（源码构建）与 `aur/selandia-nyx-bin/{PKGBUILD,.SRCINFO,selandia-nyx.install}`（预编译包），统一装至 `/usr/bin`、`/usr/lib/systemd/user`、`/usr/lib/{udev/rules.d,tmpfiles.d}` 与 `/usr/share/selandia-nyx` | 绝不覆写 `~/.config/niri` 或 `/etc/greetd`；`ddcutil` 归入 `optdepends` |
 | `.github/workflows/` | 3 条 GitHub Actions 流水线：`ci.yml`（Arch 校验/单测/零 `libddcutil`/无头自检）、`release.yml`（`x86-64` `.tar.zst` + `makepkg` + `repo-add` + 条件可选 GPG/Pages）与 `abi-canary.yml`（每周 Arch Rolling SONAME 与 GTK 4.12 / Adw 1.5 符号金丝雀） | 无未配置远端 Secrets 时安全跳过 GPG/Pages 不报错 |
@@ -112,7 +112,7 @@
 | `pam.rs` | Linux-PAM `libpam.so` 直接 FFI 与三级无特权回退链（`selandia-lock` -> `swaylock` -> `login`） | `/etc/pam.d/{selandia-lock,swaylock,login}` | 不持有密码明文超过认证生命周期 |
 | `telemetry.rs` | `/proc/self` RSS/FD 内存句柄审计与 D-Bus 名称校验辅助 | `/proc/self/statm`、`/proc/self/fd` | 仅用于混沌压测与健康监控 |
 
-### 2.2 八大原生桌面与守护组件 Crate
+### 2.2 九大原生桌面与守护组件 Crate
 
 1. **`crates/selandia-shell/`** — 常驻空间桌面守护进程 (`com.selandianyx.Shell`，核心结构：`main.rs`、`cli.rs`、`lib.rs`、`state.rs`、`notifications_dbus.rs`、`wayland_bridge.rs`、`tests/daemon_ipc_and_monkey.rs`)
    - **`src/backend/` 全部 7 个模块化子系统**（由原巨型 `backend` 拆分）：
@@ -166,6 +166,7 @@
 6. **`crates/selandia-greeter/`** — 原生 Wayland `greetd` 登录管理器界面（`power_badge.rs` 动态多电池徽章；已移除未用 `gtk4`/`gdk4` 依赖改用 `gdk-pixbuf`）。
 7. **`crates/selandia-capture/`** — 原生 `zwlr_screencopy_manager_v1` 截图、窗口磁吸、矢量标注、**Pin-to-Screen 悬浮贴图 (`pin_window.rs`)** 与 **异步离线二维码/OCR (`qr_scan.rs`)**。
 8. **`crates/selandia-rgb/`** — 零常驻纯 Rust Linux `hidraw` 主板 ARGB 与 Razer 无线鼠标控制器（Track 1B 动态主题同步与 `rgb mode`）。
+9. **`crates/selandia-stage/`（Phase 2 Milestone 1 光学舞台）** — 零 GTK / 零 `libmpv` / 零 `tiny-skia` 单 `EGL/GLES 3.2` 光学舞台（`1.06 MiB`），模块化结构：`main.rs`、`lib.rs`、`cli.rs`、`physics.rs`（解析弹簧 + `AdaptiveRefractionController` 强制 `adaptive_fade`）、`layout.rs`（单紧贴边栏显式 `exclusive_zone`、扫描线圆角 `build_squircle_blur_rects` 与仅胶囊 `build_input_rects`）、`shaders.rs`（零 `dFdx`/`dFdy` GLSL 320 es + CPU SDF 校验）、`egl_device.rs`（`main_device` 显式验卡 + 强制 `eglSwapInterval(0)`）、`gpu_pipeline.rs`（4K 静态壁纸 + 1/4 Dual-Kawase + `64×36` 异步 PBO + 256 B `std140` UBO）、`wayland_host.rs`（每表面 `wl_surface::frame` 静息零空转 + `wp_presentation v2` + `--smoke-nested`）、`self_test.rs`（7/7 无头验证）与 `ffi/{mod,egl,gles,pipewire,image_io}.rs`（零 `bindgen` FFI + 被动 `node.passive=true` PipeWire FFT + 运行时 `libpng16`/`libwebp` 解码）。
 
 ---
 

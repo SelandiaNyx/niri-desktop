@@ -63,17 +63,18 @@ jobs:
       - name: Build x86-64 baseline release binaries
         run: |
           cargo build --workspace --release --locked
-          stat -c '%n %s' target/release/selandia-{shell,studio,ctl,lock,wallpaperd,greeter,capture,rgb}
+          stat -c '%n %s' target/release/selandia-{shell,studio,ctl,lock,wallpaperd,stage,greeter,capture,rgb}
 
       - name: Verify zero libddcutil linkage & headless self-tests
         run: |
-          for bin in selandia-shell selandia-studio selandia-ctl selandia-lock selandia-wallpaperd selandia-greeter selandia-capture selandia-rgb; do
+          for bin in selandia-shell selandia-studio selandia-ctl selandia-lock selandia-wallpaperd selandia-stage selandia-greeter selandia-capture selandia-rgb; do
             path="./target/release/$bin"
             ! readelf -d "$path" | grep -qi libddcutil
             ! ldd "$path" | grep -qi libddcutil
           done
           ./target/release/selandia-lock --self-test
           ./target/release/selandia-wallpaperd --self-test
+          ./target/release/selandia-stage --self-test
           ./target/release/selandia-greeter --self-test
           ./target/release/selandia-capture --self-test
           ./target/release/selandia-rgb --self-test
@@ -84,7 +85,7 @@ jobs:
           stage="dist/selandia-nyx-${ver}-x86_64"
           mkdir -p "$stage/bin" "$stage/share/selandia-nyx" "$stage/lib/systemd/user/niri.service.d" \
                    "$stage/lib/udev/rules.d" "$stage/lib/tmpfiles.d"
-          for bin in selandia-shell selandia-studio selandia-ctl selandia-lock selandia-wallpaperd selandia-greeter selandia-capture selandia-rgb; do
+          for bin in selandia-shell selandia-studio selandia-ctl selandia-lock selandia-wallpaperd selandia-stage selandia-greeter selandia-capture selandia-rgb; do
             install -Dm0755 "target/release/$bin" "$stage/bin/$bin"
           done
           sed 's|@BIN_DIR@|/usr/bin|g' systemd/selandia-shell.service.in \
