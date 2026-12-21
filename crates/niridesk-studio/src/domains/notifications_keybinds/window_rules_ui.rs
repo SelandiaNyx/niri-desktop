@@ -28,16 +28,16 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{
     CustomWindowRule, MAX_WINDOW_RULE_COLUMN_PROPORTION, MAX_WINDOW_RULE_OPACITY,
-    MIN_WINDOW_RULE_COLUMN_PROPORTION, MIN_WINDOW_RULE_OPACITY, NiriAction,
+    MIN_WINDOW_RULE_COLUMN_PROPORTION, MIN_WINDOW_RULE_OPACITY, NiriAction, NiriWindow,
     load_custom_window_rules, save_custom_window_rules_validated, validate_custom_window_rule,
     validate_window_rule_regex,
 };
 
 use super::set_flow_children_unfocusable;
 use crate::domains::{
-    DomainCoordinator, build_disclosure, build_list, build_section_card, clear_box_children,
-    configure_ellipsize, confirm_destructive, make_pill_button, set_disclosure_expanded,
-    set_pointer,
+    DomainCoordinator, build_disclosure, build_empty_state, build_list, build_section_card,
+    clear_box_children, configure_ellipsize, confirm_destructive, make_pill_button,
+    set_disclosure_expanded, set_pointer,
 };
 use crate::runtime::StudioRuntime;
 
@@ -270,12 +270,45 @@ fn make_labeled_switch(
     (box_w, sw)
 }
 
-/// Build Card `"niri-window-rules"` for Sub-Tab 3 (`"window-rules"`).
-pub(super) fn build_window_rules_card(
+/// Escape regex metacharacters in a live window `app_id` and wrap with `^...$` for exact matching.
+pub(super) fn escape_exact_regex_anchor(raw: &str) -> String {
+    let mut escaped = String::with_capacity(raw.len() + 4);
+    escaped.push('^');
+    for ch in raw.trim().chars() {
+        if matches!(
+            ch,
+            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$'
+        ) {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped.push('$');
+    escaped
+}
+
+fn format_live_windows_badge(count: usize, loc: UiLocale) -> String {
+    if loc.is_zh() {
+        format!("{count} 个运行窗口")
+    } else {
+        format!("{count} Open")
+    }
+}
+
+fn format_picked_window_status(app_id: &str, loc: UiLocale) -> String {
+    if loc.is_zh() {
+        format!("已自动填入运行中窗口“{app_id}”的精确匹配正则，勾选所需行为后点击校验并添加即可。")
+    } else {
+        format!("Filled exact regex for running window \"{app_id}\"; pick behavior flags and click Validate & Add Rule.")
+    }
+}
+
+/// Build Cards `"niri-window-rules"` and `"niri-live-windows"` for Sub-Tab 3 (`"window-rules"`).
+pub(super) fn build_window_rules_cards(
     runtime: &StudioRuntime,
     coord: &DomainCoordinator,
     loc: UiLocale,
-) -> gtk4::Box {
+) -> (gtk4::Box, gtk4::Box) {
     let ro_tip = tr(loc, "只读预览模式", "Read-only preview");
     let (card, hdr, body) = build_section_card(
         tr(loc, "Niri 应用窗口规则可视化构建", "Visual Niri Custom Window Rules"),
@@ -307,7 +340,8 @@ pub(super) fn build_window_rules_card(
     count_badge.add_css_class("nd-tabular");
     hdr.append(&count_badge);
 
-    // Collapsible Builder Disclosure (keeps active custom window rules visible above the fold)
+    // Expanded by default so templates, matchers, and sliders are immediately actionable without
+    // leaving empty space on tabs with only a few custom rules.
     let builder_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     builder_box.add_css_class("nd-inset");
     let builder_disc = build_disclosure(
@@ -317,7 +351,7 @@ pub(super) fn build_window_rules_card(
             "Create or Edit Application Window Rule (4 Starter Templates)",
         ),
         None,
-        false,
+        true,
         &builder_box,
     );
 
@@ -857,6 +891,7 @@ pub(super) fn build_window_rules_card(
         let wd_sc_edit = width_scale.downgrade();
         let wd_ro_edit = width_ro.downgrade();
         let b_cancel_edit = btn_cancel_edit.downgrade();
+        let builder_disc_edit = builder_disc.clone();
         let rst_edit = Rc::clone(&reset_form_fn);
         let val_edit = Rc::downgrade(&validate_live);
 
@@ -1059,7 +1094,7 @@ pub(super) fn build_window_rules_card(
                     let b_save = save_btn_weak.clone();
                     let b_cancel = b_cancel_edit.clone();
                     let st_lbl = status_weak.clone();
-                    let disc_w = builder_disc.downgrade();
+                    let disc_w = builder_disc_edit.downgrade();
                     let ro_e = ro;
 
                     edit_btn.connect_clicked(move |_| {
@@ -1489,6 +1524,18 @@ pub(super) fn build_window_rules_card(
         });
     }
 
+    let ne_pick = name_entry.clone();
+    let ae_pick = app_id_entry.clone();
+    let te_pick = title_entry.clone();
+    let wse_pick = workspace_entry.clone();
+    let b_save_pick = btn_save_rule.clone();
+    let b_cancel_pick = btn_cancel_edit.clone();
+    let st_pick = status_lbl.clone();
+    let disc_pick = builder_disc.clone();
+    let edit_id_pick = Rc::clone(&editing_rule_id);
+    let busy_pick = Rc::clone(&save_busy);
+    let val_pick = Rc::clone(&validate_live);
+
     // Add / Save Rule handler
     {
         let rt_s = runtime.clone();
@@ -1735,7 +1782,229 @@ pub(super) fn build_window_rules_card(
         });
     }
 
-    card
+    // Companion Card 2 ("niri-live-windows"): Live Running Niri Window Picker
+    // Lets users pick any currently open window to auto-fill exact `^app_id$` without opening a terminal,
+    // and naturally fills the lower viewport of the Window Rules sub-tab.
+    let (live_card, live_hdr, live_body) = build_section_card(
+        tr(loc, "当前运行窗口一键取样", "Pick from Running Niri Windows"),
+        Some(tr(
+            loc,
+            "无需打开终端查询应用标识，直接从当前打开的 Niri 窗口中点击「填入规则」即可自动生成精确正则。",
+            "Inspect live Niri windows and click Fill Rule to populate exact app-id regex without opening a terminal.",
+        )),
+    );
+    live_card.set_vexpand(true);
+    live_body.set_vexpand(true);
+
+    let live_count_badge = gtk4::Label::new(Some(&format_live_windows_badge(0, loc)));
+    live_count_badge.add_css_class("nd-badge");
+    live_count_badge.add_css_class("nd-tabular");
+    let live_refresh_btn = make_pill_button(tr(loc, "刷新窗口列表", "Refresh Windows"), false);
+    live_hdr.append(&live_count_badge);
+    live_hdr.append(&live_refresh_btn);
+
+    let live_list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    live_list_box.set_hexpand(true);
+    live_list_box.set_vexpand(true);
+    let live_scroll = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vscrollbar_policy(gtk4::PolicyType::Automatic)
+        .min_content_height(180)
+        .hexpand(true)
+        .vexpand(true)
+        .child(&live_list_box)
+        .build();
+    live_body.append(&live_scroll);
+
+    let render_live_windows: Rc<dyn Fn(Result<Vec<NiriWindow>, String>)> = {
+        let list_w = live_list_box;
+        let badge_w = live_count_badge;
+        let ne = ne_pick;
+        let ae = ae_pick;
+        let te = te_pick;
+        let wse = wse_pick;
+        let b_save = b_save_pick;
+        let b_cancel = b_cancel_pick;
+        let st_lbl = st_pick;
+        let disc_w = disc_pick;
+        let edit_id = edit_id_pick;
+        let busy_r = busy_pick;
+        let val_fn = val_pick;
+        let coord_p = coord.clone();
+        let ro = runtime.read_only_mode;
+
+        Rc::new(move |res: Result<Vec<NiriWindow>, String>| {
+            clear_box_children(&list_w);
+            match res {
+                Ok(mut windows) => {
+                    windows.retain(|w| {
+                        w.app_id
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty())
+                    });
+                    windows.sort_by(|a, b| {
+                        b.is_focused
+                            .cmp(&a.is_focused)
+                            .then_with(|| a.app_id.cmp(&b.app_id))
+                            .then_with(|| a.id.cmp(&b.id))
+                    });
+                    badge_w.set_text(&format_live_windows_badge(windows.len(), loc));
+                    if windows.is_empty() {
+                        let empty = build_empty_state(
+                            "preferences-system-windows-symbolic",
+                            tr(loc, "当前没有检测到运行中的窗口", "No Running Windows Detected"),
+                            tr(
+                                loc,
+                                "打开需要定制规则的应用后点击「刷新窗口列表」，即可一键提取精确的应用标识。",
+                                "Open an application you want to customize and click Refresh Windows to pick its exact app-id.",
+                            ),
+                        );
+                        empty.set_vexpand(true);
+                        empty.set_valign(gtk4::Align::Center);
+                        list_w.append(&empty);
+                        return;
+                    }
+
+                    let win_list = build_list();
+                    for win in windows {
+                        let app_id = win.app_id.unwrap_or_default();
+                        let title = win.title.unwrap_or_default();
+
+                        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+                        row.add_css_class("nd-row");
+                        row.add_css_class("compact");
+                        row.set_hexpand(true);
+
+                        let col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+                        col.set_hexpand(true);
+
+                        let title_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+                        let id_lbl = gtk4::Label::new(Some(&app_id));
+                        id_lbl.add_css_class("nd-row-title");
+                        id_lbl.add_css_class("nd-user-content");
+                        id_lbl.set_halign(gtk4::Align::Start);
+                        configure_ellipsize(&id_lbl, 38);
+                        title_row.append(&id_lbl);
+
+                        if win.is_floating {
+                            let fl_b = gtk4::Label::new(Some(tr(loc, "悬浮", "Floating")));
+                            fl_b.add_css_class("nd-badge");
+                            fl_b.add_css_class("nd-badge-accent");
+                            title_row.append(&fl_b);
+                        }
+                        if win.is_focused {
+                            let foc_b = gtk4::Label::new(Some(tr(loc, "当前焦点", "Focused")));
+                            foc_b.add_css_class("nd-badge");
+                            foc_b.add_css_class("nd-badge-ok");
+                            title_row.append(&foc_b);
+                        }
+                        col.append(&title_row);
+
+                        if !title.trim().is_empty() {
+                            let t_lbl = gtk4::Label::new(Some(title.trim()));
+                            t_lbl.add_css_class("nd-caption");
+                            t_lbl.add_css_class("nd-user-content");
+                            t_lbl.set_halign(gtk4::Align::Start);
+                            t_lbl.set_tooltip_text(Some(title.trim()));
+                            configure_ellipsize(&t_lbl, 56);
+                            col.append(&t_lbl);
+                        }
+
+                        let pick_btn = make_pill_button(tr(loc, "填入规则", "Fill Rule"), false);
+                        pick_btn.set_valign(gtk4::Align::Center);
+                        if ro {
+                            pick_btn.set_sensitive(false);
+                            pick_btn.set_tooltip_text(Some(ro_tip));
+                        } else {
+                            let app_id_c = app_id.clone();
+                            let ne_c = ne.clone();
+                            let ae_c = ae.clone();
+                            let te_c = te.clone();
+                            let wse_c = wse.clone();
+                            let bs_c = b_save.clone();
+                            let bc_c = b_cancel.clone();
+                            let st_c = st_lbl.clone();
+                            let disc_c = disc_w.clone();
+                            let eid_c = Rc::clone(&edit_id);
+                            let busy_c = Rc::clone(&busy_r);
+                            let val_c = Rc::clone(&val_fn);
+                            let coord_c = coord_p.clone();
+                            pick_btn.connect_clicked(move |_| {
+                                if busy_c.get() {
+                                    return;
+                                }
+                                set_disclosure_expanded(&disc_c, true);
+                                *eid_c.borrow_mut() = None;
+                                ne_c.set_text(&app_id_c);
+                                ae_c.set_text(&escape_exact_regex_anchor(&app_id_c));
+                                te_c.set_text("");
+                                wse_c.set_text("");
+                                bs_c.set_label(tr(loc, "校验并添加规则", "Validate & Add Rule"));
+                                bc_c.set_visible(false);
+                                val_c();
+                                let msg = format_picked_window_status(&app_id_c, loc);
+                                st_c.remove_css_class("error");
+                                st_c.set_text(&msg);
+                                coord_c.toast(&msg);
+                                let _ = ae_c.grab_focus();
+                            });
+                        }
+
+                        row.append(&col);
+                        row.append(&pick_btn);
+                        win_list.append(&row);
+                    }
+                    list_w.append(&win_list);
+                }
+                Err(_) => {
+                    badge_w.set_text(&format_live_windows_badge(0, loc));
+                    let empty = build_empty_state(
+                        "preferences-system-windows-symbolic",
+                        tr(loc, "当前未连接实时 Niri 会话", "Live Niri Session Unavailable"),
+                        tr(
+                            loc,
+                            "预览模式或未检测到 Niri 会话总线，可直接在上方的输入框或模板中手动配置窗口规则。",
+                            "Live Niri IPC is unavailable in preview mode; you can still author rules directly above.",
+                        ),
+                    );
+                    empty.set_vexpand(true);
+                    empty.set_valign(gtk4::Align::Center);
+                    list_w.append(&empty);
+                }
+            }
+        })
+    };
+
+    let fetch_live_windows: Rc<dyn Fn()> = {
+        let rt = runtime.clone();
+        let coord_f = coord.clone();
+        let render_f = Rc::clone(&render_live_windows);
+        let btn_f = live_refresh_btn.clone();
+        Rc::new(move || {
+            let Some(client) = rt.niri.clone() else {
+                render_f(Err("no niri client".into()));
+                return;
+            };
+            btn_f.set_sensitive(false);
+            let btn_done = btn_f.clone();
+            let render_done = Rc::clone(&render_f);
+            coord_f.spawn_scoped(
+                &rt,
+                async move { client.windows().await.map_err(|e| e.to_string()) },
+                move |res| {
+                    btn_done.set_sensitive(true);
+                    render_done(res);
+                },
+            );
+        })
+    };
+    {
+        let f = Rc::clone(&fetch_live_windows);
+        live_refresh_btn.connect_clicked(move |_| f());
+    }
+    fetch_live_windows();
+
+    (card, live_card)
 }
 
 #[cfg(test)]
@@ -1768,11 +2037,21 @@ mod tests {
             resolve_window_rule_name("", None, "^firefox$", 3, UiLocale::ZhCn),
             "窗口规则 #03"
         );
+        assert_eq!(
+            escape_exact_regex_anchor("org.keepassxc.KeePassXC"),
+            r"^org\.keepassxc\.KeePassXC$"
+        );
+        assert_eq!(escape_exact_regex_anchor("Alacritty"), "^Alacritty$");
+        assert!(validate_window_rule_regex(&escape_exact_regex_anchor("app[1]+(test)")).is_ok());
     }
 
     #[test]
     fn window_rules_ui_copy_and_badges_stay_strictly_single_language() {
         for loc in UiLocale::ALL {
+            assert_eq!(
+                validate_single_language_copy(loc, &format_live_windows_badge(4, loc)),
+                Ok(())
+            );
             assert_eq!(
                 validate_single_language_copy(loc, &format_rules_badge(&[], loc)),
                 Ok(())

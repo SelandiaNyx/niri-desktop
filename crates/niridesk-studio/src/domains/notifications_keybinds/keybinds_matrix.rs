@@ -190,6 +190,8 @@ pub(super) fn build_keybinds_matrix_card(
             "Live-parsed from config.kdl and modular keybind files; filter instantaneously by chord, action, or category.",
         )),
     );
+    kb_card.set_vexpand(true);
+    kb_body.set_vexpand(true);
 
     let init_badge_txt = format_keybinds_badge(initial.keybinds.len(), initial.keybinds.len(), loc);
     let kb_count_badge = gtk4::Label::new(Some(&init_badge_txt));
@@ -381,9 +383,9 @@ pub(super) fn build_keybinds_matrix_card(
     let kb_scroll = gtk4::ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Never)
         .vscrollbar_policy(gtk4::PolicyType::Automatic)
-        .min_content_height(320)
-        .max_content_height(460)
+        .min_content_height(440)
         .hexpand(true)
+        .vexpand(true)
         .build();
     let kb_rows_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     kb_rows_box.set_hexpand(true);

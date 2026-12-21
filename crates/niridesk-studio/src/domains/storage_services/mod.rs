@@ -136,6 +136,7 @@ pub fn build_storage_services_domain(
     let (boot_scroller, boot_page) = create_subtab_scroller();
     let (services_scroller, services_page) = create_subtab_scroller();
     let (logs_scroller, logs_page) = create_subtab_scroller();
+    logs_page.set_vexpand(true);
 
     let loc = runtime.theme_state.borrow().locale;
 

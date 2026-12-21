@@ -40,10 +40,12 @@ pub(super) fn build_journal_logs_card(
         tr(loc, "journalctl 系统与会话日志", "Live journalctl Log Viewer"),
         Some(tr(
             loc,
-            "按服务单元、严重级别与关键词实时筛选结构化系统日志。",
-            "Filter live structured journalctl entries by unit name, severity priority, and keyword.",
+            "按服务单元、严重级别与关键词实时筛选结构化系统日志（自动清洗 ANSI 终端控制符）。",
+            "Filter live structured journalctl entries by unit name, severity priority, and keyword (ANSI escape codes stripped automatically).",
         )),
     );
+    log_card.set_vexpand(true);
+    log_body.set_vexpand(true);
 
     let log_user_scope = Rc::new(Cell::new(true));
     let log_scope_btn = make_pill_button(tr(loc, "当前：会话日志", "Scope: Session"), true);
@@ -60,6 +62,13 @@ pub(super) fn build_journal_logs_card(
     }));
     log_count_badge.add_css_class("nd-badge");
     log_count_badge.add_css_class("nd-tabular");
+    let log_copy_btn = make_pill_button(tr(loc, "复制日志", "Copy"), false);
+    log_copy_btn.set_tooltip_text(Some(tr(
+        loc,
+        "复制当前已清洗的日志文本到剪贴板",
+        "Copy the currently displayed clean log text to clipboard",
+    )));
+    log_actions.append(&log_copy_btn);
     log_actions.append(&log_count_badge);
 
     let log_filter_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
@@ -128,8 +137,9 @@ pub(super) fn build_journal_logs_card(
     let log_scroll = gtk4::ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Automatic)
         .vscrollbar_policy(gtk4::PolicyType::Automatic)
-        .min_content_height(220)
+        .min_content_height(460)
         .hexpand(true)
+        .vexpand(true)
         .build();
     log_scroll.add_css_class("nd-code-scroll");
 
@@ -257,6 +267,18 @@ pub(super) fn build_journal_logs_card(
         let q = Rc::clone(&run_log_query);
         log_kw_entry.connect_activate(move |_| q());
     }
+    {
+        let buf_cp = log_view.buffer();
+        let coord_cp = coord.clone();
+        log_copy_btn.connect_clicked(move |btn| {
+            let txt = buf_cp.text(&buf_cp.start_iter(), &buf_cp.end_iter(), false);
+            if txt.trim().is_empty() {
+                return;
+            }
+            btn.display().clipboard().set_text(txt.as_str());
+            coord_cp.toast(tr(loc, "已复制日志文本到剪贴板。", "Copied logs to clipboard."));
+        });
+    }
 
     let jump_to_unit_logs: LogJumpFn = {
         let scope_ref = Rc::clone(&log_user_scope);
@@ -304,7 +326,8 @@ fn format_journal_entries(entries: &[JournalLogEntry], locale: UiLocale) -> Stri
             6 => "INFO",
             _ => "DBG ",
         };
-        out.push_str(&format!("[{ts}] [{prio_tag}] {}: {}\n", e.unit, e.message));
+        let clean_msg = niridesk_sys::sanitize_journal_message(&e.message);
+        out.push_str(&format!("[{ts}] [{prio_tag}] {}: {clean_msg}\n", e.unit));
     }
     out
 }
@@ -334,23 +357,26 @@ mod tests {
                 unit: "pipewire.service".into(),
                 priority: 4,
                 pid: None,
-                message: "XRUN avoided".into(),
+                message: "\x1b[33mXRUN\x1b[0m avoided".into(),
             },
         ];
         let rendered = format_journal_entries(&logs, UiLocale::EnUs);
         assert!(rendered.contains("[ERR ] niridesk-shell.service: GPU probe recovered"));
         assert!(rendered.contains("[WARN] pipewire.service: XRUN avoided"));
+        assert!(!rendered.contains('\x1b'));
+        assert!(!rendered.contains("[0m"));
 
         for loc in UiLocale::ALL {
             for s in [
                 tr(loc, "journalctl 系统与会话日志", "Live journalctl Log Viewer"),
                 tr(
                     loc,
-                    "按服务单元、严重级别与关键词实时筛选结构化系统日志。",
-                    "Filter live structured journalctl entries by unit name, severity priority, and keyword.",
+                    "按服务单元、严重级别与关键词实时筛选结构化系统日志（自动清洗 ANSI 终端控制符）。",
+                    "Filter live structured journalctl entries by unit name, severity priority, and keyword (ANSI escape codes stripped automatically).",
                 ),
                 tr(loc, "当前：会话日志", "Scope: Session"),
                 tr(loc, "当前：系统日志", "Scope: System"),
+                tr(loc, "复制日志", "Copy"),
                 tr(loc, "查询日志", "Query Logs"),
             ] {
                 assert_eq!(validate_single_language_copy(loc, s), Ok(()));

@@ -40,8 +40,9 @@ use super::{
 };
 use crate::domains::home_dashboard::{deep_link_destination_label, deep_link_for_audit_item};
 use crate::domains::{
-    BadgeKind, DomainCoordinator, build_list, build_section_card, clear_box_children,
-    confirm_destructive, configure_ellipsize, make_pill_button, set_badge_state,
+    BadgeKind, DomainCoordinator, build_empty_state, build_list, build_section_card,
+    clear_box_children, confirm_destructive, configure_ellipsize, make_pill_button,
+    set_badge_state,
 };
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
@@ -366,6 +367,8 @@ pub(super) fn build_pacnew_resolver_card(
             "Bounded scan of /etc (max depth 4) for .pacnew and .pacsave files with unified diff preview and Polkit backup-first resolution.",
         )),
     );
+    card.set_vexpand(true);
+    body.set_vexpand(true);
 
     let count_badge = gtk4::Label::new(Some(tr(loc, "扫描中…", "Scanning...")));
     count_badge.add_css_class("nd-badge");
@@ -387,6 +390,7 @@ pub(super) fn build_pacnew_resolver_card(
 
     let list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     list_box.set_hexpand(true);
+    list_box.set_vexpand(true);
     body.append(&list_box);
 
     // Collapsible Unified Diff Inspector Panel
@@ -434,9 +438,9 @@ pub(super) fn build_pacnew_resolver_card(
     let diff_scroll = gtk4::ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Automatic)
         .vscrollbar_policy(gtk4::PolicyType::Automatic)
-        .min_content_height(170)
-        .max_content_height(280)
+        .min_content_height(220)
         .hexpand(true)
+        .vexpand(true)
         .child(&diff_view)
         .build();
     diff_scroll.add_css_class("nd-code-scroll");
@@ -545,23 +549,22 @@ pub(super) fn build_pacnew_resolver_card(
 
             if rep.entries.is_empty() {
                 dp.set_visible(false);
-                let ok_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-                ok_row.add_css_class("nd-inset");
-                let ok_badge = gtk4::Label::new(Some(tr(loc, "干净", "Clean")));
-                ok_badge.add_css_class("nd-badge");
-                ok_badge.add_css_class("nd-badge-ok");
-                let ok_lbl = gtk4::Label::new(Some(tr(
-                    loc,
-                    "当前 /etc 下未发现待合并或待清理的 .pacnew / .pacsave 配置文件。",
-                    "No pending .pacnew or .pacsave configuration files found under /etc.",
-                )));
-                ok_lbl.add_css_class("nd-caption");
-                ok_lbl.set_halign(gtk4::Align::Start);
-                ok_lbl.set_wrap(true);
-                ok_lbl.set_xalign(0.0);
-                ok_row.append(&ok_badge);
-                ok_row.append(&ok_lbl);
-                lb.append(&ok_row);
+                let clean_state = build_empty_state(
+                    "emblem-ok-symbolic",
+                    tr(
+                        loc,
+                        "系统配置目录干净，无需合并残留文件",
+                        "No Pending .pacnew or .pacsave Files",
+                    ),
+                    tr(
+                        loc,
+                        "当前 /etc 下未发现待处理的 .pacnew 或 .pacsave 配置文件。当 Arch 滚动更新修改默认系统配置时，新模板会出现在这里供你一键对比差异并安全合并。",
+                        "No pending .pacnew or .pacsave files found under /etc. Whenever Arch rolling updates ship new upstream config defaults, they appear here for diff review and backup-first merging.",
+                    ),
+                );
+                clean_state.set_vexpand(true);
+                clean_state.set_valign(gtk4::Align::Center);
+                lb.append(&clean_state);
                 return;
             }
 

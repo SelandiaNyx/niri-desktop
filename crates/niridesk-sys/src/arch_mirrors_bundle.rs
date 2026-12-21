@@ -1735,7 +1735,14 @@ async fn inspect_and_extract_bundle_staged(
                 )));
             }
 
-            if rel.ends_with(".json") {
+            if rel == "config/zed/settings.json" {
+                let text = std::str::from_utf8(&bytes).map_err(|_| {
+                    SystemOpsError::Validation("config/zed/settings.json must be valid UTF-8".into())
+                })?;
+                crate::system_ops::validate_jsonc_text(text).map_err(|e| {
+                    SystemOpsError::Validation(format!("invalid JSONC in '{rel}': {e}"))
+                })?;
+            } else if rel.ends_with(".json") {
                 serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|e| {
                     SystemOpsError::Validation(format!("invalid JSON in '{rel}': {e}"))
                 })?;

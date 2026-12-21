@@ -159,7 +159,7 @@ pub(crate) fn is_safe_systemd_unit_name(unit: &str) -> bool {
 }
 
 pub(crate) use config_manager::{
-    create_config_backup_bytes, run_pkexec_args, validate_ini_or_conf_text,
+    create_config_backup_bytes, run_pkexec_args, validate_ini_or_conf_text, validate_jsonc_text,
     validate_staged_polkit_file, write_staged_polkit_file,
 };
 
@@ -208,6 +208,7 @@ pub use storage_and_packages::{
     clean_user_cache, control_systemd_user_unit, detect_optional_tools, inspect_user_caches,
     list_systemd_services, parse_journalctl_json_lines, parse_pacman_desc_entry,
     parse_ufw_conf_enabled, probe_arch_packages, probe_containers_and_virt,
-    probe_remote_and_security, probe_storage_overview, query_journalctl_logs, systemctl_is_active,
+    probe_remote_and_security, probe_storage_overview, query_journalctl_logs,
+    sanitize_journal_message, systemctl_is_active,
     udisks2_mount_removable, udisks2_unmount_removable, unescape_proc_mounts_field,
 };

@@ -87,7 +87,9 @@ pub fn build_notifications_keybinds_domain(
 
     let (notif_scroller, notif_page) = create_subtab_scroller();
     let (keybinds_scroller, keybinds_page) = create_subtab_scroller();
+    keybinds_page.set_vexpand(true);
     let (winrules_scroller, winrules_page) = create_subtab_scroller();
+    winrules_page.set_vexpand(true);
 
     let meta = subtab_labels(loc);
     let subtabs: [SubtabSpec<'_>; 3] = [
@@ -158,8 +160,8 @@ pub fn build_notifications_keybinds_domain(
     );
     keybinds_page.append(&kb_card);
 
-    // Sub-tab 3 ("window-rules"): "niri-window-rules"
-    let wr_card = window_rules_ui::build_window_rules_card(runtime, coord, loc);
+    // Sub-tab 3 ("window-rules"): "niri-window-rules" + "niri-live-windows"
+    let (wr_card, live_windows_card) = window_rules_ui::build_window_rules_cards(runtime, coord, loc);
     coord.register_card_in_subtab(
         "niri-window-rules",
         &pane.switch_to,
@@ -168,6 +170,14 @@ pub fn build_notifications_keybinds_domain(
         &wr_card,
     );
     winrules_page.append(&wr_card);
+    coord.register_card_in_subtab(
+        "niri-live-windows",
+        &pane.switch_to,
+        "window-rules",
+        &winrules_scroller,
+        &live_windows_card,
+    );
+    winrules_page.append(&live_windows_card);
 
     outer_scroller
 }

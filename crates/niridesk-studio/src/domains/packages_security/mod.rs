@@ -317,7 +317,20 @@ mod tests {
     fn curated_app_store_catalog_and_filter_pass_strict_single_language_validation() {
         let installed = HashSet::from(["firefox".to_string(), "zed".to_string()]);
         let entries = curated_app_store_catalog(&installed);
-        assert!(entries.len() >= 28);
+        assert!(entries.len() >= 70);
+
+        // Verify original brand names are preserved and Yazi belongs to Files & Office.
+        assert_eq!(
+            entries.iter().find(|e| e.package_name == "chromium").unwrap().title(true),
+            "Chromium"
+        );
+        assert_eq!(
+            entries.iter().find(|e| e.package_name == "gimp").unwrap().title(true),
+            "GIMP"
+        );
+        let yazi = entries.iter().find(|e| e.package_name == "yazi").unwrap();
+        assert_eq!(yazi.category, CuratedAppCategory::FilesOffice);
+        assert_eq!(yazi.title(true), "Yazi");
 
         for loc in UiLocale::ALL {
             let badge = format_store_installed_badge(2, entries.len(), loc);
@@ -336,8 +349,12 @@ mod tests {
             for entry in &entries {
                 let title = entry.title(loc.is_zh());
                 let desc = entry.desc(loc.is_zh());
-                validate_single_language_copy(loc, title)
-                    .unwrap_or_else(|e| panic!("curated title {} ({loc}) {title:?} -> {e}", entry.package_name));
+                assert!(
+                    !title.trim().is_empty(),
+                    "curated title must not be empty for {}",
+                    entry.package_name
+                );
+                // Descriptions beneath the brand title MUST stay strictly single-language.
                 validate_single_language_copy(loc, desc)
                     .unwrap_or_else(|e| panic!("curated desc {} ({loc}) {desc:?} -> {e}", entry.package_name));
             }

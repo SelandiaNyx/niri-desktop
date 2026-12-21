@@ -214,6 +214,67 @@ pub struct JournalLogEntry {
     pub message: String,
 }
 
+/// Strip ANSI CSI/OSC/ESC terminal color sequences and stray non-printable C0/DEL control bytes
+/// from a journald message so GTK4 `TextView` renders clean human-readable log lines without
+/// hex tofu boxes (`\x1b`) or dangling `[0m` / `[33m` fragments.
+pub fn sanitize_journal_message(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut cleaned = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0x1b {
+            // ESC sequence
+            if i + 1 < bytes.len() {
+                match bytes[i + 1] {
+                    b'[' => {
+                        // CSI sequence: ESC [ <params 0x30..=0x3f>* <interm 0x20..=0x2f>* <final 0x40..=0x7e>
+                        i += 2;
+                        while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                            i += 1;
+                        }
+                        if i < bytes.len() {
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    b']' => {
+                        // OSC sequence terminated by BEL (0x07) or ST (ESC \)
+                        i += 2;
+                        while i < bytes.len() {
+                            if bytes[i] == 0x07 {
+                                i += 1;
+                                break;
+                            }
+                            if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                                i += 2;
+                                break;
+                            }
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    _ => {
+                        // 2-byte ESC sequence (e.g. ESC c, ESC =, ESC >)
+                        i += 2;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+        // Strip CR and stray non-printable control bytes (keep tab & newline).
+        if b == b'\r' || (b < 0x20 && b != b'\t' && b != b'\n') || b == 0x7f {
+            i += 1;
+            continue;
+        }
+        cleaned.push(b);
+        i += 1;
+    }
+    String::from_utf8_lossy(&cleaned).into_owned()
+}
+
 /// Parse NDJSON lines from `journalctl -o json` and apply optional keyword filtering.
 pub fn parse_journalctl_json_lines(ndjson: &str, keyword_filter: &str) -> Vec<JournalLogEntry> {
     let kw = keyword_filter.trim().to_lowercase();
@@ -226,7 +287,7 @@ pub fn parse_journalctl_json_lines(ndjson: &str, keyword_filter: &str) -> Vec<Jo
         let Ok(obj) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
-        let message = match obj.get("MESSAGE") {
+        let raw_message = match obj.get("MESSAGE") {
             Some(Value::String(s)) => s.clone(),
             Some(Value::Array(bytes)) => {
                 let raw: Vec<u8> = bytes
@@ -237,6 +298,7 @@ pub fn parse_journalctl_json_lines(ndjson: &str, keyword_filter: &str) -> Vec<Jo
             }
             _ => continue,
         };
+        let message = sanitize_journal_message(&raw_message);
 
         let unit = obj
             .get("_SYSTEMD_USER_UNIT")
@@ -1281,5 +1343,38 @@ mod tests {
             unescape_proc_mounts_field("/mnt/back\\134slash"),
             "/mnt/back\\slash"
         );
+    }
+
+    #[test]
+    fn journal_sanitizer_and_json_parser_strip_ansi_csi_osc_and_control_bytes() {
+        // Real niri journald line emits ANSI dim + reset + yellow color escapes.
+        let raw = "\x1b[2m2026-12-20T20:52:43.123Z\x1b[0m \x1b[33m WARN\x1b[0m \x1b[2mniri::backend\x1b[0m\x1b[2m:\x1b[0m 检测到\x1b]0;win\x07状态\x07正常\r\n";
+        let clean = sanitize_journal_message(raw);
+        assert_eq!(clean, "2026-12-20T20:52:43.123Z  WARN niri::backend: 检测到状态正常\n");
+        assert!(!clean.contains('\x1b'));
+        assert!(!clean.contains("[0m"));
+        assert!(!clean.contains('\r'));
+        assert!(!clean.contains('\x07'));
+
+        // OSC ST-terminated hyperlink + 2-byte ESC + DEL stripped cleanly while keeping tabs.
+        let osc_st = "\x1b]8;;https://example.org\x1b\\link\x1b]8;;\x1b\\\t\x1b=ok\x7f";
+        assert_eq!(sanitize_journal_message(osc_st), "link\tok");
+
+        // Real `journalctl -o json` encodes messages containing ESC as JSON byte arrays.
+        let msg_bytes: Vec<u8> = b"\x1b[2m20:52:43\x1b[0m \x1b[33mWARN\x1b[0m niri: pageflip".to_vec();
+        let json_line = serde_json::json!({
+            "__REALTIME_TIMESTAMP": "1797799963000000",
+            "PRIORITY": "4",
+            "_SYSTEMD_USER_UNIT": "niri.service",
+            "_PID": "4242",
+            "MESSAGE": msg_bytes,
+        })
+        .to_string();
+        let entries = parse_journalctl_json_lines(&json_line, "warn niri");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].unit, "niri.service");
+        assert_eq!(entries[0].priority, 4);
+        assert_eq!(entries[0].pid, Some(4242));
+        assert_eq!(entries[0].message, "20:52:43 WARN niri: pageflip");
     }
 }

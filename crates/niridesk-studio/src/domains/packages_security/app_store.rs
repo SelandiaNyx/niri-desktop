@@ -99,8 +99,8 @@ pub(super) fn build_app_store_card(
         tr(loc, "精选软件商店", "Curated App Store"),
         Some(tr(
             loc,
-            "严选日常高频开源软件，按分类浏览、即时搜索并一键通过 Polkit 安全安装或卸载。",
-            "Hand-picked everyday software with instant category filtering, live search, and one-click Polkit install or removal.",
+            "严选日常高频开源与主流桌面软件，直接展示原始软件名，支持按分类检索并通过 Polkit 或 AUR 助手一键安装卸载。",
+            "Hand-picked mainstream desktop software using original app names, with instant category filtering and one-click Polkit or AUR install/removal.",
         )),
     );
 
@@ -361,11 +361,15 @@ fn build_curated_app_tile(
 
     let title_lbl = gtk4::Label::new(Some(entry.title(loc.is_zh())));
     title_lbl.add_css_class("nd-row-title");
+    // Upstream software brand names (e.g. `Firefox`, `Chromium`, `GIMP`, `OBS Studio`, `Yazi`)
+    // are intentionally preserved verbatim rather than awkwardly translated.
+    title_lbl.add_css_class("nd-user-content");
     title_lbl.set_halign(gtk4::Align::Fill);
     title_lbl.set_xalign(0.0);
     title_lbl.set_hexpand(true);
     title_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-    title_lbl.set_max_width_chars(18);
+    title_lbl.set_max_width_chars(22);
+    title_lbl.set_tooltip_text(Some(entry.title(loc.is_zh())));
     title_col.append(&title_lbl);
 
     let badges_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);

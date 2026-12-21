@@ -440,6 +440,112 @@ pub(crate) fn validate_ini_or_conf_text(text: &str) -> Result<(), SystemOpsError
     validate_toml_or_ini(text, false)
 }
 
+/// Strip `//` line comments, `/* ... */` block comments, and trailing commas before `}` / `]`
+/// from JSONC documents (such as Zed's `settings.json`) while strictly preserving string literals.
+pub(crate) fn validate_jsonc_text(raw: &str) -> Result<(), SystemOpsError> {
+    let bytes = raw.as_bytes();
+    let mut no_comments = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            no_comments.push(b);
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            no_comments.push(b);
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut closed = false;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                if bytes[i] == b'\n' {
+                    no_comments.push(b'\n');
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err(SystemOpsError::Validation(
+                    "unclosed block comment /* ... */ in JSONC configuration".into(),
+                ));
+            }
+            continue;
+        }
+        no_comments.push(b);
+        i += 1;
+    }
+
+    // Second pass: drop trailing commas followed only by ASCII whitespace before `}` or `]`.
+    let mut cleaned = Vec::with_capacity(no_comments.len());
+    let mut j = 0;
+    in_string = false;
+    escaped = false;
+    while j < no_comments.len() {
+        let b = no_comments[j];
+        if in_string {
+            cleaned.push(b);
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            j += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            cleaned.push(b);
+            j += 1;
+            continue;
+        }
+        if b == b',' {
+            let mut k = j + 1;
+            while k < no_comments.len() && no_comments[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k < no_comments.len() && matches!(no_comments[k], b'}' | b']') {
+                j += 1;
+                continue;
+            }
+        }
+        cleaned.push(b);
+        j += 1;
+    }
+
+    let clean_str = String::from_utf8(cleaned)
+        .map_err(|_| SystemOpsError::Validation("JSONC configuration must be valid UTF-8".into()))?;
+    serde_json::from_str::<Value>(&clean_str)?;
+    Ok(())
+}
+
 fn unquote_environment_d_value(raw: &str) -> Result<String, SystemOpsError> {
     let t = raw.trim();
     if t.starts_with('"') {
@@ -1693,6 +1799,10 @@ impl ConfigFilesManager {
         }
 
         match entry.id.as_str() {
+            "app.zed" => {
+                validate_jsonc_text(proposed_text)?;
+                return Ok(());
+            }
             "app.niridesk_proxy" => {
                 validate_proxy_env_dropin_text(proposed_text)?;
                 return Ok(());
@@ -2736,5 +2846,83 @@ mod tests {
 
         drop(staged);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn zed_jsonc_and_live_host_catalog_validate_cleanly() {
+        let tmp = env::temp_dir().join(format!(
+            "niridesk-zed-jsonc-{}-{}",
+            std::process::id(),
+            current_unix_ms()
+        ));
+        let niri_dir = tmp.join("niri");
+        let xdg_dir = tmp.join("xdg");
+        let bak_dir = tmp.join("backups");
+        fs::create_dir_all(&niri_dir).unwrap();
+        fs::create_dir_all(xdg_dir.join("zed")).unwrap();
+
+        let zed_jsonc = r#"// Zed settings (JSONC with comments & trailing commas)
+{
+  /* block comment
+     spanning lines */
+  "theme": "One Dark",
+  "url": "https://zed.dev/docs // keep inside string",
+  "languages": {
+    "Rust": { "format_on_save": "on", },
+  },
+}
+"#;
+        let mgr = ConfigFilesManager::new(&niri_dir, &xdg_dir, &bak_dir);
+        mgr.validate_proposed_content("app.zed", zed_jsonc)
+            .await
+            .expect("valid Zed JSONC must pass validation");
+        let saved_bak = mgr
+            .save_config_with_backup("app.zed", zed_jsonc)
+            .await
+            .expect("saving Zed JSONC must succeed");
+        assert!(saved_bak.is_none(), "initial creation has no prior backup");
+        let updated = "// updated\n{\n  \"ui_font_size\": 15,\n}\n";
+        let bak2 = mgr
+            .save_config_with_backup("app.zed", updated)
+            .await
+            .expect("updating Zed JSONC must succeed");
+        assert!(bak2.is_some());
+        assert_eq!(mgr.read_config_text("app.zed").unwrap(), updated);
+        mgr.undo_last_change("app.zed").await.unwrap();
+        assert_eq!(mgr.read_config_text("app.zed").unwrap(), zed_jsonc);
+
+        // Broken JSONC (unclosed block comment or invalid syntax) must still fail!
+        assert!(
+            mgr.validate_proposed_content("app.zed", "{ /* unclosed\n\"a\": 1 }")
+                .await
+                .is_err()
+        );
+        assert!(
+            mgr.validate_proposed_content("app.zed", "{ \"a\": }")
+                .await
+                .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+
+        // Non-destructive read-only validation of EVERY existing readable non-read-only config on this host!
+        let live_mgr = ConfigFilesManager::from_default_paths();
+        for entry in live_mgr.catalog() {
+            if entry.read_only || !entry.exists {
+                continue;
+            }
+            if let Ok(text) = live_mgr.read_config_text(&entry.id) {
+                live_mgr
+                    .validate_proposed_content(&entry.id, &text)
+                    .await
+                    .unwrap_or_else(|err| {
+                        panic!(
+                            "live host config {} ({}) failed self-validation: {err}",
+                            entry.id,
+                            entry.path.display()
+                        )
+                    });
+            }
+        }
     }
 }

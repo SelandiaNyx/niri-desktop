@@ -386,7 +386,7 @@ pub use system_ops::{
     probe_storage_overview, query_default_apps, query_journalctl_logs, read_system_timezone,
     read_waydroid_effective_cpuset, render_greetd_pam_with_keyring, render_mangohud_config,
     render_passwd_pam_with_keyring, restore_factory_defaults_transactional,
-    run_seven_layer_health_audit, set_cpu_affinity_pref, set_default_app,
+    run_seven_layer_health_audit, sanitize_journal_message, set_cpu_affinity_pref, set_default_app,
     set_gpu_app_routing_pref, set_system_timezone, systemctl_is_active, terminate_user_process,
     udisks2_mount_removable, udisks2_unmount_removable, update_waydroid_lxc_cpuset_text,
     validate_notification_regex, waydroid_subapp_android_package,

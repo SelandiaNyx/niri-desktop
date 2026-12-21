@@ -2013,8 +2013,8 @@ pub(super) fn build_user_env_card(
         tr(loc, "用户会话环境变量", "Session Environment Variables"),
         Some(tr(
             loc,
-            "通过 XDG 用户配置目录下的 61-niridesk-user-env.conf 独立管理用户会话环境变量（与代理配置完全隔离），采用 0600 权限原子写入。",
-            "Manage session variables in isolated $XDG_CONFIG_HOME/environment.d/61-niridesk-user-env.conf with atomic 0600 writes (isolated from 60-niridesk-proxy.conf).",
+            "为桌面登录后的所有程序统一设置全局运行参数（如默认编辑器、游戏或软件的 Wayland 兼容开关）；日常保持默认即可，有调优需求时可点击下方预设一键填入。",
+            "Set global login variables inherited by desktop apps (such as default editor or Wayland compatibility flags for games and apps). Leave empty for normal use, or click a preset below when needed.",
         )),
     );
 
@@ -2604,8 +2604,8 @@ mod tests {
                 tr(loc, "用户会话环境变量", "Session Environment Variables"),
                 tr(
                     loc,
-                    "通过 XDG 用户配置目录下的 61-niridesk-user-env.conf 独立管理用户会话环境变量（与代理配置完全隔离），采用 0600 权限原子写入。",
-                    "Manage session variables in isolated $XDG_CONFIG_HOME/environment.d/61-niridesk-user-env.conf with atomic 0600 writes (isolated from 60-niridesk-proxy.conf).",
+                    "为桌面登录后的所有程序统一设置全局运行参数（如默认编辑器、游戏或软件的 Wayland 兼容开关）；日常保持默认即可，有调优需求时可点击下方预设一键填入。",
+                    "Set global login variables inherited by desktop apps (such as default editor or Wayland compatibility flags for games and apps). Leave empty for normal use, or click a preset below when needed.",
                 ),
                 tr(
                     loc,

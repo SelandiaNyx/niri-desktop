@@ -56,13 +56,47 @@ fn curated_app_store_catalog_and_local_pacman_dir_probe_work() {
         "libreoffice-fresh".to_string(),
     ]);
     let catalog = curated_app_store_catalog(&installed);
-    assert!(catalog.len() >= 28);
-    for cat in CuratedAppCategory::ALL {
+    assert!(
+        catalog.len() >= 70,
+        "curated store should offer rich mainstream Linux coverage, got {}",
+        catalog.len()
+    );
+    let mut seen_pkgs = HashSet::new();
+    for entry in &catalog {
         assert!(
-            catalog.iter().any(|e| e.category == cat),
-            "missing curated apps for category {cat:?}"
+            seen_pkgs.insert(entry.package_name.as_str()),
+            "duplicate curated package: {}",
+            entry.package_name
+        );
+        assert!(
+            validate_arch_package_name(&entry.package_name).is_ok(),
+            "invalid curated package name: {}",
+            entry.package_name
         );
     }
+    for cat in CuratedAppCategory::ALL {
+        let count = catalog.iter().filter(|e| e.category == cat).count();
+        assert!(
+            count >= 10,
+            "expected >=10 curated apps for category {cat:?}, got {count}"
+        );
+    }
+    // Verify original software brand names & Yazi placed under Files & Office.
+    let yazi = catalog.iter().find(|e| e.package_name == "yazi").unwrap();
+    assert_eq!(yazi.category, CuratedAppCategory::FilesOffice);
+    assert_eq!(yazi.title(true), "Yazi");
+    assert_eq!(
+        catalog.iter().find(|e| e.package_name == "gimp").unwrap().title(true),
+        "GIMP"
+    );
+    assert_eq!(
+        catalog.iter().find(|e| e.package_name == "chromium").unwrap().title(true),
+        "Chromium"
+    );
+    assert_eq!(
+        catalog.iter().find(|e| e.package_name == "dolphin").unwrap().category,
+        CuratedAppCategory::FilesOffice
+    );
     assert!(catalog.iter().find(|e| e.package_name == "firefox").unwrap().installed);
     assert!(
         catalog

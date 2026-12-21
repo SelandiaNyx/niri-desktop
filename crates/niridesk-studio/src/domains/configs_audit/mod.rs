@@ -179,7 +179,9 @@ pub fn build_configs_audit_domain(
 
     let (kernel_scroller, kernel_page) = create_subtab_scroller();
     let (editor_scroller, editor_page) = create_subtab_scroller();
+    editor_page.set_vexpand(true);
     let (audit_scroller, audit_page) = create_subtab_scroller();
+    audit_page.set_vexpand(true);
     let (backup_scroller, backup_page) = create_subtab_scroller();
 
     let meta = subtab_specs(loc);

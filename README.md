@@ -54,7 +54,7 @@ NiriDesk/
 │   │       ├── system_ops/       # 模块化 7 子模块：kdl_and_prefs / notification_rules / gaming_and_affinity / storage_and_packages / config_manager (含 5 项隔离 drop-in) / health_audit (深化 Layer 6/7) / keyring_audit (6 态密钥环解锁诊断与独立 PAM 自动解锁修复)
 │   │       ├── wallpaper_engine/ # 模块化 9 核心子模块 + tests/*：mod / state / scanner / scene_props / policies / wallpaperd_client / external_backends / mpv_ipc / controller
 │   │       ├── apps_and_store/   # 模块化 11 子模块：desktop_scanner / frecency_rank / launch_spec (通用 GPU 分流 + AppLaunchProfile) / omniray_colors / omniray_eval / state_store / tests/*
-│   │       ├── app_store_and_netsec/ # 模块化 6 子模块：catalog_store (32 款精选) / repo_upgrade / firewall_ports / account_greeter / mod / tests
+│   │       ├── app_store_and_netsec/ # 模块化 6 子模块：catalog_store (77 款精选原名商店) / repo_upgrade / firewall_ports / account_greeter / mod / tests
 │   │       ├── flatpak_containers.rs # Flatseal 风格 Flatpak 用户权限覆写、Live Docker/Podman 容器控制与 Waydroid 应用启动器
 │   │       ├── device_tree.rs    # 零子进程 PCIe/IOMMU & USB 设备树、零 PII 脱敏诊断报告与统一单应用启动配方 (app_launch_profiles.json)
 │   │       ├── arch_mirrors_bundle.rs # Arch mirrorlist 有界延迟测速、隔离 61-niridesk-user-env.conf 与防 Tar-Slip 便携 .tar.gz 迁移包

@@ -396,6 +396,8 @@ pub(super) fn build_config_editor_card(
             "Validates syntax and writes a local backup before saving, with diff preview and undo; /etc files elevate safely via Polkit.",
         )),
     );
+    ed_card.set_vexpand(true);
+    ed_body.set_vexpand(true);
 
     let ro_badge = gtk4::Label::new(Some(tr(loc, "可编辑配置", "Editable")));
     ro_badge.add_css_class("nd-badge");
@@ -528,9 +530,9 @@ pub(super) fn build_config_editor_card(
     let editor_scroll = gtk4::ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Automatic)
         .vscrollbar_policy(gtk4::PolicyType::Automatic)
-        .min_content_height(240)
-        .max_content_height(340)
+        .min_content_height(380)
         .hexpand(true)
+        .vexpand(true)
         .child(&editor_view)
         .build();
     editor_scroll.add_css_class("nd-code-scroll");
