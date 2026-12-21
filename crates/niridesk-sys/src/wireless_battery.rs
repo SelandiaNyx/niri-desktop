@@ -1341,7 +1341,20 @@ fn query_razer_single_cmd<T: RazerFeatureTransport>(
 
         match resp[0] {
             RAZER_STATUS_OK => {
+                // Verify CRC-8, argument payload length, and that the dongle actually answered
+                // THIS `(tx_id, RAZER_CLASS_POWER, command_id)` request rather than returning a
+                // stale buffer from the preceding command (e.g. `0x80` battery byte mistaken for
+                // `0x84` charging status on 2.4GHz HyperSpeed dongles).
                 if resp[88] != razer_report_crc8(&resp) || resp[5] < 2 {
+                    return Ok(None);
+                }
+                if resp[1] != tx_id || resp[6] != RAZER_CLASS_POWER || resp[7] != command_id {
+                    if attempt < max_busy_retries {
+                        if !busy_retry_wait.is_zero() {
+                            thread::sleep(busy_retry_wait);
+                        }
+                        continue;
+                    }
                     return Ok(None);
                 }
                 return Ok(Some(resp));
@@ -1392,18 +1405,19 @@ fn query_razer_battery_over_transport<T: RazerFeatureTransport>(
         busy_retry_wait,
         max_busy_retries,
     ) {
-        Ok(Some(chg_resp)) => {
-            let is_charging = chg_resp[9] != 0; // arguments[1]
-            if is_charging {
+        Ok(Some(chg_resp)) => match chg_resp[9] {
+            // OpenRazer `0x07/0x84` returns strictly `0x00` (discharging) or `0x01` (charging).
+            // Reject any other byte defensively so corrupted/stale frames never show fake Charging.
+            0 => WirelessChargingState::Discharging,
+            1 => {
                 if percent >= 100 {
                     WirelessChargingState::Full
                 } else {
                     WirelessChargingState::Charging
                 }
-            } else {
-                WirelessChargingState::Discharging
             }
-        }
+            _ => WirelessChargingState::Unknown,
+        },
         _ => WirelessChargingState::Unknown,
     };
 
@@ -2544,6 +2558,32 @@ mod tests {
                 .unwrap(),
             None
         );
+
+        // Stale `0x80` battery reply echoed while polling `0x84` charging status must be retried
+        // (never misinterpreting battery byte `237` as `is_charging = true`), and bogus `0x84`
+        // payload values > 1 must degrade to `Unknown`.
+        let mut mock_stale = MockRazerTransport::default();
+        mock_stale.push_reply(RAZER_STATUS_OK, 0x1F, 0x07, 0x80, 237); // 93%
+        mock_stale.push_reply(RAZER_STATUS_OK, 0x1F, 0x07, 0x80, 237); // Stale 0x80 echoed!
+        mock_stale.push_reply(RAZER_STATUS_OK, 0x1F, 0x07, 0x84, 0); // Real 0x84 Discharging
+        let res_stale =
+            query_razer_battery_over_transport(&mut mock_stale, Duration::ZERO, Duration::ZERO, 4)
+                .unwrap()
+                .unwrap();
+        assert_eq!(res_stale, (93, WirelessChargingState::Discharging));
+
+        let mut mock_bad_chg = MockRazerTransport::default();
+        mock_bad_chg.push_reply(RAZER_STATUS_OK, 0x1F, 0x07, 0x80, 200);
+        mock_bad_chg.push_reply(RAZER_STATUS_OK, 0x1F, 0x07, 0x84, 0xFE);
+        let res_bad = query_razer_battery_over_transport(
+            &mut mock_bad_chg,
+            Duration::ZERO,
+            Duration::ZERO,
+            4,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res_bad, (78, WirelessChargingState::Unknown));
     }
 
     #[test]

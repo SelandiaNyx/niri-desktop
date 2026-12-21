@@ -17,7 +17,7 @@ use std::ffi::{CStr, CString, c_void};
 
 use crate::ffi::gles::*;
 use crate::ffi::text_atlas::{ATLAS_HEIGHT, ATLAS_WIDTH, TextAtlas};
-use crate::rail::{MAX_ICON_CACHE_SLOTS, RailSceneLayout, TrayIconCache};
+use crate::rail::{MAX_ICON_CACHE_SLOTS, RailSceneLayout, RailTextAlign, TrayIconCache};
 use crate::shaders::{UI_QUAD_VS, UI_ROUNDED_FILL_FS, UI_SPRITE_FS};
 
 struct FillLocs {
@@ -149,7 +149,7 @@ impl RailUiOverlayPass {
             if let Some(entry) =
                 text_atlas.get_or_rasterize(&t.text, t.logical_px, t.bold, t.mono, t.color_rgba)
             {
-                resolved_texts.push((t.rect, entry));
+                resolved_texts.push((t.rect, t.align, entry));
             }
         }
 
@@ -280,12 +280,20 @@ impl RailUiOverlayPass {
                 }
             }
 
-            // 4c. Centered Pango/Cairo LRU text sprites from single `512×512` atlas bind.
+            // 4c. Aligned Pango/Cairo LRU text sprites from single `512×512` atlas bind.
             glBindTexture(GL_TEXTURE_2D, self.text_atlas_tex);
-            for (slot_rect, entry) in resolved_texts {
+            for (slot_rect, align, entry) in resolved_texts {
                 let draw_w = (entry.width as f32 / scale).min(slot_rect.width as f32);
                 let draw_h = (entry.height as f32 / scale).min(slot_rect.height as f32);
-                let dx = slot_rect.x as f32 + (slot_rect.width as f32 - draw_w) * 0.5;
+                let dx = match align {
+                    RailTextAlign::Left => slot_rect.x as f32,
+                    RailTextAlign::Center => {
+                        slot_rect.x as f32 + (slot_rect.width as f32 - draw_w) * 0.5
+                    }
+                    RailTextAlign::Right => {
+                        slot_rect.x as f32 + (slot_rect.width as f32 - draw_w)
+                    }
+                };
                 let dy = slot_rect.y as f32 + (slot_rect.height as f32 - draw_h) * 0.5;
                 glUniform4f(self.sprite_locs.u_rect, dx, dy, draw_w, draw_h);
                 glUniform4f(

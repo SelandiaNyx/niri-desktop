@@ -48,8 +48,10 @@ use super::ShellCoordinator;
 use super::theme_engine::{CssCacheKey, trim_allocator_memory};
 use super::ui_events::handle_ui_event;
 use crate::state::{
-    BackendCommand, QuickDeckSection, ShellModel, UiEvent, local_clock_parts,
-    resolve_brand_svg_path, weekday_short,
+    BackendCommand, QuickDeckSection, ShellModel, UiEvent, local_clock_parts, weekday_short,
+};
+use crate::surfaces::rail::bundled_icons::{
+    load_ai_robot_svg_bytes, load_brand_svg_bytes, load_deck_sliders_svg_bytes, rasterize_svg_rgba8,
 };
 use crate::surfaces::{
     notification_bell_icon_name, perf_mode_icon_name, resolve_first_available_icon,
@@ -170,11 +172,13 @@ fn format_recording_mmss(elapsed_ms: u64) -> String {
 }
 
 fn format_compact_net_rate(bytes_per_sec: u64) -> String {
+    // Strictly <= 5 chars (Opus 5.5 telemetry spec): `<100` keeps 1 decimal (`12.4M`),
+    // `>=100` uses integer (`124M`), suffix `K`/`M`/`G` without `/s`.
     if bytes_per_sec < 1024 {
         "0K".to_string()
     } else if bytes_per_sec < 1024 * 1024 {
         format!("{}K", (bytes_per_sec / 1024).max(1))
-    } else if bytes_per_sec < 10 * 1024 * 1024 {
+    } else if bytes_per_sec < 100 * 1024 * 1024 {
         format!("{:.1}M", bytes_per_sec as f64 / (1024.0 * 1024.0))
     } else if bytes_per_sec < 1024 * 1024 * 1024 {
         format!("{}M", bytes_per_sec / (1024 * 1024))
@@ -183,25 +187,66 @@ fn format_compact_net_rate(bytes_per_sec: u64) -> String {
     }
 }
 
-fn extract_telemetry_metrics(tele: Option<&SystemTelemetrySnapshot>) -> (u8, u8, u8, u8, Option<String>) {
+struct ExtractedStageTelemetry {
+    cpu_pct: u8,
+    cpu_temp_c: Option<i16>,
+    gpu_pct: u8,
+    gpu_temp_c: Option<i16>,
+    mem_pct: u8,
+    mem_temp_c: Option<i16>,
+    net_pct: u8,
+    net_label: Option<String>,
+    net_rx_label: Option<String>,
+    net_tx_label: Option<String>,
+}
+
+fn round_temp_c(v: Option<f32>) -> Option<i16> {
+    v.filter(|t| t.is_finite() && *t > -40.0 && *t < 150.0)
+        .map(|t| t.round() as i16)
+}
+
+fn extract_telemetry_metrics(tele: Option<&SystemTelemetrySnapshot>) -> ExtractedStageTelemetry {
     let Some(t) = tele else {
-        return (0, 0, 0, 0, Some("0K".to_string()));
+        return ExtractedStageTelemetry {
+            cpu_pct: 0,
+            cpu_temp_c: None,
+            gpu_pct: 0,
+            gpu_temp_c: None,
+            mem_pct: 0,
+            mem_temp_c: None,
+            net_pct: 0,
+            net_label: Some("0K".to_string()),
+            net_rx_label: Some("0K".to_string()),
+            net_tx_label: Some("0K".to_string()),
+        };
     };
-    let cpu = t.cpu.usage_percent.clamp(0.0, 100.0).round() as u8;
-    let gpu = t
-        .primary_gpu()
-        .map_or(0, |g| g.busy_percent.clamp(0.0, 100.0).round() as u8);
-    let mem = t.memory.usage_percent.clamp(0.0, 100.0).round() as u8;
-    let peak_net = t
-        .network
-        .rx_bytes_per_sec
-        .max(t.network.tx_bytes_per_sec);
-    let net = if peak_net == 0 {
+    let cpu_pct = t.cpu.usage_percent.clamp(0.0, 100.0).round() as u8;
+    let cpu_temp_c = round_temp_c(t.cpu.package_temp_c);
+    let primary_gpu = t.primary_gpu();
+    let gpu_pct = primary_gpu.map_or(0, |g| g.busy_percent.clamp(0.0, 100.0).round() as u8);
+    let gpu_temp_c = round_temp_c(primary_gpu.and_then(|g| g.pkg_temp_c));
+    let mem_pct = t.memory.usage_percent.clamp(0.0, 100.0).round() as u8;
+    let mem_temp_c = round_temp_c(t.memory_temp_c());
+    let rx = t.network.rx_bytes_per_sec;
+    let tx = t.network.tx_bytes_per_sec;
+    let peak_net = rx.max(tx);
+    let net_pct = if peak_net == 0 {
         0
     } else {
         (((peak_net as f64).log10() / 8.5).clamp(0.08, 1.0) * 100.0).round() as u8
     };
-    (cpu, gpu, mem, net, Some(format_compact_net_rate(peak_net)))
+    ExtractedStageTelemetry {
+        cpu_pct,
+        cpu_temp_c,
+        gpu_pct,
+        gpu_temp_c,
+        mem_pct,
+        mem_temp_c,
+        net_pct,
+        net_label: Some(format_compact_net_rate(peak_net)),
+        net_rx_label: Some(format_compact_net_rate(rx)),
+        net_tx_label: Some(format_compact_net_rate(tx)),
+    }
 }
 
 fn match_desktop_app_for_stage<'a>(
@@ -255,21 +300,39 @@ fn compute_app_icon_hash(app_id: &str, icon_spec: Option<&str>, fallback_ink: Rg
     if h == 0 { 1 } else { h }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UiIconKind {
+    ThemeSymbolic,
+    /// Dual-color vector brand emblem (`miku-01-mark*.svg`, never monochrome tinted).
+    BrandVector { vertical: bool, dark: bool },
+    /// Bundled pure-fill symbolic AI Assistant robot SVG.
+    BundledAiRobot,
+    /// Bundled pure-fill symbolic Quick Control Deck dual-slider SVG.
+    BundledDeckSliders,
+}
+
 struct UiIconSpec {
     slot: &'static str,
     icon_name: &'static str,
-    /// `None` preserves full color (e.g. brand SVG); `Some(rgb)` tints symbolic SVG cleanly.
+    /// `None` preserves full color (e.g. dual-color brand SVG); `Some(rgb)` tints symbolic SVG cleanly.
     tint: Option<Rgb>,
-    brand_svg: bool,
+    kind: UiIconKind,
 }
 
 fn compute_ui_slot_hash(spec: &UiIconSpec) -> u64 {
     let mut h = FNV1A_OFFSET_BASIS;
-    h = fnv1a_update(h, b"stage-ui-icon-v1\0");
+    h = fnv1a_update(h, b"stage-ui-icon-v2\0");
     h = fnv1a_update(h, spec.slot.as_bytes());
     h = fnv1a_update(h, &[0xff]);
     h = fnv1a_update(h, spec.icon_name.as_bytes());
-    h = fnv1a_update(h, &[0xfe, u8::from(spec.brand_svg)]);
+    match spec.kind {
+        UiIconKind::ThemeSymbolic => h = fnv1a_update(h, &[0xfe, 0]),
+        UiIconKind::BrandVector { vertical, dark } => {
+            h = fnv1a_update(h, &[0xfe, 1, u8::from(vertical), u8::from(dark)]);
+        }
+        UiIconKind::BundledAiRobot => h = fnv1a_update(h, &[0xfe, 2]),
+        UiIconKind::BundledDeckSliders => h = fnv1a_update(h, &[0xfe, 3]),
+    }
     if let Some(rgb) = spec.tint {
         h = fnv1a_update(h, &[rgb.r, rgb.g, rgb.b, 0xff]);
     }
@@ -355,63 +418,68 @@ fn build_ui_icon_specs(model: &ShellModel) -> Vec<UiIconSpec> {
         r.ink
     };
 
+    let vertical = !model.snapshot.rail_edge.is_horizontal();
+    let dark = model.theme.mode.is_dark();
+    let ai_open = model
+        .snapshot
+        .open_surfaces
+        .iter()
+        .any(|s| s == "niridesk-ai");
+    let deck_open = model
+        .snapshot
+        .open_surfaces
+        .iter()
+        .any(|s| s == "niridesk-deck");
+
     let mut specs = vec![
         UiIconSpec {
             slot: "brand",
-            icon_name: "start-here-symbolic",
-            tint: Some(r.accent),
-            brand_svg: true,
+            icon_name: "miku-01-mark",
+            // `None` preserves the crisp dual-color #C21872 + #39C5BB/#0B746E brand lockup.
+            tint: None,
+            kind: UiIconKind::BrandVector { vertical, dark },
         },
         UiIconSpec {
             slot: "vol",
             icon_name: vol_icon,
             tint: Some(vol_tint),
-            brand_svg: false,
+            kind: UiIconKind::ThemeSymbolic,
         },
         UiIconSpec {
             slot: "net",
             icon_name: net_icon,
             tint: Some(net_tint),
-            brand_svg: false,
+            kind: UiIconKind::ThemeSymbolic,
         },
         UiIconSpec {
             slot: "bt",
             icon_name: bt_icon,
             tint: Some(bt_tint),
-            brand_svg: false,
+            kind: UiIconKind::ThemeSymbolic,
         },
         UiIconSpec {
             slot: "perf",
             icon_name: perf_mode_icon_name(model.snapshot.perf_mode),
             tint: Some(perf_tint),
-            brand_svg: false,
+            kind: UiIconKind::ThemeSymbolic,
         },
         UiIconSpec {
             slot: "notif",
             icon_name: notification_bell_icon_name(model.snapshot.dnd_enabled),
             tint: Some(notif_tint),
-            brand_svg: false,
+            kind: UiIconKind::ThemeSymbolic,
         },
         UiIconSpec {
             slot: "ai",
-            icon_name: resolve_first_available_icon(&["sparkle-symbolic", "starred-symbolic"]),
-            tint: Some(r.ink),
-            brand_svg: false,
+            icon_name: "niridesk-ai-assistant-symbolic",
+            tint: Some(if ai_open { r.accent } else { r.ink }),
+            kind: UiIconKind::BundledAiRobot,
         },
         UiIconSpec {
             slot: "deck",
-            icon_name: resolve_first_available_icon(&[
-                "view-grid-symbolic",
-                "view-app-grid-symbolic",
-            ]),
-            tint: Some(r.ink),
-            brand_svg: false,
-        },
-        UiIconSpec {
-            slot: "power",
-            icon_name: "system-shutdown-symbolic",
-            tint: Some(r.ink),
-            brand_svg: false,
+            icon_name: "niridesk-deck-symbolic",
+            tint: Some(if deck_open { r.accent } else { r.ink }),
+            kind: UiIconKind::BundledDeckSliders,
         },
     ];
 
@@ -426,7 +494,7 @@ fn build_ui_icon_specs(model: &ShellModel) -> Vec<UiIconSpec> {
             slot: "batt",
             icon_name: "input-mouse-symbolic",
             tint: Some(if min_batt <= 20 { r.warning } else { r.ink }),
-            brand_svg: false,
+            kind: UiIconKind::ThemeSymbolic,
         });
     }
 
@@ -440,7 +508,7 @@ fn build_ui_icon_specs(model: &ShellModel) -> Vec<UiIconSpec> {
             slot: "media",
             icon_name,
             tint: Some(tint),
-            brand_svg: false,
+            kind: UiIconKind::ThemeSymbolic,
         });
     }
 
@@ -449,7 +517,7 @@ fn build_ui_icon_specs(model: &ShellModel) -> Vec<UiIconSpec> {
             slot: "mic_muted",
             icon_name: "microphone-disabled-symbolic",
             tint: Some(r.error),
-            brand_svg: false,
+            kind: UiIconKind::ThemeSymbolic,
         });
     }
 
@@ -458,7 +526,7 @@ fn build_ui_icon_specs(model: &ShellModel) -> Vec<UiIconSpec> {
             slot: "awake",
             icon_name: "weather-clear-symbolic",
             tint: Some(r.warning),
-            brand_svg: false,
+            kind: UiIconKind::ThemeSymbolic,
         });
     }
 
@@ -596,10 +664,21 @@ pub(crate) fn build_stage_rail_state(model: &ShellModel) -> StageRailState {
         .iter()
         .any(|s| s == "niridesk-island");
 
-    let (cpu_pct, gpu_pct, mem_pct, net_pct, net_label) = if model.snapshot.rail_show_telemetry {
+    let telem = if model.snapshot.rail_show_telemetry {
         extract_telemetry_metrics(model.telemetry.as_ref())
     } else {
-        (0, 0, 0, 0, None)
+        ExtractedStageTelemetry {
+            cpu_pct: 0,
+            cpu_temp_c: None,
+            gpu_pct: 0,
+            gpu_temp_c: None,
+            mem_pct: 0,
+            mem_temp_c: None,
+            net_pct: 0,
+            net_label: None,
+            net_rx_label: None,
+            net_tx_label: None,
+        }
     };
 
     let mut active_tray_total = 0u16;
@@ -681,11 +760,16 @@ pub(crate) fn build_stage_rail_state(model: &ShellModel) -> StageRailState {
         media_progress_permille,
         media_island_open,
         show_telemetry: model.snapshot.rail_show_telemetry,
-        cpu_pct,
-        gpu_pct,
-        mem_pct,
-        net_pct,
-        net_label,
+        cpu_pct: telem.cpu_pct,
+        cpu_temp_c: telem.cpu_temp_c,
+        gpu_pct: telem.gpu_pct,
+        gpu_temp_c: telem.gpu_temp_c,
+        mem_pct: telem.mem_pct,
+        mem_temp_c: telem.mem_temp_c,
+        net_pct: telem.net_pct,
+        net_label: telem.net_label,
+        net_rx_label: telem.net_rx_label,
+        net_tx_label: telem.net_tx_label,
         tray_items,
         tray_total_count: active_tray_total,
         volume_pct: model.snapshot.audio_volume_percent.min(150) as u8,
@@ -932,11 +1016,37 @@ fn resolve_ui_slot_icon_rgba8(
     let specs = build_ui_icon_specs(model);
     let spec = specs.iter().find(|s| s.slot == slot)?;
 
-    if spec.brand_svg
-        && let Some(svg_path) = resolve_brand_svg_path()
-        && let Some(img) = load_pixbuf_as_centered_rgba8(&svg_path, dim)
-    {
-        return Some(img);
+    match spec.kind {
+        UiIconKind::BrandVector { vertical, dark } => {
+            let bytes = load_brand_svg_bytes(vertical, dark);
+            // `target_px` corresponds to logical 20px at output scale (`scale = dim / 20`):
+            // horizontal lockup is 40×20 (`dim*2 × dim`); vertical lockup is 28×28 (`1.4*dim`).
+            let (dst_w, dst_h) = if vertical {
+                let side = ((u32::from(dim) * 14).div_ceil(10) as u16)
+                    .clamp(28, MAX_STAGE_TRAY_ICON_PX);
+                (side, side)
+            } else {
+                let w = (dim.saturating_mul(2)).clamp(40, MAX_STAGE_TRAY_ICON_PX);
+                let h = dim.clamp(20, MAX_STAGE_TRAY_ICON_PX);
+                (w, h)
+            };
+            if let Some(img) = rasterize_svg_rgba8(bytes, dst_w, dst_h, None) {
+                return Some(img);
+            }
+        }
+        UiIconKind::BundledAiRobot => {
+            let bytes = load_ai_robot_svg_bytes();
+            if let Some(img) = rasterize_svg_rgba8(bytes, dim, dim, spec.tint) {
+                return Some(img);
+            }
+        }
+        UiIconKind::BundledDeckSliders => {
+            let bytes = load_deck_sliders_svg_bytes();
+            if let Some(img) = rasterize_svg_rgba8(bytes, dim, dim, spec.tint) {
+                return Some(img);
+            }
+        }
+        UiIconKind::ThemeSymbolic => {}
     }
 
     if let Some(img) = load_icon_theme_as_rgba8(spec.icon_name, dim, spec.tint) {
@@ -1339,6 +1449,20 @@ pub(crate) fn handle_stage_rail_action(
         }
         StageRailAction::HoverMediaIsland { entered } => {
             handle_ui_event(rc_coord, UiEvent::DynamicIslandRailHover(entered));
+        }
+        StageRailAction::HoverTargetChanged {
+            target,
+            anchor_x,
+            anchor_y,
+        } => {
+            handle_ui_event(
+                rc_coord,
+                UiEvent::StageRailHoverChanged {
+                    target,
+                    anchor_x,
+                    anchor_y,
+                },
+            );
         }
         StageRailAction::OpenQuickDeck => {
             handle_ui_event(rc_coord, UiEvent::OpenQuickDeck(QuickDeckSection::None));

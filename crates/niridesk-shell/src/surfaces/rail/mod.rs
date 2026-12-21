@@ -20,12 +20,14 @@
 //! Preserves 100% public API parity on [`SpatialRailSurface`] so `daemon/*` and `surfaces/mod.rs`
 //! integrate cleanly while unlocking true multi-island wallpaper visibility.
 
+pub(crate) mod bundled_icons;
 mod islands;
 mod layout_reflow;
 mod running_apps;
 mod sni_tray_ui;
 mod status_pills;
 mod telemetry;
+pub(crate) mod tooltip_pill;
 mod workspaces;
 
 #[cfg(test)]
@@ -194,7 +196,6 @@ impl SpatialRailSurface {
                 controls.perf_btn.clone(),
                 controls.ai_btn.clone(),
                 controls.deck_btn.clone(),
-                controls.power_btn.clone(),
             ],
             notif_btn: controls.notif_btn.clone(),
             notif_box: controls.notif_box.clone(),
@@ -225,6 +226,7 @@ impl SpatialRailSurface {
             _focus_timer_sub: focus_timer_sub,
         };
 
+        bundled_icons::prewarm_bundled_icons();
         surface.apply_geometry_and_edge(model, false);
         surface.refresh_clock();
         surface.sync_from_model(model);
@@ -428,6 +430,11 @@ impl SpatialRailSurface {
         let r = &model.theme.roles;
         self.telemetry
             .sync_palette(r.accent, r.warning, r.error, r.surface_sunken);
+        self.workspaces.sync_brand_graphic(
+            !self.layout.current_edge.get().is_horizontal(),
+            model.theme.mode.is_dark(),
+        );
+        self.controls.sync_bundled_icons(model);
         self.queue_draw_all();
     }
 
@@ -453,6 +460,10 @@ impl SpatialRailSurface {
             .sync_palette(r.accent, r.warning, r.error, r.surface_sunken);
 
         self.workspaces.sync_brand_tooltip(loc);
+        self.workspaces.sync_brand_graphic(
+            !self.layout.current_edge.get().is_horizontal(),
+            model.theme.mode.is_dark(),
+        );
         self.refresh_clock();
         self.sync_recording_pill(model);
         self.controls.sync_from_model(model, loc);

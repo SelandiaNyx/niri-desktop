@@ -64,6 +64,7 @@ use crate::surfaces::polkit::PolkitDialogSurface;
 use crate::surfaces::power::PowerOverlaySurface;
 use crate::surfaces::quick_deck::QuickDeckSurface;
 use crate::surfaces::rail::SpatialRailSurface;
+use crate::surfaces::rail::tooltip_pill::RailTooltipSurface;
 use crate::surfaces::toast::ToastOverlaySurface;
 use crate::surfaces::wallpaper::WallpaperSurface;
 use crate::wayland_bridge::WaylandBlurManager;
@@ -71,7 +72,7 @@ use crate::wayland_bridge::WaylandBlurManager;
 pub use runtime::{run_render_showcase, run_self_test, run_shell_daemon};
 pub use theme_engine::{CssCacheKey, ThemeUpdateParams};
 
-pub(super) const MAX_ARCHIVED_NOTIFICATIONS: usize = 200;
+pub(super) const MAX_ARCHIVED_NOTIFICATIONS: usize = niridesk_sys::MAX_NOTIFICATION_ENTRIES;
 pub(super) const STUDIO_APP_ID: &str = "org.niridesk.Studio";
 
 /// Complete live GTK4 surface suite + runtime state owned on the main thread.
@@ -152,6 +153,7 @@ pub struct ShellCoordinator {
     // Real GTK4 Spatial Surfaces
     pub wallpaper: WallpaperSurface,
     pub rail: SpatialRailSurface,
+    pub rail_tooltip: RailTooltipSurface,
     pub quick_deck: QuickDeckSurface,
     pub dynamic_island: DynamicIslandSurface,
     pub omniray: OmniRaySurface,
@@ -237,6 +239,7 @@ impl ShellCoordinator {
 
         let wallpaper = WallpaperSurface::new(app, &model);
         let rail = SpatialRailSurface::new(app, &model, ui_tx.clone());
+        let rail_tooltip = RailTooltipSurface::new(app);
         let quick_deck = QuickDeckSurface::new(app, &model, ui_tx.clone());
         let dynamic_island = DynamicIslandSurface::new(app, &model, ui_tx.clone());
         let omniray = OmniRaySurface::new(app, &model, ui_tx.clone());
@@ -323,6 +326,7 @@ impl ShellCoordinator {
             eco_idle_trim_timer: None,
             wallpaper,
             rail,
+            rail_tooltip,
             quick_deck,
             dynamic_island,
             omniray,
@@ -357,6 +361,53 @@ impl ShellCoordinator {
                 let mut guard = strong.borrow_mut();
                 guard.rail.refresh_clock();
                 guard.sync_stage_rail_if_changed();
+                // Check SQLite calendar_reminders for due reminders on the 15s clock tick.
+                if !guard.model.ephemeral {
+                    let (y, m, d, _, hh, mm) = crate::state::local_clock_parts();
+                    let today_ymd = format!("{y:04}-{m:02}-{d:02}");
+                    let now_hhmm = format!("{hh:02}:{mm:02}");
+                    if let Ok(due_list) = guard
+                        .model
+                        .store
+                        .claim_due_calendar_reminders(&today_ymd, &now_hhmm)
+                        && !due_list.is_empty()
+                    {
+                        let loc = guard.model.locale();
+                        for rem in due_list {
+                            let ext_id = guard.model.next_notif_external_id;
+                            guard.model.next_notif_external_id =
+                                guard.model.next_notif_external_id.wrapping_add(1).max(1);
+                            let app_name = niridesk_design::tr(loc, "日历提醒", "Calendar").to_string();
+                            let body = match rem.time_hhmm.as_deref() {
+                                Some(t) => format!("{today_ymd} {t}"),
+                                None => format!(
+                                    "{today_ymd} · {}",
+                                    niridesk_design::tr(loc, "全天提醒", "All-day reminder")
+                                ),
+                            };
+                            guard.ingest_notification(
+                                crate::notifications_dbus::IncomingDbusNotification {
+                                    app_name,
+                                    replaces_id: 0,
+                                    app_icon: "x-office-calendar-symbolic".to_string(),
+                                    summary: rem.title,
+                                    body,
+                                    actions: Vec::new(),
+                                    category: "calendar.reminder".to_string(),
+                                    desktop_entry: "org.niridesk.Shell".to_string(),
+                                    urgency: 1,
+                                    expire_timeout_ms: 8000,
+                                    sync_tag: None,
+                                },
+                                ext_id,
+                                true,
+                            );
+                        }
+                        if guard.is_notif_drawer_open() {
+                            guard.notif_drawer.sync_from_model(&guard.model);
+                        }
+                    }
+                }
                 glib::ControlFlow::Continue
             });
         }

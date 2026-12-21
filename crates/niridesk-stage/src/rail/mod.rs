@@ -20,6 +20,7 @@ pub use icon_cache::{
 pub use input::{BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, RailInputState};
 pub use layout::{
     RailFillRect, RailHitBox, RailHitTarget, RailIconDraw, RailMeterBar, RailSceneLayout,
-    RailTextDraw, build_rail_scene_layout, rail_cross_thickness_px, rail_edge_margin_px,
+    RailTextAlign, RailTextDraw, build_rail_scene_layout, rail_cross_thickness_px,
+    rail_edge_margin_px,
 };
 pub use state::StageRailController;

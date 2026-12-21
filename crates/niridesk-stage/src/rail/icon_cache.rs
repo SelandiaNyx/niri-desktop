@@ -19,7 +19,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use niridesk_ipc::stage::{MAX_STAGE_TRAY_ICON_PX, StageRailState, StageRailTrayItem};
+use niridesk_ipc::stage::{
+    MAX_STAGE_ICON_PIXELS, MAX_STAGE_TRAY_ICON_PX, StageRailState, StageRailTrayItem,
+};
 
 /// Hard cap on cached RGBA8 tray/app/symbolic icon slots (LRU eviction above this bound).
 /// At 48 slots × 26×26×4 ≈ 130 KiB GPU texture memory, covers all symbolic UI icons, running app
@@ -188,7 +190,13 @@ impl TrayIconCache {
                 "icon dimensions {width}x{height} out of bounds (1..={MAX_STAGE_TRAY_ICON_PX})"
             ));
         }
-        let expected = usize::from(width) * usize::from(height) * 4;
+        let pixel_count = usize::from(width) * usize::from(height);
+        if pixel_count > MAX_STAGE_ICON_PIXELS {
+            return Err(format!(
+                "icon pixel area {width}x{height}={pixel_count} exceeds max {MAX_STAGE_ICON_PIXELS}"
+            ));
+        }
+        let expected = pixel_count * 4;
         if rgba.len() != expected {
             return Err(format!(
                 "icon RGBA length {} != expected {expected}",

@@ -149,6 +149,15 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         // Domain 1: Appearance (4 sub-tabs)
         StaticCardSpec {
             tab: StudioTab::Appearance,
+            card_id: "appearance-preview",
+            zh: "桌面与锁屏实时预览",
+            en: "Desktop & Lock Screen Preview",
+            sub_zh: "实时联动预览当前壁纸、侧栏停靠、主题焦点环与锁屏磨砂时钟效果",
+            sub_en: "Live miniature preview of wallpaper, Spatial Rail, focus ring, and frosted lock screen",
+            kw: "preview desktop lockscreen wallpaper focus ring theme dusk 预览 桌面 锁屏 壁纸 实时",
+        },
+        StaticCardSpec {
+            tab: StudioTab::Appearance,
             card_id: "appearance-archetypes",
             zh: "空间结构原型切换",
             en: "Structural Geometry Archetypes",
@@ -168,11 +177,11 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         StaticCardSpec {
             tab: StudioTab::Appearance,
             card_id: "appearance-presets",
-            zh: "十八款主题预设、护眼与实时排版预览",
-            en: "18 WCAG AAA Presets, Eye Comfort & Live Typography Preview",
-            sub_zh: "切换深浅色、护眼色温、表面不透明度、字号缩放与实时层级预览",
-            sub_en: "Configure dark/light polarity, eye comfort, surface opacity, font scale, and live typography preview",
-            kw: "theme palette dark light eye care opacity font scale typography elevation preview 主题 配色 深色 浅色 护眼 透明度 字体 实时排版 层级预览",
+            zh: "十九款主题预设、护眼与实时排版预览",
+            en: "19 WCAG AAA Presets, Eye Comfort & Live Typography Preview",
+            sub_zh: "切换深浅色、暮岚星蓝等预设、护眼色温、表面不透明度、字号缩放与实时层级预览",
+            sub_en: "Configure dark/light polarity, Dusk Material and curated presets, eye comfort, surface opacity, font scale, and live typography preview",
+            kw: "theme palette dusk material dms periwinkle dark light eye care opacity font scale typography elevation preview 主题 配色 暮岚星蓝 深色 浅色 护眼 透明度 字体 实时排版 层级预览",
         },
         StaticCardSpec {
             tab: StudioTab::Appearance,

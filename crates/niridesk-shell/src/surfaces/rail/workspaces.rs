@@ -25,14 +25,17 @@ use niridesk_ipc::{ShellSurface, StudioTab, SurfaceAction, UiLocale};
 use niridesk_sys::NiriWorkspace;
 use tokio::sync::mpsc::UnboundedSender;
 
+use super::bundled_icons::build_brand_texture;
 use super::layout_reflow::RailCellDims;
 use super::set_accessible_tooltip;
-use crate::state::{OmniMode, ShellModel, UiEvent, resolve_brand_svg_path};
+use crate::state::{OmniMode, ShellModel, UiEvent};
 use crate::surfaces::clear_box_children;
 
 /// Start-zone widgets and signature state for the Brand sigil and Niri Workspaces strip.
 pub(super) struct WorkspacesSection {
     pub brand_btn: gtk4::Button,
+    brand_picture: gtk4::Picture,
+    brand_style_key: Cell<Option<(bool, bool)>>,
     pub start_divider: gtk4::Box,
     pub workspaces_box: gtk4::Box,
     workspaces_sig: Rc<Cell<u64>>,
@@ -74,16 +77,14 @@ pub(super) fn build(
     brand_btn.set_cursor_from_name(Some("pointer"));
     brand_btn.set_size_request(init_dims.cell_dim, init_dims.cell_dim);
 
-    if let Some(svg_path) = resolve_brand_svg_path() {
-        let pic = gtk4::Picture::for_filename(&svg_path);
-        pic.set_content_fit(gtk4::ContentFit::Contain);
-        pic.set_size_request(20, 20);
-        brand_btn.set_child(Some(&pic));
-    } else {
-        let lbl = gtk4::Label::new(Some("01"));
-        lbl.add_css_class("nd-tabular");
-        brand_btn.set_child(Some(&lbl));
+    let brand_picture = gtk4::Picture::new();
+    brand_picture.set_content_fit(gtk4::ContentFit::Contain);
+    brand_picture.set_can_shrink(true);
+    if let Some(tex) = build_brand_texture(false, true) {
+        brand_picture.set_paintable(Some(&tex));
     }
+    brand_picture.set_size_request(40, 20);
+    brand_btn.set_child(Some(&brand_picture));
 
     {
         let tx = ui_tx.clone();
@@ -146,6 +147,8 @@ pub(super) fn build(
 
     WorkspacesSection {
         brand_btn,
+        brand_picture,
+        brand_style_key: Cell::new(None),
         start_divider,
         workspaces_box,
         workspaces_sig: Rc::new(Cell::new(0)),
@@ -154,6 +157,19 @@ pub(super) fn build(
 }
 
 impl WorkspacesSection {
+    /// Update the crisp vector `01 | 39` brand lockup when rail orientation or dark/light changes.
+    pub fn sync_brand_graphic(&self, vertical: bool, dark: bool) {
+        let key = (vertical, dark);
+        if self.brand_style_key.replace(Some(key)) == Some(key) {
+            return;
+        }
+        let (log_w, log_h) = if vertical { (28, 28) } else { (40, 20) };
+        if let Some(tex) = build_brand_texture(vertical, dark) {
+            self.brand_picture.set_paintable(Some(&tex));
+        }
+        self.brand_picture.set_size_request(log_w, log_h);
+    }
+
     /// Update localized tooltip and accessible label on the Brand/Omni-Ray trigger.
     pub fn sync_brand_tooltip(&self, loc: UiLocale) {
         let brand_tip = tr(

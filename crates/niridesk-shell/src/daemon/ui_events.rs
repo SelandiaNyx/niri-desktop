@@ -273,9 +273,10 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
                 let mut guard = rc_coord.borrow_mut();
                 let next = !guard.model.snapshot.rail_visible;
                 if !next {
-                    // Always dismiss open SNI/app popovers before hiding islands so
+                    // Always dismiss open SNI/app popovers & hover tooltips before hiding islands so
                     // `KeyboardMode::OnDemand` cannot leak onto a hidden layer surface.
                     guard.rail.retire_active_popover();
+                    guard.rail_tooltip.hide_immediately();
                 }
                 guard.model.snapshot.rail_visible = next;
                 guard.rail.set_rail_visible_flag(next);
@@ -1134,6 +1135,57 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
             handle_notification_ui_event(rc_coord, ev);
         }
 
+        // SQLite Calendar Reminders CRUD
+        UiEvent::AddCalendarReminder {
+            date_ymd,
+            time_hhmm,
+            title,
+        } => {
+            let guard = rc_coord.borrow_mut();
+            let now_ms = crate::state::now_epoch_ms();
+            if guard
+                .model
+                .store
+                .add_calendar_reminder(&date_ymd, time_hhmm.as_deref(), &title, now_ms)
+                .is_ok()
+            {
+                guard.notif_drawer.sync_calendar_only(&guard.model);
+            }
+        }
+        UiEvent::ToggleCalendarReminder(id) => {
+            let guard = rc_coord.borrow_mut();
+            if guard.model.store.toggle_calendar_reminder_done(id).is_ok() {
+                guard.notif_drawer.sync_calendar_only(&guard.model);
+            }
+        }
+        UiEvent::DeleteCalendarReminder(id) => {
+            let guard = rc_coord.borrow_mut();
+            if guard.model.store.delete_calendar_reminder(id).is_ok() {
+                guard.notif_drawer.sync_calendar_only(&guard.model);
+            }
+        }
+        UiEvent::RefreshCalendarReminders => {
+            let guard = rc_coord.borrow();
+            guard.notif_drawer.sync_calendar_only(&guard.model);
+        }
+
+        // Zero-focus click-through hover tooltip pill for `niridesk-stage --role full`
+        UiEvent::StageRailHoverChanged {
+            target,
+            anchor_x,
+            anchor_y,
+        } => {
+            let guard = rc_coord.borrow();
+            let suppress = !guard.open_interactive.is_empty();
+            guard.rail_tooltip.handle_hover(
+                &guard.model,
+                target.as_deref(),
+                anchor_x,
+                anchor_y,
+                suppress,
+            );
+        }
+
         // Native SNI System Tray & DBusMenu forwarding
         UiEvent::TrayActivate {
             registered_id,
@@ -1236,6 +1288,7 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
         } => {
             let sibling_unmaps = {
                 let mut guard = rc_coord.borrow_mut();
+                guard.rail_tooltip.hide_immediately();
                 let unmaps = if !guard.open_interactive.is_empty() {
                     let u = guard.close_sibling_overlays("niridesk-tray-menu");
                     guard.sync_snapshot_surfaces();

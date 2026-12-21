@@ -29,6 +29,7 @@
 pub mod dynamic_remix;
 pub mod fonts_sync;
 pub mod identity_account;
+pub mod preview_stage;
 pub mod shell_layout;
 pub mod stage_policy;
 pub mod theme_packs_schedule;
@@ -230,7 +231,17 @@ pub fn build_appearance_domain(
 
     let hooks = AppearanceSyncHooks::new(hero_badge);
 
-    // Sub-tab 1 ("themes"): "appearance-archetypes" + "appearance-dynamic-remix" + "appearance-presets"
+    // Sub-tab 1 ("themes"): "appearance-preview" + "appearance-archetypes" + "appearance-dynamic-remix" + "appearance-presets"
+    let preview_card = preview_stage::build_preview_stage_card(runtime, initial, coord, &hooks, loc);
+    coord.register_card_in_subtab(
+        "appearance-preview",
+        &pane.switch_to,
+        "themes",
+        &themes_scroller,
+        &preview_card,
+    );
+    themes_page.append(&preview_card);
+
     let arch_card = themes_presets::build_archetypes_card(runtime, coord, &hooks, loc);
     coord.register_card_in_subtab(
         "appearance-archetypes",

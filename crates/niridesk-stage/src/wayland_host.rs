@@ -2092,6 +2092,15 @@ pub fn run_daemon(opts: &StageDaemonOptions) -> Result<(), String> {
             let pending_btns = std::mem::take(&mut session.state.pending_pointer_buttons);
             let pending_scrolls = std::mem::take(&mut session.state.pending_pointer_scrolls);
             if let Some(scene) = rail_ctrl.last_scene().cloned() {
+                if !pending_btns.is_empty() {
+                    ipc_server.broadcast_event(&StageEvent::RailAction {
+                        action: niridesk_ipc::stage::StageRailAction::HoverTargetChanged {
+                            target: None,
+                            anchor_x: 0,
+                            anchor_y: 0,
+                        },
+                    });
+                }
                 for (btn, px, py) in pending_btns {
                     if let Some(action) = rail_ctrl.input.handle_button_press(&scene, btn, px, py) {
                         ipc_server.broadcast_event(&StageEvent::RailAction { action });
@@ -2135,17 +2144,44 @@ pub fn run_daemon(opts: &StageDaemonOptions) -> Result<(), String> {
                 rail_ctrl.input.hovered,
                 Some(crate::rail::RailHitTarget::MediaCapsule)
             );
+            let mut hover_anchor: Option<(String, i32, i32)> = None;
             let hover_changed = if session.state.pointer_on_rail {
                 if let Some(scene) = rail_ctrl.last_scene().cloned() {
-                    rail_ctrl
-                        .input
-                        .update_hover(&scene, session.state.cursor_x, session.state.cursor_y)
+                    let changed = rail_ctrl.input.update_hover(
+                        &scene,
+                        session.state.cursor_x,
+                        session.state.cursor_y,
+                    );
+                    if changed
+                        && let Some(hb) =
+                            scene.hit_box_at(session.state.cursor_x, session.state.cursor_y)
+                    {
+                        hover_anchor = Some((
+                            hb.target.tooltip_key(),
+                            hb.rect.x + hb.rect.width / 2,
+                            hb.rect.y + hb.rect.height / 2,
+                        ));
+                    }
+                    changed
                 } else {
                     true
                 }
             } else {
                 rail_ctrl.input.clear_hover()
             };
+            if hover_changed {
+                let (target, anchor_x, anchor_y) = match hover_anchor {
+                    Some((k, ax, ay)) => (Some(k), ax, ay),
+                    None => (None, 0, 0),
+                };
+                ipc_server.broadcast_event(&StageEvent::RailAction {
+                    action: niridesk_ipc::stage::StageRailAction::HoverTargetChanged {
+                        target,
+                        anchor_x,
+                        anchor_y,
+                    },
+                });
+            }
             let next_media_hover = matches!(
                 rail_ctrl.input.hovered,
                 Some(crate::rail::RailHitTarget::MediaCapsule)

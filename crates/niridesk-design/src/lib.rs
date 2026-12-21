@@ -1,5 +1,5 @@
 //! Shared architectural design system, strict single-language i18n copy validator,
-//! 18 WCAG AAA (`>= 7.0:1`) contrast-verified presets, GTK 4.12 static flattened CSS generator,
+//! 19 WCAG AAA (`>= 7.0:1`) contrast-verified presets, GTK 4.12 static flattened CSS generator,
 //! and atomic 11-application cross-ecosystem theme writers (`theme.kdl`, `alacritty.toml`,
 //! `gtk-3.0/4.0`, `fcitx5`, `kdeglobals`/`qt6ct`, `btop`, `cava`, `mpv`, `fish`,
 //! `nvim/lua/niridesk_palette.lua`, `yazi/theme.toml`).
@@ -105,9 +105,9 @@ mod tests {
     }
 
     #[test]
-    fn all_18_presets_have_pure_single_language_copy_and_pass_wcag_aaa() {
+    fn all_19_presets_have_pure_single_language_copy_and_pass_wcag_aaa() {
         let presets = all_presets();
-        assert_eq!(presets.len(), 18);
+        assert_eq!(presets.len(), 19);
 
         let expected_ids = [
             "miku_blueprint",
@@ -128,6 +128,7 @@ mod tests {
             "gruvbox_paper",
             "emerald_forest",
             "amber_forge",
+            "dusk_material",
         ];
         for id in expected_ids {
             assert!(
@@ -486,7 +487,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(count, 108);
+        assert_eq!(count, 114);
     }
 
     #[test]
@@ -834,7 +835,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(count, 108);
+        assert_eq!(count, 114);
     }
 
     #[test]

@@ -44,6 +44,7 @@ pub mod hardware;
 pub mod hardware_control;
 pub mod input_devices;
 pub mod kernel_tunables;
+pub mod lunar_calendar;
 pub mod net_advanced;
 pub mod net_control;
 pub mod niri;
@@ -177,10 +178,10 @@ pub use capture::{
     run_png_bytes_ocr, run_screen_ocr, select_region_slurp, trigger_niri_screenshot,
 };
 pub use db::{
-    AiConversationRow, AiMessageRow, AppFrecency, ClipboardRow, ClipboardSummary, ColorSwatchRow,
-    MAX_CLIPBOARD_ENTRIES, MAX_COLOR_SWATCHES, NewNotification, NotificationRow, StateStore,
-    StoreError, default_state_db_path, sha256_bytes, sha256_hex, sniff_image_dimensions,
-    state_root_dir,
+    AiConversationRow, AiMessageRow, AppFrecency, CalendarReminderRow, ClipboardRow,
+    ClipboardSummary, ColorSwatchRow, MAX_CLIPBOARD_ENTRIES, MAX_COLOR_SWATCHES,
+    MAX_NOTIFICATION_ENTRIES, NewNotification, NotificationRow, StateStore, StoreError,
+    default_state_db_path, sha256_bytes, sha256_hex, sniff_image_dimensions, state_root_dir,
 };
 pub use dbus_services::{
     BluetoothAdapterInfo, BluetoothDeviceInfo, BluetoothSnapshot, BluezClient, DbusServiceError,
@@ -269,6 +270,7 @@ pub use input_devices::{
     resolve_fcitx5_configtool_binary, restart_fcitx5, set_extended_default_app,
     validate_desktop_entry_id,
 };
+pub use lunar_calendar::{LunarDate, gregorian_to_lunar, solar_term_for_date};
 pub use kernel_tunables::{
     KernelTunablesSnapshot, PACMAN_CONF_PATH, SYSCTL_STUDIO_PATH, THP_TMPFILES_PATH,
     apply_pacman_options_via_polkit, apply_thp_mode_via_polkit, apply_vm_tunables_via_polkit,

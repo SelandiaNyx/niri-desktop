@@ -58,6 +58,7 @@ impl ShellCoordinator {
         if target_mon.is_some() {
             sync_window_monitor(&self.wallpaper.window, target_mon.as_ref());
             self.rail.sync_monitor(target_mon.as_ref());
+            self.rail_tooltip.sync_monitor(target_mon.as_ref());
             // Rebind all secondary overlays/drawers on hotplug so none stay pinned to a vanished monitor.
             for win in [
                 &self.quick_deck.window,
@@ -153,15 +154,18 @@ impl ShellCoordinator {
                 }
             } else {
                 // `zwlr_layer_surface_v1.set_keyboard_interactivity` is double-buffered until
-                // `wl_surface.commit`; coalesce rapid same-turn toggles to prevent socket EAGAIN.
+                // `wl_surface.commit`; coalesce rapid same-turn toggles to prevent socket EAGAIN
+                // and frame-sync stalls. `flush_pending_keyboard_modes` strictly drains `None`
+                // releases BEFORE `Exclusive` grabs on the next idle tick so sibling handoffs
+                // (e.g., Quick Deck -> Power Menu) never drop `Esc` focus.
                 self.pending_kb_modes.insert(key, (win.clone(), kb_mode));
             }
         }
         if !was_visible {
             win.set_visible(true);
-        }
-        if kb_mode == KeyboardMode::Exclusive && !was_visible {
-            win.present();
+            if kb_mode == KeyboardMode::Exclusive {
+                win.present();
+            }
         }
         win.queue_draw();
     }
@@ -172,10 +176,24 @@ impl ShellCoordinator {
             self.pending_kb_modes.clear();
             return;
         }
+        // Strictly release `KeyboardMode::None` BEFORE raising any surface to `OnDemand`/`Exclusive`
+        // so HashMap drain order can never strip keyboard focus from a newly opened overlay.
+        let mut releases = Vec::new();
+        let mut grabs = Vec::new();
         for (_key, (win, mode)) in self.pending_kb_modes.drain() {
+            if mode == KeyboardMode::None {
+                releases.push((win, mode));
+            } else {
+                grabs.push((win, mode));
+            }
+        }
+        for (win, mode) in releases.into_iter().chain(grabs) {
             if win.keyboard_mode() != mode {
                 win.set_keyboard_mode(mode);
                 if win.is_visible() {
+                    if mode == KeyboardMode::Exclusive && !win.is_active() {
+                        win.present();
+                    }
                     win.queue_draw();
                 }
             }
@@ -241,13 +259,15 @@ impl ShellCoordinator {
         keep_ns: &str,
     ) -> Vec<(&'static str, u64, gtk4::ApplicationWindow)> {
         self.rail.retire_active_popover();
+        self.rail_tooltip.hide_immediately();
         let mut unmaps = Vec::new();
-        let candidates: [(&'static str, gtk4::ApplicationWindow); 5] = [
+        let candidates: [(&'static str, gtk4::ApplicationWindow); 6] = [
             ("niridesk-omniray", self.omniray.window.clone()),
             ("niridesk-deck", self.quick_deck.window.clone()),
             ("niridesk-island", self.dynamic_island.window.clone()),
             ("niridesk-notifications", self.notif_drawer.window.clone()),
             ("niridesk-ai", self.ai_drawer.window.clone()),
+            ("niridesk-power", self.power.window.clone()),
         ];
         for (key, win) in candidates {
             if key == keep_ns || !self.open_interactive.remove(key) {
@@ -634,12 +654,13 @@ impl ShellCoordinator {
     /// Studio, without forcing an immediate swapchain unmap (`GDK_FRAME_PREPARING`).
     fn flush_retired_overlays_for_external_focus(&mut self) {
         self.flush_pending_keyboard_modes();
-        let overlay_windows: [(&'static str, gtk4::ApplicationWindow); 5] = [
+        let overlay_windows: [(&'static str, gtk4::ApplicationWindow); 6] = [
             ("niridesk-omniray", self.omniray.window.clone()),
             ("niridesk-deck", self.quick_deck.window.clone()),
             ("niridesk-island", self.dynamic_island.window.clone()),
             ("niridesk-notifications", self.notif_drawer.window.clone()),
             ("niridesk-ai", self.ai_drawer.window.clone()),
+            ("niridesk-power", self.power.window.clone()),
         ];
         for (key, win) in overlay_windows {
             if !self.is_surface_key_open(key)

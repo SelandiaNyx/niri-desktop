@@ -91,12 +91,15 @@ impl RailInputState {
                 Some(StageRailAction::ToggleMediaIsland)
             }
             (RailHitTarget::MediaCapsule, BTN_MIDDLE) => Some(StageRailAction::MediaPlayPause),
-            (RailHitTarget::TelemetryCpuGpuMem, BTN_LEFT | BTN_RIGHT) => {
-                Some(StageRailAction::OpenStudioCard {
-                    tab: "performance-gaming".to_string(),
-                    card_id: "perf-cockpit".to_string(),
-                })
-            }
+            (
+                RailHitTarget::TelemetryCpu
+                | RailHitTarget::TelemetryGpu
+                | RailHitTarget::TelemetryMem,
+                BTN_LEFT | BTN_RIGHT,
+            ) => Some(StageRailAction::OpenStudioCard {
+                tab: "performance-gaming".to_string(),
+                card_id: "perf-cockpit".to_string(),
+            }),
             (RailHitTarget::TelemetryNet, BTN_LEFT | BTN_RIGHT) => {
                 Some(StageRailAction::OpenStudioCard {
                     tab: "network-remote".to_string(),
@@ -159,8 +162,7 @@ impl RailInputState {
             }),
             (RailHitTarget::AiDrawer, BTN_LEFT) => Some(StageRailAction::OpenAiDrawer),
             (RailHitTarget::QuickDeck, BTN_LEFT) => Some(StageRailAction::OpenQuickDeck),
-            (RailHitTarget::QuickDeck, BTN_RIGHT) => Some(StageRailAction::CyclePerfMode),
-            (RailHitTarget::Power, BTN_LEFT) => Some(StageRailAction::OpenPowerMenu),
+            (RailHitTarget::QuickDeck, BTN_RIGHT) => Some(StageRailAction::OpenPowerMenu),
             _ => None,
         }
     }

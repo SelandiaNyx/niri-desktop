@@ -138,19 +138,15 @@ impl ShellCoordinator {
         let mut db_id = -1_i64;
         if decision.archive_to_drawer {
             if effective_ext_id.is_multiple_of(32)
-                && let Ok(existing) = self
+                && let Ok(removed_ext_ids) = self
                     .model
                     .store
-                    .list_notifications(MAX_ARCHIVED_NOTIFICATIONS + 32, false)
-                && existing.len() >= MAX_ARCHIVED_NOTIFICATIONS
+                    .prune_notifications_beyond(MAX_ARCHIVED_NOTIFICATIONS.saturating_sub(1))
             {
-                for stale in existing.into_iter().skip(MAX_ARCHIVED_NOTIFICATIONS - 1) {
-                    let _ = self.model.store.delete_notification(stale.id);
-                    if let Some(ext_id) = stale.external_id {
-                        self.model.ext_id_to_db_id.remove(&ext_id);
-                        self.model.active_dbus_ext_ids.remove(&ext_id);
-                        self.model.sync_tag_to_ext_id.retain(|_, v| *v != ext_id);
-                    }
+                for ext_id in removed_ext_ids {
+                    self.model.ext_id_to_db_id.remove(&ext_id);
+                    self.model.active_dbus_ext_ids.remove(&ext_id);
+                    self.model.sync_tag_to_ext_id.retain(|_, v| *v != ext_id);
                 }
             }
 

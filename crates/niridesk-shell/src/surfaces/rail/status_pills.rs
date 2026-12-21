@@ -28,6 +28,7 @@ use niridesk_sys::{
 };
 use tokio::sync::mpsc::UnboundedSender;
 
+use super::bundled_icons::{build_tinted_ai_robot_texture, build_tinted_deck_sliders_texture};
 use super::islands::RailIslandHost;
 use super::layout_reflow::RailCellDims;
 use super::set_accessible_tooltip;
@@ -110,8 +111,20 @@ pub(super) struct ControlsAndActionsSection {
     pub notif_badge_label: gtk4::Label,
     pub notif_icon: gtk4::Image,
     pub ai_btn: gtk4::Button,
+    pub ai_icon: gtk4::Image,
     pub deck_btn: gtk4::Button,
-    pub power_btn: gtk4::Button,
+    pub deck_icon: gtk4::Image,
+    bundled_icon_tint: Cell<Option<BundledIconTintKey>>,
+}
+
+/// Cache key preventing redundant SVG rasterization of bundled AI/Deck symbolic icons
+/// when theme ink/accent colors and active panel states have not changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BundledIconTintKey {
+    ink: (u8, u8, u8),
+    accent: (u8, u8, u8),
+    ai_open: bool,
+    deck_open: bool,
 }
 
 /// Resolve a clamped discrete volume scroll step (`±5%` per wheel notch) within
@@ -602,20 +615,59 @@ pub(super) fn build_controls_and_actions(
     actions_pod.set_halign(gtk4::Align::Center);
     actions_pod.set_valign(gtk4::Align::Center);
 
-    // Native AI Assistant Drawer trigger (`Mod+A`)
-    let ai_btn = build_surface_toggle_btn(
-        resolve_first_available_icon(&["sparkle-symbolic", "starred-symbolic"]),
-        ShellSurface::AiDrawer,
-        ui_tx,
-    );
+    // Native AI Assistant Drawer trigger (`Mod+A`) with bundled symbolic robot vector icon
+    let ai_icon = gtk4::Image::new();
+    ai_icon.set_pixel_size(16);
+    if let Some(tex) = build_tinted_ai_robot_texture(model.theme.roles.ink) {
+        ai_icon.set_paintable(Some(&tex));
+    }
+    let ai_btn = gtk4::Button::new();
+    ai_btn.add_css_class("nd-icon-btn");
+    ai_btn.set_cursor_from_name(Some("pointer"));
+    ai_btn.set_child(Some(&ai_icon));
+    {
+        let tx = ui_tx.clone();
+        ai_btn.connect_clicked(move |_| {
+            let _ = tx.send(UiEvent::Surface {
+                surface: ShellSurface::AiDrawer,
+                action: SurfaceAction::Toggle,
+            });
+        });
+    }
     actions_pod.append(&ai_btn);
 
-    // Quick Control Deck trigger (with discrete clamped `±5%` brightness scroll when available)
-    let deck_btn = build_surface_toggle_btn(
-        resolve_first_available_icon(&["view-grid-symbolic", "view-app-grid-symbolic"]),
-        ShellSurface::QuickDeck,
-        ui_tx,
-    );
+    // Quick Control Deck trigger (bundled dual-slider icon; left-click Deck, right-click Power Menu,
+    // scroll ±5% brightness when available)
+    let deck_icon = gtk4::Image::new();
+    deck_icon.set_pixel_size(16);
+    if let Some(tex) = build_tinted_deck_sliders_texture(model.theme.roles.ink) {
+        deck_icon.set_paintable(Some(&tex));
+    }
+    let deck_btn = gtk4::Button::new();
+    deck_btn.add_css_class("nd-icon-btn");
+    deck_btn.set_cursor_from_name(Some("pointer"));
+    deck_btn.set_child(Some(&deck_icon));
+    {
+        let tx = ui_tx.clone();
+        deck_btn.connect_clicked(move |_| {
+            let _ = tx.send(UiEvent::Surface {
+                surface: ShellSurface::QuickDeck,
+                action: SurfaceAction::Toggle,
+            });
+        });
+    }
+    {
+        let tx = ui_tx.clone();
+        let right = gtk4::GestureClick::new();
+        right.set_button(3);
+        right.connect_released(move |_, _, _, _| {
+            let _ = tx.send(UiEvent::Surface {
+                surface: ShellSurface::PowerMenu,
+                action: SurfaceAction::Toggle,
+            });
+        });
+        deck_btn.add_controller(right);
+    }
     {
         let tx = ui_tx.clone();
         let bright_state = Rc::clone(&brightness_state);
@@ -640,14 +692,6 @@ pub(super) fn build_controls_and_actions(
     }
     actions_pod.append(&deck_btn);
 
-    // Power overlay button
-    let power_btn = build_surface_toggle_btn(
-        "system-shutdown-symbolic",
-        ShellSurface::PowerMenu,
-        ui_tx,
-    );
-    actions_pod.append(&power_btn);
-
     ControlsAndActionsSection {
         controls_pod,
         actions_pod,
@@ -670,8 +714,10 @@ pub(super) fn build_controls_and_actions(
         notif_badge_label,
         notif_icon,
         ai_btn,
+        ai_icon,
         deck_btn,
-        power_btn,
+        deck_icon,
+        bundled_icon_tint: Cell::new(None),
     }
 }
 
@@ -1017,13 +1063,46 @@ impl ControlsAndActionsSection {
         self.wireless_batt_btn.set_visible(true);
     }
 
+    /// Retint the bundled symbolic AI Robot and Quick Deck icons when theme ink/open state changes.
+    pub fn sync_bundled_icons(&self, model: &ShellModel) {
+        let r = &model.theme.roles;
+        let ai_open = model
+            .snapshot
+            .open_surfaces
+            .iter()
+            .any(|s| s == "niridesk-ai");
+        let deck_open = model
+            .snapshot
+            .open_surfaces
+            .iter()
+            .any(|s| s == "niridesk-deck");
+        let key = BundledIconTintKey {
+            ink: (r.ink.r, r.ink.g, r.ink.b),
+            accent: (r.accent.r, r.accent.g, r.accent.b),
+            ai_open,
+            deck_open,
+        };
+        if self.bundled_icon_tint.replace(Some(key)) == Some(key) {
+            return;
+        }
+        let ai_tint = if ai_open { r.accent } else { r.ink };
+        let deck_tint = if deck_open { r.accent } else { r.ink };
+        if let Some(tex) = build_tinted_ai_robot_texture(ai_tint) {
+            self.ai_icon.set_paintable(Some(&tex));
+        }
+        if let Some(tex) = build_tinted_deck_sliders_texture(deck_tint) {
+            self.deck_icon.set_paintable(Some(&tex));
+        }
+    }
+
     /// Synchronize Volume, Network, Bluetooth, Wireless Battery, Perf Mode, Notifications,
-    /// and AI / Deck / Power action buttons from `model`.
+    /// and AI / Deck action buttons from `model`.
     pub fn sync_from_model(&self, model: &ShellModel, loc: UiLocale) {
         self.brightness_state.set((
             model.snapshot.brightness_percent,
             model.brightness_available,
         ));
+        self.sync_bundled_icons(model);
         self.sync_action_tooltips(model, loc);
         self.sync_volume_pill(model, loc);
         self.sync_network_pill(model, loc);
@@ -1048,28 +1127,24 @@ impl ControlsAndActionsSection {
         set_accessible_tooltip(&self.ai_btn, tr(loc, "AI 智能助手 (Mod+A)", "AI Assistant (Mod+A)"));
         let deck_tip = if model.brightness_available {
             match loc {
-                UiLocale::ZhCn => {
-                    format!("快捷控制舱 · 亮度 {}% · 滚轮调节", model.snapshot.brightness_percent)
-                }
-                UiLocale::EnUs => {
-                    format!(
-                        "Quick Control Deck · Brightness {}% · Scroll to adjust",
-                        model.snapshot.brightness_percent
-                    )
-                }
+                UiLocale::ZhCn => format!(
+                    "快捷控制舱 · 亮度 {}% · 滚轮调节 · 右键电源菜单",
+                    model.snapshot.brightness_percent
+                ),
+                UiLocale::EnUs => format!(
+                    "Quick Control Deck · Brightness {}% · Scroll · Right-click Power",
+                    model.snapshot.brightness_percent
+                ),
             }
         } else {
-            tr(loc, "快捷控制舱", "Quick Control Deck").to_string()
-        };
-        set_accessible_tooltip(&self.deck_btn, &deck_tip);
-        set_accessible_tooltip(
-            &self.power_btn,
             tr(
                 loc,
-                "电源控制面板 (Ctrl+Alt+Delete)",
-                "Power Menu (Ctrl+Alt+Delete)",
-            ),
-        );
+                "快捷控制舱 · 右键电源菜单",
+                "Quick Control Deck · Right-click Power",
+            )
+            .to_string()
+        };
+        set_accessible_tooltip(&self.deck_btn, &deck_tip);
     }
 
     fn sync_volume_pill(&self, model: &ShellModel, loc: UiLocale) {
@@ -1287,24 +1362,6 @@ impl ControlsAndActionsSection {
         };
         set_accessible_tooltip(&self.perf_btn, &perf_tip);
     }
-}
-
-fn build_surface_toggle_btn(
-    icon_name: &str,
-    surface: ShellSurface,
-    ui_tx: &UnboundedSender<UiEvent>,
-) -> gtk4::Button {
-    let btn = gtk4::Button::from_icon_name(icon_name);
-    btn.add_css_class("nd-icon-btn");
-    btn.set_cursor_from_name(Some("pointer"));
-    let tx = ui_tx.clone();
-    btn.connect_clicked(move |_| {
-        let _ = tx.send(UiEvent::Surface {
-            surface: surface.clone(),
-            action: SurfaceAction::Toggle,
-        });
-    });
-    btn
 }
 
 pub(super) fn render_recording_pill(

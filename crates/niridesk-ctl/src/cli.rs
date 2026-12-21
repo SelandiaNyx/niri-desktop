@@ -2010,7 +2010,7 @@ NiriDesk 原生桌面命令行控制器
   idle-toggle         切换 Wayland 空闲常亮唤醒锁 (Mod+Ctrl+I)
   wallpaper           切换壁纸、指定路径或重载壁纸显示参数 (Mod+Ctrl+T)
   reload              热重载桌面组件、主题配置与合成器规则 (Mod+Ctrl+R)
-  theme-reload        热重载 18 套 WCAG AAA 主题预设、停靠边缘、语言、透明度与字号缩放
+  theme-reload        热重载 19 套 WCAG AAA 主题预设、停靠边缘、语言、透明度与字号缩放
 
 会话、启动与诊断：
   lock            锁定会话或回退直调原生锁屏 (Mod+L)

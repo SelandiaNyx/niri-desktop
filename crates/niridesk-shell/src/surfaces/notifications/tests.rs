@@ -504,7 +504,11 @@ fn notification_filter_matches_app_summary_and_body_case_insensitively() {
     );
     assert_eq!(
         format_drawer_unread_label(UiLocale::ZhCn, 2, "", 2, 2),
-        "通知中心 · 2 未读"
+        "通知中心 · 共 2 条 · 2 未读"
+    );
+    assert_eq!(
+        format_drawer_unread_label(UiLocale::ZhCn, 0, "", 12, 12),
+        "通知中心 · 共 12 条"
     );
     assert_eq!(
         format_drawer_unread_label(UiLocale::EnUs, 0, "cargo", 1, 4),
@@ -514,6 +518,11 @@ fn notification_filter_matches_app_summary_and_body_case_insensitively() {
         format_drawer_unread_label(UiLocale::ZhCn, 0, "cargo", 1, 4),
         "匹配 1/4 · 0 未读"
     );
+}
+
+#[test]
+fn drawer_loads_all_notifications_beyond_legacy_24_cap() {
+    const { assert!(MAX_DRAWER_CARDS >= 500) };
 }
 
 #[test]

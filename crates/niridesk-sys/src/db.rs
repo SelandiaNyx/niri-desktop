@@ -628,6 +628,20 @@ pub struct ColorSwatchRow {
     pub picked_at_ms: i64,
 }
 
+/// Persistent calendar reminder / scheduled task row stored in SQLite WAL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarReminderRow {
+    pub id: i64,
+    /// Calendar date in `YYYY-MM-DD` format.
+    pub date_ymd: String,
+    /// Optional local reminder time in `HH:MM` 24-hour format (`None` = all-day task).
+    pub time_hhmm: Option<String>,
+    pub title: String,
+    pub done: bool,
+    pub notified: bool,
+    pub created_at_ms: i64,
+}
+
 impl AppFrecency {
     /// Compute time-decayed frecency score relative to `now_ms`.
     pub fn score(&self, now_ms: i64) -> f64 {
@@ -990,7 +1004,19 @@ impl StateStore {
                  rule_json TEXT NOT NULL
              );
              CREATE INDEX IF NOT EXISTS idx_notification_rules_pos
-                 ON notification_rules(position ASC);",
+                 ON notification_rules(position ASC);
+
+             CREATE TABLE IF NOT EXISTS calendar_reminders (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 date_ymd TEXT NOT NULL,
+                 time_hhmm TEXT,
+                 title TEXT NOT NULL,
+                 done INTEGER NOT NULL DEFAULT 0,
+                 notified INTEGER NOT NULL DEFAULT 0,
+                 created_at_ms INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_calendar_reminders_date
+                 ON calendar_reminders(date_ymd ASC, done ASC, time_hhmm ASC, id ASC);",
         )?;
 
         // Idempotent schema upgrade if `clipboard_entries` existed from an earlier schema without dimension/blob columns.
@@ -1629,6 +1655,207 @@ impl StateStore {
     /// Clear all stored notifications.
     pub fn clear_notifications(&self) -> Result<usize, StoreError> {
         Ok(self.conn.execute("DELETE FROM notifications", [])?)
+    }
+
+    /// Prune notifications older than the newest `max_keep` rows without loading notification
+    /// `body` text, returning deleted `external_id`s so callers can prune in-memory maps cheaply.
+    pub fn prune_notifications_beyond(&self, max_keep: usize) -> Result<Vec<u32>, StoreError> {
+        let keep = max_keep.max(1) as i64;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, external_id FROM notifications ORDER BY timestamp_ms DESC, id DESC LIMIT -1 OFFSET ?1",
+        )?;
+        let stale: Vec<(i64, Option<u32>)> = stmt
+            .query_map(params![keep], |row| {
+                let id: i64 = row.get(0)?;
+                let ext: Option<i64> = row.get(1)?;
+                Ok((id, ext.and_then(|v| u32::try_from(v).ok())))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        if stale.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut del_stmt = self
+            .conn
+            .prepare_cached("DELETE FROM notifications WHERE id = ?1")?;
+        let mut removed_ext_ids = Vec::new();
+        for (id, ext) in stale {
+            let _ = del_stmt.execute(params![id])?;
+            if let Some(ext_id) = ext {
+                removed_ext_ids.push(ext_id);
+            }
+        }
+        Ok(removed_ext_ids)
+    }
+
+    // ========================================================================
+    // Calendar Reminders & Scheduled Tasks (SQLite WAL)
+    // ========================================================================
+
+    /// Insert a new calendar reminder for `date_ymd` (`YYYY-MM-DD`) and optional `HH:MM` time.
+    pub fn add_calendar_reminder(
+        &self,
+        date_ymd: &str,
+        time_hhmm: Option<&str>,
+        title: &str,
+        now_ms: i64,
+    ) -> Result<i64, StoreError> {
+        let clean_title: String = title
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(120)
+            .collect();
+        if clean_title.is_empty() {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "reminder title cannot be empty",
+            )));
+        }
+        let clean_time = time_hhmm.and_then(|raw| {
+            let t = raw.trim();
+            if t.len() == 5 && t.as_bytes()[2] == b':' {
+                let hh: u8 = t[0..2].parse().ok()?;
+                let mm: u8 = t[3..5].parse().ok()?;
+                if hh < 24 && mm < 60 {
+                    return Some(format!("{hh:02}:{mm:02}"));
+                }
+            }
+            None
+        });
+        self.conn.execute(
+            "INSERT INTO calendar_reminders (date_ymd, time_hhmm, title, done, notified, created_at_ms)
+             VALUES (?1, ?2, ?3, 0, 0, ?4)",
+            params![date_ymd.trim(), clean_time, clean_title, now_ms],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// List all reminders for a single date (`YYYY-MM-DD`), undone first then chronological.
+    pub fn list_calendar_reminders_for_date(
+        &self,
+        date_ymd: &str,
+    ) -> Result<Vec<CalendarReminderRow>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, date_ymd, time_hhmm, title, done, notified, created_at_ms
+             FROM calendar_reminders
+             WHERE date_ymd = ?1
+             ORDER BY done ASC, COALESCE(time_hhmm, '99:99') ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![date_ymd.trim()], |row| {
+            Ok(CalendarReminderRow {
+                id: row.get(0)?,
+                date_ymd: row.get(1)?,
+                time_hhmm: row.get(2)?,
+                title: row.get(3)?,
+                done: row.get::<_, i64>(4)? != 0,
+                notified: row.get::<_, i64>(5)? != 0,
+                created_at_ms: row.get(6)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::from)
+    }
+
+    /// Summarize reminder counts per day-of-month (`day -> (pending_count, total_count)`) for `year`/`month`.
+    pub fn list_calendar_reminder_counts_for_month(
+        &self,
+        year: i32,
+        month: i32,
+    ) -> Result<HashMap<u8, (usize, usize)>, StoreError> {
+        let prefix = format!("{year:04}-{month:02}-%");
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT date_ymd,
+                    SUM(CASE WHEN done = 0 THEN 1 ELSE 0 END),
+                    COUNT(*)
+             FROM calendar_reminders
+             WHERE date_ymd LIKE ?1
+             GROUP BY date_ymd",
+        )?;
+        let mut map = HashMap::new();
+        let mut rows = stmt.query(params![prefix])?;
+        while let Some(row) = rows.next()? {
+            let ymd: String = row.get(0)?;
+            if let Some(day_str) = ymd.rsplit('-').next()
+                && let Ok(day) = day_str.parse::<u8>()
+            {
+                let pending = row.get::<_, i64>(1)?.max(0) as usize;
+                let total = row.get::<_, i64>(2)?.max(0) as usize;
+                map.insert(day, (pending, total));
+            }
+        }
+        Ok(map)
+    }
+
+    /// Toggle completion state for calendar reminder `id`; returns the new `done` state.
+    pub fn toggle_calendar_reminder_done(&self, id: i64) -> Result<Option<bool>, StoreError> {
+        let current: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT done FROM calendar_reminders WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(cur) = current else {
+            return Ok(None);
+        };
+        let next = if cur == 0 { 1_i64 } else { 0_i64 };
+        self.conn.execute(
+            "UPDATE calendar_reminders SET done = ?1 WHERE id = ?2",
+            params![next, id],
+        )?;
+        Ok(Some(next != 0))
+    }
+
+    /// Delete a calendar reminder by SQLite `id`.
+    pub fn delete_calendar_reminder(&self, id: i64) -> Result<bool, StoreError> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM calendar_reminders WHERE id = ?1", params![id])?;
+        Ok(changed > 0)
+    }
+
+    /// Atomically claim unnotified, incomplete reminders due on `today_ymd` at or before `now_hhmm`
+    /// (timed reminders trigger when `time_hhmm <= now_hhmm`; all-day reminders trigger from `09:00`).
+    pub fn claim_due_calendar_reminders(
+        &self,
+        today_ymd: &str,
+        now_hhmm: &str,
+    ) -> Result<Vec<CalendarReminderRow>, StoreError> {
+        let tx = self.begin_immediate()?;
+        let due: Vec<CalendarReminderRow> = {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT id, date_ymd, time_hhmm, title, done, notified, created_at_ms
+                 FROM calendar_reminders
+                 WHERE date_ymd = ?1
+                   AND done = 0
+                   AND notified = 0
+                   AND (
+                       (time_hhmm IS NOT NULL AND time_hhmm <= ?2)
+                       OR (time_hhmm IS NULL AND ?2 >= '09:00')
+                   )
+                 ORDER BY COALESCE(time_hhmm, '09:00') ASC, id ASC",
+            )?;
+            let rows = stmt.query_map(params![today_ymd, now_hhmm], |row| {
+                Ok(CalendarReminderRow {
+                    id: row.get(0)?,
+                    date_ymd: row.get(1)?,
+                    time_hhmm: row.get(2)?,
+                    title: row.get(3)?,
+                    done: row.get::<_, i64>(4)? != 0,
+                    notified: row.get::<_, i64>(5)? != 0,
+                    created_at_ms: row.get(6)?,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for item in &due {
+            self.conn.execute(
+                "UPDATE calendar_reminders SET notified = 1 WHERE id = ?1",
+                params![item.id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(due)
     }
 
     /// Increment launch counter and update last-launched timestamp for `desktop_id`.
@@ -2526,5 +2753,50 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn calendar_reminders_crud_month_counts_and_due_claiming() {
+        let store = StateStore::open_in_memory().unwrap();
+        let id1 = store
+            .add_calendar_reminder("2026-12-20", Some("08:30"), "妈妈农历生日", 1_000)
+            .unwrap();
+        let id2 = store
+            .add_calendar_reminder("2026-12-20", Some("19:00"), "晚间健身", 2_000)
+            .unwrap();
+        let id3 = store
+            .add_calendar_reminder("2026-12-20", None, "买鲜花", 3_000)
+            .unwrap();
+        assert!(store.add_calendar_reminder("2026-12-20", None, "   ", 4_000).is_err());
+
+        let day_list = store.list_calendar_reminders_for_date("2026-12-20").unwrap();
+        assert_eq!(day_list.len(), 3);
+        assert_eq!(day_list[0].id, id1);
+        assert_eq!(day_list[1].id, id2);
+        assert_eq!(day_list[2].id, id3);
+
+        let counts = store.list_calendar_reminder_counts_for_month(2026, 12).unwrap();
+        assert_eq!(counts.get(&20), Some(&(3, 3)));
+
+        // At 08:45 only 08:30 timed reminder is due (all-day starts at 09:00).
+        let due1 = store.claim_due_calendar_reminders("2026-12-20", "08:45").unwrap();
+        assert_eq!(due1.len(), 1);
+        assert_eq!(due1[0].id, id1);
+        // Second call at same minute must NOT re-fire.
+        assert!(store.claim_due_calendar_reminders("2026-12-20", "08:45").unwrap().is_empty());
+
+        // At 09:05 the all-day reminder fires; 19:00 still waits.
+        let due2 = store.claim_due_calendar_reminders("2026-12-20", "09:05").unwrap();
+        assert_eq!(due2.len(), 1);
+        assert_eq!(due2[0].id, id3);
+
+        // Toggle done updates month pending count.
+        assert_eq!(store.toggle_calendar_reminder_done(id2).unwrap(), Some(true));
+        let counts2 = store.list_calendar_reminder_counts_for_month(2026, 12).unwrap();
+        assert_eq!(counts2.get(&20), Some(&(2, 3)));
+
+        // Delete works cleanly.
+        assert!(store.delete_calendar_reminder(id1).unwrap());
+        assert_eq!(store.list_calendar_reminders_for_date("2026-12-20").unwrap().len(), 2);
     }
 }

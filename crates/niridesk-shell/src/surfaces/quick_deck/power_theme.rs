@@ -102,10 +102,9 @@ impl DeckHeader {
         {
             let tx = ui_tx.clone();
             pwr_btn.connect_clicked(move |_| {
-                let _ = tx.send(UiEvent::Surface {
-                    surface: ShellSurface::QuickDeck,
-                    action: SurfaceAction::Close,
-                });
+                // `set_surface_visibility(PowerMenu, Open)` atomically closes sibling overlays
+                // (including `QuickDeck`) and releases their `Exclusive` grab BEFORE presenting
+                // `PowerMenu`, avoiding double-event keyboard focus races on Niri.
                 let _ = tx.send(UiEvent::Surface {
                     surface: ShellSurface::PowerMenu,
                     action: SurfaceAction::Open,

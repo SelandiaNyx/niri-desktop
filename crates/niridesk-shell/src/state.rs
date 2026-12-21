@@ -358,6 +358,23 @@ pub enum UiEvent {
     MarkAllNotificationsRead,
     ClearAllNotifications,
 
+    // Calendar Reminders (persisted in SQLite `calendar_reminders`)
+    AddCalendarReminder {
+        date_ymd: String,
+        time_hhmm: Option<String>,
+        title: String,
+    },
+    ToggleCalendarReminder(i64),
+    DeleteCalendarReminder(i64),
+    RefreshCalendarReminders,
+
+    // Stage optical rail hover tooltip updates
+    StageRailHoverChanged {
+        target: Option<String>,
+        anchor_x: i32,
+        anchor_y: i32,
+    },
+
     // Native SNI System Tray & DBusMenu
     TrayActivate {
         registered_id: String,

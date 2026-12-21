@@ -237,7 +237,7 @@ async fn stage5_spatial_glass_v2_matrix_recovers_hidden_rail_and_restores_state(
     );
     assert_eq!(out.edges_seen.len(), 4);
     assert_eq!(out.locales_seen.len(), 2);
-    assert_eq!(out.presets_seen.len(), 18);
+    assert_eq!(out.presets_seen.len(), 19);
     assert_eq!(out.profiles_seen.len(), 3);
 
     // Verify exact restoration of pre-Stage-5 state.

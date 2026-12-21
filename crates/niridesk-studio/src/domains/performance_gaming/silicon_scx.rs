@@ -83,6 +83,25 @@ pub fn scx_pill_label(choice: ScxSchedulerChoice, loc: UiLocale) -> &'static str
     }
 }
 
+/// Compact human-readable badge text from a raw kernel `sched_ext` `ops` identifier such as
+/// `"lavd_1.1.5_x86_64_unknown_linux_gnu"` -> `"scx_lavd 1.1.5"` (preserving full string in tooltip).
+fn format_scx_ops_short(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<&str> = trimmed.split('_').collect();
+    if parts.len() >= 2 && parts[1].chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        let name = if parts[0].starts_with("scx") {
+            parts[0].to_string()
+        } else {
+            format!("scx_{}", parts[0])
+        };
+        return format!("{name} {}", parts[1]);
+    }
+    trimmed.to_string()
+}
+
 /// Compact segmented-button label (`EEVDF` / `scx_lavd` / `scx_bpfland` / `scx_rusty` / `scx_flash`);
 /// full description is shown in tooltips and the caption line below.
 fn scx_short_label(choice: ScxSchedulerChoice) -> &'static str {
@@ -682,7 +701,10 @@ pub fn build_scx_silicon_card(
             if let Some(ref ops) = scx.active_ops
                 && !ops.trim().is_empty()
             {
-                scx_ops_b.set_text(ops.trim());
+                let raw = ops.trim();
+                let compact = format_scx_ops_short(raw);
+                scx_ops_b.set_text(&compact);
+                scx_ops_b.set_tooltip_text(Some(raw));
                 scx_ops_b.set_visible(true);
             } else {
                 scx_ops_b.set_visible(false);

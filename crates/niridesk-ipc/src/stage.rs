@@ -40,9 +40,14 @@ pub const MAX_STAGE_IPC_LINE_BYTES: usize = 64 * 1024;
 /// Default backdrop hex color used when letterboxing or invalid hex colors are supplied.
 pub const DEFAULT_STAGE_BG_COLOR: &str = "#0c1117";
 
-/// Maximum physical edge dimension (in pixels) permitted for a hash-cached SNI tray icon upload.
-/// At `64×64×4 = 16,384 B` raw RGBA8 (~21.8 KiB base64), every upload stays well under `MAX_STAGE_IPC_LINE_BYTES`.
-pub const MAX_STAGE_TRAY_ICON_PX: u16 = 64;
+/// Maximum physical edge dimension (in pixels) permitted for a hash-cached icon upload.
+/// Combined with [`MAX_STAGE_ICON_PIXELS`] (`8,192` px -> `32 KiB` RGBA8, ~`43.7 KiB` base64),
+/// supports both square HiDPI tray/symbolic icons (`<= 64×64`) and wide 2:1 brand emblems
+/// (`<= 128×64`) while staying strictly below [`MAX_STAGE_IPC_LINE_BYTES`].
+pub const MAX_STAGE_TRAY_ICON_PX: u16 = 128;
+
+/// Hard safety cap on total `width × height` pixel area per uploaded icon (`32 KiB` raw RGBA8).
+pub const MAX_STAGE_ICON_PIXELS: usize = 8192;
 
 /// Maximum number of workspaces synced onto the Stage optical rail.
 pub const MAX_STAGE_RAIL_WORKSPACES: usize = 12;
@@ -137,10 +142,14 @@ pub fn encode_rgba_base64(bytes: &[u8]) -> String {
 
 /// Decode and validate a base64-encoded RGBA8 tray icon payload strictly matching `width × height × 4`.
 pub fn decode_rgba_base64(b64: &str, width: u16, height: u16) -> Result<Vec<u8>, String> {
-    if width == 0 || height == 0 || width > MAX_STAGE_TRAY_ICON_PX || height > MAX_STAGE_TRAY_ICON_PX
+    if width == 0
+        || height == 0
+        || width > MAX_STAGE_TRAY_ICON_PX
+        || height > MAX_STAGE_TRAY_ICON_PX
+        || usize::from(width) * usize::from(height) > MAX_STAGE_ICON_PIXELS
     {
         return Err(format!(
-            "tray icon dimensions {width}x{height} out of bounds (1..={MAX_STAGE_TRAY_ICON_PX})"
+            "tray icon dimensions {width}x{height} out of bounds (1..={MAX_STAGE_TRAY_ICON_PX}, area <= {MAX_STAGE_ICON_PIXELS})"
         ));
     }
     let expected_len = usize::from(width) * usize::from(height) * 4;
@@ -594,15 +603,30 @@ pub struct StageRailState {
     pub show_telemetry: bool,
     #[serde(default)]
     pub cpu_pct: u8,
+    /// Optional rounded CPU package temperature in °C (`None` when sensor absent).
+    #[serde(default)]
+    pub cpu_temp_c: Option<i16>,
     #[serde(default)]
     pub gpu_pct: u8,
+    /// Optional rounded primary GPU temperature in °C (`None` when sensor absent).
+    #[serde(default)]
+    pub gpu_temp_c: Option<i16>,
     #[serde(default)]
     pub mem_pct: u8,
+    /// Optional rounded DIMM/memory temperature in °C (`spd5118`/`jc42`; `None` when sensor absent).
+    #[serde(default)]
+    pub mem_temp_c: Option<i16>,
     #[serde(default)]
     pub net_pct: u8,
-    /// Compact formatted throughput label matching GTK4 Spatial Rail (e.g. `"0K"`, `"2.4M"`).
+    /// Compact formatted peak throughput label (e.g. `"0K"`, `"2.4M"`).
     #[serde(default)]
     pub net_label: Option<String>,
+    /// Compact formatted download throughput label (e.g. `"1.8M"`).
+    #[serde(default)]
+    pub net_rx_label: Option<String>,
+    /// Compact formatted upload throughput label (e.g. `"320K"`).
+    #[serde(default)]
+    pub net_tx_label: Option<String>,
     #[serde(default)]
     pub tray_items: Vec<StageRailTrayItem>,
     #[serde(default)]
@@ -666,10 +690,15 @@ impl Default for StageRailState {
             media_island_open: false,
             show_telemetry: true,
             cpu_pct: 0,
+            cpu_temp_c: None,
             gpu_pct: 0,
+            gpu_temp_c: None,
             mem_pct: 0,
+            mem_temp_c: None,
             net_pct: 0,
             net_label: None,
+            net_rx_label: None,
+            net_tx_label: None,
             tray_items: Vec::new(),
             tray_total_count: 0,
             volume_pct: 50,
@@ -813,11 +842,24 @@ impl StageRailState {
             media_island_open: self.media_island_open,
             show_telemetry: self.show_telemetry,
             cpu_pct: self.cpu_pct.min(100),
+            cpu_temp_c: self.cpu_temp_c.map(|t| t.clamp(-40, 150)),
             gpu_pct: self.gpu_pct.min(100),
+            gpu_temp_c: self.gpu_temp_c.map(|t| t.clamp(-40, 150)),
             mem_pct: self.mem_pct.min(100),
+            mem_temp_c: self.mem_temp_c.map(|t| t.clamp(-40, 150)),
             net_pct: self.net_pct.min(100),
             net_label: self
                 .net_label
+                .as_deref()
+                .map(|s| sanitize_label(s, 12))
+                .filter(|s| !s.is_empty()),
+            net_rx_label: self
+                .net_rx_label
+                .as_deref()
+                .map(|s| sanitize_label(s, 12))
+                .filter(|s| !s.is_empty()),
+            net_tx_label: self
+                .net_tx_label
                 .as_deref()
                 .map(|s| sanitize_label(s, 12))
                 .filter(|s| !s.is_empty()),
@@ -870,6 +912,15 @@ pub enum StageRailAction {
     StepBrightness { delta_pct: i8 },
     ToggleMute,
     CyclePerfMode,
+    /// Pointer hover entered/moved to a rail hit target (or left the rail when `target` is `None`).
+    HoverTargetChanged {
+        #[serde(default)]
+        target: Option<String>,
+        #[serde(default)]
+        anchor_x: i32,
+        #[serde(default)]
+        anchor_y: i32,
+    },
     ActivateTrayItem { item_id: String, x: i32, y: i32 },
     ContextMenuTrayItem { item_id: String, x: i32, y: i32 },
 }
@@ -1083,10 +1134,15 @@ mod tests {
                     media_island_open: true,
                     show_telemetry: true,
                     cpu_pct: 22,
+                    cpu_temp_c: Some(46),
                     gpu_pct: 14,
+                    gpu_temp_c: Some(41),
                     mem_pct: 41,
+                    mem_temp_c: Some(32),
                     net_pct: 5,
                     net_label: Some("1.2M".to_string()),
+                    net_rx_label: Some("1.2M".to_string()),
+                    net_tx_label: Some("180K".to_string()),
                     tray_items: vec![StageRailTrayItem {
                         item_id: ":1.42/StatusNotifierItem".to_string(),
                         label: "Fcitx5".to_string(),

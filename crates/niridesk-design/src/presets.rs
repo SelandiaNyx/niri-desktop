@@ -1,4 +1,4 @@
-//! Static catalog of 18 curated dual-polarity (`dark` / `light`) `DesignPreset` definitions.
+//! Static catalog of 19 curated dual-polarity (`dark` / `light`) `DesignPreset` definitions.
 //!
 //! Exposes `PRESETS`, `default_preset`, `all_presets`, and `find_preset` (supporting legacy aliases),
 //! pairing `CornerProfile`, `ElevationTokens`, `TypographyPairing`, and `RawPalette` seeds.
@@ -95,6 +95,25 @@ const ELEV_CYBER_BLUR: ElevationTokens = ElevationTokens {
     hairline_strong_alpha: 0.31,
 };
 
+/// Calm, low-glare matte Material 3 elevation calibrated for `dusk_material` (`暮岚星蓝`):
+/// high-clarity near-opaque Studio/card surfaces with minimal frosted noise and gentle drop shadows.
+const ELEV_MATERIAL_DUSK: ElevationTokens = ElevationTokens {
+    rail_opacity: 0.90,
+    deck_opacity: 0.93,
+    studio_opacity: 0.98,
+    osd_opacity: 0.93,
+    terminal_opacity: 0.94,
+    shadow_blur_px: 26,
+    shadow_spread_px: 0,
+    shadow_offset_y_px: 8,
+    shadow_alpha: 0.36,
+    niri_blur_enabled: true,
+    niri_xray: true,
+    niri_noise: 0.008,
+    hairline_alpha: 0.13,
+    hairline_strong_alpha: 0.26,
+};
+
 const TYPO_ARCHITECTURAL: TypographyPairing = TypographyPairing {
     ui_sans_family: "Adwaita Sans",
     cjk_fallback_family: "Noto Sans CJK SC",
@@ -147,8 +166,8 @@ const TYPO_HUD: TypographyPairing = TypographyPairing {
     overline_tracking_px: 1.3,
 };
 
-/// 18 curated WCAG AAA (`>= 7.0:1`) architectural, tactile, and technical-HUD presets.
-pub const PRESETS: [DesignPreset; 18] = [
+/// 19 curated WCAG AAA (`>= 7.0:1`) architectural, tactile, material-dusk, and technical-HUD presets.
+pub const PRESETS: [DesignPreset; 19] = [
     // 1. niridesk_architectural
     DesignPreset {
         id: "niridesk_architectural",
@@ -815,6 +834,43 @@ pub const PRESETS: [DesignPreset; 18] = [
             error: Rgb::hex("#b91c1c"),
         },
     },
+    // 19. dusk_material
+    DesignPreset {
+        id: "dusk_material",
+        label_en: "Dusk Material",
+        label_zh: "暮岚星蓝",
+        tagline_en: "Calm matte twilight slate surfaces with soft periwinkle accents and pastel semantics.",
+        tagline_zh: "低噪哑光暮色灰蓝表面搭配矢车菊星蓝强调色与柔和粉彩语义色。",
+        corner_profile: CornerProfile::SoftTactile,
+        elevation: ELEV_MATERIAL_DUSK,
+        typography: TYPO_TACTILE,
+        dark: RawPalette {
+            background: Rgb::hex("#171a24"),
+            surface: Rgb::hex("#1e2230"),
+            surface_raised: Rgb::hex("#282d3f"),
+            surface_sunken: Rgb::hex("#11141c"),
+            ink: Rgb::hex("#eef1fa"),
+            muted: Rgb::hex("#a9b3cf"),
+            accent: Rgb::hex("#8fa8f8"),
+            secondary: Rgb::hex("#8bd5ca"),
+            success: Rgb::hex("#94e2b5"),
+            warning: Rgb::hex("#f5c28b"),
+            error: Rgb::hex("#f38ba8"),
+        },
+        light: RawPalette {
+            background: Rgb::hex("#edf0f8"),
+            surface: Rgb::hex("#f7f9fd"),
+            surface_raised: Rgb::hex("#e2e7f4"),
+            surface_sunken: Rgb::hex("#e4e8f2"),
+            ink: Rgb::hex("#191d2b"),
+            muted: Rgb::hex("#454d66"),
+            accent: Rgb::hex("#3f56bd"),
+            secondary: Rgb::hex("#0f766e"),
+            success: Rgb::hex("#16794b"),
+            warning: Rgb::hex("#925400"),
+            error: Rgb::hex("#be123c"),
+        },
+    },
 ];
 
 /// Return the default architectural preset (`niridesk_architectural`).
@@ -822,7 +878,7 @@ pub const fn default_preset() -> &'static DesignPreset {
     &PRESETS[0]
 }
 
-/// Return all 18 curated WCAG AAA design presets.
+/// Return all 19 curated WCAG AAA design presets.
 pub const fn all_presets() -> &'static [DesignPreset] {
     &PRESETS
 }
@@ -852,6 +908,7 @@ pub fn find_preset(id_or_alias: &str) -> Option<&'static DesignPreset> {
         "gruvbox" | "paper" => "gruvbox_paper",
         "forest" | "emerald" => "emerald_forest",
         "amber" | "forge" => "amber_forge",
+        "dusk" | "material" | "dms" | "periwinkle" | "dusk_periwinkle" => "dusk_material",
         other => other,
     };
     PRESETS.iter().find(|p| p.id == canonical)

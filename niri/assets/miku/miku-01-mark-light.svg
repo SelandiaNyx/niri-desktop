@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20" viewBox="0 0 40 20">
+  <!-- Light-mode variant: solid #C21872 + white "01" and high-contrast #0B746E teal "39" (>=4.5:1) -->
+  <path d="M3 1h18v18H3a2 2 0 0 1-2-2V3a2 2 0 0 1 2-2z" fill="#C21872"/>
+  <g fill="none" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="6" y="5" width="5" height="10" rx="2.5"/>
+    <path d="M13.6 7.1L15.8 5v10"/>
+  </g>
+  <path d="M21 1.6h16a1.4 1.4 0 0 1 1.4 1.4v14a1.4 1.4 0 0 1-1.4 1.4H21z"
+        fill="#0B746E" fill-opacity="0.12" stroke="#0B746E" stroke-width="1.2"/>
+  <g fill="none" stroke="#0B746E" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M24.5 6h2.5a2 2 0 0 1 0 4h-1.5m1.5 0a2 2 0 0 1 0 4h-2.5"/>
+    <path d="M35 8.2a2.2 2.2 0 1 1-4.4 0a2.2 2.2 0 1 1 4.4 0v3.6a2.2 2.2 0 0 1-2.2 2.2h-1.6"/>
+  </g>
+</svg>

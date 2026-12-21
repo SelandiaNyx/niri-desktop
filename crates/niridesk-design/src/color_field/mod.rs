@@ -1006,8 +1006,8 @@ mod tests {
             }
         }
 
-        // Static 18 presets remain untouched.
-        assert_eq!(all_presets().len(), 18);
+        // Static 19 presets remain untouched.
+        assert_eq!(all_presets().len(), 19);
     }
 
     #[test]

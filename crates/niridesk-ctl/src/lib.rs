@@ -1064,8 +1064,8 @@ mod tests {
             "Stage 4 must fuzz 50+ clipboard payloads"
         );
         assert!(
-            report.stages[4].operations >= 36,
-            "Stage 5 must run 36+ theme/dock/locale hot-swaps"
+            report.stages[4].operations >= 38,
+            "Stage 5 must run 38+ theme/dock/locale hot-swaps"
         );
         assert_eq!(
             report.dock_edges_exercised.len(),
@@ -1094,8 +1094,8 @@ mod tests {
         );
         assert_eq!(
             report.presets_exercised.len(),
-            18,
-            "all 18 WCAG AAA presets must be exercised"
+            19,
+            "all 19 WCAG AAA presets must be exercised"
         );
         assert_eq!(
             report.corner_profiles_exercised.len(),

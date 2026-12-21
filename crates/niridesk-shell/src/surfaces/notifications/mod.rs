@@ -22,6 +22,7 @@
 //! - `Ctrl+F`: focus filter entry
 //! - `Escape`: clear filter if active, otherwise close drawer.
 
+pub(crate) mod calendar_panel;
 pub(crate) mod dnd_schedule;
 pub(crate) mod grouping;
 pub(crate) mod otp_extract;
@@ -45,16 +46,14 @@ use niridesk_sys::system_ops::notification_rules::silence_app_default;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::notifications_dbus::NotificationCloseReason;
-use crate::state::{
-    ShellModel, UiEvent, build_month_calendar_grid, days_in_month, format_unix_hhmm, iso_weekday,
-    local_clock_parts, month_en_short, step_calendar_day, step_year_month, weekday_short,
-};
+use crate::state::{ShellModel, UiEvent, format_unix_hhmm};
 use crate::surfaces::{
     FlyoutKind, anchor_flyout_for_kind, animate_revealer_close, animate_revealer_open,
     clear_box_children, init_layer_window, install_reliable_focus_grab,
     notification_bell_icon_name, trigger_reliable_focus_grab,
 };
 
+use self::calendar_panel::CalendarPanel;
 use self::dnd_schedule::{DndScheduleController, DndSnoozePreset, format_quiet_window};
 use self::grouping::{
     DisplayEntry, NotificationGroup, flatten_grouped_entries, group_notifications_by_app,
@@ -62,7 +61,9 @@ use self::grouping::{
 };
 pub(crate) use self::otp_extract::extract_otp_code;
 
-const MAX_DRAWER_CARDS: usize = 24;
+/// Load the full retained notification history into the scrollable viewport so dismissing a card
+/// never causes hidden older records to back-fill ("越删越多").
+const MAX_DRAWER_CARDS: usize = niridesk_sys::MAX_NOTIFICATION_ENTRIES;
 
 #[derive(Debug, Clone)]
 enum SelectableItem {
@@ -110,15 +111,9 @@ pub struct NotificationDrawerSurface {
     pub window: gtk4::ApplicationWindow,
     drawer_revealer: gtk4::Revealer,
     anim_gen: Rc<Cell<u64>>,
-    cal_title_label: gtk4::Label,
-    cal_selected_label: gtk4::Label,
-    prev_m_btn: gtk4::Button,
-    today_btn: gtk4::Button,
-    next_m_btn: gtk4::Button,
+    calendar: CalendarPanel,
+    #[cfg(test)]
     cal_grid: gtk4::Grid,
-    view_year: Rc<Cell<i32>>,
-    view_month: Rc<Cell<i32>>,
-    selected_day: Rc<Cell<u8>>,
     dnd_btn: gtk4::Button,
     snooze_label: gtk4::Label,
     snooze_buttons: Vec<(DndSnoozePreset, gtk4::Button)>,
@@ -135,7 +130,6 @@ pub struct NotificationDrawerSurface {
     last_unread_count: Rc<Cell<u32>>,
     scroller: gtk4::ScrolledWindow,
     render_ctx: DrawerRenderCtx,
-    cal_sig: Rc<Cell<u64>>,
     header_loc_dnd: Cell<Option<(UiLocale, bool)>>,
     last_unread: Cell<Option<u32>>,
     prewarm_active: Rc<Cell<bool>>,
@@ -171,7 +165,6 @@ impl NotificationDrawerSurface {
         );
 
         let locale = Rc::new(Cell::new(loc));
-        let cal_sig = Rc::new(Cell::new(0_u64));
         let pending_focus = Rc::new(Cell::new(false));
         let had_active_focus = Rc::new(Cell::new(false));
         let last_dnd_enabled = Rc::new(Cell::new(model.snapshot.dnd_enabled));
@@ -195,51 +188,17 @@ impl NotificationDrawerSurface {
         drawer.set_margin_end(0);
 
         // ---------------------------------------------------------------------
-        // 1. Interactive Month Calendar Header Card
+        // 1. Modular Chinese Lunar Calendar & Inline Scheduled Reminders Card
         // ---------------------------------------------------------------------
-        let (init_y, init_m, init_d, _init_dow, _, _) = local_clock_parts();
-        let view_year = Rc::new(Cell::new(init_y));
-        let view_month = Rc::new(Cell::new(init_m));
-        let selected_day = Rc::new(Cell::new(init_d as u8));
-
-        let cal_card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-        cal_card.add_css_class("nd-bento-card");
-
-        let cal_nav = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        let cal_title_label = gtk4::Label::new(None);
-        cal_title_label.add_css_class("nd-section-title");
-        cal_title_label.add_css_class("nd-tabular");
-        cal_title_label.set_hexpand(true);
-        cal_title_label.set_halign(gtk4::Align::Start);
-
-        let prev_m_btn = gtk4::Button::from_icon_name("go-previous-symbolic");
-        prev_m_btn.add_css_class("nd-icon-btn");
-        prev_m_btn.set_cursor_from_name(Some("pointer"));
-        let today_btn = gtk4::Button::with_label(tr(loc, "今天", "Today"));
-        today_btn.add_css_class("nd-chip");
-        today_btn.set_cursor_from_name(Some("pointer"));
-        let next_m_btn = gtk4::Button::from_icon_name("go-next-symbolic");
-        next_m_btn.add_css_class("nd-icon-btn");
-        next_m_btn.set_cursor_from_name(Some("pointer"));
-
-        cal_nav.append(&cal_title_label);
-        cal_nav.append(&prev_m_btn);
-        cal_nav.append(&today_btn);
-        cal_nav.append(&next_m_btn);
-        cal_card.append(&cal_nav);
-
-        let cal_selected_label = gtk4::Label::new(None);
-        cal_selected_label.add_css_class("nd-caption");
-        cal_selected_label.add_css_class("nd-tabular");
-        cal_selected_label.set_halign(gtk4::Align::Start);
-        cal_card.append(&cal_selected_label);
-
-        let cal_grid = gtk4::Grid::new();
-        cal_grid.set_column_homogeneous(true);
-        cal_grid.set_column_spacing(2);
-        cal_grid.set_row_spacing(2);
-        cal_card.append(&cal_grid);
-        drawer.append(&cal_card);
+        let calendar = CalendarPanel::new(
+            loc,
+            model.theme.reduced_motion,
+            Rc::clone(&locale),
+            ui_tx.clone(),
+        );
+        #[cfg(test)]
+        let cal_grid = calendar.cal_grid.clone();
+        drawer.append(&calendar.card);
 
         // ---------------------------------------------------------------------
         // 2. Notification Controls Bar (`勿扰模式`, `全部已读`, `清空`)
@@ -486,61 +445,6 @@ impl NotificationDrawerSurface {
             });
         }
 
-        // Wire calendar navigation buttons
-        {
-            let vy = Rc::clone(&view_year);
-            let vm = Rc::clone(&view_month);
-            let sd = Rc::clone(&selected_day);
-            let loc_ref = Rc::clone(&locale);
-            let cs = Rc::clone(&cal_sig);
-            let grid = cal_grid.clone();
-            let title = cal_title_label.clone();
-            let sub = cal_selected_label.clone();
-            prev_m_btn.connect_clicked(move |_| {
-                let (ny, nm) = step_year_month(vy.get(), vm.get(), -1);
-                vy.set(ny);
-                vm.set(nm);
-                let max_d = days_in_month(ny, nm);
-                sd.set(sd.get().min(max_d).max(1));
-                populate_calendar_grid(&grid, &title, &sub, &vy, &vm, &sd, &loc_ref, &cs);
-            });
-        }
-        {
-            let vy = Rc::clone(&view_year);
-            let vm = Rc::clone(&view_month);
-            let sd = Rc::clone(&selected_day);
-            let loc_ref = Rc::clone(&locale);
-            let cs = Rc::clone(&cal_sig);
-            let grid = cal_grid.clone();
-            let title = cal_title_label.clone();
-            let sub = cal_selected_label.clone();
-            next_m_btn.connect_clicked(move |_| {
-                let (ny, nm) = step_year_month(vy.get(), vm.get(), 1);
-                vy.set(ny);
-                vm.set(nm);
-                let max_d = days_in_month(ny, nm);
-                sd.set(sd.get().min(max_d).max(1));
-                populate_calendar_grid(&grid, &title, &sub, &vy, &vm, &sd, &loc_ref, &cs);
-            });
-        }
-        {
-            let vy = Rc::clone(&view_year);
-            let vm = Rc::clone(&view_month);
-            let sd = Rc::clone(&selected_day);
-            let loc_ref = Rc::clone(&locale);
-            let cs = Rc::clone(&cal_sig);
-            let grid = cal_grid.clone();
-            let title = cal_title_label.clone();
-            let sub = cal_selected_label.clone();
-            today_btn.connect_clicked(move |_| {
-                let (ty, tm, td, _, _, _) = local_clock_parts();
-                vy.set(ty);
-                vm.set(tm);
-                sd.set(td as u8);
-                populate_calendar_grid(&grid, &title, &sub, &vy, &vm, &sd, &loc_ref, &cs);
-            });
-        }
-
         let render_ctx = DrawerRenderCtx {
             cards_box,
             card_widgets: Rc::new(RefCell::new(Vec::new())),
@@ -559,14 +463,7 @@ impl NotificationDrawerSurface {
 
         // Full Capture-phase keyboard navigation (`Mod+N`)
         {
-            let vy = Rc::clone(&view_year);
-            let vm = Rc::clone(&view_month);
-            let sd = Rc::clone(&selected_day);
-            let loc_ref = Rc::clone(&locale);
-            let cs = Rc::clone(&cal_sig);
-            let grid = cal_grid.clone();
-            let title = cal_title_label.clone();
-            let sub = cal_selected_label.clone();
+            let cal_ref = calendar.clone();
             let rctx = render_ctx.clone();
             let scroller_ref = scroller.clone();
             let win_ref = window.clone();
@@ -591,21 +488,32 @@ impl NotificationDrawerSurface {
                 });
                 if in_entry {
                     if keyval == gdk4::Key::Escape {
+                        if cal_ref.is_add_entry_open() {
+                            cal_ref.close_add_entry();
+                            let _ = dnd_focus_ref.grab_focus();
+                            return glib::Propagation::Stop;
+                        }
                         if !rctx.filter_query.borrow().is_empty() || !search_ref.text().is_empty() {
                             search_ref.set_text("");
                             let _ = dnd_focus_ref.grab_focus();
                             return glib::Propagation::Stop;
                         }
-                    } else if !matches!(keyval, gdk4::Key::Up | gdk4::Key::Down) {
-                        // Do not intercept Return/KP_Enter/1/2/3 inside the filter entry so IME
-                        // candidate confirmation never triggers a card action.
+                    } else if !matches!(keyval, gdk4::Key::Up | gdk4::Key::Down)
+                        || cal_ref.is_add_entry_open()
+                    {
+                        // Do not intercept Return/KP_Enter/1/2/3 inside search or reminder entries
+                        // so IME confirmation and typing never trigger card shortcuts.
                         return glib::Propagation::Proceed;
                     }
-                } else if keyval == gdk4::Key::Escape
-                    && (!rctx.filter_query.borrow().is_empty() || !search_ref.text().is_empty())
-                {
-                    search_ref.set_text("");
-                    return glib::Propagation::Stop;
+                } else if keyval == gdk4::Key::Escape {
+                    if cal_ref.is_add_entry_open() {
+                        cal_ref.close_add_entry();
+                        return glib::Propagation::Stop;
+                    }
+                    if !rctx.filter_query.borrow().is_empty() || !search_ref.text().is_empty() {
+                        search_ref.set_text("");
+                        return glib::Propagation::Stop;
+                    }
                 }
                 if (keyval == gdk4::Key::Return
                     || keyval == gdk4::Key::KP_Enter
@@ -618,14 +526,7 @@ impl NotificationDrawerSurface {
                 }
                 if dispatch_notification_key(
                     keyval,
-                    &vy,
-                    &vm,
-                    &sd,
-                    &loc_ref,
-                    &cs,
-                    &grid,
-                    &title,
-                    &sub,
+                    &cal_ref,
                     &rctx,
                     &scroller_ref,
                     &clear_btn_ref,
@@ -638,30 +539,15 @@ impl NotificationDrawerSurface {
             window.add_controller(key_ctrl);
         }
 
-        populate_calendar_grid(
-            &cal_grid,
-            &cal_title_label,
-            &cal_selected_label,
-            &view_year,
-            &view_month,
-            &selected_day,
-            &locale,
-            &cal_sig,
-        );
+        calendar.sync_from_store(&model.store);
 
         let surface = Self {
             window,
             drawer_revealer,
             anim_gen: Rc::new(Cell::new(0)),
-            cal_title_label,
-            cal_selected_label,
-            prev_m_btn,
-            today_btn,
-            next_m_btn,
+            calendar,
+            #[cfg(test)]
             cal_grid,
-            view_year,
-            view_month,
-            selected_day,
             dnd_btn,
             snooze_label,
             snooze_buttons,
@@ -678,7 +564,6 @@ impl NotificationDrawerSurface {
             last_unread_count,
             scroller,
             render_ctx,
-            cal_sig,
             header_loc_dnd: Cell::new(None),
             last_unread: Cell::new(None),
             prewarm_active: Rc::new(Cell::new(false)),
@@ -831,22 +716,7 @@ impl NotificationDrawerSurface {
                 "NiriDesk 通知与日历",
                 "NiriDesk Notifications & Calendar",
             )));
-            let prev_tip = tr(loc, "上个月 ([ / PgUp)", "Previous Month ([ / PgUp)");
-            self.prev_m_btn.set_tooltip_text(Some(prev_tip));
-            self.prev_m_btn
-                .update_property(&[gtk4::accessible::Property::Label(prev_tip)]);
-
-            let next_tip = tr(loc, "下个月 (] / PgDn)", "Next Month (] / PgDn)");
-            self.next_m_btn.set_tooltip_text(Some(next_tip));
-            self.next_m_btn
-                .update_property(&[gtk4::accessible::Property::Label(next_tip)]);
-
-            let today_lbl = tr(loc, "今天", "Today");
-            self.today_btn.set_label(today_lbl);
-            let today_tip = tr(loc, "回到今天日期", "Jump to today's date");
-            self.today_btn.set_tooltip_text(Some(today_tip));
-            self.today_btn
-                .update_property(&[gtk4::accessible::Property::Label(today_tip)]);
+            self.calendar.sync_chrome_labels();
 
             let read_lbl = tr(loc, "全部已读", "Mark Read");
             self.read_btn.set_label(read_lbl);
@@ -964,17 +834,15 @@ impl NotificationDrawerSurface {
         }
 
         if locale_changed {
-            populate_calendar_grid(
-                &self.cal_grid,
-                &self.cal_title_label,
-                &self.cal_selected_label,
-                &self.view_year,
-                &self.view_month,
-                &self.selected_day,
-                &self.render_ctx.locale,
-                &self.cal_sig,
-            );
+            self.calendar.sync_from_store(&model.store);
         }
+    }
+
+    /// Refresh only the Lunar calendar & selected-day reminders from SQLite (zero notification list churn).
+    pub fn sync_calendar_only(&self, model: &ShellModel) {
+        self.render_ctx.locale.set(model.locale());
+        self.calendar.mark_reminders_dirty();
+        self.calendar.sync_from_store(&model.store);
     }
 
     pub fn sync_from_model(&self, model: &ShellModel) {
@@ -982,17 +850,9 @@ impl NotificationDrawerSurface {
         self.render_ctx.locale.set(loc);
         self.drawer_revealer
             .set_transition_duration(if model.theme.reduced_motion { 0 } else { 140 });
+        self.calendar.set_reduced_motion(model.theme.reduced_motion);
         self.sync_header_only(model);
-        populate_calendar_grid(
-            &self.cal_grid,
-            &self.cal_title_label,
-            &self.cal_selected_label,
-            &self.view_year,
-            &self.view_month,
-            &self.selected_day,
-            &self.render_ctx.locale,
-            &self.cal_sig,
-        );
+        self.calendar.sync_from_store(&model.store);
 
         let rows = model
             .store
@@ -1064,6 +924,8 @@ impl NotificationDrawerSurface {
             0x0063 | 0x0043 => Some(gdk4::Key::c),
             0x0064 | 0x0044 => Some(gdk4::Key::d),
             0x0074 | 0x0054 => Some(gdk4::Key::t),
+            0x0061 | 0x0041 => Some(gdk4::Key::a),
+            0x0076 | 0x0056 => Some(gdk4::Key::v),
             0x005b => Some(gdk4::Key::bracketleft),
             0x005d => Some(gdk4::Key::bracketright),
             _ => None,
@@ -1071,14 +933,7 @@ impl NotificationDrawerSurface {
         if let Some(key) = mapped {
             let _ = dispatch_notification_key(
                 key,
-                &self.view_year,
-                &self.view_month,
-                &self.selected_day,
-                &self.render_ctx.locale,
-                &self.cal_sig,
-                &self.cal_grid,
-                &self.cal_title_label,
-                &self.cal_selected_label,
+                &self.calendar,
                 &self.render_ctx,
                 &self.scroller,
                 &self.clear_btn,
@@ -1259,17 +1114,9 @@ fn trigger_silence_app(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
 fn dispatch_notification_key(
     keyval: gdk4::Key,
-    vy: &Rc<Cell<i32>>,
-    vm: &Rc<Cell<i32>>,
-    sd: &Rc<Cell<u8>>,
-    loc_ref: &Rc<Cell<UiLocale>>,
-    cal_sig: &Rc<Cell<u64>>,
-    grid: &gtk4::Grid,
-    title: &gtk4::Label,
-    sub: &gtk4::Label,
+    calendar: &CalendarPanel,
     rctx: &DrawerRenderCtx,
     scroller: &gtk4::ScrolledWindow,
     clear_btn: &gtk4::Button,
@@ -1416,47 +1263,39 @@ fn dispatch_notification_key(
 
     // `Left`/`Right` or `h`/`l`: move calendar selected day
     if keyval == gdk4::Key::Left || keyval == gdk4::Key::h {
-        let (ny, nm, nd) = step_calendar_day(vy.get(), vm.get(), sd.get(), -1);
-        vy.set(ny);
-        vm.set(nm);
-        sd.set(nd);
-        populate_calendar_grid(grid, title, sub, vy, vm, sd, loc_ref, cal_sig);
+        calendar.step_day(-1);
         return true;
     }
     if keyval == gdk4::Key::Right || keyval == gdk4::Key::l {
-        let (ny, nm, nd) = step_calendar_day(vy.get(), vm.get(), sd.get(), 1);
-        vy.set(ny);
-        vm.set(nm);
-        sd.set(nd);
-        populate_calendar_grid(grid, title, sub, vy, vm, sd, loc_ref, cal_sig);
+        calendar.step_day(1);
         return true;
     }
 
     // `[`/`]` or `PageUp`/`PageDown`: prev/next month
     if keyval == gdk4::Key::bracketleft || keyval == gdk4::Key::Page_Up {
-        let (ny, nm) = step_year_month(vy.get(), vm.get(), -1);
-        vy.set(ny);
-        vm.set(nm);
-        sd.set(sd.get().min(days_in_month(ny, nm)).max(1));
-        populate_calendar_grid(grid, title, sub, vy, vm, sd, loc_ref, cal_sig);
+        calendar.step_month(-1);
         return true;
     }
     if keyval == gdk4::Key::bracketright || keyval == gdk4::Key::Page_Down {
-        let (ny, nm) = step_year_month(vy.get(), vm.get(), 1);
-        vy.set(ny);
-        vm.set(nm);
-        sd.set(sd.get().min(days_in_month(ny, nm)).max(1));
-        populate_calendar_grid(grid, title, sub, vy, vm, sd, loc_ref, cal_sig);
+        calendar.step_month(1);
         return true;
     }
 
     // `t`/`T`: jump to Today
     if keyval == gdk4::Key::t || keyval == gdk4::Key::T {
-        let (ty, tm, td, _, _, _) = local_clock_parts();
-        vy.set(ty);
-        vm.set(tm);
-        sd.set(td as u8);
-        populate_calendar_grid(grid, title, sub, vy, vm, sd, loc_ref, cal_sig);
+        calendar.jump_today();
+        return true;
+    }
+
+    // `a`/`A`: add reminder for the selected date
+    if keyval == gdk4::Key::a || keyval == gdk4::Key::A {
+        calendar.open_add_entry();
+        return true;
+    }
+
+    // `v`/`V`: toggle Week Strip / Month Grid calendar mode
+    if keyval == gdk4::Key::v || keyval == gdk4::Key::V {
+        calendar.toggle_week_mode();
         return true;
     }
 
@@ -1502,97 +1341,29 @@ fn scroll_selected_card_into_view(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn populate_calendar_grid(
-    grid: &gtk4::Grid,
-    title_label: &gtk4::Label,
-    selected_label: &gtk4::Label,
-    view_year: &Rc<Cell<i32>>,
-    view_month: &Rc<Cell<i32>>,
-    selected_day: &Rc<Cell<u8>>,
-    locale_ref: &Rc<Cell<UiLocale>>,
-    cal_sig: &Rc<Cell<u64>>,
-) {
-    let loc = locale_ref.get();
-    let y = view_year.get();
-    let m = view_month.get();
-    let sel_d = selected_day.get().clamp(1, days_in_month(y, m));
-    selected_day.set(sel_d);
-    let (today_y, today_m, today_d, _, _, _) = local_clock_parts();
-
-    let mut h = DefaultHasher::new();
-    (y, m, sel_d, today_y, today_m, today_d, loc.as_code()).hash(&mut h);
-    let sig = h.finish().max(1);
-    if cal_sig.get() == sig {
-        return;
-    }
-    cal_sig.set(sig);
-
-    while let Some(child) = grid.first_child() {
-        grid.remove(&child);
-    }
-
-    let sel_dow = iso_weekday(y, m, i32::from(sel_d));
-    let wd = weekday_short(i32::from(sel_dow), loc);
-
-    match loc {
-        UiLocale::ZhCn => {
-            title_label.set_text(&format!("{y}年 {m:02}月"));
-            selected_label.set_text(&format!("已选 {y}-{m:02}-{sel_d:02} · {wd}"));
-        }
-        UiLocale::EnUs => {
-            title_label.set_text(&format!("{} {y}", month_en_short(m)));
-            selected_label.set_text(&format!("Selected {y}-{m:02}-{sel_d:02} · {wd}"));
+fn resolve_group_app_icon(app_icon: &str, app_name: &str) -> gtk4::Image {
+    let icon = gtk4::Image::new();
+    icon.set_pixel_size(18);
+    let trimmed = app_icon.trim();
+    if trimmed.starts_with('/') {
+        let p = std::path::Path::new(trimmed);
+        if p.is_file() {
+            icon.set_from_file(Some(p));
+            return icon;
         }
     }
-
-    let headers: [&str; 7] = match loc {
-        UiLocale::ZhCn => ["一", "二", "三", "四", "五", "六", "日"],
-        UiLocale::EnUs => ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
-    };
-    for (col, h) in headers.iter().enumerate() {
-        let lbl = gtk4::Label::new(Some(h));
-        lbl.add_css_class("nd-overline");
-        grid.attach(&lbl, col as i32, 0, 1, 1);
-    }
-
-    let cells = build_month_calendar_grid(y, m);
-    for (idx, cell) in cells.iter().enumerate() {
-        let col = (idx % 7) as i32;
-        let row = (idx / 7) as i32 + 1;
-
-        let btn = gtk4::Button::with_label(&format!("{}", cell.day));
-        btn.add_css_class("nd-calendar-cell");
-        if !cell.in_current_month {
-            btn.add_css_class("muted");
-            btn.set_focusable(false);
-            btn.set_can_target(false);
-        } else {
-            btn.set_cursor_from_name(Some("pointer"));
-            let date_tip = format!("{:04}-{:02}-{:02}", cell.year, cell.month, cell.day);
-            btn.set_tooltip_text(Some(&date_tip));
-            if cell.year == today_y && cell.month == today_m && i32::from(cell.day) == today_d {
-                btn.add_css_class("today");
+    if let Some(display) = gdk4::Display::default() {
+        let theme = gtk4::IconTheme::for_display(&display);
+        let lower_app = app_name.trim().to_ascii_lowercase();
+        for cand in [trimmed, lower_app.as_str()] {
+            if !cand.is_empty() && theme.has_icon(cand) {
+                icon.set_icon_name(Some(cand));
+                return icon;
             }
-            if cell.day == sel_d {
-                btn.add_css_class("selected");
-            }
-            let vy = Rc::clone(view_year);
-            let vm = Rc::clone(view_month);
-            let sd = Rc::clone(selected_day);
-            let lr = Rc::clone(locale_ref);
-            let cs = Rc::clone(cal_sig);
-            let g_ref = grid.clone();
-            let t_ref = title_label.clone();
-            let s_ref = selected_label.clone();
-            let day_num = cell.day;
-            btn.connect_clicked(move |_| {
-                sd.set(day_num);
-                populate_calendar_grid(&g_ref, &t_ref, &s_ref, &vy, &vm, &sd, &lr, &cs);
-            });
         }
-        grid.attach(&btn, col, row, 1, 1);
     }
+    icon.set_icon_name(Some("preferences-system-notifications-symbolic"));
+    icon
 }
 
 fn sync_drawer_card_widgets(
@@ -1776,37 +1547,29 @@ fn build_group_header_widget(
     loc: UiLocale,
     rctx: &DrawerRenderCtx,
 ) -> gtk4::Box {
+    // Outer wrapper carries the card + 1..=2 subtle bottom stack peek bars when collapsed (Opus 5.5 spec).
+    let wrap = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    wrap.add_css_class("nd-notif-stack-wrap");
+
     let card = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
     card.add_css_class("nd-notif-card");
+    card.add_css_class("nd-notif-group-header");
+    if expanded {
+        card.add_css_class("expanded");
+    }
     if group.max_urgency >= 2 {
         card.add_css_class("critical");
     }
 
     let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
 
-    let chevron_icon = if expanded {
-        "pan-down-symbolic"
-    } else {
-        "pan-end-symbolic"
-    };
-    let toggle_btn = gtk4::Button::from_icon_name(chevron_icon);
-    toggle_btn.add_css_class("nd-icon-btn");
-    toggle_btn.set_cursor_from_name(Some("pointer"));
-    let toggle_tip = if expanded {
-        tr(loc, "折叠此应用通知组", "Collapse notification group")
-    } else {
-        tr(loc, "展开此应用通知组", "Expand notification group")
-    };
-    toggle_btn.set_tooltip_text(Some(toggle_tip));
-    toggle_btn.update_property(&[gtk4::accessible::Property::Label(toggle_tip)]);
-    {
-        let rctx_c = rctx.clone();
-        let key = group.key.clone();
-        toggle_btn.connect_clicked(move |_| {
-            toggle_group_expanded(&mut rctx_c.expanded_groups.borrow_mut(), &key);
-            rctx_c.resync_current();
-        });
-    }
+    // Opus 5.5 header order: [app icon] [app name] [count pill] ... [time] [actions] [chevron right]
+    let first_icon = group
+        .items
+        .first()
+        .map_or("", |r| r.app_icon.as_str());
+    let app_icon_img = resolve_group_app_icon(first_icon, &group.display_app_name);
+    top.append(&app_icon_img);
 
     let app_lbl = gtk4::Label::new(Some(if group.display_app_name.is_empty() {
         tr(loc, "系统通知", "System")
@@ -1820,13 +1583,16 @@ fn build_group_header_widget(
     app_lbl.set_hexpand(true);
     app_lbl.set_halign(gtk4::Align::Start);
     app_lbl.set_width_chars(1);
-    app_lbl.set_max_width_chars(24);
+    app_lbl.set_max_width_chars(20);
     app_lbl.set_ellipsize(pango::EllipsizeMode::End);
 
     let badge_text = format_group_badge(loc, group.unread_count, group.items.len());
     let badge_lbl = gtk4::Label::new(Some(&badge_text));
-    badge_lbl.add_css_class("nd-caption");
+    badge_lbl.add_css_class("nd-notif-count-pill");
     badge_lbl.add_css_class("nd-tabular");
+    if group.unread_count > 0 {
+        badge_lbl.add_css_class("has-unread");
+    }
 
     let time_str = if group.latest_timestamp_ms() > 0
         && let Some(hhmm) = format_unix_hhmm(group.latest_timestamp_ms() / 1000)
@@ -1839,7 +1605,6 @@ fn build_group_header_widget(
     time_lbl.add_css_class("nd-caption");
     time_lbl.add_css_class("nd-tabular");
 
-    top.append(&toggle_btn);
     top.append(&app_lbl);
     top.append(&badge_lbl);
     top.append(&time_lbl);
@@ -1879,6 +1644,31 @@ fn build_group_header_widget(
         });
     }
     top.append(&clear_grp_btn);
+
+    let chevron_icon = if expanded {
+        "pan-down-symbolic"
+    } else {
+        "pan-end-symbolic"
+    };
+    let toggle_btn = gtk4::Button::from_icon_name(chevron_icon);
+    toggle_btn.add_css_class("nd-icon-btn");
+    toggle_btn.set_cursor_from_name(Some("pointer"));
+    let toggle_tip = if expanded {
+        tr(loc, "折叠此应用通知组", "Collapse notification group")
+    } else {
+        tr(loc, "展开此应用通知组", "Expand notification group")
+    };
+    toggle_btn.set_tooltip_text(Some(toggle_tip));
+    toggle_btn.update_property(&[gtk4::accessible::Property::Label(toggle_tip)]);
+    {
+        let rctx_c = rctx.clone();
+        let key = group.key.clone();
+        toggle_btn.connect_clicked(move |_| {
+            toggle_group_expanded(&mut rctx_c.expanded_groups.borrow_mut(), &key);
+            rctx_c.resync_current();
+        });
+    }
+    top.append(&toggle_btn);
     card.append(&top);
 
     if !expanded {
@@ -1887,7 +1677,6 @@ fn build_group_header_widget(
             let truncated: String = preview.chars().take(120).collect();
             let prev_lbl = gtk4::Label::new(Some(&truncated));
             prev_lbl.set_use_markup(false);
-            prev_lbl.add_css_class("nd-caption");
             prev_lbl.add_css_class("nd-user-content");
             prev_lbl.set_wrap(true);
             prev_lbl.set_wrap_mode(pango::WrapMode::WordChar);
@@ -1895,6 +1684,42 @@ fn build_group_header_widget(
             prev_lbl.set_ellipsize(pango::EllipsizeMode::End);
             prev_lbl.set_xalign(0.0);
             card.append(&prev_lbl);
+        }
+        if let Some(first_body) = group
+            .items
+            .first()
+            .map(|r| r.body.trim())
+            .filter(|b| !b.is_empty() && *b != preview)
+        {
+            let truncated_body: String = first_body.chars().take(120).collect();
+            let body_lbl = gtk4::Label::new(Some(&truncated_body));
+            body_lbl.set_use_markup(false);
+            body_lbl.add_css_class("nd-caption");
+            body_lbl.add_css_class("nd-user-content");
+            body_lbl.set_wrap(true);
+            body_lbl.set_wrap_mode(pango::WrapMode::WordChar);
+            body_lbl.set_lines(1);
+            body_lbl.set_ellipsize(pango::EllipsizeMode::End);
+            body_lbl.set_xalign(0.0);
+            card.append(&body_lbl);
+        }
+    }
+
+    wrap.append(&card);
+
+    // Visual stacked-card peek bars below collapsed multi-item groups (1 bar for 2 items, 2 bars for >=3).
+    if !expanded && group.max_urgency < 2 {
+        let peek1 = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        peek1.add_css_class("nd-stack-peek-1");
+        peek1.set_margin_start(8);
+        peek1.set_margin_end(8);
+        wrap.append(&peek1);
+        if group.items.len() >= 3 {
+            let peek2 = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+            peek2.add_css_class("nd-stack-peek-2");
+            peek2.set_margin_start(16);
+            peek2.set_margin_end(16);
+            wrap.append(&peek2);
         }
     }
 
@@ -1904,11 +1729,11 @@ fn build_group_header_widget(
         let cards_ref = Rc::clone(&rctx.card_widgets);
         let rctx_c = rctx.clone();
         let key = group.key.clone();
-        let card_ref = card.clone();
+        let wrap_ref = wrap.clone();
         let click = gtk4::GestureClick::new();
         click.set_button(1);
         click.connect_pressed(move |_, _, x, y| {
-            let hit_button = card_ref
+            let hit_button = wrap_ref
                 .pick(x, y, gtk4::PickFlags::DEFAULT)
                 .is_some_and(|w| {
                     w.is::<gtk4::Button>() || w.ancestor(gtk4::Button::static_type()).is_some()
@@ -1918,7 +1743,7 @@ fn build_group_header_widget(
             }
             let pos = {
                 let cards = cards_ref.borrow();
-                cards.iter().position(|c| c == &card_ref)
+                cards.iter().position(|c| c == &wrap_ref)
             };
             if let Some(p) = pos {
                 sel_ref.set(p);
@@ -1926,10 +1751,10 @@ fn build_group_header_widget(
             toggle_group_expanded(&mut rctx_c.expanded_groups.borrow_mut(), &key);
             rctx_c.resync_current();
         });
-        card.add_controller(click);
+        wrap.add_controller(click);
     }
 
-    card
+    wrap
 }
 
 fn build_notification_card_widget(
@@ -1944,24 +1769,30 @@ fn build_notification_card_widget(
         card.add_css_class("critical");
     }
     if indented {
-        card.set_margin_start(14);
+        card.add_css_class("nd-notif-member");
+        card.set_margin_start(12);
     }
 
     let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let app_lbl = gtk4::Label::new(Some(if notif.app_name.is_empty() {
-        tr(loc, "系统通知", "System")
-    } else {
-        &notif.app_name
-    }));
-    app_lbl.add_css_class("nd-overline");
-    if !notif.app_name.is_empty() {
-        app_lbl.add_css_class("nd-user-content");
+    if !indented {
+        let app_icon_img = resolve_group_app_icon(&notif.app_icon, &notif.app_name);
+        top.append(&app_icon_img);
+        let app_lbl = gtk4::Label::new(Some(if notif.app_name.is_empty() {
+            tr(loc, "系统通知", "System")
+        } else {
+            &notif.app_name
+        }));
+        app_lbl.add_css_class("nd-overline");
+        if !notif.app_name.is_empty() {
+            app_lbl.add_css_class("nd-user-content");
+        }
+        app_lbl.set_hexpand(true);
+        app_lbl.set_halign(gtk4::Align::Start);
+        app_lbl.set_width_chars(1);
+        app_lbl.set_max_width_chars(22);
+        app_lbl.set_ellipsize(pango::EllipsizeMode::End);
+        top.append(&app_lbl);
     }
-    app_lbl.set_hexpand(true);
-    app_lbl.set_halign(gtk4::Align::Start);
-    app_lbl.set_width_chars(1);
-    app_lbl.set_max_width_chars(24);
-    app_lbl.set_ellipsize(pango::EllipsizeMode::End);
 
     let time_str = if notif.timestamp_ms > 0
         && let Some(hhmm) = format_unix_hhmm(notif.timestamp_ms / 1000)
@@ -1973,8 +1804,11 @@ fn build_notification_card_widget(
     let time_lbl = gtk4::Label::new(Some(&time_str));
     time_lbl.add_css_class("nd-caption");
     time_lbl.add_css_class("nd-tabular");
+    if indented {
+        time_lbl.set_hexpand(true);
+        time_lbl.set_halign(gtk4::Align::Start);
+    }
 
-    top.append(&app_lbl);
     top.append(&time_lbl);
 
     if !indented && !notif.app_name.trim().is_empty() {
@@ -2115,7 +1949,15 @@ pub(crate) fn format_drawer_unread_label(
 ) -> String {
     if query.trim().is_empty() {
         match loc {
+            UiLocale::ZhCn if total > 0 && unread > 0 => {
+                format!("通知中心 · 共 {total} 条 · {unread} 未读")
+            }
+            UiLocale::ZhCn if total > 0 => format!("通知中心 · 共 {total} 条"),
             UiLocale::ZhCn => format!("通知中心 · {unread} 未读"),
+            UiLocale::EnUs if total > 0 && unread > 0 => {
+                format!("Notifications · {total} Total · {unread} Unread")
+            }
+            UiLocale::EnUs if total > 0 => format!("Notifications · {total} Total"),
             UiLocale::EnUs => format!("Notifications · {unread} Unread"),
         }
     } else {

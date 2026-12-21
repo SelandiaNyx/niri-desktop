@@ -199,11 +199,11 @@ pub(super) fn build_presets_card(
         .contrast_ratio(init_cfg.resolved.roles.surface_card);
 
     let (preset_card, preset_actions, preset_body) = build_section_card(
-        tr(loc, "十八款主题预设与实时排版预览", "18 WCAG AAA Presets & Live Typography Preview"),
+        tr(loc, "十九款主题预设与实时排版预览", "19 WCAG AAA Presets & Live Typography Preview"),
         Some(tr(
             loc,
-            "提供 18 款高对比度预设主题，支持明暗极性、护眼色温、表面透明度、全局字号缩放与实时层级预览。",
-            "Choose from 18 WCAG AAA theme presets with dark/light polarity, eye comfort, surface opacity, typography scaling, and live elevation preview.",
+            "提供 19 款高对比度预设主题（含暮岚星蓝哑光主题），支持明暗极性、护眼色温、表面透明度、全局字号缩放与实时层级预览。",
+            "Choose from 19 WCAG AAA theme presets (including Dusk Material) with dark/light polarity, eye comfort, surface opacity, typography scaling, and live elevation preview.",
         )),
     );
 

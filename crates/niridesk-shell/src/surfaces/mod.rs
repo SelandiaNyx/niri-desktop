@@ -427,12 +427,13 @@ pub fn install_reliable_focus_grab<W>(
 }
 
 /// Grab widget focus both immediately AND on `glib::idle_add_local_once`, arming `pending_flag`
-/// for `connect_map` / `connect_is_active_notify`.
+/// for `connect_map` / `connect_is_active_notify`, with a bounded `45ms` safety re-present when
+/// an `Exclusive` layer surface hasn't yet received `wl_keyboard.enter` from the compositor.
 pub fn trigger_reliable_focus_grab<W>(target: &W, pending_flag: &Rc<Cell<bool>>)
 where
     W: IsA<gtk4::Widget> + Clone + 'static,
 {
-    pending_flag.set(true);
+    let already_pending = pending_flag.replace(true);
     let _ = target.as_ref().grab_focus();
     let target_idle = target.clone();
     glib::idle_add_local_once(move || {
@@ -440,6 +441,27 @@ where
             let _ = target_idle.as_ref().grab_focus();
         }
     });
+    if !already_pending {
+        let target_retry = target.clone();
+        let flag_retry = Rc::clone(pending_flag);
+        glib::timeout_add_local_once(Duration::from_millis(45), move || {
+            if !flag_retry.get() {
+                return;
+            }
+            if let Some(root) = target_retry.as_ref().root()
+                && let Ok(win) = root.downcast::<gtk4::Window>()
+                && win.is_visible()
+                && !win.is_active()
+            {
+                if gtk4_layer_shell::is_supported()
+                    && win.keyboard_mode() == KeyboardMode::Exclusive
+                {
+                    win.present();
+                }
+                let _ = target_retry.as_ref().grab_focus();
+            }
+        });
+    }
 }
 
 /// Reveal a flyout/overlay `GtkRevealer` with a generation-guarded idle frame so a rapid

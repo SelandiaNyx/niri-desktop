@@ -149,6 +149,18 @@ pub fn domain_descriptor(tab: StudioTab) -> &'static StudioDomainDescriptor {
         .unwrap_or(&STUDIO_DOMAINS[0])
 }
 
+/// Soft pastel category badge tone class for each Studio sidebar domain icon
+/// (5 low-saturation semantic families aiding effortless visual scanning without neon fatigue).
+pub(crate) const fn nav_badge_tone_class(tab: StudioTab) -> &'static str {
+    match tab {
+        StudioTab::Home | StudioTab::Appearance | StudioTab::Wallpapers => "tone-accent",
+        StudioTab::DisplayInput | StudioTab::NetworkRemote => "tone-sky",
+        StudioTab::AudioCapture | StudioTab::NotificationsKeybinds => "tone-mint",
+        StudioTab::PerformanceGaming | StudioTab::StorageServices => "tone-peach",
+        StudioTab::PackagesSecurity | StudioTab::ConfigsAudit => "tone-mauve",
+    }
+}
+
 /// Keyboard shortcut shown in each rail row tooltip.
 pub const fn tab_shortcut_label(tab: StudioTab) -> &'static str {
     match tab {
@@ -475,7 +487,7 @@ pub fn build_studio_window(
     header_bar.add_css_class("nd-studio-headerbar");
 
     let header_title_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let hdr_brand = gtk4::Label::new(Some(tr(init_loc, "NiriDesk Studio", "NIRIDESK STUDIO")));
+    let hdr_brand = gtk4::Label::new(Some("NiriDesk Studio"));
     hdr_brand.add_css_class("nd-overline");
     let hdr_sep = gtk4::Label::new(Some("/"));
     hdr_sep.add_css_class("nd-caption");
@@ -1007,7 +1019,7 @@ pub fn build_studio_window(
             // 1. Update shell chrome copy in active single-language `UiLocale`
             win.set_title(Some(format_window_title(loc)));
             if let Some(w) = hdr_brand_w.upgrade() {
-                w.set_text(tr(loc, "NiriDesk Studio", "NIRIDESK STUDIO"));
+                w.set_text("NiriDesk Studio");
             }
             if let Some(w) = niri_badge_w.upgrade() {
                 w.set_text(&format_niri_version_badge(
@@ -1097,17 +1109,27 @@ pub fn build_studio_window(
                             )]);
                             set_pointer(&row);
 
-                            let item_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+                            let item_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 9);
                             item_box.add_css_class("nd-nav-row");
                             if tab == StudioTab::Home {
                                 item_box.add_css_class("nd-nav-row-home");
                             }
 
+                            let icon_badge = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+                            icon_badge.add_css_class("nd-nav-badge");
+                            icon_badge.add_css_class(nav_badge_tone_class(tab));
+                            icon_badge.set_halign(gtk4::Align::Center);
+                            icon_badge.set_valign(gtk4::Align::Center);
+
                             let icon =
                                 safe_icon(Some(desc.icon_name), "applications-system-symbolic");
-                            icon.set_pixel_size(15);
+                            icon.set_pixel_size(14);
                             icon.add_css_class("nd-nav-icon");
+                            icon.set_halign(gtk4::Align::Center);
                             icon.set_valign(gtk4::Align::Center);
+                            icon.set_hexpand(true);
+                            icon.set_vexpand(true);
+                            icon_badge.append(&icon);
 
                             // Lock `width_chars = 1` + `Align::Fill` + `xalign(0.0)` + `hexpand` +
                             // `ellipsize` inside `nav_scroll(propagate_natural_width = false)` so
@@ -1122,7 +1144,7 @@ pub fn build_studio_window(
                             title.set_ellipsize(pango::EllipsizeMode::End);
                             title.set_width_chars(1);
 
-                            item_box.append(&icon);
+                            item_box.append(&icon_badge);
                             item_box.append(&title);
                             row.set_child(Some(&item_box));
                             nl.append(&row);

@@ -111,6 +111,44 @@ pub fn generate_studio_css(theme: &ResolvedTheme) -> String {
         CornerProfile::SoftTactile => 10,
         CornerProfile::TechnicalChamfer => 2,
     };
+    let nav_badge_r = match theme.corner_profile {
+        CornerProfile::ArchitecturalCrisp => 6,
+        CornerProfile::SoftTactile => 8,
+        CornerProfile::TechnicalChamfer => 3,
+    };
+    let is_dark = theme.mode.is_dark();
+    let (
+        nav_sky_bg,
+        nav_sky_fg,
+        nav_mint_bg,
+        nav_mint_fg,
+        nav_peach_bg,
+        nav_peach_fg,
+        nav_mauve_bg,
+        nav_mauve_fg,
+    ) = if is_dark {
+        (
+            "rgba(122, 162, 247, 0.17)",
+            "#93B5FF",
+            "rgba(120, 214, 168, 0.17)",
+            "#8BE0B7",
+            "rgba(242, 182, 128, 0.17)",
+            "#F5C392",
+            "rgba(190, 157, 248, 0.17)",
+            "#CCB0FF",
+        )
+    } else {
+        (
+            "rgba(37, 99, 235, 0.13)",
+            "#1D4ED8",
+            "rgba(15, 118, 110, 0.13)",
+            "#0F766E",
+            "rgba(180, 83, 9, 0.13)",
+            "#B45309",
+            "rgba(109, 40, 217, 0.13)",
+            "#6D28D9",
+        )
+    };
     let pill_r = g.pill_radius_px;
     let subtab_inner_r = if pill_r >= 999 {
         999
@@ -300,6 +338,48 @@ window.nd-studio-window.archetype-chamfer .nd-domain-hero {{
   padding: 0 10px;
 }}
 
+.nd-nav-badge {{
+  min-width: 24px;
+  min-height: 24px;
+  border-radius: {nav_badge_r}px;
+  {motion}
+}}
+
+.nd-nav-badge.tone-accent {{
+  background-color: var(--nd-accent-container);
+}}
+.nd-nav-badge.tone-accent .nd-nav-icon {{
+  color: var(--nd-accent);
+}}
+
+.nd-nav-badge.tone-sky {{
+  background-color: {nav_sky_bg};
+}}
+.nd-nav-badge.tone-sky .nd-nav-icon {{
+  color: {nav_sky_fg};
+}}
+
+.nd-nav-badge.tone-mint {{
+  background-color: {nav_mint_bg};
+}}
+.nd-nav-badge.tone-mint .nd-nav-icon {{
+  color: {nav_mint_fg};
+}}
+
+.nd-nav-badge.tone-peach {{
+  background-color: {nav_peach_bg};
+}}
+.nd-nav-badge.tone-peach .nd-nav-icon {{
+  color: {nav_peach_fg};
+}}
+
+.nd-nav-badge.tone-mauve {{
+  background-color: {nav_mauve_bg};
+}}
+.nd-nav-badge.tone-mauve .nd-nav-icon {{
+  color: {nav_mauve_fg};
+}}
+
 .nd-nav-icon {{
   color: var(--nd-ink-muted);
   {motion}
@@ -309,18 +389,22 @@ window.nd-studio-window.archetype-chamfer .nd-domain-hero {{
   color: var(--nd-ink);
 }}
 
-.nd-nav-list > row:selected .nd-nav-icon {{
-  color: var(--nd-accent);
+.nd-nav-list > row:selected .nd-nav-badge {{
+  background-color: var(--nd-accent);
 }}
 
-/* 32px outer height nav rows: min-height 20 + pad 5*2 + border 1*2 = 32px */
+.nd-nav-list > row:selected .nd-nav-icon {{
+  color: var(--nd-on-accent);
+}}
+
+/* 34px outer height nav rows with 24px pastel category icon badge */
 .nd-nav-row {{
   background-color: transparent;
   color: var(--nd-ink-secondary);
   border: 1px solid transparent;
   border-radius: {nav_radius}px;
-  padding: 5px 10px;
-  min-height: 20px;
+  padding: 4px 8px;
+  min-height: 24px;
   {motion}
 }}
 
@@ -740,7 +824,7 @@ button.nd-tile.active {{
 button.toggle.nd-seg-btn {{
   background-image: none;
   background-color: transparent;
-  color: var(--nd-ink-secondary);
+  color: color-mix(in oklab, var(--nd-ink) 80%, transparent);
   border: 1px solid transparent;
   border-radius: {seg_inner_r}px;
   box-shadow: none;
@@ -769,12 +853,12 @@ button.toggle.nd-seg-btn:checked:hover {{
 }}
 
 button.toggle.nd-seg-btn:disabled {{
-  opacity: 0.45;
+  opacity: 0.72;
 }}
 
 /* Keep active choice legible even in read-only preview or disabled states */
 button.toggle.nd-seg-btn:checked:disabled {{
-  opacity: 0.75;
+  opacity: 0.88;
 }}
 
 button.toggle.nd-seg-btn:focus-visible {{
@@ -980,7 +1064,7 @@ button.nd-subcard.selected {{
 
 .nd-pill-btn.active:disabled,
 .nd-pill-btn:checked:disabled {{
-  opacity: 0.72;
+  opacity: 0.85;
 }}
 
 .nd-pill-btn.icon-only {{
@@ -1060,7 +1144,7 @@ menubutton.nd-cpu-menu > button:focus-visible {{
 .nd-action-primary:disabled,
 .nd-action-danger:disabled,
 .nd-swatch-chip:disabled {{
-  opacity: 0.45;
+  opacity: 0.68;
 }}
 
 menubutton.nd-cpu-menu > button {{
@@ -1498,7 +1582,11 @@ button.nd-launch-card:focus-visible {{
 
 button.nd-quick-tile:disabled,
 button.nd-launch-card:disabled {{
-  opacity: 0.5;
+  opacity: 0.72;
+}}
+
+button.nd-quick-tile.active:disabled {{
+  opacity: 0.90;
 }}
 
 .nd-quick-tile-icon,
@@ -1553,7 +1641,76 @@ button.nd-subtab-btn:focus-visible {{
   outline: 2px solid var(--nd-accent);
   outline-offset: 1px;
 }}
+
+/* Appearance Dual "Desktop + Lock Screen" Live Miniature Preview Stage */
+.nd-preview-stage-wrap {{
+  background-color: var(--nd-sunken);
+  border: 1px solid var(--nd-border-subtle);
+  border-radius: {card_r}px;
+  padding: 10px;
+}}
+
+.nd-preview-pane-chip {{
+  background-color: rgba(12, 15, 22, 0.72);
+  color: #f3f6fc;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: {pill_r}px;
+  padding: 2px 8px;
+  font-size: {badge_px}px;
+  font-weight: 600;
+}}
+
+.nd-preview-lock-time {{
+  color: #f5f8ff;
+  font-size: 26px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  text-shadow: 0 2px 10px rgba(0, 0, 0, 0.55);
+}}
+
+.nd-preview-lock-date {{
+  color: rgba(240, 244, 255, 0.90);
+  font-size: {badge_px}px;
+  font-weight: 500;
+  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.55);
+}}
+
+.nd-preview-lock-icon {{
+  color: rgba(240, 244, 255, 0.85);
+}}
+
+button.nd-preview-pill-btn {{
+  background-color: var(--nd-surface-card);
+  color: var(--nd-ink);
+  border: 1px solid var(--nd-border-subtle);
+  border-radius: {ctrl_r}px;
+  padding: 4px 12px;
+  min-height: 24px;
+  font-size: {ctrl_sm_px}px;
+  font-weight: 500;
+  box-shadow: none;
+  {motion}
+}}
+
+button.nd-preview-pill-btn:hover {{
+  background-color: var(--nd-surface-high);
+  border-color: var(--nd-border-strong);
+}}
+
+button.nd-preview-pill-btn:active {{
+  background-color: var(--nd-sunken);
+  {press_scale}
+}}
 "#,
+        nav_badge_r = nav_badge_r,
+        nav_sky_bg = nav_sky_bg,
+        nav_sky_fg = nav_sky_fg,
+        nav_mint_bg = nav_mint_bg,
+        nav_mint_fg = nav_mint_fg,
+        nav_peach_bg = nav_peach_bg,
+        nav_peach_fg = nav_peach_fg,
+        nav_mauve_bg = nav_mauve_bg,
+        nav_mauve_fg = nav_mauve_fg,
         row_title_px = row_title_px,
         nav_title_px = nav_title_px,
         ctrl_sm_px = ctrl_sm_px,
@@ -1656,7 +1813,10 @@ mod tests {
                         ".nd-autofix-banner.ok",
                         ".nd-autofix-banner.warn",
                         ".nd-nav-group-hdr",
+                        ".nd-nav-badge",
                         ".nd-nav-icon",
+                        ".nd-preview-stage-wrap",
+                        ".nd-preview-pill-btn",
                         ".nd-subtab-bar",
                         ".nd-subtab-btn.active",
                         ".nd-list",

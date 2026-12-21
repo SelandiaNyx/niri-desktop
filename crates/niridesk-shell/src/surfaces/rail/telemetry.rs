@@ -401,6 +401,11 @@ fn render_monitor_cell(
                 let text = if alt {
                     temp.map(|t| format!("{t:.0}°C"))
                         .unwrap_or_else(|| "--°C".to_string())
+                } else if horizontal {
+                    match temp {
+                        Some(t) => format!("{pct:.0}% {t:.0}°"),
+                        None => format!("{pct:.0}%"),
+                    }
                 } else {
                     format!("{pct:.0}%")
                 };
@@ -443,6 +448,11 @@ fn render_monitor_cell(
                 let text = if alt {
                     temp.map(|t| format!("{t:.0}°C"))
                         .unwrap_or_else(|| "--°C".to_string())
+                } else if horizontal {
+                    match temp {
+                        Some(t) => format!("{pct:.0}% {t:.0}°"),
+                        None => format!("{pct:.0}%"),
+                    }
                 } else {
                     format!("{pct:.0}%")
                 };
@@ -487,6 +497,11 @@ fn render_monitor_cell(
                 let text = if alt {
                     temp.map(|t| format!("{t:.0}°C"))
                         .unwrap_or_else(|| "--°C".to_string())
+                } else if horizontal {
+                    match temp {
+                        Some(t) => format!("{pct:.0}% {t:.0}°"),
+                        None => format!("{pct:.0}%"),
+                    }
                 } else {
                     format!("{pct:.0}%")
                 };

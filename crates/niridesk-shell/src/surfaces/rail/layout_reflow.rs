@@ -80,7 +80,7 @@ pub(super) struct RailReflowTargets {
     pub tray_box: gtk4::Box,
     pub controls_pod: gtk4::Box,
     pub actions_pod: gtk4::Box,
-    pub pod_buttons: [gtk4::Button; 7],
+    pub pod_buttons: [gtk4::Button; 6],
     pub notif_btn: gtk4::Button,
     pub notif_box: gtk4::Box,
     pub wireless_batt_btn: gtk4::Button,
@@ -268,7 +268,10 @@ impl RailReflowTargets {
             gtk4::Orientation::Vertical
         };
 
-        self.brand_btn.set_size_request(dims.cell_dim, dims.cell_dim);
+        self.brand_btn.set_size_request(
+            if horizontal { 48 } else { dims.cell_dim },
+            dims.cell_dim,
+        );
         self.clock_btn.set_size_request(
             if horizontal { -1 } else { dims.cell_dim },
             if horizontal { dims.cell_dim } else { -1 },
