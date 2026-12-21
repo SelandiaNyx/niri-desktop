@@ -7,6 +7,8 @@
 //!     rendered purely via stroke/fill paths with ZERO host font dependencies.
 //!   - Pure-fill symbolic AI Assistant robot icon (`niridesk-ai-assistant-symbolic.svg`, 16×16).
 //!   - Pure-fill symbolic Quick Control Deck dual-slider icon (`niridesk-deck-symbolic.svg`, 16×16).
+//!   - Pure-fill symbolic Instrument Strip hardware telemetry icons (`niridesk-telem-cpu-symbolic.svg`,
+//!     `niridesk-telem-gpu-symbolic.svg`, `niridesk-telem-mem-symbolic.svg`, 16×16).
 //! - Disk-first lookup (`resolve_bundled_asset_path`) honoring user-customized overrides under
 //!   `niri/assets/` or `$XDG_CONFIG_HOME/niri/assets/`, falling back unconditionally to the
 //!   embedded bytes on any minimal Arch Linux installation.
@@ -17,11 +19,169 @@
 //! - Freedesktop icon theme lookups or SNI tray pixmaps (`stage_rail_bridge.rs` / `sni_tray_ui.rs`).
 
 use std::env;
+use std::ffi::c_void;
 use std::path::PathBuf;
+use std::ptr;
 use std::sync::OnceLock;
 
 use niridesk_design::Rgb;
 use niridesk_ipc::stage::{MAX_STAGE_ICON_PIXELS, MAX_STAGE_TRAY_ICON_PX};
+
+#[repr(C)]
+struct RsvgRectangle {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+type RsvgNewFromDataFn = unsafe extern "C" fn(
+    data: *const u8,
+    data_len: usize,
+    error: *mut *mut glib::ffi::GError,
+) -> *mut c_void;
+
+type RsvgRenderDocumentFn = unsafe extern "C" fn(
+    handle: *mut c_void,
+    cr: *mut cairo::ffi::cairo_t,
+    viewport: *const RsvgRectangle,
+    error: *mut *mut glib::ffi::GError,
+) -> glib::ffi::gboolean;
+
+/// Runtime-`dlopen` handle for `librsvg-2.so.2` (`rsvg_handle_new_from_data` +
+/// `rsvg_handle_render_document`), avoiding Arch `gdk-pixbuf 2.44`'s `bwrap` + `glycin-svg`
+/// sandbox subprocesses (which add ~200ms per SVG and can deadlock on rapid multi-SVG prewarm).
+struct RsvgFfi {
+    _lib: *mut c_void,
+    new_from_data: RsvgNewFromDataFn,
+    render_document: RsvgRenderDocumentFn,
+}
+
+// SAFETY: `RsvgFfi` stores process-lifetime immutable function pointers from `dlopen(RTLD_LOCAL)`.
+unsafe impl Send for RsvgFfi {}
+unsafe impl Sync for RsvgFfi {}
+
+fn load_rsvg_ffi() -> Option<&'static RsvgFfi> {
+    static LIB: OnceLock<Option<RsvgFfi>> = OnceLock::new();
+    LIB.get_or_init(|| {
+        // SAFETY: Opening immutable system shared library `librsvg-2.so.2` and resolving two
+        // stable `>= 2.46` C ABI symbols verified against `/usr/include/librsvg-2.0/librsvg/`.
+        unsafe {
+            let handle = libc::dlopen(
+                c"librsvg-2.so.2".as_ptr(),
+                libc::RTLD_LAZY | libc::RTLD_LOCAL,
+            );
+            if handle.is_null() {
+                return None;
+            }
+            let new_sym = libc::dlsym(handle, c"rsvg_handle_new_from_data".as_ptr());
+            let render_sym = libc::dlsym(handle, c"rsvg_handle_render_document".as_ptr());
+            if new_sym.is_null() || render_sym.is_null() {
+                libc::dlclose(handle);
+                return None;
+            }
+            Some(RsvgFfi {
+                _lib: handle,
+                new_from_data: std::mem::transmute::<*mut c_void, RsvgNewFromDataFn>(new_sym),
+                render_document: std::mem::transmute::<*mut c_void, RsvgRenderDocumentFn>(
+                    render_sym,
+                ),
+            })
+        }
+    })
+    .as_ref()
+}
+
+/// Fast, zero-subprocess in-process SVG rasterizer via `dlopen("librsvg-2.so.2")` + Cairo.
+fn try_rasterize_svg_in_process(
+    svg_bytes: &[u8],
+    w: u16,
+    h: u16,
+    tint: Option<Rgb>,
+) -> Option<(u16, u16, Vec<u8>)> {
+    if svg_bytes.is_empty() {
+        return None;
+    }
+    let rsvg = load_rsvg_ffi()?;
+    let mut surface =
+        cairo::ImageSurface::create(cairo::Format::ARgb32, i32::from(w), i32::from(h)).ok()?;
+    {
+        let cr = cairo::Context::new(&surface).ok()?;
+        let viewport = RsvgRectangle {
+            x: 0.0,
+            y: 0.0,
+            width: f64::from(w),
+            height: f64::from(h),
+        };
+        // SAFETY: `svg_bytes`, `cr.to_raw_none()`, and `viewport` remain valid for the duration
+        // of the FFI calls; `handle` and any non-null `GError` are unconditionally freed.
+        let rendered = unsafe {
+            let mut err: *mut glib::ffi::GError = ptr::null_mut();
+            let handle = (rsvg.new_from_data)(svg_bytes.as_ptr(), svg_bytes.len(), &raw mut err);
+            if !err.is_null() {
+                glib::ffi::g_error_free(err);
+                err = ptr::null_mut();
+            }
+            if handle.is_null() {
+                return None;
+            }
+            let ok = (rsvg.render_document)(handle, cr.to_raw_none(), &raw const viewport, &raw mut err);
+            if !err.is_null() {
+                glib::ffi::g_error_free(err);
+            }
+            glib::gobject_ffi::g_object_unref(handle.cast());
+            ok != 0
+        };
+        if !rendered {
+            return None;
+        }
+    }
+    surface.flush();
+    let stride = surface.stride().max(0) as usize;
+    let dw = usize::from(w);
+    let dh = usize::from(h);
+    let data = surface.data().ok()?;
+    if data.len() < stride.saturating_mul(dh.saturating_sub(1)).saturating_add(dw * 4) {
+        return None;
+    }
+
+    let mut out = vec![0_u8; dw * dh * 4];
+    for y in 0..dh {
+        let src_row = &data[y * stride..y * stride + dw * 4];
+        let dst_row = &mut out[y * dw * 4..(y + 1) * dw * 4];
+        for (src_px, dst_px) in src_row.as_chunks::<4>().0.iter().zip(dst_row.as_chunks_mut::<4>().0)
+        {
+            // Little-endian Cairo ARGB32 stores premultiplied [B, G, R, A].
+            let a = src_px[3];
+            if a == 0 {
+                continue;
+            }
+            if let Some(rgb) = tint {
+                dst_px[0] = rgb.r;
+                dst_px[1] = rgb.g;
+                dst_px[2] = rgb.b;
+                dst_px[3] = a;
+            } else if a == 255 {
+                dst_px[0] = src_px[2];
+                dst_px[1] = src_px[1];
+                dst_px[2] = src_px[0];
+                dst_px[3] = 255;
+            } else {
+                let a16 = u16::from(a);
+                let unpremul = |c: u8| -> u8 { ((u16::from(c) * 255 + a16 / 2) / a16).min(255) as u8 };
+                dst_px[0] = unpremul(src_px[2]);
+                dst_px[1] = unpremul(src_px[1]);
+                dst_px[2] = unpremul(src_px[0]);
+                dst_px[3] = a;
+            }
+        }
+    }
+    if out.as_chunks::<4>().0.iter().any(|px| px[3] > 8) {
+        Some((w, h, out))
+    } else {
+        None
+    }
+}
 
 pub(crate) const BRAND_HORIZ_DARK_SVG: &[u8] =
     include_bytes!("../../../../../niri/assets/miku/miku-01-mark.svg");
@@ -35,6 +195,20 @@ pub(crate) const AI_ROBOT_SYMBOLIC_SVG: &[u8] =
     include_bytes!("../../../../../niri/assets/icons/niridesk-ai-assistant-symbolic.svg");
 pub(crate) const DECK_SLIDERS_SYMBOLIC_SVG: &[u8] =
     include_bytes!("../../../../../niri/assets/icons/niridesk-deck-symbolic.svg");
+pub(crate) const TELEM_CPU_SYMBOLIC_SVG: &[u8] =
+    include_bytes!("../../../../../niri/assets/icons/niridesk-telem-cpu-symbolic.svg");
+pub(crate) const TELEM_GPU_SYMBOLIC_SVG: &[u8] =
+    include_bytes!("../../../../../niri/assets/icons/niridesk-telem-gpu-symbolic.svg");
+pub(crate) const TELEM_MEM_SYMBOLIC_SVG: &[u8] =
+    include_bytes!("../../../../../niri/assets/icons/niridesk-telem-mem-symbolic.svg");
+
+/// Hardware telemetry domain glyph variants for the Instrument Strip (`CPU` / `GPU` / `MEM`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TelemGlyph {
+    Cpu = 0,
+    Gpu = 1,
+    Mem = 2,
+}
 
 /// Resolve a bundled asset relative to `niri/assets/` (dev tree or `$XDG_CONFIG_HOME/niri/assets/`).
 pub(crate) fn resolve_bundled_asset_path(rel_under_assets: &str) -> Option<PathBuf> {
@@ -117,6 +291,40 @@ pub(crate) fn load_deck_sliders_svg_bytes() -> &'static [u8] {
     })
 }
 
+/// Load a bundled pure-fill symbolic telemetry glyph SVG (disk override if present, else embedded).
+pub(crate) fn load_telem_svg_bytes(glyph: TelemGlyph) -> &'static [u8] {
+    static CPU_BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+    static GPU_BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+    static MEM_BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+
+    let (slot, rel, embedded): (&OnceLock<Vec<u8>>, &str, &[u8]) = match glyph {
+        TelemGlyph::Cpu => (
+            &CPU_BYTES,
+            "icons/niridesk-telem-cpu-symbolic.svg",
+            TELEM_CPU_SYMBOLIC_SVG,
+        ),
+        TelemGlyph::Gpu => (
+            &GPU_BYTES,
+            "icons/niridesk-telem-gpu-symbolic.svg",
+            TELEM_GPU_SYMBOLIC_SVG,
+        ),
+        TelemGlyph::Mem => (
+            &MEM_BYTES,
+            "icons/niridesk-telem-mem-symbolic.svg",
+            TELEM_MEM_SYMBOLIC_SVG,
+        ),
+    };
+    slot.get_or_init(|| {
+        if let Some(path) = resolve_bundled_asset_path(rel)
+            && let Ok(bytes) = std::fs::read(&path)
+            && !bytes.is_empty()
+        {
+            return bytes;
+        }
+        embedded.to_vec()
+    })
+}
+
 /// Rasterize SVG bytes into a straight RGBA8 bitmap of exact dimensions `dst_w × dst_h`
 /// (clamped within Stage IPC limits) with optional monochrome symbolic `tint`.
 pub(crate) fn rasterize_svg_rgba8(
@@ -130,6 +338,10 @@ pub(crate) fn rasterize_svg_rgba8(
     while usize::from(w) * usize::from(h) > MAX_STAGE_ICON_PIXELS {
         w = (w * 3 / 4).max(8);
         h = (h * 3 / 4).max(8);
+    }
+
+    if let Some(img) = try_rasterize_svg_in_process(svg_bytes, w, h, tint) {
+        return Some(img);
     }
 
     let gbytes = glib::Bytes::from(svg_bytes);
@@ -169,7 +381,11 @@ pub(crate) fn rasterize_svg_rgba8(
         for x in 0..copy_w {
             let soff = x * channels;
             let doff = ((oy + y) * dw + (ox + x)) * 4;
-            let alpha = if channels >= 4 { src_row[soff + 3] } else { 255 };
+            let alpha = if channels >= 4 {
+                src_row[soff + 3]
+            } else {
+                255
+            };
             if let Some(rgb) = tint {
                 if alpha > 0 {
                     out[doff] = rgb.r;
@@ -207,7 +423,9 @@ pub(crate) fn build_brand_texture(vertical: bool, dark: bool) -> Option<gdk4::Me
         (true, false) => (&VERT_LIGHT_PX, 56, 56),
     };
     let (w, h, rgba) = slot
-        .get_or_init(|| rasterize_svg_rgba8(load_brand_svg_bytes(vertical, dark), dst_w, dst_h, None))
+        .get_or_init(|| {
+            rasterize_svg_rgba8(load_brand_svg_bytes(vertical, dark), dst_w, dst_h, None)
+        })
         .as_ref()?;
     let bytes = glib::Bytes::from(rgba.as_slice());
     Some(gdk4::MemoryTexture::new(
@@ -266,8 +484,28 @@ pub(crate) fn build_tinted_deck_sliders_texture(tint: Rgb) -> Option<gdk4::Memor
     Some(texture_from_alpha_mask_32(mask, tint))
 }
 
-/// Pre-populate all 4 `01 | 39` brand RGBA8 bitmaps and both 32×32 symbolic alpha masks once
-/// during rail startup (`~50 KiB` total) so subsequent Dark/Light or DockEdge flips never spawn
+/// Build a tinted 32×32 `MemoryTexture` for a bundled telemetry glyph from its cached alpha mask.
+pub(crate) fn build_tinted_telem_texture(
+    glyph: TelemGlyph,
+    tint: Rgb,
+) -> Option<gdk4::MemoryTexture> {
+    static CPU_MASK: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    static GPU_MASK: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    static MEM_MASK: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+
+    let slot = match glyph {
+        TelemGlyph::Cpu => &CPU_MASK,
+        TelemGlyph::Gpu => &GPU_MASK,
+        TelemGlyph::Mem => &MEM_MASK,
+    };
+    let mask = slot
+        .get_or_init(|| extract_symbolic_alpha_mask_32(load_telem_svg_bytes(glyph)))
+        .as_ref()?;
+    Some(texture_from_alpha_mask_32(mask, tint))
+}
+
+/// Pre-populate all 4 `01 | 39` brand RGBA8 bitmaps and all 5 32×32 symbolic alpha masks once
+/// during rail startup (`~65 KiB` total) so subsequent Dark/Light or DockEdge flips never spawn
 /// an external `glycin` SVG loader subprocess on the GTK4 main loop.
 pub(crate) fn prewarm_bundled_icons() {
     for vertical in [false, true] {
@@ -277,6 +515,9 @@ pub(crate) fn prewarm_bundled_icons() {
     }
     let _ = build_tinted_ai_robot_texture(Rgb::WHITE);
     let _ = build_tinted_deck_sliders_texture(Rgb::WHITE);
+    for glyph in [TelemGlyph::Cpu, TelemGlyph::Gpu, TelemGlyph::Mem] {
+        let _ = build_tinted_telem_texture(glyph, Rgb::WHITE);
+    }
 }
 
 #[cfg(test)]
@@ -295,8 +536,8 @@ mod tests {
         assert_eq!((vw, vh), (56, 56));
 
         let tint = Rgb::hex("#39c5bb");
-        let (aw, ah, argba) = rasterize_svg_rgba8(AI_ROBOT_SYMBOLIC_SVG, 32, 32, Some(tint))
-            .expect("ai robot svg");
+        let (aw, ah, argba) =
+            rasterize_svg_rgba8(AI_ROBOT_SYMBOLIC_SVG, 32, 32, Some(tint)).expect("ai robot svg");
         assert_eq!((aw, ah), (32, 32));
         // Every opaque pixel must be strictly tinted to `tint`.
         for px in argba.as_chunks::<4>().0 {
@@ -308,5 +549,28 @@ mod tests {
         let (dw, dh, _) = rasterize_svg_rgba8(DECK_SLIDERS_SYMBOLIC_SVG, 32, 32, Some(tint))
             .expect("deck sliders svg");
         assert_eq!((dw, dh), (32, 32));
+
+        for (name, svg) in [
+            ("cpu", TELEM_CPU_SYMBOLIC_SVG),
+            ("gpu", TELEM_GPU_SYMBOLIC_SVG),
+            ("mem", TELEM_MEM_SYMBOLIC_SVG),
+        ] {
+            let (tw, th, trgba) = rasterize_svg_rgba8(svg, 32, 32, Some(tint))
+                .unwrap_or_else(|| panic!("{name} svg"));
+            assert_eq!((tw, th), (32, 32));
+            let mut visible = 0usize;
+            for px in trgba.as_chunks::<4>().0 {
+                if px[3] > 0 {
+                    assert_eq!((px[0], px[1], px[2]), (tint.r, tint.g, tint.b));
+                }
+                if px[3] > 8 {
+                    visible += 1;
+                }
+            }
+            assert!(
+                visible * 100 >= 15 * (32 * 32),
+                "{name} svg coverage too sparse: {visible}/1024"
+            );
+        }
     }
 }

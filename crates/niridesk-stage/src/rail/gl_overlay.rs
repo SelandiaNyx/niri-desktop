@@ -6,7 +6,7 @@
 //! - Maintains the single `512×512` `GL_RGBA8` `TextAtlas` GPU texture (incremental `glTexSubImage2D`
 //!   uploads strictly on glyph cache misses) and a bounded `MAX_ICON_CACHE_SLOTS` (`16`) map of
 //!   HiDPI SNI tray icon textures (premultiplied once on upload to eliminate dark fringes).
-//! - Renders [`RailSceneLayout`]'s rounded fills, `3px` micro-meter bars, HiDPI tray icons, and
+//! - Renders [`RailSceneLayout`]'s rounded fills, axis-aware level gauges, HiDPI tray icons, and
 //!   Pango/Cairo LRU text labels onto the currently bound rail EGL surface.
 //!
 //! # Non-Responsibilities
@@ -17,7 +17,9 @@ use std::ffi::{CStr, CString, c_void};
 
 use crate::ffi::gles::*;
 use crate::ffi::text_atlas::{ATLAS_HEIGHT, ATLAS_WIDTH, TextAtlas};
-use crate::rail::{MAX_ICON_CACHE_SLOTS, RailSceneLayout, RailTextAlign, TrayIconCache};
+use crate::rail::{
+    MAX_ICON_CACHE_SLOTS, RailMeterAxis, RailSceneLayout, RailTextAlign, TrayIconCache,
+};
 use crate::shaders::{UI_QUAD_VS, UI_ROUNDED_FILL_FS, UI_SPRITE_FS};
 
 struct FillLocs {
@@ -206,7 +208,7 @@ impl RailUiOverlayPass {
             }
         }
 
-        // 4. Draw rounded fills, 3px micro-meter bars, HiDPI tray icons, and crisp text labels.
+        // 4. Draw rounded fills, axis-aware level gauges, HiDPI tray icons, and crisp text labels.
         unsafe {
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
             glViewport(0, 0, phys_w.max(1), phys_h.max(1));
@@ -215,7 +217,7 @@ impl RailUiOverlayPass {
             glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
             glBindVertexArray(vao);
 
-            // 4a. Solid/translucent rounded UI rects + micro-meter bars.
+            // 4a. Solid/translucent rounded UI rects + axis-aware level gauges.
             glUseProgram(self.fill_prog);
             glUniform2f(self.fill_locs.u_resolution, log_w, log_h);
             glUniform4f(self.fill_locs.u_uv_rect, 0.0, 0.0, 1.0, 1.0);
@@ -232,24 +234,21 @@ impl RailUiOverlayPass {
             }
             for meter in &scene.meters {
                 let r = meter.track_rect;
-                self.draw_fill_rect(
-                    r.x as f32,
-                    r.y as f32,
-                    r.width as f32,
-                    r.height as f32,
-                    1.5,
-                    meter.track_rgba,
-                );
-                let fill_w = (r.width as f32 * meter.fill_fraction.clamp(0.0, 1.0)).max(0.0);
-                if fill_w >= 1.0 {
-                    self.draw_fill_rect(
-                        r.x as f32,
-                        r.y as f32,
-                        fill_w,
-                        r.height as f32,
-                        1.5,
-                        meter.fill_rgba,
-                    );
+                let (x, y, w, h) = (r.x as f32, r.y as f32, r.width as f32, r.height as f32);
+                let rad = (w.min(h) * 0.5).min(1.5);
+                self.draw_fill_rect(x, y, w, h, rad, meter.track_rgba);
+                let f = meter.fill_fraction.clamp(0.0, 1.0);
+                if f > 0.0 {
+                    match meter.axis {
+                        RailMeterAxis::Horizontal => {
+                            let fw = (w * f).max(2.0).min(w);
+                            self.draw_fill_rect(x, y, fw, h, rad, meter.fill_rgba);
+                        }
+                        RailMeterAxis::VerticalUp => {
+                            let fh = (h * f).max(2.0).min(h);
+                            self.draw_fill_rect(x, y + h - fh, w, fh, rad, meter.fill_rgba);
+                        }
+                    }
                 }
             }
 
@@ -290,9 +289,7 @@ impl RailUiOverlayPass {
                     RailTextAlign::Center => {
                         slot_rect.x as f32 + (slot_rect.width as f32 - draw_w) * 0.5
                     }
-                    RailTextAlign::Right => {
-                        slot_rect.x as f32 + (slot_rect.width as f32 - draw_w)
-                    }
+                    RailTextAlign::Right => slot_rect.x as f32 + (slot_rect.width as f32 - draw_w),
                 };
                 let dy = slot_rect.y as f32 + (slot_rect.height as f32 - draw_h) * 0.5;
                 glUniform4f(self.sprite_locs.u_rect, dx, dy, draw_w, draw_h);
@@ -323,15 +320,7 @@ impl RailUiOverlayPass {
         }
     }
 
-    unsafe fn draw_fill_rect(
-        &self,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        radius: f32,
-        rgba: [f32; 4],
-    ) {
+    unsafe fn draw_fill_rect(&self, x: f32, y: f32, w: f32, h: f32, radius: f32, rgba: [f32; 4]) {
         if w <= 0.0 || h <= 0.0 || rgba[3] <= 0.001 {
             return;
         }
@@ -443,7 +432,12 @@ unsafe fn compile_ui_shader(stage: GLenum, src: &str, label: &str) -> Result<GLu
         let mut buf = vec![0u8; len.max(1) as usize];
         let mut written: GLsizei = 0;
         unsafe {
-            glGetShaderInfoLog(shader, buf.len() as GLsizei, &mut written, buf.as_mut_ptr().cast());
+            glGetShaderInfoLog(
+                shader,
+                buf.len() as GLsizei,
+                &mut written,
+                buf.as_mut_ptr().cast(),
+            );
             glDeleteShader(shader);
         }
         let msg = String::from_utf8_lossy(&buf[..written.max(0) as usize]).into_owned();
@@ -485,7 +479,12 @@ unsafe fn link_ui_program(vs_src: &str, fs_src: &str, label: &str) -> Result<GLu
         let mut buf = vec![0u8; len.max(1) as usize];
         let mut written: GLsizei = 0;
         unsafe {
-            glGetProgramInfoLog(prog, buf.len() as GLsizei, &mut written, buf.as_mut_ptr().cast());
+            glGetProgramInfoLog(
+                prog,
+                buf.len() as GLsizei,
+                &mut written,
+                buf.as_mut_ptr().cast(),
+            );
             glDeleteProgram(prog);
         }
         let msg = String::from_utf8_lossy(&buf[..written.max(0) as usize]).into_owned();

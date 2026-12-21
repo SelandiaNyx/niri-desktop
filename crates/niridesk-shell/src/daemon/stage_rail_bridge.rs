@@ -33,6 +33,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gtk4::prelude::*;
+use niridesk_design::telemetry_policy::{NET_ACTIVE_BPS, format_compact_gib, format_compact_rate};
 use niridesk_design::{Rgb, StageUiResidencePolicy};
 use niridesk_ipc::stage::{
     MAX_STAGE_RAIL_APPS, MAX_STAGE_RAIL_TRAY_ITEMS, MAX_STAGE_RAIL_WORKSPACES,
@@ -51,7 +52,8 @@ use crate::state::{
     BackendCommand, QuickDeckSection, ShellModel, UiEvent, local_clock_parts, weekday_short,
 };
 use crate::surfaces::rail::bundled_icons::{
-    load_ai_robot_svg_bytes, load_brand_svg_bytes, load_deck_sliders_svg_bytes, rasterize_svg_rgba8,
+    TelemGlyph, load_ai_robot_svg_bytes, load_brand_svg_bytes, load_deck_sliders_svg_bytes,
+    load_telem_svg_bytes, rasterize_svg_rgba8,
 };
 use crate::surfaces::{
     notification_bell_icon_name, perf_mode_icon_name, resolve_first_available_icon,
@@ -171,22 +173,6 @@ fn format_recording_mmss(elapsed_ms: u64) -> String {
     format!("{mins:02}:{secs:02}")
 }
 
-fn format_compact_net_rate(bytes_per_sec: u64) -> String {
-    // Strictly <= 5 chars (Opus 5.5 telemetry spec): `<100` keeps 1 decimal (`12.4M`),
-    // `>=100` uses integer (`124M`), suffix `K`/`M`/`G` without `/s`.
-    if bytes_per_sec < 1024 {
-        "0K".to_string()
-    } else if bytes_per_sec < 1024 * 1024 {
-        format!("{}K", (bytes_per_sec / 1024).max(1))
-    } else if bytes_per_sec < 100 * 1024 * 1024 {
-        format!("{:.1}M", bytes_per_sec as f64 / (1024.0 * 1024.0))
-    } else if bytes_per_sec < 1024 * 1024 * 1024 {
-        format!("{}M", bytes_per_sec / (1024 * 1024))
-    } else {
-        format!("{:.1}G", bytes_per_sec as f64 / (1024.0 * 1024.0 * 1024.0))
-    }
-}
-
 struct ExtractedStageTelemetry {
     cpu_pct: u8,
     cpu_temp_c: Option<i16>,
@@ -194,10 +180,13 @@ struct ExtractedStageTelemetry {
     gpu_temp_c: Option<i16>,
     mem_pct: u8,
     mem_temp_c: Option<i16>,
+    mem_used_label: Option<String>,
     net_pct: u8,
     net_label: Option<String>,
     net_rx_label: Option<String>,
     net_tx_label: Option<String>,
+    net_rx_active: bool,
+    net_tx_active: bool,
 }
 
 fn round_temp_c(v: Option<f32>) -> Option<i16> {
@@ -214,10 +203,13 @@ fn extract_telemetry_metrics(tele: Option<&SystemTelemetrySnapshot>) -> Extracte
             gpu_temp_c: None,
             mem_pct: 0,
             mem_temp_c: None,
+            mem_used_label: None,
             net_pct: 0,
             net_label: Some("0K".to_string()),
             net_rx_label: Some("0K".to_string()),
             net_tx_label: Some("0K".to_string()),
+            net_rx_active: false,
+            net_tx_active: false,
         };
     };
     let cpu_pct = t.cpu.usage_percent.clamp(0.0, 100.0).round() as u8;
@@ -227,6 +219,7 @@ fn extract_telemetry_metrics(tele: Option<&SystemTelemetrySnapshot>) -> Extracte
     let gpu_temp_c = round_temp_c(primary_gpu.and_then(|g| g.pkg_temp_c));
     let mem_pct = t.memory.usage_percent.clamp(0.0, 100.0).round() as u8;
     let mem_temp_c = round_temp_c(t.memory_temp_c());
+    let mem_used_label = Some(format_compact_gib(t.memory.used_bytes));
     let rx = t.network.rx_bytes_per_sec;
     let tx = t.network.tx_bytes_per_sec;
     let peak_net = rx.max(tx);
@@ -242,10 +235,13 @@ fn extract_telemetry_metrics(tele: Option<&SystemTelemetrySnapshot>) -> Extracte
         gpu_temp_c,
         mem_pct,
         mem_temp_c,
+        mem_used_label,
         net_pct,
-        net_label: Some(format_compact_net_rate(peak_net)),
-        net_rx_label: Some(format_compact_net_rate(rx)),
-        net_tx_label: Some(format_compact_net_rate(tx)),
+        net_label: Some(format_compact_rate(peak_net)),
+        net_rx_label: Some(format_compact_rate(rx)),
+        net_tx_label: Some(format_compact_rate(tx)),
+        net_rx_active: rx >= NET_ACTIVE_BPS,
+        net_tx_active: tx >= NET_ACTIVE_BPS,
     }
 }
 
@@ -304,11 +300,16 @@ fn compute_app_icon_hash(app_id: &str, icon_spec: Option<&str>, fallback_ink: Rg
 enum UiIconKind {
     ThemeSymbolic,
     /// Dual-color vector brand emblem (`miku-01-mark*.svg`, never monochrome tinted).
-    BrandVector { vertical: bool, dark: bool },
+    BrandVector {
+        vertical: bool,
+        dark: bool,
+    },
     /// Bundled pure-fill symbolic AI Assistant robot SVG.
     BundledAiRobot,
     /// Bundled pure-fill symbolic Quick Control Deck dual-slider SVG.
     BundledDeckSliders,
+    /// Bundled pure-fill symbolic Instrument Strip telemetry glyph SVG.
+    BundledTelemetry(TelemGlyph),
 }
 
 struct UiIconSpec {
@@ -332,6 +333,7 @@ fn compute_ui_slot_hash(spec: &UiIconSpec) -> u64 {
         }
         UiIconKind::BundledAiRobot => h = fnv1a_update(h, &[0xfe, 2]),
         UiIconKind::BundledDeckSliders => h = fnv1a_update(h, &[0xfe, 3]),
+        UiIconKind::BundledTelemetry(g) => h = fnv1a_update(h, &[0xfe, 4, g as u8]),
     }
     if let Some(rgb) = spec.tint {
         h = fnv1a_update(h, &[rgb.r, rgb.g, rgb.b, 0xff]);
@@ -359,7 +361,9 @@ fn build_ui_icon_specs(model: &ShellModel) -> Vec<UiIconSpec> {
     let (net_connected, net_wifi) = match model.network_status.as_ref() {
         Some(st) => (
             st.connected,
-            st.primary_connection_type.to_ascii_lowercase().contains("wireless")
+            st.primary_connection_type
+                .to_ascii_lowercase()
+                .contains("wireless")
                 || st.active_ssid.is_some(),
         ),
         None => (true, false),
@@ -490,6 +494,27 @@ fn build_ui_icon_specs(model: &ShellModel) -> Vec<UiIconSpec> {
         .filter_map(|d| d.percent)
         .min()
     {
+        if model.snapshot.rail_show_telemetry {
+            specs.push(UiIconSpec {
+                slot: "telem_cpu",
+                icon_name: "niridesk-telem-cpu-symbolic",
+                tint: Some(r.ink_secondary),
+                kind: UiIconKind::BundledTelemetry(TelemGlyph::Cpu),
+            });
+            specs.push(UiIconSpec {
+                slot: "telem_gpu",
+                icon_name: "niridesk-telem-gpu-symbolic",
+                tint: Some(r.ink_secondary),
+                kind: UiIconKind::BundledTelemetry(TelemGlyph::Gpu),
+            });
+            specs.push(UiIconSpec {
+                slot: "telem_mem",
+                icon_name: "niridesk-telem-mem-symbolic",
+                tint: Some(r.ink_secondary),
+                kind: UiIconKind::BundledTelemetry(TelemGlyph::Mem),
+            });
+        }
+
         specs.push(UiIconSpec {
             slot: "batt",
             icon_name: "input-mouse-symbolic",
@@ -504,6 +529,27 @@ fn build_ui_icon_specs(model: &ShellModel) -> Vec<UiIconSpec> {
             MprisPlaybackStatus::Paused => ("media-playback-pause-symbolic", r.ink_muted),
             MprisPlaybackStatus::Stopped => ("media-playback-start-symbolic", r.ink_muted),
         };
+        if model.snapshot.rail_show_telemetry {
+            specs.push(UiIconSpec {
+                slot: "telem_cpu",
+                icon_name: "niridesk-telem-cpu-symbolic",
+                tint: Some(r.ink_secondary),
+                kind: UiIconKind::BundledTelemetry(TelemGlyph::Cpu),
+            });
+            specs.push(UiIconSpec {
+                slot: "telem_gpu",
+                icon_name: "niridesk-telem-gpu-symbolic",
+                tint: Some(r.ink_secondary),
+                kind: UiIconKind::BundledTelemetry(TelemGlyph::Gpu),
+            });
+            specs.push(UiIconSpec {
+                slot: "telem_mem",
+                icon_name: "niridesk-telem-mem-symbolic",
+                tint: Some(r.ink_secondary),
+                kind: UiIconKind::BundledTelemetry(TelemGlyph::Mem),
+            });
+        }
+
         specs.push(UiIconSpec {
             slot: "media",
             icon_name,
@@ -513,6 +559,27 @@ fn build_ui_icon_specs(model: &ShellModel) -> Vec<UiIconSpec> {
     }
 
     if model.snapshot.mic_muted {
+        if model.snapshot.rail_show_telemetry {
+            specs.push(UiIconSpec {
+                slot: "telem_cpu",
+                icon_name: "niridesk-telem-cpu-symbolic",
+                tint: Some(r.ink_secondary),
+                kind: UiIconKind::BundledTelemetry(TelemGlyph::Cpu),
+            });
+            specs.push(UiIconSpec {
+                slot: "telem_gpu",
+                icon_name: "niridesk-telem-gpu-symbolic",
+                tint: Some(r.ink_secondary),
+                kind: UiIconKind::BundledTelemetry(TelemGlyph::Gpu),
+            });
+            specs.push(UiIconSpec {
+                slot: "telem_mem",
+                icon_name: "niridesk-telem-mem-symbolic",
+                tint: Some(r.ink_secondary),
+                kind: UiIconKind::BundledTelemetry(TelemGlyph::Mem),
+            });
+        }
+
         specs.push(UiIconSpec {
             slot: "mic_muted",
             icon_name: "microphone-disabled-symbolic",
@@ -522,11 +589,53 @@ fn build_ui_icon_specs(model: &ShellModel) -> Vec<UiIconSpec> {
     }
 
     if model.snapshot.idle_inhibited {
+        if model.snapshot.rail_show_telemetry {
+            specs.push(UiIconSpec {
+                slot: "telem_cpu",
+                icon_name: "niridesk-telem-cpu-symbolic",
+                tint: Some(r.ink_secondary),
+                kind: UiIconKind::BundledTelemetry(TelemGlyph::Cpu),
+            });
+            specs.push(UiIconSpec {
+                slot: "telem_gpu",
+                icon_name: "niridesk-telem-gpu-symbolic",
+                tint: Some(r.ink_secondary),
+                kind: UiIconKind::BundledTelemetry(TelemGlyph::Gpu),
+            });
+            specs.push(UiIconSpec {
+                slot: "telem_mem",
+                icon_name: "niridesk-telem-mem-symbolic",
+                tint: Some(r.ink_secondary),
+                kind: UiIconKind::BundledTelemetry(TelemGlyph::Mem),
+            });
+        }
+
         specs.push(UiIconSpec {
             slot: "awake",
             icon_name: "weather-clear-symbolic",
             tint: Some(r.warning),
             kind: UiIconKind::ThemeSymbolic,
+        });
+    }
+
+    if model.snapshot.rail_show_telemetry {
+        specs.push(UiIconSpec {
+            slot: "telem_cpu",
+            icon_name: "niridesk-telem-cpu-symbolic",
+            tint: Some(r.ink_secondary),
+            kind: UiIconKind::BundledTelemetry(TelemGlyph::Cpu),
+        });
+        specs.push(UiIconSpec {
+            slot: "telem_gpu",
+            icon_name: "niridesk-telem-gpu-symbolic",
+            tint: Some(r.ink_secondary),
+            kind: UiIconKind::BundledTelemetry(TelemGlyph::Gpu),
+        });
+        specs.push(UiIconSpec {
+            slot: "telem_mem",
+            icon_name: "niridesk-telem-mem-symbolic",
+            tint: Some(r.ink_secondary),
+            kind: UiIconKind::BundledTelemetry(TelemGlyph::Mem),
         });
     }
 
@@ -629,35 +738,43 @@ pub(crate) fn build_stage_rail_state(model: &ShellModel) -> StageRailState {
     let clock_secondary = Some(weekday_short(dow, model.locale()).to_string());
 
     let recording_active = model.snapshot.recording_active;
-    let recording_label = recording_active.then(|| format_recording_mmss(model.recording_elapsed_ms));
+    let recording_label =
+        recording_active.then(|| format_recording_mmss(model.recording_elapsed_ms));
 
-    let (media_present, media_playing, media_label, media_progress_permille) = match model.mpris.as_ref() {
-        Some(track) => {
-            let playing = track.status == MprisPlaybackStatus::Playing;
-            let lbl = if !track.title.trim().is_empty() {
-                Some(track.title.trim().to_string())
-            } else if !track.player_identity.trim().is_empty() {
-                Some(track.player_identity.trim().to_string())
-            } else {
-                None
-            };
-            let progress_permille = track.length_us.filter(|&l| l > 0).map(|len_us| {
-                let extra_us = if playing {
-                    model
-                        .mpris_synced_at
-                        .map_or(0_i64, |t| i64::try_from(t.elapsed().as_micros()).unwrap_or(0))
+    let (media_present, media_playing, media_label, media_progress_permille) =
+        match model.mpris.as_ref() {
+            Some(track) => {
+                let playing = track.status == MprisPlaybackStatus::Playing;
+                let lbl = if !track.title.trim().is_empty() {
+                    Some(track.title.trim().to_string())
+                } else if !track.player_identity.trim().is_empty() {
+                    Some(track.player_identity.trim().to_string())
                 } else {
-                    0
+                    None
                 };
-                let est_us = track.position_us.max(0).saturating_add(extra_us).clamp(0, len_us);
-                // Quantize to 1% increments (`0..=100` * 10) so Idle 0 FPS stays crisp.
-                let pct = ((est_us as f64 / len_us as f64) * 100.0).round().clamp(0.0, 100.0) as u16;
-                pct * 10
-            });
-            (true, playing, lbl, progress_permille)
-        }
-        None => (false, false, None, None),
-    };
+                let progress_permille = track.length_us.filter(|&l| l > 0).map(|len_us| {
+                    let extra_us = if playing {
+                        model.mpris_synced_at.map_or(0_i64, |t| {
+                            i64::try_from(t.elapsed().as_micros()).unwrap_or(0)
+                        })
+                    } else {
+                        0
+                    };
+                    let est_us = track
+                        .position_us
+                        .max(0)
+                        .saturating_add(extra_us)
+                        .clamp(0, len_us);
+                    // Quantize to 1% increments (`0..=100` * 10) so Idle 0 FPS stays crisp.
+                    let pct = ((est_us as f64 / len_us as f64) * 100.0)
+                        .round()
+                        .clamp(0.0, 100.0) as u16;
+                    pct * 10
+                });
+                (true, playing, lbl, progress_permille)
+            }
+            None => (false, false, None, None),
+        };
     let media_island_open = model
         .snapshot
         .open_surfaces
@@ -674,10 +791,13 @@ pub(crate) fn build_stage_rail_state(model: &ShellModel) -> StageRailState {
             gpu_temp_c: None,
             mem_pct: 0,
             mem_temp_c: None,
+            mem_used_label: None,
             net_pct: 0,
             net_label: None,
             net_rx_label: None,
             net_tx_label: None,
+            net_rx_active: false,
+            net_tx_active: false,
         }
     };
 
@@ -727,7 +847,9 @@ pub(crate) fn build_stage_rail_state(model: &ShellModel) -> StageRailState {
     let (net_connected, net_wifi) = match model.network_status.as_ref() {
         Some(st) => (
             st.connected,
-            st.primary_connection_type.to_ascii_lowercase().contains("wireless")
+            st.primary_connection_type
+                .to_ascii_lowercase()
+                .contains("wireless")
                 || st.active_ssid.is_some(),
         ),
         None => (true, false),
@@ -766,10 +888,13 @@ pub(crate) fn build_stage_rail_state(model: &ShellModel) -> StageRailState {
         gpu_temp_c: telem.gpu_temp_c,
         mem_pct: telem.mem_pct,
         mem_temp_c: telem.mem_temp_c,
+        mem_used_label: telem.mem_used_label,
         net_pct: telem.net_pct,
         net_label: telem.net_label,
         net_rx_label: telem.net_rx_label,
         net_tx_label: telem.net_tx_label,
+        net_rx_active: telem.net_rx_active,
+        net_tx_active: telem.net_tx_active,
         tray_items,
         tray_total_count: active_tray_total,
         volume_pct: model.snapshot.audio_volume_percent.min(150) as u8,
@@ -824,7 +949,9 @@ pub(crate) fn resize_rgba8_bilinear(
     if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
         return None;
     }
-    let expected = (src_w as usize).checked_mul(src_h as usize)?.checked_mul(4)?;
+    let expected = (src_w as usize)
+        .checked_mul(src_h as usize)?
+        .checked_mul(4)?;
     if src.len() < expected {
         return None;
     }
@@ -876,7 +1003,10 @@ pub(crate) fn resize_rgba8_bilinear(
     Some(out)
 }
 
-fn pixbuf_to_centered_rgba8(pb: &gtk4::gdk_pixbuf::Pixbuf, target_px: u16) -> Option<(u16, u16, Vec<u8>)> {
+fn pixbuf_to_centered_rgba8(
+    pb: &gtk4::gdk_pixbuf::Pixbuf,
+    target_px: u16,
+) -> Option<(u16, u16, Vec<u8>)> {
     let w = pb.width().max(1) as usize;
     let h = pb.height().max(1) as usize;
     let channels = pb.n_channels().max(3) as usize;
@@ -906,7 +1036,11 @@ fn pixbuf_to_centered_rgba8(pb: &gtk4::gdk_pixbuf::Pixbuf, target_px: u16) -> Op
             out[doff] = src_row[soff];
             out[doff + 1] = src_row[soff + 1];
             out[doff + 2] = src_row[soff + 2];
-            out[doff + 3] = if channels >= 4 { src_row[soff + 3] } else { 255 };
+            out[doff + 3] = if channels >= 4 {
+                src_row[soff + 3]
+            } else {
+                255
+            };
         }
     }
     if sni_pixmap_has_visible_pixels(&out) {
@@ -917,7 +1051,17 @@ fn pixbuf_to_centered_rgba8(pb: &gtk4::gdk_pixbuf::Pixbuf, target_px: u16) -> Op
 }
 
 fn load_pixbuf_as_centered_rgba8(path: &Path, target_px: u16) -> Option<(u16, u16, Vec<u8>)> {
-    let px = i32::from(target_px.clamp(16, MAX_STAGE_TRAY_ICON_PX));
+    let dim = target_px.clamp(16, MAX_STAGE_TRAY_ICON_PX);
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+        && let Ok(bytes) = std::fs::read(path)
+        && let Some(img) = rasterize_svg_rgba8(&bytes, dim, dim, None)
+    {
+        return Some(img);
+    }
+    let px = i32::from(dim);
     let pb = gtk4::gdk_pixbuf::Pixbuf::from_file_at_scale(path, px, px, true).ok()?;
     pixbuf_to_centered_rgba8(&pb, target_px)
 }
@@ -930,8 +1074,15 @@ fn load_gio_file_as_centered_rgba8(
         return load_pixbuf_as_centered_rgba8(&path, target_px);
     }
     // Supports embedded `resource://` Adwaita symbolic icons on minimal Arch installs.
+    let dim = target_px.clamp(16, MAX_STAGE_TRAY_ICON_PX);
+    if file.uri().to_ascii_lowercase().ends_with(".svg")
+        && let Ok((bytes, _)) = file.load_bytes(gtk4::gio::Cancellable::NONE)
+        && let Some(img) = rasterize_svg_rgba8(&bytes, dim, dim, None)
+    {
+        return Some(img);
+    }
     let stream = file.read(gtk4::gio::Cancellable::NONE).ok()?;
-    let px = i32::from(target_px.clamp(16, MAX_STAGE_TRAY_ICON_PX));
+    let px = i32::from(dim);
     let pb = gtk4::gdk_pixbuf::Pixbuf::from_stream_at_scale(
         &stream,
         px,
@@ -1022,8 +1173,8 @@ fn resolve_ui_slot_icon_rgba8(
             // `target_px` corresponds to logical 20px at output scale (`scale = dim / 20`):
             // horizontal lockup is 40×20 (`dim*2 × dim`); vertical lockup is 28×28 (`1.4*dim`).
             let (dst_w, dst_h) = if vertical {
-                let side = ((u32::from(dim) * 14).div_ceil(10) as u16)
-                    .clamp(28, MAX_STAGE_TRAY_ICON_PX);
+                let side =
+                    ((u32::from(dim) * 14).div_ceil(10) as u16).clamp(28, MAX_STAGE_TRAY_ICON_PX);
                 (side, side)
             } else {
                 let w = (dim.saturating_mul(2)).clamp(40, MAX_STAGE_TRAY_ICON_PX);
@@ -1043,6 +1194,14 @@ fn resolve_ui_slot_icon_rgba8(
         UiIconKind::BundledDeckSliders => {
             let bytes = load_deck_sliders_svg_bytes();
             if let Some(img) = rasterize_svg_rgba8(bytes, dim, dim, spec.tint) {
+                return Some(img);
+            }
+        }
+        UiIconKind::BundledTelemetry(g) => {
+            let bytes = load_telem_svg_bytes(g);
+            let d = ((u32::from(dim) * 4 / 5) as u16 + 1) & !1;
+            let d = d.clamp(16, MAX_STAGE_TRAY_ICON_PX);
+            if let Some(img) = rasterize_svg_rgba8(bytes, d, d, spec.tint) {
                 return Some(img);
             }
         }
@@ -1077,7 +1236,9 @@ fn resolve_app_icon_rgba8(
             }
         }
         let is_sym = ic.ends_with("-symbolic");
-        if let Some(img) = load_icon_theme_as_rgba8(ic, dim, is_sym.then_some(model.theme.roles.ink)) {
+        if let Some(img) =
+            load_icon_theme_as_rgba8(ic, dim, is_sym.then_some(model.theme.roles.ink))
+        {
             return Some(img);
         }
     }
@@ -1670,6 +1831,58 @@ mod tests {
         assert_eq!(state.tray_items[0].icon_hash, 0);
         assert_ne!(state.tray_items[1].icon_hash, 0);
         assert!(state.tray_items[1].has_menu);
+        assert!(state.ui_icon_hash("telem_cpu").is_some());
+        assert!(state.ui_icon_hash("telem_gpu").is_some());
+        assert!(state.ui_icon_hash("telem_mem").is_some());
+        assert_eq!(build_ui_icon_specs(&model).len(), 11);
+    }
+
+    #[test]
+    fn extract_telemetry_metrics_populates_mem_used_and_net_activity_flags() {
+        use niridesk_sys::{CpuTelemetry, MemoryTelemetry, NetworkTelemetry};
+
+        let none_metrics = extract_telemetry_metrics(None);
+        assert_eq!(none_metrics.mem_used_label, None);
+        assert!(!none_metrics.net_rx_active);
+        assert!(!none_metrics.net_tx_active);
+
+        let snap = SystemTelemetrySnapshot {
+            cpu: CpuTelemetry {
+                usage_percent: 25.0,
+                per_core_percent: vec![25.0],
+                cur_freq_mhz: 3200,
+                min_freq_mhz: 800,
+                max_freq_mhz: 4800,
+                scaling_driver: "amd-pstate".into(),
+                scaling_governor: "powersave".into(),
+                epp: None,
+                available_epp: Vec::new(),
+                package_temp_c: Some(55.0),
+            },
+            memory: MemoryTelemetry {
+                total_bytes: 16 * 1024 * 1024 * 1024,
+                available_bytes: 6 * 1024 * 1024 * 1024,
+                used_bytes: (9.6 * 1024.0 * 1024.0 * 1024.0) as u64,
+                usage_percent: 60.0,
+                swap_total_bytes: 0,
+                swap_free_bytes: 0,
+                swap_used_bytes: 0,
+                swap_usage_percent: 0.0,
+            },
+            disks: Vec::new(),
+            nvme_temps: Vec::new(),
+            gpus: Vec::new(),
+            network: NetworkTelemetry {
+                interface: Some("wlan0".into()),
+                ipv4: Some("192.168.1.50".into()),
+                rx_bytes_per_sec: NET_ACTIVE_BPS,
+                tx_bytes_per_sec: NET_ACTIVE_BPS - 1,
+            },
+        };
+        let metrics = extract_telemetry_metrics(Some(&snap));
+        assert_eq!(metrics.mem_used_label.as_deref(), Some("9.6G"));
+        assert!(metrics.net_rx_active);
+        assert!(!metrics.net_tx_active);
     }
 
     #[test]

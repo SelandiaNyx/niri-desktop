@@ -10,8 +10,9 @@
 //!   3. `center`: Centered Dynamic Island (`HH:MM · Day` inline on horizontal rails, `HH / MM / Day`
 //!      stacked on vertical rails) + conditional activity capsule (recording pill, focus timer,
 //!      MPRIS play/pause icon, DND/mic-muted/awake micro-icons).
-//!   4. `telemetry`: 4-cell two-line hardware telemetry (`CPU`/`GPU`/`MEM`/`NET` tag + tabular value
-//!      + `3px` micro-meter bar) + hairline divider + up to 8 real HiDPI SNI system tray icons.
+//!   4. `telemetry`: Instrument Strip (`CPU`/`GPU`/`MEM` 16×16 symbolic glyphs + right-aligned
+//!      tabular stack + axis-aware level gauge; `NET` dual-row `↓`/`↑` activity) + hairline
+//!      divider + up to 8 real HiDPI SNI system tray icons.
 //!   5. `end`: Full symbolic SVG icon Controls Pod (Volume, Network, Bluetooth, optional Wireless
 //!      Battery capsule, Performance Mode, Notification Bell + compact unread badge) + hairline
 //!      divider + Actions Pod (AI Drawer, Quick Deck with brightness scroll, Power Menu).
@@ -25,6 +26,9 @@
 use niridesk_design::ResolvedTheme;
 use niridesk_ipc::stage::StageRailState;
 
+use super::telemetry_cells::{
+    TelemOut, TelemPalette, choose_compact, emit_telemetry_cells, telem_core_span,
+};
 use crate::cli::StageEdge;
 use crate::layout::{IntRect, StagePillSpec, StageSurfaceGeometry};
 
@@ -123,13 +127,22 @@ pub struct RailIconDraw {
     pub fallback_badge: bool,
 }
 
-/// Compact `3px` micro-meter bar inside the telemetry capsule (`CPU`/`GPU`/`MEM`/`NET`).
+/// Fill direction for [`RailMeterBar`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RailMeterAxis {
+    #[default]
+    Horizontal,
+    VerticalUp,
+}
+
+/// Axis-aware level gauge or media progress bar inside the optical rail.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RailMeterBar {
     pub track_rect: IntRect,
     pub fill_fraction: f32,
     pub fill_rgba: [f32; 4],
     pub track_rgba: [f32; 4],
+    pub axis: RailMeterAxis,
 }
 
 /// Complete per-frame logical layout + UI draw lists for `niridesk-stage --role full`.
@@ -184,39 +197,6 @@ fn rgb_to_u8(r: u8, g: u8, b: u8, a: u8) -> [u8; 4] {
     [r, g, b, a]
 }
 
-/// Temperature color ramp matching Opus 5.5 spec:
-/// `<60°` muted, `60–79°` ink, `80–89°` warning, `>=90°` error.
-fn temp_color_u8(
-    temp_c: i16,
-    muted: [u8; 4],
-    ink: [u8; 4],
-    warn: [u8; 4],
-    err: [u8; 4],
-) -> [u8; 4] {
-    if temp_c >= 90 {
-        err
-    } else if temp_c >= 80 {
-        warn
-    } else if temp_c >= 60 {
-        ink
-    } else {
-        muted
-    }
-}
-
-/// Strip fractional decimal on tight vertical rails so `12.4M` becomes `12M` (`<= 4` chars + arrow).
-fn compact_vertical_rate(rate: &str) -> String {
-    if rate.len() <= 4 {
-        return rate.to_string();
-    }
-    if let Some(dot) = rate.find('.')
-        && let Some(unit) = rate.chars().last()
-    {
-        return format!("{}{}", &rate[..dot], unit);
-    }
-    rate.chars().take(4).collect()
-}
-
 /// Build the complete 4-edge Spatial Glass v2 optical rail geometry, hit-boxes, and UI draw lists.
 #[allow(clippy::too_many_arguments)]
 pub fn build_rail_scene_layout(
@@ -268,23 +248,24 @@ pub fn build_rail_scene_layout(
     };
     let pad_ends = margin.max(8);
 
-    let make_rect = |major_pos: i32, major_size: i32, cross_inset: i32, cross_size: i32| -> IntRect {
-        if vertical {
-            IntRect::new(
-                track_origin_cross + cross_inset,
-                major_pos,
-                cross_size.max(1),
-                major_size.max(1),
-            )
-        } else {
-            IntRect::new(
-                major_pos,
-                track_origin_cross + cross_inset,
-                major_size.max(1),
-                cross_size.max(1),
-            )
-        }
-    };
+    let make_rect =
+        |major_pos: i32, major_size: i32, cross_inset: i32, cross_size: i32| -> IntRect {
+            if vertical {
+                IntRect::new(
+                    track_origin_cross + cross_inset,
+                    major_pos,
+                    cross_size.max(1),
+                    major_size.max(1),
+                )
+            } else {
+                IntRect::new(
+                    major_pos,
+                    track_origin_cross + cross_inset,
+                    major_size.max(1),
+                    cross_size.max(1),
+                )
+            }
+        };
 
     // --- Measure exact major-axis extents for all 5 Spatial Glass v2 islands ---
     let inner_pad = if vertical { 5 } else { 7 };
@@ -318,8 +299,8 @@ pub fn build_rail_scene_layout(
         })
         .collect();
     let ws_gap = 3_i32;
-    let ws_total: i32 = ws_widths.iter().sum::<i32>()
-        + (ws_widths.len().saturating_sub(1) as i32) * ws_gap;
+    let ws_total: i32 =
+        ws_widths.iter().sum::<i32>() + (ws_widths.len().saturating_sub(1) as i32) * ws_gap;
     let nav_len = (inner_pad * 2 + brand_span + divider_span + ws_total).min(major_len / 3);
 
     // Zone 2: Running Applications Dock (`apps`)
@@ -412,45 +393,20 @@ pub fn build_rail_scene_layout(
         0
     };
     let has_unread = state.unread_notifications > 0;
-    let notif_span = if has_unread && !vertical { 44 } else { ctrl_btn };
+    let notif_span = if has_unread && !vertical {
+        44
+    } else {
+        ctrl_btn
+    };
     // Controls: vol + net + bt + [batt] + perf + notif
     let controls_count = 5 + i32::from(has_wireless_batt);
-    let controls_span = ctrl_btn * 4
-        + notif_span
-        + batt_span
-        + (controls_count - 1) * ctrl_gap;
+    let controls_span = ctrl_btn * 4 + notif_span + batt_span + (controls_count - 1) * ctrl_gap;
     // Actions: AI Assistant + Quick Control Deck (Power unified into Quick Deck & right-click Deck).
     let actions_span = ctrl_btn * 2 + ctrl_gap;
-    let end_len = (inner_pad * 2 + controls_span + divider_span + actions_span)
-        .min((major_len * 2) / 5);
+    let end_len =
+        (inner_pad * 2 + controls_span + divider_span + actions_span).min((major_len * 2) / 5);
 
-    // Zone 4: Telemetry + SNI System Tray Island (`telemetry`, matching GTK4 `telemetry_window`!)
-    let tray_visible_n = state.tray_items.len().min(8) as i32;
-    let tray_cell = 28_i32;
-    let tray_span = if tray_visible_n > 0 {
-        tray_visible_n * tray_cell
-    } else {
-        0
-    };
-    let telem_cell = if vertical { 40 } else { 56 };
-    let telem_gap = 2_i32;
-    let telem_core_span = if state.show_telemetry {
-        4 * telem_cell + 3 * telem_gap
-    } else {
-        0
-    };
-    let telem_has_both = telem_core_span > 0 && tray_span > 0;
-    let telem_len = if telem_core_span > 0 || tray_span > 0 {
-        (inner_pad * 2
-            + telem_core_span
-            + if telem_has_both { divider_span } else { 0 }
-            + tray_span)
-            .min((major_len * 2) / 5)
-    } else {
-        0
-    };
-
-    // --- Non-overlapping 5-island major-axis solver ---
+    // --- Non-overlapping 5-island major-axis anchor bounds ---
     let nav_pos = pad_ends;
     let apps_pos = nav_pos + nav_len + island_gap;
     let left_floor = if apps_len > 0 {
@@ -459,6 +415,45 @@ pub fn build_rail_scene_layout(
         nav_pos + nav_len + island_gap
     };
     let end_pos = (major_len - pad_ends - end_len).max(left_floor + 40);
+
+    // Zone 4: Telemetry Instrument Strip + SNI System Tray Island (`telemetry`, matching GTK4 `telemetry_window`!)
+    let tray_visible_n = state.tray_items.len().min(8) as i32;
+    let tray_cell = 28_i32;
+    let tray_span = if tray_visible_n > 0 {
+        tray_visible_n * tray_cell
+    } else {
+        0
+    };
+    let telem_core_full = if state.show_telemetry {
+        telem_core_span(vertical, false)
+    } else {
+        0
+    };
+    let telem_has_both = telem_core_full > 0 && tray_span > 0;
+    let telem_len_full = if telem_core_full > 0 || tray_span > 0 {
+        inner_pad * 2 + telem_core_full + if telem_has_both { divider_span } else { 0 } + tray_span
+    } else {
+        0
+    };
+    let center_min = inner_pad * 2 + clock_main_span;
+    let telem_room = end_pos - island_gap - center_min - island_gap - left_floor;
+    let telem_compact =
+        state.show_telemetry && !vertical && choose_compact(telem_room, telem_len_full);
+    let telem_core_span_active = if state.show_telemetry {
+        telem_core_span(vertical, telem_compact)
+    } else {
+        0
+    };
+    let telem_len = if telem_core_span_active > 0 || tray_span > 0 {
+        (inner_pad * 2
+            + telem_core_span_active
+            + if telem_has_both { divider_span } else { 0 }
+            + tray_span)
+            .min((major_len * 2) / 5)
+    } else {
+        0
+    };
+
     let telem_pos = if telem_len > 0 {
         (end_pos - island_gap - telem_len).max(left_floor)
     } else {
@@ -477,7 +472,8 @@ pub fn build_rail_scene_layout(
 
     // Emit island pill geometries for optical glass shader (`u_pills[6]`) + scanline blur + input masks.
     let mut pills = Vec::with_capacity(5);
-    let show_apps_island = apps_len > 0 && (unified || apps_pos + apps_len + island_gap <= center_pos);
+    let show_apps_island =
+        apps_len > 0 && (unified || apps_pos + apps_len + island_gap <= center_pos);
     let show_telem_island =
         telem_len > 0 && (unified || telem_pos >= center_pos + actual_center_len + island_gap);
 
@@ -523,8 +519,12 @@ pub fn build_rail_scene_layout(
     let r = &theme.roles;
     let dark = theme.mode.is_dark();
     let accent_f = rgb_to_f32(r.accent.r, r.accent.g, r.accent.b, 0.94);
-    let accent_soft_f = rgb_to_f32(r.accent.r, r.accent.g, r.accent.b, if dark { 0.18 } else { 0.15 });
-    let sec_f = rgb_to_f32(r.secondary.r, r.secondary.g, r.secondary.b, 0.92);
+    let accent_soft_f = rgb_to_f32(
+        r.accent.r,
+        r.accent.g,
+        r.accent.b,
+        if dark { 0.18 } else { 0.15 },
+    );
     let hover_f = rgb_to_f32(r.ink.r, r.ink.g, r.ink.b, if dark { 0.11 } else { 0.08 });
     let subtle_cell_f = rgb_to_f32(r.ink.r, r.ink.g, r.ink.b, if dark { 0.07 } else { 0.06 });
     let divider_f = rgb_to_f32(r.ink.r, r.ink.g, r.ink.b, if dark { 0.14 } else { 0.15 });
@@ -539,9 +539,7 @@ pub fn build_rail_scene_layout(
     let muted_u8 = rgb_to_u8(r.ink_muted.r, r.ink_muted.g, r.ink_muted.b, 225);
     let on_accent_u8 = rgb_to_u8(r.on_accent.r, r.on_accent.g, r.on_accent.b, 255);
     let accent_u8 = rgb_to_u8(r.accent.r, r.accent.g, r.accent.b, 255);
-    let sec_u8 = rgb_to_u8(r.secondary.r, r.secondary.g, r.secondary.b, 255);
     let warn_u8 = rgb_to_u8(r.warning.r, r.warning.g, r.warning.b, 255);
-    let err_u8 = rgb_to_u8(r.error.r, r.error.g, r.error.b, 255);
 
     let mut hit_boxes = Vec::with_capacity(40);
     let mut fills = Vec::with_capacity(56);
@@ -590,7 +588,12 @@ pub fn build_rail_scene_layout(
             });
         }
         let icon_inset = (rail_w - icon_cross) / 2;
-        let icon_rect = make_rect(pos + (span - icon_major) / 2, icon_major, icon_inset, icon_cross);
+        let icon_rect = make_rect(
+            pos + (span - icon_major) / 2,
+            icon_major,
+            icon_inset,
+            icon_cross,
+        );
         if let Some(hash) = state.ui_icon_hash(slot) {
             icons.push(RailIconDraw {
                 rect: icon_rect,
@@ -623,17 +626,7 @@ pub fn build_rail_scene_layout(
                             active_bg: Option<[f32; 4]>,
                             hover_bg: [f32; 4]| {
         push_icon_button_sized(
-            fills,
-            icons,
-            hit_boxes,
-            pos,
-            span,
-            icon_px,
-            icon_px,
-            slot,
-            target,
-            active_bg,
-            hover_bg,
+            fills, icons, hit_boxes, pos, span, icon_px, icon_px, slot, target, active_bg, hover_bg,
         );
     };
 
@@ -737,7 +730,12 @@ pub fn build_rail_scene_layout(
             });
         } else {
             let dot_d = 6_i32;
-            let dot_rect = make_rect(cur + (w_span - dot_d) / 2, dot_d, (rail_w - dot_d) / 2, dot_d);
+            let dot_rect = make_rect(
+                cur + (w_span - dot_d) / 2,
+                dot_d,
+                (rail_w - dot_d) / 2,
+                dot_d,
+            );
             fills.push(RailFillRect {
                 rect: dot_rect,
                 radius_px: 3.0,
@@ -820,19 +818,9 @@ pub fn build_rail_scene_layout(
                 let base_major = acur + (app_cell - total_w) / 2;
                 for p in 0..pip_count {
                     let pip_rect = if vertical {
-                        IntRect::new(
-                            track_origin_cross + 3,
-                            base_major + p * 5,
-                            3,
-                            3,
-                        )
+                        IntRect::new(track_origin_cross + 3, base_major + p * 5, 3, 3)
                     } else {
-                        IntRect::new(
-                            base_major + p * 5,
-                            track_origin_cross + rail_w - 6,
-                            3,
-                            3,
-                        )
+                        IntRect::new(base_major + p * 5, track_origin_cross + rail_w - 6, 3, 3)
                     };
                     fills.push(RailFillRect {
                         rect: pip_rect,
@@ -870,7 +858,8 @@ pub fn build_rail_scene_layout(
     // =========================================================================
     {
         let mut ccur = center_pos + inner_pad;
-        let clock_span = (actual_center_len - inner_pad * 2
+        let clock_span = (actual_center_len
+            - inner_pad * 2
             - if center_has_activity {
                 divider_span + activity_span
             } else {
@@ -1042,7 +1031,11 @@ pub fn build_rail_scene_layout(
                             logical_px: 10.5,
                             bold: state.media_playing,
                             mono: false,
-                            color_rgba: if state.media_playing { ink_u8 } else { muted_u8 },
+                            color_rgba: if state.media_playing {
+                                ink_u8
+                            } else {
+                                muted_u8
+                            },
                             align: RailTextAlign::Center,
                         });
                     }
@@ -1089,6 +1082,7 @@ pub fn build_rail_scene_layout(
                             muted_dot_f
                         },
                         track_rgba: trough_f,
+                        axis: RailMeterAxis::Horizontal,
                     });
                 }
 
@@ -1125,263 +1119,36 @@ pub fn build_rail_scene_layout(
     }
 
     // =========================================================================
-    // ISLAND 4: TELEMETRY MICRO-METERS + DIVIDER + SNI SYSTEM TRAY
+    // ISLAND 4: TELEMETRY INSTRUMENT STRIP + DIVIDER + SNI SYSTEM TRAY
     // =========================================================================
     if show_telem_island {
         let mut tcur = telem_pos + inner_pad;
 
         if state.show_telemetry {
-            // Dual-metric hardware telemetry cells (`CPU`/`GPU`/`MEM`: usage% + temp°; `NET`: ↓ + ↑).
-            let sys_metrics: [(&str, u8, Option<i16>, RailHitTarget); 3] = [
-                ("CPU", state.cpu_pct, state.cpu_temp_c, RailHitTarget::TelemetryCpu),
-                ("GPU", state.gpu_pct, state.gpu_temp_c, RailHitTarget::TelemetryGpu),
-                ("MEM", state.mem_pct, state.mem_temp_c, RailHitTarget::TelemetryMem),
-            ];
-
-            for (tag, pct, temp_c, target) in sys_metrics {
-                let cell_rect = make_rect(tcur, telem_cell, 4, rail_w - 8);
-                if hovered_target == Some(&target) {
-                    fills.push(RailFillRect {
-                        rect: cell_rect,
-                        radius_px: inner_r,
-                        rgba: hover_f,
-                    });
-                }
-                let bar_rgba = if pct >= 90 || temp_c.is_some_and(|t| t >= 90) {
-                    err_f
-                } else if pct >= 75 || temp_c.is_some_and(|t| t >= 80) {
-                    warn_f
-                } else if tag == "GPU" {
-                    sec_f
-                } else {
-                    accent_f
-                };
-
-                if vertical {
-                    let tag_rect = IntRect::new(track_origin_cross + 2, tcur + 2, rail_w - 4, 9);
-                    let val_rect = IntRect::new(track_origin_cross + 2, tcur + 11, rail_w - 4, 12);
-                    let temp_rect = IntRect::new(track_origin_cross + 2, tcur + 23, rail_w - 4, 10);
-                    let bar_w = (rail_w - 14).max(18);
-                    let bar_rect =
-                        IntRect::new(track_origin_cross + (rail_w - bar_w) / 2, tcur + 35, bar_w, 2);
-                    texts.push(RailTextDraw {
-                        rect: tag_rect,
-                        text: tag.to_string(),
-                        logical_px: 7.5,
-                        bold: true,
-                        mono: false,
-                        color_rgba: muted_u8,
-                        align: RailTextAlign::Center,
-                    });
-                    texts.push(RailTextDraw {
-                        rect: val_rect,
-                        text: format!("{pct}%"),
-                        logical_px: 10.0,
-                        bold: true,
-                        mono: true,
-                        color_rgba: if pct >= 90 { err_u8 } else { ink_u8 },
-                        align: RailTextAlign::Center,
-                    });
-                    if let Some(tc) = temp_c {
-                        texts.push(RailTextDraw {
-                            rect: temp_rect,
-                            text: format!("{tc}°"),
-                            logical_px: 8.5,
-                            bold: false,
-                            mono: true,
-                            color_rgba: temp_color_u8(tc, muted_u8, ink_u8, warn_u8, err_u8),
-                            align: RailTextAlign::Center,
-                        });
-                    }
-                    meters.push(RailMeterBar {
-                        track_rect: bar_rect,
-                        fill_fraction: f32::from(pct.min(100)) / 100.0,
-                        fill_rgba: bar_rgba,
-                        track_rgba: trough_f,
-                    });
-                } else {
-                    // Horizontal 56px cell (Opus 5.5 spec):
-                    // Row A (y 5..16): Left 8px tag + Right 9px temp° (blank if sensor absent)
-                    // Row B (y 16..31): Left 11.5px bold tabular usage%
-                    // Bottom (y rail_w-8..rail_w-6): 2px micro-meter bar
-                    let tag_rect = IntRect::new(tcur + 4, track_origin_cross + 5, 24, 11);
-                    let temp_rect =
-                        IntRect::new(tcur + 26, track_origin_cross + 5, telem_cell - 30, 11);
-                    let val_rect =
-                        IntRect::new(tcur + 4, track_origin_cross + 16, telem_cell - 8, 15);
-                    let bar_w = (telem_cell - 8).max(24);
-                    let bar_rect = IntRect::new(
-                        tcur + 4,
-                        track_origin_cross + rail_w - 8,
-                        bar_w,
-                        2,
-                    );
-                    texts.push(RailTextDraw {
-                        rect: tag_rect,
-                        text: tag.to_string(),
-                        logical_px: 8.0,
-                        bold: true,
-                        mono: false,
-                        color_rgba: muted_u8,
-                        align: RailTextAlign::Left,
-                    });
-                    if let Some(tc) = temp_c {
-                        texts.push(RailTextDraw {
-                            rect: temp_rect,
-                            text: format!("{tc}°"),
-                            logical_px: 9.0,
-                            bold: true,
-                            mono: true,
-                            color_rgba: temp_color_u8(tc, muted_u8, ink_u8, warn_u8, err_u8),
-                            align: RailTextAlign::Right,
-                        });
-                    }
-                    texts.push(RailTextDraw {
-                        rect: val_rect,
-                        text: format!("{pct}%"),
-                        logical_px: 11.5,
-                        bold: true,
-                        mono: true,
-                        color_rgba: if pct >= 90 { err_u8 } else { ink_u8 },
-                        align: RailTextAlign::Left,
-                    });
-                    meters.push(RailMeterBar {
-                        track_rect: bar_rect,
-                        fill_fraction: f32::from(pct.min(100)) / 100.0,
-                        fill_rgba: bar_rgba,
-                        track_rgba: trough_f,
-                    });
-                }
-
-                hit_boxes.push(RailHitBox {
-                    rect: cell_rect,
-                    target,
-                });
-                tcur += telem_cell + telem_gap;
-            }
-
-            // 4th Telemetry Cell: NET dual-row Down (`↓` accent) + Up (`↑` secondary)
-            {
-                let target = RailHitTarget::TelemetryNet;
-                let cell_rect = make_rect(tcur, telem_cell, 4, rail_w - 8);
-                if hovered_target == Some(&target) {
-                    fills.push(RailFillRect {
-                        rect: cell_rect,
-                        radius_px: inner_r,
-                        rgba: hover_f,
-                    });
-                }
-                let rx_raw = state
-                    .net_rx_label
-                    .as_deref()
-                    .or(state.net_label.as_deref())
-                    .unwrap_or("0K");
-                let tx_raw = state.net_tx_label.as_deref().unwrap_or("0K");
-                let bar_rgba = if state.net_pct >= 90 {
-                    err_f
-                } else if state.net_pct >= 75 {
-                    warn_f
-                } else {
-                    accent_f
-                };
-
-                if vertical {
-                    let rx_txt = format!("↓{}", compact_vertical_rate(rx_raw));
-                    let tx_txt = format!("↑{}", compact_vertical_rate(tx_raw));
-                    let bar_w = (rail_w - 14).max(18);
-                    texts.push(RailTextDraw {
-                        rect: IntRect::new(track_origin_cross + 1, tcur + 5, rail_w - 2, 12),
-                        text: rx_txt,
-                        logical_px: 8.5,
-                        bold: true,
-                        mono: true,
-                        color_rgba: accent_u8,
-                        align: RailTextAlign::Center,
-                    });
-                    texts.push(RailTextDraw {
-                        rect: IntRect::new(track_origin_cross + 1, tcur + 19, rail_w - 2, 12),
-                        text: tx_txt,
-                        logical_px: 8.5,
-                        bold: true,
-                        mono: true,
-                        color_rgba: sec_u8,
-                        align: RailTextAlign::Center,
-                    });
-                    meters.push(RailMeterBar {
-                        track_rect: IntRect::new(
-                            track_origin_cross + (rail_w - bar_w) / 2,
-                            tcur + 35,
-                            bar_w,
-                            2,
-                        ),
-                        fill_fraction: f32::from(state.net_pct.min(100)) / 100.0,
-                        fill_rgba: bar_rgba,
-                        track_rgba: trough_f,
-                    });
-                } else {
-                    let bar_w = (telem_cell - 8).max(24);
-                    // Row 1: Down (`↓` accent + value right-aligned)
-                    texts.push(RailTextDraw {
-                        rect: IntRect::new(tcur + 4, track_origin_cross + 6, 9, 12),
-                        text: "↓".to_string(),
-                        logical_px: 9.5,
-                        bold: true,
-                        mono: true,
-                        color_rgba: accent_u8,
-                        align: RailTextAlign::Left,
-                    });
-                    texts.push(RailTextDraw {
-                        rect: IntRect::new(tcur + 13, track_origin_cross + 6, telem_cell - 17, 12),
-                        text: rx_raw.to_string(),
-                        logical_px: 9.5,
-                        bold: true,
-                        mono: true,
-                        color_rgba: ink_u8,
-                        align: RailTextAlign::Right,
-                    });
-                    // Row 2: Up (`↑` secondary + value right-aligned)
-                    texts.push(RailTextDraw {
-                        rect: IntRect::new(tcur + 4, track_origin_cross + 19, 9, 12),
-                        text: "↑".to_string(),
-                        logical_px: 9.5,
-                        bold: true,
-                        mono: true,
-                        color_rgba: sec_u8,
-                        align: RailTextAlign::Left,
-                    });
-                    texts.push(RailTextDraw {
-                        rect: IntRect::new(tcur + 13, track_origin_cross + 19, telem_cell - 17, 12),
-                        text: tx_raw.to_string(),
-                        logical_px: 9.5,
-                        bold: true,
-                        mono: true,
-                        color_rgba: ink_u8,
-                        align: RailTextAlign::Right,
-                    });
-                    meters.push(RailMeterBar {
-                        track_rect: IntRect::new(
-                            tcur + 4,
-                            track_origin_cross + rail_w - 8,
-                            bar_w,
-                            2,
-                        ),
-                        fill_fraction: f32::from(state.net_pct.min(100)) / 100.0,
-                        fill_rgba: bar_rgba,
-                        track_rgba: trough_f,
-                    });
-                }
-
-                hit_boxes.push(RailHitBox {
-                    rect: cell_rect,
-                    target,
-                });
-                tcur += telem_cell + telem_gap;
-            }
+            let pal = TelemPalette::from_theme(theme);
+            tcur = emit_telemetry_cells(
+                TelemOut {
+                    fills: &mut fills,
+                    texts: &mut texts,
+                    icons: &mut icons,
+                    meters: &mut meters,
+                    hit_boxes: &mut hit_boxes,
+                },
+                state,
+                &pal,
+                vertical,
+                telem_compact,
+                tcur,
+                track_origin_cross,
+                rail_w,
+                inner_r,
+                hovered_target,
+            );
         }
 
         if telem_has_both {
-            push_divider(&mut fills, tcur - telem_gap);
-            tcur = tcur - telem_gap + divider_span;
+            push_divider(&mut fills, tcur);
+            tcur += divider_span;
         }
 
         // Real HiDPI SNI System Tray Icons (up to 8)
@@ -1504,7 +1271,12 @@ pub fn build_rail_scene_layout(
             if vertical {
                 if let Some(h) = state.ui_icon_hash("batt") {
                     icons.push(RailIconDraw {
-                        rect: IntRect::new(track_origin_cross + (rail_w - 14) / 2, ecur + 3, 14, 14),
+                        rect: IntRect::new(
+                            track_origin_cross + (rail_w - 14) / 2,
+                            ecur + 3,
+                            14,
+                            14,
+                        ),
                         icon_hash: h,
                         fallback_badge: false,
                     });
@@ -1521,13 +1293,23 @@ pub fn build_rail_scene_layout(
             } else {
                 if let Some(h) = state.ui_icon_hash("batt") {
                     icons.push(RailIconDraw {
-                        rect: IntRect::new(ecur + 5, track_origin_cross + (rail_w - 15) / 2, 15, 15),
+                        rect: IntRect::new(
+                            ecur + 5,
+                            track_origin_cross + (rail_w - 15) / 2,
+                            15,
+                            15,
+                        ),
                         icon_hash: h,
                         fallback_badge: false,
                     });
                 }
                 texts.push(RailTextDraw {
-                    rect: IntRect::new(ecur + 21, track_origin_cross + btn_cross_inset, batt_span - 23, btn_cross),
+                    rect: IntRect::new(
+                        ecur + 21,
+                        track_origin_cross + btn_cross_inset,
+                        batt_span - 23,
+                        btn_cross,
+                    ),
                     text: format!("{pct}%"),
                     logical_px: 10.0,
                     bold: true,
@@ -1602,9 +1384,19 @@ pub fn build_rail_scene_layout(
             };
             let badge_w = if count_txt.len() > 1 { 18 } else { 15 };
             let badge_rect = if vertical {
-                IntRect::new(track_origin_cross + rail_w - badge_w - 3, ecur + notif_span - 14, badge_w, 13)
+                IntRect::new(
+                    track_origin_cross + rail_w - badge_w - 3,
+                    ecur + notif_span - 14,
+                    badge_w,
+                    13,
+                )
             } else {
-                IntRect::new(ecur + 23, track_origin_cross + (rail_w - 16) / 2, badge_w, 16)
+                IntRect::new(
+                    ecur + 23,
+                    track_origin_cross + (rail_w - 16) / 2,
+                    badge_w,
+                    16,
+                )
             };
             fills.push(RailFillRect {
                 rect: badge_rect,
@@ -1764,23 +1556,61 @@ mod tests {
             wireless_battery_pct: Some(88),
             unread_notifications: 3,
             ui_icons: vec![
-                StageRailUiIcon { slot: "brand".to_string(), icon_hash: 0xB001 },
-                StageRailUiIcon { slot: "vol".to_string(), icon_hash: 0xB002 },
-                StageRailUiIcon { slot: "net".to_string(), icon_hash: 0xB003 },
-                StageRailUiIcon { slot: "bt".to_string(), icon_hash: 0xB004 },
-                StageRailUiIcon { slot: "batt".to_string(), icon_hash: 0xB005 },
-                StageRailUiIcon { slot: "perf".to_string(), icon_hash: 0xB006 },
-                StageRailUiIcon { slot: "notif".to_string(), icon_hash: 0xB007 },
-                StageRailUiIcon { slot: "ai".to_string(), icon_hash: 0xB008 },
-                StageRailUiIcon { slot: "deck".to_string(), icon_hash: 0xB009 },
+                StageRailUiIcon {
+                    slot: "brand".to_string(),
+                    icon_hash: 0xB001,
+                },
+                StageRailUiIcon {
+                    slot: "vol".to_string(),
+                    icon_hash: 0xB002,
+                },
+                StageRailUiIcon {
+                    slot: "net".to_string(),
+                    icon_hash: 0xB003,
+                },
+                StageRailUiIcon {
+                    slot: "bt".to_string(),
+                    icon_hash: 0xB004,
+                },
+                StageRailUiIcon {
+                    slot: "batt".to_string(),
+                    icon_hash: 0xB005,
+                },
+                StageRailUiIcon {
+                    slot: "perf".to_string(),
+                    icon_hash: 0xB006,
+                },
+                StageRailUiIcon {
+                    slot: "notif".to_string(),
+                    icon_hash: 0xB007,
+                },
+                StageRailUiIcon {
+                    slot: "ai".to_string(),
+                    icon_hash: 0xB008,
+                },
+                StageRailUiIcon {
+                    slot: "deck".to_string(),
+                    icon_hash: 0xB009,
+                },
+                StageRailUiIcon {
+                    slot: "telem_cpu".to_string(),
+                    icon_hash: 0xB00A,
+                },
+                StageRailUiIcon {
+                    slot: "telem_gpu".to_string(),
+                    icon_hash: 0xB00B,
+                },
+                StageRailUiIcon {
+                    slot: "telem_mem".to_string(),
+                    icon_hash: 0xB00C,
+                },
             ],
             ..StageRailState::default()
         }
     }
 
-    #[test]
-    fn floating_islands_and_unified_spine_preserve_exclusive_zone_and_non_overlap_all_4_edges() {
-        let theme = default_preset().resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
+    fn verify_layout_mode(mode: ColorMode) {
+        let theme = default_preset().resolve(mode, EyeCareMode::Comfort, false);
         let margin = rail_edge_margin_px(&theme);
         for edge in [
             StageEdge::Left,
@@ -1802,10 +1632,14 @@ mod tests {
             );
             assert_eq!(fi.geometry.exclusive_zone, expected_cross + margin);
             assert_eq!(fi.geometry.pills.len(), 5, "all 5 islands on {edge:?}");
-            // 9 symbolic/brand icons + 1 app icon + 2 tray icons = 12 real HiDPI icon sprites.
-            assert_eq!(fi.icons.len(), 12, "expected all HiDPI icons on {edge:?}");
-            assert_eq!(fi.meters.len(), 4);
-            // Verify dual-metric telemetry renders temperatures and dual NET arrows.
+            // 12 symbolic/brand + 1 app + 2 tray = 15 real HiDPI icon sprites.
+            assert_eq!(fi.icons.len(), 15, "expected all HiDPI icons on {edge:?}");
+            assert_eq!(
+                fi.meters.len(),
+                3,
+                "expected 3 hardware level gauges on {edge:?}"
+            );
+            // Verify Instrument Strip renders temperatures and dual NET arrows.
             assert!(fi.texts.iter().any(|t| t.text == "54°"));
             assert!(fi.texts.iter().any(|t| t.text.contains('↓')));
             assert!(fi.texts.iter().any(|t| t.text.contains('↑')));
@@ -1842,5 +1676,302 @@ mod tests {
             assert_eq!(us.geometry.pills.len(), 1, "unified spine on {edge:?}");
             assert_eq!(us.geometry.exclusive_zone, expected_cross + margin);
         }
+    }
+
+    #[test]
+    fn floating_islands_and_unified_spine_preserve_exclusive_zone_and_non_overlap_all_4_edges() {
+        verify_layout_mode(ColorMode::Dark);
+    }
+
+    #[test]
+    fn floating_islands_light_mode_renders_cleanly() {
+        verify_layout_mode(ColorMode::Light);
+    }
+
+    #[test]
+    fn telemetry_meter_axis_follows_edge() {
+        let theme = default_preset().resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
+        let margin = rail_edge_margin_px(&theme);
+        for edge in [StageEdge::Top, StageEdge::Bottom] {
+            let scene = build_rail_scene_layout(
+                &sample_state("floating_islands", edge.as_str()),
+                &theme,
+                edge,
+                3072,
+                1728,
+                margin,
+                14,
+                None,
+                0.0,
+            );
+            assert_eq!(scene.meters.len(), 3);
+            for m in &scene.meters {
+                assert_eq!(m.axis, RailMeterAxis::VerticalUp);
+                assert_eq!((m.track_rect.width, m.track_rect.height), (3, 22));
+            }
+        }
+        for edge in [StageEdge::Left, StageEdge::Right] {
+            let scene = build_rail_scene_layout(
+                &sample_state("floating_islands", edge.as_str()),
+                &theme,
+                edge,
+                3072,
+                1728,
+                margin,
+                14,
+                None,
+                0.0,
+            );
+            assert_eq!(scene.meters.len(), 3);
+            for m in &scene.meters {
+                assert_eq!(m.axis, RailMeterAxis::Horizontal);
+                assert_eq!((m.track_rect.width, m.track_rect.height), (28, 2));
+            }
+        }
+    }
+
+    #[test]
+    fn telemetry_missing_temp_centers_single_line() {
+        let theme = default_preset().resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
+        let margin = rail_edge_margin_px(&theme);
+        let mut st = sample_state("floating_islands", "top");
+        st.gpu_temp_c = None;
+        st.mem_temp_c = None;
+        st.mem_used_label = Some("9.6G".to_string());
+        let scene = build_rail_scene_layout(
+            &st,
+            &theme,
+            StageEdge::Top,
+            1920,
+            1080,
+            margin,
+            14,
+            None,
+            0.0,
+        );
+        let gpu_txt = scene
+            .texts
+            .iter()
+            .find(|t| t.text == "18%")
+            .expect("gpu pct");
+        assert_eq!(gpu_txt.rect.y, margin + 14);
+        assert_eq!(gpu_txt.rect.height, 17);
+
+        assert!(scene.texts.iter().any(|t| t.text == "9.6G"));
+        let mem_txt = scene
+            .texts
+            .iter()
+            .find(|t| t.text == "45%")
+            .expect("mem pct");
+        assert_eq!(mem_txt.rect.y, margin + 8);
+
+        st.mem_used_label = None;
+        let scene_no_mem = build_rail_scene_layout(
+            &st,
+            &theme,
+            StageEdge::Top,
+            1920,
+            1080,
+            margin,
+            14,
+            None,
+            0.0,
+        );
+        let mem_txt_centered = scene_no_mem
+            .texts
+            .iter()
+            .find(|t| t.text == "45%")
+            .expect("mem pct centered");
+        assert_eq!(mem_txt_centered.rect.y, margin + 14);
+    }
+
+    #[test]
+    fn telemetry_severity_color_policy() {
+        let theme = default_preset().resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
+        let pal = TelemPalette::from_theme(&theme);
+        let margin = rail_edge_margin_px(&theme);
+        let mut st = sample_state("floating_islands", "top");
+        st.cpu_temp_c = Some(93);
+        st.gpu_pct = 99;
+        st.gpu_temp_c = Some(50);
+        st.mem_pct = 94;
+
+        let scene = build_rail_scene_layout(
+            &st,
+            &theme,
+            StageEdge::Top,
+            1920,
+            1080,
+            margin,
+            14,
+            None,
+            0.0,
+        );
+        let cpu_box = scene
+            .hit_boxes
+            .iter()
+            .find(|b| b.target == RailHitTarget::TelemetryCpu)
+            .expect("cpu hitbox");
+        assert!(
+            scene
+                .fills
+                .iter()
+                .any(|f| f.rect == cpu_box.rect && f.rgba == pal.telem_hot_chip_f),
+            "expected hot danger backdrop on CPU cell"
+        );
+        assert_eq!(scene.meters[0].fill_rgba, pal.err_f);
+        assert_eq!(scene.meters[1].fill_rgba, pal.accent_f);
+        let gpu_txt = scene
+            .texts
+            .iter()
+            .find(|t| t.text == "99%")
+            .expect("gpu 99%");
+        assert_eq!(gpu_txt.color_rgba, pal.ink_u8);
+        let mem_txt = scene
+            .texts
+            .iter()
+            .find(|t| t.text == "94%")
+            .expect("mem 94%");
+        assert_eq!(mem_txt.color_rgba, pal.err_u8);
+    }
+
+    #[test]
+    fn telemetry_island_visible_on_1280_and_1366() {
+        let theme = default_preset().resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
+        let margin = rail_edge_margin_px(&theme);
+        let mut st = sample_state("floating_islands", "top");
+        st.media_present = true;
+        st.media_label = Some("Song".to_string());
+        st.tray_items = (0..8)
+            .map(|i| StageRailTrayItem {
+                item_id: format!(":1.{i}/StatusNotifierItem"),
+                label: format!("T{i}"),
+                has_menu: true,
+                icon_hash: 0xAA01 + i as u64,
+            })
+            .collect();
+        st.tray_total_count = 8;
+
+        for w in [1280, 1366] {
+            let scene =
+                build_rail_scene_layout(&st, &theme, StageEdge::Top, w, 800, margin, 14, None, 0.0);
+            assert!(
+                scene.geometry.pills.iter().any(|p| p.id == "telemetry"),
+                "telemetry island hidden at width {w}"
+            );
+            for pair in scene.geometry.pills.windows(2) {
+                let a = pair[0].rect;
+                let b = pair[1].rect;
+                assert!(a.x + a.width < b.x, "pill overlap at width {w}");
+            }
+            let center_pill = scene
+                .geometry
+                .pills
+                .iter()
+                .find(|p| p.id == "center")
+                .expect("center pill");
+            assert!(center_pill.rect.width >= 56);
+        }
+    }
+
+    #[test]
+    fn telemetry_compact_drops_gauges_when_room_tight() {
+        assert_eq!(telem_core_span(false, true), 232);
+        assert_eq!(telem_core_span(false, false), 250);
+        assert_eq!(telem_core_span(true, false), 208);
+        assert_eq!(telem_core_span(true, true), 208);
+        assert!(choose_compact(496, 497));
+        assert!(!choose_compact(497, 497));
+
+        let theme = default_preset().resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
+        let margin = rail_edge_margin_px(&theme);
+        let mut st = sample_state("floating_islands", "top");
+        // 4 apps + 8 tray items puts 1280px `telem_room` cleanly between compact (479) and full (497).
+        st.apps = (0..4)
+            .map(|i| StageRailApp {
+                window_id: 100 + i,
+                app_id: format!("App{i}"),
+                title: format!("App{i}"),
+                label: format!("A{i}"),
+                focused: i == 0,
+                window_count: 1,
+                icon_hash: Some(0x2000 + i),
+            })
+            .collect();
+        st.tray_items = (0..8)
+            .map(|i| StageRailTrayItem {
+                item_id: format!(":1.{i}/StatusNotifierItem"),
+                label: format!("T{i}"),
+                has_menu: true,
+                icon_hash: 0xAA01 + i as u64,
+            })
+            .collect();
+        st.tray_total_count = 8;
+
+        let scene = build_rail_scene_layout(
+            &st,
+            &theme,
+            StageEdge::Top,
+            1280,
+            800,
+            margin,
+            14,
+            None,
+            0.0,
+        );
+        assert!(scene.geometry.pills.iter().any(|p| p.id == "telemetry"));
+        assert!(
+            scene.meters.is_empty(),
+            "compact mode should drop telemetry level gauges when room is tight"
+        );
+    }
+
+    #[test]
+    fn telemetry_net_activity_and_offline_state() {
+        let theme = default_preset().resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
+        let pal = TelemPalette::from_theme(&theme);
+        let margin = rail_edge_margin_px(&theme);
+        let mut st = sample_state("floating_islands", "top");
+        st.net_rx_active = true;
+        st.net_tx_active = false;
+        let scene = build_rail_scene_layout(
+            &st,
+            &theme,
+            StageEdge::Top,
+            1920,
+            1080,
+            margin,
+            14,
+            None,
+            0.0,
+        );
+        let down = scene
+            .texts
+            .iter()
+            .find(|t| t.text == "↓")
+            .expect("down arrow");
+        let up = scene
+            .texts
+            .iter()
+            .find(|t| t.text == "↑")
+            .expect("up arrow");
+        assert_eq!(down.color_rgba, pal.accent_u8);
+        assert_eq!(up.color_rgba, pal.muted_u8);
+
+        st.net_connected = false;
+        st.locale = "zh_CN".to_string();
+        let off_scene = build_rail_scene_layout(
+            &st,
+            &theme,
+            StageEdge::Top,
+            1920,
+            1080,
+            margin,
+            14,
+            None,
+            0.0,
+        );
+        assert!(off_scene.texts.iter().any(|t| t.text == "离线"));
+        assert!(!off_scene.texts.iter().any(|t| t.text == "↓"));
     }
 }

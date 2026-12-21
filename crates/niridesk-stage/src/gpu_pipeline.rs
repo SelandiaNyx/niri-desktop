@@ -34,23 +34,23 @@ use crate::ffi::gles::{
     GL_ALREADY_SIGNALED, GL_BLEND, GL_CLAMP_TO_EDGE, GL_COLOR_ATTACHMENT0, GL_COLOR_BUFFER_BIT,
     GL_COMPILE_STATUS, GL_CONDITION_SATISFIED, GL_DEPTH_TEST, GL_DRAW_FRAMEBUFFER, GL_DYNAMIC_DRAW,
     GL_FRAGMENT_SHADER, GL_FRAMEBUFFER, GL_FRAMEBUFFER_COMPLETE, GL_INFO_LOG_LENGTH,
-    GL_INVALID_INDEX, GL_LINEAR, GL_LINK_STATUS, GL_MAP_READ_BIT, GL_NO_ERROR,
-    GL_PACK_ALIGNMENT, GL_PIXEL_PACK_BUFFER, GL_READ_FRAMEBUFFER, GL_RGBA, GL_RGBA8,
-    GL_SCISSOR_TEST, GL_STENCIL_TEST, GL_STREAM_READ, GL_SYNC_FLUSH_COMMANDS_BIT,
-    GL_SYNC_GPU_COMMANDS_COMPLETE, GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_TEXTURE_MIN_FILTER,
-    GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_TEXTURE0, GL_TEXTURE1, GL_TRIANGLE_STRIP, GL_TRUE,
-    GL_UNIFORM_BUFFER, GL_UNPACK_ALIGNMENT, GL_UNSIGNED_BYTE, GL_VERTEX_SHADER, GLenum, GLint,
-    GLsizeiptr, GLsync, GLuint, glActiveTexture, glAttachShader, glBindBuffer, glBindBufferBase,
-    glBindFramebuffer, glBindTexture, glBindVertexArray, glBlitFramebuffer, glBufferData,
-    glBufferSubData, glCheckFramebufferStatus, glClear, glClearColor, glClientWaitSync,
-    glCompileShader, glCreateProgram, glCreateShader, glDeleteBuffers, glDeleteFramebuffers,
-    glDeleteProgram, glDeleteShader, glDeleteSync, glDeleteTextures, glDeleteVertexArrays,
-    glDisable, glDrawArrays, glFenceSync, glFramebufferTexture2D, glGenBuffers, glGenFramebuffers,
-    glGenTextures, glGenVertexArrays, glGetError, glGetProgramInfoLog, glGetProgramiv,
-    glGetShaderInfoLog, glGetShaderiv, glGetUniformBlockIndex, glGetUniformLocation, glLinkProgram,
-    glMapBufferRange, glPixelStorei, glReadPixels, glShaderSource, glTexImage2D, glTexParameteri,
-    glUniform1f, glUniform1fv, glUniform1i, glUniform2f, glUniform3f, glUniform4fv,
-    glUniformBlockBinding, glUnmapBuffer, glUseProgram, glViewport,
+    GL_INVALID_INDEX, GL_LINEAR, GL_LINK_STATUS, GL_MAP_READ_BIT, GL_NO_ERROR, GL_PACK_ALIGNMENT,
+    GL_PIXEL_PACK_BUFFER, GL_READ_FRAMEBUFFER, GL_RGBA, GL_RGBA8, GL_SCISSOR_TEST, GL_STENCIL_TEST,
+    GL_STREAM_READ, GL_SYNC_FLUSH_COMMANDS_BIT, GL_SYNC_GPU_COMMANDS_COMPLETE, GL_TEXTURE_2D,
+    GL_TEXTURE_MAG_FILTER, GL_TEXTURE_MIN_FILTER, GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T,
+    GL_TEXTURE0, GL_TEXTURE1, GL_TRIANGLE_STRIP, GL_TRUE, GL_UNIFORM_BUFFER, GL_UNPACK_ALIGNMENT,
+    GL_UNSIGNED_BYTE, GL_VERTEX_SHADER, GLenum, GLint, GLsizeiptr, GLsync, GLuint, glActiveTexture,
+    glAttachShader, glBindBuffer, glBindBufferBase, glBindFramebuffer, glBindTexture,
+    glBindVertexArray, glBlitFramebuffer, glBufferData, glBufferSubData, glCheckFramebufferStatus,
+    glClear, glClearColor, glClientWaitSync, glCompileShader, glCreateProgram, glCreateShader,
+    glDeleteBuffers, glDeleteFramebuffers, glDeleteProgram, glDeleteShader, glDeleteSync,
+    glDeleteTextures, glDeleteVertexArrays, glDisable, glDrawArrays, glFenceSync,
+    glFramebufferTexture2D, glGenBuffers, glGenFramebuffers, glGenTextures, glGenVertexArrays,
+    glGetError, glGetProgramInfoLog, glGetProgramiv, glGetShaderInfoLog, glGetShaderiv,
+    glGetUniformBlockIndex, glGetUniformLocation, glLinkProgram, glMapBufferRange, glPixelStorei,
+    glReadPixels, glShaderSource, glTexImage2D, glTexParameteri, glUniform1f, glUniform1fv,
+    glUniform1i, glUniform2f, glUniform3f, glUniform4fv, glUniformBlockBinding, glUnmapBuffer,
+    glUseProgram, glViewport,
 };
 use crate::ffi::image_io::DecodedRgbaImage;
 use crate::ffi::text_atlas::TextAtlas;
@@ -260,17 +260,18 @@ impl StageGpuPipeline {
                 return Err(err);
             }
         };
-        let blur_up_prog =
-            match unsafe { link_program(FULLSCREEN_QUAD_VS, DUAL_KAWASE_UP_FS, "dual_kawase_up") } {
-                Ok(p) => p,
-                Err(err) => {
-                    unsafe {
-                        glDeleteProgram(wallpaper_prog);
-                        glDeleteProgram(blur_down_prog);
-                    }
-                    return Err(err);
+        let blur_up_prog = match unsafe {
+            link_program(FULLSCREEN_QUAD_VS, DUAL_KAWASE_UP_FS, "dual_kawase_up")
+        } {
+            Ok(p) => p,
+            Err(err) => {
+                unsafe {
+                    glDeleteProgram(wallpaper_prog);
+                    glDeleteProgram(blur_down_prog);
                 }
-            };
+                return Err(err);
+            }
+        };
 
         let (rail_prog, rail_locs) = if role == StageRole::Full {
             let prog = match unsafe {
@@ -408,7 +409,8 @@ impl StageGpuPipeline {
             );
         }
 
-        let color_field_fbo = unsafe { OffscreenTarget::new(SAMPLE_WIDTH as i32, SAMPLE_HEIGHT as i32) }?;
+        let color_field_fbo =
+            unsafe { OffscreenTarget::new(SAMPLE_WIDTH as i32, SAMPLE_HEIGHT as i32) }?;
 
         let rail_ui_overlay = if role == StageRole::Full {
             Some(unsafe { RailUiOverlayPass::new()? })
@@ -419,7 +421,10 @@ impl StageGpuPipeline {
         // Drain any stale init error so subsequent checks reflect live pipeline health.
         let init_err = unsafe { glGetError() };
         if init_err != GL_NO_ERROR {
-            tracing::warn!(gl_err = init_err, "unexpected GL error during pipeline init");
+            tracing::warn!(
+                gl_err = init_err,
+                "unexpected GL error during pipeline init"
+            );
         }
 
         Ok(Self {
@@ -629,7 +634,12 @@ impl StageGpuPipeline {
             glUniform2f(self.wallpaper_locs.u_align, 0.5, 0.5);
             glUniform1f(self.wallpaper_locs.u_zoom, 1.0);
             let bg_rgb = self.display.bg_color_rgb_f32();
-            glUniform3f(self.wallpaper_locs.u_bg_color, bg_rgb[0], bg_rgb[1], bg_rgb[2]);
+            glUniform3f(
+                self.wallpaper_locs.u_bg_color,
+                bg_rgb[0],
+                bg_rgb[1],
+                bg_rgb[2],
+            );
             glUniform1i(self.wallpaper_locs.u_blur_backdrop, 0);
             glUniform1f(self.wallpaper_locs.u_flip_y, 1.0);
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
@@ -857,7 +867,12 @@ impl StageGpuPipeline {
                 self.display.align_y as f32,
             );
             glUniform1f(self.wallpaper_locs.u_zoom, self.display.zoom as f32);
-            glUniform3f(self.wallpaper_locs.u_bg_color, bg_rgb[0], bg_rgb[1], bg_rgb[2]);
+            glUniform3f(
+                self.wallpaper_locs.u_bg_color,
+                bg_rgb[0],
+                bg_rgb[1],
+                bg_rgb[2],
+            );
             glUniform1i(
                 self.wallpaper_locs.u_blur_backdrop,
                 i32::from(self.display.blur_backdrop && self.blur_out.is_some()),
@@ -885,8 +900,11 @@ impl StageGpuPipeline {
         cursor_xy: [f32; 2],
         fft32: &[f32; 32],
     ) -> ThemeUniformBlock {
-        let mut block =
-            ThemeUniformBlock::from_resolved_theme(theme, self.last_edge_luma_p95_ubo, adaptive_fade);
+        let mut block = ThemeUniformBlock::from_resolved_theme(
+            theme,
+            self.last_edge_luma_p95_ubo,
+            adaptive_fade,
+        );
         if let Some(first_pill) = layout.pills.first() {
             // Keep GLSL SDF corner radius pixel-identical to the squircle `wl_region` blur mask.
             block.geometry_params[2] = first_pill.radius_px;
@@ -969,7 +987,7 @@ impl StageGpuPipeline {
         block
     }
 
-    /// Render the Milestone 3 optical rail UI overlay (rounded fills, 3px micro-meter bars,
+    /// Render the Milestone 3 optical rail UI overlay (rounded fills, axis-aware level gauges,
     /// hash-cached HiDPI tray icons, and Pango/Cairo LRU text atlas) on top of the optical rail.
     pub fn render_rail_ui_overlay(
         &mut self,

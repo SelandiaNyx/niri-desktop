@@ -268,10 +268,8 @@ impl RailReflowTargets {
             gtk4::Orientation::Vertical
         };
 
-        self.brand_btn.set_size_request(
-            if horizontal { 48 } else { dims.cell_dim },
-            dims.cell_dim,
-        );
+        self.brand_btn
+            .set_size_request(if horizontal { 48 } else { dims.cell_dim }, dims.cell_dim);
         self.clock_btn.set_size_request(
             if horizontal { -1 } else { dims.cell_dim },
             if horizontal { dims.cell_dim } else { -1 },
@@ -336,13 +334,29 @@ impl RailReflowTargets {
             cell.btn.set_size_request(
                 if horizontal { -1 } else { dims.pod_btn_dim },
                 if horizontal {
-                    dims.pod_btn_dim.min(28)
+                    dims.pod_btn_dim.min(34)
                 } else {
                     -1
                 },
             );
             cell.inner_box.set_orientation(orient);
-            cell.inner_box.set_spacing(if horizontal { 4 } else { 1 });
+            cell.inner_box.set_spacing(if horizontal { 4 } else { 2 });
+            let xalign = if horizontal { 1.0 } else { 0.5 };
+            cell.num_label.set_xalign(xalign);
+            if let Some(ref sub) = cell.sub_label {
+                sub.set_xalign(xalign);
+            }
+            if let Some(ref gauge) = cell.gauge {
+                if horizontal {
+                    gauge.set_content_width(3);
+                    gauge.set_content_height(22);
+                } else {
+                    gauge.set_content_width(24);
+                    gauge.set_content_height(2);
+                }
+                cell.gauge_vertical.set(horizontal);
+                gauge.queue_draw();
+            }
         }
 
         self.clock_hh_label.set_visible(!horizontal);

@@ -33,9 +33,7 @@ use niridesk_sys::gregorian_to_lunar;
 
 use super::status_pills::summarize_rail_wireless_battery;
 use crate::state::{ShellModel, local_clock_parts, month_en_short, weekday_short};
-use crate::surfaces::{
-    init_layer_window, resolve_primary_gdk_monitor, sync_window_monitor,
-};
+use crate::surfaces::{init_layer_window, resolve_primary_gdk_monitor, sync_window_monitor};
 use crate::wayland_bridge::{apply_empty_input_region, install_click_through_guard};
 
 /// Initial hover dwell before surfacing a tooltip from idle (`480ms` prevents casual pass-through flicker).
@@ -178,9 +176,8 @@ impl RailTooltipSurface {
         let edge_ref = Rc::clone(&self.last_edge);
         let timer_ref = Rc::clone(&self.pending_timer);
 
-        let src = glib::timeout_add_local_once(
-            Duration::from_millis(TOOLTIP_SHOW_DELAY_MS),
-            move || {
+        let src =
+            glib::timeout_add_local_once(Duration::from_millis(TOOLTIP_SHOW_DELAY_MS), move || {
                 *timer_ref.borrow_mut() = None;
                 if gen_ref.get() != next_gen {
                     return;
@@ -198,8 +195,7 @@ impl RailTooltipSurface {
                 );
                 vis_ref.set(true);
                 active_at_ref.set(Some(Instant::now()));
-            },
-        );
+            });
         *self.pending_timer.borrow_mut() = Some(src);
     }
 
@@ -405,32 +401,45 @@ pub(crate) fn resolve_stage_rail_tooltip(model: &ShellModel, target: &str) -> Op
         "telem_cpu" | "telem_sys" => {
             if let Some(t) = model.telemetry.as_ref() {
                 let pct = t.cpu.usage_percent.clamp(0.0, 100.0);
-                let temp = t
-                    .cpu
-                    .package_temp_c
-                    .map(|c| format!(" · {c:.0}°C"))
-                    .unwrap_or_default();
+                let temp = match t.cpu.package_temp_c {
+                    Some(c) => format!(" · {c:.0}°C"),
+                    None => tr(loc, " · 无温度传感器", " · No temp sensor").to_string(),
+                };
                 Some(match loc {
                     UiLocale::ZhCn => format!("处理器占用 {pct:.0}%{temp} · 点击打开性能面板"),
                     UiLocale::EnUs => format!("CPU {pct:.0}%{temp} · Click for Studio"),
                 })
             } else {
-                Some(tr(loc, "处理器监控 · 点击打开性能面板", "CPU Monitor · Click for Studio").to_string())
+                Some(
+                    tr(
+                        loc,
+                        "处理器监控 · 点击打开性能面板",
+                        "CPU Monitor · Click for Studio",
+                    )
+                    .to_string(),
+                )
             }
         }
         "telem_gpu" => {
             if let Some(g) = model.telemetry.as_ref().and_then(|t| t.primary_gpu()) {
                 let pct = g.busy_percent.clamp(0.0, 100.0);
-                let temp = g
-                    .pkg_temp_c
-                    .map(|c| format!(" · {c:.0}°C"))
-                    .unwrap_or_default();
+                let temp = match g.pkg_temp_c {
+                    Some(c) => format!(" · {c:.0}°C"),
+                    None => tr(loc, " · 无温度传感器", " · No temp sensor").to_string(),
+                };
                 Some(match loc {
                     UiLocale::ZhCn => format!("显卡占用 {pct:.0}%{temp} · 点击打开性能面板"),
                     UiLocale::EnUs => format!("GPU {pct:.0}%{temp} · Click for Studio"),
                 })
             } else {
-                Some(tr(loc, "显卡监控 · 点击打开性能面板", "GPU Monitor · Click for Studio").to_string())
+                Some(
+                    tr(
+                        loc,
+                        "显卡监控 · 点击打开性能面板",
+                        "GPU Monitor · Click for Studio",
+                    )
+                    .to_string(),
+                )
             }
         }
         "telem_mem" => {
@@ -438,20 +447,31 @@ pub(crate) fn resolve_stage_rail_tooltip(model: &ShellModel, target: &str) -> Op
                 let pct = t.memory.usage_percent.clamp(0.0, 100.0);
                 let used = t.memory.used_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
                 let total = t.memory.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-                let temp = t
-                    .memory_temp_c()
-                    .map(|c| format!(" · {c:.0}°C"))
-                    .unwrap_or_default();
+                let temp = match t.memory_temp_c() {
+                    Some(c) => format!(" · {c:.0}°C"),
+                    None => tr(loc, " · 无温度传感器", " · No temp sensor").to_string(),
+                };
                 Some(match loc {
                     UiLocale::ZhCn => {
-                        format!("内存 {pct:.0}% ({used:.1}/{total:.1} GiB){temp}")
+                        format!(
+                            "内存 {pct:.0}% ({used:.1}GiB / {total:.1}GiB){temp} · 点击打开性能面板"
+                        )
                     }
                     UiLocale::EnUs => {
-                        format!("Memory {pct:.0}% ({used:.1}/{total:.1} GiB){temp}")
+                        format!(
+                            "Memory {pct:.0}% ({used:.1} GiB / {total:.1} GiB){temp} · Click for Studio"
+                        )
                     }
                 })
             } else {
-                Some(tr(loc, "内存监控 · 点击打开性能面板", "Memory Monitor · Click for Studio").to_string())
+                Some(
+                    tr(
+                        loc,
+                        "内存监控 · 点击打开性能面板",
+                        "Memory Monitor · Click for Studio",
+                    )
+                    .to_string(),
+                )
             }
         }
         "telem_net" => {
@@ -469,7 +489,14 @@ pub(crate) fn resolve_stage_rail_tooltip(model: &ShellModel, target: &str) -> Op
                     UiLocale::EnUs => format!("Network Down {rx} · Up {tx}{ip}"),
                 })
             } else {
-                Some(tr(loc, "网络监控 · 点击打开网络设置", "Network Monitor · Click for Studio").to_string())
+                Some(
+                    tr(
+                        loc,
+                        "网络监控 · 点击打开网络设置",
+                        "Network Monitor · Click for Studio",
+                    )
+                    .to_string(),
+                )
             }
         }
         "vol" => {
@@ -521,9 +548,19 @@ pub(crate) fn resolve_stage_rail_tooltip(model: &ShellModel, target: &str) -> Op
                 .map(|d| d.name.as_str())
                 .collect();
             Some(if !enabled {
-                tr(loc, "蓝牙已关闭 · 点击管理", "Bluetooth Off · Click to manage").to_string()
+                tr(
+                    loc,
+                    "蓝牙已关闭 · 点击管理",
+                    "Bluetooth Off · Click to manage",
+                )
+                .to_string()
             } else if connected.is_empty() {
-                tr(loc, "蓝牙已开启 · 点击连接设备", "Bluetooth On · Click to connect").to_string()
+                tr(
+                    loc,
+                    "蓝牙已开启 · 点击连接设备",
+                    "Bluetooth On · Click to connect",
+                )
+                .to_string()
             } else {
                 let joined = connected.into_iter().take(2).collect::<Vec<_>>().join("、");
                 match loc {
@@ -556,23 +593,20 @@ pub(crate) fn resolve_stage_rail_tooltip(model: &ShellModel, target: &str) -> Op
             Some(if model.snapshot.dnd_enabled {
                 match loc {
                     UiLocale::ZhCn => format!("通知中心（勿扰已开 · {unread} 未读 · 中键关勿扰）"),
-                    UiLocale::EnUs => format!("Notifications (DND On · {unread} Unread · Mid Toggle)"),
+                    UiLocale::EnUs => {
+                        format!("Notifications (DND On · {unread} Unread · Mid Toggle)")
+                    }
                 }
             } else {
                 match loc {
                     UiLocale::ZhCn => format!("通知与日历（{unread} 未读 · 中键勿扰）"),
-                    UiLocale::EnUs => format!("Notifications & Calendar ({unread} Unread · Mid DND)"),
+                    UiLocale::EnUs => {
+                        format!("Notifications & Calendar ({unread} Unread · Mid DND)")
+                    }
                 }
             })
         }
-        "ai" => Some(
-            tr(
-                loc,
-                "AI 智能助手 (Mod+A)",
-                "AI Assistant (Mod+A)",
-            )
-            .to_string(),
-        ),
+        "ai" => Some(tr(loc, "AI 智能助手 (Mod+A)", "AI Assistant (Mod+A)").to_string()),
         "deck" => Some(
             tr(
                 loc,
@@ -679,10 +713,26 @@ mod tests {
         let store = StateStore::open_in_memory().unwrap();
         let mut model = ShellModel::new(true, store, UserDesktopState::default());
         model.snapshot.locale = UiLocale::ZhCn;
-        assert!(resolve_stage_rail_tooltip(&model, "ai").unwrap().contains("AI"));
-        assert!(resolve_stage_rail_tooltip(&model, "clock").unwrap().contains("农历"));
-        assert!(resolve_stage_rail_tooltip(&model, "deck").unwrap().contains("快捷控制舱"));
-        assert!(resolve_stage_rail_tooltip(&model, "ws:2").unwrap().contains("02"));
+        assert!(
+            resolve_stage_rail_tooltip(&model, "ai")
+                .unwrap()
+                .contains("AI")
+        );
+        assert!(
+            resolve_stage_rail_tooltip(&model, "clock")
+                .unwrap()
+                .contains("农历")
+        );
+        assert!(
+            resolve_stage_rail_tooltip(&model, "deck")
+                .unwrap()
+                .contains("快捷控制舱")
+        );
+        assert!(
+            resolve_stage_rail_tooltip(&model, "ws:2")
+                .unwrap()
+                .contains("02")
+        );
 
         model.snapshot.locale = UiLocale::EnUs;
         assert_eq!(

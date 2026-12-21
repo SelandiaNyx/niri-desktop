@@ -39,18 +39,34 @@ fn format_layout_summary(cfg: &ActiveThemeConfig) -> String {
         UiLocale::ZhCn => format!(
             "侧栏形态：{} · 遥测岛：{} · 停靠：{} · 圆角：{} · 动画：{} · 不透明度：{op_pct:.0}%",
             cfg.rail_style.label(cfg.locale),
-            if cfg.rail_show_telemetry { "显示" } else { "隐藏" },
+            if cfg.rail_show_telemetry {
+                "显示"
+            } else {
+                "隐藏"
+            },
             cfg.rail_edge.label(cfg.locale),
             cfg.resolved.corner_profile.label(cfg.locale),
-            if cfg.reduced_motion { "减弱" } else { "标准" }
+            if cfg.reduced_motion {
+                "减弱"
+            } else {
+                "标准"
+            }
         ),
         UiLocale::EnUs => format!(
             "Rail: {} · Telemetry: {} · Dock: {} · Corners: {} · Motion: {} · Opacity: {op_pct:.0}%",
             cfg.rail_style.label(cfg.locale),
-            if cfg.rail_show_telemetry { "Shown" } else { "Hidden" },
+            if cfg.rail_show_telemetry {
+                "Shown"
+            } else {
+                "Hidden"
+            },
             cfg.rail_edge.label(cfg.locale),
             cfg.resolved.corner_profile.label(cfg.locale),
-            if cfg.reduced_motion { "Reduced" } else { "Standard" }
+            if cfg.reduced_motion {
+                "Reduced"
+            } else {
+                "Standard"
+            }
         ),
     }
 }
@@ -67,7 +83,11 @@ pub(super) fn build_shell_layout_card(
     let init_cfg = runtime.theme_state.borrow().clone();
 
     let (card, actions, body) = build_section_card(
-        tr(loc, "侧栏停靠、界面语言与动效", "Rail Dock, Language & Visual Motion"),
+        tr(
+            loc,
+            "侧栏停靠、界面语言与动效",
+            "Rail Dock, Language & Visual Motion",
+        ),
         Some(tr(
             loc,
             "控制 空间桌面侧栏四向边缘停靠、纯单语界面切换、几何圆角风格、合成器动效与毛玻璃半透明背景。",
@@ -106,7 +126,9 @@ pub(super) fn build_shell_layout_card(
                 (RailStyle::FloatingIslands, UiLocale::EnUs) => {
                     "Independent floating glass islands exposing raw wallpaper between segments"
                 }
-                (RailStyle::UnifiedSpine, UiLocale::EnUs) => "Classic continuous full-edge spine bar",
+                (RailStyle::UnifiedSpine, UiLocale::EnUs) => {
+                    "Classic continuous full-edge spine bar"
+                }
             };
             (style, style.label(loc), Some(tip))
         })
@@ -142,7 +164,11 @@ pub(super) fn build_shell_layout_card(
 
     let lang_lr = build_list_row(None, tr(loc, "界面语言", "Language"), None, false);
     let lang_opts = [
-        (UiLocale::ZhCn, tr(loc, "简体中文", "Simplified Chinese"), None),
+        (
+            UiLocale::ZhCn,
+            tr(loc, "简体中文", "Simplified Chinese"),
+            None,
+        ),
         (UiLocale::EnUs, tr(loc, "英文", "English"), None),
     ];
     let lang_seg = {
@@ -163,17 +189,25 @@ pub(super) fn build_shell_layout_card(
         let rt = runtime.clone();
         let coord_c = coord.clone();
         let hooks_c = hooks.clone();
-        build_segmented(&corner_opts, init_cfg.resolved.corner_profile, move |prof| {
-            rt.theme_state.borrow_mut().corner_override = Some(prof);
-            hooks_c.sync_theme_change(&rt, &coord_c, false);
-        })
+        build_segmented(
+            &corner_opts,
+            init_cfg.resolved.corner_profile,
+            move |prof| {
+                rt.theme_state.borrow_mut().corner_override = Some(prof);
+                hooks_c.sync_theme_change(&rt, &coord_c, false);
+            },
+        )
     };
     corner_lr.trailing.append(&corner_seg.container);
     layout_list.append(&corner_lr.root);
     body.append(&layout_list);
 
     // 2. Motion, Compositor Animations & Frosted Translucency/Blur Controls in `.nd-list`
-    body.append(&build_group_label(tr(loc, "显示与动效", "Visuals & Motion")));
+    body.append(&build_group_label(tr(
+        loc,
+        "显示与动效",
+        "Visuals & Motion",
+    )));
     let effects_list = build_list();
 
     let make_toggle_row = |title_txt: &str, desc_txt: &str, init_active: bool, tip: &str| {
@@ -185,9 +219,9 @@ pub(super) fn build_shell_layout_card(
             .active(init_active)
             .valign(gtk4::Align::Center)
             .build();
-        sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
-            lr.title.upcast_ref(),
-        ])]);
+        sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[lr
+            .title
+            .upcast_ref()])]);
         sw.set_tooltip_text(Some(tip));
         set_pointer(&sw);
         lr.trailing.append(&sw);
@@ -199,7 +233,7 @@ pub(super) fn build_shell_layout_card(
         tr(
             loc,
             "在多段悬浮岛模式下独立展示 CPU、GPU、内存与网络实时微仪表；关闭后桌面更留白纯净。",
-            "Show the dedicated CPU, GPU, memory, and network micro-meter island; hide for maximum wallpaper clarity.",
+            "Show the dedicated CPU, GPU, memory, and network Instrument Strip island; hide for maximum wallpaper clarity.",
         ),
         init_cfg.rail_show_telemetry,
         tr(
@@ -227,7 +261,11 @@ pub(super) fn build_shell_layout_card(
     effects_list.append(&motion_row);
 
     let (niri_anim_row, niri_anim_switch) = make_toggle_row(
-        tr(loc, "Niri 合成器窗口与工作区动画", "Niri Compositor Animations"),
+        tr(
+            loc,
+            "Niri 合成器窗口与工作区动画",
+            "Niri Compositor Animations",
+        ),
         tr(
             loc,
             "控制 Niri 合成器平铺窗口移动、缩放与工作区切换的弹簧动画（写入并校验 desktop-settings.kdl）。",
@@ -254,7 +292,11 @@ pub(super) fn build_shell_layout_card(
         .unwrap_or(init_cfg.resolved.elevation.studio_opacity)
         < 0.99;
     let (blur_row, frosted_switch) = make_toggle_row(
-        tr(loc, "毛玻璃半透明背景与模糊", "Frosted Glass Translucency & Blur"),
+        tr(
+            loc,
+            "毛玻璃半透明背景与模糊",
+            "Frosted Glass Translucency & Blur",
+        ),
         tr(
             loc,
             "在面板表面启用半透明层级以透出 Niri 背景模糊；关闭后切换为 100% 纯净不透明表面。",
@@ -312,7 +354,8 @@ pub(super) fn build_shell_layout_card(
         let guard_ref = Rc::clone(&updating_switches);
         frosted_switch.connect_state_set(move |_, frosted| {
             if !guard_ref.get() {
-                rt.theme_state.borrow_mut().opacity_override = if frosted { None } else { Some(1.0) };
+                rt.theme_state.borrow_mut().opacity_override =
+                    if frosted { None } else { Some(1.0) };
                 hooks_c.sync_theme_change(&rt, &coord_c, false);
             }
             glib::Propagation::Proceed
@@ -353,7 +396,9 @@ pub(super) fn build_shell_layout_card(
                     cfg.animations_enabled = want;
                     cfg.save_validated(&root, &target).await?;
                     if let Some(client) = niri_c
-                        && let Err(err) = client.action(NiriAction::LoadConfigFile { path: None }).await
+                        && let Err(err) = client
+                            .action(NiriAction::LoadConfigFile { path: None })
+                            .await
                     {
                         tracing::warn!(%err, "niri LoadConfigFile after animations toggle failed");
                     }

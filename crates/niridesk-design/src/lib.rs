@@ -13,6 +13,7 @@ pub mod gtk_css;
 pub mod i18n;
 pub mod presets;
 pub mod stage_uniforms;
+pub mod telemetry_policy;
 pub mod theme_pack;
 pub mod tokens;
 pub mod writers;
@@ -69,11 +70,11 @@ pub use writers::{
     DesignWriteError, Fcitx5ThemeBundle, GnomePortalSettings, ThemeTargetPaths,
     map_accent_to_gnome_portal_name, render_alacritty_toml, render_btop_theme, render_cava_theme,
     render_fcitx5_theme, render_fish_theme, render_kdeglobals, render_mpv_conf,
-    render_mpv_osc_conf, render_niri_kdl, render_niri_kdl_with_rail_style,
-    render_nvim_palette_lua, render_qt6ct_color_scheme,
-    render_qt6ct_conf, render_yazi_theme_toml, resolve_gnome_portal_settings,
-    signal_nvim_theme_reload, sync_gnome_desktop_portal_settings, sync_gtk_settings_ini,
-    sync_kdeglobals, sync_qt6ct_conf, write_cross_app_themes, write_cross_app_themes_pair,
+    render_mpv_osc_conf, render_niri_kdl, render_niri_kdl_with_rail_style, render_nvim_palette_lua,
+    render_qt6ct_color_scheme, render_qt6ct_conf, render_yazi_theme_toml,
+    resolve_gnome_portal_settings, signal_nvim_theme_reload, sync_gnome_desktop_portal_settings,
+    sync_gtk_settings_ini, sync_kdeglobals, sync_qt6ct_conf, write_cross_app_themes,
+    write_cross_app_themes_pair,
 };
 
 #[cfg(test)]
@@ -229,8 +230,7 @@ mod tests {
                     // Accent & container foregrounds MUST be highly legible.
                     assert!(r.on_accent.contrast_ratio(r.accent) >= WCAG_AA_NORMAL);
                     assert!(
-                        r.on_accent_container.contrast_ratio(r.accent_container)
-                            >= WCAG_AAA_NORMAL
+                        r.on_accent_container.contrast_ratio(r.accent_container) >= WCAG_AAA_NORMAL
                     );
 
                     // All 6 chromatic ANSI slots MUST meet >= 7.0:1 WCAG AAA on terminal background.
@@ -412,11 +412,16 @@ mod tests {
 
                     if !mode.is_dark() {
                         assert!(
-                            r.surface_sunken.relative_luminance() < r.background.relative_luminance()
-                                && r.background.relative_luminance() < r.surface_low.relative_luminance()
-                                && r.surface_low.relative_luminance() < r.surface_card.relative_luminance()
-                                && r.surface_card.relative_luminance() < r.surface_high.relative_luminance()
-                                && r.surface_high.relative_luminance() < r.surface_highest.relative_luminance(),
+                            r.surface_sunken.relative_luminance()
+                                < r.background.relative_luminance()
+                                && r.background.relative_luminance()
+                                    < r.surface_low.relative_luminance()
+                                && r.surface_low.relative_luminance()
+                                    < r.surface_card.relative_luminance()
+                                && r.surface_card.relative_luminance()
+                                    < r.surface_high.relative_luminance()
+                                && r.surface_high.relative_luminance()
+                                    < r.surface_highest.relative_luminance(),
                             "Light elevation ladder not strictly ascending for {} {:?}: sunken={:.4} bg={:.4} low={:.4} card={:.4} high={:.4} highest={:.4}",
                             preset.id,
                             eye_care,
@@ -440,11 +445,7 @@ mod tests {
                         mode,
                         eye_care
                     );
-                    for (slot, col) in [
-                        ("ok", r.success),
-                        ("warn", r.warning),
-                        ("err", r.error),
-                    ] {
+                    for (slot, col) in [("ok", r.success), ("warn", r.warning), ("err", r.error)] {
                         let badge_bg = r.surface_sunken.mix(col, badge_t);
                         assert!(
                             col.contrast_ratio(badge_bg) >= 4.5,
@@ -506,15 +507,21 @@ mod tests {
         std::fs::create_dir_all(targets.mpv_conf.parent().unwrap()).unwrap();
         std::fs::write(&targets.mpv_conf, "hwdec=vaapi\nvo=gpu-next\n").unwrap();
         std::fs::create_dir_all(targets.btop_conf.parent().unwrap()).unwrap();
-        std::fs::write(&targets.btop_conf, "update_ms = 500\ncolor_theme = \"Default\"\n").unwrap();
+        std::fs::write(
+            &targets.btop_conf,
+            "update_ms = 500\ncolor_theme = \"Default\"\n",
+        )
+        .unwrap();
 
         let std_cfg = targets.fcitx5_classicui_conf.clone();
         std::fs::create_dir_all(std_cfg.parent().unwrap()).unwrap();
         std::fs::write(&std_cfg, "CustomUserOption=42\nTheme=OldTheme\n").unwrap();
 
-        let theme = find_preset("miku_blueprint")
-            .unwrap()
-            .resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
+        let theme = find_preset("miku_blueprint").unwrap().resolve(
+            ColorMode::Dark,
+            EyeCareMode::Comfort,
+            false,
+        );
 
         let written = write_cross_app_themes(&theme, &targets, 1.25).expect("atomic write ok");
         assert_eq!(written.len(), 31);
@@ -584,7 +591,11 @@ mod tests {
             .lines()
             .find(|l| l.starts_with("active_colors="))
             .unwrap();
-        assert_eq!(active_line.split(", ").count(), 22, "Qt6 QPalette expects 22 roles");
+        assert_eq!(
+            active_line.split(", ").count(),
+            22,
+            "Qt6 QPalette expects 22 roles"
+        );
 
         let btop_theme = std::fs::read_to_string(&targets.btop_theme).unwrap();
         assert!(btop_theme.contains("theme[cpu_mid]="));
@@ -758,9 +769,9 @@ mod tests {
                             .unwrap_or_else(|| panic!("missing selector {selector}"));
                         let block = &css[start..];
                         let needle = "background-color: #";
-                        let pos = block
-                            .find(needle)
-                            .unwrap_or_else(|| panic!("missing background-color hex in {selector}"));
+                        let pos = block.find(needle).unwrap_or_else(|| {
+                            panic!("missing background-color hex in {selector}")
+                        });
                         Rgb::from_hex(&block[pos + needle.len() - 1..pos + needle.len() + 6])
                             .unwrap()
                     };
@@ -768,7 +779,8 @@ mod tests {
                     let acc_active = extract_rule_bg("button.nd-action-btn.primary:active,");
                     assert!(
                         err_hover.contrast_ratio(theme.roles.on_error)
-                            >= WCAG_AA_NORMAL.min(theme.roles.error.contrast_ratio(theme.roles.on_error)),
+                            >= WCAG_AA_NORMAL
+                                .min(theme.roles.error.contrast_ratio(theme.roles.on_error)),
                         "{} {:?} {:?}: destructive:hover regressed contrast",
                         preset.id,
                         mode,
@@ -776,7 +788,8 @@ mod tests {
                     );
                     assert!(
                         acc_active.contrast_ratio(theme.roles.on_accent)
-                            >= WCAG_AA_NORMAL.min(theme.roles.accent.contrast_ratio(theme.roles.on_accent)),
+                            >= WCAG_AA_NORMAL
+                                .min(theme.roles.accent.contrast_ratio(theme.roles.on_accent)),
                         "{} {:?} {:?}: primary:active regressed contrast",
                         preset.id,
                         mode,
@@ -787,7 +800,10 @@ mod tests {
                     if profile == CornerProfile::SoftTactile {
                         assert_eq!(theme.geometry.accent_spine_px, 0);
                         assert!(
-                            !css.contains(&format!("border-bottom: 2px solid {};", theme.roles.accent)),
+                            !css.contains(&format!(
+                                "border-bottom: 2px solid {};",
+                                theme.roles.accent
+                            )),
                             "{} {:?}: SoftTactile leaked 2px bottom accent spine",
                             preset.id,
                             mode
@@ -799,10 +815,26 @@ mod tests {
                         );
                     }
 
-                    // Telemetry tag floor must be >= 10px for readability.
+                    // Telemetry sub-label floor must be >= 10px and `--nd-warning-soft` must flatten cleanly.
                     assert!(
                         !css.contains("font-size: 9px;"),
                         "{} {:?} {:?}: found tiny 9px font-size",
+                        preset.id,
+                        mode,
+                        profile
+                    );
+                    assert!(
+                        !css.contains("var(") && !css.contains("color-mix"),
+                        "{} {:?} {:?}: found unflattened var()/color-mix",
+                        preset.id,
+                        mode,
+                        profile
+                    );
+                    let warn_needle =
+                        "button.nd-telemetry-monitor.sev-warn {\n  background-color: rgba(";
+                    assert!(
+                        css.contains(warn_needle),
+                        "{} {:?} {:?}: missing flattened --nd-warning-soft rgba()",
                         preset.id,
                         mode,
                         profile
@@ -843,7 +875,8 @@ mod tests {
         let light = default_preset().resolve(ColorMode::Light, EyeCareMode::Standard, false);
         let dark = default_preset().resolve(ColorMode::Dark, EyeCareMode::Standard, false);
 
-        let existing_kde = "[Shortcuts]\nCopy=Ctrl+Shift+C\n[General]\nUserPref=keep\nColorScheme=Old\n";
+        let existing_kde =
+            "[Shortcuts]\nCopy=Ctrl+Shift+C\n[General]\nUserPref=keep\nColorScheme=Old\n";
         let merged_kde = sync_kdeglobals(Some(existing_kde), &dark);
         assert!(merged_kde.contains("[Shortcuts]\nCopy=Ctrl+Shift+C"));
         assert!(merged_kde.contains("UserPref=keep"));
@@ -851,16 +884,27 @@ mod tests {
         assert!(!merged_kde.contains("ColorScheme=Old"));
         assert!(merged_kde.contains(",-1,5,400,0,0,0,0,0"));
 
-        let existing_qt = "[Troubleshooting]\nforce_raster_widgets=0\n[Appearance]\nstyle=Windows\n";
-        let merged_qt = sync_qt6ct_conf(Some(existing_qt), &light, std::path::Path::new("/tmp/s.conf"));
+        let existing_qt =
+            "[Troubleshooting]\nforce_raster_widgets=0\n[Appearance]\nstyle=Windows\n";
+        let merged_qt = sync_qt6ct_conf(
+            Some(existing_qt),
+            &light,
+            std::path::Path::new("/tmp/s.conf"),
+        );
         assert!(merged_qt.contains("[Troubleshooting]\nforce_raster_widgets=0"));
         assert!(merged_qt.contains("style=Fusion"));
         assert!(!merged_qt.contains("style=Windows"));
         assert!(merged_qt.contains(",-1,5,400,0,0,0,0,0"));
 
         let flush_kdl = render_niri_kdl_with_rail_style(&dark, true);
-        assert!(flush_kdl.contains("match namespace=\"^niridesk-rail$\"\n    geometry-corner-radius 0"));
-        assert!(flush_kdl.contains("match namespace=\"^niridesk-rail-[a-z]+$\"\n    geometry-corner-radius 12"));
+        assert!(
+            flush_kdl.contains("match namespace=\"^niridesk-rail$\"\n    geometry-corner-radius 0")
+        );
+        assert!(
+            flush_kdl.contains(
+                "match namespace=\"^niridesk-rail-[a-z]+$\"\n    geometry-corner-radius 12"
+            )
+        );
         assert!(flush_kdl.contains("architectural_crisp"));
     }
 }

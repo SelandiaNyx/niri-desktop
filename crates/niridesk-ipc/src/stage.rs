@@ -616,8 +616,12 @@ pub struct StageRailState {
     /// Optional rounded DIMM/memory temperature in °C (`spd5118`/`jc42`; `None` when sensor absent).
     #[serde(default)]
     pub mem_temp_c: Option<i16>,
+    /// Legacy peak network load percentage (kept for wire compatibility; rail v3 no longer uses it).
     #[serde(default)]
     pub net_pct: u8,
+    /// Optional compact memory used fallback label (e.g. `"9.6G"`, `"12G"`) when DIMM temp is absent.
+    #[serde(default)]
+    pub mem_used_label: Option<String>,
     /// Compact formatted peak throughput label (e.g. `"0K"`, `"2.4M"`).
     #[serde(default)]
     pub net_label: Option<String>,
@@ -627,6 +631,12 @@ pub struct StageRailState {
     /// Compact formatted upload throughput label (e.g. `"320K"`).
     #[serde(default)]
     pub net_tx_label: Option<String>,
+    /// `true` when download rate `>= NET_ACTIVE_BPS` (`64 KiB/s`).
+    #[serde(default)]
+    pub net_rx_active: bool,
+    /// `true` when upload rate `>= NET_ACTIVE_BPS` (`64 KiB/s`).
+    #[serde(default)]
+    pub net_tx_active: bool,
     #[serde(default)]
     pub tray_items: Vec<StageRailTrayItem>,
     #[serde(default)]
@@ -696,9 +706,12 @@ impl Default for StageRailState {
             mem_pct: 0,
             mem_temp_c: None,
             net_pct: 0,
+            mem_used_label: None,
             net_label: None,
             net_rx_label: None,
             net_tx_label: None,
+            net_rx_active: false,
+            net_tx_active: false,
             tray_items: Vec::new(),
             tray_total_count: 0,
             volume_pct: 50,
@@ -848,6 +861,11 @@ impl StageRailState {
             mem_pct: self.mem_pct.min(100),
             mem_temp_c: self.mem_temp_c.map(|t| t.clamp(-40, 150)),
             net_pct: self.net_pct.min(100),
+            mem_used_label: self
+                .mem_used_label
+                .as_deref()
+                .map(|s| sanitize_label(s, 8))
+                .filter(|s| !s.is_empty()),
             net_label: self
                 .net_label
                 .as_deref()
@@ -863,6 +881,8 @@ impl StageRailState {
                 .as_deref()
                 .map(|s| sanitize_label(s, 12))
                 .filter(|s| !s.is_empty()),
+            net_rx_active: self.net_rx_active,
+            net_tx_active: self.net_tx_active,
             tray_items,
             tray_total_count: self.tray_total_count.min(999),
             volume_pct: self.volume_pct.min(150),
@@ -890,26 +910,45 @@ pub enum StageRailAction {
     OpenLauncher,
     OpenStudioAppearance,
     BarToggle,
-    FocusWorkspace { idx: u8 },
-    StepWorkspace { delta: i8 },
-    FocusWindow { window_id: u64 },
-    CloseWindow { window_id: u64 },
+    FocusWorkspace {
+        idx: u8,
+    },
+    StepWorkspace {
+        delta: i8,
+    },
+    FocusWindow {
+        window_id: u64,
+    },
+    CloseWindow {
+        window_id: u64,
+    },
     ToggleClockDrawer,
     ToggleRecording,
     MediaPlayPause,
     /// Click on the collapsed center media capsule: toggles/promotes the expanded Dynamic Island.
     ToggleMediaIsland,
     /// Pointer enter/leave transition on the collapsed center media capsule for hover-expand.
-    HoverMediaIsland { entered: bool },
+    HoverMediaIsland {
+        entered: bool,
+    },
     OpenQuickDeck,
-    OpenQuickDeckSection { section: String },
+    OpenQuickDeckSection {
+        section: String,
+    },
     OpenNotifications,
     ToggleDnd,
     OpenAiDrawer,
     OpenPowerMenu,
-    OpenStudioCard { tab: String, card_id: String },
-    StepVolume { delta_pct: i8 },
-    StepBrightness { delta_pct: i8 },
+    OpenStudioCard {
+        tab: String,
+        card_id: String,
+    },
+    StepVolume {
+        delta_pct: i8,
+    },
+    StepBrightness {
+        delta_pct: i8,
+    },
     ToggleMute,
     CyclePerfMode,
     /// Pointer hover entered/moved to a rail hit target (or left the rail when `target` is `None`).
@@ -921,8 +960,16 @@ pub enum StageRailAction {
         #[serde(default)]
         anchor_y: i32,
     },
-    ActivateTrayItem { item_id: String, x: i32, y: i32 },
-    ContextMenuTrayItem { item_id: String, x: i32, y: i32 },
+    ActivateTrayItem {
+        item_id: String,
+        x: i32,
+        y: i32,
+    },
+    ContextMenuTrayItem {
+        item_id: String,
+        x: i32,
+        y: i32,
+    },
 }
 
 /// NDJSON request message sent from clients to `niridesk-stage`.
@@ -1037,9 +1084,7 @@ pub enum StageEvent {
         adaptive_fade: f32,
     },
     /// User interaction on the Stage optical rail delegated back to `niridesk-shell`.
-    RailAction {
-        action: StageRailAction,
-    },
+    RailAction { action: StageRailAction },
     /// Emitted strictly on cache miss or HiDPI scale change to request physical-sized icon pixels.
     NeedTrayIcon {
         item_id: String,
@@ -1140,9 +1185,12 @@ mod tests {
                     mem_pct: 41,
                     mem_temp_c: Some(32),
                     net_pct: 5,
+                    mem_used_label: Some("12G".to_string()),
                     net_label: Some("1.2M".to_string()),
                     net_rx_label: Some("1.2M".to_string()),
                     net_tx_label: Some("180K".to_string()),
+                    net_rx_active: true,
+                    net_tx_active: true,
                     tray_items: vec![StageRailTrayItem {
                         item_id: ":1.42/StatusNotifierItem".to_string(),
                         label: "Fcitx5".to_string(),
@@ -1278,6 +1326,7 @@ mod tests {
             rail_style: "INVALID".to_string(),
             dock_edge: "diagonal".to_string(),
             cpu_pct: 250,
+            mem_used_label: Some("1234567890\n".to_string()),
             volume_pct: 220,
             clock_primary: "12:34\n\x1b[31m".to_string(),
             workspaces: (0..20)
@@ -1296,6 +1345,7 @@ mod tests {
         assert_eq!(clean.rail_style, "floating_islands");
         assert_eq!(clean.dock_edge, "left");
         assert_eq!(clean.cpu_pct, 100);
+        assert_eq!(clean.mem_used_label.as_deref(), Some("12345678"));
         assert_eq!(clean.volume_pct, 150);
         assert_eq!(clean.clock_primary, "12:34[31m");
         assert_eq!(clean.workspaces.len(), MAX_STAGE_RAIL_WORKSPACES);
@@ -1367,7 +1417,10 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let base = std::env::temp_dir().join(format!("niridesk-stage-sockres-{}-{stamp}", std::process::id()));
+        let base = std::env::temp_dir().join(format!(
+            "niridesk-stage-sockres-{}-{stamp}",
+            std::process::id()
+        ));
         let private_dir = base.join("private");
         let insecure_dir = base.join("insecure");
         fs::create_dir_all(&private_dir).unwrap();
@@ -1406,7 +1459,10 @@ mod tests {
             uid,
         )
         .unwrap();
-        assert_eq!(p3, PathBuf::from("/state/niridesk-stage/niridesk-stage.sock"));
+        assert_eq!(
+            p3,
+            PathBuf::from("/state/niridesk-stage/niridesk-stage.sock")
+        );
 
         // 4. Falls back to $HOME/.local/state/niridesk-stage/.
         let p4 = resolve_stage_socket_path_from(

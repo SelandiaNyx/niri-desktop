@@ -401,7 +401,7 @@ void main() {
 "#;
 
 /// Anti-aliased SDF rounded rectangle fill shader for active pills, hover states, pips, and
-/// `3px` micro-meter bars (strictly zero `dFdx`/`dFdy`).
+/// axis-aware level gauges (strictly zero `dFdx`/`dFdy`).
 pub const UI_ROUNDED_FILL_FS: &str = r#"#version 320 es
 precision highp float;
 
@@ -524,7 +524,9 @@ mod tests {
         }
 
         // Exact ThemeUniformBlock field-for-field contract at binding 0.
-        assert!(RAIL_OPTICAL_STAGE_FS.contains("layout(std140, binding = 0) uniform ThemeUniformBlock"));
+        assert!(
+            RAIL_OPTICAL_STAGE_FS.contains("layout(std140, binding = 0) uniform ThemeUniformBlock")
+        );
         for field in [
             "bg_rgba",
             "surface_card_rgba",

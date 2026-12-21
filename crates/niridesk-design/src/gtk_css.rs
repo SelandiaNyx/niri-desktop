@@ -85,6 +85,21 @@ pub fn niridesk_css_tokens(theme: &ResolvedTheme) -> Vec<(&'static str, String)>
         "rgba(15, 23, 32, 0.11)"
     };
     let (error_hover, accent_active) = compute_interactive_polarity_colors(theme);
+    let dark = theme.mode.is_dark();
+    let warn_soft = format!(
+        "rgba({}, {}, {}, {})",
+        r.warning.r,
+        r.warning.g,
+        r.warning.b,
+        if dark { "0.16" } else { "0.14" }
+    );
+    let err_soft = format!(
+        "rgba({}, {}, {}, {})",
+        r.error.r,
+        r.error.g,
+        r.error.b,
+        if dark { "0.20" } else { "0.16" }
+    );
 
     vec![
         ("--nd-sunken", r.surface_sunken.to_hex()),
@@ -112,8 +127,10 @@ pub fn niridesk_css_tokens(theme: &ResolvedTheme) -> Vec<(&'static str, String)>
         ("--nd-success", r.success.to_hex()),
         ("--nd-on-success", r.on_success.to_hex()),
         ("--nd-warning", r.warning.to_hex()),
+        ("--nd-warning-soft", warn_soft),
         ("--nd-on-warning", r.on_warning.to_hex()),
         ("--nd-error", r.error.to_hex()),
+        ("--nd-error-soft", err_soft),
         ("--nd-danger", r.error.to_hex()),
         ("--nd-error-hover", error_hover.to_hex()),
         ("--nd-on-error", r.on_error.to_hex()),
@@ -200,11 +217,17 @@ pub fn generate_shell_gtk4_css(theme: &ResolvedTheme) -> String {
     // Concentric corner-radius math: `R_inner = max(2, R_outer - padding)` so nested active pills
     // and tooltips follow the exact curvature of their enclosing floating glass island.
     let island_r = g.island_radius_px;
-    let island_inner_r = island_r.saturating_sub(4).max(g.control_radius_px.min(island_r)).max(3);
+    let island_inner_r = island_r
+        .saturating_sub(4)
+        .max(g.control_radius_px.min(island_r))
+        .max(3);
     let tooltip_r = g.control_radius_px.max(6);
 
     let spine_rule = if g.accent_spine_px > 0 {
-        format!("border-left: {}px solid var(--nd-accent);", g.accent_spine_px)
+        format!(
+            "border-left: {}px solid var(--nd-accent);",
+            g.accent_spine_px
+        )
     } else {
         String::new()
     };
@@ -243,7 +266,8 @@ pub fn generate_shell_gtk4_css(theme: &ResolvedTheme) -> String {
     let title_px = (theme.base_size_px * 1.11).round();
     let caption_px = (theme.base_size_px * 0.88).max(11.5).round();
     let overline_px = (theme.base_size_px * 0.81).max(10.5).round();
-    let telem_tag_px = (theme.base_size_px * 0.72).max(10.0).round();
+    let telem_sub_px = (theme.base_size_px * 0.72).max(10.0).round();
+    let telem_num_px = (theme.base_size_px * 0.86).max(12.0).round();
     let telem_val_px = (theme.base_size_px * 0.74).max(10.0).round();
 
     let raw = format!(
@@ -1461,14 +1485,77 @@ button.nd-telemetry-cell.hot .nd-telemetry-val {{
   color: var(--nd-error);
 }}
 
-.nd-telemetry-tag {{
+.nd-rail.edge-top button.nd-telemetry-monitor,
+.nd-rail.edge-bottom button.nd-telemetry-monitor,
+.nd-rail-island.edge-top button.nd-telemetry-monitor,
+.nd-rail-island.edge-bottom button.nd-telemetry-monitor {{
+  min-height: 30px;
+  padding: 1px 4px;
+}}
+
+.nd-rail.edge-left button.nd-telemetry-monitor,
+.nd-rail.edge-right button.nd-telemetry-monitor,
+.nd-rail-island.edge-left button.nd-telemetry-monitor,
+.nd-rail-island.edge-right button.nd-telemetry-monitor {{
+  padding: 4px 2px;
+}}
+
+button.nd-telemetry-monitor.sev-warn {{
+  background-color: var(--nd-warning-soft);
+}}
+
+button.nd-telemetry-monitor.sev-hot {{
+  background-color: var(--nd-error-soft);
+}}
+
+.nd-telemetry-num {{
   font-family: "{mono}", "{cjk}", monospace;
-  font-size: {telem_tag_px}px;
+  font-size: {telem_num_px}px;
+  font-weight: 700;
+  color: var(--nd-ink);
+  {tnum_rule}
+}}
+
+.nd-telemetry-num.idle {{
+  color: var(--nd-ink-muted);
+}}
+
+.nd-telemetry-num.sev-warn {{
+  color: var(--nd-warning);
+}}
+
+.nd-telemetry-num.sev-hot {{
+  color: var(--nd-error);
+}}
+
+.nd-telemetry-sub {{
+  font-family: "{mono}", "{cjk}", monospace;
+  font-size: {telem_sub_px}px;
+  font-weight: 700;
+  color: var(--nd-ink-muted);
+  {tnum_rule}
+}}
+
+.nd-telemetry-sub.nominal {{
+  color: var(--nd-ink-secondary);
+}}
+
+.nd-telemetry-sub.sev-warn {{
+  color: var(--nd-warning);
+}}
+
+.nd-telemetry-sub.sev-hot {{
+  color: var(--nd-error);
+}}
+
+.nd-telemetry-arrow {{
+  font-family: "{mono}", "{cjk}", monospace;
+  font-size: {telem_sub_px}px;
   font-weight: 700;
   color: var(--nd-ink-muted);
 }}
 
-button.nd-telemetry-cell.alt-mode .nd-telemetry-tag {{
+.nd-telemetry-arrow.active {{
   color: var(--nd-accent);
 }}
 
@@ -1913,7 +2000,8 @@ levelbar.nd-osd-level block.empty {{
         overline_px = overline_px,
         tracking = theme.overline_tracking_px,
         caption_px = caption_px,
-        telem_tag_px = telem_tag_px,
+        telem_sub_px = telem_sub_px,
+        telem_num_px = telem_num_px,
         telem_val_px = telem_val_px,
         pill_r = g.pill_radius_px,
         osd_bg = osd_bg,
@@ -2096,7 +2184,10 @@ pub fn generate_named_gtk3_theme_css(theme: &ResolvedTheme) -> String {
     } else {
         r#"@import url("resource:///org/gtk/libgtk/theme/Adwaita/gtk-contained.css");"#
     };
-    format!("{base_import}\n{}", generate_app_gtk_css(theme, GtkVersion::Gtk3))
+    format!(
+        "{base_import}\n{}",
+        generate_app_gtk_css(theme, GtkVersion::Gtk3)
+    )
 }
 
 /// Generate a standalone named GTK4 theme (`~/.local/share/themes/NiriDesk-{Dark,Light}/gtk-4.0/gtk.css`).
@@ -2106,7 +2197,10 @@ pub fn generate_named_gtk4_theme_css(theme: &ResolvedTheme) -> String {
     } else {
         r#"@import url("resource:///org/gtk/libgtk/theme/Default/Default-light.css");"#
     };
-    format!("{base_import}\n{}", generate_app_gtk_css(theme, GtkVersion::Gtk4))
+    format!(
+        "{base_import}\n{}",
+        generate_app_gtk_css(theme, GtkVersion::Gtk4)
+    )
 }
 
 /// Generate `~/.config/gtk-4.0/gtk.css` in the unified GTK 4.12+ / Libadwaita 1.5+

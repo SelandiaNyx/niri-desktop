@@ -29,7 +29,7 @@ use super::status_pills::{
     resolve_brightness_scroll_step, resolve_volume_scroll_step, summarize_rail_wireless_battery,
 };
 use super::workspaces::{count_workspace_windows, resolve_workspace_scroll_dir};
-use super::{SpatialRailSurface, RailCellDims};
+use super::{RailCellDims, SpatialRailSurface};
 use crate::state::{ShellModel, UiEvent};
 use crate::surfaces::quick_deck::focus_timer::{FocusTimerRailBadge, FocusTimerSection};
 
@@ -128,8 +128,7 @@ fn rail_scroll_controllers_are_attached_with_discrete_step_flags() {
         // live GTK4 scroll signal emission to `[0..=150]` / `[0..=100]`.
         let vol_scroll = find_scroll_controller(
             &rail.controls.vol_btn,
-            gtk4::EventControllerScrollFlags::VERTICAL
-                | gtk4::EventControllerScrollFlags::DISCRETE,
+            gtk4::EventControllerScrollFlags::VERTICAL | gtk4::EventControllerScrollFlags::DISCRETE,
         )
         .expect("vol_btn must attach EventControllerScroll(VERTICAL | DISCRETE)");
         assert_eq!(rail.controls.volume_state.get(), (95, true));
@@ -237,10 +236,10 @@ fn four_edge_and_width_presets_reflow_clock_recording_workspaces_and_telemetry_c
                 );
                 assert_eq!(ws_pill.margin_start(), if expect_horiz { 6 } else { 0 });
 
-                // Telemetry cells stay within compact `44px` horizontal rail budget (`<= 28px` + pod/rail chrome).
+                // Telemetry cells stay within compact `44px` horizontal rail budget (`<= 34px` for 2-line Instrument Strip + pod/rail chrome).
                 let (_req_w, req_h) = rail.telemetry.cells[0].btn.size_request();
                 if expect_horiz {
-                    assert!(req_h <= 28 && req_h + 15 <= i32::from(rail_w));
+                    assert!(req_h <= 34 && req_h + 14 <= i32::from(rail_w));
                 } else {
                     assert_eq!(req_h, -1);
                 }
@@ -339,8 +338,7 @@ fn wireless_battery_pill_visibility_severity_tooltip_and_4edge_reflow() {
     );
 
     let perm_zh =
-        summarize_rail_wireless_battery(std::slice::from_ref(&perm_mouse), UiLocale::ZhCn)
-            .unwrap();
+        summarize_rail_wireless_battery(std::slice::from_ref(&perm_mouse), UiLocale::ZhCn).unwrap();
     assert_eq!(perm_zh.label_text, "!");
     assert_eq!(perm_zh.severity, WirelessPillSeverity::PermissionNeeded);
     assert!(
@@ -395,11 +393,7 @@ fn wireless_battery_pill_visibility_severity_tooltip_and_4edge_reflow() {
         ];
         rail.sync_from_model(&model);
         assert!(rail.controls.wireless_batt_btn.has_css_class("hot"));
-        assert!(
-            rail.controls
-                .wireless_batt_btn
-                .has_css_class("destructive")
-        );
+        assert!(rail.controls.wireless_batt_btn.has_css_class("destructive"));
         assert_eq!(rail.controls.wireless_batt_label.text().as_str(), "10%");
 
         for rail_w in [44_u16, 48, 52] {
@@ -561,7 +555,8 @@ fn multi_island_live_reparenting_empty_ws_dots_and_telemetry_micro_meters() {
         assert!(rail.is_inline_clock_visible());
         assert!(rail.island_should_be_visible("niridesk-rail-telemetry"));
 
-        // Verify telemetry micro-meter bars update cleanly without panics under hot CPU/GPU load.
+        // Verify Instrument Strip telemetry cells update cleanly without false-alarming on
+        // healthy high CPU/GPU utilization, while signaling memory pressure & thermal danger.
         model.telemetry = Some(SystemTelemetrySnapshot {
             cpu: CpuTelemetry {
                 usage_percent: 91.5,
@@ -624,9 +619,25 @@ fn multi_island_live_reparenting_empty_ws_dots_and_telemetry_micro_meters() {
             },
         });
         rail.sync_telemetry(&model);
-        assert!(rail.telemetry.cells[0].btn.has_css_class("hot"));
-        assert!(rail.telemetry.cells[1].btn.has_css_class("warn"));
-        assert!(rail.telemetry.cells[2].btn.has_css_class("warn"));
+        // 91.5% CPU @ 74C and 84% GPU @ 68C are healthy loads -> NO sev-warn/sev-hot!
+        assert!(!rail.telemetry.cells[0].btn.has_css_class("sev-warn"));
+        assert!(!rail.telemetry.cells[0].btn.has_css_class("sev-hot"));
+        assert!(!rail.telemetry.cells[1].btn.has_css_class("sev-warn"));
+        // 81.2% MEM -> sev-warn!
+        assert!(rail.telemetry.cells[2].btn.has_css_class("sev-warn"));
+        assert_eq!(
+            rail.telemetry.cells[2].sub_label.as_ref().unwrap().text(),
+            "26G"
+        );
+
+        // Thermal danger (CPU 93C, MEM 94%) triggers sev-hot!
+        if let Some(ref mut t) = model.telemetry {
+            t.cpu.package_temp_c = Some(93.0);
+            t.memory.usage_percent = 94.0;
+        }
+        rail.sync_telemetry(&model);
+        assert!(rail.telemetry.cells[0].btn.has_css_class("sev-hot"));
+        assert!(rail.telemetry.cells[2].btn.has_css_class("sev-hot"));
     });
 }
 
@@ -634,9 +645,18 @@ fn multi_island_live_reparenting_empty_ws_dots_and_telemetry_micro_meters() {
 fn brightness_scroll_clamps_to_5_and_100_and_respects_availability() {
     assert_eq!(resolve_brightness_scroll_step(-1.0, 50, false), None);
     assert_eq!(resolve_brightness_scroll_step(0.01, 50, true), None);
-    assert_eq!(resolve_brightness_scroll_step(-1.0, 50, true), Some((55, 5)));
-    assert_eq!(resolve_brightness_scroll_step(1.0, 50, true), Some((45, -5)));
-    assert_eq!(resolve_brightness_scroll_step(-2.0, 96, true), Some((100, 4)));
+    assert_eq!(
+        resolve_brightness_scroll_step(-1.0, 50, true),
+        Some((55, 5))
+    );
+    assert_eq!(
+        resolve_brightness_scroll_step(1.0, 50, true),
+        Some((45, -5))
+    );
+    assert_eq!(
+        resolve_brightness_scroll_step(-2.0, 96, true),
+        Some((100, 4))
+    );
     assert_eq!(resolve_brightness_scroll_step(-1.0, 100, true), None);
     // Floor at 5% prevents accidental blackout via scroll wheel.
     assert_eq!(resolve_brightness_scroll_step(2.0, 8, true), Some((5, -3)));
@@ -805,10 +825,7 @@ fn rail_micro_status_pills_workspace_counts_and_brightness_scroll_work_cleanly()
             &rail.center.awake_dot,
         ] {
             assert_eq!(
-                validate_single_language_copy(
-                    UiLocale::EnUs,
-                    w.tooltip_text().unwrap().as_str()
-                ),
+                validate_single_language_copy(UiLocale::EnUs, w.tooltip_text().unwrap().as_str()),
                 Ok(())
             );
         }
@@ -848,8 +865,7 @@ fn rail_micro_status_pills_workspace_counts_and_brightness_scroll_work_cleanly()
         // Deck button carries discrete vertical brightness scroll controller clamped to `[5..=100]`.
         let bright_scroll = find_scroll_controller(
             &rail.controls.deck_btn,
-            gtk4::EventControllerScrollFlags::VERTICAL
-                | gtk4::EventControllerScrollFlags::DISCRETE,
+            gtk4::EventControllerScrollFlags::VERTICAL | gtk4::EventControllerScrollFlags::DISCRETE,
         )
         .expect("deck_btn must attach EventControllerScroll(VERTICAL | DISCRETE)");
         assert!(bright_scroll.emit_by_name::<bool>("scroll", &[&0.0_f64, &1.0_f64]));

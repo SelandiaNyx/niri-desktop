@@ -9,8 +9,8 @@
 //! - [`workspaces`]: Brand/Omni-Ray sigil trigger, fluid morphing Niri Workspaces & 2D column pips
 //!   strip (compact micro-dots for empty spaces), and `110ms` gated discrete scroll stepping.
 //! - [`running_apps`]: Elastic live Running Applications Dock (`.nd-app-dock-btn`, 0px when idle).
-//! - [`telemetry`]: 4-cell live Telemetry Pod (`CPU`/`GPU`/`MEM`/`NET`) with Cairo micro-meter bars,
-//!   click-to-toggle alt modes, and right-click Studio deep-jump.
+//! - [`telemetry`]: 4-cell Instrument Strip Telemetry Pod (`CPU`/`GPU`/`MEM`/`NET`) with symbolic
+//!   SVG glyphs, right-aligned tabular stacks, axis-aware Cairo level gauges, and Studio deep-jump.
 //! - [`sni_tray_ui`]: Native StatusNotifierItem (SNI) System Tray & `com.canonical.dbusmenu` UI.
 //! - [`status_pills`]: Editorial tabular clock, pulsing recording pill, Dynamic Island activity
 //!   capsule, Quick Controls (with clamped discrete volume scroll), wireless battery pill,
@@ -99,8 +99,7 @@ pub(super) fn present_rail_popover(
             .is_some_and(|(cur, _)| cur == pop);
         if matches_self {
             let _ = slot_cleanup.borrow_mut().take();
-            if gtk4_layer_shell::is_supported()
-                && win_cleanup.keyboard_mode() != KeyboardMode::None
+            if gtk4_layer_shell::is_supported() && win_cleanup.keyboard_mode() != KeyboardMode::None
             {
                 win_cleanup.set_keyboard_mode(KeyboardMode::None);
             }
@@ -203,7 +202,11 @@ impl SpatialRailSurface {
             wireless_batt_box: controls.wireless_batt_box.clone(),
             wireless_batt_icon: controls.wireless_batt_icon.clone(),
         };
-        let layout = LayoutReflowController::new(current_edge.clone(), current_rail_w.clone(), reflow_targets);
+        let layout = LayoutReflowController::new(
+            current_edge.clone(),
+            current_rail_w.clone(),
+            reflow_targets,
+        );
         let focus_timer_sub = subscribe_rail_badge(center.make_focus_timer_listener(
             host.clone(),
             current_edge,
@@ -428,8 +431,14 @@ impl SpatialRailSurface {
     /// workspace buttons, running-app groups, SNI tray entries, or control pods.
     pub fn sync_theme_only(&self, model: &ShellModel) {
         let r = &model.theme.roles;
-        self.telemetry
-            .sync_palette(r.accent, r.warning, r.error, r.surface_sunken);
+        self.telemetry.sync_palette(
+            r.accent,
+            r.warning,
+            r.error,
+            r.ink,
+            r.ink_secondary,
+            model.theme.mode.is_dark(),
+        );
         self.workspaces.sync_brand_graphic(
             !self.layout.current_edge.get().is_horizontal(),
             model.theme.mode.is_dark(),
@@ -456,8 +465,14 @@ impl SpatialRailSurface {
         self.host.rail_visible.set(model.snapshot.rail_visible);
 
         let r = &model.theme.roles;
-        self.telemetry
-            .sync_palette(r.accent, r.warning, r.error, r.surface_sunken);
+        self.telemetry.sync_palette(
+            r.accent,
+            r.warning,
+            r.error,
+            r.ink,
+            r.ink_secondary,
+            model.theme.mode.is_dark(),
+        );
 
         self.workspaces.sync_brand_tooltip(loc);
         self.workspaces.sync_brand_graphic(
@@ -502,8 +517,10 @@ impl SpatialRailSurface {
     pub fn sync_telemetry(&self, model: &ShellModel) {
         let loc = model.locale();
         self.locale.set(loc);
+        let net_connected = model.network_status.as_ref().is_none_or(|st| st.connected);
         self.telemetry.sync(
             model.telemetry.as_ref(),
+            net_connected,
             self.layout.current_edge.get().is_horizontal(),
             loc,
         );
