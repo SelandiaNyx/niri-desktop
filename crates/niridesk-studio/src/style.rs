@@ -338,9 +338,11 @@ window.nd-studio-window.archetype-chamfer .nd-domain-hero {{
   padding: 0 10px;
 }}
 
+/* Fixed 24x24px rounded-square category badge: 14px icon + 5px padding on all sides */
 .nd-nav-badge {{
-  min-width: 24px;
-  min-height: 24px;
+  min-width: 14px;
+  min-height: 14px;
+  padding: 5px;
   border-radius: {nav_badge_r}px;
   {motion}
 }}

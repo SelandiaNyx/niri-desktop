@@ -615,6 +615,43 @@ pub fn run_self_test() -> Result<(), String> {
         ));
     }
 
+    // 5b. Guard sidebar `.nd-nav-badge` alignment invariant: zero `hexpand` propagation so every
+    //     category badge and title label aligns along an exact vertical column across all 11 tabs.
+    fn audit_nav_badges(root: &gtk4::Widget, count: &mut usize) -> Result<(), String> {
+        if root.has_css_class("nd-nav-badge") {
+            *count += 1;
+            if root.compute_expand(gtk4::Orientation::Horizontal) {
+                return Err(
+                    "Sidebar `.nd-nav-badge` unexpectedly propagates horizontal expand (causes icon misalignment)"
+                        .to_string(),
+                );
+            }
+            if root.halign() != gtk4::Align::Start {
+                return Err(format!(
+                    "Sidebar `.nd-nav-badge` must use Align::Start, got {:?}",
+                    root.halign()
+                ));
+            }
+        }
+        let mut child = root.first_child();
+        while let Some(c) = child {
+            audit_nav_badges(&c, count)?;
+            child = c.next_sibling();
+        }
+        Ok(())
+    }
+    let mut nav_badges_audited = 0usize;
+    audit_nav_badges(
+        shell.window.upcast_ref::<gtk4::Widget>(),
+        &mut nav_badges_audited,
+    )?;
+    if nav_badges_audited != StudioTab::ALL.len() {
+        return Err(format!(
+            "Expected {} sidebar `.nd-nav-badge` widgets, found {nav_badges_audited}",
+            StudioTab::ALL.len()
+        ));
+    }
+
     // 6. Verify Ctrl+K Fuzzy Search catalog across Chinese & English queries + copy purity
     let catalog = build_jump_catalog(&initial.keybinds);
     for item in &catalog {

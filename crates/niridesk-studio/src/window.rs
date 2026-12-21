@@ -1109,17 +1109,25 @@ pub fn build_studio_window(
                             )]);
                             set_pointer(&row);
 
-                            let item_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 9);
+                            let item_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
                             item_box.add_css_class("nd-nav-row");
+                            item_box.set_halign(gtk4::Align::Fill);
+                            item_box.set_hexpand(true);
                             if tab == StudioTab::Home {
                                 item_box.add_css_class("nd-nav-row-home");
                             }
 
+                            // Keep `icon_badge` strictly fixed-width (`hexpand = false`, `Align::Start`)
+                            // with inner CSS padding (`5px` around `14px` icon = `24×24px`); never set
+                            // `hexpand(true)` on its child icon, which in GTK4 propagates upward and
+                            // shifts badges horizontally relative to each row's label length.
                             let icon_badge = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
                             icon_badge.add_css_class("nd-nav-badge");
                             icon_badge.add_css_class(nav_badge_tone_class(tab));
-                            icon_badge.set_halign(gtk4::Align::Center);
+                            icon_badge.set_halign(gtk4::Align::Start);
                             icon_badge.set_valign(gtk4::Align::Center);
+                            icon_badge.set_hexpand(false);
+                            icon_badge.set_vexpand(false);
 
                             let icon =
                                 safe_icon(Some(desc.icon_name), "applications-system-symbolic");
@@ -1127,8 +1135,8 @@ pub fn build_studio_window(
                             icon.add_css_class("nd-nav-icon");
                             icon.set_halign(gtk4::Align::Center);
                             icon.set_valign(gtk4::Align::Center);
-                            icon.set_hexpand(true);
-                            icon.set_vexpand(true);
+                            icon.set_hexpand(false);
+                            icon.set_vexpand(false);
                             icon_badge.append(&icon);
 
                             // Lock `width_chars = 1` + `Align::Fill` + `xalign(0.0)` + `hexpand` +
