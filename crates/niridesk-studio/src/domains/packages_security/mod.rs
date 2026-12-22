@@ -1,10 +1,12 @@
 //! Domain 8 — 5-Sub-Tab App Store, Safe System Upgrade, Installed Software & Port Firewall
 //! Workspace (`StudioTab::PackagesSecurity`):
 //! - Sub-tab `"store"` (`app_store.rs`): Curated Everyday GUI App Store (`"pkg-app-store"`)
-//! - Sub-tab `"repo"` (`repo_upgrade.rs`): One-Click Snapper + `pacman -Syu` Upgrade & Live
-//!   Arch/AUR Search (`"pkg-repo-search"`), Package Summary & Maintenance (`"pkg-inventory"`),
-//!   and Arch Mirrorlist Speed Benchmarker (`"pkg-mirrorlist"`, registered via
-//!   `register_card_alongside` `"pkg-repo-search"`).
+//! - Sub-tab `"repo"` (`aur_onboarding.rs` + `repo_upgrade.rs` + `deprecated_migration.rs`):
+//!   AUR Helper Onboarding & Behavior Configurator (`"pkg-aur-onboarding"`), One-Click Snapper +
+//!   `pacman -Syu` Upgrade & Live Arch/AUR Search (`"pkg-repo-search"`), Deprecated / Orphaned /
+//!   Out-of-Date Foreign Package Migration (`"pkg-deprecated-migration"`), Package Summary &
+//!   Maintenance (`"pkg-inventory"`), and Arch Mirrorlist Speed Benchmarker + Regional Presets
+//!   (`"pkg-mirrorlist"`, registered via `register_card_alongside` `"pkg-repo-search"`).
 //! - Sub-tab `"installed"` (`installed_autostart.rs` + `flatpak_sandbox.rs`): Unified Desktop
 //!   Apps, XDG Autostart, Per-App GPU/CPU Controls & All Installed Arch Packages (`"pkg-browser"`)
 //!   + Flatseal-Style Flatpak Apps & Visual Sandbox Permissions (`"pkg-flatpak-sandbox"`)
@@ -22,7 +24,9 @@
 //!   sync hooks clear themselves on `connect_destroy` so detached tabs never leak.
 
 mod app_store;
+mod aur_onboarding;
 mod containers;
+mod deprecated_migration;
 mod firewall_ports;
 mod flatpak_sandbox;
 mod installed_autostart;
@@ -39,7 +43,9 @@ use niridesk_sys::{
 };
 
 use self::app_store::build_app_store_card;
+use self::aur_onboarding::build_aur_onboarding_card;
 use self::containers::{build_containers_card, build_live_containers_card};
+use self::deprecated_migration::build_deprecated_migration_card;
 use self::firewall_ports::{build_ports_rules_card, build_security_card};
 use self::flatpak_sandbox::build_flatpak_sandbox_card;
 use self::installed_autostart::build_installed_browser_card;
@@ -134,7 +140,17 @@ pub fn build_packages_security_domain(
     );
     store_page.append(&store_card);
 
-    // Sub-tab 2: "repo" -> "pkg-repo-search" + "pkg-inventory"
+    // Sub-tab 2: "repo" -> "pkg-aur-onboarding" -> "pkg-repo-search" -> "pkg-deprecated-migration" -> "pkg-inventory" + "pkg-mirrorlist"
+    let aur_onboarding_card = build_aur_onboarding_card(runtime, coord, &shared, &hooks, loc);
+    coord.register_card_in_subtab(
+        "pkg-aur-onboarding",
+        &pane.switch_to,
+        "repo",
+        &repo_scroller,
+        &aur_onboarding_card,
+    );
+    repo_page.append(&aur_onboarding_card);
+
     let repo_search_card = build_repo_search_card(runtime, coord, &shared, &hooks, loc);
     coord.register_card_in_subtab(
         "pkg-repo-search",
@@ -144,6 +160,17 @@ pub fn build_packages_security_domain(
         &repo_search_card,
     );
     repo_page.append(&repo_search_card);
+
+    let deprecated_migration_card =
+        build_deprecated_migration_card(runtime, coord, &shared, &hooks, loc);
+    coord.register_card_in_subtab(
+        "pkg-deprecated-migration",
+        &pane.switch_to,
+        "repo",
+        &repo_scroller,
+        &deprecated_migration_card,
+    );
+    repo_page.append(&deprecated_migration_card);
 
     let inv_card = build_inventory_card(runtime, initial, coord, &shared, &hooks, loc);
     coord.register_card_in_subtab(

@@ -268,6 +268,25 @@ const ALLOWED_ZH_LATIN_PROPER_NOUNS: &[&str] = &[
     "Qt6ct",
     "KDE",
     "Fcitx5",
+    "Rime",
+    "Mozc",
+    "Hangul",
+    "ClassicUI",
+    "fcitx5-configtool",
+    "fcitx5-chinese-addons",
+    "fcitx5-rime",
+    "fcitx5-gtk",
+    "fcitx5-qt",
+    "fcitx5-mozc",
+    "fcitx5-hangul",
+    "text-input-v3",
+    "Electron",
+    "Chromium",
+    "Chrome",
+    "XMODIFIERS",
+    "GTK_IM_MODULE",
+    "QT_IM_MODULE",
+    "Emoji",
     "XKB",
     "IME",
     "Fontconfig",
@@ -277,6 +296,13 @@ const ALLOWED_ZH_LATIN_PROPER_NOUNS: &[&str] = &[
     "Font",
     // Ecosystem Applications & System Tools
     "Alacritty",
+    "Foot",
+    "Kitty",
+    "Ghostty",
+    "WezTerm",
+    "Konsole",
+    "Starship",
+    "OSC52",
     "Fish",
     "Bash",
     "Zsh",
@@ -313,6 +339,20 @@ const ALLOWED_ZH_LATIN_PROPER_NOUNS: &[&str] = &[
     "pacman",
     "AUR",
     "paru",
+    "paru-bin",
+    "yay-bin",
+    "base-devel",
+    "git",
+    "makepkg",
+    "PKGBUILD",
+    "sudo",
+    "BottomUp",
+    "SudoLoop",
+    "CombinedUpgrade",
+    "CleanAfter",
+    "Rust",
+    "reflector",
+    "aur.archlinux.org",
     "Mirrorlist",
     "RTT",
     "environment.d",
@@ -1194,6 +1234,24 @@ mod tests {
                 validate_single_language_copy(UiLocale::ZhCn, copy),
                 Ok(()),
                 "expected ZhCn validator to accept resource_io copy: {copy:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validator_accepts_all_in_one_aur_ime_and_terminal_proper_nouns() {
+        let valid_zh = [
+            "一键安装 paru-bin 或 yay-bin（自动检测 base-devel 与 git，免手动 makepkg）",
+            "无法连接 aur.archlinux.org，当前仅展示本地外部包清单",
+            "Fcitx5 输入法与 Rime / Mozc / Hangul 及 Electron text-input-v3 集成",
+            "统一配置 Alacritty、Foot、Kitty、Ghostty、WezTerm 终端与 Starship 提示符",
+            "开启 BottomUp、SudoLoop、CombinedUpgrade 与 CleanAfter 与 OSC52 剪贴板",
+        ];
+        for copy in valid_zh {
+            assert_eq!(
+                validate_single_language_copy(UiLocale::ZhCn, copy),
+                Ok(()),
+                "expected ZhCn validator to accept All-in-One proper noun copy: {copy:?}"
             );
         }
     }

@@ -1,8 +1,8 @@
-//! Domain 1 — 4-Sub-Tab Appearance, Layout, Fonts/Icons/Cursors & System Identity Workspace
+//! Domain 1 — 5-Sub-Tab Appearance, Layout, Fonts/Icons/Cursors, Identity & Terminal Workspace
 //! (`StudioTab::Appearance`):
 //!
 //! - **What this file owns**:
-//!   Assembles Domain 1 as a 4-sub-tab segmented workspace (`build_subtab_workspace`) under a fixed
+//!   Assembles Domain 1 as a 5-sub-tab segmented workspace (`build_subtab_workspace`) under a fixed
 //!   editorial hero banner, keeping `build_appearance_domain` signature 100% compatible with
 //!   `window.rs` and routing every card through `coord.register_card_in_subtab` for `Ctrl+K` jumps:
 //!   1. Sub-tab `"themes"` (`主题与配色` / `Themes & Palette`, `themes_presets.rs`):
@@ -17,10 +17,13 @@
 //!        detection, XDG icon theme picker, and cursor theme/size manager (`conf/input.kdl` +
 //!        GTK3/GTK4 `settings.ini` + `gsettings`).
 //!      - `"appearance-ecosystem"`: 9-app cross-ecosystem theme synchronization matrix.
-//!   4. Sub-tab `"identity"` (`系统身份、账户与登录` / `Identity, Account & Login`, `identity_account.rs`):
+//!   4. Sub-tab `"identity"` (`身份与登录` / `Identity & Login`, `identity_account.rs`):
 //!      - `"appearance-timezone"`: OS identity, RFC-1123 hostname, NTP sync, and dual timezones.
 //!      - `"appearance-user-account"`: Account UID/groups, login shell `chsh`, and `greetd`
 //!        greeter wallpaper sync.
+//!   5. Sub-tab `"terminal"` (`终端与外壳` / `Terminal & Shell`, `terminal_studio.rs`):
+//!      - `"appearance-terminal"`: Multi-terminal switcher, live `0ms` miniature terminal preview,
+//!        typography/opacity/cursor/scrollback controls, and login shell/Starship status.
 //! - **Does NOT own**: Other Studio domains, `domains/mod.rs`, `search_jump.rs`, or `niridesk-sys`.
 //! - **Fault-isolation & synchronization**: Each sub-tab owns an isolated vertical
 //!   `ScrolledWindow`. [`AppearanceSyncHooks`] coordinates theme mutations across sub-tabs and
@@ -32,6 +35,7 @@ pub mod identity_account;
 pub mod preview_stage;
 pub mod shell_layout;
 pub mod stage_policy;
+pub mod terminal_studio;
 pub mod theme_packs_schedule;
 pub mod themes_presets;
 
@@ -156,7 +160,7 @@ impl AppearanceSyncHooks {
     }
 }
 
-pub(super) fn subtab_labels(loc: UiLocale) -> [(&'static str, &'static str, &'static str); 4] {
+pub(super) fn subtab_labels(loc: UiLocale) -> [(&'static str, &'static str, &'static str); 5] {
     [
         (
             "themes",
@@ -178,10 +182,15 @@ pub(super) fn subtab_labels(loc: UiLocale) -> [(&'static str, &'static str, &'st
             tr(loc, "身份与登录", "Identity & Login"),
             "system-users-symbolic",
         ),
+        (
+            "terminal",
+            tr(loc, "终端与外壳", "Terminal & Shell"),
+            "utilities-terminal-symbolic",
+        ),
     ]
 }
 
-/// Construct Domain 1 (`StudioTab::Appearance`) as a 4-sub-tab segmented workspace.
+/// Construct Domain 1 (`StudioTab::Appearance`) as a 5-sub-tab segmented workspace.
 pub fn build_appearance_domain(
     runtime: &StudioRuntime,
     initial: &StudioInitialData,
@@ -196,9 +205,10 @@ pub fn build_appearance_domain(
     let (layout_scroller, layout_page) = create_subtab_scroller();
     let (fonts_scroller, fonts_page) = create_subtab_scroller();
     let (identity_scroller, identity_page) = create_subtab_scroller();
+    let (terminal_scroller, terminal_page) = create_subtab_scroller();
 
     let meta = subtab_labels(loc);
-    let subtabs: [SubtabSpec<'_>; 4] = [
+    let subtabs: [SubtabSpec<'_>; 5] = [
         (
             meta[0].0,
             meta[0].1,
@@ -222,6 +232,12 @@ pub fn build_appearance_domain(
             meta[3].1,
             meta[3].2,
             identity_scroller.clone().upcast::<gtk4::Widget>(),
+        ),
+        (
+            meta[4].0,
+            meta[4].1,
+            meta[4].2,
+            terminal_scroller.clone().upcast::<gtk4::Widget>(),
         ),
     ];
     let frame = build_domain_frame(&init_hero_badge, &subtabs, coord);
@@ -354,6 +370,17 @@ pub fn build_appearance_domain(
         &account_card,
     );
     identity_page.append(&account_card);
+
+    // Sub-tab 5 ("terminal"): "appearance-terminal"
+    let terminal_card = terminal_studio::build_terminal_studio_card(runtime, coord, &hooks, loc);
+    coord.register_card_in_subtab(
+        "appearance-terminal",
+        &pane.switch_to,
+        "terminal",
+        &terminal_scroller,
+        &terminal_card,
+    );
+    terminal_page.append(&terminal_card);
 
     // Register Ctrl+K `ApplyThemePreset` hook
     {

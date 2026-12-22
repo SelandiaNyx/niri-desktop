@@ -171,6 +171,8 @@ fn populate_model_fixtures_for_locale(model: &mut ShellModel, locale: UiLocale) 
         }),
         menu_path: Some("/MenuBar".to_string()),
         item_is_menu: false,
+        owner_pid: None,
+        process_name: None,
     }];
     model.snapshot.tray_item_count = 1;
 

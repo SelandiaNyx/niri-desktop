@@ -1,5 +1,5 @@
-//! Domain 3 Submodule — Keyboard/Mouse/Touchpad KDL Configurator, Connected Input Hardware
-//! Inspector & Fcitx5 Live Diagnostics (Sub-Tab 4 `"input"`).
+//! Domain 3 Submodule — Keyboard/Mouse/Touchpad KDL Configurator & Connected Input Hardware
+//! Inspector (Sub-Tab 4 `"input"`).
 //!
 //! - **What this file owns**:
 //!   1. Card `"input-devices"`: Structured `InputSettingsKdl` editor (`conf/input.kdl`: XKB
@@ -8,15 +8,12 @@
 //!   2. Card `"input-hardware-inspector"`: Live `/proc/bus/input/devices` hardware inspector via
 //!      `niridesk_sys::probe_input_devices()`, displaying physical and virtual keyboards, mice,
 //!      touchpads, gamepads, and drawing tablets with bus type, `VID:PID`, and evdev node.
-//!   3. Card `"input-fcitx5"`: Live `Fcitx5` process PID & `~/.config/fcitx5/profile` IM list
-//!      diagnostics (`probe_fcitx5_diagnostics()`), safe detached restart (`restart_fcitx5()`),
-//!      and GUI preferences launcher (`open_fcitx5_config()`).
-//! - **Explicitly does NOT touch**: Never writes `conf/display-settings.kdl`,
-//!   `conf/desktop-settings.kdl`, or `/etc` files; never runs `fcitx5` restart or KDL writes in
-//!   `read_only_mode` or unit tests.
+//! - **Explicitly does NOT touch**: Never owns `"input-fcitx5"` (promoted to `fcitx5_studio.rs`),
+//!   never writes `conf/display-settings.kdl`, `conf/desktop-settings.kdl`, or `/etc` files; never
+//!   runs KDL writes in `read_only_mode` or unit tests.
 //! - **Fault-isolation & safety boundaries**: Background `/proc` probes run off the GTK main thread
-//!   through `coord.spawn_scoped`; dynamic device names, `/dev/input/*` nodes, `VID:PID`, and raw
-//!   Fcitx5 IM IDs carry `.nd-user-content` so strict single-language UI copy auditing remains clean.
+//!   through `coord.spawn_scoped`; dynamic device names, `/dev/input/*` nodes, and `VID:PID`
+//!   carry `.nd-user-content` so strict single-language UI copy auditing remains clean.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -25,14 +22,13 @@ use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{
-    Fcitx5Diagnostics, InputBusType, InputDeviceCategory, InputDeviceInfo, InputSettingsKdl,
-    NiriAction, open_fcitx5_config, probe_fcitx5_diagnostics, probe_input_devices, restart_fcitx5,
+    InputBusType, InputDeviceCategory, InputDeviceInfo, InputSettingsKdl, NiriAction,
+    open_fcitx5_config, probe_input_devices,
 };
 
 use crate::domains::{
     BadgeKind, DomainCoordinator, build_form_grid, build_group_label, build_list, build_list_row,
-    build_section_card, build_segmented, clear_box_children, configure_ellipsize, make_pill_button,
-    set_badge_state, set_pointer,
+    build_section_card, build_segmented, clear_box_children, set_badge_state, set_pointer,
 };
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
@@ -84,8 +80,6 @@ pub(super) fn parse_xkb_option(code: &str) -> (String, String) {
     (code.trim().to_string(), String::new())
 }
 
-type RefreshHook = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
-
 /// Pure single-language label and symbolic icon name for an inferred [`InputDeviceCategory`].
 pub(super) fn input_category_copy(
     cat: InputDeviceCategory,
@@ -128,32 +122,6 @@ pub(super) fn format_input_count_badge(count: usize, loc: UiLocale) -> (BadgeKin
             ),
         };
         (BadgeKind::Ok, txt)
-    }
-}
-
-/// Pure single-language live status badge for `Fcitx5Diagnostics`.
-pub(super) fn fcitx5_status_badge_copy(
-    diag: &Fcitx5Diagnostics,
-    loc: UiLocale,
-) -> (BadgeKind, String) {
-    if !diag.binary_installed {
-        return (
-            BadgeKind::Neutral,
-            tr(loc, "未安装", "Not Installed").to_string(),
-        );
-    }
-    match diag.running_pid {
-        Some(pid) => (
-            BadgeKind::Ok,
-            match loc {
-                UiLocale::ZhCn => format!("运行中 · PID {pid}"),
-                UiLocale::EnUs => format!("Running · PID {pid}"),
-            },
-        ),
-        None => (
-            BadgeKind::Warn,
-            tr(loc, "未运行", "Not Running").to_string(),
-        ),
     }
 }
 
@@ -992,364 +960,10 @@ pub(super) fn build_connected_input_devices_card(
     card
 }
 
-/// Build Card `"input-fcitx5"` showing live Fcitx5 process, `~/.config/fcitx5/profile` IM list,
-/// and safe restart + preferences launcher.
-pub(super) fn build_fcitx5_diagnostics_card(
-    runtime: &StudioRuntime,
-    coord: &DomainCoordinator,
-    loc: UiLocale,
-) -> gtk4::Box {
-    let (card, actions, body) = build_section_card(
-        tr(loc, "Fcitx5 输入法实时诊断", "Fcitx5 Input Method Diagnostics"),
-        Some(tr(
-            loc,
-            "检测 Fcitx5 守护进程运行状态与 ~/.config/fcitx5/profile 已配置方案，支持安全重启与首选项直达。",
-            "Inspect live Fcitx5 daemon status and configured ~/.config/fcitx5/profile input methods with safe restart.",
-        )),
-    );
-
-    let status_badge = gtk4::Label::new(Some(tr(loc, "探测中…", "Probing…")));
-    status_badge.add_css_class("nd-badge");
-    status_badge.add_css_class("nd-tabular");
-
-    let refresh_btn = gtk4::Button::with_label(tr(loc, "刷新状态", "Refresh"));
-    refresh_btn.add_css_class("nd-pill-btn");
-    set_pointer(&refresh_btn);
-
-    let restart_btn = gtk4::Button::with_label(tr(loc, "重启输入法", "Restart Fcitx5"));
-    restart_btn.add_css_class("nd-action-primary");
-    restart_btn.set_sensitive(false);
-    set_pointer(&restart_btn);
-
-    let prefs_btn = gtk4::Button::with_label(tr(loc, "配置工具", "Preferences"));
-    prefs_btn.add_css_class("nd-pill-btn");
-    prefs_btn.set_sensitive(false);
-    set_pointer(&prefs_btn);
-
-    if runtime.read_only_mode {
-        restart_btn.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
-        prefs_btn.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
-    } else {
-        restart_btn.set_tooltip_text(Some(tr(
-            loc,
-            "以守护进程替换模式安全重启 Fcitx5 输入法服务",
-            "Safely restart or start the Fcitx5 input method daemon",
-        )));
-        prefs_btn.set_tooltip_text(Some(tr(
-            loc,
-            "启动 Fcitx5 图形配置工具管理输入方案与快捷键",
-            "Launch Fcitx5 configuration tool to manage input methods",
-        )));
-    }
-
-    actions.append(&status_badge);
-    actions.append(&refresh_btn);
-    actions.append(&prefs_btn);
-    actions.append(&restart_btn);
-
-    // Borderless `.nd-list` summarizing daemon state, profile group, default IM, IM chips & env
-    let diag_list = build_list();
-
-    let make_kv_row = |title_txt: &str, init_val: &str| -> gtk4::Label {
-        let row = build_list_row(None, title_txt, None, false);
-        let val = gtk4::Label::new(Some(init_val));
-        val.add_css_class("nd-caption");
-        val.add_css_class("nd-tabular");
-        val.set_halign(gtk4::Align::End);
-        configure_ellipsize(&val, 32);
-        row.trailing.append(&val);
-        diag_list.append(&row.root);
-        val
-    };
-
-    let svc_val = make_kv_row(
-        tr(loc, "守护进程状态", "Daemon State"),
-        tr(loc, "探测中…", "Probing…"),
-    );
-    let grp_val = make_kv_row(
-        tr(loc, "活动方案组与默认键盘", "Active Group & Layout"),
-        tr(loc, "等待读取", "Pending"),
-    );
-    let def_val = make_kv_row(
-        tr(loc, "默认输入法引擎", "Default Input Method"),
-        tr(loc, "等待读取", "Pending"),
-    );
-
-    let im_row = build_list_row(
-        None,
-        tr(loc, "已配置输入法方案", "Configured Input Methods"),
-        Some("~/.config/fcitx5/profile"),
-        false,
-    );
-    let im_chips = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let im_placeholder = gtk4::Label::new(Some(tr(
-        loc,
-        "正在读取输入法配置…",
-        "Reading input method profile...",
-    )));
-    im_placeholder.add_css_class("nd-caption");
-    im_chips.append(&im_placeholder);
-    im_row.trailing.append(&im_chips);
-    diag_list.append(&im_row.root);
-
-    let env_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    env_row.add_css_class("nd-row");
-    let env_lbl = gtk4::Label::new(Some(tr(
-        loc,
-        "Wayland 输入协议与环境变量正在检测中…",
-        "Checking Wayland input protocol and session environment...",
-    )));
-    env_lbl.add_css_class("nd-caption");
-    env_lbl.set_halign(gtk4::Align::Start);
-    env_lbl.set_wrap(true);
-    env_lbl.set_xalign(0.0);
-    env_row.append(&env_lbl);
-    diag_list.append(&env_row);
-
-    body.append(&diag_list);
-
-    let busy_slot = Rc::new(Cell::new(false));
-    let refresh_slot: RefreshHook = Rc::new(RefCell::new(None));
-
-    let apply_diag: Rc<dyn Fn(&Fcitx5Diagnostics)> = {
-        let rt_a = runtime.clone();
-        let coord_a = coord.clone();
-        let st_badge = status_badge;
-        let svc_v = svc_val;
-        let grp_v = grp_val;
-        let def_v = def_val;
-        let chips = im_chips;
-        let env_l = env_lbl;
-        let rst_b = restart_btn.clone();
-        let prf_b = prefs_btn.clone();
-
-        Rc::new(move |diag: &Fcitx5Diagnostics| {
-            let (sk, st) = fcitx5_status_badge_copy(diag, loc);
-            set_badge_state(&st_badge, sk, &st);
-
-            svc_v.remove_css_class("nd-user-content");
-            svc_v.set_text(&st);
-
-            grp_v.remove_css_class("nd-user-content");
-            match (
-                diag.profile.active_group.as_deref(),
-                diag.profile.default_layout.as_deref(),
-            ) {
-                (Some(g), Some(lay)) => {
-                    grp_v.add_css_class("nd-user-content");
-                    grp_v.set_text(&format!("{g} ({lay})"));
-                }
-                (Some(g), None) => {
-                    grp_v.add_css_class("nd-user-content");
-                    grp_v.set_text(g);
-                }
-                _ => grp_v.set_text(tr(loc, "未配置方案组", "No Profile Group")),
-            }
-
-            def_v.remove_css_class("nd-user-content");
-            if let Some(ref im) = diag.profile.default_im {
-                def_v.add_css_class("nd-user-content");
-                def_v.set_text(im);
-            } else {
-                def_v.set_text(tr(loc, "未指定", "Unspecified"));
-            }
-
-            clear_box_children(&chips);
-            if !diag.binary_installed {
-                let note = gtk4::Label::new(Some(tr(
-                    loc,
-                    "当前系统未安装 fcitx5 软件包，需要中文输入法时可前往软件仓库安装 fcitx5 与输入法引擎。",
-                    "fcitx5 is not installed on this system; install fcitx5 and an engine if needed.",
-                )));
-                note.add_css_class("nd-caption");
-                note.set_wrap(true);
-                note.set_hexpand(true);
-                note.set_xalign(0.0);
-                let install_btn =
-                    make_pill_button(tr(loc, "前往仓库安装", "Open Repo Search"), false);
-                install_btn.set_valign(gtk4::Align::Center);
-                install_btn.set_tooltip_text(Some(tr(
-                    loc,
-                    "跳转到仓库搜索安装 fcitx5 及输入法引擎",
-                    "Open Repo Search to install fcitx5 and input method engines",
-                )));
-                let coord_jump = coord_a.clone();
-                install_btn.connect_clicked(move |_| {
-                    coord_jump.navigate_to(
-                        niridesk_ipc::StudioTab::PackagesSecurity,
-                        "pkg-repo-search",
-                    );
-                });
-                chips.append(&note);
-                chips.append(&install_btn);
-            } else if !diag.profile_exists || diag.profile.configured_ims.is_empty() {
-                let note = gtk4::Label::new(Some(tr(
-                    loc,
-                    "未找到 ~/.config/fcitx5/profile，请先在配置工具中添加输入方案。",
-                    "No ~/.config/fcitx5/profile found yet; open Fcitx5 preferences to add input methods.",
-                )));
-                note.add_css_class("nd-caption");
-                note.set_wrap(true);
-                chips.append(&note);
-            } else {
-                for im in &diag.profile.configured_ims {
-                    let chip = gtk4::Label::new(Some(im));
-                    let is_def = diag.profile.default_im.as_deref() == Some(im.as_str());
-                    set_badge_state(
-                        &chip,
-                        if is_def {
-                            BadgeKind::Accent
-                        } else {
-                            BadgeKind::Neutral
-                        },
-                        im,
-                    );
-                    chip.add_css_class("nd-user-content");
-                    chips.append(&chip);
-                }
-            }
-
-            let mut env_parts = Vec::new();
-            if let Some(ref v) = diag.env_xmodifiers {
-                env_parts.push(format!("XMODIFIERS={v}"));
-            }
-            if let Some(ref v) = diag.env_gtk_im_module {
-                env_parts.push(format!("GTK_IM_MODULE={v}"));
-            }
-            if let Some(ref v) = diag.env_qt_im_module {
-                env_parts.push(format!("QT_IM_MODULE={v}"));
-            }
-            env_l.remove_css_class("nd-user-content");
-            if env_parts.is_empty() {
-                env_l.set_text(tr(
-                    loc,
-                    "会话环境变量：Wayland 原生输入协议模式（未强制设置传统 IM 环境变量）。",
-                    "Session IM environment: Wayland native text-input mode (no legacy IM env overrides).",
-                ));
-            } else {
-                env_l.add_css_class("nd-user-content");
-                env_l.set_text(&env_parts.join(" · "));
-            }
-
-            rst_b.set_sensitive(!rt_a.read_only_mode && diag.binary_installed);
-            prf_b.set_sensitive(!rt_a.read_only_mode && diag.configtool_installed);
-        })
-    };
-
-    let trigger_probe: Rc<dyn Fn()> = {
-        let rt = runtime.clone();
-        let coord_c = coord.clone();
-        let apply = Rc::clone(&apply_diag);
-        let busy = Rc::clone(&busy_slot);
-        let r_btn = refresh_btn.clone();
-
-        Rc::new(move || {
-            if busy.replace(true) {
-                return;
-            }
-            r_btn.set_sensitive(false);
-            let busy_done = Rc::clone(&busy);
-            let r_done = r_btn.clone();
-            let apply_done = Rc::clone(&apply);
-
-            coord_c.spawn_scoped(
-                &rt,
-                async move {
-                    tokio::task::spawn_blocking(probe_fcitx5_diagnostics)
-                        .await
-                        .unwrap_or_else(|_| probe_fcitx5_diagnostics())
-                },
-                move |diag| {
-                    busy_done.set(false);
-                    r_done.set_sensitive(true);
-                    apply_done(&diag);
-                },
-            );
-        })
-    };
-    *refresh_slot.borrow_mut() = Some(Rc::clone(&trigger_probe));
-
-    {
-        let probe = Rc::clone(&trigger_probe);
-        refresh_btn.connect_clicked(move |_| probe());
-    }
-    {
-        let rt = runtime.clone();
-        let coord_c = coord.clone();
-        prefs_btn.connect_clicked(move |_| {
-            if rt.read_only_mode {
-                return;
-            }
-            if let Err(err) = open_fcitx5_config() {
-                coord_c.toast(&match loc {
-                    UiLocale::ZhCn => format!("无法启动 Fcitx5 配置工具：{err}"),
-                    UiLocale::EnUs => format!("Failed to launch Fcitx5 preferences: {err}"),
-                });
-            }
-        });
-    }
-    {
-        let rt = runtime.clone();
-        let coord_c = coord.clone();
-        let busy = Rc::clone(&busy_slot);
-        let slot = Rc::clone(&refresh_slot);
-        restart_btn.connect_clicked(move |btn| {
-            if rt.read_only_mode || busy.replace(true) {
-                return;
-            }
-            btn.set_sensitive(false);
-            let btn_done = btn.clone();
-            let busy_done = Rc::clone(&busy);
-            let coord_done = coord_c.clone();
-            let slot_done = Rc::clone(&slot);
-
-            coord_c.spawn_scoped(
-                &rt,
-                async move { restart_fcitx5().await.map_err(|e| e.to_string()) },
-                move |res| {
-                    busy_done.set(false);
-                    btn_done.set_sensitive(true);
-                    match res {
-                        Ok(Some(pid)) => {
-                            coord_done.toast(&match loc {
-                                UiLocale::ZhCn => {
-                                    format!("已安全重启 Fcitx5 输入法服务（PID {pid}）。")
-                                }
-                                UiLocale::EnUs => format!("Safely restarted Fcitx5 (PID {pid})."),
-                            });
-                        }
-                        Ok(None) => {
-                            coord_done.toast(tr(
-                                loc,
-                                "已发送 Fcitx5 重启指令，正在刷新进程状态。",
-                                "Sent Fcitx5 restart command; refreshing status.",
-                            ));
-                        }
-                        Err(err) => {
-                            coord_done.toast(&match loc {
-                                UiLocale::ZhCn => format!("重启 Fcitx5 失败：{err}"),
-                                UiLocale::EnUs => format!("Failed restarting Fcitx5: {err}"),
-                            });
-                        }
-                    }
-                    if let Some(ref rf) = *slot_done.borrow() {
-                        rf();
-                    }
-                },
-            );
-        });
-    }
-
-    trigger_probe();
-    card
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use niridesk_design::validate_single_language_copy;
-    use niridesk_sys::Fcitx5ProfileSummary;
-    use std::path::PathBuf;
 
     #[test]
     fn input_settings_preserve_advanced_touchpad_and_cursor_fields() {
@@ -1419,44 +1033,6 @@ input {
             }
             for count in [0, 1, 3] {
                 let (_k, txt) = format_input_count_badge(count, loc);
-                assert_eq!(validate_single_language_copy(loc, &txt), Ok(()));
-            }
-            for diag in [
-                Fcitx5Diagnostics {
-                    binary_installed: false,
-                    configtool_installed: false,
-                    running_pid: None,
-                    profile_path: PathBuf::from("/tmp/profile"),
-                    profile_exists: false,
-                    profile: Fcitx5ProfileSummary::default(),
-                    env_xmodifiers: None,
-                    env_gtk_im_module: None,
-                    env_qt_im_module: None,
-                },
-                Fcitx5Diagnostics {
-                    binary_installed: true,
-                    configtool_installed: true,
-                    running_pid: Some(1788),
-                    profile_path: PathBuf::from("/tmp/profile"),
-                    profile_exists: true,
-                    profile: Fcitx5ProfileSummary::default(),
-                    env_xmodifiers: None,
-                    env_gtk_im_module: None,
-                    env_qt_im_module: None,
-                },
-                Fcitx5Diagnostics {
-                    binary_installed: true,
-                    configtool_installed: true,
-                    running_pid: None,
-                    profile_path: PathBuf::from("/tmp/profile"),
-                    profile_exists: false,
-                    profile: Fcitx5ProfileSummary::default(),
-                    env_xmodifiers: None,
-                    env_gtk_im_module: None,
-                    env_qt_im_module: None,
-                },
-            ] {
-                let (_k, txt) = fcitx5_status_badge_copy(&diag, loc);
                 assert_eq!(validate_single_language_copy(loc, &txt), Ok(()));
             }
         }

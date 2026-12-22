@@ -14,7 +14,10 @@
 //! - `system_ops`: Input/Desktop KDL configurator, `xdg-mime`, SwayNC-compatible `NotificationRuleEngine`, `/proc` task & GPU routing inspector, systemd/journalctl/UDisks2/pacman/container/security probes, categorized config editor with unified diff & undo, 7-Layer Health Audit, and transactional Factory Defaults.
 //! - `arch_maintenance`: Bounded Arch `.pacnew`/`.pacsave` scanner & Polkit transactional resolver, zero-subprocess `/proc/modules` inspector, isolated `modules-load.d` / `modprobe.d` blacklist governance, and local `config-backups` archive reader.
 //! - `arch_mirrors_bundle`: Arch `/etc/pacman.d/mirrorlist` parser & bounded `curl` RTT benchmarker, isolated `environment.d/61-niridesk-user-env.conf` session env manager, and tar-slip-proof portable `.tar.gz` migration bundle exporter/importer.
+//! - `aur_onboarding`: AUR helper & toolchain probe, interactive `paru-bin`/`yay-bin` installer builder, universal regional Arch mirror presets, lossless `paru.conf`/`yay/config.json` patchers, and AUR RPC v5 deprecated/orphaned/out-of-date package audit & replacement engine.
 //! - `input_devices`: Zero-subprocess `/proc/bus/input/devices` hardware inspector, `Fcitx5` live diagnostics & safe restart, and extended XDG MIME default app roles.
+//! - `fcitx5_manager`: Official Arch Fcitx5 bundle installer, dynamic IM engine/theme discovery, lossless `profile`/`config`/`classicui.conf`/`pinyin.conf`/`cloudpinyin.conf` & Electron Wayland IME flag governance, reload-or-restart, and one-click ready setup.
+//! - `terminal_config`: Universal multi-terminal (`Alacritty`, `Foot`, `Kitty`, `Ghostty`, `WezTerm`, `Konsole`, `GNOME Terminal`) discovery, isolated override drop-ins, shell/`starship` probing, and atomic `components.json` default-terminal switching.
 //! - `desktop_appearance`: Fontconfig UI/monospace/Nerd Font enumeration, XDG icon & cursor theme discovery, lossless GTK3/GTK4 `settings.ini` management, `gsettings` portal sync, and validated `conf/input.kdl` cursor control.
 //! - `apps_and_store`: Fast XDG `.desktop` scanner with SQLite frecency & fuzzy ranking, Omni-Ray calculator/unit/color evaluator, and user state loader.
 //! - `pam`: Direct FFI bindings to Linux-PAM 1.7.3 (`libpam.so`).
@@ -29,6 +32,7 @@ pub mod arch_mirrors_bundle;
 pub mod audio;
 pub mod audio_guard;
 pub mod audio_profiles;
+pub mod aur_onboarding;
 pub mod autostart;
 pub mod brightness;
 pub mod capture;
@@ -38,6 +42,7 @@ pub mod deep_kernel;
 pub mod desktop_appearance;
 pub mod desktop_modes;
 pub mod device_tree;
+pub mod fcitx5_manager;
 pub mod flatpak_containers;
 pub mod fs_safe;
 pub mod hardware;
@@ -58,6 +63,7 @@ pub mod system_identity;
 pub mod system_ops;
 pub mod systemd_ctrl;
 pub mod telemetry;
+pub mod terminal_config;
 pub mod timers_smart;
 pub mod wallpaper_engine;
 pub mod window_rules;
@@ -151,6 +157,19 @@ pub use audio_profiles::{
     probe_echo_cancel_status_in, render_echo_cancel_conf, set_card_profile, validate_card_name,
     validate_profile_name, write_echo_cancel_conf_in,
 };
+pub use aur_onboarding::{
+    AurEnvironmentStatus, AurHelperChoice, AurHelperPrefs, AurProbePaths, AurRpcPackageInfo,
+    AurUrlPreset, DeprecatedPackagesAuditReport, FlaggedPackageAuditItem,
+    ForeignPackageHealthStatus, InstalledForeignPkg, MirrorPresetUrl, MirrorRegionPreset,
+    MirrorRegionPresetSpec, PackageReplacementCandidate, audit_foreign_packages_and_replacements,
+    aur_package_web_url, build_aur_helper_install_command, build_terminal_migrate_package_command,
+    classify_foreign_package, curated_aur_url_presets, curated_mirror_region_presets,
+    merge_mirror_preset_into_doc, normalize_package_stem, parse_aur_rpc_v5_results,
+    parse_pacman_conf_enabled_repos, parse_pacman_qm_output, parse_paru_conf,
+    parse_yay_config_json, patch_paru_conf, patch_yay_config_json, probe_aur_environment,
+    probe_aur_environment_in, rank_replacement_candidates, save_paru_conf, save_paru_conf_in,
+    save_yay_config_json, save_yay_config_json_in, url_encode_path_segment, validate_aur_url,
+};
 pub use autostart::{
     ALLOWED_CONTAINER_RUNTIME_UNITS, AutostartEntry, HostFirewallBackend,
     build_host_firewall_toggle_command, build_terminal_cache_clean_command,
@@ -222,6 +241,24 @@ pub use device_tree::{
     probe_pcie_devices, probe_pcie_devices_in, probe_usb_tree, probe_usb_tree_in,
     render_sanitized_diagnostic_report, sanitize_diagnostic_text, set_app_launch_profile,
     validate_app_launch_profile, validate_env_var_name, validate_env_var_value,
+};
+pub use fcitx5_manager::{
+    ELECTRON_IME_BEGIN_MARKER, ELECTRON_IME_END_MARKER, ElectronWaylandImeStatus,
+    FCITX5_SYSTEM_IM_DIR, FCITX5_SYSTEM_THEMES_DIR, Fcitx5AvailableIm, Fcitx5BundlePreset,
+    Fcitx5CoreConfig, Fcitx5FullState, Fcitx5HotkeyPreset, Fcitx5InstalledPackages,
+    Fcitx5PinyinConfig, Fcitx5ReadyPresetOutcome, Fcitx5ShareInputState, Fcitx5UiConfig,
+    PACMAN_LOCAL_DB_ROOT, apply_fcitx5_ready_preset, apply_fcitx5_ready_preset_in,
+    install_fcitx5_bundle_via_polkit, parse_fcitx5_core_config, parse_fcitx5_pinyin_config,
+    parse_fcitx5_ui_config, patch_electron_wayland_ime_flags_text,
+    probe_electron_wayland_ime_flags_in, probe_fcitx5_full_state, probe_fcitx5_full_state_in,
+    probe_fcitx5_installed_packages, probe_fcitx5_installed_packages_in,
+    reload_or_restart_fcitx5, render_fcitx5_core_config, render_fcitx5_pinyin_configs,
+    render_fcitx5_profile_ims, render_fcitx5_ui_config, save_fcitx5_core_config,
+    save_fcitx5_core_config_in, save_fcitx5_pinyin_config, save_fcitx5_pinyin_config_in,
+    save_fcitx5_profile_ims, save_fcitx5_profile_ims_in, save_fcitx5_ui_config,
+    save_fcitx5_ui_config_in, scan_available_fcitx5_ims, scan_available_fcitx5_ims_in,
+    scan_available_fcitx5_themes, scan_available_fcitx5_themes_in, set_electron_wayland_ime_flags,
+    set_electron_wayland_ime_flags_in,
 };
 pub use flatpak_containers::{
     ContainerAction, ContainerRuntime, ContainerState, DetachedLaunchSpec, FlatpakAppInfo,
@@ -395,6 +432,18 @@ pub use system_ops::{
 };
 pub use systemd_ctrl::*;
 pub use telemetry::{ProcessHealth, dbus_names, parse_well_known_bus_name};
+pub use terminal_config::{
+    ALACRITTY_OVERRIDES_IMPORT_STR, ALACRITTY_OVERRIDES_REL, ALACRITTY_THEME_IMPORT_STR,
+    FOOT_OVERRIDES_REL, GHOSTTY_OVERRIDES_REL, InstalledTerminalInfo, KITTY_OVERRIDES_REL,
+    TerminalApplyOutcome, TerminalCursorBlink, TerminalCursorShape, TerminalDecorations,
+    TerminalKind, TerminalStudioPrefs, TerminalStudioState, apply_terminal_studio_prefs,
+    apply_terminal_studio_prefs_in, launch_test_terminal, load_terminal_studio_prefs,
+    load_terminal_studio_prefs_in, patch_alacritty_toml_imports, patch_foot_ini_include,
+    patch_ghostty_config_include, patch_kitty_conf_include, probe_terminal_studio_state,
+    probe_terminal_studio_state_in, render_alacritty_overrides_toml, render_foot_overrides_ini,
+    render_ghostty_overrides_conf, render_kitty_overrides_conf, reset_terminal_overrides,
+    reset_terminal_overrides_in, set_default_terminal_emulator, set_default_terminal_emulator_in,
+};
 pub use timers_smart::{
     BlockDeviceHealthInfo, BlockHealthReport, DriveMediaKind, FstabEntry, LsblkDiskMeta,
     PROTECTED_CRITICAL_SYSTEM_TIMERS, SmartCtlParsed, SmartHealthStatus, SystemdTimerInfo,

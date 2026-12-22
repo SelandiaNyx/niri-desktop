@@ -33,6 +33,7 @@ mod surfaces_lifecycle;
 mod theme_engine;
 mod ui_events;
 
+pub(crate) use stage_rail_bridge::match_desktop_app_for_stage;
 pub(crate) use theme_engine::trim_allocator_memory;
 
 #[cfg(test)]

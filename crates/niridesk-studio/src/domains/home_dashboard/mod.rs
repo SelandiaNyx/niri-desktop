@@ -3,6 +3,9 @@
 //! Modular architecture separating UI cards, probes, and safety boundaries into cohesive units:
 //! - [`hero_overview`]: Card 1 (`"home-overview"`) machine hardware/OS/kernel/CPU/GPU/RAM/disk/
 //!   session/uptime overview and pure procfs/DRM parsers.
+//! - [`onboarding_strip`]: `"home-onboarding"` beginner readiness strip (AUR helper, mirrorlist,
+//!   Fcitx5 IME, default terminal, foreign/deprecated package check) with `gtk4::Revealer`
+//!   auto-collapse at `5/5`.
 //! - [`auto_fixes`]: `"home-autofix"` 7-layer audit remediation banner (`THP=madvise`,
 //!   `AudioXrunGuard`, `HostFirewall`), bounded read-only `/etc` `.pacnew`/`.pacsave` attention
 //!   banner (1-click jump to Domain 10 `"pacnew-resolver"`), and wireless battery readiness fixes.
@@ -13,7 +16,8 @@
 //!   Presentation / Eco`) with atomic pre-mode snapshot Undo.
 //!
 //! **Card IDs & `Ctrl+K` Anchors**: Preserves all 4 registered anchors (`"home-overview"`,
-//! `"home-autofix"`, `"home-quick"`, `"home-launchpad"`) and adds `"home-modes"`.
+//! `"home-autofix"`, `"home-quick"`, `"home-launchpad"`) and adds `"home-onboarding"` and
+//! `"home-modes"`.
 //! **Writes & Fault Isolation (Rules 1, 2, 3)**: Read-only probes run off-thread inside
 //! `DomainCoordinator::spawn_scoped` with explicit timeouts and never mutate system configs;
 //! mutating controls honor `runtime.read_only_mode` and require explicit `confirm_destructive` +
@@ -22,6 +26,7 @@
 pub mod auto_fixes;
 pub mod hero_overview;
 pub mod modes_card;
+pub mod onboarding_strip;
 pub mod quick_tiles;
 
 use gtk4::prelude::*;
@@ -67,6 +72,11 @@ pub fn build_home_dashboard_domain(
     );
     let hero_badge_btn = auto_fixes::wrap_hero_health_badge(&hero, &hero_badge, loc);
     page.append(&hero);
+
+    // Beginner Readiness Strip ("home-onboarding"): 5 setup checks with 5/5 auto-collapse
+    let onboarding_card = onboarding_strip::build_onboarding_strip_card(runtime, coord, loc);
+    coord.register_card("home-onboarding", &scroller, &onboarding_card);
+    page.append(&onboarding_card);
 
     // Card 1: Machine Overview ("home-overview") + Auto-Fix / Pacnew / Wireless Strips ("home-autofix")
     let (ov_card, ov_body) = hero_overview::build_overview_card(runtime, initial, coord, loc);

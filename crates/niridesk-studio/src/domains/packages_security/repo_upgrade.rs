@@ -24,12 +24,14 @@ use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{
-    ArchMirrorEntry, ArchMirrorlistDocument, ArchPackageReport, MirrorProbeStatus, PackageOpOutcome,
-    RepoSearchResult, SystemOpsError, benchmark_mirrors, build_terminal_cache_clean_command,
-    build_terminal_install_command, build_terminal_orphan_cleanup_command,
-    install_official_packages_via_polkit, is_protected_core_package, probe_arch_packages,
-    probe_pacman_mirrorlist, run_safe_system_upgrade_via_polkit, save_mirrorlist_via_polkit,
-    search_arch_packages, sort_mirrors_fastest_first, uninstall_packages_via_polkit,
+    ArchMirrorEntry, ArchMirrorlistDocument, ArchPackageReport, MirrorProbeStatus,
+    MirrorRegionPreset, PackageOpOutcome, RepoSearchResult, SystemOpsError, benchmark_mirrors,
+    build_terminal_cache_clean_command, build_terminal_install_command,
+    build_terminal_orphan_cleanup_command, curated_mirror_region_presets,
+    install_official_packages_via_polkit, is_protected_core_package, merge_mirror_preset_into_doc,
+    probe_arch_packages, probe_pacman_mirrorlist, run_safe_system_upgrade_via_polkit,
+    save_mirrorlist_via_polkit, search_arch_packages, sort_mirrors_fastest_first,
+    uninstall_packages_via_polkit,
 };
 
 use super::shared::{
@@ -38,9 +40,9 @@ use super::shared::{
     toast_polkit_package_error,
 };
 use crate::domains::{
-    BadgeKind, DesktopAppIndex, DomainCoordinator, app_icon_widget, build_list, build_section_card,
-    clear_box_children, confirm_destructive, configure_ellipsize, make_pill_button, safe_icon,
-    set_badge_state, set_pointer,
+    BadgeKind, DesktopAppIndex, DomainCoordinator, app_icon_widget, build_group_label,
+    build_list, build_section_card, clear_box_children, confirm_destructive, configure_ellipsize,
+    make_pill_button, safe_icon, set_badge_state, set_pill_active, set_pointer,
 };
 use crate::i18n_helpers::format_bytes_compact;
 use crate::runtime::{StudioInitialData, StudioRuntime};
@@ -1405,6 +1407,34 @@ pub(super) fn format_mirror_benchmark_summary(
     }
 }
 
+pub(super) fn mirror_region_preset_label(
+    preset: MirrorRegionPreset,
+    loc: UiLocale,
+) -> &'static str {
+    match preset {
+        MirrorRegionPreset::ChinaMainland => tr(loc, "中国大陆", "China Mainland"),
+        MirrorRegionPreset::GlobalFastly => tr(loc, "全球通用", "Global"),
+        MirrorRegionPreset::AsiaPacific => tr(loc, "亚太", "APAC"),
+        MirrorRegionPreset::Europe => tr(loc, "欧洲", "Europe"),
+        MirrorRegionPreset::NorthAmerica => tr(loc, "北美", "North America"),
+    }
+}
+
+pub(super) fn format_mirror_preset_loaded_toast(
+    preset: MirrorRegionPreset,
+    loc: UiLocale,
+) -> String {
+    let region = mirror_region_preset_label(preset, loc);
+    match loc {
+        UiLocale::ZhCn => {
+            format!("已载入{region}镜像预设，建议点击「测速全部镜像」后保存。")
+        }
+        UiLocale::EnUs => {
+            format!("Loaded {region} mirror preset; click Benchmark RTT then Save Mirrorlist.")
+        }
+    }
+}
+
 /// Build Card `"pkg-mirrorlist"` (Arch Mirrorlist Speed Benchmarker & Reorder Card).
 fn build_mirrorlist_card(
     runtime: &StudioRuntime,
@@ -1457,6 +1487,35 @@ fn build_mirrorlist_card(
     status_lbl.set_xalign(0.0);
     body.append(&status_lbl);
 
+    // Regional Mirror Presets Strip (stages candidates in memory; saving always requires Polkit)
+    let preset_strip = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    preset_strip.set_hexpand(true);
+    let preset_lbl = build_group_label(tr(loc, "地区预设", "Region Presets"));
+    preset_lbl.set_valign(gtk4::Align::Center);
+    preset_lbl.set_margin_top(0);
+    preset_strip.append(&preset_lbl);
+
+    let preset_flow = gtk4::FlowBox::builder()
+        .selection_mode(gtk4::SelectionMode::None)
+        .min_children_per_line(1)
+        .max_children_per_line(6)
+        .column_spacing(6)
+        .row_spacing(6)
+        .homogeneous(false)
+        .hexpand(true)
+        .build();
+    let preset_btns: Rc<RefCell<Vec<(MirrorRegionPreset, gtk4::Button)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    for spec in curated_mirror_region_presets() {
+        let lbl = mirror_region_preset_label(spec.preset, loc);
+        let p_btn = make_pill_button(lbl, false);
+        preset_flow.insert(&p_btn, -1);
+        preset_btns.borrow_mut().push((spec.preset, p_btn));
+    }
+    super::shared::set_flow_children_unfocusable(&preset_flow);
+    preset_strip.append(&preset_flow);
+    body.append(&preset_strip);
+
     let list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     let scroller = gtk4::ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Never)
@@ -1479,7 +1538,6 @@ fn build_mirrorlist_card(
 
     let render_fn: Rc<dyn Fn()> = {
         let lb = list_box.downgrade();
-        let doc_r = Rc::clone(&doc_state);
         let ent_r = Rc::clone(&entries_state);
         let probed_r = Rc::clone(&probed_once);
         let busy_r = Rc::clone(&busy_flag);
@@ -1500,7 +1558,9 @@ fn build_mirrorlist_card(
             let (b_txt, b_kind) = format_mirror_enabled_badge(enabled_cnt, entries.len(), loc);
             set_badge_state(&badge_w, b_kind, &b_txt);
 
-            if !doc_r.borrow().source_exists || entries.is_empty() {
+            // Render staged entries even when `/etc/pacman.d/mirrorlist` was initially empty or
+            // absent if the user loaded a regional preset.
+            if entries.is_empty() {
                 let empty = gtk4::Label::new(Some(tr(
                     loc,
                     "未读取到 /etc/pacman.d/mirrorlist 中的有效镜像条目。",
@@ -1746,7 +1806,46 @@ fn build_mirrorlist_card(
 
     {
         let tl = Rc::clone(&trigger_load);
-        reload_btn.connect_clicked(move |_| tl(true));
+        let pbtns = Rc::clone(&preset_btns);
+        reload_btn.connect_clicked(move |_| {
+            for (_, b) in pbtns.borrow().iter() {
+                set_pill_active(b, false);
+            }
+            tl(true);
+        });
+    }
+
+    // Wire Regional Mirror Presets Strip (merges into staging list without mutating disk)
+    for (preset, p_btn) in preset_btns.borrow().iter() {
+        let preset_val = *preset;
+        let doc_r = Rc::clone(&doc_state);
+        let ent_r = Rc::clone(&entries_state);
+        let probed_r = Rc::clone(&probed_once);
+        let busy_r = Rc::clone(&busy_flag);
+        let r_fn = Rc::clone(&render_fn);
+        let st_lbl = status_lbl.clone();
+        let coord_p = coord.clone();
+        let pbtns_r = Rc::clone(&preset_btns);
+
+        p_btn.connect_clicked(move |_| {
+            if busy_r.get() {
+                return;
+            }
+            let merged = {
+                let doc = doc_r.borrow();
+                merge_mirror_preset_into_doc(&doc, preset_val)
+            };
+            probed_r.set(true);
+            *ent_r.borrow_mut() = merged;
+            for (p, b) in pbtns_r.borrow().iter() {
+                set_pill_active(b, *p == preset_val);
+            }
+            r_fn();
+            let msg = format_mirror_preset_loaded_toast(preset_val, loc);
+            st_lbl.remove_css_class("error");
+            st_lbl.set_text(&msg);
+            coord_p.toast(&msg);
+        });
     }
 
     // Benchmark all mirrors asynchronously with bounded concurrency
@@ -2359,7 +2458,20 @@ mod tests {
                 let sum = format_mirror_benchmark_summary(3, 5, fast, loc);
                 validate_single_language_copy(loc, &sum).unwrap();
             }
+            for preset in [
+                MirrorRegionPreset::ChinaMainland,
+                MirrorRegionPreset::GlobalFastly,
+                MirrorRegionPreset::AsiaPacific,
+                MirrorRegionPreset::Europe,
+                MirrorRegionPreset::NorthAmerica,
+            ] {
+                let lbl = mirror_region_preset_label(preset, loc);
+                validate_single_language_copy(loc, lbl).unwrap();
+                let toast = format_mirror_preset_loaded_toast(preset, loc);
+                validate_single_language_copy(loc, &toast).unwrap();
+            }
             for static_copy in [
+                tr(loc, "地区预设", "Region Presets"),
                 tr(
                     loc,
                     "Arch 软件源 Mirrorlist 测速与排序",

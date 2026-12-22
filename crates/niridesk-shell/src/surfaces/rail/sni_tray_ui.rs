@@ -29,7 +29,10 @@ use niridesk_sys::{
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::layout_reflow::RailCellDims;
-use super::{ActiveRailPopoverSlot, present_rail_popover, retire_existing_popover};
+use super::tooltip_pill::{format_gtk4_fallback_tooltip, resolve_tray_item_identity};
+use super::{
+    ActiveRailPopoverSlot, present_rail_popover, retire_existing_popover, set_accessible_tooltip,
+};
 use crate::state::{ShellModel, UiEvent};
 use crate::surfaces::{
     clear_box_children, init_layer_window, resolve_first_available_icon,
@@ -83,8 +86,11 @@ impl TraySection {
         if active_popover.borrow().is_some() {
             return;
         }
+        let loc = model.locale();
         let dims = RailCellDims::for_rail(rail_w);
         let mut hasher = DefaultHasher::new();
+        loc.as_code().hash(&mut hasher);
+        model.desktop_apps_gen.hash(&mut hasher);
         rail_w.hash(&mut hasher);
         model.tray_items.len().hash(&mut hasher);
         for item in &model.tray_items {
@@ -92,6 +98,8 @@ impl TraySection {
             item.id.hash(&mut hasher);
             item.title.hash(&mut hasher);
             item.label.hash(&mut hasher);
+            item.owner_pid.hash(&mut hasher);
+            item.process_name.hash(&mut hasher);
             item.icon_name.hash(&mut hasher);
             item.attention_icon_name.hash(&mut hasher);
             item.icon_theme_path.hash(&mut hasher);
@@ -142,13 +150,9 @@ impl TraySection {
             let child_widget = build_sni_tray_widget(item, &mut added_paths);
             btn.set_child(Some(&child_widget));
 
-            let tip = item.effective_tooltip_text();
-            if !tip.is_empty() {
-                btn.set_tooltip_text(Some(&tip));
-                btn.update_property(&[gtk4::accessible::Property::Label(&tip)]);
-            } else {
-                btn.update_property(&[gtk4::accessible::Property::Label(&item.id)]);
-            }
+            let identity = resolve_tray_item_identity(item, &model.desktop_apps, loc);
+            let tip = format_gtk4_fallback_tooltip(&identity);
+            set_accessible_tooltip(&btn, &tip);
 
             let reg_id = item.registered_id.clone();
             let menu_path = item.menu_path.clone();

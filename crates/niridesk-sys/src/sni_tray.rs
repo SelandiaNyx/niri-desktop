@@ -2,6 +2,8 @@
 //! `StatusNotifierItem`) and Canonical `com.canonical.dbusmenu` engine built on `zbus 6.6`.
 
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -28,6 +30,10 @@ const MAX_MENU_RECURSION_DEPTH: usize = 16;
 const MAX_MENU_TOTAL_NODES: usize = 512;
 const MAX_PIXMAP_DIMENSION: i32 = 512;
 const MAX_PIXMAP_CANDIDATES: usize = 16;
+const OWNER_PID_QUERY_TIMEOUT: Duration = Duration::from_millis(250);
+const MAX_PROC_COMM_BYTES: u64 = 128;
+const MAX_PROC_CMDLINE_BYTES: u64 = 4096;
+const MAX_PROCESS_NAME_CHARS: usize = 64;
 
 /// Requested `com.canonical.dbusmenu.GetLayout` property names.
 pub const DBUSMENU_LAYOUT_PROPERTIES: &[&str] = &[
@@ -930,6 +936,12 @@ pub struct SniItemSnapshot {
     pub tooltip: Option<SniToolTip>,
     pub item_is_menu: bool,
     pub menu_path: Option<String>,
+    /// Unix PID owning the D-Bus connection (`GetConnectionUnixProcessID`), when resolvable.
+    #[serde(default)]
+    pub owner_pid: Option<u32>,
+    /// Best-effort human-meaningful process name resolved from `/proc/<pid>` (`comm`/`cmdline`/`exe`).
+    #[serde(default)]
+    pub process_name: Option<String>,
 }
 
 impl SniItemSnapshot {
@@ -970,6 +982,187 @@ fn strip_simple_html_tags(input: &str) -> String {
         }
     }
     out.trim().to_string()
+}
+
+/// Return `true` when a process name is a generic runtime/launcher wrapper rather than an app name.
+fn is_generic_process_name(name: &str) -> bool {
+    let low = name.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return true;
+    }
+    if matches!(
+        low.as_str(),
+        "mainthread"
+            | "wine64-preloader"
+            | "wine-preloader"
+            | "wine"
+            | "wine64"
+            | "node"
+            | "nodejs"
+            | "java"
+            | "javaw"
+            | "sh"
+            | "bash"
+            | "dash"
+            | "zsh"
+            | "env"
+            | "app.asar"
+            | "index.js"
+            | "main.js"
+    ) {
+        return true;
+    }
+    for prefix in ["python", "electron"] {
+        if let Some(rest) = low.strip_prefix(prefix)
+            && (rest.is_empty() || rest.chars().all(|c| c.is_ascii_digit() || c == '.'))
+        {
+            return true;
+        }
+    }
+    low.starts_with("ld-linux")
+}
+
+/// Extract a clean basename from a POSIX (`/`) or Windows/Wine (`\`) path token.
+fn cross_platform_basename(raw: &str) -> &str {
+    raw.rsplit(['/', '\\'])
+        .find(|seg| !seg.is_empty())
+        .unwrap_or(raw)
+}
+
+/// Strip control characters / newlines and clamp process names to a safe display length.
+fn sanitize_process_name(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_PROCESS_NAME_CHARS)
+        .collect();
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn read_bounded_bytes(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(max_bytes).read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+fn extract_name_from_cmdline_bytes(bytes: &[u8]) -> Option<String> {
+    let args: Vec<String> = bytes
+        .split(|&b| b == 0)
+        .filter(|slice| !slice.is_empty())
+        .map(|slice| String::from_utf8_lossy(slice).into_owned())
+        .collect();
+    if args.is_empty() {
+        return None;
+    }
+
+    let mut skip_next = false;
+    for (idx, arg) in args.iter().enumerate() {
+        if skip_next {
+            skip_next = false;
+            // Flag argument for `-m <module>` or `-jar <file.jar>` is often the real app identity.
+            let base = cross_platform_basename(arg);
+            if let Some(clean) = sanitize_process_name(base)
+                && !is_generic_process_name(&clean)
+            {
+                return Some(clean);
+            }
+            continue;
+        }
+        let trimmed = arg.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if idx > 0 && trimmed.starts_with('-') {
+            if matches!(trimmed, "-m" | "-jar" | "-c") {
+                skip_next = trimmed != "-c";
+            }
+            continue;
+        }
+
+        let base = cross_platform_basename(trimmed);
+        let base_low = base.to_ascii_lowercase();
+        // Electron packages often pass `/usr/lib/<app>/app.asar` — use `<app>` parent directory.
+        if base_low == "app.asar"
+            && let Some(parent) = trimmed
+                .rsplit(['/', '\\'])
+                .nth(1)
+                .filter(|p| !p.is_empty())
+        {
+            let p_low = parent.to_ascii_lowercase();
+            if !matches!(
+                p_low.as_str(),
+                "lib" | "lib64" | "usr" | "opt" | "bin" | "share" | "resources" | "app"
+            ) && let Some(clean) = sanitize_process_name(parent)
+                && !is_generic_process_name(&clean)
+            {
+                return Some(clean);
+            }
+        }
+
+        if let Some(clean) = sanitize_process_name(base)
+            && !is_generic_process_name(&clean)
+        {
+            return Some(clean);
+        }
+    }
+    None
+}
+
+/// Resolve the most informative process name for `pid` from `<proc_root>/<pid>/{comm,cmdline,exe}`.
+///
+/// Pure and parameterized on `proc_root` for deterministic unit testing without touching host `/proc`.
+/// When `comm` is generic (`python3`, `electron`, `node`, `java`, `MainThread`, `wine64-preloader`,
+/// etc.), falls back to `/proc/<pid>/cmdline` script/binary basename and then `/proc/<pid>/exe` stem.
+pub fn resolve_process_name_from_proc_in(proc_root: &Path, pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    let pid_dir = proc_root.join(pid.to_string());
+    let comm = read_bounded_bytes(&pid_dir.join("comm"), MAX_PROC_COMM_BYTES)
+        .and_then(|b| sanitize_process_name(&String::from_utf8_lossy(&b)));
+
+    if let Some(ref c) = comm
+        && !is_generic_process_name(c)
+    {
+        // Linux truncates `/proc/<pid>/comm` at 15 bytes (`TASK_COMM_LEN - 1`).
+        // Prefer the full `exe` filename if it is simply the untruncated version of `comm`.
+        if c.len() == 15
+            && let Ok(exe_path) = std::fs::read_link(pid_dir.join("exe"))
+            && let Some(exe_name) = exe_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .and_then(sanitize_process_name)
+            && !is_generic_process_name(&exe_name)
+            && exe_name.to_ascii_lowercase().starts_with(&c.to_ascii_lowercase())
+        {
+            return Some(exe_name);
+        }
+        return Some(c.clone());
+    }
+
+    if let Some(from_cmd) = read_bounded_bytes(&pid_dir.join("cmdline"), MAX_PROC_CMDLINE_BYTES)
+        .and_then(|b| extract_name_from_cmdline_bytes(&b))
+    {
+        return Some(from_cmd);
+    }
+
+    if let Ok(exe_path) = std::fs::read_link(pid_dir.join("exe")) {
+        let stem = exe_path
+            .file_stem()
+            .or_else(|| exe_path.file_name())
+            .and_then(|s| s.to_str())
+            .and_then(sanitize_process_name);
+        if let Some(s) = stem
+            && !is_generic_process_name(&s)
+        {
+            return Some(s);
+        }
+    }
+
+    comm
 }
 
 /// Async client for inspecting and invoking actions on a single `StatusNotifierItem`.
@@ -1097,9 +1290,33 @@ impl SniItemClient {
         ))))
     }
 
+    async fn resolve_owner_pid(&self) -> Option<u32> {
+        tokio::time::timeout(OWNER_PID_QUERY_TIMEOUT, async {
+            let dbus_proxy = Proxy::new(
+                &self.conn,
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+            )
+            .await
+            .ok()?;
+            let pid: u32 = dbus_proxy
+                .call("GetConnectionUnixProcessID", &(self.bus_name.as_str(),))
+                .await
+                .ok()?;
+            (pid > 0).then_some(pid)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     /// Query all standard `StatusNotifierItem` properties and decode `IconPixmap` into RGBA8 + Cairo BGRA8.
     pub async fn query_snapshot(&self, preferred_icon_px: u32) -> Result<SniItemSnapshot, SniError> {
         let (interface_name, props) = self.detect_interface_and_props().await?;
+        let owner_pid = self.resolve_owner_pid().await;
+        let process_name =
+            owner_pid.and_then(|pid| resolve_process_name_from_proc_in(Path::new("/proc"), pid));
 
         let id = props
             .get("Id")
@@ -1175,6 +1392,8 @@ impl SniItemClient {
             tooltip,
             item_is_menu,
             menu_path,
+            owner_pid,
+            process_name,
         })
     }
 
@@ -2031,6 +2250,8 @@ mod tests {
             vec![0x39, 0xC5, 0xBB, 255]
         );
         assert_eq!(snaps[0].menu_path.as_deref(), Some("/MenuBar"));
+        assert!(snaps[0].owner_pid.is_some());
+        assert!(snaps[0].process_name.is_some());
 
         let item_client =
             SniItemClient::from_registered_id(watcher.connection().clone(), &snaps[0].registered_id)
@@ -2117,5 +2338,178 @@ mod tests {
         let root_props: HashMap<String, OwnedVariant> = HashMap::new();
         let top = parse_dbusmenu_top_tuple(0, &root_props, &wide_children);
         assert_eq!(top.children.len(), MAX_MENU_TOTAL_NODES - 1);
+    }
+
+    struct TempProcRoot(std::path::PathBuf);
+
+    impl TempProcRoot {
+        fn new(tag: &str) -> Self {
+            let unique = format!(
+                "niridesk_sni_proc_{}_{}_{}",
+                tag,
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            );
+            let path = std::env::temp_dir().join(unique);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn write_pid(&self, pid: u32, comm: &str, cmdline: &[&str], exe_target: Option<&str>) {
+            let dir = self.0.join(pid.to_string());
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("comm"), format!("{comm}\n")).unwrap();
+            if !cmdline.is_empty() {
+                let mut raw = Vec::new();
+                for arg in cmdline {
+                    raw.extend_from_slice(arg.as_bytes());
+                    raw.push(0);
+                }
+                std::fs::write(dir.join("cmdline"), raw).unwrap();
+            }
+            if let Some(target) = exe_target {
+                #[cfg(unix)]
+                let _ = std::os::unix::fs::symlink(target, dir.join("exe"));
+            }
+        }
+    }
+
+    impl Drop for TempProcRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn resolves_informative_process_name_from_proc_and_handles_generic_interpreters() {
+        let root = TempProcRoot::new("resolve");
+
+        // 1. Direct non-generic comm name
+        root.write_pid(100, "fcitx5", &["/usr/bin/fcitx5"], None);
+        assert_eq!(
+            resolve_process_name_from_proc_in(&root.0, 100).as_deref(),
+            Some("fcitx5")
+        );
+
+        // 2. Generic python3 -> script basename
+        root.write_pid(
+            101,
+            "python3",
+            &["/usr/bin/python3", "/usr/bin/blueman-applet"],
+            Some("/usr/bin/python3.13"),
+        );
+        assert_eq!(
+            resolve_process_name_from_proc_in(&root.0, 101).as_deref(),
+            Some("blueman-applet")
+        );
+
+        // 3. Generic MainThread (e.g. Chromium/Electron/Rust thread name) -> cmdline binary
+        root.write_pid(
+            102,
+            "MainThread",
+            &["/usr/bin/discord", "--start-minimized"],
+            None,
+        );
+        assert_eq!(
+            resolve_process_name_from_proc_in(&root.0, 102).as_deref(),
+            Some("discord")
+        );
+
+        // 4. Generic wine64-preloader -> Windows exe basename with backslash separator
+        root.write_pid(
+            103,
+            "wine64-preloader",
+            &[
+                "wine64-preloader",
+                r"C:\Games\AzurPromilia\AzurPromilia.exe",
+            ],
+            None,
+        );
+        assert_eq!(
+            resolve_process_name_from_proc_in(&root.0, 103).as_deref(),
+            Some("AzurPromilia.exe")
+        );
+
+        // 5. Generic electron with app.asar -> parent directory name
+        root.write_pid(
+            104,
+            "electron",
+            &["/usr/lib/electron34/electron", "/usr/lib/vesktop/app.asar"],
+            Some("/usr/lib/electron34/electron"),
+        );
+        assert_eq!(
+            resolve_process_name_from_proc_in(&root.0, 104).as_deref(),
+            Some("vesktop")
+        );
+
+        // 6. Generic node with unhelpful cmdline -> falls back to exe stem
+        root.write_pid(
+            105,
+            "node",
+            &["node", "--inspect"],
+            Some("/opt/mytray/mytray-daemon"),
+        );
+        assert_eq!(
+            resolve_process_name_from_proc_in(&root.0, 105).as_deref(),
+            Some("mytray-daemon")
+        );
+
+        // 7. Generic java -jar -> jar basename
+        root.write_pid(
+            106,
+            "java",
+            &["/usr/bin/java", "-jar", "/opt/tools/sync-tray.jar"],
+            None,
+        );
+        assert_eq!(
+            resolve_process_name_from_proc_in(&root.0, 106).as_deref(),
+            Some("sync-tray.jar")
+        );
+
+        // 8. Truncated 15-byte comm recovers full exe filename
+        root.write_pid(
+            107,
+            "telegram-deskto",
+            &[],
+            Some("/usr/bin/telegram-desktop"),
+        );
+        assert_eq!(
+            resolve_process_name_from_proc_in(&root.0, 107).as_deref(),
+            Some("telegram-desktop")
+        );
+
+        // 9. Missing PID returns None
+        assert_eq!(resolve_process_name_from_proc_in(&root.0, 9999), None);
+    }
+
+    #[test]
+    fn sni_item_snapshot_serde_is_backwards_compatible_without_pid_or_process_name() {
+        let legacy_json = r#"{
+            "registered_id": ":1.42/StatusNotifierItem",
+            "bus_name": ":1.42",
+            "object_path": "/StatusNotifierItem",
+            "interface_name": "org.kde.StatusNotifierItem",
+            "id": "fcitx",
+            "title": "Fcitx5",
+            "status": "active",
+            "category": "system_services",
+            "icon_name": "fcitx-kbd",
+            "icon_theme_path": null,
+            "icon_pixmap": null,
+            "overlay_icon_name": null,
+            "attention_icon_name": null,
+            "tooltip": null,
+            "item_is_menu": false,
+            "menu_path": "/MenuBar"
+        }"#;
+
+        let snap: SniItemSnapshot =
+            serde_json::from_str(legacy_json).expect("legacy JSON must deserialize cleanly");
+        assert_eq!(snap.id, "fcitx");
+        assert_eq!(snap.owner_pid, None);
+        assert_eq!(snap.process_name, None);
     }
 }

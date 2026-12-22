@@ -1696,10 +1696,35 @@ button.nd-telemetry-monitor.sev-hot {{
   background-color: var(--nd-surface-card);
   color: var(--nd-ink);
   border: 1px solid var(--nd-border-strong);
-  border-radius: 13px;
+  border-radius: {tooltip_r}px;
   min-height: 26px;
-  padding: 3px 10px;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+  padding: 6px 10px;
+  box-shadow: {tooltip_shadow};
+}}
+
+.nd-rail-tooltip-primary {{
+  color: var(--nd-ink);
+  font-size: 10pt;
+  font-weight: 600;
+}}
+
+.nd-rail-tooltip-tech-id {{
+  font-family: "{mono}", "{cjk}", monospace;
+  font-size: 9pt;
+  font-weight: 600;
+  font-feature-settings: "tnum" 1, "zero" 1;
+  background-color: var(--nd-sunken);
+  color: var(--nd-ink-muted);
+  border: 1px solid var(--nd-border-subtle);
+  border-radius: {badge_r}px;
+  padding: 1px 6px;
+}}
+
+.nd-rail-tooltip-secondary {{
+  color: var(--nd-ink-muted);
+  font-size: 9pt;
+  font-weight: 500;
+  font-feature-settings: "tnum" 1, "zero" 1;
 }}
 
 .nd-cal-selected-hdr {{

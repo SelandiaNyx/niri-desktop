@@ -25,6 +25,7 @@ use niridesk_sys::{DesktopAppEntry, NiriWindow};
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::layout_reflow::RailCellDims;
+use super::tooltip_pill::{format_gtk4_fallback_tooltip, resolve_running_app_identity};
 use super::{
     ActiveRailPopoverSlot, present_rail_popover, retire_existing_popover, set_accessible_tooltip,
 };
@@ -93,6 +94,10 @@ impl RunningAppsSection {
         model.desktop_apps.len().hash(&mut hasher);
         model.desktop_apps_gen.hash(&mut hasher);
         sorted_wins.len().hash(&mut hasher);
+        for ws in &model.niri.workspaces {
+            ws.id.hash(&mut hasher);
+            ws.idx.hash(&mut hasher);
+        }
         for w in &sorted_wins {
             w.id.hash(&mut hasher);
             w.app_id.hash(&mut hasher);
@@ -170,24 +175,22 @@ impl RunningAppsSection {
             content.append(&pips_row);
             btn.set_child(Some(&content));
 
-            let app_name = app_entry
-                .map(|e| e.localized_name(loc.as_code()).to_string())
-                .or_else(|| primary_win.app_id.clone())
-                .unwrap_or_else(|| tr(loc, "运行中窗口", "Window").to_string());
-            let title_str = primary_win
-                .title
-                .as_deref()
-                .filter(|t| !t.trim().is_empty())
-                .unwrap_or(&app_name);
-            let base_tip = if wins.len() > 1 {
-                format!("{title_str} ({})", wins.len())
-            } else {
-                title_str.to_string()
-            };
-            let tip = match loc {
-                UiLocale::ZhCn => format!("{base_tip} · 中键关闭窗口"),
-                UiLocale::EnUs => format!("{base_tip} · Middle-click to close"),
-            };
+            let ws_idx = primary_win.workspace_id.and_then(|ws_id| {
+                model
+                    .niri
+                    .workspaces
+                    .iter()
+                    .find(|w| w.id == ws_id)
+                    .map(|w| w.idx)
+            });
+            let identity = resolve_running_app_identity(
+                primary_win,
+                wins.len(),
+                ws_idx,
+                &model.desktop_apps,
+                loc,
+            );
+            let tip = format_gtk4_fallback_tooltip(&identity);
             set_accessible_tooltip(&btn, &tip);
 
             // Left-click: focus or cycle window in group

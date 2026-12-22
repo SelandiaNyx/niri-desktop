@@ -245,7 +245,7 @@ fn extract_telemetry_metrics(tele: Option<&SystemTelemetrySnapshot>) -> Extracte
     }
 }
 
-fn match_desktop_app_for_stage<'a>(
+pub(crate) fn match_desktop_app_for_stage<'a>(
     app_id: &str,
     apps: &'a [DesktopAppEntry],
 ) -> Option<&'a DesktopAppEntry> {
@@ -494,27 +494,6 @@ fn build_ui_icon_specs(model: &ShellModel) -> Vec<UiIconSpec> {
         .filter_map(|d| d.percent)
         .min()
     {
-        if model.snapshot.rail_show_telemetry {
-            specs.push(UiIconSpec {
-                slot: "telem_cpu",
-                icon_name: "niridesk-telem-cpu-symbolic",
-                tint: Some(r.ink_secondary),
-                kind: UiIconKind::BundledTelemetry(TelemGlyph::Cpu),
-            });
-            specs.push(UiIconSpec {
-                slot: "telem_gpu",
-                icon_name: "niridesk-telem-gpu-symbolic",
-                tint: Some(r.ink_secondary),
-                kind: UiIconKind::BundledTelemetry(TelemGlyph::Gpu),
-            });
-            specs.push(UiIconSpec {
-                slot: "telem_mem",
-                icon_name: "niridesk-telem-mem-symbolic",
-                tint: Some(r.ink_secondary),
-                kind: UiIconKind::BundledTelemetry(TelemGlyph::Mem),
-            });
-        }
-
         specs.push(UiIconSpec {
             slot: "batt",
             icon_name: "input-mouse-symbolic",
@@ -529,27 +508,6 @@ fn build_ui_icon_specs(model: &ShellModel) -> Vec<UiIconSpec> {
             MprisPlaybackStatus::Paused => ("media-playback-pause-symbolic", r.ink_muted),
             MprisPlaybackStatus::Stopped => ("media-playback-start-symbolic", r.ink_muted),
         };
-        if model.snapshot.rail_show_telemetry {
-            specs.push(UiIconSpec {
-                slot: "telem_cpu",
-                icon_name: "niridesk-telem-cpu-symbolic",
-                tint: Some(r.ink_secondary),
-                kind: UiIconKind::BundledTelemetry(TelemGlyph::Cpu),
-            });
-            specs.push(UiIconSpec {
-                slot: "telem_gpu",
-                icon_name: "niridesk-telem-gpu-symbolic",
-                tint: Some(r.ink_secondary),
-                kind: UiIconKind::BundledTelemetry(TelemGlyph::Gpu),
-            });
-            specs.push(UiIconSpec {
-                slot: "telem_mem",
-                icon_name: "niridesk-telem-mem-symbolic",
-                tint: Some(r.ink_secondary),
-                kind: UiIconKind::BundledTelemetry(TelemGlyph::Mem),
-            });
-        }
-
         specs.push(UiIconSpec {
             slot: "media",
             icon_name,
@@ -559,27 +517,6 @@ fn build_ui_icon_specs(model: &ShellModel) -> Vec<UiIconSpec> {
     }
 
     if model.snapshot.mic_muted {
-        if model.snapshot.rail_show_telemetry {
-            specs.push(UiIconSpec {
-                slot: "telem_cpu",
-                icon_name: "niridesk-telem-cpu-symbolic",
-                tint: Some(r.ink_secondary),
-                kind: UiIconKind::BundledTelemetry(TelemGlyph::Cpu),
-            });
-            specs.push(UiIconSpec {
-                slot: "telem_gpu",
-                icon_name: "niridesk-telem-gpu-symbolic",
-                tint: Some(r.ink_secondary),
-                kind: UiIconKind::BundledTelemetry(TelemGlyph::Gpu),
-            });
-            specs.push(UiIconSpec {
-                slot: "telem_mem",
-                icon_name: "niridesk-telem-mem-symbolic",
-                tint: Some(r.ink_secondary),
-                kind: UiIconKind::BundledTelemetry(TelemGlyph::Mem),
-            });
-        }
-
         specs.push(UiIconSpec {
             slot: "mic_muted",
             icon_name: "microphone-disabled-symbolic",
@@ -589,27 +526,6 @@ fn build_ui_icon_specs(model: &ShellModel) -> Vec<UiIconSpec> {
     }
 
     if model.snapshot.idle_inhibited {
-        if model.snapshot.rail_show_telemetry {
-            specs.push(UiIconSpec {
-                slot: "telem_cpu",
-                icon_name: "niridesk-telem-cpu-symbolic",
-                tint: Some(r.ink_secondary),
-                kind: UiIconKind::BundledTelemetry(TelemGlyph::Cpu),
-            });
-            specs.push(UiIconSpec {
-                slot: "telem_gpu",
-                icon_name: "niridesk-telem-gpu-symbolic",
-                tint: Some(r.ink_secondary),
-                kind: UiIconKind::BundledTelemetry(TelemGlyph::Gpu),
-            });
-            specs.push(UiIconSpec {
-                slot: "telem_mem",
-                icon_name: "niridesk-telem-mem-symbolic",
-                tint: Some(r.ink_secondary),
-                kind: UiIconKind::BundledTelemetry(TelemGlyph::Mem),
-            });
-        }
-
         specs.push(UiIconSpec {
             slot: "awake",
             icon_name: "weather-clear-symbolic",
@@ -1784,6 +1700,8 @@ mod tests {
             menu_path: Some("/MenuBar".to_string()),
             item_is_menu: false,
             tooltip: None,
+            owner_pid: None,
+            process_name: None,
         }
     }
 
@@ -1926,5 +1844,59 @@ mod tests {
             overlay_retire_unrealize_delay(StageUiResidencePolicy::EcoOnDemand)
                 < overlay_retire_unrealize_delay(StageUiResidencePolicy::BalancedResident)
         );
+    }
+
+    #[test]
+    fn build_ui_icon_specs_emits_strictly_unique_slots_when_all_optional_indicators_are_active() {
+        use niridesk_sys::{
+            MprisTrackInfo, WirelessBatteryDevice, WirelessBatterySource, WirelessChargingState,
+            WirelessDeviceKind,
+        };
+
+        let store = StateStore::open_in_memory().unwrap();
+        let mut model = ShellModel::new(true, store, UserDesktopState::default());
+        model.snapshot.rail_show_telemetry = true;
+        model.snapshot.mic_muted = true;
+        model.snapshot.idle_inhibited = true;
+        model.wireless_batteries.devices = vec![WirelessBatteryDevice {
+            id: "mouse-1".to_string(),
+            name: "Gaming Mouse".to_string(),
+            kind: WirelessDeviceKind::Mouse,
+            source: WirelessBatterySource::UPower,
+            percent: Some(42),
+            charging_state: WirelessChargingState::Discharging,
+            needs_udev_permission: false,
+            dev_path: None,
+            vid_pid: None,
+            mac_address: None,
+        }];
+        model.mpris = Some(MprisTrackInfo {
+            bus_name: "org.mpris.MediaPlayer2.mpv".to_string(),
+            player_identity: "mpv".to_string(),
+            title: "Test Track".to_string(),
+            artist: "Test Artist".to_string(),
+            album: String::new(),
+            art_url: None,
+            status: MprisPlaybackStatus::Playing,
+            length_us: Some(180_000_000),
+            position_us: 30_000_000,
+        });
+
+        let specs = build_ui_icon_specs(&model);
+        let mut seen = HashSet::new();
+        for spec in &specs {
+            assert!(
+                seen.insert(spec.slot),
+                "duplicate UI icon slot emitted: {}",
+                spec.slot
+            );
+        }
+        assert!(seen.contains("batt"));
+        assert!(seen.contains("media"));
+        assert!(seen.contains("mic_muted"));
+        assert!(seen.contains("awake"));
+        assert_eq!(specs.iter().filter(|s| s.slot == "telem_cpu").count(), 1);
+        assert_eq!(specs.iter().filter(|s| s.slot == "telem_gpu").count(), 1);
+        assert_eq!(specs.iter().filter(|s| s.slot == "telem_mem").count(), 1);
     }
 }

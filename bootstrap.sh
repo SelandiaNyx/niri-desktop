@@ -833,6 +833,35 @@ render_wireplumber_usb_guard_conf() {
     printf ']\n'
 }
 
+render_fcitx5_starter_profile() {
+    local im_id="$1"
+    printf '[Groups/0]\n'
+    printf 'Name=Default\n'
+    printf 'Default Layout=us\n'
+    printf 'DefaultIM=%s\n' "${im_id}"
+    printf '\n'
+    printf '[Groups/0/Items/0]\n'
+    printf 'Name=keyboard-us\n'
+    if [[ -n "${im_id}" && "${im_id}" != "keyboard-us" ]]; then
+        printf '\n'
+        printf '[Groups/0/Items/1]\n'
+        printf 'Name=%s\n' "${im_id}"
+    fi
+    printf '\n'
+    printf '[GroupOrder]\n'
+    printf '0=Default\n'
+}
+
+pick_fcitx5_starter_im() {
+    if [[ -r /usr/share/fcitx5/inputmethod/pinyin.conf ]]; then
+        printf 'pinyin'
+    elif [[ -r /usr/share/fcitx5/inputmethod/rime.conf ]]; then
+        printf 'rime'
+    else
+        printf 'keyboard-us'
+    fi
+}
+
 atomic_write_user_file() {
     local dest="$1"
     local content="$2"
@@ -923,6 +952,11 @@ print_bootstrap_plan() {
     printf '  User Audio Guard: %s/pipewire/pipewire-pulse.conf.d/51-niridesk-wine-audio.conf (512/48000 floor)\n' "${config_home}"
     if (( ${#HIGH_RATE_USB_LONGNAMES[@]} > 0 )); then
         printf '  User USB Guard:   %s/wireplumber/wireplumber.conf.d/51-niridesk-usb-audio-guard.conf (create if absent)\n' "${config_home}"
+    fi
+    if [[ -e "${config_home}/fcitx5/profile" || -L "${config_home}/fcitx5/profile" ]]; then
+        printf '  Fcitx5 Profile:   [keep] %s/fcitx5/profile already exists (will NOT overwrite)\n' "${config_home}"
+    else
+        printf '  Fcitx5 Profile:   %s/fcitx5/profile (create non-destructive starter profile if fcitx5 installed)\n' "${config_home}"
     fi
     printf '  XDG Dirs:         xdg-user-dirs-update\n'
 
@@ -1381,6 +1415,19 @@ run_live_bootstrap() {
     if "${audio_changed}" && command -v systemctl >/dev/null 2>&1; then
         if run_with_timeout 5 systemctl --user is-active --quiet wireplumber.service 2>/dev/null; then
             run_with_timeout 8 systemctl --user try-restart wireplumber.service pipewire-pulse.service >/dev/null 2>&1 || true
+        fi
+    fi
+
+    if command -v fcitx5 >/dev/null 2>&1; then
+        local fcitx_profile="${config_home}/fcitx5/profile"
+        if [[ ! -e "${fcitx_profile}" && ! -L "${fcitx_profile}" ]]; then
+            local starter_im starter_profile
+            starter_im="$(pick_fcitx5_starter_im)"
+            starter_profile="$(render_fcitx5_starter_profile "${starter_im}")"
+            atomic_write_user_file "${fcitx_profile}" "${starter_profile}"
+            printf '  [created] %s (starter IM: %s)\n' "${fcitx_profile}" "${starter_im}"
+        else
+            printf '  [keep] %s already exists\n' "${fcitx_profile}"
         fi
     fi
 

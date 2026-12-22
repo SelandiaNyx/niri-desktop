@@ -14,13 +14,14 @@
 //!   3. Sub-tab `"layout"` (`布局与动效` / `Layout & Motion`):
 //!      - `"display-tiling"` (`niri_layout`): Niri scrolling column widths, gaps, focus ring,
 //!        focus-follows-mouse, and animation slowdown (`conf/desktop-settings.kdl`).
-//!   4. Sub-tab `"input"` (`输入与硬件设备` / `Input & Hardware`):
+//!   4. Sub-tab `"input"` (`输入法与外设` / `IME & Input`):
+//!      - `"input-fcitx5"` (`fcitx5_studio`): Promoted two-tier `Fcitx5` Input Method Studio with
+//!        1-click Chinese Pinyin / Rime Polkit bundles, IM order editor, trigger hotkeys, candidate
+//!        panel styling, Pinyin/cloud options, and Wayland/Electron IME diagnostics.
 //!      - `"input-devices"` (`input_devices_ui`): XKB keyboard, mouse, cursor auto-hide/warp, and
 //!        touchpad gestures (`conf/input.kdl`).
 //!      - `"input-hardware-inspector"` (`input_devices_ui`): Live `/proc/bus/input/devices`
 //!        inspector for keyboards, mice, touchpads, gamepads, and drawing tablets.
-//!      - `"input-fcitx5"` (`input_devices_ui`): Live `Fcitx5` PID & `~/.config/fcitx5/profile`
-//!        input-method diagnostics with safe restart and preferences launcher.
 //!   5. Sub-tab `"apps-rgb"` (`默认应用与灯效` / `Defaults & Lighting`):
 //!      - `"default-apps"` (`apps_peripherals`): 4 core XDG default applications (`xdg-mime`).
 //!      - `"default-apps-media"` (`apps_peripherals`): 5 extended media, PDF & archive MIME roles.
@@ -33,6 +34,7 @@
 //!   the owning sub-tab before scrolling; failure in one card never breaks sibling cards or tabs.
 
 pub mod apps_peripherals;
+pub mod fcitx5_studio;
 pub mod input_devices_ui;
 pub mod lighting_color;
 pub mod monitors_canvas;
@@ -45,9 +47,8 @@ use niridesk_ipc::UiLocale;
 use self::apps_peripherals::{
     build_core_default_apps_card, build_extended_default_apps_card, build_hardware_rgb_card,
 };
-use self::input_devices_ui::{
-    build_connected_input_devices_card, build_fcitx5_diagnostics_card, build_input_settings_card,
-};
+use self::fcitx5_studio::build_fcitx5_studio_card;
+use self::input_devices_ui::{build_connected_input_devices_card, build_input_settings_card};
 use self::lighting_color::build_lighting_color_card;
 use self::monitors_canvas::{build_monitors_canvas_card, initial_monitors_and_hero_summary};
 use self::niri_layout::build_niri_layout_card;
@@ -75,7 +76,7 @@ fn subtab_labels(loc: UiLocale) -> [(&'static str, &'static str, &'static str); 
         ),
         (
             "input",
-            tr(loc, "输入与硬件设备", "Input & Hardware"),
+            tr(loc, "输入法与外设", "IME & Input"),
             "input-keyboard-symbolic",
         ),
         (
@@ -175,7 +176,17 @@ pub fn build_display_input_domain(
     );
     layout_page.append(&tile_card);
 
-    // Sub-tab 4 ("input"): "input-devices" + "input-hardware-inspector" + "input-fcitx5"
+    // Sub-tab 4 ("input"): promoted "input-fcitx5" + "input-devices" + collapsed "input-hardware-inspector"
+    let fcitx_card = build_fcitx5_studio_card(runtime, coord, loc);
+    coord.register_card_in_subtab(
+        "input-fcitx5",
+        &pane.switch_to,
+        "input",
+        &input_scroller,
+        &fcitx_card,
+    );
+    input_page.append(&fcitx_card);
+
     let in_card = build_input_settings_card(runtime, initial, coord, loc);
     coord.register_card_in_subtab(
         "input-devices",
@@ -201,22 +212,6 @@ pub fn build_display_input_domain(
         &hw_input_card,
     );
     input_page.append(&hw_input_disc);
-
-    let fcitx_card = build_fcitx5_diagnostics_card(runtime, coord, loc);
-    coord.register_card_in_subtab(
-        "input-fcitx5",
-        &pane.switch_to,
-        "input",
-        &input_scroller,
-        &fcitx_card,
-    );
-    let fcitx_disc = build_disclosure(
-        tr(loc, "Fcitx5 输入法实时诊断", "Fcitx5 Input Method Diagnostics"),
-        None,
-        false,
-        &fcitx_card,
-    );
-    input_page.append(&fcitx_disc);
 
     // Sub-tab 5 ("apps-rgb"): "default-apps" + "default-apps-media" + "hardware-rgb-peripherals"
     let apps_card = build_core_default_apps_card(runtime, initial, coord, loc);

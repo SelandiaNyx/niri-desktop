@@ -5,8 +5,9 @@
 //!   existing `niridesk-shell` [`UiEvent`] bus, including 5 direct Desktop Mode actions (`Focus`,
 //!   `Gaming`, `Presentation`, `Eco`, `Restore Previous Mode`) with live runtime state badges (`DND`,
 //!   `Night Light`, `Dark/Light`, `Perf Mode`, `Audio Mute`, `Rail Style`, active Desktop Mode).
-//! - Static definitions of **88 Deep Studio Settings Entries** ([`STUDIO_SETTINGS`]) covering `Home`
-//!   plus all 10 Studio control domains and Wave 1–6 subtab cards (`card_id` anchors verified 1:1
+//! - Static definitions of **93 Deep Studio Settings Entries** ([`STUDIO_SETTINGS`]) covering `Home`
+//!   plus all 10 Studio control domains, Wave 1–6 subtab cards, and All-in-One beginner onboarding,
+//!   terminal, Fcitx5 IME, and deprecated package migration cards (`card_id` anchors verified 1:1
 //!   against `niridesk-studio::search_jump`).
 //! - Strict single-language copy accessors (`zh_CN` pure Chinese vs `en_US` pure English) and
 //!   [`audit_command_catalog_copy`] invoked by `niridesk-shell --self-test` and unit tests.
@@ -517,10 +518,20 @@ pub(crate) const OS_ACTIONS: &[OsActionEntry] = &[
     },
 ];
 
-/// 88 Deep Studio Settings Entries covering Home + all 10 domains & Wave 1–6 subtab cards.
+/// 93 Deep Studio Settings Entries covering Home + all 10 domains & All-in-One Studio cards.
 /// Every `card_id` matches a real registered anchor in `niridesk-studio::search_jump`.
 pub(crate) const STUDIO_SETTINGS: &[StudioSettingEntry] = &[
-    // Home Overview (5 cards)
+    // Home Overview (6 cards)
+    StudioSettingEntry {
+        tab: StudioTab::Home,
+        card_id: "home-onboarding",
+        icon_name: "emblem-default-symbolic",
+        title_zh: "新手就绪引导清单",
+        title_en: "Beginner Readiness Checklist",
+        subtitle_zh: "检查 AUR 助手、镜像源、Fcitx5 输入法、默认终端与过期软件包状态",
+        subtitle_en: "Check AUR helper, mirrorlist, Fcitx5 IME, default terminal, and deprecated packages",
+        keywords: "home-onboarding onboarding readiness checklist beginner aur mirror fcitx5 terminal deprecated 新手引导 就绪检查",
+    },
     StudioSettingEntry {
         tab: StudioTab::Home,
         card_id: "home-overview",
@@ -662,6 +673,16 @@ pub(crate) const STUDIO_SETTINGS: &[StudioSettingEntry] = &[
         subtitle_en: "Sync Niri, GTK, Qt6, Alacritty, Fcitx5, btop, cava, mpv, Fish, Neovim, and Yazi themes",
         keywords: "ecosystem sync niri gtk qt6 kde alacritty fcitx5 btop cava mpv fish nvim neovim yazi 跨生态 主题同步 31",
     },
+    StudioSettingEntry {
+        tab: StudioTab::Appearance,
+        card_id: "appearance-terminal",
+        icon_name: "utilities-terminal-symbolic",
+        title_zh: "终端模拟器与命令行环境配置",
+        title_en: "Terminal Emulator & Shell Studio",
+        subtitle_zh: "切换默认终端并可视化调节字体、透明度、内边距、光标、回滚、主题同步与 Starship",
+        subtitle_en: "Switch default terminal and tune font, opacity, padding, cursor, scrollback, theme sync, and Starship",
+        keywords: "appearance-terminal terminal alacritty foot kitty ghostty wezterm konsole starship font opacity padding cursor 终端 终端配置 默认终端",
+    },
     // Domain 2: Wallpapers (6 cards)
     StudioSettingEntry {
         tab: StudioTab::Wallpapers,
@@ -778,11 +799,11 @@ pub(crate) const STUDIO_SETTINGS: &[StudioSettingEntry] = &[
         tab: StudioTab::DisplayInput,
         card_id: "input-fcitx5",
         icon_name: "input-keyboard-symbolic",
-        title_zh: "Fcitx5 输入法诊断与重启",
-        title_en: "Fcitx5 Live Diagnostics & Restart",
-        subtitle_zh: "检测 Fcitx5 进程 PID 与已配置输入方案，支持安全重启与配置",
-        subtitle_en: "Inspect Fcitx5 daemon PID and configured IME profile with safe restart",
-        keywords: "input-fcitx5 fcitx5 ime rime input method restart 输入法 诊断 重启",
+        title_zh: "Fcitx5 输入法一键配置与精细控制中心",
+        title_en: "Fcitx5 Input Method Studio & One-Click Setup",
+        subtitle_zh: "一键安装中文拼音或 Rime，精细调节输入方案、热键、候选框、云拼音与 Wayland 集成",
+        subtitle_en: "One-click install Pinyin or Rime, plus IM ordering, hotkeys, candidate layout, Cloud Pinyin, and Wayland flags",
+        keywords: "input-fcitx5 fcitx5 ime pinyin rime cloud candidate hotkey wayland electron restart 输入法 拼音 候选框 热键 诊断 重启",
     },
     StudioSettingEntry {
         tab: StudioTab::DisplayInput,
@@ -1188,7 +1209,7 @@ pub(crate) const STUDIO_SETTINGS: &[StudioSettingEntry] = &[
         subtitle_en: "Filter system and user journalctl logs by unit, priority, and keyword",
         keywords: "journalctl logs journal error warning syslog 日志 报错",
     },
-    // Domain 8: Packages & Security (10 cards)
+    // Domain 8: Packages & Security (12 cards)
     StudioSettingEntry {
         tab: StudioTab::PackagesSecurity,
         card_id: "pkg-app-store",
@@ -1198,6 +1219,16 @@ pub(crate) const STUDIO_SETTINGS: &[StudioSettingEntry] = &[
         subtitle_zh: "按分类浏览常用 GUI 软件并通过 Polkit 一键安全安装",
         subtitle_en: "Browse curated Arch GUI apps by category and install via Polkit",
         keywords: "pkg-app-store app store install gui software 软件商店 精选软件 安装",
+    },
+    StudioSettingEntry {
+        tab: StudioTab::PackagesSecurity,
+        card_id: "pkg-aur-onboarding",
+        icon_name: "system-software-install-symbolic",
+        title_zh: "AUR 社区软件源助手与镜像配置",
+        title_en: "AUR Helper Onboarding & Config",
+        subtitle_zh: "一键引导安装 paru-bin 或 yay-bin，可视化调节 AUR 镜像与辅助选项",
+        subtitle_en: "One-click install paru-bin or yay-bin and configure AUR mirrors and helper behavior",
+        keywords: "pkg-aur-onboarding aur helper paru paru-bin yay yay-bin aururl mirror config AUR 助手 社区软件源 镜像",
     },
     StudioSettingEntry {
         tab: StudioTab::PackagesSecurity,
@@ -1211,13 +1242,23 @@ pub(crate) const STUDIO_SETTINGS: &[StudioSettingEntry] = &[
     },
     StudioSettingEntry {
         tab: StudioTab::PackagesSecurity,
+        card_id: "pkg-deprecated-migration",
+        icon_name: "view-refresh-symbolic",
+        title_zh: "过期与移出 AUR 软件包迁移助手",
+        title_en: "Deprecated & Orphaned Package Migration",
+        subtitle_zh: "识别已下架、无维护者或过时 AUR 包，推荐替代包并一键终端安全迁移",
+        subtitle_en: "Detect dropped, orphaned, or out-of-date AUR packages and migrate to active replacements",
+        keywords: "pkg-deprecated-migration deprecated orphan dropped out-of-date aur migrate replace 过期包 弃用 移出 迁移 替代包",
+    },
+    StudioSettingEntry {
+        tab: StudioTab::PackagesSecurity,
         card_id: "pkg-mirrorlist",
         icon_name: "emblem-synchronizing-symbolic",
-        title_zh: "Arch 镜像源测速",
-        title_en: "Arch Mirrorlist Speed Benchmarker",
-        subtitle_zh: "异步检测 /etc/pacman.d/mirrorlist 镜像站 RTT 延迟并按最快优先保存",
-        subtitle_en: "Benchmark live RTT latency across /etc/pacman.d/mirrorlist and save fastest-first",
-        keywords: "pkg-mirrorlist arch mirrorlist pacman speed latency rtt benchmark sort server 镜像源 镜像测速 测速 排序 延迟",
+        title_zh: "Arch 地区镜像预设与 Mirrorlist 测速",
+        title_en: "Arch Regional Mirror Presets & Speed Benchmarker",
+        subtitle_zh: "一键加载地区 HTTPS 镜像预设，异步检测 RTT 延迟并按最快优先保存",
+        subtitle_en: "Load regional HTTPS mirror presets, benchmark live RTT latency, and save fastest-first",
+        keywords: "pkg-mirrorlist arch mirrorlist pacman region preset china speed latency rtt benchmark sort server 镜像源 镜像预设 镜像测速 测速 排序 延迟",
     },
     StudioSettingEntry {
         tab: StudioTab::PackagesSecurity,
@@ -1524,8 +1565,12 @@ mod tests {
         }
 
         let expected_wave5_6 = [
+            ("home-onboarding", StudioTab::Home),
             ("home-modes", StudioTab::Home),
             ("appearance-stage-policy", StudioTab::Appearance),
+            ("appearance-terminal", StudioTab::Appearance),
+            ("pkg-aur-onboarding", StudioTab::PackagesSecurity),
+            ("pkg-deprecated-migration", StudioTab::PackagesSecurity),
             ("pkg-flatpak-sandbox", StudioTab::PackagesSecurity),
             ("pkg-live-containers", StudioTab::PackagesSecurity),
             ("pkg-mirrorlist", StudioTab::PackagesSecurity),
@@ -1553,8 +1598,8 @@ mod tests {
 
         assert_eq!(
             STUDIO_SETTINGS.len(),
-            89,
-            "expected full 100% parity (89 unique Studio cards) in STUDIO_SETTINGS"
+            93,
+            "expected full 100% parity (93 unique Studio cards) in STUDIO_SETTINGS"
         );
     }
 

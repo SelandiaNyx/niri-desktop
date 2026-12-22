@@ -94,6 +94,15 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         // Home: Overview dashboard (listed first so an empty query surfaces it on top)
         StaticCardSpec {
             tab: StudioTab::Home,
+            card_id: "home-onboarding",
+            zh: "新手就绪引导清单",
+            en: "Beginner Readiness Checklist",
+            sub_zh: "一站式检查 AUR 助手、镜像源、Fcitx5 输入法、默认终端与过期软件包状态，全部就绪后自动收起",
+            sub_en: "Check AUR helper, mirrorlist, Fcitx5 IME, default terminal, and deprecated packages at a glance",
+            kw: "home-onboarding onboarding readiness checklist beginner setup aur mirror fcitx5 ime terminal deprecated 新手引导 新手就绪 就绪检查 引导清单",
+        },
+        StaticCardSpec {
+            tab: StudioTab::Home,
             card_id: "home-overview",
             zh: "系统总览",
             en: "System Overview",
@@ -237,6 +246,15 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
             sub_en: "Synchronize Niri, GTK 3/4, Qt6/KDE, Alacritty, Fcitx5, btop, cava, mpv, and Fish",
             kw: "niri gtk qt6 kde alacritty fcitx5 btop cava mpv fish sync 同步 终端 输入法",
         },
+        StaticCardSpec {
+            tab: StudioTab::Appearance,
+            card_id: "appearance-terminal",
+            zh: "终端模拟器与命令行环境配置",
+            en: "Terminal Emulator & Shell Studio",
+            sub_zh: "自动发现并切换默认终端（Alacritty / Foot / Kitty / Ghostty / WezTerm），可视化调节字体、透明度、内边距、光标、回滚、主题同步与 Starship",
+            sub_en: "Discover and switch the default terminal (Alacritty / Foot / Kitty / Ghostty / WezTerm) and tune font, opacity, padding, cursor, scrollback, theme sync, and Starship",
+            kw: "appearance-terminal terminal emulator shell alacritty foot kitty ghostty wezterm konsole starship font opacity padding cursor scrollback osc52 mod+return 终端 终端配置 默认终端 字体 透明度 内边距 光标 回滚 提示符",
+        },
         // Domain 2: Wallpapers
         StaticCardSpec {
             tab: StudioTab::Wallpapers,
@@ -341,11 +359,11 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         StaticCardSpec {
             tab: StudioTab::DisplayInput,
             card_id: "input-fcitx5",
-            zh: "Fcitx5 输入法实时诊断与重启",
-            en: "Fcitx5 Live Diagnostics & Safe Restart",
-            sub_zh: "检测 Fcitx5 运行进程 PID 与已配置输入方案，支持安全重启与打开配置工具",
-            sub_en: "Inspect live Fcitx5 daemon PID and ~/.config/fcitx5/profile methods with safe restart and preferences launcher",
-            kw: "fcitx5 ime rime input method restart pid profile 输入法 诊断 重启 配置",
+            zh: "Fcitx5 输入法一键配置与精细控制中心",
+            en: "Fcitx5 Input Method Studio & One-Click Setup",
+            sub_zh: "一键安装并配好中文拼音或 Rime 输入法，独立调节输入法顺序、切换热键、候选框方向、云拼音、主题同步与 Wayland/Electron 集成",
+            sub_en: "One-click install and configure Chinese Pinyin or Rime, plus granular IM ordering, trigger hotkeys, candidate layout, Cloud Pinyin, theme sync, and Wayland/Electron IME flags",
+            kw: "input-fcitx5 fcitx5 ime pinyin rime mozc hangul cloud pinyin fuzzy candidate hotkey classicui wayland electron input method restart pid profile 输入法 拼音 云拼音 模糊音 候选框 热键 诊断 重启 配置",
         },
         StaticCardSpec {
             tab: StudioTab::DisplayInput,
@@ -723,6 +741,15 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         },
         StaticCardSpec {
             tab: StudioTab::PackagesSecurity,
+            card_id: "pkg-aur-onboarding",
+            zh: "AUR 社区软件源助手与镜像配置",
+            en: "AUR Helper Onboarding & Config",
+            sub_zh: "一键引导安装 paru-bin 或 yay-bin，可视化调节 AUR 镜像地址与 BottomUp、SudoLoop、编译后自动清理等行为",
+            sub_en: "One-click install paru-bin or yay-bin and visually configure AUR URL mirrors and helper options (BottomUp, SudoLoop, CleanAfter)",
+            kw: "pkg-aur-onboarding aur helper paru paru-bin yay yay-bin aururl mirror config bottomup sudoloop cleanafter beginner AUR 助手 社区软件源 镜像 安装 配置",
+        },
+        StaticCardSpec {
+            tab: StudioTab::PackagesSecurity,
             card_id: "pkg-repo-search",
             zh: "Arch 仓库与 AUR 实时搜索及安全系统更新",
             en: "Arch Repo / AUR Live Search & Safe System Upgrade",
@@ -732,12 +759,21 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         },
         StaticCardSpec {
             tab: StudioTab::PackagesSecurity,
+            card_id: "pkg-deprecated-migration",
+            zh: "过期与移出 AUR 软件包迁移助手",
+            en: "Deprecated & Orphaned Package Migration",
+            sub_zh: "自动扫描已从 AUR 下架、无维护者或标记过时的外部软件包，推荐官方仓库或活跃替代包并一键终端安全迁移",
+            sub_en: "Detect dropped, orphaned, or out-of-date AUR packages, recommend official or active replacements, and migrate safely in terminal",
+            kw: "pkg-deprecated-migration deprecated orphan dropped out-of-date aur migrate replace antigravity-latest-bin foreign packages 过期包 弃用 移出 迁移 替代包 无维护者 过时",
+        },
+        StaticCardSpec {
+            tab: StudioTab::PackagesSecurity,
             card_id: "pkg-mirrorlist",
-            zh: "Arch 软件源 Mirrorlist 测速与排序",
-            en: "Arch Mirrorlist Speed Benchmarker",
-            sub_zh: "异步检测 /etc/pacman.d/mirrorlist 镜像站 RTT 延迟，按最快优先排序并经 Polkit 备份保存",
-            sub_en: "Benchmark live RTT latency across /etc/pacman.d/mirrorlist mirrors, sort fastest-first, and save via Polkit",
-            kw: "arch mirrorlist pacman speed latency rtt benchmark sort server 镜像源 镜像测速 测速 排序 延迟",
+            zh: "Arch 地区镜像预设与 Mirrorlist 测速排序",
+            en: "Arch Regional Mirror Presets & Speed Benchmarker",
+            sub_zh: "按中国大陆、全球、亚太、欧洲、北美一键加载优质 HTTPS 镜像预设，异步检测 RTT 延迟并经 Polkit 备份保存",
+            sub_en: "Load curated regional HTTPS mirror presets (China, Global, APAC, Europe, North America), benchmark RTT latency, and save via Polkit",
+            kw: "pkg-mirrorlist arch mirrorlist pacman region preset china tuna ustc bfsu speed latency rtt benchmark sort server 镜像源 镜像预设 中国大陆 镜像测速 测速 排序 延迟",
         },
         StaticCardSpec {
             tab: StudioTab::PackagesSecurity,
@@ -1241,6 +1277,17 @@ mod tests {
             // Wave 6 Track C: Resource Monitor Pro
             ("网络吞吐 磁盘读写 iops", "perf-net-disk-io"),
             ("network disk io iops", "perf-net-disk-io"),
+            // All-in-One Studio Beginner Onboarding, Terminal, IME & Deprecated Migration
+            ("新手就绪 引导清单", "home-onboarding"),
+            ("beginner readiness checklist", "home-onboarding"),
+            ("终端配置 alacritty kitty", "appearance-terminal"),
+            ("terminal emulator starship", "appearance-terminal"),
+            ("aur 助手 paru-bin yay-bin", "pkg-aur-onboarding"),
+            ("aur helper onboarding", "pkg-aur-onboarding"),
+            ("过期包 弃用 迁移", "pkg-deprecated-migration"),
+            ("deprecated orphan migrate", "pkg-deprecated-migration"),
+            ("拼音 云拼音 候选框", "input-fcitx5"),
+            ("中国大陆 镜像预设", "pkg-mirrorlist"),
         ] {
             let hits = search_jump_catalog(&catalog, query, 5);
             assert!(

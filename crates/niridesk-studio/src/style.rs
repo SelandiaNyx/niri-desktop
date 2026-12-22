@@ -226,6 +226,11 @@ pub fn generate_studio_css(theme: &ResolvedTheme) -> String {
     };
     let danger_tint = if theme.mode.is_dark() { 18 } else { 10 };
     let badge_tint = if theme.mode.is_dark() { 16 } else { 10 };
+    let badge_card_bg = if theme.mode.is_dark() {
+        "var(--nd-sunken)"
+    } else {
+        "var(--nd-surface-card)"
+    };
     let flash_wash_tint = if theme.mode.is_dark() { 14 } else { 9 };
 
     // Typographic hierarchy anchored to `theme.base_size_px` (`13.5px` default):
@@ -1232,6 +1237,25 @@ menubutton.nd-cpu-menu.active > button {{
   border-color: var(--nd-error);
 }}
 
+/* AA-verified severity pills mixed over `--nd-surface-card` in light mode and `--nd-sunken` in dark mode */
+.nd-badge-warn-card {{
+  background-color: color-mix(in oklab, var(--nd-warning) {badge_tint}%, {badge_card_bg});
+  color: var(--nd-warning);
+  border-color: var(--nd-warning);
+}}
+
+.nd-badge-err-card {{
+  background-color: color-mix(in oklab, var(--nd-error) {badge_tint}%, {badge_card_bg});
+  color: var(--nd-error);
+  border-color: var(--nd-error);
+}}
+
+/* Surface 2B: Deprecated / orphaned package side-by-side comparison row */
+.nd-list > .nd-row.nd-migration-row {{
+  padding: 10px 12px;
+  min-height: 44px;
+}}
+
 /* Borderless inline badge variant used inside pill buttons to prevent pill-inside-pill chrome */
 .nd-badge.nd-badge-inline {{
   background-color: transparent;
@@ -1535,6 +1559,42 @@ button.nd-autofix-trigger,
   padding: 8px 10px;
 }}
 
+/* Surface 1: Studio Home Beginner Readiness Strip */
+.nd-onboarding-strip {{
+  background-color: var(--nd-surface-card);
+  color: var(--nd-ink);
+  border: 1px solid var(--nd-border-strong);
+  border-left: {banner_spine_w}px solid var(--nd-accent);
+  border-radius: {card_r}px;
+  padding: 10px 14px;
+  {motion}
+}}
+
+.nd-onboarding-strip.pending {{
+  background-color: var(--nd-sunken);
+  border-color: var(--nd-border-strong);
+  border-left: {banner_spine_w}px solid var(--nd-border-strong);
+}}
+
+.nd-onboarding-strip.ok {{
+  background-color: color-mix(in oklab, var(--nd-success) {badge_tint}%, var(--nd-surface-high));
+  border-color: var(--nd-success);
+  border-left: {banner_spine_w}px solid var(--nd-success);
+}}
+
+.nd-onboarding-strip.collapsed {{
+  padding: 6px 14px;
+  min-height: 22px;
+}}
+
+.nd-onboarding-strip.jump-flash {{
+  background-color: color-mix(in oklab, var(--nd-accent) {flash_wash_tint}%, var(--nd-surface-high));
+  border-color: var(--nd-accent);
+  outline: 2px solid var(--nd-accent);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--nd-accent) 22%, transparent);
+}}
+
 /* Home Overview: tactile quick-control tiles & launchpad cards */
 button.nd-quick-tile,
 button.nd-launch-card {{
@@ -1703,6 +1763,34 @@ button.nd-preview-pill-btn:active {{
   background-color: var(--nd-sunken);
   {press_scale}
 }}
+
+/* Surface 4: Recessed Miniature Terminal Preview Container */
+.nd-terminal-preview {{
+  background-color: var(--nd-sunken);
+  color: var(--nd-ink);
+  border: 1px solid var(--nd-border-strong);
+  border-radius: {card_r}px;
+  padding: 0;
+}}
+
+.nd-terminal-preview-bar {{
+  background-color: var(--nd-surface-low);
+  color: var(--nd-ink-muted);
+  border-bottom: 1px solid var(--nd-border-subtle);
+  border-top-left-radius: {card_r}px;
+  border-top-right-radius: {card_r}px;
+  padding: 5px 10px;
+  font-size: {badge_px}px;
+  font-weight: 600;
+}}
+
+.nd-terminal-preview-body {{
+  background-color: transparent;
+  color: var(--nd-ink);
+  padding: 10px 12px;
+  font-family: "{mono}", "{cjk}", monospace;
+  font-feature-settings: "tnum" 1, "zero" 1;
+}}
 "#,
         nav_badge_r = nav_badge_r,
         nav_sky_bg = nav_sky_bg,
@@ -1724,6 +1812,7 @@ button.nd-preview-pill-btn:active {{
         code_px = code_px,
         danger_tint = danger_tint,
         badge_tint = badge_tint,
+        badge_card_bg = badge_card_bg,
         flash_wash_tint = flash_wash_tint,
         modal_scrim = modal_scrim,
         revert_scrim = revert_scrim,
@@ -1836,6 +1925,13 @@ mod tests {
                         ".nd-home-header",
                         ".nd-rail-status-line",
                         ".nd-header-icon-btn",
+                        ".nd-onboarding-strip",
+                        ".nd-badge-warn-card",
+                        ".nd-badge-err-card",
+                        ".nd-terminal-preview",
+                        ".nd-terminal-preview-bar",
+                        ".nd-terminal-preview-body",
+                        ".nd-migration-row",
                     ] {
                         assert!(css.contains(cls), "missing {cls} in {}", preset.id);
                     }
