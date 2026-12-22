@@ -44,14 +44,21 @@ use crate::wayland_bridge::{apply_empty_input_region, install_click_through_guar
 const TOOLTIP_SHOW_DELAY_MS: u64 = 200;
 /// Warm window after a tooltip was recently active: moving to a neighboring icon updates instantly (`<= 40ms`).
 const TOOLTIP_WARM_WINDOW: Duration = Duration::from_millis(800);
-/// Gap between the optical rail edge and the tooltip pill (`px`).
-const TOOLTIP_RAIL_GAP_PX: i32 = 8;
+/// Gap between the optical rail's exclusive zone edge and the tooltip pill (`px`).
+///
+/// IMPORTANT: Because `niridesk-rail-tooltip` uses `Layer::Overlay` with `exclusive_zone = 0`,
+/// Niri already offsets it past `niridesk-stage-rail`'s exclusive zone (`rail_w + margin`), just
+/// like `niridesk-tray-menu` (`sni_tray_ui.rs`). Never add `rail_w` again here.
+const TOOLTIP_RAIL_GAP_PX: i32 = 6;
 /// Screen-edge safety margin preventing clipping at monitor corners (`px`).
 const TOOLTIP_EDGE_CLAMP_PX: i32 = 8;
+/// Maximum logical width of a 2-line tooltip card before ellipsization clamps it (`px`).
+const TOOLTIP_MAX_WIDTH_PX: i32 = 520;
 
 /// Lightweight click-through 2-line semantic hover tooltip surface paired with `niridesk-stage --role full`.
 pub struct RailTooltipSurface {
     pub window: gtk4::ApplicationWindow,
+    pill: gtk4::Box,
     primary_label: gtk4::Label,
     tech_id_badge: gtk4::Label,
     secondary_label: gtk4::Label,
@@ -66,6 +73,7 @@ impl RailTooltipSurface {
     pub fn new(app: &gtk4::Application) -> Self {
         let window = gtk4::ApplicationWindow::new(app);
         window.set_title(Some("NiriDesk Rail Tooltip"));
+        window.set_resizable(false);
         init_layer_window(
             &window,
             "niridesk-rail-tooltip",
@@ -125,6 +133,7 @@ impl RailTooltipSurface {
 
         Self {
             window,
+            pill,
             primary_label,
             tech_id_badge,
             secondary_label,
@@ -178,12 +187,6 @@ impl RailTooltipSurface {
         };
 
         let edge = model.snapshot.rail_edge;
-        let rail_cross = if edge.is_vertical() {
-            i32::from(model.theme.geometry.rail_width_px).clamp(44, 56)
-        } else {
-            44
-        };
-        let rail_margin = i32::from(model.theme.geometry.island_margin_px).clamp(6, 10);
 
         let is_warm = self.visible_now.get()
             || self
@@ -195,7 +198,7 @@ impl RailTooltipSurface {
             if let Some(src) = self.pending_timer.borrow_mut().take() {
                 src.remove();
             }
-            self.present_with_copy(&copy, edge, rail_cross, rail_margin, anchor_x, anchor_y);
+            self.present_with_copy(&copy, edge, anchor_x, anchor_y);
             return;
         }
 
@@ -206,6 +209,7 @@ impl RailTooltipSurface {
         self.hover_gen.set(next_gen);
 
         let win = self.window.clone();
+        let pill = self.pill.clone();
         let primary_lbl = self.primary_label.clone();
         let tech_lbl = self.tech_id_badge.clone();
         let secondary_lbl = self.secondary_label.clone();
@@ -223,14 +227,13 @@ impl RailTooltipSurface {
                 }
                 apply_tooltip_presentation(
                     &win,
+                    &pill,
                     &primary_lbl,
                     &tech_lbl,
                     &secondary_lbl,
                     &edge_ref,
                     &copy,
                     edge,
-                    rail_cross,
-                    rail_margin,
                     anchor_x,
                     anchor_y,
                 );
@@ -244,21 +247,18 @@ impl RailTooltipSurface {
         &self,
         copy: &RailTooltipCopy,
         edge: DockEdge,
-        rail_cross: i32,
-        rail_margin: i32,
         anchor_x: i32,
         anchor_y: i32,
     ) {
         apply_tooltip_presentation(
             &self.window,
+            &self.pill,
             &self.primary_label,
             &self.tech_id_badge,
             &self.secondary_label,
             &self.last_edge,
             copy,
             edge,
-            rail_cross,
-            rail_margin,
             anchor_x,
             anchor_y,
         );
@@ -270,14 +270,13 @@ impl RailTooltipSurface {
 #[allow(clippy::too_many_arguments)]
 fn apply_tooltip_presentation(
     win: &gtk4::ApplicationWindow,
+    pill: &gtk4::Box,
     primary_label: &gtk4::Label,
     tech_id_badge: &gtk4::Label,
     secondary_label: &gtk4::Label,
     last_edge: &Rc<Cell<DockEdge>>,
     copy: &RailTooltipCopy,
     edge: DockEdge,
-    rail_cross: i32,
-    rail_margin: i32,
     anchor_x: i32,
     anchor_y: i32,
 ) {
@@ -296,10 +295,6 @@ fn apply_tooltip_presentation(
         secondary_label.set_text("");
         secondary_label.set_visible(false);
     }
-    // Reset any cached Layer-Shell surface bounds so shrinking from a 2-line wide card to a
-    // 1-line compact pill on warm hover glide never leaves stale transparent padding behind.
-    win.set_default_size(1, 1);
-    win.queue_resize();
 
     let (mon_w, mon_h) = gdk4::Display::default()
         .and_then(|d| resolve_primary_gdk_monitor(&d))
@@ -309,18 +304,36 @@ fn apply_tooltip_presentation(
         })
         .unwrap_or((1920, 1080));
 
-    let est_w = estimate_tooltip_width_px_rich(copy);
-    let est_h = if copy.secondary.is_some() { 48 } else { 30 };
+    // Measure the REAL Pango/GTK4 natural dimensions of `pill` (never pass `set_default_size(1, 1)`
+    // because ellipsized labels report a ~14px `"…"` minimum width and would collapse to `"..."`!).
+    // Pairing `set_resizable(false)` with explicit measured natural size both displays full text
+    // cleanly AND shrinks the Layer-Shell surface immediately when gliding from wide to compact tips.
+    let max_w = (mon_w - 2 * TOOLTIP_EDGE_CLAMP_PX).clamp(84, TOOLTIP_MAX_WIDTH_PX);
+    let (_, nat_w, _, _) = pill.measure(gtk4::Orientation::Horizontal, -1);
+    let measured_w = if nat_w > 0 {
+        nat_w.clamp(64, max_w)
+    } else {
+        estimate_tooltip_width_px_rich(copy).clamp(64, max_w)
+    };
+    let (_, nat_h, _, _) = pill.measure(gtk4::Orientation::Vertical, measured_w);
+    let measured_h = if nat_h > 0 {
+        nat_h.clamp(26, 120)
+    } else if copy.secondary.is_some() {
+        48
+    } else {
+        30
+    };
+    win.set_default_size(measured_w, measured_h);
+    win.queue_resize();
+
     let (cross_margin, major_margin) = compute_tooltip_margins(
         edge,
-        rail_cross,
-        rail_margin,
         anchor_x,
         anchor_y,
         mon_w,
         mon_h,
-        est_w,
-        est_h,
+        measured_w,
+        measured_h,
     );
 
     if gtk4_layer_shell::is_supported() {
@@ -416,26 +429,26 @@ pub(crate) fn format_gtk4_fallback_tooltip(copy: &RailTooltipCopy) -> String {
 }
 
 /// Compute `(cross_edge_margin, major_axis_margin)` clamped safely within monitor bounds.
-#[allow(clippy::too_many_arguments)]
+///
+/// `cross_edge_margin` is strictly [`TOOLTIP_RAIL_GAP_PX`] (`6px`) because `exclusive_zone = 0`
+/// already places the `Layer::Overlay` surface right outside `niridesk-stage-rail`'s exclusive zone.
 pub(crate) fn compute_tooltip_margins(
     edge: DockEdge,
-    rail_cross: i32,
-    rail_margin: i32,
     anchor_x: i32,
     anchor_y: i32,
     monitor_w: i32,
     monitor_h: i32,
-    est_w: i32,
-    est_h: i32,
+    pill_w: i32,
+    pill_h: i32,
 ) -> (i32, i32) {
-    let cross_margin = (rail_cross + rail_margin + TOOLTIP_RAIL_GAP_PX).max(12);
+    let cross_margin = TOOLTIP_RAIL_GAP_PX;
     let major_margin = if edge.is_horizontal() {
-        let raw = anchor_x - est_w / 2;
-        let max_left = (monitor_w - est_w - TOOLTIP_EDGE_CLAMP_PX).max(TOOLTIP_EDGE_CLAMP_PX);
+        let raw = anchor_x - pill_w / 2;
+        let max_left = (monitor_w - pill_w - TOOLTIP_EDGE_CLAMP_PX).max(TOOLTIP_EDGE_CLAMP_PX);
         raw.clamp(TOOLTIP_EDGE_CLAMP_PX, max_left)
     } else {
-        let raw = anchor_y - est_h / 2;
-        let max_top = (monitor_h - est_h - TOOLTIP_EDGE_CLAMP_PX).max(TOOLTIP_EDGE_CLAMP_PX);
+        let raw = anchor_y - pill_h / 2;
+        let max_top = (monitor_h - pill_h - TOOLTIP_EDGE_CLAMP_PX).max(TOOLTIP_EDGE_CLAMP_PX);
         raw.clamp(TOOLTIP_EDGE_CLAMP_PX, max_top)
     };
     (cross_margin, major_margin)
@@ -1208,22 +1221,28 @@ mod tests {
 
     #[test]
     fn tooltip_margins_clamp_cleanly_across_all_4_edges() {
-        // Top bar left edge clamp
+        // Top bar left edge clamp (cross_margin = 6px because exclusive_zone = 0 already clears rail)
         let (top_m, left_m) =
-            compute_tooltip_margins(DockEdge::Top, 44, 8, 12, 22, 1920, 1080, 200, 30);
-        assert_eq!(top_m, 60);
+            compute_tooltip_margins(DockEdge::Top, 12, 22, 1920, 1080, 200, 48);
+        assert_eq!(top_m, TOOLTIP_RAIL_GAP_PX);
         assert_eq!(left_m, TOOLTIP_EDGE_CLAMP_PX);
+
+        // Top bar centered under icon
+        let (top_center, center_left) =
+            compute_tooltip_margins(DockEdge::Top, 300, 22, 1920, 1080, 200, 48);
+        assert_eq!(top_center, TOOLTIP_RAIL_GAP_PX);
+        assert_eq!(center_left, 200);
 
         // Top bar right edge clamp
         let (_, right_clamped) =
-            compute_tooltip_margins(DockEdge::Top, 44, 8, 1910, 22, 1920, 1080, 200, 30);
+            compute_tooltip_margins(DockEdge::Top, 1910, 22, 1920, 1080, 200, 48);
         assert_eq!(right_clamped, 1920 - 200 - TOOLTIP_EDGE_CLAMP_PX);
 
         // Left vertical rail bottom clamp
         let (left_cross, bot_clamped) =
-            compute_tooltip_margins(DockEdge::Left, 48, 8, 24, 1075, 1920, 1080, 200, 30);
-        assert_eq!(left_cross, 64);
-        assert_eq!(bot_clamped, 1080 - 30 - TOOLTIP_EDGE_CLAMP_PX);
+            compute_tooltip_margins(DockEdge::Left, 24, 1075, 1920, 1080, 200, 48);
+        assert_eq!(left_cross, TOOLTIP_RAIL_GAP_PX);
+        assert_eq!(bot_clamped, 1080 - 48 - TOOLTIP_EDGE_CLAMP_PX);
     }
 
     #[test]
@@ -1554,6 +1573,7 @@ mod tests {
             let surface = RailTooltipSurface::new(&app);
 
             assert!(!surface.window.can_target());
+            assert!(!surface.window.is_resizable());
             assert!(surface.primary_label.has_css_class("nd-rail-tooltip-primary"));
             assert!(surface.tech_id_badge.has_css_class("nd-rail-tooltip-tech-id"));
             assert!(surface.secondary_label.has_css_class("nd-rail-tooltip-secondary"));
@@ -1563,44 +1583,59 @@ mod tests {
             let copy = RailTooltipCopy::new(
                 "Fcitx5 输入法",
                 Some("fcitx5".into()),
-                Some("左键打开 · 右键菜单".into()),
+                Some("键盘 - 英语（美国） · 左键打开 · 右键菜单".into()),
             );
             apply_tooltip_presentation(
                 &surface.window,
+                &surface.pill,
                 &surface.primary_label,
                 &surface.tech_id_badge,
                 &surface.secondary_label,
                 &surface.last_edge,
                 &copy,
                 DockEdge::Top,
-                44,
-                8,
                 320,
                 24,
             );
             assert_eq!(surface.primary_label.text().as_str(), "Fcitx5 输入法");
             assert_eq!(surface.tech_id_badge.text().as_str(), "fcitx5");
             assert!(surface.tech_id_badge.property::<bool>("visible"));
-            assert_eq!(surface.secondary_label.text().as_str(), "左键打开 · 右键菜单");
+            assert_eq!(
+                surface.secondary_label.text().as_str(),
+                "键盘 - 英语（美国） · 左键打开 · 右键菜单"
+            );
             assert!(surface.secondary_label.property::<bool>("visible"));
 
-            // Gliding to a primary-only item hides tech_id and secondary cleanly.
-            let compact = RailTooltipCopy::new("AI 智能助手 (Mod+A)", None, None);
+            // Regression guard: window default size MUST reflect full measured natural width,
+            // never collapsing ellipsized labels to `(1, 1)` / `"..."`.
+            let (wide_w, wide_h) = surface.window.default_size();
+            assert!(
+                wide_w >= 140,
+                "expected readable 2-line tooltip width >= 140px (not collapsed ellipsis), got {wide_w}px"
+            );
+            assert!(wide_h >= 26, "expected readable 2-line tooltip height, got {wide_h}px");
+
+            // Gliding to a compact primary-only item hides tech_id & secondary and shrinks cleanly.
+            let compact = RailTooltipCopy::new("AI 助手", None, None);
             apply_tooltip_presentation(
                 &surface.window,
+                &surface.pill,
                 &surface.primary_label,
                 &surface.tech_id_badge,
                 &surface.secondary_label,
                 &surface.last_edge,
                 &compact,
                 DockEdge::Top,
-                44,
-                8,
                 480,
                 24,
             );
             assert!(!surface.tech_id_badge.property::<bool>("visible"));
             assert!(!surface.secondary_label.property::<bool>("visible"));
+            let (compact_w, _) = surface.window.default_size();
+            assert!(
+                compact_w >= 64 && compact_w < wide_w,
+                "expected compact tooltip ({compact_w}px) to shrink cleanly below wide tooltip ({wide_w}px)"
+            );
             surface.hide_immediately();
         });
     }
