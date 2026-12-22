@@ -7,8 +7,10 @@
 //!   spawning (`launch_spec.rs`), or `.desktop` autostart toggling (`autostart.rs`).
 //! - **Safety & isolation invariants**: Bounds individual `.desktop` reads to `256 KiB`, limits
 //!   directory traversal depth to `4`, tracks canonicalized directories in `visited_dirs` to break
-//!   symlink cycles, ignores broken symlinks, and stops INI parsing before `[Desktop Action ...]`
-//!   sections so secondary actions never overwrite primary `Name=` / `Exec=` keys.
+//!   symlink cycles, ignores broken symlinks, stops INI parsing before `[Desktop Action ...]`
+//!   sections so secondary actions never overwrite primary `Name=` / `Exec=` keys, and folds
+//!   renamed/shadowed duplicate `.desktop` entries deterministically without merging distinct
+//!   installations (e.g., native vs. Flatpak or distinct CLI profiles).
 
 use std::collections::{HashMap, HashSet};
 use std::env;
@@ -108,35 +110,222 @@ pub fn xdg_application_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// Scan all XDG application directories, deduplicating by `desktop_id` with user overrides winning.
+/// Scan all XDG application directories, deduplicating by `desktop_id` and folding renamed/shadowed
+/// semantic duplicates deterministically with user overrides winning.
 pub fn scan_desktop_apps() -> Vec<DesktopAppEntry> {
     scan_desktop_apps_in(&xdg_application_dirs())
 }
 
+/// Normalize `argv[0]` to a canonical executable path when resolvable on disk (or via `PATH`),
+/// ensuring `/bin/foo`, `/usr/bin/foo`, and `foo` resolve identically while never collapsing
+/// distinct binaries like `/usr/bin/firefox` vs. `/usr/bin/flatpak` or `/opt/a/run` vs. `/opt/b/run`.
+fn normalize_exec_bin(cmd: &str, search_path: Option<&str>) -> String {
+    if cmd.contains('/') {
+        let p = Path::new(cmd);
+        if let Ok(canon) = fs::canonicalize(p) {
+            return canon.to_string_lossy().into_owned();
+        }
+        return cmd.to_string();
+    }
+    if let Some(paths) = search_path {
+        for dir in env::split_paths(paths) {
+            let cand = dir.join(cmd);
+            if is_executable_regular_file(&cand) {
+                let resolved = fs::canonicalize(&cand).unwrap_or(cand);
+                return resolved.to_string_lossy().into_owned();
+            }
+        }
+    }
+    cmd.to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ExactExecDupKey {
+    name_en: String,
+    name_zh: Option<String>,
+    exec_norm: Vec<String>,
+    terminal: bool,
+    working_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct RenamedShadowDupKey {
+    name_en: String,
+    name_zh: Option<String>,
+    exec_bin: String,
+    icon: String,
+    startup_wm_class: String,
+    terminal: bool,
+    working_dir: Option<PathBuf>,
+}
+
+struct ScannedCandidate {
+    root_idx: usize,
+    backed_by_lower_root: bool,
+    entry: DesktopAppEntry,
+}
+
+fn candidate_rank(c: &ScannedCandidate) -> (std::cmp::Reverse<usize>, bool, u8, std::cmp::Reverse<usize>, std::cmp::Reverse<&str>) {
+    let e = &c.entry;
+    let richness = u8::from(e.icon.is_some())
+        + u8::from(e.startup_wm_class.is_some())
+        + u8::from(e.name_zh.is_some())
+        + u8::from(e.comment_en.is_some())
+        + u8::from(!e.categories.is_empty());
+    (
+        std::cmp::Reverse(c.root_idx),
+        c.backed_by_lower_root,
+        richness,
+        std::cmp::Reverse(e.desktop_id.len()),
+        std::cmp::Reverse(e.desktop_id.as_str()),
+    )
+}
+
+fn exact_exec_dup_key(entry: &DesktopAppEntry, search_path: Option<&str>) -> ExactExecDupKey {
+    let mut exec_norm = Vec::with_capacity(entry.exec_argv.len());
+    if let Some((first, rest)) = entry.exec_argv.split_first() {
+        exec_norm.push(normalize_exec_bin(first, search_path));
+        exec_norm.extend(rest.iter().cloned());
+    }
+    ExactExecDupKey {
+        name_en: entry.name_en.trim().to_ascii_lowercase(),
+        name_zh: entry
+            .name_zh
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty()),
+        exec_norm,
+        terminal: entry.terminal,
+        working_dir: entry.working_dir.clone(),
+    }
+}
+
+fn renamed_shadow_dup_key(
+    entry: &DesktopAppEntry,
+    search_path: Option<&str>,
+) -> Option<RenamedShadowDupKey> {
+    let first = entry.exec_argv.first()?;
+    let icon = entry.icon.as_deref()?.trim();
+    let wm = entry.startup_wm_class.as_deref()?.trim();
+    if icon.is_empty() || wm.is_empty() {
+        return None;
+    }
+    Some(RenamedShadowDupKey {
+        name_en: entry.name_en.trim().to_ascii_lowercase(),
+        name_zh: entry
+            .name_zh
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty()),
+        exec_bin: normalize_exec_bin(first, search_path),
+        icon: icon.to_ascii_lowercase(),
+        startup_wm_class: wm.to_ascii_lowercase(),
+        terminal: entry.terminal,
+        working_dir: entry.working_dir.clone(),
+    })
+}
+
 /// Scan an explicit list of `.desktop` search roots in override priority order.
 pub fn scan_desktop_apps_in(search_dirs: &[PathBuf]) -> Vec<DesktopAppEntry> {
-    let mut seen_ids: HashSet<String> = HashSet::new();
-    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
-    let mut apps = Vec::new();
+    let env_path = env::var_os("PATH");
+    let search_path = env_path.as_ref().and_then(|p| p.to_str());
 
-    for root in search_dirs {
-        if !root.is_dir() {
-            continue;
-        }
+    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut per_root_files: Vec<Vec<(String, PathBuf)>> = Vec::with_capacity(search_dirs.len());
+    let mut id_max_root: HashMap<String, usize> = HashMap::new();
+
+    for (root_idx, root) in search_dirs.iter().enumerate() {
         let mut files = Vec::new();
-        collect_desktop_files(root, root, 0, &mut visited_dirs, &mut files);
+        if root.is_dir() {
+            collect_desktop_files(root, root, 0, &mut visited_dirs, &mut files);
+            // Sort deterministically so filesystem hash order never picks random duplicate winners.
+            files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            for (desktop_id, _) in &files {
+                id_max_root
+                    .entry(desktop_id.clone())
+                    .and_modify(|max_idx| *max_idx = (*max_idx).max(root_idx))
+                    .or_insert(root_idx);
+            }
+        }
+        per_root_files.push(files);
+    }
+
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut candidates: Vec<ScannedCandidate> = Vec::new();
+
+    for (root_idx, files) in per_root_files.into_iter().enumerate() {
         for (desktop_id, path) in files {
+            // Preserve exact XDG `desktop_id` shadowing (including `Hidden=true`/`NoDisplay=true`).
             if !seen_ids.insert(desktop_id.clone()) {
                 continue;
             }
             if let Some(content) = read_bounded_desktop_file(&path)
-                && let Some(entry) = parse_desktop_entry_str(&desktop_id, &path, &content)
+                && let Some(entry) = parse_desktop_entry_with_path(
+                    &desktop_id,
+                    &path,
+                    &content,
+                    search_path,
+                )
             {
-                apps.push(entry);
+                let backed_by_lower_root = id_max_root
+                    .get(&desktop_id)
+                    .is_some_and(|&max_idx| max_idx > root_idx);
+                candidates.push(ScannedCandidate {
+                    root_idx,
+                    backed_by_lower_root,
+                    entry,
+                });
             }
         }
     }
 
+    // Fold semantic duplicates deterministically:
+    // 1. Exact duplicate `(name, normalized exec_argv, terminal, working_dir)` (e.g. legacy
+    //    orphaned shadow `antigravity.desktop` alongside active `antigravity-app.desktop`).
+    // 2. Renamed-ID duplicate sharing `(name, normalized argv[0], icon, StartupWMClass, terminal,
+    //    working_dir)` (e.g. user override with extra flags after upstream renamed `.desktop` ID).
+    // Distinct apps (native vs. Flatpak, separate CLI profiles without matching WMClass/Name,
+    // Waydroid sub-apps, Steam games) have distinct keys and are never merged.
+    let mut kept: Vec<Option<ScannedCandidate>> = Vec::with_capacity(candidates.len());
+    let mut by_exact: HashMap<ExactExecDupKey, usize> = HashMap::new();
+    let mut by_renamed: HashMap<RenamedShadowDupKey, usize> = HashMap::new();
+
+    for cand in candidates {
+        let exact_key = exact_exec_dup_key(&cand.entry, search_path);
+        let renamed_key = renamed_shadow_dup_key(&cand.entry, search_path);
+
+        let existing_idx = by_exact.get(&exact_key).copied().or_else(|| {
+            renamed_key
+                .as_ref()
+                .and_then(|rk| by_renamed.get(rk).copied())
+        });
+
+        if let Some(idx) = existing_idx {
+            let replace = kept[idx]
+                .as_ref()
+                .is_none_or(|prev| candidate_rank(&cand) > candidate_rank(prev));
+            if replace {
+                kept[idx] = Some(cand);
+            }
+            by_exact.entry(exact_key).or_insert(idx);
+            if let Some(rk) = renamed_key {
+                by_renamed.entry(rk).or_insert(idx);
+            }
+        } else {
+            let idx = kept.len();
+            kept.push(Some(cand));
+            by_exact.insert(exact_key, idx);
+            if let Some(rk) = renamed_key {
+                by_renamed.insert(rk, idx);
+            }
+        }
+    }
+
+    let mut apps: Vec<DesktopAppEntry> = kept
+        .into_iter()
+        .flatten()
+        .map(|c| c.entry)
+        .collect();
     apps.sort_by_cached_key(|a| a.name_en.to_lowercase());
     apps
 }

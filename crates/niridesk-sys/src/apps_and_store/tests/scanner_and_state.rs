@@ -171,6 +171,110 @@ fn desktop_scanner_survives_symlink_cycles_broken_links_and_oversized_files() {
 }
 
 #[test]
+fn desktop_scanner_folds_renamed_shadows_while_preserving_distinct_apps() {
+    let tmp = TempTestDir::new("niridesk-desktop-semantic-dedup");
+    let user_dir = tmp.path().join("user");
+    let sys_dir = tmp.path().join("sys");
+    fs::create_dir_all(&user_dir).unwrap();
+    fs::create_dir_all(&sys_dir).unwrap();
+
+    // 1. Same-root duplicate: stale orphan `antigravity.desktop` + active backed `antigravity-app.desktop`.
+    let shadow_entry = "\
+[Desktop Entry]
+Type=Application
+Name=Antigravity
+Comment=Experience liftoff
+Exec=/usr/bin/antigravity --remote-debugging-port=0 %U
+Icon=antigravity
+StartupWMClass=Antigravity
+";
+    fs::write(user_dir.join("antigravity.desktop"), shadow_entry).unwrap();
+    fs::write(user_dir.join("antigravity-app.desktop"), shadow_entry).unwrap();
+    fs::write(
+        sys_dir.join("antigravity-app.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Antigravity\nExec=/usr/bin/antigravity %U\nIcon=antigravity\nStartupWMClass=Antigravity\n",
+    )
+    .unwrap();
+
+    // 2. Cross-root renamed user override with extra flags beats system entry without duplicating.
+    fs::write(
+        user_dir.join("code-legacy.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Code\nExec=/usr/bin/code --enable-wayland-ime %F\nIcon=code\nStartupWMClass=Code\n",
+    )
+    .unwrap();
+    fs::write(
+        sys_dir.join("visual-studio-code.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Code\nExec=/usr/bin/code %F\nIcon=code\nStartupWMClass=Code\n",
+    )
+    .unwrap();
+
+    // 3. Native vs. Flatpak with identical display Name MUST remain distinct (different binaries).
+    fs::write(
+        sys_dir.join("firefox.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Firefox\nExec=/usr/bin/firefox %u\nIcon=firefox\nStartupWMClass=firefox\n",
+    )
+    .unwrap();
+    fs::write(
+        sys_dir.join("org.mozilla.firefox.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Firefox\nExec=/usr/bin/flatpak run org.mozilla.firefox %u\nIcon=org.mozilla.firefox\nStartupWMClass=firefox\n",
+    )
+    .unwrap();
+
+    // 4. Same binary without StartupWMClass but distinct profile flags MUST remain distinct.
+    fs::write(
+        sys_dir.join("tool-a.desktop"),
+        "[Desktop Entry]\nType=Application\nName=MyTool\nExec=/usr/bin/mytool --profile a\n",
+    )
+    .unwrap();
+    fs::write(
+        sys_dir.join("tool-b.desktop"),
+        "[Desktop Entry]\nType=Application\nName=MyTool\nExec=/usr/bin/mytool --profile b\n",
+    )
+    .unwrap();
+
+    // 5. User NoDisplay=true still hides exact matching system desktop_id.
+    fs::write(
+        user_dir.join("hidden-app.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Hidden\nExec=/usr/bin/hidden\nNoDisplay=true\n",
+    )
+    .unwrap();
+    fs::write(
+        sys_dir.join("hidden-app.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Hidden\nExec=/usr/bin/hidden\n",
+    )
+    .unwrap();
+
+    let apps = scan_desktop_apps_in(&[user_dir, sys_dir]);
+
+    let ag: Vec<_> = apps.iter().filter(|a| a.name_en == "Antigravity").collect();
+    assert_eq!(ag.len(), 1, "Antigravity shadow duplicate must fold to 1");
+    assert_eq!(
+        ag[0].desktop_id, "antigravity-app.desktop",
+        "backed system desktop_id must win over orphaned shadow"
+    );
+    assert!(
+        ag[0].exec_argv.iter().any(|arg| arg == "--remote-debugging-port=0"),
+        "user override Exec flags must be preserved"
+    );
+
+    let code: Vec<_> = apps.iter().filter(|a| a.name_en == "Code").collect();
+    assert_eq!(code.len(), 1, "renamed user override must fold with system entry");
+    assert_eq!(code[0].desktop_id, "code-legacy.desktop");
+    assert!(code[0].exec_argv.iter().any(|arg| arg == "--enable-wayland-ime"));
+
+    let ff: Vec<_> = apps.iter().filter(|a| a.name_en == "Firefox").collect();
+    assert_eq!(ff.len(), 2, "native and Flatpak installs must stay separate");
+
+    let tools: Vec<_> = apps.iter().filter(|a| a.name_en == "MyTool").collect();
+    assert_eq!(tools.len(), 2, "distinct CLI profiles must stay separate");
+
+    assert!(
+        !apps.iter().any(|a| a.desktop_id == "hidden-app.desktop"),
+        "user NoDisplay=true must continue suppressing system entry"
+    );
+}
+
+#[test]
 fn omni_ray_sqlite_clipboard_and_notification_pruning_roundtrip() {
     let tmp = TempTestDir::new("niridesk-omni-sqlite-roundtrip");
     let db_path = tmp.path().join("state.db");
