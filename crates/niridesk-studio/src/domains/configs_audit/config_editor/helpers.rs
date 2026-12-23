@@ -1,0 +1,343 @@
+//! Category labels, gating predicates, undo error classifier, live reload runner,
+//! and discard confirmation helper for `configs_audit::config_editor`.
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::Duration;
+
+use gtk4::prelude::*;
+use libadwaita::prelude::*;
+use niridesk_design::tr;
+use niridesk_ipc::UiLocale;
+use niridesk_sys::{ConfigCategory, NiriAction, SystemOpsError};
+
+pub(in crate::domains::configs_audit) fn category_label(cat: ConfigCategory, loc: UiLocale) -> &'static str {
+    match (cat, loc) {
+        (ConfigCategory::NiriModules, UiLocale::ZhCn) => "Niri 模块配置",
+        (ConfigCategory::DesktopApps, UiLocale::ZhCn) => "桌面应用配置",
+        (ConfigCategory::ReadOnlySystemEtc, UiLocale::ZhCn) => "系统底层配置 /etc",
+        (ConfigCategory::NiriModules, UiLocale::EnUs) => "Niri Modules",
+        (ConfigCategory::DesktopApps, UiLocale::EnUs) => "Desktop Configs",
+        (ConfigCategory::ReadOnlySystemEtc, UiLocale::EnUs) => "System /etc Configs",
+    }
+}
+
+pub(in crate::domains::configs_audit) fn format_count_badge(count: usize, loc: UiLocale) -> String {
+    if loc.is_zh() {
+        format!("{count} 项")
+    } else {
+        format!("{count} Items")
+    }
+}
+
+pub(super) fn format_backup_count_badge(count: usize, loc: UiLocale) -> String {
+    if loc.is_zh() {
+        format!("{count} 份备份")
+    } else {
+        format!("{count} Backups")
+    }
+}
+
+/// Gate async editor callbacks so stale responses from an earlier file or reload generation can
+/// never overwrite the active buffer or re-enable buttons on a different (e.g. read-only) file.
+pub(super) fn should_apply_async_editor_result(
+    current_gen: u64,
+    target_gen: u64,
+    current_spec_id: Option<&str>,
+    target_spec_id: &str,
+) -> bool {
+    current_gen == target_gen && current_spec_id == Some(target_spec_id)
+}
+
+pub(super) fn can_edit_editor_buffer(
+    entry_read_only: bool,
+    global_read_only: bool,
+    load_failed: bool,
+    mutation_busy: bool,
+) -> bool {
+    !entry_read_only && !global_read_only && !load_failed && !mutation_busy
+}
+
+pub(super) fn can_save_editor_buffer(
+    entry_read_only: bool,
+    global_read_only: bool,
+    load_failed: bool,
+    mutation_busy: bool,
+) -> bool {
+    !entry_read_only && !global_read_only && !load_failed && !mutation_busy
+}
+
+pub(super) fn can_validate_editor_buffer(
+    entry_read_only: bool,
+    load_failed: bool,
+    mutation_busy: bool,
+) -> bool {
+    !entry_read_only && !load_failed && !mutation_busy
+}
+
+pub(super) fn can_undo_editor_buffer(
+    entry_read_only: bool,
+    global_read_only: bool,
+    load_failed: bool,
+    mutation_busy: bool,
+    backup_count: usize,
+) -> bool {
+    !entry_read_only && !global_read_only && !load_failed && !mutation_busy && backup_count > 0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UndoErrorKind {
+    CancelledOrDenied,
+    NoBackup,
+    Other,
+}
+
+pub(super) fn classify_undo_error(err: &SystemOpsError) -> UndoErrorKind {
+    match err {
+        SystemOpsError::PermissionDenied(_) => UndoErrorKind::CancelledOrDenied,
+        SystemOpsError::Validation(msg) if msg.contains("no saved backup") => {
+            UndoErrorKind::NoBackup
+        }
+        _ => UndoErrorKind::Other,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum LiveReloadOutcome {
+    NotApplicable,
+    Succeeded,
+    MissingTool(&'static str),
+    Failed(String),
+}
+
+fn find_command_in_path(bin: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(bin);
+        if let Ok(meta) = std::fs::metadata(&candidate)
+            && meta.is_file()
+            && meta.permissions().mode() & 0o111 != 0
+        {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+pub(super) async fn try_live_reload(
+    is_niri: bool,
+    is_fcitx: bool,
+    is_shell_state: bool,
+    niri_client: Option<niridesk_sys::NiriClient>,
+    sock_bg: PathBuf,
+) -> LiveReloadOutcome {
+    if is_niri {
+        let Some(client) = niri_client else {
+            return LiveReloadOutcome::Failed("niri IPC client unavailable".into());
+        };
+        return match client
+            .action(NiriAction::LoadConfigFile { path: None })
+            .await
+        {
+            Ok(()) => LiveReloadOutcome::Succeeded,
+            Err(err) => LiveReloadOutcome::Failed(err.to_string()),
+        };
+    }
+
+    if is_fcitx {
+        let join_res = tokio::task::spawn_blocking(|| {
+            let Some(bin) = find_command_in_path("fcitx5-remote") else {
+                return LiveReloadOutcome::MissingTool("fcitx5-remote");
+            };
+            // `.output()` always waits and reaps the child process (zero zombies).
+            match std::process::Command::new(bin)
+                .arg("-r")
+                .stdin(Stdio::null())
+                .output()
+            {
+                Ok(out) if out.status.success() => LiveReloadOutcome::Succeeded,
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    let detail = if stderr.is_empty() {
+                        format!("fcitx5-remote exited with {}", out.status)
+                    } else {
+                        stderr
+                    };
+                    LiveReloadOutcome::Failed(detail)
+                }
+                Err(err) => LiveReloadOutcome::Failed(err.to_string()),
+            }
+        })
+        .await;
+        return match join_res {
+            Ok(outcome) => outcome,
+            Err(err) => LiveReloadOutcome::Failed(err.to_string()),
+        };
+    }
+
+    if is_shell_state {
+        let ipc_res = niridesk_ipc::IpcClient::send_oneshot_with_timeout(
+            &sock_bg,
+            niridesk_ipc::DaemonRequest::reload_theme_simple(None, None),
+            Duration::from_millis(500),
+        )
+        .await;
+        return match ipc_res {
+            Ok(_) => LiveReloadOutcome::Succeeded,
+            Err(err) => LiveReloadOutcome::Failed(err.to_string()),
+        };
+    }
+
+    LiveReloadOutcome::NotApplicable
+}
+
+pub(super) fn format_save_success_message(
+    is_polkit: bool,
+    reload: &LiveReloadOutcome,
+    loc: UiLocale,
+) -> (bool, String) {
+    if is_polkit {
+        return match reload {
+            LiveReloadOutcome::Failed(err) => (
+                true,
+                match loc {
+                    UiLocale::ZhCn => {
+                        format!("已通过管理员鉴权写入系统配置，但实时重载失败：{err}")
+                    }
+                    UiLocale::EnUs => {
+                        format!("Committed system config via Polkit, but live reload failed: {err}")
+                    }
+                },
+            ),
+            _ => (
+                false,
+                tr(
+                    loc,
+                    "已保存本地备份并通过管理员鉴权写入系统配置。",
+                    "Saved local backup and committed system configuration via Polkit.",
+                )
+                .to_string(),
+            ),
+        };
+    }
+
+    match reload {
+        LiveReloadOutcome::Succeeded => (
+            false,
+            tr(
+                loc,
+                "已创建备份并原子保存配置，实时重载已生效。",
+                "Saved configuration with atomic backup and reloaded active session.",
+            )
+            .to_string(),
+        ),
+        LiveReloadOutcome::MissingTool(tool) => (
+            false,
+            match loc {
+                UiLocale::ZhCn => {
+                    format!("已创建备份并保存配置；未检测到 {tool}，请手动重载或重启输入法。")
+                }
+                UiLocale::EnUs => {
+                    format!("Saved configuration with backup; {tool} not found, reload manually.")
+                }
+            },
+        ),
+        LiveReloadOutcome::Failed(err) => (
+            true,
+            match loc {
+                UiLocale::ZhCn => format!("已创建备份并保存配置，但实时重载失败：{err}"),
+                UiLocale::EnUs => {
+                    format!("Saved configuration with backup, but live reload failed: {err}")
+                }
+            },
+        ),
+        LiveReloadOutcome::NotApplicable => (
+            false,
+            tr(
+                loc,
+                "已创建备份并原子保存配置（对应应用重新打开或手动重载后生效）。",
+                "Saved configuration with atomic backup (takes effect on next app reload).",
+            )
+            .to_string(),
+        ),
+    }
+}
+
+pub(super) fn format_undo_success_message(reload: &LiveReloadOutcome, loc: UiLocale) -> (bool, String) {
+    match reload {
+        LiveReloadOutcome::Succeeded => (
+            false,
+            tr(
+                loc,
+                "已恢复最近一次备份并重新应用配置。",
+                "Restored most recent backup and reloaded configuration.",
+            )
+            .to_string(),
+        ),
+        LiveReloadOutcome::MissingTool(tool) => (
+            false,
+            match loc {
+                UiLocale::ZhCn => {
+                    format!("已恢复最近一次备份；未检测到 {tool}，请手动重载或重启输入法。")
+                }
+                UiLocale::EnUs => {
+                    format!("Restored most recent backup; {tool} not found, reload manually.")
+                }
+            },
+        ),
+        LiveReloadOutcome::Failed(err) => (
+            true,
+            match loc {
+                UiLocale::ZhCn => format!("已恢复最近一次备份，但实时重载失败：{err}"),
+                UiLocale::EnUs => {
+                    format!("Restored most recent backup, but live reload failed: {err}")
+                }
+            },
+        ),
+        LiveReloadOutcome::NotApplicable => (
+            false,
+            tr(
+                loc,
+                "已恢复最近一次备份（对应应用重新打开后生效）。",
+                "Restored most recent backup (takes effect on next app reload).",
+            )
+            .to_string(),
+        ),
+    }
+}
+
+pub(super) fn confirm_discard_unsaved(
+    anchor: &gtk4::Widget,
+    loc: UiLocale,
+    on_discard: impl FnOnce() + 'static,
+    on_cancel: impl FnOnce() + 'static,
+) {
+    let dialog = libadwaita::AlertDialog::builder()
+        .heading(tr(loc, "放弃未保存的修改？", "Discard Unsaved Changes?"))
+        .body(tr(
+            loc,
+            "当前配置文件有尚未保存的编辑内容，切换文件或分类将丢失这些修改。",
+            "The current configuration file has unsaved edits. Switching will discard your changes.",
+        ))
+        .build();
+    dialog.add_response("cancel", tr(loc, "取消", "Cancel"));
+    dialog.add_response("discard", tr(loc, "放弃修改", "Discard"));
+    dialog.set_response_appearance("discard", libadwaita::ResponseAppearance::Destructive);
+    dialog.set_default_response(Some("cancel"));
+    dialog.set_close_response("cancel");
+
+    let discard_cb = RefCell::new(Some(on_discard));
+    let cancel_cb = RefCell::new(Some(on_cancel));
+    let parent = anchor.root().and_then(|r| r.downcast::<gtk4::Window>().ok());
+    dialog.choose(parent.as_ref(), gio::Cancellable::NONE, move |resp| {
+        if resp == "discard" {
+            if let Some(cb) = discard_cb.borrow_mut().take() {
+                cb();
+            }
+        } else if let Some(cb) = cancel_cb.borrow_mut().take() {
+            cb();
+        }
+    });
+}
