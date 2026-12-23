@@ -10,6 +10,7 @@
 //! - [`wallpaper`]: Native GPU crossfade `Wallpaper Layer` (`niridesk-wallpaper`, `420ms` `GtkStack` crossfade)
 //! - [`power`]: Tactile 5-card `Power Overlay` (`niridesk-power`, `KeyboardMode::Exclusive`)
 //! - [`polkit`]: Native `Polkit Authentication Dialog` (`niridesk-polkit`, `KeyboardMode::Exclusive`)
+//! - [`passkey`]: Screencast-blocked Passkey / SSH-SK User Verification Prompt (`niridesk-passkey`, `KeyboardMode::Exclusive`)
 
 pub mod ai_drawer;
 pub mod dynamic_island;
@@ -17,6 +18,7 @@ pub(crate) mod mpris_shared;
 pub mod notifications;
 pub mod omniray;
 pub mod osd;
+pub mod passkey;
 pub mod polkit;
 pub mod power;
 pub mod quick_deck;

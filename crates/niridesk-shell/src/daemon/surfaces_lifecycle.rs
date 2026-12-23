@@ -549,6 +549,8 @@ impl ShellCoordinator {
         self.power_locale_dirty = false;
         self.polkit.set_locale(loc);
         self.polkit_locale_dirty = false;
+        self.passkey.set_locale(loc);
+        self.passkey_locale_dirty = false;
         self.osd.set_locale(loc);
         self.toast.set_locale(loc);
     }
@@ -603,6 +605,12 @@ impl ShellCoordinator {
             self.polkit_locale_dirty = false;
         } else {
             self.polkit_locale_dirty = true;
+        }
+        if self.is_passkey_open() {
+            self.passkey.set_locale(loc);
+            self.passkey_locale_dirty = false;
+        } else {
+            self.passkey_locale_dirty = true;
         }
     }
 

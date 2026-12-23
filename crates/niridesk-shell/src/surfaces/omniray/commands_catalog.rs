@@ -1427,6 +1427,16 @@ pub(crate) const STUDIO_SETTINGS: &[StudioSettingEntry] = &[
         subtitle_en: "Toggle host firewall via Polkit and check keyring and privacy guards",
         keywords: "security firewall ufw polkit keyring privacy 安全 防火墙 密钥环",
     },
+    StudioSettingEntry {
+        tab: StudioTab::PackagesSecurity,
+        card_id: "pkg-passkey-vault",
+        icon_name: "dialog-password-symbolic",
+        title_zh: "通行密钥与 SSH 密钥保险箱",
+        title_en: "Passkeys & SSH Key Vault",
+        subtitle_zh: "管理本地加密 WebAuthn 通行密钥、SSH 代理开关与离线加密备份",
+        subtitle_en: "Manage encrypted WebAuthn passkeys, SSH agent drop-in, and offline backups",
+        keywords: "passkey fido2 ctap2 webauthn ssh ed25519 tpm2 vault backup 通行密钥 密钥 保险箱 备份",
+    },
     // Domain 9: Notifications & Keybinds (4 cards)
     StudioSettingEntry {
         tab: StudioTab::NotificationsKeybinds,
@@ -1735,8 +1745,8 @@ mod tests {
 
         assert_eq!(
             STUDIO_SETTINGS.len(),
-            99,
-            "expected full 100% parity (99 unique Studio cards) in STUDIO_SETTINGS"
+            100,
+            "expected full 100% parity (100 unique Studio cards) in STUDIO_SETTINGS"
         );
     }
 

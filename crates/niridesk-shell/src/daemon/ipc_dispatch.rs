@@ -869,7 +869,7 @@ fn execute_monkey_probe(
             {
                 let mut guard = rc_coord.borrow_mut();
                 if guard.open_interactive.is_empty() {
-                    let candidates: [(&'static str, gtk4::ApplicationWindow); 7] = [
+                    let candidates: [(&'static str, gtk4::ApplicationWindow); 8] = [
                         ("niridesk-deck", guard.quick_deck.window.clone()),
                         ("niridesk-island", guard.dynamic_island.window.clone()),
                         ("niridesk-omniray", guard.omniray.window.clone()),
@@ -877,6 +877,7 @@ fn execute_monkey_probe(
                         ("niridesk-ai", guard.ai_drawer.window.clone()),
                         ("niridesk-power", guard.power.window.clone()),
                         ("niridesk-polkit", guard.polkit.window.clone()),
+                        ("niridesk-passkey", guard.passkey.window.clone()),
                     ];
                     for (key, win) in candidates {
                         // Never force `win.set_visible(false)` mid-frame (`GDK_FRAME_PREPARING` /

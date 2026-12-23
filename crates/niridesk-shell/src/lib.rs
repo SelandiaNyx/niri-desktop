@@ -160,6 +160,17 @@ impl LayerSurfaceSpec {
         }
     }
 
+    /// Passkey / SSH-SK User Verification Prompt (`niridesk-passkey`, `Layer::Overlay`, `KeyboardMode::Exclusive`).
+    pub const fn passkey_prompt() -> Self {
+        Self {
+            namespace: "niridesk-passkey",
+            layer: Layer::Overlay,
+            keyboard_mode: KeyboardMode::Exclusive,
+            exclusive_zone: -1,
+            anchors: [true, true, true, true],
+        }
+    }
+
     /// Non-focus-stealing Micro-OSD (`KeyboardMode::None`, `Layer::Overlay`).
     pub const fn micro_osd() -> Self {
         Self {

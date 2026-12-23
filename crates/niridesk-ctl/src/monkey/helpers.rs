@@ -133,7 +133,7 @@ pub(super) async fn fetch_tree(
     }
 }
 
-const INTERACTIVE_OVERLAY_NAMESPACES: [&str; 7] = [
+const INTERACTIVE_OVERLAY_NAMESPACES: [&str; 8] = [
     "niridesk-omniray",
     "niridesk-deck",
     "niridesk-island",
@@ -141,6 +141,7 @@ const INTERACTIVE_OVERLAY_NAMESPACES: [&str; 7] = [
     "niridesk-ai",
     "niridesk-power",
     "niridesk-polkit",
+    "niridesk-passkey",
 ];
 
 async fn fetch_tree_untimed(

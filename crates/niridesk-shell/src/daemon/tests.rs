@@ -45,6 +45,7 @@ use crate::surfaces::collect_widget_copy_strings;
 use crate::surfaces::notifications::NotificationDrawerSurface;
 use crate::surfaces::omniray::OmniRaySurface;
 use crate::surfaces::osd::MicroOsdSurface;
+use crate::surfaces::passkey::PasskeyPromptSurface;
 use crate::surfaces::polkit::PolkitDialogSurface;
 use crate::surfaces::power::PowerOverlaySurface;
 use crate::surfaces::quick_deck::QuickDeckSurface;
@@ -383,7 +384,8 @@ fn every_surface_widget_tree_obeys_strict_single_language_copy_in_zh_and_en() {
         let toast = ToastOverlaySurface::new(&app, model.ephemeral, model.locale(), ui_tx.clone());
         let osd = MicroOsdSurface::new(&app, true, model.locale(), ui_tx.clone());
         let power = PowerOverlaySurface::new(&app, &model, ui_tx.clone());
-        let polkit = PolkitDialogSurface::new(&app, &model, ui_tx);
+        let polkit = PolkitDialogSurface::new(&app, &model, ui_tx.clone());
+        let passkey = PasskeyPromptSurface::new(&app, &model, ui_tx);
 
         let mut violations = Vec::new();
         let mut audited_strings = 0usize;
@@ -657,6 +659,15 @@ fn every_surface_widget_tree_obeys_strict_single_language_copy_in_zh_and_en() {
                 "PolkitDialog",
                 locale,
                 &polkit.window,
+                &mut violations,
+            );
+
+            // Audit Passkey Verification Prompt
+            passkey.set_locale(locale);
+            audited_strings += assert_surface_single_language(
+                "PasskeyPrompt",
+                locale,
+                &passkey.window,
                 &mut violations,
             );
         }

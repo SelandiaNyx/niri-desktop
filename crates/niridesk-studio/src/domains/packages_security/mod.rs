@@ -30,6 +30,7 @@ mod deprecated_migration;
 mod firewall_ports;
 mod flatpak_sandbox;
 mod installed_autostart;
+mod passkey_vault;
 mod repo_upgrade;
 mod shared;
 
@@ -49,6 +50,7 @@ use self::deprecated_migration::build_deprecated_migration_card;
 use self::firewall_ports::{build_ports_rules_card, build_security_card};
 use self::flatpak_sandbox::build_flatpak_sandbox_card;
 use self::installed_autostart::build_installed_browser_card;
+use self::passkey_vault::build_passkey_vault_card;
 use self::repo_upgrade::{build_inventory_card, build_repo_search_card};
 use self::shared::{AppControlShared, DomainSyncHooks, format_hero_pkg_badge};
 use crate::domains::{
@@ -223,6 +225,16 @@ pub fn build_packages_security_domain(
         &ports_card,
     );
     firewall_page.append(&ports_card);
+
+    let passkey_card = build_passkey_vault_card(runtime, coord, loc);
+    coord.register_card_in_subtab(
+        "pkg-passkey-vault",
+        &pane.switch_to,
+        "firewall",
+        &firewall_scroller,
+        &passkey_card,
+    );
+    firewall_page.append(&passkey_card);
 
     // Sub-tab 5: "containers" -> "pkg-containers" + "pkg-live-containers"
     let virt_card = build_containers_card(runtime, initial, coord, &shared, &hooks, loc);

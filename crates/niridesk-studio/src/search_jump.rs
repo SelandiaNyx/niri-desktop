@@ -883,6 +883,15 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
             sub_en: "Toggle UFW or firewalld host firewall via Polkit and verify secret keyring and screencast privacy",
             kw: "security firewall ufw firewalld polkit keyring privacy enable disable 安全 防火墙 密钥环 隐私",
         },
+        StaticCardSpec {
+            tab: StudioTab::PackagesSecurity,
+            card_id: "pkg-passkey-vault",
+            zh: "通行密钥与 SSH 密钥保险箱",
+            en: "Passkeys & SSH Key Vault",
+            sub_zh: "管理本地加密 WebAuthn 通行密钥、FIDO2 安全密钥状态、SSH 代理与离线备份",
+            sub_en: "Manage local encrypted WebAuthn passkeys, FIDO2 status, SSH agent, and encrypted backups",
+            kw: "passkey passkeys fido2 ctap2 webauthn ssh sk ed25519 es256 tpm2 vault ssh_auth_sock backup 通行密钥 密钥 保险箱 备份",
+        },
         // Domain 9: Notifications, Keybinds & Window Rules
         StaticCardSpec {
             tab: StudioTab::NotificationsKeybinds,
@@ -1333,6 +1342,8 @@ mod tests {
             ("deprecated orphan migrate", "pkg-deprecated-migration"),
             ("拼音 云拼音 候选框", "input-fcitx5"),
             ("中国大陆 镜像预设", "pkg-mirrorlist"),
+            ("通行密钥 passkey ssh", "pkg-passkey-vault"),
+            ("passkey fido2 ssh vault", "pkg-passkey-vault"),
         ] {
             let hits = search_jump_catalog(&catalog, query, 5);
             assert!(

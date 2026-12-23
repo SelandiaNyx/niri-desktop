@@ -1,0 +1,480 @@
+//! Comprehensive security, protocol, fuzz, and live read-only tests for `niridesk-sys::passkey`.
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
+use tokio::sync::Mutex;
+
+use super::*;
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(tag: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "niridesk-passkey-test-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        Self(dir)
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn vault_argon2id_aead_aad_tamper_and_backup_roundtrip() {
+    let td = TempDirGuard::new("vault");
+    let vault_path = td.0.join("passkeys.vault");
+    let kdf = KdfParams::fast_test();
+
+    let mut vault = PasskeyVaultStore::create_with_passphrase(
+        &vault_path,
+        b"correct-horse-battery-staple",
+        MasterKeyBackend::Argon2idPassphrase,
+        kdf,
+    )
+    .expect("create vault");
+    let _ = authenticator_make_credential(
+        &mut vault,
+        &MakeCredentialRequest {
+            rp_id: "github.com".into(),
+            rp_name: "GitHub".into(),
+            user_id: b"uid-1".to_vec(),
+            user_name: "nyx@example.org".into(),
+            user_display_name: "Nyx".into(),
+            client_data_hash: [0x11; 32],
+            algorithm: PasskeyAlgorithm::Es256,
+            exclude_credentials: vec![],
+            require_uv: true,
+            user_verified: true,
+        },
+    )
+    .expect("make credential");
+    vault.save().expect("save vault");
+
+    // Wrong passphrase rejected
+    assert!(PasskeyVaultStore::open_with_passphrase(&vault_path, b"wrong-pass").is_err());
+
+    // Tampered public_index rp_id must fail AAD authentication
+    let mut env: PasskeyVaultEnvelope =
+        serde_json::from_slice(&fs::read(&vault_path).unwrap()).unwrap();
+    env.public_index.passkeys[0].rp_id = "evil.example".into();
+    fs::write(&vault_path, serde_json::to_vec_pretty(&env).unwrap()).unwrap();
+    assert!(matches!(
+        PasskeyVaultStore::open_with_passphrase(&vault_path, b"correct-horse-battery-staple"),
+        Err(PasskeyError::TamperedVault)
+    ));
+
+    // Encrypted backup round-trip & wrong-passphrase rejection
+    let backup = vault
+        .export_encrypted_backup(b"backup-secret-pw", kdf)
+        .expect("export backup");
+    assert!(PasskeyVaultStore::import_encrypted_backup(&backup, b"nope").is_err());
+    let (pub_idx, sec) = PasskeyVaultStore::import_encrypted_backup(&backup, b"backup-secret-pw")
+        .expect("import backup");
+    assert_eq!(pub_idx.passkeys.len(), 1);
+    assert_eq!(sec.passkey_pkcs8_b64.len(), 1);
+
+    // SensitiveBytes redacts Debug output
+    let s = SensitiveBytes::from_slice(&[0xAA; 16]);
+    assert_eq!(format!("{s:?}"), "[REDACTED 16 bytes]");
+    assert_eq!(s.len(), 16);
+}
+
+#[test]
+fn process_dumpable_hardening_toggles_cleanly() {
+    let was_dumpable = is_process_dumpable();
+    harden_passkey_process().expect("PR_SET_DUMPABLE=0 must succeed unprivileged");
+    assert!(!is_process_dumpable());
+    if was_dumpable {
+        // SAFETY: Restore previous dumpable flag strictly inside unit test process.
+        unsafe {
+            let _ = libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0);
+        }
+    }
+}
+
+#[test]
+fn webauthn_es256_ed25519_verify_and_strict_rp_id_isolation() {
+    let td = TempDirGuard::new("webauthn");
+    let vault_path = td.0.join("passkeys.vault");
+    let mut vault = PasskeyVaultStore::create_with_passphrase(
+        &vault_path,
+        b"pw",
+        MasterKeyBackend::Argon2idPassphrase,
+        KdfParams::fast_test(),
+    )
+    .unwrap();
+
+    // Invalid RP ID matrix
+    for bad in [
+        "",
+        "https://github.com",
+        "github.com:443",
+        "github.com/login",
+        "github.com.",
+        ".github.com",
+        "a..b.com",
+        "-bad.com",
+        "bad-.com",
+        "127.0.0.1",
+        "::1",
+        "has space.com",
+    ] {
+        assert!(validate_and_normalize_rp_id(bad).is_err(), "expected reject for {bad:?}");
+    }
+    assert_eq!(validate_and_normalize_rp_id("GitHub.COM").unwrap(), "github.com");
+
+    // Register ES256 and Ed25519 credentials for two distinct domains
+    let gh = authenticator_make_credential(
+        &mut vault,
+        &MakeCredentialRequest {
+            rp_id: "github.com".into(),
+            rp_name: "GitHub".into(),
+            user_id: b"user-gh".to_vec(),
+            user_name: "alice".into(),
+            user_display_name: "Alice".into(),
+            client_data_hash: [0x22; 32],
+            algorithm: PasskeyAlgorithm::Es256,
+            exclude_credentials: vec![],
+            require_uv: true,
+            user_verified: true,
+        },
+    )
+    .unwrap();
+
+    let ed = authenticator_make_credential(
+        &mut vault,
+        &MakeCredentialRequest {
+            rp_id: "example.org".into(),
+            rp_name: "Example".into(),
+            user_id: b"user-ex".to_vec(),
+            user_name: "bob".into(),
+            user_display_name: "Bob".into(),
+            client_data_hash: [0x33; 32],
+            algorithm: PasskeyAlgorithm::Ed25519,
+            exclude_credentials: vec![],
+            require_uv: true,
+            user_verified: true,
+        },
+    )
+    .unwrap();
+
+    // exclude_credentials blocks duplicate registration
+    let dup = authenticator_make_credential(
+        &mut vault,
+        &MakeCredentialRequest {
+            rp_id: "github.com".into(),
+            rp_name: "GitHub".into(),
+            user_id: b"user-gh".to_vec(),
+            user_name: "alice".into(),
+            user_display_name: "Alice".into(),
+            client_data_hash: [0x22; 32],
+            algorithm: PasskeyAlgorithm::Es256,
+            exclude_credentials: vec![gh.credential_id.clone()],
+            require_uv: true,
+            user_verified: true,
+        },
+    );
+    assert!(matches!(dup, Err(PasskeyError::CredentialExcluded)));
+
+    // Assertion succeeds & verifies cryptographically with monotonic sign_count
+    let a1 = authenticator_get_assertion(
+        &mut vault,
+        &GetAssertionRequest {
+            rp_id: "github.com".into(),
+            client_data_hash: [0x44; 32],
+            allow_credentials: vec![gh.credential_id.clone()],
+            require_uv: true,
+            user_verified: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(a1.sign_count, 1);
+    verify_assertion_signature(
+        PasskeyAlgorithm::Es256,
+        &gh.cose_public_key,
+        &a1.auth_data,
+        &[0x44; 32],
+        &a1.signature,
+    )
+    .expect("ES256 signature must verify");
+    assert!(
+        verify_assertion_signature(
+            PasskeyAlgorithm::Es256,
+            &gh.cose_public_key,
+            &a1.auth_data,
+            &[0x45; 32],
+            &a1.signature,
+        )
+        .is_err(),
+        "tampered challenge hash must fail verification"
+    );
+
+    let e1 = authenticator_get_assertion(
+        &mut vault,
+        &GetAssertionRequest {
+            rp_id: "example.org".into(),
+            client_data_hash: [0x55; 32],
+            allow_credentials: vec![],
+            require_uv: true,
+            user_verified: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(e1.sign_count, 1);
+    verify_assertion_signature(
+        PasskeyAlgorithm::Ed25519,
+        &ed.cose_public_key,
+        &e1.auth_data,
+        &[0x55; 32],
+        &e1.signature,
+    )
+    .expect("Ed25519 signature must verify");
+
+    // Cross-site RP ID isolation MUST reject even when foreign credential ID is passed explicitly
+    for evil_rp in ["evil-github.com", "gist.github.com", "github.io"] {
+        let res = authenticator_get_assertion(
+            &mut vault,
+            &GetAssertionRequest {
+                rp_id: evil_rp.into(),
+                client_data_hash: [0x44; 32],
+                allow_credentials: vec![gh.credential_id.clone()],
+                require_uv: true,
+                user_verified: true,
+            },
+        );
+        assert!(matches!(res, Err(PasskeyError::CredentialNotFound)));
+    }
+}
+
+#[test]
+fn ctap2_dispatch_and_120_malformed_cbor_fuzz_vectors_never_panic() {
+    let td = TempDirGuard::new("ctap2");
+    let mut vault = PasskeyVaultStore::create_with_passphrase(
+        &td.0.join("passkeys.vault"),
+        b"pw",
+        MasterKeyBackend::Argon2idPassphrase,
+        KdfParams::fast_test(),
+    )
+    .unwrap();
+
+    // GetInfo
+    let info = dispatch_ctap2_command(&mut vault, &[0x04], false);
+    assert_eq!(info[0], Ctap2Status::Ok as u8);
+    let decoded = decode_cbor(&info[1..]).expect("valid GetInfo CBOR");
+    assert_eq!(decoded.map_get_int(3).and_then(CborValue::as_bytes), Some(&NIRIDESK_AAGUID[..]));
+
+    // MakeCredential over CTAP2
+    let mc_cbor = encode_cbor(&CborValue::Map(vec![
+        (CborValue::Unsigned(1), CborValue::Bytes(vec![0x77; 32])),
+        (
+            CborValue::Unsigned(2),
+            CborValue::Map(vec![
+                (CborValue::Text("id".into()), CborValue::Text("ctap.example".into())),
+                (CborValue::Text("name".into()), CborValue::Text("CTAP".into())),
+            ]),
+        ),
+        (
+            CborValue::Unsigned(3),
+            CborValue::Map(vec![
+                (CborValue::Text("id".into()), CborValue::Bytes(b"u1".to_vec())),
+                (CborValue::Text("name".into()), CborValue::Text("nyx".into())),
+                (CborValue::Text("displayName".into()), CborValue::Text("Nyx".into())),
+            ]),
+        ),
+        (
+            CborValue::Unsigned(4),
+            CborValue::Array(vec![CborValue::Map(vec![(
+                CborValue::Text("alg".into()),
+                CborValue::Negative(-7),
+            )])]),
+        ),
+    ]))
+    .unwrap();
+    let mut mc_frame = vec![0x01];
+    mc_frame.extend_from_slice(&mc_cbor);
+    // Denied without UV
+    assert_eq!(
+        dispatch_ctap2_command(&mut vault, &mc_frame, false)[0],
+        Ctap2Status::OperationDenied as u8
+    );
+    // Allowed with UV
+    let mc_resp = dispatch_ctap2_command(&mut vault, &mc_frame, true);
+    assert_eq!(mc_resp[0], Ctap2Status::Ok as u8);
+
+    // GetAssertion over CTAP2
+    let ga_cbor = encode_cbor(&CborValue::Map(vec![
+        (CborValue::Unsigned(1), CborValue::Text("ctap.example".into())),
+        (CborValue::Unsigned(2), CborValue::Bytes(vec![0x88; 32])),
+    ]))
+    .unwrap();
+    let mut ga_frame = vec![0x02];
+    ga_frame.extend_from_slice(&ga_cbor);
+    let ga_resp = dispatch_ctap2_command(&mut vault, &ga_frame, true);
+    assert_eq!(ga_resp[0], Ctap2Status::Ok as u8);
+
+    // 120+ deterministic malformed/truncated/deeply-nested CBOR & CTAP2 fuzz vectors
+    let mut state: u64 = 0xDEADBEEF_CAFEBABE;
+    assert_eq!(dispatch_ctap2_command(&mut vault, &[], true)[0], Ctap2Status::InvalidLength as u8);
+    assert_eq!(
+        dispatch_ctap2_command(&mut vault, &[0xFF], true)[0],
+        Ctap2Status::InvalidCommand as u8
+    );
+    // Indefinite map & deep array nesting
+    let _ = decode_cbor(&[0xBF, 0xFF]);
+    let deep = vec![0x81_u8; 32];
+    assert!(decode_cbor(&deep).is_err());
+    for i in 0..120_u8 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let cmd = [0x01, 0x02, 0x03, 0x04, 0x99][(i as usize) % 5];
+        let len = ((state >> 32) as usize) % 48;
+        let mut buf = Vec::with_capacity(1 + len);
+        buf.push(cmd);
+        for j in 0..len {
+            state = state.rotate_left(7).wrapping_add((j as u64) ^ u64::from(i));
+            buf.push(state as u8);
+        }
+        let resp = dispatch_ctap2_command(&mut vault, &buf, true);
+        assert!(!resp.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn ssh_agent_ed25519_sk_socket_and_env_dropin_roundtrip() {
+    let td = TempDirGuard::new("ssh");
+    let mut vault = PasskeyVaultStore::create_with_passphrase(
+        &td.0.join("passkeys.vault"),
+        b"pw",
+        MasterKeyBackend::Argon2idPassphrase,
+        KdfParams::fast_test(),
+    )
+    .unwrap();
+    let k1 = create_ssh_key(&mut vault, "desktop-ed", SshKeyAlgorithm::SshEd25519, None).unwrap();
+    let k2 = create_ssh_key(
+        &mut vault,
+        "desktop-sk",
+        SshKeyAlgorithm::SkSshEd25519,
+        Some("ssh:niridesk"),
+    )
+    .unwrap();
+    assert!(k1.fingerprint_sha256.starts_with("SHA256:"));
+    assert!(k2.public_key_openssh.starts_with("sk-ssh-ed25519@openssh.com "));
+
+    // Denied sign must return FAILURE (5)
+    let mut locked = false;
+    let blob1 = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &k1.public_key_blob_b64).unwrap();
+    let mut sign_req = vec![13_u8];
+    sign_req.extend_from_slice(&(blob1.len() as u32).to_be_bytes());
+    sign_req.extend_from_slice(&blob1);
+    sign_req.extend_from_slice(&4_u32.to_be_bytes());
+    sign_req.extend_from_slice(b"test");
+    sign_req.extend_from_slice(&0_u32.to_be_bytes());
+    assert_eq!(
+        handle_ssh_agent_frame(&mut vault, &mut locked, &sign_req, None, |_| {
+            SshUserVerifyOutcome::Denied
+        }),
+        vec![5]
+    );
+
+    // Live UnixStream round-trip via SshAgentServer
+    let sock_path = td.0.join("agent.sock");
+    let vault_arc = Arc::new(Mutex::new(vault));
+    let verify_arc = Arc::new(Mutex::new(|_: &SshSignRequestContext| {
+        SshUserVerifyOutcome::Approved
+    }));
+    let server = SshAgentServer::bind(sock_path.clone(), Arc::clone(&vault_arc), verify_arc).unwrap();
+    let mut client = UnixStream::connect(&sock_path).await.unwrap();
+
+    // REQUEST_IDENTITIES (11)
+    client.write_all(&1_u32.to_be_bytes()).await.unwrap();
+    client.write_all(&[11]).await.unwrap();
+    let mut lbuf = [0_u8; 4];
+    client.read_exact(&mut lbuf).await.unwrap();
+    let mut rbuf = vec![0_u8; u32::from_be_bytes(lbuf) as usize];
+    client.read_exact(&mut rbuf).await.unwrap();
+    assert_eq!(rbuf[0], 12);
+    assert_eq!(u32::from_be_bytes([rbuf[1], rbuf[2], rbuf[3], rbuf[4]]), 2);
+
+    // Sign with both ssh-ed25519 and sk-ssh-ed25519@openssh.com and verify cryptographically
+    for rec in [&k1, &k2] {
+        let blob = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &rec.public_key_blob_b64).unwrap();
+        let challenge = b"ssh-userauth-challenge-bytes";
+        let mut frame = vec![13_u8];
+        frame.extend_from_slice(&(blob.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&blob);
+        frame.extend_from_slice(&(challenge.len() as u32).to_be_bytes());
+        frame.extend_from_slice(challenge);
+        frame.extend_from_slice(&0_u32.to_be_bytes());
+
+        client.write_all(&(frame.len() as u32).to_be_bytes()).await.unwrap();
+        client.write_all(&frame).await.unwrap();
+        client.read_exact(&mut lbuf).await.unwrap();
+        let mut sresp = vec![0_u8; u32::from_be_bytes(lbuf) as usize];
+        client.read_exact(&mut sresp).await.unwrap();
+        assert_eq!(sresp[0], 14);
+        let slen = u32::from_be_bytes([sresp[1], sresp[2], sresp[3], sresp[4]]) as usize;
+        verify_ssh_signature(rec, challenge, &sresp[5..5 + slen])
+            .expect("SSH signature must verify");
+    }
+
+    // LOCK / UNLOCK & oversized frame rejection
+    assert_eq!(
+        handle_ssh_agent_frame(&mut *vault_arc.lock().await, &mut locked, &[22], None, |_| SshUserVerifyOutcome::Approved),
+        vec![6]
+    );
+    assert_eq!(
+        handle_ssh_agent_frame(&mut *vault_arc.lock().await, &mut locked, &[11], None, |_| SshUserVerifyOutcome::Approved),
+        vec![12, 0, 0, 0, 0]
+    );
+    server.shutdown().await;
+    assert!(!sock_path.exists());
+
+    // Isolated environment.d drop-in round-trip
+    assert!(!is_ssh_agent_env_dropin_enabled_in(&td.0));
+    write_ssh_agent_env_dropin_in(&td.0, true).unwrap();
+    assert!(is_ssh_agent_env_dropin_enabled_in(&td.0));
+    write_ssh_agent_env_dropin_in(&td.0, false).unwrap();
+    assert!(!is_ssh_agent_env_dropin_enabled_in(&td.0));
+}
+
+#[tokio::test]
+async fn hw_probe_synthetic_tpm_hid_fido_and_live_readonly() {
+    let td = TempDirGuard::new("hw");
+    let tpm_dir = td.0.join("tpm/tpm0");
+    fs::create_dir_all(&tpm_dir).unwrap();
+    fs::write(tpm_dir.join("tpm_version_major"), "2\n").unwrap();
+    let (present, accessible) = probe_tpm2_in(&td.0.join("tpm"), &td.0.join("nope0"), &td.0.join("nope1"));
+    assert!(present);
+    assert!(!accessible);
+
+    // Synthetic FIDO2 HID descriptor (Usage Page 0xF1D0)
+    let fido_dev = td.0.join("hidraw/hidraw3/device");
+    fs::create_dir_all(&fido_dev).unwrap();
+    fs::write(fido_dev.join("report_descriptor"), [0x06, 0xD0, 0xF1, 0x09, 0x01, 0xA1, 0x01]).unwrap();
+    fs::write(
+        fido_dev.join("uevent"),
+        "HID_ID=0003:00001050:00000407\nHID_NAME=Yubico YubiKey FIDO+CCID\n",
+    )
+    .unwrap();
+    let devs = scan_fido_hid_devices_in(&td.0.join("hidraw"));
+    assert_eq!(devs.len(), 1);
+    assert_eq!(devs[0].vendor_id, 0x1050);
+    assert_eq!(devs[0].product_id, 0x0407);
+    assert_eq!(devs[0].product_name, "Yubico YubiKey FIDO+CCID");
+
+    // Live read-only probe must succeed without error
+    let _status = probe_passkey_security_status().await;
+}

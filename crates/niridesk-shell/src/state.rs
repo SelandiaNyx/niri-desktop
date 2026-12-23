@@ -480,6 +480,20 @@ pub enum UiEvent {
         authorized: bool,
         error_message: Option<String>,
     },
+    PasskeyPromptRequested(crate::surfaces::passkey::PasskeyPromptRequest),
+    PasskeyPromptCancelled(String),
+    SubmitPasskeyAuth {
+        request_id: String,
+        secret: SecretBytes,
+    },
+    CancelPasskeyPrompt {
+        request_id: String,
+    },
+    PasskeyAuthFinished {
+        request_id: String,
+        authorized: bool,
+        error_message: Option<String>,
+    },
     PerfOutcomeApplied {
         mode: PerfMode,
         recommended_dnd: Option<bool>,

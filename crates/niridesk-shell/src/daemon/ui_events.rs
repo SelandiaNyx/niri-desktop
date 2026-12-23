@@ -1762,6 +1762,30 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
                 ShellCoordinator::schedule_deferred_unmap(rc_coord, "niridesk-polkit", seq, win);
             }
         }
+        UiEvent::PasskeyPromptRequested(req) => {
+            super::passkey_events::handle_passkey_prompt_requested(rc_coord, req);
+        }
+        UiEvent::PasskeyPromptCancelled(request_id) => {
+            super::passkey_events::handle_passkey_prompt_cancelled(rc_coord, request_id);
+        }
+        UiEvent::SubmitPasskeyAuth { request_id, secret } => {
+            super::passkey_events::handle_submit_passkey_auth(rc_coord, request_id, secret);
+        }
+        UiEvent::CancelPasskeyPrompt { request_id } => {
+            super::passkey_events::handle_cancel_passkey_prompt(rc_coord, request_id);
+        }
+        UiEvent::PasskeyAuthFinished {
+            request_id,
+            authorized,
+            error_message,
+        } => {
+            super::passkey_events::handle_passkey_auth_finished(
+                rc_coord,
+                request_id,
+                authorized,
+                error_message,
+            );
+        }
         UiEvent::PerfOutcomeApplied {
             mode,
             recommended_dnd,

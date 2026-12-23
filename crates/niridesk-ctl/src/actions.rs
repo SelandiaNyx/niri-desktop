@@ -1160,6 +1160,7 @@ fn localize_surface_name(surface: &str, locale: UiLocale) -> &'static str {
         ("niridesk-rail-telemetry", UiLocale::ZhCn) => "遥测与托盘岛",
         ("niridesk-rail-end", UiLocale::ZhCn) => "快捷操作岛",
         ("niridesk-polkit", UiLocale::ZhCn) => "Polkit 鉴权窗口",
+        ("niridesk-passkey", UiLocale::ZhCn) => "通行密钥验证窗口",
         ("niridesk-wallpaper", UiLocale::ZhCn) => "桌面壁纸层",
         (_, UiLocale::ZhCn) => "桌面浮层",
         ("niridesk-omniray", UiLocale::EnUs) => "Omni-Ray",
@@ -1177,6 +1178,7 @@ fn localize_surface_name(surface: &str, locale: UiLocale) -> &'static str {
         ("niridesk-rail-telemetry", UiLocale::EnUs) => "Rail Telemetry Island",
         ("niridesk-rail-end", UiLocale::EnUs) => "Rail Actions Island",
         ("niridesk-polkit", UiLocale::EnUs) => "Polkit Prompt",
+        ("niridesk-passkey", UiLocale::EnUs) => "Passkey Prompt",
         ("niridesk-wallpaper", UiLocale::EnUs) => "Wallpaper Layer",
         (_, UiLocale::EnUs) => "Shell Surface",
     }

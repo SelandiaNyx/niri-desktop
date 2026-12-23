@@ -243,7 +243,7 @@ layer-rule {{
     }}
 }}
 layer-rule {{
-    match namespace="^niridesk-(power|polkit)$"
+    match namespace="^niridesk-(power|polkit|passkey)$"
     geometry-corner-radius 0
     shadow {{ off; }}
     background-effect {{
@@ -963,7 +963,7 @@ mod tests {
                     "missing Tier 2 OSD layer-rule:\n{kdl}"
                 );
                 assert!(
-                    kdl.contains(r#"match namespace="^niridesk-(power|polkit)$""#),
+                    kdl.contains(r#"match namespace="^niridesk-(power|polkit|passkey)$""#),
                     "missing Tier 3 fullscreen scrim layer-rule:\n{kdl}"
                 );
                 assert!(

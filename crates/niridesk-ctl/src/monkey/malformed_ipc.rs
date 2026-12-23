@@ -373,6 +373,7 @@ pub(super) async fn run_studio_card_validation_fuzz(
         (StudioTab::DisplayInput, "display-overview-gestures"),
         (StudioTab::DisplayInput, "display-named-workspaces"),
         (StudioTab::AudioCapture, "capture-dynamic-cast"),
+        (StudioTab::PackagesSecurity, "pkg-passkey-vault"),
         (StudioTab::PerformanceGaming, "perf-scx-silicon"),
         (StudioTab::Appearance, "foo_bar_09"),
         (StudioTab::ConfigsAudit, max_valid_id.as_str()),

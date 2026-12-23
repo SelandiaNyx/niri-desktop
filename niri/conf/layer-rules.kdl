@@ -4,7 +4,7 @@
 
 // Screencast & screen-share privacy block-out for sensitive overlays (Quick Deck, Dynamic Island, Tray Menu, OSD, Toast, Notifications, Omni-Ray, Polkit, AI)
 layer-rule {
-    match namespace="^niridesk-(deck|osd|toast|notifications|omniray|ai|polkit|island|tray-menu)$"
+    match namespace="^niridesk-(deck|osd|toast|notifications|omniray|ai|polkit|passkey|island|tray-menu)$"
     block-out-from "screencast"
 }
 

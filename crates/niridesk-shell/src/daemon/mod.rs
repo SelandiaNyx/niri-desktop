@@ -27,6 +27,7 @@
 
 mod domain_pipelines;
 mod ipc_dispatch;
+mod passkey_events;
 mod runtime;
 mod stage_rail_bridge;
 mod surfaces_lifecycle;
@@ -61,6 +62,7 @@ use crate::surfaces::dynamic_island::{DynamicIslandSurface, IslandOpenTrigger};
 use crate::surfaces::notifications::NotificationDrawerSurface;
 use crate::surfaces::omniray::OmniRaySurface;
 use crate::surfaces::osd::MicroOsdSurface;
+use crate::surfaces::passkey::PasskeyPromptSurface;
 use crate::surfaces::polkit::PolkitDialogSurface;
 use crate::surfaces::power::PowerOverlaySurface;
 use crate::surfaces::quick_deck::QuickDeckSurface;
@@ -116,6 +118,7 @@ pub struct ShellCoordinator {
     pub omniray_locale_dirty: bool,
     pub power_locale_dirty: bool,
     pub polkit_locale_dirty: bool,
+    pub passkey_locale_dirty: bool,
     pub quick_deck_anchor_dirty: bool,
     pub dynamic_island_anchor_dirty: bool,
     pub notif_anchor_dirty: bool,
@@ -165,6 +168,7 @@ pub struct ShellCoordinator {
     pub osd: MicroOsdSurface,
     pub power: PowerOverlaySurface,
     pub polkit: PolkitDialogSurface,
+    pub passkey: PasskeyPromptSurface,
 }
 
 impl ShellCoordinator {
@@ -253,6 +257,7 @@ impl ShellCoordinator {
         osd.set_reduced_motion(model.theme.reduced_motion);
         let power = PowerOverlaySurface::new(app, &model, ui_tx.clone());
         let polkit = PolkitDialogSurface::new(app, &model, ui_tx.clone());
+        let passkey = PasskeyPromptSurface::new(app, &model, ui_tx.clone());
 
         wallpaper.window.set_visible(true);
         rail.set_rail_visible(model.snapshot.rail_visible);
@@ -299,6 +304,7 @@ impl ShellCoordinator {
             omniray_locale_dirty: false,
             power_locale_dirty: false,
             polkit_locale_dirty: false,
+            passkey_locale_dirty: false,
             quick_deck_anchor_dirty: false,
             dynamic_island_anchor_dirty: false,
             notif_anchor_dirty: false,
@@ -339,6 +345,7 @@ impl ShellCoordinator {
             osd,
             power,
             polkit,
+            passkey,
         };
         coord.drain_css_errors();
         coord.sync_compositor_blur_all();
@@ -521,6 +528,11 @@ impl ShellCoordinator {
         self.open_interactive.contains("niridesk-polkit") && self.polkit.is_open()
     }
 
+    #[inline]
+    pub fn is_passkey_open(&self) -> bool {
+        self.open_interactive.contains("niridesk-passkey") && self.passkey.is_open()
+    }
+
     pub(super) fn is_surface_key_open(&self, key: &str) -> bool {
         match key {
             "niridesk-rail"
@@ -535,6 +547,7 @@ impl ShellCoordinator {
             "niridesk-ai" => self.is_ai_drawer_open(),
             "niridesk-power" => self.is_power_open(),
             "niridesk-polkit" => self.is_polkit_open(),
+            "niridesk-passkey" => self.is_passkey_open(),
             _ => false,
         }
     }
@@ -601,6 +614,9 @@ impl ShellCoordinator {
         }
         if self.is_polkit_open() {
             total = total.saturating_add(count_real_widgets(&self.polkit.window));
+        }
+        if self.is_passkey_open() {
+            total = total.saturating_add(count_real_widgets(&self.passkey.window));
         }
         if self.osd.is_active() {
             total = total.saturating_add(count_real_widgets(&self.osd.window));

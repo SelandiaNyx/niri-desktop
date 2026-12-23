@@ -142,6 +142,7 @@ async fn prewarm_overlay_surfaces_async(rc_coord: &Rc<RefCell<ShellCoordinator>>
             (&guard.osd.window, guard.osd.is_active()),
             (&guard.toast.window, guard.toast.is_active()),
             (&guard.polkit.window, guard.is_polkit_open()),
+            (&guard.passkey.window, guard.is_passkey_open()),
         ] {
             if active || win.is_visible() {
                 continue;
@@ -172,6 +173,7 @@ async fn prewarm_overlay_surfaces_async(rc_coord: &Rc<RefCell<ShellCoordinator>>
             (300, arm_surface_after_paint(&guard.osd.window)),
             (300, arm_surface_after_paint(&guard.power.window)),
             (300, arm_surface_after_paint(&guard.polkit.window)),
+            (300, arm_surface_after_paint(&guard.passkey.window)),
         ]
     };
 
@@ -200,6 +202,7 @@ async fn prewarm_overlay_surfaces_async(rc_coord: &Rc<RefCell<ShellCoordinator>>
                 (&guard.osd.window, guard.osd.is_active()),
                 (&guard.toast.window, guard.toast.is_active()),
                 (&guard.polkit.window, guard.is_polkit_open()),
+                (&guard.passkey.window, guard.is_passkey_open()),
             ] {
                 if active {
                     continue;
@@ -233,6 +236,7 @@ async fn prewarm_overlay_surfaces_async(rc_coord: &Rc<RefCell<ShellCoordinator>>
             (&guard.osd.window, guard.osd.is_active()),
             (&guard.toast.window, guard.toast.is_active()),
             (&guard.polkit.window, guard.is_polkit_open()),
+            (&guard.passkey.window, guard.is_passkey_open()),
         ] {
             if active {
                 continue;
@@ -251,7 +255,7 @@ async fn prewarm_overlay_surfaces_async(rc_coord: &Rc<RefCell<ShellCoordinator>>
         let mut any_incomplete = false;
         {
             let guard = rc_coord.borrow();
-            let entries: [(&'static str, &gtk4::ApplicationWindow, bool); 9] = [
+            let entries: [(&'static str, &gtk4::ApplicationWindow, bool); 10] = [
                 ("niridesk-deck", &guard.quick_deck.window, guard.is_quick_deck_open()),
                 (
                     "niridesk-island",
@@ -269,6 +273,7 @@ async fn prewarm_overlay_surfaces_async(rc_coord: &Rc<RefCell<ShellCoordinator>>
                 ("niridesk-osd", &guard.osd.window, guard.osd.is_active()),
                 ("niridesk-toast", &guard.toast.window, guard.toast.is_active()),
                 ("niridesk-polkit", &guard.polkit.window, guard.is_polkit_open()),
+                ("niridesk-passkey", &guard.passkey.window, guard.is_passkey_open()),
             ];
             for (key, win, active) in entries {
                 if active || !win.is_visible() {
