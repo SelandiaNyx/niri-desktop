@@ -23,15 +23,13 @@ use std::fs;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::ptr;
 
 use serde::{Deserialize, Serialize};
-use tokio::process::Command;
 
 use crate::system_ops::SystemOpsError;
 
-use super::{POLKIT_SHORT_TIMEOUT, SHORT_PROBE_TIMEOUT, command_in_path, run_pkexec_strict};
+use super::{POLKIT_SHORT_TIMEOUT, command_in_path, run_pkexec_strict};
 
 const ETC_PASSWD_PATH: &str = "/etc/passwd";
 const ETC_SHELLS_PATH: &str = "/etc/shells";
@@ -171,7 +169,83 @@ fn lookup_pwuid_libc(target_uid: u32) -> Option<(String, String, String)> {
     Some((username, real_name, login_shell))
 }
 
-/// Read-only probe of current user account metadata, login shell, `/etc/shells`, groups (`id -Gn`),
+/// Resolve all supplementary group names for `uid` using pure-Rust `libc::getpwuid_r`,
+/// `libc::getgrouplist`, and `libc::getgrgid_r` (zero `id` subprocesses).
+pub fn probe_user_groups_libc(uid: u32) -> Vec<String> {
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::zeroed();
+    let mut pw_buf = vec![0_i8; 4096];
+    let mut pw_result: *mut libc::passwd = ptr::null_mut();
+    // SAFETY: `pw_buf` and `pwd` are valid writable buffers matching `pw_buf.len()`;
+    // `getpwuid_r` writes pointers strictly inside `pw_buf`.
+    let rc = unsafe {
+        libc::getpwuid_r(
+            uid,
+            pwd.as_mut_ptr(),
+            pw_buf.as_mut_ptr(),
+            pw_buf.len(),
+            &mut pw_result,
+        )
+    };
+    if rc != 0 || pw_result.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: `getpwuid_r` succeeded with non-null `pw_result`, initializing `pwd`.
+    let pwd = unsafe { pwd.assume_init() };
+    if pwd.pw_name.is_null() {
+        return Vec::new();
+    }
+
+    let mut ngroups: libc::c_int = 32;
+    let mut gids = vec![0 as libc::gid_t; ngroups as usize];
+    // SAFETY: `pwd.pw_name` is a NUL-terminated C string inside `pw_buf`, and `gids` has
+    // length `ngroups`.
+    let first = unsafe { libc::getgrouplist(pwd.pw_name, pwd.pw_gid, gids.as_mut_ptr(), &mut ngroups) };
+    if first < 0 {
+        let needed = (ngroups as usize).clamp(1, 1024);
+        gids.resize(needed, 0);
+        ngroups = needed as libc::c_int;
+        // SAFETY: Same preconditions as above with resized `gids`.
+        let second =
+            unsafe { libc::getgrouplist(pwd.pw_name, pwd.pw_gid, gids.as_mut_ptr(), &mut ngroups) };
+        if second < 0 {
+            return Vec::new();
+        }
+    }
+    gids.truncate(ngroups.max(0) as usize);
+
+    let mut names = Vec::with_capacity(gids.len());
+    let mut gr_buf = vec![0_i8; 4096];
+    for gid in gids {
+        let mut grp = std::mem::MaybeUninit::<libc::group>::zeroed();
+        let mut gr_result: *mut libc::group = ptr::null_mut();
+        // SAFETY: `gr_buf` and `grp` are valid writable buffers matching `gr_buf.len()`.
+        let grc = unsafe {
+            libc::getgrgid_r(
+                gid,
+                grp.as_mut_ptr(),
+                gr_buf.as_mut_ptr(),
+                gr_buf.len(),
+                &mut gr_result,
+            )
+        };
+        if grc == 0 && !gr_result.is_null() {
+            // SAFETY: `getgrgid_r` succeeded with non-null `gr_result`, initializing `grp`.
+            let grp = unsafe { grp.assume_init() };
+            if !grp.gr_name.is_null() {
+                // SAFETY: Non-null `gr_name` points into NUL-terminated `gr_buf`.
+                let name = unsafe { CStr::from_ptr(grp.gr_name) }
+                    .to_string_lossy()
+                    .into_owned();
+                if !name.is_empty() && !names.iter().any(|existing| existing == &name) {
+                    names.push(name);
+                }
+            }
+        }
+    }
+    names
+}
+
+/// Read-only probe of current user account metadata, login shell, `/etc/shells`, groups (`libc`),
 /// `greetd` presence, and greeter wallpaper sync status.
 pub async fn probe_user_account_info() -> UserAccountInfo {
     let fs_fut = tokio::task::spawn_blocking(|| {
@@ -186,6 +260,8 @@ pub async fn probe_user_account_info() -> UserAccountInfo {
                 let fallback_shell = env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
                 (fallback_user.clone(), fallback_user, fallback_shell)
             });
+
+        let groups = probe_user_groups_libc(uid);
 
         let available_shells: Vec<String> = fs::read_to_string(ETC_SHELLS_PATH)
             .map(|raw| parse_etc_shells(&raw))
@@ -203,49 +279,30 @@ pub async fn probe_user_account_info() -> UserAccountInfo {
         (
             uid,
             passwd_info,
+            groups,
             available_shells,
             greetd_installed,
             greeter_bg_synced,
         )
     });
 
-    let groups_fut = async {
-        if !command_in_path("id") {
-            return Vec::new();
-        }
-        let Ok(Ok(out)) = tokio::time::timeout(
-            SHORT_PROBE_TIMEOUT,
-            Command::new("id")
-                .arg("-Gn")
-                .env("LC_ALL", "C")
-                .stdin(Stdio::null())
-                .kill_on_drop(true)
-                .output(),
+    let (
+        uid,
+        (username, real_name, login_shell),
+        groups,
+        available_shells,
+        greetd_installed,
+        greeter_bg_synced,
+    ) = fs_fut.await.unwrap_or_else(|_| {
+        (
+            1000,
+            ("user".to_string(), "user".to_string(), "/bin/bash".to_string()),
+            Vec::new(),
+            Vec::new(),
+            false,
+            false,
         )
-        .await
-        else {
-            return Vec::new();
-        };
-        if !out.status.success() {
-            return Vec::new();
-        }
-        String::from_utf8_lossy(&out.stdout)
-            .split_whitespace()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-    };
-
-    let (fs_res, groups) = tokio::join!(fs_fut, groups_fut);
-    let (uid, (username, real_name, login_shell), available_shells, greetd_installed, greeter_bg_synced) =
-        fs_res.unwrap_or_else(|_| {
-            (
-                1000,
-                ("user".to_string(), "user".to_string(), "/bin/bash".to_string()),
-                Vec::new(),
-                false,
-                false,
-            )
-        });
+    });
     let is_admin_wheel = groups.iter().any(|g| g == "wheel" || g == "sudo");
 
     UserAccountInfo {

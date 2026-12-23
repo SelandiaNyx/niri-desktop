@@ -5,13 +5,13 @@
 
 use std::collections::HashSet;
 use std::env;
+use std::ffi::CStr;
 use std::fs;
-use std::io::{self, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::sync::{Mutex, mpsc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use thiserror::Error;
 
@@ -615,54 +615,75 @@ fn is_human_login_uid(uid: u32, uid_range: (u32, u32)) -> bool {
         || (SYSTEMD_HOMED_UID_MIN..=SYSTEMD_HOMED_UID_MAX).contains(&uid)
 }
 
-/// Query NSS (`getent passwd`) with a bounded wall-clock timeout and stdout byte cap.
-/// Gracefully returns `None` when `getent` is absent, times out, or fails.
-fn run_getent_passwd_bounded(timeout: Duration, max_bytes: usize) -> Option<String> {
-    let mut child = Command::new("getent")
-        .arg("passwd")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+/// Maximum passwd records pulled from NSS via `getpwent()` to keep memory bounded.
+const NSS_PASSWD_MAX_ENTRIES: usize = 4096;
 
-    let stdout = child.stdout.take()?;
-    let reader = thread::Builder::new()
-        .name("niridesk-greeter-getent".to_string())
-        .spawn(move || -> io::Result<Vec<u8>> {
-            let mut limited = stdout.take(max_bytes as u64);
-            let mut buf = Vec::new();
-            limited.read_to_end(&mut buf)?;
-            Ok(buf)
-        })
-        .ok()?;
+/// Serializes `setpwent`/`getpwent`/`endpwent` because libc's static passwd buffer is not reentrant.
+static NSS_PASSWD_LOCK: Mutex<()> = Mutex::new(());
 
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let bytes = reader.join().ok()?.ok()?;
-                if !status.success() {
-                    return None;
-                }
-                return Some(String::from_utf8_lossy(&bytes).into_owned());
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    drop(reader);
-                    return None;
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
+struct PwEntGuard;
+
+impl Drop for PwEntGuard {
+    fn drop(&mut self) {
+        // SAFETY: Called under `NSS_PASSWD_LOCK` after `setpwent()`.
+        unsafe {
+            libc::endpwent();
         }
     }
+}
+
+/// Enumerate NSS `passwd` records purely via `libc::{setpwent, getpwent, endpwent}` (zero `getent`).
+fn enumerate_nss_passwd_bounded(max_entries: usize) -> Option<String> {
+    let _guard = NSS_PASSWD_LOCK.lock().ok()?;
+    // SAFETY: Protected by `NSS_PASSWD_LOCK`; `endpwent()` always runs on drop.
+    unsafe {
+        libc::setpwent();
+    }
+    let _pw_guard = PwEntGuard;
+    let mut out = String::new();
+    for _ in 0..max_entries {
+        // SAFETY: Protected by `NSS_PASSWD_LOCK`; returned pointers remain valid until the next
+        // `getpwent()`/`endpwent()` call, and all strings are copied into `out` immediately.
+        let ptr = unsafe { libc::getpwent() };
+        if ptr.is_null() {
+            break;
+        }
+        // SAFETY: Non-null `ptr` points to a valid `libc::passwd` populated by libc.
+        let pw = unsafe { &*ptr };
+        if pw.pw_name.is_null() {
+            continue;
+        }
+        let cstr_lossy = |p: *mut libc::c_char| -> String {
+            if p.is_null() {
+                String::new()
+            } else {
+                // SAFETY: Non-null libc passwd fields are NUL-terminated strings.
+                unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+            }
+        };
+        let name = cstr_lossy(pw.pw_name);
+        let gecos = cstr_lossy(pw.pw_gecos);
+        let dir = cstr_lossy(pw.pw_dir);
+        let shell = cstr_lossy(pw.pw_shell);
+        out.push_str(&format!(
+            "{name}:x:{}:{}:{gecos}:{dir}:{shell}\n",
+            pw.pw_uid, pw.pw_gid
+        ));
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+/// Query NSS passwd records on a worker thread with a bounded wall-clock timeout so unreachable
+/// LDAP/SSSD backends can never stall the greeter UI.
+fn run_getent_passwd_bounded(timeout: Duration, _max_bytes: usize) -> Option<String> {
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new()
+        .name("niridesk-greeter-nss".to_string())
+        .spawn(move || {
+            let _ = tx.send(enumerate_nss_passwd_bounded(NSS_PASSWD_MAX_ENTRIES));
+        })
+        .ok()?;
+    rx.recv_timeout(timeout).ok().flatten()
 }
 
 /// Parse regular human login accounts (`1000 <= uid < 65534` with interactive shell) from
@@ -947,6 +968,8 @@ UID_MAX 60000
 SYS_UID_MAX 999
 ";
         assert_eq!(parse_login_defs_uid_range(defs), (1000, 60000));
+        let passwd_out = enumerate_nss_passwd_bounded(64).expect("NSS passwd should yield entries");
+        assert!(passwd_out.lines().any(|l| l.starts_with("root:")));
         assert_eq!(parse_login_defs_uid_range("UID_MIN 5000\nUID_MAX 100"), (1000, 60000));
 
         let merged = "\

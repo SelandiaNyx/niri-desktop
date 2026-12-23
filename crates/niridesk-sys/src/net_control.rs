@@ -19,8 +19,6 @@ use crate::system_ops::SystemOpsError;
 /// Strictly allowlisted system remote-access units controllable via Polkit.
 pub const ALLOWED_REMOTE_SERVICE_UNITS: &[&str] = &["sshd.service", "tailscaled.service"];
 
-const NMCLI_DEVICE_FIELDS: &str = "GENERAL.DEVICE,GENERAL.TYPE,GENERAL.STATE,GENERAL.CONNECTION,GENERAL.HWADDR,IP4.ADDRESS,IP4.GATEWAY,IP4.DNS,IP6.ADDRESS";
-
 /// Summary of a detected network interface, IPv4/IPv6 addresses, gateway, and active DNS resolvers.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkInterfaceSummary {
@@ -357,38 +355,26 @@ fn probe_network_interfaces_fallback(
     summaries
 }
 
-/// Probe active network interfaces, IPs, gateways, and DNS resolvers using `nmcli` (4s timeout),
-/// skipping `lo` and falling back cleanly to `/sys/class/net` + `/etc/resolv.conf` if `nmcli` is
-/// absent or NetworkManager is inactive.
+/// Probe active network interfaces, IPs, gateways, and DNS resolvers directly via `zbus`
+/// `org.freedesktop.NetworkManager` (zero `nmcli` spawns), skipping `lo` and falling back cleanly
+/// to `/sys/class/net` + `/etc/resolv.conf` if NetworkManager D-Bus is unavailable.
 pub async fn probe_network_interfaces() -> Vec<NetworkInterfaceSummary> {
-    if command_in_path("nmcli") {
-        let mut cmd = Command::new("nmcli");
-        cmd.args(["-t", "-f", NMCLI_DEVICE_FIELDS, "device", "show"])
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .kill_on_drop(true);
-
-        if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(4), cmd.output()).await
-            && out.status.success()
+    if let Ok(mut parsed) = crate::dbus_services::probe_nm_devices_dbus().await
+        && !parsed.is_empty()
+    {
+        if parsed.iter().all(|i| i.dns_servers.is_empty())
+            && let Ok(resolv_raw) = tokio::fs::read_to_string("/etc/resolv.conf").await
         {
-            let raw = String::from_utf8_lossy(&out.stdout);
-            let mut parsed = parse_nmcli_device_show(&raw);
-            if !parsed.is_empty() {
-                if parsed.iter().all(|i| i.dns_servers.is_empty())
-                    && let Ok(resolv_raw) = tokio::fs::read_to_string("/etc/resolv.conf").await
-                {
-                    let fallback_dns = parse_resolv_conf_nameservers(&resolv_raw);
-                    if !fallback_dns.is_empty()
-                        && let Some(primary) = parsed
-                            .iter_mut()
-                            .find(|i| is_connected_interface(i) && !is_external_virtual_bridge(i))
-                    {
-                        primary.dns_servers = fallback_dns;
-                    }
-                }
-                return parsed;
+            let fallback_dns = parse_resolv_conf_nameservers(&resolv_raw);
+            if !fallback_dns.is_empty()
+                && let Some(primary) = parsed
+                    .iter_mut()
+                    .find(|i| is_connected_interface(i) && !is_external_virtual_bridge(i))
+            {
+                primary.dns_servers = fallback_dns;
             }
         }
+        return parsed;
     }
 
     tokio::task::spawn_blocking(|| {
@@ -567,88 +553,14 @@ fn format_command_failure_detail(out: &std::process::Output, fallback_op: &str) 
     )
 }
 
-fn classify_nmcli_failure(out: &std::process::Output, fallback_op: &str) -> SystemOpsError {
-    let detail = format_command_failure_detail(out, fallback_op);
-    let lower = detail.to_ascii_lowercase();
-    if lower.contains("not authorized") || lower.contains("authentication") {
-        SystemOpsError::PermissionDenied(detail)
-    } else {
-        SystemOpsError::CommandFailed(detail)
-    }
-}
-
-/// Apply a [`DnsPreset`] to an active NetworkManager connection (`nmcli connection modify` +
-/// `nmcli connection up`) with a strict 15-second timeout.
+/// Apply a [`DnsPreset`] to an active NetworkManager connection directly via `zbus`
+/// `Settings.Connection.Update` + `Device.Reapply` (zero `nmcli` spawns).
 pub async fn apply_nm_connection_dns(
     connection_name: &str,
     preset: DnsPreset,
 ) -> Result<(), SystemOpsError> {
-    let modify_args = build_nmcli_dns_modify_args(connection_name, preset)?;
-    if !command_in_path("nmcli") {
-        return Err(SystemOpsError::CommandFailed(
-            "nmcli is not installed to modify NetworkManager DNS settings".into(),
-        ));
-    }
-
-    let conn_owned = connection_name.to_string();
-    tokio::time::timeout(Duration::from_secs(15), async move {
-        let mut mod_cmd = Command::new("nmcli");
-        mod_cmd
-            .args(&modify_args)
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .kill_on_drop(true);
-        let mod_out = mod_cmd.output().await?;
-        if !mod_out.status.success() {
-            return Err(classify_nmcli_failure(&mod_out, "nmcli connection modify"));
-        }
-
-        // Prefer `nmcli device reapply` when we can resolve the active device so live TCP flows stay up;
-        // fall back to `nmcli connection up id <conn>` if reapply fails or no device matches.
-        let mut reapplied = false;
-        if let Ok(dev_out) = Command::new("nmcli")
-            .args(["-t", "-f", "DEVICE,CONNECTION", "device", "status"])
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .output()
-            .await
-            && dev_out.status.success()
-            && let Some(dev_name) = String::from_utf8_lossy(&dev_out.stdout)
-                .lines()
-                .find_map(|l| {
-                    let (dev, conn) = l.split_once(':')?;
-                    (conn == conn_owned && !dev.is_empty()).then(|| dev.to_string())
-                })
-            && let Ok(re_out) = Command::new("nmcli")
-                .args(["device", "reapply", &dev_name])
-                .env("LC_ALL", "C")
-                .stdin(Stdio::null())
-                .kill_on_drop(true)
-                .output()
-                .await
-            && re_out.status.success()
-        {
-            reapplied = true;
-        }
-        if !reapplied {
-            let mut up_cmd = Command::new("nmcli");
-            up_cmd
-                .args(["connection", "up", "id", &conn_owned])
-                .env("LC_ALL", "C")
-                .stdin(Stdio::null())
-                .kill_on_drop(true);
-            let up_out = up_cmd.output().await?;
-            if !up_out.status.success() {
-                return Err(classify_nmcli_failure(&up_out, "nmcli connection up"));
-            }
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|_| {
-        SystemOpsError::CommandFailed("timed out applying NetworkManager DNS preset".into())
-    })?
+    let valid_conn = validate_nm_connection_name(connection_name)?;
+    crate::dbus_services::apply_nm_connection_dns_dbus(valid_conn, preset).await
 }
 
 /// Build direct `systemctl` argv for enabling/disabling an allowlisted [`RemoteServiceKind`] via Polkit.

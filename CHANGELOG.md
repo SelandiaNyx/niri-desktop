@@ -5,6 +5,12 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Pure-Rust Kernel / I2C / D-Bus / Procfs / Libc Replacements (Wave C-2 / P1)
+- **Pure-Rust `/dev/i2c-*` DDC/CI + `logind` brightness (`niridesk-sys::brightness/`)**: Split `1,145`-line `brightness.rs` into `brightness/{mod,ddcci,tests}.rs`; implemented VESA DDC/CI 1.1 (`I2C_SLAVE 0x37`, `VCP 0x10`, XOR checksum, `45 ms` read wait, `50 ms` pacing, `30 s` cooldown) with zero `ddcutil` CLI spawns and automatic `org.freedesktop.login1.Session.SetBrightness` fallback on sysfs `EACCES`.
+- **Removed `notify-send`, `timedatectl`, `hostnamectl` spawns**: `window_rules.rs` dispatches strictly via session D-Bus `org.freedesktop.Notifications.Notify` (with updated Studio copy); `system_identity.rs` reads/writes `org.freedesktop.timedate1` and `org.freedesktop.hostname1` directly over `zbus`.
+- **Pure-Rust `libc` & `/proc` & `UDisks2`**: Replaced `id -Gn` with `libc::{getpwuid_r,getgrouplist,getgrgid_r}` (`account_greeter.rs`), `getent passwd` with mutex-guarded `libc::{setpwent,getpwent,endpwent}` (`niridesk-greeter/src/session.rs`), `ss -H -tulpn` with `/proc/net/{tcp,tcp6,udp,udp6}` + `/proc/<pid>/fd` (`firewall_ports.rs`), and `lsblk` with sysfs transport discovery (`timers_smart.rs`) + `org.freedesktop.UDisks2` `GetManagedObjects` with sysfs fallback (`storage_and_packages.rs`).
+- **Pure `zbus` NetworkManager governance (`dbus_services/nm_settings.rs`)**: Replaced all `nmcli` runtime calls in `net_control.rs` and `net_advanced.rs` with direct D-Bus device probing, `Settings.Connection.Update` + `Device.Reapply` live DNS switching, and UUID lifecycle/autoconnect/delete controls. Verified `0` P0+P1 banned `Command::new(...)` calls across `crates/`, **`1,019` passed / `0` failed**, and all 8 `--self-test` binaries green.
+
 ### Pure-Native Wallpaper, Capture & Hardware Recorder (Wave C-1 / P0)
 - **Retired AUR wallpaper backends (`mpvpaper` / `linux-wallpaperengine`)**: Deleted `niridesk-sys/src/wallpaper_engine/{external_backends,mpv_ipc,tests/mpv_ipc}.rs`; `niridesk-stage` and `niridesk-wallpaperd` are now the sole native renderers, with Workshop scenes falling back cleanly to static previews.
 - **Removed legacy CLI screenshot/clipboard fallbacks**: Stripped `select_region_slurp()`, `copy_bytes_to_wl_clipboard()`, and all `grim`/`slurp`/`satty`/`wl-copy` subprocess branches from `niridesk-sys/src/capture.rs` (missing `niridesk-capture` returns `CaptureError::MissingTool`).

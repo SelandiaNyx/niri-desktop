@@ -421,6 +421,9 @@ sample-user:x:1000:1000:Sample User,Room 42:/home/sample-user:/usr/bin/fish
     assert_eq!(parsed_pw.1, "Sample User");
     assert_eq!(parsed_pw.2, "/usr/bin/fish");
     assert!(parse_etc_passwd_for_uid(passwd_raw, 9999).is_none());
+    // SAFETY: `getuid()` is thread-safe and infallible.
+    let groups = super::account_greeter::probe_user_groups_libc(unsafe { libc::getuid() });
+    assert!(!groups.is_empty(), "libc getgrouplist must return current user's groups");
 
     assert!(validate_posix_username("sample-user").is_ok());
     assert!(validate_posix_username("-evil").is_err());
@@ -469,6 +472,40 @@ sample-user:x:1000:1000:Sample User,Room 42:/home/sample-user:/usr/bin/fish
             GREETER_BG_TARGET_PATH
         ]
     );
+}
+
+#[test]
+fn probes_listening_ports_from_mock_proc_without_ss() {
+    let tmp = TempDirGuard::new("niridesk-proc-ports");
+    fs::create_dir_all(tmp.0.join("net")).unwrap();
+    fs::create_dir_all(tmp.0.join("4242/fd")).unwrap();
+    fs::write(tmp.0.join("4242/comm"), "demo-srv\n").unwrap();
+    let _ = std::os::unix::fs::symlink("socket:[99991]", tmp.0.join("4242/fd/3"));
+    fs::write(
+        tmp.0.join("net/tcp"),
+        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+         0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 99991 1 0 100 0\n\
+         1: 00000000:0050 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 12345 1 0 100 0\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.0.join("net/udp"),
+        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+         0: 00000000:14E9 00000000:0000 07 00000000:00000000 00:00000000 00000000   100        0 55555 2 0 0\n",
+    )
+    .unwrap();
+
+    let ports = super::firewall_ports::probe_listening_ports_in(&tmp.0);
+    assert_eq!(ports.len(), 3);
+    assert_eq!(ports[0].port, 80);
+    assert_eq!(ports[0].proto, "tcp");
+    assert!(ports[0].is_public_bind);
+    assert_eq!(ports[1].port, 5353);
+    assert_eq!(ports[1].proto, "udp");
+    assert_eq!(ports[2].port, 8080);
+    assert_eq!(ports[2].pid, Some(4242));
+    assert_eq!(ports[2].process_name, "demo-srv");
+    assert!(!ports[2].is_public_bind);
 }
 
 #[tokio::test]

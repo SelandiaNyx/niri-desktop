@@ -16,6 +16,7 @@ use zbus::OwnedVariant;
 mod bluez;
 mod mpris_client;
 mod network_manager;
+pub mod nm_settings;
 mod polkit_agent;
 mod power_logind;
 
@@ -29,6 +30,11 @@ pub use mpris_client::{
 };
 pub use network_manager::{
     NetworkManagerClient, NetworkStatus, WifiAccessPoint, WifiSecurity, classify_nm_wifi_security,
+};
+pub use nm_settings::{
+    apply_nm_connection_dns_dbus, delete_nm_saved_connection_dbus, probe_nm_devices_dbus,
+    probe_nm_saved_connections_dbus, set_nm_connection_active_dbus,
+    set_nm_connection_autoconnect_dbus,
 };
 pub use polkit_agent::{
     POLKIT_AGENT_OBJECT_PATH, PolkitAgentEvent, PolkitAgentRegistration, PolkitAuthPrompt,

@@ -995,8 +995,23 @@ pub fn probe_block_devices_sysfs_in(
                 .unwrap_or_else(|| "nvme".to_string())
         } else if name.starts_with("vd") {
             "virtio".to_string()
+        } else if name.starts_with("mmcblk") {
+            "mmc".to_string()
         } else {
-            "sata".to_string()
+            let resolved = fs::canonicalize(&dev_sub)
+                .map(|p| p.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            if resolved.contains("/usb") {
+                "usb".to_string()
+            } else if resolved.contains("virtio") {
+                "virtio".to_string()
+            } else if resolved.contains("ata") {
+                "sata".to_string()
+            } else if resolved.contains("nvme") {
+                "nvme".to_string()
+            } else {
+                "sata".to_string()
+            }
         };
 
         let media_kind = if name.starts_with("nvme") {
@@ -1309,117 +1324,17 @@ async fn probe_single_smartctl_readonly(dev_path: &str) -> SmartCtlParsed {
     }
 }
 
-/// Probe all physical block devices (`/sys/block/{nvme*,sd*,vd*}`) with bounded `lsblk -J`
-/// enrichment and unprivileged `smartctl -j -H -A` checks (NEVER runs `sudo`/`pkexec`).
+/// Probe all physical block devices (`/sys/block/{nvme*,sd*,vd*,mmcblk*}`) with pure-sysfs
+/// metadata discovery and unprivileged `smartctl -j -H -A` checks (zero `lsblk` spawns; NEVER runs
+/// `sudo`/`pkexec`).
 pub async fn probe_block_devices_health() -> BlockHealthReport {
     let smartctl_installed = command_in_path("smartctl");
 
-    let sysfs_fut = tokio::task::spawn_blocking(|| {
+    let mut devices = tokio::task::spawn_blocking(|| {
         probe_block_devices_sysfs_in(Path::new("/sys/block"), Path::new("/sys/class/nvme"))
-    });
-
-    let lsblk_fut = async {
-        if !command_in_path("lsblk") {
-            return HashMap::new();
-        }
-        let Ok(Ok(out)) = tokio::time::timeout(
-            SUBPROCESS_PROBE_TIMEOUT,
-            Command::new("lsblk")
-                .args([
-                    "-d",
-                    "-J",
-                    "-b",
-                    "-o",
-                    "NAME,PATH,MODEL,SERIAL,SIZE,ROTA,TRAN,TYPE",
-                ])
-                .env("LC_ALL", "C")
-                .stdin(Stdio::null())
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await
-        else {
-            return HashMap::new();
-        };
-        if !out.status.success() {
-            return HashMap::new();
-        }
-        parse_lsblk_disks_json(&String::from_utf8_lossy(&out.stdout))
-    };
-
-    let (sysfs_res, lsblk_map) = tokio::join!(sysfs_fut, lsblk_fut);
-    let mut devices = sysfs_res.unwrap_or_default();
-
-    // Merge lsblk fallback metadata if sysfs left fields empty or discovered an extra physical disk.
-    for dev in &mut devices {
-        if let Some(meta) = lsblk_map.get(&dev.name) {
-            if (dev.model == dev.name || dev.model.is_empty())
-                && let Some(ref m) = meta.model
-            {
-                dev.model = m.clone();
-            }
-            if dev.serial.is_none() {
-                dev.serial = meta.serial.clone();
-            }
-            if dev.size_bytes == 0
-                && let Some(sz) = meta.size_bytes
-            {
-                dev.size_bytes = sz;
-            }
-            if let Some(ref tr) = meta.transport {
-                dev.transport = tr.clone();
-            }
-            if let Some(rota) = meta.rotational {
-                dev.rotational = rota;
-                if !dev.name.starts_with("nvme") {
-                    dev.media_kind = if rota {
-                        DriveMediaKind::Hdd
-                    } else {
-                        DriveMediaKind::SataOrVirtualSsd
-                    };
-                }
-            }
-        }
-    }
-
-    if devices.is_empty() && !lsblk_map.is_empty() {
-        let mut fallback_devs: Vec<BlockDeviceHealthInfo> = lsblk_map
-            .into_values()
-            .map(|meta| {
-                let rotational = meta.rotational.unwrap_or(false);
-                let media_kind = if meta.name.starts_with("nvme") {
-                    DriveMediaKind::NvmeSsd
-                } else if rotational {
-                    DriveMediaKind::Hdd
-                } else {
-                    DriveMediaKind::SataOrVirtualSsd
-                };
-                BlockDeviceHealthInfo {
-                    dev_path: format!("/dev/{}", meta.name),
-                    model: meta.model.unwrap_or_else(|| meta.name.clone()),
-                    name: meta.name,
-                    serial: meta.serial,
-                    firmware_rev: None,
-                    transport: meta.transport.unwrap_or_else(|| "unknown".to_string()),
-                    media_kind,
-                    rotational,
-                    size_bytes: meta.size_bytes.unwrap_or(0),
-                    temp_c: None,
-                    temp_crit_c: None,
-                    nvme_wear_percent_used: None,
-                    nvme_available_spare_percent: None,
-                    power_on_hours: None,
-                    media_errors: None,
-                    pcie_link_speed: None,
-                    nvme_state: None,
-                    smart_status: SmartHealthStatus::ToolUnavailable,
-                    smart_detail: None,
-                }
-            })
-            .collect();
-        fallback_devs.sort_by(|a, b| a.name.cmp(&b.name));
-        devices = fallback_devs;
-    }
+    })
+    .await
+    .unwrap_or_default();
 
     if smartctl_installed && !devices.is_empty() {
         let mut handles = Vec::with_capacity(devices.len());

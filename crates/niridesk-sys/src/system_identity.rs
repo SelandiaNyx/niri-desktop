@@ -11,12 +11,10 @@ use std::env;
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use tokio::process::Command;
 
 use crate::niri::validate_niri_config;
 use crate::system_ops::SystemOpsError;
@@ -205,24 +203,39 @@ fn read_first_nonempty(paths: &[&str]) -> Option<String> {
     None
 }
 
-async fn probe_timedatectl_ntp() -> (Option<bool>, Option<bool>) {
-    if !command_in_path("timedatectl") {
-        return (None, None);
-    }
-
-    let mut cmd = Command::new("timedatectl");
-    cmd.args(["show", "-p", "NTP", "-p", "NTPSynchronized"])
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null());
-
-    let Ok(Ok(out)) = tokio::time::timeout(IDENTITY_PROBE_TIMEOUT, cmd.output()).await else {
+async fn probe_timedate1_ntp_dbus() -> (Option<bool>, Option<bool>) {
+    let Ok(Ok(conn)) = tokio::time::timeout(IDENTITY_PROBE_TIMEOUT, zbus::Connection::system()).await
+    else {
         return (None, None);
     };
-    if !out.status.success() {
+    let Ok(Ok(proxy)) = tokio::time::timeout(
+        IDENTITY_PROBE_TIMEOUT,
+        zbus::Proxy::new(
+            &conn,
+            "org.freedesktop.timedate1",
+            "/org/freedesktop/timedate1",
+            "org.freedesktop.timedate1",
+        ),
+    )
+    .await
+    else {
         return (None, None);
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    parse_timedatectl_show_ntp(&stdout)
+    };
+    let ntp_enabled = tokio::time::timeout(
+        IDENTITY_PROBE_TIMEOUT,
+        proxy.get_property::<bool>("NTP"),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok);
+    let ntp_synchronized = tokio::time::timeout(
+        IDENTITY_PROBE_TIMEOUT,
+        proxy.get_property::<bool>("NTPSynchronized"),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok);
+    (ntp_enabled, ntp_synchronized)
 }
 
 /// Probe universal system identity, kernel release, CPU architecture, system locale, and NTP
@@ -252,7 +265,7 @@ pub async fn probe_system_identity() -> SystemIdentityInfo {
     });
 
     let (fs_res, (ntp_enabled, ntp_synchronized)) =
-        tokio::join!(fs_fut, probe_timedatectl_ntp());
+        tokio::join!(fs_fut, probe_timedate1_ntp_dbus());
 
     let (hostname, os_pretty_name, kernel_release, system_locale) = fs_res.unwrap_or_else(|_| {
         (
@@ -320,78 +333,71 @@ pub fn build_set_ntp_invocation(enabled: bool) -> (&'static str, Vec<String>) {
     )
 }
 
-fn is_polkit_denial(code: i32, stderr: &str) -> bool {
-    if matches!(code, 126 | 127) {
-        return true;
-    }
-    let lower = stderr.to_ascii_lowercase();
-    lower.contains("access denied")
-        || lower.contains("interactive authentication required")
+fn classify_dbus_identity_error(err: zbus::Error, op: &str) -> SystemOpsError {
+    let detail = err.to_string();
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("access denied")
+        || lower.contains("interactive authentication")
         || lower.contains("not authorized")
-        || lower.contains("authentication failed")
-        || lower.contains("authentication canceled")
-        || lower.contains("authentication cancelled")
-        || lower.contains("dismissed")
+        || lower.contains("authentication")
         || lower.contains("polkit")
+        || lower.contains("dismissed")
+    {
+        SystemOpsError::PermissionDenied(detail)
+    } else {
+        SystemOpsError::CommandFailed(format!("{op}: {detail}"))
+    }
 }
 
-async fn run_timed_identity_command(
-    program: &str,
-    args: &[String],
-    action_desc: &str,
-) -> Result<(), SystemOpsError> {
-    if !command_in_path(program) {
-        return Err(SystemOpsError::CommandFailed(format!(
-            "{program} is not available in PATH"
-        )));
-    }
-
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
-
-    let out = tokio::time::timeout(IDENTITY_MUTATE_TIMEOUT, cmd.output())
+/// Set the system hostname via `zbus` `org.freedesktop.hostname1.SetStaticHostname` (30s timeout, Polkit auth).
+pub async fn set_system_hostname(hostname: &str) -> Result<(), SystemOpsError> {
+    let clean = validate_rfc1123_hostname(hostname)?;
+    let fut = async {
+        let conn = zbus::Connection::system()
+            .await
+            .map_err(|e| classify_dbus_identity_error(e, "connect system bus"))?;
+        let proxy = zbus::Proxy::new(
+            &conn,
+            "org.freedesktop.hostname1",
+            "/org/freedesktop/hostname1",
+            "org.freedesktop.hostname1",
+        )
+        .await
+        .map_err(|e| classify_dbus_identity_error(e, "hostname1 proxy"))?;
+        proxy
+            .call::<_, _, ()>("SetStaticHostname", &(clean.as_str(), true))
+            .await
+            .map_err(|e| classify_dbus_identity_error(e, "SetStaticHostname"))
+    };
+    tokio::time::timeout(IDENTITY_MUTATE_TIMEOUT, fut)
         .await
         .map_err(|_| {
-            SystemOpsError::CommandFailed(format!("timed out running {action_desc}"))
-        })??;
-
-    if !out.status.success() {
-        let code = out.status.code().unwrap_or(-1);
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        if is_polkit_denial(code, &stderr) {
-            return Err(SystemOpsError::PermissionDenied(if stderr.is_empty() {
-                "Polkit authentication cancelled or denied".into()
-            } else {
-                stderr
-            }));
-        }
-        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        let detail = if !stderr.is_empty() {
-            stderr
-        } else if !stdout.is_empty() {
-            stdout
-        } else {
-            format!("{program} exited with status {code}")
-        };
-        return Err(SystemOpsError::CommandFailed(detail));
-    }
-
-    Ok(())
+            SystemOpsError::CommandFailed("timed out calling hostname1.SetStaticHostname".into())
+        })?
 }
 
-/// Set the system hostname via `hostnamectl set-hostname <name>` (30s timeout, Polkit D-Bus auth).
-pub async fn set_system_hostname(hostname: &str) -> Result<(), SystemOpsError> {
-    let (program, args) = build_set_hostname_invocation(hostname)?;
-    run_timed_identity_command(program, &args, "hostnamectl set-hostname").await
-}
-
-/// Enable or disable NTP network time synchronization via `timedatectl set-ntp true|false` (30s timeout).
+/// Enable or disable NTP network time synchronization via `zbus` `org.freedesktop.timedate1.SetNTP` (30s timeout).
 pub async fn set_ntp_sync(enabled: bool) -> Result<(), SystemOpsError> {
-    let (program, args) = build_set_ntp_invocation(enabled);
-    run_timed_identity_command(program, &args, "timedatectl set-ntp").await
+    let fut = async {
+        let conn = zbus::Connection::system()
+            .await
+            .map_err(|e| classify_dbus_identity_error(e, "connect system bus"))?;
+        let proxy = zbus::Proxy::new(
+            &conn,
+            "org.freedesktop.timedate1",
+            "/org/freedesktop/timedate1",
+            "org.freedesktop.timedate1",
+        )
+        .await
+        .map_err(|e| classify_dbus_identity_error(e, "timedate1 proxy"))?;
+        proxy
+            .call::<_, _, ()>("SetNTP", &(enabled, true))
+            .await
+            .map_err(|e| classify_dbus_identity_error(e, "SetNTP"))
+    };
+    tokio::time::timeout(IDENTITY_MUTATE_TIMEOUT, fut)
+        .await
+        .map_err(|_| SystemOpsError::CommandFailed("timed out calling timedate1.SetNTP".into()))?
 }
 
 /// Strictly validate a Niri keybind chord (rejects whitespace, quotes, `{`, `}`, `;`, newlines,

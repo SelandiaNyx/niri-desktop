@@ -140,8 +140,8 @@ use niridesk_sys::{NotificationRule, NotificationRuleAction, NotificationRuleEng
                 ),
                 tr(
                     loc,
-                    "优先通过会话 D-Bus 发送，未检测到 D-Bus 服务时自动回退至系统通知接口。",
-                    "Dispatches over session D-Bus first, falling back gracefully to notify-send.",
+                    "直接通过会话 D-Bus 桌面通知服务实时发送测试通知。",
+                    "Dispatches directly over session D-Bus (org.freedesktop.Notifications).",
                 ),
                 tr(
                     loc,
@@ -150,8 +150,8 @@ use niridesk_sys::{NotificationRule, NotificationRuleAction, NotificationRuleEng
                 ),
                 tr(
                     loc,
-                    "已通过系统通知接口发送测试通知，可对照下方历史确认规则效果。",
-                    "Sent test notification via notify-send fallback; check history below.",
+                    "已通过兼容通知通道发送测试通知，可对照下方历史确认规则效果。",
+                    "Sent test notification via compatibility channel; check history below.",
                 ),
                 tr(
                     loc,

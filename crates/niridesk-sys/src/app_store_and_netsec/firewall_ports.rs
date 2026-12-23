@@ -18,15 +18,16 @@
 //!   - Rejects port `0`, protocols outside `["tcp", "udp"]`, and rule numbers `0` before any
 //!     elevation occurs; firewalld updates pass the port flag via `$1` to avoid shell interpolation.
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::IpAddr;
 use std::path::Path;
 use std::process::Stdio;
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
+use crate::resource_io::{SocketProtocol, SocketState, load_proc_net_socket_table_in};
 use crate::system_ops::{SystemOpsError, parse_ufw_conf_enabled, systemctl_is_active};
 
 use super::{POLKIT_SHORT_TIMEOUT, SHORT_PROBE_TIMEOUT, command_in_path, run_pkexec_strict};
@@ -34,7 +35,8 @@ use super::{POLKIT_SHORT_TIMEOUT, SHORT_PROBE_TIMEOUT, command_in_path, run_pkex
 const UFW_CONF_PATH: &str = "/etc/ufw/ufw.conf";
 const UFW_USER_RULES_V4_PATH: &str = "/etc/ufw/user.rules";
 const UFW_USER_RULES_V6_PATH: &str = "/etc/ufw/user6.rules";
-const SS_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_PORT_PROC_PIDS: usize = 2048;
+const MAX_PORT_FDS_PER_PID: usize = 256;
 
 /// Active listening TCP/UDP socket parsed from `ss -H -tulpn`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,24 +146,121 @@ pub fn parse_ss_tulpn_output(raw: &str) -> Vec<ListeningPortInfo> {
     out
 }
 
-/// Probe live listening TCP/UDP ports via `ss -H -tulpn` (`3s` timeout).
-pub async fn probe_listening_ports() -> Vec<ListeningPortInfo> {
-    if !command_in_path("ss") {
-        return Vec::new();
+fn split_proc_endpoint(endpoint: &str) -> (String, u16) {
+    if let Some((addr, port_s)) = endpoint.rsplit_once(':')
+        && let Ok(port) = port_s.parse::<u16>()
+    {
+        return (addr.to_string(), port);
     }
-    let mut cmd = Command::new("ss");
-    cmd.args(["-H", "-tulpn"])
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
+    (endpoint.to_string(), 0)
+}
 
-    let Ok(Ok(out)) = tokio::time::timeout(SS_PROBE_TIMEOUT, cmd.output()).await else {
-        return Vec::new();
+fn scan_socket_owners_in(proc_root: &Path) -> HashMap<u64, (u32, String)> {
+    let mut owners = HashMap::new();
+    let Ok(entries) = fs::read_dir(proc_root) else {
+        return owners;
     };
-    if !out.status.success() && out.stdout.is_empty() {
+    for entry in entries.flatten().take(MAX_PORT_PROC_PIDS) {
+        let name = entry.file_name();
+        let Some(pid_str) = name.to_str() else {
+            continue;
+        };
+        if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        let fd_dir = entry.path().join("fd");
+        let Ok(fds) = fs::read_dir(&fd_dir) else {
+            continue;
+        };
+        let mut comm: Option<String> = None;
+        for fd_entry in fds.flatten().take(MAX_PORT_FDS_PER_PID) {
+            let Ok(target) = fs::read_link(fd_entry.path()) else {
+                continue;
+            };
+            let target_s = target.to_string_lossy();
+            let Some(rest) = target_s.strip_prefix("socket:[") else {
+                continue;
+            };
+            let Some(ino_s) = rest.strip_suffix(']') else {
+                continue;
+            };
+            if let Ok(ino) = ino_s.parse::<u64>() {
+                let proc_name = comm.get_or_insert_with(|| {
+                    fs::read_to_string(entry.path().join("comm"))
+                        .map(|s| s.trim().to_string())
+                        .unwrap_or_default()
+                });
+                owners.entry(ino).or_insert_with(|| (pid, proc_name.clone()));
+            }
+        }
+    }
+    owners
+}
+
+/// Pure-Rust listening TCP/UDP socket inspector reading `proc_root/net/{tcp,tcp6,udp,udp6}`
+/// and matching socket inodes against bounded `proc_root/<pid>/fd` symlinks (zero `ss` spawns).
+pub fn probe_listening_ports_in(proc_root: &Path) -> Vec<ListeningPortInfo> {
+    let table = load_proc_net_socket_table_in(proc_root);
+    if table.is_empty() {
         return Vec::new();
     }
-    parse_ss_tulpn_output(&String::from_utf8_lossy(&out.stdout))
+    let owners = scan_socket_owners_in(proc_root);
+    let mut seen: HashSet<(String, String, u16, Option<u32>)> = HashSet::new();
+    let mut out = Vec::new();
+
+    for entry in table.values() {
+        let is_listening = match entry.protocol {
+            SocketProtocol::Tcp | SocketProtocol::Tcp6 => entry.state == SocketState::Listen,
+            SocketProtocol::Udp | SocketProtocol::Udp6 => {
+                matches!(entry.state, SocketState::Close | SocketState::Bound)
+            }
+        };
+        if !is_listening {
+            continue;
+        }
+        let (local_addr, port) = split_proc_endpoint(&entry.local_endpoint);
+        if port == 0 {
+            continue;
+        }
+        let proto = match entry.protocol {
+            SocketProtocol::Tcp | SocketProtocol::Tcp6 => "tcp".to_string(),
+            SocketProtocol::Udp | SocketProtocol::Udp6 => "udp".to_string(),
+        };
+        let (pid, process_name) = match owners.get(&entry.inode) {
+            Some((p, n)) => (Some(*p), n.clone()),
+            None => (None, String::new()),
+        };
+        let key = (proto.clone(), local_addr.clone(), port, pid);
+        if !seen.insert(key) {
+            continue;
+        }
+        let is_public_bind = is_public_bind_addr(&local_addr);
+        out.push(ListeningPortInfo {
+            proto,
+            local_addr,
+            port,
+            process_name,
+            pid,
+            is_public_bind,
+        });
+    }
+    out.sort_by(|a, b| {
+        a.port
+            .cmp(&b.port)
+            .then_with(|| a.proto.cmp(&b.proto))
+            .then_with(|| a.local_addr.cmp(&b.local_addr))
+    });
+    out
+}
+
+/// Probe live listening TCP/UDP ports purely from `/proc` without spawning `ss`.
+pub async fn probe_listening_ports() -> Vec<ListeningPortInfo> {
+    tokio::task::spawn_blocking(|| probe_listening_ports_in(Path::new("/proc")))
+        .await
+        .unwrap_or_default()
 }
 
 /// Host firewall implementation detected on the Arch Linux machine.

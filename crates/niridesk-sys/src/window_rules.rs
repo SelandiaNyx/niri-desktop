@@ -23,11 +23,9 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::process::Command;
 use zbus::Variant as ZbusValue;
 
 use crate::db::{NotificationRow, StateStore, StoreError, default_state_db_path};
@@ -60,7 +58,6 @@ const MAX_REGEX_DEPTH: usize = 64;
 const MAX_REGEX_LEN: usize = 512;
 const NIRI_VALIDATE_TIMEOUT: Duration = Duration::from_secs(5);
 const DBUS_NOTIFY_TIMEOUT: Duration = Duration::from_secs(2);
-const NOTIFY_SEND_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Clean, valid commented header written when `conf/custom-window-rules.kdl` is initialized.
 pub const CUSTOM_WINDOW_RULES_FILE_HEADER: &str = "\
@@ -1090,7 +1087,7 @@ pub async fn send_test_desktop_notification(
     body: &str,
     urgency: u8,
 ) -> Result<TestNotificationOutcome, SystemOpsError> {
-    let clean_args = build_notify_send_args(app_name, summary, body, urgency)?;
+    let _clean_args = build_notify_send_args(app_name, summary, body, urgency)?;
     let clean_app = app_name.trim().to_string();
     let clean_summary = summary.trim().to_string();
     let clean_body = body.trim().to_string();
@@ -1132,30 +1129,14 @@ pub async fn send_test_desktop_notification(
         });
     }
 
-    // 2. Graceful `notify-send` fallback when available in PATH
-    if command_in_path("notify-send") {
-        let mut cmd = Command::new("notify-send");
-        cmd.args(&clean_args).stdin(Stdio::null());
-        let out = tokio::time::timeout(NOTIFY_SEND_TIMEOUT, cmd.output())
-            .await
-            .map_err(|_| SystemOpsError::CommandFailed("timed out running notify-send".into()))??;
-        if out.status.success() {
-            return Ok(TestNotificationOutcome {
-                method: TestNotificationDeliveryMethod::NotifySendFallback,
-                assigned_id: None,
-            });
-        }
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(SystemOpsError::CommandFailed(if stderr.is_empty() {
-            "notify-send exited with error".into()
-        } else {
-            stderr
-        }));
-    }
-
-    Err(SystemOpsError::CommandFailed(
-        "D-Bus org.freedesktop.Notifications unavailable and notify-send not installed".into(),
-    ))
+    let detail = match dbus_attempt {
+        Ok(Err(err)) => err.to_string(),
+        Err(_) => "timed out".to_string(),
+        Ok(Ok(_)) => unreachable!(),
+    };
+    Err(SystemOpsError::CommandFailed(format!(
+        "D-Bus org.freedesktop.Notifications unavailable: {detail}"
+    )))
 }
 
 #[cfg(test)]

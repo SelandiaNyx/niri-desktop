@@ -459,32 +459,9 @@ pub async fn probe_storage_overview() -> StorageOverview {
         (mounts, nvme_thermals)
     });
 
-    let lsblk_fut = async {
-        let mut removable_drives = Vec::new();
-        if command_in_path("lsblk")
-            && let Ok(Ok(out)) = tokio::time::timeout(
-                Duration::from_secs(3),
-                Command::new("lsblk")
-                    .args([
-                        "-J",
-                        "-b",
-                        "-o",
-                        "PATH,LABEL,FSTYPE,SIZE,MOUNTPOINT,RM,HOTPLUG,TYPE",
-                    ])
-                    .stdin(Stdio::null())
-                    .output(),
-            )
-            .await
-            && out.status.success()
-            && let Ok(val) = serde_json::from_slice::<Value>(&out.stdout)
-            && let Some(devs) = val.get("blockdevices").and_then(Value::as_array)
-        {
-            collect_lsblk_removable(devs, &mut removable_drives);
-        }
-        removable_drives
-    };
+    let udisks_fut = probe_removable_drives_udisks2_or_sysfs();
 
-    let (sys_res, removable_drives) = tokio::join!(sys_fut, lsblk_fut);
+    let (sys_res, removable_drives) = tokio::join!(sys_fut, udisks_fut);
     let (mounts, nvme_thermals) = sys_res.unwrap_or_default();
 
     StorageOverview {
@@ -494,6 +471,184 @@ pub async fn probe_storage_overview() -> StorageOverview {
     }
 }
 
+type UdisksManagedObjects = HashMap<
+    zbus::OwnedObjectPath,
+    HashMap<String, HashMap<String, zbus::OwnedVariant>>,
+>;
+
+fn decode_cstr_bytes(bytes: &[u8]) -> String {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+/// Extract removable/hotplug filesystems from `org.freedesktop.UDisks2` `GetManagedObjects`.
+pub fn collect_udisks2_removable(objects: &UdisksManagedObjects) -> Vec<RemovableDriveInfo> {
+    let mut out = Vec::new();
+    for ifaces in objects.values() {
+        let Some(block) = ifaces.get("org.freedesktop.UDisks2.Block") else {
+            continue;
+        };
+        if !ifaces.contains_key("org.freedesktop.UDisks2.Filesystem") {
+            continue;
+        }
+        let fstype = block
+            .get("IdType")
+            .and_then(|v| String::try_from(v.clone()).ok())
+            .unwrap_or_default();
+        if fstype.is_empty() || fstype == "swap" {
+            continue;
+        }
+        let dev_path = block
+            .get("Device")
+            .and_then(|v| Vec::<u8>::try_from(v.clone()).ok())
+            .map(|b| decode_cstr_bytes(&b))
+            .unwrap_or_default();
+        if dev_path.is_empty() {
+            continue;
+        }
+        let mountpoint = ifaces
+            .get("org.freedesktop.UDisks2.Filesystem")
+            .and_then(|fs_i| fs_i.get("MountPoints"))
+            .and_then(|v| Vec::<Vec<u8>>::try_from(v.clone()).ok())
+            .and_then(|mps| mps.into_iter().next())
+            .map(|b| decode_cstr_bytes(&b))
+            .filter(|s| !s.is_empty());
+        if let Some(ref m) = mountpoint
+            && PROTECTED_SYSTEM_MOUNTPOINTS.contains(&m.as_str())
+        {
+            continue;
+        }
+
+        let is_removable = block
+            .get("Drive")
+            .and_then(|v| zbus::OwnedObjectPath::try_from(v.clone()).ok())
+            .and_then(|drive_path| objects.get(&drive_path))
+            .and_then(|d_ifaces| d_ifaces.get("org.freedesktop.UDisks2.Drive"))
+            .is_some_and(|drv| {
+                let rm = drv
+                    .get("Removable")
+                    .and_then(|v| bool::try_from(v.clone()).ok())
+                    .unwrap_or(false);
+                let media_rm = drv
+                    .get("MediaRemovable")
+                    .and_then(|v| bool::try_from(v.clone()).ok())
+                    .unwrap_or(false);
+                let bus = drv
+                    .get("ConnectionBus")
+                    .and_then(|v| String::try_from(v.clone()).ok())
+                    .unwrap_or_default();
+                rm || media_rm || bus.eq_ignore_ascii_case("usb")
+            });
+
+        if !is_removable && mountpoint.as_deref().is_none_or(|m| !m.starts_with("/run/media/")) {
+            continue;
+        }
+        let label = block
+            .get("IdLabel")
+            .and_then(|v| String::try_from(v.clone()).ok())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| dev_path.clone());
+        let size_bytes = block
+            .get("Size")
+            .and_then(|v| u64::try_from(v.clone()).ok())
+            .unwrap_or(0);
+        out.push(RemovableDriveInfo {
+            block_device: dev_path,
+            label,
+            fstype,
+            size_bytes,
+            mountpoint,
+            removable: is_removable,
+        });
+    }
+    out.sort_by(|a, b| a.block_device.cmp(&b.block_device));
+    out
+}
+
+async fn probe_removable_drives_udisks2_or_sysfs() -> Vec<RemovableDriveInfo> {
+    let udisks_res = tokio::time::timeout(Duration::from_secs(3), async {
+        let conn = Connection::system().await?;
+        let om = Proxy::new(
+            &conn,
+            "org.freedesktop.UDisks2",
+            "/org/freedesktop/UDisks2",
+            "org.freedesktop.DBus.ObjectManager",
+        )
+        .await?;
+        let objects: UdisksManagedObjects = om.call("GetManagedObjects", &()).await?;
+        Ok::<Vec<RemovableDriveInfo>, zbus::Error>(collect_udisks2_removable(&objects))
+    })
+    .await;
+
+    if let Ok(Ok(drives)) = udisks_res {
+        return drives;
+    }
+
+    // Pure-Rust fallback when UDisks2 is unavailable: inspect `/sys/block/*` + `/proc/mounts`.
+    tokio::task::spawn_blocking(probe_removable_drives_sysfs_fallback)
+        .await
+        .unwrap_or_default()
+}
+
+fn probe_removable_drives_sysfs_fallback() -> Vec<RemovableDriveInfo> {
+    let mut mounts: HashMap<String, (String, String)> = HashMap::new();
+    if let Ok(raw) = fs::read_to_string("/proc/mounts") {
+        for line in raw.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 3 {
+                let dev = unescape_proc_mounts_field(parts[0]);
+                let mp = unescape_proc_mounts_field(parts[1]);
+                mounts.insert(dev, (mp, parts[2].to_string()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir("/sys/block") else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("loop") || name.starts_with("zram") || name.starts_with("ram") {
+            continue;
+        }
+        let bdir = entry.path();
+        let rm = fs::read_to_string(bdir.join("removable"))
+            .ok()
+            .is_some_and(|v| v.trim() == "1");
+        let is_usb = fs::canonicalize(bdir.join("device"))
+            .ok()
+            .is_some_and(|p| p.to_string_lossy().to_ascii_lowercase().contains("/usb"));
+        if !rm && !is_usb {
+            continue;
+        }
+        let dev_path = format!("/dev/{name}");
+        let (mountpoint, fstype) = match mounts.get(&dev_path) {
+            Some((mp, ft)) => {
+                if PROTECTED_SYSTEM_MOUNTPOINTS.contains(&mp.as_str()) {
+                    continue;
+                }
+                (Some(mp.clone()), ft.clone())
+            }
+            None => (None, String::new()),
+        };
+        let size_bytes = fs::read_to_string(bdir.join("size"))
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+            .saturating_mul(512);
+        out.push(RemovableDriveInfo {
+            block_device: dev_path.clone(),
+            label: dev_path,
+            fstype,
+            size_bytes,
+            mountpoint,
+            removable: rm || is_usb,
+        });
+    }
+    out
+}
+
+#[allow(dead_code)]
 fn collect_lsblk_removable(nodes: &[Value], out: &mut Vec<RemovableDriveInfo>) {
     for node in nodes {
         if let Some(children) = node.get("children").and_then(Value::as_array) {
@@ -1366,5 +1521,64 @@ mod tests {
         assert_eq!(entries[0].priority, 4);
         assert_eq!(entries[0].pid, Some(4242));
         assert_eq!(entries[0].message, "20:52:43 WARN niri: pageflip");
+    }
+
+    #[test]
+    fn collects_udisks2_removable_filesystems_and_skips_protected_root() {
+        let mut objects: UdisksManagedObjects = HashMap::new();
+        let drive_path =
+            zbus::OwnedObjectPath::try_from("/org/freedesktop/UDisks2/drives/USB_TEST").unwrap();
+        let mut drive_props = HashMap::new();
+        drive_props.insert("Removable".to_string(), Variant::from(true).try_to_owned().unwrap());
+        drive_props.insert("ConnectionBus".to_string(), Variant::from("usb").try_to_owned().unwrap());
+        let mut drive_ifaces = HashMap::new();
+        drive_ifaces.insert("org.freedesktop.UDisks2.Drive".to_string(), drive_props);
+        objects.insert(drive_path.clone(), drive_ifaces);
+
+        // Removable USB partition -> included
+        let usb_path =
+            zbus::OwnedObjectPath::try_from("/org/freedesktop/UDisks2/block_devices/sdb1").unwrap();
+        let mut usb_block = HashMap::new();
+        usb_block.insert("Device".to_string(), Variant::from(b"/dev/sdb1\0".to_vec()).try_to_owned().unwrap());
+        usb_block.insert("IdType".to_string(), Variant::from("exfat").try_to_owned().unwrap());
+        usb_block.insert("IdLabel".to_string(), Variant::from("USBKEY").try_to_owned().unwrap());
+        usb_block.insert("Size".to_string(), Variant::from(64_000_u64).try_to_owned().unwrap());
+        usb_block.insert("Drive".to_string(), Variant::from(drive_path.clone()).try_to_owned().unwrap());
+        let mut usb_fs = HashMap::new();
+        usb_fs.insert(
+            "MountPoints".to_string(),
+            Variant::from(vec![b"/run/media/test/USBKEY\0".to_vec()])
+                .try_to_owned()
+                .unwrap(),
+        );
+        let mut usb_ifaces = HashMap::new();
+        usb_ifaces.insert("org.freedesktop.UDisks2.Block".to_string(), usb_block);
+        usb_ifaces.insert("org.freedesktop.UDisks2.Filesystem".to_string(), usb_fs);
+        objects.insert(usb_path, usb_ifaces);
+
+        // Protected `/` root partition -> excluded even if marked removable
+        let root_path =
+            zbus::OwnedObjectPath::try_from("/org/freedesktop/UDisks2/block_devices/sda1").unwrap();
+        let mut root_block = HashMap::new();
+        root_block.insert("Device".to_string(), Variant::from(b"/dev/sda1\0".to_vec()).try_to_owned().unwrap());
+        root_block.insert("IdType".to_string(), Variant::from("btrfs").try_to_owned().unwrap());
+        root_block.insert("Drive".to_string(), Variant::from(drive_path).try_to_owned().unwrap());
+        let mut root_fs = HashMap::new();
+        root_fs.insert(
+            "MountPoints".to_string(),
+            Variant::from(vec![b"/\0".to_vec()]).try_to_owned().unwrap(),
+        );
+        let mut root_ifaces = HashMap::new();
+        root_ifaces.insert("org.freedesktop.UDisks2.Block".to_string(), root_block);
+        root_ifaces.insert("org.freedesktop.UDisks2.Filesystem".to_string(), root_fs);
+        objects.insert(root_path, root_ifaces);
+
+        let drives = collect_udisks2_removable(&objects);
+        assert_eq!(drives.len(), 1);
+        assert_eq!(drives[0].block_device, "/dev/sdb1");
+        assert_eq!(drives[0].label, "USBKEY");
+        assert_eq!(drives[0].fstype, "exfat");
+        assert_eq!(drives[0].mountpoint.as_deref(), Some("/run/media/test/USBKEY"));
+        assert!(drives[0].removable);
     }
 }

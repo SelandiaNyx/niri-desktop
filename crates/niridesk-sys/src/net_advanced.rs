@@ -51,9 +51,6 @@ pub const HOSTS_BEGIN_MARKER: &str = "# BEGIN NIRIDESK HOSTS";
 /// Closing delimiter for Studio-managed custom `/etc/hosts` mappings.
 pub const HOSTS_END_MARKER: &str = "# END NIRIDESK HOSTS";
 
-const NMCLI_CONN_FIELDS: &str = "NAME,UUID,TYPE,AUTOCONNECT,DEVICE,STATE";
-const NMCLI_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
-const NMCLI_MUTATE_TIMEOUT: Duration = Duration::from_secs(20);
 const WG_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const PROXY_ALLOWED_SCHEMES: &[&str] = &["http", "https", "socks4", "socks4a", "socks5", "socks5h"];
 
@@ -297,87 +294,18 @@ pub fn build_nmcli_delete_args(
     ])
 }
 
-fn format_cmd_err(out: &std::process::Output, op: &str) -> String {
-    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-    if !stderr.is_empty() {
-        return stderr;
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if !stdout.is_empty() {
-        return stdout;
-    }
-    format!("{op} exited with status {}", out.status.code().unwrap_or(-1))
-}
-
-fn classify_nmcli_error(out: &std::process::Output, op: &str) -> SystemOpsError {
-    let detail = format_cmd_err(out, op);
-    let lower = detail.to_ascii_lowercase();
-    if lower.contains("not authorized")
-        || lower.contains("authentication")
-        || lower.contains("insufficient privileges")
-    {
-        SystemOpsError::PermissionDenied(detail)
-    } else {
-        SystemOpsError::CommandFailed(detail)
-    }
-}
-
-async fn run_nmcli_mutating(args: &[String], op_desc: &str) -> Result<(), SystemOpsError> {
-    if !command_in_path("nmcli") {
-        return Err(SystemOpsError::CommandFailed(
-            "nmcli is not installed on this system".into(),
-        ));
-    }
-    let mut cmd = Command::new("nmcli");
-    cmd.args(args)
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
-
-    let out = tokio::time::timeout(NMCLI_MUTATE_TIMEOUT, cmd.output())
-        .await
-        .map_err(|_| SystemOpsError::CommandFailed(format!("timed out running {op_desc}")))??;
-
-    if !out.status.success() {
-        return Err(classify_nmcli_error(&out, op_desc));
-    }
-    Ok(())
-}
-
-/// Probe all saved NetworkManager connections dynamically via `nmcli` (4s timeout), returning
-/// an empty list cleanly if `nmcli` is missing or NetworkManager is inactive.
+/// Probe all saved NetworkManager connections directly over `zbus` (zero `nmcli` spawns),
+/// returning an empty list cleanly if NetworkManager D-Bus is inactive.
 pub async fn probe_nm_saved_connections() -> Vec<NmSavedConnection> {
-    if !command_in_path("nmcli") {
-        return Vec::new();
-    }
-    let mut cmd = Command::new("nmcli");
-    cmd.args(["-t", "-f", NMCLI_CONN_FIELDS, "connection", "show"])
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
-
-    let Ok(Ok(out)) = tokio::time::timeout(NMCLI_PROBE_TIMEOUT, cmd.output()).await else {
-        return Vec::new();
-    };
-    if !out.status.success() {
-        return Vec::new();
-    }
-    let raw = String::from_utf8_lossy(&out.stdout);
-    parse_nmcli_connections(&raw)
+    crate::dbus_services::probe_nm_saved_connections_dbus()
+        .await
+        .unwrap_or_default()
 }
 
 /// Activate (`connect = true`) or deactivate (`connect = false`) a NetworkManager connection by UUID.
 pub async fn set_nm_connection_active(uuid: &str, connect: bool) -> Result<(), SystemOpsError> {
-    let args = build_nmcli_connection_toggle_args(uuid, connect)?;
-    run_nmcli_mutating(
-        &args,
-        if connect {
-            "nmcli connection up"
-        } else {
-            "nmcli connection down"
-        },
-    )
-    .await
+    let clean_uuid = validate_nm_uuid(uuid)?;
+    crate::dbus_services::set_nm_connection_active_dbus(&clean_uuid, connect).await
 }
 
 /// Toggle `connection.autoconnect` (`yes` / `no`) on a saved NetworkManager profile by UUID.
@@ -385,19 +313,13 @@ pub async fn set_nm_connection_autoconnect(
     uuid: &str,
     autoconnect: bool,
 ) -> Result<(), SystemOpsError> {
-    let args = build_nmcli_autoconnect_args(uuid, autoconnect)?;
-    run_nmcli_mutating(&args, "nmcli connection modify autoconnect").await
+    let clean_uuid = validate_nm_uuid(uuid)?;
+    crate::dbus_services::set_nm_connection_autoconnect_dbus(&clean_uuid, autoconnect).await
 }
 
 /// Safely delete a saved NetworkManager profile by UUID after verifying live state is not active.
 pub async fn delete_nm_saved_connection(uuid: &str) -> Result<(), SystemOpsError> {
     let clean_uuid = validate_nm_uuid(uuid)?;
-    if !command_in_path("nmcli") {
-        return Err(SystemOpsError::CommandFailed(
-            "nmcli is not installed on this system".into(),
-        ));
-    }
-
     let current = probe_nm_saved_connections().await;
     let Some(profile) = current
         .into_iter()
@@ -407,9 +329,8 @@ pub async fn delete_nm_saved_connection(uuid: &str) -> Result<(), SystemOpsError
             "NetworkManager profile '{clean_uuid}' was not found or is active-only"
         )));
     };
-
-    let args = build_nmcli_delete_args(&profile)?;
-    run_nmcli_mutating(&args, "nmcli connection delete").await
+    let _ = build_nmcli_delete_args(&profile)?;
+    crate::dbus_services::delete_nm_saved_connection_dbus(&clean_uuid).await
 }
 
 fn normalize_wg_none(raw: &str) -> Option<String> {
