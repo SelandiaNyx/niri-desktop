@@ -118,6 +118,8 @@ pub enum CliCommand {
     PerfStatus,
     /// Query and display current hardware screen-recording status (`record status`).
     RecordStatus,
+    /// Query and display current active Niri screencast status (`cast status`).
+    CastStatus,
     /// Toggle UI language (`zh_CN` <-> `en_US`) computed against current daemon snapshot.
     LocaleToggle,
     /// Lock session via daemon RPC with direct `execvp("niridesk-lock")` fallback if unreachable.
@@ -346,7 +348,9 @@ where
     match invocation.command {
         CliCommand::Rpc(req) => Ok(req),
         CliCommand::Lock => Ok(DaemonRequest::LockSession),
-        CliCommand::PerfStatus | CliCommand::RecordStatus => Ok(DaemonRequest::GetStateSnapshot),
+        CliCommand::PerfStatus | CliCommand::RecordStatus | CliCommand::CastStatus => {
+            Ok(DaemonRequest::GetStateSnapshot)
+        }
         CliCommand::LocaleToggle => Ok(DaemonRequest::SetLocale {
             locale: UiLocale::from_env().toggle(),
         }),
@@ -1528,6 +1532,121 @@ fn parse_subcommand(cmd: &str, rest: &[String]) -> Result<CliCommand, CliParseEr
                 }),
             }
         }
+        "cast" => match rest.first().map(String::as_str) {
+            None | Some("status") | Some("--status") => {
+                ensure_no_extra_args(cmd, rest.get(1..).unwrap_or(&[]))?;
+                Ok(CliCommand::CastStatus)
+            }
+            Some("window") => {
+                ensure_no_extra_args(cmd, rest.get(2..).unwrap_or(&[]))?;
+                let id = match rest.get(1) {
+                    None => None,
+                    Some(raw) => Some(raw.parse::<u64>().map_err(|_| CliParseError::InvalidArgument {
+                        command: cmd.to_string(),
+                        reason: format!("invalid window id '{raw}'"),
+                    })?),
+                };
+                Ok(CliCommand::Rpc(DaemonRequest::CastSetWindow { id }))
+            }
+            Some("monitor") | Some("output") => {
+                ensure_no_extra_args(cmd, rest.get(2..).unwrap_or(&[]))?;
+                let output = rest.get(1).cloned().filter(|s| !s.trim().is_empty());
+                Ok(CliCommand::Rpc(DaemonRequest::CastSetMonitor { output }))
+            }
+            Some("clear") => {
+                ensure_no_extra_args(cmd, rest.get(1..).unwrap_or(&[]))?;
+                Ok(CliCommand::Rpc(DaemonRequest::CastClearTarget))
+            }
+            Some("stop") => {
+                ensure_no_extra_args(cmd, rest.get(2..).unwrap_or(&[]))?;
+                let Some(raw) = rest.get(1) else {
+                    return Err(CliParseError::InvalidArgument {
+                        command: cmd.to_string(),
+                        reason: "missing <session-id> for 'cast stop'".to_string(),
+                    });
+                };
+                let session_id = raw.parse::<u64>().map_err(|_| CliParseError::InvalidArgument {
+                    command: cmd.to_string(),
+                    reason: format!("invalid session id '{raw}'"),
+                })?;
+                Ok(CliCommand::Rpc(DaemonRequest::CastStop { session_id }))
+            }
+            Some("stop-all") => {
+                ensure_no_extra_args(cmd, rest.get(1..).unwrap_or(&[]))?;
+                Ok(CliCommand::Rpc(DaemonRequest::CastStopAll))
+            }
+            Some(other) => Err(CliParseError::InvalidArgument {
+                command: cmd.to_string(),
+                reason: format!("expected status|window|monitor|clear|stop|stop-all, got '{other}'"),
+            }),
+        },
+        "workspace" => match rest.first().map(String::as_str) {
+            Some("rename") => {
+                let mut name: Option<String> = None;
+                let mut workspace: Option<String> = None;
+                let mut i = 1usize;
+                while i < rest.len() {
+                    match rest[i].as_str() {
+                        "--workspace" | "-w" => {
+                            let Some(val) = rest.get(i + 1) else {
+                                return Err(CliParseError::InvalidArgument {
+                                    command: cmd.to_string(),
+                                    reason: "missing value after --workspace".to_string(),
+                                });
+                            };
+                            workspace = Some(val.clone());
+                            i += 2;
+                        }
+                        _ if rest[i].starts_with("--workspace=") => {
+                            workspace = Some(rest[i]["--workspace=".len()..].to_string());
+                            i += 1;
+                        }
+                        tok if tok.starts_with('-') => {
+                            return Err(CliParseError::InvalidArgument {
+                                command: cmd.to_string(),
+                                reason: format!("unknown option '{tok}'"),
+                            });
+                        }
+                        raw => {
+                            if name.is_none() {
+                                name = Some(raw.to_string());
+                                i += 1;
+                            } else {
+                                return Err(CliParseError::InvalidArgument {
+                                    command: cmd.to_string(),
+                                    reason: format!("unexpected trailing argument '{raw}'"),
+                                });
+                            }
+                        }
+                    }
+                }
+                let Some(name) = name.filter(|s| !s.trim().is_empty()) else {
+                    return Err(CliParseError::InvalidArgument {
+                        command: cmd.to_string(),
+                        reason: "missing workspace name for 'workspace rename <name>'".to_string(),
+                    });
+                };
+                Ok(CliCommand::Rpc(DaemonRequest::WorkspaceRename {
+                    name,
+                    workspace,
+                }))
+            }
+            Some("unname") | Some("clear-name") => {
+                ensure_no_extra_args(cmd, rest.get(2..).unwrap_or(&[]))?;
+                let workspace = rest.get(1).cloned().filter(|s| !s.trim().is_empty());
+                Ok(CliCommand::Rpc(DaemonRequest::WorkspaceClearName {
+                    workspace,
+                }))
+            }
+            other => Err(CliParseError::InvalidArgument {
+                command: cmd.to_string(),
+                reason: format!("expected rename|unname, got {other:?}"),
+            }),
+        },
+        "overview-toggle" | "toggle-overview" => {
+            ensure_no_extra_args(cmd, rest)?;
+            Ok(CliCommand::Rpc(DaemonRequest::ToggleOverview))
+        }
         "surface" => {
             let Some(target) = rest.first() else {
                 return Err(CliParseError::InvalidArgument {
@@ -1939,6 +2058,11 @@ SURFACES & 10 STUDIO DOMAINS:
 CAPTURE, HARDWARE, MEDIA & THEMES:
   ocr                                   Capture region screen OCR to clipboard (Mod+Shift+O)
   record [toggle|status]                Toggle hardware screen recording or query status (Mod+Shift+R)
+  cast [status|window [id]|monitor [out]|clear|stop <session-id>|stop-all]
+                                        Inspect or retarget active Niri 26.04 screencast streams
+  workspace rename <name> [--workspace <ref>] | unname [ref]
+                                        Temporarily rename a runtime Niri workspace (non-persistent)
+  overview-toggle                       Toggle Niri native Overview mode
   color-pick [--format hex|rgb|hsl]     Pick screen pixel via Niri, copy color & show swatch OSD
   volume <up|down|set|mute|mic> [step]  Step/set PipeWire sink volume or toggle mute/mic
   brightness <up|down|set> [step]       Step/set backlight or DDC/CI monitor brightness
@@ -1999,6 +2123,9 @@ NiriDesk 原生桌面命令行控制器
 录屏识字、硬件、媒体与主题：
   ocr                 选区离线屏幕识字并写入剪贴板 (Mod+Shift+O)
   record              切换 GPU 硬件录屏或查看录制状态 (Mod+Shift+R)
+  cast                查询或切换当前 Niri 投屏目标与停止会话
+  workspace           临时重命名或清除当前会话工作区名称
+  overview-toggle     切换 Niri 原生总览视图
   color-pick          Niri 原生屏幕像素取色 (Mod+Shift+C)
   volume              调节 PipeWire 音量或静音开关
   brightness          调节屏幕背光或 DDC/CI 硬件亮度

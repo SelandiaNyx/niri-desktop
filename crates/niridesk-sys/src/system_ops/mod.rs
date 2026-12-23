@@ -241,9 +241,10 @@ pub use health_audit::{
     restore_factory_defaults_transactional, run_seven_layer_health_audit,
 };
 pub use kdl_and_prefs::{
-    AppearanceConfigFile, DefaultAppRole, DesktopSettingsKdl, InputSettingsKdl,
-    LanguageConfigFile, is_valid_iana_timezone, list_available_timezones, query_default_apps,
-    read_system_timezone, set_default_app, set_system_timezone,
+    AppearanceConfigFile, DefaultAppRole, DesktopSettingsKdl, GesturesSettingsKdl,
+    InputSettingsKdl, LanguageConfigFile, OverviewSettingsKdl, is_valid_iana_timezone,
+    list_available_timezones, query_default_apps, read_system_timezone, set_default_app,
+    set_system_timezone,
 };
 pub use keyring_audit::{
     GREETD_GREETER_PAM_TEMPLATE, KeyringAuditReport, KeyringPamApplyOutcome, KeyringPamStatus,

@@ -1212,5 +1212,32 @@ async fn handle_mock_request(
                 message: format!("unknown desktop mode '{action}'"),
             },
         },
+        DaemonRequest::CastSetWindow { id } => DaemonResponse::Ack {
+            message: format!("cast_window={}", id.map_or("focused".into(), |v| v.to_string())),
+        },
+        DaemonRequest::CastSetMonitor { output } => DaemonResponse::Ack {
+            message: format!("cast_monitor={}", output.unwrap_or_else(|| "focused".into())),
+        },
+        DaemonRequest::CastClearTarget => DaemonResponse::Ack {
+            message: "cast_target=cleared".to_string(),
+        },
+        DaemonRequest::CastStop { session_id } => DaemonResponse::Ack {
+            message: format!("cast_stopped_session={session_id}"),
+        },
+        DaemonRequest::CastStopAll => DaemonResponse::Ack {
+            message: "cast_stopped_all=0".to_string(),
+        },
+        DaemonRequest::WorkspaceRename { name, .. } => DaemonResponse::Ack {
+            message: format!("workspace_renamed={name}"),
+        },
+        DaemonRequest::WorkspaceClearName { .. } => DaemonResponse::Ack {
+            message: "workspace_name_cleared".to_string(),
+        },
+        DaemonRequest::ToggleOverview => {
+            guard.snapshot.overview_open = !guard.snapshot.overview_open;
+            DaemonResponse::Ack {
+                message: format!("overview_open={}", guard.snapshot.overview_open),
+            }
+        }
     }
 }

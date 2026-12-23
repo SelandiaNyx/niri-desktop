@@ -156,6 +156,187 @@ pub struct NiriOutput {
     pub logical: Option<NiriLogicalOutput>,
 }
 
+/// Strategy for writing persistent `output "<selector>"` blocks in `conf/display-settings.kdl`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputIdentityMode {
+    /// Prefer EDID `make model serial` (or `make model` when serial is placeholder and model is unique).
+    #[default]
+    AutoEdid,
+    /// Always match by DRM connector name (e.g. `DP-6`, `HDMI-A-1`).
+    Connector,
+}
+
+/// Reason why `NiriOutput::resolve_kdl_selector` could not use a full `make model serial` EDID key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdidFallbackReason {
+    MissingEdid,
+    PlaceholderSerial,
+    DuplicateModelWithoutSerial,
+}
+
+/// Result of resolving a persistent KDL monitor selector under the 3-state EDID anti-collision policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputSelectorResolution {
+    pub selector: String,
+    pub uses_edid: bool,
+    pub fallback_reason: Option<EdidFallbackReason>,
+}
+
+/// Return `true` when an EDID serial string is absent or a common firmware placeholder
+/// (empty, all zeros, all `F`s, all hyphens, `"Unknown"`, `"0x0"`, `"123456789"`, etc.).
+pub fn is_placeholder_edid_serial(serial: Option<&str>) -> bool {
+    let Some(raw) = serial else {
+        return true;
+    };
+    let s = raw.trim();
+    if s.is_empty() {
+        return true;
+    }
+    if s.bytes().all(|b| b == b'0' || b == b'-' || b == b' ')
+        || s.bytes().all(|b| b.eq_ignore_ascii_case(&b'f'))
+    {
+        return true;
+    }
+    matches!(
+        s.to_ascii_lowercase().as_str(),
+        "unknown" | "none" | "n/a" | "na" | "null" | "0x0" | "default" | "serial" | "123456789" | "1234567890"
+    )
+}
+
+impl NiriOutput {
+    /// Resolve the safest persistent KDL `output "<selector>"` identifier across `peers`:
+    /// 1. Unique non-placeholder `serial` -> `"<make> <model> <serial>"`
+    /// 2. Placeholder/missing `serial` with unique `(make, model)` -> `"<make> <model>"`
+    /// 3. Duplicate `(make, model)` without unique serial (or missing EDID) -> connector `name`
+    pub fn resolve_kdl_selector(
+        &self,
+        peers: &[&NiriOutput],
+        preferred: OutputIdentityMode,
+    ) -> OutputSelectorResolution {
+        if preferred == OutputIdentityMode::Connector {
+            return OutputSelectorResolution {
+                selector: self.name.clone(),
+                uses_edid: false,
+                fallback_reason: None,
+            };
+        }
+
+        let make = self.make.trim();
+        let model = self.model.trim();
+        if make.is_empty() && model.is_empty() {
+            return OutputSelectorResolution {
+                selector: self.name.clone(),
+                uses_edid: false,
+                fallback_reason: Some(EdidFallbackReason::MissingEdid),
+            };
+        }
+
+        let make_model = match (make.is_empty(), model.is_empty()) {
+            (false, false) => format!("{make} {model}"),
+            (false, true) => make.to_string(),
+            (true, false) => model.to_string(),
+            (true, true) => unreachable!(),
+        };
+
+        let norm_mm = (make.to_ascii_lowercase(), model.to_ascii_lowercase());
+        if !is_placeholder_edid_serial(self.serial.as_deref()) {
+            let serial = self.serial.as_deref().unwrap_or_default().trim();
+            let norm_serial = serial.to_ascii_lowercase();
+            let collides = peers.iter().any(|p| {
+                p.name != self.name
+                    && (p.make.trim().to_ascii_lowercase(), p.model.trim().to_ascii_lowercase())
+                        == norm_mm
+                    && p.serial
+                        .as_deref()
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .as_deref()
+                        == Some(norm_serial.as_str())
+            });
+            if !collides {
+                return OutputSelectorResolution {
+                    selector: format!("{make_model} {serial}"),
+                    uses_edid: true,
+                    fallback_reason: None,
+                };
+            }
+            return OutputSelectorResolution {
+                selector: self.name.clone(),
+                uses_edid: false,
+                fallback_reason: Some(EdidFallbackReason::DuplicateModelWithoutSerial),
+            };
+        }
+
+        let has_duplicate_model = peers.iter().any(|p| {
+            p.name != self.name
+                && (p.make.trim().to_ascii_lowercase(), p.model.trim().to_ascii_lowercase())
+                    == norm_mm
+        });
+        if has_duplicate_model {
+            OutputSelectorResolution {
+                selector: self.name.clone(),
+                uses_edid: false,
+                fallback_reason: Some(EdidFallbackReason::DuplicateModelWithoutSerial),
+            }
+        } else {
+            OutputSelectorResolution {
+                selector: make_model,
+                uses_edid: true,
+                fallback_reason: Some(EdidFallbackReason::PlaceholderSerial),
+            }
+        }
+    }
+}
+
+/// Screencast transport backend reported by Niri 26.04 `Casts` / `EventStream`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NiriCastKind {
+    PipeWire,
+    WlrScreencopy,
+    #[default]
+    #[serde(other)]
+    Other,
+}
+
+/// Screencast capture target reported by Niri 26.04.
+/// Note: `CastTarget::Nothing` serializes on the wire as `{"Nothing":{}}` (struct variant).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NiriCastTarget {
+    Nothing {},
+    Output { name: String },
+    Window { id: u64 },
+    #[serde(other)]
+    Other,
+}
+
+impl Default for NiriCastTarget {
+    fn default() -> Self {
+        Self::Nothing {}
+    }
+}
+
+/// Single screencast stream entry matching verified Niri 26.04 wire JSON.
+/// Primary-key invariant: `EventStream::CastStopped` carries `stream_id`, whereas
+/// `Action::StopCast` requires `session_id` (one session may own multiple streams).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NiriCast {
+    pub stream_id: u64,
+    pub session_id: u64,
+    #[serde(default)]
+    pub kind: NiriCastKind,
+    #[serde(default)]
+    pub target: NiriCastTarget,
+    #[serde(default)]
+    pub is_dynamic_target: bool,
+    #[serde(default)]
+    pub is_active: bool,
+    #[serde(default)]
+    pub pid: Option<i32>,
+    #[serde(default)]
+    pub pw_node_id: Option<u32>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NiriWorkspace {
     pub id: u64,
@@ -301,19 +482,39 @@ pub enum NiriAction {
         show_pointer: bool,
         path: Option<String>,
     },
+    SetDynamicCastWindow {
+        id: Option<u64>,
+    },
+    SetDynamicCastMonitor {
+        output: Option<String>,
+    },
+    ClearDynamicCastTarget,
+    StopCast {
+        session_id: u64,
+    },
+    SetWorkspaceName {
+        name: String,
+        reference: Option<WorkspaceReference>,
+    },
+    UnsetWorkspaceName {
+        reference: Option<WorkspaceReference>,
+    },
     Spawn { command: Vec<String> },
+}
+
+fn workspace_reference_to_wire(reference: &WorkspaceReference) -> Value {
+    match reference {
+        WorkspaceReference::Id(id) => json!({ "Id": id }),
+        WorkspaceReference::Index(idx) => json!({ "Index": idx }),
+        WorkspaceReference::Name(name) => json!({ "Name": name }),
+    }
 }
 
 impl NiriAction {
     pub fn to_wire_json(&self) -> Value {
         let action_obj = match self {
             Self::FocusWorkspace(reference) => {
-                let ref_val = match reference {
-                    WorkspaceReference::Id(id) => json!({ "Id": id }),
-                    WorkspaceReference::Index(idx) => json!({ "Index": idx }),
-                    WorkspaceReference::Name(name) => json!({ "Name": name }),
-                };
-                json!({ "FocusWorkspace": { "reference": ref_val } })
+                json!({ "FocusWorkspace": { "reference": workspace_reference_to_wire(reference) } })
             }
             Self::FocusWorkspaceUp => json!({ "FocusWorkspaceUp": {} }),
             Self::FocusWorkspaceDown => json!({ "FocusWorkspaceDown": {} }),
@@ -365,6 +566,33 @@ impl NiriAction {
                     "path": path,
                 }
             }),
+            Self::SetDynamicCastWindow { id } => {
+                json!({ "SetDynamicCastWindow": { "id": id } })
+            }
+            Self::SetDynamicCastMonitor { output } => {
+                json!({ "SetDynamicCastMonitor": { "output": output } })
+            }
+            Self::ClearDynamicCastTarget => json!({ "ClearDynamicCastTarget": {} }),
+            Self::StopCast { session_id } => {
+                json!({ "StopCast": { "session_id": session_id } })
+            }
+            Self::SetWorkspaceName { name, reference } => {
+                // Verified against Niri 26.04: field name is `workspace` (not `reference`).
+                json!({
+                    "SetWorkspaceName": {
+                        "name": name,
+                        "workspace": reference.as_ref().map(workspace_reference_to_wire),
+                    }
+                })
+            }
+            Self::UnsetWorkspaceName { reference } => {
+                // Verified against Niri 26.04: field name is `reference`.
+                json!({
+                    "UnsetWorkspaceName": {
+                        "reference": reference.as_ref().map(workspace_reference_to_wire),
+                    }
+                })
+            }
             Self::Spawn { command } => json!({ "Spawn": { "command": command } }),
         };
         json!({ "Action": action_obj })
@@ -494,7 +722,19 @@ pub enum NiriEvent {
     ScreenshotCaptured {
         path: Option<String>,
     },
-    /// Unknown or non-shell event (e.g. `CastsChanged` or future Niri 26.x variants) ignored safely.
+    /// Full replacement of active screencast streams from Niri 26.04 `EventStream`.
+    CastsChanged {
+        casts: Vec<NiriCast>,
+    },
+    /// Single screencast stream inserted or updated (keyed by `stream_id`).
+    CastStartedOrChanged {
+        cast: NiriCast,
+    },
+    /// Single screencast stream stopped (carries `stream_id`, NOT `session_id`).
+    CastStopped {
+        stream_id: u64,
+    },
+    /// Unknown or future Niri 26.x EventStream variant ignored safely without breaking the stream.
     Unknown(Value),
 }
 
@@ -693,6 +933,35 @@ pub fn parse_niri_event(line: &str) -> Result<NiriEvent, serde_json::Error> {
                 .map(|p| NiriEvent::ScreenshotCaptured { path: p.path })
                 .unwrap_or_else(|_| NiriEvent::Unknown(val))
         }
+        "CastsChanged" => {
+            #[derive(Deserialize)]
+            struct P {
+                casts: Vec<NiriCast>,
+            }
+            serde_json::from_value::<P>(payload.clone())
+                .map(|p| NiriEvent::CastsChanged { casts: p.casts })
+                .unwrap_or_else(|_| NiriEvent::Unknown(val))
+        }
+        "CastStartedOrChanged" => {
+            #[derive(Deserialize)]
+            struct P {
+                cast: NiriCast,
+            }
+            serde_json::from_value::<P>(payload.clone())
+                .map(|p| NiriEvent::CastStartedOrChanged { cast: p.cast })
+                .unwrap_or_else(|_| NiriEvent::Unknown(val))
+        }
+        "CastStopped" => {
+            #[derive(Deserialize)]
+            struct P {
+                stream_id: u64,
+            }
+            serde_json::from_value::<P>(payload.clone())
+                .map(|p| NiriEvent::CastStopped {
+                    stream_id: p.stream_id,
+                })
+                .unwrap_or_else(|_| NiriEvent::Unknown(val))
+        }
         _ => NiriEvent::Unknown(val),
     };
 
@@ -717,11 +986,39 @@ pub struct NiriLiveState {
     pub keyboard_layouts: NiriKeyboardLayouts,
     pub overview_open: bool,
     pub last_config_failed: bool,
+    /// Active screencast streams keyed strictly by `stream_id` (matching `CastStopped`).
+    pub casts: HashMap<u64, NiriCast>,
 }
 
 impl NiriLiveState {
     pub fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    /// Return all tracked screencast streams sorted deterministically by `(session_id, stream_id)`.
+    pub fn casts_sorted(&self) -> Vec<&NiriCast> {
+        let mut list: Vec<&NiriCast> = self.casts.values().collect();
+        list.sort_by_key(|c| (c.session_id, c.stream_id));
+        list
+    }
+
+    /// Return `true` when at least one tracked screencast accepts dynamic target switching.
+    pub fn has_dynamic_cast(&self) -> bool {
+        self.casts.values().any(|c| c.is_dynamic_target)
+    }
+
+    /// Return deduplicated sorted `session_id`s for stoppable `PipeWire` screencast sessions.
+    /// `WlrScreencopy` streams are read-only and excluded because Niri only stops `PipeWire` casts.
+    pub fn stoppable_session_ids(&self) -> Vec<u64> {
+        let mut ids: Vec<u64> = self
+            .casts
+            .values()
+            .filter(|c| c.kind == NiriCastKind::PipeWire)
+            .map(|c| c.session_id)
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
     }
 
     pub fn focused_window(&self) -> Option<&NiriWindow> {
@@ -874,6 +1171,18 @@ impl NiriLiveState {
             NiriEvent::ConfigLoaded { failed } => {
                 self.last_config_failed = *failed;
             }
+            NiriEvent::CastsChanged { casts } => {
+                self.casts.clear();
+                for cast in casts {
+                    self.casts.insert(cast.stream_id, cast.clone());
+                }
+            }
+            NiriEvent::CastStartedOrChanged { cast } => {
+                self.casts.insert(cast.stream_id, cast.clone());
+            }
+            NiriEvent::CastStopped { stream_id } => {
+                self.casts.remove(stream_id);
+            }
             NiriEvent::OutputsChanged
             | NiriEvent::ScreenshotCaptured { .. }
             | NiriEvent::Unknown(_) => {}
@@ -1023,6 +1332,52 @@ impl NiriClient {
         let ok = self.request_raw(&json!("Layers")).await?;
         let inner = Self::extract_variant(ok, "Layers")?;
         Ok(serde_json::from_value(inner)?)
+    }
+
+    /// Query active screencast streams (`"Casts"`) sorted deterministically by `(session_id, stream_id)`.
+    pub async fn casts(&self) -> Result<Vec<NiriCast>, NiriError> {
+        let ok = self.request_raw(&json!("Casts")).await?;
+        let inner = Self::extract_variant(ok, "Casts")?;
+        let mut list: Vec<NiriCast> = serde_json::from_value(inner)?;
+        list.sort_by_key(|c| (c.session_id, c.stream_id));
+        Ok(list)
+    }
+
+    pub async fn set_dynamic_cast_window(&self, id: Option<u64>) -> Result<(), NiriError> {
+        self.action(NiriAction::SetDynamicCastWindow { id }).await
+    }
+
+    pub async fn set_dynamic_cast_monitor(&self, output: Option<String>) -> Result<(), NiriError> {
+        self.action(NiriAction::SetDynamicCastMonitor { output })
+            .await
+    }
+
+    pub async fn clear_dynamic_cast_target(&self) -> Result<(), NiriError> {
+        self.action(NiriAction::ClearDynamicCastTarget).await
+    }
+
+    pub async fn stop_cast(&self, session_id: u64) -> Result<(), NiriError> {
+        self.action(NiriAction::StopCast { session_id }).await
+    }
+
+    pub async fn set_workspace_name(
+        &self,
+        name: impl Into<String>,
+        reference: Option<WorkspaceReference>,
+    ) -> Result<(), NiriError> {
+        self.action(NiriAction::SetWorkspaceName {
+            name: name.into(),
+            reference,
+        })
+        .await
+    }
+
+    pub async fn unset_workspace_name(
+        &self,
+        reference: Option<WorkspaceReference>,
+    ) -> Result<(), NiriError> {
+        self.action(NiriAction::UnsetWorkspaceName { reference })
+            .await
     }
 
     /// Invoke interactive `"PickColor"` on `$NIRI_SOCKET` and return `(r, g, b)` in `0..=255`,
@@ -1307,6 +1662,12 @@ pub struct DisplayOutputConfig {
     pub position: Option<(i32, i32)>,
     pub vrr_enabled: bool,
     pub vrr_on_demand: bool,
+    /// Optional resolved EDID selector (`"<make> <model> <serial>"` or `"<make> <model>"`).
+    /// When `None` or blank, `render_display_settings_kdl` falls back to `name`.
+    #[serde(default)]
+    pub match_selector: Option<String>,
+    #[serde(default)]
+    pub identity_mode: OutputIdentityMode,
 }
 
 /// Metadata for a transactional Niri KDL recovery snapshot.
@@ -1772,7 +2133,13 @@ fn parse_u32_prop(props: &str, key: &str) -> Option<u32> {
 pub fn render_display_settings_kdl(outputs: &[DisplayOutputConfig]) -> String {
     let mut kdl = String::from("// Managed by NiriDesk Studio — validated via `niri validate -c`\n");
     for out in outputs {
-        let escaped_name = out.name.replace('\\', "\\\\").replace('"', "\\\"");
+        let selector = out
+            .match_selector
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&out.name);
+        let escaped_name = selector.replace('\\', "\\\\").replace('"', "\\\"");
         kdl.push_str(&format!("output \"{escaped_name}\" {{\n"));
         if !out.enabled {
             kdl.push_str("    off\n}\n");
@@ -2177,6 +2544,8 @@ mod tests {
             position: Some((0, 0)),
             vrr_enabled: true,
             vrr_on_demand: true,
+            match_selector: None,
+            identity_mode: OutputIdentityMode::AutoEdid,
         }]);
 
         atomic_write_kdl_validated(&cfg_path, &cfg_path, &valid_kdl)
@@ -2541,5 +2910,145 @@ mod tests {
         let pips = live.workspace_column_pips(1);
         assert_eq!(pips.total_columns, 3);
         assert_eq!(pips.focused_column, Some(2));
+    }
+
+    #[test]
+    fn cast_wire_schema_primary_key_asymmetry_and_actions_match_niri_26_04() {
+        // Exact wire JSON verified against live /usr/bin/niri 26.04:
+        assert_eq!(
+            NiriAction::SetDynamicCastWindow { id: None }.to_wire_json(),
+            json!({"Action":{"SetDynamicCastWindow":{"id":null}}})
+        );
+        assert_eq!(
+            NiriAction::SetDynamicCastWindow { id: Some(42) }.to_wire_json(),
+            json!({"Action":{"SetDynamicCastWindow":{"id":42}}})
+        );
+        assert_eq!(
+            NiriAction::SetDynamicCastMonitor {
+                output: Some("DP-1".into())
+            }
+            .to_wire_json(),
+            json!({"Action":{"SetDynamicCastMonitor":{"output":"DP-1"}}})
+        );
+        assert_eq!(
+            NiriAction::ClearDynamicCastTarget.to_wire_json(),
+            json!({"Action":{"ClearDynamicCastTarget":{}}})
+        );
+        assert_eq!(
+            NiriAction::StopCast { session_id: 7 }.to_wire_json(),
+            json!({"Action":{"StopCast":{"session_id":7}}})
+        );
+        assert_eq!(
+            NiriAction::SetWorkspaceName {
+                name: "work".into(),
+                reference: Some(WorkspaceReference::Index(2)),
+            }
+            .to_wire_json(),
+            json!({"Action":{"SetWorkspaceName":{"name":"work","workspace":{"Index":2}}}})
+        );
+        assert_eq!(
+            NiriAction::UnsetWorkspaceName {
+                reference: Some(WorkspaceReference::Name("work".into())),
+            }
+            .to_wire_json(),
+            json!({"Action":{"UnsetWorkspaceName":{"reference":{"Name":"work"}}}})
+        );
+
+        // `CastTarget::Nothing` serializes as struct variant `{"Nothing":{}}`
+        let parsed_nothing: NiriCastTarget = serde_json::from_str(r#"{"Nothing":{}}"#).unwrap();
+        assert_eq!(parsed_nothing, NiriCastTarget::Nothing {});
+        assert_eq!(
+            serde_json::to_value(&parsed_nothing).unwrap(),
+            json!({"Nothing":{}})
+        );
+
+        // Multi-stream same-session `CastStopped` primary-key asymmetry test:
+        // session 9 owns streams 101 & 102 (PipeWire); session 10 owns stream 201 (WlrScreencopy).
+        let mut state = NiriLiveState::default();
+        let ev_init = parse_niri_event(
+            r#"{"CastsChanged":{"casts":[
+                {"stream_id":101,"session_id":9,"kind":"PipeWire","target":{"Window":{"id":42}},"is_dynamic_target":true,"is_active":true,"pid":1000,"pw_node_id":55},
+                {"stream_id":102,"session_id":9,"kind":"PipeWire","target":{"Nothing":{}},"is_dynamic_target":true,"is_active":false,"pid":1000,"pw_node_id":56},
+                {"stream_id":201,"session_id":10,"kind":"WlrScreencopy","target":{"Output":{"name":"DP-1"}},"is_dynamic_target":false,"is_active":true,"pid":1001,"pw_node_id":null}
+            ]}}"#,
+        )
+        .unwrap();
+        state.apply_event(&ev_init);
+        assert_eq!(state.casts.len(), 3);
+        assert!(state.has_dynamic_cast());
+        // Only PipeWire sessions are stoppable, deduplicated!
+        assert_eq!(state.stoppable_session_ids(), vec![9]);
+
+        // Stopping stream 101 must leave stream 102 (same session 9) and 201 intact.
+        let ev_stop1 = parse_niri_event(r#"{"CastStopped":{"stream_id":101}}"#).unwrap();
+        state.apply_event(&ev_stop1);
+        assert_eq!(state.casts.len(), 2);
+        assert!(state.casts.contains_key(&102));
+        assert!(state.casts.contains_key(&201));
+        assert_eq!(state.stoppable_session_ids(), vec![9]);
+
+        // Single-stream upsert updates stream 102 without clobbering 201.
+        let ev_upd = parse_niri_event(
+            r#"{"CastStartedOrChanged":{"cast":{"stream_id":102,"session_id":9,"kind":"PipeWire","target":{"Output":{"name":"DP-1"}},"is_dynamic_target":false,"is_active":true,"pid":1000,"pw_node_id":56}}}"#,
+        )
+        .unwrap();
+        state.apply_event(&ev_upd);
+        assert!(!state.has_dynamic_cast());
+        assert_eq!(state.casts[&102].target, NiriCastTarget::Output { name: "DP-1".into() });
+    }
+
+    #[test]
+    fn edid_three_state_selector_handles_unique_placeholder_duplicate_and_missing() {
+        let mk_out = |name: &str, make: &str, model: &str, serial: Option<&str>| NiriOutput {
+            name: name.into(),
+            make: make.into(),
+            model: model.into(),
+            serial: serial.map(str::to_string),
+            physical_size: None,
+            modes: Vec::new(),
+            current_mode: None,
+            is_custom_mode: false,
+            vrr_supported: false,
+            vrr_enabled: false,
+            logical: None,
+        };
+
+        // 1. Valid unique serial -> make model serial
+        let a = mk_out("DP-1", "Dell", "U2723QE", Some("SN-AAA111"));
+        let r1 = a.resolve_kdl_selector(&[&a], OutputIdentityMode::AutoEdid);
+        assert_eq!(r1.selector, "Dell U2723QE SN-AAA111");
+        assert!(r1.uses_edid);
+        assert_eq!(r1.fallback_reason, None);
+
+        // 2. Placeholder serial with unique model -> make model
+        let b = mk_out("DP-6", "Hubei", "P275MV PLUS", Some("0000000000000"));
+        let r2 = b.resolve_kdl_selector(&[&a, &b], OutputIdentityMode::AutoEdid);
+        assert_eq!(r2.selector, "Hubei P275MV PLUS");
+        assert!(r2.uses_edid);
+        assert_eq!(r2.fallback_reason, Some(EdidFallbackReason::PlaceholderSerial));
+
+        // 3. Two identical models with placeholder/missing serial -> connector fallback
+        let c1 = mk_out("DP-2", "LG", "27GP950", Some("Unknown"));
+        let c2 = mk_out("DP-3", "LG", "27GP950", None);
+        let r3 = c1.resolve_kdl_selector(&[&c1, &c2], OutputIdentityMode::AutoEdid);
+        assert_eq!(r3.selector, "DP-2");
+        assert!(!r3.uses_edid);
+        assert_eq!(
+            r3.fallback_reason,
+            Some(EdidFallbackReason::DuplicateModelWithoutSerial)
+        );
+
+        // 4. Missing make & model -> connector fallback
+        let d = mk_out("HDMI-A-1", "", "", None);
+        let r4 = d.resolve_kdl_selector(&[&d], OutputIdentityMode::AutoEdid);
+        assert_eq!(r4.selector, "HDMI-A-1");
+        assert!(!r4.uses_edid);
+        assert_eq!(r4.fallback_reason, Some(EdidFallbackReason::MissingEdid));
+
+        // 5. Explicit Connector preference overrides even valid unique EDID
+        let r5 = a.resolve_kdl_selector(&[&a], OutputIdentityMode::Connector);
+        assert_eq!(r5.selector, "DP-1");
+        assert!(!r5.uses_edid);
+        assert_eq!(r5.fallback_reason, None);
     }
 }

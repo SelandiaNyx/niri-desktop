@@ -671,6 +671,15 @@ pub struct StageRailState {
     pub dnd_enabled: bool,
     #[serde(default = "default_perf_mode")]
     pub perf_mode: String,
+    /// Number of active screencast streams tracked from Niri 26.04 `EventStream` (`0` = pill hidden).
+    #[serde(default)]
+    pub active_cast_count: u8,
+    /// `true` when at least one active screencast session has `is_dynamic_target == true`.
+    #[serde(default)]
+    pub active_cast_dynamic: bool,
+    /// Optional compact target label for active screencast pill (e.g. `"CAST"` / `"WIN"` / `"DP-6"`).
+    #[serde(default)]
+    pub active_cast_label: Option<String>,
     /// Hash-only descriptors for themed HiDPI brand & symbolic UI icons (never raw pixels).
     #[serde(default)]
     pub ui_icons: Vec<StageRailUiIcon>,
@@ -731,6 +740,9 @@ impl Default for StageRailState {
             unread_notifications: 0,
             dnd_enabled: false,
             perf_mode: default_perf_mode(),
+            active_cast_count: 0,
+            active_cast_dynamic: false,
+            active_cast_label: None,
             ui_icons: Vec::new(),
         }
     }
@@ -903,6 +915,13 @@ impl StageRailState {
             unread_notifications: self.unread_notifications.min(999),
             dnd_enabled: self.dnd_enabled,
             perf_mode,
+            active_cast_count: self.active_cast_count.min(99),
+            active_cast_dynamic: self.active_cast_dynamic && self.active_cast_count > 0,
+            active_cast_label: self
+                .active_cast_label
+                .as_deref()
+                .map(|s| sanitize_label(s, 16))
+                .filter(|s| !s.is_empty()),
             ui_icons,
         }
     }
@@ -929,6 +948,10 @@ pub enum StageRailAction {
     },
     ToggleClockDrawer,
     ToggleRecording,
+    /// Open the shell-hosted screencast quick control popover (Stage stays menu-free).
+    OpenCastMenu,
+    /// Toggle Niri's native Overview mode.
+    ToggleOverview,
     MediaPlayPause,
     /// Click on the collapsed center media capsule: toggles/promotes the expanded Dynamic Island.
     ToggleMediaIsland,
@@ -1222,6 +1245,9 @@ mod tests {
                     unread_notifications: 3,
                     dnd_enabled: false,
                     perf_mode: "performance".to_string(),
+                    active_cast_count: 1,
+                    active_cast_dynamic: true,
+                    active_cast_label: Some("CAST".to_string()),
                     ui_icons: vec![StageRailUiIcon {
                         slot: "brand".to_string(),
                         icon_hash: 0xABCD_0001,
@@ -1335,6 +1361,12 @@ mod tests {
                     tab: "performance-gaming".to_string(),
                     card_id: "perf-cockpit".to_string(),
                 },
+            },
+            StageEvent::RailAction {
+                action: StageRailAction::OpenCastMenu,
+            },
+            StageEvent::RailAction {
+                action: StageRailAction::ToggleOverview,
             },
             StageEvent::NeedTrayIcon {
                 item_id: ":1.42/StatusNotifierItem".to_string(),

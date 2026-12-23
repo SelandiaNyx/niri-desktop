@@ -280,7 +280,7 @@ fn validate_custom_window_rules_kdl_text(raw: &str) -> Result<(), String> {
 }
 
 async fn inspect_niri_guard_kdls(niri_dir: &Path) -> NiriGuardsAudit {
-    let specs: [(&str, &str, bool); 3] = [
+    let specs: [(&str, &str, bool); 4] = [
         (
             "conf/custom-window-rules.kdl",
             "custom-window-rules.kdl",
@@ -288,6 +288,7 @@ async fn inspect_niri_guard_kdls(niri_dir: &Path) -> NiriGuardsAudit {
         ),
         ("conf/custom-binds.kdl", "custom-binds.kdl", false),
         ("conf/render-guard.kdl", "render-guard.kdl", false),
+        ("conf/workspaces.kdl", "workspaces.kdl", false),
     ];
 
     let niri_canon = fs::canonicalize(niri_dir).ok();
@@ -336,6 +337,9 @@ async fn inspect_niri_guard_kdls(niri_dir: &Path) -> NiriGuardsAudit {
 
         let structural_res = if is_window_rules {
             validate_custom_window_rules_kdl_text(&raw)
+        } else if label == "workspaces.kdl" {
+            validate_kdl_structural_syntax(&raw)
+                .and_then(|()| crate::workspaces_config::validate_workspaces_kdl_text(&raw))
         } else {
             validate_kdl_structural_syntax(&raw)
         };
@@ -1108,6 +1112,7 @@ pub async fn restore_factory_defaults_transactional(
                 "conf/render-guard.kdl",
                 "conf/custom-binds.kdl",
                 "conf/custom-window-rules.kdl",
+                "conf/workspaces.kdl",
                 "conf/local.kdl",
             ] {
                 let p = niri_dir_owned.join(guard_rel);
@@ -1341,6 +1346,11 @@ mod tests {
         fs::write(
             niri_dir.join("conf/custom-window-rules.kdl"),
             "// BEGIN NIRIDESK CUSTOM WINDOW RULES\nwindow-rule {\n    match app-id=\"^firefox$\"\n    opacity 0.95\n}\n// END NIRIDESK CUSTOM WINDOW RULES\n",
+        )
+        .unwrap();
+        fs::write(
+            niri_dir.join("conf/workspaces.kdl"),
+            "// BEGIN NIRIDESK NAMED WORKSPACES\nworkspace \"code\"\n// END NIRIDESK NAMED WORKSPACES\n",
         )
         .unwrap();
 

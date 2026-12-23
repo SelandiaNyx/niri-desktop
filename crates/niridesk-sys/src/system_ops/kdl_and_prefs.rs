@@ -34,6 +34,151 @@ fn escape_kdl_str(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GesturesSettingsKdl {
+    #[serde(default)]
+    pub hot_corners_top_left: bool,
+    #[serde(default)]
+    pub hot_corners_top_right: bool,
+    #[serde(default)]
+    pub hot_corners_bottom_left: bool,
+    #[serde(default)]
+    pub hot_corners_bottom_right: bool,
+    #[serde(default)]
+    pub dnd_edge_view_scroll_enabled: bool,
+    #[serde(default = "default_dnd_trigger_width")]
+    pub dnd_edge_view_scroll_trigger_width: u32,
+    #[serde(default = "default_dnd_delay_ms")]
+    pub dnd_edge_view_scroll_delay_ms: u32,
+    #[serde(default = "default_dnd_max_speed")]
+    pub dnd_edge_view_scroll_max_speed: u32,
+    #[serde(default)]
+    pub dnd_edge_workspace_switch_enabled: bool,
+    #[serde(default = "default_dnd_trigger_height")]
+    pub dnd_edge_workspace_switch_trigger_height: u32,
+    #[serde(default = "default_dnd_delay_ms")]
+    pub dnd_edge_workspace_switch_delay_ms: u32,
+    #[serde(default = "default_dnd_max_speed")]
+    pub dnd_edge_workspace_switch_max_speed: u32,
+}
+
+fn default_dnd_trigger_width() -> u32 {
+    30
+}
+fn default_dnd_trigger_height() -> u32 {
+    50
+}
+fn default_dnd_delay_ms() -> u32 {
+    100
+}
+fn default_dnd_max_speed() -> u32 {
+    1500
+}
+
+impl Default for GesturesSettingsKdl {
+    fn default() -> Self {
+        Self {
+            hot_corners_top_left: false,
+            hot_corners_top_right: false,
+            hot_corners_bottom_left: false,
+            hot_corners_bottom_right: false,
+            dnd_edge_view_scroll_enabled: false,
+            dnd_edge_view_scroll_trigger_width: default_dnd_trigger_width(),
+            dnd_edge_view_scroll_delay_ms: default_dnd_delay_ms(),
+            dnd_edge_view_scroll_max_speed: default_dnd_max_speed(),
+            dnd_edge_workspace_switch_enabled: false,
+            dnd_edge_workspace_switch_trigger_height: default_dnd_trigger_height(),
+            dnd_edge_workspace_switch_delay_ms: default_dnd_delay_ms(),
+            dnd_edge_workspace_switch_max_speed: default_dnd_max_speed(),
+        }
+    }
+}
+
+impl GesturesSettingsKdl {
+    pub fn any_hot_corner_enabled(&self) -> bool {
+        self.hot_corners_top_left
+            || self.hot_corners_top_right
+            || self.hot_corners_bottom_left
+            || self.hot_corners_bottom_right
+    }
+
+    pub fn validate_ranges(&self) -> Result<(), SystemOpsError> {
+        if !(1..=500).contains(&self.dnd_edge_view_scroll_trigger_width) {
+            return Err(SystemOpsError::Validation(
+                "dnd-edge-view-scroll trigger-width must be in 1..=500".into(),
+            ));
+        }
+        if !(1..=500).contains(&self.dnd_edge_workspace_switch_trigger_height) {
+            return Err(SystemOpsError::Validation(
+                "dnd-edge-workspace-switch trigger-height must be in 1..=500".into(),
+            ));
+        }
+        if self.dnd_edge_view_scroll_delay_ms > 5000
+            || self.dnd_edge_workspace_switch_delay_ms > 5000
+        {
+            return Err(SystemOpsError::Validation(
+                "gesture dnd delay-ms must be in 0..=5000".into(),
+            ));
+        }
+        if !(1..=10_000).contains(&self.dnd_edge_view_scroll_max_speed)
+            || !(1..=10_000).contains(&self.dnd_edge_workspace_switch_max_speed)
+        {
+            return Err(SystemOpsError::Validation(
+                "gesture dnd max-speed must be in 1..=10000".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct OverviewSettingsKdl {
+    #[serde(default)]
+    pub zoom: Option<f64>,
+    #[serde(default)]
+    pub backdrop_color: Option<String>,
+    #[serde(default)]
+    pub workspace_shadow_enabled: Option<bool>,
+}
+
+impl OverviewSettingsKdl {
+    pub fn is_empty(&self) -> bool {
+        self.zoom.is_none()
+            && self
+                .backdrop_color
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+            && self.workspace_shadow_enabled.is_none()
+    }
+
+    pub fn validate_ranges(&self) -> Result<(), SystemOpsError> {
+        if let Some(z) = self.zoom
+            && (!z.is_finite() || !(0.25..=1.0).contains(&z))
+        {
+            return Err(SystemOpsError::Validation(
+                "overview zoom must be in 0.25..=1.0".into(),
+            ));
+        }
+        if let Some(ref c) = self.backdrop_color {
+            let trimmed = c.trim();
+            if !trimmed.is_empty() && !is_valid_kdl_hex_color(trimmed) {
+                return Err(SystemOpsError::Validation(
+                    "overview backdrop-color must be #rrggbb or #rrggbbaa".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn is_valid_kdl_hex_color(s: &str) -> bool {
+    let Some(hex) = s.strip_prefix('#') else {
+        return false;
+    };
+    (hex.len() == 6 || hex.len() == 8) && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InputSettingsKdl {
     pub xkb_layout: String,
@@ -66,6 +211,8 @@ pub struct InputSettingsKdl {
     pub cursor_hide_after_inactive_ms: Option<u32>,
     #[serde(default)]
     pub warp_mouse_to_focus: Option<String>,
+    #[serde(default)]
+    pub gestures: GesturesSettingsKdl,
 }
 
 fn default_tap_button_map() -> Option<String> {
@@ -100,12 +247,13 @@ impl Default for InputSettingsKdl {
             touchpad_left_handed: false,
             touchpad_disabled_on_external_mouse: false,
             workspace_auto_back_and_forth: true,
-            xcursor_theme: "Bibata-Modern-Classic".to_string(),
+            xcursor_theme: "Adwaita".to_string(),
             xcursor_size: 24,
             cursor_hide_when_typing: true,
             touchpad_tap_button_map: default_tap_button_map(),
             cursor_hide_after_inactive_ms: default_cursor_hide_after_inactive_ms(),
             warp_mouse_to_focus: None,
+            gestures: GesturesSettingsKdl::default(),
         }
     }
 }
@@ -179,6 +327,7 @@ impl InputSettingsKdl {
                 "xcursor-size must be in 16..=96".into(),
             ));
         }
+        self.gestures.validate_ranges()?;
         Ok(())
     }
 
@@ -221,6 +370,20 @@ impl InputSettingsKdl {
                     section_stack.push((target_depth, "cursor"));
                     cfg.cursor_hide_when_typing = false;
                     cfg.cursor_hide_after_inactive_ms = None;
+                } else if kdl_line_opens_block(line, "gestures") {
+                    section_stack.push((target_depth, "gestures"));
+                } else if kdl_line_opens_block(line, "hot-corners") {
+                    section_stack.push((target_depth, "hot-corners"));
+                    cfg.gestures.hot_corners_top_left = false;
+                    cfg.gestures.hot_corners_top_right = false;
+                    cfg.gestures.hot_corners_bottom_left = false;
+                    cfg.gestures.hot_corners_bottom_right = false;
+                } else if kdl_line_opens_block(line, "dnd-edge-view-scroll") {
+                    section_stack.push((target_depth, "dnd-edge-view-scroll"));
+                    cfg.gestures.dnd_edge_view_scroll_enabled = true;
+                } else if kdl_line_opens_block(line, "dnd-edge-workspace-switch") {
+                    section_stack.push((target_depth, "dnd-edge-workspace-switch"));
+                    cfg.gestures.dnd_edge_workspace_switch_enabled = true;
                 }
             }
 
@@ -317,6 +480,46 @@ impl InputSettingsKdl {
                 }
                 if let Some(ms) = extract_kdl_number_after::<u32>(line, "hide-after-inactive-ms") {
                     cfg.cursor_hide_after_inactive_ms = Some(ms);
+                }
+            } else if section == "hot-corners" {
+                if find_kdl_token(line, "off").is_some() {
+                    cfg.gestures.hot_corners_top_left = false;
+                    cfg.gestures.hot_corners_top_right = false;
+                    cfg.gestures.hot_corners_bottom_left = false;
+                    cfg.gestures.hot_corners_bottom_right = false;
+                } else {
+                    if find_kdl_token(line, "top-left").is_some() {
+                        cfg.gestures.hot_corners_top_left = true;
+                    }
+                    if find_kdl_token(line, "top-right").is_some() {
+                        cfg.gestures.hot_corners_top_right = true;
+                    }
+                    if find_kdl_token(line, "bottom-left").is_some() {
+                        cfg.gestures.hot_corners_bottom_left = true;
+                    }
+                    if find_kdl_token(line, "bottom-right").is_some() {
+                        cfg.gestures.hot_corners_bottom_right = true;
+                    }
+                }
+            } else if section == "dnd-edge-view-scroll" {
+                if let Some(v) = extract_kdl_number_after::<u32>(line, "trigger-width") {
+                    cfg.gestures.dnd_edge_view_scroll_trigger_width = v;
+                }
+                if let Some(v) = extract_kdl_number_after::<u32>(line, "delay-ms") {
+                    cfg.gestures.dnd_edge_view_scroll_delay_ms = v;
+                }
+                if let Some(v) = extract_kdl_number_after::<u32>(line, "max-speed") {
+                    cfg.gestures.dnd_edge_view_scroll_max_speed = v;
+                }
+            } else if section == "dnd-edge-workspace-switch" {
+                if let Some(v) = extract_kdl_number_after::<u32>(line, "trigger-height") {
+                    cfg.gestures.dnd_edge_workspace_switch_trigger_height = v;
+                }
+                if let Some(v) = extract_kdl_number_after::<u32>(line, "delay-ms") {
+                    cfg.gestures.dnd_edge_workspace_switch_delay_ms = v;
+                }
+                if let Some(v) = extract_kdl_number_after::<u32>(line, "max-speed") {
+                    cfg.gestures.dnd_edge_workspace_switch_max_speed = v;
                 }
             }
 
@@ -462,7 +665,42 @@ impl InputSettingsKdl {
         if let Some(ms) = self.cursor_hide_after_inactive_ms {
             out.push_str(&format!("    hide-after-inactive-ms {ms}\n"));
         }
-        out.push_str("}\n\ngestures {\n    hot-corners { off; }\n}\n");
+        out.push_str("}\n\ngestures {\n");
+        if self.gestures.any_hot_corner_enabled() {
+            out.push_str("    hot-corners {\n");
+            if self.gestures.hot_corners_top_left {
+                out.push_str("        top-left\n");
+            }
+            if self.gestures.hot_corners_top_right {
+                out.push_str("        top-right\n");
+            }
+            if self.gestures.hot_corners_bottom_left {
+                out.push_str("        bottom-left\n");
+            }
+            if self.gestures.hot_corners_bottom_right {
+                out.push_str("        bottom-right\n");
+            }
+            out.push_str("    }\n");
+        } else {
+            out.push_str("    hot-corners { off; }\n");
+        }
+        if self.gestures.dnd_edge_view_scroll_enabled {
+            out.push_str(&format!(
+                "    dnd-edge-view-scroll {{\n        trigger-width {}\n        delay-ms {}\n        max-speed {}\n    }}\n",
+                self.gestures.dnd_edge_view_scroll_trigger_width,
+                self.gestures.dnd_edge_view_scroll_delay_ms,
+                self.gestures.dnd_edge_view_scroll_max_speed,
+            ));
+        }
+        if self.gestures.dnd_edge_workspace_switch_enabled {
+            out.push_str(&format!(
+                "    dnd-edge-workspace-switch {{\n        trigger-height {}\n        delay-ms {}\n        max-speed {}\n    }}\n",
+                self.gestures.dnd_edge_workspace_switch_trigger_height,
+                self.gestures.dnd_edge_workspace_switch_delay_ms,
+                self.gestures.dnd_edge_workspace_switch_max_speed,
+            ));
+        }
+        out.push_str("}\n");
         Ok(out)
     }
 
@@ -499,6 +737,8 @@ pub struct DesktopSettingsKdl {
     pub animations_enabled: bool,
     pub animation_slowdown: f64,
     pub startup_commands: Vec<Vec<String>>,
+    #[serde(default)]
+    pub overview: OverviewSettingsKdl,
 }
 
 impl Default for DesktopSettingsKdl {
@@ -522,6 +762,7 @@ impl Default for DesktopSettingsKdl {
             animations_enabled: true,
             animation_slowdown: 1.0,
             startup_commands: Vec::new(),
+            overview: OverviewSettingsKdl::default(),
         }
     }
 }
@@ -566,6 +807,7 @@ impl DesktopSettingsKdl {
                 "animation slowdown must be in 0.1..=5.0".into(),
             ));
         }
+        self.overview.validate_ranges()?;
         Ok(())
     }
 
@@ -610,6 +852,15 @@ impl DesktopSettingsKdl {
                     block_stack.push((target_depth, "animations"));
                     if find_kdl_token(line, "off").is_some() {
                         cfg.animations_enabled = false;
+                    }
+                } else if kdl_line_opens_block(line, "overview") {
+                    block_stack.push((target_depth, "overview"));
+                } else if kdl_line_opens_block(line, "workspace-shadow") {
+                    block_stack.push((target_depth, "workspace-shadow"));
+                    if find_kdl_token(line, "off").is_some() {
+                        cfg.overview.workspace_shadow_enabled = Some(false);
+                    } else if find_kdl_token(line, "on").is_some() {
+                        cfg.overview.workspace_shadow_enabled = Some(true);
                     }
                 }
             }
@@ -681,6 +932,21 @@ impl DesktopSettingsKdl {
                     }
                     if let Some(s) = extract_kdl_number_after::<f64>(line, "slowdown") {
                         cfg.animation_slowdown = s;
+                    }
+                }
+                "overview" => {
+                    if let Some(z) = extract_kdl_number_after::<f64>(line, "zoom") {
+                        cfg.overview.zoom = Some(z);
+                    }
+                    if let Some(c) = extract_kdl_quoted_after(line, "backdrop-color") {
+                        cfg.overview.backdrop_color = Some(c);
+                    }
+                }
+                "workspace-shadow" => {
+                    if find_kdl_token(line, "off").is_some() {
+                        cfg.overview.workspace_shadow_enabled = Some(false);
+                    } else if find_kdl_token(line, "on").is_some() {
+                        cfg.overview.workspace_shadow_enabled = Some(true);
                     }
                 }
                 _ => {}
@@ -780,6 +1046,28 @@ impl DesktopSettingsKdl {
             out.push_str(&format!("    slowdown {:.2}\n", self.animation_slowdown));
         }
         out.push_str("}\n");
+
+        if !self.overview.is_empty() {
+            out.push_str("\noverview {\n");
+            if let Some(z) = self.overview.zoom {
+                out.push_str(&format!("    zoom {z:.2}\n"));
+            }
+            if let Some(ref c) = self.overview.backdrop_color {
+                let trimmed = c.trim();
+                if !trimmed.is_empty() {
+                    out.push_str(&format!(
+                        "    backdrop-color \"{}\"\n",
+                        escape_kdl_str(trimmed)
+                    ));
+                }
+            }
+            match self.overview.workspace_shadow_enabled {
+                Some(true) => out.push_str("    workspace-shadow { on; }\n"),
+                Some(false) => out.push_str("    workspace-shadow { off; }\n"),
+                None => {}
+            }
+            out.push_str("}\n");
+        }
 
         for cmd in &self.startup_commands {
             if cmd.is_empty() {
@@ -1701,5 +1989,80 @@ mod tests {
         assert_eq!(loaded_nan.chroma_scale, None);
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn gestures_and_overview_kdl_roundtrip_and_pass_niri_validate() {
+        assert_eq!(InputSettingsKdl::default().xcursor_theme, "Adwaita");
+
+        let custom_in = InputSettingsKdl {
+            gestures: GesturesSettingsKdl {
+                hot_corners_top_left: true,
+                hot_corners_bottom_right: true,
+                dnd_edge_view_scroll_enabled: true,
+                dnd_edge_view_scroll_trigger_width: 40,
+                dnd_edge_view_scroll_delay_ms: 120,
+                dnd_edge_view_scroll_max_speed: 1800,
+                dnd_edge_workspace_switch_enabled: true,
+                dnd_edge_workspace_switch_trigger_height: 60,
+                dnd_edge_workspace_switch_delay_ms: 150,
+                dnd_edge_workspace_switch_max_speed: 1200,
+                ..GesturesSettingsKdl::default()
+            },
+            ..InputSettingsKdl::default()
+        };
+        let rendered_in = custom_in.render_kdl().unwrap();
+        assert!(rendered_in.contains("top-left"));
+        assert!(rendered_in.contains("bottom-right"));
+        assert!(rendered_in.contains("dnd-edge-view-scroll"));
+        assert!(rendered_in.contains("dnd-edge-workspace-switch"));
+        let reparsed_in = InputSettingsKdl::parse_kdl(&rendered_in);
+        assert_eq!(reparsed_in.gestures, custom_in.gestures);
+
+        let custom_desk = DesktopSettingsKdl {
+            overview: OverviewSettingsKdl {
+                zoom: Some(0.55),
+                backdrop_color: Some("#1e1e2e".into()),
+                workspace_shadow_enabled: Some(true),
+            },
+            ..DesktopSettingsKdl::default()
+        };
+        let rendered_desk = custom_desk.render_kdl().unwrap();
+        assert!(rendered_desk.contains("overview {"));
+        assert!(rendered_desk.contains("zoom 0.55"));
+        assert!(rendered_desk.contains("backdrop-color \"#1e1e2e\""));
+        assert!(rendered_desk.contains("workspace-shadow { on; }"));
+        let reparsed_desk = DesktopSettingsKdl::parse_kdl(&rendered_desk);
+        assert_eq!(reparsed_desk.overview, custom_desk.overview);
+
+        // Invalid overview hex / zoom rejected before writing
+        let bad_desk = DesktopSettingsKdl {
+            overview: OverviewSettingsKdl {
+                zoom: Some(2.0),
+                ..OverviewSettingsKdl::default()
+            },
+            ..DesktopSettingsKdl::default()
+        };
+        assert!(bad_desk.render_kdl().is_err());
+
+        if command_in_path("niri") {
+            let tmp_dir = env::temp_dir().join(format!(
+                "niridesk-gestures-ov-{}-{}",
+                std::process::id(),
+                current_unix_ms()
+            ));
+            fs::create_dir_all(&tmp_dir).unwrap();
+            let in_path = tmp_dir.join("input.kdl");
+            let desk_path = tmp_dir.join("desktop-settings.kdl");
+            custom_in
+                .save_validated(&in_path, &in_path)
+                .await
+                .expect("gestures input.kdl must pass niri validate");
+            custom_desk
+                .save_validated(&desk_path, &desk_path)
+                .await
+                .expect("overview desktop-settings.kdl must pass niri validate");
+            let _ = fs::remove_dir_all(&tmp_dir);
+        }
     }
 }

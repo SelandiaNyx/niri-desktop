@@ -313,6 +313,8 @@ const SURFACE_NAMES: &[&str] = &[
 ];
 const DESKTOP_MODES: &[&str] = &["focus", "gaming", "presentation", "eco", "undo"];
 const RECORD_ACTIONS: &[&str] = &["toggle", "status"];
+const CAST_ACTIONS: &[&str] = &["status", "window", "monitor", "clear", "stop", "stop-all"];
+const WORKSPACE_ACTIONS: &[&str] = &["rename", "unname"];
 const VOLUME_ACTIONS: &[&str] = &["up", "down", "set", "mute", "mic"];
 const BRIGHTNESS_ACTIONS: &[&str] = &["up", "down", "set"];
 const MEDIA_ACTIONS: &[&str] = &["play-pause", "next", "previous", "stop"];
@@ -525,6 +527,24 @@ const COMMANDS: &[CommandSpec] = &[
         name: "record",
         desc: "Toggle hardware screen recording or query status",
         args: ArgValues::Static(RECORD_ACTIONS),
+        flags: &[],
+    },
+    CommandSpec {
+        name: "cast",
+        desc: "Inspect or retarget active Niri screencast streams",
+        args: ArgValues::Static(CAST_ACTIONS),
+        flags: &[],
+    },
+    CommandSpec {
+        name: "workspace",
+        desc: "Temporarily rename or clear runtime workspace names",
+        args: ArgValues::Static(WORKSPACE_ACTIONS),
+        flags: &[],
+    },
+    CommandSpec {
+        name: "overview-toggle",
+        desc: "Toggle Niri native Overview mode",
+        args: ArgValues::None,
         flags: &[],
     },
     CommandSpec {

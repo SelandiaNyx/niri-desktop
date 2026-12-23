@@ -68,6 +68,7 @@ pub mod timers_smart;
 pub mod wallpaper_engine;
 pub mod window_rules;
 pub mod wireless_battery;
+pub mod workspaces_config;
 
 pub use ai::{
     AiCancelHandle, AiChatMessage, AiConnectionSettings, AiError, AiProfile, AiProviderPreset,
@@ -341,13 +342,14 @@ pub use net_control::{
     probe_network_interfaces, restart_xdg_portal_user, select_display_interfaces,
 };
 pub use niri::{
-    ConfigSnapshotMeta, DisplayOutputConfig, LayoutSwitchTarget, NiriAction, NiriClient, NiriError,
-    NiriEvent, NiriKeyboardLayouts, NiriKeybind, NiriLayerSurface, NiriLiveState,
-    NiriLogicalOutput, NiriOutput, NiriOutputAction, NiriOutputMode, NiriOverviewState,
-    NiriSnapshotManager, NiriTimestamp, NiriWindow, NiriWindowLayout, NiriWorkspace,
+    ConfigSnapshotMeta, DisplayOutputConfig, EdidFallbackReason, LayoutSwitchTarget, NiriAction,
+    NiriCast, NiriCastKind, NiriCastTarget, NiriClient, NiriError, NiriEvent, NiriKeyboardLayouts,
+    NiriKeybind, NiriLayerSurface, NiriLiveState, NiriLogicalOutput, NiriOutput, NiriOutputAction,
+    NiriOutputMode, NiriOverviewState, NiriSnapshotManager, NiriTimestamp, NiriWindow,
+    NiriWindowLayout, NiriWorkspace, OutputIdentityMode, OutputSelectorResolution,
     WorkspaceColumnPips, WorkspaceReference, atomic_write_kdl_validated, default_niri_config_path,
-    parse_niri_event, parse_niri_keybinds, render_display_settings_kdl, resolve_niri_socket,
-    search_keybinds, validate_niri_config,
+    is_placeholder_edid_serial, parse_niri_event, parse_niri_keybinds,
+    render_display_settings_kdl, resolve_niri_socket, search_keybinds, validate_niri_config,
 };
 pub use pam::{
     PAM_SERVICE_CANDIDATES, PamError, authenticate_current_user, authenticate_current_user_async,
@@ -399,12 +401,13 @@ pub use system_ops::{
     AppearanceConfigFile, ArchPackageReport, AuditSeverity, ConfigBackupMeta, ConfigCatalogEntry,
     ConfigCategory, ConfigFilesManager, ConfigSyntaxKind, ContainerVirtReport, CpuCoreClass,
     CpuTopologyInfo, DefaultAppRole, DesktopSettingsKdl, FactoryResetOutcome,
-    GamingSchedulerStatus, GREETD_GREETER_PAM_TEMPLATE, HealthAuditItem, InputSettingsKdl,
+    GamingSchedulerStatus, GREETD_GREETER_PAM_TEMPLATE, GesturesSettingsKdl, HealthAuditItem,
+    InputSettingsKdl,
     InstalledPackageInfo, JournalLogEntry, JournalLogFilter, KeyringAuditReport,
     KeyringPamApplyOutcome, KeyringPamStatus, KeyringUnlockState, LanguageConfigFile,
     LogicalCpuInfo, MangoHudPosition, MangoHudPreset, MangoHudStatus, NotificationEvalInput,
     NotificationRule, NotificationRuleAction, NotificationRuleDecision, NotificationRuleEngine,
-    OptionalToolInfo, PAM_GNOME_KEYRING_MODULE_PATH, ProcessEntry, ProcessSampler,
+    OptionalToolInfo, OverviewSettingsKdl, PAM_GNOME_KEYRING_MODULE_PATH, ProcessEntry, ProcessSampler,
     RawCpuTopologySample, RemoteSecurityReport, RemovableDriveInfo, SafeCacheTarget,
     StorageOverview, SystemHealthAuditReport, SystemOpsError, SystemdServiceInfo,
     SystemdUnitAction, UserCacheInspection, WaydroidAffinityOutcome, apply_cpu_affinity_to_pid,
@@ -507,4 +510,11 @@ pub use wireless_battery::{
     scan_razer_hidraw_candidates_in, scan_unreported_wireless_usb,
     scan_unreported_wireless_usb_in, set_bluez_experimental_via_polkit, sort_battery_devices,
     upower_properties_to_device,
+};
+pub use workspaces_config::{
+    MAX_NAMED_WORKSPACES, MAX_WORKSPACE_NAME_CHARS, NAMED_WORKSPACES_BEGIN_MARKER,
+    NAMED_WORKSPACES_END_MARKER, NAMED_WORKSPACES_FILE_HEADER, NAMED_WORKSPACES_REL_PATH,
+    NamedWorkspaceSpec, load_named_workspaces, parse_named_workspaces_from_kdl,
+    render_named_workspaces_block, save_named_workspaces_validated,
+    upsert_named_workspaces_in_kdl, validate_named_workspaces, validate_workspaces_kdl_text,
 };

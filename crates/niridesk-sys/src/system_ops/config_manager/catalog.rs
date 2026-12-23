@@ -194,6 +194,18 @@ impl ConfigFilesManager {
                 "Studio-managed per-application window behavior, opacity, and privacy rules",
             ),
             mk(
+                "niri.workspaces",
+                ConfigCategory::NiriModules,
+                ConfigSyntaxKind::Kdl,
+                self.niri_dir.join("conf/workspaces.kdl"),
+                false,
+                false,
+                "持久化命名工作区",
+                "Persistent Named Workspaces",
+                "由 Studio 独立托管的静态命名工作区声明（与会话临时重命名分离）",
+                "Studio-managed static named workspace declarations (separate from temporary renames)",
+            ),
+            mk(
                 "niri.local",
                 ConfigCategory::NiriModules,
                 ConfigSyntaxKind::Kdl,

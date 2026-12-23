@@ -698,6 +698,14 @@ pub struct ShellStateSnapshot {
     pub rail_style: RailStyle,
     #[serde(default = "default_clock_sync_true")]
     pub rail_show_telemetry: bool,
+    #[serde(default)]
+    pub active_cast_count: u32,
+    #[serde(default)]
+    pub active_cast_dynamic: bool,
+    #[serde(default)]
+    pub active_cast_summary: Option<String>,
+    #[serde(default)]
+    pub overview_open: bool,
 }
 
 const fn default_clock_sync_true() -> bool {
@@ -735,6 +743,10 @@ impl Default for ShellStateSnapshot {
             clock_timezone: None,
             rail_style: RailStyle::FloatingIslands,
             rail_show_telemetry: true,
+            active_cast_count: 0,
+            active_cast_dynamic: false,
+            active_cast_summary: None,
+            overview_open: false,
         }
     }
 }
@@ -883,6 +895,37 @@ pub enum DaemonRequest {
     DesktopMode {
         action: String,
     },
+    /// Retarget active dynamic screencast to a specific window (or last focused window when `None`).
+    CastSetWindow {
+        #[serde(default)]
+        id: Option<u64>,
+    },
+    /// Retarget active dynamic screencast to a specific monitor output (or focused output when `None`).
+    CastSetMonitor {
+        #[serde(default)]
+        output: Option<String>,
+    },
+    /// Clear the active dynamic screencast target to `CastTarget::Nothing`.
+    CastClearTarget,
+    /// Stop a single PipeWire screencast session by `session_id` (NOT `stream_id`).
+    CastStop {
+        session_id: u64,
+    },
+    /// Stop all active stoppable PipeWire screencast sessions.
+    CastStopAll,
+    /// Temporarily rename a runtime workspace via Niri IPC `SetWorkspaceName` (does not persist to KDL).
+    WorkspaceRename {
+        name: String,
+        #[serde(default)]
+        workspace: Option<String>,
+    },
+    /// Clear a runtime workspace name via Niri IPC `UnsetWorkspaceName` (does not modify KDL).
+    WorkspaceClearName {
+        #[serde(default)]
+        workspace: Option<String>,
+    },
+    /// Toggle Niri's native Overview mode.
+    ToggleOverview,
 }
 
 impl DaemonRequest {

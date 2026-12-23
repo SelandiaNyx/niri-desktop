@@ -372,6 +372,43 @@ pub async fn execute_invocation(invocation: CliInvocation) -> Result<(), CtlErro
                 }
             }
         }
+        CliCommand::CastStatus => {
+            let resp = IpcClient::send_oneshot(&sock, DaemonRequest::GetStateSnapshot)
+                .await
+                .map_err(|source| CtlError::Ipc {
+                    socket: sock.clone(),
+                    source,
+                })?;
+            match resp {
+                DaemonResponse::StateSnapshot(snap) => {
+                    if format == OutputFormat::Json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "active_cast_count": snap.active_cast_count,
+                                "active_cast_dynamic": snap.active_cast_dynamic,
+                                "active_cast_summary": snap.active_cast_summary,
+                            }))
+                            .unwrap_or_default()
+                        );
+                    } else {
+                        println!("{}", format_cast_status_human(&snap, snap.locale));
+                    }
+                    Ok(())
+                }
+                DaemonResponse::Error { code, message } => {
+                    let err_resp = DaemonResponse::Error {
+                        code,
+                        message: message.clone(),
+                    };
+                    handle_daemon_response(&err_resp, format, locale, Duration::ZERO)
+                }
+                other => {
+                    print_response(&other, format, locale, Duration::ZERO);
+                    Ok(())
+                }
+            }
+        }
         CliCommand::Lock => match prepare_lock_with_fallback(&sock, None).await? {
             LockOutcome::LockedViaDaemon => {
                 if format == OutputFormat::Json {
@@ -1283,6 +1320,37 @@ pub fn format_perf_status_human(snap: &ShellStateSnapshot, locale: UiLocale) -> 
             snap.perf_mode.ppd_profile(),
             snap.perf_mode.pipewire_quantum()
         ),
+    }
+}
+
+/// Format `cast status` output strictly in `locale`.
+pub fn format_cast_status_human(snap: &ShellStateSnapshot, locale: UiLocale) -> String {
+    match locale {
+        UiLocale::ZhCn => {
+            if snap.active_cast_count == 0 {
+                "屏幕共享：当前无活跃投屏流".to_string()
+            } else {
+                format!(
+                    "屏幕共享：{} 路活跃（{}）",
+                    snap.active_cast_count,
+                    if snap.active_cast_dynamic {
+                        "含动态目标会话"
+                    } else {
+                        "固定目标"
+                    }
+                )
+            }
+        }
+        UiLocale::EnUs => {
+            if snap.active_cast_count == 0 {
+                "Screencast: no active streams".to_string()
+            } else {
+                format!(
+                    "Screencast: {} active stream(s) (dynamic={})",
+                    snap.active_cast_count, snap.active_cast_dynamic
+                )
+            }
+        }
     }
 }
 
