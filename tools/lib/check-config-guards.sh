@@ -1,0 +1,444 @@
+#!/usr/bin/env bash
+# Rule 1 hardcode scanner, rail island parity check, `packages.txt` manifest parity check,
+# and Niri KDL edge-isolation helpers sourced by `check.sh`.
+#
+# Responsibility:
+#   - Verifies zero host-specific hardcoding across tracked configs/scripts, 5/5 floating island
+#     layer-rule parity, `packages.txt` <-> `tools/lib/bootstrap-render.sh` suite parity, and
+#     KDL include/edge isolation.
+# Boundaries:
+#   - Sourced library only; read-only inspection only.
+# shellcheck disable=SC2154
+
+check_config_script_rule1_guards() {
+    local files=()
+    local f rel
+    local list_cmd_ok=0
+    if git -c safe.directory="${root}" -C "${root}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        list_cmd_ok=1
+        while IFS= read -r f; do
+            [[ -f "${root}/${f}" ]] || continue
+            rel="${f}"
+            case "${rel}" in
+                check.sh|*.example|niri/monitor.kdl|niri/conf/display-settings.kdl|niri/conf/render-guard.kdl|niri/conf/xe-vrr-matches.conf)
+                    continue
+                    ;;
+                niri/config.kdl|niri/preview.kdl|niri/conf/*.kdl|niri/scripts/*|systemd/*|portals/*|tools/*|bootstrap.sh|control.sh|install.sh)
+                    files+=("${root}/${rel}")
+                    ;;
+            esac
+        done < <(git -c safe.directory="${root}" -C "${root}" ls-files 2>/dev/null)
+    fi
+    # Clean fallback for extracted source tarballs without `.git` metadata.
+    if (( list_cmd_ok == 0 )); then
+        local scan_roots=() cand
+        for cand in "${root}/niri" "${root}/systemd" "${root}/portals" "${root}/tools" "${root}/bootstrap.sh" "${root}/control.sh" "${root}/install.sh"; do
+            [[ -e "${cand}" ]] && scan_roots+=("${cand}")
+        done
+        if (( ${#scan_roots[@]} > 0 )); then
+            while IFS= read -r -d '' f; do
+                rel="${f#"${root}/"}"
+                case "${rel}" in
+                    check.sh|*.example|niri/monitor.kdl|niri/conf/display-settings.kdl|niri/conf/render-guard.kdl|niri/conf/xe-vrr-matches.conf)
+                        continue
+                        ;;
+                    niri/config.kdl|niri/preview.kdl|niri/conf/*.kdl|niri/scripts/*|systemd/*|portals/*|tools/*|bootstrap.sh|control.sh|install.sh)
+                        files+=("${f}")
+                        ;;
+                esac
+            done < <(find "${scan_roots[@]}" -type f -print0 | LC_ALL=C sort -z)
+        fi
+    fi
+
+    if (( ${#files[@]} == 0 )); then
+        step_fail "No config/script files discovered for Rule 1 scan"
+        return 0
+    fi
+
+    local hits=()
+    local tag="" h_file="" h_line="" h_text=""
+    while IFS=$'\t' read -r tag h_file h_line h_text; do
+        [[ "${tag}" == "HARDCODE" ]] || continue
+        hits+=("${h_file#"${root}/"}:${h_line}: ${h_text}")
+    done < <(LC_ALL=C awk '
+        BEGIN { bc = 0 }
+        FNR == 1 { bc = 0 }
+        {
+            s = $0
+            is_kdl = (FILENAME ~ /\.kdl$/)
+            if (is_kdl) {
+                n = length(s); clean = ""; in_dq = 0; i = 1
+                while (i <= n) {
+                    c = substr(s, i, 1)
+                    c2 = (i < n) ? substr(s, i, 2) : ""
+                    if (bc > 0) {
+                        if (c2 == "/*") { bc++; i += 2; continue }
+                        if (c2 == "*/") { bc--; i += 2; continue }
+                        i++; continue
+                    }
+                    if (in_dq) {
+                        clean = clean c
+                        if (c == "\\" && i < n) { clean = clean substr(s, i + 1, 1); i += 2; continue }
+                        if (c == "\"") in_dq = 0
+                        i++; continue
+                    }
+                    if (c2 == "//") break
+                    if (c2 == "/*") { bc = 1; i += 2; continue }
+                    if (c == "\"") in_dq = 1
+                    clean = clean c
+                    i++
+                }
+            } else {
+                clean = s
+                if (clean ~ /^[[:space:]]*#/) next
+                # Strip trailing inline shell/conf comments outside quotes naively for `# ` notes.
+                sub(/[[:space:]]+#[[:space:]].*$/, "", clean)
+            }
+            if (clean ~ /pci-0000_00_02_0|pci-0000_03_00_0|0000:00:02\.0|0000:03:00\.0|\/home\/SelandiaNyx|Bibata-Modern-Classic|"(DP-6|HDMI-A-1|eDP-1)"/) {
+                printf "HARDCODE\t%s\t%d\t%s\n", FILENAME, FNR, $0
+            }
+        }
+    ' "${files[@]}")
+
+    if (( ${#hits[@]} == 0 )); then
+        step_ok "Zero Rule 1 hardcoding/missing-cursor in tracked configs, systemd, portals & scripts (${#files[@]} files)"
+    else
+        local hit
+        for hit in "${hits[@]}"; do
+            step_fail "Rule 1 hardcoding in config/script: ${hit}"
+        done
+    fi
+}
+
+# Spatial Glass v2 Rail-Island Parity Guard:
+# Ensures every `niridesk-rail*` namespace created in islands.rs matches theme.kdl's layer-rule regex.
+check_rail_island_layer_rule_parity() {
+    local islands_rs="${root}/crates/niridesk-shell/src/surfaces/rail/islands.rs"
+    local theme_kdl="${root}/niri/theme/theme.kdl"
+    [[ -f "${islands_rs}" && -f "${theme_kdl}" ]] || {
+        step_fail "Missing islands.rs or theme.kdl for rail-island layer-rule parity check"
+        return 0
+    }
+
+    local namespaces=() ns
+    while IFS= read -r ns; do
+        [[ -n "${ns}" ]] && namespaces+=("${ns}")
+    done < <(LC_ALL=C awk '
+        /init_layer_window\(/ { in_call = 1 }
+        in_call {
+            if (match($0, /"niridesk-rail(-[a-z]+)?"/)) {
+                print substr($0, RSTART + 1, RLENGTH - 2)
+                in_call = 0
+            } else if ($0 ~ /\);/) {
+                in_call = 0
+            }
+        }
+    ' "${islands_rs}")
+
+    local rail_regex=""
+    rail_regex="$(LC_ALL=C awk '
+        match($0, /match[[:space:]]+namespace="\^niridesk-rail[^"]*"/) {
+            s = substr($0, RSTART, RLENGTH)
+            sub(/^match[[:space:]]+namespace="/, "", s)
+            sub(/"$/, "", s)
+            print s
+            exit
+        }
+    ' "${theme_kdl}")"
+
+    if (( ${#namespaces[@]} < 5 )); then
+        step_fail "Expected 5 niridesk-rail* island namespaces in islands.rs, found ${#namespaces[@]}: ${namespaces[*]}"
+        return 0
+    fi
+    if [[ -z "${rail_regex}" ]]; then
+        step_fail "Missing niridesk-rail layer-rule regex in niri/theme/theme.kdl"
+        return 0
+    fi
+
+    local unmatched=()
+    for ns in "${namespaces[@]}"; do
+        if [[ ! "${ns}" =~ ${rail_regex} ]]; then
+            unmatched+=("${ns}")
+        fi
+    done
+
+    if (( ${#unmatched[@]} == 0 )); then
+        step_ok "Spatial Glass v2 rail-island parity: ${#namespaces[@]}/${#namespaces[@]} namespaces match ${rail_regex}"
+    else
+        step_fail "Rail island namespace(s) missed by theme.kdl regex '${rail_regex}': ${unmatched[*]}"
+    fi
+}
+
+# Ensures packages.txt `# bootstrap <suite> <pkg>` manifests stay aligned with bootstrap.sh fallbacks.
+check_packages_bootstrap_parity() {
+    local manifest="${root}/packages.txt"
+    local boot="${root}/tools/lib/bootstrap-render.sh"
+    [[ -f "${manifest}" && -f "${boot}" ]] || {
+        step_fail "Missing packages.txt or bootstrap.sh for suite parity check"
+        return 0
+    }
+
+    local grp arr_name pkg_list boot_list p_sorted b_sorted parity_ok=1
+    for grp in core gui gaming creator; do
+        case "${grp}" in
+            core) arr_name="SUITE_CORE_EXTRAS" ;;
+            gui) arr_name="SUITE_GUI_PACKAGES" ;;
+            gaming) arr_name="SUITE_GAMING_PACKAGES" ;;
+            creator) arr_name="SUITE_CREATOR_PACKAGES" ;;
+        esac
+        pkg_list="$(LC_ALL=C awk -v g="${grp}" '
+            $0 ~ "^[[:space:]]*#[[:space:]]*bootstrap[[:space:]]+" g "[[:space:]]+" {
+                sub(/^[[:space:]]*#[[:space:]]*bootstrap[[:space:]]+[a-z]+[[:space:]]+/, "")
+                split($0, tok, /[[:space:]]+/)
+                if (tok[1] != "") print tok[1]
+            }
+        ' "${manifest}")"
+        boot_list="$(LC_ALL=C awk -v a="${arr_name}" '
+            $0 ~ "\\|\\|[[:space:]]+" a "=\\($" { cap = 1; next }
+            cap && /^[[:space:]]*\)/ { cap = 0; next }
+            cap {
+                n = split($0, tok, /[[:space:]]+/)
+                for (i = 1; i <= n; i++) {
+                    if (tok[i] != "") print tok[i]
+                }
+            }
+        ' "${boot}")"
+        p_sorted="$(printf '%s\n' "${pkg_list}" | LC_ALL=C sort -u)"
+        b_sorted="$(printf '%s\n' "${boot_list}" | LC_ALL=C sort -u)"
+        if [[ "${p_sorted}" != "${b_sorted}" ]]; then
+            parity_ok=0
+            step_fail "packages.txt (# bootstrap ${grp}) drifted from tools/lib/bootstrap-render.sh ${arr_name} fallback"
+        fi
+    done
+    if (( parity_ok == 1 )); then
+        step_ok "packages.txt bootstrap suite manifests match tools/lib/bootstrap-render.sh fallbacks (core/gui/gaming/creator)"
+    fi
+}
+
+# Shared comment-stripping KDL directive extractor for edge-isolation checks.
+# Emits `INC<TAB><opt:0|1><TAB><path>` and `SPAWN<TAB><directive>` ignoring comments/strings.
+extract_kdl_directives() {
+    local kdl_path="$1"
+    LC_ALL=C awk '
+        BEGIN { bc = 0 }
+        {
+            s = $0; n = length(s); clean = ""; in_dq = 0; i = 1
+            while (i <= n) {
+                c = substr(s, i, 1)
+                c2 = (i < n) ? substr(s, i, 2) : ""
+                if (bc > 0) {
+                    if (c2 == "/*") { bc++; i += 2; continue }
+                    if (c2 == "*/") { bc--; i += 2; continue }
+                    i++; continue
+                }
+                if (in_dq) {
+                    clean = clean c
+                    if (c == "\\" && i < n) { clean = clean substr(s, i + 1, 1); i += 2; continue }
+                    if (c == "\"") in_dq = 0
+                    i++; continue
+                }
+                if (c2 == "//") break
+                if (c2 == "/*") { bc = 1; i += 2; continue }
+                if (c == "\"") in_dq = 1
+                clean = clean c
+                i++
+            }
+            if (clean ~ /^[[:space:]]*spawn(-sh)?-at-startup([[:space:]]|$)/) {
+                print "SPAWN\t0\tspawn-at-startup"
+            }
+            if (match(clean, /^[[:space:]]*include[[:space:]]+/)) {
+                rest = substr(clean, RLENGTH + 1)
+                opt = (rest ~ /(^|[[:space:]])optional=true([[:space:]]|$)/) ? "1" : "0"
+                if (match(rest, /"[^"]+"/)) {
+                    p = substr(rest, RSTART + 1, RLENGTH - 2)
+                    printf "INC\t%s\t%s\n", opt, p
+                }
+            }
+        }
+    ' "${kdl_path}"
+}
+
+# Rule 1 & Rule 3 Edge & Machine-Local Isolation Guard:
+# Ensures machine-local configs are untracked, `.example` templates exist, fresh clones validate
+# cleanly without machine-local files, all edge/local includes use `optional=true`, edge files
+# validate independently, and `preview.kdl` never pulls in session startup or edge overrides.
+check_niri_edge_isolation() {
+    local niri_bin="$1"
+
+    # 1. Machine-local configs must never be tracked in git.
+    if git -c safe.directory="${root}" -C "${root}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        local tracked_local=""
+        tracked_local="$(git -c safe.directory="${root}" -C "${root}" ls-files -- niri/monitor.kdl niri/conf/display-settings.kdl niri/conf/render-guard.kdl niri/conf/xe-vrr-matches.conf 2>/dev/null || true)"
+        if [[ -z "${tracked_local}" ]]; then
+            step_ok "Machine-local Niri configs are untracked in git"
+        else
+            step_fail "Machine-local Niri config(s) must be git-untracked: ${tracked_local//$'\n'/ }"
+        fi
+    else
+        printf '  [INFO] Not a git worktree; skipped git ls-files check for machine-local Niri configs.\n'
+    fi
+
+    # 2. Generic templates for machine-local files must exist.
+    local tpl_rel
+    for tpl_rel in niri/monitor.kdl.example niri/conf/display-settings.kdl.example niri/conf/render-guard.kdl.example niri/conf/xe-vrr-matches.conf.example; do
+        if [[ -s "${root}/${tpl_rel}" ]]; then
+            step_ok "Present: ${tpl_rel}"
+        else
+            step_fail "Missing or empty template: ${tpl_rel}"
+        fi
+    done
+
+    # 3. Validate edge config files independently.
+    local edge_rel edge_path
+    for edge_rel in niri/conf/workspaces.kdl niri/conf/custom-window-rules.kdl niri/conf/custom-binds.kdl niri/conf/local.kdl; do
+        edge_path="${root}/${edge_rel}"
+        if [[ -f "${edge_path}" ]]; then
+            step_ok "Present: ${edge_rel}"
+            if command -v "${niri_bin}" >/dev/null 2>&1; then
+                if timeout --kill-after=2s 10s "${niri_bin}" validate -c "${edge_path}"; then
+                    step_ok "niri validate -c ${edge_rel}"
+                else
+                    step_fail "niri validate -c ${edge_rel}"
+                fi
+            fi
+        else
+            step_fail "Missing isolated Niri edge config: ${edge_rel}"
+        fi
+    done
+
+    # 4. Validate a fresh-clone copy of niri/ WITHOUT machine-local files.
+    if command -v "${niri_bin}" >/dev/null 2>&1; then
+        local fresh_tmp=""
+        if fresh_tmp="$(mktemp -d 2>/dev/null)"; then
+            cp -R -- "${root}/niri" "${fresh_tmp}/niri"
+            rm -f -- \
+                "${fresh_tmp}/niri/monitor.kdl" \
+                "${fresh_tmp}/niri/conf/display-settings.kdl" \
+                "${fresh_tmp}/niri/conf/render-guard.kdl" \
+                "${fresh_tmp}/niri/conf/xe-vrr-matches.conf"
+            if timeout --kill-after=2s 10s "${niri_bin}" validate -c "${fresh_tmp}/niri/config.kdl"; then
+                step_ok "niri validate -c niri/config.kdl (fresh clone without machine-local files)"
+            else
+                step_fail "niri validate -c niri/config.kdl failed without machine-local files"
+            fi
+            rm -rf -- "${fresh_tmp}"
+        else
+            step_fail "mktemp -d failed for fresh-clone niri validate check"
+        fi
+    fi
+
+    if ! command -v awk >/dev/null 2>&1; then
+        return 0
+    fi
+
+    # 5. Enforce `optional=true` on ALL edge, local, and machine-local includes in niri/config.kdl.
+    local required_optional_includes=(
+        "conf/display-settings.kdl"
+        "monitor.kdl"
+        "conf/render-guard.kdl"
+        "conf/custom-binds.kdl"
+        "conf/custom-window-rules.kdl"
+        "conf/local.kdl"
+        "conf/desktop-settings.kdl"
+        "theme/theme.kdl"
+        "conf/language.kdl"
+    )
+    local directives=""
+    directives="$(extract_kdl_directives "${root}/niri/config.kdl")"
+    local opt_target inc_total inc_opt inc_non_opt d_kind d_opt d_val
+    for opt_target in "${required_optional_includes[@]}"; do
+        inc_total=0
+        inc_opt=0
+        inc_non_opt=0
+        while IFS=$'\t' read -r d_kind d_opt d_val; do
+            [[ "${d_kind}" == "INC" && "${d_val}" == "${opt_target}" ]] || continue
+            inc_total=$((inc_total + 1))
+            if [[ "${d_opt}" == "1" ]]; then
+                inc_opt=$((inc_opt + 1))
+            else
+                inc_non_opt=$((inc_non_opt + 1))
+            fi
+        done <<< "${directives}"
+
+        if (( inc_total > 0 && inc_opt > 0 && inc_non_opt == 0 )); then
+            step_ok "niri/config.kdl includes ${opt_target} with optional=true"
+        elif (( inc_non_opt > 0 )); then
+            step_fail "niri/config.kdl includes ${opt_target} without optional=true"
+        else
+            step_fail "niri/config.kdl is missing include optional=true \"${opt_target}\""
+        fi
+    done
+
+    # Walk niri/preview.kdl and all files it includes to guarantee zero startup/edge bleed.
+    local preview_visited="|"
+    local preview_stack=("${root}/niri/preview.kdl")
+    local preview_breaches=()
+    local p_cur="" p_dir="" p_line="" p_rel="" p_cand="" p_res=""
+    while (( ${#preview_stack[@]} > 0 )); do
+        p_cur="${preview_stack[0]}"
+        preview_stack=("${preview_stack[@]:1}")
+        [[ "${preview_visited}" == *"|${p_cur}|"* ]] && continue
+        preview_visited+="${p_cur}|"
+        [[ -f "${p_cur}" ]] || continue
+        p_dir="$(dirname -- "${p_cur}")"
+
+        while IFS=$'\t' read -r d_kind d_opt d_val; do
+            [[ -n "${d_kind}" ]] || continue
+            if [[ "${d_kind}" == "SPAWN" ]]; then
+                preview_breaches+=("${p_cur#"${root}/"} contains ${d_val}")
+                continue
+            fi
+            p_rel="${d_val}"
+            if [[ "${p_rel}" == /* ]]; then
+                p_res="${p_rel}"
+            else
+                p_cand="${p_dir}/${p_rel}"
+                if [[ -e "${p_cand}" ]]; then
+                    p_res="${p_cand}"
+                else
+                    p_res="${root}/niri/${p_rel}"
+                fi
+            fi
+            case "${p_rel}" in
+                *00-environment.kdl|*01-startup.kdl|*display-settings.kdl|*monitor.kdl|*render-guard.kdl|*custom-binds.kdl|*custom-window-rules.kdl|*local.kdl)
+                    preview_breaches+=("${p_cur#"${root}/"} includes forbidden isolated/session config '${p_rel}'")
+                    ;;
+            esac
+            if [[ -f "${p_res}" ]]; then
+                preview_stack+=("${p_res}")
+            fi
+        done < <(extract_kdl_directives "${p_cur}")
+    done
+
+    if (( ${#preview_breaches[@]} == 0 )); then
+        step_ok "niri/preview.kdl remains cleanly isolated (no session startup or edge overrides)"
+    else
+        for p_line in "${preview_breaches[@]}"; do
+            step_fail "Niri preview isolation breach: ${p_line}"
+        done
+    fi
+
+    # 6. Verify preview.kdl disables recent-windows so Mod=Alt does not collide Alt+Tab with Mod+Tab.
+    if LC_ALL=C awk '
+        BEGIN { bc = 0; rw_off = 0 }
+        {
+            s = $0; n = length(s); clean = ""; in_dq = 0; i = 1
+            while (i <= n) {
+                c = substr(s, i, 1); c2 = (i < n) ? substr(s, i, 2) : ""
+                if (bc > 0) { if (c2 == "/*") { bc++; i += 2; continue } if (c2 == "*/") { bc--; i += 2; continue } i++; continue }
+                if (in_dq) { clean = clean c; if (c == "\\" && i < n) { clean = clean substr(s, i + 1, 1); i += 2; continue } if (c == "\"") in_dq = 0; i++; continue }
+                if (c2 == "//") break
+                if (c2 == "/*") { bc = 1; i += 2; continue }
+                if (c == "\"") in_dq = 1
+                clean = clean c; i++
+            }
+            if (clean ~ /recent-windows[[:space:]]*\{[[:space:]]*off([[:space:]]*;)?[[:space:]]*\}/) rw_off = 1
+        }
+        END { exit(rw_off ? 0 : 1) }
+    ' "${root}/niri/preview.kdl"; then
+        step_ok "niri/preview.kdl disables recent-windows (prevents Alt+Tab collision when Mod=Alt)"
+    else
+        step_fail "niri/preview.kdl should disable recent-windows to prevent Alt+Tab collision when Mod=Alt"
+    fi
+}
+

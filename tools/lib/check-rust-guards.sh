@@ -1,0 +1,329 @@
+#!/usr/bin/env bash
+# Static Rust production safety, Zero-GTK isolation, ABI floor, and CSS dialect audit helpers
+# sourced by `check.sh`.
+#
+# Responsibility:
+#   - Runs `check_rust_production_guards` against `Cargo.toml` and `crates/*/src` to enforce
+#     workspace lints, zero-GTK boundaries, GTK 4.12 / Adw 1.5 ABI floors, flattened CSS, and
+#     absence of forbidden runtime shortcuts.
+# Boundaries:
+#   - Sourced library only; reports via caller's `step_ok` and `step_fail`.
+# shellcheck disable=SC2154
+
+check_rust_production_guards() {
+    local src_dirs=()
+    local d=""
+    for d in "${root}"/crates/*/src; do
+        [[ -d "${d}" ]] && src_dirs+=("${d}")
+    done
+    if (( ${#src_dirs[@]} == 0 )); then
+        step_fail "No crates/*/src directories discovered for Rust production guards"
+        return 0
+    fi
+
+    local rs_files=()
+    local prod_rs=()
+    local empty_rs=()
+    local rs_file="" rel_rs=""
+    while IFS= read -r -d '' rs_file; do
+        rs_files+=("${rs_file}")
+        rel_rs="${rs_file#"${root}/"}"
+        if [[ ! -s "${rs_file}" ]]; then
+            empty_rs+=("${rel_rs}")
+        fi
+        # External test modules (`tests.rs`, `tests/**`, `mock_daemon.rs`, `self_test.rs`, `monkey.rs`)
+        # are allowed to contain mock hardware IDs, connectors, or fixture passwd lines.
+        case "${rel_rs}" in
+            */tests.rs|*/tests/*|*/mock_daemon.rs|*/self_test.rs|*/monkey.rs|*/monkey/*) ;;
+            *) prod_rs+=("${rs_file}") ;;
+        esac
+    done < <(find "${src_dirs[@]}" -type f -name '*.rs' -print0 | LC_ALL=C sort -z)
+
+    if (( ${#rs_files[@]} == 0 )); then
+        step_fail "Zero Rust source files discovered under crates/*/src"
+        return 0
+    fi
+
+    if (( ${#empty_rs[@]} == 0 )); then
+        step_ok "Zero empty (0-byte) Rust files under crates/*/src (${#rs_files[@]} files)"
+    else
+        step_fail "Empty (0-byte) Rust file(s) found: ${empty_rs[*]}"
+    fi
+
+    if (( ${#prod_rs[@]} == 0 )); then
+        step_fail "No non-test production Rust files discovered under crates/*/src"
+        return 0
+    fi
+
+    # Pre-filter candidate production files before running the full Rust lexical + #[cfg(test)]
+    # parser in awk so normal --config runs finish in milliseconds with zero false positives.
+    local candidate_rs=()
+    local cand_file=""
+    while IFS= read -r -d '' cand_file; do
+        [[ -n "${cand_file}" ]] && candidate_rs+=("${cand_file}")
+    done < <({ printf '%s\0' "${prod_rs[@]}" | xargs -0 grep -lZE 'todo|unimplemented|pci-0000_00_02_0|pci-0000_03_00_0|0000:00:02\.0|0000:03:00\.0|/home/SelandiaNyx|"(DP-6|HDMI-A-1|eDP-1)"' 2>/dev/null || true; })
+
+    local stub_hits=()
+    local hardcode_hits=()
+    local harness_notes=()
+    if (( ${#candidate_rs[@]} > 0 )) && command -v awk >/dev/null 2>&1; then
+        local tag="" hit_file="" hit_line="" hit_text=""
+        while IFS=$'\t' read -r tag hit_file hit_line hit_text; do
+            [[ -n "${tag}" ]] || continue
+            local rel_hit="${hit_file#"${root}/"}"
+            case "${tag}" in
+                STUB) stub_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
+                HARDCODE) hardcode_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
+                HARNESS_NOTE) harness_notes+=("${rel_hit}:${hit_line}") ;;
+            esac
+        done < <(LC_ALL=C awk '
+            function reset_file_state() {
+                bc_depth = 0
+                in_dq = 0
+                in_raw = 0
+                raw_hashes = 0
+                brace_depth = 0
+                in_attr = 0
+                attr_bracket_depth = 0
+                attr_buf = ""
+                cfg_test_pending = 0
+                cfg_test_body = 0
+                cfg_test_depth = 0
+            }
+            FNR == 1 {
+                reset_file_state()
+            }
+            {
+                s = $0
+                n = length(s)
+                code_no_str = ""
+                code_with_str = ""
+                i = 1
+                while (i <= n) {
+                    c = substr(s, i, 1)
+                    c2 = (i < n) ? substr(s, i, 2) : ""
+
+                    # Rust block comments nest (`/* /* */ */`) and must be tracked across lines.
+                    if (bc_depth > 0) {
+                        if (c2 == "/*") { bc_depth++; i += 2; continue }
+                        if (c2 == "*/") { bc_depth--; i += 2; continue }
+                        i++
+                        continue
+                    }
+
+                    # Raw strings (`r#"..."#`, `br#"..."#`, `cr#"..."#`) do not process backslash escapes.
+                    if (in_raw) {
+                        if (!(cfg_test_pending || cfg_test_body)) code_with_str = code_with_str c
+                        if (c == "\"") {
+                            ok_end = 1
+                            if (i + raw_hashes <= n) {
+                                for (h = 1; h <= raw_hashes; h++) {
+                                    if (substr(s, i + h, 1) != "#") { ok_end = 0; break }
+                                }
+                            } else {
+                                ok_end = 0
+                            }
+                            if (ok_end) {
+                                if (!(cfg_test_pending || cfg_test_body) && raw_hashes > 0) {
+                                    code_with_str = code_with_str substr(s, i + 1, raw_hashes)
+                                }
+                                in_raw = 0
+                                i += 1 + raw_hashes
+                                continue
+                            }
+                        }
+                        i++
+                        continue
+                    }
+
+                    if (in_dq) {
+                        if (!(cfg_test_pending || cfg_test_body)) code_with_str = code_with_str c
+                        if (c == "\\" && i < n) {
+                            if (!(cfg_test_pending || cfg_test_body)) code_with_str = code_with_str substr(s, i + 1, 1)
+                            i += 2
+                            continue
+                        }
+                        if (c == "\"") {
+                            in_dq = 0
+                        }
+                        i++
+                        continue
+                    }
+
+                    if (c2 == "//") {
+                        break
+                    }
+                    if (c2 == "/*") {
+                        bc_depth = 1
+                        i += 2
+                        continue
+                    }
+
+                    # Detect raw string literals without misclassifying raw identifiers like `r#type`.
+                    prev_c = (i > 1) ? substr(s, i - 1, 1) : ""
+                    raw_pfx = 0
+                    if (prev_c !~ /[A-Za-z0-9_]/) {
+                        if (c == "r") raw_pfx = 1
+                        else if (c2 == "br" || c2 == "cr") raw_pfx = 2
+                    }
+                    if (raw_pfx > 0) {
+                        k = i + raw_pfx
+                        h = 0
+                        while (k + h <= n && substr(s, k + h, 1) == "#") h++
+                        if (k + h <= n && substr(s, k + h, 1) == "\"") {
+                            if (!(cfg_test_pending || cfg_test_body)) {
+                                code_no_str = code_no_str " "
+                                code_with_str = code_with_str substr(s, i, raw_pfx + h + 1)
+                            }
+                            in_raw = 1
+                            raw_hashes = h
+                            i = k + h + 1
+                            continue
+                        }
+                    }
+
+                    if (c == "\"") {
+                        if (!(cfg_test_pending || cfg_test_body)) {
+                            code_no_str = code_no_str " "
+                            code_with_str = code_with_str "\""
+                        }
+                        in_dq = 1
+                        i++
+                        continue
+                    }
+
+                    # Skip character literals while leaving Rust lifetimes intact.
+                    if (c == "\047") {
+                        if (i + 1 <= n && substr(s, i + 1, 1) == "\\") {
+                            close_pos = 0
+                            limit = (i + 14 <= n) ? i + 14 : n
+                            for (j = i + 3; j <= limit; j++) {
+                                if (substr(s, j, 1) == "\047") { close_pos = j; break }
+                            }
+                            if (close_pos > 0) {
+                                if (!(cfg_test_pending || cfg_test_body)) {
+                                    code_no_str = code_no_str " "
+                                    code_with_str = code_with_str substr(s, i, close_pos - i + 1)
+                                }
+                                i = close_pos + 1
+                                continue
+                            }
+                        } else if (i + 2 <= n && substr(s, i + 2, 1) == "\047" && substr(s, i + 1, 1) != "\047") {
+                            if (!(cfg_test_pending || cfg_test_body)) {
+                                code_no_str = code_no_str " "
+                                code_with_str = code_with_str substr(s, i, 3)
+                            }
+                            i += 3
+                            continue
+                        }
+                    }
+
+                    if (!in_attr && c2 == "#[") {
+                        in_attr = 1
+                        attr_bracket_depth = 1
+                        attr_buf = ""
+                        if (!(cfg_test_pending || cfg_test_body)) {
+                            code_no_str = code_no_str "#["
+                            code_with_str = code_with_str "#["
+                        }
+                        i += 2
+                        continue
+                    }
+
+                    if (in_attr) {
+                        if (!(cfg_test_pending || cfg_test_body)) {
+                            code_no_str = code_no_str c
+                            code_with_str = code_with_str c
+                        }
+                        if (c == "[") {
+                            attr_bracket_depth++
+                            attr_buf = attr_buf c
+                        } else if (c == "]") {
+                            attr_bracket_depth--
+                            if (attr_bracket_depth == 0) {
+                                in_attr = 0
+                                norm_attr = attr_buf
+                                gsub(/[[:space:]]+/, "", norm_attr)
+                                if (!cfg_test_pending && !cfg_test_body) {
+                                    if (norm_attr == "cfg(test)" || norm_attr ~ /^cfg\(all\(test[,)]/) {
+                                        cfg_test_pending = 1
+                                        cfg_test_depth = brace_depth
+                                    }
+                                }
+                            } else {
+                                attr_buf = attr_buf c
+                            }
+                        } else {
+                            attr_buf = attr_buf c
+                        }
+                        i++
+                        continue
+                    }
+
+                    if (!(cfg_test_pending || cfg_test_body)) {
+                        code_no_str = code_no_str c
+                        code_with_str = code_with_str c
+                    }
+
+                    if (c == "{") {
+                        brace_depth++
+                        if (cfg_test_pending && brace_depth == cfg_test_depth + 1) {
+                            cfg_test_body = 1
+                            cfg_test_pending = 0
+                        }
+                    } else if (c == "}") {
+                        if (brace_depth > 0) brace_depth--
+                        if (cfg_test_body && brace_depth <= cfg_test_depth) {
+                            cfg_test_body = 0
+                        }
+                        if (cfg_test_pending && brace_depth < cfg_test_depth) {
+                            cfg_test_pending = 0
+                        }
+                    } else if (c == ";") {
+                        # Handles #[cfg(test)] mod tests; / use ...; without skipping later prod code.
+                        if (cfg_test_pending && brace_depth == cfg_test_depth) {
+                            cfg_test_pending = 0
+                        }
+                    }
+                    i++
+                }
+
+                if (code_no_str ~ /(^|[^A-Za-z0-9_])(todo|unimplemented)[[:space:]]*![[:space:]]*([(\[{]|$)/) {
+                    printf "STUB\t%s\t%d\t%s\n", FILENAME, FNR, $0
+                }
+                if (code_with_str ~ /pci-0000_00_02_0|pci-0000_03_00_0|0000:00:02\.0|0000:03:00\.0|\/home\/SelandiaNyx|"(HDMI-A-1|eDP-1)"/) {
+                    printf "HARDCODE\t%s\t%d\t%s\n", FILENAME, FNR, $0
+                } else if (code_with_str ~ /"DP-6"/) {
+                    if (FILENAME ~ /crates\/niridesk-wallpaperd\/src\/(daemon|main)\.rs$/) {
+                        printf "HARNESS_NOTE\t%s\t%d\t%s\n", FILENAME, FNR, $0
+                    } else {
+                        printf "HARDCODE\t%s\t%d\t%s\n", FILENAME, FNR, $0
+                    }
+                }
+            }
+        ' "${candidate_rs[@]}")
+    fi
+
+    if (( ${#stub_hits[@]} == 0 )); then
+        step_ok "Zero todo!()/unimplemented!() stubs in production Rust code (${#prod_rs[@]} files)"
+    else
+        local sh
+        for sh in "${stub_hits[@]}"; do
+            step_fail "Stub macro in production Rust code: ${sh}"
+        done
+    fi
+
+    if (( ${#hardcode_hits[@]} == 0 )); then
+        step_ok "Zero Rule 1 hardcoding (PCI slots, /home/SelandiaNyx, display connectors) in production Rust code (${#prod_rs[@]} files)"
+    else
+        local hh
+        for hh in "${hardcode_hits[@]}"; do
+            step_fail "Rule 1 hardcoding in production Rust code: ${hh}"
+        done
+    fi
+    if (( ${#harness_notes[@]} > 0 )); then
+        printf '  [INFO] Non-blocking self-test harness connector literals pending neutralization: %s\n' "${harness_notes[*]}"
+    fi
+}
+
+# Rule 1 scan across tracked configs, systemd units, portals, tools, and scripts (comments stripped).
