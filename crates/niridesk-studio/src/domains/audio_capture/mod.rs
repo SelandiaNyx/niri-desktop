@@ -31,6 +31,7 @@
 
 mod capture_record;
 mod devices_profiles;
+mod media_privacy_ui;
 mod mixer_guard;
 mod ocr_colors;
 mod screencast_control;
@@ -511,6 +512,16 @@ pub fn build_audio_capture_domain(
         &cast_card,
     );
     capture_page.append(&cast_card);
+
+    let privacy_card = media_privacy_ui::build_media_privacy_card(runtime, coord, loc);
+    coord.register_card_in_subtab(
+        "audio-privacy-shield",
+        &pane.switch_to,
+        "capture",
+        &capture_scroller,
+        &privacy_card,
+    );
+    capture_page.append(&privacy_card);
 
     // Sub-tab 4 ("ocr-colors"): Offline Screen OCR + 24-Color Picked Swatches
     let ocr_colors_card = ocr_colors::build_ocr_colors_card(runtime, initial, coord, loc);

@@ -1020,6 +1020,61 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
             sub_en: "Export portable configs into a .tar.gz migration bundle with tar-slip-safe preview and KDL-validated import",
             kw: "portable bundle migrate export import tar.gz backup migration 迁移包 导出 导入 跨机迁移 打包",
         },
+        // Wave E — All-in-One OS Convergence cards
+        StaticCardSpec {
+            tab: StudioTab::StorageServices,
+            card_id: "storage-snapper-coredump",
+            zh: "快照差异恢复与崩溃记录",
+            en: "Snapshot Diff Restore & Crash Inspector",
+            sub_zh: "对比 Btrfs Snapper 快照差异并安全恢复单文件，审阅与清理 systemd-coredump 崩溃转储",
+            sub_en: "Diff Btrfs Snapper snapshots for single-file restore and inspect or vacuum systemd-coredump records",
+            kw: "snapper diff restore undochange coredump coredumpctl crash vacuum 快照差异 单文件恢复 崩溃记录 崩溃转储",
+        },
+        StaticCardSpec {
+            tab: StudioTab::Appearance,
+            card_id: "appearance-users-bio-locale",
+            zh: "多用户权限、指纹 PAM 与系统语言",
+            en: "Accounts, Biometric PAM & System Locale",
+            sub_zh: "管理本机账户桌面用户组、fprintd 指纹认证服务以及 locale.conf 与 vconsole.conf",
+            sub_en: "Manage local desktop user groups, fprintd biometric PAM services, and /etc/locale.conf & /etc/vconsole.conf",
+            kw: "users groups wheel fprintd fingerprint pam locale vconsole keymap font 多用户 用户组 指纹 系统语言",
+        },
+        StaticCardSpec {
+            tab: StudioTab::PackagesSecurity,
+            card_id: "pkg-firmware-trust",
+            zh: "固件健康与外设信任状态",
+            en: "Firmware Health & Bus Trust",
+            sub_zh: "查询 fwupd 与 LVFS 固件更新状态，并审阅 Thunderbolt 与 USB 外设授权情况",
+            sub_en: "Inspect fwupd/LVFS firmware health and review Thunderbolt & USB device authorization",
+            kw: "fwupd fwupdmgr lvfs firmware thunderbolt usb trust authorize 固件更新 固件 外设信任 授权",
+        },
+        StaticCardSpec {
+            tab: StudioTab::AudioCapture,
+            card_id: "audio-privacy-shield",
+            zh: "麦克风与摄像头隐私护盾",
+            en: "Mic & Camera Privacy Shield",
+            sub_zh: "实时审阅占用摄像头与麦克风的进程，提供一键静音与 uvcvideo 驱动级屏蔽",
+            sub_en: "Audit active camera and microphone holders, toggle global mic mute, and block uvcvideo via Polkit",
+            kw: "privacy shield camera microphone uvcvideo v4l2 alsa mute 隐私护盾 摄像头 麦克风 静音",
+        },
+        StaticCardSpec {
+            tab: StudioTab::NetworkRemote,
+            card_id: "net-cups-printers",
+            zh: "CUPS 打印机与队列",
+            en: "CUPS Printers & Queue",
+            sub_zh: "通过原生 IPP 协议直连本机 CUPS 服务，管理默认打印机、暂停状态与待打印任务",
+            sub_en: "Manage local CUPS printers, default destination, pause/resume, and print jobs over native IPP 2.0",
+            kw: "cups ipp printer queue default pause resume cancel job 打印机 打印队列 默认打印机",
+        },
+        StaticCardSpec {
+            tab: StudioTab::PerformanceGaming,
+            card_id: "perf-wakeup-sources",
+            zh: "USB 与 ACPI 睡眠唤醒源",
+            en: "USB & ACPI Wakeup Sources",
+            sub_zh: "防止外设或主板事件误唤醒休眠系统，规则独立持久化至 udev 与 tmpfiles.d",
+            sub_en: "Prevent unwanted wake-from-suspend events via isolated udev and tmpfiles.d rules",
+            kw: "wakeup acpi usb suspend sleep udev tmpfiles 唤醒源 休眠唤醒 睡眠唤醒",
+        },
     ];
 
     for spec in static_cards {
@@ -1344,6 +1399,19 @@ mod tests {
             ("中国大陆 镜像预设", "pkg-mirrorlist"),
             ("通行密钥 passkey ssh", "pkg-passkey-vault"),
             ("passkey fido2 ssh vault", "pkg-passkey-vault"),
+            // Wave E: All-in-One OS convergence cards
+            ("快照差异 coredump", "storage-snapper-coredump"),
+            ("snapper diff coredumpctl", "storage-snapper-coredump"),
+            ("多用户 指纹 fprintd", "appearance-users-bio-locale"),
+            ("fprintd pam locale vconsole", "appearance-users-bio-locale"),
+            ("固件 fwupd lvfs", "pkg-firmware-trust"),
+            ("fwupd thunderbolt trust", "pkg-firmware-trust"),
+            ("隐私护盾 摄像头 uvcvideo", "audio-privacy-shield"),
+            ("camera privacy shield uvcvideo", "audio-privacy-shield"),
+            ("打印机 cups ipp", "net-cups-printers"),
+            ("cups ipp printer queue", "net-cups-printers"),
+            ("唤醒源 acpi usb", "perf-wakeup-sources"),
+            ("acpi usb wakeup sources", "perf-wakeup-sources"),
         ] {
             let hits = search_jump_catalog(&catalog, query, 5);
             assert!(

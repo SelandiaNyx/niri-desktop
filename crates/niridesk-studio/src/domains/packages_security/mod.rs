@@ -28,6 +28,7 @@ mod aur_onboarding;
 mod containers;
 mod deprecated_migration;
 mod firewall_ports;
+mod firmware_trust_ui;
 mod flatpak_sandbox;
 mod installed_autostart;
 mod passkey_vault;
@@ -48,6 +49,7 @@ use self::aur_onboarding::build_aur_onboarding_card;
 use self::containers::{build_containers_card, build_live_containers_card};
 use self::deprecated_migration::build_deprecated_migration_card;
 use self::firewall_ports::{build_ports_rules_card, build_security_card};
+use self::firmware_trust_ui::build_firmware_trust_card;
 use self::flatpak_sandbox::build_flatpak_sandbox_card;
 use self::installed_autostart::build_installed_browser_card;
 use self::passkey_vault::build_passkey_vault_card;
@@ -235,6 +237,16 @@ pub fn build_packages_security_domain(
         &passkey_card,
     );
     firewall_page.append(&passkey_card);
+
+    let firmware_card = build_firmware_trust_card(runtime, coord, loc);
+    coord.register_card_in_subtab(
+        "pkg-firmware-trust",
+        &pane.switch_to,
+        "firewall",
+        &firewall_scroller,
+        &firmware_card,
+    );
+    firewall_page.append(&firmware_card);
 
     // Sub-tab 5: "containers" -> "pkg-containers" + "pkg-live-containers"
     let virt_card = build_containers_card(runtime, initial, coord, &shared, &hooks, loc);

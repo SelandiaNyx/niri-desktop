@@ -1609,6 +1609,66 @@ pub(crate) const STUDIO_SETTINGS: &[StudioSettingEntry] = &[
         subtitle_en: "Inspect active casts, switch dynamic targets, and review privacy shield rules",
         keywords: "capture-dynamic-cast cast screencast pipewire share privacy 动态投屏 投屏 屏幕共享 隐私",
     },
+    StudioSettingEntry {
+        tab: StudioTab::StorageServices,
+        card_id: "storage-snapper-coredump",
+        icon_name: "document-revert-symbolic",
+        title_zh: "快照差异恢复与崩溃记录",
+        title_en: "Snapshot Diff Restore & Crash Inspector",
+        subtitle_zh: "对比 Btrfs Snapper 快照差异并安全恢复单文件，审阅与清理 systemd-coredump 记录",
+        subtitle_en: "Diff Btrfs Snapper snapshots for single-file restore and inspect or vacuum systemd-coredump records",
+        keywords: "storage-snapper-coredump snapper diff restore coredump coredumpctl 快照差异 崩溃记录",
+    },
+    StudioSettingEntry {
+        tab: StudioTab::Appearance,
+        card_id: "appearance-users-bio-locale",
+        icon_name: "system-users-symbolic",
+        title_zh: "多用户权限、指纹 PAM 与系统语言",
+        title_en: "Accounts, Biometric PAM & System Locale",
+        subtitle_zh: "管理本机账户桌面用户组、fprintd 指纹认证服务以及 locale.conf 与 vconsole.conf",
+        subtitle_en: "Manage local desktop user groups, fprintd biometric PAM services, and /etc/locale.conf & /etc/vconsole.conf",
+        keywords: "appearance-users-bio-locale users wheel fprintd pam locale vconsole 多用户 指纹 系统语言",
+    },
+    StudioSettingEntry {
+        tab: StudioTab::PackagesSecurity,
+        card_id: "pkg-firmware-trust",
+        icon_name: "computer-symbolic",
+        title_zh: "固件健康与外设信任状态",
+        title_en: "Firmware Health & Bus Trust",
+        subtitle_zh: "查询 fwupd 与 LVFS 固件更新状态，审阅 Thunderbolt 与 USB 外设授权",
+        subtitle_en: "Inspect fwupd/LVFS firmware health and review Thunderbolt & USB device authorization",
+        keywords: "pkg-firmware-trust fwupd lvfs thunderbolt usb trust 固件 外设信任",
+    },
+    StudioSettingEntry {
+        tab: StudioTab::AudioCapture,
+        card_id: "audio-privacy-shield",
+        icon_name: "camera-disabled-symbolic",
+        title_zh: "麦克风与摄像头隐私护盾",
+        title_en: "Mic & Camera Privacy Shield",
+        subtitle_zh: "审阅占用摄像头与麦克风的进程，提供一键静音与 uvcvideo 驱动级屏蔽",
+        subtitle_en: "Audit active camera and microphone holders, toggle global mic mute, and block uvcvideo",
+        keywords: "audio-privacy-shield privacy camera mic uvcvideo v4l2 隐私护盾 摄像头 麦克风",
+    },
+    StudioSettingEntry {
+        tab: StudioTab::NetworkRemote,
+        card_id: "net-cups-printers",
+        icon_name: "printer-symbolic",
+        title_zh: "CUPS 打印机与队列",
+        title_en: "CUPS Printers & Queue",
+        subtitle_zh: "通过原生 IPP 协议管理本机 CUPS 默认打印机、暂停状态与待打印任务",
+        subtitle_en: "Manage local CUPS printers, default destination, pause/resume, and print jobs over IPP 2.0",
+        keywords: "net-cups-printers cups ipp printer queue 打印机 打印队列",
+    },
+    StudioSettingEntry {
+        tab: StudioTab::PerformanceGaming,
+        card_id: "perf-wakeup-sources",
+        icon_name: "system-shutdown-symbolic",
+        title_zh: "USB 与 ACPI 睡眠唤醒源",
+        title_en: "USB & ACPI Wakeup Sources",
+        subtitle_zh: "防止外设或主板事件误唤醒休眠系统，独立持久化至 udev 与 tmpfiles.d",
+        subtitle_en: "Prevent unwanted wake-from-suspend events via isolated udev and tmpfiles.d rules",
+        keywords: "perf-wakeup-sources wakeup acpi usb udev tmpfiles 唤醒源 睡眠唤醒",
+    },
 ];
 
 /// Audit every [`OS_ACTIONS`] and [`STUDIO_SETTINGS`] entry for valid `card_id` format and strict
@@ -1726,6 +1786,12 @@ mod tests {
             ("perf-net-disk-io", StudioTab::PerformanceGaming),
             ("configs-user-env", StudioTab::ConfigsAudit),
             ("configs-portable-bundle", StudioTab::ConfigsAudit),
+            ("storage-snapper-coredump", StudioTab::StorageServices),
+            ("appearance-users-bio-locale", StudioTab::Appearance),
+            ("pkg-firmware-trust", StudioTab::PackagesSecurity),
+            ("audio-privacy-shield", StudioTab::AudioCapture),
+            ("net-cups-printers", StudioTab::NetworkRemote),
+            ("perf-wakeup-sources", StudioTab::PerformanceGaming),
         ];
 
         for (expected_id, expected_tab) in expected_wave5_6 {
@@ -1745,8 +1811,8 @@ mod tests {
 
         assert_eq!(
             STUDIO_SETTINGS.len(),
-            100,
-            "expected full 100% parity (100 unique Studio cards) in STUDIO_SETTINGS"
+            106,
+            "expected full 100% parity (106 unique Studio cards) in STUDIO_SETTINGS"
         );
     }
 

@@ -42,6 +42,7 @@ pub mod io_monitor;
 pub mod silicon_scx;
 pub mod task_manager;
 pub mod task_manager_tree;
+pub mod wakeup_sources_ui;
 pub mod wireless_battery;
 
 use std::cell::RefCell;
@@ -419,6 +420,16 @@ pub fn build_performance_gaming_domain(
         &usb_power_card,
     );
     power_usb_page.append(&usb_power_card);
+
+    let wakeup_card = wakeup_sources_ui::build_wakeup_sources_card(runtime, coord, loc);
+    coord.register_card_in_subtab(
+        "perf-wakeup-sources",
+        &pane.switch_to,
+        "power-usb",
+        &power_usb_scroller,
+        &wakeup_card,
+    );
+    power_usb_page.append(&wakeup_card);
 
     outer_scroller
 }

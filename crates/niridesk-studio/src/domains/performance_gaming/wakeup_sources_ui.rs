@@ -1,0 +1,234 @@
+//! Card `"perf-wakeup-sources"` — USB & ACPI sleep wakeup source controls with isolated persistence.
+//!
+//! - **What this file owns**:
+//!   - USB `power/wakeup` toggle rows persisted to `/etc/udev/rules.d/67-niridesk-usb-wakeup.rules`.
+//!   - Collapsible `/proc/acpi/wakeup` toggle rows persisted to `/etc/tmpfiles.d/98-niridesk-acpi-wakeup.conf`.
+//! - **Explicitly does NOT own**: USB autosuspend (`66-niridesk-usb-no-autosuspend.rules` in
+//!   `hwmon_usb_power.rs`) or RGB permissions (`65-niridesk-rgb.rules`).
+//! - **Safety invariants**: Single-prompt Polkit execution off the GTK main thread; failed or
+//!   rejected toggles revert switch state with a re-entrancy guard.
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use gtk4::prelude::*;
+use niridesk_design::tr;
+use niridesk_ipc::UiLocale;
+use niridesk_sys::os_convergence::{
+    WakeupSourcesSnapshot, probe_wakeup_sources, set_usb_wakeup_via_polkit,
+    toggle_acpi_wakeup_via_polkit,
+};
+
+use crate::domains::{
+    DomainCoordinator, build_disclosure, build_empty_state, build_list, build_list_row,
+    build_section_card, clear_box_children, make_pill_button, set_pointer,
+};
+use crate::runtime::StudioRuntime;
+
+/// Build Domain 6 card `"perf-wakeup-sources"`.
+pub(in crate::domains::performance_gaming) fn build_wakeup_sources_card(
+    runtime: &StudioRuntime,
+    coord: &DomainCoordinator,
+    loc: UiLocale,
+) -> gtk4::Box {
+    let (card, actions, body) = build_section_card(
+        tr(loc, "USB 与 ACPI 睡眠唤醒源", "USB & ACPI Wakeup Sources"),
+        Some(tr(
+            loc,
+            "防止外设或主板事件误唤醒休眠系统，规则独立持久化至 udev 与 tmpfiles.d。",
+            "Prevent unwanted wake-from-suspend events via isolated udev and tmpfiles.d rules.",
+        )),
+    );
+
+    let refresh_btn = make_pill_button(tr(loc, "刷新", "Refresh"), false);
+    actions.append(&refresh_btn);
+
+    let usb_list = build_list();
+    let acpi_list = build_list();
+    let acpi_disc = build_disclosure(
+        tr(loc, "ACPI 主板唤醒源", "ACPI Wakeup Sources"),
+        None,
+        false,
+        &acpi_list,
+    );
+
+    body.append(&usb_list);
+    body.append(&acpi_disc);
+
+    let do_refresh: Rc<dyn Fn()> = {
+        let rt = runtime.clone();
+        let cd = coord.clone();
+        let ul = usb_list;
+        let al = acpi_list;
+        let ro = runtime.read_only_mode;
+        Rc::new(move || {
+            let rt_bg = rt.clone();
+            let cd_done = cd.clone();
+            let ul_d = ul.clone();
+            let al_d = al.clone();
+            cd.spawn_scoped(
+                &rt,
+                async move { tokio::task::spawn_blocking(probe_wakeup_sources).await },
+                move |res| {
+                    let Ok(snap): Result<WakeupSourcesSnapshot, _> = res else { return };
+                    clear_box_children(&ul_d);
+                    clear_box_children(&al_d);
+
+                    if snap.usb.is_empty() {
+                        ul_d.append(&build_empty_state(
+                            "drive-removable-media-usb-symbolic",
+                            tr(loc, "未检测到支持唤醒的 USB 设备", "No wakeup-capable USB devices found"),
+                            tr(loc, "接入支持睡眠唤醒的键鼠外设后刷新查看。", "Connect a wakeup-capable peripheral and refresh."),
+                        ));
+                    } else {
+                        for dev in &snap.usb {
+                            let sub = format!("{}:{} · {}", dev.vid, dev.pid, dev.sys_id);
+                            let row = build_list_row(
+                                Some("input-keyboard-symbolic"),
+                                &dev.label,
+                                Some(&sub),
+                                false,
+                            );
+                            row.title.add_css_class("nd-user-content");
+                            if let Some(sub) = &row.subtitle {
+                                sub.add_css_class("nd-user-content");
+                            }
+                            let sw = gtk4::Switch::builder()
+                                .active(dev.enabled)
+                                .sensitive(!ro)
+                                .valign(gtk4::Align::Center)
+                                .build();
+                            set_pointer(&sw);
+                            sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+                                row.title.upcast_ref()
+                            ])]);
+                            let guard = Rc::new(Cell::new(false));
+                            let sys_id = dev.sys_id.clone();
+                            let vid = dev.vid.clone();
+                            let pid = dev.pid.clone();
+                            let rt_u = rt_bg.clone();
+                            let cd_u = cd_done.clone();
+                            sw.connect_state_set(move |sw_ref, desired| {
+                                if guard.get() {
+                                    return glib::Propagation::Proceed;
+                                }
+                                let sw_c = sw_ref.clone();
+                                let g_c = Rc::clone(&guard);
+                                let s = sys_id.clone();
+                                let v = vid.clone();
+                                let p = pid.clone();
+                                let cd_end = cd_u.clone();
+                                cd_u.spawn_scoped(
+                                    &rt_u,
+                                    async move {
+                                        tokio::task::spawn_blocking(move || {
+                                            set_usb_wakeup_via_polkit(&s, &v, &p, desired)
+                                        })
+                                        .await
+                                    },
+                                    move |r| match r {
+                                        Ok(Ok(())) => cd_end.toast(tr(loc, "已更新 USB 唤醒策略。", "Updated USB wakeup policy.")),
+                                        Ok(Err(e)) => {
+                                            g_c.set(true);
+                                            sw_c.set_active(!desired);
+                                            g_c.set(false);
+                                            cd_end.toast(&e.to_string());
+                                        }
+                                        Err(e) => {
+                                            g_c.set(true);
+                                            sw_c.set_active(!desired);
+                                            g_c.set(false);
+                                            cd_end.toast(&e.to_string());
+                                        }
+                                    },
+                                );
+                                glib::Propagation::Proceed
+                            });
+                            row.trailing.append(&sw);
+                            ul_d.append(&row.root);
+                        }
+                    }
+
+                    if snap.acpi.is_empty() {
+                        al_d.append(&build_empty_state(
+                            "computer-symbolic",
+                            tr(loc, "无法读取 ACPI 唤醒源列表", "No ACPI wakeup entries reported"),
+                            tr(loc, "当前内核未暴露可调唤醒节点。", "This kernel exposes no ACPI wakeup nodes."),
+                        ));
+                    } else {
+                        for entry in &snap.acpi {
+                            let sub = format!("{} · {}", entry.s_state, entry.label);
+                            let row = build_list_row(
+                                Some("system-shutdown-symbolic"),
+                                &entry.device,
+                                Some(&sub),
+                                false,
+                            );
+                            row.title.add_css_class("nd-user-content");
+                            if let Some(sub) = &row.subtitle {
+                                sub.add_css_class("nd-user-content");
+                            }
+                            let sw = gtk4::Switch::builder()
+                                .active(entry.enabled)
+                                .sensitive(!ro)
+                                .valign(gtk4::Align::Center)
+                                .build();
+                            set_pointer(&sw);
+                            sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+                                row.title.upcast_ref()
+                            ])]);
+                            let guard = Rc::new(Cell::new(false));
+                            let code = entry.device.clone();
+                            let rt_a = rt_bg.clone();
+                            let cd_a = cd_done.clone();
+                            sw.connect_state_set(move |sw_ref, desired| {
+                                if guard.get() {
+                                    return glib::Propagation::Proceed;
+                                }
+                                let sw_c = sw_ref.clone();
+                                let g_c = Rc::clone(&guard);
+                                let d = code.clone();
+                                let cd_end = cd_a.clone();
+                                cd_a.spawn_scoped(
+                                    &rt_a,
+                                    async move {
+                                        tokio::task::spawn_blocking(move || {
+                                            toggle_acpi_wakeup_via_polkit(&d, !desired)
+                                        })
+                                        .await
+                                    },
+                                    move |r| match r {
+                                        Ok(Ok(())) => cd_end.toast(tr(loc, "已更新 ACPI 唤醒策略。", "Updated ACPI wakeup policy.")),
+                                        Ok(Err(e)) => {
+                                            g_c.set(true);
+                                            sw_c.set_active(!desired);
+                                            g_c.set(false);
+                                            cd_end.toast(&e.to_string());
+                                        }
+                                        Err(e) => {
+                                            g_c.set(true);
+                                            sw_c.set_active(!desired);
+                                            g_c.set(false);
+                                            cd_end.toast(&e.to_string());
+                                        }
+                                    },
+                                );
+                                glib::Propagation::Proceed
+                            });
+                            row.trailing.append(&sw);
+                            al_d.append(&row.root);
+                        }
+                    }
+                },
+            );
+        })
+    };
+
+    {
+        let rf = Rc::clone(&do_refresh);
+        refresh_btn.connect_clicked(move |_| rf());
+    }
+
+    do_refresh();
+    card
+}

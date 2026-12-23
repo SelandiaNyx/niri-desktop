@@ -28,6 +28,7 @@
 mod boot_kernels;
 mod disks_mounts;
 mod journal_logs;
+mod snapper_coredump_ui;
 mod systemd_units;
 mod timers_panel;
 mod zram_maint;
@@ -195,6 +196,8 @@ pub fn build_storage_services_domain(
         boot_kernels::build_boot_kernels_card(runtime, coord, loc, on_boot_status_for_snapper);
     boot_page.append(&boot_kernels_card);
     boot_page.append(&snap_card);
+    let snap_core_card = snapper_coredump_ui::build_snapper_coredump_card(runtime, coord, loc);
+    boot_page.append(&snap_core_card);
 
     // Sub-tab 4 ("logs") — built before Sub-tab 3 so units/timers/boot-blame share `jump_to_logs`
     let (log_card, jump_to_unit_logs) =
@@ -253,6 +256,13 @@ pub fn build_storage_services_domain(
         "boot-snap",
         &boot_scroller,
         &snap_card,
+    );
+    coord.register_card_in_subtab(
+        "storage-snapper-coredump",
+        &pane.switch_to,
+        "boot-snap",
+        &boot_scroller,
+        &snap_core_card,
     );
     coord.register_card_in_subtab(
         "services-systemd",

@@ -25,6 +25,7 @@
 //!   hidden or already destroyed.
 
 pub mod bluetooth_devices;
+pub mod cups_printers_ui;
 pub mod remote_services;
 pub mod vpn_proxy_hosts;
 pub mod wifi_interfaces;
@@ -318,6 +319,16 @@ pub fn build_network_remote_domain(
     let rem_card = remote_services::build_remote_services_card(runtime, initial, coord, loc);
     coord.register_card_in_subtab("net-remote", &pane.switch_to, "remote", &rem_scroller, &rem_card);
     rem_page.append(&rem_card);
+
+    let cups_card = cups_printers_ui::build_cups_printers_card(runtime, coord, loc);
+    coord.register_card_in_subtab(
+        "net-cups-printers",
+        &pane.switch_to,
+        "remote",
+        &rem_scroller,
+        &cups_card,
+    );
+    rem_page.append(&cups_card);
 
     outer_scroller
 }

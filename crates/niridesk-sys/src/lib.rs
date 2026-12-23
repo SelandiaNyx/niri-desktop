@@ -21,6 +21,7 @@
 //! - `desktop_appearance`: Fontconfig UI/monospace/Nerd Font enumeration, XDG icon & cursor theme discovery, lossless GTK3/GTK4 `settings.ini` management, `gsettings` portal sync, and validated `conf/input.kdl` cursor control.
 //! - `apps_and_store`: Fast XDG `.desktop` scanner with SQLite frecency & fuzzy ranking, Omni-Ray calculator/unit/color evaluator, and user state loader.
 //! - `pam`: Direct FFI bindings to Linux-PAM 1.7.3 (`libpam.so`).
+//! - `os_convergence`: Wave E All-in-One OS control backends (Snapper file diff/restore, `systemd-coredump`, pure-`libc` multi-user/groups + `fprintd` PAM + system locale/vconsole, `fwupd` D-Bus + TB/USB trust, mic/cam privacy shield, pure-Rust IPP 2.0 CUPS client, and ACPI/USB wakeup sources).
 //! - `passkey`: Pure-Rust WebAuthn / FIDO2 CTAP 2.1 platform passkey vault (`Argon2id` + `ChaCha20-Poly1305` + `ring` P-256/Ed25519) & OpenSSH `ssh-ed25519`/`sk-ssh-ed25519` agent bridge (strictly zero browser/app cookie or login-cache access).
 //! - `db`: SQLite 3.54 WAL persistence (`clipboard_entries`, `notifications`, `app_frecency`, `ai_conversations`, `ai_messages`, `color_swatches`, `notification_rules`).
 //! - `telemetry`: `/proc/self` RSS/FD monitoring and `zbus` 6.6 D-Bus names.
@@ -55,6 +56,7 @@ pub mod lunar_calendar;
 pub mod net_advanced;
 pub mod net_control;
 pub mod niri;
+pub mod os_convergence;
 pub mod pam;
 pub mod passkey;
 pub mod polkit;

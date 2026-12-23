@@ -36,7 +36,7 @@ use super::power_modes::{
 use crate::state::{OmniMode, ShellModel, now_epoch_ms};
 
 pub(crate) const MAX_DISPLAY_RESULTS: usize = 48;
-pub(crate) const MAX_COMMAND_PALETTE_RESULTS: usize = 128;
+pub(crate) const MAX_COMMAND_PALETTE_RESULTS: usize = 192;
 pub(crate) const TEXTURE_CACHE_CAP: usize = 4;
 pub(crate) const APP_ICON_CACHE_CAP: usize = 64;
 
@@ -740,6 +740,10 @@ mod tests {
             ("磁盘读写", "perf-net-disk-io"),
             ("会话环境变量", "configs-user-env"),
             ("迁移包", "configs-portable-bundle"),
+            ("coredump", "storage-snapper-coredump"),
+            ("fwupd", "pkg-firmware-trust"),
+            ("cups", "net-cups-printers"),
+            ("wakeup", "perf-wakeup-sources"),
         ] {
             let hits = query_command_palette_only(query);
             assert!(

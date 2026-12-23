@@ -38,6 +38,7 @@ pub mod stage_policy;
 pub mod terminal_studio;
 pub mod theme_packs_schedule;
 pub mod themes_presets;
+pub mod users_biometrics_ui;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -377,6 +378,16 @@ pub fn build_appearance_domain(
         &account_card,
     );
     identity_page.append(&account_card);
+
+    let users_bio_card = users_biometrics_ui::build_users_biometrics_card(runtime, coord, loc);
+    coord.register_card_in_subtab(
+        "appearance-users-bio-locale",
+        &pane.switch_to,
+        "identity",
+        &identity_scroller,
+        &users_bio_card,
+    );
+    identity_page.append(&users_bio_card);
 
     // Sub-tab 5 ("terminal"): "appearance-terminal"
     let terminal_card = terminal_studio::build_terminal_studio_card(runtime, coord, &hooks, loc);

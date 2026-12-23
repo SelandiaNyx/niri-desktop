@@ -25,8 +25,8 @@
 | ABI 与链接边界 | `Niri >= 26.04`、`gtk4 >= 4.12`、`gtk4-layer-shell >= 1.0`、`libadwaita >= 1.5`（仅 `niridesk-studio`）；全部 9 个二进制 `0` `libddcutil`；`niridesk-stage` `0` GTK/GDK/Pixbuf/Cairo/Pango/MPV/tokio 链接；`niridesk-{lock,greeter}` `0` `libgtk-4`/`libgdk-4`/`libadwaita` 链接 |
 | 常驻双进程分工 | `niridesk-shell`（默认 `VulkanFirst` + `StageUiResidencePolicy::BalancedResident`）+ `niridesk-stage --role full`（`1.7 MiB` 单 `EGL 1.5 / GLES 3.2` 光学舞台，统一接管 4K 静态壁纸与单边 `niridesk-stage-rail` 5 岛/`UnifiedSpine`、活跃投屏胶囊、`dlopen` 文字图集、48 槽 Hash 增量 HiDPI 图标缓存与严格 **Idle 0 FPS**；接管后 `niridesk-shell` 自动 `unrealize` GTK4 5 岛，`dmabuf_fds = 0`） |
 | 实机内存与 CPU | 4K@160Hz `1.25×` 正式会话联跑（`niridesk-shell + niridesk-stage --role full`）：合并 **`PSS = 98.31–104.45 MiB`**，`niridesk-stage` 仅绑定主渲染卡（`0` 副卡 FD），静置 **0 CPU ticks**，`niridesk-ctl ping` **`< 0.5 ms`** |
-| Studio 与 Omni-Ray | Studio 11 页（`Home` 含 5 项新手引导条与桌面场景模式 + 10 大分段子标签控制域），**`100` 张唯一卡片 / `102` 个深跳转锚点**，`max_domain_min_w = 706 <= 728`，`11,480` 条 `zh_CN`/`en_US` 纯净单语文案；Omni-Ray `>` 命令面板覆盖 **`26` 项即时 OS 动作 + `100` 项 Studio 设置项**；**19 套**深/浅双模 WCAG AAA 预设（`38` 组合，含 `dusk_material`） |
-| 自动化测试与压测 | Wave B (`f2b2814`) + Wave C-1..3 (`f2a0060`, `3e38bf1`, `81b6dbc`) + **Wave D (纯 Rust Passkeys / FIDO2 CTAP 2.1 / SSH-SK + 防录屏浮层 + Domain 8 `pkg-passkey-vault`)**：`clippy -D warnings` 0 警告，`./check.sh --config` & `--tests` 全绿（**`1,026` passed / `0` failed / `0` ignored**），**8 端 `--self-test` 全绿**，`0` P0+P1+P2 禁用 CLI，`0` Anti-Goal 违规，`0 libddcutil`、`Zero-GTK` 隔离圈全绿；3 轮无头隔离 Chaos Monkey **`passed=true` (`MONKEY_RC=0`)**：`3,863 ops`、`9.248 s`、`p50=0.145ms`/`p95=4.887ms`/`p99=8.091ms`/`max=42.715ms`、`RSS delta=+11,572 KiB`、`FD delta=+0`、`0` GTK/Niri 警告 |
+| Studio 与 Omni-Ray | Studio 11 页（`Home` 含 5 项新手引导条与桌面场景模式 + 10 大分段子标签控制域），**`106` 张唯一卡片 / `108` 个深跳转锚点**，`max_domain_min_w = 706 <= 728`，`11,552` 条 `zh_CN`/`en_US` 纯净单语文案；Omni-Ray `>` 命令面板覆盖 **`26` 项即时 OS 动作 + `106` 项 Studio 设置项**（`MAX_COMMAND_PALETTE_RESULTS = 192`）；**19 套**深/浅双模 WCAG AAA 预设（`38` 组合，含 `dusk_material`） |
+| 自动化测试与压测 | Wave A→D (`b7bac50`..`b480aee`) + **Wave E（All-in-One OS 收敛大闭环：`os_convergence/` 8 子模块 + 6 张 Studio 卡片）**：`clippy -D warnings` 0 警告，`./check.sh --config` & `--tests` 全绿（**`SUITES=39` / `1,032` passed / `0` failed / `0` ignored**），**8 端 `--self-test` 全绿**，`0` P0+P1+P2 禁用 CLI，`0` `.py`，`0 libddcutil`、`Zero-GTK` 隔离圈全绿；3 轮无头隔离 Chaos Monkey `Stage 1..5` 全 `passed=true`（`3,867 ops`、`9.667 s`、`p50=0.126ms`/`p95=4.346ms`/`p99=7.754ms`、`RSS delta=+16,276 KiB`、`FD delta=+0`、`0` GTK/Niri 警告、`24/24` 畸形 IPC 拦截、`29/29` `OpenStudioCard` 通过；偶发单次 Stage 5 Vulkan swapchain 重建毛刺 `79.071 ms` 与已记录 `79.980 ms` 基线一致，50 ms 门禁未改动） |
 
 ---
 
@@ -51,7 +51,7 @@
 - **单次 Vulkan Swapchain 重建延迟注记**：
   - Chaos Monkey 逐 RPC 画像中常规切换延迟均在 `0.9–4.1 ms`；唯一超过 `50 ms` 的偶发单次峰值发生在 `DesktopMode(eco)` 重建刚被 `unrealize` 的 `niridesk-osd` Vulkan swapchain 时（高 GPU 背景负载下可达 `~80 ms`），属首次重映射驱动分配耗时而非主循环泄漏。
 - **Rule 3 模块化进度与存量大文件“只拆不增”纪律**：
-  - Wave A（A-1..A-3）、Wave B（`f2b2814`）、Wave C-1..3（`f2a0060` / `3e38bf1` / `81b6dbc`）与 **Wave D（纯 Rust Passkeys / FIDO2 / SSH-SK + `niridesk-passkey` 防录屏浮层 + Domain 8 `pkg-passkey-vault`）** 均已完成；下一步按 `plan.md` 规划并推进 **Wave E（All-in-One Studio 全系统控制面收束大闭环）**。
+  - Wave A（A-1..A-3）、Wave B（`f2b2814`）、Wave C-1..3（`f2a0060` / `3e38bf1` / `81b6dbc`）、Wave D（`b480aee`）与 **Wave E（`os_convergence/` 6 大底层后端 + 6 张 Studio 收敛卡片 + Omni-Ray/深跳转/压测全对齐）** 均已全量闭环完成。
   - 其余 `1,001–1,881` 行存量 `.rs` 模块（如 `shell/daemon/ui_events.rs`、`studio/style.rs`、`wallpaperd/daemon.rs`、`sys/system_ops/{gaming_and_affinity,kdl_and_prefs}.rs` 等）在后续 Wave B–E 触及时严格遵循“只拆不增”。
 
 ---
