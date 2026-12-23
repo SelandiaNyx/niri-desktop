@@ -11,11 +11,13 @@ description = "Sub-millisecond Unix socket CLI controller & 5-stage chaos monkey
 workspace = true
 
 [dependencies]
+flate2 = { workspace = true }
 libc = { workspace = true }
 niridesk-design = { workspace = true }
 niridesk-ipc = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+tar = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 wayland-client = { workspace = true }

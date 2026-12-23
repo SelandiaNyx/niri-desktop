@@ -1179,11 +1179,13 @@ dependencies = [
 name = "niridesk-ctl"
 version = "0.2.0"
 dependencies = [
+ "flate2",
  "libc",
  "niridesk-design",
  "niridesk-ipc",
  "serde",
  "serde_json",
+ "tar",
  "thiserror",
  "tokio",
  "wayland-client",

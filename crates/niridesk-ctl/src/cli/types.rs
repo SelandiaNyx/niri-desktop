@@ -12,7 +12,7 @@ use thiserror::Error;
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum CliParseError {
     #[error(
-        "missing subcommand (expected e.g. launcher, windows, commands, clipboard, clipboard-clear, quick, ai, studio, notifications, notifications-clear, dnd, theme-toggle, night-light-toggle, mode, power, surface, bar-toggle, dock-edge, rail-style, locale, record, ocr, osd, volume, brightness, media, perf-cycle, perf-set, perf-toggle-auto, perf-restore-auto, perf-status, idle-toggle, wallpaper, reload, theme-reload, lock, launch, color-pick, status, ping, events, monkey, completions)"
+        "missing subcommand (expected e.g. launcher, windows, commands, clipboard, clipboard-clear, quick, ai, studio, notifications, notifications-clear, dnd, theme-toggle, night-light-toggle, mode, power, surface, bar-toggle, dock-edge, rail-style, locale, record, ocr, osd, volume, brightness, media, perf-cycle, perf-set, perf-toggle-auto, perf-restore-auto, perf-status, idle-toggle, wallpaper, reload, theme-reload, lock, launch, color-pick, status, ping, events, doctor, monkey, completions)"
     )]
     MissingCommand,
 
@@ -99,6 +99,24 @@ impl Default for MonkeyCliArgs {
     }
 }
 
+/// CLI options for `niridesk-ctl doctor`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoctorCliArgs {
+    pub bundle_path: Option<PathBuf>,
+    pub include_journal: bool,
+    pub journal_lines: usize,
+}
+
+impl Default for DoctorCliArgs {
+    fn default() -> Self {
+        Self {
+            bundle_path: None,
+            include_journal: true,
+            journal_lines: 120,
+        }
+    }
+}
+
 /// Parsed top-level action for `niridesk-ctl`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CliCommand {
@@ -131,6 +149,8 @@ pub enum CliCommand {
     Events { limit: Option<usize> },
     /// Generate native shell completion script for `bash`, `fish`, or `zsh`.
     Completions(CompletionShell),
+    /// Read-only diagnostics and optional zero-PII `.tar.gz` support bundle export.
+    Doctor(DoctorCliArgs),
     /// 5-stage deterministic Chaos Monkey stress & leak verification suite.
     Monkey(MonkeyCliArgs),
 }

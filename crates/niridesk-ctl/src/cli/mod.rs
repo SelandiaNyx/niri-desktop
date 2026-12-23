@@ -14,6 +14,6 @@ mod types;
 pub use help::{HELP_TEXT, HELP_TEXT_ZH, help_text_for_locale};
 pub use parse_core::{parse_cli, parse_cli_request, resolve_studio_tab_alias};
 pub use types::{
-    CliCommand, CliInvocation, CliParseError, ColorFormat, LaunchCategory, MonkeyCliArgs,
-    OutputFormat,
+    CliCommand, CliInvocation, CliParseError, ColorFormat, DoctorCliArgs, LaunchCategory,
+    MonkeyCliArgs, OutputFormat,
 };

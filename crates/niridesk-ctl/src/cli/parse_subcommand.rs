@@ -11,7 +11,7 @@ use super::parse_core::{
 };
 use super::parse_monkey::{parse_monkey_args, validate_wallpaper_path};
 use super::parse_osd_theme::{parse_dock_edge_arg, parse_locale_strict, parse_osd_command, parse_theme_reload};
-use super::types::{CliCommand, CliParseError, ColorFormat, LaunchCategory};
+use super::types::{CliCommand, CliParseError, ColorFormat, DoctorCliArgs, LaunchCategory};
 
 pub(super) fn parse_subcommand(cmd: &str, rest: &[String]) -> Result<CliCommand, CliParseError> {
     if let Some(tab) = parse_direct_studio_subcommand(cmd) {
@@ -685,6 +685,96 @@ pub(super) fn parse_subcommand(cmd: &str, rest: &[String]) -> Result<CliCommand,
                 }
             })?;
             Ok(CliCommand::Completions(shell))
+        }
+
+        // Diagnostics & zero-PII support bundle
+        "doctor" | "diagnose" => {
+            let mut args = DoctorCliArgs::default();
+            let mut i = 0usize;
+            while i < rest.len() {
+                let tok = rest[i].as_str();
+                match tok {
+                    "--bundle" | "-b" => {
+                        let Some(val) = rest.get(i + 1) else {
+                            return Err(CliParseError::InvalidArgument {
+                                command: cmd.to_string(),
+                                reason: "missing <path.tar.gz> after --bundle".to_string(),
+                            });
+                        };
+                        if val.is_empty() || val.contains('\0') {
+                            return Err(CliParseError::InvalidArgument {
+                                command: cmd.to_string(),
+                                reason: "bundle path must be non-empty without NUL bytes"
+                                    .to_string(),
+                            });
+                        }
+                        args.bundle_path = Some(std::path::PathBuf::from(val));
+                        i += 2;
+                    }
+                    _ if tok.starts_with("--bundle=") => {
+                        let val = &tok["--bundle=".len()..];
+                        if val.is_empty() || val.contains('\0') {
+                            return Err(CliParseError::InvalidArgument {
+                                command: cmd.to_string(),
+                                reason: "bundle path must be non-empty without NUL bytes"
+                                    .to_string(),
+                            });
+                        }
+                        args.bundle_path = Some(std::path::PathBuf::from(val));
+                        i += 1;
+                    }
+                    "--no-journal" => {
+                        args.include_journal = false;
+                        i += 1;
+                    }
+                    "--journal-lines" => {
+                        let Some(val) = rest.get(i + 1) else {
+                            return Err(CliParseError::InvalidArgument {
+                                command: cmd.to_string(),
+                                reason: "missing <1..=500> after --journal-lines".to_string(),
+                            });
+                        };
+                        let n = val.parse::<usize>().map_err(|_| {
+                            CliParseError::InvalidArgument {
+                                command: cmd.to_string(),
+                                reason: format!("invalid --journal-lines '{val}'"),
+                            }
+                        })?;
+                        if !(1..=500).contains(&n) {
+                            return Err(CliParseError::InvalidArgument {
+                                command: cmd.to_string(),
+                                reason: "--journal-lines must be within 1..=500".to_string(),
+                            });
+                        }
+                        args.journal_lines = n;
+                        i += 2;
+                    }
+                    _ if tok.starts_with("--journal-lines=") => {
+                        let val = &tok["--journal-lines=".len()..];
+                        let n = val.parse::<usize>().map_err(|_| {
+                            CliParseError::InvalidArgument {
+                                command: cmd.to_string(),
+                                reason: format!("invalid --journal-lines '{val}'"),
+                            }
+                        })?;
+                        if !(1..=500).contains(&n) {
+                            return Err(CliParseError::InvalidArgument {
+                                command: cmd.to_string(),
+                                reason: "--journal-lines must be within 1..=500".to_string(),
+                            });
+                        }
+                        args.journal_lines = n;
+                        i += 1;
+                    }
+                    other => {
+                        return Err(CliParseError::InvalidArgument {
+                            command: cmd.to_string(),
+                            reason: format!("unexpected argument '{other}'"),
+                        });
+                    }
+                }
+            }
+            Ok(CliCommand::Doctor(args))
         }
 
         // Monkey harness & quick probes

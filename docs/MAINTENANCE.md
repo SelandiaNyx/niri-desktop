@@ -67,6 +67,8 @@
   ```bash
   niridesk-ctl status
   niridesk-ctl ping
+  niridesk-ctl doctor                                  # 只读健康诊断（零 sudo、不唤醒 D3cold 副卡）
+  niridesk-ctl doctor --bundle ./niridesk-doctor.tar.gz # 导出零隐私脱敏 .tar.gz 排障诊断包（0600、tar 头 uid/gid=0）
   systemctl --user status niridesk-shell.service
   journalctl --user -u niridesk-shell.service -f
   ```

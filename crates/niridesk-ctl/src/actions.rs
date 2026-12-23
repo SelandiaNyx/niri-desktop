@@ -59,6 +59,9 @@ pub enum CtlError {
 
     #[error("monkey suite failed: {0}")]
     Monkey(String),
+
+    #[error("doctor diagnostics failed: {0}")]
+    Doctor(String),
 }
 
 /// Resolved zero-Python `execvp` launch plan.
@@ -443,6 +446,9 @@ pub async fn execute_invocation(invocation: CliInvocation) -> Result<(), CtlErro
         CliCommand::Completions(shell) => {
             print!("{}", generate_completion(shell));
             Ok(())
+        }
+        CliCommand::Doctor(doctor_args) => {
+            crate::doctor::execute_doctor(&sock, doctor_args, format, locale).await
         }
         CliCommand::Monkey(cli_args) => {
             let cfg = MonkeyConfig::from_cli_args(&sock, cli_args);

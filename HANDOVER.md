@@ -53,6 +53,7 @@
 - **Rule 3 模块化进度与存量大文件“只拆不增”纪律**：
   - Wave A（A-1..A-3）、Wave B（`f2b2814`）、Wave C-1..3（`f2a0060` / `3e38bf1` / `81b6dbc`）、Wave D（`b480aee`）与 **Wave E（`e30ad65`：`os_convergence/` 6 大底层后端 + 6 张 Studio 收敛卡片 + Omni-Ray/深跳转/压测全对齐）** 均已全量闭环完成。
   - **Track 1 二期深度模块化（M1）**：已无损拆分 `niridesk-sys` 中 4 个 `>1,900` 行存量巨文件（`system_ops/kdl_and_prefs/`、`system_ops/gaming_and_affinity/`、`timers_smart/`、`flatpak_containers/`，25 个子模块，全部 `mod.rs <= 107` 行、叶模块 `<= 596` 行），其余存量大文件继续按波次清零。
+  - **Track 2 / T1（`v1.0.0` 排障诊断包 + `niridesk-ctl/src/lib.rs` 减债）**：为 `niridesk-ctl` 新增纯 Rust 零 PII `doctor [--bundle <path.tar.gz>] [--no-journal] [--journal-lines <1..=500>]`（`flate2` + `tar`，不引入 `niridesk-sys` 保持 `ldd` 极简无 GTK；D3cold 安全 DRM 探测、`Authorization`/`Bearer`/token/SSID/serial/MAC/IPv4/IPv6 脱敏与失败封闭审计、tar 头 `uid=0/gid=0/mtime=0` 与 `0o600` 原子写入），同时将 `lib.rs` 内联测试拆至 `tests/`（`lib.rs` 降至 `39` 行）。
 
 ---
 

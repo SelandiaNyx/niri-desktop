@@ -233,6 +233,10 @@ where
             command: "completions".to_string(),
             reason: "completions generates a local shell script without daemon RPC".to_string(),
         }),
+        CliCommand::Doctor(_) => Err(CliParseError::InvalidArgument {
+            command: "doctor".to_string(),
+            reason: "doctor executes local diagnostics and optional bundle export without a single RPC".to_string(),
+        }),
         CliCommand::Monkey(_) => Err(CliParseError::InvalidArgument {
             command: "monkey".to_string(),
             reason: "monkey runs a multi-stage RPC & D-Bus test harness".to_string(),

@@ -292,6 +292,30 @@ const COLOR_PICK_FLAGS: &[FlagSpec] = &[FlagSpec {
     desc: "Output color format",
 }];
 
+const DOCTOR_FLAGS: &[FlagSpec] = &[
+    FlagSpec {
+        long: "--bundle",
+        short: Some("-b"),
+        takes_value: true,
+        values: &[],
+        desc: "Export zero-PII diagnostic archive (.tar.gz)",
+    },
+    FlagSpec {
+        long: "--no-journal",
+        short: None,
+        takes_value: false,
+        values: &[],
+        desc: "Skip user journal warning digest",
+    },
+    FlagSpec {
+        long: "--journal-lines",
+        short: None,
+        takes_value: true,
+        values: &[],
+        desc: "Number of journal warning lines to capture (1..=500)",
+    },
+];
+
 const EVENTS_FLAGS: &[FlagSpec] = &[FlagSpec {
     long: "--count",
     short: Some("-n"),
@@ -630,6 +654,12 @@ const COMMANDS: &[CommandSpec] = &[
         desc: "Launch preferred installed application",
         args: ArgValues::Static(LAUNCH_TARGETS),
         flags: &[],
+    },
+    CommandSpec {
+        name: "doctor",
+        desc: "Run read-only diagnostics or export zero-PII support bundle",
+        args: ArgValues::None,
+        flags: DOCTOR_FLAGS,
     },
     CommandSpec {
         name: "monkey",
@@ -986,6 +1016,7 @@ mod tests {
         "ocr",
         "record",
         "lock",
+        "doctor",
         "monkey",
         "completions",
     ];

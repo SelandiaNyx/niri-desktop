@@ -5,6 +5,16 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Zero-PII Diagnostic Bundle & CLI Cleanup (Track 2 — Sub-Wave T1)
+- **Pure-Rust `niridesk-ctl doctor [--bundle <path.tar.gz>] [--no-journal] [--journal-lines <1..=500>]`** (zero `niridesk-sys` dependency, preserving ultra-lean CLI `ldd` with zero GTK):
+  - Added `flate2` + `tar` workspace deps to `niridesk-ctl` and modularized `crates/niridesk-ctl/src/doctor/{mod,redact,collect,archive,tests}.rs`.
+  - `redact.rs`: dynamic trusted `getpwuid_r` username, `$HOME`, `/home/*`, hostname, `Authorization`/`Cookie`/`Bearer`/API-key/token prefixes (`ghp_`/`sk-`/`github_pat_`/etc.), Wi-Fi SSID, serial/`machine-id`, MAC, IPv4 & IPv6 redaction (preserving PCI BDFs `0000:03:00.0`, USB VID:PIDs, timestamps, and semver/kernel versions) with fail-closed `audit_no_pii_leaks`.
+  - `collect.rs`: read-only, zero-sudo topology probe (D3cold-safe DRM GPU check skipping `suspended` connectors), `niri validate -c`, single-call `systemctl --user show`, privacy-scoped `niridesk-shell` IPC snapshot, allowlisted env/binary presence audit, and bounded `journalctl --user` warning digest.
+  - `archive.rs`: atomic `O_CREAT|O_EXCL|O_NOFOLLOW` `0o600` `.tar.gz` archive containing 8 normalized `niridesk-doctor/*` entries (`uid=0`, `gid=0`, `mtime=0`, empty uname/gname) with symlink/dir rejection.
+  - Wired into `cli/`, `help.rs` (`zh_CN` & `en_US`), `completions.rs` (`bash`/`fish`/`zsh`), and `actions.rs`; verified strict `validate_single_language_copy` purity in both locales.
+- **Modularized `crates/niridesk-ctl/src/lib.rs` (`1,857 → 39` LoC)**: extracted inline tests verbatim into `tests/{mod,cli_parsing,actions_and_locale,monkey_and_rpc,ipc_and_v020}.rs` (every leaf `<= 535` LoC).
+- Verified `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings), `./check.sh --config && ./check.sh --tests` exit 0 (`SUITES=39 TOTAL_PASSED=1036 TOTAL_FAILED=0 TOTAL_IGNORED=0`), 8/8 `--self-test` green, live `target/release/niridesk-ctl doctor --bundle` smoke-test (`8` normalized `0/0` entries, `ZERO_PII_LEAKS`), and clean `ldd` (only `libwayland-client`, `libm`, `libgcc_s`, `libc`, `libffi`).
+
 ### Phase 2 Modularization (Track 1 — Sub-Wave M1)
 - **Decomposed 4 top `>1,900`-line `niridesk-sys` monoliths verbatim into 25 cohesive submodules** (zero public API or behavior change; every `mod.rs <= 107` LoC, every leaf module `<= 596` LoC, each file carries a `//!` identity header):
   - `system_ops/kdl_and_prefs/` (7 files: `mod.rs`, `kdl_helpers.rs`, `gestures_overview_kdl.rs`, `input_kdl.rs`, `desktop_kdl.rs`, `prefs_and_tz.rs`, `tests.rs`)
