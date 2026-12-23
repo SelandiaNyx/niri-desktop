@@ -38,7 +38,9 @@ pub mod fcitx5_studio;
 pub mod input_devices_ui;
 pub mod lighting_color;
 pub mod monitors_canvas;
+pub mod named_workspaces_ui;
 pub mod niri_layout;
+pub mod niri_overview_gestures;
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
@@ -51,7 +53,9 @@ use self::fcitx5_studio::build_fcitx5_studio_card;
 use self::input_devices_ui::{build_connected_input_devices_card, build_input_settings_card};
 use self::lighting_color::build_lighting_color_card;
 use self::monitors_canvas::{build_monitors_canvas_card, initial_monitors_and_hero_summary};
+use self::named_workspaces_ui::build_named_workspaces_card;
 use self::niri_layout::build_niri_layout_card;
+use self::niri_overview_gestures::build_overview_gestures_card;
 use crate::domains::{
     DomainCoordinator, SubtabSpec, build_disclosure, build_domain_frame, create_subtab_scroller,
 };
@@ -165,7 +169,7 @@ pub fn build_display_input_domain(
     );
     lighting_page.append(&lum_card);
 
-    // Sub-tab 3 ("layout"): "display-tiling"
+    // Sub-tab 3 ("layout"): "display-tiling" + "display-overview-gestures" + "display-named-workspaces"
     let tile_card = build_niri_layout_card(runtime, initial, coord, loc);
     coord.register_card_in_subtab(
         "display-tiling",
@@ -175,6 +179,26 @@ pub fn build_display_input_domain(
         &tile_card,
     );
     layout_page.append(&tile_card);
+
+    let ov_gest_card = build_overview_gestures_card(runtime, initial, coord, loc);
+    coord.register_card_in_subtab(
+        "display-overview-gestures",
+        &pane.switch_to,
+        "layout",
+        &layout_scroller,
+        &ov_gest_card,
+    );
+    layout_page.append(&ov_gest_card);
+
+    let named_ws_card = build_named_workspaces_card(runtime, initial, coord, loc);
+    coord.register_card_in_subtab(
+        "display-named-workspaces",
+        &pane.switch_to,
+        "layout",
+        &layout_scroller,
+        &named_ws_card,
+    );
+    layout_page.append(&named_ws_card);
 
     // Sub-tab 4 ("input"): promoted "input-fcitx5" + "input-devices" + collapsed "input-hardware-inspector"
     let fcitx_card = build_fcitx5_studio_card(runtime, coord, loc);

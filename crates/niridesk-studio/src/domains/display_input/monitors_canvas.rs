@@ -24,8 +24,9 @@ use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{
-    DisplayOutputConfig, NiriClient, NiriLogicalOutput, NiriOutput, NiriOutputAction,
-    NiriOutputMode, atomic_write_kdl_validated, render_display_settings_kdl,
+    DisplayOutputConfig, EdidFallbackReason, NiriClient, NiriLogicalOutput, NiriOutput,
+    NiriOutputAction, NiriOutputMode, OutputIdentityMode, atomic_write_kdl_validated,
+    render_display_settings_kdl,
 };
 
 use crate::domains::{
@@ -47,6 +48,7 @@ pub(super) struct EditableMonitor {
     pub pos_y: i32,
     pub vrr_enabled: bool,
     pub vrr_on_demand: bool,
+    pub identity_mode: OutputIdentityMode,
 }
 
 impl EditableMonitor {
@@ -67,6 +69,7 @@ impl EditableMonitor {
             pos_y,
             vrr_enabled: out.vrr_enabled,
             vrr_on_demand: true,
+            identity_mode: OutputIdentityMode::AutoEdid,
             raw: out,
         }
     }
@@ -93,10 +96,11 @@ impl EditableMonitor {
         }
     }
 
-    pub(super) fn to_display_config(&self) -> DisplayOutputConfig {
+    pub(super) fn to_display_config(&self, peers: &[&NiriOutput]) -> DisplayOutputConfig {
         let mode = self
             .active_mode()
             .map(|m| format!("{}x{}@{:.3}", m.width, m.height, m.refresh_hz()));
+        let resolved = self.raw.resolve_kdl_selector(peers, self.identity_mode);
         DisplayOutputConfig {
             name: self.raw.name.clone(),
             enabled: true,
@@ -106,10 +110,45 @@ impl EditableMonitor {
             position: Some((self.pos_x, self.pos_y)),
             vrr_enabled: self.vrr_enabled,
             vrr_on_demand: self.vrr_on_demand,
-            match_selector: None,
-            identity_mode: niridesk_sys::OutputIdentityMode::AutoEdid,
+            match_selector: Some(resolved.selector),
+            identity_mode: self.identity_mode,
         }
     }
+}
+
+fn format_selector_hint(
+    loc: UiLocale,
+    mon: &EditableMonitor,
+    peers: &[&NiriOutput],
+) -> (String, &'static str) {
+    let res = mon.raw.resolve_kdl_selector(peers, mon.identity_mode);
+    let reason = match (loc, res.fallback_reason, res.uses_edid) {
+        (UiLocale::ZhCn, None, true) => "将按 EDID 厂商/型号/序列号持久化匹配（换插口不串屏）",
+        (UiLocale::EnUs, None, true) => {
+            "Matched persistently by EDID make/model/serial across port swaps"
+        }
+        (UiLocale::ZhCn, None, false) => "已固定按物理显示接口名持久化写入配置",
+        (UiLocale::EnUs, None, false) => "Matched persistently by physical connector name",
+        (UiLocale::ZhCn, Some(EdidFallbackReason::PlaceholderSerial), _) => {
+            "固件序列号为占位值且型号唯一，已安全降级为厂商与型号匹配"
+        }
+        (UiLocale::EnUs, Some(EdidFallbackReason::PlaceholderSerial), _) => {
+            "Placeholder firmware serial with unique model; matched by make and model"
+        }
+        (UiLocale::ZhCn, Some(EdidFallbackReason::DuplicateModelWithoutSerial), _) => {
+            "同型号多屏缺少唯一序列号，已自动回退物理接口名防串屏"
+        }
+        (UiLocale::EnUs, Some(EdidFallbackReason::DuplicateModelWithoutSerial), _) => {
+            "Duplicate model without unique serial; fell back to connector name"
+        }
+        (UiLocale::ZhCn, Some(EdidFallbackReason::MissingEdid), _) => {
+            "显示器未上报有效 EDID，已自动回退物理接口名"
+        }
+        (UiLocale::EnUs, Some(EdidFallbackReason::MissingEdid), _) => {
+            "Valid EDID unavailable; fell back to connector name"
+        }
+    };
+    (res.selector, reason)
 }
 
 fn is_quarter_turn_transform(transform: &str) -> bool {
@@ -440,6 +479,82 @@ pub(super) fn build_monitors_canvas_card(
     vrr_row.trailing.append(&vrr_ondemand_btn);
     vrr_row.trailing.append(&vrr_switch);
     controls_list.append(&vrr_row.root);
+
+    let (init_raw_selector, init_id_reason) = {
+        let guard = monitors.borrow();
+        let peers: Vec<&NiriOutput> = guard.iter().map(|m| &m.raw).collect();
+        format_selector_hint(loc, &guard[0], &peers)
+    };
+    let identity_row = build_list_row(
+        None,
+        tr(loc, "持久化匹配方式", "Persistent Match Mode"),
+        Some(init_id_reason),
+        false,
+    );
+    if let Some(s) = identity_row.subtitle.as_ref() {
+        s.set_wrap(true);
+        s.set_xalign(0.0);
+        s.set_tooltip_text(Some(init_id_reason));
+    }
+    let id_selector_val_lbl = gtk4::Label::new(Some(&init_raw_selector));
+    id_selector_val_lbl.add_css_class("nd-caption");
+    id_selector_val_lbl.add_css_class("nd-mono");
+    id_selector_val_lbl.add_css_class("nd-user-content");
+    id_selector_val_lbl.set_halign(gtk4::Align::Start);
+    id_selector_val_lbl.set_xalign(0.0);
+    id_selector_val_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    id_selector_val_lbl.set_max_width_chars(36);
+    id_selector_val_lbl.set_selectable(true);
+    id_selector_val_lbl.set_tooltip_text(Some(&init_raw_selector));
+    let id_opts: [(OutputIdentityMode, &str, Option<&str>); 2] = [
+        (
+            OutputIdentityMode::AutoEdid,
+            tr(loc, "自动 EDID", "Auto EDID"),
+            Some(tr(
+                loc,
+                "优先按 EDID 厂商/型号/序列号匹配，防止换口串屏；同型号无唯一序列号时自动回退接口名",
+                "Prefer EDID make/model/serial across port swaps; safely fall back to connector for duplicate models",
+            )),
+        ),
+        (
+            OutputIdentityMode::Connector,
+            tr(loc, "接口名", "Connector"),
+            Some(tr(
+                loc,
+                "始终按物理显示接口名写入 display-settings.kdl",
+                "Always write the physical connector name into display-settings.kdl",
+            )),
+        ),
+    ];
+    let id_seg_slot: Rc<RefCell<Option<SegmentedControl<OutputIdentityMode>>>> =
+        Rc::new(RefCell::new(None));
+    let id_refresh_slot: ScaleRefreshSlot = Rc::new(RefCell::new(None));
+    let id_seg = {
+        let mons = Rc::clone(&monitors);
+        let sel = Rc::clone(&selected_idx);
+        let ref_slot = Rc::clone(&id_refresh_slot);
+        build_segmented(&id_opts, monitors.borrow()[0].identity_mode, move |mode| {
+            if let Some(m) = mons.borrow_mut().get_mut(sel.get()) {
+                m.identity_mode = mode;
+            }
+            if let Some(ref refresh) = *ref_slot.borrow() {
+                refresh();
+            }
+        })
+    };
+    *id_seg_slot.borrow_mut() = Some(id_seg.clone());
+    identity_row.trailing.append(&id_seg.container);
+    controls_list.append(&identity_row.root);
+    let selector_row = build_list_row(
+        None,
+        tr(loc, "当前写入匹配键", "Active Output Selector"),
+        None,
+        false,
+    );
+    selector_row.trailing.append(&id_selector_val_lbl);
+    controls_list.append(&selector_row.root);
+    let id_subtitle_lbl = identity_row.subtitle.clone();
+    let id_selector_lbl = id_selector_val_lbl;
     canvas_body.append(&controls_list);
 
     let display_status_lbl = gtk4::Label::new(Some(tr(
@@ -463,6 +578,9 @@ pub(super) fn build_monitors_canvas_card(
         let hero_badge = hero_badge.clone();
         let status_lbl = display_status_lbl.clone();
         let scale_seg_r = Rc::clone(&scale_seg_slot);
+        let id_seg_r = Rc::clone(&id_seg_slot);
+        let id_sub_r = id_subtitle_lbl.clone();
+        let id_sel_r = id_selector_lbl.clone();
         let apply_btn_r = apply_display_btn.clone();
         let active_rev_r = Rc::clone(&coord.active_revert_dialog);
 
@@ -471,6 +589,7 @@ pub(super) fn build_monitors_canvas_card(
             let Some(m) = guard.get(sel.get()) else {
                 return;
             };
+            let peers: Vec<&NiriOutput> = guard.iter().map(|mon| &mon.raw).collect();
             let (lw, lh) = m.logical_size();
             let hz = m.active_mode().map_or(60.0, NiriOutputMode::refresh_hz);
             hero_badge.set_text(&format!(
@@ -496,6 +615,17 @@ pub(super) fn build_monitors_canvas_card(
                 ),
             });
 
+            let (raw_selector, reason) = format_selector_hint(loc, m, &peers);
+            if let Some(sub) = id_sub_r.as_ref() {
+                sub.set_text(reason);
+                sub.set_tooltip_text(Some(reason));
+            }
+            id_sel_r.set_text(&raw_selector);
+            id_sel_r.set_tooltip_text(Some(&raw_selector));
+            if let Some(seg) = id_seg_r.borrow().as_ref() {
+                seg.set_active(m.identity_mode);
+            }
+
             if let Some(idx) = SCALE_PRESETS
                 .iter()
                 .position(|&sc| (sc - m.scale).abs() < 0.02)
@@ -509,10 +639,19 @@ pub(super) fn build_monitors_canvas_card(
         })
     };
     *scale_refresh_slot.borrow_mut() = Some(Rc::clone(&refresh_canvas_readouts));
+    *id_refresh_slot.borrow_mut() = Some(Rc::clone(&refresh_canvas_readouts));
     {
         let seg_clear = Rc::clone(&scale_seg_slot);
         let ref_clear = Rc::clone(&scale_refresh_slot);
         scale_seg.container.connect_destroy(move |_| {
+            seg_clear.borrow_mut().take();
+            ref_clear.borrow_mut().take();
+        });
+    }
+    {
+        let seg_clear = Rc::clone(&id_seg_slot);
+        let ref_clear = Rc::clone(&id_refresh_slot);
+        id_seg.container.connect_destroy(move |_| {
             seg_clear.borrow_mut().take();
             ref_clear.borrow_mut().take();
         });
@@ -848,6 +987,7 @@ fn monitors_differ(a: &[EditableMonitor], b: &[EditableMonitor]) -> bool {
             || x.pos_y != y.pos_y
             || x.vrr_enabled != y.vrr_enabled
             || x.vrr_on_demand != y.vrr_on_demand
+            || x.identity_mode != y.identity_mode
     })
 }
 
@@ -1058,8 +1198,11 @@ fn show_10s_auto_revert_dialog(
             active_c.set(false);
             apply_c.set_sensitive(false);
 
-            let typed_cfgs: Vec<DisplayOutputConfig> =
-                prop_c.iter().map(EditableMonitor::to_display_config).collect();
+            let peer_outputs: Vec<&NiriOutput> = prop_c.iter().map(|m| &m.raw).collect();
+            let typed_cfgs: Vec<DisplayOutputConfig> = prop_c
+                .iter()
+                .map(|m| m.to_display_config(&peer_outputs))
+                .collect();
             let kdl_text = render_display_settings_kdl(&typed_cfgs);
 
             if rt_c.read_only_mode {
@@ -1476,12 +1619,30 @@ mod tests {
         b.vrr_on_demand = true;
         assert!(monitors_differ(std::slice::from_ref(&a), std::slice::from_ref(&b)));
 
-        let cfg = b.to_display_config();
+        let peers = vec![&b.raw];
+        let cfg = b.to_display_config(&peers);
         assert_eq!(cfg.name, b.raw.name);
+        assert_eq!(cfg.match_selector.as_deref(), Some("DP-1"));
+        assert_eq!(cfg.identity_mode, OutputIdentityMode::AutoEdid);
         assert_eq!(cfg.position, Some((3072, b.pos_y)));
         assert!((cfg.scale - 1.5).abs() < 1e-6);
         assert_eq!(cfg.transform, "90");
         assert!(cfg.vrr_enabled && cfg.vrr_on_demand);
+
+        let mut c = EditableMonitor::from_niri(test_hidpi_output());
+        c.raw.make = "Acme".into();
+        c.raw.model = "Ultra27".into();
+        c.raw.serial = Some("SN-12345".into());
+        assert!(!monitors_differ(std::slice::from_ref(&a), std::slice::from_ref(&c)));
+        c.identity_mode = OutputIdentityMode::Connector;
+        assert!(monitors_differ(std::slice::from_ref(&a), std::slice::from_ref(&c)));
+        let c_peers = vec![&c.raw];
+        assert_eq!(c.to_display_config(&c_peers).match_selector.as_deref(), Some("DP-1"));
+        c.identity_mode = OutputIdentityMode::AutoEdid;
+        assert_eq!(
+            c.to_display_config(&c_peers).match_selector.as_deref(),
+            Some("Acme Ultra27 SN-12345")
+        );
     }
 
     #[test]

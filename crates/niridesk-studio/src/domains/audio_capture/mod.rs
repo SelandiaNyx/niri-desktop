@@ -33,6 +33,7 @@ mod capture_record;
 mod devices_profiles;
 mod mixer_guard;
 mod ocr_colors;
+mod screencast_control;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -490,7 +491,7 @@ pub fn build_audio_capture_domain(
     );
     mixer_page.append(&mixer_card);
 
-    // Sub-tab 3 ("capture"): Region/Window/Screen Screenshots + VA-API Screen Recorder
+    // Sub-tab 3 ("capture"): Region/Window/Screen Screenshots + VA-API Screen Recorder + Dynamic Cast
     let capture_card = capture_record::build_capture_record_card(runtime, initial, coord, loc);
     coord.register_card_in_subtab(
         "capture-center",
@@ -500,6 +501,16 @@ pub fn build_audio_capture_domain(
         &capture_card,
     );
     capture_page.append(&capture_card);
+
+    let cast_card = screencast_control::build_screencast_control_card(runtime, coord, loc);
+    coord.register_card_in_subtab(
+        "capture-dynamic-cast",
+        &pane.switch_to,
+        "capture",
+        &capture_scroller,
+        &cast_card,
+    );
+    capture_page.append(&cast_card);
 
     // Sub-tab 4 ("ocr-colors"): Offline Screen OCR + 24-Color Picked Swatches
     let ocr_colors_card = ocr_colors::build_ocr_colors_card(runtime, initial, coord, loc);
