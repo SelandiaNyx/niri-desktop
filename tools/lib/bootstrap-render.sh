@@ -11,10 +11,9 @@
 # shellcheck disable=SC2034,SC2154
 
 CORE_BASE_PACKAGES=()
-SUITE_CORE_EXTRAS=()
-SUITE_GUI_PACKAGES=()
-SUITE_GAMING_PACKAGES=()
-SUITE_CREATOR_PACKAGES=()
+SUITE_LITE_PACKAGES=()
+SUITE_STANDARD_PACKAGES=()
+SUITE_FULL_PACKAGES=()
 ALL_PLANNED_PACKAGES=()
 PACKAGES_TO_INSTALL=()
 PACKAGES_SKIPPED_NOTES=()
@@ -24,21 +23,19 @@ load_packages_manifest() {
     [[ -f "${manifest}" ]] || fail "Missing ${manifest}"
 
     CORE_BASE_PACKAGES=()
-    SUITE_CORE_EXTRAS=()
-    SUITE_GUI_PACKAGES=()
-    SUITE_GAMING_PACKAGES=()
-    SUITE_CREATOR_PACKAGES=()
+    SUITE_LITE_PACKAGES=()
+    SUITE_STANDARD_PACKAGES=()
+    SUITE_FULL_PACKAGES=()
 
     local line bare grp pkg
     while IFS= read -r line || [[ -n "${line}" ]]; do
-        if [[ "${line}" =~ ^[[:space:]]*#[[:space:]]*bootstrap[[:space:]]+(core|gui|gaming|creator)[[:space:]]+([a-zA-Z0-9_+][a-zA-Z0-9@._+-]*)([[:space:]]|$) ]]; then
+        if [[ "${line}" =~ ^[[:space:]]*#[[:space:]]*bootstrap[[:space:]]+(lite|standard|full)[[:space:]]+([a-zA-Z0-9_+][a-zA-Z0-9@._+-]*)([[:space:]]|$) ]]; then
             grp="${BASH_REMATCH[1]}"
             pkg="${BASH_REMATCH[2]}"
             case "${grp}" in
-                core) append_unique_to_array SUITE_CORE_EXTRAS "${pkg}" ;;
-                gui) append_unique_to_array SUITE_GUI_PACKAGES "${pkg}" ;;
-                gaming) append_unique_to_array SUITE_GAMING_PACKAGES "${pkg}" ;;
-                creator) append_unique_to_array SUITE_CREATOR_PACKAGES "${pkg}" ;;
+                lite) append_unique_to_array SUITE_LITE_PACKAGES "${pkg}" ;;
+                standard) append_unique_to_array SUITE_STANDARD_PACKAGES "${pkg}" ;;
+                full) append_unique_to_array SUITE_FULL_PACKAGES "${pkg}" ;;
             esac
             continue
         fi
@@ -51,18 +48,18 @@ load_packages_manifest() {
     done < "${manifest}"
 
     # Defensive fallback defaults if suite comments were ever trimmed externally.
-    (( ${#SUITE_CORE_EXTRAS[@]} > 0 )) || SUITE_CORE_EXTRAS=(
-        greetd zram-generator ufw power-profiles-daemon upower pacman-contrib
-        lm_sensors tesseract-data-chi_sim bluez-utils fish base-devel git
+    (( ${#SUITE_LITE_PACKAGES[@]} > 0 )) || SUITE_LITE_PACKAGES=(
+        greetd zram-generator ufw power-profiles-daemon upower bluez-utils
+        nautilus loupe file-roller
     )
-    (( ${#SUITE_GUI_PACKAGES[@]} > 0 )) || SUITE_GUI_PACKAGES=(
-        firefox nautilus loupe evince file-roller btop nvtop zed neovim yazi ffmpeg
+    (( ${#SUITE_STANDARD_PACKAGES[@]} > 0 )) || SUITE_STANDARD_PACKAGES=(
+        firefox evince ffmpeg fish yazi neovim zed btop nvtop fd fzf lazygit git base-devel
+        tesseract-data-chi_sim pacman-contrib lm_sensors cups cups-pdf gamemode mangohud
     )
-    (( ${#SUITE_GAMING_PACKAGES[@]} > 0 )) || SUITE_GAMING_PACKAGES=(
-        steam lutris mangohud lib32-mangohud gamemode lib32-gamemode scx-scheds wine-staging gpu-screen-recorder
-    )
-    (( ${#SUITE_CREATOR_PACKAGES[@]} > 0 )) || SUITE_CREATOR_PACKAGES=(
-        obs-studio gimp libreoffice-fresh
+    (( ${#SUITE_FULL_PACKAGES[@]} > 0 )) || SUITE_FULL_PACKAGES=(
+        docker podman libvirt qemu-desktop dnsmasq virt-manager flatpak
+        steam lutris wine-staging lib32-gamemode lib32-mangohud scx-scheds
+        snapper smartmontools fwupd wireguard-tools obs-studio gimp libreoffice-fresh
     )
 }
 
@@ -73,7 +70,7 @@ build_package_plan() {
     PACKAGES_SKIPPED_NOTES=()
 
     append_unique_to_array ALL_PLANNED_PACKAGES "${CORE_BASE_PACKAGES[@]}"
-    append_unique_to_array ALL_PLANNED_PACKAGES "${SUITE_CORE_EXTRAS[@]}"
+    append_unique_to_array ALL_PLANNED_PACKAGES "${SUITE_LITE_PACKAGES[@]}"
     if [[ -n "${CPU_UCODE_PKG}" ]]; then
         append_unique_to_array ALL_PLANNED_PACKAGES "${CPU_UCODE_PKG}"
     fi
@@ -81,26 +78,22 @@ build_package_plan() {
     append_unique_to_array ALL_PLANNED_PACKAGES "${HW_PERIPHERAL_PACKAGES[@]+"${HW_PERIPHERAL_PACKAGES[@]}"}"
 
     case "${profile}" in
-        minimal)
+        lite)
             ;;
-        desktop)
-            append_unique_to_array ALL_PLANNED_PACKAGES "${SUITE_GUI_PACKAGES[@]}"
+        standard)
+            append_unique_to_array ALL_PLANNED_PACKAGES "${SUITE_STANDARD_PACKAGES[@]}"
             ;;
-        gaming)
-            append_unique_to_array ALL_PLANNED_PACKAGES "${SUITE_GUI_PACKAGES[@]}"
-            append_unique_to_array ALL_PLANNED_PACKAGES "${SUITE_GAMING_PACKAGES[@]}"
-            ;;
-        creator)
-            append_unique_to_array ALL_PLANNED_PACKAGES "${SUITE_GUI_PACKAGES[@]}"
-            append_unique_to_array ALL_PLANNED_PACKAGES "${SUITE_CREATOR_PACKAGES[@]}"
+        full)
+            append_unique_to_array ALL_PLANNED_PACKAGES "${SUITE_STANDARD_PACKAGES[@]}"
+            append_unique_to_array ALL_PLANNED_PACKAGES "${SUITE_FULL_PACKAGES[@]}"
             ;;
     esac
 
     local pkg
     for pkg in "${ALL_PLANNED_PACKAGES[@]}"; do
         if "${HAS_PACMAN}"; then
-            # Handle alternative PPD providers (`tuned-ppd`, `tlp-pd`) & `wine` vs `wine-staging` gracefully
-            # so Arch derivatives never abort under `--noconfirm`.
+            # Handle alternative PPD providers (`tuned-ppd`, `tlp-pd`), `wine` vs `wine-staging`,
+            # and `podman-docker` vs `docker` gracefully so Arch derivatives never abort under `--noconfirm`.
             if [[ "${pkg}" == "power-profiles-daemon" ]] && { pacman -Q -- tuned-ppd >/dev/null 2>&1 || pacman -Q -- tlp-pd >/dev/null 2>&1; }; then
                 PACKAGES_SKIPPED_NOTES+=("power-profiles-daemon (already provided by installed tuned-ppd/tlp-pd)")
                 continue
@@ -108,6 +101,11 @@ build_package_plan() {
             if "${confirmed}" && [[ "${pkg}" == "wine-staging" ]] \
                 && pacman -Q -- wine >/dev/null 2>&1 && ! pacman -Q -- wine-staging >/dev/null 2>&1; then
                 PACKAGES_SKIPPED_NOTES+=("wine-staging (regular wine already installed; kept to avoid non-interactive conflict)")
+                continue
+            fi
+            if "${confirmed}" && [[ "${pkg}" == "docker" ]] \
+                && pacman -Q -- podman-docker >/dev/null 2>&1 && ! pacman -Q -- docker >/dev/null 2>&1; then
+                PACKAGES_SKIPPED_NOTES+=("docker (podman-docker already installed; kept to avoid non-interactive conflict)")
                 continue
             fi
             if ! pacman -Q -- "${pkg}" >/dev/null 2>&1; then
@@ -247,7 +245,11 @@ print_bootstrap_plan() {
     printf '\n'
     printf '%s==> %s\n' "${prefix}" "$(msg_tr 'NiriDesk · Zero-to-Desktop Execution Plan' 'NiriDesk · 一键零基础桌面安装计划')"
     printf '  Host Distro:   %s (id=%s, arch=%s, kernel=%s)\n' "${DISTRO_NAME}" "${DISTRO_ID}" "${HOST_ARCH}" "${HOST_KERNEL}"
-    printf '  Profile:       %s (no_greeter=%s, no_reboot=%s, dry_run=%s)\n' "${profile}" "${no_greeter}" "${no_reboot}" "${dry_run}"
+    local profile_note="${profile}"
+    if [[ -n "${profile_alias_from:-}" ]]; then
+        profile_note="${profile} (mapped from legacy \"${profile_alias_from}\")"
+    fi
+    printf '  Profile:       %s (no_greeter=%s, no_reboot=%s, dry_run=%s)\n' "${profile_note}" "${no_greeter}" "${no_reboot}" "${dry_run}"
     printf '  CPU:           %s (%s, %s threads, topology=%s, microcode=%s)\n' \
         "${CPU_MODEL}" "${CPU_VENDOR}" "${CPU_CORES}" "${CPU_TOPOLOGY}" "${CPU_UCODE_PKG:-none}"
 
@@ -279,7 +281,7 @@ print_bootstrap_plan() {
     fi
 
     printf '  [multilib]:    currently=%s, effective=%s\n' "${MULTILIB_CURRENTLY_ENABLED}" "${EFFECTIVE_MULTILIB}"
-    if [[ "${profile}" == "gaming" ]] && ! "${MULTILIB_CURRENTLY_ENABLED}"; then
+    if [[ "${profile}" == "full" ]] && ! "${MULTILIB_CURRENTLY_ENABLED}"; then
         printf '  Pacman Repo:   will back up /etc/pacman.conf and enable [multilib]\n'
     fi
 
@@ -353,7 +355,11 @@ print_bootstrap_plan() {
         printf '  [skip]         snapper-cleanup retry drop-in (snapper not installed)\n'
     fi
 
-    printf '  Services:      NetworkManager.service, power-profiles-daemon.service, fstrim.timer, systemd-oomd.service\n'
+    if [[ "${profile}" == "standard" || "${profile}" == "full" ]]; then
+        printf '  Services:      NetworkManager.service, power-profiles-daemon.service, fstrim.timer, systemd-oomd.service, cups.socket (if installed)\n'
+    else
+        printf '  Services:      NetworkManager.service, power-profiles-daemon.service, fstrim.timer, systemd-oomd.service\n'
+    fi
     case "${FIREWALL_STATUS}" in
         inactive)
             printf '  Firewall:      will allow SSH if active, configure ufw default deny incoming, ufw --force enable, and enable ufw.service\n'

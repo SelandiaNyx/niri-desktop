@@ -428,18 +428,41 @@ run_config_checks() {
         fi
     done
 
-    local boot_profile boot_out=""
-    for boot_profile in desktop gaming; do
+    local boot_profile boot_out="" lite_cnt=0 std_cnt=0 full_cnt=0 tier_cnt=0
+    for boot_profile in lite standard full; do
         if boot_out="$(timeout --kill-after=2s 15s "${root}/bootstrap.sh" --dry-run --yes --profile "${boot_profile}" 2>&1)"; then
-            step_ok "bootstrap.sh --dry-run --yes --profile ${boot_profile}"
+            tier_cnt="$(printf '%s\n' "${boot_out}" | sed -n 's/.*Total suite & hardware targets (\([0-9][0-9]*\)):.*/\1/p' | head -n 1)"
+            case "${boot_profile}" in
+                lite) lite_cnt="${tier_cnt:-0}" ;;
+                standard) std_cnt="${tier_cnt:-0}" ;;
+                full) full_cnt="${tier_cnt:-0}" ;;
+            esac
+            step_ok "bootstrap.sh --dry-run --yes --profile ${boot_profile} (${tier_cnt:-?} targets)"
         else
             step_fail "bootstrap.sh --dry-run --yes --profile ${boot_profile}: ${boot_out}"
         fi
     done
-    if boot_out="$(timeout --kill-after=2s 15s "${root}/control.sh" --dry-run bootstrap --yes --profile desktop 2>&1)"; then
-        step_ok "control.sh --dry-run bootstrap --yes --profile desktop"
+    if (( lite_cnt > 0 && lite_cnt < std_cnt && std_cnt < full_cnt )); then
+        step_ok "bootstrap.sh 3-tier strict superset verified (lite=${lite_cnt} < standard=${std_cnt} < full=${full_cnt})"
     else
-        step_fail "control.sh --dry-run bootstrap --yes --profile desktop: ${boot_out}"
+        step_fail "bootstrap.sh 3-tier monotonicity failed (lite=${lite_cnt}, standard=${std_cnt}, full=${full_cnt})"
+    fi
+
+    local alias_pair alias_in alias_want
+    for alias_pair in minimal:lite desktop:standard gaming:full creator:full; do
+        alias_in="${alias_pair%%:*}"
+        alias_want="${alias_pair#*:}"
+        if boot_out="$(timeout --kill-after=2s 15s "${root}/bootstrap.sh" --dry-run --yes --profile "${alias_in}" 2>&1)" \
+            && grep -q "Profile:       ${alias_want} (mapped from legacy \"${alias_in}\")" <<< "${boot_out}"; then
+            step_ok "bootstrap.sh legacy alias --profile ${alias_in} -> ${alias_want}"
+        else
+            step_fail "bootstrap.sh legacy alias --profile ${alias_in} -> ${alias_want}: ${boot_out}"
+        fi
+    done
+    if boot_out="$(timeout --kill-after=2s 15s "${root}/control.sh" --dry-run bootstrap --yes --profile standard 2>&1)"; then
+        step_ok "control.sh --dry-run bootstrap --yes --profile standard"
+    else
+        step_fail "control.sh --dry-run bootstrap --yes --profile standard: ${boot_out}"
     fi
 
     # Verify bootstrap.sh Keyring PAM patchers preserve custom user rules and remain idempotent.

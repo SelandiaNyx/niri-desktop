@@ -31,10 +31,11 @@ use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::{StudioTab, UiLocale};
 use niridesk_sys::{
-    ArchMirrorlistDocument, AurEnvironmentStatus, DeprecatedPackagesAuditReport, Fcitx5FullState,
-    TerminalStudioState, audit_foreign_packages_and_replacements, parse_pacman_qm_output,
+    ArchMirrorlistDocument, AurEnvironmentStatus, BootstrapProfileTier,
+    DeprecatedPackagesAuditReport, Fcitx5FullState, TerminalStudioState,
+    audit_foreign_packages_and_replacements, load_bootstrap_profile, parse_pacman_qm_output,
     probe_aur_environment, probe_fcitx5_full_state, probe_pacman_mirrorlist,
-    probe_terminal_studio_state,
+    probe_terminal_studio_state, state_root_dir,
 };
 
 use crate::domains::{
@@ -123,7 +124,7 @@ pub fn evaluate_aur_helper_check(
             id: OnboardingCheckId::AurHelper,
             status: OnboardingCheckStatus::NeedsSetup,
             title,
-            detail: tr(loc, "未安装 paru / yay", "No paru or yay installed").to_string(),
+            detail: tr(loc, "未安装 paru / yay（可选）", "Optional · no paru or yay").to_string(),
             detail_is_user_content: false,
             action_label: tr(loc, "一键安装", "Set Up"),
             target,
@@ -531,9 +532,29 @@ fn sync_toggle_button_label(btn: &gtk4::Button, revealed: bool, loc: UiLocale) {
     });
 }
 
+/// Format the optional bootstrap deployment tier suffix for the onboarding summary strip.
+pub fn format_bootstrap_tier_suffix(tier: BootstrapProfileTier, loc: UiLocale) -> &'static str {
+    match (tier, loc) {
+        (BootstrapProfileTier::Lite, UiLocale::ZhCn) => " · 轻量完备档",
+        (BootstrapProfileTier::Standard, UiLocale::ZhCn) => " · 标准主力档",
+        (BootstrapProfileTier::Full, UiLocale::ZhCn) => " · 全量旗舰档",
+        (BootstrapProfileTier::Lite, UiLocale::EnUs) => " · Lite Tier",
+        (BootstrapProfileTier::Standard, UiLocale::EnUs) => " · Standard Tier",
+        (BootstrapProfileTier::Full, UiLocale::EnUs) => " · Full Tier",
+    }
+}
+
 fn render_onboarding_strip(ctx: &OnboardingStripCtx, auto_adjust_collapse: bool) {
     let items = ctx.items_state.borrow();
     let summary = summarize_onboarding(&items, ctx.loc);
+    let summary_text = match load_bootstrap_profile(&state_root_dir()) {
+        Some(rec) => format!(
+            "{}{}",
+            summary.summary_text,
+            format_bootstrap_tier_suffix(rec.profile, ctx.loc)
+        ),
+        None => summary.summary_text,
+    };
 
     ctx.card.remove_css_class("ok");
     ctx.card.remove_css_class("pending");
@@ -552,7 +573,7 @@ fn render_onboarding_strip(ctx: &OnboardingStripCtx, auto_adjust_collapse: bool)
     }
 
     set_badge_state(&ctx.header_badge, summary.badge_kind, &summary.badge_text);
-    ctx.summary_lbl.set_text(&summary.summary_text);
+    ctx.summary_lbl.set_text(&summary_text);
 
     if items.is_empty() {
         ctx.toggle_btn.set_visible(false);
@@ -1043,6 +1064,13 @@ mod tests {
             texts.push(item5_checking.title.to_string());
             texts.push(item5_checking.detail);
 
+            for tier in [
+                BootstrapProfileTier::Lite,
+                BootstrapProfileTier::Standard,
+                BootstrapProfileTier::Full,
+            ] {
+                texts.push(format_bootstrap_tier_suffix(tier, loc).to_string());
+            }
             for t in texts {
                 validate_single_language_copy(loc, &t)
                     .unwrap_or_else(|e| panic!("onboarding copy failed {loc}: {t:?} -> {e}"));

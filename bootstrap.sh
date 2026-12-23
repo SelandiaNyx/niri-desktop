@@ -81,11 +81,11 @@ NiriDesk · x86_64 Arch Linux 零基础一键桌面引导安装器 (Zero-to-Desk
   ./control.sh bootstrap [选项]
 
 选项:
-  --profile <suite>   选择安装方案: minimal | desktop (默认) | gaming | creator
-                        - minimal: 仅 Niri + NiriDesk Studio + 核心驱动与系统服务
-                        - desktop: 完整日常桌面（核心 + Firefox/Nautilus/Zed/Neovim/Yazi 等）
-                        - gaming:  游戏全能版（完整桌面 + 自动启用 [multilib] + Steam/Lutris/MangoHud/GameMode/scx/Wine）
-                        - creator: 创作办公版（完整桌面 + OBS Studio / GIMP / LibreOffice）
+  --profile <suite>   选择安装档位: lite | standard (默认推荐) | full（严格超集 lite ⊂ standard ⊂ full）
+                        - lite:     轻量完备档（完整 NiriDesk 核心 + 驱动/音频/输入法 + Nautilus/Loupe/File-Roller）
+                        - standard: 标准主力档 [默认]（含 lite + Firefox/Evince/Zed/Neovim/Yazi/CUPS/MangoHud/GameMode 等）
+                        - full:     全量满血旗舰档（含 standard + Docker/Podman/KVM/Flatpak/[multilib] Steam/Snapper/fwupd/OBS/GIMP/LibreOffice）
+                        旧别名兼容映射: minimal->lite, desktop->standard, gaming/creator->full
   --yes               非交互模式，自动确认所有提示（pacman 自动使用 --noconfirm）
   --dry-run           仅打印完整硬件探测结果、软件清单、配置与服务变更计划，不执行任何写入或 sudo
   --no-greeter        跳过 /etc/greetd 配置写入与 greetd.service 启用（保留现有登录器或 TTY）
@@ -103,11 +103,11 @@ Usage:
   ./control.sh bootstrap [OPTIONS]
 
 Options:
-  --profile <suite>   Select suite: minimal | desktop (default) | gaming | creator
-                        - minimal: Niri + NiriDesk Studio + hardware drivers & system services only
-                        - desktop: Full everyday desktop (Core + Firefox/Nautilus/Zed/Neovim/Yazi/etc.)
-                        - gaming:  Gaming all-rounder (Desktop + auto [multilib] + Steam/Lutris/MangoHud/GameMode/scx/Wine)
-                        - creator: Creator & office (Desktop + OBS Studio / GIMP / LibreOffice)
+  --profile <suite>   Select tier: lite | standard (default) | full (strict superset: lite ⊂ standard ⊂ full)
+                        - lite:     Complete lightweight desktop (NiriDesk core + drivers/IME + Nautilus/Loupe/File-Roller)
+                        - standard: Everyday primary desktop [default] (lite + Firefox/Evince/Zed/Neovim/Yazi/CUPS/MangoHud/GameMode)
+                        - full:     Full all-in-one suite (standard + Docker/Podman/KVM/Flatpak/[multilib] Steam/Snapper/fwupd/OBS/GIMP/LibreOffice)
+                        Legacy alias mapping: minimal->lite, desktop->standard, gaming/creator->full
   --yes               Non-interactive mode; skip confirmation prompts (passes --noconfirm to pacman)
   --dry-run           Print planned hardware detections, packages, configs & services without modifying anything or running sudo
   --no-greeter        Skip /etc/greetd templates and greetd.service activation
@@ -119,7 +119,8 @@ HELP
     fi
 }
 
-profile="desktop"
+profile="standard"
+profile_alias_from=""
 profile_explicit=false
 confirmed=false
 dry_run=false
@@ -130,9 +131,27 @@ offline_mode=false
 
 validate_profile() {
     case "$1" in
-        minimal|desktop|gaming|creator) ;;
+        lite|standard|full)
+            profile="$1"
+            profile_alias_from=""
+            ;;
+        minimal)
+            profile="lite"
+            profile_alias_from="$1"
+            printf '[note] Legacy profile "%s" mapped to "%s".\n' "$1" "${profile}" >&2
+            ;;
+        desktop)
+            profile="standard"
+            profile_alias_from="$1"
+            printf '[note] Legacy profile "%s" mapped to "%s".\n' "$1" "${profile}" >&2
+            ;;
+        gaming|creator)
+            profile="full"
+            profile_alias_from="$1"
+            printf '[note] Legacy profile "%s" mapped to "%s".\n' "$1" "${profile}" >&2
+            ;;
         *)
-            printf 'Error: invalid profile "%s" (expected minimal, desktop, gaming, or creator).\n' "$1" >&2
+            printf 'Error: invalid profile "%s" (expected lite, standard, or full; legacy aliases: minimal, desktop, gaming, creator).\n' "$1" >&2
             exit 2
             ;;
     esac
@@ -146,14 +165,12 @@ while [[ $# -gt 0 ]]; do
                 exit 2
             fi
             validate_profile "$2"
-            profile="$2"
             profile_explicit=true
             shift 2
             ;;
         --profile=*)
             val="${1#--profile=}"
             validate_profile "${val}"
-            profile="${val}"
             profile_explicit=true
             shift
             ;;
@@ -201,15 +218,13 @@ choose_profile_interactive() {
     printf '  Automated Hardware Drivers · Niri Desktop · NiriDesk Studio · IME\n'
     printf '========================================================================\n'
     printf '\n'
-    printf '请选择最适合您的安装方案 / Choose your desktop suite:\n\n'
-    printf '  1. 完整日常桌面 [推荐] · Full Everyday Desktop [Recommended]\n'
-    printf '     Niri + NiriDesk Studio + 浏览器/文件管理/看图/PDF/终端/Zed/Neovim/中文输入法\n\n'
-    printf '  2. 游戏全能版 [桌面 + Steam/Lutris/MangoHud/GameMode/scx] · Gaming Suite\n'
-    printf '     完整桌面 + 自动开启 [multilib] 32位库 + Steam/Lutris/Wine-Staging/录屏\n\n'
-    printf '  3. 创作办公版 [桌面 + OBS/GIMP/LibreOffice] · Creator & Office Suite\n'
-    printf '     完整桌面 + OBS 直播录屏 / GIMP 修图 / LibreOffice 办公套件\n\n'
-    printf '  4. 极简桌面核心 [仅 Niri + Studio] · Minimal Core\n'
-    printf '     仅安装核心桌面合成器、Studio 控制中心、显卡驱动、输入法与底层系统护航\n\n'
+    printf '请选择安装档位（均为严格递进超集 lite ⊂ standard ⊂ full，0 AUR）：\n\n'
+    printf '  1. 标准主力档 [★ 默认推荐] · Standard Desktop [Recommended]\n'
+    printf '     完整日常桌面：Niri + Studio + 浏览器/文档/Zed/Neovim/Yazi/CUPS 打印/MangoHud/GameMode\n\n'
+    printf '  2. 轻量完备档 · Lite Complete Desktop\n'
+    printf '     极简完整闭环：Niri + Studio + 驱动/音频/中文输入法 + Nautilus/Loupe/File-Roller\n\n'
+    printf '  3. 全量满血旗舰档 · Full All-in-One Suite\n'
+    printf '     全栈满血：包含标准主力档 + Docker/Podman/KVM/Flatpak/[multilib] Steam/Snapper/fwupd/OBS/GIMP/LibreOffice\n\n'
     printf '  0. 退出安装 / Exit\n\n'
 
     while true; do
@@ -217,12 +232,11 @@ choose_profile_interactive() {
             exit 0
         fi
         case "${choice}" in
-            ""|1) profile="desktop"; return 0 ;;
-            2) profile="gaming"; return 0 ;;
-            3) profile="creator"; return 0 ;;
-            4) profile="minimal"; return 0 ;;
+            ""|1) profile="standard"; profile_alias_from=""; return 0 ;;
+            2) profile="lite"; profile_alias_from=""; return 0 ;;
+            3) profile="full"; profile_alias_from=""; return 0 ;;
             0|q|Q) printf '%s\n' "$(msg_tr 'Cancelled.' '已取消安装。')"; exit 0 ;;
-            *) printf '%s\n' "$(msg_tr 'Please enter 1, 2, 3, 4, or 0.' '请输入 1、2、3、4 或 0。')" ;;
+            *) printf '%s\n' "$(msg_tr 'Please enter 1, 2, 3, or 0.' '请输入 1、2、3 或 0。')" ;;
         esac
     done
 }
@@ -259,9 +273,9 @@ run_live_bootstrap() {
     printf '%s\n' "$(msg_tr '==> Requesting sudo verification...' '==> 正在校验 sudo 管理员权限...')"
     sudo -v || fail "sudo authentication failed."
 
-    # Step 1: Enable [multilib] (gaming) & install official Arch packages via full sync.
+    # Step 1: Enable [multilib] (full tier) & install official Arch packages via full sync.
     if ! "${skip_packages}"; then
-        if [[ "${profile}" == "gaming" ]] && ! "${MULTILIB_CURRENTLY_ENABLED}"; then
+        if [[ "${profile}" == "full" ]] && ! "${MULTILIB_CURRENTLY_ENABLED}"; then
             enable_multilib_repo
         fi
         if (( ${#PACKAGES_TO_INSTALL[@]} > 0 )); then
@@ -337,6 +351,10 @@ run_live_bootstrap() {
 
     local greeter_bin="${root}/target/release/niridesk-greeter"
     install_system_template "${greeter_bin}" /usr/local/bin/niridesk-greeter 0755 false || true
+
+    if [[ "${profile}" == "standard" || "${profile}" == "full" ]] && unit_exists cups.socket; then
+        enable_unit_safely cups.socket true "${is_booted}"
+    fi
 
     if ! "${no_greeter}"; then
         install_system_template "${root}/systemd/greetd/config.toml" /etc/greetd/config.toml 0644 false || true
@@ -463,6 +481,10 @@ run_live_bootstrap() {
         enable_unit_safely bluetooth.service true "${is_booted}"
     fi
 
+    if [[ "${profile}" == "standard" || "${profile}" == "full" ]] && unit_exists cups.socket; then
+        enable_unit_safely cups.socket true "${is_booted}"
+    fi
+
     if ! "${no_greeter}"; then
         if unit_exists greetd.service; then
             local dm
@@ -479,6 +501,12 @@ run_live_bootstrap() {
             printf '  [warn] greetd.service not found; skipping display manager activation\n' >&2
         fi
     fi
+
+    # Record deployed 3-tier profile for Studio Health Audit & Onboarding Strip (live mode only).
+    local recorded_ts
+    recorded_ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    atomic_write_user_file "${state_dir}/bootstrap-profile.json" \
+        "{\"profile\":\"${profile}\",\"recorded_at\":\"${recorded_ts}\"}"$'\n'
 
     # Step 6: Summary & optional reboot offer.
     local greeter_note="greetd + /usr/local/bin/niridesk-greeter"

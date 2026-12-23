@@ -11,18 +11,26 @@
 如果你刚装完一台只有命令行终端的**最小化 `x86_64` Arch Linux（或 EndeavourOS / CachyOS / Garuda 等衍生版）**，不需要背命令、不需要查显卡驱动、也不需要逐个折腾输入法、防火墙和常用软件——以普通用户运行一条命令即可从零直达完整桌面与控制中心：
 
 ```bash
-./bootstrap.sh                   # 交互式选择套装（极简 / 日常桌面 / 游戏影音 / 全能创作）
-./bootstrap.sh --profile desktop # 一键部署完整桌面 + 浏览器/文件管理/看图/文档/编辑器等常用软件
-./bootstrap.sh --profile gaming  # 在日常桌面基础上自动启用 [multilib]、Steam、MangoHud、GameMode、scx-scheds
-./bootstrap.sh --dry-run --yes --profile desktop  # 零副作用预演本机硬件探测与完整安装计划
+./bootstrap.sh                    # 交互式选择档位（标准主力 [★ 默认] / 轻量完备 / 全量旗舰）
+./bootstrap.sh --profile lite     # 轻量完备档：完整桌面核心 + 驱动/音频/中文输入法 + Nautilus/Loupe/File-Roller
+./bootstrap.sh --profile standard # 标准主力档（默认推荐）：含 lite + Firefox/Evince/Zed/Neovim/Yazi/CUPS/MangoHud/GameMode
+./bootstrap.sh --profile full     # 全量满血旗舰档：含 standard + Docker/Podman/KVM/Flatpak/[multilib] Steam/Snapper/fwupd/OBS/GIMP/LibreOffice
+./bootstrap.sh --dry-run --yes --profile standard  # 零副作用预演本机硬件探测与完整安装计划
+# 旧别名兼容映射：minimal -> lite、desktop -> standard、gaming / creator -> full
 # 或通过统一入口调用：
 ./control.sh bootstrap
 ```
 
+| 档位 | 适用人群 | 严格递进超集 (`lite ⊂ standard ⊂ full`，0 AUR) |
+| :--- | :--- | :--- |
+| **`lite`** | 轻薄本 / 小硬盘 / 极简党 | 核心桌面 + 驱动/音频/输入法 + `nautilus` / `loupe` / `file-roller` |
+| **`standard`**（★ 默认推荐） | 日常主力台式机与笔记本 | `lite` + `firefox` / `evince` / `ffmpeg` / `fish` / `yazi` / `neovim` / `zed` / `btop` / `nvtop` / `cups` / `gamemode` / `mangohud` 等 |
+| **`full`** | 全栈开发 / 重度游戏 / 创作用户 | `standard` + `docker` / `podman` / `libvirt` / `qemu-desktop` / `flatpak` / `[multilib]` `steam` / `lutris` / `wine-staging` / `scx-scheds` / `snapper` / `fwupd` / `obs-studio` / `gimp` / `libreoffice-fresh` |
+
 `bootstrap.sh` 自动完成的全部底层工作（严格遵守 `AGENTS.md` 规则 1–3）：
 1. **全硬件动态探测（零写死）**：识别 CPU 厂商自动匹配 `intel-ucode` / `amd-ucode`，遍历 PCI 显卡自动匹配 Intel (`mesa` + `vulkan-intel` + `intel-media-driver`) / AMD (`mesa` + `vulkan-radeon`，注：原独立 `libva-mesa-driver` 已并入 `extra/mesa` 无需单独请求) / NVIDIA (`nvidia-open` 用于无 DKMS 需求的标准 `linux` 内核，其余内核或存在多内核时使用 **`nvidia-open-dkms`** + `nvidia-utils`) 驱动，自动识别笔记本电源/背光、蓝牙及 `>= 96 kHz` 高采样率 USB 声卡。
-2. **安全官方仓同步（严禁 `pacman -Sy`）**：统一使用 `pacman -Syu --needed` 安装 Niri、中文输入法（Fcitx5 + Rime）、字体、PipeWire 音频、greetd 登录器、UFW 防火墙、ZRAM、桌面门户（`niri-portals.conf` 显式固定 `FileChooser=gtk;`，无 Nautilus 的 `minimal` 安装同样可用；默认光标为官方 **`Adwaita`**）与选定套装的常用 GUI 软件。
-3. **编译并部署全套原生 Rust 桌面与控制中心**：自动调用 `./control.sh install --no-packages` 构建 13 个 Rust Crate、链接全部 9 个原生二进制、同步用户态配置与高采样率 USB/Wine 防爆音护盾。
+2. **安全官方仓同步（严禁 `pacman -Sy`）**：统一使用 `pacman -Syu --needed` 安装 Niri、中文输入法（Fcitx5 + Rime）、字体、PipeWire 音频、greetd 登录器、UFW 防火墙、ZRAM、桌面门户（`niri-portals.conf` 显式固定 `FileChooser=gtk;`，无 Nautilus 的环境同样可用；默认光标为官方 **`Adwaita`**）与所选档位（`lite` / `standard` / `full`）的官方仓库软件；`standard` / `full` 自动启用按需激活的 `cups.socket`。
+3. **编译并部署全套原生 Rust 桌面与控制中心**：自动调用 `./control.sh install --no-packages` 构建 14 个 Rust Crate、链接全部 9 个原生二进制、同步用户态配置与高采样率 USB/Wine 防爆音护盾。
 4. **安全系统级配置（保护宿主既有设定）**：部署 `/usr/local/bin/niridesk-greeter`、`/etc/greetd/`、`65-niridesk-rgb.rules`（Razer `uaccess` 严格收束至鼠标 HID 接口 `03/01/02`）、`99-niridesk-thp-madvise.conf`、`99-niridesk-studio.conf`、隔离 ZRAM drop-in **`/etc/systemd/zram-generator.conf.d/50-niridesk.conf`**（仅在不存在该文件且无旧版 `/etc/systemd/zram-generator.conf` 时创建，绝不覆盖既有配置）、`UFW` 默认入站拒绝（已启用防火墙不覆盖既有规则）与 `NetworkManager`/`bluetooth`/`greetd` 等服务。
 
 重启进入图形登录界面后，按 **`Super+I`** 打开 **All-in-One Studio (`niridesk-studio`)**——所有后续系统设置、软件安装、内核切换、防火墙端口、硬件调优与整机体检都可直接在图形界面内完成。

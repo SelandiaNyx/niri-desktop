@@ -104,10 +104,10 @@ NiriDesk/
 ├── packages.txt           # 纯 Arch 官方仓库依赖清单（45 个核心必需包，ddcutil 已改为按需 CLI 可选增强 + 36 条 # bootstrap 套装注释，0 必需 AUR 包）
 ├── packaging/             # Arch Linux x86-64 基准打包（packaging/arch/niridesk/PKGBUILD 与 packaging/aur/niridesk-bin/{PKGBUILD,.SRCINFO}）
 ├── .github/workflows/     # Arch CI、x86-64 可复现构建/可选 GPG 发布流水线与每周 Arch Rolling ABI 金丝雀探针
-├── bootstrap.sh           # 一键从零部署引导器（最小 Arch -> 自动探测驱动 + /etc/systemd/zram-generator.conf.d/50-niridesk.conf + 完整桌面 + Studio）
+├── bootstrap.sh           # 一键从零三档引导器（lite ⊂ standard ⊂ full，0 AUR；主控 + tools/lib/*.sh）
 ├── control.sh             # 桌面生命周期管理脚本 (bootstrap/install/repair/build/update/status/doctor/check/clean-cache/uninstall/print-sudo-cleanup/print-cutover)
 ├── install.sh             # 兼容安装入口（转发至 control.sh）
-└── check.sh               # 全量校验门禁 (--config / --tests / all；覆盖 10 个 shell 脚本与 hostile-path systemd 渲染校验)
+└── check.sh               # 全量校验门禁 (--config / --tests / all；覆盖 19 个 shell 脚本与 hostile-path systemd 渲染校验)
 ```
 
 更多细节请参阅 [docs/FILE_MAP.md](docs/FILE_MAP.md) 与 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
@@ -118,8 +118,9 @@ NiriDesk/
 
 ### 零基础从最小化 Arch Linux 一键直达完整桌面（推荐新装机）
 ```bash
-./bootstrap.sh                   # 交互选择套装（极简 / 日常桌面 / 游戏影音 / 全能创作），自动识别 CPU/GPU 驱动并一站装齐
-./bootstrap.sh --dry-run --yes --profile desktop  # 零修改预演本机探测与安装计划
+./bootstrap.sh                    # 交互选择三档（标准主力 [★ 默认] / 轻量完备 / 全量旗舰；旧别名自动兼容）
+./bootstrap.sh --profile standard # 默认主力档（lite ⊂ standard ⊂ full，100% Arch 官方仓库，0 AUR）
+./bootstrap.sh --dry-run --yes --profile standard  # 零修改预演本机探测与安装计划
 ```
 
 ### 已有桌面的增量构建与日常运维（切勿 `sudo ./control.sh`）
@@ -130,7 +131,7 @@ NiriDesk/
 ./control.sh repair               # install 的等价修复别名（重建链接与用户单元并刷新渲染守护）
 ./control.sh build                # 仅编译 cargo build --workspace --release 并更新 ~/.local/bin 软链接
 ./control.sh status               # 只读审计 Arch 依赖包、全部 9 个原生二进制、配置软链接、systemd 与系统级 cutover 状态
-./control.sh check                # 运行完整自检 (niri validate + 155 条键位去重 + 10 脚本 shellcheck + hostile-path systemd-analyze + clippy + 1014 tests + 8 端 self-test)
+./control.sh check                # 运行完整自检 (niri validate + 155 条键位去重 + 19 脚本 shellcheck + hostile-path systemd-analyze + clippy + tests + 8 端 self-test)
 ./control.sh clean-cache          # 清理过期 Cargo 调试构建缓存（优先 cargo-sweep --time 14，未装则安全清理 target/debug 并严格保留 target/release）
 ./control.sh print-cutover        # 只读核查可选系统级文件（greetd / udev RGB / THP tmpfiles / snapper drop-in + ZRAM 50-niridesk.conf / sysctl / BT Experimental）并输出手动 sudo 指引
 ./control.sh print-sudo-cleanup   # 检查逆向依赖并输出精确的 sudo pacman -Rn 清理命令（绝不自动执行 sudo）

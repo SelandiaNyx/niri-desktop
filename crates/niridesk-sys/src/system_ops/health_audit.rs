@@ -40,6 +40,7 @@ use crate::window_rules::{
     validate_custom_window_rule,
 };
 
+use super::bootstrap_tier::load_bootstrap_profile;
 use super::config_manager::{validate_proxy_env_dropin_text, validate_user_env_dropin_text};
 use super::kdl_and_prefs::AppearanceConfigFile;
 use super::storage_and_packages::{probe_remote_and_security, systemctl_is_active};
@@ -954,6 +955,18 @@ pub(crate) async fn run_seven_layer_health_audit_with_roots(
         ));
     }
 
+    let bootstrap_record = load_bootstrap_profile(&crate::state_root_dir());
+    let (tier_zh, tier_en) = match bootstrap_record {
+        Some(rec) => (
+            rec.profile.label_zh().to_string(),
+            format!("{} (0 AUR)", rec.profile.label_en()),
+        ),
+        None => (
+            "手动部署（官方仓库零 AUR）".to_string(),
+            "Manual Deploy (Official Repos, 0 AUR)".to_string(),
+        ),
+    };
+
     items.push(HealthAuditItem {
         layer_index: 7,
         layer_zh: "安全与配置完整性".to_string(),
@@ -962,20 +975,22 @@ pub(crate) async fn run_seven_layer_health_audit_with_roots(
         title_en: "Firewall, Polkit & Session Configs".to_string(),
         severity: layer7_sev,
         detail_zh: format!(
-            "Polkit：{}，防火墙保护：{}，密钥环：{}，Niri 守护配置：{}，会话环境规则：{}",
+            "Polkit：{}，防火墙保护：{}，密钥环：{}，Niri 守护配置：{}，会话环境规则：{}，引导档位：{}",
             if polkitd_ok { "运行中" } else { "未运行" },
             if firewall_ok { "已开启" } else { "未开启" },
             keyring_state.short_label(true),
             niri_guards_zh,
-            session_env_zh
+            session_env_zh,
+            tier_zh
         ),
         detail_en: format!(
-            "Polkit: {}, Firewall: {}, Secret Keyring: {}, Niri guards: {}, Session env: {}",
+            "Polkit: {}, Firewall: {}, Secret Keyring: {}, Niri guards: {}, Session env: {}, Bootstrap tier: {}",
             if polkitd_ok { "active" } else { "inactive" },
             if firewall_ok { "enabled" } else { "disabled" },
             keyring_state.short_label(false),
             niri_guards_en,
-            session_env_en
+            session_env_en,
+            tier_en
         ),
         hint_zh: layer7_hints_zh.join("；"),
         hint_en: layer7_hints_en.join("; "),

@@ -20,7 +20,7 @@ check_config_script_rule1_guards() {
             [[ -f "${root}/${f}" ]] || continue
             rel="${f}"
             case "${rel}" in
-                check.sh|*.example|niri/monitor.kdl|niri/conf/display-settings.kdl|niri/conf/render-guard.kdl|niri/conf/xe-vrr-matches.conf)
+                check.sh|tools/lib/check-*.sh|*.example|niri/monitor.kdl|niri/conf/display-settings.kdl|niri/conf/render-guard.kdl|niri/conf/xe-vrr-matches.conf)
                     continue
                     ;;
                 niri/config.kdl|niri/preview.kdl|niri/conf/*.kdl|niri/scripts/*|systemd/*|portals/*|tools/*|bootstrap.sh|control.sh|install.sh)
@@ -39,7 +39,7 @@ check_config_script_rule1_guards() {
             while IFS= read -r -d '' f; do
                 rel="${f#"${root}/"}"
                 case "${rel}" in
-                    check.sh|*.example|niri/monitor.kdl|niri/conf/display-settings.kdl|niri/conf/render-guard.kdl|niri/conf/xe-vrr-matches.conf)
+                    check.sh|tools/lib/check-*.sh|*.example|niri/monitor.kdl|niri/conf/display-settings.kdl|niri/conf/render-guard.kdl|niri/conf/xe-vrr-matches.conf)
                         continue
                         ;;
                     niri/config.kdl|niri/preview.kdl|niri/conf/*.kdl|niri/scripts/*|systemd/*|portals/*|tools/*|bootstrap.sh|control.sh|install.sh)
@@ -179,12 +179,11 @@ check_packages_bootstrap_parity() {
     }
 
     local grp arr_name pkg_list boot_list p_sorted b_sorted parity_ok=1
-    for grp in core gui gaming creator; do
+    for grp in lite standard full; do
         case "${grp}" in
-            core) arr_name="SUITE_CORE_EXTRAS" ;;
-            gui) arr_name="SUITE_GUI_PACKAGES" ;;
-            gaming) arr_name="SUITE_GAMING_PACKAGES" ;;
-            creator) arr_name="SUITE_CREATOR_PACKAGES" ;;
+            lite) arr_name="SUITE_LITE_PACKAGES" ;;
+            standard) arr_name="SUITE_STANDARD_PACKAGES" ;;
+            full) arr_name="SUITE_FULL_PACKAGES" ;;
         esac
         pkg_list="$(LC_ALL=C awk -v g="${grp}" '
             $0 ~ "^[[:space:]]*#[[:space:]]*bootstrap[[:space:]]+" g "[[:space:]]+" {
@@ -210,8 +209,28 @@ check_packages_bootstrap_parity() {
             step_fail "packages.txt (# bootstrap ${grp}) drifted from tools/lib/bootstrap-render.sh ${arr_name} fallback"
         fi
     done
+
+    # Zero-AUR guardrail: forbid known AUR-only packages in bare lines or `# bootstrap` suites.
+    local aur_hits=""
+    aur_hits="$(LC_ALL=C awk '
+        /^[[:space:]]*#[[:space:]]*bootstrap[[:space:]]+(lite|standard|full)[[:space:]]+/ {
+            pkg = $4
+            if (pkg ~ /^(paru|paru-bin|yay|yay-bin|mpvpaper|linux-wallpaperengine)$/) print pkg
+            next
+        }
+        /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+        {
+            sub(/#.*/, ""); gsub(/[[:space:]]+/, "")
+            if ($0 ~ /^(paru|paru-bin|yay|yay-bin|mpvpaper|linux-wallpaperengine)$/) print $0
+        }
+    ' "${manifest}")"
+    if [[ -n "${aur_hits}" ]]; then
+        parity_ok=0
+        step_fail "packages.txt contains forbidden AUR package(s): ${aur_hits}"
+    fi
+
     if (( parity_ok == 1 )); then
-        step_ok "packages.txt bootstrap suite manifests match tools/lib/bootstrap-render.sh fallbacks (core/gui/gaming/creator)"
+        step_ok "packages.txt 3-tier suite manifests match tools/lib/bootstrap-render.sh fallbacks (lite/standard/full, 0 AUR)"
     fi
 }
 

@@ -94,45 +94,62 @@ ttf-jetbrains-mono-nerd
 # hardware-optional repo nvidia-utils | nvidia-smi metrics (NVIDIA GPUs only)
 
 # ==============================================================================
-# Zero-to-Desktop Bootstrap Installer Suites (`./bootstrap.sh --profile <suite>` / `./control.sh bootstrap`)
+# Zero-to-Desktop Bootstrap Installer 3-Tier Suites (`lite ⊂ standard ⊂ full`, default: `standard`)
+# `./bootstrap.sh --profile <lite|standard|full>` / `./control.sh bootstrap --profile <lite|standard|full>`
+# Legacy aliases map cleanly: `minimal -> lite`, `desktop -> standard`, `gaming|creator -> full`.
 # Documented under `#` comments so `./control.sh status` and `./control.sh install` continue checking
 # only the strict core required manifest above without breaking backwards compatibility.
+# All packages below are 100% Arch official `[core]` / `[extra]` / `[multilib]` (0 AUR, 0 Python).
 #
-# bootstrap core greetd | native Wayland display manager hosting `niridesk-greeter`
-# bootstrap core zram-generator | compressed ZRAM swap (/etc/systemd/zram-generator.conf)
-# bootstrap core ufw | host firewall (enabled only when neither ufw nor firewalld is active)
-# bootstrap core power-profiles-daemon | hardware CPU EPP & power profiles
-# bootstrap core upower | battery, wireless peripheral & UPower D-Bus telemetry
-# bootstrap core pacman-contrib | read-only `checkupdates` repository update checker
-# bootstrap core lm_sensors | motherboard CPU/fan thermal telemetry
-# bootstrap core tesseract-data-chi_sim | Simplified Chinese offline OCR language pack
-# bootstrap core bluez-utils | Bluetooth pairing & diagnostic CLI (`bluetoothctl`)
-# bootstrap core fish | modern interactive shell with live NiriDesk theme sync
-# bootstrap core base-devel | native Arch compiler toolchain & pkgconf
-# bootstrap core git | Git version control
+# bootstrap lite greetd | native Wayland display manager hosting `niridesk-greeter`
+# bootstrap lite zram-generator | compressed ZRAM swap (/etc/systemd/zram-generator.conf.d/50-niridesk.conf)
+# bootstrap lite ufw | host firewall (enabled only when neither ufw nor firewalld is active)
+# bootstrap lite power-profiles-daemon | hardware CPU EPP & power profiles
+# bootstrap lite upower | battery, wireless peripheral & UPower D-Bus telemetry
+# bootstrap lite bluez-utils | Bluetooth pairing & diagnostic CLI (`bluetoothctl`)
+# bootstrap lite nautilus | GTK4 graphical file manager (`Mod+E` primary)
+# bootstrap lite loupe | GTK4 image viewer
+# bootstrap lite file-roller | archive manager
 #
-# bootstrap gui firefox | modern Wayland-ready web browser
-# bootstrap gui nautilus | GTK4 graphical file manager (`Mod+E` primary)
-# bootstrap gui loupe | GTK4 image viewer
-# bootstrap gui evince | GTK PDF & document viewer
-# bootstrap gui file-roller | archive manager
-# bootstrap gui btop | terminal resource monitor with live NiriDesk theme sync
-# bootstrap gui nvtop | unified GPU monitor (Intel Arc / AMD / NVIDIA)
-# bootstrap gui zed | GPU-accelerated native code editor (`zeditor`)
-# bootstrap gui neovim | flagship terminal editor with `SIGUSR1` live NiriDesk theme sync
-# bootstrap gui yazi | fast terminal file manager with live NiriDesk theme sync
-# bootstrap gui ffmpeg | multimedia & video wallpaper thumbnail engine
+# bootstrap standard firefox | modern Wayland-ready web browser
+# bootstrap standard evince | GTK PDF & document viewer
+# bootstrap standard ffmpeg | multimedia & video wallpaper thumbnail engine
+# bootstrap standard fish | modern interactive shell with live NiriDesk theme sync
+# bootstrap standard yazi | fast terminal file manager with live NiriDesk theme sync
+# bootstrap standard neovim | flagship terminal editor with `SIGUSR1` live NiriDesk theme sync
+# bootstrap standard zed | GPU-accelerated native code editor (`zeditor`)
+# bootstrap standard btop | terminal resource monitor with live NiriDesk theme sync
+# bootstrap standard nvtop | unified GPU monitor (Intel Arc / AMD / NVIDIA)
+# bootstrap standard fd | fast file finder for Neovim & Yazi workflows
+# bootstrap standard fzf | fuzzy finder for terminal & Yazi navigation
+# bootstrap standard lazygit | terminal Git UI companion
+# bootstrap standard git | Git version control
+# bootstrap standard base-devel | native Arch compiler toolchain & pkgconf
+# bootstrap standard tesseract-data-chi_sim | Simplified Chinese offline OCR language pack
+# bootstrap standard pacman-contrib | read-only `checkupdates` repository update checker
+# bootstrap standard lm_sensors | motherboard CPU/fan thermal telemetry
+# bootstrap standard cups | CUPS printing daemon (socket-activated via `cups.socket`)
+# bootstrap standard cups-pdf | virtual PDF printer backend for CUPS
+# bootstrap standard gamemode | automatic CPU/GPU game performance daemon (`gamemoded`)
+# bootstrap standard mangohud | Vulkan/OpenGL performance HUD overlay
 #
-# bootstrap gaming steam | Steam client (auto-enables [multilib] with backup)
-# bootstrap gaming lutris | open gaming platform & Wine runner manager
-# bootstrap gaming mangohud | Vulkan/OpenGL performance HUD overlay
-# bootstrap gaming lib32-mangohud | 32-bit Vulkan/OpenGL HUD overlay (multilib)
-# bootstrap gaming gamemode | automatic CPU/GPU game performance daemon (`gamemoded`)
-# bootstrap gaming lib32-gamemode | 32-bit GameMode preload library (multilib)
-# bootstrap gaming scx-scheds | sched_ext low-latency BPF schedulers
-# bootstrap gaming wine-staging | Wine Staging Windows compatibility layer
-# bootstrap gaming gpu-screen-recorder | VA-API/NVENC hardware screen recorder
-#
-# bootstrap creator obs-studio | live streaming & studio video recording
-# bootstrap creator gimp | GNU Image Manipulation Program
-# bootstrap creator libreoffice-fresh | full office suite (Writer/Calc/Impress)
+# bootstrap full docker | Docker container engine
+# bootstrap full podman | daemonless rootless OCI container engine
+# bootstrap full libvirt | KVM/QEMU virtualization daemon & management API
+# bootstrap full qemu-desktop | QEMU desktop virtualization stack
+# bootstrap full dnsmasq | lightweight DHCP/DNS bridge for libvirt virtual networks
+# bootstrap full virt-manager | GTK desktop manager for libvirt/KVM VMs
+# bootstrap full flatpak | sandboxed desktop app runtime (managed by Studio Flatpak Sandbox)
+# bootstrap full steam | Steam client (auto-enables [multilib] with backup)
+# bootstrap full lutris | open gaming platform & Wine runner manager
+# bootstrap full wine-staging | Wine Staging Windows compatibility layer
+# bootstrap full lib32-gamemode | 32-bit GameMode preload library (multilib)
+# bootstrap full lib32-mangohud | 32-bit Vulkan/OpenGL HUD overlay (multilib)
+# bootstrap full scx-scheds | sched_ext low-latency BPF schedulers
+# bootstrap full snapper | Btrfs filesystem snapshot & rollback manager
+# bootstrap full smartmontools | NVMe/SATA SMART disk health telemetry
+# bootstrap full fwupd | LVFS hardware firmware update daemon
+# bootstrap full wireguard-tools | WireGuard VPN configuration utilities
+# bootstrap full obs-studio | live streaming & studio video recording
+# bootstrap full gimp | GNU Image Manipulation Program
+# bootstrap full libreoffice-fresh | full office suite (Writer/Calc/Impress)

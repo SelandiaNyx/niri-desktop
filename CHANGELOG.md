@@ -5,6 +5,12 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### 3-Tier Turnkey Bootstrap (Wave B)
+- Replaced legacy 4-profile (`minimal`/`desktop`/`gaming`/`creator`) bootstrap manifests with strictly nested official-repo tiers **`lite ⊂ standard ⊂ full`** (`standard` default; 9 + 21 + 20 = 50 `pacman -Si`-verified packages, `0` AUR, `0` Python; `gpu-screen-recorder` removed from default tiers ahead of Wave C native recorder).
+- Added backward-compatible alias mapping (`minimal -> lite`, `desktop -> standard`, `gaming|creator -> full`), `cups.socket` activation on `standard`/`full`, `podman-docker` vs `docker` non-interactive guard, and `~/.local/state/niridesk/bootstrap-profile.json` persistence.
+- Upgraded `check.sh` (`tools/lib/check-config-{guards,suite}.sh`) to enforce `packages.txt` ↔ `tools/lib/bootstrap-render.sh` parity, zero-AUR blacklist scan, all 3 canonical dry-runs, strict target-count monotonicity (`lite < standard < full`), and all 4 legacy alias mappings.
+- Added `niridesk-sys::system_ops::bootstrap_tier` (`BootstrapProfileTier`, `load_bootstrap_profile`) wired into Layer 7 of `run_seven_layer_health_audit` and Studio's `onboarding_strip` (with single-language copy audit).
+
 ### Modular Decomposition (Wave A — Zero Behavior Change)
 - **Wave A-1 (`b7bac50`)**: Decomposed the top 10 `> 2,200`-line `niridesk-sys` and `niridesk-capture` monoliths into 74 cohesive submodules (`niri/`, `wireless_battery/`, `capture/overlay/`, `db/`, `dbus_services/`, `sni_tray/`, `arch_mirrors_bundle/`, `deep_kernel/`, `aur_onboarding/`, `hardware/`).
 - **Wave A-2a (`e6cbcfa`)**: Decomposed 6 framework/layout modules (`gtk_css/`, `ctl/cli/`, `stage/rail/layout/`, `studio/{domains,runtime,window}/`).

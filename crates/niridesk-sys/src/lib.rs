@@ -398,7 +398,8 @@ pub use system_identity::{
     validate_custom_keybind_chord, validate_rfc1123_hostname,
 };
 pub use system_ops::{
-    AppearanceConfigFile, ArchPackageReport, AuditSeverity, ConfigBackupMeta, ConfigCatalogEntry,
+    AppearanceConfigFile, ArchPackageReport, AuditSeverity, BOOTSTRAP_PROFILE_FILENAME,
+    BootstrapProfileRecord, BootstrapProfileTier, ConfigBackupMeta, ConfigCatalogEntry,
     ConfigCategory, ConfigFilesManager, ConfigSyntaxKind, ContainerVirtReport, CpuCoreClass,
     CpuTopologyInfo, DefaultAppRole, DesktopSettingsKdl, FactoryResetOutcome,
     GamingSchedulerStatus, GREETD_GREETER_PAM_TEMPLATE, GesturesSettingsKdl, HealthAuditItem,
@@ -420,7 +421,7 @@ pub use system_ops::{
     detect_optional_tools, format_linux_cpulist, generate_unified_diff,
     inspect_keyring_pam_status_in, inspect_user_caches, is_valid_iana_timezone,
     is_waydroid_container_desktop_id, list_available_timezones, list_systemd_services,
-    load_cpu_affinity_prefs, load_gpu_app_routing_prefs, pam_text_has_keyring_rule,
+    load_bootstrap_profile, load_cpu_affinity_prefs, load_gpu_app_routing_prefs, pam_text_has_keyring_rule,
     parse_journalctl_json_lines, parse_linux_cpulist, parse_mangohud_config,
     parse_pacman_desc_entry, parse_ufw_conf_enabled, probe_arch_packages,
     probe_containers_and_virt, probe_keyring_audit, probe_mangohud_status,

@@ -92,7 +92,7 @@ detect_multilib_state() {
         MULTILIB_CURRENTLY_ENABLED=false
     fi
 
-    if "${MULTILIB_CURRENTLY_ENABLED}" || [[ "${profile}" == "gaming" ]]; then
+    if "${MULTILIB_CURRENTLY_ENABLED}" || [[ "${profile}" == "full" ]]; then
         EFFECTIVE_MULTILIB=true
     else
         EFFECTIVE_MULTILIB=false

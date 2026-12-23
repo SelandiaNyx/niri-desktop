@@ -7,6 +7,7 @@
 //!   & affinity (`sched_setaffinity`), Waydroid LXC cgroup pinning, `scx`/`gamemode`, and MangoHud.
 //! - `storage_and_packages`: `systemd` / `journalctl`, `/proc/mounts` + UDisks2 storage control,
 //!   symlink-safe cache cleaner, `pacman`/AUR read-only inventory, containers, and firewall probes.
+//! - `bootstrap_tier`: 3-tier official-repo bootstrap profile metadata (`lite`/`standard`/`full`).
 //! - `config_manager`: Categorized user & `/etc` config catalog, LCS unified diff, syntax checks,
 //!   backup/undo manager, and staged Polkit `/etc` writer.
 //! - `health_audit`: 7-layer read-only system health audit and transactional Factory Defaults reset.
@@ -17,6 +18,7 @@
 //! backward-compatible `pub use` / `pub(crate) use` re-export surface so external crates need
 //! zero import changes. Each submodule isolates its own failures and unit tests.
 
+pub mod bootstrap_tier;
 pub mod config_manager;
 pub mod gaming_and_affinity;
 pub mod health_audit;
@@ -235,6 +237,10 @@ pub use gaming_and_affinity::{
     probe_scx_and_gamemode, read_waydroid_effective_cpuset, render_mangohud_config,
     set_cpu_affinity_pref, set_gpu_app_routing_pref, terminate_user_process,
     update_waydroid_lxc_cpuset_text, waydroid_subapp_android_package,
+};
+pub use bootstrap_tier::{
+    BOOTSTRAP_PROFILE_FILENAME, BootstrapProfileRecord, BootstrapProfileTier,
+    load_bootstrap_profile,
 };
 pub use health_audit::{
     AuditSeverity, FactoryResetOutcome, HealthAuditItem, SystemHealthAuditReport,
