@@ -5,6 +5,14 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Phase 2 Modularization (Track 1 — Sub-Wave M1)
+- **Decomposed 4 top `>1,900`-line `niridesk-sys` monoliths verbatim into 25 cohesive submodules** (zero public API or behavior change; every `mod.rs <= 107` LoC, every leaf module `<= 596` LoC, each file carries a `//!` identity header):
+  - `system_ops/kdl_and_prefs/` (7 files: `mod.rs`, `kdl_helpers.rs`, `gestures_overview_kdl.rs`, `input_kdl.rs`, `desktop_kdl.rs`, `prefs_and_tz.rs`, `tests.rs`)
+  - `system_ops/gaming_and_affinity/` (6 files: `mod.rs`, `proc_sampler.rs`, `cpu_gpu_affinity.rs`, `waydroid_scx.rs`, `mangohud.rs`, `tests.rs`)
+  - `timers_smart/` (6 files: `mod.rs`, `timers_parse.rs`, `timers_ctrl.rs`, `smart_nvme.rs`, `fstab.rs`, `tests.rs`)
+  - `flatpak_containers/` (6 files: `mod.rs`, `common.rs`, `flatpak.rs`, `containers.rs`, `waydroid.rs`, `tests.rs`)
+- Verified `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings), `./check.sh --config && ./check.sh --tests` exit 0 (`SUITES=39 TOTAL_PASSED=1032 TOTAL_FAILED=0 TOTAL_IGNORED=0`), and 8/8 `--self-test` green (`niridesk-studio`: `max_domain_min_w=706 <= 728`, `zh/en=11,552`, `jump_cards_audited=108`).
+
 ### All-in-One OS Convergence (Wave E)
 - **Modular OS convergence backends (`niridesk-sys::os_convergence/`, 8 submodules, zero new Cargo crates)**:
   - `snapper_coredump.rs`: Snapper/Btrfs config discovery, CSV & `status` diff parsing, protected-path restore guards (blocks `/etc/{shadow,gshadow,passwd,sudoers,crypttab}` and `/etc/sudoers.d/*`), Polkit `undochange`/`cleanup`, zero-subprocess `/var/lib/systemd/coredump` scanner, sanitized `coredumpctl info` (`/home/<user>` redaction), and Polkit vacuum.

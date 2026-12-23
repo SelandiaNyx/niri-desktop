@@ -51,8 +51,8 @@
 - **单次 Vulkan Swapchain 重建延迟注记**：
   - Chaos Monkey 逐 RPC 画像中常规切换延迟均在 `0.9–4.1 ms`；唯一超过 `50 ms` 的偶发单次峰值发生在 `DesktopMode(eco)` 重建刚被 `unrealize` 的 `niridesk-osd` Vulkan swapchain 时（高 GPU 背景负载下可达 `~80 ms`），属首次重映射驱动分配耗时而非主循环泄漏。
 - **Rule 3 模块化进度与存量大文件“只拆不增”纪律**：
-  - Wave A（A-1..A-3）、Wave B（`f2b2814`）、Wave C-1..3（`f2a0060` / `3e38bf1` / `81b6dbc`）、Wave D（`b480aee`）与 **Wave E（`os_convergence/` 6 大底层后端 + 6 张 Studio 收敛卡片 + Omni-Ray/深跳转/压测全对齐）** 均已全量闭环完成。
-  - 其余 `1,001–1,881` 行存量 `.rs` 模块（如 `shell/daemon/ui_events.rs`、`studio/style.rs`、`wallpaperd/daemon.rs`、`sys/system_ops/{gaming_and_affinity,kdl_and_prefs}.rs` 等）在后续 Wave B–E 触及时严格遵循“只拆不增”。
+  - Wave A（A-1..A-3）、Wave B（`f2b2814`）、Wave C-1..3（`f2a0060` / `3e38bf1` / `81b6dbc`）、Wave D（`b480aee`）与 **Wave E（`e30ad65`：`os_convergence/` 6 大底层后端 + 6 张 Studio 收敛卡片 + Omni-Ray/深跳转/压测全对齐）** 均已全量闭环完成。
+  - **Track 1 二期深度模块化（M1）**：已无损拆分 `niridesk-sys` 中 4 个 `>1,900` 行存量巨文件（`system_ops/kdl_and_prefs/`、`system_ops/gaming_and_affinity/`、`timers_smart/`、`flatpak_containers/`，25 个子模块，全部 `mod.rs <= 107` 行、叶模块 `<= 596` 行），其余存量大文件继续按波次清零。
 
 ---
 

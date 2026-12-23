@@ -1,0 +1,261 @@
+//! Unit tests for `system_ops::gaming_and_affinity` (process sampler, MangoHud presets,
+//! CPU topology classifier, affinity persistence, and Waydroid LXC cpuset editor).
+
+use std::env;
+use std::fs;
+
+use super::proc_sampler::parse_proc_stat_fields;
+use super::*;
+
+#[test]
+fn proc_sampler_and_terminate_user_process_enforce_guards() {
+    let mut sampler = ProcessSampler::new();
+    let (top_cpu, top_rss) = sampler.sample_top_processes(10);
+    assert!(!top_cpu.is_empty());
+    assert!(!top_rss.is_empty());
+
+    // Refuses PID 1 and self PID
+    assert!(terminate_user_process(1, false).is_err());
+    assert!(terminate_user_process(std::process::id() as i32, false).is_err());
+
+    let all_procs = sampler.sample_all_processes();
+    assert!(all_procs.len() >= top_cpu.len());
+    let self_pid = std::process::id() as i32;
+    let me = all_procs
+        .iter()
+        .find(|p| p.pid == self_pid)
+        .expect("self process must appear in live sample");
+    assert!(me.ppid > 0, "expected parsed PPid > 0");
+    assert!(me.owned_by_current_user);
+    assert!(me.effective_mem_kib() > 0);
+
+    let stat_sample = "9876 (Web Content (GPU) 1) S 1000 9876 9876 0 -1 4194304 100 0 0 0 120 45 0 0 15 -5 12 0 123456 99999\n";
+    let (comm, ppid, ticks, start) = parse_proc_stat_fields(stat_sample).unwrap();
+    assert_eq!(comm, "Web Content (GPU) 1");
+    assert_eq!(ppid, 1000);
+    assert_eq!(ticks, 165);
+    assert_eq!(start, 123456);
+
+    let smaps = "563eb740c000-7ffec1097000 ---p 00000000 00:00 0 [rollup]\nRss: 2556 kB\nPss: 362 kB\nPss_Dirty: 124 kB\n";
+    assert_eq!(parse_proc_smaps_rollup_pss_kib(smaps), Some(362));
+    assert_eq!(parse_proc_smaps_rollup_pss_kib("Rss: 2556 kB\n"), None);
+}
+
+#[test]
+fn mangohud_four_presets_roundtrip_and_preserve_custom_overrides() {
+    let tmp = env::temp_dir().join(format!("niridesk-mangohud-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let conf_path = tmp.join("MangoHud/MangoHud.conf");
+    fs::create_dir_all(conf_path.parent().unwrap()).unwrap();
+
+    // Seed a legacy unmanaged Horizontal config with custom fps_limit & hotkey overrides
+    let legacy = "\
+# Managed by NiriDesk Control Center (Display Style Only)
+horizontal
+horizontal_stretch=0
+fps
+frametime=1
+gpu_stats
+pci_dev=0000:0a:00.0
+position=top-right
+fps_limit=158
+toggle_hud=Shift_R+F12
+";
+    fs::write(&conf_path, legacy).unwrap();
+
+    let probed = probe_mangohud_status_at(&conf_path);
+    assert!(probed.config_exists);
+    assert_eq!(probed.active_preset, MangoHudPreset::Horizontal);
+    assert_eq!(probed.position, MangoHudPosition::TopRight);
+    assert_eq!(probed.pci_dev.as_deref(), Some("0000:0a:00.0"));
+
+    // Switch through all 4 presets and verify roundtrip detection + preserved overrides
+    for (preset, pos, expected_tokens) in [
+        (
+            MangoHudPreset::Minimal,
+            MangoHudPosition::TopLeft,
+            &["preset=minimal", "fps_only", "cpu_stats=0", "gpu_stats=0"][..],
+        ),
+        (
+            MangoHudPreset::Horizontal,
+            MangoHudPosition::TopRight,
+            &["preset=horizontal", "horizontal", "gpu_core_clock", "vram"][..],
+        ),
+        (
+            MangoHudPreset::Detailed,
+            MangoHudPosition::BottomLeft,
+            &["preset=detailed", "frame_timing", "fps_metrics=avg,0.01", "vulkan_driver"][..],
+        ),
+        (
+            MangoHudPreset::Full,
+            MangoHudPosition::BottomRight,
+            &["preset=full", "full", "core_load", "histogram", "procmem", "io_read"][..],
+        ),
+    ] {
+        let applied = apply_mangohud_preset_at(&conf_path, preset, pos, None).unwrap();
+        assert_eq!(applied.active_preset, preset);
+        assert_eq!(applied.position, pos);
+        assert_eq!(applied.pci_dev.as_deref(), Some("0000:0a:00.0"));
+
+        let raw = fs::read_to_string(&conf_path).unwrap();
+        for tok in expected_tokens {
+            assert!(raw.contains(tok), "missing '{tok}' in {preset:?}:\n{raw}");
+        }
+        assert!(raw.contains("pci_dev=0000:0a:00.0"));
+        assert!(raw.contains("fps_limit=158"));
+        assert!(raw.contains("toggle_hud=Shift_R+F12"));
+
+        let re_probed = probe_mangohud_status_at(&conf_path);
+        assert_eq!(re_probed.active_preset, preset);
+        assert_eq!(re_probed.position, pos);
+        assert_eq!(re_probed.pci_dev.as_deref(), Some("0000:0a:00.0"));
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cpu_topology_classifies_p_e_and_hyperthreads_across_architectures() {
+    assert_eq!(
+        parse_linux_cpulist("0-3,8,10-12"),
+        vec![0, 1, 2, 3, 8, 10, 11, 12]
+    );
+    assert_eq!(format_linux_cpulist(&[0, 1, 2, 3, 8, 10, 11, 12]), "0-3,8,10-12");
+
+    // 1. Arrow Lake (8 P-Cores + 16 E-Cores, no HT)
+    let mut arrow_samples = Vec::new();
+    for id in 0..8 {
+        arrow_samples.push(RawCpuTopologySample {
+            cpu_id: id,
+            physical_core_id: id * 4,
+            thread_siblings: vec![id],
+            max_freq_khz: Some(5_600_000),
+            online: true,
+        });
+    }
+    for id in 8..24 {
+        arrow_samples.push(RawCpuTopologySample {
+            cpu_id: id,
+            physical_core_id: id,
+            thread_siblings: vec![id],
+            max_freq_khz: Some(5_000_000),
+            online: true,
+        });
+    }
+    let arrow = classify_cpu_topology_entries(
+        "Intel Core Ultra 7 270K Plus".into(),
+        arrow_samples,
+        &(0..8).collect::<Vec<_>>(),
+        &(8..24).collect::<Vec<_>>(),
+    );
+    assert!(arrow.is_hybrid);
+    assert!(!arrow.has_smt);
+    assert_eq!(arrow.p_core_ids, (0..8).collect::<Vec<_>>());
+    assert_eq!(arrow.e_core_ids, (8..24).collect::<Vec<_>>());
+    assert!(arrow.ht_thread_ids.is_empty());
+
+    // 2. Raptor Lake (4P/8T with P-core Hyper-Threading + 4E)
+    let mut raptor_samples = Vec::new();
+    for p in 0..4_u32 {
+        let primary = p * 2;
+        let ht = primary + 1;
+        raptor_samples.push(RawCpuTopologySample {
+            cpu_id: primary,
+            physical_core_id: p,
+            thread_siblings: vec![primary, ht],
+            max_freq_khz: Some(5_800_000),
+            online: true,
+        });
+        raptor_samples.push(RawCpuTopologySample {
+            cpu_id: ht,
+            physical_core_id: p,
+            thread_siblings: vec![primary, ht],
+            max_freq_khz: Some(5_800_000),
+            online: true,
+        });
+    }
+    for e in 8..12_u32 {
+        raptor_samples.push(RawCpuTopologySample {
+            cpu_id: e,
+            physical_core_id: e,
+            thread_siblings: vec![e],
+            max_freq_khz: Some(4_300_000),
+            online: true,
+        });
+    }
+    let raptor = classify_cpu_topology_entries(
+        "Intel Core i7-14700K".into(),
+        raptor_samples,
+        &(0..8).collect::<Vec<_>>(),
+        &(8..12).collect::<Vec<_>>(),
+    );
+    assert!(raptor.is_hybrid);
+    assert!(raptor.has_smt);
+    assert_eq!(raptor.p_core_ids, vec![0, 2, 4, 6]);
+    assert_eq!(raptor.ht_thread_ids, vec![1, 3, 5, 7]);
+    assert_eq!(raptor.e_core_ids, vec![8, 9, 10, 11]);
+    assert_eq!(raptor.physical_core_ids(), vec![0, 2, 4, 6, 8, 9, 10, 11]);
+    assert_eq!(raptor.p_cores_with_ht_ids(), vec![0, 1, 2, 3, 4, 5, 6, 7]);
+
+    // 3. Homogeneous SMT CPU (e.g. Ryzen 4C/8T)
+    let mut ryzen_samples = Vec::new();
+    for c in 0..4_u32 {
+        ryzen_samples.push(RawCpuTopologySample {
+            cpu_id: c,
+            physical_core_id: c,
+            thread_siblings: vec![c, c + 4],
+            max_freq_khz: Some(5_050_000),
+            online: true,
+        });
+        ryzen_samples.push(RawCpuTopologySample {
+            cpu_id: c + 4,
+            physical_core_id: c,
+            thread_siblings: vec![c, c + 4],
+            max_freq_khz: Some(5_050_000),
+            online: true,
+        });
+    }
+    let ryzen = classify_cpu_topology_entries("AMD Ryzen".into(), ryzen_samples, &[], &[]);
+    assert!(!ryzen.is_hybrid);
+    assert!(ryzen.has_smt);
+    assert_eq!(ryzen.p_core_ids, vec![0, 1, 2, 3]);
+    assert!(ryzen.e_core_ids.is_empty());
+    assert_eq!(ryzen.ht_thread_ids, vec![4, 5, 6, 7]);
+
+    // 4. Live host detection + cpu_affinity_prefs.json persistence roundtrip
+    let host = detect_cpu_topology();
+    assert!(!host.all_online_ids.is_empty());
+    assert!(!host.p_core_ids.is_empty());
+
+    let tmp = env::temp_dir().join(format!("niridesk-cpu-aff-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    set_cpu_affinity_pref(&tmp, "steam.desktop", Some(&[0, 1, 2, 3])).unwrap();
+    let loaded = load_cpu_affinity_prefs(&tmp);
+    assert_eq!(loaded.get("steam.desktop"), Some(&vec![0, 1, 2, 3]));
+    set_cpu_affinity_pref(&tmp, "steam.desktop", None).unwrap();
+    assert!(!load_cpu_affinity_prefs(&tmp).contains_key("steam.desktop"));
+    let _ = fs::remove_dir_all(&tmp);
+
+    // 5. Waydroid container & Android sub-app classifiers + LXC cpuset config editor
+    assert!(is_waydroid_container_desktop_id("Waydroid.desktop"));
+    assert!(is_waydroid_container_desktop_id("waydroid.desktop"));
+    assert!(!is_waydroid_container_desktop_id(
+        "waydroid.com.bilibili.azurlane.desktop"
+    ));
+    assert_eq!(
+        waydroid_subapp_android_package("waydroid.com.bilibili.azurlane.desktop").as_deref(),
+        Some("com.bilibili.azurlane")
+    );
+    assert_eq!(waydroid_subapp_android_package("Waydroid.desktop"), None);
+
+    let base_lxc = "lxc.uts.name = waydroid\nlxc.init.cmd = /init\n";
+    let pinned = update_waydroid_lxc_cpuset_text(base_lxc, "8-23");
+    assert!(pinned.contains("lxc.cgroup2.cpuset.cpus = 8-23\n"));
+    let updated = update_waydroid_lxc_cpuset_text(&pinned, "0-7");
+    assert!(!updated.contains("8-23"));
+    assert!(updated.contains("lxc.cgroup2.cpuset.cpus = 0-7\n"));
+    let cleared = update_waydroid_lxc_cpuset_text(&updated, "");
+    assert!(!cleared.contains("lxc.cgroup2.cpuset.cpus"));
+    assert!(cleared.contains("lxc.init.cmd = /init"));
+}

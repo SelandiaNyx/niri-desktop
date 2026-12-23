@@ -1,0 +1,434 @@
+//! Zero-spawn `/proc` process & DRM GPU task sampler and safe user-process termination.
+//!
+//! - **What this file owns**: [`ProcessEntry`], [`ProcessSampler`], `/proc/<pid>/*` readers,
+//!   [`parse_proc_smaps_rollup_pss_kib`], and [`terminate_user_process`].
+//! - **Explicitly does NOT own**: CPU/GPU affinity (`cpu_gpu_affinity.rs`) or `nice`/`SIGSTOP`
+//!   (`process_ctrl.rs`).
+//! - **Safety invariant**: `terminate_user_process` refuses PID `<= 1`, self-PID, and cross-UID targets.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+
+use crate::system_ops::SystemOpsError;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProcessEntry {
+    pub pid: i32,
+    #[serde(default)]
+    pub ppid: i32,
+    pub uid: u32,
+    pub owned_by_current_user: bool,
+    pub name: String,
+    pub cmdline: String,
+    pub cpu_percent: f32,
+    pub rss_kib: u64,
+    /// Kernel proportional set size (PSS) from `/proc/<pid>/smaps_rollup` when readable
+    /// (user-owned non-kernel processes). `None` for kernel threads or processes belonging
+    /// to other UIDs where Linux denies unprivileged `smaps_rollup` access.
+    #[serde(default)]
+    pub pss_kib: Option<u64>,
+    /// Primary cgroup v2 path (`0::<path>`) or hybrid fallback from `/proc/<pid>/cgroup`.
+    #[serde(default)]
+    pub cgroup_path: String,
+    pub uses_drm_gpu: bool,
+}
+
+impl ProcessEntry {
+    /// True physical memory footprint for aggregation: kernel PSS when available (proportional
+    /// share of shared libraries/COW pages so summing a multi-process app group never double-counts
+    /// 2–3×), gracefully falling back to `rss_kib` for privileged or kernel processes.
+    pub const fn effective_mem_kib(&self) -> u64 {
+        match self.pss_kib {
+            Some(pss) => pss,
+            None => self.rss_kib,
+        }
+    }
+}
+
+/// Zero-spawn `/proc/<pid>/{stat,status,cmdline,fd}` top CPU & RSS process sampler
+/// with `(start_time_ticks, cpu_ticks)` PID-reuse protection and reusable scratch buffers.
+pub struct ProcessSampler {
+    prev_proc_ticks: HashMap<i32, (u64, u64)>,
+    prev_sampled_at: Option<Instant>,
+    clk_tck: f64,
+}
+
+impl Default for ProcessSampler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProcessSampler {
+    pub fn new() -> Self {
+        // SAFETY: `sysconf(_SC_CLK_TCK)` is thread-safe and takes no pointers.
+        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        let clk_tck = if hz > 0 { hz as f64 } else { 100.0 };
+        let mut s = Self {
+            prev_proc_ticks: HashMap::new(),
+            prev_sampled_at: None,
+            clk_tck,
+        };
+        s.seed_proc_ticks();
+        s
+    }
+
+    /// Lightweight startup seed reading only `/proc/<pid>/stat` so the first real sample
+    /// computes accurate CPU% deltas without paying `smaps_rollup`/`fd` cost twice.
+    fn seed_proc_ticks(&mut self) {
+        let now = Instant::now();
+        let mut ticks = HashMap::with_capacity(256);
+        let mut stat_buf = String::with_capacity(512);
+        let mut scratch_path = PathBuf::with_capacity(64);
+        if let Ok(dir) = fs::read_dir("/proc") {
+            for item in dir.flatten() {
+                let fname = item.file_name();
+                let Some(pid_str) = fname.to_str() else {
+                    continue;
+                };
+                let Ok(pid) = pid_str.parse::<i32>() else {
+                    continue;
+                };
+                if pid <= 0 {
+                    continue;
+                }
+                scratch_path.clear();
+                scratch_path.push(item.path());
+                scratch_path.push("stat");
+                if let Some((_, _, proc_ticks, start_ticks)) =
+                    read_proc_stat_with_buf(&scratch_path, &mut stat_buf)
+                {
+                    ticks.insert(pid, (start_ticks, proc_ticks));
+                }
+            }
+        }
+        self.prev_proc_ticks = ticks;
+        self.prev_sampled_at = Some(now);
+    }
+
+    /// Sample ALL live processes directly from `/proc`, sorted by `cpu_percent DESC`,
+    /// then `effective_mem_kib DESC`, then `pid ASC`.
+    pub fn sample_all_processes(&mut self) -> Vec<ProcessEntry> {
+        let mut entries = self.collect_all_processes();
+        entries.sort_unstable_by(|a, b| {
+            b.cpu_percent
+                .partial_cmp(&a.cpu_percent)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.effective_mem_kib().cmp(&a.effective_mem_kib()))
+                .then_with(|| a.pid.cmp(&b.pid))
+        });
+        entries
+    }
+
+    /// Sample live processes directly from `/proc`, returning `(top_by_cpu, top_by_mem)`.
+    pub fn sample_top_processes(&mut self, limit: usize) -> (Vec<ProcessEntry>, Vec<ProcessEntry>) {
+        let mut entries = self.collect_all_processes();
+
+        let mut cpu_order: Vec<usize> = (0..entries.len()).collect();
+        cpu_order.sort_unstable_by(|&a, &b| {
+            entries[b]
+                .cpu_percent
+                .partial_cmp(&entries[a].cpu_percent)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    entries[b]
+                        .effective_mem_kib()
+                        .cmp(&entries[a].effective_mem_kib())
+                })
+        });
+        let by_cpu: Vec<ProcessEntry> = cpu_order
+            .into_iter()
+            .take(limit)
+            .map(|idx| entries[idx].clone())
+            .collect();
+
+        entries.sort_unstable_by(|a, b| {
+            b.effective_mem_kib()
+                .cmp(&a.effective_mem_kib())
+                .then_with(|| a.pid.cmp(&b.pid))
+        });
+        entries.truncate(limit);
+
+        (by_cpu, entries)
+    }
+
+    fn collect_all_processes(&mut self) -> Vec<ProcessEntry> {
+        // SAFETY: `getuid()` is thread-safe and infallible.
+        let current_uid = unsafe { libc::getuid() };
+        let now = Instant::now();
+        let dt_secs = self
+            .prev_sampled_at
+            .map(|prev| now.saturating_duration_since(prev).as_secs_f64())
+            .unwrap_or(0.0);
+
+        let mut next_ticks = HashMap::with_capacity(self.prev_proc_ticks.len().max(64));
+        let mut entries = Vec::with_capacity(256);
+        let mut stat_buf = String::with_capacity(512);
+        let mut status_buf = String::with_capacity(1536);
+        let mut smaps_buf = String::with_capacity(1024);
+        let mut cgroup_buf = String::with_capacity(256);
+        let mut cmd_buf = Vec::with_capacity(512);
+        let mut scratch_path = PathBuf::with_capacity(64);
+
+        if let Ok(dir) = fs::read_dir("/proc") {
+            for item in dir.flatten() {
+                let fname = item.file_name();
+                let Some(pid_str) = fname.to_str() else {
+                    continue;
+                };
+                let Ok(pid) = pid_str.parse::<i32>() else {
+                    continue;
+                };
+                if pid <= 0 {
+                    continue;
+                }
+                let proc_dir = item.path();
+
+                scratch_path.clear();
+                scratch_path.push(&proc_dir);
+                scratch_path.push("stat");
+                let Some((comm, ppid, proc_ticks, start_ticks)) =
+                    read_proc_stat_with_buf(&scratch_path, &mut stat_buf)
+                else {
+                    continue;
+                };
+
+                scratch_path.clear();
+                scratch_path.push(&proc_dir);
+                scratch_path.push("status");
+                let Some((uid, rss_kib)) =
+                    read_proc_status_with_buf(&scratch_path, &mut status_buf)
+                else {
+                    continue;
+                };
+
+                next_ticks.insert(pid, (start_ticks, proc_ticks));
+                let cpu_percent = if dt_secs >= 0.02
+                    && let Some(&(prev_start, prev_t)) = self.prev_proc_ticks.get(&pid)
+                    && prev_start == start_ticks
+                    && proc_ticks >= prev_t
+                {
+                    let delta_cpu_secs = ((proc_ticks - prev_t) as f64) / self.clk_tck;
+                    ((delta_cpu_secs / dt_secs) * 100.0) as f32
+                } else {
+                    0.0
+                };
+
+                scratch_path.clear();
+                scratch_path.push(&proc_dir);
+                scratch_path.push("cmdline");
+                let cmdline = read_proc_cmdline_with_buf(&scratch_path, &mut cmd_buf)
+                    .unwrap_or_else(|| comm.clone());
+
+                scratch_path.clear();
+                scratch_path.push(&proc_dir);
+                scratch_path.push("cgroup");
+                let cgroup_path = read_proc_cgroup_with_buf(&scratch_path, &mut cgroup_buf);
+
+                let owned = uid == current_uid;
+                let pss_kib = if owned && rss_kib > 0 {
+                    scratch_path.clear();
+                    scratch_path.push(&proc_dir);
+                    scratch_path.push("smaps_rollup");
+                    read_proc_smaps_rollup_pss_with_buf(&scratch_path, &mut smaps_buf)
+                } else {
+                    None
+                };
+
+                let uses_drm_gpu = if owned {
+                    scratch_path.clear();
+                    scratch_path.push(&proc_dir);
+                    scratch_path.push("fd");
+                    check_proc_uses_drm(&scratch_path)
+                } else {
+                    false
+                };
+
+                entries.push(ProcessEntry {
+                    pid,
+                    ppid,
+                    uid,
+                    owned_by_current_user: owned,
+                    name: comm,
+                    cmdline,
+                    cpu_percent,
+                    rss_kib,
+                    pss_kib,
+                    cgroup_path,
+                    uses_drm_gpu,
+                });
+            }
+        }
+
+        self.prev_proc_ticks = next_ticks;
+        self.prev_sampled_at = Some(now);
+        entries
+    }
+}
+
+fn read_proc_stat_with_buf(
+    stat_path: &Path,
+    buf: &mut String,
+) -> Option<(String, i32, u64, u64)> {
+    use std::io::Read;
+
+    buf.clear();
+    fs::File::open(stat_path).ok()?.read_to_string(buf).ok()?;
+    parse_proc_stat_fields(buf)
+}
+
+pub(super) fn parse_proc_stat_fields(raw: &str) -> Option<(String, i32, u64, u64)> {
+    let open = raw.find('(')?;
+    let (comm_and_before, after_paren) = raw.rsplit_once(") ")?;
+    let comm = comm_and_before[open + 1..].to_string();
+    let mut fields = after_paren.split_whitespace();
+    // Fields after `) `: 0=state (#3), 1=ppid (#4), ..., 11=utime (#14), 12=stime (#15), ..., 19=starttime (#22)
+    let ppid: i32 = fields.nth(1)?.parse().ok()?;
+    let utime: u64 = fields.nth(9)?.parse().ok()?;
+    let stime: u64 = fields.next()?.parse().ok()?;
+    let starttime: u64 = fields.nth(6)?.parse().ok()?;
+    Some((comm, ppid, utime.saturating_add(stime), starttime))
+}
+
+fn read_proc_cgroup_with_buf(cgroup_path: &Path, buf: &mut String) -> String {
+    use std::io::Read;
+
+    buf.clear();
+    let Ok(file) = fs::File::open(cgroup_path) else {
+        return String::new();
+    };
+    if file.take(2048).read_to_string(buf).is_err() {
+        return String::new();
+    }
+    crate::process_ctrl::parse_proc_cgroup_path(buf)
+}
+
+/// Parse kernel `Pss:` (in KiB) from `/proc/<pid>/smaps_rollup` output.
+pub fn parse_proc_smaps_rollup_pss_kib(raw: &str) -> Option<u64> {
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("Pss:") {
+            return rest.split_whitespace().next()?.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+fn read_proc_smaps_rollup_pss_with_buf(smaps_path: &Path, buf: &mut String) -> Option<u64> {
+    use std::io::Read;
+
+    buf.clear();
+    fs::File::open(smaps_path)
+        .ok()?
+        .take(2048)
+        .read_to_string(buf)
+        .ok()?;
+    parse_proc_smaps_rollup_pss_kib(buf)
+}
+
+fn read_proc_status_with_buf(status_path: &Path, buf: &mut String) -> Option<(u32, u64)> {
+    use std::io::Read;
+
+    buf.clear();
+    fs::File::open(status_path).ok()?.read_to_string(buf).ok()?;
+    let mut uid = None;
+    let mut rss_kib = 0_u64;
+    let mut saw_rss = false;
+    for line in buf.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            uid = rest.split_whitespace().next()?.parse::<u32>().ok();
+        } else if let Some(rest) = line.strip_prefix("VmRSS:") {
+            rss_kib = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            saw_rss = true;
+        }
+        if uid.is_some() && saw_rss {
+            break;
+        }
+    }
+    Some((uid?, rss_kib))
+}
+
+fn read_proc_status_uid_and_rss(proc_dir: &Path) -> Option<(u32, u64)> {
+    let mut buf = String::with_capacity(1024);
+    read_proc_status_with_buf(&proc_dir.join("status"), &mut buf)
+}
+
+fn read_proc_cmdline_with_buf(cmdline_path: &Path, buf: &mut Vec<u8>) -> Option<String> {
+    use std::io::Read;
+
+    buf.clear();
+    fs::File::open(cmdline_path)
+        .ok()?
+        .take(4096)
+        .read_to_end(buf)
+        .ok()?;
+    if buf.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = buf
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .take(8)
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
+}
+
+fn check_proc_uses_drm(fd_dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(fd_dir) else {
+        return false;
+    };
+    for entry in entries.flatten().take(128) {
+        if let Ok(target) = fs::read_link(entry.path())
+            && target.starts_with("/dev/dri")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Safely send `SIGTERM` or `SIGKILL` to `pid` ONLY if `pid > 1`, `pid != self`, and owned by the current UID.
+pub fn terminate_user_process(pid: i32, force_sigkill: bool) -> Result<(), SystemOpsError> {
+    if pid <= 1 || (pid as u32) == std::process::id() {
+        return Err(SystemOpsError::PermissionDenied(format!(
+            "refusing to signal protected PID {pid}"
+        )));
+    }
+    let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+    let Some((target_uid, _)) = read_proc_status_uid_and_rss(&proc_dir) else {
+        return Err(SystemOpsError::Validation(format!(
+            "process {pid} no longer exists"
+        )));
+    };
+    // SAFETY: `getuid()` is thread-safe and infallible.
+    let current_uid = unsafe { libc::getuid() };
+    if target_uid != current_uid {
+        return Err(SystemOpsError::PermissionDenied(format!(
+            "process {pid} belongs to UID {target_uid}, not current UID {current_uid}"
+        )));
+    }
+
+    let sig = if force_sigkill {
+        libc::SIGKILL
+    } else {
+        libc::SIGTERM
+    };
+    // SAFETY: Verified `pid > 1`, `pid != self`, and owned by `current_uid`.
+    let rc = unsafe { libc::kill(pid, sig) };
+    if rc < 0 {
+        return Err(SystemOpsError::Io(std::io::Error::last_os_error()));
+    }
+    Ok(())
+}
