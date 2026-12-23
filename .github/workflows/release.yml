@@ -34,7 +34,7 @@ jobs:
         run: |
           pacman -Syu --noconfirm --needed \
             git rust niri zstd gnupg pacman-contrib \
-            gtk4 gtk4-layer-shell libadwaita pango cairo librsvg libxkbcommon \
+            gtk4 gtk4-layer-shell libadwaita pango cairo gdk-pixbuf2 librsvg libxkbcommon \
             libpng libjpeg-turbo libwebp \
             sqlite pam libpulse polkit mpv
 
@@ -76,7 +76,9 @@ jobs:
             ! readelf -d "$path" | grep -qi libddcutil
             ! ldd "$path" | grep -qi libddcutil
           done
-          ! ldd ./target/release/niridesk-stage | grep -Ei 'libgtk-4|libgdk-4|libadwaita|libmpv|libglycin|libgdk_pixbuf'
+          ! ldd ./target/release/niridesk-stage | grep -Ei 'libgtk-4|libgdk-4|libadwaita|libmpv|libglycin|libgdk_pixbuf|libcairo|libpango'
+          ! ldd ./target/release/niridesk-lock | grep -Ei 'libgtk-4|libgdk-4|libadwaita'
+          ! ldd ./target/release/niridesk-greeter | grep -Ei 'libgtk-4|libgdk-4|libadwaita'
           ./target/release/niridesk-lock --self-test
           ./target/release/niridesk-shell --self-test
           ./target/release/niridesk-wallpaperd --self-test

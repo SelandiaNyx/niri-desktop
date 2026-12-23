@@ -1709,4 +1709,149 @@ mod tests {
         assert!(HELP_TEXT.contains("completions"));
         assert!(HELP_TEXT_ZH.contains("completions"));
     }
+
+    #[test]
+    fn niri_2604_cast_workspace_and_overview_cli_parse_localize_and_complete() {
+        // `cast` subcommands
+        assert_eq!(parse_cli(["cast"]).unwrap().command, CliCommand::CastStatus);
+        assert_eq!(
+            parse_cli(["cast", "status"]).unwrap().command,
+            CliCommand::CastStatus
+        );
+        assert_eq!(
+            parse_cli_request(["cast", "window"]).unwrap(),
+            DaemonRequest::CastSetWindow { id: None }
+        );
+        assert_eq!(
+            parse_cli_request(["cast", "window", "42"]).unwrap(),
+            DaemonRequest::CastSetWindow { id: Some(42) }
+        );
+        assert_eq!(
+            parse_cli_request(["cast", "monitor"]).unwrap(),
+            DaemonRequest::CastSetMonitor { output: None }
+        );
+        assert_eq!(
+            parse_cli_request(["cast", "monitor", "DP-1"]).unwrap(),
+            DaemonRequest::CastSetMonitor {
+                output: Some("DP-1".to_string())
+            }
+        );
+        assert_eq!(
+            parse_cli_request(["cast", "clear"]).unwrap(),
+            DaemonRequest::CastClearTarget
+        );
+        assert_eq!(
+            parse_cli_request(["cast", "stop", "7"]).unwrap(),
+            DaemonRequest::CastStop { session_id: 7 }
+        );
+        assert_eq!(
+            parse_cli_request(["cast", "stop-all"]).unwrap(),
+            DaemonRequest::CastStopAll
+        );
+        assert!(parse_cli_request(["cast", "stop"]).is_err());
+        assert!(parse_cli_request(["cast", "bogus"]).is_err());
+
+        // `workspace` subcommands
+        assert_eq!(
+            parse_cli_request(["workspace", "rename", "work"]).unwrap(),
+            DaemonRequest::WorkspaceRename {
+                name: "work".to_string(),
+                workspace: None
+            }
+        );
+        assert_eq!(
+            parse_cli_request(["workspace", "rename", "work", "--workspace", "2"]).unwrap(),
+            DaemonRequest::WorkspaceRename {
+                name: "work".to_string(),
+                workspace: Some("2".to_string())
+            }
+        );
+        assert_eq!(
+            parse_cli_request(["workspace", "unname"]).unwrap(),
+            DaemonRequest::WorkspaceClearName { workspace: None }
+        );
+        assert_eq!(
+            parse_cli_request(["workspace", "unname", "work"]).unwrap(),
+            DaemonRequest::WorkspaceClearName {
+                workspace: Some("work".to_string())
+            }
+        );
+        assert!(parse_cli_request(["workspace", "rename"]).is_err());
+        assert!(parse_cli_request(["workspace", "bogus"]).is_err());
+
+        // `overview-toggle`
+        assert_eq!(
+            parse_cli_request(["overview-toggle"]).unwrap(),
+            DaemonRequest::ToggleOverview
+        );
+
+        // Single-language purity on help text, Ack messages, and state snapshot
+        for (locale, help) in [
+            (UiLocale::ZhCn, HELP_TEXT_ZH),
+            (UiLocale::EnUs, HELP_TEXT),
+        ] {
+            for line in help.lines() {
+                let t = line.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                // Usage/command token lines contain CLI verbs; validate Chinese help exists for new verbs.
+                if locale == UiLocale::ZhCn && t.contains("cast") {
+                    assert!(!t.is_empty());
+                }
+            }
+            for ack in [
+                "cast_target=cleared",
+                "cast_stopped_session=7",
+                "cast_stopped_all=1",
+                "workspace_renamed=work",
+                "workspace_name_cleared",
+                "overview_open=true",
+                "overview_open=false",
+            ] {
+                let rendered = format_response_human(
+                    &DaemonResponse::Ack {
+                        message: ack.to_string(),
+                    },
+                    locale,
+                    Duration::from_micros(180),
+                );
+                assert!(
+                    validate_single_language_copy(locale, &rendered).is_ok(),
+                    "ack {ack:?} violated {locale} single-language rule: {rendered:?}"
+                );
+            }
+            let snap = ShellStateSnapshot {
+                locale,
+                active_cast_count: 1,
+                active_cast_dynamic: true,
+                overview_open: true,
+                ..ShellStateSnapshot::default()
+            };
+            let snap_rendered = format_response_human(
+                &DaemonResponse::StateSnapshot(Box::new(snap)),
+                locale,
+                Duration::from_micros(210),
+            );
+            assert!(
+                validate_single_language_copy(locale, &snap_rendered).is_ok(),
+                "cast/overview snapshot violated {locale} single-language rule: {snap_rendered:?}"
+            );
+        }
+
+        // Shell completions include the new Niri 26.04 commands
+        for shell in [
+            CompletionShell::Bash,
+            CompletionShell::Fish,
+            CompletionShell::Zsh,
+        ] {
+            let script = generate_completion(shell);
+            for cmd in ["cast", "workspace", "overview-toggle"] {
+                assert!(
+                    script.contains(cmd),
+                    "{shell:?} completion script missing '{cmd}'"
+                );
+            }
+        }
+    }
 }

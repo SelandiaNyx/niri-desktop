@@ -1,6 +1,6 @@
 pkgbase = niridesk-bin
 	pkgdesc = Native Rust + GTK4 Spatial Desktop Environment & All-in-One Studio for Niri (prebuilt x86_64 binaries)
-	pkgver = 0.1.0
+	pkgver = 0.2.0
 	pkgrel = 1
 	url = https://github.com/SelandiaNyx/niri-desktop
 	install = niridesk.install
@@ -9,6 +9,7 @@ pkgbase = niridesk-bin
 	depends = alacritty
 	depends = cairo
 	depends = curl
+	depends = gdk-pixbuf2
 	depends = gtk4
 	depends = gtk4-layer-shell
 	depends = libadwaita
@@ -48,7 +49,7 @@ pkgbase = niridesk-bin
 	optdepends = ffmpeg: video wallpaper thumbnail extraction
 	provides = niridesk
 	conflicts = niridesk
-	source = https://github.com/SelandiaNyx/niri-desktop/releases/download/v0.1.0/niridesk-0.1.0-x86_64.tar.zst
+	source = https://github.com/SelandiaNyx/niri-desktop/releases/download/v0.2.0/niridesk-0.2.0-x86_64.tar.zst
 	sha256sums = SKIP
 
 pkgname = niridesk-bin

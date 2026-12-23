@@ -5,7 +5,7 @@
 #   Never mutates user ~/.config/niri or /etc/greetd directly.
 
 pkgname=niridesk
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc='Native Rust + GTK4 Spatial Desktop Environment & All-in-One Studio for Niri on x86_64 Arch Linux'
 arch=('x86_64')
@@ -15,6 +15,7 @@ depends=(
   'alacritty'
   'cairo'
   'curl'
+  'gdk-pixbuf2'
   'gtk4'
   'gtk4-layer-shell'
   'libadwaita'
@@ -45,6 +46,7 @@ depends=(
 makedepends=(
   'cargo'
   'git'
+  'pkgconf'
   'rust'
 )
 optdepends=(

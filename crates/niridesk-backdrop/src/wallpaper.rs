@@ -521,4 +521,162 @@ mod tests {
             "backdrop frame must not be a uniform solid color"
         );
     }
+
+    fn surface_pixels(surface: &ImageSurface) -> Vec<u8> {
+        let mut copy =
+            ImageSurface::create(Format::Rgb24, surface.width(), surface.height()).expect("copy");
+        let cr = Context::new(&copy).expect("context");
+        cr.set_source_surface(surface, 0.0, 0.0).expect("source");
+        cr.paint().expect("paint");
+        drop(cr);
+        copy.flush();
+        copy.data().expect("pixels").to_vec()
+    }
+
+    fn synthetic_checkerboard_pixbuf(w: i32, h: i32) -> Pixbuf {
+        let stride = (w * 3) as usize;
+        let mut raw = vec![0_u8; stride * (h as usize)];
+        for y in 0..h {
+            for x in 0..w {
+                let checker = ((x / 8) + (y / 8)) % 2 == 0;
+                let off = (y as usize) * stride + (x as usize) * 3;
+                raw[off] = if checker { 220 } else { (x * 3) as u8 };
+                raw[off + 1] = if checker { (y * 3) as u8 } else { 190 };
+                raw[off + 2] = if checker { 80 } else { 230 };
+            }
+        }
+        Pixbuf::from_bytes(
+            &glib::Bytes::from_owned(raw),
+            Colorspace::Rgb,
+            false,
+            8,
+            w,
+            h,
+            stride as i32,
+        )
+    }
+
+    #[test]
+    fn headless_offscreen_render_regression_determinism_spec_delta_and_text() {
+        let pb = synthetic_checkerboard_pixbuf(64, 64);
+
+        // 1. Determinism & non-degenerate variance across Dark and Light polarities.
+        for mode in [ColorMode::Dark, ColorMode::Light] {
+            let theme = default_preset().resolve(mode, EyeCareMode::Standard, false);
+            let a = BackdropCache::build_with_pixbuf_and_spec(
+                320,
+                180,
+                1.0,
+                &theme,
+                Some(&pb),
+                BackdropGradientSpec::default(),
+            )
+            .expect("build a");
+            let b = BackdropCache::build_with_pixbuf_and_spec(
+                320,
+                180,
+                1.0,
+                &theme,
+                Some(&pb),
+                BackdropGradientSpec::default(),
+            )
+            .expect("build b");
+            let px_a = surface_pixels(a.surface());
+            let px_b = surface_pixels(b.surface());
+            assert_eq!(px_a, px_b, "identical inputs must render identically ({mode:?})");
+            let first = px_a[0];
+            assert!(
+                px_a.iter().any(|&v| v != first),
+                "wallpaper-backed backdrop must not collapse to a solid color ({mode:?})"
+            );
+            let mean: f64 = px_a.iter().map(|&v| f64::from(v)).sum::<f64>() / px_a.len() as f64;
+            assert!(
+                (4.0..=251.0).contains(&mean),
+                "backdrop luminance mean out of safe range ({mode:?}): {mean}"
+            );
+        }
+
+        // 2. Lock default vs Greeter fallback gradient spec produces intentional visual delta.
+        let dark_theme = default_preset().resolve(ColorMode::Dark, EyeCareMode::Standard, false);
+        let lock_bg = BackdropCache::build_with_pixbuf_and_spec(
+            320,
+            180,
+            1.0,
+            &dark_theme,
+            None,
+            BackdropGradientSpec::default(),
+        )
+        .expect("lock gradient");
+        let greeter_bg = BackdropCache::build_with_pixbuf_and_spec(
+            320,
+            180,
+            1.0,
+            &dark_theme,
+            None,
+            BackdropGradientSpec::GREETER,
+        )
+        .expect("greeter gradient");
+        let lock_px = surface_pixels(lock_bg.surface());
+        let greeter_px = surface_pixels(greeter_bg.surface());
+        let delta_pixels = lock_px
+            .iter()
+            .zip(greeter_px.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(
+            delta_pixels > 1000,
+            "lock default vs GREETER fallback gradient should differ meaningfully (delta={delta_pixels})"
+        );
+
+        // 3. Contrast scrim halo & Pango/Cairo centered text render visibly without Wayland.
+        let plain = ImageSurface::create(Format::Rgb24, 320, 180).expect("plain");
+        {
+            let cr = Context::new(&plain).expect("cr");
+            cr.set_source_rgb(0.12, 0.14, 0.18);
+            cr.paint().expect("paint bg");
+        }
+        let plain_px = surface_pixels(&plain);
+
+        let overlaid = ImageSurface::create(Format::Rgb24, 320, 180).expect("overlaid");
+        {
+            let cr = Context::new(&overlaid).expect("cr");
+            cr.set_source_rgb(0.12, 0.14, 0.18);
+            cr.paint().expect("paint bg");
+            crate::glass::draw_contrast_scrim_halo(
+                &cr,
+                160.0,
+                90.0,
+                90.0,
+                Rgb::new(0, 0, 0),
+                0.55,
+            )
+            .expect("scrim halo");
+            let (tw, th) = crate::text_and_badges::draw_centered_text(
+                &cr,
+                160.0,
+                70.0,
+                "12:34",
+                "sans-serif",
+                36.0,
+                pango::Weight::Semibold,
+                true,
+                0.0,
+                Rgb::new(240, 246, 252),
+                1.0,
+                0.45,
+                true,
+            );
+            assert!(tw > 10.0 && th > 10.0, "text layout size too small: {tw}x{th}");
+        }
+        let overlaid_px = surface_pixels(&overlaid);
+        let changed = plain_px
+            .iter()
+            .zip(overlaid_px.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(
+            changed > 500,
+            "scrim halo + centered text must visibly alter offscreen buffer (changed={changed})"
+        );
+    }
 }

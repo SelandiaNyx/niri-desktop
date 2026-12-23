@@ -25,7 +25,7 @@ jobs:
         run: |
           pacman -Syu --noconfirm --needed \
             git rust niri shellcheck \
-            gtk4 gtk4-layer-shell libadwaita pango cairo librsvg libxkbcommon \
+            gtk4 gtk4-layer-shell libadwaita pango cairo gdk-pixbuf2 librsvg libxkbcommon \
             libpng libjpeg-turbo libwebp \
             sqlite pam libpulse polkit mpv \
             wl-clipboard libnotify tesseract tesseract-data-eng \
@@ -51,7 +51,7 @@ jobs:
       - name: Clippy (-D warnings across all workspace targets)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Workspace unit & integration tests (all 13 crates)
+      - name: Workspace unit & integration tests (all 14 crates)
         run: cargo test --workspace --locked --no-fail-fast
 
       - name: Build release workspace & enforce linkage hygiene (zero libddcutil, zero GTK in stage)
@@ -69,10 +69,16 @@ jobs:
               exit 1
             fi
           done
-          if ldd ./target/release/niridesk-stage | grep -Ei 'libgtk-4|libgdk-4|libadwaita|libmpv|libglycin|libgdk_pixbuf'; then
+          if ldd ./target/release/niridesk-stage | grep -Ei 'libgtk-4|libgdk-4|libadwaita|libmpv|libglycin|libgdk_pixbuf|libcairo|libpango'; then
             echo "FAIL: niridesk-stage links forbidden UI/media library" >&2
             exit 1
           fi
+          for ui_free in niridesk-lock niridesk-greeter; do
+            if ldd "./target/release/$ui_free" | grep -Ei 'libgtk-4|libgdk-4|libadwaita'; then
+              echo "FAIL: $ui_free links forbidden GTK/Adwaita library" >&2
+              exit 1
+            fi
+          done
 
       - name: Headless native component self-tests
         run: |

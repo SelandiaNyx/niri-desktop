@@ -1,0 +1,54 @@
+# Changelog
+
+All notable changes to **NiriDesk** are documented in this file.
+Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROADMAP.md](docs/ROADMAP.md)).
+
+## [0.2.0] - 2026-12-22
+
+### Architecture & Refactoring (Zero-Regression Split)
+- **Extracted zero-GTK `crates/niridesk-backdrop/`** (5th core library, workspace now **14 crates**): deduplicated ~1,611 lines of shared Cairo / Pango / GdkPixbuf frosted-glass backdrop, 3-pass separable box blur, deterministic triangular-PDF dithering, contrast scrim halo, typography, and battery badge rendering shared by `niridesk-lock` and `niridesk-greeter`. Deliberately isolated from `niridesk-design` to avoid Cargo feature unification contaminating `niridesk-stage`.
+- **Modularized top oversized files verbatim**:
+  - `crates/niridesk-sys/src/system_ops/config_manager/` (`mod.rs`, `catalog.rs`, `validation.rs`, `tests.rs`)
+  - `crates/niridesk-stage/src/wayland_host/` (`mod.rs`, `dispatch.rs`, `surface_ops.rs`, `smoke.rs`, `tests.rs`)
+  - `crates/niridesk-shell/src/surfaces/omniray/` (split into focused `input_handlers.rs`, `preview_and_state.rs`, `tests.rs` alongside existing catalog/query/clipboard modules)
+- Added [docs/ROADMAP.md](docs/ROADMAP.md) covering `v0.2.0 → v1.0.0` milestones, exit gates, and anti-goals.
+
+### Niri 26.04+ Native Capabilities (`niridesk-ipc`, `niridesk-sys`, `niridesk-ctl`)
+- **Dynamic Screencast Control (`niri-ipc 26.4.0` exact contract)**:
+  - Subscribed to `CastsChanged { casts }`, `CastStartedOrChanged { cast }`, and `CastStopped { stream_id }` with `NiriLiveState.casts` keyed by `stream_id` and `StopCast` addressed by `session_id` (preventing ghost pills after stop).
+  - Unknown `EventStream` variants silently map to `NiriEvent::Unknown(Value)` for forward compatibility.
+  - Gated dynamic target actions strictly on `is_dynamic_target == true` and session termination strictly on `NiriCastKind::PipeWire` (`WlrScreencopy` stays read-only).
+  - Added `DaemonRequest::{CastSetWindow, CastSetMonitor, CastClearTarget, CastStop, CastStopAll, WorkspaceRename, WorkspaceClearName, ToggleOverview}`.
+- **Named Workspaces & Overview/Gestures KDL**:
+  - Added isolated `crates/niridesk-sys/src/workspaces_config.rs` managing `niri/conf/workspaces.kdl` marker blocks (registered in `config_manager/catalog.rs`, `health_audit.rs` Layer 7 / `preserved_guards`, and `check.sh` edge KDL validation).
+  - Added `OverviewSettingsKdl` & `GesturesSettingsKdl` with `niri validate -c` round-trip tests; fixed default `xcursor_theme` to `"Adwaita"` and removed hardcoded `gestures { hot-corners { off; } }`.
+- **EDID 3-State Anti-Collision Monitor Selector**:
+  - Added `OutputIdentityMode::{AutoEdid, Connector}`, `EdidFallbackReason`, `OutputSelectorResolution`, `is_placeholder_edid_serial`, and `NiriOutput::resolve_kdl_selector`: unique non-placeholder serial → `"<make> <model> <serial>"`; placeholder serial with unique model → `"<make> <model>"`; duplicate model without unique serial or missing EDID → connector name.
+- **`niridesk-ctl` & Shell Completions**:
+  - Added `cast status|window|monitor|clear|stop|stop-all`, `workspace rename|unname`, and `overview-toggle` with pure `zh_CN`/`en_US` output formatting and `bash`/`fish`/`zsh` completions.
+
+### Shell, Stage & Omni-Ray
+- **Focus-safe Screencast Quick Menu (`niridesk-cast-menu`)**: `Layer::Overlay` popup with `KeyboardMode::None` passing `last_focused_window_id` (excluding `niridesk-*` app_ids) so switching dynamic cast to the focused window never steals focus.
+- **Optical Stage Cast Pill (`niridesk-stage`)**: compact cast pill with 0 footprint when `active_cast_count == 0` and 0 idle CPU ticks; emits `StageRailAction::OpenCastMenu` (`niridesk-stage` remains zero-GTK/Cairo/Pango/Pixbuf).
+- **GTK4 Fallback Rail & Quick Deck**: added `cast_pill_btn` inside Center Zone (preserving exact `5/5` rail-island parity), conditional `cast_bar` in Quick Deck, zero-invalidation label/visibility guards, and compact named workspace tags.
+- **Omni-Ray**: expanded `OS_ACTIONS` from `21` to **`26`** and `STUDIO_SETTINGS` from `96` to **`99`** (1:1 parity with Studio's unique cards).
+
+### Studio (`niridesk-studio`)
+- Upgraded Domain 3 `monitors_canvas.rs` with the **EDID 3-state selector UI** (`Auto EDID` / `Connector` segmented control, pure localized fallback reason subtitle, and isolated `.nd-user-content` monospace raw selector readout).
+- Added Domain 3 `display-overview-gestures` (`niri_overview_gestures.rs`).
+- Added Domain 3 `display-named-workspaces` (`named_workspaces_ui.rs`) with explicit dual-track UX: Persistent Named Workspaces (`conf/workspaces.kdl`) vs Active Session Temporary Rename (runtime IPC only); user workspace names tagged `.nd-user-content`.
+- Added Domain 4 `capture-dynamic-cast` (`screencast_control.rs`) with live `PipeWire` / `wlr-screencopy` stream inspection, dynamic target actions, privacy rule count, and deep-jump to `notif-window-rules`.
+- Passed `niridesk-studio --self-test`: `22,454` widgets, `11,403` `zh_CN` & `en_US` strings (0 violations), `max_domain_min_w = 706 <= 728`, **`jump_cards_audited = 101`** (`99` unique cards).
+
+### Quality & Verification
+- Added headless offscreen render regression test in `niridesk-backdrop/src/wallpaper.rs` (pixel determinism, dark/light variance, lock-vs-greeter gradient delta, `draw_contrast_scrim_halo` + `draw_centered_text`).
+- Extended Chaos Monkey: `25/25` `OpenStudioCard` probes (covering all 3 new cards), `CastClearTarget` + balanced `ToggleOverview` probes in Stage 1.
+- Added `niridesk-ctl` unit tests for `cast`, `workspace`, `overview-toggle`, pure single-language output, and completions.
+- Full workspace verification: `clippy -D warnings` clean, **`1,014` passed / `0` failed / `0` ignored**, all 8 `--self-test` binaries green, strict `ldd` gates green, `0` `.py`, `0` Rule 1 violations.
+
+### Packaging
+- Bumped workspace and Arch/AUR packaging versions (`Cargo.toml`, `packaging/arch/niridesk/PKGBUILD`, `packaging/aur/niridesk-bin/{PKGBUILD,.SRCINFO}`) from `0.1.0` to `0.2.0`.
+
+## [0.1.0] - 2026-12-22
+
+- Initial 13-crate pure Rust 2024 + GTK4 (`>= 4.12`) + `libadwaita` (`>= 1.5` Studio only) spatial desktop baseline for `x86_64` Arch Linux (Niri `26.04+`): `niridesk-shell`, `niridesk-stage --role full`, `niridesk-studio` (11 pages), `niridesk-ctl` (5-stage Chaos Monkey + completions), `niridesk-lock`, `niridesk-wallpaperd`, `niridesk-greeter`, `niridesk-capture`, `niridesk-rgb`, 19 WCAG AAA presets (38 polarities), dynamic color field, modular `system_ops/`, `bootstrap.sh`, and Arch/AUR packaging.

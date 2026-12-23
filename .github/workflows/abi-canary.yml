@@ -20,7 +20,7 @@ jobs:
         run: |
           pacman -Syu --noconfirm --needed \
             base-devel git rust niri \
-            gtk4 gtk4-layer-shell libadwaita pango cairo librsvg libxkbcommon \
+            gtk4 gtk4-layer-shell libadwaita pango cairo gdk-pixbuf2 librsvg libxkbcommon \
             libpng libjpeg-turbo libwebp \
             sqlite pam libpulse polkit mpv
 
@@ -45,10 +45,16 @@ jobs:
               exit 1
             fi
           done
-          if ldd ./target/release/niridesk-stage | grep -Ei 'libgtk-4|libgdk-4|libadwaita|libmpv|libglycin|libgdk_pixbuf'; then
+          if ldd ./target/release/niridesk-stage | grep -Ei 'libgtk-4|libgdk-4|libadwaita|libmpv|libglycin|libgdk_pixbuf|libcairo|libpango'; then
             echo "FAIL: niridesk-stage links forbidden UI/media library" >&2
             exit 1
           fi
+          for ui_free in niridesk-lock niridesk-greeter; do
+            if ldd "./target/release/$ui_free" | grep -Ei 'libgtk-4|libgdk-4|libadwaita'; then
+              echo "FAIL: $ui_free links forbidden GTK/Adwaita library" >&2
+              exit 1
+            fi
+          done
 
       - name: Verify minimum GTK 4.12 / Libadwaita 1.5 ABI symbols
         run: |

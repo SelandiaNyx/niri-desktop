@@ -471,13 +471,21 @@ impl QuickDeckSurface {
         self.focus_timer.sync_from_model(model);
         self.media_telemetry.sync_from_model(model);
 
-        self.cast_win_btn.set_label(tr(loc, "窗口", "Win"));
-        self.cast_mon_btn.set_label(tr(loc, "屏幕", "Mon"));
-        self.cast_clr_btn.set_label(tr(loc, "清空", "Clr"));
-        self.cast_stop_btn.set_label(tr(loc, "停止", "Stop"));
+        for (btn, lbl) in [
+            (&self.cast_win_btn, tr(loc, "窗口", "Win")),
+            (&self.cast_mon_btn, tr(loc, "屏幕", "Mon")),
+            (&self.cast_clr_btn, tr(loc, "清空", "Clr")),
+            (&self.cast_stop_btn, tr(loc, "停止", "Stop")),
+        ] {
+            if btn.label().as_deref() != Some(lbl) {
+                btn.set_label(lbl);
+            }
+        }
         let cast_count = model.niri.casts.len();
         if cast_count == 0 {
-            self.cast_bar.set_visible(false);
+            if self.cast_bar.is_visible() {
+                self.cast_bar.set_visible(false);
+            }
         } else {
             let is_dyn = model.niri.has_dynamic_cast();
             let has_stoppable = !model.niri.stoppable_session_ids().is_empty();

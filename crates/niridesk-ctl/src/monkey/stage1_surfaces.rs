@@ -129,6 +129,53 @@ pub(super) async fn run_stage_1_surface_thrash(
             .to_string(),
     );
 
+    // Deterministic Niri 26.04 probes: CastClearTarget (safe no-op when 0 active casts) and a
+    // balanced ToggleOverview pair (returning to closed state before Stage 2 keyboard input).
+    match timed_call(
+        client,
+        &config.socket_path,
+        DaemonRequest::CastClearTarget,
+        &mut latency,
+    )
+    .await?
+    {
+        DaemonResponse::Ack { message } if message == "cast_target=cleared" => {}
+        other => failures.push(format!(
+            "Stage 1 CastClearTarget probe expected Ack(cast_target=cleared), got {other:?}"
+        )),
+    }
+    match timed_call(
+        client,
+        &config.socket_path,
+        DaemonRequest::ToggleOverview,
+        &mut latency,
+    )
+    .await?
+    {
+        DaemonResponse::Ack { message } if message.starts_with("overview_open=") => {}
+        other => failures.push(format!(
+            "Stage 1 ToggleOverview open probe expected Ack(overview_open=*), got {other:?}"
+        )),
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    match timed_call(
+        client,
+        &config.socket_path,
+        DaemonRequest::ToggleOverview,
+        &mut latency,
+    )
+    .await?
+    {
+        DaemonResponse::Ack { message } if message.starts_with("overview_open=") => {}
+        other => failures.push(format!(
+            "Stage 1 ToggleOverview close probe expected Ack(overview_open=*), got {other:?}"
+        )),
+    }
+    invariants.push(
+        "Exercised Niri 26.04 CastClearTarget and balanced ToggleOverview round-trip probes"
+            .to_string(),
+    );
+
     // Verify clean idempotent convergence when all interactive overlays are closed.
     close_all_interactive_surfaces(client, &config.socket_path).await?;
     let snap = fetch_snapshot(client, &config.socket_path).await?;

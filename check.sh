@@ -644,7 +644,7 @@ check_niri_edge_isolation() {
 
     # 3. Validate edge config files independently.
     local edge_rel edge_path
-    for edge_rel in niri/conf/custom-window-rules.kdl niri/conf/custom-binds.kdl niri/conf/local.kdl; do
+    for edge_rel in niri/conf/workspaces.kdl niri/conf/custom-window-rules.kdl niri/conf/custom-binds.kdl niri/conf/local.kdl; do
         edge_path="${root}/${edge_rel}"
         if [[ -f "${edge_path}" ]]; then
             step_ok "Present: ${edge_rel}"

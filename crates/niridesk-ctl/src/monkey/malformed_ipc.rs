@@ -370,6 +370,9 @@ pub(super) async fn run_studio_card_validation_fuzz(
     let valid_cases: Vec<(StudioTab, &str)> = vec![
         (StudioTab::Home, "a"),
         (StudioTab::Home, "home-overview"),
+        (StudioTab::DisplayInput, "display-overview-gestures"),
+        (StudioTab::DisplayInput, "display-named-workspaces"),
+        (StudioTab::AudioCapture, "capture-dynamic-cast"),
         (StudioTab::PerformanceGaming, "perf-scx-silicon"),
         (StudioTab::Appearance, "foo_bar_09"),
         (StudioTab::ConfigsAudit, max_valid_id.as_str()),

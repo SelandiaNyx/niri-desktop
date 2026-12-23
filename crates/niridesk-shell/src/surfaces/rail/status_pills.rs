@@ -787,8 +787,13 @@ impl CenterZoneSection {
         let loc = model.locale();
         let count = model.niri.casts.len();
         if count == 0 {
-            self.cast_pill_btn.set_label(tr(loc, "投屏", "CAST"));
-            self.cast_pill_btn.set_visible(false);
+            let hidden_lbl = tr(loc, "投屏", "CAST");
+            if self.cast_pill_btn.label().as_deref() != Some(hidden_lbl) {
+                self.cast_pill_btn.set_label(hidden_lbl);
+            }
+            if self.cast_pill_btn.is_visible() {
+                self.cast_pill_btn.set_visible(false);
+            }
             return;
         }
         let is_dynamic = model.niri.has_dynamic_cast();
