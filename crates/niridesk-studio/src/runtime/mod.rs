@@ -1,0 +1,17 @@
+//! Shared Tokio <-> GLib async bridge, `<10ms` fast baseline state loader, async background
+//! system hydrator, 9-app theme persister, and `niridesk-shell.sock` IPC dispatcher.
+//!
+//! Coordinates `theme_config`, `init_and_ipc`, `sync_persist`, and `hydrate`.
+
+mod hydrate;
+mod init_and_ipc;
+mod sync_persist;
+mod theme_config;
+
+#[cfg(test)]
+mod tests;
+
+pub use hydrate::primary_niri_output;
+pub use init_and_ipc::{EcoSyncState, StudioInitialData, StudioRuntime};
+pub use sync_persist::write_json_atomic;
+pub use theme_config::ActiveThemeConfig;
