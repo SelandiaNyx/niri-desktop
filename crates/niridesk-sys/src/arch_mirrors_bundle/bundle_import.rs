@@ -3,17 +3,17 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::ErrorKind;
-use std::os::unix::fs::PermissionsExt;
+use std::io::{ErrorKind, Read};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
-use tokio::process::Command;
+use flate2::read::GzDecoder;
 
 use crate::db::sha256_hex;
 use crate::niri::validate_niri_config;
 use crate::system_ops::{
     SystemOpsError, atomic_write_file, command_in_path, copy_kdl_tree, create_config_backup_bytes,
-    create_unique_stage_dir, ensure_command_available,
+    create_unique_stage_dir,
 };
 use super::bundle_export::{
     PortableBundleImportOutcome, PortableBundleManifest, PortableBundlePreview,
@@ -25,9 +25,39 @@ use super::user_env_dropin::{
 };
 use super::{
     BUNDLE_FORMAT_VERSION, BUNDLE_MANIFEST_FILENAME, MAX_BUNDLE_ARCHIVE_BYTES, MAX_BUNDLE_ENTRIES,
-    MAX_BUNDLE_SINGLE_FILE_BYTES, MAX_BUNDLE_TOTAL_UNCOMPRESSED_BYTES, MAX_TAR_OUTPUT_BYTES,
-    TAR_OP_TIMEOUT,
+    MAX_BUNDLE_SINGLE_FILE_BYTES, MAX_BUNDLE_TOTAL_UNCOMPRESSED_BYTES,
 };
+
+fn normalize_bundle_entry_path(raw: &str, is_dir: bool) -> Result<String, SystemOpsError> {
+    let stripped = raw.strip_prefix("./").unwrap_or(raw);
+    let trimmed = if is_dir {
+        stripped.trim_end_matches('/')
+    } else {
+        stripped
+    };
+    if trimmed.is_empty() && is_dir {
+        return Ok(String::new());
+    }
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(SystemOpsError::PermissionDenied(format!(
+            "tar-slip guard rejected unsafe archive entry path: {raw:?}"
+        )));
+    }
+    if Path::new(trimmed)
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+    {
+        return Err(SystemOpsError::PermissionDenied(format!(
+            "tar-slip guard rejected '..' or root traversal in archive entry: {raw:?}"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
 
 fn validate_single_tar_path(raw_path: &str, is_dir: bool) -> Result<(), SystemOpsError> {
     if raw_path.is_empty()
@@ -186,28 +216,134 @@ pub fn validate_tar_entry_specs(
     Ok(files)
 }
 
-pub(super) async fn run_tar_checked(args: &[&str]) -> Result<String, SystemOpsError> {
-    let mut cmd = Command::new("tar");
-    cmd.args(args).env("LC_ALL", "C");
+fn extract_archive_pure_rust(
+    archive_path: &Path,
+    stage_root: &Path,
+) -> Result<Vec<(String, u64)>, SystemOpsError> {
+    let file = fs::File::open(archive_path)?;
+    let gz = GzDecoder::new(file);
+    let mut archive = tar::Archive::new(gz);
+    archive.set_preserve_permissions(false);
+    archive.set_preserve_ownerships(false);
+    archive.set_unpack_xattrs(false);
 
-    let out = crate::polkit::run_command_output_bounded_async(
-        cmd,
-        TAR_OP_TIMEOUT,
-        MAX_TAR_OUTPUT_BYTES,
-        "tar archive command",
-    )
-    .await
-    .map_err(|err| SystemOpsError::CommandFailed(err.to_string()))?;
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut files: Vec<(String, u64)> = Vec::new();
+    let mut has_manifest = false;
+    let mut total_uncompressed: u64 = 0;
+    let mut entry_count: usize = 0;
 
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(SystemOpsError::CommandFailed(if err.is_empty() {
-            "tar command failed".into()
+    let entries = archive
+        .entries()
+        .map_err(|e| SystemOpsError::Validation(format!("corrupt tar.gz archive: {e}")))?;
+
+    for entry_res in entries {
+        entry_count += 1;
+        if entry_count > MAX_BUNDLE_ENTRIES {
+            return Err(SystemOpsError::Validation(format!(
+                "bundle archive exceeds {MAX_BUNDLE_ENTRIES} entry limit"
+            )));
+        }
+        let mut entry = entry_res
+            .map_err(|e| SystemOpsError::Validation(format!("corrupt tar entry: {e}")))?;
+        let entry_type = entry.header().entry_type();
+        let raw_path = entry
+            .path()
+            .map_err(|e| SystemOpsError::PermissionDenied(format!("invalid tar entry path: {e}")))?;
+        let raw_str = raw_path.to_string_lossy().into_owned();
+        if raw_str.contains('\0') {
+            return Err(SystemOpsError::PermissionDenied(
+                "tar-slip guard rejected NUL byte in entry path".into(),
+            ));
+        }
+
+        if entry_type.is_dir() {
+            let norm = normalize_bundle_entry_path(&raw_str, true).map_err(|_| {
+                SystemOpsError::PermissionDenied(format!("unsafe directory entry: {raw_str}"))
+            })?;
+            if !norm.is_empty() && !is_allowlisted_parent_dir(&norm) {
+                return Err(SystemOpsError::PermissionDenied(format!(
+                    "tar-slip guard rejected non-allowlisted directory '{norm}'"
+                )));
+            }
+            continue;
+        }
+        if !entry_type.is_file() {
+            return Err(SystemOpsError::PermissionDenied(format!(
+                "tar-slip guard rejected non-regular archive entry '{raw_str}'"
+            )));
+        }
+
+        let norm = normalize_bundle_entry_path(&raw_str, false)?;
+        if norm.is_empty() {
+            return Err(SystemOpsError::PermissionDenied(
+                "tar-slip guard rejected empty member path".into(),
+            ));
+        }
+        if norm != BUNDLE_MANIFEST_FILENAME && is_portable_bundle_allowlisted(&norm).is_none() {
+            return Err(SystemOpsError::PermissionDenied(format!(
+                "tar-slip guard rejected non-allowlisted member '{norm}'"
+            )));
+        }
+        if !seen.insert(norm.clone()) {
+            return Err(SystemOpsError::Validation(format!(
+                "duplicate member '{norm}' in portable bundle"
+            )));
+        }
+
+        let declared_size = entry.header().size().unwrap_or(u64::MAX);
+        if declared_size > MAX_BUNDLE_SINGLE_FILE_BYTES {
+            return Err(SystemOpsError::Validation(format!(
+                "archive member '{norm}' exceeds {MAX_BUNDLE_SINGLE_FILE_BYTES} byte limit"
+            )));
+        }
+        let remaining_total = MAX_BUNDLE_TOTAL_UNCOMPRESSED_BYTES.saturating_sub(total_uncompressed);
+        let read_cap = MAX_BUNDLE_SINGLE_FILE_BYTES.min(remaining_total);
+        let mut buf = Vec::new();
+        entry
+            .by_ref()
+            .take(read_cap.saturating_add(1))
+            .read_to_end(&mut buf)?;
+        if buf.len() as u64 > read_cap {
+            return Err(SystemOpsError::Validation(format!(
+                "archive member '{norm}' exceeded uncompressed size safety cap"
+            )));
+        }
+        total_uncompressed = total_uncompressed.saturating_add(buf.len() as u64);
+
+        let dest_path = stage_root.join(&norm);
+        if let Some(parent) = dest_path.parent() {
+            let mut db = fs::DirBuilder::new();
+            db.recursive(true).mode(0o700);
+            db.create(parent)?;
+        }
+        let mut out_file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .mode(0o600)
+            .open(&dest_path)?;
+        std::io::Write::write_all(&mut out_file, &buf)?;
+        out_file.sync_all()?;
+
+        if norm == BUNDLE_MANIFEST_FILENAME {
+            has_manifest = true;
         } else {
-            err
-        }));
+            files.push((norm, buf.len() as u64));
+        }
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+
+    if !has_manifest {
+        return Err(SystemOpsError::Validation(
+            "archive is missing niridesk-bundle.json manifest".into(),
+        ));
+    }
+    if files.is_empty() {
+        return Err(SystemOpsError::Validation(
+            "bundle contains zero portable configuration files".into(),
+        ));
+    }
+    Ok(files)
 }
 
 fn verify_archive_file_metadata(archive_path: &Path) -> Result<(), SystemOpsError> {
@@ -239,41 +375,19 @@ async fn inspect_and_extract_bundle_staged(
     archive_path: &Path,
 ) -> Result<(crate::system_ops::TempStageDir, Vec<(String, u64)>, PortableBundleManifest), SystemOpsError>
 {
-    if !ensure_command_available("tar") {
-        return Err(SystemOpsError::CommandFailed(
-            "tar command is unavailable".into(),
-        ));
-    }
     verify_archive_file_metadata(archive_path)?;
 
-    // Guard against GNU `tar` flag injection by canonicalizing archive paths and rejecting
-    // leading `-` paths (plus `--` after options).
     let canon_archive = fs::canonicalize(archive_path).map_err(SystemOpsError::Io)?;
-    let archive_str = canon_archive.to_string_lossy().into_owned();
-    if archive_str.starts_with('-') || archive_str.contains('\0') {
-        return Err(SystemOpsError::PermissionDenied(
-            "refusing unsafe archive path".into(),
-        ));
-    }
-    let tzf_out = run_tar_checked(&["-tzf", &archive_str, "--"]).await?;
-    let tzvf_out = run_tar_checked(&["-tzvf", &archive_str, "--"]).await?;
-    let regular_entries = validate_tar_entry_specs(&tzf_out, &tzvf_out)?;
-
     let stage = tokio::task::spawn_blocking(|| create_unique_stage_dir("niridesk-bundle-stage"))
         .await
         .map_err(|e| SystemOpsError::Io(std::io::Error::other(e.to_string())))??;
 
-    let stage_str = stage.0.to_string_lossy().into_owned();
-    run_tar_checked(&[
-        "--no-same-owner",
-        "--no-same-permissions",
-        "-xzf",
-        &archive_str,
-        "-C",
-        &stage_str,
-        "--",
-    ])
-    .await?;
+    let stage_extract_root = stage.0.clone();
+    let regular_entries = tokio::task::spawn_blocking(move || {
+        extract_archive_pure_rust(&canon_archive, &stage_extract_root)
+    })
+    .await
+    .map_err(|e| SystemOpsError::Io(std::io::Error::other(e.to_string())))??;
 
     // Post-extraction filesystem verification inside `0o700` staging tree:
     // verify zero symlinks on disk, manifest integrity, SHA-256 digests, and config syntax.

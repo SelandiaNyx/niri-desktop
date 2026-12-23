@@ -5,25 +5,24 @@
 
 use std::env;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use serde::{Deserialize, Serialize};
-use tokio::process::Command;
 
 use crate::db::{sha256_hex, state_root_dir};
 use crate::niri::default_niri_config_path;
 use crate::system_ops::{
     SystemOpsError, atomic_write_file, create_unique_stage_dir, current_unix_ms,
-    ensure_command_available,
 };
 use super::user_env_dropin::default_xdg_config_dir;
 use super::{
     BUNDLE_FORMAT_VERSION, BUNDLE_MANIFEST_FILENAME, MAX_BUNDLE_SINGLE_FILE_BYTES,
-    MAX_BUNDLE_TOTAL_UNCOMPRESSED_BYTES, MAX_TAR_OUTPUT_BYTES, TAR_OP_TIMEOUT,
-    USER_ENV_DROPIN_REL_PATH, safe_tar_path_arg,
+    MAX_BUNDLE_TOTAL_UNCOMPRESSED_BYTES, USER_ENV_DROPIN_REL_PATH,
 };
 
 // ============================================================================
@@ -289,11 +288,6 @@ pub async fn export_portable_bundle_from(
     roots: &PortableBundleRoots,
     dest_archive: &Path,
 ) -> Result<PortableBundleExportOutcome, SystemOpsError> {
-    if !ensure_command_available("tar") {
-        return Err(SystemOpsError::CommandFailed(
-            "tar command is unavailable".into(),
-        ));
-    }
     if dest_archive.as_os_str().is_empty()
         || dest_archive
             .components()
@@ -386,7 +380,7 @@ pub async fn export_portable_bundle_from(
                 ".{base_name}.niridesk-tmp-{}-{seq}",
                 std::process::id()
             ));
-            let _ = safe_tar_path_arg(&tmp_dest)?;
+            let _ = super::safe_tar_path_arg(&tmp_dest)?;
 
             Ok((stage, manifest, archive_rel_args, tmp_dest))
         },
@@ -394,54 +388,50 @@ pub async fn export_portable_bundle_from(
     .await
     .map_err(|e| SystemOpsError::Io(std::io::Error::other(e.to_string())))??;
 
-    let tmp_dest_arg = safe_tar_path_arg(&tmp_dest)?;
-    let stage_dir_arg = safe_tar_path_arg(&stage_guard.0)?;
-    let mut cmd = Command::new("tar");
-    cmd.arg("--numeric-owner")
-        .arg("-czf")
-        .arg(&tmp_dest_arg)
-        .arg("-C")
-        .arg(&stage_dir_arg)
-        .arg("--");
-    for rel in &archive_rel_args {
-        if rel.starts_with('-') {
-            let _ = fs::remove_file(&tmp_dest);
-            return Err(SystemOpsError::Validation(format!(
-                "unsafe relative archive member rejected for tar: {rel}"
-            )));
+    let tmp_dest_clone = tmp_dest.clone();
+    let pack_res = tokio::task::spawn_blocking(move || -> Result<u64, SystemOpsError> {
+        let out_file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .mode(0o600)
+            .open(&tmp_dest_clone)?;
+        let gz = GzEncoder::new(out_file, Compression::default());
+        let mut builder = tar::Builder::new(gz);
+        for rel in &archive_rel_args {
+            if rel.starts_with('-') || rel.starts_with('/') || rel.contains("..") {
+                return Err(SystemOpsError::Validation(format!(
+                    "unsafe relative archive member rejected: {rel}"
+                )));
+            }
+            let src = stage_guard.0.join(rel);
+            let data = fs::read(&src)?;
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(data.len() as u64);
+            hdr.set_mode(0o600);
+            hdr.set_uid(0);
+            hdr.set_gid(0);
+            hdr.set_cksum();
+            builder.append_data(&mut hdr, rel, &data[..])?;
         }
-        cmd.arg(rel);
-    }
-    cmd.env("LC_ALL", "C");
+        let gz = builder.into_inner()?;
+        let out_file = gz.finish()?;
+        out_file.sync_all()?;
+        let len = out_file.metadata().map(|m| m.len()).unwrap_or(0);
+        drop(stage_guard);
+        Ok(len)
+    })
+    .await
+    .map_err(|e| SystemOpsError::Io(std::io::Error::other(e.to_string())))?;
 
-    let tar_res = crate::polkit::run_command_output_bounded_async(
-        cmd,
-        TAR_OP_TIMEOUT,
-        MAX_TAR_OUTPUT_BYTES,
-        "creating portable bundle archive",
-    )
-    .await;
-    drop(stage_guard);
-
-    let out = match tar_res {
-        Ok(o) => o,
+    let archive_bytes = match pack_res {
+        Ok(bytes) => bytes,
         Err(err) => {
             let _ = fs::remove_file(&tmp_dest);
-            return Err(SystemOpsError::CommandFailed(err.to_string()));
+            return Err(err);
         }
     };
 
-    if !out.status.success() {
-        let _ = fs::remove_file(&tmp_dest);
-        let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(SystemOpsError::CommandFailed(if err_txt.is_empty() {
-            "tar archive creation failed".into()
-        } else {
-            err_txt
-        }));
-    }
-
-    let archive_bytes = fs::metadata(&tmp_dest).map(|m| m.len()).unwrap_or(0);
     let _ = fs::set_permissions(&tmp_dest, fs::Permissions::from_mode(0o600));
     if let Err(e) = fs::rename(&tmp_dest, dest_archive) {
         let _ = fs::remove_file(&tmp_dest);

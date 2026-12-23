@@ -47,6 +47,7 @@ pub mod flatpak_containers;
 pub mod fs_safe;
 pub mod hardware;
 pub mod hardware_control;
+pub(crate) mod http_client;
 pub mod input_devices;
 pub mod kernel_tunables;
 pub mod lunar_calendar;

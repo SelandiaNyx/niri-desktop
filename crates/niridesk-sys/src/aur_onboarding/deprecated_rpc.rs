@@ -28,42 +28,42 @@ use super::{
     PACMAN_LOCAL_DB_PATH,
 };
 
+const MAX_AUR_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
 async fn run_aur_curl_get(url: &str) -> Result<String, SystemOpsError> {
-    let mut cmd = Command::new("curl");
-    // `-q` MUST be first so `~/.curlrc` cannot alter proxy/TLS/protocol settings.
-    // Enforce HTTPS-only on both initial request and redirects.
-    cmd.args([
-        "-q",
-        "--disable",
-        "--proto",
-        "=https",
-        "--proto-redir",
-        "=https",
-        "-fsSL",
-        "--max-time",
-        &AUR_CURL_MAX_TIME_SECS.to_string(),
-        "--",
-        url,
-    ])
-    .env("LC_ALL", "C")
-    .stdin(Stdio::null())
-    .kill_on_drop(true);
+    let parsed = crate::http_client::validate_http_url_scheme(url, true)
+        .map_err(SystemOpsError::Validation)?;
+    let timeout = std::time::Duration::from_secs(AUR_CURL_MAX_TIME_SECS);
+    let client = crate::http_client::build_http_client(true, timeout, Some(timeout))
+        .map_err(|e| SystemOpsError::CommandFailed(format!("AUR TLS client init failed: {e}")))?;
 
-    let out = tokio::time::timeout(AUR_SUBPROCESS_GUARD_TIMEOUT, cmd.output())
+    let mut resp = tokio::time::timeout(AUR_SUBPROCESS_GUARD_TIMEOUT, client.get(parsed).send())
         .await
-        .map_err(|_| SystemOpsError::CommandFailed("AUR curl request timed out".into()))??;
+        .map_err(|_| SystemOpsError::CommandFailed("AUR HTTPS request timed out".into()))?
+        .map_err(|e| SystemOpsError::CommandFailed(format!("AUR HTTPS request failed: {e}")))?;
 
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        let code = out.status.code().unwrap_or(-1);
-        return Err(SystemOpsError::CommandFailed(if stderr.is_empty() {
-            format!("curl exited with status {code}")
-        } else {
-            stderr
-        }));
+    if !resp.status().is_success() {
+        return Err(SystemOpsError::CommandFailed(format!(
+            "AUR RPC returned HTTP {}",
+            resp.status().as_u16()
+        )));
     }
 
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    let mut buf = Vec::new();
+    while let Some(chunk) = tokio::time::timeout(AUR_SUBPROCESS_GUARD_TIMEOUT, resp.chunk())
+        .await
+        .map_err(|_| SystemOpsError::CommandFailed("AUR response stream timed out".into()))?
+        .map_err(|e| SystemOpsError::CommandFailed(format!("AUR response read failed: {e}")))?
+    {
+        if buf.len().saturating_add(chunk.len()) > MAX_AUR_RESPONSE_BYTES {
+            return Err(SystemOpsError::Validation(
+                "AUR RPC response exceeded 4 MiB safety limit".into(),
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn load_local_descriptions_and_names(local_db: &Path) -> (HashMap<String, String>, HashSet<String>) {
@@ -215,16 +215,6 @@ pub async fn audit_foreign_packages_and_replacements() -> DeprecatedPackagesAudi
             healthy_count: 0,
             aur_reachable: true,
             warning: None,
-        };
-    }
-
-    if !command_in_path("curl") {
-        return DeprecatedPackagesAuditReport {
-            total_foreign,
-            flagged: Vec::new(),
-            healthy_count: 0,
-            aur_reachable: false,
-            warning: Some("curl binary is unavailable for AUR RPC queries".to_string()),
         };
     }
 

@@ -429,18 +429,21 @@ Server = https://mirror.hetzner.de/archlinux/$repo/os/$arch
             )
             .unwrap();
             let bad_tar = tmp.join("bad-kdl.tar.gz");
-            let status = std::process::Command::new("tar")
-                .args([
-                    "-czf",
-                    bad_tar.to_str().unwrap(),
-                    "-C",
-                    bad_src.to_str().unwrap(),
-                    BUNDLE_MANIFEST_FILENAME,
-                    "niri/conf/input.kdl",
-                ])
-                .status()
-                .unwrap();
-            assert!(status.success());
+            {
+                let out_file = fs::File::create(&bad_tar).unwrap();
+                let gz = flate2::write::GzEncoder::new(out_file, flate2::Compression::default());
+                let mut builder = tar::Builder::new(gz);
+                for rel in [BUNDLE_MANIFEST_FILENAME, "niri/conf/input.kdl"] {
+                    let data = fs::read(bad_src.join(rel)).unwrap();
+                    let mut hdr = tar::Header::new_gnu();
+                    hdr.set_size(data.len() as u64);
+                    hdr.set_mode(0o600);
+                    hdr.set_cksum();
+                    builder.append_data(&mut hdr, rel, &data[..]).unwrap();
+                }
+                let gz = builder.into_inner().unwrap();
+                gz.finish().unwrap();
+            }
             let import_bad = import_portable_bundle_transactional_in(&dst_roots, &bad_tar).await;
             assert!(import_bad.is_err());
             assert!(

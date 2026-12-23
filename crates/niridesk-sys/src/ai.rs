@@ -1,20 +1,17 @@
 //! Native async AI assistant backend, `ai-workspace.json` reader/migrator, SQLite WAL multi-turn
-//! session store, and zero-TLS-crate `curl` SSE / NDJSON token streamer with cancellation handle.
+//! session store, and pure-Rust `reqwest` + `rustls` SSE / NDJSON token streamer with cancellation handle.
 
 use std::env;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 
 use crate::db::{AiConversationRow, AiMessageRow, StateStore, StoreError, state_root_dir};
@@ -971,47 +968,7 @@ fn resolve_chat_completions_url(settings: &AiConnectionSettings) -> Result<(Stri
     }
 }
 
-fn escape_curl_config_quoted(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 16);
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
-/// Build the stdin `--config -` document for `curl` so neither API keys nor chat payloads
-/// are exposed in `/proc/<pid>/cmdline`.
-fn build_curl_stdin_config(
-    target_url: &str,
-    api_key: Option<&str>,
-    json_body: &str,
-) -> String {
-    let mut cfg = String::with_capacity(json_body.len() + 256);
-    cfg.push_str(&format!("url = \"{}\"\n", escape_curl_config_quoted(target_url)));
-    cfg.push_str("request = \"POST\"\n");
-    cfg.push_str("header = \"Content-Type: application/json\"\n");
-    cfg.push_str("header = \"Accept: text/event-stream, application/x-ndjson, application/json\"\n");
-    if let Some(key) = api_key {
-        cfg.push_str(&format!(
-            "header = \"Authorization: Bearer {}\"\n",
-            escape_curl_config_quoted(key)
-        ));
-    }
-    cfg.push_str(&format!(
-        "data-binary = \"{}\"\n",
-        escape_curl_config_quoted(json_body)
-    ));
-    cfg
-}
-
-/// Stream a multi-turn chat completion asynchronously using system `curl` (`-sS -N --no-buffer -K -`)
+/// Stream a multi-turn chat completion asynchronously using pure-Rust `reqwest` + `rustls`
 /// over a `tokio::sync::mpsc` channel, returning `(receiver, cancel_handle)`.
 pub fn stream_chat_completion(
     settings: &AiConnectionSettings,
@@ -1035,227 +992,216 @@ pub fn stream_chat_completion(
         "stream": true,
     }))?;
 
-    let curl_stdin_doc = build_curl_stdin_config(&target_url, api_key.as_deref(), &request_json);
     let cancel_handle = AiCancelHandle::new();
     let task_cancel = cancel_handle.clone();
     let mut cancel_rx = cancel_handle.subscribe();
     let (tx, rx) = mpsc::channel(128);
 
     tokio::spawn(async move {
+        use futures_util::StreamExt;
+
         if task_cancel.is_cancelled() {
             return;
         }
-        // `-q` MUST be the first argument to ignore `~/.curlrc` (prevents proxy/trace exfiltration
-        // of bearer headers). Restrict both initial requests and redirects to HTTP/HTTPS.
-        let mut child = match Command::new("curl")
-            .args([
-                "-q",
-                "--disable",
-                "--proto",
-                "=http,https",
-                "--proto-redir",
-                "=http,https",
-                "-sS",
-                "-N",
-                "--no-buffer",
-                "--max-time",
-                "120",
-                "--connect-timeout",
-                "15",
-                "--config",
-                "-",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-        {
-            Ok(c) => c,
+        let parsed_url = match crate::http_client::validate_http_url_scheme(&target_url, false) {
+            Ok(u) => u,
             Err(err) => {
-                let _ = tx
-                    .send(AiStreamEvent::Error(format!("failed to spawn curl: {err}")))
-                    .await;
+                let clean = redact_ai_secrets(&err, api_key.as_deref());
+                let _ = tx.send(AiStreamEvent::Error(clean)).await;
                 return;
             }
         };
-
-        if let Some(mut stdin) = child.stdin.take() {
-            let write_res = tokio::select! {
-                biased;
-                _ = wait_for_cancel(&mut cancel_rx) => {
-                    let _ = child.kill().await;
-                    return;
-                }
-                res = stdin.write_all(curl_stdin_doc.as_bytes()) => res,
-            };
-            if let Err(err) = write_res {
-                let _ = child.kill().await;
+        let client = match crate::http_client::build_http_client(
+            false,
+            Duration::from_secs(15),
+            Some(Duration::from_secs(120)),
+        ) {
+            Ok(c) => c,
+            Err(err) => {
                 let clean = redact_ai_secrets(&err.to_string(), api_key.as_deref());
                 let _ = tx.send(AiStreamEvent::Error(clean)).await;
                 return;
             }
-            let shut_res = tokio::select! {
-                biased;
-                _ = wait_for_cancel(&mut cancel_rx) => {
-                    let _ = child.kill().await;
-                    return;
-                }
-                res = stdin.shutdown() => res,
-            };
-            let _ = shut_res;
-            drop(stdin);
+        };
+
+        let mut req = client
+            .post(parsed_url)
+            .header("Content-Type", "application/json")
+            .body(request_json);
+        if let Some(ref key) = api_key
+            && !key.trim().is_empty()
+        {
+            req = req.header("Authorization", format!("Bearer {key}"));
         }
 
-        let Some(stdout) = child.stdout.take() else {
-            let _ = child.kill().await;
-            return;
-        };
-        let stderr_pipe = child.stderr.take();
-
-        const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
-        const MAX_RESPONSE_TEXT_BYTES: usize = 16 * 1024 * 1024;
-
-        let mut reader = BufReader::new(stdout);
-        let mut raw_line = Vec::with_capacity(512);
-        let mut full_text = String::new();
-        let mut done_emitted = false;
-
-        loop {
-            if task_cancel.is_cancelled() {
-                let _ = child.kill().await;
+        let resp = match tokio::select! {
+            biased;
+            _ = wait_for_cancel(&mut cancel_rx) => return,
+            res = req.send() => res,
+        } {
+            Ok(r) => r,
+            Err(err) => {
+                let clean = redact_ai_secrets(&err.to_string(), api_key.as_deref());
+                let _ = tx.send(AiStreamEvent::Error(clean)).await;
                 return;
             }
+        };
 
-            raw_line.clear();
-            let read_res = tokio::select! {
+        if !resp.status().is_success() {
+            let status_code = resp.status().as_u16();
+            let mut err_buf = Vec::new();
+            let mut err_stream = resp.bytes_stream();
+            while let Some(chunk_res) = tokio::select! {
                 biased;
-                _ = wait_for_cancel(&mut cancel_rx) => {
-                    let _ = child.kill().await;
-                    return;
-                }
-                res = async {
-                    use tokio::io::AsyncReadExt;
-                    let mut limited = (&mut reader).take((MAX_SSE_LINE_BYTES + 1) as u64);
-                    limited.read_until(b'\n', &mut raw_line).await
-                } => res,
-            };
-
-            match read_res {
-                Ok(0) => break,
-                Ok(n) if n > MAX_SSE_LINE_BYTES => {
-                    let _ = tx
-                        .send(AiStreamEvent::Error(
-                            "AI stream line exceeded 1 MiB safety limit".into(),
-                        ))
-                        .await;
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    return;
-                }
-                Ok(_) => {
-                    let text_line = String::from_utf8_lossy(&raw_line);
-                    for chunk in parse_sse_or_ndjson_events(&text_line) {
-                        match chunk {
-                            ParsedStreamChunk::Delta(delta) => {
-                                if full_text.len().saturating_add(delta.len())
-                                    > MAX_RESPONSE_TEXT_BYTES
-                                {
-                                    let _ = tx
-                                        .send(AiStreamEvent::Error(
-                                            "AI response exceeded 16 MiB safety limit".into(),
-                                        ))
-                                        .await;
-                                    let _ = child.kill().await;
-                                    let _ = child.wait().await;
-                                    return;
-                                }
-                                full_text.push_str(&delta);
-                                let send_ok = tokio::select! {
-                                    biased;
-                                    _ = wait_for_cancel(&mut cancel_rx) => {
-                                        let _ = child.kill().await;
-                                        return;
-                                    }
-                                    res = tx.send(AiStreamEvent::Delta(delta)) => res.is_ok(),
-                                };
-                                if !send_ok {
-                                    let _ = child.kill().await;
-                                    return;
-                                }
-                            }
-                            ParsedStreamChunk::ReasoningDelta(r_delta) => {
-                                let send_ok = tokio::select! {
-                                    biased;
-                                    _ = wait_for_cancel(&mut cancel_rx) => {
-                                        let _ = child.kill().await;
-                                        return;
-                                    }
-                                    res = tx.send(AiStreamEvent::ReasoningDelta(r_delta)) => res.is_ok(),
-                                };
-                                if !send_ok {
-                                    let _ = child.kill().await;
-                                    return;
-                                }
-                            }
-                            ParsedStreamChunk::Done => {
-                                done_emitted = true;
-                                let _ = tx
-                                    .send(AiStreamEvent::Done {
-                                        full_text: full_text.clone(),
-                                    })
-                                    .await;
-                                break;
-                            }
-                            ParsedStreamChunk::Error(err_msg) => {
-                                let clean = redact_ai_secrets(&err_msg, api_key.as_deref());
-                                let _ = tx.send(AiStreamEvent::Error(clean)).await;
-                                let _ = child.kill().await;
-                                return;
-                            }
-                            ParsedStreamChunk::Ignore => {}
-                        }
-                    }
-                    if done_emitted {
-                        // Terminate `curl` immediately on SSE `Done` so keepalive proxies cannot stall `wait()`.
-                        let _ = child.kill().await;
+                _ = wait_for_cancel(&mut cancel_rx) => return,
+                item = err_stream.next() => item,
+            } {
+                if let Ok(c) = chunk_res {
+                    let take = (8192_usize).saturating_sub(err_buf.len()).min(c.len());
+                    err_buf.extend_from_slice(&c[..take]);
+                    if err_buf.len() >= 8192 {
                         break;
                     }
-                }
-                Err(err) => {
-                    let clean = redact_ai_secrets(&err.to_string(), api_key.as_deref());
-                    let _ = tx.send(AiStreamEvent::Error(clean)).await;
-                    let _ = child.kill().await;
-                    return;
+                } else {
+                    break;
                 }
             }
-        }
-
-        let status = child.wait().await;
-        if task_cancel.is_cancelled() {
-            return;
-        }
-
-        if let Ok(exit) = status
-            && !exit.success()
-            && !done_emitted
-        {
-            let mut stderr_bytes = Vec::new();
-            if let Some(err_stream) = stderr_pipe {
-                let mut err_limited = tokio::io::AsyncReadExt::take(err_stream, 4096);
-                let _ = tokio::io::AsyncReadExt::read_to_end(&mut err_limited, &mut stderr_bytes).await;
-            }
-            let stderr_text = String::from_utf8_lossy(&stderr_bytes);
-            let raw_msg = if stderr_text.trim().is_empty() {
-                format!("curl exited with status {exit}")
+            let body_txt = String::from_utf8_lossy(&err_buf);
+            let raw_msg = if body_txt.trim().is_empty() {
+                format!("HTTP {status_code}")
             } else {
-                stderr_text.trim().to_string()
+                format!("HTTP {status_code}: {}", body_txt.trim())
             };
             let clean = redact_ai_secrets(&raw_msg, api_key.as_deref());
             let _ = tx.send(AiStreamEvent::Error(clean)).await;
             return;
         }
 
+        const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
+        const MAX_RESPONSE_TEXT_BYTES: usize = 16 * 1024 * 1024;
+
+        let mut byte_stream = resp.bytes_stream();
+        let mut pending_buf: Vec<u8> = Vec::with_capacity(1024);
+        let mut full_text = String::new();
+        let mut done_emitted = false;
+
+        'outer: while let Some(chunk_res) = tokio::select! {
+            biased;
+            _ = wait_for_cancel(&mut cancel_rx) => return,
+            item = byte_stream.next() => item,
+        } {
+            let chunk = match chunk_res {
+                Ok(c) => c,
+                Err(err) => {
+                    let clean = redact_ai_secrets(&err.to_string(), api_key.as_deref());
+                    let _ = tx.send(AiStreamEvent::Error(clean)).await;
+                    return;
+                }
+            };
+            pending_buf.extend_from_slice(&chunk);
+            if pending_buf.len() > MAX_SSE_LINE_BYTES && !pending_buf.contains(&b'\n') {
+                let _ = tx
+                    .send(AiStreamEvent::Error(
+                        "AI stream line exceeded 1 MiB safety limit".into(),
+                    ))
+                    .await;
+                return;
+            }
+
+            while let Some(nl_pos) = pending_buf.iter().position(|&b| b == b'\n') {
+                let raw_line: Vec<u8> = pending_buf.drain(..=nl_pos).collect();
+                if raw_line.len() > MAX_SSE_LINE_BYTES {
+                    let _ = tx
+                        .send(AiStreamEvent::Error(
+                            "AI stream line exceeded 1 MiB safety limit".into(),
+                        ))
+                        .await;
+                    return;
+                }
+                let text_line = String::from_utf8_lossy(&raw_line);
+                for parsed in parse_sse_or_ndjson_events(&text_line) {
+                    match parsed {
+                        ParsedStreamChunk::Delta(delta) => {
+                            if full_text.len().saturating_add(delta.len()) > MAX_RESPONSE_TEXT_BYTES {
+                                let _ = tx
+                                    .send(AiStreamEvent::Error(
+                                        "AI response exceeded 16 MiB safety limit".into(),
+                                    ))
+                                    .await;
+                                return;
+                            }
+                            full_text.push_str(&delta);
+                            let send_ok = tokio::select! {
+                                biased;
+                                _ = wait_for_cancel(&mut cancel_rx) => return,
+                                res = tx.send(AiStreamEvent::Delta(delta)) => res.is_ok(),
+                            };
+                            if !send_ok {
+                                return;
+                            }
+                        }
+                        ParsedStreamChunk::ReasoningDelta(r_delta) => {
+                            let send_ok = tokio::select! {
+                                biased;
+                                _ = wait_for_cancel(&mut cancel_rx) => return,
+                                res = tx.send(AiStreamEvent::ReasoningDelta(r_delta)) => res.is_ok(),
+                            };
+                            if !send_ok {
+                                return;
+                            }
+                        }
+                        ParsedStreamChunk::Done => {
+                            done_emitted = true;
+                            let _ = tx
+                                .send(AiStreamEvent::Done {
+                                    full_text: full_text.clone(),
+                                })
+                                .await;
+                            break 'outer;
+                        }
+                        ParsedStreamChunk::Error(err_msg) => {
+                            let clean = redact_ai_secrets(&err_msg, api_key.as_deref());
+                            let _ = tx.send(AiStreamEvent::Error(clean)).await;
+                            return;
+                        }
+                        ParsedStreamChunk::Ignore => {}
+                    }
+                }
+            }
+        }
+
+        if task_cancel.is_cancelled() {
+            return;
+        }
+        if !done_emitted && !pending_buf.is_empty() {
+            let text_line = String::from_utf8_lossy(&pending_buf);
+            for parsed in parse_sse_or_ndjson_events(&text_line) {
+                match parsed {
+                    ParsedStreamChunk::Delta(delta) => {
+                        full_text.push_str(&delta);
+                        let _ = tx.send(AiStreamEvent::Delta(delta)).await;
+                    }
+                    ParsedStreamChunk::ReasoningDelta(r_delta) => {
+                        let _ = tx.send(AiStreamEvent::ReasoningDelta(r_delta)).await;
+                    }
+                    ParsedStreamChunk::Done => {
+                        done_emitted = true;
+                        let _ = tx
+                            .send(AiStreamEvent::Done {
+                                full_text: full_text.clone(),
+                            })
+                            .await;
+                        break;
+                    }
+                    ParsedStreamChunk::Error(err_msg) => {
+                        let clean = redact_ai_secrets(&err_msg, api_key.as_deref());
+                        let _ = tx.send(AiStreamEvent::Error(clean)).await;
+                        return;
+                    }
+                    ParsedStreamChunk::Ignore => {}
+                }
+            }
+        }
         if !done_emitted {
             let _ = tx.send(AiStreamEvent::Done { full_text }).await;
         }
@@ -1272,7 +1218,7 @@ fn current_unix_ms() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
     use super::*;
@@ -1394,12 +1340,6 @@ mod tests {
 
     #[tokio::test]
     async fn streams_live_sse_tokens_over_curl_and_supports_mid_stream_cancellation() {
-        if !env::var_os("PATH")
-            .is_some_and(|p| env::split_paths(&p).any(|d| d.join("curl").is_file()))
-        {
-            return;
-        }
-
         // 1. Test complete SSE streaming including CJK, quotes, and reasoning delta
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1410,8 +1350,9 @@ mod tests {
             let n = sock.read(&mut req_buf).await.unwrap();
             let req_text = String::from_utf8_lossy(&req_buf[..n]).into_owned();
             assert!(
-                req_text.contains("Authorization: Bearer test-secret-token"),
-                "curl must send Authorization header via stdin config"
+                req_text.contains("authorization: Bearer test-secret-token")
+                    || req_text.contains("Authorization: Bearer test-secret-token"),
+                "HTTP client must send Authorization header: {req_text}"
             );
             assert!(
                 req_text.contains("你好"),
@@ -1575,12 +1516,6 @@ mod tests {
             parse_sse_or_ndjson_line(r#"{"done":true}"#),
             ParsedStreamChunk::Done
         );
-
-        if !env::var_os("PATH")
-            .is_some_and(|p| env::split_paths(&p).any(|d| d.join("curl").is_file()))
-        {
-            return;
-        }
 
         // 3. Fault-injected live HTTP SSE stream mixing garbage/corrupt chunks + valid recovery
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

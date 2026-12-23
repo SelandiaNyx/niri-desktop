@@ -896,45 +896,48 @@ assert(adv.preset_id == "evil\"\\\n]]os.execute('pwn')\r\t\007\000", "adversaria
         fs::write(&adv_path, &adv_toml).unwrap();
         toml_files.push(adv_path);
 
-        if Command::new("python3")
-            .args(["-c", "import tomllib"])
-            .output()
-            .is_ok_and(|o| o.status.success())
-        {
-            let validator = r#"
-import sys, tomllib
-required_sections = [
-    "flavor", "app", "mgr", "tabs", "mode", "indicator", "status",
-    "which", "confirm", "spot", "notify", "pick", "input", "cmp",
-    "tasks", "help", "filetype",
-]
-for path in sys.argv[1:]:
-    with open(path, "rb") as f:
-        data = tomllib.load(f)
-    for sec in required_sections:
-        assert sec in data, f"missing [{sec}] in {path}"
-    assert "icon" not in data, f"unexpected [icon] in {path}"
-    assert data["flavor"]["dark"] == "" and data["flavor"]["light"] == ""
-    for k in ("parent", "current", "preview", "padding"):
-        assert k in data["indicator"], f"missing indicator.{k} in {path}"
-    for k in ("overall", "sep_left", "sep_right", "perm_sep", "perm_type", "perm_read", "perm_write", "perm_exec", "progress_label", "progress_normal", "progress_error"):
-        assert k in data["status"], f"missing status.{k} in {path}"
-    for k in ("border", "chord", "action", "hovered"):
-        assert k in data["help"], f"missing help.{k} in {path}"
-    assert isinstance(data["filetype"]["rules"], list) and len(data["filetype"]["rules"]) >= 9
-"#;
-            let mut cmd = Command::new("python3");
-            cmd.args(["-c", validator]);
-            for f in &toml_files {
-                cmd.arg(f);
+        let required_sections = [
+            "flavor", "app", "mgr", "tabs", "mode", "indicator", "status", "which", "confirm",
+            "spot", "notify", "pick", "input", "cmp", "tasks", "help", "filetype",
+        ];
+        for f in &toml_files {
+            let raw = fs::read_to_string(f).unwrap();
+            let data: toml::Value = toml::from_str(&raw)
+                .unwrap_or_else(|e| panic!("invalid TOML in {}: {e}", f.display()));
+            for sec in required_sections {
+                assert!(data.get(sec).is_some(), "missing [{sec}] in {}", f.display());
             }
-            let out = cmd.output().expect("execute python3 tomllib validator");
-            assert!(
-                out.status.success(),
-                "python3 tomllib validation failed: stdout={} stderr={}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
+            assert!(data.get("icon").is_none(), "unexpected [icon] in {}", f.display());
+            assert_eq!(data["flavor"]["dark"].as_str(), Some(""));
+            assert_eq!(data["flavor"]["light"].as_str(), Some(""));
+            for k in ["parent", "current", "preview", "padding"] {
+                assert!(
+                    data["indicator"].get(k).is_some(),
+                    "missing indicator.{k} in {}",
+                    f.display()
+                );
+            }
+            for k in [
+                "overall", "sep_left", "sep_right", "perm_sep", "perm_type", "perm_read",
+                "perm_write", "perm_exec", "progress_label", "progress_normal", "progress_error",
+            ] {
+                assert!(
+                    data["status"].get(k).is_some(),
+                    "missing status.{k} in {}",
+                    f.display()
+                );
+            }
+            for k in ["border", "chord", "action", "hovered"] {
+                assert!(
+                    data["help"].get(k).is_some(),
+                    "missing help.{k} in {}",
+                    f.display()
+                );
+            }
+            let rules = data["filetype"]["rules"]
+                .as_array()
+                .expect("filetype.rules must be an array");
+            assert!(rules.len() >= 9, "expected >= 9 filetype rules in {}", f.display());
         }
 
         let _ = fs::remove_dir_all(&sandbox);

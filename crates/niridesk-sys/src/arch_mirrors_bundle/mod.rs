@@ -56,8 +56,6 @@ pub(super) const MIRROR_MAX_CONCURRENCY: usize = 8;
 pub(super) const MAX_USER_ENV_VARS: usize = 128;
 pub(super) const MAX_USER_ENV_VALUE_BYTES: usize = 2048;
 
-pub(super) const TAR_OP_TIMEOUT: Duration = Duration::from_secs(20);
-pub(super) const MAX_TAR_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const MAX_BUNDLE_ARCHIVE_BYTES: u64 = 32 * 1024 * 1024;
 pub(super) const MAX_BUNDLE_SINGLE_FILE_BYTES: u64 = 4 * 1024 * 1024;
 pub(super) const MAX_BUNDLE_TOTAL_UNCOMPRESSED_BYTES: u64 = 32 * 1024 * 1024;

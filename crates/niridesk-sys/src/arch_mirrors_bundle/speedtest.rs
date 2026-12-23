@@ -1,24 +1,21 @@
-//! Bounded `curl` mirror latency benchmarking (`HEAD` probes with strict protocol pinning).
+//! Bounded pure-Rust `reqwest` + `rustls` mirror latency benchmarking (`HEAD` probes with strict
+//! protocol pinning).
 //!
-//! Safety invariant: always passes `-q --disable --proto =http,https --proto-redir =http,https`
-//! with timeouts and capped stdout/stderr.
+//! Safety invariant: validates initial URLs and every HTTP redirect strictly to `http`/`https`
+//! with explicit connect/request timeouts and zero `~/.curlrc` exposure.
 
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::process::Command;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-use crate::system_ops::command_in_path;
 use super::mirrorlist::{
     ArchMirrorEntry, MirrorProbeOutcome, MirrorProbeStatus, build_mirror_probe_urls,
 };
 use super::{MIRROR_MAX_CONCURRENCY, MIRROR_PROBE_TIMEOUT_SECS, MIRROR_SUBPROCESS_GUARD_TIMEOUT};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-
 enum CurlProbeResult {
     Ok { rtt_ms: u64 },
     HttpError,
@@ -26,67 +23,36 @@ enum CurlProbeResult {
     Unreachable,
 }
 
-pub(crate) fn parse_curl_time_total_ms(stdout: &str, elapsed: Duration) -> u64 {
-    if let Ok(secs) = stdout.trim().parse::<f64>()
-        && secs.is_finite()
-        && secs >= 0.0
-    {
-        return (secs * 1000.0).round().max(1.0) as u64;
-    }
-    (elapsed.as_millis() as u64).max(1)
-}
-
 async fn run_curl_head_probe(url: &str) -> (CurlProbeResult, Option<String>) {
-    let start = Instant::now();
-    let mut cmd = Command::new("curl");
-    // `-q` MUST be the very first argument so `~/.curlrc` cannot inject proxy/trace/insecure options.
-    // Restrict both initial requests and `-L` redirects strictly to HTTP/HTTPS (blocks `file://`, etc.).
-    cmd.args([
-        "-q",
-        "--disable",
-        "--proto",
-        "=http,https",
-        "--proto-redir",
-        "=http,https",
-        "-fsSLI",
-        "--max-time",
-        &MIRROR_PROBE_TIMEOUT_SECS.to_string(),
-        "-o",
-        "/dev/null",
-        "-w",
-        "%{time_total}",
-        "--",
-        url,
-    ])
-    .env("LC_ALL", "C")
-    .stdin(Stdio::null())
-    .kill_on_drop(true);
+    let parsed = match crate::http_client::validate_http_url_scheme(url, false) {
+        Ok(u) => u,
+        Err(e) => return (CurlProbeResult::Unreachable, Some(e)),
+    };
+    let timeout = Duration::from_secs(MIRROR_PROBE_TIMEOUT_SECS);
+    let client = match crate::http_client::build_http_client(false, timeout, Some(timeout)) {
+        Ok(c) => c,
+        Err(e) => return (CurlProbeResult::Unreachable, Some(e.to_string())),
+    };
 
-    let out = match tokio::time::timeout(MIRROR_SUBPROCESS_GUARD_TIMEOUT, cmd.output()).await {
-        Ok(Ok(o)) => o,
+    let start = Instant::now();
+    let res = tokio::time::timeout(MIRROR_SUBPROCESS_GUARD_TIMEOUT, client.head(parsed).send()).await;
+    let resp = match res {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) if e.is_timeout() => {
+            return (CurlProbeResult::Timeout, Some("probe timeout".into()));
+        }
         Ok(Err(e)) => return (CurlProbeResult::Unreachable, Some(e.to_string())),
         Err(_) => return (CurlProbeResult::Timeout, Some("probe timeout".into())),
     };
 
-    if out.status.success() {
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let rtt_ms = parse_curl_time_total_ms(&stdout, start.elapsed());
+    if resp.status().is_success() {
+        let rtt_ms = (start.elapsed().as_millis() as u64).max(1);
         return (CurlProbeResult::Ok { rtt_ms }, None);
     }
-
-    let code = out.status.code().unwrap_or(-1);
-    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-    let detail = if stderr.is_empty() {
-        Some(format!("curl exit {code}"))
-    } else {
-        Some(stderr)
-    };
-
-    match code {
-        28 => (CurlProbeResult::Timeout, detail),
-        22 => (CurlProbeResult::HttpError, detail),
-        _ => (CurlProbeResult::Unreachable, detail),
-    }
+    (
+        CurlProbeResult::HttpError,
+        Some(format!("HTTP {}", resp.status().as_u16())),
+    )
 }
 
 /// Probe live HTTP/HTTPS RTT of a single Arch mirror using `curl -fsSLI --max-time 3`
@@ -103,16 +69,6 @@ pub async fn probe_mirror_latency(mirror_url: &str) -> MirrorProbeOutcome {
             detail: Some("invalid mirror URL".into()),
         };
     };
-
-    if !command_in_path("curl") {
-        return MirrorProbeOutcome {
-            url: mirror_url.to_string(),
-            rtt_ms: None,
-            status: MirrorProbeStatus::Unreachable,
-            used_root_fallback: false,
-            detail: Some("curl binary unavailable".into()),
-        };
-    }
 
     let (primary_res, primary_detail) = run_curl_head_probe(&primary_url).await;
     match primary_res {

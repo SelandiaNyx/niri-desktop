@@ -492,113 +492,63 @@ fn command_exists_in_path(bin: &str, path_var: Option<&OsStr>) -> Option<PathBuf
     None
 }
 
-/// Probe PipeWire/PulseAudio audio cards via bounded `pactl -f json list cards`, degrading cleanly
-/// when `pactl` is missing or the audio daemon is offline.
+/// Probe PipeWire/PulseAudio audio cards directly via native `libpulse` FFI (zero `pactl` spawns),
+/// degrading cleanly when the audio daemon is offline.
 pub async fn probe_audio_cards_status() -> AudioCardsProbe {
-    let pactl_available = command_exists_in_path("pactl", env::var_os("PATH").as_deref()).is_some();
-    if !pactl_available {
-        return AudioCardsProbe {
-            pactl_available: false,
-            pipewire_online: false,
-            cards: Vec::new(),
-            error: Some("pactl not installed".to_string()),
-        };
-    }
-
-    let output_res = tokio::time::timeout(
+    let res = tokio::time::timeout(
         Duration::from_secs(PACTL_QUERY_TIMEOUT_SECS),
-        Command::new("pactl")
-            .args(["-f", "json", "list", "cards"])
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .output(),
+        tokio::task::spawn_blocking(crate::audio::pulse_ops::list_audio_cards),
     )
     .await;
 
-    let output = match output_res {
-        Ok(Ok(out)) => out,
-        Ok(Err(err)) => {
-            return AudioCardsProbe {
-                pactl_available: true,
-                pipewire_online: false,
-                cards: Vec::new(),
-                error: Some(err.to_string()),
-            };
-        }
-        Err(_) => {
-            return AudioCardsProbe {
-                pactl_available: true,
-                pipewire_online: false,
-                cards: Vec::new(),
-                error: Some("pactl list cards timed out".to_string()),
-            };
-        }
-    };
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return AudioCardsProbe {
-            pactl_available: true,
-            pipewire_online: false,
-            cards: Vec::new(),
-            error: Some(if stderr.is_empty() {
-                format!("pactl exited with {}", output.status)
-            } else {
-                stderr
-            }),
-        };
-    }
-
-    let raw = String::from_utf8_lossy(&output.stdout);
-    match parse_pactl_cards_json(&raw) {
-        Ok(cards) => AudioCardsProbe {
+    match res {
+        Ok(Ok(Ok(cards))) => AudioCardsProbe {
             pactl_available: true,
             pipewire_online: true,
             cards,
             error: None,
         },
-        Err(err) => AudioCardsProbe {
+        Ok(Ok(Err(err))) => AudioCardsProbe {
             pactl_available: true,
-            pipewire_online: true,
+            pipewire_online: false,
             cards: Vec::new(),
             error: Some(err.to_string()),
+        },
+        Ok(Err(err)) => AudioCardsProbe {
+            pactl_available: true,
+            pipewire_online: false,
+            cards: Vec::new(),
+            error: Some(err.to_string()),
+        },
+        Err(_) => AudioCardsProbe {
+            pactl_available: true,
+            pipewire_online: false,
+            cards: Vec::new(),
+            error: Some("libpulse card probe timed out".to_string()),
         },
     }
 }
 
-/// Convenience wrapper returning only discovered audio cards (`Vec::new()` on offline/missing `pactl`).
+/// Convenience wrapper returning only discovered audio cards (`Vec::new()` when offline).
 pub async fn probe_audio_cards() -> Vec<AudioCardInfo> {
     probe_audio_cards_status().await.cards
 }
 
-/// Switch a PipeWire/PulseAudio card's active profile (`pactl set-card-profile <card> <profile>`)
-/// after validating both identifiers against CLI injection and malformed characters.
+/// Switch a PipeWire/PulseAudio card's active profile directly via native `libpulse` FFI
+/// after validating both identifiers against malformed characters.
 pub async fn set_card_profile(card_name: &str, profile_name: &str) -> Result<(), AudioError> {
-    let args = build_set_card_profile_args(card_name, profile_name)?;
-    let arg_refs: [&str; 3] = [&args[0], &args[1], &args[2]];
-
-    let output = tokio::time::timeout(
+    let _ = build_set_card_profile_args(card_name, profile_name)?;
+    let card_owned = card_name.to_string();
+    let prof_owned = profile_name.to_string();
+    tokio::time::timeout(
         Duration::from_secs(PACTL_SET_TIMEOUT_SECS),
-        Command::new("pactl")
-            .args(arg_refs)
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .output(),
+        tokio::task::spawn_blocking(move || {
+            crate::audio::pulse_ops::set_card_profile(&card_owned, &prof_owned)
+        }),
     )
     .await
-    .map_err(|_| AudioError::CommandFailed("pactl set-card-profile timed out".to_string()))??;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(AudioError::CommandFailed(if stderr.is_empty() {
-            format!("pactl set-card-profile failed ({})", output.status)
-        } else {
-            stderr
-        }));
-    }
-    Ok(())
+    .map_err(|_| AudioError::CommandFailed("libpulse set-card-profile timed out".to_string()))?
+    .map_err(|e| AudioError::CommandFailed(e.to_string()))?
 }
 
 // ============================================================================
@@ -914,29 +864,16 @@ pub fn probe_echo_cancel_status_in(
 }
 
 async fn check_runtime_echo_cancel_source_active() -> bool {
-    let Ok(Ok(out)) = tokio::time::timeout(
+    tokio::time::timeout(
         Duration::from_secs(3),
-        Command::new("pactl")
-            .args(["list", "short", "sources"])
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .output(),
+        tokio::task::spawn_blocking(|| {
+            crate::audio::pulse_ops::has_source_named(NIRIDESK_ECHO_CANCEL_SOURCE_NAME)
+        }),
     )
     .await
-    else {
-        return false;
-    };
-    if !out.status.success() {
-        return false;
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    stdout.lines().any(|line| {
-        // Match our exact managed virtual source name (avoid false positives on EasyEffects/other AEC modules).
-        line.split('\t')
-            .nth(1)
-            .is_some_and(|name| name.trim() == NIRIDESK_ECHO_CANCEL_SOURCE_NAME)
-    })
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or(false)
 }
 
 /// Read-only probe of PipeWire Echo-Cancel drop-in status, module presence, live virtual source,
