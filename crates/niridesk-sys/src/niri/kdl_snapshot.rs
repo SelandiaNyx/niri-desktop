@@ -1,0 +1,341 @@
+//! Validated Niri KDL rendering, atomic writes, and transactional snapshot rollback manager.
+//!
+//! Renders `display-settings.kdl`, validates candidate trees with `niri validate -c` inside an
+//! isolated temporary stage directory before replacing live files, and manages `NiriSnapshotManager` backups.
+//! Safety invariant: symlinked paths are rejected during staged copy and writes use atomic temp-rename.
+
+use std::env;
+use std::fs;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use tokio::process::Command;
+
+use super::models::{ConfigSnapshotMeta, DisplayOutputConfig};
+use super::{NiriError, default_niri_config_path};
+
+/// Render `conf/display-settings.kdl` from typed `DisplayOutputConfig` entries.
+pub fn render_display_settings_kdl(outputs: &[DisplayOutputConfig]) -> String {
+    let mut kdl = String::from("// Managed by NiriDesk Studio — validated via `niri validate -c`\n");
+    for out in outputs {
+        let selector = out
+            .match_selector
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&out.name);
+        let escaped_name = selector.replace('\\', "\\\\").replace('"', "\\\"");
+        kdl.push_str(&format!("output \"{escaped_name}\" {{\n"));
+        if !out.enabled {
+            kdl.push_str("    off\n}\n");
+            continue;
+        }
+        if let Some(ref mode) = out.mode {
+            let escaped_mode = mode.replace('\\', "\\\\").replace('"', "\\\"");
+            kdl.push_str(&format!("    mode \"{escaped_mode}\"\n"));
+        }
+        kdl.push_str(&format!("    scale {:.2}\n", out.scale));
+        let tf = out.transform.trim().to_ascii_lowercase();
+        if !tf.is_empty() {
+            kdl.push_str(&format!("    transform \"{tf}\"\n"));
+        }
+        if let Some((x, y)) = out.position {
+            kdl.push_str(&format!("    position x={x} y={y}\n"));
+        }
+        if out.vrr_enabled {
+            if out.vrr_on_demand {
+                kdl.push_str("    variable-refresh-rate on-demand=true\n");
+            } else {
+                kdl.push_str("    variable-refresh-rate\n");
+            }
+        }
+        kdl.push_str("}\n");
+    }
+    kdl
+}
+
+/// Validate a Niri KDL configuration file using the host `niri validate -c <path>` binary.
+pub async fn validate_niri_config(config_path: impl AsRef<Path>) -> Result<(), NiriError> {
+    let path = config_path.as_ref();
+    let output = Command::new("niri")
+        .arg("validate")
+        .arg("-c")
+        .arg(path)
+        .output()
+        .await?;
+
+    if output.status.success() {
+        return Ok(());
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let detail = if !stderr.is_empty() { stderr } else { stdout };
+    Err(NiriError::ValidationFailed(detail))
+}
+
+struct TempStageDir(PathBuf);
+
+impl Drop for TempStageDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn create_unique_stage_dir() -> std::io::Result<TempStageDir> {
+    static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+    let base = env::temp_dir();
+    let pid = std::process::id();
+    for _ in 0..32 {
+        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let candidate = base.join(format!("niridesk-stage-{pid}-{nonce}-{seq}"));
+        match fs::DirBuilder::new().mode(0o700).create(&candidate) {
+            Ok(()) => return Ok(TempStageDir(candidate)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "exhausted unique stage dir attempts",
+    ))
+}
+
+fn copy_kdl_tree_nosymlink(src_root: &Path, dst_root: &Path) -> std::io::Result<()> {
+    crate::system_ops::copy_kdl_tree(src_root, dst_root)
+}
+
+/// Stage `new_content` into a `0o700` temporary tree, validate the full `root_config` via
+/// `niri validate -c` BEFORE touching the live `target_file`, and only then commit atomically.
+pub async fn atomic_write_kdl_validated(
+    root_config: impl AsRef<Path>,
+    target_file: impl AsRef<Path>,
+    new_content: &str,
+) -> Result<(), NiriError> {
+    let root = root_config.as_ref().to_path_buf();
+    let target = target_file.as_ref().to_path_buf();
+    let target_for_stage = target.clone();
+    let content_bytes = new_content.as_bytes().to_vec();
+
+    let (stage_guard, check_target) = tokio::task::spawn_blocking(move || -> Result<(TempStageDir, PathBuf), NiriError> {
+        let stage = create_unique_stage_dir()?;
+        let staged_root_dir = stage.0.clone();
+
+        let (staged_target, check_target) = if root.is_file()
+            && let Some(root_dir) = root.parent()
+            && let Ok(rel_target) = target_for_stage.strip_prefix(root_dir)
+        {
+            copy_kdl_tree_nosymlink(root_dir, &staged_root_dir)?;
+            let st = staged_root_dir.join(rel_target);
+            let root_name = root.file_name().unwrap_or_else(|| std::ffi::OsStr::new("config.kdl"));
+            (st, staged_root_dir.join(root_name))
+        } else {
+            let fname = target_for_stage
+                .file_name()
+                .unwrap_or_else(|| std::ffi::OsStr::new("staged.kdl"));
+            let st = staged_root_dir.join(fname);
+            (st.clone(), st)
+        };
+
+        if let Some(p) = staged_target.parent() {
+            fs::create_dir_all(p)?;
+        }
+        fs::write(&staged_target, &content_bytes)?;
+        Ok((stage, check_target))
+    })
+    .await
+    .map_err(|e| NiriError::Io(std::io::Error::other(e.to_string())))??;
+
+    let validation_res = validate_niri_config(&check_target).await;
+    drop(stage_guard);
+    validation_res?;
+
+    let final_bytes = new_content.as_bytes().to_vec();
+    tokio::task::spawn_blocking(move || -> Result<(), NiriError> {
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        atomic_write_bytes(&target, &final_bytes)?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| NiriError::Io(std::io::Error::other(e.to_string())))??;
+
+    Ok(())
+}
+
+pub(super) fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    // Preserve Stow/chezmoi dotfile symlinks by writing atomically to the canonical target
+    // and retaining the existing file's POSIX permission mode when present.
+    let effective_target = match fs::symlink_metadata(target) {
+        Ok(meta) if meta.file_type().is_symlink() => fs::canonicalize(target)?,
+        _ => target.to_path_buf(),
+    };
+    let mode = fs::metadata(&effective_target)
+        .map(|m| m.permissions().mode() & 0o777)
+        .unwrap_or(0o644);
+    crate::fs_safe::atomic_write_bytes_strict(&effective_target, bytes, mode, false)
+}
+
+/// Transactional Niri KDL configuration snapshot manager (`recovery-snapshots/`).
+#[derive(Debug, Clone)]
+pub struct NiriSnapshotManager {
+    niri_dir: PathBuf,
+    snapshots_root: PathBuf,
+}
+
+impl NiriSnapshotManager {
+    pub fn new(niri_dir: impl Into<PathBuf>, snapshots_root: impl Into<PathBuf>) -> Self {
+        Self {
+            niri_dir: niri_dir.into(),
+            snapshots_root: snapshots_root.into(),
+        }
+    }
+
+    pub fn from_default_paths() -> Self {
+        let root_cfg = default_niri_config_path();
+        let niri_dir = root_cfg
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        let snapshots_root = crate::db::state_root_dir().join("recovery-snapshots");
+        Self::new(niri_dir, snapshots_root)
+    }
+
+    /// Create a snapshot of all `.kdl` files under `niri_dir` (preserving relative directory tree).
+    pub fn create_snapshot(&self, label: &str) -> Result<ConfigSnapshotMeta, NiriError> {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let slug: String = label
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .take(24)
+            .collect();
+        let clean_slug = slug.trim_matches('-');
+        let id = if clean_slug.is_empty() {
+            format!("snap-{now_ms}")
+        } else {
+            format!("snap-{now_ms}-{clean_slug}")
+        };
+
+        let snap_dir = self.snapshots_root.join(&id);
+        let files_dir = snap_dir.join("files");
+        fs::create_dir_all(&files_dir)?;
+
+        let mut kdl_files = Vec::new();
+        collect_kdl_files(&self.niri_dir, &self.niri_dir, &mut kdl_files)?;
+        for rel in &kdl_files {
+            let src = self.niri_dir.join(rel);
+            let dst = files_dir.join(rel);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(&src, &dst)?;
+        }
+
+        let meta = ConfigSnapshotMeta {
+            id,
+            label: label.to_string(),
+            created_at_ms: now_ms,
+            file_count: kdl_files.len(),
+            snapshot_dir: snap_dir.clone(),
+        };
+        let meta_json = serde_json::to_vec_pretty(&meta)?;
+        atomic_write_bytes(&snap_dir.join("metadata.json"), &meta_json)?;
+        Ok(meta)
+    }
+
+    /// List existing snapshots newest-first.
+    pub fn list_snapshots(&self) -> Result<Vec<ConfigSnapshotMeta>, NiriError> {
+        if !self.snapshots_root.exists() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for entry in fs::read_dir(&self.snapshots_root)?.flatten() {
+            let meta_path = entry.path().join("metadata.json");
+            if meta_path.is_file()
+                && let Ok(bytes) = fs::read(&meta_path)
+                && let Ok(meta) = serde_json::from_slice::<ConfigSnapshotMeta>(&bytes)
+            {
+                out.push(meta);
+            }
+        }
+        out.sort_by_key(|a| std::cmp::Reverse(a.created_at_ms));
+        Ok(out)
+    }
+
+    /// Validate a snapshot with `niri validate -c` and atomically restore its `.kdl` files.
+    pub async fn restore_snapshot(&self, snapshot_id: &str) -> Result<usize, NiriError> {
+        let is_single_normal = {
+            let mut comps = Path::new(snapshot_id).components();
+            matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
+        };
+        if snapshot_id.is_empty()
+            || snapshot_id.contains(['/', '\\', '\0'])
+            || !is_single_normal
+        {
+            return Err(NiriError::SnapshotNotFound(snapshot_id.to_string()));
+        }
+
+        let snap_dir = self.snapshots_root.join(snapshot_id);
+        let files_dir = snap_dir.join("files");
+        let files_dir_check = files_dir.clone();
+        let snap_root_cfg = tokio::task::spawn_blocking(move || {
+            if !files_dir_check.is_dir() {
+                return None;
+            }
+            let cfg = files_dir_check.join("config.kdl");
+            Some(cfg.is_file().then_some(cfg))
+        })
+        .await
+        .map_err(|e| NiriError::Io(std::io::Error::other(e.to_string())))?
+        .ok_or_else(|| NiriError::SnapshotNotFound(snapshot_id.to_string()))?;
+
+        if let Some(root_cfg) = snap_root_cfg {
+            validate_niri_config(&root_cfg).await?;
+        }
+
+        let niri_dir = self.niri_dir.clone();
+        tokio::task::spawn_blocking(move || -> Result<usize, NiriError> {
+            let mut rel_files = Vec::new();
+            collect_kdl_files(&files_dir, &files_dir, &mut rel_files)?;
+            for rel in &rel_files {
+                let bytes = fs::read(files_dir.join(rel))?;
+                let dst = niri_dir.join(rel);
+                if let Some(parent) = dst.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                atomic_write_bytes(&dst, &bytes)?;
+            }
+            Ok(rel_files.len())
+        })
+        .await
+        .map_err(|e| NiriError::Io(std::io::Error::other(e.to_string())))?
+    }
+}
+
+fn collect_kdl_files(base: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir)?.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_kdl_files(base, &path, out)?;
+        } else if path.extension().and_then(|e| e.to_str()) == Some("kdl")
+            && let Ok(rel) = path.strip_prefix(base)
+        {
+            out.push(rel.to_path_buf());
+        }
+    }
+    Ok(())
+}
+

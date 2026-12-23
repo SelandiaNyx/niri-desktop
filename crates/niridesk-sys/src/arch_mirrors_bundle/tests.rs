@@ -1,0 +1,454 @@
+//! Unit tests for `niridesk_sys::arch_mirrors_bundle`.
+
+use super::*;
+use super::bundle_export::*;
+use super::bundle_import::*;
+use super::mirrorlist::*;
+use super::speedtest::*;
+use super::user_env_dropin::*;
+use crate::db::sha256_hex;
+use crate::system_ops::{command_in_path, current_unix_ms, write_staged_polkit_file};
+use std::env;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn unique_tmp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let p = env::temp_dir().join(format!("niridesk-{tag}-{}-{nanos}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn mirrorlist_parser_validator_lossless_render_and_zero_enabled_guard() {
+        let sample = "\
+##
+## Arch Linux repository mirrorlist
+## Generated on 2026-12-01
+##
+
+## China
+# USTC mirror
+#Server = https://mirrors.ustc.edu.cn/archlinux/$repo/os/$arch
+Server = https://mirrors.nju.edu.cn/archlinux/$repo/os/$arch
+# Not a server: Server = ftp://bad.example.com/$repo/os/$arch
+
+## Germany
+Server = https://mirror.hetzner.de/archlinux/$repo/os/$arch
+";
+
+        let doc = parse_mirrorlist(sample);
+        assert_eq!(doc.entries.len(), 3);
+        assert!(!doc.entries[0].enabled);
+        assert_eq!(
+            doc.entries[0].url,
+            "https://mirrors.ustc.edu.cn/archlinux/$repo/os/$arch"
+        );
+        assert_eq!(doc.entries[0].region_header.as_deref(), Some("China"));
+        assert_eq!(doc.entries[0].comment_header.as_deref(), Some("USTC mirror"));
+        assert!(doc.entries[1].enabled);
+        assert!(doc.entries[2].enabled);
+        assert_eq!(doc.entries[2].region_header.as_deref(), Some("Germany"));
+
+        // Lossless in-place toggle keeps all comments & headers verbatim
+        let mut toggled = doc.entries.clone();
+        toggled[0].enabled = true;
+        toggled[1].enabled = false;
+        let rendered_same_order = render_mirrorlist(&doc, &toggled).unwrap();
+        assert!(rendered_same_order.contains("# USTC mirror\nServer = https://mirrors.ustc.edu.cn"));
+        assert!(rendered_same_order.contains("#Server = https://mirrors.nju.edu.cn"));
+        assert!(rendered_same_order.contains("# Not a server: Server = ftp://bad.example.com"));
+
+        // Fastest-first sort & reordered render preserves preamble and refuses 0 enabled mirrors
+        let mut reordered = toggled.clone();
+        reordered[0].probe_status = MirrorProbeStatus::Reachable;
+        reordered[0].rtt_ms = Some(120);
+        reordered[2].probe_status = MirrorProbeStatus::Reachable;
+        reordered[2].rtt_ms = Some(28);
+        reordered[1].probe_status = MirrorProbeStatus::Timeout;
+        sort_mirrors_fastest_first(&mut reordered);
+        assert_eq!(
+            reordered[0].url,
+            "https://mirror.hetzner.de/archlinux/$repo/os/$arch"
+        );
+        assert_eq!(
+            reordered[1].url,
+            "https://mirrors.ustc.edu.cn/archlinux/$repo/os/$arch"
+        );
+
+        let rendered_reordered = render_mirrorlist(&doc, &reordered).unwrap();
+        assert!(rendered_reordered.contains("## Germany\nServer = https://mirror.hetzner.de"));
+        assert!(rendered_reordered.contains("## China\n# USTC mirror\nServer = https://mirrors.ustc.edu.cn"));
+
+        // Refuse zero enabled mirrors
+        let mut all_disabled = reordered.clone();
+        for m in &mut all_disabled {
+            m.enabled = false;
+        }
+        assert!(matches!(
+            render_mirrorlist(&doc, &all_disabled),
+            Err(SystemOpsError::Validation(_))
+        ));
+
+        // Reject invalid URLs & verify probe URL derivation
+        assert!(validate_mirror_url("ftp://mirrors.example.com/arch").is_err());
+        assert!(validate_mirror_url("https://bad host/arch").is_err());
+        assert!(validate_mirror_url("https://user:pass@evil.example/arch").is_err());
+        assert!(validate_mirror_url("https://mirrors.example.com/$repo/os/$arch;rm").is_err());
+        let (p_url, r_url) =
+            build_mirror_probe_urls("https://mirrors.ustc.edu.cn/archlinux/$repo/os/$arch").unwrap();
+        assert_eq!(
+            p_url,
+            "https://mirrors.ustc.edu.cn/archlinux/core/os/x86_64/core.db"
+        );
+        assert_eq!(r_url, "https://mirrors.ustc.edu.cn/");
+
+        // Verify backup creation and pkexec install args
+        let tmp = unique_tmp_dir("mirror-bak");
+        let mirror_f = tmp.join("mirrorlist");
+        let bak_dir = tmp.join("config-backups");
+        fs::write(&mirror_f, sample).unwrap();
+        let (bak_meta, _) = prepare_mirrorlist_save_in(&mirror_f, &bak_dir, &doc, &reordered).unwrap();
+        assert!(bak_meta.unwrap().backup_path.is_file());
+        let staged = write_staged_polkit_file(rendered_reordered.as_bytes()).unwrap();
+        let args = build_mirrorlist_polkit_args(&staged.file_path).unwrap();
+        assert_eq!(args[0], "install");
+        assert_eq!(args[1], "-Dm0644");
+        assert_eq!(args[3], PACMAN_MIRRORLIST_PATH);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn mirror_latency_probe_handles_local_http_root_fallback_and_offline_gracefully() {
+        // Offline / closed-port unreachable probe must never panic or return Err
+        let offline =
+            probe_mirror_latency("http://127.0.0.1:9/archlinux/$repo/os/$arch").await;
+        assert_eq!(offline.status, MirrorProbeStatus::Unreachable);
+        assert!(offline.rtt_ms.is_none());
+
+        if !command_in_path("curl") {
+            return;
+        }
+
+        // Local mock HTTP mirror serving 404 on core.db and 200 OK on root `/`
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 1024];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let resp = if req.contains("core.db") {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let base_url = format!("http://127.0.0.1:{}/archlinux/$repo/os/$arch", addr.port());
+        let outcome = probe_mirror_latency(&base_url).await;
+        assert_eq!(outcome.status, MirrorProbeStatus::Reachable);
+        assert!(outcome.used_root_fallback);
+        assert!(outcome.rtt_ms.is_some());
+
+        server.abort();
+    }
+
+    #[test]
+    fn user_session_env_validates_keys_values_atomic_0600_and_isolates_proxy_file() {
+        let tmp = unique_tmp_dir("user-env");
+        let env_dir = tmp.join("environment.d");
+        fs::create_dir_all(&env_dir).unwrap();
+        let proxy_file = env_dir.join("60-niridesk-proxy.conf");
+        let user_file = env_dir.join("61-niridesk-user-env.conf");
+        let proxy_orig = "HTTP_PROXY=http://127.0.0.1:7890\n";
+        fs::write(&proxy_file, proxy_orig).unwrap();
+
+        // Key & value validation
+        assert!(validate_posix_env_key("EDITOR").is_ok());
+        assert!(validate_posix_env_key("_JAVA_AWT_WM_NONREPARENTING").is_ok());
+        assert!(validate_posix_env_key("lower_case").is_err());
+        assert!(validate_posix_env_key("1BAD").is_err());
+        assert!(validate_posix_env_key("BAD-KEY").is_err());
+        assert!(validate_posix_env_key(&"A".repeat(65)).is_err());
+        assert!(validate_env_value("wayland;xcb").is_ok());
+        assert!(validate_env_value("bad\nline").is_err());
+        assert!(validate_env_value("bad\0nul").is_err());
+        assert!(validate_env_value("   ").is_err());
+
+        let entries = vec![
+            UserEnvEntry {
+                key: "EDITOR".into(),
+                value: "nvim".into(),
+            },
+            UserEnvEntry {
+                key: "MAKEFLAGS".into(),
+                value: "-j8 --output-sync".into(),
+            },
+            UserEnvEntry {
+                key: "PROTON_ENABLE_WAYLAND".into(),
+                value: "1".into(),
+            },
+        ];
+        save_user_env_vars_at(&user_file, &entries).unwrap();
+        let mode = fs::metadata(&user_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let loaded = load_user_env_vars_at(&user_file).unwrap();
+        assert_eq!(loaded, entries);
+        assert_eq!(fs::read_to_string(&proxy_file).unwrap(), proxy_orig);
+
+        // Symlink refusal
+        let sym_env = env_dir.join("sym.conf");
+        std::os::unix::fs::symlink(&proxy_file, &sym_env).unwrap();
+        assert!(matches!(
+            save_user_env_vars_at(&sym_env, &entries),
+            Err(SystemOpsError::PermissionDenied(_))
+        ));
+
+        // Clearing removes ONLY 61-niridesk-user-env.conf and leaves 60-niridesk-proxy.conf intact
+        save_user_env_vars_at(&user_file, &[]).unwrap();
+        assert!(!user_file.exists());
+        assert_eq!(fs::read_to_string(&proxy_file).unwrap(), proxy_orig);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn portable_bundle_export_preview_import_excludes_machine_files_and_blocks_tarslip() {
+        // 1. Pure tar-slip / allowlist rejection matrix
+        assert!(validate_tar_entry_specs("niridesk-bundle.json\nniri/config.kdl\n", "-rw-r--r-- 0/0 100 2026-12-18 10:00 niridesk-bundle.json\n-rw-r--r-- 0/0 20 2026-12-18 10:00 niri/config.kdl\n").is_ok());
+
+        for (bad_tzf, bad_tzvf, reason) in [
+            (
+                "niridesk-bundle.json\n/etc/passwd\n",
+                "-rw-r--r-- 0/0 100 2026-12-18 10:00 niridesk-bundle.json\n-rw-r--r-- 0/0 10 2026-12-18 10:00 /etc/passwd\n",
+                "absolute path",
+            ),
+            (
+                "niridesk-bundle.json\nniri/../../evil.kdl\n",
+                "-rw-r--r-- 0/0 100 2026-12-18 10:00 niridesk-bundle.json\n-rw-r--r-- 0/0 10 2026-12-18 10:00 niri/../../evil.kdl\n",
+                "parent traversal",
+            ),
+            (
+                "niridesk-bundle.json\nniri/sym.kdl\n",
+                "-rw-r--r-- 0/0 100 2026-12-18 10:00 niridesk-bundle.json\nlrwxrwxrwx 0/0 0 2026-12-18 10:00 niri/sym.kdl -> /etc/shadow\n",
+                "symlink",
+            ),
+            (
+                "niridesk-bundle.json\nniri/monitor.kdl\n",
+                "-rw-r--r-- 0/0 100 2026-12-18 10:00 niridesk-bundle.json\n-rw-r--r-- 0/0 10 2026-12-18 10:00 niri/monitor.kdl\n",
+                "machine-specific monitor.kdl",
+            ),
+            (
+                "niridesk-bundle.json\nstate/shell.db\n",
+                "-rw-r--r-- 0/0 100 2026-12-18 10:00 niridesk-bundle.json\n-rw-r--r-- 0/0 10 2026-12-18 10:00 state/shell.db\n",
+                "state/shell.db secret",
+            ),
+        ] {
+            assert!(
+                validate_tar_entry_specs(bad_tzf, bad_tzvf).is_err(),
+                "expected tar-slip validator to reject {reason}"
+            );
+        }
+
+        if !command_in_path("tar") {
+            return;
+        }
+
+        // 2. End-to-end export -> preview -> transactional import -> backup verification
+        let tmp = unique_tmp_dir("portable-bundle");
+        let src_roots = PortableBundleRoots {
+            niri_dir: tmp.join("src/niri"),
+            xdg_config_dir: tmp.join("src/config"),
+            state_dir: tmp.join("src/state"),
+            backups_root: tmp.join("src/state/config-backups"),
+        };
+        fs::create_dir_all(src_roots.niri_dir.join("conf")).unwrap();
+        fs::create_dir_all(src_roots.xdg_config_dir.join("environment.d")).unwrap();
+        fs::create_dir_all(&src_roots.state_dir).unwrap();
+
+        // Populate portable files + machine-specific & secret files that MUST be excluded
+        fs::write(
+            src_roots.niri_dir.join("config.kdl"),
+            "include optional=true \"conf/display-settings.kdl\"\ninclude \"conf/input.kdl\"\n",
+        )
+        .unwrap();
+        fs::write(
+            src_roots.niri_dir.join("conf/input.kdl"),
+            "input {\n    keyboard {\n        numlock\n    }\n}\n",
+        )
+        .unwrap();
+        fs::write(src_roots.niri_dir.join("monitor.kdl"), "output \"DP-9\" {}\n").unwrap();
+        fs::write(
+            src_roots.niri_dir.join("conf/display-settings.kdl"),
+            "output \"HDMI-A-1\" {}\n",
+        )
+        .unwrap();
+        fs::write(
+            src_roots.niri_dir.join("conf/render-guard.kdl"),
+            "// PCI guard\n",
+        )
+        .unwrap();
+        fs::write(
+            src_roots.xdg_config_dir.join("environment.d/61-niridesk-user-env.conf"),
+            "EDITOR=nvim\nPROTON_ENABLE_WAYLAND=1\n",
+        )
+        .unwrap();
+        fs::write(
+            src_roots.xdg_config_dir.join("environment.d/60-niridesk-proxy.conf"),
+            "HTTP_PROXY=http://127.0.0.1:7890\n",
+        )
+        .unwrap();
+        fs::write(
+            src_roots.state_dir.join("appearance.json"),
+            r#"{"preset_id":"miku-teal"}"#,
+        )
+        .unwrap();
+        fs::write(
+            src_roots.state_dir.join("ai-workspace.json"),
+            r#"{"api_key":"sk-secret"}"#,
+        )
+        .unwrap();
+        fs::write(src_roots.state_dir.join("shell.db"), b"sqlite-secret").unwrap();
+
+        let bundle_path = tmp.join("niridesk-test-bundle.tar.gz");
+        let exported = export_portable_bundle_from(&src_roots, &bundle_path)
+            .await
+            .unwrap();
+        assert!(bundle_path.is_file());
+        let exported_paths: Vec<&str> = exported
+            .manifest
+            .files
+            .iter()
+            .map(|f| f.archive_path.as_str())
+            .collect();
+        assert!(exported_paths.contains(&"niri/config.kdl"));
+        assert!(exported_paths.contains(&"niri/conf/input.kdl"));
+        assert!(exported_paths.contains(&"config/environment.d/61-niridesk-user-env.conf"));
+        assert!(exported_paths.contains(&"state/appearance.json"));
+        assert!(!exported_paths.iter().any(|p| p.contains("monitor.kdl")));
+        assert!(!exported_paths.iter().any(|p| p.contains("display-settings.kdl")));
+        assert!(!exported_paths.iter().any(|p| p.contains("render-guard.kdl")));
+        assert!(!exported_paths.iter().any(|p| p.contains("60-niridesk-proxy")));
+        assert!(!exported_paths.iter().any(|p| p.contains("ai-workspace")));
+        assert!(!exported_paths.iter().any(|p| p.contains("shell.db")));
+
+        // Target machine has its own display-settings.kdl + existing appearance.json
+        let dst_roots = PortableBundleRoots {
+            niri_dir: tmp.join("dst/niri"),
+            xdg_config_dir: tmp.join("dst/config"),
+            state_dir: tmp.join("dst/state"),
+            backups_root: tmp.join("dst/state/config-backups"),
+        };
+        fs::create_dir_all(dst_roots.niri_dir.join("conf")).unwrap();
+        fs::create_dir_all(&dst_roots.state_dir).unwrap();
+        fs::write(
+            dst_roots.niri_dir.join("conf/display-settings.kdl"),
+            "output \"eDP-1\" { scale 1.5; }\n",
+        )
+        .unwrap();
+        fs::write(
+            dst_roots.state_dir.join("appearance.json"),
+            r#"{"preset_id":"old-theme"}"#,
+        )
+        .unwrap();
+
+        let preview = preview_portable_bundle_in(&dst_roots, &bundle_path)
+            .await
+            .unwrap();
+        assert!(preview.has_niri_kdl);
+        assert!(
+            preview
+                .archive_entries
+                .iter()
+                .any(|e| e.archive_path == "state/appearance.json"
+                    && e.existing_target_will_overwrite)
+        );
+
+        let imported = import_portable_bundle_transactional_in(&dst_roots, &bundle_path)
+            .await
+            .unwrap();
+        assert!(imported.backup_count >= 1);
+        assert_eq!(
+            fs::read_to_string(dst_roots.niri_dir.join("conf/display-settings.kdl")).unwrap(),
+            "output \"eDP-1\" { scale 1.5; }\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dst_roots.state_dir.join("appearance.json")).unwrap(),
+            r#"{"preset_id":"miku-teal"}"#
+        );
+        assert_eq!(
+            fs::read_to_string(
+                dst_roots
+                    .xdg_config_dir
+                    .join("environment.d/61-niridesk-user-env.conf")
+            )
+            .unwrap(),
+            "EDITOR=nvim\nPROTON_ENABLE_WAYLAND=1\n"
+        );
+        let bak_list = crate::list_all_config_backups_in(&dst_roots.backups_root, 10);
+        assert!(!bak_list.is_empty());
+
+        // 3. Invalid KDL in a crafted bundle must be rejected BEFORE mutating dst_roots
+        if command_in_path("niri") {
+            let bad_src = tmp.join("bad_stage");
+            fs::create_dir_all(bad_src.join("niri/conf")).unwrap();
+            let bad_kdl = b"input { invalid-kdl-directive-xyz {{{";
+            fs::write(bad_src.join("niri/conf/input.kdl"), bad_kdl).unwrap();
+            let bad_manifest = PortableBundleManifest {
+                format_version: BUNDLE_FORMAT_VERSION,
+                created_at_ms: current_unix_ms(),
+                niridesk_version: "0.1.0".into(),
+                files: vec![PortableBundleFileMeta {
+                    archive_path: "niri/conf/input.kdl".into(),
+                    category: PortableFileCategory::NiriConfig,
+                    byte_len: bad_kdl.len() as u64,
+                    sha256: sha256_hex(bad_kdl),
+                }],
+                excluded_note: String::new(),
+            };
+            fs::write(
+                bad_src.join(BUNDLE_MANIFEST_FILENAME),
+                serde_json::to_vec(&bad_manifest).unwrap(),
+            )
+            .unwrap();
+            let bad_tar = tmp.join("bad-kdl.tar.gz");
+            let status = std::process::Command::new("tar")
+                .args([
+                    "-czf",
+                    bad_tar.to_str().unwrap(),
+                    "-C",
+                    bad_src.to_str().unwrap(),
+                    BUNDLE_MANIFEST_FILENAME,
+                    "niri/conf/input.kdl",
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let import_bad = import_portable_bundle_transactional_in(&dst_roots, &bad_tar).await;
+            assert!(import_bad.is_err());
+            assert!(
+                fs::read_to_string(dst_roots.niri_dir.join("conf/input.kdl"))
+                    .unwrap()
+                    .contains("numlock")
+            );
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }

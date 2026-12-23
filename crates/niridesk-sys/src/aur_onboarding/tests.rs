@@ -1,0 +1,380 @@
+//! Unit tests for `niridesk_sys::aur_onboarding`.
+
+use super::deprecated_rank::*;
+use super::deprecated_rpc::*;
+use super::helper_conf::*;
+use super::helper_detect::*;
+use super::region_mirrors::*;
+use crate::app_store_and_netsec::RepoSearchResult;
+use serde_json::Value;
+use std::collections::HashSet;
+use std::fs;
+use std::path::PathBuf;
+
+    use crate::arch_mirrors_bundle::{parse_mirrorlist, render_mirrorlist};
+    use crate::system_ops::current_unix_ms;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn make_temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "niridesk-aur-onboard-{tag}-{}-{}",
+            std::process::id(),
+            current_unix_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn env_probe_detects_helpers_base_devel_repos_and_prefs() {
+        let tmp = make_temp_dir("probe");
+        let local_db = tmp.join("local");
+        fs::create_dir_all(local_db.join("base-devel-1-3")).unwrap();
+        fs::create_dir_all(local_db.join("git-2.49.0-1")).unwrap();
+
+        let pacman_conf = tmp.join("pacman.conf");
+        fs::write(
+            &pacman_conf,
+            "[options]\nParallelDownloads = 5\n# [multilib]\n[multilib] # enabled\n#[archlinuxcn]\n",
+        )
+        .unwrap();
+
+        let paru_conf = tmp.join("paru.conf");
+        fs::write(
+            &paru_conf,
+            "[options]\nBottomUp\n#SudoLoop\nDevel\nAurUrl = https://aur.archlinux.org\n",
+        )
+        .unwrap();
+
+        let yay_conf = tmp.join("config.json");
+        let paths = AurProbePaths {
+            pacman_local_db: local_db,
+            pacman_conf,
+            paru_conf,
+            yay_config_json: yay_conf,
+        };
+
+        let status = probe_aur_environment_in(&paths, |bin| matches!(bin, "paru" | "git" | "curl"));
+        assert!(status.paru_installed);
+        assert!(!status.yay_installed);
+        assert_eq!(status.active_helper.as_deref(), Some("paru"));
+        assert!(status.base_devel_installed);
+        assert!(status.git_installed);
+        assert!(status.curl_installed);
+        assert!(!status.reflector_installed);
+        assert!(status.multilib_enabled);
+        assert!(!status.archlinuxcn_enabled);
+        assert!(status.paru_conf_exists);
+        assert!(!status.yay_conf_exists);
+        assert!(status.helper_prefs.bottom_up);
+        assert!(!status.helper_prefs.sudo_loop);
+        assert!(status.helper_prefs.devel);
+        assert_eq!(
+            status.helper_prefs.aur_url.as_deref(),
+            Some("https://aur.archlinux.org")
+        );
+
+        // False positive guard: `base-devel-extra-1-1` alone must NOT count as `base-devel`.
+        let local_db2 = tmp.join("local2");
+        fs::create_dir_all(local_db2.join("base-devel-extra-1-1")).unwrap();
+        let paths2 = AurProbePaths {
+            pacman_local_db: local_db2,
+            ..paths
+        };
+        let status2 = probe_aur_environment_in(&paths2, |bin| bin == "yay");
+        assert_eq!(status2.active_helper.as_deref(), Some("yay"));
+        assert!(!status2.base_devel_installed);
+
+        // Fallback check: `makepkg` + `gcc` + `patch` satisfies `base_devel_installed`.
+        let status3 =
+            probe_aur_environment_in(&paths2, |bin| matches!(bin, "makepkg" | "gcc" | "patch"));
+        assert!(status3.base_devel_installed);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn aur_helper_install_command_uses_syu_needed_and_positional_args() {
+        let (_prog, paru_args) = build_aur_helper_install_command(AurHelperChoice::ParuBin);
+        let script = &paru_args[3];
+        assert!(script.contains("sudo pacman -Syu --needed base-devel git"));
+        assert!(!script.contains("pacman -Sy "));
+        assert!(script.contains("mktemp -d"));
+        assert!(script.contains("makepkg -si"));
+        assert!(script.contains("rm -rf -- \"$tmpdir\""));
+        assert_eq!(paru_args[5], "https://aur.archlinux.org/paru-bin.git");
+        assert_eq!(paru_args[6], "paru-bin");
+
+        let (_prog2, yay_args) = build_aur_helper_install_command(AurHelperChoice::YayBin);
+        assert_eq!(yay_args[5], "https://aur.archlinux.org/yay-bin.git");
+        assert_eq!(yay_args[6], "yay-bin");
+    }
+
+    #[test]
+    fn mirror_presets_prepend_dedup_and_render_cleanly() {
+        let presets = curated_mirror_region_presets();
+        assert_eq!(presets.len(), 5);
+
+        let raw = "## Existing\n#Server = https://mirrors.tuna.tsinghua.edu.cn/archlinux/$repo/os/$arch\nServer = https://example.org/archlinux/$repo/os/$arch\n";
+        let doc = parse_mirrorlist(raw);
+        let merged = merge_mirror_preset_into_doc(&doc, MirrorRegionPreset::ChinaMainland);
+
+        // 6 China preset mirrors + 1 non-duplicate existing mirror (TUNA deduplicated case-insensitively).
+        assert_eq!(merged.len(), 7);
+        assert!(merged[0].url.contains("mirrors.ustc.edu.cn"));
+        assert!(merged[0].enabled);
+        assert!(merged.last().unwrap().url.contains("example.org"));
+        assert_eq!(merged.iter().enumerate().filter(|(i, e)| e.id != *i).count(), 0);
+
+        let rendered = render_mirrorlist(&doc, &merged).unwrap();
+        assert!(rendered.contains("Server = https://mirrors.ustc.edu.cn/archlinux/$repo/os/$arch"));
+        assert!(rendered.contains("Server = https://example.org/archlinux/$repo/os/$arch"));
+    }
+
+    #[test]
+    fn aur_url_validation_accepts_https_and_rejects_http_and_injection() {
+        assert_eq!(
+            validate_aur_url("https://aur.archlinux.org/").unwrap(),
+            "https://aur.archlinux.org"
+        );
+        assert!(validate_aur_url("https://mirror.example.com:8443/aur").is_ok());
+        assert!(validate_aur_url("http://aur.archlinux.org").is_err());
+        assert!(validate_aur_url("file:///etc/passwd").is_err());
+        assert!(validate_aur_url("https://user:pass@aur.archlinux.org").is_err());
+        assert!(validate_aur_url("https://aur.archlinux.org;id").is_err());
+        assert!(validate_aur_url("https://aur.archlinux.org\nEvil").is_err());
+        assert!(validate_aur_url("-o /tmp/pwn").is_err());
+        assert!(!curated_aur_url_presets().is_empty());
+    }
+
+    #[test]
+    fn paru_conf_and_yay_json_roundtrip_and_preserve_unknown_entries() {
+        let orig_paru = "# User comment\n[options]\nPgpFetch\n#BottomUp\nSudoLoop\nAurUrl = https://old.example.com\n\n[bin]\nFileManager = yazi\n";
+        let prefs = AurHelperPrefs {
+            bottom_up: true,
+            sudo_loop: false,
+            devel: true,
+            clean_after: true,
+            aur_url: Some("https://aur.archlinux.org".to_string()),
+        };
+        let patched = patch_paru_conf(orig_paru, &prefs).unwrap();
+        assert!(patched.contains("PgpFetch"));
+        assert!(patched.contains("FileManager = yazi"));
+        assert!(patched.contains("\nBottomUp\n"));
+        assert!(patched.contains("\n#SudoLoop\n"));
+        assert!(patched.contains("\nDevel\n"));
+        assert!(patched.contains("\nCleanAfter\n"));
+        assert!(patched.contains("AurUrl = https://aur.archlinux.org"));
+        assert_eq!(parse_paru_conf(&patched), prefs);
+
+        // Clearing `aur_url` comments out the previous URL without deleting it.
+        let cleared = AurHelperPrefs {
+            aur_url: None,
+            ..prefs.clone()
+        };
+        let patched_cleared = patch_paru_conf(&patched, &cleared).unwrap();
+        assert!(patched_cleared.contains("#AurUrl = https://aur.archlinux.org"));
+        assert_eq!(parse_paru_conf(&patched_cleared).aur_url, None);
+
+        // Yay config.json preserves unrelated keys.
+        let orig_yay = r#"{"sortby":"votes","requestsplitn":150,"bottomup":false}"#;
+        let patched_yay = patch_yay_config_json(orig_yay, &prefs).unwrap();
+        let val: Value = serde_json::from_str(&patched_yay).unwrap();
+        assert_eq!(val["sortby"], "votes");
+        assert_eq!(val["requestsplitn"], 150);
+        assert_eq!(val["bottomup"], true);
+        assert_eq!(val["sudoloop"], false);
+        assert_eq!(val["devel"], true);
+        assert_eq!(val["cleanAfter"], true);
+        assert_eq!(val["aururl"], "https://aur.archlinux.org");
+        assert_eq!(parse_yay_config_json(&patched_yay).unwrap(), prefs);
+
+        // Atomic backup-backed saves write mode 0o600 and create backup files.
+        let tmp = make_temp_dir("save");
+        let backups = tmp.join("backups");
+        let paru_path = tmp.join("paru.conf");
+        let yay_path = tmp.join("config.json");
+        fs::write(&paru_path, orig_paru).unwrap();
+        fs::write(&yay_path, orig_yay).unwrap();
+
+        let b1 = save_paru_conf_in(&paru_path, &backups, &prefs).unwrap();
+        let b2 = save_yay_config_json_in(&yay_path, &backups, &prefs).unwrap();
+        assert!(b1.is_some());
+        assert!(b2.is_some());
+        assert_eq!(
+            fs::symlink_metadata(&paru_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::symlink_metadata(&yay_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn normalize_stem_strips_variant_suffixes_iteratively_with_min_len() {
+        assert_eq!(normalize_package_stem("antigravity-latest-bin"), "antigravity");
+        assert_eq!(normalize_package_stem("visual-studio-code-bin"), "visual-studio-code");
+        assert_eq!(normalize_package_stem("google-chrome-beta"), "google-chrome");
+        assert_eq!(normalize_package_stem("mytool-git-bin"), "mytool");
+        assert_eq!(normalize_package_stem("a-bin"), "a-bin");
+        assert_eq!(normalize_package_stem("neovim"), "neovim");
+    }
+
+    #[test]
+    fn aur_rpc_parser_and_health_classifier_handle_all_states() {
+        let sample = r#"{
+            "version": 5,
+            "type": "multiinfo",
+            "resultcount": 3,
+            "results": [
+                {
+                    "Name": "healthy-pkg",
+                    "Version": "2.0.0-1",
+                    "Description": "Active tool",
+                    "Maintainer": "alice",
+                    "NumVotes": 42,
+                    "Popularity": 3.5,
+                    "OutOfDate": null,
+                    "Provides": ["healthy=2.0"],
+                    "Replaces": [],
+                    "Conflicts": []
+                },
+                {
+                    "Name": "orphan-pkg",
+                    "Version": "1.0.0-1",
+                    "Description": "Abandoned",
+                    "Maintainer": null,
+                    "NumVotes": 5,
+                    "Popularity": 0.1,
+                    "OutOfDate": null
+                },
+                {
+                    "Name": "stale-pkg",
+                    "Version": "0.9-1",
+                    "Description": "Flagged old",
+                    "Maintainer": "bob",
+                    "NumVotes": 10,
+                    "Popularity": 1.2,
+                    "OutOfDate": 1730000000
+                }
+            ]
+        }"#;
+
+        let parsed = parse_aur_rpc_v5_results(sample).unwrap();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(
+            classify_foreign_package(Some(&parsed[0])),
+            ForeignPackageHealthStatus::Healthy
+        );
+        assert_eq!(
+            classify_foreign_package(Some(&parsed[1])),
+            ForeignPackageHealthStatus::Orphaned
+        );
+        assert_eq!(
+            classify_foreign_package(Some(&parsed[2])),
+            ForeignPackageHealthStatus::OutOfDate {
+                flagged_epoch: 1730000000
+            }
+        );
+        assert_eq!(
+            classify_foreign_package(None),
+            ForeignPackageHealthStatus::RemovedFromAur
+        );
+
+        let err_json = r#"{"version":5,"type":"error","error":"Too many package results."}"#;
+        assert!(parse_aur_rpc_v5_results(err_json).is_err());
+    }
+
+    #[test]
+    fn replacement_ranker_prioritizes_official_then_maintained_aur_and_skips_self() {
+        let official = vec![RepoSearchResult {
+            repo: "extra".to_string(),
+            name: "foo".to_string(),
+            version: "3.1.0-1".to_string(),
+            description: "Official foo".to_string(),
+            installed: false,
+            is_aur: false,
+        }];
+        let aur = vec![
+            AurRpcPackageInfo {
+                name: "foo-latest-bin".to_string(),
+                version: "2.0-1".to_string(),
+                description: "Self".to_string(),
+                maintainer: None,
+                ..Default::default()
+            },
+            AurRpcPackageInfo {
+                name: "foo-bin".to_string(),
+                version: "3.1.0-1".to_string(),
+                description: "Maintained bin".to_string(),
+                maintainer: Some("carol".to_string()),
+                num_votes: 120,
+                popularity: 8.5,
+                provides: vec!["foo=3.1.0".to_string()],
+                ..Default::default()
+            },
+            AurRpcPackageInfo {
+                name: "foo-dead-git".to_string(),
+                version: "1.0-1".to_string(),
+                description: "Orphan git".to_string(),
+                maintainer: None,
+                ..Default::default()
+            },
+            AurRpcPackageInfo {
+                name: "foo-next-bin".to_string(),
+                version: "3.2.0-1".to_string(),
+                description: "Explicit replacement".to_string(),
+                maintainer: Some("dave".to_string()),
+                num_votes: 30,
+                popularity: 4.0,
+                replaces: vec!["foo-latest-bin".to_string()],
+                ..Default::default()
+            },
+        ];
+
+        let ranked = rank_replacement_candidates(
+            "foo-latest-bin",
+            "foo",
+            &official,
+            &aur,
+            &HashSet::new(),
+        );
+        assert_eq!(ranked.len(), 3);
+        assert_eq!(ranked[0].name, "foo");
+        assert!(ranked[0].is_official);
+        assert_eq!(ranked[1].name, "foo-next-bin");
+        assert_eq!(ranked[2].name, "foo-bin");
+        assert!(!ranked.iter().any(|c| c.name == "foo-latest-bin"));
+        assert!(!ranked.iter().any(|c| c.name == "foo-dead-git"));
+    }
+
+    #[test]
+    fn migration_command_blocks_core_and_injection_and_uses_safe_flags() {
+        let off = build_terminal_migrate_package_command("foo-latest-bin", "foo", false).unwrap();
+        let off_script = &off[4];
+        assert!(off_script.contains("sudo pacman -Syu --needed -- \"$new_pkg\""));
+        assert!(off_script.contains("sudo pacman -Rn -- \"$old_pkg\""));
+        assert!(!off_script.contains("-Sy "));
+        assert!(!off_script.contains("-Rns"));
+        assert_eq!(off[6], "foo-latest-bin");
+        assert_eq!(off[7], "foo");
+
+        let aur = build_terminal_migrate_package_command("foo-latest-bin", "foo-bin", true).unwrap();
+        let aur_script = &aur[4];
+        assert!(aur_script.contains("-S -- \"$new_pkg\""));
+        assert!(aur_script.contains("sudo pacman -Rn -- \"$old_pkg\""));
+        assert!(!aur_script.contains("-Rns"));
+
+        assert!(build_terminal_migrate_package_command("systemd", "foo", false).is_err());
+        assert!(build_terminal_migrate_package_command("foo", "foo", false).is_err());
+        assert!(build_terminal_migrate_package_command("foo;id", "bar", false).is_err());
+        assert!(build_terminal_migrate_package_command("foo", "--noconfirm", false).is_err());
+        assert_eq!(
+            aur_package_web_url("paru-bin").unwrap(),
+            "https://aur.archlinux.org/packages/paru-bin"
+        );
+        assert!(aur_package_web_url("../evil").is_err());
+    }
