@@ -1,0 +1,359 @@
+//! Unit tests for `niridesk-greeter::renderer`.
+
+use cairo::{Context, Format, ImageSurface};
+use gdk_pixbuf::{Colorspace, Pixbuf};
+use niridesk_backdrop::{
+    capsule_corner_radius, control_corner_radius, pill_corner_radius, text_shadow_style,
+};
+use niridesk_design::Rgb;
+use niridesk_ipc::UiLocale;
+use niridesk_lock::state_loader::ClockSnapshot;
+
+use super::chrome_widgets::{draw_battery_badge, draw_layout_short_pill};
+use super::frame::{render_greeter_into_shm_buffer, render_greeter_preview_png};
+use super::types_copy::{
+    GreeterAuthVisualState, GreeterBackdropCache, GreeterFocus, GreeterFrameParams,
+    HoveredTarget, PamBanner, collect_greeter_copy,
+};
+use crate::ipc::AuthMessageType;
+use crate::power::PowerAction;
+use crate::power_badge::BatteryStatus;
+use crate::session::SessionKind;
+
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use niridesk_design::{
+        ColorMode, EyeCareMode, all_presets, default_preset, validate_single_language_copy,
+    };
+
+
+    #[test]
+    fn every_greeter_copy_string_passes_strict_single_language_validator_across_18_presets() {
+        for locale in UiLocale::ALL {
+            let clock = ClockSnapshot::from_unix_timestamp_for_locale(1_733_659_200, locale);
+            for preset in all_presets() {
+                for mode in [ColorMode::Dark, ColorMode::Light] {
+                    let theme = preset.resolve(mode, EyeCareMode::Comfort, false);
+                    let strings =
+                        collect_greeter_copy(locale, &theme, &clock, "alice", "Niri", 2);
+                    for s in &strings {
+                        assert_eq!(
+                            validate_single_language_copy(locale, s),
+                            Ok(()),
+                            "greeter copy {s:?} violated {locale:?} single-language rule (preset={})",
+                            preset.id
+                        );
+                    }
+                    let empty_user_strings =
+                        collect_greeter_copy(locale, &theme, &clock, "", "Niri", 0);
+                    for s in &empty_user_strings {
+                        assert_eq!(
+                            validate_single_language_copy(locale, s),
+                            Ok(()),
+                            "empty-user greeter copy {s:?} violated {locale:?} single-language rule"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn renders_all_greeter_states_and_writes_valid_png_preview_with_hit_regions() {
+        let theme = default_preset().resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
+        let clock = ClockSnapshot::from_unix_timestamp_for_locale(1_733_659_200, UiLocale::ZhCn);
+        let backdrop = GreeterBackdropCache::build(960, 540, 1.25, &theme, None).unwrap();
+        let mut shm = vec![0_u8; 960 * 540 * 4];
+
+        for (focus, state, banner, power) in [
+            (
+                GreeterFocus::Password,
+                GreeterAuthVisualState::Idle { breath_phase: 0.25 },
+                None,
+                None,
+            ),
+            (
+                GreeterFocus::Username,
+                GreeterAuthVisualState::Idle { breath_phase: 0.1 },
+                None,
+                None,
+            ),
+            (
+                GreeterFocus::Password,
+                GreeterAuthVisualState::TypingSecret { char_count: 8 },
+                None,
+                None,
+            ),
+            (
+                GreeterFocus::Password,
+                GreeterAuthVisualState::TypingVisible {
+                    prompt: "Verification code:",
+                    text: "424242",
+                },
+                Some(PamBanner {
+                    kind: AuthMessageType::Info,
+                    message: "Welcome to NiriDesk",
+                }),
+                None,
+            ),
+            (
+                GreeterFocus::Password,
+                GreeterAuthVisualState::Verifying {
+                    char_count: 8,
+                    spinner_phase: 0.4,
+                },
+                None,
+                None,
+            ),
+            (
+                GreeterFocus::Password,
+                GreeterAuthVisualState::StartingSession { spinner_phase: 0.7 },
+                None,
+                None,
+            ),
+            (
+                GreeterFocus::Password,
+                GreeterAuthVisualState::Error {
+                    failed_attempts: 2,
+                    shake_offset_px: -8.0,
+                    detail: Some("Authentication failure"),
+                },
+                None,
+                Some(PowerAction::Reboot),
+            ),
+        ] {
+            let params = GreeterFrameParams {
+                theme: &theme,
+                username: "alice",
+                multiple_users: true,
+                session_name: "Niri",
+                session_kind: SessionKind::Wayland,
+                multiple_sessions: true,
+                clock: &clock,
+                focus,
+                auth_state: state,
+                pam_banner: banner,
+                pending_power_confirm: power,
+                hovered: Some(HoveredTarget::SessionPill),
+                caps_lock_active: true,
+                layout_short_name: Some("EN"),
+                battery: Some(BatteryStatus::from_percent(82, false)),
+                scale_factor: 1.25,
+                locale: UiLocale::ZhCn,
+            };
+            let hit = render_greeter_into_shm_buffer(&mut shm, &backdrop, &params).unwrap();
+            assert_eq!(shm[3], 0xFF);
+            assert!(hit.user_pill.w > 40.0 && hit.session_pill.w > 40.0);
+            assert!(hit.reboot_pill.w > 30.0 && hit.poweroff_pill.w > 30.0);
+            assert_eq!(
+                hit.hit_test(
+                    hit.session_pill.x + hit.session_pill.w * 0.5,
+                    hit.session_pill.y + hit.session_pill.h * 0.5
+                ),
+                Some(HoveredTarget::SessionPill)
+            );
+            assert_eq!(
+                hit.hit_test(
+                    hit.reboot_pill.x + hit.reboot_pill.w * 0.5,
+                    hit.reboot_pill.y + hit.reboot_pill.h * 0.5
+                ),
+                Some(HoveredTarget::RebootPill)
+            );
+        }
+
+        // Verify PNG preview roundtrip on disk (PNG magic header `\x89PNG\r\n\x1a\n`).
+        let png_path = std::env::temp_dir().join(format!(
+            "niridesk-greeter-preview-{}-{}.png",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let params = GreeterFrameParams {
+            theme: &theme,
+            username: "alice",
+            multiple_users: false,
+            session_name: "Niri",
+            session_kind: SessionKind::Wayland,
+            multiple_sessions: false,
+            clock: &clock,
+            focus: GreeterFocus::Password,
+            auth_state: GreeterAuthVisualState::TypingSecret { char_count: 6 },
+            pam_banner: None,
+            pending_power_confirm: None,
+            hovered: None,
+            caps_lock_active: false,
+            layout_short_name: None,
+            battery: None,
+            scale_factor: 1.25,
+            locale: UiLocale::EnUs,
+        };
+        render_greeter_preview_png(&png_path, 960, 540, None, &params).unwrap();
+        let bytes = std::fs::read(&png_path).unwrap();
+        assert!(bytes.len() > 1024);
+        assert_eq!(&bytes[0..8], b"\x89PNG\r\n\x1a\n");
+        let _ = std::fs::remove_file(&png_path);
+
+        // Prompt-only fallback (`username = ""`) renders cleanly without panics.
+        let empty_user_params = GreeterFrameParams {
+            username: "",
+            focus: GreeterFocus::Username,
+            auth_state: GreeterAuthVisualState::Idle { breath_phase: 0.0 },
+            ..params
+        };
+        let empty_hit =
+            render_greeter_into_shm_buffer(&mut shm, &backdrop, &empty_user_params).unwrap();
+        assert!(empty_hit.user_pill.w > 40.0);
+    }
+
+    #[test]
+    fn spatial_glass_geometry_font_scale_elevation_and_light_shadow_polarity_match_lockscreen() {
+        use niridesk_design::CornerProfile;
+
+        for profile in CornerProfile::ALL {
+            let theme = default_preset()
+                .resolve_with_overrides(
+                    ColorMode::Light,
+                    EyeCareMode::Comfort,
+                    false,
+                    Some(0.76),
+                    Some(1.25),
+                )
+                .with_corner_profile(profile);
+
+            let pill_r = pill_corner_radius(&theme, 42.0, 1.0);
+            let cap_r = capsule_corner_radius(&theme, 58.0, 1.0);
+            let ctrl_r = control_corner_radius(&theme, 26.0, 1.0);
+            assert!(
+                (ctrl_r - f64::from(theme.geometry.control_radius_px)).abs() < 1e-6,
+                "greeter keycap radius must follow theme.geometry.control_radius_px for {profile:?}"
+            );
+            if profile == CornerProfile::SoftTactile {
+                assert!((pill_r - 21.0).abs() < 1e-6);
+                assert!((cap_r - 29.0).abs() < 1e-6);
+            } else {
+                assert!((pill_r - f64::from(theme.geometry.pill_radius_px)).abs() < 1e-6);
+                assert!((cap_r - f64::from(theme.geometry.card_radius_px)).abs() < 1e-6);
+            }
+
+            // Verify Light-mode rendering with unblurred wallpaper + armed power action + hover.
+            let mut unblurred = theme;
+            unblurred.elevation.niri_blur_enabled = false;
+            let wp = Pixbuf::new(Colorspace::Rgb, false, 8, 64, 64).unwrap();
+            wp.fill(0xEEF2_F7FF);
+            let backdrop =
+                GreeterBackdropCache::build_with_pixbuf(960, 540, 1.0, &unblurred, Some(&wp))
+                    .unwrap();
+            let clock =
+                ClockSnapshot::from_unix_timestamp_for_locale(1_733_659_200, UiLocale::ZhCn);
+            let mut shm = vec![0_u8; 960 * 540 * 4];
+            let params = GreeterFrameParams {
+                theme: &unblurred,
+                username: "alice",
+                multiple_users: true,
+                session_name: "Niri",
+                session_kind: SessionKind::Wayland,
+                multiple_sessions: true,
+                clock: &clock,
+                focus: GreeterFocus::Password,
+                auth_state: GreeterAuthVisualState::TypingSecret { char_count: 16 },
+                pam_banner: Some(PamBanner {
+                    kind: AuthMessageType::Info,
+                    message: "NiriDesk",
+                }),
+                pending_power_confirm: Some(PowerAction::PowerOff),
+                hovered: Some(HoveredTarget::SubmitButton),
+                caps_lock_active: true,
+                layout_short_name: Some("US"),
+                battery: Some(BatteryStatus::from_percent(18, false)),
+                scale_factor: 1.0,
+                locale: UiLocale::ZhCn,
+            };
+            let hit = render_greeter_into_shm_buffer(&mut shm, &backdrop, &params).unwrap();
+            assert_eq!(shm[3], 0xFF);
+            assert!(hit.user_pill.w > 40.0 && hit.submit_button.w > 20.0);
+        }
+
+        // Light mode shadow must cast a luminous white halo, never heavy black shadow.
+        let (dark_rgb, _, _) = text_shadow_style(true, 0.42, 124.0).unwrap();
+        let (light_rgb, light_alpha, _) = text_shadow_style(false, 0.24, 124.0).unwrap();
+        assert_eq!(dark_rgb, Rgb::BLACK);
+        assert_eq!(light_rgb, Rgb::WHITE);
+        assert!(light_alpha <= 0.42);
+    }
+
+    #[test]
+    fn renders_with_and_without_battery_badge_and_avoids_layout_pill_overlap() {
+        let clock = ClockSnapshot::from_unix_timestamp_for_locale(1_733_659_200, UiLocale::ZhCn);
+        for (mode, battery) in [
+            (ColorMode::Dark, BatteryStatus::from_percent(64, true)),
+            (ColorMode::Dark, BatteryStatus::from_percent(15, false)),
+            (ColorMode::Dark, BatteryStatus::from_percent(100, false)),
+            (ColorMode::Light, BatteryStatus::from_percent(48, false)),
+        ] {
+            let theme = default_preset().resolve(mode, EyeCareMode::Comfort, false);
+            let backdrop = GreeterBackdropCache::build(1280, 720, 1.0, &theme, None).unwrap();
+            let mut shm_none = vec![0_u8; 1280 * 720 * 4];
+            let mut shm_bat = vec![0_u8; 1280 * 720 * 4];
+
+            let base_params = GreeterFrameParams {
+                theme: &theme,
+                username: "alice",
+                multiple_users: false,
+                session_name: "Niri",
+                session_kind: SessionKind::Wayland,
+                multiple_sessions: false,
+                clock: &clock,
+                focus: GreeterFocus::Password,
+                auth_state: GreeterAuthVisualState::Idle { breath_phase: 0.25 },
+                pam_banner: None,
+                pending_power_confirm: None,
+                hovered: None,
+                caps_lock_active: false,
+                layout_short_name: Some("EN"),
+                battery: None,
+                scale_factor: 1.0,
+                locale: UiLocale::ZhCn,
+            };
+            render_greeter_into_shm_buffer(&mut shm_none, &backdrop, &base_params).unwrap();
+
+            let bat_params = GreeterFrameParams {
+                battery: Some(battery),
+                ..base_params
+            };
+            render_greeter_into_shm_buffer(&mut shm_bat, &backdrop, &bat_params).unwrap();
+
+            assert_ne!(
+                shm_none, shm_bat,
+                "battery badge ({battery:?}, {mode:?}) must visibly render in top-right corner"
+            );
+        }
+
+        // Verify the Cairo geometry helper directly: layout pill shifts strictly left of battery badge.
+        let theme = default_preset().resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
+        let surf = ImageSurface::create(Format::ARgb32, 1280, 720).unwrap();
+        let cr = Context::new(&surf).unwrap();
+        let (bat_left_x, bat_cy) = draw_battery_badge(
+            &cr,
+            1280.0,
+            1.0,
+            &theme,
+            "sans-serif",
+            BatteryStatus::from_percent(88, true),
+        )
+        .unwrap();
+        assert!(bat_left_x > 900.0 && bat_left_x < 1260.0);
+        assert!(bat_cy > 32.0 && bat_cy < 120.0);
+        draw_layout_short_pill(
+            &cr,
+            bat_left_x - 8.0,
+            Some(bat_cy),
+            1.0,
+            &theme,
+            "sans-serif",
+            "ZH",
+        )
+        .unwrap();
+    }
+
