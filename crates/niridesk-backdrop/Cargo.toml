@@ -1,0 +1,19 @@
+[package]
+name = "niridesk-backdrop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Zero-GTK shared Cairo/Pango/GdkPixbuf frosted-glass backdrop, dither, and badge renderer for niridesk-lock and niridesk-greeter"
+
+[lints]
+workspace = true
+
+[dependencies]
+cairo-rs = { workspace = true, features = ["png"] }
+gdk-pixbuf = { workspace = true }
+glib = { workspace = true }
+pango = { workspace = true }
+niridesk-design = { workspace = true }
+thiserror = { workspace = true }

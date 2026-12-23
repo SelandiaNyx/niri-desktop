@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "6-Domain Spatial Studio control application built with GTK4 4.24 & Libadwaita 1.10"
+description = "All-in-One 11-Page Spatial Studio control center (GTK >= 4.12 & Libadwaita >= 1.5)"
 
 [lints]
 workspace = true

@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/niridesk-ipc",
     "crates/niridesk-design",
+    "crates/niridesk-backdrop",
     "crates/niridesk-sys",
     "crates/niridesk-wayland",
     "crates/niridesk-shell",
@@ -31,6 +32,7 @@ unused_must_use = "deny"
 # Internal workspace crates
 niridesk-ipc = { path = "crates/niridesk-ipc" }
 niridesk-design = { path = "crates/niridesk-design" }
+niridesk-backdrop = { path = "crates/niridesk-backdrop" }
 niridesk-sys = { path = "crates/niridesk-sys" }
 niridesk-wayland = { path = "crates/niridesk-wayland" }
 niridesk-wallpaperd = { path = "crates/niridesk-wallpaperd" }

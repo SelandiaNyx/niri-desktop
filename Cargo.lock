@@ -694,6 +694,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "niridesk-backdrop"
+version = "0.1.0"
+dependencies = [
+ "cairo-rs",
+ "gdk-pixbuf",
+ "glib",
+ "niridesk-design",
+ "pango",
+ "thiserror",
+]
+
+[[package]]
 name = "niridesk-capture"
 version = "0.1.0"
 dependencies = [
@@ -748,6 +760,7 @@ dependencies = [
  "gdk-pixbuf",
  "glib",
  "libc",
+ "niridesk-backdrop",
  "niridesk-design",
  "niridesk-ipc",
  "niridesk-lock",
@@ -784,6 +797,7 @@ dependencies = [
  "gdk-pixbuf",
  "glib",
  "libc",
+ "niridesk-backdrop",
  "niridesk-design",
  "niridesk-ipc",
  "niridesk-sys",
