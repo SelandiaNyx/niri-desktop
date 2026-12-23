@@ -63,6 +63,13 @@ pub struct QuickDeckSurface {
     power_theme: PowerThemeSection,
     focus_timer: FocusTimerSection,
     media_telemetry: MediaTelemetrySection,
+    cast_bar: gtk4::Box,
+    cast_bar_label: gtk4::Label,
+    cast_dyn_box: gtk4::Box,
+    cast_win_btn: gtk4::Button,
+    cast_mon_btn: gtk4::Button,
+    cast_clr_btn: gtk4::Button,
+    cast_stop_btn: gtk4::Button,
     pending_focus: Rc<Cell<bool>>,
 }
 
@@ -128,6 +135,59 @@ impl QuickDeckSurface {
 
         let focus_timer = FocusTimerSection::build(model, &ui_tx);
         let media_telemetry = MediaTelemetrySection::build(model, gap, jump_icon, &ui_tx);
+
+        // Conditional screencast control strip (hidden completely when 0 active casts).
+        let cast_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        cast_bar.add_css_class("nd-subcard");
+        cast_bar.set_visible(false);
+        let cast_bar_label = gtk4::Label::new(None);
+        cast_bar_label.add_css_class("nd-caption");
+        cast_bar_label.set_hexpand(true);
+        cast_bar_label.set_halign(gtk4::Align::Start);
+        cast_bar_label.set_ellipsize(pango::EllipsizeMode::End);
+        cast_bar.append(&cast_bar_label);
+        let cast_dyn_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        let cast_win_btn = gtk4::Button::with_label(tr(loc, "窗口", "Win"));
+        cast_win_btn.add_css_class("nd-chip");
+        cast_win_btn.set_cursor_from_name(Some("pointer"));
+        {
+            let tx = ui_tx.clone();
+            cast_win_btn.connect_clicked(move |_| {
+                let _ = tx.send(UiEvent::CastSetWindow(None));
+            });
+        }
+        let cast_mon_btn = gtk4::Button::with_label(tr(loc, "屏幕", "Mon"));
+        cast_mon_btn.add_css_class("nd-chip");
+        cast_mon_btn.set_cursor_from_name(Some("pointer"));
+        {
+            let tx = ui_tx.clone();
+            cast_mon_btn.connect_clicked(move |_| {
+                let _ = tx.send(UiEvent::CastSetMonitor(None));
+            });
+        }
+        let cast_clr_btn = gtk4::Button::with_label(tr(loc, "清空", "Clr"));
+        cast_clr_btn.add_css_class("nd-chip");
+        cast_clr_btn.set_cursor_from_name(Some("pointer"));
+        {
+            let tx = ui_tx.clone();
+            cast_clr_btn.connect_clicked(move |_| {
+                let _ = tx.send(UiEvent::CastClearTarget);
+            });
+        }
+        cast_dyn_box.append(&cast_win_btn);
+        cast_dyn_box.append(&cast_mon_btn);
+        cast_dyn_box.append(&cast_clr_btn);
+        cast_bar.append(&cast_dyn_box);
+        let cast_stop_btn = gtk4::Button::with_label(tr(loc, "停止", "Stop"));
+        cast_stop_btn.add_css_class("nd-record-pill");
+        cast_stop_btn.set_cursor_from_name(Some("pointer"));
+        {
+            let tx = ui_tx.clone();
+            cast_stop_btn.connect_clicked(move |_| {
+                let _ = tx.send(UiEvent::CastStopAll);
+            });
+        }
+        cast_bar.append(&cast_stop_btn);
 
         // Accordion wiring: opening one inline drawer collapses the others and refreshes on demand
         wire_accordion_button(
@@ -198,6 +258,7 @@ impl QuickDeckSurface {
         card.append(&power_theme.perf_strip);
 
         card.append(&media_telemetry.mpris_card);
+        card.append(&cast_bar);
         card.append(&focus_timer.card);
         card.append(&media_telemetry.tele_card);
 
@@ -304,6 +365,13 @@ impl QuickDeckSurface {
             power_theme,
             focus_timer,
             media_telemetry,
+            cast_bar,
+            cast_bar_label,
+            cast_dyn_box,
+            cast_win_btn,
+            cast_mon_btn,
+            cast_clr_btn,
+            cast_stop_btn,
             pending_focus,
         };
         surface.sync_from_model(model);
@@ -402,6 +470,28 @@ impl QuickDeckSurface {
         self.power_theme.sync_from_model(model);
         self.focus_timer.sync_from_model(model);
         self.media_telemetry.sync_from_model(model);
+
+        self.cast_win_btn.set_label(tr(loc, "窗口", "Win"));
+        self.cast_mon_btn.set_label(tr(loc, "屏幕", "Mon"));
+        self.cast_clr_btn.set_label(tr(loc, "清空", "Clr"));
+        self.cast_stop_btn.set_label(tr(loc, "停止", "Stop"));
+        let cast_count = model.niri.casts.len();
+        if cast_count == 0 {
+            self.cast_bar.set_visible(false);
+        } else {
+            let is_dyn = model.niri.has_dynamic_cast();
+            let has_stoppable = !model.niri.stoppable_session_ids().is_empty();
+            let txt = match (loc, is_dyn) {
+                (niridesk_ipc::UiLocale::ZhCn, true) => format!("动态投屏 {cast_count} 路"),
+                (niridesk_ipc::UiLocale::ZhCn, false) => format!("活跃投屏 {cast_count} 路"),
+                (niridesk_ipc::UiLocale::EnUs, true) => format!("{cast_count} dynamic cast(s)"),
+                (niridesk_ipc::UiLocale::EnUs, false) => format!("{cast_count} active cast(s)"),
+            };
+            self.cast_bar_label.set_text(&txt);
+            self.cast_dyn_box.set_visible(is_dyn);
+            self.cast_stop_btn.set_visible(has_stoppable);
+            self.cast_bar.set_visible(true);
+        }
     }
 
     pub fn collapse_expanders(&self) {

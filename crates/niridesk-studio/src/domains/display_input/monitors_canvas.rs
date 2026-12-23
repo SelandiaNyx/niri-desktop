@@ -106,6 +106,8 @@ impl EditableMonitor {
             position: Some((self.pos_x, self.pos_y)),
             vrr_enabled: self.vrr_enabled,
             vrr_on_demand: self.vrr_on_demand,
+            match_selector: None,
+            identity_mode: niridesk_sys::OutputIdentityMode::AutoEdid,
         }
     }
 }

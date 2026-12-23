@@ -296,7 +296,15 @@ impl WorkspacesSection {
                 dot.set_valign(gtk4::Align::Center);
                 pill_box.append(&dot);
             } else {
-                let num_lbl = gtk4::Label::new(Some(&format!("{:02}", ws.idx)));
+                let ws_label = match ws.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(name) if horizontal => {
+                        let short: String = name.chars().take(4).collect();
+                        format!("{:02}·{short}", ws.idx)
+                    }
+                    Some(_) => format!("{:02}·", ws.idx),
+                    None => format!("{:02}", ws.idx),
+                };
+                let num_lbl = gtk4::Label::new(Some(&ws_label));
                 num_lbl.add_css_class("nd-workspace-index");
                 pill_box.append(&num_lbl);
                 // Show crisp tabular (`tnum`) window count when multiple windows share a space.

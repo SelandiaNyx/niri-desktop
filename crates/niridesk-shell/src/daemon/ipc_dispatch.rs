@@ -572,6 +572,75 @@ pub(super) fn handle_ipc_request(
                 handle_ipc_request,
             )
         }
+        DaemonRequest::CastSetWindow { id } => {
+            handle_ui_event(rc_coord, UiEvent::CastSetWindow(id));
+            DaemonResponse::Ack {
+                message: format!(
+                    "cast_window={}",
+                    id.map_or("focused".to_string(), |v| v.to_string())
+                ),
+            }
+        }
+        DaemonRequest::CastSetMonitor { output } => {
+            let label = output.clone().unwrap_or_else(|| "focused".to_string());
+            handle_ui_event(rc_coord, UiEvent::CastSetMonitor(output));
+            DaemonResponse::Ack {
+                message: format!("cast_monitor={label}"),
+            }
+        }
+        DaemonRequest::CastClearTarget => {
+            handle_ui_event(rc_coord, UiEvent::CastClearTarget);
+            DaemonResponse::Ack {
+                message: "cast_target=cleared".to_string(),
+            }
+        }
+        DaemonRequest::CastStop { session_id } => {
+            handle_ui_event(rc_coord, UiEvent::CastStop(session_id));
+            DaemonResponse::Ack {
+                message: format!("cast_stopped_session={session_id}"),
+            }
+        }
+        DaemonRequest::CastStopAll => {
+            let count = rc_coord.borrow().model.niri.stoppable_session_ids().len();
+            handle_ui_event(rc_coord, UiEvent::CastStopAll);
+            DaemonResponse::Ack {
+                message: format!("cast_stopped_all={count}"),
+            }
+        }
+        DaemonRequest::WorkspaceRename { name, workspace } => {
+            let trimmed = name.trim().to_string();
+            if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+                DaemonResponse::Error {
+                    code: ErrorCode::InvalidArgument,
+                    message: "workspace name must be non-empty and contain no control characters"
+                        .to_string(),
+                }
+            } else {
+                handle_ui_event(
+                    rc_coord,
+                    UiEvent::WorkspaceRename {
+                        name: trimmed.clone(),
+                        workspace,
+                    },
+                );
+                DaemonResponse::Ack {
+                    message: format!("workspace_renamed={trimmed}"),
+                }
+            }
+        }
+        DaemonRequest::WorkspaceClearName { workspace } => {
+            handle_ui_event(rc_coord, UiEvent::WorkspaceClearName { workspace });
+            DaemonResponse::Ack {
+                message: "workspace_name_cleared".to_string(),
+            }
+        }
+        DaemonRequest::ToggleOverview => {
+            handle_ui_event(rc_coord, UiEvent::ToggleOverview);
+            let open = !rc_coord.borrow().model.niri.overview_open;
+            DaemonResponse::Ack {
+                message: format!("overview_open={open}"),
+            }
+        }
     };
 
     elapsed_us_and_record(rc_coord, started);

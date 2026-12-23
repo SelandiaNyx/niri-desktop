@@ -40,6 +40,7 @@ pub enum RailHitTarget {
     AppWindow(u64),
     Clock,
     Recording,
+    CastPill,
     MediaCapsule,
     TelemetryCpu,
     TelemetryGpu,
@@ -65,6 +66,7 @@ impl RailHitTarget {
             Self::AppWindow(wid) => format!("app:{wid}"),
             Self::Clock => "clock".to_string(),
             Self::Recording => "recording".to_string(),
+            Self::CastPill => "cast".to_string(),
             Self::MediaCapsule => "media".to_string(),
             Self::TelemetryCpu => "telem_cpu".to_string(),
             Self::TelemetryGpu => "telem_gpu".to_string(),
@@ -290,9 +292,17 @@ pub fn build_rail_scene_layout(
             } else if is_empty {
                 20
             } else if ws.active && ws.column_count > 1 {
-                40
+                if ws.name.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                    64
+                } else {
+                    40
+                }
             } else if ws.active {
-                32
+                if ws.name.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                    54
+                } else {
+                    32
+                }
             } else {
                 28
             }
@@ -360,6 +370,10 @@ pub fn build_rail_scene_layout(
     };
     if state.recording_active {
         activity_span += if vertical { 24 } else { 62 };
+    }
+    let cast_visible = state.active_cast_count > 0;
+    if cast_visible {
+        activity_span += if vertical { 26 } else { 66 };
     }
     if state.focus_timer_label.is_some() {
         activity_span += if vertical { 34 } else { 58 };
@@ -679,7 +693,14 @@ pub fn build_rail_scene_layout(
             };
             texts.push(RailTextDraw {
                 rect: lbl_rect,
-                text: ws.idx.to_string(),
+                text: match ws.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(name) if !vertical => {
+                        let short: String = name.chars().take(3).collect();
+                        format!("{}·{short}", ws.idx)
+                    }
+                    Some(_) => format!("{}·", ws.idx),
+                    None => ws.idx.to_string(),
+                },
                 logical_px: 12.0,
                 bold: true,
                 mono: true,
@@ -721,7 +742,10 @@ pub fn build_rail_scene_layout(
             });
             texts.push(RailTextDraw {
                 rect: cell_rect,
-                text: ws.idx.to_string(),
+                text: match ws.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(_) => format!("{}·", ws.idx),
+                    None => ws.idx.to_string(),
+                },
                 logical_px: 11.5,
                 bold: false,
                 mono: true,
@@ -962,6 +986,52 @@ pub fn build_rail_scene_layout(
                     target: RailHitTarget::Recording,
                 });
                 ccur += rec_span + 2;
+            }
+
+            if cast_visible {
+                let cast_span = if vertical { 24 } else { 64 };
+                let cast_rect = make_rect(ccur, cast_span, btn_cross_inset + 2, btn_cross - 4);
+                let is_hovered = hovered_target == Some(&RailHitTarget::CastPill);
+                let cast_bg = if state.active_cast_dynamic {
+                    if is_hovered { accent_f } else { accent_soft_f }
+                } else if is_hovered {
+                    warn_f
+                } else {
+                    warn_soft_f
+                };
+                fills.push(RailFillRect {
+                    rect: cast_rect,
+                    radius_px: (btn_cross as f32 - 4.0) * 0.5,
+                    rgba: cast_bg,
+                });
+                let cast_fg = if is_hovered {
+                    on_accent_u8
+                } else if state.active_cast_dynamic {
+                    accent_u8
+                } else {
+                    warn_u8
+                };
+                let cast_txt = if vertical {
+                    state.active_cast_count.min(9).to_string()
+                } else if let Some(lbl) = state.active_cast_label.as_deref() {
+                    lbl.to_string()
+                } else {
+                    format!("CAST {}", state.active_cast_count)
+                };
+                texts.push(RailTextDraw {
+                    rect: cast_rect,
+                    text: cast_txt,
+                    logical_px: 10.0,
+                    bold: true,
+                    mono: true,
+                    color_rgba: cast_fg,
+                    align: RailTextAlign::Center,
+                });
+                hit_boxes.push(RailHitBox {
+                    rect: cast_rect,
+                    target: RailHitTarget::CastPill,
+                });
+                ccur += cast_span + 2;
             }
 
             if let Some(ref timer) = state.focus_timer_label {
@@ -1973,5 +2043,54 @@ mod tests {
         );
         assert!(off_scene.texts.iter().any(|t| t.text == "离线"));
         assert!(!off_scene.texts.iter().any(|t| t.text == "↓"));
+    }
+
+    #[test]
+    fn cast_pill_has_zero_footprint_when_idle_and_renders_when_active() {
+        let theme = default_preset().resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
+        let margin = rail_edge_margin_px(&theme);
+        let idle = sample_state("floating_islands", "top");
+        let idle_scene = build_rail_scene_layout(
+            &idle,
+            &theme,
+            StageEdge::Top,
+            1920,
+            1080,
+            margin,
+            14,
+            None,
+            0.0,
+        );
+        assert!(
+            !idle_scene
+                .hit_boxes
+                .iter()
+                .any(|b| b.target == RailHitTarget::CastPill),
+            "cast pill must have zero footprint when active_cast_count == 0"
+        );
+
+        let mut active = idle;
+        active.active_cast_count = 1;
+        active.active_cast_dynamic = true;
+        active.active_cast_label = Some("WIN".to_string());
+        let active_scene = build_rail_scene_layout(
+            &active,
+            &theme,
+            StageEdge::Top,
+            1920,
+            1080,
+            margin,
+            14,
+            None,
+            0.0,
+        );
+        assert!(
+            active_scene
+                .hit_boxes
+                .iter()
+                .any(|b| b.target == RailHitTarget::CastPill),
+            "cast pill hit-box must exist when active_cast_count > 0"
+        );
+        assert!(active_scene.texts.iter().any(|t| t.text == "WIN"));
     }
 }

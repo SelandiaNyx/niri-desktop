@@ -306,6 +306,27 @@ async fn run_backend_worker(
                     BackendCommand::ToggleOverview => {
                         telemetry.toggle_overview().await;
                     }
+                    BackendCommand::CastSetWindow(id) => {
+                        telemetry.cast_set_window(id).await;
+                    }
+                    BackendCommand::CastSetMonitor(output) => {
+                        telemetry.cast_set_monitor(output).await;
+                    }
+                    BackendCommand::CastClearTarget => {
+                        telemetry.cast_clear_target().await;
+                    }
+                    BackendCommand::CastStop(session_id) => {
+                        telemetry.cast_stop(session_id).await;
+                    }
+                    BackendCommand::CastStopAll(session_ids) => {
+                        telemetry.cast_stop_all(session_ids).await;
+                    }
+                    BackendCommand::WorkspaceRename { name, workspace } => {
+                        telemetry.workspace_rename(name, workspace).await;
+                    }
+                    BackendCommand::WorkspaceClearName { workspace } => {
+                        telemetry.workspace_clear_name(workspace).await;
+                    }
                     BackendCommand::SetVolumePercent(pct) => {
                         audio_disp.set_volume_percent(pct).await;
                     }

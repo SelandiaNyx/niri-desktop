@@ -316,6 +316,20 @@ pub enum UiEvent {
     ToggleScreenRecord,
     TriggerOcrCapture,
     TriggerColorPick,
+    OpenCastMenu,
+    NiriCastsSynced(Vec<niridesk_sys::NiriCast>),
+    CastSetWindow(Option<u64>),
+    CastSetMonitor(Option<String>),
+    CastClearTarget,
+    CastStop(u64),
+    CastStopAll,
+    WorkspaceRename {
+        name: String,
+        workspace: Option<String>,
+    },
+    WorkspaceClearName {
+        workspace: Option<String>,
+    },
 
     // App launching & Clipboard actions
     LaunchDesktopApp {
@@ -540,6 +554,18 @@ pub enum BackendCommand {
     FocusWindow(u64),
     CloseWindow(u64),
     ToggleOverview,
+    CastSetWindow(Option<u64>),
+    CastSetMonitor(Option<String>),
+    CastClearTarget,
+    CastStop(u64),
+    CastStopAll(Vec<u64>),
+    WorkspaceRename {
+        name: String,
+        workspace: Option<String>,
+    },
+    WorkspaceClearName {
+        workspace: Option<String>,
+    },
 
     SetVolumePercent(u16),
     StepVolume(i16),
@@ -1233,6 +1259,8 @@ pub struct ShellModel {
     pub desktop_apps: Vec<DesktopAppEntry>,
     pub desktop_apps_gen: u64,
     pub niri: NiriLiveState,
+    /// Most recently focused non-NiriDesk business window ID (prevents focus-loss race on Cast menu click).
+    pub last_focused_window_id: Option<u64>,
     pub audio: AudioSnapshot,
     pub network_status: Option<NetworkStatus>,
     pub wifi_aps: Vec<WifiAccessPoint>,
@@ -1333,6 +1361,10 @@ impl ShellModel {
             clock_timezone,
             rail_style: user_state.appearance.rail_style,
             rail_show_telemetry: user_state.appearance.rail_show_telemetry,
+            active_cast_count: 0,
+            active_cast_dynamic: false,
+            active_cast_summary: None,
+            overview_open: false,
         };
 
         let initial_audio = AudioSnapshot {
@@ -1355,6 +1387,7 @@ impl ShellModel {
             desktop_apps: Vec::new(),
             desktop_apps_gen: 0,
             niri: NiriLiveState::default(),
+            last_focused_window_id: None,
             audio: initial_audio,
             network_status: None,
             wifi_aps: Vec::new(),

@@ -65,6 +65,7 @@ pub(super) struct CenterZoneSection {
     pub clock_day_label: gtk4::Label,
     pub clock_inline_label: gtk4::Label,
     pub record_pill_btn: gtk4::Button,
+    pub cast_pill_btn: gtk4::Button,
     pub recording_state: Rc<Cell<(bool, u64)>>,
     pub activity_capsule: gtk4::Box,
     pub focus_timer_btn: gtk4::Button,
@@ -274,6 +275,17 @@ pub(super) fn build_center_zone(
         });
     }
 
+    let cast_pill_btn = gtk4::Button::with_label(tr(loc, "投屏", "CAST"));
+    cast_pill_btn.add_css_class("nd-pill");
+    cast_pill_btn.set_cursor_from_name(Some("pointer"));
+    cast_pill_btn.set_visible(false);
+    {
+        let tx = ui_tx.clone();
+        cast_pill_btn.connect_clicked(move |_| {
+            let _ = tx.send(UiEvent::OpenCastMenu);
+        });
+    }
+
     let activity_capsule = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
     activity_capsule.add_css_class("nd-rail-capsule");
     activity_capsule.set_halign(gtk4::Align::Center);
@@ -392,6 +404,7 @@ pub(super) fn build_center_zone(
         clock_day_label,
         clock_inline_label,
         record_pill_btn,
+        cast_pill_btn,
         recording_state,
         activity_capsule,
         focus_timer_btn,
@@ -768,6 +781,58 @@ impl CenterZoneSection {
             rail_w,
             loc,
         );
+    }
+
+    pub fn sync_cast_pill(&self, model: &ShellModel, horizontal: bool, rail_w: i32) {
+        let loc = model.locale();
+        let count = model.niri.casts.len();
+        if count == 0 {
+            self.cast_pill_btn.set_label(tr(loc, "投屏", "CAST"));
+            self.cast_pill_btn.set_visible(false);
+            return;
+        }
+        let is_dynamic = model.niri.has_dynamic_cast();
+        let dims = RailCellDims::for_rail(rail_w);
+        if horizontal {
+            let label = match loc {
+                UiLocale::ZhCn => {
+                    if is_dynamic {
+                        format!("动态投屏 {count}")
+                    } else {
+                        format!("投屏 {count}")
+                    }
+                }
+                UiLocale::EnUs => {
+                    if is_dynamic {
+                        format!("DYN {count}")
+                    } else {
+                        format!("CAST {count}")
+                    }
+                }
+            };
+            self.cast_pill_btn.set_label(&label);
+            self.cast_pill_btn.set_size_request(-1, dims.pod_btn_dim);
+        } else {
+            self.cast_pill_btn.set_label(&count.min(9).to_string());
+            self.cast_pill_btn
+                .set_size_request(dims.compact_record_dim, dims.compact_record_dim.min(28));
+        }
+        let tip = match (loc, is_dynamic) {
+            (UiLocale::ZhCn, true) => {
+                format!("{count} 路活跃投屏（含动态目标）· 点击管理或切换目标")
+            }
+            (UiLocale::ZhCn, false) => {
+                format!("{count} 路活跃投屏（固定目标）· 点击查看或停止")
+            }
+            (UiLocale::EnUs, true) => {
+                format!("{count} active cast(s) (dynamic) · Click to switch target")
+            }
+            (UiLocale::EnUs, false) => {
+                format!("{count} active cast(s) (fixed) · Click to inspect or stop")
+            }
+        };
+        set_accessible_tooltip(&self.cast_pill_btn, &tip);
+        self.cast_pill_btn.set_visible(true);
     }
 
     /// Fast `O(1)` update of just the DND micro-status indicator inside the Activity Capsule.

@@ -833,6 +833,22 @@ pub(crate) fn resolve_stage_rail_tooltip_rich(
             None,
             Some(tr(loc, "点击停止录制", "Click to stop").to_string()),
         )),
+        "cast" => {
+            let count = model.niri.casts.len();
+            let is_dyn = model.niri.has_dynamic_cast();
+            let primary = match (loc, is_dyn) {
+                (UiLocale::ZhCn, true) => format!("活跃投屏 {count} 路（动态目标）"),
+                (UiLocale::ZhCn, false) => format!("活跃投屏 {count} 路（固定目标）"),
+                (UiLocale::EnUs, true) => format!("{count} active cast(s) (dynamic)"),
+                (UiLocale::EnUs, false) => format!("{count} active cast(s) (fixed)"),
+            };
+            let hint = tr(
+                loc,
+                "点击管理或切换投屏目标",
+                "Click to manage or switch target",
+            );
+            Some(RailTooltipCopy::new(primary, None, Some(hint.to_string())))
+        }
         "telem_cpu" | "telem_sys" => {
             if let Some(t) = model.telemetry.as_ref() {
                 let pct = t.cpu.usage_percent.clamp(0.0, 100.0);
@@ -1527,8 +1543,9 @@ mod tests {
 
         // Built-in buttons expose crisp copy in both locales
         for key in [
-            "launcher", "clock", "recording", "telem_cpu", "telem_gpu", "telem_mem", "telem_net",
-            "vol", "net", "bt", "batt", "perf", "notif", "ai", "deck", "power", "ws:1",
+            "launcher", "clock", "recording", "cast", "telem_cpu", "telem_gpu", "telem_mem",
+            "telem_net", "vol", "net", "bt", "batt", "perf", "notif", "ai", "deck", "power",
+            "ws:1",
         ] {
             let copy = resolve_stage_rail_tooltip_rich(&model, key)
                 .unwrap_or_else(|| panic!("missing tooltip for {key}"));

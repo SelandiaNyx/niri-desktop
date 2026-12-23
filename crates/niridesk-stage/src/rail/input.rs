@@ -87,6 +87,7 @@ impl RailInputState {
             (RailHitTarget::Clock, BTN_LEFT) => Some(StageRailAction::ToggleClockDrawer),
             (RailHitTarget::Clock, BTN_RIGHT) => Some(StageRailAction::OpenQuickDeck),
             (RailHitTarget::Recording, BTN_LEFT) => Some(StageRailAction::ToggleRecording),
+            (RailHitTarget::CastPill, BTN_LEFT | BTN_RIGHT) => Some(StageRailAction::OpenCastMenu),
             (RailHitTarget::MediaCapsule, BTN_LEFT | BTN_RIGHT) => {
                 Some(StageRailAction::ToggleMediaIsland)
             }

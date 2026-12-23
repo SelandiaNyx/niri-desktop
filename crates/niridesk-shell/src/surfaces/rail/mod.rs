@@ -21,6 +21,7 @@
 //! integrate cleanly while unlocking true multi-island wallpaper visibility.
 
 pub(crate) mod bundled_icons;
+mod cast_menu;
 mod islands;
 mod layout_reflow;
 mod running_apps;
@@ -45,6 +46,7 @@ use tokio::sync::mpsc::UnboundedSender;
 #[cfg(test)]
 pub(crate) use layout_reflow::RailCellDims;
 
+use cast_menu::CastMenuHost;
 use islands::RailIslandHost;
 use layout_reflow::{LayoutReflowController, RailCellDims as CellDims, RailReflowTargets};
 use running_apps::RunningAppsSection;
@@ -125,6 +127,7 @@ pub struct SpatialRailSurface {
     controls: ControlsAndActionsSection,
     layout: LayoutReflowController,
     active_popover: ActiveRailPopoverSlot,
+    cast_menu: CastMenuHost,
     locale: Rc<Cell<UiLocale>>,
     _focus_timer_sub: RailBadgeCallback,
 }
@@ -179,6 +182,7 @@ impl SpatialRailSurface {
             clock_day_label: center.clock_day_label.clone(),
             clock_inline_label: center.clock_inline_label.clone(),
             record_pill_btn: center.record_pill_btn.clone(),
+            cast_pill_btn: center.cast_pill_btn.clone(),
             recording_state: Rc::clone(&center.recording_state),
             locale: Rc::clone(&locale),
             activity_capsule: center.activity_capsule.clone(),
@@ -225,6 +229,7 @@ impl SpatialRailSurface {
             controls,
             layout,
             active_popover,
+            cast_menu: CastMenuHost::new(&ui_tx),
             locale,
             _focus_timer_sub: focus_timer_sub,
         };
@@ -276,6 +281,7 @@ impl SpatialRailSurface {
         } else {
             self.tray.dismiss_standalone_menu();
         }
+        self.cast_menu.dismiss();
         self.host.set_stage_suspended(suspended);
     }
 
@@ -481,6 +487,11 @@ impl SpatialRailSurface {
         );
         self.refresh_clock();
         self.sync_recording_pill(model);
+        self.center.sync_cast_pill(
+            model,
+            self.layout.current_edge.get().is_horizontal(),
+            self.layout.current_rail_w.get(),
+        );
         self.controls.sync_from_model(model, loc);
         self.center.sync_activity_capsule(
             model,
@@ -620,5 +631,30 @@ impl SpatialRailSurface {
             self.host.tray_popover_window(),
             &self.active_popover,
         );
+    }
+
+    /// Toggle or open the non-focus-stealing Cast quick control overlay (`KeyboardMode::None`).
+    pub fn toggle_cast_menu(&self, model: &ShellModel) {
+        if self.cast_menu.is_open() {
+            self.cast_menu.dismiss();
+        } else {
+            self.cast_menu.present(model);
+        }
+    }
+
+    /// Dismiss the Cast quick control overlay when casts stop or another surface opens.
+    pub fn dismiss_cast_menu(&self) {
+        self.cast_menu.dismiss();
+    }
+
+    /// Refresh the Cast quick menu in-place if it is currently visible and casts remain active.
+    pub fn sync_cast_menu_if_open(&self, model: &ShellModel) {
+        if self.cast_menu.is_open() {
+            if model.niri.casts.is_empty() {
+                self.cast_menu.dismiss();
+            } else {
+                self.cast_menu.present(model);
+            }
+        }
     }
 }

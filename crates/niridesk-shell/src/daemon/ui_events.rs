@@ -441,6 +441,136 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
                 .backend
                 .send(BackendCommand::ToggleOverview);
         }
+        UiEvent::OpenCastMenu => {
+            let guard = rc_coord.borrow();
+            guard.rail.toggle_cast_menu(&guard.model);
+        }
+        UiEvent::NiriCastsSynced(casts) => {
+            let mut guard = rc_coord.borrow_mut();
+            guard.model.niri.casts.clear();
+            for cast in casts {
+                guard.model.niri.casts.insert(cast.stream_id, cast);
+            }
+            sync_niri_cast_snapshot(&mut guard.model);
+            guard.rail.sync_from_model(&guard.model);
+            guard.rail.sync_cast_menu_if_open(&guard.model);
+            guard.stage_rail_dirty = true;
+            drop(guard);
+            schedule_coalesced_ui_flush(rc_coord);
+        }
+        UiEvent::CastSetWindow(id_opt) => {
+            let (resolved_id, loc) = {
+                let guard = rc_coord.borrow();
+                (
+                    id_opt.or(guard.model.last_focused_window_id),
+                    guard.model.locale(),
+                )
+            };
+            rc_coord
+                .borrow()
+                .backend
+                .send(BackendCommand::CastSetWindow(resolved_id));
+            let label = match (loc, resolved_id) {
+                (UiLocale::ZhCn, Some(id)) => format!("已切换投屏至窗口 #{id}"),
+                (UiLocale::ZhCn, None) => "已切换投屏至当前焦点窗口".to_string(),
+                (UiLocale::EnUs, Some(id)) => format!("Cast switched to window #{id}"),
+                (UiLocale::EnUs, None) => "Cast switched to focused window".to_string(),
+            };
+            rc_coord.borrow().osd.show_payload(&OsdPayload::Custom {
+                icon: "video-display-symbolic".to_string(),
+                label,
+                progress: None,
+            });
+        }
+        UiEvent::CastSetMonitor(output) => {
+            let loc = rc_coord.borrow().model.locale();
+            let label = match (&output, loc) {
+                (Some(out), UiLocale::ZhCn) => format!("已切换投屏至显示器 {out}"),
+                (None, UiLocale::ZhCn) => "已切换投屏至当前显示器".to_string(),
+                (Some(out), UiLocale::EnUs) => format!("Cast switched to monitor {out}"),
+                (None, UiLocale::EnUs) => "Cast switched to focused monitor".to_string(),
+            };
+            rc_coord
+                .borrow()
+                .backend
+                .send(BackendCommand::CastSetMonitor(output));
+            rc_coord.borrow().osd.show_payload(&OsdPayload::Custom {
+                icon: "video-display-symbolic".to_string(),
+                label,
+                progress: None,
+            });
+        }
+        UiEvent::CastClearTarget => {
+            let loc = rc_coord.borrow().model.locale();
+            rc_coord
+                .borrow()
+                .backend
+                .send(BackendCommand::CastClearTarget);
+            rc_coord.borrow().osd.show_payload(&OsdPayload::Custom {
+                icon: "video-display-symbolic".to_string(),
+                label: niridesk_design::tr(loc, "已清空动态投屏画面", "Cleared dynamic cast target")
+                    .to_string(),
+                progress: None,
+            });
+        }
+        UiEvent::CastStop(session_id) => {
+            let loc = rc_coord.borrow().model.locale();
+            rc_coord
+                .borrow()
+                .backend
+                .send(BackendCommand::CastStop(session_id));
+            rc_coord.borrow().osd.show_payload(&OsdPayload::Custom {
+                icon: "media-playback-stop-symbolic".to_string(),
+                label: niridesk_design::tr(loc, "已停止投屏会话", "Stopped screencast session").to_string(),
+                progress: None,
+            });
+        }
+        UiEvent::CastStopAll => {
+            let (ids, loc) = {
+                let guard = rc_coord.borrow();
+                (guard.model.niri.stoppable_session_ids(), guard.model.locale())
+            };
+            let count = ids.len();
+            if !ids.is_empty() {
+                rc_coord
+                    .borrow()
+                    .backend
+                    .send(BackendCommand::CastStopAll(ids));
+            }
+            let label = match loc {
+                UiLocale::ZhCn => {
+                    if count == 0 {
+                        "当前没有可停止的投屏会话".to_string()
+                    } else {
+                        format!("已停止 {count} 个投屏会话")
+                    }
+                }
+                UiLocale::EnUs => {
+                    if count == 0 {
+                        "No stoppable cast sessions".to_string()
+                    } else {
+                        format!("Stopped {count} cast session(s)")
+                    }
+                }
+            };
+            rc_coord.borrow().osd.show_payload(&OsdPayload::Custom {
+                icon: "media-playback-stop-symbolic".to_string(),
+                label,
+                progress: None,
+            });
+        }
+        UiEvent::WorkspaceRename { name, workspace } => {
+            rc_coord
+                .borrow()
+                .backend
+                .send(BackendCommand::WorkspaceRename { name, workspace });
+        }
+        UiEvent::WorkspaceClearName { workspace } => {
+            rc_coord
+                .borrow()
+                .backend
+                .send(BackendCommand::WorkspaceClearName { workspace });
+        }
         UiEvent::SetVolumePercent(pct) => {
             let mut guard = rc_coord.borrow_mut();
             let max_v = if guard.model.audio.overamp_enabled {
@@ -1398,6 +1528,13 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
             if let Some(win) = niri_live.focused_window() {
                 guard.model.snapshot.focused_app_id = win.app_id.clone();
                 guard.model.snapshot.focused_title = win.title.clone();
+                let is_shell_overlay = win
+                    .app_id
+                    .as_deref()
+                    .is_some_and(|id| id.to_ascii_lowercase().starts_with("niridesk-"));
+                if !is_shell_overlay {
+                    guard.model.last_focused_window_id = Some(win.id);
+                }
             } else {
                 guard.model.snapshot.focused_app_id = None;
                 guard.model.snapshot.focused_title = None;
@@ -1424,9 +1561,11 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
             }
 
             guard.model.niri = niri_live;
+            sync_niri_cast_snapshot(&mut guard.model);
             guard.model.omni_data_gen = guard.model.omni_data_gen.wrapping_add(1);
             guard.sync_snapshot_surfaces();
             guard.rail.sync_from_model(&guard.model);
+            guard.rail.sync_cast_menu_if_open(&guard.model);
             guard.stage_rail_dirty = true;
             if guard.is_omniray_open() && guard.omniray.current_mode() == OmniMode::Windows {
                 guard.omniray.refresh_results(&guard.model);
@@ -1716,6 +1855,28 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
             }
         }
     }
+}
+
+/// Mirror active Niri 26.04 screencast and Overview states onto `ShellStateSnapshot`.
+fn sync_niri_cast_snapshot(model: &mut crate::state::ShellModel) {
+    let count = model.niri.casts.len();
+    let is_dyn = model.niri.has_dynamic_cast();
+    model.snapshot.active_cast_count = u32::try_from(count).unwrap_or(u32::MAX);
+    model.snapshot.active_cast_dynamic = is_dyn;
+    model.snapshot.overview_open = model.niri.overview_open;
+    model.snapshot.active_cast_summary = if count == 0 {
+        None
+    } else if is_dyn {
+        Some(match model.locale() {
+            UiLocale::ZhCn => format!("动态投屏 {count} 路"),
+            UiLocale::EnUs => format!("{count} dynamic cast(s)"),
+        })
+    } else {
+        Some(match model.locale() {
+            UiLocale::ZhCn => format!("投屏 {count} 路"),
+            UiLocale::EnUs => format!("{count} cast(s)"),
+        })
+    };
 }
 
 #[cfg(test)]

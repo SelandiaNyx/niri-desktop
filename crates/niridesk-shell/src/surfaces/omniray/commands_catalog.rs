@@ -53,6 +53,11 @@ pub(crate) enum OsActionKind {
     CycleArchetype,
     ToggleAudioMute,
     ToggleRailStyle,
+    ToggleOverview,
+    CastSetFocusedWindow,
+    CastSetFocusedMonitor,
+    CastClearTarget,
+    CastStopAll,
 }
 
 /// Static descriptor for an Instant OS Action item in Omni-Ray.
@@ -130,6 +135,11 @@ impl OsActionEntry {
                     show_telemetry: None,
                 }
             }
+            OsActionKind::ToggleOverview => UiEvent::ToggleOverview,
+            OsActionKind::CastSetFocusedWindow => UiEvent::CastSetWindow(None),
+            OsActionKind::CastSetFocusedMonitor => UiEvent::CastSetMonitor(None),
+            OsActionKind::CastClearTarget => UiEvent::CastClearTarget,
+            OsActionKind::CastStopAll => UiEvent::CastStopAll,
         }
     }
 
@@ -194,6 +204,18 @@ impl OsActionEntry {
                 RailStyle::FloatingIslands => "Islands",
                 RailStyle::UnifiedSpine => "Spine",
             }),
+            (OsActionKind::ToggleOverview, UiLocale::ZhCn) => {
+                Some(if model.niri.overview_open { "已打开" } else { "未打开" })
+            }
+            (OsActionKind::ToggleOverview, UiLocale::EnUs) => {
+                Some(if model.niri.overview_open { "Open" } else { "Closed" })
+            }
+            (OsActionKind::CastStopAll, UiLocale::ZhCn) => {
+                Some(if model.niri.casts.is_empty() { "无投屏" } else { "投屏中" })
+            }
+            (OsActionKind::CastStopAll, UiLocale::EnUs) => {
+                Some(if model.niri.casts.is_empty() { "Idle" } else { "Active" })
+            }
             (
                 OsActionKind::FocusMode
                 | OsActionKind::GamingMode
@@ -515,6 +537,61 @@ pub(crate) const OS_ACTIONS: &[OsActionEntry] = &[
         subtitle_zh: "在悬浮岛屿与统一侧边脊柱两种导轨排版风格间即时切换",
         subtitle_en: "Switch Rail layout live between Floating Islands and Unified Spine",
         keywords: "rail bar style islands spine floating unified 侧边栏 导轨 浮岛 脊柱",
+    },
+    OsActionEntry {
+        id: "action-toggle-overview",
+        kind: OsActionKind::ToggleOverview,
+        icon_name: "view-grid-symbolic",
+        shortcut_hint: None,
+        title_zh: "切换工作区总览视图",
+        title_en: "Toggle Workspace Overview",
+        subtitle_zh: "展开或收起原生工作区缩放总览界面",
+        subtitle_en: "Open or close Niri native workspace overview mode",
+        keywords: "overview workspaces zoom expose 总览 工作区总览 缩放",
+    },
+    OsActionEntry {
+        id: "action-cast-window",
+        kind: OsActionKind::CastSetFocusedWindow,
+        icon_name: "video-display-symbolic",
+        shortcut_hint: None,
+        title_zh: "动态投屏切至当前窗口",
+        title_en: "Switch Dynamic Cast to Window",
+        subtitle_zh: "将活跃的动态投屏目标切换至最近聚焦的业务窗口",
+        subtitle_en: "Retarget active dynamic screencast to the last focused window",
+        keywords: "cast screencast dynamic window share 投屏 屏幕共享 窗口",
+    },
+    OsActionEntry {
+        id: "action-cast-monitor",
+        kind: OsActionKind::CastSetFocusedMonitor,
+        icon_name: "video-display-symbolic",
+        shortcut_hint: None,
+        title_zh: "动态投屏切至当前显示器",
+        title_en: "Switch Dynamic Cast to Monitor",
+        subtitle_zh: "将活跃的动态投屏目标切换至当前焦点显示器输出",
+        subtitle_en: "Retarget active dynamic screencast to the focused monitor",
+        keywords: "cast screencast dynamic monitor output share 投屏 显示器 屏幕共享",
+    },
+    OsActionEntry {
+        id: "action-cast-clear",
+        kind: OsActionKind::CastClearTarget,
+        icon_name: "action-unavailable-symbolic",
+        shortcut_hint: None,
+        title_zh: "清空动态投屏画面",
+        title_en: "Clear Dynamic Cast Target",
+        subtitle_zh: "暂时将活跃的动态投屏画面置空以保护隐私",
+        subtitle_en: "Temporarily clear active dynamic screencast output for privacy",
+        keywords: "cast clear blank privacy hide 投屏 清空 隐私 黑屏",
+    },
+    OsActionEntry {
+        id: "action-cast-stop-all",
+        kind: OsActionKind::CastStopAll,
+        icon_name: "media-playback-stop-symbolic",
+        shortcut_hint: None,
+        title_zh: "停止全部投屏会话",
+        title_en: "Stop All Screencast Sessions",
+        subtitle_zh: "一键终止所有支持停止控制的投屏会话",
+        subtitle_en: "Stop every active stoppable PipeWire screencast session",
+        keywords: "cast stop end screencast share 投屏 停止 结束共享",
     },
 ];
 
@@ -1492,6 +1569,36 @@ pub(crate) const STUDIO_SETTINGS: &[StudioSettingEntry] = &[
         subtitle_en: "Export portable configs as a .tar.gz bundle with tar-slip-safe preview and KDL import",
         keywords: "configs-portable-bundle portable bundle migrate export import tar.gz backup migration 迁移包 导出 导入 跨机迁移 打包",
     },
+    StudioSettingEntry {
+        tab: StudioTab::DisplayInput,
+        card_id: "display-overview-gestures",
+        icon_name: "view-grid-symbolic",
+        title_zh: "总览视图与边缘手势",
+        title_en: "Overview & Edge Gestures",
+        subtitle_zh: "配置总览缩放、背景色、工作区阴影以及热角和拖拽边缘滚动手势",
+        subtitle_en: "Configure overview zoom, backdrop color, shadows, hot corners, and drag edge scroll",
+        keywords: "display-overview-gestures overview gestures hot-corners dnd edge scroll zoom 总览 手势 热角 边缘滚动",
+    },
+    StudioSettingEntry {
+        tab: StudioTab::DisplayInput,
+        card_id: "display-named-workspaces",
+        icon_name: "view-paged-symbolic",
+        title_zh: "命名工作区管理",
+        title_en: "Named Workspaces",
+        subtitle_zh: "区分持久化固定命名工作区与当前会话临时重命名",
+        subtitle_en: "Manage persistent named workspaces separately from temporary session renames",
+        keywords: "display-named-workspaces workspace name persistent rename 命名工作区 工作区 重命名",
+    },
+    StudioSettingEntry {
+        tab: StudioTab::AudioCapture,
+        card_id: "capture-dynamic-cast",
+        icon_name: "video-display-symbolic",
+        title_zh: "动态投屏与共享管理",
+        title_en: "Dynamic Cast & Screen Sharing",
+        subtitle_zh: "查看活跃投屏会话、切换动态共享目标并检查隐私屏蔽规则",
+        subtitle_en: "Inspect active casts, switch dynamic targets, and review privacy shield rules",
+        keywords: "capture-dynamic-cast cast screencast pipewire share privacy 动态投屏 投屏 屏幕共享 隐私",
+    },
 ];
 
 /// Audit every [`OS_ACTIONS`] and [`STUDIO_SETTINGS`] entry for valid `card_id` format and strict
@@ -1628,8 +1735,8 @@ mod tests {
 
         assert_eq!(
             STUDIO_SETTINGS.len(),
-            96,
-            "expected full 100% parity (96 unique Studio cards) in STUDIO_SETTINGS"
+            99,
+            "expected full 100% parity (99 unique Studio cards) in STUDIO_SETTINGS"
         );
     }
 
@@ -1652,8 +1759,8 @@ mod tests {
     fn desktop_mode_os_actions_count_titles_and_ui_events_match_spec() {
         assert_eq!(
             OS_ACTIONS.len(),
-            21,
-            "expected 21 OS actions (16 existing + 5 Desktop Mode actions)"
+            26,
+            "expected 26 OS actions (21 existing + 5 Niri 26.04 overview/cast actions)"
         );
 
         let expected = [

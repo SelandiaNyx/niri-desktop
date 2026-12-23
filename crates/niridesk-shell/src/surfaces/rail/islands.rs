@@ -419,6 +419,7 @@ impl RailIslandHost {
         running_apps_box: &gtk4::Box,
         clock_btn: &gtk4::Button,
         record_pill_btn: &gtk4::Button,
+        cast_pill_btn: &gtk4::Button,
         activity_capsule: &gtk4::Box,
         telemetry_pod: &gtk4::Box,
         tray_box: &gtk4::Box,
@@ -434,6 +435,7 @@ impl RailIslandHost {
             running_apps_box.upcast_ref(),
             clock_btn.upcast_ref(),
             record_pill_btn.upcast_ref(),
+            cast_pill_btn.upcast_ref(),
             activity_capsule.upcast_ref(),
             telemetry_pod.upcast_ref(),
             self.telemetry_tray_divider.upcast_ref(),
@@ -456,6 +458,7 @@ impl RailIslandHost {
 
                 self.center_island.append(clock_btn);
                 self.center_island.append(record_pill_btn);
+                self.center_island.append(cast_pill_btn);
                 self.center_island.append(activity_capsule);
 
                 self.telemetry_island.append(telemetry_pod);
@@ -477,6 +480,7 @@ impl RailIslandHost {
 
                 self.spine_center_box.append(clock_btn);
                 self.spine_center_box.append(record_pill_btn);
+                self.spine_center_box.append(cast_pill_btn);
                 self.spine_center_box.append(activity_capsule);
 
                 self.spine_end_box.append(telemetry_pod);

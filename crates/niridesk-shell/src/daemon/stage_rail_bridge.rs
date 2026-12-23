@@ -828,6 +828,26 @@ pub(crate) fn build_stage_rail_state(model: &ShellModel) -> StageRailState {
         unread_notifications: model.snapshot.unread_notifications.min(999) as u16,
         dnd_enabled: model.snapshot.dnd_enabled,
         perf_mode: perf_mode_stage_slug(model.snapshot.perf_mode).to_string(),
+        active_cast_count: u8::try_from(model.niri.casts.len()).unwrap_or(u8::MAX),
+        active_cast_dynamic: model.niri.has_dynamic_cast(),
+        active_cast_label: {
+            let count = model.niri.casts.len();
+            if count == 0 {
+                None
+            } else if model.niri.has_dynamic_cast() {
+                Some(if count == 1 {
+                    "DYN".to_string()
+                } else {
+                    format!("DYN {count}")
+                })
+            } else {
+                Some(if count == 1 {
+                    "CAST".to_string()
+                } else {
+                    format!("CAST {count}")
+                })
+            }
+        },
         ui_icons,
     }
     .sanitized()
@@ -1521,6 +1541,12 @@ pub(crate) fn handle_stage_rail_action(
         }
         StageRailAction::ToggleRecording => {
             handle_ui_event(rc_coord, UiEvent::ToggleScreenRecord);
+        }
+        StageRailAction::OpenCastMenu => {
+            handle_ui_event(rc_coord, UiEvent::OpenCastMenu);
+        }
+        StageRailAction::ToggleOverview => {
+            handle_ui_event(rc_coord, UiEvent::ToggleOverview);
         }
         StageRailAction::MediaPlayPause => {
             handle_ui_event(rc_coord, UiEvent::MediaControl(MediaCommand::PlayPause));
