@@ -21,7 +21,7 @@
 
 | 维度 | 当前确定性基线 |
 | :--- | :--- |
-| 工作区规模 | **14 个纯 Rust 2024 Crate**（5 核心库：`niridesk-ipc`、`niridesk-design`、`niridesk-backdrop`、`niridesk-sys`、`niridesk-wayland`；9 可执行组件：`niridesk-shell`、`niridesk-stage`、`niridesk-studio`、`niridesk-ctl`、`niridesk-lock`、`niridesk-wallpaperd`、`niridesk-greeter`、`niridesk-capture`、`niridesk-rgb`）+ **10 个纯 Bash/POSIX 脚本**（`*.py = 0`） |
+| 工作区规模 | **14 个纯 Rust 2024 Crate**（5 核心库：`niridesk-ipc`、`niridesk-design`、`niridesk-backdrop`、`niridesk-sys`、`niridesk-wayland`；9 可执行组件：`niridesk-shell`、`niridesk-stage`、`niridesk-studio`、`niridesk-ctl`、`niridesk-lock`、`niridesk-wallpaperd`、`niridesk-greeter`、`niridesk-capture`、`niridesk-rgb`）+ **19 个纯 Bash/POSIX 脚本**（含 `tools/lib/` 9 个共享库，`*.py = 0`，全部 `<= 563` 行） |
 | ABI 与链接边界 | `Niri >= 26.04`、`gtk4 >= 4.12`、`gtk4-layer-shell >= 1.0`、`libadwaita >= 1.5`（仅 `niridesk-studio`）；全部 9 个二进制 `0` `libddcutil`；`niridesk-stage` `0` GTK/GDK/Pixbuf/Cairo/Pango/MPV/tokio 链接；`niridesk-{lock,greeter}` `0` `libgtk-4`/`libgdk-4`/`libadwaita` 链接 |
 | 常驻双进程分工 | `niridesk-shell`（默认 `VulkanFirst` + `StageUiResidencePolicy::BalancedResident`）+ `niridesk-stage --role full`（`1.7 MiB` 单 `EGL 1.5 / GLES 3.2` 光学舞台，统一接管 4K 静态壁纸与单边 `niridesk-stage-rail` 5 岛/`UnifiedSpine`、活跃投屏胶囊、`dlopen` 文字图集、48 槽 Hash 增量 HiDPI 图标缓存与严格 **Idle 0 FPS**；接管后 `niridesk-shell` 自动 `unrealize` GTK4 5 岛，`dmabuf_fds = 0`） |
 | 实机内存与 CPU | 4K@160Hz `1.25×` 正式会话联跑（`niridesk-shell + niridesk-stage --role full`）：合并 **`PSS = 98.31–104.45 MiB`**，`niridesk-stage` 仅绑定主渲染卡（`0` 副卡 FD），静置 **0 CPU ticks**，`niridesk-ctl ping` **`< 0.5 ms`** |
@@ -50,8 +50,9 @@
   - 当前参考校准机仅有单台物理显示器，因此 `niridesk-stage` 仍采用单静态壁纸表面 + 单 Rail 表面（`wl_output = None`）。逐输出独立 `Layer::Background`、`wp_fractional_scale_v1`、独立帧回调、Rail `Primary|Focused|All` 策略及异构刷新率物理双屏热插拔验收**明确处于搁置（Deferred / Unverified）状态**（虚拟多输出解耦规划于 `v0.4.0`，物理双屏待实机硬件到位后验收）。
 - **单次 Vulkan Swapchain 重建延迟注记**：
   - Chaos Monkey 逐 RPC 画像中常规切换延迟均在 `0.9–4.1 ms`；唯一超过 `50 ms` 的偶发单次峰值发生在 `DesktopMode(eco)` 重建刚被 `unrealize` 的 `niridesk-osd` Vulkan swapchain 时（高 GPU 背景负载下可达 `~80 ms`），属首次重映射驱动分配耗时而非主循环泄漏。
-- **Rule 3 二期存量大文件拆分观察名单（遵循“只拆不增”）**：
-  - `v0.2.0` 已完成 `config_manager/`、`wayland_host/` 与 `omniray/` 拆分；当前仍 `> 2,300` 行的存量模块（如 `niridesk-sys/src/{niri,wireless_battery,db,dbus_services,sni_tray,arch_mirrors_bundle,deep_kernel,aur_onboarding}.rs`、`niridesk-capture/src/overlay.rs`、`niridesk-studio/src/{window.rs,domains/mod.rs}` 及部分大型子域页）在后续触及时应优先拆分子模块，禁止继续单文件膨胀。
+- **Rule 3 模块化进度与存量大文件“只拆不增”纪律**：
+  - Wave A（A-1..A-3）已完成 `plan.md` §1.3 Batch 1–3 全部 **35 个超大型 `.rs` 模块** 与 **3 个超千行 `.sh` 主控脚本**（`bootstrap.sh`、`check.sh`、`control.sh` → `tools/lib/` 9 个共享库）的无损拆分；全仓已消除所有 `> 1,900` 行单体业务 `.rs` 文件（`niridesk-greeter`、`niridesk-lock` 及全部 15 个超标 Studio 子域页均清零）。
+  - 其余 `1,001–1,881` 行存量 `.rs` 模块（如 `shell/daemon/ui_events.rs`、`studio/style.rs`、`wallpaperd/daemon.rs`、`sys/system_ops/{gaming_and_affinity,kdl_and_prefs}.rs` 等）在后续 Wave B–E 触及时严格遵循“只拆不增”。
 
 ---
 

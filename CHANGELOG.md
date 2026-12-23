@@ -3,6 +3,15 @@
 All notable changes to **NiriDesk** are documented in this file.
 Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROADMAP.md](docs/ROADMAP.md)).
 
+## [Unreleased]
+
+### Modular Decomposition (Wave A — Zero Behavior Change)
+- **Wave A-1 (`b7bac50`)**: Decomposed the top 10 `> 2,200`-line `niridesk-sys` and `niridesk-capture` monoliths into 74 cohesive submodules (`niri/`, `wireless_battery/`, `capture/overlay/`, `db/`, `dbus_services/`, `sni_tray/`, `arch_mirrors_bundle/`, `deep_kernel/`, `aur_onboarding/`, `hardware/`).
+- **Wave A-2a (`e6cbcfa`)**: Decomposed 6 framework/layout modules (`gtk_css/`, `ctl/cli/`, `stage/rail/layout/`, `studio/{domains,runtime,window}/`).
+- **Wave A-2b-1..3 (`fd2b049`, `4b485ac`, `f5071f5`)**: Decomposed all 15 `> 1,900`-line `niridesk-studio` domain pages into card-scoped submodules with exact `+0/+0` `tr()` / `.append()` deltas and preserved `max_domain_min_w = 706 <= 728` and `jump_cards_audited = 101`.
+- **Wave A-2c (`7c691c2`)**: Decomposed `niridesk-greeter/{renderer,wayland_greeter}/` and `niridesk-lock/{renderer,wayland_locker}/` (zero `> 1,000`-line files remain in either crate; Zero-GTK `ldd` and `dumpable=false` self-tests verified).
+- **Wave A-3 (`e01e191`)**: Extracted 9 shared pure-Bash libraries under `tools/lib/` (`common`, `bootstrap-{hw,render,pam}`, `check-{rust-guards,config-guards,config-suite}`, `control-{deploy,status}`), slimming `bootstrap.sh` (538), `check.sh` (267), and `control.sh` (275); all 19 scripts pass `bash -n` and `shellcheck -x -P "${root}" --severity=warning` with 0 warnings.
+
 ## [0.2.0] - 2026-12-22
 
 ### Architecture & Refactoring (Zero-Regression Split)
