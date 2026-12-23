@@ -883,7 +883,7 @@ fn scan_installed_pacman_packages(
 }
 
 /// Detect optional desktop tools (`btop`, `nvtop`, `yazi`, `zed`, `lazygit`, `doggo`, `scx-scheds`,
-/// `gpu-screen-recorder`, `tesseract`, `tesseract-data-chi_sim`) read-only without modifying system state.
+/// `ffmpeg`, `tesseract`, `tesseract-data-chi_sim`) read-only without modifying system state.
 pub fn detect_optional_tools() -> Vec<OptionalToolInfo> {
     let has_chi_sim = Path::new("/usr/share/tessdata/chi_sim.traineddata").is_file();
     let has_scx = command_in_path("scx_lavd")
@@ -948,12 +948,12 @@ pub fn detect_optional_tools() -> Vec<OptionalToolInfo> {
             label_en: "Kernel sched_ext Low-Latency Schedulers".to_string(),
         },
         OptionalToolInfo {
-            package_name: "gpu-screen-recorder".to_string(),
-            binary_or_asset: "gpu-screen-recorder".to_string(),
-            installed: command_in_path("gpu-screen-recorder"),
+            package_name: "ffmpeg".to_string(),
+            binary_or_asset: "ffmpeg".to_string(),
+            installed: command_in_path("ffmpeg"),
             is_aur: false,
-            label_zh: "VA-API 硬件加速录屏引擎".to_string(),
-            label_en: "VA-API Hardware Screen Recorder".to_string(),
+            label_zh: "硬件录屏与媒体编码引擎".to_string(),
+            label_en: "Hardware Recording & Media Encoder".to_string(),
         },
         OptionalToolInfo {
             package_name: "tesseract".to_string(),

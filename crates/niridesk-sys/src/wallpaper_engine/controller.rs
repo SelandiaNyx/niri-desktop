@@ -1,27 +1,26 @@
-//! Stateful wallpaper backend controller orchestrating native `niridesk-wallpaperd` NDJSON IPC
-//! (primary), automatic `mpvpaper` fallback with JSON IPC hot-swap, `linux-wallpaperengine`
-//! scene/web launches, pause/resume on fullscreen/gaming/lock, smart PipeWire mute sync, and
-//! playlist rotation execution.
+//! Stateful wallpaper backend controller orchestrating native `niridesk-stage` (static GPU
+//! backdrops) and native `niridesk-wallpaperd` NDJSON IPC (live video with EGL/GLES 3.2 crossfade),
+//! pause/resume on fullscreen/gaming/lock, smart PipeWire mute sync, and playlist rotation.
 //!
 //! - **What this file owns**:
 //!   - `WallpaperBackendController`, `WallpaperRenderAction`, and `WallpaperPauseState`.
-//!   - Per-output wallpaper dispatch (`apply_wallpaper`, `apply_wallpaper_for_output`), coordinating
-//!     fallback across `niridesk-wallpaperd` -> `mpvpaper` -> static preview (`NativeGtkCrossfade`
-//!     / `FallbackPreview`).
+//!   - Per-output wallpaper dispatch (`apply_wallpaper`, `apply_wallpaper_for_output`), strictly
+//!     using zero-AUR native backends (`niridesk-stage` / `niridesk-wallpaperd` / GTK4 crossfade),
+//!     with Workshop Scene/Web items degrading cleanly to high-res static previews.
 //!   - Smart pause/resume (`sync_smart_pause`, `set_manual_paused`, `set_screen_locked`), smart
 //!     PipeWire mute synchronization (`sync_smart_mute`), live display propagation
-//!     (`apply_display_live`, `probe_and_apply_auto_mpv_fit`), stale PID reaping, and playlist
-//!     scheduler delegation (`configure_playlist*`, `select_next_wallpaper`, `poll_playlist_due`).
+//!     (`apply_display_live`), stale PID reaping, read-only DRM connector discovery
+//!     (`first_connected_drm_output_in`), and playlist scheduler delegation.
 //! - **Explicitly does NOT own**: `niridesk-wallpaperd` wire/spawn mechanics (`wallpaperd_client.rs`),
-//!   `mpvpaper`/`linux-wallpaperengine` CLI/IPC internals (`external_backends.rs`), `wallpaper.json`
-//!   schema (`state.rs`), library scanning (`scanner.rs`), or occlusion/mute math (`policies.rs`).
-//! - **Fault-isolation & safety boundaries**: Never hardcodes display connector names (like `DP-6`);
-//!   spawns replacement renderers BEFORE stopping the previous renderer so failed launches never
-//!   leave the desktop blank; delegates `SIGSTOP` rules strictly to `external_backends.rs`.
+//!   `wallpaper.json` schema (`state.rs`), library scanning (`scanner.rs`), or occlusion/mute math
+//!   (`policies.rs`).
+//! - **Fault-isolation & safety boundaries**: Never hardcodes display connector names; zero AUR
+//!   subprocess fallbacks (`mpvpaper` / `linux-wallpaperengine` retired in Wave C-1).
 
+#[cfg(test)]
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use niridesk_ipc::PerfMode;
 use serde::{Deserialize, Serialize};
@@ -29,33 +28,20 @@ use tokio::sync::Notify;
 
 use crate::audio::{AudioController, AudioSnapshot};
 
-use super::external_backends::{
-    self, ActiveExternalKind, ManagedExternalRenderer, MpvpaperLiveUpdate, SceneRespawnPlan,
-    apply_display_live_mpvpaper, apply_pause_to_renderer, hotswap_mpvpaper_renderer,
-    poll_managed_renderer_exited, poll_mpvpaper_eof, prepare_mpvpaper_launch,
-    prepare_scene_engine_launch, prepare_scene_engine_respawn, stop_legacy_child_renderer,
-    sync_mute_to_renderer,
-};
 use super::policies::{
     PlaylistInterval, PlaylistOrder, PlaylistScheduler, PlaylistTrigger, WallpaperLibraryFilter,
     is_wallpaper_sink_input, should_auto_mute_wallpaper,
 };
 use super::scanner::{WallpaperItem, WallpaperKind};
-use super::state::{
-    WallpaperAudioConfig, WallpaperDisplayPrefs, WallpaperEnginePrefs, WallpaperFitMode,
-    WallpaperSelectionEntry, WallpaperStateFile,
-};
 use super::stage_client::{
     StageEvent, StageRailState, StageRequest, StageRole, StageSession, is_stage_supported_image,
     to_stage_display_prefs,
 };
-use super::wallpaperd_client::{
-    WallpaperdClient, WallpaperdEvent, WallpaperdSession,
+use super::state::{
+    WallpaperDisplayPrefs, WallpaperSelectionEntry, WallpaperStateFile,
 };
-use super::{
-    WallpaperError, clamp_playback_speed, command_in_path, reap_stale_managed_renderer_pid,
-    write_runtime_renderer_pid,
-};
+use super::wallpaperd_client::{WallpaperdClient, WallpaperdEvent, WallpaperdSession};
+use super::{WallpaperError, reap_stale_managed_renderer_pid};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WallpaperRenderAction {
@@ -70,19 +56,7 @@ pub enum WallpaperRenderAction {
         video_path: PathBuf,
         backdrop_fallback: Option<PathBuf>,
     },
-    /// Live video rendered by legacy fallback `mpvpaper` process (with optional static backdrop underneath).
-    ExternalMpvpaper {
-        pid: u32,
-        video_path: PathBuf,
-        backdrop_fallback: Option<PathBuf>,
-    },
-    /// Live 3D/2D scene rendered by optional `linux-wallpaperengine` process.
-    ExternalSceneEngine {
-        pid: u32,
-        project_dir: PathBuf,
-        backdrop_fallback: Option<PathBuf>,
-    },
-    /// Clean fallback to preview image when no live video backend is installed or a preview is missing.
+    /// Clean fallback to preview image when `niridesk-wallpaperd` is absent or a preview is missing.
     FallbackPreview {
         preview_path: Option<PathBuf>,
         missing_backend: String,
@@ -100,15 +74,45 @@ pub struct WallpaperPauseState {
     pub renderer_pid: Option<u32>,
 }
 
-/// Stateful controller managing wallpaper state, native `niridesk-wallpaperd` NDJSON IPC
-/// (with automatic `mpvpaper` fallback), native pause/resume on fullscreen/gaming/lock,
-/// smart audio mute, and playlist rotation.
+/// Probe `/sys/class/drm/card*-*/status` for the first connected output connector name
+/// (e.g. `eDP-1`, `DP-1`, `HDMI-A-1`) without hardcoding any connector.
+#[cfg(test)]
+pub(crate) fn first_connected_drm_output_in(drm_dir: &Path) -> Option<String> {
+    let entries = fs::read_dir(drm_dir).ok()?;
+    let mut candidates: Vec<(String, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let rest = name.strip_prefix("card")?;
+            let (card_digits, connector) = rest.split_once('-')?;
+            if card_digits.is_empty()
+                || !card_digits.chars().all(|c| c.is_ascii_digit())
+                || connector.is_empty()
+            {
+                return None;
+            }
+            Some((connector.to_string(), entry.path().join("status")))
+        })
+        .collect();
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (connector, status_path) in candidates {
+        if let Ok(status) = fs::read_to_string(&status_path)
+            && status.trim().eq_ignore_ascii_case("connected")
+        {
+            return Some(connector);
+        }
+    }
+    None
+}
+
+/// Stateful controller managing wallpaper state, native `niridesk-stage` & `niridesk-wallpaperd`
+/// NDJSON IPC, smart pause/resume on fullscreen/gaming/lock, smart audio mute, and playlist rotation.
 pub struct WallpaperBackendController {
     state_path: PathBuf,
     pub(crate) state: WallpaperStateFile,
     pub(crate) stage: StageSession,
     pub(crate) wallpaperd: WallpaperdSession,
-    pub(crate) active_renderer: Option<ManagedExternalRenderer>,
     screen_locked: bool,
     effective_muted: bool,
     smart_auto_muted: bool,
@@ -123,7 +127,6 @@ impl WallpaperBackendController {
             state,
             stage: StageSession::new(),
             wallpaperd: WallpaperdSession::new(),
-            active_renderer: None,
             screen_locked: false,
             effective_muted,
             smart_auto_muted: false,
@@ -158,97 +161,76 @@ impl WallpaperBackendController {
         let _ = self.save_state();
     }
 
-    /// Return the configured `niridesk-stage` NDJSON IPC socket path.
     pub fn stage_socket_path(&self) -> &Path {
         self.stage.socket_path()
     }
 
-    /// Override the `niridesk-stage` NDJSON IPC socket path (defaults to `$XDG_RUNTIME_DIR/niridesk-stage.sock`).
     pub fn set_stage_socket_path(&mut self, socket_path: impl Into<PathBuf>) {
         self.stage.set_socket_path(socket_path);
     }
 
-    /// Enable or disable `niridesk-stage` delegation (disabled in `--ephemeral` & isolated tests).
     pub fn set_stage_enabled(&mut self, enabled: bool) {
         self.stage.set_enabled(enabled);
     }
 
-    /// Return `true` when `niridesk-stage` delegation is enabled.
     pub fn is_stage_enabled(&self) -> bool {
         self.stage.is_enabled()
     }
 
-    /// Return `true` when the active static wallpaper is rendered by `niridesk-stage`.
     pub fn is_using_stage(&self) -> bool {
         self.stage.is_active()
     }
 
-    /// Return `true` when this controller itself auto-started the running `niridesk-stage` process.
     pub fn stage_spawned_by_self(&self) -> bool {
         self.stage.spawned_by_self()
     }
 
-    /// Return a shared [`Notify`] woken immediately whenever `niridesk-stage` pushes
-    /// `StageEvent::ColorFieldUpdated`.
     pub fn stage_color_field_notifier(&self) -> Arc<Notify> {
         self.stage.color_field_notifier()
     }
 
-    /// Take the latest `StageEvent::ColorFieldUpdated` pushed by `niridesk-stage`.
     pub fn take_latest_stage_color_field(&self) -> Option<StageEvent> {
         self.stage.take_latest_color_field()
     }
 
-    /// Update `niridesk-stage` window-adjacency hint (cached for future auto-spawns and sent
-    /// immediately when `niridesk-stage` is currently active).
     pub async fn set_stage_window_adjacent(&mut self, adjacent: bool) {
         self.stage.set_window_adjacent(adjacent).await;
     }
 
-    /// Forward a `StageRequest::SetTheme` or `StageRequest::SetRailEdge` message to
-    /// `niridesk-stage` if currently active (best-effort no-op otherwise).
     pub async fn set_stage_theme(&mut self, req: &StageRequest) {
         if let Err(err) = self.stage.set_theme(req).await {
             tracing::debug!(?err, "failed to sync theme/edge to niridesk-stage");
         }
     }
 
-    /// Override the role passed when auto-spawning `niridesk-stage` (`Full` by default).
     pub fn set_stage_desired_role(&mut self, role: StageRole) {
         self.stage.set_desired_role(role);
     }
 
-    /// Return the configured role used when auto-spawning `niridesk-stage`.
     pub fn stage_desired_role(&self) -> StageRole {
         self.stage.desired_role()
     }
 
-    /// Ensure `niridesk-stage --role full` is running and subscribed so it can host the optical rail.
     pub async fn ensure_stage_rail_started(&mut self, edge: &str) -> Result<u32, WallpaperError> {
         self.stage.ensure_rail_running(edge).await
     }
 
-    /// Return `true` when `niridesk-stage` currently owns the optical Spatial Rail surface.
     pub fn is_stage_rail_active(&self) -> bool {
         self.stage.is_rail_active()
     }
 
-    /// Return a shared [`Notify`] woken immediately on `StageEvent::{RailAction, NeedTrayIcon}`.
     pub fn stage_rail_event_notifier(&self) -> Arc<Notify> {
         self.stage.rail_event_notifier()
     }
 
-    /// Drain buffered `StageEvent::{RailAction, NeedTrayIcon}` events pushed by `niridesk-stage`.
     pub fn drain_stage_rail_events(&self) -> Vec<StageEvent> {
         self.stage.drain_rail_events()
     }
 
-    /// Synchronize metadata-only `StageRailState` (zero pixels) to `niridesk-stage`.
     pub async fn sync_stage_rail_state(&self, state: &StageRailState) -> Result<(), WallpaperError> {
         self.stage.sync_rail_state(state).await
     }
 
-    /// Upload a HiDPI straight-RGBA8 SNI tray icon to `niridesk-stage` after `NeedTrayIcon`.
     pub async fn upload_stage_tray_icon(
         &self,
         icon_hash: u64,
@@ -261,8 +243,6 @@ impl WallpaperBackendController {
             .await
     }
 
-    /// Detect unexpected `niridesk-stage` exit while hosting the optical rail so `niridesk-shell`
-    /// can immediately restore its GTK4 `SpatialRailSurface` fallback.
     pub fn poll_stage_rail_exited(&mut self) -> bool {
         self.stage.poll_rail_exited()
     }
@@ -272,106 +252,76 @@ impl WallpaperBackendController {
         self.stage.set_binary_override(override_bin);
     }
 
-    /// Return the configured `niridesk-wallpaperd` NDJSON IPC socket path.
     pub fn wallpaperd_socket_path(&self) -> &Path {
         self.wallpaperd.socket_path()
     }
 
-    /// Override the `niridesk-wallpaperd` NDJSON IPC socket path (defaults to `$XDG_RUNTIME_DIR/niridesk-wallpaperd.sock`).
     pub fn set_wallpaperd_socket_path(&mut self, socket_path: impl Into<PathBuf>) {
         self.wallpaperd.set_socket_path(socket_path);
     }
 
-    /// Return an ergonomic async [`WallpaperdClient`] pointing at this controller's socket path.
     pub fn wallpaperd_client(&self) -> WallpaperdClient {
         self.wallpaperd.client()
     }
 
-    /// Return a shared [`Notify`] woken immediately whenever `niridesk-wallpaperd` pushes
-    /// `WallpaperdEvent::VideoEof` on exact `MPV_END_FILE_REASON_EOF`.
     pub fn wallpaperd_eof_notifier(&self) -> Arc<Notify> {
         self.wallpaperd.eof_notifier()
     }
 
-    /// Return a shared [`Notify`] woken immediately whenever `niridesk-wallpaperd` emits
-    /// `WallpaperdEvent::ColorFieldUpdated` (static load or video first rendered frame).
     pub fn wallpaperd_color_field_notifier(&self) -> Arc<Notify> {
         self.wallpaperd.color_field_notifier()
     }
 
-    /// Take the latest `WallpaperdEvent::ColorFieldUpdated` pushed by `niridesk-wallpaperd`.
     pub fn take_latest_color_field(&self) -> Option<WallpaperdEvent> {
         self.wallpaperd.take_latest_color_field()
     }
 
-    /// Drain buffered events pushed by `niridesk-wallpaperd` (`VideoEof`, `MediaLoaded`, `PausedChanged`, etc.).
     pub fn drain_wallpaperd_events(&mut self) -> Vec<WallpaperdEvent> {
         self.wallpaperd.drain_events()
     }
 
-    /// Return `true` when the active live video wallpaper is driven by native `niridesk-wallpaperd`.
     pub fn is_using_wallpaperd(&self) -> bool {
         self.wallpaperd.is_active()
     }
 
-    /// Return `true` when this controller itself auto-started the running `niridesk-wallpaperd` process.
     pub fn wallpaperd_spawned_by_self(&self) -> bool {
         self.wallpaperd.spawned_by_self()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_wallpaperd_binary_override(&mut self, override_bin: Option<Option<PathBuf>>) {
-        self.wallpaperd.set_binary_override(override_bin);
     }
 
     pub fn active_renderer_pid(&self) -> Option<u32> {
         self.wallpaperd
             .active_pid()
             .or_else(|| self.stage.active_pid())
-            .or_else(|| self.active_renderer.as_ref().map(|r| r.pid))
     }
 
     pub fn is_renderer_paused(&self) -> bool {
         self.wallpaperd.is_paused()
-            || self
-                .active_renderer
-                .as_ref()
-                .is_some_and(|r| r.sigstopped || r.paused_via_ipc)
     }
 
     pub fn has_external_renderer(&self) -> bool {
-        self.stage.is_active() || self.wallpaperd.is_active() || self.active_renderer.is_some()
+        self.stage.is_active() || self.wallpaperd.is_active()
     }
 
     pub fn is_playing_video_renderer(&self) -> bool {
         self.wallpaperd.is_active()
-            || self
-                .active_renderer
-                .as_ref()
-                .is_some_and(|r| r.kind == ActiveExternalKind::Mpvpaper)
     }
 
-    /// Record that a playlist step just occurred at `now_ms`, resetting the timer baseline.
     pub fn note_playlist_step(&mut self, now_ms: u64) {
         self.scheduler.note_step(now_ms);
     }
 
-    /// Reap any stale managed `niridesk-stage`, `niridesk-wallpaperd`, `mpvpaper`, or
-    /// `linux-wallpaperengine` process left behind by a previous crashed shell instance
-    /// (verified via `/proc/<pid>/cmdline`).
+    /// Reap any stale managed `niridesk-stage` or `niridesk-wallpaperd` process left behind
+    /// by a previous crashed shell instance (verified via `/proc/<pid>/cmdline`).
     pub fn reap_stale_managed_renderer() {
         super::stage_client::reap_stale_stage_pid();
         reap_stale_managed_renderer_pid();
     }
 
-    /// Check whether the active external renderer exited unexpectedly; returns its fallback image.
     pub fn poll_external_renderer_exited(&mut self) -> Option<Option<PathBuf>> {
         self.poll_external_renderer_exited_with_status()
             .map(|(fallback, _)| fallback)
     }
 
-    /// Check whether the active external renderer exited; returns `(backdrop_fallback, clean_video_eof)`
-    /// where `clean_video_eof` is `true` when legacy `mpvpaper` exited cleanly (`rc == 0`) in finite playback mode.
     pub fn poll_external_renderer_exited_with_status(&mut self) -> Option<(Option<PathBuf>, bool)> {
         if let Some(image_fallback) = self.stage.poll_exited() {
             return Some((Some(image_fallback), false));
@@ -379,7 +329,7 @@ impl WallpaperBackendController {
         if let Some(fallback) = self.wallpaperd.poll_exited() {
             return Some((fallback, false));
         }
-        poll_managed_renderer_exited(&mut self.active_renderer)
+        None
     }
 
     pub fn is_effectively_paused(&self) -> bool {
@@ -389,9 +339,7 @@ impl WallpaperBackendController {
             || self.is_renderer_paused()
     }
 
-    /// Check whether the active finite video reached exact EOF (`WallpaperdEvent::VideoEof` on
-    /// `niridesk-wallpaperd`, or `eof-reached` over mpv IPC for legacy `mpvpaper`).
-    /// Returns `true` once the active video has finished playing (with a retry cooldown if advance fails).
+    /// Check whether the active finite video reached exact EOF (`WallpaperdEvent::VideoEof`).
     pub async fn poll_video_playback_finished(&mut self) -> bool {
         if !self.state.playlist.is_finite_playback() || self.is_effectively_paused() {
             return false;
@@ -399,191 +347,23 @@ impl WallpaperBackendController {
         if self.wallpaperd.is_active() {
             return self.wallpaperd.poll_video_finished();
         }
-        poll_mpvpaper_eof(&mut self.active_renderer).await
+        false
     }
 
-    /// Build terminal installation hint command for an optional dynamic wallpaper backend
-    /// (never runs `sudo` or `pacman -Sy`, and never tells users to install `linux-wallpaperengine-git`).
-    pub fn backend_install_hint(backend_bin: &str) -> &'static str {
-        external_backends::backend_install_hint(backend_bin)
+    /// Zero-AUR native backend policy: never directs users to install external AUR packages.
+    pub fn backend_install_hint(_backend_bin: &str) -> &'static str {
+        ""
     }
 
-    /// Build the exact `mpvpaper` CLI arguments isolated from user `mpv.conf` with clean fill scaling.
-    pub fn build_mpvpaper_args(
-        output_name: Option<&str>,
-        video_path: &Path,
-        prefs: &WallpaperEnginePrefs,
-        audio: &WallpaperAudioConfig,
-        muted_now: bool,
-        ipc_socket: Option<&Path>,
-    ) -> Vec<String> {
-        external_backends::build_mpvpaper_args(
-            output_name,
-            video_path,
-            prefs,
-            audio,
-            muted_now,
-            ipc_socket,
-        )
-    }
-
-    /// Build `mpvpaper` CLI arguments honoring `display.mode` (`auto` / `cover` / `contain` / `stretch` / `center`).
-    pub fn build_mpvpaper_args_with_display(
-        output_name: Option<&str>,
-        video_path: &Path,
-        prefs: &WallpaperEnginePrefs,
-        audio: &WallpaperAudioConfig,
-        display_mode: &str,
-        muted_now: bool,
-        ipc_socket: Option<&Path>,
-    ) -> Vec<String> {
-        external_backends::build_mpvpaper_args_with_display(
-            output_name,
-            video_path,
-            prefs,
-            audio,
-            display_mode,
-            muted_now,
-            ipc_socket,
-        )
-    }
-
-    /// Build `mpvpaper` CLI arguments honoring full `WallpaperDisplayPrefs` (fit mode, alignment,
-    /// zoom, solid background color to avoid mpv's default checkerboard tiles) and output resolution.
-    #[allow(clippy::too_many_arguments)]
-    pub fn build_mpvpaper_args_with_prefs(
-        output_name: Option<&str>,
-        video_path: &Path,
-        prefs: &WallpaperEnginePrefs,
-        audio: &WallpaperAudioConfig,
-        display: &WallpaperDisplayPrefs,
-        media_dims: Option<(u32, u32)>,
-        output_dims: Option<(u32, u32)>,
-        muted_now: bool,
-        ipc_socket: Option<&Path>,
-    ) -> Vec<String> {
-        external_backends::build_mpvpaper_args_with_prefs(
-            output_name,
-            video_path,
-            prefs,
-            audio,
-            display,
-            media_dims,
-            output_dims,
-            muted_now,
-            ipc_socket,
-        )
-    }
-
-    /// Build `mpvpaper` CLI arguments honoring full `WallpaperDisplayPrefs` and finite video playback
-    /// (`loop-file=no keep-open=yes` when `finite_playback` is `true` for "switch after playback ends").
-    #[allow(clippy::too_many_arguments)]
-    pub fn build_mpvpaper_args_with_playback(
-        output_name: Option<&str>,
-        video_path: &Path,
-        prefs: &WallpaperEnginePrefs,
-        audio: &WallpaperAudioConfig,
-        display: &WallpaperDisplayPrefs,
-        media_dims: Option<(u32, u32)>,
-        output_dims: Option<(u32, u32)>,
-        muted_now: bool,
-        ipc_socket: Option<&Path>,
-        finite_playback: bool,
-    ) -> Vec<String> {
-        external_backends::build_mpvpaper_args_with_playback(
-            output_name,
-            video_path,
-            prefs,
-            audio,
-            display,
-            media_dims,
-            output_dims,
-            muted_now,
-            ipc_socket,
-            finite_playback,
-        )
-    }
-
-    /// Build the exact `linux-wallpaperengine` CLI arguments for a Scene/Web project.
-    pub fn build_scene_engine_args(
-        output_name: Option<&str>,
-        project_dir: &Path,
-        assets_dir: Option<&Path>,
-        prefs: &WallpaperEnginePrefs,
-        audio: &WallpaperAudioConfig,
-        muted_now: bool,
-    ) -> Vec<String> {
-        external_backends::build_scene_engine_args(
-            output_name,
-            project_dir,
-            assets_dir,
-            prefs,
-            audio,
-            muted_now,
-        )
-    }
-
-    /// Build `linux-wallpaperengine` CLI arguments honoring `prefs.layer`, `--scaling`, and `--clamp border`.
-    pub fn build_scene_engine_args_with_scaling(
-        output_name: Option<&str>,
-        project_dir: &Path,
-        assets_dir: Option<&Path>,
-        prefs: &WallpaperEnginePrefs,
-        audio: &WallpaperAudioConfig,
-        effective_mode: WallpaperFitMode,
-        muted_now: bool,
-    ) -> Vec<String> {
-        external_backends::build_scene_engine_args_with_scaling(
-            output_name,
-            project_dir,
-            assets_dir,
-            prefs,
-            audio,
-            effective_mode,
-            muted_now,
-        )
-    }
-
-    /// Build complete verified `linux-wallpaperengine` CLI arguments using exact upstream syntax.
-    #[allow(clippy::too_many_arguments)]
-    pub fn build_scene_engine_args_full(
-        output_name: Option<&str>,
-        project_dir: &Path,
-        kind: WallpaperKind,
-        assets_dir: Option<&Path>,
-        prefs: &WallpaperEnginePrefs,
-        audio: &WallpaperAudioConfig,
-        effective_mode: WallpaperFitMode,
-        muted_now: bool,
-        scene_props: &[(String, String)],
-    ) -> Vec<String> {
-        external_backends::build_scene_engine_args_full(
-            output_name,
-            project_dir,
-            kind,
-            assets_dir,
-            prefs,
-            audio,
-            effective_mode,
-            muted_now,
-            scene_props,
-        )
-    }
-
-    /// Terminate any active live/stage wallpaper renderer (`niridesk-stage` wallpaper slot,
-    /// `niridesk-wallpaperd`, `mpvpaper`, or `linux-wallpaperengine`) cleanly so a replacement
-    /// renderer can take over (keeping `niridesk-stage --role full` rail alive via `ClearWallpaper`).
+    /// Terminate any active live/stage wallpaper renderer cleanly while keeping
+    /// `niridesk-stage --role full` rail alive via `ClearWallpaper`.
     pub async fn stop_external_renderer(&mut self) {
-        stop_legacy_child_renderer(&mut self.active_renderer).await;
         self.wallpaperd.shutdown(true).await;
         self.stage.clear_wallpaper_or_shutdown(true).await;
     }
 
-    /// Graceful teardown intended for `niridesk-shell` daemon exit: stops any managed legacy child
-    /// renderer, aborts event subscribers, and sends `Shutdown` to self-spawned `niridesk-wallpaperd`
-    /// / `niridesk-stage` daemons (leaving zero orphan sockets).
+    /// Graceful teardown on `niridesk-shell` daemon exit.
     pub async fn shutdown_on_exit(&mut self) {
-        stop_legacy_child_renderer(&mut self.active_renderer).await;
         self.wallpaperd.shutdown(false).await;
         self.stage.shutdown(false).await;
     }
@@ -620,7 +400,6 @@ impl WallpaperBackendController {
         let pid = active_state.pid;
 
         // Tear down any prior renderer ONLY AFTER `niridesk-wallpaperd` Load succeeds (zero black flash).
-        stop_legacy_child_renderer(&mut self.active_renderer).await;
         self.wallpaperd.set_active(active_state);
         self.stage.clear_wallpaper_or_shutdown(false).await;
         self.record_selection(item.canonical_key.clone(), "live", preview.as_deref());
@@ -632,9 +411,8 @@ impl WallpaperBackendController {
         })
     }
 
-    /// Activate `item` (delegating static images to GTK4 crossfade, live videos primarily to
-    /// `niridesk-wallpaperd` with automatic `mpvpaper` fallback, and Steam Workshop scenes cleanly
-    /// to their static preview image when `linux-wallpaperengine` is not installed).
+    /// Activate `item` using native `niridesk-stage` / GTK4 crossfade for static images,
+    /// native `niridesk-wallpaperd` for videos, and high-res static previews for Workshop scenes.
     pub async fn apply_wallpaper(
         &mut self,
         item: &WallpaperItem,
@@ -651,7 +429,7 @@ impl WallpaperBackendController {
         item: &WallpaperItem,
         output_name: Option<&str>,
         output_dims: Option<(u32, u32)>,
-        assets_dir: Option<&Path>,
+        _assets_dir: Option<&Path>,
     ) -> Result<WallpaperRenderAction, WallpaperError> {
         let effective_display = self
             .state
@@ -676,8 +454,6 @@ impl WallpaperBackendController {
                         .await
                     {
                         Ok(pid) => {
-                            // Load new renderer FIRST, tear down prior video renderer AFTER `Ok`.
-                            stop_legacy_child_renderer(&mut self.active_renderer).await;
                             self.wallpaperd.shutdown(false).await;
                             self.record_selection(
                                 item.media_path.to_string_lossy().into_owned(),
@@ -719,15 +495,7 @@ impl WallpaperBackendController {
                 .await
             }
             WallpaperKind::Scene | WallpaperKind::Web => {
-                self.apply_scene_wallpaper(
-                    item,
-                    output_name,
-                    output_dims,
-                    assets_dir,
-                    &effective_display,
-                    preview,
-                )
-                .await
+                self.apply_scene_preview(item, preview).await
             }
         }
     }
@@ -761,184 +529,48 @@ impl WallpaperBackendController {
                 Err(err) => {
                     tracing::warn!(
                         ?err,
-                        "niridesk-wallpaperd failed; attempting automatic mpvpaper fallback"
+                        "niridesk-wallpaperd failed; falling back cleanly to static preview backdrop"
                     );
                 }
             }
         }
 
-        // Automatic fallback to legacy `mpvpaper` ONLY when `niridesk-wallpaperd` is absent/unavailable.
-        if !command_in_path("mpvpaper") {
-            self.stop_external_renderer().await;
-            self.record_selection(item.canonical_key.clone(), "preview", preview.as_deref());
-            return Ok(WallpaperRenderAction::FallbackPreview {
-                preview_path: preview,
-                missing_backend: "niridesk-wallpaperd".to_string(),
-                status_zh: "未找到 niridesk-wallpaperd 或 mpvpaper，已自动回退至高清静态预览图"
-                    .to_string(),
-                status_en: "Neither niridesk-wallpaperd nor mpvpaper is available; displaying static preview backdrop"
-                    .to_string(),
-                install_hint_command: String::new(),
-            });
-        }
-
-        if !item.media_path.is_file() {
-            return Err(WallpaperError::Io(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("video wallpaper not found: {}", item.media_path.display()),
-            )));
-        }
-
-        if let Some(action) = self
-            .try_hotswap_mpvpaper_video(
-                item,
-                output_name,
-                output_dims,
-                effective_display,
-                preview.clone(),
-            )
-            .await
-        {
-            self.stage.clear_wallpaper_or_shutdown(false).await;
-            return Ok(action);
-        }
-
-        let launched = prepare_mpvpaper_launch(
-            item,
-            output_name,
-            output_dims,
-            effective_display,
-            &self.state.engine,
-            &self.state.audio,
-            self.effective_muted,
-            self.state.playlist.is_finite_playback(),
-        )?;
         self.stop_external_renderer().await;
-        let pid = launched.child.id().unwrap_or(0);
-        write_runtime_renderer_pid(pid);
-
-        self.active_renderer = Some(ManagedExternalRenderer::new_mpvpaper(
-            launched.child,
-            pid,
-            item.canonical_key.clone(),
-            launched.initial_video_dims,
-            launched.effective_mode,
-            output_name.map(ToOwned::to_owned),
-            launched.ipc_sock,
-            preview.clone(),
-        ));
-        self.record_selection(item.canonical_key.clone(), "live", preview.as_deref());
-
-        Ok(WallpaperRenderAction::ExternalMpvpaper {
-            pid,
-            video_path: item.media_path.clone(),
-            backdrop_fallback: preview,
+        self.record_selection(item.canonical_key.clone(), "preview", preview.as_deref());
+        Ok(WallpaperRenderAction::FallbackPreview {
+            preview_path: preview,
+            missing_backend: "niridesk-wallpaperd".to_string(),
+            status_zh: "未检测到 niridesk-wallpaperd，已自动回退至高清静态预览图".to_string(),
+            status_en: "niridesk-wallpaperd is unavailable; displaying static preview backdrop"
+                .to_string(),
+            install_hint_command: String::new(),
         })
     }
 
-    async fn apply_scene_wallpaper(
+    async fn apply_scene_preview(
         &mut self,
         item: &WallpaperItem,
-        output_name: Option<&str>,
-        output_dims: Option<(u32, u32)>,
-        assets_dir: Option<&Path>,
-        effective_display: &WallpaperDisplayPrefs,
         preview: Option<PathBuf>,
     ) -> Result<WallpaperRenderAction, WallpaperError> {
-        if !command_in_path("linux-wallpaperengine") {
-            self.stop_external_renderer().await;
-            self.record_selection(item.canonical_key.clone(), "preview", preview.as_deref());
-            if let Some(preview_img) = preview.filter(|p| p.is_file()) {
-                return Ok(WallpaperRenderAction::NativeGtkCrossfade {
-                    image_path: preview_img,
-                });
-            }
-            return Ok(WallpaperRenderAction::FallbackPreview {
-                preview_path: None,
-                missing_backend: String::new(),
-                status_zh: "工坊场景壁纸未包含静态预览图，已回退默认背景".to_string(),
-                status_en: "Workshop scene wallpaper has no static preview image".to_string(),
-                install_hint_command: String::new(),
+        self.stop_external_renderer().await;
+        self.record_selection(item.canonical_key.clone(), "preview", preview.as_deref());
+        if let Some(preview_img) = preview.filter(|p| p.is_file()) {
+            return Ok(WallpaperRenderAction::NativeGtkCrossfade {
+                image_path: preview_img,
             });
         }
-
-        let scene_props = self.state.scene_properties_for(&item.canonical_key);
-        let launched = prepare_scene_engine_launch(
-            item,
-            output_name,
-            output_dims,
-            assets_dir,
-            self.state.assets.as_deref(),
-            effective_display,
-            &self.state.engine,
-            &self.state.audio,
-            self.effective_muted,
-            &scene_props,
-        )?;
-        self.stop_external_renderer().await;
-        let pid = launched.child.id().unwrap_or(0);
-        write_runtime_renderer_pid(pid);
-        let project_dir = launched.project_dir;
-
-        self.active_renderer = Some(ManagedExternalRenderer::new_scene_engine(
-            launched.child,
-            pid,
-            item.canonical_key.clone(),
-            item.kind,
-            launched.args,
-            launched.scene_aspect_dims,
-            launched.effective_mode,
-            launched.resolved_output,
-            project_dir.clone(),
-            launched.resolved_assets,
-            preview.clone(),
-        ));
-        self.record_selection(item.canonical_key.clone(), "live", preview.as_deref());
-
-        Ok(WallpaperRenderAction::ExternalSceneEngine {
-            pid,
-            project_dir,
-            backdrop_fallback: preview,
+        Ok(WallpaperRenderAction::FallbackPreview {
+            preview_path: None,
+            missing_backend: String::new(),
+            status_zh: "创意工坊场景未包含静态预览图，已回退默认背景".to_string(),
+            status_en: "Workshop scene has no static preview image; using default backdrop"
+                .to_string(),
+            install_hint_command: String::new(),
         })
     }
 
-    /// Hot-swap a new video onto an already-running `mpvpaper` instance on the same output via
-    /// JSON IPC (`loadfile ... replace` + live `set_property` updates), avoiding GPU teardown/flash.
-    pub(crate) async fn try_hotswap_mpvpaper_video(
-        &mut self,
-        item: &WallpaperItem,
-        output_name: Option<&str>,
-        output_dims: Option<(u32, u32)>,
-        effective_display: &WallpaperDisplayPrefs,
-        preview: Option<PathBuf>,
-    ) -> Option<WallpaperRenderAction> {
-        let pid = hotswap_mpvpaper_renderer(
-            &mut self.active_renderer,
-            item,
-            output_name,
-            output_dims,
-            effective_display,
-            self.state.audio.volume,
-            self.effective_muted,
-            self.state.engine.speed,
-            self.state.playlist.is_finite_playback(),
-            self.state.paused,
-            preview.clone(),
-        )
-        .await?;
-
-        self.record_selection(item.canonical_key.clone(), "live", preview.as_deref());
-        Some(WallpaperRenderAction::ExternalMpvpaper {
-            pid,
-            video_path: item.media_path.clone(),
-            backdrop_fallback: preview,
-        })
-    }
-
-    /// Push updated display scaling, alignment, zoom, background color, audio, speed, layer,
-    /// finite-playback mode, and scene overrides to the live renderer (`niridesk-wallpaperd`
-    /// updates instantaneously over NDJSON IPC; `mpvpaper` updates via JSON IPC;
-    /// `linux-wallpaperengine` restarts whenever its effective CLI arguments change).
+    /// Push updated display scaling, alignment, zoom, background color, audio, speed, and
+    /// finite-playback mode instantaneously over NDJSON IPC to `niridesk-wallpaperd` / `niridesk-stage`.
     pub async fn apply_display_live(&mut self, output_dims: Option<(u32, u32)>) -> bool {
         if let Some((item_key, output_name)) = self.wallpaperd.active_target() {
             let display = self
@@ -976,114 +608,7 @@ impl WallpaperBackendController {
                 .await
                 .is_ok();
         }
-
-        let Some((kind, item_key, cached_dims, sock_opt, out_name_opt)) =
-            self.active_renderer.as_ref().map(|r| {
-                (
-                    r.kind,
-                    r.item_key.clone(),
-                    r.media_dims,
-                    r.mpv_ipc_socket.clone(),
-                    r.output_name.clone(),
-                )
-            })
-        else {
-            return false;
-        };
-
-        let display = self
-            .state
-            .effective_display_for_output(Some(&item_key), out_name_opt.as_deref());
-        match kind {
-            ActiveExternalKind::Mpvpaper => {
-                let Some(sock) = sock_opt else {
-                    return false;
-                };
-                let effective_mute = self.state.audio.muted
-                    || (self.state.engine.auto_mute && self.smart_auto_muted);
-                self.effective_muted = effective_mute;
-                apply_display_live_mpvpaper(
-                    &mut self.active_renderer,
-                    MpvpaperLiveUpdate {
-                        sock: &sock,
-                        cached_dims,
-                        display: &display,
-                        output_dims,
-                        finite_playback: self.state.playlist.is_finite_playback(),
-                        volume: self.state.audio.volume,
-                        effective_mute,
-                        speed: clamp_playback_speed(self.state.engine.speed),
-                        paused: self.state.paused,
-                    },
-                )
-                .await
-            }
-            ActiveExternalKind::LinuxWallpaperEngine => {
-                let scene_props = self.state.scene_properties_for(&item_key);
-                match prepare_scene_engine_respawn(
-                    self.active_renderer.as_ref(),
-                    item_key,
-                    &display,
-                    &self.state.engine,
-                    &self.state.audio,
-                    self.effective_muted,
-                    &scene_props,
-                    output_dims,
-                ) {
-                    SceneRespawnPlan::Unchanged => true,
-                    SceneRespawnPlan::Unavailable => false,
-                    SceneRespawnPlan::Ready(plan) => {
-                        self.stop_external_renderer().await;
-                        let pid = plan.child.id().unwrap_or(0);
-                        write_runtime_renderer_pid(pid);
-                        self.active_renderer = Some(ManagedExternalRenderer::new_scene_engine(
-                            plan.child,
-                            pid,
-                            plan.item_key,
-                            plan.scene_kind,
-                            plan.args,
-                            plan.cached_dims,
-                            plan.effective_mode,
-                            plan.output_name,
-                            plan.project_dir,
-                            plan.assets_dir,
-                            plan.backdrop_fallback,
-                        ));
-                        true
-                    }
-                }
-            }
-        }
-    }
-
-    /// After a video starts in `Auto` mode, query its decoded `(width, height)` once over mpv IPC
-    /// and apply the exact aspect-matched fit mode (`Cover` vs `Contain`).
-    pub async fn probe_and_apply_auto_mpv_fit(&mut self, output_dims: Option<(u32, u32)>) {
-        let needs_probe = self.active_renderer.as_ref().is_some_and(|r| {
-            r.kind == ActiveExternalKind::Mpvpaper
-                && !r.auto_probed_via_ipc
-                && r.spawned_at.elapsed() >= Duration::from_millis(350)
-        });
-        if !needs_probe {
-            return;
-        }
-        let (item_key, out_name) = self
-            .active_renderer
-            .as_ref()
-            .map(|r| (r.item_key.clone(), r.output_name.clone()))
-            .unwrap_or_default();
-        if self
-            .state
-            .effective_display_for_output(Some(&item_key), out_name.as_deref())
-            .fit_mode()
-            != WallpaperFitMode::Auto
-        {
-            if let Some(ref mut r) = self.active_renderer {
-                r.auto_probed_via_ipc = true;
-            }
-            return;
-        }
-        let _ = self.apply_display_live(output_dims).await;
+        false
     }
 
     /// Toggle or explicitly set manual wallpaper pause (uses native `SetPaused` on `niridesk-wallpaperd`).
@@ -1092,8 +617,7 @@ impl WallpaperBackendController {
         self.apply_effective_pause_state().await
     }
 
-    /// Update screen-lock pause state (`"lock"` reason) so `niridesk-wallpaperd` immediately
-    /// freezes at ~0% CPU/GPU while the session lockscreen is active and resumes upon unlock.
+    /// Update screen-lock pause state (`"lock"` reason).
     pub async fn set_screen_locked(&mut self, locked: bool) -> WallpaperPauseState {
         self.screen_locked = locked;
         if locked {
@@ -1107,10 +631,6 @@ impl WallpaperBackendController {
     }
 
     /// Re-evaluate smart fullscreen/maximized occlusion & `PerfMode::Gaming` auto-pause.
-    ///
-    /// IMPORTANT: Only pauses when `output_occluded` is true (a fullscreen/maximized window covers
-    /// the wallpaper and Overview is closed). Switching manually to `PerfMode::Gaming` while viewing
-    /// an empty workspace or half-screen desktop window NEVER freezes the visible dynamic wallpaper.
     pub async fn sync_smart_pause(
         &mut self,
         output_occluded: bool,
@@ -1137,10 +657,6 @@ impl WallpaperBackendController {
 
         self.wallpaperd.apply_pause_state(should_pause).await;
 
-        if let Some(ref mut renderer) = self.active_renderer {
-            apply_pause_to_renderer(renderer, should_pause, self.state.manual_paused).await;
-        }
-
         WallpaperPauseState {
             paused: should_pause,
             manual_paused: self.state.manual_paused,
@@ -1150,7 +666,6 @@ impl WallpaperBackendController {
     }
 
     /// Re-evaluate smart audio mute against active PipeWire `SinkInput`s and `PerfMode::Gaming`.
-    /// Automatically mutes/unmutes wallpaper audio streams and returns the new `effective_muted` state.
     pub async fn sync_smart_mute(
         &mut self,
         audio: &AudioController,
@@ -1175,10 +690,6 @@ impl WallpaperBackendController {
             .sync_audio(mute_now, self.state.audio.volume)
             .await;
 
-        if let Some(ref renderer) = self.active_renderer {
-            sync_mute_to_renderer(renderer, mute_now).await;
-        }
-
         for stream in &snapshot.sink_inputs {
             if is_wallpaper_sink_input(stream, wp_pid) && stream.muted != mute_now {
                 let _ = audio.set_sink_input_mute(stream.index, mute_now).await;
@@ -1188,7 +699,6 @@ impl WallpaperBackendController {
         mute_now
     }
 
-    /// Configure playlist rotation settings (timer mode) and persist `wallpaper.json`.
     pub fn configure_playlist(
         &mut self,
         enabled: bool,
@@ -1198,7 +708,6 @@ impl WallpaperBackendController {
         self.configure_playlist_with_trigger(enabled, PlaylistTrigger::Timer, interval, order)
     }
 
-    /// Configure playlist rotation settings including trigger mode (`Timer` vs `Finished`) and persist `wallpaper.json`.
     pub fn configure_playlist_with_trigger(
         &mut self,
         enabled: bool,
@@ -1213,7 +722,6 @@ impl WallpaperBackendController {
         self.save_state()
     }
 
-    /// Select the next wallpaper according to `PlaylistOrder` (`Sequential` or `Shuffle`) and `filter`.
     pub fn select_next_wallpaper<'a>(
         &mut self,
         library: &'a [WallpaperItem],
@@ -1223,12 +731,6 @@ impl WallpaperBackendController {
             .select_next_wallpaper(&self.state, library, filter)
     }
 
-    /// Check whether the playlist timer has elapsed at `now_ms`; if due, returns the next `WallpaperItem`.
-    ///
-    /// In `PlaylistTrigger::Finished` mode, actively playing video wallpapers (`mpvpaper` / `niridesk-wallpaperd`)
-    /// are NEVER cut off by the timer (they advance via `poll_video_playback_finished` on EOF). Non-video items
-    /// (static images and infinite 3D scenes) gracefully fall back to the configured `minutes` interval
-    /// so rotation does not permanently stall when landing on a non-video item.
     pub fn poll_playlist_due<'a>(
         &mut self,
         now_ms: u64,

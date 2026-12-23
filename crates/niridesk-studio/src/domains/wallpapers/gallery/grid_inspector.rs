@@ -78,7 +78,6 @@ pub(super) fn wire_grid_and_inspector(
     let gallery_seq = ui.gallery_seq.clone();
     let apply_busy = ui.apply_busy.clone();
     let insp_pic_seq = ui.insp_pic_seq.clone();
-    let lwe_installed = ui.lwe_installed;
     let update_inspector: Rc<dyn Fn()> = {
         let rt = runtime.clone();
         let sh = shared.clone();
@@ -223,7 +222,7 @@ pub(super) fn wire_grid_and_inspector(
 
             sync_favorite_button(&fav_btn, &fav_icon_insp, item.favorite, loc);
             sync_playlist_button(&pl_btn_insp, &pl_icon_insp, in_playlist, loc);
-            if matches!(item.kind, WallpaperKind::Scene | WallpaperKind::Web) && !lwe_installed {
+            if matches!(item.kind, WallpaperKind::Scene | WallpaperKind::Web) {
                 insp_status_ref.set_text(tr(
                     loc,
                     "当前创意工坊动态场景将以高清静态预览图展示。",

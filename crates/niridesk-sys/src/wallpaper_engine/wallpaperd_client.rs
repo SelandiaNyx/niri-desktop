@@ -157,11 +157,6 @@ impl WallpaperdSession {
         self.active.as_ref().is_some_and(|w| w.paused)
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_binary_override(&mut self, override_bin: Option<Option<PathBuf>>) {
-        self.binary_override = override_bin;
-    }
-
     pub(crate) fn resolve_binary(&self) -> Option<PathBuf> {
         match &self.binary_override {
             Some(overridden) => overridden.clone(),

@@ -1,6 +1,6 @@
 //! Native mixed-media Wallpaper Engine backend worker for `niridesk-shell`.
 //!
-//! Coordinates `WallpaperBackendController` (`niridesk-wallpaperd` primary / `mpvpaper` fallback /
+//! Coordinates `WallpaperBackendController` (`niridesk-stage` static / `niridesk-wallpaperd` video /
 //! `linux-wallpaperengine` scene fallback / GTK static crossfade), background library scanning,
 //! late-mounted volume retry after reboot, zero-latency `VideoEof` playlist advance, timed
 //! playlist rotation, smart occlusion pause, smart audio mute, and local/Workshop item resolution.
@@ -421,9 +421,6 @@ impl WallpaperWorker {
                 });
             }
         } else if self.controller.has_external_renderer() {
-            self.controller
-                .probe_and_apply_auto_mpv_fit(env.primary_dims)
-                .await;
             let _ = self
                 .controller
                 .sync_smart_pause(env.occluded, env.perf_mode, env.gaming_pause_wallpaper)
@@ -857,12 +854,6 @@ pub(super) fn dispatch_wallpaper_render_action(
             });
         }
         WallpaperRenderAction::NativeWallpaperd {
-            backdrop_fallback, ..
-        }
-        | WallpaperRenderAction::ExternalMpvpaper {
-            backdrop_fallback, ..
-        }
-        | WallpaperRenderAction::ExternalSceneEngine {
             backdrop_fallback, ..
         } => {
             let _ = ui_tx.send(UiEvent::WallpaperBackdropUpdated {

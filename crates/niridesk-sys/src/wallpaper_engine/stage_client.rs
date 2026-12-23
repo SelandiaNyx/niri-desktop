@@ -18,8 +18,7 @@
 //!   ownership-aware shutdown using its own `niridesk-stage-renderer.pid` file.
 //!
 //! # Non-Responsibilities
-//! - Does NOT own `niridesk-wallpaperd` (`wallpaperd_client.rs`), legacy `mpvpaper`/
-//!   `linux-wallpaperengine` backends (`external_backends.rs`), `wallpaper.json` persistence
+//! - Does NOT own `niridesk-wallpaperd` (`wallpaperd_client.rs`), `wallpaper.json` persistence
 //!   (`state.rs`), or top-level cross-renderer switching (`controller.rs`).
 //!
 //! # Safety & Invariants

@@ -1,115 +1,28 @@
-//! Unit tests for `linux-wallpaperengine` Scene/Web CLI builders, gaming occlusion pause,
-//! curated playlist queueing/anti-repeat/fallback, mixed-media resilience, static preview
-//! fallback, and zero-hardcode DRM connector detection.
+//! Unit tests for pure-native wallpaper controller orchestration, gaming occlusion pause,
+//! curated playlist queueing/anti-repeat/fallback, Workshop static preview fallback, and
+//! zero-hardcode DRM connector detection.
 
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::symlink;
-use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::path::PathBuf;
 
 use niridesk_ipc::PerfMode;
 
-use super::super::command_in_path;
-use super::super::controller::{WallpaperBackendController, WallpaperRenderAction};
-use super::super::external_backends::first_connected_drm_output_in;
+use super::super::controller::{
+    WallpaperBackendController, WallpaperRenderAction, first_connected_drm_output_in,
+};
 use super::super::policies::WallpaperLibraryFilter;
 use super::super::scanner::{
     WallpaperItem, WallpaperKind, WallpaperSource, WallpaperToolchain, scan_wallpaper_roots_isolated,
 };
 use super::super::state::{
-    WallpaperAudioConfig, WallpaperEnginePrefs, WallpaperFitMode, WallpaperPlaylistEntry,
-    WallpaperSelectionEntry, WallpaperStateFile,
+    WallpaperPlaylistEntry, WallpaperSelectionEntry, WallpaperStateFile,
 };
-use super::{TempTestDir, build_current_thread_rt, make_mock_mpv_renderer, make_test_item};
+use super::{TempTestDir, build_current_thread_rt, make_test_item};
 
 #[test]
-fn mpvpaper_and_scene_engine_args_and_gaming_pause_work() {
-    let args = WallpaperBackendController::build_mpvpaper_args(
-        Some("DP-6"),
-        Path::new("/wallpapers/niridesk.mp4"),
-        &WallpaperEnginePrefs::default(),
-        &WallpaperAudioConfig::default(),
-        false,
-        None,
-    );
-    assert_eq!(args[0], "-l");
-    assert_eq!(args[1], "background");
-    assert_eq!(args[2], "-o");
-    assert!(args[3].contains("no-config"));
-    assert!(args[3].contains("loop-file=inf"));
-    assert!(args[3].contains("hwdec=auto"));
-    assert!(args[3].contains("background=color"));
-    assert!(args[3].contains("background-color=#0b0f14"));
-    assert!(args[3].contains("panscan=1.0"));
-    assert!(args[3].contains("video-align-x=0.000"));
-    assert!(args[3].contains("video-align-y=0.000"));
-    assert_eq!(args[4], "DP-6");
-    assert_eq!(args[5], "/wallpapers/niridesk.mp4");
-
-    let mut custom_prefs = WallpaperEnginePrefs::default();
-    assert_eq!(custom_prefs.sanitized_layer(), "bottom");
-    custom_prefs.particles = false;
-    custom_prefs.mouse = true;
-    custom_prefs.auto_mute = false;
-    let lwe_props = vec![
-        ("newproperty2".to_string(), "A1".to_string()),
-        ("xray".to_string(), "1".to_string()),
-    ];
-    let lwe_args = WallpaperBackendController::build_scene_engine_args_full(
-        Some("DP-6"),
-        Path::new("/wp/3093693276"),
-        WallpaperKind::Scene,
-        None,
-        &custom_prefs,
-        &WallpaperAudioConfig::default(),
-        WallpaperFitMode::Center,
-        false,
-        &lwe_props,
-    );
-    assert_eq!(lwe_args[0], "--layer");
-    assert_eq!(lwe_args[1], "bottom");
-    assert!(lwe_args.contains(&"--hwdec".to_string()));
-    assert!(lwe_args.contains(&"--noautomute".to_string()));
-    assert!(lwe_args.contains(&"--disable-particles".to_string()));
-    assert!(!lwe_args.contains(&"--no-particles".to_string()));
-    assert!(lwe_args.contains(&"--fullscreen-pause-only-active".to_string()));
-    assert!(lwe_args.windows(2).any(|w| w == ["--set-property", "xray=1"]));
-    assert!(
-        lwe_args
-            .windows(2)
-            .any(|w| w == ["--set-property", "newproperty2=A1"])
-    );
-    assert!(
-        lwe_args
-            .windows(4)
-            .any(|w| w == ["--screen-root", "DP-6", "--bg", "/wp/3093693276"])
-    );
-    assert!(
-        lwe_args
-            .windows(4)
-            .any(|w| w == ["--scaling", "fit", "--clamp", "border"])
-    );
-
-    custom_prefs.layer = "background".to_string();
-    let web_args = WallpaperBackendController::build_scene_engine_args_full(
-        Some("DP-6"),
-        Path::new("/wp/web1"),
-        WallpaperKind::Web,
-        None,
-        &custom_prefs,
-        &WallpaperAudioConfig::default(),
-        WallpaperFitMode::Cover,
-        true,
-        &[],
-    );
-    assert!(web_args.windows(2).any(|w| w == ["--layer", "background"]));
-    assert!(web_args.contains(&"--silent".to_string()));
-    assert!(web_args.contains(&"--no-audio-processing".to_string()));
-    assert!(web_args.contains(&"--ozone-platform=wayland".to_string()));
-    assert!(web_args.contains(&"--mute-audio".to_string()));
-
-    // Visible desktop in Gaming mode must NEVER freeze dynamic wallpaper
+fn gaming_pause_only_triggers_when_output_is_occluded() {
     let rt = build_current_thread_rt();
     let mut ctrl = WallpaperBackendController::new(
         std::env::temp_dir().join("unused-wp.json"),
@@ -249,38 +162,19 @@ fn mixed_media_finished_trigger_resilience_work() {
         .poll_playlist_due(1_000 + 5 * 60_000 + 1, &snap.items, &filter)
         .unwrap();
     assert_eq!(stepped.media_path, good_png);
-
-    let rt = build_current_thread_rt();
-    rt.block_on(async {
-        let child = tokio::process::Command::new("true").spawn().unwrap();
-        let pid = child.id().unwrap_or(0);
-        let mut renderer = make_mock_mpv_renderer(
-            child,
-            pid,
-            "vid.mp4".into(),
-            Some("DP-6".into()),
-            None,
-            Instant::now(),
-        );
-        renderer.media_dims = None;
-        ctrl.active_renderer = Some(renderer);
-        assert!(
-            ctrl.poll_playlist_due(1_000 + 20 * 60_000, &snap.items, &filter)
-                .is_none()
-        );
-        ctrl.stop_external_renderer().await;
-    });
 }
 
 #[test]
-fn workshop_scene_fallback_uses_static_preview_without_aur_install_nag_and_toolchain_is_backcompat() {
+fn workshop_scene_uses_static_preview_and_aur_backends_are_retired() {
+    let detected = WallpaperToolchain::detect();
+    assert!(!detected.mpvpaper);
+    assert!(!detected.linux_wallpaperengine);
+
     let legacy: WallpaperToolchain =
         serde_json::from_str(r#"{"mpvpaper":true,"linux_wallpaperengine":false,"ffmpeg":true}"#)
             .unwrap();
     assert!(!legacy.niridesk_wallpaperd);
-    assert!(!legacy.niridesk_capture);
-    assert!(legacy.mpvpaper);
-    assert!(legacy.has_video_backend());
+    assert!(!legacy.has_video_backend());
     assert_eq!(
         WallpaperBackendController::backend_install_hint("linux-wallpaperengine"),
         ""
@@ -290,9 +184,6 @@ fn workshop_scene_fallback_uses_static_preview_without_aur_install_nag_and_toolc
         ""
     );
 
-    if command_in_path("linux-wallpaperengine") {
-        return;
-    }
     let unique = TempTestDir::new("niridesk-scene-preview");
     let preview_png = unique.path().join("preview.png");
     fs::write(&preview_png, b"\x89PNG\r\n\x1a\n").unwrap();
@@ -334,7 +225,7 @@ fn workshop_scene_fallback_uses_static_preview_without_aur_install_nag_and_toolc
 }
 
 #[test]
-fn scene_engine_output_resolution_never_hardcodes_dp6() {
+fn drm_output_resolution_never_hardcodes_dp6() {
     let drm_dir = TempTestDir::new("niridesk-drm-test");
     fs::create_dir_all(drm_dir.path().join("card0-HDMI-A-1")).unwrap();
     fs::create_dir_all(drm_dir.path().join("card0-eDP-1")).unwrap();
@@ -344,17 +235,4 @@ fn scene_engine_output_resolution_never_hardcodes_dp6() {
         first_connected_drm_output_in(drm_dir.path()).as_deref(),
         Some("eDP-1")
     );
-
-    let args = WallpaperBackendController::build_scene_engine_args_full(
-        Some("eDP-1"),
-        Path::new("/wp/scene"),
-        WallpaperKind::Scene,
-        None,
-        &WallpaperEnginePrefs::default(),
-        &WallpaperAudioConfig::default(),
-        WallpaperFitMode::Cover,
-        false,
-        &[],
-    );
-    assert!(args.windows(2).any(|w| w == ["--screen-root", "eDP-1"]));
 }

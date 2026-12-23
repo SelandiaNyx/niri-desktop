@@ -84,7 +84,6 @@ ttf-jetbrains-mono-nerd
 # optional repo lm_sensors | hardware temperature & fan sensors
 # optional repo nvtop | unified GPU monitor (Intel Arc / AMD / NVIDIA)
 # optional repo btop | terminal resource monitor
-# optional repo gpu-screen-recorder | VA-API/NVENC hardware screen recorder
 # optional repo tesseract-data-chi_sim | Simplified Chinese offline OCR language pack
 # optional repo pacman-contrib | read-only `checkupdates` repository update checker
 # optional repo gamemode | automatic CPU/GPU game performance daemon (`gamemoded`)

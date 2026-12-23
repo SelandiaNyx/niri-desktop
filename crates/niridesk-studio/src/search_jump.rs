@@ -272,7 +272,7 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
             en: "Wallpaper Gallery, Playlist Queue & Steam Workshop 431960",
             sub_zh: "浏览静态图片、niridesk-wallpaperd 视频与工坊壁纸，加入播放列表队列或按收藏与队列筛选",
             sub_en: "Browse static backdrops, niridesk-wallpaperd GPU videos, and Workshop items; filter or curate the playlist queue",
-            kw: "wallpaper workshop 431960 niridesk-wallpaperd mpvpaper scene video favorite playlist queue add remove 壁纸 创意工坊 动态 视频 收藏 播放列表 加入播放列表 队列",
+            kw: "wallpaper workshop 431960 niridesk-wallpaperd niridesk-stage scene video favorite playlist queue add remove 壁纸 创意工坊 动态 视频 收藏 播放列表 加入播放列表 队列",
         },
         StaticCardSpec {
             tab: StudioTab::Wallpapers,
@@ -470,9 +470,9 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
             card_id: "capture-center",
             zh: "区域截图、注解编辑与 VA-API 硬件录屏",
             en: "Screenshots, Annotation & VA-API Hardware Recorder",
-            sub_zh: "niridesk-capture 区域截图与标注、合成器全屏/窗口截图及 gpu-screen-recorder 硬件录屏",
-            sub_en: "Native niridesk-capture region screenshot & annotation plus gpu-screen-recorder VA-API MP4",
-            kw: "screenshot niridesk-capture annotate record gpu-screen-recorder vaapi av1 hevc h264 截图 标注 录屏",
+            sub_zh: "niridesk-capture 原生区域截图、标注与硬件加速 MP4 录屏",
+            sub_en: "Native niridesk-capture screenshots, annotation & hardware-accelerated MP4 recording",
+            kw: "screenshot niridesk-capture annotate record ffmpeg vaapi nvenc av1 hevc h264 截图 标注 录屏",
         },
         StaticCardSpec {
             tab: StudioTab::AudioCapture,

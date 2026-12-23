@@ -72,7 +72,6 @@ pub(super) struct GalleryUi {
     pub(super) gallery_seq: Rc<Cell<u64>>,
     pub(super) apply_busy: Rc<Cell<bool>>,
     pub(super) insp_pic_seq: Rc<Cell<u64>>,
-    pub(super) lwe_installed: bool,
 }
 
 pub(in crate::domains::wallpapers) fn build_gallery_card(
@@ -96,7 +95,6 @@ pub(in crate::domains::wallpapers) fn build_gallery_card(
     );
 
     let backends = shared.backends;
-    let lwe_installed = backends.linux_wallpaperengine;
     let (backend_kind, backend_txt, backend_tip) = format_wallpaper_backend_badge(backends, loc);
     let backend_badge = gtk4::Label::new(None);
     set_badge_state(&backend_badge, backend_kind, backend_txt);
@@ -525,7 +523,7 @@ pub(in crate::domains::wallpapers) fn build_gallery_card(
         item_fit_choices, item_fit_dd, suppress_fit_dd, insp_fit_hint, fav_btn, fav_icon,
         playlist_btn, playlist_icon, apply_wp_btn, insp_status, empty_gallery_box, empty_lbl,
         clear_filters_btn, load_more_btn, filtered_keys, tile_widgets, tile_pics, gallery_seq,
-        apply_busy, insp_pic_seq, lwe_installed,
+        apply_busy, insp_pic_seq,
     };
     let grid = wire_grid_and_inspector(&ui, runtime, coord, shared, loc);
     wire_import_and_filters(&ui, &grid, runtime, coord, shared, loc);

@@ -7,10 +7,10 @@
 //! - `brightness`: `/sys/class/backlight` + on-demand `ddcutil` CLI (`VCP 0x10`) cached & coalesced brightness engine (zero `libddcutil.so.*` SONAME coupling).
 //! - `dbus_services`: Pure `zbus 6.6` async clients & agents for `NetworkManager`, `BlueZ`, `PowerProfiles`/`PerfOrchestrator`, `MPRIS`, `Logind`, and `PolkitAgent`.
 //! - `sni_tray`: Native `StatusNotifierWatcher` (`org.kde.*` & `org.freedesktop.*`), `StatusNotifierHost`, `SniItemClient` (`ARGB32` -> `RGBA8`/`BGRA8`), and recursive `com.canonical.dbusmenu` engine.
-//! - `wallpaper_engine`: Lossless `wallpaper.json` state, Steam Workshop `431960` (`Wallpaper Engine`) + local scanner, `mpvpaper`/`linux-wallpaperengine` controller, fullscreen/gaming `SIGSTOP`/`SIGCONT` auto-pauser, PipeWire smart muter, and playlist scheduler.
+//! - `wallpaper_engine`: Lossless `wallpaper.json` state, Steam Workshop `431960` (`Wallpaper Engine`) + local scanner, pure-native `niridesk-stage`/`niridesk-wallpaperd` controller, fullscreen/gaming `SIGSTOP`/`SIGCONT` auto-pauser, PipeWire smart muter, and playlist scheduler.
 //! - `wireless_battery`: Universal multi-source wireless device battery engine (UPower D-Bus, Linux `power_supply` sysfs, BlueZ `Battery1`, read-only Razer `hidraw`, unreported 2.4GHz USB receiver detection, and Polkit remediation helpers).
 //! - `ai`: Native async AI assistant (`ai-workspace.json` migrator, SQLite WAL multi-turn session store, SSRF guard, and `curl` SSE/NDJSON token streamer with cancellation handle).
-//! - `capture`: Screenshot (`NiriAction` + `grim`/`slurp` + `satty`), Arc B580 VA-API hardware screen recorder (`gpu-screen-recorder`), offline Tesseract OCR (`chi_sim+eng` / `eng`), and 24-item color swatch ring buffer.
+//! - `capture`: Pure-native `niridesk-capture` screenshot, annotation & hardware screen recorder controller, offline Tesseract OCR (`chi_sim+eng` / `eng`), and 24-item color swatch ring buffer.
 //! - `system_ops`: Input/Desktop KDL configurator, `xdg-mime`, SwayNC-compatible `NotificationRuleEngine`, `/proc` task & GPU routing inspector, systemd/journalctl/UDisks2/pacman/container/security probes, categorized config editor with unified diff & undo, 7-Layer Health Audit, and transactional Factory Defaults.
 //! - `arch_maintenance`: Bounded Arch `.pacnew`/`.pacsave` scanner & Polkit transactional resolver, zero-subprocess `/proc/modules` inspector, isolated `modules-load.d` / `modprobe.d` blacklist governance, and local `config-backups` archive reader.
 //! - `arch_mirrors_bundle`: Arch `/etc/pacman.d/mirrorlist` parser & bounded `curl` RTT benchmarker, isolated `environment.d/61-niridesk-user-env.conf` session env manager, and tar-slip-proof portable `.tar.gz` migration bundle exporter/importer.
@@ -188,14 +188,14 @@ pub use capture::{
     CaptureError, OcrOutcome, PickedColorSwatch, RecordCodec, RecordFps, RecordTarget,
     RegionScreenshotOutcome, ScreenRecorderConfig, ScreenRecorderController, ScreenRecorderStatus,
     ScreenRecordingResult, ScreenshotTarget, NiriDeskCaptureDimensions, NiriDeskCaptureGeometry,
-    NiriDeskCaptureJson, build_gpu_screen_recorder_args, build_niridesk_capture_edit_args,
+    NiriDeskCaptureJson, build_native_recorder_args, build_niridesk_capture_edit_args,
     build_niridesk_capture_ocr_args, build_niridesk_capture_region_args, capture_region_ocr,
     capture_region_screenshot, default_color_swatches_json_path, default_recordings_dir,
     default_screenshots_dir, is_niridesk_capture_available, list_installed_tesseract_langs,
     list_picked_color_swatches, load_swatches_json, open_image_in_satty, open_in_satty,
     parse_niridesk_capture_json, parse_tesseract_list_langs, pick_screen_color_and_store,
     record_picked_color_swatch, resolve_ocr_language_spec, resolve_niridesk_capture_binary,
-    run_png_bytes_ocr, run_screen_ocr, select_region_slurp, trigger_niri_screenshot,
+    run_png_bytes_ocr, run_screen_ocr, trigger_niri_screenshot,
 };
 pub use db::{
     AiConversationRow, AiMessageRow, AppFrecency, CalendarReminderRow, ClipboardRow,

@@ -38,6 +38,11 @@ use crate::pin_window::{
     clamp_pin_opacity, clamp_pin_scale, parse_opacity_milli, parse_scale_milli,
 };
 use crate::qr_scan::{QrPayload, WifiPayload, parse_wifi_payload, parse_zbarimg_stdout};
+use crate::recorder::{
+    EncoderSelection, FfmpegRecordSpec, HardwareEncoderBackend, RecordCodecArg,
+    build_ffmpeg_record_args, build_portal_request_path, select_encoder_backend,
+    verify_synthetic_encode_mp4,
+};
 use crate::theme::CaptureTheme;
 
 /// Individual self-test check record.
@@ -61,7 +66,7 @@ type SelfTestFn = fn() -> Result<String, CaptureError>;
 pub fn run_self_test() -> Result<SelfTestReport, CaptureError> {
     let mut checks = Vec::new();
 
-    let steps: [(&'static str, SelfTestFn); 7] = [
+    let steps: [(&'static str, SelfTestFn); 8] = [
         ("screencopy_formats_y_invert_and_dpi", check_screencopy_math),
         ("magnetic_window_snap_solver", check_magnetic_snap),
         ("vector_annotations_redaction_undo_redo", check_annotations_and_redaction),
@@ -69,6 +74,7 @@ pub fn run_self_test() -> Result<SelfTestReport, CaptureError> {
         ("cli_parser_and_ocr_lang_resolver", check_cli_and_ocr),
         ("pin_sticker_bounds_and_css_flatten", check_pin_sticker),
         ("qr_wifi_parser_and_missing_tool_fallback", check_qr_scanner),
+        ("native_recorder_encoder_and_portal_contract", check_native_recorder),
     ];
 
     for (name, func) in steps {
@@ -479,4 +485,58 @@ fn check_qr_scanner() -> Result<String, CaptureError> {
     }
     let _ = crate::output::find_command_in_path("zbarimg");
     Ok("Wi-Fi QR escaping + URL/text classification + optional zbarimg probe verified".into())
+}
+
+fn check_native_recorder() -> Result<String, CaptureError> {
+    let fake_encoders = "\
+ V....D av1_vaapi AV1 (VAAPI)\n\
+ V....D h264_nvenc H.264 (NVENC)\n\
+ V....D libx264 libx264\n";
+    let vaapi = select_encoder_backend(
+        Some("xe"),
+        fake_encoders,
+        RecordCodecArg::Auto,
+        Some(PathBuf::from("/dev/dri/renderD128")),
+    );
+    if vaapi.backend != HardwareEncoderBackend::Vaapi || vaapi.ffmpeg_encoder != "av1_vaapi" {
+        return Err(CaptureError::SelfTest("VA-API encoder selection mismatch".into()));
+    }
+    let nvenc = select_encoder_backend(Some("nvidia"), fake_encoders, RecordCodecArg::H264, None);
+    if nvenc.backend != HardwareEncoderBackend::Nvenc || nvenc.ffmpeg_encoder != "h264_nvenc" {
+        return Err(CaptureError::SelfTest("NVENC encoder selection mismatch".into()));
+    }
+    let req_path = build_portal_request_path(":1.99", "tok-1");
+    if req_path != "/org/freedesktop/portal/desktop/request/1_99/tok_1" {
+        return Err(CaptureError::SelfTest(format!(
+            "portal request path mismatch: {req_path}"
+        )));
+    }
+    let args = build_ffmpeg_record_args(&FfmpegRecordSpec {
+        width: 1280,
+        height: 720,
+        fps: 60,
+        output_path: PathBuf::from("/tmp/check.mp4"),
+        selection: EncoderSelection {
+            backend: HardwareEncoderBackend::Vaapi,
+            ffmpeg_encoder: "av1_vaapi".into(),
+            render_node: Some(PathBuf::from("/dev/dri/renderD128")),
+            driver: Some("xe".into()),
+            requested_codec: RecordCodecArg::Av1,
+        },
+        include_desktop_audio: true,
+        include_microphone: false,
+        desktop_audio_source: "@DEFAULT_MONITOR@".into(),
+        microphone_source: "@DEFAULT_SOURCE@".into(),
+    });
+    if !args.windows(2).any(|w| w == ["-movflags", "+faststart"]) {
+        return Err(CaptureError::SelfTest("ffmpeg args missing faststart".into()));
+    }
+    if crate::output::find_command_in_path("ffmpeg").is_some() {
+        let bytes = verify_synthetic_encode_mp4()?;
+        Ok(format!(
+            "VA-API/NVENC selection + portal path + synthetic 64x64 MP4 ({bytes} bytes) verified"
+        ))
+    } else {
+        Ok("VA-API/NVENC selection + portal path verified (ffmpeg absent in PATH)".into())
+    }
 }

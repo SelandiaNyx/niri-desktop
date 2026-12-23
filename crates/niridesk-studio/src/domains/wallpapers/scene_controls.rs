@@ -385,15 +385,12 @@ pub(super) fn build_scene_engine_card(
     set_pointer(&reset_scene_props_btn);
     scene_actions.append(&reset_scene_props_btn);
 
-    let lwe_installed = shared.backends.linux_wallpaperengine;
-    if !lwe_installed {
-        let preview_notice = gtk4::Label::new(Some(scene_preview_fallback_notice(loc)));
-        preview_notice.add_css_class("nd-badge");
-        preview_notice.set_halign(gtk4::Align::Start);
-        preview_notice.set_wrap(true);
-        preview_notice.set_xalign(0.0);
-        scene_body.append(&preview_notice);
-    }
+    let preview_notice = gtk4::Label::new(Some(scene_preview_fallback_notice(loc)));
+    preview_notice.add_css_class("nd-badge");
+    preview_notice.set_halign(gtk4::Align::Start);
+    preview_notice.set_wrap(true);
+    preview_notice.set_xalign(0.0);
+    scene_body.append(&preview_notice);
 
     // Debounced live scene-engine & `scene_properties` persister + IPC reload
     let scene_sync_seq = Rc::new(Cell::new(0_u64));
@@ -501,7 +498,7 @@ pub(super) fn build_scene_engine_card(
             sync_fn(0);
         })
     };
-    layer_seg.set_sensitive(lwe_installed || shared.backends.has_video_backend());
+    layer_seg.set_sensitive(shared.backends.has_video_backend());
     layer_row.trailing.append(&layer_seg.container);
     engine_list.append(&layer_row.root);
 
@@ -527,7 +524,7 @@ pub(super) fn build_scene_engine_card(
         })
     };
     fps_seg.container.add_css_class("nd-tabular");
-    fps_seg.set_sensitive(lwe_installed);
+    fps_seg.set_sensitive(false);
     fps_row.trailing.append(&fps_seg.container);
     engine_list.append(&fps_row.root);
     scene_body.append(&engine_list);
@@ -646,7 +643,7 @@ pub(super) fn build_scene_engine_card(
     eng_switches_list.append(&mouse_card);
     eng_switches_list.append(&parallax_card);
     eng_switches_list.append(&particles_card);
-    eng_switches_list.set_sensitive(lwe_installed);
+    eng_switches_list.set_sensitive(false);
     scene_body.append(&eng_switches_list);
 
     // Per-scene dynamic `project.json` properties container
@@ -668,7 +665,7 @@ pub(super) fn build_scene_engine_card(
 
     let scene_props_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     scene_props_box.set_hexpand(true);
-    scene_props_box.set_sensitive(lwe_installed);
+    scene_props_box.set_sensitive(false);
     scene_body.append(&scene_props_box);
 
     // Wire speed slider, audio controls, and interactive switches

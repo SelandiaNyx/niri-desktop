@@ -5,8 +5,8 @@ use std::process::ExitCode;
 
 use niridesk_capture::{
     CLI_HELP_TEXT, CaptureError, CaptureResult, CliCommand, execute_edit, execute_pin,
-    execute_region_capture, execute_screen_capture, execute_window_capture, parse_cli_args,
-    run_self_test,
+    execute_record, execute_region_capture, execute_screen_capture, execute_window_capture,
+    parse_cli_args, run_record_check, run_self_test,
 };
 
 fn main() -> ExitCode {
@@ -51,6 +51,52 @@ fn main() -> ExitCode {
         CliCommand::Window(args) => handle_capture_result("window", args.json, execute_window_capture(&args)),
         CliCommand::Edit(args) => handle_capture_result("edit", args.json, execute_edit(&args)),
         CliCommand::Pin(args) => handle_capture_result("pin", args.json, execute_pin(&args)),
+        CliCommand::Record(args) => {
+            if args.check {
+                let report = run_record_check(args.codec);
+                if args.json {
+                    if let Ok(text) = serde_json::to_string_pretty(&report) {
+                        println!("{text}");
+                    }
+                } else {
+                    println!(
+                        "ffmpeg={} backend={} encoder={} driver={} node={} portal={}",
+                        report.ffmpeg_available,
+                        report.backend,
+                        report.ffmpeg_encoder,
+                        report.driver.as_deref().unwrap_or("none"),
+                        report
+                            .render_node
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| "none".to_string()),
+                        report.portal_screencast_available
+                    );
+                }
+                return if report.ffmpeg_available {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                };
+            }
+            match execute_record(&args) {
+                Ok(report) => {
+                    if args.json {
+                        if let Ok(text) = serde_json::to_string_pretty(&report) {
+                            println!("{text}");
+                        }
+                    } else {
+                        println!("{}", report.output_path.display());
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(CaptureError::Cancelled) => ExitCode::FAILURE,
+                Err(err) => {
+                    eprintln!("niridesk-capture (record) failed: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
     }
 }
 

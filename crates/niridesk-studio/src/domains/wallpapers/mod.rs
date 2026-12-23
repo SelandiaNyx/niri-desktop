@@ -688,40 +688,17 @@ pub(super) fn format_wallpaper_backend_badge(
     locale: UiLocale,
 ) -> (BadgeKind, &'static str, &'static str) {
     if backends.niridesk_wallpaperd {
-        let tip = if backends.linux_wallpaperengine {
-            tr(
-                locale,
-                "原生 niridesk-wallpaperd GPU 视频引擎与动态场景引擎均已就绪。",
-                "Native niridesk-wallpaperd GPU video daemon and dynamic scene engine are ready.",
-            )
-        } else {
-            tr(
-                locale,
-                "原生 niridesk-wallpaperd GPU 视频引擎已就绪；创意工坊动态场景自动以高清静态预览图展示。",
-                "Native niridesk-wallpaperd GPU video daemon ready; Workshop scene items gracefully use static preview fallback.",
-            )
-        };
         (
             BadgeKind::Ok,
             tr(
                 locale,
-                "niridesk-wallpaperd GPU 就绪",
-                "niridesk-wallpaperd GPU Ready",
-            ),
-            tip,
-        )
-    } else if backends.has_video_backend() {
-        (
-            BadgeKind::Accent,
-            tr(
-                locale,
-                "视频壁纸引擎就绪 (mpvpaper)",
-                "Video Engine Ready (mpvpaper)",
+                "原生壁纸引擎就绪",
+                "Native Wallpaper Engine Ready",
             ),
             tr(
                 locale,
-                "未检测到 niridesk-wallpaperd，当前通过 mpvpaper 兼容后端播放视频壁纸。",
-                "niridesk-wallpaperd not detected; playing video wallpapers via mpvpaper fallback.",
+                "原生 niridesk-wallpaperd GPU 视频引擎已就绪；创意工坊动态场景自动以高清静态预览图展示（零 AUR 后端）。",
+                "Native niridesk-wallpaperd GPU video daemon ready; Workshop scene items render via static preview backdrop (zero AUR backend).",
             ),
         )
     } else {
@@ -789,7 +766,7 @@ mod tests {
                     linux_wallpaperengine: false,
                     ffmpeg: false,
                 },
-                BadgeKind::Accent,
+                BadgeKind::Warn,
             ),
             (WallpaperBackendsInstalled::default(), BadgeKind::Warn),
         ];

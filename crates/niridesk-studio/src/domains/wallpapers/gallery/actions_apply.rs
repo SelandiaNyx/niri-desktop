@@ -39,7 +39,6 @@ pub(super) fn wire_apply_and_cycle(
     let filtered_keys = ui.filtered_keys.clone();
     let tile_widgets = ui.tile_widgets.clone();
     let apply_busy = ui.apply_busy.clone();
-    let lwe_installed = ui.lwe_installed;
     let backends = shared.backends;
     let rebuild_gallery = Rc::clone(&grid.rebuild_gallery);
     let update_inspector = Rc::clone(&grid.update_inspector);
@@ -318,22 +317,12 @@ pub(super) fn wire_apply_and_cycle(
                             }
                             .to_string()
                         }
-                        (Some(DaemonResponse::Ack { .. }), _) => {
-                            if lwe_installed {
-                                tr(
-                                    loc,
-                                    "已交由桌面守护进程加载动态场景。",
-                                    "Dynamic scene started via shell daemon.",
-                                )
-                            } else {
-                                tr(
-                                    loc,
-                                    "已应用该创意工坊场景的高清静态预览图。",
-                                    "Applied static preview fallback for this Workshop scene.",
-                                )
-                            }
-                            .to_string()
-                        }
+                        (Some(DaemonResponse::Ack { .. }), _) => tr(
+                            loc,
+                            "已应用该创意工坊场景的高清静态预览图。",
+                            "Applied static preview fallback for this Workshop scene.",
+                        )
+                        .to_string(),
                         (Some(DaemonResponse::Error { message, .. }), _) => message,
                         _ => tr(
                             loc,

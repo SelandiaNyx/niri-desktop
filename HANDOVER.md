@@ -25,8 +25,8 @@
 | ABI 与链接边界 | `Niri >= 26.04`、`gtk4 >= 4.12`、`gtk4-layer-shell >= 1.0`、`libadwaita >= 1.5`（仅 `niridesk-studio`）；全部 9 个二进制 `0` `libddcutil`；`niridesk-stage` `0` GTK/GDK/Pixbuf/Cairo/Pango/MPV/tokio 链接；`niridesk-{lock,greeter}` `0` `libgtk-4`/`libgdk-4`/`libadwaita` 链接 |
 | 常驻双进程分工 | `niridesk-shell`（默认 `VulkanFirst` + `StageUiResidencePolicy::BalancedResident`）+ `niridesk-stage --role full`（`1.7 MiB` 单 `EGL 1.5 / GLES 3.2` 光学舞台，统一接管 4K 静态壁纸与单边 `niridesk-stage-rail` 5 岛/`UnifiedSpine`、活跃投屏胶囊、`dlopen` 文字图集、48 槽 Hash 增量 HiDPI 图标缓存与严格 **Idle 0 FPS**；接管后 `niridesk-shell` 自动 `unrealize` GTK4 5 岛，`dmabuf_fds = 0`） |
 | 实机内存与 CPU | 4K@160Hz `1.25×` 正式会话联跑（`niridesk-shell + niridesk-stage --role full`）：合并 **`PSS = 98.31–104.45 MiB`**，`niridesk-stage` 仅绑定主渲染卡（`0` 副卡 FD），静置 **0 CPU ticks**，`niridesk-ctl ping` **`< 0.5 ms`** |
-| Studio 与 Omni-Ray | Studio 11 页（`Home` 含 5 项新手引导条与桌面场景模式 + 10 大分段子标签控制域），**`99` 张唯一卡片 / `101` 个深跳转锚点**，`max_domain_min_w = 706 <= 728`，`11,403` 条 `zh_CN`/`en_US` 纯净单语文案；Omni-Ray `>` 命令面板覆盖 **`26` 项即时 OS 动作 + `99` 项 Studio 设置项**；**19 套**深/浅双模 WCAG AAA 预设（`38` 组合，含 `dusk_material`） |
-| 自动化测试与压测 | `./check.sh --config` & `./check.sh --tests` 全绿：`clippy -D warnings` 0 警告，**`1,014` passed / `0` failed / `0` ignored**，**8 端 `--self-test` 全绿**；无头隔离 3 轮 Chaos Monkey（`3,863 ops`）`Stage 1..5` 全过，`p50 = 0.165 ms`、`p99 = 7.995 ms`、`FD delta = +0`、`24/24` 畸形 IPC、`25/25` `OpenStudioCard`、`0` GTK/Niri 警告 |
+| Studio 与 Omni-Ray | Studio 11 页（`Home` 含 5 项新手引导条与桌面场景模式 + 10 大分段子标签控制域），**`99` 张唯一卡片 / `101` 个深跳转锚点**，`max_domain_min_w = 706 <= 728`，`11,435` 条 `zh_CN`/`en_US` 纯净单语文案；Omni-Ray `>` 命令面板覆盖 **`26` 项即时 OS 动作 + `99` 项 Studio 设置项**；**19 套**深/浅双模 WCAG AAA 预设（`38` 组合，含 `dusk_material`） |
+| 自动化测试与压测 | Wave B (`f2b2814`) + Wave C-1 (P0 纯原生替代)：`clippy -D warnings` 0 警告，`./check.sh --config` & `--tests` 全绿（**`1,014` passed / `0` failed / `0` ignored**，清退 `mpv_ipc` `-7`、新增原生录屏 `+5`），**8 端 `--self-test` 全绿**（`niridesk-capture` 升级为 `8` 项含合成 `64×64` MP4 验证），`niridesk-capture record --check --json` 动态探测 `vaapi`/`av1_vaapi`/`xe`，全仓 `0` 个 `mpvpaper`/`linux-wallpaperengine`/`grim`/`slurp`/`satty`/`wl-copy`/`gpu-screen-recorder` 子进程调用；无头隔离 3 轮 Chaos Monkey（`3,863 ops`）`Stage 1..5` 全过，`p50 = 0.165 ms`、`p99 = 7.995 ms`、`FD delta = +0` |
 
 ---
 
@@ -51,7 +51,7 @@
 - **单次 Vulkan Swapchain 重建延迟注记**：
   - Chaos Monkey 逐 RPC 画像中常规切换延迟均在 `0.9–4.1 ms`；唯一超过 `50 ms` 的偶发单次峰值发生在 `DesktopMode(eco)` 重建刚被 `unrealize` 的 `niridesk-osd` Vulkan swapchain 时（高 GPU 背景负载下可达 `~80 ms`），属首次重映射驱动分配耗时而非主循环泄漏。
 - **Rule 3 模块化进度与存量大文件“只拆不增”纪律**：
-  - Wave A（A-1..A-3）已完成 `plan.md` §1.3 Batch 1–3 全部 **35 个超大型 `.rs` 模块** 与 **3 个超千行 `.sh` 主控脚本**（`bootstrap.sh`、`check.sh`、`control.sh` → `tools/lib/` 9 个共享库）的无损拆分；全仓已消除所有 `> 1,900` 行单体业务 `.rs` 文件（`niridesk-greeter`、`niridesk-lock` 及全部 15 个超标 Studio 子域页均清零）。
+  - Wave A（A-1..A-3）、Wave B（`f2b2814` 三档 `lite ⊂ standard ⊂ full` 引导）与 **Wave C-1（P0 纯原生替代与 `niridesk-capture record`）** 均已完成；下一步按 `plan.md` 推进 **Wave C-2（P1：I2C DDC/CI、`zbus` D-Bus / `procfs` / `libc` 替代 CLI）**。
   - 其余 `1,001–1,881` 行存量 `.rs` 模块（如 `shell/daemon/ui_events.rs`、`studio/style.rs`、`wallpaperd/daemon.rs`、`sys/system_ops/{gaming_and_affinity,kdl_and_prefs}.rs` 等）在后续 Wave B–E 触及时严格遵循“只拆不增”。
 
 ---

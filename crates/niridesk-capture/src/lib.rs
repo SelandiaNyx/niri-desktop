@@ -9,6 +9,7 @@ pub mod output;
 pub mod overlay;
 pub mod pin_window;
 pub mod qr_scan;
+pub mod recorder;
 pub mod self_test;
 pub mod theme;
 
@@ -46,6 +47,15 @@ pub use qr_scan::{
     MAX_QR_STDOUT_BYTES, QR_SCAN_TIMEOUT, QrPayload, QrScanResult, WifiPayload,
     collect_qr_ui_copy, is_inert_http_url, parse_wifi_payload, parse_zbarimg_stdout,
     scan_png_bytes_for_qr,
+};
+pub use recorder::{
+    EncoderSelection, FfmpegRecordSpec, HardwareEncoderBackend, PortalScreenCastSession,
+    PortalStreamInfo, RecordArgs, RecordCheckReport, RecordCodecArg, RecordReport,
+    RecordTargetArg, build_ffmpeg_record_args, build_portal_request_path,
+    discover_primary_render_node, discover_render_node_in, execute_record,
+    ffmpeg_encoders_contains, parse_screencast_start_streams, probe_ffmpeg_encoders,
+    probe_screencast_portal_available, request_screencast_session, run_record_check,
+    select_encoder_backend, verify_synthetic_encode_mp4,
 };
 pub use self_test::{SelfTestCheck, SelfTestReport, run_self_test};
 pub use theme::CaptureTheme;
@@ -273,7 +283,7 @@ mod tests {
     fn headless_self_test_report_passes_all_checks() {
         let report = run_self_test().expect("headless self-test must pass");
         assert!(report.passed);
-        assert_eq!(report.checks.len(), 7);
+        assert_eq!(report.checks.len(), 8);
         for check in &report.checks {
             assert!(check.passed, "check {} failed: {}", check.name, check.detail);
         }

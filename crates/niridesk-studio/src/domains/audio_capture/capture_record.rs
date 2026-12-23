@@ -1,18 +1,18 @@
 //! Domain 4 Submodule (Sub-tab 3 `"capture"`) — Native `niridesk-capture` Region/Window/Screen
-//! Screenshots & `gpu-screen-recorder` VA-API Hardware Video Recording (`"capture-center"`).
+//! Screenshots & Hardware-Accelerated Video Recording (`"capture-center"`).
 //!
 //! - **What this file owns**:
 //!   - Quick screenshot triggers (`capture_region_screenshot` with inline annotation toggle,
 //!     Niri `FocusedWindow` & `FocusedScreen` captures).
-//!   - Hardware screen recording controls (`ScreenRecorderController` via `gpu-screen-recorder`:
-//!     target selector, `build_segmented` FPS choice over `RecordFps::ALL`, codec selector
-//!     `Auto/AV1/HEVC/H.264`, desktop audio & microphone toggles, and graceful install link to
-//!     `PackagesSecurity`), laid out as two responsive `.nd-list` option columns.
+//!   - Hardware screen recording controls (`ScreenRecorderController` via `niridesk-capture record`
+//!     + `ffmpeg`: target selector, `build_segmented` FPS choice over `RecordFps::ALL`, codec selector
+//!       `Auto/AV1/HEVC/H.264`, desktop audio & microphone toggles, and graceful install link to
+//!       `PackagesSecurity`), laid out as two responsive `.nd-list` option columns.
 //!   - Output path readout + icon-only "Open Folder" launcher.
 //! - **Does NOT own**: Audio mixing/profiles (`devices_profiles.rs`, `mixer_guard.rs`) or offline
 //!   OCR & 24-color swatch history (`ocr_colors.rs`).
 //! - **Fault-isolation boundaries**: Disables recording/capture triggers cleanly when
-//!   `gpu-screen-recorder` is absent or `runtime.read_only_mode` is active; never blocks the UI thread.
+//!   `niridesk-capture`/`ffmpeg` is absent or `runtime.read_only_mode` is active; never blocks the UI thread.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -48,14 +48,14 @@ pub(super) fn build_capture_record_card(
     let cap_subtitle = if native_capture_available {
         tr(
             loc,
-            "使用原生 niridesk-capture 进行区域截图与即时标注，并集成 gpu-screen-recorder VA-API 硬件加速录屏。",
-            "Native niridesk-capture region screenshots and inline annotation alongside gpu-screen-recorder VA-API MP4 recording.",
+            "使用原生 niridesk-capture 进行区域截图与即时标注，并支持硬件加速 MP4 录屏。",
+            "Native niridesk-capture region screenshots, inline annotation, and hardware-accelerated MP4 recording.",
         )
     } else {
         tr(
             loc,
-            "调用合成器原生截图，并集成 gpu-screen-recorder VA-API 硬件加速录屏。",
-            "Capture native compositor screenshots and record VA-API hardware MP4 video.",
+            "调用合成器原生截图，并支持硬件加速 MP4 录屏。",
+            "Capture native compositor screenshots and hardware-accelerated MP4 video.",
         )
     };
 
@@ -147,7 +147,7 @@ pub(super) fn build_capture_record_card(
     shot_list.append(&annotate_row.root);
     cap_body.append(&shot_list);
 
-    // Subsection B: Hardware Screen Recorder (`gpu-screen-recorder`)
+    // Subsection B: Hardware Screen Recorder (`niridesk-capture record` + `ffmpeg`)
     cap_body.append(&build_group_label(tr(loc, "硬件录屏", "Hardware Recording")));
 
     let rec_cfg: Rc<RefCell<ScreenRecorderConfig>> = Rc::new(RefCell::new(ScreenRecorderConfig {
@@ -165,8 +165,8 @@ pub(super) fn build_capture_record_card(
         tr(loc, "硬件加速屏幕录制", "Hardware Screen Recorder"),
         Some(tr(
             loc,
-            "gpu-screen-recorder · VA-API 硬件编码",
-            "gpu-screen-recorder · VA-API hardware encoding",
+            "niridesk-capture · VA-API / NVENC 硬件编码",
+            "niridesk-capture · VA-API / NVENC hardware encoding",
         )),
         false,
     );
@@ -185,8 +185,8 @@ pub(super) fn build_capture_record_card(
     rec_install_btn.set_visible(false);
     rec_install_btn.set_tooltip_text(Some(tr(
         loc,
-        "跳转到软件精选商店一键安装 gpu-screen-recorder 录屏组件",
-        "Open App Store to install gpu-screen-recorder with 1 click",
+        "跳转到软件精选商店安装录屏编码组件 ffmpeg",
+        "Open App Store to install ffmpeg encoding support",
     )));
     {
         let coord_jump = coord.clone();
@@ -409,18 +409,18 @@ pub(super) fn build_capture_record_card(
                     btn_init.set_sensitive(false);
                     btn_init.set_tooltip_text(Some(tr(
                         loc,
-                        "未安装 gpu-screen-recorder，请在软件与安全页面安装",
-                        "gpu-screen-recorder not installed; install it in Packages & Security",
+                        "缺少 niridesk-capture 或 ffmpeg，无法启动硬件录屏",
+                        "niridesk-capture or ffmpeg is missing; cannot start recording",
                     )));
                     set_badge_state(
                         &badge_init,
                         BadgeKind::Warn,
-                        tr(loc, "未安装", "Not installed"),
+                        tr(loc, "缺少依赖", "Missing dependency"),
                     );
                     badge_init.set_tooltip_text(Some(tr(
                         loc,
-                        "未安装 gpu-screen-recorder",
-                        "gpu-screen-recorder is not installed",
+                        "请确保 niridesk-capture 与 ffmpeg 可用",
+                        "Ensure both niridesk-capture and ffmpeg are available",
                     )));
                     return;
                 }
@@ -670,7 +670,7 @@ pub(super) fn build_capture_record_card(
                     }
 
                     // Prefer delegating to `niridesk-shell` when online so Studio, `Mod+Shift+R`,
-                    // and the Rail `● REC` pill share ONE `gpu-screen-recorder` process (zero
+                    // and the Rail `● REC` pill share ONE `niridesk-capture record` process (zero
                     // duplicate encoder contention or split-brain toggle inversion).
                     let daemon_res = tokio::time::timeout(
                         std::time::Duration::from_millis(800),

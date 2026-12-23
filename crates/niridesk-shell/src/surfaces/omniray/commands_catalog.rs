@@ -989,7 +989,7 @@ pub(crate) const STUDIO_SETTINGS: &[StudioSettingEntry] = &[
         icon_name: "camera-photo-symbolic",
         title_zh: "区域截图、标注与 VA-API 硬件录屏",
         title_en: "Screenshots, Annotation & VA-API Recorder",
-        subtitle_zh: "区域截图标注及 gpu-screen-recorder 硬件加速录屏配置",
+        subtitle_zh: "区域截图标注及原生硬件加速录屏配置",
         subtitle_en: "Manage region screenshots, annotation, and VA-API MP4 screen recording",
         keywords: "screenshot capture record vaapi av1 hevc h264 截图 标注 录屏",
     },

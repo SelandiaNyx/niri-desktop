@@ -9,7 +9,7 @@
 //!   - Read-only count of custom window rules with `block-out-from "screencast"` enabled plus a
 //!     deep-jump shortcut to Domain 9 window rules (`notif-window-rules`).
 //! - **Explicitly does NOT touch**: Never writes `conf/custom-window-rules.kdl` or starts/stops
-//!   `gpu-screen-recorder` (`capture_record.rs`).
+//!   `niridesk-capture record` (`capture_record.rs`).
 //! - **Fault-isolation boundaries**: Degrades gracefully when Niri IPC is offline or in
 //!   `read_only_mode`; uses Domain 4 borderless `.nd-list` row grammar to keep minimum width compact.
 

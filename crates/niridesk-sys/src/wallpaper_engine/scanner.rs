@@ -119,7 +119,9 @@ pub struct WallpaperBackendsInstalled {
     pub niridesk_wallpaperd: bool,
     #[serde(default)]
     pub niridesk_capture: bool,
+    #[serde(default)]
     pub mpvpaper: bool,
+    #[serde(default)]
     pub linux_wallpaperengine: bool,
     pub ffmpeg: bool,
 }
@@ -132,16 +134,16 @@ impl WallpaperBackendsInstalled {
         Self {
             niridesk_wallpaperd: resolve_suite_binary("niridesk-wallpaperd").is_some(),
             niridesk_capture: resolve_suite_binary("niridesk-capture").is_some(),
-            mpvpaper: command_in_path("mpvpaper"),
-            linux_wallpaperengine: command_in_path("linux-wallpaperengine"),
+            mpvpaper: false,
+            linux_wallpaperengine: false,
             ffmpeg: command_in_path("ffmpeg"),
         }
     }
 
-    /// Return `true` when any live video wallpaper renderer (`niridesk-wallpaperd` or `mpvpaper`)
-    /// is available on this system.
+    /// Return `true` when the native live video wallpaper daemon (`niridesk-wallpaperd`)
+    /// is available on this system (zero AUR fallbacks).
     pub const fn has_video_backend(&self) -> bool {
-        self.niridesk_wallpaperd || self.mpvpaper
+        self.niridesk_wallpaperd
     }
 }
 

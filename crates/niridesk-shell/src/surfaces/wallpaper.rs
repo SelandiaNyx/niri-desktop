@@ -249,8 +249,7 @@ impl WallpaperSurface {
 
     /// Release retained static wallpaper textures, cancel in-flight decodes, and safely unrealize
     /// GTK4's `64 MiB` (`2 × 32 MiB` @ 4K) wallpaper DMA-BUF surface once an external
-    /// `Layer::Background` renderer (`niridesk-stage` / `niridesk-wallpaperd` / `mpvpaper` /
-    /// `linux-wallpaperengine`) owns the screen.
+    /// `Layer::Background` renderer (`niridesk-stage` / `niridesk-wallpaperd`) owns the screen.
     pub fn suspend_for_external(&mut self) {
         self.load_seq.set(self.load_seq.get().wrapping_add(1));
         self.pic_a.set_paintable(gdk4::Paintable::NONE);
@@ -666,7 +665,7 @@ mod tests {
             let mut wp = WallpaperSurface::new(&app, &model);
 
             // Seed cache + flip stack to `slot_b` (`active_slot_is_a = false`), then suspend
-            // as if `mpvpaper` / `linux-wallpaperengine` took over `Layer::Background`.
+            // as if `niridesk-wallpaperd` took over `Layer::Background`.
             let bytes = glib::Bytes::from_static(&[57, 197, 187, 255]);
             let tex = gdk4::MemoryTexture::new(1, 1, gdk4::MemoryFormat::R8g8b8a8, &bytes, 4)
                 .upcast::<gdk4::Texture>();

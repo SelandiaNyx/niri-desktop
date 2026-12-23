@@ -10,10 +10,10 @@
 //! - `telemetry_workers`: Niri `$NIRI_SOCKET` live window/output streams, `PerfOrchestrator`,
 //!   on-demand `HardwareMonitor`, coalesced wireless battery probes, `.desktop` mtime watcher,
 //!   and Wayland clipboard + `ext-idle-notify-v1` workers.
-//! - `wallpaper`: Native mixed-media Wallpaper Engine (`niridesk-wallpaperd` / `mpvpaper` /
-//!   `linux-wallpaperengine` / static crossfade), playlist scheduling, and smart pause/mute.
+//! - `wallpaper`: Native mixed-media Wallpaper Engine (`niridesk-stage` / `niridesk-wallpaperd` /
+//!   static crossfade), playlist scheduling, and smart pause/mute.
 //! - `launchers`: `niridesk-studio` (`systemd-run --user --scope --slice=app.slice` + `--tab`/
-//!   `--card`), detached `niridesk-lock`, `gpu-screen-recorder`, OCR, color pick, AI streaming,
+//!   `--card`), detached `niridesk-lock`, native `niridesk-capture record`, OCR, color pick, AI streaming,
 //!   and persistent `niridesk-theme-sync` worker.
 //! - `tests`: Isolated unit tests covering geometry, ephemeral shutdown, wallpaper dispatch, and
 //!   Studio cgroup launch isolation.

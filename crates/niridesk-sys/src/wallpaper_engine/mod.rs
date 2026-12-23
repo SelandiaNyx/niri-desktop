@@ -1,5 +1,5 @@
-//! Modular Wallpaper Engine (`431960`), native Wayland video daemon (`niridesk-wallpaperd`,
-//! with automatic legacy `mpvpaper` fallback), static GPU backdrop library, playlist scheduler,
+//! Modular Wallpaper Engine (`431960`), native Wayland video daemon (`niridesk-wallpaperd`),
+//! static GPU backdrop library (`niridesk-stage` / GTK4 crossfade), playlist scheduler,
 //! fullscreen/gaming/lock auto-pauser, and PipeWire smart muter facade for `niridesk-sys`.
 //!
 //! Decomposed into cohesive, fault-isolated submodules under `crates/niridesk-sys/src/wallpaper_engine/`:
@@ -18,9 +18,6 @@
 //!   event subscription, and ownership-aware shutdown.
 //! - `wallpaperd_client`: Native `niridesk-wallpaperd` NDJSON IPC client, auto-spawn/reap lifecycle,
 //!   background event subscription, and instantaneous `VideoEof` notification.
-//! - `external_backends`: Legacy `mpvpaper` fallback (CLI builder, lifecycle) and
-//!   `linux-wallpaperengine` Scene/Web launchers with dynamic DRM output detection.
-//! - `mpv_ipc`: `mpvpaper` JSON IPC socket wire helpers (property updates, probes, EOF check).
 //! - `controller`: Slim `WallpaperBackendController` core orchestration & per-output dispatch.
 //!
 //! This `mod.rs` owns ONLY `WallpaperError`, shared suite binary/file/runtime/atomic helpers, and
@@ -28,8 +25,6 @@
 //! `niridesk-ctl`, and external callers require zero import changes.
 
 pub mod controller;
-pub mod external_backends;
-pub mod mpv_ipc;
 pub mod policies;
 pub mod scanner;
 pub mod scene_props;
@@ -253,12 +248,6 @@ pub(crate) fn reap_stale_managed_renderer_pid() {
         // Never SIGSTOP `niridesk-wallpaperd`; SIGTERM triggers clean Wayland/EGL teardown & socket unlink.
         // SAFETY: Validated PID owns an orphaned managed `niridesk-wallpaperd` process.
         unsafe {
-            let _ = libc::kill(pid as i32, libc::SIGTERM);
-        }
-    } else if cmdline.contains("mpvpaper") || cmdline.contains("linux-wallpaperengine") {
-        // SAFETY: Validated PID owns an orphaned managed wallpaper renderer process.
-        unsafe {
-            let _ = libc::kill(pid as i32, libc::SIGCONT);
             let _ = libc::kill(pid as i32, libc::SIGTERM);
         }
     }

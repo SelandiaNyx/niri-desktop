@@ -6,6 +6,7 @@
 //! - `niridesk-capture window [--qr] [--pin] [--copy] [--save [PATH]] [--json] [--cursor]`
 //! - `niridesk-capture edit <FILE> [--output <PATH>] [--copy] [--qr] [--pin] [--json]`
 //! - `niridesk-capture pin <FILE> [--opacity <0.25..=1.0>] [--scale <0.25..=4.0>] [--json]`
+//! - `niridesk-capture record [--target <TARGET>] [--fps <FPS>] [--codec <CODEC>] [--audio <SPEC>] [--output <PATH>] [--cursor|--no-cursor] [--check] [--json]`
 //! - `niridesk-capture --self-test [--json]`
 
 use std::path::PathBuf;
@@ -14,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::CaptureError;
 use crate::pin_window::{parse_opacity_milli, parse_scale_milli};
+use crate::recorder::{RecordArgs, RecordCodecArg, RecordTargetArg};
 
 /// Save destination requested by `--save [PATH]` or default policy.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +104,7 @@ pub enum CliCommand {
     Window(WindowArgs),
     Edit(EditArgs),
     Pin(PinArgs),
+    Record(RecordArgs),
     SelfTest { json: bool },
     Help,
     Version,
@@ -180,9 +183,16 @@ USAGE:
   niridesk-capture window [--qr] [--pin] [--copy] [--save [PATH]] [--json] [--cursor]
   niridesk-capture edit <FILE> [--output <PATH>] [--copy] [--qr] [--pin] [--json]
   niridesk-capture pin <FILE> [--opacity <0.25..=1.0>] [--scale <0.25..=4.0>] [--json]
+  niridesk-capture record [--target <TARGET>] [--fps <FPS>] [--codec <CODEC>] [--audio <SPEC>] [--output <PATH>] [--cursor|--no-cursor] [--check] [--json]
   niridesk-capture --self-test [--json]
 
 FLAGS:
+  --target <VAL>    Recording target: screen, portal, focused, or connector name
+  --fps <VAL>       Target recording frame rate (1..=240, default: 60)
+  --codec <VAL>     Video codec: auto, av1, hevc, or h264 (default: auto)
+  --audio <SPEC>    Audio sources: none, desktop, mic, or both (default: desktop)
+  --no-cursor       Hide hardware cursor during recording
+  --check           Probe ffmpeg, render node, encoder & ScreenCast portal without recording
   --annotate        Open vector annotation & privacy redaction toolbar after selection
   --ocr             Run offline Tesseract OCR (chi_sim+eng -> eng fallback) and copy text
   --qr              Run offline QR/barcode scan (optional zbarimg) and copy payload text
@@ -234,8 +244,9 @@ where
         "window" => parse_window_args(&tokens[1..]),
         "edit" => parse_edit_args(&tokens[1..]),
         "pin" => parse_pin_args(&tokens[1..]),
+        "record" => parse_record_args(&tokens[1..]),
         other => Err(CaptureError::Cli(format!(
-            "unknown subcommand '{other}' (expected region, screen, window, edit, pin, or --self-test)"
+            "unknown subcommand '{other}' (expected region, screen, window, edit, pin, record, or --self-test)"
         ))),
     }
 }
@@ -549,6 +560,95 @@ fn parse_pin_args(tokens: &[String]) -> Result<CliCommand, CaptureError> {
         scale_milli,
         json,
     }))
+}
+
+fn parse_record_args(tokens: &[String]) -> Result<CliCommand, CaptureError> {
+    let mut cfg = RecordArgs::default();
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        if let Some(val) = tok.strip_prefix("--target=") {
+            cfg.target = RecordTargetArg::from_cli_str(val);
+        } else if let Some(val) = tok.strip_prefix("--fps=") {
+            cfg.fps = parse_record_fps(val)?;
+        } else if let Some(val) = tok.strip_prefix("--codec=") {
+            cfg.codec = RecordCodecArg::from_cli_str(val)?;
+        } else if let Some(val) = tok.strip_prefix("--audio=") {
+            apply_audio_spec(&mut cfg, val)?;
+        } else if let Some(val) = tok.strip_prefix("--output=") {
+            cfg.output = Some(PathBuf::from(val));
+        } else {
+            match tok {
+                "-h" | "--help" => return Ok(CliCommand::Help),
+                "--target" | "-t" => {
+                    cfg.target = RecordTargetArg::from_cli_str(&take_required_value(tokens, &mut i, tok)?);
+                }
+                "--fps" | "-f" => {
+                    cfg.fps = parse_record_fps(&take_required_value(tokens, &mut i, tok)?)?;
+                }
+                "--codec" | "-k" => {
+                    cfg.codec = RecordCodecArg::from_cli_str(&take_required_value(tokens, &mut i, tok)?)?;
+                }
+                "--audio" | "-a" => {
+                    apply_audio_spec(&mut cfg, &take_required_value(tokens, &mut i, tok)?)?;
+                }
+                "--output" | "-o" => {
+                    cfg.output = Some(PathBuf::from(take_required_value(tokens, &mut i, tok)?));
+                }
+                "--cursor" => cfg.show_cursor = true,
+                "--no-cursor" => cfg.show_cursor = false,
+                "--check" => cfg.check = true,
+                "--json" => cfg.json = true,
+                other => {
+                    return Err(CaptureError::Cli(format!(
+                        "unexpected argument '{other}' for 'record'"
+                    )));
+                }
+            }
+        }
+        i += 1;
+    }
+    Ok(CliCommand::Record(cfg))
+}
+
+fn parse_record_fps(raw: &str) -> Result<u32, CaptureError> {
+    let fps: u32 = raw
+        .trim()
+        .parse()
+        .map_err(|_| CaptureError::Cli(format!("invalid --fps '{raw}'")))?;
+    if !(1..=240).contains(&fps) {
+        return Err(CaptureError::Cli(format!(
+            "--fps must be between 1 and 240, got {fps}"
+        )));
+    }
+    Ok(fps)
+}
+
+fn apply_audio_spec(cfg: &mut RecordArgs, raw: &str) -> Result<(), CaptureError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" | "off" => {
+            cfg.include_desktop_audio = false;
+            cfg.include_microphone = false;
+        }
+        "desktop" | "output" => {
+            cfg.include_desktop_audio = true;
+            cfg.include_microphone = false;
+        }
+        "mic" | "input" | "microphone" => {
+            cfg.include_desktop_audio = false;
+            cfg.include_microphone = true;
+        }
+        "both" | "all" => {
+            cfg.include_desktop_audio = true;
+            cfg.include_microphone = true;
+        }
+        other => {
+            return Err(CaptureError::Cli(format!(
+                "invalid --audio '{other}' (expected none, desktop, mic, or both)"
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

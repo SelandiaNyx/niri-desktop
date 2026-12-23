@@ -258,7 +258,7 @@ impl SessionLockerHandle {
     }
 }
 
-/// Hardware screen recorder wrapper supporting live `gpu-screen-recorder` and ephemeral mock mode.
+/// Hardware screen recorder wrapper supporting live `niridesk-capture record` and ephemeral mock mode.
 pub(super) struct ScreenRecorderState {
     controller: ScreenRecorderController,
     ephemeral_started: Option<Instant>,
@@ -300,7 +300,7 @@ impl ScreenRecorderState {
                     error: None,
                 });
             } else if self.last_reported_active {
-                // `gpu-screen-recorder` exited unexpectedly (crash / external signal): clear the
+                // `niridesk-capture record` exited unexpectedly (crash / external signal): clear the
                 // Rail `● REC` pill immediately instead of leaving `recording_active` stuck true.
                 self.last_reported_active = false;
                 let _ = self.ui_tx.send(UiEvent::ScreenRecordingChanged {

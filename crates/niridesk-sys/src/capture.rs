@@ -1,7 +1,6 @@
-//! Native screenshot (`niridesk-capture` pure-Rust `zwlr_screencopy_manager_v1` primary, with
-//! automatic `NiriAction` + `grim`/`slurp` + `satty` fallback), Intel Arc B580 VA-API hardware
-//! screen recorder (`gpu-screen-recorder`), offline Tesseract OCR (`chi_sim+eng` / `eng`), and
-//! 24-color picked swatch ring buffer.
+//! Pure-native screenshot, annotation, hardware screen recorder (`niridesk-capture` + `ffmpeg`
+//! VA-API/NVENC/software fallback), offline Tesseract OCR (`chi_sim+eng` / `eng`), and 24-color
+//! picked swatch ring buffer.
 
 use std::env;
 use std::fs;
@@ -82,6 +81,7 @@ const CAPTURE_INTERACTIVE_TIMEOUT: Duration = Duration::from_secs(120);
 const CAPTURE_TOOL_TIMEOUT: Duration = Duration::from_secs(15);
 const CAPTURE_OCR_TIMEOUT: Duration = Duration::from_secs(30);
 
+#[cfg(test)]
 fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), CaptureError> {
     // Use `O_CREAT|O_EXCL|O_NOFOLLOW` with `0o600` before writing so screenshots/swatches are
     // never briefly world-readable under the process umask.
@@ -110,7 +110,7 @@ pub fn default_recordings_dir() -> PathBuf {
 }
 
 // ============================================================================
-// 1. Screenshot & Annotation Helpers (`niridesk-capture` primary, legacy fallback)
+// 1. Native Screenshot & Annotation Helpers (`niridesk-capture`)
 // ============================================================================
 
 /// Resolve the native `niridesk-capture` binary (sibling to `current_exe()` first, then `$PATH`).
@@ -365,32 +365,7 @@ pub async fn trigger_niri_screenshot(
     Ok(())
 }
 
-/// Run `slurp` interactive region selection, returning `"<x>,<y> <w>x<h>"` or `CaptureError::Cancelled`.
-pub async fn select_region_slurp() -> Result<String, CaptureError> {
-    if !command_in_path("slurp") {
-        return Err(CaptureError::MissingTool("slurp".into()));
-    }
-    let out = tokio::time::timeout(
-        CAPTURE_INTERACTIVE_TIMEOUT,
-        Command::new("slurp")
-            .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .map_err(|_| CaptureError::CommandFailed("slurp timed out".into()))??;
-    if !out.status.success() {
-        return Err(CaptureError::Cancelled);
-    }
-    let geom = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if geom.is_empty() {
-        return Err(CaptureError::Cancelled);
-    }
-    Ok(geom)
-}
-
-/// Capture a Wayland screen region using native `niridesk-capture` as primary backend
-/// (with automatic fallback to `slurp` + `grim` + optional `satty` when `niridesk-capture` is absent).
+/// Capture a Wayland screen region using native `niridesk-capture`.
 pub async fn capture_region_screenshot(
     save_dir: Option<&Path>,
     open_in_satty: bool,
@@ -399,206 +374,59 @@ pub async fn capture_region_screenshot(
         .map(Path::to_path_buf)
         .unwrap_or_else(default_screenshots_dir);
 
-    if let Some(bin) = resolve_niridesk_capture_binary() {
-        fs::create_dir_all(&target_dir)?;
-        let planned_path = unique_capture_path(&target_dir, "Screenshot", "png");
-        let args = build_niridesk_capture_region_args(&planned_path, open_in_satty);
-        let out = tokio::time::timeout(
-            CAPTURE_INTERACTIVE_TIMEOUT,
-            Command::new(&bin)
-                .args(&args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await
-        .map_err(|_| CaptureError::CommandFailed("niridesk-capture timed out".into()))??;
-        return parse_niridesk_capture_region_output(
-            &out.stdout,
-            &out.stderr,
-            out.status.success(),
-            &planned_path,
-            open_in_satty,
-        );
-    }
-
-    if !command_in_path("grim") {
-        return Err(CaptureError::MissingTool("grim".into()));
-    }
-    let geometry = select_region_slurp().await?;
+    let bin = resolve_niridesk_capture_binary()
+        .ok_or_else(|| CaptureError::MissingTool("niridesk-capture".into()))?;
     fs::create_dir_all(&target_dir)?;
-
-    let saved_path = unique_capture_path(&target_dir, "Screenshot", "png");
-
-    if open_in_satty && command_in_path("satty") {
-        let grim_out = tokio::time::timeout(
-            CAPTURE_TOOL_TIMEOUT,
-            Command::new("grim")
-                .args(["-g", &geometry, "-"])
-                .stdin(Stdio::null())
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await
-        .map_err(|_| CaptureError::CommandFailed("grim timed out".into()))??;
-        if !grim_out.status.success() || grim_out.stdout.is_empty() {
-            return Err(CaptureError::CommandFailed(
-                String::from_utf8_lossy(&grim_out.stderr).trim().to_string(),
-            ));
-        }
-
-        // Persist raw capture atomically BEFORE spawning satty and propagate any write failure
-        // instead of falsely reporting `saved_path` as saved.
-        write_bytes_atomic(&saved_path, &grim_out.stdout)?;
-
-        let mut satty_cmd = Command::new("satty");
-        satty_cmd
-            .args([
-                "-f",
-                "-",
-                "--output-filename",
-                &saved_path.to_string_lossy(),
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        if command_in_path("wl-copy") {
-            satty_cmd.args(["--copy-command", "wl-copy"]);
-        }
-
-        let mut child = satty_cmd.spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(&grim_out.stdout).await?;
-            let _ = stdin.shutdown().await;
-        }
-        // Reap satty asynchronously when the user closes the annotation window.
-        tokio::spawn(async move {
-            let _ = child.wait().await;
-        });
-
-        return Ok(RegionScreenshotOutcome {
-            geometry,
-            saved_path,
-            opened_in_satty: true,
-            copied_to_clipboard: false,
-        });
-    }
-
-    let grim_out = tokio::time::timeout(
-        CAPTURE_TOOL_TIMEOUT,
-        Command::new("grim")
-            .args(["-g", &geometry])
-            .arg(&saved_path)
+    let planned_path = unique_capture_path(&target_dir, "Screenshot", "png");
+    let args = build_niridesk_capture_region_args(&planned_path, open_in_satty);
+    let out = tokio::time::timeout(
+        CAPTURE_INTERACTIVE_TIMEOUT,
+        Command::new(&bin)
+            .args(&args)
             .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .output(),
     )
     .await
-    .map_err(|_| CaptureError::CommandFailed("grim timed out".into()))??;
-    if !grim_out.status.success() {
-        if saved_path.exists() && fs::metadata(&saved_path).is_ok_and(|m| m.len() == 0) {
-            let _ = fs::remove_file(&saved_path);
-        }
-        return Err(CaptureError::CommandFailed(
-            String::from_utf8_lossy(&grim_out.stderr).trim().to_string(),
-        ));
-    }
-
-    let mut copied = false;
-    if command_in_path("wl-copy")
-        && let Ok(bytes) = fs::read(&saved_path)
-    {
-        copied = copy_bytes_to_wl_clipboard("image/png", &bytes).await.is_ok();
-    }
-
-    Ok(RegionScreenshotOutcome {
-        geometry,
-        saved_path,
-        opened_in_satty: false,
-        copied_to_clipboard: copied,
-    })
+    .map_err(|_| CaptureError::CommandFailed("niridesk-capture timed out".into()))??;
+    parse_niridesk_capture_region_output(
+        &out.stdout,
+        &out.stderr,
+        out.status.success(),
+        &planned_path,
+        open_in_satty,
+    )
 }
 
-/// Open an existing image file in native `niridesk-capture edit <path>` (preferred primary),
-/// falling back to `satty -f <path>` only if `niridesk-capture` is absent (detached, reaps child).
+/// Open an existing image file in native `niridesk-capture edit <path>` (detached, reaps child).
 pub fn open_image_in_satty(image_path: &Path, output_path: Option<&Path>) -> Result<u32, CaptureError> {
-    if let Some(bin) = resolve_niridesk_capture_binary() {
-        let args = build_niridesk_capture_edit_args(image_path, output_path);
-        let mut cmd = std::process::Command::new(&bin);
-        cmd.args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let mut child = cmd.spawn()?;
-        let pid = child.id();
-        let _ = std::thread::Builder::new()
-            .name("niridesk-capture-reap".into())
-            .spawn(move || {
-                let _ = child.wait();
-            });
-        return Ok(pid);
-    }
-
-    if !command_in_path("satty") {
-        return Err(CaptureError::MissingTool("satty".into()));
-    }
-    let mut cmd = std::process::Command::new("satty");
-    cmd.arg("-f").arg(image_path);
-    if let Some(out) = output_path {
-        cmd.arg("--output-filename").arg(out);
-    }
-    if command_in_path("wl-copy") {
-        cmd.args(["--copy-command", "wl-copy"]);
-    }
-    cmd.stdin(Stdio::null())
+    let bin = resolve_niridesk_capture_binary()
+        .ok_or_else(|| CaptureError::MissingTool("niridesk-capture".into()))?;
+    let args = build_niridesk_capture_edit_args(image_path, output_path);
+    let mut cmd = std::process::Command::new(&bin);
+    cmd.args(&args)
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let mut child = cmd.spawn()?;
     let pid = child.id();
     let _ = std::thread::Builder::new()
-        .name("niridesk-satty-reap".into())
+        .name("niridesk-capture-reap".into())
         .spawn(move || {
             let _ = child.wait();
         });
     Ok(pid)
 }
 
-/// Alias for [`open_image_in_satty`]: prefers `niridesk-capture edit <path>`, falling back to `satty`.
+/// Alias for [`open_image_in_satty`]: opens `niridesk-capture edit <path>`.
 pub fn open_in_satty(image_path: &Path, output_path: Option<&Path>) -> Result<u32, CaptureError> {
     open_image_in_satty(image_path, output_path)
 }
 
-async fn copy_bytes_to_wl_clipboard(mime_type: &str, bytes: &[u8]) -> Result<(), CaptureError> {
-    if !command_in_path("wl-copy") {
-        return Err(CaptureError::MissingTool("wl-copy".into()));
-    }
-    let mut child = Command::new("wl-copy")
-        .args(["--type", mime_type])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        tokio::time::timeout(CAPTURE_TOOL_TIMEOUT, stdin.write_all(bytes))
-            .await
-            .map_err(|_| CaptureError::CommandFailed("wl-copy write timed out".into()))??;
-        let _ = stdin.shutdown().await;
-    }
-    let status = tokio::time::timeout(CAPTURE_TOOL_TIMEOUT, child.wait())
-        .await
-        .map_err(|_| CaptureError::CommandFailed("wl-copy timed out".into()))??;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(CaptureError::CommandFailed("wl-copy exited non-zero".into()))
-    }
-}
-
 // ============================================================================
-// 2. Intel Arc B580 VA-API Hardware Screen Recorder (`gpu-screen-recorder`)
+// 2. Native Hardware Screen Recorder (`niridesk-capture record` + `ffmpeg`)
 // ============================================================================
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -701,7 +529,7 @@ impl Default for ScreenRecorderConfig {
 impl ScreenRecorderConfig {
     /// Default persistent state path (`~/.local/state/niridesk/screen-recorder.json`)
     /// shared between `niridesk-studio` (settings UI) and `niridesk-shell` (authoritative
-    /// `gpu-screen-recorder` process owner).
+    /// `niridesk-capture record` process owner).
     pub fn default_path() -> PathBuf {
         crate::state_root_dir().join("screen-recorder.json")
     }
@@ -759,41 +587,34 @@ struct ActiveRecording {
     output_path: PathBuf,
 }
 
-/// Build the exact `gpu-screen-recorder` VA-API hardware encoder command line.
-pub fn build_gpu_screen_recorder_args(
+/// Build the exact `niridesk-capture record` command line.
+pub fn build_native_recorder_args(
     cfg: &ScreenRecorderConfig,
     output_file: &Path,
 ) -> Vec<String> {
-    let mut args = vec![
-        "-w".to_string(),
+    let audio = match (cfg.include_desktop_audio, cfg.include_microphone) {
+        (true, true) => "both",
+        (true, false) => "desktop",
+        (false, true) => "mic",
+        (false, false) => "none",
+    };
+    vec![
+        "record".to_string(),
+        "--target".to_string(),
         cfg.target.as_cli_arg().to_string(),
-        "-f".to_string(),
+        "--fps".to_string(),
         cfg.fps.as_u32().to_string(),
-        "-c".to_string(),
-        "mp4".to_string(),
-        "-k".to_string(),
+        "--codec".to_string(),
         cfg.codec.as_cli_arg().to_string(),
-        "-q".to_string(),
-        "very_high".to_string(),
-    ];
-
-    if cfg.include_desktop_audio && cfg.include_microphone {
-        args.push("-a".to_string());
-        args.push("default_output|default_input".to_string());
-    } else if cfg.include_desktop_audio {
-        args.push("-a".to_string());
-        args.push("default_output".to_string());
-    } else if cfg.include_microphone {
-        args.push("-a".to_string());
-        args.push("default_input".to_string());
-    }
-
-    args.push("-o".to_string());
-    args.push(output_file.to_string_lossy().into_owned());
-    args
+        "--audio".to_string(),
+        audio.to_string(),
+        "--output".to_string(),
+        output_file.to_string_lossy().into_owned(),
+        "--cursor".to_string(),
+    ]
 }
 
-/// Lifecycle manager for `gpu-screen-recorder` tracking PID, elapsed duration, and graceful `SIGINT` container finalization.
+/// Lifecycle manager for `niridesk-capture record` tracking PID, elapsed duration, and graceful `SIGINT` container finalization.
 #[derive(Default)]
 pub struct ScreenRecorderController {
     active: Option<ActiveRecording>,
@@ -805,7 +626,7 @@ impl ScreenRecorderController {
     }
 
     pub fn is_installed() -> bool {
-        command_in_path("gpu-screen-recorder")
+        resolve_niridesk_capture_binary().is_some() && command_in_path("ffmpeg")
     }
 
     fn prune_if_exited(&mut self) {
@@ -849,15 +670,17 @@ impl ScreenRecorderController {
         if self.active.is_some() {
             return Ok(self.status());
         }
-        if !Self::is_installed() {
-            return Err(CaptureError::MissingTool("gpu-screen-recorder".into()));
+        let bin = resolve_niridesk_capture_binary()
+            .ok_or_else(|| CaptureError::MissingTool("niridesk-capture".into()))?;
+        if !command_in_path("ffmpeg") {
+            return Err(CaptureError::MissingTool("ffmpeg".into()));
         }
 
         fs::create_dir_all(&cfg.output_dir)?;
         let output_path = unique_capture_path(&cfg.output_dir, "Recording", "mp4");
-        let args = build_gpu_screen_recorder_args(cfg, &output_path);
+        let args = build_native_recorder_args(cfg, &output_path);
 
-        let child = Command::new("gpu-screen-recorder")
+        let child = Command::new(&bin)
             .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -875,7 +698,7 @@ impl ScreenRecorderController {
         Ok(self.status())
     }
 
-    /// Stop the active recording by sending `SIGINT` (required by `gpu-screen-recorder` to finalize MP4 headers).
+    /// Stop the active recording by sending `SIGINT` (required to finalize MP4 `-movflags +faststart` headers).
     pub async fn stop(&mut self) -> Result<Option<ScreenRecordingResult>, CaptureError> {
         self.prune_if_exited();
         let Some(mut rec) = self.active.take() else {
@@ -884,7 +707,7 @@ impl ScreenRecorderController {
 
         let duration_ms = rec.started_at.elapsed().as_millis() as u64;
         if rec.pid > 1 {
-            // SAFETY: Sending `SIGINT` to our own `gpu-screen-recorder` child PID (`> 1`).
+            // SAFETY: Sending `SIGINT` to our own `niridesk-capture record` child PID (`> 1`).
             unsafe {
                 let _ = libc::kill(rec.pid as i32, libc::SIGINT);
             }
@@ -923,7 +746,7 @@ impl Drop for ScreenRecorderController {
             return;
         };
         if rec.pid > 1 {
-            // Send SIGINT so `gpu-screen-recorder` can finalize MP4 headers rather than instant SIGKILL.
+            // Send SIGINT so `niridesk-capture record` can finalize MP4 headers rather than instant SIGKILL.
             // SAFETY: `rec.pid` is our own child PID (`> 1`).
             unsafe {
                 let _ = libc::kill(rec.pid as i32, libc::SIGINT);
@@ -944,7 +767,7 @@ impl Drop for ScreenRecorderController {
 }
 
 // ============================================================================
-// 3. Offline Screen OCR (`slurp` + `grim -g <geom> -` -> `tesseract stdin stdout`)
+// 3. Offline Screen OCR (`niridesk-capture region --ocr` + `tesseract`)
 // ============================================================================
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1068,73 +891,32 @@ pub async fn run_png_bytes_ocr(
     })
 }
 
-/// Interactive screen OCR: prefers native `niridesk-capture region --ocr --json`
-/// (with automatic fallback to `slurp` + `grim` + `tesseract` + `wl-copy` only if `niridesk-capture` is absent).
+/// Interactive screen OCR via native `niridesk-capture region --ocr --json`.
 pub async fn run_screen_ocr(
     preferred_lang: Option<&str>,
-    copy_to_clipboard: bool,
+    _copy_to_clipboard: bool,
 ) -> Result<OcrOutcome, CaptureError> {
-    if let Some(bin) = resolve_niridesk_capture_binary() {
-        let args = build_niridesk_capture_ocr_args(preferred_lang);
-        let out = tokio::time::timeout(
-            CAPTURE_INTERACTIVE_TIMEOUT,
-            Command::new(&bin)
-                .args(&args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await
-        .map_err(|_| CaptureError::CommandFailed("niridesk-capture OCR timed out".into()))??;
-        let mut outcome = parse_niridesk_capture_ocr_output(
-            &out.stdout,
-            &out.stderr,
-            out.status.success(),
-            preferred_lang,
-        )?;
-        if copy_to_clipboard && !outcome.copied_to_clipboard && !outcome.text.is_empty() {
-            outcome.copied_to_clipboard =
-                copy_bytes_to_wl_clipboard("text/plain;charset=utf-8", outcome.text.as_bytes())
-                    .await
-                    .is_ok();
-        }
-        return Ok(outcome);
-    }
-
-    if !command_in_path("grim") {
-        return Err(CaptureError::MissingTool("grim".into()));
-    }
-    if !command_in_path("tesseract") {
-        return Err(CaptureError::MissingTool("tesseract".into()));
-    }
-
-    let geometry = select_region_slurp().await?;
-    let grim_out = tokio::time::timeout(
-        CAPTURE_TOOL_TIMEOUT,
-        Command::new("grim")
-            .args(["-g", &geometry, "-"])
+    let bin = resolve_niridesk_capture_binary()
+        .ok_or_else(|| CaptureError::MissingTool("niridesk-capture".into()))?;
+    let args = build_niridesk_capture_ocr_args(preferred_lang);
+    let out = tokio::time::timeout(
+        CAPTURE_INTERACTIVE_TIMEOUT,
+        Command::new(&bin)
+            .args(&args)
             .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .output(),
     )
     .await
-    .map_err(|_| CaptureError::CommandFailed("grim timed out".into()))??;
-    if !grim_out.status.success() || grim_out.stdout.is_empty() {
-        return Err(CaptureError::CommandFailed(
-            String::from_utf8_lossy(&grim_out.stderr).trim().to_string(),
-        ));
-    }
-
-    let mut outcome = run_png_bytes_ocr(&grim_out.stdout, preferred_lang).await?;
-    if copy_to_clipboard && !outcome.text.is_empty() {
-        outcome.copied_to_clipboard =
-            copy_bytes_to_wl_clipboard("text/plain;charset=utf-8", outcome.text.as_bytes())
-                .await
-                .is_ok();
-    }
-    Ok(outcome)
+    .map_err(|_| CaptureError::CommandFailed("niridesk-capture OCR timed out".into()))??;
+    parse_niridesk_capture_ocr_output(
+        &out.stdout,
+        &out.stderr,
+        out.status.success(),
+        preferred_lang,
+    )
 }
 
 /// Alias for [`run_screen_ocr`]: interactive region OCR preferring native `niridesk-capture`.
@@ -1243,22 +1025,18 @@ fn save_swatches_json_atomic(path: &Path, swatches: &[PickedColorSwatch]) -> Res
 }
 
 /// Interactive Niri color picker (`NiriClient::pick_color()`): records the picked color into
-/// the 24-color SQLite/JSON ring buffer and copies its `#RRGGBB` hex string to the Wayland clipboard.
+/// the 24-color SQLite/JSON ring buffer. Clipboard writing is performed by the GTK/Wayland caller
+/// so `niridesk-sys` stays free of external `wl-copy` subprocesses.
 pub async fn pick_screen_color_and_store(
     client: &NiriClient,
     store: &StateStore,
-    copy_to_clipboard: bool,
+    _copy_to_clipboard: bool,
 ) -> Result<Option<PickedColorSwatch>, CaptureError> {
     let Some((r, g, b)) = client.pick_color().await? else {
         return Ok(None);
     };
     let json_path = default_color_swatches_json_path();
     let swatch = record_picked_color_swatch(store, Some(&json_path), r, g, b, 255)?;
-    if copy_to_clipboard {
-        let _ =
-            copy_bytes_to_wl_clipboard("text/plain;charset=utf-8", swatch.info.hex.as_bytes())
-                .await;
-    }
     Ok(Some(swatch))
 }
 
@@ -1267,7 +1045,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builds_gpu_screen_recorder_args_and_resolves_tesseract_language_fallback() {
+    fn builds_native_recorder_args_and_resolves_tesseract_language_fallback() {
         let cfg = ScreenRecorderConfig {
             target: RecordTarget::Screen,
             fps: RecordFps::Fps160,
@@ -1276,24 +1054,22 @@ mod tests {
             include_microphone: false,
             output_dir: PathBuf::from("/tmp/rec"),
         };
-        let args = build_gpu_screen_recorder_args(&cfg, Path::new("/tmp/rec/out.mp4"));
+        let args = build_native_recorder_args(&cfg, Path::new("/tmp/rec/out.mp4"));
         assert_eq!(
             args,
             vec![
-                "-w",
+                "record",
+                "--target",
                 "screen",
-                "-f",
+                "--fps",
                 "160",
-                "-c",
-                "mp4",
-                "-k",
+                "--codec",
                 "av1",
-                "-q",
-                "very_high",
-                "-a",
-                "default_output",
-                "-o",
+                "--audio",
+                "desktop",
+                "--output",
                 "/tmp/rec/out.mp4",
+                "--cursor",
             ]
         );
 

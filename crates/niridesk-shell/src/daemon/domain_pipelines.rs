@@ -628,7 +628,7 @@ pub(super) fn handle_wallpaper_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>
                         guard.expected_wallpaper_color_path = None;
                         // Only load the static handoff preview if our Layer::Background window is
                         // currently visible (`Static -> External`); during `External -> External`
-                        // (`mpvpaper` <-> `linux-wallpaperengine`), keep `WallpaperSurface`
+                        // (`niridesk-stage` <-> `niridesk-wallpaperd`), keep `WallpaperSurface`
                         // suspended so zero stale textures are decoded or retained.
                         if guard.wallpaper.window.is_visible() {
                             guard.wallpaper.window.set_opacity(1.0);
@@ -646,7 +646,7 @@ pub(super) fn handle_wallpaper_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>
                     }
 
                     if guard.wallpaper.window.is_visible() {
-                        // Keep the static fallback visible briefly while mpvpaper/linux-wallpaperengine
+                        // Keep the static fallback visible briefly while `niridesk-wallpaperd`
                         // initializes and maps its own Layer::Background surface, then unmap ours
                         // and release retained textures so it never occludes or retains stale VRAM.
                         Some(seq)

@@ -5,6 +5,12 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Pure-Native Wallpaper, Capture & Hardware Recorder (Wave C-1 / P0)
+- **Retired AUR wallpaper backends (`mpvpaper` / `linux-wallpaperengine`)**: Deleted `niridesk-sys/src/wallpaper_engine/{external_backends,mpv_ipc,tests/mpv_ipc}.rs`; `niridesk-stage` and `niridesk-wallpaperd` are now the sole native renderers, with Workshop scenes falling back cleanly to static previews.
+- **Removed legacy CLI screenshot/clipboard fallbacks**: Stripped `select_region_slurp()`, `copy_bytes_to_wl_clipboard()`, and all `grim`/`slurp`/`satty`/`wl-copy` subprocess branches from `niridesk-sys/src/capture.rs` (missing `niridesk-capture` returns `CaptureError::MissingTool`).
+- **Native hardware screen recorder (`niridesk-capture record`)**: Added `crates/niridesk-capture/src/recorder/{mod,encoder,portal}.rs` with dynamic DRM render-node discovery (`/dev/dri/renderD*` + `/sys/class/drm/*/device`), VA-API/NVENC/`libx264` selection, `ffmpeg` rawvideo `bgr0` + Pulse/PipeWire `amix` + `-movflags +faststart`, `zbus 6.6` `org.freedesktop.portal.ScreenCast` handshake, async-signal-safe `SIGINT`/`SIGTERM` finalization, `--check [--json]`, and self-test check #8 (`native_recorder_encoder_and_portal_contract`).
+- Replaced `gpu-screen-recorder` with `niridesk-capture record` in `ScreenRecorderController`, Studio (`capture_record.rs`, `search_jump.rs`), Shell (`launchers.rs`, `commands_catalog.rs`), `packages.txt`, and `storage_and_packages.rs::detect_optional_tools` (`ffmpeg`). Verified `0` banned `Command::new(...)` calls across `crates/` and `1,014` passed / `0` failed (`-7` retired `mpv_ipc` tests, `+5` native recorder tests).
+
 ### 3-Tier Turnkey Bootstrap (Wave B)
 - Replaced legacy 4-profile (`minimal`/`desktop`/`gaming`/`creator`) bootstrap manifests with strictly nested official-repo tiers **`lite ⊂ standard ⊂ full`** (`standard` default; 9 + 21 + 20 = 50 `pacman -Si`-verified packages, `0` AUR, `0` Python; `gpu-screen-recorder` removed from default tiers ahead of Wave C native recorder).
 - Added backward-compatible alias mapping (`minimal -> lite`, `desktop -> standard`, `gaming|creator -> full`), `cups.socket` activation on `standard`/`full`, `podman-docker` vs `docker` non-interactive guard, and `~/.local/state/niridesk/bootstrap-profile.json` persistence.
