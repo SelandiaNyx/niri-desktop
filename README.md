@@ -4,7 +4,7 @@
 
 整套桌面由 **14 个原生 Rust Crate** 与 **一键从零部署引导器 `bootstrap.sh`** 协同构成：常驻空间守护进程 `niridesk-shell`（默认 `VulkanFirst` 渲染器与 `StageUiResidencePolicy::BalancedResident`）、**All-in-One 全系统控制中枢 `niridesk-studio`**（`Home` 系统总览 + 10 大控制域 + 页内分段子标签，深入 Linux 内核与硬件底层又像现代控制台般简单直观）、零 GTK 共享磨砂背景库 `niridesk-backdrop`、`<0.5ms` CLI 控制器 `niridesk-ctl`、原生 `ext-session-lock-v1` + `libpam` 会话锁 `niridesk-lock`、GPU 交叉淡入动态壁纸守护进程 `niridesk-wallpaperd`、Phase 2 零 GTK 单 `EGL/GLES 3.2` 光学舞台进程 **`niridesk-stage`**（`--role full` 统一承载 4K 静态壁纸与单边光学 `Spatial Rail`、活跃投屏胶囊、Pango/Cairo `dlopen` 文字图集、Hash 增量 HiDPI SNI 托盘图标、强制 `adaptive_fade` Squircle Snell 折射、`eglSwapInterval(0)` + 严格 Idle 0 FPS、`main_device` 显式验卡与被动 PipeWire FFT）、原生 `greetd` 登录界面 `niridesk-greeter`、纯 Rust 截图标注与 OCR 套件 `niridesk-capture`，以及零常驻 `hidraw` 硬件灯效/外设控制器 `niridesk-rgb`。
 
-> **工程治理与仓库地图**：任何开发者或 AI 代理在修改代码或配置前，请先阅读 [AGENTS.md](AGENTS.md)（三大最高工程准则）、[docs/FILE_MAP.md](docs/FILE_MAP.md)（全仓 14-Crate、模块化子系统、分布式 KDL 与故障隔离地图）、[docs/ROADMAP.md](docs/ROADMAP.md)（`v0.2.0 → v1.0.0` 路线图）与 [CHANGELOG.md](CHANGELOG.md)。
+> **工程治理与仓库地图**：任何开发者或 AI 代理在修改代码或配置前，请先阅读 [AGENTS.md](AGENTS.md)（六大最高工程准则）、[docs/FILE_MAP.md](docs/FILE_MAP.md)（全仓 14-Crate、模块化子系统、分布式 KDL 与故障隔离地图）、[docs/ROADMAP.md](docs/ROADMAP.md)（`v0.2.0 → v1.0.0` 路线图）与 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 

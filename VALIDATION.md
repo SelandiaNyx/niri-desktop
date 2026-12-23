@@ -44,7 +44,7 @@ niridesk-ctl --socket "$MONKEY_SOCK" monkey \
    - **SNI 系统托盘混沌验证**：在隔离会话总线上启动 4 个独立连接，注册 4 项携带 `ARGB32` `IconPixmap` 像素数据的 `org.kde.StatusNotifierItem` + `com.canonical.dbusmenu` 对象至 `org.kde.StatusNotifierWatcher`，校验 `snapshot.tray_item_count >= 4`，随后主动断开连接并验证 `NameOwnerChanged` 将 `tray_item_count` 干净回收至基线。
 4. **Stage 4 — 二进制与超大剪贴板模糊语料注入 (`56 × rounds` 次写入)**：
    - 注入 `0 B` 空负载、含 `NUL` 字节文本、非法 UTF-8 序列、截断/损坏的 PNG/WebP/JPEG 头、合法 CRC32+zlib `1×1` 与 `2×2` RGBA PNG、`2 MiB` 大文本块、重复 SHA-256 去重、`x-kde-passwordManagerHint` 隐私过滤与高频清空。
-5. **Stage 5 — Spatial Glass v2 悬浮岛矩阵 (5A)、双语切换与 18 套预设 × 深浅（`36` 态）热切换门禁 (`stage5_themes_edges.rs`)**：
+5. **Stage 5 — Spatial Glass v2 悬浮岛矩阵 (5A)、双语切换与 19 套预设 × 深浅（`38` 态）热切换门禁 (`stage5_themes_edges.rs`)**：
    - **Stage 5A**：交错执行 `SetRailStyle(FloatingIslands <-> UnifiedSpine)` × 四向 `SetDockEdge(Left -> Right -> Top -> Bottom -> Left)` 与 `show_telemetry` 实时切换（校验 `snapshot.rail_style`、`snapshot.rail_edge`、`mapped_surface_namespaces` 与 `0` GTK/CSS 警告）；
    - 执行 `SetLocale` (`en_US -> zh_CN`) 实时语言切换校验；
    - 遍历 `niridesk-design` 全部 **19 套 WCAG AAA 预设 × 深/浅模式（`38 × rounds` 次热切换；3 轮共 `114` 次，含新增 `dusk_material` 暮岚星蓝）**，并在基线 / Stage 5 / 终态三处经 `wait_for_reclaim_settled` 核验泄漏门禁。最新 `v0.2.0` 3 轮无头隔离实测（`gamescope --backend headless -W 1920 -H 1080 -r 240` + `ENABLE_GAMESCOPE_WSI=0` + 嵌套 `niri/preview.kdl` + 私有 `dbus-run-session`，`seed = 0x5E1A4D1A20260100`，`3,863 ops`、`9.757 s`）：

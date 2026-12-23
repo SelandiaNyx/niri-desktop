@@ -1,6 +1,6 @@
 # NiriDesk · 全仓库文件职责与分布式故障隔离地图 (`FILE_MAP.md`)
 
-> **导航入口**：本文档遵循 [../AGENTS.md](../AGENTS.md) **规则 1 / 2 / 3** 编写，面向初次接手本项目的人类开发者与 AI 代理，提供全仓库目录结构、14 个 Rust Crate（5 核心库含 `niridesk-backdrop` + 9 可执行组件）、分布式 Niri KDL 配置树、User/System Drop-in 模板，以及**分布式故障爆炸半径隔离矩阵**的权威地图。
+> **导航入口**：本文档遵循 [../AGENTS.md](../AGENTS.md) **规则 1–6** 编写，面向初次接手本项目的人类开发者与 AI 代理，提供全仓库目录结构、14 个 Rust Crate（5 核心库含 `niridesk-backdrop` + 9 可执行组件）、分布式 Niri KDL 配置树、User/System Drop-in 模板，以及**分布式故障爆炸半径隔离矩阵**的权威地图。
 > 关联文档：[../README.md](../README.md) · [../CHANGELOG.md](../CHANGELOG.md) · [ROADMAP.md](ROADMAP.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [GPU_MONITORING.md](GPU_MONITORING.md) · [INSTALL.md](INSTALL.md) · [MAINTENANCE.md](MAINTENANCE.md)
 
 ---
@@ -9,7 +9,7 @@
 
 | 路径 | 职责与边界 | 关键约束 / 安全红线 |
 | :--- | :--- | :--- |
-| `AGENTS.md` | 项目最高工程准则（规则 1：全 `x86_64` Arch 系与任意硬件通用适配；规则 2：All-in-One Studio 统一控制中枢；规则 3：高内聚模块化、分布式配置隔离与完备注释文档） | 所有改动提交前必查三项自检 |
+| `AGENTS.md` | 项目最高工程准则（规则 1：全 `x86_64` Arch 系与任意硬件通用适配；规则 2：All-in-One Studio 统一控制中枢；规则 3：高内聚模块化与分布式配置隔离；规则 4：硬性 ABI/零 GTK/Idle 0 FPS 红线；规则 5：确定性验证门禁与安全原语；规则 6：AI 认知分层与工作区卫生） | 所有改动提交前必查六大准则与验证门禁 |
 | `Cargo.toml` / `Cargo.lock` | 14-Crate Rust 2024 Workspace 定义与离线锁文件（`version = "0.2.0"`、`gtk4/gdk4 v4_12`、`libadwaita v1_5`、`gtk4-layer-shell 0.9.0` 最低 ABI 底线；含 `[profile.release.package.niridesk-studio] opt-level = "s"` 与 `[profile.release-fast]` 增量档位） | 禁止引入需要 `bindgen`/`cmake` 的重型构建依赖；不添加 `.cargo/config.toml` 或外部 `lld` 依赖 |
 | `bootstrap.sh` | **从最小化 Arch Linux 一键直达完整桌面引导安装器**（支持交互 4 档套装选择及 `--profile minimal\|desktop\|gaming\|creator`、`--yes`、`--dry-run`、`--no-greeter`、`--no-reboot`、`--no-packages`、`--offline`）：动态探测 CPU 微码与 Intel/AMD/NVIDIA 显卡驱动、自动启用 `[multilib]`、完整 `pacman -Syu --needed` 安装桌面/中文输入法/常用 GUI 软件、编译安装全套 Rust 二进制与用户态配置、在未存在配置时无损生成 `~/.config/fcitx5/profile` 开箱即用起步方案、自动检测 `>= 96 kHz` USB 声卡生成防爆音护盾、并安全部署 `greetd`（含 `pam-greetd-greeter` 隔离与检测到 `pam_gnome_keyring.so` 时的幂等 `/etc/pam.d/{greetd,passwd}` 备份修补）/udev/THP/ZRAM/`sysctl`/`UFW` 与系统服务 | 严禁 `pacman -Sy <pkg>`；完整保留宿主既有 ZRAM/UFW/Fcitx5 `profile`/自定义 PAM 规则；支持 `--dry-run` 零副作用预演 |
 | `control.sh` | 零 Python 生命周期管理器（`bootstrap`/`install`/`repair`/`build`/`update`/`status`/`doctor`/`check`/`clean-cache`/`uninstall`/`print-sudo-cleanup`/`print-cutover`；`clean-cache` 优先调用 `cargo-sweep --time 14`，未装时安全清理 `target/debug` 并保留 `target/release`；`print-cutover` 额外只读检查 `greetd-greeter` PAM、`/etc/pam.d/{greetd,passwd}` Keyring 自动解锁状态、`zram-generator.conf.d/50-niridesk.conf`、`99-niridesk-studio.conf` 与 Bluetooth `Experimental = true`；单元渲染器免疫 Bash 5.3 `patsub_replacement`） | 仅 `bootstrap` 经用户确认后执行特权安装；日常命令绝不自动执行 `sudo`，不破坏 `~/.local/state/niridesk/` |

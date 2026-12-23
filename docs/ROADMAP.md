@@ -1,12 +1,12 @@
 # NiriDesk · 多版本演进路线图 (`v0.2.0` → `v1.0.0`)
 
-> **治理基准**：本文档严格遵循 [../AGENTS.md](../AGENTS.md) 三大最高工程准则（规则 1：全 `x86_64` Arch Linux 系发行版与任意硬件通用适配；规则 2：All-in-One Studio 全系统统一底层控制中枢；规则 3：高内聚模块化、分布式配置隔离与完备注释文档）以及 [../HANDOVER.md](../HANDOVER.md) 持续维护红线（0 Python、0 `libddcutil` 硬链接、0 `bindgen`/`cmake`、GTK 4.12 静态展平 CSS 零警告、中英纯净单语零混写、`niridesk-stage` 零 GTK/GDK/Pixbuf/Cairo/Pango 污染）。
+> **治理基准**：本文档严格遵循 [../AGENTS.md](../AGENTS.md) 六大最高工程准则（规则 1：全 `x86_64` Arch Linux 系发行版与任意硬件通用适配；规则 2：All-in-One Studio 全系统统一底层控制中枢；规则 3：高内聚模块化、分布式配置隔离与完备注释文档；规则 4：硬性 ABI 底线、零 GTK 隔离圈与 Idle 0 FPS 渲染纪律；规则 5：确定性验证门禁与安全原语；规则 6：AI 代理认知分层与工作区卫生）以及 [../HANDOVER.md](../HANDOVER.md) 活跃基线。
 
 ---
 
 ## 1. 演进全景
 
-当前 NiriDesk 已具备 **13-Crate 纯 Rust 2024** 底座（即将随 `v0.2.0` 抽离零 GTK 共享渲染库 `niridesk-backdrop` 升至 **14-Crate**：5 核心库 + 9 可执行组件）、`1002` 项测试全绿与 `niridesk-stage --role full` 光学接管基线（合并 `PSS = 98.31 MiB`，静置 `0` CPU ticks）。后续更新按 **4 个阶梯里程碑**推进：
+当前 NiriDesk 已完成 **`v0.2.0` 14-Crate 纯 Rust 2024** 底座（5 核心库含零 GTK 共享渲染库 `niridesk-backdrop` + 9 可执行组件）、`1,014` 项测试全绿与 `niridesk-stage --role full` 光学接管基线（实机合并 `PSS = 98.31–104.45 MiB`，静置 `0` CPU ticks）。全版本演进按 **4 个阶梯里程碑**推进：
 
 ```mermaid
 flowchart LR
@@ -21,8 +21,8 @@ flowchart LR
 
 | 版本 | 核心定位 | 关键交付项 | 退出门禁与量化目标 |
 | :--- | :--- | :--- | :--- |
-| **`v0.2.0`** *(当前推进)* | **Niri 26.04+ 独门能力产品化 + Rule 3 首批减债 + 首个正式版本** | 1. **纯结构重构先行**：新建零 GTK 共享库 `crates/niridesk-backdrop` 消除 `lock`/`greeter` 重复渲染代码；拆分 3 个超 2,500 行上帝文件（`omniray/mod.rs`、`config_manager.rs`、`wayland_host.rs`）<br/>2. **动态投屏目标切换 (`Dynamic Cast Target`)** 全链路（严格按 `niri-ipc 26.4.0` 三事件契约与 `stream_id`/`session_id` 主键分离）<br/>3. **固定命名工作区 (`Named Workspaces`)** 独立配置模块与双轨交互（持久化 `conf/workspaces.kdl` vs 会话临时 IPC 重命名）<br/>4. **Niri 手势 / 热角 (`hot-corners` / `dnd-edge-*`) 与 `Overview` 外观**可视化配置（根治 `InputSettingsKdl` 硬覆盖手势与默认光标漂移）<br/>5. **EDID 持久显示器标识**（三态防串屏策略处理占位序列号与同型号双屏）<br/>6. 无头离屏像素基线回归自检、Chaos Monkey 探针扩展、活文档同步与 `0.2.0` 发布准备 | `./check.sh` 全绿、`clippy -D warnings` 0 警告、单测 `>= 1060` 项、Chaos Monkey 3 轮全绿、`niridesk-stage` 0 GTK/Pixbuf/Cairo/Pango 链接、`lock`/`greeter` 净减 `>= 1,200` 行重复代码、`niridesk-studio` 99 跳转卡且 `max_domain_min_w <= 728` |
-| **`v0.3.0`** | **All-in-One Studio OS 底层大闭环** | 1. **Btrfs / Snapper 时空回滚中心**（Domain 7）：快照文件级 Diff 浏览、单文件安全恢复、时间线/配额清理策略、引导项状态<br/>2. **多用户、权限组与生物识别 (`fprintd`)**（Domain 1）：用户/用户组安全治理、指纹录入验证与独立幂等备份 PAM 接入 `niridesk-lock`/`greetd`/`polkit`<br/>3. **CUPS 打印机治理**（Domain 5/6）：IPP/D-Bus/`lpstat` 自动发现网络与 USB 打印机、默认打印机、暂停/取消作业队列（无 CUPS 优雅降级）<br/>4. **无障碍与笔记本续航增强**（Domain 3/6）：高对比度/大光标/减动效联动与精细电源策略 | 新增 3 个独立 `niridesk-sys` 后端模块与对应 Studio 卡片；0 强制新增必装包；全部 Polkit 写入走验证+备份+回滚闭环 |
+| **`v0.2.0`** *(已达成 · 1,014 单测全绿)* | **Niri 26.04+ 独门能力产品化 + Rule 3 首批减债 + 首个正式版本** | 1. **纯结构重构先行**：新建零 GTK 共享库 `crates/niridesk-backdrop` 消除 `lock`/`greeter` 重复渲染代码；拆分 3 个超 2,500 行上帝文件（`omniray/mod.rs`、`config_manager.rs`、`wayland_host.rs`）<br/>2. **动态投屏目标切换 (`Dynamic Cast Target`)** 全链路（严格按 `niri-ipc 26.4.0` 三事件契约与 `stream_id`/`session_id` 主键分离）<br/>3. **固定命名工作区 (`Named Workspaces`)** 独立配置模块与双轨交互（持久化 `conf/workspaces.kdl` vs 会话临时 IPC 重命名）<br/>4. **Niri 手势 / 热角 (`hot-corners` / `dnd-edge-*`) 与 `Overview` 外观**可视化配置（根治 `InputSettingsKdl` 硬覆盖手势与默认光标漂移）<br/>5. **EDID 持久显示器标识**（三态防串屏策略处理占位序列号与同型号双屏）<br/>6. 无头离屏像素基线回归自检、Chaos Monkey 探针扩展、活文档同步与 `0.2.0` 发布准备 | `./check.sh` 全绿、`clippy -D warnings` 0 警告、单测 `>= 1060` 项、Chaos Monkey 3 轮全绿、`niridesk-stage` 0 GTK/Pixbuf/Cairo/Pango 链接、`lock`/`greeter` 净减 `>= 1,200` 行重复代码、`niridesk-studio` 99 跳转卡且 `max_domain_min_w <= 728` |
+| **`v0.3.0`** *(下一阶段)* | **All-in-One Studio OS 底层大闭环** | 1. **Btrfs / Snapper 时空回滚中心**（Domain 7）：快照文件级 Diff 浏览、单文件安全恢复、时间线/配额清理策略、引导项状态<br/>2. **多用户、权限组与生物识别 (`fprintd`)**（Domain 1）：用户/用户组安全治理、指纹录入验证与独立幂等备份 PAM 接入 `niridesk-lock`/`greetd`/`polkit`<br/>3. **CUPS 打印机治理**（Domain 5/6）：IPP/D-Bus/`lpstat` 自动发现网络与 USB 打印机、默认打印机、暂停/取消作业队列（无 CUPS 优雅降级）<br/>4. **无障碍与笔记本续航增强**（Domain 3/6）：高对比度/大光标/减动效联动与精细电源策略 | 新增 3 个独立 `niridesk-sys` 后端模块与对应 Studio 卡片；0 强制新增必装包；全部 Polkit 写入走验证+备份+回滚闭环 |
 | **`v0.4.0`** | **Phase 2.5/3 零 GTK 光学舞台深化 & 可编排模块化 Spatial Rail** | 1. **高频轻量浮层下沉 `niridesk-stage`**：`Micro-OSD`、`Toast`、`Rail Tooltip`（及可选灵动岛轻态）迁入单 `EGL/GLES 3.2` 舞台上下文，保留 `NIRIDESK_DISABLE_STAGE_*` 一键 GTK4 回退<br/>2. **可编排 Spatial Rail & 安全声明式自定义胶囊**：5 岛内模块自由开关排序、时钟/农历格式自定义、受限间隔/超时/字节上限的声明式外部状态胶囊（零脚本运行时）<br/>3. **Per-Output 多屏 `OutputManager` 先行解耦**：在 `gamescope`/嵌套 Niri 多虚拟输出下完成每屏独立表面、分数缩放与 Rail `Primary/Focused/All` 策略（物理异构双屏验收保留实机门禁标记）<br/>4. **Rule 3 二期减债**：拆解剩余 `> 2,000` 行 Studio 子域文件与 `wireless_battery.rs`/`db.rs` | 实机 `niridesk-shell + niridesk-stage` 合并 `PSS <= 65 MiB`（较 M3 `98.31 MiB` 再降 `>= 33%`）、静置 `0` CPU ticks、Chaos Monkey 5 阶段与虚拟多屏压测全绿 |
 | **`v1.0.0`** | **通用 `x86_64` Arch Linux 公开正式版与社区生态闭环** | 1. **首次进桌面 OOBE 欢迎向导**（首登轻浮层：语言 → 几何原型/主题 → 驱动/Fcitx5/AUR/镜像一键就绪 → 快捷键速览，可跳过且不打扰老用户）<br/>2. **跨显卡实测矩阵与 `niridesk-ctl doctor --bundle`** 脱敏排障包（Intel/AMD/NVIDIA 单双显 + 台式/笔记本 + 4 档 `bootstrap.sh` 洁净实测）<br/>3. **自动化视觉回归门禁 CI 化**与 **正式公开发布**：签名 GitHub Release、GitHub Pages Pacman 源、AUR `niridesk`/`niridesk-bin`、`CHANGELOG.md` 与稳定升级契约 | 4 档 `bootstrap.sh` 全新 Arch 实测零报错、公开文档与截图完整、`v1.0.0` Tag 稳定发布与平滑升级路径零破坏 |
 
