@@ -308,6 +308,51 @@ pub(super) fn build_capture_record_card(
     audio_col.append(&audio_list);
     append_tile_to_grid(&rec_opts, &fmt_col, REC_OPTION_COLUMN_MIN_WIDTH);
     append_tile_to_grid(&rec_opts, &audio_col, REC_OPTION_COLUMN_MIN_WIDTH);
+    {
+        let rt_load = runtime.clone();
+        let cfg_load = Rc::clone(&rec_cfg);
+        let target_dd_w = rec_target_dd.downgrade();
+        let codec_dd_w = rec_codec_dd.downgrade();
+        let desk_sw_w = rec_desk_sw.downgrade();
+        let mic_sw_w = rec_mic_sw.downgrade();
+        let fps_seg_load = fps_seg.clone();
+        coord.spawn_scoped(
+            &rt_load,
+            async move {
+                tokio::task::spawn_blocking(ScreenRecorderConfig::load_default)
+                    .await
+                    .ok()
+            },
+            move |loaded_opt| {
+                let Some(loaded) = loaded_opt else {
+                    return;
+                };
+                if let Some(dd) = target_dd_w.upgrade() {
+                    dd.set_selected(match loaded.target {
+                        RecordTarget::FocusedWindow => 1,
+                        RecordTarget::Portal => 2,
+                        RecordTarget::Screen | RecordTarget::Output(_) => 0,
+                    });
+                }
+                if let Some(dd) = codec_dd_w.upgrade() {
+                    dd.set_selected(match loaded.codec {
+                        RecordCodec::Av1 => 1,
+                        RecordCodec::Hevc => 2,
+                        RecordCodec::H264 => 3,
+                        RecordCodec::Auto => 0,
+                    });
+                }
+                if let Some(sw) = desk_sw_w.upgrade() {
+                    sw.set_active(loaded.include_desktop_audio);
+                }
+                if let Some(sw) = mic_sw_w.upgrade() {
+                    sw.set_active(loaded.include_microphone);
+                }
+                fps_seg_load.set_active(loaded.fps);
+                *cfg_load.borrow_mut() = loaded;
+            },
+        );
+    }
 
     {
         // Probe PATH availability and authoritative shell `recording_active` state off the GTK main thread.
@@ -527,12 +572,21 @@ pub(super) fn build_capture_record_card(
                 return;
             };
             let st_done = st_lbl.clone();
+            let coord_done = coord_c.clone();
             coord_c.spawn_scoped(
                 &rt,
                 async move { trigger_niri_screenshot(&client, target, false, None).await },
-                move |res| {
-                    if res.is_ok() {
+                move |res| match res {
+                    Ok(_) => {
                         st_done.set_text(tr(loc, "已执行合成器原生截图。", "Screenshot captured."));
+                    }
+                    Err(err) => {
+                        let msg = match loc {
+                            UiLocale::ZhCn => format!("合成器截图失败：{err}"),
+                            UiLocale::EnUs => format!("Compositor screenshot failed: {err}"),
+                        };
+                        st_done.set_text(&msg);
+                        coord_done.toast(&msg);
                     }
                 },
             );

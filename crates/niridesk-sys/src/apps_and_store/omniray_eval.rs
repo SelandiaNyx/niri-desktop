@@ -85,9 +85,11 @@ pub fn eval_omni_expression(input: &str) -> Option<OmniEvalResult> {
     let has_math_signal = trimmed.chars().any(|c| {
         matches!(
             c,
-            '+' | '-' | '*' | '/' | '%' | '^' | '(' | ')' | '×' | '÷' | 'π'
+            '+' | '-' | '*' | '/' | '%' | '^' | '&' | '|' | '(' | ')' | '×' | '÷' | 'π'
         )
-    }) || matches!(lower_trimmed.as_str(), "pi" | "e" | "tau")
+    }) || trimmed.contains("<<")
+        || trimmed.contains(">>")
+        || matches!(lower_trimmed.as_str(), "pi" | "e" | "tau")
         || lower_trimmed.starts_with("0x")
         || lower_trimmed.starts_with("0b")
         || lower_trimmed.starts_with("0o")

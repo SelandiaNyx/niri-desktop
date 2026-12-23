@@ -15,6 +15,9 @@
 //!     `UiLocale::ZhCn` and `UiLocale::EnUs`.
 //!   - In `read_only_mode`, disk writes and systemd restarts are skipped safely.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gtk4::prelude::*;
 use niridesk_design::{StageUiResidencePolicy, UiGtkRendererPreference, tr};
 use niridesk_ipc::UiLocale;
@@ -50,7 +53,7 @@ pub(super) fn build_stage_policy_card(
     loc: UiLocale,
 ) -> gtk4::Box {
     let init_cfg = runtime.theme_state.borrow().clone();
-    let boot_renderer = init_cfg.ui_gtk_renderer;
+    let boot_renderer = Rc::new(Cell::new(init_cfg.ui_gtk_renderer));
 
     let (card, actions, body) = build_section_card(
         tr(loc, "渲染引擎与常驻内存策略", "Stage Engine & UI Residence Policy"),
@@ -160,6 +163,7 @@ pub(super) fn build_stage_policy_card(
         let ren_desc_c = ren_desc.clone();
         let restart_c = restart_btn.clone();
         let st_c = status_lbl.clone();
+        let boot_r = Rc::clone(&boot_renderer);
         build_segmented(&ren_opts, init_cfg.ui_gtk_renderer, move |target| {
             let (cfg_snapshot, residence) = {
                 let mut g = rt.theme_state.borrow_mut();
@@ -167,7 +171,7 @@ pub(super) fn build_stage_policy_card(
                 (g.clone(), g.stage_ui_residence)
             };
             ren_desc_c.set_text(target.description(loc));
-            restart_c.set_visible(target != boot_renderer);
+            restart_c.set_visible(target != boot_r.get());
             st_c.set_text(&format_stage_policy_summary(&cfg_snapshot));
             rt.persist_stage_policy_and_reload(residence, target);
             coord_c.toast(tr(
@@ -188,6 +192,8 @@ pub(super) fn build_stage_policy_card(
         let rt = runtime.clone();
         let coord_c = coord.clone();
         let st_c = status_lbl.clone();
+        let boot_done = Rc::clone(&boot_renderer);
+        let rt_done = rt.clone();
         restart_btn.connect_clicked(move |btn| {
             if rt.read_only_mode {
                 return;
@@ -196,6 +202,8 @@ pub(super) fn build_stage_policy_card(
             let btn_done = btn.clone();
             let coord_done = coord_c.clone();
             let st_done = st_c.clone();
+            let boot_inner = Rc::clone(&boot_done);
+            let theme_inner = Rc::clone(&rt_done.theme_state);
             coord_c.spawn_scoped(
                 &rt,
                 async move {
@@ -207,6 +215,7 @@ pub(super) fn build_stage_policy_card(
                     btn_done.set_sensitive(true);
                     match res {
                         Ok(_) => {
+                            boot_inner.set(theme_inner.borrow().ui_gtk_renderer);
                             btn_done.set_visible(false);
                             let msg = tr(
                                 loc,

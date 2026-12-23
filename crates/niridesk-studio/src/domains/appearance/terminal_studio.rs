@@ -303,7 +303,7 @@ pub(super) fn build_terminal_studio_card(
         gtk4::style_context_add_provider_for_display(
             &display,
             &preview_css,
-            gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+            gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION + 20,
         );
         let prov_cleanup = preview_css.clone();
         preview_frame.connect_destroy(move |_| {
@@ -1189,6 +1189,12 @@ pub(super) fn build_terminal_studio_card(
         })
     };
     *refresh_hook.borrow_mut() = Some(Rc::clone(&trigger_probe));
+    {
+        let slot_clear = Rc::clone(&refresh_hook);
+        card.connect_destroy(move |_| {
+            slot_clear.borrow_mut().take();
+        });
+    }
 
     {
         let probe = Rc::clone(&trigger_probe);

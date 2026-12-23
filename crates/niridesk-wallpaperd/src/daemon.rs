@@ -1154,11 +1154,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for DaemonApp {
             } => match interface.as_str() {
                 "wl_compositor" => {
                     state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
-                    state.flush_pending_outputs(qh);
                 }
                 "zwlr_layer_shell_v1" => {
                     state.layer_shell = Some(registry.bind(name, version.min(4), qh, ()));
-                    state.flush_pending_outputs(qh);
                 }
                 "wp_fractional_scale_manager_v1" => {
                     state.fractional_manager = Some(registry.bind(name, version.min(1), qh, ()));
@@ -1169,7 +1167,14 @@ impl Dispatch<wl_registry::WlRegistry, ()> for DaemonApp {
                 "wl_output" => {
                     let out: wl_output::WlOutput =
                         registry.bind(name, version.min(4), qh, name);
-                    state.bind_layer_surface_for_output(name, out, qh);
+                    if state.compositor.is_some()
+                        && state.layer_shell.is_some()
+                        && state.viewporter.is_some()
+                    {
+                        state.bind_layer_surface_for_output(name, out, qh);
+                    } else {
+                        state.pending_outputs.push((name, out));
+                    }
                 }
                 _ => {}
             },
@@ -1207,6 +1212,9 @@ impl Dispatch<wl_output::WlOutput, u32> for DaemonApp {
                         let (pw, ph, _) = out.physical_geometry();
                         if let Some(ref mut rend) = out.renderer {
                             let _ = rend.resize(&mut state.egl, pw as i32, ph as i32);
+                            if out.media_kind == Some(MediaKind::Image) {
+                                let _ = rend.render_static_into_curr(&mut state.egl, &out.display);
+                            }
                         }
                         out.needs_redraw = true;
                     }
@@ -1476,12 +1484,16 @@ pub fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
         let _ = ipc_thread.join();
         return Err(DaemonError::MissingGlobal("zwlr_layer_shell_v1"));
     }
+    // Now that optional globals (`wp_viewporter`, `wp_fractional_scale_manager_v1`) have arrived,
+    // bind all startup `wl_output`s into layer surfaces before the second roundtrip.
+    app.flush_pending_outputs(&qh);
     // Second roundtrip receives initial wl_output names & zwlr_layer_surface_v1 configures.
     event_queue.roundtrip(&mut app)?;
 
     let wl_fd = conn.as_fd().as_raw_fd();
     let wake_fd = wakeup_read.as_raw_fd();
 
+    let mut loop_err: Option<DaemonError> = None;
     while !app.should_shutdown {
         // 1. Drain any incoming NDJSON IPC commands immediately.
         while let Ok(cmd) = cmd_rx.try_recv() {
@@ -1502,16 +1514,43 @@ pub fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
         app.render_ready_outputs(&qh);
 
         // 4. Dispatch pending Wayland events and flush outgoing requests.
-        event_queue.dispatch_pending(&mut app)?;
+        if let Err(err) = event_queue.dispatch_pending(&mut app) {
+            loop_err = Some(err.into());
+            break;
+        }
         let _ = conn.flush();
 
         if app.should_shutdown {
             break;
         }
 
+        // Drain any Wayland events already buffered in libwayland (e.g. by `eglSwapBuffers`)
+        // BEFORE blocking in `poll(2)`, preventing lost-event deadlocks.
+        let read_guard = {
+            let mut g = None;
+            let mut dispatch_err = None;
+            for _ in 0..8 {
+                if let Some(guard) = event_queue.prepare_read() {
+                    g = Some(guard);
+                    break;
+                }
+                if let Err(err) = event_queue.dispatch_pending(&mut app) {
+                    dispatch_err = Some(err);
+                    break;
+                }
+            }
+            if let Some(err) = dispatch_err {
+                loop_err = Some(err.into());
+                break;
+            }
+            if g.is_none() {
+                continue;
+            }
+            g
+        };
+
         // 5. Block cleanly in `poll(2)` until Wayland, IPC, or libmpv wakes us.
         let timeout_ms = app.compute_poll_timeout_ms();
-        let read_guard = event_queue.prepare_read();
         let mut pfds = [
             libc::pollfd {
                 fd: wl_fd,
@@ -1533,7 +1572,8 @@ pub fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
             if err.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
-            return Err(DaemonError::Io(err));
+            loop_err = Some(DaemonError::Io(err));
+            break;
         }
 
         if (pfds[1].revents & libc::POLLIN) != 0 {
@@ -1553,7 +1593,10 @@ pub fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
                 tracing::warn!("Wayland read error: {err}");
                 break;
             }
-            event_queue.dispatch_pending(&mut app)?;
+            if let Err(err) = event_queue.dispatch_pending(&mut app) {
+                loop_err = Some(err.into());
+                break;
+            }
         } else {
             drop(read_guard);
         }
@@ -1561,10 +1604,13 @@ pub fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
 
     app.teardown_all();
     let _ = shutdown_tx.send(true);
-    // Keep `wakeup_write` alive until IPC server exits.
+    // Keep `wakeup_write` alive until IPC server exits on ALL exit paths (prevents FD UAF).
     let _ = ipc_thread.join();
     drop(wakeup_write);
     drop(wakeup_read);
+    if let Some(err) = loop_err {
+        return Err(err);
+    }
     Ok(())
 }
 

@@ -97,6 +97,10 @@ fn default_perf_mode() -> String {
     "balanced".to_string()
 }
 
+fn default_stage_chroma_scale() -> f32 {
+    1.0
+}
+
 fn default_scale_120() -> u32 {
     120
 }
@@ -758,6 +762,7 @@ impl StageRailState {
         };
         let perf_mode = match self.perf_mode.trim().to_ascii_lowercase().as_str() {
             "power_saver" | "powersaver" | "power-saver" => "power_saver".to_string(),
+            "eco" => "eco".to_string(),
             "performance" => "performance".to_string(),
             "gaming" => "gaming".to_string(),
             _ => "balanced".to_string(),
@@ -1005,6 +1010,10 @@ pub enum StageRequest {
         dynamic_seed_hex: Option<String>,
         #[serde(default)]
         dynamic_variant: Option<String>,
+        #[serde(default)]
+        hue_nudge_deg: f32,
+        #[serde(default = "default_stage_chroma_scale")]
+        chroma_scale: f32,
     },
     SetWindowAdjacent {
         adjacent: bool,
@@ -1129,6 +1138,8 @@ mod tests {
                 optical_frost_ring: true,
                 dynamic_seed_hex: Some("#39c5bb".to_string()),
                 dynamic_variant: Some("vibrant".to_string()),
+                hue_nudge_deg: 12.0,
+                chroma_scale: 1.15,
             },
             StageRequest::SetWindowAdjacent { adjacent: true },
             StageRequest::SetRailEdge {
@@ -1242,6 +1253,24 @@ mod tests {
                 display: StageDisplayPrefs::default(),
             }
         );
+
+        // Legacy SetTheme payload without hue_nudge_deg/chroma_scale defaults cleanly.
+        let legacy_theme: StageRequest =
+            serde_json::from_str(r#"{"type":"set_theme","preset_id":"miku_blueprint","dark":true}"#)
+                .unwrap();
+        assert!(matches!(
+            legacy_theme,
+            StageRequest::SetTheme { hue_nudge_deg, chroma_scale, .. }
+                if hue_nudge_deg == 0.0 && (chroma_scale - 1.0).abs() < 1e-6
+        ));
+
+        // Eco perf_mode survives StageRailState::sanitized().
+        let eco_state = StageRailState {
+            perf_mode: "eco".to_string(),
+            ..StageRailState::default()
+        }
+        .sanitized();
+        assert_eq!(eco_state.perf_mode, "eco");
 
         let responses = vec![
             StageResponse::Pong {

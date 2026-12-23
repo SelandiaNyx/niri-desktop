@@ -249,12 +249,29 @@ impl Drop for StagedPolkitFile {
     }
 }
 
+pub(crate) const SPEC_ID_ZRAM: &str = "etc.zram";
+pub(crate) const SPEC_ID_MODULES_LOAD: &str = "etc.modules_load_niridesk";
+pub(crate) const SPEC_ID_MODPROBE_BLACKLIST: &str = "etc.modprobe_blacklist_niridesk";
+
+fn is_trusted_private_dir(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    // SAFETY: `libc::geteuid()` is infallible and thread-safe.
+    let euid = unsafe { libc::geteuid() };
+    meta.uid() == euid && (meta.mode() & 0o077) == 0
+}
+
 pub(crate) fn write_staged_polkit_file(content: &[u8]) -> Result<StagedPolkitFile, SystemOpsError> {
     static POLKIT_STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
     let base = env::var_os("XDG_RUNTIME_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .filter(|p| p.is_dir())
+        .filter(|p| is_trusted_private_dir(p))
         .unwrap_or_else(env::temp_dir);
     let pid = std::process::id();
     let ts_ms = current_unix_ms();
@@ -1979,6 +1996,15 @@ impl ConfigFilesManager {
         } else {
             atomic_write_file(&entry.path, text.as_bytes(), user_config_file_mode(spec_id))?;
         }
+        // Archive the applied snapshot into `restored/` so repeated Undo steps back through history.
+        if let Some(parent) = latest.backup_path.parent()
+            && let Some(fname) = latest.backup_path.file_name()
+        {
+            let restored_dir = parent.join("restored");
+            if fs::create_dir_all(&restored_dir).is_ok() {
+                let _ = fs::rename(&latest.backup_path, restored_dir.join(fname));
+            }
+        }
         Ok(latest)
     }
 }
@@ -2052,7 +2078,8 @@ fn validate_toml_or_ini(text: &str, strict_toml: bool) -> Result<(), SystemOpsEr
                 in_multiline_sq = true;
             }
         } else {
-            // Verify single-line quote balance outside multiline strings
+            // Verify single-line quote balance outside multiline strings.
+            // In plain INI/conf files apostrophes (e.g. `Name=Selandia's Profile`) are literal.
             let mut in_dq = false;
             let mut in_sq = false;
             let mut escaped = false;
@@ -2071,7 +2098,7 @@ fn validate_toml_or_ini(text: &str, strict_toml: bool) -> Result<(), SystemOpsEr
                     }
                 } else if b == b'"' {
                     in_dq = true;
-                } else if b == b'\'' {
+                } else if strict_toml && b == b'\'' {
                     in_sq = true;
                 }
             }

@@ -54,6 +54,17 @@ pub(crate) type RailBadgeCallback = Rc<RailBadgeFn>;
 thread_local! {
     static RAIL_BADGE_LISTENERS: RefCell<Vec<std::rc::Weak<RailBadgeFn>>> =
         const { RefCell::new(Vec::new()) };
+    static CURRENT_RAIL_BADGE: RefCell<Option<FocusTimerRailBadge>> = const { RefCell::new(None) };
+}
+
+/// Return the currently running Focus Timer ambient countdown label (e.g. `"25:00"`), if any.
+pub(crate) fn current_rail_badge_label() -> Option<String> {
+    CURRENT_RAIL_BADGE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .filter(|b| b.running)
+            .map(|b| b.remaining_mmss.clone())
+    })
 }
 
 /// Register a weak-referenced listener invoked whenever the Focus Timer's ambient Rail badge
@@ -80,6 +91,9 @@ fn has_rail_badge_listeners() -> bool {
 }
 
 fn notify_rail_badge_listeners(badge: Option<FocusTimerRailBadge>) {
+    CURRENT_RAIL_BADGE.with(|slot| {
+        *slot.borrow_mut() = badge.as_ref().filter(|b| b.running).cloned();
+    });
     RAIL_BADGE_LISTENERS.with(|slot| {
         let mut list = slot.borrow_mut();
         list.retain(|w| w.strong_count() > 0);

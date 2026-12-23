@@ -43,11 +43,12 @@ use list_rendering::{
     OmniPreviewCtx, populate_omni_listbox, rasterize_app_icon_texture, render_preview_pane,
 };
 use power_modes::{
-    FileSearchResult, open_path_detached, resolve_safe_home_dir, search_home_files_bounded,
+    FileSearchResult, UserProcessEntry, filter_cached_user_processes, list_user_processes,
+    open_path_detached, resolve_safe_home_dir, search_home_files_bounded,
 };
 use query_engine::{
     APP_ICON_CACHE_CAP, BoundedIconCache, MAX_DISPLAY_RESULTS, OmniItem, PowerPrefix,
-    TextureLruCache, build_omni_items_with_clip_filter, detect_power_prefix, effective_omni_mode,
+    TextureLruCache, build_omni_items_with_all, detect_power_prefix, effective_omni_mode,
     filter_clipboard_summaries,
 };
 
@@ -128,9 +129,14 @@ pub struct OmniRaySurface {
     file_search_gen: Arc<AtomicU64>,
     file_results: Rc<RefCell<Vec<FileSearchResult>>>,
     last_file_query: Rc<RefCell<Option<String>>>,
+    proc_refresh_gen: Arc<AtomicU64>,
+    proc_results: Rc<RefCell<Vec<UserProcessEntry>>>,
+    proc_snapshot_at: Rc<Cell<Option<Instant>>>,
     sigkill_armed_pid: Rc<Cell<Option<i32>>>,
     sigkill_arm_timer: Rc<RefCell<Option<glib::SourceId>>>,
     preview_ctx_base: OmniPreviewCtx,
+    _self_ocr_slot: Rc<RefCell<Option<ImageOcrCallback>>>,
+    _self_proc_sig_slot: Rc<RefCell<Option<ProcessSignalCallback>>>,
     tex_cache: Rc<RefCell<TextureLruCache>>,
     app_icon_cache: Rc<RefCell<BoundedIconCache<gdk4::Texture>>>,
     failed_app_icons: Rc<RefCell<HashSet<String>>>,
@@ -206,6 +212,9 @@ impl OmniRaySurface {
         let file_search_gen = Arc::new(AtomicU64::new(0));
         let file_results: Rc<RefCell<Vec<FileSearchResult>>> = Rc::new(RefCell::new(Vec::new()));
         let last_file_query: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let proc_refresh_gen = Arc::new(AtomicU64::new(0));
+        let proc_results: Rc<RefCell<Vec<UserProcessEntry>>> = Rc::new(RefCell::new(Vec::new()));
+        let proc_snapshot_at: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
         let sigkill_armed_pid: Rc<Cell<Option<i32>>> = Rc::new(Cell::new(None));
         let sigkill_arm_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
         let items: Rc<RefCell<Vec<OmniItem>>> = Rc::new(RefCell::new(Vec::new()));
@@ -526,6 +535,7 @@ impl OmniRaySurface {
             })
         };
 
+        let self_ocr_slot: Rc<RefCell<Option<ImageOcrCallback>>> = Rc::new(RefCell::new(None));
         let on_image_ocr: ImageOcrCallback = {
             let ephemeral_mode = model.ephemeral;
             let busy_ref = Rc::clone(&ocr_busy_clip_id);
@@ -544,8 +554,7 @@ impl OmniRaySurface {
             let on_sc = Rc::clone(&on_snippet_copy);
             let on_scmd = Rc::clone(&on_snippet_cmd);
             let tx_c = ui_tx.clone();
-            let self_ocr: Rc<RefCell<Option<ImageOcrCallback>>> = Rc::new(RefCell::new(None));
-            let self_ocr_weak = Rc::downgrade(&self_ocr);
+            let self_ocr_weak = Rc::downgrade(&self_ocr_slot);
 
             let cb: ImageOcrCallback = Rc::new(move |clip_id: i64| {
                 if busy_ref.get().is_some() {
@@ -785,10 +794,12 @@ impl OmniRaySurface {
                     }
                 });
             });
-            *self_ocr.borrow_mut() = Some(Rc::clone(&cb));
+            *self_ocr_slot.borrow_mut() = Some(Rc::clone(&cb));
             cb
         };
 
+        let self_proc_sig_slot: Rc<RefCell<Option<ProcessSignalCallback>>> =
+            Rc::new(RefCell::new(None));
         let on_process_signal: Rc<dyn Fn(i32, String, bool)> = {
             let armed_ref = Rc::clone(&sigkill_armed_pid);
             let timer_ref = Rc::clone(&sigkill_arm_timer);
@@ -806,10 +817,9 @@ impl OmniRaySurface {
             let on_sc = Rc::clone(&on_snippet_copy);
             let on_scmd = Rc::clone(&on_snippet_cmd);
             let tx_c = ui_tx.clone();
-            // Self-referencing cell so disarm timer can re-render the row cleanly.
-            let self_cb: Rc<RefCell<Option<ProcessSignalCallback>>> =
-                Rc::new(RefCell::new(None));
-            let self_cb_weak = Rc::downgrade(&self_cb);
+            // Weak self-reference backed by `OmniRaySurface::_self_proc_sig_slot` so disarm
+            // timer can re-render the preview pane without creating a strong reference cycle.
+            let self_cb_weak = Rc::downgrade(&self_proc_sig_slot);
 
             let cb: ProcessSignalCallback = Rc::new(move |pid, name, force_sigkill| {
                 let l = loc_r.get();
@@ -851,10 +861,60 @@ impl OmniRaySurface {
                     }
                     let armed_c = Rc::clone(&armed_ref);
                     let timer_c = Rc::clone(&timer_ref);
+                    let self_cb_disarm = self_cb_weak.clone();
+                    let lb_disarm = lb_r.clone();
+                    let items_disarm = Rc::clone(&items_r);
+                    let prev_disarm = prev_r.clone();
+                    let mode_disarm = Rc::clone(&mode_r);
+                    let entry_disarm = entry_r.clone();
+                    let loc_disarm = Rc::clone(&loc_r);
+                    let tex_disarm = Rc::clone(&tex_r);
+                    let icon_disarm = Rc::clone(&icon_r);
+                    let rail_disarm = Rc::clone(&rail_r);
+                    let busy_ocr_disarm = Rc::clone(&busy_ocr_r);
+                    let on_ocr_disarm = Rc::clone(&on_ocr_r);
+                    let on_sc_disarm = Rc::clone(&on_sc);
+                    let on_scmd_disarm = Rc::clone(&on_scmd);
+                    let tx_disarm = tx_c.clone();
                     let src = glib::timeout_add_local_once(Duration::from_secs(3), move || {
                         *timer_c.borrow_mut() = None;
                         if armed_c.get() == Some(pid) {
                             armed_c.set(None);
+                            if let Some(self_rc) =
+                                self_cb_disarm.upgrade().and_then(|c| c.borrow().clone())
+                                && let Some(row) = lb_disarm.selected_row()
+                                && let Ok(idx) = usize::try_from(row.index())
+                            {
+                                let borrowed = items_disarm.borrow();
+                                if let Some(item @ OmniItem::Process(p)) = borrowed.get(idx)
+                                    && p.pid == pid
+                                {
+                                    let ctx = OmniPreviewCtx {
+                                        current_rail_style: rail_disarm.get(),
+                                        sigkill_armed_pid: None,
+                                        ocr_busy_clip_id: busy_ocr_disarm.get(),
+                                        on_snippet_copy: Rc::clone(&on_sc_disarm),
+                                        on_snippet_cmd: Rc::clone(&on_scmd_disarm),
+                                        on_process_signal: self_rc,
+                                        on_image_ocr: Rc::clone(&on_ocr_disarm),
+                                    };
+                                    let raw_q = entry_disarm.text();
+                                    let trimmed_q = raw_q.trim();
+                                    render_preview_pane(
+                                        &prev_disarm,
+                                        Some(item),
+                                        None,
+                                        None,
+                                        effective_omni_mode(mode_disarm.get(), trimmed_q),
+                                        trimmed_q.is_empty(),
+                                        loc_disarm.get(),
+                                        &tex_disarm,
+                                        &icon_disarm.borrow(),
+                                        &tx_disarm,
+                                        &ctx,
+                                    );
+                                }
+                            }
                         }
                     });
                     *timer_ref.borrow_mut() = Some(src);
@@ -909,7 +969,7 @@ impl OmniRaySurface {
                     }));
                 });
             });
-            *self_cb.borrow_mut() = Some(Rc::clone(&cb));
+            *self_proc_sig_slot.borrow_mut() = Some(Rc::clone(&cb));
             cb
         };
 
@@ -1482,9 +1542,14 @@ impl OmniRaySurface {
             file_search_gen,
             file_results,
             last_file_query,
+            proc_refresh_gen,
+            proc_results,
+            proc_snapshot_at,
             sigkill_armed_pid,
             sigkill_arm_timer,
             preview_ctx_base,
+            _self_ocr_slot: self_ocr_slot,
+            _self_proc_sig_slot: self_proc_sig_slot,
             tex_cache,
             app_icon_cache,
             failed_app_icons: Rc::new(RefCell::new(HashSet::new())),
@@ -1528,6 +1593,9 @@ impl OmniRaySurface {
         self.file_search_gen.fetch_add(1, Ordering::Relaxed);
         *self.last_file_query.borrow_mut() = None;
         self.file_results.borrow_mut().clear();
+        self.proc_refresh_gen.fetch_add(1, Ordering::Relaxed);
+        self.proc_snapshot_at.set(None);
+        self.proc_results.borrow_mut().clear();
         animate_revealer_close(&self.revealer, 120, reduced_motion, &self.anim_gen);
     }
 
@@ -1724,6 +1792,9 @@ impl OmniRaySurface {
         self.file_search_gen.fetch_add(1, Ordering::Relaxed);
         *self.last_file_query.borrow_mut() = None;
         self.file_results.borrow_mut().clear();
+        self.proc_refresh_gen.fetch_add(1, Ordering::Relaxed);
+        self.proc_snapshot_at.set(None);
+        self.proc_results.borrow_mut().clear();
         *self.snippets_cache.borrow_mut() = None;
         *self.latest_clipboard_text.borrow_mut() = None;
         self.tex_cache.borrow_mut().entries.clear();
@@ -1920,6 +1991,89 @@ impl OmniRaySurface {
             self.file_results.borrow_mut().clear();
         }
 
+        if prefix == PowerPrefix::Process {
+            let stale = self
+                .proc_snapshot_at
+                .get()
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
+            if stale {
+                let this_gen = self.proc_refresh_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                let gen_arc = Arc::clone(&self.proc_refresh_gen);
+                let proc_rc = Rc::clone(&self.proc_results);
+                let at_rc = Rc::clone(&self.proc_snapshot_at);
+                let lb_rc = self.listbox.clone();
+                let items_rc = Rc::clone(&self.items);
+                let prev_rc = self.preview_box.clone();
+                let loc_rc = Rc::clone(&self.locale);
+                let tex_rc = Rc::clone(&self.tex_cache);
+                let icons_rc = Rc::clone(&self.app_icon_cache);
+                let entry_rc = self.search_entry.clone();
+                let mode_rc = Rc::clone(&self.mode);
+                let rail_rc = Rc::clone(&self.current_rail_style);
+                let armed_rc = Rc::clone(&self.sigkill_armed_pid);
+                let ctx_base = self.preview_ctx_base.clone();
+                let tx_c = self.ui_tx.clone();
+                let apps_empty: Vec<DesktopAppEntry> = Vec::new();
+                glib::spawn_future_local(async move {
+                    let snapshot = gio::spawn_blocking(|| list_user_processes("", usize::MAX))
+                        .await
+                        .unwrap_or_default();
+                    if gen_arc.load(Ordering::Relaxed) != this_gen {
+                        return;
+                    }
+                    at_rc.set(Some(Instant::now()));
+                    *proc_rc.borrow_mut() = snapshot;
+                    let raw_q = entry_rc.text();
+                    let trimmed_q = raw_q.trim();
+                    let cur_mode = effective_omni_mode(mode_rc.get(), trimmed_q);
+                    if detect_power_prefix(cur_mode, trimmed_q) != PowerPrefix::Process {
+                        return;
+                    }
+                    let proc_q = trimmed_q.trim_start_matches('!').trim();
+                    let next_items: Vec<OmniItem> = {
+                        let cached = proc_rc.borrow();
+                        filter_cached_user_processes(&cached, proc_q, MAX_DISPLAY_RESULTS)
+                            .into_iter()
+                            .map(OmniItem::Process)
+                            .collect()
+                    };
+                    let l = loc_rc.get();
+                    let app_icons = icons_rc.borrow();
+                    populate_omni_listbox(
+                        &lb_rc,
+                        &next_items,
+                        &apps_empty,
+                        &app_icons,
+                        l,
+                        now_epoch_ms(),
+                        armed_rc.get(),
+                        &tx_c,
+                    );
+                    *items_rc.borrow_mut() = next_items;
+                    if let Some(first_row) = lb_rc.row_at_index(0) {
+                        lb_rc.select_row(Some(&first_row));
+                    }
+                    let mut ctx = ctx_base;
+                    ctx.current_rail_style = rail_rc.get();
+                    ctx.sigkill_armed_pid = armed_rc.get();
+                    let borrowed = items_rc.borrow();
+                    render_preview_pane(
+                        &prev_rc,
+                        borrowed.first(),
+                        None,
+                        None,
+                        cur_mode,
+                        trimmed_q.is_empty(),
+                        l,
+                        &tex_rc,
+                        &app_icons,
+                        &tx_c,
+                        &ctx,
+                    );
+                });
+            }
+        }
+
         let clip_cat = self.clip_category.get();
         let chrome_key = (active_mode, prefix, clip_cat, loc, gap);
         if *self.last_ui_chrome_key.borrow() != Some(chrome_key) {
@@ -2062,20 +2216,23 @@ impl OmniRaySurface {
         let snippets_borrow = self.snippets_cache.borrow();
         let snippets_slice = snippets_borrow.as_deref().unwrap_or(&[]);
         let file_borrow = self.file_results.borrow();
+        let proc_borrow = self.proc_results.borrow();
         let clip_cache_borrow = self.clip_summaries_cache.borrow();
         let cached_clip_slice = clip_cache_borrow
             .as_ref()
             .map(|(_, rows)| rows.as_slice());
-        let next_items = build_omni_items_with_clip_filter(
+        let next_items = build_omni_items_with_all(
             model,
             active_mode,
             q_str,
             snippets_slice,
             &file_borrow,
+            &proc_borrow,
             clip_cat,
             cached_clip_slice,
         );
         drop(clip_cache_borrow);
+        drop(proc_borrow);
         drop(file_borrow);
         drop(snippets_borrow);
         self.schedule_lazy_icons_for_items(&next_items);

@@ -854,6 +854,7 @@ pub async fn restart_fcitx5() -> Result<Option<u32>, SystemOpsError> {
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
+                .kill_on_drop(true)
                 .status(),
         )
         .await
@@ -867,6 +868,7 @@ pub async fn restart_fcitx5() -> Result<Option<u32>, SystemOpsError> {
                 Command::new("systemctl")
                     .args(["--user", "restart", "fcitx5.service"])
                     .stdin(Stdio::null())
+                    .kill_on_drop(true)
                     .output(),
             )
             .await
@@ -977,6 +979,7 @@ impl ExtendedMimeRole {
 pub fn validate_desktop_entry_id(desktop_id: &str) -> Result<String, SystemOpsError> {
     let trimmed = desktop_id.trim();
     if trimmed.is_empty()
+        || trimmed.starts_with('-')
         || trimmed.len() > 255
         || !trimmed.ends_with(".desktop")
         || trimmed.contains(['/', '\\', '\0'])
@@ -1023,6 +1026,7 @@ pub async fn query_extended_default_apps() -> HashMap<ExtendedMimeRole, Option<S
                 Command::new("xdg-mime")
                     .args(["query", "default", primary_mime])
                     .stdin(Stdio::null())
+                    .kill_on_drop(true)
                     .output(),
             )
             .await
@@ -1058,6 +1062,7 @@ pub async fn set_extended_default_app(
         Command::new("xdg-mime")
             .args(&args)
             .stdin(Stdio::null())
+            .kill_on_drop(true)
             .output(),
     )
     .await

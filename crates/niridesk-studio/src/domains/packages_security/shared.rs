@@ -89,6 +89,8 @@ pub(super) struct DomainSyncHooks {
     pub refresh_inventory_ui: ReportHook,
     pub refresh_ports_rules: VoidHook,
     pub refresh_live_containers_ui: VoidHook,
+    pub refresh_aur_onboarding_ui: VoidHook,
+    pub refresh_deprecated_migration_ui: VoidHook,
 }
 
 impl DomainSyncHooks {
@@ -101,6 +103,8 @@ impl DomainSyncHooks {
             refresh_inventory_ui: Rc::new(RefCell::new(None)),
             refresh_ports_rules: Rc::new(RefCell::new(None)),
             refresh_live_containers_ui: Rc::new(RefCell::new(None)),
+            refresh_aur_onboarding_ui: Rc::new(RefCell::new(None)),
+            refresh_deprecated_migration_ui: Rc::new(RefCell::new(None)),
         }
     }
 
@@ -141,6 +145,20 @@ impl DomainSyncHooks {
 
     pub fn trigger_live_containers(&self) {
         let cb = self.refresh_live_containers_ui.borrow().clone();
+        if let Some(f) = cb {
+            f();
+        }
+    }
+
+    pub fn trigger_aur_onboarding(&self) {
+        let cb = self.refresh_aur_onboarding_ui.borrow().clone();
+        if let Some(f) = cb {
+            f();
+        }
+    }
+
+    pub fn trigger_deprecated_migration(&self) {
+        let cb = self.refresh_deprecated_migration_ui.borrow().clone();
         if let Some(f) = cb {
             f();
         }
@@ -317,6 +335,8 @@ pub(super) fn sync_after_package_mutation(
             hooks_done.trigger_repo();
             hooks_done.trigger_inventory(rep, clear_pending_updates);
             hooks_done.trigger_browser();
+            hooks_done.trigger_aur_onboarding();
+            hooks_done.trigger_deprecated_migration();
         },
     );
 }
@@ -432,6 +452,7 @@ pub(super) fn spawn_terminal_command_with_refresh(
                 if let Some(lbl) = lbl_spawn.as_ref().and_then(|w| w.upgrade()) {
                     lbl.set_text(&msg);
                 }
+                hooks_done.trigger_deprecated_migration();
                 coord_spawn.toast(&msg);
             }
         },

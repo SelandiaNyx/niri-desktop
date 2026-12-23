@@ -89,7 +89,7 @@ pub const STUDIO_DOMAINS: [StudioDomainDescriptor; 11] = [
         icon_name: "applications-graphics-symbolic",
         title_zh: "外观与主题",
         title_en: "Appearance",
-        subtitle_zh: "几何原型、十八款配色与四向停靠",
+        subtitle_zh: "几何原型、十九款配色与四向停靠",
         subtitle_en: "Archetypes, 18 presets, and dock edge",
     },
     StudioDomainDescriptor {

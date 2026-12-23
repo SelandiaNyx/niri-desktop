@@ -323,11 +323,7 @@ pub fn build_mpvpaper_args_with_playback(
     ipc_socket: Option<&Path>,
     finite_playback: bool,
 ) -> Vec<String> {
-    let hwdec = if prefs.hwdec.trim().is_empty() {
-        "auto"
-    } else {
-        prefs.hwdec.trim()
-    };
+    let hwdec = prefs.sanitized_hwdec();
     let mute_flag = if muted_now { "yes" } else { "no" };
     let loop_flag = if finite_playback { "no" } else { "inf" };
     let keep_open_flag = if finite_playback { "yes" } else { "no" };

@@ -43,6 +43,7 @@ use crate::system_ops::{
 
 const SCX_ROOT_DIR: &str = "/sys/kernel/sched_ext";
 const ETC_DEFAULT_SCX_PATH: &str = "/etc/default/scx";
+const ETC_SCX_LOADER_CONFIG_PATH: &str = "/etc/scx_loader/config.toml";
 const CPU_SYSFS_ROOT: &str = "/sys/devices/system/cpu";
 const PCI_SYSFS_ROOT: &str = "/sys/bus/pci/devices";
 const VULKAN_ICD_DIR: &str = "/usr/share/vulkan/icd.d";
@@ -60,13 +61,59 @@ const SUBPROCESS_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const REBAR_BAR_THRESHOLD_BYTES: u64 = 256 * 1024 * 1024;
 const IORESOURCE_MEM: u64 = 0x0000_0200;
 
-const CPU_GOVERNOR_PKEXEC_SCRIPT: &str =
-    "for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do if [ -w \"$f\" ]; then printf \"%s\" \"$1\" > \"$f\"; fi; done";
-const CPU_EPP_PKEXEC_SCRIPT: &str =
-    "for f in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do if [ -w \"$f\" ]; then printf \"%s\" \"$1\" > \"$f\"; fi; done";
-const CPU_POWERSAVE_THEN_EPP_PKEXEC_SCRIPT: &str =
-    "for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do if [ -w \"$f\" ]; then printf \"powersave\" > \"$f\"; fi; done; for f in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do if [ -w \"$f\" ]; then printf \"%s\" \"$1\" > \"$f\"; fi; done";
+const CPU_GOVERNOR_PKEXEC_SCRIPT: &str = "\
+written=0; \
+for f in /sys/devices/system/cpu/cpufreq/policy*/scaling_governor; do \
+  if [ -e \"$f\" ] && [ -w \"$f\" ] && printf \"%s\" \"$1\" > \"$f\"; then written=$((written + 1)); fi; \
+done; \
+if [ \"$written\" -eq 0 ]; then \
+  for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do \
+    if [ -e \"$f\" ] && [ -w \"$f\" ] && printf \"%s\" \"$1\" > \"$f\"; then written=$((written + 1)); fi; \
+  done; \
+fi; \
+[ \"$written\" -gt 0 ] || { echo \"no writable cpufreq scaling_governor nodes\" >&2; exit 1; }";
+const CPU_EPP_PKEXEC_SCRIPT: &str = "\
+written=0; \
+for f in /sys/devices/system/cpu/cpufreq/policy*/energy_performance_preference; do \
+  if [ -e \"$f\" ] && [ -w \"$f\" ] && printf \"%s\" \"$1\" > \"$f\"; then written=$((written + 1)); fi; \
+done; \
+if [ \"$written\" -eq 0 ]; then \
+  for f in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do \
+    if [ -e \"$f\" ] && [ -w \"$f\" ] && printf \"%s\" \"$1\" > \"$f\"; then written=$((written + 1)); fi; \
+  done; \
+fi; \
+[ \"$written\" -gt 0 ] || { echo \"no writable cpufreq energy_performance_preference nodes\" >&2; exit 1; }";
+const CPU_POWERSAVE_THEN_EPP_PKEXEC_SCRIPT: &str = "\
+gw=0; ew=0; \
+for f in /sys/devices/system/cpu/cpufreq/policy*/scaling_governor; do \
+  if [ -e \"$f\" ] && [ -w \"$f\" ] && printf \"powersave\" > \"$f\"; then gw=$((gw + 1)); fi; \
+done; \
+if [ \"$gw\" -eq 0 ]; then \
+  for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do \
+    if [ -e \"$f\" ] && [ -w \"$f\" ] && printf \"powersave\" > \"$f\"; then gw=$((gw + 1)); fi; \
+  done; \
+fi; \
+for f in /sys/devices/system/cpu/cpufreq/policy*/energy_performance_preference; do \
+  if [ -e \"$f\" ] && [ -w \"$f\" ] && printf \"%s\" \"$1\" > \"$f\"; then ew=$((ew + 1)); fi; \
+done; \
+if [ \"$ew\" -eq 0 ]; then \
+  for f in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do \
+    if [ -e \"$f\" ] && [ -w \"$f\" ] && printf \"%s\" \"$1\" > \"$f\"; then ew=$((ew + 1)); fi; \
+  done; \
+fi; \
+[ \"$gw\" -gt 0 ] && [ \"$ew\" -gt 0 ] || { echo \"no writable cpufreq governor/EPP nodes\" >&2; exit 1; }";
 const CPU_TURBO_PKEXEC_SCRIPT: &str = "printf \"%s\" \"$1\" > \"$2\"";
+// Back up `/etc/scx_loader/config.toml` and remember prior unit enablement for `scx_loader.service`.
+const SCX_LOADER_SWITCH_PKEXEC_SCRIPT: &str = "\
+orig=\"\"; if [ -f /etc/scx_loader/config.toml ]; then orig=$(mktemp); cp -p /etc/scx_loader/config.toml \"$orig\"; fi; \
+was_en=0; if systemctl is-enabled --quiet scx_loader.service 2>/dev/null; then was_en=1; fi; \
+cleanup() { rm -f \"$orig\"; }; trap cleanup EXIT; \
+install -Dm0644 \"$1\" /etc/scx_loader/config.toml; \
+if ! systemctl enable --now scx_loader.service || ! systemctl restart scx_loader.service; then \
+  if [ -n \"$orig\" ]; then install -Dm0644 \"$orig\" /etc/scx_loader/config.toml; else rm -f /etc/scx_loader/config.toml; fi; \
+  if [ \"$was_en\" -eq 0 ]; then systemctl disable --now scx_loader.service 2>/dev/null || true; fi; \
+  exit 1; \
+fi";
 // Back up `/etc/default/scx` and remember prior unit enablement so failures roll back cleanly.
 const SCX_SWITCH_PKEXEC_SCRIPT: &str = "\
 orig=\"\"; if [ -f /etc/default/scx ]; then orig=$(mktemp); cp -p /etc/default/scx \"$orig\"; fi; \
@@ -455,6 +502,32 @@ pub fn render_etc_default_scx(existing: &str, choice: ScxSchedulerChoice) -> Str
     out
 }
 
+/// Render `/etc/scx_loader/config.toml` setting `default_sched = "<bin>"` while preserving other keys.
+pub fn render_scx_loader_toml(existing: &str, choice: ScxSchedulerChoice) -> String {
+    let Some(bin) = choice.binary_name() else {
+        return existing.to_string();
+    };
+    let mut lines: Vec<String> = existing.lines().map(ToOwned::to_owned).collect();
+    let mut replaced = false;
+    for line in &mut lines {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('#')
+            && let Some((k, _)) = trimmed.split_once('=')
+            && k.trim() == "default_sched"
+        {
+            *line = format!("default_sched = \"{bin}\"");
+            replaced = true;
+            break;
+        }
+    }
+    if !replaced {
+        lines.insert(0, format!("default_sched = \"{bin}\""));
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
 /// Build validated `pkexec` argv for switching the live `sched_ext` scheduler or reverting to EEVDF.
 pub fn build_scx_switch_polkit_args(
     staged_scx_path: Option<&Path>,
@@ -476,9 +549,18 @@ pub fn build_scx_switch_polkit_args(
     }
 
     let staged = staged_scx_path.ok_or_else(|| {
-        SystemOpsError::Validation("staged /etc/default/scx file path is required".into())
+        SystemOpsError::Validation("staged scx configuration file path is required".into())
     })?;
     validate_staged_polkit_file(staged)?;
+    if service_unit == "scx_loader.service" {
+        return Ok(vec![
+            "/usr/bin/sh".to_string(),
+            "-euc".to_string(),
+            SCX_LOADER_SWITCH_PKEXEC_SCRIPT.to_string(),
+            "niridesk-scx-loader-switch".to_string(),
+            staged.to_string_lossy().into_owned(),
+        ]);
+    }
     Ok(vec![
         "/usr/bin/sh".to_string(),
         "-euc".to_string(),
@@ -549,16 +631,29 @@ pub fn switch_scx_scheduler_via_polkit(choice: ScxSchedulerChoice) -> Result<(),
             ));
         }
 
-        let scx_conf_path = Path::new(ETC_DEFAULT_SCX_PATH);
-        let existing = fs::read_to_string(scx_conf_path).unwrap_or_else(|_| {
-            "# Configuration for scx.service\n".to_string()
-        });
-        let rendered = render_etc_default_scx(&existing, choice);
-        backup_etc_file_if_readable(scx_conf_path, "etc.scx")?;
-
-        let staged = write_staged_polkit_file(rendered.as_bytes())?;
-        let args = build_scx_switch_polkit_args(Some(&staged.file_path), choice, service_unit)?;
+        let (staged, args) = if service_unit == "scx_loader.service" {
+            let loader_path = Path::new(ETC_SCX_LOADER_CONFIG_PATH);
+            let existing = fs::read_to_string(loader_path).unwrap_or_else(|_| {
+                "# Configuration for scx_loader.service\ndefault_mode = \"Auto\"\n".to_string()
+            });
+            let rendered = render_scx_loader_toml(&existing, choice);
+            backup_etc_file_if_readable(loader_path, "etc.scx_loader")?;
+            let staged = write_staged_polkit_file(rendered.as_bytes())?;
+            let args = build_scx_switch_polkit_args(Some(&staged.file_path), choice, service_unit)?;
+            (staged, args)
+        } else {
+            let scx_conf_path = Path::new(ETC_DEFAULT_SCX_PATH);
+            let existing = fs::read_to_string(scx_conf_path).unwrap_or_else(|_| {
+                "# Configuration for scx.service\n".to_string()
+            });
+            let rendered = render_etc_default_scx(&existing, choice);
+            backup_etc_file_if_readable(scx_conf_path, "etc.scx")?;
+            let staged = write_staged_polkit_file(rendered.as_bytes())?;
+            let args = build_scx_switch_polkit_args(Some(&staged.file_path), choice, service_unit)?;
+            (staged, args)
+        };
         let _ = run_pkexec_sync(&args)?;
+        drop(staged);
 
         if !wait_for_scx_transition_in(Path::new(SCX_ROOT_DIR), choice, Duration::from_secs(6)) {
             let active = run_command_timeout(
@@ -1713,6 +1808,11 @@ pub fn set_default_kernel_via_polkit(kernel_id: &str) -> Result<(), SystemOpsErr
                 return Err(SystemOpsError::CommandFailed(
                     "bootctl is unavailable to set systemd-boot default entry".into(),
                 ));
+            }
+            if clean_id.starts_with("vmlinuz-") {
+                return Err(SystemOpsError::Validation(format!(
+                    "'{clean_id}' is a kernel filename, not a readable systemd-boot loader entry ID (run with readable /boot/loader/entries or use bootctl set-default <entry.conf>)"
+                )));
             }
             let args = vec![
                 "bootctl".to_string(),

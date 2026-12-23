@@ -90,10 +90,20 @@ jobs:
           ver="${{ steps.meta.outputs.version }}"
           stage="dist/niridesk-${ver}-x86_64"
           mkdir -p "$stage/bin" "$stage/share/niridesk" "$stage/lib/systemd/user/niri.service.d" \
-                   "$stage/lib/udev/rules.d" "$stage/lib/tmpfiles.d"
+                   "$stage/lib/udev/rules.d" "$stage/lib/tmpfiles.d" \
+                   "$stage/share/licenses/niridesk" \
+                   "$stage/share/bash-completion/completions" \
+                   "$stage/share/fish/vendor_completions.d" \
+                   "$stage/share/zsh/site-functions"
           for bin in niridesk-shell niridesk-studio niridesk-ctl niridesk-lock niridesk-wallpaperd niridesk-stage niridesk-greeter niridesk-capture niridesk-rgb; do
             install -Dm0755 "target/release/$bin" "$stage/bin/$bin"
           done
+          ./target/release/niridesk-ctl completions bash > "$stage/share/bash-completion/completions/niridesk-ctl"
+          ./target/release/niridesk-ctl completions fish > "$stage/share/fish/vendor_completions.d/niridesk-ctl.fish"
+          ./target/release/niridesk-ctl completions zsh > "$stage/share/zsh/site-functions/_niridesk-ctl"
+          if [[ -f LICENSE ]]; then
+            install -Dm0644 LICENSE "$stage/share/licenses/niridesk/LICENSE"
+          fi
           sed 's|@BIN_DIR@|/usr/bin|g' systemd/niridesk-shell.service.in \
             > "$stage/lib/systemd/user/niridesk-shell.service"
           install -Dm0644 systemd/niridesk-niri.target "$stage/lib/systemd/user/niridesk-niri.target"
@@ -118,7 +128,7 @@ jobs:
           rm -rf "$work"
           mkdir -p "$work"
           cp packaging/aur/niridesk-bin/PKGBUILD "$work/PKGBUILD"
-          cp packaging/arch/niridesk/niridesk.install "$work/niridesk.install"
+          cp packaging/aur/niridesk-bin/niridesk.install "$work/niridesk.install"
           cp "release-artifacts/niridesk-${ver}-x86_64.tar.zst" "$work/"
           sha="$(awk '{print $1}' release-artifacts/SHA256SUMS)"
           sed -i "s|^pkgver=.*|pkgver=${ver//-/_}|" "$work/PKGBUILD"
@@ -129,29 +139,43 @@ jobs:
           mkdir -p pacman-repo/x86_64
           cp "$work"/*.pkg.tar.zst release-artifacts/
           cp "$work"/*.pkg.tar.zst pacman-repo/x86_64/
-          repo-add pacman-repo/x86_64/niridesk.db.tar.zst pacman-repo/x86_64/*.pkg.tar.zst
           (cd release-artifacts && sha256sum *.tar.zst > SHA256SUMS)
 
-      - name: Optional GPG signing (runs only when GPG_PRIVATE_KEY secret is configured)
+      - name: Build pacman repo database & optional GPG signatures
         env:
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
-          if [[ -z "${GPG_PRIVATE_KEY}" ]]; then
+          if [[ -n "${GPG_PRIVATE_KEY}" ]]; then
+            export GNUPGHOME=/tmp/niridesk-gnupg
+            mkdir -p "$GNUPGHOME" && chmod 700 "$GNUPGHOME"
+            printf '%s\n' "${GPG_PRIVATE_KEY}" | gpg --batch --import
+            sign_bin() {
+              if [[ -n "${GPG_PASSPHRASE}" ]]; then
+                printf '%s' "${GPG_PASSPHRASE}" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --detach-sign "$1"
+              else
+                gpg --batch --yes --detach-sign "$1"
+              fi
+            }
+            sign_armor() {
+              if [[ -n "${GPG_PASSPHRASE}" ]]; then
+                printf '%s' "${GPG_PASSPHRASE}" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --detach-sign --armor "$1"
+              else
+                gpg --batch --yes --detach-sign --armor "$1"
+              fi
+            }
+            # Sign package files in binary (.sig) format BEFORE repo-add so %PGPSIG% is embedded.
+            for f in pacman-repo/x86_64/*.pkg.tar.zst; do
+              [[ -f "$f" ]] && sign_bin "$f"
+            done
+            repo-add -s pacman-repo/x86_64/niridesk.db.tar.zst pacman-repo/x86_64/*.pkg.tar.zst
+            for f in release-artifacts/*.tar.zst release-artifacts/SHA256SUMS; do
+              [[ -f "$f" ]] && sign_armor "$f"
+            done
+          else
+            repo-add pacman-repo/x86_64/niridesk.db.tar.zst pacman-repo/x86_64/*.pkg.tar.zst
             echo "[INFO] GPG_PRIVATE_KEY secret not configured; skipping detached GPG signatures."
-            exit 0
           fi
-          export GNUPGHOME=/tmp/niridesk-gnupg
-          mkdir -p "$GNUPGHOME" && chmod 700 "$GNUPGHOME"
-          printf '%s\n' "${GPG_PRIVATE_KEY}" | gpg --batch --import
-          for f in release-artifacts/*.tar.zst release-artifacts/SHA256SUMS pacman-repo/x86_64/*.pkg.tar.zst pacman-repo/x86_64/niridesk.db.tar.zst; do
-            [[ -f "$f" ]] || continue
-            if [[ -n "${GPG_PASSPHRASE}" ]]; then
-              printf '%s' "${GPG_PASSPHRASE}" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --detach-sign --armor "$f"
-            else
-              gpg --batch --yes --detach-sign --armor "$f"
-            fi
-          done
 
       - name: Upload workflow build artifacts
         uses: actions/upload-artifact@v6

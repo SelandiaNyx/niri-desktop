@@ -260,6 +260,7 @@ pub fn resolve_dynamic_theme_colors(
         seed,
         variant,
         color_mode,
+        niridesk_design::tokens::EyeCareMode::Comfort,
         CornerProfile::SoftTactile,
         safe_nudge,
         safe_scale,

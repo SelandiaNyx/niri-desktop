@@ -161,10 +161,25 @@ pub async fn control_systemd_unit(
         Duration::from_secs(60)
     };
 
+    if !user_scope {
+        let label = format!("systemctl {} {unit}", action.as_cli_verb());
+        return match crate::polkit::run_pkexec_strict_async(&args, timeout, &label).await {
+            Ok(_) => Ok(()),
+            Err(crate::polkit::PkexecError::Dismissed) => Err(SystemOpsError::PermissionDenied(
+                "Polkit authentication cancelled or dismissed".into(),
+            )),
+            Err(crate::polkit::PkexecError::NotFound) => Err(SystemOpsError::CommandFailed(
+                "pkexec is not available in PATH for privileged system unit control".into(),
+            )),
+            Err(err) => Err(SystemOpsError::CommandFailed(err.to_string())),
+        };
+    }
+
     let mut cmd = Command::new(program);
     cmd.args(&args)
         .env("LC_ALL", "C")
-        .stdin(Stdio::null());
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
 
     let out = tokio::time::timeout(timeout, cmd.output())
         .await
@@ -178,11 +193,6 @@ pub async fn control_systemd_unit(
 
     if !out.status.success() {
         let code = out.status.code().unwrap_or(-1);
-        if !user_scope && matches!(code, 126 | 127) {
-            return Err(SystemOpsError::PermissionDenied(
-                "Polkit authentication cancelled or dismissed".into(),
-            ));
-        }
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
         let detail = if !stderr.is_empty() {
@@ -265,7 +275,8 @@ pub async fn list_systemd_unit_enablement(user_scope: bool) -> HashMap<String, S
         "--output=json",
     ])
     .env("LC_ALL", "C")
-    .stdin(Stdio::null());
+    .stdin(Stdio::null())
+    .kill_on_drop(true);
 
     let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(5), cmd.output()).await else {
         return HashMap::new();
@@ -316,7 +327,8 @@ pub async fn inspect_systemd_unit_definition(
     }
     cmd.args(["cat", "--no-pager", unit])
         .env("LC_ALL", "C")
-        .stdin(Stdio::null());
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
 
     let out = tokio::time::timeout(Duration::from_secs(4), cmd.output())
         .await

@@ -858,7 +858,7 @@ pub fn decode_proc_net_endpoint(raw: &str, is_v6: bool) -> Option<String> {
     let (addr_hex, port_hex) = raw.trim().split_once(':')?;
     let port = u16::from_str_radix(port_hex, 16).ok()?;
     if is_v6 {
-        if addr_hex.len() != 32 {
+        if addr_hex.len() != 32 || !addr_hex.is_ascii() {
             return None;
         }
         let mut bytes = [0_u8; 16];

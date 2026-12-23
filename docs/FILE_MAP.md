@@ -135,7 +135,7 @@
      - `daemon/mod.rs`：`ShellCoordinator` 结构体、表面组装 (`build`)、状态谓词及向后兼容 `pub use` 重导出门面。
      - `daemon/surfaces_lifecycle.rs`：Layer-Shell 表面呈现/退役、`KeyboardMode` 双缓冲合并、**帧时钟感知延迟 offscreen unmap**（`surface_is_frame_preparing` / `surface_has_incomplete_frame` / `pending_unmaps` 防止 Wayland 帧准备期销毁 swapchain 死锁）、next-idle `wl_region` 点击穿透掩码与 **策略感知空闲浮层 `WidgetExt::unrealize` + `malloc_trim(0)` 显存/堆回收**、同级浮层互斥、Niri 感知 Studio `Mod+I` 及 `open_studio_card` 深跳转聚焦生命周期、显示器热插拔重绑与合成器模糊同步。
      - `daemon/stage_rail_bridge.rs`：**Phase 2 Milestone 3 Stage 光学侧栏桥接器**：构造去重元数据快照 `StageRailState`（含 FNV-1a Hash-only SNI 托盘项及 `media_present` / 1% 量化 `media_progress_permille` / `media_island_open` 灵动岛状态，绝不携带像素数组）、按需处理 `StageEvent::NeedTrayIcon` 渲染物理 HiDPI 直通 RGBA8 图标并下发 `UploadTrayIcon`、穷尽分发 19 项 `StageRailAction`（含托盘独立 `DBusMenu` 弹出与灵动岛 `ToggleMediaIsland`/`HoverMediaIsland`）、以及实现 `StageUiResidencePolicy`（`BalancedResident` / `EcoOnDemand` 30s 空闲深度回收 / `UltraLowLatency`）。
-     - `daemon/theme_engine.rs`：惰性有界 `LRU(2)` `GtkCssProvider` 缓存（取消启动期 36 份预解析）、实时主题/护眼/圆角/停靠边/语言/舞台驻留策略热切换、`appearance.json`/`language.json` 持久化与 16ms 延迟展示层 CSS 级联清理。
+     - `daemon/theme_engine.rs`：惰性有界 `LRU(2)` `GtkCssProvider` 缓存（取消启动期 38 份预解析）、实时主题/护眼/圆角/停靠边/语言/舞台驻留策略热切换、`appearance.json`/`language.json` 持久化与 16ms 延迟展示层 CSS 级联清理。
      - `daemon/domain_pipelines.rs`：剪贴板 SQLite WAL 写入与启动、SwayNC 规则评估与 D-Bus 通知同步、混合壁纸 `650ms` 交接、录屏/OCR 反馈及 AI 多轮流式管道。
      - `daemon/ui_events.rs`：GTK4 主线程 `UiEvent` 总分发器（面板切换、PipeWire/亮度/夜览、Wi-Fi/蓝牙/无线电量、SNI 托盘、Polkit/电源动作、`OpenStudioCard` 深跳转及后台快照同步）。
      - `daemon/ipc_dispatch.rs`：Unix Socket `DaemonRequest` -> `DaemonResponse` 调度器（含 `DaemonRequest::OpenStudioCard` 校验与分发）与实时 GTK4 `MonkeyProbe` 压测执行器。
@@ -148,7 +148,7 @@
      - `mpris_shared.rs`：Quick Deck 与 Dynamic Island 共享的 MPRIS 2.0 媒体辅助模块（有界 `LRU(4)` `AlbumArtCache`、本地路径安全校验、专辑封面解码与 `MM:SS` / `H:MM:SS` 时长格式化）。
      - `dynamic_island/` (**2 子模块**：`mod.rs`、`tests.rs`)：四向居中锚定 `Layer::Overlay` 可扩展灵动岛表面（`niridesk-island`，`368px`）：点击/悬停展开与 `550ms` 悬停转固定防误关窗、`1 Hz` 仅在映射且播放期激活的进度滴答与交互拖拽条、多播放器切换、**播放中 `±15s` 快退/快进 vs 暂停/播完后上一首/下一首状态自适应三键**，以及 `Space`/`←`/`→`/`Esc` 键盘控制与失焦自动收起。
      - `ai_drawer/` (**5 子模块**：`mod.rs`、`settings_panel.rs`、`chat_view.rs`、`context_chips.rs`、`tests.rs`)：AI 助手侧栏 2.0（提示词芯片、代码块复制胶囊、33ms 流式气泡、`gio::spawn_blocking` 离主线程零 PII 硬件诊断上下文芯片）。
-     - `omniray/` (**6 子模块**：`mod.rs`、`commands_catalog.rs` [**21 项即时 OS 动作含 5 项桌面模式直切 + 93 项 Studio 设置项**]、`query_engine.rs` [`:` `;` `.` `!` 前缀与模糊窗口 `Ctrl+W` 关闭]、`power_modes.rs` [有界异步 `$HOME` 文件快跳与 UID 过滤 `/proc` 进程管理]、`clipboard_ops.rs` [剪贴板 2.0 `Ctrl+P` 固定、分类过滤、异步内联 `tesseract` 图片 OCR 与安全本地粘贴转换]、`list_rendering.rs`)。
+     - `omniray/` (**6 子模块**：`mod.rs`、`commands_catalog.rs` [**21 项即时 OS 动作含 5 项桌面模式直切 + 96 项 Studio 设置项**]、`query_engine.rs` [`:` `;` `.` `!` 前缀与模糊窗口 `Ctrl+W` 关闭]、`power_modes.rs` [有界异步 `$HOME` 文件快跳与 UID 过滤 `/proc` 进程管理]、`clipboard_ops.rs` [剪贴板 2.0 `Ctrl+P` 固定、分类过滤、异步内联 `tesseract` 图片 OCR 与安全本地粘贴转换]、`list_rendering.rs`)。
      - `notifications/` (**6 子模块**：`mod.rs` [加载全量 `500` 条可滚历史消除“越删越多”，升级堆叠应用分组头/计数胶囊/`.nd-stack-peek-{1,2}` 叠片与展开导轨]、`calendar_panel.rs` [中国农历/节气/节日 + `周条/月历` 切换 + 内联 `HH:MM` SQLite 提醒与 15s 自动提醒派发]、`grouping.rs`、`otp_extract.rs`、`dnd_schedule.rs`、`tests.rs`)。
      - `osd.rs`：零点击穿透 `0×0` 输入区域 `Micro-OSD`（含桌面模式切换 OSD、取色对比环与 `350ms` 退隐回收）。
      - `toast.rs`：瞬时桌面通知气泡（限宽/限行防绘制阻塞、`7.54ms` Stage 3 稳态）、2FA/OTP 复制胶囊与 `350ms` 退隐回收。

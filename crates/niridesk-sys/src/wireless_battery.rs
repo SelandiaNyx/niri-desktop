@@ -125,13 +125,15 @@ if systemctl is-active --quiet bluetooth.service; then \
 fi";
 // Scope udevadm triggers strictly to the managed VIDs instead of triggering every hidraw/usb device.
 const PERIPHERAL_UDEV_PKEXEC_SCRIPT: &str = "\
-install -Dm0644 \"$1\" /etc/udev/rules.d/65-niridesk-rgb.rules && \
-udevadm control --reload-rules && \
-udevadm trigger --subsystem-match=hidraw --attr-match=idVendor=0cf2 || true; \
-udevadm trigger --subsystem-match=hidraw --attr-match=idVendor=0416 || true; \
-udevadm trigger --subsystem-match=hidraw --attr-match=idVendor=1532 || true; \
-udevadm trigger --subsystem-match=usb --attr-match=idVendor=0cf2 || true; \
-udevadm trigger --subsystem-match=usb --attr-match=idVendor=0416 || true";
+set -eu; \
+install -Dm0644 \"$1\" /etc/udev/rules.d/65-niridesk-rgb.rules; \
+udevadm control --reload-rules; \
+udevadm trigger --action=change --subsystem-match=hidraw --property-match=ID_VENDOR_ID=0cf2 || true; \
+udevadm trigger --action=change --subsystem-match=hidraw --property-match=ID_VENDOR_ID=0416 || true; \
+udevadm trigger --action=change --subsystem-match=hidraw --property-match=ID_VENDOR_ID=1532 || true; \
+udevadm trigger --action=change --subsystem-match=usb --attr-match=idVendor=0cf2 || true; \
+udevadm trigger --action=change --subsystem-match=usb --attr-match=idVendor=0416 || true; \
+udevadm settle --timeout=3 || true";
 
 const UNIVERSAL_PERIPHERAL_UDEV_RULES: &str = "\
 # NiriDesk · Unprivileged active-seat access (`uaccess`) for motherboard ARGB,\n\
@@ -147,8 +149,9 @@ KERNEL==\"hidraw*\", SUBSYSTEM==\"hidraw\", ATTRS{idVendor}==\"0416\", ATTRS{idP
 SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", ATTR{idVendor}==\"0416\", ATTR{idProduct}==\"5021\", MODE=\"0660\", TAG+=\"uaccess\"\n\
 \n\
 # Razer USA, Ltd. (1532:*) mouse HID interface only (bInterfaceClass 03 / SubClass 01 / Protocol 02)\n\
+# Matches modalias on the single USB interface device (ATTRS across parent+grandparent never matches).\n\
 # Avoids exposing Razer keyboard/macro HID interfaces (Protocol 01) or raw usbfs to unprivileged apps.\n\
-KERNEL==\"hidraw*\", SUBSYSTEM==\"hidraw\", ATTRS{idVendor}==\"1532\", ATTRS{bInterfaceClass}==\"03\", ATTRS{bInterfaceSubClass}==\"01\", ATTRS{bInterfaceProtocol}==\"02\", MODE=\"0660\", TAG+=\"uaccess\"\n";
+KERNEL==\"hidraw*\", SUBSYSTEM==\"hidraw\", SUBSYSTEMS==\"usb\", ATTRS{modalias}==\"usb:v1532p*ic03isc01ip02*\", MODE=\"0660\", TAG+=\"uaccess\"\n";
 
 /// Sysfs `power_supply` directory prefixes that identify peripheral batteries even when a kernel
 /// driver omits `scope = Device`.
@@ -357,21 +360,24 @@ pub fn extract_embedded_mac(text: &str) -> Option<String> {
         return Some(format_mac_colon_upper(&direct));
     }
     let bytes = text.as_bytes();
-    // Look for 6 pairs of hex separated by `:`, `-`, or `_` (17 chars total).
+    // Scan raw ASCII byte windows (never slice `&str` at arbitrary offsets — prevents UTF-8 panics).
     if bytes.len() >= 17 {
         for start in 0..=bytes.len() - 17 {
-            let slice = &text[start..start + 17];
-            let sep = slice.as_bytes()[2];
+            let win = &bytes[start..start + 17];
+            let sep = win[2];
             if !matches!(sep, b':' | b'-' | b'_') {
                 continue;
             }
             let valid = (0..6).all(|idx| {
                 let off = idx * 3;
-                slice.as_bytes()[off].is_ascii_hexdigit()
-                    && slice.as_bytes()[off + 1].is_ascii_hexdigit()
-                    && (idx == 5 || slice.as_bytes()[off + 2] == sep)
+                win[off].is_ascii_hexdigit()
+                    && win[off + 1].is_ascii_hexdigit()
+                    && (idx == 5 || win[off + 2] == sep)
             });
-            if valid && let Some(hex12) = normalize_mac_key(slice) {
+            if valid
+                && let Ok(ascii_slice) = std::str::from_utf8(win)
+                && let Some(hex12) = normalize_mac_key(ascii_slice)
+            {
                 return Some(format_mac_colon_upper(&hex12));
             }
         }
@@ -2120,7 +2126,8 @@ pub fn probe_peripheral_udev_rule_installed_in(path: &Path) -> bool {
         let trimmed = line.trim();
         !trimmed.is_empty()
             && !trimmed.starts_with('#')
-            && trimmed.contains("ATTRS{idVendor}==\"1532\"")
+            && (trimmed.contains("ATTRS{modalias}==\"usb:v1532p*ic03isc01ip02*\"")
+                || trimmed.contains("ATTRS{idVendor}==\"1532\""))
     })
 }
 
@@ -2776,9 +2783,10 @@ AutoEnable=true
     #[test]
     fn renders_and_validates_universal_udev_rules_and_polkit_args() {
         let rendered = render_universal_peripheral_udev_rules();
-        // Verify exact Razer mouse-only interface scoping (avoids matching Razer keyboards/usbfs).
+        // Verify exact Razer mouse-only interface scoping via single-device modalias
+        // (ATTRS across parent+grandparent never matches; avoids keyboard/macro ip01 and raw usbfs).
         assert!(rendered.contains(
-            "KERNEL==\"hidraw*\", SUBSYSTEM==\"hidraw\", ATTRS{idVendor}==\"1532\", ATTRS{bInterfaceClass}==\"03\", ATTRS{bInterfaceSubClass}==\"01\", ATTRS{bInterfaceProtocol}==\"02\", MODE=\"0660\", TAG+=\"uaccess\""
+            "KERNEL==\"hidraw*\", SUBSYSTEM==\"hidraw\", SUBSYSTEMS==\"usb\", ATTRS{modalias}==\"usb:v1532p*ic03isc01ip02*\", MODE=\"0660\", TAG+=\"uaccess\""
         ));
         assert!(
             !rendered.contains("ATTR{idVendor}==\"1532\""),

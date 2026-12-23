@@ -1764,9 +1764,8 @@ button.nd-preview-pill-btn:active {{
   {press_scale}
 }}
 
-/* Surface 4: Recessed Miniature Terminal Preview Container */
+/* Surface 4: Recessed Miniature Terminal Preview Container (bg/padding owned by live preview CSS) */
 .nd-terminal-preview {{
-  background-color: var(--nd-sunken);
   color: var(--nd-ink);
   border: 1px solid var(--nd-border-strong);
   border-radius: {card_r}px;
@@ -1785,9 +1784,7 @@ button.nd-preview-pill-btn:active {{
 }}
 
 .nd-terminal-preview-body {{
-  background-color: transparent;
   color: var(--nd-ink);
-  padding: 10px 12px;
   font-family: "{mono}", "{cjk}", monospace;
   font-feature-settings: "tnum" 1, "zero" 1;
 }}

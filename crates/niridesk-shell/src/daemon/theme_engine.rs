@@ -99,10 +99,23 @@ pub struct CssCacheKey {
     pub opacity_bits: u32,
     pub font_scale_bits: u32,
     pub optical_frost_ring: bool,
+    pub ui_sans_family: String,
+    pub cjk_fallback_family: String,
+    pub display_family: String,
+    pub mono_family: String,
+    pub roles_hash: u64,
 }
 
 impl CssCacheKey {
     pub fn from_theme(theme: &niridesk_design::ResolvedTheme) -> Self {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        theme.roles.background.to_hex().hash(&mut h);
+        theme.roles.surface_card.to_hex().hash(&mut h);
+        theme.roles.accent.to_hex().hash(&mut h);
+        theme.roles.secondary.to_hex().hash(&mut h);
+        theme.roles.hairline.to_hex().hash(&mut h);
+        theme.roles.ink.to_hex().hash(&mut h);
         Self {
             preset_id: theme.preset_id.clone(),
             dark: theme.mode.is_dark(),
@@ -112,6 +125,11 @@ impl CssCacheKey {
             opacity_bits: theme.opacity_override.map_or(0, f32::to_bits),
             font_scale_bits: (theme.font_scale * 1000.0).round() as u32,
             optical_frost_ring: theme.optical_frost_ring,
+            ui_sans_family: theme.ui_sans_family.clone(),
+            cjk_fallback_family: theme.cjk_fallback_family.clone(),
+            display_family: theme.display_family.clone(),
+            mono_family: theme.mono_family.clone(),
+            roles_hash: h.finish(),
         }
     }
 }
@@ -1086,6 +1104,8 @@ impl ShellCoordinator {
                         dynamic_seed_hex: target_dynamic.then(|| target_seed.to_hex()),
                         dynamic_variant: target_dynamic
                             .then(|| target_variant.as_str().to_string()),
+                        hue_nudge_deg: stored_hue_nudge.unwrap_or(0.0),
+                        chroma_scale: stored_chroma_scale.unwrap_or(1.0),
                     },
                 )));
             }

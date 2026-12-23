@@ -499,7 +499,11 @@ impl StageGpuPipeline {
     }
 
     pub fn has_pending_pbo_readback(&self) -> bool {
-        self.pending_color_field_enqueue || self.pbo_in_flight.iter().any(|&f| f)
+        // Only treat `pending_color_field_enqueue` as active when blur pyramid is already fresh;
+        // if `blur_dirty` is still set (e.g. background surface unmapped/occluded), spinning at
+        // 4ms would burn 250 Hz idle CPU without ever making progress.
+        self.pbo_in_flight.iter().any(|&f| f)
+            || (self.pending_color_field_enqueue && !self.blur_dirty)
     }
 
     /// Return the latest harvested `[top, right, bottom, left]` edge luminance p95 in `0..=1000`.

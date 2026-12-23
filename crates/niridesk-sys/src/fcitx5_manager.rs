@@ -1017,7 +1017,22 @@ pub fn render_fcitx5_ui_config(existing: &str, cfg: &Fcitx5UiConfig) -> Result<S
     if !clean.font.is_empty() {
         updates.push(("Font", format_fcitx_font_value(&clean.font)));
     }
-    Ok(patch_ini_section_keys(existing, "", &updates))
+    let patched = patch_ini_section_keys(existing, "", &updates);
+    if clean.font.is_empty() {
+        let filtered: Vec<&str> = patched
+            .lines()
+            .filter(|l| {
+                let t = l.trim();
+                !t.starts_with("Font=") && !t.starts_with("Font ")
+            })
+            .collect();
+        let mut out = filtered.join("\n");
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        return Ok(out);
+    }
+    Ok(patched)
 }
 
 /// Parse `conf/pinyin.conf` and `conf/cloudpinyin.conf` into [`Fcitx5PinyinConfig`].
@@ -1114,7 +1129,15 @@ pub fn render_fcitx5_pinyin_configs(
         ("Prediction", format_fcitx_bool(clean.prediction_enabled).to_string()),
         ("EmojiEnabled", format_fcitx_bool(clean.emoji_enabled).to_string()),
     ];
-    let pinyin_out = patch_ini_section_keys(existing_pinyin, "", &pinyin_updates);
+    let pinyin_target_section = if existing_pinyin
+        .lines()
+        .any(|l| l.trim() == "[Pinyin]")
+    {
+        "Pinyin"
+    } else {
+        ""
+    };
+    let pinyin_out = patch_ini_section_keys(existing_pinyin, pinyin_target_section, &pinyin_updates);
     let cloud_updates = [("Backend", clean.cloud_backend)];
     let cloud_out = patch_ini_section_keys(existing_cloud, "", &cloud_updates);
     Ok((pinyin_out, cloud_out))
@@ -1317,24 +1340,42 @@ pub fn save_fcitx5_pinyin_config(cfg: &Fcitx5PinyinConfig) -> Result<(), SystemO
 
 /// Non-destructively insert, update, or remove the isolated NiriDesk Wayland IME block inside an
 /// Electron/Chromium `*-flags.conf` file while preserving every other user flag and comment.
+///
+/// If `# BEGIN` is present without a matching `# END`, refuses destructive stripping and keeps
+/// every user line intact.
 pub fn patch_electron_wayland_ime_flags_text(existing: &str, enabled: bool) -> String {
-    let mut kept_lines: Vec<&str> = Vec::new();
-    let mut inside_block = false;
+    let lines: Vec<&str> = existing.lines().collect();
+    let begin_idx = lines.iter().position(|l| l.trim() == ELECTRON_IME_BEGIN_MARKER);
+    let end_idx = begin_idx.and_then(|b| {
+        lines[b + 1..]
+            .iter()
+            .position(|l| l.trim() == ELECTRON_IME_END_MARKER)
+            .map(|rel| b + 1 + rel)
+    });
 
-    for line in existing.lines() {
-        let trimmed = line.trim();
-        if trimmed == ELECTRON_IME_BEGIN_MARKER {
-            inside_block = true;
-            continue;
+    let mut kept_lines: Vec<&str> = if let (Some(b), Some(e)) = (begin_idx, end_idx) {
+        lines
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| *idx < b || *idx > e)
+            .map(|(_, l)| *l)
+            .collect()
+    } else if begin_idx.is_some() {
+        // Unbalanced BEGIN marker without END: NEVER wipe user flags to EOF!
+        if !enabled {
+            return if existing.ends_with('\n') || existing.is_empty() {
+                existing.to_string()
+            } else {
+                format!("{existing}\n")
+            };
         }
-        if trimmed == ELECTRON_IME_END_MARKER {
-            inside_block = false;
-            continue;
-        }
-        if !inside_block {
-            kept_lines.push(line);
-        }
-    }
+        lines.into_iter().collect()
+    } else {
+        lines
+            .into_iter()
+            .filter(|l| l.trim() != ELECTRON_IME_END_MARKER)
+            .collect()
+    };
 
     // Trim trailing empty lines before conditionally appending the managed block.
     while kept_lines.last().is_some_and(|l| l.trim().is_empty()) {
@@ -1509,16 +1550,14 @@ pub async fn reload_or_restart_fcitx5() -> Result<Option<u32>, SystemOpsError> {
     let running_pid = probe_fcitx5_pid_in(Path::new(PROC_ROOT_PATH), Some(euid));
 
     if running_pid.is_some() && command_in_path("fcitx5-remote") {
-        let out = tokio::time::timeout(
-            FCITX5_REMOTE_TIMEOUT,
-            Command::new("fcitx5-remote")
-                .arg("-r")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .output(),
-        )
-        .await;
+        let mut remote_cmd = Command::new("fcitx5-remote");
+        remote_cmd
+            .arg("-r")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let out = tokio::time::timeout(FCITX5_REMOTE_TIMEOUT, remote_cmd.output()).await;
 
         if let Ok(Ok(output)) = out
             && output.status.success()

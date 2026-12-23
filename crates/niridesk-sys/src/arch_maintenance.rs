@@ -71,7 +71,7 @@ pub const CRITICAL_PROTECTED_MODULES: &[&str] = &[
     "atkbd",
 ];
 
-const APPLY_PACNEW_PKEXEC_SCRIPT: &str = "[ ! -L \"$1\" ] && [ ! -L \"$2\" ] && if [ -e \"$2\" ]; then chmod --reference=\"$2\" \"$1\" && chown --reference=\"$2\" \"$1\"; fi && mv -f \"$1\" \"$2\"";
+const APPLY_PACNEW_PKEXEC_SCRIPT: &str = "[ -f \"$1\" ] && [ ! -L \"$1\" ] && [ ! -d \"$2\" ] && [ ! -L \"$2\" ] && if [ -e \"$2\" ]; then chmod --reference=\"$2\" \"$1\" && chown --reference=\"$2\" \"$1\"; fi && mv -f \"$1\" \"$2\"";
 
 // ---------------------------------------------------------------------------
 // 1. Arch `.pacnew` / `.pacsave` Scanner & Safe Transactional Resolver
@@ -933,7 +933,7 @@ pub async fn apply_modules_load_via_polkit(modules: &[String]) -> Result<(), Sys
     backup_existing_dropin_in(
         Path::new(MODULES_LOAD_STUDIO_PATH),
         &backups_root,
-        "etc.modules_load_studio",
+        crate::system_ops::SPEC_ID_MODULES_LOAD,
     )?;
     let staged = write_staged_polkit_file(rendered.as_bytes())?;
     let args = build_modules_load_polkit_args(&staged.file_path)?;
@@ -953,7 +953,7 @@ pub async fn apply_modprobe_blacklist_via_polkit(modules: &[String]) -> Result<(
     backup_existing_dropin_in(
         Path::new(MODPROBE_BLACKLIST_STUDIO_PATH),
         &backups_root,
-        "etc.modprobe_blacklist_studio",
+        crate::system_ops::SPEC_ID_MODPROBE_BLACKLIST,
     )?;
     let staged = write_staged_polkit_file(rendered.as_bytes())?;
     let args = build_modprobe_blacklist_polkit_args(&staged.file_path)?;

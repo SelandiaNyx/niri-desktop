@@ -637,6 +637,11 @@ fn install_deck_keyboard_controller(
                     }
                     return glib::Propagation::Stop;
                 }
+                if focused.downcast_ref::<gtk4::Scale>().is_some()
+                    || focused.ancestor(gtk4::Scale::static_type()).is_some()
+                {
+                    return glib::Propagation::Proceed;
+                }
             }
             let step = if delta > 0 { 1 } else { -1 };
             if !try_step_horizontal_row(&win_ref, &horizontal_rows, step as isize) {

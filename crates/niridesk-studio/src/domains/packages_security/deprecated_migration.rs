@@ -566,16 +566,20 @@ pub(super) fn build_deprecated_migration_card(
         retry_btn.connect_clicked(move |_| ts(true));
     }
 
-    // Automatically re-scan after any terminal migration finishes and updates `hero_badge`.
+    // Automatically re-scan after any terminal migration finishes or fails to spawn.
     {
         let card_w = card.downgrade();
         let mig_c = Rc::clone(&migrating_pkgs);
         let ts = Rc::clone(&trigger_scan);
-        hooks.hero_badge.connect_notify_local(Some("label"), move |_, _| {
+        *hooks.refresh_deprecated_migration_ui.borrow_mut() = Some(Rc::new(move || {
             if card_w.upgrade().is_some() && !mig_c.borrow().is_empty() {
                 mig_c.borrow_mut().clear();
                 ts(false);
             }
+        }));
+        let hook_slot = Rc::clone(&hooks.refresh_deprecated_migration_ui);
+        card.connect_destroy(move |_| {
+            let _ = hook_slot.borrow_mut().take();
         });
     }
 
@@ -815,6 +819,14 @@ fn build_migration_row(
                 };
                 let new_pkg = cand.name.clone();
                 let new_is_aur = !cand.is_official;
+                if new_is_aur && shared_c.aur_helper.borrow().is_none() {
+                    coord_c.toast(tr(
+                        loc,
+                        "未检测到 paru 或 yay，请先在上方安装 AUR 助手后再迁移此软件。",
+                        "No AUR helper (paru/yay) detected; install one above before migrating to an AUR replacement.",
+                    ));
+                    return;
+                }
                 let cmd_res =
                     build_terminal_migrate_package_command(&old_pkg, &new_pkg, new_is_aur);
                 if let Err(ref err) = cmd_res {

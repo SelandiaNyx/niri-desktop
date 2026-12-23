@@ -129,15 +129,23 @@ pub(crate) fn open_http_url_detached(raw_url: String) {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn();
-        if try_xdg.is_err() {
-            let _ = Command::new("gio")
-                .arg("open")
-                .arg("--")
-                .arg(&safe_url)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
+        match try_xdg {
+            Ok(mut child) => {
+                let _ = child.wait();
+            }
+            Err(_) => {
+                if let Ok(mut child) = Command::new("gio")
+                    .arg("open")
+                    .arg("--")
+                    .arg(&safe_url)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    let _ = child.wait();
+                }
+            }
         }
     });
 }

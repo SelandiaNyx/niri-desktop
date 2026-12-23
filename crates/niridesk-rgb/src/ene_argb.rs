@@ -380,10 +380,10 @@ pub fn build_direct_packets(
     direct_channel: u8,
     colors: &[RgbColor],
 ) -> Result<Vec<EnePacket>, RgbError> {
-    if colors.is_empty() {
+    if colors.is_empty() || colors.len() > 512 {
         return Err(RgbError::OutOfRange {
             name: "colors.len",
-            value: 0,
+            value: colors.len() as u64,
             min: 1,
             max: 512,
         });

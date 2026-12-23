@@ -96,8 +96,9 @@ pub async fn list_systemd_services(
     if user_scope {
         cmd.arg("--user");
     }
-    let out = cmd
-        .args([
+    let out = tokio::time::timeout(
+        Duration::from_secs(8),
+        cmd.args([
             "list-units",
             "--type=service,timer",
             "--all",
@@ -106,8 +107,11 @@ pub async fn list_systemd_services(
         ])
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
-        .output()
-        .await?;
+        .kill_on_drop(true)
+        .output(),
+    )
+    .await
+    .map_err(|_| SystemOpsError::CommandFailed("systemctl list-units timed out".into()))??;
 
     let Ok(arr) = serde_json::from_slice::<Vec<Value>>(&out.stdout) else {
         return Ok(Vec::new());
@@ -559,12 +563,10 @@ fn validate_removable_block_dev(block_dev: &str) -> Result<&str, SystemOpsError>
     if name.is_empty()
         || name.contains('/')
         || name.contains("..")
-        || !name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
     {
         return Err(SystemOpsError::Validation(format!(
-            "invalid block device name: {block_dev}"
+            "invalid block device name for UDisks2 object path: {block_dev}"
         )));
     }
     Ok(name)
@@ -591,12 +593,15 @@ pub async fn udisks2_mount_removable(block_dev: &str) -> Result<String, SystemOp
 /// refusing protected OS partitions (`/`, `/boot`, `/home`, `/usr`, `/var`).
 pub async fn udisks2_unmount_removable(block_dev: &str) -> Result<(), SystemOpsError> {
     let dev_name = validate_removable_block_dev(block_dev)?;
+    let target_canon = fs::canonicalize(block_dev).ok();
     if let Ok(mounts) = tokio::fs::read_to_string("/proc/mounts").await {
         for line in mounts.lines() {
             let mut parts = line.split_whitespace();
             let dev = unescape_proc_mounts_field(parts.next().unwrap_or(""));
             let mp = unescape_proc_mounts_field(parts.next().unwrap_or(""));
-            if dev == block_dev && PROTECTED_SYSTEM_MOUNTPOINTS.contains(&mp.as_str()) {
+            let matches_dev = dev == block_dev
+                || (target_canon.is_some() && fs::canonicalize(&dev).ok() == target_canon);
+            if matches_dev && PROTECTED_SYSTEM_MOUNTPOINTS.contains(&mp.as_str()) {
                 return Err(SystemOpsError::PermissionDenied(format!(
                     "refusing to unmount protected system partition {mp}"
                 )));
@@ -1003,34 +1008,21 @@ fn validate_arch_package_list(packages: &[&str]) -> Result<Vec<String>, SystemOp
     Ok(clean_pkgs)
 }
 
-fn resolve_terminal_exec_prefix() -> (&'static str, &'static str) {
-    if command_in_path("alacritty") {
-        ("alacritty", "-e")
-    } else if command_in_path("kitty") {
-        ("kitty", "--")
-    } else if command_in_path("foot") {
-        ("foot", "--")
-    } else {
-        ("alacritty", "-e")
-    }
-}
-
-/// Build an interactive user-terminal installation argv (`alacritty -e sudo pacman -S --needed ...`
-/// or `alacritty -e paru -S --needed ...`).
-/// Strictly refuses `pacman -Sy` partial upgrades and never executes `sudo` silently in the background!
 pub fn build_terminal_install_command(
     packages: &[&str],
     use_aur_helper: bool,
 ) -> Result<Vec<String>, SystemOpsError> {
     let clean_pkgs = validate_arch_package_list(packages)?;
-    let (term, flag) = resolve_terminal_exec_prefix();
-
-    let mut argv = vec![term.to_string(), flag.to_string()];
+    let mut argv = super::resolve_installed_terminal_exec_argv()?;
     if use_aur_helper {
         let helper = if command_in_path("paru") {
             "paru"
-        } else {
+        } else if command_in_path("yay") {
             "yay"
+        } else {
+            return Err(SystemOpsError::CommandFailed(
+                "no AUR helper (paru or yay) is installed".into(),
+            ));
         };
         argv.extend([
             helper.to_string(),
@@ -1051,19 +1043,17 @@ pub fn build_terminal_install_command(
     Ok(argv)
 }
 
-/// Build an interactive user-terminal uninstallation argv (`alacritty -e sudo pacman -Rn -- ...`).
+/// Build an interactive user-terminal uninstallation argv (`<term> sudo pacman -Rn -- ...`).
 /// Strictly uses `-Rn` (never blind `-Rns`) and always requires interactive user confirmation in terminal.
 pub fn build_terminal_uninstall_command(packages: &[&str]) -> Result<Vec<String>, SystemOpsError> {
     let clean_pkgs = validate_arch_package_list(packages)?;
-    let (term, flag) = resolve_terminal_exec_prefix();
-    let mut argv = vec![
-        term.to_string(),
-        flag.to_string(),
+    let mut argv = super::resolve_installed_terminal_exec_argv()?;
+    argv.extend([
         "sudo".to_string(),
         "pacman".to_string(),
         "-Rn".to_string(),
         "--".to_string(),
-    ];
+    ]);
     argv.extend(clean_pkgs);
     Ok(argv)
 }

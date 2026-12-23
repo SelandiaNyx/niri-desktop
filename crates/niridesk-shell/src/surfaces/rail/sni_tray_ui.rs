@@ -321,8 +321,11 @@ impl TraySection {
     /// Dismiss any transient standalone Stage tray menu window cleanly.
     pub fn dismiss_standalone_menu(&self) {
         if let Some(win) = self.standalone_menu.borrow_mut().take() {
+            if gtk4_layer_shell::is_supported() {
+                win.set_keyboard_mode(KeyboardMode::None);
+            }
             win.set_visible(false);
-            win.close();
+            win.destroy();
         }
     }
 
@@ -344,7 +347,7 @@ impl TraySection {
         let win = gtk4::Window::new();
         win.set_decorated(false);
         win.set_resizable(false);
-        win.add_css_class("nd-popover-surface");
+        win.set_hide_on_close(false);
         init_layer_window(
             &win,
             "niridesk-tray-menu",
@@ -368,20 +371,23 @@ impl TraySection {
         menu_list.add_css_class("nd-tray-menu-list");
 
         let slot_for_close = Rc::clone(&self.standalone_menu);
-        let win_for_close = win.clone();
+        let win_weak = win.downgrade();
         let close_fn: Rc<dyn Fn()> = Rc::new(move || {
+            let Some(w_close) = win_weak.upgrade() else {
+                return;
+            };
             let matches = slot_for_close
                 .borrow()
                 .as_ref()
-                .is_some_and(|w| w == &win_for_close);
+                .is_some_and(|w| w == &w_close);
             if matches {
                 let _ = slot_for_close.borrow_mut().take();
             }
             if gtk4_layer_shell::is_supported() {
-                win_for_close.set_keyboard_mode(KeyboardMode::None);
+                w_close.set_keyboard_mode(KeyboardMode::None);
             }
-            win_for_close.set_visible(false);
-            win_for_close.close();
+            w_close.set_visible(false);
+            w_close.destroy();
         });
 
         let ctx = DbusMenuRenderCtx {

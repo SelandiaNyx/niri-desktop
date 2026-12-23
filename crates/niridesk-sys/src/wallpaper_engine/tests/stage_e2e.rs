@@ -300,6 +300,8 @@ fn stage_load_color_field_prefs_adjacent_theme_svg_fallback_and_shutdown() {
             optical_frost_ring: true,
             dynamic_seed_hex: None,
             dynamic_variant: None,
+            hue_nudge_deg: 0.0,
+            chroma_scale: 1.0,
         };
         ctrl.set_stage_theme(&theme_req).await;
         assert!(srv.requests().contains(&theme_req));

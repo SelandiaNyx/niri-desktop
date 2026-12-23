@@ -128,6 +128,12 @@ pub struct AurEnvironmentStatus {
     pub multilib_enabled: bool,
     pub archlinuxcn_enabled: bool,
     pub helper_prefs: AurHelperPrefs,
+    /// Per-helper prefs read directly from `paru.conf` and `yay/config.json` so switching targets
+    /// in Studio never displays/overwrites the other helper's settings.
+    #[serde(default)]
+    pub paru_prefs: AurHelperPrefs,
+    #[serde(default)]
+    pub yay_prefs: AurHelperPrefs,
     pub paru_conf_exists: bool,
     pub yay_conf_exists: bool,
 }
@@ -214,22 +220,43 @@ pub fn probe_aur_environment_in(
     let paru_conf_exists = paru_raw.is_some();
     let yay_conf_exists = yay_raw.is_some();
 
+    let paru_prefs = paru_raw
+        .as_deref()
+        .map(parse_paru_conf)
+        .unwrap_or_default();
+    let yay_prefs = yay_raw
+        .as_deref()
+        .and_then(|s| parse_yay_config_json(s).ok())
+        .unwrap_or_default();
+
     let helper_prefs = match active_helper.as_deref() {
-        Some("paru") => paru_raw
-            .as_deref()
-            .map(parse_paru_conf)
-            .or_else(|| yay_raw.as_deref().and_then(|s| parse_yay_config_json(s).ok()))
-            .unwrap_or_default(),
-        Some("yay") => yay_raw
-            .as_deref()
-            .and_then(|s| parse_yay_config_json(s).ok())
-            .or_else(|| paru_raw.as_deref().map(parse_paru_conf))
-            .unwrap_or_default(),
-        _ => paru_raw
-            .as_deref()
-            .map(parse_paru_conf)
-            .or_else(|| yay_raw.as_deref().and_then(|s| parse_yay_config_json(s).ok()))
-            .unwrap_or_default(),
+        Some("paru") => {
+            if paru_conf_exists {
+                paru_prefs.clone()
+            } else if yay_conf_exists {
+                yay_prefs.clone()
+            } else {
+                AurHelperPrefs::default()
+            }
+        }
+        Some("yay") => {
+            if yay_conf_exists {
+                yay_prefs.clone()
+            } else if paru_conf_exists {
+                paru_prefs.clone()
+            } else {
+                AurHelperPrefs::default()
+            }
+        }
+        _ => {
+            if paru_conf_exists {
+                paru_prefs.clone()
+            } else if yay_conf_exists {
+                yay_prefs.clone()
+            } else {
+                AurHelperPrefs::default()
+            }
+        }
     };
 
     AurEnvironmentStatus {
@@ -243,6 +270,8 @@ pub fn probe_aur_environment_in(
         multilib_enabled,
         archlinuxcn_enabled,
         helper_prefs,
+        paru_prefs,
+        yay_prefs,
         paru_conf_exists,
         yay_conf_exists,
     }
@@ -283,17 +312,9 @@ impl AurHelperChoice {
     }
 }
 
-/// Match `storage_and_packages::build_terminal_install_command`'s terminal emulator precedence.
-fn resolve_terminal_exec_prefix() -> (&'static str, &'static str) {
-    if command_in_path("alacritty") {
-        ("alacritty", "-e")
-    } else if command_in_path("kitty") {
-        ("kitty", "--")
-    } else if command_in_path("foot") {
-        ("foot", "--")
-    } else {
-        ("alacritty", "-e")
-    }
+/// Resolve an installed terminal emulator honoring `$TERMINAL` and all 6 Studio terminals.
+fn resolve_terminal_exec_argv() -> Result<Vec<String>, SystemOpsError> {
+    crate::system_ops::resolve_installed_terminal_exec_argv()
 }
 
 // Static script receiving `url` as `$1` and `pkg` as `$2` (zero shell string interpolation).
@@ -332,17 +353,18 @@ exit "$rc""#;
 /// Always uses static enum values passed as positional arguments (`$1`, `$2`) to `bash -c` so
 /// there are zero shell-injection vectors, and strictly invokes `sudo pacman -Syu --needed`.
 pub fn build_aur_helper_install_command(choice: AurHelperChoice) -> (String, Vec<String>) {
-    let (term, flag) = resolve_terminal_exec_prefix();
-    let args = vec![
-        flag.to_string(),
+    let mut prefix = resolve_terminal_exec_argv()
+        .unwrap_or_else(|_| vec!["alacritty".to_string(), "-e".to_string()]);
+    let term = prefix.remove(0);
+    prefix.extend([
         "bash".to_string(),
         "-c".to_string(),
         INSTALL_AUR_HELPER_SCRIPT.to_string(),
         "_".to_string(),
         choice.aur_git_url().to_string(),
         choice.package_name().to_string(),
-    ];
-    (term.to_string(), args)
+    ]);
+    (term, prefix)
 }
 
 // ============================================================================
@@ -667,12 +689,17 @@ pub fn validate_aur_url(raw: &str) -> Result<String, SystemOpsError> {
                 "invalid IPv6 host in AUR URL: {trimmed:?}"
             )));
         }
-        if let Some(port_s) = tail.strip_prefix(':')
-            && port_s.parse::<u16>().ok().filter(|&p| p > 0).is_none()
-        {
-            return Err(SystemOpsError::Validation(format!(
-                "invalid port in AUR URL: {trimmed:?}"
-            )));
+        if !tail.is_empty() {
+            let Some(port_s) = tail.strip_prefix(':') else {
+                return Err(SystemOpsError::Validation(format!(
+                    "invalid trailing characters after IPv6 host in AUR URL: {trimmed:?}"
+                )));
+            };
+            if port_s.parse::<u16>().ok().filter(|&p| p > 0).is_none() {
+                return Err(SystemOpsError::Validation(format!(
+                    "invalid port in AUR URL: {trimmed:?}"
+                )));
+            }
         }
     } else {
         let host = authority.rsplit_once(':').map_or(authority, |(h, _)| h);
@@ -729,12 +756,15 @@ fn paru_line_flag_name(line: &str) -> Option<(bool, &str)> {
     } else {
         (true, trimmed)
     };
-    let token = body.split_whitespace().next()?;
-    // Boolean flags have no `=`.
-    if body.contains('=') {
+    if body.is_empty() || body.contains('=') {
         return None;
     }
-    Some((active, token))
+    // Strict match: reject prose comments like `# BottomUp makes results appear from bottom`.
+    let code_only = body.split('#').next().unwrap_or("").trim();
+    if code_only.is_empty() || code_only.contains(char::is_whitespace) {
+        return None;
+    }
+    Some((active, code_only))
 }
 
 fn paru_line_kv(line: &str) -> Option<(bool, &str, &str)> {
@@ -745,7 +775,11 @@ fn paru_line_kv(line: &str) -> Option<(bool, &str, &str)> {
         (true, trimmed)
     };
     let (k, v) = body.split_once('=')?;
-    Some((active, k.trim(), v.trim()))
+    let key = k.trim();
+    if key.is_empty() || key.contains(char::is_whitespace) {
+        return None;
+    }
+    Some((active, key, v.trim()))
 }
 
 /// Parse `~/.config/paru/paru.conf` `[options]` flags into [`AurHelperPrefs`].
@@ -1657,6 +1691,7 @@ pub async fn audit_foreign_packages_and_replacements() -> DeprecatedPackagesAudi
 
     // Batch `info` lookups at <= 80 packages per HTTP GET so URL lengths stay well inside limits.
     let mut aur_map: HashMap<String, AurRpcPackageInfo> = HashMap::new();
+    let mut queried_names: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut any_batch_ok = false;
     let mut last_err: Option<String> = None;
 
@@ -1671,6 +1706,9 @@ pub async fn audit_foreign_packages_and_replacements() -> DeprecatedPackagesAudi
             Ok(body) => match parse_aur_rpc_v5_results(&body) {
                 Ok(records) => {
                     any_batch_ok = true;
+                    for p in chunk {
+                        queried_names.insert(p.name.to_ascii_lowercase());
+                    }
                     for rec in records {
                         aur_map.insert(rec.name.to_ascii_lowercase(), rec);
                     }
@@ -1701,7 +1739,12 @@ pub async fn audit_foreign_packages_and_replacements() -> DeprecatedPackagesAudi
     let mut healthy_count = 0_usize;
     let mut flagged = Vec::new();
     for pkg in &foreign_pkgs {
-        let aur_info = aur_map.get(&pkg.name.to_ascii_lowercase());
+        let key = pkg.name.to_ascii_lowercase();
+        // Never falsely flag packages from a batch whose RPC request failed!
+        if !queried_names.contains(&key) {
+            continue;
+        }
+        let aur_info = aur_map.get(&key);
         let status = classify_foreign_package(aur_info);
         if status == ForeignPackageHealthStatus::Healthy {
             healthy_count += 1;
@@ -1883,27 +1926,30 @@ pub fn build_terminal_migrate_package_command(
         )));
     }
 
-    let (term, flag) = resolve_terminal_exec_prefix();
+    let mut argv = resolve_terminal_exec_argv()?;
     let script = if new_is_aur {
         if command_in_path("paru") {
             MIGRATE_AUR_PARU_SCRIPT
-        } else {
+        } else if command_in_path("yay") {
             MIGRATE_AUR_YAY_SCRIPT
+        } else {
+            return Err(SystemOpsError::CommandFailed(
+                "no AUR helper (paru or yay) is installed for AUR replacement migration".into(),
+            ));
         }
     } else {
         MIGRATE_OFFICIAL_SCRIPT
     };
 
-    Ok(vec![
-        term.to_string(),
-        flag.to_string(),
+    argv.extend([
         "bash".to_string(),
         "-c".to_string(),
         script.to_string(),
         "_".to_string(),
         old_pkg.to_string(),
         new_pkg.to_string(),
-    ])
+    ]);
+    Ok(argv)
 }
 
 // ============================================================================

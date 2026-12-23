@@ -5,7 +5,7 @@
 //!   existing `niridesk-shell` [`UiEvent`] bus, including 5 direct Desktop Mode actions (`Focus`,
 //!   `Gaming`, `Presentation`, `Eco`, `Restore Previous Mode`) with live runtime state badges (`DND`,
 //!   `Night Light`, `Dark/Light`, `Perf Mode`, `Audio Mute`, `Rail Style`, active Desktop Mode).
-//! - Static definitions of **93 Deep Studio Settings Entries** ([`STUDIO_SETTINGS`]) covering `Home`
+//! - Static definitions of **96 Deep Studio Settings Entries** ([`STUDIO_SETTINGS`]) covering `Home`
 //!   plus all 10 Studio control domains, Wave 1–6 subtab cards, and All-in-One beginner onboarding,
 //!   terminal, Fcitx5 IME, and deprecated package migration cards (`card_id` anchors verified 1:1
 //!   against `niridesk-studio::search_jump`).
@@ -518,7 +518,7 @@ pub(crate) const OS_ACTIONS: &[OsActionEntry] = &[
     },
 ];
 
-/// 93 Deep Studio Settings Entries covering Home + all 10 domains & All-in-One Studio cards.
+/// 96 Deep Studio Settings Entries covering Home + all 10 domains & All-in-One Studio cards.
 /// Every `card_id` matches a real registered anchor in `niridesk-studio::search_jump`.
 pub(crate) const STUDIO_SETTINGS: &[StudioSettingEntry] = &[
     // Home Overview (6 cards)
@@ -582,7 +582,17 @@ pub(crate) const STUDIO_SETTINGS: &[StudioSettingEntry] = &[
         subtitle_en: "Jump directly to apps, displays, performance, or config domains",
         keywords: "launchpad navigation domains 快速直达 工作台 导航",
     },
-    // Domain 1: Appearance (7 cards)
+    // Domain 1: Appearance (12 cards)
+    StudioSettingEntry {
+        tab: StudioTab::Appearance,
+        card_id: "appearance-preview",
+        icon_name: "video-display-symbolic",
+        title_zh: "实时桌面与锁屏双联预览",
+        title_en: "Live Desktop & Lock Screen Preview",
+        subtitle_zh: "实时预览当前配色、圆角原型与透明度在桌面及锁屏界面的空间表现",
+        subtitle_en: "Preview active palette, corner profile, and opacity on desktop and lock surfaces",
+        keywords: "appearance-preview preview desktop lock screen miniature stage 预览 双联 锁屏预览",
+    },
     StudioSettingEntry {
         tab: StudioTab::Appearance,
         card_id: "appearance-archetypes",
@@ -607,11 +617,21 @@ pub(crate) const STUDIO_SETTINGS: &[StudioSettingEntry] = &[
         tab: StudioTab::Appearance,
         card_id: "appearance-presets",
         icon_name: "applications-graphics-symbolic",
-        title_zh: "十八款主题预设与实时排版预览",
-        title_en: "18 Theme Presets, Eye Comfort & Live Typography",
+        title_zh: "十九款主题预设与实时排版预览",
+        title_en: "19 Theme Presets, Eye Comfort & Live Typography",
         subtitle_zh: "配置配色预设、深浅极性、护眼色温、表面不透明度与字号缩放",
         subtitle_en: "Configure theme presets, polarity, eye comfort, opacity, and font scale",
         keywords: "theme palette preset dark light eye care opacity font scale 主题 配色 预设 护眼 透明度",
+    },
+    StudioSettingEntry {
+        tab: StudioTab::Appearance,
+        card_id: "appearance-theme-packs",
+        icon_name: "package-x-generic-symbolic",
+        title_zh: "便携主题包与昼夜自动极性",
+        title_en: "Portable Theme Packs & Day/Night Schedule",
+        subtitle_zh: "导入导出便携主题包并按日出日落时间自动切换深浅色外观",
+        subtitle_en: "Import or export portable theme packs and schedule automatic polarity switching",
+        keywords: "appearance-theme-packs theme pack import export schedule sunrise sunset day night 主题包 昼夜 自动切换",
     },
     StudioSettingEntry {
         tab: StudioTab::Appearance,
@@ -1371,6 +1391,16 @@ pub(crate) const STUDIO_SETTINGS: &[StudioSettingEntry] = &[
         subtitle_en: "Configure per-app floating, opacity, width, workspace, and block-out rules",
         keywords: "niri-window-rules window rules floating opacity screencast privacy 窗口规则 防录屏",
     },
+    StudioSettingEntry {
+        tab: StudioTab::NotificationsKeybinds,
+        card_id: "niri-live-windows",
+        icon_name: "preferences-system-windows-symbolic",
+        title_zh: "运行中窗口快速提取规则",
+        title_en: "Live Running Window Rule Picker",
+        subtitle_zh: "从当前打开的窗口列表一键抓取应用标识并填充到窗口规则表单",
+        subtitle_en: "Pick any open window to populate its app identifier into the rule editor",
+        keywords: "niri-live-windows live windows picker rule app_id 运行中窗口 窗口拾取",
+    },
     // Domain 10: Configs & Audit (9 cards)
     StudioSettingEntry {
         tab: StudioTab::ConfigsAudit,
@@ -1598,8 +1628,8 @@ mod tests {
 
         assert_eq!(
             STUDIO_SETTINGS.len(),
-            93,
-            "expected full 100% parity (93 unique Studio cards) in STUDIO_SETTINGS"
+            96,
+            "expected full 100% parity (96 unique Studio cards) in STUDIO_SETTINGS"
         );
     }
 

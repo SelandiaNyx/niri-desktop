@@ -67,6 +67,9 @@ pub fn parse_css_color(raw: &str) -> Option<(Rgb, f64)> {
         return Some((Rgb::WHITE, 1.0));
     }
     if let Some(hex) = s.strip_prefix('#') {
+        if !hex.is_ascii() {
+            return None;
+        }
         return match hex.len() {
             3 => {
                 let r = u8::from_str_radix(&hex[0..1], 16).ok()?;
@@ -237,7 +240,7 @@ fn substitute_css_vars(css: &str, tokens: &[(&str, String)]) -> Result<String, C
     while let Some(pos) = rest.find("var(") {
         out.push_str(&rest[..pos]);
         let after = &rest[pos + "var(".len()..];
-        let Some(end) = after.find(')') else {
+        let Some(end) = find_matching_paren(after) else {
             return Err(CssFlattenError::UnterminatedExpression("var(...)"));
         };
         let inner = after[..end].trim();
@@ -416,5 +419,18 @@ mod tests {
             err,
             CssFlattenError::UnknownToken("--nd-does-not-exist".to_string())
         );
+    }
+
+    #[test]
+    fn parse_css_color_rejects_non_ascii_hex_without_panicking() {
+        assert_eq!(parse_css_color("#中"), None);
+        assert_eq!(parse_css_color("#你好ab"), None);
+    }
+
+    #[test]
+    fn substitute_css_vars_handles_nested_parentheses_in_fallback() {
+        let out = flatten_gtk4_css(".x { color: var(--missing, rgba(0, 0, 0, 0.5)); }", &[])
+            .expect("balanced fallback parses");
+        assert_eq!(out, ".x { color: rgba(0, 0, 0, 0.5); }");
     }
 }

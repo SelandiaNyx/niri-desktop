@@ -428,17 +428,72 @@ fn pixbuf_to_argb32_surface(pb: &gtk4::gdk_pixbuf::Pixbuf) -> Result<ImageSurfac
 // Wayland Clipboard (`wl-copy`) & Offline Tesseract OCR (`chi_sim+eng` -> `eng`)
 // ============================================================================
 
+/// Run a stdin-only helper (such as `wl-copy`) with `stdout`/`stderr` strictly redirected to
+/// `/dev/null` so a forked clipboard daemon inheriting `fd 2` can never deadlock pipe joins.
+fn run_stdin_only_with_timeout(
+    program: &str,
+    args: &[&str],
+    stdin_bytes: &[u8],
+    timeout: Duration,
+) -> Result<std::process::ExitStatus, CaptureError> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+
+    let writer_handle = {
+        let owned = stdin_bytes.to_vec();
+        child.stdin.take().and_then(|mut stdin| {
+            thread::Builder::new()
+                .name("niridesk-capture-wlcopy-stdin".to_string())
+                .spawn(move || {
+                    let _ = stdin.write_all(&owned);
+                })
+                .ok()
+        })
+    };
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(CaptureError::CommandFailed(format!(
+                        "{program} timed out after {}ms",
+                        timeout.as_millis()
+                    )));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(CaptureError::Io(err));
+            }
+        }
+    };
+
+    if let Some(h) = writer_handle {
+        let _ = h.join();
+    }
+    Ok(status)
+}
+
 /// Publish raw bytes with `mime_type` to the Wayland clipboard via `wl-copy` with bounded timeout.
 pub fn copy_bytes_to_wl_clipboard(mime_type: &str, bytes: &[u8]) -> Result<(), CaptureError> {
     if !command_in_path("wl-copy") {
         return Err(CaptureError::MissingTool("wl-copy".into()));
     }
-    let (status, _, _) = run_command_with_timeout(
+    let status = run_stdin_only_with_timeout(
         "wl-copy",
         &["--type", mime_type],
-        Some(bytes),
+        bytes,
         WL_COPY_TIMEOUT,
-        4096,
     )?;
     if status.success() {
         Ok(())

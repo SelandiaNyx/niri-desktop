@@ -183,12 +183,17 @@ pub fn validate_mirror_url(raw: &str) -> Result<String, SystemOpsError> {
                 "invalid IPv6 host in mirror URL: {trimmed:?}"
             )));
         }
-        if let Some(port_s) = tail.strip_prefix(':')
-            && port_s.parse::<u16>().ok().filter(|&p| p > 0).is_none()
-        {
-            return Err(SystemOpsError::Validation(format!(
-                "invalid port in mirror URL: {trimmed:?}"
-            )));
+        if !tail.is_empty() {
+            let Some(port_s) = tail.strip_prefix(':') else {
+                return Err(SystemOpsError::Validation(format!(
+                    "invalid trailing characters after IPv6 host in mirror URL: {trimmed:?}"
+                )));
+            };
+            if port_s.parse::<u16>().ok().filter(|&p| p > 0).is_none() {
+                return Err(SystemOpsError::Validation(format!(
+                    "invalid port in mirror URL: {trimmed:?}"
+                )));
+            }
         }
     } else {
         let host = authority.rsplit_once(':').map_or(authority, |(h, _)| h);
@@ -658,11 +663,19 @@ pub fn render_mirrorlist(
         if let Some(ref reg) = entry.region_header
             && last_region.as_deref() != Some(reg.as_str())
         {
-            if !out.ends_with("\n\n") && !out.is_empty() {
-                out.push('\n');
+            let clean_reg: String = reg
+                .replace(['\r', '\n'], " ")
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect();
+            let clean_reg = clean_reg.trim();
+            if !clean_reg.is_empty() {
+                if !out.ends_with("\n\n") && !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(&format!("## {clean_reg}\n"));
+                last_region = Some(reg.clone());
             }
-            out.push_str(&format!("## {reg}\n"));
-            last_region = Some(reg.clone());
         }
         if let Some(ref comment) = entry.comment_header {
             let clean_comment = comment.replace(['\r', '\n'], " ").trim().to_string();
@@ -1362,7 +1375,10 @@ pub async fn export_portable_bundle_from(
             atomic_write_file(&stage.0.join(BUNDLE_MANIFEST_FILENAME), &manifest_bytes, 0o600)?;
             archive_rel_args.insert(0, BUNDLE_MANIFEST_FILENAME.to_string());
 
-            let parent = dest_owned.parent().unwrap_or_else(|| Path::new("."));
+            let parent = dest_owned
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
             fs::create_dir_all(parent)?;
             let canon_parent = fs::canonicalize(parent)?;
             static BUNDLE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -1431,6 +1447,7 @@ pub async fn export_portable_bundle_from(
     }
 
     let archive_bytes = fs::metadata(&tmp_dest).map(|m| m.len()).unwrap_or(0);
+    let _ = fs::set_permissions(&tmp_dest, fs::Permissions::from_mode(0o600));
     if let Err(e) = fs::rename(&tmp_dest, dest_archive) {
         let _ = fs::remove_file(&tmp_dest);
         return Err(SystemOpsError::Io(e));

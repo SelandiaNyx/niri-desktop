@@ -645,10 +645,15 @@ pub fn validate_and_classify_endpoint(raw_url: &str) -> Result<(String, bool), A
         let Some((ipv6_host, port_part)) = bracketed.split_once(']') else {
             return Err(AiError::InvalidConfig("unclosed IPv6 bracket in URL".into()));
         };
-        if let Some(p) = port_part.strip_prefix(':')
-            && p.parse::<u16>().is_err()
-        {
-            return Err(AiError::InvalidConfig("invalid port in URL".into()));
+        if !port_part.is_empty() {
+            let Some(p) = port_part.strip_prefix(':') else {
+                return Err(AiError::InvalidConfig(
+                    "invalid trailing characters after IPv6 host in URL".into(),
+                ));
+            };
+            if p.parse::<u16>().ok().filter(|&n| n > 0).is_none() {
+                return Err(AiError::InvalidConfig("invalid port in URL".into()));
+            }
         }
         if ipv6_host.contains('%') {
             return Err(AiError::InvalidConfig(
@@ -657,7 +662,7 @@ pub fn validate_and_classify_endpoint(raw_url: &str) -> Result<(String, bool), A
         }
         ipv6_host.to_ascii_lowercase()
     } else if let Some((h, port_str)) = authority.rsplit_once(':') {
-        if port_str.parse::<u16>().is_err() {
+        if port_str.parse::<u16>().ok().filter(|&n| n > 0).is_none() {
             return Err(AiError::InvalidConfig("invalid port in URL".into()));
         }
         h.to_ascii_lowercase()

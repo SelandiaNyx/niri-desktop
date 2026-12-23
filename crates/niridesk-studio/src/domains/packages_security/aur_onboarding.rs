@@ -452,10 +452,11 @@ pub(super) fn build_aur_onboarding_card(
             };
             target_r.set(target);
 
-            // Load target-specific prefs when both helpers are installed so switching target loads
-            // the matching config file (`paru.conf` vs `yay/config.json`) without blocking on a
-            // separate round-trip, falling back to `status.helper_prefs`.
-            let initial_prefs = Rc::new(RefCell::new(status.helper_prefs.clone()));
+            let target_prefs = match target {
+                TargetHelper::Paru => status.paru_prefs.clone(),
+                TargetHelper::Yay => status.yay_prefs.clone(),
+            };
+            let initial_prefs = Rc::new(RefCell::new(target_prefs));
             let prefs_list = build_list();
 
             let cur_prefs = initial_prefs.borrow().clone();
@@ -936,14 +937,18 @@ pub(super) fn build_aur_onboarding_card(
         refresh_btn.connect_clicked(move |_| tp(true));
     }
 
-    // Re-probe cleanly after any terminal install / package mutation finishes.
+    // Re-probe cleanly after any terminal install / package mutation finishes via explicit hook.
     {
         let card_w = card.downgrade();
         let tp = Rc::clone(&trigger_probe);
-        hooks.hero_badge.connect_notify_local(Some("label"), move |_, _| {
+        *hooks.refresh_aur_onboarding_ui.borrow_mut() = Some(Rc::new(move || {
             if card_w.upgrade().is_some() {
                 tp(false);
             }
+        }));
+        let hook_slot = Rc::clone(&hooks.refresh_aur_onboarding_ui);
+        card.connect_destroy(move |_| {
+            let _ = hook_slot.borrow_mut().take();
         });
     }
 

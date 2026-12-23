@@ -122,7 +122,6 @@ ttf-jetbrains-mono-nerd
 # bootstrap gui neovim | flagship terminal editor with `SIGUSR1` live NiriDesk theme sync
 # bootstrap gui yazi | fast terminal file manager with live NiriDesk theme sync
 # bootstrap gui ffmpeg | multimedia & video wallpaper thumbnail engine
-# bootstrap gui xdg-user-dirs | standard XDG home directories (Documents/Pictures/Downloads)
 #
 # bootstrap gaming steam | Steam client (auto-enables [multilib] with backup)
 # bootstrap gaming lutris | open gaming platform & Wine runner manager

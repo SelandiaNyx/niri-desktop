@@ -9,7 +9,7 @@
 use std::collections::HashSet;
 use std::env;
 use std::fs;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -968,74 +968,11 @@ fn create_unique_stage_dir() -> std::io::Result<TempStageDir> {
 }
 
 fn copy_kdl_tree_nosymlink(src_root: &Path, dst_root: &Path) -> std::io::Result<()> {
-    if !src_root.is_dir() {
-        return Ok(());
-    }
-    for entry in fs::read_dir(src_root)?.flatten() {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if ft.is_symlink() {
-            continue;
-        }
-        let name = entry.file_name();
-        if name.to_str() == Some("recovery-snapshots") {
-            continue;
-        }
-        let path = entry.path();
-        let dst = dst_root.join(&name);
-        if ft.is_dir() {
-            fs::DirBuilder::new().mode(0o700).create(&dst)?;
-            copy_kdl_tree_nosymlink(&path, &dst)?;
-        } else if ft.is_file() && path.extension().and_then(|e| e.to_str()) == Some("kdl") {
-            fs::copy(&path, &dst)?;
-        }
-    }
-    Ok(())
+    crate::system_ops::copy_kdl_tree(src_root, dst_root)
 }
 
 fn atomic_write_file(target: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
-    use std::io::Write;
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    let pid = std::process::id();
-    let ts_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis());
-    let base_name = target
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("local.kdl");
-
-    for _ in 0..16 {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = parent.join(format!(".{base_name}.niridesk-tmp-{pid}-{ts_ms}-{seq}"));
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .open(&tmp)
-        {
-            Ok(mut file) => {
-                if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(err);
-                }
-                if let Err(err) = fs::rename(&tmp, target) {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(err);
-                }
-                return Ok(());
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "failed to create unique atomic temp file",
-    ))
+    crate::fs_safe::atomic_write_bytes_strict(target, bytes, mode, true)
 }
 
 struct ValidatedKeybindPlan {

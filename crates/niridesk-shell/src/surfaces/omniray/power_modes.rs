@@ -214,15 +214,23 @@ pub(crate) fn open_path_detached(path: PathBuf) {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn();
-        if try_xdg.is_err() {
-            let _ = Command::new("gio")
-                .arg("open")
-                .arg("--")
-                .arg(&path)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
+        match try_xdg {
+            Ok(mut child) => {
+                let _ = child.wait();
+            }
+            Err(_) => {
+                if let Ok(mut child) = Command::new("gio")
+                    .arg("open")
+                    .arg("--")
+                    .arg(&path)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    let _ = child.wait();
+                }
+            }
         }
     });
 }
@@ -235,6 +243,56 @@ pub(crate) const fn is_safe_target_pid(
     current_uid: u32,
 ) -> bool {
     pid > 1 && (pid as u32) != own_pid && target_uid == current_uid
+}
+
+/// Pure in-memory filter and ranker over a pre-fetched user process snapshot for `!` mode.
+pub(crate) fn filter_cached_user_processes(
+    snapshot: &[UserProcessEntry],
+    query: &str,
+    limit: usize,
+) -> Vec<UserProcessEntry> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let q_low = query.trim().to_lowercase();
+    let mut ranked: Vec<(f64, u64, i32, &UserProcessEntry)> = snapshot
+        .iter()
+        .filter_map(|entry| {
+            let score = if q_low.is_empty() {
+                1.0
+            } else {
+                let name_low = entry.name.to_lowercase();
+                let cmd_low = entry.cmdline.to_lowercase();
+                let pid_s = entry.pid.to_string();
+                if pid_s == q_low {
+                    200.0
+                } else if pid_s.starts_with(&q_low) {
+                    150.0
+                } else if name_low == q_low {
+                    180.0
+                } else if name_low.starts_with(&q_low) {
+                    120.0
+                } else if name_low.contains(&q_low) {
+                    80.0
+                } else if cmd_low.contains(&q_low) {
+                    40.0
+                } else {
+                    return None;
+                }
+            };
+            Some((score, entry.rss_kib, entry.pid, entry))
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    ranked
+        .into_iter()
+        .take(limit)
+        .map(|(_, _, _, e)| e.clone())
+        .collect()
 }
 
 /// List running user-owned processes from `/proc`, excluding PID 1 and the current process.

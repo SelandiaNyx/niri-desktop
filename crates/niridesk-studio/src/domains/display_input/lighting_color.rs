@@ -143,10 +143,17 @@ pub(super) fn build_lighting_color_card(
             let rt_c = rt.clone();
             glib::timeout_add_local_once(Duration::from_millis(150), move || {
                 if seq_check.get() == seq {
-                    rt_c.brightness.set_percent(pct);
-                    rt_c.send_daemon_ipc(niridesk_ipc::DaemonRequest::BrightnessSet {
-                        percent: pct,
-                    });
+                    // Single authoritative write: route through shell daemon when connected so
+                    // DDC/CI doesn't receive duplicate concurrent VCP 0x10 transactions; fall back
+                    // directly to local BrightnessController only when the daemon IPC is offline.
+                    let ipc_ok = rt_c.socket_path.exists();
+                    if ipc_ok {
+                        rt_c.send_daemon_ipc(niridesk_ipc::DaemonRequest::BrightnessSet {
+                            percent: pct,
+                        });
+                    } else {
+                        rt_c.brightness.set_percent(pct);
+                    }
                 }
             });
         });

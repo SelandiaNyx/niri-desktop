@@ -8,7 +8,7 @@
 #     laptop battery/backlight, Bluetooth radios, high-sample-rate (>= 96 kHz) USB audio DACs,
 #     and existing [multilib] / firewall / display-manager state without any hardware hardcoding.
 #   - Syncs official Arch packages safely via `pacman -Syu --needed` (never `pacman -Sy <pkg>`),
-#     builds & deploys all 8 Rust binaries + user configs via `./control.sh install --no-packages`,
+#     builds & deploys all 9 Rust binaries + user configs via `./control.sh install --no-packages`,
 #     configures PipeWire/WirePlumber audio XRUN headroom & XDG dirs, and applies system templates
 #     (`/usr/local/bin/niridesk-greeter`, `greetd`, `udev`, `tmpfiles`, `zram`, `sysctl`, `snapper`)
 #     plus essential system services.
@@ -450,7 +450,7 @@ detect_gpu_info() {
                         append_unique_to_array HW_GPU_PACKAGES nvidia-open-dkms
                         if "${HAS_PACMAN}"; then
                             local kern_pkg
-                            for kern_pkg in linux linux-zen linux-lts linux-hardened; do
+                            for kern_pkg in linux linux-zen linux-lts linux-hardened linux-rt linux-rt-lts linux-cachyos; do
                                 if pacman -Q -- "${kern_pkg}" >/dev/null 2>&1 \
                                     && ! pacman -Q -- "${kern_pkg}-headers" >/dev/null 2>&1; then
                                     append_unique_to_array HW_GPU_PACKAGES "${kern_pkg}-headers"
@@ -664,7 +664,7 @@ load_packages_manifest() {
         lm_sensors tesseract-data-chi_sim bluez-utils fish base-devel git
     )
     (( ${#SUITE_GUI_PACKAGES[@]} > 0 )) || SUITE_GUI_PACKAGES=(
-        firefox nautilus loupe evince file-roller btop nvtop zed neovim yazi ffmpeg xdg-user-dirs
+        firefox nautilus loupe evince file-roller btop nvtop zed neovim yazi ffmpeg
     )
     (( ${#SUITE_GAMING_PACKAGES[@]} > 0 )) || SUITE_GAMING_PACKAGES=(
         steam lutris mangohud lib32-mangohud gamemode lib32-gamemode scx-scheds wine-staging gpu-screen-recorder
@@ -998,14 +998,14 @@ print_bootstrap_plan() {
     printf '  Services:      NetworkManager.service, power-profiles-daemon.service, fstrim.timer, systemd-oomd.service\n'
     case "${FIREWALL_STATUS}" in
         inactive)
-            printf '  Firewall:      will configure ufw default deny incoming, ufw --force enable, and enable ufw.service\n'
+            printf '  Firewall:      will allow SSH if active, configure ufw default deny incoming, ufw --force enable, and enable ufw.service\n'
             ;;
         ufw|firewalld)
             printf '  Firewall:      %s already active (preserving existing firewall rules)\n' "${FIREWALL_STATUS}"
             ;;
     esac
     if "${HAS_BLUETOOTH}"; then
-        printf '  Bluetooth:     will enable bluetooth.service\n'
+        printf '  Bluetooth:     will enable bluetooth.service (and set Experimental = true in /etc/bluetooth/main.conf with backup)\n'
     else
         printf '  Bluetooth:     no Bluetooth adapter detected (skipping bluetooth.service)\n'
     fi
@@ -1149,7 +1149,7 @@ render_passwd_pam_with_keyring() {
 
 print_keyring_pam_plan() {
     if [[ ! -f "${PAM_GNOME_KEYRING_SO}" ]]; then
-        printf '  [skip]         Keyring PAM auto-unlock (%s not present; graceful degrade)\n' "${PAM_GNOME_KEYRING_SO}"
+        printf '  [pending]      Keyring PAM auto-unlock (%s will be configured after gnome-keyring installs)\n' "${PAM_GNOME_KEYRING_SO}"
         return 0
     fi
     if ! "${no_greeter}"; then
@@ -1379,7 +1379,7 @@ run_live_bootstrap() {
         fi
     fi
 
-    # Step 2: Build 8 native Rust binaries & deploy user configs via control.sh.
+    # Step 2: Build 9 native Rust binaries & deploy user configs via control.sh.
     printf '%s\n' "$(msg_tr '==> Building native Rust binaries & deploying user configs via control.sh...' '==> 正在编译原生 Rust 组件并部署用户配置 (control.sh install --no-packages)...')"
     local ctl_args=(install --no-packages)
     "${offline_mode}" && ctl_args+=(--offline)
@@ -1525,8 +1525,14 @@ run_live_bootstrap() {
     detect_firewall_state
     if [[ "${FIREWALL_STATUS}" == "inactive" ]]; then
         if command -v ufw >/dev/null 2>&1; then
+            if [[ -n "${SSH_CONNECTION:-}" ]] \
+                || (command -v systemctl >/dev/null 2>&1 && (systemctl is-enabled --quiet sshd.service 2>/dev/null || systemctl is-active --quiet sshd.service 2>/dev/null)); then
+                sudo ufw allow OpenSSH || sudo ufw allow 22/tcp || true
+                printf '  [ok] allowed SSH through ufw before enabling firewall\n'
+            fi
             sudo ufw default deny incoming
-            sudo ufw --force enable
+            sudo ufw --force enable \
+                || printf '  [warn] ufw enable deferred (e.g. chroot or kernel netfilter unavailable)\n' >&2
             enable_unit_safely ufw.service true "${is_booted}"
         else
             printf '  [warn] ufw command not found; skipping firewall activation\n' >&2
@@ -1538,17 +1544,26 @@ run_live_bootstrap() {
     if "${HAS_BLUETOOTH}"; then
         if [[ -L /etc/bluetooth/main.conf ]]; then
             printf '  [keep] /etc/bluetooth/main.conf is a symlink; skipping Experimental patch to avoid replacing dotfile link.\n' >&2
-        elif [[ -f /etc/bluetooth/main.conf ]] && ! grep -Eq '^[[:space:]]*Experimental[[:space:]]*=[[:space:]]*true' /etc/bluetooth/main.conf; then
-            local bt_tmp
+        elif [[ -f /etc/bluetooth/main.conf ]]; then
+            local bt_src bt_tmp
+            bt_src="$(make_temp_file "niridesk-bt-src")"
             bt_tmp="$(make_temp_file "niridesk-bt-main")"
-            if grep -Eq '^[[:space:]]*#[[:space:]]*Experimental[[:space:]]*=' /etc/bluetooth/main.conf; then
-                sed -E '0,/^[[:space:]]*#[[:space:]]*Experimental[[:space:]]*=.*/s//Experimental = true/' /etc/bluetooth/main.conf > "${bt_tmp}"
-            elif grep -Eq '^\[General\]' /etc/bluetooth/main.conf; then
-                awk '/^\[General\]/{print; print "Experimental = true"; next} {print}' /etc/bluetooth/main.conf > "${bt_tmp}"
-            else
-                { cat /etc/bluetooth/main.conf; printf '\n[General]\nExperimental = true\n'; } > "${bt_tmp}"
+            # Redirect targets user-owned temp file `${bt_src}`; only `cat` needs sudo.
+            # shellcheck disable=SC2024
+            if sudo cat /etc/bluetooth/main.conf > "${bt_src}" 2>/dev/null; then
+                if ! grep -Eq '^[[:space:]]*Experimental[[:space:]]*=[[:space:]]*true' "${bt_src}"; then
+                    if grep -Eq '^[[:space:]]*Experimental[[:space:]]*=[[:space:]]*false' "${bt_src}"; then
+                        sed -E '0,/^[[:space:]]*Experimental[[:space:]]*=[[:space:]]*false.*/s//Experimental = true/' "${bt_src}" > "${bt_tmp}"
+                    elif grep -Eq '^[[:space:]]*#[[:space:]]*Experimental[[:space:]]*=' "${bt_src}"; then
+                        sed -E '0,/^[[:space:]]*#[[:space:]]*Experimental[[:space:]]*=.*/s//Experimental = true/' "${bt_src}" > "${bt_tmp}"
+                    elif grep -Eq '^\[General\]' "${bt_src}"; then
+                        awk '/^\[General\]/{print; print "Experimental = true"; next} {print}' "${bt_src}" > "${bt_tmp}"
+                    else
+                        { cat "${bt_src}"; printf '\n[General]\nExperimental = true\n'; } > "${bt_tmp}"
+                    fi
+                    install_system_template "${bt_tmp}" /etc/bluetooth/main.conf 0644 false || true
+                fi
             fi
-            install_system_template "${bt_tmp}" /etc/bluetooth/main.conf 0644 false || true
         fi
         enable_unit_safely bluetooth.service true "${is_booted}"
     fi

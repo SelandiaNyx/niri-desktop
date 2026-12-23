@@ -232,6 +232,11 @@ fn parse_rgb_cli(args: &[String]) -> Result<CliCommand, RgbError> {
                                 "invalid --mode '{val}' (expected static, breath, or off)"
                             ))
                         })?;
+                        if mode == RgbMode::Direct {
+                            return Err(RgbError::Cli(
+                                "--mode direct requires a per-LED payload and is not supported by 'rgb set' (expected static, breath, or off)".into(),
+                            ));
+                        }
                     }
                     "--brightness" => {
                         let val = next_value(rest, &mut i, "--brightness")?;
@@ -252,6 +257,14 @@ fn parse_rgb_cli(args: &[String]) -> Result<CliCommand, RgbError> {
                         channel = val.parse::<u8>().map_err(|_| {
                             RgbError::Cli(format!("invalid --channel '{val}' (expected 0..7)"))
                         })?;
+                        if channel > 7 {
+                            return Err(RgbError::OutOfRange {
+                                name: "channel",
+                                value: u64::from(channel),
+                                min: 0,
+                                max: 7,
+                            });
+                        }
                     }
                     "--leds" => {
                         let val = next_value(rest, &mut i, "--leds")?;
@@ -322,6 +335,11 @@ fn parse_rgb_cli(args: &[String]) -> Result<CliCommand, RgbError> {
                                 "invalid --mode '{val}' (expected static, breath, or off)"
                             ))
                         })?;
+                        if mode == RgbMode::Direct {
+                            return Err(RgbError::Cli(
+                                "--mode direct requires a per-LED payload and is not supported by 'rgb sync-theme' (expected static, breath, or off)".into(),
+                            ));
+                        }
                     }
                     "--brightness" => {
                         let val = next_value(rest, &mut i, "--brightness")?;
@@ -377,6 +395,14 @@ fn parse_rgb_cli(args: &[String]) -> Result<CliCommand, RgbError> {
                         channel = val.parse::<u8>().map_err(|_| {
                             RgbError::Cli(format!("invalid --channel '{val}' (expected 0..7)"))
                         })?;
+                        if channel > 7 {
+                            return Err(RgbError::OutOfRange {
+                                name: "channel",
+                                value: u64::from(channel),
+                                min: 0,
+                                max: 7,
+                            });
+                        }
                     }
                     "--leds" => {
                         let val = next_value(rest, &mut i, "--leds")?;

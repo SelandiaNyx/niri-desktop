@@ -150,6 +150,7 @@ pub struct ShellCoordinator {
     pub last_stage_tray_anchor: Option<(i32, i32)>,
     pub residence_policy: StageUiResidencePolicy,
     pub eco_idle_trim_timer: Option<glib::SourceId>,
+    _focus_timer_stage_sub: Option<crate::surfaces::quick_deck::focus_timer::RailBadgeCallback>,
 
     // Real GTK4 Spatial Surfaces
     pub wallpaper: WallpaperSurface,
@@ -325,6 +326,7 @@ impl ShellCoordinator {
             last_stage_tray_anchor: None,
             residence_policy: initial_residence,
             eco_idle_trim_timer: None,
+            _focus_timer_stage_sub: None,
             wallpaper,
             rail,
             rail_tooltip,
@@ -342,6 +344,29 @@ impl ShellCoordinator {
         coord.sync_compositor_blur_all();
 
         let rc = Rc::new(RefCell::new(coord));
+
+        {
+            let weak_coord = Rc::downgrade(&rc);
+            let sub = crate::surfaces::quick_deck::focus_timer::subscribe_rail_badge(Rc::new(
+                move |_badge| {
+                    if let Some(strong) = weak_coord.upgrade() {
+                        let should_flush = {
+                            let mut guard = strong.borrow_mut();
+                            if guard.stage_rail_active {
+                                guard.stage_rail_dirty = true;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if should_flush {
+                            surfaces_lifecycle::schedule_coalesced_ui_flush(&strong);
+                        }
+                    }
+                },
+            ));
+            rc.borrow_mut()._focus_timer_stage_sub = Some(sub);
+        }
 
         {
             let weak_coord = Rc::downgrade(&rc);

@@ -354,8 +354,15 @@ pub(super) fn build_shell_layout_card(
         let guard_ref = Rc::clone(&updating_switches);
         frosted_switch.connect_state_set(move |_, frosted| {
             if !guard_ref.get() {
-                rt.theme_state.borrow_mut().opacity_override =
-                    if frosted { None } else { Some(1.0) };
+                let mut st = rt.theme_state.borrow_mut();
+                st.opacity_override = if frosted {
+                    let preset_opaque = niridesk_design::find_preset(&st.preset_id)
+                        .is_some_and(|p| p.elevation.studio_opacity >= 0.99);
+                    if preset_opaque { Some(0.92) } else { None }
+                } else {
+                    Some(1.0)
+                };
+                drop(st);
                 hooks_c.sync_theme_change(&rt, &coord_c, false);
             }
             glib::Propagation::Proceed

@@ -169,12 +169,12 @@ pub(super) fn populate_grouped_process_tree(
     // Partition by UID scope first, then group so `GpuOnly` preserves every member of a GPU-using
     // application (e.g. Chrome's GPU + renderer tabs stay aggregated into one true total!).
     let base_procs: Vec<ProcessEntry> = match scope {
-        ProcScopeFilter::User | ProcScopeFilter::GpuOnly => procs
+        ProcScopeFilter::User => procs
             .iter()
             .filter(|p| p.owned_by_current_user)
             .cloned()
             .collect(),
-        ProcScopeFilter::All => procs.to_vec(),
+        ProcScopeFilter::All | ProcScopeFilter::GpuOnly => procs.to_vec(),
     };
 
     let all_groups = build_process_groups(&base_procs, group_sort, ctx.self_pid, |p| {
@@ -186,8 +186,7 @@ pub(super) fn populate_grouped_process_tree(
         for p in procs {
             let excluded = match scope {
                 ProcScopeFilter::User => !p.owned_by_current_user,
-                ProcScopeFilter::GpuOnly => !p.owned_by_current_user,
-                ProcScopeFilter::All => false,
+                ProcScopeFilter::GpuOnly | ProcScopeFilter::All => false,
             };
             if !excluded {
                 continue;

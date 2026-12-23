@@ -2420,8 +2420,9 @@ pub fn build_subtab_bar(
     bar.add_css_class("nd-subtab-bar");
     bar.set_halign(gtk4::Align::Start);
 
-    let buttons: Rc<RefCell<Vec<(&'static str, gtk4::Button)>>> =
-        Rc::new(RefCell::new(Vec::with_capacity(tabs.len())));
+    type SubtabButtons = Rc<RefCell<Vec<(&'static str, glib::WeakRef<gtk4::Button>)>>>;
+    let buttons: SubtabButtons = Rc::new(RefCell::new(Vec::with_capacity(tabs.len())));
+    let mut created_btns: Vec<(&'static str, gtk4::Button)> = Vec::with_capacity(tabs.len());
     for (slug, label, icon_name) in tabs {
         let inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 5);
         let icon = safe_icon(Some(icon_name), "view-grid-symbolic");
@@ -2434,7 +2435,8 @@ pub fn build_subtab_bar(
         btn.update_property(&[gtk4::accessible::Property::Label(label)]);
         set_pointer(&btn);
         bar.append(&btn);
-        buttons.borrow_mut().push((slug, btn));
+        buttons.borrow_mut().push((slug, btn.downgrade()));
+        created_btns.push((slug, btn));
     }
 
     let scroller = gtk4::ScrolledWindow::builder()
@@ -2448,22 +2450,28 @@ pub fn build_subtab_bar(
 
     let pill_scroll_gen = Rc::new(Cell::new(0_u64));
     let switch_to: SubtabSwitchFn = {
-        let st = stack.clone();
+        let st_weak = stack.downgrade();
         let btns = Rc::clone(&buttons);
         let sc_weak = scroller.downgrade();
         let bar_weak = bar.downgrade();
         let pgen = Rc::clone(&pill_scroll_gen);
         Rc::new(move |slug: &str| {
+            let Some(st) = st_weak.upgrade() else {
+                return;
+            };
             if st.child_by_name(slug).is_none() {
                 return;
             }
             st.set_visible_child_name(slug);
             let mut active_btn: Option<gtk4::Button> = None;
-            for (s, b) in btns.borrow().iter() {
+            for (s, bw) in btns.borrow().iter() {
+                let Some(b) = bw.upgrade() else {
+                    continue;
+                };
                 let active = *s == slug;
                 if active {
                     b.add_css_class("active");
-                    active_btn = Some(b.clone());
+                    active_btn = Some(b);
                 } else {
                     b.remove_css_class("active");
                 }
@@ -2502,7 +2510,7 @@ pub fn build_subtab_bar(
         })
     };
 
-    for (slug, btn) in buttons.borrow().iter() {
+    for (slug, btn) in &created_btns {
         let sw = Rc::clone(&switch_to);
         let target: &'static str = slug;
         btn.connect_clicked(move |_| sw(target));

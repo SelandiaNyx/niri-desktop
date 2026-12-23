@@ -172,6 +172,12 @@ pub(super) fn build_quantum_guard_card(
     quantum_seg.container.add_css_class("nd-tabular");
     quantum_row.trailing.append(&quantum_seg.container);
     *seg_slot.borrow_mut() = Some(quantum_seg.clone());
+    {
+        let slot_clear = Rc::clone(&seg_slot);
+        quantum_seg.container.connect_destroy(move |_| {
+            slot_clear.borrow_mut().take();
+        });
+    }
     tune_list.append(&quantum_row.root);
 
     // Keep clock badge, caption & quantum segmented synced with incoming AudioSnapshot updates

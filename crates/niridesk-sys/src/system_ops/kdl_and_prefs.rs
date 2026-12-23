@@ -1026,7 +1026,11 @@ pub async fn set_default_app(
     desktop_id: &str,
 ) -> Result<(), SystemOpsError> {
     let trimmed = desktop_id.trim();
-    if trimmed.is_empty() || !trimmed.ends_with(".desktop") || trimmed.contains('/') {
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || !trimmed.ends_with(".desktop")
+        || trimmed.contains('/')
+    {
         return Err(SystemOpsError::Validation(format!(
             "invalid desktop entry ID: {trimmed}"
         )));
@@ -1037,8 +1041,14 @@ pub async fn set_default_app(
         ));
     }
     let mut cmd = Command::new("xdg-mime");
-    cmd.arg("default").arg(trimmed).args(role.mime_types());
-    let res = cmd.stdin(Stdio::null()).output().await?;
+    cmd.arg("default")
+        .arg(trimmed)
+        .args(role.mime_types())
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    let res = tokio::time::timeout(Duration::from_secs(5), cmd.output())
+        .await
+        .map_err(|_| SystemOpsError::CommandFailed("xdg-mime default timed out".into()))??;
     if !res.status.success() {
         return Err(SystemOpsError::CommandFailed(
             String::from_utf8_lossy(&res.stderr).trim().to_string(),
@@ -1197,8 +1207,16 @@ impl AppearanceConfigFile {
 
     pub fn save_to(&self, path: &Path) -> Result<(), SystemOpsError> {
         let mut clamped = self.clone();
-        clamped.opacity = clamped.opacity.clamp(0.65, 1.0);
-        clamped.font_scale = clamped.font_scale.clamp(0.85, 1.35);
+        clamped.opacity = if clamped.opacity.is_finite() {
+            clamped.opacity.clamp(0.65, 1.0)
+        } else {
+            Self::default().opacity
+        };
+        clamped.font_scale = if clamped.font_scale.is_finite() {
+            clamped.font_scale.clamp(0.85, 1.35)
+        } else {
+            Self::default().font_scale
+        };
         clamped.hue_nudge_deg = clamped
             .hue_nudge_deg
             .filter(|v| v.is_finite())

@@ -71,7 +71,7 @@ check_rust_production_guards() {
         # External test modules (`tests.rs`, `tests/**`, `mock_daemon.rs`, `self_test.rs`, `monkey.rs`)
         # are allowed to contain mock hardware IDs, connectors, or fixture passwd lines.
         case "${rel_rs}" in
-            */tests.rs|*/tests/*|*/mock_daemon.rs|*/self_test.rs|*/monkey.rs) ;;
+            */tests.rs|*/tests/*|*/mock_daemon.rs|*/self_test.rs|*/monkey.rs|*/monkey/*) ;;
             *) prod_rs+=("${rs_file}") ;;
         esac
     done < <(find "${src_dirs[@]}" -type f -name '*.rs' -print0 | LC_ALL=C sort -z)
@@ -1063,6 +1063,21 @@ run_config_checks() {
     check_packages_bootstrap_parity
     check_rust_production_guards
 
+    local pkg_sh
+    for pkg_sh in \
+        "${root}/packaging/arch/niridesk/PKGBUILD" \
+        "${root}/packaging/arch/niridesk/niridesk.install" \
+        "${root}/packaging/aur/niridesk-bin/PKGBUILD" \
+        "${root}/packaging/aur/niridesk-bin/niridesk.install"; do
+        if [[ -f "${pkg_sh}" ]]; then
+            if bash -n "${pkg_sh}"; then
+                step_ok "packaging syntax ok: ${pkg_sh#"${root}/"}"
+            else
+                step_fail "packaging syntax failed: ${pkg_sh#"${root}/"}"
+            fi
+        fi
+    done
+
     # Non-destructive script self-test matrix (dry-run, synthetic GPU & xe quirk probes)
     if timeout --kill-after=2s 5s "${root}/tools/niri-render-guard.sh" --dry-run --config "${root}/niri/conf/render-guard.kdl" >/dev/null; then
         step_ok "tools/niri-render-guard.sh --dry-run"
@@ -1478,7 +1493,6 @@ run_runtime_and_session_checks() {
             mpv
             papirus-icon-theme
             xdg-desktop-portal-gtk
-            xdg-desktop-portal-wlr
             polkit
             gnome-keyring
             fcitx5-gtk

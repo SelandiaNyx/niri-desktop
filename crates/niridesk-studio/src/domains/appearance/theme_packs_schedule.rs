@@ -141,9 +141,17 @@ pub(super) fn build_theme_packs_and_schedule_card(
         )),
     );
 
+    let ro = runtime.read_only_mode;
+    let ro_tip = tr(loc, "只读预览模式", "Read-only preview");
     let quick_save_btn = make_pill_button(tr(loc, "快速保存主题包", "Quick Save"), false);
     let export_btn = make_pill_button(tr(loc, "导出主题包", "Export .ndtheme"), false);
     let import_btn = make_pill_button(tr(loc, "导入主题包", "Import .ndtheme"), false);
+    if ro {
+        for b in [&quick_save_btn, &export_btn, &import_btn] {
+            b.set_sensitive(false);
+            b.set_tooltip_text(Some(ro_tip));
+        }
+    }
     actions.append(&quick_save_btn);
     actions.append(&export_btn);
     actions.append(&import_btn);
@@ -264,22 +272,38 @@ pub(super) fn build_theme_packs_and_schedule_card(
         let fixed_w = fixed_row.clone();
         let solar_w = solar_row.clone();
         let path_c = sched_path;
+        let rt_c = runtime.clone();
         let coord_c = coord.clone();
         Rc::new(move |next: DayNightSchedule| {
+            if rt_c.read_only_mode {
+                return;
+            }
             *sched_ref.borrow_mut() = next;
             fixed_w.set_visible(matches!(next, DayNightSchedule::FixedClock { .. }));
             solar_w.set_visible(matches!(next, DayNightSchedule::SolarLatitude { .. }));
             preview_w.set_text(&format_schedule_preview(&next, loc));
-            if let Some(p) = path_c.as_deref()
-                && let Err(err) = save_day_night_schedule(p, &next)
-            {
-                toast_msg(
-                    &coord_c,
-                    format!(
-                        "{}: {err}",
-                        tr(loc, "保存昼夜计划失败", "Failed to save schedule")
-                    ),
-                    4,
+            if let Some(p) = path_c.clone() {
+                let coord_err = coord_c.clone();
+                coord_c.spawn_scoped(
+                    &rt_c,
+                    async move {
+                        tokio::task::spawn_blocking(move || save_day_night_schedule(&p, &next))
+                            .await
+                            .map_err(|e| e.to_string())?
+                            .map_err(|e| e.to_string())
+                    },
+                    move |res| {
+                        if let Err(err) = res {
+                            toast_msg(
+                                &coord_err,
+                                format!(
+                                    "{}: {err}",
+                                    tr(loc, "保存昼夜计划失败", "Failed to save schedule")
+                                ),
+                                4,
+                            );
+                        }
+                    },
                 );
             }
         })
@@ -339,6 +363,16 @@ pub(super) fn build_theme_packs_and_schedule_card(
         })
     };
     let apply_now_btn = make_pill_button(tr(loc, "立即按计划应用", "Apply Now"), false);
+    if ro {
+        apply_now_btn.set_sensitive(false);
+        apply_now_btn.set_tooltip_text(Some(ro_tip));
+        mode_seg.container.set_sensitive(false);
+        day_h_spin.set_sensitive(false);
+        day_m_spin.set_sensitive(false);
+        night_h_spin.set_sensitive(false);
+        night_m_spin.set_sensitive(false);
+        lat_spin.set_sensitive(false);
+    }
     mode_lr.trailing.append(&mode_seg.container);
     mode_lr.trailing.append(&apply_now_btn);
 
@@ -436,6 +470,9 @@ pub(super) fn build_theme_packs_and_schedule_card(
         let rt = runtime.clone();
         let coord_c = coord.clone();
         quick_save_btn.connect_clicked(move |_| {
+            if rt.read_only_mode {
+                return;
+            }
             let Some(dir) = default_theme_packs_dir() else {
                 toast_msg(
                     &coord_c,
@@ -449,21 +486,31 @@ pub(super) fn build_theme_packs_and_schedule_card(
             let pack = pack_from_active_cfg(&cfg);
             let filename = format!("{}.ndtheme", theme_pack_slug(&pack.name));
             let target = dir.join(&filename);
-            match export_theme_pack(&pack, &target) {
-                Ok(saved) => toast_msg(
-                    &coord_c,
-                    match loc {
-                        UiLocale::ZhCn => format!("已保存主题包：{}", saved.display()),
-                        UiLocale::EnUs => format!("Saved theme pack: {}", saved.display()),
-                    },
-                    4,
-                ),
-                Err(err) => toast_msg(
-                    &coord_c,
-                    format!("{}: {err}", tr(loc, "保存主题包失败", "Export failed")),
-                    4,
-                ),
-            }
+            let coord_res = coord_c.clone();
+            coord_c.spawn_scoped(
+                &rt,
+                async move {
+                    tokio::task::spawn_blocking(move || export_theme_pack(&pack, &target))
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .map_err(|e| e.to_string())
+                },
+                move |res| match res {
+                    Ok(saved) => toast_msg(
+                        &coord_res,
+                        match loc {
+                            UiLocale::ZhCn => format!("已保存主题包：{}", saved.display()),
+                            UiLocale::EnUs => format!("Saved theme pack: {}", saved.display()),
+                        },
+                        4,
+                    ),
+                    Err(err) => toast_msg(
+                        &coord_res,
+                        format!("{}: {err}", tr(loc, "保存主题包失败", "Export failed")),
+                        4,
+                    ),
+                },
+            );
         });
     }
 
@@ -485,26 +532,41 @@ pub(super) fn build_theme_packs_and_schedule_card(
             }
             let dialog = builder.build();
             let win = btn.root().and_then(|r| r.downcast::<gtk4::Window>().ok());
+            let rt_save = rt.clone();
             let coord_res = coord_c.clone();
             dialog.save(win.as_ref(), gtk4::gio::Cancellable::NONE, move |res| {
+                if rt_save.read_only_mode {
+                    return;
+                }
                 if let Ok(file) = res
                     && let Some(path) = file.path()
                 {
-                    match export_theme_pack(&pack, &path) {
-                        Ok(saved) => toast_msg(
-                            &coord_res,
-                            match loc {
-                                UiLocale::ZhCn => format!("已导出主题包：{}", saved.display()),
-                                UiLocale::EnUs => format!("Exported: {}", saved.display()),
-                            },
-                            4,
-                        ),
-                        Err(err) => toast_msg(
-                            &coord_res,
-                            format!("{}: {err}", tr(loc, "导出失败", "Export failed")),
-                            4,
-                        ),
-                    }
+                    let pack_bg = pack.clone();
+                    let coord_done = coord_res.clone();
+                    coord_res.spawn_scoped(
+                        &rt_save,
+                        async move {
+                            tokio::task::spawn_blocking(move || export_theme_pack(&pack_bg, &path))
+                                .await
+                                .map_err(|e| e.to_string())?
+                                .map_err(|e| e.to_string())
+                        },
+                        move |exp_res| match exp_res {
+                            Ok(saved) => toast_msg(
+                                &coord_done,
+                                match loc {
+                                    UiLocale::ZhCn => format!("已导出主题包：{}", saved.display()),
+                                    UiLocale::EnUs => format!("Exported: {}", saved.display()),
+                                },
+                                4,
+                            ),
+                            Err(err) => toast_msg(
+                                &coord_done,
+                                format!("{}: {err}", tr(loc, "导出失败", "Export failed")),
+                                4,
+                            ),
+                        },
+                    );
                 }
             });
         });
@@ -540,61 +602,85 @@ pub(super) fn build_theme_packs_and_schedule_card(
                 win.as_ref(),
                 gtk4::gio::Cancellable::NONE,
                 move |res| {
+                    if rt_res.read_only_mode {
+                        return;
+                    }
                     if let Ok(file) = res
                         && let Some(path) = file.path()
                     {
-                        match import_theme_pack(&path) {
-                            Ok(pack) => {
-                                // Snapshot current theme before applying imported pack.
-                                if let Some(dir) = default_theme_packs_dir() {
-                                    let prev = pack_from_active_cfg(&rt_res.theme_state.borrow());
-                                    let _ = snapshot_before_apply(&dir, &prev);
+                        let prev_pack = pack_from_active_cfg(&rt_res.theme_state.borrow());
+                        let rt_done = rt_res.clone();
+                        let coord_done = coord_res.clone();
+                        let hooks_done = hooks_res.clone();
+                        coord_res.spawn_scoped(
+                            &rt_res,
+                            async move {
+                                tokio::task::spawn_blocking(move || {
+                                    let pack = import_theme_pack(&path)?;
+                                    if let Some(dir) = default_theme_packs_dir() {
+                                        let _ = snapshot_before_apply(&dir, &prev_pack);
+                                    }
+                                    Ok::<_, niridesk_design::ThemePackError>(pack)
+                                })
+                                .await
+                                .map_err(|e| e.to_string())?
+                                .map_err(|e| e.to_string())
+                            },
+                            move |imp_res| match imp_res {
+                                Ok(pack) => {
+                                    {
+                                        let mut st = rt_done.theme_state.borrow_mut();
+                                        st.mode = pack.mode;
+                                        st.dynamic_variant = pack.dynamic_variant;
+                                        st.wallpaper_seed = Some(pack.seed_hex.clone());
+                                        st.hue_nudge_deg = pack
+                                            .hue_nudge_deg
+                                            .filter(|v| v.is_finite())
+                                            .map(|v| {
+                                                (v as f32).clamp(
+                                                    niridesk_design::MIN_HUE_NUDGE_DEG as f32,
+                                                    niridesk_design::MAX_HUE_NUDGE_DEG as f32,
+                                                )
+                                            });
+                                        st.chroma_scale = pack
+                                            .chroma_scale
+                                            .filter(|v| v.is_finite())
+                                            .map(|v| {
+                                                (v as f32).clamp(
+                                                    niridesk_design::MIN_CHROMA_SCALE as f32,
+                                                    niridesk_design::MAX_CHROMA_SCALE as f32,
+                                                )
+                                            });
+                                        st.dynamic_palette_active = true;
+                                        st.optical_frost_ring = Some(pack.optical_frost_ring);
+                                        st.corner_override = Some(pack.corner_profile);
+                                        st.opacity_override = Some(pack.glass_opacity);
+                                        st.font_scale = pack.font_scale;
+                                    }
+                                    hooks_done.sync_theme_change(&rt_done, &coord_done, false);
+                                    toast_msg(
+                                        &coord_done,
+                                        match loc {
+                                            UiLocale::ZhCn => {
+                                                format!("已导入并应用：{}", pack.name)
+                                            }
+                                            UiLocale::EnUs => {
+                                                format!("Imported & applied: {}", pack.name)
+                                            }
+                                        },
+                                        4,
+                                    );
                                 }
-                                {
-                                    let mut st = rt_res.theme_state.borrow_mut();
-                                    st.mode = pack.mode;
-                                    st.dynamic_variant = pack.dynamic_variant;
-                                    st.wallpaper_seed = Some(pack.seed_hex.clone());
-                                    st.hue_nudge_deg = pack
-                                        .hue_nudge_deg
-                                        .filter(|v| v.is_finite())
-                                        .map(|v| {
-                                            (v as f32).clamp(
-                                                niridesk_design::MIN_HUE_NUDGE_DEG as f32,
-                                                niridesk_design::MAX_HUE_NUDGE_DEG as f32,
-                                            )
-                                        });
-                                    st.chroma_scale = pack
-                                        .chroma_scale
-                                        .filter(|v| v.is_finite())
-                                        .map(|v| {
-                                            (v as f32).clamp(
-                                                niridesk_design::MIN_CHROMA_SCALE as f32,
-                                                niridesk_design::MAX_CHROMA_SCALE as f32,
-                                            )
-                                        });
-                                    st.dynamic_palette_active = true;
-                                    st.optical_frost_ring = Some(pack.optical_frost_ring);
-                                    st.corner_override = Some(pack.corner_profile);
-                                    st.opacity_override = Some(pack.glass_opacity);
-                                    st.font_scale = pack.font_scale;
-                                }
-                                hooks_res.sync_theme_change(&rt_res, &coord_res, false);
-                                toast_msg(
-                                    &coord_res,
-                                    match loc {
-                                        UiLocale::ZhCn => format!("已导入并应用：{}", pack.name),
-                                        UiLocale::EnUs => format!("Imported & applied: {}", pack.name),
-                                    },
-                                    4,
-                                );
-                            }
-                            Err(err) => toast_msg(
-                                &coord_res,
-                                format!("{}: {err}", tr(loc, "主题包校验失败", "Import rejected")),
-                                5,
-                            ),
-                        }
+                                Err(err) => toast_msg(
+                                    &coord_done,
+                                    format!(
+                                        "{}: {err}",
+                                        tr(loc, "主题包校验失败", "Import rejected")
+                                    ),
+                                    5,
+                                ),
+                            },
+                        );
                     }
                 },
             );

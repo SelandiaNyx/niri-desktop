@@ -803,13 +803,15 @@ mod tests {
 
     #[test]
     fn desktop_mode_osd_handles_aliases_case_insensitivity_and_fallback() {
-        assert_eq!(format_desktop_mode_osd("  FOCUS ", UiLocale::EnUs).2, "Focus");
-        assert_eq!(format_desktop_mode_osd("work", UiLocale::ZhCn).2, "专注模式");
-        assert_eq!(format_desktop_mode_osd("GAME", UiLocale::ZhCn).2, "游戏模式");
-        assert_eq!(format_desktop_mode_osd("meeting", UiLocale::EnUs).2, "Presentation");
-        assert_eq!(format_desktop_mode_osd("battery", UiLocale::ZhCn).2, "节能模式");
-        assert_eq!(format_desktop_mode_osd("RESTORE", UiLocale::ZhCn).2, "已恢复先前模式");
-        assert_eq!(format_desktop_mode_osd("custom-xyz", UiLocale::EnUs).2, "Updated");
+        crate::run_on_gtk_test_thread(|| {
+            assert_eq!(format_desktop_mode_osd("  FOCUS ", UiLocale::EnUs).2, "Focus");
+            assert_eq!(format_desktop_mode_osd("work", UiLocale::ZhCn).2, "专注模式");
+            assert_eq!(format_desktop_mode_osd("GAME", UiLocale::ZhCn).2, "游戏模式");
+            assert_eq!(format_desktop_mode_osd("meeting", UiLocale::EnUs).2, "Presentation");
+            assert_eq!(format_desktop_mode_osd("battery", UiLocale::ZhCn).2, "节能模式");
+            assert_eq!(format_desktop_mode_osd("RESTORE", UiLocale::ZhCn).2, "已恢复先前模式");
+            assert_eq!(format_desktop_mode_osd("custom-xyz", UiLocale::EnUs).2, "Updated");
+        });
     }
 
     #[test]

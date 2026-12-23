@@ -738,17 +738,15 @@ pub fn parse_custom_window_rules_from_kdl(raw: &str) -> Vec<CustomWindowRule> {
         if skip_next_rule_block {
             let uncommented = trimmed.strip_prefix("//").map_or(trimmed, str::trim);
             if uncommented.starts_with("window-rule") && uncommented.contains('{') {
-                brace_depth = 1;
+                brace_depth = count_kdl_braces_outside_quotes(uncommented);
+                if brace_depth <= 0 {
+                    brace_depth = 0;
+                    skip_next_rule_block = false;
+                }
                 continue;
             }
             if brace_depth > 0 {
-                for ch in uncommented.chars() {
-                    if ch == '{' {
-                        brace_depth += 1;
-                    } else if ch == '}' {
-                        brace_depth -= 1;
-                    }
-                }
+                brace_depth += count_kdl_braces_outside_quotes(uncommented);
                 if brace_depth <= 0 {
                     brace_depth = 0;
                     skip_next_rule_block = false;
@@ -768,14 +766,7 @@ pub fn parse_custom_window_rules_from_kdl(raw: &str) -> Vec<CustomWindowRule> {
                 raw_buf.clear();
                 raw_buf.push_str(raw_line);
                 raw_buf.push('\n');
-                brace_depth = 0;
-                for ch in trimmed.chars() {
-                    if ch == '{' {
-                        brace_depth += 1;
-                    } else if ch == '}' {
-                        brace_depth -= 1;
-                    }
-                }
+                brace_depth = count_kdl_braces_outside_quotes(trimmed);
                 if brace_depth <= 0 {
                     if let Some(parsed) = parse_raw_window_rule_block(&raw_buf, fallback_idx) {
                         rules.push(parsed);
@@ -789,13 +780,7 @@ pub fn parse_custom_window_rules_from_kdl(raw: &str) -> Vec<CustomWindowRule> {
         } else {
             raw_buf.push_str(raw_line);
             raw_buf.push('\n');
-            for ch in trimmed.chars() {
-                if ch == '{' {
-                    brace_depth += 1;
-                } else if ch == '}' {
-                    brace_depth -= 1;
-                }
-            }
+            brace_depth += count_kdl_braces_outside_quotes(trimmed);
             if brace_depth <= 0 {
                 if let Some(parsed) = parse_raw_window_rule_block(&raw_buf, fallback_idx) {
                     rules.push(parsed);
@@ -809,6 +794,39 @@ pub fn parse_custom_window_rules_from_kdl(raw: &str) -> Vec<CustomWindowRule> {
     }
 
     rules
+}
+
+fn count_kdl_braces_outside_quotes(line: &str) -> i32 {
+    let mut delta = 0_i32;
+    let mut in_quote = false;
+    let mut escaped = false;
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quote = false;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            break;
+        }
+        match ch {
+            '"' => in_quote = true,
+            '{' => delta += 1,
+            '}' => delta -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    delta
 }
 
 /// Upsert or remove the `// BEGIN NIRIDESK CUSTOM WINDOW RULES` .. `// END NIRIDESK CUSTOM WINDOW RULES`

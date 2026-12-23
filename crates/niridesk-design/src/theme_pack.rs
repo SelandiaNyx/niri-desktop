@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -270,6 +270,7 @@ pub fn resolve_theme_pack(pack: &ThemePack) -> Result<ResolvedTheme, ThemePackEr
         seed,
         clean.dynamic_variant,
         clean.mode,
+        crate::tokens::EyeCareMode::Comfort,
         clean.corner_profile,
         clean.hue_nudge_deg.unwrap_or(0.0),
         clean.chroma_scale.unwrap_or(1.0),
@@ -474,8 +475,14 @@ fn write_pack_atomic(pack: &ThemePack, target: &Path) -> Result<PathBuf, ThemePa
     })?;
     if !parent.as_os_str().is_empty() {
         reject_if_symlink(parent)?;
-        fs::create_dir_all(parent).map_err(|e| ThemePackError::Io(e.to_string()))?;
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        if !parent.exists() {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+                .map_err(|e| ThemePackError::Io(e.to_string()))?;
+        }
     }
 
     let seq = PACK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);

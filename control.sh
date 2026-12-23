@@ -115,7 +115,7 @@ choose_action_interactive() {
         printf '\n%s\n' \
             "$(msg_tr 'NiriDesk · Spatial Desktop Controller' 'NiriDesk · 原生空间桌面管理')" \
             "$(msg_tr '  1) Install (build + link + deploy)' '  1) 安装（编译 + 链接 + 部署）')" \
-            "$(msg_tr '  2) Build all 8 release binaries only' '  2) 仅编译并链接全部 8 个原生 Rust 组件')" \
+            "$(msg_tr '  2) Build all 9 release binaries only' '  2) 仅编译并链接全部 9 个原生 Rust 组件')" \
             "$(msg_tr '  3) Update configuration & binaries' '  3) 更新编译产物与本地配置')" \
             "$(msg_tr '  4) Status / Doctor' '  4) 查看部署状态与诊断')" \
             "$(msg_tr '  5) Check (validate + clippy + tests)' '  5) 完整自检（check.sh）')" \
@@ -631,7 +631,12 @@ deploy_configs() {
                 printf '[dry-run] retire legacy unit %s\n' "${dest}"
             else
                 if command -v systemctl >/dev/null 2>&1; then
-                    run_with_timeout 10 systemctl --user disable --now "${unit_base}" >/dev/null 2>&1 || true
+                    case "${unit_base}" in
+                        *@*) ;;
+                        *.service|*.target|*.timer)
+                            run_with_timeout 10 systemctl --user disable --now "${unit_base}" >/dev/null 2>&1 || true
+                            ;;
+                    esac
                 fi
                 backup_dest="${backup_root}/retired/${rel}"
                 mkdir -p -- "$(dirname -- "${backup_dest}")"
@@ -641,7 +646,18 @@ deploy_configs() {
             fi
         fi
         local wants_link
-        for wants_link in "${config_home}/systemd/user"/*.wants/"${unit_base}" "${config_home}/systemd/user"/*.wants/*"${unit_base}"*; do
+        local wants_globs=()
+        case "${unit_base}" in
+            *@*)
+                local unit_pfx="${unit_base%%@*}@"
+                local unit_sfx="${unit_base#*@}"
+                wants_globs=("${config_home}/systemd/user"/*.wants/"${unit_pfx}"*"${unit_sfx}")
+                ;;
+            *.service|*.target|*.timer)
+                wants_globs=("${config_home}/systemd/user"/*.wants/"${unit_base}")
+                ;;
+        esac
+        for wants_link in "${wants_globs[@]}"; do
             [[ -L "${wants_link}" ]] || continue
             if "${dry_run}"; then
                 printf '[dry-run] remove stale wants symlink %s\n' "${wants_link}"
@@ -677,7 +693,7 @@ is_release_binary_stale() {
             done
             ;;
         niridesk-wallpaperd)
-            for c in niridesk-wallpaperd niridesk-wayland; do
+            for c in niridesk-wallpaperd niridesk-design niridesk-wayland; do
                 [[ -d "${root}/crates/${c}" ]] && probe_paths+=("${root}/crates/${c}")
             done
             ;;
@@ -1009,6 +1025,17 @@ run_uninstall() {
         if [[ -L "${dst_bin}" ]] && [[ "$(readlink -- "${dst_bin}")" == "${root}/target/"* ]]; then
             rm -f -- "${dst_bin}"
             printf '  unlinked %s\n' "${dst_bin}"
+        fi
+    done
+
+    local comp_path
+    for comp_path in \
+        "${data_home}/bash-completion/completions/niridesk-ctl" \
+        "${config_home}/fish/completions/niridesk-ctl.fish" \
+        "${data_home}/zsh/site-functions/_niridesk-ctl"; do
+        if [[ -f "${comp_path}" || -L "${comp_path}" ]]; then
+            rm -f -- "${comp_path}"
+            printf '  removed completion %s\n' "${comp_path}"
         fi
     done
 

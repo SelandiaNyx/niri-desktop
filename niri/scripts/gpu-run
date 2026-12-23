@@ -22,6 +22,9 @@ EOF
 SCRIPT_SELF="$(readlink -f -- "${BASH_SOURCE[0]}")"
 SCRIPT_DIR="$(dirname -- "${SCRIPT_SELF}")"
 GPU_TOPOLOGY_LIB="${SCRIPT_DIR}/../../tools/lib-gpu-topology.sh"
+if [[ ! -r "${GPU_TOPOLOGY_LIB}" ]] && [[ -r /usr/share/niridesk/tools/lib-gpu-topology.sh ]]; then
+    GPU_TOPOLOGY_LIB="/usr/share/niridesk/tools/lib-gpu-topology.sh"
+fi
 if [[ ! -r "${GPU_TOPOLOGY_LIB}" ]]; then
     printf 'gpu-run: missing shared helper %s\n' "${GPU_TOPOLOGY_LIB}" >&2
     exit 1

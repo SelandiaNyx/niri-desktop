@@ -24,7 +24,7 @@ for arg in "$@"; do
             has_action=true
             forward_args+=("uninstall")
             ;;
-        install|build|update|repair|uninstall|status|check|print-sudo-cleanup)
+        install|build|update|repair|uninstall|status|check|print-sudo-cleanup|clean-cache)
             has_action=true
             [[ "${arg}" != "uninstall" ]] || is_uninstall=true
             forward_args+=("${arg}")

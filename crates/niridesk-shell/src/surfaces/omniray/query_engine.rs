@@ -30,7 +30,9 @@ use niridesk_sys::{
 };
 
 use super::commands_catalog::{OS_ACTIONS, OsActionEntry, STUDIO_SETTINGS, StudioSettingEntry};
-use super::power_modes::{FileSearchResult, UserProcessEntry, list_user_processes, score_window_fuzzy};
+use super::power_modes::{
+    FileSearchResult, UserProcessEntry, filter_cached_user_processes, score_window_fuzzy,
+};
 use crate::state::{OmniMode, ShellModel, now_epoch_ms};
 
 pub(crate) const MAX_DISPLAY_RESULTS: usize = 48;
@@ -209,12 +211,13 @@ pub(crate) fn build_omni_items_with_extras(
     snippets: &[SnippetEntry],
     file_results: &[FileSearchResult],
 ) -> Vec<OmniItem> {
-    build_omni_items_with_clip_filter(
+    build_omni_items_with_all(
         model,
         active_mode,
         q_str,
         snippets,
         file_results,
+        &[],
         ClipboardCategory::All,
         None,
     )
@@ -259,14 +262,16 @@ pub(crate) fn filter_clipboard_summaries(
     matched
 }
 
-/// Extended builder supporting lazy snippets (`;`), async file results (`.`), and
-/// zero-DB-query in-memory Clipboard 2.0 category filtering.
-pub(crate) fn build_omni_items_with_clip_filter(
+/// Extended builder supporting lazy snippets (`;`), async file results (`.`), cached
+/// process snapshots (`!`), and zero-DB-query in-memory Clipboard 2.0 category filtering.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_omni_items_with_all(
     model: &ShellModel,
     active_mode: OmniMode,
     q_str: &str,
     snippets: &[SnippetEntry],
     file_results: &[FileSearchResult],
+    proc_results: &[UserProcessEntry],
     clip_category: ClipboardCategory,
     cached_clip_summaries: Option<&[ClipboardSummary]>,
 ) -> Vec<OmniItem> {
@@ -310,7 +315,7 @@ pub(crate) fn build_omni_items_with_clip_filter(
         }
         PowerPrefix::Process => {
             let proc_q = q_str.trim_start_matches('!').trim();
-            return list_user_processes(proc_q, MAX_DISPLAY_RESULTS)
+            return filter_cached_user_processes(proc_results, proc_q, MAX_DISPLAY_RESULTS)
                 .into_iter()
                 .map(OmniItem::Process)
                 .collect();

@@ -93,18 +93,12 @@ FALLBACK_CANDIDATES=(
     swaylock
 )
 
-# Optional official Arch enhancers (`satty`: legacy annotation fallback; `lsp-plugins-lv2`: optional PipeWire/EasyEffects EQ).
+# Optional official Arch enhancers (`lsp-plugins-lv2`: optional PipeWire/EasyEffects EQ).
 BOOST_PACKAGES=(
-    power-profiles-daemon
     scx-scheds
-    satty
     btop
     nvtop
     gpu-screen-recorder
-    tesseract
-    tesseract-data-eng
-    tesseract-data-chi_sim
-    xdg-desktop-portal-gnome
     lsp-plugins-lv2
 )
 

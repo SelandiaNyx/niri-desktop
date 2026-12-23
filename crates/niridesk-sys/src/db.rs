@@ -1306,7 +1306,10 @@ impl StateStore {
     fn clipboard_like_pattern(trimmed_query: &str) -> String {
         format!(
             "%{}%",
-            trimmed_query.replace('%', "\\%").replace('_', "\\_")
+            trimmed_query
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_")
         )
     }
 

@@ -538,10 +538,12 @@ pub fn resolve_dynamic_theme(req: &DynamicThemeRequest) -> ResolvedTheme {
 
 /// Solve a dynamic theme with fine OKLCH hue nudge (`-30.0..=30.0`) and chroma multiplier
 /// (`0.50..=1.35`) while strictly preserving the WCAG 2.1 AAA `>= 7.0:1` primary ink invariant.
+#[allow(clippy::too_many_arguments)]
 pub fn solve_dynamic_theme_tuned(
     seed: Rgb,
     variant: DynamicVariant,
     mode: ColorMode,
+    eye_care: EyeCareMode,
     corner: CornerProfile,
     hue_nudge_deg: f64,
     chroma_scale: f64,
@@ -557,7 +559,7 @@ pub fn solve_dynamic_theme_tuned(
         seed: tuned_seed,
         variant,
         mode,
-        eye_care: EyeCareMode::Comfort,
+        eye_care,
         corner_profile: corner,
         reduced_motion: false,
         opacity_override: None,
@@ -1028,6 +1030,7 @@ mod tests {
             seed,
             DynamicVariant::TonalSpot,
             ColorMode::Dark,
+            EyeCareMode::Comfort,
             CornerProfile::SoftTactile,
             0.0,
             1.0,
@@ -1035,6 +1038,33 @@ mod tests {
         );
         assert_eq!(base.roles.accent, neutral_tuned.roles.accent);
         assert_eq!(base.roles.background, neutral_tuned.roles.background);
+
+        let tuned_std = solve_dynamic_theme_tuned(
+            seed,
+            DynamicVariant::TonalSpot,
+            ColorMode::Dark,
+            EyeCareMode::Standard,
+            CornerProfile::SoftTactile,
+            15.0,
+            1.1,
+            true,
+        );
+        let tuned_warm = solve_dynamic_theme_tuned(
+            seed,
+            DynamicVariant::TonalSpot,
+            ColorMode::Dark,
+            EyeCareMode::NightWarm,
+            CornerProfile::SoftTactile,
+            15.0,
+            1.1,
+            true,
+        );
+        assert_eq!(tuned_std.eye_care, EyeCareMode::Standard);
+        assert_eq!(tuned_warm.eye_care, EyeCareMode::NightWarm);
+        assert_ne!(
+            tuned_std.roles.background, tuned_warm.roles.background,
+            "EyeCareMode must affect solved dynamic colors even with hue/chroma tuning"
+        );
 
         // NaN/Inf inputs gracefully sanitize to neutral defaults.
         assert_eq!(nudge_and_scale_seed(seed, f64::NAN, f64::INFINITY), seed);
@@ -1046,6 +1076,7 @@ mod tests {
                         seed,
                         variant,
                         mode,
+                        EyeCareMode::Comfort,
                         CornerProfile::ArchitecturalCrisp,
                         nudge,
                         scale,

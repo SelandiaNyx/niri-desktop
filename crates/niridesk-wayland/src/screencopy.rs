@@ -1471,16 +1471,31 @@ impl ScreencopyClient {
             return Err(ScreencopyError::NoSupportedFormat);
         };
 
-        let byte_size = (offer.stride as usize)
-            .checked_mul(offer.height as usize)
-            .ok_or_else(|| ScreencopyError::InvalidGeometry("shm buffer size overflow".into()))?;
-        let shm_mem = ShmBufferMem::allocate(c"niridesk-screencopy", byte_size)?;
+        let byte_size = match (offer.stride as usize).checked_mul(offer.height as usize) {
+            Some(sz) => sz,
+            None => {
+                frame.destroy();
+                let _ = self.conn.flush();
+                return Err(ScreencopyError::InvalidGeometry("shm buffer size overflow".into()));
+            }
+        };
+        let shm_mem = match ShmBufferMem::allocate(c"niridesk-screencopy", byte_size) {
+            Ok(mem) => mem,
+            Err(err) => {
+                frame.destroy();
+                let _ = self.conn.flush();
+                return Err(ScreencopyError::Io(err));
+            }
+        };
 
-        let shm = self
-            .state
-            .shm
-            .clone()
-            .ok_or(ScreencopyError::MissingGlobal("wl_shm"))?;
+        let shm = match self.state.shm.clone() {
+            Some(s) => s,
+            None => {
+                frame.destroy();
+                let _ = self.conn.flush();
+                return Err(ScreencopyError::MissingGlobal("wl_shm"));
+            }
+        };
         let qh = self.event_queue.handle();
 
         let pool = shm.create_pool(shm_mem.as_fd(), byte_size as i32, &qh, ());

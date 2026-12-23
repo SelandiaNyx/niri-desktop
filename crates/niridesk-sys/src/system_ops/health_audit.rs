@@ -309,15 +309,16 @@ async fn inspect_niri_guard_kdls(niri_dir: &Path) -> NiriGuardsAudit {
         };
 
         if meta.file_type().is_symlink() {
-            let (Some(root_c), Ok(target_c)) = (niri_canon.as_ref(), fs::canonicalize(&path))
-            else {
+            let Ok(target_c) = fs::canonicalize(&path) else {
                 audit.invalid.push(label);
                 continue;
             };
-            if !target_c.starts_with(root_c) || !target_c.is_file() {
+            // Allow valid regular-file symlinks (Stow / chezmoi dotfiles); reject dangling or non-file targets.
+            if !target_c.is_file() {
                 audit.invalid.push(label);
                 continue;
             }
+            let _ = &niri_canon;
         } else if !meta.is_file() {
             audit.invalid.push(label);
             continue;

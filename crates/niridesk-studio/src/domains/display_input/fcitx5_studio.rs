@@ -1482,6 +1482,12 @@ pub(super) fn build_fcitx5_studio_card(
         })
     };
     *refresh_hook.borrow_mut() = Some(Rc::clone(&trigger_probe));
+    {
+        let slot_clear = Rc::clone(&refresh_hook);
+        card.connect_destroy(move |_| {
+            slot_clear.borrow_mut().take();
+        });
+    }
 
     // ========================================================================
     // Wire Tier 1 Buttons (Refresh, Reload, Preferences, 1-Click Bundles)

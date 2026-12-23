@@ -507,6 +507,14 @@ pub(super) fn build_monitors_canvas_card(
         })
     };
     *scale_refresh_slot.borrow_mut() = Some(Rc::clone(&refresh_canvas_readouts));
+    {
+        let seg_clear = Rc::clone(&scale_seg_slot);
+        let ref_clear = Rc::clone(&scale_refresh_slot);
+        scale_seg.container.connect_destroy(move |_| {
+            seg_clear.borrow_mut().take();
+            ref_clear.borrow_mut().take();
+        });
+    }
 
     // Drag gesture on canvas
     {

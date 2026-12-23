@@ -1854,26 +1854,7 @@ fn create_unique_stage_dir() -> std::io::Result<TempStageDir> {
 }
 
 fn copy_kdl_tree_nosymlink(src_root: &Path, dst_root: &Path) -> std::io::Result<()> {
-    if !src_root.is_dir() {
-        return Ok(());
-    }
-    for entry in fs::read_dir(src_root)?.flatten() {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if ft.is_symlink() {
-            continue;
-        }
-        let path = entry.path();
-        let dst = dst_root.join(entry.file_name());
-        if ft.is_dir() {
-            fs::DirBuilder::new().mode(0o700).create(&dst)?;
-            copy_kdl_tree_nosymlink(&path, &dst)?;
-        } else if ft.is_file() && path.extension().and_then(|e| e.to_str()) == Some("kdl") {
-            fs::copy(&path, &dst)?;
-        }
-    }
-    Ok(())
+    crate::system_ops::copy_kdl_tree(src_root, dst_root)
 }
 
 /// Stage `new_content` into a `0o700` temporary tree, validate the full `root_config` via

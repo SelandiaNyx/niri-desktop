@@ -498,7 +498,8 @@ pub(super) fn build_dynamic_remix_card(
             let hooks_bg = hooks_c.clone();
             let seeds_bg = Rc::clone(&seeds_ref);
             let areas_bg = areas_ref.clone();
-            rt.spawn_on_main(
+            coord_c.spawn_scoped(
+                &rt,
                 async move {
                     tokio::task::spawn_blocking(move || {
                         let wp = WallpaperStateFile::load_default();
@@ -507,10 +508,23 @@ pub(super) fn build_dynamic_remix_card(
                             .as_ref()
                             .and_then(|s| {
                                 let p = Path::new(&s.path);
-                                if p.is_file() {
+                                let ext_ok = p
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .is_some_and(|e| {
+                                        matches!(
+                                            e.to_ascii_lowercase().as_str(),
+                                            "png" | "jpg" | "jpeg" | "webp" | "bmp" | "avif"
+                                        )
+                                    });
+                                if p.is_file() && ext_ok {
                                     Some(p.to_path_buf())
                                 } else {
-                                    s.fallback.as_deref().map(Path::new).filter(|f| f.is_file()).map(Path::to_path_buf)
+                                    s.fallback
+                                        .as_deref()
+                                        .map(Path::new)
+                                        .filter(|f| f.is_file())
+                                        .map(Path::to_path_buf)
                                 }
                             })?;
                         let cache_dir = default_color_cache_dir();
@@ -603,6 +617,7 @@ pub(super) fn build_dynamic_remix_card(
                     base_c.get(),
                     cfg.dynamic_variant,
                     cfg.mode,
+                    cfg.eye_care,
                     cfg.resolved.corner_profile,
                     hn,
                     cs,

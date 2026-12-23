@@ -964,18 +964,19 @@ pub fn apply_logind_power_policy_via_polkit(
     Ok(())
 }
 
-/// Strictly validate a Linux battery power_supply identifier (`BAT[0-9A-Za-z_-]*`).
+/// Strictly validate a Linux battery power_supply identifier (`CMB0`, `BATT`, `BAT0`, `sbs-*`, etc.).
 pub fn validate_battery_name(battery_name: &str) -> Result<String, SystemOpsError> {
     let clean = battery_name.trim();
-    if !clean.starts_with("BAT")
-        || clean.len() < 4
+    if clean.is_empty()
         || clean.len() > 32
-        || !clean[3..]
+        || clean.starts_with('-')
+        || clean.contains("..")
+        || !clean
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
     {
         return Err(SystemOpsError::Validation(format!(
-            "invalid battery name '{battery_name}' (expected BAT[0-9A-Za-z_-]+)"
+            "invalid battery name '{battery_name}' (expected [A-Za-z0-9_-]{{1,32}})"
         )));
     }
     Ok(clean.to_string())
@@ -1160,7 +1161,10 @@ pub fn apply_zram_config_via_polkit(size_expr: &str, algo: &str) -> Result<(), S
     }
     let rendered = render_zram_generator_conf(size_expr, algo)?;
     validate_ini_or_conf_text(&rendered)?;
-    backup_etc_file_if_readable(Path::new(ZRAM_GENERATOR_DROPIN_PATH), "etc.zram_generator")?;
+    backup_etc_file_if_readable(
+        Path::new(ZRAM_GENERATOR_DROPIN_PATH),
+        crate::system_ops::SPEC_ID_ZRAM,
+    )?;
     let staged = write_staged_polkit_file(rendered.as_bytes())?;
     let args = build_zram_polkit_args(&staged.file_path)?;
     let _ = run_pkexec_sync(&args)?;

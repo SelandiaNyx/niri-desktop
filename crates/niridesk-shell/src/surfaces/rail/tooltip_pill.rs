@@ -1031,7 +1031,11 @@ pub(crate) fn resolve_stage_rail_tooltip_rich(
                     Some(tr(loc, "点击连接设备", "Click to connect").to_string()),
                 )
             } else {
-                let joined = connected.into_iter().take(2).collect::<Vec<_>>().join("、");
+                let joined = connected
+                    .into_iter()
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .join(tr(loc, "、", ", "));
                 RailTooltipCopy::new(
                     tr(loc, "蓝牙已连接", "Bluetooth Connected"),
                     None,

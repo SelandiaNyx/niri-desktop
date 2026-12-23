@@ -16,14 +16,13 @@
 //! ## Numerical & Security Invariants
 //! - All solar trigonometry clamps `cos_ha` strictly to `[-1.0, 1.0]` before `acos()`, preventing
 //!   `NaN` at extreme latitudes (`±66.6°..±90°`).
-//! - Uses zero external crates beyond `serde + thiserror` already in `niridesk-design`.
+//! - Uses zero external crates beyond `libc + serde + thiserror` already in `niridesk-design`.
 
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -345,30 +344,28 @@ pub fn utc_minute_and_doy_from_unix(unix_secs: u64) -> (u16, u16) {
     (minute_of_day, doy.clamp(1, 366))
 }
 
-/// Return best-effort local `(minute_of_day, day_of_year)` via system `date`, falling back safely
-/// to pure-Rust UTC math when `date` is unavailable.
+/// Return local `(minute_of_day, day_of_year)` in-process via `libc::localtime_r`,
+/// falling back safely to pure-Rust UTC math on error.
 pub fn current_local_minute_and_doy() -> (u16, u16) {
-    if let Ok(out) = Command::new("date").arg("+%H:%M:%j").output()
-        && out.status.success()
-    {
-        let text = String::from_utf8_lossy(&out.stdout);
-        let parts: Vec<&str> = text.trim().split(':').collect();
-        if parts.len() == 3
-            && let (Ok(hh), Ok(mm), Ok(doy)) = (
-                parts[0].parse::<u16>(),
-                parts[1].parse::<u16>(),
-                parts[2].parse::<u16>(),
-            )
-            && hh < 24
-            && mm < 60
-            && (1..=366).contains(&doy)
-        {
-            return (hh * 60 + mm, doy);
-        }
-    }
     let unix_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
+    let t = unix_secs as libc::time_t;
+    let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
+    // SAFETY: `t` and `tm` are valid pointers; `localtime_r` is thread-safe and writes into `tm`.
+    let res = unsafe { libc::localtime_r(&t, tm.as_mut_ptr()) };
+    if !res.is_null() {
+        let tm = unsafe { tm.assume_init() };
+        if (0..24).contains(&tm.tm_hour)
+            && (0..60).contains(&tm.tm_min)
+            && (0..366).contains(&tm.tm_yday)
+        {
+            return (
+                (tm.tm_hour * 60 + tm.tm_min) as u16,
+                (tm.tm_yday + 1) as u16,
+            );
+        }
+    }
     utc_minute_and_doy_from_unix(unix_secs)
 }
 

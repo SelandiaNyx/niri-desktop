@@ -64,6 +64,9 @@ pub enum EffectsError {
 
     #[error("background worker channel closed")]
     ChannelClosed,
+
+    #[error("invalid protocol state: {0}")]
+    InvalidState(&'static str),
 }
 
 // ============================================================================
@@ -440,25 +443,11 @@ impl IdleWatcher {
         let target_surface = if let Some(ext_surf) = surface {
             ext_surf.clone()
         } else {
-            let comp = self
-                .state
-                .compositor
-                .as_ref()
-                .ok_or(EffectsError::MissingGlobal("wl_compositor"))?;
-            let surf = comp.create_surface(&self.qh, ());
-            if let Some(shm) = self.state.shm.as_ref()
-                && let Ok(memfd) = create_memfd_with_bytes(c"niridesk-idle-1x1", &[0, 0, 0, 0])
-            {
-                let pool = shm.create_pool(memfd.as_fd(), 4, &self.qh, ());
-                let buf = pool.create_buffer(0, 1, 1, 4, wl_shm::Format::Argb8888, &self.qh, ());
-                surf.attach(Some(&buf), 0, 0);
-                surf.damage_buffer(0, 0, 1, 1);
-                self.inhibitor_buffer = Some(buf);
-                self.inhibitor_shm_pool = Some(pool);
-            }
-            surf.commit();
-            self.inhibitor_surface = Some(surf.clone());
-            surf
+            // Per `idle-inhibit-unstable-v1`, an inhibitor only takes effect on a mapped visible
+            // surface on an output. Do not silently claim inhibition succeeded with a dead surface.
+            return Err(EffectsError::InvalidState(
+                "zwp_idle_inhibit_manager_v1 requires an active mapped wl_surface",
+            ));
         };
 
         self.inhibitor = Some(SurfaceIdleInhibitor::new(mgr, &target_surface, &self.qh));
@@ -918,7 +907,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for GammaWaylandState {
                     if let Some(ctrl) = slot.control.take() {
                         ctrl.destroy();
                     }
-                    slot.output.release();
+                    if slot.output.version() >= 3 {
+                        slot.output.release();
+                    }
                 }
             }
             _ => {}

@@ -15,12 +15,14 @@ conflicts=('niridesk')
 depends=(
   'alacritty'
   'cairo'
+  'curl'
   'gtk4'
   'gtk4-layer-shell'
   'libadwaita'
   'libnotify'
   'libpulse'
   'librsvg'
+  'libwebp'
   'libxkbcommon'
   'mpv'
   'niri'
@@ -30,13 +32,16 @@ depends=(
   'pango'
   'papirus-icon-theme'
   'pipewire'
+  'pipewire-pulse'
   'polkit'
   'qt6ct'
   'sqlite'
   'ttf-jetbrains-mono-nerd'
   'wireplumber'
   'wl-clipboard'
+  'xdg-desktop-portal-gtk'
   'xdg-utils'
+  'xwayland-satellite'
 )
 optdepends=(
   'ddcutil: on-demand DDC/CI external monitor brightness control (zero libddcutil SONAME linkage)'
@@ -107,4 +112,9 @@ package() {
 
   install -dm0755 "${pkgdir}/usr/share/niridesk"
   cp -a "${root}/share/niridesk/." "${pkgdir}/usr/share/niridesk/"
+
+  if [[ -f "${root}/share/licenses/niridesk/LICENSE" ]]; then
+    install -Dm0644 "${root}/share/licenses/niridesk/LICENSE" \
+      "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  fi
 }

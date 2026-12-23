@@ -102,6 +102,7 @@ enum RegexAst {
     CharClass {
         negated: bool,
         ranges: Vec<(char, char)>,
+        shorthands: Vec<char>,
     },
     ScopedFlags {
         ci: Option<bool>,
@@ -213,7 +214,7 @@ fn parse_regex_seq(
             }
             if saw_flag && scan < chars.len() && chars[scan] == ')' {
                 *pos = scan + 1;
-                let rest = parse_regex_seq(chars, pos, in_group, depth)?;
+                let rest = parse_regex_alt(chars, pos, in_group, depth)?;
                 items.push(RegexAst::ScopedFlags {
                     ci: set_ci,
                     multiline: set_ml,
@@ -335,25 +336,52 @@ fn parse_regex_atom(
                 *pos += 1;
             }
             let mut ranges = Vec::new();
+            let mut shorthands = Vec::new();
             let mut first = true;
             while *pos < chars.len() {
                 let c = chars[*pos];
                 if c == ']' && !first {
                     *pos += 1;
-                    return Ok(RegexAst::CharClass { negated, ranges });
+                    return Ok(RegexAst::CharClass {
+                        negated,
+                        ranges,
+                        shorthands,
+                    });
                 }
                 first = false;
                 *pos += 1;
-                let start_ch = if c == '\\' {
+                if c == '\\' {
                     if *pos >= chars.len() {
                         return Err("trailing '\\' in char class".into());
                     }
                     let esc = chars[*pos];
                     *pos += 1;
-                    unescape_regex_char(esc)
-                } else {
-                    c
-                };
+                    if matches!(esc, 'd' | 'D' | 'w' | 'W' | 's' | 'S') {
+                        shorthands.push(esc);
+                        continue;
+                    }
+                    let start_ch = unescape_regex_char(esc);
+                    if *pos + 1 < chars.len() && chars[*pos] == '-' && chars[*pos + 1] != ']' {
+                        *pos += 1;
+                        let end_raw = chars[*pos];
+                        *pos += 1;
+                        let end_ch = if end_raw == '\\' {
+                            if *pos >= chars.len() {
+                                return Err("trailing '\\' in char range".into());
+                            }
+                            let e2 = chars[*pos];
+                            *pos += 1;
+                            unescape_regex_char(e2)
+                        } else {
+                            end_raw
+                        };
+                        ranges.push((start_ch, end_ch));
+                    } else {
+                        ranges.push((start_ch, start_ch));
+                    }
+                    continue;
+                }
+                let start_ch = c;
 
                 if *pos + 1 < chars.len() && chars[*pos] == '-' && chars[*pos + 1] != ']' {
                     *pos += 1;
@@ -466,12 +494,24 @@ fn eval_regex_node(
             };
             if ok { vec![idx + 1] } else { Vec::new() }
         }
-        RegexAst::CharClass { negated, ranges } => {
+        RegexAst::CharClass {
+            negated,
+            ranges,
+            shorthands,
+        } => {
             if idx >= chars.len() {
                 return Vec::new();
             }
             let c = chars[idx];
-            let mut in_range = false;
+            let mut in_range = shorthands.iter().any(|&sh| match sh {
+                'd' => c.is_ascii_digit(),
+                'D' => !c.is_ascii_digit(),
+                'w' => c.is_alphanumeric() || c == '_',
+                'W' => !(c.is_alphanumeric() || c == '_'),
+                's' => c.is_whitespace(),
+                'S' => !c.is_whitespace(),
+                _ => false,
+            });
             for &(lo, hi) in ranges {
                 if flags.ci {
                     let c_lo = c.to_ascii_lowercase();

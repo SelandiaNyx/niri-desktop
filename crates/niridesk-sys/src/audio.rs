@@ -616,12 +616,17 @@ impl AudioController {
 }
 
 async fn run_pactl_text(args: &[&str]) -> Result<String, AudioError> {
-    let out = Command::new("pactl")
-        .args(args)
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .output()
-        .await?;
+    let out = tokio::time::timeout(
+        Duration::from_secs(5),
+        Command::new("pactl")
+            .args(args)
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| AudioError::CommandFailed("pactl command timed out".into()))??;
     if !out.status.success() {
         return Err(AudioError::CommandFailed(
             String::from_utf8_lossy(&out.stderr).trim().to_string(),
@@ -656,12 +661,17 @@ pub fn is_relevant_pactl_event(line: &str) -> bool {
 }
 
 async fn run_pactl_json(args: &[&str]) -> Result<Value, AudioError> {
-    let output = Command::new("pactl")
-        .arg("--format=json")
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .await?;
+    let output = tokio::time::timeout(
+        Duration::from_secs(5),
+        Command::new("pactl")
+            .arg("--format=json")
+            .args(args)
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| AudioError::CommandFailed("pactl json query timed out".into()))??;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -674,12 +684,17 @@ async fn run_pactl_json(args: &[&str]) -> Result<Value, AudioError> {
 }
 
 async fn run_pactl_cmd(args: &[&str]) -> Result<(), AudioError> {
-    let output = Command::new("pactl")
-        .args(args)
-        .env("LC_MESSAGES", "C")
-        .stdin(Stdio::null())
-        .output()
-        .await?;
+    let output = tokio::time::timeout(
+        Duration::from_secs(5),
+        Command::new("pactl")
+            .args(args)
+            .env("LC_MESSAGES", "C")
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| AudioError::CommandFailed("pactl command timed out".into()))??;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -693,12 +708,16 @@ async fn run_pactl_cmd(args: &[&str]) -> Result<(), AudioError> {
 
 /// Read PipeWire runtime clock settings via `pw-metadata -n settings 0`.
 pub async fn query_pipewire_clock_settings() -> PipeWireClockSettings {
-    let Ok(output) = Command::new("pw-metadata")
-        .args(["-n", "settings", "0"])
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .output()
-        .await
+    let Ok(Ok(output)) = tokio::time::timeout(
+        Duration::from_secs(4),
+        Command::new("pw-metadata")
+            .args(["-n", "settings", "0"])
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
     else {
         return PipeWireClockSettings::default();
     };
@@ -742,12 +761,17 @@ pub fn parse_pw_metadata_settings(stdout: &str) -> PipeWireClockSettings {
 }
 
 async fn run_pw_metadata_set(key: &str, value: &str) -> Result<(), AudioError> {
-    let output = Command::new("pw-metadata")
-        .args(["-n", "settings", "0", key, value])
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .output()
-        .await?;
+    let output = tokio::time::timeout(
+        Duration::from_secs(4),
+        Command::new("pw-metadata")
+            .args(["-n", "settings", "0", key, value])
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| AudioError::CommandFailed("pw-metadata timed out".into()))??;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();

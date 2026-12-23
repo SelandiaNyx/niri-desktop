@@ -727,16 +727,21 @@ impl StageSession {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        // SAFETY: `setsid()`, `close_range()`, and `close()` are async-signal-safe. Closing all
-        // FDs `>= 3` guarantees NO inherited parent Electron/compositor `/dev/dri/renderD*` FD
-        // ever leaks into `niridesk-stage`'s process table.
+        // SAFETY: `setsid()`, `close_range()`, and `fcntl()` are async-signal-safe. Setting
+        // `CLOSE_RANGE_CLOEXEC` (never immediate close!) keeps Rust std's internal exec-error pipe
+        // alive if `execvp` fails, while atomically closing every inherited parent FD `>= 3`
+        // (including any `/dev/dri/renderD*` FD) the instant `execvp` succeeds.
         unsafe {
             use std::os::unix::process::CommandExt;
+            const CLOSE_RANGE_CLOEXEC_FLAG: libc::c_int = 1 << 2;
             cmd.pre_exec(|| {
                 let _ = libc::setsid();
-                if libc::close_range(3, u32::MAX, 0) != 0 {
+                if libc::close_range(3, u32::MAX, CLOSE_RANGE_CLOEXEC_FLAG) != 0 {
                     for fd in 3..1024 {
-                        let _ = libc::close(fd);
+                        let flags = libc::fcntl(fd, libc::F_GETFD);
+                        if flags >= 0 {
+                            let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+                        }
                     }
                 }
                 Ok(())

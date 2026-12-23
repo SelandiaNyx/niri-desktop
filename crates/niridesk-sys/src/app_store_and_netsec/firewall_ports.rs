@@ -589,7 +589,7 @@ pub fn build_apply_firewall_port_rule_args(
             Ok(vec![
                 "/usr/bin/sh".to_string(),
                 "-ec".to_string(),
-                "firewall-cmd --permanent \"$1\" && firewall-cmd --reload".to_string(),
+                "if systemctl is-active --quiet firewalld.service; then firewall-cmd --permanent \"$1\" && firewall-cmd --reload; else firewall-offline-cmd \"$1\"; fi".to_string(),
                 "niridesk-firewalld".to_string(),
                 flag,
             ])
@@ -615,8 +615,8 @@ pub fn build_delete_ufw_rule_args(rule_num: u32) -> Result<Vec<String>, SystemOp
     ])
 }
 
-/// Build validated `pkexec` arguments for removing a permanent `firewalld` port or service rule.
-/// Accepts `"<port>/<tcp|udp>"` (e.g. `"8080/tcp"`) or `"service:<name>"` (e.g. `"service:ssh"`).
+/// Build validated `pkexec` arguments for removing a permanent `firewalld` port, port range, or service rule.
+/// Accepts `"<port>/<tcp|udp>"`, `"<start>-<end>/<tcp|udp>"`, or `"service:<name>"`.
 pub fn build_delete_firewalld_port_rule_args(target: &str) -> Result<Vec<String>, SystemOpsError> {
     let clean = target.trim();
     if let Some(svc) = clean.strip_prefix("service:") {
@@ -634,29 +634,50 @@ pub fn build_delete_firewalld_port_rule_args(target: &str) -> Result<Vec<String>
         return Ok(vec![
             "/usr/bin/sh".to_string(),
             "-ec".to_string(),
-            "firewall-cmd --permanent --remove-service=\"$1\" && firewall-cmd --reload".to_string(),
+            "if systemctl is-active --quiet firewalld.service; then firewall-cmd --permanent --remove-service=\"$1\" && firewall-cmd --reload; else firewall-offline-cmd --remove-service=\"$1\"; fi".to_string(),
             "niridesk-firewalld-rm-svc".to_string(),
             svc.to_string(),
         ]);
     }
     let Some((port_s, proto)) = clean.split_once('/') else {
         return Err(SystemOpsError::Validation(format!(
-            "invalid firewalld target '{clean}' (expected '<port>/<tcp|udp>' or 'service:<name>')"
+            "invalid firewalld target '{clean}' (expected '<port>/<tcp|udp>', '<start>-<end>/<tcp|udp>', or 'service:<name>')"
         )));
     };
-    let port: u16 = port_s.parse().map_err(|_| {
-        SystemOpsError::Validation(format!("invalid firewalld port '{port_s}'"))
-    })?;
-    if port == 0 || !matches!(proto, "tcp" | "udp") {
+    let normalized_port = if let Some((lo_s, hi_s)) = port_s.split_once('-') {
+        let lo: u16 = lo_s.parse().map_err(|_| {
+            SystemOpsError::Validation(format!("invalid firewalld range start '{lo_s}'"))
+        })?;
+        let hi: u16 = hi_s.parse().map_err(|_| {
+            SystemOpsError::Validation(format!("invalid firewalld range end '{hi_s}'"))
+        })?;
+        if lo == 0 || hi < lo {
+            return Err(SystemOpsError::Validation(format!(
+                "invalid firewalld port range '{port_s}'"
+            )));
+        }
+        format!("{lo}-{hi}")
+    } else {
+        let port: u16 = port_s.parse().map_err(|_| {
+            SystemOpsError::Validation(format!("invalid firewalld port '{port_s}'"))
+        })?;
+        if port == 0 {
+            return Err(SystemOpsError::Validation(format!(
+                "invalid firewalld port '{port_s}'"
+            )));
+        }
+        port.to_string()
+    };
+    if !matches!(proto, "tcp" | "udp") {
         return Err(SystemOpsError::Validation(format!(
-            "invalid firewalld rule '{clean}' (expected port 1..=65535 and tcp|udp)"
+            "invalid firewalld rule '{clean}' (expected proto tcp|udp)"
         )));
     }
-    let flag = format!("--remove-port={port}/{proto}");
+    let flag = format!("--remove-port={normalized_port}/{proto}");
     Ok(vec![
         "/usr/bin/sh".to_string(),
         "-ec".to_string(),
-        "firewall-cmd --permanent \"$1\" && firewall-cmd --reload".to_string(),
+        "if systemctl is-active --quiet firewalld.service; then firewall-cmd --permanent \"$1\" && firewall-cmd --reload; else firewall-offline-cmd \"$1\"; fi".to_string(),
         "niridesk-firewalld-rm".to_string(),
         flag,
     ])

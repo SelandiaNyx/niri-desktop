@@ -480,6 +480,7 @@ pub(super) fn handle_ipc_request(
             }
 
             guard.rail.refresh_clock();
+            guard.sync_stage_rail_if_changed();
             if guard.is_notif_drawer_open() {
                 guard.notif_drawer.sync_from_model(&guard.model);
             } else {

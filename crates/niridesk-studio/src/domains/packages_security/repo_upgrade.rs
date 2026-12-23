@@ -1464,8 +1464,10 @@ fn build_mirrorlist_card(
     let save_btn = make_pill_button(tr(loc, "保存 Mirrorlist", "Save Mirrorlist"), true);
 
     if runtime.read_only_mode {
+        bench_btn.set_sensitive(false);
         sort_btn.set_sensitive(false);
         save_btn.set_sensitive(false);
+        bench_btn.set_tooltip_text(Some(ro_tip));
         sort_btn.set_tooltip_text(Some(ro_tip));
         save_btn.set_tooltip_text(Some(ro_tip));
     }
@@ -2284,7 +2286,9 @@ fn populate_pending_updates_expander(
     let scroller = gtk4::ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Never)
         .vscrollbar_policy(gtk4::PolicyType::Automatic)
+        .min_content_height(96)
         .max_content_height(140)
+        .propagate_natural_height(true)
         .hexpand(true)
         .child(&lbl)
         .build();

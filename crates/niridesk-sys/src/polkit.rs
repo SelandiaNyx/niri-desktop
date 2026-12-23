@@ -158,9 +158,26 @@ pub fn run_command_output_bounded_sync(
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
-            let _ = child.wait();
-            let _ = out_handle.join();
-            let _ = err_handle.join();
+            // Bounded grace wait: SUID `pkexec` ignores unprivileged `kill()` (`EPERM`), and
+            // grandchildren may hold stdout/stderr pipes open. Never hang forever in wait/join!
+            let grace_deadline = Instant::now() + Duration::from_millis(200);
+            let mut reaped = false;
+            while Instant::now() < grace_deadline {
+                if let Ok(Some(_)) = child.try_wait() {
+                    reaped = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            if !reaped {
+                let _ = std::thread::Builder::new()
+                    .name("niridesk-reap-timeout".to_string())
+                    .spawn(move || {
+                        let _ = child.wait();
+                        let _ = out_handle.join();
+                        let _ = err_handle.join();
+                    });
+            }
             return Err(PkexecError::TimedOut {
                 timeout_secs: timeout.as_secs().max(1),
                 label: label.to_string(),
@@ -220,8 +237,15 @@ pub async fn run_command_output_bounded_async(
     match tokio::time::timeout(timeout, wait_fut).await {
         Ok(res) => Ok(res?),
         Err(_) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            let _ = child.start_kill();
+            if tokio::time::timeout(Duration::from_millis(200), child.wait())
+                .await
+                .is_err()
+            {
+                tokio::spawn(async move {
+                    let _ = child.wait().await;
+                });
+            }
             Err(PkexecError::TimedOut {
                 timeout_secs: timeout.as_secs().max(1),
                 label: label.to_string(),

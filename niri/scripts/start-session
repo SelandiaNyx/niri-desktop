@@ -60,12 +60,7 @@ done
 if (( ${#sync_vars[@]} > 0 )); then
     timeout --kill-after=2s 5s systemctl --user import-environment "${sync_vars[@]}"
     if command -v dbus-update-activation-environment >/dev/null 2>&1; then
-        dbus_unset=()
-        for legacy_var in QT_IM_MODULE GTK_IM_MODULE XDG_MENU_PREFIX; do
-            if [[ -n "${!legacy_var:-}" ]]; then
-                dbus_unset+=("${legacy_var}=")
-            fi
-        done
+        dbus_unset=(QT_IM_MODULE= GTK_IM_MODULE= XDG_MENU_PREFIX=)
         timeout --kill-after=2s 5s dbus-update-activation-environment "${sync_vars[@]}" "${dbus_unset[@]}"
     fi
 fi

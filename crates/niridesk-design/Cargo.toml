@@ -11,6 +11,7 @@ description = "Architectural design presets, WCAG AAA contrast math, GTK4 4.24 C
 workspace = true
 
 [dependencies]
+libc = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 

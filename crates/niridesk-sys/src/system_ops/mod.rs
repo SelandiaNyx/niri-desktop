@@ -128,25 +128,80 @@ pub(crate) fn create_unique_stage_dir(prefix: &str) -> std::io::Result<TempStage
 }
 
 pub(crate) fn copy_kdl_tree(src_root: &Path, dst_root: &Path) -> std::io::Result<()> {
-    if !src_root.is_dir() {
-        fs::create_dir_all(dst_root)?;
+    let mut visited = std::collections::HashSet::new();
+    copy_kdl_tree_inner(src_root, dst_root, 0, &mut visited)
+}
+
+fn copy_kdl_tree_inner(
+    src_root: &Path,
+    dst_root: &Path,
+    depth: usize,
+    visited: &mut std::collections::HashSet<std::path::PathBuf>,
+) -> std::io::Result<()> {
+    if depth > 16 || !src_root.is_dir() {
+        if depth == 0 {
+            fs::create_dir_all(dst_root)?;
+        }
+        return Ok(());
+    }
+    if let Ok(canon) = fs::canonicalize(src_root)
+        && !visited.insert(canon)
+    {
         return Ok(());
     }
     fs::create_dir_all(dst_root)?;
     for entry in fs::read_dir(src_root)?.flatten() {
-        let path = entry.path();
-        let dst = dst_root.join(entry.file_name());
-        let ft = entry.file_type()?;
-        if ft.is_symlink() {
+        let name = entry.file_name();
+        if name == "recovery-snapshots" {
             continue;
         }
-        if ft.is_dir() {
-            copy_kdl_tree(&path, &dst)?;
-        } else if ft.is_file() && path.extension().and_then(|e| e.to_str()) == Some("kdl") {
+        let path = entry.path();
+        let dst = dst_root.join(&name);
+        // Dereference symlinks safely (supports Stow / chezmoi dotfile setups) while bounding depth & cycles.
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            copy_kdl_tree_inner(&path, &dst, depth + 1, visited)?;
+        } else if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some("kdl") {
             fs::copy(&path, &dst)?;
         }
     }
     Ok(())
+}
+
+/// Resolve an installed terminal emulator and its canonical exec-wrapper prefix.
+/// Honors `$TERMINAL` first, then probes all 6 Studio-supported terminals.
+pub(crate) fn resolve_installed_terminal_exec_argv() -> Result<Vec<String>, SystemOpsError> {
+    let map_flags = |bin: &str| -> &'static [&'static str] {
+        match bin {
+            "kitty" | "foot" => &["--"],
+            "wezterm" => &["start", "--"],
+            _ => &["-e"],
+        }
+    };
+    if let Ok(env_term) = std::env::var("TERMINAL") {
+        let bin = env_term.trim();
+        if !bin.is_empty() && !bin.starts_with('-') && command_in_path(bin) {
+            let base = Path::new(bin)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(bin);
+            let mut argv = vec![bin.to_string()];
+            argv.extend(map_flags(base).iter().map(|s| (*s).to_string()));
+            return Ok(argv);
+        }
+    }
+    for bin in ["alacritty", "kitty", "foot", "ghostty", "wezterm", "konsole"] {
+        if command_in_path(bin) {
+            let mut argv = vec![bin.to_string()];
+            argv.extend(map_flags(bin).iter().map(|s| (*s).to_string()));
+            return Ok(argv);
+        }
+    }
+    Err(SystemOpsError::CommandFailed(
+        "no supported terminal emulator installed (checked $TERMINAL, alacritty, kitty, foot, ghostty, wezterm, konsole)".into(),
+    ))
 }
 
 pub(crate) fn is_safe_systemd_unit_name(unit: &str) -> bool {
@@ -159,8 +214,9 @@ pub(crate) fn is_safe_systemd_unit_name(unit: &str) -> bool {
 }
 
 pub(crate) use config_manager::{
-    create_config_backup_bytes, run_pkexec_args, validate_ini_or_conf_text, validate_jsonc_text,
-    validate_staged_polkit_file, write_staged_polkit_file,
+    SPEC_ID_MODPROBE_BLACKLIST, SPEC_ID_MODULES_LOAD, SPEC_ID_ZRAM, create_config_backup_bytes,
+    run_pkexec_args, validate_ini_or_conf_text, validate_jsonc_text, validate_staged_polkit_file,
+    write_staged_polkit_file,
 };
 
 pub use config_manager::{

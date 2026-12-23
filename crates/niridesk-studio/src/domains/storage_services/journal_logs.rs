@@ -126,9 +126,17 @@ pub(super) fn build_journal_logs_card(
     log_query_btn.add_css_class("nd-action-primary");
     set_pointer(&log_query_btn);
 
+    let log_clear_btn = make_pill_button(tr(loc, "清空筛选", "Clear Filters"), false);
+    log_clear_btn.set_tooltip_text(Some(tr(
+        loc,
+        "清空单元与关键词筛选并重新查询日志",
+        "Clear unit and keyword filters and re-query logs",
+    )));
+
     log_filter_row1.append(&log_unit_entry);
     log_filter_row1.append(&log_sev_dd);
     log_filter_row2.append(&log_kw_entry);
+    log_filter_row2.append(&log_clear_btn);
     log_filter_row2.append(&log_query_btn);
     log_filter_box.append(&log_filter_row1);
     log_filter_box.append(&log_filter_row2);
@@ -159,6 +167,7 @@ pub(super) fn build_journal_logs_card(
     log_scroll.set_child(Some(&log_view));
     log_body.append(&log_scroll);
 
+    let log_query_seq = Rc::new(Cell::new(0_u64));
     let run_log_query: Rc<dyn Fn()> = {
         let rt = runtime.clone();
         let coord_c = coord.clone();
@@ -169,8 +178,11 @@ pub(super) fn build_journal_logs_card(
         let buf = log_view.buffer();
         let badge = log_count_badge;
         let query_btn_c = log_query_btn.clone();
+        let seq_ref = Rc::clone(&log_query_seq);
 
         Rc::new(move || {
+            let this_seq = seq_ref.get().wrapping_add(1);
+            seq_ref.set(this_seq);
             let raw_unit = unit_w.text().trim().to_string();
             let max_priority = match sev_w.selected() {
                 1 => Some(4),
@@ -194,6 +206,7 @@ pub(super) fn build_journal_logs_card(
             let buf_done = buf.clone();
             let badge_done = badge.clone();
             let coord_done = coord_c.clone();
+            let seq_done = Rc::clone(&seq_ref);
             coord_c.spawn_scoped(
                 &rt,
                 async move {
@@ -202,6 +215,9 @@ pub(super) fn build_journal_logs_card(
                         .map_err(|e: SystemOpsError| e.to_string())
                 },
                 move |res| {
+                    if seq_done.get() != this_seq {
+                        return;
+                    }
                     btn_done.set_sensitive(true);
                     match res {
                         Ok(entries) => {
@@ -249,6 +265,18 @@ pub(super) fn build_journal_logs_card(
                 tr(loc, "当前：系统日志", "Scope: System")
             });
             rq();
+        });
+    }
+    {
+        let q = Rc::clone(&run_log_query);
+        let unit_c = log_unit_entry.clone();
+        let kw_c = log_kw_entry.clone();
+        let sev_c = log_sev_dd.clone();
+        log_clear_btn.connect_clicked(move |_| {
+            unit_c.set_text("");
+            kw_c.set_text("");
+            sev_c.set_selected(0);
+            q();
         });
     }
     {

@@ -577,6 +577,7 @@ pub(super) fn build_gallery_card(
         let apply_btn = apply_wp_btn.clone();
         let apply_busy_ref = Rc::clone(&apply_busy);
         let insp_status_ref = insp_status.clone();
+        let last_insp_key: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
 
         Rc::new(move || {
             let req_seq = insp_seq_ref.get().wrapping_add(1);
@@ -630,9 +631,17 @@ pub(super) fn build_gallery_card(
                 apply_btn.set_sensitive(false);
                 fav_btn.set_sensitive(false);
                 pl_btn_insp.set_sensitive(false);
+                insp_status_ref.set_text("");
+                *last_insp_key.borrow_mut() = None;
                 sh.notify_selection_changed();
                 return;
             };
+
+            let key_changed = last_insp_key.borrow().as_deref() != Some(item.canonical_key.as_str());
+            if key_changed {
+                *last_insp_key.borrow_mut() = Some(item.canonical_key.clone());
+                insp_status_ref.set_text("");
+            }
 
             insp_pic.set_visible(true);
             insp_badges.set_visible(true);

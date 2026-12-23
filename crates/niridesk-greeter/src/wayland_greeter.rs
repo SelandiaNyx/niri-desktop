@@ -401,6 +401,7 @@ struct GreeterState {
     viewporter: Option<WpViewporter>,
 
     pending_outputs: Vec<(u32, wl_output::WlOutput)>,
+    startup_bound: bool,
     outputs: HashMap<u32, GreeterOutputSurface>,
 
     xkb: XkbKeyboardState,
@@ -1425,6 +1426,7 @@ pub fn run_wayland_greeter(cfg: GreeterRunConfig) -> Result<(), WaylandGreeterEr
         fractional_manager: None,
         viewporter: None,
         pending_outputs: Vec::new(),
+        startup_bound: false,
         outputs: HashMap::new(),
         xkb,
         password: SecretPasswordBuffer::new(),
@@ -1474,6 +1476,7 @@ pub fn run_wayland_greeter(cfg: GreeterRunConfig) -> Result<(), WaylandGreeterEr
         for (out_name, wl_out) in initial_outputs {
             state.bind_layer_surface_for_output(out_name, wl_out, &qh);
         }
+        state.startup_bound = true;
     } else if state.xdg_wm_base.is_some() {
         let _ = state.bind_xdg_fallback_surface(&qh);
     } else {
@@ -1524,6 +1527,13 @@ pub fn run_wayland_greeter(cfg: GreeterRunConfig) -> Result<(), WaylandGreeterEr
             && now.saturating_duration_since(armed_at) >= POWER_CONFIRM_TIMEOUT
         {
             state.pending_power_confirm = None;
+            state.needs_redraw = true;
+        }
+        if let Some(err_t0) = state.error_started
+            && now.saturating_duration_since(err_t0) >= ERROR_BANNER_DURATION
+        {
+            state.error_started = None;
+            state.error_detail = None;
             state.needs_redraw = true;
         }
 
@@ -1700,7 +1710,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for GreeterState {
                         qh,
                         name,
                     );
-                    if state.layer_shell.is_some() && !state.outputs.is_empty() {
+                    if state.layer_shell.is_some() && state.startup_bound {
                         state.bind_layer_surface_for_output(name, output, qh);
                     } else {
                         state.pending_outputs.push((name, output));
@@ -2239,6 +2249,7 @@ mod tests {
             fractional_manager: None,
             viewporter: None,
             pending_outputs: Vec::new(),
+            startup_bound: false,
             outputs: HashMap::new(),
             xkb,
             password: SecretPasswordBuffer::new(),

@@ -40,7 +40,7 @@ use std::time::Duration;
 use gtk4::prelude::*;
 use gtk4_layer_shell::{KeyboardMode, Layer};
 use niridesk_design::tr;
-use niridesk_ipc::{DaemonRequest, IpcClient, ShellSurface, SurfaceAction, UiLocale};
+use niridesk_ipc::{ShellSurface, SurfaceAction, UiLocale};
 use niridesk_sys::NotificationRow;
 use niridesk_sys::system_ops::notification_rules::silence_app_default;
 use tokio::sync::mpsc::UnboundedSender;
@@ -991,7 +991,18 @@ pub(crate) fn build_otp_copy_button(code: &str, loc: UiLocale, focusable: bool) 
     let btn_weak = btn.downgrade();
     btn.connect_clicked(move |_| {
         if let Some(display) = gdk4::Display::default() {
-            display.clipboard().set_text(&secret);
+            let text_provider = gdk4::ContentProvider::for_bytes(
+                "text/plain;charset=utf-8",
+                &glib::Bytes::from(secret.as_bytes()),
+            );
+            let secret_hint = gdk4::ContentProvider::for_bytes(
+                "x-kde-passwordManagerHint",
+                &glib::Bytes::from_static(b"secret"),
+            );
+            let union_provider = gdk4::ContentProvider::new_union(&[text_provider, secret_hint]);
+            if display.clipboard().set_content(Some(&union_provider)).is_err() {
+                display.clipboard().set_text(&secret);
+            }
         }
         if let Some(b) = btn_weak.upgrade() {
             b.add_css_class("active");
@@ -1063,6 +1074,7 @@ fn trigger_silence_app(
     ephemeral: bool,
     loc: UiLocale,
     btn: &gtk4::Button,
+    ui_tx: UnboundedSender<UiEvent>,
 ) {
     if app_name.trim().is_empty() {
         return;
@@ -1078,38 +1090,26 @@ fn trigger_silence_app(
     let btn_weak = btn.downgrade();
     glib::MainContext::default().spawn_local(async move {
         let res = gio::spawn_blocking(move || {
-            silence_app_default(&app_name).map_err(|e| e.to_string())?;
-            // Ask running shell daemon to reload rules immediately (best-effort, bounded timeout).
-            if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                let sock = niridesk_ipc::default_socket_path();
-                let _ = rt.block_on(IpcClient::send_oneshot_with_timeout(
-                    &sock,
-                    DaemonRequest::ReloadNotificationRules,
-                    Duration::from_millis(500),
-                ));
-            }
-            Ok::<(), String>(())
+            silence_app_default(&app_name).map_err(|e| e.to_string())
         })
         .await;
+        let ok = matches!(res, Ok(Ok(_)));
+        if ok {
+            let _ = ui_tx.send(UiEvent::ReloadNotificationRules);
+        }
         let Some(b) = btn_weak.upgrade() else {
             return;
         };
-        match res {
-            Ok(Ok(())) => {
-                b.add_css_class("active");
-                let tip = tr(loc, "已静默此应用弹窗", "Silenced popups for this app");
-                b.set_tooltip_text(Some(tip));
-                b.update_property(&[gtk4::accessible::Property::Label(tip)]);
-            }
-            _ => {
-                b.set_sensitive(true);
-                let tip = tr(loc, "静默规则保存失败", "Failed to save silence rule");
-                b.set_tooltip_text(Some(tip));
-                b.update_property(&[gtk4::accessible::Property::Label(tip)]);
-            }
+        if ok {
+            b.add_css_class("active");
+            let tip = tr(loc, "已静默此应用弹窗", "Silenced popups for this app");
+            b.set_tooltip_text(Some(tip));
+            b.update_property(&[gtk4::accessible::Property::Label(tip)]);
+        } else {
+            b.set_sensitive(true);
+            let tip = tr(loc, "静默规则保存失败", "Failed to save silence rule");
+            b.set_tooltip_text(Some(tip));
+            b.update_property(&[gtk4::accessible::Property::Label(tip)]);
         }
     });
 }
@@ -1618,8 +1618,9 @@ fn build_group_header_widget(
         mute_btn.update_property(&[gtk4::accessible::Property::Label(mute_tip)]);
         let app_name = group.display_app_name.clone();
         let eph = rctx.ephemeral;
+        let tx = rctx.ui_tx.clone();
         mute_btn.connect_clicked(move |btn| {
-            trigger_silence_app(app_name.clone(), eph, loc, btn);
+            trigger_silence_app(app_name.clone(), eph, loc, btn, tx.clone());
         });
         top.append(&mute_btn);
     }
@@ -1820,8 +1821,9 @@ fn build_notification_card_widget(
         mute_btn.update_property(&[gtk4::accessible::Property::Label(mute_tip)]);
         let app_name = notif.app_name.clone();
         let eph = rctx.ephemeral;
+        let tx = rctx.ui_tx.clone();
         mute_btn.connect_clicked(move |btn| {
-            trigger_silence_app(app_name.clone(), eph, loc, btn);
+            trigger_silence_app(app_name.clone(), eph, loc, btn, tx.clone());
         });
         top.append(&mute_btn);
     }

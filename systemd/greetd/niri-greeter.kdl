@@ -68,7 +68,7 @@ window-rule {
 
 // Launch the native Wayland greeter and cleanly exit Niri when it completes.
 // Guard against missing binary or immediate crash so greetd cannot rapid-restart-loop on VT1.
-spawn-sh-at-startup "if [ -x /usr/local/bin/niridesk-greeter ]; then /usr/local/bin/niridesk-greeter || { printf 'niridesk-greeter exited non-zero; backing off 2s\\n' >&2; sleep 2; }; else printf 'niridesk-greeter missing at /usr/local/bin/niridesk-greeter; backing off 2s\\n' >&2; sleep 2; fi; niri msg action quit --skip-confirmation"
+spawn-sh-at-startup "GREETER_BIN=/usr/local/bin/niridesk-greeter; [ -x \"$GREETER_BIN\" ] || GREETER_BIN=/usr/bin/niridesk-greeter; [ -x \"$GREETER_BIN\" ] || GREETER_BIN=\"$(command -v niridesk-greeter 2>/dev/null || true)\"; if [ -n \"$GREETER_BIN\" ] && [ -x \"$GREETER_BIN\" ]; then \"$GREETER_BIN\" || { printf 'niridesk-greeter exited non-zero; backing off 2s\\n' >&2; sleep 2; }; else printf 'niridesk-greeter missing (/usr/local/bin, /usr/bin, PATH); backing off 2s\\n' >&2; sleep 2; fi; niri msg action quit --skip-confirmation"
 
 // Lock down keybindings inside the unauthenticated greeter session.
 binds {

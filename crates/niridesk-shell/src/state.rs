@@ -435,6 +435,8 @@ pub enum UiEvent {
     CancelPolkitPrompt {
         cookie: String,
     },
+    ReloadNotificationRules,
+    NiriConfigReloadFailed(String),
 
     // Async Backend Updates arriving onto GTK thread
     NiriUpdated(NiriLiveState),
@@ -1084,6 +1086,7 @@ pub fn resolve_dynamic_theme_pair_with_tuning(
         req.seed,
         req.variant,
         ColorMode::Dark,
+        req.eye_care,
         req.corner_profile,
         nudge,
         scale,
@@ -1093,6 +1096,7 @@ pub fn resolve_dynamic_theme_pair_with_tuning(
         req.seed,
         req.variant,
         ColorMode::Light,
+        req.eye_care,
         req.corner_profile,
         nudge,
         scale,

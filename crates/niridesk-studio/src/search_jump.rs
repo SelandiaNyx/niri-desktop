@@ -194,6 +194,15 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         },
         StaticCardSpec {
             tab: StudioTab::Appearance,
+            card_id: "appearance-theme-packs",
+            zh: "便携主题包与昼夜自动极性",
+            en: "Portable Theme Packs & Day/Night Schedule",
+            sub_zh: "导入导出便携主题包并按定时或太阳高度角自动切换深浅外观",
+            sub_en: "Import/export portable theme packs and schedule automatic dark/light switching",
+            kw: "appearance-theme-packs theme pack ndtheme import export schedule sunrise sunset day night 主题包 导出 导入 昼夜 自动切换",
+        },
+        StaticCardSpec {
+            tab: StudioTab::Appearance,
             card_id: "appearance-shell-layout",
             zh: "侧栏形态、停靠、语言与动效",
             en: "Rail Islands, Dock, Language & Motion",
@@ -883,6 +892,15 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
             sub_zh: "可视化定制应用默认悬浮、最大化、全屏、透明度、列宽比例、目标工作区与防录屏隐私屏蔽",
             sub_en: "Configure per-app floating, maximized, fullscreen, opacity, column width, workspace, and screencast privacy rules",
             kw: "window rules niri floating maximized fullscreen opacity screencast privacy block-out workspace kdl 窗口规则 应用窗口 悬浮 全屏 透明度 列宽 防录屏 隐私",
+        },
+        StaticCardSpec {
+            tab: StudioTab::NotificationsKeybinds,
+            card_id: "niri-live-windows",
+            zh: "运行中窗口快速提取规则",
+            en: "Live Running Window Rule Picker",
+            sub_zh: "从当前打开的窗口一键抓取应用标识并填充到窗口规则编辑器",
+            sub_en: "Pick any open window to fill its app ID into the window rule editor",
+            kw: "niri-live-windows live windows picker rule app_id 运行中窗口 窗口拾取",
         },
         // Domain 10: Configs & System Audit
         StaticCardSpec {

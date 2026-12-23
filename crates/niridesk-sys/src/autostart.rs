@@ -9,12 +9,11 @@
 use std::collections::{BTreeSet, HashMap};
 use std::env;
 use std::fs;
-use std::io::{Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use niridesk_ipc::UiLocale;
 use serde::{Deserialize, Serialize};
@@ -108,51 +107,8 @@ pub fn validate_desktop_id(desktop_id: &str) -> Result<(), SystemOpsError> {
     Ok(())
 }
 
-fn current_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
-
 fn atomic_write_file(target: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    let pid = std::process::id();
-    let ts_ms = current_unix_ms();
-    let base_name = target
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("autostart.desktop");
-
-    for _ in 0..16 {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = parent.join(format!(".{base_name}.niridesk-tmp-{pid}-{ts_ms}-{seq}"));
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .open(&tmp)
-        {
-            Ok(mut file) => {
-                if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(err);
-                }
-                if let Err(err) = fs::rename(&tmp, target) {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(err);
-                }
-                return Ok(());
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "failed to allocate unique temporary file for atomic autostart write",
-    ))
+    crate::fs_safe::atomic_write_bytes_strict(target, bytes, mode, true)
 }
 
 fn command_in_path(bin: &str) -> bool {
@@ -808,21 +764,8 @@ fn validate_arch_package_names(packages: &[String]) -> Result<Vec<String>, Syste
 }
 
 fn resolve_terminal_exec_prefix() -> Vec<String> {
-    if command_in_path("alacritty") {
-        vec!["alacritty".into(), "-e".into()]
-    } else if command_in_path("kitty") {
-        vec!["kitty".into(), "--".into()]
-    } else if command_in_path("foot") {
-        vec!["foot".into(), "--".into()]
-    } else if command_in_path("wezterm") {
-        vec!["wezterm".into(), "start".into(), "--".into()]
-    } else if command_in_path("ghostty") {
-        vec!["ghostty".into(), "-e".into()]
-    } else if command_in_path("konsole") {
-        vec!["konsole".into(), "-e".into()]
-    } else {
-        vec!["alacritty".into(), "-e".into()]
-    }
+    crate::system_ops::resolve_installed_terminal_exec_argv()
+        .unwrap_or_else(|_| vec!["alacritty".into(), "-e".into()])
 }
 
 /// Build an interactive terminal command (`<term> sudo pacman -Rn -- <orphans...>`) for removing
@@ -872,6 +815,9 @@ pub fn build_terminal_cache_clean_command() -> Result<Vec<String>, SystemOpsErro
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use crate::system_ops::current_unix_ms;
 
     use super::*;
 

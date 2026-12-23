@@ -713,7 +713,7 @@ mod tests {
         assert_eq!(files_headless.program, kitty_path);
         assert_eq!(
             files_headless.args,
-            vec!["-e".to_string(), yazi_path.display().to_string()]
+            vec!["--".to_string(), yazi_path.display().to_string()]
         );
 
         let editor_headless = resolve_launch_plan(
@@ -727,7 +727,7 @@ mod tests {
         assert_eq!(
             editor_headless.args,
             vec![
-                "-e".to_string(),
+                "--".to_string(),
                 nvim_path.display().to_string(),
                 "README.md".to_string()
             ]

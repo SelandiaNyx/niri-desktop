@@ -45,6 +45,10 @@ jobs:
               exit 1
             fi
           done
+          if ldd ./target/release/niridesk-stage | grep -Ei 'libgtk-4|libgdk-4|libadwaita|libmpv|libglycin|libgdk_pixbuf'; then
+            echo "FAIL: niridesk-stage links forbidden UI/media library" >&2
+            exit 1
+          fi
 
       - name: Verify minimum GTK 4.12 / Libadwaita 1.5 ABI symbols
         run: |
@@ -60,6 +64,7 @@ jobs:
       - name: Run headless component self-tests on latest Arch rolling
         run: |
           ./target/release/niridesk-lock --self-test
+          ./target/release/niridesk-shell --self-test
           ./target/release/niridesk-wallpaperd --self-test
           ./target/release/niridesk-stage --self-test
           ./target/release/niridesk-greeter --self-test

@@ -719,17 +719,12 @@ impl ScreenRecorderConfig {
         Self::load_from(&Self::default_path())
     }
 
-    /// Atomically persist screen recorder configuration to `path`.
+    /// Atomically persist screen recorder configuration to `path` (mode `0600`, symlink-rejected).
     pub fn save_to(&self, path: &Path) -> Result<(), CaptureError> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let mut json = serde_json::to_string_pretty(self)
             .map_err(|e| CaptureError::Io(std::io::Error::other(e.to_string())))?;
         json.push('\n');
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, json)?;
-        std::fs::rename(&tmp, path)?;
+        crate::fs_safe::atomic_write_bytes_strict(path, json.as_bytes(), 0o600, true)?;
         Ok(())
     }
 
@@ -1241,23 +1236,9 @@ pub fn load_swatches_json(path: &Path) -> Vec<PickedColorSwatch> {
 }
 
 fn save_swatches_json_atomic(path: &Path, swatches: &[PickedColorSwatch]) -> Result<(), CaptureError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let mut bytes = serde_json::to_vec_pretty(swatches)?;
     bytes.push(b'\n');
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let tmp = parent.join(format!(
-        ".color_swatches.json.tmp-{}-{}",
-        std::process::id(),
-        current_unix_ms()
-    ));
-    fs::write(&tmp, &bytes)?;
-    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-    if let Err(err) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(CaptureError::Io(err));
-    }
+    crate::fs_safe::atomic_write_bytes_strict(path, &bytes, 0o600, true)?;
     Ok(())
 }
 

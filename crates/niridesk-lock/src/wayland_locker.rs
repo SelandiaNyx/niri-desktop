@@ -882,7 +882,14 @@ pub fn run_wayland_session_locker_with_locale(
             }
         }
 
-        // 3. Check wall-clock minute rollover or active animation frame.
+        // 3. Check wall-clock minute rollover, expired auth error banner, or active animation frame.
+        if let Some(err_t0) = state.error_started
+            && now.saturating_duration_since(err_t0) >= ERROR_BANNER_DURATION
+        {
+            state.error_started = None;
+            state.last_error_message = None;
+            state.needs_redraw = true;
+        }
         let cur_clock = ClockSnapshot::now_for_locale(state.locale);
         if cur_clock.hh_mm != last_rendered_minute {
             last_rendered_minute = cur_clock.hh_mm.clone();

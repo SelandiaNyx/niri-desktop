@@ -116,6 +116,10 @@ struct CaptureSessionState {
     // Optional floating sticker handed off after the fullscreen overlay exits.
     launch_pin_after_close: Option<(ImageSurface, Option<String>)>,
 
+    // Optional deferred non-annotated fast-path capture executed AFTER overlay dismissal so
+    // `tesseract` (up to 30s) / `zbarimg` / `wl-copy` NEVER block under `KeyboardMode::Exclusive`.
+    deferred_immediate_surface: Option<ImageSurface>,
+
     // Result populated right before quitting GLib MainLoop
     outcome: Option<Result<CaptureResult, CaptureError>>,
 }
@@ -315,6 +319,7 @@ pub fn run_region_overlay(
         ocr_lang: args.ocr_lang.clone(),
         source_name,
         launch_pin_after_close: None,
+        deferred_immediate_surface: None,
         outcome: None,
     }));
 
@@ -385,6 +390,7 @@ pub fn run_edit_window(
         ocr_lang: None,
         source_name,
         launch_pin_after_close: None,
+        deferred_immediate_surface: None,
         outcome: None,
     }));
 
@@ -1529,80 +1535,20 @@ fn run_overlay_ui(
                         return;
                     }
 
-                    // Non-annotated fast path: execute immediate OCR / QR / Save / Copy / Pin and exit!
-                    let immediate_res = st.render_final_surface().and_then(|surf| {
-                        let pw = surf.width().max(0) as u32;
-                        let ph = surf.height().max(0) as u32;
-                        let png_bytes = surface_to_png_bytes(&surf)?;
-                        let mut saved_path: Option<PathBuf> = None;
-                        let mut copied_image = false;
-                        let mut ocr_text = None;
-                        let mut ocr_language = None;
-                        let mut copied_ocr_text = false;
-                        let mut qr_text = None;
-                        let mut qr_kind = None;
-                        let mut qr_summary = None;
-                        let mut copied_qr_text = false;
-
-                        if st.ocr_on_select {
-                            let ocr =
-                                run_ocr_on_png_bytes(&png_bytes, st.ocr_lang.as_deref(), true)?;
-                            copied_ocr_text = ocr.copied_to_clipboard;
-                            ocr_language = Some(ocr.language_used);
-                            ocr_text = Some(ocr.text);
+                    // Non-annotated fast path: dismiss fullscreen exclusive overlay FIRST, then run
+                    // OCR / QR / Save / Copy / Pin cleanly after `main_loop.run()` returns.
+                    match st.render_final_surface() {
+                        Ok(surf) => {
+                            st.deferred_immediate_surface = Some(surf);
                         }
-                        if st.qr_on_select {
-                            let qr = scan_png_bytes_for_qr(&png_bytes, true)?;
-                            if let Some(primary) = qr.primary() {
-                                qr_text = Some(primary.preferred_copy_text().to_string());
-                                qr_kind = Some(primary.kind_slug().to_string());
-                                qr_summary = Some(primary.summary(locale));
-                                copied_qr_text = qr.copied_to_clipboard;
-                            }
+                        Err(err) => {
+                            st.outcome = Some(Err(err));
                         }
-                        if let Some(target_path) = resolve_save_path(&st.save_target) {
-                            saved_path = Some(write_bytes_atomic(&target_path, &png_bytes)?);
-                        }
-                        if st.copy_on_finish {
-                            copy_png_to_clipboard(&png_bytes)?;
-                            copied_image = true;
-                        }
-                        let pinned = if st.pin_on_finish {
-                            let src_name = st.source_name.clone();
-                            st.launch_pin_after_close = Some((surf, src_name));
-                            true
-                        } else {
-                            false
-                        };
-
-                        Ok(CaptureResult {
-                            mode: st.mode_name.clone(),
-                            geometry: st.selection_global.map(|g| GeometryJson {
-                                x: g.x,
-                                y: g.y,
-                                width: g.width,
-                                height: g.height,
-                            }),
-                            physical_size: Some(DimensionsJson {
-                                width: pw,
-                                height: ph,
-                            }),
-                            saved_path,
-                            copied_image,
-                            ocr_text,
-                            ocr_language,
-                            copied_ocr_text,
-                            qr_text,
-                            qr_kind,
-                            qr_summary,
-                            copied_qr_text,
-                            pinned,
-                            annotations_count: 0,
-                            cancelled: false,
-                        })
-                    });
-
-                    st.outcome = Some(immediate_res);
+                    }
+                    if gtk4_layer_shell::is_supported() {
+                        win_c.set_keyboard_mode(gtk4_layer_shell::KeyboardMode::None);
+                    }
+                    win_c.set_visible(false);
                     win_c.close();
                     loop_c.quit();
                 }
@@ -1921,14 +1867,116 @@ fn run_overlay_ui(
     canvas.grab_focus();
     main_loop.run();
 
-    let (outcome, pending_pin) = {
+    let (mut outcome, mut pending_pin, deferred_surf, deferred_opts) = {
         let mut st = state.borrow_mut();
         (
-            st.outcome.take().unwrap_or(Err(CaptureError::Cancelled)),
+            st.outcome.take(),
             st.launch_pin_after_close.take(),
+            st.deferred_immediate_surface.take(),
+            (
+                st.ocr_on_select,
+                st.ocr_lang.clone(),
+                st.qr_on_select,
+                st.save_target.clone(),
+                st.copy_on_finish,
+                st.pin_on_finish,
+                st.source_name.clone(),
+                st.mode_name.clone(),
+                st.selection_global,
+            ),
         )
     };
     drop(win);
+
+    // Run deferred fast-path OCR / QR / Save / Copy strictly AFTER the fullscreen exclusive
+    // overlay window has been torn down so desktop input is never frozen during `tesseract`!
+    if outcome.is_none()
+        && let Some(surf) = deferred_surf
+    {
+        let (
+            ocr_on_select,
+            ocr_lang,
+            qr_on_select,
+            save_target,
+            copy_on_finish,
+            pin_on_finish,
+            source_name,
+            mode_name,
+            selection_global,
+        ) = deferred_opts;
+        let res = (|| -> Result<CaptureResult, CaptureError> {
+            let pw = surf.width().max(0) as u32;
+            let ph = surf.height().max(0) as u32;
+            let png_bytes = surface_to_png_bytes(&surf)?;
+            let mut saved_path: Option<PathBuf> = None;
+            let mut copied_image = false;
+            let mut ocr_text = None;
+            let mut ocr_language = None;
+            let mut copied_ocr_text = false;
+            let mut qr_text = None;
+            let mut qr_kind = None;
+            let mut qr_summary = None;
+            let mut copied_qr_text = false;
+
+            if ocr_on_select {
+                let ocr = run_ocr_on_png_bytes(&png_bytes, ocr_lang.as_deref(), true)?;
+                copied_ocr_text = ocr.copied_to_clipboard;
+                ocr_language = Some(ocr.language_used);
+                ocr_text = Some(ocr.text);
+            }
+            if qr_on_select {
+                let qr = scan_png_bytes_for_qr(&png_bytes, true)?;
+                if let Some(primary) = qr.primary() {
+                    qr_text = Some(primary.preferred_copy_text().to_string());
+                    qr_kind = Some(primary.kind_slug().to_string());
+                    qr_summary = Some(primary.summary(locale));
+                    copied_qr_text = qr.copied_to_clipboard;
+                }
+            }
+            if let Some(target_path) = resolve_save_path(&save_target) {
+                saved_path = Some(write_bytes_atomic(&target_path, &png_bytes)?);
+            }
+            if copy_on_finish {
+                copy_png_to_clipboard(&png_bytes)?;
+                copied_image = true;
+            }
+            let pinned = if pin_on_finish {
+                pending_pin = Some((surf, source_name));
+                true
+            } else {
+                false
+            };
+
+            Ok(CaptureResult {
+                mode: mode_name,
+                geometry: selection_global.map(|g| GeometryJson {
+                    x: g.x,
+                    y: g.y,
+                    width: g.width,
+                    height: g.height,
+                }),
+                physical_size: Some(DimensionsJson {
+                    width: pw,
+                    height: ph,
+                }),
+                saved_path,
+                copied_image,
+                ocr_text,
+                ocr_language,
+                copied_ocr_text,
+                qr_text,
+                qr_kind,
+                qr_summary,
+                copied_qr_text,
+                pinned,
+                annotations_count: 0,
+                cancelled: false,
+            })
+        })();
+        outcome = Some(res);
+    }
+
+    let outcome = outcome.unwrap_or(Err(CaptureError::Cancelled));
 
     // Launch floating Pin sticker only after the fullscreen overlay has closed and released
     // its exclusive keyboard grab so Niri / Wayland input routing stays completely clean.

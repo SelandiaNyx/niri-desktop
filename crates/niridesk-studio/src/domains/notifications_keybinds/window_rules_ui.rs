@@ -1558,7 +1558,7 @@ pub(super) fn build_window_rules_cards(
         let wd_sc = width_scale;
         let st_lbl = status_lbl;
         let btn_s = btn_save_rule;
-        let rst_s = reset_form_fn;
+        let rst_s = Rc::clone(&reset_form_fn);
         let rows_s = rebuild_slot_weak;
         let val_s = validate_live;
         let dir_s = niri_dir;
@@ -1830,6 +1830,7 @@ pub(super) fn build_window_rules_cards(
         let edit_id = edit_id_pick;
         let busy_r = busy_pick;
         let val_fn = val_pick;
+        let rst_fn = Rc::clone(&reset_form_fn);
         let coord_p = coord.clone();
         let ro = runtime.read_only_mode;
 
@@ -1928,11 +1929,13 @@ pub(super) fn build_window_rules_cards(
                             let eid_c = Rc::clone(&edit_id);
                             let busy_c = Rc::clone(&busy_r);
                             let val_c = Rc::clone(&val_fn);
+                            let rst_c = Rc::clone(&rst_fn);
                             let coord_c = coord_p.clone();
                             pick_btn.connect_clicked(move |_| {
                                 if busy_c.get() {
                                     return;
                                 }
+                                rst_c();
                                 set_disclosure_expanded(&disc_c, true);
                                 *eid_c.borrow_mut() = None;
                                 ne_c.set_text(&app_id_c);

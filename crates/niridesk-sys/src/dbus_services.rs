@@ -1926,10 +1926,15 @@ fn username_from_uid(uid: u32) -> Option<String> {
     None
 }
 
+enum PolkitSubject {
+    Session(String),
+    UnixProcess { pid: u32, start_time: u64 },
+}
+
 /// Active Polkit authentication agent registration handle on the system D-Bus.
 pub struct PolkitAgentRegistration {
     conn: Connection,
-    session_id: Option<String>,
+    subject: PolkitSubject,
     pending: PendingPolkitMap,
 }
 
@@ -1967,7 +1972,7 @@ impl PolkitAgentRegistration {
             locale
         };
 
-        if let Some(ref sid) = session_id {
+        let subject_record = if let Some(ref sid) = session_id {
             let mut subj_details: HashMap<&str, Variant<'_>> = HashMap::new();
             subj_details.insert("session-id", Variant::from(sid.as_str()));
             let subject = ("unix-session", subj_details);
@@ -1977,10 +1982,12 @@ impl PolkitAgentRegistration {
                     &(subject, effective_locale, POLKIT_AGENT_OBJECT_PATH),
                 )
                 .await?;
+            PolkitSubject::Session(sid.clone())
         } else {
+            let pid = std::process::id();
             let start_time = read_self_start_time_ticks().await.unwrap_or(1);
             let mut subj_details: HashMap<&str, Variant<'_>> = HashMap::new();
-            subj_details.insert("pid", Variant::from(std::process::id()));
+            subj_details.insert("pid", Variant::from(pid));
             subj_details.insert("start-time", Variant::from(start_time));
             let subject = ("unix-process", subj_details);
             authority
@@ -1989,12 +1996,13 @@ impl PolkitAgentRegistration {
                     &(subject, effective_locale, POLKIT_AGENT_OBJECT_PATH),
                 )
                 .await?;
-        }
+            PolkitSubject::UnixProcess { pid, start_time }
+        };
 
         Ok((
             Self {
                 conn,
-                session_id,
+                subject: subject_record,
                 pending,
             },
             rx,
@@ -2033,16 +2041,30 @@ impl PolkitAgentRegistration {
             "org.freedesktop.PolicyKit1.Authority",
         )
         .await?;
-        if let Some(ref sid) = self.session_id {
-            let mut subj_details: HashMap<&str, Variant<'_>> = HashMap::new();
-            subj_details.insert("session-id", Variant::from(sid.as_str()));
-            let subject = ("unix-session", subj_details);
-            let _: Result<(), _> = authority
-                .call(
-                    "UnregisterAuthenticationAgent",
-                    &(subject, POLKIT_AGENT_OBJECT_PATH),
-                )
-                .await;
+        match self.subject {
+            PolkitSubject::Session(ref sid) => {
+                let mut subj_details: HashMap<&str, Variant<'_>> = HashMap::new();
+                subj_details.insert("session-id", Variant::from(sid.as_str()));
+                let subject = ("unix-session", subj_details);
+                let _: Result<(), _> = authority
+                    .call(
+                        "UnregisterAuthenticationAgent",
+                        &(subject, POLKIT_AGENT_OBJECT_PATH),
+                    )
+                    .await;
+            }
+            PolkitSubject::UnixProcess { pid, start_time } => {
+                let mut subj_details: HashMap<&str, Variant<'_>> = HashMap::new();
+                subj_details.insert("pid", Variant::from(pid));
+                subj_details.insert("start-time", Variant::from(start_time));
+                let subject = ("unix-process", subj_details);
+                let _: Result<(), _> = authority
+                    .call(
+                        "UnregisterAuthenticationAgent",
+                        &(subject, POLKIT_AGENT_OBJECT_PATH),
+                    )
+                    .await;
+            }
         }
         let _ = self
             .conn
@@ -2089,6 +2111,7 @@ pub async fn authenticate_polkit_cookie(
 ) -> Result<PolkitHelperOutcome, DbusServiceError> {
     let secret = crate::pam::ZeroizingBytes::new(password);
     if username.is_empty()
+        || username.starts_with('-')
         || cookie.is_empty()
         || username.contains(['\n', '\r', '\0'])
         || cookie.contains(['\n', '\r', '\0'])

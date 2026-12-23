@@ -1269,6 +1269,7 @@ async fn probe_single_smartctl_readonly(dev_path: &str) -> SmartCtlParsed {
             .args(["-j", "-H", "-A", dev_path])
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
+            .kill_on_drop(true)
             .output(),
     )
     .await;
@@ -1333,6 +1334,7 @@ pub async fn probe_block_devices_health() -> BlockHealthReport {
                 ])
                 .env("LC_ALL", "C")
                 .stdin(Stdio::null())
+                .kill_on_drop(true)
                 .output(),
         )
         .await

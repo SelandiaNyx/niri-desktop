@@ -286,6 +286,13 @@ pub fn build_appearance_domain(
         false,
         &packs_sched_card,
     );
+    coord.register_card_in_subtab(
+        "appearance-theme-packs",
+        &pane.switch_to,
+        "themes",
+        &themes_scroller,
+        &packs_sched_disclosure,
+    );
     themes_page.append(&packs_sched_disclosure);
 
     let preset_card = themes_presets::build_presets_card(runtime, coord, &hooks, loc);

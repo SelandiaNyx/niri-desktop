@@ -1885,7 +1885,7 @@ pub(super) fn build_portable_bundle_card(
             let fcnt = preview.archive_entries.len();
             let body = if loc.is_zh() {
                 format!(
-                    "将执行事务性导入 {fcnt} 份可移植配置：先验证 KDL 语法并将将被覆盖的本地文件自动留存至备份归档，严格保留本机显示器、渲染守护与系统级配置。是否继续？"
+                    "将执行事务性导入 {fcnt} 份可移植配置：先验证 KDL 语法并将被覆盖的本地文件自动留存至备份归档，严格保留本机显示器、渲染守护与系统级配置。是否继续？"
                 )
             } else {
                 format!(

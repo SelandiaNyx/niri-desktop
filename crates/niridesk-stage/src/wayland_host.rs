@@ -267,6 +267,7 @@ struct StageWaylandState {
 
     rail_surface_id: Option<wayland_client::backend::ObjectId>,
     fractional_scale_120: u32,
+    integer_output_scale: i32,
     scale_changed: bool,
 
     main_device_dev_t: Option<u64>,
@@ -274,6 +275,7 @@ struct StageWaylandState {
 
     bg_frame_cb_pending: bool,
     bg_frame_cb_ready: bool,
+    rail_frame_cb: Option<wl_callback::WlCallback>,
     rail_frame_cb_pending: bool,
     rail_frame_cb_ready: bool,
     in_idle_phase: bool,
@@ -322,11 +324,13 @@ impl StageWaylandState {
             rail_closed: false,
             rail_surface_id: None,
             fractional_scale_120: 120,
+            integer_output_scale: 1,
             scale_changed: false,
             main_device_dev_t: None,
             dmabuf_feedback_done: false,
             bg_frame_cb_pending: false,
             bg_frame_cb_ready: false,
+            rail_frame_cb: None,
             rail_frame_cb_pending: false,
             rail_frame_cb_ready: false,
             in_idle_phase: false,
@@ -359,7 +363,32 @@ impl StageWaylandState {
 delegate_noop!(StageWaylandState: ignore wl_compositor::WlCompositor);
 delegate_noop!(StageWaylandState: ignore wl_surface::WlSurface);
 delegate_noop!(StageWaylandState: ignore wl_region::WlRegion);
-delegate_noop!(StageWaylandState: ignore wl_output::WlOutput);
+
+impl Dispatch<wl_output::WlOutput, ()> for StageWaylandState {
+    fn event(
+        state: &mut Self,
+        _: &wl_output::WlOutput,
+        event: wl_output::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_output::Event::Scale { factor } = event {
+            let clamped = factor.clamp(1, 4);
+            if state.integer_output_scale != clamped {
+                state.integer_output_scale = clamped;
+                if state.fractional_mgr.is_none() {
+                    let s120 = (clamped as u32) * 120;
+                    if state.fractional_scale_120 != s120 {
+                        state.fractional_scale_120 = s120;
+                        state.scale_changed = true;
+                        state.bg_needs_redraw = true;
+                    }
+                }
+            }
+        }
+    }
+}
 delegate_noop!(StageWaylandState: ignore ZwlrLayerShellV1);
 delegate_noop!(StageWaylandState: ignore ExtBackgroundEffectSurfaceV1);
 delegate_noop!(StageWaylandState: ignore WpFractionalScaleManagerV1);
@@ -448,7 +477,9 @@ impl Dispatch<wl_seat::WlSeat, ()> for StageWaylandState {
             } else if !caps.contains(wl_seat::Capability::Pointer)
                 && let Some(ptr) = state.pointer.take()
             {
-                ptr.release();
+                if ptr.version() >= 3 {
+                    ptr.release();
+                }
                 state.pointer_on_rail = false;
             }
         }
@@ -719,6 +750,7 @@ impl Dispatch<wl_callback::WlCallback, SurfaceKind> for StageWaylandState {
                     if state.in_idle_phase {
                         state.stray_frame_cbs += 1;
                     }
+                    state.rail_frame_cb = None;
                     state.rail_frame_cb_pending = false;
                     state.rail_frame_cb_ready = true;
                 }
@@ -1379,6 +1411,8 @@ fn resolve_stage_theme_request(
     optical_frost_ring: bool,
     dynamic_seed_hex: Option<&str>,
     dynamic_variant: Option<&str>,
+    hue_nudge_deg: f32,
+    chroma_scale: f32,
 ) -> Result<ResolvedTheme, String> {
     let mode = if dark {
         ColorMode::Dark
@@ -1404,16 +1438,44 @@ fn resolve_stage_theme_request(
         ),
         None => None,
     };
+    let safe_nudge = if hue_nudge_deg.is_finite() {
+        f64::from(hue_nudge_deg)
+    } else {
+        0.0
+    };
+    let safe_chroma = if chroma_scale.is_finite() {
+        f64::from(chroma_scale)
+    } else {
+        1.0
+    };
+    let tuned = safe_nudge.abs() >= 1e-6 || (safe_chroma - 1.0).abs() >= 1e-6;
 
     if let Some(seed_hex) = dynamic_seed_hex {
         let seed = Rgb::from_hex(seed_hex)
             .map_err(|err| format!("invalid dynamic_seed_hex '{seed_hex}': {err}"))?;
+        let variant = parsed_variant.unwrap_or(DynamicVariant::TonalSpot);
+        let corner = parsed_corner.unwrap_or(CornerProfile::SoftTactile);
+        if tuned {
+            let mut t = niridesk_design::color_field::solve_dynamic_theme_tuned(
+                seed,
+                variant,
+                mode,
+                parsed_eye,
+                corner,
+                safe_nudge,
+                safe_chroma,
+                optical_frost_ring,
+            );
+            t.reduced_motion = reduced_motion;
+            t.opacity_override = opacity_override;
+            return Ok(t);
+        }
         let req = DynamicThemeRequest {
             seed,
-            variant: parsed_variant.unwrap_or(DynamicVariant::TonalSpot),
+            variant,
             mode,
             eye_care: parsed_eye,
-            corner_profile: parsed_corner.unwrap_or(CornerProfile::SoftTactile),
+            corner_profile: corner,
             reduced_motion,
             opacity_override,
             font_scale: None,
@@ -1423,12 +1485,29 @@ fn resolve_stage_theme_request(
     }
 
     if let Some((variant, seed)) = parse_dynamic_preset_id(preset_id) {
+        let eff_variant = parsed_variant.unwrap_or(variant);
+        let corner = parsed_corner.unwrap_or(CornerProfile::SoftTactile);
+        if tuned {
+            let mut t = niridesk_design::color_field::solve_dynamic_theme_tuned(
+                seed,
+                eff_variant,
+                mode,
+                parsed_eye,
+                corner,
+                safe_nudge,
+                safe_chroma,
+                optical_frost_ring,
+            );
+            t.reduced_motion = reduced_motion;
+            t.opacity_override = opacity_override;
+            return Ok(t);
+        }
         let req = DynamicThemeRequest {
             seed,
-            variant: parsed_variant.unwrap_or(variant),
+            variant: eff_variant,
             mode,
             eye_care: parsed_eye,
-            corner_profile: parsed_corner.unwrap_or(CornerProfile::SoftTactile),
+            corner_profile: corner,
             reduced_motion,
             opacity_override,
             font_scale: None,
@@ -1625,17 +1704,18 @@ pub fn run_daemon(opts: &StageDaemonOptions) -> Result<(), String> {
     pipeline.reload_wallpaper(wallpaper_img, &pipeline.display_prefs().clone())?;
     pipeline.ensure_blur_pyramid(bg_phys_w, bg_phys_h)?;
 
-    // Paint initial static background wallpaper surface.
+    // Paint initial static background wallpaper surface (no `wl_surface::frame` on static
+    // `Layer::Background`: occluded wallpapers never receive `frame.done`, which would wedge redraws
+    // and keep `pending_color_field_enqueue` spinning at 250 Hz!).
     egl.make_current(&bg_surface)?;
     if let Some(vp) = session.bg_viewport.as_ref() {
         vp.set_destination(session.state.bg_logical_w, session.state.bg_logical_h);
+    } else if session.state.fractional_mgr.is_none() {
+        session
+            .bg_wl_surface
+            .set_buffer_scale(session.state.integer_output_scale);
     }
     pipeline.render_background_surface(bg_phys_w, bg_phys_h, &theme);
-    let _bg_cb = session
-        .bg_wl_surface
-        .frame(&session.qh, SurfaceKind::Background);
-    session.state.bg_frame_cb_pending = true;
-    session.state.bg_frame_cb_ready = false;
     egl.swap_buffers(&bg_surface)?;
 
     if let (Some(rs), Some(rail_wl)) = (rail_surface.as_ref(), session.rail_wl_surface.as_ref()) {
@@ -1811,6 +1891,8 @@ pub fn run_daemon(opts: &StageDaemonOptions) -> Result<(), String> {
                     optical_frost_ring,
                     dynamic_seed_hex,
                     dynamic_variant,
+                    hue_nudge_deg,
+                    chroma_scale,
                 } => match resolve_stage_theme_request(
                     &preset_id,
                     dark,
@@ -1821,6 +1903,8 @@ pub fn run_daemon(opts: &StageDaemonOptions) -> Result<(), String> {
                     optical_frost_ring,
                     dynamic_seed_hex.as_deref(),
                     dynamic_variant.as_deref(),
+                    hue_nudge_deg,
+                    chroma_scale,
                 ) {
                     Ok(resolved) => {
                         let prev_cross = rail_cross_thickness_px(&theme, active_edge);
@@ -1974,6 +2058,8 @@ pub fn run_daemon(opts: &StageDaemonOptions) -> Result<(), String> {
                                     rail_layer.set_exclusive_zone(layout.exclusive_zone);
                                 } else {
                                     rail_layer.set_exclusive_zone(0);
+                                    let _ = session.state.rail_frame_cb.take();
+                                    session.state.rail_frame_cb_pending = false;
                                     rail_wl.attach(None, 0, 0);
                                     rail_hidden_committed = true;
                                 }
@@ -2084,6 +2170,10 @@ pub fn run_daemon(opts: &StageDaemonOptions) -> Result<(), String> {
             session.state.bg_needs_redraw = false;
             if wallpaper_visible {
                 bg_dirty = true;
+            }
+            if opts.role == StageRole::Full {
+                rail_ctrl.mark_dirty();
+                rail_dirty = true;
             }
         }
 
@@ -2221,8 +2311,9 @@ pub fn run_daemon(opts: &StageDaemonOptions) -> Result<(), String> {
                 || ws_animating
                 || (audio_active && !theme.reduced_motion));
 
-        // 2. Render background wallpaper surface when dirty (zero stray frame callbacks on idle).
-        if wallpaper_visible && bg_dirty && !session.state.bg_frame_cb_pending {
+        // 2. Render background wallpaper surface on demand when dirty (NO `wl_surface::frame`
+        // callback so occluded static wallpapers never wedge blur/color-field updates or spin!).
+        if wallpaper_visible && bg_dirty {
             bg_dirty = false;
             let (bw, bh) = session
                 .state
@@ -2234,13 +2325,12 @@ pub fn run_daemon(opts: &StageDaemonOptions) -> Result<(), String> {
             pipeline.ensure_blur_pyramid(bw, bh)?;
             if let Some(vp) = session.bg_viewport.as_ref() {
                 vp.set_destination(session.state.bg_logical_w, session.state.bg_logical_h);
+            } else if session.state.fractional_mgr.is_none() {
+                session
+                    .bg_wl_surface
+                    .set_buffer_scale(session.state.integer_output_scale);
             }
             pipeline.render_background_surface(bw, bh, &theme);
-            let _cb = session
-                .bg_wl_surface
-                .frame(&session.qh, SurfaceKind::Background);
-            session.state.bg_frame_cb_pending = true;
-            session.state.bg_frame_cb_ready = false;
             egl.swap_buffers(&bg_surface)?;
         }
 
@@ -2299,6 +2389,8 @@ pub fn run_daemon(opts: &StageDaemonOptions) -> Result<(), String> {
             }
             if let Some(vp) = session.rail_viewport.as_ref() {
                 vp.set_destination(layout.surface_width, layout.surface_height);
+            } else if session.state.fractional_mgr.is_none() {
+                rail_wl.set_buffer_scale(session.state.integer_output_scale);
             }
             apply_rail_regions(
                 &session.state,
@@ -2337,7 +2429,8 @@ pub fn run_daemon(opts: &StageDaemonOptions) -> Result<(), String> {
             }
             // Strict Idle 0 FPS: only arm `wl_surface::frame` if another animation/FFT frame is genuinely needed.
             if rail_needs_continuous {
-                let _cb = rail_wl.frame(&session.qh, SurfaceKind::Rail);
+                let cb = rail_wl.frame(&session.qh, SurfaceKind::Rail);
+                session.state.rail_frame_cb = Some(cb);
                 session.state.rail_frame_cb_pending = true;
                 session.state.rail_frame_cb_ready = false;
             }

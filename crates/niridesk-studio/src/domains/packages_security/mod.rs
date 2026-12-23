@@ -1063,6 +1063,16 @@ mod tests {
         };
         assert_eq!(
             classify_firewall_rule_delete(FirewallBackendKind::Firewalld, &fwd_range),
+            FirewallRuleDeleteKind::Firewalld("8000-8010/tcp".into())
+        );
+        let fwd_bad = niridesk_sys::FirewallPortRule {
+            rule_num: None,
+            target: "bad-target".into(),
+            action: "ALLOW".into(),
+            from: "Anywhere".into(),
+        };
+        assert_eq!(
+            classify_firewall_rule_delete(FirewallBackendKind::Firewalld, &fwd_bad),
             FirewallRuleDeleteKind::FirewalldUnsupported
         );
     }

@@ -564,7 +564,7 @@ pub fn patch_alacritty_toml_imports(
 
     while i < lines.len() {
         let line = lines[i];
-        let trimmed = line.trim();
+        let trimmed = strip_toml_inline_comment(line).trim();
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
             if in_general && !import_inserted_in_general {
                 let merged = build_final_imports(&preserved_imports);
@@ -586,12 +586,12 @@ pub fn patch_alacritty_toml_imports(
             && k_raw.trim() == "import"
             && v_raw.trim_start().starts_with('[')
         {
-            // Collect single-line or multi-line TOML array until matching `]`.
-            let mut body = v_raw.to_string();
-            while !body.contains(']') && i + 1 < lines.len() {
+            // Collect single-line or multi-line TOML array until matching `]` outside quotes/comments.
+            let mut body = strip_toml_inline_comment(v_raw).to_string();
+            while !toml_array_has_closing_bracket(&body) && i + 1 < lines.len() {
                 i += 1;
                 body.push('\n');
-                body.push_str(lines[i]);
+                body.push_str(strip_toml_inline_comment(lines[i]));
             }
             let inner = body
                 .split_once('[')
@@ -637,6 +637,74 @@ pub fn patch_alacritty_toml_imports(
         out.push('\n');
     }
     out
+}
+
+/// Strip an unquoted inline TOML `# ...` comment while preserving `#` inside quotes.
+fn strip_toml_inline_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '#' => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+/// Return `true` when `body` contains a `]` outside single/double quotes.
+fn toml_array_has_closing_bracket(body: &str) -> bool {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for ch in body.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            ']' => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Render an isolated Foot INI override file (`foot/niridesk-overrides.ini`).
@@ -781,7 +849,9 @@ pub fn render_kitty_overrides_conf(prefs: &TerminalStudioPrefs) -> Result<String
         out.push_str(&format!("font_family {}\n", p.font_family));
     }
     out.push_str(&format!("font_size {}\n", format_f32_clean(p.font_size_pt)));
-    out.push_str(&format!("modify_font cell_height {}\n", p.line_offset_y));
+    if p.line_offset_y != 0 {
+        out.push_str(&format!("modify_font cell_height {:+}px\n", p.line_offset_y));
+    }
     out.push_str(&format!("background_opacity {}\n", format_f32_clean(p.opacity)));
     out.push_str(&format!(
         "window_padding_width {} {}\n",
@@ -1139,15 +1209,32 @@ pub fn set_default_terminal_emulator(kind: TerminalKind) -> Result<(), SystemOps
     set_default_terminal_emulator_in(&state_root, &backups_root, kind)
 }
 
-/// Remove the isolated override drop-in for `kind` (backing it up first) and cleanly remove its
-/// managed include directive from the terminal's main config file while preserving theme/user lines.
+/// Remove the isolated override drop-in for `kind` (backing it up first), cleanly remove its
+/// managed include directive from the terminal's main config file while preserving existing
+/// theme import preference and user lines, and reset persisted `terminal-studio.json` prefs.
 pub fn reset_terminal_overrides_in(
     config_root: &Path,
+    state_root: &Path,
     backups_root: &Path,
     kind: TerminalKind,
 ) -> Result<(), SystemOpsError> {
     if !kind.supports_overrides() {
         return Ok(());
+    }
+    let state_file = state_root.join(TERMINAL_STUDIO_STATE_FILE);
+    let prev_follow_theme = load_terminal_studio_prefs_in(state_root).follow_niridesk_theme;
+    if let Ok(meta) = fs::symlink_metadata(&state_file)
+        && !meta.file_type().is_symlink()
+        && meta.is_file()
+    {
+        let old_bytes = fs::read(&state_file)?;
+        create_config_backup_bytes(backups_root, "terminal-studio.reset", &old_bytes)?;
+        let defaults = TerminalStudioPrefs {
+            follow_niridesk_theme: prev_follow_theme,
+            ..TerminalStudioPrefs::default()
+        };
+        let json = serde_json::to_string_pretty(&defaults)?;
+        atomic_write_file(&state_file, json.as_bytes(), 0o600)?;
     }
     if let Some(ov_rel) = kind.override_rel_path() {
         let ov_path = config_root.join(ov_rel);
@@ -1169,7 +1256,8 @@ pub fn reset_terminal_overrides_in(
         TerminalKind::Alacritty => {
             let main_path = config_root.join("alacritty/alacritty.toml");
             if let Some(existing) = read_bounded_utf8(&main_path, MAX_CONFIG_FILE_BYTES) {
-                let patched = patch_alacritty_toml_imports(&existing, true, false);
+                let keep_theme = prev_follow_theme || existing.contains("niri/theme/alacritty.toml");
+                let patched = patch_alacritty_toml_imports(&existing, keep_theme, false);
                 write_file_with_backup(&main_path, backups_root, "alacritty.toml", &patched, 0o644)?;
             }
         }
@@ -1206,8 +1294,9 @@ pub fn reset_terminal_overrides_in(
 /// Reset NiriDesk overrides for `kind` under `$XDG_CONFIG_HOME` with backup.
 pub fn reset_terminal_overrides(kind: TerminalKind) -> Result<(), SystemOpsError> {
     let config_root = resolve_xdg_dir_private_fallback("XDG_CONFIG_HOME", ".config", "config");
-    let backups_root = state_root_dir().join("config-backups");
-    reset_terminal_overrides_in(&config_root, &backups_root, kind)
+    let state_root = state_root_dir();
+    let backups_root = state_root.join("config-backups");
+    reset_terminal_overrides_in(&config_root, &state_root, &backups_root, kind)
 }
 
 /// Spawn a detached test window for `kind` in its own POSIX session.
@@ -1372,13 +1461,15 @@ mod tests {
         assert!(probed.installed_shells.iter().any(|s| s.ends_with("/fish")));
         assert!(probed.installed_shells.iter().any(|s| s.ends_with("/bash")));
 
-        reset_terminal_overrides_in(&cfg, &bak, TerminalKind::Alacritty).unwrap();
+        reset_terminal_overrides_in(&cfg, &state, &bak, TerminalKind::Alacritty).unwrap();
+        let after_reset = load_terminal_studio_prefs_in(&state);
+        assert_eq!(after_reset.font_size_pt, TerminalStudioPrefs::default().font_size_pt);
         assert!(!cfg.join(ALACRITTY_OVERRIDES_REL).exists());
         let alacritty_after = fs::read_to_string(cfg.join("alacritty/alacritty.toml")).unwrap();
         assert!(alacritty_after.contains("niri/theme/alacritty.toml"));
         assert!(!alacritty_after.contains("niridesk-overrides.toml"));
 
-        reset_terminal_overrides_in(&cfg, &bak, TerminalKind::Foot).unwrap();
+        reset_terminal_overrides_in(&cfg, &state, &bak, TerminalKind::Foot).unwrap();
         let foot_after = fs::read_to_string(cfg.join("foot/foot.ini")).unwrap();
         assert!(!foot_after.contains("include="));
     }

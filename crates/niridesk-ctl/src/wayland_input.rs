@@ -641,8 +641,11 @@ pub const fn gdk_keyval_to_evdev(keyval: u32) -> u32 {
 
 fn create_keymap_memfd() -> Result<(OwnedFd, u32), String> {
     let name = CString::new("niridesk-monkey-xkb").map_err(|e| e.to_string())?;
-    // SAFETY: `name` is a valid NUL-terminated C string; `MFD_CLOEXEC` prevents FD leaks across exec.
-    let raw_fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+    // SAFETY: `name` is a valid NUL-terminated C string; `MFD_CLOEXEC | MFD_ALLOW_SEALING` prevents
+    // FD leaks and permits sealing the read-only keymap required by strict Wayland compositors.
+    let raw_fd = unsafe {
+        libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING)
+    };
     if raw_fd < 0 {
         return Err(format!(
             "memfd_create failed: {}",
@@ -657,8 +660,21 @@ fn create_keymap_memfd() -> Result<(OwnedFd, u32), String> {
     payload.push(0); // XKB v1 Wayland keymaps include trailing NUL byte in size.
     file.write_all(&payload)
         .map_err(|e| format!("write keymap memfd failed: {e}"))?;
+    use std::io::Seek;
+    file.seek(std::io::SeekFrom::Start(0))
+        .map_err(|e| format!("rewind keymap memfd failed: {e}"))?;
+    let owned_fd = OwnedFd::from(file);
+    use std::os::fd::AsRawFd;
+    // SAFETY: Seal the keymap memfd immutable for `zwp_virtual_keyboard_v1::keymap`.
+    unsafe {
+        let _ = libc::fcntl(
+            owned_fd.as_raw_fd(),
+            libc::F_ADD_SEALS,
+            libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE,
+        );
+    }
     let size = u32::try_from(payload.len()).map_err(|e| e.to_string())?;
-    Ok((OwnedFd::from(file), size))
+    Ok((owned_fd, size))
 }
 
 fn now_ms() -> u32 {

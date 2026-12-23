@@ -1150,12 +1150,16 @@ pub(super) fn build_config_editor_card(
                 return;
             }
             let load_ok = Rc::clone(&load_fn);
+            let dirty_ok = Rc::clone(&dirty_flag);
             let dd_cancel = dd.clone();
             let sup_cancel = Rc::clone(&sup);
             confirm_discard_unsaved(
                 dd.upcast_ref::<gtk4::Widget>(),
                 loc,
-                move || load_ok(next_idx),
+                move || {
+                    dirty_ok.set(false);
+                    load_ok(next_idx);
+                },
                 move || {
                     sup_cancel.set(true);
                     dd_cancel.set_selected(prev_idx);
@@ -1206,10 +1210,14 @@ pub(super) fn build_config_editor_card(
                 apply_cat();
                 return;
             }
+            let dirty_ok = Rc::clone(&dirty_flag);
             confirm_discard_unsaved(
                 b.upcast_ref::<gtk4::Widget>(),
                 loc,
-                apply_cat,
+                move || {
+                    dirty_ok.set(false);
+                    apply_cat();
+                },
                 || {},
             );
         });

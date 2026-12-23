@@ -409,11 +409,9 @@ impl TelemetryState {
             && let Err(err) = niri.action(NiriAction::LoadConfigFile { path: None }).await
         {
             tracing::warn!(?err, "Niri LoadConfigFile failed during desktop reload");
-            let _ = self.ui_tx.send(UiEvent::ShowOsd(niridesk_ipc::OsdPayload::Custom {
-                icon: "dialog-warning-symbolic".to_string(),
-                label: format!("Niri config reload failed: {err}"),
-                progress: None,
-            }));
+            let _ = self
+                .ui_tx
+                .send(UiEvent::NiriConfigReloadFailed(err.to_string()));
         }
     }
 

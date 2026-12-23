@@ -1280,7 +1280,7 @@ pub(super) fn attach_autofix_strips(
 
     let apply_wireless_home: Rc<dyn Fn(&WirelessBatterySnapshot)> = {
         let rt_w = runtime.clone();
-        let strip_w = wireless_strip;
+        let strip_w = wireless_strip.clone();
         let rows_w = wireless_rows_box;
         let chip_cb = on_wireless_snapshot;
         let fix_fn = Rc::clone(&run_wireless_fix);
@@ -1449,6 +1449,12 @@ pub(super) fn attach_autofix_strips(
         })
     };
     *wireless_refresh_slot.borrow_mut() = Some(Rc::clone(&refresh_wireless));
+    {
+        let slot_clear = Rc::clone(&wireless_refresh_slot);
+        wireless_strip.connect_destroy(move |_| {
+            slot_clear.borrow_mut().take();
+        });
+    }
     {
         let rw = Rc::clone(&refresh_wireless);
         coord.on_hydrated_once(move || rw());

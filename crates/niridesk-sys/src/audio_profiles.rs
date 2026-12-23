@@ -134,7 +134,7 @@ impl BluetoothCodecKind {
     pub const fn short_label(self) -> &'static str {
         match self {
             Self::Ldac => "LDAC",
-            Self::AptxHd => "aptX",
+            Self::AptxHd => "aptX HD",
             Self::Aptx => "aptX",
             Self::Aac => "AAC",
             Self::SbcXq => "SBC-XQ",
@@ -511,6 +511,7 @@ pub async fn probe_audio_cards_status() -> AudioCardsProbe {
             .args(["-f", "json", "list", "cards"])
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
+            .kill_on_drop(true)
             .output(),
     )
     .await;
@@ -583,6 +584,7 @@ pub async fn set_card_profile(card_name: &str, profile_name: &str) -> Result<(),
             .args(arg_refs)
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
+            .kill_on_drop(true)
             .output(),
     )
     .await

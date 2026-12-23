@@ -534,8 +534,20 @@ pub fn resolve_launch_plan(
         && let Ok(term_plan) =
             resolve_launch_plan(LaunchCategory::Terminal, &[], search_path_override, true)
     {
+        let term_name = term_plan
+            .program
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
         let mut args = term_plan.args;
-        args.push("-e".to_string());
+        match term_name {
+            "foot" | "kitty" => args.push("--".to_string()),
+            "wezterm" => {
+                args.push("start".to_string());
+                args.push("--".to_string());
+            }
+            _ => args.push("-e".to_string()),
+        }
         args.push(program.display().to_string());
         args.extend_from_slice(extra_args);
         return Ok(LaunchPlan {
@@ -551,6 +563,7 @@ pub fn resolve_launch_plan(
         && !extra_args
             .iter()
             .any(|a| a == "--config-file" || a.starts_with("--config-file="))
+        && !user_alacritty_config_exists()
         && let Some(cfg_file) = default_alacritty_theme_config()
     {
         args.push("--config-file".to_string());
@@ -763,6 +776,17 @@ fn extract_desktop_exec_binary(exec_val: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn user_alacritty_config_exists() -> bool {
+    let Some(cfg_base) = env::var_os("XDG_CONFIG_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+    else {
+        return false;
+    };
+    cfg_base.join("alacritty/alacritty.toml").is_file()
 }
 
 fn default_alacritty_theme_config() -> Option<PathBuf> {

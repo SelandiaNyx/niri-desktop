@@ -46,6 +46,7 @@ jobs:
           bash -n packaging/arch/niridesk/PKGBUILD
           bash -n packaging/arch/niridesk/niridesk.install
           bash -n packaging/aur/niridesk-bin/PKGBUILD
+          bash -n packaging/aur/niridesk-bin/niridesk.install
 
       - name: Clippy (-D warnings across all workspace targets)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings

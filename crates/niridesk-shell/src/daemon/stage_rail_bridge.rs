@@ -791,7 +791,7 @@ pub(crate) fn build_stage_rail_state(model: &ShellModel) -> StageRailState {
         clock_secondary,
         recording_active,
         recording_label,
-        focus_timer_label: None,
+        focus_timer_label: crate::surfaces::quick_deck::focus_timer::current_rail_badge_label(),
         media_present,
         media_playing,
         media_label,
@@ -850,6 +850,8 @@ pub(crate) fn build_stage_set_theme_request(model: &ShellModel) -> StageRequest 
         dynamic_variant: dynamic_active
             .then(|| model.user_state.appearance.dynamic_variant.clone())
             .flatten(),
+        hue_nudge_deg: model.user_state.appearance.hue_nudge_deg.unwrap_or(0.0),
+        chroma_scale: model.user_state.appearance.chroma_scale.unwrap_or(1.0),
     }
 }
 
@@ -1233,7 +1235,7 @@ pub(crate) fn resolve_sni_tray_icon_rgba8(
             let icon_theme = gtk4::IconTheme::for_display(&display);
             if let Some(ref theme_path) = item.icon_theme_path {
                 let tp = Path::new(theme_path);
-                if tp.is_dir() {
+                if tp.is_dir() && !icon_theme.search_path().iter().any(|p| p == tp) {
                     icon_theme.add_search_path(tp);
                 }
             }
@@ -1401,6 +1403,8 @@ impl ShellCoordinator {
         let mut any_gl = false;
         let hidden_candidates = [
             &self.quick_deck.window,
+            &self.dynamic_island.window,
+            &self.rail_tooltip.window,
             &self.omniray.window,
             &self.notif_drawer.window,
             &self.ai_drawer.window,
@@ -1545,15 +1549,35 @@ pub(crate) fn handle_stage_rail_action(
             handle_ui_event(rc_coord, UiEvent::OpenQuickDeck(QuickDeckSection::None));
         }
         StageRailAction::OpenQuickDeckSection { section } => {
-            let sec = match section.as_str() {
-                "audio" => QuickDeckSection::Audio,
-                "wifi" => QuickDeckSection::Wifi,
-                "bluetooth" => QuickDeckSection::Bluetooth,
-                _ => QuickDeckSection::None,
-            };
-            handle_ui_event(rc_coord, UiEvent::OpenQuickDeck(sec));
             if section == "wireless" {
-                handle_ui_event(rc_coord, UiEvent::RefreshWirelessBatteries);
+                let (already_open, expanded_other) = {
+                    let guard = rc_coord.borrow();
+                    (
+                        guard.is_quick_deck_open(),
+                        guard.quick_deck.expanded_section() != QuickDeckSection::None,
+                    )
+                };
+                if already_open && expanded_other {
+                    {
+                        let guard = rc_coord.borrow();
+                        guard.quick_deck.collapse_expanders();
+                        guard.quick_deck.grab_initial_focus();
+                    }
+                    handle_ui_event(rc_coord, UiEvent::RefreshWirelessBatteries);
+                } else {
+                    handle_ui_event(rc_coord, UiEvent::OpenQuickDeck(QuickDeckSection::None));
+                    if rc_coord.borrow().is_quick_deck_open() {
+                        handle_ui_event(rc_coord, UiEvent::RefreshWirelessBatteries);
+                    }
+                }
+            } else {
+                let sec = match section.as_str() {
+                    "audio" => QuickDeckSection::Audio,
+                    "wifi" => QuickDeckSection::Wifi,
+                    "bluetooth" => QuickDeckSection::Bluetooth,
+                    _ => QuickDeckSection::None,
+                };
+                handle_ui_event(rc_coord, UiEvent::OpenQuickDeck(sec));
             }
         }
         StageRailAction::OpenAiDrawer => {
@@ -1848,55 +1872,57 @@ mod tests {
 
     #[test]
     fn build_ui_icon_specs_emits_strictly_unique_slots_when_all_optional_indicators_are_active() {
-        use niridesk_sys::{
-            MprisTrackInfo, WirelessBatteryDevice, WirelessBatterySource, WirelessChargingState,
-            WirelessDeviceKind,
-        };
+        crate::run_on_gtk_test_thread(|| {
+            use niridesk_sys::{
+                MprisTrackInfo, WirelessBatteryDevice, WirelessBatterySource, WirelessChargingState,
+                WirelessDeviceKind,
+            };
 
-        let store = StateStore::open_in_memory().unwrap();
-        let mut model = ShellModel::new(true, store, UserDesktopState::default());
-        model.snapshot.rail_show_telemetry = true;
-        model.snapshot.mic_muted = true;
-        model.snapshot.idle_inhibited = true;
-        model.wireless_batteries.devices = vec![WirelessBatteryDevice {
-            id: "mouse-1".to_string(),
-            name: "Gaming Mouse".to_string(),
-            kind: WirelessDeviceKind::Mouse,
-            source: WirelessBatterySource::UPower,
-            percent: Some(42),
-            charging_state: WirelessChargingState::Discharging,
-            needs_udev_permission: false,
-            dev_path: None,
-            vid_pid: None,
-            mac_address: None,
-        }];
-        model.mpris = Some(MprisTrackInfo {
-            bus_name: "org.mpris.MediaPlayer2.mpv".to_string(),
-            player_identity: "mpv".to_string(),
-            title: "Test Track".to_string(),
-            artist: "Test Artist".to_string(),
-            album: String::new(),
-            art_url: None,
-            status: MprisPlaybackStatus::Playing,
-            length_us: Some(180_000_000),
-            position_us: 30_000_000,
+            let store = StateStore::open_in_memory().unwrap();
+            let mut model = ShellModel::new(true, store, UserDesktopState::default());
+            model.snapshot.rail_show_telemetry = true;
+            model.snapshot.mic_muted = true;
+            model.snapshot.idle_inhibited = true;
+            model.wireless_batteries.devices = vec![WirelessBatteryDevice {
+                id: "mouse-1".to_string(),
+                name: "Gaming Mouse".to_string(),
+                kind: WirelessDeviceKind::Mouse,
+                source: WirelessBatterySource::UPower,
+                percent: Some(42),
+                charging_state: WirelessChargingState::Discharging,
+                needs_udev_permission: false,
+                dev_path: None,
+                vid_pid: None,
+                mac_address: None,
+            }];
+            model.mpris = Some(MprisTrackInfo {
+                bus_name: "org.mpris.MediaPlayer2.mpv".to_string(),
+                player_identity: "mpv".to_string(),
+                title: "Test Track".to_string(),
+                artist: "Test Artist".to_string(),
+                album: String::new(),
+                art_url: None,
+                status: MprisPlaybackStatus::Playing,
+                length_us: Some(180_000_000),
+                position_us: 30_000_000,
+            });
+
+            let specs = build_ui_icon_specs(&model);
+            let mut seen = HashSet::new();
+            for spec in &specs {
+                assert!(
+                    seen.insert(spec.slot),
+                    "duplicate UI icon slot emitted: {}",
+                    spec.slot
+                );
+            }
+            assert!(seen.contains("batt"));
+            assert!(seen.contains("media"));
+            assert!(seen.contains("mic_muted"));
+            assert!(seen.contains("awake"));
+            assert_eq!(specs.iter().filter(|s| s.slot == "telem_cpu").count(), 1);
+            assert_eq!(specs.iter().filter(|s| s.slot == "telem_gpu").count(), 1);
+            assert_eq!(specs.iter().filter(|s| s.slot == "telem_mem").count(), 1);
         });
-
-        let specs = build_ui_icon_specs(&model);
-        let mut seen = HashSet::new();
-        for spec in &specs {
-            assert!(
-                seen.insert(spec.slot),
-                "duplicate UI icon slot emitted: {}",
-                spec.slot
-            );
-        }
-        assert!(seen.contains("batt"));
-        assert!(seen.contains("media"));
-        assert!(seen.contains("mic_muted"));
-        assert!(seen.contains("awake"));
-        assert_eq!(specs.iter().filter(|s| s.slot == "telem_cpu").count(), 1);
-        assert_eq!(specs.iter().filter(|s| s.slot == "telem_gpu").count(), 1);
-        assert_eq!(specs.iter().filter(|s| s.slot == "telem_mem").count(), 1);
     }
 }

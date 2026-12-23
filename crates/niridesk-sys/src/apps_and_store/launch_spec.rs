@@ -241,8 +241,8 @@ pub(super) fn build_app_launch_spec_with_gpus_and_profile(
     }
 
     let (target_prog, target_args): (String, Vec<String>) = if app.terminal {
-        let (term_bin, term_flag) = detect_terminal_emulator_in(search_path);
-        let mut wrapped = vec![term_flag.to_string()];
+        let (term_bin, term_flags) = detect_terminal_emulator_in(search_path);
+        let mut wrapped: Vec<String> = term_flags.iter().map(|f| (*f).to_string()).collect();
         wrapped.extend(cmd_chain);
         (term_bin.to_string(), wrapped)
     } else {
@@ -406,17 +406,18 @@ pub fn launch_desktop_app_with_profile(
     Ok(pid)
 }
 
-fn detect_terminal_emulator_in(search_path: Option<&str>) -> (&'static str, &'static str) {
-    for (bin, exec_flag) in [
-        ("alacritty", "-e"),
-        ("kitty", "--"),
-        ("foot", "--"),
-        ("ghostty", "-e"),
-        ("wezterm", "start"),
+fn detect_terminal_emulator_in(search_path: Option<&str>) -> (&'static str, &'static [&'static str]) {
+    for (bin, exec_flags) in [
+        ("alacritty", &["-e"][..]),
+        ("kitty", &["--"][..]),
+        ("foot", &["--"][..]),
+        ("ghostty", &["-e"][..]),
+        ("wezterm", &["start", "--"][..]),
+        ("konsole", &["-e"][..]),
     ] {
         if executable_in_path(bin, search_path) {
-            return (bin, exec_flag);
+            return (bin, exec_flags);
         }
     }
-    ("alacritty", "-e")
+    ("alacritty", &["-e"])
 }

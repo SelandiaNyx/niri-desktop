@@ -1066,6 +1066,7 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
                 .event_tx
                 .send(DaemonEvent::IdleInhibitChanged { inhibited: inh });
             guard.backend.send(BackendCommand::SetIdleInhibited(inh));
+            guard.sync_stage_rail_if_changed();
         }
         UiEvent::CycleArchetypeTheme => {
             {
@@ -1458,30 +1459,38 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
             status,
             access_points,
         } => {
-            let mut guard = rc_coord.borrow_mut();
-            guard.model.network_status = status;
-            guard.model.wifi_aps = access_points;
-            guard.model.wifi_scanning = false;
-            guard.rail.sync_from_model(&guard.model);
-            if guard.is_quick_deck_open() {
-                guard.quick_deck.sync_from_model(&guard.model);
-            } else {
-                guard.quick_deck_dirty = true;
+            {
+                let mut guard = rc_coord.borrow_mut();
+                guard.model.network_status = status;
+                guard.model.wifi_aps = access_points;
+                guard.model.wifi_scanning = false;
+                guard.rail.sync_from_model(&guard.model);
+                guard.stage_rail_dirty = true;
+                if guard.is_quick_deck_open() {
+                    guard.quick_deck.sync_from_model(&guard.model);
+                } else {
+                    guard.quick_deck_dirty = true;
+                }
             }
+            schedule_coalesced_ui_flush(rc_coord);
         }
         UiEvent::BluetoothUpdated(bt_snap) => {
-            let mut guard = rc_coord.borrow_mut();
-            guard.model.bluetooth = bt_snap;
-            guard.rail.sync_from_model(&guard.model);
-            if guard.is_quick_deck_open() {
-                guard.quick_deck.sync_from_model(&guard.model);
-            } else {
-                guard.quick_deck_dirty = true;
+            {
+                let mut guard = rc_coord.borrow_mut();
+                guard.model.bluetooth = bt_snap;
+                guard.rail.sync_from_model(&guard.model);
+                guard.stage_rail_dirty = true;
+                if guard.is_quick_deck_open() {
+                    guard.quick_deck.sync_from_model(&guard.model);
+                } else {
+                    guard.quick_deck_dirty = true;
+                }
+                if !guard.model.ephemeral {
+                    guard.last_wireless_refresh = Some(Instant::now());
+                    guard.backend.send(BackendCommand::RefreshWirelessBatteries);
+                }
             }
-            if !guard.model.ephemeral {
-                guard.last_wireless_refresh = Some(Instant::now());
-                guard.backend.send(BackendCommand::RefreshWirelessBatteries);
-            }
+            schedule_coalesced_ui_flush(rc_coord);
         }
         UiEvent::WirelessBatteriesUpdated(wb_snap) => {
             {
@@ -1686,6 +1695,25 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
                 }
             }
             schedule_or_cancel_eco_idle_trim(rc_coord);
+        }
+        UiEvent::ReloadNotificationRules => {
+            rc_coord.borrow_mut().model.reload_notification_rules();
+        }
+        UiEvent::NiriConfigReloadFailed(err) => {
+            let guard = rc_coord.borrow();
+            if !super::ipc_dispatch::is_sub_osd_suppressed() {
+                let loc = guard.model.locale();
+                let prefix = niridesk_design::tr(
+                    loc,
+                    "Niri 配置重载失败：",
+                    "Niri config reload failed: ",
+                );
+                guard.osd.show_payload(&OsdPayload::Custom {
+                    icon: "dialog-warning-symbolic".to_string(),
+                    label: format!("{prefix}{err}"),
+                    progress: None,
+                });
+            }
         }
     }
 }

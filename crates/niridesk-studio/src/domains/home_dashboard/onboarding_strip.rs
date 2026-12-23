@@ -721,13 +721,40 @@ pub(super) fn build_onboarding_strip_card(
         });
     }
 
+    let local_items_state: Rc<RefCell<Option<Vec<OnboardingCheckItem>>>> =
+        Rc::new(RefCell::new(None));
+    let deprecated_item_state: Rc<RefCell<Option<OnboardingCheckItem>>> =
+        Rc::new(RefCell::new(None));
+
     // Run local fast probes (#1-#4) and bounded check #5 off-thread once hydration finishes.
     {
         let rt_c = runtime.clone();
         let coord_c = coord.clone();
         let ctx_local = ctx.clone();
         let ctx_pkg = ctx;
+        let local_r1 = Rc::clone(&local_items_state);
+        let dep_r1 = Rc::clone(&deprecated_item_state);
+        let local_r2 = Rc::clone(&local_items_state);
+        let dep_r2 = Rc::clone(&deprecated_item_state);
         let read_only = runtime.read_only_mode;
+        let merge_and_render = Rc::new(
+            move |ctx_target: &OnboardingStripCtx,
+                  local_slot: &RefCell<Option<Vec<OnboardingCheckItem>>>,
+                  dep_slot: &RefCell<Option<OnboardingCheckItem>>| {
+                let Some(mut merged) = local_slot.borrow().clone() else {
+                    return;
+                };
+                let fifth = dep_slot
+                    .borrow()
+                    .clone()
+                    .unwrap_or_else(|| checking_deprecated_packages_item(ctx_target.loc));
+                merged.push(fifth);
+                *ctx_target.items_state.borrow_mut() = merged;
+                render_onboarding_strip(ctx_target, true);
+            },
+        );
+        let merge_local = Rc::clone(&merge_and_render);
+        let merge_pkg = merge_and_render;
         coord.on_hydrated_once(move || {
             // Fast local probes (#1-#4) complete in a few milliseconds without network I/O.
             coord_c.spawn_scoped(
@@ -748,21 +775,13 @@ pub(super) fn build_onboarding_strip_card(
                     let Some((aur, mirrors, fcitx, term)) = res else {
                         return;
                     };
-                    let mut list = ctx_local.items_state.borrow_mut();
-                    let fifth = list
-                        .iter()
-                        .find(|i| i.id == OnboardingCheckId::DeprecatedPackages)
-                        .cloned()
-                        .unwrap_or_else(|| checking_deprecated_packages_item(ctx_local.loc));
-                    *list = vec![
+                    *local_r1.borrow_mut() = Some(vec![
                         evaluate_aur_helper_check(&aur, ctx_local.loc),
                         evaluate_mirrorlist_check(&mirrors, ctx_local.loc),
                         evaluate_fcitx5_check(&fcitx, ctx_local.loc),
                         evaluate_terminal_check(&term, ctx_local.loc),
-                        fifth,
-                    ];
-                    drop(list);
-                    render_onboarding_strip(&ctx_local, true);
+                    ]);
+                    merge_local(&ctx_local, &local_r1, &dep_r1);
                 },
             );
 
@@ -771,20 +790,9 @@ pub(super) fn build_onboarding_strip_card(
                 &rt_c,
                 async move { probe_deprecated_packages_bounded(read_only).await },
                 move |report| {
-                    let item5 = evaluate_deprecated_packages_check(&report, ctx_pkg.loc);
-                    let mut list = ctx_pkg.items_state.borrow_mut();
-                    if let Some(slot) = list
-                        .iter_mut()
-                        .find(|i| i.id == OnboardingCheckId::DeprecatedPackages)
-                    {
-                        *slot = item5;
-                    } else if list.len() == 4 {
-                        list.push(item5);
-                    }
-                    drop(list);
-                    if !ctx_pkg.items_state.borrow().is_empty() {
-                        render_onboarding_strip(&ctx_pkg, true);
-                    }
+                    *dep_r2.borrow_mut() =
+                        Some(evaluate_deprecated_packages_check(&report, ctx_pkg.loc));
+                    merge_pkg(&ctx_pkg, &local_r2, &dep_r2);
                 },
             );
         });
@@ -817,6 +825,8 @@ mod tests {
             multilib_enabled: true,
             archlinuxcn_enabled: false,
             helper_prefs: AurHelperPrefs::default(),
+            paru_prefs: AurHelperPrefs::default(),
+            yay_prefs: AurHelperPrefs::default(),
             paru_conf_exists: false,
             yay_conf_exists: false,
         }

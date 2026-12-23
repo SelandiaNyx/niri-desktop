@@ -499,8 +499,14 @@ pub fn primary_active_nm_connection(
 }
 
 /// Match an active DNS server list against a built-in [`DnsPreset`] (`None` when custom or router DHCP).
+/// Handles dual-stack hosts where IPv6 nameservers accompany the preset's IPv4 nameservers.
 pub fn detect_matching_dns_preset(dns_servers: &[String]) -> Option<DnsPreset> {
-    let first = dns_servers.first()?.trim();
+    let ipv4_servers: Vec<&str> = dns_servers
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && !s.contains(':'))
+        .collect();
+    let first = *ipv4_servers.first()?;
     for preset in [
         DnsPreset::Cloudflare,
         DnsPreset::Quad9,
@@ -508,11 +514,7 @@ pub fn detect_matching_dns_preset(dns_servers: &[String]) -> Option<DnsPreset> {
         DnsPreset::AliDns,
     ] {
         let expected = preset.ipv4_servers();
-        if first == expected[0]
-            && dns_servers
-                .iter()
-                .all(|ip| expected.contains(&ip.trim()))
-        {
+        if first == expected[0] && ipv4_servers.iter().all(|ip| expected.contains(ip)) {
             return Some(preset);
         }
     }

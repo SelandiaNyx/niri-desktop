@@ -10,7 +10,7 @@
 
 ```bash
 ./check.sh --config         # <2s 完成 config.kdl + preview.kdl + custom-{window-rules,binds}.kdl + local.kdl + niri-greeter.kdl 校验、FileChooser=gtk;、5/5 悬浮岛规则对等、154 条键位去重、348 个 .rs (341 src) / 0 Python、10 脚本 shellcheck、bootstrap.sh Keyring PAM 幂等自检、hostile-path systemd-analyze 及无损脚本自检矩阵
-./check.sh --tests          # clippy -D warnings + 13-crate 全工作区 922 项测试 + 全部 8 个原生组件 --self-test（lock / shell / wallpaperd / stage 9/9 / greeter / capture / rgb / studio 91 cards）
+./check.sh --tests          # clippy -D warnings + 13-crate 全工作区 1002 项测试 + 全部 9 个原生组件 --self-test（lock / shell / wallpaperd / stage 9/9 / greeter / capture / rgb / studio 96 cards）
 ./control.sh clean-cache    # 清理过期 Cargo 调试构建缓存（优先 cargo-sweep --time 14，否则安全清理 target/debug 并保留 target/release）
 ./control.sh repair         # install 的等价修复别名（重建链接与用户单元并刷新渲染守护）
 ./control.sh status         # 检查全部 9 个 ~/.local/bin 软链接与源码过期状态、systemd 单元模板漂移、可选工具及系统级 cutover 状态
@@ -136,7 +136,7 @@ dbus-run-session -- bash -c '
 
 ## 5. 全原生组件无头 `--self-test` 独立回归
 
-全部 8 个面向界面/图形/硬件的原生二进制均支持零副作用无头 `--self-test` 独立验证：
+全部 9 个面向界面/图形/硬件的原生二进制均支持零副作用无头 `--self-test` 独立验证：
 
 ```bash
 env -u WAYLAND_DISPLAY -u DISPLAY niridesk-lock --self-test
