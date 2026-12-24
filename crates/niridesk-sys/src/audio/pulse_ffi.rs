@@ -3,7 +3,7 @@
 //!
 //! - **What this file owns**: Exact C ABI structs, constants, function imports, and pure
 //!   `pa_volume_t` ↔ percentage conversion helpers ([`pa_volume_to_percent`], [`percent_to_pa_volume`]).
-//! - **Explicitly does NOT own**: Safe RAII session management (`pulse_client.rs`), blocking ops /
+//! - **Explicitly does NOT own**: Safe RAII session management (`pulse_client/`), blocking ops /
 //!   subscriptions (`pulse_ops.rs`), or Tokio controller logic (`controller.rs`).
 //! - **Safety & ABI invariants**: Every struct field order and integer width mirrors the system
 //!   `libpulse` 17.x headers directly; opaque handles are never dereferenced in Rust.

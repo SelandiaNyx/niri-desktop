@@ -6,7 +6,7 @@
 //!     cleanly with `-movflags +faststart`.
 //!   - FPS-paced `zwlr_screencopy_manager_v1` -> `ffmpeg` (`VA-API` / `NVENC` / `libx264`)
 //!     capture loop plus `--check [--json]` diagnostic probing.
-//! - **Explicitly does NOT own**: Encoder discovery (`encoder.rs`), XDG Desktop Portal handshake
+//! - **Explicitly does NOT own**: Encoder discovery (`encoder/`), XDG Desktop Portal handshake
 //!   (`portal.rs`), or Studio UI panels.
 //! - **Safety & fault-isolation boundaries**: Signal handler performs strictly one async-signal-safe
 //!   `AtomicBool::store`; child `ffmpeg` stdin is closed cleanly before `wait()` so MP4 headers

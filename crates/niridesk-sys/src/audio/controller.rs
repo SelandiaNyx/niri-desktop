@@ -6,7 +6,7 @@
 //!   - `subscribe()`: zero-polling `pa_context_subscribe` loop with `50 ms` burst coalescing and
 //!     epoch-based supersede / receiver-drop cleanup.
 //!   - `query_pipewire_clock_settings` / `parse_pw_metadata_settings` / `is_relevant_pactl_event`.
-//! - **Explicitly does NOT own**: Raw `libpulse` C ABI (`pulse_ffi.rs`), `PulseSession` (`pulse_client.rs`),
+//! - **Explicitly does NOT own**: Raw `libpulse` C ABI (`pulse_ffi.rs`), `PulseSession` (`pulse_client/`),
 //!   or persistent anti-XRUN drop-ins (`audio_guard.rs`).
 //! - **Safety & degradation invariants**: Subscription workers always join cleanly on supersede or drop;
 //!   failed `pw-metadata` queries fall back to `PipeWireClockSettings::default()`.

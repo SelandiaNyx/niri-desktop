@@ -5,7 +5,7 @@
 //!   - Native event-driven subscription worker ([`run_pulse_event_loop`]) subscribing to
 //!     `SINK`, `SOURCE`, `SINK_INPUT`, `SERVER`, and `CARD` (excluding `CLIENT` to prevent feedback loops).
 //! - **Explicitly does NOT own**: Raw FFI bindings (`pulse_ffi.rs`), `PulseSession` RAII lifecycle
-//!   and C query callbacks (`pulse_client.rs`), or Tokio `AudioController` orchestration (`controller.rs`).
+//!   and C query callbacks (`pulse_client/`), or Tokio `AudioController` orchestration (`controller.rs`).
 //! - **Safety & teardown invariants**: Always clear `pa_context_set_subscribe_callback(None, null)`
 //!   while holding `pa_threaded_mainloop_lock` before dropping the boxed sender pointer or `PulseSession`.
 

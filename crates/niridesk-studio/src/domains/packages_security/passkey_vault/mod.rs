@@ -4,7 +4,7 @@
 //!   - `mod.rs`: thin facade exporting [`build_passkey_vault_card`].
 //!   - `dialogs.rs`: GTK 4.12 modal input dialogs for vault passphrase, new SSH/Passkey creation,
 //!     and offline `.ndvault` backup export/import.
-//!   - `vault_card.rs`: frozen Spatial Glass v2 card UI displaying hardware posture tiles,
+//!   - `vault_card/`: frozen Spatial Glass v2 card UI displaying hardware posture tiles,
 //!     `environment.d/62-niridesk-ssh-agent.conf` toggle, latch timeout selector, saved passkeys,
 //!     SSH/SK keys (with one-click copy), and backup/create progressive disclosure.
 //! - **Explicitly does NOT own**: Vault encryption or signing (`niridesk-sys::passkey`), Shell

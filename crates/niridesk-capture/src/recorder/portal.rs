@@ -5,7 +5,7 @@
 //!   - Typed parser for `Start` response `streams` variants ([`parse_screencast_start_streams`]).
 //!   - Async bounded-timeout ScreenCast session acquisition ([`request_screencast_session`]:
 //!     `CreateSession` -> `SelectSources` -> `Start` -> `OpenPipeWireRemote`).
-//! - **Explicitly does NOT own**: Encoder selection (`encoder.rs`) or Wayland screencopy (`mod.rs`).
+//! - **Explicitly does NOT own**: Encoder selection (`encoder/`) or Wayland screencopy (`mod.rs`).
 //! - **Safety & fault-isolation boundaries**: Every D-Bus call and `Response` signal wait runs
 //!   under an explicit timeout so a dismissed or missing portal never hangs the recorder process.
 
