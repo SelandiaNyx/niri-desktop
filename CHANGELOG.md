@@ -5,6 +5,16 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Phase 2 Modularization (Track 1 — Sub-Wave M2)
+- **Decomposed 5 top `>1,660`-line `niridesk-sys` monoliths verbatim into 31 cohesive submodules** (8,731 LoC flat → 9,204 LoC modular with `//!` headers; zero public API or `lib.rs` changes; every `mod.rs <= 89` LoC, every leaf module `<= 496` LoC):
+  - `device_tree/` (7 files: `mod.rs`, `pcie.rs`, `usb.rs`, `redact.rs`, `report.rs`, `launch_profiles.rs`, `tests.rs`)
+  - `fcitx5_manager/` (7 files: `mod.rs`, `discovery.rs`, `models.rs`, `ini_primitives.rs`, `config_codec.rs`, `ops.rs`, `tests.rs`; preserved both `// SAFETY:` comments verbatim)
+  - `ai/` (6 files: `mod.rs`, `config.rs`, `session_store.rs`, `security.rs`, `streaming.rs`, `tests.rs`)
+  - `net_advanced/` (5 files: `mod.rs`, `nm_and_wg.rs`, `proxy.rs`, `hosts.rs`, `tests.rs`)
+  - `desktop_appearance/` (6 files: `mod.rs`, `types_and_validation.rs`, `discovery.rs`, `gtk_and_kdl.rs`, `apply.rs`, `tests.rs`)
+- Remaining `>1,000`-line `.rs` files reduced to **93**.
+- Verified `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings), `./check.sh --config && ./check.sh --tests` exit 0 (`SUITES=39 TOTAL_PASSED=1038 TOTAL_FAILED=0 TOTAL_IGNORED=0`), and 8/8 `--self-test` green (`niridesk-studio`: `max_domain_min_w=706 <= 728`, `widgets=22,846`, `zh/en=11,613`, `jump_cards_audited=110`).
+
 ### Accessibility Hub & Pure-Rust `sysfs` Power/Endurance Center (Track 2 — Sub-Wave T2 · `v0.3.0` Complete)
 - **Global Accessibility Hub (`niridesk-sys::os_convergence::accessibility` + Domain 1 `appearance-accessibility`)**:
   - 4 quick presets (`Standard`, `VisionComfort`, `HighContrastLarge`, `MotionSafe`), high-contrast solid-surface lock (`opacity_override = 1.0`), global reduced-motion sync, cursor size (`24/32/48px`), text scale (`100..=135%`), and one-click baseline rollback persisted to `$XDG_STATE_HOME/niridesk/accessibility.json` (`0o600`, `O_NOFOLLOW`).

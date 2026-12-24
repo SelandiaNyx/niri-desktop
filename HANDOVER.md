@@ -52,7 +52,7 @@
   - Chaos Monkey 逐 RPC 画像中常规切换延迟均在 `0.9–4.1 ms`；唯一超过 `50 ms` 的偶发单次峰值发生在 `DesktopMode(eco)` 重建刚被 `unrealize` 的 `niridesk-osd` Vulkan swapchain 时（高 GPU 背景负载下可达 `~80 ms`），属首次重映射驱动分配耗时而非主循环泄漏。
 - **Rule 3 模块化进度与存量大文件“只拆不增”纪律**：
   - Wave A（A-1..A-3）、Wave B（`f2b2814`）、Wave C-1..3（`f2a0060` / `3e38bf1` / `81b6dbc`）、Wave D（`b480aee`）与 **Wave E（`e30ad65`：`os_convergence/` 6 大底层后端 + 6 张 Studio 收敛卡片 + Omni-Ray/深跳转/压测全对齐）** 均已全量闭环完成。
-  - **Track 1 二期深度模块化（M1）**：已无损拆分 `niridesk-sys` 中 4 个 `>1,900` 行存量巨文件（`system_ops/kdl_and_prefs/`、`system_ops/gaming_and_affinity/`、`timers_smart/`、`flatpak_containers/`，25 个子模块，全部 `mod.rs <= 107` 行、叶模块 `<= 596` 行），其余存量大文件继续按波次清零。
+  - **Track 1 二期深度模块化（M1 + M2）**：M1 (`c2570da`) 拆分 4 个 `>1,900` 行巨文件（25 个子模块）；**M2** 无损拆分 `niridesk-sys` 剩余 5 个 `>1,660` 行单体（`device_tree/`、`fcitx5_manager/`、`ai/`、`net_advanced/`、`desktop_appearance/`，8,731 行 → **31 个子模块**，全部 `mod.rs <= 89` 行、叶模块 `<= 496` 行，`lib.rs` 零改动），全仓 `>1,000` 行 `.rs` 文件已降至 **93 个**（下一批 M3 聚焦 `niridesk-shell` 顶部 5 个单体）。
   - **Track 2 / T1（`v1.0.0` 排障诊断包 + `niridesk-ctl/src/lib.rs` 减债）**：为 `niridesk-ctl` 新增纯 Rust 零 PII `doctor [--bundle <path.tar.gz>] [--no-journal] [--journal-lines <1..=500>]`（`flate2` + `tar`，不引入 `niridesk-sys` 保持 `ldd` 极简无 GTK；D3cold 安全 DRM 探测、`Authorization`/`Bearer`/token/SSID/serial/MAC/IPv4/IPv6 脱敏与失败封闭审计、tar 头 `uid=0/gid=0/mtime=0` 与 `0o600` 原子写入），同时将 `lib.rs` 内联测试拆至 `tests/`（`lib.rs` 降至 `39` 行）。
 
   - **Track 2 / T2（`v0.3.0` 正式收口）**：新增 `os_convergence/{accessibility,power_endurance}.rs` 及 Studio `appearance-accessibility` 与 `perf-power-endurance`（`jump_cards_audited=110`，Omni-Ray `108` 唯一卡片，`max_domain_min_w=706 <= 728`，`1,038` passed，`MONKEY_RC=0`）。
