@@ -7,7 +7,7 @@
 //! - [`bhattacharyya_distance`] comparing 16-bin luminance histograms.
 //!
 //! ## What This Module Does NOT Own
-//! - Pixel quantization (`quantize.rs`), SHA-256 disk caching (`cache.rs`), or theme solving (`mod.rs`).
+//! - Pixel quantization (`quantize/`), SHA-256 disk caching (`cache.rs`), or theme solving (`mod.rs`).
 
 use crate::contrast::Rgb;
 

@@ -449,3 +449,15 @@ fn record_reply_duration_evicts_oldest_message_id_at_cap() {
     assert_eq!(map.get(&1), None);
     assert_eq!(map.get(&next_id), Some(&555));
 }
+
+#[test]
+fn chat_view_clamp_scroll_target_guards_non_finite_and_bounds() {
+    use super::chat_view::clamp_scroll_target;
+
+    assert_eq!(clamp_scroll_target(f64::NAN, 0.0, 500.0, 120.0), 0.0);
+    assert_eq!(clamp_scroll_target(50.0, 10.0, f64::INFINITY, 120.0), 10.0);
+    assert_eq!(clamp_scroll_target(f64::NEG_INFINITY, 0.0, 500.0, 120.0), 0.0);
+    assert_eq!(clamp_scroll_target(999.0, 0.0, 500.0, 120.0), 380.0);
+    assert_eq!(clamp_scroll_target(40.0, 20.0, 80.0, 200.0), 20.0);
+    assert_eq!(clamp_scroll_target(125.0, 0.0, 500.0, 120.0), 125.0);
+}

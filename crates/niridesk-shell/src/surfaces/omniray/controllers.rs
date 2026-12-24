@@ -2,7 +2,7 @@
 //! controllers for `OmniRaySurface`.
 //!
 //! - **Owns**: `wire_omniray_controllers`.
-//! - **Does NOT own**: Widget chrome (`ui_chrome.rs`) or snippet/OCR/process actions (`callbacks.rs`).
+//! - **Does NOT own**: Widget chrome (`ui_chrome.rs`) or snippet/OCR/process actions (`callbacks/`).
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;

@@ -7,7 +7,7 @@
 //!   validation feedback states ([`CfgFeedback`]), and `UiEvent::AiSaveWorkspaceConfig` dispatch.
 //!
 //! ## What This Module Does NOT Own
-//! - Conversation session list, message bubbles, or SSE/NDJSON stream rendering (`chat_view.rs`).
+//! - Conversation session list, message bubbles, or SSE/NDJSON stream rendering (`chat_view/`).
 //! - Quick context attachment chips & off-thread diagnostics (`context_chips.rs`).
 //! - Layer-Shell window anchoring, focus management, or keyboard shortcuts (`mod.rs`).
 

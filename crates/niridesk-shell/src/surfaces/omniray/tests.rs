@@ -564,4 +564,20 @@ use niridesk_design::validate_single_language_copy;
         assert_eq!(clamp_scroll_value(150.0, 0.0, 500.0, 200.0), 150.0);
     }
 
+    #[test]
+    fn ocr_toast_label_passes_single_language_audit_in_both_locales() {
+        use super::callbacks::format_ocr_toast_label;
+
+        for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+            for truncated in [false, true] {
+                let lbl = format_ocr_toast_label(loc, 128, truncated);
+                assert_eq!(
+                    validate_single_language_copy(loc, &lbl),
+                    Ok(()),
+                    "OCR toast violation ({loc:?}, truncated={truncated}): {lbl:?}"
+                );
+            }
+        }
+    }
+
 

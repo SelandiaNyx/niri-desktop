@@ -18,7 +18,7 @@
 //!   [`build_quick_prompt_text`]).
 //!
 //! ## What This Module Does NOT Own
-//! - Conversation session list or streaming message rendering (`chat_view.rs`).
+//! - Conversation session list or streaming message rendering (`chat_view/`).
 //! - Endpoint/model configuration UI (`settings_panel.rs`).
 //! - Window lifecycle, shortcut handling, or `AiDrawerSurface` public API (`mod.rs`).
 

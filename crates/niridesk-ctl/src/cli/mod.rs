@@ -1,11 +1,14 @@
 //! Strict CLI argument parser for `niridesk-ctl` (`0`-dependency, no clap bloat).
 //!
 //! Thin facade coordinating `types`, `parse_core`, `parse_osd_theme`, `parse_monkey`,
-//! `parse_subcommand`, and `help`.
+//! `parse_cast_workspace`, `parse_hw_media`, `parse_misc_tools`, `parse_subcommand`, and `help`.
 //! Does NOT execute Unix socket RPCs or spawn subprocesses.
 
 mod help;
+mod parse_cast_workspace;
 mod parse_core;
+mod parse_hw_media;
+mod parse_misc_tools;
 mod parse_monkey;
 mod parse_osd_theme;
 mod parse_subcommand;

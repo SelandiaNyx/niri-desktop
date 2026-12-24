@@ -2,7 +2,7 @@
 //! button, search entry, Clipboard 2.0 category pills, split ListBox + preview pane, footer).
 //!
 //! - **Owns**: `OmniRayChrome` and `build_omniray_chrome`.
-//! - **Does NOT own**: Snippet/OCR/process callbacks (`callbacks.rs`) or keyboard/pointer
+//! - **Does NOT own**: Snippet/OCR/process callbacks (`callbacks/`) or keyboard/pointer
 //!   controllers (`controllers.rs`).
 
 use std::cell::{Cell, RefCell};

@@ -542,3 +542,26 @@ fn theme_reload_positional_dark_and_light_parse_polarity_without_preset() {
         DaemonRequest::reload_theme_simple(Some("niridesk_architectural".into()), Some(false))
     );
 }
+
+#[test]
+fn subcommand_parsers_reject_empty_workspace_flag_trailing_media_args_and_invalid_deck_iters() {
+    assert!(parse_cli(["workspace", "rename", "foo", "--workspace="]).is_err());
+    assert!(parse_cli(["workspace", "rename", "bad\u{0007}name"]).is_err());
+    assert!(parse_cli(["media", "play", "extra"]).is_err());
+    assert!(parse_cli(["perf-set", "balanced", "manual", "extra"]).is_err());
+    assert!(parse_cli(["wallpaper", "cycle", "extra"]).is_err());
+    assert!(parse_cli(["wallpaper", "set", "/tmp/a.png", "extra"]).is_err());
+    assert!(parse_cli(["monkey-toggle-deck", "0"]).is_err());
+    assert!(parse_cli(["monkey-toggle-deck", "99999"]).is_err());
+    assert!(parse_cli(["monkey-toggle-deck", "10", "extra"]).is_err());
+
+    let doc = parse_cli(["doctor", "--bundle=/tmp/x.tar.gz", "--journal-lines=50"]).unwrap();
+    match doc.command {
+        CliCommand::Doctor(args) => {
+            assert_eq!(args.bundle_path, Some(std::path::PathBuf::from("/tmp/x.tar.gz")));
+            assert_eq!(args.journal_lines, 50);
+            assert!(args.include_journal);
+        }
+        other => panic!("expected Doctor command, got {other:?}"),
+    }
+}
