@@ -8,7 +8,6 @@
 //!   `omni_frontend_state.json`, and bounds `wl-copy` subprocess writes to 2s with `kill_on_drop(true)`.
 
 use std::env;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -148,13 +147,7 @@ fn read_preferred_picker_format() -> ColorFormat {
         return ColorFormat::Hex;
     };
     let path = state_base.join("niridesk/omni_frontend_state.json");
-    let Ok(meta) = fs::symlink_metadata(&path) else {
-        return ColorFormat::Hex;
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return ColorFormat::Hex;
-    }
-    let Ok(raw) = fs::read_to_string(&path) else {
+    let Some(raw) = super::read_string_bounded(&path, 256 * 1024, true) else {
         return ColorFormat::Hex;
     };
     let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {

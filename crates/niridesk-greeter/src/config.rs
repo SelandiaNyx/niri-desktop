@@ -5,7 +5,7 @@
 //! (`/etc/niridesk-greeter` or `--config-dir <path>`).
 
 use std::env;
-use std::fs::{self, File};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use niridesk_design::{
@@ -143,7 +143,14 @@ pub fn load_greeter_config(opts: &GreeterConfigOptions) -> GreeterVisualConfig {
 
     let greeter_json: GreeterJson = source_dir
         .as_deref()
-        .and_then(|dir| fs::read_to_string(dir.join("greeter.json")).ok())
+        .and_then(|dir| {
+            niridesk_sys::fs_safe::read_string_bounded_strict(
+                &dir.join("greeter.json"),
+                256 * 1024,
+                true,
+            )
+            .ok()
+        })
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default();
 
@@ -233,6 +240,7 @@ pub fn load_greeter_config(opts: &GreeterConfigOptions) -> GreeterVisualConfig {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use niridesk_design::WCAG_AAA_NORMAL;

@@ -13,7 +13,9 @@
 //! Non-goals & safety boundary:
 //! - Strictly read-only (never modifies `appearance.json` or opens `/dev/hidraw*`).
 
-use std::fs;
+use std::fs::OpenOptions;
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use niridesk_design::color_field::{
@@ -185,13 +187,37 @@ pub fn load_active_theme_colors() -> ThemeRgbColors {
     }
 }
 
+fn read_appearance_json_bounded(path: &Path) -> Option<Vec<u8>> {
+    const MAX_APPEARANCE_JSON_BYTES: usize = 256 * 1024;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_APPEARANCE_JSON_BYTES as u64 {
+        return None;
+    }
+    let cap = usize::try_from(meta.len())
+        .unwrap_or(MAX_APPEARANCE_JSON_BYTES)
+        .min(64 * 1024);
+    let mut buf = Vec::with_capacity(cap);
+    file.take((MAX_APPEARANCE_JSON_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > MAX_APPEARANCE_JSON_BYTES {
+        return None;
+    }
+    Some(buf)
+}
+
 /// Load theme RGB colors from an explicit `appearance.json` path (read-only).
 ///
 /// Honors Track 1B dynamic wallpaper palette tuning (`dynamic_palette_active`, `wallpaper_seed`,
 /// `dynamic_variant`, `hue_nudge_deg`, `chroma_scale`) and falls back gracefully to static preset
 /// resolution on inactive dynamic mode, invalid seed hex, or corrupt/legacy JSON.
 pub fn load_theme_colors_from_path(path: &Path) -> ThemeRgbColors {
-    let Ok(bytes) = fs::read(path) else {
+    let Some(bytes) = read_appearance_json_bounded(path) else {
         return resolve_theme_colors(None, ColorMode::Dark, EyeCareMode::Standard, None);
     };
     let parsed: AppearanceJson = serde_json::from_slice(&bytes).unwrap_or_default();
@@ -312,5 +338,40 @@ pub fn resolve_theme_colors(
         dynamic_active: false,
         wallpaper_seed: None,
         dynamic_variant: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn theme_sync_falls_back_on_symlinked_or_oversized_appearance_json() {
+        let dir = std::env::temp_dir().join(format!(
+            "niridesk-rgb-theme-bounds-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.json");
+        fs::write(&real, r#"{"preset":"sakura","color_mode":"light"}"#).unwrap();
+        let link = dir.join("link.json");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let huge = dir.join("huge.json");
+        fs::write(&huge, vec![b' '; 256 * 1024 + 1]).unwrap();
+
+        let expected_default = resolve_theme_colors(None, ColorMode::Dark, EyeCareMode::Standard, None);
+        let sym_colors = load_theme_colors_from_path(&link);
+        assert_eq!(sym_colors.preset_id, expected_default.preset_id);
+        assert_eq!(sym_colors.color_mode, ColorMode::Dark);
+
+        let huge_colors = load_theme_colors_from_path(&huge);
+        assert_eq!(huge_colors.preset_id, expected_default.preset_id);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

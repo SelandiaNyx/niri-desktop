@@ -81,9 +81,12 @@ fn resolve_safe_capsule_file(raw: &str, allowed_roots: &[PathBuf]) -> Option<Pat
 fn read_bounded_text_file(path: &Path) -> Option<String> {
     let mut file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
         .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
     let mut buf = Vec::with_capacity(MAX_CAPSULE_PROBE_BYTES);
     let _ = file
         .by_ref()
@@ -95,6 +98,10 @@ fn read_bounded_text_file(path: &Path) -> Option<String> {
         .map(str::trim)
         .find(|line| !line.is_empty())
         .map(str::to_string)
+}
+
+fn is_loopback_self_connect(local: SocketAddr, peer: SocketAddr) -> bool {
+    local == peer
 }
 
 fn build_systemctl_probe_command(
@@ -240,7 +247,15 @@ pub fn evaluate_declarative_capsule_in(
                     &SocketAddr::from((Ipv4Addr::LOCALHOST, *port)),
                     TCP_PROBE_TIMEOUT,
                 )
-                .is_ok();
+                .is_ok_and(|stream| {
+                    // Guard against Linux TCP loopback simultaneous self-connect where probing an
+                    // unoccupied ephemeral port assigns `local_addr == peer_addr`.
+                    stream
+                        .local_addr()
+                        .ok()
+                        .zip(stream.peer_addr().ok())
+                        .is_none_or(|(local, peer)| !is_loopback_self_connect(local, peer))
+                });
             let text = if active {
                 format!("{label} ●")
             } else {
@@ -427,5 +442,36 @@ mod tests {
                 "expected rejection for DBUS_SESSION_BUS_ADDRESS with CRLF"
             );
         }
+    }
+
+    #[test]
+    fn loopback_self_connect_detector_flags_identical_endpoints() {
+        let ep_a: SocketAddr = "127.0.0.1:41234".parse().unwrap();
+        let ep_b: SocketAddr = "127.0.0.1:41235".parse().unwrap();
+        assert!(is_loopback_self_connect(ep_a, ep_a));
+        assert!(!is_loopback_self_connect(ep_a, ep_b));
+    }
+
+    #[test]
+    fn read_bounded_text_file_rejects_symlinks_and_directories() {
+        let tmp = std::env::temp_dir().join(format!(
+            "niridesk-capsule-file-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let regular = tmp.join("status.txt");
+        fs::write(&regular, "  ok  \nsecond\n").unwrap();
+        assert_eq!(read_bounded_text_file(&regular).as_deref(), Some("ok"));
+        assert_eq!(read_bounded_text_file(&tmp), None);
+
+        let sym = tmp.join("link.txt");
+        std::os::unix::fs::symlink(&regular, &sym).unwrap();
+        assert_eq!(read_bounded_text_file(&sym), None);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

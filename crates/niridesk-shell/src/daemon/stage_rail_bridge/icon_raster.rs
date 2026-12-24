@@ -405,7 +405,7 @@ fn load_pixbuf_as_centered_rgba8(path: &Path, target_px: u16) -> Option<(u16, u1
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
-        && let Ok(bytes) = std::fs::read(path)
+        && let Ok(bytes) = niridesk_sys::fs_safe::read_bytes_bounded_strict(path, 2 * 1024 * 1024, false)
         && let Some(img) = rasterize_svg_rgba8(&bytes, dim, dim, None)
     {
         return Some(img);

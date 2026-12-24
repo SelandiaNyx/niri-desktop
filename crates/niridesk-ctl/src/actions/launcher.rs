@@ -176,11 +176,7 @@ fn read_state_component_pref(key: &str) -> Option<String> {
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
     let path = state_base.join("niridesk/components.json");
-    let meta = fs::symlink_metadata(&path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return None;
-    }
-    let raw = fs::read_to_string(&path).ok()?;
+    let raw = super::read_string_bounded(&path, 256 * 1024, true)?;
     let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
     val.get(key)?.as_str().map(str::to_string)
 }
@@ -211,7 +207,7 @@ fn resolve_xdg_default_app_binary(mime_types: &[&str]) -> Option<String> {
 }
 
 fn parse_mimeapps_default(path: &Path, mime_types: &[&str]) -> Option<String> {
-    let raw = fs::read_to_string(path).ok()?;
+    let raw = super::read_string_bounded(path, 512 * 1024, false)?;
     let mut in_defaults = false;
     let mut matches: Vec<(&str, String)> = Vec::new();
     for line in raw.lines() {
@@ -267,7 +263,7 @@ fn resolve_desktop_entry_exec_bin(desktop_id: &str) -> Option<String> {
         .into_iter()
         .map(|d| d.join(desktop_id))
         .find(|p| p.is_file())?;
-    let raw = fs::read_to_string(entry_path).ok()?;
+    let raw = super::read_string_bounded(&entry_path, 512 * 1024, false)?;
     let mut in_entry = false;
     for line in raw.lines() {
         let trimmed = line.trim();

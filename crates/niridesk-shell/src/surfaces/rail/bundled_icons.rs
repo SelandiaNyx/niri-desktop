@@ -254,7 +254,8 @@ pub(crate) fn load_brand_svg_bytes(vertical: bool, dark: bool) -> &'static [u8] 
     };
     slot.get_or_init(|| {
         if let Some(path) = resolve_bundled_asset_path(rel)
-            && let Ok(bytes) = std::fs::read(&path)
+            && let Ok(bytes) =
+                niridesk_sys::fs_safe::read_bytes_bounded_strict(&path, 512 * 1024, false)
             && !bytes.is_empty()
         {
             return bytes;
@@ -268,7 +269,8 @@ pub(crate) fn load_ai_robot_svg_bytes() -> &'static [u8] {
     static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
     BYTES.get_or_init(|| {
         if let Some(path) = resolve_bundled_asset_path("icons/niridesk-ai-assistant-symbolic.svg")
-            && let Ok(bytes) = std::fs::read(&path)
+            && let Ok(bytes) =
+                niridesk_sys::fs_safe::read_bytes_bounded_strict(&path, 512 * 1024, false)
             && !bytes.is_empty()
         {
             return bytes;
@@ -282,7 +284,8 @@ pub(crate) fn load_deck_sliders_svg_bytes() -> &'static [u8] {
     static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
     BYTES.get_or_init(|| {
         if let Some(path) = resolve_bundled_asset_path("icons/niridesk-deck-symbolic.svg")
-            && let Ok(bytes) = std::fs::read(&path)
+            && let Ok(bytes) =
+                niridesk_sys::fs_safe::read_bytes_bounded_strict(&path, 512 * 1024, false)
             && !bytes.is_empty()
         {
             return bytes;
@@ -316,7 +319,8 @@ pub(crate) fn load_telem_svg_bytes(glyph: TelemGlyph) -> &'static [u8] {
     };
     slot.get_or_init(|| {
         if let Some(path) = resolve_bundled_asset_path(rel)
-            && let Ok(bytes) = std::fs::read(&path)
+            && let Ok(bytes) =
+                niridesk_sys::fs_safe::read_bytes_bounded_strict(&path, 512 * 1024, false)
             && !bytes.is_empty()
         {
             return bytes;

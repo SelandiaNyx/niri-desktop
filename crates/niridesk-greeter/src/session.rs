@@ -458,7 +458,9 @@ pub fn discover_sessions_in_dirs(
                 if !seen_keys.insert((kind, stem.to_ascii_lowercase())) {
                     continue;
                 }
-                let Ok(content) = fs::read_to_string(&path) else {
+                let Ok(content) =
+                    niridesk_sys::fs_safe::read_string_bounded_strict(&path, 256 * 1024, false)
+                else {
                     continue;
                 };
                 if let Some(session) =

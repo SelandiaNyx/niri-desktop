@@ -445,8 +445,31 @@ fn rail_layout_config_sanitizes_persists_formats_clock_and_probes_safely() {
     let up_res = evaluate_declarative_capsule_in(&up_cap, &td.0, &[], false);
     assert!(up_res.active);
     drop(listener);
-    let down_res = evaluate_declarative_capsule_in(&up_cap, &td.0, &[], false);
-    assert!(!down_res.active);
+
+    // Guard against another parallel test coincidentally binding the exact released ephemeral port.
+    let mut closed_confirmed = !evaluate_declarative_capsule_in(&up_cap, &td.0, &[], false).active;
+    if !closed_confirmed {
+        for _ in 0..3 {
+            let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = probe.local_addr().unwrap().port();
+            drop(probe);
+            let closed_cap = DeclarativeStatusCapsule {
+                probe: DeclarativeProbeKind::LocalTcpPort { port },
+                ..up_cap.clone()
+            };
+            if !evaluate_declarative_capsule_in(&closed_cap, &td.0, &[], false).active {
+                closed_confirmed = true;
+                break;
+            }
+        }
+    }
+    assert!(closed_confirmed);
+
+    let zero_cap = DeclarativeStatusCapsule {
+        probe: DeclarativeProbeKind::LocalTcpPort { port: 0 },
+        ..up_cap
+    };
+    assert!(!evaluate_declarative_capsule_in(&zero_cap, &td.0, &[], false).active);
 
     // 5. SysfsThermal reads mock hwmon and flags warning threshold.
     let sys = td.0.join("sys");

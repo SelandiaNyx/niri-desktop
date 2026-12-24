@@ -624,10 +624,9 @@ pub(super) fn load_thumbnail_async(
                         });
                     }
                 }
-                let meta_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                if meta_len > 0
-                    && meta_len <= 2 * 1024 * 1024
-                    && let Ok(raw) = std::fs::read(&path)
+                if let Ok(raw) =
+                    niridesk_sys::fs_safe::read_bytes_bounded_strict(&path, 2 * 1024 * 1024, false)
+                    && !raw.is_empty()
                 {
                     return Some(DecodedThumb::Encoded(raw));
                 }

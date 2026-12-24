@@ -17,8 +17,10 @@ mod format_human;
 mod launcher;
 
 use std::env;
-use std::fs;
-use std::path::PathBuf;
+use std::fs::OpenOptions;
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 
 use niridesk_ipc::UiLocale;
 use serde::Serialize;
@@ -121,10 +123,7 @@ pub fn resolve_active_cli_locale() -> UiLocale {
             ),
         ] {
             let path = state_base.join(rel);
-            if let Ok(meta) = fs::symlink_metadata(&path)
-                && !meta.file_type().is_symlink()
-                && meta.is_file()
-                && let Ok(raw) = fs::read_to_string(&path)
+            if let Some(raw) = read_string_bounded(&path, 256 * 1024, true)
                 && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
             {
                 for &key in keys {
@@ -139,4 +138,73 @@ pub fn resolve_active_cli_locale() -> UiLocale {
     }
 
     UiLocale::from_env()
+}
+
+/// Zero-TOCTOU non-blocking bounded UTF-8 file reader shared across `niridesk-ctl::actions`
+/// (keeps `niridesk-ctl` free of `niridesk-sys`).
+pub(super) fn read_string_bounded(
+    path: &Path,
+    max_bytes: usize,
+    reject_symlink: bool,
+) -> Option<String> {
+    let flags = libc::O_NONBLOCK | if reject_symlink { libc::O_NOFOLLOW } else { 0 };
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes as u64 {
+        return None;
+    }
+    let cap = usize::try_from(meta.len())
+        .unwrap_or(max_bytes)
+        .min(64 * 1024);
+    let mut buf = Vec::with_capacity(cap);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_string_bounded;
+    use std::fs;
+
+    #[test]
+    fn read_string_bounded_enforces_symlink_dir_and_size_limits() {
+        let tmp = std::env::temp_dir().join(format!(
+            "niridesk-ctl-bounded-read-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let regular = tmp.join("ok.json");
+        fs::write(&regular, r#"{"ok":true}"#).unwrap();
+        let link = tmp.join("link.json");
+        std::os::unix::fs::symlink(&regular, &link).unwrap();
+        let huge = tmp.join("huge.json");
+        fs::write(&huge, vec![b'a'; 128]).unwrap();
+
+        assert_eq!(
+            read_string_bounded(&regular, 64, true).as_deref(),
+            Some(r#"{"ok":true}"#)
+        );
+        assert_eq!(read_string_bounded(&link, 64, true), None);
+        assert_eq!(
+            read_string_bounded(&link, 64, false).as_deref(),
+            Some(r#"{"ok":true}"#)
+        );
+        assert_eq!(read_string_bounded(&tmp, 64, false), None);
+        assert_eq!(read_string_bounded(&huge, 64, true), None);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

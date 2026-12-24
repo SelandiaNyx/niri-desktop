@@ -68,7 +68,11 @@ pub(in crate::domains::appearance) fn resolve_active_greeter_wallpaper_image(
         let dir = Path::new(raw_path);
         if dir.is_dir() {
             let project_json = dir.join("project.json");
-            if let Ok(raw_json) = std::fs::read_to_string(&project_json)
+            if let Ok(raw_json) = niridesk_sys::fs_safe::read_string_bounded_strict(
+                &project_json,
+                512 * 1024,
+                false,
+            )
                 && let Ok(val) = serde_json::from_str::<serde_json::Value>(
                     raw_json.strip_prefix('\u{feff}').unwrap_or(&raw_json),
                 )

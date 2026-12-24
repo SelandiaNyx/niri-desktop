@@ -578,16 +578,24 @@ pub(super) fn build_aur_onboarding_card(
                                         let paths = AurProbePaths::system_default();
                                         match next {
                                             TargetHelper::Paru => {
-                                                std::fs::read_to_string(&paths.paru_conf)
-                                                    .ok()
-                                                    .map(|raw| parse_paru_conf(&raw))
-                                                    .unwrap_or_default()
+                                                niridesk_sys::fs_safe::read_string_bounded_strict(
+                                                    &paths.paru_conf,
+                                                    512 * 1024,
+                                                    false,
+                                                )
+                                                .ok()
+                                                .map(|raw| parse_paru_conf(&raw))
+                                                .unwrap_or_default()
                                             }
                                             TargetHelper::Yay => {
-                                                std::fs::read_to_string(&paths.yay_config_json)
-                                                    .ok()
-                                                    .and_then(|raw| parse_yay_config_json(&raw).ok())
-                                                    .unwrap_or_default()
+                                                niridesk_sys::fs_safe::read_string_bounded_strict(
+                                                    &paths.yay_config_json,
+                                                    512 * 1024,
+                                                    false,
+                                                )
+                                                .ok()
+                                                .and_then(|raw| parse_yay_config_json(&raw).ok())
+                                                .unwrap_or_default()
                                             }
                                         }
                                     })

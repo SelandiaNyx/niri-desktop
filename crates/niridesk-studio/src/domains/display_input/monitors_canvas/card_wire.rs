@@ -355,7 +355,7 @@ pub(super) fn wire_monitors_canvas_controls(
             runtime,
             async move {
                 tokio::task::spawn_blocking(move || {
-                    std::fs::read_to_string(&kdl_path)
+                    niridesk_sys::fs_safe::read_string_bounded_strict(&kdl_path, 512 * 1024, false)
                         .ok()
                         .map(|raw| parse_display_kdl_vrr_on_demand(&raw))
                         .unwrap_or_default()

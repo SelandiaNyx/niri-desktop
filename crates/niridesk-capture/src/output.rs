@@ -449,11 +449,69 @@ pub fn png_bytes_to_surface(bytes: &[u8]) -> Result<ImageSurface, CaptureError> 
     Ok(ImageSurface::create_from_png(&mut cursor)?)
 }
 
+/// Zero-TOCTOU non-blocking bounded regular-file reader shared within `niridesk-capture`.
+pub(crate) fn read_bytes_bounded(
+    path: &Path,
+    max_bytes: usize,
+    reject_symlink: bool,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let flags = libc::O_NONBLOCK | if reject_symlink { libc::O_NOFOLLOW } else { 0 };
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)
+        .map_err(|err| {
+            if reject_symlink && err.raw_os_error() == Some(libc::ELOOP) {
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("refusing symlink at {}", path.display()),
+                )
+            } else {
+                err
+            }
+        })?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("refusing non-regular file at {}", path.display()),
+        ));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "file exceeds {max_bytes} byte safety limit: {}",
+                path.display()
+            ),
+        ));
+    }
+    let cap = usize::try_from(meta.len())
+        .unwrap_or(max_bytes)
+        .min(64 * 1024);
+    let mut buf = Vec::with_capacity(cap);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "file exceeded {max_bytes} byte safety limit: {}",
+                path.display()
+            ),
+        ));
+    }
+    Ok(buf)
+}
+
 /// Load an image file from disk into a Cairo `ImageSurface`.
 /// Uses Cairo's native PNG decoder first (zero GTK init required) and falls back to
 /// `gtk4::gdk_pixbuf::Pixbuf` for JPEG/WebP/BMP/GIF files.
 pub fn load_image_file_to_surface(path: &Path) -> Result<ImageSurface, CaptureError> {
-    let bytes = fs::read(path)?;
+    let bytes = read_bytes_bounded(path, 128 * 1024 * 1024, false)?;
     if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
         return png_bytes_to_surface(&bytes);
     }
@@ -786,6 +844,33 @@ mod tests {
         assert_eq!(meta.permissions().mode() & 0o077, 0);
         assert!(private_runtime_or_temp_dir("../escape").is_err());
         assert!(private_runtime_or_temp_dir("bad\0name").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_bytes_bounded_rejects_symlinks_dirs_and_oversized() {
+        let dir = env::temp_dir().join(format!(
+            "niridesk-capture-bounded-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let regular = dir.join("small.bin");
+        fs::write(&regular, b"hello").unwrap();
+        let link = dir.join("link.bin");
+        std::os::unix::fs::symlink(&regular, &link).unwrap();
+        let huge = dir.join("huge.bin");
+        fs::write(&huge, vec![0_u8; 128]).unwrap();
+
+        assert_eq!(read_bytes_bounded(&regular, 64, true).unwrap(), b"hello");
+        assert!(read_bytes_bounded(&link, 64, true).is_err());
+        assert_eq!(read_bytes_bounded(&link, 64, false).unwrap(), b"hello");
+        assert!(read_bytes_bounded(&dir, 64, false).is_err());
+        assert!(read_bytes_bounded(&huge, 64, true).is_err());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

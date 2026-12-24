@@ -8,7 +8,6 @@
 //! Does NOT own Cairo canvas painting or interactive event handling (`overlay.rs`).
 
 use std::env;
-use std::fs;
 use std::path::PathBuf;
 
 use niridesk_design::{
@@ -59,14 +58,18 @@ impl CaptureTheme {
                 locale: resolve_locale(&LanguageJson::default(), &AppearanceJson::default()),
             };
         };
-        let lang_json: LanguageJson = fs::read_to_string(dir.join("language.json"))
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
-        let app_json: AppearanceJson = fs::read_to_string(dir.join("appearance.json"))
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
+        let lang_json: LanguageJson =
+            crate::output::read_bytes_bounded(&dir.join("language.json"), 256 * 1024, true)
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default();
+        let app_json: AppearanceJson =
+            crate::output::read_bytes_bounded(&dir.join("appearance.json"), 256 * 1024, true)
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default();
 
         let locale = resolve_locale(&lang_json, &app_json);
         let preset = app_json
