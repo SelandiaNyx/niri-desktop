@@ -13,7 +13,7 @@
 //! - Live next-transition preview and 1-click "Apply Polarity Now" action.
 //!
 //! ## What This Module Does NOT Own
-//! - Curated 19 static presets (`themes_presets/`), dynamic color remix (`dynamic_remix.rs`),
+//! - Curated 19 static presets (`themes_presets/`), dynamic color remix (`dynamic_remix/`),
 //!   or background timers (zero resident daemon cost).
 //!
 //! ## Copy Purity & Fault Isolation

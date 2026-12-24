@@ -7,7 +7,7 @@
 //!
 //! Explicitly does NOT own Niri IPC sockets (`telemetry_workers/`), PipeWire control
 //! (`audio_brightness.rs`), D-Bus services (`dbus_bridge.rs`), or cross-app theme files
-//! (`launchers.rs`).
+//! (`launchers/`).
 //!
 //! ## Fault-Isolation & Sync Invariants
 //! - `niridesk-wallpaperd` EOF notifications and 30s playlist ticks both reload `wallpaper.json`

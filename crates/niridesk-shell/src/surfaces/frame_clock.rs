@@ -1,0 +1,183 @@
+//! Wayland `GdkFrameClock` safety guards, tooltip disarming, and transient popup retirement.
+//!
+//! What this file owns:
+//! - Detecting in-flight (`!is_complete()`) and `GDK_FRAME_PREPARING` frames (via runtime `dlsym`
+//!   so GTK 4.12–4.22 ABI compatibility is preserved).
+//! - Disarming pending GTK4 tooltip popup timers before unmap/unrealize to eliminate upstream
+//!   `GDK_IS_SURFACE` criticals.
+//! - Deferred idle unmap and graceful retirement/destruction for transient Layer-Shell popups.
+//!
+//! What this file does NOT own: surface anchoring, weak focus grabs (`anchoring_and_focus.rs`),
+//! or widget traversal/icon helpers (`tree_and_icons.rs`).
+
+use std::time::Duration;
+
+use gtk4::prelude::*;
+use gtk4_layer_shell::{KeyboardMode, LayerShell};
+
+/// Return `true` when `window`'s Wayland `GdkFrameClock` currently has an in-flight frame
+/// (`GDK_FRAME_PREPARING` or `GDK_FRAME_OUTSTANDING`, i.e. `!timings.is_complete()`).
+///
+/// Unmapping a `gtk4-layer-shell` surface (`set_visible(false)`) while a frame is in flight
+/// destroys `zwlr_layer_surface_v1` / detaches `wl_buffer` mid-frame, triggering
+/// `GDK_FRAME_PREPARING` runtime checks and Mesa EGL `wl_buffer` deadlocks on subsequent maps.
+pub fn surface_has_incomplete_frame<W: IsA<gtk4::Window>>(window: &W) -> bool {
+    let Some(clock) = window.as_ref().frame_clock() else {
+        return false;
+    };
+    let timings = clock
+        .current_timings()
+        .or_else(|| clock.timings(clock.frame_counter()));
+    timings.is_some_and(|t| !t.is_complete())
+}
+
+/// Return `true` when `window`'s `GdkFrameClock` is actively preparing a frame (`GDK_FRAME_PREPARING`).
+///
+/// `gdk_frame_timings_get_result` was introduced in GTK 4.24; resolving it lazily via `dlsym`
+/// preserves GTK 4.12–4.22 dynamic-link ABI compatibility while keeping full `GDK_FRAME_PREPARING`
+/// detection on GTK >= 4.24 (older GTK gracefully falls back to `!t.is_complete()`).
+pub fn surface_is_frame_preparing<W: IsA<gtk4::Window>>(window: &W) -> bool {
+    use glib::translate::ToGlibPtr;
+    use std::ffi::{c_int, c_void};
+    use std::sync::OnceLock;
+
+    const GDK_FRAME_PREPARING: c_int = 0;
+    type GetResultFn = unsafe extern "C" fn(*mut gdk4::ffi::GdkFrameTimings) -> c_int;
+    static GET_RESULT: OnceLock<Option<GetResultFn>> = OnceLock::new();
+    let Some(get_result) = *GET_RESULT.get_or_init(|| {
+        // SAFETY: `RTLD_DEFAULT` and a static NUL-terminated symbol name are valid for `dlsym`.
+        let ptr = unsafe {
+            libc::dlsym(
+                libc::RTLD_DEFAULT,
+                c"gdk_frame_timings_get_result".as_ptr(),
+            )
+        };
+        if ptr.is_null() {
+            None
+        } else {
+            // SAFETY: Matches `GdkFrameResult gdk_frame_timings_get_result(GdkFrameTimings *)`
+            // in `<gdk/gdkframetimings.h>`.
+            Some(unsafe { std::mem::transmute::<*mut c_void, GetResultFn>(ptr) })
+        }
+    }) else {
+        return false;
+    };
+
+    let Some(clock) = window.as_ref().frame_clock() else {
+        return false;
+    };
+    let timings = clock
+        .current_timings()
+        .or_else(|| clock.timings(clock.frame_counter()));
+    timings.is_some_and(|t| {
+        !t.is_complete() && {
+            // SAFETY: `t` is a valid live `GdkFrameTimings` boxed instance for the duration of the call.
+            let raw: *mut gdk4::ffi::GdkFrameTimings =
+                ToGlibPtr::<*const gdk4::ffi::GdkFrameTimings>::to_glib_none(&t).0 as *mut _;
+            !raw.is_null() && unsafe { get_result(raw) == GDK_FRAME_PREPARING }
+        }
+    })
+}
+
+/// Upper bound on `24ms` retries while waiting for an incomplete frame (~1.06s).
+const MAX_FRAME_WAIT_RETRIES: u8 = 44;
+/// Hard upper bound on `24ms` retries while `GDK_FRAME_PREPARING` remains stuck (~3.0s) so
+/// DPMS-off or unplugged monitors can never spin the main loop forever.
+const MAX_PREPARING_WAIT_RETRIES: u8 = 125;
+
+/// Clear pointer hit-targeting on `win` and force an immediate GTK tooltip re-query while the
+/// surface is still realized.
+///
+/// Why this is required: upstream GTK 4.x `gdk_wayland_surface_hide` destroys `wl_surface`
+/// without synthesizing `GDK_LEAVE_NOTIFY` into `gtk_tooltip_handle_event_internal`, leaving the
+/// 500ms `tooltip->timeout_id` armed against `tooltip->last_native`. When `WidgetExt::unrealize`
+/// later clears `gtk_native_get_surface`, `tooltip_popup_timeout` passes `NULL` to
+/// `gdk_surface_get_device_position` and `_gtk_widget_find_at_coords`, emitting a pair of
+/// `GDK_IS_SURFACE` criticals (and aborting under `G_DEBUG=fatal-criticals`). Disabling
+/// `can_target` and calling `trigger_tooltip_query()` while `win` is realized makes GTK pick
+/// `NULL` on the active pointer surface and immediately cancel `tooltip->timeout_id` via
+/// `gtk_tooltip_hide_tooltip`.
+pub fn disarm_window_tooltip_query<W: IsA<gtk4::Widget>>(win: &W) {
+    win.set_can_target(false);
+    if win.is_realized() {
+        win.trigger_tooltip_query();
+    }
+}
+
+/// Hide `win` cleanly only once no Wayland frame is in-flight (`!surface_has_incomplete_frame`),
+/// deferring up to ~1.06s for incomplete frames and ~3.0s for stuck `GDK_FRAME_PREPARING`.
+/// In headless unit tests without an active frame clock or unmapped surfaces, hides synchronously.
+pub fn unmap_window_when_frame_idle<W, V, F>(win: W, still_valid: V, on_unmapped: F)
+where
+    W: IsA<gtk4::Window> + Clone + 'static,
+    V: Fn() -> bool + 'static,
+    F: FnOnce() + 'static,
+{
+    fn step<W, V, F>(win: W, still_valid: V, on_unmapped: F, retries: u8)
+    where
+        W: IsA<gtk4::Window> + Clone + 'static,
+        V: Fn() -> bool + 'static,
+        F: FnOnce() + 'static,
+    {
+        let w = win.as_ref();
+        if !still_valid() {
+            return;
+        }
+        if !w.is_mapped() {
+            if w.is_visible() {
+                disarm_window_tooltip_query(w);
+                w.set_visible(false);
+            }
+            on_unmapped();
+            return;
+        }
+        let preparing = surface_is_frame_preparing(&win);
+        let incomplete = preparing || surface_has_incomplete_frame(&win);
+        let should_wait = if preparing {
+            retries < MAX_PREPARING_WAIT_RETRIES
+        } else {
+            retries < MAX_FRAME_WAIT_RETRIES && incomplete
+        };
+        if w.is_visible() && should_wait {
+            glib::timeout_add_local_once(Duration::from_millis(24), move || {
+                step(win, still_valid, on_unmapped, retries.saturating_add(1));
+            });
+            return;
+        }
+        if preparing && retries >= MAX_PREPARING_WAIT_RETRIES {
+            tracing::warn!(
+                retries,
+                "forcing layer-shell unmap after GDK_FRAME_PREPARING retry ceiling"
+            );
+        }
+        if w.is_visible() {
+            disarm_window_tooltip_query(w);
+            w.set_visible(false);
+        }
+        on_unmapped();
+    }
+
+    disarm_window_tooltip_query(win.as_ref());
+    step(win, still_valid, on_unmapped, 0);
+}
+
+/// Safely retire and destroy a transient Layer-Shell popup (`niridesk-cast-menu`,
+/// `niridesk-tray-menu`) without unmapping mid-frame or calling `destroy()` synchronously inside
+/// a click, key-press, or focus-change signal callback.
+pub fn retire_and_destroy_transient_window(win: gtk4::Window) {
+    disarm_window_tooltip_query(&win);
+    win.set_opacity(0.0);
+    if gtk4_layer_shell::is_supported() {
+        win.set_keyboard_mode(KeyboardMode::None);
+    }
+    if let Some(surf) = win.surface() {
+        let empty = cairo::Region::create();
+        surf.set_input_region(Some(&empty));
+    }
+    let win_for_destroy = win.clone();
+    unmap_window_when_frame_idle(win, || true, move || {
+        glib::idle_add_local_once(move || {
+            win_for_destroy.destroy();
+        });
+    });
+}

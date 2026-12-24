@@ -12,7 +12,7 @@
 //!
 //! Explicitly does NOT own PipeWire audio, backlight/DDC-CI brightness, Wayland gamma/clipboard/idle
 //! daemons (`audio_brightness.rs`, `telemetry_workers/`), wallpaper rendering (`wallpaper/`),
-//! or child process spawning (`launchers.rs` handles `niridesk-lock` via [`SessionLockerHandle`]).
+//! or child process spawning (`launchers/` handles `niridesk-lock` via [`SessionLockerHandle`]).
 //!
 //! ## Safety & Degradation Boundaries
 //! - Honors `ephemeral` and `host_safe_dbus` so isolated/nested test runs never hijack host D-Bus
