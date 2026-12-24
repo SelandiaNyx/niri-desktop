@@ -5,6 +5,8 @@
 //!   `zwp_linux_dmabuf_v1`, and `wl_callback`.
 //! - **Explicitly does NOT touch**: EGL setup, IPC server polling, or `/proc/self` smoke metrics.
 
+use std::collections::HashMap;
+
 use niridesk_wayland::dmabuf_device::decode_dmabuf_dev_t;
 use niridesk_wayland::idle_and_effects::capabilities_support_blur;
 use niridesk_wayland::official::ext_background_effect_v1::{
@@ -34,6 +36,7 @@ use wayland_client::protocol::{
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop};
 
 use crate::layout::{PointerHitResult, StageSurfaceGeometry};
+use crate::output_manager::OutputManager;
 use crate::rail::{BTN_MIDDLE, BTN_RIGHT};
 
 use super::BTN_LEFT;
@@ -42,6 +45,18 @@ use super::BTN_LEFT;
 pub(super) enum SurfaceKind {
     Background,
     Rail,
+    Osd,
+    Tooltip,
+    SecondaryBg(u32),
+    SecondaryRail(u32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ScaleTarget {
+    Primary,
+    Osd,
+    Tooltip,
+    Secondary(u32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,7 +76,20 @@ pub(super) struct StageWaylandState {
     pub(super) seat: Option<wl_seat::WlSeat>,
     pub(super) pointer: Option<wl_pointer::WlPointer>,
     pub(super) outputs: Vec<(u32, wl_output::WlOutput)>,
+    pub(super) output_manager: OutputManager,
     pub(super) outputs_changed: bool,
+
+    pub(super) osd_configured: bool,
+    pub(super) osd_closed: bool,
+    pub(super) osd_scale_120: u32,
+    pub(super) tooltip_configured: bool,
+    pub(super) tooltip_closed: bool,
+    pub(super) tooltip_scale_120: u32,
+
+    pub(super) secondary_bg_sizes: HashMap<u32, (i32, i32)>,
+    pub(super) secondary_rail_sizes: HashMap<u32, (i32, i32)>,
+    pub(super) secondary_bg_configured: HashMap<u32, bool>,
+    pub(super) secondary_rail_configured: HashMap<u32, bool>,
 
     pub(super) blur_supported: bool,
     pub(super) bg_configured: bool,
@@ -120,7 +148,18 @@ impl StageWaylandState {
             seat: None,
             pointer: None,
             outputs: Vec::new(),
+            output_manager: OutputManager::new(),
             outputs_changed: false,
+            osd_configured: false,
+            osd_closed: false,
+            osd_scale_120: 120,
+            tooltip_configured: false,
+            tooltip_closed: false,
+            tooltip_scale_120: 120,
+            secondary_bg_sizes: HashMap::new(),
+            secondary_rail_sizes: HashMap::new(),
+            secondary_bg_configured: HashMap::new(),
+            secondary_rail_configured: HashMap::new(),
             blur_supported: false,
             bg_configured: false,
             bg_closed: false,
@@ -173,28 +212,58 @@ delegate_noop!(StageWaylandState: ignore wl_compositor::WlCompositor);
 delegate_noop!(StageWaylandState: ignore wl_surface::WlSurface);
 delegate_noop!(StageWaylandState: ignore wl_region::WlRegion);
 
-impl Dispatch<wl_output::WlOutput, ()> for StageWaylandState {
+impl Dispatch<wl_output::WlOutput, u32> for StageWaylandState {
     fn event(
         state: &mut Self,
         _: &wl_output::WlOutput,
         event: wl_output::Event,
-        _: &(),
+        registry_name: &u32,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_output::Event::Scale { factor } = event {
-            let clamped = factor.clamp(1, 4);
-            if state.integer_output_scale != clamped {
-                state.integer_output_scale = clamped;
-                if state.fractional_mgr.is_none() {
-                    let s120 = (clamped as u32) * 120;
-                    if state.fractional_scale_120 != s120 {
-                        state.fractional_scale_120 = s120;
-                        state.scale_changed = true;
-                        state.bg_needs_redraw = true;
+        let reg = *registry_name;
+        match event {
+            wl_output::Event::Name { name } => {
+                state.output_manager.update_name(reg, name);
+                state.outputs_changed = true;
+            }
+            wl_output::Event::Description { description } => {
+                state.output_manager.update_description(reg, description);
+            }
+            wl_output::Event::Mode {
+                flags: WEnum::Value(mode_flags),
+                width,
+                height,
+                refresh,
+            } if mode_flags.contains(wl_output::Mode::Current) => {
+                state.output_manager.update_mode(reg, width, height, refresh);
+                state.outputs_changed = true;
+            }
+            wl_output::Event::Scale { factor } => {
+                let has_frac = state.fractional_mgr.is_some();
+                state
+                    .output_manager
+                    .update_integer_scale(reg, factor, has_frac);
+                let clamped = factor.clamp(1, 4);
+                if state.output_manager.primary_registry_name() == Some(reg)
+                    && state.integer_output_scale != clamped
+                {
+                    state.integer_output_scale = clamped;
+                    if !has_frac {
+                        let s120 = (clamped as u32) * 120;
+                        if state.fractional_scale_120 != s120 {
+                            state.fractional_scale_120 = s120;
+                            state.scale_changed = true;
+                            state.bg_needs_redraw = true;
+                        }
                     }
                 }
+                state.outputs_changed = true;
             }
+            wl_output::Event::Done => {
+                state.output_manager.mark_done(reg);
+            }
+            _ => {}
         }
     }
 }
@@ -246,8 +315,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for StageWaylandState {
                     state.seat = Some(registry.bind(name, version.min(7), qh, ()));
                 }
                 "wl_output" => {
-                    let out = registry.bind(name, version.min(4), qh, ());
+                    let out = registry.bind(name, version.min(4), qh, name);
                     state.outputs.push((name, out));
+                    state.output_manager.register_output(name);
                     state.outputs_changed = true;
                     state.bg_needs_redraw = true;
                     state.needs_redraw = true;
@@ -257,6 +327,11 @@ impl Dispatch<wl_registry::WlRegistry, ()> for StageWaylandState {
             wl_registry::Event::GlobalRemove { name } => {
                 let before = state.outputs.len();
                 state.outputs.retain(|(n, _)| *n != name);
+                state.output_manager.remove_output(name);
+                state.secondary_bg_sizes.remove(&name);
+                state.secondary_rail_sizes.remove(&name);
+                state.secondary_bg_configured.remove(&name);
+                state.secondary_rail_configured.remove(&name);
                 if state.outputs.len() != before {
                     state.outputs_changed = true;
                     state.bg_needs_redraw = true;
@@ -427,11 +502,40 @@ impl Dispatch<ZwlrLayerSurfaceV1, SurfaceKind> for StageWaylandState {
                         }
                         state.rail_configured = true;
                     }
+                    SurfaceKind::Osd => {
+                        state.osd_configured = true;
+                    }
+                    SurfaceKind::Tooltip => {
+                        state.tooltip_configured = true;
+                    }
+                    SurfaceKind::SecondaryBg(reg) => {
+                        if width > 0 && height > 0 {
+                            state
+                                .secondary_bg_sizes
+                                .insert(*reg, (width as i32, height as i32));
+                        }
+                        state.secondary_bg_configured.insert(*reg, true);
+                        state.outputs_changed = true;
+                    }
+                    SurfaceKind::SecondaryRail(reg) => {
+                        if width > 0 && height > 0 {
+                            state
+                                .secondary_rail_sizes
+                                .insert(*reg, (width as i32, height as i32));
+                        }
+                        state.secondary_rail_configured.insert(*reg, true);
+                        state.outputs_changed = true;
+                    }
                 }
             }
             zwlr_layer_surface_v1::Event::Closed => match kind {
                 SurfaceKind::Background => state.bg_closed = true,
                 SurfaceKind::Rail => state.rail_closed = true,
+                SurfaceKind::Osd => state.osd_closed = true,
+                SurfaceKind::Tooltip => state.tooltip_closed = true,
+                SurfaceKind::SecondaryBg(_) | SurfaceKind::SecondaryRail(_) => {
+                    state.outputs_changed = true;
+                }
             },
             _ => {}
         }
@@ -453,23 +557,39 @@ impl Dispatch<ExtBackgroundEffectManagerV1, ()> for StageWaylandState {
     }
 }
 
-impl Dispatch<WpFractionalScaleV1, ()> for StageWaylandState {
+impl Dispatch<WpFractionalScaleV1, ScaleTarget> for StageWaylandState {
     fn event(
         state: &mut Self,
         _: &WpFractionalScaleV1,
         event: wp_fractional_scale_v1::Event,
-        _: &(),
+        target: &ScaleTarget,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event
             && scale > 0
-            && scale != state.fractional_scale_120
         {
-            state.fractional_scale_120 = scale;
-            state.scale_changed = true;
-            state.bg_needs_redraw = true;
-            state.needs_redraw = true;
+            match *target {
+                ScaleTarget::Primary => {
+                    if scale != state.fractional_scale_120 {
+                        state.fractional_scale_120 = scale;
+                        state.scale_changed = true;
+                        state.bg_needs_redraw = true;
+                        state.needs_redraw = true;
+                    }
+                }
+                ScaleTarget::Osd => {
+                    state.osd_scale_120 = scale;
+                }
+                ScaleTarget::Tooltip => {
+                    state.tooltip_scale_120 = scale;
+                }
+                ScaleTarget::Secondary(reg) => {
+                    if state.output_manager.update_fractional_scale(reg, scale) {
+                        state.outputs_changed = true;
+                    }
+                }
+            }
         }
     }
 }
@@ -563,6 +683,10 @@ impl Dispatch<wl_callback::WlCallback, SurfaceKind> for StageWaylandState {
                     state.rail_frame_cb_pending = false;
                     state.rail_frame_cb_ready = true;
                 }
+                SurfaceKind::Osd
+                | SurfaceKind::Tooltip
+                | SurfaceKind::SecondaryBg(_)
+                | SurfaceKind::SecondaryRail(_) => {}
             }
         }
     }

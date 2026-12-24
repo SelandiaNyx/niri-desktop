@@ -24,16 +24,21 @@
 
 
 mod dispatch;
+mod ipc_dispatch;
+mod multi_output;
+mod overlays;
 mod smoke;
 mod surfaces;
 
 pub use smoke::{StageSmokeReport, run_smoke_nested};
 
 use dispatch::{StageWaylandState, SurfaceKind};
-use surfaces::{apply_rail_regions, destroy_session_objects, edge_anchor, setup_stage_session};
+use ipc_dispatch::{DaemonIpcCtx, dispatch_ipc_request};
+use multi_output::SecondaryOutputHost;
+use overlays::StageOverlayHost;
+use surfaces::{apply_rail_regions, destroy_session_objects, setup_stage_session};
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::Instant;
 
@@ -41,14 +46,11 @@ use niridesk_design::{
     ColorMode, CornerProfile, DynamicThemeRequest, DynamicVariant, EyeCareMode, ResolvedTheme, Rgb,
     default_preset, find_preset, parse_dynamic_preset_id, resolve_dynamic_theme,
 };
-use niridesk_ipc::stage::{
-    StageEvent, StageRequest, StageResponse, StageRole, decode_rgba_base64,
-    resolve_default_stage_socket_path,
-};
+use niridesk_ipc::stage::{StageEvent, StageRole, resolve_default_stage_socket_path};
 use wayland_client::backend::WaylandError;
 use wayland_client::{Connection, EventQueue, Proxy};
 
-use crate::cli::{StageDaemonOptions, StageEdge};
+use crate::cli::StageDaemonOptions;
 use crate::egl_device::StageEglContext;
 use crate::ffi::image_io::{generate_procedural_wallpaper_rgba, load_static_image_rgba};
 use crate::ffi::pipewire::PipewireMonitor;
@@ -519,9 +521,12 @@ pub fn run_daemon(opts: &StageDaemonOptions) -> Result<(), String> {
     };
     let mut wallpaper_visible = true;
     let mut rail_hidden_committed = false;
+    let mut overlay_host = StageOverlayHost::new();
+    let mut multi_output = SecondaryOutputHost::new();
     let mut last_tick = Instant::now();
     let mut bg_dirty = false;
     let mut rail_dirty = opts.role == StageRole::Full;
+    let mut outputs_dirty = false;
     let mut shutdown_via_ipc = false;
 
     while !SHUTDOWN_REQUESTED.load(Ordering::Acquire)
@@ -532,353 +537,38 @@ pub fn run_daemon(opts: &StageDaemonOptions) -> Result<(), String> {
         // 1. Drain and dispatch pending IPC requests from all connected clients.
         let requests = ipc_server.read_pending_requests();
         for (client_id, req) in requests {
-            match req {
-                StageRequest::Ping => {
-                    ipc_server.send_response(
-                        client_id,
-                        &StageResponse::Pong {
-                            pid: std::process::id(),
-                            role: opts.role,
-                            bound_render_node: bound_render_node.clone(),
-                            main_device_matches,
-                            swap_interval,
-                            active_wallpaper: active_wallpaper.clone(),
-                            window_adjacent,
-                            adaptive_fade: adaptive_ctrl.fade_factor(),
-                            wallpaper_visible,
-                            rail_visible: opts.role == StageRole::Full && rail_ctrl.rail_visible(),
-                            rail_style: rail_ctrl.rail_style().to_string(),
-                            dock_edge: active_edge.as_str().to_string(),
-                            output_scale_120: session.state.fractional_scale_120,
-                        },
-                    );
-                }
-                StageRequest::Subscribe => {
-                    ipc_server.mark_subscriber(client_id);
-                    ipc_server.send_response(client_id, &StageResponse::Subscribed);
-                }
-                StageRequest::LoadWallpaper { path, display } => {
-                    if path.is_empty() || path.contains('\0') {
-                        ipc_server.send_response(
-                            client_id,
-                            &StageResponse::Error {
-                                message: "invalid empty or NUL-containing wallpaper path".to_string(),
-                            },
-                        );
-                        continue;
-                    }
-                    match load_static_image_rgba(Path::new(&path)) {
-                        Ok(img) => {
-                            let width = img.width;
-                            let height = img.height;
-                            egl.make_current(&bg_surface)?;
-                            match pipeline.reload_wallpaper(img, &display) {
-                                Ok(()) => {
-                                    active_wallpaper = Some(path.clone());
-                                    pending_color_field_path = Some(path.clone());
-                                    wallpaper_visible = true;
-                                    bg_dirty = true;
-                                    rail_dirty = opts.role == StageRole::Full;
-                                    ipc_server.send_response(
-                                        client_id,
-                                        &StageResponse::Ok {
-                                            message: Some(format!("loaded {width}x{height}")),
-                                        },
-                                    );
-                                    ipc_server.broadcast_event(&StageEvent::WallpaperLoaded {
-                                        path,
-                                        width,
-                                        height,
-                                    });
-                                }
-                                Err(err) => {
-                                    ipc_server.send_response(
-                                        client_id,
-                                        &StageResponse::Error { message: err },
-                                    );
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            ipc_server.send_response(
-                                client_id,
-                                &StageResponse::Error { message: err },
-                            );
-                        }
-                    }
-                }
-                StageRequest::ClearWallpaper => {
-                    // Detach `Layer::Background` buffer without killing `niridesk-stage --role full`,
-                    // allowing `niridesk-wallpaperd` to present live video while `niridesk-rail` stays live.
-                    wallpaper_visible = false;
-                    active_wallpaper = None;
-                    pending_color_field_path = None;
-                    bg_dirty = false;
-                    session.bg_wl_surface.attach(None, 0, 0);
-                    session.bg_wl_surface.commit();
-                    ipc_server.send_response(
-                        client_id,
-                        &StageResponse::Ok {
-                            message: Some("wallpaper cleared".to_string()),
-                        },
-                    );
-                }
-                StageRequest::SetDisplayPrefs { display } => {
-                    pipeline.set_display_prefs(&display);
-                    if wallpaper_visible {
-                        bg_dirty = true;
-                    }
-                    ipc_server.send_response(
-                        client_id,
-                        &StageResponse::Ok { message: None },
-                    );
-                }
-                StageRequest::SetTheme {
-                    preset_id,
-                    dark,
-                    eye_care,
-                    corner_profile,
-                    reduced_motion,
-                    opacity_override,
-                    optical_frost_ring,
-                    dynamic_seed_hex,
-                    dynamic_variant,
-                    hue_nudge_deg,
-                    chroma_scale,
-                } => match resolve_stage_theme_request(
-                    &preset_id,
-                    dark,
-                    eye_care.as_deref(),
-                    corner_profile.as_deref(),
-                    reduced_motion,
-                    opacity_override,
-                    optical_frost_ring,
-                    dynamic_seed_hex.as_deref(),
-                    dynamic_variant.as_deref(),
-                    hue_nudge_deg,
-                    chroma_scale,
-                ) {
-                    Ok(resolved) => {
-                        let prev_cross = rail_cross_thickness_px(&theme, active_edge);
-                        let prev_margin = rail_edge_margin_px(&theme);
-                        theme = resolved;
-                        if wallpaper_visible {
-                            bg_dirty = true;
-                        }
-                        if opts.role == StageRole::Full {
-                            let next_cross = rail_cross_thickness_px(&theme, active_edge);
-                            let next_margin = rail_edge_margin_px(&theme);
-                            if (next_cross != prev_cross || next_margin != prev_margin)
-                                && let (Some(rail_layer), Some(rail_wl)) = (
-                                    session.rail_layer_surface.as_ref(),
-                                    session.rail_wl_surface.as_ref(),
-                                )
-                            {
-                                let scene = rail_ctrl.rebuild_scene(
-                                    &theme,
-                                    active_edge,
-                                    session.state.bg_logical_w,
-                                    session.state.bg_logical_h,
-                                    next_margin,
-                                    RAIL_SHADOW_PAD_PX,
-                                );
-                                layout = scene.geometry.clone();
-                                if active_edge.is_vertical() {
-                                    rail_layer.set_size(layout.surface_width as u32, 0);
-                                } else {
-                                    rail_layer.set_size(0, layout.surface_height as u32);
-                                }
-                                if rail_ctrl.rail_visible() {
-                                    rail_layer.set_exclusive_zone(layout.exclusive_zone);
-                                }
-                                rail_wl.commit();
-                                session.state.layout = Some(layout.clone());
-                            }
-                            rail_ctrl.mark_dirty();
-                            rail_dirty = true;
-                        }
-                        ipc_server.send_response(
-                            client_id,
-                            &StageResponse::Ok {
-                                message: Some(theme.preset_id.clone()),
-                            },
-                        );
-                    }
-                    Err(err) => {
-                        ipc_server.send_response(
-                            client_id,
-                            &StageResponse::Error { message: err },
-                        );
-                    }
-                },
-                StageRequest::SetWindowAdjacent { adjacent } => {
-                    window_adjacent = adjacent;
-                    adaptive_ctrl.set_window_adjacent(adjacent, theme.reduced_motion);
-                    fade_settling = !adaptive_ctrl.is_settled();
-                    if opts.role == StageRole::Full {
-                        rail_dirty = true;
-                    }
-                    ipc_server.send_response(
-                        client_id,
-                        &StageResponse::Ok { message: None },
-                    );
-                    ipc_server.broadcast_event(&StageEvent::AdaptiveFadeChanged {
-                        window_adjacent,
-                        adaptive_fade: adaptive_ctrl.fade_factor(),
-                    });
-                }
-                StageRequest::SetRailEdge { edge } => match StageEdge::from_slug(&edge) {
-                    Some(new_edge) => {
-                        active_edge = new_edge;
-                        if let (Some(rail_layer), Some(rail_wl)) = (
-                            session.rail_layer_surface.as_ref(),
-                            session.rail_wl_surface.as_ref(),
-                        ) {
-                            let scene = rail_ctrl.rebuild_scene(
-                                &theme,
-                                active_edge,
-                                session.state.bg_logical_w,
-                                session.state.bg_logical_h,
-                                rail_edge_margin_px(&theme),
-                                RAIL_SHADOW_PAD_PX,
-                            );
-                            layout = scene.geometry.clone();
-                            rail_layer.set_anchor(edge_anchor(active_edge));
-                            if active_edge.is_vertical() {
-                                rail_layer.set_size(layout.surface_width as u32, 0);
-                            } else {
-                                rail_layer.set_size(0, layout.surface_height as u32);
-                            }
-                            rail_layer.set_exclusive_zone(if rail_ctrl.rail_visible() {
-                                layout.exclusive_zone
-                            } else {
-                                0
-                            });
-                            rail_wl.commit();
-                            session.state.layout = Some(layout.clone());
-                            rail_ctrl.mark_dirty();
-                            rail_dirty = true;
-                        }
-                        ipc_server.send_response(
-                            client_id,
-                            &StageResponse::Ok {
-                                message: Some(active_edge.as_str().to_string()),
-                            },
-                        );
-                    }
-                    None => {
-                        ipc_server.send_response(
-                            client_id,
-                            &StageResponse::Error {
-                                message: format!(
-                                    "invalid rail edge '{edge}' (expected left|right|top|bottom)"
-                                ),
-                            },
-                        );
-                    }
-                },
-                StageRequest::SyncRailState { state } => {
-                    let prev_edge = active_edge;
-                    let (geom_changed, missing_icons) =
-                        rail_ctrl.apply_state(*state, theme.reduced_motion);
-                    if let Some(next_edge) = StageEdge::from_slug(&rail_ctrl.state().dock_edge) {
-                        active_edge = next_edge;
-                    }
-                    if opts.role == StageRole::Full {
-                        if geom_changed || active_edge != prev_edge {
-                            if let (Some(rail_layer), Some(rail_wl)) = (
-                                session.rail_layer_surface.as_ref(),
-                                session.rail_wl_surface.as_ref(),
-                            ) {
-                                let scene = rail_ctrl.rebuild_scene(
-                                    &theme,
-                                    active_edge,
-                                    session.state.bg_logical_w,
-                                    session.state.bg_logical_h,
-                                    rail_edge_margin_px(&theme),
-                                    RAIL_SHADOW_PAD_PX,
-                                );
-                                layout = scene.geometry.clone();
-                                rail_layer.set_anchor(edge_anchor(active_edge));
-                                if active_edge.is_vertical() {
-                                    rail_layer.set_size(layout.surface_width as u32, 0);
-                                } else {
-                                    rail_layer.set_size(0, layout.surface_height as u32);
-                                }
-                                if rail_ctrl.rail_visible() {
-                                    rail_hidden_committed = false;
-                                    rail_layer.set_exclusive_zone(layout.exclusive_zone);
-                                } else {
-                                    rail_layer.set_exclusive_zone(0);
-                                    let _ = session.state.rail_frame_cb.take();
-                                    session.state.rail_frame_cb_pending = false;
-                                    rail_wl.attach(None, 0, 0);
-                                    rail_hidden_committed = true;
-                                }
-                                rail_wl.commit();
-                                session.state.layout = Some(layout.clone());
-                            }
-                            rail_ctrl.mark_dirty();
-                        }
-                        if rail_ctrl.needs_frame(false, false, theme.reduced_motion) {
-                            rail_dirty = true;
-                        }
-                        for req_icon in missing_icons {
-                            ipc_server.broadcast_event(&StageEvent::NeedTrayIcon {
-                                item_id: req_icon.item_id,
-                                icon_hash: req_icon.icon_hash,
-                                target_px: req_icon.target_px,
-                            });
-                        }
-                    }
-                    ipc_server.send_response(
-                        client_id,
-                        &StageResponse::Ok { message: None },
-                    );
-                }
-                StageRequest::UploadTrayIcon {
-                    icon_hash,
-                    width,
-                    height,
-                    rgba_b64,
-                } => match decode_rgba_base64(&rgba_b64, width, height) {
-                    Ok(rgba) => match rail_ctrl.icons.insert_uploaded(icon_hash, width, height, rgba)
-                    {
-                        Ok(()) => {
-                            if opts.role == StageRole::Full {
-                                rail_ctrl.mark_dirty();
-                                rail_dirty = true;
-                            }
-                            ipc_server.send_response(
-                                client_id,
-                                &StageResponse::Ok { message: None },
-                            );
-                        }
-                        Err(err) => {
-                            ipc_server.send_response(
-                                client_id,
-                                &StageResponse::Error { message: err },
-                            );
-                        }
-                    },
-                    Err(err) => {
-                        ipc_server.send_response(
-                            client_id,
-                            &StageResponse::Error { message: err },
-                        );
-                    }
-                },
-                StageRequest::Shutdown => {
-                    ipc_server.send_response(
-                        client_id,
-                        &StageResponse::Ok {
-                            message: Some("shutting down".to_string()),
-                        },
-                    );
-                    ipc_server.flush_pending_writes();
-                    shutdown_via_ipc = true;
-                    break;
-                }
+            let mut ctx = DaemonIpcCtx {
+                role: opts.role,
+                bound_render_node: &bound_render_node,
+                main_device_matches,
+                swap_interval,
+                session: &mut session,
+                egl: &egl,
+                bg_surface: &bg_surface,
+                pipeline: &mut pipeline,
+                theme: &mut theme,
+                active_edge: &mut active_edge,
+                layout: &mut layout,
+                active_wallpaper: &mut active_wallpaper,
+                pending_color_field_path: &mut pending_color_field_path,
+                wallpaper_visible: &mut wallpaper_visible,
+                rail_hidden_committed: &mut rail_hidden_committed,
+                window_adjacent: &mut window_adjacent,
+                adaptive_ctrl: &mut adaptive_ctrl,
+                fade_settling: &mut fade_settling,
+                rail_ctrl: &mut rail_ctrl,
+                text_atlas: &mut text_atlas,
+                overlay_host: &mut overlay_host,
+                multi_output: &mut multi_output,
+                bg_dirty: &mut bg_dirty,
+                rail_dirty: &mut rail_dirty,
+                outputs_dirty: &mut outputs_dirty,
+                shutdown_via_ipc: &mut shutdown_via_ipc,
+                ipc_server: &mut ipc_server,
+            };
+            dispatch_ipc_request(&mut ctx, client_id, req)?;
+            if shutdown_via_ipc {
+                break;
             }
         }
         if shutdown_via_ipc {
@@ -886,6 +576,7 @@ pub fn run_daemon(opts: &StageDaemonOptions) -> Result<(), String> {
         }
 
         let now = Instant::now();
+        let _ = overlay_host.expire_if_due(now);
         let elapsed = now.duration_since(last_tick);
         last_tick = now;
         let dt = elapsed.as_secs_f32().clamp(1.0 / 240.0, 0.25);
@@ -912,6 +603,19 @@ pub fn run_daemon(opts: &StageDaemonOptions) -> Result<(), String> {
 
         if session.state.outputs_changed {
             session.state.outputs_changed = false;
+            let rail_w = rail_cross_thickness_px(&theme, active_edge);
+            let margin = rail_edge_margin_px(&theme);
+            let _ = multi_output.reconcile(
+                &session.state,
+                &session.compositor,
+                &session.qh,
+                &egl,
+                active_edge,
+                opts.role == StageRole::Full,
+                rail_w,
+                margin,
+            );
+            outputs_dirty = true;
             if opts.role == StageRole::Full {
                 rail_ctrl.mark_dirty();
                 rail_dirty = true;
@@ -1189,14 +893,48 @@ pub fn run_daemon(opts: &StageDaemonOptions) -> Result<(), String> {
             egl.swap_buffers(rs)?;
         }
 
+        // 4b. Re-render secondary per-output surfaces when dirty (0 ops on single-output systems).
+        if outputs_dirty {
+            outputs_dirty = false;
+            multi_output.render_backgrounds(
+                &session.state,
+                &egl,
+                &pipeline,
+                &theme,
+                wallpaper_visible,
+            );
+            if opts.role == StageRole::Full
+                && let Some(atlas) = text_atlas.as_mut()
+            {
+                multi_output.render_rails(
+                    &session.state,
+                    &session.compositor,
+                    &session.qh,
+                    &egl,
+                    &mut pipeline,
+                    &mut rail_ctrl,
+                    atlas,
+                    &theme,
+                    active_edge,
+                    adaptive_ctrl.fade_factor(),
+                    &fft32,
+                );
+            }
+        }
+
         // 5. Block cleanly inside `libc::poll()` with timeout `-1` when completely idle/settled.
         let active_pbo = pipeline.has_pending_pbo_readback();
-        let timeout_ms = if active_pbo || fade_settling || rail_needs_continuous {
+        let base_timeout_ms = if active_pbo || fade_settling || rail_needs_continuous {
             4
         } else if fft_monitor.is_some() && rail_ctrl.rail_visible() && !theme.reduced_motion {
             250
         } else {
             -1
+        };
+        let timeout_ms = match overlay_host.next_poll_timeout_ms(Instant::now()) {
+            Some(osd_ms) if base_timeout_ms < 0 => osd_ms,
+            Some(osd_ms) => base_timeout_ms.min(osd_ms),
+            None => base_timeout_ms,
         };
 
         poll_daemon_once(
@@ -1209,12 +947,17 @@ pub fn run_daemon(opts: &StageDaemonOptions) -> Result<(), String> {
         )?;
     }
 
-    // Strict teardown order: PipeWire -> GL pipeline -> EGL surfaces -> EGL context -> Wayland -> IPC -> pipe.
+    // Strict teardown order: PipeWire -> overlay/secondary EGL -> GL pipeline -> primary EGL ->
+    // EGL context -> overlay/secondary Wayland -> primary Wayland -> IPC -> pipe.
     drop(fft_monitor);
+    overlay_host.destroy_egl_surfaces();
+    multi_output.destroy_egl_surfaces();
     drop(pipeline);
     drop(rail_surface);
     drop(bg_surface);
     drop(egl);
+    overlay_host.destroy_wayland_objects();
+    multi_output.destroy_wayland_objects();
     destroy_session_objects(session);
     drop(ipc_server);
     drop(signal_pipe);

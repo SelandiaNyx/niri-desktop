@@ -5,6 +5,18 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Stage Optical Micro-Overlays & Per-Output `OutputManager` (Track 2 — Sub-Wave T4 · `v0.4.0` Core Complete)
+- **Protocol & Boy-Scout split (`crates/niridesk-ipc/src/stage/{mod,types,rail,overlays,protocol,tests}.rs`)**:
+  - Split `1,700`-line `stage.rs` into 6 cohesive files (`50–625` LoC); added `StageOsdTone`, `StageOsdState`, `StageTooltipState`, `StageRailOutputPolicy::{Primary,Focused,All}`, `StageOutputInfo`, 5 new `StageRequest` variants (`ShowOsd`, `HideOsd`, `ShowTooltip`, `HideTooltip`, `SetOutputPolicy`), and backward-compatible `#[serde(default)]` fields on `StageResponse::Pong`.
+- **Single-EGL lazy overlays & multi-output decoupling (`crates/niridesk-stage/`)**:
+  - Added `output_manager.rs` (`wl_output` v4 metadata, primary failover, `Primary`/`Focused`/`All` reconciliation; 0 extra surfaces on single-output compositors) and `overlay_layout.rs` (OSD + 4-edge clamped Tooltip pure `RailSceneLayout` builders using `theme.roles`).
+  - Added `wayland_host/overlays.rs` (lazy create & full EGL-before-Wayland destroy on hide/expire, `0` `wl_surface::frame` callbacks, strict Idle 0 FPS), `wayland_host/multi_output.rs`, and extracted `wayland_host/ipc_dispatch.rs` (`wayland_host/mod.rs` `1,223 → 966` LoC).
+  - Expanded `niridesk-stage --self-test` to **10/10 checks** (`optical_micro_overlays_and_multi_output_manager` + `zero_forbidden_libraries_in_process` = 0 forbidden libs); `ldd` confirms zero GTK/GDK/Cairo/Pango/Pixbuf linkage.
+- **Shell & Sys delegation with instant GTK4 fallbacks**:
+  - Added `send_stage_request` on `StageSession` / `WallpaperBackendController` + E2E test in `stage_e2e.rs`.
+  - Added `NIRIDESK_DISABLE_STAGE_OSD` / `NIRIDESK_DISABLE_STAGE_TOOLTIP`, single-source `project_osd_payload_to_stage` / `project_desktop_mode_to_stage_osd`, `ShellCoordinator::present_osd` / `present_desktop_mode_osd` / `sync_stage_output_policy`, and `RailTooltipSurface::set_stage_delegated` (preserving debounce/warm glide/race guard).
+- **Verified**: `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings), `cargo build --release -p niridesk-stage -p niridesk-shell -p niridesk-ctl --offline`, `./check.sh --config && ./check.sh --tests` exit 0 (**`SUITES=39 TOTAL_PASSED=1053 TOTAL_FAILED=0 TOTAL_IGNORED=0`**, **8/8 `--self-test` green**), live nested headless `niridesk-stage --smoke-nested --idle-ms 500` (`SMOKE_RC=0`, `main_device_matches=true`, `stray_frame_cbs=0`, `idle_cpu_pct=0.23%`, `pss_mib=20.70`), live nested NDJSON `ShowOsd`/`ShowTooltip`/`SetOutputPolicy`/`HideOsd`/`HideTooltip`/`Shutdown` (`STAGE_EXIT=0`, `0` errors), and 160 Hz isolated headless Chaos Monkey **`MONKEY_RC=0`** (`"passed": true`, `"failures": []`, `1,421 ops`, `5.393 s`, `p50=0.103 ms`, `p95=2.115 ms`, `p99=5.102 ms`, `max=16.861 ms < 50 ms`, `RSS delta=+5,788 KiB`, `FD delta=+0`). Note: physical heterogeneous dual-monitor verification awaits physical hardware. Remaining `>1,000`-line `.rs` files: **88**.
+
 ### Phase 2 Modularization (Track 1 — Sub-Wave M3)
 - **Decomposed top 5 `>1,990`-line `niridesk-shell` monoliths into 25 cohesive files** (`24–790` LoC each, 10,670 LoC total with `//!` identity headers; `// SAFETY:` preserved verbatim in `icon_raster.rs`; zero deleted tests or behavior loss):
   - `daemon/tests/` (5 files: `mod.rs`, `copy_audit.rs`, `reflow_and_rules.rs`, `wallpaper_and_scrim.rs`, `modes_and_island.rs`)

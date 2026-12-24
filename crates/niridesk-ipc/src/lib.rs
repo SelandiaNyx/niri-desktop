@@ -17,9 +17,11 @@ pub use protocol::{
     StudioTab, SurfaceAction, UiLocale, default_socket_path, is_valid_studio_card_id,
 };
 pub use stage::{
-    DEFAULT_STAGE_BG_COLOR, DEFAULT_STAGE_SOCKET_FILENAME, MAX_STAGE_IPC_LINE_BYTES,
-    StageDisplayPrefs, StageEvent, StageRequest, StageResponse, StageRole, StageWallpaperFitMode,
-    default_stage_socket_path, resolve_default_stage_socket_path,
+    DEFAULT_STAGE_BG_COLOR, DEFAULT_STAGE_OSD_TIMEOUT_MS, DEFAULT_STAGE_SOCKET_FILENAME,
+    MAX_STAGE_IPC_LINE_BYTES, MAX_STAGE_OSD_TIMEOUT_MS, MIN_STAGE_OSD_TIMEOUT_MS,
+    StageDisplayPrefs, StageEvent, StageOsdState, StageOsdTone, StageOutputInfo,
+    StageRailOutputPolicy, StageRequest, StageResponse, StageRole, StageTooltipState,
+    StageWallpaperFitMode, default_stage_socket_path, resolve_default_stage_socket_path,
 };
 pub use transport::{
     IpcClient, IpcEventStream, IpcServerHandle, bind_unix_listener, spawn_ipc_server,

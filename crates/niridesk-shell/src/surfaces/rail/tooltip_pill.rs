@@ -31,12 +31,14 @@ use std::time::{Duration, Instant};
 use gtk4::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use niridesk_design::tr;
+use niridesk_ipc::stage::StageTooltipState;
 use niridesk_ipc::{DockEdge, UiLocale};
 use niridesk_sys::{DesktopAppEntry, NiriWindow, SniItemSnapshot, gregorian_to_lunar};
+use tokio::sync::mpsc::UnboundedSender;
 
 use super::status_pills::summarize_rail_wireless_battery;
 use crate::daemon::match_desktop_app_for_stage;
-use crate::state::{ShellModel, local_clock_parts, month_en_short, weekday_short};
+use crate::state::{ShellModel, UiEvent, local_clock_parts, month_en_short, weekday_short};
 use crate::surfaces::{init_layer_window, resolve_primary_gdk_monitor, sync_window_monitor};
 use crate::wayland_bridge::{apply_empty_input_region, install_click_through_guard};
 
@@ -67,10 +69,12 @@ pub struct RailTooltipSurface {
     visible_now: Rc<Cell<bool>>,
     last_active_at: Rc<Cell<Option<Instant>>>,
     last_edge: Rc<Cell<DockEdge>>,
+    stage_delegated: Rc<Cell<bool>>,
+    ui_tx: UnboundedSender<UiEvent>,
 }
 
 impl RailTooltipSurface {
-    pub fn new(app: &gtk4::Application) -> Self {
+    pub fn new(app: &gtk4::Application, ui_tx: UnboundedSender<UiEvent>) -> Self {
         let window = gtk4::ApplicationWindow::new(app);
         window.set_title(Some("NiriDesk Rail Tooltip"));
         window.set_resizable(false);
@@ -142,6 +146,16 @@ impl RailTooltipSurface {
             visible_now: Rc::new(Cell::new(false)),
             last_active_at: Rc::new(Cell::new(None)),
             last_edge: Rc::new(Cell::new(DockEdge::Top)),
+            stage_delegated: Rc::new(Cell::new(false)),
+            ui_tx,
+        }
+    }
+
+    /// Enable or disable optical `niridesk-stage-tooltip` delegation (instant GTK4 fallback when `false`).
+    pub fn set_stage_delegated(&self, delegated: bool) {
+        let prev = self.stage_delegated.replace(delegated);
+        if prev != delegated {
+            self.hide_immediately();
         }
     }
 
@@ -158,6 +172,9 @@ impl RailTooltipSurface {
         }
         if self.visible_now.replace(false) {
             self.last_active_at.set(Some(Instant::now()));
+        }
+        if self.stage_delegated.get() {
+            let _ = self.ui_tx.send(UiEvent::StageTooltipPush(None));
         }
         if self.window.is_visible() {
             self.window.set_visible(false);
@@ -218,6 +235,8 @@ impl RailTooltipSurface {
         let active_at_ref = Rc::clone(&self.last_active_at);
         let edge_ref = Rc::clone(&self.last_edge);
         let timer_ref = Rc::clone(&self.pending_timer);
+        let stage_ref = Rc::clone(&self.stage_delegated);
+        let tx_ref = self.ui_tx.clone();
 
         let src =
             glib::timeout_add_local_once(Duration::from_millis(TOOLTIP_SHOW_DELAY_MS), move || {
@@ -225,18 +244,24 @@ impl RailTooltipSurface {
                 if gen_ref.get() != next_gen {
                     return;
                 }
-                apply_tooltip_presentation(
-                    &win,
-                    &pill,
-                    &primary_lbl,
-                    &tech_lbl,
-                    &secondary_lbl,
-                    &edge_ref,
-                    &copy,
-                    edge,
-                    anchor_x,
-                    anchor_y,
-                );
+                if stage_ref.get() {
+                    let _ = tx_ref.send(UiEvent::StageTooltipPush(Some(build_stage_tooltip_state(
+                        &copy, edge, anchor_x, anchor_y,
+                    ))));
+                } else {
+                    apply_tooltip_presentation(
+                        &win,
+                        &pill,
+                        &primary_lbl,
+                        &tech_lbl,
+                        &secondary_lbl,
+                        &edge_ref,
+                        &copy,
+                        edge,
+                        anchor_x,
+                        anchor_y,
+                    );
+                }
                 vis_ref.set(true);
                 active_at_ref.set(Some(Instant::now()));
             });
@@ -250,21 +275,55 @@ impl RailTooltipSurface {
         anchor_x: i32,
         anchor_y: i32,
     ) {
-        apply_tooltip_presentation(
-            &self.window,
-            &self.pill,
-            &self.primary_label,
-            &self.tech_id_badge,
-            &self.secondary_label,
-            &self.last_edge,
-            copy,
-            edge,
-            anchor_x,
-            anchor_y,
-        );
+        if self.stage_delegated.get() {
+            let _ = self
+                .ui_tx
+                .send(UiEvent::StageTooltipPush(Some(build_stage_tooltip_state(
+                    copy, edge, anchor_x, anchor_y,
+                ))));
+        } else {
+            apply_tooltip_presentation(
+                &self.window,
+                &self.pill,
+                &self.primary_label,
+                &self.tech_id_badge,
+                &self.secondary_label,
+                &self.last_edge,
+                copy,
+                edge,
+                anchor_x,
+                anchor_y,
+            );
+        }
         self.visible_now.set(true);
         self.last_active_at.set(Some(Instant::now()));
     }
+}
+
+pub(crate) fn build_stage_tooltip_state(
+    copy: &RailTooltipCopy,
+    edge: DockEdge,
+    anchor_x: i32,
+    anchor_y: i32,
+) -> StageTooltipState {
+    let (monitor_w, monitor_h) = gdk4::Display::default()
+        .and_then(|d| resolve_primary_gdk_monitor(&d))
+        .map(|m| {
+            let g = m.geometry();
+            (g.width().max(640), g.height().max(480))
+        })
+        .unwrap_or((1920, 1080));
+    StageTooltipState {
+        primary: copy.primary.clone(),
+        tech_id: copy.tech_id.clone(),
+        secondary: copy.secondary.clone(),
+        edge: edge.as_slug().to_string(),
+        anchor_x,
+        anchor_y,
+        monitor_w,
+        monitor_h,
+    }
+    .sanitized()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1603,7 +1662,8 @@ mod tests {
                 .flags(gio::ApplicationFlags::NON_UNIQUE)
                 .build();
             app.register(None::<&gio::Cancellable>).unwrap();
-            let surface = RailTooltipSurface::new(&app);
+            let (ui_tx, _ui_rx) = tokio::sync::mpsc::unbounded_channel();
+            let surface = RailTooltipSurface::new(&app, ui_tx);
 
             assert!(!surface.window.can_target());
             assert!(!surface.window.is_resizable());

@@ -29,7 +29,7 @@ pub(super) fn handle_system_and_tray_event(
                 UiLocale::ZhCn => format!("连接 {ssid} 需要密码，请在 Studio 网络页输入"),
                 UiLocale::EnUs => format!("{ssid} requires a password — open Studio Network"),
             };
-            guard.osd.show_payload(&OsdPayload::Custom {
+            guard.present_osd(&OsdPayload::Custom {
                 icon: "network-wireless-encrypted-symbolic".to_string(),
                 label,
                 progress: None,
@@ -170,7 +170,7 @@ pub(super) fn handle_system_and_tray_event(
                 guard.notif_drawer_dirty = true;
             }
             if !ipc_dispatch::is_sub_osd_suppressed() {
-                guard.osd.show_payload(&OsdPayload::DoNotDisturb { enabled: dnd });
+                guard.present_osd(&OsdPayload::DoNotDisturb { enabled: dnd });
             }
         }
         UiEvent::ToggleIdleInhibit => {
@@ -184,7 +184,7 @@ pub(super) fn handle_system_and_tray_event(
                 guard.quick_deck_dirty = true;
             }
             if !ipc_dispatch::is_sub_osd_suppressed() {
-                guard.osd.show_payload(&OsdPayload::IdleInhibit { active: inh });
+                guard.present_osd(&OsdPayload::IdleInhibit { active: inh });
             }
             let _ = guard
                 .event_tx

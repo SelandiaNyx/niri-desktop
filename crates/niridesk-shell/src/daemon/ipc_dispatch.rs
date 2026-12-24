@@ -786,7 +786,7 @@ where
                 };
             }
             let loc = rc_coord.borrow().model.locale();
-            rc_coord.borrow().osd.show_desktop_mode("undo", loc);
+            rc_coord.borrow().present_desktop_mode_osd("undo", loc);
             DaemonResponse::Ack {
                 message: format!("mode=undo applied={applied}"),
             }

@@ -15,7 +15,8 @@ mod tests;
 
 pub(crate) use coordinator_and_actions::{
     handle_stage_rail_action, overlay_retire_unrealize_delay, schedule_or_cancel_eco_idle_trim,
-    should_unrealize_overlay_on_retire,
+    should_unrealize_overlay_on_retire, stage_osd_disabled_from_env,
+    stage_tooltip_disabled_from_env,
 };
 #[cfg(test)]
 pub(crate) use icon_raster::resize_rgba8_bilinear;

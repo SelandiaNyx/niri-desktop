@@ -536,6 +536,9 @@ async fn run_backend_worker(
                     BackendCommand::StageSyncTheme(req) => {
                         wallpaper.sync_stage_theme(&req).await;
                     }
+                    BackendCommand::StageRequest(req) => {
+                        wallpaper.send_stage_request(&req).await;
+                    }
                     BackendCommand::StageSyncRailState(state) => {
                         wallpaper.sync_stage_rail_state(&state).await;
                     }

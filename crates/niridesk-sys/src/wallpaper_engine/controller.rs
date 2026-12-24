@@ -227,6 +227,10 @@ impl WallpaperBackendController {
         self.stage.drain_rail_events()
     }
 
+    pub async fn send_stage_request(&self, req: &StageRequest) -> Result<(), WallpaperError> {
+        self.stage.send_stage_request(req).await
+    }
+
     pub async fn sync_stage_rail_state(&self, state: &StageRailState) -> Result<(), WallpaperError> {
         self.stage.sync_rail_state(state).await
     }

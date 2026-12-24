@@ -90,6 +90,10 @@ impl MockStageServer {
                                         rail_style: "floating_islands".to_string(),
                                         dock_edge: "left".to_string(),
                                         output_scale_120: 150,
+                                        osd_visible: false,
+                                        tooltip_visible: false,
+                                        output_policy: niridesk_ipc::stage::StageRailOutputPolicy::Primary,
+                                        outputs: Vec::new(),
                                     },
                                     StageRequest::Subscribe => {
                                         subscribed = true;
@@ -115,7 +119,12 @@ impl MockStageServer {
                                     | StageRequest::SetWindowAdjacent { .. }
                                     | StageRequest::SetRailEdge { .. }
                                     | StageRequest::SyncRailState { .. }
-                                    | StageRequest::UploadTrayIcon { .. } => {
+                                    | StageRequest::UploadTrayIcon { .. }
+                                    | StageRequest::ShowOsd { .. }
+                                    | StageRequest::HideOsd
+                                    | StageRequest::ShowTooltip { .. }
+                                    | StageRequest::HideTooltip
+                                    | StageRequest::SetOutputPolicy { .. } => {
                                         StageResponse::Ok { message: None }
                                     }
                                     StageRequest::Shutdown => {
@@ -409,6 +418,37 @@ fn stage_full_role_keeps_rail_alive_across_clear_wallpaper_and_routes_rail_event
         ctrl.upload_stage_tray_icon(42, 2, 2, b64)
             .await
             .unwrap();
+
+        // Forward optical Micro-OSD, Tooltip, and OutputPolicy requests over NDJSON.
+        ctrl.send_stage_request(&StageRequest::ShowOsd {
+            state: Box::new(niridesk_ipc::stage::StageOsdState {
+                title: "PipeWire".to_string(),
+                value_label: Some("72%".to_string()),
+                progress: Some(0.72),
+                ..niridesk_ipc::stage::StageOsdState::default()
+            }),
+        })
+        .await
+        .unwrap();
+        ctrl.send_stage_request(&StageRequest::HideOsd).await.unwrap();
+        ctrl.send_stage_request(&StageRequest::ShowTooltip {
+            state: Box::new(niridesk_ipc::stage::StageTooltipState {
+                primary: "Fcitx5".to_string(),
+                ..niridesk_ipc::stage::StageTooltipState::default()
+            }),
+        })
+        .await
+        .unwrap();
+        ctrl.send_stage_request(&StageRequest::HideTooltip)
+            .await
+            .unwrap();
+        ctrl.send_stage_request(&StageRequest::SetOutputPolicy {
+            policy: niridesk_ipc::stage::StageRailOutputPolicy::Primary,
+            primary_output: Some("OUT-1".to_string()),
+            focused_output: Some("OUT-1".to_string()),
+        })
+        .await
+        .unwrap();
 
         // Broadcast RailAction + NeedTrayIcon from mock Stage -> verify wakeup and drain.
         let _ = srv.events_tx.send(StageEvent::RailAction {

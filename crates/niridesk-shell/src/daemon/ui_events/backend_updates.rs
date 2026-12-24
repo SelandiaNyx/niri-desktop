@@ -60,8 +60,20 @@ pub(super) fn handle_backend_update_event(
                 }
             }
 
+            let prev_focused_out = guard
+                .model
+                .niri
+                .focused_workspace()
+                .and_then(|w| w.output.clone());
+            let next_focused_out = niri_live
+                .focused_workspace()
+                .and_then(|w| w.output.clone());
+            let outputs_changed = prev_focused_out != next_focused_out;
             guard.model.niri = niri_live;
             sync_niri_cast_snapshot(&mut guard.model);
+            if outputs_changed {
+                guard.sync_stage_output_policy();
+            }
             guard.model.omni_data_gen = guard.model.omni_data_gen.wrapping_add(1);
             guard.sync_snapshot_surfaces();
             guard.rail.sync_from_model(&guard.model);
@@ -344,6 +356,20 @@ pub(super) fn handle_backend_update_event(
                 .borrow_mut()
                 .handle_stage_need_tray_icon(&item_id, icon_hash, target_px);
         }
+        UiEvent::StageTooltipPush(tip_opt) => {
+            let guard = rc_coord.borrow();
+            if guard.stage_tooltip_delegated() {
+                let req = match tip_opt {
+                    Some(state) => niridesk_ipc::stage::StageRequest::ShowTooltip {
+                        state: Box::new(state),
+                    },
+                    None => niridesk_ipc::stage::StageRequest::HideTooltip,
+                };
+                guard
+                    .backend
+                    .send(BackendCommand::StageRequest(Box::new(req)));
+            }
+        }
         UiEvent::SetStageUiResidencePolicy(policy) => {
             {
                 let mut guard = rc_coord.borrow_mut();
@@ -393,7 +419,7 @@ pub(super) fn handle_backend_update_event(
                     "Niri 配置重载失败：",
                     "Niri config reload failed: ",
                 );
-                guard.osd.show_payload(&OsdPayload::Custom {
+                guard.present_osd(&OsdPayload::Custom {
                     icon: "dialog-warning-symbolic".to_string(),
                     label: format!("{prefix}{err}"),
                     progress: None,

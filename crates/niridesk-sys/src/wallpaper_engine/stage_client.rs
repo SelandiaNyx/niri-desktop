@@ -41,8 +41,9 @@ use std::time::{Duration, Instant};
 
 pub use niridesk_ipc::stage::{
     MAX_STAGE_IPC_LINE_BYTES, MAX_STAGE_TRAY_ICON_PX, StageDisplayPrefs, StageEvent,
-    StageRailAction, StageRailApp, StageRailState, StageRailTrayItem, StageRailWorkspace,
-    StageRequest, StageResponse, StageRole, StageWallpaperFitMode, decode_rgba_base64,
+    StageOsdState, StageOsdTone, StageOutputInfo, StageRailAction, StageRailApp,
+    StageRailOutputPolicy, StageRailState, StageRailTrayItem, StageRailWorkspace, StageRequest,
+    StageResponse, StageRole, StageTooltipState, StageWallpaperFitMode, decode_rgba_base64,
     default_stage_socket_path, encode_rgba_base64,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -956,6 +957,23 @@ impl StageSession {
             .with_timeout(Duration::from_millis(450))
             .set_window_adjacent(adjacent)
             .await;
+    }
+
+    pub(crate) async fn send_stage_request(&self, req: &StageRequest) -> Result<(), WallpaperError> {
+        if !self.enabled || !self.rail_running {
+            return Ok(());
+        }
+        match self
+            .client()
+            .with_timeout(Duration::from_millis(450))
+            .send_request(req)
+            .await?
+        {
+            StageResponse::Ok { .. } | StageResponse::Pong { .. } | StageResponse::Subscribed => {
+                Ok(())
+            }
+            StageResponse::Error { message } => Err(WallpaperError::Io(io::Error::other(message))),
+        }
     }
 
     pub(crate) async fn sync_rail_state(

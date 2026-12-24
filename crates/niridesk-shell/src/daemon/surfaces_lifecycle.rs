@@ -743,7 +743,7 @@ impl ShellCoordinator {
                 this.sync_compositor_blur_all();
                 return false;
             }
-            this.osd.show_payload(payload);
+            this.present_osd(payload);
             this.sync_compositor_blur_all();
             let _ = this.event_tx.send(DaemonEvent::OsdTriggered(payload.clone()));
             return true;

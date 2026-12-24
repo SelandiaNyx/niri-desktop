@@ -8,9 +8,9 @@ use std::time::Duration;
 use gtk4::prelude::*;
 use niridesk_design::StageUiResidencePolicy;
 use niridesk_ipc::stage::{
-    StageRailAction, StageRequest, encode_rgba_base64,
+    StageRailAction, StageRailOutputPolicy, StageRequest, encode_rgba_base64,
 };
-use niridesk_ipc::{MediaCommand, ShellSurface, StudioTab, SurfaceAction};
+use niridesk_ipc::{MediaCommand, OsdPayload, ShellSurface, StudioTab, SurfaceAction, UiLocale};
 
 use super::super::ShellCoordinator;
 use super::super::theme_engine::{CssCacheKey, trim_allocator_memory};
@@ -52,7 +52,101 @@ pub(crate) const fn overlay_retire_unrealize_delay(policy: StageUiResidencePolic
 /// Idle grace period before `EcoOnDemand` deep-reclaims cached CSS providers and hidden surfaces.
 pub(crate) const ECO_IDLE_DEEP_RECLAIM_DELAY: Duration = Duration::from_secs(30);
 
+/// Parse a boolean env toggle (`"1"` or `"true"`, case-insensitive).
+pub(crate) fn env_flag_enabled(val: Option<&str>) -> bool {
+    val.is_some_and(|v| {
+        let t = v.trim();
+        t == "1" || t.eq_ignore_ascii_case("true")
+    })
+}
+
+pub(crate) fn stage_osd_disabled_from_env() -> bool {
+    env_flag_enabled(std::env::var("NIRIDESK_DISABLE_STAGE_OSD").ok().as_deref())
+}
+
+pub(crate) fn stage_tooltip_disabled_from_env() -> bool {
+    env_flag_enabled(std::env::var("NIRIDESK_DISABLE_STAGE_TOOLTIP").ok().as_deref())
+}
+
 impl ShellCoordinator {
+    /// `true` when `Micro-OSD` should render on `niridesk-stage`'s single EGL context.
+    pub(crate) fn stage_osd_delegated(&self) -> bool {
+        !self.model.ephemeral && self.stage_rail_active && !self.stage_osd_disabled
+    }
+
+    /// `true` when `Rail Tooltip` should render on `niridesk-stage`'s single EGL context.
+    pub(crate) fn stage_tooltip_delegated(&self) -> bool {
+        !self.model.ephemeral && self.stage_rail_active && !self.stage_tooltip_disabled
+    }
+
+    /// Display a `Micro-OSD` payload via `niridesk-stage-osd` when active (or GTK4 fallback).
+    pub(crate) fn present_osd(&self, payload: &OsdPayload) {
+        if self.stage_osd_delegated() {
+            if self.osd.is_active() {
+                self.osd.hide_immediately();
+            }
+            let mon_h = crate::surfaces::resolve_monitor_height_px();
+            let state = crate::surfaces::osd::project_osd_payload_to_stage(
+                payload,
+                self.model.locale(),
+                mon_h,
+                1400,
+            );
+            self.backend
+                .send(BackendCommand::StageRequest(Box::new(StageRequest::ShowOsd {
+                    state: Box::new(state),
+                })));
+        } else {
+            self.osd.show_payload(payload);
+        }
+    }
+
+    /// Display a Desktop Mode OSD pill via `niridesk-stage-osd` when active (or GTK4 fallback).
+    pub(crate) fn present_desktop_mode_osd(&self, mode_key: &str, locale: UiLocale) {
+        if self.stage_osd_delegated() {
+            if self.osd.is_active() {
+                self.osd.hide_immediately();
+            }
+            let mon_h = crate::surfaces::resolve_monitor_height_px();
+            let state = crate::surfaces::osd::project_desktop_mode_to_stage_osd(
+                mode_key, locale, mon_h, 1400,
+            );
+            self.backend
+                .send(BackendCommand::StageRequest(Box::new(StageRequest::ShowOsd {
+                    state: Box::new(state),
+                })));
+        } else {
+            self.osd.show_desktop_mode(mode_key, locale);
+        }
+    }
+
+    /// Sync current Niri primary/focused output hints to `niridesk-stage`'s `OutputManager`.
+    pub(crate) fn sync_stage_output_policy(&self) {
+        if self.model.ephemeral || !self.stage_rail_active {
+            return;
+        }
+        let focused = self
+            .model
+            .niri
+            .focused_workspace()
+            .and_then(|w| w.output.clone());
+        let primary = focused.clone().or_else(|| {
+            self.model
+                .niri
+                .workspaces
+                .iter()
+                .find_map(|w| w.output.clone())
+        });
+        self.backend
+            .send(BackendCommand::StageRequest(Box::new(
+                StageRequest::SetOutputPolicy {
+                    policy: StageRailOutputPolicy::Primary,
+                    primary_output: primary,
+                    focused_output: focused,
+                },
+            )));
+    }
+
     /// Push `StageRailState` to `niridesk-stage --role full` ONLY when active AND state actually
     /// mutated since the previous sync (enforcing strict Idle 0 FPS on the Stage side).
     pub(crate) fn sync_stage_rail_if_changed(&mut self) {
@@ -75,6 +169,8 @@ impl ShellCoordinator {
             return;
         }
         self.stage_rail_active = active;
+        self.rail_tooltip
+            .set_stage_delegated(self.stage_tooltip_delegated());
         if active {
             // Push theme, edge, and initial metadata-only rail state BEFORE suspending GTK4 islands
             // so Stage renders its first optical rail frame with zero visual gap.
@@ -87,6 +183,7 @@ impl ShellCoordinator {
                     edge: self.model.snapshot.rail_edge.as_slug().to_string(),
                 },
             )));
+            self.sync_stage_output_policy();
             self.sync_stage_rail_if_changed();
             self.rail.set_stage_suspended(true);
             self.sync_compositor_blur_all();

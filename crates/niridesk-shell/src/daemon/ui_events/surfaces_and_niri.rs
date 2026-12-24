@@ -358,7 +358,7 @@ pub(super) fn handle_surface_and_niri_event(
                 (UiLocale::EnUs, Some(id)) => format!("Cast switched to window #{id}"),
                 (UiLocale::EnUs, None) => "Cast switched to focused window".to_string(),
             };
-            rc_coord.borrow().osd.show_payload(&OsdPayload::Custom {
+            rc_coord.borrow().present_osd(&OsdPayload::Custom {
                 icon: "video-display-symbolic".to_string(),
                 label,
                 progress: None,
@@ -376,7 +376,7 @@ pub(super) fn handle_surface_and_niri_event(
                 .borrow()
                 .backend
                 .send(BackendCommand::CastSetMonitor(output));
-            rc_coord.borrow().osd.show_payload(&OsdPayload::Custom {
+            rc_coord.borrow().present_osd(&OsdPayload::Custom {
                 icon: "video-display-symbolic".to_string(),
                 label,
                 progress: None,
@@ -388,7 +388,7 @@ pub(super) fn handle_surface_and_niri_event(
                 .borrow()
                 .backend
                 .send(BackendCommand::CastClearTarget);
-            rc_coord.borrow().osd.show_payload(&OsdPayload::Custom {
+            rc_coord.borrow().present_osd(&OsdPayload::Custom {
                 icon: "video-display-symbolic".to_string(),
                 label: niridesk_design::tr(loc, "已清空动态投屏画面", "Cleared dynamic cast target")
                     .to_string(),
@@ -401,7 +401,7 @@ pub(super) fn handle_surface_and_niri_event(
                 .borrow()
                 .backend
                 .send(BackendCommand::CastStop(session_id));
-            rc_coord.borrow().osd.show_payload(&OsdPayload::Custom {
+            rc_coord.borrow().present_osd(&OsdPayload::Custom {
                 icon: "media-playback-stop-symbolic".to_string(),
                 label: niridesk_design::tr(loc, "已停止投屏会话", "Stopped screencast session").to_string(),
                 progress: None,
@@ -435,7 +435,7 @@ pub(super) fn handle_surface_and_niri_event(
                     }
                 }
             };
-            rc_coord.borrow().osd.show_payload(&OsdPayload::Custom {
+            rc_coord.borrow().present_osd(&OsdPayload::Custom {
                 icon: "media-playback-stop-symbolic".to_string(),
                 label,
                 progress: None,

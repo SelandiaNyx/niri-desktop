@@ -588,6 +588,10 @@ mod tests {
                 rail_style: "floating_islands".to_string(),
                 dock_edge: "left".to_string(),
                 output_scale_120: 120,
+                osd_visible: false,
+                tooltip_visible: false,
+                output_policy: niridesk_ipc::stage::StageRailOutputPolicy::Primary,
+                outputs: Vec::new(),
             },
         );
 

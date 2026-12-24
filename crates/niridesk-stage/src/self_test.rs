@@ -70,42 +70,46 @@ const FORBIDDEN_LIBRARY_SUBSTRINGS: &[&str] = &[
     "libgdk_pixbuf",
 ];
 
-/// Run all 8 headless-safe Phase 2 self-tests and return a structured report.
+/// Run all 10 headless-safe self-tests and return a structured report.
 pub fn run_self_test() -> Result<StageSelfTestReport, String> {
-    let mut checks = Vec::with_capacity(8);
-
-    checks.push(check_result(
-        "theme_ubo_256b_and_adaptive_fade",
-        check_theme_ubo_256b_and_adaptive_fade(),
-    ));
-    checks.push(check_result(
-        "analytical_spring_and_refraction_controller",
-        check_analytical_spring_and_refraction(),
-    ));
-    checks.push(check_result(
-        "single_edge_layout_squircle_blur_and_gap_passthrough",
-        check_layout_blur_and_passthrough(),
-    ));
-    checks.push(check_result(
-        "glsl_shaders_and_cpu_sdf_parity",
-        check_glsl_shaders_and_sdf(),
-    ));
-    checks.push(check_result(
-        "dmabuf_sysfs_and_d3cold_guard",
-        check_dmabuf_sysfs_and_d3cold_guard(),
-    ));
-    checks.push(check_result(
-        "passive_pipewire_fft_and_silence_gate",
-        check_passive_pipewire_fft_and_silence_gate(),
-    ));
-    checks.push(check_result(
-        "ipc_protocol_and_image_codecs",
-        check_ipc_protocol_and_image_codecs(),
-    ));
-    checks.push(check_result(
-        "text_atlas_tray_cache_and_rail_idle_0fps",
-        check_text_atlas_tray_cache_and_rail_idle(),
-    ));
+    let mut checks = vec![
+        check_result(
+            "theme_ubo_256b_and_adaptive_fade",
+            check_theme_ubo_256b_and_adaptive_fade(),
+        ),
+        check_result(
+            "analytical_spring_and_refraction_controller",
+            check_analytical_spring_and_refraction(),
+        ),
+        check_result(
+            "single_edge_layout_squircle_blur_and_gap_passthrough",
+            check_layout_blur_and_passthrough(),
+        ),
+        check_result(
+            "glsl_shaders_and_cpu_sdf_parity",
+            check_glsl_shaders_and_sdf(),
+        ),
+        check_result(
+            "dmabuf_sysfs_and_d3cold_guard",
+            check_dmabuf_sysfs_and_d3cold_guard(),
+        ),
+        check_result(
+            "passive_pipewire_fft_and_silence_gate",
+            check_passive_pipewire_fft_and_silence_gate(),
+        ),
+        check_result(
+            "ipc_protocol_and_image_codecs",
+            check_ipc_protocol_and_image_codecs(),
+        ),
+        check_result(
+            "text_atlas_tray_cache_and_rail_idle_0fps",
+            check_text_atlas_tray_cache_and_rail_idle(),
+        ),
+        check_result(
+            "optical_micro_overlays_and_multi_output_manager",
+            check_optical_overlays_and_output_manager(),
+        ),
+    ];
 
     let forbidden_libs_found = scan_proc_maps_for_forbidden_libs()?;
     checks.push(SelfTestCheck {
@@ -439,6 +443,10 @@ fn check_ipc_protocol_and_image_codecs() -> Result<String, String> {
         rail_style: "floating_islands".to_string(),
         dock_edge: "left".to_string(),
         output_scale_120: 150,
+        osd_visible: false,
+        tooltip_visible: false,
+        output_policy: niridesk_ipc::stage::StageRailOutputPolicy::Primary,
+        outputs: Vec::new(),
     };
     let resp_json = serde_json::to_string(&resp).map_err(|e| e.to_string())?;
     let resp_back: StageResponse = serde_json::from_str(&resp_json).map_err(|e| e.to_string())?;
@@ -583,6 +591,84 @@ fn check_text_atlas_tray_cache_and_rail_idle() -> Result<String, String> {
     ))
 }
 
+fn check_optical_overlays_and_output_manager() -> Result<String, String> {
+    use niridesk_ipc::stage::{
+        StageOsdState, StageOsdTone, StageRailOutputPolicy, StageTooltipState,
+    };
+
+    use crate::output_manager::OutputManager;
+    use crate::overlay_layout::{build_osd_scene, build_tooltip_scene};
+
+    let theme = niridesk_design::default_preset().resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
+    let osd_scene = build_osd_scene(
+        &StageOsdState {
+            title: "PipeWire".to_string(),
+            value_label: Some("84%".to_string()),
+            progress: Some(0.84),
+            tone: StageOsdTone::Normal,
+            ..StageOsdState::default()
+        },
+        &theme,
+    );
+    if osd_scene.geometry.exclusive_zone != 0 || osd_scene.meters.len() != 1 {
+        return Err("OSD scene invariant violation".to_string());
+    }
+    let (tip_scene, _placement) = build_tooltip_scene(
+        &StageTooltipState {
+            primary: "Fcitx5".to_string(),
+            tech_id: Some("fcitx5".to_string()),
+            secondary: Some("Active IME".to_string()),
+            edge: "left".to_string(),
+            anchor_x: 24,
+            anchor_y: 420,
+            monitor_w: 1920,
+            monitor_h: 1080,
+        },
+        &theme,
+    );
+    if tip_scene.geometry.exclusive_zone != 0 || tip_scene.texts.len() != 3 {
+        return Err("Tooltip scene invariant violation".to_string());
+    }
+
+    let mut mgr = OutputManager::new();
+    mgr.register_output(1);
+    mgr.update_name(1, "OUT-A".to_string());
+    mgr.update_fractional_scale(1, 150);
+    mgr.register_output(2);
+    mgr.update_name(2, "OUT-B".to_string());
+    mgr.update_fractional_scale(2, 120);
+    mgr.set_policy(
+        StageRailOutputPolicy::All,
+        Some("OUT-A".to_string()),
+        Some("OUT-B".to_string()),
+    );
+    let plan = mgr.reconcile_secondary_surfaces(Some(1), &[], &[]);
+    if plan.bg_to_add != vec![2] || plan.rail_to_add != vec![2] {
+        return Err("OutputManager dual-output reconcile mismatch".to_string());
+    }
+
+    for req in [
+        StageRequest::ShowOsd {
+            state: Box::new(StageOsdState::default()),
+        },
+        StageRequest::ShowTooltip {
+            state: Box::new(StageTooltipState::default()),
+        },
+        StageRequest::SetOutputPolicy {
+            policy: StageRailOutputPolicy::Focused,
+            primary_output: Some("OUT-A".to_string()),
+            focused_output: Some("OUT-B".to_string()),
+        },
+    ] {
+        let j = serde_json::to_string(&req).map_err(|e| e.to_string())?;
+        let back: StageRequest = serde_json::from_str(&j).map_err(|e| e.to_string())?;
+        if back != req {
+            return Err("overlay/policy StageRequest round-trip mismatch".to_string());
+        }
+    }
+    Ok("osd_scene=ok tooltip_scene=ok output_manager=ok ipc=ok".to_string())
+}
+
 fn scan_proc_maps_for_forbidden_libs() -> Result<Vec<String>, String> {
     let maps = std::fs::read_to_string("/proc/self/maps")
         .map_err(|err| format!("failed to read /proc/self/maps: {err}"))?;
@@ -617,10 +703,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn headless_self_test_suite_passes_all_9_checks() {
-        let report = run_self_test().expect("all 9 self-test checks must pass");
+    fn headless_self_test_suite_passes_all_10_checks() {
+        let report = run_self_test().expect("all 10 self-test checks must pass");
         assert!(report.ok);
-        assert_eq!(report.checks.len(), 9);
+        assert_eq!(report.checks.len(), 10);
         assert!(report.forbidden_libs_found.is_empty());
     }
 }

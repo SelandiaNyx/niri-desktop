@@ -268,6 +268,15 @@ impl WallpaperWorker {
         self.controller.set_stage_theme(req).await;
     }
 
+    pub(super) async fn send_stage_request(&self, req: &niridesk_ipc::stage::StageRequest) {
+        if self.ephemeral {
+            return;
+        }
+        if let Err(err) = self.controller.send_stage_request(req).await {
+            tracing::debug!(?err, "failed to send overlay/policy request to niridesk-stage");
+        }
+    }
+
     /// Launch (or attach to) `niridesk-stage --role full` at boot in non-ephemeral sessions so
     /// Stage takes over the optical Spatial Rail and `niridesk-shell` can unrealize its 5 GTK4
     /// rail islands. Failures degrade cleanly to GTK4's built-in `SpatialRailSurface`.

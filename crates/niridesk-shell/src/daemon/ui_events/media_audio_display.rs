@@ -47,7 +47,7 @@ pub(super) fn handle_media_audio_display_event(
             guard.rail.sync_from_model(&guard.model);
             guard.sync_stage_rail_if_changed();
             guard.quick_deck.sync_sliders_only(&guard.model);
-            guard.osd.show_payload(&OsdPayload::Volume {
+            guard.present_osd(&OsdPayload::Volume {
                 percent: next,
                 muted,
                 device_label: None,
@@ -62,7 +62,7 @@ pub(super) fn handle_media_audio_display_event(
             guard.rail.sync_from_model(&guard.model);
             guard.sync_stage_rail_if_changed();
             guard.quick_deck.sync_sliders_only(&guard.model);
-            guard.osd.show_payload(&OsdPayload::Volume {
+            guard.present_osd(&OsdPayload::Volume {
                 percent: pct,
                 muted,
                 device_label: None,
@@ -74,7 +74,7 @@ pub(super) fn handle_media_audio_display_event(
             guard.model.snapshot.mic_muted = !guard.model.snapshot.mic_muted;
             let muted = guard.model.snapshot.mic_muted;
             guard.sync_stage_rail_if_changed();
-            guard.osd.show_payload(&OsdPayload::MicMute { muted });
+            guard.present_osd(&OsdPayload::MicMute { muted });
             guard.backend.send(BackendCommand::ToggleMicMute);
         }
         UiEvent::SetOveramp(enabled) => {
@@ -406,7 +406,7 @@ pub(super) fn handle_media_audio_display_event(
             guard.sync_stage_rail_if_changed();
             let out_name = guard.backend.brightness.output_name().map(str::to_string);
             guard.quick_deck.sync_sliders_only(&guard.model);
-            guard.osd.show_payload(&OsdPayload::Brightness {
+            guard.present_osd(&OsdPayload::Brightness {
                 percent: next,
                 output_name: out_name,
             });
@@ -445,7 +445,7 @@ pub(super) fn handle_media_audio_display_event(
                 (true, UiLocale::EnUs) => format!("{kelvin}K Night Light Enabled"),
                 (false, UiLocale::EnUs) => "Night Light Disabled".to_string(),
             };
-            guard.osd.show_payload(&OsdPayload::Custom {
+            guard.present_osd(&OsdPayload::Custom {
                 icon: "weather-clear-night-symbolic".to_string(),
                 label,
                 progress: None,
@@ -474,7 +474,7 @@ pub(super) fn handle_media_audio_display_event(
             });
         }
         UiEvent::ShowOsd(payload) => {
-            rc_coord.borrow_mut().osd.show_payload(&payload);
+            rc_coord.borrow_mut().present_osd(&payload);
         }
         _ => {}
     }

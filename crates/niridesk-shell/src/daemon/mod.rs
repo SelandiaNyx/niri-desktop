@@ -148,6 +148,8 @@ pub struct ShellCoordinator {
     pub active_ai_request_id: Option<u64>,
     /// `true` while `niridesk-stage --role full` owns the optical Spatial Rail (GTK4 rail suspended).
     pub stage_rail_active: bool,
+    pub stage_osd_disabled: bool,
+    pub stage_tooltip_disabled: bool,
     pub stage_rail_dirty: bool,
     pub last_stage_rail_state: Option<niridesk_ipc::stage::StageRailState>,
     pub last_stage_tray_anchor: Option<(i32, i32)>,
@@ -245,7 +247,7 @@ impl ShellCoordinator {
 
         let wallpaper = WallpaperSurface::new(app, &model);
         let rail = SpatialRailSurface::new(app, &model, ui_tx.clone());
-        let rail_tooltip = RailTooltipSurface::new(app);
+        let rail_tooltip = RailTooltipSurface::new(app, ui_tx.clone());
         let quick_deck = QuickDeckSurface::new(app, &model, ui_tx.clone());
         let dynamic_island = DynamicIslandSurface::new(app, &model, ui_tx.clone());
         let omniray = OmniRaySurface::new(app, &model, ui_tx.clone());
@@ -327,6 +329,8 @@ impl ShellCoordinator {
             next_ai_request_id: 1,
             active_ai_request_id: None,
             stage_rail_active: false,
+            stage_osd_disabled: stage_rail_bridge::stage_osd_disabled_from_env(),
+            stage_tooltip_disabled: stage_rail_bridge::stage_tooltip_disabled_from_env(),
             stage_rail_dirty: false,
             last_stage_rail_state: None,
             last_stage_tray_anchor: None,

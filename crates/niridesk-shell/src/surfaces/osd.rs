@@ -12,6 +12,7 @@ use std::time::Duration;
 use gtk4::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use niridesk_design::{Rgb, tr};
+use niridesk_ipc::stage::{StageOsdState, StageOsdTone};
 use niridesk_ipc::{OsdPayload, UiLocale};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -592,6 +593,172 @@ pub(crate) fn format_desktop_mode_osd(
     }
 }
 
+/// Project a Desktop Mode switch into a sanitized [`StageOsdState`] sharing identical copy
+/// with GTK4's `MicroOsdSurface`.
+pub(crate) fn project_desktop_mode_to_stage_osd(
+    mode_key: &str,
+    locale: UiLocale,
+    monitor_height_px: i32,
+    timeout_ms: u32,
+) -> StageOsdState {
+    let (icon_name, title, status_label) = format_desktop_mode_osd(mode_key, locale);
+    StageOsdState {
+        title: title.to_string(),
+        value_label: Some(status_label.to_string()),
+        progress: None,
+        icon_slot: Some(icon_name.chars().take(24).collect()),
+        swatch_rgb: None,
+        tone: StageOsdTone::Normal,
+        bottom_margin_px: compute_osd_bottom_margin(monitor_height_px),
+        timeout_ms,
+    }
+    .sanitized()
+}
+
+/// Project an [`OsdPayload`] into a sanitized [`StageOsdState`] sharing identical single-language
+/// copy and semantic tone rules with GTK4's `MicroOsdSurface`.
+pub(crate) fn project_osd_payload_to_stage(
+    payload: &OsdPayload,
+    locale: UiLocale,
+    monitor_height_px: i32,
+    timeout_ms: u32,
+) -> StageOsdState {
+    let margin = compute_osd_bottom_margin(monitor_height_px);
+    let mut state = StageOsdState {
+        bottom_margin_px: margin,
+        timeout_ms,
+        ..StageOsdState::default()
+    };
+    match payload {
+        OsdPayload::Volume {
+            percent,
+            muted,
+            device_label,
+        } => {
+            state.tone = match classify_volume_osd_tone(*percent, *muted) {
+                VolumeOsdTone::Normal => StageOsdTone::Normal,
+                VolumeOsdTone::Overamp => StageOsdTone::Warn,
+                VolumeOsdTone::Muted => StageOsdTone::Muted,
+            };
+            state.icon_slot = Some("vol".to_string());
+            state.title = device_label
+                .as_deref()
+                .unwrap_or(tr(locale, "音频输出", "Audio Output"))
+                .to_string();
+            let max_v = if *percent > 100 { 150.0 } else { 100.0 };
+            state.progress = Some(if *muted {
+                0.0
+            } else {
+                (f32::from(*percent) / max_v).clamp(0.0, 1.0)
+            });
+            state.value_label = Some(if *muted {
+                tr(locale, "静音", "Muted").to_string()
+            } else {
+                format!("{percent}%")
+            });
+        }
+        OsdPayload::MicMute { muted } => {
+            state.tone = if *muted {
+                StageOsdTone::Muted
+            } else {
+                StageOsdTone::Normal
+            };
+            state.icon_slot = Some("mic_muted".to_string());
+            state.title = tr(locale, "麦克风输入", "Microphone").to_string();
+            state.value_label = Some(if *muted {
+                tr(locale, "已静音", "Muted").to_string()
+            } else {
+                tr(locale, "已开启", "Live").to_string()
+            });
+        }
+        OsdPayload::Brightness {
+            percent,
+            output_name,
+        } => {
+            state.icon_slot = Some("brightness".to_string());
+            state.title = output_name
+                .as_deref()
+                .unwrap_or(tr(locale, "屏幕亮度", "Brightness"))
+                .to_string();
+            state.progress = Some((f32::from(*percent) / 100.0).clamp(0.0, 1.0));
+            state.value_label = Some(format!("{percent}%"));
+        }
+        OsdPayload::PerformanceMode { mode, auto_enabled } => {
+            state.icon_slot = Some("perf".to_string());
+            state.title = if *auto_enabled {
+                tr(locale, "性能调度（自动）", "Performance (Auto)")
+            } else {
+                tr(locale, "性能调度", "Performance")
+            }
+            .to_string();
+            state.value_label = Some(mode.label(locale).to_string());
+        }
+        OsdPayload::IdleInhibit { active } => {
+            state.icon_slot = Some("awake".to_string());
+            state.title = tr(locale, "常亮防休眠", "Stay Awake").to_string();
+            state.value_label = Some(if *active {
+                tr(locale, "已启用", "Enabled").to_string()
+            } else {
+                tr(locale, "已关闭", "Disabled").to_string()
+            });
+        }
+        OsdPayload::DoNotDisturb { enabled } => {
+            state.icon_slot = Some("notif".to_string());
+            state.title = tr(locale, "勿扰模式", "Do Not Disturb").to_string();
+            state.value_label = Some(if *enabled {
+                tr(locale, "已开启", "Enabled").to_string()
+            } else {
+                tr(locale, "已关闭", "Disabled").to_string()
+            });
+        }
+        OsdPayload::WallpaperChanged { path } => {
+            state.icon_slot = Some("wallpaper".to_string());
+            state.title = Path::new(path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(tr(locale, "桌面壁纸", "Wallpaper"))
+                .to_string();
+            state.value_label = Some(tr(locale, "壁纸已切换", "Wallpaper").to_string());
+        }
+        OsdPayload::MediaPlayback {
+            title,
+            artist,
+            playing,
+        } => {
+            state.icon_slot = Some("media".to_string());
+            state.title = match (title.trim(), artist.trim()) {
+                ("", a) => a.to_string(),
+                (t, "") => t.to_string(),
+                (t, a) => format!("{t} · {a}"),
+            };
+            state.value_label = Some(if *playing {
+                tr(locale, "播放", "Playing").to_string()
+            } else {
+                tr(locale, "暂停", "Paused").to_string()
+            });
+        }
+        OsdPayload::Custom {
+            icon,
+            label,
+            progress,
+        } => {
+            if let Some(hex) = icon.strip_prefix("color-swatch:")
+                && let Ok(rgb) = Rgb::from_hex(hex)
+            {
+                state.swatch_rgb = Some([rgb.r, rgb.g, rgb.b]);
+            }
+            state.title = label.clone();
+            if let Some(p) = progress {
+                let c = p.clamp(0.0, 1.0);
+                state.progress = Some(c);
+                state.value_label = Some(format!("{:.0}%", c * 100.0));
+            }
+        }
+    }
+    state.sanitized()
+}
+
 pub(crate) fn swatch_ring_uses_light_border(r: f64, g: f64, b: f64) -> bool {
     let to_u8 = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     let c = Rgb::new(to_u8(r), to_u8(g), to_u8(b));
@@ -845,5 +1012,40 @@ mod tests {
             assert!(osd.hide_timer.borrow().is_none());
             osd.window.set_visible(false);
         });
+    }
+
+    #[test]
+    fn stage_osd_projection_preserves_tone_progress_swatch_and_single_language_copy() {
+        let overamp = project_osd_payload_to_stage(
+            &OsdPayload::Volume {
+                percent: 125,
+                muted: false,
+                device_label: Some("PipeWire".to_string()),
+            },
+            UiLocale::ZhCn,
+            1080,
+            1400,
+        );
+        assert_eq!(overamp.tone, StageOsdTone::Warn);
+        assert_eq!(overamp.value_label.as_deref(), Some("125%"));
+        assert!((overamp.progress.unwrap() - (125.0 / 150.0)).abs() < 1e-4);
+
+        let swatch = project_osd_payload_to_stage(
+            &OsdPayload::Custom {
+                icon: "color-swatch:#39C5BB".to_string(),
+                label: "已复制 #39C5BB".to_string(),
+                progress: None,
+            },
+            UiLocale::ZhCn,
+            1080,
+            1400,
+        );
+        assert_eq!(swatch.swatch_rgb, Some([0x39, 0xC5, 0xBB]));
+        assert_eq!(swatch.progress, None);
+
+        let mode = project_desktop_mode_to_stage_osd("focus", UiLocale::EnUs, 1440, 1400);
+        assert_eq!(mode.title, "Desktop Mode");
+        assert_eq!(mode.value_label.as_deref(), Some("Focus"));
+        assert_eq!(mode.bottom_margin_px, compute_osd_bottom_margin(1440));
     }
 }

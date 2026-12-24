@@ -526,7 +526,7 @@ pub(super) fn handle_wallpaper_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>
                     .wallpaper
                     .apply_wallpaper(Some(&next_path), &theme_clone, true);
                 guard.schedule_static_wallpaper_color_extraction(&next_path);
-                guard.osd.show_payload(&OsdPayload::WallpaperChanged {
+                guard.present_osd(&OsdPayload::WallpaperChanged {
                     path: next_path.clone(),
                 });
                 if !guard.model.ephemeral {
@@ -611,7 +611,7 @@ pub(super) fn handle_wallpaper_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>
                 if let Some((zh, en)) = fallback_notice {
                     let loc = guard.model.locale();
                     let msg = if loc.is_zh() { zh } else { en };
-                    guard.osd.show_payload(&OsdPayload::Custom {
+                    guard.present_osd(&OsdPayload::Custom {
                         icon: crate::surfaces::wallpaper_icon_name().to_string(),
                         label: msg,
                         progress: None,
@@ -868,7 +868,7 @@ pub(super) fn handle_media_or_capture_event(
             let loc = guard.model.locale();
 
             if let Some(err_msg) = error {
-                guard.osd.show_payload(&OsdPayload::Custom {
+                guard.present_osd(&OsdPayload::Custom {
                     icon: "dialog-error-symbolic".to_string(),
                     label: err_msg,
                     progress: None,
@@ -879,13 +879,13 @@ pub(super) fn handle_media_or_capture_event(
                     UiLocale::ZhCn => format!("录屏已保存：{path_disp}"),
                     UiLocale::EnUs => format!("Recording saved: {path_disp}"),
                 };
-                guard.osd.show_payload(&OsdPayload::Custom {
+                guard.present_osd(&OsdPayload::Custom {
                     icon: "media-record-symbolic".to_string(),
                     label,
                     progress: None,
                 });
             } else if active && !was_active {
-                guard.osd.show_payload(&OsdPayload::Custom {
+                guard.present_osd(&OsdPayload::Custom {
                     icon: "media-record-symbolic".to_string(),
                     label: tr(loc, "硬件屏幕录制已开始", "Screen Recording Started")
                         .to_string(),
@@ -899,7 +899,7 @@ pub(super) fn handle_media_or_capture_event(
             match res {
                 Ok(outcome) => {
                     if outcome.text.trim().is_empty() {
-                        guard.osd.show_payload(&OsdPayload::Custom {
+                        guard.present_osd(&OsdPayload::Custom {
                             icon: "edit-find-symbolic".to_string(),
                             label: tr(loc, "选区内未识别到文字", "No text detected in region")
                                 .to_string(),
@@ -923,7 +923,7 @@ pub(super) fn handle_media_or_capture_event(
                             }
                             UiLocale::EnUs => format!("OCR copied ({char_cnt} chars)"),
                         };
-                        guard.osd.show_payload(&OsdPayload::Custom {
+                        guard.present_osd(&OsdPayload::Custom {
                             icon: "edit-copy-symbolic".to_string(),
                             label: summary.clone(),
                             progress: None,
@@ -948,7 +948,7 @@ pub(super) fn handle_media_or_capture_event(
                 }
                 Err(err) => {
                     if !err.contains("cancelled") {
-                        guard.osd.show_payload(&OsdPayload::Custom {
+                        guard.present_osd(&OsdPayload::Custom {
                             icon: "dialog-warning-symbolic".to_string(),
                             label: err,
                             progress: None,
@@ -988,7 +988,7 @@ pub(super) fn handle_media_or_capture_event(
                         UiLocale::ZhCn => format!("已复制 {hex}（RGB {r}, {g}, {b}）"),
                         UiLocale::EnUs => format!("Copied {hex} (RGB {r}, {g}, {b})"),
                     };
-                    guard.osd.show_payload(&OsdPayload::Custom {
+                    guard.present_osd(&OsdPayload::Custom {
                         icon: format!("color-swatch:{hex}"),
                         label,
                         progress: None,
@@ -997,7 +997,7 @@ pub(super) fn handle_media_or_capture_event(
                 Ok(None) => {}
                 Err(err) => {
                     if !err.contains("cancelled") {
-                        guard.osd.show_payload(&OsdPayload::Custom {
+                        guard.present_osd(&OsdPayload::Custom {
                             icon: "dialog-warning-symbolic".to_string(),
                             label: err,
                             progress: None,
@@ -1128,7 +1128,7 @@ pub(super) fn handle_app_or_clipboard_event(
                 bytes,
                 auto_paste_for_app: None,
             });
-            guard.osd.show_payload(&OsdPayload::Custom {
+            guard.present_osd(&OsdPayload::Custom {
                 icon: "edit-copy-symbolic".to_string(),
                 label,
                 progress: None,
@@ -1144,7 +1144,7 @@ pub(super) fn handle_app_or_clipboard_event(
                 auto_paste_for_app: None,
             });
             if let Some(label) = toast_label {
-                guard.osd.show_payload(&OsdPayload::Custom {
+                guard.present_osd(&OsdPayload::Custom {
                     icon: "edit-copy-symbolic".to_string(),
                     label,
                     progress: None,

@@ -84,7 +84,7 @@ pub(super) fn apply_perf_state_change(
         guard.quick_deck_dirty = true;
     }
     if !super::ipc_dispatch::is_sub_osd_suppressed() {
-        guard.osd.show_payload(&osd_p);
+        guard.present_osd(&osd_p);
     }
     let _ = guard
         .event_tx
@@ -273,6 +273,7 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
         | UiEvent::StageRailStateChanged { .. }
         | UiEvent::StageRailAction(_)
         | UiEvent::StageNeedTrayIcon { .. }
+        | UiEvent::StageTooltipPush(_)
         | UiEvent::SetStageUiResidencePolicy(_)
         | UiEvent::ReloadNotificationRules
         | UiEvent::ReloadRailLayout

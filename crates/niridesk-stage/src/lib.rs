@@ -27,6 +27,8 @@ pub mod ffi;
 pub mod gpu_pipeline;
 pub mod ipc_server;
 pub mod layout;
+pub mod output_manager;
+pub mod overlay_layout;
 pub mod physics;
 pub mod rail;
 pub mod self_test;
@@ -44,6 +46,8 @@ pub use ipc_server::StageIpcServer;
 pub use layout::{
     IntRect, PointerHitResult, StagePillSpec, StageSurfaceGeometry, compute_rail_layout,
 };
+pub use output_manager::{OutputDescriptor, OutputManager, OutputReconcilePlan};
+pub use overlay_layout::{TooltipPlacement, build_osd_scene, build_tooltip_scene};
 pub use physics::{AdaptiveRefractionController, AnalyticalSpring, SpringParams};
 pub use self_test::{SelfTestCheck, StageSelfTestReport, run_self_test};
 pub use wayland_host::{StageSmokeReport, run_daemon, run_smoke_nested};

@@ -1136,7 +1136,7 @@ impl ShellCoordinator {
                 self.backend.send(BackendCommand::ReloadNiriConfig);
 
                 let loc = self.model.locale();
-                self.osd.show_payload(&OsdPayload::Custom {
+                self.present_osd(&OsdPayload::Custom {
                     icon: "view-refresh-symbolic".to_string(),
                     label: tr(loc, "桌面组件与配置已重载", "Desktop Components Reloaded")
                         .to_string(),

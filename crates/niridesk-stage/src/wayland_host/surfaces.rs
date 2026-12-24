@@ -26,7 +26,7 @@ use wayland_client::{Connection, EventQueue, QueueHandle};
 use crate::cli::StageEdge;
 use crate::layout::{StageSurfaceGeometry, compute_rail_layout};
 
-use super::dispatch::{FeedbackSource, StageWaylandState, SurfaceKind};
+use super::dispatch::{FeedbackSource, ScaleTarget, StageWaylandState, SurfaceKind};
 use super::{RAIL_NAMESPACE, SQUIRCLE_P, WALLPAPER_NAMESPACE};
 
 pub(super) fn edge_anchor(edge: StageEdge) -> Anchor {
@@ -181,7 +181,7 @@ pub(super) fn setup_stage_session(
         state
             .fractional_mgr
             .as_ref()
-            .map(|fm| fm.get_fractional_scale(&bg_wl_surface, &qh, ()))
+            .map(|fm| fm.get_fractional_scale(&bg_wl_surface, &qh, ScaleTarget::Primary))
     } else {
         None
     };
@@ -224,7 +224,7 @@ pub(super) fn setup_stage_session(
         let rail_frac_scale = state
             .fractional_mgr
             .as_ref()
-            .map(|fm| fm.get_fractional_scale(&rail_wl_surface, &qh, ()));
+            .map(|fm| fm.get_fractional_scale(&rail_wl_surface, &qh, ScaleTarget::Primary));
         let rail_blur_effect = state
             .bg_effect_mgr
             .as_ref()

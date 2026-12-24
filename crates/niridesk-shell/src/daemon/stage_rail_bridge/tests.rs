@@ -233,3 +233,16 @@ use crate::state::ShellModel;
             assert_eq!(specs.iter().filter(|s| s.slot == "telem_mem").count(), 1);
         });
     }
+
+    #[test]
+    fn env_flag_enabled_parses_disable_stage_overlay_toggles_cleanly() {
+        use super::coordinator_and_actions::env_flag_enabled;
+
+        assert!(env_flag_enabled(Some("1")));
+        assert!(env_flag_enabled(Some("true")));
+        assert!(env_flag_enabled(Some(" TRUE ")));
+        assert!(!env_flag_enabled(Some("0")));
+        assert!(!env_flag_enabled(Some("false")));
+        assert!(!env_flag_enabled(Some("")));
+        assert!(!env_flag_enabled(None));
+    }

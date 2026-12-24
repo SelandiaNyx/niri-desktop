@@ -558,6 +558,7 @@ pub enum UiEvent {
         icon_hash: u64,
         target_px: u16,
     },
+    StageTooltipPush(Option<niridesk_ipc::stage::StageTooltipState>),
     SetStageUiResidencePolicy(niridesk_design::StageUiResidencePolicy),
 }
 
@@ -684,6 +685,7 @@ pub enum BackendCommand {
     WallpaperReloadDisplay,
     StageSyncWindowAdjacent(bool),
     StageSyncTheme(Box<niridesk_ipc::stage::StageRequest>),
+    StageRequest(Box<niridesk_ipc::stage::StageRequest>),
     StageSyncRailState(Box<niridesk_ipc::stage::StageRailState>),
     StageUploadTrayIcon {
         icon_hash: u64,
