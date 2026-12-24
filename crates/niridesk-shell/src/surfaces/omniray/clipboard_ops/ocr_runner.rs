@@ -222,13 +222,26 @@ pub(super) fn run_isolated_command(
         .stderr(Stdio::piped())
         .process_group(0);
 
-    let mut child = cmd.spawn().map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
-            InlineOcrError::MissingTool
-        } else {
-            InlineOcrError::SpawnFailed(err.to_string())
+    // Linux returns ETXTBSY if a sibling thread forked between another thread's
+    // open-for-write and close, holding the inherited fd briefly until execve().
+    let mut attempts_left: u8 = 5;
+    let mut child = loop {
+        match cmd.spawn() {
+            Ok(child) => break child,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(InlineOcrError::MissingTool);
+            }
+            Err(err)
+                if err.raw_os_error() == Some(libc::ETXTBSY) && attempts_left > 0 =>
+            {
+                attempts_left -= 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => {
+                return Err(InlineOcrError::SpawnFailed(err.to_string()));
+            }
         }
-    })?;
+    };
 
     let stdout_handle = match child.stdout.take() {
         Some(s) => match std::thread::Builder::new()

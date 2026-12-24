@@ -4,7 +4,7 @@
 //! - **Owns**: Thin re-exports of pure descriptors/classifiers (`models_and_classify`),
 //!   shared tile widgets & launchpad builder (`tile_widgets`), bottom live telemetry strip
 //!   (`cockpit_strip`), and Card 2 builder (`controls_card`).
-//! - **Does NOT own**: Card 1 overview grid (`hero_overview.rs`), health/pacnew strips
+//! - **Does NOT own**: Card 1 overview grid (`hero_overview/`), health/pacnew strips
 //!   (`auto_fixes/`), or any privileged Polkit writes.
 //! - **Fault-isolation & safety boundaries**: Every async subsystem probe runs bounded with
 //!   explicit timeouts and `spawn_scoped`; absent backends degrade calmly without blocking;

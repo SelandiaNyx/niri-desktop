@@ -19,7 +19,7 @@
 //! - [`gpu_pipeline`]: Single-context Dual-Kawase blur pyramid, async PBO color-field, rail renderer.
 //! - [`ipc_server`]: Pure non-blocking Unix-domain NDJSON IPC server polled inside `libc::poll()`.
 //! - [`wayland_host`]: Pure `wayland-client` event loop, `--smoke-nested` harness, and daemon mode.
-//! - [`self_test`]: Headless-safe 8-check architectural invariant verifier.
+//! - [`self_test`]: Headless-safe 10-check architectural invariant verifier.
 
 pub mod cli;
 pub mod egl_device;

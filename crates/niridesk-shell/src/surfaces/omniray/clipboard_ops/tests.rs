@@ -113,7 +113,15 @@ fn isolated_command_enforces_timeout_output_cap_and_env_clear() {
         Duration::from_millis(120),
         MAX_OCR_OUTPUT_BYTES,
     );
-    assert!(matches!(res, Err(InlineOcrError::Timeout)));
+    match res {
+        Err(InlineOcrError::Timeout) => {}
+        Err(other) => panic!("expected Timeout, got {other:?}"),
+        Ok(out) => panic!(
+            "expected Timeout, got Ok(exit={:?}, stdout_len={})",
+            out.exit_code,
+            out.stdout.len()
+        ),
+    }
     assert!(started.elapsed() < Duration::from_secs(2));
 
     // 2. Output cap strictly bounds stdout to MAX_OCR_OUTPUT_BYTES (64 KiB)

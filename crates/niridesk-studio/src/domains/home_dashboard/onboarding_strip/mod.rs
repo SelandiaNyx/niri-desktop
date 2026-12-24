@@ -4,7 +4,7 @@
 //!   status badge copy, and bootstrap tier suffix formatting.
 //! - `card`: async off-thread probes, `GtkRevealer` auto-collapse, and `"home-onboarding"` UI.
 //! - `tests`: evaluator and strict single-language (`ZhCn`/`EnUs`) copy unit tests.
-//! - **Does NOT own**: hardware overview (`hero_overview.rs`), 7-layer audit (`auto_fixes/`),
+//! - **Does NOT own**: hardware overview (`hero_overview/`), 7-layer audit (`auto_fixes/`),
 //!   or direct config mutations (`navigate_to` is read-only navigation).
 
 mod card;

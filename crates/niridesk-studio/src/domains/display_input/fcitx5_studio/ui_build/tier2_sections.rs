@@ -1,240 +1,62 @@
-//! Card `"input-fcitx5"` layout builder (`build_fcitx5_studio_card`).
+//! Tier 2 fine-grained configuration sections 1–5 for `"input-fcitx5"`:
+//! active IM order, trigger hotkey & core behavior, candidate panel styling,
+//! pinyin/cloud options, and Wayland/Electron IME diagnostics.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{
-    Fcitx5BundlePreset, Fcitx5CoreConfig, Fcitx5FullState, Fcitx5PinyinConfig,
-    Fcitx5ShareInputState, Fcitx5UiConfig,
-};
+use niridesk_sys::{Fcitx5CoreConfig, Fcitx5PinyinConfig, Fcitx5ShareInputState, Fcitx5UiConfig};
 
-use super::handles::Fcitx5Ui;
-use super::helpers::{
-    CloudBackendChoice, RefreshHook, TriggerHotkeyChoice, bundle_cta_label,
-    make_searchable_dropdown,
-};
-use super::snapshot_sync::wire_snapshot_and_probe;
-use super::tier1_actions::wire_tier1_actions;
-use super::tier2_actions::wire_tier2_actions;
+use super::super::helpers::{CloudBackendChoice, TriggerHotkeyChoice, make_searchable_dropdown};
 use crate::domains::{
-    DomainCoordinator, append_tile_to_grid, build_group_label, build_list, build_list_row,
-    build_section_card, build_segmented, build_tile_grid, configure_ellipsize, safe_icon,
-    set_pointer,
+    SegmentedControl, build_group_label, build_list, build_list_row, build_segmented,
+    configure_ellipsize, set_pointer,
 };
-use crate::runtime::StudioRuntime;
 
-pub(in crate::domains::display_input) fn build_fcitx5_studio_card(
-    runtime: &StudioRuntime,
-    coord: &DomainCoordinator,
+pub(super) struct Tier2Widgets {
+    pub(super) ims_rows_box: gtk4::Box,
+    pub(super) add_im_dd: gtk4::DropDown,
+    pub(super) add_im_btn: gtk4::Button,
+    pub(super) hotkey_custom_badge: gtk4::Label,
+    pub(super) hotkey_seg: SegmentedControl<TriggerHotkeyChoice>,
+    pub(super) share_seg: SegmentedControl<Fcitx5ShareInputState>,
+    pub(super) preedit_sw: gtk4::Switch,
+    pub(super) focus_info_sw: gtk4::Switch,
+    pub(super) active_default_sw: gtk4::Switch,
+    pub(super) save_core_btn: gtk4::Button,
+    pub(super) orient_seg: SegmentedControl<bool>,
+    pub(super) page_size_spin: gtk4::SpinButton,
+    pub(super) follow_theme_sw: gtk4::Switch,
+    pub(super) theme_dd: gtk4::DropDown,
+    pub(super) per_dpi_sw: gtk4::Switch,
+    pub(super) frac_scale_sw: gtk4::Switch,
+    pub(super) tray_text_sw: gtk4::Switch,
+    pub(super) save_ui_btn: gtk4::Button,
+    pub(super) pinyin_missing_list: gtk4::Box,
+    pub(super) pinyin_list: gtk4::Box,
+    pub(super) cloud_sw: gtk4::Switch,
+    pub(super) cloud_backend_seg: SegmentedControl<CloudBackendChoice>,
+    pub(super) fuzzy_sw: gtk4::Switch,
+    pub(super) emoji_sw: gtk4::Switch,
+    pub(super) predict_sw: gtk4::Switch,
+    pub(super) save_pinyin_btn: gtk4::Button,
+    pub(super) wayland_proto_badge: gtk4::Label,
+    pub(super) env_vars_val: gtk4::Label,
+    pub(super) electron_sw: gtk4::Switch,
+}
+
+pub(super) fn build_tier2_sections(
+    body: &gtk4::Box,
+    core_state: &Rc<RefCell<Fcitx5CoreConfig>>,
+    ui_state: &Rc<RefCell<Fcitx5UiConfig>>,
+    pinyin_state: &Rc<RefCell<Fcitx5PinyinConfig>>,
+    ro: bool,
+    ro_tip: &str,
     loc: UiLocale,
-) -> gtk4::Box {
-    let (card, actions, body) = build_section_card(
-        tr(loc, "Fcitx5 输入法控制中心", "Fcitx5 Input Method Studio"),
-        Some(tr(
-            loc,
-            "一键安装并配好中文拼音或中州韵方案，精细调节输入法顺序、切换快捷键、候选框外观与 Wayland 输入协议。",
-            "One-click setup for Chinese Pinyin or Rime bundles, plus active IM order, trigger hotkeys, candidate panel styling, and Wayland IME.",
-        )),
-    );
-
-    let ro = runtime.read_only_mode;
-    let ro_tip = tr(loc, "只读预览模式", "Read-only preview");
-
-    // Header Actions
-    let status_badge = gtk4::Label::new(Some(tr(loc, "探测中…", "Probing…")));
-    status_badge.add_css_class("nd-badge");
-    status_badge.add_css_class("nd-tabular");
-
-    let refresh_btn = gtk4::Button::with_label(tr(loc, "刷新", "Refresh"));
-    refresh_btn.add_css_class("nd-pill-btn");
-    set_pointer(&refresh_btn);
-
-    let reload_btn = gtk4::Button::with_label(tr(loc, "重载/重启", "Reload / Restart"));
-    reload_btn.add_css_class("nd-pill-btn");
-    reload_btn.set_sensitive(false);
-    set_pointer(&reload_btn);
-
-    let prefs_btn = gtk4::Button::with_label(tr(loc, "系统配置器", "Preferences"));
-    prefs_btn.add_css_class("nd-pill-btn");
-    prefs_btn.set_sensitive(false);
-    set_pointer(&prefs_btn);
-
-    if ro {
-        reload_btn.set_tooltip_text(Some(ro_tip));
-        prefs_btn.set_tooltip_text(Some(ro_tip));
-    } else {
-        reload_btn.set_tooltip_text(Some(tr(
-            loc,
-            "热重载运行中的 Fcitx5 守护进程，或在未启动时安全拉起",
-            "Reload running Fcitx5 configuration or start daemon safely",
-        )));
-        prefs_btn.set_tooltip_text(Some(tr(
-            loc,
-            "启动系统原生 Fcitx5 图形配置工具",
-            "Launch native Fcitx5 configuration tool",
-        )));
-    }
-
-    actions.append(&status_badge);
-    actions.append(&refresh_btn);
-    actions.append(&reload_btn);
-    actions.append(&prefs_btn);
-
-    // ========================================================================
-    // Tier 1: Live Daemon Status Strip + 2-Column Beginner Bundle Tiles
-    // ========================================================================
-    let hero_strip = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-    hero_strip.add_css_class("nd-inset");
-    hero_strip.set_hexpand(true);
-    hero_strip.set_valign(gtk4::Align::Center);
-
-    let hero_icon = safe_icon(Some("input-keyboard-symbolic"), "emblem-system-symbolic");
-    hero_icon.set_pixel_size(24);
-    hero_icon.add_css_class("nd-nav-icon");
-    hero_icon.set_valign(gtk4::Align::Center);
-
-    let hero_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-    hero_col.set_hexpand(true);
-
-    let hero_primary_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let hero_title = gtk4::Label::new(Some(tr(loc, "当前方案组与默认引擎", "Active Group & Default IM")));
-    hero_title.add_css_class("nd-row-title");
-    let hero_group_val = gtk4::Label::new(Some(tr(loc, "探测中…", "Probing…")));
-    hero_group_val.add_css_class("nd-caption");
-    hero_group_val.add_css_class("nd-user-content");
-    configure_ellipsize(&hero_group_val, 36);
-    hero_primary_row.append(&hero_title);
-    hero_primary_row.append(&hero_group_val);
-
-    let hero_pkg_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let hero_pkg_caption = gtk4::Label::new(Some(tr(loc, "核心组件：", "Core Runtime:")));
-    hero_pkg_caption.add_css_class("nd-caption");
-    let hero_pkg_badges = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-    hero_pkg_row.append(&hero_pkg_caption);
-    hero_pkg_row.append(&hero_pkg_badges);
-
-    hero_col.append(&hero_primary_row);
-    hero_col.append(&hero_pkg_row);
-    hero_strip.append(&hero_icon);
-    hero_strip.append(&hero_col);
-    body.append(&hero_strip);
-
-    // 2-Column 1-Click Beginner Bundles
-    let bundle_grid = build_tile_grid(2);
-
-    let build_bundle_tile = |is_rime: bool| -> (gtk4::Box, gtk4::Label, gtk4::Button) {
-        let tile = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-        tile.add_css_class("nd-tile");
-        tile.set_hexpand(true);
-
-        let hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        let title_lbl = gtk4::Label::new(Some(if is_rime {
-            tr(loc, "中州韵定制方案", "Rime Engine Bundle")
-        } else {
-            tr(loc, "中文拼音标准方案", "Chinese Pinyin Bundle")
-        }));
-        title_lbl.add_css_class("nd-row-title");
-        title_lbl.set_halign(gtk4::Align::Start);
-        title_lbl.set_hexpand(true);
-        configure_ellipsize(&title_lbl, 24);
-
-        let tag_lbl = gtk4::Label::new(Some(if is_rime {
-            "rime"
-        } else {
-            tr(loc, "推荐", "Recommended")
-        }));
-        tag_lbl.add_css_class("nd-badge");
-        if is_rime {
-            tag_lbl.add_css_class("nd-user-content");
-        } else {
-            tag_lbl.add_css_class("nd-badge-accent");
-        }
-
-        let state_lbl = gtk4::Label::new(Some(tr(loc, "检测中", "Checking")));
-        state_lbl.add_css_class("nd-badge");
-
-        hdr.append(&title_lbl);
-        hdr.append(&tag_lbl);
-        hdr.append(&state_lbl);
-
-        let desc_lbl = gtk4::Label::new(Some(if is_rime {
-            tr(
-                loc,
-                "安装中州韵引擎与明月拼音词库，支持高度自定义码表与方案，自动配置 Wayland 集成。",
-                "Installs Rime engine and Luna Pinyin schema with full keyboard fallback and Wayland integration.",
-            )
-        } else {
-            tr(
-                loc,
-                "安装官方中文拼音附加组件与维基词库，开箱即用支持云拼音、表情候选与 Wayland 协议。",
-                "Installs official Chinese Pinyin addons and zhwiki lexicon with ready-to-type Wayland defaults.",
-            )
-        }));
-        desc_lbl.add_css_class("nd-caption");
-        desc_lbl.set_halign(gtk4::Align::Start);
-        desc_lbl.set_xalign(0.0);
-        desc_lbl.set_wrap(true);
-
-        let pkgs_lbl = gtk4::Label::new(Some(&if is_rime {
-            Fcitx5BundlePreset::ChineseRime.packages().join(" · ")
-        } else {
-            Fcitx5BundlePreset::ChinesePinyin.packages().join(" · ")
-        }));
-        pkgs_lbl.add_css_class("nd-caption");
-        pkgs_lbl.add_css_class("nd-user-content");
-        pkgs_lbl.set_halign(gtk4::Align::Start);
-        pkgs_lbl.set_xalign(0.0);
-        pkgs_lbl.set_wrap(true);
-
-        let cta = gtk4::Button::with_label(bundle_cta_label(false, is_rime, loc));
-        cta.add_css_class(if is_rime { "nd-pill-btn" } else { "nd-action-primary" });
-        cta.set_halign(gtk4::Align::Start);
-        cta.set_sensitive(false);
-        if ro {
-            cta.set_tooltip_text(Some(ro_tip));
-        }
-        set_pointer(&cta);
-
-        tile.append(&hdr);
-        tile.append(&desc_lbl);
-        tile.append(&pkgs_lbl);
-        tile.append(&cta);
-        (tile, state_lbl, cta)
-    };
-
-    let (pinyin_tile, pinyin_tile_badge, pinyin_tile_btn) = build_bundle_tile(false);
-    let (rime_tile, rime_tile_badge, rime_tile_btn) = build_bundle_tile(true);
-    append_tile_to_grid(&bundle_grid, &pinyin_tile, 220);
-    append_tile_to_grid(&bundle_grid, &rime_tile, 220);
-    body.append(&bundle_grid);
-
-    // Inline hint when Fcitx5 is not installed yet
-    let tier2_missing_hint = gtk4::Label::new(Some(tr(
-        loc,
-        "完成上方一键安装后可微调以下参数。",
-        "Fine-grained settings below unlock after installing Fcitx5 above.",
-    )));
-    tier2_missing_hint.add_css_class("nd-caption");
-    tier2_missing_hint.set_halign(gtk4::Align::Start);
-    tier2_missing_hint.set_visible(false);
-    body.append(&tier2_missing_hint);
-
-    let updating_ui = Rc::new(Cell::new(false));
-    let busy = Rc::new(Cell::new(false));
-    let current_state: Rc<RefCell<Option<Fcitx5FullState>>> = Rc::new(RefCell::new(None));
-    let core_state = Rc::new(RefCell::new(Fcitx5CoreConfig::default()));
-    let ui_state = Rc::new(RefCell::new(Fcitx5UiConfig::default()));
-    let pinyin_state = Rc::new(RefCell::new(Fcitx5PinyinConfig::default()));
-    let theme_options: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
-    let add_im_candidates: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
-    let refresh_hook: RefreshHook = Rc::new(RefCell::new(None));
-
-    // ========================================================================
-    // Tier 2 Container (Sections 1..5)
-    // ========================================================================
+) -> Tier2Widgets {
     let tier2_box = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
     tier2_box.set_hexpand(true);
 
@@ -290,11 +112,13 @@ pub(in crate::domains::display_input) fn build_fcitx5_studio_card(
         (TriggerHotkeyChoice::AltShiftL, "Alt+Shift", None),
     ];
     let hotkey_seg = {
-        let core_c = Rc::clone(&core_state);
-        let hk_custom_c = hotkey_custom_badge.clone();
+        let core_c = Rc::clone(core_state);
+        let hk_custom_w = hotkey_custom_badge.downgrade();
         build_segmented(&hotkey_opts, TriggerHotkeyChoice::CtrlSpace, move |choice| {
             core_c.borrow_mut().trigger_keys = vec![choice.as_fcitx_key().to_string()];
-            hk_custom_c.set_visible(false);
+            if let Some(b) = hk_custom_w.upgrade() {
+                b.set_visible(false);
+            }
         })
     };
     hotkey_row.trailing.append(&hotkey_seg.container);
@@ -336,7 +160,7 @@ pub(in crate::domains::display_input) fn build_fcitx5_studio_card(
         ),
     ];
     let share_seg = {
-        let core_c = Rc::clone(&core_state);
+        let core_c = Rc::clone(core_state);
         build_segmented(&share_opts, Fcitx5ShareInputState::Program, move |share| {
             core_c.borrow_mut().share_input_state = share;
         })
@@ -437,7 +261,7 @@ pub(in crate::domains::display_input) fn build_fcitx5_studio_card(
         (true, tr(loc, "竖排", "Vertical"), None),
     ];
     let orient_seg = {
-        let ui_c = Rc::clone(&ui_state);
+        let ui_c = Rc::clone(ui_state);
         build_segmented(&orient_opts, false, move |vert| {
             ui_c.borrow_mut().vertical_candidate_list = vert;
         })
@@ -604,7 +428,7 @@ pub(in crate::domains::display_input) fn build_fcitx5_studio_card(
         ),
     ];
     let cloud_backend_seg = {
-        let py_c = Rc::clone(&pinyin_state);
+        let py_c = Rc::clone(pinyin_state);
         build_segmented(&backend_opts, CloudBackendChoice::Baidu, move |b| {
             py_c.borrow_mut().cloud_backend = b.as_fcitx_value().to_string();
         })
@@ -741,21 +565,35 @@ pub(in crate::domains::display_input) fn build_fcitx5_studio_card(
     tier2_box.append(&diag_list);
     body.append(&tier2_box);
 
-
-    let ui = Fcitx5Ui {
-        card, status_badge, refresh_btn, reload_btn, prefs_btn, hero_group_val, hero_pkg_badges,
-        pinyin_tile_badge, pinyin_tile_btn, rime_tile_badge, rime_tile_btn, tier2_missing_hint,
-        ims_rows_box, add_im_dd, add_im_btn, hotkey_custom_badge, hotkey_seg, share_seg,
-        preedit_sw, focus_info_sw, active_default_sw, save_core_btn, orient_seg, page_size_spin,
-        follow_theme_sw, theme_dd, per_dpi_sw, frac_scale_sw, tray_text_sw, save_ui_btn,
-        pinyin_missing_list, pinyin_list, cloud_sw, cloud_backend_seg, fuzzy_sw, emoji_sw,
-        predict_sw, save_pinyin_btn, wayland_proto_badge, env_vars_val, electron_sw,
-        updating_ui, busy, current_state, core_state, ui_state, pinyin_state, theme_options,
-        add_im_candidates, refresh_hook, ro,
-    };
-    let trigger_probe = wire_snapshot_and_probe(&ui, runtime, coord, loc);
-    wire_tier1_actions(&ui, &trigger_probe, runtime, coord, loc);
-    wire_tier2_actions(&ui, runtime, coord, loc);
-    trigger_probe();
-    ui.card
+    Tier2Widgets {
+        ims_rows_box,
+        add_im_dd,
+        add_im_btn,
+        hotkey_custom_badge,
+        hotkey_seg,
+        share_seg,
+        preedit_sw,
+        focus_info_sw,
+        active_default_sw,
+        save_core_btn,
+        orient_seg,
+        page_size_spin,
+        follow_theme_sw,
+        theme_dd,
+        per_dpi_sw,
+        frac_scale_sw,
+        tray_text_sw,
+        save_ui_btn,
+        pinyin_missing_list,
+        pinyin_list,
+        cloud_sw,
+        cloud_backend_seg,
+        fuzzy_sw,
+        emoji_sw,
+        predict_sw,
+        save_pinyin_btn,
+        wayland_proto_badge,
+        env_vars_val,
+        electron_sw,
+    }
 }

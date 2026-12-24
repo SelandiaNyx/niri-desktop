@@ -6,7 +6,7 @@
 //!   - Active-mode indicator badge and 1-click **"Restore Previous / 恢复先前状态"** Undo button.
 //!   - Pure single-language (`zh_CN` / `en_US`) status/toast formatters and unit tests.
 //! - **Does NOT own**:
-//!   - Machine overview (`hero_overview.rs`), health/pacnew strips (`auto_fixes.rs`), or
+//!   - Machine overview (`hero_overview/`), health/pacnew strips (`auto_fixes/`), or
 //!     quick-control tiles / launchpad (`quick_tiles.rs`).
 //!   - Privileged `/etc` writes or `sudo` operations (100% user-space IPC + atomic state files).
 //! - **Fault-isolation & safety boundaries**:
