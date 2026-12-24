@@ -13,6 +13,43 @@ use crate::fit::{FitDisplayOptions, compute_draw_rect};
 use crate::image_decode::DecodedImage;
 use crate::mpv_player::MpvPlayer;
 
+/// Maximum dimension supported for a static wallpaper RGBA8 GPU upload.
+const MAX_UPLOAD_DIMENSION: u32 = 16_384;
+/// Maximum total pixel count supported for a static wallpaper RGBA8 GPU upload (~256 MiB RGBA8).
+const MAX_UPLOAD_PIXELS: usize = 64 * 1024 * 1024;
+/// Maximum edge length accepted by `sample_curr_target_rgba`.
+const MAX_SAMPLE_DIMENSION: i32 = 1024;
+
+/// Validate that `(width, height)` and `byte_len` describe a non-empty, bounded, tightly-packed
+/// `RGBA8` buffer before calling `glTexImage2D`.
+pub(crate) fn is_valid_rgba_image(width: u32, height: u32, byte_len: usize) -> bool {
+    if width == 0
+        || height == 0
+        || width > MAX_UPLOAD_DIMENSION
+        || height > MAX_UPLOAD_DIMENSION
+    {
+        return false;
+    }
+    let (Ok(w), Ok(h)) = (usize::try_from(width), usize::try_from(height)) else {
+        return false;
+    };
+    w.checked_mul(h)
+        .filter(|&px| px <= MAX_UPLOAD_PIXELS)
+        .and_then(|px| px.checked_mul(4))
+        == Some(byte_len)
+}
+
+/// Compute the bounded byte length (`dst_w * dst_h * 4`) for `glReadPixels` color sampling.
+pub(crate) fn checked_sample_rgba_len(dst_w: i32, dst_h: i32) -> Option<usize> {
+    if dst_w <= 0 || dst_h <= 0 || dst_w > MAX_SAMPLE_DIMENSION || dst_h > MAX_SAMPLE_DIMENSION {
+        return None;
+    }
+    let (Ok(w), Ok(h)) = (usize::try_from(dst_w), usize::try_from(dst_h)) else {
+        return None;
+    };
+    w.checked_mul(h)?.checked_mul(4)
+}
+
 /// Per-output Wayland EGL surface + ping-pong FBO crossfade compositor.
 pub struct OutputSurfaceRenderer {
     wl_egl_window: *mut egl::wl_egl_window,
@@ -71,12 +108,30 @@ impl OutputSurfaceRenderer {
         }
 
         // SAFETY: `egl_surface` was just created on `egl.display`.
-        unsafe { egl.make_current(egl_surface)? };
+        if let Err(err) = unsafe { egl.make_current(egl_surface) } {
+            // SAFETY: Roll back partial EGLSurface and `wl_egl_window` before returning.
+            unsafe {
+                let _ = egl::eglDestroySurface(egl.display, egl_surface);
+                egl::wl_egl_window_destroy(wl_egl_window);
+            }
+            return Err(err);
+        }
 
         // SAFETY: EGL context is now current. Allocate only `curr_target` initially; `prev_target`
         // is allocated lazily only during an active crossfade and released immediately afterwards
         // (saving a full 4K 32 MiB offscreen FBO in steady state).
-        let curr_target = unsafe { Some(RenderTarget::create(w, h)?) };
+        let curr_target = match unsafe { RenderTarget::create(w, h) } {
+            Ok(target) => Some(target),
+            Err(err) => {
+                egl.release_current();
+                // SAFETY: Context was released above; destroy partially initialized handles.
+                unsafe {
+                    let _ = egl::eglDestroySurface(egl.display, egl_surface);
+                    egl::wl_egl_window_destroy(wl_egl_window);
+                }
+                return Err(err);
+            }
+        };
 
         Ok(Self {
             wl_egl_window,
@@ -207,6 +262,13 @@ impl OutputSurfaceRenderer {
         egl: &mut EglState,
         image: &DecodedImage,
     ) -> Result<(), RenderError> {
+        if !is_valid_rgba_image(image.width, image.height, image.rgba.len()) {
+            return Err(RenderError::InvalidImageBuffer {
+                width: image.width,
+                height: image.height,
+                bytes: image.rgba.len(),
+            });
+        }
         // SAFETY: `self.egl_surface` is a valid EGLSurface owned by `self`.
         unsafe { egl.make_current(self.egl_surface)? };
         if let Some(old) = self.static_texture.take() {
@@ -217,6 +279,9 @@ impl OutputSurfaceRenderer {
         let tex = unsafe {
             let mut tex = 0_u32;
             gles::glGenTextures(1, &mut tex);
+            if tex == 0 {
+                return Err(RenderError::FramebufferIncomplete { status: 0 });
+            }
             gles::glBindTexture(gles::GL_TEXTURE_2D, tex);
             gles::glPixelStorei(gles::GL_UNPACK_ALIGNMENT, 1);
             gles::glTexParameteri(
@@ -359,7 +424,8 @@ impl OutputSurfaceRenderer {
         dst_w: i32,
         dst_h: i32,
     ) -> Option<Vec<u8>> {
-        if !self.has_curr_frame || dst_w <= 0 || dst_h <= 0 {
+        let byte_len = checked_sample_rgba_len(dst_w, dst_h)?;
+        if !self.has_curr_frame {
             return None;
         }
         let curr_fbo = self.curr_target.as_ref()?.fbo;
@@ -386,7 +452,7 @@ impl OutputSurfaceRenderer {
             );
             gles::glBindFramebuffer(gles::GL_READ_FRAMEBUFFER, scratch.fbo);
             gles::glPixelStorei(gles::GL_PACK_ALIGNMENT, 1);
-            let mut buf = vec![0_u8; (dst_w as usize) * (dst_h as usize) * 4];
+            let mut buf = vec![0_u8; byte_len];
             gles::glReadPixels(
                 0,
                 0,
@@ -425,9 +491,15 @@ impl OutputSurfaceRenderer {
 
             let prev_tex = self.prev_target.as_ref().map(|t| t.tex).unwrap_or(0);
             let curr_tex = self.curr_target.as_ref().map(|t| t.tex).unwrap_or(0);
+            let textures_valid = match (self.has_prev_frame, self.has_curr_frame) {
+                (true, true) => prev_tex != 0 && curr_tex != 0,
+                (true, false) => prev_tex != 0,
+                (false, true) => curr_tex != 0,
+                (false, false) => false,
+            };
 
             if let Some(ref progs) = egl.programs
-                && (self.has_curr_frame || self.has_prev_frame)
+                && textures_valid
             {
                 let (tex_a, tex_b, effective_mix) = match (self.has_prev_frame, self.has_curr_frame)
                 {
@@ -505,5 +577,30 @@ impl OutputSurfaceRenderer {
             }
             self.wl_egl_window = ptr::null_mut();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_rgba_upload_dimensions_and_byte_length() {
+        assert!(is_valid_rgba_image(1, 1, 4));
+        assert!(is_valid_rgba_image(3840, 2160, 3840 * 2160 * 4));
+        assert!(!is_valid_rgba_image(0, 10, 0));
+        assert!(!is_valid_rgba_image(10, 0, 0));
+        assert!(!is_valid_rgba_image(16_385, 1, 16_385 * 4));
+        assert!(!is_valid_rgba_image(16_384, 16_384, 16_384 * 16_384 * 4));
+        assert!(!is_valid_rgba_image(2, 2, 15));
+    }
+
+    #[test]
+    fn validates_sample_readback_dimensions() {
+        assert_eq!(checked_sample_rgba_len(64, 36), Some(64 * 36 * 4));
+        assert_eq!(checked_sample_rgba_len(1024, 1024), Some(1024 * 1024 * 4));
+        assert_eq!(checked_sample_rgba_len(0, 36), None);
+        assert_eq!(checked_sample_rgba_len(64, -1), None);
+        assert_eq!(checked_sample_rgba_len(1025, 36), None);
     }
 }

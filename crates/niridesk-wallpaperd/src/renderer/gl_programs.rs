@@ -92,6 +92,13 @@ pub enum RenderError {
 
     #[error("GLES framebuffer incomplete (status 0x{status:04x})")]
     FramebufferIncomplete { status: u32 },
+
+    #[error("invalid RGBA8 image buffer ({width}x{height}, {bytes} bytes)")]
+    InvalidImageBuffer {
+        width: u32,
+        height: u32,
+        bytes: usize,
+    },
 }
 
 pub(super) fn egl_err(op: &'static str) -> RenderError {
@@ -126,7 +133,13 @@ impl SharedGlPrograms {
             gles::glGenVertexArrays(1, &mut vao);
 
             let crossfade_prog =
-                link_program(FULLSCREEN_VERTEX_SHADER, CROSSFADE_FRAGMENT_SHADER)?;
+                match link_program(FULLSCREEN_VERTEX_SHADER, CROSSFADE_FRAGMENT_SHADER) {
+                    Ok(prog) => prog,
+                    Err(err) => {
+                        gles::glDeleteVertexArrays(1, &vao);
+                        return Err(err);
+                    }
+                };
             let image_prog = match link_program(FULLSCREEN_VERTEX_SHADER, IMAGE_FIT_FRAGMENT_SHADER)
             {
                 Ok(prog) => prog,
@@ -197,6 +210,12 @@ unsafe fn compile_shader(stage_type: gles::GLenum, stage: &'static str, src: &st
     // SAFETY: Caller guarantees active GLES context.
     unsafe {
         let shader = gles::glCreateShader(stage_type);
+        if shader == 0 {
+            return Err(RenderError::ShaderCompile {
+                stage,
+                log: "glCreateShader returned 0".to_string(),
+            });
+        }
         let ptrs = [c_src.as_ptr()];
         gles::glShaderSource(shader, 1, ptrs.as_ptr(), ptr::null());
         gles::glCompileShader(shader);
@@ -242,6 +261,13 @@ unsafe fn link_program(vs_src: &str, fs_src: &str) -> Result<GLuint, RenderError
         };
 
         let prog = gles::glCreateProgram();
+        if prog == 0 {
+            gles::glDeleteShader(vs);
+            gles::glDeleteShader(fs);
+            return Err(RenderError::ProgramLink {
+                log: "glCreateProgram returned 0".to_string(),
+            });
+        }
         gles::glAttachShader(prog, vs);
         gles::glAttachShader(prog, fs);
         gles::glLinkProgram(prog);

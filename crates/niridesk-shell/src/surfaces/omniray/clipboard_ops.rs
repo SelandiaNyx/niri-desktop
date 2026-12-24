@@ -115,39 +115,48 @@ pub(crate) fn format_json_pretty(raw: &str) -> Option<String> {
     serde_json::to_string_pretty(&value).ok()
 }
 
-/// Launch a validated `http://` or `https://` URL detached via `xdg-open --` (falling back
-/// to `gio open --`) off the GTK main thread. Silently ignores any non-`http(s)` input.
+/// Build ordered detached URL open attempts (`gio open` first, falling back to `xdg-open`),
+/// always placing `--` immediately before `safe_url`.
+pub(crate) fn build_open_url_attempts(safe_url: &str) -> [(&'static str, Vec<String>); 2] {
+    [
+        ("gio", vec!["open".into(), "--".into(), safe_url.into()]),
+        ("xdg-open", vec!["--".into(), safe_url.into()]),
+    ]
+}
+
+/// Launch a validated `http://` or `https://` URL detached via `gio open --` (falling back
+/// to `xdg-open --`) on a dedicated reaper thread so long-lived browsers never pin a GLib
+/// `GTask` thread-pool slot. Silently ignores any non-`http(s)` input.
 pub(crate) fn open_http_url_detached(raw_url: String) {
     let Some(safe_url) = extract_safe_http_url(&raw_url) else {
         return;
     };
-    gio::spawn_blocking(move || {
-        let try_xdg = Command::new("xdg-open")
-            .arg("--")
-            .arg(&safe_url)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        match try_xdg {
-            Ok(mut child) => {
-                let _ = child.wait();
-            }
-            Err(_) => {
-                if let Ok(mut child) = Command::new("gio")
-                    .arg("open")
-                    .arg("--")
-                    .arg(&safe_url)
+    let _ = std::thread::Builder::new()
+        .name("niridesk-url-reap".to_string())
+        .spawn(move || {
+            use std::os::unix::process::CommandExt;
+
+            for (bin, args) in build_open_url_attempts(&safe_url) {
+                let mut cmd = Command::new(bin);
+                cmd.args(&args)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
+                    .stderr(Stdio::null());
+                // SAFETY: `libc::setsid()` is async-signal-safe and detaches the launched browser
+                // handler into its own session so restarting `niridesk-shell` never signals it.
+                unsafe {
+                    cmd.pre_exec(|| {
+                        let _ = libc::setsid();
+                        Ok(())
+                    });
+                }
+                if let Ok(mut child) = cmd.spawn()
+                    && child.wait().is_ok_and(|st| st.success())
                 {
-                    let _ = child.wait();
+                    break;
                 }
             }
-        }
-    });
+        });
 }
 
 /// Run offline Tesseract OCR on in-memory image bytes with strict sandboxing:
@@ -736,5 +745,15 @@ mod tests {
         assert_eq!(truncate_utf8_boundary(sample, 4), "空");
         assert_eq!(truncate_utf8_boundary(sample, 3), "空");
         assert_eq!(truncate_utf8_boundary(sample, 2), "");
+    }
+
+    #[test]
+    fn build_open_url_attempts_prefers_gio_and_separates_url_with_double_dash() {
+        let url = "https://example.org/docs?a=1";
+        let attempts = build_open_url_attempts(url);
+        assert_eq!(attempts[0].0, "gio");
+        assert_eq!(attempts[0].1, vec!["open", "--", url]);
+        assert_eq!(attempts[1].0, "xdg-open");
+        assert_eq!(attempts[1].1, vec!["--", url]);
     }
 }

@@ -122,6 +122,33 @@ OPTIONS:
     );
 }
 
+fn create_private_selftest_png_path() -> Result<(PathBuf, PathBuf), String> {
+    use std::fs::DirBuilder;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    // SAFETY: `geteuid` has no preconditions and always succeeds.
+    let euid = unsafe { libc::geteuid() };
+    let base = env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|dir| {
+            std::fs::symlink_metadata(dir)
+                .map(|m| m.is_dir() && m.uid() == euid && (m.mode() & 0o077) == 0)
+                .unwrap_or(false)
+        })
+        .unwrap_or_else(env::temp_dir);
+
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let stage_dir = base.join(format!("niridesk-wallpaperd-st-{}-{seq}", std::process::id()));
+    DirBuilder::new()
+        .mode(0o700)
+        .create(&stage_dir)
+        .map_err(|e| format!("failed to create private self-test dir: {e}"))?;
+    let png_path = stage_dir.join("probe.png");
+    Ok((stage_dir, png_path))
+}
+
 fn run_self_test() -> Result<(), String> {
     // 1. Dynamic library & symbol table verification (`libmpv`, `libEGL`, `libGLESv2`, `libwayland-egl`, `gdk-pixbuf`)
     let sym = probe_runtime_symbols()?;
@@ -130,17 +157,29 @@ fn run_self_test() -> Result<(), String> {
     verify_headless_mpv_lifecycle().map_err(|e| format!("headless libmpv lifecycle failed: {e}"))?;
 
     // 3. Static image decode check via `libgdk_pixbuf-2.0` (headless PNG -> RGBA8)
-    let tmp_png = env::temp_dir().join(format!(
-        "niridesk-wallpaperd-selftest-{}.png",
-        std::process::id()
-    ));
-    std::fs::write(&tmp_png, build_test_png_2x2())
-        .map_err(|e| format!("failed to write temp PNG: {e}"))?;
-    let decoded = decode_static_image(&tmp_png).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp_png);
-        format!("static image decode failed: {e}")
-    })?;
+    let (stage_dir, tmp_png) = create_private_selftest_png_path()?;
+    let decoded = (|| -> Result<_, String> {
+        use std::fs::OpenOptions;
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .mode(0o600)
+            .open(&tmp_png)
+            .map_err(|e| format!("failed to create temp PNG: {e}"))?;
+        file.write_all(&build_test_png_2x2())
+            .map_err(|e| format!("failed to write temp PNG: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("failed to sync temp PNG: {e}"))?;
+        drop(file);
+        decode_static_image(&tmp_png).map_err(|e| format!("static image decode failed: {e}"))
+    })();
     let _ = std::fs::remove_file(&tmp_png);
+    let _ = std::fs::remove_dir(&stage_dir);
+    let decoded = decoded?;
     if decoded.width != 2 || decoded.height != 2 || decoded.rgba.len() != 16 {
         return Err(format!(
             "unexpected decoded PNG geometry {}x{} ({} bytes)",

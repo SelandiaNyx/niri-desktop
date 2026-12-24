@@ -505,15 +505,42 @@ pub(super) fn read_proc_dmabuf_metrics() -> (usize, f64) {
 }
 
 fn write_report_atomic(path: &Path, json: &str) -> Result<(), String> {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)
             .map_err(|err| format!("failed to create '{}': {err}", parent.display()))?;
     }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    fs::write(&tmp, json)
-        .map_err(|err| format!("failed to write '{}': {err}", tmp.display()))?;
-    fs::rename(&tmp, path)
-        .map_err(|err| format!("failed to rename '{}' -> '{}': {err}", tmp.display(), path.display()))
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(json.as_bytes())?;
+        file.sync_all()
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("failed to write '{}': {err}", tmp.display()));
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!(
+            "failed to rename '{}' -> '{}': {err}",
+            tmp.display(),
+            path.display()
+        ));
+    }
+    Ok(())
 }

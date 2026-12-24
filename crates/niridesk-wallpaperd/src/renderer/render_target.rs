@@ -25,6 +25,9 @@ impl RenderTarget {
         unsafe {
             let mut tex = 0_u32;
             gles::glGenTextures(1, &mut tex);
+            if tex == 0 {
+                return Err(RenderError::FramebufferIncomplete { status: 0 });
+            }
             gles::glBindTexture(gles::GL_TEXTURE_2D, tex);
             gles::glTexParameteri(gles::GL_TEXTURE_2D, gles::GL_TEXTURE_MIN_FILTER, gles::GL_LINEAR);
             gles::glTexParameteri(gles::GL_TEXTURE_2D, gles::GL_TEXTURE_MAG_FILTER, gles::GL_LINEAR);
@@ -53,6 +56,10 @@ impl RenderTarget {
 
             let mut fbo = 0_u32;
             gles::glGenFramebuffers(1, &mut fbo);
+            if fbo == 0 {
+                gles::glDeleteTextures(1, &tex);
+                return Err(RenderError::FramebufferIncomplete { status: 0 });
+            }
             gles::glBindFramebuffer(gles::GL_FRAMEBUFFER, fbo);
             gles::glFramebufferTexture2D(
                 gles::GL_FRAMEBUFFER,

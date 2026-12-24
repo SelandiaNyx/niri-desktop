@@ -20,6 +20,8 @@ pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "webm", "mkv", "mov", "m4v", "avi
 
 /// Maximum decoded image pixel count guard (~64 megapixels = 256 MiB RGBA8).
 const MAX_DECODED_PIXELS: usize = 64 * 1024 * 1024;
+/// Maximum compressed wallpaper image file size accepted before invoking `gdk-pixbuf` (64 MiB).
+const MAX_COMPRESSED_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -35,6 +37,13 @@ pub enum ImageDecodeError {
 
     #[error("image file does not exist: {0}")]
     NotFound(String),
+
+    #[error("image file '{path}' exceeds max compressed size ({bytes} > {max_bytes} bytes)")]
+    FileTooLarge {
+        path: String,
+        bytes: u64,
+        max_bytes: u64,
+    },
 
     #[error("gdk-pixbuf failed to decode '{path}': {reason}")]
     DecodeFailed { path: String, reason: String },
@@ -78,9 +87,30 @@ pub fn classify_media_path(path: &Path) -> MediaKind {
     MediaKind::Video
 }
 
+/// Open a regular file with `O_NONBLOCK` and verify `metadata.is_file()` on the open fd so
+/// directories/FIFOs/device nodes can never block. Intentionally omits `O_NOFOLLOW` so user
+/// wallpaper symlinks continue to decode seamlessly.
+fn open_regular_nonblocking(path: &Path) -> std::io::Result<(std::fs::File, u64)> {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path is not a regular file",
+        ));
+    }
+    Ok((file, meta.len()))
+}
+
 fn read_magic_header(path: &Path) -> std::io::Result<[u8; 16]> {
     use std::io::Read;
-    let mut file = std::fs::File::open(path)?;
+    let (mut file, _) = open_regular_nonblocking(path)?;
     let mut buf = [0_u8; 16];
     let n = file.read(&mut buf)?;
     if n < 4 {
@@ -90,6 +120,46 @@ fn read_magic_header(path: &Path) -> std::io::Result<[u8; 16]> {
         ));
     }
     Ok(buf)
+}
+
+/// Fast decompression-bomb preflight on PNG/GIF/WebP-VP8X headers before `gdk-pixbuf` allocates
+/// full pixel buffers. Returns `Err((w, h))` when header dimensions are zero or exceed
+/// [`MAX_DECODED_PIXELS`].
+fn precheck_header_dimensions(header: &[u8]) -> Result<(), (i32, i32)> {
+    let check_u64 = |w: u64, h: u64| -> Result<(), (i32, i32)> {
+        if w == 0 || h == 0 || w.saturating_mul(h) > MAX_DECODED_PIXELS as u64 {
+            return Err((
+                w.min(i32::MAX as u64) as i32,
+                h.min(i32::MAX as u64) as i32,
+            ));
+        }
+        Ok(())
+    };
+    // PNG IHDR chunk: 8-byte signature + 4-byte length + "IHDR" + 4-byte BE width + 4-byte BE height.
+    if header.len() >= 24
+        && header.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a])
+        && &header[12..16] == b"IHDR"
+    {
+        let w = u32::from_be_bytes([header[16], header[17], header[18], header[19]]) as u64;
+        let h = u32::from_be_bytes([header[20], header[21], header[22], header[23]]) as u64;
+        return check_u64(w, h);
+    }
+    // GIF87a / GIF89a logical screen descriptor: LE u16 width/height at offsets 6..10.
+    if header.len() >= 10 && (header.starts_with(b"GIF87a") || header.starts_with(b"GIF89a")) {
+        let w = u16::from_le_bytes([header[6], header[7]]) as u64;
+        let h = u16::from_le_bytes([header[8], header[9]]) as u64;
+        return check_u64(w, h);
+    }
+    // WebP extended header (VP8X): 24-bit LE (canvas_w - 1) at 24..27, (canvas_h - 1) at 27..30.
+    if header.len() >= 30
+        && &header[0..4] == b"RIFF"
+        && &header[8..16] == b"WEBPVP8X"
+    {
+        let w = (u32::from_le_bytes([header[24], header[25], header[26], 0]) + 1) as u64;
+        let h = (u32::from_le_bytes([header[27], header[28], header[29], 0]) + 1) as u64;
+        return check_u64(w, h);
+    }
+    Ok(())
 }
 
 fn looks_like_image_magic(buf: &[u8; 16]) -> bool {
@@ -120,8 +190,35 @@ fn looks_like_image_magic(buf: &[u8; 16]) -> bool {
 ///
 /// Uses `libgdk_pixbuf-2.0` directly without requiring GTK4 initialization or a display server.
 pub fn decode_static_image(path: &Path) -> Result<DecodedImage, ImageDecodeError> {
-    if !path.is_file() {
-        return Err(ImageDecodeError::NotFound(path.display().to_string()));
+    use std::io::Read;
+    let (mut file, file_len) = match open_regular_nonblocking(path) {
+        Ok(ok) => ok,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ImageDecodeError::NotFound(path.display().to_string()));
+        }
+        Err(err) => {
+            return Err(ImageDecodeError::DecodeFailed {
+                path: path.display().to_string(),
+                reason: err.to_string(),
+            });
+        }
+    };
+    if file_len > MAX_COMPRESSED_IMAGE_BYTES {
+        return Err(ImageDecodeError::FileTooLarge {
+            path: path.display().to_string(),
+            bytes: file_len,
+            max_bytes: MAX_COMPRESSED_IMAGE_BYTES,
+        });
+    }
+    let mut header = [0_u8; 32];
+    let n = file.read(&mut header).unwrap_or(0);
+    if let Err((w, h)) = precheck_header_dimensions(&header[..n]) {
+        return Err(ImageDecodeError::UnsupportedFormat {
+            width: w,
+            height: h,
+            channels: 0,
+            bits_per_sample: 0,
+        });
     }
     let c_path =
         CString::new(path.as_os_str().as_bytes()).map_err(|_| ImageDecodeError::InvalidPath)?;
@@ -353,5 +450,46 @@ mod tests {
         assert_eq!(decoded.rgba.len(), 16);
         assert_eq!(&decoded.rgba[0..4], &[0x39, 0xc5, 0xbb, 0xff]);
         assert_eq!(&decoded.rgba[4..8], &[0xff, 0x00, 0x88, 0xff]);
+    }
+
+    #[test]
+    fn decode_static_image_rejects_directories_and_png_ihdr_bombs_before_pixbuf() {
+        let dir = std::env::temp_dir().join(format!(
+            "niridesk-wallpaperd-dir-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert!(matches!(
+            decode_static_image(&dir),
+            Err(ImageDecodeError::DecodeFailed { .. })
+        ));
+
+        // Synthetic PNG header claiming 16384x16384 (268 MP > 64 MP limit).
+        let mut bomb = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        bomb.extend_from_slice(&13_u32.to_be_bytes());
+        bomb.extend_from_slice(b"IHDR");
+        bomb.extend_from_slice(&16_384_u32.to_be_bytes());
+        bomb.extend_from_slice(&16_384_u32.to_be_bytes());
+        bomb.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let bomb_path = dir.join("bomb.png");
+        std::fs::write(&bomb_path, &bomb).unwrap();
+        assert!(matches!(
+            decode_static_image(&bomb_path),
+            Err(ImageDecodeError::UnsupportedFormat {
+                width: 16_384,
+                height: 16_384,
+                ..
+            })
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classify_media_path_does_not_block_on_directory() {
+        let dir = std::env::temp_dir();
+        assert_eq!(classify_media_path(&dir), MediaKind::Video);
     }
 }

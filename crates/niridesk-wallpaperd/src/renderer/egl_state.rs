@@ -34,6 +34,29 @@ impl EglState {
                 h
             }
         };
+        struct DlHandleGuard(*mut c_void);
+        impl DlHandleGuard {
+            fn as_ptr(&self) -> *mut c_void {
+                self.0
+            }
+            fn into_raw(mut self) -> *mut c_void {
+                let h = self.0;
+                self.0 = ptr::null_mut();
+                h
+            }
+        }
+        impl Drop for DlHandleGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: `self.0` is an owned handle returned by `libc::dlopen` above.
+                    unsafe {
+                        let _ = libc::dlclose(self.0);
+                    }
+                    self.0 = ptr::null_mut();
+                }
+            }
+        }
+        let gles_dl_guard = DlHandleGuard(gles_dl_handle);
 
         // SAFETY: `wl_display_ptr` is valid per caller contract.
         let mut display = unsafe {
@@ -57,6 +80,7 @@ impl EglState {
 
         // SAFETY: Select OpenGL ES client API.
         if unsafe { egl::eglBindAPI(egl::EGL_OPENGL_ES_API) } == egl::EGL_FALSE {
+            // SAFETY: `display` was initialized by `eglInitialize` above and is not current.
             unsafe { egl::eglTerminate(display) };
             return Err(egl_err("eglBindAPI"));
         }
@@ -152,18 +176,20 @@ impl EglState {
             };
         }
         if context == egl::EGL_NO_CONTEXT {
+            // SAFETY: `display` was initialized by `eglInitialize` above and is not current.
             unsafe { egl::eglTerminate(display) };
             return Err(egl_err("eglCreateContext"));
         }
 
         tracing::info!("EGL {egl_major}.{egl_minor} + GLES 3.x context initialized on Wayland");
+        let _ = gles_dl_guard.as_ptr();
 
         Ok(Self {
             display,
             config,
             context,
             wl_display_ptr,
-            gles_dl_handle,
+            gles_dl_handle: gles_dl_guard.into_raw(),
             programs: None,
             egl_major,
             egl_minor,
