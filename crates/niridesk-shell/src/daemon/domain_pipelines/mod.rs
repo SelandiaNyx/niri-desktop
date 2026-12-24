@@ -1,0 +1,30 @@
+//! Shell domain pipelines executed on the GTK4 main loop: clipboard SQLite WAL ingestion &
+//! desktop app launching, SwayNC notification rule evaluation & drawer/toast sync, mixed-media
+//! wallpaper handoff, screen recording/OCR capture feedback, and AI Assistant session streaming.
+//!
+//! Decomposed into cohesive submodules:
+//! - `ingestion`: `ShellCoordinator::{ingest_clipboard_bytes, ingest_notification}`.
+//! - `wallpaper_color`: adaptive scrim CSS math, temporal OKLCH damper, pixbuf color extraction,
+//!   and `sync_adaptive_scrim_provider`.
+//! - `wallpaper_events`: `handle_wallpaper_ui_event` (cycling, apply, 650ms external handoff).
+//! - `media_capture_clip`: `handle_media_or_capture_event` & `handle_app_or_clipboard_event`.
+//! - `notif_and_ai`: `handle_notification_ui_event`, diagnostics formatting, & `handle_ai_ui_event`.
+//!
+//! - **Explicitly does NOT own**: Layer-Shell window presentation/unmaps (`surfaces_lifecycle`),
+//!   CSS provider compilation (`theme_engine`), IPC framing (`ipc_dispatch`), or Tokio loops.
+
+mod ingestion;
+mod media_capture_clip;
+mod notif_and_ai;
+mod wallpaper_color;
+mod wallpaper_events;
+
+pub(super) use media_capture_clip::{handle_app_or_clipboard_event, handle_media_or_capture_event};
+pub(super) use notif_and_ai::{handle_ai_ui_event, handle_notification_ui_event};
+#[cfg(test)]
+pub(crate) use wallpaper_color::{
+    MAX_ADAPTIVE_SCRIM_BOOST, adaptive_scrim_opacity_boost, generate_adaptive_scrim_css,
+    is_stale_wallpaper_color_result, permille_to_unit_f32, should_apply_damped_seed,
+    should_persist_dynamic_seeds, step_wallpaper_color_damper, unit_f32_to_permille,
+};
+pub(super) use wallpaper_events::handle_wallpaper_ui_event;
