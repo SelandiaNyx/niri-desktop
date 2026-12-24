@@ -150,35 +150,16 @@ fn percent_decode_utf8(input: &str) -> Option<String> {
 /// Decode a validated local album art image into straight RGBA8 pixels scaled within `max_px × max_px`.
 pub(crate) fn decode_album_art_rgba(path: &Path, max_px: i32) -> Option<(Vec<u8>, i32, i32)> {
     let dim = max_px.clamp(16, 128);
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_ALBUM_ART_FILE_BYTES {
+    let (rgba, w, h) = crate::surfaces::decode_file_to_rgba_bounded(
+        path,
+        dim,
+        dim,
+        MAX_ALBUM_ART_FILE_BYTES,
+    )?;
+    let w_i = i32::try_from(w).ok()?;
+    let h_i = i32::try_from(h).ok()?;
+    if w_i == 0 || h_i == 0 || w_i > dim || h_i > dim {
         return None;
     }
-    let pb = gtk4::gdk_pixbuf::Pixbuf::from_file_at_scale(path, dim, dim, true).ok()?;
-    let w = pb.width().clamp(1, dim) as usize;
-    let h = pb.height().clamp(1, dim) as usize;
-    let channels = pb.n_channels().max(3) as usize;
-    let rowstride = pb.rowstride().max(0) as usize;
-    // SAFETY: Reading immutable pixel slice owned by `pb` while `pb` remains alive.
-    let raw = unsafe { pb.pixels() };
-    if raw.len()
-        < rowstride
-            .saturating_mul(h.saturating_sub(1))
-            .saturating_add(w * channels)
-    {
-        return None;
-    }
-    let mut rgba = Vec::with_capacity(w * h * 4);
-    for y in 0..h {
-        let row = &raw[y * rowstride..];
-        for x in 0..w {
-            let off = x * channels;
-            let r = row[off];
-            let g = row[off + 1];
-            let b = row[off + 2];
-            let a = if channels >= 4 { row[off + 3] } else { 255 };
-            rgba.extend_from_slice(&[r, g, b, a]);
-        }
-    }
-    Some((rgba, w as i32, h as i32))
+    Some((rgba, w_i, h_i))
 }

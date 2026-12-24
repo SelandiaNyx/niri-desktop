@@ -221,29 +221,12 @@ pub(crate) fn step_wallpaper_color_damper(
 /// Lightweight scaled RGBA8 decoder invoked ONLY on SHA-256 cache miss inside the shared
 /// `niridesk_design::extract_or_load_cached_color_field` helper.
 fn decode_scaled_rgba_pixbuf(path: &Path) -> Option<(Vec<u8>, u32, u32)> {
-    let pb = gtk4::gdk_pixbuf::Pixbuf::from_file_at_scale(path, 128, 72, true).ok()?;
-    let w = pb.width().max(1) as usize;
-    let h = pb.height().max(1) as usize;
-    let channels = pb.n_channels().max(3) as usize;
-    let rowstride = pb.rowstride().max(0) as usize;
-    // SAFETY: Reading immutable pixel slice owned by `pb` while `pb` stays alive.
-    let raw = unsafe { pb.pixels() };
-    if raw.len() < rowstride.saturating_mul(h.saturating_sub(1)).saturating_add(w * channels) {
-        return None;
-    }
-    let mut rgba = Vec::with_capacity(w * h * 4);
-    for y in 0..h {
-        let row = &raw[y * rowstride..];
-        for x in 0..w {
-            let off = x * channels;
-            let r = row[off];
-            let g = row[off + 1];
-            let b = row[off + 2];
-            let a = if channels >= 4 { row[off + 3] } else { 255 };
-            rgba.extend_from_slice(&[r, g, b, a]);
-        }
-    }
-    Some((rgba, w as u32, h as u32))
+    crate::surfaces::decode_file_to_rgba_bounded(
+        path,
+        128,
+        72,
+        crate::surfaces::MAX_WALLPAPER_COLOR_FILE_BYTES,
+    )
 }
 
 fn is_static_raster_wallpaper_path(path: &Path) -> bool {

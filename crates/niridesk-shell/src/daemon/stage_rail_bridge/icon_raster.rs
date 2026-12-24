@@ -356,19 +356,7 @@ fn pixbuf_to_centered_rgba8(
     pb: &gtk4::gdk_pixbuf::Pixbuf,
     target_px: u16,
 ) -> Option<(u16, u16, Vec<u8>)> {
-    let w = pb.width().max(1) as usize;
-    let h = pb.height().max(1) as usize;
-    let channels = pb.n_channels().max(3) as usize;
-    let rowstride = pb.rowstride().max(0) as usize;
-    // SAFETY: Reading immutable pixel slice owned by `pb` while `pb` stays alive.
-    let raw = unsafe { pb.pixels() };
-    if raw.len()
-        < rowstride
-            .saturating_mul(h.saturating_sub(1))
-            .saturating_add(w * channels)
-    {
-        return None;
-    }
+    let (rgba, w, h) = crate::surfaces::pixbuf_to_rgba_checked(pb)?;
 
     let dim = target_px.clamp(16, MAX_STAGE_TRAY_ICON_PX);
     let dim_u = usize::from(dim);
@@ -378,19 +366,10 @@ fn pixbuf_to_centered_rgba8(
     let oy = (dim_u - copy_h) / 2;
     let mut out = vec![0_u8; dim_u * dim_u * 4];
     for y in 0..copy_h {
-        let src_row = &raw[y * rowstride..];
-        for x in 0..copy_w {
-            let soff = x * channels;
-            let doff = ((oy + y) * dim_u + (ox + x)) * 4;
-            out[doff] = src_row[soff];
-            out[doff + 1] = src_row[soff + 1];
-            out[doff + 2] = src_row[soff + 2];
-            out[doff + 3] = if channels >= 4 {
-                src_row[soff + 3]
-            } else {
-                255
-            };
-        }
+        let src_start = y * w * 4;
+        let dst_start = ((oy + y) * dim_u + ox) * 4;
+        let row_len = copy_w * 4;
+        out[dst_start..dst_start + row_len].copy_from_slice(&rgba[src_start..src_start + row_len]);
     }
     if sni_pixmap_has_visible_pixels(&out) {
         Some((dim, dim, out))

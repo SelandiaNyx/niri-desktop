@@ -16,6 +16,7 @@
 //! - `frame_clock`: incomplete/`GDK_FRAME_PREPARING` detection, tooltip disarm, idle unmap & popup retirement.
 //! - `anchoring_and_focus`: monitor binding, 4-edge anchoring, weak-ref focus grabs & revealer transitions.
 //! - `tree_and_icons`: widget tree inspection, copy auditing, container clearing & icon theme fallbacks.
+//! - `pixbuf_rgba`: shared checked 1/2/3/4-channel `Pixbuf` -> RGBA8 decoder with bounded file guard.
 
 pub mod ai_drawer;
 mod anchoring_and_focus;
@@ -26,6 +27,7 @@ pub mod notifications;
 pub mod omniray;
 pub mod osd;
 pub mod passkey;
+mod pixbuf_rgba;
 pub mod polkit;
 pub mod power;
 pub mod quick_deck;
@@ -48,6 +50,11 @@ pub(crate) use anchoring_and_focus::select_preferred_monitor_index;
 pub use frame_clock::{
     disarm_window_tooltip_query, retire_and_destroy_transient_window,
     surface_has_incomplete_frame, surface_is_frame_preparing, unmap_window_when_frame_idle,
+};
+#[cfg(test)]
+pub(crate) use pixbuf_rgba::pixbuf_rows_to_rgba_checked;
+pub(crate) use pixbuf_rgba::{
+    MAX_WALLPAPER_COLOR_FILE_BYTES, decode_file_to_rgba_bounded, pixbuf_to_rgba_checked,
 };
 pub use tree_and_icons::{
     clear_box_children, clear_listbox_rows, collect_widget_copy_strings, count_real_widgets,

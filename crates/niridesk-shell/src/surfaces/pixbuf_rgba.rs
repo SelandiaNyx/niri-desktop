@@ -1,0 +1,100 @@
+//! Shared checked `gdk_pixbuf::Pixbuf` -> tightly packed RGBA8 decoder for `niridesk-shell`.
+//!
+//! What this file owns:
+//! - Converting 1-channel grayscale, 2-channel gray+alpha, 3-channel RGB, and 4-channel RGBA
+//!   8-bit pixbuf rows into tightly packed RGBA8 bytes with overflow-checked bounds validation
+//!   (eliminating the `n_channels().max(3)` out-of-bounds read/panic class across Shell).
+//! - Single audited `unsafe { pb.pixels() }` access point in `niridesk-shell`.
+//! - Bounded regular-file image loading (`64 MiB` cap for wallpaper color extraction, custom cap
+//!   for album art).
+//!
+//! What this file does NOT own: wallpaper color extraction (`daemon/domain_pipelines/`), SNI
+//! tray icon resizing (`daemon/stage_rail_bridge/`), or SVG rasterization (`surfaces/rail/`).
+
+use std::path::Path;
+
+/// Hard pre-decode regular-file ceiling (`64 MiB`) for static wallpaper color extraction.
+pub(crate) const MAX_WALLPAPER_COLOR_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Convert packed 8-bit `gdk_pixbuf` pixel rows (`1`, `2`, `3`, or `4` channels) into tightly
+/// packed RGBA8 bytes with checked arithmetic and strict rowstride/buffer validation.
+pub(crate) fn pixbuf_rows_to_rgba_checked(
+    raw: &[u8],
+    w: usize,
+    h: usize,
+    channels: usize,
+    rowstride: usize,
+) -> Option<Vec<u8>> {
+    if w == 0 || h == 0 || !matches!(channels, 1..=4) {
+        return None;
+    }
+    let row_bytes = w.checked_mul(channels)?;
+    if rowstride < row_bytes {
+        return None;
+    }
+    let required = rowstride.checked_mul(h - 1)?.checked_add(row_bytes)?;
+    if raw.len() < required {
+        return None;
+    }
+    let rgba_cap = w.checked_mul(h)?.checked_mul(4)?;
+    let mut rgba = Vec::with_capacity(rgba_cap);
+    for y in 0..h {
+        let row = &raw[y * rowstride..y * rowstride + row_bytes];
+        match channels {
+            1 => {
+                for &luma in row {
+                    rgba.extend_from_slice(&[luma, luma, luma, 255]);
+                }
+            }
+            2 => {
+                for chunk in row.as_chunks::<2>().0 {
+                    let luma = chunk[0];
+                    rgba.extend_from_slice(&[luma, luma, luma, chunk[1]]);
+                }
+            }
+            3 => {
+                for chunk in row.as_chunks::<3>().0 {
+                    rgba.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+                }
+            }
+            4 => {
+                rgba.extend_from_slice(row);
+            }
+            _ => return None,
+        }
+    }
+    Some(rgba)
+}
+
+/// Read an 8-bit `gdk_pixbuf::Pixbuf` into tightly packed RGBA8 bytes `(rgba, width, height)`.
+pub(crate) fn pixbuf_to_rgba_checked(
+    pb: &gtk4::gdk_pixbuf::Pixbuf,
+) -> Option<(Vec<u8>, usize, usize)> {
+    if pb.bits_per_sample() != 8 {
+        return None;
+    }
+    let w = usize::try_from(pb.width()).ok()?;
+    let h = usize::try_from(pb.height()).ok()?;
+    let channels = usize::try_from(pb.n_channels()).ok()?;
+    let rowstride = usize::try_from(pb.rowstride()).ok()?;
+    // SAFETY: Reading immutable pixel slice owned by `pb` while `pb` stays alive.
+    let raw = unsafe { pb.pixels() };
+    let rgba = pixbuf_rows_to_rgba_checked(raw, w, h, channels, rowstride)?;
+    Some((rgba, w, h))
+}
+
+/// Decode a bounded regular image file into tightly packed RGBA8 bytes scaled within `max_w × max_h`.
+pub(crate) fn decode_file_to_rgba_bounded(
+    path: &Path,
+    max_w: i32,
+    max_h: i32,
+    max_bytes: u64,
+) -> Option<(Vec<u8>, u32, u32)> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > max_bytes {
+        return None;
+    }
+    let pb = gtk4::gdk_pixbuf::Pixbuf::from_file_at_scale(path, max_w, max_h, true).ok()?;
+    let (rgba, w, h) = pixbuf_to_rgba_checked(&pb)?;
+    Some((rgba, u32::try_from(w).ok()?, u32::try_from(h).ok()?))
+}

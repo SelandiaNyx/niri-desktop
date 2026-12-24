@@ -435,31 +435,97 @@ pub fn box_blur_rgb_3pass(buf: &mut [u8], w: usize, h: usize, radius: usize) {
     }
 }
 
-pub fn pixbuf_to_cairo_rgb24(pb: &Pixbuf) -> Result<ImageSurface, String> {
-    let w = pb.width();
-    let h = pb.height();
-    let dst_stride = Format::Rgb24
-        .stride_for_width(w as u32)
-        .map_err(|e| e.to_string())?;
-    let mut dst_data = vec![0_u8; (dst_stride as usize) * (h as usize)];
+pub(crate) fn pixbuf_rows_to_cairo_bgrx(
+    src: &[u8],
+    w: usize,
+    h: usize,
+    n_chan: usize,
+    src_stride: usize,
+    dst_stride: usize,
+) -> Result<Vec<u8>, String> {
+    if w == 0 || h == 0 || !matches!(n_chan, 1..=4) {
+        return Err(format!("Unsupported Pixbuf layout: {w}x{h} ch={n_chan}"));
+    }
+    let src_row_bytes = w
+        .checked_mul(n_chan)
+        .ok_or_else(|| "Pixbuf row width overflow".to_string())?;
+    let dst_row_bytes = w
+        .checked_mul(4)
+        .ok_or_else(|| "Cairo row width overflow".to_string())?;
+    if src_stride < src_row_bytes || dst_stride < dst_row_bytes {
+        return Err("Pixbuf/Cairo rowstride smaller than pixel row".to_string());
+    }
+    let src_required = src_stride
+        .checked_mul(h - 1)
+        .and_then(|v| v.checked_add(src_row_bytes))
+        .ok_or_else(|| "Pixbuf buffer size overflow".to_string())?;
+    if src.len() < src_required {
+        return Err("Pixbuf buffer shorter than expected layout".to_string());
+    }
+    let dst_len = dst_stride
+        .checked_mul(h)
+        .ok_or_else(|| "Cairo surface size overflow".to_string())?;
+    let mut dst_data = vec![0_u8; dst_len];
 
-    let src_stride = pb.rowstride() as usize;
-    let n_chan = pb.n_channels() as usize;
-    let pixel_bytes = pb.read_pixel_bytes();
-    let src = pixel_bytes.as_ref();
-
-    for y in 0..(h as usize) {
-        let srow = &src[y * src_stride..];
-        let drow = &mut dst_data[y * (dst_stride as usize)..];
-        for x in 0..(w as usize) {
-            let sp = x * n_chan;
-            let dp = x * 4;
-            drow[dp] = srow[sp + 2];
-            drow[dp + 1] = srow[sp + 1];
-            drow[dp + 2] = srow[sp];
-            drow[dp + 3] = 0xFF;
+    for y in 0..h {
+        let srow = &src[y * src_stride..y * src_stride + src_row_bytes];
+        let drow = &mut dst_data[y * dst_stride..y * dst_stride + dst_row_bytes];
+        match n_chan {
+            1 => {
+                for (x, &luma) in srow.iter().enumerate() {
+                    let dp = x * 4;
+                    drow[dp..dp + 4].copy_from_slice(&[luma, luma, luma, 0xFF]);
+                }
+            }
+            2 => {
+                for (x, chunk) in srow.as_chunks::<2>().0.iter().enumerate() {
+                    let luma = chunk[0];
+                    let dp = x * 4;
+                    drow[dp..dp + 4].copy_from_slice(&[luma, luma, luma, 0xFF]);
+                }
+            }
+            3 => {
+                for (x, chunk) in srow.as_chunks::<3>().0.iter().enumerate() {
+                    let dp = x * 4;
+                    drow[dp..dp + 4].copy_from_slice(&[chunk[2], chunk[1], chunk[0], 0xFF]);
+                }
+            }
+            4 => {
+                for (x, chunk) in srow.as_chunks::<4>().0.iter().enumerate() {
+                    let dp = x * 4;
+                    drow[dp..dp + 4].copy_from_slice(&[chunk[2], chunk[1], chunk[0], 0xFF]);
+                }
+            }
+            _ => return Err(format!("Unsupported Pixbuf channel count: {n_chan}")),
         }
     }
+    Ok(dst_data)
+}
+
+pub fn pixbuf_to_cairo_rgb24(pb: &Pixbuf) -> Result<ImageSurface, String> {
+    if pb.bits_per_sample() != 8 {
+        return Err(format!(
+            "Unsupported Pixbuf bits_per_sample: {}",
+            pb.bits_per_sample()
+        ));
+    }
+    let w = pb.width();
+    let h = pb.height();
+    let w_u = usize::try_from(w).map_err(|_| "Invalid negative Pixbuf width".to_string())?;
+    let h_u = usize::try_from(h).map_err(|_| "Invalid negative Pixbuf height".to_string())?;
+    let src_stride =
+        usize::try_from(pb.rowstride()).map_err(|_| "Invalid negative rowstride".to_string())?;
+    let n_chan =
+        usize::try_from(pb.n_channels()).map_err(|_| "Invalid negative channels".to_string())?;
+    let dst_stride = Format::Rgb24
+        .stride_for_width(u32::try_from(w).map_err(|_| "Invalid width".to_string())?)
+        .map_err(|e| e.to_string())?;
+    let dst_stride_u =
+        usize::try_from(dst_stride).map_err(|_| "Invalid negative Cairo stride".to_string())?;
+
+    let pixel_bytes = pb.read_pixel_bytes();
+    let dst_data =
+        pixbuf_rows_to_cairo_bgrx(pixel_bytes.as_ref(), w_u, h_u, n_chan, src_stride, dst_stride_u)?;
 
     ImageSurface::create_for_data(dst_data, Format::Rgb24, w, h, dst_stride)
         .map_err(|e| e.to_string())
@@ -469,6 +535,35 @@ pub fn pixbuf_to_cairo_rgb24(pb: &Pixbuf) -> Result<ImageSurface, String> {
 mod tests {
     use super::*;
     use niridesk_design::{ColorMode, EyeCareMode, default_preset};
+
+    #[test]
+    fn pixbuf_rows_to_cairo_bgrx_handles_grayscale_rgb_rgba_and_rejects_invalid() {
+        // 1-channel grayscale with padded rowstride (2x1, src_stride=4, dst_stride=8)
+        assert_eq!(
+            pixbuf_rows_to_cairo_bgrx(&[10, 220, 0, 0], 2, 1, 1, 4, 8).unwrap(),
+            vec![10, 10, 10, 0xFF, 220, 220, 220, 0xFF]
+        );
+        // 2-channel gray+alpha (2x1)
+        assert_eq!(
+            pixbuf_rows_to_cairo_bgrx(&[30, 5, 190, 250], 2, 1, 2, 4, 8).unwrap(),
+            vec![30, 30, 30, 0xFF, 190, 190, 190, 0xFF]
+        );
+        // 3-channel RGB -> Cairo little-endian BGRX
+        assert_eq!(
+            pixbuf_rows_to_cairo_bgrx(&[1, 2, 3], 1, 1, 3, 3, 4).unwrap(),
+            vec![3, 2, 1, 0xFF]
+        );
+        // 4-channel RGBA -> Cairo BGRX
+        assert_eq!(
+            pixbuf_rows_to_cairo_bgrx(&[4, 5, 6, 7], 1, 1, 4, 4, 4).unwrap(),
+            vec![6, 5, 4, 0xFF]
+        );
+        // Invalid channel counts & truncated buffers
+        assert!(pixbuf_rows_to_cairo_bgrx(&[1], 1, 1, 0, 0, 4).is_err());
+        assert!(pixbuf_rows_to_cairo_bgrx(&[1, 2, 3, 4, 5], 1, 1, 5, 5, 4).is_err());
+        assert!(pixbuf_rows_to_cairo_bgrx(&[1, 2], 1, 1, 3, 3, 4).is_err());
+        assert!(pixbuf_rows_to_cairo_bgrx(&[1, 2, 3], 1, 1, 3, 3, 2).is_err());
+    }
 
     #[test]
     fn triangular_dither_bounds_and_mean() {

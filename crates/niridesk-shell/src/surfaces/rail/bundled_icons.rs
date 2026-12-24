@@ -359,19 +359,7 @@ pub(crate) fn rasterize_svg_rgba8(
     )
     .ok()?;
 
-    let pw = pb.width().max(1) as usize;
-    let ph = pb.height().max(1) as usize;
-    let channels = pb.n_channels().max(3) as usize;
-    let rowstride = pb.rowstride().max(0) as usize;
-    // SAFETY: Reading immutable pixel slice owned by `pb` while `pb` stays alive.
-    let raw = unsafe { pb.pixels() };
-    if raw.len()
-        < rowstride
-            .saturating_mul(ph.saturating_sub(1))
-            .saturating_add(pw * channels)
-    {
-        return None;
-    }
+    let (rgba, pw, ph) = crate::surfaces::pixbuf_to_rgba_checked(&pb)?;
 
     let dw = usize::from(w);
     let dh = usize::from(h);
@@ -381,15 +369,11 @@ pub(crate) fn rasterize_svg_rgba8(
     let oy = (dh - copy_h) / 2;
     let mut out = vec![0_u8; dw * dh * 4];
     for y in 0..copy_h {
-        let src_row = &raw[y * rowstride..];
+        let src_row = &rgba[y * pw * 4..];
         for x in 0..copy_w {
-            let soff = x * channels;
+            let soff = x * 4;
             let doff = ((oy + y) * dw + (ox + x)) * 4;
-            let alpha = if channels >= 4 {
-                src_row[soff + 3]
-            } else {
-                255
-            };
+            let alpha = src_row[soff + 3];
             if let Some(rgb) = tint {
                 if alpha > 0 {
                     out[doff] = rgb.r;
@@ -398,10 +382,7 @@ pub(crate) fn rasterize_svg_rgba8(
                     out[doff + 3] = alpha;
                 }
             } else {
-                out[doff] = src_row[soff];
-                out[doff + 1] = src_row[soff + 1];
-                out[doff + 2] = src_row[soff + 2];
-                out[doff + 3] = alpha;
+                out[doff..doff + 4].copy_from_slice(&src_row[soff..soff + 4]);
             }
         }
     }
