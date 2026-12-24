@@ -1,0 +1,443 @@
+//! Live `Fcitx5` input method diagnostics, `/proc` PID probing, and safe detached restart.
+//!
+//! - **What this file owns**: [`Fcitx5InputMethodItem`], [`Fcitx5GroupInfo`],
+//!   [`Fcitx5ProfileSummary`], [`Fcitx5Diagnostics`], `~/.config/fcitx5/profile` INI parsing,
+//!   UID-scoped `/proc` PID discovery, `fcitx5-configtool` launcher, and `fcitx5` safe restart
+//!   (honoring `fcitx5.service` when active).
+//! - **Does NOT own**: `/proc/bus/input/devices` parsing (`proc_input.rs`), extended MIME roles
+//!   (`mime_roles.rs`), or profile mutation/addon management (`fcitx5_manager/`).
+//! - **Safety boundaries**: Caps profile reads at `256 KiB`, enforces `FCITX5_RESTART_TIMEOUT`
+//!   and `kill_on_drop(true)` on subprocesses, and executes only async-signal-safe `libc::setsid()`
+//!   inside `pre_exec`.
+
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tokio::process::Command;
+
+use crate::system_ops::{SystemOpsError, command_in_path};
+
+use super::proc_input::{MAX_TEXT_FILE_BYTES, SUBPROCESS_TIMEOUT, read_bounded_utf8};
+
+const PROC_ROOT_PATH: &str = "/proc";
+const FCITX5_RESTART_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Single configured input method entry inside a Fcitx5 profile group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fcitx5InputMethodItem {
+    pub name: String,
+    pub layout: Option<String>,
+}
+
+/// One profile group (`[Groups/N]`) from `~/.config/fcitx5/profile`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fcitx5GroupInfo {
+    pub group_name: String,
+    pub default_layout: Option<String>,
+    pub default_im: Option<String>,
+    pub items: Vec<Fcitx5InputMethodItem>,
+}
+
+/// Parsed summary of `~/.config/fcitx5/profile`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fcitx5ProfileSummary {
+    pub active_group: Option<String>,
+    pub default_layout: Option<String>,
+    pub default_im: Option<String>,
+    pub configured_ims: Vec<String>,
+    pub groups: Vec<Fcitx5GroupInfo>,
+}
+
+/// Live Fcitx5 installation, running daemon PID, profile IMs, and session environment status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fcitx5Diagnostics {
+    pub binary_installed: bool,
+    pub configtool_installed: bool,
+    pub running_pid: Option<u32>,
+    pub profile_path: PathBuf,
+    pub profile_exists: bool,
+    pub profile: Fcitx5ProfileSummary,
+    pub env_xmodifiers: Option<String>,
+    pub env_gtk_im_module: Option<String>,
+    pub env_qt_im_module: Option<String>,
+}
+
+#[derive(Default)]
+struct RawFcitxGroup {
+    name: Option<String>,
+    default_layout: Option<String>,
+    default_im: Option<String>,
+    items: BTreeMap<(u32, String), (Option<String>, Option<String>)>,
+}
+
+fn parse_ordered_index(key: &str) -> (u32, String) {
+    match key.trim().parse::<u32>() {
+        Ok(n) => (n, String::new()),
+        Err(_) => (u32::MAX, key.trim().to_string()),
+    }
+}
+
+/// Parse `~/.config/fcitx5/profile` INI content gracefully.
+pub fn parse_fcitx5_profile(raw: &str) -> Fcitx5ProfileSummary {
+    let mut raw_groups: BTreeMap<(u32, String), RawFcitxGroup> = BTreeMap::new();
+    let mut group_order: BTreeMap<(u32, String), String> = BTreeMap::new();
+
+    #[derive(Clone)]
+    enum Section {
+        None,
+        Group((u32, String)),
+        GroupItem((u32, String), (u32, String)),
+        GroupOrder,
+    }
+
+    let mut section = Section::None;
+
+    for raw_line in raw.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let header = &line[1..line.len() - 1];
+            if header == "GroupOrder" {
+                section = Section::GroupOrder;
+            } else if let Some(rest) = header.strip_prefix("Groups/") {
+                if let Some((g_str, i_str)) = rest.split_once("/Items/") {
+                    section = Section::GroupItem(
+                        parse_ordered_index(g_str),
+                        parse_ordered_index(i_str),
+                    );
+                } else if !rest.contains('/') {
+                    section = Section::Group(parse_ordered_index(rest));
+                } else {
+                    section = Section::None;
+                }
+            } else {
+                section = Section::None;
+            }
+            continue;
+        }
+
+        let Some((k_raw, v_raw)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k_raw.trim();
+        let val = v_raw.trim();
+
+        match &section {
+            Section::None => {}
+            Section::GroupOrder => {
+                if !val.is_empty() {
+                    group_order.insert(parse_ordered_index(key), val.to_string());
+                }
+            }
+            Section::Group(g_key) => {
+                let entry = raw_groups.entry(g_key.clone()).or_default();
+                match key {
+                    "Name" if !val.is_empty() => entry.name = Some(val.to_string()),
+                    "Default Layout" if !val.is_empty() => {
+                        entry.default_layout = Some(val.to_string());
+                    }
+                    "DefaultIM" if !val.is_empty() => entry.default_im = Some(val.to_string()),
+                    _ => {}
+                }
+            }
+            Section::GroupItem(g_key, i_key) => {
+                let g_entry = raw_groups.entry(g_key.clone()).or_default();
+                let item_entry = g_entry.items.entry(i_key.clone()).or_insert((None, None));
+                match key {
+                    "Name" if !val.is_empty() => item_entry.0 = Some(val.to_string()),
+                    "Layout" if !val.is_empty() => item_entry.1 = Some(val.to_string()),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let mut groups: Vec<Fcitx5GroupInfo> = raw_groups
+        .into_iter()
+        .map(|((_, fallback), g)| {
+            let items = g
+                .items
+                .into_values()
+                .filter_map(|(name_opt, layout)| {
+                    name_opt.map(|name| Fcitx5InputMethodItem { name, layout })
+                })
+                .collect();
+            Fcitx5GroupInfo {
+                group_name: g.name.unwrap_or(fallback),
+                default_layout: g.default_layout,
+                default_im: g.default_im,
+                items,
+            }
+        })
+        .collect();
+
+    if !group_order.is_empty() {
+        let ordered_names: Vec<String> = group_order.into_values().collect();
+        groups.sort_by_key(|g| {
+            ordered_names
+                .iter()
+                .position(|n| n == &g.group_name)
+                .unwrap_or(usize::MAX)
+        });
+    }
+
+    let active_group = groups.first().map(|g| g.group_name.clone());
+    let default_layout = groups.first().and_then(|g| g.default_layout.clone());
+    let default_im = groups.first().and_then(|g| g.default_im.clone());
+
+    let mut configured_ims = Vec::new();
+    for g in &groups {
+        for item in &g.items {
+            if !configured_ims.iter().any(|existing| existing == &item.name) {
+                configured_ims.push(item.name.clone());
+            }
+        }
+    }
+
+    Fcitx5ProfileSummary {
+        active_group,
+        default_layout,
+        default_im,
+        configured_ims,
+        groups,
+    }
+}
+
+/// Resolve `$XDG_CONFIG_HOME`, `$HOME/.config`, trusted `getpwuid_r`, or UID-private `0700` dir.
+fn resolve_xdg_config_root() -> PathBuf {
+    crate::fs_safe::resolve_xdg_dir_private_fallback("XDG_CONFIG_HOME", ".config", "config")
+}
+
+/// Resolve `~/.config/fcitx5/profile` respecting `$XDG_CONFIG_HOME`.
+pub fn default_fcitx5_profile_path() -> PathBuf {
+    resolve_xdg_config_root().join("fcitx5/profile")
+}
+
+fn current_effective_uid() -> u32 {
+    // SAFETY: `libc::geteuid()` is a thread-safe, infallible POSIX syscall returning the caller EUID.
+    unsafe { libc::geteuid() }
+}
+
+fn read_proc_real_uid(proc_pid_dir: &Path) -> Option<u32> {
+    let status = read_bounded_utf8(&proc_pid_dir.join("status"), 16 * 1024)?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            return rest.split_whitespace().next()?.parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+fn is_fcitx5_daemon_proc(proc_pid_dir: &Path) -> bool {
+    if let Some(comm) = read_bounded_utf8(&proc_pid_dir.join("comm"), 256)
+        && comm.trim() == "fcitx5"
+    {
+        return true;
+    }
+    if let Ok(bytes) = fs::read(proc_pid_dir.join("cmdline"))
+        && let Some(first_nul) = bytes.split(|&b| b == 0).next()
+        && let Ok(argv0) = std::str::from_utf8(first_nul)
+    {
+        let base = Path::new(argv0.trim())
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        return base == "fcitx5";
+    }
+    false
+}
+
+/// Scan `proc_root` for a running `fcitx5` daemon PID owned by `target_uid` (if provided).
+pub fn probe_fcitx5_pid_in(proc_root: &Path, target_uid: Option<u32>) -> Option<u32> {
+    let entries = fs::read_dir(proc_root).ok()?;
+    let mut pids = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Ok(pid) = name_str.parse::<u32>() else {
+            continue;
+        };
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        if let Some(uid) = target_uid
+            && read_proc_real_uid(&path) != Some(uid)
+        {
+            continue;
+        }
+        if is_fcitx5_daemon_proc(&path) {
+            pids.push(pid);
+        }
+    }
+    pids.sort_unstable();
+    pids.into_iter().next()
+}
+
+/// Return the preferred installed Fcitx5 GUI configuration binary, if any.
+pub fn resolve_fcitx5_configtool_binary() -> Option<&'static str> {
+    ["fcitx5-configtool", "fcitx5-config-qt"]
+        .into_iter()
+        .find(|bin| command_in_path(bin))
+}
+
+fn non_empty_env_var(name: &str) -> Option<String> {
+    env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Inspect Fcitx5 status inside explicit `config_root` and `proc_root` directories (unit-testable).
+pub fn probe_fcitx5_diagnostics_in(
+    config_root: &Path,
+    proc_root: &Path,
+    target_uid: Option<u32>,
+) -> Fcitx5Diagnostics {
+    let profile_path = config_root.join("fcitx5/profile");
+    let raw_profile = read_bounded_utf8(&profile_path, MAX_TEXT_FILE_BYTES);
+    let profile_exists = raw_profile.is_some();
+    let profile = raw_profile
+        .as_deref()
+        .map(parse_fcitx5_profile)
+        .unwrap_or_default();
+
+    Fcitx5Diagnostics {
+        binary_installed: command_in_path("fcitx5"),
+        configtool_installed: resolve_fcitx5_configtool_binary().is_some(),
+        running_pid: probe_fcitx5_pid_in(proc_root, target_uid),
+        profile_path,
+        profile_exists,
+        profile,
+        env_xmodifiers: non_empty_env_var("XMODIFIERS"),
+        env_gtk_im_module: non_empty_env_var("GTK_IM_MODULE"),
+        env_qt_im_module: non_empty_env_var("QT_IM_MODULE"),
+    }
+}
+
+/// Probe live Fcitx5 installation, running PID, and `~/.config/fcitx5/profile` input methods.
+pub fn probe_fcitx5_diagnostics() -> Fcitx5Diagnostics {
+    probe_fcitx5_diagnostics_in(
+        &resolve_xdg_config_root(),
+        Path::new(PROC_ROOT_PATH),
+        Some(current_effective_uid()),
+    )
+}
+
+/// Spawn `fcitx5-configtool` (or `fcitx5-config-qt`) detached in its own session.
+pub fn open_fcitx5_config() -> Result<(), SystemOpsError> {
+    let Some(bin) = resolve_fcitx5_configtool_binary() else {
+        return Err(SystemOpsError::CommandFailed(
+            "fcitx5-configtool is not installed".into(),
+        ));
+    };
+    let mut cmd = std::process::Command::new(bin);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: `pre_exec` runs in the forked child before `exec` and invokes only async-signal-safe `libc::setsid()`.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+/// Safely restart or launch the user's `fcitx5` daemon and return its updated PID if running.
+pub async fn restart_fcitx5() -> Result<Option<u32>, SystemOpsError> {
+    if !command_in_path("fcitx5") {
+        return Err(SystemOpsError::CommandFailed(
+            "fcitx5 is not installed".into(),
+        ));
+    }
+
+    // Honor systemd user supervision if active (some desktop setups run `fcitx5.service`).
+    if command_in_path("systemctl") {
+        let is_unit_active = tokio::time::timeout(
+            SUBPROCESS_TIMEOUT,
+            Command::new("systemctl")
+                .args(["--user", "is-active", "--quiet", "fcitx5.service"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .status(),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .is_some_and(|st| st.success());
+
+        if is_unit_active {
+            let out = tokio::time::timeout(
+                FCITX5_RESTART_TIMEOUT,
+                Command::new("systemctl")
+                    .args(["--user", "restart", "fcitx5.service"])
+                    .stdin(Stdio::null())
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .map_err(|_| {
+                SystemOpsError::CommandFailed("systemctl restart fcitx5 timed out".into())
+            })??;
+            if !out.status.success() {
+                return Err(SystemOpsError::CommandFailed(
+                    String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            return Ok(probe_fcitx5_pid_in(
+                Path::new(PROC_ROOT_PATH),
+                Some(current_effective_uid()),
+            ));
+        }
+    }
+
+    let mut cmd = Command::new("fcitx5");
+    cmd.args(["-d", "-r"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    // SAFETY: `pre_exec` runs post-fork pre-exec and calls only async-signal-safe `libc::setsid()`.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let child = cmd.spawn()?;
+    let output = tokio::time::timeout(FCITX5_RESTART_TIMEOUT, child.wait_with_output())
+        .await
+        .map_err(|_| SystemOpsError::CommandFailed("fcitx5 -d -r timed out".into()))??;
+    if !output.status.success() {
+        let err_msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(SystemOpsError::CommandFailed(if err_msg.is_empty() {
+            format!("fcitx5 exited with status {}", output.status)
+        } else {
+            err_msg
+        }));
+    }
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    Ok(probe_fcitx5_pid_in(
+        Path::new(PROC_ROOT_PATH),
+        Some(current_effective_uid()),
+    ))
+}

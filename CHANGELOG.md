@@ -5,6 +5,16 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Phase 2 Modularization (Track 1 — Sub-Wave M10)
+- **Decomposed next 5 largest `>1,460`-line monoliths into 29 cohesive submodules** (`mod.rs` `22–36` LoC, every leaf `<= 563` LoC, `//!` identity headers throughout; zero API, copy, CSS, or test loss; all `// SAFETY:` proofs in `input_devices/fcitx5.rs` preserved verbatim):
+  - `crates/niridesk-rgb/src/cli/` (5 files: `mod.rs`, `types.rs`, `parse.rs`, `execute.rs`, `self_test.rs`)
+  - `crates/niridesk-sys/src/input_devices/` (5 files: `mod.rs`, `proc_input.rs`, `fcitx5.rs`, `mime_roles.rs`, `tests.rs`)
+  - `crates/niridesk-studio/src/domains/storage_services/systemd_units/` (6 files: `mod.rs`, `inspector_and_badges.rs`, `units_card.rs`, `unit_rows.rs`, `boot_profile.rs`, `tests.rs`)
+  - `crates/niridesk-studio/src/domains/appearance/terminal_studio/` (6 files: `mod.rs`, `preview_and_helpers.rs`, `controls_grid.rs`, `snapshot_and_tiles.rs`, `card.rs`, `tests.rs`)
+  - `crates/niridesk-studio/src/domains/performance_gaming/hwmon_usb_power/` (7 files: `mod.rs`, `helpers.rs`, `hwmon_card.rs`, `usb_section.rs`, `battery_section.rs`, `usb_power_card.rs`, `tests.rs`)
+- Remaining `>1,000`-line `.rs` files in `crates/` reduced from **58** to **53**.
+- **Verified**: `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings, 8.23s), full release workspace binary build (exit 0, 2m 36s), `./check.sh --config && ./check.sh --tests` exit 0 (**`SUITES=39 TOTAL_PASSED=1077 TOTAL_FAILED=0 TOTAL_IGNORED=0`**, **8/8 `--self-test` green**, `niridesk-rgb` **7/7**, `niridesk-stage` **10/10** with `0` forbidden libraries mapped, `niridesk-capture` **8/8**, `niridesk-studio`: `max_domain_min_w=706 <= 728`, `widgets=23,205`, `zh/en=11,780`, `jump_cards_audited=111`, `css_validated=152`, `keybinds=159`, `wallpapers=586`). No changes in `niridesk-shell`, `niridesk-stage`, `niridesk-ipc`, `niridesk-design`, or `niridesk-wayland`; 240 Hz Chaos Monkey baseline carried forward from M9 (`1935b03`).
+
 ### Phase 2 Modularization (Track 1 — Sub-Wave M9)
 - **Decomposed next 5 largest `>1,480`-line monoliths into 28 cohesive submodules** (`mod.rs` `22–46` LoC, 27/28 leaves `<= 606` LoC, `apply_live.rs` `651` LoC, `//!` identity headers throughout; zero API, copy, CSS, or test loss; all `// SAFETY:` proofs in `terminal_config/state_and_ops.rs` preserved verbatim; `search_jump` static card catalog verified byte-for-byte identical across all 111 cards):
   - `crates/niridesk-sys/src/hardware_control/` (6 files: `mod.rs`, `hwmon_sensors.rs`, `usb_autosuspend.rs`, `power_probe.rs`, `power_mutations.rs`, `tests.rs`)
