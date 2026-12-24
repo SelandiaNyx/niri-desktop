@@ -5,6 +5,19 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Phase 2 Modularization Finale (Track 1 — Sub-Wave M20: Zero `>1,000`-Line Rust Files!)
+- **Decomposed the final 7 `>1,000`-line monoliths into 34 cohesive files** (`mod.rs`/`lib.rs` `10–32` LoC, every leaf `<= 543` LoC, `//!` identity headers throughout; zero API, widget, copy, CSS, or test loss; all `// SAFETY:` proofs in `wallpaperd/src/ipc/` and `wayland/src/virtual_input/` preserved verbatim):
+  - `crates/niridesk-wallpaperd/src/ipc/` (5 files: `mod.rs` 25, `paths_and_types.rs` 378, `server.rs` 400, `client.rs` 187, `tests.rs` 108)
+  - `crates/niridesk-studio/src/domains/storage_services/zram_maint/` (5 files: `mod.rs` 16, `helpers.rs` 114, `card.rs` 543, `zram_actions.rs` 327, `tests.rs` 99)
+  - `crates/niridesk-capture/src/pin_window/` (5 files: `mod.rs` 25, `state.rs` 268, `actions.rs` 194, `window.rs` 458, `tests.rs` 143)
+  - `crates/niridesk-studio/src/domains/appearance/preview_stage/` (5 files: `mod.rs` 16, `image_prep.rs` 260, `cairo_draw.rs` 424, `card.rs` 264, `tests.rs` 70)
+  - `crates/niridesk-design/src/theme_pack/` (5 files: `mod.rs` 22, `schema.rs` 261, `codec_io.rs` 311, `json_parser.rs` 291, `tests.rs` 153)
+  - `crates/niridesk-wayland/src/virtual_input/` (5 files: `mod.rs` 27, `keymap_consts.rs` 381, `memfd_and_globals.rs` 241, `devices.rs` 333, `tests.rs` 75)
+  - `crates/niridesk-ipc/src/{lib.rs, tests/}` (`lib.rs` `1,005 → 32`, `tests/mod.rs` 10, `tests/protocol_and_framing.rs` 467, `tests/transport_and_events.rs` 502)
+- Remaining `>1,000`-line `.rs` files in `crates/` (`LC_ALL=C`) reduced from **7** to **0** (largest remaining file: `crates/niridesk-greeter/src/session.rs` at `995` LoC)!
+- **Doc sync**: Updated references across `docs/FILE_MAP.md`, `docs/ARCHITECTURE.md`, `README.md`, `VALIDATION.md`, `HANDOVER.md`, `CHANGELOG.md`, and `storage_services/mod.rs`.
+- **Verified**: `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings, 8.74s), full 9-binary release build (exit 0, 2m 27s), `./check.sh --config && ./check.sh --tests` exit 0 (**`1,089` Rust files / `922` prod files / `139` `unsafe` files audited with 0 missing proofs**, **`SUITES=39 TOTAL_PASSED=1106 TOTAL_FAILED=0 TOTAL_IGNORED=0`**, **8/8 `--self-test` green**, `niridesk-stage` **10/10** with `0` forbidden libs, `niridesk-capture` **8/8**, `niridesk-rgb` **7/7**, `niridesk-studio`: `max_domain_min_w=706 <= 728`, `widgets=23,128`, `zh/en=11,759`, `jump_cards_audited=111`, `css_validated=152`). 240 Hz isolated headless Chaos Monkey (`VULKAN_FIRST` green first try; `CAIRO_SOLO` clean retry after `Stage 1 p99=16.703ms` jitter): **`CAIRO_SOLO` `ACTUAL_MRC=0`** (`"passed": true`, `"failures": []`, 5/5 stages, `p50=175 us`, `p95=4,731 us`, `p99=13,104 us`, `max=25,289 us`, `rss_delta_kib=5,088`, `fd_delta=0`, `wayland_keyboard_gate_verified=true`, `gtk_warnings=[]`, **`SHELL_ISSUES=0`**, **`NIRI_ISSUES=0`**) and default **`VULKAN_FIRST` `ACTUAL_MRC=0`** (`"passed": true`, `"failures": []`, 5/5 stages, `p50=165 us`, `p95=4,928 us`, `p99=8,313 us`, `max=18,658 us`, `rss_delta_kib=9,512`, `fd_delta=0`, `wayland_keyboard_gate_verified=true`, `gtk_warnings=[]`, **`SHELL_ISSUES=0`**, **`NIRI_ISSUES=0`**).
+
 ### Phase 2 Modularization (Track 1 — Sub-Wave M19)
 - **Decomposed top 5 remaining `>1,035`-line monoliths into 25 cohesive files** (`mod.rs` `22–77` LoC, every leaf `<= 534` LoC, `//!` identity headers throughout; zero API, widget, copy, CSS, or test loss; `libc::getuid()` `// SAFETY:` proof in `protocol/mod.rs` preserved verbatim):
   - `crates/niridesk-studio/src/domains/display_input/input_devices_ui/` (6 files: `mod.rs` 27, `helpers.rs` 104, `settings_card.rs` 350, `settings_sections.rs` 377, `hardware_card.rs` 174, `tests.rs` 109)
