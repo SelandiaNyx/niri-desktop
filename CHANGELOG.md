@@ -5,6 +5,16 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Phase 2 Modularization (Track 1 — Sub-Wave M11)
+- **Decomposed next 5 largest `>1,425`-line monoliths into 26 cohesive submodules** (`mod.rs` `24–46` LoC, 25/26 leaves `<= 587` LoC, `card.rs` `636` LoC, `//!` identity headers throughout; zero API, copy, CSS, or test loss; added `// SAFETY:` proof on `libc::geteuid()` in `arch_maintenance/tests.rs`):
+  - `crates/niridesk-sys/src/window_rules/` (5 files: `mod.rs`, `validation.rs`, `kdl_codec.rs`, `persistence_and_notify.rs`, `tests.rs`)
+  - `crates/niridesk-sys/src/process_tree/` (5 files: `mod.rs`, `models_and_classify.rs`, `grouping.rs`, `group_actions.rs`, `tests.rs`)
+  - `crates/niridesk-studio/src/domains/notifications_keybinds/keybinds_matrix/` (6 files: `mod.rs`, `helpers.rs`, `matrix_render.rs` [with `RefreshKeybindsWeak` alias], `custom_rows.rs`, `card.rs`, `tests.rs`)
+  - `crates/niridesk-sys/src/system_ops/notification_rules/` (5 files: `mod.rs`, `regex_vm.rs`, `engine.rs`, `dnd_schedule.rs`, `tests.rs`)
+  - `crates/niridesk-sys/src/arch_maintenance/` (5 files: `mod.rs`, `pac_files.rs`, `kernel_modules.rs`, `config_backups.rs`, `tests.rs`)
+- Remaining `>1,000`-line `.rs` files in `crates/` reduced from **53** to **48**.
+- **Verified**: `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings, 8.51s), full 8-binary release build (exit 0, 2m 27s), `./check.sh --config && ./check.sh --tests` exit 0 (**`SUITES=39 TOTAL_PASSED=1079 TOTAL_FAILED=0 TOTAL_IGNORED=0`**, **8/8 `--self-test` green**, `niridesk-rgb` **7/7**, `niridesk-stage` **10/10** with `0` forbidden libraries mapped, `niridesk-capture` **8/8**, `niridesk-studio`: `max_domain_min_w=706 <= 728`, `widgets=23,205`, `zh/en=11,780`, `jump_cards_audited=111`, `css_validated=152`, `keybinds=159`, `wallpapers=586`). No changes in `niridesk-shell`, `niridesk-stage`, `niridesk-ipc`, `niridesk-design`, or `niridesk-wayland`; 240 Hz Chaos Monkey baseline carried forward from M9 (`1935b03`).
+
 ### User-Bus Rail Capsule Fix, Studio Rc Cycle Closure & Subprocess Timeout Hardening (Track 3 — Sub-Wave I6)
 - **Fixed user-bus `SystemdUnit` declarative Rail capsule bug (`crates/niridesk-sys/src/os_convergence/rail_layout/probes.rs`)**:
   - `env_clear()` previously dropped `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS`, causing every `systemctl --user is-active` capsule probe to exit `1`. Extracted pure `build_systemctl_probe_command` selectively forwarding validated `XDG_RUNTIME_DIR` (absolute path, no control bytes) and `DBUS_SESSION_BUS_ADDRESS` (no control bytes) strictly when `user_bus == true` (with `/run/user/<euid>` fallback if present), routed execution through `polkit::run_command_output_bounded_sync`, and added 2 unit tests.

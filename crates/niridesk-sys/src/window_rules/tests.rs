@@ -1,0 +1,331 @@
+//! Unit tests for `niridesk_sys::window_rules` (regex syntax, KDL codec, staged validation,
+//! notification history SQLite helpers, and oversize rejection).
+//!
+//! - **Safety boundaries**: Uses isolated temp directories; never mutates live Niri configs or
+//!   dispatches desktop notifications.
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::db::{NewNotification, StateStore};
+use crate::system_ops::command_in_path;
+
+use super::kdl_codec::{parse_custom_window_rules_from_kdl, upsert_custom_window_rules_in_kdl};
+use super::persistence_and_notify::{
+    MAX_CUSTOM_WINDOW_RULES_BYTES, build_notify_send_args, clear_notification_history_from,
+    load_custom_window_rules, load_recent_notification_history_from, read_existing_file_and_mode,
+    save_custom_window_rules_validated,
+};
+use super::validation::{
+    CUSTOM_WINDOW_RULES_BEGIN_MARKER, CUSTOM_WINDOW_RULES_END_MARKER, CustomWindowRule,
+    escape_kdl_string, validate_custom_window_rule, validate_window_rule_regex,
+};
+
+fn unique_temp_dir(prefix: &str) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!("{prefix}-{}-{ts}-{seq}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn regex_validation_accepts_complex_niri_patterns_and_rejects_malformed() {
+    for good in [
+        r"^firefox$",
+        r"(?i)^(discord|vesktop)$",
+        r"^steam_app_\d{2,7}$",
+        r"^(?i)(picture[- ]in[- ]picture|画中画)$",
+        r"^com\.obsproject\.Studio$",
+        r"[a-zA-Z0-9_-]+",
+        r"(?i-s:foo.*?bar)",
+        r"[]a]",
+        r"[^]a]",
+    ] {
+        assert!(
+            validate_window_rule_regex(good).is_ok(),
+            "expected valid regex to pass: {good:?}"
+        );
+    }
+
+    for bad in [
+        "",
+        "[unclosed",
+        "(unclosed",
+        "unmatched)",
+        "*leading",
+        "+leading",
+        "?leading",
+        "{2,3}",
+        "a{5,2}",
+        "a{unclosed",
+        "a+*",
+        "trailing\\",
+        "has\nnewline",
+        "has\0nul",
+        "(?)",
+    ] {
+        assert!(
+            validate_window_rule_regex(bad).is_err(),
+            "expected malformed regex to fail: {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn custom_window_rule_validation_rejects_bounds_and_injection() {
+    let valid = CustomWindowRule {
+        id: "obs-privacy".into(),
+        name: "OBS Studio Privacy".into(),
+        app_id_regex: r#"^com\.obsproject\.Studio$"#.into(),
+        title_regex: Some(r#"Main "Window""#.into()),
+        open_floating: true,
+        open_maximized: false,
+        open_fullscreen: false,
+        opacity: Some(0.95),
+        block_out_from_screencast: true,
+        default_column_width_proportion: Some(0.67),
+        open_on_workspace: Some("work".into()),
+        enabled: true,
+    };
+    assert!(validate_custom_window_rule(&valid).is_ok());
+
+    for bad_opacity in [0.19, 1.01, f32::NAN, f32::INFINITY] {
+        let mut r = valid.clone();
+        r.opacity = Some(bad_opacity);
+        assert!(validate_custom_window_rule(&r).is_err());
+    }
+    for bad_width in [0.19, 1.01, f32::NEG_INFINITY] {
+        let mut r = valid.clone();
+        r.default_column_width_proportion = Some(bad_width);
+        assert!(validate_custom_window_rule(&r).is_err());
+    }
+    for bad_id in ["", "bad id", "bad/id", "bad\"id"] {
+        let mut r = valid.clone();
+        r.id = bad_id.into();
+        assert!(validate_custom_window_rule(&r).is_err());
+    }
+    let mut bad_ws = valid.clone();
+    bad_ws.open_on_workspace = Some("work\nopen-fullscreen true".into());
+    assert!(validate_custom_window_rule(&bad_ws).is_err());
+
+    // KDL string escaping handles quotes, backslashes, and tabs safely
+    assert_eq!(escape_kdl_string(r#"foo\bar "baz""#), r#"foo\\bar \"baz\""#);
+}
+
+#[test]
+fn custom_window_rules_kdl_round_trip_preserves_user_comments_and_disabled_rules() {
+    let user_prefix = "\
+// User comment outside managed block\n\
+window-rule {\n\
+    match app-id=\"^user-pinned$\"\n\
+    open-maximized true\n\
+}\n";
+
+    let rules = vec![
+        CustomWindowRule {
+            id: "rule-1".into(),
+            name: "Bitwarden Privacy".into(),
+            app_id_regex: r#"^(?i)bitwarden$"#.into(),
+            title_regex: Some("Vault \"Locked\"".into()),
+            open_floating: true,
+            open_maximized: false,
+            open_fullscreen: false,
+            opacity: Some(0.92),
+            block_out_from_screencast: true,
+            default_column_width_proportion: Some(0.5),
+            open_on_workspace: Some("2".into()),
+            enabled: true,
+        },
+        CustomWindowRule {
+            id: "rule-2".into(),
+            name: "Disabled Terminal Rule".into(),
+            app_id_regex: "^Alacritty$".into(),
+            title_regex: None,
+            open_floating: false,
+            open_maximized: true,
+            open_fullscreen: false,
+            opacity: Some(0.85),
+            block_out_from_screencast: false,
+            default_column_width_proportion: None,
+            open_on_workspace: None,
+            enabled: false,
+        },
+    ];
+
+    let updated = upsert_custom_window_rules_in_kdl(user_prefix, &rules).unwrap();
+    assert!(updated.contains("match app-id=\"^user-pinned$\""));
+    assert!(updated.contains(CUSTOM_WINDOW_RULES_BEGIN_MARKER));
+    assert!(updated.contains(CUSTOM_WINDOW_RULES_END_MARKER));
+    assert!(updated.contains("block-out-from \"screen-capture\""));
+    assert!(updated.contains("default-column-width { proportion 0.50; }"));
+    assert!(updated.contains("// window-rule {"));
+
+    let parsed = parse_custom_window_rules_from_kdl(&updated);
+    assert_eq!(parsed, rules);
+
+    // Clearing all managed rules strips ONLY the managed block and restores user content intact
+    let cleared = upsert_custom_window_rules_in_kdl(&updated, &[]).unwrap();
+    assert!(!cleared.contains(CUSTOM_WINDOW_RULES_BEGIN_MARKER));
+    assert!(!cleared.contains(CUSTOM_WINDOW_RULES_END_MARKER));
+    assert!(parse_custom_window_rules_from_kdl(&cleared).is_empty());
+    assert_eq!(cleared, user_prefix);
+}
+
+#[tokio::test]
+async fn save_custom_window_rules_validated_writes_atomically_and_blocks_invalid_tree() {
+    let dir = unique_temp_dir("niridesk-win-rules-io");
+    let niri_dir = dir.join("niri");
+    let conf_dir = niri_dir.join("conf");
+    fs::create_dir_all(&conf_dir).unwrap();
+
+    fs::write(
+        niri_dir.join("config.kdl"),
+        "include optional=true \"conf/custom-window-rules.kdl\"\n",
+    )
+    .unwrap();
+
+    let rules = vec![CustomWindowRule {
+        id: "zed-layout".into(),
+        name: "Zed Wide Column".into(),
+        app_id_regex: r#"^dev\.zed\.Zed$"#.into(),
+        title_regex: None,
+        open_floating: false,
+        open_maximized: false,
+        open_fullscreen: false,
+        opacity: Some(0.95),
+        block_out_from_screencast: false,
+        default_column_width_proportion: Some(0.67),
+        open_on_workspace: Some("code".into()),
+        enabled: true,
+    }];
+
+    save_custom_window_rules_validated(&niri_dir, &rules)
+        .await
+        .expect("valid custom window rule passes staged niri validate");
+
+    let loaded = load_custom_window_rules(&niri_dir);
+    assert_eq!(loaded, rules);
+
+    let raw_on_disk = fs::read_to_string(conf_dir.join("custom-window-rules.kdl")).unwrap();
+    assert!(raw_on_disk.contains("NiriDesk · Studio-Managed Custom Window Rules"));
+    assert!(raw_on_disk.contains("default-column-width { proportion 0.67; }"));
+
+    // Clearing back to empty preserves clean header comments and passes niri validate
+    save_custom_window_rules_validated(&niri_dir, &[])
+        .await
+        .expect("clearing custom window rules leaves valid commented KDL");
+    assert!(load_custom_window_rules(&niri_dir).is_empty());
+    let after_clear = fs::read_to_string(conf_dir.join("custom-window-rules.kdl")).unwrap();
+    assert!(after_clear.contains("NiriDesk · Studio-Managed Custom Window Rules"));
+
+    // Broken root config.kdl rejects save before mutating custom-window-rules.kdl
+    fs::write(
+        niri_dir.join("config.kdl"),
+        "unknown-niri-directive-should-fail 123\ninclude optional=true \"conf/custom-window-rules.kdl\"\n",
+    )
+    .unwrap();
+    if command_in_path("niri") {
+        let err = save_custom_window_rules_validated(&niri_dir, &rules).await;
+        assert!(err.is_err(), "broken config tree must reject save");
+        assert_eq!(
+            fs::read_to_string(conf_dir.join("custom-window-rules.kdl")).unwrap(),
+            after_clear
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn notification_history_sqlite_helpers_and_notify_send_args_work() {
+    let dir = unique_temp_dir("niridesk-notif-hist");
+    let db_path = dir.join("shell.db");
+
+    // Missing DB returns empty vec gracefully
+    assert!(
+        load_recent_notification_history_from(&db_path, 20)
+            .unwrap()
+            .is_empty()
+    );
+
+    let store = StateStore::open_wal(&db_path).unwrap();
+    store
+        .insert_notification(&NewNotification {
+            external_id: Some(1),
+            app_name: "Steam".into(),
+            app_icon: "steam".into(),
+            summary: "Friend online".into(),
+            body: "NiriDesk is now playing".into(),
+            category: "presence".into(),
+            urgency: 1,
+            actions: Vec::new(),
+            timestamp_ms: 1_700_000_001_000,
+            read: false,
+        })
+        .unwrap();
+    store
+        .insert_notification(&NewNotification {
+            external_id: Some(2),
+            app_name: "NiriDesk Studio".into(),
+            app_icon: "dialog-information-symbolic".into(),
+            summary: "Rule Test".into(),
+            body: "Testing notification routing".into(),
+            category: "".into(),
+            urgency: 2,
+            actions: Vec::new(),
+            timestamp_ms: 1_700_000_002_000,
+            read: true,
+        })
+        .unwrap();
+    drop(store);
+
+    let rows = load_recent_notification_history_from(&db_path, 10).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].app_name, "NiriDesk Studio");
+    assert_eq!(rows[0].urgency, 2);
+    assert_eq!(rows[1].app_name, "Steam");
+
+    let cleared = clear_notification_history_from(&db_path).unwrap();
+    assert_eq!(cleared, 2);
+    assert!(
+        load_recent_notification_history_from(&db_path, 10)
+            .unwrap()
+            .is_empty()
+    );
+
+    let args = build_notify_send_args("Discord", "New Ping", "Hello from NiriDesk", 2).unwrap();
+    assert_eq!(
+        args,
+        vec![
+            "-a",
+            "Discord",
+            "-u",
+            "critical",
+            "-i",
+            "dialog-information-symbolic",
+            "New Ping",
+            "Hello from NiriDesk",
+        ]
+    );
+    assert!(build_notify_send_args("", "Summary", "Body", 1).is_err());
+    assert!(build_notify_send_args("App", "", "Body", 1).is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn custom_window_rules_read_rejects_oversized_kdl() {
+    let dir = unique_temp_dir("niridesk-window-rules-oversize");
+    let path = dir.join("custom-window-rules.kdl");
+    let big = vec![b'/'; MAX_CUSTOM_WINDOW_RULES_BYTES + 1];
+    fs::write(&path, big).unwrap();
+    assert!(read_existing_file_and_mode(&path).is_err());
+    let _ = fs::remove_dir_all(&dir);
+}

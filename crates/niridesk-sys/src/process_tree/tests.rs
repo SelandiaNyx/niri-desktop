@@ -1,0 +1,377 @@
+//! Unit tests for `niridesk_sys::process_tree` (cgroup parsing, 5-pass grouping, PSS totals,
+//! cycle-safe DFS, and fail-closed batch group governance).
+//!
+//! - **Safety boundaries**: Pure in-memory fixtures; never signals real user processes.
+
+use crate::system_ops::ProcessEntry;
+
+use super::group_actions::{
+    apply_cpu_affinity_to_group, suspend_or_resume_process_group, terminate_user_process_group,
+};
+use super::grouping::build_process_groups;
+use super::models_and_classify::{
+    CgroupGroupUnit, ProcessAppIdentity, ProcessGroupSort, SubprocessRole,
+    extract_cgroup_grouping_unit,
+};
+
+#[allow(clippy::too_many_arguments)]
+fn mk_proc(
+    pid: i32,
+    ppid: i32,
+    name: &str,
+    cmdline: &str,
+    cpu: f32,
+    rss_kib: u64,
+    pss_kib: Option<u64>,
+    cgroup_path: &str,
+    gpu: bool,
+) -> ProcessEntry {
+    ProcessEntry {
+        pid,
+        ppid,
+        uid: 1000,
+        owned_by_current_user: true,
+        name: name.to_string(),
+        cmdline: cmdline.to_string(),
+        cpu_percent: cpu,
+        rss_kib,
+        pss_kib,
+        cgroup_path: cgroup_path.to_string(),
+        uses_drm_gpu: gpu,
+    }
+}
+
+#[test]
+fn cgroup_parser_extracts_app_scopes_services_and_containers_while_ignoring_generic_slices() {
+    assert_eq!(
+        extract_cgroup_grouping_unit("/user.slice/user-1000.slice/session-9.scope"),
+        None
+    );
+    assert_eq!(
+        extract_cgroup_grouping_unit("/user.slice/user-1000.slice/user@1000.service/init.scope"),
+        None
+    );
+    assert_eq!(extract_cgroup_grouping_unit("/"), None);
+
+    assert_eq!(
+        extract_cgroup_grouping_unit(
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/app-com.google.Chrome-15855.scope"
+        ),
+        Some(CgroupGroupUnit::AppScope {
+            unit: "app-com.google.Chrome-15855.scope".into(),
+            root_pid: Some(15855),
+            is_distinct_game_scope: false,
+        })
+    );
+    assert_eq!(
+        extract_cgroup_grouping_unit(
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/run-p279678-i320630.scope"
+        ),
+        Some(CgroupGroupUnit::AppScope {
+            unit: "run-p279678-i320630.scope".into(),
+            root_pid: Some(279678),
+            is_distinct_game_scope: false,
+        })
+    );
+    assert_eq!(
+        extract_cgroup_grouping_unit(
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/app-steam-app394360-405036.scope"
+        ),
+        Some(CgroupGroupUnit::AppScope {
+            unit: "app-steam-app394360-405036.scope".into(),
+            root_pid: Some(405036),
+            is_distinct_game_scope: true,
+        })
+    );
+    assert_eq!(
+        extract_cgroup_grouping_unit("/lxc.payload.waydroid"),
+        Some(CgroupGroupUnit::Container {
+            container_key: "lxc:waydroid".into(),
+        })
+    );
+    assert_eq!(
+        extract_cgroup_grouping_unit(
+            "/user.slice/user-1000.slice/user@1000.service/session.slice/niridesk-shell.service"
+        ),
+        Some(CgroupGroupUnit::Service {
+            unit: "niridesk-shell.service".into(),
+        })
+    );
+}
+
+#[test]
+fn groups_chrome_qq_steam_game_and_waydroid_accurately_with_true_pss_totals() {
+    let procs = vec![
+        // Chrome split across app-com.google.Chrome-15855.scope + app-niri-sh-15855.scope
+        mk_proc(
+            15855,
+            13844,
+            "chrome",
+            "/opt/google/chrome/chrome",
+            4.0,
+            400_000,
+            Some(220_000),
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/app-com.google.Chrome-15855.scope",
+            false,
+        ),
+        mk_proc(
+            15876,
+            15855,
+            "chrome",
+            "/opt/google/chrome/chrome --type=gpu-process",
+            6.5,
+            500_000,
+            Some(280_000),
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/app-com.google.Chrome-15855.scope",
+            true,
+        ),
+        mk_proc(
+            15860,
+            15855,
+            "cat",
+            "cat",
+            0.0,
+            4_000,
+            Some(500),
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/app-com.google.Chrome-15855.scope",
+            false,
+        ),
+        mk_proc(
+            15863,
+            13844,
+            "chrome_crashpad",
+            "/opt/google/chrome/chrome_crashpad_handler",
+            0.1,
+            10_000,
+            Some(2_500),
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/app-niri-sh-15855.scope",
+            false,
+        ),
+        // QQ split across app-org.chromium.Chromium-279678.scope + run-p279678-i320630.scope
+        mk_proc(
+            279678,
+            13844,
+            "qq",
+            "/opt/QQ/qq",
+            2.0,
+            300_000,
+            Some(150_000),
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/app-org.chromium.Chromium-279678.scope",
+            true,
+        ),
+        mk_proc(
+            279684,
+            279678,
+            "qq",
+            "/opt/QQ/qq --type=renderer",
+            1.5,
+            250_000,
+            Some(90_000),
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/run-p279678-i320630.scope",
+            false,
+        ),
+        // Steam launcher in run-p105155-i106422.scope
+        mk_proc(
+            105155,
+            13844,
+            "bash",
+            "bash /usr/bin/steam",
+            0.0,
+            4_000,
+            Some(1_000),
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/run-p105155-i106422.scope",
+            false,
+        ),
+        mk_proc(
+            108639,
+            105155,
+            "steam",
+            "/home/user/.local/share/Steam/ubuntu12_32/steam",
+            1.2,
+            300_000,
+            Some(180_000),
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/run-p105155-i106422.scope",
+            false,
+        ),
+        mk_proc(
+            108689,
+            108639,
+            "steamwebhelper",
+            "steamwebhelper --type=renderer",
+            2.3,
+            450_000,
+            Some(200_000),
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/run-p105155-i106422.scope",
+            true,
+        ),
+        // Distinct Steam game scope MUST stay separate from Steam launcher!
+        mk_proc(
+            405036,
+            108639,
+            "hoi4",
+            "/games/steamapps/common/Hearts of Iron IV/hoi4",
+            42.0,
+            2_000_000,
+            Some(1_900_000),
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/app-steam-app394360-405036.scope",
+            true,
+        ),
+        // Waydroid host session + LXC payload merge into 1 Waydroid group
+        mk_proc(
+            15343,
+            13844,
+            "python3",
+            "python3 /usr/bin/waydroid session start",
+            0.2,
+            40_000,
+            Some(22_000),
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/run-p15343-i8989.scope",
+            false,
+        ),
+        mk_proc(
+            15561,
+            15389,
+            "surfaceflinger",
+            "/system/bin/surfaceflinger",
+            1.0,
+            90_000,
+            Some(65_000),
+            "/lxc.payload.waydroid",
+            true,
+        ),
+    ];
+
+    let groups = build_process_groups(&procs, ProcessGroupSort::Memory, 999_999, |p| {
+        let cmd = p.cmdline.to_ascii_lowercase();
+        if cmd.contains("/opt/google/chrome/") {
+            Some(ProcessAppIdentity {
+                app_key: "google-chrome".into(),
+                display_name: "Google Chrome".into(),
+                icon: Some("google-chrome".into()),
+                is_desktop_app: true,
+            })
+        } else if cmd.contains("/opt/qq/") {
+            Some(ProcessAppIdentity {
+                app_key: "qq".into(),
+                display_name: "QQ".into(),
+                icon: Some("qq".into()),
+                is_desktop_app: true,
+            })
+        } else if cmd.contains("steam") && !cmd.contains("hoi4") {
+            Some(ProcessAppIdentity {
+                app_key: "steam".into(),
+                display_name: "Steam".into(),
+                icon: Some("steam".into()),
+                is_desktop_app: true,
+            })
+        } else if cmd.contains("waydroid") || p.cgroup_path.contains("waydroid") {
+            Some(ProcessAppIdentity {
+                app_key: "waydroid".into(),
+                display_name: "Waydroid".into(),
+                icon: Some("waydroid".into()),
+                is_desktop_app: true,
+            })
+        } else {
+            None
+        }
+    });
+
+    assert_eq!(groups.len(), 5, "expected Game, Chrome, Steam, QQ, Waydroid");
+
+    // Top by memory: Steam game `hoi4` kept separate from Steam launcher.
+    assert_eq!(groups[0].display_name, "hoi4");
+    assert_eq!(groups[0].members.len(), 1);
+    assert_eq!(groups[0].total_mem_kib, 1_900_000);
+
+    let chrome = groups
+        .iter()
+        .find(|g| g.display_name == "Google Chrome")
+        .expect("Chrome group");
+    assert_eq!(
+        chrome.members.len(),
+        4,
+        "chrome + gpu + cat + crashpad merged"
+    );
+    assert_eq!(
+        chrome.total_mem_kib, 503_000,
+        "exact sum(PSS), not inflated RSS"
+    );
+    assert_eq!(chrome.total_rss_kib, 914_000);
+    assert!(chrome.uses_pss && chrome.all_pss_exact);
+    assert!(chrome.uses_drm_gpu);
+    // Verify internal tree depth: 15855 at depth 0, 15876 & 15860 at depth 1
+    let gpu_node = chrome
+        .members
+        .iter()
+        .find(|m| m.process.pid == 15876)
+        .unwrap();
+    assert_eq!(gpu_node.depth, 1);
+    assert_eq!(gpu_node.role, Some(SubprocessRole::GpuProcess));
+
+    let qq = groups
+        .iter()
+        .find(|g| g.display_name == "QQ")
+        .expect("QQ group");
+    assert_eq!(qq.members.len(), 2, "cross-scope QQ processes merged");
+    assert_eq!(qq.total_mem_kib, 240_000);
+
+    let steam = groups
+        .iter()
+        .find(|g| g.display_name == "Steam")
+        .expect("Steam group");
+    assert_eq!(
+        steam.members.len(),
+        3,
+        "bash + steam + steamwebhelper merged"
+    );
+    assert_eq!(steam.total_mem_kib, 381_000);
+
+    let waydroid = groups
+        .iter()
+        .find(|g| g.display_name == "Waydroid")
+        .expect("Waydroid group");
+    assert_eq!(
+        waydroid.members.len(),
+        2,
+        "host python3 + lxc.payload merged"
+    );
+    assert_eq!(waydroid.total_mem_kib, 87_000);
+}
+
+#[test]
+fn cyclic_ppid_graphs_never_loop_or_drop_members_and_protected_group_ops_fail_closed() {
+    let cyclic = vec![
+        mk_proc(
+            200,
+            201,
+            "worker",
+            "worker a",
+            1.0,
+            10_000,
+            Some(5_000),
+            "/app.slice/app-worker-200.scope",
+            false,
+        ),
+        mk_proc(
+            201,
+            200,
+            "worker",
+            "worker b",
+            2.0,
+            12_000,
+            Some(6_000),
+            "/app.slice/app-worker-200.scope",
+            false,
+        ),
+    ];
+    let groups = build_process_groups(&cyclic, ProcessGroupSort::Cpu, 999_999, |_| None);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].members.len(), 2);
+
+    // Batch operations strictly reject protected/self PIDs.
+    let self_pid = std::process::id() as i32;
+    assert!(terminate_user_process_group(&[0, 1, self_pid], false).is_err());
+    assert!(suspend_or_resume_process_group(&[1, self_pid], true).is_err());
+    assert!(apply_cpu_affinity_to_group(&[1, self_pid], &[0]).is_err());
+    assert!(apply_cpu_affinity_to_group(&[999_999], &[]).is_err());
+}
