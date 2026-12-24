@@ -9,7 +9,7 @@
 //!   strict `niridesk_sys::fs_safe` XDG resolution.
 //! - `tests`: isolated tests covering detach survival, executable-bit checks, and theme targets.
 //!
-//! Explicitly does NOT own D-Bus protocols (`dbus_bridge.rs`), PipeWire/brightness
+//! Explicitly does NOT own D-Bus protocols (`dbus_bridge/`), PipeWire/brightness
 //! (`audio_brightness.rs`), Niri/telemetry workers (`telemetry_workers/`), or wallpaper rendering
 //! (`wallpaper/`).
 

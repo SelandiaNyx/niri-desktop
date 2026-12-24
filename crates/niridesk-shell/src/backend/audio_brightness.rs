@@ -8,7 +8,7 @@
 //! - Dedicated persistent OS thread (`niridesk-wl-gamma`) driving `NightLightController` over
 //!   Wayland `wlr-gamma-control-unstable-v1` with burst-drain coalescing across `[2500K..6500K]`
 //!
-//! Explicitly does NOT own D-Bus services (`dbus_bridge.rs`), Niri IPC or hardware telemetry
+//! Explicitly does NOT own D-Bus services (`dbus_bridge/`), Niri IPC or hardware telemetry
 //! (`telemetry_workers/`), wallpaper rendering (`wallpaper/`), or theme writing (`launchers/`).
 //!
 //! ## Shutdown Invariant

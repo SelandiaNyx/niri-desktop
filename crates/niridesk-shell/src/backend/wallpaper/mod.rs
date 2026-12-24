@@ -6,7 +6,7 @@
 //!   resolution, and render-action dispatch.
 //!
 //! Explicitly does NOT own Niri IPC sockets (`telemetry_workers/`), PipeWire control
-//! (`audio_brightness.rs`), D-Bus services (`dbus_bridge.rs`), or cross-app theme files
+//! (`audio_brightness.rs`), D-Bus services (`dbus_bridge/`), or cross-app theme files
 //! (`launchers/`).
 //!
 //! ## Fault-Isolation & Sync Invariants
