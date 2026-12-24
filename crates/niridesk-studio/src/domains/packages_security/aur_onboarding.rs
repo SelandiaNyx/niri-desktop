@@ -7,7 +7,7 @@
 //!     toggles (`BottomUp`, `SudoLoop`, `Devel`, `CleanAfter`, HTTPS `AurUrl`) saved via
 //!     `save_paru_conf` / `save_yay_config_json` with deep-jump to `("configs-editor")`.
 //! - **Does NOT own**: Live Arch repo search / system upgrade / mirrorlist (`repo_upgrade.rs`),
-//!   deprecated foreign package migration (`deprecated_migration.rs`), or `/etc/pacman.conf`.
+//!   deprecated foreign package migration (`deprecated_migration/`), or `/etc/pacman.conf`.
 //! - **Safety & fault isolation**: All probes (`probe_aur_environment`) and config writes run off
 //!   the GTK main thread via `coord.spawn_scoped` + `tokio::task::spawn_blocking`; custom AUR URLs
 //!   strictly require `https://` via `validate_aur_url`; mutating controls respect `read_only_mode`;

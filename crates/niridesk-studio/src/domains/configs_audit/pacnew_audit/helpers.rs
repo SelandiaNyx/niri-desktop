@@ -1,0 +1,113 @@
+//! Pure formatting, badge mapping, deep-link resolution, and single-language sanitization
+//! helpers for Domain 10 Sub-Tab 3 (`"audit"`).
+
+use niridesk_design::{
+    UiLocale as DesignLocale, contains_cjk, tr, validate_single_language_copy,
+};
+use niridesk_ipc::{StudioTab, UiLocale};
+use niridesk_sys::{AuditSeverity, HealthAuditItem, PacFileEntry, PacFileKind};
+
+use crate::domains::BadgeKind;
+use crate::domains::home_dashboard::deep_link_for_audit_item;
+
+/// Resolve the exact `(StudioTab, card_id)` jump target for an audit row when non-OK (`Warn`/`Error`).
+pub(in super::super) fn audit_row_jump_target(
+    item: &HealthAuditItem,
+) -> Option<(StudioTab, &'static str)> {
+    (item.severity != AuditSeverity::Ok).then(|| deep_link_for_audit_item(item))
+}
+
+pub(in super::super) fn severity_badge_copy(
+    sev: AuditSeverity,
+    loc: UiLocale,
+) -> (&'static str, BadgeKind) {
+    match (sev, loc) {
+        (AuditSeverity::Ok, UiLocale::ZhCn) => ("正常", BadgeKind::Ok),
+        (AuditSeverity::Warn, UiLocale::ZhCn) => ("提示", BadgeKind::Warn),
+        (AuditSeverity::Error, UiLocale::ZhCn) => ("异常", BadgeKind::Err),
+        (AuditSeverity::Ok, UiLocale::EnUs) => ("OK", BadgeKind::Ok),
+        (AuditSeverity::Warn, UiLocale::EnUs) => ("Warning", BadgeKind::Warn),
+        (AuditSeverity::Error, UiLocale::EnUs) => ("Error", BadgeKind::Err),
+    }
+}
+
+/// Guarantee every dynamic audit string (which may embed raw PCI ID database strings or
+/// `"unknown"`) passes `validate_single_language_copy`.
+pub(in super::super) fn sanitize_audit_text(
+    raw: &str,
+    fallback_zh: &str,
+    fallback_en: &str,
+    loc: UiLocale,
+) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    match loc {
+        UiLocale::EnUs => {
+            if !contains_cjk(trimmed)
+                && validate_single_language_copy(DesignLocale::EnUs, trimmed).is_ok()
+            {
+                trimmed.to_string()
+            } else {
+                fallback_en.to_string()
+            }
+        }
+        UiLocale::ZhCn => {
+            if validate_single_language_copy(DesignLocale::ZhCn, trimmed).is_ok() {
+                return trimmed.to_string();
+            }
+            let normalized = trimmed
+                .replace("Intel Corporation", "Intel")
+                .replace("Graphics", "图形核心")
+                .replace("Device", "设备")
+                .replace("Corporation", "")
+                .replace("unknown", "未知");
+            if validate_single_language_copy(DesignLocale::ZhCn, &normalized).is_ok() {
+                normalized
+            } else {
+                fallback_zh.to_string()
+            }
+        }
+    }
+}
+
+pub(in super::super) fn format_pac_count_badge(count: usize, loc: UiLocale) -> (String, BadgeKind) {
+    if count == 0 {
+        (
+            tr(loc, "0 项待处理", "0 Pending").to_string(),
+            BadgeKind::Ok,
+        )
+    } else if loc.is_zh() {
+        (format!("{count} 项待处理"), BadgeKind::Warn)
+    } else {
+        (format!("{count} Pending"), BadgeKind::Warn)
+    }
+}
+
+pub(in super::super) fn format_pac_kind_badge(kind: PacFileKind) -> &'static str {
+    kind.suffix()
+}
+
+pub(in super::super) fn format_pac_status_badge(
+    entry: &PacFileEntry,
+    loc: UiLocale,
+) -> (&'static str, BadgeKind) {
+    if entry.is_sensitive_auth {
+        (
+            tr(loc, "敏感认证保护", "Protected Auth"),
+            BadgeKind::Err,
+        )
+    } else if entry.requires_root_read {
+        (
+            tr(loc, "需管理员读取", "Root Read Needed"),
+            BadgeKind::Warn,
+        )
+    } else if entry.identical {
+        (tr(loc, "内容一致", "Identical"), BadgeKind::Ok)
+    } else if !entry.live_exists {
+        (tr(loc, "现行配置缺失", "Live Missing"), BadgeKind::Warn)
+    } else {
+        (tr(loc, "存在差异", "Differs"), BadgeKind::Warn)
+    }
+}

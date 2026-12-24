@@ -1,7 +1,7 @@
 //! Domain 8 — 5-Sub-Tab App Store, Safe System Upgrade, Installed Software & Port Firewall
 //! Workspace (`StudioTab::PackagesSecurity`):
 //! - Sub-tab `"store"` (`app_store.rs`): Curated Everyday GUI App Store (`"pkg-app-store"`)
-//! - Sub-tab `"repo"` (`aur_onboarding.rs` + `repo_upgrade.rs` + `deprecated_migration.rs`):
+//! - Sub-tab `"repo"` (`aur_onboarding.rs` + `repo_upgrade.rs` + `deprecated_migration/`):
 //!   AUR Helper Onboarding & Behavior Configurator (`"pkg-aur-onboarding"`), One-Click Snapper +
 //!   `pacman -Syu` Upgrade & Live Arch/AUR Search (`"pkg-repo-search"`), Deprecated / Orphaned /
 //!   Out-of-Date Foreign Package Migration (`"pkg-deprecated-migration"`), Package Summary &

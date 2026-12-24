@@ -5,6 +5,17 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Phase 2 Modularization (Track 1 — Sub-Wave M17)
+- **Decomposed top 5 remaining `>1,095`-line monoliths into 26 cohesive files** (`mod.rs` `20–43` LoC, every leaf `<= 563` LoC, `//!` identity headers throughout; zero API, widget, copy, CSS, or test loss):
+  - `crates/niridesk-studio/src/domains/configs_audit/pacnew_audit/` (6 files: `mod.rs` 26, `helpers.rs` 113, `health_card.rs` 222, `pacnew_card.rs` 365, `pacnew_rows.rs` 452, `tests.rs` 71)
+  - `crates/niridesk-ctl/src/completions/` (5 files: `mod.rs` 20, `specs.rs` 348, `commands.rs` 382, `generators.rs` 258, `tests.rs` 160)
+  - `crates/niridesk-studio/src/domains/packages_security/deprecated_migration/` (5 files: `mod.rs` 19, `helpers.rs` 177, `card.rs` 403, `row_widget.rs` 379, `tests.rs` 183)
+  - `crates/niridesk-shell/src/surfaces/quick_deck/focus_timer/` (6 files: `mod.rs` 30, `rail_bus.rs` 73, `state.rs` 429, `runtime.rs` 228, `section_ui.rs` 318, `tests.rs` 72)
+  - `crates/niridesk-design/src/color_field/` (`mod.rs` `1,099 → 43`, extracted `variants.rs` 340, `solver.rs` 563, `tests.rs` 200)
+- Remaining `>1,000`-line `.rs` files in `crates/` (`LC_ALL=C`) reduced from **22** to **17**.
+- **Doc sync**: Updated references across `docs/FILE_MAP.md`, `docs/ARCHITECTURE.md`, `README.md`, `VALIDATION.md`, `HANDOVER.md`, `CHANGELOG.md`, `configs_audit/mod.rs`, `packages_security/mod.rs`, and `aur_onboarding.rs`.
+- **Verified**: `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings, 8.21s), full 9-binary release build (exit 0, 2m 36s), `./check.sh --config && ./check.sh --tests` exit 0 (**`1,025` Rust files / `875` prod files / `135` `unsafe` files audited with 0 missing proofs**, **`SUITES=39 TOTAL_PASSED=1105 TOTAL_FAILED=0 TOTAL_IGNORED=0`**, **8/8 `--self-test` green**, `niridesk-stage` **10/10** with `0` forbidden libs, `niridesk-capture` **8/8**, `niridesk-rgb` **7/7**, `niridesk-studio`: `max_domain_min_w=706 <= 728`, `widgets=23,205`, `zh/en=11,780`, `jump_cards_audited=111`, `css_validated=152`). 240 Hz isolated headless Chaos Monkey: **`CAIRO_SOLO` `ACTUAL_MRC=0`** (`"passed": true`, `"failures": []`, 5/5 stages, `p50=188 us`, `p95=5,014 us`, `p99=13,147 us`, `max=28,633 us`, `rss_delta_kib=7,008`, `fd_delta=0`, `wayland_keyboard_gate_verified=true`, `gtk_warnings=[]`, **`SHELL_ISSUES=0`**, **`NIRI_ISSUES=0`**) and default **`VULKAN_FIRST` `ACTUAL_MRC=0`** (`"passed": true`, `"failures": []`, 5/5 stages, `p50=157 us`, `p95=4,713 us`, `p99=9,235 us`, `max=20,799 us`, `rss_delta_kib=3,280`, `fd_delta=0`, `wayland_keyboard_gate_verified=true`, `gtk_warnings=[]`, **`SHELL_ISSUES=0`**, **`NIRI_ISSUES=0`**).
+
 ### Wallpaperd GL/dlopen/Bomb Hardening, Detached URL Opener & README Sync (Track 3 — Sub-Wave I12)
 - **Hardened `niridesk-wallpaperd` EGL/GLES initialization, handle teardown & image decoding**:
   - `renderer/egl_state.rs`: Wrapped `gles_dl_handle` in a local `DlHandleGuard` calling `libc::dlclose` on drop so all 5 init error paths leak zero handles; added `// SAFETY:` proofs on `eglTerminate` failure branches.

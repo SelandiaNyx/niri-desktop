@@ -14,7 +14,7 @@
 //!   - `"configs-editor"`: 3-category (`NiriModules` / `DesktopApps` / `ReadOnlySystemEtc`)
 //!     configuration editor with cross-category search, unified diff preview, syntax validation,
 //!     atomic backup save, Polkit elevation, one-click undo, and keyboard shortcuts.
-//! - **Sub-tab `"audit"` (`pacnew_audit.rs`)**:
+//! - **Sub-tab `"audit"` (`pacnew_audit/`)**:
 //!   - `"system-audit"`: 7-layer read-only system health diagnostic (`run_seven_layer_health_audit`).
 //!   - `"pacnew-resolver"`: Bounded `/etc` `.pacnew`/`.pacsave` scanner, unified diff inspector,
 //!     and Polkit-authenticated backup-before-apply / backup-before-remove actions.
