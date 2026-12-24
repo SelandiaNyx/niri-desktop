@@ -5,6 +5,16 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Phase 2 Modularization (Track 1 — Sub-Wave M12)
+- **Decomposed next 5 largest `>1,300`-line monoliths into 28 cohesive submodules** (`mod.rs` `18–62` LoC, every leaf `<= 590` LoC, `//!` identity headers throughout; zero API, copy, allowlist, CSS, or test loss; all `// SAFETY:` proofs in `idle_and_effects/{idle_watcher,idle_handle}.rs` preserved verbatim):
+  - `crates/niridesk-studio/src/domains/wallpapers/scene_controls/` (6 files: `mod.rs`, `helpers.rs`, `display_fit_card.rs`, `scene_props_panel.rs`, `scene_engine_card.rs`, `tests.rs`)
+  - `crates/niridesk-capture/src/annotations/` (6 files: `mod.rs`, `model.rs`, `document.rs`, `redaction.rs`, `render.rs`, `tests.rs`)
+  - `crates/niridesk-sys/src/wallpaper_engine/scanner/` (5 files: `mod.rs`, `models.rs`, `dedup_and_import.rs`, `library_scan.rs`, `tests.rs`)
+  - `crates/niridesk-design/src/i18n/` (5 files: `mod.rs`, `locale.rs`, `allowlist.rs`, `validator.rs`, `tests.rs`)
+  - `crates/niridesk-wayland/src/idle_and_effects/` (6 files: `mod.rs`, `idle_watcher.rs`, `idle_handle.rs`, `gamma.rs`, `blur.rs`, `tests.rs`)
+- Remaining `>1,000`-line `.rs` files in `crates/` reduced from **48** to **43**.
+- **Verified**: `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings, 20.57s), full 8-binary release build (exit 0, 2m 43s), `./check.sh --config && ./check.sh --tests` exit 0 (**`SUITES=39 TOTAL_PASSED=1083 TOTAL_FAILED=0 TOTAL_IGNORED=0`**, **8/8 `--self-test` green**, `niridesk-stage` **10/10** with `0` forbidden libs, `niridesk-capture` **8/8**, `niridesk-rgb` **7/7**, `niridesk-studio`: `max_domain_min_w=706 <= 728`, `widgets=23,205`, `zh/en=11,780`, `jump_cards_audited=111`, `css_validated=152`). 240 Hz isolated headless Chaos Monkey (`--ephemeral` + service-less private D-Bus + `--wayland-input --rounds 1 --json` + `sleep 0.8s`): **`CAIRO_SOLO` `ACTUAL_MRC=0`** (`"passed": true`, `"failures": []`, 5/5 stages passed, `rss_delta_kib=7,888`, `fd_delta=0`, `wayland_keyboard_gate_verified=true`, `gtk_warnings=[]`, **`SHELL_ISSUES=0`**, **`NIRI_ISSUES=0`**) and default **`VULKAN_FIRST` `ACTUAL_MRC=0`** (`"passed": true`, `"failures": []`, 5/5 stages passed, `rss_delta_kib=3,600`, `fd_delta=0`, `wayland_keyboard_gate_verified=true`, `gtk_warnings=[]`, **`SHELL_ISSUES=0`**, **`NIRI_ISSUES=0`**).
+
 ### Screen Recorder Deadlock Fix, POSIX Group Retry, Detached Opener Isolation & Safety/Doc Audit (Track 3 — Sub-Wave I7)
 - **Fixed `niridesk-capture` `ffmpeg` stderr pipe deadlock & unbounded finalization (`crates/niridesk-capture/src/recorder/{encoder,mod}.rs`)**:
   - Added `drain_stream_tail_bounded` (drains full pipe to EOF while retaining trailing `64 KiB`), `kill_process_group_and_reap` (with `// SAFETY:` proof), and `wait_child_bounded` (adaptive polling timeout with process-group `SIGKILL` + reap).
