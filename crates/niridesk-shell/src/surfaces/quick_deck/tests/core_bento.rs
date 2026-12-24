@@ -502,3 +502,52 @@ fn quick_deck_all_widgets_and_tooltips_obey_strict_single_language_copy() {
     });
 }
 
+#[test]
+fn quick_deck_accordion_weak_wiring_collapses_siblings_and_releases_on_drop() {
+    crate::run_on_gtk_test_thread(move || {
+        if !crate::init_gtk_test_display() {
+            return;
+        }
+        let app = gtk4::Application::builder()
+            .application_id("org.niridesk.Shell.QuickDeckAccordionWeakUnit")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let store = StateStore::open_in_memory().unwrap();
+        let model = ShellModel::new(true, store, UserDesktopState::default());
+        let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
+        let deck = QuickDeckSurface::new(&app, &model, ui_tx);
+
+        deck.audio_brightness.sink_expand_btn.emit_clicked();
+        assert_eq!(
+            deck.expanded_section(),
+            crate::state::QuickDeckSection::Audio
+        );
+        assert!(deck.audio_brightness.sink_revealer.reveals_child());
+
+        deck.connectivity.wifi_expand_btn.emit_clicked();
+        assert_eq!(
+            deck.expanded_section(),
+            crate::state::QuickDeckSection::Wifi
+        );
+        assert!(!deck.audio_brightness.sink_revealer.reveals_child());
+        assert!(deck.connectivity.wifi_revealer.reveals_child());
+
+        deck.connectivity.bt_expand_btn.emit_clicked();
+        assert_eq!(
+            deck.expanded_section(),
+            crate::state::QuickDeckSection::Bluetooth
+        );
+        assert!(!deck.connectivity.wifi_revealer.reveals_child());
+
+        let sink_weak = deck.audio_brightness.sink_revealer.downgrade();
+        let win_weak = deck.window.downgrade();
+        let win = deck.window.clone();
+        drop(deck);
+        win.destroy();
+        drop(win);
+        assert!(sink_weak.upgrade().is_none());
+        assert!(win_weak.upgrade().is_none());
+    });
+}
+

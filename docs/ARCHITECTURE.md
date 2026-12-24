@@ -47,7 +47,7 @@
 | :--- | :--- | :--- |
 | 核心库 (5) | `niridesk-ipc` | `b"ND"` 8 字节帧头小端序双编码 Unix Socket 协议（含 Niri 26.04 投屏/命名工作区/总览、`SetRailStyle`、`OpenStudioCard`）+ `stage/` 零 `tokio` NDJSON 协议 |
 | 核心库 (5) | `niridesk-backdrop` | 零 GTK 共享 Cairo / Pango / GdkPixbuf 磨砂背景、3-pass 模糊、三角抖动、光晕与电池徽章渲染库（供 `niridesk-lock` / `niridesk-greeter` 复用，防止工作区 feature 统一污染 `niridesk-stage`） |
-| 核心库 (5) | `niridesk-design` | **19 预设** × 深浅（**`114` 态 × 2 矩阵** + 极端毛玻璃校验）、`css_flatten` GTK 4.12 静态展平 CSS、3 级 WCAG AAA + `apca` 护盾、`color_field/` 壁纸动态色场、`stage_uniforms.rs`、`.ndtheme`、`day_night_schedule.rs` 与 `writers/`（31 文件双极性同步器） |
+| 核心库 (5) | `niridesk-design` | **19 预设** × 深浅（**`114` 态 × 2 矩阵** + 极端毛玻璃校验）、`css_flatten` GTK 4.12 静态展平 CSS、3 级 WCAG AAA + `apca` 护盾、`color_field/` 壁纸动态色场、`stage_uniforms/`、`.ndtheme`、`day_night_schedule.rs` 与 `writers/`（31 文件双极性同步器） |
 | 核心库 (5) | `niridesk-sys` | Niri 26.04 IPC（含 3 件套投屏事件与 EDID 三态防串屏选择器）、`workspaces_config.rs`、安全与提权原语（`fs_safe.rs` / `polkit.rs`）、拆分 `system_ops/config_manager/` 及全系统后端模块 |
 | 核心库 (5) | `niridesk-wayland` | 纯 Rust Wayland 协议层（剪贴板、虚拟键鼠、空闲抑制、Gamma 色温、背景模糊、`zwlr_screencopy_manager_v1`、`zwp_linux_dmabuf_v1`、`wp_presentation` 与无唤醒 `dmabuf_device.rs`） |
 | 原生组件 (9) | `niridesk-shell` | 常驻空间桌面守护进程（默认 `VulkanFirst` 渲染器 + `StageUiResidencePolicy`、零 `libadwaita` 依赖、惰性 `LRU(2)` CSS、`350ms` 空闲浮层 `unrealize` + 零 `unsafe` `GdkGLContext` DMA-BUF 三步回收；7 子模块 `backend/` + 模块化 `daemon/` 含 `stage_rail_bridge/` + 模块化 `surfaces/{rail[9 含 islands.rs & 独立 DBusMenu 浮层],quick_deck,dynamic_island,mpris_shared.rs,omniray,ai_drawer}/` 等） |
