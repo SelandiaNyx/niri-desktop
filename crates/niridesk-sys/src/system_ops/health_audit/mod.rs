@@ -4,6 +4,7 @@
 //! Submodules:
 //! - [`types_and_guards`]: report types, THP parser, KDL structural/marker validators,
 //!   isolated Niri guard inspector, session `environment.d` inspector, and Intel Xe PSR probe.
+//! - [`gpu_vaapi`]: vendor-agnostic Layer 2 GPU & VA-API/NVDEC evaluator (multi-GPU safe).
 //! - [`runner`]: concurrent 7-layer read-only health audit orchestrator.
 //! - [`factory_reset`]: snapshot-first transactional factory defaults restorer with rollback.
 //!
@@ -13,6 +14,7 @@
 //!   `conf/local.kdl`) and never writes to `/etc`.
 
 mod factory_reset;
+mod gpu_vaapi;
 mod runner;
 mod types_and_guards;
 

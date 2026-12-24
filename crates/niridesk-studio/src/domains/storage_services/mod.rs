@@ -9,7 +9,7 @@
 //!   - `"storage-smart-fstab"`: Physical block device SMART / NVMe health & read-only `/etc/fstab` inspector.
 //!   - `"storage-zram-maint"`: Visual ZRAM compression & `systemd-oomd`/`fstrim.timer` maintenance guards.
 //!   - `"storage-cleaner"`: Symlink-safe `~/.cache/thumbnails` & `~/.local/share/Trash` cleaner.
-//! - `"boot-snap"` (`内核引导与快照` / `Boot & Snapshots`, `boot_kernels.rs`):
+//! - `"boot-snap"` (`内核引导与快照` / `Boot & Snapshots`, `boot_kernels/`):
 //!   - `"boot-kernels"`: Bootloader (`GRUB`/`systemd-boot`), installed Arch kernels & default switcher.
 //!   - `"storage-snapper"`: Btrfs Snapper snapshot timeline + 1-click Polkit snapshot creation.
 //! - `"services"` (`系统服务与定时任务` / `Services & Timers`, `systemd_units.rs`, `timers_panel.rs`):

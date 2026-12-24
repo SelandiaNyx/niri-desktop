@@ -5,7 +5,7 @@
 //! - `smart_fstab_card`: `"storage-smart-fstab"` SMART/NVMe health & read-only `/etc/fstab` table.
 //! - `cleaner_card`: `"storage-cleaner"` symlink-safe thumbnail cache & user Trash cleaner.
 //! - `tests`: single-language copy audit across storage cache and SMART/fstab labels.
-//! - **Does NOT own**: ZRAM & maintenance guards (`zram_maint/`) or bootloader/Snapper (`boot_kernels.rs`).
+//! - **Does NOT own**: ZRAM & maintenance guards (`zram_maint/`) or bootloader/Snapper (`boot_kernels/`).
 
 mod cleaner_card;
 mod mounts_card;

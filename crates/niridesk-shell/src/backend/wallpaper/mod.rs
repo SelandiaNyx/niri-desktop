@@ -1,9 +1,9 @@
 //! Native mixed-media Wallpaper Engine backend worker for `niridesk-shell`.
 //!
-//! Coordinates `WallpaperBackendController` (`niridesk-stage` static / `niridesk-wallpaperd` video /
-//! `linux-wallpaperengine` scene fallback / GTK static crossfade), background library scanning,
-//! late-mounted volume retry after reboot, zero-latency `VideoEof` playlist advance, timed
-//! playlist rotation, smart occlusion pause, smart audio mute, and local/Workshop item resolution.
+//! ## Submodules
+//! - [`stage_bridge`]: `niridesk-stage` & `niridesk-wallpaperd` IPC forwarding and optical rail startup.
+//! - [`helpers`]: mtime-guarded `wallpaper.json` reload, split in-memory/blocking-disk item
+//!   resolution, and render-action dispatch.
 //!
 //! Explicitly does NOT own Niri IPC sockets (`telemetry_workers/`), PipeWire control
 //! (`audio_brightness.rs`), D-Bus services (`dbus_bridge.rs`), or cross-app theme files
@@ -12,25 +12,32 @@
 //! ## Fault-Isolation & Sync Invariants
 //! - `niridesk-wallpaperd` EOF notifications and 30s playlist ticks both reload `wallpaper.json`
 //!   if its mtime changed so edits saved in `niridesk-studio` take effect immediately.
-//! - Uses [`WallpaperEnv`] borrowed from `TelemetryState` and `AudioBrightnessState` so display
-//!   geometry, occlusion, performance mode, and audio state stay cleanly decoupled.
+//! - Disk fallback resolution releases the library `RwLock` before invoking
+//!   `tokio::task::spawn_blocking` so filesystem I/O never blocks a Tokio worker thread.
+
+mod helpers;
+mod stage_bridge;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use niridesk_ipc::PerfMode;
 use niridesk_sys::{
-    AspectCategory, AudioController, AudioSnapshot, WallpaperBackendController, WallpaperItem,
-    WallpaperKind, WallpaperLibraryFilter, WallpaperLibrarySnapshot, WallpaperRenderAction,
-    WallpaperResolution, WallpaperSource, WallpaperStateFile, parse_workshop_project_dir,
-    scan_wallpaper_library, sha256_hex,
+    AudioController, AudioSnapshot, WallpaperBackendController, WallpaperItem, WallpaperKind,
+    WallpaperLibraryFilter, WallpaperLibrarySnapshot, WallpaperStateFile, scan_wallpaper_library,
 };
 use tokio::sync::{Notify, RwLock, mpsc, oneshot};
 
 use crate::state::UiEvent;
 
-use super::file_mtime_if_changed;
+pub(super) use self::helpers::dispatch_wallpaper_render_action;
+#[cfg(test)]
+pub(super) use self::helpers::resolve_wallpaper_item_for_path;
+use self::helpers::{
+    current_unix_ms, find_wallpaper_item_in_library, resolve_wallpaper_item_from_disk,
+    sync_wp_controller_prefs_from_disk_if_changed,
+};
 
 /// Read-only compositor, audio, and performance context needed when applying or syncing wallpapers.
 pub(super) struct WallpaperEnv<'a> {
@@ -114,6 +121,33 @@ impl WallpaperWorker {
         }
     }
 
+    /// Resolve a wallpaper item and its assets directory without holding the library `RwLock`
+    /// across blocking filesystem fallback I/O.
+    async fn resolve_item_and_assets(
+        &self,
+        raw_path: &str,
+    ) -> (Option<WallpaperItem>, Option<PathBuf>) {
+        let (mem_hit, assets_dir) = {
+            let lib = self.library.read().await;
+            (
+                find_wallpaper_item_in_library(raw_path, &lib),
+                lib.assets_dir.clone(),
+            )
+        };
+        if mem_hit.is_some() {
+            return (mem_hit, assets_dir);
+        }
+        let raw_owned = raw_path.to_string();
+        let state_clone = self.controller.state().clone();
+        let disk_hit = tokio::task::spawn_blocking(move || {
+            resolve_wallpaper_item_from_disk(&raw_owned, &state_clone)
+        })
+        .await
+        .ok()
+        .flatten();
+        (disk_hit, assets_dir)
+    }
+
     pub(super) async fn on_screen_locked_changed(&mut self, locked: bool) {
         let _ = self.controller.set_screen_locked(locked).await;
     }
@@ -135,21 +169,12 @@ impl WallpaperWorker {
             return;
         }
 
-        let (item_opt, assets_dir) = {
-            let lib = self.library.read().await;
-            (
-                resolve_wallpaper_item_for_path(&sel.path, &lib, self.controller.state()),
-                lib.assets_dir.clone(),
-            )
-        };
+        let (item_opt, assets_dir) = self.resolve_item_and_assets(&sel.path).await;
         if let Some(item) = item_opt {
-            let eff_disp = self
-                .controller
-                .state()
-                .effective_display_for_output(
-                    Some(&item.canonical_key),
-                    env.primary_output.as_deref(),
-                );
+            let eff_disp = self.controller.state().effective_display_for_output(
+                Some(&item.canonical_key),
+                env.primary_output.as_deref(),
+            );
             let _ = self.ui_tx.send(UiEvent::WallpaperDisplayUpdated(eff_disp));
             if !self.ephemeral {
                 match self
@@ -202,155 +227,6 @@ impl WallpaperWorker {
         }
     }
 
-    /// Forward `niridesk-wallpaperd` first-frame / static `ColorFieldUpdated` event to the GTK loop.
-    pub(super) fn on_color_field_notified(&self) {
-        if let Some(niridesk_sys::WallpaperdEvent::ColorFieldUpdated {
-            path,
-            seeds_hex,
-            edge_luma_p95_permille,
-            mean_luma_permille,
-            scene_cut,
-            ..
-        }) = self.controller.take_latest_color_field()
-            && !seeds_hex.is_empty()
-        {
-            let _ = self.ui_tx.send(UiEvent::WallpaperColorFieldReady {
-                generation: None,
-                path,
-                seeds_hex,
-                edge_luma_p95_permille: Some(edge_luma_p95_permille),
-                mean_luma_permille: Some(mean_luma_permille),
-                scene_cut,
-            });
-        }
-    }
-
-    /// Forward `niridesk-stage` `ColorFieldUpdated` event to the GTK loop's `ColorFieldDamper`.
-    pub(super) fn on_stage_color_field_notified(&self) {
-        if let Some(niridesk_sys::StageEvent::ColorFieldUpdated {
-            path,
-            seeds_hex,
-            edge_luma_p95_permille,
-            mean_luma_permille,
-            scene_cut,
-        }) = self.controller.take_latest_stage_color_field()
-            && !seeds_hex.is_empty()
-        {
-            // Reorder `[top, right, bottom, left]` (Stage UBO) -> `[top, bottom, left, right]` (Shell).
-            let reordered = [
-                edge_luma_p95_permille[0],
-                edge_luma_p95_permille[2],
-                edge_luma_p95_permille[3],
-                edge_luma_p95_permille[1],
-            ];
-            let _ = self.ui_tx.send(UiEvent::WallpaperColorFieldReady {
-                generation: None,
-                path,
-                seeds_hex,
-                edge_luma_p95_permille: Some(reordered),
-                mean_luma_permille: Some(mean_luma_permille),
-                scene_cut,
-            });
-        }
-    }
-
-    pub(super) async fn sync_stage_window_adjacent(&mut self, adjacent: bool) {
-        if self.ephemeral {
-            return;
-        }
-        self.controller.set_stage_window_adjacent(adjacent).await;
-    }
-
-    pub(super) async fn sync_stage_theme(&mut self, req: &niridesk_ipc::stage::StageRequest) {
-        if self.ephemeral {
-            return;
-        }
-        self.controller.set_stage_theme(req).await;
-    }
-
-    pub(super) async fn send_stage_request(&self, req: &niridesk_ipc::stage::StageRequest) {
-        if self.ephemeral {
-            return;
-        }
-        if let Err(err) = self.controller.send_stage_request(req).await {
-            tracing::debug!(?err, "failed to send overlay/policy request to niridesk-stage");
-        }
-    }
-
-    /// Launch (or attach to) `niridesk-stage --role full` at boot in non-ephemeral sessions so
-    /// Stage takes over the optical Spatial Rail and `niridesk-shell` can unrealize its 5 GTK4
-    /// rail islands. Failures degrade cleanly to GTK4's built-in `SpatialRailSurface`.
-    pub(super) async fn start_stage_rail_if_enabled(&mut self, edge: &str) {
-        if self.ephemeral || !self.controller.is_stage_enabled() {
-            return;
-        }
-        match self.controller.ensure_stage_rail_started(edge).await {
-            Ok(pid) => {
-                tracing::info!(pid, edge, "niridesk-stage --role full attached for optical rail");
-                let _ = self
-                    .ui_tx
-                    .send(UiEvent::StageRailStateChanged { active: true });
-            }
-            Err(err) => {
-                tracing::info!(
-                    ?err,
-                    "niridesk-stage optical rail unavailable; keeping native GTK4 SpatialRailSurface"
-                );
-            }
-        }
-    }
-
-    /// Forward buffered `StageEvent::{RailAction, NeedTrayIcon}` events onto the GTK main thread.
-    pub(super) fn on_stage_rail_events_notified(&self) {
-        for ev in self.controller.drain_stage_rail_events() {
-            match ev {
-                niridesk_sys::StageEvent::RailAction { action } => {
-                    let _ = self.ui_tx.send(UiEvent::StageRailAction(action));
-                }
-                niridesk_sys::StageEvent::NeedTrayIcon {
-                    item_id,
-                    icon_hash,
-                    target_px,
-                } => {
-                    let _ = self.ui_tx.send(UiEvent::StageNeedTrayIcon {
-                        item_id,
-                        icon_hash,
-                        target_px,
-                    });
-                }
-                _ => {}
-            }
-        }
-    }
-
-    pub(super) async fn sync_stage_rail_state(&self, state: &niridesk_ipc::stage::StageRailState) {
-        if self.ephemeral {
-            return;
-        }
-        if let Err(err) = self.controller.sync_stage_rail_state(state).await {
-            tracing::debug!(?err, "failed to push SyncRailState to niridesk-stage");
-        }
-    }
-
-    pub(super) async fn upload_stage_tray_icon(
-        &self,
-        icon_hash: u64,
-        width: u16,
-        height: u16,
-        rgba_b64: String,
-    ) {
-        if self.ephemeral {
-            return;
-        }
-        if let Err(err) = self
-            .controller
-            .upload_stage_tray_icon(icon_hash, width, height, rgba_b64)
-            .await
-        {
-            tracing::debug!(?err, icon_hash, "failed to upload HiDPI tray icon to niridesk-stage");
-        }
-    }
-
     /// Instant zero-latency playlist advancement when `niridesk-wallpaperd` pushes `VideoEof`.
     pub(super) async fn on_eof_notified(&mut self, env: &WallpaperEnv<'_>) {
         sync_wp_controller_prefs_from_disk_if_changed(
@@ -384,13 +260,7 @@ impl WallpaperWorker {
                 {
                     *self.library.write().await = scanned;
                 }
-                let (item_opt, assets_dir) = {
-                    let lib = self.library.read().await;
-                    (
-                        resolve_wallpaper_item_for_path(&sel.path, &lib, self.controller.state()),
-                        lib.assets_dir.clone(),
-                    )
-                };
+                let (item_opt, assets_dir) = self.resolve_item_and_assets(&sel.path).await;
                 if let Some(item) = item_opt {
                     let eff_disp = self.controller.state().effective_display_for_output(
                         Some(&item.canonical_key),
@@ -514,13 +384,7 @@ impl WallpaperWorker {
             &mut self.last_wp_mtime,
         )
         .await;
-        let (item_opt, assets_dir) = {
-            let lib = self.library.read().await;
-            (
-                resolve_wallpaper_item_for_path(path, &lib, self.controller.state()),
-                lib.assets_dir.clone(),
-            )
-        };
+        let (item_opt, assets_dir) = self.resolve_item_and_assets(path).await;
         if let Some(item) = item_opt {
             self.apply_item_and_sync(&item, assets_dir.as_deref(), env, true)
                 .await;
@@ -717,171 +581,5 @@ impl WallpaperWorker {
             return true;
         }
         false
-    }
-}
-
-fn current_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
-
-async fn sync_wp_controller_prefs_from_disk_if_changed(
-    ctrl: &mut WallpaperBackendController,
-    last_mtime: &mut Option<SystemTime>,
-) {
-    let disk_path = WallpaperStateFile::default_path();
-    if !file_mtime_if_changed(&disk_path, last_mtime).await {
-        return;
-    }
-    let Ok(fresh) = tokio::task::spawn_blocking(move || WallpaperStateFile::load_from(&disk_path))
-        .await
-        .unwrap_or_else(|_| {
-            Err(niridesk_sys::WallpaperError::Io(std::io::Error::other(
-                "join error",
-            )))
-        })
-    else {
-        return;
-    };
-    let st = ctrl.state_mut();
-    st.roots = fresh.roots;
-    st.assets = fresh.assets;
-    st.display = fresh.display;
-    st.engine = fresh.engine;
-    st.audio = fresh.audio;
-    st.playlist = fresh.playlist;
-    st.favorites = fresh.favorites;
-    st.rating_filter = fresh.rating_filter;
-    st.manual_paused = fresh.manual_paused;
-    st.outputs = fresh.outputs;
-    if let Some(wp_props) = fresh.extra.get("wallpaper_properties") {
-        st.extra
-            .insert("wallpaper_properties".to_string(), wp_props.clone());
-    } else {
-        st.extra.remove("wallpaper_properties");
-    }
-    if let Some(scene_props) = fresh.extra.get("scene_properties") {
-        st.extra
-            .insert("scene_properties".to_string(), scene_props.clone());
-    } else {
-        st.extra.remove("scene_properties");
-    }
-}
-
-pub(super) fn resolve_wallpaper_item_for_path(
-    raw_path: &str,
-    lib: &WallpaperLibrarySnapshot,
-    state: &WallpaperStateFile,
-) -> Option<WallpaperItem> {
-    let trimmed = raw_path.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Some(found) = lib.items.iter().find(|it| {
-        it.canonical_key == trimmed
-            || it.media_path == Path::new(trimmed)
-            || it.id == trimmed
-            || it.workshop_id.as_deref() == Some(trimmed)
-    }) {
-        return Some(found.clone());
-    }
-
-    let path = Path::new(trimmed);
-    if path.is_dir() {
-        let proj = path.join("project.json");
-        if proj.is_file() {
-            return parse_workshop_project_dir(path, &proj, state);
-        }
-    } else if path.is_file() {
-        if let Some(parent) = path.parent() {
-            let proj = parent.join("project.json");
-            if proj.is_file()
-                && let Some(item) = parse_workshop_project_dir(parent, &proj, state)
-            {
-                return Some(item);
-            }
-        }
-        let ext = path
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let kind = if matches!(
-            ext.as_str(),
-            "mp4" | "webm" | "mkv" | "mov" | "m4v" | "avi"
-        ) {
-            WallpaperKind::Video
-        } else {
-            WallpaperKind::Image
-        };
-        let preview = (kind == WallpaperKind::Image).then(|| path.to_path_buf());
-        return Some(WallpaperItem {
-            id: sha256_hex(trimmed.as_bytes())[..16].to_string(),
-            workshop_id: None,
-            title: path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("Wallpaper")
-                .to_string(),
-            kind,
-            source: WallpaperSource::Local,
-            canonical_key: trimmed.to_string(),
-            project_dir: None,
-            media_path: path.to_path_buf(),
-            preview_path: preview,
-            tags: Vec::new(),
-            resolution: WallpaperResolution::Unknown,
-            dimensions: None,
-            aspect: AspectCategory::Standard16x9,
-            content_rating: "Everyone".to_string(),
-            favorite: state.is_favorite(trimmed),
-            file_size_bytes: std::fs::metadata(path).map_or(0, |m| m.len()),
-            modified_unix_secs: 0,
-        });
-    }
-    None
-}
-
-pub(super) fn dispatch_wallpaper_render_action(
-    action: WallpaperRenderAction,
-    ui_tx: &mpsc::UnboundedSender<UiEvent>,
-) {
-    match action {
-        WallpaperRenderAction::NativeGtkCrossfade { image_path } => {
-            let _ = ui_tx.send(UiEvent::WallpaperBackdropUpdated {
-                image_path: Some(image_path),
-                external_active: false,
-                fallback_notice: None,
-            });
-        }
-        WallpaperRenderAction::NativeStage { image_path, .. } => {
-            let _ = ui_tx.send(UiEvent::WallpaperBackdropUpdated {
-                image_path: Some(image_path),
-                external_active: true,
-                fallback_notice: None,
-            });
-        }
-        WallpaperRenderAction::NativeWallpaperd {
-            backdrop_fallback, ..
-        } => {
-            let _ = ui_tx.send(UiEvent::WallpaperBackdropUpdated {
-                image_path: backdrop_fallback,
-                external_active: true,
-                fallback_notice: None,
-            });
-        }
-        WallpaperRenderAction::FallbackPreview {
-            preview_path,
-            status_zh,
-            status_en,
-            ..
-        } => {
-            let _ = ui_tx.send(UiEvent::WallpaperBackdropUpdated {
-                image_path: preview_path,
-                external_active: false,
-                fallback_notice: Some((status_zh, status_en)),
-            });
-        }
     }
 }

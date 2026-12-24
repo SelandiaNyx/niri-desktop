@@ -13,7 +13,7 @@
 //! - Persistent cross-app theme sync thread (`niridesk-theme-sync`) coalescing burst theme swaps
 //!
 //! Explicitly does NOT own D-Bus protocols (`dbus_bridge.rs`), PipeWire/brightness (`audio_brightness.rs`),
-//! Niri/telemetry workers (`telemetry_workers/`), or wallpaper rendering (`wallpaper.rs`).
+//! Niri/telemetry workers (`telemetry_workers/`), or wallpaper rendering (`wallpaper/`).
 //!
 //! ## Cgroup & Reaping Invariants
 //! - Studio is intentionally launched into `app.slice` instead of `niridesk-shell.service`'s cgroup

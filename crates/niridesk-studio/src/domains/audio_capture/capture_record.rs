@@ -9,7 +9,7 @@
 //!       `Auto/AV1/HEVC/H.264`, desktop audio & microphone toggles, and graceful install link to
 //!       `PackagesSecurity`), laid out as two responsive `.nd-list` option columns.
 //!   - Output path readout + icon-only "Open Folder" launcher.
-//! - **Does NOT own**: Audio mixing/profiles (`devices_profiles.rs`, `mixer_guard.rs`) or offline
+//! - **Does NOT own**: Audio mixing/profiles (`devices_profiles.rs`, `mixer_guard/`) or offline
 //!   OCR & 24-color swatch history (`ocr_colors.rs`).
 //! - **Fault-isolation boundaries**: Disables recording/capture triggers cleanly when
 //!   `niridesk-capture`/`ffmpeg` is absent or `runtime.read_only_mode` is active; never blocks the UI thread.

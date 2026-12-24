@@ -23,6 +23,12 @@ use crate::surfaces::{
 };
 use crate::wayland_bridge::apply_empty_input_region;
 
+/// Maximum burst-deferral retries (`32 × 96 ms ≈ 3.07 s`) while `surface_burst_active` stays hot.
+/// Raising this from `8` (`768 ms`) prevents mid-burst `zwlr_layer_surface_v1` teardown and costly
+/// 60 Hz re-map `wl_display_roundtrip()` stalls without adding idle latency (`burst_active` clears
+/// 240 ms after the final transition).
+const MAX_BURST_UNMAP_RETRIES: u8 = 32;
+
 impl ShellCoordinator {
     /// Rebind Layer-Shell surfaces after GDK monitor hotplug or DPMS wake without resurrecting an
     /// intentionally suspended static wallpaper while an external renderer owns the background.
@@ -356,7 +362,7 @@ impl ShellCoordinator {
                 }
                 return;
             }
-            if burst_active && burst_retries < 8 {
+            if burst_active && burst_retries < MAX_BURST_UNMAP_RETRIES {
                 Self::schedule_deferred_unmap_step(
                     &strong,
                     key,

@@ -20,6 +20,7 @@ use super::super::bootstrap_tier::load_bootstrap_profile;
 use super::super::keyring_audit::KeyringUnlockState;
 use super::super::storage_and_packages::{probe_remote_and_security, systemctl_is_active};
 use super::super::{command_in_path, current_unix_ms};
+use super::gpu_vaapi::evaluate_gpu_vaapi_layer;
 use super::types_and_guards::{
     AuditSeverity, HealthAuditItem, SessionEnvAudit, SystemHealthAuditReport,
     has_active_xe_psr_guard, inspect_niri_guard_kdls, inspect_session_env_dropins,
@@ -29,322 +30,8 @@ use crate::arch_maintenance::{ETC_ROOT_PATH, scan_pac_files, scan_pac_files_in};
 use crate::arch_mirrors_bundle::default_xdg_config_dir;
 use crate::audio::pulse_library_version;
 use crate::deep_kernel::scan_vaapi_drivers_in;
-use crate::hardware::{GpuDeviceInfo, discover_gpus};
+use crate::hardware::discover_gpus;
 use crate::niri::validate_niri_config;
-
-fn has_dri_driver(drivers: &[String], target: &str) -> bool {
-    drivers.iter().any(|d| d.eq_ignore_ascii_case(target))
-}
-
-/// Evaluate Layer 2 (GPU & VA-API / NVDEC) cleanly across Intel, AMD, NVIDIA, Nouveau, VirtIO,
-/// and unknown DRM drivers without assuming Intel-only hardware.
-pub(crate) fn evaluate_gpu_vaapi_layer(
-    gpus: &[GpuDeviceInfo],
-    dri_vaapi_drivers: &[String],
-    has_nvidia_nvdec: bool,
-    has_xe_psr_guard: bool,
-) -> (AuditSeverity, String, String, String, String) {
-    let Some(primary) = gpus.first() else {
-        return (
-            AuditSeverity::Warn,
-            "未发现 DRM 图形加速设备".to_string(),
-            "No DRM GPU device discovered".to_string(),
-            "检查内核显卡驱动加载状态或 DRM 权限".to_string(),
-            "Check kernel GPU driver loading and DRM render permissions".to_string(),
-        );
-    };
-
-    let render_ok = primary.render_node.is_some();
-    let drv = primary.driver.as_str();
-    let vendor = primary.vendor_id.as_str();
-
-    if drv == "xe" || drv == "i915" || vendor.eq_ignore_ascii_case("8086") {
-        let has_ihd = has_dri_driver(dri_vaapi_drivers, "iHD_drv_video.so");
-        let has_i965 = has_dri_driver(dri_vaapi_drivers, "i965_drv_video.so");
-        let vaapi_ok = if drv == "xe" {
-            has_ihd
-        } else {
-            has_ihd || has_i965
-        };
-        let vaapi_tag = if !has_ihd && has_i965 && drv != "xe" {
-            "i965"
-        } else {
-            "iHD"
-        };
-        let sev = if render_ok && vaapi_ok {
-            AuditSeverity::Ok
-        } else {
-            AuditSeverity::Warn
-        };
-        let (hint_zh, hint_en) = if !vaapi_ok {
-            if drv == "i915" {
-                (
-                    "安装 intel-media-driver（老架构可安装 libva-intel-driver）以启用硬件视频编解码",
-                    "Install intel-media-driver (or libva-intel-driver on legacy Intel) for hardware video acceleration",
-                )
-            } else {
-                (
-                    "安装 intel-media-driver 以启用硬件视频编解码",
-                    "Install intel-media-driver for hardware video acceleration",
-                )
-            }
-        } else if !render_ok {
-            (
-                "未检测到 DRM 渲染节点，请检查内核驱动与 render 用户组权限",
-                "DRM render node is missing; check kernel driver binding and render group permissions",
-            )
-        } else {
-            ("", "")
-        };
-        return (
-            sev,
-            format!(
-                "{}（驱动 {}），VA-API {}：{}，PSR 防闪烁：{}",
-                primary.model_name,
-                primary.driver,
-                vaapi_tag,
-                if vaapi_ok { "已就绪" } else { "未安装" },
-                if has_xe_psr_guard {
-                    "已启用"
-                } else {
-                    "默认"
-                }
-            ),
-            format!(
-                "{} (driver {}), VA-API {}: {}, PSR guard: {}",
-                primary.model_name,
-                primary.driver,
-                vaapi_tag,
-                if vaapi_ok { "ready" } else { "missing" },
-                if has_xe_psr_guard {
-                    "active"
-                } else {
-                    "default"
-                }
-            ),
-            hint_zh.to_string(),
-            hint_en.to_string(),
-        );
-    }
-
-    if drv == "amdgpu" || drv == "radeon" || vendor.eq_ignore_ascii_case("1002") {
-        let has_radeonsi = has_dri_driver(dri_vaapi_drivers, "radeonsi_drv_video.so");
-        let has_r600 = has_dri_driver(dri_vaapi_drivers, "r600_drv_video.so");
-        let vaapi_ok = if drv == "radeon" {
-            has_radeonsi || has_r600
-        } else {
-            has_radeonsi
-        };
-        let sev = if render_ok && vaapi_ok {
-            AuditSeverity::Ok
-        } else {
-            AuditSeverity::Warn
-        };
-        let (hint_zh, hint_en) = if !vaapi_ok {
-            (
-                "安装 mesa 以启用 AMD VA-API 硬件视频编解码",
-                "Install mesa to enable AMD VA-API hardware video acceleration",
-            )
-        } else if !render_ok {
-            (
-                "未检测到 DRM 渲染节点，请检查 amdgpu 驱动加载与 render 用户组权限",
-                "DRM render node is missing; check amdgpu driver binding and render group permissions",
-            )
-        } else {
-            ("", "")
-        };
-        return (
-            sev,
-            format!(
-                "{}（驱动 {}），渲染节点：{}，VA-API Mesa：{}",
-                primary.model_name,
-                primary.driver,
-                if render_ok { "已就绪" } else { "缺失" },
-                if vaapi_ok { "已就绪" } else { "未安装" }
-            ),
-            format!(
-                "{} (driver {}), render node: {}, VA-API Mesa: {}",
-                primary.model_name,
-                primary.driver,
-                if render_ok { "ready" } else { "missing" },
-                if vaapi_ok { "ready" } else { "missing" }
-            ),
-            hint_zh.to_string(),
-            hint_en.to_string(),
-        );
-    }
-
-    if drv == "nvidia" {
-        let has_nv_vaapi = has_dri_driver(dri_vaapi_drivers, "nvidia_drv_video.so");
-        let decode_ok = has_nv_vaapi || has_nvidia_nvdec;
-        let sev = if render_ok && decode_ok {
-            AuditSeverity::Ok
-        } else {
-            AuditSeverity::Warn
-        };
-        let (dec_zh, dec_en) = if has_nv_vaapi {
-            ("VA-API：已就绪", "VA-API: ready")
-        } else if has_nvidia_nvdec {
-            (
-                "NVDEC：已就绪（VA-API 桥接可选）",
-                "NVDEC: ready (VA-API bridge optional)",
-            )
-        } else {
-            ("硬件解码：未就绪", "hardware decode: missing")
-        };
-        let (hint_zh, hint_en) = if !decode_ok {
-            (
-                "安装 nvidia-utils（浏览器硬解可额外安装 libva-nvidia-driver）",
-                "Install nvidia-utils (and optionally libva-nvidia-driver for browser VA-API)",
-            )
-        } else if !render_ok {
-            (
-                "未检测到 DRM 渲染节点，请检查 nvidia_drm.modeset=1 与 render 用户组权限",
-                "DRM render node is missing; check nvidia_drm.modeset=1 and render group permissions",
-            )
-        } else {
-            ("", "")
-        };
-        return (
-            sev,
-            format!(
-                "{}（驱动 {}），渲染节点：{}，{}",
-                primary.model_name,
-                primary.driver,
-                if render_ok { "已就绪" } else { "缺失" },
-                dec_zh
-            ),
-            format!(
-                "{} (driver {}), render node: {}, {}",
-                primary.model_name,
-                primary.driver,
-                if render_ok { "ready" } else { "missing" },
-                dec_en
-            ),
-            hint_zh.to_string(),
-            hint_en.to_string(),
-        );
-    }
-
-    if drv == "nouveau" {
-        let has_nouveau_vaapi = has_dri_driver(dri_vaapi_drivers, "nouveau_drv_video.so");
-        let sev = if render_ok {
-            AuditSeverity::Ok
-        } else {
-            AuditSeverity::Warn
-        };
-        let (hint_zh, hint_en) = if !render_ok {
-            (
-                "未检测到 DRM 渲染节点，请检查 nouveau 驱动加载与 render 用户组权限",
-                "DRM render node is missing; check nouveau driver binding and render group permissions",
-            )
-        } else {
-            ("", "")
-        };
-        return (
-            sev,
-            format!(
-                "{}（驱动 {}），渲染节点：{}，VA-API nouveau：{}",
-                primary.model_name,
-                primary.driver,
-                if render_ok { "已就绪" } else { "缺失" },
-                if has_nouveau_vaapi {
-                    "已就绪"
-                } else {
-                    "未安装"
-                }
-            ),
-            format!(
-                "{} (driver {}), render node: {}, VA-API nouveau: {}",
-                primary.model_name,
-                primary.driver,
-                if render_ok { "ready" } else { "missing" },
-                if has_nouveau_vaapi {
-                    "ready"
-                } else {
-                    "missing"
-                }
-            ),
-            hint_zh.to_string(),
-            hint_en.to_string(),
-        );
-    }
-
-    if drv.contains("virtio") {
-        let has_virtio_vaapi = has_dri_driver(dri_vaapi_drivers, "virtio_gpu_drv_video.so");
-        let sev = if render_ok {
-            AuditSeverity::Ok
-        } else {
-            AuditSeverity::Warn
-        };
-        let (hint_zh, hint_en) = if !render_ok {
-            (
-                "未检测到 DRM 渲染节点，请检查 virtio_gpu 驱动加载与虚拟机 3D 加速配置",
-                "DRM render node is missing; check virtio_gpu binding and VM 3D acceleration",
-            )
-        } else {
-            ("", "")
-        };
-        return (
-            sev,
-            format!(
-                "{}（驱动 {}），渲染节点：{}，VA-API VirtIO：{}",
-                primary.model_name,
-                primary.driver,
-                if render_ok { "已就绪" } else { "缺失" },
-                if has_virtio_vaapi {
-                    "已就绪"
-                } else {
-                    "未安装"
-                }
-            ),
-            format!(
-                "{} (driver {}), render node: {}, VA-API VirtIO: {}",
-                primary.model_name,
-                primary.driver,
-                if render_ok { "ready" } else { "missing" },
-                if has_virtio_vaapi {
-                    "ready"
-                } else {
-                    "missing"
-                }
-            ),
-            hint_zh.to_string(),
-            hint_en.to_string(),
-        );
-    }
-
-    let sev = if render_ok {
-        AuditSeverity::Ok
-    } else {
-        AuditSeverity::Warn
-    };
-    let (hint_zh, hint_en) = if !render_ok {
-        (
-            "未检测到 DRM 渲染节点，请检查显卡驱动与 render 用户组权限",
-            "DRM render node is missing; check GPU driver binding and render group permissions",
-        )
-    } else {
-        ("", "")
-    };
-    (
-        sev,
-        format!(
-            "{}（驱动 {}），渲染节点：{}",
-            primary.model_name,
-            primary.driver,
-            if render_ok { "已就绪" } else { "缺失" }
-        ),
-        format!(
-            "{} (driver {}), render node: {}",
-            primary.model_name,
-            primary.driver,
-            if render_ok { "ready" } else { "missing" }
-        ),
-        hint_zh.to_string(),
-        hint_en.to_string(),
-    )
-}
 
 /// Run the complete 7-Layer read-only System Health Audit:
 /// 1. Compositor & KDL
@@ -441,6 +128,7 @@ pub(crate) async fn run_seven_layer_health_audit_with_roots(
             scan_pac_files_in(&etc_root_owned)
         };
         let session_env = inspect_session_env_dropins(&xdg_dir_owned);
+        let bootstrap_record = load_bootstrap_profile(&crate::state_root_dir());
         (
             gpus,
             dri_vaapi_drivers,
@@ -456,6 +144,7 @@ pub(crate) async fn run_seven_layer_health_audit_with_roots(
             thp_mode,
             pac_report.entries.len(),
             session_env,
+            bootstrap_record,
         )
     });
 
@@ -490,6 +179,7 @@ pub(crate) async fn run_seven_layer_health_audit_with_roots(
         thp_mode,
         pac_pending_count,
         session_env,
+        bootstrap_record,
     ) = sync_res.unwrap_or_else(|_| {
         (
             Vec::new(),
@@ -506,6 +196,7 @@ pub(crate) async fn run_seven_layer_health_audit_with_roots(
             "unavailable",
             0,
             SessionEnvAudit::default(),
+            None,
         )
     });
 
@@ -831,7 +522,6 @@ pub(crate) async fn run_seven_layer_health_audit_with_roots(
         ));
     }
 
-    let bootstrap_record = load_bootstrap_profile(&crate::state_root_dir());
     let (tier_zh, tier_en) = match bootstrap_record {
         Some(rec) => (
             rec.profile.label_zh().to_string(),

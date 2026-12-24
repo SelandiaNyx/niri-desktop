@@ -10,7 +10,7 @@
 //!      codec selector (`LDAC`, `aptX`, `AAC`, `SBC-XQ`, `SBC`, `HFP`, Pro Audio, HDMI/DP).
 //!    - `"audio-echo-cancel"`: Isolated PipeWire built-in WebRTC echo-cancel / noise-suppression
 //!      drop-in (`52-niridesk-echo-cancel.conf`) + read-only `EasyEffects` detection.
-//! 2. Sub-tab `"mixer"` (`混音与防爆音护盾` / `Mixer & Anti-Crackle`, `mixer_guard.rs`):
+//! 2. Sub-tab `"mixer"` (`混音与防爆音护盾` / `Mixer & Anti-Crackle`, `mixer_guard/`):
 //!    - `"audio-input-quantum"`: PipeWire clock quantum (`Auto`, `256`, `512`, `1024`) + universal
 //!      high-rate USB (`>= 96 kHz`) & Wine/game (`512/48000`) anti-crackle guard.
 //!    - `"audio-mixer"`: Live per-application playback stream mixer & output sink routing.
@@ -482,7 +482,7 @@ pub fn build_audio_capture_domain(
     );
     mixer_page.append(&quantum_guard_card);
 
-    let mixer_card = mixer_guard::build_stream_mixer_card(runtime, initial, &shared, loc);
+    let mixer_card = mixer_guard::build_stream_mixer_card(runtime, initial, coord, &shared, loc);
     coord.register_card_in_subtab(
         "audio-mixer",
         &pane.switch_to,

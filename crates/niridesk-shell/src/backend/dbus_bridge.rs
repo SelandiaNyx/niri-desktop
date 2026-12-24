@@ -11,7 +11,7 @@
 //! - System `PolkitAgent` authentication registration, prompt forwarding, and cookie verification
 //!
 //! Explicitly does NOT own PipeWire audio, backlight/DDC-CI brightness, Wayland gamma/clipboard/idle
-//! daemons (`audio_brightness.rs`, `telemetry_workers/`), wallpaper rendering (`wallpaper.rs`),
+//! daemons (`audio_brightness.rs`, `telemetry_workers/`), wallpaper rendering (`wallpaper/`),
 //! or child process spawning (`launchers.rs` handles `niridesk-lock` via [`SessionLockerHandle`]).
 //!
 //! ## Safety & Degradation Boundaries

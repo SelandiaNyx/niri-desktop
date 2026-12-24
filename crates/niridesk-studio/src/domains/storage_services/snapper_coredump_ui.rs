@@ -6,7 +6,7 @@
 //!   - Config selector, snapshot diff list, per-file Polkit restore, and policy cleanup trigger.
 //!   - Collapsible `systemd-coredump` crash inspector with sanitized clipboard copy and vacuum.
 //! - **Explicitly does NOT own**: Bootloader default kernel switching or snapshot creation
-//!   (`boot_kernels.rs`) or privileged backend helpers (`niridesk-sys::os_convergence::snapper_coredump`).
+//!   (`boot_kernels/`) or privileged backend helpers (`niridesk-sys::os_convergence::snapper_coredump`).
 //! - **Safety & degradation boundaries**: Protected auth/boot files are blocked in `niridesk-sys`;
 //!   destructive restores/vacuums require `confirm_destructive`; missing Snapper degrades cleanly.
 

@@ -5,7 +5,7 @@ use std::env;
 use std::fs;
 
 use super::super::current_unix_ms;
-use super::runner::evaluate_gpu_vaapi_layer;
+use super::gpu_vaapi::evaluate_gpu_vaapi_layer;
 use super::types_and_guards::{
     join_niri_guard_validations, parse_transparent_hugepage_mode, validate_kdl_structural_syntax,
 };
@@ -438,4 +438,34 @@ async fn join_niri_guard_validations_validates_four_plus_targets_without_droppin
     assert_eq!(returned_labels, labels);
 
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn evaluate_gpu_vaapi_layer_prefers_render_node_in_hybrid_gpu_and_omits_psr_on_i915() {
+    let gpus = [
+        mock_gpu("8086", "i915", "Headless Intel Stub", false),
+        mock_gpu("1002", "amdgpu", "AMD Radeon RX Active", true),
+    ];
+    let radeonsi = vec!["radeonsi_drv_video.so".to_string()];
+    let (sev, zh, en, _hzh, hen) = evaluate_gpu_vaapi_layer(&gpus, &radeonsi, false, false);
+    assert_eq!(sev, AuditSeverity::Ok);
+    assert!(en.contains("AMD Radeon RX Active"));
+    assert!(en.contains("VA-API Mesa: ready"));
+    assert!(en.contains(", 2 GPUs"));
+    assert!(zh.contains("，共 2 张显卡"));
+    assert!(!en.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)));
+    assert!(!hen.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)));
+
+    let intel_i915 = [mock_gpu("8086", "i915", "Intel HD Graphics", true)];
+    let i965 = vec!["i965_drv_video.so".to_string()];
+    let (_sev, zh_i915, en_i915, _, _) = evaluate_gpu_vaapi_layer(&intel_i915, &i965, false, true);
+    assert!(en_i915.contains("VA-API i965: ready"));
+    assert!(!en_i915.contains("PSR guard"));
+    assert!(!zh_i915.contains("PSR"));
+
+    let intel_xe = [mock_gpu("8086", "xe", "Intel Arc GPU", true)];
+    let ihd = vec!["iHD_drv_video.so".to_string()];
+    let (_sev, zh_xe, en_xe, _, _) = evaluate_gpu_vaapi_layer(&intel_xe, &ihd, false, true);
+    assert!(en_xe.contains("PSR guard: active"));
+    assert!(zh_xe.contains("PSR 防闪烁：已启用"));
 }
