@@ -3,11 +3,11 @@
 //!
 //! - **What this module owns**: Thin re-export facade joining:
 //!   1. `inspector_and_badges`: formatting helpers, `enablement_badge_spec`, and unit inspector
-//!      popover (`build_unit_inspector_button`) shared with sibling `timers_panel.rs`.
+//!      popover (`build_unit_inspector_button`) shared with sibling `timers_panel/`.
 //!   2. `units_card`: `"services-systemd"` card shell, scope toggle, search debounce & hydration.
 //!   3. `unit_rows`: row rendering, runtime/enablement action buttons, toasts & confirm copy.
 //!   4. `boot_profile`: `"services-boot-profile"` phase breakdown & top-10 blame profiler.
-//! - **Does NOT own**: systemd `.timer` scheduling UI (`timers_panel.rs`), live `journalctl` viewer
+//! - **Does NOT own**: systemd `.timer` scheduling UI (`timers_panel/`), live `journalctl` viewer
 //!   (`journal_logs.rs`), or Polkit command execution (`niridesk_sys::systemd_ctrl`).
 //! - **Fault-isolation & safety boundaries**: Critical core system services block `stop`/`disable`
 //!   and session-fatal services block `restart`; system-level mutations require `confirm_destructive`

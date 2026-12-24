@@ -13,7 +13,7 @@
 //! - Static regression detector [`find_gtk416_css_tokens`] used by unit tests and Studio self-test.
 //!
 //! ## What This Module Does NOT Own
-//! - Theme token computation (`tokens.rs`, `gtk_css.rs`) or disk writers (`writers/`).
+//! - Theme token computation (`tokens/`, `gtk_css.rs`) or disk writers (`writers/`).
 //! - Runtime GTK `CssProvider` loading (zero GTK dependency in `niridesk-design` runtime).
 //!
 //! ## Safety & Degradation Boundaries

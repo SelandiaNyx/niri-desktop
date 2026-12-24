@@ -6,7 +6,7 @@
 //! - [`catalog_core`]: presets #1–#10 (`niridesk_architectural` through `sora`).
 //! - [`catalog_extended`]: presets #11–#19 (`lavender` through `dusk_material`).
 //!
-//! Does NOT own contrast enforcement (`tokens.rs`), CSS generation (`gtk_css.rs`), or theme file
+//! Does NOT own contrast enforcement (`tokens/`), CSS generation (`gtk_css.rs`), or theme file
 //! writes (`writers/`). Unknown preset IDs safely fall back via [`default_preset`] without panicking.
 
 mod catalog_core;

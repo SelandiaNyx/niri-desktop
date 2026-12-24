@@ -552,4 +552,16 @@ use niridesk_design::validate_single_language_copy;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn clamp_scroll_value_guards_bounds_and_non_finite() {
+        use super::preview_and_state::clamp_scroll_value;
+
+        assert_eq!(clamp_scroll_value(f64::NAN, 0.0, 500.0, 200.0), 0.0);
+        assert_eq!(clamp_scroll_value(120.0, 0.0, f64::INFINITY, 200.0), 0.0);
+        assert_eq!(clamp_scroll_value(450.0, 0.0, 500.0, 200.0), 300.0);
+        assert_eq!(clamp_scroll_value(-20.0, 10.0, 500.0, 200.0), 10.0);
+        assert_eq!(clamp_scroll_value(50.0, 10.0, 80.0, 200.0), 10.0);
+        assert_eq!(clamp_scroll_value(150.0, 0.0, 500.0, 200.0), 150.0);
+    }
+
 

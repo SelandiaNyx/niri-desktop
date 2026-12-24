@@ -5,9 +5,9 @@
 //!   1. Structured `journalctl` viewer (`query_journalctl_logs`) with Session/System scope toggle,
 //!      unit filter entry, syslog severity dropdown (`Info`, `Warn`, `Err`, `Debug`), keyword search,
 //!      and monospace formatted log viewport.
-//!   2. Cross-card `LogJumpFn` closure allowing `systemd_units.rs` and `timers_panel.rs` to jump
+//!   2. Cross-card `LogJumpFn` closure allowing `systemd_units/` and `timers_panel/` to jump
 //!      straight to a specific unit's session or system logs via `coord.navigate_to(..., "services-journal")`.
-//! - **Does NOT own**: systemd unit/timer lifecycle (`systemd_units.rs`, `timers_panel.rs`) or
+//! - **Does NOT own**: systemd unit/timer lifecycle (`systemd_units/`, `timers_panel/`) or
 //!   `journalctl` subprocess execution (`niridesk_sys::query_journalctl_logs`).
 //! - **Fault-isolation & safety boundaries**: Unit/scope filters execute bounded read-only queries
 //!   via `coord.spawn_scoped`; raw log lines render inside a `"nd-user-content"` `TextView` so

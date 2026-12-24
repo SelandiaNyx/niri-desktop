@@ -1,5 +1,5 @@
 //! Shared formatters, enablement badge specs, and merged `systemctl cat` unit inspector popover
-//! for Domain 7 (`systemd_units` and sibling `timers_panel.rs`).
+//! for Domain 7 (`systemd_units` and sibling `timers_panel/`).
 //!
 //! - **What this file owns**: `format_unit_count_badge`, `format_duration_compact`,
 //!   `format_boot_total_badge`, `enablement_badge_spec`, and `build_unit_inspector_button`.

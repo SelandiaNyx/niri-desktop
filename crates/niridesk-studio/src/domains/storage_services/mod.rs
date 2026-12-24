@@ -12,7 +12,7 @@
 //! - `"boot-snap"` (`内核引导与快照` / `Boot & Snapshots`, `boot_kernels/`):
 //!   - `"boot-kernels"`: Bootloader (`GRUB`/`systemd-boot`), installed Arch kernels & default switcher.
 //!   - `"storage-snapper"`: Btrfs Snapper snapshot timeline + 1-click Polkit snapshot creation.
-//! - `"services"` (`系统服务与定时任务` / `Services & Timers`, `systemd_units.rs`, `timers_panel.rs`):
+//! - `"services"` (`系统服务与定时任务` / `Services & Timers`, `systemd_units/`, `timers_panel/`):
 //!   - `"services-systemd"`: Full user + system Polkit systemd unit manager & `systemctl cat` inspector.
 //!   - `"services-timers"`: User + system systemd `.timer` scheduled tasks (next/last run, enable/disable, run-now).
 //!   - `"services-boot-profile"`: `systemd-analyze` boot stage breakdown & top-10 blame profiler.

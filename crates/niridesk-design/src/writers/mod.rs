@@ -14,7 +14,7 @@
 //!   `$XDG_DATA_HOME`, `write_cross_app_themes` 31-file transactional orchestration, and full
 //!   backward-compatible `pub use` re-exports so `niridesk-studio`, `niridesk-shell`,
 //!   `niridesk-ctl`, and `niridesk-design/src/lib.rs` require zero import changes.
-//! - **Explicitly does NOT own**: Token math (`tokens.rs`, `contrast.rs`), GTK CSS generation
+//! - **Explicitly does NOT own**: Token math (`tokens/`, `contrast.rs`), GTK CSS generation
 //!   (`gtk_css.rs`), or Niri layout/display configs (`niridesk-sys`).
 //! - **Safety invariants**: Pre-flight validation rejects symlinks (`DesignWriteError::SymlinkRejected`)
 //!   on `fcitx5_theme_dir` and all 31 destination files/parents plus invalid scales (`0.5..=4.0`)

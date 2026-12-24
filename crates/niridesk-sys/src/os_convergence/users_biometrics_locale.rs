@@ -8,7 +8,7 @@
 //!   - `fprintd` enrollment probe (`zbus`) & idempotent `pam_fprintd.so` PAM drop-in patching.
 //!   - Lossless `/etc/locale.conf` & `/etc/vconsole.conf` read/render/Polkit save.
 //! - **Explicitly does NOT own**: Login greeter wallpaper/shell (`app_store_and_netsec`) or
-//!   GNOME Keyring PAM auto-unlock (`system_ops/keyring_audit.rs`).
+//!   GNOME Keyring PAM auto-unlock (`system_ops/keyring_audit/`).
 //! - **Safety invariants**: Hard-refuses removing the last `wheel` administrator; backs up every
 //!   `/etc/pam.d/*`, `locale.conf`, and `vconsole.conf` before Polkit replacement.
 

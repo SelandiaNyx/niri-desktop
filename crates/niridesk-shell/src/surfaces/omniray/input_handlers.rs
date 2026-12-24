@@ -2,7 +2,7 @@
 //!
 //! - **Responsibilities**: Maps `Ctrl+1..4`, progressive `Esc`, `Enter`/`Alt+Enter`, navigation
 //!   keys, scroll dispatch, and `activate_omni_item` routing across all `OmniItem` variants.
-//! - **Explicitly does NOT touch**: GTK window construction (`mod.rs`) or result list building (`preview_and_state.rs`).
+//! - **Explicitly does NOT touch**: GTK window construction (`mod.rs`) or result list building (`preview_and_state/`).
 
 use gtk4::prelude::*;
 use niridesk_ipc::{ShellSurface, SurfaceAction, UiLocale};
