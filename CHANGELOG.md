@@ -5,6 +5,17 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Phase 2 Modularization (Track 1 — Sub-Wave M14)
+- **Decomposed top 5 remaining `>1,197`-line monoliths into 25 cohesive submodules** (`mod.rs` `16–115` LoC, every leaf `<= 546` LoC, `//!` identity headers throughout; zero API, copy, CSS, or test loss; all `// SAFETY:` & `/// # Safety` proofs in `gpu_pipeline/` preserved verbatim):
+  - `crates/niridesk-stage/src/gpu_pipeline/` (5 files: `mod.rs`, `gl_helpers.rs`, `init_and_drop.rs`, `blur_and_pbo.rs`, `render_passes.rs`)
+  - `crates/niridesk-studio/src/domains/appearance/fonts_sync/` (5 files: `mod.rs`, `helpers.rs`, `fonts_card.rs`, `fonts_actions.rs`, `ecosystem_card.rs`)
+  - `crates/niridesk-studio/src/domains/wallpapers/playlist_schedule/` (6 files: `mod.rs`, `helpers.rs`, `queue_list.rs`, `card.rs`, `card_actions.rs`, `tests.rs`)
+  - `crates/niridesk-sys/src/wallpaper_engine/state/` (5 files: `mod.rs`, `models.rs`, `display_fit.rs`, `state_file.rs`, `tests.rs`)
+  - `crates/niridesk-sys/src/autostart/` (4 files: `mod.rs`, `desktop_entries.rs`, `system_controls.rs`, `tests.rs`)
+- Remaining `>1,000`-line `.rs` files in `crates/` (`LC_ALL=C`) reduced from **37** to **32**.
+- **Doc sync**: Updated references across `docs/FILE_MAP.md`, `README.md`, `HANDOVER.md`, and `CHANGELOG.md`.
+- **Verified**: `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings, 8.50s), full 8-binary release build (exit 0, 2m 30s), `./check.sh --config && ./check.sh --tests` exit 0 (**`970` Rust files / `836` prod files / `131` `unsafe` files audited with 0 missing proofs**, **`SUITES=39 TOTAL_PASSED=1089 TOTAL_FAILED=0 TOTAL_IGNORED=0`**, **8/8 `--self-test` green**, `niridesk-stage` **10/10** with `0` forbidden libs, `niridesk-capture` **8/8**, `niridesk-rgb` **7/7**, `niridesk-studio`: `max_domain_min_w=706 <= 728`, `widgets=23,205`, `zh/en=11,780`, `jump_cards_audited=111`, `css_validated=152`). 240 Hz isolated headless Chaos Monkey (`--ephemeral` + service-less private D-Bus + `--wayland-input --rounds 1 --json` + `sleep 0.8s`): **`CAIRO_SOLO` `ACTUAL_MRC=0`** (`"passed": true`, `"failures": []`, 5/5 stages, `p50=187 us`, `p95=5,165 us`, `p99=9,953 us`, `max=25,331 us`, `rss_delta_kib=9,944`, `fd_delta=0`, `wayland_keyboard_gate_verified=true`, `gtk_warnings=[]`, **`SHELL_ISSUES=0`**, **`NIRI_ISSUES=0`**) and default **`VULKAN_FIRST` `ACTUAL_MRC=0`** (`"passed": true`, `"failures": []`, 5/5 stages, `p50=202 us`, `p95=4,443 us`, `p99=8,567 us`, `max=20,713 us`, `rss_delta_kib=8,212`, `fd_delta=0`, `wayland_keyboard_gate_verified=true`, `gtk_warnings=[]`, **`SHELL_ISSUES=0`**, **`NIRI_ISSUES=0`**).
+
 ### Full-Workspace Rule 5.1 `// SAFETY:` Closure, Permanent Guard, FFI/GL Fixes & Prod `.expect()` Elimination (Track 3 — Sub-Wave I9)
 - **Closed the final 3 files missing `// SAFETY:` / `/// # Safety` proofs (`126 → 0`) & fixed 3 real FFI/GL soundness bugs**:
   - `crates/niridesk-sys/src/audio/pulse_client.rs`: documented all 4 `unsafe fn` helpers and every `unsafe` block; fixed `PulseSession::connect` teardown lifecycle so `Self` is only constructed after `pa_threaded_mainloop_start` succeeds (preventing `Drop` from calling `pa_threaded_mainloop_stop` on an unstarted mainloop); added defensive null-`userdata` guards in all 7 internal `extern "C" fn cb` callbacks.
