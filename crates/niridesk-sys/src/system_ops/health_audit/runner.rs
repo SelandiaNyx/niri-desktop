@@ -28,8 +28,323 @@ use super::types_and_guards::{
 use crate::arch_maintenance::{ETC_ROOT_PATH, scan_pac_files, scan_pac_files_in};
 use crate::arch_mirrors_bundle::default_xdg_config_dir;
 use crate::audio::pulse_library_version;
-use crate::hardware::discover_gpus;
+use crate::deep_kernel::scan_vaapi_drivers_in;
+use crate::hardware::{GpuDeviceInfo, discover_gpus};
 use crate::niri::validate_niri_config;
+
+fn has_dri_driver(drivers: &[String], target: &str) -> bool {
+    drivers.iter().any(|d| d.eq_ignore_ascii_case(target))
+}
+
+/// Evaluate Layer 2 (GPU & VA-API / NVDEC) cleanly across Intel, AMD, NVIDIA, Nouveau, VirtIO,
+/// and unknown DRM drivers without assuming Intel-only hardware.
+pub(crate) fn evaluate_gpu_vaapi_layer(
+    gpus: &[GpuDeviceInfo],
+    dri_vaapi_drivers: &[String],
+    has_nvidia_nvdec: bool,
+    has_xe_psr_guard: bool,
+) -> (AuditSeverity, String, String, String, String) {
+    let Some(primary) = gpus.first() else {
+        return (
+            AuditSeverity::Warn,
+            "未发现 DRM 图形加速设备".to_string(),
+            "No DRM GPU device discovered".to_string(),
+            "检查内核显卡驱动加载状态或 DRM 权限".to_string(),
+            "Check kernel GPU driver loading and DRM render permissions".to_string(),
+        );
+    };
+
+    let render_ok = primary.render_node.is_some();
+    let drv = primary.driver.as_str();
+    let vendor = primary.vendor_id.as_str();
+
+    if drv == "xe" || drv == "i915" || vendor.eq_ignore_ascii_case("8086") {
+        let has_ihd = has_dri_driver(dri_vaapi_drivers, "iHD_drv_video.so");
+        let has_i965 = has_dri_driver(dri_vaapi_drivers, "i965_drv_video.so");
+        let vaapi_ok = if drv == "xe" {
+            has_ihd
+        } else {
+            has_ihd || has_i965
+        };
+        let vaapi_tag = if !has_ihd && has_i965 && drv != "xe" {
+            "i965"
+        } else {
+            "iHD"
+        };
+        let sev = if render_ok && vaapi_ok {
+            AuditSeverity::Ok
+        } else {
+            AuditSeverity::Warn
+        };
+        let (hint_zh, hint_en) = if !vaapi_ok {
+            if drv == "i915" {
+                (
+                    "安装 intel-media-driver（老架构可安装 libva-intel-driver）以启用硬件视频编解码",
+                    "Install intel-media-driver (or libva-intel-driver on legacy Intel) for hardware video acceleration",
+                )
+            } else {
+                (
+                    "安装 intel-media-driver 以启用硬件视频编解码",
+                    "Install intel-media-driver for hardware video acceleration",
+                )
+            }
+        } else if !render_ok {
+            (
+                "未检测到 DRM 渲染节点，请检查内核驱动与 render 用户组权限",
+                "DRM render node is missing; check kernel driver binding and render group permissions",
+            )
+        } else {
+            ("", "")
+        };
+        return (
+            sev,
+            format!(
+                "{}（驱动 {}），VA-API {}：{}，PSR 防闪烁：{}",
+                primary.model_name,
+                primary.driver,
+                vaapi_tag,
+                if vaapi_ok { "已就绪" } else { "未安装" },
+                if has_xe_psr_guard {
+                    "已启用"
+                } else {
+                    "默认"
+                }
+            ),
+            format!(
+                "{} (driver {}), VA-API {}: {}, PSR guard: {}",
+                primary.model_name,
+                primary.driver,
+                vaapi_tag,
+                if vaapi_ok { "ready" } else { "missing" },
+                if has_xe_psr_guard {
+                    "active"
+                } else {
+                    "default"
+                }
+            ),
+            hint_zh.to_string(),
+            hint_en.to_string(),
+        );
+    }
+
+    if drv == "amdgpu" || drv == "radeon" || vendor.eq_ignore_ascii_case("1002") {
+        let has_radeonsi = has_dri_driver(dri_vaapi_drivers, "radeonsi_drv_video.so");
+        let has_r600 = has_dri_driver(dri_vaapi_drivers, "r600_drv_video.so");
+        let vaapi_ok = if drv == "radeon" {
+            has_radeonsi || has_r600
+        } else {
+            has_radeonsi
+        };
+        let sev = if render_ok && vaapi_ok {
+            AuditSeverity::Ok
+        } else {
+            AuditSeverity::Warn
+        };
+        let (hint_zh, hint_en) = if !vaapi_ok {
+            (
+                "安装 mesa 以启用 AMD VA-API 硬件视频编解码",
+                "Install mesa to enable AMD VA-API hardware video acceleration",
+            )
+        } else if !render_ok {
+            (
+                "未检测到 DRM 渲染节点，请检查 amdgpu 驱动加载与 render 用户组权限",
+                "DRM render node is missing; check amdgpu driver binding and render group permissions",
+            )
+        } else {
+            ("", "")
+        };
+        return (
+            sev,
+            format!(
+                "{}（驱动 {}），渲染节点：{}，VA-API Mesa：{}",
+                primary.model_name,
+                primary.driver,
+                if render_ok { "已就绪" } else { "缺失" },
+                if vaapi_ok { "已就绪" } else { "未安装" }
+            ),
+            format!(
+                "{} (driver {}), render node: {}, VA-API Mesa: {}",
+                primary.model_name,
+                primary.driver,
+                if render_ok { "ready" } else { "missing" },
+                if vaapi_ok { "ready" } else { "missing" }
+            ),
+            hint_zh.to_string(),
+            hint_en.to_string(),
+        );
+    }
+
+    if drv == "nvidia" {
+        let has_nv_vaapi = has_dri_driver(dri_vaapi_drivers, "nvidia_drv_video.so");
+        let decode_ok = has_nv_vaapi || has_nvidia_nvdec;
+        let sev = if render_ok && decode_ok {
+            AuditSeverity::Ok
+        } else {
+            AuditSeverity::Warn
+        };
+        let (dec_zh, dec_en) = if has_nv_vaapi {
+            ("VA-API：已就绪", "VA-API: ready")
+        } else if has_nvidia_nvdec {
+            (
+                "NVDEC：已就绪（VA-API 桥接可选）",
+                "NVDEC: ready (VA-API bridge optional)",
+            )
+        } else {
+            ("硬件解码：未就绪", "hardware decode: missing")
+        };
+        let (hint_zh, hint_en) = if !decode_ok {
+            (
+                "安装 nvidia-utils（浏览器硬解可额外安装 libva-nvidia-driver）",
+                "Install nvidia-utils (and optionally libva-nvidia-driver for browser VA-API)",
+            )
+        } else if !render_ok {
+            (
+                "未检测到 DRM 渲染节点，请检查 nvidia_drm.modeset=1 与 render 用户组权限",
+                "DRM render node is missing; check nvidia_drm.modeset=1 and render group permissions",
+            )
+        } else {
+            ("", "")
+        };
+        return (
+            sev,
+            format!(
+                "{}（驱动 {}），渲染节点：{}，{}",
+                primary.model_name,
+                primary.driver,
+                if render_ok { "已就绪" } else { "缺失" },
+                dec_zh
+            ),
+            format!(
+                "{} (driver {}), render node: {}, {}",
+                primary.model_name,
+                primary.driver,
+                if render_ok { "ready" } else { "missing" },
+                dec_en
+            ),
+            hint_zh.to_string(),
+            hint_en.to_string(),
+        );
+    }
+
+    if drv == "nouveau" {
+        let has_nouveau_vaapi = has_dri_driver(dri_vaapi_drivers, "nouveau_drv_video.so");
+        let sev = if render_ok {
+            AuditSeverity::Ok
+        } else {
+            AuditSeverity::Warn
+        };
+        let (hint_zh, hint_en) = if !render_ok {
+            (
+                "未检测到 DRM 渲染节点，请检查 nouveau 驱动加载与 render 用户组权限",
+                "DRM render node is missing; check nouveau driver binding and render group permissions",
+            )
+        } else {
+            ("", "")
+        };
+        return (
+            sev,
+            format!(
+                "{}（驱动 {}），渲染节点：{}，VA-API nouveau：{}",
+                primary.model_name,
+                primary.driver,
+                if render_ok { "已就绪" } else { "缺失" },
+                if has_nouveau_vaapi {
+                    "已就绪"
+                } else {
+                    "未安装"
+                }
+            ),
+            format!(
+                "{} (driver {}), render node: {}, VA-API nouveau: {}",
+                primary.model_name,
+                primary.driver,
+                if render_ok { "ready" } else { "missing" },
+                if has_nouveau_vaapi {
+                    "ready"
+                } else {
+                    "missing"
+                }
+            ),
+            hint_zh.to_string(),
+            hint_en.to_string(),
+        );
+    }
+
+    if drv.contains("virtio") {
+        let has_virtio_vaapi = has_dri_driver(dri_vaapi_drivers, "virtio_gpu_drv_video.so");
+        let sev = if render_ok {
+            AuditSeverity::Ok
+        } else {
+            AuditSeverity::Warn
+        };
+        let (hint_zh, hint_en) = if !render_ok {
+            (
+                "未检测到 DRM 渲染节点，请检查 virtio_gpu 驱动加载与虚拟机 3D 加速配置",
+                "DRM render node is missing; check virtio_gpu binding and VM 3D acceleration",
+            )
+        } else {
+            ("", "")
+        };
+        return (
+            sev,
+            format!(
+                "{}（驱动 {}），渲染节点：{}，VA-API VirtIO：{}",
+                primary.model_name,
+                primary.driver,
+                if render_ok { "已就绪" } else { "缺失" },
+                if has_virtio_vaapi {
+                    "已就绪"
+                } else {
+                    "未安装"
+                }
+            ),
+            format!(
+                "{} (driver {}), render node: {}, VA-API VirtIO: {}",
+                primary.model_name,
+                primary.driver,
+                if render_ok { "ready" } else { "missing" },
+                if has_virtio_vaapi {
+                    "ready"
+                } else {
+                    "missing"
+                }
+            ),
+            hint_zh.to_string(),
+            hint_en.to_string(),
+        );
+    }
+
+    let sev = if render_ok {
+        AuditSeverity::Ok
+    } else {
+        AuditSeverity::Warn
+    };
+    let (hint_zh, hint_en) = if !render_ok {
+        (
+            "未检测到 DRM 渲染节点，请检查显卡驱动与 render 用户组权限",
+            "DRM render node is missing; check GPU driver binding and render group permissions",
+        )
+    } else {
+        ("", "")
+    };
+    (
+        sev,
+        format!(
+            "{}（驱动 {}），渲染节点：{}",
+            primary.model_name,
+            primary.driver,
+            if render_ok { "已就绪" } else { "缺失" }
+        ),
+        format!(
+            "{} (driver {}), render node: {}",
+            primary.model_name,
+            primary.driver,
+            if render_ok { "ready" } else { "missing" }
+        ),
+        hint_zh.to_string(),
+        hint_en.to_string(),
+    )
+}
 
 /// Run the complete 7-Layer read-only System Health Audit:
 /// 1. Compositor & KDL
@@ -99,7 +414,9 @@ pub(crate) async fn run_seven_layer_health_audit_with_roots(
 
     let sync_probes_fut = tokio::task::spawn_blocking(move || {
         let gpus = discover_gpus();
-        let has_vaapi_ihd = Path::new("/usr/lib/dri/iHD_drv_video.so").is_file();
+        let dri_vaapi_drivers = scan_vaapi_drivers_in(Path::new("/usr/lib/dri"));
+        let has_nvidia_nvdec = Path::new("/usr/lib/libnvcuvid.so.1").is_file();
+        let portal_binary_present = Path::new("/usr/lib/xdg-desktop-portal").is_file();
         let has_xe_psr_guard = has_active_xe_psr_guard();
         let pulse_ver = pulse_library_version();
         let fcitx_installed = command_in_path("fcitx5");
@@ -126,7 +443,9 @@ pub(crate) async fn run_seven_layer_health_audit_with_roots(
         let session_env = inspect_session_env_dropins(&xdg_dir_owned);
         (
             gpus,
-            has_vaapi_ihd,
+            dri_vaapi_drivers,
+            has_nvidia_nvdec,
+            portal_binary_present,
             has_xe_psr_guard,
             pulse_ver,
             fcitx_installed,
@@ -158,7 +477,9 @@ pub(crate) async fn run_seven_layer_health_audit_with_roots(
 
     let (
         gpus,
-        has_vaapi_ihd,
+        dri_vaapi_drivers,
+        has_nvidia_nvdec,
+        portal_binary_present,
         has_xe_psr_guard,
         pulse_ver,
         fcitx_installed,
@@ -172,6 +493,8 @@ pub(crate) async fn run_seven_layer_health_audit_with_roots(
     ) = sync_res.unwrap_or_else(|_| {
         (
             Vec::new(),
+            Vec::new(),
+            false,
             false,
             false,
             "unknown".into(),
@@ -200,59 +523,9 @@ pub(crate) async fn run_seven_layer_health_audit_with_roots(
         hint_en: String::new(),
     });
 
-    // --- Layer 2: GPU & VA-API (vendor-agnostic across Intel / AMD / NVIDIA) ---
-    let primary_is_intel = gpus
-        .first()
-        .is_some_and(|primary| primary.driver == "xe" || primary.driver == "i915");
-    let (gpu_sev, gpu_zh, gpu_en) = if let Some(primary) = gpus.first() {
-        let render_ok = primary.render_node.is_some();
-        let sev = if render_ok && (primary.driver != "xe" || has_vaapi_ihd) {
-            AuditSeverity::Ok
-        } else {
-            AuditSeverity::Warn
-        };
-        if primary_is_intel {
-            (
-                sev,
-                format!(
-                    "{}（驱动 {}），VA-API iHD：{}，PSR 防闪烁：{}",
-                    primary.model_name,
-                    primary.driver,
-                    if has_vaapi_ihd { "已就绪" } else { "未安装" },
-                    if has_xe_psr_guard { "已启用" } else { "默认" }
-                ),
-                format!(
-                    "{} (driver {}), VA-API iHD: {}, PSR guard: {}",
-                    primary.model_name,
-                    primary.driver,
-                    if has_vaapi_ihd { "ready" } else { "missing" },
-                    if has_xe_psr_guard { "active" } else { "default" }
-                ),
-            )
-        } else {
-            (
-                sev,
-                format!(
-                    "{}（驱动 {}），渲染节点：{}",
-                    primary.model_name,
-                    primary.driver,
-                    if render_ok { "已就绪" } else { "缺失" }
-                ),
-                format!(
-                    "{} (driver {}), render node: {}",
-                    primary.model_name,
-                    primary.driver,
-                    if render_ok { "ready" } else { "missing" }
-                ),
-            )
-        }
-    } else {
-        (
-            AuditSeverity::Warn,
-            "未发现 DRM 图形加速设备".to_string(),
-            "No DRM GPU device discovered".to_string(),
-        )
-    };
+    // --- Layer 2: GPU & VA-API (vendor-agnostic across Intel / AMD / NVIDIA / Nouveau / VirtIO) ---
+    let (gpu_sev, gpu_zh, gpu_en, gpu_hint_zh, gpu_hint_en) =
+        evaluate_gpu_vaapi_layer(&gpus, &dri_vaapi_drivers, has_nvidia_nvdec, has_xe_psr_guard);
     items.push(HealthAuditItem {
         layer_index: 2,
         layer_zh: "显卡驱动与硬件编解码".to_string(),
@@ -262,16 +535,8 @@ pub(crate) async fn run_seven_layer_health_audit_with_roots(
         severity: gpu_sev,
         detail_zh: gpu_zh,
         detail_en: gpu_en,
-        hint_zh: if !primary_is_intel || has_vaapi_ihd {
-            String::new()
-        } else {
-            "安装 intel-media-driver 以启用硬件视频编解码".to_string()
-        },
-        hint_en: if !primary_is_intel || has_vaapi_ihd {
-            String::new()
-        } else {
-            "Install intel-media-driver for hardware video acceleration".to_string()
-        },
+        hint_zh: gpu_hint_zh,
+        hint_en: gpu_hint_en,
     });
 
     // --- Layer 3: Audio PipeWire ---
@@ -330,6 +595,30 @@ pub(crate) async fn run_seven_layer_health_audit_with_roots(
 
     // --- Layer 4: Portal & D-Bus ---
     let dbus_ok = env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| !v.is_empty());
+    let mut layer4_hints_zh: Vec<&str> = Vec::new();
+    let mut layer4_hints_en: Vec<&str> = Vec::new();
+    if !dbus_ok {
+        layer4_hints_zh.push("未检测到 DBUS_SESSION_BUS_ADDRESS，请确认通过会话管理器启动桌面");
+        layer4_hints_en.push(
+            "DBUS_SESSION_BUS_ADDRESS is unset; verify the desktop starts inside a user D-Bus session",
+        );
+    }
+    if !portal_ok {
+        if portal_binary_present {
+            layer4_hints_zh
+                .push("XDG Portal 服务当前未激活，文件选择器与屏幕共享会在首次调用时按需启动");
+            layer4_hints_en.push(
+                "XDG Portal service is not currently active; file pickers and screencast activate it on demand",
+            );
+        } else {
+            layer4_hints_zh.push(
+                "未安装 xdg-desktop-portal，文件选择器与屏幕共享将不可用；建议安装 xdg-desktop-portal 与后端",
+            );
+            layer4_hints_en.push(
+                "xdg-desktop-portal is not installed; install it along with a Wayland backend for file pickers and screencast",
+            );
+        }
+    }
     items.push(HealthAuditItem {
         layer_index: 4,
         layer_zh: "桌面门户与会话总线".to_string(),
@@ -351,8 +640,8 @@ pub(crate) async fn run_seven_layer_health_audit_with_roots(
             if dbus_ok { "connected" } else { "missing" },
             if portal_ok { "active" } else { "on-demand" }
         ),
-        hint_zh: String::new(),
-        hint_en: String::new(),
+        hint_zh: layer4_hints_zh.join("；"),
+        hint_en: layer4_hints_en.join("; "),
     });
 
     // --- Layer 5: Fonts & Fcitx5 ---

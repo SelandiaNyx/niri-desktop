@@ -1,0 +1,275 @@
+//! Unit tests for `niri_snap` priority snapping, scrolling-strip reconstruction, and direct
+//! `$NIRI_SOCKET` IPC envelope parsing and bounds enforcement.
+
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixListener;
+use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use super::ipc_query::{MAX_NIRI_JSON_BYTES, query_niri_socket_variant, unwrap_niri_variant_json};
+use super::{RectF, SnapSolver, SnapTargetKind};
+
+const SAMPLE_OUTPUTS_JSON: &str = r#"{
+    "HDMI-A-1": {
+        "name": "HDMI-A-1",
+        "logical": { "x": 0, "y": 0, "width": 3072, "height": 1728, "scale": 1.25, "transform": "Normal" }
+    }
+}"#;
+
+const SAMPLE_WORKSPACES_JSON: &str = r#"[
+    { "id": 1, "idx": 1, "output": "HDMI-A-1", "is_active": true, "is_focused": true },
+    { "id": 2, "idx": 2, "output": "HDMI-A-1", "is_active": false, "is_focused": false }
+]"#;
+
+const SAMPLE_WINDOWS_JSON: &str = r#"[
+    {
+        "id": 19,
+        "title": "NiriDesk Editor",
+        "app_id": "antigravity",
+        "workspace_id": 1,
+        "is_focused": true,
+        "is_floating": false,
+        "layout": {
+            "pos_in_scrolling_layout": [1, 1],
+            "tile_size": [1512.0, 1640.0],
+            "window_size": [1512, 1640],
+            "tile_pos_in_workspace_view": [16.0, 44.0],
+            "window_offset_in_tile": [0.0, 0.0]
+        }
+    },
+    {
+        "id": 65,
+        "title": "Browser",
+        "app_id": "google-chrome",
+        "workspace_id": 1,
+        "is_focused": false,
+        "is_floating": false,
+        "layout": {
+            "pos_in_scrolling_layout": [2, 1],
+            "tile_size": [1512.0, 1640.0],
+            "window_size": [1512, 1640],
+            "tile_pos_in_workspace_view": [1544.0, 44.0],
+            "window_offset_in_tile": [0.0, 0.0]
+        }
+    },
+    {
+        "id": 99,
+        "title": "Floating PIP",
+        "app_id": "mpv",
+        "workspace_id": 1,
+        "is_focused": false,
+        "is_floating": true,
+        "layout": {
+            "pos_in_scrolling_layout": null,
+            "tile_size": [400.0, 225.0],
+            "window_size": [400, 225],
+            "tile_pos_in_workspace_view": [200.0, 200.0],
+            "window_offset_in_tile": [0.0, 0.0]
+        }
+    },
+    {
+        "id": 77,
+        "title": "Hidden Workspace Window",
+        "app_id": "alacritty",
+        "workspace_id": 2,
+        "is_focused": false,
+        "is_floating": false,
+        "layout": {
+            "pos_in_scrolling_layout": [1, 1],
+            "tile_size": [1200.0, 900.0],
+            "window_size": [1200, 900],
+            "tile_pos_in_workspace_view": [50.0, 50.0],
+            "window_offset_in_tile": [0.0, 0.0]
+        }
+    }
+]"#;
+
+#[test]
+fn hover_prioritizes_floating_over_tiled_over_output_and_ignores_inactive_workspaces() {
+    let solver = SnapSolver::from_niri_json(
+        Some(SAMPLE_OUTPUTS_JSON),
+        Some(SAMPLE_WORKSPACES_JSON),
+        Some(SAMPLE_WINDOWS_JSON),
+        &[],
+    );
+
+    // Inactive workspace window #77 must not be included.
+    assert!(!solver.targets.iter().any(|t| t.id == "window:77"));
+
+    // Inside floating PIP overlapping tiled window #19 -> selects floating PIP.
+    let hover_pip = solver.hover_target(250.0, 250.0).unwrap();
+    assert_eq!(hover_pip.id, "window:99");
+    assert_eq!(hover_pip.kind, SnapTargetKind::FloatingWindow);
+
+    // Inside tiled window #19 outside PIP -> selects tiled #19.
+    let hover_ed = solver.hover_target(800.0, 800.0).unwrap();
+    assert_eq!(hover_ed.id, "window:19");
+    assert_eq!(hover_ed.kind, SnapTargetKind::TiledWindow);
+
+    // In output gap margin outside windows -> falls back to output HDMI-A-1.
+    let hover_gap = solver.hover_target(4.0, 4.0).unwrap();
+    assert_eq!(hover_gap.id, "output:HDMI-A-1");
+    assert_eq!(hover_gap.kind, SnapTargetKind::Output);
+
+    // Focused window resolves to #19.
+    assert_eq!(solver.focused_window().unwrap().id, "window:19");
+}
+
+#[test]
+fn magnetic_drag_snaps_within_threshold_and_emits_alignment_guides() {
+    let solver = SnapSolver::from_niri_json(
+        Some(SAMPLE_OUTPUTS_JSON),
+        Some(SAMPLE_WORKSPACES_JSON),
+        Some(SAMPLE_WINDOWS_JSON),
+        &[],
+    );
+
+    // Drag starting near (16, 44) and ending near (1528, 1684) snaps cleanly to window:19!
+    let snapped = solver.snap_drag_rect(22.0, 49.0, 1522.0, 1679.0, 12.0, true);
+    assert_eq!(snapped.rect, RectF::new(16.0, 44.0, 1512.0, 1640.0));
+    assert_eq!(snapped.matched_target_id.as_deref(), Some("window:19"));
+    assert!(!snapped.guides.vertical_x.is_empty());
+    assert!(!snapped.guides.horizontal_y.is_empty());
+
+    // Disabling snap (Alt held) returns exact raw drag rect with zero guides.
+    let raw = solver.snap_drag_rect(22.0, 49.0, 1522.0, 1679.0, 12.0, false);
+    assert_eq!(raw.rect, RectF::new(22.0, 49.0, 1500.0, 1630.0));
+    assert!(raw.guides.vertical_x.is_empty());
+    assert!(raw.matched_target_id.is_none());
+}
+
+#[test]
+fn reconstructs_scrolling_strip_when_tile_pos_in_workspace_view_is_null() {
+    let null_pos_windows = r#"[
+        {
+            "id": 19,
+            "title": "Left Tile",
+            "app_id": "antigravity",
+            "workspace_id": 1,
+            "is_focused": true,
+            "is_floating": false,
+            "layout": {
+                "pos_in_scrolling_layout": [1, 1],
+                "tile_size": [1512.0, 1640.8],
+                "window_size": [1512, 1641],
+                "tile_pos_in_workspace_view": null,
+                "window_offset_in_tile": [0.0, 0.0]
+            }
+        },
+        {
+            "id": 65,
+            "title": "Right Tile",
+            "app_id": "google-chrome",
+            "workspace_id": 1,
+            "is_focused": false,
+            "is_floating": false,
+            "layout": {
+                "pos_in_scrolling_layout": [2, 1],
+                "tile_size": [1512.0, 1640.8],
+                "window_size": [1512, 1641],
+                "tile_pos_in_workspace_view": null,
+                "window_offset_in_tile": [0.0, 0.0]
+            }
+        }
+    ]"#;
+    let solver = SnapSolver::from_niri_json(
+        Some(SAMPLE_OUTPUTS_JSON),
+        Some(SAMPLE_WORKSPACES_JSON),
+        Some(null_pos_windows),
+        &[],
+    );
+    let w19 = solver.targets.iter().find(|t| t.id == "window:19").unwrap();
+    let w65 = solver.targets.iter().find(|t| t.id == "window:65").unwrap();
+    assert!(w19.rect.x < w65.rect.x);
+    assert!((w19.rect.width - 1512.0).abs() < 1.0);
+    assert!((w65.rect.width - 1512.0).abs() < 1.0);
+
+    // Fullscreen / full-width focused column (3072x1728) aligns cleanly to exact (0, 0, 3072, 1728).
+    let fullscreen_focused = r#"[
+        {"id":19,"title":"Left","app_id":"a","workspace_id":1,"is_focused":false,"is_floating":false,
+         "layout":{"pos_in_scrolling_layout":[1,1],"tile_size":[1512.0,1640.8],"window_size":[1512,1641],"tile_pos_in_workspace_view":null,"window_offset_in_tile":[0.0,0.0]}},
+        {"id":65,"title":"Fullscreen","app_id":"b","workspace_id":1,"is_focused":true,"is_floating":false,
+         "layout":{"pos_in_scrolling_layout":[2,1],"tile_size":[3072.0,1728.0],"window_size":[3072,1728],"tile_pos_in_workspace_view":null,"window_offset_in_tile":[0.0,0.0]}}
+    ]"#;
+    let fs_solver = SnapSolver::from_niri_json(
+        Some(SAMPLE_OUTPUTS_JSON),
+        Some(SAMPLE_WORKSPACES_JSON),
+        Some(fullscreen_focused),
+        &[],
+    );
+    let focused = fs_solver.focused_window().unwrap();
+    assert_eq!(focused.id, "window:65");
+    assert_eq!(focused.rect, RectF::new(0.0, 0.0, 3072.0, 1728.0));
+}
+
+#[test]
+fn direct_niri_socket_ipc_queries_variants_and_rejects_errors_and_oversized_payloads() {
+    assert!(unwrap_niri_variant_json(r#"{"Err":"nope"}"#, "Outputs").is_none());
+    assert!(unwrap_niri_variant_json("not-json", "Outputs").is_none());
+    assert!(unwrap_niri_variant_json(r#"{"Ok":{"Workspaces":[]}}"#, "Outputs").is_none());
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let sock_dir = std::env::temp_dir().join(format!(
+        "niridesk-snap-ipc-{}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&sock_dir).unwrap();
+    let sock_path = sock_dir.join("niri.sock");
+
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let server = thread::spawn(move || {
+        // Serve 6 sequential queries: Outputs, Workspaces, Windows, Err, malformed, oversized.
+        for req_idx in 0..6 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut req_line = String::new();
+            let _ = BufReader::new(&stream).read_line(&mut req_line);
+            let resp = match req_idx {
+                0 => format!(
+                    "{{\"Ok\":{{\"Outputs\":{}}}}}\n",
+                    SAMPLE_OUTPUTS_JSON.replace('\n', "")
+                ),
+                1 => format!(
+                    "{{\"Ok\":{{\"Workspaces\":{}}}}}\n",
+                    SAMPLE_WORKSPACES_JSON.replace('\n', "")
+                ),
+                2 => format!(
+                    "{{\"Ok\":{{\"Windows\":{}}}}}\n",
+                    SAMPLE_WINDOWS_JSON.replace('\n', "")
+                ),
+                3 => "{\"Err\":\"compositor error\"}\n".to_string(),
+                4 => "{broken json\n".to_string(),
+                _ => {
+                    let mut huge = String::with_capacity(MAX_NIRI_JSON_BYTES + 64);
+                    huge.push_str("{\"Ok\":{\"Outputs\":\"");
+                    huge.extend(std::iter::repeat_n('x', MAX_NIRI_JSON_BYTES + 16));
+                    huge.push_str("\"}}\n");
+                    huge
+                }
+            };
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let outs = query_niri_socket_variant(&sock_path, "Outputs");
+    let wss = query_niri_socket_variant(&sock_path, "Workspaces");
+    let wins = query_niri_socket_variant(&sock_path, "Windows");
+    assert!(outs.is_some() && wss.is_some() && wins.is_some());
+
+    let solver = SnapSolver::from_niri_json(outs.as_deref(), wss.as_deref(), wins.as_deref(), &[]);
+    assert_eq!(solver.focused_window().unwrap().id, "window:19");
+    assert!(!solver.targets.iter().any(|t| t.id == "window:77"));
+
+    assert!(query_niri_socket_variant(&sock_path, "Outputs").is_none()); // Err
+    assert!(query_niri_socket_variant(&sock_path, "Outputs").is_none()); // malformed
+    assert!(query_niri_socket_variant(&sock_path, "Outputs").is_none()); // oversized
+
+    let _ = server.join();
+    let _ = fs::remove_dir_all(&sock_dir);
+}

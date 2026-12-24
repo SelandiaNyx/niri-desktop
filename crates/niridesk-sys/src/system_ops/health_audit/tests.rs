@@ -5,8 +5,13 @@ use std::env;
 use std::fs;
 
 use super::super::current_unix_ms;
-use super::types_and_guards::{parse_transparent_hugepage_mode, validate_kdl_structural_syntax};
+use super::runner::evaluate_gpu_vaapi_layer;
+use super::types_and_guards::{
+    join_niri_guard_validations, parse_transparent_hugepage_mode, validate_kdl_structural_syntax,
+};
 use super::*;
+use crate::hardware::GpuDeviceInfo;
+use std::path::PathBuf;
 
 #[tokio::test]
 async fn seven_layer_health_audit_and_factory_defaults_preserve_guards() {
@@ -269,4 +274,168 @@ fn transparent_hugepage_mode_parser_handles_all_kernel_states() {
     );
     assert_eq!(parse_transparent_hugepage_mode(""), "unavailable");
     assert_eq!(parse_transparent_hugepage_mode("unexpected"), "unavailable");
+}
+
+fn mock_gpu(vendor_id: &str, driver: &str, model: &str, has_render: bool) -> GpuDeviceInfo {
+    GpuDeviceInfo {
+        card_name: "card0".into(),
+        sysfs_card_path: PathBuf::from("/sys/class/drm/card0"),
+        sysfs_device_path: PathBuf::from("/sys/class/drm/card0/device"),
+        render_node: has_render.then(|| PathBuf::from("/dev/dri/renderD128")),
+        pci_bdf: "0000:01:00.0".into(),
+        vendor_id: vendor_id.into(),
+        device_id: "0001".into(),
+        driver: driver.into(),
+        model_name: model.into(),
+        has_connected_display: true,
+    }
+}
+
+#[test]
+fn evaluate_gpu_vaapi_layer_covers_intel_amd_nvidia_nouveau_virtio_and_empty() {
+    let assert_en_pure = |en: &str, hint_en: &str| {
+        for s in [en, hint_en] {
+            assert!(
+                !s.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+                "English GPU audit string must contain 0 CJK chars: {s}"
+            );
+        }
+    };
+
+    // Empty GPUs -> Warn with hint
+    let (sev, _zh, en, hzh, hen) = evaluate_gpu_vaapi_layer(&[], &[], false, false);
+    assert_eq!(sev, AuditSeverity::Warn);
+    assert!(en.contains("No DRM GPU"));
+    assert!(!hzh.is_empty() && !hen.is_empty());
+    assert_en_pure(&en, &hen);
+
+    // Intel xe without iHD -> Warn with exact legacy token preserved
+    let intel_xe = [mock_gpu("8086", "xe", "Intel Arc GPU", true)];
+    let (sev, _zh, en, hzh, hen) = evaluate_gpu_vaapi_layer(&intel_xe, &[], false, false);
+    assert_eq!(sev, AuditSeverity::Warn);
+    assert!(en.contains("VA-API iHD: missing"));
+    assert!(en.contains("PSR guard: default"));
+    assert!(!hzh.is_empty() && hen.contains("intel-media-driver"));
+    assert_en_pure(&en, &hen);
+
+    // Intel xe with iHD + PSR guard -> Ok
+    let ihd = vec!["iHD_drv_video.so".to_string()];
+    let (sev, _zh, en, _hzh, hen) = evaluate_gpu_vaapi_layer(&intel_xe, &ihd, false, true);
+    assert_eq!(sev, AuditSeverity::Ok);
+    assert!(en.contains("VA-API iHD: ready"));
+    assert!(en.contains("PSR guard: active"));
+    assert_en_pure(&en, &hen);
+
+    // Intel i915 with legacy i965 driver -> Ok
+    let intel_i915 = [mock_gpu("8086", "i915", "Intel HD Graphics", true)];
+    let i965 = vec!["i965_drv_video.so".to_string()];
+    let (sev, _zh, en, _hzh, hen) = evaluate_gpu_vaapi_layer(&intel_i915, &i965, false, false);
+    assert_eq!(sev, AuditSeverity::Ok);
+    assert!(en.contains("VA-API i965: ready"));
+    assert_en_pure(&en, &hen);
+
+    // AMD amdgpu missing radeonsi -> Warn; with radeonsi -> Ok
+    let amd = [mock_gpu("1002", "amdgpu", "AMD Radeon RX", true)];
+    let (sev, _zh, en, hzh, hen) = evaluate_gpu_vaapi_layer(&amd, &[], false, false);
+    assert_eq!(sev, AuditSeverity::Warn);
+    assert!(en.contains("VA-API Mesa: missing"));
+    assert!(!hzh.is_empty() && hen.contains("mesa"));
+    assert_en_pure(&en, &hen);
+
+    let radeonsi = vec!["radeonsi_drv_video.so".to_string()];
+    let (sev, _zh, en, _hzh, hen) = evaluate_gpu_vaapi_layer(&amd, &radeonsi, false, false);
+    assert_eq!(sev, AuditSeverity::Ok);
+    assert!(en.contains("VA-API Mesa: ready"));
+    assert_en_pure(&en, &hen);
+
+    // NVIDIA proprietary: missing -> Warn; NVDEC only -> Ok; nvidia_drv_video -> Ok
+    let nv = [mock_gpu("10de", "nvidia", "NVIDIA GeForce", true)];
+    let (sev, _zh, en, hzh, hen) = evaluate_gpu_vaapi_layer(&nv, &[], false, false);
+    assert_eq!(sev, AuditSeverity::Warn);
+    assert!(en.contains("hardware decode: missing"));
+    assert!(!hzh.is_empty() && hen.contains("nvidia-utils"));
+    assert_en_pure(&en, &hen);
+
+    let (sev, _zh, en, _hzh, hen) = evaluate_gpu_vaapi_layer(&nv, &[], true, false);
+    assert_eq!(sev, AuditSeverity::Ok);
+    assert!(en.contains("NVDEC: ready"));
+    assert_en_pure(&en, &hen);
+
+    let nv_va = vec!["nvidia_drv_video.so".to_string()];
+    let (sev, _zh, en, _hzh, hen) = evaluate_gpu_vaapi_layer(&nv, &nv_va, false, false);
+    assert_eq!(sev, AuditSeverity::Ok);
+    assert!(en.contains("VA-API: ready"));
+    assert_en_pure(&en, &hen);
+
+    // Nouveau & VirtIO with render nodes -> Ok (no spurious warnings if VA-API is absent)
+    let nouveau = [mock_gpu("10de", "nouveau", "Nouveau GPU", true)];
+    let (sev, _zh, en, _hzh, hen) = evaluate_gpu_vaapi_layer(
+        &nouveau,
+        &["nouveau_drv_video.so".to_string()],
+        false,
+        false,
+    );
+    assert_eq!(sev, AuditSeverity::Ok);
+    assert!(en.contains("VA-API nouveau: ready"));
+    assert_en_pure(&en, &hen);
+
+    let virtio = [mock_gpu("1af4", "virtio-pci", "VirtIO GPU", true)];
+    let (sev, _zh, en, _hzh, hen) = evaluate_gpu_vaapi_layer(
+        &virtio,
+        &["virtio_gpu_drv_video.so".to_string()],
+        false,
+        false,
+    );
+    assert_eq!(sev, AuditSeverity::Ok);
+    assert!(en.contains("VA-API VirtIO: ready"));
+    assert_en_pure(&en, &hen);
+
+    // Missing render node must always Warn even when VA-API driver exists
+    let amd_no_rn = [mock_gpu("1002", "amdgpu", "AMD No Render", false)];
+    let (sev, _zh, en, hzh, hen) = evaluate_gpu_vaapi_layer(&amd_no_rn, &radeonsi, false, false);
+    assert_eq!(sev, AuditSeverity::Warn);
+    assert!(en.contains("render node: missing"));
+    assert!(!hzh.is_empty() && !hen.is_empty());
+    assert_en_pure(&en, &hen);
+}
+
+#[tokio::test]
+async fn join_niri_guard_validations_validates_four_plus_targets_without_dropping() {
+    let tmp = env::temp_dir().join(format!(
+        "niridesk-join-guards-{}-{}",
+        std::process::id(),
+        current_unix_ms()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let labels: [&'static str; 5] = [
+        "custom-window-rules.kdl",
+        "custom-binds.kdl",
+        "render-guard.kdl",
+        "workspaces.kdl",
+        "extra-guard.kdl",
+    ];
+    let mut targets = Vec::with_capacity(labels.len());
+    for (idx, label) in labels.iter().enumerate() {
+        let path = tmp.join(label);
+        if idx == 3 {
+            // Put a workspace block at index 3 (formerly silently dropped by futures_or_join_3!).
+            fs::write(&path, "workspace \"dev\"\n").unwrap();
+        } else {
+            fs::write(&path, format!("// guard {idx}\n")).unwrap();
+        }
+        targets.push((*label, path));
+    }
+
+    let results = join_niri_guard_validations(targets).await;
+    assert_eq!(
+        results.len(),
+        5,
+        "all 5 guard validations must be returned (never truncated at 3)"
+    );
+    let returned_labels: Vec<&str> = results.iter().map(|(l, _)| *l).collect();
+    assert_eq!(returned_labels, labels);
+
+    let _ = fs::remove_dir_all(&tmp);
 }

@@ -335,15 +335,7 @@ pub(super) async fn inspect_niri_guard_kdls(niri_dir: &Path) -> NiriGuardsAudit 
     }
 
     if command_in_path("niri") && !niri_validate_targets.is_empty() {
-        let mut futs = Vec::with_capacity(niri_validate_targets.len());
-        for (label, path) in niri_validate_targets {
-            futs.push(async move {
-                let res =
-                    tokio::time::timeout(Duration::from_secs(3), validate_niri_config(&path)).await;
-                (label, matches!(res, Ok(Ok(()))))
-            });
-        }
-        let results = futures_or_join_3(futs).await;
+        let results = join_niri_guard_validations(niri_validate_targets).await;
         for (label, ok) in results {
             if !ok {
                 audit.invalid.push(label);
@@ -354,23 +346,32 @@ pub(super) async fn inspect_niri_guard_kdls(niri_dir: &Path) -> NiriGuardsAudit 
     audit
 }
 
-async fn futures_or_join_3<F>(futs: Vec<F>) -> Vec<(&'static str, bool)>
-where
-    F: std::future::Future<Output = (&'static str, bool)>,
-{
-    let mut iter = futs.into_iter();
-    match (iter.next(), iter.next(), iter.next()) {
-        (Some(f1), Some(f2), Some(f3)) => {
-            let (r1, r2, r3) = tokio::join!(f1, f2, f3);
-            vec![r1, r2, r3]
-        }
-        (Some(f1), Some(f2), None) => {
-            let (r1, r2) = tokio::join!(f1, f2);
-            vec![r1, r2]
-        }
-        (Some(f1), None, None) => vec![f1.await],
-        _ => Vec::new(),
+/// Concurrently validate an arbitrary number of Niri guard KDL files with per-file timeouts,
+/// preserving input ordering and conservatively marking panicked tasks as invalid.
+pub(super) async fn join_niri_guard_validations(
+    targets: Vec<(&'static str, PathBuf)>,
+) -> Vec<(&'static str, bool)> {
+    let labels: Vec<&'static str> = targets.iter().map(|(label, _)| *label).collect();
+    let mut ok_flags = vec![false; targets.len()];
+    let mut join_set = tokio::task::JoinSet::new();
+
+    for (idx, (_label, path)) in targets.into_iter().enumerate() {
+        join_set.spawn(async move {
+            let res =
+                tokio::time::timeout(Duration::from_secs(3), validate_niri_config(&path)).await;
+            (idx, matches!(res, Ok(Ok(()))))
+        });
     }
+
+    while let Some(joined) = join_set.join_next().await {
+        if let Ok((idx, ok)) = joined
+            && let Some(slot) = ok_flags.get_mut(idx)
+        {
+            *slot = ok;
+        }
+    }
+
+    labels.into_iter().zip(ok_flags).collect()
 }
 
 pub(super) fn inspect_session_env_dropins(xdg_config_dir: &Path) -> SessionEnvAudit {
