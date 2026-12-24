@@ -4,7 +4,7 @@
 //!   resolution), [`redact_text`] (home paths, usernames, hostnames, secrets/tokens, SSIDs,
 //!   serial/machine-id/UUID labels, MACs, IPv4/IPv6 while preserving PCI BDFs and kernel/semver
 //!   numbers), and [`audit_no_pii_leaks`].
-//! - **Does NOT own**: System probing (`collect.rs`), archive writing (`archive.rs`), or CLI
+//! - **Does NOT own**: System probing (`collect.rs`, `topology.rs`), archive writing (`archive.rs`), or CLI
 //!   dispatch (`crate::cli`).
 //! - **Safety & privacy boundaries**: Zero network/subprocess calls; `unsafe` is strictly scoped
 //!   to `libc::getpwuid_r` with a `// SAFETY:` invariant proof; fails closed if PII leaks survive

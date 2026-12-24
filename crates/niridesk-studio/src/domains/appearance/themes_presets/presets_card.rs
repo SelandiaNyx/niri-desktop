@@ -1,46 +1,30 @@
-//! Domain 1 Sub-tab 1 (`"themes"`) — Structural Geometry Archetypes (`"appearance-archetypes"`)
-//! and 18 WCAG AAA Color Presets, Polarity, Eye Care & Typography Preview (`"appearance-presets"`).
+//! Card `"appearance-presets"`: polarity pills, 3-level Eye Care, opacity & font-scale sliders
+//! with weak-guarded 150ms debounce timers, live typography preview strip, and the 19 WCAG AAA
+//! color preset grid.
 //!
-//! - **Owns**:
-//!   1. Card `"appearance-archetypes"`: 3 Cairo-rendered structural geometry archetype cards
-//!      (`ArchitecturalCrisp`, `SoftTactile`, `TechnicalChamfer`) with live radius readout.
-//!   2. Card `"appearance-presets"`: Dark/Light polarity pills, 3-level Eye Care mode, Surface
-//!      Opacity (`65%..100%`) and Font Scale (`85%..135%`) sliders, live typography & elevation
-//!      preview strip, and the 3x6 grid of all 18 WCAG AAA presets (`niridesk_design::all_presets()`).
-//! - **Does NOT own**: Dock edge / language / motion toggles (`shell_layout.rs`), system fonts &
-//!   icon/cursor themes (`fonts_sync.rs`), or identity/account (`identity_account.rs`).
-//! - **Fault-isolation & synchronization**: All state mutations route through [`AppearanceSyncHooks`]
-//!   so sibling sub-tabs and header toggles stay synchronized without re-entrant `RefCell` borrows.
+//! - **Owns**: [`build_presets_card`].
+//! - **Does NOT own**: Structural geometry archetypes (`archetypes_card.rs`) or Cairo rendering
+//!   (`cairo_draw.rs`).
+//! - **Lifecycle safety**: Both 150ms slider debounce timers capture `sc.downgrade()` so they
+//!   never dispatch stale `sync_theme_change` calls after Studio rebuild or close, and inputs pass
+//!   through [`super::clamp_slider_pct`] to guard non-finite values.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
 use gtk4::prelude::*;
-use niridesk_design::{ColorMode, CornerProfile, EyeCareMode, ResolvedTheme, Rgb, all_presets, tr};
+use niridesk_design::{ColorMode, EyeCareMode, ResolvedTheme, all_presets, tr};
 use niridesk_ipc::UiLocale;
 
-use super::AppearanceSyncHooks;
+use super::super::AppearanceSyncHooks;
+use super::cairo_draw::draw_palette_strip;
+use super::clamp_slider_pct;
 use crate::domains::{
     DomainCoordinator, append_tile_to_grid, build_list, build_list_row, build_section_card,
     build_segmented, build_tile_grid, configure_ellipsize, set_pointer,
 };
 use crate::runtime::{ActiveThemeConfig, StudioRuntime};
-use crate::style::archetype_labels;
-
-pub(super) fn format_geometry_badge(resolved: &ResolvedTheme, locale: UiLocale) -> String {
-    let g = &resolved.geometry;
-    match locale {
-        UiLocale::ZhCn => format!(
-            "侧栏 {}px · 窗口 {}px · 卡片 {}px",
-            g.rail_width_px, g.window_radius_px, g.card_radius_px
-        ),
-        UiLocale::EnUs => format!(
-            "Rail {}px · Window {}px · Card {}px",
-            g.rail_width_px, g.window_radius_px, g.card_radius_px
-        ),
-    }
-}
 
 fn format_preview_meta(cfg: &ActiveThemeConfig) -> String {
     let eff_op = cfg
@@ -54,138 +38,9 @@ fn format_preview_meta(cfg: &ActiveThemeConfig) -> String {
     }
 }
 
-/// Build Card `"appearance-archetypes"` with 3 custom Cairo structural geometry cards.
-pub(super) fn build_archetypes_card(
-    runtime: &StudioRuntime,
-    coord: &DomainCoordinator,
-    hooks: &AppearanceSyncHooks,
-    loc: UiLocale,
-) -> gtk4::Box {
-    let init_cfg = runtime.theme_state.borrow().clone();
-
-    let (arch_card, arch_actions, arch_body) = build_section_card(
-        tr(loc, "桌面几何风格", "Structural Geometry"),
-        Some(tr(
-            loc,
-            "选择侧栏形态、窗口圆角曲率与卡片布局密度，全局界面立即生效。",
-            "Select rail geometry, window corner curvature, and card spacing across the desktop.",
-        )),
-    );
-
-    let arch_readout = gtk4::Label::new(Some(&format_geometry_badge(&init_cfg.resolved, loc)));
-    arch_readout.add_css_class("nd-badge");
-    arch_readout.add_css_class("nd-tabular");
-    arch_actions.append(&arch_readout);
-
-    let arch_grid = gtk4::Grid::builder()
-        .column_spacing(10)
-        .row_spacing(10)
-        .column_homogeneous(true)
-        .hexpand(true)
-        .build();
-
-    type ArchButtonItem = (CornerProfile, gtk4::Button, gtk4::DrawingArea);
-    let arch_buttons: Rc<RefCell<Vec<ArchButtonItem>>> = Rc::new(RefCell::new(Vec::new()));
-
-    for (idx, profile) in CornerProfile::ALL.into_iter().enumerate() {
-        let (title_txt, desc_txt, badge_txt) = archetype_labels(profile, loc);
-        let btn = gtk4::Button::new();
-        btn.add_css_class("nd-archetype-card");
-        if init_cfg.resolved.corner_profile == profile {
-            btn.add_css_class("selected");
-        }
-        set_pointer(&btn);
-
-        let inner = gtk4::Box::new(gtk4::Orientation::Vertical, 5);
-        inner.set_hexpand(true);
-
-        let diagram = gtk4::DrawingArea::builder()
-            .content_width(180)
-            .content_height(64)
-            .hexpand(true)
-            .build();
-        let rt_for_draw = runtime.clone();
-        diagram.set_draw_func(move |_area, cr, width, height| {
-            let cfg = rt_for_draw.theme_state.borrow();
-            draw_archetype_diagram(
-                cr,
-                f64::from(width),
-                f64::from(height),
-                profile,
-                &cfg.resolved.roles.accent,
-                &cfg.resolved.roles.secondary,
-                cfg.mode.is_dark(),
-            );
-        });
-
-        let title_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        let lbl_title = gtk4::Label::new(Some(title_txt));
-        lbl_title.set_halign(gtk4::Align::Fill);
-        lbl_title.set_xalign(0.0);
-        lbl_title.set_hexpand(true);
-        lbl_title.set_width_chars(1);
-        lbl_title.add_css_class("nd-row-title");
-        configure_ellipsize(&lbl_title, 20);
-
-        let badge = gtk4::Label::new(Some(badge_txt));
-        badge.add_css_class("nd-badge");
-        title_row.append(&lbl_title);
-        title_row.append(&badge);
-
-        let lbl_desc = gtk4::Label::new(Some(desc_txt));
-        lbl_desc.add_css_class("nd-caption");
-        lbl_desc.set_halign(gtk4::Align::Fill);
-        lbl_desc.set_xalign(0.0);
-        lbl_desc.set_hexpand(true);
-        lbl_desc.set_width_chars(1);
-        lbl_desc.set_tooltip_text(Some(desc_txt));
-        configure_ellipsize(&lbl_desc, 26);
-
-        btn.set_tooltip_text(Some(desc_txt));
-        inner.append(&diagram);
-        inner.append(&title_row);
-        inner.append(&lbl_desc);
-        btn.set_child(Some(&inner));
-
-        arch_grid.attach(&btn, idx as i32, 0, 1, 1);
-        arch_buttons.borrow_mut().push((profile, btn, diagram));
-    }
-
-    arch_body.append(&arch_grid);
-
-    for (profile, btn, _) in arch_buttons.borrow().iter() {
-        let prof = *profile;
-        let rt = runtime.clone();
-        let coord_c = coord.clone();
-        let hooks_c = hooks.clone();
-        btn.connect_clicked(move |_| {
-            rt.theme_state.borrow_mut().corner_override = Some(prof);
-            hooks_c.sync_theme_change(&rt, &coord_c, false);
-        });
-    }
-
-    {
-        let readout_w = arch_readout;
-        let buttons_ref = Rc::clone(&arch_buttons);
-        hooks.register_theme_updater(move |cfg| {
-            readout_w.set_text(&format_geometry_badge(&cfg.resolved, cfg.locale));
-            for (prof, btn, diag) in buttons_ref.borrow().iter() {
-                if *prof == cfg.resolved.corner_profile {
-                    btn.add_css_class("selected");
-                } else {
-                    btn.remove_css_class("selected");
-                }
-                diag.queue_draw();
-            }
-        });
-    }
-
-    arch_card
-}
-
 /// Build Card `"appearance-presets"` with polarity, eye care, opacity/scale sliders, live
-/// typography preview, and the 3x6 grid of all 18 WCAG AAA presets.
-pub(super) fn build_presets_card(
+/// typography preview, and the responsive grid of all 19 WCAG AAA presets.
+pub(in crate::domains::appearance) fn build_presets_card(
     runtime: &StudioRuntime,
     coord: &DomainCoordinator,
     hooks: &AppearanceSyncHooks,
@@ -207,7 +62,7 @@ pub(super) fn build_presets_card(
         )),
     );
 
-    let wcag_badge = gtk4::Label::new(Some(&super::format_wcag_contrast_badge(
+    let wcag_badge = gtk4::Label::new(Some(&super::super::format_wcag_contrast_badge(
         init_contrast,
         loc,
     )));
@@ -413,7 +268,7 @@ pub(super) fn build_presets_card(
     preview_outer.append(&prev_card);
     preset_body.append(&preview_outer);
 
-    // Responsive 4-Column Tile Grid of ALL 18 Curated WCAG AAA Presets
+    // Responsive 4-Column Tile Grid of ALL 19 Curated WCAG AAA Presets
     let preset_grid = build_tile_grid(4);
 
     type PresetButtonItem = (
@@ -487,7 +342,7 @@ pub(super) fn build_presets_card(
 
     preset_body.append(&preset_grid);
 
-    // Wire 18 Preset buttons
+    // Wire 19 Preset buttons
     for (pid, btn, _, _) in preset_buttons.borrow().iter() {
         let preset_id = *pid;
         let rt = runtime.clone();
@@ -519,17 +374,18 @@ pub(super) fn build_presets_card(
             if guard_ref.get() {
                 return;
             }
-            let pct = sc.value().round().clamp(65.0, 100.0);
+            let pct = clamp_slider_pct(sc.value(), 65.0, 100.0, 95.0);
             val_lbl.set_text(&format!("{pct:.0}%"));
             rt.theme_state.borrow_mut().opacity_override = Some((pct as f32) / 100.0);
             let seq = seq_ref.get().wrapping_add(1);
             seq_ref.set(seq);
             let seq_check = Rc::clone(&seq_ref);
+            let sc_weak = sc.downgrade();
             let rt_d = rt.clone();
             let coord_d = coord_c.clone();
             let hooks_d = hooks_c.clone();
             glib::timeout_add_local_once(Duration::from_millis(150), move || {
-                if seq_check.get() == seq {
+                if sc_weak.upgrade().is_some() && seq_check.get() == seq {
                     hooks_d.sync_theme_change(&rt_d, &coord_d, false);
                 }
             });
@@ -546,17 +402,18 @@ pub(super) fn build_presets_card(
             if guard_ref.get() {
                 return;
             }
-            let pct = sc.value().round().clamp(85.0, 135.0);
+            let pct = clamp_slider_pct(sc.value(), 85.0, 135.0, 100.0);
             val_lbl.set_text(&format!("{pct:.0}%"));
             rt.theme_state.borrow_mut().font_scale = (pct as f32) / 100.0;
             let seq = seq_ref.get().wrapping_add(1);
             seq_ref.set(seq);
             let seq_check = Rc::clone(&seq_ref);
+            let sc_weak = sc.downgrade();
             let rt_d = rt.clone();
             let coord_d = coord_c.clone();
             let hooks_d = hooks_c.clone();
             glib::timeout_add_local_once(Duration::from_millis(150), move || {
-                if seq_check.get() == seq {
+                if sc_weak.upgrade().is_some() && seq_check.get() == seq {
                     hooks_d.sync_theme_change(&rt_d, &coord_d, false);
                 }
             });
@@ -584,7 +441,7 @@ pub(super) fn build_presets_card(
                 .roles
                 .ink
                 .contrast_ratio(cfg.resolved.roles.surface_card);
-            wcag_w.set_text(&super::format_wcag_contrast_badge(ratio, cfg.locale));
+            wcag_w.set_text(&super::super::format_wcag_contrast_badge(ratio, cfg.locale));
             if ratio >= 4.5 {
                 wcag_w.add_css_class("nd-badge-ok");
                 wcag_w.remove_css_class("nd-badge-warn");
@@ -635,245 +492,4 @@ pub(super) fn build_presets_card(
     }
 
     preset_card
-}
-
-fn set_rgb(cr: &cairo::Context, rgb: &Rgb, alpha: f64) {
-    cr.set_source_rgba(
-        f64::from(rgb.r) / 255.0,
-        f64::from(rgb.g) / 255.0,
-        f64::from(rgb.b) / 255.0,
-        alpha,
-    );
-}
-
-fn draw_palette_strip(
-    cr: &cairo::Context,
-    width: f64,
-    height: f64,
-    theme: &ResolvedTheme,
-) {
-    let r = &theme.roles;
-    let w = width.max(64.0);
-    let h = height.max(24.0);
-    let rad = f64::from(theme.geometry.control_radius_px.clamp(2, 8));
-
-    rounded_rect(cr, 0.5, 0.5, w - 1.0, h - 1.0, rad);
-    set_rgb(cr, &r.surface_sunken, 1.0);
-    let _ = cr.fill_preserve();
-    set_rgb(cr, &r.hairline_strong, 0.85);
-    cr.set_line_width(1.0);
-    let _ = cr.stroke();
-
-    let rail_w = (w * 0.19).clamp(16.0, 26.0);
-    rounded_rect(cr, 3.0, 3.0, rail_w, h - 6.0, (rad - 1.5).max(1.5));
-    set_rgb(cr, &r.surface_low, 1.0);
-    let _ = cr.fill();
-
-    rounded_rect(cr, 6.0, 7.0, (rail_w - 6.0).max(6.0), 4.0, 2.0);
-    set_rgb(cr, &r.accent, 1.0);
-    let _ = cr.fill();
-
-    let card_x = rail_w + 6.0;
-    let card_w = (w - card_x - 3.0).max(24.0);
-    rounded_rect(cr, card_x, 3.0, card_w, h - 6.0, (rad - 1.5).max(1.5));
-    set_rgb(cr, &r.surface_card, 1.0);
-    let _ = cr.fill();
-
-    let spine_w = f64::from(theme.geometry.accent_spine_px.max(2));
-    rounded_rect(cr, card_x, 5.0, spine_w, h - 10.0, 1.0);
-    set_rgb(cr, &r.accent, 0.95);
-    let _ = cr.fill();
-
-    let text_x = card_x + spine_w + 5.0;
-    let bar_max_w = (card_w - spine_w - 10.0).max(12.0);
-    rounded_rect(cr, text_x, 7.5, bar_max_w * 0.56, 3.5, 1.5);
-    set_rgb(cr, &r.ink, 0.92);
-    let _ = cr.fill();
-    rounded_rect(cr, text_x, 14.0, bar_max_w * 0.78, 2.5, 1.2);
-    set_rgb(cr, &r.ink_muted, 0.75);
-    let _ = cr.fill();
-
-    let chip_y = (h - 11.0).max(18.0);
-    let chip_w = (bar_max_w * 0.24).clamp(10.0, 22.0);
-    for (idx, col) in [&r.accent, &r.secondary, &r.success].into_iter().enumerate() {
-        let cx = text_x + (idx as f64) * (chip_w + 4.0);
-        if cx + chip_w <= w - 5.0 {
-            rounded_rect(cr, cx, chip_y, chip_w, 5.5, 2.5);
-            set_rgb(cr, col, 1.0);
-            let _ = cr.fill();
-        }
-    }
-}
-
-fn draw_archetype_diagram(
-    cr: &cairo::Context,
-    w: f64,
-    h: f64,
-    profile: CornerProfile,
-    accent: &Rgb,
-    secondary: &Rgb,
-    dark: bool,
-) {
-    let bg = if dark {
-        (0.05, 0.08, 0.11)
-    } else {
-        (0.92, 0.95, 0.97)
-    };
-    let surf = if dark {
-        (0.11, 0.16, 0.21)
-    } else {
-        (1.0, 1.0, 1.0)
-    };
-    let line_alpha = if dark { 0.28 } else { 0.24 };
-
-    cr.set_source_rgba(bg.0, bg.1, bg.2, 1.0);
-    cr.rectangle(0.0, 0.0, w, h);
-    let _ = cr.fill();
-
-    cr.set_source_rgba(0.5, 0.6, 0.7, 0.10);
-    cr.set_line_width(1.0);
-    let mut gx = 16.0;
-    while gx < w {
-        cr.move_to(gx, 0.0);
-        cr.line_to(gx, h);
-        gx += 16.0;
-    }
-    let _ = cr.stroke();
-
-    match profile {
-        CornerProfile::ArchitecturalCrisp => {
-            cr.set_source_rgba(surf.0, surf.1, surf.2, 0.98);
-            cr.rectangle(0.0, 0.0, 26.0, h);
-            let _ = cr.fill();
-
-            set_rgb(cr, accent, 1.0);
-            cr.rectangle(0.0, 18.0, 3.0, 24.0);
-            let _ = cr.fill();
-            cr.rectangle(25.0, 0.0, 1.0, h);
-            let _ = cr.fill();
-
-            let col_w = (w - 26.0 - 24.0) / 2.0;
-            for idx in 0..2 {
-                let cx = 34.0 + (idx as f64) * (col_w + 8.0);
-                cr.set_source_rgba(surf.0, surf.1, surf.2, 0.95);
-                rounded_rect(cr, cx, 8.0, col_w, h - 16.0, 4.0);
-                let _ = cr.fill_preserve();
-                if idx == 0 {
-                    set_rgb(cr, accent, 0.9);
-                    cr.set_line_width(1.5);
-                } else {
-                    cr.set_source_rgba(0.6, 0.7, 0.8, line_alpha);
-                    cr.set_line_width(1.0);
-                }
-                let _ = cr.stroke();
-            }
-        }
-        CornerProfile::SoftTactile => {
-            cr.set_source_rgba(surf.0, surf.1, surf.2, 0.96);
-            rounded_rect(cr, 6.0, 6.0, 28.0, h - 12.0, 10.0);
-            let _ = cr.fill_preserve();
-            set_rgb(cr, accent, 0.65);
-            cr.set_line_width(1.2);
-            let _ = cr.stroke();
-
-            set_rgb(cr, accent, 0.90);
-            rounded_rect(cr, 11.0, 18.0, 18.0, 24.0, 9.0);
-            let _ = cr.fill();
-
-            let col_w = (w - 42.0 - 26.0) / 2.0;
-            for idx in 0..2 {
-                let cx = 44.0 + (idx as f64) * (col_w + 10.0);
-                cr.set_source_rgba(surf.0, surf.1, surf.2, 0.94);
-                rounded_rect(cr, cx, 10.0, col_w, h - 20.0, 11.0);
-                let _ = cr.fill_preserve();
-                if idx == 0 {
-                    set_rgb(cr, secondary, 0.85);
-                    cr.set_line_width(1.8);
-                } else {
-                    cr.set_source_rgba(0.6, 0.7, 0.8, line_alpha);
-                    cr.set_line_width(1.0);
-                }
-                let _ = cr.stroke();
-            }
-        }
-        CornerProfile::TechnicalChamfer => {
-            cr.set_source_rgba(surf.0, surf.1, surf.2, 1.0);
-            cr.rectangle(0.0, 0.0, 22.0, h);
-            let _ = cr.fill();
-
-            set_rgb(cr, accent, 1.0);
-            cr.rectangle(0.0, 14.0, 4.0, 28.0);
-            let _ = cr.fill();
-            set_rgb(cr, secondary, 0.85);
-            cr.rectangle(21.0, 0.0, 1.5, h);
-            let _ = cr.fill();
-
-            let col_w = (w - 22.0 - 18.0) / 2.0;
-            for idx in 0..2 {
-                let cx = 28.0 + (idx as f64) * (col_w + 6.0);
-                cr.set_source_rgba(surf.0, surf.1, surf.2, 0.98);
-                chamfer_rect(cr, cx, 6.0, col_w, h - 12.0, 6.0);
-                let _ = cr.fill_preserve();
-                if idx == 0 {
-                    set_rgb(cr, accent, 0.95);
-                    cr.set_line_width(1.5);
-                } else {
-                    cr.set_source_rgba(0.6, 0.7, 0.8, line_alpha + 0.12);
-                    cr.set_line_width(1.0);
-                }
-                let _ = cr.stroke();
-            }
-        }
-    }
-}
-
-fn rounded_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
-    let rad = r.min(w * 0.5).min(h * 0.5);
-    let deg = std::f64::consts::PI / 180.0;
-    cr.new_sub_path();
-    cr.arc(x + w - rad, y + rad, rad, -90.0 * deg, 0.0);
-    cr.arc(x + w - rad, y + h - rad, rad, 0.0, 90.0 * deg);
-    cr.arc(x + rad, y + h - rad, rad, 90.0 * deg, 180.0 * deg);
-    cr.arc(x + rad, y + rad, rad, 180.0 * deg, 270.0 * deg);
-    cr.close_path();
-}
-
-fn chamfer_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, cut: f64) {
-    let c = cut.min(w * 0.35).min(h * 0.35);
-    cr.new_sub_path();
-    cr.move_to(x + c, y);
-    cr.line_to(x + w - c, y);
-    cr.line_to(x + w, y + c);
-    cr.line_to(x + w, y + h - c);
-    cr.line_to(x + w - c, y + h);
-    cr.line_to(x + c, y + h);
-    cr.line_to(x, y + h - c);
-    cr.line_to(x, y + c);
-    cr.close_path();
-}
-
-#[cfg(test)]
-mod tests {
-    use super::super::format_wcag_contrast_badge;
-    use niridesk_ipc::UiLocale;
-
-    #[test]
-    fn wcag_tier_badge_reports_aaa_aa_and_low_contrast() {
-        assert_eq!(
-            format_wcag_contrast_badge(12.4, UiLocale::EnUs),
-            "WCAG AAA 12.4:1"
-        );
-        assert_eq!(
-            format_wcag_contrast_badge(5.2, UiLocale::EnUs),
-            "WCAG AA 5.2:1"
-        );
-        assert_eq!(
-            format_wcag_contrast_badge(3.1, UiLocale::EnUs),
-            "Low Contrast 3.1:1"
-        );
-        assert_eq!(
-            format_wcag_contrast_badge(3.1, UiLocale::ZhCn),
-            "对比度偏低 3.1:1"
-        );
-    }
 }

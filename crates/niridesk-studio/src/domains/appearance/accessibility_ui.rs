@@ -6,7 +6,7 @@
 //!   - High-contrast and global reduced-motion switches synchronized with `AppearanceSyncHooks`.
 //!   - Cursor size (`24/32/48px`) and text scale (`100/115/125/135%`) selectors.
 //!   - One-click baseline restoration (`restore_accessibility_baseline`).
-//! - **Does NOT own**: Color preset catalog (`themes_presets.rs`) or font/icon pickers (`fonts_sync.rs`).
+//! - **Does NOT own**: Color preset catalog (`themes_presets/`) or font/icon pickers (`fonts_sync/`).
 //! - **Safety invariants**: All file/KDL/`gsettings` operations run off the GTK main thread via
 //!   `coord.spawn_scoped(async move { tokio::task::spawn_blocking(...).await })`.
 

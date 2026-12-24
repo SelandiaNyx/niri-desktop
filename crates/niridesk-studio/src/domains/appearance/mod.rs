@@ -5,10 +5,10 @@
 //!   Assembles Domain 1 as a 5-sub-tab segmented workspace (`build_subtab_workspace`) under a fixed
 //!   editorial hero banner, keeping `build_appearance_domain` signature 100% compatible with
 //!   `window.rs` and routing every card through `coord.register_card_in_subtab` for `Ctrl+K` jumps:
-//!   1. Sub-tab `"themes"` (`主题与配色` / `Themes & Palette`, `themes_presets.rs`):
+//!   1. Sub-tab `"themes"` (`主题与配色` / `Themes & Palette`, `themes_presets/`):
 //!      - `"appearance-archetypes"`: 3 Cairo-rendered Structural Geometry Archetype cards.
 //!      - `"appearance-presets"`: Dark/Light polarity, 3-level Eye Care, Opacity & Font Scale sliders,
-//!        live typography & elevation preview strip, and 18 WCAG AAA color presets.
+//!        live typography & elevation preview strip, and 19 WCAG AAA color presets.
 //!   2. Sub-tab `"layout"` (`侧栏、语言与动效` / `Rail, Language & Motion`, `shell_layout.rs`):
 //!      - `"appearance-shell-layout"`: 4-way Spatial Rail dock, live UI language switcher, corner
 //!        profile toggles, Reduced Motion, Niri compositor animations, and frosted backdrop blur.

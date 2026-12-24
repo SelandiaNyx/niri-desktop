@@ -2,7 +2,7 @@
 //!
 //! - **Owns**: [`DoctorStageProbe`], [`probe_stage_ipc`], [`probe_default_stage_socket`], and
 //!   [`synthesize_stage_check`].
-//! - **Does NOT own**: `niridesk-shell` RPC probing (`collect.rs`), redaction rules (`redact.rs`),
+//! - **Does NOT own**: `niridesk-shell` RPC probing (`collect.rs`), topology probing (`topology.rs`), redaction rules (`redact.rs`),
 //!   or `.tar.gz` writing (`archive.rs`).
 //! - **Safety & privacy boundaries**:
 //!   - Strictly omits `active_wallpaper` file path and `pid` from [`DoctorStageProbe`] so user

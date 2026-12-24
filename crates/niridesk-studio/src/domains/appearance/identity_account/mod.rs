@@ -5,7 +5,7 @@
 //! - **Owns**: Shared timezone constants/formatters (`QUICK_TIMEZONES`, `localized_timezone_label`,
 //!   `format_live_clock_preview`) and thin re-exports of the card builders in `timezone_card`,
 //!   `user_account_card`, and `greeter_wallpaper`.
-//! - **Does NOT own**: Theme presets (`themes_presets.rs`), rail/language/motion (`shell_layout.rs`),
+//! - **Does NOT own**: Theme presets (`themes_presets/`), rail/language/motion (`shell_layout.rs`),
 //!   or fonts/icons/cursors/ecosystem sync (`fonts_sync.rs`).
 //! - **Fault-isolation & safety boundaries**: Polkit actions confirm destructive changes where
 //!   appropriate and skip mutations cleanly when `runtime.read_only_mode` is set.

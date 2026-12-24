@@ -8,7 +8,7 @@
 //!   4. Interface `Reduced Motion` switch, Niri compositor window/workspace animations switch
 //!      (validated `conf/desktop-settings.kdl`), and frosted surface translucency status badge
 //!      (reflecting whether `studio_opacity < 0.99`).
-//! - **Does NOT own**: Theme presets/archetypes (`themes_presets.rs`), system fonts/icons/cursors
+//! - **Does NOT own**: Theme presets/archetypes (`themes_presets/`), system fonts/icons/cursors
 //!   (`fonts_sync.rs`), or identity/account (`identity_account.rs`).
 //! - **Fault-isolation & safety boundaries**: Niri KDL writes are gated via `niri validate -c`;
 //!   surface translucency badges read resolved theme state locally and degrade cleanly headless.

@@ -14,7 +14,7 @@
 //!      `APCA Lc` perceptual legibility readout.
 //!
 //! ## What This Module Does NOT Own
-//! - Curated 18 static presets or structural geometry archetypes (`themes_presets.rs`).
+//! - Curated 19 static presets or structural geometry archetypes (`themes_presets/`).
 //! - Theme persistence or `niridesk-shell` IPC transport (`runtime.rs`).
 //!
 //! ## Fault-Isolation & Copy Purity Boundaries

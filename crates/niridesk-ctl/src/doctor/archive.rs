@@ -3,7 +3,7 @@
 //! - **Owns**: Issue-ready Markdown summary rendering ([`render_summary_markdown`]), fail-closed
 //!   per-entry PII leak auditing, normalized tar headers (`uid=0`, `gid=0`, `mtime=0`, empty
 //!   uname/gname), and atomic `O_CREAT | O_EXCL | O_NOFOLLOW` `0o600` `.tar.gz` writing.
-//! - **Does NOT own**: Live probing (`collect.rs`) or redaction primitives (`redact.rs`).
+//! - **Does NOT own**: Live probing (`collect.rs`, `topology.rs`) or redaction primitives (`redact.rs`).
 //! - **Safety & privacy boundaries**: Rejects symlink destinations, directories, empty filenames,
 //!   and any entry that fails `audit_no_pii_leaks`; cleans up temp files on error.
 

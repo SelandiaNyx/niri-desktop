@@ -493,3 +493,44 @@ async fn probe_stage_ipc_reads_pong_omits_wallpaper_path_and_flags_mismatches() 
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn probe_topology_sorts_drm_cards_numerically_and_preserves_d3cold_guard() {
+    let root = temp_dir("drm-sort");
+    let sys = root.join("sys");
+    let proc_dir = root.join("proc");
+    let drm = sys.join("class/drm");
+    fs::create_dir_all(&proc_dir).unwrap();
+    let os_rel = root.join("os-release");
+    fs::write(&os_rel, "PRETTY_NAME=\"Arch Linux\"\n").unwrap();
+
+    for (card, driver, runtime, connectors) in [
+        ("card10", "amdgpu", "active", vec![("HDMI-A-1", "connected"), ("DP-1", "connected")]),
+        ("card2", "nvidia", "suspended", vec![("DP-2", "connected")]),
+        ("card0", "xe", "active", vec![("eDP-1", "disconnected")]),
+    ] {
+        let dev = drm.join(card).join("device");
+        fs::create_dir_all(dev.join("power")).unwrap();
+        fs::write(dev.join("vendor"), "0x8086\n").unwrap();
+        fs::write(dev.join("device"), "0x1234\n").unwrap();
+        fs::write(dev.join("uevent"), format!("DRIVER={driver}\n")).unwrap();
+        fs::write(dev.join("power/runtime_status"), format!("{runtime}\n")).unwrap();
+        for (conn, status) in connectors {
+            let cdir = drm.join(format!("{card}-{conn}"));
+            fs::create_dir_all(&cdir).unwrap();
+            fs::write(cdir.join("status"), format!("{status}\n")).unwrap();
+        }
+    }
+
+    let topo = probe_topology_in(&sys, &proc_dir, &os_rel);
+    let cards: Vec<&str> = topo.gpus.iter().map(|g| g.card.as_str()).collect();
+    assert_eq!(cards, vec!["card0", "card2", "card10"]);
+    assert_eq!(topo.gpus[0].connected_connectors, Some(0));
+    assert_eq!(
+        topo.gpus[1].connected_connectors, None,
+        "suspended GPU must never read connector status"
+    );
+    assert_eq!(topo.gpus[2].connected_connectors, Some(2));
+
+    let _ = fs::remove_dir_all(&root);
+}

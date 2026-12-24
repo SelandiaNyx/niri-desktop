@@ -1,16 +1,20 @@
 //! Pure-Rust, zero-PII diagnostic sweep and `.tar.gz` support bundle exporter (`niridesk-ctl doctor`).
 //!
-//! - **Owns**: Module facade re-exporting `redact`, `collect`, and `archive` primitives,
-//!   [`format_doctor_human`] (strict single-language `zh_CN`/`en_US`), and [`execute_doctor`].
+//! - **Owns**: Module facade re-exporting `types`, `topology`, `checks`, `collect`, `redact`,
+//!   `stage_probe`, and `archive` primitives, [`format_doctor_human`] (strict single-language
+//!   `zh_CN`/`en_US`), and [`execute_doctor`].
 //! - **Does NOT own**: CLI parsing (`crate::cli`), Chaos Monkey stress testing (`crate::monkey`),
 //!   or privileged/mutating OS changes (strictly read-only).
 //! - **Safety boundaries**: Zero `sudo`, zero `niridesk-sys` bloat (keeps CLI lean and zero-GTK),
 //!   D3cold-safe DRM GPU probing, fail-closed PII leak audit, and atomic `0o600` archive writes.
 
 mod archive;
+mod checks;
 mod collect;
 mod redact;
 mod stage_probe;
+mod topology;
+mod types;
 
 #[cfg(test)]
 mod tests;

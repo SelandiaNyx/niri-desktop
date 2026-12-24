@@ -1,15 +1,15 @@
-//! Read-only, zero-sudo system & session diagnostic collector for `niridesk-ctl doctor`.
+//! Read-only, zero-sudo concurrent system & session diagnostic collector for `niridesk-ctl doctor`.
 //!
-//! - **Owns**: Dynamic `x86_64` Arch Linux hardware/kernel topology probing (D3cold-safe DRM GPU
-//!   discovery), `niri validate -c`, single-call `systemctl --user show` unit status, safe
-//!   non-PII `niridesk-shell` IPC snapshot extraction, allowlisted env/binary presence audit,
-//!   bounded `journalctl --user` warning digest, and check synthesis.
-//! - **Does NOT own**: PII redaction rules (`redact.rs`), `.tar.gz` archive writing
-//!   (`archive.rs`), or CLI flag parsing (`crate::cli`).
-//! - **Safety & hardware boundaries**: Strictly NEVER wakes D3cold-suspended GPUs (skips DRM
-//!   connector status reads when `power/runtime_status == "suspended"`), NEVER dumps full `env`,
-//!   and caps every subprocess at `3 s` with `LC_ALL=C`, `NO_COLOR=1`, `Stdio::null()`, and
-//!   `kill_on_drop(true)`.
+//! - **Owns**: Bounded subprocess runner ([`run_bounded_cmd`]), `niri validate -c`, single-call
+//!   `systemctl --user show` unit status, safe non-PII `niridesk-shell` IPC snapshot extraction,
+//!   allowlisted env/binary presence audit, bounded `journalctl --user` warning digest, and
+//!   concurrent [`run_doctor`] orchestration via `tokio::join!`.
+//! - **Does NOT own**: Serializable report models (`types.rs`), sysfs/procfs topology discovery
+//!   (`topology.rs`), health check synthesis (`checks.rs`), PII redaction rules (`redact.rs`),
+//!   `.tar.gz` archive writing (`archive.rs`), or CLI flag parsing (`crate::cli`).
+//! - **Safety & hardware boundaries**: NEVER dumps full `env`, delegates D3cold-safe DRM GPU
+//!   probing to `topology::probe_topology_in` on `spawn_blocking`, and caps every subprocess at
+//!   `3 s` with `LC_ALL=C`, `NO_COLOR=1`, `Stdio::null()`, and `kill_on_drop(true)`.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -20,12 +20,16 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use niridesk_ipc::{DaemonRequest, DaemonResponse, IpcClient};
-use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
+use super::checks::synthesize_checks;
 use super::redact::{RedactionContext, redact_text};
-use super::stage_probe::{
-    DoctorStageProbe, probe_default_stage_socket, probe_stage_ipc, synthesize_stage_check,
+use super::stage_probe::{DoctorStageProbe, probe_default_stage_socket, probe_stage_ipc};
+
+pub use super::topology::probe_topology_in;
+pub use super::types::{
+    CheckSeverity, DoctorCheck, DoctorEnvAudit, DoctorGpuEntry, DoctorReport, DoctorShellProbe,
+    DoctorTopology, DoctorUnitStatus, NiriValidateResult,
 };
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -73,299 +77,6 @@ const KEY_BINARIES: &[&str] = &[
     "ffmpeg",
     "fcitx5",
 ];
-
-/// Severity level for synthesized doctor health checks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CheckSeverity {
-    Ok,
-    Warn,
-    Fail,
-}
-
-/// One synthesized health check entry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DoctorCheck {
-    pub id: String,
-    pub severity: CheckSeverity,
-    pub detail: String,
-}
-
-/// Safe DRM GPU summary (strictly avoids waking D3cold-suspended devices).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DoctorGpuEntry {
-    pub card: String,
-    pub vendor_id: String,
-    pub device_id: String,
-    pub driver: String,
-    pub runtime_status: String,
-    pub connected_connectors: Option<usize>,
-}
-
-/// Dynamic hardware & kernel topology snapshot.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DoctorTopology {
-    pub os_pretty_name: String,
-    pub kernel_release: String,
-    pub arch: String,
-    pub mem_total_mib: u64,
-    pub mem_available_mib: u64,
-    pub zram_active: bool,
-    pub cpu_model: String,
-    pub cpu_online: String,
-    pub cpu_core_list: Option<String>,
-    pub cpu_atom_list: Option<String>,
-    pub cpu_lowpower_list: Option<String>,
-    pub scaling_governor: Option<String>,
-    pub sched_ext_state: String,
-    pub sched_ext_ops: Option<String>,
-    pub gpus: Vec<DoctorGpuEntry>,
-}
-
-/// Result of `niri validate -c <config.kdl>`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NiriValidateResult {
-    pub status: String,
-    pub config_path: String,
-    pub ok: bool,
-    pub output: String,
-}
-
-/// Status of one systemd `--user` unit.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DoctorUnitStatus {
-    pub id: String,
-    pub load_state: String,
-    pub active_state: String,
-    pub sub_state: String,
-    pub result: String,
-    pub n_restarts: u32,
-    pub memory_current_bytes: Option<u64>,
-}
-
-/// Strictly non-PII subset of `niridesk-shell` live state snapshot.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DoctorShellProbe {
-    pub reachable: bool,
-    pub error: Option<String>,
-    pub ipc_rtt_us: Option<u64>,
-    pub uptime_ms: Option<u64>,
-    pub rail_visible: Option<bool>,
-    pub rail_edge: Option<String>,
-    pub rail_style: Option<String>,
-    pub rail_show_telemetry: Option<bool>,
-    pub open_surfaces: Vec<String>,
-    pub perf_mode: Option<String>,
-    pub perf_auto: Option<bool>,
-    pub idle_inhibited: Option<bool>,
-    pub dnd_enabled: Option<bool>,
-    pub unread_notifications: Option<u32>,
-    pub active_theme_preset: Option<String>,
-    pub dark_mode: Option<bool>,
-    pub locale: Option<String>,
-    pub recording_active: Option<bool>,
-    pub tray_item_count: Option<u32>,
-    pub running_window_count: Option<u32>,
-    pub active_cast_count: Option<u32>,
-    pub active_cast_dynamic: Option<bool>,
-    pub overview_open: Option<bool>,
-}
-
-/// Allowlisted environment variables and key binary availability.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DoctorEnvAudit {
-    pub vars: BTreeMap<String, String>,
-    pub niri_socket_set: bool,
-    pub dbus_session_set: bool,
-    pub binaries: BTreeMap<String, bool>,
-}
-
-/// Complete sanitized diagnostic report produced by `niridesk-ctl doctor`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DoctorReport {
-    pub version: String,
-    pub redactions_applied: usize,
-    pub topology: DoctorTopology,
-    pub niri_validate: NiriValidateResult,
-    pub units: Vec<DoctorUnitStatus>,
-    pub shell: DoctorShellProbe,
-    #[serde(default)]
-    pub stage: DoctorStageProbe,
-    pub env_audit: DoctorEnvAudit,
-    pub journal_included: bool,
-    pub journal_warning_lines: usize,
-    pub journal_digest: String,
-    pub checks: Vec<DoctorCheck>,
-}
-
-fn read_trimmed(path: &Path) -> Option<String> {
-    fs::read_to_string(path)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
-fn read_meminfo_mib(proc_root: &Path, key: &str) -> u64 {
-    let Ok(raw) = fs::read_to_string(proc_root.join("meminfo")) else {
-        return 0;
-    };
-    for line in raw.lines() {
-        if let Some(rest) = line.strip_prefix(key)
-            && let Some(kib) = rest
-                .split_whitespace()
-                .next()
-                .and_then(|v| v.parse::<u64>().ok())
-        {
-            return kib / 1024;
-        }
-    }
-    0
-}
-
-fn read_cpu_model(proc_root: &Path) -> String {
-    let Ok(raw) = fs::read_to_string(proc_root.join("cpuinfo")) else {
-        return "unknown".to_string();
-    };
-    for line in raw.lines() {
-        if let Some(rest) = line.strip_prefix("model name")
-            && let Some((_, val)) = rest.split_once(':')
-        {
-            let clean = val.trim();
-            if !clean.is_empty() {
-                return clean.to_string();
-            }
-        }
-    }
-    "unknown".to_string()
-}
-
-fn parse_os_pretty_name(path: &Path) -> Option<String> {
-    let raw = fs::read_to_string(path).ok()?;
-    for line in raw.lines() {
-        if let Some(val) = line.trim().strip_prefix("PRETTY_NAME=") {
-            let clean = val.trim().trim_matches('"').trim_matches('\'');
-            if !clean.is_empty() {
-                return Some(clean.to_string());
-            }
-        }
-    }
-    None
-}
-
-fn parse_uevent_driver(dev_dir: &Path) -> String {
-    if let Ok(raw) = fs::read_to_string(dev_dir.join("uevent")) {
-        for line in raw.lines() {
-            if let Some(drv) = line.strip_prefix("DRIVER=") {
-                let clean = drv.trim();
-                if !clean.is_empty() {
-                    return clean.to_string();
-                }
-            }
-        }
-    }
-    "unknown".to_string()
-}
-
-/// Probe hardware & kernel topology from arbitrary sysfs/procfs roots (unit-test friendly).
-///
-/// Strictly checks `device/power/runtime_status` before inspecting DRM connector `status` files
-/// so D3cold-suspended secondary GPUs are NEVER woken up.
-pub fn probe_topology_in(
-    sys_root: &Path,
-    proc_root: &Path,
-    os_release_path: &Path,
-) -> DoctorTopology {
-    let os_pretty_name = parse_os_pretty_name(os_release_path)
-        .or_else(|| parse_os_pretty_name(Path::new("/usr/lib/os-release")))
-        .unwrap_or_else(|| "Arch Linux".to_string());
-    let kernel_release =
-        read_trimmed(&proc_root.join("sys/kernel/osrelease")).unwrap_or_else(|| "unknown".into());
-    let mem_total_mib = read_meminfo_mib(proc_root, "MemTotal:");
-    let mem_available_mib = read_meminfo_mib(proc_root, "MemAvailable:");
-    let zram_active = fs::read_to_string(proc_root.join("swaps"))
-        .map(|s| s.contains("/dev/zram"))
-        .unwrap_or(false);
-
-    let cpu_root = sys_root.join("devices/system/cpu");
-    let cpu_online = read_trimmed(&cpu_root.join("online")).unwrap_or_else(|| "unknown".into());
-    let cpu_core_list = read_trimmed(&sys_root.join("devices/cpu_core/cpus"));
-    let cpu_atom_list = read_trimmed(&sys_root.join("devices/cpu_atom/cpus"));
-    let cpu_lowpower_list = read_trimmed(&sys_root.join("devices/cpu_lowpower/cpus"));
-    let scaling_governor = read_trimmed(&cpu_root.join("cpu0/cpufreq/scaling_governor"));
-
-    let sched_ext_state =
-        read_trimmed(&sys_root.join("kernel/sched_ext/state")).unwrap_or_else(|| "disabled".into());
-    let sched_ext_ops = read_trimmed(&sys_root.join("kernel/sched_ext/root/ops"));
-
-    let drm_dir = sys_root.join("class/drm");
-    let mut gpus = Vec::new();
-    if let Ok(entries) = fs::read_dir(&drm_dir) {
-        let mut names: Vec<String> = entries
-            .flatten()
-            .filter_map(|e| e.file_name().to_str().map(ToOwned::to_owned))
-            .filter(|n| {
-                n.strip_prefix("card")
-                    .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
-            })
-            .collect();
-        names.sort();
-        for card in names {
-            let card_dir = drm_dir.join(&card);
-            let dev_dir = card_dir.join("device");
-            let vendor_id = read_trimmed(&dev_dir.join("vendor")).unwrap_or_else(|| "unknown".into());
-            let device_id = read_trimmed(&dev_dir.join("device")).unwrap_or_else(|| "unknown".into());
-            let driver = parse_uevent_driver(&dev_dir);
-            let runtime_status = read_trimmed(&dev_dir.join("power/runtime_status"))
-                .unwrap_or_else(|| "unknown".into());
-            // D3cold guard: NEVER touch connector status sysfs nodes on a suspended GPU.
-            let connected_connectors = if runtime_status.eq_ignore_ascii_case("suspended") {
-                None
-            } else {
-                let prefix = format!("{card}-");
-                let mut count = 0_usize;
-                if let Ok(conn_entries) = fs::read_dir(&drm_dir) {
-                    for entry in conn_entries.flatten() {
-                        let name = entry.file_name();
-                        let s = name.to_string_lossy();
-                        if s.starts_with(&prefix)
-                            && read_trimmed(&entry.path().join("status")).as_deref()
-                                == Some("connected")
-                        {
-                            count += 1;
-                        }
-                    }
-                }
-                Some(count)
-            };
-            gpus.push(DoctorGpuEntry {
-                card,
-                vendor_id,
-                device_id,
-                driver,
-                runtime_status,
-                connected_connectors,
-            });
-        }
-    }
-
-    DoctorTopology {
-        os_pretty_name,
-        kernel_release,
-        arch: env::consts::ARCH.to_string(),
-        mem_total_mib,
-        mem_available_mib,
-        zram_active,
-        cpu_model: read_cpu_model(proc_root),
-        cpu_online,
-        cpu_core_list,
-        cpu_atom_list,
-        cpu_lowpower_list,
-        scaling_governor,
-        sched_ext_state,
-        sched_ext_ops,
-        gpus,
-    }
-}
 
 fn find_in_path(bin: &str) -> bool {
     let Some(path_var) = env::var_os("PATH") else {
@@ -470,38 +181,48 @@ fn resolve_niri_config_path() -> Option<PathBuf> {
         .map(|d| d.join("niri/config.kdl"))
 }
 
-async fn probe_niri_validate(ctx: &RedactionContext, redactions: &mut usize) -> NiriValidateResult {
+async fn probe_niri_validate(ctx: &RedactionContext) -> (NiriValidateResult, usize) {
+    let mut redactions = 0_usize;
     let Some(cfg) = resolve_niri_config_path() else {
-        return NiriValidateResult {
-            status: "config_missing".into(),
-            config_path: "~/.config/niri/config.kdl".into(),
-            ok: false,
-            output: "unable to resolve XDG_CONFIG_HOME or HOME".into(),
-        };
+        return (
+            NiriValidateResult {
+                status: "config_missing".into(),
+                config_path: "~/.config/niri/config.kdl".into(),
+                ok: false,
+                output: "unable to resolve XDG_CONFIG_HOME or HOME".into(),
+            },
+            0,
+        );
     };
     let (redacted_path, c) = redact_text(&cfg.display().to_string(), ctx);
-    *redactions += c;
+    redactions += c;
     if !cfg.exists() {
-        return NiriValidateResult {
-            status: "config_missing".into(),
-            config_path: redacted_path,
-            ok: false,
-            output: "config.kdl not found".into(),
-        };
+        return (
+            NiriValidateResult {
+                status: "config_missing".into(),
+                config_path: redacted_path,
+                ok: false,
+                output: "config.kdl not found".into(),
+            },
+            redactions,
+        );
     }
     if !find_in_path("niri") {
-        return NiriValidateResult {
-            status: "tool_missing".into(),
-            config_path: redacted_path,
-            ok: false,
-            output: "niri binary not installed in PATH".into(),
-        };
+        return (
+            NiriValidateResult {
+                status: "tool_missing".into(),
+                config_path: redacted_path,
+                ok: false,
+                output: "niri binary not installed in PATH".into(),
+            },
+            redactions,
+        );
     }
     let cfg_str = cfg.to_string_lossy().into_owned();
-    match run_bounded_cmd("niri", &["validate", "-c", &cfg_str]).await {
+    let result = match run_bounded_cmd("niri", &["validate", "-c", &cfg_str]).await {
         Ok((ok, raw)) => {
             let (clean, rc) = redact_text(&raw, ctx);
-            *redactions += rc;
+            redactions += rc;
             NiriValidateResult {
                 status: if ok { "ok" } else { "invalid" }.into(),
                 config_path: redacted_path,
@@ -511,7 +232,7 @@ async fn probe_niri_validate(ctx: &RedactionContext, redactions: &mut usize) -> 
         }
         Err(err) => {
             let (clean, rc) = redact_text(&err, ctx);
-            *redactions += rc;
+            redactions += rc;
             NiriValidateResult {
                 status: "error".into(),
                 config_path: redacted_path,
@@ -519,7 +240,8 @@ async fn probe_niri_validate(ctx: &RedactionContext, redactions: &mut usize) -> 
                 output: clean,
             }
         }
-    }
+    };
+    (result, redactions)
 }
 
 async fn probe_user_units() -> Vec<DoctorUnitStatus> {
@@ -643,14 +365,15 @@ async fn probe_shell_ipc(socket: &Path) -> DoctorShellProbe {
     }
 }
 
-fn collect_env_audit(ctx: &RedactionContext, redactions: &mut usize) -> DoctorEnvAudit {
+fn collect_env_audit(ctx: &RedactionContext) -> (DoctorEnvAudit, usize) {
+    let mut redactions = 0_usize;
     let mut vars = BTreeMap::new();
     for &key in ENV_ALLOWLIST {
         if let Ok(val) = env::var(key)
             && !val.is_empty()
         {
             let (clean, c) = redact_text(&val, ctx);
-            *redactions += c;
+            redactions += c;
             vars.insert(key.to_string(), clean);
         }
     }
@@ -658,21 +381,20 @@ fn collect_env_audit(ctx: &RedactionContext, redactions: &mut usize) -> DoctorEn
         .iter()
         .map(|&b| (b.to_string(), find_in_path(b)))
         .collect();
-    DoctorEnvAudit {
-        vars,
-        niri_socket_set: env::var_os("NIRI_SOCKET").is_some_and(|v| !v.is_empty()),
-        dbus_session_set: env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| !v.is_empty()),
-        binaries,
-    }
+    (
+        DoctorEnvAudit {
+            vars,
+            niri_socket_set: env::var_os("NIRI_SOCKET").is_some_and(|v| !v.is_empty()),
+            dbus_session_set: env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| !v.is_empty()),
+            binaries,
+        },
+        redactions,
+    )
 }
 
-async fn probe_journal_warnings(
-    lines: usize,
-    ctx: &RedactionContext,
-    redactions: &mut usize,
-) -> (usize, String) {
+async fn probe_journal_warnings(lines: usize, ctx: &RedactionContext) -> (usize, String, usize) {
     if !find_in_path("journalctl") {
-        return (0, "journalctl not installed".into());
+        return (0, "journalctl not installed".into(), 0);
     }
     let count_str = lines.clamp(1, 500).to_string();
     let args = [
@@ -689,10 +411,9 @@ async fn probe_journal_warnings(
         "--output=short-iso",
     ];
     let Ok((_ok, raw)) = run_bounded_cmd("journalctl", &args).await else {
-        return (0, String::new());
+        return (0, String::new(), 0);
     };
     let (mut clean, c) = redact_text(&raw, ctx);
-    *redactions += c;
     if clean.len() > MAX_JOURNAL_BYTES {
         let mut cut = clean.len() - MAX_JOURNAL_BYTES;
         while cut < clean.len() && !clean.is_char_boundary(cut) {
@@ -707,139 +428,77 @@ async fn probe_journal_warnings(
             !t.is_empty() && !t.eq_ignore_ascii_case("-- No entries --")
         })
         .count();
-    (warn_lines, clean)
+    (warn_lines, clean, c)
 }
 
-fn synthesize_checks(
-    topo: &DoctorTopology,
-    niri: &NiriValidateResult,
-    units: &[DoctorUnitStatus],
-    shell: &DoctorShellProbe,
-    stage: &DoctorStageProbe,
-    env_audit: &DoctorEnvAudit,
-    journal_warn_lines: usize,
-) -> Vec<DoctorCheck> {
-    let mut checks = Vec::new();
-    checks.push(DoctorCheck {
-        id: "niri-config".into(),
-        severity: if niri.ok {
-            CheckSeverity::Ok
-        } else if niri.status == "tool_missing" {
-            CheckSeverity::Warn
-        } else {
-            CheckSeverity::Fail
-        },
-        detail: niri.status.clone(),
-    });
-    checks.push(DoctorCheck {
-        id: "shell-ipc".into(),
-        severity: if shell.reachable {
-            CheckSeverity::Ok
-        } else {
-            CheckSeverity::Warn
-        },
-        detail: if shell.reachable {
-            format!("{}us", shell.ipc_rtt_us.unwrap_or(0))
-        } else {
-            "offline".into()
-        },
-    });
-    checks.push(synthesize_stage_check(stage));
-    let shell_unit = units.iter().find(|u| u.id == "niridesk-shell.service");
-    let unit_ok = shell_unit.is_some_and(|u| u.active_state == "active");
-    checks.push(DoctorCheck {
-        id: "systemd-shell".into(),
-        severity: if unit_ok {
-            CheckSeverity::Ok
-        } else {
-            CheckSeverity::Warn
-        },
-        detail: shell_unit.map_or_else(|| "unknown".into(), |u| u.active_state.clone()),
-    });
-    let portal_ok = units.iter().any(|u| {
-        (u.id == "xdg-desktop-portal-gnome.service" || u.id == "xdg-desktop-portal-wlr.service")
-            && u.active_state == "active"
-    });
-    checks.push(DoctorCheck {
-        id: "screencast-portal".into(),
-        severity: if portal_ok {
-            CheckSeverity::Ok
-        } else {
-            CheckSeverity::Warn
-        },
-        detail: if portal_ok { "active" } else { "inactive" }.into(),
-    });
-    checks.push(DoctorCheck {
-        id: "gpu-discovery".into(),
-        severity: if topo.gpus.is_empty() {
-            CheckSeverity::Warn
-        } else {
-            CheckSeverity::Ok
-        },
-        detail: topo.gpus.len().to_string(),
-    });
-    checks.push(DoctorCheck {
-        id: "wayland-session".into(),
-        severity: if env_audit.vars.contains_key("WAYLAND_DISPLAY") && env_audit.niri_socket_set {
-            CheckSeverity::Ok
-        } else {
-            CheckSeverity::Warn
-        },
-        detail: if env_audit.niri_socket_set {
-            "online"
-        } else {
-            "headless_or_external"
-        }
-        .into(),
-    });
-    checks.push(DoctorCheck {
-        id: "journal-warnings".into(),
-        severity: if journal_warn_lines == 0 {
-            CheckSeverity::Ok
-        } else {
-            CheckSeverity::Warn
-        },
-        detail: journal_warn_lines.to_string(),
-    });
-    checks
-}
-
-/// Run the full read-only diagnostic sweep and return a redacted [`DoctorReport`].
+/// Run the full read-only diagnostic sweep concurrently and return a redacted [`DoctorReport`].
 pub async fn run_doctor(
     socket: &Path,
     include_journal: bool,
     journal_lines: usize,
     ctx: &RedactionContext,
 ) -> DoctorReport {
-    let mut redactions = 0_usize;
-    let topology = probe_topology_in(
-        Path::new("/sys"),
-        Path::new("/proc"),
-        Path::new("/etc/os-release"),
+    let topology_fut = async {
+        tokio::task::spawn_blocking(|| {
+            probe_topology_in(
+                Path::new("/sys"),
+                Path::new("/proc"),
+                Path::new("/etc/os-release"),
+            )
+        })
+        .await
+        .unwrap_or_else(|_| {
+            probe_topology_in(
+                Path::new("/sys"),
+                Path::new("/proc"),
+                Path::new("/etc/os-release"),
+            )
+        })
+    };
+    let stage_fut = async {
+        match probe_default_stage_socket() {
+            Some(sock) => probe_stage_ipc(&sock).await,
+            None => DoctorStageProbe::default(),
+        }
+    };
+    let journal_fut = async {
+        if include_journal {
+            probe_journal_warnings(journal_lines, ctx).await
+        } else {
+            (0, String::new(), 0)
+        }
+    };
+
+    let (
+        topology,
+        (niri_validate, niri_redactions),
+        units,
+        mut shell,
+        mut stage,
+        (journal_warning_lines, journal_digest, journal_redactions),
+    ) = tokio::join!(
+        topology_fut,
+        probe_niri_validate(ctx),
+        probe_user_units(),
+        probe_shell_ipc(socket),
+        stage_fut,
+        journal_fut,
     );
-    let niri_validate = probe_niri_validate(ctx, &mut redactions).await;
-    let units = probe_user_units().await;
-    let mut shell = probe_shell_ipc(socket).await;
+
+    let mut redactions = niri_redactions + journal_redactions;
     if let Some(err) = shell.error.take() {
         let (clean, c) = redact_text(&err, ctx);
         redactions += c;
         shell.error = Some(clean);
     }
-    let mut stage = match probe_default_stage_socket() {
-        Some(sock) => probe_stage_ipc(&sock).await,
-        None => DoctorStageProbe::default(),
-    };
     if let Some(err) = stage.error.take() {
         let (clean, c) = redact_text(&err, ctx);
         redactions += c;
         stage.error = Some(clean);
     }
-    let env_audit = collect_env_audit(ctx, &mut redactions);
-    let (journal_warning_lines, journal_digest) = if include_journal {
-        probe_journal_warnings(journal_lines, ctx, &mut redactions).await
-    } else {
-        (0, String::new())
-    };
+    let (env_audit, env_redactions) = collect_env_audit(ctx);
+    redactions += env_redactions;
+
     let checks = synthesize_checks(
         &topology,
         &niri_validate,

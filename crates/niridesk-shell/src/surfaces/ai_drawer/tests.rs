@@ -424,3 +424,28 @@ fn assistant_bubble_shows_copy_code_pill_only_when_code_exists_and_telemetry_bad
         }
     });
 }
+
+#[test]
+fn record_reply_duration_evicts_oldest_message_id_at_cap() {
+    use super::widgets_and_wire::{MAX_REPLY_DURATIONS_CACHE, record_reply_duration};
+
+    let mut map = HashMap::new();
+    for id in 1..=(MAX_REPLY_DURATIONS_CACHE as i64) {
+        record_reply_duration(&mut map, id, id as u64 * 10);
+    }
+    assert_eq!(map.len(), MAX_REPLY_DURATIONS_CACHE);
+    assert_eq!(map.get(&1), Some(&10));
+
+    // Overwriting an existing key must NOT evict another entry.
+    record_reply_duration(&mut map, 42, 999);
+    assert_eq!(map.len(), MAX_REPLY_DURATIONS_CACHE);
+    assert_eq!(map.get(&1), Some(&10));
+    assert_eq!(map.get(&42), Some(&999));
+
+    // Inserting a new key at capacity evicts the smallest message_id (`1`).
+    let next_id = MAX_REPLY_DURATIONS_CACHE as i64 + 1;
+    record_reply_duration(&mut map, next_id, 555);
+    assert_eq!(map.len(), MAX_REPLY_DURATIONS_CACHE);
+    assert_eq!(map.get(&1), None);
+    assert_eq!(map.get(&next_id), Some(&555));
+}
