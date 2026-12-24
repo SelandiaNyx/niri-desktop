@@ -5,6 +5,17 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Phase 2 Modularization (Track 1 — Sub-Wave M13)
+- **Decomposed next 5 largest `>1,245`-line monoliths into 23 cohesive submodules** (`mod.rs` `16–131` LoC, every leaf `<= 545` LoC, `//!` identity headers throughout; zero API, copy, CSS, or test loss; all `// SAFETY:` proofs in `capture/recorder.rs` preserved verbatim):
+  - `crates/niridesk-sys/src/capture/` (5 files: `mod.rs`, `screenshot.rs`, `recorder.rs`, `ocr_and_color.rs`, `tests.rs`)
+  - `crates/niridesk-studio/src/domains/performance_gaming/task_manager_tree/` (6 files: `mod.rs`, `formatters.rs`, `tree_render.rs`, `group_row.rs`, `group_popover.rs`, `tests.rs`)
+  - `crates/niridesk-sys/src/audio_profiles/` (4 files: `mod.rs`, `cards.rs`, `echo_cancel.rs`, `tests.rs`)
+  - `crates/niridesk-shell/src/daemon/surfaces_lifecycle/` (4 files: `mod.rs`, `retire_unmap.rs`, `studio_visibility.rs`, `timers_and_flush.rs`)
+  - `crates/niridesk-ctl/src/mock_daemon/` (4 files: `mod.rs`, `state.rs`, `dbus_mocks.rs`, `request_handler.rs`)
+- Remaining `>1,000`-line `.rs` files in `crates/` reduced from **43** to **38**.
+- **Doc sync**: Updated all references across `docs/FILE_MAP.md`, `docs/ARCHITECTURE.md`, `docs/MAINTENANCE.md`, `README.md`, `HANDOVER.md`, and `CHANGELOG.md` (and fixed stale `pactl` wording for `audio_profiles/` in `README.md`).
+- **Verified**: `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings, 8.60s), full 8-binary release build (exit 0, 2m 24s), `./check.sh --config && ./check.sh --tests` exit 0 (**`SUITES=39 TOTAL_PASSED=1087 TOTAL_FAILED=0 TOTAL_IGNORED=0`**, **8/8 `--self-test` green**, `niridesk-stage` **10/10** with `0` forbidden libs, `niridesk-capture` **8/8**, `niridesk-rgb` **7/7**, `niridesk-studio`: `max_domain_min_w=706 <= 728`, `widgets=23,205`, `zh/en=11,780`, `jump_cards_audited=111`, `css_validated=152`). 240 Hz isolated headless Chaos Monkey (`--ephemeral` + service-less private D-Bus + `--wayland-input --rounds 1 --json` + `sleep 0.8s`): **`CAIRO_SOLO` `ACTUAL_MRC=0`** (`"passed": true`, `"failures": []`, 5/5 stages, `p50=230 us`, `p95=5,519 us`, `p99=13,351 us`, `max=20,375 us`, `rss_delta_kib=6,328`, `fd_delta=0`, `wayland_keyboard_gate_verified=true`, `gtk_warnings=[]`, **`SHELL_ISSUES=0`**, **`NIRI_ISSUES=0`**) and default **`VULKAN_FIRST` `ACTUAL_MRC=0`** (`"passed": true`, `"failures": []`, 5/5 stages, `p50=169 us`, `p95=5,413 us`, `p99=8,920 us`, `max=19,064 us`, `rss_delta_kib=3,948`, `fd_delta=0`, `wayland_keyboard_gate_verified=true`, `gtk_warnings=[]`, **`SHELL_ISSUES=0`**, **`NIRI_ISSUES=0`**).
+
 ### WebP Bomb Prevention, Native Neovim Signaling, Bounded Portal Sync & Studio/FFI Hardening (Track 3 — Sub-Wave I8)
 - **WebP decompression-bomb prevention & RAII leak closure (`crates/niridesk-stage/src/ffi/image_io.rs`)**:
   - Loaded `WebPGetInfo` from `libwebp.so.7` and pre-validated canvas dimensions against `MAX_DECODED_PIXELS` (64 MP) and `checked_mul(4)` BEFORE calling `WebPDecodeRGBA`.

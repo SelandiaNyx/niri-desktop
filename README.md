@@ -65,7 +65,7 @@ NiriDesk/
 │   │       ├── terminal_config.rs# 多终端动态发现 (Alacritty/Foot/Kitty/Ghostty/WezTerm/Konsole)、Mod+Return 默认终端切换与独立覆写文件治理
 │   │       ├── resource_io.rs    # 零子进程 /proc/net/dev & /proc/diskstats 吞吐/IOPS 采样与单进程 FD/Socket/I/O 检视器
 │   │       ├── arch_maintenance.rs # 有界 .pacnew/.pacsave 扫描与 Polkit 合并、/proc/modules 浏览、modules-load.d/modprobe.d 与备份历史
-│   │       ├── audio_profiles.rs # pactl 声卡配置/蓝牙编码切换与隔离 52-niridesk-echo-cancel.conf WebRTC 降噪护盾
+│   │       ├── audio_profiles/ # 原生 libpulse FFI 声卡配置/蓝牙编码切换与隔离 52-niridesk-echo-cancel.conf WebRTC 降噪护盾
 │   │       ├── desktop_appearance.rs # Fontconfig 字体/Nerd Font、XDG 图标/光标主题枚举与 GTK/input.kdl/gsettings 同步
 │   │       ├── input_devices.rs  # /proc/bus/input/devices 硬件检视、Fcitx5 诊断重启与扩展 XDG MIME 默认应用
 │   │       ├── net_advanced.rs   # NM 已保存配置、WireGuard 隧道探测、隔离 60-niridesk-proxy.conf 与 /etc/hosts 隔离区块
@@ -82,7 +82,7 @@ NiriDesk/
 │   │       ├── systemd_ctrl.rs   # User+System Polkit 单元启停/自启、systemctl cat、启动耗时分析、Snapper 概览
 │   │       ├── fs_safe.rs        # 安全 POSIX 原语：getpwuid_r 可信用户/家目录、严格 XDG 解析、O_NOFOLLOW 原子写、0700 私有目录与图像魔数校验
 │   │       ├── polkit.rs         # 加固 Polkit (pkexec) 与有界子进程 I/O（env_clear 清空危险环境变量、超时杀除与 stdout/stderr 字节上限）
-│   │       └── hardware.rs (通用多厂商 GPU/APU 遥测，含 amdgpu/有界 nvidia-smi 回退) / niri.rs / audio.rs / brightness.rs / dbus_services.rs / sni_tray.rs / ai.rs / capture.rs / db.rs / pam.rs / telemetry.rs / wireless_battery.rs
+│   │       └── hardware.rs (通用多厂商 GPU/APU 遥测，含 amdgpu/有界 nvidia-smi 回退) / niri.rs / audio.rs / brightness.rs / dbus_services.rs / sni_tray.rs / ai.rs / capture/ / db.rs / pam.rs / telemetry.rs / wireless_battery.rs
 │   ├── niridesk-shell/    # 常驻空间守护进程（默认 VulkanFirst 渲染器 + StageUiResidencePolicy；src/backend/ 7 子模块含 app.slice Studio 隔离 + src/daemon/ 9 子模块含 stage_rail_bridge.rs + src/surfaces/ 模块化 rail/[9 含 islands.rs & 独立 DBusMenu 浮层]/quick_deck/omniray/ai_drawer 等）
 │   ├── niridesk-studio/   # All-in-One 系统控制中枢（src/domains/ 11 个全模块化域目录 + 分段子标签工作区 + --tab/--card 深跳转）
 │   ├── niridesk-ctl/      # <0.5ms CLI 控制器（含 rail-style 与 studio <tab> --card <id>）与模块化 src/monkey/（10 子模块）5 阶段 Chaos Monkey 压测套件
