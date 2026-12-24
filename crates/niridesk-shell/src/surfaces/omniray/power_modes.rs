@@ -203,36 +203,46 @@ pub(crate) fn resolve_safe_home_dir() -> Option<PathBuf> {
     is_safe_file_search_root(&dir).then_some(dir)
 }
 
-/// Open a file or directory detached via `xdg-open` (falling back to `gio open`) off the UI thread.
-/// Uses direct `OsStr` argv and `--` separator with zero shell interpolation.
+/// Build ordered detached open attempts (`gio open` first, falling back to `xdg-open`),
+/// always placing `--` immediately before `path` so leading-dash filenames are never parsed as flags.
+pub(crate) fn build_open_path_attempts(path: &Path) -> [(&'static str, Vec<std::ffi::OsString>); 2] {
+    let target = path.as_os_str().to_os_string();
+    [
+        ("gio", vec!["open".into(), "--".into(), target.clone()]),
+        ("xdg-open", vec!["--".into(), target]),
+    ]
+}
+
+/// Open a file or directory detached via `gio open` (falling back to `xdg-open`) on a dedicated
+/// reaper thread so long-lived handlers never pin a GLib `GTask` thread-pool slot. Uses direct
+/// `OsStr` argv, `--` separator, and `setsid()` session isolation with zero shell interpolation.
 pub(crate) fn open_path_detached(path: PathBuf) {
-    gio::spawn_blocking(move || {
-        let try_xdg = Command::new("xdg-open")
-            .arg("--")
-            .arg(&path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        match try_xdg {
-            Ok(mut child) => {
-                let _ = child.wait();
-            }
-            Err(_) => {
-                if let Ok(mut child) = Command::new("gio")
-                    .arg("open")
-                    .arg("--")
-                    .arg(&path)
+    let _ = std::thread::Builder::new()
+        .name("niridesk-open-reap".to_string())
+        .spawn(move || {
+            use std::os::unix::process::CommandExt;
+
+            for (bin, args) in build_open_path_attempts(&path) {
+                let mut cmd = Command::new(bin);
+                cmd.args(&args)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
+                    .stderr(Stdio::null());
+                // SAFETY: `libc::setsid()` is async-signal-safe and detaches the launched desktop
+                // handler into its own session so restarting `niridesk-shell` never signals user-opened apps.
+                unsafe {
+                    cmd.pre_exec(|| {
+                        let _ = libc::setsid();
+                        Ok(())
+                    });
+                }
+                if let Ok(mut child) = cmd.spawn()
+                    && child.wait().is_ok_and(|st| st.success())
                 {
-                    let _ = child.wait();
+                    break;
                 }
             }
-        }
-    });
+        });
 }
 
 /// Strict safety predicate for `!` process manager: refuses PID `<= 1`, own PID, and foreign UIDs.
@@ -708,5 +718,28 @@ mod tests {
         assert!(score_window_fuzzy(&focused, "").unwrap() > score_window_fuzzy(&unfocused, "").unwrap());
         assert_eq!(extract_acronym("NiriDeskStudio"), "nds");
         assert!(score_window_fuzzy(&focused, "nds").is_some());
+    }
+
+    #[test]
+    fn open_path_attempts_prefer_gio_and_protect_leading_dash_paths() {
+        let evil = Path::new("/tmp/-rf --evil");
+        let attempts = build_open_path_attempts(evil);
+        assert_eq!(attempts[0].0, "gio");
+        assert_eq!(
+            attempts[0].1,
+            vec![
+                std::ffi::OsString::from("open"),
+                std::ffi::OsString::from("--"),
+                evil.as_os_str().to_os_string(),
+            ]
+        );
+        assert_eq!(attempts[1].0, "xdg-open");
+        assert_eq!(
+            attempts[1].1,
+            vec![
+                std::ffi::OsString::from("--"),
+                evil.as_os_str().to_os_string(),
+            ]
+        );
     }
 }

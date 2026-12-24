@@ -158,6 +158,7 @@ unsafe extern "C" fn password_conv_trampoline(
         // SAFETY: `msg` points to `count` pointers to `pam_message` per Linux-PAM conversation ABI.
         let item_ptr = unsafe { *msg.add(idx) };
         if item_ptr.is_null() {
+            // SAFETY: `replies` was allocated for `count` items and initialized by `calloc`.
             unsafe { free_partial_responses(replies, count) };
             return PAM_CONV_ERR;
         }
@@ -167,6 +168,7 @@ unsafe extern "C" fn password_conv_trampoline(
             PAM_PROMPT_ECHO_OFF | PAM_PROMPT_ECHO_ON => {
                 let dup = malloc_secret_cstr(ctx.secret);
                 if dup.is_null() {
+                    // SAFETY: `replies` was allocated for `count` items and initialized by `calloc`.
                     unsafe { free_partial_responses(replies, count) };
                     return PAM_BUF_ERR;
                 }
@@ -186,6 +188,7 @@ unsafe extern "C" fn password_conv_trampoline(
                 }
             }
             _ => {
+                // SAFETY: `replies` was allocated for `count` items and initialized by `calloc`.
                 unsafe { free_partial_responses(replies, count) };
                 return PAM_CONV_ERR;
             }
@@ -199,6 +202,9 @@ unsafe extern "C" fn password_conv_trampoline(
     PAM_SUCCESS
 }
 
+/// # Safety
+/// `replies` must point to a `libc::calloc`-allocated array of `count` `pam_response` entries
+/// whose non-null `resp` pointers were allocated by `libc::malloc`/`malloc_secret_cstr`.
 unsafe fn free_partial_responses(replies: *mut pam_response, count: usize) {
     for i in 0..count {
         // SAFETY: `i < count` within `replies` allocated by `calloc`.
@@ -207,6 +213,7 @@ unsafe fn free_partial_responses(replies: *mut pam_response, count: usize) {
             // Volatile zeroize before freeing partial secret copy so LLVM cannot elide the wipe.
             // SAFETY: `ptr` is a valid NUL-terminated heap string from `malloc_secret_cstr`.
             let len = unsafe { libc::strlen(ptr) };
+            // SAFETY: `ptr` owns `len` initialized bytes prior to `libc::free`.
             unsafe {
                 let slice = std::slice::from_raw_parts_mut(ptr.cast::<u8>(), len);
                 secure_zero_slice(slice);
@@ -280,6 +287,7 @@ pub fn verify_user_password(
         // SAFETY: `handle` came directly from `pam_start` (NULL or live handle prior to `pam_end`).
         let msg = unsafe { strerror_with_handle(handle, start_rc) };
         if !handle.is_null() {
+            // SAFETY: `handle` is non-null and has not yet been passed to `pam_end`.
             unsafe {
                 let _ = pam_end(handle, start_rc);
             }
@@ -294,9 +302,11 @@ pub fn verify_user_password(
     // SAFETY: `handle` is non-null and initialized by `pam_start`.
     let mut rc = unsafe { pam_authenticate(handle, 0) };
     if rc == PAM_SUCCESS {
+        // SAFETY: `handle` is live and authenticated prior to `pam_end`.
         rc = unsafe { pam_acct_mgmt(handle, 0) };
     }
     if rc == PAM_SUCCESS {
+        // SAFETY: `handle` is live and passed account management prior to `pam_end`.
         let _ = unsafe { pam_setcred(handle, PAM_REFRESH_CRED) };
     }
 
@@ -435,6 +445,8 @@ mod tests {
             messages: Vec::new(),
         };
 
+        // SAFETY: `ptrs` holds 2 valid `pam_message` pointers, `resp_out` is a writable out-pointer,
+        // and `ctx` outlives the call.
         let rc = unsafe {
             password_conv_trampoline(
                 2,
@@ -447,6 +459,7 @@ mod tests {
         assert_eq!(ctx.messages, vec!["Unlock session".to_string()]);
         assert!(!resp_out.is_null());
 
+        // SAFETY: `password_conv_trampoline` returned `PAM_SUCCESS` with 2 `calloc`'d responses.
         unsafe {
             assert!((*resp_out.add(0)).resp.is_null());
             let secret_ptr = (*resp_out.add(1)).resp;

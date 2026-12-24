@@ -193,6 +193,8 @@ pub fn sample_disk_statvfs(mount_point: impl AsRef<Path>) -> io::Result<DiskTele
     let c_path = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in mount path"))?;
 
+    // SAFETY: `libc::statvfs` is a plain C output struct where all-zero bytes are valid prior to
+    // calling `libc::statvfs`.
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
     // SAFETY: `c_path` is a valid NUL-terminated string and `stat` is writable `libc::statvfs`.
     let rc = unsafe { libc::statvfs(c_path.as_ptr(), &raw mut stat) };

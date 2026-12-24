@@ -265,6 +265,7 @@ impl XkbKeyboardState {
         let Some(new_cs) =
             NonNull::new(unsafe { xkb_compose_state_new(new_table.as_ptr(), 0) })
         else {
+            // SAFETY: `new_table` was freshly allocated and is not retained on failure.
             unsafe { xkb_compose_table_unref(new_table.as_ptr()) };
             return false;
         };
@@ -373,6 +374,7 @@ impl XkbKeyboardState {
         };
         // SAFETY: `new_km` is a valid non-null `xkb_keymap`.
         let Some(new_state) = NonNull::new(unsafe { xkb_state_new(new_km.as_ptr()) }) else {
+            // SAFETY: `new_km` was freshly allocated and is not retained on failure.
             unsafe { xkb_keymap_unref(new_km.as_ptr()) };
             return false;
         };
@@ -603,6 +605,7 @@ impl XkbKeyboardState {
             XKB_KEY_BACKSPACE => {
                 if !ctrl
                     && let Some(cs) = self.compose_state
+                    // SAFETY: `cs` is a live `xkb_compose_state` owned by `self`.
                     && unsafe { xkb_compose_state_get_status(cs.as_ptr()) }
                         == XKB_COMPOSE_COMPOSING
                 {
@@ -819,6 +822,7 @@ mod tests {
 
         // Simulate missing compose state gracefully falling back to plain XKB translation.
         if let Some(cs) = xkb.compose_state.take() {
+            // SAFETY: `cs` was taken from `xkb.compose_state` and is unref'd once.
             unsafe { xkb_compose_state_unref(cs.as_ptr()) };
         }
         assert!(!xkb.has_compose_state());

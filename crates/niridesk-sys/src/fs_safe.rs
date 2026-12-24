@@ -98,6 +98,8 @@ pub fn lookup_effective_user_passwd() -> io::Result<TrustedPasswdInfo> {
         let username = unsafe { CStr::from_ptr(pwd.pw_name) }
             .to_string_lossy()
             .into_owned();
+        // SAFETY: On `rc == 0` with non-null `result` and checked non-null `pw_dir`, `pwd.pw_dir`
+        // points to a NUL-terminated C string inside `buf`.
         let home_bytes = unsafe { CStr::from_ptr(pwd.pw_dir) }.to_bytes();
         let home_dir = PathBuf::from(std::ffi::OsStr::from_bytes(home_bytes));
 

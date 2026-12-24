@@ -17,14 +17,17 @@ pub mod portal;
 
 use std::fs;
 use std::io::Write;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use niridesk_wayland::ScreencopyClient;
 use serde::{Deserialize, Serialize};
 
+use encoder::{MAX_FFMPEG_STDERR_BYTES, drain_stream_tail_bounded, wait_child_bounded};
 pub use encoder::{
     EncoderSelection, FfmpegRecordSpec, HardwareEncoderBackend, RecordCodecArg, RecordTargetArg,
     build_ffmpeg_record_args, discover_primary_render_node, discover_render_node_in,
@@ -246,6 +249,9 @@ pub fn execute_record(args: &RecordArgs) -> Result<RecordReport, CaptureError> {
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
+        // Isolate `ffmpeg` in its own process group so terminal `SIGINT` hits only our signal
+        // handler, letting us close stdin and finalize `-movflags +faststart` cleanly.
+        .process_group(0)
         .spawn()
         .map_err(|err| {
             if err.kind() == std::io::ErrorKind::NotFound {
@@ -254,6 +260,15 @@ pub fn execute_record(args: &RecordArgs) -> Result<RecordReport, CaptureError> {
                 CaptureError::Io(err)
             }
         })?;
+
+    // Immediately drain stderr on a dedicated thread to prevent 64 KiB OS pipe deadlocks during
+    // long or warning-heavy recordings.
+    let stderr_handle = child.stderr.take().and_then(|stderr| {
+        thread::Builder::new()
+            .name("niridesk-capture-ffmpeg-stderr".to_string())
+            .spawn(move || drain_stream_tail_bounded(stderr, MAX_FFMPEG_STDERR_BYTES))
+            .ok()
+    });
 
     install_stop_signal_handlers();
     let started_at = Instant::now();
@@ -304,10 +319,18 @@ pub fn execute_record(args: &RecordArgs) -> Result<RecordReport, CaptureError> {
         // `stdin` drops here so `ffmpeg` flushes buffers and finalizes `-movflags +faststart`.
     }
 
-    let out = child.wait_with_output()?;
+    let status_res = wait_child_bounded(
+        &mut child,
+        Duration::from_secs(15),
+        "ffmpeg finalization",
+    );
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let status = status_res?;
     let duration_ms = started_at.elapsed().as_millis() as u64;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
         return Err(CaptureError::CommandFailed(if stderr.is_empty() {
             "ffmpeg exited non-zero while finalizing MP4".into()
         } else {

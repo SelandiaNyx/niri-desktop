@@ -482,6 +482,7 @@ use std::time::Duration;
 
         // UID 0 (with CAP_DAC_OVERRIDE) bypasses `0o000` DAC permission denial on mock files,
         // so assert `needs_udev_permission` only when running as an unprivileged user.
+        // SAFETY: `libc::geteuid()` is infallible and thread-safe.
         if unsafe { libc::geteuid() } != 0 {
             let probed = probe_razer_hidraw_devices_in(&sysfs, &dev);
             assert_eq!(probed.len(), 1);

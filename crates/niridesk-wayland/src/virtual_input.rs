@@ -969,6 +969,7 @@ mod tests {
         bytes.push(0);
         let fd = create_memfd_with_bytes(c"test-vkbd-keymap", &bytes).unwrap();
 
+        // SAFETY: `fd` is a valid open memfd owned by this test frame.
         let seals = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GET_SEALS) };
         assert!(seals >= 0);
         assert_ne!(seals & libc::F_SEAL_SHRINK, 0);
@@ -977,6 +978,7 @@ mod tests {
         assert_ne!(seals & libc::F_SEAL_SEAL, 0);
 
         let mut read_back = vec![0_u8; bytes.len()];
+        // SAFETY: `fd` is valid and `read_back` is a live writable buffer of `bytes.len()` bytes.
         let n = unsafe {
             libc::read(
                 fd.as_raw_fd(),

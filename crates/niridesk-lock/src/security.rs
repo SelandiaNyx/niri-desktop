@@ -93,6 +93,7 @@ fn resolve_unix_passwd_field(
     initial_cap: usize,
     pick: fn(&libc::passwd) -> *mut libc::c_char,
 ) -> Option<String> {
+    // SAFETY: `libc::passwd` is a plain C struct where all-zero bytes are valid before `getpwuid_r`.
     let mut pwd = unsafe { std::mem::zeroed::<libc::passwd>() };
     let mut result: *mut libc::passwd = ptr::null_mut();
     let mut cap = initial_cap.max(1);
@@ -330,6 +331,7 @@ mod tests {
 
     #[test]
     fn getpwuid_r_retries_cleanly_on_erange() {
+        // SAFETY: `libc::getuid()` is thread-safe and infallible.
         let uid = unsafe { libc::getuid() };
         let expected = current_unix_username();
         let retried = resolve_unix_username_with_initial_cap(uid, 2);

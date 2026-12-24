@@ -471,10 +471,12 @@ pub fn build_libc_cpu_set(cpus: &[u32]) -> Result<libc::cpu_set_t, SystemOpsErro
     }
     // SAFETY: `cpu_set_t` is a plain bitfield struct zero-initialized by `CPU_ZERO`.
     let mut mask: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `mask` is a valid stack-allocated `libc::cpu_set_t`.
     unsafe { libc::CPU_ZERO(&mut mask) };
     let mut added = 0_usize;
     for &id in cpus {
         if (id as usize) < libc::CPU_SETSIZE as usize {
+            // SAFETY: `id` is bounds-checked `< libc::CPU_SETSIZE` above.
             unsafe { libc::CPU_SET(id as usize, &mut mask) };
             added += 1;
         }

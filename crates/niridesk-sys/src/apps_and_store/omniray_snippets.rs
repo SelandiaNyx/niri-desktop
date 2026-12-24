@@ -302,6 +302,8 @@ pub fn local_tz_offset_secs() -> i32 {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as libc::time_t);
+    // SAFETY: `libc::tm` is a plain C struct where all-zero bytes are a valid initial value before
+    // `localtime_r` populates its fields.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     // SAFETY: `now` and `tm` are valid stack-allocated values owned by this frame.
     let ptr = unsafe { libc::localtime_r(&now, &mut tm) };

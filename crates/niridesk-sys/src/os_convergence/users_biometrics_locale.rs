@@ -66,12 +66,50 @@ pub struct SystemLocaleConsole {
     pub console_font: String,
 }
 
+/// # Safety
+/// `p` must be either null or a valid pointer to a NUL-terminated C string that remains live for
+/// the duration of this call.
 unsafe fn cstr_lossy(p: *const libc::c_char) -> String {
     if p.is_null() {
         String::new()
     } else {
         // SAFETY: Caller guarantees non-null NUL-terminated C string from libc passwd/group buffer.
         unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+    }
+}
+
+const MAX_GROUP_BUF_BYTES: usize = 1024 * 1024;
+
+fn resolve_group_name_with_initial_cap(gid: libc::gid_t, initial_cap: usize) -> Option<String> {
+    let mut cap = initial_cap.max(1);
+    loop {
+        let mut str_buf = vec![0 as libc::c_char; cap];
+        let mut grp = libc::group {
+            gr_name: ptr::null_mut(),
+            gr_passwd: ptr::null_mut(),
+            gr_gid: 0,
+            gr_mem: ptr::null_mut(),
+        };
+        let mut result: *mut libc::group = ptr::null_mut();
+        // SAFETY: Valid output struct, buffer, and pointer passed to reentrant `getgrgid_r`.
+        let r = unsafe {
+            libc::getgrgid_r(gid, &mut grp, str_buf.as_mut_ptr(), str_buf.len(), &mut result)
+        };
+        if r == libc::ERANGE {
+            let next = cap.checked_mul(2)?;
+            if next > MAX_GROUP_BUF_BYTES {
+                return None;
+            }
+            cap = next;
+            continue;
+        }
+        if r == 0 && !result.is_null() {
+            // SAFETY: `getgrgid_r` succeeded with non-null `result`, so `grp.gr_name` points to a
+            // valid NUL-terminated C string within `str_buf` (or NULL, which `cstr_lossy` handles).
+            let gname = unsafe { cstr_lossy(grp.gr_name) };
+            return (!gname.is_empty()).then_some(gname);
+        }
+        return None;
     }
 }
 
@@ -93,22 +131,11 @@ fn groups_for_user(name: &str, primary_gid: libc::gid_t) -> Vec<String> {
     }
     let count = ngroups.max(0) as usize;
     let mut out = Vec::new();
-    let mut str_buf = vec![0 as libc::c_char; 4096];
     for &gid in gids.iter().take(count) {
-        let mut grp = libc::group {
-            gr_name: ptr::null_mut(),
-            gr_passwd: ptr::null_mut(),
-            gr_gid: 0,
-            gr_mem: ptr::null_mut(),
-        };
-        let mut result: *mut libc::group = ptr::null_mut();
-        // SAFETY: Valid output struct, buffer, and pointer passed to reentrant `getgrgid_r`.
-        let r = unsafe { libc::getgrgid_r(gid, &mut grp, str_buf.as_mut_ptr(), str_buf.len(), &mut result) };
-        if r == 0 && !result.is_null() {
-            let gname = unsafe { cstr_lossy(grp.gr_name) };
-            if !gname.is_empty() && !out.contains(&gname) {
-                out.push(gname);
-            }
+        if let Some(gname) = resolve_group_name_with_initial_cap(gid, 4096)
+            && !out.contains(&gname)
+        {
+            out.push(gname);
         }
     }
     out.sort();
@@ -451,4 +478,23 @@ pub fn save_system_locale_vconsole_via_polkit(
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn getgrgid_r_retries_cleanly_on_erange() {
+        // SAFETY: `libc::getgid()` is infallible and thread-safe.
+        let gid = unsafe { libc::getgid() };
+        assert_eq!(
+            resolve_group_name_with_initial_cap(gid, 1),
+            resolve_group_name_with_initial_cap(gid, 4096)
+        );
+        assert_eq!(
+            resolve_group_name_with_initial_cap(0, 1).as_deref(),
+            Some("root")
+        );
+    }
 }

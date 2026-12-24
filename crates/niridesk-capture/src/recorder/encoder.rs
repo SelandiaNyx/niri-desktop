@@ -15,14 +15,105 @@
 //!   and headless/VM environments with graceful software fallback.
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::CaptureError;
+
+pub(super) const MAX_FFMPEG_STDERR_BYTES: usize = 64 * 1024;
+const MAX_FFMPEG_PROBE_STDOUT_BYTES: usize = 2 * 1024 * 1024;
+
+/// Drain `reader` completely to EOF so a child process never blocks on a full OS pipe buffer,
+/// while retaining at most the trailing `max_bytes` bytes in memory.
+pub(super) fn drain_stream_tail_bounded<R: Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
+    let mut chunk = [0_u8; 4096];
+    let mut tail = Vec::<u8>::with_capacity(max_bytes.min(8192));
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if max_bytes == 0 {
+                    continue;
+                }
+                if n >= max_bytes {
+                    tail.clear();
+                    tail.extend_from_slice(&chunk[n - max_bytes..n]);
+                } else {
+                    tail.extend_from_slice(&chunk[..n]);
+                    if tail.len() > max_bytes.saturating_mul(2) {
+                        let keep_from = tail.len() - max_bytes;
+                        tail.drain(..keep_from);
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    if tail.len() > max_bytes {
+        let keep_from = tail.len() - max_bytes;
+        tail.drain(..keep_from);
+    }
+    tail
+}
+
+fn kill_process_group_and_reap(child: &mut Child) {
+    let pid = child.id() as libc::pid_t;
+    if pid > 0 {
+        // SAFETY: Child was spawned with `process_group(0)`, so `-pid` targets only the isolated
+        // child process group (the child plus any descendants).
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Wait for `child` up to `timeout`, killing its isolated process group and reaping on timeout
+/// or wait error so background helpers never hang or leave zombies.
+pub(super) fn wait_child_bounded(
+    child: &mut Child,
+    timeout: Duration,
+    label: &str,
+) -> Result<ExitStatus, CaptureError> {
+    let started = Instant::now();
+    let deadline = started + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    kill_process_group_and_reap(child);
+                    return Err(CaptureError::CommandFailed(format!(
+                        "{label} timed out after {}ms",
+                        timeout.as_millis()
+                    )));
+                }
+                let elapsed = now.saturating_duration_since(started);
+                let step = if elapsed < Duration::from_millis(50) {
+                    Duration::from_millis(5)
+                } else if elapsed < Duration::from_millis(250) {
+                    Duration::from_millis(15)
+                } else {
+                    Duration::from_millis(25)
+                };
+                thread::sleep(step);
+            }
+            Err(err) => {
+                kill_process_group_and_reap(child);
+                return Err(CaptureError::Io(err));
+            }
+        }
+    }
+}
 
 /// Recording target mode requested on the `niridesk-capture record` command line.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,14 +295,16 @@ pub fn ffmpeg_encoders_contains(ffmpeg_encoders_out: &str, encoder: &str) -> boo
     })
 }
 
-/// Query installed `ffmpeg` encoders via `ffmpeg -hide_banner -encoders`.
+/// Query installed `ffmpeg` encoders via `ffmpeg -hide_banner -encoders` with bounded pipes
+/// and timeout.
 pub fn probe_ffmpeg_encoders() -> Result<String, CaptureError> {
-    let out = Command::new("ffmpeg")
+    let mut child = Command::new("ffmpeg")
         .args(["-hide_banner", "-encoders"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
+        .process_group(0)
+        .spawn()
         .map_err(|err| {
             if err.kind() == std::io::ErrorKind::NotFound {
                 CaptureError::MissingTool("ffmpeg".into())
@@ -219,12 +312,50 @@ pub fn probe_ffmpeg_encoders() -> Result<String, CaptureError> {
                 CaptureError::Io(err)
             }
         })?;
-    if !out.status.success() {
+
+    let stdout_handle = child.stdout.take().and_then(|mut stdout| {
+        thread::Builder::new()
+            .name("niridesk-capture-ffmpeg-probe-out".to_string())
+            .spawn(move || -> Vec<u8> {
+                let mut buf = Vec::new();
+                let _ = (&mut stdout)
+                    .take(MAX_FFMPEG_PROBE_STDOUT_BYTES as u64)
+                    .read_to_end(&mut buf);
+                // Drain any excess bytes so `ffmpeg` never blocks on a full stdout pipe.
+                let mut sink = [0_u8; 4096];
+                loop {
+                    match stdout.read(&mut sink) {
+                        Ok(0) => break,
+                        Ok(_) => continue,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+                buf
+            })
+            .ok()
+    });
+    let stderr_handle = child.stderr.take().and_then(|stderr| {
+        thread::Builder::new()
+            .name("niridesk-capture-ffmpeg-probe-err".to_string())
+            .spawn(move || drain_stream_tail_bounded(stderr, MAX_FFMPEG_STDERR_BYTES))
+            .ok()
+    });
+
+    let status_res = wait_child_bounded(&mut child, Duration::from_secs(5), "ffmpeg -encoders");
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let status = status_res?;
+    if !status.success() {
         return Err(CaptureError::CommandFailed(
-            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            String::from_utf8_lossy(&stderr).trim().to_string(),
         ));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    Ok(String::from_utf8_lossy(&stdout).into_owned())
 }
 
 fn pick_vaapi_encoder(ffmpeg_encoders_out: &str, codec: RecordCodecArg) -> Option<&'static str> {
@@ -487,18 +618,35 @@ pub fn verify_synthetic_encode_mp4() -> Result<u64, CaptureError> {
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
+        .process_group(0)
         .spawn()
         .map_err(|e| CaptureError::CommandFailed(format!("ffmpeg spawn failed: {e}")))?;
+
+    // Drain stderr concurrently BEFORE writing frames so `ffmpeg` never blocks on a full pipe.
+    let stderr_handle = child.stderr.take().and_then(|stderr| {
+        thread::Builder::new()
+            .name("niridesk-capture-ffmpeg-selftest-err".to_string())
+            .spawn(move || drain_stream_tail_bounded(stderr, MAX_FFMPEG_STDERR_BYTES))
+            .ok()
+    });
 
     let frame = vec![0x66_u8; 64 * 64 * 4];
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(&frame);
         let _ = stdin.write_all(&frame);
     }
-    let out = child.wait_with_output()?;
-    if !out.status.success() {
+    let status_res = wait_child_bounded(
+        &mut child,
+        Duration::from_secs(10),
+        "ffmpeg synthetic encode",
+    );
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let status = status_res?;
+    if !status.success() {
         return Err(CaptureError::CommandFailed(
-            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            String::from_utf8_lossy(&stderr).trim().to_string(),
         ));
     }
     let bytes = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
@@ -594,5 +742,35 @@ mod tests {
         assert!(args.iter().any(|a| a.contains("amix=inputs=2")));
         assert!(args.windows(2).any(|w| w == ["-movflags", "+faststart"]));
         assert_eq!(args.last().map(String::as_str), Some("/tmp/out.mp4"));
+    }
+
+    #[test]
+    fn drain_stream_tail_bounded_drains_large_stream_and_keeps_tail() {
+        let sentinel = b"END-SENTINEL-OK";
+        let mut payload = vec![b'x'; 160 * 1024];
+        payload.extend_from_slice(sentinel);
+        let max_bytes = 64 * 1024;
+        let drained = drain_stream_tail_bounded(std::io::Cursor::new(&payload), max_bytes);
+        assert_eq!(drained.len(), max_bytes);
+        assert!(drained.ends_with(sentinel));
+    }
+
+    #[test]
+    fn wait_child_bounded_kills_hung_process_group_on_timeout() {
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .expect("spawn sleep 30");
+        let started = Instant::now();
+        let res = wait_child_bounded(&mut child, Duration::from_millis(150), "test-sleep");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        match res {
+            Err(CaptureError::CommandFailed(msg)) => assert!(msg.contains("timed out"), "{msg}"),
+            other => panic!("expected timeout error, got {other:?}"),
+        }
     }
 }

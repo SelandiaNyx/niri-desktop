@@ -5,6 +5,20 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Screen Recorder Deadlock Fix, POSIX Group Retry, Detached Opener Isolation & Safety/Doc Audit (Track 3 — Sub-Wave I7)
+- **Fixed `niridesk-capture` `ffmpeg` stderr pipe deadlock & unbounded finalization (`crates/niridesk-capture/src/recorder/{encoder,mod}.rs`)**:
+  - Added `drain_stream_tail_bounded` (drains full pipe to EOF while retaining trailing `64 KiB`), `kill_process_group_and_reap` (with `// SAFETY:` proof), and `wait_child_bounded` (adaptive polling timeout with process-group `SIGKILL` + reap).
+  - Isolated `ffmpeg` in `.process_group(0)` across `probe_ffmpeg_encoders`, `verify_synthetic_encode_mp4`, and `run_record_command`, draining stderr concurrently before writing frames so long recordings never stall on a full 64 KiB pipe and terminal `SIGINT` lets `-movflags +faststart` finalize cleanly. Added 2 unit tests.
+- **Fixed silent `getgrgid_r` `ERANGE` group drop (`crates/niridesk-sys/src/os_convergence/users_biometrics_locale.rs`)**:
+  - Extracted `resolve_group_name_with_initial_cap` doubling buffer capacity up to `1 MiB` on `libc::ERANGE` instead of silently dropping large supplementary groups; added unit test `getgrgid_r_retries_cleanly_on_erange`.
+- **Isolated Omni-Ray `open_path_detached` from GLib `GTask` pool (`crates/niridesk-shell/src/surfaces/omniray/power_modes.rs`)**:
+  - Added `build_open_path_attempts` preferring `gio open -- <path>` with `xdg-open -- <path>` fallback, running on a dedicated `niridesk-open-reap` thread with `setsid()` session isolation so long-lived desktop handlers never pin `gio::spawn_blocking` slots or die on shell restart. Added 1 unit test.
+- **Rule 5.1 `// SAFETY:` proof hygiene across 13 core files (`SAFETY_AUDIT_BAD=0`)**:
+  - Added accurate `// SAFETY:` / `/// # Safety` proofs in `fs_safe.rs`, `pam.rs`, `cpu_gpu_affinity.rs`, `omniray_snippets.rs`, `cpu_mem_net.rs`, `wireless_battery/tests.rs`, `users_biometrics_locale.rs`, `virtual_input.rs`, `security.rs`, `state_loader.rs`, `xkb.rs`, `doctor/redact.rs`, and `daemon_ipc_and_monkey.rs` (zero behavioral change).
+- **Track 4 zero-drift living docs sync (`STALE_REFS=0`, `DOC_LINKS_OK=true`)**:
+  - Updated stale monolith `.rs` filenames and drifted counters across `docs/ARCHITECTURE.md`, `docs/MAINTENANCE.md`, and `docs/ROADMAP.md` while keeping physical multi-monitor and multi-GPU `bootstrap.sh` hardware checks marked unverified.
+- **Verified**: `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings, 7.29s), full 8-binary release build (exit 0, 2m 36s), `./check.sh --config && ./check.sh --tests` exit 0 (**`SUITES=39 TOTAL_PASSED=1083 TOTAL_FAILED=0 TOTAL_IGNORED=0`**, **8/8 `--self-test` green**, `niridesk-stage` **10/10** with `0` forbidden libs, `niridesk-capture` **8/8**, `niridesk-rgb` **7/7**, `niridesk-studio`: `max_domain_min_w=706 <= 728`, `widgets=23,205`, `zh/en=11,780`, `jump_cards_audited=111`, `css_validated=152`). 240 Hz isolated headless Chaos Monkey (`--ephemeral` + service-less private D-Bus + `--wayland-input --rounds 1 --json` + `sleep 0.8s`): **`CAIRO_SOLO` `ACTUAL_MRC=0`** (`"passed": true`, `"failures": []`, 5/5 stages passed, `rss_delta_kib=9,288`, `fd_delta=0`, `wayland_keyboard_gate_verified=true`, `gtk_warnings=[]`, **`SHELL_ISSUES=0`**, **`NIRI_ISSUES=0`**); default `VulkanFirst` (`ACTUAL_MRC=1`, 5/5 stages passed, `rss_delta_kib=460`, `fd_delta=0`, `wayland_keyboard_gate_verified=true`, `gtk_warnings=[]`, **`SHELL_ISSUES=0`**, **`NIRI_ISSUES=0`**; single GPU-contended spike `89,818 us` recorded transparently with thresholds untouched).
+
 ### Phase 2 Modularization (Track 1 — Sub-Wave M11)
 - **Decomposed next 5 largest `>1,425`-line monoliths into 26 cohesive submodules** (`mod.rs` `24–46` LoC, 25/26 leaves `<= 587` LoC, `card.rs` `636` LoC, `//!` identity headers throughout; zero API, copy, CSS, or test loss; added `// SAFETY:` proof on `libc::geteuid()` in `arch_maintenance/tests.rs`):
   - `crates/niridesk-sys/src/window_rules/` (5 files: `mod.rs`, `validation.rs`, `kdl_codec.rs`, `persistence_and_notify.rs`, `tests.rs`)

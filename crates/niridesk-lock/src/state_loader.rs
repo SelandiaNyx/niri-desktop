@@ -380,6 +380,7 @@ impl ClockSnapshot {
 
     /// Format an explicit Unix timestamp strictly in `locale` (`ZhCn` = pure Chinese, `EnUs` = pure English).
     pub fn from_unix_timestamp_for_locale(epoch_secs: libc::time_t, locale: UiLocale) -> Self {
+        // SAFETY: `libc::tm` is a plain C struct where all-zero bytes are valid before `localtime_r`.
         let mut tm = unsafe { std::mem::zeroed::<libc::tm>() };
         // SAFETY: `epoch_secs` and `tm` are valid stack variables for reentrant `localtime_r`.
         let ptr = unsafe { libc::localtime_r(&raw const epoch_secs, &raw mut tm) };

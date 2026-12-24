@@ -750,6 +750,7 @@ async fn live_ephemeral_daemon_handles_all_rpc_dbus_monkey_and_graceful_sigterm(
 
     // 5. Verify graceful `SIGTERM` exits with status `0` and cleans up socket!
     let mut shell_proc = fixture.shell_child.take().unwrap();
+    // SAFETY: `shell_proc.id()` is the live PID of the child spawned by this test.
     unsafe {
         libc::kill(shell_proc.id() as i32, libc::SIGTERM);
     }
