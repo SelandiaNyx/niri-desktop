@@ -7,7 +7,7 @@
 //!     `firewall_row_desc_and_badge`), and security rows renderer.
 //!   - `polkit_actions.rs`: Firewall toggle and keyring PAM remediation Polkit action handlers.
 //!   - `tests.rs`: Focused unit tests for screencast probe and firewall row single-language copy.
-//! - **Does NOT own**: Listening ports & rule table (`ports_card.rs`, `ports_rules_refresh.rs`) or
+//! - **Does NOT own**: Listening ports & rule table (`ports_card.rs`, `ports_rules_refresh/`) or
 //!   shared port/keyring formatters (`helpers.rs`).
 //! - **Safety & degradation**:
 //!   - Zero synchronous disk/subprocess I/O on the GTK main thread; initial firewall backend and

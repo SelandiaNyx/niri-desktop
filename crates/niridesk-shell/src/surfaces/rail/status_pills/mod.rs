@@ -3,7 +3,7 @@
 //! Performance Mode, Notification Bell), and System Actions (AI Drawer, Quick Deck, Power).
 //!
 //! ## What This Module Owns
-//! - Thin module facade exporting `status_pills/{helpers,center_zone,controls_build,controls_sync}`.
+//! - Thin module facade exporting `status_pills/{helpers,center_zone/,controls_build,controls_sync}`.
 //!
 //! ## What This Module Does NOT Own
 //! - 4-way `DockEdge` orientation reflow & Layer-Shell anchoring (`layout_reflow`).

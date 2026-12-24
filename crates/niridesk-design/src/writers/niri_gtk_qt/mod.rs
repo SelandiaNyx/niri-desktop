@@ -6,7 +6,7 @@
 //! - `kde_qt`: KDE `kdeglobals`, Qt6ct color scheme & config rendering/merging.
 //! - `gtk_portal`: GTK 3/4 `settings.ini` sync and bounded live `gsettings` portal sync.
 //! - `tests`: Niri KDL validation, KDE/Qt/GTK merging, and portal accent mapping tests.
-//! - **Explicitly does NOT own**: GTK CSS generation (`gtk_css.rs`) or disk/symlink-safe writes (`atomic_io.rs`).
+//! - **Explicitly does NOT own**: GTK CSS generation (`gtk_css.rs`) or disk/symlink-safe writes (`atomic_io/`).
 
 mod gtk_portal;
 mod kde_qt;
