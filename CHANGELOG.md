@@ -5,6 +5,16 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Phase 2 Modularization (Track 1 — Sub-Wave M5)
+- **Decomposed next 5 largest `>1,700`-line monoliths into 26 cohesive submodules** (`23–678` LoC each, every `mod.rs <= 28` LoC, `//!` identity headers throughout; zero API, copy, CSS, or test loss; all `// SAFETY:` invariants in `screencopy/` preserved verbatim):
+  - `crates/niridesk-shell/src/surfaces/rail/status_pills/` (5 files: `mod.rs`, `helpers.rs`, `center_zone.rs`, `controls_build.rs`, `controls_sync.rs`)
+  - `crates/niridesk-shell/src/surfaces/rail/tooltip_pill/` (5 files: `mod.rs`, `surface.rs`, `identity.rs`, `stage_resolve.rs`, `tests.rs`)
+  - `crates/niridesk-wayland/src/screencopy/` (6 files: `mod.rs`, `types.rs`, `pixel_ops.rs`, `shm_and_dispatch.rs`, `client.rs`, `tests.rs`)
+  - `crates/niridesk-studio/src/domains/audio_capture/devices_profiles/` (5 files: `mod.rs`, `routing_card.rs`, `card_profiles.rs`, `echo_cancel.rs`, `tests.rs`)
+  - `crates/niridesk-shell/src/surfaces/omniray/list_rendering/` (5 files: `mod.rs`, `listbox_and_icons.rs`, `preview_items_media.rs`, `preview_items_tools.rs`, `color_swatches.rs`)
+- Remaining `>1,000`-line `.rs` files in `crates/` reduced from **83** to **78**.
+- **Verified**: `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings), `cargo build --release -p niridesk-shell -p niridesk-studio -p niridesk-capture --offline`, `./check.sh --config && ./check.sh --tests` exit 0 (**`SUITES=39 TOTAL_PASSED=1061 TOTAL_FAILED=0 TOTAL_IGNORED=0`**, **8/8 `--self-test` green**, `niridesk-stage` **10/10**, `niridesk-capture` **8/8**, `niridesk-studio`: `max_domain_min_w=706 <= 728`, `jump_cards_audited=111`, `css_validated=152`). Canonical 160 Hz isolated headless Chaos Monkey (`--dbus-address --wayland-input --rounds 1 --json`, host running `libili.azurlane` 28.4% CPU): default `VulkanFirst` passed all functional gates (`Stages 1..5` `passed=true`, `p95=7,761 us`, `p99=12,582 us`, `wayland_keyboard_gate_verified=true`, `fd_delta=0`, `rss_delta_kib=5,172`, `gtk_warnings=[]`, `0` Niri/`GDK_IS_SURFACE` warnings; only Stage 5 Vulkan swapchain rebuild `max=78,682 us`); CPU-isolated `GSK_RENDERER=cairo` returned **`MONKEY_RC=0`** (`"passed": true`, `"failures": []`, `1,421 ops`, `6.540 s`, `p50=212 us`, `p95=6,706 us`, `p99=12,633 us`, `max=22,197 us < 50,000 us`, `rss_delta_kib=7,788`, `fd_delta=0`, `wayland_keyboard_gate_verified=true`, `gtk_warnings=[]`, `0` Niri/`GDK_IS_SURFACE` warnings).
+
 ### Lightweight Skippable First-Run OOBE Welcome Wizard (Track 2 — Sub-Wave T5 · `v1.0.0` Core)
 - **Zero-GTK eligibility gate & state persistence (`crates/niridesk-sys/src/os_convergence/oobe.rs`, 323 LoC)**:
   - Added `OobeState` schema v1, `OobeEligibility`, 8-item `EXISTING_USER_MARKERS` guard (intentionally omitting `shell.db` & `bootstrap-profile.json`), `load_oobe_state` (`16 KiB` cap + symlink rejection), `save_oobe_state` (`0o600` atomic via `fs_safe`), fail-closed `detect_oobe_eligibility_in` on symlink/malformed `oobe.json`, `NIRIDESK_SKIP_OOBE`/`NIRIDESK_PRIVATE_PROBE` suppression, and `mark_oobe_{completed,skipped}[_in]`.
