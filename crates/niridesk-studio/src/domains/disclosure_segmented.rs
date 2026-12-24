@@ -189,6 +189,43 @@ impl<T: Copy + PartialEq + 'static> SegmentedControl<T> {
             }
         }
     }
+
+    /// Downgrade all button handles to `glib::WeakRef` so async/refresh closures never create
+    /// strong reference cycles back into the segmented control container.
+    pub fn downgrade(&self) -> WeakSegmentedControl<T> {
+        WeakSegmentedControl {
+            suppress: Rc::clone(&self.suppress),
+            buttons: self
+                .buttons
+                .iter()
+                .map(|(opt, btn)| (*opt, btn.downgrade()))
+                .collect(),
+        }
+    }
+}
+
+/// Weak-handle view of a [`SegmentedControl`] safe to capture inside `Rc<dyn Fn()>` or async
+/// callbacks without retaining destroyed GTK widgets.
+#[derive(Clone)]
+pub struct WeakSegmentedControl<T: Copy + PartialEq + 'static> {
+    suppress: Rc<Cell<bool>>,
+    buttons: Vec<(T, glib::WeakRef<gtk4::ToggleButton>)>,
+}
+
+impl<T: Copy + PartialEq + 'static> WeakSegmentedControl<T> {
+    /// Update the selected option programmatically if the target button is still alive.
+    pub fn set_active(&self, value: T) {
+        self.suppress.set(true);
+        for (opt, weak) in &self.buttons {
+            if *opt == value
+                && let Some(btn) = weak.upgrade()
+                && !btn.is_active()
+            {
+                btn.set_active(true);
+            }
+        }
+        self.suppress.set(false);
+    }
 }
 
 /// Build a unified 1-of-N segmented radio bar (`.nd-segmented` + grouped `.nd-seg-btn` items).

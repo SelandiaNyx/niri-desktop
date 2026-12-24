@@ -7,7 +7,7 @@
 //!   - `library_scan.rs` — Bounded recursive library scan, Workshop `project.json` & dimension sniffing.
 //!   - `tests.rs` — Unit & fuzz tests for VDF, Workshop, SHA-256 dedup & symlink-cycle rejection.
 //! - **Explicitly does NOT own**: `wallpaper.json` persistence (`state.rs`), interactive
-//!   `general.properties` parsing (`scene_props.rs`), occlusion/mute policies (`policies.rs`), or
+//!   `general.properties` parsing (`scene_props.rs`), occlusion/mute policies (`policies/`), or
 //!   daemon/process control (`controller.rs`).
 //! - **Fault-isolation & safety boundaries**: Rejects symlinked directories/manifests and
 //!   `project.json` files >2 MiB; caps library scans (`MAX_LIBRARY_ITEMS`, `MAX_SCAN_VISITED_DIRS`);

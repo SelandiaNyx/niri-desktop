@@ -11,7 +11,7 @@
 //!
 //! - **Explicitly does NOT own**: `niridesk-wallpaperd` wire/spawn mechanics (`wallpaperd_client.rs`),
 //!   `wallpaper.json` schema (`state.rs`), library scanning (`scanner.rs`), or occlusion/mute math
-//!   (`policies.rs`).
+//!   (`policies/`).
 //! - **Fault-isolation & safety boundaries**: Never hardcodes display connector names; zero AUR
 //!   subprocess fallbacks (`mpvpaper` / `linux-wallpaperengine` retired in Wave C-1).
 

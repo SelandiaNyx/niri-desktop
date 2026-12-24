@@ -1,23 +1,10 @@
-//! Card `"appearance-rail-modules"` — Spatial Rail Modules, Clock/Lunar Formats, Control Ordering,
-//! and Zero-Script Declarative Status Capsules (`$XDG_STATE_HOME/niridesk/rail-layout.json`).
+//! Card builder and async persistence/restore wiring for `"appearance-rail-modules"`.
 //!
-//! - **What this file owns**:
-//!   - Clock format selector (`RailClockFormat::ALL`) and Chinese lunar toggle.
-//!   - Five-island module visibility switches (`workspaces`, `running_apps`, `media`, `dots`, `tray`,
-//!     `wireless_battery`, `perf_button`, `ai_button`).
-//!   - Reorderable End Island control list (`↑`/`↓`) inside a collapsed disclosure.
-//!   - Zero-script declarative status capsule list (`LocalTcpPort`, `SystemdUnit`, `SysfsThermal`,
-//!     `FileText`, max 4) with curated quick-add presets and inline creator inside a disclosure.
-//!   - Atomic backup-before-write persistence + `DaemonRequest::ReloadRailLayout` IPC broadcast.
-//! - **Does NOT own**: `appearance.json` rail style/edge/telemetry (`shell_layout.rs`) or GTK4
-//!   layer-shell rail rendering (`niridesk-shell`).
-//! - **Safety invariants**:
-//!   - Zero `Rc`/GTK-signal cycles (`glib::WeakRef` + `std::rc::Weak` inside closures).
-//!   - All file I/O and IPC execute asynchronously off the GTK main thread via `spawn_scoped`.
-//!   - All user-defined capsule labels/targets carry `.nd-user-content`.
+//! - **Lifecycle safety**: Anchors `refresh_owner` to `card.connect_destroy` and downgrades
+//!   every widget/callback captured in `add_btn`, `restore_btn`, and initial `spawn_scoped`.
 
 use std::cell::{Cell, RefCell};
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 use std::time::Duration;
 
 use gtk4::prelude::*;
@@ -25,111 +12,23 @@ use niridesk_design::tr;
 use niridesk_ipc::{DaemonRequest, IpcClient, UiLocale};
 use niridesk_sys::os_convergence::{
     DeclarativeProbeKind, DeclarativeStatusCapsule, MAX_DECLARATIVE_CAPSULES, RailClockFormat,
-    RailLayoutConfig, default_rail_layout_path, is_valid_capsule_id, is_valid_systemd_unit,
+    RailLayoutConfig, default_rail_layout_path, is_valid_systemd_unit,
     restore_rail_layout_baseline,
 };
 
+use super::helpers::{
+    CapsuleKindChoice, WeakFnSlot, is_safe_thermal_zone, make_toggle_row, sanitize_capsule_input,
+    unique_capsule_id,
+};
+use super::lists_refresh::{RefreshTargets, build_refresh_ui};
 use crate::domains::{
     DomainCoordinator, build_disclosure, build_group_label, build_list, build_list_row,
-    build_section_card, build_segmented, make_pill_button, set_pointer,
+    build_section_card, build_segmented, make_pill_button,
 };
 use crate::runtime::StudioRuntime;
 
-type WeakFnSlot = Rc<RefCell<Option<Weak<dyn Fn()>>>>;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CapsuleKindChoice {
-    LocalPort,
-    SystemdUnit,
-    Thermal,
-}
-
-fn unique_capsule_id(label: &str, existing: &[DeclarativeStatusCapsule]) -> String {
-    let mut out = String::new();
-    for ch in label.chars() {
-        let lower = ch.to_ascii_lowercase();
-        if lower.is_ascii_lowercase() || lower.is_ascii_digit() || lower == '-' || lower == '_' {
-            out.push(lower);
-        } else if lower.is_whitespace() && !out.is_empty() && !out.ends_with('_') {
-            out.push('_');
-        }
-        if out.len() >= 18 {
-            break;
-        }
-    }
-    let clean = out.trim_matches(|c| c == '_' || c == '-');
-    let base = if clean.is_empty() || !is_valid_capsule_id(clean) {
-        "cap".to_string()
-    } else {
-        clean.to_string()
-    };
-    if !existing.iter().any(|c| c.id == base) {
-        return base;
-    }
-    for suffix in 2..=999 {
-        let suffix_str = format!("_{suffix}");
-        let max_base = 24usize.saturating_sub(suffix_str.len());
-        let trimmed: String = base.chars().take(max_base).collect();
-        let candidate = format!("{trimmed}{suffix_str}");
-        if is_valid_capsule_id(&candidate) && !existing.iter().any(|c| c.id == candidate) {
-            return candidate;
-        }
-    }
-    format!("cap_{}", existing.len() + 1)
-}
-
-fn describe_probe(probe: &DeclarativeProbeKind, loc: UiLocale) -> String {
-    match probe {
-        DeclarativeProbeKind::LocalTcpPort { port } => match loc {
-            UiLocale::ZhCn => format!("本地端口 {port}"),
-            UiLocale::EnUs => format!("Loopback port {port}"),
-        },
-        DeclarativeProbeKind::SystemdUnit { unit, user_bus } => {
-            let scope = if *user_bus {
-                tr(loc, "用户", "user")
-            } else {
-                tr(loc, "系统", "system")
-            };
-            format!("{unit} ({scope})")
-        }
-        DeclarativeProbeKind::SysfsThermal { zone_name, warn_c } => {
-            let zone = if zone_name.trim().is_empty() {
-                tr(loc, "自动峰值", "auto peak")
-            } else {
-                zone_name.as_str()
-            };
-            match loc {
-                UiLocale::ZhCn => format!("温度 {zone} · 告警 {warn_c}°"),
-                UiLocale::EnUs => format!("Thermal {zone} · warn {warn_c}°"),
-            }
-        }
-        DeclarativeProbeKind::FileText { path, .. } => path.clone(),
-    }
-}
-
-fn make_toggle_row(
-    title: &str,
-    desc: Option<&str>,
-    sensitive: bool,
-) -> (gtk4::Widget, gtk4::Switch) {
-    let lr = build_list_row(None, title, desc, false);
-    if let Some(ref sub) = lr.subtitle {
-        sub.set_wrap(true);
-    }
-    let sw = gtk4::Switch::builder()
-        .valign(gtk4::Align::Center)
-        .sensitive(sensitive)
-        .build();
-    set_pointer(&sw);
-    sw.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[lr
-        .title
-        .upcast_ref()])]);
-    lr.trailing.append(&sw);
-    (lr.root, sw)
-}
-
 /// Build Domain 1 card `"appearance-rail-modules"` inside Sub-tab `"layout"`.
-pub(super) fn build_rail_modules_card(
+pub(in crate::domains::appearance) fn build_rail_modules_card(
     runtime: &StudioRuntime,
     coord: &DomainCoordinator,
     loc: UiLocale,
@@ -193,7 +92,7 @@ pub(super) fn build_rail_modules_card(
             }
             let clean = desired.sanitized();
             *st_ref.borrow_mut() = clean.clone();
-            if let Some(cb) = refresh_ref.borrow().as_ref().and_then(Weak::upgrade) {
+            if let Some(cb) = refresh_ref.borrow().as_ref().and_then(std::rc::Weak::upgrade) {
                 cb();
             }
             let sock = rt.socket_path.clone();
@@ -392,167 +291,58 @@ pub(super) fn build_rail_modules_card(
     wire_switch(&perf_sw, |c, v| c.show_perf_button = v, "已更新性能按钮。", "Updated perf mode button.");
     wire_switch(&ai_sw, |c, v| c.show_ai_button = v, "已更新助手按钮。", "Updated assistant button.");
 
-    // Cycle-free UI refresh callback using WeakRefs for GTK widgets
-    let refresh_ui: Rc<dyn Fn()> = {
-        let st_ref = Rc::clone(&state);
-        let upd_ref = Rc::clone(&updating);
-        let persist_c = Rc::clone(&persist_cfg);
-        let order_w = order_list.downgrade();
-        let cap_w = cap_list.downgrade();
-        let lunar_w = lunar_sw.downgrade();
-        let ws_w = ws_sw.downgrade();
-        let apps_w = apps_sw.downgrade();
-        let media_w = media_sw.downgrade();
-        let dots_w = dots_sw.downgrade();
-        let tray_w = tray_sw.downgrade();
-        let batt_w = batt_sw.downgrade();
-        let perf_w = perf_sw.downgrade();
-        let ai_w = ai_sw.downgrade();
-        let clock_seg_c = clock_seg.clone();
-        Rc::new(move || {
-            let cfg = st_ref.borrow().clone();
-            upd_ref.set(true);
-            clock_seg_c.set_active(cfg.clock_format);
-            let set_sw = |w: &glib::WeakRef<gtk4::Switch>, val: bool| {
-                if let Some(sw) = w.upgrade() {
-                    sw.set_active(val);
-                    sw.set_state(val);
-                }
-            };
-            set_sw(&lunar_w, cfg.show_lunar_in_clock);
-            set_sw(&ws_w, cfg.show_workspaces);
-            set_sw(&apps_w, cfg.show_running_apps);
-            set_sw(&media_w, cfg.show_media_capsule);
-            set_sw(&dots_w, cfg.show_activity_dots);
-            set_sw(&tray_w, cfg.show_tray);
-            set_sw(&batt_w, cfg.show_wireless_battery);
-            set_sw(&perf_w, cfg.show_perf_button);
-            set_sw(&ai_w, cfg.show_ai_button);
-            upd_ref.set(false);
-
-            if let Some(list) = order_w.upgrade() {
-                while let Some(ch) = list.first_child() {
-                    list.remove(&ch);
-                }
-                let len = cfg.end_controls_order.len();
-                for (idx, slot) in cfg.end_controls_order.iter().copied().enumerate() {
-                    let lr = build_list_row(None, slot.label(loc), None, false);
-                    let btns = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-                    let up_btn = gtk4::Button::from_icon_name("go-up-symbolic");
-                    up_btn.add_css_class("nd-icon-btn");
-                    up_btn.set_sensitive(!ro && idx > 0);
-                    set_pointer(&up_btn);
-                    let dn_btn = gtk4::Button::from_icon_name("go-down-symbolic");
-                    dn_btn.add_css_class("nd-icon-btn");
-                    dn_btn.set_sensitive(!ro && idx + 1 < len);
-                    set_pointer(&dn_btn);
-
-                    {
-                        let st_m = Rc::clone(&st_ref);
-                        let p_m = Rc::clone(&persist_c);
-                        up_btn.connect_clicked(move |_| {
-                            let mut next = st_m.borrow().clone();
-                            if idx > 0 && idx < next.end_controls_order.len() {
-                                next.end_controls_order.swap(idx, idx - 1);
-                                p_m(next, tr(loc, "已调整控制区顺序。", "Updated controls order."));
-                            }
-                        });
-                    }
-                    {
-                        let st_m = Rc::clone(&st_ref);
-                        let p_m = Rc::clone(&persist_c);
-                        dn_btn.connect_clicked(move |_| {
-                            let mut next = st_m.borrow().clone();
-                            if idx + 1 < next.end_controls_order.len() {
-                                next.end_controls_order.swap(idx, idx + 1);
-                                p_m(next, tr(loc, "已调整控制区顺序。", "Updated controls order."));
-                            }
-                        });
-                    }
-                    btns.append(&up_btn);
-                    btns.append(&dn_btn);
-                    lr.trailing.append(&btns);
-                    list.append(&lr.root);
-                }
-            }
-
-            if let Some(list) = cap_w.upgrade() {
-                while let Some(ch) = list.first_child() {
-                    list.remove(&ch);
-                }
-                if cfg.capsules.is_empty() {
-                    let empty = build_list_row(
-                        None,
-                        tr(loc, "尚未添加状态胶囊", "No custom capsules yet"),
-                        Some(tr(
-                            loc,
-                            "可监控本地端口、系统服务或核心温度。",
-                            "Monitor a local port, systemd unit, or thermal zone.",
-                        )),
-                        false,
-                    );
-                    list.append(&empty.root);
-                } else {
-                    for cap in &cfg.capsules {
-                        let sub = describe_probe(&cap.probe, loc);
-                        let lr = build_list_row(None, &cap.label, Some(&sub), false);
-                        lr.title.add_css_class("nd-user-content");
-                        if let Some(ref s_lbl) = lr.subtitle {
-                            s_lbl.add_css_class("nd-user-content");
-                        }
-                        let cap_id = cap.id.clone();
-                        let sw = gtk4::Switch::builder()
-                            .active(cap.enabled)
-                            .state(cap.enabled)
-                            .valign(gtk4::Align::Center)
-                            .sensitive(!ro)
-                            .build();
-                        set_pointer(&sw);
-                        {
-                            let st_m = Rc::clone(&st_ref);
-                            let p_m = Rc::clone(&persist_c);
-                            let id_c = cap_id.clone();
-                            sw.connect_state_set(move |_, active| {
-                                let mut next = st_m.borrow().clone();
-                                if let Some(c) = next.capsules.iter_mut().find(|x| x.id == id_c) {
-                                    c.enabled = active;
-                                    p_m(next, tr(loc, "已更新胶囊状态。", "Updated capsule state."));
-                                }
-                                glib::Propagation::Proceed
-                            });
-                        }
-                        let del_btn = gtk4::Button::from_icon_name("user-trash-symbolic");
-                        del_btn.add_css_class("nd-icon-btn");
-                        del_btn.set_sensitive(!ro);
-                        set_pointer(&del_btn);
-                        {
-                            let st_m = Rc::clone(&st_ref);
-                            let p_m = Rc::clone(&persist_c);
-                            del_btn.connect_clicked(move |_| {
-                                let mut next = st_m.borrow().clone();
-                                next.capsules.retain(|x| x.id != cap_id);
-                                p_m(next, tr(loc, "已移除状态胶囊。", "Removed status capsule."));
-                            });
-                        }
-                        lr.trailing.append(&sw);
-                        lr.trailing.append(&del_btn);
-                        list.append(&lr.root);
-                    }
-                }
-            }
-        })
-    };
+    let refresh_ui = build_refresh_ui(
+        Rc::clone(&state),
+        Rc::clone(&updating),
+        Rc::clone(&persist_cfg),
+        RefreshTargets {
+            order_w: order_list.downgrade(),
+            cap_w: cap_list.downgrade(),
+            lunar_w: lunar_sw.downgrade(),
+            ws_w: ws_sw.downgrade(),
+            apps_w: apps_sw.downgrade(),
+            media_w: media_sw.downgrade(),
+            dots_w: dots_sw.downgrade(),
+            tray_w: tray_sw.downgrade(),
+            batt_w: batt_sw.downgrade(),
+            perf_w: perf_sw.downgrade(),
+            ai_w: ai_sw.downgrade(),
+            clock_seg_w: clock_seg.downgrade(),
+        },
+        ro,
+        loc,
+    );
     *refresh_slot.borrow_mut() = Some(Rc::downgrade(&refresh_ui));
 
-    // Add button handler with strict input validation
+    // Anchor strong owner on `card` and clear on destroy (zero cycle because `refresh_ui` holds only WeakRefs).
+    type RefreshOwnerSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+    let refresh_owner: RefreshOwnerSlot = Rc::new(RefCell::new(Some(Rc::clone(&refresh_ui))));
+    {
+        let owner_d = Rc::clone(&refresh_owner);
+        let slot_d = Rc::clone(&refresh_slot);
+        card.connect_destroy(move |_| {
+            *slot_d.borrow_mut() = None;
+            *owner_d.borrow_mut() = None;
+        });
+    }
+
+    // Add button handler with strict input validation & WeakRefs
     {
         let st_ref = Rc::clone(&state);
         let persist_c = Rc::clone(&persist_cfg);
         let kind_ref = Rc::clone(&selected_kind);
-        let lbl_e = label_entry.clone();
-        let tgt_e = target_entry.clone();
-        let st_lbl_c = status_lbl.clone();
+        let lbl_e_w = label_entry.downgrade();
+        let tgt_e_w = target_entry.downgrade();
+        let st_lbl_w = status_lbl.downgrade();
         add_btn.connect_clicked(move |_| {
+            if ro {
+                return;
+            }
+            let (Some(lbl_e), Some(tgt_e), Some(st_lbl_c)) =
+                (lbl_e_w.upgrade(), tgt_e_w.upgrade(), st_lbl_w.upgrade())
+            else {
+                return;
+            };
             let mut next = st_ref.borrow().clone();
             if next.capsules.len() >= MAX_DECLARATIVE_CAPSULES {
                 st_lbl_c.set_text(tr(
@@ -562,8 +352,8 @@ pub(super) fn build_rail_modules_card(
                 ));
                 return;
             }
-            let label = lbl_e.text().trim().to_string();
-            let raw_tgt = tgt_e.text().trim().to_string();
+            let label = sanitize_capsule_input(&lbl_e.text());
+            let raw_tgt = sanitize_capsule_input(&tgt_e.text());
             if label.is_empty() {
                 st_lbl_c.set_text(tr(loc, "请输入胶囊短名。", "Please enter a short label."));
                 return;
@@ -594,10 +384,20 @@ pub(super) fn build_rail_modules_card(
                         user_bus: false,
                     }
                 }
-                CapsuleKindChoice::Thermal => DeclarativeProbeKind::SysfsThermal {
-                    zone_name: raw_tgt,
-                    warn_c: 85,
-                },
+                CapsuleKindChoice::Thermal => {
+                    if !is_safe_thermal_zone(&raw_tgt) {
+                        st_lbl_c.set_text(tr(
+                            loc,
+                            "温度区域名不能包含路径分隔符或 ..",
+                            "Thermal zone name cannot contain / or ..",
+                        ));
+                        return;
+                    }
+                    DeclarativeProbeKind::SysfsThermal {
+                        zone_name: raw_tgt,
+                        warn_c: 85,
+                    }
+                }
             };
             let id = unique_capsule_id(&label, &next.capsules);
             next.capsules.push(DeclarativeStatusCapsule {
@@ -610,7 +410,10 @@ pub(super) fn build_rail_modules_card(
             });
             lbl_e.set_text("");
             tgt_e.set_text("");
-            persist_c(next, tr(loc, "已添加声明式状态胶囊。", "Added declarative status capsule."));
+            persist_c(
+                next,
+                tr(loc, "已添加声明式状态胶囊。", "Added declarative status capsule."),
+            );
         });
     }
 
@@ -628,8 +431,8 @@ pub(super) fn build_rail_modules_card(
         let rt = runtime.clone();
         let cd = coord.clone();
         let st_ref = Rc::clone(&state);
-        let refresh_c = Rc::clone(&refresh_ui);
-        let st_lbl_c = status_lbl.clone();
+        let rf_w = Rc::downgrade(&refresh_ui);
+        let st_lbl_w = status_lbl.downgrade();
         restore_btn.connect_clicked(move |_| {
             if ro {
                 return;
@@ -637,8 +440,8 @@ pub(super) fn build_rail_modules_card(
             let sock = rt.socket_path.clone();
             let cd_done = cd.clone();
             let st_done = Rc::clone(&st_ref);
-            let rf_done = Rc::clone(&refresh_c);
-            let lbl_done = st_lbl_c.clone();
+            let rf_done = rf_w.clone();
+            let lbl_done = st_lbl_w.clone();
             cd.spawn_scoped(
                 &rt,
                 async move {
@@ -658,13 +461,17 @@ pub(super) fn build_rail_modules_card(
                 move |res| match res {
                     Ok((cfg, from_bak)) => {
                         *st_done.borrow_mut() = cfg;
-                        rf_done();
+                        if let Some(rf) = rf_done.upgrade() {
+                            rf();
+                        }
                         let msg = if from_bak {
                             tr(loc, "已从快照备份恢复侧栏布局。", "Restored rail layout from backup.")
                         } else {
                             tr(loc, "暂无备份，已恢复默认布局。", "No backup found; defaults applied.")
                         };
-                        lbl_done.set_text(msg);
+                        if let Some(lbl) = lbl_done.upgrade() {
+                            lbl.set_text(msg);
+                        }
                         cd_done.toast(msg);
                     }
                     Err(err) => {
@@ -672,7 +479,9 @@ pub(super) fn build_rail_modules_card(
                             UiLocale::ZhCn => format!("回退侧栏布局失败：{err}"),
                             UiLocale::EnUs => format!("Failed restoring rail layout: {err}"),
                         };
-                        lbl_done.set_text(&msg);
+                        if let Some(lbl) = lbl_done.upgrade() {
+                            lbl.set_text(&msg);
+                        }
                         cd_done.toast(&msg);
                     }
                 },
@@ -683,8 +492,8 @@ pub(super) fn build_rail_modules_card(
     // Initial background load
     {
         let st_done = Rc::clone(&state);
-        let rf_done = Rc::clone(&refresh_ui);
-        let lbl_done = status_lbl.clone();
+        let rf_done = Rc::downgrade(&refresh_ui);
+        let lbl_done = status_lbl.downgrade();
         coord.spawn_scoped(
             runtime,
             async move {
@@ -696,16 +505,19 @@ pub(super) fn build_rail_modules_card(
             },
             move |cfg| {
                 *st_done.borrow_mut() = cfg;
-                rf_done();
-                lbl_done.set_text(tr(
-                    loc,
-                    "变更即时保存并同步至 GTK 与光学舞台侧栏。",
-                    "Changes save atomically and sync live to GTK and Stage rails.",
-                ));
+                if let Some(rf) = rf_done.upgrade() {
+                    rf();
+                }
+                if let Some(lbl) = lbl_done.upgrade() {
+                    lbl.set_text(tr(
+                        loc,
+                        "变更即时保存并同步至 GTK 与光学舞台侧栏。",
+                        "Changes save atomically and sync live to GTK and Stage rails.",
+                    ));
+                }
             },
         );
     }
 
-    let _ = refresh_ui;
     card
 }

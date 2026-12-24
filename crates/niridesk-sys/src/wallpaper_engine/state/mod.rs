@@ -11,7 +11,7 @@
 //!   - [`state_file`]: `WallpaperStateFile` persistence, playlist mutations, per-output overrides,
 //!     and scene property helpers.
 //! - **Explicitly does NOT own**: Directory scanning (`scanner/`), `project.json` property parsing
-//!   (`scene_props.rs`), occlusion/mute scheduling (`policies.rs`), or daemon IPC (`controller.rs`).
+//!   (`scene_props.rs`), occlusion/mute scheduling (`policies/`), or daemon IPC (`controller/`).
 
 mod display_fit;
 mod models;

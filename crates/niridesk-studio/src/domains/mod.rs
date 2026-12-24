@@ -30,7 +30,7 @@ pub use coordinator::{
     DomainCoordinator, LocaleHook, NavigateCardHook, SimpleHook, StrHook, SubtabSwitchFn,
 };
 pub use disclosure_segmented::{
-    ListRow, SegmentedControl, append_tile_to_grid, build_disclosure, build_form_grid,
+    ListRow, SegmentedControl, WeakSegmentedControl, append_tile_to_grid, build_disclosure, build_form_grid,
     build_group_label, build_list, build_list_row, build_radio_dot, build_segmented,
     build_tile_grid, clear_box_children, is_disclosure_expanded, labeled_field, make_pill_button,
     set_disclosure_expanded, set_pill_active,
