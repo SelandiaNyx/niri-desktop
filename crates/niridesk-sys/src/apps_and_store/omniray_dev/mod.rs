@@ -7,7 +7,7 @@
 //!     - `sysadmin_tools`: 5-field Vixie Cron humanizer & next-fire calculator, RFC 9110 / WebDAV /
 //!       proxy HTTP status lookup, Linux x86_64 `errno` & signal tables, and Unicode / UTF-8 byte
 //!       inspectors.
-//! - **Explicitly does NOT own**: Math/unit/timestamp evaluation (`omniray_eval.rs`), CSS color
+//! - **Explicitly does NOT own**: Math/unit/timestamp evaluation (`omniray_eval/`), CSS color
 //!   parsing (`omniray_colors.rs`), or GTK4 launcher rendering (`niridesk-shell`).
 //! - **Safety & anti-hijack invariants**:
 //!   - Zero network calls, zero subprocess spawns, zero new Cargo crates.

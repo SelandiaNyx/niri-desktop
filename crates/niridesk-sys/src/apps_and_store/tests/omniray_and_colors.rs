@@ -53,6 +53,27 @@ fn untrusted_hex_colors_and_deep_math_do_not_panic_or_overflow() {
 }
 
 #[test]
+fn math_parser_rejects_out_of_range_shifts_and_non_integer_bitwise_operands() {
+    assert!(eval_omni_expression("1 << 64").is_none());
+    assert!(eval_omni_expression("1 << -1").is_none());
+    assert!(eval_omni_expression("1 << 0.5").is_none());
+    assert!(eval_omni_expression("1.5 | 2").is_none());
+    assert!(eval_omni_expression("2.2 & 3").is_none());
+    assert_eq!(eval_omni_expression("1 << 10").unwrap().primary_output, "1024");
+    assert_eq!(eval_omni_expression("1024 >> 3").unwrap().primary_output, "128");
+    assert_eq!(eval_omni_expression("0xFF & 0x0F").unwrap().primary_output, "15");
+    assert_eq!(eval_omni_expression("0xF0 | 0x0F").unwrap().primary_output, "255");
+}
+
+#[test]
+fn math_parser_supports_scientific_notation_without_breaking_css_units() {
+    assert_eq!(eval_omni_expression("1e6").unwrap().primary_output, "1000000");
+    assert_eq!(eval_omni_expression("2.5e-3 * 1000").unwrap().primary_output, "2.5");
+    assert_eq!(eval_omni_expression("1e9 B in GB").unwrap().primary_output, "1 GB");
+    assert_eq!(eval_omni_expression("2em to px").unwrap().primary_output, "32 px");
+}
+
+#[test]
 fn omni_eval_supports_math_funcs_css_colors_and_desktop_units() {
     // Constants & math functions (including depth limit & domain errors returning None)
     let pi_res = eval_omni_expression("pi").unwrap();

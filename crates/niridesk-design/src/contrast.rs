@@ -2,7 +2,7 @@
 //!
 //! Provides `Rgb`, `AnsiPalette`, `AnsiSeed`, and contrast thresholds (`WCAG_AAA_NORMAL` 7.0:1,
 //! `WCAG_AA_NORMAL` 4.5:1, `WCAG_UI_COMPONENT` 3.0:1) using IEC 61966-2-1 sRGB math.
-//! Does NOT own curated presets (`presets.rs`), role resolution (`tokens.rs`), or file I/O (`writers.rs`).
+//! Does NOT own curated presets (`presets/`), role resolution (`tokens.rs`), or file I/O (`writers/`).
 //! Invariant: pure side-effect-free math; invalid hex inputs return `ColorParseError::InvalidHex`
 //! and `Rgb::mix` safely clamps weights (treating `NaN` as `0.0`).
 

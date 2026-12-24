@@ -4,7 +4,7 @@
 //! - **What this file owns**: `ColorSwatchInfo`, `#RGB` / `#RRGGBB` / `#RRGGBBAA` hex color parsing
 //!   (`parse_hex_color`), `rgb()` / `rgba()` / `hsl()` / `hsla()` CSS function parsing
 //!   (`parse_css_color_func`), and sRGB -> HSL / linear sRGB -> OKLab -> OKLCH conversion.
-//! - **Explicitly does NOT own**: Arithmetic/unit expression evaluation (`omniray_eval.rs`) or
+//! - **Explicitly does NOT own**: Arithmetic/unit expression evaluation (`omniray_eval/`) or
 //!   screen color picking and swatch ring-buffer persistence (`capture.rs`).
 //! - **Safety invariants**: Rejects non-ASCII multi-byte payloads before byte slicing in hex
 //!   parsing so untrusted UTF-8 strings never panic; validates finite, in-range channel inputs.
