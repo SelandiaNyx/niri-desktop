@@ -5,7 +5,7 @@
 //! - **Owns**: Thin module facade exporting `devices_profiles/{routing_card,card_profiles,echo_cancel}`
 //!   and `tests`.
 //! - **Does NOT own**: PipeWire clock quantum / USB anti-XRUN guard or per-app stream mixing
-//!   (`mixer_guard/`), or screenshots/recording/OCR (`capture_record.rs`, `ocr_colors.rs`).
+//!   (`mixer_guard/`), or screenshots/recording/OCR (`capture_record/`, `ocr_colors.rs`).
 
 mod card_profiles;
 mod echo_cancel;

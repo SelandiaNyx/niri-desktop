@@ -8,7 +8,7 @@
 //!     SQLite WAL + JSON), a live "current color" detail strip (well + HEX + RGB), and a compact
 //!     6×4 (up to 12×2) grid of 28px swatch chips with 1-click `#RRGGBB` clipboard copy.
 //! - **Does NOT own**: Audio controls (`devices_profiles.rs`, `mixer_guard/`) or screenshots /
-//!   VA-API recording (`capture_record.rs`).
+//!   VA-API recording (`capture_record/`).
 //! - **Fault-isolation boundaries**: Disables capture/OCR mutations cleanly in `read_only_mode` or
 //!   when OCR backends are missing; dynamically recognizes `Niri` IPC unavailability without crashing.
 
