@@ -1,10 +1,14 @@
 use niridesk_design::validate_single_language_copy;
-    use niridesk_ipc::StudioTab;
+    use niridesk_ipc::{ShellSurface, StudioTab, SurfaceAction};
     use niridesk_sys::{StateStore, UserDesktopState, eval_omni_expression};
     use tokio::sync::mpsc;
 
+    use super::input_handlers::{
+        activate_omni_item, should_activate_row_on_single_click, should_debounce_preview,
+    };
     use super::list_rendering::{
-        format_calc_subtitle_for_locale, format_color_swatch_readouts, swatch_foreground_is_light,
+        format_calc_subtitle_for_locale, format_color_swatch_readouts, render_preview_pane,
+        swatch_foreground_is_light,
     };
     use super::query_engine::TEXTURE_CACHE_CAP;
     use super::*;

@@ -1,0 +1,277 @@
+//! Live Niri IPC output dispatch and 10-second safety auto-revert confirmation overlay.
+//!
+//! - **Owns**: `dispatch_niri_output_configs` and `show_10s_auto_revert_dialog`.
+//! - **Safety invariants**: Validates and atomically saves `conf/display-settings.kdl` ONLY upon
+//!   explicit user confirmation; automatically reverts via Niri IPC after 10 seconds otherwise.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::time::Duration;
+
+use gtk4::prelude::*;
+use niridesk_design::tr;
+use niridesk_ipc::UiLocale;
+use niridesk_sys::{
+    DisplayOutputConfig, NiriClient, NiriOutput, NiriOutputAction, atomic_write_kdl_validated,
+    render_display_settings_kdl,
+};
+
+use super::model::EditableMonitor;
+use crate::domains::set_pointer;
+use crate::runtime::StudioRuntime;
+
+pub(super) async fn dispatch_niri_output_configs(
+    read_only_mode: bool,
+    niri: Option<NiriClient>,
+    configs: Vec<EditableMonitor>,
+) -> Result<(), String> {
+    if read_only_mode {
+        return Err("read-only mode".to_string());
+    }
+    let Some(client_c) = niri else {
+        return Err("niri compositor IPC unavailable".to_string());
+    };
+    for m in configs {
+        if let Some(mode) = m.active_mode() {
+            client_c
+                .output_action(
+                    &m.raw.name,
+                    NiriOutputAction::Mode {
+                        width: mode.width,
+                        height: mode.height,
+                        refresh: Some(mode.refresh_hz()),
+                    },
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        client_c
+            .output_action(&m.raw.name, NiriOutputAction::Scale(m.scale))
+            .await
+            .map_err(|e| e.to_string())?;
+        client_c
+            .output_action(&m.raw.name, NiriOutputAction::Transform(m.transform.clone()))
+            .await
+            .map_err(|e| e.to_string())?;
+        client_c
+            .output_action(
+                &m.raw.name,
+                NiriOutputAction::Position {
+                    x: m.pos_x,
+                    y: m.pos_y,
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        if m.raw.vrr_supported {
+            client_c
+                .set_output_vrr(&m.raw.name, m.vrr_enabled, m.vrr_on_demand)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn show_10s_auto_revert_dialog(
+    overlay: &gtk4::Overlay,
+    runtime: &StudioRuntime,
+    loc: UiLocale,
+    proposed: Vec<EditableMonitor>,
+    previous: Vec<EditableMonitor>,
+    live_monitors: Rc<RefCell<Vec<EditableMonitor>>>,
+    baseline_monitors: Rc<RefCell<Vec<EditableMonitor>>>,
+    status_lbl: gtk4::Label,
+    sync_controls_ui: Rc<dyn Fn()>,
+    active_revert_dialog: Rc<Cell<bool>>,
+    apply_btn: gtk4::Button,
+) {
+    let scrim = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    scrim.add_css_class("nd-revert-scrim");
+    scrim.set_hexpand(true);
+    scrim.set_vexpand(true);
+
+    let dialog = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+    dialog.add_css_class("nd-revert-dialog");
+    dialog.set_halign(gtk4::Align::Center);
+    dialog.set_valign(gtk4::Align::Center);
+    dialog.set_size_request(440, -1);
+
+    let title = gtk4::Label::new(Some(tr(
+        loc,
+        "确认保留当前显示配置？",
+        "Keep Current Display Configuration?",
+    )));
+    title.add_css_class("nd-section-title");
+    title.set_halign(gtk4::Align::Start);
+
+    let countdown_lbl = gtk4::Label::new(Some(tr(
+        loc,
+        "若画面显示正常请点击保留；否则将在 10 秒后自动还原先前设置。",
+        "Click Keep Changes if the display looks right; reverting automatically in 10 seconds.",
+    )));
+    countdown_lbl.add_css_class("nd-caption");
+    countdown_lbl.add_css_class("nd-tabular");
+    countdown_lbl.set_halign(gtk4::Align::Start);
+    countdown_lbl.set_wrap(true);
+    countdown_lbl.set_xalign(0.0);
+
+    let bar = gtk4::ProgressBar::new();
+    bar.add_css_class("nd-meter");
+    bar.add_css_class("warn");
+    bar.set_fraction(1.0);
+
+    let btn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    btn_row.set_halign(gtk4::Align::End);
+
+    let revert_btn = gtk4::Button::with_label(tr(loc, "立即还原", "Revert Now"));
+    revert_btn.add_css_class("nd-pill-btn");
+    set_pointer(&revert_btn);
+
+    let keep_btn = gtk4::Button::with_label(tr(loc, "保留当前配置", "Keep Changes"));
+    keep_btn.add_css_class("nd-action-primary");
+    set_pointer(&keep_btn);
+
+    btn_row.append(&revert_btn);
+    btn_row.append(&keep_btn);
+
+    dialog.append(&title);
+    dialog.append(&countdown_lbl);
+    dialog.append(&bar);
+    dialog.append(&btn_row);
+
+    let center_wrap = gtk4::CenterBox::new();
+    center_wrap.set_hexpand(true);
+    center_wrap.set_vexpand(true);
+    center_wrap.set_center_widget(Some(&dialog));
+    scrim.append(&center_wrap);
+    overlay.add_overlay(&scrim);
+
+    let resolved_flag = Rc::new(Cell::new(false));
+    let remaining_secs = Rc::new(Cell::new(10_u8));
+
+    let do_revert: Rc<dyn Fn()> = {
+        let flag = Rc::clone(&resolved_flag);
+        let overlay_c = overlay.clone();
+        let scrim_c = scrim.clone();
+        let rt_c = runtime.clone();
+        let prev_c = previous;
+        let mons_c = Rc::clone(&live_monitors);
+        let status_c = status_lbl.clone();
+        let sync_c = Rc::clone(&sync_controls_ui);
+        let active_c = Rc::clone(&active_revert_dialog);
+        let apply_c = apply_btn.clone();
+
+        Rc::new(move || {
+            if flag.replace(true) {
+                return;
+            }
+            overlay_c.remove_overlay(&scrim_c);
+            active_c.set(false);
+            apply_c.set_sensitive(false);
+            *mons_c.borrow_mut() = prev_c.clone();
+            let ro_bg = rt_c.read_only_mode;
+            let niri_bg = rt_c.niri.clone();
+            let prev_bg = prev_c.clone();
+            rt_c.tokio_rt.spawn(async move {
+                if let Err(err) = dispatch_niri_output_configs(ro_bg, niri_bg, prev_bg).await {
+                    tracing::warn!(%err, "failed dispatching reverted niri output configs");
+                }
+            });
+            sync_c();
+            status_c.set_text(tr(
+                loc,
+                "已安全还原先前的显示器分辨率、缩放与刷新率设置。",
+                "Reverted safely to previous resolution, scale, and VRR settings.",
+            ));
+        })
+    };
+
+    {
+        let rev = Rc::clone(&do_revert);
+        revert_btn.connect_clicked(move |_| rev());
+    }
+
+    {
+        let flag = Rc::clone(&resolved_flag);
+        let overlay_c = overlay.clone();
+        let scrim_c = scrim.clone();
+        let rt_c = runtime.clone();
+        let prop_c = proposed;
+        let base_c = Rc::clone(&baseline_monitors);
+        let status_c = status_lbl;
+        let active_c = Rc::clone(&active_revert_dialog);
+        let apply_c = apply_btn;
+
+        keep_btn.connect_clicked(move |_| {
+            if flag.replace(true) {
+                return;
+            }
+            overlay_c.remove_overlay(&scrim_c);
+            active_c.set(false);
+            apply_c.set_sensitive(false);
+
+            let peer_outputs: Vec<&NiriOutput> = prop_c.iter().map(|m| &m.raw).collect();
+            let typed_cfgs: Vec<DisplayOutputConfig> = prop_c
+                .iter()
+                .map(|m| m.to_display_config(&peer_outputs))
+                .collect();
+            let kdl_text = render_display_settings_kdl(&typed_cfgs);
+
+            if rt_c.read_only_mode {
+                *base_c.borrow_mut() = prop_c.clone();
+                status_c.set_text(tr(loc, "预览模式：已确认显示配置。", "Preview mode: confirmed."));
+                return;
+            }
+
+            let root_cfg = rt_c.niri_root_config.clone();
+            let target_kdl = root_cfg
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .join("conf/display-settings.kdl");
+            let status_done = status_c.clone();
+            let base_done = Rc::clone(&base_c);
+            let prop_done = prop_c.clone();
+            rt_c.spawn_on_main(
+                async move { atomic_write_kdl_validated(&root_cfg, &target_kdl, &kdl_text).await },
+                move |res| match res {
+                    Ok(()) => {
+                        *base_done.borrow_mut() = prop_done;
+                        status_done.set_text(tr(
+                            loc,
+                            "已通过语法校验并保存至 display-settings.kdl。",
+                            "Validated and saved to display-settings.kdl.",
+                        ));
+                    }
+                    Err(_) => status_done.set_text(tr(
+                        loc,
+                        "语法校验未通过，已自动回滚原文件。",
+                        "Validation failed; rolled back automatically.",
+                    )),
+                },
+            );
+        });
+    }
+
+    let flag_tick = Rc::clone(&resolved_flag);
+    let secs_tick = Rc::clone(&remaining_secs);
+    let rev_tick = Rc::clone(&do_revert);
+    glib::timeout_add_local(Duration::from_secs(1), move || {
+        if flag_tick.get() {
+            return glib::ControlFlow::Break;
+        }
+        let next = secs_tick.get().saturating_sub(1);
+        secs_tick.set(next);
+        bar.set_fraction(f64::from(next) / 10.0);
+        countdown_lbl.set_text(&match loc {
+            UiLocale::ZhCn => format!("将在 {next} 秒后自动还原先前显示配置…"),
+            UiLocale::EnUs => format!("Reverting automatically in {next} seconds..."),
+        });
+        if next == 0 {
+            rev_tick();
+            return glib::ControlFlow::Break;
+        }
+        glib::ControlFlow::Continue
+    });
+}

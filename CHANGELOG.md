@@ -5,6 +5,16 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Phase 2 Modularization (Track 1 — Sub-Wave M6)
+- **Decomposed next 5 largest `>1,640`-line monoliths into 27 cohesive files** (`//!` identity headers throughout; zero API, copy, CSS, or test loss; `// SAFETY:` on `libc::isatty` preserved):
+  - `crates/niridesk-ctl/src/actions/` (5 files: `mod.rs`, `dispatch.rs`, `launcher.rs`, `color_picker.rs`, `format_human.rs`)
+  - `crates/niridesk-studio/src/domains/display_input/monitors_canvas/` (7 files: `mod.rs`, `model.rs`, `canvas_draw.rs`, `apply_revert.rs`, `card_ui.rs`, `card_wire.rs`, `tests.rs`)
+  - `crates/niridesk-studio/src/domains/performance_gaming/silicon_scx/` (6 files: `mod.rs`, `formatters.rs`, `scx_card_widgets.rs`, `snapshot_sync.rs`, `gpu_depth_strip.rs`, `tests.rs`)
+  - `crates/niridesk-shell/src/surfaces/omniray/{mod,ui_chrome,callbacks,controllers}.rs` (4 files; `mod.rs` reduced to `359` LoC)
+  - `crates/niridesk-studio/src/domains/performance_gaming/{mod,perf_modes_card,cockpit_card,power_timers_card,tests}.rs` (5 files; `mod.rs` reduced to `470` LoC)
+- Remaining `>1,000`-line `.rs` files in `crates/` reduced from **78** to **73**.
+- **Verified**: `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings), `cargo build --release -p niridesk-ctl -p niridesk-studio -p niridesk-shell --offline`, `./check.sh --config && ./check.sh --tests` exit 0 (**`SUITES=39 TOTAL_PASSED=1066 TOTAL_FAILED=0 TOTAL_IGNORED=0`**, **8/8 `--self-test` green**, `niridesk-stage` **10/10**, `niridesk-capture` **8/8**, `niridesk-studio`: `max_domain_min_w=706 <= 728`, `widgets=23,125`, `zh/en=11,759`, `jump_cards_audited=111`, `css_validated=152`). Canonical 240 Hz isolated headless Chaos Monkey (`--ephemeral` + service-less private D-Bus + `--wayland-input --rounds 1 --json`): default **`VulkanFirst` `MONKEY_RC=0`** (`"passed": true`, `"failures": []`, `1,421 ops`, `p50=177 us`, `p95=4,448 us < 8ms`, `p99=8,477 us < 16ms`, `max=17,160 us < 50ms`, `rss_delta_kib=6,416`, `fd_delta=0` [`61->61`], `wayland_keyboard_gate_verified=true`, `gtk_warnings=[]`, `0` Niri warnings; 1 pre-existing teardown `GDK_IS_SURFACE` critical pair noted in `shell.log`).
+
 ### Bounded Safe File Reads, Frame-Clock-Safe Popup Teardown & Omni-Ray Sysadmin Toolkit v2 (Track 3 — Sub-Wave I2)
 - **Race-free bounded file reads (`crates/niridesk-sys/src/fs_safe.rs`) & 10 state-reader migrations**:
   - Added `read_bytes_bounded_strict` and `read_string_bounded_strict` (`O_NONBLOCK` + optional `O_NOFOLLOW` + fd `fstat` regular-file check + strict byte ceiling, zero TOCTOU window) plus unit tests covering regular files, symlinks, oversize payloads, directories, and `/dev/null`.
