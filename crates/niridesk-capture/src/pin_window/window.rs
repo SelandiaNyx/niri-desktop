@@ -118,10 +118,15 @@ pub fn run_pin_window(
     overlay.add_overlay(&badge_label);
 
     let toast_gen = Rc::new(Cell::new(0_u64));
+    let badge_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
     let show_badge_sticky: Rc<dyn Fn(&str)> = {
         let lbl = badge_label.clone();
         let seq = Rc::clone(&toast_gen);
+        let timer = Rc::clone(&badge_timer);
         Rc::new(move |msg: &str| {
+            if let Some(src) = timer.borrow_mut().take() {
+                src.remove();
+            }
             // Bump generation so any earlier auto-hide timer cannot clear the sticky status badge.
             let ticket = seq.get().wrapping_add(1);
             seq.set(ticket);
@@ -132,20 +137,35 @@ pub fn run_pin_window(
     let show_badge: Rc<dyn Fn(&str)> = {
         let lbl = badge_label;
         let seq = toast_gen;
+        let timer = Rc::clone(&badge_timer);
         Rc::new(move |msg: &str| {
+            if let Some(src) = timer.borrow_mut().take() {
+                src.remove();
+            }
             let ticket = seq.get().wrapping_add(1);
             seq.set(ticket);
             lbl.set_text(msg);
             lbl.set_visible(true);
             let lbl_hide = lbl.clone();
             let seq_hide = Rc::clone(&seq);
-            glib::timeout_add_local_once(Duration::from_millis(1600), move || {
+            let timer_hide = Rc::clone(&timer);
+            let src = glib::timeout_add_local_once(Duration::from_millis(1600), move || {
+                *timer_hide.borrow_mut() = None;
                 if seq_hide.get() == ticket {
                     lbl_hide.set_visible(false);
                 }
             });
+            *timer.borrow_mut() = Some(src);
         })
     };
+    {
+        let timer_destroy = Rc::clone(&badge_timer);
+        win.connect_destroy(move |_| {
+            if let Some(src) = timer_destroy.borrow_mut().take() {
+                src.remove();
+            }
+        });
+    }
     let scan_guard = ScanInFlightGuard::new();
     let scan_buttons: Rc<RefCell<Vec<gtk4::Button>>> = Rc::new(RefCell::new(Vec::new()));
     let set_scan_buttons_sensitive: Rc<dyn Fn(bool)> = {

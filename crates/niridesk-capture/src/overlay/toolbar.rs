@@ -77,10 +77,15 @@ pub(super) fn build_overlay_toolbar(
     root_overlay.add_overlay(&toast_label);
 
     let toast_gen = Rc::new(Cell::new(0_u64));
+    let toast_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
     let show_toast_sticky = {
         let toast = toast_label.clone();
         let seq = Rc::clone(&toast_gen);
+        let timer = Rc::clone(&toast_timer);
         Rc::new(move |msg: &str| {
+            if let Some(src) = timer.borrow_mut().take() {
+                src.remove();
+            }
             // Bump generation so prior auto-hide timers cannot dismiss an active "Scanning..." pill.
             let ticket = seq.get().wrapping_add(1);
             seq.set(ticket);
@@ -91,20 +96,35 @@ pub(super) fn build_overlay_toolbar(
     let show_toast = {
         let toast = toast_label.clone();
         let seq = Rc::clone(&toast_gen);
+        let timer = Rc::clone(&toast_timer);
         Rc::new(move |msg: &str| {
+            if let Some(src) = timer.borrow_mut().take() {
+                src.remove();
+            }
             let ticket = seq.get().wrapping_add(1);
             seq.set(ticket);
             toast.set_text(msg);
             toast.set_visible(true);
             let toast_hide = toast.clone();
             let seq_hide = Rc::clone(&seq);
-            glib::timeout_add_local_once(Duration::from_millis(2400), move || {
+            let timer_hide = Rc::clone(&timer);
+            let src = glib::timeout_add_local_once(Duration::from_millis(2400), move || {
+                *timer_hide.borrow_mut() = None;
                 if seq_hide.get() == ticket {
                     toast_hide.set_visible(false);
                 }
             });
+            *timer.borrow_mut() = Some(src);
         })
     };
+    {
+        let timer_destroy = Rc::clone(&toast_timer);
+        win.connect_destroy(move |_| {
+            if let Some(src) = timer_destroy.borrow_mut().take() {
+                src.remove();
+            }
+        });
+    }
     let scan_guard = crate::pin_window::ScanInFlightGuard::new();
     let scan_buttons: Rc<RefCell<Vec<gtk4::Button>>> = Rc::new(RefCell::new(Vec::new()));
     let set_scan_buttons_sensitive = {

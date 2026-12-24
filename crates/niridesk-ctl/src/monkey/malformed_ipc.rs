@@ -381,6 +381,7 @@ pub(super) async fn run_studio_card_validation_fuzz(
         (StudioTab::Appearance, "appearance-rail-modules"),
         (StudioTab::PerformanceGaming, "perf-power-endurance"),
         (StudioTab::PerformanceGaming, "perf-scx-silicon"),
+        (StudioTab::ConfigsAudit, "system-audit"),
         (StudioTab::Appearance, "foo_bar_09"),
         (StudioTab::ConfigsAudit, max_valid_id.as_str()),
     ];

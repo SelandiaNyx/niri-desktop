@@ -1,13 +1,13 @@
 //! Stage 5 of the Chaos Monkey suite: Spatial Glass v2 Island Matrix, dual-locale switching,
-//! and all 18 WCAG AAA presets × Dark/Light (`36` hot-swaps) CSS safety storm.
+//! and all 19 WCAG AAA presets × Dark/Light (`38` hot-swaps) CSS safety storm.
 //!
 //! Covers:
 //! - 5A: `SetRailStyle(FloatingIslands)` <-> `SetRailStyle(UnifiedSpine)` combined with 4-edge
 //!   `SetDockEdge` (`Left -> Right -> Top -> Bottom -> Left`), verifying `snapshot.rail_style`,
-//!   `snapshot.rail_edge`, `show_telemetry` live toggling, `InspectTree.mapped_surfaces` island
+//!   `snapshot.rail_edge`, `show_telemetry` live toggling, live `ReloadRailLayout`, `InspectTree.mapped_surfaces` island
 //!   namespaces, zero crashes, and zero GTK/CSS warnings.
 //! - 5B: Live `SetLocale` (`en_US -> zh_CN`) switching.
-//! - 5C: Full 18-preset × Dark/Light (`36 * rounds`) hot-swap storm with RSS/FD/warning gates.
+//! - 5C: Full 19-preset × Dark/Light (`38 * rounds`) hot-swap storm with RSS/FD/warning gates.
 //!
 //! Restores `initial_snapshot`'s `rail_visible`, `rail_style`, `rail_show_telemetry`, `rail_edge`,
 //! `locale`, theme preset, and polarity before returning.
@@ -59,7 +59,7 @@ pub(super) async fn run_stage_5_theme_dock_locale_storm(
 ) -> Result<Stage5Outcome, MonkeyHarnessError> {
     let started = Instant::now();
     let presets = all_presets();
-    let base_swaps = presets.len() * 2; // 18 presets × Dark/Light = 36 swaps
+    let base_swaps = presets.len() * 2; // 19 presets × Dark/Light = 38 swaps
     let cycles = base_swaps * (config.rounds as usize);
     let mut latency = LatencyTracker::with_capacity(cycles * 2 + 96);
     let mut failures = Vec::new();
@@ -114,6 +114,32 @@ pub(super) async fn run_stage_5_theme_dock_locale_storm(
                 "SetRailStyle({target_style:?}, show_telemetry=Some(true)) left snapshot.rail_show_telemetry=false"
             ));
         }
+
+        let reload_resp = timed_call(
+            client,
+            &config.socket_path,
+            DaemonRequest::ReloadRailLayout,
+            &mut latency,
+        )
+        .await?;
+        if let DaemonResponse::Error { code, message } = reload_resp {
+            failures.push(format!(
+                "ReloadRailLayout under {target_style:?} failed {code:?}: {message}"
+            ));
+        }
+        let reload_tree = fetch_tree(client, &config.socket_path, &mut latency).await?;
+        if !reload_tree.ok || !reload_tree.warnings.is_empty() {
+            failures.push(format!(
+                "ReloadRailLayout under {target_style:?} emitted GTK/CSS warnings: {:?}",
+                reload_tree.warnings
+            ));
+        }
+        verify_rail_island_namespaces(
+            target_style,
+            snap.rail_edge,
+            &reload_tree.mapped_surfaces,
+            &mut failures,
+        );
 
         for (step_idx, target_edge) in edge_sequence.into_iter().enumerate() {
             let resp = timed_call(
@@ -187,7 +213,7 @@ pub(super) async fn run_stage_5_theme_dock_locale_storm(
         }
     }
     invariants.push(
-        "Cycled Spatial Glass v2 RailStyle matrix (FloatingIslands <-> UnifiedSpine × Left -> Right -> Top -> Bottom -> Left + telemetry toggle) with verified rail_style, rail_edge, mapped_surface_namespaces, and 0 GTK/CSS warnings"
+        "Cycled Spatial Glass v2 RailStyle matrix (FloatingIslands <-> UnifiedSpine × Left -> Right -> Top -> Bottom -> Left + telemetry toggle + ReloadRailLayout) with verified rail_style, rail_edge, mapped_surface_namespaces, and 0 GTK/CSS warnings"
             .to_string(),
     );
 
@@ -231,7 +257,7 @@ pub(super) async fn run_stage_5_theme_dock_locale_storm(
             .to_string(),
     );
 
-    // Keep Studio & QuickDeck open during parts of the 36-swap storm so active widgets re-style live.
+    // Keep Studio & QuickDeck open during parts of the 38-swap storm so active widgets re-style live.
     let _ = timed_call(
         client,
         &config.socket_path,
@@ -240,7 +266,7 @@ pub(super) async fn run_stage_5_theme_dock_locale_storm(
     )
     .await?;
 
-    // 5C. All 18 Presets × Dark/Light (`36` deterministic swaps + additional rounds if `rounds > 1`)
+    // 5C. All 19 Presets × Dark/Light (`38` deterministic swaps + additional rounds if `rounds > 1`)
     for step in 0..cycles {
         let (preset, dark) = if step < base_swaps {
             let p = &presets[step / 2];
