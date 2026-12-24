@@ -1,119 +1,35 @@
-//! MPRIS Media Card 2.0 & On-Demand CPU/GPU Cairo Waveforms Section for `Quick Control Deck`.
+//! Widget construction, window lifecycle hooks, playback scrubber timer, and bounded album art
+//! decoding for `MediaTelemetrySection`.
 //!
 //! ## What This Module Owns
-//! - Active MPRIS player card (`mpris_card`) with:
-//!   - Bounded `48×48` CPU `gdk4::MemoryTexture` album art (`LRU(4)` cache, safe local `file://`
-//!     path validation, zero network fetch, cleared on `unrealize` so `0` persistent DMA-BUF).
-//!   - Track title/artist (`.nd-user-content`) and Previous / PlayPause / Next transport buttons.
-//!   - Multi-player switcher pill (shown when `> 1` eligible MPRIS players are active).
-//!   - Interactive playback scrubber / progress bar with `tnum` elapsed/total time (`MM:SS / MM:SS`)
-//!     wired to MPRIS `SetPosition` / `Seek`. Ticker runs at `1 Hz` ONLY while Quick Deck is mapped
-//!     and playing (`0%` CPU when hidden or paused).
-//! - Live Hardware Telemetry footer card (`tele_card`) featuring real detected CPU/GPU/RAM metrics,
-//!   bounded `VecDeque<f32>` history ring buffers, smooth theme-synced Cairo CPU/GPU sparkline
-//!   waveforms (`gtk4::DrawingArea`), and a 1-click Studio jump button (`tele_studio_btn` ->
-//!   `StudioTab::PerformanceGaming` / `"perf-cockpit"`).
-//! - Graceful degradation when no GPU is detected (`gpu_wave` hidden, GPU label shows `--`).
-//!
-//! ## What This Module Does NOT Own
-//! - Hardware telemetry polling (`daemon/surfaces_lifecycle.rs` + `backend/`) or MPRIS D-Bus
-//!   method calls (`niridesk-sys`).
+//! - `MediaTelemetrySection::build`: constructs MPRIS card 2.0 (art, metadata, transport, player
+//!   switcher, debounced seek scrubber) and the hardware telemetry card with Cairo `DrawingArea`s.
+//! - `bind_window_lifecycle`: starts the `1 Hz` playback tick strictly on `map` while playing and
+//!   tears down timers, `art_gen`, and cached album-art textures on `unmap` / `unrealize`.
+//! - `apply_album_art`: validates local `file://` paths, checks LRU-4 cache, and decodes off the
+//!   GTK main thread via `gio::spawn_blocking`.
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gtk4::prelude::*;
-use niridesk_design::{Rgb, tr};
-use niridesk_ipc::{MediaCommand, StudioTab, UiLocale};
-use niridesk_sys::dbus_services::{
-    clamp_mpris_seek_position_us, cycle_mpris_player_bus, select_mpris_track,
-};
-use niridesk_sys::{MprisPlaybackStatus, MprisTrackInfo, SystemTelemetrySnapshot};
+use niridesk_design::tr;
+use niridesk_ipc::{MediaCommand, StudioTab};
+use niridesk_sys::MprisTrackInfo;
+use niridesk_sys::dbus_services::{clamp_mpris_seek_position_us, cycle_mpris_player_bus};
 use tokio::sync::mpsc::UnboundedSender;
 
-use super::{build_studio_jump_button, set_accessible_tooltip};
+use super::super::build_studio_jump_button;
+use super::telemetry_and_sync::build_telemetry_row;
+use super::waveform::{MAX_WAVEFORM_SAMPLES, WaveformPalette, draw_compact_waveform};
+use super::{AlbumArtCache, MediaTelemetrySection, format_mpris_elapsed_total, validate_local_art_path};
 use crate::state::{ShellModel, UiEvent};
 use crate::surfaces::mpris_shared::{ALBUM_ART_SIZE_PX, decode_album_art_rgba};
-pub(super) use crate::surfaces::mpris_shared::{
-    AlbumArtCache, format_mpris_elapsed_total, validate_local_art_path,
-};
-#[cfg(test)]
-pub(super) use crate::surfaces::mpris_shared::{ALBUM_ART_CACHE_CAP, format_mpris_time_us};
-
-pub(super) const MAX_WAVEFORM_SAMPLES: usize = 28;
-
-#[derive(Clone, Copy)]
-pub(super) struct WaveformPalette {
-    pub cpu_stroke: Rgb,
-    pub gpu_stroke: Rgb,
-    pub sunken: Rgb,
-    pub grid: Rgb,
-}
-
-impl WaveformPalette {
-    fn from_model(model: &ShellModel) -> Self {
-        Self {
-            cpu_stroke: model.theme.roles.accent,
-            gpu_stroke: model.theme.roles.secondary,
-            sunken: model.theme.roles.surface_sunken,
-            grid: model.theme.roles.hairline,
-        }
-    }
-}
-
-/// MPRIS media controls 2.0 + live hardware telemetry with on-demand CPU & GPU Cairo waveforms.
-pub(super) struct MediaTelemetrySection {
-    pub mpris_card: gtk4::Box,
-    mpris_art_image: gtk4::Image,
-    mpris_title: gtk4::Label,
-    mpris_artist: gtk4::Label,
-    pub mpris_prev_btn: gtk4::Button,
-    pub mpris_play_btn: gtk4::Button,
-    pub mpris_next_btn: gtk4::Button,
-    pub mpris_player_row: gtk4::Box,
-    pub mpris_player_btn: gtk4::Button,
-    mpris_player_lbl: gtk4::Label,
-    mpris_player_count_lbl: gtk4::Label,
-    pub mpris_scrubber_row: gtk4::Box,
-    pub mpris_seek_scale: gtk4::Scale,
-    mpris_time_lbl: gtk4::Label,
-    mpris_players: Rc<RefCell<Vec<MprisTrackInfo>>>,
-    selected_bus: Rc<RefCell<Option<String>>>,
-    active_bus: Rc<RefCell<Option<String>>>,
-    art_cache: Rc<RefCell<AlbumArtCache>>,
-    art_url_loaded: Rc<RefCell<Option<String>>>,
-    art_gen: Rc<Cell<u64>>,
-    base_pos_us: Rc<Cell<i64>>,
-    base_pos_at: Rc<RefCell<Option<Instant>>>,
-    active_length_us: Rc<Cell<Option<i64>>>,
-    active_playing: Rc<Cell<bool>>,
-    is_mapped: Rc<Cell<bool>>,
-    suppress_seek_signals: Rc<Cell<bool>>,
-    seek_debounce_id: Rc<RefCell<Option<glib::SourceId>>>,
-    playback_tick_id: Rc<RefCell<Option<glib::SourceId>>>,
-    pub tele_card: gtk4::Box,
-    tele_hdr: gtk4::Label,
-    pub tele_studio_btn: gtk4::Button,
-    tele_cpu_key: gtk4::Label,
-    tele_cpu_val: gtk4::Label,
-    pub cpu_wave: gtk4::DrawingArea,
-    tele_gpu_key: gtk4::Label,
-    tele_gpu_val: gtk4::Label,
-    pub gpu_wave: gtk4::DrawingArea,
-    tele_mem_key: gtk4::Label,
-    tele_mem_val: gtk4::Label,
-    pub cpu_history: Rc<RefCell<VecDeque<f32>>>,
-    pub gpu_history: Rc<RefCell<VecDeque<f32>>>,
-    palette: Rc<Cell<WaveformPalette>>,
-    last_tele_sig: Cell<Option<u64>>,
-}
 
 impl MediaTelemetrySection {
-    pub(super) fn build(
+    pub(in crate::surfaces::quick_deck) fn build(
         model: &ShellModel,
         gap: i32,
         jump_icon: &str,
@@ -424,7 +340,7 @@ impl MediaTelemetrySection {
         }
     }
 
-    pub(super) fn bind_window_lifecycle(
+    pub(in crate::surfaces::quick_deck) fn bind_window_lifecycle(
         &self,
         window: &gtk4::ApplicationWindow,
         ui_tx: &UnboundedSender<UiEvent>,
@@ -520,18 +436,22 @@ impl MediaTelemetrySection {
         }
     }
 
-    pub(super) fn update_mpris_players(&self, tracks: Vec<MprisTrackInfo>, model: &ShellModel) {
+    pub(in crate::surfaces::quick_deck) fn update_mpris_players(
+        &self,
+        tracks: Vec<MprisTrackInfo>,
+        model: &ShellModel,
+    ) {
         *self.mpris_players.borrow_mut() = tracks;
         self.sync_mpris_card(model);
     }
 
-    fn stop_playback_timer(&self) {
+    pub(super) fn stop_playback_timer(&self) {
         if let Some(src) = self.playback_tick_id.borrow_mut().take() {
             src.remove();
         }
     }
 
-    fn sync_playback_timer(&self) {
+    pub(super) fn sync_playback_timer(&self) {
         let should_run = self.is_mapped.get()
             && self.active_playing.get()
             && self.active_length_us.get().is_some_and(|l| l > 0);
@@ -575,7 +495,7 @@ impl MediaTelemetrySection {
         *self.playback_tick_id.borrow_mut() = Some(src);
     }
 
-    fn apply_album_art(&self, art_url: Option<&str>) {
+    pub(super) fn apply_album_art(&self, art_url: Option<&str>) {
         let Some(url) = art_url.filter(|u| !u.trim().is_empty()) else {
             self.art_gen.set(self.art_gen.get().wrapping_add(1));
             self.art_url_loaded.borrow_mut().take();
@@ -633,472 +553,4 @@ impl MediaTelemetrySection {
             }
         });
     }
-
-    fn sync_mpris_card(&self, model: &ShellModel) {
-        let loc = model.locale();
-        set_accessible_tooltip(&self.mpris_prev_btn, tr(loc, "上一曲", "Previous Track"));
-        set_accessible_tooltip(&self.mpris_play_btn, tr(loc, "播放或暂停", "Play / Pause"));
-        set_accessible_tooltip(&self.mpris_next_btn, tr(loc, "下一曲", "Next Track"));
-        set_accessible_tooltip(
-            &self.mpris_player_btn,
-            tr(loc, "切换活跃播放器", "Switch Active Player"),
-        );
-        set_accessible_tooltip(
-            &self.mpris_seek_scale,
-            tr(loc, "拖动调整播放进度", "Seek Playback Position"),
-        );
-
-        let players = self.mpris_players.borrow();
-        let preferred = self.selected_bus.borrow().clone();
-        let resolved_track = if !players.is_empty() {
-            select_mpris_track(&players, preferred.as_deref()).cloned()
-        } else {
-            model.mpris.clone()
-        };
-
-        // Multi-player switcher pill visibility (shown strictly when >1 eligible players exist)
-        let multi = players.len() > 1;
-        self.mpris_player_row.set_visible(multi);
-        if multi && let Some(ref active) = resolved_track {
-            let idx = players
-                .iter()
-                .position(|p| p.bus_name == active.bus_name)
-                .unwrap_or(0);
-            self.mpris_player_lbl.set_text(&active.player_identity);
-            self.mpris_player_count_lbl
-                .set_text(&format!("{}/{}", idx + 1, players.len()));
-        }
-
-        let has_track = resolved_track.is_some();
-        self.mpris_prev_btn.set_sensitive(has_track);
-        self.mpris_play_btn.set_sensitive(has_track);
-        self.mpris_next_btn.set_sensitive(has_track);
-
-        if let Some(ref track) = resolved_track {
-            *self.active_bus.borrow_mut() = Some(track.bus_name.clone());
-            self.mpris_title.add_css_class("nd-user-content");
-            self.mpris_artist.add_css_class("nd-user-content");
-            self.mpris_title.set_text(if track.title.is_empty() {
-                &track.player_identity
-            } else {
-                &track.title
-            });
-            self.mpris_artist.set_text(if track.artist.is_empty() {
-                &track.player_identity
-            } else {
-                &track.artist
-            });
-            self.mpris_play_btn
-                .set_icon_name(if track.status == MprisPlaybackStatus::Playing {
-                    "media-playback-pause-symbolic"
-                } else {
-                    "media-playback-start-symbolic"
-                });
-
-            self.apply_album_art(track.art_url.as_deref());
-
-            let playing = track.status == MprisPlaybackStatus::Playing;
-            self.active_playing.set(playing);
-            self.active_length_us.set(track.length_us);
-            self.base_pos_us.set(track.position_us.max(0));
-            *self.base_pos_at.borrow_mut() = playing.then(Instant::now);
-
-            if let Some(len_us) = track.length_us.filter(|&l| l > 0) {
-                let clamped = clamp_mpris_seek_position_us(track.position_us, Some(len_us));
-                self.mpris_scrubber_row.set_visible(true);
-                self.suppress_seek_signals.set(true);
-                self.mpris_seek_scale
-                    .set_range(0.0, ((len_us as f64) / 1_000_000.0).max(1.0));
-                self.mpris_seek_scale
-                    .set_value((clamped as f64) / 1_000_000.0);
-                self.mpris_time_lbl
-                    .set_text(&format_mpris_elapsed_total(clamped, Some(len_us)));
-                self.suppress_seek_signals.set(false);
-            } else {
-                self.mpris_scrubber_row.set_visible(false);
-            }
-        } else {
-            self.active_bus.borrow_mut().take();
-            self.selected_bus.borrow_mut().take();
-            self.active_playing.set(false);
-            self.active_length_us.set(None);
-            self.base_pos_us.set(0);
-            self.base_pos_at.borrow_mut().take();
-            self.mpris_scrubber_row.set_visible(false);
-            self.mpris_title.remove_css_class("nd-user-content");
-            self.mpris_artist.remove_css_class("nd-user-content");
-            self.mpris_title
-                .set_text(tr(loc, "暂无活跃媒体播放", "No Active Media"));
-            self.mpris_artist
-                .set_text(tr(loc, "启动播放器以控制媒体", "Start a player to control media"));
-            self.mpris_play_btn
-                .set_icon_name("media-playback-start-symbolic");
-            self.apply_album_art(None);
-        }
-
-        self.sync_playback_timer();
-    }
-
-    pub(super) fn sync_theme_only(&self, model: &ShellModel) {
-        self.palette.set(WaveformPalette::from_model(model));
-        if self.cpu_wave.is_visible() {
-            self.cpu_wave.queue_draw();
-        }
-        if self.gpu_wave.is_visible() {
-            self.gpu_wave.queue_draw();
-        }
-    }
-
-    pub(super) fn sync_from_model(&self, model: &ShellModel) {
-        let loc = model.locale();
-        self.palette.set(WaveformPalette::from_model(model));
-
-        self.sync_mpris_card(model);
-
-        self.tele_hdr
-            .set_text(tr(loc, "硬件实时遥测", "Hardware Telemetry"));
-        set_accessible_tooltip(
-            &self.tele_studio_btn,
-            tr(
-                loc,
-                "前往 Studio 处理器与显卡监控",
-                "Open Studio CPU & GPU Telemetry",
-            ),
-        );
-        self.cpu_wave.set_tooltip_text(Some(tr(
-            loc,
-            "CPU 实时负载波形",
-            "Live CPU Utilization Waveform",
-        )));
-        self.gpu_wave.set_tooltip_text(Some(tr(
-            loc,
-            "GPU 实时负载波形",
-            "Live GPU Utilization Waveform",
-        )));
-
-        // Hardware Telemetry 2-column grid + on-demand Cairo waveform append
-        self.tele_cpu_key.set_text("CPU");
-        self.tele_mem_key.set_text(tr(loc, "内存", "RAM"));
-        if let Some(ref tele) = model.telemetry {
-            let cpu_temp = tele
-                .cpu
-                .package_temp_c
-                .map(|t| format!("{t:.0}°C"))
-                .unwrap_or_else(|| "--°C".into());
-            let cpu_val = format!(
-                "{:>3.0}% · {} · {}MHz",
-                tele.cpu.usage_percent, cpu_temp, tele.cpu.cur_freq_mhz
-            );
-            self.tele_cpu_val.set_text(&cpu_val);
-            self.tele_cpu_val.set_tooltip_text(Some(&cpu_val));
-
-            let has_gpu = if let Some(gpu) = tele.primary_gpu() {
-                let model_clean = gpu.info.model_name.trim();
-                let gpu_key = if model_clean.is_empty() {
-                    "GPU".to_string()
-                } else {
-                    format!("GPU {model_clean}")
-                };
-                self.tele_gpu_key.set_text(&gpu_key);
-                self.tele_gpu_key.set_tooltip_text(Some(&gpu_key));
-
-                let vram_used_gib = (gpu.vram_used_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
-                let vram_tot_gib = (gpu.vram_total_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
-                let watts = gpu
-                    .power_watts
-                    .map(|w| format!("{w:.0}W"))
-                    .unwrap_or_else(|| "--W".into());
-                let gtemp = gpu
-                    .pkg_temp_c
-                    .map(|t| format!("{t:.0}°C"))
-                    .unwrap_or_else(|| "--°C".into());
-                let gpu_val = match loc {
-                    UiLocale::ZhCn => format!(
-                        "{:>3.0}% · 显存 {:.1}GiB / {:.1}GiB · {} · {}",
-                        gpu.busy_percent, vram_used_gib, vram_tot_gib, watts, gtemp
-                    ),
-                    UiLocale::EnUs => format!(
-                        "{:>3.0}% · VRAM {:.1}GiB / {:.1}GiB · {} · {}",
-                        gpu.busy_percent, vram_used_gib, vram_tot_gib, watts, gtemp
-                    ),
-                };
-                let gpu_full = format!("{gpu_key}: {gpu_val}");
-                self.tele_gpu_val.set_text(&gpu_val);
-                self.tele_gpu_val.set_tooltip_text(Some(&gpu_full));
-                true
-            } else {
-                self.tele_gpu_key.set_text("GPU");
-                self.tele_gpu_val.set_text("--");
-                let tip = tr(loc, "未检测到显卡设备", "No GPU detected");
-                self.tele_gpu_key.set_tooltip_text(Some(tip));
-                self.tele_gpu_val.set_tooltip_text(Some(tip));
-                false
-            };
-            self.gpu_wave.set_visible(has_gpu);
-
-            let ram_used_gib = (tele.memory.used_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
-            let ram_tot_gib = (tele.memory.total_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
-            let mem_val = format!(
-                "{:>3.0}% · {:.1}GiB / {:.1}GiB",
-                tele.memory.usage_percent, ram_used_gib, ram_tot_gib
-            );
-            self.tele_mem_val.set_text(&mem_val);
-            self.tele_mem_val.set_tooltip_text(Some(&mem_val));
-
-            let sig = compute_telemetry_sample_signature(tele);
-            if self.last_tele_sig.get() != Some(sig) {
-                self.last_tele_sig.set(Some(sig));
-                push_waveform_sample(&mut self.cpu_history.borrow_mut(), tele.cpu.usage_percent);
-                if let Some(gpu) = tele.primary_gpu() {
-                    push_waveform_sample(&mut self.gpu_history.borrow_mut(), gpu.busy_percent);
-                }
-            }
-            if self.cpu_wave.is_mapped() {
-                self.cpu_wave.queue_draw();
-            }
-            if self.gpu_wave.is_mapped() {
-                self.gpu_wave.queue_draw();
-            }
-        } else {
-            self.tele_cpu_val.set_text("--");
-            self.tele_cpu_val.set_tooltip_text(None);
-            self.tele_gpu_key.set_text("GPU");
-            self.tele_gpu_key.set_tooltip_text(None);
-            self.tele_gpu_val.set_text("--");
-            self.tele_gpu_val.set_tooltip_text(None);
-            self.tele_mem_val.set_text("--");
-            self.tele_mem_val.set_tooltip_text(None);
-            self.gpu_wave.set_visible(false);
-        }
-    }
-}
-
-impl Drop for MediaTelemetrySection {
-    fn drop(&mut self) {
-        self.stop_playback_timer();
-        if let Some(src) = self.seek_debounce_id.borrow_mut().take() {
-            src.remove();
-        }
-        self.art_gen.set(self.art_gen.get().wrapping_add(1));
-    }
-}
-
-pub(super) fn push_waveform_sample(buf: &mut VecDeque<f32>, val: f32) {
-    if buf.len() >= MAX_WAVEFORM_SAMPLES {
-        buf.pop_front();
-    }
-    let clean = if val.is_finite() {
-        val.clamp(0.0, 100.0)
-    } else {
-        0.0
-    };
-    buf.push_back(clean);
-}
-
-pub(super) fn compute_telemetry_sample_signature(tele: &SystemTelemetrySnapshot) -> u64 {
-    // Quantize floating-point metrics to 0.1% / 0.1°C / 0.1W so sub-pixel sensor jitter does not
-    // force spurious waveform pushes every 1.5s.
-    let q10 = |v: f32| -> i32 {
-        if v.is_finite() {
-            (v * 10.0).round() as i32
-        } else {
-            i32::MIN
-        }
-    };
-    let mut h = DefaultHasher::new();
-    q10(tele.cpu.usage_percent).hash(&mut h);
-    tele.cpu.cur_freq_mhz.hash(&mut h);
-    tele.cpu.package_temp_c.map(q10).hash(&mut h);
-    tele.memory.used_bytes.hash(&mut h);
-    if let Some(gpu) = tele.primary_gpu() {
-        q10(gpu.busy_percent).hash(&mut h);
-        gpu.vram_used_bytes.hash(&mut h);
-        gpu.cur_freq_mhz.hash(&mut h);
-        gpu.power_watts.map(q10).hash(&mut h);
-    }
-    h.finish()
-}
-
-pub(super) fn draw_compact_waveform(
-    cr: &cairo::Context,
-    w: f64,
-    h: f64,
-    samples: &VecDeque<f32>,
-    stroke_rgb: Rgb,
-    sunken_rgb: Rgb,
-    grid_rgb: Rgb,
-) {
-    if w <= 1.0 || h <= 1.0 {
-        return;
-    }
-
-    // Sunken rounded pill backdrop
-    let rad = 6.0_f64.min(w * 0.5).min(h * 0.5);
-    cr.new_sub_path();
-    cr.arc(w - rad, rad, rad, -std::f64::consts::FRAC_PI_2, 0.0);
-    cr.arc(w - rad, h - rad, rad, 0.0, std::f64::consts::FRAC_PI_2);
-    cr.arc(rad, h - rad, rad, std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
-    cr.arc(rad, rad, rad, std::f64::consts::PI, 1.5 * std::f64::consts::PI);
-    cr.close_path();
-    let _ = cr.save();
-    cr.clip_preserve();
-    // Adaptive translucent well matching light/dark glass aesthetics instead of heavy fixed 0.88 slab.
-    let well_alpha = if sunken_rgb.relative_luminance() > 0.4 {
-        0.62
-    } else {
-        0.74
-    };
-    cr.set_source_rgba(
-        f64::from(sunken_rgb.r) / 255.0,
-        f64::from(sunken_rgb.g) / 255.0,
-        f64::from(sunken_rgb.b) / 255.0,
-        well_alpha,
-    );
-    let _ = cr.fill();
-
-    // Subtle 25% / 50% / 75% oscilloscope reference guides
-    cr.set_source_rgba(
-        f64::from(grid_rgb.r) / 255.0,
-        f64::from(grid_rgb.g) / 255.0,
-        f64::from(grid_rgb.b) / 255.0,
-        0.22,
-    );
-    cr.set_line_width(0.8);
-    cr.set_dash(&[2.5, 3.5], 0.0);
-    for frac in [0.25, 0.5, 0.75] {
-        let gy = (h * frac).round() + 0.5;
-        cr.move_to(0.0, gy);
-        cr.line_to(w, gy);
-        let _ = cr.stroke();
-    }
-    cr.set_dash(&[], 0.0);
-
-    if samples.is_empty() {
-        let _ = cr.restore();
-        return;
-    }
-
-    let sr = f64::from(stroke_rgb.r) / 255.0;
-    let sg = f64::from(stroke_rgb.g) / 255.0;
-    let sb = f64::from(stroke_rgb.b) / 255.0;
-    let pad_top = 3.0;
-    let pad_bot = 3.0;
-    let usable_h = (h - pad_top - pad_bot).max(4.0);
-
-    if samples.len() == 1 {
-        let norm = (f64::from(samples[0]) / 100.0).clamp(0.04, 1.0);
-        let y = pad_top + usable_h * (1.0 - norm);
-        cr.set_source_rgba(sr, sg, sb, 0.24);
-        cr.rectangle(0.0, y, w, h - y);
-        let _ = cr.fill();
-
-        cr.set_source_rgba(sr, sg, sb, 0.92);
-        cr.set_line_width(1.6);
-        cr.move_to(0.0, y);
-        cr.line_to(w, y);
-        let _ = cr.stroke();
-        let _ = cr.restore();
-        return;
-    }
-
-    let step_x = w / ((samples.len() - 1) as f64);
-    let pts: Vec<(f64, f64)> = samples
-        .iter()
-        .enumerate()
-        .map(|(i, &v)| {
-            let x = (i as f64) * step_x;
-            let norm = (f64::from(v) / 100.0).clamp(0.03, 1.0);
-            let y = pad_top + usable_h * (1.0 - norm);
-            (x, y)
-        })
-        .collect();
-
-    let trace_curve = |ctx: &cairo::Context| {
-        ctx.move_to(pts[0].0, pts[0].1);
-        for i in 0..pts.len() - 1 {
-            let p0 = if i == 0 { pts[0] } else { pts[i - 1] };
-            let p1 = pts[i];
-            let p2 = pts[i + 1];
-            let p3 = if i + 2 < pts.len() {
-                pts[i + 2]
-            } else {
-                pts[i + 1]
-            };
-
-            let cp1x = p1.0 + (p2.0 - p0.0) / 6.0;
-            let cp1y = (p1.1 + (p2.1 - p0.1) / 6.0).clamp(1.5, h - 1.5);
-            let cp2x = p2.0 - (p3.0 - p1.0) / 6.0;
-            let cp2y = (p2.1 - (p3.1 - p1.1) / 6.0).clamp(1.5, h - 1.5);
-            ctx.curve_to(cp1x, cp1y, cp2x, cp2y, p2.0, p2.1);
-        }
-    };
-
-    let grad = cairo::LinearGradient::new(0.0, 0.0, 0.0, h);
-    grad.add_color_stop_rgba(0.0, sr, sg, sb, 0.38);
-    grad.add_color_stop_rgba(0.75, sr, sg, sb, 0.10);
-    grad.add_color_stop_rgba(1.0, sr, sg, sb, 0.02);
-
-    cr.new_path();
-    trace_curve(cr);
-    cr.line_to(w, h);
-    cr.line_to(0.0, h);
-    cr.close_path();
-    let _ = cr.set_source(&grad);
-    let _ = cr.fill();
-
-    cr.new_path();
-    trace_curve(cr);
-    cr.set_source_rgba(sr, sg, sb, 0.96);
-    cr.set_line_width(1.75);
-    cr.set_line_cap(cairo::LineCap::Round);
-    cr.set_line_join(cairo::LineJoin::Round);
-    let _ = cr.stroke();
-
-    if let Some(&(lx, ly)) = pts.last() {
-        let dot_x = (lx - 2.5).max(2.5);
-        // Translucent luminous halo behind live sample dot
-        cr.set_source_rgba(sr, sg, sb, 0.28);
-        cr.arc(dot_x, ly, 4.4, 0.0, std::f64::consts::TAU);
-        let _ = cr.fill();
-        cr.set_source_rgba(sr, sg, sb, 1.0);
-        cr.arc(dot_x, ly, 2.1, 0.0, std::f64::consts::TAU);
-        let _ = cr.fill();
-    }
-
-    // Subtle inset specular rim around the oscilloscope well
-    cr.new_sub_path();
-    cr.arc(w - rad, rad, (rad - 0.5).max(0.5), -std::f64::consts::FRAC_PI_2, 0.0);
-    cr.arc(w - rad, h - rad, (rad - 0.5).max(0.5), 0.0, std::f64::consts::FRAC_PI_2);
-    cr.arc(rad, h - rad, (rad - 0.5).max(0.5), std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
-    cr.arc(rad, rad, (rad - 0.5).max(0.5), std::f64::consts::PI, 1.5 * std::f64::consts::PI);
-    cr.close_path();
-    cr.set_source_rgba(
-        f64::from(grid_rgb.r) / 255.0,
-        f64::from(grid_rgb.g) / 255.0,
-        f64::from(grid_rgb.b) / 255.0,
-        0.24,
-    );
-    cr.set_line_width(1.0);
-    let _ = cr.stroke();
-
-    let _ = cr.restore();
-}
-
-fn build_telemetry_row(key: &str) -> (gtk4::Label, gtk4::Label) {
-    let k = gtk4::Label::new(Some(key));
-    k.add_css_class("nd-telemetry-value");
-    k.add_css_class("nd-caption");
-    k.set_halign(gtk4::Align::Start);
-    k.set_xalign(0.0);
-    k.set_ellipsize(pango::EllipsizeMode::End);
-    k.set_max_width_chars(18);
-
-    let v = gtk4::Label::new(Some("--"));
-    v.add_css_class("nd-telemetry-value");
-    v.add_css_class("nd-caption");
-    v.set_halign(gtk4::Align::Start);
-    v.set_xalign(0.0);
-    v.set_hexpand(true);
-    v.set_ellipsize(pango::EllipsizeMode::End);
-    (k, v)
 }

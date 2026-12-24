@@ -1,50 +1,39 @@
-//! Unix socket IPC `DaemonRequest` -> `DaemonResponse` dispatcher and live GTK4 `MonkeyProbe`
-//! executor running deterministically on the GTK4 main thread.
+//! `DaemonRequest` RPC handler table running deterministically on the GTK4 main thread.
 //!
 //! ## What This Module Owns
-//! - [`MainLoopIpcCall`]: correlated request + `oneshot` reply channel sent from Tokio IPC tasks
-//!   onto the GTK4 main loop.
-//! - `handle_ipc_request`: handles every [`DaemonRequest`] variant (`Ping`, surface toggles,
-//!   clipboard/notification clearing, `PerfCycle`/`PerfSet`, `ReloadTheme`, `SetDockEdge`,
-//!   `SetLocale`, `Wallpaper*`, `ScreenRecordToggle`, `OcrCapture`, `SetClockTimezone`,
-//!   `SubscribeEvents`, `GetStateSnapshot`, `LockSession`, `MonkeyProbe`), recording microsecond
-//!   dispatch latency into `model.last_dispatch_latency_us`.
-//! - `execute_monkey_probe`: handles every [`MonkeyAction`] stress/introspection operation against
-//!   live GTK4 windows, synthetic key/pointer input, notification flood, clipboard injection, and
-//!   theme hot-swaps.
+//! - [`MainLoopIpcCall`]: correlated request + `oneshot` reply channel from Tokio IPC tasks.
+//! - `handle_ipc_request`: dispatches every [`DaemonRequest`] variant (`Ping`, surface toggles,
+//!   clipboard/notification clearing, `Perf*`, `ReloadTheme`, `SetDockEdge`, `SetLocale`,
+//!   `Wallpaper*`, `ScreenRecordToggle`, `OcrCapture`, `SetClockTimezone`, `DesktopMode`,
+//!   `Cast*`, `Workspace*`, `ToggleOverview`, `SubscribeEvents`, `GetStateSnapshot`,
+//!   `LockSession`, `MonkeyProbe`), recording dispatch latency into `model.last_dispatch_latency_us`.
 //!
-//! ## What This Module Does NOT Own
-//! - Unix domain socket bind/framing (`niridesk-ipc`) or Tokio signal handling (`runtime`).
-//! - Internal `UiEvent` handling (`ui_events`, `domain_pipelines`) or CSS caching (`theme_engine`).
-//!
-//! ## Concurrency & Safety Invariants
-//! - Runs strictly on the GTK4 main thread under `std::panic::catch_unwind` in `runtime.rs`.
-//! - Never holds a `RefCell` borrow across `handle_ui_event`, `set_surface_visibility`, or
-//!   `schedule_deferred_theme_housekeeping`.
+//! ## Safety & Invariants
 //! - `SetClockTimezone` validates IANA timezone identifiers via `niridesk_sys::is_valid_iana_timezone`
 //!   and persists to `language.json` only when `!model.ephemeral`.
+//! - Never holds a `RefCell` borrow across `handle_ui_event`, `set_surface_visibility`, or
+//!   `schedule_deferred_theme_housekeeping`.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Instant;
 
-use gtk4::prelude::*;
 use niridesk_ipc::{
-    DaemonEvent, DaemonRequest, DaemonResponse, ErrorCode, MonkeyAction, PROTOCOL_VERSION,
-    ShellSurface, SurfaceAction, UiLocale, is_valid_studio_card_id,
+    DaemonEvent, DaemonRequest, DaemonResponse, ErrorCode, PROTOCOL_VERSION, ShellSurface,
+    SurfaceAction, is_valid_studio_card_id,
 };
 use niridesk_sys::LanguageConfigFile;
 use tokio::sync::oneshot;
 
-use super::ShellCoordinator;
-use super::surfaces_lifecycle::schedule_coalesced_ui_flush;
-use super::theme_engine::{ThemeUpdateParams, schedule_deferred_theme_housekeeping};
-use super::ui_events::handle_ui_event;
-use crate::notifications_dbus::IncomingDbusNotification;
+use super::desktop_modes::handle_desktop_mode_with_dispatch;
+use super::monkey_probe::execute_monkey_probe;
+use crate::daemon::ShellCoordinator;
+use crate::daemon::theme_engine::{ThemeUpdateParams, schedule_deferred_theme_housekeeping};
+use crate::daemon::ui_events::handle_ui_event;
 use crate::state::{PowerActionKind, UiEvent};
 
 /// Correlated IPC call bridged from Tokio onto the GTK4 main thread.
-pub(super) struct MainLoopIpcCall {
+pub(in crate::daemon) struct MainLoopIpcCall {
     pub request: DaemonRequest,
     pub reply_tx: oneshot::Sender<DaemonResponse>,
 }
@@ -55,8 +44,12 @@ fn toggle_surface_ipc(
     ns: &'static str,
     spawn_studio_process: bool,
 ) -> DaemonResponse {
-    let visible =
-        ShellCoordinator::set_surface_visibility(rc_coord, &surface, SurfaceAction::Toggle, spawn_studio_process);
+    let visible = ShellCoordinator::set_surface_visibility(
+        rc_coord,
+        &surface,
+        SurfaceAction::Toggle,
+        spawn_studio_process,
+    );
     DaemonResponse::SurfaceState {
         surface: ns.to_string(),
         visible,
@@ -76,7 +69,7 @@ fn dispatch_perf_ipc(
 }
 
 /// Handle every `DaemonRequest` RPC variant deterministically on the GTK4 main loop.
-pub(super) fn handle_ipc_request(
+pub(in crate::daemon) fn handle_ipc_request(
     rc_coord: &Rc<RefCell<ShellCoordinator>>,
     req: DaemonRequest,
 ) -> DaemonResponse {
@@ -656,428 +649,4 @@ pub(super) fn handle_ipc_request(
 fn elapsed_us_and_record(rc_coord: &Rc<RefCell<ShellCoordinator>>, started: Instant) {
     let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(0);
     rc_coord.borrow_mut().model.last_dispatch_latency_us = elapsed_us;
-}
-
-thread_local! {
-    static SUPPRESS_SUB_OSD: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Returns `true` while dispatching compound `DesktopMode` sub-requests so individual
-/// `DND`/`IdleInhibit`/`PerfSet` handlers do not flash redundant intermediate OSD pills right
-/// before `DesktopMode` presents its unified confirmation pill.
-pub(super) fn is_sub_osd_suppressed() -> bool {
-    SUPPRESS_SUB_OSD.with(Cell::get)
-}
-
-struct SuppressSubOsdGuard {
-    prev: bool,
-}
-
-impl SuppressSubOsdGuard {
-    fn enter() -> Self {
-        let prev = SUPPRESS_SUB_OSD.with(|flag| {
-            let old = flag.get();
-            flag.set(true);
-            old
-        });
-        Self { prev }
-    }
-}
-
-impl Drop for SuppressSubOsdGuard {
-    fn drop(&mut self) {
-        SUPPRESS_SUB_OSD.with(|flag| flag.set(self.prev));
-    }
-}
-
-/// Dispatch all planned `DesktopMode` sub-requests while counting successes and recording every
-/// `DaemonResponse::Error` instead of discarding failures.
-fn dispatch_desktop_mode_sub_requests<F>(
-    rc_coord: &Rc<RefCell<ShellCoordinator>>,
-    sub_reqs: Vec<DaemonRequest>,
-    mut dispatch_sub: F,
-) -> (usize, Vec<String>)
-where
-    F: FnMut(&Rc<RefCell<ShellCoordinator>>, DaemonRequest) -> DaemonResponse,
-{
-    let _suppress = SuppressSubOsdGuard::enter();
-    let mut applied = 0usize;
-    let mut errors = Vec::new();
-    for sub in sub_reqs {
-        match dispatch_sub(rc_coord, sub) {
-            DaemonResponse::Error { code, message } => {
-                errors.push(format!("{code:?}: {message}"));
-            }
-            _ => {
-                applied += 1;
-            }
-        }
-    }
-    (applied, errors)
-}
-
-/// Execute `DaemonRequest::DesktopMode` against an explicit snapshot path and sub-request
-/// dispatcher so unit tests can verify partial-failure undo retention and night-light field
-/// preservation deterministically without touching host `~/.local/state`.
-pub(super) fn handle_desktop_mode_with_dispatch<F>(
-    rc_coord: &Rc<RefCell<ShellCoordinator>>,
-    action: &str,
-    snap_path: &std::path::Path,
-    persist_snapshot: bool,
-    dispatch_sub: F,
-) -> DaemonResponse
-where
-    F: FnMut(&Rc<RefCell<ShellCoordinator>>, DaemonRequest) -> DaemonResponse,
-{
-    let norm = action.trim().to_ascii_lowercase();
-    // Sync live enabled/kelvin while preserving schedule/start_hour/end_hour from `user_state`.
-    let (shell_snap, nl_state) = {
-        let g = rc_coord.borrow();
-        let mut nl = g.model.user_state.night_light;
-        nl.enabled = g.model.night_light_enabled;
-        nl.kelvin = g.model.night_light_kelvin.clamp(2500, 6500) as u16;
-        (g.model.snapshot.clone(), nl)
-    };
-
-    if norm == "undo" || norm == "restore" {
-        let saved = if persist_snapshot {
-            niridesk_sys::desktop_modes::load_desktop_mode_snapshot_from(snap_path)
-        } else {
-            None
-        };
-        if let Some(prev) = saved {
-            let target = prev.to_restore_target();
-            let sub_reqs = niridesk_sys::desktop_modes::plan_desktop_mode_requests(
-                &shell_snap,
-                Some(nl_state.enabled),
-                &target,
-            );
-            let (applied, errors) =
-                dispatch_desktop_mode_sub_requests(rc_coord, sub_reqs, dispatch_sub);
-            if !errors.is_empty() {
-                // Retain the undo snapshot on partial failure so the user does not lose their
-                // restore point and can retry once the failing subsystem recovers.
-                return DaemonResponse::Error {
-                    code: ErrorCode::InternalError,
-                    message: format!(
-                        "mode=undo partial_failure applied={applied} failed={}: {}",
-                        errors.len(),
-                        errors.join("; ")
-                    ),
-                };
-            }
-            // `plan_desktop_mode_requests` omits `kelvin` when restoring `night_light_enabled =
-            // false`, so restore the saved kelvin explicitly while keeping schedule metadata.
-            {
-                let restored_kelvin = prev.night_light_kelvin.clamp(2500, 6500);
-                let mut g = rc_coord.borrow_mut();
-                g.model.night_light_kelvin = u32::from(restored_kelvin);
-                g.model.user_state.night_light.kelvin = restored_kelvin;
-            }
-            if persist_snapshot
-                && let Err(err) =
-                    niridesk_sys::desktop_modes::clear_desktop_mode_snapshot_at(snap_path)
-            {
-                return DaemonResponse::Error {
-                    code: ErrorCode::InternalError,
-                    message: format!(
-                        "mode=undo applied={applied} snapshot_clear_failed: {err}"
-                    ),
-                };
-            }
-            let loc = rc_coord.borrow().model.locale();
-            rc_coord.borrow().present_desktop_mode_osd("undo", loc);
-            DaemonResponse::Ack {
-                message: format!("mode=undo applied={applied}"),
-            }
-        } else {
-            DaemonResponse::Ack {
-                message: "mode=none".to_string(),
-            }
-        }
-    } else if let Some(profile) =
-        niridesk_sys::desktop_modes::DesktopModeProfile::from_slug(&norm)
-    {
-        if persist_snapshot {
-            let existing = niridesk_sys::desktop_modes::load_desktop_mode_snapshot_from(snap_path);
-            let next_snap = niridesk_sys::desktop_modes::DesktopModeSnapshot::next_for_mode(
-                existing,
-                profile,
-                &shell_snap,
-                &nl_state,
-                None,
-            );
-            if let Err(err) =
-                niridesk_sys::desktop_modes::save_desktop_mode_snapshot_to(snap_path, &next_snap)
-            {
-                return DaemonResponse::Error {
-                    code: ErrorCode::InternalError,
-                    message: format!(
-                        "mode={} snapshot_save_failed: {err}",
-                        profile.as_slug()
-                    ),
-                };
-            }
-        }
-        // Keep `model.user_state.night_light` metadata intact while ensuring live values match.
-        rc_coord.borrow_mut().model.user_state.night_light = nl_state;
-
-        let target = profile.target_state();
-        let sub_reqs = niridesk_sys::desktop_modes::plan_desktop_mode_requests(
-            &shell_snap,
-            Some(nl_state.enabled),
-            &target,
-        );
-        let (applied, errors) =
-            dispatch_desktop_mode_sub_requests(rc_coord, sub_reqs, dispatch_sub);
-        if !errors.is_empty() {
-            return DaemonResponse::Error {
-                code: ErrorCode::InternalError,
-                message: format!(
-                    "mode={} partial_failure applied={applied} failed={}: {}",
-                    profile.as_slug(),
-                    errors.len(),
-                    errors.join("; ")
-                ),
-            };
-        }
-        let loc = rc_coord.borrow().model.locale();
-        rc_coord.borrow().present_desktop_mode_osd(profile.as_slug(), loc);
-        DaemonResponse::Ack {
-            message: format!("mode={} applied={applied}", profile.as_slug()),
-        }
-    } else {
-        DaemonResponse::Error {
-            code: ErrorCode::InvalidArgument,
-            message: format!(
-                "unknown desktop mode '{action}' (expected focus|gaming|presentation|eco|undo)"
-            ),
-        }
-    }
-}
-
-/// Execute all `MonkeyAction` introspection & stress actions against REAL GTK4 windows,
-/// `GtkCssProvider` hot-swaps, SQLite WAL stores, and `/proc/self` `ProcessHealth`.
-fn execute_monkey_probe(
-    rc_coord: &Rc<RefCell<ShellCoordinator>>,
-    action: MonkeyAction,
-    started: Instant,
-) -> DaemonResponse {
-    match action {
-        MonkeyAction::InspectTree => {
-            rc_coord.borrow_mut().flush_pending_ui_refreshes();
-        }
-        MonkeyAction::HealthMetrics => {
-            let mut deferred_unmaps: Vec<(&'static str, u64, gtk4::ApplicationWindow)> = Vec::new();
-            {
-                let mut guard = rc_coord.borrow_mut();
-                if guard.open_interactive.is_empty() {
-                    let candidates: [(&'static str, gtk4::ApplicationWindow); 8] = [
-                        ("niridesk-deck", guard.quick_deck.window.clone()),
-                        ("niridesk-island", guard.dynamic_island.window.clone()),
-                        ("niridesk-omniray", guard.omniray.window.clone()),
-                        ("niridesk-notifications", guard.notif_drawer.window.clone()),
-                        ("niridesk-ai", guard.ai_drawer.window.clone()),
-                        ("niridesk-power", guard.power.window.clone()),
-                        ("niridesk-polkit", guard.polkit.window.clone()),
-                        ("niridesk-passkey", guard.passkey.window.clone()),
-                    ];
-                    for (key, win) in candidates {
-                        // Never force `win.set_visible(false)` mid-frame (`GDK_FRAME_PREPARING` /
-                        // incomplete frame timings). If a deferred unmap is already scheduled for
-                        // this closed window, preserve it; otherwise retire through the shared
-                        // frame-clock-safe deferred unmap pipeline.
-                        if win.is_visible() && !guard.has_pending_unmap(key) {
-                            let seq = guard.prepare_retire_layer_surface(key, &win);
-                            deferred_unmaps.push((key, seq, win));
-                        }
-                    }
-                    if guard.has_pending_theme_housekeeping() {
-                        if let Some(timer) = guard.css_apply_timer.take() {
-                            timer.remove();
-                        }
-                        guard.flush_deferred_theme_housekeeping_sync();
-                    }
-                    super::cancel_and_flush_allocator_trim();
-                    // Also reclaim inactive, already-unmapped OSD/Toast surfaces so transient
-                    // `DesktopMode` or notification bursts never pin DMA-BUFs across health probes.
-                    let idle_transient_wins = [
-                        (!guard.osd.is_active(), guard.osd.window.clone()),
-                        (!guard.toast.is_active(), guard.toast.window.clone()),
-                    ];
-                    let mut reclaimed_any_gl = false;
-                    for (inactive, win) in idle_transient_wins {
-                        if inactive && !win.is_visible() && !win.is_mapped() && win.is_realized() {
-                            if let Some(ref mut mgr) = guard.blur_mgr {
-                                mgr.release_window_blur(win.upcast_ref());
-                            }
-                            if crate::wayland_bridge::window_uses_gl_renderer(&win) {
-                                reclaimed_any_gl = true;
-                            }
-                            WidgetExt::unrealize(&win);
-                        }
-                    }
-                    if reclaimed_any_gl {
-                        crate::wayland_bridge::schedule_gl_dmabuf_reclaim();
-                    }
-                }
-            }
-            if !deferred_unmaps.is_empty() {
-                ShellCoordinator::schedule_keyboard_mode_flush(rc_coord);
-                for (key, seq, win) in deferred_unmaps {
-                    ShellCoordinator::schedule_deferred_unmap_with_delay(
-                        rc_coord,
-                        key,
-                        seq,
-                        win,
-                        std::time::Duration::from_millis(16),
-                    );
-                }
-            }
-        }
-        MonkeyAction::RapidSurfaceToggle {
-            surface,
-            iterations,
-        } => {
-            for _ in 0..iterations {
-                let _ = ShellCoordinator::set_surface_visibility(
-                    rc_coord,
-                    &surface,
-                    SurfaceAction::Toggle,
-                    false,
-                );
-            }
-        }
-        MonkeyAction::SyntheticKey {
-            surface,
-            keyval,
-            modifiers,
-        } => {
-            rc_coord.borrow_mut().flush_pending_ui_refreshes();
-            let mut should_close = keyval == 0xff1b;
-            {
-                let guard = rc_coord.borrow();
-                match surface {
-                    ShellSurface::Launcher | ShellSurface::Clipboard if guard.is_omniray_open() => {
-                        should_close =
-                            guard
-                                .omniray
-                                .handle_synthetic_key(keyval, modifiers, &guard.model);
-                    }
-                    ShellSurface::Notifications if guard.is_notif_drawer_open() => {
-                        should_close = guard.notif_drawer.handle_synthetic_key(keyval);
-                    }
-                    ShellSurface::QuickDeck if guard.is_quick_deck_open() => {
-                        should_close = guard.quick_deck.handle_synthetic_key(keyval);
-                    }
-                    ShellSurface::DynamicIsland if guard.is_dynamic_island_open() => {
-                        should_close = guard.dynamic_island.handle_synthetic_key(keyval);
-                    }
-                    ShellSurface::AiDrawer if guard.is_ai_drawer_open() => {
-                        should_close = guard.ai_drawer.handle_synthetic_key(keyval, &guard.model);
-                    }
-                    ShellSurface::PowerMenu if guard.is_power_open() => {
-                        should_close = guard.power.handle_synthetic_key(keyval);
-                    }
-                    _ => {}
-                }
-            }
-            if should_close {
-                let _ = ShellCoordinator::set_surface_visibility(
-                    rc_coord,
-                    &surface,
-                    SurfaceAction::Close,
-                    false,
-                );
-            }
-        }
-        MonkeyAction::SyntheticPointer {
-            surface,
-            x: _,
-            y: _,
-            button: _,
-            scroll_dy,
-        } => {
-            rc_coord.borrow_mut().flush_pending_ui_refreshes();
-            if let Some(dy) = scroll_dy {
-                let guard = rc_coord.borrow();
-                match surface {
-                    ShellSurface::Launcher | ShellSurface::Clipboard => {
-                        guard.omniray.handle_synthetic_scroll(dy);
-                    }
-                    ShellSurface::Notifications => {
-                        guard.notif_drawer.handle_synthetic_scroll(dy);
-                    }
-                    ShellSurface::AiDrawer => {
-                        guard.ai_drawer.handle_synthetic_scroll(dy);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        MonkeyAction::NotificationFlood { count, urgency } => {
-            let norm_urgency = if urgency <= 2 { urgency } else { 1 };
-            {
-                let mut guard = rc_coord.borrow_mut();
-                let loc = guard.model.locale();
-                let capped = count.min(200);
-                for i in 0..capped {
-                    let ext_id = guard.model.next_notif_external_id;
-                    guard.model.next_notif_external_id =
-                        guard.model.next_notif_external_id.wrapping_add(1).max(1);
-                    let show_toast_for_last = i + 1 == capped;
-                    let (summary, body) = match loc {
-                        UiLocale::ZhCn => (
-                            format!("压力验证通知 #{i}"),
-                            "非抢占焦点通知队列验证".to_string(),
-                        ),
-                        UiLocale::EnUs => (
-                            format!("Flood probe notification #{i}"),
-                            "Non-focus-stealing notification queue verification".to_string(),
-                        ),
-                    };
-                    guard.ingest_notification(
-                        IncomingDbusNotification {
-                            app_name: "NiriDesk".to_string(),
-                            replaces_id: 0,
-                            sync_tag: None,
-                            app_icon: "dialog-information-symbolic".to_string(),
-                            summary,
-                            body,
-                            category: "test".to_string(),
-                            desktop_entry: String::new(),
-                            urgency: norm_urgency,
-                            actions: Vec::new(),
-                            expire_timeout_ms: 2500,
-                        },
-                        ext_id,
-                        show_toast_for_last,
-                    );
-                }
-            }
-            schedule_coalesced_ui_flush(rc_coord);
-        }
-        MonkeyAction::ClipboardInject { mime_type, payload } => {
-            rc_coord
-                .borrow_mut()
-                .ingest_clipboard_bytes(mime_type, payload);
-            schedule_coalesced_ui_flush(rc_coord);
-        }
-        MonkeyAction::ThemeCycleStep { preset_id, dark } => {
-            if let Err(message) = rc_coord
-                .borrow_mut()
-                .apply_theme_live(Some(&preset_id), Some(dark))
-            {
-                return DaemonResponse::Error {
-                    code: ErrorCode::InvalidArgument,
-                    message,
-                };
-            }
-            schedule_deferred_theme_housekeeping(rc_coord);
-        }
-    }
-
-    let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(0);
-    let report = rc_coord.borrow_mut().build_monkey_report(elapsed_us);
-    DaemonResponse::MonkeyReport(report)
 }

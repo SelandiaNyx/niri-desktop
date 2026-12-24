@@ -5,6 +5,17 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Phase 2 Modularization (Track 1 — Sub-Wave M18)
+- **Decomposed top 5 remaining `>1,075`-line monoliths into 22 cohesive files** (`mod.rs` `28–98` LoC, 21/22 leaves `<= 556` LoC, `request_handlers.rs` `652` LoC, `//!` identity headers throughout; zero API, widget, copy, CSS, or test loss; I13 `MediaTelemetrySection::drop` and all 4 `// SAFETY:` proofs in `stage_client/` preserved verbatim):
+  - `crates/niridesk-shell/src/surfaces/quick_deck/media_telemetry/` (4 files: `mod.rs` 98, `mpris_controls.rs` 556, `telemetry_and_sync.rs` 283, `waveform.rs` 244)
+  - `crates/niridesk-studio/src/domains/performance_gaming/io_monitor/` (5 files: `mod.rs` 28, `formatters.rs` 102, `card.rs` 500, `badges_and_waveform.rs` 422, `tests.rs` 92)
+  - `crates/niridesk-shell/src/daemon/ipc_dispatch/` (4 files: `mod.rs` 30, `request_handlers.rs` 652, `desktop_modes.rs` 215, `monkey_probe.rs` 246)
+  - `crates/niridesk-sys/src/wallpaper_engine/stage_client/` (5 files: `mod.rs` 39, `helpers.rs` 157, `client.rs` 303, `session.rs` 328, `session_spawn.rs` 312)
+  - `crates/niridesk-shell/src/surfaces/rail/tests/` (4 files: `mod.rs` 32, `layout_and_scroll.rs` 213, `pills_and_reflow.rs` 414, `focus_and_configurable.rs` 455)
+- Remaining `>1,000`-line `.rs` files in `crates/` (`LC_ALL=C`) reduced from **17** to **12**.
+- **Doc sync**: Updated references across `docs/FILE_MAP.md`, `docs/ARCHITECTURE.md`, `README.md`, `VALIDATION.md`, `HANDOVER.md`, and `CHANGELOG.md`.
+- **Verified**: `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings, 3.58s), full 9-binary release build (exit 0, 2m 34s), `./check.sh --config && ./check.sh --tests` exit 0 (**`1,042` Rust files / `888` prod files / `137` `unsafe` files audited with 0 missing proofs**, **`SUITES=39 TOTAL_PASSED=1106 TOTAL_FAILED=0 TOTAL_IGNORED=0`**, **8/8 `--self-test` green**, `niridesk-stage` **10/10** with `0` forbidden libs, `niridesk-capture` **8/8**, `niridesk-rgb` **7/7**, `niridesk-studio`: `max_domain_min_w=706 <= 728`, `widgets=23,205`, `zh/en=11,780`, `jump_cards_audited=111`, `css_validated=152`). 240 Hz isolated headless Chaos Monkey: **`CAIRO_SOLO` `ACTUAL_MRC=0`** (`"passed": true`, `"failures": []`, 5/5 stages, `p50=200 us`, `p95=4,953 us`, `p99=14,912 us`, `max=29,963 us`, `rss_delta_kib=6,332`, `fd_delta=0`, `wayland_keyboard_gate_verified=true`, `gtk_warnings=[]`, **`SHELL_ISSUES=0`**, **`NIRI_ISSUES=0`**) and default **`VULKAN_FIRST` `ACTUAL_MRC=0`** (`"passed": true`, `"failures": []`, 5/5 stages, `p50=168 us`, `p95=4,728 us`, `p99=9,030 us`, `max=13,908 us`, `rss_delta_kib=4,196`, `fd_delta=0`, `wayland_keyboard_gate_verified=true`, `gtk_warnings=[]`, **`SHELL_ISSUES=0`**, **`NIRI_ISSUES=0`**).
+
 ### Self-Test Private `0o700` Isolation & MediaTelemetry `Drop` Cleanup (Track 3 — Sub-Wave I13)
 - **`crates/niridesk-greeter/src/main.rs`**: Isolated `--self-test` `mock_sock` and `preview.png` inside a unique `0o700` RAII subdir under `fs_safe::private_runtime_or_temp_dir("greeter-selftest")`, and migrated preview PNG verification read to `32 MiB` `O_NOFOLLOW` `fs_safe::read_bytes_bounded_strict`.
 - **`crates/niridesk-stage/src/self_test.rs`**: Replaced bare `make_temp_dir` with RAII `SelfTestTempDir` (owner/`0o077`-checked `$XDG_RUNTIME_DIR` fallback to `temp_dir`, `AtomicU64` + `0o700`, automatic `remove_dir_all` on drop; +1 unit test `self_test_temp_dir_uses_private_0700_mode_and_cleans_up_on_drop`).

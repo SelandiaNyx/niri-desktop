@@ -54,7 +54,7 @@ NiriDesk/
 │   ├── niridesk-sys/      # 全系统后端中枢：
 │   │   └── src/
 │   │       ├── system_ops/       # 模块化 7 子模块：kdl_and_prefs / notification_rules / gaming_and_affinity / storage_and_packages / config_manager (含 5 项隔离 drop-in) / health_audit (深化 Layer 6/7) / keyring_audit (6 态密钥环解锁诊断与独立 PAM 自动解锁修复)
-│   │       ├── wallpaper_engine/ # 模块化 9 核心单元 + tests/*：mod / state/ / scanner/ / scene_props / policies / shuffle_bag / stage_client / wallpaperd_client / controller
+│   │       ├── wallpaper_engine/ # 模块化 9 核心单元 + tests/*：mod / state/ / scanner/ / scene_props / policies / shuffle_bag / stage_client/ / wallpaperd_client / controller
 │   │       ├── apps_and_store/   # 模块化 17 模块：desktop_scanner / frecency_rank / launch_spec / omniray_colors / omniray_dev/ / omniray_eval / omniray_emoji / omniray_snippets / state_store / tests/*
 │   │       ├── app_store_and_netsec/ # 模块化 6 子模块：catalog_store (77 款精选原名商店) / repo_upgrade / firewall_ports / account_greeter / mod / tests
 │   │       ├── os_convergence/   # All-in-One OS 底层收敛：snapper_coredump / users_biometrics_locale / firmware_usb_trust / media_privacy / cups_printers / wakeup_sources / accessibility / power_endurance / rail_layout/ / oobe
@@ -200,7 +200,7 @@ NiriDesk/
 ## 6. 验证与 5 阶段 Chaos Monkey 自动化压测
 
 ```bash
-./check.sh --config   # 校验 niri/config.kdl（含无本地文件全新克隆）& preview.kdl & workspaces.kdl & niri-greeter.kdl、FileChooser=gtk;、5/5 悬浮岛规则对等、155 条键位去重、1,025 个 src .rs (875 prod / 136 unsafe 0 缺失 // SAFETY:) / 0 Python、19 脚本 shellcheck 零警告、hostile-path systemd-analyze 及无损脚本自检矩阵
+./check.sh --config   # 校验 niri/config.kdl（含无本地文件全新克隆）& preview.kdl & workspaces.kdl & niri-greeter.kdl、FileChooser=gtk;、5/5 悬浮岛规则对等、155 条键位去重、1,042 个 src .rs (888 prod / 137 unsafe 0 缺失 // SAFETY:) / 0 Python、19 脚本 shellcheck 零警告、hostile-path systemd-analyze 及无损脚本自检矩阵
 ./check.sh --tests    # cargo clippy -D warnings + 14-crate 全工作区 39 套件测试 + 全部 8 个原生组件 --self-test（含 niridesk-stage 10/10 与 niridesk-studio 19 预设/109 唯一卡片/111 跳转锚点）
 ./check.sh            # 全量配置 + 编译测试 + 26 项核心运行 CLI 工具与 12 个官方运行包 + 当前活跃 Niri 会话健康检查
 ```
