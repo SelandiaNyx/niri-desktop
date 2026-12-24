@@ -4,8 +4,8 @@
 //! Decomposed into cohesive leaf modules:
 //! - `helpers`: shared `FlatpakSandboxState`, count/scope formatters, search filter, and
 //!   permission metadata/accessors.
-//! - `inspector`: selected-app summary header, launch/reset/uninstall actions, raw override
-//!   expander, and 10 Flatseal-style sandbox permission toggles.
+//! - `inspector/`: selected-app summary header, launch/reset/uninstall actions (`header_actions`),
+//!   raw override expander, and 10 Flatseal-style sandbox permission toggles (`permissions_grid`).
 //! - `app_list`: async permission loader, searchable Flatpak application list, and full report
 //!   renderer (`render_all`).
 //! - `card_build`: card shell assembly, initial non-blocking probe, `Refresh`, and `Update All`.

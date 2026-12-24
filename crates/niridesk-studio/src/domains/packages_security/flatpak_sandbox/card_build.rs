@@ -104,9 +104,13 @@ pub(in crate::domains::packages_security) fn build_flatpak_sandbox_card(
     {
         let lp_clear = Rc::clone(&state.load_permissions_fn);
         let ra_clear = Rc::clone(&state.render_all_fn);
+        let ih_clear = Rc::clone(&state.inspector_host);
+        let lh_clear = Rc::clone(&state.list_host);
         card.connect_destroy(move |_| {
             lp_clear.borrow_mut().take();
             ra_clear.borrow_mut().take();
+            *ih_clear.borrow_mut() = None;
+            *lh_clear.borrow_mut() = None;
         });
     }
 

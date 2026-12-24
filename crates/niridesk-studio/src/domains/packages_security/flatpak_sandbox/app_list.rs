@@ -86,11 +86,11 @@ pub(super) fn build_render_list(
     let query_ref = Rc::clone(&state.filter_query);
     let list_slot = Rc::clone(&state.list_host);
     let load_fn = Rc::clone(load_permissions);
-    let sel_btn_map: Rc<RefCell<Vec<(String, FlatpakScope, gtk4::Button)>>> =
-        Rc::new(RefCell::new(Vec::new()));
+    type SelBtnMap = Rc<RefCell<Vec<(String, FlatpakScope, glib::WeakRef<gtk4::Button>)>>>;
+    let sel_btn_map: SelBtnMap = Rc::new(RefCell::new(Vec::new()));
 
     Rc::new(move || {
-        let Some(list_box) = list_slot.borrow().clone() else {
+        let Some(list_box) = list_slot.borrow().as_ref().and_then(glib::WeakRef::upgrade) else {
             return;
         };
         clear_box_children(&list_box);
@@ -158,7 +158,7 @@ pub(super) fn build_render_list(
 
             sel_btn_map
                 .borrow_mut()
-                .push((app.app_id.clone(), app.scope, btn.clone()));
+                .push((app.app_id.clone(), app.scope, btn.downgrade()));
 
             let target_id = app.app_id.clone();
             let target_scope = app.scope;
@@ -167,11 +167,13 @@ pub(super) fn build_render_list(
             let map_c = Rc::clone(&sel_btn_map);
             btn.connect_clicked(move |_| {
                 *sel_c.borrow_mut() = Some((target_id.clone(), target_scope));
-                for (id, sc, b) in map_c.borrow().iter() {
-                    if *id == target_id && *sc == target_scope {
-                        b.add_css_class("selected");
-                    } else {
-                        b.remove_css_class("selected");
+                for (id, sc, b_weak) in map_c.borrow().iter() {
+                    if let Some(b) = b_weak.upgrade() {
+                        if *id == target_id && *sc == target_scope {
+                            b.add_css_class("selected");
+                        } else {
+                            b.remove_css_class("selected");
+                        }
                     }
                 }
                 load_c(target_id.clone());
@@ -194,6 +196,7 @@ pub(super) fn build_render_all(
     let rep_ref = Rc::clone(&state.report_state);
     let probed_ref = Rc::clone(&state.probed_once);
     let sel_ref = Rc::clone(&state.selected_app);
+    let perms_ref = Rc::clone(&state.selected_perms);
     let query_ref = Rc::clone(&state.filter_query);
     let busy_ref = Rc::clone(&state.busy_flag);
     let badge_w = state.count_badge.downgrade();
@@ -353,7 +356,14 @@ pub(super) fn build_render_all(
             return;
         }
 
-        // Ensure valid selection
+        // Ensure valid selection after uninstalls or external removals on Refresh
+        let sel_still_exists = sel_ref.borrow().as_ref().is_some_and(|(id, sc)| {
+            rep.apps.iter().any(|a| &a.app_id == id && a.scope == *sc)
+        });
+        if !sel_still_exists {
+            *sel_ref.borrow_mut() = None;
+            *perms_ref.borrow_mut() = None;
+        }
         if sel_ref.borrow().is_none()
             && let Some(first) = rep.apps.first()
         {
@@ -390,8 +400,8 @@ pub(super) fn build_render_all(
         let right_col = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
         right_col.set_hexpand(true);
 
-        *list_slot.borrow_mut() = Some(list_box);
-        *insp_slot.borrow_mut() = Some(right_col.clone());
+        *list_slot.borrow_mut() = Some(list_box.downgrade());
+        *insp_slot.borrow_mut() = Some(right_col.downgrade());
 
         {
             let q_ref = Rc::clone(&query_ref);

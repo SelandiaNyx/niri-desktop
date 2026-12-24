@@ -455,3 +455,155 @@ Server = https://mirror.hetzner.de/archlinux/$repo/os/$arch
 
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn bundle_import_rejects_symlink_archive_via_nofollow() {
+        let tmp = unique_tmp_dir("bundle-symlink");
+        let dst_roots = PortableBundleRoots {
+            niri_dir: tmp.join("dst/niri"),
+            xdg_config_dir: tmp.join("dst/config"),
+            state_dir: tmp.join("dst/state"),
+            backups_root: tmp.join("dst/state/config-backups"),
+        };
+        let real_tar = tmp.join("real.tar.gz");
+        {
+            let f = fs::File::create(&real_tar).unwrap();
+            let gz = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+            let mut builder = tar::Builder::new(gz);
+            let data = b"{\"preset_id\":\"ok\"}";
+            let manifest = PortableBundleManifest {
+                format_version: BUNDLE_FORMAT_VERSION,
+                created_at_ms: current_unix_ms(),
+                niridesk_version: "0.1.0".into(),
+                files: vec![PortableBundleFileMeta {
+                    archive_path: "state/appearance.json".into(),
+                    category: PortableFileCategory::NiriDeskState,
+                    byte_len: data.len() as u64,
+                    sha256: sha256_hex(data),
+                }],
+                excluded_note: String::new(),
+            };
+            let m_bytes = serde_json::to_vec(&manifest).unwrap();
+            for (rel, body) in [
+                (BUNDLE_MANIFEST_FILENAME, m_bytes.as_slice()),
+                ("state/appearance.json", data.as_slice()),
+            ] {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(body.len() as u64);
+                hdr.set_mode(0o600);
+                hdr.set_cksum();
+                builder.append_data(&mut hdr, rel, body).unwrap();
+            }
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        let link_tar = tmp.join("link.tar.gz");
+        std::os::unix::fs::symlink(&real_tar, &link_tar).unwrap();
+
+        let err = preview_portable_bundle_in(&dst_roots, &link_tar)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SystemOpsError::PermissionDenied(_)),
+            "expected PermissionDenied for symlink archive, got {err:?}"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn bundle_import_rejects_duplicate_manifest_entries_and_curdir_paths() {
+        assert!(normalize_bundle_entry_path("niri/./config.kdl", false).is_err());
+        assert!(normalize_bundle_entry_path("././niri/config.kdl", false).is_err());
+        assert_eq!(
+            normalize_bundle_entry_path("./niri/config.kdl", false).unwrap(),
+            "niri/config.kdl"
+        );
+
+        let tmp = unique_tmp_dir("bundle-dup-manifest");
+        let dst_roots = PortableBundleRoots {
+            niri_dir: tmp.join("dst/niri"),
+            xdg_config_dir: tmp.join("dst/config"),
+            state_dir: tmp.join("dst/state"),
+            backups_root: tmp.join("dst/state/config-backups"),
+        };
+        let dup_tar = tmp.join("dup.tar.gz");
+        {
+            let f = fs::File::create(&dup_tar).unwrap();
+            let gz = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+            let mut builder = tar::Builder::new(gz);
+            let data = b"{\"preset_id\":\"ok\"}";
+            let good_sha = sha256_hex(data);
+            let manifest = PortableBundleManifest {
+                format_version: BUNDLE_FORMAT_VERSION,
+                created_at_ms: current_unix_ms(),
+                niridesk_version: "0.1.0".into(),
+                files: vec![
+                    PortableBundleFileMeta {
+                        archive_path: "state/appearance.json".into(),
+                        category: PortableFileCategory::NiriDeskState,
+                        byte_len: data.len() as u64,
+                        sha256: "0000".repeat(16),
+                    },
+                    PortableBundleFileMeta {
+                        archive_path: "state/appearance.json".into(),
+                        category: PortableFileCategory::NiriDeskState,
+                        byte_len: data.len() as u64,
+                        sha256: good_sha,
+                    },
+                ],
+                excluded_note: String::new(),
+            };
+            let m_bytes = serde_json::to_vec(&manifest).unwrap();
+            for (rel, body) in [
+                (BUNDLE_MANIFEST_FILENAME, m_bytes.as_slice()),
+                ("state/appearance.json", data.as_slice()),
+            ] {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(body.len() as u64);
+                hdr.set_mode(0o600);
+                hdr.set_cksum();
+                builder.append_data(&mut hdr, rel, body).unwrap();
+            }
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+
+        let err = preview_portable_bundle_in(&dst_roots, &dup_tar)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SystemOpsError::Validation(ref msg) if msg.contains("duplicate manifest entry")),
+            "expected duplicate manifest Validation error, got {err:?}"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn bundle_import_rejects_gzip_bomb_before_unbounded_decompression() {
+        use std::io::Write;
+
+        let tmp = unique_tmp_dir("bundle-gzip-bomb");
+        let dst_roots = PortableBundleRoots {
+            niri_dir: tmp.join("dst/niri"),
+            xdg_config_dir: tmp.join("dst/config"),
+            state_dir: tmp.join("dst/state"),
+            backups_root: tmp.join("dst/state/config-backups"),
+        };
+        let bomb_tar = tmp.join("bomb.tar.gz");
+        {
+            let f = fs::File::create(&bomb_tar).unwrap();
+            let mut gz = flate2::write::GzEncoder::new(f, flate2::Compression::fast());
+            let chunk = vec![0_u8; 1024 * 1024];
+            for _ in 0..38 {
+                gz.write_all(&chunk).unwrap();
+            }
+            gz.finish().unwrap();
+        }
+
+        let err = preview_portable_bundle_in(&dst_roots, &bomb_tar)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SystemOpsError::Validation(_)),
+            "expected Validation error for gzip bomb, got {err:?}"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
