@@ -50,7 +50,7 @@ pub(super) fn append_factory_reset_section(
 
     {
         let rt = runtime.clone();
-        let status_w = snap_status_lbl.clone();
+        let status_w = snap_status_lbl.downgrade();
         let state_ref = Rc::clone(snaps_state);
         let rebuild_c = Rc::clone(rebuild_snaps_fn);
         let busy_f = Rc::clone(op_busy);
@@ -61,7 +61,7 @@ pub(super) fn append_factory_reset_section(
             if rt.read_only_mode || busy_f.get() {
                 return;
             }
-            let btn_action = btn_clicked.clone();
+            let btn_w = btn_clicked.downgrade();
             let rt_c = rt.clone();
             let st_done = status_w.clone();
             let list_done = Rc::clone(&state_ref);
@@ -85,8 +85,12 @@ pub(super) fn append_factory_reset_section(
                     }
                     busy_run.set(true);
                     rb_done();
-                    btn_action.set_label(tr(loc, "重置中…", "Resetting…"));
-                    st_done.remove_css_class("error");
+                    if let Some(btn_action) = btn_w.upgrade() {
+                        btn_action.set_label(tr(loc, "重置中…", "Resetting…"));
+                    }
+                    if let Some(st) = st_done.upgrade() {
+                        st.remove_css_class("error");
+                    }
                     let niri_dir = rt_c
                         .niri_root_config
                         .parent()
@@ -96,7 +100,7 @@ pub(super) fn append_factory_reset_section(
                     let mgr = rt_c.snapshot_mgr.clone();
                     let niri_c = rt_c.niri.clone();
                     let rt_done = rt_c.clone();
-                    let btn_done = btn_action.clone();
+                    let btn_done_w = btn_w.clone();
                     let st_cb = st_done.clone();
                     let busy_cb = Rc::clone(&busy_run);
                     let coord_cb = coord_done.clone();
@@ -149,11 +153,13 @@ pub(super) fn append_factory_reset_section(
                         },
                         move |(res, reload_err, snaps_opt, disk_state, app_file, lang_file)| {
                             busy_cb.set(false);
-                            btn_done.set_label(tr(
-                                loc,
-                                "恢复出厂默认设置",
-                                "Restore Factory Defaults",
-                            ));
+                            if let Some(btn_done) = btn_done_w.upgrade() {
+                                btn_done.set_label(tr(
+                                    loc,
+                                    "恢复出厂默认设置",
+                                    "Restore Factory Defaults",
+                                ));
+                            }
                             match res {
                                 Ok(outcome) => {
                                     if let Some(snaps) = snaps_opt {
@@ -195,11 +201,6 @@ pub(super) fn append_factory_reset_section(
 
                                     let suffix =
                                         format_reload_warning_suffix(reload_err.as_deref(), loc);
-                                    if reload_err.is_some() {
-                                        st_cb.add_css_class("error");
-                                    } else {
-                                        st_cb.remove_css_class("error");
-                                    }
                                     let msg = if loc.is_zh() {
                                         format!(
                                             "已事务级恢复 {} 份默认配置，并完好保留 {} 份显示器与硬件防护文件{suffix}。",
@@ -213,12 +214,18 @@ pub(super) fn append_factory_reset_section(
                                             outcome.preserved_guards.len()
                                         )
                                     };
-                                    st_cb.set_text(&msg);
+                                    if let Some(st) = st_cb.upgrade() {
+                                        if reload_err.is_some() {
+                                            st.add_css_class("error");
+                                        } else {
+                                            st.remove_css_class("error");
+                                        }
+                                        st.set_text(&msg);
+                                    }
                                     coord_cb.toast(&msg);
                                 }
                                 Err(err) => {
                                     rb_done();
-                                    st_cb.add_css_class("error");
                                     let msg = match loc {
                                         UiLocale::ZhCn => {
                                             format!("恢复出厂默认失败（已尝试原子回滚）：{err}")
@@ -227,7 +234,10 @@ pub(super) fn append_factory_reset_section(
                                             format!("Factory reset failed (rolled back): {err}")
                                         }
                                     };
-                                    st_cb.set_text(&msg);
+                                    if let Some(st) = st_cb.upgrade() {
+                                        st.add_css_class("error");
+                                        st.set_text(&msg);
+                                    }
                                     coord_cb.toast(&msg);
                                 }
                             }
