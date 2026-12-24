@@ -4,8 +4,9 @@
 //! ## What This Module Owns
 //! - [`MainLoopIpcCall`]: correlated request + `oneshot` reply channel sent from Tokio IPC tasks
 //!   onto the GTK4 main loop.
-//! - `request_handlers`: handles every [`DaemonRequest`] variant and records microsecond dispatch
-//!   latency into `model.last_dispatch_latency_us`.
+//! - `request_handlers/`: handles every [`DaemonRequest`] variant (split into surfaces/shell,
+//!   media/perf/theme, and clock/cast/workspace submodules with shared boundary validators) and
+//!   records microsecond dispatch latency into `model.last_dispatch_latency_us`.
 //! - `desktop_modes`: compound `DesktopMode` profile switching, undo snapshot retention, and
 //!   sub-OSD suppression guard.
 //! - `monkey_probe`: handles every [`MonkeyAction`] stress/introspection operation against live

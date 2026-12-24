@@ -3,7 +3,7 @@
 //! - **What this file owns**: `ScoredDesktopApp`, `rank_desktop_apps`, and `fuzzy_field_score`
 //!   (exact, prefix, word-boundary substring, and contiguous-streak subsequence scoring weighted
 //!   across localized names, binary basename, desktop ID, keywords, and comments).
-//! - **Explicitly does NOT own**: `.desktop` scanning (`desktop_scanner.rs`), SQLite `app_frecency`
+//! - **Explicitly does NOT own**: `.desktop` scanning (`desktop_scanner/`), SQLite `app_frecency`
 //!   storage (`db.rs`), or process launching (`launch_spec.rs`).
 //! - **Stability invariants**: Pure deterministic scoring with total tie-break on `name_en` and
 //!   bounded result truncation (`limit`); never mutates frecency state or performs I/O.

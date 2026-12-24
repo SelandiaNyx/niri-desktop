@@ -1,6 +1,6 @@
 //! Spatial Glass v2 5-island (`FloatingIslands`) & `UnifiedSpine` optical rail layout across all 4 edges.
 //!
-//! Coordinates `types`, `builder`, `islands_nav_center`, and `islands_telem_end`.
+//! Coordinates `types`, `builder`, `islands_nav_center/`, and `islands_telem_end`.
 //! Pure geometry/draw-list computation: zero Wayland or OpenGL calls.
 
 mod builder;

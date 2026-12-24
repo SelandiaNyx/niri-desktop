@@ -2,7 +2,7 @@
 //! and Saved NetworkManager Profiles (`"net-profiles"`).
 //!
 //! - **Owns**:
-//!   1. Card `"net-wifi"` (`wifi_card.rs` + `wifi_actions.rs` + `list_builders.rs`).
+//!   1. Card `"net-wifi"` (`wifi_card/` + `wifi_actions.rs` + `list_builders.rs`).
 //!   2. Card `"net-profiles"` (`saved_profiles.rs`).
 //!   3. Shared pure formatters and NM state fetch helper (`helpers.rs`).
 //! - **Does NOT own**: WireGuard/VPN tunnels, system proxy, or `/etc/hosts` (`vpn_proxy_hosts/`),

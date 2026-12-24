@@ -3,9 +3,10 @@
 //! and read-only `$XDG_STATE_HOME` legacy state loader/migrator for `niridesk-sys`.
 //!
 //! Decomposed into cohesive, fault-isolated submodules under `crates/niridesk-sys/src/apps_and_store/`:
-//! - `desktop_scanner`: XDG + Flatpak `.desktop` directory discovery, symlink-loop-safe bounded
-//!   file scanning (`256 KiB`), Freedesktop INI parsing (`TryExec`, `OnlyShowIn`, `NotShowIn`,
-//!   `zh_CN`/`zh` localization), and `Exec=` field-code tokenization.
+//! - `desktop_scanner/`: XDG + Flatpak `.desktop` directory discovery, symlink-loop-safe bounded
+//!   file scanning (`256 KiB`, `O_NONBLOCK` + fd metadata), Freedesktop INI parsing (`TryExec`,
+//!   `OnlyShowIn`, `NotShowIn`, `zh_CN`/`zh` localization, Bidi sanitization), and `Exec=` field-code
+//!   tokenization.
 //! - `frecency_rank`: Bilingual (`zh_CN` + `en_US`) subsequence/word-boundary fuzzy matcher
 //!   combined with SQLite time-decayed `AppFrecency` scoring.
 //! - `launch_spec`: Dynamic multi-vendor DRM GPU offload env resolver (`NVIDIA` PRIME vs
