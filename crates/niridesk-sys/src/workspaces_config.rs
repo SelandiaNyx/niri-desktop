@@ -257,8 +257,10 @@ pub fn parse_named_workspaces_from_kdl(src: &str) -> Vec<NamedWorkspaceSpec> {
                     brace_depth = brace_depth.saturating_sub(1);
                 }
             }
-            if brace_depth == 0 {
-                out.push(current.take().expect("checked Some"));
+            if brace_depth == 0
+                && let Some(done) = current.take()
+            {
+                out.push(done);
             }
             continue;
         }

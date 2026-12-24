@@ -128,6 +128,7 @@ impl OffscreenTarget {
     /// # Safety
     /// Requires the owning GLES context to be current on this thread.
     unsafe fn destroy(&mut self) {
+        // SAFETY: Caller guarantees the owning GLES context is current on this thread.
         unsafe {
             if self.fbo != 0 {
                 glDeleteFramebuffers(1, &self.fbo);
@@ -237,6 +238,7 @@ impl StageGpuPipeline {
     /// # Safety
     /// A valid EGL/GLES 3.0+ context must be current on the calling thread.
     pub unsafe fn new() -> Result<Self, String> {
+        // SAFETY: Caller guarantees a valid EGL/GLES 3.0+ context is current on this thread.
         unsafe { Self::new_for_role(StageRole::Full) }
     }
 
@@ -249,56 +251,83 @@ impl StageGpuPipeline {
     /// # Safety
     /// A valid EGL/GLES 3.0+ context must be current on the calling thread.
     pub unsafe fn new_for_role(role: StageRole) -> Result<Self, String> {
+        // SAFETY: Caller guarantees a valid current GLES 3.0+ context; partial allocations are
+        // released through `cleanup_partial_init` on every error path.
         let wallpaper_prog =
             unsafe { link_program(FULLSCREEN_QUAD_VS, WALLPAPER_COVER_FS, "wallpaper_cover")? };
+        // SAFETY: Valid current GLES context.
         let blur_down_prog = match unsafe {
             link_program(FULLSCREEN_QUAD_VS, DUAL_KAWASE_DOWN_FS, "dual_kawase_down")
         } {
             Ok(p) => p,
             Err(err) => {
-                unsafe { glDeleteProgram(wallpaper_prog) };
+                // SAFETY: Releasing shader program created earlier in this function.
+                unsafe { cleanup_partial_init(&[wallpaper_prog], 0, 0, 0, &[0; PBO_SLOTS], None) };
                 return Err(err);
             }
         };
+        // SAFETY: Valid current GLES context.
         let blur_up_prog = match unsafe {
             link_program(FULLSCREEN_QUAD_VS, DUAL_KAWASE_UP_FS, "dual_kawase_up")
         } {
             Ok(p) => p,
             Err(err) => {
+                // SAFETY: Releasing shader programs created earlier in this function.
                 unsafe {
-                    glDeleteProgram(wallpaper_prog);
-                    glDeleteProgram(blur_down_prog);
+                    cleanup_partial_init(
+                        &[wallpaper_prog, blur_down_prog],
+                        0,
+                        0,
+                        0,
+                        &[0; PBO_SLOTS],
+                        None,
+                    );
                 }
                 return Err(err);
             }
         };
 
         let (rail_prog, rail_locs) = if role == StageRole::Full {
+            // SAFETY: Valid current GLES context.
             let prog = match unsafe {
                 link_program(FULLSCREEN_QUAD_VS, RAIL_OPTICAL_STAGE_FS, "rail_optical")
             } {
                 Ok(p) => p,
                 Err(err) => {
+                    // SAFETY: Releasing shader programs created earlier in this function.
                     unsafe {
-                        glDeleteProgram(wallpaper_prog);
-                        glDeleteProgram(blur_down_prog);
-                        glDeleteProgram(blur_up_prog);
+                        cleanup_partial_init(
+                            &[wallpaper_prog, blur_down_prog, blur_up_prog],
+                            0,
+                            0,
+                            0,
+                            &[0; PBO_SLOTS],
+                            None,
+                        );
                     }
                     return Err(err);
                 }
             };
             // Bind `ThemeUniformBlock` explicitly to std140 binding point `0`.
+            // SAFETY: `prog` is a valid linked program in the current GLES context.
             let ubo_idx = unsafe { glGetUniformBlockIndex(prog, c"ThemeUniformBlock".as_ptr()) };
             if ubo_idx == GL_INVALID_INDEX {
+                // SAFETY: Releasing shader programs created earlier in this function.
                 unsafe {
-                    glDeleteProgram(wallpaper_prog);
-                    glDeleteProgram(blur_down_prog);
-                    glDeleteProgram(blur_up_prog);
-                    glDeleteProgram(prog);
+                    cleanup_partial_init(
+                        &[wallpaper_prog, blur_down_prog, blur_up_prog, prog],
+                        0,
+                        0,
+                        0,
+                        &[0; PBO_SLOTS],
+                        None,
+                    );
                 }
                 return Err("ThemeUniformBlock missing in rail_optical shader".to_string());
             }
+            // SAFETY: `prog` and `ubo_idx` are valid; binding slot `0` matches `std140` layout.
             unsafe { glUniformBlockBinding(prog, ubo_idx, 0) };
+            // SAFETY: `prog` is linked and valid; static NUL-terminated uniform names.
             let locs = unsafe {
                 let mut u_pills = uniform_loc(prog, c"u_pills");
                 if u_pills < 0 {
@@ -323,33 +352,32 @@ impl StageGpuPipeline {
             (0, None)
         };
 
-        let wallpaper_locs = unsafe {
-            WallpaperLocs {
-                u_tex: uniform_loc(wallpaper_prog, c"u_tex"),
-                u_blur_tex: uniform_loc(wallpaper_prog, c"u_blur_tex"),
-                u_img_size: uniform_loc(wallpaper_prog, c"u_img_size"),
-                u_view_size: uniform_loc(wallpaper_prog, c"u_view_size"),
-                u_fit_mode: uniform_loc(wallpaper_prog, c"u_fit_mode"),
-                u_align: uniform_loc(wallpaper_prog, c"u_align"),
-                u_zoom: uniform_loc(wallpaper_prog, c"u_zoom"),
-                u_bg_color: uniform_loc(wallpaper_prog, c"u_bg_color"),
-                u_blur_backdrop: uniform_loc(wallpaper_prog, c"u_blur_backdrop"),
-                u_flip_y: uniform_loc(wallpaper_prog, c"u_flip_y"),
-            }
-        };
-        let blur_down_locs = unsafe {
-            BlurLocs {
-                u_tex: uniform_loc(blur_down_prog, c"u_tex"),
-                u_halfpixel: uniform_loc(blur_down_prog, c"u_halfpixel"),
-                u_offset: uniform_loc(blur_down_prog, c"u_offset"),
-            }
-        };
-        let blur_up_locs = unsafe {
-            BlurLocs {
-                u_tex: uniform_loc(blur_up_prog, c"u_tex"),
-                u_halfpixel: uniform_loc(blur_up_prog, c"u_halfpixel"),
-                u_offset: uniform_loc(blur_up_prog, c"u_offset"),
-            }
+        // SAFETY: Programs are linked and valid in the current GLES context; static NUL-terminated names.
+        let (wallpaper_locs, blur_down_locs, blur_up_locs) = unsafe {
+            (
+                WallpaperLocs {
+                    u_tex: uniform_loc(wallpaper_prog, c"u_tex"),
+                    u_blur_tex: uniform_loc(wallpaper_prog, c"u_blur_tex"),
+                    u_img_size: uniform_loc(wallpaper_prog, c"u_img_size"),
+                    u_view_size: uniform_loc(wallpaper_prog, c"u_view_size"),
+                    u_fit_mode: uniform_loc(wallpaper_prog, c"u_fit_mode"),
+                    u_align: uniform_loc(wallpaper_prog, c"u_align"),
+                    u_zoom: uniform_loc(wallpaper_prog, c"u_zoom"),
+                    u_bg_color: uniform_loc(wallpaper_prog, c"u_bg_color"),
+                    u_blur_backdrop: uniform_loc(wallpaper_prog, c"u_blur_backdrop"),
+                    u_flip_y: uniform_loc(wallpaper_prog, c"u_flip_y"),
+                },
+                BlurLocs {
+                    u_tex: uniform_loc(blur_down_prog, c"u_tex"),
+                    u_halfpixel: uniform_loc(blur_down_prog, c"u_halfpixel"),
+                    u_offset: uniform_loc(blur_down_prog, c"u_offset"),
+                },
+                BlurLocs {
+                    u_tex: uniform_loc(blur_up_prog, c"u_tex"),
+                    u_halfpixel: uniform_loc(blur_up_prog, c"u_halfpixel"),
+                    u_offset: uniform_loc(blur_up_prog, c"u_offset"),
+                },
+            )
         };
 
         let mut vao: GLuint = 0;
@@ -409,16 +437,51 @@ impl StageGpuPipeline {
             );
         }
 
-        let color_field_fbo =
-            unsafe { OffscreenTarget::new(SAMPLE_WIDTH as i32, SAMPLE_HEIGHT as i32) }?;
+        // SAFETY: Valid current GLES context; release all prior handles if FBO creation fails.
+        let mut color_field_fbo =
+            match unsafe { OffscreenTarget::new(SAMPLE_WIDTH as i32, SAMPLE_HEIGHT as i32) } {
+                Ok(fbo) => fbo,
+                Err(err) => {
+                    // SAFETY: Releasing every partially initialized handle in this current context.
+                    unsafe {
+                        cleanup_partial_init(
+                            &[wallpaper_prog, blur_down_prog, blur_up_prog, rail_prog],
+                            vao,
+                            theme_ubo,
+                            wallpaper_tex,
+                            &pbos,
+                            None,
+                        );
+                    }
+                    return Err(err);
+                }
+            };
 
         let rail_ui_overlay = if role == StageRole::Full {
-            Some(unsafe { RailUiOverlayPass::new()? })
+            // SAFETY: Valid current GLES context; release all prior handles if overlay init fails.
+            match unsafe { RailUiOverlayPass::new() } {
+                Ok(pass) => Some(pass),
+                Err(err) => {
+                    // SAFETY: Releasing every partially initialized handle in this current context.
+                    unsafe {
+                        cleanup_partial_init(
+                            &[wallpaper_prog, blur_down_prog, blur_up_prog, rail_prog],
+                            vao,
+                            theme_ubo,
+                            wallpaper_tex,
+                            &pbos,
+                            Some(&mut color_field_fbo),
+                        );
+                    }
+                    return Err(err);
+                }
+            }
         } else {
             None
         };
 
         // Drain any stale init error so subsequent checks reflect live pipeline health.
+        // SAFETY: Valid current GLES context.
         let init_err = unsafe { glGetError() };
         if init_err != GL_NO_ERROR {
             tracing::warn!(
@@ -581,10 +644,13 @@ impl StageGpuPipeline {
             .is_none_or(|t| t.width != w4 || t.height != h4);
         if needs_alloc {
             self.release_pyramid_targets();
-            self.quarter_src = Some(unsafe { OffscreenTarget::new(w4, h4)? });
-            self.lvl8 = Some(unsafe { OffscreenTarget::new(w8, h8)? });
-            self.lvl16 = Some(unsafe { OffscreenTarget::new(w16, h16)? });
-            self.blur_out = Some(unsafe { OffscreenTarget::new(w4, h4)? });
+            // SAFETY: Caller invokes `ensure_blur_pyramid` while the owning GLES context is current.
+            unsafe {
+                self.quarter_src = Some(OffscreenTarget::new(w4, h4)?);
+                self.lvl8 = Some(OffscreenTarget::new(w8, h8)?);
+                self.lvl16 = Some(OffscreenTarget::new(w16, h16)?);
+                self.blur_out = Some(OffscreenTarget::new(w4, h4)?);
+            }
             self.blur_dirty = true;
         }
 
@@ -776,6 +842,7 @@ impl StageGpuPipeline {
             // SAFETY: Non-null `fence` created by `glFenceSync`; `timeout = 0` never stalls CPU.
             let wait_res = unsafe { glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 0) };
             if wait_res == GL_ALREADY_SIGNALED || wait_res == GL_CONDITION_SATISFIED {
+                // SAFETY: `fence` is non-null and uniquely owned by slot `slot` in the current context.
                 unsafe {
                     glDeleteSync(fence);
                 }
@@ -1029,6 +1096,7 @@ impl StageGpuPipeline {
             &mut self.blur_out,
         ] {
             if let Some(mut tgt) = slot.take() {
+                // SAFETY: Owning GLES context is current during resize and pipeline drop.
                 unsafe { tgt.destroy() };
             }
         }
@@ -1071,29 +1139,77 @@ impl Drop for StageGpuPipeline {
     }
 }
 
+/// Release any non-zero GL resources allocated during a partially failed [`StageGpuPipeline::new_for_role`].
+///
+/// # Safety
+/// The owning GLES context must be current on the calling thread, and every non-zero handle must
+/// belong to that context and not be deleted again elsewhere.
+unsafe fn cleanup_partial_init(
+    progs: &[GLuint],
+    vao: GLuint,
+    theme_ubo: GLuint,
+    wallpaper_tex: GLuint,
+    pbos: &[GLuint; PBO_SLOTS],
+    color_field_fbo: Option<&mut OffscreenTarget>,
+) {
+    // SAFETY: Caller guarantees current GLES context and unique ownership of each non-zero handle.
+    unsafe {
+        if let Some(fbo) = color_field_fbo {
+            fbo.destroy();
+        }
+        for &pbo in pbos {
+            if pbo != 0 {
+                glDeleteBuffers(1, &pbo);
+            }
+        }
+        if theme_ubo != 0 {
+            glDeleteBuffers(1, &theme_ubo);
+        }
+        if wallpaper_tex != 0 {
+            glDeleteTextures(1, &wallpaper_tex);
+        }
+        if vao != 0 {
+            glDeleteVertexArrays(1, &vao);
+        }
+        for &prog in progs {
+            if prog != 0 {
+                glDeleteProgram(prog);
+            }
+        }
+    }
+}
+
+/// Look up a uniform location inside a linked GLES program.
+///
+/// # Safety
+/// `program` must be a valid program handle in the current GLES context.
 unsafe fn uniform_loc(program: GLuint, name: &CStr) -> GLint {
+    // SAFETY: Valid program in current GLES context; `name` is NUL-terminated.
     unsafe { glGetUniformLocation(program, name.as_ptr()) }
 }
 
+/// Compile a single GLSL ES shader stage, returning its handle or the driver error log.
+///
+/// # Safety
+/// A valid GLES 3.0+ context must be current on the calling thread.
 unsafe fn compile_shader(stage: GLenum, src: &str, label: &str) -> Result<GLuint, String> {
     let c_src = CString::new(src).map_err(|_| format!("NUL byte in shader '{label}'"))?;
-    let shader = unsafe { glCreateShader(stage) };
-    if shader == 0 {
-        return Err(format!("glCreateShader failed for '{label}'"));
-    }
-    let ptr = c_src.as_ptr();
+    // SAFETY: Current GLES context; `c_src` is NUL-terminated and stays live across compile.
     unsafe {
+        let shader = glCreateShader(stage);
+        if shader == 0 {
+            return Err(format!("glCreateShader failed for '{label}'"));
+        }
+        let ptr = c_src.as_ptr();
         glShaderSource(shader, 1, &ptr, std::ptr::null());
         glCompileShader(shader);
-    }
-    let mut ok: GLint = 0;
-    unsafe { glGetShaderiv(shader, GL_COMPILE_STATUS, &mut ok) };
-    if ok != GLint::from(GL_TRUE) {
-        let mut log_len: GLint = 0;
-        unsafe { glGetShaderiv(shader, GL_INFO_LOG_LENGTH, &mut log_len) };
-        let mut buf = vec![0u8; log_len.max(1) as usize];
-        let mut out_len: GLint = 0;
-        unsafe {
+        let mut ok: GLint = 0;
+        glGetShaderiv(shader, GL_COMPILE_STATUS, &mut ok);
+        if ok != GLint::from(GL_TRUE) {
+            let mut log_len: GLint = 0;
+            glGetShaderiv(shader, GL_INFO_LOG_LENGTH, &mut log_len);
+            let mut buf = vec![0u8; log_len.max(1) as usize];
+            let mut out_len: GLint = 0;
             glGetShaderInfoLog(
                 shader,
                 buf.len() as i32,
@@ -1101,47 +1217,48 @@ unsafe fn compile_shader(stage: GLenum, src: &str, label: &str) -> Result<GLuint
                 buf.as_mut_ptr().cast(),
             );
             glDeleteShader(shader);
+            let msg = String::from_utf8_lossy(&buf[..out_len.max(0) as usize]);
+            return Err(format!("shader '{label}' compile failed: {msg}"));
         }
-        let msg = String::from_utf8_lossy(&buf[..out_len.max(0) as usize]);
-        return Err(format!("shader '{label}' compile failed: {msg}"));
+        Ok(shader)
     }
-    Ok(shader)
 }
 
+/// Compile and link a vertex+fragment GLES program, cleaning up intermediate shader objects.
+///
+/// # Safety
+/// A valid GLES 3.0+ context must be current on the calling thread.
 unsafe fn link_program(vs_src: &str, fs_src: &str, label: &str) -> Result<GLuint, String> {
-    let vs = unsafe { compile_shader(GL_VERTEX_SHADER, vs_src, &format!("{label}.vs"))? };
-    let fs = match unsafe { compile_shader(GL_FRAGMENT_SHADER, fs_src, &format!("{label}.fs")) } {
-        Ok(s) => s,
-        Err(err) => {
-            unsafe { glDeleteShader(vs) };
-            return Err(err);
-        }
-    };
+    // SAFETY: Caller guarantees current GLES context; intermediate shaders are deleted on every path.
+    unsafe {
+        let vs = compile_shader(GL_VERTEX_SHADER, vs_src, &format!("{label}.vs"))?;
+        let fs = match compile_shader(GL_FRAGMENT_SHADER, fs_src, &format!("{label}.fs")) {
+            Ok(s) => s,
+            Err(err) => {
+                glDeleteShader(vs);
+                return Err(err);
+            }
+        };
 
-    let prog = unsafe { glCreateProgram() };
-    if prog == 0 {
-        unsafe {
+        let prog = glCreateProgram();
+        if prog == 0 {
             glDeleteShader(vs);
             glDeleteShader(fs);
+            return Err(format!("glCreateProgram failed for '{label}'"));
         }
-        return Err(format!("glCreateProgram failed for '{label}'"));
-    }
-    unsafe {
         glAttachShader(prog, vs);
         glAttachShader(prog, fs);
         glLinkProgram(prog);
         glDeleteShader(vs);
         glDeleteShader(fs);
-    }
 
-    let mut ok: GLint = 0;
-    unsafe { glGetProgramiv(prog, GL_LINK_STATUS, &mut ok) };
-    if ok != GLint::from(GL_TRUE) {
-        let mut log_len: GLint = 0;
-        unsafe { glGetProgramiv(prog, GL_INFO_LOG_LENGTH, &mut log_len) };
-        let mut buf = vec![0u8; log_len.max(1) as usize];
-        let mut out_len: GLint = 0;
-        unsafe {
+        let mut ok: GLint = 0;
+        glGetProgramiv(prog, GL_LINK_STATUS, &mut ok);
+        if ok != GLint::from(GL_TRUE) {
+            let mut log_len: GLint = 0;
+            glGetProgramiv(prog, GL_INFO_LOG_LENGTH, &mut log_len);
+            let mut buf = vec![0u8; log_len.max(1) as usize];
+            let mut out_len: GLint = 0;
             glGetProgramInfoLog(
                 prog,
                 buf.len() as i32,
@@ -1149,9 +1266,9 @@ unsafe fn link_program(vs_src: &str, fs_src: &str, label: &str) -> Result<GLuint
                 buf.as_mut_ptr().cast(),
             );
             glDeleteProgram(prog);
+            let msg = String::from_utf8_lossy(&buf[..out_len.max(0) as usize]);
+            return Err(format!("program '{label}' link failed: {msg}"));
         }
-        let msg = String::from_utf8_lossy(&buf[..out_len.max(0) as usize]);
-        return Err(format!("program '{label}' link failed: {msg}"));
+        Ok(prog)
     }
-    Ok(prog)
 }

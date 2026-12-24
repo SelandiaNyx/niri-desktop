@@ -97,7 +97,7 @@ pub(in crate::domains::configs_audit) fn build_kernel_tunables_card(
     );
     let vm_readout_lbl = vm_row
         .subtitle
-        .expect("vm_row built with subtitle");
+        .unwrap_or_else(|| gtk4::Label::new(None));
     vm_readout_lbl.add_css_class("nd-tabular");
 
     let vm_seg = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);

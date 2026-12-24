@@ -656,13 +656,9 @@ impl PipewireMonitor {
 
         let owned_kv: Vec<(CString, CString)> = PASSIVE_MONITOR_PROPERTIES
             .iter()
-            .map(|(k, v)| {
-                (
-                    CString::new(*k).expect("static prop key"),
-                    CString::new(*v).expect("static prop val"),
-                )
-            })
-            .collect();
+            .map(|(k, v)| Ok((CString::new(*k)?, CString::new(*v)?)))
+            .collect::<Result<_, std::ffi::NulError>>()
+            .map_err(|e| format!("invalid PipeWire monitor property: {e}"))?;
         let dict_items: Vec<spa_dict_item> = owned_kv
             .iter()
             .map(|(k, v)| spa_dict_item {

@@ -107,7 +107,7 @@ pub(super) fn build_stage_policy_card(
     let res_desc = res_lr
         .subtitle
         .clone()
-        .expect("residence row subtitle created");
+        .unwrap_or_else(|| gtk4::Label::new(None));
     res_desc.set_wrap(true);
 
     let res_opts: Vec<(StageUiResidencePolicy, &str, Option<&str>)> = StageUiResidencePolicy::ALL
@@ -150,7 +150,7 @@ pub(super) fn build_stage_policy_card(
     let ren_desc = ren_lr
         .subtitle
         .clone()
-        .expect("renderer row subtitle created");
+        .unwrap_or_else(|| gtk4::Label::new(None));
     ren_desc.set_wrap(true);
 
     let ren_opts: Vec<(UiGtkRendererPreference, &str, Option<&str>)> = UiGtkRendererPreference::ALL

@@ -175,8 +175,7 @@ impl StageRailController {
             self.ws_slide_spring.position(),
         );
         self.dirty = false;
-        self.last_scene = Some(scene);
-        self.last_scene.as_ref().expect("just assigned")
+        self.last_scene.insert(scene)
     }
 }
 

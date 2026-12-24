@@ -44,6 +44,34 @@ struct IconGpuSlot {
     last_used: u64,
 }
 
+/// Validate that a text-atlas sub-rectangle fits within the atlas texture without integer overflow
+/// and that `rgba_len` holds at least `width * height * 4` tightly packed bytes.
+fn is_valid_atlas_upload_rect(x: u32, y: u32, width: u32, height: u32, rgba_len: usize) -> bool {
+    if width == 0 || height == 0 {
+        return false;
+    }
+    let in_bounds = x.checked_add(width).is_some_and(|end| end <= ATLAS_WIDTH)
+        && y.checked_add(height).is_some_and(|end| end <= ATLAS_HEIGHT);
+    if !in_bounds {
+        return false;
+    }
+    (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .is_some_and(|need| rgba_len >= need)
+}
+
+/// Validate that an icon texture upload has non-zero dimensions and enough tightly packed RGBA bytes.
+fn is_valid_icon_rgba_buffer(width: u16, height: u16, rgba_len: usize) -> bool {
+    if width == 0 || height == 0 {
+        return false;
+    }
+    usize::from(width)
+        .checked_mul(usize::from(height))
+        .and_then(|px| px.checked_mul(4))
+        .is_some_and(|need| rgba_len >= need)
+}
+
 /// Self-contained GLES 3.2 UI overlay renderer for the Stage optical rail.
 pub struct RailUiOverlayPass {
     fill_prog: GLuint,
@@ -61,33 +89,37 @@ impl RailUiOverlayPass {
     /// # Safety
     /// A valid EGL/GLES 3.0+ context must be current on the calling thread.
     pub unsafe fn new() -> Result<Self, String> {
+        // SAFETY: Caller guarantees a valid current GLES 3.0+ context.
         let fill_prog = unsafe { link_ui_program(UI_QUAD_VS, UI_ROUNDED_FILL_FS, "ui_fill")? };
+        // SAFETY: Valid current GLES context.
         let sprite_prog = match unsafe { link_ui_program(UI_QUAD_VS, UI_SPRITE_FS, "ui_sprite") } {
             Ok(p) => p,
             Err(err) => {
+                // SAFETY: Releasing `fill_prog` created above on link failure.
                 unsafe { glDeleteProgram(fill_prog) };
                 return Err(err);
             }
         };
 
-        let fill_locs = unsafe {
-            FillLocs {
-                u_rect: loc(fill_prog, c"u_rect"),
-                u_uv_rect: loc(fill_prog, c"u_uv_rect"),
-                u_resolution: loc(fill_prog, c"u_resolution"),
-                u_size: loc(fill_prog, c"u_size"),
-                u_radius: loc(fill_prog, c"u_radius"),
-                u_color: loc(fill_prog, c"u_color"),
-            }
-        };
-        let sprite_locs = unsafe {
-            SpriteLocs {
-                u_rect: loc(sprite_prog, c"u_rect"),
-                u_uv_rect: loc(sprite_prog, c"u_uv_rect"),
-                u_resolution: loc(sprite_prog, c"u_resolution"),
-                u_tex: loc(sprite_prog, c"u_tex"),
-                u_alpha: loc(sprite_prog, c"u_alpha"),
-            }
+        // SAFETY: Both programs are linked and valid; static NUL-terminated uniform names.
+        let (fill_locs, sprite_locs) = unsafe {
+            (
+                FillLocs {
+                    u_rect: loc(fill_prog, c"u_rect"),
+                    u_uv_rect: loc(fill_prog, c"u_uv_rect"),
+                    u_resolution: loc(fill_prog, c"u_resolution"),
+                    u_size: loc(fill_prog, c"u_size"),
+                    u_radius: loc(fill_prog, c"u_radius"),
+                    u_color: loc(fill_prog, c"u_color"),
+                },
+                SpriteLocs {
+                    u_rect: loc(sprite_prog, c"u_rect"),
+                    u_uv_rect: loc(sprite_prog, c"u_uv_rect"),
+                    u_resolution: loc(sprite_prog, c"u_resolution"),
+                    u_tex: loc(sprite_prog, c"u_tex"),
+                    u_alpha: loc(sprite_prog, c"u_alpha"),
+                },
+            )
         };
 
         let mut text_atlas_tex: GLuint = 0;
@@ -159,6 +191,8 @@ impl RailUiOverlayPass {
         let clear_atlas = text_atlas.take_full_clear_pending();
         let uploads = text_atlas.drain_uploads();
         if clear_atlas || !uploads.is_empty() {
+            // SAFETY: Valid current GLES context; each sub-rect upload is bounds- and length-checked
+            // by `is_valid_atlas_upload_rect` before passing `rect.rgba.as_ptr()`.
             unsafe {
                 glBindTexture(GL_TEXTURE_2D, self.text_atlas_tex);
                 glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
@@ -177,7 +211,13 @@ impl RailUiOverlayPass {
                     );
                 }
                 for rect in &uploads {
-                    if rect.x + rect.width <= ATLAS_WIDTH && rect.y + rect.height <= ATLAS_HEIGHT {
+                    if is_valid_atlas_upload_rect(
+                        rect.x,
+                        rect.y,
+                        rect.width,
+                        rect.height,
+                        rect.rgba.len(),
+                    ) {
                         glTexSubImage2D(
                             GL_TEXTURE_2D,
                             0,
@@ -203,12 +243,14 @@ impl RailUiOverlayPass {
                 px[1] = ((u16::from(px[1]) * a + 127) / 255) as u8;
                 px[2] = ((u16::from(px[2]) * a + 127) / 255) as u8;
             }
+            // SAFETY: Valid current GLES context; `upload_icon_texture` validates `rgba` bounds.
             unsafe {
                 self.upload_icon_texture(icon_hash, w, h, &rgba);
             }
         }
 
         // 4. Draw rounded fills, axis-aware level gauges, HiDPI tray icons, and crisp text labels.
+        // SAFETY: Caller has the rail EGL surface current and `vao` is valid.
         unsafe {
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
             glViewport(0, 0, phys_w.max(1), phys_h.max(1));
@@ -320,10 +362,15 @@ impl RailUiOverlayPass {
         }
     }
 
+    /// Draw one rounded rectangle primitive using the currently bound fill shader and VAO.
+    ///
+    /// # Safety
+    /// Caller must have `self.fill_prog` active, a valid VAO bound, and the target GLES context current.
     unsafe fn draw_fill_rect(&self, x: f32, y: f32, w: f32, h: f32, radius: f32, rgba: [f32; 4]) {
         if w <= 0.0 || h <= 0.0 || rgba[3] <= 0.001 {
             return;
         }
+        // SAFETY: Caller ensures `self.fill_prog` and a valid VAO are bound on the current context.
         unsafe {
             glUniform4f(self.fill_locs.u_rect, x, y, w, h);
             glUniform2f(self.fill_locs.u_size, w, h);
@@ -333,12 +380,27 @@ impl RailUiOverlayPass {
         }
     }
 
+    /// Create or update a cached HiDPI tray icon RGBA8 texture, evicting the LRU slot when full.
+    ///
+    /// # Safety
+    /// The owning GLES context must be current on the calling thread.
     unsafe fn upload_icon_texture(&mut self, icon_hash: u64, w: u16, h: u16, premul_rgba: &[u8]) {
+        if !is_valid_icon_rgba_buffer(w, h, premul_rgba.len()) {
+            return;
+        }
         self.icon_clock = self.icon_clock.saturating_add(1);
         let tex = if let Some(slot) = self.icon_textures.get_mut(&icon_hash) {
             slot.last_used = self.icon_clock;
             slot.tex
         } else {
+            let mut new_tex: GLuint = 0;
+            // SAFETY: Valid current GLES context; check `new_tex != 0` before caching or evicting.
+            unsafe {
+                glGenTextures(1, &mut new_tex);
+            }
+            if new_tex == 0 {
+                return;
+            }
             if self.icon_textures.len() >= MAX_ICON_CACHE_SLOTS
                 && let Some((&oldest_hash, _)) = self
                     .icon_textures
@@ -346,11 +408,11 @@ impl RailUiOverlayPass {
                     .min_by_key(|(_, slot)| slot.last_used)
                 && let Some(evicted) = self.icon_textures.remove(&oldest_hash)
             {
+                // SAFETY: Evicted texture handle belongs to the current GLES context and is unreferenced.
                 unsafe { glDeleteTextures(1, &evicted.tex) };
             }
-            let mut new_tex: GLuint = 0;
+            // SAFETY: `new_tex` is a freshly generated non-zero texture handle in this context.
             unsafe {
-                glGenTextures(1, &mut new_tex);
                 glBindTexture(GL_TEXTURE_2D, new_tex);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -367,6 +429,7 @@ impl RailUiOverlayPass {
             new_tex
         };
 
+        // SAFETY: `premul_rgba` length was verified >= `w * h * 4` by `is_valid_icon_rgba_buffer`.
         unsafe {
             glBindTexture(GL_TEXTURE_2D, tex);
             glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
@@ -409,29 +472,37 @@ impl Drop for RailUiOverlayPass {
     }
 }
 
+/// Look up a uniform location inside a linked UI overlay GLES program.
+///
+/// # Safety
+/// `program` must be a valid program handle in the current GLES context.
 unsafe fn loc(program: GLuint, name: &CStr) -> GLint {
+    // SAFETY: Valid program handle in current GLES context; `name` is NUL-terminated.
     unsafe { glGetUniformLocation(program, name.as_ptr()) }
 }
 
+/// Compile a single GLSL ES shader stage for the UI overlay pass.
+///
+/// # Safety
+/// A valid GLES 3.0+ context must be current on the calling thread.
 unsafe fn compile_ui_shader(stage: GLenum, src: &str, label: &str) -> Result<GLuint, String> {
     let c_src = CString::new(src).map_err(|_| format!("NUL byte in shader '{label}'"))?;
-    let shader = unsafe { glCreateShader(stage) };
-    if shader == 0 {
-        return Err(format!("glCreateShader failed for '{label}'"));
-    }
-    let ptr = c_src.as_ptr();
+    // SAFETY: Current GLES context; `c_src` is NUL-terminated and stays live across compile.
     unsafe {
+        let shader = glCreateShader(stage);
+        if shader == 0 {
+            return Err(format!("glCreateShader failed for '{label}'"));
+        }
+        let ptr = c_src.as_ptr();
         glShaderSource(shader, 1, &ptr, std::ptr::null());
         glCompileShader(shader);
-    }
-    let mut ok: GLint = 0;
-    unsafe { glGetShaderiv(shader, GL_COMPILE_STATUS, &mut ok) };
-    if ok == 0 {
-        let mut len: GLint = 0;
-        unsafe { glGetShaderiv(shader, GL_INFO_LOG_LENGTH, &mut len) };
-        let mut buf = vec![0u8; len.max(1) as usize];
-        let mut written: GLsizei = 0;
-        unsafe {
+        let mut ok: GLint = 0;
+        glGetShaderiv(shader, GL_COMPILE_STATUS, &mut ok);
+        if ok == 0 {
+            let mut len: GLint = 0;
+            glGetShaderiv(shader, GL_INFO_LOG_LENGTH, &mut len);
+            let mut buf = vec![0u8; len.max(1) as usize];
+            let mut written: GLsizei = 0;
             glGetShaderInfoLog(
                 shader,
                 buf.len() as GLsizei,
@@ -439,46 +510,46 @@ unsafe fn compile_ui_shader(stage: GLenum, src: &str, label: &str) -> Result<GLu
                 buf.as_mut_ptr().cast(),
             );
             glDeleteShader(shader);
+            let msg = String::from_utf8_lossy(&buf[..written.max(0) as usize]).into_owned();
+            return Err(format!("UI shader '{label}' compile failed: {msg}"));
         }
-        let msg = String::from_utf8_lossy(&buf[..written.max(0) as usize]).into_owned();
-        return Err(format!("UI shader '{label}' compile failed: {msg}"));
+        Ok(shader)
     }
-    Ok(shader)
 }
 
+/// Compile and link a UI overlay vertex+fragment GLES program, cleaning up intermediate shaders.
+///
+/// # Safety
+/// A valid GLES 3.0+ context must be current on the calling thread.
 unsafe fn link_ui_program(vs_src: &str, fs_src: &str, label: &str) -> Result<GLuint, String> {
-    let vs = unsafe { compile_ui_shader(GL_VERTEX_SHADER, vs_src, &format!("{label}_vs"))? };
-    let fs = match unsafe { compile_ui_shader(GL_FRAGMENT_SHADER, fs_src, &format!("{label}_fs")) }
-    {
-        Ok(s) => s,
-        Err(err) => {
-            unsafe { glDeleteShader(vs) };
-            return Err(err);
-        }
-    };
-    let prog = unsafe { glCreateProgram() };
-    if prog == 0 {
-        unsafe {
+    // SAFETY: Caller guarantees current GLES context; intermediate shaders are deleted on every path.
+    unsafe {
+        let vs = compile_ui_shader(GL_VERTEX_SHADER, vs_src, &format!("{label}_vs"))?;
+        let fs = match compile_ui_shader(GL_FRAGMENT_SHADER, fs_src, &format!("{label}_fs")) {
+            Ok(s) => s,
+            Err(err) => {
+                glDeleteShader(vs);
+                return Err(err);
+            }
+        };
+        let prog = glCreateProgram();
+        if prog == 0 {
             glDeleteShader(vs);
             glDeleteShader(fs);
+            return Err(format!("glCreateProgram failed for '{label}'"));
         }
-        return Err(format!("glCreateProgram failed for '{label}'"));
-    }
-    unsafe {
         glAttachShader(prog, vs);
         glAttachShader(prog, fs);
         glLinkProgram(prog);
         glDeleteShader(vs);
         glDeleteShader(fs);
-    }
-    let mut ok: GLint = 0;
-    unsafe { glGetProgramiv(prog, GL_LINK_STATUS, &mut ok) };
-    if ok == 0 {
-        let mut len: GLint = 0;
-        unsafe { glGetProgramiv(prog, GL_INFO_LOG_LENGTH, &mut len) };
-        let mut buf = vec![0u8; len.max(1) as usize];
-        let mut written: GLsizei = 0;
-        unsafe {
+        let mut ok: GLint = 0;
+        glGetProgramiv(prog, GL_LINK_STATUS, &mut ok);
+        if ok == 0 {
+            let mut len: GLint = 0;
+            glGetProgramiv(prog, GL_INFO_LOG_LENGTH, &mut len);
+            let mut buf = vec![0u8; len.max(1) as usize];
+            let mut written: GLsizei = 0;
             glGetProgramInfoLog(
                 prog,
                 buf.len() as GLsizei,
@@ -486,9 +557,41 @@ unsafe fn link_ui_program(vs_src: &str, fs_src: &str, label: &str) -> Result<GLu
                 buf.as_mut_ptr().cast(),
             );
             glDeleteProgram(prog);
+            let msg = String::from_utf8_lossy(&buf[..written.max(0) as usize]).into_owned();
+            return Err(format!("UI program '{label}' link failed: {msg}"));
         }
-        let msg = String::from_utf8_lossy(&buf[..written.max(0) as usize]).into_owned();
-        return Err(format!("UI program '{label}' link failed: {msg}"));
+        Ok(prog)
     }
-    Ok(prog)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atlas_upload_rect_rejects_overflow_and_short_buffers() {
+        assert!(is_valid_atlas_upload_rect(0, 0, 8, 4, 8 * 4 * 4));
+        assert!(is_valid_atlas_upload_rect(
+            ATLAS_WIDTH - 4,
+            ATLAS_HEIGHT - 2,
+            4,
+            2,
+            4 * 2 * 4
+        ));
+        assert!(!is_valid_atlas_upload_rect(0, 0, 0, 4, 16));
+        assert!(!is_valid_atlas_upload_rect(0, 0, 4, 0, 16));
+        assert!(!is_valid_atlas_upload_rect(u32::MAX, 0, 2, 1, 16));
+        assert!(!is_valid_atlas_upload_rect(0, u32::MAX, 1, 2, 16));
+        assert!(!is_valid_atlas_upload_rect(ATLAS_WIDTH, 0, 1, 1, 4));
+        assert!(!is_valid_atlas_upload_rect(0, 0, 4, 4, 4 * 4 * 4 - 1));
+    }
+
+    #[test]
+    fn icon_rgba_buffer_rejects_zero_or_truncated_slices() {
+        assert!(is_valid_icon_rgba_buffer(1, 1, 4));
+        assert!(is_valid_icon_rgba_buffer(32, 32, 32 * 32 * 4));
+        assert!(!is_valid_icon_rgba_buffer(0, 16, 0));
+        assert!(!is_valid_icon_rgba_buffer(16, 0, 0));
+        assert!(!is_valid_icon_rgba_buffer(16, 16, 16 * 16 * 4 - 1));
+    }
 }

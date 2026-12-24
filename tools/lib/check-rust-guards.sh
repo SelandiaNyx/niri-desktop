@@ -31,10 +31,10 @@ check_rust_production_guards() {
         if [[ ! -s "${rs_file}" ]]; then
             empty_rs+=("${rel_rs}")
         fi
-        # External test modules (`tests.rs`, `tests/**`, `mock_daemon.rs`, `self_test.rs`, `monkey.rs`)
+        # External test modules (`tests.rs`, `tests/**`, `mock_daemon.rs`, `mock_daemon/*`, `self_test.rs`, `monkey.rs`)
         # are allowed to contain mock hardware IDs, connectors, or fixture passwd lines.
         case "${rel_rs}" in
-            */tests.rs|*/tests/*|*/mock_daemon.rs|*/self_test.rs|*/monkey.rs|*/monkey/*) ;;
+            */tests.rs|*/tests/*|*/mock_daemon.rs|*/mock_daemon/*|*/self_test.rs|*/monkey.rs|*/monkey/*) ;;
             *) prod_rs+=("${rs_file}") ;;
         esac
     done < <(find "${src_dirs[@]}" -type f -name '*.rs' -print0 | LC_ALL=C sort -z)
@@ -323,6 +323,134 @@ check_rust_production_guards() {
     fi
     if (( ${#harness_notes[@]} > 0 )); then
         printf '  [INFO] Non-blocking self-test harness connector literals pending neutralization: %s\n' "${harness_notes[*]}"
+    fi
+
+    # Rule 5.1 Permanent Regression Gate:
+    # Every `unsafe` block/fn/impl/trait/extern item across `crates/*/src` (excluding C function
+    # pointer types such as `unsafe extern "C" fn(`) must carry a `SAFETY:` or `# Safety` proof
+    # within the preceding 12 lines.
+    local unsafe_cand_rs=()
+    local ucand=""
+    while IFS= read -r -d '' ucand; do
+        [[ -n "${ucand}" ]] && unsafe_cand_rs+=("${ucand}")
+    done < <({ printf '%s\0' "${rs_files[@]}" | xargs -0 grep -lZE '(^|[^A-Za-z0-9_])unsafe([^A-Za-z0-9_]|$)' 2>/dev/null || true; })
+
+    local safety_misses=()
+    if (( ${#unsafe_cand_rs[@]} > 0 )) && command -v awk >/dev/null 2>&1; then
+        local u_file="" u_line="" u_text=""
+        while IFS=$'\t' read -r u_file u_line u_text; do
+            [[ -n "${u_file}" ]] || continue
+            safety_misses+=("${u_file#"${root}/"}:${u_line}: ${u_text}")
+        done < <(LC_ALL=C awk '
+            function reset_state() {
+                bc_depth = 0
+                in_dq = 0
+                in_raw = 0
+                raw_hashes = 0
+                delete raw_hist
+            }
+            FNR == 1 {
+                reset_state()
+            }
+            {
+                raw_hist[FNR] = $0
+                if (FNR > 13) delete raw_hist[FNR - 13]
+
+                s = $0
+                n = length(s)
+                code_no_str = ""
+                i = 1
+                while (i <= n) {
+                    c = substr(s, i, 1)
+                    c2 = (i < n) ? substr(s, i, 2) : ""
+
+                    if (bc_depth > 0) {
+                        if (c2 == "/*") { bc_depth++; i += 2; continue }
+                        if (c2 == "*/") { bc_depth--; i += 2; continue }
+                        i++
+                        continue
+                    }
+                    if (in_raw) {
+                        if (c == "\"") {
+                            ok_end = 1
+                            if (i + raw_hashes <= n) {
+                                for (h = 1; h <= raw_hashes; h++) {
+                                    if (substr(s, i + h, 1) != "#") { ok_end = 0; break }
+                                }
+                            } else {
+                                ok_end = 0
+                            }
+                            if (ok_end) {
+                                in_raw = 0
+                                i += 1 + raw_hashes
+                                continue
+                            }
+                        }
+                        i++
+                        continue
+                    }
+                    if (in_dq) {
+                        if (c == "\\" && i < n) { i += 2; continue }
+                        if (c == "\"") { in_dq = 0 }
+                        i++
+                        continue
+                    }
+                    if (c2 == "//") { break }
+                    if (c2 == "/*") { bc_depth = 1; i += 2; continue }
+
+                    prev_c = (i > 1) ? substr(s, i - 1, 1) : ""
+                    raw_pfx = 0
+                    if (prev_c !~ /[A-Za-z0-9_]/) {
+                        if (c == "r") raw_pfx = 1
+                        else if (c2 == "br" || c2 == "cr") raw_pfx = 2
+                    }
+                    if (raw_pfx > 0) {
+                        k = i + raw_pfx
+                        h = 0
+                        while (k + h <= n && substr(s, k + h, 1) == "#") h++
+                        if (k + h <= n && substr(s, k + h, 1) == "\"") {
+                            code_no_str = code_no_str " "
+                            in_raw = 1
+                            raw_hashes = h
+                            i = k + h + 1
+                            continue
+                        }
+                    }
+                    if (c == "\"") {
+                        code_no_str = code_no_str " "
+                        in_dq = 1
+                        i++
+                        continue
+                    }
+                    code_no_str = code_no_str c
+                    i++
+                }
+
+                if (code_no_str ~ /(^|[^A-Za-z0-9_])unsafe[[:space:]]*(\{|fn([^A-Za-z0-9_]|$)|impl([^A-Za-z0-9_]|$)|trait([^A-Za-z0-9_]|$)|extern([^A-Za-z0-9_]|$))/ &&
+                    !(code_no_str ~ /(^|[^A-Za-z0-9_])unsafe[[:space:]]+extern[[:space:]]+fn[[:space:]]*\(/)) {
+                    found = 0
+                    start = (FNR > 12) ? FNR - 12 : 1
+                    for (j = start; j <= FNR; j++) {
+                        if (raw_hist[j] ~ /SAFETY:|# Safety/) {
+                            found = 1
+                            break
+                        }
+                    }
+                    if (!found) {
+                        printf "%s\t%d\t%s\n", FILENAME, FNR, $0
+                    }
+                }
+            }
+        ' "${unsafe_cand_rs[@]}")
+    fi
+
+    if (( ${#safety_misses[@]} == 0 )); then
+        step_ok "Zero undocumented unsafe blocks/items across crates/*/src (${#unsafe_cand_rs[@]} unsafe files audited)"
+    else
+        local sm
+        for sm in "${safety_misses[@]}"; do
+            step_fail "Missing // SAFETY: or # Safety proof: ${sm}"
+        done
     fi
 }
 

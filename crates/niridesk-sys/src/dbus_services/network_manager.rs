@@ -333,7 +333,8 @@ impl NetworkManagerClient {
             ));
         };
         let nm = self.nm_proxy().await?;
-        let root_obj = ObjectPath::try_from("/").expect("valid root ObjectPath");
+        let root_obj = ObjectPath::try_from("/")
+            .map_err(|e| DbusServiceError::Rejected(e.to_string()))?;
 
         // 1. Check saved profiles first when no new password override was passed
         if password.is_none()
