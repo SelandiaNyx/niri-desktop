@@ -1,0 +1,261 @@
+//! Per-output wallpaper dispatch and live display propagation on [`WallpaperBackendController`].
+//!
+//! - **What this file owns**: `apply_wallpaper`, `apply_wallpaper_for_output`,
+//!   `apply_video_via_wallpaperd`, `apply_video_wallpaper`, `apply_scene_preview`, and
+//!   `apply_display_live`.
+//! - **Explicitly does NOT touch**: pause/mute policy calculations (`policies_sync.rs`) or
+//!   raw session proxy accessors (`session_proxies.rs`).
+
+use std::path::{Path, PathBuf};
+
+use super::super::WallpaperError;
+use super::super::scanner::{WallpaperItem, WallpaperKind};
+use super::super::stage_client::{is_stage_supported_image, to_stage_display_prefs};
+use super::super::state::WallpaperDisplayPrefs;
+use super::{WallpaperBackendController, WallpaperRenderAction};
+
+impl WallpaperBackendController {
+    async fn apply_video_via_wallpaperd(
+        &mut self,
+        item: &WallpaperItem,
+        output_name: Option<&str>,
+        output_dims: Option<(u32, u32)>,
+        effective_display: &WallpaperDisplayPrefs,
+        preview: Option<PathBuf>,
+    ) -> Result<WallpaperRenderAction, WallpaperError> {
+        let target_paused = self.screen_locked
+            || self.state.manual_paused
+            || !self.state.auto_pause_reasons.is_empty();
+        self.state.paused = target_paused;
+        let finite_playback = self.state.playlist.is_finite_playback();
+        let engine_prefs = self.state.engine.clone();
+        let audio_prefs = self.state.audio.clone();
+
+        let active_state = self
+            .wallpaperd
+            .send_load(
+                item,
+                output_name,
+                output_dims,
+                effective_display,
+                &engine_prefs,
+                &audio_prefs,
+                self.effective_muted,
+                finite_playback,
+                target_paused,
+                preview.clone(),
+            )
+            .await?;
+        let pid = active_state.pid;
+
+        // Tear down any prior renderer ONLY AFTER `niridesk-wallpaperd` Load succeeds (zero black flash).
+        self.wallpaperd.set_active(active_state);
+        self.stage.clear_wallpaper_or_shutdown(false).await;
+        self.record_selection(item.canonical_key.clone(), "live", preview.as_deref());
+
+        Ok(WallpaperRenderAction::NativeWallpaperd {
+            pid,
+            video_path: item.media_path.clone(),
+            backdrop_fallback: preview,
+        })
+    }
+
+    /// Activate `item` using native `niridesk-stage` / GTK4 crossfade for static images,
+    /// native `niridesk-wallpaperd` for videos, and high-res static previews for Workshop scenes.
+    pub async fn apply_wallpaper(
+        &mut self,
+        item: &WallpaperItem,
+        output_name: Option<&str>,
+        assets_dir: Option<&Path>,
+    ) -> Result<WallpaperRenderAction, WallpaperError> {
+        self.apply_wallpaper_for_output(item, output_name, None, assets_dir)
+            .await
+    }
+
+    /// Activate `item` with explicit output resolution `(width, height)` for accurate `auto` aspect adaptation.
+    pub async fn apply_wallpaper_for_output(
+        &mut self,
+        item: &WallpaperItem,
+        output_name: Option<&str>,
+        output_dims: Option<(u32, u32)>,
+        _assets_dir: Option<&Path>,
+    ) -> Result<WallpaperRenderAction, WallpaperError> {
+        let effective_display = self
+            .state
+            .effective_display_for_output(Some(&item.canonical_key), output_name);
+        let preview = item.effective_preview_image().map(Path::to_path_buf);
+        match item.kind {
+            WallpaperKind::Image => {
+                if self.stage.is_enabled()
+                    && is_stage_supported_image(&item.media_path)
+                    && item.media_path.is_file()
+                    && self.stage.is_available().await
+                {
+                    let stage_display = to_stage_display_prefs(&effective_display);
+                    match self
+                        .stage
+                        .send_load(
+                            &item.canonical_key,
+                            &item.media_path,
+                            output_name,
+                            stage_display,
+                        )
+                        .await
+                    {
+                        Ok(pid) => {
+                            self.wallpaperd.shutdown(false).await;
+                            self.record_selection(
+                                item.media_path.to_string_lossy().into_owned(),
+                                "preview",
+                                preview.as_deref(),
+                            );
+                            return Ok(WallpaperRenderAction::NativeStage {
+                                pid,
+                                image_path: item.media_path.clone(),
+                            });
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                ?err,
+                                path = %item.media_path.display(),
+                                "niridesk-stage LoadWallpaper failed; falling back to GTK4 crossfade"
+                            );
+                        }
+                    }
+                }
+                self.stop_external_renderer().await;
+                self.record_selection(
+                    item.media_path.to_string_lossy().into_owned(),
+                    "preview",
+                    preview.as_deref(),
+                );
+                Ok(WallpaperRenderAction::NativeGtkCrossfade {
+                    image_path: item.media_path.clone(),
+                })
+            }
+            WallpaperKind::Video => {
+                self.apply_video_wallpaper(
+                    item,
+                    output_name,
+                    output_dims,
+                    &effective_display,
+                    preview,
+                )
+                .await
+            }
+            WallpaperKind::Scene | WallpaperKind::Web => {
+                self.apply_scene_preview(item, preview).await
+            }
+        }
+    }
+
+    async fn apply_video_wallpaper(
+        &mut self,
+        item: &WallpaperItem,
+        output_name: Option<&str>,
+        output_dims: Option<(u32, u32)>,
+        effective_display: &WallpaperDisplayPrefs,
+        preview: Option<PathBuf>,
+    ) -> Result<WallpaperRenderAction, WallpaperError> {
+        if self.wallpaperd.is_available().await {
+            if !item.media_path.is_file() {
+                return Err(WallpaperError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("video wallpaper not found: {}", item.media_path.display()),
+                )));
+            }
+            match self
+                .apply_video_via_wallpaperd(
+                    item,
+                    output_name,
+                    output_dims,
+                    effective_display,
+                    preview.clone(),
+                )
+                .await
+            {
+                Ok(action) => return Ok(action),
+                Err(err) => {
+                    tracing::warn!(
+                        ?err,
+                        "niridesk-wallpaperd failed; falling back cleanly to static preview backdrop"
+                    );
+                }
+            }
+        }
+
+        self.stop_external_renderer().await;
+        self.record_selection(item.canonical_key.clone(), "preview", preview.as_deref());
+        Ok(WallpaperRenderAction::FallbackPreview {
+            preview_path: preview,
+            missing_backend: "niridesk-wallpaperd".to_string(),
+            status_zh: "未检测到 niridesk-wallpaperd，已自动回退至高清静态预览图".to_string(),
+            status_en: "niridesk-wallpaperd is unavailable; displaying static preview backdrop"
+                .to_string(),
+            install_hint_command: String::new(),
+        })
+    }
+
+    async fn apply_scene_preview(
+        &mut self,
+        item: &WallpaperItem,
+        preview: Option<PathBuf>,
+    ) -> Result<WallpaperRenderAction, WallpaperError> {
+        self.stop_external_renderer().await;
+        self.record_selection(item.canonical_key.clone(), "preview", preview.as_deref());
+        if let Some(preview_img) = preview.filter(|p| p.is_file()) {
+            return Ok(WallpaperRenderAction::NativeGtkCrossfade {
+                image_path: preview_img,
+            });
+        }
+        Ok(WallpaperRenderAction::FallbackPreview {
+            preview_path: None,
+            missing_backend: String::new(),
+            status_zh: "创意工坊场景未包含静态预览图，已回退默认背景".to_string(),
+            status_en: "Workshop scene has no static preview image; using default backdrop"
+                .to_string(),
+            install_hint_command: String::new(),
+        })
+    }
+
+    /// Push updated display scaling, alignment, zoom, background color, audio, speed, and
+    /// finite-playback mode instantaneously over NDJSON IPC to `niridesk-wallpaperd` / `niridesk-stage`.
+    pub async fn apply_display_live(&mut self, output_dims: Option<(u32, u32)>) -> bool {
+        if let Some((item_key, output_name)) = self.wallpaperd.active_target() {
+            let display = self
+                .state
+                .effective_display_for_output(Some(&item_key), output_name.as_deref());
+            let finite_playback = self.state.playlist.is_finite_playback();
+            let effective_mute = self.effective_muted_for_live_display();
+            self.effective_muted = effective_mute;
+            let engine_prefs = self.state.engine.clone();
+            let volume = self.state.audio.volume;
+            return self
+                .wallpaperd
+                .apply_display_live(
+                    output_name,
+                    &display,
+                    &engine_prefs,
+                    volume,
+                    effective_mute,
+                    finite_playback,
+                    output_dims,
+                )
+                .await;
+        }
+
+        if self.stage.is_active()
+            && let Some((item_key, output_name)) = self.stage.active_target()
+        {
+            let display = self
+                .state
+                .effective_display_for_output(Some(&item_key), output_name.as_deref());
+            return self
+                .stage
+                .set_display_prefs(to_stage_display_prefs(&display))
+                .await
+                .is_ok();
+        }
+        false
+    }
+}

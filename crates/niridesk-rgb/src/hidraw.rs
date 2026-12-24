@@ -8,7 +8,7 @@ use std::ffi::CStr;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -17,6 +17,10 @@ use crate::error::RgbError;
 
 /// Maximum HID report descriptor size defined in `<linux/hid.h>` (`HID_MAX_DESCRIPTOR_SIZE`).
 pub const HID_MAX_DESCRIPTOR_SIZE: usize = 4096;
+
+/// Maximum length representable in Linux's 14-bit `_IOC` size field (`16_383` bytes), preventing
+/// `hidiocsfeature`/`hidiocgfeature` from silently truncating report lengths mod `16_384`.
+pub const HIDRAW_MAX_FEATURE_REPORT_LEN: usize = (1 << IOC_SIZEBITS) - 1;
 
 // Linux generic ioctl encoding (`<asm-generic/ioctl.h>`).
 const IOC_NRBITS: u32 = 8;
@@ -223,26 +227,29 @@ pub struct HidrawDevice {
 }
 
 impl HidrawDevice {
-    /// Open `/dev/hidraw*` strictly read-only (`O_RDONLY | O_NONBLOCK`) for safe ioctl probing.
+    /// Open `/dev/hidraw*` strictly read-only (`O_RDONLY | O_NONBLOCK | O_NOFOLLOW`) for safe ioctl probing.
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, RgbError> {
         let path = path.as_ref().to_path_buf();
         let file = OpenOptions::new()
             .read(true)
             .write(false)
-            .custom_flags(libc::O_NONBLOCK)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
             .open(&path)
             .map_err(|err| map_open_err(&path, err))?;
+        verify_hidraw_char_device(&path, &file)?;
         Ok(Self { path, file })
     }
 
-    /// Open `/dev/hidraw*` read-write (`O_RDWR`) for active hardware commands.
+    /// Open `/dev/hidraw*` read-write (`O_RDWR | O_NOFOLLOW`) for active hardware commands.
     pub fn open_read_write(path: impl AsRef<Path>) -> Result<Self, RgbError> {
         let path = path.as_ref().to_path_buf();
         let file = OpenOptions::new()
             .read(true)
             .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&path)
             .map_err(|err| map_open_err(&path, err))?;
+        verify_hidraw_char_device(&path, &file)?;
         Ok(Self { path, file })
     }
 
@@ -405,6 +412,14 @@ impl HidTransport for HidrawDevice {
                 actual: report.len(),
             });
         }
+        if report.len() > HIDRAW_MAX_FEATURE_REPORT_LEN {
+            return Err(RgbError::OutOfRange {
+                name: "hid_feature_report_len",
+                value: report.len() as u64,
+                min: 2,
+                max: HIDRAW_MAX_FEATURE_REPORT_LEN as u64,
+            });
+        }
         let fd = self.file.as_raw_fd();
         let req = hidiocsfeature(report.len());
         // SAFETY: `fd` is a live hidraw descriptor and `report.as_ptr()` is valid for `report.len()` bytes.
@@ -426,6 +441,14 @@ impl HidTransport for HidrawDevice {
                 actual: buf.len(),
             });
         }
+        if buf.len() > HIDRAW_MAX_FEATURE_REPORT_LEN {
+            return Err(RgbError::OutOfRange {
+                name: "hid_feature_report_len",
+                value: buf.len() as u64,
+                min: 2,
+                max: HIDRAW_MAX_FEATURE_REPORT_LEN as u64,
+            });
+        }
         let fd = self.file.as_raw_fd();
         let req = hidiocgfeature(buf.len());
         // SAFETY: `fd` is a live hidraw descriptor and `buf.as_mut_ptr()` is writable for `buf.len()` bytes.
@@ -441,6 +464,23 @@ impl HidTransport for HidrawDevice {
     }
 }
 
+fn verify_hidraw_char_device(path: &Path, file: &File) -> Result<(), RgbError> {
+    let meta = file.metadata().map_err(|source| RgbError::HidIo {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !meta.file_type().is_char_device() {
+        return Err(RgbError::HidIo {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "path is not a hidraw character device",
+            ),
+        });
+    }
+    Ok(())
+}
+
 fn query_ioctl_string(fd: libc::c_int, req: libc::Ioctl) -> Option<String> {
     let mut buf = [0u8; 256];
     // SAFETY: `buf` is a 256-byte writable buffer matching `len = 256` encoded in `req`.
@@ -448,8 +488,11 @@ fn query_ioctl_string(fd: libc::c_int, req: libc::Ioctl) -> Option<String> {
     if rc <= 0 {
         return None;
     }
-    let cstr = CStr::from_bytes_until_nul(&buf).ok()?;
-    let text = cstr.to_string_lossy().trim().to_string();
+    let valid = &buf[..(rc as usize).min(buf.len())];
+    let raw = CStr::from_bytes_until_nul(valid)
+        .map(|c| c.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| String::from_utf8_lossy(valid).into_owned());
+    let text = raw.trim().to_string();
     if text.is_empty() { None } else { Some(text) }
 }
 

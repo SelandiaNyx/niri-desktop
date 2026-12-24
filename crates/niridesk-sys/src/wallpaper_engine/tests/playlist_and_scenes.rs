@@ -35,6 +35,36 @@ fn gaming_pause_only_triggers_when_output_is_occluded() {
 }
 
 #[test]
+fn screen_lock_and_gaming_smart_mute_invariants_survive_live_updates() {
+    let rt = build_current_thread_rt();
+    let mut state = WallpaperStateFile::default();
+    state.engine.auto_mute = false;
+    state.audio.muted = false;
+    let mut ctrl = WallpaperBackendController::new(
+        std::env::temp_dir().join("unused-wp-lock-mute.json"),
+        state,
+    );
+
+    let locked = rt.block_on(ctrl.set_screen_locked(true));
+    assert!(locked.paused);
+    let after_manual = rt.block_on(ctrl.set_manual_paused(false));
+    assert!(after_manual.paused);
+    let after_sync = rt.block_on(ctrl.sync_smart_pause(false, PerfMode::Balanced, false));
+    assert!(after_sync.paused);
+    assert!(ctrl.is_effectively_paused());
+
+    // Gaming smart-mute must remain active in live display updates even when `engine.auto_mute == false`.
+    let audio = crate::audio::AudioController::new(false);
+    let empty_snap = crate::audio::AudioSnapshot::default();
+    let muted = rt.block_on(ctrl.sync_smart_mute(&audio, &empty_snap, PerfMode::Gaming, true));
+    assert!(muted);
+    assert!(ctrl.effective_muted_for_live_display());
+
+    let unlocked = rt.block_on(ctrl.set_screen_locked(false));
+    assert!(!unlocked.paused);
+}
+
+#[test]
 fn curated_playlist_queue_toggle_order_anti_repeat_and_fallback() {
     let items: Vec<WallpaperItem> = (0..5)
         .map(|i| {

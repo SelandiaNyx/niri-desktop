@@ -7,7 +7,8 @@
 //! It NEVER opens a device for writing and NEVER transmits a single byte to hardware.
 
 use std::ffi::CString;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -17,7 +18,22 @@ use serde::{Deserialize, Serialize};
 use crate::descriptor::{ParsedReportDescriptor, parse_report_descriptor};
 use crate::ene_argb::{ENE_MS_ARGB_PID, ENE_REPORT_ID, ENE_USAGE_PAGE, ENE_VID};
 use crate::error::RgbError;
-use crate::hidraw::{HidrawDevice, HidrawIoctlInfo};
+use crate::hidraw::{HID_MAX_DESCRIPTOR_SIZE, HidrawDevice, HidrawIoctlInfo};
+
+/// Hard cap for reading `/sys/class/hidraw/*/device/uevent`.
+const MAX_SYSFS_UEVENT_BYTES: u64 = 16 * 1024;
+
+fn read_sysfs_bytes_bounded(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    let file = File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > max_bytes {
+        return None;
+    }
+    Some(buf)
+}
 use crate::razer::{
     RAZER_DA_V3_HYPERSPEED_WIRED_PID, RAZER_DA_V3_HYPERSPEED_WIRELESS_PID, RAZER_REPORT_LEN,
     RAZER_VID,
@@ -193,7 +209,9 @@ fn inspect_single_hidraw(
     let dev_path = dev_root.join(hidraw_name);
     let device_dir = sysfs_path.join("device");
 
-    let uevent_text = fs::read_to_string(device_dir.join("uevent")).unwrap_or_default();
+    let uevent_text = read_sysfs_bytes_bounded(&device_dir.join("uevent"), MAX_SYSFS_UEVENT_BYTES)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
     let uevent = parse_uevent(&uevent_text);
 
     let (bus_type, vendor_id, product_id) = uevent
@@ -220,9 +238,9 @@ fn inspect_single_hidraw(
     let permissions = inspect_permissions(&dev_path);
 
     // Read-only report descriptor directly from sysfs (world-readable on Linux even for root-only /dev/hidraw*).
-    let report_descriptor = fs::read(device_dir.join("report_descriptor"))
-        .ok()
-        .and_then(|bytes| parse_report_descriptor(&bytes).ok());
+    let report_descriptor =
+        read_sysfs_bytes_bounded(&device_dir.join("report_descriptor"), HID_MAX_DESCRIPTOR_SIZE as u64)
+            .and_then(|bytes| parse_report_descriptor(&bytes).ok());
 
     // Safe read-only ioctl verification ONLY when current user can open O_RDONLY.
     let ioctl_info = if query_readonly_ioctl && permissions.readable {
