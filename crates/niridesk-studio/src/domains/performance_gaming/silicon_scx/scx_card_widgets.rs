@@ -1,7 +1,7 @@
 //! Widget tree builder for Card `"perf-scx-silicon"` (Sub-Tab 1 `"sched"`).
 //!
 //! - **Owns**: `SiliconCardWidgets`, `RefreshSlot`, and `build_scx_silicon_card`.
-//! - **Does NOT own**: Live snapshot syncing / governor & EPP pill rebuilds (`snapshot_sync.rs`)
+//! - **Does NOT own**: Live snapshot syncing / governor & EPP pill rebuilds (`snapshot_sync/`)
 //!   or the GPU depth strip (`gpu_depth_strip.rs`).
 
 use std::cell::{Cell, RefCell};
@@ -13,10 +13,11 @@ use niridesk_ipc::UiLocale;
 use niridesk_sys::{ScxSchedulerChoice, SystemOpsError, switch_scx_scheduler_via_polkit};
 
 use super::formatters::{format_polkit_outcome_err, scx_full_tooltip, scx_pill_label, scx_short_label};
-use super::snapshot_sync::attach_silicon_refresh;
+use super::snapshot_sync::{attach_silicon_refresh, sanitize_sysfs_display_token};
 use crate::domains::{
-    BadgeKind, DomainCoordinator, SegmentedControl, build_list, build_list_row, build_section_card,
-    build_segmented, make_pill_button, set_badge_state, set_pointer,
+    BadgeKind, DomainCoordinator, SegmentedControl, WeakSegmentedControl, build_list,
+    build_list_row, build_section_card, build_segmented, make_pill_button, set_badge_state,
+    set_pointer,
 };
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
@@ -109,7 +110,7 @@ pub fn build_scx_silicon_card(
     let turbo_syncing = Rc::new(Cell::new(false));
     let refresh_slot: RefreshSlot = Rc::new(RefCell::new(None));
     let refresh_slot_weak = Rc::downgrade(&refresh_slot);
-    let scx_seg_slot: Rc<RefCell<Option<SegmentedControl<ScxSchedulerChoice>>>> =
+    let scx_seg_slot: Rc<RefCell<Option<WeakSegmentedControl<ScxSchedulerChoice>>>> =
         Rc::new(RefCell::new(None));
 
     // Row 1: `sched_ext` kernel scheduler segmented switcher + 1-line live description
@@ -146,7 +147,7 @@ pub fn build_scx_silicon_card(
         let busy_s = Rc::clone(&busy_scx);
         let cur_scx = Rc::clone(&current_scx_choice);
         let seg_lock = Rc::clone(&scx_seg_slot);
-        let badge_w = scx_badge.clone();
+        let badge_w = scx_badge.downgrade();
         let slot_w = refresh_slot_weak.clone();
         let card_weak = card.downgrade();
 
@@ -190,12 +191,14 @@ pub fn build_scx_silicon_card(
                     if let Some(seg) = seg_inner.borrow().as_ref() {
                         seg.set_sensitive(false);
                     }
-                    set_badge_state(
-                        &badge_fin,
-                        BadgeKind::Neutral,
-                        tr(loc, "正在挂载调度器…", "Attaching scheduler..."),
-                    );
-                    let badge_done = badge_fin.clone();
+                    if let Some(badge_fin) = badge_fin.upgrade() {
+                        set_badge_state(
+                            &badge_fin,
+                            BadgeKind::Neutral,
+                            tr(loc, "正在挂载调度器…", "Attaching scheduler..."),
+                        );
+                    }
+                    let badge_done_w = badge_fin.clone();
                     let busy_done = Rc::clone(&busy_fin);
                     let coord_done = coord_fin.clone();
                     let slot_done = slot_fin.clone();
@@ -223,11 +226,13 @@ pub fn build_scx_silicon_card(
                                     coord_done.toast(&msg);
                                 }
                                 Err(ref err) => {
-                                    set_badge_state(
-                                        &badge_done,
-                                        BadgeKind::Err,
-                                        tr(loc, "切换失败", "Failed"),
-                                    );
+                                    if let Some(badge_done) = badge_done_w.upgrade() {
+                                        set_badge_state(
+                                            &badge_done,
+                                            BadgeKind::Err,
+                                            tr(loc, "切换失败", "Failed"),
+                                        );
+                                    }
                                     let msg = format_polkit_outcome_err(
                                         err,
                                         "已取消 Polkit 授权，内核调度器未变更。",
@@ -259,7 +264,7 @@ pub fn build_scx_silicon_card(
     if runtime.read_only_mode {
         scx_seg.set_sensitive(false);
     }
-    *scx_seg_slot.borrow_mut() = Some(scx_seg.clone());
+    *scx_seg_slot.borrow_mut() = Some(scx_seg.downgrade());
     scx_row.trailing.append(&scx_seg.container);
     silicon_list.append(&scx_row.root);
 
@@ -446,7 +451,7 @@ pub fn build_scx_silicon_card(
         turbo_syncing,
         refresh_slot,
         refresh_slot_weak,
-        init_cpu_model: initial.cpu_topology.model_name.trim().to_string(),
+        init_cpu_model: sanitize_sysfs_display_token(&initial.cpu_topology.model_name),
     };
     attach_silicon_refresh(runtime, coord, widgets, loc);
 

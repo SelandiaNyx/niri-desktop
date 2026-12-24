@@ -1,7 +1,7 @@
 //! Pointer motion/drag/right-click gestures, keyboard shortcuts, draw callback,
 //! and WM close request handling for the interactive capture overlay.
 //!
-//! Does NOT build GTK toolbar widgets (`toolbar.rs`) or run deferred post-close exports (`ui_driver.rs`).
+//! Does NOT build GTK toolbar widgets (`toolbar/`) or run deferred post-close exports (`ui_driver.rs`).
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -595,11 +595,13 @@ pub(super) fn attach_overlay_controllers(
             };
             if let Some(tool) = switched_tool {
                 st_c.borrow_mut().tool = tool;
-                for (k, b) in btns_c.borrow().iter() {
-                    if *k == tool {
-                        b.add_css_class("active");
-                    } else {
-                        b.remove_css_class("active");
+                for (k, b_w) in btns_c.borrow().iter() {
+                    if let Some(b) = b_w.upgrade() {
+                        if *k == tool {
+                            b.add_css_class("active");
+                        } else {
+                            b.remove_css_class("active");
+                        }
                     }
                 }
                 canvas_c.queue_draw();

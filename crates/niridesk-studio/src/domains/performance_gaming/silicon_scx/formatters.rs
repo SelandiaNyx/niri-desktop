@@ -7,7 +7,6 @@
 //!   `pcie_speed_to_gen`, `format_pcie_link_summary`, `format_rebar_badge`, and
 //!   `format_polkit_outcome_err`.
 
-use std::fs;
 use std::path::Path;
 
 use niridesk_design::tr;
@@ -34,7 +33,7 @@ fn probe_cpu_scaling_driver_in(cpu_root: &Path) -> Option<String> {
         cpu_root.join("cpufreq/policy0/scaling_driver"),
     ];
     for path in candidates {
-        if let Ok(raw) = fs::read_to_string(path) {
+        if let Ok(raw) = niridesk_sys::fs_safe::read_string_bounded_strict(&path, 1024, false) {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
                 return Some(trimmed.to_string());

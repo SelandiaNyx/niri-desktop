@@ -226,6 +226,37 @@ impl<T: Copy + PartialEq + 'static> WeakSegmentedControl<T> {
         }
         self.suppress.set(false);
     }
+
+    /// Enable or disable a single option if its button is still alive.
+    pub fn set_option_sensitive(&self, value: T, sensitive: bool) {
+        for (opt, weak) in &self.buttons {
+            if *opt == value
+                && let Some(btn) = weak.upgrade()
+            {
+                btn.set_sensitive(sensitive);
+            }
+        }
+    }
+
+    /// Enable or disable all still-alive options.
+    pub fn set_sensitive(&self, sensitive: bool) {
+        for (_, weak) in &self.buttons {
+            if let Some(btn) = weak.upgrade() {
+                btn.set_sensitive(sensitive);
+            }
+        }
+    }
+
+    /// Update an option's tooltip in place if its button is still alive.
+    pub fn set_option_tooltip(&self, value: T, tooltip: Option<&str>) {
+        for (opt, weak) in &self.buttons {
+            if *opt == value
+                && let Some(btn) = weak.upgrade()
+            {
+                btn.set_tooltip_text(tooltip);
+            }
+        }
+    }
 }
 
 /// Build a unified 1-of-N segmented radio bar (`.nd-segmented` + grouped `.nd-seg-btn` items).
