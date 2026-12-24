@@ -5,7 +5,7 @@
 //! - `mod.rs`: surface struct, re-exports, and `NotificationDrawerSurface::new`.
 //! - `sync_and_lifecycle.rs`: runtime anchoring, animations, sync, and synthetic input handlers.
 //! - `controls_and_keys.rs`: OTP copy pill, snooze/quiet controls, and keyboard dispatcher.
-//! - `card_widgets.rs`: `DrawerRenderCtx`, stack headers, notification cards, and widget diffing.
+//! - `card_widgets/`: `DrawerRenderCtx`, stack headers, notification cards, and widget diffing.
 //! - `format_and_sig.rs`: filtering, localized badge strings, and row/group diff signatures.
 //! - `calendar_panel/`, `dnd_schedule.rs`, `grouping.rs`, `otp_extract.rs`, `tests.rs`.
 

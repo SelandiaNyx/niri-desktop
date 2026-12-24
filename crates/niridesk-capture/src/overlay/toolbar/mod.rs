@@ -7,7 +7,7 @@
 //! - `actions`: Single-shot finish closures, weak-ref window close, async OCR/QR, and action buttons.
 //! - `tests`: Inline text Bidi/control sanitization and non-finite font-size clamping tests.
 //!
-//! Does NOT own pointer/keyboard event routing (`pointer_kbd.rs`) or Cairo painting (`canvas_render.rs`).
+//! Does NOT own pointer/keyboard event routing (`pointer_kbd/`) or Cairo painting (`canvas_render.rs`).
 
 use std::cell::RefCell;
 use std::rc::Rc;

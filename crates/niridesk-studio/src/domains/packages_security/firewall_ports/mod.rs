@@ -3,7 +3,7 @@
 //!
 //! - **Owns**:
 //!   - `helpers.rs`: Port input validation, sorting, owner/exposure formatters, keyring summary.
-//!   - `security_card.rs`: Card `"pkg-security"` (firewall toggle, Polkit, keyring, privacy shield).
+//!   - `security_card/`: Card `"pkg-security"` (firewall toggle, Polkit, keyring, privacy shield).
 //!   - `ports_card.rs`: Card `"pkg-ports-rules"` shell, listening ports renderer & add-rule wiring.
 //!   - `ports_rules_refresh.rs`: Async ports/rules refresh closure and rule delete/render logic.
 //! - **Does NOT own**: App store (`app_store.rs`), Arch repos (`repo_upgrade/`), or container

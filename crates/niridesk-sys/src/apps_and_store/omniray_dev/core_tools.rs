@@ -11,7 +11,7 @@
 //!   5. **SHA-256 digest**: `sha256 <text>` via workspace `ring::digest::SHA256`.
 //!   6. **Cryptographic UUID v4**: exact `uuid` / `uuid4` via `ring::rand::SystemRandom`.
 //! - **Explicitly does NOT own**: Cron, HTTP status, errno, signal, or Unicode tools
-//!   (`sysadmin_tools.rs`).
+//!   (`sysadmin_tools/`).
 //! - **Safety invariants**: Zero network calls, zero subprocess spawns, bounded input lengths
 //!   enforced by the `omniray_dev` dispatcher, and strict non-panicking parsing.
 
