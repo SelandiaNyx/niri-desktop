@@ -13,7 +13,8 @@ use niridesk_ipc::stage::{
 use niridesk_ipc::{MediaCommand, OsdPayload, ShellSurface, StudioTab, SurfaceAction, UiLocale};
 
 use super::super::ShellCoordinator;
-use super::super::theme_engine::{CssCacheKey, trim_allocator_memory};
+use super::super::reclaim_budget::trim_allocator_memory;
+use super::super::theme_engine::CssCacheKey;
 use super::super::ui_events::handle_ui_event;
 use super::icon_raster::{
     resolve_app_icon_rgba8, resolve_sni_tray_icon_rgba8, resolve_ui_slot_icon_rgba8,

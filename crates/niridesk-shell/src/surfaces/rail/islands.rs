@@ -536,21 +536,27 @@ impl RailIslandHost {
                 // Reclaim hidden satellite island Mesa EGL swapchain / DMA-BUF buffers after a
                 // brief idle beat so `UnifiedSpine` mode (and rapid style transitions) never pin
                 // stale multi-buffered GPU surfaces indefinitely.
-                glib::timeout_add_local_once(std::time::Duration::from_millis(200), move || {
-                    if gen_reclaim.get() == hide_id
-                        && !host_reclaim.island_should_be_visible(idx)
-                        && !win_reclaim.is_visible()
-                        && !win_reclaim.is_mapped()
-                        && win_reclaim.is_realized()
-                    {
-                        let was_gl = crate::wayland_bridge::window_uses_gl_renderer(&win_reclaim);
-                        WidgetExt::unrealize(&win_reclaim);
-                        if was_gl {
-                            crate::wayland_bridge::schedule_gl_dmabuf_reclaim();
+                glib::source::timeout_add_local_full(
+                    std::time::Duration::from_millis(crate::daemon::island_reclaim_delay_ms(idx)),
+                    glib::Priority::LOW,
+                    move || {
+                        if gen_reclaim.get() == hide_id
+                            && !host_reclaim.island_should_be_visible(idx)
+                            && !win_reclaim.is_visible()
+                            && !win_reclaim.is_mapped()
+                            && win_reclaim.is_realized()
+                        {
+                            let was_gl =
+                                crate::wayland_bridge::window_uses_gl_renderer(&win_reclaim);
+                            WidgetExt::unrealize(&win_reclaim);
+                            if was_gl {
+                                crate::wayland_bridge::schedule_gl_dmabuf_reclaim();
+                            }
+                            crate::daemon::schedule_coalesced_allocator_trim();
                         }
-                        crate::daemon::trim_allocator_memory();
-                    }
-                });
+                        glib::ControlFlow::Break
+                    },
+                );
             },
         );
     }

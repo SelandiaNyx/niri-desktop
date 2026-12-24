@@ -605,21 +605,26 @@ fn schedule_toast_reclaim(
     unmap_seq: Rc<Cell<u64>>,
     seq: u64,
 ) {
-    glib::timeout_add_local_once(Duration::from_millis(350), move || {
-        if items.borrow().is_empty()
-            && unmap_seq.get() == seq
-            && !win.is_visible()
-            && !win.is_mapped()
-            && win.is_realized()
-        {
-            let was_gl = crate::wayland_bridge::window_uses_gl_renderer(&win);
-            WidgetExt::unrealize(&win);
-            if was_gl {
-                crate::wayland_bridge::schedule_gl_dmabuf_reclaim();
+    glib::source::timeout_add_local_full(
+        Duration::from_millis(350),
+        glib::Priority::LOW,
+        move || {
+            if items.borrow().is_empty()
+                && unmap_seq.get() == seq
+                && !win.is_visible()
+                && !win.is_mapped()
+                && win.is_realized()
+            {
+                let was_gl = crate::wayland_bridge::window_uses_gl_renderer(&win);
+                WidgetExt::unrealize(&win);
+                if was_gl {
+                    crate::wayland_bridge::schedule_gl_dmabuf_reclaim();
+                }
+                crate::daemon::schedule_coalesced_allocator_trim();
             }
-            crate::daemon::trim_allocator_memory();
-        }
-    });
+            glib::ControlFlow::Break
+        },
+    );
 }
 
 fn schedule_toast_unmap(

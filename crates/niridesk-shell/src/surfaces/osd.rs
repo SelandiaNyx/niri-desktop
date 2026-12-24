@@ -793,21 +793,26 @@ fn schedule_osd_reclaim(
     seq: u64,
     reclaim_delay_ms: u64,
 ) {
-    glib::timeout_add_local_once(Duration::from_millis(reclaim_delay_ms), move || {
-        if !active.get()
-            && unmap_seq.get() == seq
-            && !win.is_visible()
-            && !win.is_mapped()
-            && win.is_realized()
-        {
-            let was_gl = crate::wayland_bridge::window_uses_gl_renderer(&win);
-            WidgetExt::unrealize(&win);
-            if was_gl {
-                crate::wayland_bridge::schedule_gl_dmabuf_reclaim();
+    glib::source::timeout_add_local_full(
+        Duration::from_millis(reclaim_delay_ms),
+        glib::Priority::LOW,
+        move || {
+            if !active.get()
+                && unmap_seq.get() == seq
+                && !win.is_visible()
+                && !win.is_mapped()
+                && win.is_realized()
+            {
+                let was_gl = crate::wayland_bridge::window_uses_gl_renderer(&win);
+                WidgetExt::unrealize(&win);
+                if was_gl {
+                    crate::wayland_bridge::schedule_gl_dmabuf_reclaim();
+                }
+                crate::daemon::schedule_coalesced_allocator_trim();
             }
-            crate::daemon::trim_allocator_memory();
-        }
-    });
+            glib::ControlFlow::Break
+        },
+    );
 }
 
 fn schedule_osd_unmap(

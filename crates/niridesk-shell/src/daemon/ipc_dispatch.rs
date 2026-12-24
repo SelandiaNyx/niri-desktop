@@ -842,10 +842,7 @@ where
             };
         }
         let loc = rc_coord.borrow().model.locale();
-        rc_coord
-            .borrow()
-            .osd
-            .show_desktop_mode(profile.as_slug(), loc);
+        rc_coord.borrow().present_desktop_mode_osd(profile.as_slug(), loc);
         DaemonResponse::Ack {
             message: format!("mode={} applied={applied}", profile.as_slug()),
         }
@@ -899,8 +896,9 @@ fn execute_monkey_probe(
                         if let Some(timer) = guard.css_apply_timer.take() {
                             timer.remove();
                         }
-                        guard.flush_deferred_theme_housekeeping();
+                        guard.flush_deferred_theme_housekeeping_sync();
                     }
+                    super::cancel_and_flush_allocator_trim();
                     // Also reclaim inactive, already-unmapped OSD/Toast surfaces so transient
                     // `DesktopMode` or notification bursts never pin DMA-BUFs across health probes.
                     let idle_transient_wins = [

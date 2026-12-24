@@ -47,7 +47,8 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 
 use super::ShellCoordinator;
 use super::ipc_dispatch::{MainLoopIpcCall, handle_ipc_request};
-use super::theme_engine::{install_day_night_scheduler, trim_allocator_memory};
+use super::reclaim_budget::trim_allocator_memory;
+use super::theme_engine::install_day_night_scheduler;
 use super::ui_events::handle_ui_event;
 use crate::APP_ID;
 use crate::backend::spawn_backend_hub;

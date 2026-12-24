@@ -4,8 +4,9 @@
 //! - `surfaces_lifecycle`: Layer-shell surface presentation/retirement, `KeyboardMode` coalescing,
 //!   deferred offscreen unmaps & `wl_region` click-through masks, sibling overlay mutual exclusion,
 //!   Studio Niri-aware `Mod+I` lifecycle, monitor hotplug reflow, compositor blur, and UI flush.
+//! - `reclaim_budget`: Coalesced `LOW`-priority `malloc_trim(0)` and staggered island reclaim delays.
 //! - `theme_engine`: Bounded LRU `GtkCssProvider` cache, live theme/eye-care/corner/edge/locale
-//!   hot-swaps, `appearance.json`/`language.json` persistence, and 16ms deferred CSS cascade.
+//!   hot-swaps, `appearance.json`/`language.json` persistence, and two-phase `LOW`-priority CSS cascade.
 //! - `domain_pipelines`: Clipboard WAL ingestion & app launch, SwayNC notification rule evaluation,
 //!   mixed-media wallpaper transitions, screen recording/OCR capture feedback, and AI streaming.
 //! - `ui_events`: GTK4 main-loop `UiEvent` dispatcher for hardware/compositor controls, SNI tray,
@@ -29,14 +30,18 @@ mod domain_pipelines;
 mod gtk_log_guard;
 mod ipc_dispatch;
 mod passkey_events;
+mod reclaim_budget;
 mod runtime;
 mod stage_rail_bridge;
 mod surfaces_lifecycle;
 mod theme_engine;
 mod ui_events;
 
+pub(crate) use reclaim_budget::{
+    cancel_and_flush_allocator_trim, island_reclaim_delay_ms, schedule_coalesced_allocator_trim,
+    trim_allocator_memory,
+};
 pub(crate) use stage_rail_bridge::match_desktop_app_for_stage;
-pub(crate) use theme_engine::trim_allocator_memory;
 
 #[cfg(test)]
 mod tests;

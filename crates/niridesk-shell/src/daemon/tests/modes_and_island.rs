@@ -397,3 +397,72 @@ fn dynamic_island_daemon_lifecycle_click_promote_sibling_exclusion_and_stage_pro
         assert_eq!(coord.borrow().island_open_trigger, None);
     });
 }
+
+#[test]
+fn desktop_mode_delegates_osd_to_stage_without_waking_gtk_osd() {
+    crate::run_on_gtk_test_thread(|| {
+        if !crate::init_gtk_test_display() {
+            return;
+        }
+        let app = gtk4::Application::builder()
+            .application_id("org.niridesk.Shell.DesktopModeStageOsdParityTest")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let store = StateStore::open_in_memory().unwrap();
+        let model = ShellModel::new(false, store, UserDesktopState::default());
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (notif_sig_tx, _notif_sig_rx) = mpsc::unbounded_channel();
+        let backend = BackendHandle {
+            cmd_tx,
+            notif_sig_tx,
+            brightness: BrightnessController::spawn_with_backend(
+                BrightnessBackend::Unavailable,
+                Duration::ZERO,
+            ),
+        };
+        let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
+        let (event_tx, _event_rx) = broadcast::channel(32);
+        let coord = ShellCoordinator::build(&app, model, backend, ui_tx, event_tx);
+        {
+            let mut g = coord.borrow_mut();
+            g.stage_rail_active = true;
+            g.stage_osd_disabled = false;
+        }
+
+        let snap_path = std::env::temp_dir().join(format!(
+            "niridesk-dm-stage-osd-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&snap_path);
+        let resp = super::ipc_dispatch::handle_desktop_mode_with_dispatch(
+            &coord,
+            "focus",
+            &snap_path,
+            false,
+            |_rc, _req| DaemonResponse::Ack {
+                message: "ok".to_string(),
+            },
+        );
+        assert!(matches!(resp, DaemonResponse::Ack { .. }));
+        assert!(
+            !coord.borrow().osd.is_active(),
+            "GTK4 OSD must remain inactive when Stage OSD delegation is enabled"
+        );
+        let mut saw_stage_show_osd = false;
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if matches!(
+                cmd,
+                BackendCommand::StageRequest(ref req)
+                    if matches!(**req, niridesk_ipc::stage::StageRequest::ShowOsd { .. })
+            ) {
+                saw_stage_show_osd = true;
+            }
+        }
+        assert!(
+            saw_stage_show_osd,
+            "expected DesktopMode('focus') to delegate OSD via StageRequest::ShowOsd"
+        );
+        let _ = std::fs::remove_file(&snap_path);
+    });
+}

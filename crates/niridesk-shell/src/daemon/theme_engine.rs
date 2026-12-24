@@ -27,6 +27,7 @@ use std::path::Path;
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use gtk4::prelude::WidgetExt;
 use niridesk_design::{
     ColorMode, CornerProfile, DayNightSchedule, DynamicThemeRequest, DynamicVariant, EyeCareMode,
     Rgb, default_preset, default_schedule_path, evaluate_schedule, find_preset,
@@ -37,6 +38,9 @@ use niridesk_ipc::{DaemonEvent, DockEdge, OsdPayload, RailStyle, UiLocale};
 use niridesk_sys::{AppearanceConfigFile, LanguageConfigFile, load_user_desktop_state};
 
 use super::ShellCoordinator;
+use super::reclaim_budget::{
+    cancel_and_flush_allocator_trim, schedule_coalesced_allocator_trim, trim_allocator_memory,
+};
 use crate::state::{BackendCommand, set_clock_timezone_override};
 
 /// Full theme & desktop customization parameters accepted by `ReloadTheme` / `SetDockEdge` / `SetLocale`.
@@ -135,13 +139,6 @@ impl CssCacheKey {
 }
 
 pub(super) const MAX_DYNAMIC_CSS_CACHE_ENTRIES: usize = 2;
-
-pub(crate) fn trim_allocator_memory() {
-    // SAFETY: `malloc_trim(0)` is standard thread-safe glibc heap trimming on Arch Linux.
-    unsafe {
-        let _ = libc::malloc_trim(0);
-    }
-}
 
 /// Fault-isolated state machine evaluating [`DayNightSchedule`] on local clock ticks with a
 /// manual-override latch that suppresses fighting the user until the next sunrise/sunset or
@@ -1164,7 +1161,21 @@ impl ShellCoordinator {
             || self.idle_theme_trim_scheduled
     }
 
-    pub(super) fn flush_deferred_theme_housekeeping(&mut self) {
+    pub(super) fn flush_procedural_wallpaper_if_dirty(&mut self) {
+        if !self.procedural_wallpaper_dirty {
+            return;
+        }
+        self.procedural_wallpaper_dirty = false;
+        if self.wallpaper.is_using_procedural()
+            && self.wallpaper.window.is_visible()
+            && self.wallpaper.window.is_mapped()
+        {
+            let theme = self.model.theme.clone();
+            self.wallpaper.apply_wallpaper(None, &theme, false);
+        }
+    }
+
+    fn flush_css_phase(&mut self) -> bool {
         let mut flushed_css = false;
         if self.applied_display_css_provider != self.css_provider {
             flushed_css = true;
@@ -1178,20 +1189,47 @@ impl ShellCoordinator {
             }
             self.sync_compositor_blur_all();
         }
-        if self.procedural_wallpaper_dirty {
-            self.procedural_wallpaper_dirty = false;
-            if self.wallpaper.is_using_procedural() {
-                let theme = self.model.theme.clone();
-                self.wallpaper.apply_wallpaper(None, &theme, false);
-            }
-        }
         if flushed_css && crate::wayland_bridge::window_uses_gl_renderer(&self.rail.window) {
             crate::wayland_bridge::schedule_gl_dmabuf_reclaim();
         }
+        flushed_css
+    }
+
+    /// Run Phase 1 of deferred theme housekeeping (display CSS cascade + Rail/QuickDeck sync + blur)
+    /// and return `true` when a visible procedural wallpaper repaint should run on a separate
+    /// follow-up `LOW`-priority tick so the two repaints never stack inside one main-loop frame.
+    pub(super) fn flush_deferred_theme_housekeeping_step(&mut self) -> bool {
+        let flushed_css = self.flush_css_phase();
+        if self.idle_theme_trim_scheduled {
+            self.idle_theme_trim_scheduled = false;
+            schedule_coalesced_allocator_trim();
+        }
+        if self.procedural_wallpaper_dirty {
+            let needs_visible_repaint = self.wallpaper.is_using_procedural()
+                && self.wallpaper.window.is_visible()
+                && self.wallpaper.window.is_mapped();
+            if !needs_visible_repaint {
+                self.procedural_wallpaper_dirty = false;
+                return false;
+            }
+            if flushed_css {
+                return true;
+            }
+            self.flush_procedural_wallpaper_if_dirty();
+        }
+        false
+    }
+
+    /// Synchronously flush both deferred housekeeping phases and any coalesced allocator trim so
+    /// `MonkeyAction::HealthMetrics` always measures settled RSS and CSS warnings.
+    pub(super) fn flush_deferred_theme_housekeeping_sync(&mut self) {
+        let _ = self.flush_css_phase();
+        self.flush_procedural_wallpaper_if_dirty();
         if self.idle_theme_trim_scheduled {
             self.idle_theme_trim_scheduled = false;
             trim_allocator_memory();
         }
+        cancel_and_flush_allocator_trim();
     }
 }
 
@@ -1204,14 +1242,38 @@ pub(super) fn schedule_deferred_theme_housekeeping(rc_coord: &Rc<RefCell<ShellCo
         prev.remove();
     }
     let weak = Rc::downgrade(rc_coord);
-    let src = glib::timeout_add_local_once(Duration::from_millis(16), move || {
-        let Some(strong) = weak.upgrade() else {
-            return;
-        };
-        let mut guard = strong.borrow_mut();
-        guard.css_apply_timer = None;
-        guard.flush_deferred_theme_housekeeping();
-    });
+    let src = glib::source::timeout_add_local_full(
+        Duration::from_millis(24),
+        glib::Priority::LOW,
+        move || {
+            let Some(strong) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            let needs_wp = {
+                let mut guard = strong.borrow_mut();
+                guard.css_apply_timer = None;
+                guard.flush_deferred_theme_housekeeping_step()
+            };
+            if needs_wp {
+                let wp_weak = Rc::downgrade(&strong);
+                let wp_src = glib::source::timeout_add_local_full(
+                    Duration::from_millis(32),
+                    glib::Priority::LOW,
+                    move || {
+                        let Some(s) = wp_weak.upgrade() else {
+                            return glib::ControlFlow::Break;
+                        };
+                        let mut g = s.borrow_mut();
+                        g.css_apply_timer = None;
+                        g.flush_procedural_wallpaper_if_dirty();
+                        glib::ControlFlow::Break
+                    },
+                );
+                strong.borrow_mut().css_apply_timer = Some(wp_src);
+            }
+            glib::ControlFlow::Break
+        },
+    );
     rc_coord.borrow_mut().css_apply_timer = Some(src);
 }
 
