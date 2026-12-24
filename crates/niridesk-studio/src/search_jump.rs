@@ -1075,6 +1075,24 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
             sub_en: "Prevent unwanted wake-from-suspend events via isolated udev and tmpfiles.d rules",
             kw: "wakeup acpi usb suspend sleep udev tmpfiles 唤醒源 休眠唤醒 睡眠唤醒",
         },
+        StaticCardSpec {
+            tab: StudioTab::Appearance,
+            card_id: "appearance-accessibility",
+            zh: "无障碍与视觉舒适度",
+            en: "Accessibility & Visual Comfort",
+            sub_zh: "一键联动高对比度、大号指针、全局字号缩放与减弱动效",
+            sub_en: "Coordinate high contrast, large cursors, text scaling, and reduced motion across GTK, Niri, and portal settings",
+            kw: "accessibility high contrast cursor size text scale reduced motion 无障碍 高对比度 大号指针 减弱动效",
+        },
+        StaticCardSpec {
+            tab: StudioTab::PerformanceGaming,
+            card_id: "perf-power-endurance",
+            zh: "功耗估算与精细续航策略",
+            en: "Power Telemetry & Endurance",
+            sub_zh: "直接读取内核 sysfs 估算整机功耗、电池健康与剩余续航，并持久化节能策略",
+            sub_en: "Read kernel sysfs directly for wattage, battery health, and runtime estimates, with persistent power tuning",
+            kw: "power battery endurance wattage aspm alpm epp platform_profile 功耗 续航 电池健康 节能策略",
+        },
     ];
 
     for spec in static_cards {
@@ -1412,6 +1430,10 @@ mod tests {
             ("cups ipp printer queue", "net-cups-printers"),
             ("唤醒源 acpi usb", "perf-wakeup-sources"),
             ("acpi usb wakeup sources", "perf-wakeup-sources"),
+            ("无障碍 高对比度", "appearance-accessibility"),
+            ("accessibility high contrast", "appearance-accessibility"),
+            ("功耗 续航 节能", "perf-power-endurance"),
+            ("battery endurance power tune", "perf-power-endurance"),
         ] {
             let hits = search_jump_catalog(&catalog, query, 5);
             assert!(

@@ -13,9 +13,11 @@
 //! - **Safety invariants**: Zero new crates, zero C bindings, zero hardcoded paths/usernames;
 //!   every privileged write backs up first and executes exclusively via `crate::polkit`.
 
+pub mod accessibility;
 pub mod cups_printers;
 pub mod firmware_usb_trust;
 pub mod media_privacy;
+pub mod power_endurance;
 pub mod snapper_coredump;
 pub mod users_biometrics_locale;
 pub mod wakeup_sources;
@@ -31,9 +33,11 @@ use crate::fs_safe;
 use crate::polkit::{PkexecError, run_pkexec_sync};
 use crate::system_ops::{SystemOpsError, create_config_backup_bytes};
 
+pub use accessibility::*;
 pub use cups_printers::*;
 pub use firmware_usb_trust::*;
 pub use media_privacy::*;
+pub use power_endurance::*;
 pub use snapper_coredump::*;
 pub use users_biometrics_locale::*;
 pub use wakeup_sources::*;

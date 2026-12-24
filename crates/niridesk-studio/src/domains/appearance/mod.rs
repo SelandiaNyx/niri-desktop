@@ -29,6 +29,7 @@
 //!   `ScrolledWindow`. [`AppearanceSyncHooks`] coordinates theme mutations across sub-tabs and
 //!   top-bar mode toggles using a re-entrancy guard so sibling widgets never panic or loop.
 
+pub mod accessibility_ui;
 pub mod dynamic_remix;
 pub mod fonts_sync;
 pub mod identity_account;
@@ -316,6 +317,16 @@ pub fn build_appearance_domain(
         &layout_card,
     );
     layout_page.append(&layout_card);
+
+    let a11y_card = accessibility_ui::build_accessibility_card(runtime, coord, &hooks, loc);
+    coord.register_card_in_subtab(
+        "appearance-accessibility",
+        &pane.switch_to,
+        "layout",
+        &layout_scroller,
+        &a11y_card,
+    );
+    layout_page.append(&a11y_card);
 
     let stage_policy_card = stage_policy::build_stage_policy_card(runtime, coord, &hooks, loc);
     let stage_policy_disclosure = build_disclosure(

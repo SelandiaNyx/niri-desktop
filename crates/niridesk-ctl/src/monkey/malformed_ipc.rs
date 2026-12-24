@@ -377,6 +377,8 @@ pub(super) async fn run_studio_card_validation_fuzz(
         (StudioTab::StorageServices, "storage-snapper-coredump"),
         (StudioTab::AudioCapture, "audio-privacy-shield"),
         (StudioTab::PerformanceGaming, "perf-wakeup-sources"),
+        (StudioTab::Appearance, "appearance-accessibility"),
+        (StudioTab::PerformanceGaming, "perf-power-endurance"),
         (StudioTab::PerformanceGaming, "perf-scx-silicon"),
         (StudioTab::Appearance, "foo_bar_09"),
         (StudioTab::ConfigsAudit, max_valid_id.as_str()),

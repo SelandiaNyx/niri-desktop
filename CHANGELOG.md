@@ -5,6 +5,16 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Accessibility Hub & Pure-Rust `sysfs` Power/Endurance Center (Track 2 — Sub-Wave T2 · `v0.3.0` Complete)
+- **Global Accessibility Hub (`niridesk-sys::os_convergence::accessibility` + Domain 1 `appearance-accessibility`)**:
+  - 4 quick presets (`Standard`, `VisionComfort`, `HighContrastLarge`, `MotionSafe`), high-contrast solid-surface lock (`opacity_override = 1.0`), global reduced-motion sync, cursor size (`24/32/48px`), text scale (`100..=135%`), and one-click baseline rollback persisted to `$XDG_STATE_HOME/niridesk/accessibility.json` (`0o600`, `O_NOFOLLOW`).
+  - Losslessly patches GTK3/GTK4 `settings.ini`, `conf/input.kdl` (`xcursor-size`), `conf/desktop-settings.kdl` (`animations_enabled`), and bounded best-effort `gsettings` keys.
+- **Pure-Rust `sysfs` Power & Endurance Center (`niridesk-sys::os_convergence::power_endurance` + Domain 6 `perf-power-endurance`)**:
+  - Supports both `energy_*` (µWh/µW) and `charge_* × voltage_now` (µAh/µA × µV) primary system batteries (skipping `scope=Device` HID batteries) with health %, cycle count, live watts, and time-to-empty / time-to-full estimates; clean desktop degradation when no battery is present.
+  - D3cold-safe `hwmon` `power1_{average,input}` wattage rail reader (skips `suspended` PCI devices), dynamic ACPI `platform_profile` switcher validated against live sysfs choices, and single-prompt Polkit `/etc/tmpfiles.d/98-niridesk-power-tune.conf` presets (`MaxEndurance` / `Balanced` / `MaxPerformance`) emitting only supported PCIe ASPM / SATA ALPM / CPU EPP / `nmi_watchdog` knobs.
+- **Full parity & allowlist sync**: Added `ASPM`, `ALPM`, `RAPL`, `AC`, and `Wh` unit suffix in `niridesk-design/src/i18n.rs`; wired `search_jump.rs` (`jump_cards_audited=110`), Omni-Ray `commands_catalog.rs` (`108` unique Studio cards) & `query_engine.rs`, and `malformed_ipc.rs` (`31` `OpenStudioCard` probes).
+- **Verified**: `clippy -D warnings` 0 warnings, `./check.sh --config && ./check.sh --tests` exit 0 (**`SUITES=39 TOTAL_PASSED=1038 TOTAL_FAILED=0 TOTAL_IGNORED=0`**), **8/8 `--self-test` green** (`niridesk-studio`: `max_domain_min_w=706 <= 728`, `widgets=22,846`, `zh/en=11,613`, `jump_cards_audited=110`), and canonical `--ephemeral` + `NIRIDESK_PRIVATE_PROBE=1` isolated headless Chaos Monkey **`MONKEY_RC=0`** (`1,420 ops`, `6.021 s`, `p50=0.184 ms`, `p95=4.683 ms`, `p99=7.738 ms`, `max=15.763 ms < 50 ms`, `RSS delta=+13,832 KiB`, `FD delta=+0`, `gtk_warnings=[]`, `0` Niri warnings; noted 2 teardown `GDK_IS_SURFACE` lines in `shell.log` for Track 3 audit).
+
 ### Zero-PII Diagnostic Bundle & CLI Cleanup (Track 2 — Sub-Wave T1)
 - **Pure-Rust `niridesk-ctl doctor [--bundle <path.tar.gz>] [--no-journal] [--journal-lines <1..=500>]`** (zero `niridesk-sys` dependency, preserving ultra-lean CLI `ldd` with zero GTK):
   - Added `flate2` + `tar` workspace deps to `niridesk-ctl` and modularized `crates/niridesk-ctl/src/doctor/{mod,redact,collect,archive,tests}.rs`.

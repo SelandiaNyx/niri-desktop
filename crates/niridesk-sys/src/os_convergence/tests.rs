@@ -233,3 +233,127 @@ GLAN\t  S4\t*disabled  pci:0000:00:1f.6
 
     let _live = probe_wakeup_sources();
 }
+
+#[test]
+fn accessibility_presets_state_baseline_and_gtk_ini_patching() {
+    let td = TempDirGuard::new("a11y");
+    let state_path = td.0.join("accessibility.json");
+    let niri_dir = td.0.join("niri");
+    let gtk3 = td.0.join("gtk3/settings.ini");
+    let gtk4 = td.0.join("gtk4/settings.ini");
+    fs::create_dir_all(niri_dir.join("conf")).unwrap();
+    fs::create_dir_all(gtk3.parent().unwrap()).unwrap();
+    fs::create_dir_all(gtk4.parent().unwrap()).unwrap();
+    fs::write(&gtk4, "[Settings]\ngtk-enable-animations=1\n").unwrap();
+    fs::write(
+        niri_dir.join("conf/input.kdl"),
+        "cursor {\n    xcursor-theme \"Adwaita\"\n    xcursor-size 24\n}\n",
+    )
+    .unwrap();
+
+    let init = probe_accessibility_state_in(&state_path, &niri_dir, Some(&gtk4));
+    assert_eq!(init.cursor_size, 24);
+    assert!(!init.gtk_animations_disabled);
+    assert!(!init.has_baseline);
+
+    let hc = AccessibilityPreset::HighContrastLarge.to_state();
+    assert!(hc.high_contrast && hc.cursor_size == 48 && hc.reduced_motion);
+    let applied = apply_accessibility_state_in(
+        &state_path,
+        &niri_dir,
+        Some(&gtk3),
+        Some(&gtk4),
+        &hc,
+        false,
+    )
+    .unwrap();
+    assert!(applied.has_baseline);
+    assert_eq!(applied.matching_preset(), Some(AccessibilityPreset::HighContrastLarge));
+    let g4_after = fs::read_to_string(&gtk4).unwrap();
+    assert!(g4_after.contains("gtk-enable-animations=0"));
+    assert!(g4_after.contains("gtk-cursor-theme-size=48"));
+    let input_after = fs::read_to_string(niri_dir.join("conf/input.kdl")).unwrap();
+    assert!(input_after.contains("xcursor-size 48"));
+}
+
+#[test]
+fn power_endurance_probes_energy_charge_desktop_d3cold_and_tmpfiles() {
+    // 1. Laptop with energy_* (µWh/µW) discharging battery + ACPI profile + suspended dGPU hwmon
+    let td = TempDirGuard::new("pwr-energy");
+    let sys = td.0.join("sys");
+    let proc = td.0.join("proc");
+    fs::create_dir_all(sys.join("class/power_supply/BAT0")).unwrap();
+    fs::create_dir_all(sys.join("class/power_supply/AC")).unwrap();
+    fs::create_dir_all(sys.join("class/hwmon/hwmon0")).unwrap();
+    fs::create_dir_all(sys.join("class/hwmon/hwmon1/device/power")).unwrap();
+    fs::create_dir_all(sys.join("firmware/acpi")).unwrap();
+    fs::create_dir_all(sys.join("module/pcie_aspm/parameters")).unwrap();
+    fs::create_dir_all(sys.join("class/scsi_host/host0")).unwrap();
+    fs::create_dir_all(sys.join("devices/system/cpu/cpu0/cpufreq")).unwrap();
+    fs::create_dir_all(proc.join("sys/kernel")).unwrap();
+
+    fs::write(sys.join("class/power_supply/AC/type"), "Mains\n").unwrap();
+    fs::write(sys.join("class/power_supply/AC/online"), "0\n").unwrap();
+    fs::write(sys.join("class/power_supply/BAT0/type"), "Battery\n").unwrap();
+    fs::write(sys.join("class/power_supply/BAT0/status"), "Discharging\n").unwrap();
+    fs::write(sys.join("class/power_supply/BAT0/capacity"), "50\n").unwrap();
+    fs::write(sys.join("class/power_supply/BAT0/energy_now"), "25000000\n").unwrap();
+    fs::write(sys.join("class/power_supply/BAT0/energy_full"), "50000000\n").unwrap();
+    fs::write(sys.join("class/power_supply/BAT0/energy_full_design"), "62500000\n").unwrap();
+    fs::write(sys.join("class/power_supply/BAT0/power_now"), "10000000\n").unwrap();
+    fs::write(sys.join("class/power_supply/BAT0/cycle_count"), "120\n").unwrap();
+
+    // Active package rail (12 W) vs suspended dGPU rail (MUST be skipped!)
+    fs::write(sys.join("class/hwmon/hwmon0/name"), "coretemp\n").unwrap();
+    fs::write(sys.join("class/hwmon/hwmon0/power1_average"), "12000000\n").unwrap();
+    fs::write(sys.join("class/hwmon/hwmon1/name"), "amdgpu\n").unwrap();
+    fs::write(sys.join("class/hwmon/hwmon1/power1_input"), "99000000\n").unwrap();
+    fs::write(sys.join("class/hwmon/hwmon1/device/power/runtime_status"), "suspended\n").unwrap();
+
+    fs::write(sys.join("firmware/acpi/platform_profile"), "balanced\n").unwrap();
+    fs::write(sys.join("firmware/acpi/platform_profile_choices"), "low-power balanced performance\n").unwrap();
+    fs::write(sys.join("module/pcie_aspm/parameters/policy"), "[default] performance powersave\n").unwrap();
+    fs::write(sys.join("class/scsi_host/host0/link_power_management_policy"), "med_power_with_dipm\n").unwrap();
+    fs::write(sys.join("devices/system/cpu/cpu0/cpufreq/energy_performance_preference"), "balance_power\n").unwrap();
+    fs::write(proc.join("sys/kernel/nmi_watchdog"), "0\n").unwrap();
+
+    let snap = probe_power_endurance_in(&sys, &proc, &td.0.join("missing.conf"));
+    assert_eq!(snap.ac_online, Some(false));
+    let bat = snap.battery.expect("BAT0 present");
+    assert_eq!(bat.capacity_percent, 50);
+    assert!((bat.power_watts.unwrap() - 10.0).abs() < 0.01);
+    assert!((bat.health_percent.unwrap() - 80.0).abs() < 0.1);
+    assert_eq!(bat.cycle_count, Some(120));
+    assert_eq!(bat.estimated_minutes, Some(150));
+    assert_eq!(snap.power_rails.len(), 1, "suspended dGPU hwmon must be skipped");
+    assert_eq!(snap.pcie_aspm_policy.as_deref(), Some("default"));
+    assert_eq!(snap.nmi_watchdog_enabled, Some(false));
+    assert!(validate_platform_profile("low-power", &snap.platform_profile_choices).is_ok());
+    assert!(validate_platform_profile("turbo;evil", &snap.platform_profile_choices).is_err());
+
+    let tf = render_power_tune_tmpfiles_conf(PowerSavingPreset::MaxEndurance, &sys);
+    assert!(tf.contains("powersupersave"));
+    assert!(tf.contains("min_power"));
+    assert!(tf.contains("energy_performance_preference"));
+
+    // 2. Laptop with charge_* (µAh × µV) charging battery
+    let td2 = TempDirGuard::new("pwr-charge");
+    let sys2 = td2.0.join("sys");
+    fs::create_dir_all(sys2.join("class/power_supply/BAT1")).unwrap();
+    fs::write(sys2.join("class/power_supply/BAT1/type"), "Battery\n").unwrap();
+    fs::write(sys2.join("class/power_supply/BAT1/status"), "Charging\n").unwrap();
+    fs::write(sys2.join("class/power_supply/BAT1/capacity"), "50\n").unwrap();
+    fs::write(sys2.join("class/power_supply/BAT1/voltage_now"), "12000000\n").unwrap();
+    fs::write(sys2.join("class/power_supply/BAT1/charge_now"), "2000000\n").unwrap();
+    fs::write(sys2.join("class/power_supply/BAT1/charge_full"), "4000000\n").unwrap();
+    fs::write(sys2.join("class/power_supply/BAT1/current_now"), "2000000\n").unwrap();
+    let snap2 = probe_power_endurance_in(&sys2, &proc, &td2.0.join("missing.conf"));
+    let b2 = snap2.battery.expect("BAT1 present");
+    assert_eq!(b2.estimated_minutes, Some(60));
+    assert!((b2.power_watts.unwrap() - 24.0).abs() < 0.01);
+
+    // 3. Desktop with zero batteries degrades cleanly
+    let td3 = TempDirGuard::new("pwr-desktop");
+    let snap3 = probe_power_endurance_in(&td3.0.join("sys"), &proc, &td3.0.join("missing.conf"));
+    assert!(snap3.battery.is_none());
+}

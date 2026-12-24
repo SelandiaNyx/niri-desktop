@@ -39,6 +39,7 @@ pub mod device_tree_ui;
 pub mod gaming_affinity;
 pub mod hwmon_usb_power;
 pub mod io_monitor;
+pub mod power_endurance_ui;
 pub mod silicon_scx;
 pub mod task_manager;
 pub mod task_manager_tree;
@@ -420,6 +421,16 @@ pub fn build_performance_gaming_domain(
         &usb_power_card,
     );
     power_usb_page.append(&usb_power_card);
+
+    let endurance_card = power_endurance_ui::build_power_endurance_card(runtime, coord, loc);
+    coord.register_card_in_subtab(
+        "perf-power-endurance",
+        &pane.switch_to,
+        "power-usb",
+        &power_usb_scroller,
+        &endurance_card,
+    );
+    power_usb_page.append(&endurance_card);
 
     let wakeup_card = wakeup_sources_ui::build_wakeup_sources_card(runtime, coord, loc);
     coord.register_card_in_subtab(

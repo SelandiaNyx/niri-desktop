@@ -646,6 +646,10 @@ const ALLOWED_ZH_LATIN_PROPER_NOUNS: &[&str] = &[
     "PCM",
     "PWM",
     "ACPI",
+    "ASPM",
+    "ALPM",
+    "RAPL",
+    "AC",
     "UEFI",
     "BIOS",
     "TPM",
@@ -784,6 +788,7 @@ fn is_numeric_unit_or_version(token: &str) -> bool {
             | "Mbps"
             | "Gbps"
             | "W"
+            | "Wh"
             | "mW"
             | "V"
             | "mV"

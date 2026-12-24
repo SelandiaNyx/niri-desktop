@@ -744,6 +744,8 @@ mod tests {
             ("fwupd", "pkg-firmware-trust"),
             ("cups", "net-cups-printers"),
             ("wakeup", "perf-wakeup-sources"),
+            ("accessibility", "appearance-accessibility"),
+            ("endurance", "perf-power-endurance"),
         ] {
             let hits = query_command_palette_only(query);
             assert!(

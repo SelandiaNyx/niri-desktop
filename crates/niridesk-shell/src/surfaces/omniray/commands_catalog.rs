@@ -1669,6 +1669,26 @@ pub(crate) const STUDIO_SETTINGS: &[StudioSettingEntry] = &[
         subtitle_en: "Prevent unwanted wake-from-suspend events via isolated udev and tmpfiles.d rules",
         keywords: "perf-wakeup-sources wakeup acpi usb udev tmpfiles 唤醒源 睡眠唤醒",
     },
+    StudioSettingEntry {
+        tab: StudioTab::Appearance,
+        card_id: "appearance-accessibility",
+        icon_name: "preferences-desktop-accessibility-symbolic",
+        title_zh: "无障碍与视觉舒适度",
+        title_en: "Accessibility & Visual Comfort",
+        subtitle_zh: "一键联动高对比度、大号指针、全局字号缩放与减弱动效",
+        subtitle_en: "Coordinate high contrast, large cursors, text scaling, and reduced motion",
+        keywords: "appearance-accessibility accessibility high contrast cursor motion 无障碍 高对比度 减弱动效",
+    },
+    StudioSettingEntry {
+        tab: StudioTab::PerformanceGaming,
+        card_id: "perf-power-endurance",
+        icon_name: "battery-good-symbolic",
+        title_zh: "功耗估算与精细续航策略",
+        title_en: "Power Telemetry & Endurance",
+        subtitle_zh: "读取内核 sysfs 估算整机功耗、电池健康与剩余续航并持久化节能策略",
+        subtitle_en: "Read kernel sysfs wattage, battery health, and runtime estimates with power tuning",
+        keywords: "perf-power-endurance power battery endurance aspm alpm epp 功耗 续航 电池健康",
+    },
 ];
 
 /// Audit every [`OS_ACTIONS`] and [`STUDIO_SETTINGS`] entry for valid `card_id` format and strict
@@ -1792,6 +1812,8 @@ mod tests {
             ("audio-privacy-shield", StudioTab::AudioCapture),
             ("net-cups-printers", StudioTab::NetworkRemote),
             ("perf-wakeup-sources", StudioTab::PerformanceGaming),
+            ("appearance-accessibility", StudioTab::Appearance),
+            ("perf-power-endurance", StudioTab::PerformanceGaming),
         ];
 
         for (expected_id, expected_tab) in expected_wave5_6 {
@@ -1811,8 +1833,8 @@ mod tests {
 
         assert_eq!(
             STUDIO_SETTINGS.len(),
-            106,
-            "expected full 100% parity (106 unique Studio cards) in STUDIO_SETTINGS"
+            108,
+            "expected full 100% parity (108 unique Studio cards) in STUDIO_SETTINGS"
         );
     }
 
