@@ -449,6 +449,12 @@ pub(in crate::domains::appearance) fn build_users_biometrics_card(
 
     *refresh_slot.borrow_mut() = Some(Rc::clone(&do_refresh));
     {
+        let slot_clear = Rc::clone(&refresh_slot);
+        card.connect_destroy(move |_| {
+            slot_clear.borrow_mut().take();
+        });
+    }
+    {
         let rf = Rc::clone(&do_refresh);
         refresh_btn.connect_clicked(move |_| rf());
     }

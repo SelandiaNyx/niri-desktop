@@ -546,6 +546,15 @@ pub fn build_audio_capture_domain(
 
     shared.apply_snapshot(&initial.audio_snapshot);
 
+    {
+        let shared_destroy = shared.clone();
+        outer_scroller.connect_destroy(move |_| {
+            shared_destroy.refresh_cards_hook.borrow_mut().take();
+            shared_destroy.snapshot_listeners.borrow_mut().clear();
+            shared_destroy.overamp_listeners.borrow_mut().clear();
+        });
+    }
+
     if !runtime.read_only_mode {
         let (mut rx, sub_handle) = {
             let _guard = runtime.tokio_rt.enter();

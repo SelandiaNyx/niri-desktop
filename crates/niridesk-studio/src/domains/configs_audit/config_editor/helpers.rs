@@ -147,33 +147,31 @@ pub(super) async fn try_live_reload(
     }
 
     if is_fcitx {
-        let join_res = tokio::task::spawn_blocking(|| {
-            let Some(bin) = find_command_in_path("fcitx5-remote") else {
-                return LiveReloadOutcome::MissingTool("fcitx5-remote");
-            };
-            // `.output()` always waits and reaps the child process (zero zombies).
-            match std::process::Command::new(bin)
+        let Some(bin) = find_command_in_path("fcitx5-remote") else {
+            return LiveReloadOutcome::MissingTool("fcitx5-remote");
+        };
+        let res = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::process::Command::new(bin)
                 .arg("-r")
                 .stdin(Stdio::null())
-                .output()
-            {
-                Ok(out) if out.status.success() => LiveReloadOutcome::Succeeded,
-                Ok(out) => {
-                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                    let detail = if stderr.is_empty() {
-                        format!("fcitx5-remote exited with {}", out.status)
-                    } else {
-                        stderr
-                    };
-                    LiveReloadOutcome::Failed(detail)
-                }
-                Err(err) => LiveReloadOutcome::Failed(err.to_string()),
-            }
-        })
+                .kill_on_drop(true)
+                .output(),
+        )
         .await;
-        return match join_res {
-            Ok(outcome) => outcome,
-            Err(err) => LiveReloadOutcome::Failed(err.to_string()),
+        return match res {
+            Ok(Ok(out)) if out.status.success() => LiveReloadOutcome::Succeeded,
+            Ok(Ok(out)) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let detail = if stderr.is_empty() {
+                    format!("fcitx5-remote exited with {}", out.status)
+                } else {
+                    stderr
+                };
+                LiveReloadOutcome::Failed(detail)
+            }
+            Ok(Err(err)) => LiveReloadOutcome::Failed(err.to_string()),
+            Err(_) => LiveReloadOutcome::Failed("fcitx5-remote -r timed out".into()),
         };
     }
 

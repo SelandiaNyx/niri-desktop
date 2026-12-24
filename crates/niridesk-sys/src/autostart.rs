@@ -12,7 +12,7 @@ use std::fs;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::Duration;
 
 use niridesk_ipc::UiLocale;
@@ -579,14 +579,15 @@ fn systemd_unit_active_sync(unit: &str) -> bool {
     if !command_in_path("systemctl") {
         return false;
     }
-    Command::new("systemctl")
-        .args(["is-active", "--quiet", unit])
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    let mut cmd = Command::new("systemctl");
+    cmd.args(["is-active", "--quiet", unit]).env("LC_ALL", "C");
+    crate::polkit::run_command_output_bounded_sync(
+        cmd,
+        std::time::Duration::from_secs(2),
+        1024,
+        "systemctl",
+    )
+    .is_ok_and(|out| out.status.success())
 }
 
 /// Detect which host firewall backend (`ufw` or `firewalld`) is installed on the Arch system.

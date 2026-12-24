@@ -58,12 +58,18 @@ pub fn render_display_settings_kdl(outputs: &[DisplayOutputConfig]) -> String {
 /// Validate a Niri KDL configuration file using the host `niri validate -c <path>` binary.
 pub async fn validate_niri_config(config_path: impl AsRef<Path>) -> Result<(), NiriError> {
     let path = config_path.as_ref();
-    let output = Command::new("niri")
-        .arg("validate")
-        .arg("-c")
-        .arg(path)
-        .output()
-        .await?;
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        Command::new("niri")
+            .arg("validate")
+            .arg("-c")
+            .arg(path)
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| NiriError::ValidationFailed("niri validate timed out".into()))??;
 
     if output.status.success() {
         return Ok(());

@@ -763,6 +763,12 @@ pub(in crate::domains::packages_security) fn build_passkey_vault_card(
     };
     *trigger_refresh_slot.borrow_mut() = Some(Rc::clone(&trigger_refresh));
     {
+        let slot_clear = Rc::clone(&trigger_refresh_slot);
+        card.connect_destroy(move |_| {
+            slot_clear.borrow_mut().take();
+        });
+    }
+    {
         let rf = Rc::clone(&trigger_refresh);
         refresh_btn.connect_clicked(move |_| rf());
     }

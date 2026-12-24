@@ -139,6 +139,12 @@ pub fn build_notifications_keybinds_domain(
     let (history_card, refresh_history_fn) =
         notif_rules::build_notification_history_and_test_card(runtime, coord, loc);
     *refresh_history_hook.borrow_mut() = Some(refresh_history_fn);
+    {
+        let hook_clear = Rc::clone(&refresh_history_hook);
+        outer_scroller.connect_destroy(move |_| {
+            hook_clear.borrow_mut().take();
+        });
+    }
     coord.register_card_in_subtab(
         "notif-history",
         &pane.switch_to,

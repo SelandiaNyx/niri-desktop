@@ -60,6 +60,7 @@ pub async fn systemctl_is_active(unit: &str, user_scope: bool) -> bool {
         cmd.args(["is-active", unit])
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
+            .kill_on_drop(true)
             .output(),
     )
     .await
@@ -158,12 +159,23 @@ pub async fn control_systemd_user_unit(
             "invalid systemd unit identifier: {unit}"
         )));
     }
-    let out = Command::new("systemctl")
-        .args(["--user", action.as_cli_verb(), unit])
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .output()
-        .await?;
+    let out = tokio::time::timeout(
+        Duration::from_secs(15),
+        Command::new("systemctl")
+            .args(["--user", action.as_cli_verb(), unit])
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| {
+        SystemOpsError::CommandFailed(format!(
+            "systemctl --user {} {} timed out",
+            action.as_cli_verb(),
+            unit
+        ))
+    })??;
     if !out.status.success() {
         return Err(SystemOpsError::CommandFailed(
             String::from_utf8_lossy(&out.stderr).trim().to_string(),
@@ -355,7 +367,15 @@ pub async fn query_journalctl_logs(
         cmd.args(["-p", &prio.min(7).to_string()]);
     }
 
-    let out = cmd.stdin(Stdio::null()).output().await?;
+    let out = tokio::time::timeout(
+        Duration::from_secs(8),
+        cmd.env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| SystemOpsError::CommandFailed("journalctl timed out".into()))??;
     let text = String::from_utf8_lossy(&out.stdout);
     Ok(parse_journalctl_json_lines(&text, &filter.keyword))
 }

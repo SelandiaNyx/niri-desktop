@@ -173,6 +173,8 @@ pub(super) async fn execute_color_pick(
 ) -> Result<(), CtlError> {
     let niri_output = tokio::process::Command::new("niri")
         .args(["msg", "--json", "pick-color"])
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
         .output()
         .await
         .map_err(|e| {

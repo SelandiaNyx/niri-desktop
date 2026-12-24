@@ -4,7 +4,9 @@
 //! - **Does NOT own**: Config persistence (`config.rs`) or clock formatting (`clock_format.rs`).
 //! - **Safety invariants**:
 //!   - `SystemdUnit` invokes `/usr/bin/systemctl` directly with `env_clear()`, `--`, `1200ms`
-//!     timeout + kill-on-timeout, and `128 B` stdout cap.
+//!     timeout + kill-on-timeout, and `128 B` stdout cap; when `user_bus` is true, allowlisted
+//!     `XDG_RUNTIME_DIR` (absolute path, no control bytes) and `DBUS_SESSION_BUS_ADDRESS` (no
+//!     control bytes) are selectively forwarded after `env_clear()` so user-scope D-Bus connects.
 //!   - `FileText` rejects relative paths, `..`, symlinks (`O_NOFOLLOW`), and paths outside
 //!     allowlisted runtime/state/sysfs directories.
 //!   - `LocalTcpPort` connects strictly to loopback `127.0.0.1` with a `200ms` timeout.
@@ -14,8 +16,8 @@ use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 use crate::fs_safe;
 
@@ -95,47 +97,77 @@ fn read_bounded_text_file(path: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
+fn build_systemctl_probe_command(
+    unit: &str,
+    user_bus: bool,
+    xdg_runtime_dir: Option<&str>,
+    dbus_session_addr: Option<&str>,
+) -> Command {
+    let mut cmd = Command::new("/usr/bin/systemctl");
+    cmd.env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("LC_ALL", "C");
+    if user_bus {
+        cmd.arg("--user");
+        if let Some(dir) = xdg_runtime_dir
+            && dir.starts_with('/')
+            && !dir.bytes().any(|b| b < 0x20 || b == 0x7f)
+        {
+            cmd.env("XDG_RUNTIME_DIR", dir);
+        }
+        if let Some(addr) = dbus_session_addr
+            && !addr.is_empty()
+            && !addr.bytes().any(|b| b < 0x20 || b == 0x7f)
+        {
+            cmd.env("DBUS_SESSION_BUS_ADDRESS", addr);
+        }
+    }
+    cmd.args(["is-active", "--", unit.trim()]);
+    cmd
+}
+
 fn probe_systemd_unit(unit: &str, user_bus: bool) -> (bool, String) {
     if !is_valid_systemd_unit(unit) {
         return (false, "invalid unit".to_string());
     }
-    let mut cmd = Command::new("/usr/bin/systemctl");
-    cmd.env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    if user_bus {
-        cmd.arg("--user");
-    }
-    cmd.args(["is-active", "--", unit.trim()]);
-
-    let Ok(mut child) = cmd.spawn() else {
-        return (false, "systemctl unavailable".to_string());
+    let xdg_runtime_dir = if user_bus {
+        std::env::var("XDG_RUNTIME_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                let cand = format!("/run/user/{}", fs_safe::effective_uid());
+                Path::new(&cand).is_dir().then_some(cand)
+            })
+    } else {
+        None
     };
-    let deadline = Instant::now() + SYSTEMCTL_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return (false, "timeout".to_string());
-            }
+    let dbus_session_addr = if user_bus {
+        std::env::var("DBUS_SESSION_BUS_ADDRESS")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    } else {
+        None
+    };
+    let cmd = build_systemctl_probe_command(
+        unit,
+        user_bus,
+        xdg_runtime_dir.as_deref(),
+        dbus_session_addr.as_deref(),
+    );
+
+    let out = match crate::polkit::run_command_output_bounded_sync(
+        cmd,
+        SYSTEMCTL_TIMEOUT,
+        MAX_CAPSULE_PROBE_BYTES,
+        "systemctl",
+    ) {
+        Ok(out) => out,
+        Err(crate::polkit::PkexecError::TimedOut { .. }) => {
+            return (false, "timeout".to_string());
         }
-    }
-    let mut out_bytes = Vec::with_capacity(MAX_CAPSULE_PROBE_BYTES);
-    if let Some(mut stdout) = child.stdout.take() {
-        let _ = stdout
-            .by_ref()
-            .take(MAX_CAPSULE_PROBE_BYTES as u64)
-            .read_to_end(&mut out_bytes);
-    }
-    let status_txt = sanitize_single_line(&String::from_utf8_lossy(&out_bytes), 24);
+        Err(_) => return (false, "systemctl unavailable".to_string()),
+    };
+    let status_txt = sanitize_single_line(&String::from_utf8_lossy(&out.stdout), 24);
     let active = status_txt == "active";
     let detail = if status_txt.is_empty() {
         "inactive".to_string()
@@ -322,4 +354,78 @@ pub fn evaluate_enabled_capsules(cfg: &RailLayoutConfig) -> Vec<EvaluatedRailCap
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::ffi::OsStr;
+
+    fn env_map(cmd: &Command) -> HashMap<String, Option<String>> {
+        cmd.get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|s| s.to_string_lossy().into_owned()),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn systemctl_probe_command_scopes_session_env_to_user_bus_only() {
+        let sys_cmd = build_systemctl_probe_command(
+            "sshd.service",
+            false,
+            Some("/run/user/1000"),
+            Some("unix:path=/run/user/1000/bus"),
+        );
+        let sys_args: Vec<&OsStr> = sys_cmd.get_args().collect();
+        assert_eq!(sys_args, vec!["is-active", "--", "sshd.service"]);
+        let sys_envs = env_map(&sys_cmd);
+        assert_eq!(sys_envs.get("PATH"), Some(&Some("/usr/bin:/bin".into())));
+        assert_eq!(sys_envs.get("LC_ALL"), Some(&Some("C".into())));
+        assert!(!sys_envs.contains_key("XDG_RUNTIME_DIR"));
+        assert!(!sys_envs.contains_key("DBUS_SESSION_BUS_ADDRESS"));
+
+        let user_cmd = build_systemctl_probe_command(
+            "pipewire.service",
+            true,
+            Some("/run/user/1000"),
+            Some("unix:path=/run/user/1000/bus"),
+        );
+        let user_args: Vec<&OsStr> = user_cmd.get_args().collect();
+        assert_eq!(user_args, vec!["--user", "is-active", "--", "pipewire.service"]);
+        let user_envs = env_map(&user_cmd);
+        assert_eq!(
+            user_envs.get("XDG_RUNTIME_DIR"),
+            Some(&Some("/run/user/1000".into()))
+        );
+        assert_eq!(
+            user_envs.get("DBUS_SESSION_BUS_ADDRESS"),
+            Some(&Some("unix:path=/run/user/1000/bus".into()))
+        );
+    }
+
+    #[test]
+    fn systemctl_probe_command_rejects_relative_and_control_byte_session_env() {
+        for bad_rt in ["relative/dir", "/run/user/1000\nEVIL=1"] {
+            let cmd = build_systemctl_probe_command(
+                "pipewire.service",
+                true,
+                Some(bad_rt),
+                Some("unix:path=/tmp/a\r\n"),
+            );
+            let envs = env_map(&cmd);
+            assert!(
+                !envs.contains_key("XDG_RUNTIME_DIR"),
+                "expected rejection for XDG_RUNTIME_DIR={bad_rt:?}"
+            );
+            assert!(
+                !envs.contains_key("DBUS_SESSION_BUS_ADDRESS"),
+                "expected rejection for DBUS_SESSION_BUS_ADDRESS with CRLF"
+            );
+        }
+    }
 }

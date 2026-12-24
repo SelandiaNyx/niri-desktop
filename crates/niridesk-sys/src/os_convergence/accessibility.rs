@@ -264,14 +264,15 @@ fn write_kdl_file_safe(path: &Path, content: &str, validate_root: Option<&Path>)
         let prev = fs::read_to_string(path).ok();
         fs_safe::atomic_write_bytes_strict(path, content.as_bytes(), 0o644, true)?;
         let cfg_str = root.join("config.kdl");
-        let ok = Command::new("niri")
-            .args(["validate", "-c"])
-            .arg(&cfg_str)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
+        let mut cmd = Command::new("niri");
+        cmd.args(["validate", "-c"]).arg(&cfg_str);
+        let ok = crate::polkit::run_command_output_bounded_sync(
+            cmd,
+            Duration::from_secs(5),
+            4096,
+            "niri",
+        )
+        .is_ok_and(|out| out.status.success());
         if !ok {
             if let Some(old) = prev {
                 let _ = fs_safe::atomic_write_bytes_strict(path, old.as_bytes(), 0o644, true);

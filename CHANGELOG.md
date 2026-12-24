@@ -5,6 +5,17 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### User-Bus Rail Capsule Fix, Studio Rc Cycle Closure & Subprocess Timeout Hardening (Track 3 — Sub-Wave I6)
+- **Fixed user-bus `SystemdUnit` declarative Rail capsule bug (`crates/niridesk-sys/src/os_convergence/rail_layout/probes.rs`)**:
+  - `env_clear()` previously dropped `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS`, causing every `systemctl --user is-active` capsule probe to exit `1`. Extracted pure `build_systemctl_probe_command` selectively forwarding validated `XDG_RUNTIME_DIR` (absolute path, no control bytes) and `DBUS_SESSION_BUS_ADDRESS` (no control bytes) strictly when `user_bus == true` (with `/run/user/<euid>` fallback if present), routed execution through `polkit::run_command_output_bounded_sync`, and added 2 unit tests.
+- **Closed 6 remaining Studio `Rc` refresh-slot cycles & cross-card hook retentions (`crates/niridesk-studio`)**:
+  - Added `connect_destroy` cleanup in `users_biometrics_ui.rs`, `named_workspaces_ui.rs`, `passkey_vault/vault_card.rs`, `gaming_affinity/mangohud_card.rs`, `audio_capture/mod.rs` (unconditional cleanup of `refresh_cards_hook`, `snapshot_listeners`, `overamp_listeners`), and `notifications_keybinds/mod.rs` (`refresh_history_hook`).
+- **Hardened 11 subprocess call sites with explicit timeouts, bounded sync execution & `kill_on_drop(true)`**:
+  - `niridesk-sys`: `packages_and_virt.rs` (`pacman -Qtdq`, `pacman -Qmq`, `checkupdates`), `systemd_journal.rs` (`systemctl_is_active`, `control_systemd_user_unit` 15s, `query_journalctl_logs` 8s), `prefs_and_tz.rs` (`xdg-mime query`), `timers_ctrl.rs` (all 3 `systemctl` queries), `kdl_snapshot.rs` (`niri validate` 5s), `autostart.rs` (`systemctl is-active` bounded sync 2s), `accessibility.rs` (`niri validate` bounded sync 5s), `terminal_config/state_and_ops.rs` (`xdg-mime` bounded sync 2s).
+  - `niridesk-studio`: `onboarding_strip.rs` (`pacman -Qm` async + `kill_on_drop(true)`), `config_editor/helpers.rs` (`fcitx5-remote -r` async 3s + `kill_on_drop(true)`).
+  - `niridesk-ctl`: `actions/color_picker.rs` (`niri msg --json pick-color` `Stdio::null()` + `kill_on_drop(true)`).
+- **Verified**: Studio `Rc` refresh-slot audit clean (only parent-owned `card_profiles.rs` and `tunables_card.rs` lack local `connect_destroy`), `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings, 8.02s), full release workspace binary build (exit 0, 2m 33s), `./check.sh --config && ./check.sh --tests` exit 0 (**`SUITES=39 TOTAL_PASSED=1079 TOTAL_FAILED=0 TOTAL_IGNORED=0`**, **8/8 `--self-test` green**, `niridesk-stage` **10/10** with `0` forbidden libs, `niridesk-capture` **8/8**, `niridesk-rgb` **7/7**, `niridesk-studio`: `max_domain_min_w=706 <= 728`, `jump_cards_audited=111`, `css_validated=152`). No changes in `niridesk-shell`, `niridesk-stage`, `niridesk-ipc`, `niridesk-design`, or `niridesk-wayland`; 240 Hz Chaos Monkey baseline carried forward from M9 (`1935b03`).
+
 ### Phase 2 Modularization (Track 1 — Sub-Wave M10)
 - **Decomposed next 5 largest `>1,460`-line monoliths into 29 cohesive submodules** (`mod.rs` `22–36` LoC, every leaf `<= 563` LoC, `//!` identity headers throughout; zero API, copy, CSS, or test loss; all `// SAFETY:` proofs in `input_devices/fcitx5.rs` preserved verbatim):
   - `crates/niridesk-rgb/src/cli/` (5 files: `mod.rs`, `types.rs`, `parse.rs`, `execute.rs`, `self_test.rs`)

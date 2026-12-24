@@ -463,18 +463,17 @@ fn status_badge_copy(status: OnboardingCheckStatus, loc: UiLocale) -> (BadgeKind
 async fn probe_local_foreign_packages_offline_safe() -> DeprecatedPackagesAuditReport {
     let qm_res = tokio::time::timeout(
         LOCAL_QM_TIMEOUT,
-        tokio::task::spawn_blocking(|| {
-            std::process::Command::new("pacman")
-                .arg("-Qm")
-                .env("LC_ALL", "C")
-                .stdin(std::process::Stdio::null())
-                .output()
-        }),
+        tokio::process::Command::new("pacman")
+            .arg("-Qm")
+            .env("LC_ALL", "C")
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
     )
     .await;
 
     let total_foreign = match qm_res {
-        Ok(Ok(Ok(out))) if out.status.success() => {
+        Ok(Ok(out)) if out.status.success() => {
             parse_pacman_qm_output(&String::from_utf8_lossy(&out.stdout)).len()
         }
         _ => 0,

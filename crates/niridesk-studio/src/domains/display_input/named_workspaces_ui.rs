@@ -149,6 +149,12 @@ pub(super) fn build_named_workspaces_card(
         })
     };
     *rebuild_persistent.borrow_mut() = Some(Rc::clone(&render_persistent));
+    {
+        let slot_clear = Rc::clone(&rebuild_persistent);
+        card.connect_destroy(move |_| {
+            slot_clear.borrow_mut().take();
+        });
+    }
     render_persistent();
     body.append(&persistent_list);
 

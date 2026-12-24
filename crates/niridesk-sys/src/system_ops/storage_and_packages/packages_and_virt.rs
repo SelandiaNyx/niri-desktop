@@ -335,6 +335,7 @@ pub async fn probe_arch_packages(run_checkupdates: bool) -> ArchPackageReport {
                     .arg("-Qtdq")
                     .env("LC_ALL", "C")
                     .stdin(Stdio::null())
+                    .kill_on_drop(true)
                     .output(),
             )
             .await
@@ -359,6 +360,7 @@ pub async fn probe_arch_packages(run_checkupdates: bool) -> ArchPackageReport {
                     .arg("-Qmq")
                     .env("LC_ALL", "C")
                     .stdin(Stdio::null())
+                    .kill_on_drop(true)
                     .output(),
             )
             .await
@@ -383,6 +385,7 @@ pub async fn probe_arch_packages(run_checkupdates: bool) -> ArchPackageReport {
                 Command::new("checkupdates")
                     .env("LC_ALL", "C")
                     .stdin(Stdio::null())
+                    .kill_on_drop(true)
                     .output(),
             )
             .await

@@ -79,6 +79,7 @@ pub async fn query_default_apps() -> HashMap<DefaultAppRole, Option<String>> {
                 Command::new("xdg-mime")
                     .args(["query", "default", primary_mime])
                     .stdin(Stdio::null())
+                    .kill_on_drop(true)
                     .output(),
             )
             .await

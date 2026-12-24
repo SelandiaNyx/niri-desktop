@@ -106,12 +106,15 @@ fn query_xdg_default_terminal() -> Option<String> {
     if !command_in_path("xdg-mime") {
         return None;
     }
-    let out = std::process::Command::new("xdg-mime")
-        .args(["query", "default", "x-scheme-handler/terminal"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let mut cmd = std::process::Command::new("xdg-mime");
+    cmd.args(["query", "default", "x-scheme-handler/terminal"]);
+    let out = crate::polkit::run_command_output_bounded_sync(
+        cmd,
+        std::time::Duration::from_secs(2),
+        1024,
+        "xdg-mime",
+    )
+    .ok()?;
     if !out.status.success() {
         return None;
     }

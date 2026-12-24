@@ -304,6 +304,14 @@ pub fn build_mangohud_card(
         })
     };
     *mh_save_slot.borrow_mut() = Some(Rc::clone(&persist_mangohud));
+    {
+        let seg_clear = Rc::clone(&mh_pos_seg_slot);
+        let save_clear = Rc::clone(&mh_save_slot);
+        mh_card.connect_destroy(move |_| {
+            seg_clear.borrow_mut().take();
+            save_clear.borrow_mut().take();
+        });
+    }
 
     for (preset, btn) in mh_buttons.borrow().iter() {
         let target_preset = *preset;

@@ -49,7 +49,8 @@ pub async fn list_systemd_timers(scope: TimerScope) -> Vec<SystemdTimerInfo> {
             "--output=json",
         ])
         .env("LC_ALL", "C")
-        .stdin(Stdio::null());
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
         tokio::time::timeout(SUBPROCESS_PROBE_TIMEOUT, cmd.output()).await
     };
 
@@ -66,7 +67,8 @@ pub async fn list_systemd_timers(scope: TimerScope) -> Vec<SystemdTimerInfo> {
             "--output=json",
         ])
         .env("LC_ALL", "C")
-        .stdin(Stdio::null());
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
         tokio::time::timeout(SUBPROCESS_PROBE_TIMEOUT, cmd.output()).await
     };
 
@@ -160,7 +162,8 @@ async fn list_timers_text_fallback(user_scope: bool, scope: TimerScope) -> Vec<S
     }
     cmd.args(["list-timers", "--all", "--no-pager"])
         .env("LC_ALL", "C")
-        .stdin(Stdio::null());
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
     let Ok(Ok(out)) = tokio::time::timeout(SUBPROCESS_PROBE_TIMEOUT, cmd.output()).await else {
         return Vec::new();
     };
