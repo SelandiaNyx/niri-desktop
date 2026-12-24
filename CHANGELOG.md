@@ -5,6 +5,16 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Phase 2 Modularization (Track 1 — Sub-Wave M4)
+- **Decomposed top 5 remaining `>1,800`-line monoliths into 28 cohesive files** (`27–661` LoC each, every `mod.rs <= 125` LoC, `//!` identity headers throughout; zero API, selector, copy, or test loss):
+  - `crates/niridesk-wallpaperd/src/daemon/` (6 files: `mod.rs`, `output_state.rs`, `app_commands.rs`, `app_render.rs`, `event_loop.rs`, `harness_and_tests.rs`)
+  - `crates/niridesk-studio/src/style/` (6 files: `mod.rs`, `tokens.rs`, `chrome_and_nav.rs`, `controls_and_inputs.rs`, `domain_widgets.rs`, `tests.rs` — identical GTK 4.12 flattened CSS output across all 19 presets × dark/light × 3 archetypes)
+  - `crates/niridesk-studio/src/domains/appearance/identity_account/` (5 files: `mod.rs`, `timezone_card.rs`, `timezone_controls.rs`, `greeter_wallpaper.rs`, `user_account_card.rs`)
+  - `crates/niridesk-studio/src/domains/home_dashboard/auto_fixes/` (5 files: `mod.rs`, `classify_and_links.rs`, `health_render.rs`, `autofix_strips.rs`, `tests.rs`)
+  - `crates/niridesk-studio/src/domains/home_dashboard/quick_tiles/` (6 files: `mod.rs`, `models_and_classify.rs`, `tile_widgets.rs`, `cockpit_strip.rs`, `controls_card.rs`, `tests.rs`)
+- Remaining `>1,000`-line `.rs` files in `crates/` reduced from **88** to **83**.
+- **Verified**: `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings), `cargo build --release -p niridesk-wallpaperd -p niridesk-studio --offline`, `./check.sh --config && ./check.sh --tests` exit 0 (**`SUITES=39 TOTAL_PASSED=1053 TOTAL_FAILED=0 TOTAL_IGNORED=0`**, **8/8 `--self-test` green**, `niridesk-studio`: `max_domain_min_w=706 <= 728`, `widgets=23,033`, `zh/en=11,675`, `jump_cards_audited=111`, `css_validated=152`).
+
 ### Stage Optical Micro-Overlays & Per-Output `OutputManager` (Track 2 — Sub-Wave T4 · `v0.4.0` Core Complete)
 - **Protocol & Boy-Scout split (`crates/niridesk-ipc/src/stage/{mod,types,rail,overlays,protocol,tests}.rs`)**:
   - Split `1,700`-line `stage.rs` into 6 cohesive files (`50–625` LoC); added `StageOsdTone`, `StageOsdState`, `StageTooltipState`, `StageRailOutputPolicy::{Primary,Focused,All}`, `StageOutputInfo`, 5 new `StageRequest` variants (`ShowOsd`, `HideOsd`, `ShowTooltip`, `HideTooltip`, `SetOutputPolicy`), and backward-compatible `#[serde(default)]` fields on `StageResponse::Pong`.
