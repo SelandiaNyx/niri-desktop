@@ -5,6 +5,16 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Phase 2 Modularization (Track 1 — Sub-Wave M3)
+- **Decomposed top 5 `>1,990`-line `niridesk-shell` monoliths into 25 cohesive files** (`24–790` LoC each, 10,670 LoC total with `//!` identity headers; `// SAFETY:` preserved verbatim in `icon_raster.rs`; zero deleted tests or behavior loss):
+  - `daemon/tests/` (5 files: `mod.rs`, `copy_audit.rs`, `reflow_and_rules.rs`, `wallpaper_and_scrim.rs`, `modes_and_island.rs`)
+  - `surfaces/omniray/commands_catalog/` (5 files: `mod.rs`, `actions.rs`, `studio_core.rs`, `studio_system.rs`, `tests.rs` — compile-time `const fn build_studio_settings()` slice concat)
+  - `surfaces/notifications/` (split `mod.rs` into `mod.rs`, `sync_and_lifecycle.rs`, `controls_and_keys.rs`, `card_widgets.rs`, `format_and_sig.rs`)
+  - `daemon/ui_events/` (5 files: `mod.rs`, `surfaces_and_niri.rs`, `media_audio_display.rs`, `system_and_tray.rs`, `backend_updates.rs` — upgraded `handle_ui_event` to **100% exhaustive zero-wildcard match** after catching 5 misrouted event groups)
+  - `daemon/stage_rail_bridge/` (5 files: `mod.rs`, `state_projection.rs`, `icon_raster.rs`, `coordinator_and_actions.rs`, `tests.rs`)
+- Remaining `>1,000`-line `.rs` files in `crates/` reduced to **89**.
+- **Verified**: `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings), `cargo build --release -p niridesk-shell --offline`, `./check.sh --config && ./check.sh --tests` exit 0 (**`SUITES=39 TOTAL_PASSED=1046 TOTAL_FAILED=0 TOTAL_IGNORED=0`**, **8/8 `--self-test` green**, `niridesk-studio`: `max_domain_min_w=706 <= 728`, `widgets=23,033`, `zh/en=11,675`, `jump_cards_audited=111`), and 160 Hz isolated headless Chaos Monkey **`MONKEY_RC=0`** (`"passed": true`, `"failures": []`, `1,422 ops`, `5.429 s`, `p50=0.102 ms`, `p95=2.298 ms`, `p99=4.847 ms`, `max=15.820 ms < 50 ms`, `RSS delta=+7,084 KiB`, `FD delta=+0`, `0` `GDK_IS_SURFACE` criticals).
+
 ### Configurable Spatial Rail & Safe Declarative Status Capsules (Track 2 — Sub-Wave T3 · `v0.4.0` Milestone 1)
 - **Distributed config & zero-script probes (`crates/niridesk-sys/src/os_convergence/rail_layout/{mod,config,clock_format,probes}.rs`)**:
   - `RailLayoutConfig` persisted atomically (backup-before-write + `restore_rail_layout_baseline`) at `$XDG_STATE_HOME/niridesk/rail-layout.json`.
