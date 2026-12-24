@@ -2,7 +2,7 @@
 //!
 //! - **Owns**: [`probe_topology_in`] and sysfs/procfs/`os-release` parsers.
 //! - **Does NOT own**: Async command/IPC probes (`collect.rs`), health check synthesis
-//!   (`checks.rs`), redaction (`redact.rs`), or archive serialization (`archive.rs`).
+//!   (`checks.rs`), redaction (`redact/`), or archive serialization (`archive.rs`).
 //! - **Safety & hardware boundaries**:
 //!   - Performs a single `read_dir` pass over `class/drm` and sorts `card<N>` entries numerically
 //!     (`card0`, `card1`, `card2`, ..., `card10`).

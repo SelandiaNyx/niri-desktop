@@ -4,7 +4,7 @@
 //!   [`NiriValidateResult`], [`DoctorUnitStatus`], [`DoctorShellProbe`], [`DoctorEnvAudit`],
 //!   and [`DoctorReport`].
 //! - **Does NOT own**: Live probing (`collect.rs`, `topology.rs`), check synthesis (`checks.rs`),
-//!   redaction (`redact.rs`), or archive serialization (`archive.rs`).
+//!   redaction (`redact/`), or archive serialization (`archive.rs`).
 //! - **Safety boundaries**: Pure data structures; zero GTK, zero `niridesk-sys`, zero I/O.
 
 use std::collections::BTreeMap;

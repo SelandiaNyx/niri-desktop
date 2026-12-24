@@ -11,7 +11,7 @@
 //!
 //! ## What This Module Does NOT Own
 //! - Endpoint/model settings panel (`settings_panel.rs`).
-//! - Quick context attachment chips & off-thread diagnostics worker (`context_chips.rs`).
+//! - Quick context attachment chips & off-thread diagnostics worker (`context_chips/`).
 //! - Layer-Shell window setup, prompt `TextView`, or `AiDrawerSurface` public API (`mod.rs`).
 
 mod cards_and_bubbles;

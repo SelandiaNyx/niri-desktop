@@ -14,7 +14,7 @@
 //! ## What This Module Does NOT Own
 //! - Layer-Shell window lifecycle or public `AiDrawerSurface` methods (`mod.rs`).
 //! - Streaming message rendering (`chat_view/`), settings (`settings_panel.rs`), or context
-//!   chips (`context_chips.rs`).
+//!   chips (`context_chips/`).
 //!
 //! ## Reference-Cycle & Memory Safety
 //! All `EventControllerKey` callbacks and deferred disarm timers downgrade GTK widget handles

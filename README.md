@@ -81,7 +81,7 @@ NiriDesk/
 │   │       ├── hardware_control/ # 全系统 hwmon 温度/风扇矩阵、USB 防休眠断连 udev、电池充电上限、logind 电源策略与 ZRAM/oomd/fstrim
 │   │       ├── audio_guard/      # 通用 >= 96 kHz USB 等比 ALSA 余量 & Wine/游戏 512/48000 防爆音底线
 │   │       ├── autostart/        # 4 子模块：XDG 自启管理、动态 UFW/firewalld、容器服务 Polkit 控制、安全包维护命令
-│   │       ├── kernel_tunables.rs# THP madvise、sysctl VM/游戏预设、/etc/pacman.conf 无损修补与 Polkit 写回
+│   │       ├── kernel_tunables/  # THP madvise、sysctl VM/游戏预设、/etc/pacman.conf 无损修补与 Polkit 写回
 │   │       ├── net_control/      # 4 子模块：双栈多网卡 IP/网关/DNS 探测、5 档 NM 一键 DNS 预设、SSH/Tailscale/Portal 控制
 │   │       ├── process_ctrl.rs   # /proc 深度检视、nice/pkexec renice、SIGSTOP/SIGCONT 挂起恢复
 │   │       ├── system_identity/  # OS/内核/主机名/NTP 校时 + 独立 conf/custom-binds.kdl 视觉快捷键管理

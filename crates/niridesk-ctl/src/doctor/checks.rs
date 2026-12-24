@@ -2,7 +2,7 @@
 //!
 //! - **Owns**: [`synthesize_checks`].
 //! - **Does NOT own**: Live probing (`collect.rs`, `topology.rs`, `stage_probe.rs`), redaction
-//!   (`redact.rs`), or archive serialization (`archive.rs`).
+//!   (`redact/`), or archive serialization (`archive.rs`).
 //! - **Safety boundaries**: Pure deterministic logic; zero I/O, zero `unsafe`.
 
 use super::stage_probe::{DoctorStageProbe, synthesize_stage_check};

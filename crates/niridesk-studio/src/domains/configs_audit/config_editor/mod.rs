@@ -1,7 +1,7 @@
 //! Domain 10 Sub-Tab 2 (`"editor"`) — Full-OS 3-Category Configuration Editor
 //! (`"configs-editor"`).
 //!
-//! Coordinates `helpers`, `editor_ui`, `file_loader`, `diff_validate`, and `save_undo`.
+//! Coordinates `helpers`, `editor_ui`, `file_loader/`, `diff_validate`, and `save_undo`.
 
 mod diff_validate;
 mod editor_ui;

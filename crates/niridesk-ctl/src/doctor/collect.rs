@@ -5,7 +5,7 @@
 //!   allowlisted env/binary presence audit, bounded `journalctl --user` warning digest, and
 //!   concurrent [`run_doctor`] orchestration via `tokio::join!`.
 //! - **Does NOT own**: Serializable report models (`types.rs`), sysfs/procfs topology discovery
-//!   (`topology.rs`), health check synthesis (`checks.rs`), PII redaction rules (`redact.rs`),
+//!   (`topology.rs`), health check synthesis (`checks.rs`), PII redaction rules (`redact/`),
 //!   `.tar.gz` archive writing (`archive.rs`), or CLI flag parsing (`crate::cli`).
 //! - **Safety & hardware boundaries**: NEVER dumps full `env`, delegates D3cold-safe DRM GPU
 //!   probing to `topology::probe_topology_in` on `spawn_blocking`, and caps every subprocess at

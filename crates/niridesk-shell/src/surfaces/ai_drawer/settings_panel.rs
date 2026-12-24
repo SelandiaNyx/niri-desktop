@@ -8,7 +8,7 @@
 //!
 //! ## What This Module Does NOT Own
 //! - Conversation session list, message bubbles, or SSE/NDJSON stream rendering (`chat_view/`).
-//! - Quick context attachment chips & off-thread diagnostics (`context_chips.rs`).
+//! - Quick context attachment chips & off-thread diagnostics (`context_chips/`).
 //! - Layer-Shell window anchoring, focus management, or keyboard shortcuts (`mod.rs`).
 
 use std::cell::{Cell, RefCell};
