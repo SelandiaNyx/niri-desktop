@@ -98,6 +98,41 @@ pub fn render_summary_markdown(report: &DoctorReport) -> String {
             u.id, u.active_state, u.sub_state, u.n_restarts
         );
     }
+
+    let _ = writeln!(md, "\n## Optical Stage Engine");
+    if report.stage.reachable {
+        let _ = writeln!(
+            md,
+            "- **Status**: online (`{} us`) · role `{}` · render `{}` · main_device_matches `{}` · swap_interval `{}` · policy `{}`",
+            report.stage.ipc_rtt_us.unwrap_or(0),
+            report.stage.role.as_deref().unwrap_or("—"),
+            report.stage.bound_render_node.as_deref().unwrap_or("—"),
+            report
+                .stage
+                .main_device_matches
+                .map_or("—".into(), |v| v.to_string()),
+            report
+                .stage
+                .swap_interval
+                .map_or("—".into(), |v| v.to_string()),
+            report.stage.output_policy.as_deref().unwrap_or("—"),
+        );
+        for out in &report.stage.outputs {
+            let scale = f64::from(out.scale_120) / 120.0;
+            let hz = f64::from(out.refresh_mhz) / 1000.0;
+            let _ = writeln!(
+                md,
+                "  - `{}`: {}×{} @ {:.2}× ({:.1} Hz)",
+                out.connector.as_deref().unwrap_or("unknown"),
+                out.logical_w,
+                out.logical_h,
+                scale,
+                hz
+            );
+        }
+    } else {
+        let _ = writeln!(md, "- **Status**: offline");
+    }
     md
 }
 
@@ -188,13 +223,18 @@ pub fn write_doctor_bundle(
             .map_err(|e| CtlError::Doctor(e.to_string()))?,
         ctx,
     );
+    let (stage_json, c_stage) = redact_text(
+        &serde_json::to_string_pretty(&report.stage)
+            .map_err(|e| CtlError::Doctor(e.to_string()))?,
+        ctx,
+    );
     let (env_json, c6) = redact_text(
         &serde_json::to_string_pretty(&report.env_audit)
             .map_err(|e| CtlError::Doctor(e.to_string()))?,
         ctx,
     );
     let (journal_txt, c7) = redact_text(&report.journal_digest, ctx);
-    let total_redactions = report.redactions_applied + c1 + c2 + c3 + c4 + c5 + c6 + c7;
+    let total_redactions = report.redactions_applied + c1 + c2 + c3 + c4 + c5 + c_stage + c6 + c7;
 
     let manifest = serde_json::json!({
         "schema": "niridesk.doctor.v1",
@@ -209,6 +249,7 @@ pub fn write_doctor_bundle(
             "niridesk-doctor/niri-validate.txt",
             "niridesk-doctor/systemd-units.json",
             "niridesk-doctor/shell-snapshot.json",
+            "niridesk-doctor/stage-snapshot.json",
             "niridesk-doctor/env-audit.json",
             "niridesk-doctor/journal-errors.txt",
         ]
@@ -216,13 +257,14 @@ pub fn write_doctor_bundle(
     let manifest_json =
         serde_json::to_string_pretty(&manifest).map_err(|e| CtlError::Doctor(e.to_string()))?;
 
-    let entries: [(&str, &str); 8] = [
+    let entries: [(&str, &str); 9] = [
         ("niridesk-doctor/manifest.json", &manifest_json),
         ("niridesk-doctor/summary.md", &summary_md),
         ("niridesk-doctor/topology.json", &topology_json),
         ("niridesk-doctor/niri-validate.txt", &niri_txt),
         ("niridesk-doctor/systemd-units.json", &units_json),
         ("niridesk-doctor/shell-snapshot.json", &shell_json),
+        ("niridesk-doctor/stage-snapshot.json", &stage_json),
         ("niridesk-doctor/env-audit.json", &env_json),
         ("niridesk-doctor/journal-errors.txt", &journal_txt),
     ];

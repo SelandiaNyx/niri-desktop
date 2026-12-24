@@ -121,6 +121,29 @@ fn sample_report() -> DoctorReport {
             active_cast_dynamic: Some(false),
             overview_open: Some(false),
         },
+        stage: DoctorStageProbe {
+            reachable: true,
+            error: None,
+            ipc_rtt_us: Some(92),
+            role: Some("full".into()),
+            bound_render_node: Some("/dev/dri/renderD129".into()),
+            main_device_matches: Some(true),
+            swap_interval: Some(0),
+            wallpaper_visible: Some(true),
+            rail_visible: Some(true),
+            rail_style: Some("floating_islands".into()),
+            dock_edge: Some("left".into()),
+            output_scale_120: Some(150),
+            output_policy: Some("primary".into()),
+            outputs: vec![niridesk_ipc::stage::StageOutputInfo {
+                registry_name: 1,
+                connector: Some("OUT-1".into()),
+                logical_w: 3072,
+                logical_h: 1728,
+                scale_120: 150,
+                refresh_mhz: 160_000,
+            }],
+        },
         env_audit: DoctorEnvAudit {
             vars: Default::default(),
             niri_socket_set: true,
@@ -140,6 +163,11 @@ fn sample_report() -> DoctorReport {
                 id: "shell-ipc".into(),
                 severity: CheckSeverity::Ok,
                 detail: "115us".into(),
+            },
+            DoctorCheck {
+                id: "stage-engine".into(),
+                severity: CheckSeverity::Ok,
+                detail: "92us".into(),
             },
         ],
     }
@@ -227,7 +255,7 @@ fn write_doctor_bundle_creates_normalized_0600_tar_gz_and_rejects_symlinks() {
     let out_path = dir.join("support.tar.gz");
 
     let outcome = write_doctor_bundle(&out_path, &report, &ctx).unwrap();
-    assert_eq!(outcome.entries, 8);
+    assert_eq!(outcome.entries, 9);
     assert!(outcome.bytes > 0);
     let mode = fs::metadata(&out_path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600, "bundle archive must be 0600");
@@ -251,9 +279,10 @@ fn write_doctor_bundle_creates_normalized_0600_tar_gz_and_rejects_symlinks() {
         }
         names.insert(name);
     }
-    assert_eq!(names.len(), 8);
+    assert_eq!(names.len(), 9);
     assert!(names.contains("niridesk-doctor/manifest.json"));
     assert!(names.contains("niridesk-doctor/summary.md"));
+    assert!(names.contains("niridesk-doctor/stage-snapshot.json"));
     assert!(names.contains("niridesk-doctor/journal-errors.txt"));
 
     // Symlink target must be rejected cleanly.
@@ -350,7 +379,7 @@ fn doctor_cli_parsing_and_single_language_output_pass() {
     let bundle = DoctorBundleOutcome {
         path: "/tmp/out.tar.gz".into(),
         bytes: 2048,
-        entries: 8,
+        entries: 9,
         redactions_applied: 5,
     };
     for locale in [UiLocale::ZhCn, UiLocale::EnUs] {
@@ -383,4 +412,84 @@ async fn run_bounded_cmd_caps_oversized_stdout_without_deadlock() {
     assert!(ok, "producer must not abort with premature SIGPIPE");
     assert_eq!(out.len(), collect::MAX_DOCTOR_CMD_STREAM_BYTES);
     assert!(out.bytes().all(|b| b == b'A'));
+}
+
+#[tokio::test]
+async fn probe_stage_ipc_reads_pong_omits_wallpaper_path_and_flags_mismatches() {
+    use niridesk_ipc::stage::{StageOutputInfo, StageRailOutputPolicy, StageResponse, StageRole};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+
+    let dir = temp_dir("stage-probe");
+    let sock = dir.join("stage.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (rd, mut wr) = stream.into_split();
+        let mut line = String::new();
+        let _ = BufReader::new(rd).read_line(&mut line).await.unwrap();
+        assert!(line.contains("\"ping\""));
+        let pong = StageResponse::Pong {
+            pid: 4242,
+            role: StageRole::Full,
+            bound_render_node: Some("/dev/dri/renderD129".into()),
+            main_device_matches: true,
+            swap_interval: 0,
+            active_wallpaper: Some("/home/aliceuser/private-photo.png".into()),
+            window_adjacent: false,
+            adaptive_fade: 1.0,
+            wallpaper_visible: true,
+            rail_visible: true,
+            rail_style: "floating_islands".into(),
+            dock_edge: "left".into(),
+            output_scale_120: 150,
+            osd_visible: false,
+            tooltip_visible: false,
+            output_policy: StageRailOutputPolicy::Primary,
+            outputs: vec![StageOutputInfo {
+                registry_name: 1,
+                connector: Some("OUT-1".into()),
+                logical_w: 3072,
+                logical_h: 1728,
+                scale_120: 150,
+                refresh_mhz: 160_000,
+            }],
+        };
+        let mut out = serde_json::to_string(&pong).unwrap();
+        out.push('\n');
+        wr.write_all(out.as_bytes()).await.unwrap();
+    });
+
+    let probe = probe_stage_ipc(&sock).await;
+    server.await.unwrap();
+    assert!(probe.reachable);
+    assert_eq!(probe.role.as_deref(), Some("full"));
+    assert_eq!(probe.bound_render_node.as_deref(), Some("/dev/dri/renderD129"));
+    assert_eq!(probe.outputs.len(), 1);
+    let json = serde_json::to_string(&probe).unwrap();
+    assert!(!json.contains("private-photo"));
+    assert!(!json.contains("aliceuser"));
+
+    let ok_chk = stage_probe::synthesize_stage_check(&probe);
+    assert_eq!(ok_chk.severity, CheckSeverity::Ok);
+    assert_eq!(
+        stage_probe::synthesize_stage_check(&DoctorStageProbe::default()).detail,
+        "offline"
+    );
+    let mismatch = DoctorStageProbe {
+        main_device_matches: Some(false),
+        ..probe.clone()
+    };
+    assert_eq!(stage_probe::synthesize_stage_check(&mismatch).detail, "gpu_mismatch");
+    let nonzero_swap = DoctorStageProbe {
+        swap_interval: Some(1),
+        ..probe
+    };
+    assert_eq!(
+        stage_probe::synthesize_stage_check(&nonzero_swap).detail,
+        "swap_interval_nonzero"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }

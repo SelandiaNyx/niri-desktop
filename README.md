@@ -85,7 +85,7 @@ NiriDesk/
 │   │       ├── net_control.rs    # 多网卡 IP/网关/DNS 探测、5 档 NM 一键 DNS 预设、SSH/Tailscale/Portal 控制
 │   │       ├── process_ctrl.rs   # /proc 深度检视、nice/pkexec renice、SIGSTOP/SIGCONT 挂起恢复
 │   │       ├── system_identity/  # OS/内核/主机名/NTP 校时 + 独立 conf/custom-binds.kdl 视觉快捷键管理
-│   │       ├── systemd_ctrl.rs   # User+System Polkit 单元启停/自启、systemctl cat、启动耗时分析、Snapper 概览
+│   │       ├── systemd_ctrl/     # User+System Polkit 单元启停/自启、systemctl cat、启动耗时分析、Snapper 概览
 │   │       ├── fs_safe.rs        # 安全 POSIX 原语：getpwuid_r 可信用户/家目录、严格 XDG 解析、O_NOFOLLOW 原子写/有界读取、0700 私有目录与图像魔数校验
 │   │       ├── polkit.rs         # 加固 Polkit (pkexec) 与有界子进程 I/O（env_clear 清空危险环境变量、超时杀除与 stdout/stderr 字节上限）
 │   │       └── hardware.rs / niri/ / audio.rs / brightness.rs / dbus_services.rs / sni_tray.rs / ai/ / capture/ / db/ / pam.rs / telemetry.rs / wireless_battery/

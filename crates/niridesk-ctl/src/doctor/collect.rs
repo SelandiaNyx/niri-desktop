@@ -24,6 +24,9 @@ use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
 use super::redact::{RedactionContext, redact_text};
+use super::stage_probe::{
+    DoctorStageProbe, probe_default_stage_socket, probe_stage_ipc, synthesize_stage_check,
+};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const IPC_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -186,6 +189,8 @@ pub struct DoctorReport {
     pub niri_validate: NiriValidateResult,
     pub units: Vec<DoctorUnitStatus>,
     pub shell: DoctorShellProbe,
+    #[serde(default)]
+    pub stage: DoctorStageProbe,
     pub env_audit: DoctorEnvAudit,
     pub journal_included: bool,
     pub journal_warning_lines: usize,
@@ -710,6 +715,7 @@ fn synthesize_checks(
     niri: &NiriValidateResult,
     units: &[DoctorUnitStatus],
     shell: &DoctorShellProbe,
+    stage: &DoctorStageProbe,
     env_audit: &DoctorEnvAudit,
     journal_warn_lines: usize,
 ) -> Vec<DoctorCheck> {
@@ -738,6 +744,7 @@ fn synthesize_checks(
             "offline".into()
         },
     });
+    checks.push(synthesize_stage_check(stage));
     let shell_unit = units.iter().find(|u| u.id == "niridesk-shell.service");
     let unit_ok = shell_unit.is_some_and(|u| u.active_state == "active");
     checks.push(DoctorCheck {
@@ -818,6 +825,15 @@ pub async fn run_doctor(
         redactions += c;
         shell.error = Some(clean);
     }
+    let mut stage = match probe_default_stage_socket() {
+        Some(sock) => probe_stage_ipc(&sock).await,
+        None => DoctorStageProbe::default(),
+    };
+    if let Some(err) = stage.error.take() {
+        let (clean, c) = redact_text(&err, ctx);
+        redactions += c;
+        stage.error = Some(clean);
+    }
     let env_audit = collect_env_audit(ctx, &mut redactions);
     let (journal_warning_lines, journal_digest) = if include_journal {
         probe_journal_warnings(journal_lines, ctx, &mut redactions).await
@@ -829,6 +845,7 @@ pub async fn run_doctor(
         &niri_validate,
         &units,
         &shell,
+        &stage,
         &env_audit,
         journal_warning_lines,
     );
@@ -839,6 +856,7 @@ pub async fn run_doctor(
         niri_validate,
         units,
         shell,
+        stage,
         env_audit,
         journal_included: include_journal,
         journal_warning_lines,

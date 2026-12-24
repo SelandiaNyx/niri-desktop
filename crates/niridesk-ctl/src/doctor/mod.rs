@@ -10,6 +10,7 @@
 mod archive;
 mod collect;
 mod redact;
+mod stage_probe;
 
 #[cfg(test)]
 mod tests;
@@ -29,11 +30,13 @@ pub use collect::{
     DoctorTopology, DoctorUnitStatus, NiriValidateResult, probe_topology_in, run_doctor,
 };
 pub use redact::{RedactionContext, audit_no_pii_leaks, redact_text};
+pub use stage_probe::{DoctorStageProbe, probe_stage_ipc};
 
 fn localize_check_label(id: &str, locale: UiLocale) -> &'static str {
     match id {
         "niri-config" => tr(locale, "Niri 配置校验", "Niri config"),
         "shell-ipc" => tr(locale, "桌面服务通信", "Shell IPC"),
+        "stage-engine" => tr(locale, "光学舞台引擎", "Stage engine"),
         "systemd-shell" => tr(locale, "systemd 桌面服务", "systemd shell unit"),
         "screencast-portal" => tr(locale, "投屏门户服务", "Screencast portal"),
         "gpu-discovery" => tr(locale, "显卡硬件探测", "GPU discovery"),
@@ -54,6 +57,12 @@ fn localize_check_detail(id: &str, detail: &str, locale: UiLocale) -> String {
         ("niri-config", "config_missing") => "未找到配置文件".into(),
         ("shell-ipc", "offline") => "未运行".into(),
         ("shell-ipc", raw) if raw.ends_with("us") => {
+            format!("响应延迟 {raw}")
+        }
+        ("stage-engine", "offline") => "未运行".into(),
+        ("stage-engine", "gpu_mismatch") => "主渲染显卡不匹配".into(),
+        ("stage-engine", "swap_interval_nonzero") => "交换间隔非零".into(),
+        ("stage-engine", raw) if raw.ends_with("us") => {
             format!("响应延迟 {raw}")
         }
         (_, "active") => "运行中".into(),
