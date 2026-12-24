@@ -1,0 +1,39 @@
+//! Central shell domain types, UI action bus, calendar math, wallpaper catalog,
+//! theme resolution helpers, and live desktop state snapshot facade (`state/`).
+//!
+//! Decomposed into five cohesive leaf modules:
+//! - `events`: `SecretBytes` (zeroized on drop), `QuickDeckSection`, `OmniMode`,
+//!   `PowerActionKind`, `UiEvent`, and `BackendCommand`.
+//! - `time_calendar`: epoch/byte formatters, display-timezone override helpers, and Gregorian
+//!   calendar grid math.
+//! - `theme_catalog`: wallpaper catalog discovery, brand SVG lookup, archetype cycling, and
+//!   dynamic OKLCH theme pair resolution.
+//! - `model`: GTK4 main-thread `ShellModel` state container and initialization.
+//! - `tests`: pure unit tests covering calendar math, `SecretBytes`, and theme resolution.
+//!
+//! - **Backward compatibility**: Re-exports every previously public symbol from `crate::state::*`.
+//! - **Explicitly does NOT touch**: Never performs GTK widget construction or blocking D-Bus I/O.
+
+mod events;
+mod model;
+mod theme_catalog;
+mod time_calendar;
+#[cfg(test)]
+mod tests;
+
+pub use events::{
+    BackendCommand, OmniMode, PowerActionKind, QuickDeckSection, SecretBytes, UiEvent,
+};
+pub use model::ShellModel;
+pub use theme_catalog::{
+    clamp_chroma_scale, clamp_hue_nudge_deg, discover_wallpaper_catalog,
+    is_supported_raster_image, next_archetype_preset_id, resolve_brand_svg_path,
+    resolve_dynamic_theme_pair_with_tuning, resolve_initial_theme,
+    resolve_theme_pair_from_appearance,
+};
+pub use time_calendar::{
+    CalendarCell, active_display_timezone, build_month_calendar_grid,
+    current_clock_timezone_override, days_in_month, format_bytes_human, format_unix_hhmm,
+    iso_weekday, local_clock_parts, month_en_short, now_epoch_ms, set_clock_timezone_override,
+    step_calendar_day, step_year_month, weekday_en_short, weekday_short, weekday_zh_short,
+};

@@ -5,6 +5,17 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Phase 2 Modularization (Track 1 — Sub-Wave M7)
+- **Decomposed next 5 largest `>1,550`-line monoliths into 30 cohesive submodules** (`mod.rs` `24–41` LoC, max leaf `775` LoC, `//!` identity headers throughout; zero API, copy, CSS, or test loss; all `// SAFETY:` proofs in `state/events.rs` and `clipboard/` preserved verbatim):
+  - `crates/niridesk-shell/src/state/` (6 files: `mod.rs`, `events.rs`, `model.rs`, `time_calendar.rs`, `theme_catalog.rs`, `tests.rs`)
+  - `crates/niridesk-studio/src/domains/packages_security/flatpak_sandbox/` (5 files: `mod.rs`, `helpers.rs`, `inspector.rs`, `app_list.rs`, `card_build.rs`)
+  - `crates/niridesk-studio/src/domains/packages_security/containers/` (6 files: `mod.rs`, `helpers.rs`, `virt_overview_card.rs`, `waydroid_section.rs`, `live_containers_card.rs`, `actions_and_logs.rs`)
+  - `crates/niridesk-sys/src/system_ops/storage_and_packages/` (6 files: `mod.rs`, `systemd_journal.rs`, `storage_drives.rs`, `user_caches.rs`, `packages_and_virt.rs`, `tests.rs`)
+  - `crates/niridesk-wayland/src/clipboard/` (7 files: `mod.rs`, `protocol_mime.rs`, `pipe_io.rs`, `engine.rs`, `daemon_handle.rs`, `dispatch.rs`, `tests.rs`)
+- Scoped test-only helper re-exports in `flatpak_sandbox/mod.rs` and `containers/mod.rs` under `#[cfg(test)]` and widened `flatpak_sandbox/helpers.rs` visibility to `pub(in crate::domains::packages_security)`.
+- Remaining `>1,000`-line `.rs` files in `crates/` reduced from **73** to **68**.
+- **Verified**: `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings), full 8-binary release build, `./check.sh --config && ./check.sh --tests` exit 0 (**`SUITES=39 TOTAL_PASSED=1071 TOTAL_FAILED=0 TOTAL_IGNORED=0`**, **8/8 `--self-test` green**, `niridesk-studio`: `max_domain_min_w=706 <= 728`, `widgets=23,125`, `zh/en=11,759`, `jump_cards_audited=111`, `css_validated=152`). 240 Hz isolated Chaos Monkey profiling exposed pre-existing main-loop housekeeping/reclaim pile-ups in Stage 5 (`VulkanFirst` `78,271 us` / `99,714 us`, `GSK_RENDERER=cairo` `58,972 us` / `52,837 us`; all 5 stages `passed=true`, `ZERO_SHELL_LOG_ISSUES`, `ZERO_NIRI_LOG_ISSUES`, `fd_delta=0`, `gtk_warnings=[]`), fixed immediately in Track 3 Sub-Wave I4.
+
 ### Zero-Critical GTK4 Tooltip Lifecycle, Runtime Critical Gate & fs_safe TOCTOU Closure (Track 3 — Sub-Wave I3)
 - **Root-caused & eliminated the GTK4 `GDK_IS_SURFACE` critical pair (`niridesk-shell`)**:
   - Proven via `gdb` + `objdump` on `/usr/lib/libgtk-4.so.1`: `gdk_wayland_surface_hide` destroys `wl_surface` without synthesizing `GDK_LEAVE_NOTIFY`, leaving GTK's 500ms `tooltip_popup_timeout` (`0x2955d0`) armed on `tooltip->last_native` when `WidgetExt::unrealize` clears `gtk_native_get_surface`, firing `gdk_surface_get_device_position(NULL)` and `_gtk_widget_find_at_coords(NULL)`.
