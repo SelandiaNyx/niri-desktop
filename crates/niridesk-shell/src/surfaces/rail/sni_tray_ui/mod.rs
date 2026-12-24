@@ -43,6 +43,9 @@ mod tests;
 
 use dbusmenu::{DbusMenuRenderCtx, append_dbusmenu_children};
 use icon_resolve::build_sni_tray_widget;
+pub(crate) use icon_resolve::{
+    is_safe_absolute_icon_file, is_safe_icon_lookup_name, should_register_icon_theme_path,
+};
 
 /// Native SNI system tray pod and dynamic icon search path cache.
 pub(super) struct TraySection {

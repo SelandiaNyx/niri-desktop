@@ -23,7 +23,7 @@ pub(super) const MAX_DYNAMIC_ICON_THEME_PATHS: usize = 32;
 /// Rejects empty strings, names > 255 bytes, `.`, `..`, path separators, `..` substrings,
 /// NUL bytes, and ASCII/Unicode control characters so untrusted D-Bus names can never traverse
 /// outside `theme_dir`.
-pub(super) fn is_safe_icon_lookup_name(icon_name: &str) -> bool {
+pub(crate) fn is_safe_icon_lookup_name(icon_name: &str) -> bool {
     if icon_name.is_empty() || icon_name.len() > 255 {
         return false;
     }
@@ -40,7 +40,7 @@ pub(super) fn is_safe_icon_lookup_name(icon_name: &str) -> bool {
 ///
 /// Requires an absolute path without `..` components, a recognized lowercase image extension,
 /// and an existing regular file.
-pub(super) fn is_safe_absolute_icon_file(raw: &str) -> Option<&Path> {
+pub(crate) fn is_safe_absolute_icon_file(raw: &str) -> Option<&Path> {
     if raw.is_empty() || raw.contains('\0') {
         return None;
     }
@@ -68,7 +68,7 @@ pub(super) fn is_safe_absolute_icon_file(raw: &str) -> Option<&Path> {
 ///
 /// Enforces absolute directory path without `ParentDir` components and caps total registered
 /// dynamic theme directories at [`MAX_DYNAMIC_ICON_THEME_PATHS`].
-pub(super) fn should_register_icon_theme_path(
+pub(crate) fn should_register_icon_theme_path(
     added_paths: &mut HashSet<PathBuf>,
     tp: &Path,
 ) -> bool {

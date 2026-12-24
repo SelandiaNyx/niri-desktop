@@ -19,6 +19,7 @@ pub(crate) use coordinator_and_actions::{
     stage_tooltip_disabled_from_env,
 };
 #[cfg(test)]
+#[cfg(test)]
 pub(crate) use icon_raster::resize_rgba8_bilinear;
 #[cfg(test)]
 pub(crate) use state_projection::{build_stage_rail_state, compute_tray_icon_hash};

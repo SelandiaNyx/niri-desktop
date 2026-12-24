@@ -51,6 +51,9 @@ use islands::RailIslandHost;
 use layout_reflow::{LayoutReflowController, RailCellDims as CellDims, RailReflowTargets};
 use running_apps::RunningAppsSection;
 use sni_tray_ui::TraySection;
+pub(crate) use sni_tray_ui::{
+    is_safe_absolute_icon_file, is_safe_icon_lookup_name, should_register_icon_theme_path,
+};
 use status_pills::{CenterZoneSection, ControlsAndActionsSection};
 use telemetry::TelemetryPod;
 use workspaces::WorkspacesSection;
