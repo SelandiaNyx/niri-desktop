@@ -366,3 +366,16 @@ fn doctor_cli_parsing_and_single_language_output_pass() {
         );
     }
 }
+
+#[tokio::test]
+async fn run_bounded_cmd_caps_oversized_stdout_without_deadlock() {
+    let (ok, out) = collect::run_bounded_cmd(
+        "sh",
+        &["-c", "head -c 524288 /dev/zero | tr '\\0' 'A'"],
+    )
+    .await
+    .expect("bounded command completes cleanly");
+    assert!(ok, "producer must not abort with premature SIGPIPE");
+    assert_eq!(out.len(), collect::MAX_DOCTOR_CMD_STREAM_BYTES);
+    assert!(out.bytes().all(|b| b == b'A'));
+}

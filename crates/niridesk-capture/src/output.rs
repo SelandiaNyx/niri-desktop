@@ -316,6 +316,24 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<PathBuf, CaptureE
     Ok(path.to_path_buf())
 }
 
+/// Read up to `cap` bytes from a pipe while draining the remainder into a 4 KiB scratch buffer
+/// so verbose producers never abort with premature `SIGPIPE` and memory stays strictly bounded.
+fn read_pipe_capped_and_drain<R: Read>(mut reader: R, cap: usize) -> std::io::Result<Vec<u8>> {
+    let mut kept = Vec::new();
+    let mut scratch = [0_u8; 4096];
+    loop {
+        let n = reader.read(&mut scratch)?;
+        if n == 0 {
+            break;
+        }
+        let rem = cap.saturating_sub(kept.len());
+        if rem > 0 {
+            kept.extend_from_slice(&scratch[..n.min(rem)]);
+        }
+    }
+    Ok(kept)
+}
+
 fn run_command_with_timeout(
     program: &str,
     args: &[&str],
@@ -351,21 +369,13 @@ fn run_command_with_timeout(
     let stdout_handle = child.stdout.take().and_then(|stdout| {
         thread::Builder::new()
             .name("niridesk-capture-stdout".to_string())
-            .spawn(move || -> std::io::Result<Vec<u8>> {
-                let mut buf = Vec::new();
-                stdout.take(max_stdout as u64).read_to_end(&mut buf)?;
-                Ok(buf)
-            })
+            .spawn(move || read_pipe_capped_and_drain(stdout, max_stdout))
             .ok()
     });
     let stderr_handle = child.stderr.take().and_then(|stderr| {
         thread::Builder::new()
             .name("niridesk-capture-stderr".to_string())
-            .spawn(move || -> std::io::Result<Vec<u8>> {
-                let mut buf = Vec::new();
-                stderr.take(64 * 1024).read_to_end(&mut buf)?;
-                Ok(buf)
-            })
+            .spawn(move || read_pipe_capped_and_drain(stderr, 64 * 1024))
             .ok()
     });
 
@@ -377,6 +387,15 @@ fn run_command_with_timeout(
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    if let Some(h) = writer_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
                     return Err(CaptureError::CommandFailed(format!(
                         "{program} timed out after {}ms",
                         timeout.as_millis()
@@ -387,6 +406,15 @@ fn run_command_with_timeout(
             Err(err) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(h) = writer_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
                 return Err(CaptureError::Io(err));
             }
         }
@@ -608,6 +636,9 @@ fn run_stdin_only_with_timeout(
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    if let Some(h) = writer_handle {
+                        let _ = h.join();
+                    }
                     return Err(CaptureError::CommandFailed(format!(
                         "{program} timed out after {}ms",
                         timeout.as_millis()
@@ -618,6 +649,9 @@ fn run_stdin_only_with_timeout(
             Err(err) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(h) = writer_handle {
+                    let _ = h.join();
+                }
                 return Err(CaptureError::Io(err));
             }
         }
@@ -872,5 +906,17 @@ mod tests {
         assert!(read_bytes_bounded(&huge, 64, true).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_pipe_capped_and_drain_caps_memory_while_consuming_entire_stream() {
+        use std::io::Cursor;
+
+        let input = vec![b'Z'; 20_000];
+        let mut cursor = Cursor::new(input.as_slice());
+        let kept = read_pipe_capped_and_drain(&mut cursor, 1024).unwrap();
+        assert_eq!(kept.len(), 1024);
+        assert!(kept.iter().all(|&b| b == b'Z'));
+        assert_eq!(cursor.position() as usize, input.len());
     }
 }

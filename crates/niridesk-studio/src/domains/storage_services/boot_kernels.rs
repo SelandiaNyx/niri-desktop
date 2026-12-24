@@ -8,7 +8,7 @@
 //!   2. `"storage-snapper"`: Btrfs Snapper snapshot timeline (`probe_snapper_snapshots`) and
 //!      1-click Polkit snapshot creation (`create_snapper_snapshot_via_polkit`), enabled via
 //!      the shared `on_boot_status` callback from `"boot-kernels"` so `"boot-snap"` avoids duplicate probing.
-//! - **Does NOT own**: disk mounts/SMART/fstab (`disks_mounts/`), ZRAM (`zram_maint.rs`), boot speed
+//! - **Does NOT own**: disk mounts/SMART/fstab (`disks_mounts/`), ZRAM (`zram_maint/`), boot speed
 //!   profiler (`systemd_units.rs`), or bootloader/Snapper Polkit write logic (`niridesk-sys`).
 //! - **Fault-isolation & safety boundaries**: Unsupported bootloaders (`BootloaderKind::Unknown`)
 //!   and missing Snapper configs degrade cleanly without erroring; kernel switching and snapshot

@@ -10,7 +10,9 @@ use niridesk_backdrop::{
 use niridesk_design::Rgb;
 use niridesk_ipc::UiLocale;
 
-use super::frame::{render_into_shm_buffer, render_into_shm_buffer_full};
+use super::frame::{
+    render_into_shm_buffer, render_into_shm_buffer_full, render_offscreen_preview_png,
+};
 use super::types_copy::{
     AuthVisualState, LockFrameExtras, LockFrameParams, collect_lockscreen_copy,
     error_shake_offset_px, sanitize_pam_error_message, verifying_pulse_factor,
@@ -430,5 +432,48 @@ use crate::state_loader::ClockSnapshot;
         )
         .unwrap();
         assert!(targets.is_none());
+    }
+
+    #[test]
+    fn render_offscreen_preview_png_sets_0600_and_rejects_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let dir = std::env::temp_dir().join(format!(
+            "niridesk-lock-png-safe-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("preview.png");
+        let link = dir.join("preview-link.png");
+        std::fs::write(&target, b"keep-me").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let theme = default_preset().resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
+        let clock = ClockSnapshot::from_unix_timestamp_for_locale(1_733_659_200, UiLocale::EnUs);
+        let params = LockFrameParams {
+            theme: &theme,
+            username: "desktop",
+            clock: &clock,
+            auth_state: AuthVisualState::Idle { breath_phase: 0.1 },
+            caps_lock_active: false,
+            layout_short_name: Some("EN"),
+            scale_factor: 1.0,
+            locale: UiLocale::EnUs,
+        };
+        assert!(render_offscreen_preview_png(&link, 320, 180, None, &params).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep-me");
+
+        let fresh = dir.join("fresh.png");
+        render_offscreen_preview_png(&fresh, 320, 180, None, &params).unwrap();
+        let mode = std::fs::symlink_metadata(&fresh).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let bytes = std::fs::read(&fresh).unwrap();
+        assert_eq!(&bytes[0..8], b"\x89PNG\r\n\x1a\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 

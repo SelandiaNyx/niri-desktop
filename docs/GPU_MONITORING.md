@@ -2,7 +2,7 @@
 
 > 关联文档：[../AGENTS.md](../AGENTS.md) · [FILE_MAP.md](FILE_MAP.md) · [ARCHITECTURE.md](ARCHITECTURE.md)
 
-NiriDesk（`crates/niridesk-sys/src/hardware.rs`、`tools/niri-render-guard.sh`、`niri/scripts/gpu-run` 与 `niridesk-studio` 第 6/8 域）面向 **所有 `x86_64` Arch Linux 平台** 设计，通过 `/sys/bus/pci/devices` 与 `/dev/dri/by-path` 动态枚举并自适应支持 **AMD (`amdgpu`)、Intel (`xe` / `i915`)、NVIDIA (`nvidia` / `nouveau`)** 的**单核显、单独显及多显卡混合拓扑**，并针对各驱动特性（含校准参考平台 Intel `xe` + `i915` 等）做精确无特权适配。
+NiriDesk（`crates/niridesk-sys/src/hardware/`、`tools/niri-render-guard.sh`、`niri/scripts/gpu-run` 与 `niridesk-studio` 第 6/8 域）面向 **所有 `x86_64` Arch Linux 平台** 设计，通过 `/sys/bus/pci/devices` 与 `/dev/dri/by-path` 动态枚举并自适应支持 **AMD (`amdgpu`)、Intel (`xe` / `i915`)、NVIDIA (`nvidia` / `nouveau`)** 的**单核显、单独显及多显卡混合拓扑**，并针对各驱动特性（含校准参考平台 Intel `xe` + `i915` 等）做精确无特权适配。
 
 ---
 

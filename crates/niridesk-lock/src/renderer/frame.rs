@@ -1,8 +1,6 @@
 //! Full lockscreen frame compositor, SHM buffer writer, and offscreen PNG preview renderer for
 //! `niridesk-lock::renderer`.
 
-use std::fs::File;
-use std::io::BufWriter;
 use std::path::Path;
 
 use cairo::{Context, Format, ImageSurface, Operator};
@@ -380,12 +378,9 @@ pub fn render_offscreen_preview_png(
     }
     surface.flush();
 
-    if let Some(parent) = output_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
-    }
-    let file = File::create(output_path)?;
-    let mut writer = BufWriter::new(file);
-    surface.write_to_png(&mut writer)?;
+    let mut png_bytes = Vec::new();
+    surface.write_to_png(&mut png_bytes)?;
+    niridesk_sys::fs_safe::atomic_write_bytes_strict(output_path, &png_bytes, 0o600, true)?;
     Ok(())
 }
 

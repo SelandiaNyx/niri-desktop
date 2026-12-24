@@ -757,6 +757,7 @@ fn run_niri_msg_json(args: &[&str]) -> Option<String> {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = reader.join();
                     return None;
                 }
                 thread::sleep(Duration::from_millis(15));
@@ -764,6 +765,7 @@ fn run_niri_msg_json(args: &[&str]) -> Option<String> {
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = reader.join();
                 return None;
             }
         }

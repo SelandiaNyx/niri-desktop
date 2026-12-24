@@ -28,6 +28,7 @@ use super::redact::{RedactionContext, redact_text};
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const IPC_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_JOURNAL_BYTES: usize = 64 * 1024;
+pub(super) const MAX_DOCTOR_CMD_STREAM_BYTES: usize = 256 * 1024;
 
 const TRACKED_USER_UNITS: &[&str] = &[
     "niridesk-shell.service",
@@ -371,26 +372,89 @@ fn find_in_path(bin: &str) -> bool {
     })
 }
 
-async fn run_bounded_cmd(program: &str, args: &[&str]) -> Result<(bool, String), String> {
+/// Read up to `cap` bytes from an async pipe while draining any remaining bytes into a tiny
+/// scratch buffer until EOF so producers never fail with premature `SIGPIPE` and memory stays bounded.
+async fn drain_async_bounded<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    cap: usize,
+) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut kept = Vec::new();
+    let mut scratch = [0_u8; 4096];
+    loop {
+        let n = reader.read(&mut scratch).await?;
+        if n == 0 {
+            break;
+        }
+        let rem = cap.saturating_sub(kept.len());
+        if rem > 0 {
+            let take = n.min(rem);
+            kept.extend_from_slice(&scratch[..take]);
+        }
+    }
+    Ok(kept)
+}
+
+pub(super) async fn run_bounded_cmd(program: &str, args: &[&str]) -> Result<(bool, String), String> {
     let mut cmd = Command::new(program);
     cmd.args(args)
         .env("LC_ALL", "C")
         .env("NO_COLOR", "1")
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let out = tokio::time::timeout(PROBE_TIMEOUT, cmd.output())
-        .await
-        .map_err(|_| format!("{program} timed out after {}s", PROBE_TIMEOUT.as_secs()))?
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("failed to execute {program}: {e}"))?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let waited = tokio::time::timeout(PROBE_TIMEOUT, async {
+        let read_out = async {
+            match stdout_pipe {
+                Some(pipe) => drain_async_bounded(pipe, MAX_DOCTOR_CMD_STREAM_BYTES)
+                    .await
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            }
+        };
+        let read_err = async {
+            match stderr_pipe {
+                Some(pipe) => drain_async_bounded(pipe, MAX_DOCTOR_CMD_STREAM_BYTES)
+                    .await
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            }
+        };
+        let (status_res, raw_out, raw_err) = tokio::join!(child.wait(), read_out, read_err);
+        status_res.map(|st| (st, raw_out, raw_err))
+    })
+    .await;
+    let (status, raw_out, raw_err) = match waited {
+        Ok(Ok(tuple)) => tuple,
+        Ok(Err(e)) => {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
+            return Err(format!("failed to execute {program}: {e}"));
+        }
+        Err(_) => {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
+            return Err(format!(
+                "{program} timed out after {}s",
+                PROBE_TIMEOUT.as_secs()
+            ));
+        }
+    };
+    let stdout = String::from_utf8_lossy(&raw_out);
+    let stderr = String::from_utf8_lossy(&raw_err);
     let combined = match (stdout.trim().is_empty(), stderr.trim().is_empty()) {
         (false, false) => format!("{}\n{}", stdout.trim(), stderr.trim()),
         (false, true) => stdout.trim().to_string(),
         (true, false) => stderr.trim().to_string(),
         (true, true) => String::new(),
     };
-    Ok((out.status.success(), combined))
+    Ok((status.success(), combined))
 }
 
 fn resolve_niri_config_path() -> Option<PathBuf> {

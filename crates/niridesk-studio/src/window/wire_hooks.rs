@@ -246,15 +246,18 @@ pub(super) fn wire_studio_hooks(ctx: WireHooksCtx<'_>) -> WiredHooks {
     };
 
     // Periodic lightweight daemon connection heartbeat when running interactively
+    let heartbeat_src: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
     if !runtime.read_only_mode {
         let sock = runtime.socket_path.clone();
         let rt_hb = runtime.clone();
         let ipc_dot_weak = footer_ipc_dot.downgrade();
         let ipc_lbl_weak = footer_ipc_val.downgrade();
         let win_weak = window.downgrade();
+        let hb_tick = Rc::clone(&heartbeat_src);
 
-        glib::timeout_add_seconds_local(4, move || {
+        let sid = glib::timeout_add_seconds_local(4, move || {
             let Some(win) = win_weak.upgrade() else {
+                *hb_tick.borrow_mut() = None;
                 return glib::ControlFlow::Break;
             };
             if !win.is_mapped() {
@@ -306,12 +309,17 @@ pub(super) fn wire_studio_hooks(ctx: WireHooksCtx<'_>) -> WiredHooks {
             );
             glib::ControlFlow::Continue
         });
+        *heartbeat_src.borrow_mut() = Some(sid);
     }
 
     {
         let coord_d = coord.clone();
         let close_d = Rc::clone(close_jump_slot);
+        let hb_destroy = Rc::clone(&heartbeat_src);
         window.connect_destroy(move |_| {
+            if let Some(sid) = hb_destroy.borrow_mut().take() {
+                sid.remove();
+            }
             coord_d.clear_for_rebuild();
             *coord_d.locale_switch_hook.borrow_mut() = None;
             *coord_d.navigate_card_hook.borrow_mut() = None;

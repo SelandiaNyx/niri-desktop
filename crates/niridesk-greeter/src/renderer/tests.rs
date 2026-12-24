@@ -357,3 +357,52 @@ use crate::session::SessionKind;
         .unwrap();
     }
 
+    #[test]
+    fn render_greeter_preview_png_sets_0600_and_rejects_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "niridesk-greeter-png-safe-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("preview.png");
+        let link = dir.join("preview-link.png");
+        std::fs::write(&target, b"keep-me").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let theme = default_preset().resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
+        let clock = ClockSnapshot::from_unix_timestamp_for_locale(1_733_659_200, UiLocale::EnUs);
+        let params = GreeterFrameParams {
+            theme: &theme,
+            username: "alice",
+            multiple_users: false,
+            session_name: "Niri",
+            session_kind: SessionKind::Wayland,
+            multiple_sessions: false,
+            clock: &clock,
+            focus: GreeterFocus::Password,
+            auth_state: GreeterAuthVisualState::Idle { breath_phase: 0.0 },
+            pam_banner: None,
+            pending_power_confirm: None,
+            hovered: None,
+            caps_lock_active: false,
+            layout_short_name: None,
+            battery: None,
+            scale_factor: 1.0,
+            locale: UiLocale::EnUs,
+        };
+        assert!(render_greeter_preview_png(&link, 320, 180, None, &params).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep-me");
+
+        let fresh = dir.join("fresh.png");
+        render_greeter_preview_png(&fresh, 320, 180, None, &params).unwrap();
+        let mode = std::fs::symlink_metadata(&fresh).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+

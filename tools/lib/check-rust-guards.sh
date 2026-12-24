@@ -50,6 +50,46 @@ check_rust_production_guards() {
         step_fail "Empty (0-byte) Rust file(s) found: ${empty_rs[*]}"
     fi
 
+    # Rule 3 Permanent Regression Gate:
+    # Keep every Rust source file under `crates/*/src` at or below 1,000 lines (pure LC_ALL=C awk
+    # avoids locale-specific `wc -l` summary lines such as localized "total").
+    local max_rs_lines=0
+    local oversize_rs=()
+    if command -v awk >/dev/null 2>&1; then
+        local lc_tag="" lc_count="" lc_file=""
+        while IFS=$'\t' read -r lc_tag lc_count lc_file; do
+            case "${lc_tag}" in
+                MAX) max_rs_lines="${lc_count}" ;;
+                OVER) oversize_rs+=("${lc_file#"${root}/"} (${lc_count} > 1000)") ;;
+            esac
+        done < <(LC_ALL=C awk '
+            FNR == 1 {
+                if (prev_file != "") {
+                    if (prev_n > max_n) max_n = prev_n
+                    if (prev_n > 1000) printf "OVER\t%d\t%s\n", prev_n, prev_file
+                }
+                prev_file = FILENAME
+                prev_n = 0
+            }
+            { prev_n++ }
+            END {
+                if (prev_file != "") {
+                    if (prev_n > max_n) max_n = prev_n
+                    if (prev_n > 1000) printf "OVER\t%d\t%s\n", prev_n, prev_file
+                }
+                printf "MAX\t%d\t\n", max_n
+            }
+        ' "${rs_files[@]}")
+    fi
+    if (( ${#oversize_rs[@]} == 0 )); then
+        step_ok "Zero Rust files exceeding 1000-line ceiling under crates/*/src (${#rs_files[@]} files, max ${max_rs_lines} LoC)"
+    else
+        local ov
+        for ov in "${oversize_rs[@]}"; do
+            step_fail "Rust file exceeds 1000-line modularization ceiling: ${ov}"
+        done
+    fi
+
     if (( ${#prod_rs[@]} == 0 )); then
         step_fail "No non-test production Rust files discovered under crates/*/src"
         return 0
