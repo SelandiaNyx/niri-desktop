@@ -356,6 +356,20 @@ async fn config_manager_diff_backup_and_undo_reject_read_only_targets() {
 
         // 8. Polkit staged payload + argv builder (strictly direct `install -Dm0644`, no shell, blocks sensitive paths)
         let staged = write_staged_polkit_file(b"vm.swappiness = 60\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let stage_parent = staged.file_path.parent().unwrap();
+            assert_eq!(
+                fs::symlink_metadata(stage_parent).unwrap().permissions().mode() & 0o077,
+                0
+            );
+            assert_eq!(
+                fs::symlink_metadata(&staged.file_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(fs::read(&staged.file_path).unwrap(), b"vm.swappiness = 60\n");
+        }
+        let staged_path_copy = staged.file_path.clone();
         let sysctl_entry = mgr.find_entry("etc.sysctl.50-custom-net.conf").unwrap();
         let argv = mgr
             .build_polkit_install_args(&staged.file_path, &sysctl_entry)
@@ -378,6 +392,7 @@ async fn config_manager_diff_backup_and_undo_reject_read_only_targets() {
             Err(SystemOpsError::PermissionDenied(_))
         ));
         drop(staged);
+        assert!(!staged_path_copy.exists());
 
         // 9. Backup creation & pruning works identically for /etc spec IDs
         let meta =

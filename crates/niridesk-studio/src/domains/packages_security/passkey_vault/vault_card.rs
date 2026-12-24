@@ -680,7 +680,12 @@ pub(in crate::domains::packages_security) fn build_passkey_vault_card(
                             &rt_in,
                             async move {
                                 tokio::task::spawn_blocking(move || -> Result<(), String> {
-                                    let raw = std::fs::read(&src).map_err(|e| e.to_string())?;
+                                    let raw = niridesk_sys::fs_safe::read_bytes_bounded_strict(
+                                        &src,
+                                        4 * 1024 * 1024,
+                                        false,
+                                    )
+                                    .map_err(|e| e.to_string())?;
                                     let (pub_idx, sec) = PasskeyVaultStore::import_encrypted_backup(&raw, &bk_pw)
                                         .map_err(|e| e.to_string())?;
                                     let vp = default_passkey_vault_path().map_err(|e| e.to_string())?;

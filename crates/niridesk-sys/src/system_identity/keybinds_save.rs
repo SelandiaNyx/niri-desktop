@@ -12,15 +12,13 @@
 //! Fault-isolation boundary: Any validation failure drops the staging guard and leaves live
 //! files completely unmodified.
 
-use std::env;
 use std::fs;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use crate::niri::validate_niri_config;
-use crate::system_ops::SystemOpsError;
+use crate::system_ops::{SystemOpsError, TempStageDir, create_unique_stage_dir};
 
 use super::identity_probe::command_in_path;
 use super::keybinds_codec::{
@@ -29,37 +27,6 @@ use super::keybinds_codec::{
 };
 
 const NIRI_VALIDATE_TIMEOUT: Duration = Duration::from_secs(5);
-
-struct TempStageDir(PathBuf);
-
-impl Drop for TempStageDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn create_unique_stage_dir() -> std::io::Result<TempStageDir> {
-    static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
-    let base = env::temp_dir();
-    let pid = std::process::id();
-    for _ in 0..32 {
-        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let candidate = base.join(format!("niridesk-custom-binds-stage-{pid}-{nonce}-{seq}"));
-        match fs::DirBuilder::new().mode(0o700).create(&candidate) {
-            Ok(()) => return Ok(TempStageDir(candidate)),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "exhausted unique stage dir attempts",
-    ))
-}
 
 fn copy_kdl_tree_nosymlink(src_root: &Path, dst_root: &Path) -> std::io::Result<()> {
     crate::system_ops::copy_kdl_tree(src_root, dst_root)
@@ -77,7 +44,7 @@ struct ValidatedKeybindPlan {
 }
 
 fn read_existing_file_and_mode(path: &Path) -> Result<(bool, String, u32), SystemOpsError> {
-    match fs::read_to_string(path) {
+    match crate::fs_safe::read_string_bounded_strict(path, 512 * 1024, false) {
         Ok(content) => {
             let mode = fs::metadata(path)
                 .map(|m| m.permissions().mode() & 0o777)
@@ -150,7 +117,7 @@ pub async fn save_custom_keybinds_validated(
             });
         }
 
-        let stage = create_unique_stage_dir()?;
+        let stage = create_unique_stage_dir("niridesk-custom-binds-stage")?;
         let stage_root = stage.0.clone();
         copy_kdl_tree_nosymlink(&niri_dir_owned, &stage_root)?;
 

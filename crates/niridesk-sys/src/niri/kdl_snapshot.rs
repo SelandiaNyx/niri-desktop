@@ -4,17 +4,16 @@
 //! isolated temporary stage directory before replacing live files, and manages `NiriSnapshotManager` backups.
 //! Safety invariant: symlinked paths are rejected during staged copy and writes use atomic temp-rename.
 
-use std::env;
 use std::fs;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::process::Command;
 
 use super::models::{ConfigSnapshotMeta, DisplayOutputConfig};
 use super::{NiriError, default_niri_config_path};
+use crate::system_ops::{TempStageDir, create_unique_stage_dir};
 
 /// Render `conf/display-settings.kdl` from typed `DisplayOutputConfig` entries.
 pub fn render_display_settings_kdl(outputs: &[DisplayOutputConfig]) -> String {
@@ -76,37 +75,6 @@ pub async fn validate_niri_config(config_path: impl AsRef<Path>) -> Result<(), N
     Err(NiriError::ValidationFailed(detail))
 }
 
-struct TempStageDir(PathBuf);
-
-impl Drop for TempStageDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn create_unique_stage_dir() -> std::io::Result<TempStageDir> {
-    static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
-    let base = env::temp_dir();
-    let pid = std::process::id();
-    for _ in 0..32 {
-        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let candidate = base.join(format!("niridesk-stage-{pid}-{nonce}-{seq}"));
-        match fs::DirBuilder::new().mode(0o700).create(&candidate) {
-            Ok(()) => return Ok(TempStageDir(candidate)),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "exhausted unique stage dir attempts",
-    ))
-}
-
 fn copy_kdl_tree_nosymlink(src_root: &Path, dst_root: &Path) -> std::io::Result<()> {
     crate::system_ops::copy_kdl_tree(src_root, dst_root)
 }
@@ -124,7 +92,7 @@ pub async fn atomic_write_kdl_validated(
     let content_bytes = new_content.as_bytes().to_vec();
 
     let (stage_guard, check_target) = tokio::task::spawn_blocking(move || -> Result<(TempStageDir, PathBuf), NiriError> {
-        let stage = create_unique_stage_dir()?;
+        let stage = create_unique_stage_dir("niridesk-niri-kdl-stage")?;
         let staged_root_dir = stage.0.clone();
 
         let (staged_target, check_target) = if root.is_file()

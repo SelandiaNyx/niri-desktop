@@ -96,15 +96,9 @@ pub(super) fn apply_perf_state_change(
 
 pub(super) fn persist_night_light_json<T: serde::Serialize>(nl: &T) {
     let path = niridesk_sys::state_root_dir().join("night-light.json");
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
     if let Ok(mut json) = serde_json::to_string_pretty(nl) {
         json.push('\n');
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, json).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
+        let _ = niridesk_sys::fs_safe::atomic_write_bytes_strict(&path, json.as_bytes(), 0o600, true);
     }
 }
 

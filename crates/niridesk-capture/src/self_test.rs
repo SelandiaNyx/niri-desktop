@@ -330,8 +330,9 @@ fn check_png_round_trip() -> Result<String, CaptureError> {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let tmp_path = PathBuf::from(format!(
-        "/tmp/niridesk-capture-selftest-{}-{nonce}.png",
+    let base_dir = crate::output::private_runtime_or_temp_dir("capture-selftest")?;
+    let tmp_path = base_dir.join(format!(
+        "niridesk-capture-selftest-{}-{nonce}.png",
         std::process::id()
     ));
     let written = write_bytes_atomic(&tmp_path, &png_bytes)?;

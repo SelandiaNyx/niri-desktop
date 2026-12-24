@@ -202,7 +202,12 @@ pub(in crate::domains::wallpapers) fn build_smart_policies_card(
                 {
                     let _guard = lock.lock().await;
                     let perf_path = state_root_dir().join("performance.json");
-                    let mut cfg: MigratedPerformanceState = std::fs::read_to_string(&perf_path)
+                    let mut cfg: MigratedPerformanceState =
+                        niridesk_sys::fs_safe::read_string_bounded_strict(
+                            &perf_path,
+                            256 * 1024,
+                            true,
+                        )
                         .ok()
                         .and_then(|s| serde_json::from_str(&s).ok())
                         .unwrap_or(fb);

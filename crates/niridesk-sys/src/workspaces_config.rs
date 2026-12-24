@@ -11,7 +11,6 @@
 //!   errors are rejected before any file is touched.
 
 use std::collections::HashSet;
-use std::fs;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -328,13 +327,20 @@ pub fn validate_workspaces_kdl_text(raw: &str) -> Result<(), String> {
     validate_named_workspaces(&parsed).map_err(|e| e.to_string())
 }
 
+const MAX_WORKSPACES_KDL_BYTES: usize = 512 * 1024;
+
 /// Load persistent named workspaces from `niri_dir/conf/workspaces.kdl`.
 pub fn load_named_workspaces(niri_dir: &Path) -> Result<Vec<NamedWorkspaceSpec>, SystemOpsError> {
     let path = niri_dir.join(NAMED_WORKSPACES_REL_PATH);
-    if !path.is_file() {
-        return Ok(Vec::new());
-    }
-    let raw = fs::read_to_string(&path)?;
+    let raw = match crate::fs_safe::read_string_bounded_strict(
+        &path,
+        MAX_WORKSPACES_KDL_BYTES,
+        false,
+    ) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(SystemOpsError::Io(err)),
+    };
     Ok(parse_named_workspaces_from_kdl(&raw))
 }
 
@@ -345,7 +351,15 @@ pub async fn save_named_workspaces_validated(
     specs: &[NamedWorkspaceSpec],
 ) -> Result<(), SystemOpsError> {
     validate_named_workspaces(specs)?;
-    let existing = fs::read_to_string(workspaces_kdl_path).unwrap_or_default();
+    let existing = match crate::fs_safe::read_string_bounded_strict(
+        workspaces_kdl_path,
+        MAX_WORKSPACES_KDL_BYTES,
+        false,
+    ) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(SystemOpsError::Io(err)),
+    };
     let updated = upsert_named_workspaces_in_kdl(&existing, specs);
     atomic_write_kdl_validated(root_config, workspaces_kdl_path, &updated).await?;
     Ok(())
@@ -354,6 +368,7 @@ pub async fn save_named_workspaces_validated(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use crate::niri::validate_niri_config;
 
     #[test]
@@ -436,6 +451,21 @@ mod tests {
         validate_niri_config(&path)
             .await
             .expect("rendered workspaces.kdl must pass niri validate -c");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn load_named_workspaces_rejects_oversized_kdl() {
+        let tmp = std::env::temp_dir().join(format!(
+            "niridesk-workspaces-oversize-{}-{}",
+            std::process::id(),
+            crate::system_ops::current_unix_ms()
+        ));
+        let conf = tmp.join("conf");
+        fs::create_dir_all(&conf).unwrap();
+        let big = vec![b'/'; MAX_WORKSPACES_KDL_BYTES + 1];
+        fs::write(conf.join("workspaces.kdl"), big).unwrap();
+        assert!(load_named_workspaces(&tmp).is_err());
         let _ = fs::remove_dir_all(&tmp);
     }
 }

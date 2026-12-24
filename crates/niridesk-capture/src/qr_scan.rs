@@ -17,7 +17,6 @@
 //! - NEVER hardcodes host binary paths or installs system packages.
 //! - NEVER logs decoded Wi-Fi passwords or secret QR payloads.
 
-use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -401,11 +400,7 @@ struct TempPngGuard {
 
 impl TempPngGuard {
     fn create(bytes: &[u8]) -> Result<Self, CaptureError> {
-        let base_dir = env::var_os("XDG_RUNTIME_DIR")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .filter(|p| p.is_dir())
-            .unwrap_or_else(env::temp_dir);
+        let base_dir = crate::output::private_runtime_or_temp_dir("capture-qr")?;
 
         let seq = QR_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()
@@ -420,6 +415,7 @@ impl TempPngGuard {
             .write(true)
             .create_new(true)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&path)?;
         if let Err(err) = file.write_all(bytes).and_then(|()| file.flush()) {
             let _ = fs::remove_file(&path);
@@ -737,6 +733,8 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::env;
+
     use niridesk_design::validate_single_language_copy;
 
     use super::*;

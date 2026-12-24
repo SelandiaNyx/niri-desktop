@@ -447,17 +447,22 @@ pub fn build_ffmpeg_record_args(spec: &FfmpegRecordSpec) -> Vec<String> {
 /// Encode a tiny 2-frame synthetic `64x64` `bgr0` clip to verify the local `ffmpeg` pipeline
 /// end-to-end without requiring Wayland or GPU hardware access.
 pub fn verify_synthetic_encode_mp4() -> Result<u64, CaptureError> {
+    struct TempFileGuard(PathBuf);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let base_dir = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .filter(|p| p.is_dir())
-        .unwrap_or_else(std::env::temp_dir);
-    let out_path = base_dir.join(format!(
+    let base_dir = crate::output::private_runtime_or_temp_dir("capture-rec-selftest")?;
+    let out_guard = TempFileGuard(base_dir.join(format!(
         "niridesk-capture-rec-selftest-{}-{nonce}.mp4",
         std::process::id()
-    ));
+    )));
+    let out_path = out_guard.0.clone();
 
     let spec = FfmpegRecordSpec {
         width: 64,
@@ -492,13 +497,11 @@ pub fn verify_synthetic_encode_mp4() -> Result<u64, CaptureError> {
     }
     let out = child.wait_with_output()?;
     if !out.status.success() {
-        let _ = fs::remove_file(&out_path);
         return Err(CaptureError::CommandFailed(
             String::from_utf8_lossy(&out.stderr).trim().to_string(),
         ));
     }
     let bytes = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
-    let _ = fs::remove_file(&out_path);
     if bytes == 0 {
         return Err(CaptureError::CommandFailed(
             "synthetic MP4 output was empty".into(),

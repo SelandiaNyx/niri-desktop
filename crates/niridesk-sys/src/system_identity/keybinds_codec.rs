@@ -12,7 +12,6 @@
 //! [`SystemOpsError::Validation`] rather than corrupting user manual overrides in `conf/local.kdl`.
 
 use std::collections::HashSet;
-use std::fs;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -575,8 +574,11 @@ pub fn upsert_custom_keybinds_in_local_kdl(
 /// If `conf/custom-binds.kdl` is absent or empty, falls back seamlessly to reading any legacy
 /// `NIRIDESK-CUSTOM-BINDS` block from `niri_dir/conf/local.kdl`.
 pub fn load_custom_keybinds(niri_dir: &Path) -> Vec<CustomKeybindEntry> {
+    const MAX_CUSTOM_BINDS_BYTES: usize = 512 * 1024;
     let custom_binds_kdl = niri_dir.join(CUSTOM_BINDS_REL_PATH);
-    if let Ok(raw) = fs::read_to_string(&custom_binds_kdl) {
+    if let Ok(raw) =
+        crate::fs_safe::read_string_bounded_strict(&custom_binds_kdl, MAX_CUSTOM_BINDS_BYTES, false)
+    {
         let parsed = parse_custom_keybinds_from_local_kdl(&raw);
         if !parsed.is_empty() {
             return parsed;
@@ -584,7 +586,9 @@ pub fn load_custom_keybinds(niri_dir: &Path) -> Vec<CustomKeybindEntry> {
     }
 
     let legacy_local_kdl = niri_dir.join(LEGACY_LOCAL_REL_PATH);
-    let Ok(raw) = fs::read_to_string(legacy_local_kdl) else {
+    let Ok(raw) =
+        crate::fs_safe::read_string_bounded_strict(&legacy_local_kdl, MAX_CUSTOM_BINDS_BYTES, false)
+    else {
         return Vec::new();
     };
     parse_custom_keybinds_from_local_kdl(&raw)

@@ -4,7 +4,6 @@
 //! - **Explicitly does NOT touch**: Config catalog definitions (`catalog.rs`) or syntax parsers (`validators.rs`).
 //! - **Safety invariants**: Rejects symlinked private dirs, symlinked targets, and sensitive auth paths.
 
-use std::env;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -29,26 +28,9 @@ impl Drop for StagedPolkitFile {
     }
 }
 
-pub(super) fn is_trusted_private_dir(path: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return false;
-    }
-    // SAFETY: `libc::geteuid()` is infallible and thread-safe.
-    let euid = unsafe { libc::geteuid() };
-    meta.uid() == euid && (meta.mode() & 0o077) == 0
-}
-
 pub fn write_staged_polkit_file(content: &[u8]) -> Result<StagedPolkitFile, SystemOpsError> {
     static POLKIT_STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
-    let base = env::var_os("XDG_RUNTIME_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .filter(|p| is_trusted_private_dir(p))
-        .unwrap_or_else(env::temp_dir);
+    let base = crate::fs_safe::private_runtime_or_temp_dir("polkit-stage")?;
     let pid = std::process::id();
     let ts_ms = current_unix_ms();
 
@@ -62,6 +44,7 @@ pub fn write_staged_polkit_file(content: &[u8]) -> Result<StagedPolkitFile, Syst
                     .write(true)
                     .create_new(true)
                     .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW)
                     .open(&file_path)
                 {
                     Ok(file) => file,

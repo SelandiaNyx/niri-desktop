@@ -884,17 +884,21 @@ pub fn upsert_custom_window_rules_in_kdl(
     Ok(out)
 }
 
+const MAX_CUSTOM_WINDOW_RULES_BYTES: usize = 512 * 1024;
+
 /// Load Studio-managed custom window rules from `niri_dir/conf/custom-window-rules.kdl`.
 pub fn load_custom_window_rules(niri_dir: &Path) -> Vec<CustomWindowRule> {
     let target = niri_dir.join(CUSTOM_WINDOW_RULES_REL_PATH);
-    let Ok(raw) = fs::read_to_string(target) else {
+    let Ok(raw) =
+        crate::fs_safe::read_string_bounded_strict(&target, MAX_CUSTOM_WINDOW_RULES_BYTES, false)
+    else {
         return Vec::new();
     };
     parse_custom_window_rules_from_kdl(&raw)
 }
 
 fn read_existing_file_and_mode(path: &Path) -> Result<(bool, String, u32), SystemOpsError> {
-    match fs::read_to_string(path) {
+    match crate::fs_safe::read_string_bounded_strict(path, MAX_CUSTOM_WINDOW_RULES_BYTES, false) {
         Ok(content) => {
             let mode = fs::metadata(path)
                 .map(|m| m.permissions().mode() & 0o777)
@@ -1433,6 +1437,16 @@ window-rule {\n\
         assert!(build_notify_send_args("", "Summary", "Body", 1).is_err());
         assert!(build_notify_send_args("App", "", "Body", 1).is_err());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_window_rules_read_rejects_oversized_kdl() {
+        let dir = unique_temp_dir("niridesk-window-rules-oversize");
+        let path = dir.join("custom-window-rules.kdl");
+        let big = vec![b'/'; MAX_CUSTOM_WINDOW_RULES_BYTES + 1];
+        fs::write(&path, big).unwrap();
+        assert!(read_existing_file_and_mode(&path).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }
