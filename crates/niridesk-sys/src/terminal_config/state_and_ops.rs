@@ -10,7 +10,6 @@
 
 use std::env;
 use std::fs;
-use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Stdio;
@@ -36,19 +35,7 @@ use crate::system_ops::{
 };
 
 fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Option<String> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return None;
-    }
-    let file = fs::File::open(path).ok()?;
-    let mut buf = Vec::new();
-    file.take((max_bytes + 1) as u64)
-        .read_to_end(&mut buf)
-        .ok()?;
-    if buf.len() > max_bytes {
-        buf.truncate(max_bytes);
-    }
-    String::from_utf8(buf).ok()
+    crate::fs_safe::read_string_bounded_strict(path, max_bytes, true).ok()
 }
 
 fn write_file_with_backup(
@@ -58,20 +45,21 @@ fn write_file_with_backup(
     new_content: &str,
     mode: u32,
 ) -> Result<(), SystemOpsError> {
-    if let Ok(meta) = fs::symlink_metadata(target) {
-        if meta.file_type().is_symlink() {
-            return Err(SystemOpsError::PermissionDenied(format!(
-                "refusing to overwrite symlinked config file {}",
-                target.display()
-            )));
-        }
-        if meta.is_file() {
-            let old_bytes = fs::read(target)?;
+    match crate::fs_safe::read_bytes_bounded_strict(target, MAX_CONFIG_FILE_BYTES, true) {
+        Ok(old_bytes) => {
             if old_bytes == new_content.as_bytes() {
                 return Ok(());
             }
             create_config_backup_bytes(backups_root, spec_id, &old_bytes)?;
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Err(SystemOpsError::PermissionDenied(format!(
+                "refusing to overwrite symlinked or non-regular config file {}: {e}",
+                target.display()
+            )));
+        }
+        Err(e) => return Err(SystemOpsError::Io(e)),
     }
     atomic_write_file(target, new_content.as_bytes(), mode)?;
     Ok(())
@@ -353,11 +341,9 @@ pub fn reset_terminal_overrides_in(
     }
     let state_file = state_root.join(TERMINAL_STUDIO_STATE_FILE);
     let prev_follow_theme = load_terminal_studio_prefs_in(state_root).follow_niridesk_theme;
-    if let Ok(meta) = fs::symlink_metadata(&state_file)
-        && !meta.file_type().is_symlink()
-        && meta.is_file()
+    if let Ok(old_bytes) =
+        crate::fs_safe::read_bytes_bounded_strict(&state_file, MAX_CONFIG_FILE_BYTES, true)
     {
-        let old_bytes = fs::read(&state_file)?;
         create_config_backup_bytes(backups_root, "terminal-studio.reset", &old_bytes)?;
         let defaults = TerminalStudioPrefs {
             follow_niridesk_theme: prev_follow_theme,
@@ -368,11 +354,9 @@ pub fn reset_terminal_overrides_in(
     }
     if let Some(ov_rel) = kind.override_rel_path() {
         let ov_path = config_root.join(ov_rel);
-        if let Ok(meta) = fs::symlink_metadata(&ov_path)
-            && !meta.file_type().is_symlink()
-            && meta.is_file()
+        if let Ok(old_bytes) =
+            crate::fs_safe::read_bytes_bounded_strict(&ov_path, MAX_CONFIG_FILE_BYTES, true)
         {
-            let old_bytes = fs::read(&ov_path)?;
             create_config_backup_bytes(
                 backups_root,
                 &format!("{}.overrides.reset", kind.binary_name()),

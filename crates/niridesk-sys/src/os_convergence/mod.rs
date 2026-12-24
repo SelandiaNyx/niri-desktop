@@ -65,7 +65,7 @@ pub(super) fn backups_root() -> Result<PathBuf, SystemOpsError> {
 }
 
 pub(super) fn backup_existing_file(spec_id: &str, path: &Path) {
-    if let Ok(bytes) = fs::read(path)
+    if let Ok(bytes) = crate::fs_safe::read_bytes_bounded_strict(path, 1024 * 1024, false)
         && let Ok(root) = backups_root()
     {
         let _ = create_config_backup_bytes(&root, spec_id, &bytes);

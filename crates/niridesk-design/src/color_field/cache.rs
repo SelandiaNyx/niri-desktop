@@ -55,12 +55,19 @@ pub fn sha256_bytes(data: &[u8]) -> String {
 }
 
 /// Stream-hash a regular file (up to 128 MiB) into a lowercase hexadecimal SHA-256 digest.
+///
+/// Opens once with `O_NONBLOCK` (allowing legitimate symlinked wallpapers) and inspects `fstat`
+/// on the open descriptor to avoid TOCTOU races and blocking on FIFOs/devices.
 pub fn sha256_file(path: &Path) -> Option<String> {
-    let meta = fs::metadata(path).ok()?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > MAX_HASH_FILE_BYTES {
         return None;
     }
-    let mut file = fs::File::open(path).ok()?;
     let mut hasher = Sha256::new();
     let mut buf = [0_u8; 64 * 1024];
     let mut total = 0_u64;
@@ -192,11 +199,23 @@ fn decode_cache_json(text: &str) -> Option<ColorFieldFrame> {
 }
 
 fn read_cached_frame(path: &Path) -> Option<ColorFieldFrame> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if !meta.file_type().is_file() || meta.len() > MAX_CACHE_JSON_BYTES {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_CACHE_JSON_BYTES {
         return None;
     }
-    let text = fs::read_to_string(path).ok()?;
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_CACHE_JSON_BYTES as usize));
+    file.take(MAX_CACHE_JSON_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > MAX_CACHE_JSON_BYTES {
+        return None;
+    }
+    let text = String::from_utf8(buf).ok()?;
     decode_cache_json(&text)
 }
 
@@ -225,8 +244,12 @@ fn write_cached_frame_atomic(
         .write(true)
         .create_new(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(&tmp_path)?;
-    if let Err(err) = file.write_all(payload.as_bytes()) {
+    if let Err(err) = file
+        .write_all(payload.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
@@ -438,6 +461,42 @@ mod tests {
         .expect("re-extraction succeeds");
         assert_eq!(decode_calls.load(AOrd::SeqCst), 2);
         assert!(third.primary_seed().delta_e_oklab(Rgb::hex("#e05a47")) < 0.08);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn read_cached_frame_rejects_symlinks_and_oversized_entries() {
+        let base = env::temp_dir().join(format!(
+            "niridesk-color-cache-guards-test-{}-{}",
+            std::process::id(),
+            CACHE_TMP_SEQ.fetch_add(1, AOrd::Relaxed)
+        ));
+        fs::create_dir_all(&base).unwrap();
+
+        let sample = ColorFieldFrame {
+            seeds: vec![Rgb::hex("#39c5bb")],
+            edge_luma_p95: [0.2, 0.3, 0.4, 0.5],
+            mean_luma: 0.35,
+            luma_hist: [0.0625; 16],
+        };
+        let valid_json = base.join("valid_v1.json");
+        write_cached_frame_atomic(&base, &valid_json, &sample).unwrap();
+        assert!(read_cached_frame(&valid_json).is_some());
+
+        let link_json = base.join("link_v1.json");
+        std::os::unix::fs::symlink(&valid_json, &link_json).unwrap();
+        assert!(
+            read_cached_frame(&link_json).is_none(),
+            "cache reader must reject symlinked entries via O_NOFOLLOW"
+        );
+
+        let huge_json = base.join("huge_v1.json");
+        fs::write(&huge_json, vec![b' '; (MAX_CACHE_JSON_BYTES as usize) + 1]).unwrap();
+        assert!(
+            read_cached_frame(&huge_json).is_none(),
+            "cache reader must reject oversized entries (> 64 KiB)"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

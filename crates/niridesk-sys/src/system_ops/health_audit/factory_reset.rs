@@ -71,15 +71,18 @@ pub async fn restore_factory_defaults_transactional(
             // 1. Capture pre-reset snapshot & in-memory rollback buffers with original modes
             let mut previous_contents: Vec<(PathBuf, u32, Option<Vec<u8>>)> = Vec::new();
             for (name, path, fallback_mode) in &managed_targets {
-                if path.is_file() {
-                    let existing_mode = fs::metadata(path)
-                        .map(|m| m.permissions().mode() & 0o777)
-                        .unwrap_or(*fallback_mode);
-                    let bytes = fs::read(path)?;
-                    atomic_write_file(&snap_dir_clone.join(name), &bytes, 0o600)?;
-                    previous_contents.push(((*path).clone(), existing_mode, Some(bytes)));
-                } else {
-                    previous_contents.push(((*path).clone(), *fallback_mode, None));
+                match crate::fs_safe::read_bytes_bounded_strict(path, 2 * 1024 * 1024, false) {
+                    Ok(bytes) => {
+                        let existing_mode = fs::metadata(path)
+                            .map(|m| m.permissions().mode() & 0o777)
+                            .unwrap_or(*fallback_mode);
+                        atomic_write_file(&snap_dir_clone.join(name), &bytes, 0o600)?;
+                        previous_contents.push(((*path).clone(), existing_mode, Some(bytes)));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        previous_contents.push(((*path).clone(), *fallback_mode, None));
+                    }
+                    Err(e) => return Err(e.into()),
                 }
             }
 

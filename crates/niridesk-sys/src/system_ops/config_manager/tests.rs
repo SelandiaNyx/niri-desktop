@@ -730,3 +730,40 @@ async fn config_manager_diff_backup_and_undo_reject_read_only_targets() {
             }
         }
     }
+
+    #[tokio::test]
+    async fn config_manager_rejects_oversized_reads_and_symlinked_backups() {
+        let tmp = env::temp_dir().join(format!(
+            "niridesk-cfg-mgr-bounds-{}-{}",
+            std::process::id(),
+            current_unix_ms()
+        ));
+        let niri_dir = tmp.join("niri");
+        let xdg_cfg = tmp.join("config");
+        let backups_dir = tmp.join("backups");
+        fs::create_dir_all(niri_dir.join("conf")).unwrap();
+        fs::create_dir_all(xdg_cfg.join("alacritty")).unwrap();
+        fs::create_dir_all(&backups_dir).unwrap();
+
+        let mgr = ConfigFilesManager::new(&niri_dir, &xdg_cfg, &backups_dir);
+
+        let huge_path = xdg_cfg.join("alacritty/alacritty.toml");
+        fs::write(&huge_path, vec![b'a'; MAX_CONFIG_FILE_BYTES + 1]).unwrap();
+        assert!(
+            mgr.read_config_text("app.alacritty").is_err(),
+            "read_config_text must reject files exceeding MAX_CONFIG_FILE_BYTES"
+        );
+
+        let spec_bak_dir = backups_dir.join("app_alacritty");
+        fs::create_dir_all(&spec_bak_dir).unwrap();
+        let victim = tmp.join("victim.toml");
+        fs::write(&victim, "[window]\nopacity = 0.5\n").unwrap();
+        std::os::unix::fs::symlink(&victim, spec_bak_dir.join("9999999999999.bak")).unwrap();
+        let undo_res = mgr.undo_last_change("app.alacritty").await;
+        assert!(
+            matches!(undo_res, Err(SystemOpsError::PermissionDenied(_))),
+            "undo_last_change must reject symlinked backup files via O_NOFOLLOW, got {undo_res:?}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }

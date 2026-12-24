@@ -362,8 +362,10 @@ pub fn inspect_keyring_pam_status_in(pam_dir: &Path, pam_module_path: &Path) -> 
     let greeter_path = pam_dir.join("greetd-greeter");
     let passwd_path = pam_dir.join("passwd");
 
-    let greetd_text = fs::read_to_string(&greetd_path).ok();
-    let passwd_text = fs::read_to_string(&passwd_path).ok();
+    let greetd_text =
+        crate::fs_safe::read_string_bounded_strict(&greetd_path, 256 * 1024, false).ok();
+    let passwd_text =
+        crate::fs_safe::read_string_bounded_strict(&passwd_path, 256 * 1024, false).ok();
 
     KeyringPamStatus {
         pam_module_installed,
@@ -578,7 +580,7 @@ pub async fn configure_greetd_keyring_pam_via_polkit() -> Result<KeyringPamApply
     let mut updated_files: Vec<String> = Vec::new();
 
     if greetd_path.is_file() {
-        let orig = fs::read_to_string(&greetd_path)?;
+        let orig = crate::fs_safe::read_string_bounded_strict(&greetd_path, 256 * 1024, true)?;
         let patched = render_greetd_pam_with_keyring(&orig)?;
         if patched != orig {
             let bak = create_config_backup_bytes(&backups_root, "pam-greetd", orig.as_bytes())?;
@@ -595,7 +597,7 @@ pub async fn configure_greetd_keyring_pam_via_polkit() -> Result<KeyringPamApply
     }
 
     if passwd_path.is_file() {
-        let orig = fs::read_to_string(&passwd_path)?;
+        let orig = crate::fs_safe::read_string_bounded_strict(&passwd_path, 256 * 1024, true)?;
         let patched = render_passwd_pam_with_keyring(&orig)?;
         if patched != orig {
             let bak = create_config_backup_bytes(&backups_root, "pam-passwd", orig.as_bytes())?;

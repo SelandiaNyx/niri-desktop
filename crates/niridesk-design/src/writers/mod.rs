@@ -251,13 +251,7 @@ pub fn write_cross_app_themes_pair(
     // earlier targets instead of leaving a half-applied cross-ecosystem theme.
     let mut rollback: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::with_capacity(pairs.len());
     for (path, _) in &pairs {
-        let prev = match fs::symlink_metadata(path) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(DesignWriteError::SymlinkRejected(path.clone()));
-            }
-            Ok(meta) if meta.is_file() => fs::read(path).ok(),
-            _ => None,
-        };
+        let prev = atomic_io::read_existing_non_symlink_bytes(path)?;
         rollback.push((path.clone(), prev));
     }
 

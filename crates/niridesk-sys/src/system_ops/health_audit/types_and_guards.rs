@@ -309,7 +309,11 @@ pub(super) async fn inspect_niri_guard_kdls(niri_dir: &Path) -> NiriGuardsAudit 
             continue;
         }
 
-        let Ok(raw) = fs::read_to_string(&path) else {
+        let Ok(raw) = crate::fs_safe::read_string_bounded_strict(
+            &path,
+            MAX_AUDIT_CONFIG_BYTES as usize,
+            false,
+        ) else {
             audit.invalid.push(label);
             continue;
         };
@@ -408,7 +412,11 @@ pub(super) fn inspect_session_env_dropins(xdg_config_dir: &Path) -> SessionEnvAu
             audit.invalid.push(label);
             continue;
         }
-        let Ok(raw) = fs::read_to_string(&path) else {
+        let Ok(raw) = crate::fs_safe::read_string_bounded_strict(
+            &path,
+            MAX_AUDIT_CONFIG_BYTES as usize,
+            true,
+        ) else {
             audit.invalid.push(label);
             continue;
         };
@@ -434,7 +442,11 @@ pub(super) fn has_active_xe_psr_guard() -> bool {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) == Some("conf")
-                && let Ok(txt) = fs::read_to_string(&path)
+                && let Ok(txt) = crate::fs_safe::read_string_bounded_strict(
+                    &path,
+                    MAX_AUDIT_CONFIG_BYTES as usize,
+                    false,
+                )
             {
                 for raw in txt.lines() {
                     let line = raw.split('#').next().unwrap_or("").trim();

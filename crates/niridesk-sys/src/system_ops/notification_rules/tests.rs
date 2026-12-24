@@ -335,3 +335,43 @@ fn fuzz_notification_rules_never_panics() {
         });
     }
 }
+
+#[test]
+fn load_dnd_schedule_degrades_on_symlinked_or_oversized_json() {
+    let tmp = std::env::temp_dir().join(format!(
+        "niridesk-dnd-bounds-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::create_dir_all(&tmp);
+
+    let real_file = tmp.join("real_dnd.json");
+    let custom = DndScheduleConfig {
+        quiet_hours_enabled: true,
+        start_minute: 120,
+        end_minute: 360,
+    };
+    save_dnd_schedule_to(&real_file, &custom).unwrap();
+    assert_eq!(load_dnd_schedule_from(&real_file), custom);
+
+    let sym_file = tmp.join("sym_dnd.json");
+    std::os::unix::fs::symlink(&real_file, &sym_file).unwrap();
+    assert_eq!(
+        load_dnd_schedule_from(&sym_file),
+        DndScheduleConfig::default(),
+        "symlinked dnd_schedule.json must be rejected via O_NOFOLLOW"
+    );
+
+    let huge_file = tmp.join("huge_dnd.json");
+    fs::write(&huge_file, vec![b' '; (MAX_DND_SCHEDULE_BYTES as usize) + 1]).unwrap();
+    assert_eq!(
+        load_dnd_schedule_from(&huge_file),
+        DndScheduleConfig::default(),
+        "oversized dnd_schedule.json must degrade to defaults"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}

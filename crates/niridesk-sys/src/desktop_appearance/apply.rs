@@ -6,7 +6,6 @@
 //! - **Explicitly does NOT touch**: Never panics when `gsettings` or `niri` is absent; reports
 //!   warnings cleanly and degrades gracefully.
 
-use std::fs;
 use std::path::Path;
 use std::process::Stdio;
 
@@ -314,11 +313,12 @@ pub async fn apply_cursor_theme_and_size(
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .join("conf/input.kdl");
-    let existing_kdl = if input_kdl_path.is_file() {
-        Some(fs::read_to_string(&input_kdl_path)?)
-    } else {
-        None
-    };
+    let existing_kdl =
+        match crate::fs_safe::read_string_bounded_strict(&input_kdl_path, 512 * 1024, false) {
+            Ok(s) => Some(s),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
     let rendered_kdl = patch_input_kdl_cursor(existing_kdl.as_deref(), &clean_id, valid_size)?;
 
     if command_in_path("niri") {

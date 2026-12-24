@@ -4,7 +4,6 @@
 //!   load / atomic `0o600` save helpers.
 //! - **Explicitly does NOT touch**: Notification rules SQLite rows or daemon UI timers.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -82,13 +81,11 @@ pub fn default_dnd_schedule_path() -> PathBuf {
 /// Load [`DndScheduleConfig`] from `path`, safely degrading to defaults on missing, unreadable,
 /// oversized, or corrupt JSON files.
 pub fn load_dnd_schedule_from(path: &Path) -> DndScheduleConfig {
-    let Ok(meta) = fs::metadata(path) else {
-        return DndScheduleConfig::default();
-    };
-    if !meta.is_file() || meta.len() > MAX_DND_SCHEDULE_BYTES {
-        return DndScheduleConfig::default();
-    }
-    let Ok(bytes) = fs::read(path) else {
+    let Ok(bytes) = crate::fs_safe::read_bytes_bounded_strict(
+        path,
+        MAX_DND_SCHEDULE_BYTES as usize,
+        true,
+    ) else {
         return DndScheduleConfig::default();
     };
     serde_json::from_slice::<DndScheduleConfig>(&bytes)

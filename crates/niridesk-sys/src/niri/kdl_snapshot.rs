@@ -235,8 +235,8 @@ impl NiriSnapshotManager {
         let mut out = Vec::new();
         for entry in fs::read_dir(&self.snapshots_root)?.flatten() {
             let meta_path = entry.path().join("metadata.json");
-            if meta_path.is_file()
-                && let Ok(bytes) = fs::read(&meta_path)
+            if let Ok(bytes) =
+                crate::fs_safe::read_bytes_bounded_strict(&meta_path, 64 * 1024, true)
                 && let Ok(meta) = serde_json::from_slice::<ConfigSnapshotMeta>(&bytes)
             {
                 out.push(meta);
@@ -282,7 +282,11 @@ impl NiriSnapshotManager {
             let mut rel_files = Vec::new();
             collect_kdl_files(&files_dir, &files_dir, &mut rel_files)?;
             for rel in &rel_files {
-                let bytes = fs::read(files_dir.join(rel))?;
+                let bytes = crate::fs_safe::read_bytes_bounded_strict(
+                    &files_dir.join(rel),
+                    512 * 1024,
+                    true,
+                )?;
                 let dst = niri_dir.join(rel);
                 if let Some(parent) = dst.parent() {
                     fs::create_dir_all(parent)?;

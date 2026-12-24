@@ -197,10 +197,15 @@ pub fn write_gtk_settings_ini_at(
     updates: &[(&str, &str)],
 ) -> Result<(), SystemOpsError> {
     reject_if_symlink(path)?;
-    let existing = match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() => Some(fs::read_to_string(path)?),
-        Ok(_) => None,
+    let existing = match crate::fs_safe::read_string_bounded_strict(path, 512 * 1024, true) {
+        Ok(text) => Some(text),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Err(SystemOpsError::PermissionDenied(format!(
+                "refusing symlinked or non-regular GTK settings.ini: {}",
+                path.display()
+            )));
+        }
         Err(err) => return Err(err.into()),
     };
     let rendered = patch_gtk_settings_ini(existing.as_deref(), updates);
@@ -209,7 +214,7 @@ pub fn write_gtk_settings_ini_at(
 }
 
 pub fn read_gtk_settings_ini_at(path: &Path) -> GtkAppearanceSettings {
-    fs::read_to_string(path)
+    crate::fs_safe::read_string_bounded_strict(path, 512 * 1024, false)
         .map(|s| parse_gtk_settings_ini(&s))
         .unwrap_or_default()
 }

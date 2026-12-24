@@ -3,7 +3,6 @@
 //! and zero-dependency POSIX wall-clock / strict single-language date formatter.
 
 use std::env;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -214,15 +213,20 @@ pub fn load_visual_config_from_dir_with_corner_profile(
     locale_override: Option<UiLocale>,
     corner_profile_override: Option<CornerProfile>,
 ) -> LockVisualConfig {
-    let lang_json: LanguageJson = fs::read_to_string(dir.join("language.json"))
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
+    let lang_json: LanguageJson =
+        niridesk_sys::fs_safe::read_string_bounded_strict(&dir.join("language.json"), 256 * 1024, true)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
 
-    let app_json: AppearanceJson = fs::read_to_string(dir.join("appearance.json"))
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
+    let app_json: AppearanceJson = niridesk_sys::fs_safe::read_string_bounded_strict(
+        &dir.join("appearance.json"),
+        256 * 1024,
+        true,
+    )
+    .ok()
+    .and_then(|raw| serde_json::from_str(&raw).ok())
+    .unwrap_or_default();
 
     let locale = locale_override.unwrap_or_else(|| resolve_locale_from_json(&lang_json, &app_json));
 
@@ -277,10 +281,11 @@ pub fn load_visual_config_from_dir_with_corner_profile(
         .map(Path::to_path_buf)
         .or_else(|| resolve_active_wallpaper(dir, mode));
 
-    let lock_json: LockJson = fs::read_to_string(dir.join("lock.json"))
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
+    let lock_json: LockJson =
+        niridesk_sys::fs_safe::read_string_bounded_strict(&dir.join("lock.json"), 256 * 1024, true)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
 
     let cfg_hide_media = lock_json
         .hide_media
@@ -301,8 +306,11 @@ pub fn load_visual_config_from_dir_with_corner_profile(
 }
 
 fn resolve_active_wallpaper(state_dir: &Path, mode: ColorMode) -> Option<PathBuf> {
-    if let Ok(raw) = fs::read_to_string(state_dir.join("wallpaper.json"))
-        && let Ok(wp) = serde_json::from_str::<WallpaperJson>(&raw)
+    if let Ok(raw) = niridesk_sys::fs_safe::read_string_bounded_strict(
+        &state_dir.join("wallpaper.json"),
+        256 * 1024,
+        true,
+    ) && let Ok(wp) = serde_json::from_str::<WallpaperJson>(&raw)
         && let Some(sel) = wp.selection
     {
         if let Some(fb) = sel.fallback.as_deref() {
@@ -429,6 +437,8 @@ impl ClockSnapshot {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use niridesk_design::validate_single_language_copy;
 
     use super::*;
@@ -641,6 +651,33 @@ mod tests {
         if env::var_os(crate::media_status::ENV_HIDE_MEDIA).is_none() {
             assert!(cfg_lock_hide.hide_media);
         }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn state_loader_degrades_safely_on_symlinked_or_oversized_appearance_json() {
+        let tmp = std::env::temp_dir().join(format!(
+            "niridesk-lock-bounds-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let target = tmp.join("real-appearance.json");
+        fs::write(&target, r#"{"preset":"sakura","color_mode":"light"}"#).unwrap();
+        std::os::unix::fs::symlink(&target, tmp.join("appearance.json")).unwrap();
+        let cfg_sym = load_visual_config_from_dir(&tmp, None, None, None, None);
+        assert_eq!(cfg_sym.theme.preset_id, default_preset().id);
+        assert_eq!(cfg_sym.theme.mode, ColorMode::Dark);
+
+        fs::remove_file(tmp.join("appearance.json")).unwrap();
+        fs::write(tmp.join("appearance.json"), vec![b' '; 256 * 1024 + 1]).unwrap();
+        let cfg_huge = load_visual_config_from_dir(&tmp, None, None, None, None);
+        assert_eq!(cfg_huge.theme.preset_id, default_preset().id);
 
         let _ = fs::remove_dir_all(&tmp);
     }

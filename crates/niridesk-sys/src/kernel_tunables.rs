@@ -142,9 +142,10 @@ pub fn probe_kernel_tunables_at(
     let vm_max_map_count = read_trimmed_u64(&vm_dir.join("max_map_count"));
     let vm_vfs_cache_pressure = read_trimmed_u32(&vm_dir.join("vfs_cache_pressure"));
 
-    let (pacman_parallel_downloads, pacman_color_enabled) = fs::read_to_string(pacman_conf_path)
-        .map(|txt| parse_pacman_conf_options(&txt))
-        .unwrap_or((None, false));
+    let (pacman_parallel_downloads, pacman_color_enabled) =
+        crate::fs_safe::read_string_bounded_strict(pacman_conf_path, 512 * 1024, false)
+            .map(|txt| parse_pacman_conf_options(&txt))
+            .unwrap_or((None, false));
 
     KernelTunablesSnapshot {
         thp_enabled,
@@ -415,9 +416,7 @@ pub fn build_pacman_polkit_args(staged_path: &Path) -> Result<Vec<String>, Syste
 }
 
 fn backup_existing_etc_file_if_readable(target: &Path, spec_id: &str) -> Result<(), SystemOpsError> {
-    if target.is_file()
-        && let Ok(bytes) = fs::read(target)
-    {
+    if let Ok(bytes) = crate::fs_safe::read_bytes_bounded_strict(target, 512 * 1024, false) {
         let backups_root = state_root_dir().join("config-backups");
         let _ = create_config_backup_bytes(&backups_root, spec_id, &bytes)?;
     }
@@ -468,7 +467,7 @@ pub async fn apply_pacman_options_via_polkit(
         return Err(SystemOpsError::CommandFailed("install is unavailable".into()));
     }
     let pacman_path = Path::new(PACMAN_CONF_PATH);
-    let existing = fs::read_to_string(pacman_path)?;
+    let existing = crate::fs_safe::read_string_bounded_strict(pacman_path, 512 * 1024, false)?;
     let patched = patch_pacman_conf_options(&existing, parallel_downloads, color);
     validate_ini_or_conf_text(&patched)?;
 

@@ -7,7 +7,6 @@
 //!   lines; refuses writes if markers are duplicate, unmatched, or unclosed.
 
 use std::collections::HashSet;
-use std::fs;
 use std::net::IpAddr;
 use std::path::Path;
 
@@ -354,7 +353,7 @@ pub fn patch_etc_hosts_block(
 
 /// Probe custom `/etc/hosts` entries from an explicit path (testable without `/etc` access).
 pub fn probe_etc_hosts_entries_at(path: &Path) -> Result<HostsEntriesSnapshot, SystemOpsError> {
-    let raw = match fs::read_to_string(path) {
+    let raw = match crate::fs_safe::read_string_bounded_strict(path, 2 * 1024 * 1024, false) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(HostsEntriesSnapshot {
@@ -411,7 +410,8 @@ pub async fn apply_etc_hosts_entries_via_polkit(
     }
 
     let hosts_path = Path::new(ETC_HOSTS_PATH);
-    let existing = match fs::read_to_string(hosts_path) {
+    let existing =
+        match crate::fs_safe::read_string_bounded_strict(hosts_path, 2 * 1024 * 1024, false) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(SystemOpsError::Io(e)),

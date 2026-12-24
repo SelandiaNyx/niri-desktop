@@ -7,7 +7,6 @@
 //! - **Explicitly does NOT touch**: Regex parser internals (`regex_vm.rs`) or quiet-hours DND
 //!   scheduling (`dnd_schedule.rs`).
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -198,9 +197,10 @@ impl NotificationRuleEngine {
         let path = json_fallback
             .map(Path::to_path_buf)
             .unwrap_or_else(Self::default_json_path);
-        let json_rules: Option<Vec<NotificationRule>> = fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Vec<NotificationRule>>(&bytes).ok());
+        let json_rules: Option<Vec<NotificationRule>> =
+            crate::fs_safe::read_bytes_bounded_strict(&path, 512 * 1024, true)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Vec<NotificationRule>>(&bytes).ok());
 
         if let Some(st) = store
             && let Ok(rows) = st.load_notification_rule_rows()

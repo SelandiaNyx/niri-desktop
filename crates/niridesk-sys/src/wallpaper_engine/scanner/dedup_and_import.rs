@@ -36,9 +36,8 @@ pub fn discover_steam_libraries(home_dir: Option<&Path>) -> Vec<PathBuf> {
             }
         }
         let vdf_path = root.join("steamapps/libraryfolders.vdf");
-        if let Ok(meta) = fs::metadata(&vdf_path)
-            && meta.len() <= 2_000_000
-            && let Ok(vdf_text) = fs::read_to_string(&vdf_path)
+        if let Ok(vdf_text) =
+            crate::fs_safe::read_string_bounded_strict(&vdf_path, 2 * 1024 * 1024, false)
         {
             for extracted in parse_vdf_library_paths(&vdf_text) {
                 let p = PathBuf::from(extracted);

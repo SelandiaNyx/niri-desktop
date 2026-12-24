@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::db::state_root_dir;
+use crate::fs_safe;
 use crate::niri::{default_niri_config_path, validate_niri_config};
 
 use super::{SystemOpsError, atomic_write_file, command_in_path, copy_kdl_tree, create_unique_stage_dir};
@@ -358,19 +359,42 @@ impl ConfigFilesManager {
     pub fn read_config_text(&self, spec_id: &str) -> Result<String, SystemOpsError> {
         let entry = self.find_entry(spec_id)?;
         self.verify_safe_entry_path(&entry)?;
-        if !entry.path.is_file() {
-            return Ok(String::new());
+        let reject_symlink = is_isolated_user_dropin_spec(&entry.id);
+        match fs_safe::read_string_bounded_strict(
+            &entry.path,
+            MAX_CONFIG_FILE_BYTES,
+            reject_symlink,
+        ) {
+            Ok(text) => Ok(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            Err(e) if reject_symlink && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                Err(SystemOpsError::PermissionDenied(format!(
+                    "refusing access through symlinked or non-regular isolated drop-in: {}",
+                    entry.path.display()
+                )))
+            }
+            Err(e) => Err(SystemOpsError::Io(e)),
         }
-        Ok(fs::read_to_string(&entry.path)?)
     }
 
     pub fn preview_diff(&self, spec_id: &str, proposed_text: &str) -> Result<String, SystemOpsError> {
         let entry = self.find_entry(spec_id)?;
         self.verify_safe_entry_path(&entry)?;
-        let current = if entry.path.is_file() {
-            fs::read_to_string(&entry.path)?
-        } else {
-            String::new()
+        let reject_symlink = is_isolated_user_dropin_spec(&entry.id);
+        let current = match fs_safe::read_string_bounded_strict(
+            &entry.path,
+            MAX_CONFIG_FILE_BYTES,
+            reject_symlink,
+        ) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) if reject_symlink && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                return Err(SystemOpsError::PermissionDenied(format!(
+                    "refusing access through symlinked or non-regular isolated drop-in: {}",
+                    entry.path.display()
+                )));
+            }
+            Err(e) => return Err(SystemOpsError::Io(e)),
         };
         let label = entry
             .path
@@ -491,23 +515,30 @@ impl ConfigFilesManager {
         self.verify_safe_entry_path(&entry)?;
         self.validate_proposed_content(spec_id, proposed_text).await?;
 
-        let backup_meta = if entry.path.is_file() {
-            match fs::read(&entry.path) {
-                Ok(old_bytes) => Some(create_config_backup_bytes(
-                    &self.backups_root,
-                    spec_id,
-                    &old_bytes,
-                )?),
-                Err(err)
-                    if entry.requires_polkit
-                        && err.kind() == std::io::ErrorKind::PermissionDenied =>
-                {
-                    None
-                }
-                Err(err) => return Err(SystemOpsError::Io(err)),
+        let reject_symlink = is_isolated_user_dropin_spec(&entry.id);
+        let backup_meta = match fs_safe::read_bytes_bounded_strict(
+            &entry.path,
+            MAX_CONFIG_FILE_BYTES,
+            reject_symlink,
+        ) {
+            Ok(old_bytes) => Some(create_config_backup_bytes(
+                &self.backups_root,
+                spec_id,
+                &old_bytes,
+            )?),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err)
+                if entry.requires_polkit && err.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                None
             }
-        } else {
-            None
+            Err(err) if reject_symlink && err.kind() == std::io::ErrorKind::PermissionDenied => {
+                return Err(SystemOpsError::PermissionDenied(format!(
+                    "refusing access through symlinked or non-regular isolated drop-in: {}",
+                    entry.path.display()
+                )));
+            }
+            Err(err) => return Err(SystemOpsError::Io(err)),
         };
 
         if entry.requires_polkit {
@@ -570,13 +601,19 @@ impl ConfigFilesManager {
                 "no saved backup found for {spec_id}"
             )));
         };
-        let latest_meta = fs::symlink_metadata(&latest.backup_path)?;
-        if latest_meta.file_type().is_symlink() || !latest_meta.is_file() {
-            return Err(SystemOpsError::PermissionDenied(
-                "refusing to restore backup from symlink or non-regular file".into(),
-            ));
-        }
-        let text = fs::read_to_string(&latest.backup_path)?;
+        let text = match fs_safe::read_string_bounded_strict(
+            &latest.backup_path,
+            MAX_CONFIG_FILE_BYTES,
+            true,
+        ) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                return Err(SystemOpsError::PermissionDenied(
+                    "refusing to restore backup from symlink or non-regular file".into(),
+                ));
+            }
+            Err(e) => return Err(SystemOpsError::Io(e)),
+        };
         self.validate_proposed_content(spec_id, &text).await?;
         if entry.requires_polkit {
             let staged = write_staged_polkit_file(text.as_bytes())?;

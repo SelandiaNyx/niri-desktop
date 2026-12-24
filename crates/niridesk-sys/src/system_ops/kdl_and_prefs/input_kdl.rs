@@ -6,7 +6,6 @@
 //!   output geometry (`conf/display-settings.kdl`).
 //! - **Safety invariant**: Every write runs `atomic_write_kdl_validated` (`niri validate -c`).
 
-use std::fs;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -386,10 +385,11 @@ impl InputSettingsKdl {
     }
 
     pub fn load_from(path: &Path) -> Result<Self, SystemOpsError> {
-        if !path.is_file() {
-            return Ok(Self::default());
+        match crate::fs_safe::read_string_bounded_strict(path, 512 * 1024, false) {
+            Ok(raw) => Ok(Self::parse_kdl(&raw)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e.into()),
         }
-        Ok(Self::parse_kdl(&fs::read_to_string(path)?))
     }
 
     /// Render valid Niri 26.04 `conf/input.kdl`.

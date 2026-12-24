@@ -261,7 +261,7 @@ fn write_kdl_file_safe(path: &Path, content: &str, validate_root: Option<&Path>)
         && root.join("config.kdl").is_file()
         && command_in_path("niri")
     {
-        let prev = fs::read_to_string(path).ok();
+        let prev = fs_safe::read_string_bounded_strict(path, 512 * 1024, false).ok();
         fs_safe::atomic_write_bytes_strict(path, content.as_bytes(), 0o644, true)?;
         let cfg_str = root.join("config.kdl");
         let mut cmd = Command::new("niri");
@@ -322,7 +322,7 @@ pub fn apply_accessibility_state_in(
     }
 
     let input_kdl_path = niri_dir.join("conf/input.kdl");
-    let existing_input = fs::read_to_string(&input_kdl_path).ok();
+    let existing_input = fs_safe::read_string_bounded_strict(&input_kdl_path, 512 * 1024, false).ok();
     let cursor_theme = InputSettingsKdl::load_from(&input_kdl_path)
         .ok()
         .map(|i| i.xcursor_theme)

@@ -128,7 +128,7 @@ pub fn read_stored_config_backup_in(
     path: &Path,
 ) -> Result<String, SystemOpsError> {
     let valid = validate_backup_item_path(backups_root, path)?;
-    match read_utf8_file_bounded(&valid) {
+    match read_utf8_file_bounded(&valid, true) {
         Ok(text) => Ok(text),
         Err(PacReadIssue::BinaryOrOversized) => Err(SystemOpsError::Validation(
             "backup payload is binary or exceeds preview size limit".into(),

@@ -98,24 +98,16 @@ pub(super) enum PacReadIssue {
     Unreadable,
 }
 
-pub(super) fn read_utf8_file_bounded(path: &Path) -> Result<String, PacReadIssue> {
-    let meta = fs::symlink_metadata(path).map_err(|e| {
-        if e.kind() == ErrorKind::PermissionDenied {
-            PacReadIssue::PermissionDenied
-        } else {
-            PacReadIssue::Unreadable
-        }
-    })?;
-    if meta.len() as usize > MAX_PAC_FILE_BYTES {
-        return Err(PacReadIssue::BinaryOrOversized);
-    }
-    let bytes = fs::read(path).map_err(|e| {
-        if e.kind() == ErrorKind::PermissionDenied {
-            PacReadIssue::PermissionDenied
-        } else {
-            PacReadIssue::Unreadable
-        }
-    })?;
+pub(super) fn read_utf8_file_bounded(
+    path: &Path,
+    reject_symlink: bool,
+) -> Result<String, PacReadIssue> {
+    let bytes = crate::fs_safe::read_bytes_bounded_strict(path, MAX_PAC_FILE_BYTES, reject_symlink)
+        .map_err(|e| match e.kind() {
+            ErrorKind::PermissionDenied => PacReadIssue::PermissionDenied,
+            ErrorKind::InvalidData => PacReadIssue::BinaryOrOversized,
+            _ => PacReadIssue::Unreadable,
+        })?;
     String::from_utf8(bytes).map_err(|_| PacReadIssue::BinaryOrOversized)
 }
 
@@ -240,10 +232,10 @@ pub fn scan_pac_files_in_with_limits(
             let mut identical = false;
             let mut diff_text = None;
 
-            match read_utf8_file_bounded(&path) {
+            match read_utf8_file_bounded(&path, true) {
                 Ok(pac_txt) => {
                     if live_exists {
-                        match read_utf8_file_bounded(&live_path) {
+                        match read_utf8_file_bounded(&live_path, false) {
                             Ok(live_txt) => {
                                 identical = live_txt == pac_txt;
                                 diff_text = Some(generate_unified_diff(
@@ -464,31 +456,32 @@ pub fn prepare_pacnew_apply_in(
     let (valid_pac, live_path) =
         validate_etc_pac_path(etc_root, pac_path, Some(PacFileKind::Pacnew))?;
 
-    let pac_bytes = fs::read(&valid_pac).map_err(|e| {
-        if e.kind() == ErrorKind::PermissionDenied {
-            SystemOpsError::PermissionDenied(format!(
-                "root read privileges required to back up {} before applying",
-                valid_pac.display()
-            ))
-        } else {
-            SystemOpsError::Io(e)
-        }
-    })?;
+    let pac_bytes =
+        crate::fs_safe::read_bytes_bounded_strict(&valid_pac, MAX_PAC_FILE_BYTES, true).map_err(
+            |e| {
+                if e.kind() == ErrorKind::PermissionDenied {
+                    SystemOpsError::PermissionDenied(format!(
+                        "root read privileges required to back up {} before applying",
+                        valid_pac.display()
+                    ))
+                } else {
+                    SystemOpsError::Io(e)
+                }
+            },
+        )?;
 
-    let live_bytes_opt = if live_path.exists() {
-        Some(fs::read(&live_path).map_err(|e| {
-            if e.kind() == ErrorKind::PermissionDenied {
-                SystemOpsError::PermissionDenied(format!(
+    let live_bytes_opt =
+        match crate::fs_safe::read_bytes_bounded_strict(&live_path, MAX_PAC_FILE_BYTES, true) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                return Err(SystemOpsError::PermissionDenied(format!(
                     "root read privileges required to back up {} before overwriting",
                     live_path.display()
-                ))
-            } else {
-                SystemOpsError::Io(e)
+                )));
             }
-        })?)
-    } else {
-        None
-    };
+            Err(e) => return Err(SystemOpsError::Io(e)),
+        };
 
     let mut backups = Vec::with_capacity(2);
     if let Some(live_bytes) = live_bytes_opt {
@@ -519,16 +512,19 @@ pub fn prepare_pac_remove_in(
     let args = build_remove_pac_polkit_args(etc_root, pac_path)?;
     let (valid_pac, live_path) = validate_etc_pac_path(etc_root, pac_path, None)?;
 
-    let pac_bytes = fs::read(&valid_pac).map_err(|e| {
-        if e.kind() == ErrorKind::PermissionDenied {
-            SystemOpsError::PermissionDenied(format!(
-                "root read privileges required to back up {} before removal",
-                valid_pac.display()
-            ))
-        } else {
-            SystemOpsError::Io(e)
-        }
-    })?;
+    let pac_bytes =
+        crate::fs_safe::read_bytes_bounded_strict(&valid_pac, MAX_PAC_FILE_BYTES, true).map_err(
+            |e| {
+                if e.kind() == ErrorKind::PermissionDenied {
+                    SystemOpsError::PermissionDenied(format!(
+                        "root read privileges required to back up {} before removal",
+                        valid_pac.display()
+                    ))
+                } else {
+                    SystemOpsError::Io(e)
+                }
+            },
+        )?;
 
     let role = if valid_pac
         .file_name()

@@ -184,8 +184,23 @@ pub fn decode_image_file(path: &Path) -> Result<DecodedRgbaImage, String> {
 }
 
 fn read_bounded_file(path: &Path) -> Result<Vec<u8>, String> {
-    let meta = std::fs::metadata(path)
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|err| format!("failed to open '{}': {err}", path.display()))?;
+    let meta = file
+        .metadata()
         .map_err(|err| format!("failed to stat '{}': {err}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "refusing non-regular image file '{}'",
+            path.display()
+        ));
+    }
     if meta.len() > MAX_COMPRESSED_FILE_BYTES {
         return Err(format!(
             "image file '{}' ({} bytes) exceeds safety limit ({MAX_COMPRESSED_FILE_BYTES} bytes)",
@@ -193,13 +208,47 @@ fn read_bounded_file(path: &Path) -> Result<Vec<u8>, String> {
             meta.len()
         ));
     }
-    std::fs::read(path).map_err(|err| format!("failed to read '{}': {err}", path.display()))
+    let cap = usize::try_from(meta.len())
+        .unwrap_or(64 * 1024)
+        .min(MAX_COMPRESSED_FILE_BYTES as usize);
+    let mut buf = Vec::with_capacity(cap);
+    file.take(MAX_COMPRESSED_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("failed to read '{}': {err}", path.display()))?;
+    if buf.len() as u64 > MAX_COMPRESSED_FILE_BYTES {
+        return Err(format!(
+            "image file '{}' exceeds safety limit ({MAX_COMPRESSED_FILE_BYTES} bytes)",
+            path.display()
+        ));
+    }
+    Ok(buf)
 }
 
 fn read_header(path: &Path, len: usize) -> Result<Vec<u8>, String> {
     use std::io::Read;
-    let mut file =
-        std::fs::File::open(path).map_err(|err| format!("failed to open '{}': {err}", path.display()))?;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|err| format!("failed to open '{}': {err}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|err| format!("failed to stat '{}': {err}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "refusing non-regular image file '{}'",
+            path.display()
+        ));
+    }
+    if meta.len() > MAX_COMPRESSED_FILE_BYTES {
+        return Err(format!(
+            "image file '{}' ({} bytes) exceeds safety limit ({MAX_COMPRESSED_FILE_BYTES} bytes)",
+            path.display(),
+            meta.len()
+        ));
+    }
     let mut buf = vec![0u8; len];
     let n = file
         .read(&mut buf)
@@ -862,5 +911,21 @@ mod tests {
             err.contains("exceed safety limit"),
             "unexpected error for oversized WebP header: {err}"
         );
+    }
+
+    #[test]
+    fn rejects_non_regular_directory_paths_without_blocking() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "niridesk-stage-dir-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let hdr_err = read_header(&tmp_dir, 16)
+            .expect_err("read_header must reject directories");
+        let body_err = read_bounded_file(&tmp_dir)
+            .expect_err("read_bounded_file must reject directories");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        assert!(hdr_err.contains("non-regular image file"), "unexpected: {hdr_err}");
+        assert!(body_err.contains("non-regular image file"), "unexpected: {body_err}");
     }
 }

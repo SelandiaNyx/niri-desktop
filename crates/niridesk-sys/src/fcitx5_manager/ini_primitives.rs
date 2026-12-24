@@ -6,7 +6,6 @@
 //! - **Explicitly does NOT touch**: Contains no Fcitx5 schema logic or domain-specific paths.
 
 use std::collections::HashSet;
-use std::fs;
 use std::path::Path;
 
 use crate::system_ops::{SystemOpsError, atomic_write_file, create_config_backup_bytes};
@@ -206,21 +205,22 @@ pub(super) fn write_file_with_backup(
     spec_id: &str,
     new_content: &str,
 ) -> Result<(), SystemOpsError> {
-    if let Ok(meta) = fs::symlink_metadata(target) {
-        if meta.file_type().is_symlink() {
-            return Err(SystemOpsError::PermissionDenied(format!(
-                "refusing to overwrite symlinked config file {}",
-                target.display()
-            )));
-        }
-        if meta.is_file() {
-            let old_bytes = fs::read(target)?;
+    match crate::fs_safe::read_bytes_bounded_strict(target, 512 * 1024, true) {
+        Ok(old_bytes) => {
             if old_bytes != new_content.as_bytes() {
                 create_config_backup_bytes(backups_root, spec_id, &old_bytes)?;
             } else {
                 return Ok(());
             }
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Err(SystemOpsError::PermissionDenied(format!(
+                "refusing to overwrite symlinked or non-regular config file {}: {e}",
+                target.display()
+            )));
+        }
+        Err(e) => return Err(SystemOpsError::Io(e)),
     }
     atomic_write_file(target, new_content.as_bytes(), 0o600)?;
     Ok(())

@@ -11,12 +11,13 @@
 //!     `sanitize_comment_token`, `escape_lua_string`) and XDG config home lookup (`live_user_config_home`).
 //! - **Explicitly does NOT own**: Any application-specific theme templates, `ThemeTargetPaths`
 //!   layout, or multi-file orchestration (`mod.rs`).
-//! - **Symlink-safety & atomic-write boundary**: Inspects `symlink_metadata` without following
-//!   symlinks on both target file and immediate parent directory before any read or write, writes
-//!   with mode `0o644`, calls `sync_all()` before `rename`, and cleans up temporary files on error.
+//! - **Symlink-safety & atomic-write boundary**: Opens existing targets once with
+//!   `O_NOFOLLOW | O_NONBLOCK` and checks `fstat` (`file.metadata()`) on the open descriptor with a
+//!   2 MiB ceiling (zero TOCTOU / FIFO-block / OOM window); writes temp files with `O_CREAT | O_EXCL | O_NOFOLLOW`
+//!   and mode `0o644`, calls `sync_all()` before `rename`, and cleans up temporary files on error.
 
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -203,29 +204,85 @@ pub(crate) fn live_user_config_home() -> Option<PathBuf> {
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
 }
 
-/// Read an existing regular file without following symlinks; returns `Ok(None)` if absent.
-pub(crate) fn read_existing_non_symlink(path: &Path) -> Result<Option<String>, DesignWriteError> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(DesignWriteError::SymlinkRejected(path.to_path_buf()));
-            }
-            if meta.is_file() {
-                let text = fs::read_to_string(path).map_err(|source| DesignWriteError::Io {
-                    path: path.to_path_buf(),
-                    source,
-                })?;
-                Ok(Some(text))
-            } else {
-                Ok(None)
-            }
+/// Safety ceiling for managed theme and cross-app config files read for merging/rollback (2 MiB).
+const MAX_THEME_FILE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Read raw bytes from an existing regular file without following symlinks or blocking on FIFOs.
+///
+/// Opens once with `O_NOFOLLOW | O_NONBLOCK` and verifies `fstat` on the open descriptor so there
+/// is zero TOCTOU window between metadata checks and reading. Returns `Ok(None)` if absent or
+/// non-regular (e.g. directory/FIFO).
+pub(crate) fn read_existing_non_symlink_bytes(
+    path: &Path,
+) -> Result<Option<Vec<u8>>, DesignWriteError> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(DesignWriteError::SymlinkRejected(path.to_path_buf()));
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(source) => Err(DesignWriteError::Io {
+        Err(source) => {
+            return Err(DesignWriteError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+
+    let meta = file.metadata().map_err(|source| DesignWriteError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    if meta.len() > MAX_THEME_FILE_BYTES as u64 {
+        return Err(DesignWriteError::Io {
+            path: path.to_path_buf(),
+            source: io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("theme file exceeds {MAX_THEME_FILE_BYTES} byte safety limit"),
+            ),
+        });
+    }
+
+    let cap = usize::try_from(meta.len())
+        .unwrap_or(MAX_THEME_FILE_BYTES)
+        .min(64 * 1024);
+    let mut buf = Vec::with_capacity(cap);
+    file.take((MAX_THEME_FILE_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|source| DesignWriteError::Io {
             path: path.to_path_buf(),
             source,
-        }),
+        })?;
+    if buf.len() > MAX_THEME_FILE_BYTES {
+        return Err(DesignWriteError::Io {
+            path: path.to_path_buf(),
+            source: io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("theme file exceeds {MAX_THEME_FILE_BYTES} byte safety limit"),
+            ),
+        });
     }
+    Ok(Some(buf))
+}
+
+/// Read an existing regular UTF-8 file without following symlinks; returns `Ok(None)` if absent.
+pub(crate) fn read_existing_non_symlink(path: &Path) -> Result<Option<String>, DesignWriteError> {
+    let Some(bytes) = read_existing_non_symlink_bytes(path)? else {
+        return Ok(None);
+    };
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|err| DesignWriteError::Io {
+            path: path.to_path_buf(),
+            source: io::Error::new(io::ErrorKind::InvalidData, err),
+        })
 }
 
 /// Reject writing if `path` itself or its immediate parent directory is a symbolic link, OR if
@@ -292,6 +349,7 @@ pub(crate) fn atomic_write_text(path: &Path, content: &str) -> Result<(), Design
             .write(true)
             .create_new(true)
             .mode(0o644)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&candidate)
         {
             Ok(f) => {
@@ -459,5 +517,30 @@ mod tests {
             start.elapsed() < Duration::from_millis(500),
             "timed-out child must be killed and reaped promptly"
         );
+    }
+
+    #[test]
+    fn read_existing_non_symlink_rejects_oversized_and_ignores_directories() {
+        let sandbox = std::env::temp_dir().join(format!(
+            "niridesk-atomic-io-bounds-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&sandbox).unwrap();
+        assert_eq!(read_existing_non_symlink(&sandbox).unwrap(), None);
+
+        let oversized = sandbox.join("huge.conf");
+        fs::write(&oversized, vec![b'a'; MAX_THEME_FILE_BYTES + 1]).unwrap();
+        match read_existing_non_symlink(&oversized) {
+            Err(DesignWriteError::Io { source, .. }) => {
+                assert_eq!(source.kind(), io::ErrorKind::InvalidData);
+            }
+            other => panic!("expected InvalidData for oversized file, got {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&sandbox);
     }
 }
