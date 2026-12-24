@@ -11,7 +11,7 @@
 //!   5. `usb_power_card`: Card `"perf-usb-power"` orchestrating Sections 1–3 and `logind`.
 //! - **Explicitly does NOT touch**: Never writes `/etc` or invokes `pkexec` inside unit tests or
 //!   `read_only_mode`, never runs blocking `systemctl` probes on the GTK main thread, and never
-//!   handles wireless peripheral battery telemetry (`wireless_battery.rs`).
+//!   handles wireless peripheral battery telemetry (`wireless_battery/`).
 //! - **Fault-isolation & safety boundaries**: Every probe and Polkit invocation runs asynchronously
 //!   via `coord.spawn_scoped`; raw device/chip/sensor strings carry `"nd-user-content"`; switches
 //!   revert atomically when Polkit is cancelled or rejected.

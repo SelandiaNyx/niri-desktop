@@ -5,6 +5,17 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Phase 2 Modularization (Track 1 — Sub-Wave M16)
+- **Decomposed top 5 remaining `>1,155`-line monoliths into 23 cohesive files** (`mod.rs` `15–78` LoC, `lib.rs` `304` LoC, every leaf `<= 566` LoC, `//!` identity headers throughout; zero API, widget, copy, CSS, or test loss; all `// SAFETY:` & `/// # Safety` proofs in `renderer/` preserved verbatim):
+  - `crates/niridesk-studio/src/domains/home_dashboard/onboarding_strip/` (4 files: `mod.rs` 21, `evaluators.rs` 435, `card.rs` 388, `tests.rs` 349)
+  - `crates/niridesk-wallpaperd/src/renderer/` (5 files: `mod.rs` 15, `gl_programs.rs` 274, `egl_state.rs` 274, `render_target.rs` 137, `output_renderer.rs` 509)
+  - `crates/niridesk-shell/src/surfaces/dynamic_island/` (5 files: `mod.rs` `1,163 → 78`, `types.rs` 77, `view_build.rs` 566, `runtime_sync.rs` 471, `tests.rs` 197)
+  - `crates/niridesk-studio/src/domains/performance_gaming/wireless_battery/` (5 files: `mod.rs` 22, `copy_helpers.rs` 181, `snapshot_render.rs` 311, `card_build.rs` 552, `tests.rs` 179)
+  - `crates/niridesk-studio/src/` (`lib.rs` `1,156 → 304`, extracted `self_test.rs` 462, `app_lifecycle.rs` 179, `lib_tests.rs` 240)
+- Remaining `>1,000`-line `.rs` files in `crates/` (`LC_ALL=C`) reduced from **27** to **22**.
+- **Doc sync**: Updated references across `docs/FILE_MAP.md`, `docs/ARCHITECTURE.md`, `README.md`, `VALIDATION.md`, `HANDOVER.md`, `CHANGELOG.md`, `color_sample.rs`, and `hwmon_usb_power/mod.rs`.
+- **Verified**: `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings, 8.69s), full 9-binary release build (exit 0, 2m 28s), `./check.sh --config && ./check.sh --tests` exit 0 (**`1,004` Rust files / `859` prod files / `134` `unsafe` files audited with 0 missing proofs**, **`SUITES=39 TOTAL_PASSED=1100 TOTAL_FAILED=0 TOTAL_IGNORED=0`**, **8/8 `--self-test` green**, `niridesk-stage` **10/10** with `0` forbidden libs, `niridesk-capture` **8/8**, `niridesk-rgb` **7/7**, `niridesk-studio`: `max_domain_min_w=706 <= 728`, `widgets=23,205`, `zh/en=11,780`, `jump_cards_audited=111`, `css_validated=152`). 240 Hz isolated headless Chaos Monkey (`--ephemeral` + service-less private D-Bus + `--wayland-input --rounds 1 --json` + `sleep 0.8s`): **`CAIRO_SOLO` `ACTUAL_MRC=0`** (`"passed": true`, `"failures": []`, 5/5 stages, `p50=253 us`, `p95=5,049 us`, `p99=14,509 us`, `max=27,863 us`, `rss_delta_kib=7,580`, `fd_delta=0`, `wayland_keyboard_gate_verified=true`, `gtk_warnings=[]`, **`SHELL_ISSUES=0`**, **`NIRI_ISSUES=0`**) and default **`VULKAN_FIRST` `ACTUAL_MRC=0`** (`"passed": true`, `"failures": []`, 5/5 stages, `p50=212 us`, `p95=5,390 us`, `p99=8,603 us`, `max=16,309 us`, `rss_delta_kib=6,444`, `fd_delta=0`, `wayland_keyboard_gate_verified=true`, `gtk_warnings=[]`, **`SHELL_ISSUES=0`**, **`NIRI_ISSUES=0`**).
+
 ### Loopback TCP Self-Connect Guard, Capsule FIFO Hardening & Cross-Binary Bounded File I/O (Track 3 — Sub-Wave I11)
 - **Fixed Linux TCP loopback simultaneous self-connect & capsule FIFO hang (`crates/niridesk-sys/src/os_convergence/`)**:
   - `rail_layout/probes.rs`: Added `is_loopback_self_connect(local, peer)` rejecting `local_addr == peer_addr` on `DeclarativeProbeKind::LocalTcpPort` probes; hardened `read_bounded_text_file` with `O_NOFOLLOW | O_NONBLOCK` + open-fd `fstat` `is_file()` verification (+2 unit tests).

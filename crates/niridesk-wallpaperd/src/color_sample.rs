@@ -9,7 +9,7 @@
 //!   preserving `Eq` on `WallpaperEvent`).
 //!
 //! ## What This Module Does NOT Own
-//! - GLES FBO blitting or `glReadPixels` (`renderer.rs`).
+//! - GLES FBO blitting or `glReadPixels` (`renderer/`).
 //! - Theme solving or CSS generation (`niridesk-design` / `niridesk-shell`).
 //!
 //! ## Performance & Safety Boundaries
