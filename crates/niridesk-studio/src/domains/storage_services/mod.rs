@@ -4,7 +4,7 @@
 //! Organized into a 4-sub-tab segmented workspace (`build_subtab_workspace`) where every sub-tab
 //! owns its own `gtk4::ScrolledWindow` (`coord.register_card_in_subtab`) so `Ctrl+K` and
 //! cross-card jumps switch tabs and scroll the active viewport accurately:
-//! - `"disks-zram"` (`磁盘与内存优化` / `Disks & ZRAM`, `disks_mounts.rs`, `zram_maint.rs`):
+//! - `"disks-zram"` (`磁盘与内存优化` / `Disks & ZRAM`, `disks_mounts/`, `zram_maint.rs`):
 //!   - `"storage-mounts"`: Partition mounts, NVMe hwmon thermals & `UDisks2` removable drive control.
 //!   - `"storage-smart-fstab"`: Physical block device SMART / NVMe health & read-only `/etc/fstab` inspector.
 //!   - `"storage-zram-maint"`: Visual ZRAM compression & `systemd-oomd`/`fstrim.timer` maintenance guards.

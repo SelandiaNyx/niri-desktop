@@ -5,7 +5,7 @@
 //!   1. Card `"net-vpn"` (`vpn_card.rs`).
 //!   2. Card `"net-proxy"` (`proxy_card.rs`).
 //!   3. Card `"net-hosts"` (`hosts_card.rs` + `hosts_actions.rs`).
-//! - **Does NOT own**: Wi-Fi / DNS presets (`wifi_interfaces/`), Bluetooth (`bluetooth_devices.rs`),
+//! - **Does NOT own**: Wi-Fi / DNS presets (`wifi_interfaces/`), Bluetooth (`bluetooth_devices/`),
 //!   or SSH/Tailscale/Portal (`remote_services.rs`).
 //! - **Fault-isolation & safety boundaries**: Never mutates sibling `environment.d` files or
 //!   non-marker `/etc/hosts` lines; never triggers `pkexec` or writes configs in `read_only_mode`.

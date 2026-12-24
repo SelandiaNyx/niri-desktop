@@ -10,7 +10,7 @@
 //!   - `$XDG_CONFIG_HOME/yazi/theme.toml` (`render_yazi_theme_toml`, omitting `[icon]` to retain
 //!     Yazi's built-in Nerd Font icon map).
 //! - **Explicitly does NOT own**: Atomic disk writing (`atomic_io.rs`), target path layouts
-//!   (`mod.rs`), compositor/GTK/Qt styling (`niri_gtk_qt.rs`), or IM/media/monitors (`im_media_monitors.rs`).
+//!   (`mod.rs`), compositor/GTK/Qt styling (`niri_gtk_qt/`), or IM/media/monitors (`im_media_monitors.rs`).
 //! - **Symlink-safety & fault-isolation boundaries**: All `render_*` functions are pure and escape
 //!   untrusted font/preset identifiers against TOML/Lua/comment injection. `signal_nvim_theme_reload`
 //!   inspects `/proc` for current-UID `nvim` processes and sends `SIGUSR1` directly in-process

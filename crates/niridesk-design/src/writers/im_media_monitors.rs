@@ -11,7 +11,7 @@
 //!   - `$XDG_CONFIG_HOME/mpv/mpv.conf` (`render_mpv_conf`) and `$XDG_CONFIG_HOME/mpv/script-opts/osc.conf`
 //!     (`render_mpv_osc_conf`) managed appearance blocks.
 //! - **Explicitly does NOT own**: Atomic disk writing (`atomic_io.rs`), target path orchestration
-//!   (`mod.rs`), compositor/GTK/Qt styling (`niri_gtk_qt.rs`), or terminal/editor themes (`terminals_editors.rs`).
+//!   (`mod.rs`), compositor/GTK/Qt styling (`niri_gtk_qt/`), or terminal/editor themes (`terminals_editors.rs`).
 //! - **Symlink-safety & fault-isolation boundaries**: Pure renderers with zero filesystem I/O.
 //!   `render_fcitx5_theme` validates `output_scale.is_finite() && (0.5..=4.0).contains(&output_scale)`
 //!   up front (`DesignWriteError::InvalidScale`) before `write_cross_app_themes` writes any file;

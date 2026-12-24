@@ -7,7 +7,7 @@
 //!     guards, SSH key-agent socket visibility, and one-click user `xdg-desktop-portal.service`
 //!     restart (`restart_xdg_portal_user`) for Wayland screen sharing recovery.
 //! - **Does NOT own**: Wi-Fi/NICs (`wifi_interfaces.rs`), VPN/Proxy/Hosts (`vpn_proxy_hosts.rs`),
-//!   or Bluetooth peripherals (`bluetooth_devices.rs`).
+//!   or Bluetooth peripherals (`bluetooth_devices/`).
 //! - **Fault-isolation & safety boundaries**: Never invokes `pkexec` or systemd mutations during
 //!   `read_only_mode` or unit tests; gracefully displays `Not installed` badges on Arch hosts
 //!   without `openssh` or `tailscale`.

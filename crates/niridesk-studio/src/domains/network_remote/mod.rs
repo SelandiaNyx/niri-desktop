@@ -13,7 +13,7 @@
 //!      - `"net-vpn"`: WireGuard kernel interfaces & peers + NetworkManager VPN/tunnel profiles.
 //!      - `"net-proxy"`: Isolated `~/.config/environment.d/60-niridesk-proxy.conf` manager.
 //!      - `"net-hosts"`: Visual `/etc/hosts` custom entries inside `# BEGIN NIRIDESK HOSTS` via Polkit.
-//!   3. Sub-tab `"bluetooth"` (`蓝牙与设备` / `Bluetooth & Devices`, `bluetooth_devices.rs`):
+//!   3. Sub-tab `"bluetooth"` (`蓝牙与设备` / `Bluetooth & Devices`, `bluetooth_devices/`):
 //!      - `"net-bluetooth"`: BlueZ adapter, discovery, experimental battery toggle & device cards.
 //!   4. Sub-tab `"remote"` (`远程与门户` / `Remote & Portals`, `remote_services.rs`):
 //!      - `"net-remote"`: `sshd.service` / `tailscaled.service` Polkit toggles & `xdg-desktop-portal`
