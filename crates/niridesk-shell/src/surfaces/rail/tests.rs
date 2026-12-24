@@ -1009,3 +1009,71 @@ fn focus_timer_rail_pill_hides_when_running_flag_is_false() {
         assert!(!rail.center.activity_capsule.property::<bool>("visible"));
     });
 }
+
+#[test]
+fn configurable_rail_layout_updates_clock_visibility_order_and_capsules() {
+    crate::run_on_gtk_test_thread(|| {
+        if !crate::init_gtk_test_display() {
+            return;
+        }
+        let app = gtk4::Application::builder()
+            .application_id("org.niridesk.Shell.RailConfigurableUnit")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let store = StateStore::open_in_memory().unwrap();
+        let mut model = ShellModel::new(true, store, UserDesktopState::default());
+        model.snapshot.rail_edge = DockEdge::Top;
+        model.rail_layout.clock_format = niridesk_sys::RailClockFormat::Clock12h;
+        model.rail_layout.show_lunar_in_clock = true;
+        model.rail_layout.show_workspaces = false;
+        model.rail_layout.show_running_apps = false;
+        model.rail_layout.show_perf_button = false;
+        model.rail_layout.show_ai_button = false;
+        model.rail_layout.end_controls_order = vec![
+            niridesk_sys::RailControlSlot::Notifications,
+            niridesk_sys::RailControlSlot::Volume,
+            niridesk_sys::RailControlSlot::Network,
+            niridesk_sys::RailControlSlot::Bluetooth,
+            niridesk_sys::RailControlSlot::WirelessBattery,
+            niridesk_sys::RailControlSlot::PerfMode,
+        ];
+        model.evaluated_rail_capsules = vec![niridesk_sys::EvaluatedRailCapsule {
+            id: "ollama".into(),
+            label: "AI".into(),
+            text: "AI ●".into(),
+            active: true,
+            warn: false,
+            tooltip: "127.0.0.1:11434 · UP".into(),
+        }];
+
+        let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
+        let rail = SpatialRailSurface::new(&app, &model, ui_tx);
+
+        assert!(!rail.workspaces.workspaces_box.property::<bool>("visible"));
+        assert!(!rail.workspaces.start_divider.property::<bool>("visible"));
+        assert!(!rail.running_apps.running_apps_box.property::<bool>("visible"));
+        assert!(!rail.island_should_be_visible("niridesk-rail-apps"));
+        assert!(!rail.controls.perf_btn.property::<bool>("visible"));
+        assert!(!rail.controls.ai_btn.property::<bool>("visible"));
+
+        let first_ctrl = rail.controls.controls_pod.first_child().expect("first control");
+        assert_eq!(first_ctrl, rail.controls.notif_btn.clone().upcast::<gtk4::Widget>());
+
+        let cap_lbl = rail
+            .center
+            .custom_capsules_box
+            .first_child()
+            .expect("capsule label")
+            .downcast::<gtk4::Label>()
+            .unwrap();
+        assert!(cap_lbl.has_css_class("nd-user-content"));
+        assert_eq!(cap_lbl.text(), "AI ●");
+
+        let inline_clk = rail.center.clock_inline_label.text();
+        assert!(
+            inline_clk.contains("上午") || inline_clk.contains("下午"),
+            "expected 12h ZhCn meridiem in '{inline_clk}'"
+        );
+    });
+}

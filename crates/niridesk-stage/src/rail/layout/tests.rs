@@ -549,3 +549,83 @@ use crate::cli::StageEdge;
         );
         assert!(active_scene.texts.iter().any(|t| t.text == "WIN"));
     }
+
+    #[test]
+    fn configurable_rail_hides_modules_reorders_controls_and_places_capsules() {
+        use niridesk_ipc::stage::StageRailCapsule;
+
+        let theme = default_preset().resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
+        let margin = rail_edge_margin_px(&theme);
+        let mut st = sample_state("floating_islands", "top");
+        st.show_workspaces = false;
+        st.show_running_apps = false;
+        st.show_telemetry = false;
+        st.show_tray = false;
+        st.show_perf_button = false;
+        st.show_ai_button = false;
+        st.end_controls_order = vec![
+            "notif".into(),
+            "vol".into(),
+            "net".into(),
+            "bt".into(),
+            "batt".into(),
+            "perf".into(),
+        ];
+        st.custom_capsules = vec![StageRailCapsule {
+            id: "ollama".into(),
+            text: "AI ●".into(),
+            active: true,
+            warn: false,
+        }];
+
+        let scene = build_rail_scene_layout(
+            &st,
+            &theme,
+            StageEdge::Top,
+            1920,
+            1080,
+            margin,
+            14,
+            None,
+            0.0,
+        );
+        assert!(
+            !scene.geometry.pills.iter().any(|p| p.id == "apps"),
+            "apps island must collapse when show_running_apps=false"
+        );
+        assert!(
+            !scene.geometry.pills.iter().any(|p| p.id == "telemetry"),
+            "telemetry island must collapse when both telemetry & tray are disabled"
+        );
+        assert!(
+            !scene
+                .hit_boxes
+                .iter()
+                .any(|b| matches!(b.target, RailHitTarget::Workspace(_))),
+            "workspace hit-boxes must be omitted when show_workspaces=false"
+        );
+        assert!(
+            !scene
+                .hit_boxes
+                .iter()
+                .any(|b| b.target == RailHitTarget::PerfMode || b.target == RailHitTarget::AiDrawer)
+        );
+        let notif_x = scene
+            .hit_boxes
+            .iter()
+            .find(|b| b.target == RailHitTarget::Notifications)
+            .expect("notif hitbox")
+            .rect
+            .x;
+        let vol_x = scene
+            .hit_boxes
+            .iter()
+            .find(|b| b.target == RailHitTarget::Volume)
+            .expect("vol hitbox")
+            .rect
+            .x;
+        assert!(notif_x < vol_x, "reordered notif must precede vol");
+        assert!(scene.hit_boxes.iter().any(|b| {
+            matches!(&b.target, RailHitTarget::CustomCapsule(id) if id == "ollama")
+        }));
+    }

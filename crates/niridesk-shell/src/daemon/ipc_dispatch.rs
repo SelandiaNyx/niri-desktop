@@ -394,6 +394,12 @@ pub(super) fn handle_ipc_request(
                 message: "performance policy reloaded".to_string(),
             }
         }
+        DaemonRequest::ReloadRailLayout => {
+            handle_ui_event(rc_coord, UiEvent::ReloadRailLayout);
+            DaemonResponse::Ack {
+                message: "rail layout reloaded".to_string(),
+            }
+        }
         DaemonRequest::RecordColorSwatch { r, g, b } => {
             let guard = rc_coord.borrow();
             if !guard.model.ephemeral {

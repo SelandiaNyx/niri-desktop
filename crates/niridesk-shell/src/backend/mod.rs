@@ -187,6 +187,17 @@ async fn run_backend_worker(
     let (theme_written_tx, mut theme_written_rx) = mpsc::unbounded_channel::<()>();
     let mut theme_writer_tx =
         (!ephemeral).then(|| spawn_persistent_theme_writer_worker(theme_written_tx));
+    let mut rail_capsule_task: Option<JoinHandle<()>> = None;
+    if !ephemeral {
+        let initial_rail_cfg =
+            niridesk_sys::RailLayoutConfig::load_from(&niridesk_sys::default_rail_layout_path());
+        spawn_or_stop_rail_capsule_worker(
+            &initial_rail_cfg,
+            ephemeral,
+            &ui_tx,
+            &mut rail_capsule_task,
+        );
+    }
 
     let mut record_ticker = tokio::time::interval(Duration::from_secs(1));
     record_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -479,6 +490,14 @@ async fn run_backend_worker(
                             wallpaper.sync_on_perf_applied(&env).await;
                         }
                     }
+                    BackendCommand::ReloadRailLayout(cfg) => {
+                        spawn_or_stop_rail_capsule_worker(
+                            &cfg,
+                            ephemeral,
+                            &ui_tx,
+                            &mut rail_capsule_task,
+                        );
+                    }
                     BackendCommand::RefreshDesktopApps => {
                         if !ephemeral {
                             telemetry.refresh_desktop_apps_now().await;
@@ -572,6 +591,9 @@ async fn run_backend_worker(
                         dbus.cancel_polkit(cookie);
                     }
                     BackendCommand::Shutdown(ack_tx) => {
+                        if let Some(t) = rail_capsule_task.take() {
+                            t.abort();
+                        }
                         shutdown_backend_resources(
                             ephemeral,
                             &mut studio,
@@ -594,6 +616,9 @@ async fn run_backend_worker(
     }
 
     if !clean_shutdown_done {
+        if let Some(t) = rail_capsule_task.take() {
+            t.abort();
+        }
         shutdown_backend_resources(
             ephemeral,
             &mut studio,
@@ -640,4 +665,53 @@ async fn shutdown_backend_resources(
     telemetry.shutdown_drop();
     dbus.shutdown_drop();
     drop(theme_writer_tx.take());
+}
+
+/// Start, restart, or stop the declarative Spatial Rail status capsule worker.
+/// Strictly spawns ZERO background tasks/timers when `ephemeral` or no capsule is enabled.
+fn spawn_or_stop_rail_capsule_worker(
+    cfg: &niridesk_sys::RailLayoutConfig,
+    ephemeral: bool,
+    ui_tx: &mpsc::UnboundedSender<UiEvent>,
+    slot: &mut Option<JoinHandle<()>>,
+) {
+    if let Some(prev) = slot.take() {
+        prev.abort();
+    }
+    let clean = cfg.sanitized();
+    let has_enabled = clean.capsules.iter().any(|c| c.enabled);
+    if ephemeral || !has_enabled {
+        let _ = ui_tx.send(UiEvent::RailCapsulesEvaluated(Vec::new()));
+        return;
+    }
+    let min_interval = clean
+        .capsules
+        .iter()
+        .filter(|c| c.enabled)
+        .map(|c| c.interval_secs)
+        .min()
+        .unwrap_or(15)
+        .clamp(
+            niridesk_sys::MIN_CAPSULE_INTERVAL_SECS,
+            niridesk_sys::MAX_CAPSULE_INTERVAL_SECS,
+        );
+    let tx = ui_tx.clone();
+    *slot = Some(tokio::spawn(async move {
+        let mut prev: Vec<niridesk_sys::EvaluatedRailCapsule> = Vec::new();
+        loop {
+            let cfg_iter = clean.clone();
+            let evaluated = tokio::task::spawn_blocking(move || {
+                niridesk_sys::evaluate_enabled_capsules(&cfg_iter)
+            })
+            .await
+            .unwrap_or_default();
+            if evaluated != prev {
+                prev = evaluated.clone();
+                if tx.send(UiEvent::RailCapsulesEvaluated(evaluated)).is_err() {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(u64::from(min_interval))).await;
+        }
+    }));
 }

@@ -24,7 +24,8 @@ use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::{DockEdge, MediaCommand, PerfMode, ShellSurface, SurfaceAction, UiLocale};
 use niridesk_sys::{
-    MprisPlaybackStatus, WirelessBatteryDevice, WirelessChargingState,
+    EvaluatedRailCapsule, MprisPlaybackStatus, RailClockFormat, RailControlSlot,
+    WirelessBatteryDevice, WirelessChargingState, format_rail_clock,
 };
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -32,9 +33,7 @@ use super::bundled_icons::{build_tinted_ai_robot_texture, build_tinted_deck_slid
 use super::islands::RailIslandHost;
 use super::layout_reflow::RailCellDims;
 use super::set_accessible_tooltip;
-use crate::state::{
-    QuickDeckSection, ShellModel, UiEvent, local_clock_parts, month_en_short, weekday_short,
-};
+use crate::state::{QuickDeckSection, ShellModel, UiEvent, local_clock_parts};
 use crate::surfaces::quick_deck::focus_timer::{FocusTimerRailBadge, RailBadgeCallback};
 use crate::surfaces::{
     notification_bell_icon_name, perf_mode_icon_name, resolve_first_available_icon,
@@ -80,6 +79,8 @@ pub(super) struct CenterZoneSection {
     pub dnd_dot: gtk4::Image,
     pub mic_muted_dot: gtk4::Image,
     pub awake_dot: gtk4::Image,
+    pub custom_capsules_box: gtk4::Box,
+    last_capsules: RefCell<Vec<EvaluatedRailCapsule>>,
     capsule_sig: Cell<u64>,
     last_dnd_visible: Rc<Cell<bool>>,
     last_mic_muted_visible: Rc<Cell<bool>>,
@@ -87,6 +88,7 @@ pub(super) struct CenterZoneSection {
     last_perf_visible: Rc<Cell<bool>>,
     last_mpris_visible: Rc<Cell<bool>>,
     last_focus_timer_visible: Rc<Cell<bool>>,
+    last_custom_capsules_visible: Rc<Cell<bool>>,
 }
 
 /// End-zone Quick Controls Pod and System Actions Pod widgets.
@@ -115,6 +117,7 @@ pub(super) struct ControlsAndActionsSection {
     pub ai_icon: gtk4::Image,
     pub deck_btn: gtk4::Button,
     pub deck_icon: gtk4::Image,
+    last_control_order: RefCell<Vec<RailControlSlot>>,
     bundled_icon_tint: Cell<Option<BundledIconTintKey>>,
 }
 
@@ -237,11 +240,10 @@ pub(super) fn build_center_zone(
     let clock_mm_label = gtk4::Label::new(Some("42"));
     clock_mm_label.add_css_class("nd-clock");
     clock_mm_label.add_css_class("nd-clock-minute");
-    let clock_day_label = gtk4::Label::new(Some(weekday_short(1, loc)));
+    let clock_day_label = gtk4::Label::new(Some(""));
     clock_day_label.add_css_class("nd-overline");
 
-    let clock_inline_label =
-        gtk4::Label::new(Some(&format!("09:42 · {}", weekday_short(1, loc))));
+    let clock_inline_label = gtk4::Label::new(Some("09:42"));
     clock_inline_label.add_css_class("nd-clock");
     clock_inline_label.set_visible(false);
 
@@ -388,12 +390,19 @@ pub(super) fn build_center_zone(
     awake_dot.set_pixel_size(12);
     awake_dot.set_visible(false);
 
+    let custom_capsules_box = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
+    custom_capsules_box.add_css_class("nd-rail-custom-capsules");
+    custom_capsules_box.set_halign(gtk4::Align::Center);
+    custom_capsules_box.set_valign(gtk4::Align::Center);
+    custom_capsules_box.set_visible(false);
+
     activity_capsule.append(&focus_timer_btn);
     activity_capsule.append(&mpris_btn);
     activity_capsule.append(&perf_mode_badge);
     activity_capsule.append(&dnd_dot);
     activity_capsule.append(&mic_muted_dot);
     activity_capsule.append(&awake_dot);
+    activity_capsule.append(&custom_capsules_box);
     activity_capsule.set_visible(false);
 
     CenterZoneSection {
@@ -419,6 +428,8 @@ pub(super) fn build_center_zone(
         dnd_dot,
         mic_muted_dot,
         awake_dot,
+        custom_capsules_box,
+        last_capsules: RefCell::new(Vec::new()),
         capsule_sig: Cell::new(0),
         last_dnd_visible: Rc::new(Cell::new(false)),
         last_mic_muted_visible: Rc::new(Cell::new(false)),
@@ -426,6 +437,7 @@ pub(super) fn build_center_zone(
         last_perf_visible: Rc::new(Cell::new(false)),
         last_mpris_visible: Rc::new(Cell::new(false)),
         last_focus_timer_visible: Rc::new(Cell::new(false)),
+        last_custom_capsules_visible: Rc::new(Cell::new(false)),
     }
 }
 
@@ -730,38 +742,87 @@ pub(super) fn build_controls_and_actions(
         ai_icon,
         deck_btn,
         deck_icon,
+        last_control_order: RefCell::new(RailControlSlot::CANONICAL.to_vec()),
         bundled_icon_tint: Cell::new(None),
     }
 }
 
 impl CenterZoneSection {
-    /// Refresh tabular clock (`16\n12\n周二` vertical vs `16:12 · 周二` horizontal).
-    pub fn refresh_clock(&self, loc: UiLocale, horizontal: bool) {
-        let (_y, m, d, dow, hh, mm) = local_clock_parts();
-        let wd = weekday_short(dow, loc);
+    /// Refresh tabular clock using the user's configured [`RailClockFormat`] and lunar toggle.
+    pub fn refresh_clock(
+        &self,
+        loc: UiLocale,
+        horizontal: bool,
+        clock_format: RailClockFormat,
+        show_lunar: bool,
+    ) {
+        let (y, m, d, dow, hh, mm) = local_clock_parts();
+        let formatted = format_rail_clock(y, m, d, dow, hh, mm, loc, clock_format, show_lunar);
 
-        self.clock_hh_label.set_text(&format!("{hh:02}"));
-        self.clock_mm_label.set_text(&format!("{mm:02}"));
-        self.clock_day_label.set_text(wd);
-        self.clock_inline_label
-            .set_text(&format!("{hh:02}:{mm:02} · {wd}"));
+        self.clock_hh_label.set_text(&formatted.stacked_hh);
+        self.clock_mm_label.set_text(&formatted.stacked_mm);
+        if let Some(ref sub) = formatted.stacked_sub {
+            self.clock_day_label.set_text(sub);
+            self.clock_day_label.set_visible(!horizontal);
+        } else {
+            self.clock_day_label.set_visible(false);
+        }
+        self.clock_inline_label.set_text(&formatted.inline_text);
 
         self.clock_hh_label.set_visible(!horizontal);
         self.clock_mm_label.set_visible(!horizontal);
-        self.clock_day_label.set_visible(!horizontal);
         self.clock_inline_label.set_visible(horizontal);
 
-        let date_tip = match loc {
-            UiLocale::ZhCn => format!("{m:02}月{d:02}日 · {wd}"),
-            UiLocale::EnUs => format!("{wd}, {} {d:02}", month_en_short(m)),
-        };
         let clock_tip = match loc {
-            UiLocale::ZhCn => format!("{date_tip} · 通知与日历 (Mod+N)"),
-            UiLocale::EnUs => format!("{date_tip} · Notifications & Calendar (Mod+N)"),
+            UiLocale::ZhCn => format!("{} · 通知与日历 (Mod+N)", formatted.tooltip_date),
+            UiLocale::EnUs => format!(
+                "{} · Notifications & Calendar (Mod+N)",
+                formatted.tooltip_date
+            ),
         };
         self.clock_day_label.set_tooltip_text(None);
         self.clock_inline_label.set_tooltip_text(None);
         set_accessible_tooltip(&self.clock_btn, &clock_tip);
+    }
+
+    /// Synchronize evaluated zero-script declarative status capsules inside the Activity Capsule.
+    pub fn sync_custom_capsules(&self, model: &ShellModel, horizontal: bool) {
+        let caps = &model.evaluated_rail_capsules;
+        let same_orient = (self.custom_capsules_box.orientation() == gtk4::Orientation::Horizontal)
+            == horizontal;
+        if same_orient && *self.last_capsules.borrow() == *caps {
+            return;
+        }
+        *self.last_capsules.borrow_mut() = caps.clone();
+        self.custom_capsules_box.set_orientation(if horizontal {
+            gtk4::Orientation::Horizontal
+        } else {
+            gtk4::Orientation::Vertical
+        });
+        while let Some(child) = self.custom_capsules_box.first_child() {
+            self.custom_capsules_box.remove(&child);
+        }
+        for cap in caps.iter().take(4) {
+            let txt = if horizontal {
+                cap.text.clone()
+            } else {
+                cap.text.chars().take(3).collect()
+            };
+            let lbl = gtk4::Label::new(Some(&txt));
+            lbl.add_css_class("nd-pill");
+            lbl.add_css_class("nd-tabular");
+            lbl.add_css_class("nd-user-content");
+            lbl.set_single_line_mode(true);
+            if cap.warn {
+                lbl.add_css_class("nd-badge-warn");
+            }
+            lbl.set_tooltip_text(Some(&cap.tooltip));
+            self.custom_capsules_box.append(&lbl);
+        }
+        let has_any = !caps.is_empty();
+        self.custom_capsules_box.set_visible(has_any);
+        self.last_custom_capsules_visible.set(has_any);
+        self.update_capsule_visibility();
     }
 
     pub fn is_inline_clock_visible(&self) -> bool {
@@ -863,7 +924,8 @@ impl CenterZoneSection {
             || self.last_perf_visible.get()
             || self.last_dnd_visible.get()
             || self.last_mic_muted_visible.get()
-            || self.last_awake_visible.get();
+            || self.last_awake_visible.get()
+            || self.last_custom_capsules_visible.get();
         self.activity_capsule.set_visible(any);
     }
 
@@ -970,9 +1032,11 @@ impl CenterZoneSection {
             .mpris
             .as_ref()
             .is_some_and(|t| t.status == MprisPlaybackStatus::Playing);
+        let show_media_cfg = model.rail_layout.show_media_capsule;
+        let show_dots_cfg = model.rail_layout.show_activity_dots;
         // Keep the Dynamic Island media pill visible for Playing, Paused, AND Stopped players
         // so paused or just-finished tracks can still be resumed or skipped previous/next.
-        let mpris_visible = model.mpris.is_some();
+        let mpris_visible = show_media_cfg && model.mpris.is_some();
         let island_open = model
             .snapshot
             .open_surfaces
@@ -986,9 +1050,9 @@ impl CenterZoneSection {
             };
             (title, t.artist.trim())
         });
-        let dnd_enabled = model.snapshot.dnd_enabled;
-        let mic_muted = model.snapshot.mic_muted;
-        let idle_inhibited = model.snapshot.idle_inhibited;
+        let dnd_enabled = show_dots_cfg && model.snapshot.dnd_enabled;
+        let mic_muted = show_dots_cfg && model.snapshot.mic_muted;
+        let idle_inhibited = show_dots_cfg && model.snapshot.idle_inhibited;
 
         let mut sig = compute_activity_capsule_sig(
             loc,
@@ -1001,7 +1065,10 @@ impl CenterZoneSection {
             mpris_title,
             mpris_artist,
         );
-        sig ^= (u64::from(horizontal) << 62) ^ (u64::from(island_open) << 61);
+        sig ^= (u64::from(horizontal) << 62)
+            ^ (u64::from(island_open) << 61)
+            ^ (u64::from(show_media_cfg) << 60)
+            ^ (u64::from(show_dots_cfg) << 59);
         if self.capsule_sig.get() == sig {
             return;
         }
@@ -1052,10 +1119,11 @@ impl CenterZoneSection {
         };
         set_accessible_tooltip(&self.mpris_btn, &mpris_tip);
 
-        let show_perf_badge = matches!(
-            model.snapshot.perf_mode,
-            PerfMode::Performance | PerfMode::Gaming
-        );
+        let show_perf_badge = show_dots_cfg
+            && matches!(
+                model.snapshot.perf_mode,
+                PerfMode::Performance | PerfMode::Gaming
+            );
         self.perf_mode_badge
             .set_icon_name(Some(perf_mode_icon_name(model.snapshot.perf_mode)));
         self.perf_mode_badge
@@ -1094,6 +1162,11 @@ impl ControlsAndActionsSection {
 
     /// Update the glanceable `Spatial Rail` wireless peripheral battery pill from `model`.
     pub fn sync_wireless_batteries(&self, model: &ShellModel) {
+        if !model.rail_layout.show_wireless_battery {
+            self.wireless_batt_btn.set_visible(false);
+            self.wireless_batt_btn.set_tooltip_text(None);
+            return;
+        }
         let loc = model.locale();
         for cls in ["warn", "hot", "destructive"] {
             self.wireless_batt_btn.remove_css_class(cls);
@@ -1183,6 +1256,29 @@ impl ControlsAndActionsSection {
             model.snapshot.unread_notifications,
             model.snapshot.dnd_enabled,
         );
+        self.perf_btn.set_visible(model.rail_layout.show_perf_button);
+        self.ai_btn.set_visible(model.rail_layout.show_ai_button);
+        self.sync_control_order(&model.rail_layout.end_controls_order);
+    }
+
+    fn sync_control_order(&self, desired: &[RailControlSlot]) {
+        if *self.last_control_order.borrow() == desired {
+            return;
+        }
+        *self.last_control_order.borrow_mut() = desired.to_vec();
+        let mut prev: Option<gtk4::Widget> = None;
+        for slot in desired {
+            let w: &gtk4::Widget = match slot {
+                RailControlSlot::Volume => self.vol_btn.upcast_ref(),
+                RailControlSlot::Network => self.net_btn.upcast_ref(),
+                RailControlSlot::Bluetooth => self.bt_btn.upcast_ref(),
+                RailControlSlot::WirelessBattery => self.wireless_batt_btn.upcast_ref(),
+                RailControlSlot::PerfMode => self.perf_btn.upcast_ref(),
+                RailControlSlot::Notifications => self.notif_btn.upcast_ref(),
+            };
+            self.controls_pod.reorder_child_after(w, prev.as_ref());
+            prev = Some(w.clone());
+        }
     }
 
     fn sync_action_tooltips(&self, model: &ShellModel, loc: UiLocale) {

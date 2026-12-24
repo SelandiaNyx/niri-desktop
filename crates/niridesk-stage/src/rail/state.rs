@@ -84,7 +84,17 @@ impl StageRailController {
         let geom_changed = clean.dock_edge != self.state.dock_edge
             || clean.rail_style != self.state.rail_style
             || clean.rail_visible != self.state.rail_visible
-            || clean.show_telemetry != self.state.show_telemetry;
+            || clean.show_telemetry != self.state.show_telemetry
+            || clean.show_workspaces != self.state.show_workspaces
+            || clean.show_running_apps != self.state.show_running_apps
+            || clean.show_media_capsule != self.state.show_media_capsule
+            || clean.show_activity_dots != self.state.show_activity_dots
+            || clean.show_tray != self.state.show_tray
+            || clean.show_wireless_battery != self.state.show_wireless_battery
+            || clean.show_perf_button != self.state.show_perf_button
+            || clean.show_ai_button != self.state.show_ai_button
+            || clean.end_controls_order != self.state.end_controls_order
+            || clean.custom_capsules.len() != self.state.custom_capsules.len();
 
         let next_active_ws = clean
             .workspaces

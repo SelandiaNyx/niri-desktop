@@ -553,6 +553,7 @@ async fn live_ephemeral_daemon_handles_all_rpc_dbus_monkey_and_graceful_sigterm(
         DaemonRequest::ReloadNotificationRules,
         DaemonRequest::ReloadPowerTimers,
         DaemonRequest::ReloadPerformancePolicy,
+        DaemonRequest::ReloadRailLayout,
         DaemonRequest::RecordColorSwatch {
             r: 0x39,
             g: 0xC5,

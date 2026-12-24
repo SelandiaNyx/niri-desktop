@@ -28,6 +28,7 @@ pub enum RailHitTarget {
     Notifications,
     AiDrawer,
     QuickDeck,
+    CustomCapsule(String),
 }
 
 impl RailHitTarget {
@@ -54,6 +55,7 @@ impl RailHitTarget {
             Self::Notifications => "notif".to_string(),
             Self::AiDrawer => "ai".to_string(),
             Self::QuickDeck => "deck".to_string(),
+            Self::CustomCapsule(id) => format!("capsule:{id}"),
         }
     }
 }

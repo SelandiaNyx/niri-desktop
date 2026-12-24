@@ -5,6 +5,20 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Configurable Spatial Rail & Safe Declarative Status Capsules (Track 2 — Sub-Wave T3 · `v0.4.0` Milestone 1)
+- **Distributed config & zero-script probes (`crates/niridesk-sys/src/os_convergence/rail_layout/{mod,config,clock_format,probes}.rs`)**:
+  - `RailLayoutConfig` persisted atomically (backup-before-write + `restore_rail_layout_baseline`) at `$XDG_STATE_HOME/niridesk/rail-layout.json`.
+  - Shared single-language `format_rail_clock` across 4 formats (`Standard24`, `Clock12h`, `Date24`, `Compact24`) with optional Chinese lunar/solar-term display (`ZhCn` zero stray Latin, `EnUs` zero CJK).
+  - Zero-script declarative status capsules (`LocalTcpPort`, `SystemdUnit`, `SysfsThermal`, `FileText`, max 4, interval `5–300s`, timeout `<= 1200ms` / `200ms`, `128 B` cap, `env_clear()`, `O_NOFOLLOW`, allowlisted roots).
+- **Protocol, Stage & GTK4 full parity**:
+  - `niridesk-ipc`: added `DaemonRequest::ReloadRailLayout`, `StageRailCapsule`, `MAX_STAGE_RAIL_CAPSULES`, `CANONICAL_STAGE_END_CONTROLS`, and backward-compatible `#[serde(default)]` visibility/order/capsule fields on `StageRailState`.
+  - `niridesk-stage`: collapsed disabled islands/modules, reordered End Island controls dynamically, rendered declarative capsules (right-click jumps to `appearance-rail-modules`), fixed vertical-compact clock clamp panic (`42 -> 46` + `56.min(center_len)`), preserved Idle 0 FPS & zero-GTK linkage.
+  - `niridesk-shell`: added zero-timer-when-idle background capsule worker in `backend/mod.rs`, `ReloadRailLayout` / `RailCapsulesEvaluated` wiring, GTK4 `SpatialRailSurface` parity (visibility, control reordering, clock/lunar format, `.nd-user-content` capsules), and `stage_rail_bridge.rs` + `tooltip_pill.rs` sync.
+- **Studio card & CLI parity**:
+  - Added `crates/niridesk-studio/src/domains/appearance/rail_modules_ui.rs` (`appearance-rail-modules`, cycle-free `WeakRef`/`Weak`, collision-safe capsule IDs, off-main-thread `spawn_scoped`) + 1:1 parity in `search_jump.rs`, Omni-Ray `commands_catalog.rs` (`109` unique cards), `query_engine.rs`, and `malformed_ipc.rs` (`32` `OpenStudioCard` probes).
+  - Added `niridesk-ctl rail-reload` (`reload-rail-layout`) with completions, mock handler, and CLI parser unit test.
+- **Verified**: `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings), `cargo build --release --offline`, `./check.sh --config && ./check.sh --tests` exit 0 (**`SUITES=39 TOTAL_PASSED=1046 TOTAL_FAILED=0 TOTAL_IGNORED=0`**), **8/8 `--self-test` green** (`niridesk-studio`: `max_domain_min_w=706 <= 728`, `widgets=22,942`, `zh/en=11,670`, `jump_cards_audited=111`; `niridesk-stage`: `idle_0fps=ok`, `0` forbidden libs), and 160 Hz isolated headless Chaos Monkey **`MONKEY_RC=0`** (`"passed": true`, `"failures": []`, `1,405 ops`, `4.749 s`, `p50=0.112 ms`, `p95=2.067 ms`, `p99=5.630 ms`, `max=17.685 ms < 50 ms`, `RSS delta=+6,572 KiB`, `FD delta=+0`, `0` `GDK_IS_SURFACE` criticals).
+
 ### Security Redaction, GTK Surface Lifecycle, Studio UX & Omni-Ray Dev Toolkit (Track 3 — Sub-Wave I1)
 - **Zero-PII full-header redaction (`niridesk-ctl/src/doctor/{redact,tests}.rs`)**:
   - Upgraded `redact_labeled_values` to 3-tier `RedactValueSpan::{Token, Field, Line}` so `Authorization:`, `Proxy-Authorization:`, `Cookie:`, `Set-Cookie:`, `X-Api-Key:`, and `X-Auth-Token:` scrub cleanly to CR/LF (never halting at `;` in multi-cookie headers); extended fail-closed `audit_no_pii_leaks` and added unit test coverage.

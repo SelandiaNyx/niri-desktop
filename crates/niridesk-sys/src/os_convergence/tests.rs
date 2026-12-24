@@ -357,3 +357,184 @@ fn power_endurance_probes_energy_charge_desktop_d3cold_and_tmpfiles() {
     let snap3 = probe_power_endurance_in(&td3.0.join("sys"), &proc, &td3.0.join("missing.conf"));
     assert!(snap3.battery.is_none());
 }
+
+#[test]
+fn rail_layout_config_sanitizes_persists_formats_clock_and_probes_safely() {
+    use std::net::TcpListener;
+    use std::os::unix::fs::symlink;
+
+    use niridesk_ipc::UiLocale;
+
+    // 1. Corrupt / missing config falls back to defaults.
+    let td = TempDirGuard::new("rail-layout");
+    let cfg_path = td.0.join("rail-layout.json");
+    assert_eq!(RailLayoutConfig::load_from(&cfg_path), RailLayoutConfig::default());
+    fs::write(&cfg_path, "{broken json").unwrap();
+    assert_eq!(RailLayoutConfig::load_from(&cfg_path), RailLayoutConfig::default());
+
+    // 2. Sanitization deduplicates control order, repairs missing slots, and caps capsules to 4.
+    let raw = RailLayoutConfig {
+        clock_format: RailClockFormat::Clock12h,
+        show_lunar_in_clock: true,
+        show_workspaces: false,
+        end_controls_order: vec![
+            RailControlSlot::Notifications,
+            RailControlSlot::Volume,
+            RailControlSlot::Notifications,
+        ],
+        capsules: (0..6)
+            .map(|i| DeclarativeStatusCapsule {
+                id: format!("cap_{i}"),
+                label: format!("L{i}"),
+                enabled: true,
+                interval_secs: if i == 0 { 1 } else { 999 },
+                hide_when_inactive: false,
+                probe: DeclarativeProbeKind::LocalTcpPort { port: 8080 + i },
+            })
+            .collect(),
+        ..RailLayoutConfig::default()
+    };
+    let saved = raw.save_to(&cfg_path).unwrap();
+    assert_eq!(saved.end_controls_order.len(), RailControlSlot::CANONICAL.len());
+    assert_eq!(saved.end_controls_order[0], RailControlSlot::Notifications);
+    assert_eq!(saved.end_controls_order[1], RailControlSlot::Volume);
+    assert_eq!(saved.capsules.len(), MAX_DECLARATIVE_CAPSULES);
+    assert_eq!(saved.capsules[0].interval_secs, MIN_CAPSULE_INTERVAL_SECS);
+    assert_eq!(saved.capsules[1].interval_secs, MAX_CAPSULE_INTERVAL_SECS);
+    assert_eq!(RailLayoutConfig::load_from(&cfg_path), saved);
+
+    // 3. Clock formatting across all 4 styles x lunar x locales.
+    for fmt in RailClockFormat::ALL {
+        for show_lunar in [false, true] {
+            let zh = format_rail_clock(2026, 12, 22, 2, 16, 42, UiLocale::ZhCn, fmt, show_lunar);
+            let en = format_rail_clock(2026, 12, 22, 2, 16, 42, UiLocale::EnUs, fmt, show_lunar);
+            assert!(!zh.inline_text.is_empty());
+            assert!(
+                !en.inline_text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+                "EnUs inline must contain zero CJK characters: {}",
+                en.inline_text
+            );
+            assert!(
+                !en.tooltip_date.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+                "EnUs tooltip must contain zero CJK characters: {}",
+                en.tooltip_date
+            );
+            assert!(
+                !zh.inline_text.chars().any(|c| c.is_ascii_alphabetic()),
+                "ZhCn inline must have no stray Latin letters: {}",
+                zh.inline_text
+            );
+            if show_lunar {
+                assert!(zh.tooltip_date.contains("农历"));
+                assert!(en.tooltip_date.contains("L11/"));
+            }
+        }
+    }
+
+    // 4. LocalTcpPort live loopback listener + closed port.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let live_port = listener.local_addr().unwrap().port();
+    let up_cap = DeclarativeStatusCapsule {
+        id: "api".into(),
+        label: "API".into(),
+        enabled: true,
+        interval_secs: 10,
+        hide_when_inactive: false,
+        probe: DeclarativeProbeKind::LocalTcpPort { port: live_port },
+    };
+    let up_res = evaluate_declarative_capsule_in(&up_cap, &td.0, &[], false);
+    assert!(up_res.active);
+    drop(listener);
+    let down_res = evaluate_declarative_capsule_in(&up_cap, &td.0, &[], false);
+    assert!(!down_res.active);
+
+    // 5. SysfsThermal reads mock hwmon and flags warning threshold.
+    let sys = td.0.join("sys");
+    fs::create_dir_all(sys.join("class/hwmon/hwmon0")).unwrap();
+    fs::write(sys.join("class/hwmon/hwmon0/name"), "k10temp\n").unwrap();
+    fs::write(sys.join("class/hwmon/hwmon0/temp1_input"), "88000\n").unwrap();
+    let therm_cap = DeclarativeStatusCapsule {
+        id: "cpu_t".into(),
+        label: "CPU".into(),
+        enabled: true,
+        interval_secs: 10,
+        hide_when_inactive: false,
+        probe: DeclarativeProbeKind::SysfsThermal {
+            zone_name: "k10temp".into(),
+            warn_c: 85,
+        },
+    };
+    let therm_res = evaluate_declarative_capsule_in(&therm_cap, &sys, &[], false);
+    assert!(therm_res.active);
+    assert!(therm_res.warn);
+    assert!(therm_res.text.contains("88°"));
+
+    // 6. FileText allows safe regular file under allowlist, truncates >128B, rejects traversal & symlink.
+    let safe_dir = td.0.join("safe");
+    fs::create_dir_all(&safe_dir).unwrap();
+    let real_file = safe_dir.join("status.txt");
+    fs::write(&real_file, format!("OK-{}\n", "X".repeat(200))).unwrap();
+    let link_file = safe_dir.join("link.txt");
+    symlink(&real_file, &link_file).unwrap();
+
+    let ok_file = evaluate_declarative_capsule_in(
+        &DeclarativeStatusCapsule {
+            id: "f1".into(),
+            label: "F".into(),
+            enabled: true,
+            interval_secs: 10,
+            hide_when_inactive: false,
+            probe: DeclarativeProbeKind::FileText {
+                path: real_file.to_string_lossy().into_owned(),
+                max_chars: 6,
+            },
+        },
+        &sys,
+        std::slice::from_ref(&safe_dir),
+        false,
+    );
+    assert!(ok_file.active);
+    assert_eq!(ok_file.text, "F OK-XXX");
+
+    let sym_file = evaluate_declarative_capsule_in(
+        &DeclarativeStatusCapsule {
+            id: "f2".into(),
+            label: "F".into(),
+            enabled: true,
+            interval_secs: 10,
+            hide_when_inactive: false,
+            probe: DeclarativeProbeKind::FileText {
+                path: link_file.to_string_lossy().into_owned(),
+                max_chars: 6,
+            },
+        },
+        &sys,
+        std::slice::from_ref(&safe_dir),
+        false,
+    );
+    assert!(!sym_file.active);
+
+    let trav_file = evaluate_declarative_capsule_in(
+        &DeclarativeStatusCapsule {
+            id: "f3".into(),
+            label: "F".into(),
+            enabled: true,
+            interval_secs: 10,
+            hide_when_inactive: false,
+            probe: DeclarativeProbeKind::FileText {
+                path: format!("{}/../safe/status.txt", safe_dir.display()),
+                max_chars: 6,
+            },
+        },
+        &sys,
+        &[safe_dir],
+        false,
+    );
+    assert!(!trav_file.active);
+
+    // 7. SystemdUnit validation rejects flag injection / path traversal.
+    assert!(is_valid_systemd_unit("docker.service"));
+    assert!(is_valid_systemd_unit("pipewire@1000.service"));
+    assert!(!is_valid_systemd_unit("--force"));
+    assert!(!is_valid_systemd_unit("../etc/passwd"));
+}

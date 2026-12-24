@@ -40,7 +40,7 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use gtk4_layer_shell::{KeyboardMode, LayerShell};
 use niridesk_ipc::{DockEdge, RailStyle, UiLocale};
-use niridesk_sys::{SniItemStatus, TrayMenuNode};
+use niridesk_sys::{RailClockFormat, SniItemStatus, TrayMenuNode};
 use tokio::sync::mpsc::UnboundedSender;
 
 #[cfg(test)]
@@ -140,6 +140,8 @@ pub struct SpatialRailSurface {
     active_popover: ActiveRailPopoverSlot,
     cast_menu: CastMenuHost,
     locale: Rc<Cell<UiLocale>>,
+    clock_format: Rc<Cell<RailClockFormat>>,
+    show_lunar_in_clock: Rc<Cell<bool>>,
     _focus_timer_sub: RailBadgeCallback,
 }
 
@@ -166,6 +168,8 @@ impl SpatialRailSurface {
         let current_edge = Rc::new(Cell::new(edge));
         let current_rail_w = Rc::new(Cell::new(rail_w_px));
         let locale = Rc::new(Cell::new(loc));
+        let clock_format = Rc::new(Cell::new(model.rail_layout.clock_format));
+        let show_lunar_in_clock = Rc::new(Cell::new(model.rail_layout.show_lunar_in_clock));
         let active_popover: ActiveRailPopoverSlot = Rc::new(RefCell::new(None));
 
         // 1. Navigation & Running Apps Sections
@@ -197,6 +201,7 @@ impl SpatialRailSurface {
             recording_state: Rc::clone(&center.recording_state),
             locale: Rc::clone(&locale),
             activity_capsule: center.activity_capsule.clone(),
+            custom_capsules_box: center.custom_capsules_box.clone(),
             mpris_btn: center.mpris_btn.clone(),
             telemetry_pod: telemetry.container.clone(),
             monitor_cells: telemetry.cells.clone(),
@@ -242,6 +247,8 @@ impl SpatialRailSurface {
             active_popover,
             cast_menu: CastMenuHost::new(&ui_tx),
             locale,
+            clock_format,
+            show_lunar_in_clock,
             _focus_timer_sub: focus_timer_sub,
         };
 
@@ -418,12 +425,21 @@ impl SpatialRailSurface {
             && self.host.nav_island.has_css_class(edge.css_class())
     }
 
-    /// Refresh tabular clock (`16\n12\n周二` vertical vs `16:12 · 周二` horizontal).
+    /// Refresh tabular clock using the user's configured format and lunar display toggle.
     pub fn refresh_clock(&self) {
         self.center.refresh_clock(
             self.locale.get(),
             self.layout.current_edge.get().is_horizontal(),
+            self.clock_format.get(),
+            self.show_lunar_in_clock.get(),
         );
+    }
+
+    /// Update only the evaluated zero-script declarative status capsules without rebuilding strips.
+    pub fn sync_custom_capsules(&self, model: &ShellModel) {
+        self.center
+            .sync_custom_capsules(model, self.layout.current_edge.get().is_horizontal());
+        self.host.sync_dynamic_offsets();
     }
 
     /// Fast `O(1)` update of the notification unread counter, DND icon, and DND capsule indicator during high-rate D-Bus bursts.
@@ -478,8 +494,17 @@ impl SpatialRailSurface {
     pub fn sync_non_strip_from_model(&self, model: &ShellModel) {
         let loc = model.locale();
         self.locale.set(loc);
+        self.clock_format.set(model.rail_layout.clock_format);
+        self.show_lunar_in_clock
+            .set(model.rail_layout.show_lunar_in_clock);
         self.host.set_titles(loc);
         self.host.rail_visible.set(model.snapshot.rail_visible);
+        self.workspaces
+            .workspaces_box
+            .set_visible(model.rail_layout.show_workspaces);
+        self.workspaces
+            .start_divider
+            .set_visible(model.rail_layout.show_workspaces);
 
         let r = &model.theme.roles;
         self.telemetry.sync_palette(
@@ -514,6 +539,8 @@ impl SpatialRailSurface {
             self.layout.current_rail_w.get(),
             loc,
         );
+        self.center
+            .sync_custom_capsules(model, self.layout.current_edge.get().is_horizontal());
         self.sync_telemetry(model);
         self.sync_telemetry_island_state(model);
         self.host.sync_dynamic_offsets();
@@ -557,11 +584,13 @@ impl SpatialRailSurface {
 
     fn sync_telemetry_island_state(&self, model: &ShellModel) {
         let show_tele = model.snapshot.rail_show_telemetry;
-        let has_tray = model
-            .tray_items
-            .iter()
-            .any(|item| item.status != SniItemStatus::Passive);
+        let has_tray = model.rail_layout.show_tray
+            && model
+                .tray_items
+                .iter()
+                .any(|item| item.status != SniItemStatus::Passive);
         self.telemetry.container.set_visible(show_tele);
+        self.tray.tray_box.set_visible(has_tray);
         self.host
             .telemetry_tray_divider
             .set_visible(show_tele && has_tray);
@@ -588,6 +617,13 @@ impl SpatialRailSurface {
     }
 
     fn rebuild_running_apps(&self, model: &ShellModel) {
+        if !model.rail_layout.show_running_apps {
+            self.running_apps.running_apps_box.set_visible(false);
+            self.host.has_running_apps.set(false);
+            self.host.sync_visibility();
+            return;
+        }
+        self.running_apps.running_apps_box.set_visible(true);
         let horizontal = self.layout.current_edge.get().is_horizontal();
         let rail_w = self.layout.current_rail_w.get();
         let max_groups = self.host.max_visible_app_groups(horizontal, rail_w);

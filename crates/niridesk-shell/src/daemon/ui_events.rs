@@ -1862,6 +1862,28 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
         UiEvent::ReloadNotificationRules => {
             rc_coord.borrow_mut().model.reload_notification_rules();
         }
+        UiEvent::ReloadRailLayout => {
+            let mut guard = rc_coord.borrow_mut();
+            if !guard.model.ephemeral {
+                guard.model.rail_layout = niridesk_sys::RailLayoutConfig::load_from(
+                    &niridesk_sys::default_rail_layout_path(),
+                );
+            }
+            let cfg_boxed = Box::new(guard.model.rail_layout.clone());
+            guard
+                .backend
+                .send(BackendCommand::ReloadRailLayout(cfg_boxed));
+            guard.rail.sync_from_model(&guard.model);
+            guard.sync_stage_rail_if_changed();
+        }
+        UiEvent::RailCapsulesEvaluated(caps) => {
+            let mut guard = rc_coord.borrow_mut();
+            if guard.model.evaluated_rail_capsules != caps {
+                guard.model.evaluated_rail_capsules = caps;
+                guard.rail.sync_custom_capsules(&guard.model);
+                guard.sync_stage_rail_if_changed();
+            }
+        }
         UiEvent::NiriConfigReloadFailed(err) => {
             let guard = rc_coord.borrow();
             if !super::ipc_dispatch::is_sub_osd_suppressed() {

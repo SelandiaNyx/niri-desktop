@@ -34,6 +34,7 @@ pub mod dynamic_remix;
 pub mod fonts_sync;
 pub mod identity_account;
 pub mod preview_stage;
+pub mod rail_modules_ui;
 pub mod shell_layout;
 pub mod stage_policy;
 pub mod terminal_studio;
@@ -317,6 +318,16 @@ pub fn build_appearance_domain(
         &layout_card,
     );
     layout_page.append(&layout_card);
+
+    let rail_modules_card = rail_modules_ui::build_rail_modules_card(runtime, coord, loc);
+    coord.register_card_in_subtab(
+        "appearance-rail-modules",
+        &pane.switch_to,
+        "layout",
+        &layout_scroller,
+        &rail_modules_card,
+    );
+    layout_page.append(&rail_modules_card);
 
     let a11y_card = accessibility_ui::build_accessibility_card(runtime, coord, &hooks, loc);
     coord.register_card_in_subtab(

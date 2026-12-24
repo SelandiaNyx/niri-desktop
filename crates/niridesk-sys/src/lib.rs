@@ -314,6 +314,14 @@ pub use input_devices::{
     validate_desktop_entry_id,
 };
 pub use lunar_calendar::{LunarDate, gregorian_to_lunar, solar_term_for_date};
+pub use os_convergence::rail_layout::{
+    DeclarativeProbeKind, DeclarativeStatusCapsule, EvaluatedRailCapsule, FormattedRailClock,
+    MAX_CAPSULE_INTERVAL_SECS, MAX_CAPSULE_PROBE_BYTES, MAX_DECLARATIVE_CAPSULES,
+    MIN_CAPSULE_INTERVAL_SECS, RailClockFormat, RailControlSlot, RailLayoutConfig,
+    default_rail_layout_path, evaluate_declarative_capsule, evaluate_declarative_capsule_in,
+    evaluate_enabled_capsules, format_rail_clock, is_valid_capsule_id, is_valid_systemd_unit,
+    is_valid_thermal_zone_query, restore_rail_layout_baseline,
+};
 pub use kernel_tunables::{
     KernelTunablesSnapshot, PACMAN_CONF_PATH, SYSCTL_STUDIO_PATH, THP_TMPFILES_PATH,
     apply_pacman_options_via_polkit, apply_thp_mode_via_polkit, apply_vm_tunables_via_polkit,

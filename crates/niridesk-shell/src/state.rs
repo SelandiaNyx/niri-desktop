@@ -450,6 +450,8 @@ pub enum UiEvent {
         cookie: String,
     },
     ReloadNotificationRules,
+    ReloadRailLayout,
+    RailCapsulesEvaluated(Vec<niridesk_sys::EvaluatedRailCapsule>),
     NiriConfigReloadFailed(String),
 
     // Async Backend Updates arriving onto GTK thread
@@ -659,6 +661,7 @@ pub enum BackendCommand {
     ReloadNiriConfig,
     ReloadPowerTimers,
     ReloadPerformancePolicy,
+    ReloadRailLayout(Box<niridesk_sys::RailLayoutConfig>),
     RefreshDesktopApps,
     OpenStudio(Option<StudioTab>),
     OpenStudioCard {
@@ -1288,6 +1291,8 @@ pub struct ShellModel {
     pub tray_items: Vec<SniItemSnapshot>,
     pub ai_workspace: AiWorkspaceConfig,
     pub notif_rules: NotificationRuleEngine,
+    pub rail_layout: niridesk_sys::RailLayoutConfig,
+    pub evaluated_rail_capsules: Vec<niridesk_sys::EvaluatedRailCapsule>,
     pub recording_elapsed_ms: u64,
     pub next_notif_external_id: u32,
     pub sync_tag_to_ext_id: HashMap<String, u32>,
@@ -1316,15 +1321,21 @@ impl ShellModel {
         let preset_id = theme.preset_id.clone();
         let locale = UiLocale::from_code(&user_state.language.ui_language);
 
-        let (ai_workspace, notif_rules) = if ephemeral {
-            (AiWorkspaceConfig::default(), NotificationRuleEngine::default())
+        let (ai_workspace, notif_rules, rail_layout) = if ephemeral {
+            (
+                AiWorkspaceConfig::default(),
+                NotificationRuleEngine::default(),
+                niridesk_sys::RailLayoutConfig::default(),
+            )
         } else {
             let state_dir = state_root_dir();
             let ai_cfg = load_and_migrate_ai_workspace(&state_dir, &store)
                 .map(|(cfg, _)| cfg)
                 .unwrap_or_default();
             let rules = NotificationRuleEngine::load(Some(&store), None);
-            (ai_cfg, rules)
+            let rail_cfg =
+                niridesk_sys::RailLayoutConfig::load_from(&niridesk_sys::default_rail_layout_path());
+            (ai_cfg, rules, rail_cfg)
         };
 
         let wallpaper_display = if ephemeral {
@@ -1415,6 +1426,8 @@ impl ShellModel {
             tray_items: Vec::new(),
             ai_workspace,
             notif_rules,
+            rail_layout,
+            evaluated_rail_capsules: Vec::new(),
             recording_elapsed_ms: 0,
             next_notif_external_id: 1,
             sync_tag_to_ext_id: HashMap::new(),

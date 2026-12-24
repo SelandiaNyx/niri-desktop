@@ -133,6 +133,7 @@ mod tests {
             DaemonRequest::ReloadNotificationRules,
             DaemonRequest::ReloadPowerTimers,
             DaemonRequest::ReloadPerformancePolicy,
+            DaemonRequest::ReloadRailLayout,
             DaemonRequest::RecordColorSwatch {
                 r: 0x1A,
                 g: 0xBC,

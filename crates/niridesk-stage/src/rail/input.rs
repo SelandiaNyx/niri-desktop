@@ -164,6 +164,12 @@ impl RailInputState {
             (RailHitTarget::AiDrawer, BTN_LEFT) => Some(StageRailAction::OpenAiDrawer),
             (RailHitTarget::QuickDeck, BTN_LEFT) => Some(StageRailAction::OpenQuickDeck),
             (RailHitTarget::QuickDeck, BTN_RIGHT) => Some(StageRailAction::OpenPowerMenu),
+            (RailHitTarget::CustomCapsule(_), BTN_RIGHT) => {
+                Some(StageRailAction::OpenStudioCard {
+                    tab: "appearance".to_string(),
+                    card_id: "appearance-rail-modules".to_string(),
+                })
+            }
             _ => None,
         }
     }

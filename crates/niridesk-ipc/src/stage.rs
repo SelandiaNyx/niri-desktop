@@ -61,6 +61,23 @@ pub const MAX_STAGE_RAIL_TRAY_ITEMS: usize = 8;
 /// Maximum number of symbolic/brand UI icon slots synced onto the Stage optical rail.
 pub const MAX_STAGE_RAIL_UI_ICONS: usize = 20;
 
+/// Maximum number of declarative custom status capsules synced onto the Stage optical rail.
+pub const MAX_STAGE_RAIL_CAPSULES: usize = 4;
+
+/// Maximum number of reorderable end-zone control slots synced onto the Stage optical rail.
+pub const MAX_STAGE_END_CONTROL_SLOTS: usize = 6;
+
+/// Canonical ordering of the six reorderable end-zone control slots.
+pub const CANONICAL_STAGE_END_CONTROLS: [&str; MAX_STAGE_END_CONTROL_SLOTS] =
+    ["vol", "net", "bt", "batt", "perf", "notif"];
+
+fn default_end_controls_order() -> Vec<String> {
+    CANONICAL_STAGE_END_CONTROLS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
 fn default_one_u8() -> u8 {
     1
 }
@@ -565,6 +582,19 @@ pub struct StageRailTrayItem {
     pub icon_hash: u64,
 }
 
+/// Compact declarative custom status capsule synced into `niridesk-stage`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageRailCapsule {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub warn: bool,
+}
+
 /// Complete sanitized rail state snapshot pushed from `niridesk-shell` to `niridesk-stage`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StageRailState {
@@ -683,6 +713,29 @@ pub struct StageRailState {
     /// Hash-only descriptors for themed HiDPI brand & symbolic UI icons (never raw pixels).
     #[serde(default)]
     pub ui_icons: Vec<StageRailUiIcon>,
+    /// Per-island module visibility flags (backward-compatible `true` defaults).
+    #[serde(default = "default_true")]
+    pub show_workspaces: bool,
+    #[serde(default = "default_true")]
+    pub show_running_apps: bool,
+    #[serde(default = "default_true")]
+    pub show_media_capsule: bool,
+    #[serde(default = "default_true")]
+    pub show_activity_dots: bool,
+    #[serde(default = "default_true")]
+    pub show_tray: bool,
+    #[serde(default = "default_true")]
+    pub show_wireless_battery: bool,
+    #[serde(default = "default_true")]
+    pub show_perf_button: bool,
+    #[serde(default = "default_true")]
+    pub show_ai_button: bool,
+    /// Ordered slug list of end-zone controls (`vol`, `net`, `bt`, `batt`, `perf`, `notif`).
+    #[serde(default = "default_end_controls_order")]
+    pub end_controls_order: Vec<String>,
+    /// Evaluated zero-script declarative status capsules (`<= 4`).
+    #[serde(default)]
+    pub custom_capsules: Vec<StageRailCapsule>,
 }
 
 impl Default for StageRailState {
@@ -744,6 +797,16 @@ impl Default for StageRailState {
             active_cast_dynamic: false,
             active_cast_label: None,
             ui_icons: Vec::new(),
+            show_workspaces: true,
+            show_running_apps: true,
+            show_media_capsule: true,
+            show_activity_dots: true,
+            show_tray: true,
+            show_wireless_battery: true,
+            show_perf_button: true,
+            show_ai_button: true,
+            end_controls_order: default_end_controls_order(),
+            custom_capsules: Vec::new(),
         }
     }
 }
@@ -837,6 +900,41 @@ impl StageRailState {
             })
             .collect();
 
+        let mut end_controls_order: Vec<String> = Vec::with_capacity(MAX_STAGE_END_CONTROL_SLOTS);
+        for raw in &self.end_controls_order {
+            let norm = raw.trim().to_ascii_lowercase();
+            if CANONICAL_STAGE_END_CONTROLS.contains(&norm.as_str())
+                && !end_controls_order.iter().any(|s| s == &norm)
+            {
+                end_controls_order.push(norm);
+            }
+        }
+        for canonical in CANONICAL_STAGE_END_CONTROLS {
+            if !end_controls_order.iter().any(|s| s == canonical) {
+                end_controls_order.push(canonical.to_string());
+            }
+        }
+
+        let custom_capsules = self
+            .custom_capsules
+            .iter()
+            .take(MAX_STAGE_RAIL_CAPSULES)
+            .filter_map(|cap| {
+                let id = sanitize_label(&cap.id, 24);
+                let text = sanitize_label(&cap.text, 16);
+                if id.is_empty() || text.is_empty() {
+                    None
+                } else {
+                    Some(StageRailCapsule {
+                        id,
+                        text,
+                        active: cap.active,
+                        warn: cap.warn,
+                    })
+                }
+            })
+            .collect();
+
         Self {
             rail_visible: self.rail_visible,
             rail_style,
@@ -923,6 +1021,16 @@ impl StageRailState {
                 .map(|s| sanitize_label(s, 16))
                 .filter(|s| !s.is_empty()),
             ui_icons,
+            show_workspaces: self.show_workspaces,
+            show_running_apps: self.show_running_apps,
+            show_media_capsule: self.show_media_capsule,
+            show_activity_dots: self.show_activity_dots,
+            show_tray: self.show_tray,
+            show_wireless_battery: self.show_wireless_battery,
+            show_perf_button: self.show_perf_button,
+            show_ai_button: self.show_ai_button,
+            end_controls_order,
+            custom_capsules,
         }
     }
 }
@@ -1252,6 +1360,7 @@ mod tests {
                         slot: "brand".to_string(),
                         icon_hash: 0xABCD_0001,
                     }],
+                    ..StageRailState::default()
                 }),
             },
             StageRequest::UploadTrayIcon {
@@ -1549,5 +1658,43 @@ mod tests {
             !live.starts_with("/tmp"),
             "default_stage_socket_path must never resolve under /tmp: {live:?}"
         );
+    }
+
+    #[test]
+    fn rail_state_sanitizes_control_order_and_custom_capsules() {
+        let raw = StageRailState {
+            end_controls_order: vec![
+                "notif".into(),
+                "bogus".into(),
+                "vol".into(),
+                "notif".into(),
+                "perf".into(),
+            ],
+            custom_capsules: (0..7)
+                .map(|i| StageRailCapsule {
+                    id: if i == 1 {
+                        "".into()
+                    } else {
+                        format!("cap-{i}-very-long-identifier-trimmed")
+                    },
+                    text: format!("C{i} 1234567890123456789"),
+                    active: i % 2 == 0,
+                    warn: i == 3,
+                })
+                .collect(),
+            ..StageRailState::default()
+        };
+        let clean = raw.sanitized();
+        assert_eq!(
+            clean.end_controls_order,
+            vec!["notif", "vol", "perf", "net", "bt", "batt"]
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>()
+        );
+        // `.take(4)` drops index 4..7 and `.filter_map` drops empty id at index 1 -> 3 items left.
+        assert_eq!(clean.custom_capsules.len(), 3);
+        assert!(clean.custom_capsules.iter().all(|c| c.id.len() <= 24));
+        assert!(clean.custom_capsules.iter().all(|c| c.text.chars().count() <= 16));
     }
 }

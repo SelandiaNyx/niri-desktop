@@ -745,6 +745,7 @@ mod tests {
             ("cups", "net-cups-printers"),
             ("wakeup", "perf-wakeup-sources"),
             ("accessibility", "appearance-accessibility"),
+            ("rail modules", "appearance-rail-modules"),
             ("endurance", "perf-power-endurance"),
         ] {
             let hits = query_command_palette_only(query);

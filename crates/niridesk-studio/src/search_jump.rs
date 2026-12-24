@@ -1077,6 +1077,15 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
         },
         StaticCardSpec {
             tab: StudioTab::Appearance,
+            card_id: "appearance-rail-modules",
+            zh: "空间侧栏模块编排与声明式胶囊",
+            en: "Spatial Rail Modules & Status Capsules",
+            sub_zh: "自定义时钟与农历格式、五岛模块启停、控制按钮顺序与零脚本状态胶囊",
+            sub_en: "Configure clock and lunar formats, five-island module visibility, control ordering, and zero-script status capsules",
+            kw: "rail modules clock lunar capsules ordering declarative status 侧栏模块 时钟格式 农历 声明式胶囊 按钮排序",
+        },
+        StaticCardSpec {
+            tab: StudioTab::Appearance,
             card_id: "appearance-accessibility",
             zh: "无障碍与视觉舒适度",
             en: "Accessibility & Visual Comfort",
@@ -1432,6 +1441,8 @@ mod tests {
             ("acpi usb wakeup sources", "perf-wakeup-sources"),
             ("无障碍 高对比度", "appearance-accessibility"),
             ("accessibility high contrast", "appearance-accessibility"),
+            ("侧栏模块 农历", "appearance-rail-modules"),
+            ("rail modules capsules", "appearance-rail-modules"),
             ("功耗 续航 节能", "perf-power-endurance"),
             ("battery endurance power tune", "perf-power-endurance"),
         ] {

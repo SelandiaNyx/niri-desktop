@@ -530,6 +530,12 @@ const COMMANDS: &[CommandSpec] = &[
         flags: RAIL_STYLE_FLAGS,
     },
     CommandSpec {
+        name: "rail-reload",
+        desc: "Reload Spatial Rail modules and declarative capsules",
+        args: ArgValues::None,
+        flags: &[],
+    },
+    CommandSpec {
         name: "dock-edge",
         desc: "Move Spatial Rail to a screen edge",
         args: ArgValues::DockEdges,

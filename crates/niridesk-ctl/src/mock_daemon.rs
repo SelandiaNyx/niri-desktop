@@ -1059,6 +1059,9 @@ async fn handle_mock_request(
         DaemonRequest::ReloadPerformancePolicy => DaemonResponse::Ack {
             message: "performance policy reloaded".to_string(),
         },
+        DaemonRequest::ReloadRailLayout => DaemonResponse::Ack {
+            message: "rail layout reloaded".to_string(),
+        },
         DaemonRequest::RecordColorSwatch { r, g, b } => DaemonResponse::Ack {
             message: format!("color_swatch=#{r:02X}{g:02X}{b:02X}"),
         },

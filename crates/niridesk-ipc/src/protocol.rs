@@ -859,6 +859,7 @@ pub enum DaemonRequest {
     ReloadNotificationRules,
     ReloadPowerTimers,
     ReloadPerformancePolicy,
+    ReloadRailLayout,
     RecordColorSwatch {
         r: u8,
         g: u8,

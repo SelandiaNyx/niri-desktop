@@ -36,9 +36,10 @@ use gtk4::prelude::*;
 use niridesk_design::telemetry_policy::{NET_ACTIVE_BPS, format_compact_gib, format_compact_rate};
 use niridesk_design::{Rgb, StageUiResidencePolicy};
 use niridesk_ipc::stage::{
-    MAX_STAGE_RAIL_APPS, MAX_STAGE_RAIL_TRAY_ITEMS, MAX_STAGE_RAIL_WORKSPACES,
-    MAX_STAGE_TRAY_ICON_PX, StageRailAction, StageRailApp, StageRailState, StageRailTrayItem,
-    StageRailUiIcon, StageRailWorkspace, StageRequest, encode_rgba_base64,
+    MAX_STAGE_RAIL_APPS, MAX_STAGE_RAIL_CAPSULES, MAX_STAGE_RAIL_TRAY_ITEMS,
+    MAX_STAGE_RAIL_WORKSPACES, MAX_STAGE_TRAY_ICON_PX, StageRailAction, StageRailApp,
+    StageRailCapsule, StageRailState, StageRailTrayItem, StageRailUiIcon, StageRailWorkspace,
+    StageRequest, encode_rgba_base64,
 };
 use niridesk_ipc::{MediaCommand, PerfMode, ShellSurface, StudioTab, SurfaceAction};
 use niridesk_sys::{
@@ -49,7 +50,7 @@ use super::ShellCoordinator;
 use super::theme_engine::{CssCacheKey, trim_allocator_memory};
 use super::ui_events::handle_ui_event;
 use crate::state::{
-    BackendCommand, QuickDeckSection, ShellModel, UiEvent, local_clock_parts, weekday_short,
+    BackendCommand, QuickDeckSection, ShellModel, UiEvent, local_clock_parts,
 };
 use crate::surfaces::rail::bundled_icons::{
     TelemGlyph, load_ai_robot_svg_bytes, load_brand_svg_bytes, load_deck_sliders_svg_bytes,
@@ -649,9 +650,20 @@ pub(crate) fn build_stage_rail_state(model: &ShellModel) -> StageRailState {
     apps.sort_by_key(|a| (!a.focused, a.window_id));
     apps.truncate(MAX_STAGE_RAIL_APPS);
 
-    let (_y, _m, _d, dow, hour, minute) = local_clock_parts();
-    let clock_primary = format!("{hour:02}:{minute:02}");
-    let clock_secondary = Some(weekday_short(dow, model.locale()).to_string());
+    let (y, m, d, dow, hour, minute) = local_clock_parts();
+    let fmt_clock = niridesk_sys::format_rail_clock(
+        y,
+        m,
+        d,
+        dow,
+        hour,
+        minute,
+        model.locale(),
+        model.rail_layout.clock_format,
+        model.rail_layout.show_lunar_in_clock,
+    );
+    let clock_primary = fmt_clock.stage_primary;
+    let clock_secondary = fmt_clock.stage_secondary;
 
     let recording_active = model.snapshot.recording_active;
     let recording_label =
@@ -849,6 +861,31 @@ pub(crate) fn build_stage_rail_state(model: &ShellModel) -> StageRailState {
             }
         },
         ui_icons,
+        show_workspaces: model.rail_layout.show_workspaces,
+        show_running_apps: model.rail_layout.show_running_apps,
+        show_media_capsule: model.rail_layout.show_media_capsule,
+        show_activity_dots: model.rail_layout.show_activity_dots,
+        show_tray: model.rail_layout.show_tray,
+        show_wireless_battery: model.rail_layout.show_wireless_battery,
+        show_perf_button: model.rail_layout.show_perf_button,
+        show_ai_button: model.rail_layout.show_ai_button,
+        end_controls_order: model
+            .rail_layout
+            .end_controls_order
+            .iter()
+            .map(|s| s.as_slug().to_string())
+            .collect(),
+        custom_capsules: model
+            .evaluated_rail_capsules
+            .iter()
+            .take(MAX_STAGE_RAIL_CAPSULES)
+            .map(|c| StageRailCapsule {
+                id: c.id.clone(),
+                text: c.text.clone(),
+                active: c.active,
+                warn: c.warn,
+            })
+            .collect(),
     }
     .sanitized()
 }

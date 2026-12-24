@@ -274,49 +274,61 @@ pub fn build_rail_scene_layout(
     let brand_span = if vertical { 34_i32 } else { 48_i32 };
     let divider_span = 9_i32;
 
-    let ws_widths: Vec<i32> = state
-        .workspaces
-        .iter()
-        .take(10)
-        .map(|ws| {
-            let is_empty = !ws.active && !ws.occupied;
-            if vertical {
-                if is_empty {
-                    18
+    let ws_widths: Vec<i32> = if state.show_workspaces {
+        state
+            .workspaces
+            .iter()
+            .take(10)
+            .map(|ws| {
+                let is_empty = !ws.active && !ws.occupied;
+                if vertical {
+                    if is_empty {
+                        18
+                    } else if ws.active && ws.column_count > 1 {
+                        36
+                    } else {
+                        30
+                    }
+                } else if is_empty {
+                    20
                 } else if ws.active && ws.column_count > 1 {
-                    36
+                    if ws.name.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                        64
+                    } else {
+                        40
+                    }
+                } else if ws.active {
+                    if ws.name.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                        54
+                    } else {
+                        32
+                    }
                 } else {
-                    30
+                    28
                 }
-            } else if is_empty {
-                20
-            } else if ws.active && ws.column_count > 1 {
-                if ws.name.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-                    64
-                } else {
-                    40
-                }
-            } else if ws.active {
-                if ws.name.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-                    54
-                } else {
-                    32
-                }
-            } else {
-                28
-            }
-        })
-        .collect();
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let ws_gap = 3_i32;
     let ws_total: i32 =
         ws_widths.iter().sum::<i32>() + (ws_widths.len().saturating_sub(1) as i32) * ws_gap;
-    let nav_len = (inner_pad * 2 + brand_span + divider_span + ws_total).min(major_len / 3);
+    let nav_len = if state.show_workspaces {
+        (inner_pad * 2 + brand_span + divider_span + ws_total).min(major_len / 3)
+    } else {
+        inner_pad * 2 + brand_span
+    };
 
     // Zone 2: Running Applications Dock (`apps`)
     let app_cell = 34_i32;
     let app_gap = 2_i32;
     let max_apps_budget = 8_usize;
-    let apps_count = state.apps.len().min(max_apps_budget) as i32;
+    let apps_count = if state.show_running_apps {
+        state.apps.len().min(max_apps_budget) as i32
+    } else {
+        0
+    };
     let apps_len = if apps_count > 0 {
         (inner_pad * 2 + apps_count * app_cell + (apps_count - 1).max(0) * app_gap)
             .min(major_len / 4)
@@ -330,13 +342,17 @@ pub fn build_rail_scene_layout(
         _ => state.clock_primary.clone(),
     };
     let clock_main_span = if vertical {
-        56
+        if state.clock_secondary.is_some() { 56 } else { 46 }
     } else {
-        let approx = (clock_inline_text.chars().count() as i32) * 9 + 20;
-        approx.clamp(82, 148)
+        let est_w: i32 = clock_inline_text
+            .chars()
+            .map(|c| if c.is_ascii() { 8 } else { 12 })
+            .sum();
+        (est_w + 20).clamp(82, 212)
     };
     let mut activity_span = 0_i32;
-    let media_visible = state.media_present || state.media_playing;
+    let media_visible =
+        state.show_media_capsule && (state.media_present || state.media_playing);
     let media_short_title: Option<String> = if media_visible && !vertical {
         state
             .media_label
@@ -380,11 +396,24 @@ pub fn build_rail_scene_layout(
     if media_visible {
         activity_span += media_span + 2;
     }
-    if state.mic_muted {
+    if state.show_activity_dots && state.mic_muted {
         activity_span += 20;
     }
-    if state.idle_inhibited {
+    if state.show_activity_dots && state.idle_inhibited {
         activity_span += 20;
+    }
+    for cap in state.custom_capsules.iter().take(4) {
+        let cap_span = if vertical {
+            24
+        } else {
+            let text_w: i32 = cap
+                .text
+                .chars()
+                .map(|c| if c.is_ascii() { 7 } else { 11 })
+                .sum();
+            (text_w + 14).clamp(44, 112)
+        };
+        activity_span += cap_span + 2;
     }
     let center_has_activity = activity_span > 0;
     let center_len = (inner_pad * 2
@@ -394,12 +423,12 @@ pub fn build_rail_scene_layout(
         } else {
             0
         })
-    .min(major_len / 3);
+    .min(major_len / 2);
 
     // Zone 5: End Island (`end` — Controls Pod + divider + Actions Pod)
     let ctrl_btn = 30_i32;
     let ctrl_gap = 2_i32;
-    let has_wireless_batt = state.wireless_battery_pct.is_some();
+    let has_wireless_batt = state.show_wireless_battery && state.wireless_battery_pct.is_some();
     let batt_span = if has_wireless_batt {
         if vertical { 34 } else { 52 }
     } else {
@@ -411,13 +440,32 @@ pub fn build_rail_scene_layout(
     } else {
         ctrl_btn
     };
-    // Controls: vol + net + bt + [batt] + perf + notif
-    let controls_count = 5 + i32::from(has_wireless_batt);
-    let controls_span = ctrl_btn * 4 + notif_span + batt_span + (controls_count - 1) * ctrl_gap;
-    // Actions: AI Assistant + Quick Control Deck (Power unified into Quick Deck & right-click Deck).
-    let actions_span = ctrl_btn * 2 + ctrl_gap;
+    // Controls span derived dynamically from visible ordered slots.
+    let mut controls_count = 0_i32;
+    let mut controls_span = 0_i32;
+    for slot in &state.end_controls_order {
+        let slot_span = match slot.as_str() {
+            "vol" | "net" | "bt" => ctrl_btn,
+            "batt" if has_wireless_batt => batt_span,
+            "perf" if state.show_perf_button => ctrl_btn,
+            "notif" => notif_span,
+            _ => continue,
+        };
+        if controls_count > 0 {
+            controls_span += ctrl_gap;
+        }
+        controls_span += slot_span;
+        controls_count += 1;
+    }
+    // Actions: optional AI Assistant + Quick Control Deck (Power unified into Quick Deck & right-click Deck).
+    let actions_span = if state.show_ai_button {
+        ctrl_btn * 2 + ctrl_gap
+    } else {
+        ctrl_btn
+    };
+    let end_div = if controls_count > 0 { divider_span } else { 0 };
     let end_len =
-        (inner_pad * 2 + controls_span + divider_span + actions_span).min((major_len * 2) / 5);
+        (inner_pad * 2 + controls_span + end_div + actions_span).min((major_len * 2) / 5);
 
     // --- Non-overlapping 5-island major-axis anchor bounds ---
     let nav_pos = pad_ends;
@@ -430,7 +478,11 @@ pub fn build_rail_scene_layout(
     let end_pos = (major_len - pad_ends - end_len).max(left_floor + 40);
 
     // Zone 4: Telemetry Instrument Strip + SNI System Tray Island (`telemetry`, matching GTK4 `telemetry_window`!)
-    let tray_visible_n = state.tray_items.len().min(8) as i32;
+    let tray_visible_n = if state.show_tray {
+        state.tray_items.len().min(8) as i32
+    } else {
+        0
+    };
     let tray_cell = 28_i32;
     let tray_span = if tray_visible_n > 0 {
         tray_visible_n * tray_cell
@@ -481,7 +533,8 @@ pub fn build_rail_scene_layout(
     let center_pos = center_pos_raw
         .max(left_floor)
         .min((right_ceil - center_len).max(left_floor));
-    let actual_center_len = (right_ceil - center_pos).clamp(56, center_len);
+    let min_center_len = 56.min(center_len);
+    let actual_center_len = (right_ceil - center_pos).clamp(min_center_len, center_len);
 
     // Emit island pill geometries for optical glass shader (`u_pills[6]`) + scanline blur + input masks.
     let mut pills = Vec::with_capacity(5);

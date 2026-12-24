@@ -1222,6 +1222,18 @@ pub(crate) fn resolve_stage_rail_tooltip_rich(
             {
                 return Some(resolve_tray_item_identity(item, &model.desktop_apps, loc));
             }
+            if let Some(cap_id) = other.strip_prefix("capsule:")
+                && let Some(cap) = model
+                    .evaluated_rail_capsules
+                    .iter()
+                    .find(|c| c.id == cap_id)
+            {
+                return Some(RailTooltipCopy::new(
+                    cap.label.clone(),
+                    None,
+                    Some(cap.tooltip.clone()),
+                ));
+            }
             None
         }
     }

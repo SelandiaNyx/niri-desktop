@@ -25,8 +25,8 @@
 | ABI 与链接边界 | `Niri >= 26.04`、`gtk4 >= 4.12`、`gtk4-layer-shell >= 1.0`、`libadwaita >= 1.5`（仅 `niridesk-studio`）；全部 9 个二进制 `0` `libddcutil`；`niridesk-stage` `0` GTK/GDK/Pixbuf/Cairo/Pango/MPV/tokio 链接；`niridesk-{lock,greeter}` `0` `libgtk-4`/`libgdk-4`/`libadwaita` 链接 |
 | 常驻双进程分工 | `niridesk-shell`（默认 `VulkanFirst` + `StageUiResidencePolicy::BalancedResident`）+ `niridesk-stage --role full`（`1.7 MiB` 单 `EGL 1.5 / GLES 3.2` 光学舞台，统一接管 4K 静态壁纸与单边 `niridesk-stage-rail` 5 岛/`UnifiedSpine`、活跃投屏胶囊、`dlopen` 文字图集、48 槽 Hash 增量 HiDPI 图标缓存与严格 **Idle 0 FPS**；接管后 `niridesk-shell` 自动 `unrealize` GTK4 5 岛，`dmabuf_fds = 0`） |
 | 实机内存与 CPU | 4K@160Hz `1.25×` 正式会话联跑（`niridesk-shell + niridesk-stage --role full`）：合并 **`PSS = 98.31–104.45 MiB`**，`niridesk-stage` 仅绑定主渲染卡（`0` 副卡 FD），静置 **0 CPU ticks**，`niridesk-ctl ping` **`< 0.5 ms`** |
-| Studio 与 Omni-Ray | Studio 11 页（`Home` 含 5 项新手引导条与桌面场景模式 + 10 大分段子标签控制域），**`108` 张唯一卡片 / `110` 个深跳转锚点**，`max_domain_min_w = 706 <= 728`，`11,613` 条 `zh_CN`/`en_US` 纯净单语文案；Omni-Ray `>` 命令面板覆盖 **`26` 项即时 OS 动作 + `108` 项 Studio 设置项**（`MAX_COMMAND_PALETTE_RESULTS = 192`）；**19 套**深/浅双模 WCAG AAA 预设（`38` 组合，含 `dusk_material`） |
-| 自动化测试与压测 | Wave A→E (`b7bac50`..`e30ad65`) + **M1 (`c2570da`) + T1 (`101b235`) + T2 (`cb515a9`) + M2 (`db3b437`) + I1（Track 3 安全/生命周期/UX/Omni-Ray 开发工具）**：`clippy -D warnings` 0 警告，`./check.sh --config` & `--tests` 全绿（**`SUITES=39` / `1,042` passed / `0` failed / `0` ignored**），**8 端 `--self-test` 全绿**，`0` P0+P1+P2 禁用 CLI，`0` `.py`，`0 libddcutil`、`Zero-GTK` 隔离圈全绿；160 Hz 无头隔离 Chaos Monkey（`--ephemeral` + `NIRIDESK_PRIVATE_PROBE=1`，`rounds=1`）**`MONKEY_RC=0`**（`1,420 ops`、`6.677 s`、`p50=0.198ms`/`p95=7.746ms`/`p99=12.042ms`/`max=30.969ms < 50ms`、`RSS delta=+7,056 KiB`、`FD delta=+0`、`0` Niri 警告；注：`SHELL_LOG` 退场时仍记录 1 次 `20:43:49.337` 成对 `GDK_IS_SURFACE` 断言，待后续 GTK4 指针/unrealize 深度追踪） |
+| Studio 与 Omni-Ray | Studio 11 页（`Home` 含 5 项新手引导条与桌面场景模式 + 10 大分段子标签控制域），**`109` 张唯一卡片 / `111` 个深跳转锚点**，`max_domain_min_w = 706 <= 728`，`11,670` 条 `zh_CN`/`en_US` 纯净单语文案；Omni-Ray `>` 命令面板覆盖 **`26` 项即时 OS 动作 + `109` 项 Studio 设置项**（`MAX_COMMAND_PALETTE_RESULTS = 192`）；**19 套**深/浅双模 WCAG AAA 预设（`38` 组合，含 `dusk_material`） |
+| 自动化测试与压测 | Wave A→E (`b7bac50`..`e30ad65`) + **M1 (`c2570da`) + T1 (`101b235`) + T2 (`cb515a9`) + M2 (`db3b437`) + I1 (`b1f5404`) + T3（`v0.4.0` 可编排 `Spatial Rail`）**：`clippy -D warnings` 0 警告，`./check.sh --config` & `--tests` 全绿（**`SUITES=39` / `1,046` passed / `0` failed / `0` ignored**），**8 端 `--self-test` 全绿**，`0` P0+P1+P2 禁用 CLI，`0` `.py`，`0 libddcutil`、`Zero-GTK` 隔离圈全绿；160 Hz 无头隔离 Chaos Monkey（`--ephemeral` + `NIRIDESK_PRIVATE_PROBE=1`，`rounds=1`）**`MONKEY_RC=0`**（`"passed": true`、`"failures": []`、`1,405 ops`、`4.749 s`、`p50=0.112ms`/`p95=2.067ms`/`p99=5.630ms`/`max=17.685ms < 50ms`、`RSS delta=+6,572 KiB`、`FD delta=+0`、`0` `GDK_IS_SURFACE` criticals、`0` Niri 警告） |
 
 ---
 
@@ -56,13 +56,14 @@
   - **Track 2 / T1（`v1.0.0` 排障诊断包 + `niridesk-ctl/src/lib.rs` 减债）**：为 `niridesk-ctl` 新增纯 Rust 零 PII `doctor [--bundle <path.tar.gz>] [--no-journal] [--journal-lines <1..=500>]`（`flate2` + `tar`，不引入 `niridesk-sys` 保持 `ldd` 极简无 GTK；D3cold 安全 DRM 探测、`Authorization`/`Bearer`/token/SSID/serial/MAC/IPv4/IPv6 脱敏与失败封闭审计、tar 头 `uid=0/gid=0/mtime=0` 与 `0o600` 原子写入），同时将 `lib.rs` 内联测试拆至 `tests/`（`lib.rs` 降至 `39` 行）。
 
   - **Track 2 / T2（`v0.3.0` 正式收口）**：新增 `os_convergence/{accessibility,power_endurance}.rs` 及 Studio `appearance-accessibility` 与 `perf-power-endurance`（`jump_cards_audited=110`，Omni-Ray `108` 唯一卡片，`max_domain_min_w=706 <= 728`）。
-  - **Track 3 / I1（安全、生命周期、Studio UX 与 Omni-Ray 离线开发工具）**：加固 `niridesk-ctl doctor/redact.rs` 多 Cookie/敏感头整行脱敏与泄露审计；修复 `niridesk-shell` 退场 `set_can_target(true)` 与 Popover 同步 `unparent()`；为 `accessibility_ui.rs`/`power_endurance_ui.rs` 补齐 `WeakRef` 防环、预设同步与 Polkit 状态反馈；新增纯 Rust `apps_and_store/omniray_dev.rs`（`chmod`/IPv4 CIDR/Base64/URL 编解码/SHA-256/UUID v4，零新依赖）。`SUITES=39 / 1,042 passed / 0 failed`，160 Hz 无头 Chaos Monkey `MONKEY_RC=0`（`RSS delta=+7,056 KiB`、`FD delta=+0`）；诚实标注退出时仍偶现 1 对 `GDK_IS_SURFACE` 断言待后续深查。
+  - **Track 3 / I1 (`b1f5404`)**：加固 `niridesk-ctl doctor/redact.rs` 多 Cookie/敏感头整行脱敏与泄露审计；修复 `niridesk-shell` 退场 `set_can_target(true)` 与 Popover 同步 `unparent()`；为 `accessibility_ui.rs`/`power_endurance_ui.rs` 补齐 `WeakRef` 防环、预设同步与 Polkit 状态反馈；新增纯 Rust `apps_and_store/omniray_dev.rs`。
+  - **Track 2 / T3（`v0.4.0` 可编排 `Spatial Rail`）**：全栈打通 `niridesk-ipc`（`ReloadRailLayout` + `StageRailState` 扩展字段与 `StageRailCapsule`）、`niridesk-sys::os_convergence::rail_layout/{mod,config,clock_format,probes}.rs`（`rail-layout.json` 原子备份回退、4 种时钟+农历格式、零脚本声明式状态胶囊）、`niridesk-stage`（模块隐藏/控制区排序/胶囊渲染与右键跳卡片、Idle 0 FPS 保持）、`niridesk-shell`（无胶囊零后台定时器 worker、GTK4 与 Stage 双端对等）、`niridesk-studio`（`appearance-rail-modules` 卡片与 1:1 深跳转/Omni-Ray/Chaos 探针对齐）与 `niridesk-ctl rail-reload`。`SUITES=39 / 1,046 passed / 0 failed`、160 Hz 无头 Chaos Monkey `MONKEY_RC=0`（`p95=2.067ms`、`p99=5.630ms`、`RSS delta=+6,572 KiB`、`FD delta=+0`、`0` `GDK_IS_SURFACE` criticals）。
 
 ---
 
-## 5. 下一阶段演进入口（`v0.4.0` + Track 1 二期减债）
+## 5. 下一阶段演进入口（Track 1 M3 + `v0.4.0` 光学舞台进阶）
 
-`v0.3.0` 核心项已全部闭环完成。下一阶段按 [docs/ROADMAP.md](docs/ROADMAP.md) 与无值守演进队列交替推进：
-1. **Track 1 二期模块化清零（M2+）**：拆分剩余 `>1,500` 行存量大文件（`niridesk-sys/{device_tree,fcitx5_manager,ai,net_advanced,desktop_appearance}.rs`、`niridesk-shell`、`niridesk-studio`）。
-2. **`v0.4.0` 光学引擎进阶**：`niridesk-stage` 高频微浮层下沉（`Micro-OSD` / `Tooltip` 保留回退开关）、可编排 `Spatial Rail` 与虚拟多输出 `OutputManager` 解耦。
+`v0.3.0` 与 `v0.4.0` 首项（可编排 `Spatial Rail`）已闭环完成。下一阶段按 [docs/ROADMAP.md](docs/ROADMAP.md) 与无值守演进队列交替推进：
+1. **Track 1 二期模块化清零（M3）**：拆分 `niridesk-shell` 顶部 5 个 `>1,990` 行单体（`daemon/tests.rs`、`surfaces/omniray/commands_catalog.rs`、`surfaces/notifications/mod.rs`、`daemon/ui_events.rs`、`daemon/stage_rail_bridge.rs`）。
+2. **`v0.4.0` 剩余光学引擎进阶**：`niridesk-stage` 高频微浮层下沉（`Micro-OSD` / `Tooltip` 保留 `NIRIDESK_DISABLE_STAGE_*` GTK4 回退）与虚拟多输出 `OutputManager` 解耦。
 3. **`v1.0.0` 收口**：首次进桌面 OOBE 欢迎向导（`niridesk-ctl doctor --bundle` 已于 T1 落地）。

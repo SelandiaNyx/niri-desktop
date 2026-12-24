@@ -1671,6 +1671,16 @@ pub(crate) const STUDIO_SETTINGS: &[StudioSettingEntry] = &[
     },
     StudioSettingEntry {
         tab: StudioTab::Appearance,
+        card_id: "appearance-rail-modules",
+        icon_name: "view-list-symbolic",
+        title_zh: "空间侧栏模块编排与声明式胶囊",
+        title_en: "Spatial Rail Modules & Status Capsules",
+        subtitle_zh: "自定义时钟与农历格式、五岛模块启停、控制按钮顺序与零脚本状态胶囊",
+        subtitle_en: "Configure clock and lunar formats, island modules, control order, and declarative capsules",
+        keywords: "appearance-rail-modules rail modules clock lunar capsules ordering 侧栏模块 农历 声明式胶囊 按钮排序",
+    },
+    StudioSettingEntry {
+        tab: StudioTab::Appearance,
         card_id: "appearance-accessibility",
         icon_name: "preferences-desktop-accessibility-symbolic",
         title_zh: "无障碍与视觉舒适度",
@@ -1813,6 +1823,7 @@ mod tests {
             ("net-cups-printers", StudioTab::NetworkRemote),
             ("perf-wakeup-sources", StudioTab::PerformanceGaming),
             ("appearance-accessibility", StudioTab::Appearance),
+            ("appearance-rail-modules", StudioTab::Appearance),
             ("perf-power-endurance", StudioTab::PerformanceGaming),
         ];
 
@@ -1833,8 +1844,8 @@ mod tests {
 
         assert_eq!(
             STUDIO_SETTINGS.len(),
-            108,
-            "expected full 100% parity (108 unique Studio cards) in STUDIO_SETTINGS"
+            109,
+            "expected full 100% parity (109 unique Studio cards) in STUDIO_SETTINGS"
         );
     }
 

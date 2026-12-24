@@ -422,6 +422,15 @@ fn parses_all_v2_subcommands_10_studio_domains_and_27_legacy_aliases() {
     );
     assert!(parse_cli_request(["theme-reload", "--opacity", "0.30"]).is_err());
     assert!(parse_cli_request(["theme-reload", "--font-scale", "2.0"]).is_err());
+    assert_eq!(
+        parse_cli_request(["rail-reload"]).unwrap(),
+        DaemonRequest::ReloadRailLayout
+    );
+    assert_eq!(
+        parse_cli_request(["reload-rail-layout"]).unwrap(),
+        DaemonRequest::ReloadRailLayout
+    );
+    assert!(parse_cli_request(["rail-reload", "extra"]).is_err());
 
     // Lock, Launch, Color-Pick, Global Flags & Monkey CLI parsing
     assert_eq!(

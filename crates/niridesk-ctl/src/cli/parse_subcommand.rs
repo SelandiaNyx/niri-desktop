@@ -191,6 +191,15 @@ pub(super) fn parse_subcommand(cmd: &str, rest: &[String]) -> Result<CliCommand,
                 show_telemetry,
             }))
         }
+        "rail-reload" | "reload-rail-layout" => {
+            if let Some(extra) = rest.first() {
+                return Err(CliParseError::InvalidArgument {
+                    command: cmd.to_string(),
+                    reason: format!("unexpected argument '{extra}'"),
+                });
+            }
+            Ok(CliCommand::Rpc(DaemonRequest::ReloadRailLayout))
+        }
         "locale" => {
             let Some(raw) = rest.first() else {
                 return Err(CliParseError::InvalidArgument {

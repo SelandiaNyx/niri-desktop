@@ -85,10 +85,11 @@ pub(super) fn emit_islands_nav_apps_center(ctx: &RailDrawCtx<'_>, out: &mut Rail
         accent_soft_f,
     );
     cur += brand_span;
-    push_divider(fills, cur);
-    cur += divider_span;
+    if state.show_workspaces {
+        push_divider(fills, cur);
+        cur += divider_span;
 
-    for (ws, &w_span) in state.workspaces.iter().take(10).zip(ws_widths.iter()) {
+        for (ws, &w_span) in state.workspaces.iter().take(10).zip(ws_widths.iter()) {
         if cur + w_span > nav_pos + nav_len - inner_pad + 2 {
             break;
         }
@@ -189,11 +190,12 @@ pub(super) fn emit_islands_nav_apps_center(ctx: &RailDrawCtx<'_>, out: &mut Rail
             });
         }
 
-        hit_boxes.push(RailHitBox {
-            rect: cell_rect,
-            target,
-        });
-        cur += w_span + ws_gap;
+            hit_boxes.push(RailHitBox {
+                rect: cell_rect,
+                target,
+            });
+            cur += w_span + ws_gap;
+        }
     }
 
     // =========================================================================
@@ -326,8 +328,10 @@ pub(super) fn emit_islands_nav_apps_center(ctx: &RailDrawCtx<'_>, out: &mut Rail
                 .clock_primary
                 .split_once(':')
                 .unwrap_or((&state.clock_primary, ""));
-            let hh_rect = IntRect::new(track_origin_cross + 2, ccur + 2, rail_w - 4, 18);
-            let mm_rect = IntRect::new(track_origin_cross + 2, ccur + 19, rail_w - 4, 16);
+            let hh_top = if state.clock_secondary.is_some() { ccur + 2 } else { ccur + 4 };
+            let mm_top = if state.clock_secondary.is_some() { ccur + 19 } else { ccur + 21 };
+            let hh_rect = IntRect::new(track_origin_cross + 2, hh_top, rail_w - 4, 18);
+            let mm_rect = IntRect::new(track_origin_cross + 2, mm_top, rail_w - 4, 16);
             texts.push(RailTextDraw {
                 rect: hh_rect,
                 text: hh.to_string(),
@@ -585,7 +589,7 @@ pub(super) fn emit_islands_nav_apps_center(ctx: &RailDrawCtx<'_>, out: &mut Rail
                 ccur += pill_span + 2;
             }
 
-            if state.mic_muted {
+            if state.show_activity_dots && state.mic_muted {
                 let ic = 14_i32;
                 if let Some(h) = state.ui_icon_hash("mic_muted") {
                     icons.push(RailIconDraw {
@@ -597,7 +601,7 @@ pub(super) fn emit_islands_nav_apps_center(ctx: &RailDrawCtx<'_>, out: &mut Rail
                 ccur += 20;
             }
 
-            if state.idle_inhibited {
+            if state.show_activity_dots && state.idle_inhibited {
                 let ic = 14_i32;
                 if let Some(h) = state.ui_icon_hash("awake") {
                     icons.push(RailIconDraw {
@@ -606,6 +610,68 @@ pub(super) fn emit_islands_nav_apps_center(ctx: &RailDrawCtx<'_>, out: &mut Rail
                         fallback_badge: false,
                     });
                 }
+                ccur += 20;
+            }
+
+            for cap in state.custom_capsules.iter().take(4) {
+                let cap_span = if vertical {
+                    24
+                } else {
+                    let text_w: i32 = cap
+                        .text
+                        .chars()
+                        .map(|c| if c.is_ascii() { 7 } else { 11 })
+                        .sum();
+                    (text_w + 14).clamp(44, 112)
+                };
+                let max_rem = center_pos + actual_center_len - inner_pad - ccur;
+                if max_rem < 20 {
+                    break;
+                }
+                let span = cap_span.min(max_rem);
+                let cap_rect = make_rect(ccur, span, btn_cross_inset + 2, btn_cross - 4);
+                let target = RailHitTarget::CustomCapsule(cap.id.clone());
+                let hovered = hovered_target == Some(&target);
+                let bg = if cap.warn {
+                    if hovered { warn_f } else { warn_soft_f }
+                } else if cap.active {
+                    if hovered { hover_f } else { accent_soft_f }
+                } else if hovered {
+                    hover_f
+                } else {
+                    subtle_cell_f
+                };
+                let fg = if cap.warn {
+                    if hovered { on_accent_u8 } else { warn_u8 }
+                } else if cap.active {
+                    accent_u8
+                } else {
+                    muted_u8
+                };
+                fills.push(RailFillRect {
+                    rect: cap_rect,
+                    radius_px: (btn_cross as f32 - 4.0) * 0.5,
+                    rgba: bg,
+                });
+                let short_txt = if vertical {
+                    cap.text.chars().take(2).collect()
+                } else {
+                    cap.text.clone()
+                };
+                texts.push(RailTextDraw {
+                    rect: cap_rect,
+                    text: short_txt,
+                    logical_px: 10.0,
+                    bold: cap.warn || cap.active,
+                    mono: true,
+                    color_rgba: fg,
+                    align: RailTextAlign::Center,
+                });
+                hit_boxes.push(RailHitBox {
+                    rect: cap_rect,
+                    target,
+                });
+                ccur += span + 2;
             }
         }
     }
