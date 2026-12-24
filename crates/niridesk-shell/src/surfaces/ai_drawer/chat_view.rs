@@ -70,6 +70,14 @@ pub(crate) struct AiChatView {
     live_flush_timer: Rc<RefCell<Option<glib::SourceId>>>,
 }
 
+impl Drop for AiChatView {
+    fn drop(&mut self) {
+        if let Some(src) = self.live_flush_timer.borrow_mut().take() {
+            src.remove();
+        }
+    }
+}
+
 impl AiChatView {
     pub(crate) fn new() -> Self {
         let scroller = gtk4::ScrolledWindow::new();

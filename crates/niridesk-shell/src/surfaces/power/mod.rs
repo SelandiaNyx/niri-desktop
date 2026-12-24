@@ -408,6 +408,15 @@ pub struct PowerOverlaySurface {
     pending_focus: Rc<Cell<bool>>,
 }
 
+impl Drop for PowerOverlaySurface {
+    fn drop(&mut self) {
+        self.shared.cancel_timer();
+        self.shared
+            .inhibitor_gen
+            .set(self.shared.inhibitor_gen.get().wrapping_add(1));
+    }
+}
+
 impl PowerOverlaySurface {
     pub fn new(
         app: &gtk4::Application,

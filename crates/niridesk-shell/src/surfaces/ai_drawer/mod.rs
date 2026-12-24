@@ -849,6 +849,14 @@ impl AiDrawerSurface {
     }
 }
 
+impl Drop for AiDrawerSurface {
+    fn drop(&mut self) {
+        if let Some(src) = self.delete_arm_timer.borrow_mut().take() {
+            src.remove();
+        }
+    }
+}
+
 pub(crate) fn sync_send_or_stop_button(btn: &gtk4::Button, streaming: bool, loc: UiLocale) {
     if streaming {
         btn.set_label(tr(loc, "停止", "Stop"));

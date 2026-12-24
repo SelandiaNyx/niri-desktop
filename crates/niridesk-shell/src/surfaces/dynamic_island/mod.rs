@@ -76,3 +76,15 @@ pub struct DynamicIslandSurface {
     pending_focus: Rc<Cell<bool>>,
     locale: Rc<Cell<UiLocale>>,
 }
+
+impl Drop for DynamicIslandSurface {
+    fn drop(&mut self) {
+        if let Some(src) = self.playback_tick_id.borrow_mut().take() {
+            src.remove();
+        }
+        if let Some(src) = self.seek_debounce_id.borrow_mut().take() {
+            src.remove();
+        }
+        self.art_gen.set(self.art_gen.get().wrapping_add(1));
+    }
+}

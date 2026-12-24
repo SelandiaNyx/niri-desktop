@@ -283,6 +283,14 @@ impl RailTooltipSurface {
     }
 }
 
+impl Drop for RailTooltipSurface {
+    fn drop(&mut self) {
+        if let Some(src) = self.pending_timer.borrow_mut().take() {
+            src.remove();
+        }
+    }
+}
+
 pub(crate) fn build_stage_tooltip_state(
     copy: &RailTooltipCopy,
     edge: DockEdge,

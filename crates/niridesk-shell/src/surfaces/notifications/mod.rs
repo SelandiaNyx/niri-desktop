@@ -557,3 +557,12 @@ impl NotificationDrawerSurface {
         surface
     }
 }
+
+impl Drop for NotificationDrawerSurface {
+    fn drop(&mut self) {
+        if let Some(src) = self.clear_arm_timer.borrow_mut().take() {
+            src.remove();
+        }
+        self.dnd_schedule.cancel_timers();
+    }
+}

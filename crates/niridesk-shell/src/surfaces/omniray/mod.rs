@@ -24,7 +24,7 @@ mod tests;
 mod ui_chrome;
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -135,6 +135,9 @@ pub struct OmniRaySurface {
     app_icon_cache: Rc<RefCell<BoundedIconCache<gdk4::Texture>>>,
     failed_app_icons: Rc<RefCell<HashSet<String>>>,
     known_app_icons: Rc<RefCell<HashSet<String>>>,
+    lazy_icon_queue: Rc<RefCell<VecDeque<String>>>,
+    lazy_icon_queued: Rc<RefCell<HashSet<String>>>,
+    lazy_icon_worker_id: Rc<RefCell<Option<glib::SourceId>>>,
     preview_debounce_timer: Rc<RefCell<Option<glib::SourceId>>>,
     last_render_key: Rc<RefCell<Option<OmniRenderKey>>>,
     last_ui_chrome_key: RefCell<Option<UiChromeKey>>,
@@ -269,6 +272,9 @@ impl OmniRaySurface {
             app_icon_cache,
             failed_app_icons: Rc::new(RefCell::new(HashSet::new())),
             known_app_icons,
+            lazy_icon_queue: Rc::new(RefCell::new(VecDeque::new())),
+            lazy_icon_queued: Rc::new(RefCell::new(HashSet::new())),
+            lazy_icon_worker_id: Rc::new(RefCell::new(None)),
             preview_debounce_timer,
             last_render_key,
             last_ui_chrome_key: RefCell::new(None),
@@ -349,6 +355,25 @@ impl OmniRaySurface {
                 on_change();
             }
         });
+    }
+}
+
+impl Drop for OmniRaySurface {
+    fn drop(&mut self) {
+        if let Some(src) = self.lazy_icon_worker_id.borrow_mut().take() {
+            src.remove();
+        }
+        self.lazy_icon_queue.borrow_mut().clear();
+        self.lazy_icon_queued.borrow_mut().clear();
+        if let Some(src) = self.preview_debounce_timer.borrow_mut().take() {
+            src.remove();
+        }
+        if let Some(src) = self.clear_clip_timer.borrow_mut().take() {
+            src.remove();
+        }
+        if let Some(src) = self.sigkill_arm_timer.borrow_mut().take() {
+            src.remove();
+        }
     }
 }
 

@@ -137,7 +137,9 @@ impl DeckHeader {
             UiLocale::ZhCn => format!("会话 {up_h:02}:{up_m:02} · {}", model.theme.label(loc)),
             UiLocale::EnUs => format!("Session {up_h:02}:{up_m:02} · {}", model.theme.label(loc)),
         };
-        self.uptime_label.set_text(&up_txt);
+        if self.uptime_label.text().as_str() != up_txt {
+            self.uptime_label.set_text(&up_txt);
+        }
     }
 
     pub(super) fn sync_from_model(&self, model: &ShellModel) {

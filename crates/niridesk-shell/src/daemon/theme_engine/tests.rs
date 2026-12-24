@@ -220,3 +220,9 @@ fn day_night_scheduler_sync_from_disk_handles_missing_corrupt_symlink_and_mtime(
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cancel_day_night_scheduler_is_idempotent_without_installed_slot() {
+    super::solar_scheduler::cancel_day_night_scheduler();
+    super::solar_scheduler::cancel_day_night_scheduler();
+}

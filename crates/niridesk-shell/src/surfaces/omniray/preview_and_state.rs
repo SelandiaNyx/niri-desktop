@@ -5,7 +5,7 @@
 //! - **Explicitly does NOT touch**: Widget construction (`mod.rs`), keyboard dispatch (`input_handlers.rs`),
 //!   or fuzzy query ranking (`query_engine.rs`).
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -30,6 +30,47 @@ use super::query_engine::{
 use super::{OmniRaySurface, clipboard_category_label, icon_for_mode};
 use crate::state::{OmniMode, ShellModel, now_epoch_ms};
 use crate::surfaces::clear_box_children;
+
+    /// Enqueue missing, non-symbolic desktop app icons into the shared single-flight queue,
+    /// skipping already-cached, failed, or previously queued names and capping at
+    /// `APP_ICON_CACHE_CAP`. Returns the number of newly queued icon names.
+    pub(super) fn enqueue_missing_lazy_icons(
+        items: &[OmniItem],
+        cached_len: usize,
+        is_cached: impl Fn(&str) -> bool,
+        failed: &HashSet<String>,
+        queue: &mut VecDeque<String>,
+        queued: &mut HashSet<String>,
+    ) -> usize {
+        if cached_len >= APP_ICON_CACHE_CAP {
+            return 0;
+        }
+        let mut added = 0usize;
+        for item in items {
+            if cached_len + queue.len() >= APP_ICON_CACHE_CAP {
+                break;
+            }
+            let OmniItem::App(app) = item else {
+                continue;
+            };
+            let Some(icon_name) = app.icon.as_deref() else {
+                continue;
+            };
+            if icon_name.is_empty()
+                || icon_name.ends_with("-symbolic")
+                || is_cached(icon_name)
+                || failed.contains(icon_name)
+                || queued.contains(icon_name)
+            {
+                continue;
+            }
+            let owned = icon_name.to_string();
+            queued.insert(owned.clone());
+            queue.push_back(owned);
+            added += 1;
+        }
+        added
+    }
 
 impl OmniRaySurface {
     pub(crate) fn prewarm_app_icons(&self, apps: &[DesktopAppEntry]) {
@@ -73,58 +114,55 @@ impl OmniRaySurface {
         }
     }
 
-    /// Lazily rasterize at most a tiny slice of icons per GLib idle tick so first-open
-    /// `refresh_results` never stalls the GTK4 main loop decoding dozens of SVGs synchronously.
+    /// Lazily rasterize at most one icon per low-priority GLib idle tick using a strict
+    /// single-flight shared queue so rapid `refresh_results` bursts never stack duplicate
+    /// `DEFAULT_IDLE` SVG decoders ahead of IPC dispatch.
     fn schedule_lazy_icons_for_items(&self, items: &[OmniItem]) {
-        let mut missing: Vec<String> = Vec::new();
         {
             let cache = self.app_icon_cache.borrow();
-            if cache.len() >= APP_ICON_CACHE_CAP {
-                return;
-            }
             let failed = self.failed_app_icons.borrow();
-            let mut seen: HashSet<&str> = HashSet::new();
-            for item in items {
-                let OmniItem::App(app) = item else {
-                    continue;
-                };
-                let Some(icon_name) = app.icon.as_deref() else {
-                    continue;
-                };
-                if icon_name.is_empty()
-                    || icon_name.ends_with("-symbolic")
-                    || cache.contains_key(icon_name)
-                    || failed.contains(icon_name)
-                    || !seen.insert(icon_name)
-                {
-                    continue;
-                }
-                missing.push(icon_name.to_string());
-                if cache.len() + missing.len() >= APP_ICON_CACHE_CAP {
-                    break;
-                }
-            }
+            let mut queue = self.lazy_icon_queue.borrow_mut();
+            let mut queued = self.lazy_icon_queued.borrow_mut();
+            enqueue_missing_lazy_icons(
+                items,
+                cache.len(),
+                |name| cache.contains_key(name),
+                &failed,
+                &mut queue,
+                &mut queued,
+            );
         }
-        if missing.is_empty() {
+        if self.lazy_icon_queue.borrow().is_empty() || self.lazy_icon_worker_id.borrow().is_some() {
             return;
         }
-        let mut queue = std::collections::VecDeque::from(missing);
+        let queue_rc = Rc::clone(&self.lazy_icon_queue);
+        let queued_rc = Rc::clone(&self.lazy_icon_queued);
+        let worker_id_rc = Rc::clone(&self.lazy_icon_worker_id);
         let cache_rc = Rc::clone(&self.app_icon_cache);
         let failed_rc = Rc::clone(&self.failed_app_icons);
-        glib::idle_add_local(move || {
+        let src = glib::source::idle_add_local_full(glib::Priority::LOW, move || {
             let Some(display) = gdk4::Display::default() else {
+                queue_rc.borrow_mut().clear();
+                queued_rc.borrow_mut().clear();
+                *worker_id_rc.borrow_mut() = None;
                 return glib::ControlFlow::Break;
             };
             let theme = gtk4::IconTheme::for_display(&display);
             let mut cache = cache_rc.borrow_mut();
             let mut failed = failed_rc.borrow_mut();
-            for _ in 0..2 {
+            let mut queue = queue_rc.borrow_mut();
+            let mut queued = queued_rc.borrow_mut();
+            let mut decoded_one = false;
+            while !decoded_one {
                 if cache.len() >= APP_ICON_CACHE_CAP {
-                    return glib::ControlFlow::Break;
+                    queue.clear();
+                    queued.clear();
+                    break;
                 }
                 let Some(icon_name) = queue.pop_front() else {
-                    return glib::ControlFlow::Break;
+                    break;
                 };
+                queued.remove(&icon_name);
                 if cache.contains_key(&icon_name) || failed.contains(&icon_name) {
                     continue;
                 }
@@ -133,13 +171,22 @@ impl OmniRaySurface {
                 } else if failed.len() < 512 {
                     failed.insert(icon_name);
                 }
+                decoded_one = true;
             }
             if queue.is_empty() || cache.len() >= APP_ICON_CACHE_CAP {
+                queue.clear();
+                queued.clear();
+                drop(queued);
+                drop(queue);
+                drop(failed);
+                drop(cache);
+                *worker_id_rc.borrow_mut() = None;
                 glib::ControlFlow::Break
             } else {
                 glib::ControlFlow::Continue
             }
         });
+        *self.lazy_icon_worker_id.borrow_mut() = Some(src);
     }
 
     /// Synchronize cached desktop app icons when `DesktopAppsUpdated` arrives dynamically
@@ -166,6 +213,11 @@ impl OmniRaySurface {
             }
         }
 
+        if let Some(src) = self.lazy_icon_worker_id.borrow_mut().take() {
+            src.remove();
+        }
+        self.lazy_icon_queue.borrow_mut().clear();
+        self.lazy_icon_queued.borrow_mut().clear();
         {
             let mut cache = self.app_icon_cache.borrow_mut();
             let mut failed = self.failed_app_icons.borrow_mut();

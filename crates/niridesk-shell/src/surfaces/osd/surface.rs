@@ -532,3 +532,11 @@ impl MicroOsdSurface {
         }
     }
 }
+
+impl Drop for MicroOsdSurface {
+    fn drop(&mut self) {
+        if let Some(src) = self.hide_timer.borrow_mut().take() {
+            src.remove();
+        }
+    }
+}

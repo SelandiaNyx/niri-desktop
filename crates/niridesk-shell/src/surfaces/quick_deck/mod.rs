@@ -382,6 +382,11 @@ impl QuickDeckSurface {
         trigger_reliable_focus_grab(&self.audio_brightness.vol_scale, &self.pending_focus);
     }
 
+    /// Lightweight header uptime refresh when `QuickDeck` re-opens cleanly (`quick_deck_dirty == false`).
+    pub fn refresh_header_uptime(&self, model: &ShellModel) {
+        self.header.sync_theme_only(model);
+    }
+
     pub fn animate_open(&self, reduced_motion: bool) {
         animate_revealer_open(&self.revealer, 150, reduced_motion, &self.anim_gen);
     }

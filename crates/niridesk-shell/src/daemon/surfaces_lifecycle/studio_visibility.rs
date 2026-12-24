@@ -331,19 +331,26 @@ impl ShellCoordinator {
             }
             ShellSurface::QuickDeck => {
                 let win = this.quick_deck.window.clone();
-                let reduced = this.model.theme.reduced_motion;
+                let reduced = this.model.ephemeral || this.model.theme.reduced_motion;
                 if target_open {
                     if this.quick_deck_anchor_dirty {
                         this.quick_deck.update_anchor(&this.model);
                         this.quick_deck_anchor_dirty = false;
                     }
                     if this.model.brightness_available {
-                        this.model.snapshot.brightness_percent =
-                            this.backend.brightness.get_percent();
+                        let next_b = this.backend.brightness.get_percent();
+                        if next_b != this.model.snapshot.brightness_percent {
+                            this.model.snapshot.brightness_percent = next_b;
+                            this.quick_deck_dirty = true;
+                        }
                     }
                     this.quick_deck.collapse_expanders();
-                    this.quick_deck.sync_from_model(&this.model);
-                    this.quick_deck_dirty = false;
+                    if this.quick_deck_dirty {
+                        this.quick_deck.sync_from_model(&this.model);
+                        this.quick_deck_dirty = false;
+                    } else {
+                        this.quick_deck.refresh_header_uptime(&this.model);
+                    }
                     if !this.model.ephemeral
                         && this
                             .last_deck_hw_sample
@@ -386,8 +393,10 @@ impl ShellCoordinator {
                         this.dynamic_island.update_anchor(&this.model);
                         this.dynamic_island_anchor_dirty = false;
                     }
-                    this.dynamic_island.sync_from_model(&this.model);
-                    this.dynamic_island_dirty = false;
+                    if this.dynamic_island_dirty {
+                        this.dynamic_island.sync_from_model(&this.model);
+                        this.dynamic_island_dirty = false;
+                    }
                     if !this.model.ephemeral {
                         this.backend.send(BackendCommand::RefreshMprisPlayers);
                     }

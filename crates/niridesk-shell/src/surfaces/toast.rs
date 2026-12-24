@@ -673,6 +673,17 @@ fn schedule_toast_unmap(
     });
 }
 
+impl Drop for ToastOverlaySurface {
+    fn drop(&mut self) {
+        if let Some(src) = self.rebuild_source.borrow_mut().take() {
+            src.remove();
+        }
+        if let Some(src) = self.tick_source.borrow_mut().take() {
+            src.remove();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use tokio::sync::mpsc;

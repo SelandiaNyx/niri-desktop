@@ -416,3 +416,103 @@ use niridesk_design::validate_single_language_copy;
         assert_eq!(remaining[0].id, id_old);
     }
 
+    fn make_test_app_item(icon: Option<&str>) -> OmniItem {
+        let label = icon.unwrap_or("none").to_string();
+        OmniItem::App(Box::new(niridesk_sys::DesktopAppEntry {
+            desktop_id: format!("{label}.desktop"),
+            desktop_path: std::path::PathBuf::from(format!("/usr/share/applications/{label}.desktop")),
+            name_en: label,
+            name_zh: None,
+            generic_name: None,
+            comment_en: None,
+            comment_zh: None,
+            icon: icon.map(str::to_string),
+            exec_raw: "true".to_string(),
+            exec_argv: vec!["true".to_string()],
+            working_dir: None,
+            terminal: false,
+            categories: Vec::new(),
+            keywords: Vec::new(),
+            startup_wm_class: None,
+            prefers_dgpu: false,
+        }))
+    }
+
+    #[test]
+    fn enqueue_missing_lazy_icons_deduplicates_filters_and_caps() {
+        use std::collections::VecDeque;
+
+        use super::preview_and_state::enqueue_missing_lazy_icons;
+        use super::query_engine::APP_ICON_CACHE_CAP;
+
+        let mut cached = HashSet::new();
+        cached.insert("cached-app".to_string());
+        let mut failed = HashSet::new();
+        failed.insert("broken-app".to_string());
+        let mut queue = VecDeque::new();
+        let mut queued = HashSet::new();
+
+        let items = vec![
+            make_test_app_item(None),
+            make_test_app_item(Some("")),
+            make_test_app_item(Some("system-search-symbolic")),
+            make_test_app_item(Some("cached-app")),
+            make_test_app_item(Some("broken-app")),
+            make_test_app_item(Some("firefox")),
+            make_test_app_item(Some("firefox")),
+            make_test_app_item(Some("kitty")),
+        ];
+
+        let added = enqueue_missing_lazy_icons(
+            &items,
+            cached.len(),
+            |name| cached.contains(name),
+            &failed,
+            &mut queue,
+            &mut queued,
+        );
+        assert_eq!(added, 2);
+        assert_eq!(queue, VecDeque::from(["firefox".to_string(), "kitty".to_string()]));
+
+        // Repeated refresh burst over overlapping items enqueues zero duplicate work.
+        let added_again = enqueue_missing_lazy_icons(
+            &items,
+            cached.len(),
+            |name| cached.contains(name),
+            &failed,
+            &mut queue,
+            &mut queued,
+        );
+        assert_eq!(added_again, 0);
+        assert_eq!(queue.len(), 2);
+
+        // Respects APP_ICON_CACHE_CAP ceiling.
+        let extra = vec![
+            make_test_app_item(Some("alacritty")),
+            make_test_app_item(Some("zed")),
+        ];
+        let capped = enqueue_missing_lazy_icons(
+            &extra,
+            APP_ICON_CACHE_CAP - 1,
+            |_| false,
+            &failed,
+            &mut queue,
+            &mut queued,
+        );
+        assert_eq!(capped, 0);
+
+        let mut near_full_q = VecDeque::new();
+        let mut near_full_set = HashSet::new();
+        let capped_one = enqueue_missing_lazy_icons(
+            &extra,
+            APP_ICON_CACHE_CAP - 1,
+            |_| false,
+            &failed,
+            &mut near_full_q,
+            &mut near_full_set,
+        );
+        assert_eq!(capped_one, 1);
+        assert_eq!(near_full_q, VecDeque::from(["alacritty".to_string()]));
+    }
+
+

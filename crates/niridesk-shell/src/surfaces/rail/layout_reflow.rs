@@ -229,6 +229,14 @@ impl LayoutReflowController {
     }
 }
 
+impl Drop for LayoutReflowController {
+    fn drop(&mut self) {
+        if let Some(src) = self.geometry_timer.borrow_mut().take() {
+            src.remove();
+        }
+    }
+}
+
 impl RailReflowTargets {
     #[allow(clippy::too_many_arguments)]
     fn commit(

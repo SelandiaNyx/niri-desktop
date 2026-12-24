@@ -666,3 +666,27 @@ impl ShellCoordinator {
         }
     }
 }
+
+impl Drop for ShellCoordinator {
+    fn drop(&mut self) {
+        if let Some(src) = self.css_apply_timer.take() {
+            src.remove();
+        }
+        if let Some(src) = self.deck_telemetry_timer.take() {
+            src.remove();
+        }
+        if let Some(src) = self.island_hover_open_timer.take() {
+            src.remove();
+        }
+        if let Some(src) = self.island_hover_close_timer.take() {
+            src.remove();
+        }
+        if let Some(src) = self.island_rail_progress_timer.take() {
+            src.remove();
+        }
+        if let Some(src) = self.eco_idle_trim_timer.take() {
+            src.remove();
+        }
+        theme_engine::cancel_day_night_scheduler();
+    }
+}

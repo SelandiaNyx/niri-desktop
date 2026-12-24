@@ -22,6 +22,7 @@ mod types;
 mod tests;
 
 pub(in crate::daemon) use housekeeping::schedule_deferred_theme_housekeeping;
+pub(in crate::daemon) use solar_scheduler::cancel_day_night_scheduler;
 pub(crate) use solar_scheduler::install_day_night_scheduler;
 pub(in crate::daemon) use types::MAX_DYNAMIC_CSS_CACHE_ENTRIES;
 pub use types::{CssCacheKey, ThemeUpdateParams};

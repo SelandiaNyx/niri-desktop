@@ -197,9 +197,7 @@ fn run_day_night_scheduler_tick() -> glib::ControlFlow {
             return (None, None, false);
         };
         if slot.ephemeral || slot.coord.strong_count() == 0 {
-            if let Some(src) = slot.timer.take() {
-                src.remove();
-            }
+            slot.timer = None;
             return (None, None, false);
         }
         if let Some(path) = default_schedule_path() {
@@ -295,6 +293,18 @@ pub(super) fn sync_day_night_scheduler_from_disk_deferred(current_dark: bool) {
             apply_solar_target_dark(&weak, dark);
         });
     }
+}
+
+/// Cancel and clear the thread-local Day/Night polarity scheduler timer (used on
+/// `ShellCoordinator` teardown).
+pub(in crate::daemon) fn cancel_day_night_scheduler() {
+    SOLAR_SCHEDULER.with(|cell| {
+        if let Some(mut slot) = cell.borrow_mut().take()
+            && let Some(src) = slot.timer.take()
+        {
+            src.remove();
+        }
+    });
 }
 
 pub(super) fn notify_manual_polarity_change(new_dark: bool) {

@@ -101,6 +101,14 @@ impl DndScheduleController {
         self.active_preset.set(None);
     }
 
+    /// Cancel both snooze and quiet-hours timers on controller or drawer teardown.
+    pub(super) fn cancel_timers(&self) {
+        self.cancel_snooze();
+        if let Some(src) = self.quiet_timer.borrow_mut().take() {
+            src.remove();
+        }
+    }
+
     /// Start or clear a timed DND snooze. Only sends `UiEvent::ToggleDnd` when live state differs.
     pub(crate) fn apply_snooze(
         self: &Rc<Self>,
@@ -274,6 +282,12 @@ impl DndScheduleController {
         gio::spawn_blocking(move || {
             let _ = save_dnd_schedule_to(&path, &cfg);
         });
+    }
+}
+
+impl Drop for DndScheduleController {
+    fn drop(&mut self) {
+        self.cancel_timers();
     }
 }
 
