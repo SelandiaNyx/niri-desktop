@@ -1,155 +1,54 @@
-//! Surface 6: Native GPU Crossfade & Multi-Resolution `Wallpaper Layer`
-//! (`namespace = "niridesk-wallpaper"`, `Layer::Background`).
+//! `WallpaperSurface` Layer-Shell dual-slot crossfade controller and bounded image loader.
 //!
-//! Full-bleed `gtk4::Stack` with `StackTransitionType::Crossfade` (`420ms`) alternating between
-//! two `gtk4::Picture` slots (`ContentFit::Fill`) backed by a Vulkan/NGL GSK `gdk4::Paintable`
-//! (`AdaptedWallpaperPaintable`) that computes live aspect-ratio adaptation (`auto`, `cover`,
-//! `contain`, `stretch`, `center`), focal alignment (`align_x`, `align_y`), linear `zoom`,
-//! solid background color fill, and optional GPU-blurred ambient backdrop for letterboxed/pillarboxed
-//! wallpapers across arbitrary display resolutions and rotations.
+//! # Responsibilities
+//! - Owns the `niridesk-wallpaper` `Layer::Background` window and alternating `gtk4::Picture`
+//!   crossfade slots.
+//! - Suspends/unrealizes GTK4 wallpaper DMA-BUFs cleanly once an external renderer takes over.
+//! - Loads image files off-thread via single-open bounded `fs_safe::read_bytes_bounded_strict`
+//!   (`64 MiB` cap) + `gdk4::Texture::from_bytes`.
+//!
+//! # Safety & Invariants
+//! - Async futures, idle callbacks, and crossfade cleanup timers capture `glib::WeakRef` handles
+//!   so destroyed or suspended surfaces never leak.
 
 use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
-use gdk4::subclass::prelude::*;
 use gtk4::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use niridesk_design::{ResolvedTheme, tr};
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{WallpaperDisplayPrefs, WallpaperFitMode, compute_wallpaper_draw_rect};
+use niridesk_sys::WallpaperDisplayPrefs;
+use niridesk_sys::fs_safe::read_bytes_bounded_strict;
 
+use super::paintable::{
+    AdaptedWallpaperPaintable, build_procedural_backdrop_texture, resolve_crossfade_duration_ms,
+    theme_fallback_rgb,
+};
 use crate::state::ShellModel;
 use crate::surfaces::init_layer_window;
 use crate::wayland_bridge::install_click_through_guard;
 
 const MAX_WALLPAPER_CACHE: usize = 1;
+pub(super) const MAX_WALLPAPER_FILE_BYTES: usize = 64 * 1024 * 1024;
 
-mod imp {
-    use super::*;
-
-    #[derive(Default)]
-    pub struct AdaptedWallpaperPaintable {
-        pub texture: RefCell<Option<gdk4::Texture>>,
-        pub display: RefCell<WallpaperDisplayPrefs>,
-        pub fallback_bg: RefCell<(f32, f32, f32)>,
-        pub is_procedural: Cell<bool>,
-    }
-
-    #[glib::object_subclass]
-    impl ObjectSubclass for AdaptedWallpaperPaintable {
-        const NAME: &'static str = "NiriDeskAdaptedWallpaperPaintable";
-        type Type = super::AdaptedWallpaperPaintable;
-        type Interfaces = (gdk4::Paintable,);
-    }
-
-    impl ObjectImpl for AdaptedWallpaperPaintable {}
-
-    impl PaintableImpl for AdaptedWallpaperPaintable {
-        fn flags(&self) -> gdk4::PaintableFlags {
-            gdk4::PaintableFlags::empty()
-        }
-
-        fn snapshot(&self, gdk_snapshot: &gdk4::Snapshot, width: f64, height: f64) {
-            let vw = if width.is_finite() && width > 1.0 {
-                width
-            } else {
-                1.0
-            };
-            let vh = if height.is_finite() && height > 1.0 {
-                height
-            } else {
-                1.0
-            };
-            let Ok(snapshot) = gdk_snapshot.clone().downcast::<gtk4::Snapshot>() else {
-                return;
-            };
-            let full_rect = gtk4::graphene::Rect::new(0.0, 0.0, vw as f32, vh as f32);
-
-            let display = self.display.borrow().clone();
-            let tex_opt = self.texture.borrow().clone();
-            let Some(tex) = tex_opt else {
-                let (r, g, b) = *self.fallback_bg.borrow();
-                snapshot.append_color(&gdk4::RGBA::new(r, g, b, 1.0), &full_rect);
-                return;
-            };
-
-            if self.is_procedural.get() {
-                snapshot.append_texture(&tex, &full_rect);
-                return;
-            }
-
-            let mw = f64::from(tex.width().max(1));
-            let mh = f64::from(tex.height().max(1));
-            let (dx, dy, dw, dh, effective_mode) =
-                compute_wallpaper_draw_rect(vw, vh, mw, mh, &display);
-
-            snapshot.push_clip(&full_rect);
-
-            let has_exposed_bars =
-                dx > 0.5 || dy > 0.5 || (dx + dw) < (vw - 0.5) || (dy + dh) < (vh - 0.5);
-            let (bg_r, bg_g, bg_b) = display.bg_rgb_f32();
-            snapshot.append_color(&gdk4::RGBA::new(bg_r, bg_g, bg_b, 1.0), &full_rect);
-
-            // Render a soft GPU-blurred ambient fill underneath letterboxed/pillarboxed wallpapers
-            // (zero harsh black bars while keeping 100% of the foreground subject uncropped).
-            if display.blur_backdrop
-                && has_exposed_bars
-                && matches!(effective_mode, WallpaperFitMode::Contain | WallpaperFitMode::Center)
-                && let Some((bx, by, bw, bh)) = compute_ambient_blur_rect(vw, vh, mw, mh)
-            {
-                let blur_rect = gtk4::graphene::Rect::new(bx, by, bw, bh);
-                snapshot.push_blur(36.0);
-                snapshot.append_texture(&tex, &blur_rect);
-                snapshot.pop();
-                snapshot.append_color(&gdk4::RGBA::new(bg_r, bg_g, bg_b, 0.36), &full_rect);
-            }
-
-            if let Some((rx, ry, rw, rh)) = sanitize_wallpaper_rect(dx, dy, dw, dh) {
-                let dst_rect = gtk4::graphene::Rect::new(rx, ry, rw, rh);
-                snapshot.append_texture(&tex, &dst_rect);
-            }
-            snapshot.pop();
-        }
-    }
-}
-
-glib::wrapper! {
-    pub struct AdaptedWallpaperPaintable(ObjectSubclass<imp::AdaptedWallpaperPaintable>)
-        @implements gdk4::Paintable;
-}
-
-impl AdaptedWallpaperPaintable {
-    fn new(
-        texture: gdk4::Texture,
-        display: WallpaperDisplayPrefs,
-        fallback_bg: (f32, f32, f32),
-        is_procedural: bool,
-    ) -> Self {
-        let obj: Self = glib::Object::new();
-        let inner = obj.imp();
-        *inner.texture.borrow_mut() = Some(texture);
-        *inner.display.borrow_mut() = display;
-        *inner.fallback_bg.borrow_mut() = fallback_bg;
-        inner.is_procedural.set(is_procedural);
-        obj
-    }
-
-    fn set_display(&self, display: WallpaperDisplayPrefs) {
-        *self.imp().display.borrow_mut() = display;
-        self.invalidate_contents();
-    }
+/// Single-open zero-TOCTOU bounded wallpaper decoder (`64 MiB` cap).
+/// Follows valid user wallpaper symlinks while rejecting directories, FIFOs, and oversized files.
+pub(super) fn decode_wallpaper_texture_bounded(path: &Path) -> Option<gdk4::Texture> {
+    let bytes = read_bytes_bounded_strict(path, MAX_WALLPAPER_FILE_BYTES, false).ok()?;
+    gdk4::Texture::from_bytes(&glib::Bytes::from_owned(bytes)).ok()
 }
 
 pub struct WallpaperSurface {
     pub window: gtk4::ApplicationWindow,
-    stack: gtk4::Stack,
-    pic_a: gtk4::Picture,
-    pic_b: gtk4::Picture,
-    active_slot_is_a: Rc<Cell<bool>>,
+    pub(super) stack: gtk4::Stack,
+    pub(super) pic_a: gtk4::Picture,
+    pub(super) pic_b: gtk4::Picture,
+    pub(super) active_slot_is_a: Rc<Cell<bool>>,
     load_seq: Rc<Cell<u64>>,
-    texture_cache: Rc<RefCell<Vec<(String, gdk4::Texture)>>>,
+    pub(super) texture_cache: Rc<RefCell<Vec<(String, gdk4::Texture)>>>,
     display_prefs: Rc<RefCell<WallpaperDisplayPrefs>>,
     last_path: Option<String>,
     using_procedural: Rc<Cell<bool>>,
@@ -273,8 +172,11 @@ impl WallpaperSurface {
             } else {
                 // Defer `unrealize` until after the active frame finishes unmapping so GTK4 never
                 // violates `GDK_FRAME_PREPARING`.
-                let win = self.window.clone();
+                let win_w = self.window.downgrade();
                 glib::idle_add_local_once(move || {
+                    let Some(win) = win_w.upgrade() else {
+                        return;
+                    };
                     if !win.is_visible() && !win.is_mapped() && win.is_realized() {
                         let deferred_was_gl = crate::wayland_bridge::window_uses_gl_renderer(&win);
                         WidgetExt::unrealize(&win);
@@ -372,9 +274,9 @@ impl WallpaperSurface {
                 active_pic.set_paintable(Some(&wrapped));
             }
             let path_owned = p_str.to_string();
-            let stack = self.stack.clone();
-            let pic_a = self.pic_a.clone();
-            let pic_b = self.pic_b.clone();
+            let stack_w = self.stack.downgrade();
+            let pic_a_w = self.pic_a.downgrade();
+            let pic_b_w = self.pic_b.downgrade();
             let active_slot = Rc::clone(&self.active_slot_is_a);
             let load_seq_ref = Rc::clone(&self.load_seq);
             let proc_ref = Rc::clone(&self.using_procedural);
@@ -385,7 +287,7 @@ impl WallpaperSurface {
             glib::MainContext::default().spawn_local(async move {
                 let path_for_decode = path_owned.clone();
                 let decoded = gio::spawn_blocking(move || {
-                    gdk4::Texture::from_filename(Path::new(&path_for_decode)).ok()
+                    decode_wallpaper_texture_bounded(Path::new(&path_for_decode))
                 })
                 .await
                 .ok()
@@ -394,6 +296,11 @@ impl WallpaperSurface {
                 if load_seq_ref.get() != seq {
                     return;
                 }
+                let (Some(stack), Some(pic_a), Some(pic_b)) =
+                    (stack_w.upgrade(), pic_a_w.upgrade(), pic_b_w.upgrade())
+                else {
+                    return;
+                };
 
                 let cur_prefs = prefs_ref.borrow().clone();
                 if let Some(tex) = decoded {
@@ -420,8 +327,8 @@ impl WallpaperSurface {
                     );
                 } else {
                     proc_ref.set(true);
-                    let fallback =
-                        build_procedural_backdrop_texture(&fallback_theme).upcast::<gdk4::Texture>();
+                    let fallback = build_procedural_backdrop_texture(&fallback_theme)
+                        .upcast::<gdk4::Texture>();
                     let wrapped =
                         AdaptedWallpaperPaintable::new(fallback, cur_prefs, fallback_bg, true);
                     commit_paintable_swap(
@@ -460,15 +367,6 @@ impl WallpaperSurface {
     }
 }
 
-fn theme_fallback_rgb(theme: &ResolvedTheme) -> (f32, f32, f32) {
-    let c = theme.roles.surface_sunken;
-    (
-        f32::from(c.r) / 255.0,
-        f32::from(c.g) / 255.0,
-        f32::from(c.b) / 255.0,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 fn commit_paintable_swap(
     stack: &gtk4::Stack,
@@ -501,195 +399,17 @@ fn commit_paintable_swap(
     if duration_ms == 0 {
         inactive_pic.set_paintable(gdk4::Paintable::NONE);
     } else {
-        let old_pic = inactive_pic.clone();
+        let old_pic_w = inactive_pic.downgrade();
         let seq_check = Rc::clone(load_seq);
         glib::timeout_add_local_once(
             Duration::from_millis(u64::from(duration_ms) + 40),
             move || {
-                if seq_check.get() == expected_seq {
+                if seq_check.get() == expected_seq
+                    && let Some(old_pic) = old_pic_w.upgrade()
+                {
                     old_pic.set_paintable(gdk4::Paintable::NONE);
                 }
             },
         );
-    }
-}
-
-/// Generate a crisp architectural gradient texture (`160×90` bilinearly upscaled by GSK)
-/// matching `ResolvedTheme` when running in isolated environments without image files.
-fn build_procedural_backdrop_texture(theme: &ResolvedTheme) -> gdk4::MemoryTexture {
-    let w = 160usize;
-    let h = 90usize;
-    let stride = w * 4;
-    let mut buf = vec![0u8; stride * h];
-
-    let bg = theme.roles.background;
-    let sunken = theme.roles.surface_sunken;
-    let accent = theme.roles.accent;
-
-    for y in 0..h {
-        let ty = (y as f64) / (h as f64);
-        for x in 0..w {
-            let tx = (x as f64) / (w as f64);
-            let glow = ((1.0 - tx) * (1.0 - ty)).powi(2) * 0.16;
-            let base = sunken.mix(bg, ty * 0.85).mix(accent, glow);
-            let off = y * stride + x * 4;
-            // RGBA8
-            buf[off] = base.r;
-            buf[off + 1] = base.g;
-            buf[off + 2] = base.b;
-            buf[off + 3] = 255;
-        }
-    }
-
-    let bytes = glib::Bytes::from_owned(buf);
-    gdk4::MemoryTexture::new(
-        w as i32,
-        h as i32,
-        gdk4::MemoryFormat::R8g8b8a8,
-        &bytes,
-        stride,
-    )
-}
-
-pub(crate) fn sanitize_wallpaper_rect(
-    x: f64,
-    y: f64,
-    w: f64,
-    h: f64,
-) -> Option<(f32, f32, f32, f32)> {
-    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0
-    {
-        return None;
-    }
-    let rw = (w as f32).max(1.0);
-    let rh = (h as f32).max(1.0);
-    Some((x as f32, y as f32, rw, rh))
-}
-
-pub(crate) fn compute_ambient_blur_rect(
-    vw: f64,
-    vh: f64,
-    mw: f64,
-    mh: f64,
-) -> Option<(f32, f32, f32, f32)> {
-    if !vw.is_finite() || !vh.is_finite() || !mw.is_finite() || !mh.is_finite() || mw <= 0.0 || mh <= 0.0 {
-        return None;
-    }
-    let bg_scale = ((vw / mw).max(vh / mh) * 1.12).clamp(0.01, 256.0);
-    let bw = mw * bg_scale;
-    let bh = mh * bg_scale;
-    let bx = (vw - bw) * 0.5;
-    let by = (vh - bh) * 0.5;
-    sanitize_wallpaper_rect(bx, by, bw, bh)
-}
-
-pub(crate) fn resolve_crossfade_duration_ms(
-    prefs: &WallpaperDisplayPrefs,
-    animate: bool,
-    reduced_motion: bool,
-) -> u32 {
-    if !animate || reduced_motion {
-        return 0;
-    }
-    if prefs.transition.trim().eq_ignore_ascii_case("none") {
-        return 0;
-    }
-    if !prefs.duration.is_finite() {
-        return 600;
-    }
-    (prefs.duration * 1000.0).round().clamp(120.0, 1500.0) as u32
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn crossfade_duration_honors_prefs_reduced_motion_and_clamping() {
-        let mut prefs = WallpaperDisplayPrefs {
-            duration: 0.6,
-            ..Default::default()
-        };
-        assert_eq!(resolve_crossfade_duration_ms(&prefs, true, false), 600);
-        assert_eq!(resolve_crossfade_duration_ms(&prefs, false, false), 0);
-        assert_eq!(resolve_crossfade_duration_ms(&prefs, true, true), 0);
-
-        prefs.duration = 0.02;
-        assert_eq!(resolve_crossfade_duration_ms(&prefs, true, false), 120);
-
-        prefs.duration = 4.5;
-        assert_eq!(resolve_crossfade_duration_ms(&prefs, true, false), 1500);
-
-        prefs.duration = f64::NAN;
-        assert_eq!(resolve_crossfade_duration_ms(&prefs, true, false), 600);
-
-        prefs.transition = "none".to_string();
-        assert_eq!(resolve_crossfade_duration_ms(&prefs, true, false), 0);
-    }
-
-    #[test]
-    fn wallpaper_rect_sanitization_handles_extreme_ratios_and_degenerate_inputs() {
-        assert_eq!(sanitize_wallpaper_rect(f64::NAN, 0.0, 100.0, 100.0), None);
-        assert_eq!(sanitize_wallpaper_rect(0.0, 0.0, 0.0, 100.0), None);
-        assert_eq!(sanitize_wallpaper_rect(0.0, 0.0, -5.0, 100.0), None);
-
-        // Extreme 32:9 ultrawide (5120x1440) with 9:16 portrait media (1080x1920)
-        let prefs = WallpaperDisplayPrefs::default();
-        let (dx, dy, dw, dh, _) = compute_wallpaper_draw_rect(5120.0, 1440.0, 1080.0, 1920.0, &prefs);
-        let draw = sanitize_wallpaper_rect(dx, dy, dw, dh).expect("valid 32:9 rect");
-        assert!(draw.2.is_finite() && draw.2 >= 1.0);
-        assert!(draw.3.is_finite() && draw.3 >= 1.0);
-        let blur = compute_ambient_blur_rect(5120.0, 1440.0, 1080.0, 1920.0).expect("valid blur rect");
-        assert!(blur.2 >= 5120.0 && blur.3 >= 1440.0);
-
-        // Extreme 9:16 portrait display (2160x3840) with 32:9 panorama (3840x1080)
-        let (dx2, dy2, dw2, dh2, _) =
-            compute_wallpaper_draw_rect(2160.0, 3840.0, 3840.0, 1080.0, &prefs);
-        let draw2 = sanitize_wallpaper_rect(dx2, dy2, dw2, dh2).expect("valid 9:16 rect");
-        assert!(draw2.2.is_finite() && draw2.3.is_finite());
-        assert!(compute_ambient_blur_rect(2160.0, 3840.0, 0.0, 1080.0).is_none());
-    }
-
-    #[test]
-    fn mixed_media_suspend_releases_textures_and_resume_seeds_active_slot() {
-        crate::run_on_gtk_test_thread(|| {
-            if !crate::init_gtk_test_display() {
-                return;
-            }
-            let app = gtk4::Application::builder()
-                .application_id("org.niridesk.Shell.WallpaperUnit")
-                .flags(gio::ApplicationFlags::NON_UNIQUE)
-                .build();
-            app.register(None::<&gio::Cancellable>).unwrap();
-            let store = niridesk_sys::StateStore::open_in_memory().unwrap();
-            let model = ShellModel::new(true, store, niridesk_sys::UserDesktopState::default());
-            let mut wp = WallpaperSurface::new(&app, &model);
-
-            // Seed cache + flip stack to `slot_b` (`active_slot_is_a = false`), then suspend
-            // as if `niridesk-wallpaperd` took over `Layer::Background`.
-            let bytes = glib::Bytes::from_static(&[57, 197, 187, 255]);
-            let tex = gdk4::MemoryTexture::new(1, 1, gdk4::MemoryFormat::R8g8b8a8, &bytes, 4)
-                .upcast::<gdk4::Texture>();
-            wp.texture_cache
-                .borrow_mut()
-                .push(("/tmp/fake-wp.png".to_string(), tex));
-            wp.active_slot_is_a.set(false);
-            wp.stack.set_visible_child_name("slot_b");
-            assert_eq!(wp.texture_cache_len(), 1);
-
-            wp.suspend_for_external();
-            assert_eq!(wp.texture_cache_len(), 0);
-            assert!(!wp.has_active_paintable());
-            assert!(wp.pic_a.paintable().is_none());
-            assert!(wp.pic_b.paintable().is_none());
-            assert!(!wp.window.is_visible());
-            assert!((wp.window.opacity() - 1.0).abs() < f64::EPSILON);
-
-            // Switching back from external renderer with `None` or procedural fallback must
-            // populate the active stack slot cleanly instead of leaving an empty black child.
-            wp.apply_wallpaper(None, &model.theme, false);
-            assert!(wp.has_active_paintable());
-            assert!(wp.pic_b.paintable().is_some());
-        });
     }
 }

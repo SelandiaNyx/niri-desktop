@@ -1,33 +1,34 @@
-//! Universal `x86_64` Arch bootloader (`GRUB` / `systemd-boot`), installed kernel inventory,
-//! default kernel switching, and Snapper snapshot creation via Polkit.
+//! Read-only Arch bootloader (`GRUB` / `systemd-boot`), kernel inventory, and Snapper config
+//! discovery using bounded `fs_safe` reads and traversal-safe `systemd-boot` entry paths.
+//!
+//! # Responsibilities
+//! - Parses `efivarfs` `LoaderInfo`, `/etc/default/grub`, `loader/loader.conf`, and entry `.conf`
+//!   files with explicit byte caps.
+//! - Enumerates installed kernels from `/boot/vmlinuz-*` and `/usr/lib/modules/<kver>/pkgbase`.
+//! - Probes available Snapper configurations via `snapper --jsonout` or `/etc/snapper/configs`.
+//!
+//! # Safety & Invariants
+//! - Rejects `..`, root/prefix, and NUL components when resolving `systemd-boot` `linux` paths.
+//! - Gracefully degrades when `/boot` is `0700` root-only or optional tools are absent.
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::system_ops::{
-    SystemOpsError, ensure_command_available, validate_ini_or_conf_text,
-    validate_staged_polkit_file, write_staged_polkit_file,
-};
-use super::scx_sched::{is_active_env_key, is_commented_env_key};
-use super::{
+use super::polkit_ops::is_valid_snapper_config_name;
+use crate::deep_kernel::{
     BOOT_DIR, EFI_LOADER_INFO_PATH, ETC_DEFAULT_GRUB_PATH, MODULES_DIR, PROC_CMDLINE_PATH,
-    PROC_OSRELEASE_PATH, SNAPPER_CONFIGS_DIR, SUBPROCESS_PROBE_TIMEOUT,
-    backup_etc_file_if_readable, read_trimmed_file, run_command_timeout, run_pkexec_sync,
+    PROC_OSRELEASE_PATH, SNAPPER_CONFIGS_DIR, SUBPROCESS_PROBE_TIMEOUT, read_trimmed_file,
+    run_command_timeout,
 };
+use crate::fs_safe::{read_bytes_bounded_strict, read_string_bounded_strict};
+use crate::system_ops::ensure_command_available;
 
-const GRUB_DEFAULT_PKEXEC_SCRIPT: &str = "\
-orig=\"\"; if [ -f /etc/default/grub ]; then orig=$(mktemp); cp -p /etc/default/grub \"$orig\"; fi; \
-newcfg=\"/boot/grub/grub.cfg.niridesk-new\"; \
-cleanup() { rm -f \"$orig\" \"$newcfg\"; }; trap cleanup EXIT; \
-install -Dm0644 \"$1\" /etc/default/grub; \
-if ! (grub-mkconfig -o \"$newcfg\" && [ -s \"$newcfg\" ] && mv -f \"$newcfg\" /boot/grub/grub.cfg); then \
-  if [ -n \"$orig\" ]; then install -Dm0644 \"$orig\" /etc/default/grub; fi; \
-  exit 1; \
-fi";
+pub(super) const MAX_EFIVAR_BYTES: usize = 64 * 1024;
+pub(super) const MAX_BOOT_CONFIG_BYTES: usize = 512 * 1024;
 
 /// Detected Linux bootloader type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -71,7 +72,7 @@ fn unquote_shell_var(raw: &str) -> String {
     trimmed.to_string()
 }
 
-fn parse_grub_var(grub_conf: &str, target_key: &str) -> Option<String> {
+pub(super) fn parse_grub_var(grub_conf: &str, target_key: &str) -> Option<String> {
     for line in grub_conf.lines() {
         let uncommented = line.split('#').next().unwrap_or("").trim();
         if let Some((k, v)) = uncommented.split_once('=')
@@ -84,7 +85,7 @@ fn parse_grub_var(grub_conf: &str, target_key: &str) -> Option<String> {
 }
 
 fn parse_efi_loader_info(efivar_path: &Path) -> Option<String> {
-    let bytes = fs::read(efivar_path).ok()?;
+    let bytes = read_bytes_bounded_strict(efivar_path, MAX_EFIVAR_BYTES, false).ok()?;
     // Linux efivarfs prefixes variable contents with a 4-byte attribute header.
     if bytes.len() <= 4 {
         return None;
@@ -151,13 +152,39 @@ fn systemd_boot_entry_matches_default(entry_id: &str, default_pattern: Option<&s
     }
 }
 
-fn scan_systemd_boot_entries(
-    boot_dir: &Path,
-    running_kernel: &str,
-) -> Vec<InstalledKernelEntry> {
-    let default_pat = fs::read_to_string(boot_dir.join("loader/loader.conf"))
-        .ok()
-        .and_then(|s| parse_systemd_boot_default(&s));
+/// Resolve a `systemd-boot` `linux` entry path safely within `boot_dir`, falling back to
+/// `boot_dir/vmlinuz-linux` if the value is empty, contains NUL, or escapes via `..`/prefix.
+pub(super) fn resolve_boot_relative_path(boot_dir: &Path, rel_path: &str) -> PathBuf {
+    let fallback = boot_dir.join("vmlinuz-linux");
+    if rel_path.contains('\0') {
+        return fallback;
+    }
+    let trimmed = rel_path.trim_start_matches('/');
+    if trimmed.is_empty() {
+        return fallback;
+    }
+    let mut joined = boot_dir.to_path_buf();
+    let mut has_normal = false;
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            Component::Normal(seg) => {
+                joined.push(seg);
+                has_normal = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return fallback;
+            }
+        }
+    }
+    if has_normal { joined } else { fallback }
+}
+
+fn scan_systemd_boot_entries(boot_dir: &Path, running_kernel: &str) -> Vec<InstalledKernelEntry> {
+    let default_pat =
+        read_string_bounded_strict(&boot_dir.join("loader/loader.conf"), MAX_BOOT_CONFIG_BYTES, false)
+            .ok()
+            .and_then(|s| parse_systemd_boot_default(&s));
     let entries_dir = boot_dir.join("loader/entries");
     let Ok(entries) = fs::read_dir(&entries_dir) else {
         return Vec::new();
@@ -172,10 +199,14 @@ fn scan_systemd_boot_entries(
 
     let mut out = Vec::new();
     for path in files {
-        let Some(id) = path.file_name().and_then(|n| n.to_str()).map(ToString::to_string) else {
+        let Some(id) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(ToString::to_string)
+        else {
             continue;
         };
-        let Ok(raw) = fs::read_to_string(&path) else {
+        let Ok(raw) = read_string_bounded_strict(&path, MAX_BOOT_CONFIG_BYTES, false) else {
             continue;
         };
         let mut title = None;
@@ -199,7 +230,7 @@ fn scan_systemd_boot_entries(
         }
 
         let rel_path = linux_rel.unwrap_or_else(|| "/vmlinuz-linux".to_string());
-        let vmlinuz_path = boot_dir.join(rel_path.trim_start_matches('/'));
+        let vmlinuz_path = resolve_boot_relative_path(boot_dir, &rel_path);
         let pkgbase = vmlinuz_path
             .file_name()
             .and_then(|n| n.to_str())
@@ -389,7 +420,8 @@ pub fn probe_boot_and_kernels_in(
 ) -> BootKernelStatus {
     let running_kernel = read_trimmed_file(paths.osrelease_path).unwrap_or_default();
     let cmdline = read_trimmed_file(paths.cmdline_path).unwrap_or_default();
-    let grub_raw = fs::read_to_string(paths.etc_default_grub).ok();
+    let grub_raw = read_string_bounded_strict(paths.etc_default_grub, MAX_BOOT_CONFIG_BYTES, false)
+        .ok();
     let grub_default_entry = grub_raw
         .as_deref()
         .and_then(|raw| parse_grub_var(raw, "GRUB_DEFAULT"));
@@ -469,230 +501,4 @@ pub fn probe_boot_and_kernels() -> BootKernelStatus {
         status.snapper_configs = live_configs;
     }
     status
-}
-
-fn format_grub_value(value: &str) -> String {
-    let clean: String = value
-        .chars()
-        .filter(|&c| !matches!(c, '\r' | '\n' | '\0'))
-        .collect();
-    if !clean.is_empty()
-        && clean
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
-    {
-        clean
-    } else {
-        let escaped = clean.replace('\\', "\\\\").replace('"', "\\\"");
-        format!("\"{escaped}\"")
-    }
-}
-
-fn patch_grub_key_line(existing: &str, key: &str, rendered_value: &str) -> String {
-    let had_trailing_newline = existing.ends_with('\n');
-    let mut lines: Vec<String> = existing.lines().map(ToString::to_string).collect();
-    let new_line = format!("{key}={rendered_value}");
-
-    let mut active_indices = Vec::new();
-    let mut commented_idx = None;
-    for (idx, line) in lines.iter().enumerate() {
-        if is_active_env_key(line, key) {
-            active_indices.push(idx);
-        } else if commented_idx.is_none() && is_commented_env_key(line, key) {
-            commented_idx = Some(idx);
-        }
-    }
-
-    if let Some(&first_active) = active_indices.first() {
-        lines[first_active] = new_line;
-        for &dup_idx in active_indices.iter().skip(1) {
-            lines[dup_idx] = format!("#{}", lines[dup_idx].trim_start());
-        }
-    } else if let Some(c_idx) = commented_idx {
-        lines[c_idx] = new_line;
-    } else {
-        lines.push(new_line);
-    }
-
-    let mut out = lines.join("\n");
-    if (had_trailing_newline || !out.is_empty()) && !out.ends_with('\n') {
-        out.push('\n');
-    }
-    out
-}
-
-/// Losslessly update `GRUB_DEFAULT` in `/etc/default/grub` while preserving all comments and
-/// kernel command-line parameters (`GRUB_CMDLINE_LINUX_DEFAULT`, etc.).
-pub fn patch_grub_default_line(existing: &str, default_value: &str) -> String {
-    let formatted = format_grub_value(default_value);
-    patch_grub_key_line(existing, "GRUB_DEFAULT", &formatted)
-}
-
-fn validate_kernel_id(kernel_id: &str) -> Result<String, SystemOpsError> {
-    let clean = kernel_id.trim();
-    if clean.is_empty()
-        || clean.len() > 128
-        || clean.starts_with('-')
-        || !clean
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
-    {
-        return Err(SystemOpsError::Validation(format!(
-            "invalid kernel entry identifier '{clean}'"
-        )));
-    }
-    Ok(clean.to_string())
-}
-
-/// Set the default boot kernel entry via Polkit (`grub-mkconfig` for GRUB or `bootctl set-default`
-/// for `systemd-boot`), creating a backup of `/etc/default/grub` before mutating GRUB config.
-pub fn set_default_kernel_via_polkit(kernel_id: &str) -> Result<(), SystemOpsError> {
-    let clean_id = validate_kernel_id(kernel_id)?;
-    let boot = probe_boot_and_kernels();
-    if !boot.installed_kernels.is_empty()
-        && clean_id != "0"
-        && !boot
-            .installed_kernels
-            .iter()
-            .any(|k| k.id == clean_id || k.id == format!("vmlinuz-{clean_id}"))
-    {
-        return Err(SystemOpsError::Validation(format!(
-            "kernel '{clean_id}' was not found among installed kernels"
-        )));
-    }
-
-    match boot.bootloader {
-        BootloaderKind::SystemdBoot => {
-            if !ensure_command_available("bootctl") {
-                return Err(SystemOpsError::CommandFailed(
-                    "bootctl is unavailable to set systemd-boot default entry".into(),
-                ));
-            }
-            if clean_id.starts_with("vmlinuz-") {
-                return Err(SystemOpsError::Validation(format!(
-                    "'{clean_id}' is a kernel filename, not a readable systemd-boot loader entry ID (run with readable /boot/loader/entries or use bootctl set-default <entry.conf>)"
-                )));
-            }
-            let args = vec![
-                "bootctl".to_string(),
-                "set-default".to_string(),
-                clean_id,
-            ];
-            let _ = run_pkexec_sync(&args)?;
-            Ok(())
-        }
-        BootloaderKind::Grub => {
-            if !ensure_command_available("grub-mkconfig") || !ensure_command_available("install") {
-                return Err(SystemOpsError::CommandFailed(
-                    "grub-mkconfig or install is unavailable".into(),
-                ));
-            }
-            let grub_path = Path::new(ETC_DEFAULT_GRUB_PATH);
-            let existing = fs::read_to_string(grub_path)?;
-            let distributor = parse_grub_var(&existing, "GRUB_DISTRIBUTOR")
-                .filter(|d| !d.trim().is_empty())
-                .unwrap_or_else(|| "Arch".to_string());
-            let distro_label = if distributor.ends_with("Linux") {
-                distributor
-            } else {
-                format!("{distributor} Linux")
-            };
-            let disable_submenu = parse_grub_var(&existing, "GRUB_DISABLE_SUBMENU")
-                .is_some_and(|v| matches!(v.as_str(), "y" | "yes" | "true" | "1"));
-
-            let target_value = if clean_id == "0" {
-                "0".to_string()
-            } else {
-                let pkg = clean_id.strip_prefix("vmlinuz-").unwrap_or(&clean_id);
-                if disable_submenu {
-                    format!("{distro_label}, with Linux {pkg}")
-                } else {
-                    format!("Advanced options for {distro_label}>{distro_label}, with Linux {pkg}")
-                }
-            };
-
-            let mut patched = patch_grub_default_line(&existing, &target_value);
-            // Force `GRUB_SAVEDEFAULT=false` when overriding `GRUB_DEFAULT` so Btrfs `/boot`
-            // installations never fail with GRUB `sparse file not allowed` trying to write grubenv.
-            patched = patch_grub_key_line(&patched, "GRUB_SAVEDEFAULT", "false");
-            validate_ini_or_conf_text(&patched)?;
-
-            backup_etc_file_if_readable(grub_path, "etc.grub")?;
-            let staged = write_staged_polkit_file(patched.as_bytes())?;
-            validate_staged_polkit_file(&staged.file_path)?;
-
-            let args = vec![
-                "/usr/bin/sh".to_string(),
-                "-euc".to_string(),
-                GRUB_DEFAULT_PKEXEC_SCRIPT.to_string(),
-                "niridesk-grub-default".to_string(),
-                staged.file_path.to_string_lossy().into_owned(),
-            ];
-            let _ = run_pkexec_sync(&args)?;
-            Ok(())
-        }
-        BootloaderKind::Unknown => Err(SystemOpsError::CommandFailed(
-            "could not detect GRUB or systemd-boot on this system".into(),
-        )),
-    }
-}
-
-fn is_valid_snapper_config_name(config: &str) -> bool {
-    !config.is_empty()
-        && config.len() <= 64
-        && !config.starts_with('-')
-        && config
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
-}
-
-/// Build validated `pkexec` argv for creating a numbered Snapper snapshot without invoking a shell.
-pub fn build_snapper_create_polkit_args(
-    config: &str,
-    description: &str,
-) -> Result<Vec<String>, SystemOpsError> {
-    let clean_cfg = config.trim();
-    if !is_valid_snapper_config_name(clean_cfg) {
-        return Err(SystemOpsError::Validation(format!(
-            "invalid snapper config name '{clean_cfg}' (expected [a-zA-Z0-9_-])"
-        )));
-    }
-    let clean_desc = description.trim();
-    if clean_desc.is_empty()
-        || clean_desc.len() > 200
-        || clean_desc.chars().any(char::is_control)
-    {
-        return Err(SystemOpsError::Validation(
-            "snapper snapshot description must be 1..=200 chars without control characters".into(),
-        ));
-    }
-    Ok(vec![
-        "snapper".to_string(),
-        "-c".to_string(),
-        clean_cfg.to_string(),
-        "create".to_string(),
-        "--print-number".to_string(),
-        "--description".to_string(),
-        clean_desc.to_string(),
-    ])
-}
-
-/// Create a Btrfs Snapper snapshot via Polkit and return the newly allocated snapshot number.
-pub fn create_snapper_snapshot_via_polkit(
-    config: &str,
-    description: &str,
-) -> Result<String, SystemOpsError> {
-    if !ensure_command_available("snapper") {
-        return Err(SystemOpsError::CommandFailed(
-            "snapper is not installed on this system".into(),
-        ));
-    }
-    let args = build_snapper_create_polkit_args(config, description)?;
-    let num = run_pkexec_sync(&args)?;
-    if num.is_empty() || !num.chars().all(|c| c.is_ascii_digit()) {
-        return Err(SystemOpsError::CommandFailed(format!(
-            "unexpected snapper snapshot number output: '{num}'"
-        )));
-    }
-    Ok(num)
 }
