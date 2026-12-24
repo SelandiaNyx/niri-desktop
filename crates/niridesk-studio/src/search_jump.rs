@@ -99,7 +99,7 @@ pub fn build_jump_catalog(keybinds: &[NiriKeybind]) -> Vec<JumpItem> {
             en: "Beginner Readiness Checklist",
             sub_zh: "一站式检查 AUR 助手、镜像源、Fcitx5 输入法、默认终端与过期软件包状态，全部就绪后自动收起",
             sub_en: "Check AUR helper, mirrorlist, Fcitx5 IME, default terminal, and deprecated packages at a glance",
-            kw: "home-onboarding onboarding readiness checklist beginner setup aur mirror fcitx5 ime terminal deprecated 新手引导 新手就绪 就绪检查 引导清单",
+            kw: "home-onboarding onboarding readiness checklist beginner setup aur mirror fcitx5 ime terminal deprecated welcome wizard oobe 新手引导 新手就绪 就绪检查 引导清单 欢迎向导 首次设置",
         },
         StaticCardSpec {
             tab: StudioTab::Home,

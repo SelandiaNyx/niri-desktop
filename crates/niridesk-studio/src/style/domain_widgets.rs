@@ -220,6 +220,34 @@ textview.nd-code-editor text {{
   margin: 32px;
 }}
 
+/* First-Run OOBE Welcome Wizard Overlay */
+.nd-oobe-dialog {{
+  background-color: var(--nd-surface-highest);
+  color: var(--nd-ink);
+  border: 1px solid var(--nd-accent);
+  border-radius: {win_r}px;
+  box-shadow: {modal_shadow};
+  padding: 18px 22px;
+  margin: 28px 24px;
+}}
+
+.nd-oobe-step-dot {{
+  min-width: 8px;
+  min-height: 8px;
+  border-radius: 999px;
+  background-color: var(--nd-border-strong);
+  {motion}
+}}
+
+.nd-oobe-step-dot.active {{
+  min-width: 22px;
+  background-color: var(--nd-accent);
+}}
+
+.nd-oobe-step-dot.done {{
+  background-color: var(--nd-success);
+}}
+
 /* Home Overview: machine stat tiles & header navigation back button */
 .nd-home-stat {{
   padding: 10px 12px;

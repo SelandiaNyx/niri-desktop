@@ -7,6 +7,7 @@
 
 mod ctrl_k_jump;
 mod nav_history;
+mod oobe_wizard;
 mod rebuild_ui;
 mod screenshot_audit;
 mod window_build;

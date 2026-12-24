@@ -69,6 +69,7 @@ pub(super) struct RebuildUiCtx<'a> {
     pub(super) sync_back_btn_fn: &'a Rc<dyn Fn()>,
     pub(super) jump_catalog: &'a Rc<RefCell<Vec<JumpItem>>>,
     pub(super) refresh_jump_locale_fn: &'a RefreshJumpLocaleFn,
+    pub(super) refresh_oobe_locale_fn: &'a Rc<dyn Fn(UiLocale)>,
     pub(super) hdr_brand: &'a gtk4::Label,
     pub(super) niri_badge: &'a gtk4::Label,
     pub(super) hdr_mode_btn: &'a gtk4::Button,
@@ -94,6 +95,7 @@ pub(super) fn build_rebuild_all_fn(ctx: RebuildUiCtx<'_>) -> Rc<dyn Fn()> {
     let sync_back = Rc::clone(ctx.sync_back_btn_fn);
     let jump_cat_r = Rc::clone(ctx.jump_catalog);
     let refresh_jump_loc = Rc::clone(ctx.refresh_jump_locale_fn);
+    let refresh_oobe_loc = Rc::clone(ctx.refresh_oobe_locale_fn);
 
     let hdr_brand_w = ctx.hdr_brand.downgrade();
     let niri_badge_w = ctx.niri_badge.downgrade();
@@ -359,6 +361,7 @@ pub(super) fn build_rebuild_all_fn(ctx: RebuildUiCtx<'_>) -> Rc<dyn Fn()> {
             // 5. Refresh `Ctrl+K` Jump Catalog & localized overlay labels
             *jump_cat_r.borrow_mut() = build_jump_catalog(&data.keybinds);
             refresh_jump_loc(loc);
+            refresh_oobe_loc(loc);
 
             // 6. Synchronize GTK4 stock internal widget chrome (SearchEntry / DropDown tooltips & labels)
             localize_gtk_stock_chrome(win.upcast_ref::<gtk4::Widget>(), loc);

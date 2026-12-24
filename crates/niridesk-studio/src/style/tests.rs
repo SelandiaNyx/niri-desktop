@@ -67,6 +67,8 @@ fn home_rail_and_subtab_styles_exist_and_pass_blacklist_for_all_presets() {
                     ".nd-rail-status-line",
                     ".nd-header-icon-btn",
                     ".nd-onboarding-strip",
+                    ".nd-oobe-dialog",
+                    ".nd-oobe-step-dot",
                     ".nd-badge-warn-card",
                     ".nd-badge-err-card",
                     ".nd-terminal-preview",

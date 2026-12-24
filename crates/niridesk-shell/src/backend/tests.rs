@@ -19,8 +19,8 @@ use niridesk_sys::{
 use tokio::sync::{mpsc, oneshot};
 
 use super::launchers::{
-    build_studio_launch_spec, build_studio_launch_spec_for_activation, executable_in_path,
-    should_spawn_cold_studio,
+    build_studio_launch_spec, build_studio_launch_spec_for_activation,
+    build_studio_welcome_launch_spec, executable_in_path, should_spawn_cold_studio,
 };
 use super::run_backend_worker;
 use super::telemetry_workers::{has_adjacent_window_on_active_workspace, primary_output_dims};
@@ -317,6 +317,19 @@ fn studio_launch_spec_isolates_with_systemd_run_scope_and_falls_back_gracefully(
     assert!(!inactive.use_systemd_scope);
     assert_eq!(inactive.program, "/usr/local/bin/niridesk-studio");
     assert!(inactive.args.is_empty());
+
+    // OOBE welcome launch spec: cold uses systemd app.slice scope, warm/fallback runs direct
+    let welcome_cold = build_studio_welcome_launch_spec(bin, Some(path_str.as_ref()), true);
+    assert!(welcome_cold.use_systemd_scope);
+    assert_eq!(welcome_cold.program, "systemd-run");
+    assert!(welcome_cold.args.ends_with(&[
+        "/usr/local/bin/niridesk-studio".to_string(),
+        "--welcome".to_string(),
+    ]));
+    let welcome_direct = build_studio_welcome_launch_spec(bin, Some(path_str.as_ref()), false);
+    assert!(!welcome_direct.use_systemd_scope);
+    assert_eq!(welcome_direct.program, "/usr/local/bin/niridesk-studio");
+    assert_eq!(welcome_direct.args, vec!["--welcome"]);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -511,6 +511,9 @@ async fn run_backend_worker(
                             studio.open(Some(tab), Some(&card_id), telemetry.has_studio_window());
                         }
                     }
+                    BackendCommand::OpenStudioWelcome => {
+                        studio.open_welcome(telemetry.has_studio_window());
+                    }
                     BackendCommand::CloseStudio => {
                         studio.close();
                     }

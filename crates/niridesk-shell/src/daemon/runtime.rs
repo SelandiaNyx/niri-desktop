@@ -653,6 +653,17 @@ pub fn run_shell_daemon(args: ShellCliArgs) -> Result<(), String> {
 
             if !coord.borrow().model.ephemeral {
                 install_day_night_scheduler(&coord);
+                if niridesk_sys::should_auto_present_oobe() {
+                    let coord_oobe = Rc::downgrade(&coord);
+                    glib::timeout_add_local_once(Duration::from_millis(1500), move || {
+                        if let Some(strong) = coord_oobe.upgrade() {
+                            strong
+                                .borrow()
+                                .backend
+                                .send(BackendCommand::OpenStudioWelcome);
+                        }
+                    });
+                }
                 let coord_wal = Rc::downgrade(&coord);
                 glib::timeout_add_local(Duration::from_secs(300), move || {
                     let Some(strong) = coord_wal.upgrade() else {

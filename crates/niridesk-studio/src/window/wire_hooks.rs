@@ -174,6 +174,7 @@ pub(super) fn wire_studio_hooks(ctx: WireHooksCtx<'_>) -> WiredHooks {
             });
             let preserve_active = coord_h.editor_dirty.get()
                 || coord_h.active_revert_dialog.get()
+                || coord_h.active_oobe.get()
                 || focus_is_editing;
 
             *jump_cat_h.borrow_mut() = build_jump_catalog(&hydrated.keybinds);

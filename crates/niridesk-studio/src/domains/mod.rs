@@ -26,7 +26,9 @@ mod widgets_kit;
 mod tests;
 
 pub use app_index::{DesktopAppIndex, score_search_match};
-pub use coordinator::{DomainCoordinator, LocaleHook, NavigateCardHook, StrHook, SubtabSwitchFn};
+pub use coordinator::{
+    DomainCoordinator, LocaleHook, NavigateCardHook, SimpleHook, StrHook, SubtabSwitchFn,
+};
 pub use disclosure_segmented::{
     ListRow, SegmentedControl, append_tile_to_grid, build_disclosure, build_form_grid,
     build_group_label, build_list, build_list_row, build_radio_dot, build_segmented,

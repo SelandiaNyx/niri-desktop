@@ -913,29 +913,29 @@ mod tests {
     fn desktop_mode_osd_copy_is_strictly_single_language_and_non_focus_stealing() {
         use niridesk_design::validate_single_language_copy;
 
-        let cases = [
-            ("focus", "专注模式", "Focus"),
-            ("gaming", "游戏模式", "Gaming"),
-            ("presentation", "演示模式", "Presentation"),
-            ("eco", "节能模式", "Eco"),
-            ("undo", "已恢复先前模式", "Restored"),
-            ("restore", "已恢复先前模式", "Restored"),
-            ("unknown", "已切换", "Updated"),
-        ];
-        for (key, zh_val, en_val) in cases {
-            let (icon_zh, title_zh, val_zh) = format_desktop_mode_osd(key, UiLocale::ZhCn);
-            let (icon_en, title_en, val_en) = format_desktop_mode_osd(key, UiLocale::EnUs);
-            assert!(!icon_zh.is_empty());
-            assert_eq!(icon_zh, icon_en);
-            assert_eq!(val_zh, zh_val);
-            assert_eq!(val_en, en_val);
-            assert_eq!(validate_single_language_copy(UiLocale::ZhCn, title_zh), Ok(()));
-            assert_eq!(validate_single_language_copy(UiLocale::ZhCn, val_zh), Ok(()));
-            assert_eq!(validate_single_language_copy(UiLocale::EnUs, title_en), Ok(()));
-            assert_eq!(validate_single_language_copy(UiLocale::EnUs, val_en), Ok(()));
-        }
-
         crate::run_on_gtk_test_thread(|| {
+            let cases = [
+                ("focus", "专注模式", "Focus"),
+                ("gaming", "游戏模式", "Gaming"),
+                ("presentation", "演示模式", "Presentation"),
+                ("eco", "节能模式", "Eco"),
+                ("undo", "已恢复先前模式", "Restored"),
+                ("restore", "已恢复先前模式", "Restored"),
+                ("unknown", "已切换", "Updated"),
+            ];
+            for (key, zh_val, en_val) in cases {
+                let (icon_zh, title_zh, val_zh) = format_desktop_mode_osd(key, UiLocale::ZhCn);
+                let (icon_en, title_en, val_en) = format_desktop_mode_osd(key, UiLocale::EnUs);
+                assert!(!icon_zh.is_empty());
+                assert_eq!(icon_zh, icon_en);
+                assert_eq!(val_zh, zh_val);
+                assert_eq!(val_en, en_val);
+                assert_eq!(validate_single_language_copy(UiLocale::ZhCn, title_zh), Ok(()));
+                assert_eq!(validate_single_language_copy(UiLocale::ZhCn, val_zh), Ok(()));
+                assert_eq!(validate_single_language_copy(UiLocale::EnUs, title_en), Ok(()));
+                assert_eq!(validate_single_language_copy(UiLocale::EnUs, val_en), Ok(()));
+            }
+
             if !crate::init_gtk_test_display() {
                 return;
             }
@@ -1016,36 +1016,38 @@ mod tests {
 
     #[test]
     fn stage_osd_projection_preserves_tone_progress_swatch_and_single_language_copy() {
-        let overamp = project_osd_payload_to_stage(
-            &OsdPayload::Volume {
-                percent: 125,
-                muted: false,
-                device_label: Some("PipeWire".to_string()),
-            },
-            UiLocale::ZhCn,
-            1080,
-            1400,
-        );
-        assert_eq!(overamp.tone, StageOsdTone::Warn);
-        assert_eq!(overamp.value_label.as_deref(), Some("125%"));
-        assert!((overamp.progress.unwrap() - (125.0 / 150.0)).abs() < 1e-4);
+        crate::run_on_gtk_test_thread(|| {
+            let overamp = project_osd_payload_to_stage(
+                &OsdPayload::Volume {
+                    percent: 125,
+                    muted: false,
+                    device_label: Some("PipeWire".to_string()),
+                },
+                UiLocale::ZhCn,
+                1080,
+                1400,
+            );
+            assert_eq!(overamp.tone, StageOsdTone::Warn);
+            assert_eq!(overamp.value_label.as_deref(), Some("125%"));
+            assert!((overamp.progress.unwrap() - (125.0 / 150.0)).abs() < 1e-4);
 
-        let swatch = project_osd_payload_to_stage(
-            &OsdPayload::Custom {
-                icon: "color-swatch:#39C5BB".to_string(),
-                label: "已复制 #39C5BB".to_string(),
-                progress: None,
-            },
-            UiLocale::ZhCn,
-            1080,
-            1400,
-        );
-        assert_eq!(swatch.swatch_rgb, Some([0x39, 0xC5, 0xBB]));
-        assert_eq!(swatch.progress, None);
+            let swatch = project_osd_payload_to_stage(
+                &OsdPayload::Custom {
+                    icon: "color-swatch:#39C5BB".to_string(),
+                    label: "已复制 #39C5BB".to_string(),
+                    progress: None,
+                },
+                UiLocale::ZhCn,
+                1080,
+                1400,
+            );
+            assert_eq!(swatch.swatch_rgb, Some([0x39, 0xC5, 0xBB]));
+            assert_eq!(swatch.progress, None);
 
-        let mode = project_desktop_mode_to_stage_osd("focus", UiLocale::EnUs, 1440, 1400);
-        assert_eq!(mode.title, "Desktop Mode");
-        assert_eq!(mode.value_label.as_deref(), Some("Focus"));
-        assert_eq!(mode.bottom_margin_px, compute_osd_bottom_margin(1440));
+            let mode = project_desktop_mode_to_stage_osd("focus", UiLocale::EnUs, 1440, 1400);
+            assert_eq!(mode.title, "Desktop Mode");
+            assert_eq!(mode.value_label.as_deref(), Some("Focus"));
+            assert_eq!(mode.bottom_margin_px, compute_osd_bottom_margin(1440));
+        });
     }
 }

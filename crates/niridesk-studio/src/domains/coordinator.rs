@@ -19,6 +19,7 @@ type ThemeListener = Box<dyn Fn(&ActiveThemeConfig)>;
 type ScopedThemeListeners = Rc<RefCell<Vec<(Option<StudioTab>, ThemeListener)>>>;
 type ScopedHydratedCallbacks = Rc<RefCell<Vec<(Option<StudioTab>, Box<dyn FnOnce()>)>>>;
 pub type StrHook = Rc<RefCell<Option<Box<dyn Fn(&str)>>>>;
+pub type SimpleHook = Rc<RefCell<Option<Box<dyn Fn()>>>>;
 pub type LocaleHook = Rc<RefCell<Option<Box<dyn Fn(UiLocale)>>>>;
 pub type NavigateCardHook = Rc<RefCell<Option<Box<dyn Fn(StudioTab, &'static str)>>>>;
 /// Shared sub-tab switcher returned by [`build_subtab_bar`] / [`build_subtab_workspace`].
@@ -42,12 +43,14 @@ pub struct DomainCoordinator {
     pub inspect_keybind_hook: StrHook,
     pub locale_switch_hook: LocaleHook,
     pub navigate_card_hook: NavigateCardHook,
+    pub open_oobe_hook: SimpleHook,
     pub active_tab: Rc<RefCell<StudioTab>>,
     pub toast_overlay: libadwaita::ToastOverlay,
     active_toasts: Rc<RefCell<Vec<glib::WeakRef<libadwaita::Toast>>>>,
     pub overlay_host: gtk4::Overlay,
     pub editor_dirty: Rc<Cell<bool>>,
     pub active_revert_dialog: Rc<Cell<bool>>,
+    pub active_oobe: Rc<Cell<bool>>,
     pub locale: Rc<Cell<UiLocale>>,
     pub reduced_motion: Rc<Cell<bool>>,
     generation: Rc<Cell<u64>>,
@@ -75,12 +78,14 @@ impl DomainCoordinator {
             inspect_keybind_hook: Rc::new(RefCell::new(None)),
             locale_switch_hook: Rc::new(RefCell::new(None)),
             navigate_card_hook: Rc::new(RefCell::new(None)),
+            open_oobe_hook: Rc::new(RefCell::new(None)),
             active_tab: Rc::new(RefCell::new(initial_tab)),
             toast_overlay,
             active_toasts: Rc::new(RefCell::new(Vec::new())),
             overlay_host,
             editor_dirty: Rc::new(Cell::new(false)),
             active_revert_dialog: Rc::new(Cell::new(false)),
+            active_oobe: Rc::new(Cell::new(false)),
             locale: Rc::new(Cell::new(UiLocale::default())),
             reduced_motion: Rc::new(Cell::new(false)),
             generation: Rc::new(Cell::new(0)),
@@ -96,6 +101,13 @@ impl DomainCoordinator {
 
     pub fn is_hydrated(&self) -> bool {
         self.hydrated.get()
+    }
+
+    /// Open the first-run OOBE welcome wizard overlay if installed by the Studio window shell.
+    pub fn open_oobe_wizard(&self) {
+        if let Some(ref hook) = *self.open_oobe_hook.borrow() {
+            hook();
+        }
     }
 
     /// Run `cb` immediately if hydration has already completed; otherwise enqueue it so

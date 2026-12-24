@@ -171,12 +171,13 @@ pub const STUDIO_DOMAINS: [StudioDomainDescriptor; 11] = [
 pub struct StudioCliArgs {
     pub initial_tab: Option<StudioTab>,
     pub initial_card: Option<String>,
+    pub open_welcome: bool,
     pub self_test: bool,
     pub render_screenshots: Option<PathBuf>,
     pub help: bool,
 }
 
-/// Parse `niridesk-studio [tab-slug] [--tab <slug>] [--card <card_id>] [--self-test] [--render-screenshots <dir>]`.
+/// Parse `niridesk-studio [tab-slug] [--tab <slug>] [--card <card_id>] [--welcome|--oobe] [--self-test] [--render-screenshots <dir>]`.
 pub fn parse_studio_cli<I, S>(args: I) -> Result<StudioCliArgs, String>
 where
     I: IntoIterator<Item = S>,
@@ -196,6 +197,9 @@ where
             }
             "--self-test" => {
                 out.self_test = true;
+            }
+            "--welcome" | "--oobe" => {
+                out.open_welcome = true;
             }
             "--render-screenshots" => {
                 let dir = iter
@@ -652,6 +656,44 @@ pub fn run_self_test() -> Result<(), String> {
         ));
     }
 
+    // 5c. Audit all 4 OOBE welcome wizard steps in both pure `ZhCn` and `EnUs`
+    if shell.is_oobe_open() {
+        return Err("OOBE wizard must stay closed on initial --self-test launch".into());
+    }
+    for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+        shell.set_locale(loc);
+        for step in 0..4_usize {
+            shell.open_oobe_wizard(step);
+            if !shell.is_oobe_open() {
+                return Err(format!("OOBE wizard failed to open step {step}"));
+            }
+            let (_checked, oobe_violations) = audit_widget_tree_single_language(
+                shell.window.upcast_ref::<gtk4::Widget>(),
+                loc,
+            );
+            if !oobe_violations.is_empty() {
+                let preview: Vec<String> = oobe_violations
+                    .iter()
+                    .take(8)
+                    .map(|v| {
+                        format!(
+                            "[{} {}] {:?} -> {}",
+                            v.widget_type, v.field, v.text, v.violation
+                        )
+                    })
+                    .collect();
+                return Err(format!(
+                    "OOBE step {step} ({loc}) copy violations:\n{}",
+                    preview.join("\n")
+                ));
+            }
+        }
+        shell.close_oobe_wizard();
+        if shell.is_oobe_open() {
+            return Err("OOBE wizard failed to close cleanly".into());
+        }
+    }
+
     // 6. Verify Ctrl+K Fuzzy Search catalog across Chinese & English queries + copy purity
     let catalog = build_jump_catalog(&initial.keybinds);
     for item in &catalog {
@@ -708,6 +750,7 @@ fn spawn_or_present_interactive_shell(
     active_shell_slot: &Rc<RefCell<Option<StudioShell>>>,
     requested_tab: Option<StudioTab>,
     requested_card: Option<&str>,
+    open_welcome: bool,
     fallback_tab: StudioTab,
 ) {
     let resolved_tab = requested_tab.or_else(|| requested_card.and_then(resolve_card_tab));
@@ -721,6 +764,9 @@ fn spawn_or_present_interactive_shell(
         } else if let Some(tab) = resolved_tab {
             existing_shell.switch_tab(tab);
         }
+        if open_welcome {
+            existing_shell.open_oobe_wizard(0);
+        }
         existing_shell.window.present();
         return;
     }
@@ -733,6 +779,12 @@ fn spawn_or_present_interactive_shell(
     shell.window.present();
     if let Some(card_id) = requested_card {
         shell.navigate_to_initial_card(target_tab, card_id);
+    } else if open_welcome
+        || (!runtime.read_only_mode
+            && requested_tab.is_none()
+            && niridesk_sys::should_auto_present_oobe())
+    {
+        shell.open_oobe_wizard(0);
     }
 
     {
@@ -756,7 +808,7 @@ fn spawn_or_present_interactive_shell(
 pub fn run_studio(args: StudioCliArgs) -> Result<(), String> {
     if args.help {
         println!(
-            "Usage: niridesk-studio [tab-slug] [--tab <slug>] [--card <card_id>] [--self-test] [--render-screenshots <dir>]\n\
+            "Usage: niridesk-studio [tab-slug] [--tab <slug>] [--card <card_id>] [--welcome|--oobe] [--self-test] [--render-screenshots <dir>]\n\
              Pages: home (default) | appearance | wallpapers | display-input | audio-capture | network-remote | performance-gaming | storage-services | packages-security | notifications-keybinds | configs-audit"
         );
         return Ok(());
@@ -822,6 +874,7 @@ pub fn run_studio(args: StudioCliArgs) -> Result<(), String> {
                         &slot_cmd,
                         parsed.initial_tab,
                         parsed.initial_card.as_deref(),
+                        parsed.open_welcome,
                         default_tab,
                     );
                     glib::ExitCode::SUCCESS
@@ -837,12 +890,14 @@ pub fn run_studio(args: StudioCliArgs) -> Result<(), String> {
     {
         let slot_act = Rc::clone(&active_shell);
         let card_act = args.initial_card.clone();
+        let welcome_act = args.open_welcome;
         app.connect_activate(move |adw_app| {
             spawn_or_present_interactive_shell(
                 adw_app,
                 &slot_act,
                 None,
                 card_act.as_deref(),
+                welcome_act,
                 default_tab,
             );
         });
@@ -1088,5 +1143,14 @@ mod tests {
                 .starts_with("Mod+"),
             "standalone keys must never fabricate a Mod+ prefix"
         );
+    }
+
+    #[test]
+    fn parses_welcome_and_oobe_flags() {
+        let p1 = parse_studio_cli(["--welcome"]).expect("parse --welcome");
+        assert!(p1.open_welcome);
+        assert_eq!(p1.initial_tab, None);
+        let p2 = parse_studio_cli(["--oobe"]).expect("parse --oobe");
+        assert!(p2.open_welcome);
     }
 }

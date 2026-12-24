@@ -131,6 +131,7 @@ pub(super) fn handle_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEv
         | UiEvent::SetRailStyle { .. }
         | UiEvent::SetLocale(_)
         | UiEvent::OpenStudioCard { .. }
+        | UiEvent::OpenStudioWelcome
         | UiEvent::FocusWorkspaceId(_)
         | UiEvent::FocusWorkspaceIndex(_)
         | UiEvent::StepWorkspace(_)

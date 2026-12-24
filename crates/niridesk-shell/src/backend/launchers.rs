@@ -120,6 +120,42 @@ impl StudioSupervisor {
         }
     }
 
+    /// Launch Studio directly into the first-run OOBE welcome wizard (`--welcome`),
+    /// reusing the same `app.slice` cgroup isolation rules as [`Self::open`].
+    pub(super) fn open_welcome(&mut self, studio_window_present: bool) {
+        if self.ephemeral {
+            return;
+        }
+        let running_pid = self.active_pid.load(Ordering::SeqCst);
+        if should_spawn_cold_studio(running_pid, studio_window_present) {
+            self.pending_forward = None;
+            if let Some(ch) = spawn_studio_welcome_child(false) {
+                let pid = ch.id().unwrap_or(0);
+                self.active_pid.store(pid, Ordering::SeqCst);
+                let (kill_tx, kill_rx) = oneshot::channel::<()>();
+                self.kill_tx = Some(kill_tx);
+                let pid_slot = Arc::clone(&self.active_pid);
+                let ui_tx_exit = self.ui_tx.clone();
+                tokio::spawn(supervise_studio_child(
+                    ch,
+                    pid,
+                    pid_slot,
+                    ui_tx_exit,
+                    kill_rx,
+                ));
+            } else {
+                let _ = self.ui_tx.send(UiEvent::StudioProcessExited { pid: None });
+            }
+        } else if let Some(mut fwd) = spawn_studio_welcome_child(true) {
+            let (done_tx, done_rx) = oneshot::channel();
+            self.pending_forward = Some(done_rx);
+            tokio::spawn(async move {
+                let _ = fwd.wait().await;
+                let _ = done_tx.send(());
+            });
+        }
+    }
+
     /// Await completion of the most recent warm `--tab`/`--card` D-Bus forwarder (bounded by
     /// `timeout`) so `NiriAction::FocusWindow` brings up Studio after the card switch completes.
     pub(super) async fn wait_pending_forward(&mut self, timeout: Duration) {
@@ -651,6 +687,65 @@ fn spawn_studio_child(
     }
     if spec.use_systemd_scope {
         let fallback = build_studio_launch_spec(&bin, tab, card_id, path_str, false);
+        return spawn_with(&fallback.program, &fallback.args);
+    }
+    None
+}
+
+/// Build [`StudioLaunchSpec`] passing `--welcome` for the first-run OOBE wizard.
+pub(super) fn build_studio_welcome_launch_spec(
+    bin: &Path,
+    search_path: Option<&str>,
+    user_systemd_active: bool,
+) -> StudioLaunchSpec {
+    let bin_str = bin.to_string_lossy().into_owned();
+    if user_systemd_active && executable_in_path("systemd-run", search_path) {
+        StudioLaunchSpec {
+            program: "systemd-run".to_string(),
+            args: vec![
+                "--user".to_string(),
+                "--scope".to_string(),
+                "--slice=app.slice".to_string(),
+                "--quiet".to_string(),
+                "--collect".to_string(),
+                "--".to_string(),
+                bin_str,
+                "--welcome".to_string(),
+            ],
+            use_systemd_scope: true,
+        }
+    } else {
+        StudioLaunchSpec {
+            program: bin_str,
+            args: vec!["--welcome".to_string()],
+            use_systemd_scope: false,
+        }
+    }
+}
+
+fn spawn_studio_welcome_child(force_direct: bool) -> Option<Child> {
+    let bin = resolve_sibling_or_path_binary("niridesk-studio")?;
+    let env_path = env::var_os("PATH");
+    let path_str = env_path.as_ref().and_then(|p| p.to_str());
+    let spec = build_studio_welcome_launch_spec(
+        &bin,
+        path_str,
+        user_systemd_is_active() && !force_direct,
+    );
+    let spawn_with = |program: &str, args: &[String]| -> Option<Child> {
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(false);
+        cmd.spawn().ok()
+    };
+    if let Some(child) = spawn_with(&spec.program, &spec.args) {
+        return Some(child);
+    }
+    if spec.use_systemd_scope {
+        let fallback = build_studio_welcome_launch_spec(&bin, path_str, false);
         return spawn_with(&fallback.program, &fallback.args);
     }
     None

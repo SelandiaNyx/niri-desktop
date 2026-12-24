@@ -126,8 +126,8 @@ use crate::state::{ShellModel, UiEvent};
     fn desktop_mode_os_actions_count_titles_and_ui_events_match_spec() {
         assert_eq!(
             OS_ACTIONS.len(),
-            26,
-            "expected 26 OS actions (21 existing + 5 Niri 26.04 overview/cast actions)"
+            27,
+            "expected 27 OS actions (26 existing + Welcome Guide)"
         );
 
         let expected = [
@@ -329,4 +329,17 @@ use crate::state::{ShellModel, UiEvent};
                 assert_eq!(entry.live_state_badge(&model, loc), None);
             }
         }
+    }
+
+    #[test]
+    fn welcome_guide_os_action_emits_open_studio_welcome() {
+        let entry = OS_ACTIONS
+            .iter()
+            .find(|a| a.kind == OsActionKind::OpenWelcomeGuide)
+            .expect("missing OpenWelcomeGuide action");
+        assert_eq!(entry.id, "action-welcome-guide");
+        assert!(matches!(
+            entry.to_ui_event(UiLocale::ZhCn, RailStyle::FloatingIslands),
+            UiEvent::OpenStudioWelcome
+        ));
     }

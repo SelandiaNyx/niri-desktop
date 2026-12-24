@@ -670,6 +670,14 @@ pub(super) fn build_onboarding_strip_card(
     summary_lbl.set_ellipsize(pango::EllipsizeMode::End);
     summary_lbl.set_width_chars(1);
 
+    let welcome_btn = make_pill_button(tr(loc, "欢迎向导", "Welcome Guide"), false);
+    welcome_btn.set_valign(gtk4::Align::Center);
+    set_pointer(&welcome_btn);
+    {
+        let coord_w = coord.clone();
+        welcome_btn.connect_clicked(move |_| coord_w.open_oobe_wizard());
+    }
+
     let toggle_btn = make_pill_button(tr(loc, "展开详情", "Show Checks"), false);
     toggle_btn.set_valign(gtk4::Align::Center);
     toggle_btn.set_visible(false);
@@ -678,6 +686,7 @@ pub(super) fn build_onboarding_strip_card(
     header_row.append(&header_icon);
     header_row.append(&header_badge);
     header_row.append(&summary_lbl);
+    header_row.append(&welcome_btn);
     header_row.append(&toggle_btn);
 
     let list_box = build_list();

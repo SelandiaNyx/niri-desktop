@@ -287,6 +287,41 @@ pub(super) fn handle_surface_and_niri_event(
             }
             let _ = ShellCoordinator::open_studio_card(rc_coord, tab, card_id, true);
         }
+        UiEvent::OpenStudioWelcome => {
+            let open_overlays = [
+                (rc_coord.borrow().is_omniray_open(), ShellSurface::Launcher),
+                (
+                    rc_coord.borrow().is_quick_deck_open(),
+                    ShellSurface::QuickDeck,
+                ),
+                (
+                    rc_coord.borrow().is_dynamic_island_open(),
+                    ShellSurface::DynamicIsland,
+                ),
+                (
+                    rc_coord.borrow().is_notif_drawer_open(),
+                    ShellSurface::Notifications,
+                ),
+                (
+                    rc_coord.borrow().is_ai_drawer_open(),
+                    ShellSurface::AiDrawer,
+                ),
+            ];
+            for (is_open, surf) in open_overlays {
+                if is_open {
+                    let _ = ShellCoordinator::set_surface_visibility(
+                        rc_coord,
+                        &surf,
+                        SurfaceAction::Close,
+                        false,
+                    );
+                }
+            }
+            rc_coord
+                .borrow()
+                .backend
+                .send(BackendCommand::OpenStudioWelcome);
+        }
         UiEvent::FocusWorkspaceId(id) => {
             let mut guard = rc_coord.borrow_mut();
             guard.model.snapshot.active_workspace_id = Some(id);

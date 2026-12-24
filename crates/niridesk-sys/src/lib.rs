@@ -314,6 +314,12 @@ pub use input_devices::{
     validate_desktop_entry_id,
 };
 pub use lunar_calendar::{LunarDate, gregorian_to_lunar, solar_term_for_date};
+pub use os_convergence::oobe::{
+    EXISTING_USER_MARKERS, OOBE_SCHEMA_VERSION, OOBE_STATE_FILENAME, OobeEligibility, OobeState,
+    detect_oobe_eligibility, detect_oobe_eligibility_in, load_oobe_state, mark_oobe_completed,
+    mark_oobe_completed_in, mark_oobe_skipped, mark_oobe_skipped_in, oobe_state_path,
+    save_oobe_state, should_auto_present_oobe,
+};
 pub use os_convergence::rail_layout::{
     DeclarativeProbeKind, DeclarativeStatusCapsule, EvaluatedRailCapsule, FormattedRailClock,
     MAX_CAPSULE_INTERVAL_SECS, MAX_CAPSULE_PROBE_BYTES, MAX_DECLARATIVE_CAPSULES,

@@ -222,6 +222,7 @@ pub enum UiEvent {
         tab: StudioTab,
         card_id: String,
     },
+    OpenStudioWelcome,
 
     // Niri workspace & window commands
     FocusWorkspaceId(u64),
@@ -669,6 +670,7 @@ pub enum BackendCommand {
         tab: StudioTab,
         card_id: String,
     },
+    OpenStudioWelcome,
     CloseStudio,
     ExecutePower(PowerActionKind),
     AuthenticatePolkit {

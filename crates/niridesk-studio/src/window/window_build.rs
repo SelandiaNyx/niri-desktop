@@ -283,6 +283,7 @@ pub fn build_studio_window(
         Rc::new(RefCell::new(None));
     let nav_history = Rc::new(RefCell::new(NavHistory::new(initial_tab)));
     let close_jump_slot: Rc<RefCell<Option<CloseJumpFn>>> = Rc::new(RefCell::new(None));
+    let close_oobe_slot: Rc<RefCell<Option<CloseJumpFn>>> = Rc::new(RefCell::new(None));
 
     // Low-level tab switcher that updates visible stack page + rail selection WITHOUT pushing history
     // (used by internal locale/hydration rebuilds and Back/Forward history replay).
@@ -370,9 +371,13 @@ pub fn build_studio_window(
         let hydrated_ref = Rc::clone(&hydrated_once);
         let pending_ref = Rc::clone(&pending_post_hydrate_card);
         let close_slot = Rc::clone(&close_jump_slot);
+        let close_oobe_s = Rc::clone(&close_oobe_slot);
         Rc::new(move |tab: StudioTab, card_id: &str, replace_initial: bool| {
             if let Some(ref close_fn) = *close_slot.borrow() {
                 close_fn();
+            }
+            if let Some(ref close_oobe) = *close_oobe_s.borrow() {
+                close_oobe();
             }
             {
                 let mut h = hist_ref.borrow_mut();
@@ -545,6 +550,22 @@ pub fn build_studio_window(
     );
     *close_jump_slot.borrow_mut() = Some(Rc::clone(&close_jump_fn));
 
+    // First-Run OOBE Welcome Wizard overlay (auto-shown only on fresh first boot or `--welcome`)
+    let oobe_handles = super::oobe_wizard::install_oobe_wizard_overlay(
+        &window,
+        &overlay_host,
+        runtime,
+        &data_state,
+        &coord,
+        Rc::clone(&navigate_card_fn),
+        &close_jump_slot,
+    );
+    *close_oobe_slot.borrow_mut() = Some(Rc::clone(&oobe_handles.close_fn));
+    {
+        let open_oobe = Rc::clone(&oobe_handles.open_fn);
+        *coord.open_oobe_hook.borrow_mut() = Some(Box::new(move || open_oobe(0)));
+    }
+
     // Mouse Back / Forward side buttons (button 8 & button 9) via Capture-phase GestureClick
     {
         let mouse_nav = gtk4::GestureClick::new();
@@ -571,7 +592,11 @@ pub fn build_studio_window(
 
     {
         let tj = Rc::clone(&toggle_jump_fn);
-        rail_jump_btn.connect_clicked(move |_| tj(None));
+        let close_oobe_b = Rc::clone(&oobe_handles.close_fn);
+        rail_jump_btn.connect_clicked(move |_| {
+            close_oobe_b();
+            tj(None);
+        });
     }
 
     let rebuild_all_fn = build_rebuild_all_fn(RebuildUiCtx {
@@ -589,6 +614,7 @@ pub fn build_studio_window(
         sync_back_btn_fn: &sync_back_btn_fn,
         jump_catalog: &jump_catalog,
         refresh_jump_locale_fn: &refresh_jump_locale_fn,
+        refresh_oobe_locale_fn: &oobe_handles.refresh_locale_fn,
         hdr_brand: &hdr_brand,
         niri_badge: &niri_badge,
         hdr_mode_btn: &hdr_mode_btn,
@@ -633,6 +659,9 @@ pub fn build_studio_window(
         can_go_forward_fn,
         history_len_fn,
         toggle_jump_fn,
+        open_oobe_fn: oobe_handles.open_fn,
+        close_oobe_fn: oobe_handles.close_fn,
+        is_oobe_open_fn: oobe_handles.is_open_fn,
         set_locale_fn: wired.set_locale_fn,
         apply_hydrated_fn: wired.apply_hydrated_fn,
     }

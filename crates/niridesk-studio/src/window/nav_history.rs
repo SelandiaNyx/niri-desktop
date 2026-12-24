@@ -270,6 +270,9 @@ pub struct StudioShell {
     pub(super) can_go_forward_fn: Rc<dyn Fn() -> bool>,
     pub(super) history_len_fn: Rc<dyn Fn() -> usize>,
     pub(super) toggle_jump_fn: ToggleJumpFn,
+    pub(super) open_oobe_fn: Rc<dyn Fn(usize)>,
+    pub(super) close_oobe_fn: Rc<dyn Fn()>,
+    pub(super) is_oobe_open_fn: Rc<dyn Fn() -> bool>,
     pub(super) set_locale_fn: Rc<dyn Fn(UiLocale)>,
     pub(super) apply_hydrated_fn: Rc<dyn Fn(StudioInitialData)>,
 }
@@ -319,6 +322,21 @@ impl StudioShell {
 
     pub fn open_jump_bar(&self, query: Option<&str>) {
         (self.toggle_jump_fn)(query);
+    }
+
+    /// Open the first-run OOBE welcome wizard overlay at `step` (`0..=3`).
+    pub fn open_oobe_wizard(&self, step: usize) {
+        (self.open_oobe_fn)(step);
+    }
+
+    /// Close the OOBE welcome wizard overlay if visible.
+    pub fn close_oobe_wizard(&self) {
+        (self.close_oobe_fn)();
+    }
+
+    /// Return `true` while the OOBE welcome wizard overlay is visible.
+    pub fn is_oobe_open(&self) -> bool {
+        (self.is_oobe_open_fn)()
     }
 
     /// Immediately switch Studio's active `UiLocale`, re-render all 11 pages + navigation rail

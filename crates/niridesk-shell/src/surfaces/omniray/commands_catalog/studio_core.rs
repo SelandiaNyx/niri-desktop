@@ -45,7 +45,7 @@ pub(super) const STUDIO_SETTINGS_CORE: &[StudioSettingEntry] = &[
         title_en: "Beginner Readiness Checklist",
         subtitle_zh: "检查 AUR 助手、镜像源、Fcitx5 输入法、默认终端与过期软件包状态",
         subtitle_en: "Check AUR helper, mirrorlist, Fcitx5 IME, default terminal, and deprecated packages",
-        keywords: "home-onboarding onboarding readiness checklist beginner aur mirror fcitx5 terminal deprecated 新手引导 就绪检查",
+        keywords: "home-onboarding onboarding readiness checklist beginner aur mirror fcitx5 terminal deprecated welcome oobe 欢迎向导 新手引导 就绪检查",
     },
     StudioSettingEntry {
         tab: StudioTab::Home,
