@@ -379,6 +379,7 @@ impl DaemonApp {
                 // Stop & destroy any libmpv player when showing a static image (0 background threads!).
                 if let Some(mut mpv) = out.mpv.take() {
                     if let Some(ref rend) = out.renderer
+                        // SAFETY: `rend.egl_surface()` is a valid live `EGLSurface` owned by `out`.
                         && unsafe { self.egl.make_current(rend.egl_surface()) }.is_ok()
                     {
                         // SAFETY: EGL context is current.

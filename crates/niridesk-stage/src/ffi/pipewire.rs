@@ -543,6 +543,9 @@ unsafe extern "C" fn on_param_changed(data: *mut c_void, id: u32, param: *const 
     }
 }
 
+/// # Safety
+/// Invoked by PipeWire's real-time thread loop with `data` pointing to the pinned `CallbackState`
+/// while the stream and thread loop remain alive.
 unsafe extern "C" fn on_process(data: *mut c_void) {
     if data.is_null() {
         return;

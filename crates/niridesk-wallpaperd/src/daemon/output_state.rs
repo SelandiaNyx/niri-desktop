@@ -133,6 +133,7 @@ impl WaylandOutputState {
     pub(super) fn teardown(&mut self, egl: &mut EglState) {
         if let Some(mut mpv) = self.mpv.take() {
             if let Some(ref rend) = self.renderer
+                // SAFETY: `rend.egl_surface()` is a valid live `EGLSurface` owned by `self`.
                 && unsafe { egl.make_current(rend.egl_surface()) }.is_ok()
             {
                 // SAFETY: EGL context is current and matches the context that created `render_ctx`.

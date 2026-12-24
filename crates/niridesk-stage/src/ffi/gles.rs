@@ -105,6 +105,7 @@ pub const GL_CONDITION_SATISFIED: GLenum = 0x911C;
 pub const GL_WAIT_FAILED: GLenum = 0x911D;
 pub const GL_SYNC_FLUSH_COMMANDS_BIT: GLbitfield = 0x0000_0001;
 
+// SAFETY: Declarations match Khronos `GLES3/gl32.h` ABI on x86_64 Linux.
 unsafe extern "C" {
     // State & viewport
     pub fn glViewport(x: GLint, y: GLint, width: GLsizei, height: GLsizei);

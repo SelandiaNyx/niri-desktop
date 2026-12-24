@@ -18,6 +18,7 @@ pub struct GError {
     pub message: *mut c_char,
 }
 
+// SAFETY: Declarations match `gdk-pixbuf-2.0` and `gobject-2.0` C ABI on x86_64 Linux.
 unsafe extern "C" {
     pub fn gdk_pixbuf_new_from_file(
         filename: *const c_char,

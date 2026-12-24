@@ -54,6 +54,7 @@ pub struct wl_egl_window {
     _private: [u8; 0],
 }
 
+// SAFETY: Declarations match Khronos `EGL/egl.h` ABI on x86_64 Linux.
 unsafe extern "C" {
     pub fn eglGetPlatformDisplay(
         platform: EGLenum,

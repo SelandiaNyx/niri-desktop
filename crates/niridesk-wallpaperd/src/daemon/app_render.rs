@@ -181,6 +181,7 @@ impl DaemonApp {
             {
                 // Initialize mpv render context lazily if output configured after Load.
                 if !mpv.has_render_context()
+                    // SAFETY: `rend.egl_surface()` is a valid live `EGLSurface` owned by `out`.
                     && unsafe { self.egl.make_current(rend.egl_surface()) }.is_ok()
                 {
                     // SAFETY: EGL context is current.

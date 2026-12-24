@@ -20,6 +20,7 @@ use crate::glass::{
 };
 
 // Direct FFI to installed `/usr/lib/libpangocairo-1.0.so` (zero extra Rust crates needed).
+// SAFETY: Declarations match `/usr/include/pango-1.0/pango/pangocairo.h` ABI on x86_64 Linux.
 unsafe extern "C" {
     fn pango_cairo_create_layout(cr: *mut cairo::ffi::cairo_t) -> *mut pango::ffi::PangoLayout;
     fn pango_cairo_update_layout(cr: *mut cairo::ffi::cairo_t, layout: *mut pango::ffi::PangoLayout);

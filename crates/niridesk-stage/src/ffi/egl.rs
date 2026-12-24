@@ -110,6 +110,7 @@ pub type PfnEglQueryDisplayAttribEXT =
 pub type PfnEglQueryDeviceStringEXT =
     unsafe extern "C" fn(device: EGLDeviceEXT, name: EGLint) -> *const c_char;
 
+// SAFETY: Declarations match Khronos `EGL/egl.h` and `wayland-egl.h` ABI on x86_64 Linux.
 unsafe extern "C" {
     pub fn eglGetPlatformDisplay(
         platform: EGLenum,

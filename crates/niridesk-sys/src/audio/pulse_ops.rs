@@ -67,6 +67,8 @@ pub(crate) fn set_sink_volume_blocking(name: Option<&str>, percent: u16) -> Resu
     let (ch, _, _) = sess.sink_volume_meta(&target)?;
     let vol = make_cvolume(ch, percent);
     let target_c = cstring_checked(&target, "sink_name")?;
+    // SAFETY: `run_success_op` invokes this closure under `pa_threaded_mainloop_lock` with valid
+    // `c`, `cb`, `ud`; `target_c` is NUL-terminated and `vol` lives until the op finishes.
     sess.run_success_op("set_sink_volume", |c, cb, ud| unsafe {
         pa_context_set_sink_volume_by_name(c, target_c.as_ptr(), &vol, cb, ud)
     })
@@ -77,6 +79,8 @@ pub(crate) fn set_sink_mute_blocking(name: Option<&str>, muted: bool) -> Result<
     let target = sess.resolve_sink_name(name)?;
     let target_c = cstring_checked(&target, "sink_name")?;
     let m = c_int::from(muted);
+    // SAFETY: `run_success_op` invokes this closure under `pa_threaded_mainloop_lock` with valid
+    // `c`, `cb`, `ud`; `target_c` is a live NUL-terminated sink name.
     sess.run_success_op("set_sink_mute", |c, cb, ud| unsafe {
         pa_context_set_sink_mute_by_name(c, target_c.as_ptr(), m, cb, ud)
     })
@@ -88,6 +92,8 @@ pub(crate) fn toggle_default_sink_mute_blocking() -> Result<(), AudioError> {
     let (_, _, cur_muted) = sess.sink_volume_meta(&target)?;
     let target_c = cstring_checked(&target, "sink_name")?;
     let m = c_int::from(!cur_muted);
+    // SAFETY: `run_success_op` invokes this closure under `pa_threaded_mainloop_lock` with valid
+    // `c`, `cb`, `ud`; `target_c` is a live NUL-terminated sink name.
     sess.run_success_op("toggle_sink_mute", |c, cb, ud| unsafe {
         pa_context_set_sink_mute_by_name(c, target_c.as_ptr(), m, cb, ud)
     })
@@ -99,6 +105,8 @@ pub(crate) fn set_source_volume_blocking(name: Option<&str>, percent: u16) -> Re
     let (ch, _, _) = sess.source_volume_meta(&target)?;
     let vol = make_cvolume(ch, percent);
     let target_c = cstring_checked(&target, "source_name")?;
+    // SAFETY: `run_success_op` invokes this closure under `pa_threaded_mainloop_lock` with valid
+    // `c`, `cb`, `ud`; `target_c` is NUL-terminated and `vol` lives until the op finishes.
     sess.run_success_op("set_source_volume", |c, cb, ud| unsafe {
         pa_context_set_source_volume_by_name(c, target_c.as_ptr(), &vol, cb, ud)
     })
@@ -109,6 +117,8 @@ pub(crate) fn set_source_mute_blocking(name: Option<&str>, muted: bool) -> Resul
     let target = sess.resolve_source_name(name)?;
     let target_c = cstring_checked(&target, "source_name")?;
     let m = c_int::from(muted);
+    // SAFETY: `run_success_op` invokes this closure under `pa_threaded_mainloop_lock` with valid
+    // `c`, `cb`, `ud`; `target_c` is a live NUL-terminated source name.
     sess.run_success_op("set_source_mute", |c, cb, ud| unsafe {
         pa_context_set_source_mute_by_name(c, target_c.as_ptr(), m, cb, ud)
     })
@@ -120,6 +130,8 @@ pub(crate) fn toggle_default_source_mute_blocking() -> Result<(), AudioError> {
     let (_, _, cur_muted) = sess.source_volume_meta(&target)?;
     let target_c = cstring_checked(&target, "source_name")?;
     let m = c_int::from(!cur_muted);
+    // SAFETY: `run_success_op` invokes this closure under `pa_threaded_mainloop_lock` with valid
+    // `c`, `cb`, `ud`; `target_c` is a live NUL-terminated source name.
     sess.run_success_op("toggle_source_mute", |c, cb, ud| unsafe {
         pa_context_set_source_mute_by_name(c, target_c.as_ptr(), m, cb, ud)
     })
@@ -128,6 +140,8 @@ pub(crate) fn toggle_default_source_mute_blocking() -> Result<(), AudioError> {
 pub(crate) fn set_default_sink_blocking(sink_name: &str) -> Result<(), AudioError> {
     let sess = PulseSession::connect("NiriDesk")?;
     let name_c = cstring_checked(sink_name, "sink_name")?;
+    // SAFETY: `run_success_op` invokes this closure under `pa_threaded_mainloop_lock` with valid
+    // `c`, `cb`, `ud`; `name_c` is a live NUL-terminated sink name.
     sess.run_success_op("set_default_sink", |c, cb, ud| unsafe {
         pa_context_set_default_sink(c, name_c.as_ptr(), cb, ud)
     })
@@ -136,6 +150,8 @@ pub(crate) fn set_default_sink_blocking(sink_name: &str) -> Result<(), AudioErro
 pub(crate) fn set_default_source_blocking(source_name: &str) -> Result<(), AudioError> {
     let sess = PulseSession::connect("NiriDesk")?;
     let name_c = cstring_checked(source_name, "source_name")?;
+    // SAFETY: `run_success_op` invokes this closure under `pa_threaded_mainloop_lock` with valid
+    // `c`, `cb`, `ud`; `name_c` is a live NUL-terminated source name.
     sess.run_success_op("set_default_source", |c, cb, ud| unsafe {
         pa_context_set_default_source(c, name_c.as_ptr(), cb, ud)
     })
@@ -184,6 +200,8 @@ pub(crate) fn set_sink_input_volume_blocking(idx: u32, percent: u16) -> Result<(
 pub(crate) fn set_sink_input_mute_blocking(idx: u32, muted: bool) -> Result<(), AudioError> {
     let sess = PulseSession::connect("NiriDesk")?;
     let m = c_int::from(muted);
+    // SAFETY: `run_success_op` invokes this closure under `pa_threaded_mainloop_lock` with valid
+    // `c`, `cb`, `ud` for sink input `idx`.
     sess.run_success_op("set_sink_input_mute", |c, cb, ud| unsafe {
         pa_context_set_sink_input_mute(c, idx, m, cb, ud)
     })
@@ -192,6 +210,8 @@ pub(crate) fn set_sink_input_mute_blocking(idx: u32, muted: bool) -> Result<(), 
 pub(crate) fn move_sink_input_blocking(idx: u32, sink_name: &str) -> Result<(), AudioError> {
     let sess = PulseSession::connect("NiriDesk")?;
     let name_c = cstring_checked(sink_name, "sink_name")?;
+    // SAFETY: `run_success_op` invokes this closure under `pa_threaded_mainloop_lock` with valid
+    // `c`, `cb`, `ud`; `name_c` is a live NUL-terminated sink name.
     sess.run_success_op("move_sink_input", |c, cb, ud| unsafe {
         pa_context_move_sink_input_by_name(c, idx, name_c.as_ptr(), cb, ud)
     })
@@ -205,6 +225,8 @@ pub(crate) fn set_card_profile(card_name: &str, profile_name: &str) -> Result<()
     let sess = PulseSession::connect("NiriDesk")?;
     let card_c = cstring_checked(card_name, "card_name")?;
     let prof_c = cstring_checked(profile_name, "profile_name")?;
+    // SAFETY: `run_success_op` invokes this closure under `pa_threaded_mainloop_lock` with valid
+    // `c`, `cb`, `ud`; `card_c` and `prof_c` are live NUL-terminated C strings.
     sess.run_success_op("set_card_profile", |c, cb, ud| unsafe {
         pa_context_set_card_profile_by_name(c, card_c.as_ptr(), prof_c.as_ptr(), cb, ud)
     })

@@ -265,6 +265,7 @@ impl StageEglContext {
                 expected.render_node_path.display(),
                 gbm_probe.detail
             );
+            // SAFETY: `dpy` was initialized above and no context has been created or bound on it.
             unsafe {
                 let _ = eglTerminate(dpy);
             }
@@ -274,6 +275,7 @@ impl StageEglContext {
         let config = match choose_rgba8_es3_config(dpy) {
             Ok(cfg) => cfg,
             Err(err) => {
+                // SAFETY: `dpy` was initialized above and no context has been created or bound on it.
                 unsafe {
                     let _ = eglTerminate(dpy);
                 }
@@ -284,6 +286,7 @@ impl StageEglContext {
         let (ctx, gles_major, gles_minor) = match create_shared_gles_context(dpy, config) {
             Ok(tuple) => tuple,
             Err(err) => {
+                // SAFETY: `dpy` was initialized above and no context was successfully returned.
                 unsafe {
                     let _ = eglTerminate(dpy);
                 }
@@ -359,6 +362,7 @@ impl StageEglContext {
         }
         if egl_surface == EGL_NO_SURFACE {
             let err = egl_err();
+            // SAFETY: `egl_window` was created above and no EGLSurface references it.
             unsafe { wl_egl_window_destroy(egl_window) };
             return Err(format!("failed to create EGL window surface ({w}x{h}): 0x{err:x}"));
         }
@@ -405,6 +409,7 @@ impl StageEglContext {
 
         // Locked Constraint #4: strictly enforce swap interval 0 on every bind; pacing is driven
         // solely by per-surface `wl_surface::frame` callbacks.
+        // SAFETY: `self.core.dpy` is initialized and `surface.egl_surface` is current on this thread.
         if let Err(err) = unsafe { enforce_swap_interval_zero(self.core.dpy) } {
             return Err(format!("eglSwapInterval(0) failed: 0x{err:x}"));
         }

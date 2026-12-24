@@ -883,12 +883,17 @@ pub fn sync_gnome_desktop_portal_settings(theme: &ResolvedTheme) {
         ("accent-color", settings.accent_color),
         ("enable-animations", anim),
     ] {
-        let _ = std::process::Command::new("gsettings")
-            .args(["set", "org.gnome.desktop.interface", key, val])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+        let mut cmd = std::process::Command::new("gsettings");
+        cmd.args(["set", "org.gnome.desktop.interface", key, val]);
+        match super::atomic_io::run_command_status_bounded(
+            &mut cmd,
+            std::time::Duration::from_millis(1500),
+        ) {
+            super::atomic_io::BoundedCommandOutcome::NotFound
+            | super::atomic_io::BoundedCommandOutcome::TimedOut => break,
+            super::atomic_io::BoundedCommandOutcome::Exited(_)
+            | super::atomic_io::BoundedCommandOutcome::IoError => {}
+        }
     }
 }
 

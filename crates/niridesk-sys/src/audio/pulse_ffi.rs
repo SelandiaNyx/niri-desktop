@@ -252,6 +252,7 @@ pub type PaSinkInputInfoCb = extern "C" fn(
 pub type PaCardInfoCb =
     extern "C" fn(c: *mut PaContext, info: *const PaCardInfo, eol: c_int, userdata: *mut c_void);
 
+// SAFETY: Declarations match `/usr/include/pulse/*.h` ABI for `libpulse.so.0` on x86_64 Linux.
 unsafe extern "C" {
     pub fn pa_get_library_version() -> *const c_char;
 

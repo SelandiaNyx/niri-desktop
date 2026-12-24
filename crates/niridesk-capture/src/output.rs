@@ -109,6 +109,7 @@ pub fn default_screenshots_dir() -> PathBuf {
 /// Format local wall-clock timestamp `YYYYMMDD_HHMMSS` using thread-safe `libc::localtime_r`.
 pub fn format_local_timestamp(unix_secs: i64) -> String {
     let t = unix_secs as libc::time_t;
+    // SAFETY: `libc::tm` is a C plain-old-data struct where all-zero bits are valid before `localtime_r`.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     // SAFETY: `localtime_r` writes into our stack-allocated `tm` without using static buffers.
     let res = unsafe { libc::localtime_r(&t, &raw mut tm) };

@@ -59,6 +59,7 @@ pub const GL_DRAW_FRAMEBUFFER: GLenum = 0x8CA9;
 pub const GL_COLOR_ATTACHMENT0: GLenum = 0x8CE0;
 pub const GL_FRAMEBUFFER_COMPLETE: GLenum = 0x8CD5;
 
+// SAFETY: Declarations match Khronos `GLES3/gl32.h` ABI on x86_64 Linux.
 unsafe extern "C" {
     pub fn glViewport(x: GLint, y: GLint, width: GLsizei, height: GLsizei);
     pub fn glClearColor(red: GLfloat, green: GLfloat, blue: GLfloat, alpha: GLfloat);

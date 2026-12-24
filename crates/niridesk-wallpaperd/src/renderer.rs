@@ -119,7 +119,10 @@ struct SharedGlPrograms {
 }
 
 impl SharedGlPrograms {
-    /// Compile and link GLES 3.00 ES shaders. Caller must have `EglContext` current.
+    /// Compile and link GLES 3.00 ES shaders.
+    ///
+    /// # Safety
+    /// Caller must have a valid `EglContext` current on the calling thread.
     unsafe fn compile() -> Result<Self, RenderError> {
         // SAFETY: Caller guarantees active GLES context.
         unsafe {
@@ -163,6 +166,10 @@ impl SharedGlPrograms {
         }
     }
 
+    /// Delete all GL programs and the VAO owned by `self`.
+    ///
+    /// # Safety
+    /// Caller must have the owning `EglContext` current on the calling thread.
     unsafe fn destroy(&mut self) {
         // SAFETY: Caller guarantees active GLES context.
         unsafe {
@@ -182,6 +189,10 @@ impl SharedGlPrograms {
     }
 }
 
+/// Compile a single GLSL ES shader stage.
+///
+/// # Safety
+/// Caller must have a valid `EglContext` current on the calling thread.
 unsafe fn compile_shader(stage_type: gles::GLenum, stage: &'static str, src: &str) -> Result<GLuint, RenderError> {
     let c_src = CString::new(src).map_err(|_| RenderError::ShaderCompile {
         stage,
@@ -218,6 +229,10 @@ unsafe fn compile_shader(stage_type: gles::GLenum, stage: &'static str, src: &st
     }
 }
 
+/// Compile and link a GLSL ES program from vertex and fragment shader sources.
+///
+/// # Safety
+/// Caller must have a valid `EglContext` current on the calling thread.
 unsafe fn link_program(vs_src: &str, fs_src: &str) -> Result<GLuint, RenderError> {
     // SAFETY: Caller guarantees active GLES context.
     unsafe {
@@ -374,6 +389,7 @@ impl EglState {
             }
         };
         if !chosen || config.is_null() {
+            // SAFETY: `display` was initialized by `eglInitialize` above and is not current.
             unsafe { egl::eglTerminate(display) };
             return Err(egl_err("eglChooseConfig"));
         }
@@ -532,6 +548,10 @@ struct RenderTarget {
 }
 
 impl RenderTarget {
+    /// Create an offscreen RGBA8 framebuffer and backing texture.
+    ///
+    /// # Safety
+    /// Caller must have a valid `EglContext` current on the calling thread.
     unsafe fn create(width: i32, height: i32) -> Result<Self, RenderError> {
         let w = width.max(1);
         let h = height.max(1);
@@ -592,6 +612,10 @@ impl RenderTarget {
         }
     }
 
+    /// Reallocate the backing texture if `(width, height)` changed.
+    ///
+    /// # Safety
+    /// Caller must have the owning `EglContext` current on the calling thread.
     unsafe fn ensure_size(&mut self, width: i32, height: i32) -> Result<(), RenderError> {
         let w = width.max(1);
         let h = height.max(1);
@@ -619,6 +643,10 @@ impl RenderTarget {
         Ok(())
     }
 
+    /// Delete the offscreen FBO and backing texture owned by `self`.
+    ///
+    /// # Safety
+    /// Caller must have the owning `EglContext` current on the calling thread.
     unsafe fn destroy(&mut self) {
         // SAFETY: Caller guarantees active GLES context.
         unsafe {
@@ -692,6 +720,7 @@ impl OutputSurfaceRenderer {
             };
         }
         if egl_surface == egl::EGL_NO_SURFACE {
+            // SAFETY: `wl_egl_window` was created above and no EGLSurface references it.
             unsafe { egl::wl_egl_window_destroy(wl_egl_window) };
             return Err(egl_err("eglCreatePlatformWindowSurface"));
         }
@@ -743,6 +772,7 @@ impl OutputSurfaceRenderer {
         self.has_prev_frame = false;
         if let Some(mut prev) = self.prev_target.take()
             && self.egl_surface != egl::EGL_NO_SURFACE
+            // SAFETY: `self.egl_surface` is a valid live `EGLSurface` owned by `self`.
             && unsafe { egl.make_current(self.egl_surface) }.is_ok()
         {
             // SAFETY: Context is current; destroying owned offscreen FBO + texture.
@@ -818,6 +848,7 @@ impl OutputSurfaceRenderer {
     /// Clear any cached static image GPU texture (e.g., when switching to live video).
     pub fn clear_static_texture(&mut self, egl: &mut EglState) {
         if let Some(st) = self.static_texture.take()
+            // SAFETY: `self.egl_surface` is a valid live `EGLSurface` owned by `self`.
             && unsafe { egl.make_current(self.egl_surface) }.is_ok()
         {
             // SAFETY: Context is current; deleting owned texture.

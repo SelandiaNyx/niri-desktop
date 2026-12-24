@@ -32,6 +32,7 @@ use niridesk_wayland::{BlurRegionRect, SurfaceBlurEffect};
 // runtime GType check — zero `bindgen` required!
 // NOTE: `gdk_wayland_surface_force_next_commit` is `GDK_AVAILABLE_IN_4_18` and MUST NOT be
 // statically imported here, or binaries will fail dynamic linking on GTK 4.12–4.16 (e.g. Ubuntu 24.04).
+// SAFETY: Declarations match `libgtk-4.so` (`GDK_AVAILABLE_IN_4_4`) and `libgobject-2.0.so` ABI.
 unsafe extern "C" {
     fn g_type_check_instance_is_a(instance: *mut c_void, iface_type: glib::ffi::GType) -> i32;
     fn gdk_wayland_display_get_type() -> glib::ffi::GType;

@@ -330,14 +330,24 @@ pub(super) fn attach_dual_timezone_section(
     {
         let card_weak = tz_card.downgrade();
         let refresh = Rc::clone(&refresh_previews);
-        gtk4::glib::timeout_add_seconds_local(1, move || {
+        let timer_slot: Rc<RefCell<Option<gtk4::glib::SourceId>>> = Rc::new(RefCell::new(None));
+        let timer_cb = Rc::clone(&timer_slot);
+        let sid = gtk4::glib::timeout_add_seconds_local(1, move || {
             let Some(card) = card_weak.upgrade() else {
+                *timer_cb.borrow_mut() = None;
                 return gtk4::glib::ControlFlow::Break;
             };
             if card.is_mapped() {
                 refresh();
             }
             gtk4::glib::ControlFlow::Continue
+        });
+        *timer_slot.borrow_mut() = Some(sid);
+        let timer_destroy = Rc::clone(&timer_slot);
+        tz_card.connect_destroy(move |_| {
+            if let Some(id) = timer_destroy.borrow_mut().take() {
+                id.remove();
+            }
         });
     }
 

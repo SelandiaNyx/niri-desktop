@@ -19,9 +19,67 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
+
+/// Outcome of running a short-lived optional desktop helper via [`run_command_status_bounded`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BoundedCommandOutcome {
+    Exited(ExitStatus),
+    NotFound,
+    TimedOut,
+    IoError,
+}
+
+/// Spawn `cmd` with null stdio and wait up to `timeout` using adaptive polling; kills and reaps
+/// the child on expiry so hung external daemons (e.g. `dconf-service`) can never stall theme sync.
+pub(crate) fn run_command_status_bounded(
+    cmd: &mut Command,
+    timeout: Duration,
+) -> BoundedCommandOutcome {
+    let mut child = match cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return BoundedCommandOutcome::NotFound;
+        }
+        Err(_) => return BoundedCommandOutcome::IoError,
+    };
+
+    let deadline = Instant::now() + timeout;
+    let mut step_ms = 2_u64;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return BoundedCommandOutcome::Exited(status),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return BoundedCommandOutcome::TimedOut;
+                }
+                let rem = deadline.saturating_duration_since(now);
+                std::thread::sleep(Duration::from_millis(step_ms).min(rem));
+                step_ms = match step_ms {
+                    2 => 5,
+                    _ => 10,
+                };
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return BoundedCommandOutcome::IoError;
+            }
+        }
+    }
+}
 
 /// Monotonic per-process sequence ensuring concurrent theme writes never collide on `.tmp-*` paths.
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -368,5 +426,38 @@ mod tests {
         assert!(updated.contains("key=2"));
         assert!(!updated.contains("key=1"));
         assert!(updated.contains("user_opt=yes"));
+    }
+
+    #[test]
+    fn bounded_command_returns_not_found_for_missing_binary() {
+        let mut cmd = Command::new("niridesk-definitely-nonexistent-helper-xyz");
+        assert_eq!(
+            run_command_status_bounded(&mut cmd, Duration::from_millis(200)),
+            BoundedCommandOutcome::NotFound
+        );
+    }
+
+    #[test]
+    fn bounded_command_returns_exited_for_fast_true() {
+        let mut cmd = Command::new("true");
+        match run_command_status_bounded(&mut cmd, Duration::from_secs(2)) {
+            BoundedCommandOutcome::Exited(status) => assert!(status.success()),
+            other => panic!("expected Exited(success), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bounded_command_kills_and_times_out_slow_child() {
+        let start = Instant::now();
+        let mut cmd = Command::new("sleep");
+        cmd.arg("5");
+        assert_eq!(
+            run_command_status_bounded(&mut cmd, Duration::from_millis(50)),
+            BoundedCommandOutcome::TimedOut
+        );
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "timed-out child must be killed and reaped promptly"
+        );
     }
 }

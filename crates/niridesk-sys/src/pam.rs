@@ -66,6 +66,7 @@ pub struct pam_conv {
 }
 
 // Raw FFI against Linux-PAM 1.7.3 (`-lpam` via build.rs).
+// SAFETY: Declarations match `/usr/include/security/pam_appl.h` ABI on x86_64 Linux.
 unsafe extern "C" {
     pub fn pam_start(
         service_name: *const c_char,

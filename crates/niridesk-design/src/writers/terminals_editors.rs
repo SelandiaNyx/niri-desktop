@@ -13,8 +13,9 @@
 //!   (`mod.rs`), compositor/GTK/Qt styling (`niri_gtk_qt.rs`), or IM/media/monitors (`im_media_monitors.rs`).
 //! - **Symlink-safety & fault-isolation boundaries**: All `render_*` functions are pure and escape
 //!   untrusted font/preset identifiers against TOML/Lua/comment injection. `signal_nvim_theme_reload`
-//!   inspects `/proc` for current-UID `nvim` processes before spawning `pkill`, never triggers in
-//!   `cfg!(test)` or sandboxed paths, and silently degrades if `nvim` or `pkill` is unavailable.
+//!   inspects `/proc` for current-UID `nvim` processes and sends `SIGUSR1` directly in-process
+//!   via `libc::kill` (zero `pkill` subprocesses or threads), never triggers in `cfg!(test)` or
+//!   sandboxed paths, and silently degrades when no `nvim` is running.
 
 use std::fs;
 use std::path::Path;
@@ -575,17 +576,25 @@ fn current_uid() -> Option<u32> {
     fs::metadata("/proc/self").ok().map(|m| m.uid())
 }
 
-fn has_running_nvim_for_uid(uid: u32) -> bool {
+fn find_running_nvim_pids_for_uid(uid: u32) -> Vec<i32> {
     use std::os::unix::fs::MetadataExt;
     let Ok(entries) = fs::read_dir("/proc") else {
-        return false;
+        return Vec::new();
     };
+    let self_pid = std::process::id() as i32;
+    let mut pids = Vec::new();
     for entry in entries.flatten() {
         let fname = entry.file_name();
         let Some(pid_str) = fname.to_str() else {
             continue;
         };
         if pid_str.is_empty() || !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(pid) = pid_str.parse::<i32>() else {
+            continue;
+        };
+        if pid <= 1 || pid == self_pid {
             continue;
         }
         let Ok(meta) = entry.metadata() else {
@@ -597,10 +606,10 @@ fn has_running_nvim_for_uid(uid: u32) -> bool {
         if let Ok(comm) = fs::read_to_string(entry.path().join("comm"))
             && comm.trim() == "nvim"
         {
-            return true;
+            pids.push(pid);
         }
     }
-    false
+    pids
 }
 
 fn matches_live_nvim_palette_path(
@@ -621,29 +630,22 @@ pub(crate) fn is_live_nvim_palette_target(nvim_palette_path: &Path) -> bool {
     matches_live_nvim_palette_path(nvim_palette_path, live_user_config_home().as_deref())
 }
 
-/// Non-blockingly send `SIGUSR1` to running `nvim` processes owned by the current UID so they
-/// hot-reload `~/.config/nvim/lua/niridesk_palette.lua`.
+/// Send `SIGUSR1` directly in-process to running `nvim` processes owned by the current UID so
+/// they hot-reload `~/.config/nvim/lua/niridesk_palette.lua`.
 ///
-/// Inspects `/proc` first so zero subprocesses or threads are spawned when no `nvim` is running.
-/// Never fails if `nvim` is not running or `pkill` is unavailable.
+/// Inspects `/proc` directly and calls `libc::kill` with zero `pkill` subprocesses or spawned
+/// threads. Silently does nothing when no `nvim` session is running.
 pub fn signal_nvim_theme_reload() {
     let Some(uid) = current_uid() else {
         return;
     };
-    if !has_running_nvim_for_uid(uid) {
-        return;
+    for pid in find_running_nvim_pids_for_uid(uid) {
+        // SAFETY: `pid` was verified `> 1`, distinct from `std::process::id()`, owned by our
+        // effective UID, and matched `/proc/<pid>/comm == "nvim"`; `SIGUSR1` is a standard signal.
+        unsafe {
+            let _ = libc::kill(pid as libc::pid_t, libc::SIGUSR1);
+        }
     }
-    let uid_arg = uid.to_string();
-    let _ = std::thread::Builder::new()
-        .name("niridesk-nvim-sig".to_string())
-        .spawn(move || {
-            let _ = std::process::Command::new("pkill")
-                .args(["-USR1", "-u", &uid_arg, "-x", "nvim"])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
-        });
 }
 
 #[cfg(test)]
@@ -807,7 +809,11 @@ assert(adv.preset_id == "evil\"\\\n]]os.execute('pwn')\r\t\007\000", "adversaria
         }
 
         // Verify test safety guard & live-path matching helper.
-        assert!(current_uid().is_some());
+        let uid = current_uid().expect("current_uid must resolve");
+        let self_pid = std::process::id() as i32;
+        for pid in find_running_nvim_pids_for_uid(uid) {
+            assert!(pid > 1 && pid != self_pid, "invalid nvim target pid: {pid}");
+        }
         let live_cfg = Path::new("/home/testuser/.config");
         assert!(matches_live_nvim_palette_path(
             &live_cfg.join("nvim/lua/niridesk_palette.lua"),

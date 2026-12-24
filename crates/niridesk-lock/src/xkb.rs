@@ -71,6 +71,7 @@ struct xkb_rule_names {
     options: *const c_char,
 }
 
+// SAFETY: Declarations match `/usr/include/xkbcommon/xkbcommon.h` ABI on x86_64 Linux.
 unsafe extern "C" {
     fn xkb_context_new(flags: c_uint) -> *mut xkb_context;
     fn xkb_context_unref(context: *mut xkb_context);

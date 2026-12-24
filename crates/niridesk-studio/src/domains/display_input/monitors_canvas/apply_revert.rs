@@ -150,26 +150,37 @@ pub(super) fn show_10s_auto_revert_dialog(
 
     let resolved_flag = Rc::new(Cell::new(false));
     let remaining_secs = Rc::new(Cell::new(10_u8));
+    let timer_slot: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
 
     let do_revert: Rc<dyn Fn()> = {
         let flag = Rc::clone(&resolved_flag);
-        let overlay_c = overlay.clone();
-        let scrim_c = scrim.clone();
+        let timer_c = Rc::clone(&timer_slot);
+        let overlay_weak = overlay.downgrade();
+        let scrim_weak = scrim.downgrade();
         let rt_c = runtime.clone();
         let prev_c = previous;
         let mons_c = Rc::clone(&live_monitors);
-        let status_c = status_lbl.clone();
+        let status_weak = status_lbl.downgrade();
         let sync_c = Rc::clone(&sync_controls_ui);
         let active_c = Rc::clone(&active_revert_dialog);
-        let apply_c = apply_btn.clone();
+        let apply_weak = apply_btn.downgrade();
 
         Rc::new(move || {
             if flag.replace(true) {
                 return;
             }
-            overlay_c.remove_overlay(&scrim_c);
+            if let Some(sid) = timer_c.borrow_mut().take() {
+                sid.remove();
+            }
+            if let (Some(ov), Some(sc)) = (overlay_weak.upgrade(), scrim_weak.upgrade())
+                && sc.parent().is_some()
+            {
+                ov.remove_overlay(&sc);
+            }
             active_c.set(false);
-            apply_c.set_sensitive(false);
+            if let Some(btn) = apply_weak.upgrade() {
+                btn.set_sensitive(false);
+            }
             *mons_c.borrow_mut() = prev_c.clone();
             let ro_bg = rt_c.read_only_mode;
             let niri_bg = rt_c.niri.clone();
@@ -179,12 +190,14 @@ pub(super) fn show_10s_auto_revert_dialog(
                     tracing::warn!(%err, "failed dispatching reverted niri output configs");
                 }
             });
-            sync_c();
-            status_c.set_text(tr(
-                loc,
-                "已安全还原先前的显示器分辨率、缩放与刷新率设置。",
-                "Reverted safely to previous resolution, scale, and VRR settings.",
-            ));
+            if let Some(status_c) = status_weak.upgrade() {
+                sync_c();
+                status_c.set_text(tr(
+                    loc,
+                    "已安全还原先前的显示器分辨率、缩放与刷新率设置。",
+                    "Reverted safely to previous resolution, scale, and VRR settings.",
+                ));
+            }
         })
     };
 
@@ -194,7 +207,35 @@ pub(super) fn show_10s_auto_revert_dialog(
     }
 
     {
+        let key_ctrl = gtk4::EventControllerKey::new();
+        let rev = Rc::clone(&do_revert);
+        key_ctrl.connect_key_pressed(move |_, key, _, _| {
+            if key == gtk4::gdk::Key::Escape {
+                rev();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        scrim.add_controller(key_ctrl);
+    }
+
+    {
         let flag = Rc::clone(&resolved_flag);
+        let timer_c = Rc::clone(&timer_slot);
+        let rev = Rc::clone(&do_revert);
+        scrim.connect_destroy(move |_| {
+            if let Some(sid) = timer_c.borrow_mut().take() {
+                sid.remove();
+            }
+            if !flag.get() {
+                rev();
+            }
+        });
+    }
+
+    {
+        let flag = Rc::clone(&resolved_flag);
+        let timer_c = Rc::clone(&timer_slot);
         let overlay_c = overlay.clone();
         let scrim_c = scrim.clone();
         let rt_c = runtime.clone();
@@ -208,7 +249,12 @@ pub(super) fn show_10s_auto_revert_dialog(
             if flag.replace(true) {
                 return;
             }
-            overlay_c.remove_overlay(&scrim_c);
+            if let Some(sid) = timer_c.borrow_mut().take() {
+                sid.remove();
+            }
+            if scrim_c.parent().is_some() {
+                overlay_c.remove_overlay(&scrim_c);
+            }
             active_c.set(false);
             apply_c.set_sensitive(false);
 
@@ -254,24 +300,41 @@ pub(super) fn show_10s_auto_revert_dialog(
         });
     }
 
+    revert_btn.grab_focus();
+
     let flag_tick = Rc::clone(&resolved_flag);
     let secs_tick = Rc::clone(&remaining_secs);
     let rev_tick = Rc::clone(&do_revert);
-    glib::timeout_add_local(Duration::from_secs(1), move || {
+    let timer_tick = Rc::clone(&timer_slot);
+    let bar_weak = bar.downgrade();
+    let countdown_weak = countdown_lbl.downgrade();
+    let sid = glib::timeout_add_local(Duration::from_secs(1), move || {
         if flag_tick.get() {
+            *timer_tick.borrow_mut() = None;
             return glib::ControlFlow::Break;
         }
+        let (Some(bar_now), Some(lbl_now)) = (bar_weak.upgrade(), countdown_weak.upgrade()) else {
+            *timer_tick.borrow_mut() = None;
+            rev_tick();
+            return glib::ControlFlow::Break;
+        };
         let next = secs_tick.get().saturating_sub(1);
         secs_tick.set(next);
-        bar.set_fraction(f64::from(next) / 10.0);
-        countdown_lbl.set_text(&match loc {
+        bar_now.set_fraction(f64::from(next) / 10.0);
+        lbl_now.set_text(&match loc {
             UiLocale::ZhCn => format!("将在 {next} 秒后自动还原先前显示配置…"),
             UiLocale::EnUs => format!("Reverting automatically in {next} seconds..."),
         });
         if next == 0 {
+            *timer_tick.borrow_mut() = None;
             rev_tick();
             return glib::ControlFlow::Break;
         }
         glib::ControlFlow::Continue
     });
+    if resolved_flag.get() {
+        sid.remove();
+    } else {
+        *timer_slot.borrow_mut() = Some(sid);
+    }
 }

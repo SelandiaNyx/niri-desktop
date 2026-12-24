@@ -5,9 +5,9 @@
 //!   [`load_static_image_rgba`].
 //! - Decodes PNG via runtime `dlopen("libpng16.so.16")` simplified API (`png_image_*`), JPEG via
 //!   runtime `dlopen("libturbojpeg.so.0")` (`tjInitDecompress` / `tjDecompressHeader3` /
-//!   `tjDecompress2`), and WebP via runtime `dlopen("libwebp.so.7")` (`WebPDecodeRGBA` /
-//!   `WebPFree`), enforcing [`MAX_DECODED_PIXELS`] (64 MP) and [`MAX_COMPRESSED_FILE_BYTES`]
-//!   (128 MiB) against decompression bombs.
+//!   `tjDecompress2`), and WebP via runtime `dlopen("libwebp.so.7")` (`WebPGetInfo` /
+//!   `WebPDecodeRGBA` / `WebPFree`), enforcing [`MAX_DECODED_PIXELS`] (64 MP) and
+//!   [`MAX_COMPRESSED_FILE_BYTES`] (128 MiB) against decompression bombs BEFORE pixel allocation.
 //! - Synthesizes deterministic zero-I/O wallpaper textures via
 //!   [`generate_procedural_wallpaper_rgba`] for instant smoke testing or missing wallpaper fallback.
 //!
@@ -270,6 +270,8 @@ fn decode_png_file(path: &Path) -> Result<DecodedRgbaImage, String> {
     };
     if finish_ok == 0 || (img.warning_or_error & 0x03) > 1 {
         let msg = img.message_string();
+        // SAFETY: `img` was initialized by `png_image_begin_read_from_memory` and `free_img`
+        // releases any remaining libpng-owned opaque state safely even after `finish_read` error.
         unsafe { free_img(&mut img) };
         return Err(format!("libpng finish_read failed for '{}': {msg}", path.display()));
     }
@@ -464,29 +466,72 @@ pub fn decode_jpeg_rgba_via_turbojpeg(path: &Path) -> Result<DecodedRgbaImage, S
     })
 }
 
+struct WebpBufGuard {
+    ptr: *mut u8,
+    free_fn: unsafe extern "C" fn(*mut c_void),
+}
+
+impl Drop for WebpBufGuard {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            // SAFETY: `self.ptr` was allocated by `WebPDecodeRGBA` and has not been freed yet.
+            unsafe { (self.free_fn)(self.ptr.cast::<c_void>()) };
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}
+
 fn decode_webp_file(path: &Path) -> Result<DecodedRgbaImage, String> {
     let data = read_bounded_file(path)?;
     let lib = DynLib::open("libwebp.so.7")?;
     // SAFETY: Signatures match `/usr/include/webp/decode.h` and `/usr/include/webp/types.h`.
-    let (webp_decode_rgba, webp_free): (
+    let (webp_get_info, webp_decode_rgba, webp_free): (
+        unsafe extern "C" fn(*const u8, usize, *mut c_int, *mut c_int) -> c_int,
         unsafe extern "C" fn(*const u8, usize, *mut c_int, *mut c_int) -> *mut u8,
         unsafe extern "C" fn(*mut c_void),
     ) = unsafe {
         (
+            lib.symbol_fn("WebPGetInfo")?,
             lib.symbol_fn("WebPDecodeRGBA")?,
             lib.symbol_fn("WebPFree")?,
         )
     };
 
+    let mut info_w: c_int = 0;
+    let mut info_h: c_int = 0;
+    // SAFETY: `data` slice is valid for `data.len()` bytes; `info_w` and `info_h` are writable locals.
+    let info_ok = unsafe { webp_get_info(data.as_ptr(), data.len(), &mut info_w, &mut info_h) };
+    if info_ok == 0 || info_w <= 0 || info_h <= 0 {
+        return Err(format!(
+            "invalid WebP header or dimensions {info_w}x{info_h} in '{}'",
+            path.display()
+        ));
+    }
+    let header_pixels = (info_w as usize)
+        .checked_mul(info_h as usize)
+        .ok_or_else(|| "WebP header dimensions overflow".to_string())?;
+    if header_pixels > MAX_DECODED_PIXELS {
+        return Err(format!(
+            "WebP dimensions {info_w}x{info_h} exceed safety limit ({MAX_DECODED_PIXELS} pixels)"
+        ));
+    }
+    if header_pixels.checked_mul(4).is_none() {
+        return Err("WebP RGBA buffer size overflow".to_string());
+    }
+
     let mut w: c_int = 0;
     let mut h: c_int = 0;
-    // SAFETY: `data` slice is valid for `data.len()` bytes; `w` and `h` are writable.
+    // SAFETY: `data` slice is valid for `data.len()` bytes; `w` and `h` are writable locals,
+    // and header dimensions were pre-validated against `MAX_DECODED_PIXELS` above.
     let ptr = unsafe { webp_decode_rgba(data.as_ptr(), data.len(), &mut w, &mut h) };
     if ptr.is_null() {
         return Err(format!("libwebp WebPDecodeRGBA failed for '{}'", path.display()));
     }
+    let guard = WebpBufGuard {
+        ptr,
+        free_fn: webp_free,
+    };
     if w <= 0 || h <= 0 {
-        unsafe { webp_free(ptr.cast::<c_void>()) };
         return Err(format!("invalid decoded WebP dimensions {w}x{h}"));
     }
 
@@ -494,15 +539,16 @@ fn decode_webp_file(path: &Path) -> Result<DecodedRgbaImage, String> {
         .checked_mul(h as usize)
         .ok_or_else(|| "WebP dimensions overflow".to_string())?;
     if pixels > MAX_DECODED_PIXELS {
-        unsafe { webp_free(ptr.cast::<c_void>()) };
         return Err(format!(
             "WebP dimensions {w}x{h} exceed safety limit ({MAX_DECODED_PIXELS} pixels)"
         ));
     }
-    let byte_len = pixels * 4;
-    // SAFETY: `WebPDecodeRGBA` returns a valid `w * h * 4`-byte buffer freed with `WebPFree`.
-    let rgba = unsafe { std::slice::from_raw_parts(ptr, byte_len) }.to_vec();
-    unsafe { webp_free(ptr.cast::<c_void>()) };
+    let byte_len = pixels
+        .checked_mul(4)
+        .ok_or_else(|| "WebP RGBA buffer size overflow".to_string())?;
+    // SAFETY: `WebPDecodeRGBA` returns a valid `w * h * 4`-byte buffer freed by `guard`'s Drop.
+    let rgba = unsafe { std::slice::from_raw_parts(guard.ptr, byte_len) }.to_vec();
+    drop(guard);
 
     Ok(DecodedRgbaImage {
         width: w as u32,
@@ -711,15 +757,16 @@ mod tests {
     #[test]
     fn decodes_real_jpeg_fixture_via_libturbojpeg() {
         let lib = DynLib::open("libturbojpeg.so.0").expect("libturbojpeg.so.0 must be installed");
+        // SAFETY: Signatures match `/usr/include/turbojpeg.h` on x86_64 Linux.
         let (init_cmp, cmp2, tj_free, destroy): (TjInitFn, TjCompress2Fn, TjFreeFn, TjDestroyFn) =
             unsafe {
-            (
-                lib.symbol_fn("tjInitCompress").unwrap(),
-                lib.symbol_fn("tjCompress2").unwrap(),
-                lib.symbol_fn("tjFree").unwrap(),
-                lib.symbol_fn("tjDestroy").unwrap(),
-            )
-        };
+                (
+                    lib.symbol_fn("tjInitCompress").unwrap(),
+                    lib.symbol_fn("tjCompress2").unwrap(),
+                    lib.symbol_fn("tjFree").unwrap(),
+                    lib.symbol_fn("tjDestroy").unwrap(),
+                )
+            };
 
         let src: [u8; 16] = [
             220, 40, 40, 255, // top-left red
@@ -727,6 +774,7 @@ mod tests {
             40, 60, 220, 255, // bottom-left blue
             220, 220, 220, 255, // bottom-right white
         ];
+        // SAFETY: `tjInitCompress` takes no arguments and returns NULL on failure.
         let handle = unsafe { init_cmp() };
         assert!(!handle.is_null());
         let guard = TjHandleGuard {
@@ -735,6 +783,7 @@ mod tests {
         };
         let mut jpeg_ptr: *mut c_uchar = std::ptr::null_mut();
         let mut jpeg_size: c_ulong = 0;
+        // SAFETY: `src` is a valid 2x2 tightly packed RGBA8 buffer (pitch=8); output pointers are locals.
         let rc = unsafe {
             cmp2(
                 guard.handle,
@@ -752,7 +801,9 @@ mod tests {
         };
         assert_eq!(rc, 0);
         assert!(!jpeg_ptr.is_null() && jpeg_size > 0);
+        // SAFETY: `tjCompress2` allocated `jpeg_size` bytes in `jpeg_ptr` freed by `tjFree`.
         let jpeg_bytes = unsafe { std::slice::from_raw_parts(jpeg_ptr, jpeg_size as usize) }.to_vec();
+        // SAFETY: `jpeg_ptr` was allocated by `tjCompress2` and is no longer referenced.
         unsafe { tj_free(jpeg_ptr) };
         drop(guard);
 
@@ -779,5 +830,37 @@ mod tests {
                 assert!(diff <= 20, "channel {ch} mismatch: got={got:?} want={want:?}");
             }
         }
+    }
+
+    #[test]
+    fn rejects_oversized_webp_header_before_decoding() {
+        // Minimal 30-byte RIFF/WEBP/VP8X container advertising 16384x16384 (256 MP > 64 MP cap).
+        let mut webp = Vec::with_capacity(30);
+        webp.extend_from_slice(b"RIFF");
+        webp.extend_from_slice(&22u32.to_le_bytes());
+        webp.extend_from_slice(b"WEBP");
+        webp.extend_from_slice(b"VP8X");
+        webp.extend_from_slice(&10u32.to_le_bytes());
+        webp.extend_from_slice(&[0u8; 4]); // flags
+        webp.extend_from_slice(&[0xFF, 0x3F, 0x00]); // canvas width - 1 = 16383
+        webp.extend_from_slice(&[0xFF, 0x3F, 0x00]); // canvas height - 1 = 16383
+        assert_eq!(webp.len(), 30);
+
+        let tmp_path = std::env::temp_dir().join(format!(
+            "niridesk-stage-webp-bomb-{}-{}.webp",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&tmp_path, &webp).expect("write synthetic oversized webp header");
+        let err = decode_image_file(&tmp_path)
+            .expect_err("16384x16384 WebP header must be rejected before decoding");
+        let _ = std::fs::remove_file(&tmp_path);
+        assert!(
+            err.contains("exceed safety limit"),
+            "unexpected error for oversized WebP header: {err}"
+        );
     }
 }

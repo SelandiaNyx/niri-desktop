@@ -171,6 +171,7 @@ pub struct mpv_render_frame_info {
 pub type mpv_wakeup_cb = Option<unsafe extern "C" fn(d: *mut c_void)>;
 pub type mpv_render_update_fn = Option<unsafe extern "C" fn(cb_ctx: *mut c_void)>;
 
+// SAFETY: Declarations match `/usr/include/mpv/{client,render,render_gl}.h` ABI on x86_64 Linux.
 unsafe extern "C" {
     pub fn mpv_client_api_version() -> c_ulong;
     pub fn mpv_error_string(error: c_int) -> *const c_char;
