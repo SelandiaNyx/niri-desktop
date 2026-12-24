@@ -1,7 +1,7 @@
 //! Backup creation/pruning, Polkit staging files, and `/etc` path safety guards for `config_manager`.
 //!
 //! - **Managed paths**: `$XDG_STATE_HOME/niridesk/config-backups/<spec_id>/` and `0o700` staged Polkit temp files.
-//! - **Explicitly does NOT touch**: Config catalog definitions (`catalog.rs`) or syntax parsers (`validators.rs`).
+//! - **Explicitly does NOT touch**: Config catalog definitions (`catalog.rs`) or syntax parsers (`validators/`).
 //! - **Safety invariants**: Rejects symlinked private dirs, symlinked targets, and sensitive auth paths.
 
 use std::fs;

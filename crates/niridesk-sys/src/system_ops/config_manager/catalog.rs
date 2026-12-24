@@ -2,7 +2,7 @@
 //!
 //! - **Managed scope**: Discovers Niri modular KDL files, XDG desktop dotfiles, isolated NiriDesk
 //!   drop-ins, and safe `/etc` system configs without hardcoding host-specific hardware paths.
-//! - **Explicitly does NOT touch**: File validation (`validators.rs`), backups (`backups.rs`), or writes (`mod.rs`).
+//! - **Explicitly does NOT touch**: File validation (`validators/`), backups (`backups.rs`), or writes (`mod.rs`).
 
 use std::collections::HashSet;
 use std::fs;
