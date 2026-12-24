@@ -79,7 +79,13 @@ pub(super) fn retire_existing_popover(slot: &ActiveRailPopoverSlot) {
             old_win.set_keyboard_mode(KeyboardMode::None);
         }
         old.popdown();
-        old.unparent();
+        // Defer `unparent()` out of synchronous hide/crossing dispatch to prevent GTK4
+        // `GDK_IS_SURFACE` assertions on closing layer-shell popovers (GTK issue #5844).
+        glib::idle_add_local_once(move || {
+            if old.parent().is_some() && !old.is_visible() {
+                old.unparent();
+            }
+        });
     }
 }
 
@@ -106,7 +112,12 @@ pub(super) fn present_rail_popover(
                 win_cleanup.set_keyboard_mode(KeyboardMode::None);
             }
         }
-        pop.unparent();
+        let pop_unparent = pop.clone();
+        glib::idle_add_local_once(move || {
+            if pop_unparent.parent().is_some() && !pop_unparent.is_visible() {
+                pop_unparent.unparent();
+            }
+        });
     });
     *slot.borrow_mut() = Some((popover.clone(), rail_window.clone()));
     if gtk4_layer_shell::is_supported() && rail_window.keyboard_mode() != KeyboardMode::OnDemand {

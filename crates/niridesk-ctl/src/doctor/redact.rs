@@ -193,11 +193,21 @@ fn redact_home_paths(text: &str, home_dir: Option<&str>) -> (String, usize) {
     (s, count)
 }
 
+#[derive(Clone, Copy)]
+enum RedactValueSpan {
+    /// Stops at whitespace or structural punctuation (tokens, passwords, serials).
+    Token,
+    /// Allows spaces but stops at field separators `,`, `;`, `)`, `]`, `}`, CR/LF (SSIDs).
+    Field,
+    /// Scrubs through CR/LF end-of-line (HTTP Authorization, Cookie, Set-Cookie, API headers).
+    Line,
+}
+
 fn redact_labeled_values(
     text: &str,
     labels: &[&str],
     replacement: &str,
-    stop_on_whitespace: bool,
+    span: RedactValueSpan,
 ) -> (String, usize) {
     let lower = text.to_ascii_lowercase();
     let bytes = text.as_bytes();
@@ -241,17 +251,35 @@ fn redact_labeled_values(
             text[inner..]
                 .find('"')
                 .map_or(text.len(), |p| inner + p + 1)
-        } else if stop_on_whitespace {
-            let len = bytes[val_idx..]
-                .iter()
-                .take_while(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b',' | b';' | b')' | b']' | b'}' | b'"' | b'\''))
-                .count();
-            val_idx + len
         } else {
-            let len = bytes[val_idx..]
-                .iter()
-                .take_while(|b| !matches!(b, b'\r' | b'\n' | b',' | b';' | b')' | b']' | b'}'))
-                .count();
+            let len = match span {
+                RedactValueSpan::Token => bytes[val_idx..]
+                    .iter()
+                    .take_while(|b| {
+                        !matches!(
+                            b,
+                            b' ' | b'\t'
+                                | b'\r'
+                                | b'\n'
+                                | b','
+                                | b';'
+                                | b')'
+                                | b']'
+                                | b'}'
+                                | b'"'
+                                | b'\''
+                        )
+                    })
+                    .count(),
+                RedactValueSpan::Field => bytes[val_idx..]
+                    .iter()
+                    .take_while(|b| !matches!(b, b'\r' | b'\n' | b',' | b';' | b')' | b']' | b'}'))
+                    .count(),
+                RedactValueSpan::Line => bytes[val_idx..]
+                    .iter()
+                    .take_while(|b| !matches!(b, b'\r' | b'\n'))
+                    .count(),
+            };
             val_idx + len
         };
         if val_end > val_idx {
@@ -501,9 +529,16 @@ pub fn redact_text(raw: &str, ctx: &RedactionContext) -> (String, usize) {
     total += c;
     let (s, c) = redact_labeled_values(
         &s,
-        &["authorization:", "cookie:", "set-cookie:"],
+        &[
+            "authorization:",
+            "proxy-authorization:",
+            "cookie:",
+            "set-cookie:",
+            "x-api-key:",
+            "x-auth-token:",
+        ],
         "<redacted-secret>",
-        false,
+        RedactValueSpan::Line,
     );
     total += c;
     let (s, c) = redact_labeled_values(
@@ -522,18 +557,23 @@ pub fn redact_text(raw: &str, ctx: &RedactionContext) -> (String, usize) {
             "token:",
         ],
         "<redacted-secret>",
-        true,
+        RedactValueSpan::Token,
     );
     total += c;
     let (s, c) = redact_known_token_prefixes(&s);
     total += c;
-    let (s, c) = redact_labeled_values(&s, &["ssid=", "essid=", "ssid:"], "<redacted-ssid>", false);
+    let (s, c) = redact_labeled_values(
+        &s,
+        &["ssid=", "essid=", "ssid:"],
+        "<redacted-ssid>",
+        RedactValueSpan::Field,
+    );
     total += c;
     let (s, c) = redact_labeled_values(
         &s,
         &["serial=", "serial:", "s/n:", "machine-id=", "product_uuid="],
         "<redacted-id>",
-        true,
+        RedactValueSpan::Token,
     );
     total += c;
     let (s, c) = redact_mac_addresses(&s);
@@ -564,9 +604,24 @@ pub fn audit_no_pii_leaks(text: &str, ctx: &RedactionContext) -> Result<(), Vec<
             leaks.push(format!("secret token prefix '{marker}' survived redaction"));
         }
     }
-    let (_, bearer_hits) = redact_labeled_values(text, &["bearer "], "<redacted-secret>", true);
+    let (_, bearer_hits) =
+        redact_labeled_values(text, &["bearer "], "<redacted-secret>", RedactValueSpan::Token);
     if bearer_hits > 0 {
         leaks.push("unredacted Bearer token survived redaction".to_string());
+    }
+    let (_, header_hits) = redact_labeled_values(
+        text,
+        &[
+            "authorization:",
+            "proxy-authorization:",
+            "cookie:",
+            "set-cookie:",
+        ],
+        "<redacted-secret>",
+        RedactValueSpan::Line,
+    );
+    if header_hits > 0 {
+        leaks.push("unredacted sensitive HTTP header survived redaction".to_string());
     }
     if leaks.is_empty() {
         Ok(())

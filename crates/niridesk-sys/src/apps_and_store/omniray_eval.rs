@@ -70,7 +70,12 @@ pub fn eval_omni_expression(input: &str) -> Option<OmniEvalResult> {
         });
     }
 
-    // 3. Zero-network timestamps & world clock (`1735000000 to date`, `now in tokyo`, `2025-01-01 to epoch`)
+    // 3. Offline developer & sysadmin toolkit (`chmod`, CIDR, Base64, URL encode/decode, SHA-256, UUID v4)
+    if let Some(dev_res) = super::omniray_dev::try_eval_dev_tool(trimmed) {
+        return Some(dev_res);
+    }
+
+    // 4. Zero-network timestamps & world clock (`1735000000 to date`, `now in tokyo`, `2025-01-01 to epoch`)
     if let Some(ts_res) = try_eval_datetime(trimmed) {
         return Some(ts_res);
     }

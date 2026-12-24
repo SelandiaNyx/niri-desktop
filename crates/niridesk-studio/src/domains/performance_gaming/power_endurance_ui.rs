@@ -12,7 +12,8 @@
 //!   `coord.spawn_scoped(async move { tokio::task::spawn_blocking(...).await })`; dynamic hardware
 //!   labels carry `.nd-user-content`.
 
-use std::rc::Rc;
+use std::cell::RefCell;
+use std::rc::{Rc, Weak};
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
@@ -99,10 +100,22 @@ pub(in crate::domains::performance_gaming) fn build_power_endurance_card(
             None,
         ),
     ];
+    let status_lbl = gtk4::Label::new(Some(""));
+    status_lbl.add_css_class("nd-caption");
+    status_lbl.set_halign(gtk4::Align::Start);
+    status_lbl.set_xalign(0.0);
+    status_lbl.set_wrap(true);
+
+    // Weak slot allows Polkit callbacks to re-probe live sysfs state without an Rc cycle.
+    type RefreshSlot = Rc<RefCell<Option<Weak<dyn Fn()>>>>;
+    let refresh_slot: RefreshSlot = Rc::new(RefCell::new(None));
+
     let preset_seg = {
         let rt = runtime.clone();
         let cd = coord.clone();
         let card_parent = card.clone();
+        let lbl_c = status_lbl.clone();
+        let ref_slot = Rc::clone(&refresh_slot);
         let ro = runtime.read_only_mode;
         build_segmented(&preset_opts, PowerSavingPreset::Balanced, move |preset| {
             if ro {
@@ -110,6 +123,8 @@ pub(in crate::domains::performance_gaming) fn build_power_endurance_card(
             }
             let rt_ok = rt.clone();
             let cd_ok = cd.clone();
+            let lbl_ok = lbl_c.clone();
+            let slot_ok = Rc::clone(&ref_slot);
             confirm_suggested(
                 Some(&card_parent),
                 tr(loc, "应用系统节能策略？", "Apply Power-Saving Policy?"),
@@ -129,9 +144,23 @@ pub(in crate::domains::performance_gaming) fn build_power_endurance_card(
                             })
                             .await
                         },
-                        move |res| {
-                            if let Ok(Err(err)) = res {
-                                let _msg = format_polkit_err(
+                        move |res| match res {
+                            Ok(Ok(_)) => {
+                                lbl_ok.set_text(tr(
+                                    loc,
+                                    "已写入并应用系统节能策略",
+                                    "Power-saving policy written and applied",
+                                ));
+                                if let Some(refresh_fn) = slot_ok
+                                    .borrow()
+                                    .as_ref()
+                                    .and_then(Weak::upgrade)
+                                {
+                                    refresh_fn();
+                                }
+                            }
+                            Ok(Err(err)) => {
+                                let msg = format_polkit_err(
                                     &err,
                                     "已取消授权",
                                     "Authorization cancelled",
@@ -139,6 +168,14 @@ pub(in crate::domains::performance_gaming) fn build_power_endurance_card(
                                     "Apply failed",
                                     loc,
                                 );
+                                lbl_ok.set_text(&msg);
+                            }
+                            Err(_) => {
+                                lbl_ok.set_text(tr(
+                                    loc,
+                                    "后台任务异常中止",
+                                    "Background task aborted",
+                                ));
                             }
                         },
                     );
@@ -161,6 +198,7 @@ pub(in crate::domains::performance_gaming) fn build_power_endurance_card(
 
     body.append(&summary_list);
     body.append(&policy_list);
+    body.append(&status_lbl);
     body.append(&details_disc);
 
     let do_refresh: Rc<dyn Fn()> = {
@@ -170,6 +208,8 @@ pub(in crate::domains::performance_gaming) fn build_power_endurance_card(
         let det_l = details_list.clone();
         let prof_row = profile_row.root.clone();
         let prof_ctrl = profile_controls.clone();
+        let lbl_r = status_lbl.clone();
+        let slot_r = Rc::clone(&refresh_slot);
         let ro = runtime.read_only_mode;
         Rc::new(move || {
             let rt_bg = rt.clone();
@@ -178,6 +218,8 @@ pub(in crate::domains::performance_gaming) fn build_power_endurance_card(
             let det_d = det_l.clone();
             let pr_d = prof_row.clone();
             let pc_d = prof_ctrl.clone();
+            let lbl_d = lbl_r.clone();
+            let slot_d = Rc::clone(&slot_r);
             cd.spawn_scoped(
                 &rt,
                 async move { tokio::task::spawn_blocking(probe_power_endurance).await },
@@ -260,8 +302,12 @@ pub(in crate::domains::performance_gaming) fn build_power_endurance_card(
                             let ch = choice.clone();
                             let rt_p = rt_bg.clone();
                             let cd_p = cd_bg.clone();
+                            let lbl_p = lbl_d.clone();
+                            let slot_p = Rc::clone(&slot_d);
                             btn.connect_clicked(move |_| {
                                 let c = ch.clone();
+                                let lbl_cb = lbl_p.clone();
+                                let slot_cb = Rc::clone(&slot_p);
                                 cd_p.spawn_scoped(
                                     &rt_p,
                                     async move {
@@ -270,7 +316,40 @@ pub(in crate::domains::performance_gaming) fn build_power_endurance_card(
                                         })
                                         .await
                                     },
-                                    |_| {},
+                                    move |res| match res {
+                                        Ok(Ok(())) => {
+                                            lbl_cb.set_text(tr(
+                                                loc,
+                                                "已切换 ACPI 平台性能档位",
+                                                "ACPI platform profile updated",
+                                            ));
+                                            if let Some(refresh_fn) = slot_cb
+                                                .borrow()
+                                                .as_ref()
+                                                .and_then(Weak::upgrade)
+                                            {
+                                                refresh_fn();
+                                            }
+                                        }
+                                        Ok(Err(err)) => {
+                                            let msg = format_polkit_err(
+                                                &err,
+                                                "已取消授权",
+                                                "Authorization cancelled",
+                                                "切换失败",
+                                                "Switch failed",
+                                                loc,
+                                            );
+                                            lbl_cb.set_text(&msg);
+                                        }
+                                        Err(_) => {
+                                            lbl_cb.set_text(tr(
+                                                loc,
+                                                "后台任务异常中止",
+                                                "Background task aborted",
+                                            ));
+                                        }
+                                    },
                                 );
                             });
                             pc_d.append(&btn);
@@ -326,6 +405,7 @@ pub(in crate::domains::performance_gaming) fn build_power_endurance_card(
         })
     };
 
+    *refresh_slot.borrow_mut() = Some(Rc::downgrade(&do_refresh));
     {
         let r = Rc::clone(&do_refresh);
         refresh_btn.connect_clicked(move |_| r());

@@ -428,7 +428,9 @@ impl ShellCoordinator {
             }
             win.set_visible(false);
             win.set_opacity(1.0);
-            win.set_can_target(true);
+            // Leave `can_target` false while unmapped; `present_layer_surface` unconditionally
+            // restores `win.set_can_target(true)` before re-mapping so GTK4 never synthesizes
+            // crossing events against a detached/null `GdkSurface` (`GDK_IS_SURFACE`).
             let mut guard = strong.borrow_mut();
             if guard.pending_unmaps.get(key).copied() == Some(seq) {
                 guard.pending_unmaps.remove(key);

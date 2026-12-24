@@ -185,6 +185,38 @@ keep pci=0000:03:00.0 usb=1532:00c5 kernel=6.14.2 ver=0.2.0 time=12:34:56
     assert!(audit_no_pii_leaks("leaked /home/aliceuser/x", &ctx).is_err());
     assert!(audit_no_pii_leaks("leaked ghp_1234567890", &ctx).is_err());
     assert!(audit_no_pii_leaks("Authorization: Bearer rawsecret", &ctx).is_err());
+    assert!(audit_no_pii_leaks("Cookie: session_id=abc123; csrftoken=xyz789", &ctx).is_err());
+}
+
+#[test]
+fn redact_text_scrubs_multi_cookie_and_full_sensitive_headers() {
+    let ctx = sample_ctx();
+    let sample = "\
+Cookie: session_id=abc123; csrftoken=xyz789; theme=dark
+Set-Cookie: sid=secret999; Path=/; HttpOnly
+Proxy-Authorization: Basic dXNlcjpwYXNz
+X-Api-Key: secret_val_42
+X-Auth-Token: token_val_99
+";
+    let (redacted, count) = redact_text(sample, &ctx);
+    assert!(count >= 5, "expected >= 5 header redactions, got {count}");
+    for leaked in [
+        "abc123",
+        "csrftoken",
+        "xyz789",
+        "theme=dark",
+        "secret999",
+        "HttpOnly",
+        "dXNlcjpwYXNz",
+        "secret_val_42",
+        "token_val_99",
+    ] {
+        assert!(
+            !redacted.contains(leaked),
+            "sensitive header segment '{leaked}' leaked in:\n{redacted}"
+        );
+    }
+    assert!(audit_no_pii_leaks(&redacted, &ctx).is_ok());
 }
 
 #[test]

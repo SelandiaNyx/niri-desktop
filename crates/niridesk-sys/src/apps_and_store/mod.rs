@@ -15,6 +15,8 @@
 //!   detached process spawner.
 //! - `omniray_colors`: CSS color literal/function parser (`#RGB`/`#RRGGBB`/`#RRGGBBAA`, `rgb()`,
 //!   `rgba()`, `hsl()`, `hsla()`) and pure-Rust sRGB <-> HSL / OKLab -> OKLCH perceptual converter.
+//! - `omniray_dev`: Pure-Rust offline developer/sysadmin utilities (`chmod`, IPv4 CIDR, Base64,
+//!   RFC 3986 URL encode/decode, SHA-256, and CSPRNG UUID v4).
 //! - `omniray_emoji`: Compact `&'static` `.rodata` bilingual (`zh_CN` + `en_US`) emoji, arrow,
 //!   math/UI glyph, and kaomoji picker table.
 //! - `omniray_eval`: Omni-Ray calculator entry point, base (`hex`/`bin`/`oct`/`dec`), zero-network
@@ -34,6 +36,7 @@ pub mod desktop_scanner;
 pub mod frecency_rank;
 pub mod launch_spec;
 pub mod omniray_colors;
+pub mod omniray_dev;
 pub mod omniray_emoji;
 pub mod omniray_eval;
 pub mod omniray_snippets;

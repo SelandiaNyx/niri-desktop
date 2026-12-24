@@ -5,6 +5,19 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Security Redaction, GTK Surface Lifecycle, Studio UX & Omni-Ray Dev Toolkit (Track 3 — Sub-Wave I1)
+- **Zero-PII full-header redaction (`niridesk-ctl/src/doctor/{redact,tests}.rs`)**:
+  - Upgraded `redact_labeled_values` to 3-tier `RedactValueSpan::{Token, Field, Line}` so `Authorization:`, `Proxy-Authorization:`, `Cookie:`, `Set-Cookie:`, `X-Api-Key:`, and `X-Auth-Token:` scrub cleanly to CR/LF (never halting at `;` in multi-cookie headers); extended fail-closed `audit_no_pii_leaks` and added unit test coverage.
+- **`niridesk-shell` GTK4 surface lifecycle hardening**:
+  - Removed unmapped `win.set_can_target(true)` immediately after `win.set_visible(false)` in `daemon/surfaces_lifecycle.rs` (`present_layer_surface` unconditionally restores it before re-mapping).
+  - Deferred `Popover::unparent()` via `glib::idle_add_local_once` in `surfaces/rail/mod.rs` (`retire_existing_popover` and `connect_closed`) to avoid mutating the widget tree mid-crossing-synthesis (GTK #5844).
+- **Studio Accessibility & Power/Endurance UX + zero-cycle hardening**:
+  - `accessibility_ui.rs`: switched switch captures in `apply_state` to `glib::WeakRef`, cleared `opacity_override` when disabling high contrast, mirrored preset target values immediately to `cursor_seg`/`scale_seg`/`hc_sw`/`rm_sw`, and surfaced `None`/`Err`/abort restore feedback.
+  - `power_endurance_ui.rs`: added `.nd-caption` status label and cycle-free `Weak<dyn Fn()>` refresh slot so Polkit preset & ACPI `platform_profile` actions report success/errors and re-probe live sysfs state cleanly.
+- **Omni-Ray pure-Rust offline dev toolkit (`niridesk-sys/src/apps_and_store/omniray_dev.rs`)**:
+  - Zero new Cargo crates (uses std + workspace `base64` + `ring`): POSIX `chmod` octal <-> symbolic converter (incl. setuid/setgid/sticky), IPv4 CIDR subnet calculator (incl. `/32`, `/31` RFC 3021, `/0`), Base64 encode/decode, strict RFC 3986 URL percent encode/decode, SHA-256 digest, and CSPRNG UUID v4. Hooked into `omniray_eval.rs` and `apps_and_store/mod.rs`.
+- **Verified**: `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings), `./check.sh --config && ./check.sh --tests` exit 0 (**`SUITES=39 TOTAL_PASSED=1042 TOTAL_FAILED=0 TOTAL_IGNORED=0`**), **8/8 `--self-test` green** (`niridesk-studio`: `max_domain_min_w=706 <= 728`, `widgets=22,891`, `zh/en=11,616`, `jump_cards_audited=110`), and 160 Hz isolated headless Chaos Monkey (`--ephemeral` + `NIRIDESK_PRIVATE_PROBE=1`, `rounds=1`): **`MONKEY_RC=0`**, `"passed": true`, `1,420 ops`, `6.677 s`, `p50=0.198 ms`, `p95=7.746 ms`, `p99=12.042 ms`, `max=30.969 ms < 50 ms`, `RSS delta=+7,056 KiB`, `FD delta=+0`, `0` Niri warnings (truthfully noted: 1 pair of `GDK_IS_SURFACE` critical assertions still occurred once in `SHELL_LOG` at `20:43:49.337` during teardown — retained for a future Track 3 deep pointer/unrealize trace).
+
 ### Phase 2 Modularization (Track 1 — Sub-Wave M2)
 - **Decomposed 5 top `>1,660`-line `niridesk-sys` monoliths verbatim into 31 cohesive submodules** (8,731 LoC flat → 9,204 LoC modular with `//!` headers; zero public API or `lib.rs` changes; every `mod.rs <= 89` LoC, every leaf module `<= 496` LoC):
   - `device_tree/` (7 files: `mod.rs`, `pcie.rs`, `usb.rs`, `redact.rs`, `report.rs`, `launch_profiles.rs`, `tests.rs`)

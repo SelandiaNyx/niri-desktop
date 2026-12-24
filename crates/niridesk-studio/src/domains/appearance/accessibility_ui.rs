@@ -111,8 +111,8 @@ pub(super) fn build_accessibility_card(
         let upd_ref = Rc::clone(&updating);
         let res_btn = restore_btn.clone();
         let st_lbl = status_lbl.clone();
-        let hc_w = hc_sw.clone();
-        let rm_w = rm_sw.clone();
+        let hc_w = hc_sw.downgrade();
+        let rm_w = rm_sw.downgrade();
         let ro = runtime.read_only_mode;
         Rc::new(move |desired: AccessibilityState| {
             if ro || upd_ref.get() {
@@ -122,9 +122,11 @@ pub(super) fn build_accessibility_card(
                 let mut ts = rt.theme_state.borrow_mut();
                 ts.reduced_motion = desired.reduced_motion;
                 ts.font_scale = (f32::from(desired.text_scale_percent) / 100.0).clamp(0.85, 1.35);
-                if desired.high_contrast {
-                    ts.opacity_override = Some(1.0);
-                }
+                ts.opacity_override = if desired.high_contrast {
+                    Some(1.0)
+                } else {
+                    None
+                };
             }
             hk.sync_theme_change(&rt, &cd, false);
 
@@ -149,8 +151,12 @@ pub(super) fn build_accessibility_card(
                 move |res| match res {
                     Ok(Ok(saved)) => {
                         upd_end.set(true);
-                        hc_end.set_active(saved.high_contrast);
-                        rm_end.set_active(saved.reduced_motion);
+                        if let Some(hc_sw) = hc_end.upgrade() {
+                            hc_sw.set_active(saved.high_contrast);
+                        }
+                        if let Some(rm_sw) = rm_end.upgrade() {
+                            rm_sw.set_active(saved.reduced_motion);
+                        }
                         res_end.set_sensitive(saved.has_baseline);
                         upd_end.set(false);
                         *st_end.borrow_mut() = saved.clone();
@@ -174,42 +180,14 @@ pub(super) fn build_accessibility_card(
         })
     };
 
-    // 2. Preset segmented selector
+    // 2–4. Build cursor & scale segmented controls before preset selector so Quick Profiles
+    // immediately mirror their target values in the UI without introducing an Rc cycle.
     let preset_row = build_list_row(
         None,
         tr(loc, "快捷方案", "Quick Profile"),
         None,
         false,
     );
-    let preset_opts = [
-        (AccessibilityPreset::Standard, tr(loc, "标准", "Standard"), None),
-        (
-            AccessibilityPreset::VisionComfort,
-            tr(loc, "舒适", "Comfort"),
-            None,
-        ),
-        (
-            AccessibilityPreset::HighContrastLarge,
-            tr(loc, "高对比", "Contrast"),
-            None,
-        ),
-        (
-            AccessibilityPreset::MotionSafe,
-            tr(loc, "减动效", "Motion"),
-            None,
-        ),
-    ];
-    let preset_seg = {
-        let apply_c = Rc::clone(&apply_state);
-        build_segmented(&preset_opts, AccessibilityPreset::Standard, move |p| {
-            apply_c(p.to_state());
-        })
-    };
-    preset_seg.container.set_sensitive(!runtime.read_only_mode);
-    preset_row.trailing.append(&preset_seg.container);
-    list.append(&preset_row.root);
-
-    // 3. Cursor size segmented selector
     let cursor_row = build_list_row(
         None,
         tr(loc, "鼠标指针大小", "Cursor Size"),
@@ -232,9 +210,7 @@ pub(super) fn build_accessibility_card(
     };
     cursor_seg.container.set_sensitive(!runtime.read_only_mode);
     cursor_row.trailing.append(&cursor_seg.container);
-    list.append(&cursor_row.root);
 
-    // 4. Text scale segmented selector
     let scale_row = build_list_row(
         None,
         tr(loc, "界面缩放比例", "Text Scale"),
@@ -258,6 +234,53 @@ pub(super) fn build_accessibility_card(
     };
     scale_seg.container.set_sensitive(!runtime.read_only_mode);
     scale_row.trailing.append(&scale_seg.container);
+
+    let preset_opts = [
+        (AccessibilityPreset::Standard, tr(loc, "标准", "Standard"), None),
+        (
+            AccessibilityPreset::VisionComfort,
+            tr(loc, "舒适", "Comfort"),
+            None,
+        ),
+        (
+            AccessibilityPreset::HighContrastLarge,
+            tr(loc, "高对比", "Contrast"),
+            None,
+        ),
+        (
+            AccessibilityPreset::MotionSafe,
+            tr(loc, "减动效", "Motion"),
+            None,
+        ),
+    ];
+    let preset_seg = {
+        let apply_c = Rc::clone(&apply_state);
+        let c_seg = cursor_seg.clone();
+        let s_seg = scale_seg.clone();
+        let hc_w = hc_sw.downgrade();
+        let rm_w = rm_sw.downgrade();
+        let upd_c = Rc::clone(&updating);
+        build_segmented(&preset_opts, AccessibilityPreset::Standard, move |p| {
+            let st = p.to_state();
+            upd_c.set(true);
+            c_seg.set_active(st.cursor_size);
+            s_seg.set_active(st.text_scale_percent);
+            if let Some(hc_sw) = hc_w.upgrade() {
+                hc_sw.set_active(st.high_contrast);
+            }
+            if let Some(rm_sw) = rm_w.upgrade() {
+                rm_sw.set_active(st.reduced_motion);
+            }
+            upd_c.set(false);
+            apply_c(st);
+        })
+    };
+    preset_seg.container.set_sensitive(!runtime.read_only_mode);
+    preset_row.trailing.append(&preset_seg.container);
+
+    // Preserve exact visual row order: Quick Profile -> Cursor Size -> Text Scale.
+    list.append(&preset_row.root);
+    list.append(&cursor_row.root);
     list.append(&scale_row.root);
 
     body.append(&status_lbl);
@@ -332,8 +355,8 @@ pub(super) fn build_accessibility_card(
                     tokio::task::spawn_blocking(move || restore_accessibility_baseline(&niri_dir))
                         .await
                 },
-                move |res| {
-                    if let Ok(Ok(Some(restored))) = res {
+                move |res| match res {
+                    Ok(Ok(Some(restored))) => {
                         upd_d.set(true);
                         hc_d.set_active(restored.high_contrast);
                         rm_d.set_active(restored.reduced_motion);
@@ -354,6 +377,19 @@ pub(super) fn build_accessibility_card(
                         }
                         hk_d.sync_theme_change(&rt_d, &cd_d, false);
                         lbl_d.set_text(tr(loc, "已恢复调整前的默认基线", "Restored prior baseline"));
+                    }
+                    Ok(Ok(None)) => {
+                        res_d.set_sensitive(false);
+                        lbl_d.set_text(tr(loc, "未找到可恢复基线", "No saved baseline found"));
+                    }
+                    Ok(Err(err)) => {
+                        lbl_d.set_text(&match loc {
+                            UiLocale::ZhCn => format!("恢复失败：{err}"),
+                            UiLocale::EnUs => format!("Restore failed: {err}"),
+                        });
+                    }
+                    Err(_) => {
+                        lbl_d.set_text(tr(loc, "后台任务异常中止", "Background task aborted"));
                     }
                 },
             );
