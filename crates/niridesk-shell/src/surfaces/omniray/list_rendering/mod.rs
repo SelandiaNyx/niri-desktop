@@ -5,7 +5,7 @@
 //! - Thin module facade exporting `list_rendering/{listbox_and_icons,preview_items_media,preview_items_tools,color_swatches}`.
 //!
 //! ## What This Module Does NOT Own
-//! - Fuzzy query scoring & cache data structures (`query_engine.rs`).
+//! - Fuzzy query scoring & cache data structures (`query_engine/`).
 //! - Static catalog data (`commands_catalog/`).
 //! - Layer-Shell window wiring or keyboard controllers (`mod.rs`).
 
@@ -19,6 +19,7 @@ pub(crate) use color_swatches::{
     format_calc_subtitle_for_locale, format_color_swatch_readouts, swatch_foreground_is_light,
 };
 pub(crate) use listbox_and_icons::{
-    OmniPreviewCtx, populate_omni_listbox, rasterize_app_icon_texture,
+    OmniPreviewCtx, decode_icon_bitmap_from_path, populate_omni_listbox,
+    rasterize_app_icon_texture, resolve_app_icon_path, texture_from_decoded_bitmap,
 };
 pub(crate) use preview_items_tools::render_preview_pane;

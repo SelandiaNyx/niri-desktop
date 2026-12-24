@@ -3,7 +3,7 @@
 //! - **Responsibilities**: Lazy/prewarmed app icon loading, bounded cache invalidation, mode
 //!   switches (`Apps`, `Clipboard`, `Windows`, `Commands`), and full result/preview rendering.
 //! - **Explicitly does NOT touch**: Widget construction (`mod.rs`), keyboard dispatch (`input_handlers.rs`),
-//!   or fuzzy query ranking (`query_engine.rs`).
+//!   or fuzzy query ranking (`query_engine/`).
 
 use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
@@ -18,7 +18,10 @@ use niridesk_sys::db::ClipboardCategory;
 use niridesk_sys::{DesktopAppEntry, MAX_CLIPBOARD_ENTRIES};
 
 use super::clipboard_ops::MAX_OCR_IMAGE_BYTES;
-use super::list_rendering::{populate_omni_listbox, rasterize_app_icon_texture, render_preview_pane};
+use super::list_rendering::{
+    decode_icon_bitmap_from_path, populate_omni_listbox, rasterize_app_icon_texture,
+    render_preview_pane, resolve_app_icon_path, texture_from_decoded_bitmap,
+};
 use super::power_modes::{
     filter_cached_user_processes, list_user_processes, resolve_safe_home_dir,
     search_home_files_bounded,
@@ -114,9 +117,9 @@ impl OmniRaySurface {
         }
     }
 
-    /// Lazily rasterize at most one icon per low-priority GLib idle tick using a strict
-    /// single-flight shared queue so rapid `refresh_results` bursts never stack duplicate
-    /// `DEFAULT_IDLE` SVG decoders ahead of IPC dispatch.
+    /// Lazily decode queued app icons off the GTK main thread via `gio::spawn_blocking` using a
+    /// strict single-flight generation guard so rapid `refresh_results` bursts never stack SVG/PNG
+    /// decoders or stall IPC dispatch.
     fn schedule_lazy_icons_for_items(&self, items: &[OmniItem]) {
         {
             let cache = self.app_icon_cache.borrow();
@@ -132,61 +135,89 @@ impl OmniRaySurface {
                 &mut queued,
             );
         }
-        if self.lazy_icon_queue.borrow().is_empty() || self.lazy_icon_worker_id.borrow().is_some() {
+        let cur_gen = self.lazy_icon_gen.get();
+        if self.lazy_icon_queue.borrow().is_empty() || self.lazy_icon_active_gen.get() == cur_gen {
             return;
         }
+        self.lazy_icon_active_gen.set(cur_gen);
         let queue_rc = Rc::clone(&self.lazy_icon_queue);
         let queued_rc = Rc::clone(&self.lazy_icon_queued);
-        let worker_id_rc = Rc::clone(&self.lazy_icon_worker_id);
+        let gen_rc = Rc::clone(&self.lazy_icon_gen);
+        let active_gen_rc = Rc::clone(&self.lazy_icon_active_gen);
         let cache_rc = Rc::clone(&self.app_icon_cache);
         let failed_rc = Rc::clone(&self.failed_app_icons);
-        let src = glib::source::idle_add_local_full(glib::Priority::LOW, move || {
-            let Some(display) = gdk4::Display::default() else {
-                queue_rc.borrow_mut().clear();
-                queued_rc.borrow_mut().clear();
-                *worker_id_rc.borrow_mut() = None;
-                return glib::ControlFlow::Break;
-            };
-            let theme = gtk4::IconTheme::for_display(&display);
-            let mut cache = cache_rc.borrow_mut();
-            let mut failed = failed_rc.borrow_mut();
-            let mut queue = queue_rc.borrow_mut();
-            let mut queued = queued_rc.borrow_mut();
-            let mut decoded_one = false;
-            while !decoded_one {
-                if cache.len() >= APP_ICON_CACHE_CAP {
-                    queue.clear();
-                    queued.clear();
-                    break;
-                }
-                let Some(icon_name) = queue.pop_front() else {
+        glib::MainContext::default().spawn_local_with_priority(glib::Priority::LOW, async move {
+            // Let the initial open frame and any tight toggle burst settle before decoding icons.
+            glib::timeout_future_with_priority(glib::Priority::LOW, Duration::from_millis(25))
+                .await;
+            while gen_rc.get() == cur_gen {
+                let Some(display) = gdk4::Display::default() else {
+                    queue_rc.borrow_mut().clear();
+                    queued_rc.borrow_mut().clear();
                     break;
                 };
-                queued.remove(&icon_name);
-                if cache.contains_key(&icon_name) || failed.contains(&icon_name) {
+                let (next_icon, cache_full) = {
+                    let cache = cache_rc.borrow();
+                    if cache.len() >= APP_ICON_CACHE_CAP {
+                        (None, true)
+                    } else {
+                        let failed = failed_rc.borrow();
+                        let mut queue = queue_rc.borrow_mut();
+                        let mut queued = queued_rc.borrow_mut();
+                        let mut picked = None;
+                        while let Some(name) = queue.pop_front() {
+                            queued.remove(&name);
+                            if !cache.contains_key(&name) && !failed.contains(&name) {
+                                picked = Some(name);
+                                break;
+                            }
+                        }
+                        (picked, false)
+                    }
+                };
+                if cache_full {
+                    queue_rc.borrow_mut().clear();
+                    queued_rc.borrow_mut().clear();
+                    break;
+                }
+                let Some(icon_name) = next_icon else {
+                    break;
+                };
+                let path = resolve_app_icon_path(&gtk4::IconTheme::for_display(&display), &icon_name);
+                let Some(path) = path else {
+                    let mut failed = failed_rc.borrow_mut();
+                    if failed.len() < 512 {
+                        failed.insert(icon_name);
+                    }
                     continue;
+                };
+                let decoded = gio::spawn_blocking(move || decode_icon_bitmap_from_path(&path))
+                    .await
+                    .ok()
+                    .flatten();
+                if gen_rc.get() != cur_gen {
+                    break;
                 }
-                if let Some(tex) = rasterize_app_icon_texture(&theme, &icon_name) {
-                    cache.insert(icon_name, tex);
-                } else if failed.len() < 512 {
-                    failed.insert(icon_name);
+                if let Some(bmp) = decoded {
+                    let mut cache = cache_rc.borrow_mut();
+                    if cache.len() < APP_ICON_CACHE_CAP {
+                        cache.insert(icon_name, texture_from_decoded_bitmap(bmp));
+                    }
+                } else {
+                    let mut failed = failed_rc.borrow_mut();
+                    if failed.len() < 512 {
+                        failed.insert(icon_name);
+                    }
                 }
-                decoded_one = true;
             }
-            if queue.is_empty() || cache.len() >= APP_ICON_CACHE_CAP {
-                queue.clear();
-                queued.clear();
-                drop(queued);
-                drop(queue);
-                drop(failed);
-                drop(cache);
-                *worker_id_rc.borrow_mut() = None;
-                glib::ControlFlow::Break
-            } else {
-                glib::ControlFlow::Continue
+            if active_gen_rc.get() == cur_gen {
+                active_gen_rc.set(0);
+                if cache_rc.borrow().len() >= APP_ICON_CACHE_CAP {
+                    queue_rc.borrow_mut().clear();
+                    queued_rc.borrow_mut().clear();
+                }
             }
         });
-        *self.lazy_icon_worker_id.borrow_mut() = Some(src);
     }
 
     /// Synchronize cached desktop app icons when `DesktopAppsUpdated` arrives dynamically
@@ -213,9 +244,9 @@ impl OmniRaySurface {
             }
         }
 
-        if let Some(src) = self.lazy_icon_worker_id.borrow_mut().take() {
-            src.remove();
-        }
+        let next = self.lazy_icon_gen.get().wrapping_add(1).max(1);
+        self.lazy_icon_gen.set(next);
+        self.lazy_icon_active_gen.set(0);
         self.lazy_icon_queue.borrow_mut().clear();
         self.lazy_icon_queued.borrow_mut().clear();
         {

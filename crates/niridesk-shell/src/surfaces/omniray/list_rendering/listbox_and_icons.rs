@@ -7,7 +7,7 @@
 //! - **Does NOT own**: Right-pane preview builders (`preview_items_media`, `preview_items_tools`)
 //!   or OKLCH color swatch rendering (`color_swatches`).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gtk4::prelude::*;
@@ -54,6 +54,7 @@ pub(crate) fn populate_omni_listbox(
 ) {
     clear_listbox_rows(listbox);
     let locale_code = locale.as_code();
+    let icon_theme = gdk4::Display::default().map(|d| gtk4::IconTheme::for_display(&d));
 
     for item in items {
         let row = gtk4::ListBoxRow::new();
@@ -267,7 +268,7 @@ pub(crate) fn populate_omni_listbox(
             g_lbl.add_css_class("nd-user-content");
             hbox.append(&g_lbl);
         } else {
-            let img = make_omni_icon_image(icon_name, 24, app_icons);
+            let img = make_omni_icon_image_with_theme(icon_name, 24, app_icons, icon_theme.as_ref());
             hbox.append(&img);
         }
 
@@ -321,37 +322,20 @@ pub(crate) fn populate_omni_listbox(
     }
 }
 
-fn load_pixbuf_as_memory_texture(path: &Path) -> Option<gdk4::Texture> {
-    let pb = gdk4::gdk_pixbuf::Pixbuf::from_file_at_scale(
-        path,
-        APP_ICON_CACHE_SIZE,
-        APP_ICON_CACHE_SIZE,
-        true,
-    )
-    .ok()?;
-    let fmt = if pb.has_alpha() {
-        gdk4::MemoryFormat::R8g8b8a8
-    } else {
-        gdk4::MemoryFormat::R8g8b8
-    };
-    Some(
-        gdk4::MemoryTexture::new(
-            pb.width(),
-            pb.height(),
-            fmt,
-            &pb.read_pixel_bytes(),
-            pb.rowstride() as usize,
-        )
-        .upcast::<gdk4::Texture>(),
-    )
+/// Pure CPU `Send` bitmap decoded off the GTK main thread for zero-stall icon caching.
+pub(crate) struct DecodedIconBitmap {
+    pub(crate) width: i32,
+    pub(crate) height: i32,
+    pub(crate) has_alpha: bool,
+    pub(crate) rowstride: usize,
+    pub(crate) pixels: Vec<u8>,
 }
 
-pub(crate) fn rasterize_app_icon_texture(
-    theme: &gtk4::IconTheme,
-    icon_name: &str,
-) -> Option<gdk4::Texture> {
+/// Resolve a non-symbolic desktop icon name to its on-disk path on the GTK main thread
+/// (pure theme index lookup; performs no image decoding or file read).
+pub(crate) fn resolve_app_icon_path(theme: &gtk4::IconTheme, icon_name: &str) -> Option<PathBuf> {
     if Path::new(icon_name).is_absolute() {
-        return load_pixbuf_as_memory_texture(Path::new(icon_name));
+        return Some(PathBuf::from(icon_name));
     }
     let paintable = theme.lookup_icon(
         icon_name,
@@ -368,10 +352,82 @@ pub(crate) fn rasterize_app_icon_texture(
             return None;
         }
     }
+    file.path()
+}
+
+/// Decode a desktop icon file strictly on CPU (`GdkPixbuf`) into an owned `Send` bitmap.
+/// Safe to execute inside `gio::spawn_blocking` so SVG/PNG decoding never stalls the GTK main loop.
+pub(crate) fn decode_icon_bitmap_from_path(path: &Path) -> Option<DecodedIconBitmap> {
+    let pb = gdk4::gdk_pixbuf::Pixbuf::from_file_at_scale(
+        path,
+        APP_ICON_CACHE_SIZE,
+        APP_ICON_CACHE_SIZE,
+        true,
+    )
+    .ok()?;
+    let width = pb.width();
+    let height = pb.height();
+    let has_alpha = pb.has_alpha();
+    let rowstride = usize::try_from(pb.rowstride()).ok()?;
+    let pixels = pb.read_pixel_bytes().to_vec();
+    if width <= 0 || height <= 0 || rowstride == 0 || pixels.is_empty() {
+        return None;
+    }
+    Some(DecodedIconBitmap {
+        width,
+        height,
+        has_alpha,
+        rowstride,
+        pixels,
+    })
+}
+
+/// Wrap an already-decoded CPU bitmap into a `gdk4::MemoryTexture` without DMA-BUF retention.
+pub(crate) fn texture_from_decoded_bitmap(bmp: DecodedIconBitmap) -> gdk4::Texture {
+    let fmt = if bmp.has_alpha {
+        gdk4::MemoryFormat::R8g8b8a8
+    } else {
+        gdk4::MemoryFormat::R8g8b8
+    };
+    gdk4::MemoryTexture::new(
+        bmp.width,
+        bmp.height,
+        fmt,
+        &glib::Bytes::from_owned(bmp.pixels),
+        bmp.rowstride,
+    )
+    .upcast::<gdk4::Texture>()
+}
+
+fn load_pixbuf_as_memory_texture(path: &Path) -> Option<gdk4::Texture> {
+    decode_icon_bitmap_from_path(path).map(texture_from_decoded_bitmap)
+}
+
+pub(crate) fn rasterize_app_icon_texture(
+    theme: &gtk4::IconTheme,
+    icon_name: &str,
+) -> Option<gdk4::Texture> {
     // Rasterize strictly on CPU via GdkPixbuf -> MemoryTexture instead of calling
     // `GskRenderer::render_texture`, which retains a kernel `/dmabuf:` FD per icon in Mesa/GSK.
-    let path = file.path()?;
+    let path = resolve_app_icon_path(theme, icon_name)?;
     load_pixbuf_as_memory_texture(&path)
+}
+
+fn make_omni_icon_image_with_theme(
+    icon_name: &str,
+    pixel_size: i32,
+    app_icons: &BoundedIconCache<gdk4::Texture>,
+    icon_theme: Option<&gtk4::IconTheme>,
+) -> gtk4::Image {
+    let img = if let Some(tex) = app_icons.get(icon_name) {
+        gtk4::Image::from_paintable(Some(tex))
+    } else if icon_theme.is_some_and(|theme| !theme.has_icon(icon_name)) {
+        gtk4::Image::from_icon_name("preferences-system-symbolic")
+    } else {
+        gtk4::Image::from_icon_name(icon_name)
+    };
+    img.set_pixel_size(pixel_size);
+    img
 }
 
 pub(super) fn make_omni_icon_image(
@@ -379,17 +435,8 @@ pub(super) fn make_omni_icon_image(
     pixel_size: i32,
     app_icons: &BoundedIconCache<gdk4::Texture>,
 ) -> gtk4::Image {
-    let img = if let Some(tex) = app_icons.get(icon_name) {
-        gtk4::Image::from_paintable(Some(tex))
-    } else if let Some(display) = gdk4::Display::default()
-        && !gtk4::IconTheme::for_display(&display).has_icon(icon_name)
-    {
-        gtk4::Image::from_icon_name("preferences-system-symbolic")
-    } else {
-        gtk4::Image::from_icon_name(icon_name)
-    };
-    img.set_pixel_size(pixel_size);
-    img
+    let icon_theme = gdk4::Display::default().map(|d| gtk4::IconTheme::for_display(&d));
+    make_omni_icon_image_with_theme(icon_name, pixel_size, app_icons, icon_theme.as_ref())
 }
 
 pub(super) fn action_footer(primary: &gtk4::Button, secondary: Option<&gtk4::Button>) -> gtk4::Box {

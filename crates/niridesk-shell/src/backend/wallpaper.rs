@@ -5,7 +5,7 @@
 //! late-mounted volume retry after reboot, zero-latency `VideoEof` playlist advance, timed
 //! playlist rotation, smart occlusion pause, smart audio mute, and local/Workshop item resolution.
 //!
-//! Explicitly does NOT own Niri IPC sockets (`telemetry_workers.rs`), PipeWire control
+//! Explicitly does NOT own Niri IPC sockets (`telemetry_workers/`), PipeWire control
 //! (`audio_brightness.rs`), D-Bus services (`dbus_bridge.rs`), or cross-app theme files
 //! (`launchers.rs`).
 //!

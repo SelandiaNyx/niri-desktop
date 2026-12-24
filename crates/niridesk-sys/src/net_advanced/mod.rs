@@ -7,7 +7,7 @@
 //!   - `proxy`: Isolated `$XDG_CONFIG_HOME/environment.d/60-niridesk-proxy.conf` validator & writer.
 //!   - `hosts`: Lossless `# BEGIN NIRIDESK HOSTS` .. `# END NIRIDESK HOSTS` `/etc/hosts` patcher & Polkit apply.
 //! - **Does NOT own**: Basic Wi-Fi scan/connect or Bluetooth D-Bus (`dbus_services.rs`),
-//!   5-tier DNS preset / SSH / Tailscale / Portal controls (`net_control.rs`), or GTK UI widgets.
+//!   5-tier DNS preset / SSH / Tailscale / Portal controls (`net_control/`), or GTK UI widgets.
 //! - **Fault-isolation & universal Arch rules**: Never hardcodes interface names, usernames, or
 //!   paths; never runs `pkexec` or writes `/etc` during read-only probes or unit tests.
 

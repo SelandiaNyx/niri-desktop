@@ -515,4 +515,41 @@ use niridesk_design::validate_single_language_copy;
         assert_eq!(near_full_q, VecDeque::from(["alacritty".to_string()]));
     }
 
+    #[test]
+    fn decode_icon_bitmap_from_path_handles_valid_png_and_missing_files() {
+        use super::list_rendering::decode_icon_bitmap_from_path;
+
+        let dir = std::env::temp_dir().join(format!(
+            "niridesk-omni-icon-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png_path = dir.join("icon.png");
+        let pb = gdk4::gdk_pixbuf::Pixbuf::new(
+            gdk4::gdk_pixbuf::Colorspace::Rgb,
+            true,
+            8,
+            8,
+            8,
+        )
+        .expect("allocate 8x8 RGBA pixbuf");
+        pb.fill(0x39_c5_bb_ff);
+        pb.savev(&png_path, "png", &[]).expect("save PNG icon");
+
+        let bmp = decode_icon_bitmap_from_path(&png_path).expect("decode PNG icon");
+        assert_eq!(bmp.width, 48);
+        assert_eq!(bmp.height, 48);
+        assert!(bmp.has_alpha);
+        assert!(bmp.rowstride >= 48 * 4);
+        assert!(!bmp.pixels.is_empty());
+
+        let missing_path = dir.join("does-not-exist.png");
+        assert!(decode_icon_bitmap_from_path(&missing_path).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 

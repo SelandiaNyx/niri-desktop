@@ -6,7 +6,7 @@
 //! - `tests`: single-language purity, uniqueness, and 100% Studio parity verification.
 //!
 //! Exposes a single compile-time concatenated `STUDIO_SETTINGS` slice with zero heap allocation
-//! so `query_engine.rs` and `omniray/mod.rs` remain unchanged.
+//! so `query_engine/` and `omniray/mod.rs` remain unchanged.
 
 mod actions;
 mod studio_core;

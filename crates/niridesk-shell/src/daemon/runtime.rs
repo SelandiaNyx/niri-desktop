@@ -614,7 +614,9 @@ pub fn run_shell_daemon(args: ShellCliArgs) -> Result<(), String> {
 
             if let Some(mut rx_ipc) = ipc_rx_c.borrow_mut().take() {
                 let coord_ipc = Rc::clone(&coord);
-                glib::MainContext::default().spawn_local(async move {
+                glib::MainContext::default().spawn_local_with_priority(
+                    glib::Priority::HIGH,
+                    async move {
                     if std::env::var_os("NIRIDESK_PREWARM_OVERLAYS")
                         .is_some_and(|v| v == "1")
                     {

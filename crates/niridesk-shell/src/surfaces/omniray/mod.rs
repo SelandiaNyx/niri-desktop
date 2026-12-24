@@ -137,7 +137,8 @@ pub struct OmniRaySurface {
     known_app_icons: Rc<RefCell<HashSet<String>>>,
     lazy_icon_queue: Rc<RefCell<VecDeque<String>>>,
     lazy_icon_queued: Rc<RefCell<HashSet<String>>>,
-    lazy_icon_worker_id: Rc<RefCell<Option<glib::SourceId>>>,
+    lazy_icon_gen: Rc<Cell<u64>>,
+    lazy_icon_active_gen: Rc<Cell<u64>>,
     preview_debounce_timer: Rc<RefCell<Option<glib::SourceId>>>,
     last_render_key: Rc<RefCell<Option<OmniRenderKey>>>,
     last_ui_chrome_key: RefCell<Option<UiChromeKey>>,
@@ -274,7 +275,8 @@ impl OmniRaySurface {
             known_app_icons,
             lazy_icon_queue: Rc::new(RefCell::new(VecDeque::new())),
             lazy_icon_queued: Rc::new(RefCell::new(HashSet::new())),
-            lazy_icon_worker_id: Rc::new(RefCell::new(None)),
+            lazy_icon_gen: Rc::new(Cell::new(1)),
+            lazy_icon_active_gen: Rc::new(Cell::new(0)),
             preview_debounce_timer,
             last_render_key,
             last_ui_chrome_key: RefCell::new(None),
@@ -360,9 +362,9 @@ impl OmniRaySurface {
 
 impl Drop for OmniRaySurface {
     fn drop(&mut self) {
-        if let Some(src) = self.lazy_icon_worker_id.borrow_mut().take() {
-            src.remove();
-        }
+        let next = self.lazy_icon_gen.get().wrapping_add(1).max(1);
+        self.lazy_icon_gen.set(next);
+        self.lazy_icon_active_gen.set(0);
         self.lazy_icon_queue.borrow_mut().clear();
         self.lazy_icon_queued.borrow_mut().clear();
         if let Some(src) = self.preview_debounce_timer.borrow_mut().take() {

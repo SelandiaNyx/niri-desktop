@@ -9,7 +9,7 @@
 //!   Wayland `wlr-gamma-control-unstable-v1` with burst-drain coalescing across `[2500K..6500K]`
 //!
 //! Explicitly does NOT own D-Bus services (`dbus_bridge.rs`), Niri IPC or hardware telemetry
-//! (`telemetry_workers.rs`), wallpaper rendering (`wallpaper.rs`), or theme writing (`launchers.rs`).
+//! (`telemetry_workers/`), wallpaper rendering (`wallpaper.rs`), or theme writing (`launchers.rs`).
 //!
 //! ## Shutdown Invariant
 //! - During shutdown, caller MUST abort `bg_tasks` (which drops the audio `watch::Receiver` relay)

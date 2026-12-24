@@ -419,44 +419,73 @@ impl ShellCoordinator {
 
             // Reclaim hidden overlay Mesa EGL / Vulkan swapchain / DMA-BUF buffers according to
             // the active `StageUiResidencePolicy` (`UltraLowLatency` keeps primary overlays warm;
-            // `BalancedResident` unrealizes after 350ms; `EcoOnDemand` unrealizes after 120ms).
+            // `BalancedResident` unrealizes after 350ms; `EcoOnDemand` unrealizes after 120ms),
+            // deferring teardown while a rapid surface toggle burst is still active.
             if should_unrealize_overlay_on_retire(residence_policy, key) {
-                let weak_reclaim = Rc::downgrade(&strong);
-                let win_reclaim = win.clone();
                 let reclaim_delay = overlay_retire_unrealize_delay(residence_policy);
-                glib::source::timeout_add_local_full(
+                Self::schedule_deferred_unrealize_step(
+                    &strong,
+                    key,
+                    seq,
+                    win.clone(),
                     reclaim_delay,
-                    glib::Priority::LOW,
-                    move || {
-                        let Some(s) = weak_reclaim.upgrade() else {
-                            return glib::ControlFlow::Break;
-                        };
-                        let should_unrealize = {
-                            let mut g = s.borrow_mut();
-                            let ok = should_unrealize_overlay_on_retire(g.residence_policy, key)
-                                && !g.is_surface_key_open(key)
-                                && g.surface_unmap_seq.get(key).copied() == Some(seq)
-                                && !win_reclaim.is_visible()
-                                && !win_reclaim.is_mapped()
-                                && win_reclaim.is_realized();
-                            if ok && let Some(ref mut mgr) = g.blur_mgr {
-                                mgr.release_window_blur(win_reclaim.upcast_ref());
-                            }
-                            ok
-                        };
-                        if should_unrealize {
-                            let was_gl =
-                                crate::wayland_bridge::window_uses_gl_renderer(&win_reclaim);
-                            WidgetExt::unrealize(&win_reclaim);
-                            if was_gl {
-                                crate::wayland_bridge::schedule_gl_dmabuf_reclaim();
-                            }
-                            schedule_coalesced_allocator_trim();
-                        }
-                        glib::ControlFlow::Break
-                    },
+                    0,
                 );
             }
+        });
+    }
+
+    fn schedule_deferred_unrealize_step(
+        rc_self: &Rc<RefCell<Self>>,
+        key: &'static str,
+        seq: u64,
+        win_reclaim: gtk4::ApplicationWindow,
+        delay: Duration,
+        burst_retries: u8,
+    ) {
+        let weak_reclaim = Rc::downgrade(rc_self);
+        glib::source::timeout_add_local_full(delay, glib::Priority::LOW, move || {
+            let Some(s) = weak_reclaim.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            let (should_unrealize, burst_active) = {
+                let mut g = s.borrow_mut();
+                let ok = should_unrealize_overlay_on_retire(g.residence_policy, key)
+                    && !g.is_surface_key_open(key)
+                    && g.surface_unmap_seq.get(key).copied() == Some(seq)
+                    && !win_reclaim.is_visible()
+                    && !win_reclaim.is_mapped()
+                    && win_reclaim.is_realized();
+                let active = g.surface_burst_active
+                    && g.last_surface_transition
+                        .is_some_and(|t| t.elapsed() < Duration::from_millis(240));
+                if ok && !(active && burst_retries < 6)
+                    && let Some(ref mut mgr) = g.blur_mgr
+                {
+                    mgr.release_window_blur(win_reclaim.upcast_ref());
+                }
+                (ok, active)
+            };
+            if should_unrealize && burst_active && burst_retries < 6 {
+                Self::schedule_deferred_unrealize_step(
+                    &s,
+                    key,
+                    seq,
+                    win_reclaim.clone(),
+                    Duration::from_millis(200),
+                    burst_retries.saturating_add(1),
+                );
+                return glib::ControlFlow::Break;
+            }
+            if should_unrealize {
+                let was_gl = crate::wayland_bridge::window_uses_gl_renderer(&win_reclaim);
+                WidgetExt::unrealize(&win_reclaim);
+                if was_gl {
+                    crate::wayland_bridge::schedule_gl_dmabuf_reclaim();
+                }
+                schedule_coalesced_allocator_trim();
+            }
+            glib::ControlFlow::Break
         });
     }
 
