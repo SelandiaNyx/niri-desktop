@@ -74,6 +74,11 @@ impl SecondaryOutputHost {
         Self::default()
     }
 
+    /// Return `true` when at least one secondary background or rail surface is active.
+    pub(super) fn has_secondary_surfaces(&self) -> bool {
+        !self.bgs.is_empty() || !self.rails.is_empty()
+    }
+
     /// Reconcile secondary surfaces against `state.output_manager`. Returns `true` if any surface
     /// was added or removed.
     #[allow(clippy::too_many_arguments)]

@@ -23,7 +23,8 @@ use crate::rail::{StageRailController, rail_cross_thickness_px, rail_edge_margin
 use super::multi_output::SecondaryOutputHost;
 use super::overlays::StageOverlayHost;
 use super::surfaces::{StageSessionObjects, edge_anchor};
-use super::{RAIL_SHADOW_PAD_PX, resolve_stage_theme_request};
+use super::theme_resolve::resolve_stage_theme_request;
+use super::RAIL_SHADOW_PAD_PX;
 
 /// Mutable daemon state borrowed by [`dispatch_ipc_request`].
 pub(super) struct DaemonIpcCtx<'a> {
@@ -113,6 +114,9 @@ pub(super) fn dispatch_ipc_request(
                             *ctx.wallpaper_visible = true;
                             *ctx.bg_dirty = true;
                             *ctx.rail_dirty = ctx.role == StageRole::Full;
+                            if ctx.multi_output.has_secondary_surfaces() {
+                                *ctx.outputs_dirty = true;
+                            }
                             ctx.ipc_server.send_response(
                                 client_id,
                                 &StageResponse::Ok {
@@ -157,6 +161,9 @@ pub(super) fn dispatch_ipc_request(
             ctx.pipeline.set_display_prefs(&display);
             if *ctx.wallpaper_visible {
                 *ctx.bg_dirty = true;
+                if ctx.multi_output.has_secondary_surfaces() {
+                    *ctx.outputs_dirty = true;
+                }
             }
             ctx.ipc_server
                 .send_response(client_id, &StageResponse::Ok { message: None });
@@ -225,6 +232,9 @@ pub(super) fn dispatch_ipc_request(
                     ctx.rail_ctrl.mark_dirty();
                     *ctx.rail_dirty = true;
                 }
+                if ctx.multi_output.has_secondary_surfaces() {
+                    *ctx.outputs_dirty = true;
+                }
                 ctx.ipc_server.send_response(
                     client_id,
                     &StageResponse::Ok {
@@ -244,6 +254,9 @@ pub(super) fn dispatch_ipc_request(
             *ctx.fade_settling = !ctx.adaptive_ctrl.is_settled();
             if ctx.role == StageRole::Full {
                 *ctx.rail_dirty = true;
+                if ctx.multi_output.has_secondary_surfaces() {
+                    *ctx.outputs_dirty = true;
+                }
             }
             ctx.ipc_server
                 .send_response(client_id, &StageResponse::Ok { message: None });
@@ -351,6 +364,11 @@ pub(super) fn dispatch_ipc_request(
                 if ctx.rail_ctrl.needs_frame(false, false, ctx.theme.reduced_motion) {
                     *ctx.rail_dirty = true;
                 }
+                if (geom_changed || *ctx.active_edge != prev_edge || *ctx.rail_dirty)
+                    && ctx.multi_output.has_secondary_surfaces()
+                {
+                    *ctx.outputs_dirty = true;
+                }
                 for req_icon in missing_icons {
                     ctx.ipc_server.broadcast_event(&StageEvent::NeedTrayIcon {
                         item_id: req_icon.item_id,
@@ -377,6 +395,9 @@ pub(super) fn dispatch_ipc_request(
                     if ctx.role == StageRole::Full {
                         ctx.rail_ctrl.mark_dirty();
                         *ctx.rail_dirty = true;
+                        if ctx.multi_output.has_secondary_surfaces() {
+                            *ctx.outputs_dirty = true;
+                        }
                     }
                     ctx.ipc_server
                         .send_response(client_id, &StageResponse::Ok { message: None });
