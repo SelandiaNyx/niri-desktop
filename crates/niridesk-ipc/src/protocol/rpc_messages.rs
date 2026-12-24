@@ -1,0 +1,304 @@
+//! RPC request/response/event enums and correlation envelopes for `$XDG_RUNTIME_DIR/niridesk-shell.sock`.
+
+use serde::{Deserialize, Serialize};
+
+use super::surfaces_and_snapshot::{
+    MediaCommand, MonkeyAction, MonkeyProbeReport, OsdPayload, ShellStateSnapshot, ShellSurface,
+    SurfaceAction,
+};
+use super::ui_enums::{DockEdge, PerfMode, RailStyle, StudioTab, UiLocale};
+
+/// RPC requests accepted by `niridesk-shell` over `$XDG_RUNTIME_DIR/niridesk-shell.sock`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonRequest {
+    Surface {
+        surface: ShellSurface,
+        action: SurfaceAction,
+    },
+    Launcher,
+    Clipboard,
+    ClipboardClear,
+    QuickDeck,
+    AiDrawer,
+    Studio(Option<StudioTab>),
+    Notifications,
+    NotificationsClear,
+    DoNotDisturbToggle,
+    PowerMenu,
+    Osd(OsdPayload),
+    BarToggle,
+    SetDockEdge {
+        edge: DockEdge,
+    },
+    SetRailStyle {
+        style: RailStyle,
+        #[serde(default)]
+        show_telemetry: Option<bool>,
+    },
+    SetLocale {
+        locale: UiLocale,
+    },
+    ScreenRecordToggle,
+    OcrCapture,
+    WallpaperCycle,
+    WallpaperSet {
+        path: String,
+    },
+    WallpaperReloadDisplay,
+    PerfCycle,
+    PerfSet {
+        mode: PerfMode,
+        #[serde(default)]
+        auto_enabled: Option<bool>,
+    },
+    PerfToggleAuto,
+    PerfSetAuto {
+        enabled: bool,
+    },
+    IdleToggle,
+    ReloadTheme {
+        #[serde(default)]
+        preset: Option<String>,
+        #[serde(default)]
+        dark: Option<bool>,
+        #[serde(default)]
+        eye_care: Option<String>,
+        #[serde(default)]
+        corner_profile: Option<String>,
+        #[serde(default)]
+        rail_edge: Option<DockEdge>,
+        #[serde(default)]
+        locale: Option<UiLocale>,
+        #[serde(default)]
+        opacity_override: Option<f32>,
+        #[serde(default)]
+        font_scale: Option<f32>,
+        #[serde(default)]
+        reduced_motion: Option<bool>,
+        #[serde(default)]
+        clear_opacity_override: bool,
+        #[serde(default)]
+        dynamic_palette: Option<bool>,
+        #[serde(default)]
+        wallpaper_seed: Option<String>,
+        #[serde(default)]
+        dynamic_variant: Option<String>,
+        #[serde(default)]
+        optical_frost_ring: Option<bool>,
+        #[serde(default)]
+        hue_nudge_deg: Option<f32>,
+        #[serde(default)]
+        chroma_scale: Option<f32>,
+    },
+    VolumeStep {
+        delta: i16,
+    },
+    VolumeSet {
+        percent: u16,
+    },
+    VolumeMuteToggle,
+    MicMuteToggle,
+    SetAudioOveramp {
+        enabled: bool,
+    },
+    BrightnessStep {
+        delta: i16,
+    },
+    BrightnessSet {
+        percent: u8,
+    },
+    SetNightLight {
+        enabled: bool,
+        #[serde(default)]
+        kelvin: Option<u32>,
+    },
+    ReloadNotificationRules,
+    ReloadPowerTimers,
+    ReloadPerformancePolicy,
+    ReloadRailLayout,
+    RecordColorSwatch {
+        r: u8,
+        g: u8,
+        b: u8,
+    },
+    MediaControl {
+        command: MediaCommand,
+    },
+    LockSession,
+    Ping,
+    SubscribeEvents,
+    GetStateSnapshot,
+    MonkeyProbe(MonkeyAction),
+    /// Configure status-bar, calendar drawer, notification timestamp, and lockscreen clock timezone.
+    SetClockTimezone {
+        sync_with_system: bool,
+        #[serde(default)]
+        timezone: Option<String>,
+    },
+    /// Open or focus `niridesk-studio`, switch to `tab`, reveal any owning subtab, and highlight `card_id`.
+    OpenStudioCard {
+        tab: StudioTab,
+        card_id: String,
+    },
+    /// Open Omni-Ray directly into the live Windows switcher mode.
+    LauncherWindows,
+    /// Open Omni-Ray directly with the `>` Command Palette prefix pre-filled.
+    LauncherCommands,
+    /// Flip Dark <-> Light polarity live without requiring a prior snapshot query.
+    ThemeToggle,
+    /// Toggle Night Light warm filter live without requiring a prior snapshot query.
+    NightLightToggle,
+    /// Apply a 1-click desktop mode (`focus|gaming|presentation|eco`) or restore baseline (`undo`).
+    DesktopMode {
+        action: String,
+    },
+    /// Retarget active dynamic screencast to a specific window (or last focused window when `None`).
+    CastSetWindow {
+        #[serde(default)]
+        id: Option<u64>,
+    },
+    /// Retarget active dynamic screencast to a specific monitor output (or focused output when `None`).
+    CastSetMonitor {
+        #[serde(default)]
+        output: Option<String>,
+    },
+    /// Clear the active dynamic screencast target to `CastTarget::Nothing`.
+    CastClearTarget,
+    /// Stop a single PipeWire screencast session by `session_id` (NOT `stream_id`).
+    CastStop {
+        session_id: u64,
+    },
+    /// Stop all active stoppable PipeWire screencast sessions.
+    CastStopAll,
+    /// Temporarily rename a runtime workspace via Niri IPC `SetWorkspaceName` (does not persist to KDL).
+    WorkspaceRename {
+        name: String,
+        #[serde(default)]
+        workspace: Option<String>,
+    },
+    /// Clear a runtime workspace name via Niri IPC `UnsetWorkspaceName` (does not modify KDL).
+    WorkspaceClearName {
+        #[serde(default)]
+        workspace: Option<String>,
+    },
+    /// Toggle Niri's native Overview mode.
+    ToggleOverview,
+}
+
+impl DaemonRequest {
+    /// Convenience constructor for simple preset/polarity theme reload requests.
+    pub const fn reload_theme_simple(preset: Option<String>, dark: Option<bool>) -> Self {
+        Self::ReloadTheme {
+            preset,
+            dark,
+            eye_care: None,
+            corner_profile: None,
+            rail_edge: None,
+            locale: None,
+            opacity_override: None,
+            font_scale: None,
+            reduced_motion: None,
+            clear_opacity_override: false,
+            dynamic_palette: None,
+            wallpaper_seed: None,
+            dynamic_variant: None,
+            optical_frost_ring: None,
+            hue_nudge_deg: None,
+            chroma_scale: None,
+        }
+    }
+}
+
+/// Machine-readable RPC error classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    InvalidArgument,
+    UnsupportedOperation,
+    SubsystemUnavailable,
+    InternalError,
+}
+
+/// RPC responses returned by `niridesk-shell`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonResponse {
+    Pong {
+        pid: u32,
+        protocol_version: u8,
+        timestamp_ns: u64,
+    },
+    Ack {
+        message: String,
+    },
+    SurfaceState {
+        surface: String,
+        visible: bool,
+    },
+    PerfState {
+        mode: PerfMode,
+        auto_enabled: bool,
+    },
+    IdleState {
+        inhibited: bool,
+    },
+    BarState {
+        visible: bool,
+    },
+    StateSnapshot(Box<ShellStateSnapshot>),
+    MonkeyReport(MonkeyProbeReport),
+    Subscribed,
+    Error {
+        code: ErrorCode,
+        message: String,
+    },
+}
+
+/// Asynchronous server-pushed events streamed after `DaemonRequest::SubscribeEvents`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonEvent {
+    SurfaceVisibilityChanged {
+        surface: String,
+        visible: bool,
+    },
+    StateUpdated(Box<ShellStateSnapshot>),
+    ThemeReloaded {
+        preset: String,
+        dark: bool,
+    },
+    PerfModeChanged {
+        mode: PerfMode,
+        auto_enabled: bool,
+    },
+    IdleInhibitChanged {
+        inhibited: bool,
+    },
+    NotificationAdded {
+        id: u32,
+        app_name: String,
+        summary: String,
+        urgency: u8,
+    },
+    ClipboardUpdated {
+        entry_id: i64,
+        mime_type: String,
+        preview: String,
+    },
+    OsdTriggered(OsdPayload),
+}
+
+/// Request correlation envelope allowing multiplexed or pipelined calls on one Unix stream.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RpcRequestEnvelope {
+    pub request_id: u64,
+    pub request: DaemonRequest,
+}
+
+/// Response correlation envelope matching `RpcRequestEnvelope::request_id`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RpcResponseEnvelope {
+    pub request_id: u64,
+    pub response: DaemonResponse,
+}

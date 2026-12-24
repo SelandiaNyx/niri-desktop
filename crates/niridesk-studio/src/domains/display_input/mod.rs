@@ -18,9 +18,9 @@
 //!      - `"input-fcitx5"` (`fcitx5_studio`): Promoted two-tier `Fcitx5` Input Method Studio with
 //!        1-click Chinese Pinyin / Rime Polkit bundles, IM order editor, trigger hotkeys, candidate
 //!        panel styling, Pinyin/cloud options, and Wayland/Electron IME diagnostics.
-//!      - `"input-devices"` (`input_devices_ui`): XKB keyboard, mouse, cursor auto-hide/warp, and
+//!      - `"input-devices"` (`input_devices_ui/`): XKB keyboard, mouse, cursor auto-hide/warp, and
 //!        touchpad gestures (`conf/input.kdl`).
-//!      - `"input-hardware-inspector"` (`input_devices_ui`): Live `/proc/bus/input/devices`
+//!      - `"input-hardware-inspector"` (`input_devices_ui/`): Live `/proc/bus/input/devices`
 //!        inspector for keyboards, mice, touchpads, gamepads, and drawing tablets.
 //!   5. Sub-tab `"apps-rgb"` (`默认应用与灯效` / `Defaults & Lighting`):
 //!      - `"default-apps"` (`apps_peripherals`): 4 core XDG default applications (`xdg-mime`).

@@ -5,6 +5,18 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Phase 2 Modularization (Track 1 — Sub-Wave M19)
+- **Decomposed top 5 remaining `>1,035`-line monoliths into 25 cohesive files** (`mod.rs` `22–77` LoC, every leaf `<= 534` LoC, `//!` identity headers throughout; zero API, widget, copy, CSS, or test loss; `libc::getuid()` `// SAFETY:` proof in `protocol/mod.rs` preserved verbatim):
+  - `crates/niridesk-studio/src/domains/display_input/input_devices_ui/` (6 files: `mod.rs` 27, `helpers.rs` 104, `settings_card.rs` 350, `settings_sections.rs` 377, `hardware_card.rs` 174, `tests.rs` 109)
+  - `crates/niridesk-shell/src/surfaces/osd/` (5 files: `mod.rs` 22, `surface.rs` 534, `stage_projection.rs` 258, `reclaim.rs` 98, `tests.rs` 219)
+  - `crates/niridesk-studio/src/domains/packages_security/aur_onboarding/` (6 files: `mod.rs` 24, `helpers.rs` 158, `install_tiles.rs` 136, `prefs_section.rs` 470, `card.rs` 243, `tests.rs` 97)
+  - `crates/niridesk-ipc/src/protocol/` (4 files: `mod.rs` 46, `ui_enums.rs` 498, `surfaces_and_snapshot.rs` 237, `rpc_messages.rs` 304)
+  - `crates/niridesk-shell/src/surfaces/rail/islands/` (4 files: `mod.rs` 77, `host_build.rs` 422, `visibility_and_reclaim.rs` 486, `tests.rs` 72)
+- Updated `tools/lib/check-config-guards.sh` Spatial Glass v2 rail-island layer-rule parity guard path to `islands/host_build.rs` (`5/5` namespaces verified).
+- Remaining `>1,000`-line `.rs` files in `crates/` (`LC_ALL=C`) reduced from **12** to **7**.
+- **Doc sync**: Updated references across `docs/FILE_MAP.md`, `docs/ARCHITECTURE.md`, `README.md`, `VALIDATION.md`, `HANDOVER.md`, `CHANGELOG.md`, `display_input/mod.rs`, and `packages_security/mod.rs`.
+- **Verified**: `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings, 4.76s), full 9-binary release build (exit 0, 2m 36s), `./check.sh --config && ./check.sh --tests` exit 0 (**`1,062` Rust files / `904` prod files / `137` `unsafe` files audited with 0 missing proofs**, **`SUITES=39 TOTAL_PASSED=1106 TOTAL_FAILED=0 TOTAL_IGNORED=0`**, **8/8 `--self-test` green**, `niridesk-stage` **10/10** with `0` forbidden libs, `niridesk-capture` **8/8**, `niridesk-rgb` **7/7**, `niridesk-studio`: `max_domain_min_w=706 <= 728`, `widgets=23,205`, `zh/en=11,780`, `jump_cards_audited=111`, `css_validated=152`). 240 Hz isolated headless Chaos Monkey: **`CAIRO_SOLO` `ACTUAL_MRC=0`** (`"passed": true`, `"failures": []`, 5/5 stages, `p50=256 us`, `p95=6,050 us`, `p99=13,776 us`, `max=27,028 us`, `rss_delta_kib=7,940`, `fd_delta=0`, `wayland_keyboard_gate_verified=true`, `gtk_warnings=[]`, **`SHELL_ISSUES=0`**, **`NIRI_ISSUES=0`**) and default **`VULKAN_FIRST` `ACTUAL_MRC=0`** (`"passed": true`, `"failures": []`, 5/5 stages, `p50=213 us`, `p95=5,157 us`, `p99=9,176 us`, `max=15,815 us`, `rss_delta_kib=7,660`, `fd_delta=0`, `wayland_keyboard_gate_verified=true`, `gtk_warnings=[]`, **`SHELL_ISSUES=0`**, **`NIRI_ISSUES=0`**).
+
 ### Phase 2 Modularization (Track 1 — Sub-Wave M18)
 - **Decomposed top 5 remaining `>1,075`-line monoliths into 22 cohesive files** (`mod.rs` `28–98` LoC, 21/22 leaves `<= 556` LoC, `request_handlers.rs` `652` LoC, `//!` identity headers throughout; zero API, widget, copy, CSS, or test loss; I13 `MediaTelemetrySection::drop` and all 4 `// SAFETY:` proofs in `stage_client/` preserved verbatim):
   - `crates/niridesk-shell/src/surfaces/quick_deck/media_telemetry/` (4 files: `mod.rs` 98, `mpris_controls.rs` 556, `telemetry_and_sync.rs` 283, `waveform.rs` 244)

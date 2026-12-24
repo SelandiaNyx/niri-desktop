@@ -111,12 +111,12 @@ check_config_script_rule1_guards() {
 }
 
 # Spatial Glass v2 Rail-Island Parity Guard:
-# Ensures every `niridesk-rail*` namespace created in islands.rs matches theme.kdl's layer-rule regex.
+# Ensures every `niridesk-rail*` namespace created in islands/host_build.rs matches theme.kdl's layer-rule regex.
 check_rail_island_layer_rule_parity() {
-    local islands_rs="${root}/crates/niridesk-shell/src/surfaces/rail/islands.rs"
+    local islands_rs="${root}/crates/niridesk-shell/src/surfaces/rail/islands/host_build.rs"
     local theme_kdl="${root}/niri/theme/theme.kdl"
     [[ -f "${islands_rs}" && -f "${theme_kdl}" ]] || {
-        step_fail "Missing islands.rs or theme.kdl for rail-island layer-rule parity check"
+        step_fail "Missing islands/host_build.rs or theme.kdl for rail-island layer-rule parity check"
         return 0
     }
 
@@ -147,7 +147,7 @@ check_rail_island_layer_rule_parity() {
     ' "${theme_kdl}")"
 
     if (( ${#namespaces[@]} < 5 )); then
-        step_fail "Expected 5 niridesk-rail* island namespaces in islands.rs, found ${#namespaces[@]}: ${namespaces[*]}"
+        step_fail "Expected 5 niridesk-rail* island namespaces in islands/host_build.rs, found ${#namespaces[@]}: ${namespaces[*]}"
         return 0
     fi
     if [[ -z "${rail_regex}" ]]; then

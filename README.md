@@ -200,7 +200,7 @@ NiriDesk/
 ## 6. 验证与 5 阶段 Chaos Monkey 自动化压测
 
 ```bash
-./check.sh --config   # 校验 niri/config.kdl（含无本地文件全新克隆）& preview.kdl & workspaces.kdl & niri-greeter.kdl、FileChooser=gtk;、5/5 悬浮岛规则对等、155 条键位去重、1,042 个 src .rs (888 prod / 137 unsafe 0 缺失 // SAFETY:) / 0 Python、19 脚本 shellcheck 零警告、hostile-path systemd-analyze 及无损脚本自检矩阵
+./check.sh --config   # 校验 niri/config.kdl（含无本地文件全新克隆）& preview.kdl & workspaces.kdl & niri-greeter.kdl、FileChooser=gtk;、5/5 悬浮岛规则对等、155 条键位去重、1,062 个 src .rs (904 prod / 137 unsafe 0 缺失 // SAFETY:) / 0 Python、19 脚本 shellcheck 零警告、hostile-path systemd-analyze 及无损脚本自检矩阵
 ./check.sh --tests    # cargo clippy -D warnings + 14-crate 全工作区 39 套件测试 + 全部 8 个原生组件 --self-test（含 niridesk-stage 10/10 与 niridesk-studio 19 预设/109 唯一卡片/111 跳转锚点）
 ./check.sh            # 全量配置 + 编译测试 + 26 项核心运行 CLI 工具与 12 个官方运行包 + 当前活跃 Niri 会话健康检查
 ```
