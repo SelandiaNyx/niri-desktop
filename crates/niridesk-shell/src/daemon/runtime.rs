@@ -457,6 +457,7 @@ fn gsk4_render_fallback(
 
 /// Launch the production `niridesk-shell` single-process GTK4 + Tokio spatial desktop daemon.
 pub fn run_shell_daemon(args: ShellCliArgs) -> Result<(), String> {
+    super::gtk_log_guard::install_gtk_critical_capture();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(3)
         .thread_name("niridesk-tokio")

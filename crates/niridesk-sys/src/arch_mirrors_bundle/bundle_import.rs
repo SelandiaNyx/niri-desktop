@@ -397,7 +397,11 @@ async fn inspect_and_extract_bundle_staged(
         verify_extracted_tree_recursive(&stage_root, &stage_root)?;
 
         let manifest_path = stage_root.join(BUNDLE_MANIFEST_FILENAME);
-        let manifest_bytes = fs::read(&manifest_path)?;
+        let manifest_bytes = crate::fs_safe::read_bytes_bounded_strict(
+            &manifest_path,
+            MAX_BUNDLE_SINGLE_FILE_BYTES as usize,
+            true,
+        )?;
         let manifest: PortableBundleManifest = serde_json::from_slice(&manifest_bytes)?;
         if manifest.format_version != BUNDLE_FORMAT_VERSION {
             return Err(SystemOpsError::Validation(format!(
@@ -422,7 +426,11 @@ async fn inspect_and_extract_bundle_staged(
                 )));
             }
             let extracted_file = stage_root.join(rel);
-            let bytes = fs::read(&extracted_file)?;
+            let bytes = crate::fs_safe::read_bytes_bounded_strict(
+                &extracted_file,
+                MAX_BUNDLE_SINGLE_FILE_BYTES as usize,
+                true,
+            )?;
             let Some(&expected_sha) = digest_map.get(rel.as_str()) else {
                 return Err(SystemOpsError::Validation(format!(
                     "archive member '{rel}' is missing from manifest.files"
@@ -610,7 +618,11 @@ pub async fn import_portable_bundle_transactional_in(
                     let sub_rel = rel.strip_prefix("niri/").unwrap_or(rel);
                     let src = stage_niri_src.join(sub_rel);
                     let dst = kdl_stage.0.join(sub_rel);
-                    let bytes = fs::read(&src)?;
+                    let bytes = crate::fs_safe::read_bytes_bounded_strict(
+                        &src,
+                        MAX_BUNDLE_SINGLE_FILE_BYTES as usize,
+                        true,
+                    )?;
                     atomic_write_file(&dst, &bytes, 0o600)?;
                     targets.push(dst);
                 }
@@ -653,7 +665,11 @@ pub async fn import_portable_bundle_transactional_in(
                 &roots_owned.state_dir
             };
             ensure_no_symlink_components_under(base_root, &dst_path)?;
-            let bytes = fs::read(stage_root.join(rel))?;
+            let bytes = crate::fs_safe::read_bytes_bounded_strict(
+                &stage_root.join(rel),
+                MAX_BUNDLE_SINGLE_FILE_BYTES as usize,
+                true,
+            )?;
             prepared.push((dst_path, base_root.clone(), mode, bytes, rel.clone()));
         }
 
@@ -662,17 +678,27 @@ pub async fn import_portable_bundle_transactional_in(
         let mut backup_count = 0_usize;
 
         for (dst_path, _root, target_mode, _bytes, rel) in &prepared {
-            if dst_path.is_file() {
-                let orig_mode = fs::metadata(dst_path)
-                    .map(|m| m.permissions().mode() & 0o777)
-                    .unwrap_or(*target_mode);
-                let old_bytes = fs::read(dst_path)?;
-                let spec_id = format!("bundle_import.{}", rel.replace('/', "_"));
-                create_config_backup_bytes(&roots_owned.backups_root, &spec_id, &old_bytes)?;
-                backup_count += 1;
-                rollback.push((dst_path.clone(), orig_mode, Some(old_bytes)));
-            } else {
-                rollback.push((dst_path.clone(), *target_mode, None));
+            match crate::fs_safe::read_bytes_bounded_strict(
+                dst_path,
+                MAX_BUNDLE_SINGLE_FILE_BYTES as usize,
+                true,
+            ) {
+                Ok(old_bytes) => {
+                    let orig_mode = fs::symlink_metadata(dst_path)
+                        .map(|m| m.permissions().mode() & 0o777)
+                        .unwrap_or(*target_mode);
+                    let spec_id = format!("bundle_import.{}", rel.replace('/', "_"));
+                    create_config_backup_bytes(&roots_owned.backups_root, &spec_id, &old_bytes)?;
+                    backup_count += 1;
+                    rollback.push((dst_path.clone(), orig_mode, Some(old_bytes)));
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    rollback.push((dst_path.clone(), *target_mode, None));
+                }
+                Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                    return Err(SystemOpsError::PermissionDenied(e.to_string()));
+                }
+                Err(e) => return Err(SystemOpsError::Io(e)),
             }
         }
 

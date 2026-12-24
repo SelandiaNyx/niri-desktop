@@ -320,21 +320,18 @@ pub async fn export_portable_bundle_from(
                 let Some((src_path, _mode)) = roots_owned.resolve_target_path(archive_rel) else {
                     continue;
                 };
-                // Skip missing or symlinked per-file entries cleanly.
-                let Ok(meta) = fs::symlink_metadata(&src_path) else {
+                // Skip missing, symlinked, non-regular, or oversize per-file entries without TOCTOU.
+                let Ok(bytes) = crate::fs_safe::read_bytes_bounded_strict(
+                    &src_path,
+                    MAX_BUNDLE_SINGLE_FILE_BYTES as usize,
+                    true,
+                ) else {
                     continue;
                 };
-                if meta.file_type().is_symlink() || !meta.is_file() {
-                    continue;
-                }
-                if meta.len() > MAX_BUNDLE_SINGLE_FILE_BYTES {
-                    continue;
-                }
-                total_bytes = total_bytes.saturating_add(meta.len());
+                total_bytes = total_bytes.saturating_add(bytes.len() as u64);
                 if total_bytes > MAX_BUNDLE_TOTAL_UNCOMPRESSED_BYTES {
                     break;
                 }
-                let bytes = fs::read(&src_path)?;
                 let staged_dst = stage.0.join(archive_rel);
                 atomic_write_file(&staged_dst, &bytes, 0o600)?;
 
@@ -405,7 +402,11 @@ pub async fn export_portable_bundle_from(
                 )));
             }
             let src = stage_guard.0.join(rel);
-            let data = fs::read(&src)?;
+            let data = crate::fs_safe::read_bytes_bounded_strict(
+                &src,
+                MAX_BUNDLE_SINGLE_FILE_BYTES as usize,
+                true,
+            )?;
             let mut hdr = tar::Header::new_gnu();
             hdr.set_size(data.len() as u64);
             hdr.set_mode(0o600);

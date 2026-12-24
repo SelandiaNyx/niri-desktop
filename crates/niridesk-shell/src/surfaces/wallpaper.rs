@@ -259,6 +259,7 @@ impl WallpaperSurface {
         self.using_procedural.set(true);
         let was_gl = crate::wayland_bridge::window_uses_gl_renderer(&self.window);
         if self.window.is_visible() {
+            crate::surfaces::disarm_window_tooltip_query(&self.window);
             self.window.set_visible(false);
         }
         self.window.set_opacity(1.0);

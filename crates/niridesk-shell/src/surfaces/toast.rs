@@ -206,6 +206,7 @@ impl ToastOverlaySurface {
         }
         self.rebuild_cards();
         self.window.set_opacity(1.0);
+        self.window.set_can_target(true);
         if !self.window.is_visible() {
             self.hovered.set(false);
             self.window.set_visible(true);

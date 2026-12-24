@@ -247,7 +247,7 @@ impl ShellCoordinator {
             self.pending_kb_modes
                 .insert(key, (win.clone(), KeyboardMode::None));
         }
-        win.set_can_target(false);
+        crate::surfaces::disarm_window_tooltip_query(win);
         if !preserve_opacity {
             win.set_opacity(0.0);
         }
@@ -426,6 +426,7 @@ impl ShellCoordinator {
             if gtk4_layer_shell::is_supported() && win.keyboard_mode() != KeyboardMode::None {
                 win.set_keyboard_mode(KeyboardMode::None);
             }
+            crate::surfaces::disarm_window_tooltip_query(&win);
             win.set_visible(false);
             win.set_opacity(1.0);
             // Leave `can_target` false while unmapped; `present_layer_surface` unconditionally

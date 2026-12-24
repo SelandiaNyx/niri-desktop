@@ -357,7 +357,7 @@ pub fn render_proxy_environment_d_conf(cfg: &SystemProxyConfig) -> Result<String
 
 /// Read the isolated proxy configuration from an explicit drop-in file path.
 pub fn probe_system_proxy_config_at(path: &Path) -> SystemProxyConfig {
-    let Ok(raw) = fs::read_to_string(path) else {
+    let Ok(raw) = crate::fs_safe::read_string_bounded_strict(path, 256 * 1024, false) else {
         return SystemProxyConfig {
             enabled: false,
             http_proxy: String::new(),

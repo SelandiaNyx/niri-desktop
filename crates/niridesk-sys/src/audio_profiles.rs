@@ -844,7 +844,7 @@ pub fn probe_echo_cancel_status_in(
     let conf_path = xdg_config_dir.join(PIPEWIRE_ECHO_CANCEL_REL);
     let conf_installed = conf_path.is_file();
     let options = if conf_installed {
-        fs::read_to_string(&conf_path)
+        crate::fs_safe::read_string_bounded_strict(&conf_path, 256 * 1024, false)
             .ok()
             .and_then(|txt| parse_echo_cancel_conf(&txt))
             .unwrap_or_default()

@@ -27,7 +27,7 @@ struct GpuPrefJsonRecord {
 /// Load per-app GPU routing preferences (`dGPU` vs `iGPU` vs `Auto`) from `gpu_app_prefs.json`.
 pub fn load_gpu_app_routing_prefs(state_dir: &Path) -> HashMap<String, GpuLaunchMode> {
     let path = state_dir.join("gpu_app_prefs.json");
-    let Ok(bytes) = fs::read(path) else {
+    let Ok(bytes) = crate::fs_safe::read_bytes_bounded_strict(&path, 512 * 1024, true) else {
         return HashMap::new();
     };
     let Ok(raw) = serde_json::from_slice::<HashMap<String, Value>>(&bytes) else {
@@ -402,7 +402,7 @@ struct CpuAffinityJsonRecord {
 /// from `cpu_affinity_prefs.json`.
 pub fn load_cpu_affinity_prefs(state_dir: &Path) -> HashMap<String, Vec<u32>> {
     let path = state_dir.join("cpu_affinity_prefs.json");
-    let Ok(bytes) = fs::read(path) else {
+    let Ok(bytes) = crate::fs_safe::read_bytes_bounded_strict(&path, 512 * 1024, true) else {
         return HashMap::new();
     };
     let Ok(raw) = serde_json::from_slice::<HashMap<String, CpuAffinityJsonRecord>>(&bytes) else {
@@ -558,4 +558,33 @@ pub fn apply_cpu_affinity_to_pids(pids: &[i32], cpus: &[u32]) -> (usize, usize) 
         }
     }
     (procs_ok, threads_ok)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_and_cpu_affinity_loaders_reject_symlinks() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let tmp = std::env::temp_dir().join(format!(
+            "niridesk-affinity-symlink-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&tmp).expect("create temp dir");
+
+        let real_gpu = tmp.join("real_gpu.json");
+        fs::write(&real_gpu, r#"{"steam.desktop":{"mode":"dgpu","updated_at_ms":1}}"#).unwrap();
+        std::os::unix::fs::symlink(&real_gpu, tmp.join("gpu_app_prefs.json")).unwrap();
+        assert!(load_gpu_app_routing_prefs(&tmp).is_empty());
+
+        let real_cpu = tmp.join("real_cpu.json");
+        fs::write(&real_cpu, r#"{"steam.desktop":{"cpus":[0,1],"updated_at_ms":1}}"#).unwrap();
+        std::os::unix::fs::symlink(&real_cpu, tmp.join("cpu_affinity_prefs.json")).unwrap();
+        assert!(load_cpu_affinity_prefs(&tmp).is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

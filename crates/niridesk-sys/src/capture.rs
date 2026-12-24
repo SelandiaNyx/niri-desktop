@@ -536,7 +536,7 @@ impl ScreenRecorderConfig {
 
     /// Load saved screen recorder configuration from `path`, falling back cleanly to defaults.
     pub fn load_from(path: &Path) -> Self {
-        std::fs::read_to_string(path)
+        crate::fs_safe::read_string_bounded_strict(path, 64 * 1024, true)
             .ok()
             .and_then(|raw| serde_json::from_str::<Self>(&raw).ok())
             .unwrap_or_default()
@@ -1236,5 +1236,41 @@ mod tests {
             parse_niridesk_capture_region_output(b"", b"Wayland display closed", false, planned, false),
             Err(CaptureError::CommandFailed(msg)) if msg.contains("Wayland display closed")
         ));
+    }
+
+    #[test]
+    fn screen_recorder_config_rejects_symlink_and_oversize_files() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let tmp = std::env::temp_dir().join(format!(
+            "niridesk-rec-cfg-strict-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+
+        let real = tmp.join("real.json");
+        let cfg = ScreenRecorderConfig {
+            fps: RecordFps::Fps120,
+            ..ScreenRecorderConfig::default()
+        };
+        cfg.save_to(&real).expect("save valid recorder config");
+        assert_eq!(ScreenRecorderConfig::load_from(&real).fps, RecordFps::Fps120);
+
+        let sym = tmp.join("sym.json");
+        std::os::unix::fs::symlink(&real, &sym).expect("create symlink");
+        assert_eq!(
+            ScreenRecorderConfig::load_from(&sym),
+            ScreenRecorderConfig::default()
+        );
+
+        let big = tmp.join("big.json");
+        let big_bytes = vec![b' '; 70 * 1024];
+        std::fs::write(&big, big_bytes).expect("write oversize file");
+        assert_eq!(
+            ScreenRecorderConfig::load_from(&big),
+            ScreenRecorderConfig::default()
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

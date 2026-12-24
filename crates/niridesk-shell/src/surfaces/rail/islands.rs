@@ -39,8 +39,8 @@ use niridesk_design::tr;
 use niridesk_ipc::{DockEdge, RailStyle, UiLocale};
 
 use crate::surfaces::{
-    init_layer_window, resolve_primary_gdk_monitor, sync_window_monitor,
-    unmap_window_when_frame_idle,
+    disarm_window_tooltip_query, init_layer_window, resolve_primary_gdk_monitor,
+    sync_window_monitor, unmap_window_when_frame_idle,
 };
 
 /// Detach `widget` cleanly from whichever `gtk4::Box` or `gtk4::Window` currently owns it.
@@ -511,9 +511,9 @@ impl RailIslandHost {
     }
 
     fn defer_hide_island(&self, idx: usize, win: &gtk4::ApplicationWindow) {
-        // Clear pointer hit-targeting before hiding/unmapping so GTK4 never synthesizes crossing
-        // events against a detached `GdkSurface` (`GDK_IS_SURFACE`).
-        win.set_can_target(false);
+        // Clear pointer hit-targeting and disarm any pending GTK4 tooltip timeout before
+        // hiding/unmapping so GTK4 never invokes `gdk_surface_get_device_position(NULL)`.
+        disarm_window_tooltip_query(win);
         if !win.is_visible() {
             if win.is_realized() && !win.is_mapped() && !self.island_should_be_visible(idx) {
                 let was_gl = crate::wayland_bridge::window_uses_gl_renderer(win);
@@ -627,6 +627,7 @@ impl RailIslandHost {
                 // Re-check current visibility flags so an empty elastic island (`apps` / `telemetry`)
                 // hidden during the frame-idle window is never resurrected by a stale remap callback.
                 if host_remap.island_should_be_visible(idx) {
+                    win_remap.set_can_target(true);
                     win_remap.set_visible(true);
                     host_remap.sync_dynamic_offsets();
                 }

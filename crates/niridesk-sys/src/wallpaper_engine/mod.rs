@@ -230,7 +230,7 @@ pub(crate) fn write_runtime_renderer_pid(pid: u32) {
 
 pub(crate) fn reap_stale_managed_renderer_pid() {
     let pid_file = runtime_renderer_pid_path();
-    let Ok(raw) = fs::read_to_string(&pid_file) else {
+    let Ok(raw) = crate::fs_safe::read_string_bounded_strict(&pid_file, 64, true) else {
         return;
     };
     let _ = fs::remove_file(&pid_file);

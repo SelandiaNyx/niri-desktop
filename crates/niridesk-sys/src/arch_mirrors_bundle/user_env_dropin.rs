@@ -233,26 +233,20 @@ pub fn load_user_env_vars() -> Result<Vec<UserEnvEntry>, SystemOpsError> {
     load_user_env_vars_at(&default_user_env_dropin_path())
 }
 
-/// Symlink-safe reader for `61-niridesk-user-env.conf` at an explicit path.
+/// Symlink-safe bounded reader for `61-niridesk-user-env.conf` at an explicit path.
 pub fn load_user_env_vars_at(path: &Path) -> Result<Vec<UserEnvEntry>, SystemOpsError> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(SystemOpsError::PermissionDenied(format!(
-                    "refusing to read symlinked environment drop-in: {}",
-                    path.display()
-                )));
-            }
-            if !meta.is_file() {
-                return Err(SystemOpsError::Validation(format!(
-                    "expected regular file at {}",
-                    path.display()
-                )));
-            }
-            let raw = fs::read_to_string(path)?;
-            Ok(parse_user_env_conf(&raw))
-        }
+    match crate::fs_safe::read_string_bounded_strict(path, 256 * 1024, true) {
+        Ok(raw) => Ok(parse_user_env_conf(&raw)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+            let msg = e.to_string();
+            if msg.contains("non-regular") {
+                Err(SystemOpsError::Validation(msg))
+            } else {
+                Err(SystemOpsError::PermissionDenied(msg))
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::InvalidData => Err(SystemOpsError::Validation(e.to_string())),
         Err(e) => Err(SystemOpsError::Io(e)),
     }
 }

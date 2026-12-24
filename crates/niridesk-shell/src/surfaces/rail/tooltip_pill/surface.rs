@@ -159,6 +159,7 @@ impl RailTooltipSurface {
             let _ = self.ui_tx.send(UiEvent::StageTooltipPush(None));
         }
         if self.window.is_visible() {
+            crate::surfaces::disarm_window_tooltip_query(&self.window);
             self.window.set_visible(false);
         }
     }

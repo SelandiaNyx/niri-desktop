@@ -26,6 +26,7 @@
 //!   re-entering `ShellCoordinator` or scheduling sibling main-loop callbacks.
 
 mod domain_pipelines;
+mod gtk_log_guard;
 mod ipc_dispatch;
 mod passkey_events;
 mod runtime;
@@ -489,6 +490,10 @@ impl ShellCoordinator {
         let mut errs = self.css_errors.borrow_mut();
         if !errs.is_empty() {
             self.model.gtk_warnings.extend(errs.drain(..));
+        }
+        let runtime_criticals = gtk_log_guard::take_captured_gtk_criticals();
+        if !runtime_criticals.is_empty() {
+            self.model.gtk_warnings.extend(runtime_criticals);
         }
     }
 

@@ -7,7 +7,6 @@
 
 use std::collections::HashSet;
 use std::env;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -446,7 +445,7 @@ pub fn render_mangohud_config(
 /// Probe MangoHud installation and read active preset from a specific config path.
 pub fn probe_mangohud_status_at(path: &Path) -> MangoHudStatus {
     let installed = command_in_path("mangohud");
-    let raw = fs::read_to_string(path).ok();
+    let raw = crate::fs_safe::read_string_bounded_strict(path, 256 * 1024, false).ok();
     let config_exists = raw.is_some();
     let (active_preset, position, pci_dev) = raw
         .as_deref()
@@ -477,7 +476,7 @@ pub fn apply_mangohud_preset_at(
     position: MangoHudPosition,
     preferred_pci_dev: Option<&str>,
 ) -> Result<MangoHudStatus, SystemOpsError> {
-    let existing_raw = fs::read_to_string(path).ok();
+    let existing_raw = crate::fs_safe::read_string_bounded_strict(path, 256 * 1024, false).ok();
     let existing_pci = existing_raw
         .as_deref()
         .and_then(|raw| parse_mangohud_config(raw).2);

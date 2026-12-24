@@ -510,6 +510,7 @@ impl PolkitDialogSurface {
         if gtk4_layer_shell::is_supported() {
             self.window.set_keyboard_mode(KeyboardMode::Exclusive);
         }
+        self.window.set_can_target(true);
         self.window.set_visible(true);
         self.window.present();
         self.grab_initial_focus();

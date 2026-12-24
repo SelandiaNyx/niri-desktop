@@ -116,7 +116,7 @@ fn write_runtime_stage_pid(pid: u32) {
 /// after verifying `/proc/<pid>/cmdline` contains `niridesk-stage`. Never sends `SIGSTOP`.
 pub(crate) fn reap_stale_stage_pid() {
     let pid_file = runtime_stage_pid_path();
-    let Ok(raw) = fs::read_to_string(&pid_file) else {
+    let Ok(raw) = crate::fs_safe::read_string_bounded_strict(&pid_file, 64, true) else {
         return;
     };
     let _ = fs::remove_file(&pid_file);

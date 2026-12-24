@@ -105,6 +105,25 @@ const MAX_FRAME_WAIT_RETRIES: u8 = 44;
 /// DPMS-off or unplugged monitors can never spin the main loop forever.
 const MAX_PREPARING_WAIT_RETRIES: u8 = 125;
 
+/// Clear pointer hit-targeting on `win` and force an immediate GTK tooltip re-query while the
+/// surface is still realized.
+///
+/// Why this is required: upstream GTK 4.x `gdk_wayland_surface_hide` destroys `wl_surface`
+/// without synthesizing `GDK_LEAVE_NOTIFY` into `gtk_tooltip_handle_event_internal`, leaving the
+/// 500ms `tooltip->timeout_id` armed against `tooltip->last_native`. When `WidgetExt::unrealize`
+/// later clears `gtk_native_get_surface`, `tooltip_popup_timeout` passes `NULL` to
+/// `gdk_surface_get_device_position` and `_gtk_widget_find_at_coords`, emitting a pair of
+/// `GDK_IS_SURFACE` criticals (and aborting under `G_DEBUG=fatal-criticals`). Disabling
+/// `can_target` and calling `trigger_tooltip_query()` while `win` is realized makes GTK pick
+/// `NULL` on the active pointer surface and immediately cancel `tooltip->timeout_id` via
+/// `gtk_tooltip_hide_tooltip`.
+pub fn disarm_window_tooltip_query<W: IsA<gtk4::Widget>>(win: &W) {
+    win.set_can_target(false);
+    if win.is_realized() {
+        win.trigger_tooltip_query();
+    }
+}
+
 /// Hide `win` cleanly only once no Wayland frame is in-flight (`!surface_has_incomplete_frame`),
 /// deferring up to ~1.06s for incomplete frames and ~3.0s for stuck `GDK_FRAME_PREPARING`.
 /// In headless unit tests without an active frame clock or unmapped surfaces, hides synchronously.
@@ -133,6 +152,7 @@ pub fn unmap_window_when_frame_idle<W, V, F>(
         }
         if !w.is_mapped() {
             if w.is_visible() {
+                disarm_window_tooltip_query(w);
                 w.set_visible(false);
             }
             on_unmapped();
@@ -158,11 +178,13 @@ pub fn unmap_window_when_frame_idle<W, V, F>(
             );
         }
         if w.is_visible() {
+            disarm_window_tooltip_query(w);
             w.set_visible(false);
         }
         on_unmapped();
     }
 
+    disarm_window_tooltip_query(win.as_ref());
     step(win, still_valid, on_unmapped, 0);
 }
 
@@ -170,7 +192,7 @@ pub fn unmap_window_when_frame_idle<W, V, F>(
 /// `niridesk-tray-menu`) without unmapping mid-frame or calling `destroy()` synchronously inside
 /// a click, key-press, or focus-change signal callback.
 pub fn retire_and_destroy_transient_window(win: gtk4::Window) {
-    win.set_can_target(false);
+    disarm_window_tooltip_query(&win);
     win.set_opacity(0.0);
     if gtk4_layer_shell::is_supported() {
         win.set_keyboard_mode(KeyboardMode::None);
@@ -739,6 +761,26 @@ mod tests {
             super::retire_and_destroy_transient_window(win.clone());
             assert!(!win.can_target());
             assert_eq!(win.opacity(), 0.0);
+        });
+    }
+
+    #[test]
+    fn disarm_window_tooltip_query_clears_targeting_safely_offscreen() {
+        crate::run_on_gtk_test_thread(|| {
+            use gtk4::prelude::*;
+            let win = gtk4::Window::new();
+            win.set_decorated(false);
+            assert!(win.can_target());
+            super::disarm_window_tooltip_query(&win);
+            assert!(!win.can_target());
+
+            if crate::init_gtk_test_display() {
+                win.set_can_target(true);
+                WidgetExt::realize(&win);
+                super::disarm_window_tooltip_query(&win);
+                assert!(!win.can_target());
+                WidgetExt::unrealize(&win);
+            }
         });
     }
 }
