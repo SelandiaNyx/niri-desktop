@@ -268,15 +268,29 @@ fn run_self_test(opts: &CliOptions) -> Result<(), String> {
         .map_err(|e| format!("session resolution failed: {e}"))?;
     let active_session = &sessions[session_idx];
 
-    // 4. Real Unix socket mock `greetd` end-to-end authentication & retry test.
+    // 4. Real Unix socket mock `greetd` end-to-end authentication & retry test in a private 0o700 dir.
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let mock_sock = env::temp_dir().join(format!(
-        "niridesk-greeter-selftest-{}-{nanos}.sock",
-        std::process::id()
-    ));
+    let private_base = niridesk_sys::fs_safe::private_runtime_or_temp_dir("greeter-selftest")
+        .map_err(|e| format!("failed to prepare private self-test dir: {e}"))?;
+    let stage_dir = private_base.join(format!("run-{}-{nanos}", std::process::id()));
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&stage_dir)
+            .map_err(|e| format!("failed to create private self-test dir: {e}"))?;
+    }
+    let _stage_guard = TempDirGuard(stage_dir.clone());
+    let mock_sock = stage_dir.join("greetd.sock");
     let server = MockGreetdServer::spawn(
         mock_sock,
         MockGreetdConfig {
@@ -377,10 +391,7 @@ fn run_self_test(opts: &CliOptions) -> Result<(), String> {
         return Err("renderer produced invalid hit regions".to_string());
     }
 
-    let tmp_png = env::temp_dir().join(format!(
-        "niridesk-greeter-selftest-{}-{nanos}.png",
-        std::process::id()
-    ));
+    let tmp_png = stage_dir.join("preview.png");
     render_greeter_preview_png(
         &tmp_png,
         960,
@@ -389,8 +400,9 @@ fn run_self_test(opts: &CliOptions) -> Result<(), String> {
         &params,
     )
     .map_err(|e| format!("PNG preview render failed: {e}"))?;
-    let png_bytes = fs::read(&tmp_png).map_err(|e| format!("failed reading preview PNG: {e}"))?;
-    let _ = fs::remove_file(&tmp_png);
+    let png_bytes =
+        niridesk_sys::fs_safe::read_bytes_bounded_strict(&tmp_png, 32 * 1024 * 1024, true)
+            .map_err(|e| format!("failed reading preview PNG: {e}"))?;
     if png_bytes.len() < 1024 || &png_bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
         return Err("rendered preview PNG header/size invalid".to_string());
     }

@@ -873,6 +873,16 @@ impl MediaTelemetrySection {
     }
 }
 
+impl Drop for MediaTelemetrySection {
+    fn drop(&mut self) {
+        self.stop_playback_timer();
+        if let Some(src) = self.seek_debounce_id.borrow_mut().take() {
+            src.remove();
+        }
+        self.art_gen.set(self.art_gen.get().wrapping_add(1));
+    }
+}
+
 pub(super) fn push_waveform_sample(buf: &mut VecDeque<f32>, val: f32) {
     if buf.len() >= MAX_WAVEFORM_SAMPLES {
         buf.pop_front();

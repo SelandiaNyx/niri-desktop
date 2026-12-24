@@ -5,6 +5,12 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Self-Test Private `0o700` Isolation & MediaTelemetry `Drop` Cleanup (Track 3 — Sub-Wave I13)
+- **`crates/niridesk-greeter/src/main.rs`**: Isolated `--self-test` `mock_sock` and `preview.png` inside a unique `0o700` RAII subdir under `fs_safe::private_runtime_or_temp_dir("greeter-selftest")`, and migrated preview PNG verification read to `32 MiB` `O_NOFOLLOW` `fs_safe::read_bytes_bounded_strict`.
+- **`crates/niridesk-stage/src/self_test.rs`**: Replaced bare `make_temp_dir` with RAII `SelfTestTempDir` (owner/`0o077`-checked `$XDG_RUNTIME_DIR` fallback to `temp_dir`, `AtomicU64` + `0o700`, automatic `remove_dir_all` on drop; +1 unit test `self_test_temp_dir_uses_private_0700_mode_and_cleans_up_on_drop`).
+- **`crates/niridesk-shell/src/surfaces/quick_deck/media_telemetry.rs`**: Added `impl Drop for MediaTelemetrySection` stopping `playback_tick_id` and `seek_debounce_id` timers and advancing `art_gen` so in-flight album-art decodes never apply stale results after drop.
+- **Verified**: `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings, 4.26s), full 9-binary release build (exit 0, 1m 33s), `./check.sh --config && ./check.sh --tests` exit 0 (**`1,025` Rust files / `875` prod files / `136` `unsafe` files audited with 0 missing proofs**, **`SUITES=39 TOTAL_PASSED=1106 TOTAL_FAILED=0 TOTAL_IGNORED=0`**, **8/8 `--self-test` green**). 240 Hz isolated headless Chaos Monkey: **`CAIRO_SOLO` `ACTUAL_MRC=0`** (`"passed": true`, `"failures": []`, 5/5 stages, `p50=180 us`, `p95=4,799 us`, `p99=13,634 us`, `max=21,169 us`, `rss_delta_kib=3,672`, `fd_delta=0`, `wayland_keyboard_gate_verified=true`, `gtk_warnings=[]`, **`SHELL_ISSUES=0`**, **`NIRI_ISSUES=0`**) and default **`VULKAN_FIRST` `ACTUAL_MRC=0`** (`"passed": true`, `"failures": []`, 5/5 stages, `p50=147 us`, `p95=4,553 us`, `p99=8,475 us`, `max=15,579 us`, `rss_delta_kib=3,980`, `fd_delta=0`, `wayland_keyboard_gate_verified=true`, `gtk_warnings=[]`, **`SHELL_ISSUES=0`**, **`NIRI_ISSUES=0`**).
+
 ### Phase 2 Modularization (Track 1 — Sub-Wave M17)
 - **Decomposed top 5 remaining `>1,095`-line monoliths into 26 cohesive files** (`mod.rs` `20–43` LoC, every leaf `<= 563` LoC, `//!` identity headers throughout; zero API, widget, copy, CSS, or test loss):
   - `crates/niridesk-studio/src/domains/configs_audit/pacnew_audit/` (6 files: `mod.rs` 26, `helpers.rs` 113, `health_card.rs` 222, `pacnew_card.rs` 365, `pacnew_rows.rs` 452, `tests.rs` 71)

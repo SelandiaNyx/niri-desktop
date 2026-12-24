@@ -315,7 +315,8 @@ fn check_dmabuf_sysfs_and_d3cold_guard() -> Result<String, String> {
         return Err("decode_dmabuf_dev_t round-trip failed".to_string());
     }
 
-    let root = make_temp_dir("selftest-dmabuf");
+    let root_guard = SelfTestTempDir::new("selftest-dmabuf")?;
+    let root = root_guard.path();
     let dri_dir = root.join("dev-dri");
     let sys_drm = root.join("sys-class-drm");
     let pci_dev = root.join("pci-mock");
@@ -335,7 +336,7 @@ fn check_dmabuf_sysfs_and_d3cold_guard() -> Result<String, String> {
     symlink(&pci_dev, sys_render.join("device")).map_err(|e| e.to_string())?;
 
     let resolved = resolve_render_node_in_dir(dev_t, &dri_dir, &sys_drm);
-    let _ = std::fs::remove_dir_all(&root);
+    drop(root_guard);
     let Some(info) = resolved else {
         return Err("mock sysfs resolve_render_node_in_dir failed".to_string());
     };
@@ -468,13 +469,14 @@ fn check_ipc_protocol_and_image_codecs() -> Result<String, String> {
     }
 
     // 2. Verify symlink-refusing socket guard without leaving any temp artifacts behind.
-    let dir = make_temp_dir("selftest-ipc");
+    let dir_guard = SelfTestTempDir::new("selftest-ipc")?;
+    let dir = dir_guard.path();
     let target = dir.join("target.txt");
     let link = dir.join("stage.sock");
     std::fs::write(&target, "guard").map_err(|e| e.to_string())?;
     symlink(&target, &link).map_err(|e| e.to_string())?;
     let sym_res = StageIpcServer::bind(link);
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(dir_guard);
     if !matches!(sym_res, Err(ref msg) if msg.contains("symlink")) {
         return Err("StageIpcServer failed to refuse symlink path".to_string());
     }
@@ -685,17 +687,50 @@ fn scan_proc_maps_for_forbidden_libs() -> Result<Vec<String>, String> {
     Ok(found)
 }
 
-fn make_temp_dir(prefix: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "niridesk-stage-{prefix}-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    let _ = std::fs::create_dir_all(&dir);
-    dir
+struct SelfTestTempDir(PathBuf);
+
+impl SelfTestTempDir {
+    fn new(prefix: &str) -> Result<Self, String> {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        // SAFETY: `geteuid` has no preconditions and always succeeds.
+        let euid = unsafe { libc::geteuid() };
+        let base = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|dir| {
+                std::fs::symlink_metadata(dir)
+                    .map(|m| m.is_dir() && m.uid() == euid && (m.mode() & 0o077) == 0)
+                    .unwrap_or(false)
+            })
+            .unwrap_or_else(std::env::temp_dir);
+
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = base.join(format!(
+            "niridesk-stage-{prefix}-{}-{}-{seq}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|e| format!("failed to create private temp dir '{}': {e}", dir.display()))?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for SelfTestTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 #[cfg(test)]
@@ -708,5 +743,18 @@ mod tests {
         assert!(report.ok);
         assert_eq!(report.checks.len(), 10);
         assert!(report.forbidden_libs_found.is_empty());
+    }
+
+    #[test]
+    fn self_test_temp_dir_uses_private_0700_mode_and_cleans_up_on_drop() {
+        use std::os::unix::fs::MetadataExt;
+
+        let guard = SelfTestTempDir::new("unit-mode").expect("create private temp dir");
+        let path = guard.path().to_path_buf();
+        let meta = std::fs::symlink_metadata(&path).expect("stat temp dir");
+        assert!(meta.is_dir());
+        assert_eq!(meta.mode() & 0o777, 0o700);
+        drop(guard);
+        assert!(!path.exists(), "SelfTestTempDir must remove dir on drop");
     }
 }
