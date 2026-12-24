@@ -7,7 +7,7 @@
 //! - `controls_and_keys.rs`: OTP copy pill, snooze/quiet controls, and keyboard dispatcher.
 //! - `card_widgets.rs`: `DrawerRenderCtx`, stack headers, notification cards, and widget diffing.
 //! - `format_and_sig.rs`: filtering, localized badge strings, and row/group diff signatures.
-//! - `calendar_panel.rs`, `dnd_schedule.rs`, `grouping.rs`, `otp_extract.rs`, `tests.rs`.
+//! - `calendar_panel/`, `dnd_schedule.rs`, `grouping.rs`, `otp_extract.rs`, `tests.rs`.
 
 pub(crate) mod calendar_panel;
 mod card_widgets;
@@ -147,8 +147,8 @@ impl NotificationDrawerSurface {
             ui_tx.clone(),
         );
         #[cfg(test)]
-        let cal_grid = calendar.cal_grid.clone();
-        drawer.append(&calendar.card);
+        let cal_grid = calendar.cal_grid().clone();
+        drawer.append(calendar.card());
 
         // ---------------------------------------------------------------------
         // 2. Notification Controls Bar (`勿扰模式`, `全部已读`, `清空`)
@@ -413,7 +413,7 @@ impl NotificationDrawerSurface {
 
         // Full Capture-phase keyboard navigation (`Mod+N`)
         {
-            let cal_ref = calendar.clone();
+            let cal_weak = calendar.downgrade();
             let rctx = render_ctx.clone();
             let scroller_ref = scroller.clone();
             let win_ref = window.clone();
@@ -424,6 +424,9 @@ impl NotificationDrawerSurface {
             let key_ctrl = gtk4::EventControllerKey::new();
             key_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
             key_ctrl.connect_key_pressed(move |_, keyval, _, state| {
+                let Some(cal_ref) = cal_weak.upgrade() else {
+                    return glib::Propagation::Proceed;
+                };
                 let ctrl = state.contains(gdk4::ModifierType::CONTROL_MASK);
                 if ctrl && (keyval == gdk4::Key::f || keyval == gdk4::Key::F) {
                     let _ = search_ref.grab_focus();
