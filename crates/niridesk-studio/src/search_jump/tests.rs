@@ -1,0 +1,237 @@
+//! Unit tests for `search_jump` (fuzzy ranking, full card parity, Home modes, and strict
+//! single-language copy purity across all `zh_CN` / `en_US` catalog entries).
+
+use super::*;
+use niridesk_ipc::{StudioTab, UiLocale};
+
+#[test]
+fn jump_catalog_scores_wallpapers_display_fit_and_badge_zh() {
+    let catalog = build_jump_catalog(&[]);
+
+    let fit_hits = search_jump_catalog(&catalog, "壁纸适配", 8);
+    assert!(
+        fit_hits.iter().any(|h| matches!(
+            h.item.action,
+            JumpAction::NavigateCard {
+                card_id: "wallpapers-display-fit",
+                ..
+            }
+        )),
+        "expected wallpapers-display-fit in ZhCn query results"
+    );
+
+    let badge_hits = search_jump_catalog(&catalog, "主题预设", 10);
+    assert!(!badge_hits.is_empty(), "expected badge_zh match for 主题预设");
+    assert!(
+        badge_hits
+            .iter()
+            .all(|h| h.item.badge_zh == "主题预设" || h.score > 0),
+        "unexpected non-positive score in badge_zh hits"
+    );
+}
+
+#[test]
+fn jump_catalog_covers_wave9_and_10_controls_cleanly() {
+    let catalog = build_jump_catalog(&[]);
+    for (query, expected_card) in [
+        ("播完切换", "wallpapers-playlist"),
+        ("清空播放列表", "wallpapers-playlist"),
+        ("clear playlist", "wallpapers-playlist"),
+        ("wallpaper audio volume", "wallpapers-playlist"),
+        ("加入播放列表", "wallpapers-gallery"),
+        ("warp mouse focus", "input-devices"),
+        ("实时排版", "appearance-presets"),
+        ("bluetooth forget", "net-bluetooth"),
+        ("notification search ctrl+f", "notif-rules"),
+        ("透明大页 内核调优", "kernel-tunables"),
+        ("系统配置 编辑器", "configs-editor"),
+        ("开机自启", "pkg-browser"),
+        ("开机耗时 启动分析", "services-boot-profile"),
+        ("系统快照", "storage-snapper"),
+        ("硬盘健康 smart fstab", "storage-smart-fstab"),
+        ("smart health fstab", "storage-smart-fstab"),
+        ("定时任务 定时器", "services-timers"),
+        ("systemd timers schedule", "services-timers"),
+        ("主机名 网络校时", "appearance-timezone"),
+        ("DNS 预设", "net-wifi"),
+        ("进程 优先级 暂停", "perf-processes"),
+        ("自定义快捷键", "keybinds-table"),
+        ("系统总览", "home-overview"),
+        ("一键场景模式", "home-modes"),
+        ("场景模式", "home-modes"),
+        ("desktop modes", "home-modes"),
+        ("quick scene modes", "home-modes"),
+        ("一键修复", "home-autofix"),
+        ("快捷开关", "home-quick"),
+        ("整机状态", "home-overview"),
+        ("overview", "home-overview"),
+        ("one click fix", "home-autofix"),
+        // Wave B cards
+        ("登录终端 登录壁纸", "appearance-user-account"),
+        ("greeter wallpaper", "appearance-user-account"),
+        ("内核调度 睿频", "perf-scx-silicon"),
+        ("sched_ext eevdf", "perf-scx-silicon"),
+        ("温度 风扇 传感器", "perf-hwmon-matrix"),
+        ("hwmon rpm", "perf-hwmon-matrix"),
+        ("USB防断连 电池充电上限", "perf-usb-power"),
+        ("usb autosuspend logind", "perf-usb-power"),
+        ("无线外设 电量", "perf-wireless-battery"),
+        ("wireless battery bluez", "perf-wireless-battery"),
+        ("内存压缩 防卡死", "storage-zram-maint"),
+        ("zram zstd systemd-oomd", "storage-zram-maint"),
+        ("引导 启动项", "boot-kernels"),
+        ("grub systemd-boot", "boot-kernels"),
+        ("软件商店 精选软件", "pkg-app-store"),
+        ("curated apps", "pkg-app-store"),
+        ("仓库搜索 系统更新", "pkg-repo-search"),
+        ("aur search", "pkg-repo-search"),
+        ("监听端口 防火墙规则", "pkg-ports-rules"),
+        ("listening ports tcp udp", "pkg-ports-rules"),
+        // Domain 1 4-subtab & font/icon/cursor cards
+        ("侧栏 停靠 模糊 动效", "appearance-shell-layout"),
+        ("rail dock language blur motion", "appearance-shell-layout"),
+        ("系统字体 图标 指针", "appearance-fonts-themes"),
+        ("fontconfig nerd font icon cursor size", "appearance-fonts-themes"),
+        // Domain 5 sub-tabs & new VPN/Proxy/Hosts/Profiles cards
+        ("已保存的网络配置 自动连接", "net-profiles"),
+        ("saved profiles autoconnect", "net-profiles"),
+        ("WireGuard 隧道", "net-vpn"),
+        ("wireguard openvpn tunnel", "net-vpn"),
+        ("系统代理 SOCKS5", "net-proxy"),
+        ("http_proxy socks5 no_proxy", "net-proxy"),
+        ("hosts 自定义映射", "net-hosts"),
+        ("/etc/hosts custom entries", "net-hosts"),
+        // Wave 1 Track B Domain 4 modular cards
+        ("蓝牙 编码器 ldac", "audio-card-profiles"),
+        ("bluetooth codec sbc-xq", "audio-card-profiles"),
+        ("降噪 回声消除", "audio-echo-cancel"),
+        ("echo cancel webrtc", "audio-echo-cancel"),
+        ("ocr 取色", "capture-ocr-swatches"),
+        // Wave 1 Track D: Domain 10 Kernel Modules, Pacnew & Backup Archive
+        ("内核模块 黑名单", "kernel-modules"),
+        ("modprobe blacklist", "kernel-modules"),
+        ("pacnew pacsave", "pacnew-resolver"),
+        ("历史备份 归档", "config-backups-history"),
+        ("backup history archive", "config-backups-history"),
+        // Wave 1 Track C: Domain 3 Input Hardware, Fcitx5 & Extended Default Apps
+        ("已连接输入硬件设备 手柄 数位板", "input-hardware-inspector"),
+        ("fcitx5 输入法 重启", "input-fcitx5"),
+        ("pdf 压缩包 默认应用", "default-apps-media"),
+        // Wave 2 Track G: Domain 9 Notification History, Conflict-Aware Keybinds & Visual Window Rules
+        ("通知历史 测试通知", "notif-history"),
+        ("notification history test", "notif-history"),
+        ("应用窗口规则 防录屏 透明度", "niri-window-rules"),
+        ("window rules screencast privacy", "niri-window-rules"),
+        // Wave 2 Track H: Domain 2 Per-Output & Smart Policies
+        ("多屏壁纸分配", "wallpapers-output-assign"),
+        ("multi display assignment", "wallpapers-output-assign"),
+        ("智能遮挡暂停", "wallpapers-smart-policies"),
+        // Wave 5 Track 1: Flatpak Sandbox & Live Docker/Podman + Waydroid Launcher
+        ("flatpak 沙盒权限", "pkg-flatpak-sandbox"),
+        ("docker podman 日志", "pkg-live-containers"),
+        ("waydroid android 应用", "pkg-live-containers"),
+        // Wave 5 Track 3: Mirrorlist Benchmarker, Session Env Vars & Portable Bundle
+        ("镜像测速 mirrorlist rtt", "pkg-mirrorlist"),
+        ("mirrorlist speed benchmark", "pkg-mirrorlist"),
+        ("会话环境变量 environment.d", "configs-user-env"),
+        ("session environment proton wayland", "configs-user-env"),
+        ("便携迁移包 导出 tar.gz", "configs-portable-bundle"),
+        ("portable migration bundle", "configs-portable-bundle"),
+        // Wave 5 Track 2: Device Tree & Per-App Launch Profiles
+        ("pcie iommu 设备树 诊断报告", "perf-device-tree"),
+        ("iommu usb mbps diagnostic", "perf-device-tree"),
+        ("应用启动配方 环境变量", "perf-app-profiles"),
+        ("gamemode mangohud force wayland", "perf-app-profiles"),
+        // Wave 6 Track C: Resource Monitor Pro
+        ("网络吞吐 磁盘读写 iops", "perf-net-disk-io"),
+        ("network disk io iops", "perf-net-disk-io"),
+        // All-in-One Studio Beginner Onboarding, Terminal, IME & Deprecated Migration
+        ("新手就绪 引导清单", "home-onboarding"),
+        ("beginner readiness checklist", "home-onboarding"),
+        ("终端配置 alacritty kitty", "appearance-terminal"),
+        ("terminal emulator starship", "appearance-terminal"),
+        ("aur 助手 paru-bin yay-bin", "pkg-aur-onboarding"),
+        ("aur helper onboarding", "pkg-aur-onboarding"),
+        ("过期包 弃用 迁移", "pkg-deprecated-migration"),
+        ("deprecated orphan migrate", "pkg-deprecated-migration"),
+        ("拼音 云拼音 候选框", "input-fcitx5"),
+        ("中国大陆 镜像预设", "pkg-mirrorlist"),
+        ("通行密钥 passkey ssh", "pkg-passkey-vault"),
+        ("passkey fido2 ssh vault", "pkg-passkey-vault"),
+        // Wave E: All-in-One OS convergence cards
+        ("快照差异 coredump", "storage-snapper-coredump"),
+        ("snapper diff coredumpctl", "storage-snapper-coredump"),
+        ("多用户 指纹 fprintd", "appearance-users-bio-locale"),
+        ("fprintd pam locale vconsole", "appearance-users-bio-locale"),
+        ("固件 fwupd lvfs", "pkg-firmware-trust"),
+        ("fwupd thunderbolt trust", "pkg-firmware-trust"),
+        ("隐私护盾 摄像头 uvcvideo", "audio-privacy-shield"),
+        ("camera privacy shield uvcvideo", "audio-privacy-shield"),
+        ("打印机 cups ipp", "net-cups-printers"),
+        ("cups ipp printer queue", "net-cups-printers"),
+        ("唤醒源 acpi usb", "perf-wakeup-sources"),
+        ("acpi usb wakeup sources", "perf-wakeup-sources"),
+        ("无障碍 高对比度", "appearance-accessibility"),
+        ("accessibility high contrast", "appearance-accessibility"),
+        ("侧栏模块 农历", "appearance-rail-modules"),
+        ("rail modules capsules", "appearance-rail-modules"),
+        ("功耗 续航 节能", "perf-power-endurance"),
+        ("battery endurance power tune", "perf-power-endurance"),
+    ] {
+        let hits = search_jump_catalog(&catalog, query, 5);
+        assert!(
+            hits.iter().any(|h| matches!(
+                h.item.action,
+                JumpAction::NavigateCard { card_id, .. } if card_id == expected_card
+            )),
+            "expected '{expected_card}' for query '{query}'"
+        );
+    }
+}
+
+#[test]
+fn jump_catalog_registers_home_modes_in_home_tab() {
+    let catalog = build_jump_catalog(&[]);
+    let entry = catalog
+        .iter()
+        .find(|item| {
+            matches!(
+                item.action,
+                JumpAction::NavigateCard {
+                    tab: StudioTab::Home,
+                    card_id: "home-modes"
+                }
+            )
+        })
+        .expect("expected home-modes registered under StudioTab::Home");
+    assert_eq!(entry.tab, StudioTab::Home);
+    assert_eq!(entry.title(UiLocale::ZhCn), "一键场景模式");
+    assert_eq!(entry.title(UiLocale::EnUs), "Quick Scene Modes");
+}
+
+#[test]
+fn jump_catalog_all_entries_pass_strict_single_language_copy() {
+    let catalog = build_jump_catalog(&[]);
+    for item in &catalog {
+        for loc in UiLocale::ALL {
+            assert_eq!(
+                niridesk_design::validate_single_language_copy(loc, item.title(loc)),
+                Ok(()),
+                "title violation ({loc}): {:?}",
+                item.title(loc)
+            );
+            assert_eq!(
+                niridesk_design::validate_single_language_copy(loc, item.subtitle(loc)),
+                Ok(()),
+                "subtitle violation ({loc}): {:?}",
+                item.subtitle(loc)
+            );
+            assert_eq!(
+                niridesk_design::validate_single_language_copy(loc, item.badge(loc)),
+                Ok(()),
+                "badge violation ({loc}): {:?}",
+                item.badge(loc)
+            );
+        }
+    }
+}

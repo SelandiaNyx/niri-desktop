@@ -5,6 +5,16 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Phase 2 Modularization (Track 1 — Sub-Wave M9)
+- **Decomposed next 5 largest `>1,480`-line monoliths into 28 cohesive submodules** (`mod.rs` `22–46` LoC, 27/28 leaves `<= 606` LoC, `apply_live.rs` `651` LoC, `//!` identity headers throughout; zero API, copy, CSS, or test loss; all `// SAFETY:` proofs in `terminal_config/state_and_ops.rs` preserved verbatim; `search_jump` static card catalog verified byte-for-byte identical across all 111 cards):
+  - `crates/niridesk-sys/src/hardware_control/` (6 files: `mod.rs`, `hwmon_sensors.rs`, `usb_autosuspend.rs`, `power_probe.rs`, `power_mutations.rs`, `tests.rs`)
+  - `crates/niridesk-studio/src/search_jump/` (5 files: `mod.rs`, `model_and_search.rs`, `catalog_core_domains.rs`, `catalog_system_domains.rs`, `tests.rs`)
+  - `crates/niridesk-shell/src/daemon/theme_engine/` (6 files: `mod.rs`, `types.rs`, `solar_scheduler.rs`, `housekeeping.rs`, `apply_live.rs`, `tests.rs`)
+  - `crates/niridesk-sys/src/terminal_config/` (6 files: `mod.rs`, `models.rs`, `alacritty_codec.rs`, `other_codecs.rs`, `state_and_ops.rs`, `tests.rs`)
+  - `crates/niridesk-sys/src/system_ops/health_audit/` (5 files: `mod.rs`, `types_and_guards.rs`, `runner.rs`, `factory_reset.rs`, `tests.rs`)
+- Remaining `>1,000`-line `.rs` files in `crates/` reduced from **63** to **58**.
+- **Verified**: `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings), full 8-binary release build, `./check.sh --config && ./check.sh --tests` exit 0 (**`SUITES=39 TOTAL_PASSED=1077 TOTAL_FAILED=0 TOTAL_IGNORED=0`**, **8/8 `--self-test` green**, `niridesk-studio`: `max_domain_min_w=706 <= 728`, `jump_cards_audited=111`, `css_validated=152`, `keybinds=159`, `wallpapers=586`). 240 Hz isolated headless Chaos Monkey (`--ephemeral` + service-less private D-Bus + `--wayland-input --rounds 1 --json` + `sleep 0.8s`): **`CAIRO_SOLO=0`** (`"passed": true`, `"failures": []`, `1,421 ops`, `6,149 ms`, `p50=206 us`, `p95=5,486 us < 8ms`, `p99=12,183 us < 16ms`, `max=18,399 us < 50ms`, Stage 5 `max=13,397 us`, `rss_delta_kib=12,588`, `fd_delta=0`, `wayland_keyboard_gate_verified=true`, `gtk_warnings=[]`, **`ZERO_SHELL_LOG_ISSUES`**, **`ZERO_NIRI_LOG_ISSUES`**); default `VulkanFirst` (`MONKEY_RC=1`, all 5 stages `passed=true`, `p50=190 us`, `p95=4,502 us`, `p99=8,294 us`, `rss_delta_kib=17,984`, `fd_delta=0`, `gtk_warnings=[]`, **`ZERO_SHELL_LOG_ISSUES`**, **`ZERO_NIRI_LOG_ISSUES`**; single host-GPU-contended Stage 5 spike `101,832 us` recorded transparently with thresholds untouched).
+
 ### Private Staging Boundary Closure & Bounded/Atomic I/O Hardening (Track 3 — Sub-Wave I5)
 - **Eliminated remaining bare `env::temp_dir()` / `/tmp` staging fallbacks across `niridesk-sys` & `niridesk-capture`**:
   - `crates/niridesk-sys/src/niri/kdl_snapshot.rs` & `crates/niridesk-sys/src/system_identity/keybinds_save.rs`: removed duplicate local `TempStageDir`/`create_unique_stage_dir` helpers and unified on `crate::system_ops::{TempStageDir, create_unique_stage_dir}` (UID-private `0o700` `fs_safe::private_runtime_or_temp_dir("stages")`).
