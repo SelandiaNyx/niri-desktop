@@ -155,8 +155,11 @@ fn default_state_path() -> Result<PathBuf, SystemOpsError> {
     Ok(state.join("niridesk/accessibility.json"))
 }
 
+const MAX_ACCESSIBILITY_STATE_BYTES: usize = 64 * 1024;
+const MAX_GTK_INI_BYTES: usize = 256 * 1024;
+
 fn load_state_file(path: &Path) -> AccessibilityStateFile {
-    fs::read_to_string(path)
+    fs_safe::read_string_bounded_strict(path, MAX_ACCESSIBILITY_STATE_BYTES, true)
         .ok()
         .and_then(|raw| serde_json::from_str::<AccessibilityStateFile>(&raw).ok())
         .unwrap_or_default()
@@ -172,7 +175,7 @@ fn save_state_file(path: &Path, data: &AccessibilityStateFile) -> Result<(), Sys
 }
 
 fn gtk_animations_disabled_from_ini(path: &Path) -> Option<bool> {
-    let raw = fs::read_to_string(path).ok()?;
+    let raw = fs_safe::read_string_bounded_strict(path, MAX_GTK_INI_BYTES, false).ok()?;
     for line in raw.lines() {
         let trimmed = line.trim();
         if let Some(val) = trimmed.strip_prefix("gtk-enable-animations")
@@ -402,4 +405,41 @@ pub fn restore_accessibility_baseline(
     };
     save_state_file(&state_path, &cleared)?;
     Ok(Some(cleared.current))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn accessibility_state_loader_rejects_symlink_and_oversized_file() {
+        let base = fs_safe::private_runtime_or_temp_dir("accessibility-safe-read").unwrap();
+        let real = base.join("real.json");
+        let link = base.join("accessibility.json");
+        let huge = base.join("huge.json");
+        let _ = fs::remove_file(&link);
+
+        let payload = serde_json::to_vec(&AccessibilityStateFile {
+            current: AccessibilityState {
+                cursor_size: 48,
+                high_contrast: true,
+                ..AccessibilityState::default()
+            },
+            baseline: None,
+        })
+        .unwrap();
+        fs::write(&real, &payload).unwrap();
+        symlink(&real, &link).unwrap();
+        fs::write(&huge, vec![b' '; MAX_ACCESSIBILITY_STATE_BYTES + 128]).unwrap();
+
+        assert!(!load_state_file(&link).current.high_contrast);
+        assert_eq!(load_state_file(&huge).current.cursor_size, 24);
+        assert!(load_state_file(&real).current.high_contrast);
+
+        let _ = fs::remove_file(&link);
+        let _ = fs::remove_file(&real);
+        let _ = fs::remove_file(&huge);
+        let _ = fs::remove_dir_all(&base);
+    }
 }

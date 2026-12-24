@@ -18,8 +18,7 @@
 //!   - Bounded read size (`16 KiB`) and zero `.unwrap()`/`.expect()` on fallible I/O.
 
 use std::env;
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -105,19 +104,7 @@ pub fn oobe_state_path(state_dir: &Path) -> PathBuf {
 /// or contains invalid JSON.
 pub fn load_oobe_state(state_dir: &Path) -> Option<OobeState> {
     let path = oobe_state_path(state_dir);
-    let meta = fs::symlink_metadata(&path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_OOBE_FILE_BYTES {
-        return None;
-    }
-    let mut file = File::open(&path).ok()?;
-    let mut buf = Vec::new();
-    file.by_ref()
-        .take(MAX_OOBE_FILE_BYTES + 1)
-        .read_to_end(&mut buf)
-        .ok()?;
-    if buf.len() as u64 > MAX_OOBE_FILE_BYTES {
-        return None;
-    }
+    let buf = fs_safe::read_bytes_bounded_strict(&path, MAX_OOBE_FILE_BYTES as usize, true).ok()?;
     serde_json::from_slice::<OobeState>(&buf).ok()
 }
 

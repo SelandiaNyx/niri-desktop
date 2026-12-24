@@ -321,11 +321,7 @@ impl TraySection {
     /// Dismiss any transient standalone Stage tray menu window cleanly.
     pub fn dismiss_standalone_menu(&self) {
         if let Some(win) = self.standalone_menu.borrow_mut().take() {
-            if gtk4_layer_shell::is_supported() {
-                win.set_keyboard_mode(KeyboardMode::None);
-            }
-            win.set_visible(false);
-            win.destroy();
+            crate::surfaces::retire_and_destroy_transient_window(win);
         }
     }
 
@@ -372,7 +368,11 @@ impl TraySection {
 
         let slot_for_close = Rc::clone(&self.standalone_menu);
         let win_weak = win.downgrade();
+        let retired = Rc::new(Cell::new(false));
         let close_fn: Rc<dyn Fn()> = Rc::new(move || {
+            if retired.replace(true) {
+                return;
+            }
             let Some(w_close) = win_weak.upgrade() else {
                 return;
             };
@@ -383,11 +383,7 @@ impl TraySection {
             if matches {
                 let _ = slot_for_close.borrow_mut().take();
             }
-            if gtk4_layer_shell::is_supported() {
-                w_close.set_keyboard_mode(KeyboardMode::None);
-            }
-            w_close.set_visible(false);
-            w_close.destroy();
+            crate::surfaces::retire_and_destroy_transient_window(w_close);
         });
 
         let ctx = DbusMenuRenderCtx {

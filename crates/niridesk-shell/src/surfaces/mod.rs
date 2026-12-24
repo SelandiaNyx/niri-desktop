@@ -40,8 +40,8 @@ use niridesk_ipc::DockEdge;
 /// Unmapping a `gtk4-layer-shell` surface (`set_visible(false)`) while a frame is in flight
 /// destroys `zwlr_layer_surface_v1` / detaches `wl_buffer` mid-frame, triggering
 /// `GDK_FRAME_PREPARING` runtime checks and Mesa EGL `wl_buffer` deadlocks on subsequent maps.
-pub fn surface_has_incomplete_frame(window: &gtk4::ApplicationWindow) -> bool {
-    let Some(clock) = window.frame_clock() else {
+pub fn surface_has_incomplete_frame<W: IsA<gtk4::Window>>(window: &W) -> bool {
+    let Some(clock) = window.as_ref().frame_clock() else {
         return false;
     };
     let timings = clock
@@ -55,7 +55,7 @@ pub fn surface_has_incomplete_frame(window: &gtk4::ApplicationWindow) -> bool {
 /// `gdk_frame_timings_get_result` was introduced in GTK 4.24; resolving it lazily via `dlsym`
 /// preserves GTK 4.12–4.22 dynamic-link ABI compatibility while keeping full `GDK_FRAME_PREPARING`
 /// detection on GTK >= 4.24 (older GTK gracefully falls back to `!t.is_complete()`).
-pub fn surface_is_frame_preparing(window: &gtk4::ApplicationWindow) -> bool {
+pub fn surface_is_frame_preparing<W: IsA<gtk4::Window>>(window: &W) -> bool {
     use glib::translate::ToGlibPtr;
     use std::ffi::{c_int, c_void};
     use std::sync::OnceLock;
@@ -82,7 +82,7 @@ pub fn surface_is_frame_preparing(window: &gtk4::ApplicationWindow) -> bool {
         return false;
     };
 
-    let Some(clock) = window.frame_clock() else {
+    let Some(clock) = window.as_ref().frame_clock() else {
         return false;
     };
     let timings = clock
@@ -108,29 +108,32 @@ const MAX_PREPARING_WAIT_RETRIES: u8 = 125;
 /// Hide `win` cleanly only once no Wayland frame is in-flight (`!surface_has_incomplete_frame`),
 /// deferring up to ~1.06s for incomplete frames and ~3.0s for stuck `GDK_FRAME_PREPARING`.
 /// In headless unit tests without an active frame clock or unmapped surfaces, hides synchronously.
-pub fn unmap_window_when_frame_idle<V, F>(
-    win: gtk4::ApplicationWindow,
+pub fn unmap_window_when_frame_idle<W, V, F>(
+    win: W,
     still_valid: V,
     on_unmapped: F,
 ) where
+    W: IsA<gtk4::Window> + Clone + 'static,
     V: Fn() -> bool + 'static,
     F: FnOnce() + 'static,
 {
-    fn step<V, F>(
-        win: gtk4::ApplicationWindow,
+    fn step<W, V, F>(
+        win: W,
         still_valid: V,
         on_unmapped: F,
         retries: u8,
     ) where
+        W: IsA<gtk4::Window> + Clone + 'static,
         V: Fn() -> bool + 'static,
         F: FnOnce() + 'static,
     {
+        let w = win.as_ref();
         if !still_valid() {
             return;
         }
-        if !win.is_mapped() {
-            if win.is_visible() {
-                win.set_visible(false);
+        if !w.is_mapped() {
+            if w.is_visible() {
+                w.set_visible(false);
             }
             on_unmapped();
             return;
@@ -142,7 +145,7 @@ pub fn unmap_window_when_frame_idle<V, F>(
         } else {
             retries < MAX_FRAME_WAIT_RETRIES && incomplete
         };
-        if win.is_visible() && should_wait {
+        if w.is_visible() && should_wait {
             glib::timeout_add_local_once(Duration::from_millis(24), move || {
                 step(win, still_valid, on_unmapped, retries.saturating_add(1));
             });
@@ -154,13 +157,34 @@ pub fn unmap_window_when_frame_idle<V, F>(
                 "forcing layer-shell unmap after GDK_FRAME_PREPARING retry ceiling"
             );
         }
-        if win.is_visible() {
-            win.set_visible(false);
+        if w.is_visible() {
+            w.set_visible(false);
         }
         on_unmapped();
     }
 
     step(win, still_valid, on_unmapped, 0);
+}
+
+/// Safely retire and destroy a transient Layer-Shell popup (`niridesk-cast-menu`,
+/// `niridesk-tray-menu`) without unmapping mid-frame or calling `destroy()` synchronously inside
+/// a click, key-press, or focus-change signal callback.
+pub fn retire_and_destroy_transient_window(win: gtk4::Window) {
+    win.set_can_target(false);
+    win.set_opacity(0.0);
+    if gtk4_layer_shell::is_supported() {
+        win.set_keyboard_mode(KeyboardMode::None);
+    }
+    if let Some(surf) = win.surface() {
+        let empty = cairo::Region::create();
+        surf.set_input_region(Some(&empty));
+    }
+    let win_for_destroy = win.clone();
+    unmap_window_when_frame_idle(win, || true, move || {
+        glib::idle_add_local_once(move || {
+            win_for_destroy.destroy();
+        });
+    });
 }
 
 /// Select the preferred primary monitor index from `(valid, is_primary_or_first)` flags.
@@ -704,5 +728,17 @@ mod tests {
             select_preferred_monitor_index(&[(false, true), (true, false)]),
             Some(1)
         );
+    }
+
+    #[test]
+    fn retire_and_destroy_transient_window_is_safe_offscreen() {
+        crate::run_on_gtk_test_thread(|| {
+            use gtk4::prelude::*;
+            let win = gtk4::Window::new();
+            win.set_decorated(false);
+            super::retire_and_destroy_transient_window(win.clone());
+            assert!(!win.can_target());
+            assert_eq!(win.opacity(), 0.0);
+        });
     }
 }

@@ -5,6 +5,19 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Bounded Safe File Reads, Frame-Clock-Safe Popup Teardown & Omni-Ray Sysadmin Toolkit v2 (Track 3 — Sub-Wave I2)
+- **Race-free bounded file reads (`crates/niridesk-sys/src/fs_safe.rs`) & 10 state-reader migrations**:
+  - Added `read_bytes_bounded_strict` and `read_string_bounded_strict` (`O_NONBLOCK` + optional `O_NOFOLLOW` + fd `fstat` regular-file check + strict byte ceiling, zero TOCTOU window) plus unit tests covering regular files, symlinks, oversize payloads, directories, and `/dev/null`.
+  - Migrated `os_convergence/{oobe,accessibility,rail_layout/config}.rs`, `desktop_modes.rs`, `apps_and_store/{state_store,omniray_snippets}.rs`, `system_ops/kdl_and_prefs/prefs_and_tz.rs`, `wallpaper_engine/state.rs`, `ai/config.rs`, and `passkey/vault.rs` (added symlink/oversize unit test in `accessibility.rs`; cleaned up unused `fs`/`File`/`Read` imports).
+- **Frame-clock-safe transient Layer-Shell popup teardown (`niridesk-shell`)**:
+  - Generalized `surface_has_incomplete_frame`, `surface_is_frame_preparing`, and `unmap_window_when_frame_idle` over `W: IsA<gtk4::Window>` in `surfaces/mod.rs`.
+  - Added `retire_and_destroy_transient_window(gtk4::Window)` (disables `can_target`, zeroes `opacity`, clears `keyboard_mode` and input region, waits for frame idle, defers `destroy()` via `idle_add_local_once`) with an offscreen GTK test, and wired `surfaces/rail/cast_menu.rs` and `surfaces/rail/sni_tray_ui.rs` with idempotent `retired` guards.
+  - Added `win.set_can_target(false)` in `RailIslandsHost::defer_hide_island` (`surfaces/rail/islands.rs`) so satellite islands cannot receive crossing events while hiding/unmapping.
+- **Modular pure-Rust Omni-Ray offline toolkit v2 (`crates/niridesk-sys/src/apps_and_store/omniray_dev/{mod,core_tools,sysadmin_tools,tests}.rs`)**:
+  - Split `omniray_dev.rs` into 4 cohesive files reusing `days_from_civil` and `weekday_from_unix_days` from `omniray_eval.rs`.
+  - Added `cron` (Vixie macros, 5-field humanizer, DOM/DOW OR semantics, leap-year next-fire calc), `http` (RFC 9110 / WebDAV / reverse-proxy codes), `errno` (Linux x86_64), `sig`/`signal` (`1..=31`), `char`/`unicode`, and `utf8` inspectors with strict `<cmd> <arg>` anti-hijack rules and deterministic unit tests.
+- **Verified**: `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings), full release build (`niridesk-shell` rebuilt after `islands.rs` fix), `./check.sh --config && ./check.sh --tests` exit 0 (**`SUITES=39 TOTAL_PASSED=1066 TOTAL_FAILED=0 TOTAL_IGNORED=0`**, **8/8 `--self-test` green**). Canonical 240 Hz isolated headless Chaos Monkey (`--ephemeral` + service-less private D-Bus + `--wayland-input --rounds 1 --json`, host running `libili.azurlane` 27.9% CPU): default **`VulkanFirst` `MONKEY_RC=0`** (`"passed": true`, `"failures": []`, `1,421 ops`, `p50=144 us`, `p95=5,158 us < 8ms`, `p99=8,886 us < 16ms`, `max=17,315 us < 50ms`, `rss_delta_kib=4,472`, `fd_delta=0` [`61->61`], `wayland_keyboard_gate_verified=true`, `gtk_warnings=[]`, `0` Niri warnings; 1 pre-existing teardown `GDK_IS_SURFACE` critical pair noted in `shell.log` for follow-up).
+
 ### Phase 2 Modularization (Track 1 — Sub-Wave M5)
 - **Decomposed next 5 largest `>1,700`-line monoliths into 26 cohesive submodules** (`23–678` LoC each, every `mod.rs <= 28` LoC, `//!` identity headers throughout; zero API, copy, CSS, or test loss; all `// SAFETY:` invariants in `screencopy/` preserved verbatim):
   - `crates/niridesk-shell/src/surfaces/rail/status_pills/` (5 files: `mod.rs`, `helpers.rs`, `center_zone.rs`, `controls_build.rs`, `controls_sync.rs`)

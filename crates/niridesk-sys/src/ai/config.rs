@@ -7,7 +7,6 @@
 //!   and `0o600` mode so inline `api_key` values are never world-readable.
 
 use std::env;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -344,10 +343,15 @@ impl AiWorkspaceConfig {
     }
 
     pub fn load_from(path: &Path) -> Result<Self, AiError> {
-        if !path.is_file() {
-            return Ok(Self::default());
-        }
-        let raw = fs::read_to_string(path)?;
+        const MAX_AI_CONFIG_BYTES: usize = 2 * 1024 * 1024;
+        let raw =
+            match crate::fs_safe::read_string_bounded_strict(path, MAX_AI_CONFIG_BYTES, true) {
+                Ok(s) => s,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(Self::default());
+                }
+                Err(err) => return Err(err.into()),
+            };
         let mut cfg: Self = serde_json::from_str(&raw)?;
         if cfg.profiles.is_empty() {
             cfg.profiles = built_in_ai_profiles();

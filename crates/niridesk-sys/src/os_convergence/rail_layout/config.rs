@@ -338,7 +338,7 @@ impl RailLayoutConfig {
 
     /// Load and sanitize `rail-layout.json`, falling back safely to defaults on missing/corrupt input.
     pub fn load_from(path: &Path) -> Self {
-        fs::read(path)
+        fs_safe::read_bytes_bounded_strict(path, 128 * 1024, true)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
             .map(|cfg| cfg.sanitized())
@@ -379,7 +379,7 @@ pub fn restore_rail_layout_baseline(path: &Path) -> Result<(RailLayoutConfig, bo
     });
 
     let (cfg, from_backup) = match maybe_backup {
-        Some(bak_path) => match fs::read(&bak_path)
+        Some(bak_path) => match fs_safe::read_bytes_bounded_strict(&bak_path, 128 * 1024, true)
             .ok()
             .and_then(|b| serde_json::from_slice::<RailLayoutConfig>(&b).ok())
         {

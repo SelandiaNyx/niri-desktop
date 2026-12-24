@@ -511,6 +511,9 @@ impl RailIslandHost {
     }
 
     fn defer_hide_island(&self, idx: usize, win: &gtk4::ApplicationWindow) {
+        // Clear pointer hit-targeting before hiding/unmapping so GTK4 never synthesizes crossing
+        // events against a detached `GdkSurface` (`GDK_IS_SURFACE`).
+        win.set_can_target(false);
         if !win.is_visible() {
             if win.is_realized() && !win.is_mapped() && !self.island_should_be_visible(idx) {
                 let was_gl = crate::wayland_bridge::window_uses_gl_renderer(win);

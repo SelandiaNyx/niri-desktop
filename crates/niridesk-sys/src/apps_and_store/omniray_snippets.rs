@@ -13,8 +13,6 @@
 //!   never follows symlinks on load/save, caps file size (`128 KiB`), entry count (`256`), key
 //!   length (`64` chars), and template length (`4096` chars).
 
-use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -90,27 +88,10 @@ pub fn load_snippets() -> Vec<SnippetEntry> {
 /// Load snippets from `path`, returning [`default_snippets`] if missing, unreadable, a symlink,
 /// oversized (`> 128 KiB`), or invalid JSON.
 pub fn load_snippets_from(path: &Path) -> Vec<SnippetEntry> {
-    let Ok(meta) = fs::symlink_metadata(path) else {
+    let Ok(buf) = crate::fs_safe::read_bytes_bounded_strict(path, MAX_SNIPPETS_FILE_BYTES, true)
+    else {
         return default_snippets();
     };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return default_snippets();
-    }
-    if meta.len() as usize > MAX_SNIPPETS_FILE_BYTES {
-        return default_snippets();
-    }
-    let Ok(file) = fs::File::open(path) else {
-        return default_snippets();
-    };
-    let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_SNIPPETS_FILE_BYTES));
-    if file
-        .take((MAX_SNIPPETS_FILE_BYTES + 1) as u64)
-        .read_to_end(&mut buf)
-        .is_err()
-        || buf.len() > MAX_SNIPPETS_FILE_BYTES
-    {
-        return default_snippets();
-    }
     let Ok(parsed) = serde_json::from_slice::<Vec<SnippetEntry>>(&buf) else {
         return default_snippets();
     };

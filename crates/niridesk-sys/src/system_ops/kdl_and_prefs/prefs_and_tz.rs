@@ -277,7 +277,7 @@ impl AppearanceConfigFile {
     }
 
     pub fn load_from(path: &Path) -> Self {
-        fs::read(path)
+        crate::fs_safe::read_bytes_bounded_strict(path, 256 * 1024, true)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default()
@@ -371,7 +371,7 @@ impl LanguageConfigFile {
     }
 
     pub fn load_from(path: &Path) -> Self {
-        fs::read(path)
+        crate::fs_safe::read_bytes_bounded_strict(path, 256 * 1024, true)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default()

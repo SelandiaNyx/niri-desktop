@@ -8,6 +8,8 @@
 //!     that avoids world-writable shared `/tmp/*` fallbacks.
 //!   - `atomic_write_bytes_strict()` (`O_NOFOLLOW`, `create_new(true)`, explicit mode, `sync_all`,
 //!     rename, and parent-dir `sync_all`).
+//!   - `read_bytes_bounded_strict()` and `read_string_bounded_strict()` (`O_NONBLOCK` + optional
+//!     `O_NOFOLLOW` + fd `fstat` regular-file check + strict byte ceiling, zero TOCTOU window).
 //!   - `ensure_owned_private_dir()` (`0o700`, non-symlink, UID-verified) and `private_temp_base()`.
 //!   - `has_valid_image_magic()` for PNG, JPEG, and WebP header verification.
 //! - **Explicitly does NOT touch**: Privilege elevation (`polkit.rs`), Niri IPC, D-Bus, or UI code.
@@ -17,7 +19,7 @@
 use std::env;
 use std::ffi::CStr;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -330,6 +332,78 @@ pub fn atomic_write_bytes_strict(
     ))
 }
 
+/// Read up to `max_bytes` from a regular file without blocking on FIFOs/devices or following
+/// symlinks (when `reject_symlink` is `true`).
+///
+/// Opens once with `O_NONBLOCK | (O_NOFOLLOW)` and inspects `file.metadata()` (`fstat`) on the
+/// open descriptor so there is zero TOCTOU window between metadata checks and reading.
+pub fn read_bytes_bounded_strict(
+    path: &Path,
+    max_bytes: usize,
+    reject_symlink: bool,
+) -> io::Result<Vec<u8>> {
+    let flags = libc::O_NONBLOCK | if reject_symlink { libc::O_NOFOLLOW } else { 0 };
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)
+        .map_err(|err| {
+            if reject_symlink && err.raw_os_error() == Some(libc::ELOOP) {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("refusing symlink at {}", path.display()),
+                )
+            } else {
+                err
+            }
+        })?;
+
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing non-regular file at {}", path.display()),
+        ));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "file exceeds {max_bytes} byte safety limit: {}",
+                path.display()
+            ),
+        ));
+    }
+
+    let initial_cap = usize::try_from(meta.len())
+        .unwrap_or(max_bytes)
+        .min(max_bytes)
+        .min(64 * 1024);
+    let mut buf = Vec::with_capacity(initial_cap);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "file exceeded {max_bytes} byte safety limit while reading: {}",
+                path.display()
+            ),
+        ));
+    }
+    Ok(buf)
+}
+
+/// UTF-8 wrapper over [`read_bytes_bounded_strict`], returning `InvalidData` on non-UTF-8 content.
+pub fn read_string_bounded_strict(
+    path: &Path,
+    max_bytes: usize,
+    reject_symlink: bool,
+) -> io::Result<String> {
+    let bytes = read_bytes_bounded_strict(path, max_bytes, reject_symlink)?;
+    String::from_utf8(bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
 /// Verify leading magic bytes correspond to a supported raster image (`PNG`, `JPEG`, or `WebP`).
 pub fn has_valid_image_magic(bytes: &[u8]) -> bool {
     const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
@@ -404,6 +478,60 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
 
         let _ = fs::remove_file(&link_dir);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bounded_read_handles_regular_symlink_oversize_dir_and_dev_null() {
+        let base = private_runtime_or_temp_dir("fs-safe-read").unwrap();
+        let reg = base.join("ok.txt");
+        let link = base.join("link.txt");
+        let big = base.join("big.txt");
+        let _ = fs::remove_file(&link);
+        fs::write(&reg, "hello niridesk").unwrap();
+        symlink(&reg, &link).unwrap();
+        fs::write(&big, vec![b'a'; 65]).unwrap();
+
+        assert_eq!(
+            read_bytes_bounded_strict(&reg, 64, true).unwrap(),
+            b"hello niridesk"
+        );
+        assert_eq!(
+            read_string_bounded_strict(&reg, 64, true).unwrap(),
+            "hello niridesk"
+        );
+        assert_eq!(
+            read_bytes_bounded_strict(&link, 64, true)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            read_string_bounded_strict(&link, 64, false).unwrap(),
+            "hello niridesk"
+        );
+        assert_eq!(
+            read_bytes_bounded_strict(&big, 64, true)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            read_bytes_bounded_strict(&base, 64, true)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            read_bytes_bounded_strict(Path::new("/dev/null"), 64, true)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        let _ = fs::remove_file(&link);
+        let _ = fs::remove_file(&reg);
+        let _ = fs::remove_file(&big);
         let _ = fs::remove_dir_all(&base);
     }
 }

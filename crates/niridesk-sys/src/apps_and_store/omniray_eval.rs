@@ -135,7 +135,7 @@ pub fn eval_omni_expression(input: &str) -> Option<OmniEvalResult> {
 
 /// Convert a proleptic Gregorian `(year, month, day)` to days since Unix epoch (`1970-01-01`)
 /// using Howard Hinnant's `days_from_civil` algorithm.
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+pub(super) fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let y = year - i64::from(month <= 2);
     let era = y.div_euclid(400);
     let yoe = (y - era * 400) as u64; // [0, 399]
@@ -147,7 +147,7 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
 }
 
 /// Day of week (`0 = Sunday .. 6 = Saturday`) for days since Unix epoch (`1970-01-01` was Thursday = 4).
-const fn weekday_from_unix_days(days: i64) -> u32 {
+pub(super) const fn weekday_from_unix_days(days: i64) -> u32 {
     (days + 4).rem_euclid(7) as u32
 }
 

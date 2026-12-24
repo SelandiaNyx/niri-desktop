@@ -569,10 +569,16 @@ impl WallpaperStateFile {
     }
 
     pub fn load_from(path: &Path) -> Result<Self, WallpaperError> {
-        if !path.is_file() {
-            return Ok(Self::default());
-        }
-        let raw = fs::read_to_string(path)?;
+        const MAX_WALLPAPER_STATE_BYTES: usize = 4 * 1024 * 1024;
+        let raw = match crate::fs_safe::read_string_bounded_strict(
+            path,
+            MAX_WALLPAPER_STATE_BYTES,
+            true,
+        ) {
+            Ok(s) => s,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) => return Err(err.into()),
+        };
         let stripped = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
         Ok(serde_json::from_str(stripped)?)
     }

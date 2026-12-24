@@ -12,7 +12,6 @@
 //!   `fs_safe::atomic_write_bytes_strict` (`0o600`, `O_NOFOLLOW`, `sync_all()`).
 
 use std::collections::HashMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -181,7 +180,7 @@ pub fn default_passkey_config_path() -> Result<PathBuf, PasskeyError> {
 
 /// Load non-secret passkey configuration, falling back to defaults when missing or corrupt.
 pub fn load_passkey_config(path: &Path) -> PasskeyVaultConfig {
-    let Ok(raw) = fs::read_to_string(path) else {
+    let Ok(raw) = fs_safe::read_string_bounded_strict(path, 64 * 1024, true) else {
         return PasskeyVaultConfig::default();
     };
     serde_json::from_str(&raw).unwrap_or_default()
@@ -232,16 +231,18 @@ fn decode_fixed<const N: usize>(b64: &str, label: &str) -> Result<[u8; N], Passk
 }
 
 fn read_envelope(path: &Path) -> Result<PasskeyVaultEnvelope, PasskeyError> {
-    let meta = fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() {
-        return Err(PasskeyError::Validation(
-            "refusing to open symlinked passkey vault".into(),
-        ));
-    }
-    if meta.len() > MAX_VAULT_FILE_BYTES {
-        return Err(PasskeyError::TamperedVault);
-    }
-    let raw = fs::read(path)?;
+    let raw = match fs_safe::read_bytes_bounded_strict(path, MAX_VAULT_FILE_BYTES as usize, true) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Err(PasskeyError::Validation(
+                "refusing to open symlinked passkey vault".into(),
+            ));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+            return Err(PasskeyError::TamperedVault);
+        }
+        Err(err) => return Err(err.into()),
+    };
     let env: PasskeyVaultEnvelope =
         serde_json::from_slice(&raw).map_err(|_| PasskeyError::TamperedVault)?;
     if env.version != VAULT_FORMAT_VERSION {

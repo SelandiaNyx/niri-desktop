@@ -30,8 +30,8 @@
 //!     never fail or panic.
 
 use std::ffi::OsStr;
-use std::fs::{self, File};
-use std::io::{self, Read};
+use std::fs;
+use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -527,18 +527,12 @@ pub fn default_desktop_mode_snapshot_path() -> PathBuf {
 /// Load the saved snapshot from disk, degrading safely to `None` on missing, symlinked,
 /// oversized, wrong-version, or corrupt files.
 pub fn load_desktop_mode_snapshot_from(path: &Path) -> Option<DesktopModeSnapshot> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_SNAPSHOT_FILE_BYTES {
-        return None;
-    }
-    let file = File::open(path).ok()?;
-    let mut buf = Vec::with_capacity(meta.len().min(MAX_SNAPSHOT_FILE_BYTES) as usize);
-    file.take(MAX_SNAPSHOT_FILE_BYTES + 1)
-        .read_to_end(&mut buf)
-        .ok()?;
-    if buf.len() as u64 > MAX_SNAPSHOT_FILE_BYTES {
-        return None;
-    }
+    let buf = crate::fs_safe::read_bytes_bounded_strict(
+        path,
+        MAX_SNAPSHOT_FILE_BYTES as usize,
+        true,
+    )
+    .ok()?;
     let snap: DesktopModeSnapshot = serde_json::from_slice(&buf).ok()?;
     if snap.version != DESKTOP_MODE_SNAPSHOT_VERSION {
         return None;
@@ -646,13 +640,7 @@ pub fn plan_desktop_mode_requests(
 }
 
 fn read_json_default_bounded<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> T {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return T::default();
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_SNAPSHOT_FILE_BYTES {
-        return T::default();
-    }
-    fs::read(path)
+    crate::fs_safe::read_bytes_bounded_strict(path, MAX_SNAPSHOT_FILE_BYTES as usize, true)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()

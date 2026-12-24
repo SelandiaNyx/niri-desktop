@@ -1,0 +1,73 @@
+//! Pure-Rust Omni-Ray Offline Developer & Sysadmin Toolkit (`omniray_dev`).
+//!
+//! - **What this module owns**:
+//!   - Thin dispatcher routing Omni-Ray utility queries to two cohesive leaf modules:
+//!     - `core_tools`: POSIX `chmod`, IPv4 CIDR subnetting, Base64, RFC 3986 URL encode/decode,
+//!       SHA-256 digest (`ring`), and CSPRNG UUID v4.
+//!     - `sysadmin_tools`: 5-field Vixie Cron humanizer & next-fire calculator, RFC 9110 / WebDAV /
+//!       proxy HTTP status lookup, Linux x86_64 `errno` & signal tables, and Unicode / UTF-8 byte
+//!       inspectors.
+//! - **Explicitly does NOT own**: Math/unit/timestamp evaluation (`omniray_eval.rs`), CSS color
+//!   parsing (`omniray_colors.rs`), or GTK4 launcher rendering (`niridesk-shell`).
+//! - **Safety & anti-hijack invariants**:
+//!   - Zero network calls, zero subprocess spawns, zero new Cargo crates.
+//!   - Every new sysadmin command requires `<cmd> <non-empty arg>` so bare words (`"http"`,
+//!     `"cron"`, `"signal"`, `"sig"`, `"errno"`, `"char"`, `"utf8"`) never hijack desktop app search.
+//!   - Bounded input sizes (`MAX_DEV_INPUT_BYTES = 4096`) and strict non-panicking parsing.
+
+mod core_tools;
+mod sysadmin_tools;
+#[cfg(test)]
+mod tests;
+
+use super::omniray_eval::OmniEvalResult;
+
+pub(super) const MAX_DEV_INPUT_BYTES: usize = 4096;
+
+/// Try evaluating `trimmed` as an offline developer or sysadmin utility command.
+pub fn try_eval_dev_tool(trimmed: &str) -> Option<OmniEvalResult> {
+    if trimmed.is_empty() || trimmed.len() > MAX_DEV_INPUT_BYTES + 16 {
+        return None;
+    }
+
+    if trimmed.eq_ignore_ascii_case("uuid") || trimmed.eq_ignore_ascii_case("uuid4") {
+        return core_tools::eval_uuid_v4();
+    }
+
+    if let Some((cmd, arg)) = split_cmd_and_arg(trimmed) {
+        let lower_cmd = cmd.to_ascii_lowercase();
+        match lower_cmd.as_str() {
+            "chmod" => return core_tools::eval_chmod(arg.trim()),
+            "cidr" => return core_tools::eval_ipv4_cidr(arg.trim()),
+            "b64" | "base64" => return core_tools::eval_b64_encode(arg),
+            "b64dec" | "unbase64" => return core_tools::eval_b64_decode(arg.trim()),
+            "urlencode" => return core_tools::eval_url_encode(arg),
+            "urldecode" => return core_tools::eval_url_decode(arg.trim()),
+            "sha256" => return core_tools::eval_sha256(arg),
+            "cron" => return sysadmin_tools::eval_cron(arg.trim()),
+            "http" => return sysadmin_tools::eval_http_status(arg.trim()),
+            "errno" => return sysadmin_tools::eval_linux_errno(arg.trim()),
+            "sig" | "signal" => return sysadmin_tools::eval_linux_signal(arg.trim()),
+            "char" | "unicode" => return sysadmin_tools::eval_unicode_char(arg),
+            "utf8" => return sysadmin_tools::eval_utf8_bytes(arg),
+            _ => {}
+        }
+    }
+
+    // Bare IPv4 CIDR notation without `cidr ` prefix (e.g. `192.168.1.10/24`).
+    if !trimmed.contains(char::is_whitespace) && trimmed.contains('/') {
+        return core_tools::eval_ipv4_cidr(trimmed);
+    }
+
+    None
+}
+
+fn split_cmd_and_arg(input: &str) -> Option<(&str, &str)> {
+    let idx = input.find(char::is_whitespace)?;
+    let cmd = &input[..idx];
+    let rest = &input[idx + 1..];
+    if cmd.is_empty() || rest.is_empty() || rest.len() > MAX_DEV_INPUT_BYTES {
+        return None;
+    }
+    Some((cmd, rest))
+}

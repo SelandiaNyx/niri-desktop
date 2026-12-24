@@ -9,7 +9,7 @@
 //! - **Focus-race invariant**: Strictly uses `KeyboardMode::None` so clicking "Switch to Focused
 //!   Window" never steals keyboard focus from the user's business window.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gtk4::prelude::*;
@@ -43,8 +43,7 @@ impl CastMenuHost {
 
     pub fn dismiss(&self) {
         if let Some(win) = self.slot.borrow_mut().take() {
-            win.set_visible(false);
-            win.destroy();
+            crate::surfaces::retire_and_destroy_transient_window(win);
         }
     }
 
@@ -87,7 +86,11 @@ impl CastMenuHost {
         close_btn.set_tooltip_text(Some(tr(loc, "关闭", "Close")));
         let slot_close = Rc::clone(&self.slot);
         let win_weak = win.downgrade();
+        let retired = Rc::new(Cell::new(false));
         let close_fn: Rc<dyn Fn()> = Rc::new(move || {
+            if retired.replace(true) {
+                return;
+            }
             let Some(w) = win_weak.upgrade() else {
                 return;
             };
@@ -95,8 +98,7 @@ impl CastMenuHost {
             if matches {
                 let _ = slot_close.borrow_mut().take();
             }
-            w.set_visible(false);
-            w.destroy();
+            crate::surfaces::retire_and_destroy_transient_window(w);
         });
         {
             let c = Rc::clone(&close_fn);

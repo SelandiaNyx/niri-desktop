@@ -1,4 +1,4 @@
-//! Pure-Rust Omni-Ray Offline Developer & Sysadmin Toolkit (`omniray_dev`).
+//! Core offline developer & sysadmin utilities for `omniray_dev`.
 //!
 //! - **What this file owns**:
 //!   1. **POSIX `chmod` converter**: octal (`755`, `0644`, `4755`, `1777`) <-> symbolic
@@ -6,14 +6,14 @@
 //!   2. **IPv4 CIDR subnet calculator**: `[cidr ]<a.b.c.d>/<0..=32>` returning network, netmask,
 //!      usable host range (RFC 3021 `/31` and single-host `/32` aware), broadcast, and host count.
 //!   3. **Base64 encode/decode**: `b64`/`base64` and `b64dec`/`unbase64` (standard & URL-safe,
-//!      padded & unpadded, capped at 4096 input bytes).
+//!      padded & unpadded).
 //!   4. **RFC 3986 Percent URL encode/decode**: `urlencode` and `urldecode` (strict `%XX`, UTF-8).
-//!   5. **SHA-256 digest**: `sha256 <text>` via workspace `ring::digest::SHA256` (4096-byte cap).
+//!   5. **SHA-256 digest**: `sha256 <text>` via workspace `ring::digest::SHA256`.
 //!   6. **Cryptographic UUID v4**: exact `uuid` / `uuid4` via `ring::rand::SystemRandom`.
-//! - **Explicitly does NOT own**: Math/unit/timestamp evaluation (`omniray_eval.rs`) or CSS color
-//!   parsing (`omniray_colors.rs`).
-//! - **Safety invariants**: Zero network calls, zero subprocess spawns, zero new Cargo crates,
-//!   bounded input sizes (`MAX_DEV_INPUT_BYTES = 4096`), and strict non-panicking parsing.
+//! - **Explicitly does NOT own**: Cron, HTTP status, errno, signal, or Unicode tools
+//!   (`sysadmin_tools.rs`).
+//! - **Safety invariants**: Zero network calls, zero subprocess spawns, bounded input lengths
+//!   enforced by the `omniray_dev` dispatcher, and strict non-panicking parsing.
 
 use std::net::Ipv4Addr;
 
@@ -22,51 +22,7 @@ use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_S
 use ring::digest::{SHA256, digest};
 use ring::rand::{SecureRandom, SystemRandom};
 
-use super::omniray_eval::OmniEvalResult;
-
-const MAX_DEV_INPUT_BYTES: usize = 4096;
-
-/// Try evaluating `trimmed` as an offline developer or sysadmin utility command.
-pub fn try_eval_dev_tool(trimmed: &str) -> Option<OmniEvalResult> {
-    if trimmed.is_empty() || trimmed.len() > MAX_DEV_INPUT_BYTES + 16 {
-        return None;
-    }
-
-    if trimmed.eq_ignore_ascii_case("uuid") || trimmed.eq_ignore_ascii_case("uuid4") {
-        return eval_uuid_v4();
-    }
-
-    if let Some((cmd, arg)) = split_cmd_and_arg(trimmed) {
-        let lower_cmd = cmd.to_ascii_lowercase();
-        match lower_cmd.as_str() {
-            "chmod" => return eval_chmod(arg.trim()),
-            "cidr" => return eval_ipv4_cidr(arg.trim()),
-            "b64" | "base64" => return eval_b64_encode(arg),
-            "b64dec" | "unbase64" => return eval_b64_decode(arg.trim()),
-            "urlencode" => return eval_url_encode(arg),
-            "urldecode" => return eval_url_decode(arg.trim()),
-            "sha256" => return eval_sha256(arg),
-            _ => {}
-        }
-    }
-
-    // Bare IPv4 CIDR notation without `cidr ` prefix (e.g. `192.168.1.10/24`).
-    if !trimmed.contains(char::is_whitespace) && trimmed.contains('/') {
-        return eval_ipv4_cidr(trimmed);
-    }
-
-    None
-}
-
-fn split_cmd_and_arg(input: &str) -> Option<(&str, &str)> {
-    let idx = input.find(char::is_whitespace)?;
-    let cmd = &input[..idx];
-    let rest = &input[idx + 1..];
-    if cmd.is_empty() || rest.is_empty() || rest.len() > MAX_DEV_INPUT_BYTES {
-        return None;
-    }
-    Some((cmd, rest))
-}
+use crate::apps_and_store::omniray_eval::OmniEvalResult;
 
 fn triad_to_symbolic(bits: u8, special_bit: bool, special_lo: char, special_hi: char) -> String {
     let r = if bits & 0b100 != 0 { 'r' } else { '-' };
@@ -167,7 +123,7 @@ fn parse_symbolic_mode(raw: &str) -> Option<u16> {
     Some((special << 9) | (u16::from(u) << 6) | (u16::from(g) << 3) | u16::from(o))
 }
 
-fn eval_chmod(arg: &str) -> Option<OmniEvalResult> {
+pub(super) fn eval_chmod(arg: &str) -> Option<OmniEvalResult> {
     if arg.is_empty() {
         return None;
     }
@@ -198,7 +154,7 @@ fn eval_chmod(arg: &str) -> Option<OmniEvalResult> {
     })
 }
 
-fn eval_ipv4_cidr(arg: &str) -> Option<OmniEvalResult> {
+pub(super) fn eval_ipv4_cidr(arg: &str) -> Option<OmniEvalResult> {
     let (ip_str, prefix_str) = arg.split_once('/')?;
     if prefix_str.is_empty() || !prefix_str.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -238,7 +194,7 @@ fn eval_ipv4_cidr(arg: &str) -> Option<OmniEvalResult> {
     })
 }
 
-fn eval_b64_encode(payload: &str) -> Option<OmniEvalResult> {
+pub(super) fn eval_b64_encode(payload: &str) -> Option<OmniEvalResult> {
     let encoded = STANDARD.encode(payload.as_bytes());
     let in_len = payload.len();
     let out_len = encoded.len();
@@ -249,7 +205,7 @@ fn eval_b64_encode(payload: &str) -> Option<OmniEvalResult> {
     })
 }
 
-fn eval_b64_decode(payload: &str) -> Option<OmniEvalResult> {
+pub(super) fn eval_b64_decode(payload: &str) -> Option<OmniEvalResult> {
     if payload.is_empty() {
         return None;
     }
@@ -279,7 +235,7 @@ fn eval_b64_decode(payload: &str) -> Option<OmniEvalResult> {
     })
 }
 
-fn eval_url_encode(payload: &str) -> Option<OmniEvalResult> {
+pub(super) fn eval_url_encode(payload: &str) -> Option<OmniEvalResult> {
     let mut out = String::with_capacity(payload.len());
     for &b in payload.as_bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
@@ -307,7 +263,7 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-fn eval_url_decode(payload: &str) -> Option<OmniEvalResult> {
+pub(super) fn eval_url_decode(payload: &str) -> Option<OmniEvalResult> {
     let raw = payload.as_bytes();
     let mut out = Vec::with_capacity(raw.len());
     let mut i = 0;
@@ -334,7 +290,7 @@ fn eval_url_decode(payload: &str) -> Option<OmniEvalResult> {
     })
 }
 
-fn eval_sha256(payload: &str) -> Option<OmniEvalResult> {
+pub(super) fn eval_sha256(payload: &str) -> Option<OmniEvalResult> {
     let sum = digest(&SHA256, payload.as_bytes());
     let hex: String = sum.as_ref().iter().map(|b| format!("{b:02x}")).collect();
     let in_len = payload.len();
@@ -345,7 +301,7 @@ fn eval_sha256(payload: &str) -> Option<OmniEvalResult> {
     })
 }
 
-fn eval_uuid_v4() -> Option<OmniEvalResult> {
+pub(super) fn eval_uuid_v4() -> Option<OmniEvalResult> {
     let rng = SystemRandom::new();
     let mut b = [0_u8; 16];
     rng.fill(&mut b).ok()?;
@@ -361,90 +317,4 @@ fn eval_uuid_v4() -> Option<OmniEvalResult> {
         subtitle: "UUID v4 (RFC 4122 · CSPRNG)".to_string(),
         color: None,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn chmod_converts_octal_symbolic_and_special_bits() {
-        let r755 = try_eval_dev_tool("chmod 755").unwrap();
-        assert_eq!(r755.primary_output, "rwxr-xr-x");
-        assert_eq!(r755.subtitle, "0755 · u=rwx, g=rx, o=rx");
-
-        let r0644 = try_eval_dev_tool("chmod 0644").unwrap();
-        assert_eq!(r0644.primary_output, "rw-r--r--");
-        assert!(r0644.subtitle.starts_with("0644"));
-
-        let r4755 = try_eval_dev_tool("chmod 4755").unwrap();
-        assert_eq!(r4755.primary_output, "rwsr-xr-x");
-
-        let r1777 = try_eval_dev_tool("chmod 1777").unwrap();
-        assert_eq!(r1777.primary_output, "rwxrwxrwt");
-
-        let sym = try_eval_dev_tool("chmod -rw-r--r--").unwrap();
-        assert_eq!(sym.primary_output, "0644");
-        assert!(sym.subtitle.starts_with("-rw-r--r--"));
-
-        assert!(try_eval_dev_tool("chmod 888").is_none());
-        assert!(try_eval_dev_tool("chmod").is_none());
-        assert!(try_eval_dev_tool("firefox").is_none());
-    }
-
-    #[test]
-    fn ipv4_cidr_handles_normal_31_32_and_0_prefixes() {
-        let c24 = try_eval_dev_tool("192.168.1.42/24").unwrap();
-        assert_eq!(c24.primary_output, "192.168.1.0/24");
-        assert!(c24.subtitle.contains("Mask 255.255.255.0"));
-        assert!(c24.subtitle.contains("192.168.1.1 - 192.168.1.254"));
-        assert!(c24.subtitle.contains("Hosts 254"));
-
-        let c31 = try_eval_dev_tool("cidr 10.0.0.1/31").unwrap();
-        assert_eq!(c31.primary_output, "10.0.0.0/31");
-        assert!(c31.subtitle.contains("RFC 3021"));
-        assert!(c31.subtitle.contains("Hosts 2"));
-
-        let c32 = try_eval_dev_tool("10.0.0.9/32").unwrap();
-        assert_eq!(c32.primary_output, "10.0.0.9/32");
-        assert!(c32.subtitle.contains("Hosts 1"));
-
-        let c0 = try_eval_dev_tool("1.2.3.4/0").unwrap();
-        assert_eq!(c0.primary_output, "0.0.0.0/0");
-        assert!(c0.subtitle.contains("Mask 0.0.0.0"));
-
-        assert!(try_eval_dev_tool("192.168.1.0/33").is_none());
-    }
-
-    #[test]
-    fn base64_url_sha256_and_uuid_v4_work_offline() {
-        let enc = try_eval_dev_tool("b64 hello").unwrap();
-        assert_eq!(enc.primary_output, "aGVsbG8=");
-        assert_eq!(try_eval_dev_tool("b64dec aGVsbG8=").unwrap().primary_output, "hello");
-        assert_eq!(try_eval_dev_tool("unbase64 aGVsbG8").unwrap().primary_output, "hello");
-        assert!(try_eval_dev_tool("b64dec !!!invalid!!!").is_none());
-
-        let uenc = try_eval_dev_tool("urlencode a+b 你好").unwrap();
-        assert_eq!(uenc.primary_output, "a%2Bb%20%E4%BD%A0%E5%A5%BD");
-        assert_eq!(
-            try_eval_dev_tool("urldecode a%2Bb%20%E4%BD%A0%E5%A5%BD")
-                .unwrap()
-                .primary_output,
-            "a+b 你好"
-        );
-        assert!(try_eval_dev_tool("urldecode %ZZ").is_none());
-
-        let h = try_eval_dev_tool("sha256 hello").unwrap();
-        assert_eq!(
-            h.primary_output,
-            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
-        );
-
-        let u1 = try_eval_dev_tool("uuid").unwrap().primary_output;
-        let u2 = try_eval_dev_tool("UUID4").unwrap().primary_output;
-        assert_eq!(u1.len(), 36);
-        assert_eq!(&u1[14..15], "4");
-        assert!(matches!(&u1[19..20], "8" | "9" | "a" | "b"));
-        assert_ne!(u1, u2);
-    }
 }

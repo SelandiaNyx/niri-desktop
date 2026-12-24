@@ -15,7 +15,6 @@
 //!   repeated invocations remain strictly idempotent.
 
 use std::collections::HashMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use niridesk_ipc::{DockEdge, PerfMode, RailStyle};
@@ -430,7 +429,7 @@ struct LegacyNotificationItem {
 }
 
 fn read_json_or_default<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> T {
-    let Ok(bytes) = fs::read(path) else {
+    let Ok(bytes) = crate::fs_safe::read_bytes_bounded_strict(path, 4 * 1024 * 1024, true) else {
         return T::default();
     };
     serde_json::from_slice(&bytes).unwrap_or_default()
@@ -485,8 +484,8 @@ pub fn load_and_migrate_legacy_state(
 
     let notif_path = state_dir.join("notification_history.json");
     let mut imported = 0_usize;
-    if notif_path.is_file()
-        && let Ok(bytes) = fs::read(&notif_path)
+    if let Ok(bytes) =
+        crate::fs_safe::read_bytes_bounded_strict(&notif_path, 16 * 1024 * 1024, true)
         && let Ok(items) = serde_json::from_slice::<Vec<LegacyNotificationItem>>(&bytes)
     {
         for item in items.into_iter().rev() {
