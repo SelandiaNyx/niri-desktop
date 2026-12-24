@@ -606,7 +606,7 @@ pub fn run_daemon(opts: &StageDaemonOptions) -> Result<(), String> {
             let rail_w = rail_cross_thickness_px(&theme, active_edge);
             let margin = rail_edge_margin_px(&theme);
             let _ = multi_output.reconcile(
-                &session.state,
+                &mut session.state,
                 &session.compositor,
                 &session.qh,
                 &egl,

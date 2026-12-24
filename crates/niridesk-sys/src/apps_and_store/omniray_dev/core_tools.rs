@@ -15,7 +15,7 @@
 //! - **Safety invariants**: Zero network calls, zero subprocess spawns, bounded input lengths
 //!   enforced by the `omniray_dev` dispatcher, and strict non-panicking parsing.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
@@ -315,6 +315,154 @@ pub(super) fn eval_uuid_v4() -> Option<OmniEvalResult> {
     Some(OmniEvalResult {
         primary_output: uuid,
         subtitle: "UUID v4 (RFC 4122 · CSPRNG)".to_string(),
+        color: None,
+    })
+}
+
+/// POSIX `umask` calculator showing default newly-created file (`0666 & !mask`) and
+/// directory (`0777 & !mask`) permissions.
+pub(super) fn eval_umask(arg: &str) -> Option<OmniEvalResult> {
+    if !(3..=4).contains(&arg.len()) || !arg.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+        return None;
+    }
+    let mask = u16::from_str_radix(arg, 8).ok()?;
+    if mask > 0o777 {
+        return None;
+    }
+    let file_mode = 0o666 & !mask;
+    let dir_mode = 0o777 & !mask;
+    let (file_sym, _) = mode_bits_to_symbolic(file_mode);
+    let (dir_sym, _) = mode_bits_to_symbolic(dir_mode);
+    Some(OmniEvalResult {
+        primary_output: format!("file {file_mode:04o} ({file_sym}) · dir {dir_mode:04o} ({dir_sym})"),
+        subtitle: format!("umask {mask:04o} · Files -{file_sym} · Dirs d{dir_sym}"),
+        color: None,
+    })
+}
+
+fn classify_ipv6_scope(addr: Ipv6Addr) -> &'static str {
+    let segs = addr.segments();
+    if addr.is_unspecified() {
+        "Unspecified"
+    } else if addr.is_loopback() {
+        "Loopback"
+    } else if addr.is_multicast() {
+        "Multicast"
+    } else if (segs[0] & 0xffc0) == 0xfe80 {
+        "Link-Local"
+    } else if (segs[0] & 0xfe00) == 0xfc00 {
+        "Unique Local (ULA)"
+    } else if segs[0] == 0x2001 && segs[1] == 0x0db8 {
+        "Documentation"
+    } else {
+        "Global Unicast"
+    }
+}
+
+/// IPv6 CIDR subnet calculator (`[cidr ]<ipv6>/<0..=128>`) with overflow-safe `u128` masking.
+pub(super) fn eval_ipv6_cidr(arg: &str) -> Option<OmniEvalResult> {
+    let (ip_str, prefix_str) = arg.split_once('/')?;
+    if prefix_str.is_empty() || !prefix_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let prefix: u8 = prefix_str.parse().ok()?;
+    if prefix > 128 {
+        return None;
+    }
+    let ip: Ipv6Addr = ip_str.parse().ok()?;
+    let ip_u128 = u128::from(ip);
+    let mask_u128 = match prefix {
+        0 => 0_u128,
+        128 => u128::MAX,
+        p => u128::MAX << (128 - p),
+    };
+    let net_u128 = ip_u128 & mask_u128;
+    let last_u128 = net_u128 | !mask_u128;
+    let net = Ipv6Addr::from(net_u128);
+    let last = Ipv6Addr::from(last_u128);
+    let scope = classify_ipv6_scope(ip);
+    let host_bits = 128 - u32::from(prefix);
+    let addrs_label = if host_bits < 32 {
+        (1_u64 << host_bits).to_string()
+    } else {
+        format!("2^{host_bits}")
+    };
+    Some(OmniEvalResult {
+        primary_output: format!("{net}/{prefix}"),
+        subtitle: format!("{scope} · Range {net} - {last} · Addrs {addrs_label}"),
+        color: None,
+    })
+}
+
+fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a.max(1)
+}
+
+fn format_compact_decimal(val: f64) -> String {
+    if (val - val.round()).abs() < 1e-6 {
+        format!("{:.0}", val.round())
+    } else {
+        let s = format!("{val:.2}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+/// HiDPI logical viewport calculator matching strict `<W>x<H> @ <scale>[x|%]`.
+pub(super) fn eval_hidpi_viewport(trimmed: &str) -> Option<OmniEvalResult> {
+    let (res_part, scale_part) = trimmed.split_once('@')?;
+    let res_norm = res_part.trim().replace('×', "x").to_ascii_lowercase();
+    let (w_str, h_str) = res_norm.split_once('x')?;
+    let w_str = w_str.trim();
+    let h_str = h_str.trim();
+    if w_str.is_empty()
+        || h_str.is_empty()
+        || !w_str.bytes().all(|b| b.is_ascii_digit())
+        || !h_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let w: u32 = w_str.parse().ok()?;
+    let h: u32 = h_str.parse().ok()?;
+    if w == 0 || h == 0 || w > 65_535 || h > 65_535 {
+        return None;
+    }
+
+    let raw_scale = scale_part.trim();
+    let scale = if let Some(pct) = raw_scale.strip_suffix('%') {
+        pct.trim().parse::<f64>().ok()? / 100.0
+    } else {
+        let cleaned = raw_scale
+            .strip_suffix('x')
+            .or_else(|| raw_scale.strip_suffix('X'))
+            .or_else(|| raw_scale.strip_suffix('×'))
+            .unwrap_or(raw_scale);
+        cleaned.trim().parse::<f64>().ok()?
+    };
+    if !scale.is_finite() || !(0.25..=8.0).contains(&scale) {
+        return None;
+    }
+
+    let log_w = f64::from(w) / scale;
+    let log_h = f64::from(h) / scale;
+    let g = gcd_u32(w, h);
+    let mp = (f64::from(w) * f64::from(h)) / 1_000_000.0;
+    Some(OmniEvalResult {
+        primary_output: format!(
+            "{}×{}",
+            format_compact_decimal(log_w),
+            format_compact_decimal(log_h)
+        ),
+        subtitle: format!(
+            "{w}×{h} @ {}× · {}:{} · {mp:.2} MP",
+            format_compact_decimal(scale),
+            w / g,
+            h / g
+        ),
         color: None,
     })
 }

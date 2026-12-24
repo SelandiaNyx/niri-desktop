@@ -5,7 +5,7 @@
 //!   `zwp_linux_dmabuf_v1`, and `wl_callback`.
 //! - **Explicitly does NOT touch**: EGL setup, IPC server polling, or `/proc/self` smoke metrics.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use niridesk_wayland::dmabuf_device::decode_dmabuf_dev_t;
 use niridesk_wayland::idle_and_effects::capabilities_support_blur;
@@ -90,6 +90,8 @@ pub(super) struct StageWaylandState {
     pub(super) secondary_rail_sizes: HashMap<u32, (i32, i32)>,
     pub(super) secondary_bg_configured: HashMap<u32, bool>,
     pub(super) secondary_rail_configured: HashMap<u32, bool>,
+    pub(super) secondary_bg_closed: HashSet<u32>,
+    pub(super) secondary_rail_closed: HashSet<u32>,
 
     pub(super) blur_supported: bool,
     pub(super) bg_configured: bool,
@@ -160,6 +162,8 @@ impl StageWaylandState {
             secondary_rail_sizes: HashMap::new(),
             secondary_bg_configured: HashMap::new(),
             secondary_rail_configured: HashMap::new(),
+            secondary_bg_closed: HashSet::new(),
+            secondary_rail_closed: HashSet::new(),
             blur_supported: false,
             bg_configured: false,
             bg_closed: false,
@@ -332,6 +336,8 @@ impl Dispatch<wl_registry::WlRegistry, ()> for StageWaylandState {
                 state.secondary_rail_sizes.remove(&name);
                 state.secondary_bg_configured.remove(&name);
                 state.secondary_rail_configured.remove(&name);
+                state.secondary_bg_closed.remove(&name);
+                state.secondary_rail_closed.remove(&name);
                 if state.outputs.len() != before {
                     state.outputs_changed = true;
                     state.bg_needs_redraw = true;
@@ -533,7 +539,14 @@ impl Dispatch<ZwlrLayerSurfaceV1, SurfaceKind> for StageWaylandState {
                 SurfaceKind::Rail => state.rail_closed = true,
                 SurfaceKind::Osd => state.osd_closed = true,
                 SurfaceKind::Tooltip => state.tooltip_closed = true,
-                SurfaceKind::SecondaryBg(_) | SurfaceKind::SecondaryRail(_) => {
+                SurfaceKind::SecondaryBg(reg) => {
+                    state.secondary_bg_configured.insert(*reg, false);
+                    state.secondary_bg_closed.insert(*reg);
+                    state.outputs_changed = true;
+                }
+                SurfaceKind::SecondaryRail(reg) => {
+                    state.secondary_rail_configured.insert(*reg, false);
+                    state.secondary_rail_closed.insert(*reg);
                     state.outputs_changed = true;
                 }
             },

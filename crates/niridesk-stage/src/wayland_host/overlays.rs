@@ -340,17 +340,36 @@ fn create_overlay_slot(
         .as_ref()
         .map(|mgr| SurfaceBlurEffect::bind(mgr, &wl_surface, qh));
 
-    wl_surface.commit();
+    let mut slot = OverlaySurfaceSlot {
+        wl_surface,
+        layer_surface,
+        viewport,
+        frac_scale,
+        blur_effect,
+        egl_surface: None,
+    };
+
+    slot.wl_surface.commit();
+    let mut configured_ok = false;
     for _ in 0..3 {
         let _ = eq.roundtrip(state);
-        let ready = match kind {
-            SurfaceKind::Osd => state.osd_configured,
-            SurfaceKind::Tooltip => state.tooltip_configured,
-            _ => true,
+        let (ready, closed) = match kind {
+            SurfaceKind::Osd => (state.osd_configured, state.osd_closed),
+            SurfaceKind::Tooltip => (state.tooltip_configured, state.tooltip_closed),
+            _ => (true, false),
         };
-        if ready {
+        if closed {
+            configured_ok = false;
             break;
         }
+        if ready {
+            configured_ok = true;
+            break;
+        }
+    }
+    if !configured_ok {
+        slot.destroy_wayland();
+        return Err(format!("overlay surface '{namespace}' failed to configure cleanly"));
     }
 
     let scale_120 = match kind {
@@ -361,17 +380,18 @@ fn create_overlay_slot(
     let s = f64::from(scale_120) / 120.0;
     let pw = (f64::from(logical_w.max(1)) * s).round().max(1.0) as i32;
     let ph = (f64::from(logical_h.max(1)) * s).round().max(1.0) as i32;
-    // SAFETY: `wl_surface` is owned by the returned `OverlaySurfaceSlot` and outlives `egl_surface`.
-    let egl_surface = unsafe { egl.create_window_surface(wl_surface.id().as_ptr().cast(), pw, ph)? };
-
-    Ok(OverlaySurfaceSlot {
-        wl_surface,
-        layer_surface,
-        viewport,
-        frac_scale,
-        blur_effect,
-        egl_surface: Some(egl_surface),
-    })
+    // SAFETY: `wl_surface` is owned by `slot` and outlives `egl_surface`; on error
+    // `slot.destroy_wayland()` releases all Wayland proxies before returning.
+    match unsafe { egl.create_window_surface(slot.wl_surface.id().as_ptr().cast(), pw, ph) } {
+        Ok(egl_surface) => {
+            slot.egl_surface = Some(egl_surface);
+            Ok(slot)
+        }
+        Err(err) => {
+            slot.destroy_wayland();
+            Err(err)
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -403,6 +423,9 @@ fn render_overlay_once(
     }
     if let Some(vp) = slot.viewport.as_ref() {
         vp.set_destination(log_w, log_h);
+    } else {
+        let int_scale = ((scale_120 + 60) / 120).clamp(1, 4) as i32;
+        slot.wl_surface.set_buffer_scale(int_scale);
     }
     if let Some(effect) = slot.blur_effect.as_ref()
         && blur_supported

@@ -79,7 +79,7 @@ impl SecondaryOutputHost {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn reconcile(
         &mut self,
-        state: &StageWaylandState,
+        state: &mut StageWaylandState,
         compositor: &wl_compositor::WlCompositor,
         qh: &QueueHandle<StageWaylandState>,
         egl: &StageEglContext,
@@ -88,6 +88,28 @@ impl SecondaryOutputHost {
         rail_width_px: i32,
         margin_px: i32,
     ) -> bool {
+        let mut changed = false;
+
+        // First tear down any secondary surfaces explicitly closed by the compositor.
+        for reg in state.secondary_bg_closed.drain() {
+            if let Some(mut slot) = self.bgs.remove(&reg) {
+                slot.drop_egl();
+                slot.destroy_wayland();
+                changed = true;
+            }
+            state.secondary_bg_configured.remove(&reg);
+            state.secondary_bg_sizes.remove(&reg);
+        }
+        for reg in state.secondary_rail_closed.drain() {
+            if let Some(mut slot) = self.rails.remove(&reg) {
+                slot.drop_egl();
+                slot.destroy_wayland();
+                changed = true;
+            }
+            state.secondary_rail_configured.remove(&reg);
+            state.secondary_rail_sizes.remove(&reg);
+        }
+
         let primary_reg = state.output_manager.primary_registry_name();
         let active_bg: Vec<u32> = self.bgs.keys().copied().collect();
         let active_rail: Vec<u32> = self.rails.keys().copied().collect();
@@ -95,13 +117,14 @@ impl SecondaryOutputHost {
             .output_manager
             .reconcile_secondary_surfaces(primary_reg, &active_bg, &active_rail);
 
-        let mut changed = false;
         for reg in plan.bg_to_remove {
             if let Some(mut slot) = self.bgs.remove(&reg) {
                 slot.drop_egl();
                 slot.destroy_wayland();
                 changed = true;
             }
+            state.secondary_bg_configured.remove(&reg);
+            state.secondary_bg_sizes.remove(&reg);
         }
         for reg in plan.rail_to_remove {
             if let Some(mut slot) = self.rails.remove(&reg) {
@@ -109,45 +132,69 @@ impl SecondaryOutputHost {
                 slot.destroy_wayland();
                 changed = true;
             }
+            state.secondary_rail_configured.remove(&reg);
+            state.secondary_rail_sizes.remove(&reg);
         }
         if !enable_rails && !self.rails.is_empty() {
-            for (_, mut slot) in self.rails.drain() {
+            for (reg, mut slot) in self.rails.drain() {
                 slot.drop_egl();
                 slot.destroy_wayland();
+                state.secondary_rail_configured.remove(&reg);
+                state.secondary_rail_sizes.remove(&reg);
                 changed = true;
             }
         }
 
-        let Some(layer_shell) = state.layer_shell.as_ref() else {
+        let Some(layer_shell) = state.layer_shell.clone() else {
             return changed;
         };
 
-        for reg in plan.bg_to_add {
-            let Some((_, wl_out)) = state.outputs.iter().find(|(n, _)| *n == reg) else {
-                continue;
-            };
-            if let Ok(slot) = create_secondary_bg_slot(state, compositor, layer_shell, qh, wl_out, reg, egl) {
+        let bg_targets: Vec<(u32, wl_output::WlOutput)> = plan
+            .bg_to_add
+            .into_iter()
+            .filter_map(|reg| {
+                state
+                    .outputs
+                    .iter()
+                    .find(|(n, _)| *n == reg)
+                    .map(|(_, o)| (reg, o.clone()))
+            })
+            .collect();
+        for (reg, wl_out) in bg_targets {
+            if let Ok(slot) =
+                create_secondary_bg_slot(state, compositor, &layer_shell, qh, &wl_out, reg, egl)
+            {
+                state.secondary_bg_configured.insert(reg, false);
                 self.bgs.insert(reg, slot);
                 changed = true;
             }
         }
         if enable_rails {
-            for reg in plan.rail_to_add {
-                let Some((_, wl_out)) = state.outputs.iter().find(|(n, _)| *n == reg) else {
-                    continue;
-                };
+            let rail_targets: Vec<(u32, wl_output::WlOutput)> = plan
+                .rail_to_add
+                .into_iter()
+                .filter_map(|reg| {
+                    state
+                        .outputs
+                        .iter()
+                        .find(|(n, _)| *n == reg)
+                        .map(|(_, o)| (reg, o.clone()))
+                })
+                .collect();
+            for (reg, wl_out) in rail_targets {
                 if let Ok(slot) = create_secondary_rail_slot(
                     state,
                     compositor,
-                    layer_shell,
+                    &layer_shell,
                     qh,
-                    wl_out,
+                    &wl_out,
                     reg,
                     edge,
                     rail_width_px,
                     margin_px,
                     egl,
                 ) {
+                    state.secondary_rail_configured.insert(reg, false);
                     self.rails.insert(reg, slot);
                     changed = true;
                 }
@@ -169,6 +216,9 @@ impl SecondaryOutputHost {
             return;
         }
         for (&reg, slot) in &mut self.bgs {
+            if !should_render_secondary_surface(&state.secondary_bg_configured, reg) {
+                continue;
+            }
             if !wallpaper_visible {
                 slot.wl_surface.attach(None, 0, 0);
                 slot.wl_surface.commit();
@@ -187,6 +237,10 @@ impl SecondaryOutputHost {
                 .output_manager
                 .get(reg)
                 .map_or(120, |o| o.fractional_scale_120.max(60));
+            let int_scale = state
+                .output_manager
+                .get(reg)
+                .map_or(1, |o| o.integer_scale.clamp(1, 4));
             let s = f64::from(scale_120) / 120.0;
             let pw = (f64::from(lw.max(1)) * s).round().max(1.0) as i32;
             let ph = (f64::from(lh.max(1)) * s).round().max(1.0) as i32;
@@ -198,6 +252,8 @@ impl SecondaryOutputHost {
             }
             if let Some(vp) = slot.viewport.as_ref() {
                 vp.set_destination(lw.max(1), lh.max(1));
+            } else if state.fractional_mgr.is_none() {
+                slot.wl_surface.set_buffer_scale(int_scale);
             }
             pipeline.render_background_surface(egl_surf.width(), egl_surf.height(), theme);
             let _ = egl.swap_buffers(egl_surf);
@@ -225,17 +281,29 @@ impl SecondaryOutputHost {
         }
         let margin = rail_edge_margin_px(theme);
         for (&reg, slot) in &mut self.rails {
+            if !should_render_secondary_surface(&state.secondary_rail_configured, reg) {
+                continue;
+            }
             let Some(egl_surf) = slot.egl_surface.as_mut() else {
                 continue;
             };
-            let (lw, lh) = state
+            let (out_w, out_h) = state
                 .output_manager
                 .get(reg)
                 .map_or((1920, 1080), |o| (o.logical_w.max(320), o.logical_h.max(240)));
+            let (lw, lh) = match state.secondary_rail_sizes.get(&reg).copied() {
+                Some((_, rh)) if edge.is_vertical() && rh > 0 => (out_w, rh.max(240)),
+                Some((rw, _)) if !edge.is_vertical() && rw > 0 => (rw.max(320), out_h),
+                _ => (out_w, out_h),
+            };
             let scale_120 = state
                 .output_manager
                 .get(reg)
                 .map_or(120, |o| o.fractional_scale_120.max(60));
+            let int_scale = state
+                .output_manager
+                .get(reg)
+                .map_or(1, |o| o.integer_scale.clamp(1, 4));
             let scene = rail_ctrl
                 .rebuild_scene(theme, edge, lw, lh, margin, RAIL_SHADOW_PAD_PX)
                 .clone();
@@ -264,6 +332,8 @@ impl SecondaryOutputHost {
                 .set_exclusive_zone(scene.geometry.exclusive_zone);
             if let Some(vp) = slot.viewport.as_ref() {
                 vp.set_destination(scene.geometry.surface_width, scene.geometry.surface_height);
+            } else if state.fractional_mgr.is_none() {
+                slot.wl_surface.set_buffer_scale(int_scale);
             }
             apply_rail_regions(
                 state,
@@ -359,20 +429,51 @@ fn create_secondary_bg_slot(
         .map(|fm| fm.get_fractional_scale(&wl_surface, qh, ScaleTarget::Secondary(reg)));
     wl_surface.commit();
 
-    let (pw, ph) = state
-        .output_manager
-        .get(reg)
-        .map_or((1920, 1080), |o| o.phys_size(o.logical_w, o.logical_h));
-    // SAFETY: `wl_surface` outlives `egl_surface` inside `SecondarySlot`.
-    let egl_surface = unsafe { egl.create_window_surface(wl_surface.id().as_ptr().cast(), pw, ph)? };
-    Ok(SecondarySlot {
+    let mut slot = SecondarySlot {
         wl_surface,
         layer_surface,
         viewport,
         frac_scale,
         blur_effect: None,
-        egl_surface: Some(egl_surface),
-    })
+        egl_surface: None,
+    };
+    let (pw, ph) = state
+        .output_manager
+        .get(reg)
+        .map_or((1920, 1080), |o| o.phys_size(o.logical_w, o.logical_h));
+    // SAFETY: `wl_surface` outlives `egl_surface` inside `SecondarySlot`, and on error
+    // `destroy_wayland()` releases all Wayland proxies before returning.
+    match unsafe { egl.create_window_surface(slot.wl_surface.id().as_ptr().cast(), pw, ph) } {
+        Ok(egl_surface) => {
+            slot.egl_surface = Some(egl_surface);
+            Ok(slot)
+        }
+        Err(err) => {
+            slot.destroy_wayland();
+            Err(err)
+        }
+    }
+}
+
+pub(super) fn should_render_secondary_surface(
+    configured_map: &HashMap<u32, bool>,
+    reg: u32,
+) -> bool {
+    configured_map.get(&reg).copied().unwrap_or(false)
+}
+
+pub(super) fn initial_secondary_rail_phys_size(
+    desc: Option<&crate::output_manager::OutputDescriptor>,
+    edge: StageEdge,
+    thickness: i32,
+) -> (i32, i32) {
+    let t = thickness.max(16);
+    match desc {
+        Some(o) if edge.is_vertical() => o.phys_size(t, o.logical_h.max(240)),
+        Some(o) => o.phys_size(o.logical_w.max(320), t),
+        None if edge.is_vertical() => (t, 1080),
+        None => (1920, t),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -420,19 +521,62 @@ fn create_secondary_rail_slot(
         .map(|mgr| SurfaceBlurEffect::bind(mgr, &wl_surface, qh));
     wl_surface.commit();
 
-    let (pw, ph) = if edge.is_vertical() {
-        (thickness, 1080)
-    } else {
-        (1920, thickness)
-    };
-    // SAFETY: `wl_surface` outlives `egl_surface` inside `SecondarySlot`.
-    let egl_surface = unsafe { egl.create_window_surface(wl_surface.id().as_ptr().cast(), pw, ph)? };
-    Ok(SecondarySlot {
+    let mut slot = SecondarySlot {
         wl_surface,
         layer_surface,
         viewport,
         frac_scale,
         blur_effect,
-        egl_surface: Some(egl_surface),
-    })
+        egl_surface: None,
+    };
+    let (pw, ph) = initial_secondary_rail_phys_size(state.output_manager.get(reg), edge, thickness);
+    // SAFETY: `wl_surface` outlives `egl_surface` inside `SecondarySlot`, and on error
+    // `destroy_wayland()` releases all Wayland proxies before returning.
+    match unsafe { egl.create_window_surface(slot.wl_surface.id().as_ptr().cast(), pw, ph) } {
+        Ok(egl_surface) => {
+            slot.egl_surface = Some(egl_surface);
+            Ok(slot)
+        }
+        Err(err) => {
+            slot.destroy_wayland();
+            Err(err)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::output_manager::OutputDescriptor;
+
+    #[test]
+    fn secondary_configure_gate_blocks_unconfigured_and_closed_outputs() {
+        let mut map = HashMap::new();
+        assert!(!should_render_secondary_surface(&map, 7));
+        map.insert(7, false);
+        assert!(!should_render_secondary_surface(&map, 7));
+        map.insert(7, true);
+        assert!(should_render_secondary_surface(&map, 7));
+    }
+
+    #[test]
+    fn initial_secondary_rail_phys_size_scales_per_output_dimensions() {
+        let mut desc = OutputDescriptor::new(2);
+        desc.logical_w = 2560;
+        desc.logical_h = 1440;
+        desc.fractional_scale_120 = 150; // 1.25x
+
+        assert_eq!(
+            initial_secondary_rail_phys_size(Some(&desc), StageEdge::Left, 80),
+            (100, 1800)
+        );
+        assert_eq!(
+            initial_secondary_rail_phys_size(Some(&desc), StageEdge::Bottom, 80),
+            (3200, 100)
+        );
+        assert_eq!(
+            initial_secondary_rail_phys_size(None, StageEdge::Right, 80),
+            (80, 1080)
+        );
+    }
 }

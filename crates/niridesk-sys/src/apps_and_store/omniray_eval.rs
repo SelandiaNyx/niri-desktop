@@ -468,7 +468,7 @@ fn try_eval_conversion(input: &str) -> Option<OmniEvalResult> {
     let unit_start = lhs
         .char_indices()
         .rev()
-        .take_while(|&(_, c)| c.is_ascii_alphabetic() || c == '°')
+        .take_while(|&(_, c)| c.is_ascii_alphabetic() || c == '°' || c == '/')
         .last()
         .map(|(idx, _)| idx)?;
     let num_part = lhs[..unit_start].trim();
@@ -572,6 +572,14 @@ fn unit_factor(u: &str) -> Option<(&'static str, f64, &'static str)> {
         "MiB" | "mib" => Some(("data", 1_048_576.0, "MiB")),
         "GiB" | "gib" => Some(("data", 1_073_741_824.0, "GiB")),
         "TiB" | "tib" => Some(("data", 1_099_511_627_776.0, "TiB")),
+        "b/s" => Some(("rate", 1.0, "bps")),
+        "B/s" => Some(("rate", 8.0, "B/s")),
+        "KB/s" => Some(("rate", 8_000.0, "KB/s")),
+        "MB/s" => Some(("rate", 8_000_000.0, "MB/s")),
+        "GB/s" => Some(("rate", 8_000_000_000.0, "GB/s")),
+        "KiB/s" => Some(("rate", 8_192.0, "KiB/s")),
+        "MiB/s" => Some(("rate", 8_388_608.0, "MiB/s")),
+        "GiB/s" => Some(("rate", 8_589_934_592.0, "GiB/s")),
         _ => match u.to_ascii_lowercase().as_str() {
             "mm" => Some(("len", 0.001, "mm")),
             "cm" => Some(("len", 0.01, "cm")),
@@ -597,6 +605,17 @@ fn unit_factor(u: &str) -> Option<(&'static str, f64, &'static str)> {
             "rem" => Some(("css_len", 16.0, "rem")),
             "em" => Some(("css_len", 16.0, "em")),
             "pt" => Some(("css_len", 96.0 / 72.0, "pt")),
+            "bps" => Some(("rate", 1.0, "bps")),
+            "kbps" => Some(("rate", 1_000.0, "Kbps")),
+            "mbps" => Some(("rate", 1_000_000.0, "Mbps")),
+            "gbps" => Some(("rate", 1_000_000_000.0, "Gbps")),
+            "tbps" => Some(("rate", 1_000_000_000_000.0, "Tbps")),
+            "kb/s" => Some(("rate", 8_000.0, "KB/s")),
+            "mb/s" => Some(("rate", 8_000_000.0, "MB/s")),
+            "gb/s" => Some(("rate", 8_000_000_000.0, "GB/s")),
+            "kib/s" => Some(("rate", 8_192.0, "KiB/s")),
+            "mib/s" => Some(("rate", 8_388_608.0, "MiB/s")),
+            "gib/s" => Some(("rate", 8_589_934_592.0, "GiB/s")),
             _ => None,
         },
     }

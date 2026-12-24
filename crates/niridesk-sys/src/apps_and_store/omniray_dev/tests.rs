@@ -159,7 +159,60 @@ fn http_errno_signal_unicode_and_anti_hijack_work() {
     assert!(utf8.subtitle.contains("6 B · 2 chars · U+4F60 U+597D"));
 
     // Anti-hijack: bare keywords must never steal desktop app search.
-    for bare in ["http", "cron", "signal", "sig", "errno", "char", "unicode", "utf8"] {
+    for bare in [
+        "http", "cron", "signal", "sig", "errno", "char", "unicode", "utf8", "umask",
+    ] {
         assert!(try_eval_dev_tool(bare).is_none(), "bare word {bare} must return None");
     }
+}
+
+#[test]
+fn umask_ipv6_cidr_hidpi_and_data_rates_work_without_hijack() {
+    use crate::apps_and_store::omniray_eval::eval_omni_expression;
+
+    let u022 = try_eval_dev_tool("umask 022").unwrap();
+    assert_eq!(u022.primary_output, "file 0644 (rw-r--r--) · dir 0755 (rwxr-xr-x)");
+    assert!(u022.subtitle.contains("umask 0022"));
+    let u077 = try_eval_dev_tool("umask 0077").unwrap();
+    assert_eq!(u077.primary_output, "file 0600 (rw-------) · dir 0700 (rwx------)");
+    let u027 = try_eval_dev_tool("umask 0027").unwrap();
+    assert_eq!(u027.primary_output, "file 0640 (rw-r-----) · dir 0750 (rwxr-x---)");
+    assert!(try_eval_dev_tool("umask 888").is_none());
+    assert!(try_eval_dev_tool("umask 1000").is_none());
+
+    let doc6 = try_eval_dev_tool("cidr 2001:db8::1/64").unwrap();
+    assert_eq!(doc6.primary_output, "2001:db8::/64");
+    assert!(doc6.subtitle.contains("Documentation"));
+    assert!(doc6.subtitle.contains("2^64"));
+    let ll6 = try_eval_dev_tool("fe80::42/10").unwrap();
+    assert_eq!(ll6.primary_output, "fe80::/10");
+    assert!(ll6.subtitle.contains("Link-Local"));
+    let lo6 = try_eval_dev_tool("::1/128").unwrap();
+    assert_eq!(lo6.primary_output, "::1/128");
+    assert!(lo6.subtitle.contains("Loopback"));
+    assert!(lo6.subtitle.contains("Addrs 1"));
+    let ula6 = try_eval_dev_tool("fc00::1/7").unwrap();
+    assert!(ula6.subtitle.contains("Unique Local (ULA)"));
+    let zero6 = try_eval_dev_tool("::/0").unwrap();
+    assert_eq!(zero6.primary_output, "::/0");
+    assert!(zero6.subtitle.contains("2^128"));
+    assert!(try_eval_dev_tool("2001:db8::1/129").is_none());
+
+    let vp4k = try_eval_dev_tool("3840x2160 @ 1.25").unwrap();
+    assert_eq!(vp4k.primary_output, "3072×1728");
+    assert!(vp4k.subtitle.contains("16:9"));
+    assert!(vp4k.subtitle.contains("8.29 MP"));
+    let vp1440 = try_eval_dev_tool("2560x1440 @ 150%").unwrap();
+    assert_eq!(vp1440.primary_output, "1706.67×960");
+    assert!(try_eval_dev_tool("3840x2160 @ 0").is_none());
+    assert!(try_eval_dev_tool("firefox").is_none());
+
+    assert_eq!(eval_omni_expression("1 Gbps in MB/s").unwrap().primary_output, "125 MB/s");
+    assert_eq!(eval_omni_expression("2.5 Gbps to MB/s").unwrap().primary_output, "312.5 MB/s");
+    assert_eq!(eval_omni_expression("100 MB/s in Mbps").unwrap().primary_output, "800 Mbps");
+    assert_eq!(
+        eval_omni_expression("1 Gbps in MiB/s").unwrap().primary_output,
+        "119.2093 MiB/s"
+    );
+    assert!(eval_omni_expression("100/s in Mbps").is_none());
 }

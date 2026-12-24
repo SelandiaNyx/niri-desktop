@@ -471,7 +471,7 @@ pub(super) fn dispatch_ipc_request(
             let rail_w = rail_cross_thickness_px(ctx.theme, *ctx.active_edge);
             let margin = rail_edge_margin_px(ctx.theme);
             let _ = ctx.multi_output.reconcile(
-                &ctx.session.state,
+                &mut ctx.session.state,
                 &ctx.session.compositor,
                 &ctx.session.qh,
                 ctx.egl,

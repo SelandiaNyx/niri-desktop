@@ -38,7 +38,11 @@ pub fn try_eval_dev_tool(trimmed: &str) -> Option<OmniEvalResult> {
         let lower_cmd = cmd.to_ascii_lowercase();
         match lower_cmd.as_str() {
             "chmod" => return core_tools::eval_chmod(arg.trim()),
-            "cidr" => return core_tools::eval_ipv4_cidr(arg.trim()),
+            "umask" => return core_tools::eval_umask(arg.trim()),
+            "cidr" => {
+                return core_tools::eval_ipv4_cidr(arg.trim())
+                    .or_else(|| core_tools::eval_ipv6_cidr(arg.trim()));
+            }
             "b64" | "base64" => return core_tools::eval_b64_encode(arg),
             "b64dec" | "unbase64" => return core_tools::eval_b64_decode(arg.trim()),
             "urlencode" => return core_tools::eval_url_encode(arg),
@@ -54,9 +58,15 @@ pub fn try_eval_dev_tool(trimmed: &str) -> Option<OmniEvalResult> {
         }
     }
 
-    // Bare IPv4 CIDR notation without `cidr ` prefix (e.g. `192.168.1.10/24`).
+    // Bare IPv4 / IPv6 CIDR notation without `cidr ` prefix (e.g. `192.168.1.10/24`, `fe80::42/10`).
     if !trimmed.contains(char::is_whitespace) && trimmed.contains('/') {
-        return core_tools::eval_ipv4_cidr(trimmed);
+        return core_tools::eval_ipv4_cidr(trimmed)
+            .or_else(|| core_tools::eval_ipv6_cidr(trimmed));
+    }
+
+    // Strict HiDPI logical viewport notation (`3840x2160 @ 1.25`, `2560x1440 @ 150%`).
+    if trimmed.contains('@') {
+        return core_tools::eval_hidpi_viewport(trimmed);
     }
 
     None
