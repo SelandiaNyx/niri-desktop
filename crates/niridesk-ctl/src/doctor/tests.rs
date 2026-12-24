@@ -355,10 +355,15 @@ fn doctor_cli_parsing_and_single_language_output_pass() {
     };
     for locale in [UiLocale::ZhCn, UiLocale::EnUs] {
         let rendered = format_doctor_human(&report, Some(&bundle), locale);
-        // Strip dynamic runtime kernel release & arch tokens before static copy audit.
+        assert!(
+            rendered.contains(&bundle.path),
+            "doctor output for {locale} must display actual bundle path: {rendered:?}"
+        );
+        // Strip dynamic runtime kernel release, arch, and bundle path before static copy audit.
         let static_view = rendered
             .replace(&report.topology.kernel_release, "")
-            .replace(&report.topology.arch, "");
+            .replace(&report.topology.arch, "")
+            .replace(&bundle.path, "");
         assert!(
             validate_single_language_copy(locale, &static_view).is_ok(),
             "doctor output violated {locale}: {rendered:?} -> {:?}",

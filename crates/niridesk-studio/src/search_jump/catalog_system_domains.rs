@@ -437,7 +437,7 @@ pub(super) const SYSTEM_DOMAIN_CARDS: &[StaticCardSpec] = &[
         en: "7-Layer System Health Audit",
         sub_zh: "一键全面体检合成器、显卡编解码、PipeWire、桌面门户、输入法、存储与安全",
         sub_en: "Run a 7-layer diagnostic across compositor, GPU VA-API, PipeWire, portals, IME, ZRAM, and security",
-        kw: "audit health diagnostic check seven layer 诊断 体检 健康 检查",
+        kw: "audit health diagnostic check seven layer doctor bundle support export 诊断 体检 健康 检查 诊断包 脱敏 导出 排障",
     },
     StaticCardSpec {
         tab: StudioTab::ConfigsAudit,

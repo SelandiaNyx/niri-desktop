@@ -21,7 +21,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
@@ -80,6 +80,45 @@ pub(crate) fn run_command_status_bounded(
             }
         }
     }
+}
+
+struct FlagResetGuard(&'static AtomicBool);
+
+impl Drop for FlagResetGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Spawn a short-lived helper command at most once concurrently (`in_flight` guard) with a hard
+/// wall-clock timeout and kill/reap on expiry. Returns `false` if already running (coalesced) or
+/// if spawning the worker thread fails.
+pub(crate) fn spawn_single_flight_bounded(
+    in_flight: &'static AtomicBool,
+    thread_name: &'static str,
+    program: String,
+    args: &'static [&'static str],
+    timeout: Duration,
+) -> bool {
+    if in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return false;
+    }
+    let spawned = std::thread::Builder::new()
+        .name(thread_name.to_string())
+        .spawn(move || {
+            let _guard = FlagResetGuard(in_flight);
+            let mut cmd = Command::new(&program);
+            cmd.args(args);
+            let _ = run_command_status_bounded(&mut cmd, timeout);
+        });
+    if spawned.is_err() {
+        in_flight.store(false, Ordering::Release);
+        return false;
+    }
+    true
 }
 
 /// Monotonic per-process sequence ensuring concurrent theme writes never collide on `.tmp-*` paths.
@@ -542,5 +581,55 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn spawn_single_flight_bounded_coalesces_concurrent_calls_and_releases_after_timeout() {
+        static TEST_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+        let first = spawn_single_flight_bounded(
+            &TEST_IN_FLIGHT,
+            "niridesk-sf-test",
+            "sleep".to_string(),
+            &["5"],
+            Duration::from_millis(120),
+        );
+        assert!(first, "initial invocation must spawn");
+
+        let second = spawn_single_flight_bounded(
+            &TEST_IN_FLIGHT,
+            "niridesk-sf-test",
+            "sleep".to_string(),
+            &["5"],
+            Duration::from_millis(120),
+        );
+        assert!(!second, "concurrent invocation must coalesce while in flight");
+
+        let wait_start = Instant::now();
+        while TEST_IN_FLIGHT.load(Ordering::Acquire)
+            && wait_start.elapsed() < Duration::from_millis(1500)
+        {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            !TEST_IN_FLIGHT.load(Ordering::Acquire),
+            "in-flight flag must reset after timed-out child is reaped"
+        );
+
+        let third = spawn_single_flight_bounded(
+            &TEST_IN_FLIGHT,
+            "niridesk-sf-test",
+            "true".to_string(),
+            &[],
+            Duration::from_millis(500),
+        );
+        assert!(third, "flag must accept a new invocation after completion");
+        let wait_start = Instant::now();
+        while TEST_IN_FLIGHT.load(Ordering::Acquire)
+            && wait_start.elapsed() < Duration::from_millis(1000)
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!TEST_IN_FLIGHT.load(Ordering::Acquire));
     }
 }

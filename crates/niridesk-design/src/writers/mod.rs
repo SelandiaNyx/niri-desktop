@@ -28,6 +28,8 @@ pub mod terminals_editors;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use crate::gtk_css::{
     GtkVersion, generate_app_gtk_css, generate_clean_gtk3_user_css,
@@ -352,24 +354,19 @@ pub fn write_cross_app_themes(
 ///
 /// Only runs when writing to live user config (`!cfg!(test)`) and degrades silently if `fcitx5`
 /// or `fcitx5-remote` is not installed/running on a minimal Arch setup.
+static FCITX5_RELOAD_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
 fn signal_fcitx5_theme_reload() {
     if cfg!(test) {
         return;
     }
-    if let Ok(mut child) = std::process::Command::new("fcitx5-remote")
-        .arg("-r")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    {
-        // Reap `fcitx5-remote` off the caller thread so long-lived `niridesk-shell` never leaks zombies.
-        let _ = std::thread::Builder::new()
-            .name("niridesk-fcitx5-reap".to_string())
-            .spawn(move || {
-                let _ = child.wait();
-            });
-    }
+    let _ = atomic_io::spawn_single_flight_bounded(
+        &FCITX5_RELOAD_IN_FLIGHT,
+        "niridesk-fcitx5-reap",
+        "fcitx5-remote".to_string(),
+        &["-r"],
+        Duration::from_secs(2),
+    );
 }
 
 #[cfg(test)]

@@ -121,7 +121,7 @@ pub fn format_doctor_human(
             out,
             "{}: {} ({} {}, {}B)",
             tr(locale, "已导出脱敏诊断包", "Exported support bundle"),
-            if locale.is_zh() { "tar.gz" } else { &b.path },
+            b.path,
             b.entries,
             tr(locale, "项", "files"),
             b.bytes

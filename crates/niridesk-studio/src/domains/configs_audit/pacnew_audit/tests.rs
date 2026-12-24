@@ -69,3 +69,53 @@ fn non_ok_audit_rows_expose_finding_aware_jump_targets_and_pure_copy() {
         }
     }
 }
+
+#[test]
+fn doctor_bundle_export_helpers_normalize_parse_and_stay_locale_pure() {
+    use std::path::PathBuf;
+
+    use super::{
+        DoctorBundleSummary, ensure_tar_gz_extension, format_doctor_bundle_success,
+        parse_doctor_bundle_json,
+    };
+
+    assert_eq!(
+        ensure_tar_gz_extension(PathBuf::from("/tmp/niridesk-doctor")),
+        PathBuf::from("/tmp/niridesk-doctor.tar.gz")
+    );
+    assert_eq!(
+        ensure_tar_gz_extension(PathBuf::from("/tmp/niridesk-doctor.tar.gz")),
+        PathBuf::from("/tmp/niridesk-doctor.tar.gz")
+    );
+    assert_eq!(
+        ensure_tar_gz_extension(PathBuf::from("/tmp/niridesk-doctor.tgz")),
+        PathBuf::from("/tmp/niridesk-doctor.tgz")
+    );
+
+    let ok_json = r#"{
+        "report": {"version": "0.2.0"},
+        "bundle": {
+            "path": "/home/alice/Documents/niridesk-doctor-20261224.tar.gz",
+            "bytes": 4096,
+            "entries": 8,
+            "redactions_applied": 12
+        }
+    }"#;
+    let parsed = parse_doctor_bundle_json(ok_json).expect("valid bundle payload");
+    assert_eq!(
+        parsed,
+        DoctorBundleSummary {
+            path: "/home/alice/Documents/niridesk-doctor-20261224.tar.gz".into(),
+            bytes: 4096,
+            entries: 8,
+            redactions_applied: 12,
+        }
+    );
+    assert!(parse_doctor_bundle_json(r#"{"report":{},"bundle":null}"#).is_err());
+    assert!(parse_doctor_bundle_json("{not-json").is_err());
+
+    for loc in UiLocale::ALL {
+        let msg = format_doctor_bundle_success(&parsed, loc);
+        validate_single_language_copy(loc, &msg).expect("bundle summary must be single-language");
+    }
+}
