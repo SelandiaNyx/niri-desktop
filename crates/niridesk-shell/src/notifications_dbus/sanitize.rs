@@ -20,7 +20,14 @@ use super::markup::strip_markup_and_normalize;
 pub(super) const fn is_bidi_format_char(ch: char) -> bool {
     matches!(
         ch,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        // Preserve U+200D (ZWJ) so multi-codepoint emoji sequences in notifications render intact.
+        '\u{061C}'
+            | '\u{200B}'..='\u{200C}'
+            | '\u{200E}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
     )
 }
 
