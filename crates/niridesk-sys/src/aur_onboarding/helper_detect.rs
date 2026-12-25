@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::fs_safe::resolve_xdg_dir_strict;
+use crate::fs_safe::{read_string_bounded_strict, resolve_xdg_dir_strict};
 use crate::system_ops::{SystemOpsError, command_in_path};
 use super::helper_conf::{AurHelperPrefs, parse_paru_conf, parse_yay_config_json};
 use super::{PACMAN_CONF_PATH, PACMAN_LOCAL_DB_PATH, PARU_CONF_REL_PATH, YAY_CONFIG_REL_PATH};
@@ -135,12 +135,13 @@ pub fn probe_aur_environment_in(
     let curl_installed = has_bin("curl");
     let reflector_installed = has_bin("reflector");
 
-    let (multilib_enabled, archlinuxcn_enabled) = fs::read_to_string(&paths.pacman_conf)
-        .map(|raw| parse_pacman_conf_enabled_repos(&raw))
-        .unwrap_or((false, false));
+    let (multilib_enabled, archlinuxcn_enabled) =
+        read_string_bounded_strict(&paths.pacman_conf, 512 * 1024, false)
+            .map(|raw| parse_pacman_conf_enabled_repos(&raw))
+            .unwrap_or((false, false));
 
-    let paru_raw = fs::read_to_string(&paths.paru_conf).ok();
-    let yay_raw = fs::read_to_string(&paths.yay_config_json).ok();
+    let paru_raw = read_string_bounded_strict(&paths.paru_conf, 512 * 1024, false).ok();
+    let yay_raw = read_string_bounded_strict(&paths.yay_config_json, 512 * 1024, false).ok();
     let paru_conf_exists = paru_raw.is_some();
     let yay_conf_exists = yay_raw.is_some();
 

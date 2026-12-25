@@ -248,3 +248,29 @@ fn screen_recorder_config_rejects_symlink_and_oversize_files() {
     );
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn load_swatches_json_rejects_symlink_and_oversize_files() {
+    let tmp = std::env::temp_dir().join(format!(
+        "niridesk-swatches-guard-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("create temp dir");
+
+    let real = tmp.join("swatches.json");
+    let sample = vec![PickedColorSwatch::from_rgba(12, 34, 56, 255, 1_700_000_000)];
+    let payload = serde_json::to_vec(&sample).expect("serialize swatch");
+    std::fs::write(&real, &payload).expect("write real swatches");
+    assert_eq!(load_swatches_json(&real).len(), 1);
+
+    let sym = tmp.join("sym.json");
+    std::os::unix::fs::symlink(&real, &sym).expect("create symlink");
+    assert!(load_swatches_json(&sym).is_empty());
+
+    let big = tmp.join("big.json");
+    std::fs::write(&big, vec![b' '; 260 * 1024]).expect("write oversize swatches");
+    assert!(load_swatches_json(&big).is_empty());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

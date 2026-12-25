@@ -4,7 +4,6 @@
 //! Does NOT own screenshot capture CLI/JSON ([`super::screenshot`]) or screen recording
 //! ([`super::recorder`]).
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -260,7 +259,7 @@ pub fn list_picked_color_swatches(store: &StateStore) -> Result<Vec<PickedColorS
 
 /// Load picked color swatches directly from `color_swatches.json` when no SQLite handle is open.
 pub fn load_swatches_json(path: &Path) -> Vec<PickedColorSwatch> {
-    let Ok(bytes) = fs::read(path) else {
+    let Ok(bytes) = crate::fs_safe::read_bytes_bounded_strict(path, 256 * 1024, true) else {
         return Vec::new();
     };
     let mut list: Vec<PickedColorSwatch> = serde_json::from_slice(&bytes).unwrap_or_default();

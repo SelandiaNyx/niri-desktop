@@ -478,3 +478,22 @@ async fn hw_probe_synthetic_tpm_hid_fido_and_live_readonly() {
     // Live read-only probe must succeed without error
     let _status = probe_passkey_security_status().await;
 }
+
+#[test]
+fn ssh_agent_env_dropin_rejects_symlinks_on_read_and_remove() {
+    let td = TempDirGuard::new("ssh-dropin-sym");
+    let env_dir = td.0.join("environment.d");
+    fs::create_dir_all(&env_dir).unwrap();
+    let real = td.0.join("real-target.conf");
+    fs::write(&real, "SSH_AUTH_SOCK=%t/niridesk-ssh-agent.sock\n").unwrap();
+    let sym = env_dir.join("62-niridesk-ssh-agent.conf");
+    std::os::unix::fs::symlink(&real, &sym).unwrap();
+
+    assert!(!is_ssh_agent_env_dropin_enabled_in(&td.0));
+    let err = write_ssh_agent_env_dropin_in(&td.0, false).unwrap_err();
+    match err {
+        PasskeyError::Io(io_err) => assert_eq!(io_err.kind(), std::io::ErrorKind::InvalidInput),
+        other => panic!("expected InvalidInput Io error, got {other:?}"),
+    }
+    assert!(real.exists(), "symlink target must remain intact");
+}

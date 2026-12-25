@@ -513,8 +513,24 @@ pub fn write_ssh_agent_env_dropin_in(xdg_config_dir: &Path, enabled: bool) -> Re
             fs::create_dir_all(parent)?;
         }
         fs_safe::atomic_write_bytes_strict(&target, SSH_AGENT_ENV_CONTENT.as_bytes(), 0o600, true)?;
-    } else if target.exists() {
-        fs::remove_file(&target)?;
+    } else {
+        match fs::symlink_metadata(&target) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(PasskeyError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing to remove symlinked ssh-agent drop-in",
+                )));
+            }
+            Ok(m) if m.is_file() => fs::remove_file(&target)?,
+            Ok(_) => {
+                return Err(PasskeyError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing to remove non-regular ssh-agent drop-in",
+                )));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
     }
     Ok(())
 }
@@ -522,7 +538,7 @@ pub fn write_ssh_agent_env_dropin_in(xdg_config_dir: &Path, enabled: bool) -> Re
 /// Return `true` if `environment.d/62-niridesk-ssh-agent.conf` currently exists and points to our socket.
 pub fn is_ssh_agent_env_dropin_enabled_in(xdg_config_dir: &Path) -> bool {
     let target = xdg_config_dir.join(SSH_AGENT_ENV_DROPIN_REL);
-    fs::read_to_string(target)
+    fs_safe::read_string_bounded_strict(&target, 16 * 1024, true)
         .ok()
         .is_some_and(|s| s.contains("SSH_AUTH_SOCK=%t/niridesk-ssh-agent.sock"))
 }

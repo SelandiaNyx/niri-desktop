@@ -25,11 +25,11 @@
 | 桌面子系统 | 原生 Rust 实现模块 | 核心技术规格 |
 | :--- | :--- | :--- |
 | 空间侧栏、快捷面板、OSD、电源、Polkit | `niridesk-shell` | `gtk4-layer-shell`（无冗余 `libadwaita`）、惰性 `LRU(2)` CSS、无启动预热按需构建、`pending_unmaps` 帧时钟安全退隐 + `350ms` `unrealize`/`malloc_trim(0)` 回收、Quick Deck 2.0（可折叠 PipeWire 单应用混音 `per_app_mixer.rs`、麦克风静音胶囊、MPRIS 2.0 进度条/多播放器/CPU `MemoryTexture` `LRU(4)` 专辑封面、`Instant` 零空转番茄钟/20-20-20 护眼计时 `focus_timer/` 同步至 Rail 胶囊）、模块化电源菜单 `surfaces/power/{mod,state_shared,ui_build,inhibitors,tests}.rs`（`/proc/uptime`、`systemd-inhibit` 阻止横幅、UEFI 重启与 3s 可取消倒计时） |
-| 启动器、窗口直达、速算、`>` 命令面板与剪贴板 2.0 | `niridesk-shell` (**Omni-Ray**) | `760×480` 双栏虚拟化列表、20 秒 `.desktop` 热刷新、`BoundedIconCache` (256 上限)、前缀路由（`:` 350+ 双语表情/颜文字 `omniray_emoji.rs`、`;` 故障隔离片段 `omniray_snippets.rs`、`.` 有界异步 `$HOME` 文件快跳 `power_modes.rs`、`!` UID 过滤 `/proc` 进程管理、Unix 时间戳/时区换算、模糊窗口切换 `Ctrl+W` 关闭）、剪贴板 2.0（`Ctrl+P` 固定、`All/Pinned/Text/Links/Images` 分类过滤、异步内联 `tesseract` 图片 OCR 与安全本地粘贴转换 `clipboard_ops.rs`），以及 **`>` 命令面板（27 项即时 OS 动作含 Niri 26.04 投屏/总览、桌面模式直切与欢迎向导 + 109 项 Studio 设置项）** |
+| 启动器、窗口直达、速算、`>` 命令面板与剪贴板 2.0 | `niridesk-shell` (**Omni-Ray**) | `760×480` 双栏虚拟化列表、20 秒 `.desktop` 热刷新、`BoundedIconCache` (256 上限)、前缀路由（`:` 350+ 双语表情/颜文字 `omniray_emoji/`、`;` 故障隔离片段 `omniray_snippets.rs`、`.` 有界异步 `$HOME` 文件快跳 `power_modes/`、`!` UID 过滤 `/proc` 进程管理、Unix 时间戳/时区换算、模糊窗口切换 `Ctrl+W` 关闭）、剪贴板 2.0（`Ctrl+P` 固定、`All/Pinned/Text/Links/Images` 分类过滤、异步内联 `tesseract` 图片 OCR 与安全本地粘贴转换 `clipboard_ops/`），以及 **`>` 命令面板（27 项即时 OS 动作含 Niri 26.04 投屏/总览、桌面模式直切与欢迎向导 + 109 项 Studio 设置项）** |
 | AI 助手侧栏 2.0 (`Super+A`) | `niridesk-shell` & `niridesk-sys::ai` | `420px` 贴边图层抽屉、SQLite WAL 多轮会话、SSRF 防护、OpenAI/Gemini/DeepSeek/Ollama 流式输出、提示词芯片、代码块一键复制胶囊与 **离主线程零 PII 脱敏硬件诊断上下文芯片** |
 | 智能 D-Bus 通知中心 2.0、规则引擎与农历/提醒日历抽屉 | `niridesk-shell` & `niridesk-sys` | 模块化 `surfaces/notifications/{mod,calendar_panel/,grouping,otp_extract,dnd_schedule,tests}` + `niridesk-sys::lunar_calendar`：`org.freedesktop.Notifications`、全量 500 条可滚通知与可折叠应用堆叠栈、**1900–2100 中国农历/24 节气/节日 + 周条/月历切换 + 内联 SQLite 提醒与 15s 自动弹窗**、Toast 与抽屉双语 2FA/OTP 一键复制胶囊、定时 DND 贪睡、一键静音应用、SwayNC 正则过滤、`Ctrl+F` 检索与全键盘导航 (`j/k/d/c/v/a/t/Esc`) |
 | 原生系统托盘 (`SNI` + `DBusMenu`) & 双行悬停识别 | `niridesk-sys::sni_tray` & `niridesk-shell` | `org.kde/freedesktop.StatusNotifierWatcher`、异步 `GetConnectionUnixProcessID` + `/proc/<pid>` 进程识别、`ARGB32` 像素转换、递归 `DBusMenu`、`NameOwnerChanged` 自动回收，以及 `200ms` 快速双行语义悬停胶囊（软件名 + 等宽 `tech_id` + 窗口/状态提示，GTK4 回退 100% 对齐） |
-| 原生 GPU 动态壁纸与创意工坊引擎 2.0 | `niridesk-wallpaperd` & `niridesk-sys::wallpaper_engine` | `zwlr_layer_shell_v1` + `libmpv` FFI + `EGL/GLES 3.2` 300ms GPU 交叉淡入、防重复洗牌 `ShuffleDeck` (`shuffle_bag.rs`)、多屏同步/逐屏覆盖、全屏遮挡暂停、智能静音与“播完切换” |
+| 原生 GPU 动态壁纸与创意工坊引擎 2.0 | `niridesk-wallpaperd` & `niridesk-sys::wallpaper_engine` | `zwlr_layer_shell_v1` + `libmpv` FFI + `EGL/GLES 3.2` 300ms GPU 交叉淡入、防重复洗牌 `ShuffleDeck` (`shuffle_bag/`)、多屏同步/逐屏覆盖、全屏遮挡暂停、智能静音与“播完切换” |
 | 原生截图、贴图、二维码/OCR 与硬件录屏 | `niridesk-capture` & `niridesk-sys::capture` | `zwlr_screencopy_manager_v1` 冻结选区、12px 窗口磁吸、8× 放大镜、10 工具矢量标注与脱敏、**Pin-to-Screen 悬浮贴图 (`pin_window/`)**、异步离线二维码/OCR (`qr_scan/`，无硬链接 `zbarimg`)、原生 `niridesk-capture record` (+ `ffmpeg` 硬件编码) 录制 |
 | 空闲调度、唤醒抑制与硬件色温夜览 | `niridesk-wayland` | `ext-idle-notify-v1` v2、`zwp-idle-inhibit-v1`、`zwlr-gamma-control-v1` (`2500K–6500K`) |
 | 原生会话锁与 `greetd` 登录界面 | `niridesk-lock` & `niridesk-greeter` | `ext-session-lock-v1`、`wp-fractional-scale-v1`、三缓冲 SHM、零 GTK 共享库 `niridesk-backdrop` 三角抖动磨砂玻璃、`libpam` 与 `PR_SET_DUMPABLE=0`；**双端 0 `libgtk-4`/`libgdk-4`/`libadwaita` 链接**；锁屏内置 MPRIS 正在播放/多电池/Caps-Lock-XKB (`media_status/`)，登录器内置动态多电池徽章 (`power_badge/`) |
@@ -83,10 +83,10 @@ NiriDesk/
 │   │       ├── autostart/        # 4 子模块：XDG 自启管理、动态 UFW/firewalld、容器服务 Polkit 控制、安全包维护命令
 │   │       ├── kernel_tunables/  # THP madvise、sysctl VM/游戏预设、/etc/pacman.conf 无损修补与 Polkit 写回
 │   │       ├── net_control/      # 4 子模块：双栈多网卡 IP/网关/DNS 探测、5 档 NM 一键 DNS 预设、SSH/Tailscale/Portal 控制
-│   │       ├── process_ctrl.rs   # /proc 深度检视、nice/pkexec renice、SIGSTOP/SIGCONT 挂起恢复
+│   │       ├── process_ctrl/     # /proc 深度检视、nice/pkexec renice、SIGSTOP/SIGCONT 挂起恢复
 │   │       ├── system_identity/  # OS/内核/主机名/NTP 校时 + 独立 conf/custom-binds.kdl 视觉快捷键管理
 │   │       ├── systemd_ctrl/     # User+System Polkit 单元启停/自启、systemctl cat、启动耗时分析、Snapper 概览
-│   │       ├── fs_safe.rs        # 安全 POSIX 原语：getpwuid_r 可信用户/家目录、严格 XDG 解析、O_NOFOLLOW 原子写/有界读取、0700 私有目录与图像魔数校验
+│   │       ├── fs_safe/          # 安全 POSIX 原语：getpwuid_r 可信用户/家目录、严格 XDG 解析、O_NOFOLLOW 原子写/有界读取、0700 私有目录与图像魔数校验
 │   │       ├── polkit.rs         # 加固 Polkit (pkexec) 与有界子进程 I/O（env_clear 清空危险环境变量、超时杀除与 stdout/stderr 字节上限）
 │   │       └── hardware.rs / niri/ / audio.rs / brightness.rs / dbus_services.rs / sni_tray.rs / ai/ / capture/ / db/ / pam.rs / telemetry.rs / wireless_battery/
 │   ├── niridesk-shell/    # 常驻空间守护进程（默认 VulkanFirst 渲染器 + StageUiResidencePolicy；src/backend/ 7 子模块 + src/daemon/ 11 子模块 + src/surfaces/ 含 rail/、quick_deck/、dynamic_island/、omniray/、notifications/、ai_drawer/ 等）

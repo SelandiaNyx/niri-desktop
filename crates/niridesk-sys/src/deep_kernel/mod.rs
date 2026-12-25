@@ -126,9 +126,7 @@ pub(crate) fn backup_etc_file_if_readable(
     target: &Path,
     spec_id: &str,
 ) -> Result<(), SystemOpsError> {
-    if target.is_file()
-        && let Ok(bytes) = fs::read(target)
-    {
+    if let Ok(bytes) = crate::fs_safe::read_bytes_bounded_strict(target, 256 * 1024, false) {
         let backups_root = state_root_dir().join("config-backups");
         let _ = create_config_backup_bytes(&backups_root, spec_id, &bytes)?;
     }

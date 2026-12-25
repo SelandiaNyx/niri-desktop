@@ -5,7 +5,6 @@
 //! with automatic rollback on service failure.
 
 use std::env;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -459,9 +458,12 @@ pub fn switch_scx_scheduler_via_polkit(choice: ScxSchedulerChoice) -> Result<(),
 
         let (staged, args) = if service_unit == "scx_loader.service" {
             let loader_path = Path::new(ETC_SCX_LOADER_CONFIG_PATH);
-            let existing = fs::read_to_string(loader_path).unwrap_or_else(|_| {
-                "# Configuration for scx_loader.service\ndefault_mode = \"Auto\"\n".to_string()
-            });
+            let existing =
+                crate::fs_safe::read_string_bounded_strict(loader_path, 256 * 1024, false)
+                    .unwrap_or_else(|_| {
+                        "# Configuration for scx_loader.service\ndefault_mode = \"Auto\"\n"
+                            .to_string()
+                    });
             let rendered = render_scx_loader_toml(&existing, choice);
             backup_etc_file_if_readable(loader_path, "etc.scx_loader")?;
             let staged = write_staged_polkit_file(rendered.as_bytes())?;
@@ -469,9 +471,9 @@ pub fn switch_scx_scheduler_via_polkit(choice: ScxSchedulerChoice) -> Result<(),
             (staged, args)
         } else {
             let scx_conf_path = Path::new(ETC_DEFAULT_SCX_PATH);
-            let existing = fs::read_to_string(scx_conf_path).unwrap_or_else(|_| {
-                "# Configuration for scx.service\n".to_string()
-            });
+            let existing =
+                crate::fs_safe::read_string_bounded_strict(scx_conf_path, 256 * 1024, false)
+                    .unwrap_or_else(|_| "# Configuration for scx.service\n".to_string());
             let rendered = render_etc_default_scx(&existing, choice);
             backup_etc_file_if_readable(scx_conf_path, "etc.scx")?;
             let staged = write_staged_polkit_file(rendered.as_bytes())?;

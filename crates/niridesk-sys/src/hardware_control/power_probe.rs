@@ -253,7 +253,7 @@ fn probe_zram_in(
     proc_swaps_path: &Path,
     zram0_sysfs_dir: &Path,
 ) -> (String, String, bool) {
-    let conf_map = fs::read_to_string(zram_conf_path)
+    let conf_map = crate::fs_safe::read_string_bounded_strict(zram_conf_path, 256 * 1024, false)
         .map(|raw| parse_ini_section_map(&raw, "zram0"))
         .unwrap_or_default();
 

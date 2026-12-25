@@ -593,3 +593,26 @@ use std::path::PathBuf;
         assert!(store.delete_calendar_reminder(id1).unwrap());
         assert_eq!(store.list_calendar_reminders_for_date("2026-12-20").unwrap().len(), 2);
     }
+
+    #[test]
+    fn read_external_blob_rejects_symlink_targets() {
+        let dir = std::env::temp_dir().join(format!(
+            "niridesk-db-blob-sym-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("shell.db");
+        let store = StateStore::open_wal(&db_path).expect("open WAL db");
+        let blob_dir = store.blob_dir.clone().expect("file-backed blob dir");
+        std::fs::create_dir_all(&blob_dir).unwrap();
+
+        let real = dir.join("secret.bin");
+        std::fs::write(&real, b"outside-secret").unwrap();
+        let blob_name = format!("{}.bin", "a".repeat(64));
+        std::os::unix::fs::symlink(&real, blob_dir.join(&blob_name)).unwrap();
+
+        let res = store.read_external_blob(&blob_name).expect("graceful none on symlink");
+        assert!(res.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }

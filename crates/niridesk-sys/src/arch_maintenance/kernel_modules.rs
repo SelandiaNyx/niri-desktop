@@ -278,12 +278,14 @@ pub fn probe_kernel_modules_in(
     let loaded = fs::read_to_string(proc_modules_path)
         .map(|s| parse_proc_modules(&s))
         .unwrap_or_default();
-    let autoload_configured = fs::read_to_string(modules_load_path)
-        .map(|s| parse_modules_load_conf(&s))
-        .unwrap_or_default();
-    let blacklisted_configured = fs::read_to_string(modprobe_blacklist_path)
-        .map(|s| parse_modprobe_blacklist_conf(&s))
-        .unwrap_or_default();
+    let autoload_configured =
+        crate::fs_safe::read_string_bounded_strict(modules_load_path, 256 * 1024, false)
+            .map(|s| parse_modules_load_conf(&s))
+            .unwrap_or_default();
+    let blacklisted_configured =
+        crate::fs_safe::read_string_bounded_strict(modprobe_blacklist_path, 256 * 1024, false)
+            .map(|s| parse_modprobe_blacklist_conf(&s))
+            .unwrap_or_default();
 
     KernelModulesSnapshot {
         loaded,
@@ -321,9 +323,7 @@ fn backup_existing_dropin_in(
     backups_root: &Path,
     spec_id: &str,
 ) -> Result<(), SystemOpsError> {
-    if target.is_file()
-        && let Ok(bytes) = fs::read(target)
-    {
+    if let Ok(bytes) = crate::fs_safe::read_bytes_bounded_strict(target, 256 * 1024, false) {
         let _ = create_config_backup_bytes(backups_root, spec_id, &bytes)?;
     }
     Ok(())

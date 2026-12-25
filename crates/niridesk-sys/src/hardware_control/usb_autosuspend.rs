@@ -135,9 +135,10 @@ pub fn probe_usb_peripherals_in(
     usb_root: &Path,
     udev_rules_path: &Path,
 ) -> Vec<UsbPeripheralInfo> {
-    let persisted_pairs = fs::read_to_string(udev_rules_path)
-        .map(|raw| parse_usb_no_autosuspend_rules(&raw))
-        .unwrap_or_default();
+    let persisted_pairs =
+        crate::fs_safe::read_string_bounded_strict(udev_rules_path, 256 * 1024, false)
+            .map(|raw| parse_usb_no_autosuspend_rules(&raw))
+            .unwrap_or_default();
 
     let Ok(entries) = fs::read_dir(usb_root) else {
         return Vec::new();
@@ -254,7 +255,7 @@ pub fn set_usb_no_autosuspend_via_polkit(
     }
 
     let rules_path = Path::new(USB_NO_AUTOSUSPEND_RULES_PATH);
-    let mut pairs = fs::read_to_string(rules_path)
+    let mut pairs = crate::fs_safe::read_string_bounded_strict(rules_path, 256 * 1024, false)
         .map(|raw| parse_usb_no_autosuspend_rules(&raw))
         .unwrap_or_default();
 

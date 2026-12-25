@@ -63,7 +63,7 @@ fn parse_kdl_file_recursive(
         return Ok(());
     }
 
-    let content = fs::read_to_string(file_path)?;
+    let content = crate::fs_safe::read_string_bounded_strict(file_path, 512 * 1024, false)?;
     let current_dir = file_path.parent().unwrap_or(root_dir);
     let file_stem_category = file_path
         .file_stem()

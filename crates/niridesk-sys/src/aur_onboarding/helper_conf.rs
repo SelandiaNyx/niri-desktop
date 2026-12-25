@@ -1,13 +1,14 @@
 //! Lossless `paru.conf` and `yay/config.json` parser, URL validator, patcher, and atomic writer.
 
-use std::fs;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::db::state_root_dir;
-use crate::fs_safe::{atomic_write_bytes_strict, resolve_xdg_dir_strict};
+use crate::fs_safe::{
+    atomic_write_bytes_strict, read_bytes_bounded_strict, resolve_xdg_dir_strict,
+};
 use crate::system_ops::{ConfigBackupMeta, SystemOpsError, create_config_backup_bytes};
 use super::{OFFICIAL_AUR_URL, PARU_CONF_REL_PATH, YAY_CONFIG_REL_PATH};
 
@@ -415,11 +416,13 @@ pub fn save_paru_conf_in(
     backups_root: &Path,
     prefs: &AurHelperPrefs,
 ) -> Result<Option<ConfigBackupMeta>, SystemOpsError> {
-    let (existing, backup) = if let Ok(bytes) = fs::read(target) {
-        let meta = create_config_backup_bytes(backups_root, "paru.conf", &bytes)?;
-        (String::from_utf8_lossy(&bytes).into_owned(), Some(meta))
-    } else {
-        (String::new(), None)
+    let (existing, backup) = match read_bytes_bounded_strict(target, 512 * 1024, true) {
+        Ok(bytes) => {
+            let meta = create_config_backup_bytes(backups_root, "paru.conf", &bytes)?;
+            (String::from_utf8_lossy(&bytes).into_owned(), Some(meta))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (String::new(), None),
+        Err(e) => return Err(SystemOpsError::Io(e)),
     };
     let patched = patch_paru_conf(&existing, prefs)?;
     atomic_write_bytes_strict(target, patched.as_bytes(), 0o600, true)?;
@@ -443,11 +446,13 @@ pub fn save_yay_config_json_in(
     backups_root: &Path,
     prefs: &AurHelperPrefs,
 ) -> Result<Option<ConfigBackupMeta>, SystemOpsError> {
-    let (existing, backup) = if let Ok(bytes) = fs::read(target) {
-        let meta = create_config_backup_bytes(backups_root, "yay.config_json", &bytes)?;
-        (String::from_utf8_lossy(&bytes).into_owned(), Some(meta))
-    } else {
-        (String::new(), None)
+    let (existing, backup) = match read_bytes_bounded_strict(target, 512 * 1024, true) {
+        Ok(bytes) => {
+            let meta = create_config_backup_bytes(backups_root, "yay.config_json", &bytes)?;
+            (String::from_utf8_lossy(&bytes).into_owned(), Some(meta))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (String::new(), None),
+        Err(e) => return Err(SystemOpsError::Io(e)),
     };
     let patched = patch_yay_config_json(&existing, prefs)?;
     atomic_write_bytes_strict(target, patched.as_bytes(), 0o600, true)?;

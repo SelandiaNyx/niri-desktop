@@ -378,3 +378,22 @@ use std::path::PathBuf;
         );
         assert!(aur_package_web_url("../evil").is_err());
     }
+
+    #[test]
+    fn save_helper_confs_reject_symlink_targets() {
+        let dir = make_temp_dir("symlink-reject");
+        let real_paru = dir.join("real-paru.conf");
+        let real_yay = dir.join("real-yay.json");
+        fs::write(&real_paru, "[options]\n").unwrap();
+        fs::write(&real_yay, "{}\n").unwrap();
+        let sym_paru = dir.join("paru.conf");
+        let sym_yay = dir.join("config.json");
+        std::os::unix::fs::symlink(&real_paru, &sym_paru).unwrap();
+        std::os::unix::fs::symlink(&real_yay, &sym_yay).unwrap();
+        let backups = dir.join("backups");
+        let prefs = AurHelperPrefs::default();
+
+        assert!(save_paru_conf_in(&sym_paru, &backups, &prefs).is_err());
+        assert!(save_yay_config_json_in(&sym_yay, &backups, &prefs).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }

@@ -139,11 +139,17 @@ impl StateStore {
             return Ok(None);
         }
         let target = dir.join(file_name);
-        match std::fs::symlink_metadata(&target) {
-            Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
-                Ok(Some(std::fs::read(&target)?))
+        match crate::fs_safe::read_bytes_bounded_strict(&target, 32 * 1024 * 1024, true) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidInput
+                ) =>
+            {
+                Ok(None)
             }
-            _ => Ok(None),
+            Err(e) => Err(StoreError::Io(e)),
         }
     }
 
@@ -223,11 +229,7 @@ impl StateStore {
         }
         // Flush any pending WAL frames into the main DB file before snapshotting.
         let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-        if let Ok(meta) = std::fs::symlink_metadata(db_path)
-            && !meta.file_type().is_symlink()
-            && meta.is_file()
-        {
-            let bytes = std::fs::read(db_path)?;
+        if let Ok(bytes) = crate::fs_safe::read_bytes_bounded_strict(db_path, 64 * 1024 * 1024, true) {
             crate::fs_safe::atomic_write_bytes_strict(&bak_path, &bytes, 0o600, true)?;
         }
         Ok(())

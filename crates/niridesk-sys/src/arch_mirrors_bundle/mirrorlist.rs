@@ -4,7 +4,6 @@
 //! Does NOT perform network latency probes (`speedtest.rs`) or touch user env / bundles.
 
 use std::collections::HashSet;
-use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
@@ -282,7 +281,7 @@ pub fn probe_pacman_mirrorlist() -> ArchMirrorlistDocument {
 
 /// Testable mirrorlist reader against an explicit file path.
 pub fn probe_pacman_mirrorlist_at(path: &Path) -> ArchMirrorlistDocument {
-    let Ok(raw) = fs::read_to_string(path) else {
+    let Ok(raw) = crate::fs_safe::read_string_bounded_strict(path, 1024 * 1024, false) else {
         return ArchMirrorlistDocument {
             source_exists: false,
             ..Default::default()
@@ -461,18 +460,14 @@ pub fn prepare_mirrorlist_save_in(
     entries: &[ArchMirrorEntry],
 ) -> Result<(Option<ConfigBackupMeta>, String), SystemOpsError> {
     let rendered = render_mirrorlist(doc, entries)?;
-    let backup = if mirrorlist_path.is_file() {
-        match fs::read(mirrorlist_path) {
-            Ok(old_bytes) => Some(create_config_backup_bytes(
-                backups_root,
-                "etc.pacman_mirrorlist",
-                &old_bytes,
-            )?),
-            Err(err) if err.kind() == ErrorKind::PermissionDenied => None,
-            Err(err) => return Err(SystemOpsError::Io(err)),
-        }
-    } else {
-        None
+    let backup = match crate::fs_safe::read_bytes_bounded_strict(mirrorlist_path, 1024 * 1024, false) {
+        Ok(old_bytes) => Some(create_config_backup_bytes(
+            backups_root,
+            "etc.pacman_mirrorlist",
+            &old_bytes,
+        )?),
+        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied) => None,
+        Err(err) => return Err(SystemOpsError::Io(err)),
     };
     Ok((backup, rendered))
 }

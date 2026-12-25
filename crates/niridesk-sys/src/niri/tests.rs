@@ -609,3 +609,18 @@ use tokio::io::AsyncBufReadExt;
         assert!(!r5.uses_edid);
         assert_eq!(r5.fallback_reason, None);
     }
+
+    #[test]
+    fn parse_niri_keybinds_rejects_oversized_kdl_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "niridesk-kdl-oversize-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let big_kdl = dir.join("config.kdl");
+        fs::write(&big_kdl, vec![b' '; 520 * 1024]).unwrap();
+
+        assert!(parse_niri_keybinds(&big_kdl).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
