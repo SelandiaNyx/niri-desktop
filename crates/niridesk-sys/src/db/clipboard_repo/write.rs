@@ -7,7 +7,9 @@
 //!   SQLite row so committed DB state never points at a missing blob file.
 //! - Unreferenced blob files (replaced, pruned, deleted, cleared, or wiped) are unlinked *after*
 //!   `COMMIT` so a rolled-back transaction cannot drop still-referenced payloads.
-//! - Ring pruning deletes only `pinned = 0` rows in oldest-first order `(updated_at_ms, id)`.
+//! - Ring pruning deletes only `pinned = 0` rows in oldest-first order `(updated_at_ms, id)`,
+//!   optionally protecting the row currently being upserted so `pinned_count >= max_entries` never
+//!   evicts the just-inserted entry.
 //!
 //! Does NOT own schema DDL or orphan GC on open (`schema_migrations.rs`).
 
@@ -96,13 +98,16 @@ impl StateStore {
             ],
         )?;
 
-        let (_, pruned_blobs) = self.prune_clipboard_ring_in_tx(self.max_clipboard_entries)?;
-
-        let id = self.conn.query_row(
+        let id: i64 = self.conn.query_row(
             "SELECT id FROM clipboard_entries WHERE content_hash = ?1",
             params![content_hash],
             |r| r.get(0),
         )?;
+
+        // Protect the just-upserted row so `pinned_count >= max_clipboard_entries` cannot
+        // immediately delete it before returning `id` (subsequent upserts evict it instead).
+        let (_, pruned_blobs) =
+            self.prune_clipboard_ring_in_tx(self.max_clipboard_entries, Some(id))?;
         tx.commit()?;
 
         let mut cleanup = pruned_blobs;
@@ -118,6 +123,7 @@ impl StateStore {
     fn prune_clipboard_ring_in_tx(
         &self,
         max_entries: usize,
+        protected_id: Option<i64>,
     ) -> Result<(usize, Vec<String>), StoreError> {
         let total: i64 =
             self.conn
@@ -129,11 +135,13 @@ impl StateStore {
         let victims: Vec<(i64, Option<String>)> = {
             let mut stmt = self.conn.prepare(
                 "SELECT id, blob_file FROM clipboard_entries
-                 WHERE pinned = 0
+                 WHERE pinned = 0 AND (?2 IS NULL OR id != ?2)
                  ORDER BY updated_at_ms ASC, id ASC
                  LIMIT ?1",
             )?;
-            let rows = stmt.query_map(params![excess], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let rows = stmt.query_map(params![excess, protected_id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
         if victims.is_empty() {
@@ -156,7 +164,7 @@ impl StateStore {
     /// (unless more than `max_entries` rows are explicitly pinned).
     pub fn prune_clipboard_ring(&self, max_entries: usize) -> Result<usize, StoreError> {
         let tx = self.begin_immediate()?;
-        let (deleted, blobs) = self.prune_clipboard_ring_in_tx(max_entries)?;
+        let (deleted, blobs) = self.prune_clipboard_ring_in_tx(max_entries, None)?;
         tx.commit()?;
         self.remove_unreferenced_blobs(&blobs);
         Ok(deleted)

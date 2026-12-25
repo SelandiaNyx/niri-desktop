@@ -1,0 +1,72 @@
+//! Finite Cairo/Pango geometry, scale, alpha, and phase guards for `capsule_chrome`.
+//!
+//! - **Owns**: Pure numeric sanitizers preventing `NaN`, `±Inf`, or non-positive sizes from
+//!   reaching Cairo paths, arc angles, stroke widths, or Pango font descriptions.
+//! - **Does NOT own**: Any drawing calls or theme/layout policy.
+//! - **Safety invariant**: All valid finite inputs pass through unchanged so visual output
+//!   matches the unguarded formulas bit-for-bit.
+
+/// Returns `value` when finite, otherwise `fallback`.
+#[inline]
+pub(super) fn finite_or(value: f64, fallback: f64) -> f64 {
+    if value.is_finite() { value } else { fallback }
+}
+
+/// Returns `true` when both coordinates are finite (`!NaN && !±Inf`).
+#[inline]
+pub(super) fn is_finite_point(x: f64, y: f64) -> bool {
+    x.is_finite() && y.is_finite()
+}
+
+/// Returns `true` when all rectangle components are finite and dimensions are strictly positive.
+#[inline]
+pub(super) fn is_finite_rect(x: f64, y: f64, w: f64, h: f64) -> bool {
+    x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0
+}
+
+/// Returns `scale` when finite and strictly positive, otherwise falls back to `1.0`.
+#[inline]
+pub(super) fn finite_scale(scale: f64) -> f64 {
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
+}
+
+/// Normalizes an animation phase into `[0.0, 1.0)`, returning `0.0` for non-finite inputs.
+#[inline]
+pub(super) fn finite_phase(phase: f64) -> f64 {
+    if phase.is_finite() {
+        phase.rem_euclid(1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Clamps an opacity value into `[0.0, 1.0]`, returning `0.0` for non-finite inputs.
+#[inline]
+pub(super) fn finite_alpha(alpha: f64) -> f64 {
+    if alpha.is_finite() {
+        alpha.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Clamps a Pango letter-spacing attribute value safely inside `i32` bounds.
+#[inline]
+pub(super) fn safe_letter_spacing(px: f64) -> i32 {
+    let scaled = finite_or(px * f64::from(pango::SCALE), 0.0);
+    scaled.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
+}
+
+/// Ensures a Pango absolute font size in pixels is finite and at least `1.0`.
+#[inline]
+pub(super) fn safe_font_px(px: f64) -> Option<f64> {
+    if px.is_finite() && px > 0.0 {
+        Some(px.max(1.0))
+    } else {
+        None
+    }
+}

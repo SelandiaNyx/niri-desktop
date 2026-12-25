@@ -225,3 +225,77 @@ fn search_clipboard_escapes_like_meta_hydrates_blobs_and_overfetches_links() {
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn upsert_protects_new_entry_when_pinned_at_or_above_max_and_evicts_prior_unpinned() {
+    let dir = unique_temp_dir("pinned-saturated");
+    let db_path = dir.join("shell.db");
+    let mut store = StateStore::open_wal(&db_path).unwrap();
+    store.set_max_clipboard_entries(2);
+
+    // Case 1: pinned_count == max_clipboard_entries.
+    let p1 = store.record_clipboard("text/plain", b"pin-a", 10).unwrap();
+    let p2 = store.record_clipboard("text/plain", b"pin-b", 20).unwrap();
+    assert!(store.set_clipboard_pinned(p1, true).unwrap());
+    assert!(store.set_clipboard_pinned(p2, true).unwrap());
+
+    let u1 = store
+        .record_clipboard("text/plain", b"unpin-1", 30)
+        .unwrap();
+    assert_eq!(
+        store.get_clipboard_payload(u1).unwrap().as_deref(),
+        Some(&b"unpin-1"[..])
+    );
+    let rows = store.recent_clipboard_summaries(10).unwrap();
+    let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+    assert_eq!(ids, vec![p2, p1, u1]);
+
+    // Subsequent upsert evicts the prior unpinned row (`u1`) while keeping `u2` and both pins.
+    let u2 = store
+        .record_clipboard("text/plain", b"unpin-2", 40)
+        .unwrap();
+    assert!(store.get_clipboard_payload(u1).unwrap().is_none());
+    assert_eq!(
+        store.get_clipboard_payload(u2).unwrap().as_deref(),
+        Some(&b"unpin-2"[..])
+    );
+    let rows = store.recent_clipboard_summaries(10).unwrap();
+    let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+    assert_eq!(ids, vec![p2, p1, u2]);
+
+    // Case 2: pinned_count > max_clipboard_entries.
+    assert!(store.set_clipboard_pinned(u2, true).unwrap());
+    let u3 = store
+        .record_clipboard("text/plain", b"unpin-3", 50)
+        .unwrap();
+    assert_eq!(
+        store.get_clipboard_payload(u3).unwrap().as_deref(),
+        Some(&b"unpin-3"[..])
+    );
+    let rows = store.recent_clipboard_summaries(10).unwrap();
+    let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+    assert_eq!(ids, vec![u2, p2, p1, u3]);
+
+    // Next upsert evicts `u3` while protecting `u4` and all 3 pinned rows.
+    let u4 = store
+        .record_clipboard("text/plain", b"unpin-4", 60)
+        .unwrap();
+    assert!(store.get_clipboard_payload(u3).unwrap().is_none());
+    assert_eq!(
+        store.get_clipboard_payload(u4).unwrap().as_deref(),
+        Some(&b"unpin-4"[..])
+    );
+    let rows = store.recent_clipboard_summaries(10).unwrap();
+    let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+    assert_eq!(ids, vec![u2, p2, p1, u4]);
+
+    // Explicit `prune_clipboard_ring` passes `None` and therefore evicts `u4` too.
+    assert_eq!(store.prune_clipboard_ring(2).unwrap(), 1);
+    assert!(store.get_clipboard_payload(u4).unwrap().is_none());
+    let rows = store.recent_clipboard_summaries(10).unwrap();
+    let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+    assert_eq!(ids, vec![u2, p2, p1]);
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
