@@ -1,0 +1,330 @@
+//! `lsblk` & `smartctl` JSON parsers and strictly read-only bounded `smartctl` subprocess probing.
+//!
+//! - **Owns**: `LsblkDiskMeta`, `SmartCtlParsed`, `parse_lsblk_disks_json`, `parse_smartctl_json`,
+//!   and `probe_block_devices_health`.
+//! - **Does NOT own**: Sysfs block enumeration (`sysfs_probe.rs`) or privilege elevation (this
+//!   module NEVER invokes `sudo` or `pkexec`).
+//! - **Safety & degradation boundaries**:
+//!   - Validates `/dev/<name>` before spawning `smartctl` and separates options with `--`.
+//!   - Runs `smartctl` with `env_clear()`, sanitized `PATH`/`LC_ALL=C`/`NO_COLOR=1`, timeout,
+//!     `kill_on_drop(true)`, and `256 KiB` stdout/stderr pipe caps.
+//!   - Bounds JSON input size and array iterations, sanitizes all message/metadata strings,
+//!     filters non-finite/out-of-range temperatures, and uses saturating math on counters/wear.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use serde_json::Value;
+use tokio::process::Command;
+
+use crate::polkit::{SANITIZED_PKEXEC_PATH, run_command_output_bounded_async};
+use crate::timers_smart::{SUBPROCESS_PROBE_TIMEOUT, command_in_path};
+
+use super::sanitize::{
+    MAX_DETAIL_CHARS, MAX_MODEL_CHARS, MAX_SERIAL_CHARS, MAX_TRANSPORT_CHARS,
+    is_physical_block_device_name, is_valid_block_dev_path, sanitize_single_line,
+};
+use super::sysfs_probe::{MAX_BLOCK_ENTRIES, probe_block_devices_sysfs_in};
+use super::{BlockHealthReport, SmartHealthStatus};
+
+const MAX_LSBLK_JSON_BYTES: usize = 2 * 1024 * 1024;
+const MAX_LSBLK_ENTRIES: usize = 256;
+const MAX_SMARTCTL_OUTPUT_BYTES: usize = 256 * 1024;
+const MAX_SMARTCTL_MESSAGES: usize = 32;
+const MAX_ATA_ATTRS: usize = 256;
+
+/// Fallback disk metadata parsed from `lsblk -d -J -b -o NAME,PATH,MODEL,SERIAL,SIZE,ROTA,TRAN,TYPE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LsblkDiskMeta {
+    pub name: String,
+    pub model: Option<String>,
+    pub serial: Option<String>,
+    pub size_bytes: Option<u64>,
+    pub rotational: Option<bool>,
+    pub transport: Option<String>,
+}
+
+/// Parse `lsblk -d -J -b` output for fallback enrichment of physical disk metadata.
+pub fn parse_lsblk_disks_json(raw: &str) -> HashMap<String, LsblkDiskMeta> {
+    if raw.len() > MAX_LSBLK_JSON_BYTES {
+        return HashMap::new();
+    }
+    let Ok(root) = serde_json::from_str::<Value>(raw) else {
+        return HashMap::new();
+    };
+    let Some(devs) = root.get("blockdevices").and_then(Value::as_array) else {
+        return HashMap::new();
+    };
+
+    let mut map = HashMap::new();
+    for item in devs.iter().take(MAX_LSBLK_ENTRIES) {
+        let Some(name) = item
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|n| is_physical_block_device_name(n))
+        else {
+            continue;
+        };
+        let dev_type = item.get("type").and_then(Value::as_str).unwrap_or("disk");
+        if dev_type != "disk" {
+            continue;
+        }
+        let model = item
+            .get("model")
+            .and_then(Value::as_str)
+            .and_then(|s| sanitize_single_line(s, MAX_MODEL_CHARS));
+        let serial = item
+            .get("serial")
+            .and_then(Value::as_str)
+            .and_then(|s| sanitize_single_line(s, MAX_SERIAL_CHARS));
+        let size_bytes = item.get("size").and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        });
+        let rotational = item.get("rota").and_then(Value::as_bool);
+        let transport = item
+            .get("tran")
+            .and_then(Value::as_str)
+            .and_then(|s| sanitize_single_line(s, MAX_TRANSPORT_CHARS));
+
+        map.insert(
+            name.to_string(),
+            LsblkDiskMeta {
+                name: name.to_string(),
+                model,
+                serial,
+                size_bytes,
+                rotational,
+                transport,
+            },
+        );
+    }
+    map
+}
+
+/// Parsed SMART attributes and status from `smartctl -j -H -A`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SmartCtlParsed {
+    pub status: SmartHealthStatus,
+    pub temp_c: Option<f32>,
+    pub nvme_wear_percent_used: Option<u8>,
+    pub nvme_available_spare_percent: Option<u8>,
+    pub power_on_hours: Option<u64>,
+    pub media_errors: Option<u64>,
+    pub detail: Option<String>,
+}
+
+fn empty_smartctl_parsed(status: SmartHealthStatus, detail: Option<String>) -> SmartCtlParsed {
+    SmartCtlParsed {
+        status,
+        temp_c: None,
+        nvme_wear_percent_used: None,
+        nvme_available_spare_percent: None,
+        power_on_hours: None,
+        media_errors: None,
+        detail,
+    }
+}
+
+/// Parse `smartctl -j -H -A <dev>` JSON output, gracefully handling unprivileged permission errors
+/// (`"Permission denied"` / `"exit_status": 2`) and unsupported virtual disks without failing.
+pub fn parse_smartctl_json(raw: &str) -> SmartCtlParsed {
+    if raw.len() > MAX_SMARTCTL_OUTPUT_BYTES {
+        return empty_smartctl_parsed(SmartHealthStatus::Unsupported, None);
+    }
+    let Ok(root) = serde_json::from_str::<Value>(raw) else {
+        return empty_smartctl_parsed(SmartHealthStatus::Unsupported, None);
+    };
+
+    let messages: Vec<String> = root
+        .pointer("/smartctl/messages")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .take(MAX_SMARTCTL_MESSAGES)
+                .filter_map(|m| m.get("string").and_then(Value::as_str))
+                .filter_map(|s| sanitize_single_line(s, MAX_DETAIL_CHARS))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let detail = if messages.is_empty() {
+        None
+    } else {
+        sanitize_single_line(&messages.join("; "), MAX_DETAIL_CHARS)
+    };
+    let lower_msg = detail
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if lower_msg.contains("permission denied")
+        || lower_msg.contains("operation not permitted")
+        || lower_msg.contains("eacces")
+    {
+        return empty_smartctl_parsed(SmartHealthStatus::PermissionRequired, detail);
+    }
+
+    let passed = root.pointer("/smart_status/passed").and_then(Value::as_bool);
+    let temp_c = root
+        .pointer("/temperature/current")
+        .and_then(Value::as_f64)
+        .filter(|t| t.is_finite() && (-40.0..=200.0).contains(t))
+        .map(|t| t as f32);
+
+    let nvme_log = root.get("nvme_smart_health_information_log");
+    // NVMe spec defines `percentage_used` as 0..=255 (may exceed 100 past rated endurance).
+    let nvme_wear_percent_used = nvme_log
+        .and_then(|l| l.get("percentage_used"))
+        .and_then(Value::as_u64)
+        .map(|v| v.min(u64::from(u8::MAX)) as u8);
+    let nvme_available_spare_percent = nvme_log
+        .and_then(|l| l.get("available_spare"))
+        .and_then(Value::as_u64)
+        .map(|v| v.min(100) as u8);
+    let nvme_poh = nvme_log
+        .and_then(|l| l.get("power_on_hours"))
+        .and_then(Value::as_u64);
+    let media_errors = nvme_log
+        .and_then(|l| l.get("media_errors"))
+        .and_then(Value::as_u64);
+    let critical_warning = nvme_log
+        .and_then(|l| l.get("critical_warning"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+
+    let mut ata_poh = None;
+    let mut ata_pending_or_realloc = 0_u64;
+    if let Some(table) = root
+        .pointer("/ata_smart_attributes/table")
+        .and_then(Value::as_array)
+    {
+        for attr in table.iter().take(MAX_ATA_ATTRS) {
+            let id = attr.get("id").and_then(Value::as_u64).unwrap_or(0);
+            let raw_val = attr.pointer("/raw/value").and_then(Value::as_u64).unwrap_or(0);
+            match id {
+                9 => ata_poh = Some(raw_val),
+                5 | 197 | 198 => {
+                    ata_pending_or_realloc = ata_pending_or_realloc.saturating_add(raw_val);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let power_on_hours = nvme_poh
+        .or(ata_poh)
+        .or_else(|| root.pointer("/power_on_time/hours").and_then(Value::as_u64));
+
+    let status = match passed {
+        Some(false) => SmartHealthStatus::Failed,
+        Some(true) => {
+            if critical_warning > 0
+                || media_errors.unwrap_or(0) > 0
+                || ata_pending_or_realloc > 0
+                || nvme_wear_percent_used.is_some_and(|w| w >= 90)
+            {
+                SmartHealthStatus::Warning
+            } else {
+                SmartHealthStatus::Healthy
+            }
+        }
+        None => SmartHealthStatus::Unsupported,
+    };
+
+    SmartCtlParsed {
+        status,
+        temp_c,
+        nvme_wear_percent_used,
+        nvme_available_spare_percent,
+        power_on_hours,
+        media_errors,
+        detail,
+    }
+}
+
+pub(super) async fn probe_single_smartctl_readonly(dev_path: &str) -> SmartCtlParsed {
+    if !is_valid_block_dev_path(dev_path) {
+        return empty_smartctl_parsed(SmartHealthStatus::Unsupported, None);
+    }
+
+    // Strictly read-only unprivileged invocation: never auto-invoke `sudo` or `pkexec`.
+    let mut cmd = Command::new("smartctl");
+    cmd.args(["-j", "-H", "-A", "--", dev_path])
+        .env_clear()
+        .env("PATH", SANITIZED_PKEXEC_PATH)
+        .env("LC_ALL", "C")
+        .env("NO_COLOR", "1");
+
+    let Ok(out) = run_command_output_bounded_async(
+        cmd,
+        SUBPROCESS_PROBE_TIMEOUT,
+        MAX_SMARTCTL_OUTPUT_BYTES,
+        "smartctl -j -H -A",
+    )
+    .await
+    else {
+        return empty_smartctl_parsed(SmartHealthStatus::Unsupported, None);
+    };
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if stdout.trim_start().starts_with('{') {
+        return parse_smartctl_json(&stdout);
+    }
+
+    let stderr = sanitize_single_line(&String::from_utf8_lossy(&out.stderr), MAX_DETAIL_CHARS);
+    let lower = stderr
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let status = if lower.contains("permission denied") || lower.contains("operation not permitted") {
+        SmartHealthStatus::PermissionRequired
+    } else {
+        SmartHealthStatus::Unsupported
+    };
+    empty_smartctl_parsed(status, stderr)
+}
+
+/// Probe all physical block devices (`/sys/block/{nvme*,sd*,vd*}`) with pure-sysfs
+/// metadata discovery and unprivileged `smartctl -j -H -A` checks (zero `lsblk` spawns; NEVER runs
+/// `sudo`/`pkexec`).
+pub async fn probe_block_devices_health() -> BlockHealthReport {
+    let smartctl_installed = command_in_path("smartctl");
+
+    let mut devices = tokio::task::spawn_blocking(|| {
+        probe_block_devices_sysfs_in(Path::new("/sys/block"), Path::new("/sys/class/nvme"))
+    })
+    .await
+    .unwrap_or_default();
+
+    if smartctl_installed && !devices.is_empty() {
+        let count = devices.len().min(MAX_BLOCK_ENTRIES);
+        let mut handles = Vec::with_capacity(count);
+        for dev in devices.iter().take(count) {
+            let path = dev.dev_path.clone();
+            handles.push(tokio::spawn(async move {
+                probe_single_smartctl_readonly(&path).await
+            }));
+        }
+        for (idx, handle) in handles.into_iter().enumerate() {
+            if let Ok(parsed) = handle.await
+                && let Some(dev) = devices.get_mut(idx)
+            {
+                dev.smart_status = parsed.status;
+                if dev.temp_c.is_none() {
+                    dev.temp_c = parsed.temp_c;
+                }
+                dev.nvme_wear_percent_used = parsed.nvme_wear_percent_used;
+                dev.nvme_available_spare_percent = parsed.nvme_available_spare_percent;
+                dev.power_on_hours = parsed.power_on_hours;
+                dev.media_errors = parsed.media_errors;
+                dev.smart_detail = parsed.detail;
+            }
+        }
+    }
+
+    BlockHealthReport {
+        smartctl_installed,
+        devices,
+    }
+}

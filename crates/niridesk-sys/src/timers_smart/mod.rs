@@ -24,7 +24,6 @@
 use std::env;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod fstab;
@@ -86,22 +85,4 @@ pub(super) fn current_unix_usec() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_micros() as u64)
-}
-
-pub(super) fn read_trimmed(path: &Path) -> Option<String> {
-    let raw = fs::read_to_string(path).ok()?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
-}
-
-pub(super) fn read_u64_sysfs(path: &Path) -> Option<u64> {
-    read_trimmed(path)?.parse::<u64>().ok()
-}
-
-pub(super) fn read_i64_sysfs(path: &Path) -> Option<i64> {
-    read_trimmed(path)?.parse::<i64>().ok()
 }
