@@ -106,7 +106,12 @@ pub fn probe_sysfs_peripheral_batteries_in(root: &Path) -> Vec<WirelessBatteryDe
         let model_name = read_trimmed_file(&dir.join("model_name")).unwrap_or_default();
         let serial_number = read_trimmed_file(&dir.join("serial_number")).unwrap_or_default();
 
-        let uevent_text = fs::read_to_string(dir.join("device/uevent")).unwrap_or_default();
+        let uevent_text = crate::fs_safe::read_string_bounded_strict(
+            &dir.join("device/uevent"),
+            64 * 1024,
+            false,
+        )
+        .unwrap_or_default();
         let vid_pid = extract_vid_pid_from_uevent(&uevent_text);
         let mac_address = extract_embedded_mac(&serial_number)
             .or_else(|| extract_embedded_mac(&entry_name))

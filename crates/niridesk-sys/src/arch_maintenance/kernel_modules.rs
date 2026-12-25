@@ -8,7 +8,6 @@
 //!   archive pruning (`config_backups.rs`), or unrelated drop-ins.
 
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -275,7 +274,7 @@ pub fn probe_kernel_modules_in(
     modules_load_path: &Path,
     modprobe_blacklist_path: &Path,
 ) -> KernelModulesSnapshot {
-    let loaded = fs::read_to_string(proc_modules_path)
+    let loaded = crate::fs_safe::read_string_bounded_strict(proc_modules_path, 512 * 1024, false)
         .map(|s| parse_proc_modules(&s))
         .unwrap_or_default();
     let autoload_configured =

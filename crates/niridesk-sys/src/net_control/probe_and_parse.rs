@@ -17,6 +17,7 @@ use super::NetworkInterfaceSummary;
 use super::dns_and_remote::validate_nm_connection_name;
 
 const MAX_RESOLV_CONF_BYTES: usize = 64 * 1024;
+const MAX_SYSFS_ATTR_BYTES: usize = 4 * 1024;
 
 fn unescape_nmcli_value(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -203,13 +204,21 @@ pub(super) fn probe_network_interfaces_fallback(
     let mut summaries = Vec::new();
     for dev in names {
         let dev_dir = sys_net_dir.join(&dev);
-        let operstate = fs::read_to_string(dev_dir.join("operstate"))
-            .map(|s| s.trim().to_string())
-            .unwrap_or_else(|_| "unknown".to_string());
-        let mac = fs::read_to_string(dev_dir.join("address"))
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty() && s != "00:00:00:00:00:00");
+        let operstate = crate::fs_safe::read_string_bounded_strict(
+            &dev_dir.join("operstate"),
+            MAX_SYSFS_ATTR_BYTES,
+            false,
+        )
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "unknown".to_string());
+        let mac = crate::fs_safe::read_string_bounded_strict(
+            &dev_dir.join("address"),
+            MAX_SYSFS_ATTR_BYTES,
+            false,
+        )
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != "00:00:00:00:00:00");
         let kind = if dev_dir.join("wireless").is_dir() {
             "wifi".to_string()
         } else if dev_dir.join("bridge").is_dir() {

@@ -19,6 +19,7 @@ use crate::resource_io::{SocketProtocol, SocketState, load_proc_net_socket_table
 
 const MAX_PORT_PROC_PIDS: usize = 2048;
 const MAX_PORT_FDS_PER_PID: usize = 256;
+const MAX_PROC_COMM_BYTES: usize = 4 * 1024;
 
 /// Active listening TCP/UDP socket parsed from `/proc/net/*` or `ss -H -tulpn`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,9 +186,13 @@ fn scan_socket_owners_in(proc_root: &Path) -> HashMap<u64, (u32, String)> {
             };
             if let Ok(ino) = ino_s.parse::<u64>() {
                 let proc_name = comm.get_or_insert_with(|| {
-                    fs::read_to_string(entry.path().join("comm"))
-                        .map(|s| sanitize_proc_name(s.trim()))
-                        .unwrap_or_default()
+                    crate::fs_safe::read_string_bounded_strict(
+                        &entry.path().join("comm"),
+                        MAX_PROC_COMM_BYTES,
+                        false,
+                    )
+                    .map(|s| sanitize_proc_name(s.trim()))
+                    .unwrap_or_default()
                 });
                 owners.entry(ino).or_insert_with(|| (pid, proc_name.clone()));
             }

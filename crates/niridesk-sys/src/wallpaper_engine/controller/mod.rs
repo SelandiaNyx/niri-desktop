@@ -85,7 +85,7 @@ pub(crate) fn first_connected_drm_output_in(drm_dir: &Path) -> Option<String> {
     candidates.sort_by(|a, b| a.0.cmp(&b.0));
 
     for (connector, status_path) in candidates {
-        if let Ok(status) = fs::read_to_string(&status_path)
+        if let Ok(status) = crate::fs_safe::read_string_bounded_strict(&status_path, 64 * 1024, false)
             && status.trim().eq_ignore_ascii_case("connected")
         {
             return Some(connector);

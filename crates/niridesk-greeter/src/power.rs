@@ -75,7 +75,29 @@ fn reap_spawned_child(child: Child) {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
+    use std::io::Read;
+    use std::path::Path;
+
     use super::*;
+
+    const MAX_PROC_STAT_BYTES: usize = 64 * 1024;
+
+    /// Read a procfs/text file up to `max_bytes` without `O_NOFOLLOW` or pre-read `metadata().len()`
+    /// checks (Linux procfs reports `st_size = 0`).
+    fn read_string_bounded(path: &Path, max_bytes: usize) -> io::Result<String> {
+        let file = File::open(path)?;
+        let limit = (max_bytes as u64).saturating_add(1);
+        let mut buf = Vec::new();
+        file.take(limit).read_to_end(&mut buf)?;
+        if buf.len() > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "file exceeds bounded read limit",
+            ));
+        }
+        String::from_utf8(buf).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    }
 
     #[test]
     fn power_action_command_vectors_match_systemctl_contract() {
@@ -101,7 +123,7 @@ mod tests {
         let mut reaped = false;
         for _ in 0..50 {
             let proc_stat = format!("/proc/{pid}/stat");
-            match std::fs::read_to_string(proc_stat) {
+            match read_string_bounded(Path::new(&proc_stat), MAX_PROC_STAT_BYTES) {
                 Err(_) => {
                     reaped = true;
                     break;

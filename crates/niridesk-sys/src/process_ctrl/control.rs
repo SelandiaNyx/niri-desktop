@@ -21,6 +21,7 @@ use crate::system_ops::{SystemOpsError, ensure_command_available};
 use super::proc_inspect::{parse_proc_stat_nice, parse_proc_status_fields};
 
 const PKEXEC_RENICE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_PROC_META_BYTES: usize = 64 * 1024;
 
 /// Verify that `pid` is safe to control (`pid > 1`, `pid != self`, and owned by the active `geteuid()`).
 pub fn verify_user_controllable_pid(pid: i32) -> Result<(), SystemOpsError> {
@@ -31,7 +32,8 @@ pub fn verify_user_controllable_pid(pid: i32) -> Result<(), SystemOpsError> {
     }
 
     let status_path = PathBuf::from(format!("/proc/{pid}/status"));
-    let status_txt = match fs::read_to_string(&status_path) {
+    let status_txt =
+        match crate::fs_safe::read_string_bounded_strict(&status_path, MAX_PROC_META_BYTES, false) {
         Ok(txt) => txt,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Err(SystemOpsError::Validation(format!(
@@ -115,7 +117,11 @@ pub async fn set_process_nice(pid: i32, nice: i32) -> Result<(), SystemOpsError>
     }
 
     let proc_dir = PathBuf::from(format!("/proc/{pid}"));
-    let status_txt = match fs::read_to_string(proc_dir.join("status")) {
+    let status_txt = match crate::fs_safe::read_string_bounded_strict(
+        &proc_dir.join("status"),
+        MAX_PROC_META_BYTES,
+        false,
+    ) {
         Ok(txt) => txt,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Err(SystemOpsError::Validation(format!(
@@ -129,9 +135,13 @@ pub async fn set_process_nice(pid: i32, nice: i32) -> Result<(), SystemOpsError>
     let my_euid = unsafe { libc::geteuid() };
     let owned_by_me = status.has_uid && status.uid == my_euid && status.euid == my_euid;
 
-    let current_nice = fs::read_to_string(proc_dir.join("stat"))
-        .ok()
-        .and_then(|s| parse_proc_stat_nice(&s));
+    let current_nice = crate::fs_safe::read_string_bounded_strict(
+        &proc_dir.join("stat"),
+        MAX_PROC_META_BYTES,
+        false,
+    )
+    .ok()
+    .and_then(|s| parse_proc_stat_nice(&s));
 
     if nice >= 0 && owned_by_me && current_nice.is_some_and(|cur| nice >= cur) {
         // SAFETY: `pid > 1` and owned by current user; `setpriority` only writes kernel priority.

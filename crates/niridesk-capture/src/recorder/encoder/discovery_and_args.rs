@@ -9,13 +9,32 @@
 //!
 //! What this file does NOT own: pipe draining or process waiting (`process_utils.rs`).
 
-use std::fs;
-use std::io::Write;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const MAX_SYSFS_ATTR_BYTES: usize = 4 * 1024;
+const MAX_UEVENT_BYTES: usize = 64 * 1024;
+
+/// Read a sysfs UTF-8 attribute up to `max_bytes` without `O_NOFOLLOW` or pre-read
+/// `metadata().len()` checks (Linux sysfs reports `st_size = 4096`).
+fn read_string_bounded(path: &Path, max_bytes: usize) -> io::Result<String> {
+    let file = File::open(path)?;
+    let limit = (max_bytes as u64).saturating_add(1);
+    let mut buf = Vec::new();
+    file.take(limit).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file exceeds bounded read limit",
+        ));
+    }
+    String::from_utf8(buf).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
 
 use super::process_utils::{
     MAX_FFMPEG_STDERR_BYTES, drain_stream_tail_bounded, wait_child_bounded,
@@ -52,7 +71,7 @@ pub fn discover_render_node_in(
     for (_, name, path) in nodes {
         let dev_dir = sysfs_drm.join(&name).join("device");
         let driver = read_driver_basename(&dev_dir);
-        let is_boot_vga = fs::read_to_string(dev_dir.join("boot_vga"))
+        let is_boot_vga = read_string_bounded(&dev_dir.join("boot_vga"), MAX_SYSFS_ATTR_BYTES)
             .ok()
             .is_some_and(|v| v.trim() == "1");
         if is_boot_vga {
@@ -74,7 +93,7 @@ fn read_driver_basename(device_dir: &Path) -> Option<String> {
             return Some(s);
         }
     }
-    if let Ok(uevent) = fs::read_to_string(device_dir.join("uevent")) {
+    if let Ok(uevent) = read_string_bounded(&device_dir.join("uevent"), MAX_UEVENT_BYTES) {
         for line in uevent.lines() {
             if let Some(rest) = line.strip_prefix("DRIVER=") {
                 let s = rest.trim().to_string();
@@ -410,4 +429,52 @@ pub fn verify_synthetic_encode_mp4() -> Result<u64, CaptureError> {
         ));
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn read_string_bounded_enforces_limit_utf8_and_follows_symlinks() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "niridesk-cap-disc-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let tmp = TempDirGuard(dir);
+
+        let boot = tmp.0.join("boot_vga");
+        fs::write(&boot, "1\n").expect("write boot_vga");
+        assert_eq!(read_string_bounded(&boot, 2).expect("exact limit"), "1\n");
+
+        let err = read_string_bounded(&boot, 1).expect_err("oversize must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let bad_utf8 = tmp.0.join("bad_utf8");
+        fs::write(&bad_utf8, [0xc3, 0x28]).expect("write bad utf8");
+        let err = read_string_bounded(&bad_utf8, 16).expect_err("invalid utf8 must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let link = tmp.0.join("boot_vga_link");
+        symlink(&boot, &link).expect("create symlink");
+        assert_eq!(
+            read_string_bounded(&link, MAX_SYSFS_ATTR_BYTES).expect("symlink must follow"),
+            "1\n"
+        );
+    }
 }

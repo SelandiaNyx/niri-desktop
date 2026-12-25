@@ -144,7 +144,10 @@ pub fn refresh_fwupd_metadata_via_polkit() -> Result<(), SystemOpsError> {
 }
 
 fn read_trim(path: &Path) -> String {
-    fs::read_to_string(path).unwrap_or_default().trim().to_string()
+    crate::fs_safe::read_string_bounded_strict(path, 16 * 1024, false)
+        .unwrap_or_default()
+        .trim()
+        .to_string()
 }
 
 fn redact_tb_uuid(uuid: &str) -> String {

@@ -2,7 +2,6 @@
 //! for CPU, memory, disk, thermals, multi-vendor GPUs, and network interfaces.
 
 use std::collections::HashMap;
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -201,7 +200,9 @@ pub(super) struct NetBytesReading {
 }
 
 pub(super) fn read_trimmed_sysfs(path: &Path) -> Option<String> {
-    fs::read_to_string(path).ok().map(|s| s.trim().to_string())
+    crate::fs_safe::read_string_bounded_strict(path, 16 * 1024, false)
+        .ok()
+        .map(|s| s.trim().to_string())
 }
 
 pub(super) fn read_u64_sysfs(path: &Path) -> Option<u64> {

@@ -218,7 +218,7 @@ fn probe_logind_policy_in(
     }
 
     for path in files {
-        let Ok(raw) = fs::read_to_string(&path) else {
+        let Ok(raw) = crate::fs_safe::read_string_bounded_strict(&path, 256 * 1024, false) else {
             continue;
         };
         let fields = parse_ini_section_map(&raw, "Login");
@@ -258,8 +258,9 @@ fn probe_zram_in(
         .unwrap_or_default();
 
     let disksize_bytes = read_u64_file(&zram0_sysfs_dir.join("disksize")).unwrap_or(0);
-    let swaps_active = fs::read_to_string(proc_swaps_path)
-        .is_ok_and(|raw| raw.lines().any(|l| l.starts_with("/dev/zram")));
+    let swaps_active =
+        crate::fs_safe::read_string_bounded_strict(proc_swaps_path, 128 * 1024, false)
+            .is_ok_and(|raw| raw.lines().any(|l| l.starts_with("/dev/zram")));
     let zram_active = swaps_active || disksize_bytes > 0;
 
     let zram_size_expr = conf_map

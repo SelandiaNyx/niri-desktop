@@ -20,6 +20,9 @@ use super::types::{
     MAX_PROCESS_FD_INSPECT,
 };
 
+/// Byte ceiling for `/proc/<pid>/io` (small key-value table, well above typical ~200 B).
+const MAX_PROC_IO_BYTES: usize = 64 * 1024;
+
 /// Inspect per-process `/proc/<pid>/io`, `/proc/<pid>/fd` (max 256), and resolved TCP/UDP sockets
 /// on the live `/proc` filesystem, degrading cleanly on `EACCES` for root-owned processes.
 pub fn inspect_process_resources(pid: i32) -> ProcessResourceInspection {
@@ -37,11 +40,13 @@ pub fn inspect_process_resources_in(pid: i32, proc_root: &Path) -> ProcessResour
     }
 
     let pid_dir = proc_root.join(pid.to_string());
-    let io_access = match fs::read_to_string(pid_dir.join("io")) {
-        Ok(raw) => ProcessIoAccess::Available(parse_proc_pid_io(&raw)),
-        Err(err) if is_permission_err(&err) => ProcessIoAccess::PermissionDenied,
-        Err(_) => ProcessIoAccess::NotFound,
-    };
+    let io_access =
+        match crate::fs_safe::read_string_bounded_strict(&pid_dir.join("io"), MAX_PROC_IO_BYTES, false)
+        {
+            Ok(raw) => ProcessIoAccess::Available(parse_proc_pid_io(&raw)),
+            Err(err) if is_permission_err(&err) => ProcessIoAccess::PermissionDenied,
+            Err(_) => ProcessIoAccess::NotFound,
+        };
 
     let fds_access = inspect_pid_fds_in(&pid_dir, proc_root);
 

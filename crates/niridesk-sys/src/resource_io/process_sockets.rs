@@ -8,7 +8,6 @@
 //! - **Explicitly does NOT own**: `/proc/<pid>/fd` directory traversal (`process_inspect.rs`).
 
 use std::collections::HashMap;
-use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 
@@ -270,6 +269,9 @@ pub fn parse_proc_net_sockets_into(
     }
 }
 
+/// Byte ceiling per `/proc/net/{tcp,tcp6,udp,udp6}` table (accommodates thousands of sockets).
+const MAX_PROC_NET_TABLE_BYTES: usize = 1024 * 1024;
+
 /// Load combined TCP/TCP6/UDP/UDP6 socket inode table from `<proc_root>/net/*`.
 pub fn load_proc_net_socket_table_in(proc_root: &Path) -> HashMap<u64, ProcNetSocketEntry> {
     let mut table = HashMap::new();
@@ -280,7 +282,11 @@ pub fn load_proc_net_socket_table_in(proc_root: &Path) -> HashMap<u64, ProcNetSo
         ("udp", SocketProtocol::Udp),
         ("udp6", SocketProtocol::Udp6),
     ] {
-        if let Ok(raw) = fs::read_to_string(net_dir.join(file)) {
+        if let Ok(raw) = crate::fs_safe::read_string_bounded_strict(
+            &net_dir.join(file),
+            MAX_PROC_NET_TABLE_BYTES,
+            false,
+        ) {
             parse_proc_net_sockets_into(&raw, proto, &mut table);
         }
     }

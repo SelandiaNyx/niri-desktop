@@ -245,8 +245,22 @@ fn find_sibling_drm_node(device_drm_dir: &Path, want_card: bool) -> Option<Strin
     matches.into_iter().next()
 }
 
+fn read_sysfs_bounded(path: &Path, max_bytes: u64) -> Option<String> {
+    use std::io::Read;
+    // Do not set `O_NOFOLLOW` on `/sys/*` paths; skip pre-read `st_size` checks since sysfs reports 4096.
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::with_capacity(64);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
 fn parse_sysfs_dev_file(path: &Path) -> Option<(u32, u32)> {
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = read_sysfs_bounded(path, 4 * 1024)?;
     let (maj_str, min_str) = text.trim().split_once(':')?;
     Some((maj_str.parse::<u32>().ok()?, min_str.parse::<u32>().ok()?))
 }
@@ -260,7 +274,7 @@ fn read_driver_basename(driver_symlink: &Path) -> Option<String> {
 }
 
 fn read_trimmed_non_empty(path: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = read_sysfs_bounded(path, 4 * 1024)?;
     let trimmed = text.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }

@@ -3,8 +3,11 @@
 //! Skips peripheral batteries (`scope == "Device"`) and empty modular bays (`present == "0"`),
 //! returning `None` cleanly on desktop machines with no system battery.
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::path::Path;
+
+const MAX_BATTERY_ATTR_BYTES: usize = 4 * 1024;
 
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
@@ -85,8 +88,26 @@ struct RawBatteryEntry {
     state: BatteryChargeState,
 }
 
+/// Read a small sysfs UTF-8 attribute up to `max_bytes` without `O_NOFOLLOW` or pre-read
+/// `metadata().len()` checks (Linux sysfs reports `st_size = 4096`).
+fn read_string_bounded(path: &Path, max_bytes: usize) -> io::Result<String> {
+    let file = File::open(path)?;
+    let limit = (max_bytes as u64).saturating_add(1);
+    let mut buf = Vec::new();
+    file.take(limit).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file exceeds bounded read limit",
+        ));
+    }
+    String::from_utf8(buf).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
 fn read_trimmed_file(path: &Path) -> Option<String> {
-    fs::read_to_string(path).ok().map(|s| s.trim().to_string())
+    read_string_bounded(path, MAX_BATTERY_ATTR_BYTES)
+        .ok()
+        .map(|s| s.trim().to_string())
 }
 
 fn parse_u64_file(path: &Path) -> Option<u64> {
@@ -226,4 +247,58 @@ fn aggregate_battery_entries(entries: &[RawBatteryEntry]) -> Option<BatterySnaps
         state: best_state,
         battery_count: entries.len(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_temp_dir(tag: &str) -> TempDirGuard {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "niridesk-bat-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        TempDirGuard(dir)
+    }
+
+    #[test]
+    fn read_string_bounded_enforces_limit_utf8_and_follows_symlinks() {
+        let tmp = make_temp_dir("bounded");
+        let file = tmp.0.join("capacity");
+        fs::write(&file, "85\n").expect("write capacity");
+        assert_eq!(read_string_bounded(&file, 3).expect("exact limit"), "85\n");
+
+        let err = read_string_bounded(&file, 2).expect_err("oversize must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let huge = tmp.0.join("huge");
+        fs::write(&huge, vec![b'1'; MAX_BATTERY_ATTR_BYTES + 1]).expect("write huge");
+        assert_eq!(read_trimmed_file(&huge), None);
+
+        let bad_utf8 = tmp.0.join("bad_utf8");
+        fs::write(&bad_utf8, [0x80, 0x81]).expect("write bad utf8");
+        let err = read_string_bounded(&bad_utf8, 16).expect_err("invalid utf8 must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let link = tmp.0.join("capacity_link");
+        symlink(&file, &link).expect("create symlink");
+        assert_eq!(read_trimmed_file(&link).as_deref(), Some("85"));
+    }
 }

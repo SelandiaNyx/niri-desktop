@@ -83,6 +83,11 @@ pub fn parse_pci_resource_rebar(raw: &str) -> bool {
     false
 }
 
+/// Byte ceiling for Vulkan ICD JSON manifests under `/usr/share/vulkan/icd.d`.
+const MAX_VULKAN_ICD_JSON_BYTES: usize = 64 * 1024;
+/// Byte ceiling for PCI sysfs `resource` (sysfs reports `st_size == PAGE_SIZE` = 4096).
+const MAX_PCI_RESOURCE_BYTES: usize = 16 * 1024;
+
 /// Scan a Vulkan ICD manifest directory (e.g. `/usr/share/vulkan/icd.d`) for installed ICDs.
 pub fn scan_vulkan_icds_in(icd_dir: &Path) -> Vec<String> {
     let Ok(entries) = fs::read_dir(icd_dir) else {
@@ -97,7 +102,9 @@ pub fn scan_vulkan_icds_in(icd_dir: &Path) -> Vec<String> {
 
     let mut out = BTreeSet::new();
     for path in paths {
-        let Ok(raw) = fs::read_to_string(&path) else {
+        let Ok(raw) =
+            crate::fs_safe::read_string_bounded_strict(&path, MAX_VULKAN_ICD_JSON_BYTES, false)
+        else {
             continue;
         };
         if let Ok(json) = serde_json::from_str::<Value>(&raw)
@@ -211,13 +218,17 @@ pub fn probe_gpu_hardware_depth_from(
             let pcie_max_width =
                 parse_pci_link_width(read_trimmed_file(&dev_dir.join("max_link_width")));
 
-            let rebar_likely_active = fs::read_to_string(dev_dir.join("resource"))
-                .map(|raw| parse_pci_resource_rebar(&raw))
-                .unwrap_or_else(|_| {
-                    fs::metadata(dev_dir.join("resource2"))
-                        .or_else(|_| fs::metadata(dev_dir.join("resource0")))
-                        .is_ok_and(|m| m.len() > REBAR_BAR_THRESHOLD_BYTES)
-                });
+            let rebar_likely_active = crate::fs_safe::read_string_bounded_strict(
+                &dev_dir.join("resource"),
+                MAX_PCI_RESOURCE_BYTES,
+                false,
+            )
+            .map(|raw| parse_pci_resource_rebar(&raw))
+            .unwrap_or_else(|_| {
+                fs::metadata(dev_dir.join("resource2"))
+                    .or_else(|_| fs::metadata(dev_dir.join("resource0")))
+                    .is_ok_and(|m| m.len() > REBAR_BAR_THRESHOLD_BYTES)
+            });
 
             let runtime_suspended = is_device_runtime_suspended(&gpu.sysfs_device_path);
             let vram_total_bytes = match gpu.driver.as_str() {

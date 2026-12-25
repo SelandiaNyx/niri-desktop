@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::system_ops::SystemOpsError;
 
 const MAX_CMDLINE_BYTES: usize = 4096;
+const MAX_PROC_META_BYTES: usize = 64 * 1024;
 
 /// Deep `/proc/<pid>` snapshot returned by [`inspect_process_detail`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,7 +162,11 @@ pub fn inspect_process_detail(pid: i32) -> Result<ProcessDetailInfo, SystemOpsEr
     }
 
     let proc_dir = PathBuf::from(format!("/proc/{pid}"));
-    let status_txt = match fs::read_to_string(proc_dir.join("status")) {
+    let status_txt = match crate::fs_safe::read_string_bounded_strict(
+        &proc_dir.join("status"),
+        MAX_PROC_META_BYTES,
+        false,
+    ) {
         Ok(txt) => txt,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Err(SystemOpsError::Validation(format!(
@@ -176,14 +181,22 @@ pub fn inspect_process_detail(pid: i32) -> Result<ProcessDetailInfo, SystemOpsEr
         status.state = "unknown".to_string();
     }
 
-    let nice = fs::read_to_string(proc_dir.join("stat"))
-        .ok()
-        .and_then(|s| parse_proc_stat_nice(&s))
-        .unwrap_or(0);
+    let nice = crate::fs_safe::read_string_bounded_strict(
+        &proc_dir.join("stat"),
+        MAX_PROC_META_BYTES,
+        false,
+    )
+    .ok()
+    .and_then(|s| parse_proc_stat_nice(&s))
+    .unwrap_or(0);
 
-    let cgroup_path = fs::read_to_string(proc_dir.join("cgroup"))
-        .map(|s| parse_proc_cgroup_path(&s))
-        .unwrap_or_default();
+    let cgroup_path = crate::fs_safe::read_string_bounded_strict(
+        &proc_dir.join("cgroup"),
+        MAX_PROC_META_BYTES,
+        false,
+    )
+    .map(|s| parse_proc_cgroup_path(&s))
+    .unwrap_or_default();
 
     let exe_path = fs::read_link(proc_dir.join("exe"))
         .ok()

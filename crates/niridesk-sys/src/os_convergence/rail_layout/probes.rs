@@ -191,7 +191,7 @@ fn probe_sysfs_thermal(sysfs_root: &Path, zone_name: &str) -> Option<(i16, Strin
     }
     let mut best: Option<(i16, String)> = None;
     let mut scan_pair = |label: String, temp_path: PathBuf| {
-        let raw = fs::read_to_string(temp_path).ok()?;
+        let raw = fs_safe::read_string_bounded_strict(&temp_path, 4 * 1024, false).ok()?;
         let milli = raw.trim().parse::<i64>().ok()?;
         let deg_c = (milli / 1000) as i16;
         if !(-20..=140).contains(&deg_c) {
@@ -212,7 +212,7 @@ fn probe_sysfs_thermal(sysfs_root: &Path, zone_name: &str) -> Option<(i16, Strin
             if !entry.file_name().to_string_lossy().starts_with("thermal_zone") {
                 continue;
             }
-            let name = fs::read_to_string(p.join("type"))
+            let name = fs_safe::read_string_bounded_strict(&p.join("type"), 4 * 1024, false)
                 .ok()
                 .map(|s| s.trim().to_string())
                 .unwrap_or_default();
@@ -222,7 +222,7 @@ fn probe_sysfs_thermal(sysfs_root: &Path, zone_name: &str) -> Option<(i16, Strin
     if let Ok(entries) = fs::read_dir(sysfs_root.join("class/hwmon")) {
         for entry in entries.filter_map(Result::ok) {
             let p = entry.path();
-            let name = fs::read_to_string(p.join("name"))
+            let name = fs_safe::read_string_bounded_strict(&p.join("name"), 4 * 1024, false)
                 .ok()
                 .map(|s| s.trim().to_string())
                 .unwrap_or_default();

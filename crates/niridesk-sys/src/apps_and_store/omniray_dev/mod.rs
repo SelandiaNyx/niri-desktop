@@ -6,7 +6,8 @@
 //!       SHA-256 digest (`ring`), and CSPRNG UUID v4.
 //!     - `sysadmin_tools`: 5-field Vixie Cron humanizer & next-fire calculator, RFC 9110 / WebDAV /
 //!       proxy HTTP status lookup, Linux x86_64 `errno` & signal tables, Unicode / UTF-8 byte
-//!       inspectors, common TCP/UDP port lookup, display aspect/scaling calculator, Arch `vercmp`,
+//!       inspectors, common TCP/UDP port lookup, display aspect/scaling & PPI calculators,
+//!       IPv4 netmask <-> CIDR, frequency <-> period, radix/base converter, Arch `vercmp`,
 //!       exit status lookup, and systemd `OnCalendar=` next-fire calculator.
 //! - **Explicitly does NOT own**: Math/unit/timestamp evaluation (`omniray_eval/`), CSS color
 //!   parsing (`omniray_colors.rs`), or GTK4 launcher rendering (`niridesk-shell`).
@@ -14,7 +15,8 @@
 //!   - Zero network calls, zero subprocess spawns, zero new Cargo crates.
 //!   - Every new sysadmin command requires `<cmd> <non-empty arg>` so bare words (`"http"`,
 //!     `"cron"`, `"signal"`, `"sig"`, `"errno"`, `"char"`, `"utf8"`, `"port"`, `"ports"`,
-//!     `"aspect"`, `"res"`, `"vercmp"`, `"exit"`, `"exitcode"`, `"oncal"`, `"oncalendar"`)
+//!     `"aspect"`, `"res"`, `"vercmp"`, `"exit"`, `"exitcode"`, `"oncal"`, `"oncalendar"`,
+//!     `"ppi"`, `"dpi"`, `"mask"`, `"netmask"`, `"freq"`, `"period"`, `"base"`, `"radix"`)
 //!     never hijack desktop app search.
 //!   - Bounded input sizes (`MAX_DEV_INPUT_BYTES = 4096`) and strict non-panicking parsing.
 
@@ -62,6 +64,11 @@ pub fn try_eval_dev_tool(trimmed: &str) -> Option<OmniEvalResult> {
             "vercmp" => return sysadmin_tools::eval_arch_vercmp(arg.trim()),
             "exit" | "exitcode" => return sysadmin_tools::eval_exit_status(arg.trim()),
             "oncal" | "oncalendar" => return sysadmin_tools::eval_oncalendar(arg.trim()),
+            "ppi" | "dpi" => return sysadmin_tools::eval_ppi(arg.trim()),
+            "mask" | "netmask" => return sysadmin_tools::eval_netmask(arg.trim()),
+            "freq" => return sysadmin_tools::eval_freq(arg.trim()),
+            "period" => return sysadmin_tools::eval_period(arg.trim()),
+            "base" | "radix" => return sysadmin_tools::eval_base(arg.trim()),
             _ => {}
         }
     }

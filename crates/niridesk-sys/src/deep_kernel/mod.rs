@@ -67,8 +67,13 @@ pub(super) const SUBPROCESS_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 pub(super) const REBAR_BAR_THRESHOLD_BYTES: u64 = 256 * 1024 * 1024;
 pub(super) const IORESOURCE_MEM: u64 = 0x0000_0200;
 
+/// Byte ceiling for sysfs/procfs attributes (Linux sysfs reports `st_size == PAGE_SIZE` = 4096).
+const MAX_SYSFS_TRIMMED_BYTES: usize = 16 * 1024;
+
 pub(crate) fn read_trimmed_file(path: &Path) -> Option<String> {
-    let raw = fs::read_to_string(path).ok()?;
+    // Do not set `O_NOFOLLOW`: `/sys` and `/proc` paths routinely traverse kernel symlinks.
+    let raw = crate::fs_safe::read_string_bounded_strict(path, MAX_SYSFS_TRIMMED_BYTES, false)
+        .ok()?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         None

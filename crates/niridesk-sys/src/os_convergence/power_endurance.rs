@@ -103,7 +103,7 @@ pub struct PowerEnduranceSnapshot {
 }
 
 fn read_trim(path: &Path) -> Option<String> {
-    fs::read_to_string(path)
+    fs_safe::read_string_bounded_strict(path, 4 * 1024, false)
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())

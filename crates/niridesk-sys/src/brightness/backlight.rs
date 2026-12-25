@@ -64,10 +64,11 @@ fn detect_sysfs_backlight(backlight_root: &Path) -> Option<BrightnessBackend> {
 
     for entry in entries.flatten() {
         let dir = entry.path();
-        let max_raw = fs::read_to_string(dir.join("max_brightness"))
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(0);
+        let max_raw =
+            crate::fs_safe::read_string_bounded_strict(&dir.join("max_brightness"), 4 * 1024, false)
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0);
         if max_raw == 0 {
             continue;
         }
@@ -100,7 +101,9 @@ fn detect_drm_ddc_bus(drm_root: &Path) -> Option<(String, i32)> {
             continue;
         };
         let path = entry.path();
-        let status = fs::read_to_string(path.join("status")).unwrap_or_default();
+        let status =
+            crate::fs_safe::read_string_bounded_strict(&path.join("status"), 4 * 1024, false)
+                .unwrap_or_default();
         if status.trim() != "connected" {
             continue;
         }
@@ -126,10 +129,14 @@ pub fn read_hardware_brightness_blocking(
         BrightnessBackend::SysfsBacklight {
             sysfs_dir, max_raw, ..
         } => {
-            let cur: u64 = fs::read_to_string(sysfs_dir.join("brightness"))?
-                .trim()
-                .parse()
-                .unwrap_or(*max_raw);
+            let cur: u64 = crate::fs_safe::read_string_bounded_strict(
+                &sysfs_dir.join("brightness"),
+                4 * 1024,
+                false,
+            )?
+            .trim()
+            .parse()
+            .unwrap_or(*max_raw);
             let pct = ((cur.saturating_mul(100) + (*max_raw / 2)) / (*max_raw).max(1)).min(100);
             Ok(pct as u8)
         }

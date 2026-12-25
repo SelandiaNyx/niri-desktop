@@ -387,15 +387,19 @@ pub fn parse_wg_show_dump(raw: &str) -> Vec<WireGuardInterfaceInfo> {
     map.into_values().collect()
 }
 
+fn read_sysfs(path: &Path, max_bytes: usize) -> std::io::Result<String> {
+    crate::fs_safe::read_string_bounded_strict(path, max_bytes, false)
+}
+
 fn read_sysfs_iface_operstate(iface_dir: &Path) -> String {
-    let raw_oper = fs::read_to_string(iface_dir.join("operstate"))
+    let raw_oper = read_sysfs(&iface_dir.join("operstate"), 4 * 1024)
         .map(|s| s.trim().to_ascii_lowercase())
         .unwrap_or_else(|_| "unknown".to_string());
     if raw_oper == "up" || raw_oper == "down" {
         return raw_oper;
     }
     // WireGuard (`ARPHRD_NONE`) reports `operstate = "unknown"` even when `IFF_UP` (`0x1`) is set.
-    if let Ok(flags_raw) = fs::read_to_string(iface_dir.join("flags"))
+    if let Ok(flags_raw) = read_sysfs(&iface_dir.join("flags"), 4 * 1024)
         && let Some(hex) = flags_raw.trim().strip_prefix("0x")
         && let Ok(flags) = u32::from_str_radix(hex, 16)
     {
@@ -424,7 +428,7 @@ pub fn probe_wireguard_sysfs_in(sys_net_dir: &Path) -> Vec<WireGuardInterfaceInf
             continue;
         }
         let iface_dir = entry.path();
-        let Ok(uevent) = fs::read_to_string(iface_dir.join("uevent")) else {
+        let Ok(uevent) = read_sysfs(&iface_dir.join("uevent"), 64 * 1024) else {
             continue;
         };
         let is_wg = uevent

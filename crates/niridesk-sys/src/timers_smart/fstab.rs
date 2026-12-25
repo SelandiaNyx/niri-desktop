@@ -210,8 +210,11 @@ pub fn probe_fstab_mounts_from(
     else {
         return Vec::new();
     };
-    let proc_mounts_raw = fs::read_to_string(proc_mounts_path).unwrap_or_default();
-    let proc_swaps_raw = proc_swaps_path.and_then(|p| fs::read_to_string(p).ok());
+    let proc_mounts_raw =
+        crate::fs_safe::read_string_bounded_strict(proc_mounts_path, 1024 * 1024, false)
+            .unwrap_or_default();
+    let proc_swaps_raw = proc_swaps_path
+        .and_then(|p| crate::fs_safe::read_string_bounded_strict(p, 256 * 1024, false).ok());
     parse_fstab_with_live_mounts(&fstab_raw, &proc_mounts_raw, proc_swaps_raw.as_deref())
 }
 

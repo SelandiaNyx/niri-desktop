@@ -77,7 +77,8 @@ pub fn probe_tpm2_in(sys_tpm_root: &Path, dev_tpmrm0: &Path, dev_tpm0: &Path) ->
     if let Ok(entries) = fs::read_dir(sys_tpm_root) {
         for entry in entries.flatten() {
             let ver_path = entry.path().join("tpm_version_major");
-            if let Ok(raw) = fs::read_to_string(ver_path)
+            if let Ok(raw) =
+                crate::fs_safe::read_string_bounded_strict(&ver_path, 4 * 1024, false)
                 && raw.trim() == "2"
             {
                 present = true;
@@ -178,7 +179,9 @@ pub fn scan_fido_hid_devices_in(sys_hidraw_root: &Path) -> Vec<FidoHidDeviceInfo
         if !descriptor_has_fido_usage_page(&desc) {
             continue;
         }
-        let uevent = fs::read_to_string(dev_dir.join("uevent")).unwrap_or_default();
+        let uevent =
+            crate::fs_safe::read_string_bounded_strict(&dev_dir.join("uevent"), 64 * 1024, false)
+                .unwrap_or_default();
         let (mut product_name, vendor_id, product_id) = parse_hid_uevent(&uevent);
         if product_name.is_empty() {
             product_name = hidraw_name.clone();

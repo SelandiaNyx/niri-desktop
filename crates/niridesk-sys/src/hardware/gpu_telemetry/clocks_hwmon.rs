@@ -42,10 +42,14 @@ pub(in crate::hardware) fn read_gpu_clocks_and_profile(gpu: &GpuDeviceInfo) -> (
             (act, cur, max, None)
         }
         "amdgpu" => {
-            let (dpm_cur, dpm_max) = fs::read_to_string(gpu.sysfs_device_path.join("pp_dpm_sclk"))
-                .ok()
-                .map(|raw| parse_amdgpu_pp_dpm_sclk(&raw))
-                .unwrap_or((0, 0));
+            let (dpm_cur, dpm_max) = crate::fs_safe::read_string_bounded_strict(
+                &gpu.sysfs_device_path.join("pp_dpm_sclk"),
+                16 * 1024,
+                false,
+            )
+            .ok()
+            .map(|raw| parse_amdgpu_pp_dpm_sclk(&raw))
+            .unwrap_or((0, 0));
             let hwmon_cur = find_first_hwmon(&gpu.sysfs_device_path)
                 .and_then(|hwmon| read_u64_sysfs(&hwmon.join("freq1_input")))
                 .map(|hz| (hz / 1_000_000) as u32)

@@ -166,7 +166,7 @@ pub fn detect_easyeffects_status_in(
                 continue;
             }
             let comm_path = entry.path().join("comm");
-            if let Ok(comm) = fs::read_to_string(comm_path)
+            if let Ok(comm) = crate::fs_safe::read_string_bounded_strict(&comm_path, 4 * 1024, false)
                 && comm.trim().eq_ignore_ascii_case("easyeffects")
             {
                 running = true;

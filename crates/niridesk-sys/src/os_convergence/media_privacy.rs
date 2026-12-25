@@ -73,10 +73,11 @@ pub fn scan_v4l2_cameras_in(sys_v4l2: &Path) -> Vec<String> {
         if !fname.starts_with("video") {
             continue;
         }
-        let name = fs::read_to_string(entry.path().join("name"))
-            .unwrap_or_default()
-            .trim()
-            .to_string();
+        let name =
+            crate::fs_safe::read_string_bounded_strict(&entry.path().join("name"), 16 * 1024, false)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
         let display = if name.is_empty() { fname } else { name };
         if !names.contains(&display) {
             names.push(display);
@@ -87,10 +88,14 @@ pub fn scan_v4l2_cameras_in(sys_v4l2: &Path) -> Vec<String> {
 }
 
 fn read_comm(proc_root: &Path, pid: u32) -> String {
-    fs::read_to_string(proc_root.join(pid.to_string()).join("comm"))
-        .unwrap_or_default()
-        .trim()
-        .to_string()
+    crate::fs_safe::read_string_bounded_strict(
+        &proc_root.join(pid.to_string()).join("comm"),
+        4 * 1024,
+        false,
+    )
+    .unwrap_or_default()
+    .trim()
+    .to_string()
 }
 
 fn is_video_device_path(target: &str) -> bool {
@@ -161,7 +166,9 @@ pub fn scan_alsa_capture_in(proc_asound: &Path, proc_root: &Path) -> Vec<ActiveM
             };
             for sub in subs.flatten() {
                 let status_path = sub.path().join("status");
-                let Ok(raw) = fs::read_to_string(status_path) else {
+                let Ok(raw) =
+                    crate::fs_safe::read_string_bounded_strict(&status_path, 64 * 1024, false)
+                else {
                     continue;
                 };
                 if !raw.lines().any(|l| l.trim() == "state: RUNNING") {
@@ -196,10 +203,12 @@ pub fn scan_alsa_capture_in(proc_asound: &Path, proc_root: &Path) -> Vec<ActiveM
 }
 
 fn is_module_loaded(proc_modules_path: &Path, module: &str) -> bool {
-    fs::read_to_string(proc_modules_path).ok().is_some_and(|raw| {
-        raw.lines()
-            .any(|l| l.split_whitespace().next() == Some(module))
-    })
+    crate::fs_safe::read_string_bounded_strict(proc_modules_path, 512 * 1024, false)
+        .ok()
+        .is_some_and(|raw| {
+            raw.lines()
+                .any(|l| l.split_whitespace().next() == Some(module))
+        })
 }
 
 /// Collect live microphone/camera privacy snapshot without blocking GTK threads.
