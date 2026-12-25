@@ -5,6 +5,17 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### 24-Worker Mega-Swarm Batch I61: `niridesk-sys` Remaining `>= 570` LoC Clearance (Round 3 — Sub-Wave I61)
+- **`niridesk-sys` `wireless_battery/types/`**: Split `types.rs` (`637` LoC) into 6 modules (`<= 263` LoC) preserving 100% public & crate API parity (+4 unit tests).
+- **`niridesk-sys` `system_ops/config_manager/`**: Shrunk `mod.rs` (`636 -> 184` LoC) into `path_guard.rs` (`301` LoC) and `operations.rs` (`345` LoC), keeping `fs_safe`, symlink containment, and Polkit backup/rollback invariants (+3 unit tests).
+- **`niridesk-sys` `wallpaper_engine/scanner/library_scan/`**: Split `library_scan.rs` (`590` LoC) into 5 modules (`<= 297` LoC); added whitespace-first Bidi/control metadata sanitization with in-loop short-circuit cap, `\\0` guard in `resolve_safe_child_file_canonical`, and accurate truncation reporting (+3 unit tests).
+- **`niridesk-sys` `apps_and_store/omniray_emoji/`**: Split `omniray_emoji.rs` (`589` LoC) into 6 modules (`<= 171` LoC) using zero-`unsafe` `const fn build_table()` flattening all 382 entries byte-identically into `.rodata` (+3 unit tests).
+- **`niridesk-sys` `process_tree/grouping/`**: Split `grouping.rs` (`580` LoC) into 5 modules (`<= 252` LoC) preserving all 5 Union-Find passes and hybrid PSS/RSS aggregation (+3 unit tests).
+- **`niridesk-sys` `flatpak_containers/flatpak/`**: Split `flatpak.rs` (`570` LoC) into 5 modules (`<= 250` LoC) preserving Flatseal `[Context]` parsing, command timeouts/`kill_on_drop`, and Polkit denial mapping (+2 unit tests).
+- **Swarm & Independent Verification**: Authored concurrently in Round 3 Mega-Swarm (`gemini-helium-high`), audited by `i61-verifier` (`gemini-4-neon-xhigh`, **APPROVE**, optional LOW short-circuit note applied to `metadata.rs:73`).
+- **Doc sync**: Updated `docs/FILE_MAP.md`, `HANDOVER.md`, `VALIDATION.md`, and `CHANGELOG.md`.
+- **Verified**: `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings, 5.69s), full 9-binary release build (2m 14s) + `./check.sh --config && ./check.sh --tests` exit 0 (`1,751` `.rs` / `1,433` prod / max `790` LoC / `220` `unsafe` 0 missing / **`SUITES=39 / 1,423 passed / 0 failed / 0 ignored`** / **8/8 `--self-test` green** incl. `niridesk-studio` `max_domain_min_w=706`, `widgets=23131`, `zh/en=11787`, `jump_cards_audited=111`, `css_validated=152`, `fast_init_ms=1`).
+
 ### 24-Worker Mega-Swarm Batch I58: Studio Cockpit, Task Manager Shell, Routing, Default Apps, Autofix Strips & Repo Search (Track 3 / Track 4 — Sub-Wave I58, Round 2 Complete)
 - **`niridesk-studio` `domains/audio_capture/devices_profiles/routing_card/`**: Split `routing_card.rs` (`583` LoC) into 6 modules (`<= 329` LoC); hoisted `vol_seq`/`vol_timer` and `mic_timer` for clean `unmap`/`destroy` cancellation, switched borrows to `try_borrow_mut()`, and bounded `sanitize_device_display` inside the loop (+2 unit tests).
 - **`niridesk-studio` `domains/display_input/apps_peripherals/default_apps/`**: Split `default_apps.rs` (`586` LoC) into 6 modules (`<= 359` LoC); bounded display sanitization inside the loop, dropped `RefMut` before `model.append`, bound `cur_pos` before `dd.set_selected`, and added per-dropdown `req_gen` bumped on selection and destroy (+2 unit tests).
