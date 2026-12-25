@@ -5,6 +5,16 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Round 7 Batch I82: `niridesk-sys` Part 2 & `niridesk-shell` Splits (`2,261` `.rs` / `1,899` Tests!)
+- **`niridesk-sys` `deep_kernel/bootloader_snapper/probe/`**: Split `probe.rs` (`504` LoC) into 6 modules (`mod.rs` `81`, `config_parse.rs`, `kernel_scan.rs`, `snapper_probe.rs`, `runner.rs`, `tests.rs` `250`, +8 unit tests); widened `parse_grub_var` to `pub(in crate::deep_kernel::bootloader_snapper)`.
+- **`niridesk-sys` `os_convergence/cups_printers/`**: Split `cups_printers.rs` (`502` LoC) into 5 modules (`mod.rs` `84`, `codec.rs`, `extract.rs`, `client.rs`, `tests.rs` `316`, +4 unit/mock tests).
+- **`niridesk-sys` `dbus_services/power_logind/`**: Split `power_logind.rs` (`501` LoC) into 5 modules (`mod.rs` `27`, `power_profiles.rs`, `perf_orchestrator.rs`, `logind.rs`, `tests.rs` `154`, +3 unit tests).
+- **`niridesk-shell` `surfaces/omniray/commands_catalog/studio_core/`**: Split `studio_core.rs` (`515` LoC) into 5 modules (`mod.rs` `97`, `home_and_appearance.rs`, `wallpapers_and_display.rs`, `audio_and_network.rs`, `tests.rs` `93`, +2 unit tests) preserving byte-exact 47-entry catalog.
+- **`niridesk-shell` `surfaces/ai_drawer/widgets_and_wire/`**: Split `widgets_and_wire.rs` (`512` LoC) into 6 modules (`mod.rs` `38`, `header_and_sessions.rs`, `prompt_input.rs`, `window_keys.rs`, `reply_cache.rs`, `tests.rs` `76`, +4 unit tests); removed unused `HeaderWidgets` / `PromptInputWidgets` re-exports.
+- **`niridesk-shell` `surfaces/power/inhibitors/`**: Split `inhibitors.rs` (`507` LoC) into 6 modules (`mod.rs` `37`, `countdown.rs`, `probes.rs`, `parse.rs`, `proc_exec.rs`, `tests.rs` `199`, +8 unit tests).
+- **Doc sync**: Updated `docs/FILE_MAP.md`, `HANDOVER.md`, `VALIDATION.md`, and `CHANGELOG.md`.
+- **Verified**: `cargo clippy --workspace --all-targets --offline -- -D warnings` (0w, 4.96s), full 9-binary release build (2m 36s), `./check.sh --config && ./check.sh --tests` exit 0 (`10 docs, 0 broken links, 0 stale .rs refs`, **`2,261` `.rs` / `1,830` prod / max `790` / max prod `519` / `1,818` strict prod `0` unwrap/expect / `287` `unsafe` 0 missing / `SUITES=39 / 1,899 passed / 0 failed / 0 ignored` / 8/8 `--self-test` green**, `fast_init_ms=1`). Isolated 240 Hz headless Chaos Monkey (**both modes green first try**): **`CAIRO_SOLO` `ACTUAL_MRC=0`** (`p50=161 us`, `p95=5,077 us`, `p99=10,261 us`, `max=22,005 us`, `rss_delta_kib=384`, `fd_delta=0`, `gtk_warnings=[]`, `SHELL_ISSUES=0`, `NIRI_ISSUES=0`) and **`VULKAN_FIRST` `ACTUAL_MRC=0`** (`p50=136 us`, `p95=4,170 us`, `p99=8,772 us`, `max=13,602 us`, `rss_delta_kib=172`, `fd_delta=0`, `gtk_warnings=[]`, `SHELL_ISSUES=0`, `NIRI_ISSUES=0`).
+
 ### Round 7 Batch I81: `niridesk-sys` Part 1 Splits (`2,234` `.rs` / `1,870` Tests!)
 - **`niridesk-sys` `apps_and_store/state_store/`**: Split `state_store.rs` (`515` LoC) into 6 modules (`mod.rs` `56`, `appearance.rs`, `wallpaper.rs`, `runtime_prefs.rs`, `loader.rs`, `tests.rs` `235`, +5 unit tests) preserving `fs_safe` bounded reads.
 - **`niridesk-sys` `lunar_calendar/`**: Split `lunar_calendar.rs` (`514` LoC) into 5 modules (`mod.rs` `100`, `tables.rs`, `solar_terms.rs`, `convert.rs`, `tests.rs` `122`, +1 unit test) with byte-identical lunar tables.

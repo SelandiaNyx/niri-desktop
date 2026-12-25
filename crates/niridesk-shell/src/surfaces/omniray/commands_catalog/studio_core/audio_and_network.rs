@@ -1,0 +1,159 @@
+//! Domain 4 (`AudioCapture`) and Domain 5 (`NetworkRemote`) Omni-Ray deep-jump entries.
+//!
+//! # Responsibilities
+//! - Declares the 7 `AudioCapture` and 7 `NetworkRemote` static deep-jump descriptors
+//!   concatenated into `STUDIO_SETTINGS_CORE` by `super::mod`.
+//!
+//! # Boundaries
+//! - Static compile-time data only; no runtime logic, I/O, or unsafe code.
+//! - Every `title_*` and `subtitle_*` string must remain strict single-language copy.
+
+use niridesk_ipc::StudioTab;
+
+use super::StudioSettingEntry;
+
+/// Domain 4: Audio & Capture (7 cards) + Domain 5: Network & Remote (7 cards) Studio setting entries.
+pub(super) const ENTRIES_AUDIO_AND_NETWORK: &[StudioSettingEntry] = &[
+    // Domain 4: Audio & Capture (7 cards)
+    StudioSettingEntry {
+        tab: StudioTab::AudioCapture,
+        card_id: "audio-master",
+        icon_name: "audio-speakers-symbolic",
+        title_zh: "PipeWire 音频路由与 150% 增益",
+        title_en: "PipeWire Routing & 150% Over-Amp",
+        subtitle_zh: "切换默认输出扬声器与麦克风，调节主音量及 150% 音量上限",
+        subtitle_en: "Switch default sinks and mics, adjust master volume, and toggle 150% boost",
+        keywords: "audio master speaker mic sink source volume overamp 音频 扬声器 麦克风 音量",
+    },
+    StudioSettingEntry {
+        tab: StudioTab::AudioCapture,
+        card_id: "audio-card-profiles",
+        icon_name: "audio-headphones-symbolic",
+        title_zh: "声卡工作模式与蓝牙编码器",
+        title_en: "Audio Card Profiles & Bluetooth Codecs",
+        subtitle_zh: "切换蓝牙 LDAC、aptX、AAC、SBC-XQ 编码器及专业多声道配置",
+        subtitle_en: "Switch Bluetooth LDAC, aptX, AAC, SBC-XQ codecs and Pro/HDMI profiles",
+        keywords: "audio-card-profiles ldac aptx aac sbc-xq a2dp bluetooth codec hdmi 声卡 蓝牙 编码器",
+    },
+    StudioSettingEntry {
+        tab: StudioTab::AudioCapture,
+        card_id: "audio-echo-cancel",
+        icon_name: "audio-input-microphone-symbolic",
+        title_zh: "PipeWire WebRTC 降噪与回声消除",
+        title_en: "PipeWire WebRTC Echo Cancel & Denoise",
+        subtitle_zh: "开关 PipeWire 原生 WebRTC 麦克风降噪回声消除并检测 EasyEffects",
+        subtitle_en: "Toggle built-in PipeWire WebRTC echo-cancel and noise suppression",
+        keywords: "audio-echo-cancel webrtc aec noise suppression mic easyeffects 降噪 回声消除",
+    },
+    StudioSettingEntry {
+        tab: StudioTab::AudioCapture,
+        card_id: "audio-input-quantum",
+        icon_name: "audio-card-symbolic",
+        title_zh: "PipeWire 采样缓冲帧与防爆音护盾",
+        title_en: "PipeWire Quantum & Anti-Crackle Guard",
+        subtitle_zh: "切换游戏低延迟缓冲帧并开启高采样率 USB 防爆音保护",
+        subtitle_en: "Configure PipeWire quantum presets and USB anti-crackle headroom guard",
+        keywords: "pipewire quantum latency xrun usb anti crackle 延迟 缓冲帧 防爆音",
+    },
+    StudioSettingEntry {
+        tab: StudioTab::AudioCapture,
+        card_id: "audio-mixer",
+        icon_name: "multimedia-volume-control-symbolic",
+        title_zh: "应用独立混音与音频流路由",
+        title_en: "Per-App Audio Stream Mixer",
+        subtitle_zh: "独立调节每个应用的播放音量、静音状态与目标输出声卡",
+        subtitle_en: "Control per-application volume, mute state, and target audio sink",
+        keywords: "audio mixer per app stream routing 混音 应用音量 音频流",
+    },
+    StudioSettingEntry {
+        tab: StudioTab::AudioCapture,
+        card_id: "capture-center",
+        icon_name: "camera-photo-symbolic",
+        title_zh: "区域截图、标注与 VA-API 硬件录屏",
+        title_en: "Screenshots, Annotation & VA-API Recorder",
+        subtitle_zh: "区域截图标注及原生硬件加速录屏配置",
+        subtitle_en: "Manage region screenshots, annotation, and VA-API MP4 screen recording",
+        keywords: "screenshot capture record vaapi av1 hevc h264 截图 标注 录屏",
+    },
+    StudioSettingEntry {
+        tab: StudioTab::AudioCapture,
+        card_id: "capture-ocr-swatches",
+        icon_name: "color-select-symbolic",
+        title_zh: "离线屏幕识字 OCR 与 24 色取色盘",
+        title_en: "Offline Screen OCR & Color Swatches",
+        subtitle_zh: "触发离线中英文 OCR 识字并复制最近 24 个屏幕取色历史",
+        subtitle_en: "Run offline OCR capture and copy from 24 recent screen color swatches",
+        keywords: "ocr color picker swatch hex rgb oklch 识字 取色 色板",
+    },
+    // Domain 5: Network & Remote (7 cards)
+    StudioSettingEntry {
+        tab: StudioTab::NetworkRemote,
+        card_id: "net-wifi",
+        icon_name: "network-wireless-symbolic",
+        title_zh: "Wi-Fi、活跃网卡 IP 与 DNS 预设",
+        title_en: "Wi-Fi, Active NICs & DNS Presets",
+        subtitle_zh: "管理无线热点、查看网卡 IPv4 与网关并一键切换公共 DNS 预设",
+        subtitle_en: "Manage Wi-Fi networks, inspect active interface IPs, and switch DNS",
+        keywords: "wifi wlan network ip dns dhcp gateway 无线 网络 网卡 解析",
+    },
+    StudioSettingEntry {
+        tab: StudioTab::NetworkRemote,
+        card_id: "net-profiles",
+        icon_name: "network-wired-symbolic",
+        title_zh: "已保存的 NetworkManager 网络配置",
+        title_en: "Saved NetworkManager Profiles",
+        subtitle_zh: "连接、断开、切换自动连接或安全删除已保存的网络配置文件",
+        subtitle_en: "Connect, toggle autoconnect, or delete saved NetworkManager profiles",
+        keywords: "net-profiles nmcli saved connection autoconnect 网络配置 自动连接",
+    },
+    StudioSettingEntry {
+        tab: StudioTab::NetworkRemote,
+        card_id: "net-vpn",
+        icon_name: "network-vpn-symbolic",
+        title_zh: "VPN 与 WireGuard 加密隧道",
+        title_en: "VPN & WireGuard Tunnels",
+        subtitle_zh: "查看 WireGuard 接口与对端流量，一键启停 WireGuard 或 OpenVPN",
+        subtitle_en: "Inspect WireGuard peers and toggle WireGuard or OpenVPN tunnels",
+        keywords: "net-vpn vpn wireguard openvpn wg tunnel peer 隧道 虚拟专网",
+    },
+    StudioSettingEntry {
+        tab: StudioTab::NetworkRemote,
+        card_id: "net-proxy",
+        icon_name: "network-server-symbolic",
+        title_zh: "系统代理与免代理规则配置",
+        title_en: "Isolated System Proxy Configuration",
+        subtitle_zh: "配置隔离的 HTTP、HTTPS、SOCKS5 代理地址与直连免代理列表",
+        subtitle_en: "Configure HTTP, HTTPS, SOCKS5, and NO_PROXY rules in environment.d",
+        keywords: "net-proxy proxy http https socks5 no_proxy 代理 系统代理 免代理",
+    },
+    StudioSettingEntry {
+        tab: StudioTab::NetworkRemote,
+        card_id: "net-hosts",
+        icon_name: "text-x-generic-symbolic",
+        title_zh: "/etc/hosts 自定义本地域名映射",
+        title_en: "/etc/hosts Custom Domain Entries",
+        subtitle_zh: "可视化增删 /etc/hosts 隔离区块内的本地域名映射并自动备份",
+        subtitle_en: "Visually manage isolated custom /etc/hosts entries with Polkit backups",
+        keywords: "net-hosts /etc/hosts dns hosts domain localhost 域名映射 自定义映射",
+    },
+    StudioSettingEntry {
+        tab: StudioTab::NetworkRemote,
+        card_id: "net-bluetooth",
+        icon_name: "bluetooth-active-symbolic",
+        title_zh: "Bluetooth 蓝牙配对与外设电量",
+        title_en: "Bluetooth Adapter, Pairing & Battery",
+        subtitle_zh: "扫描、配对、连接或移除蓝牙设备并监控外设实时电量",
+        subtitle_en: "Toggle Bluetooth, scan, pair/forget devices, and monitor battery levels",
+        keywords: "bluetooth bluez pair forget connect headset 蓝牙 配对 外设",
+    },
+    StudioSettingEntry {
+        tab: StudioTab::NetworkRemote,
+        card_id: "net-remote",
+        icon_name: "network-workgroup-symbolic",
+        title_zh: "SSH、Tailscale 组网与桌面门户",
+        title_en: "SSH, Tailscale Mesh & Desktop Portal",
+        subtitle_zh: "一键启停 SSH 与 Tailscale 服务并重启 Wayland 屏幕共享门户",
+        subtitle_en: "Control SSH and Tailscale services via Polkit and restart Wayland portal",
+        keywords: "remote ssh sshd tailscale portal screencast 远程 组网 屏幕共享",
+    },
+];

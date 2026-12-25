@@ -1,80 +1,24 @@
-//! Pure `zbus` async clients for `net.hadess.PowerProfiles` / `PerfOrchestrator`
-//! and `org.freedesktop.login1.Manager` (session lock, suspend, inhibit guards).
+//! 4-stage `PerfOrchestrator` (`Eco`, `Balanced`, `Performance`, `Gaming`) and Auto-Gaming
+//! focused-window matcher.
+//!
+//! - **What this module owns**: `PerfPolicyConfig`, `PerfTransitionOutcome`,
+//!   `matches_gaming_window`, and `PerfOrchestrator` coordination across `PowerProfilesClient`,
+//!   Niri per-output VRR state (saving/restoring pre-gaming settings), and PipeWire quantum.
+//! - **Explicitly does NOT own**: PPD D-Bus wire details (`power_profiles.rs`), `systemd-logind`
+//!   session/inhibitor management (`logind.rs`), or wallpaper/DND UI application (callers act on
+//!   the returned `PerfTransitionOutcome`).
+//! - **Degradation invariant**: Missing `ppd` / `niri` handles or failed external calls degrade
+//!   gracefully without aborting mode transitions; Wallpaper Engine (`steam_app_431960`) and
+//!   native wallpaper daemons are explicitly excluded from Auto-Gaming detection.
 
 use std::collections::HashMap;
-use std::env;
 
 use niridesk_ipc::PerfMode;
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
-use zbus::{Connection, OwnedFd, OwnedObjectPath, OwnedVariant, Proxy};
 
+use super::power_profiles::PowerProfilesClient;
 use crate::audio::AudioController;
 use crate::niri::{NiriClient, NiriWindow};
-use super::{DbusServiceError, next_stream_item, variant_as_str};
-
-// ============================================================================
-// 3. PowerProfiles & 4-Stage PerfOrchestrator (`Eco`, `Balanced`, `Performance`, `Gaming`)
-// ============================================================================
-
-#[derive(Clone)]
-pub struct PowerProfilesClient {
-    conn: Connection,
-}
-
-impl PowerProfilesClient {
-    pub fn new(conn: Connection) -> Self {
-        Self { conn }
-    }
-
-    pub async fn connect_system() -> Result<Self, DbusServiceError> {
-        Ok(Self::new(Connection::system().await?))
-    }
-
-    async fn ppd_proxy(&self) -> Result<Proxy<'_>, DbusServiceError> {
-        // Primary freedesktop interface (`power-profiles-daemon >= 0.20`), fallback `net.hadess.PowerProfiles`.
-        let primary = Proxy::new(
-            &self.conn,
-            "org.freedesktop.UPower.PowerProfiles",
-            "/org/freedesktop/UPower/PowerProfiles",
-            "org.freedesktop.UPower.PowerProfiles",
-        )
-        .await?;
-        if primary.get_property::<String>("ActiveProfile").await.is_ok() {
-            return Ok(primary);
-        }
-        Ok(Proxy::new(
-            &self.conn,
-            "net.hadess.PowerProfiles",
-            "/net/hadess/PowerProfiles",
-            "net.hadess.PowerProfiles",
-        )
-        .await?)
-    }
-
-    pub async fn active_profile(&self) -> Result<String, DbusServiceError> {
-        let proxy = self.ppd_proxy().await?;
-        Ok(proxy.get_property("ActiveProfile").await?)
-    }
-
-    pub async fn set_active_profile(&self, profile: &str) -> Result<(), DbusServiceError> {
-        let proxy = self.ppd_proxy().await?;
-        proxy.set_property("ActiveProfile", profile).await?;
-        Ok(())
-    }
-
-    pub async fn available_profiles(&self) -> Result<Vec<String>, DbusServiceError> {
-        let proxy = self.ppd_proxy().await?;
-        let rows: Vec<HashMap<String, OwnedVariant>> = proxy.get_property("Profiles").await?;
-        let mut names = Vec::with_capacity(rows.len());
-        for row in rows {
-            if let Some(p) = row.get("Profile").and_then(variant_as_str) {
-                names.push(p);
-            }
-        }
-        Ok(names)
-    }
-}
 
 /// User policy preferences backing `PerfOrchestrator` (compatible with `performance.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -324,178 +268,3 @@ impl PerfOrchestrator {
         None
     }
 }
-
-
-// ============================================================================
-// 5. LogindManager (`org.freedesktop.login1.Manager`, System Bus)
-// ============================================================================
-
-/// RAII file-descriptor guard holding a `systemd-logind` inhibitor lock (`idle:sleep` or `sleep`).
-/// Dropping `InhibitGuard` closes the underlying Unix FD and immediately releases the inhibitor.
-#[derive(Debug)]
-pub struct InhibitGuard {
-    _fd: OwnedFd,
-    what: String,
-}
-
-impl InhibitGuard {
-    pub fn what(&self) -> &str {
-        &self.what
-    }
-}
-
-#[derive(Clone)]
-pub struct LogindManager {
-    conn: Connection,
-}
-
-impl LogindManager {
-    pub fn new(conn: Connection) -> Self {
-        Self { conn }
-    }
-
-    pub async fn connect_system() -> Result<Self, DbusServiceError> {
-        Ok(Self::new(Connection::system().await?))
-    }
-
-    async fn manager_proxy(&self) -> Result<Proxy<'_>, DbusServiceError> {
-        Ok(Proxy::new(
-            &self.conn,
-            "org.freedesktop.login1",
-            "/org/freedesktop/login1",
-            "org.freedesktop.login1.Manager",
-        )
-        .await?)
-    }
-
-    /// Acquire a `block` inhibitor on `"idle:sleep"` (Stay-Awake / Caffeine mode).
-    pub async fn inhibit_idle_sleep(
-        &self,
-        who: &str,
-        why: &str,
-    ) -> Result<InhibitGuard, DbusServiceError> {
-        self.inhibit_raw("idle:sleep", who, why, "block").await
-    }
-
-    /// Acquire a `delay` inhibitor on `"sleep"` so `niridesk-shell` can lock the screen before suspend.
-    pub async fn inhibit_sleep_delay(
-        &self,
-        who: &str,
-        why: &str,
-    ) -> Result<InhibitGuard, DbusServiceError> {
-        self.inhibit_raw("sleep", who, why, "delay").await
-    }
-
-    pub async fn inhibit_raw(
-        &self,
-        what: &str,
-        who: &str,
-        why: &str,
-        mode: &str,
-    ) -> Result<InhibitGuard, DbusServiceError> {
-        let proxy = self.manager_proxy().await?;
-        let fd: OwnedFd = proxy.call("Inhibit", &(what, who, why, mode)).await?;
-        Ok(InhibitGuard {
-            _fd: fd,
-            what: what.to_string(),
-        })
-    }
-
-    /// Subscribe to `org.freedesktop.login1.Manager.PrepareForSleep(bool)` signals
-    /// (`true` right before system sleep, `false` upon resume).
-    pub async fn subscribe_prepare_for_sleep(
-        &self,
-    ) -> Result<(mpsc::Receiver<bool>, tokio::task::JoinHandle<()>), DbusServiceError> {
-        let proxy = Proxy::new_owned(
-            self.conn.clone(),
-            "org.freedesktop.login1",
-            "/org/freedesktop/login1",
-            "org.freedesktop.login1.Manager",
-        )
-        .await?;
-        let mut sig_stream = proxy.receive_signal("PrepareForSleep").await?;
-        let (tx, rx) = mpsc::channel(16);
-
-        let handle = tokio::spawn(async move {
-            while let Some(msg) = next_stream_item(&mut sig_stream).await {
-                if let Ok(going_to_sleep) = msg.body().deserialize::<bool>()
-                    && tx.send(going_to_sleep).await.is_err()
-                {
-                    break;
-                }
-            }
-        });
-
-        Ok((rx, handle))
-    }
-
-    pub async fn suspend(&self) -> Result<(), DbusServiceError> {
-        let proxy = self.manager_proxy().await?;
-        proxy.call::<_, _, ()>("Suspend", &(true,)).await?;
-        Ok(())
-    }
-
-    pub async fn reboot(&self) -> Result<(), DbusServiceError> {
-        let proxy = self.manager_proxy().await?;
-        proxy.call::<_, _, ()>("Reboot", &(true,)).await?;
-        Ok(())
-    }
-
-    pub async fn power_off(&self) -> Result<(), DbusServiceError> {
-        let proxy = self.manager_proxy().await?;
-        proxy.call::<_, _, ()>("PowerOff", &(true,)).await?;
-        Ok(())
-    }
-
-    /// Resolve current logind session object path (via `$XDG_SESSION_ID` or `GetSessionByPID`).
-    pub async fn current_session_path(&self) -> Result<OwnedObjectPath, DbusServiceError> {
-        let proxy = self.manager_proxy().await?;
-        if let Ok(sid) = env::var("XDG_SESSION_ID")
-            && !sid.trim().is_empty()
-            && let Ok(path) = proxy.call::<_, _, OwnedObjectPath>("GetSession", &(sid.as_str(),)).await
-        {
-            return Ok(path);
-        }
-        Ok(proxy
-            .call("GetSessionByPID", &(std::process::id(),))
-            .await?)
-    }
-
-    pub async fn terminate_current_session(&self) -> Result<(), DbusServiceError> {
-        let proxy = self.manager_proxy().await?;
-        if let Ok(sid) = env::var("XDG_SESSION_ID")
-            && !sid.trim().is_empty()
-        {
-            proxy
-                .call::<_, _, ()>("TerminateSession", &(sid.as_str(),))
-                .await?;
-            return Ok(());
-        }
-        let session_path = self.current_session_path().await?;
-        let session_proxy = Proxy::new(
-            &self.conn,
-            "org.freedesktop.login1",
-            session_path.as_str(),
-            "org.freedesktop.login1.Session",
-        )
-        .await?;
-        session_proxy.call::<_, _, ()>("Terminate", &()).await?;
-        Ok(())
-    }
-
-    pub async fn set_locked_hint(&self, locked: bool) -> Result<(), DbusServiceError> {
-        let session_path = self.current_session_path().await?;
-        let session_proxy = Proxy::new(
-            &self.conn,
-            "org.freedesktop.login1",
-            session_path.as_str(),
-            "org.freedesktop.login1.Session",
-        )
-        .await?;
-        session_proxy
-            .call::<_, _, ()>("SetLockedHint", &(locked,))
-            .await?;
-        Ok(())
-    }
-}
-
