@@ -5,7 +5,7 @@
 //!   [`wiring`] (off-thread probing, folder resolution, screenshots, and recorder toggling), plus
 //!   [`format_capture_engine_badge`] and [`resolve_existing_folder_target`].
 //! - **Does NOT own**: Audio mixing/profiles (`devices_profiles/`, `mixer_guard/`), screencast
-//!   privacy (`screencast_control.rs`), or offline OCR & 24-color swatch history (`ocr_colors.rs`).
+//!   privacy (`screencast_control.rs`), or offline OCR & 24-color swatch history (`ocr_colors/`).
 //! - **Fault-isolation boundaries**: Disables recording/capture triggers cleanly when
 //!   `niridesk-capture`/`ffmpeg` is absent or `runtime.read_only_mode` is active; never blocks the
 //!   GTK main thread (including folder-existence checks via `spawn_blocking`).

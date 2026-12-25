@@ -16,7 +16,7 @@
 //!    - `"audio-mixer"`: Live per-application playback stream mixer & output sink routing.
 //! 3. Sub-tab `"capture"` (`截图与硬件录屏` / `Capture & Recording`, `capture_record/`):
 //!    - `"capture-center"`: Native `niridesk-capture` screenshots + hardware-accelerated MP4 recorder.
-//! 4. Sub-tab `"ocr-colors"` (`识字与取色历史` / `OCR & Color Swatches`, `ocr_colors.rs`):
+//! 4. Sub-tab `"ocr-colors"` (`识字与取色历史` / `OCR & Color Swatches`, `ocr_colors/`):
 //!    - `"capture-ocr-swatches"`: Offline `niridesk-capture` / `tesseract` OCR & 24-color swatches.
 //!
 //! - **Does NOT own**: `domains/mod.rs`, `window.rs`, `search_jump.rs`, or `niridesk-sys` backends.

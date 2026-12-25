@@ -10,7 +10,7 @@
 //!
 //! ## Does NOT Own
 //! - Output/input device routing, card profiles, or echo-cancel (`devices_profiles/`), nor
-//!   screenshots/recording/OCR (`capture_record/`, `ocr_colors.rs`).
+//!   screenshots/recording/OCR (`capture_record/`, `ocr_colors/`).
 
 mod formatters;
 mod quantum_card;
