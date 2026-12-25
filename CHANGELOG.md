@@ -5,6 +5,16 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Round 5 Batch I70: `monkey/stage2_input` & `niridesk-sys` Security/IPC/Autostart Splits (2,019 `.rs` / 1,694 Tests!)
+- **`niridesk-ctl` `monkey/stage2_input/`**: Split `stage2_input.rs` (`624` LoC) into 5 Zero-GTK/Zero-`niridesk-sys` modules (`<= 344` LoC) with exact RNG order, Wayland keyboard gate, and zero threshold weakening.
+- **`niridesk-sys` `system_ops/storage_and_packages/packages_and_virt/`**: Split `packages_and_virt.rs` (`545` LoC) into 6 modules (`<= 224` LoC), preserving Polkit/argv bounds safety.
+- **`niridesk-sys` `niri/event_stream/`**: Split `event_stream.rs` (`540` LoC) into 5 modules (`<= 299` LoC), preserving the `niri-ipc 26.4.0` 3-event cast contract and reconnect backoff (fixed unit-variant `"FutureTarget"` fixture in `tests.rs:50`).
+- **`niridesk-sys` `fs_safe/`**: Split `fs_safe.rs` (`539` LoC) into 6 modules (`<= 233` LoC), preserving all `// SAFETY:` proofs, `getpwuid_r`, `0o700`, `O_CREAT|O_EXCL|O_NOFOLLOW`, `sync_all`, and zero `/tmp` literals in production code.
+- **`niridesk-sys` `autostart/desktop_entries/`**: Split `desktop_entries.rs` (`538` LoC) into 5 modules (`<= 239` LoC), preserving strict XDG, bounded `O_NONBLOCK` reads, and Bidi/NUL safety.
+- **`niridesk-sys` `app_store_and_netsec/account_greeter/`**: Split `account_greeter.rs` (`533` LoC) into 5 modules (`<= 312` LoC), preserving Polkit/passwd/`wheel`-lockout guards.
+- **Doc sync**: Updated `docs/FILE_MAP.md`, `HANDOVER.md`, `VALIDATION.md`, and `CHANGELOG.md`.
+- **Verified**: `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings, 19.44s), full 9-binary release build (2m 18s) + `./check.sh --config && ./check.sh --tests` exit 0 (`2,019` `.rs` / `1,638` prod / max `790` LoC / max prod `578` LoC / `245` `unsafe` 0 missing / **`SUITES=39 / 1,694 passed / 0 failed / 0 ignored`** / **8/8 `--self-test` green**). Isolated 240 Hz headless Chaos Monkey (dynamic P-core affinity; **both modes green first try**): **`CAIRO_SOLO` `ACTUAL_MRC=0`** (`"passed": true`, 5/5 stages, `p50=148 us`, `p95=5,368 us`, `p99=12,565 us`, `max=19,885 us`, `rss_delta_kib=4,188`, `fd_delta=0`, `gtk_warnings=[]`, `SHELL_ISSUES=0`, `NIRI_ISSUES=0`) and **`VULKAN_FIRST` `ACTUAL_MRC=0`** (`"passed": true`, 5/5 stages, `p50=134 us`, `p95=4,761 us`, `p99=8,311 us`, `max=31,473 us`, `rss_delta_kib=2,676`, `fd_delta=0`, `gtk_warnings=[]`, `SHELL_ISSUES=0`, `NIRI_ISSUES=0`).
+
 ### Round 5 Batch I69: `niridesk-shell` Surface/Lifecycle Splits, `stage_projection` NaN Fix & `monkey` S5/S3 Splits (1,662 Tests!)
 - **`niridesk-shell` `surfaces/ai_drawer/`**: Shrunk `mod.rs` (`553 -> 92` LoC) into `builder.rs`, `stream_state.rs`, `sync.rs`, and `lifecycle_tests.rs`, preserving `WeakRef` cycles, bounded latency cache, and Bidi/key redaction.
 - **`niridesk-shell` `surfaces/omniray/commands_catalog/actions/`**: Split `actions.rs` (`551` LoC) into 6 modules (`<= 313` LoC) with verbatim 27-action parity and copy purity tests.
