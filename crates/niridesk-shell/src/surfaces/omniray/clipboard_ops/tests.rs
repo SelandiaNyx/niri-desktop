@@ -276,11 +276,18 @@ fn truncate_utf8_boundary_never_splits_multibyte_chars() {
 }
 
 #[test]
-fn build_open_url_attempts_prefers_gio_and_separates_url_with_double_dash() {
+fn build_open_url_attempts_prefers_gio_and_guards_xdg_open_fallback() {
     let url = "https://example.org/docs?a=1";
     let attempts = build_open_url_attempts(url);
+    assert_eq!(attempts.len(), 2);
     assert_eq!(attempts[0].0, "gio");
     assert_eq!(attempts[0].1, vec!["open", "--", url]);
     assert_eq!(attempts[1].0, "xdg-open");
-    assert_eq!(attempts[1].1, vec!["--", url]);
+    assert_eq!(attempts[1].1, vec![url]);
+
+    // Defensive guard: a leading-dash string must never be passed to `xdg-open` without `--`.
+    let dash_attempts = build_open_url_attempts("--evil");
+    assert_eq!(dash_attempts.len(), 1);
+    assert_eq!(dash_attempts[0].0, "gio");
+    assert_eq!(dash_attempts[0].1, vec!["open", "--", "--evil"]);
 }

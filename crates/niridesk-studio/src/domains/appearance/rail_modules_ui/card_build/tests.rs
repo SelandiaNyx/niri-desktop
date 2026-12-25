@@ -40,8 +40,8 @@ fn build_capsule_sanitizes_bidi_and_controls_and_dedupes_id() {
     let existing = vec![dummy_capsule("api", "API")];
     let res = build_capsule_from_inputs(
         CapsuleKindChoice::LocalPort,
-        "  \u{202E}API\x07\t\n",
-        "\u{2066}8443\u{2069}\x00",
+        "  \u{202E}\u{061C}A\u{200B}P\u{FEFF}I\x07\t\n",
+        "\u{2066}\u{2060}8443\u{2069}\x00",
         &existing,
         UiLocale::EnUs,
     );
@@ -115,7 +115,8 @@ fn build_capsule_validates_all_probe_kinds_and_rejects_invalid_inputs() {
                 warn_c: 85,
             })
         );
-        for bad_zone in ["../secret", "a/b"] {
+        let too_long = "x".repeat(49);
+        for bad_zone in ["../secret", "a/b", "a\\b", too_long.as_str()] {
             assert_err_pure(
                 build_capsule_from_inputs(CapsuleKindChoice::Thermal, "T", bad_zone, &[], loc),
                 loc,

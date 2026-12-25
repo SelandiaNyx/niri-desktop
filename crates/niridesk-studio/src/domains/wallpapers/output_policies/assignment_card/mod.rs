@@ -42,6 +42,9 @@ use self::actions::{
     ActionWiringContext, wire_independent_shuffle_button, wire_refresh_displays_button,
     wire_sync_all_button,
 };
+use self::copy_and_sanitize::{
+    ASSIGNMENT_LOG_TOKEN_MAX_CHARS, is_safe_output_name, sanitize_assignment_display_text,
+};
 use self::persist::build_persist_outputs_fn;
 use self::weak_widgets::{WeakAssignmentWidgets, invoke_rebuild};
 use crate::domains::{
@@ -49,6 +52,9 @@ use crate::domains::{
     set_badge_state,
 };
 use crate::runtime::{StudioInitialData, StudioRuntime};
+
+/// Maximum visible scalar values for per-display wallpaper dropdown labels.
+const DROPDOWN_TITLE_MAX_CHARS: usize = 160;
 
 pub(in crate::domains::wallpapers) fn build_output_assignment_card(
     runtime: &StudioRuntime,
@@ -102,13 +108,25 @@ pub(in crate::domains::wallpapers) fn build_output_assignment_card(
     let outputs_list_box = build_list();
     out_body.append(&outputs_list_box);
 
-    let live_outputs: Rc<RefCell<Vec<NiriOutput>>> =
-        Rc::new(RefCell::new(sort_outputs_primary_first(
-            &initial.niri_outputs,
-            initial.primary_output_name.as_deref(),
-        )));
-    let primary_name: Rc<RefCell<Option<String>>> =
-        Rc::new(RefCell::new(initial.primary_output_name.clone()));
+    let safe_initial_outputs: Vec<NiriOutput> = initial
+        .niri_outputs
+        .iter()
+        .filter(|o| is_safe_output_name(&o.name))
+        .cloned()
+        .map(|mut o| {
+            o.make = sanitize_assignment_display_text(&o.make, ASSIGNMENT_LOG_TOKEN_MAX_CHARS);
+            o.model = sanitize_assignment_display_text(&o.model, ASSIGNMENT_LOG_TOKEN_MAX_CHARS);
+            o
+        })
+        .collect();
+    let safe_primary = initial
+        .primary_output_name
+        .clone()
+        .filter(|name| is_safe_output_name(name));
+    let live_outputs: Rc<RefCell<Vec<NiriOutput>>> = Rc::new(RefCell::new(
+        sort_outputs_primary_first(&safe_initial_outputs, safe_primary.as_deref()),
+    ));
+    let primary_name: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(safe_primary));
 
     let persist_outputs = build_persist_outputs_fn(runtime, shared, &primary_name, coord, loc);
 
@@ -179,13 +197,23 @@ pub(in crate::domains::wallpapers) fn build_output_assignment_card(
                 return;
             }
 
-            let catalog_choices = build_dropdown_wallpaper_choices(
+            let mut catalog_choices = build_dropdown_wallpaper_choices(
                 &lib_items,
                 &wp_outputs,
                 global_sel.as_ref(),
                 cur_gal_sel.as_deref(),
                 loc,
             );
+            for (key, lbl, _) in &mut catalog_choices {
+                if key.is_some() {
+                    let safe = sanitize_assignment_display_text(lbl, DROPDOWN_TITLE_MAX_CHARS);
+                    *lbl = if safe.is_empty() {
+                        tr(loc, "未命名壁纸", "Untitled Wallpaper").to_string()
+                    } else {
+                        safe
+                    };
+                }
+            }
 
             let row_ctx = OutputRowContext {
                 rt: &rt,

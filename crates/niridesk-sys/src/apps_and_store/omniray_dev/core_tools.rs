@@ -210,6 +210,9 @@ pub(super) fn eval_b64_decode(payload: &str) -> Option<OmniEvalResult> {
         return None;
     }
     let compact: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.is_empty() {
+        return None;
+    }
     let bytes = STANDARD
         .decode(&compact)
         .or_else(|_| STANDARD_NO_PAD.decode(&compact))
@@ -217,15 +220,21 @@ pub(super) fn eval_b64_decode(payload: &str) -> Option<OmniEvalResult> {
         .or_else(|_| URL_SAFE_NO_PAD.decode(&compact))
         .ok()?;
     let n = bytes.len();
-    if let Ok(text) = String::from_utf8(bytes.clone())
-        && !text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
-    {
-        return Some(OmniEvalResult {
-            primary_output: text,
-            subtitle: format!("Base64 decoded ({n} B · UTF-8)"),
-            color: None,
-        });
-    }
+    let bytes = match String::from_utf8(bytes) {
+        Ok(text)
+            if !text
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) =>
+        {
+            return Some(OmniEvalResult {
+                primary_output: text,
+                subtitle: format!("Base64 decoded ({n} B · UTF-8)"),
+                color: None,
+            });
+        }
+        Ok(text) => text.into_bytes(),
+        Err(err) => err.into_bytes(),
+    };
     let hex_preview: String = bytes.iter().take(64).map(|b| format!("{b:02x}")).collect();
     let suffix = if n > 64 { "…" } else { "" };
     Some(OmniEvalResult {
@@ -264,6 +273,9 @@ fn hex_nibble(b: u8) -> Option<u8> {
 }
 
 pub(super) fn eval_url_decode(payload: &str) -> Option<OmniEvalResult> {
+    if payload.is_empty() {
+        return None;
+    }
     let raw = payload.as_bytes();
     let mut out = Vec::with_capacity(raw.len());
     let mut i = 0;
@@ -282,6 +294,12 @@ pub(super) fn eval_url_decode(payload: &str) -> Option<OmniEvalResult> {
         }
     }
     let text = String::from_utf8(out).ok()?;
+    if text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        return None;
+    }
     let out_len = text.len();
     Some(OmniEvalResult {
         primary_output: text,

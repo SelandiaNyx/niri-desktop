@@ -125,6 +125,21 @@ where
     kept
 }
 
+/// Kill `child` and wait up to 200 ms for exit without risking an unbounded wait on SUID `pkexec`
+/// (`EPERM`) or grandchildren holding pipes open. Returns `true` if the child was reaped.
+fn kill_and_reap_bounded(child: &mut std::process::Child) -> bool {
+    let _ = child.kill();
+    let grace_deadline = Instant::now() + Duration::from_millis(200);
+    while Instant::now() < grace_deadline {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Err(_) => return false,
+            Ok(None) => std::thread::sleep(Duration::from_millis(15)),
+        }
+    }
+    false
+}
+
 /// Execute a synchronous command with `LC_ALL=C`, bounded stdout/stderr, and a hard timeout.
 pub fn run_command_output_bounded_sync(
     mut cmd: StdCommand,
@@ -140,16 +155,35 @@ pub fn run_command_output_bounded_sync(
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let out_handle = std::thread::spawn(move || {
-        stdout_pipe
-            .map(|r| read_stream_bounded(r, max_output_bytes))
-            .unwrap_or_default()
-    });
-    let err_handle = std::thread::spawn(move || {
-        stderr_pipe
-            .map(|r| read_stream_bounded(r, max_output_bytes))
-            .unwrap_or_default()
-    });
+    let out_handle = match std::thread::Builder::new()
+        .name("niridesk-pk-out".to_string())
+        .spawn(move || {
+            stdout_pipe
+                .map(|r| read_stream_bounded(r, max_output_bytes))
+                .unwrap_or_default()
+        }) {
+        Ok(handle) => handle,
+        Err(err) => {
+            drop(stderr_pipe);
+            let _ = kill_and_reap_bounded(&mut child);
+            return Err(PkexecError::Io(err));
+        }
+    };
+    let err_handle = match std::thread::Builder::new()
+        .name("niridesk-pk-err".to_string())
+        .spawn(move || {
+            stderr_pipe
+                .map(|r| read_stream_bounded(r, max_output_bytes))
+                .unwrap_or_default()
+        }) {
+        Ok(handle) => handle,
+        Err(err) => {
+            let _ = kill_and_reap_bounded(&mut child);
+            // Detach rather than blocking indefinitely if a grandchild still holds stdout open.
+            drop(out_handle);
+            return Err(PkexecError::Io(err));
+        }
+    };
 
     let deadline = Instant::now() + timeout;
     let status: ExitStatus = loop {
@@ -157,18 +191,9 @@ pub fn run_command_output_bounded_sync(
             break st;
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
             // Bounded grace wait: SUID `pkexec` ignores unprivileged `kill()` (`EPERM`), and
             // grandchildren may hold stdout/stderr pipes open. Never hang forever in wait/join!
-            let grace_deadline = Instant::now() + Duration::from_millis(200);
-            let mut reaped = false;
-            while Instant::now() < grace_deadline {
-                if let Ok(Some(_)) = child.try_wait() {
-                    reaped = true;
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(15));
-            }
+            let reaped = kill_and_reap_bounded(&mut child);
             if !reaped {
                 let _ = std::thread::Builder::new()
                     .name("niridesk-reap-timeout".to_string())

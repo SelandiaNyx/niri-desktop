@@ -15,7 +15,7 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::os_convergence::{
     DeclarativeProbeKind, DeclarativeStatusCapsule, MAX_DECLARATIVE_CAPSULES, RailLayoutConfig,
-    is_valid_systemd_unit,
+    is_valid_systemd_unit, is_valid_thermal_zone_query,
 };
 
 use super::super::helpers::{
@@ -23,6 +23,26 @@ use super::super::helpers::{
 };
 use super::actions::PersistCfgFn;
 use super::layout::RailCardWidgets;
+
+/// Strip extra Unicode Bidi/invisible format characters (`ALM`, `ZWSP`/`ZWNJ`/`ZWJ`, `WJ`, `BOM`)
+/// before delegating to [`sanitize_capsule_input`], then cap length by scalar count.
+pub(super) fn sanitize_capsule_text(raw: &str, max_chars: usize) -> String {
+    let pre: String = raw
+        .chars()
+        .filter(|c| {
+            !matches!(
+                *c,
+                '\u{061C}' | '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}'
+            )
+        })
+        .collect();
+    let cleaned = sanitize_capsule_input(&pre);
+    if max_chars == usize::MAX {
+        cleaned
+    } else {
+        cleaned.chars().take(max_chars).collect()
+    }
+}
 
 /// Validate and construct a declarative status capsule from raw user inputs.
 ///
@@ -42,8 +62,8 @@ pub(super) fn build_capsule_from_inputs(
             "Maximum of 4 custom capsules reached.",
         ));
     }
-    let label = sanitize_capsule_input(raw_label);
-    let raw_tgt = sanitize_capsule_input(raw_target);
+    let label = sanitize_capsule_text(raw_label, usize::MAX);
+    let raw_tgt = sanitize_capsule_text(raw_target, usize::MAX);
     if label.is_empty() {
         return Err(tr(loc, "请输入胶囊短名。", "Please enter a short label."));
     }
@@ -68,11 +88,11 @@ pub(super) fn build_capsule_from_inputs(
             }
         }
         CapsuleKindChoice::Thermal => {
-            if !is_safe_thermal_zone(&raw_tgt) {
+            if !is_safe_thermal_zone(&raw_tgt) || !is_valid_thermal_zone_query(&raw_tgt) {
                 return Err(tr(
                     loc,
-                    "温度区域名不能包含路径分隔符或 ..",
-                    "Thermal zone name cannot contain / or ..",
+                    "温度区域名格式无效（最多 48 个安全字符）。",
+                    "Invalid thermal zone name (max 48 safe ASCII chars).",
                 ));
             }
             DeclarativeProbeKind::SysfsThermal {

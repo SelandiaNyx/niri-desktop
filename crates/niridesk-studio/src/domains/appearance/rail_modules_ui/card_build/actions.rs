@@ -22,6 +22,7 @@ use niridesk_sys::os_convergence::{
 };
 
 use super::super::helpers::WeakFnSlot;
+use super::capsule_form::sanitize_capsule_text;
 use super::layout::RailCardWidgets;
 use crate::domains::DomainCoordinator;
 use crate::runtime::StudioRuntime;
@@ -78,9 +79,10 @@ pub(super) fn build_persist_cfg(
                             cd_done.toast(ok_msg);
                         }
                         Err(err) => {
+                            let safe_err = sanitize_capsule_text(&err, 180);
                             let msg = match loc {
-                                UiLocale::ZhCn => format!("保存侧栏模块配置失败：{err}"),
-                                UiLocale::EnUs => format!("Failed saving rail layout: {err}"),
+                                UiLocale::ZhCn => format!("保存侧栏模块配置失败：{safe_err}"),
+                                UiLocale::EnUs => format!("Failed saving rail layout: {safe_err}"),
                             };
                             lbl.set_text(&msg);
                             cd_done.toast(&msg);
@@ -198,9 +200,10 @@ pub(super) fn wire_defaults_and_restore(
                         cd_done.toast(msg);
                     }
                     Err(err) => {
+                        let safe_err = sanitize_capsule_text(&err, 180);
                         let msg = match loc {
-                            UiLocale::ZhCn => format!("回退侧栏布局失败：{err}"),
-                            UiLocale::EnUs => format!("Failed restoring rail layout: {err}"),
+                            UiLocale::ZhCn => format!("回退侧栏布局失败：{safe_err}"),
+                            UiLocale::EnUs => format!("Failed restoring rail layout: {safe_err}"),
                         };
                         if let Some(lbl) = lbl_done.upgrade() {
                             lbl.set_text(&msg);

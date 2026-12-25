@@ -4,12 +4,14 @@
 //!   per-entry PII leak auditing, normalized tar headers (`uid=0`, `gid=0`, `mtime=0`, empty
 //!   uname/gname), and atomic `O_CREAT | O_EXCL | O_NOFOLLOW` `0o600` `.tar.gz` writing.
 //! - **Does NOT own**: Live probing (`collect.rs`, `topology.rs`) or redaction primitives (`redact/`).
-//! - **Safety & privacy boundaries**: Rejects symlink destinations, directories, empty filenames,
-//!   and any entry that fails `audit_no_pii_leaks`; cleans up temp files on error.
+//! - **Safety & privacy boundaries**: Rejects symlink/directory/special-file destinations,
+//!   trailing-slash paths, empty filenames, unsafe tar entry paths (`..`, absolute, `\`, NUL),
+//!   and any entry that fails `audit_no_pii_leaks`; enforces bounded entry/total/archive sizes and
+//!   cleans up temp files via RAII drop guard on error or unwind.
 
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,6 +28,113 @@ use super::collect::{CheckSeverity, DoctorReport};
 use super::redact::{RedactionContext, audit_no_pii_leaks, redact_text};
 
 static BUNDLE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Hard ceiling for any single uncompressed entry inside a doctor `.tar.gz` bundle (`2 MiB`).
+const MAX_BUNDLE_ENTRY_BYTES: usize = 2 * 1024 * 1024;
+/// Hard ceiling for combined uncompressed payload across all bundle entries (`4 MiB`).
+const MAX_BUNDLE_UNCOMPRESSED_BYTES: usize = 4 * 1024 * 1024;
+/// Hard ceiling for the final compressed `.tar.gz` archive written to disk (`4 MiB`).
+const MAX_BUNDLE_ARCHIVE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// RAII guard that unlinks the temporary archive file unless explicitly disarmed after rename.
+struct TempBundleGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl TempBundleGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, active: true }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for TempBundleGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Write adapter that enforces a strict cumulative byte ceiling during streaming compression.
+struct BoundedWriter<W> {
+    inner: W,
+    written: u64,
+    limit: u64,
+}
+
+impl<W> BoundedWriter<W> {
+    fn new(inner: W, limit: u64) -> Self {
+        Self {
+            inner,
+            written: 0,
+            limit,
+        }
+    }
+
+    fn into_inner(self) -> (W, u64) {
+        (self.inner, self.written)
+    }
+}
+
+impl<W: Write> Write for BoundedWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let projected = self
+            .written
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::FileTooLarge,
+                    "diagnostic bundle exceeded maximum archive size",
+                )
+            })?;
+        if projected > self.limit {
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                format!(
+                    "diagnostic bundle exceeded maximum archive size ({} bytes)",
+                    self.limit
+                ),
+            ));
+        }
+        let n = self.inner.write(buf)?;
+        self.written = self.written.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn validate_archive_entry_path(archive_path: &str) -> Result<(), CtlError> {
+    if archive_path.is_empty()
+        || archive_path.contains('\0')
+        || archive_path.contains('\\')
+        || archive_path.starts_with('/')
+        || archive_path.ends_with('/')
+    {
+        return Err(CtlError::Doctor(format!(
+            "refusing unsafe bundle entry path '{archive_path}'"
+        )));
+    }
+    for comp in archive_path.split('/') {
+        if comp.is_empty() || comp == "." || comp == ".." {
+            return Err(CtlError::Doctor(format!(
+                "refusing unsafe bundle entry path '{archive_path}'"
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// Summary metadata returned after exporting a diagnostic `.tar.gz` bundle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,7 +250,9 @@ fn append_normalized_entry<W: Write>(
     archive_path: &str,
     content: &str,
     ctx: &RedactionContext,
+    total_uncompressed: &mut usize,
 ) -> Result<(), CtlError> {
+    validate_archive_entry_path(archive_path)?;
     if let Err(leaks) = audit_no_pii_leaks(content, ctx) {
         return Err(CtlError::Doctor(format!(
             "refusing to write bundle entry '{archive_path}': PII audit failed ({})",
@@ -149,6 +260,21 @@ fn append_normalized_entry<W: Write>(
         )));
     }
     let bytes = content.as_bytes();
+    if bytes.len() > MAX_BUNDLE_ENTRY_BYTES {
+        return Err(CtlError::Doctor(format!(
+            "refusing oversized bundle entry '{archive_path}' ({} bytes > {MAX_BUNDLE_ENTRY_BYTES})",
+            bytes.len()
+        )));
+    }
+    let next_total = total_uncompressed
+        .checked_add(bytes.len())
+        .ok_or_else(|| CtlError::Doctor("bundle uncompressed size overflow".into()))?;
+    if next_total > MAX_BUNDLE_UNCOMPRESSED_BYTES {
+        return Err(CtlError::Doctor(format!(
+            "bundle uncompressed payload exceeded {MAX_BUNDLE_UNCOMPRESSED_BYTES} bytes"
+        )));
+    }
+    *total_uncompressed = next_total;
     let mut header = Header::new_gnu();
     header.set_entry_type(tar::EntryType::Regular);
     header.set_size(bytes.len() as u64);
@@ -171,26 +297,39 @@ pub fn write_doctor_bundle(
     ctx: &RedactionContext,
 ) -> Result<DoctorBundleOutcome, CtlError> {
     let raw_str = path.to_string_lossy();
-    if raw_str.is_empty() || raw_str.contains('\0') {
+    if raw_str.is_empty() || raw_str.contains('\0') || raw_str.ends_with('/') {
         return Err(CtlError::Doctor(
-            "bundle path must be non-empty without NUL bytes".into(),
+            "bundle path must be non-empty without NUL bytes or trailing slash".into(),
         ));
     }
-    let Some(file_name) = path.file_name().filter(|n| !n.is_empty()) else {
+    if path.file_name().is_none_or(|n| n.is_empty()) {
         return Err(CtlError::Doctor(
             "bundle path must end with a valid file name".into(),
         ));
-    };
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(CtlError::Doctor(
-                "refusing to overwrite a symlink bundle target".into(),
-            ));
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(CtlError::Doctor(
+                    "refusing to overwrite a symlink bundle target".into(),
+                ));
+            }
+            if meta.is_dir() {
+                return Err(CtlError::Doctor(
+                    "bundle destination path is an existing directory".into(),
+                ));
+            }
+            if !meta.file_type().is_file() {
+                return Err(CtlError::Doctor(
+                    "bundle destination path is not a regular file".into(),
+                ));
+            }
         }
-        if meta.is_dir() {
-            return Err(CtlError::Doctor(
-                "bundle destination path is an existing directory".into(),
-            ));
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(CtlError::Doctor(format!(
+                "failed to inspect bundle destination path: {err}"
+            )));
         }
     }
     let parent = path
@@ -234,7 +373,16 @@ pub fn write_doctor_bundle(
         ctx,
     );
     let (journal_txt, c7) = redact_text(&report.journal_digest, ctx);
-    let total_redactions = report.redactions_applied + c1 + c2 + c3 + c4 + c5 + c_stage + c6 + c7;
+    let total_redactions = report
+        .redactions_applied
+        .saturating_add(c1)
+        .saturating_add(c2)
+        .saturating_add(c3)
+        .saturating_add(c4)
+        .saturating_add(c5)
+        .saturating_add(c_stage)
+        .saturating_add(c6)
+        .saturating_add(c7);
 
     let manifest = serde_json::json!({
         "schema": "niridesk.doctor.v1",
@@ -276,9 +424,9 @@ pub fn write_doctor_bundle(
     let mut created: Option<(PathBuf, fs::File)> = None;
     for _ in 0..8 {
         let seq = BUNDLE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        // Fixed prefix keeps temp names well under NAME_MAX (255) regardless of destination name.
         let candidate = parent.join(format!(
-            ".{}.tmp.{}.{}.{}",
-            file_name.to_string_lossy(),
+            ".niridesk-doctor.tmp.{}.{}.{}",
             std::process::id(),
             nonce,
             seq
@@ -294,7 +442,7 @@ pub fn write_doctor_bundle(
                 created = Some((candidate, f));
                 break;
             }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(err) => {
                 return Err(CtlError::Doctor(format!(
                     "failed to open temporary bundle file: {err}"
@@ -307,37 +455,34 @@ pub fn write_doctor_bundle(
             "failed to allocate unique temporary bundle path".into(),
         ));
     };
+    let mut tmp_guard = TempBundleGuard::new(tmp_path);
 
-    let write_res = (|| -> Result<(), CtlError> {
-        let enc = GzEncoder::new(file, Compression::default());
+    let bytes = (|| -> Result<u64, CtlError> {
+        let bounded = BoundedWriter::new(file, MAX_BUNDLE_ARCHIVE_BYTES);
+        let enc = GzEncoder::new(bounded, Compression::default());
         let mut tar = Builder::new(enc);
+        let mut total_uncompressed = 0_usize;
         for (entry_path, body) in entries {
-            append_normalized_entry(&mut tar, entry_path, body, ctx)?;
+            append_normalized_entry(&mut tar, entry_path, body, ctx, &mut total_uncompressed)?;
         }
         let enc = tar
             .into_inner()
             .map_err(|e| CtlError::Doctor(format!("failed to finalize tar archive: {e}")))?;
-        let mut file = enc
+        let bounded = enc
             .finish()
             .map_err(|e| CtlError::Doctor(format!("failed to finalize gzip stream: {e}")))?;
+        let (mut file, written_bytes) = bounded.into_inner();
         file.flush()
             .map_err(|e| CtlError::Doctor(format!("failed to flush bundle file: {e}")))?;
         file.sync_all()
             .map_err(|e| CtlError::Doctor(format!("failed to sync bundle file: {e}")))?;
-        Ok(())
-    })();
+        Ok(written_bytes)
+    })()?;
 
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
+    fs::rename(tmp_guard.path(), path)
+        .map_err(|e| CtlError::Doctor(format!("failed to move bundle into place: {e}")))?;
+    tmp_guard.disarm();
 
-    fs::rename(&tmp_path, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        CtlError::Doctor(format!("failed to move bundle into place: {e}"))
-    })?;
-
-    let bytes = fs::metadata(path).map_or(0, |m| m.len());
     Ok(DoctorBundleOutcome {
         path: path.display().to_string(),
         bytes,

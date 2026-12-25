@@ -64,11 +64,48 @@ fn user_systemd_is_active() -> bool {
         .is_some_and(|dir| Path::new(&dir).join("systemd/private").exists())
 }
 
+const MAX_EXEC_ARGS: usize = 1024;
+const MAX_EXEC_ARG_BYTES: usize = 131_072; // Linux MAX_ARG_STRLEN (128 KiB)
+const MAX_EXEC_TOTAL_BYTES: usize = 262_144;
+const MAX_CUSTOM_ENV_OVERRIDES: usize = 128;
+
+fn is_safe_custom_env_override(key: &str, value: &str) -> bool {
+    !matches!(key, "SHELLOPTS" | "BASHOPTS" | "PS4")
+        && validate_env_var_name(key).is_ok()
+        && validate_env_var_value(value).is_ok()
+        && !value.bytes().any(|b| b.is_ascii_control())
+}
+
+fn validate_exec_argv(argv: &[String]) -> bool {
+    let Some(first) = argv.first() else {
+        return false;
+    };
+    if argv.len() > MAX_EXEC_ARGS
+        || first.trim().is_empty()
+        || first.starts_with('-')
+        || first.bytes().any(|b| b.is_ascii_control())
+    {
+        return false;
+    }
+    let mut total_bytes = 0_usize;
+    for arg in argv {
+        if arg.contains('\0') || arg.len() > MAX_EXEC_ARG_BYTES {
+            return false;
+        }
+        total_bytes = total_bytes.saturating_add(arg.len());
+        if total_bytes > MAX_EXEC_TOTAL_BYTES {
+            return false;
+        }
+    }
+    true
+}
+
 fn normalize_pci_id_4hex(raw: &str) -> Option<String> {
-    let trimmed = raw
-        .trim()
-        .trim_start_matches("0x")
-        .trim_start_matches("0X");
+    let trimmed = raw.trim();
+    let trimmed = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
     if trimmed.len() == 4
         && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
         && trimmed != "0000"
@@ -222,13 +259,18 @@ pub(super) fn build_app_launch_spec_with_gpus_and_profile(
     gpus: &[GpuDeviceInfo],
     profile: &AppLaunchProfile,
 ) -> Result<AppLaunchSpec, AppsStoreError> {
-    if app.exec_argv.is_empty() {
+    if !validate_exec_argv(&app.exec_argv) {
         return Err(AppsStoreError::InvalidExec(app.desktop_id.clone()));
     }
 
     let mut cmd_chain = app.exec_argv.clone();
+    let already_wrapped_mangohud = exec_basename_eq(&cmd_chain[0], "mangohud")
+        || (exec_basename_eq(&cmd_chain[0], "gamemoderun")
+            && cmd_chain
+                .get(1)
+                .is_some_and(|tok| exec_basename_eq(tok, "mangohud")));
     if profile.mangohud
-        && !exec_basename_eq(&cmd_chain[0], "mangohud")
+        && !already_wrapped_mangohud
         && executable_in_path("mangohud", search_path)
     {
         cmd_chain.insert(0, "mangohud".to_string());
@@ -260,9 +302,13 @@ pub(super) fn build_app_launch_spec_with_gpus_and_profile(
         env_overrides.push(("ELECTRON_OZONE_PLATFORM_HINT", "wayland".to_string()));
     }
 
-    let mut custom_env_overrides = Vec::with_capacity(profile.custom_env.len());
+    let mut custom_env_overrides =
+        Vec::with_capacity(profile.custom_env.len().min(MAX_CUSTOM_ENV_OVERRIDES));
     for (k, v) in &profile.custom_env {
-        if validate_env_var_name(k).is_ok() && validate_env_var_value(v).is_ok() {
+        if custom_env_overrides.len() >= MAX_CUSTOM_ENV_OVERRIDES {
+            break;
+        }
+        if is_safe_custom_env_override(k, v) {
             custom_env_overrides.push((k.clone(), v.clone()));
         }
     }

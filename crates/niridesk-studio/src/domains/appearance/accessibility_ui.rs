@@ -28,6 +28,53 @@ use crate::domains::{
 };
 use crate::runtime::StudioRuntime;
 
+fn set_weak_label(w: &glib::WeakRef<gtk4::Label>, text: &str) {
+    if let Some(lbl) = w.upgrade() {
+        lbl.set_text(text);
+    }
+}
+
+fn set_weak_switch(w: &glib::WeakRef<gtk4::Switch>, active: bool) {
+    if let Some(sw) = w.upgrade() {
+        sw.set_active(active);
+    }
+}
+
+fn set_weak_btn_sensitive(w: &glib::WeakRef<gtk4::Button>, sensitive: bool) {
+    if let Some(btn) = w.upgrade() {
+        btn.set_sensitive(sensitive);
+    }
+}
+
+/// Strip control characters and Unicode Bidi/invisible format markers from error text.
+fn sanitize_error_text(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut last_space = true;
+    for ch in raw.chars() {
+        if count >= max_chars { break; }
+        if ch.is_whitespace() {
+            if !last_space {
+                out.push(' ');
+                count += 1;
+                last_space = true;
+            }
+        } else if !ch.is_control()
+            && !matches!(
+                ch,
+                '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+            )
+        {
+            out.push(ch);
+            count += 1;
+            last_space = false;
+        }
+    }
+    if out.ends_with(' ') { out.pop(); }
+    out
+}
+
 /// Build Domain 1 card `"appearance-accessibility"` inside Sub-tab `"layout"`.
 pub(super) fn build_accessibility_card(
     runtime: &StudioRuntime,
@@ -109,8 +156,8 @@ pub(super) fn build_accessibility_card(
         let hk = hooks.clone();
         let st_ref = Rc::clone(&state);
         let upd_ref = Rc::clone(&updating);
-        let res_btn = restore_btn.clone();
-        let st_lbl = status_lbl.clone();
+        let res_btn = restore_btn.downgrade();
+        let st_lbl = status_lbl.downgrade();
         let hc_w = hc_sw.downgrade();
         let rm_w = rm_sw.downgrade();
         let ro = runtime.read_only_mode;
@@ -151,30 +198,25 @@ pub(super) fn build_accessibility_card(
                 move |res| match res {
                     Ok(Ok(saved)) => {
                         upd_end.set(true);
-                        if let Some(hc_sw) = hc_end.upgrade() {
-                            hc_sw.set_active(saved.high_contrast);
-                        }
-                        if let Some(rm_sw) = rm_end.upgrade() {
-                            rm_sw.set_active(saved.reduced_motion);
-                        }
-                        res_end.set_sensitive(saved.has_baseline);
+                        set_weak_switch(&hc_end, saved.high_contrast);
+                        set_weak_switch(&rm_end, saved.reduced_motion);
+                        set_weak_btn_sensitive(&res_end, !ro && saved.has_baseline);
                         upd_end.set(false);
                         *st_end.borrow_mut() = saved.clone();
-                        lbl_end.set_text(tr(
+                        set_weak_label(&lbl_end, tr(
                             loc,
                             "已同步无障碍设置至 GTK、Niri 与门户配置",
                             "Accessibility settings synced to GTK, Niri, and portal config",
                         ));
                     }
                     Ok(Err(err)) => {
-                        lbl_end.set_text(&match loc {
-                            UiLocale::ZhCn => format!("同步失败：{err}"),
-                            UiLocale::EnUs => format!("Sync failed: {err}"),
+                        let safe_err = sanitize_error_text(&err.to_string(), 160);
+                        set_weak_label(&lbl_end, &match loc {
+                            UiLocale::ZhCn => format!("同步失败：{safe_err}"),
+                            UiLocale::EnUs => format!("Sync failed: {safe_err}"),
                         });
                     }
-                    Err(_) => {
-                        lbl_end.set_text(tr(loc, "后台任务异常中止", "Background task aborted"));
-                    }
+                    Err(_) => set_weak_label(&lbl_end, tr(loc, "后台任务异常中止", "Background task aborted")),
                 },
             );
         })
@@ -255,8 +297,8 @@ pub(super) fn build_accessibility_card(
     ];
     let preset_seg = {
         let apply_c = Rc::clone(&apply_state);
-        let c_seg = cursor_seg.clone();
-        let s_seg = scale_seg.clone();
+        let c_seg = cursor_seg.downgrade();
+        let s_seg = scale_seg.downgrade();
         let hc_w = hc_sw.downgrade();
         let rm_w = rm_sw.downgrade();
         let upd_c = Rc::clone(&updating);
@@ -265,12 +307,8 @@ pub(super) fn build_accessibility_card(
             upd_c.set(true);
             c_seg.set_active(st.cursor_size);
             s_seg.set_active(st.text_scale_percent);
-            if let Some(hc_sw) = hc_w.upgrade() {
-                hc_sw.set_active(st.high_contrast);
-            }
-            if let Some(rm_sw) = rm_w.upgrade() {
-                rm_sw.set_active(st.reduced_motion);
-            }
+            set_weak_switch(&hc_w, st.high_contrast);
+            set_weak_switch(&rm_w, st.reduced_motion);
             upd_c.set(false);
             apply_c(st);
         })
@@ -324,14 +362,18 @@ pub(super) fn build_accessibility_card(
         let hk = hooks.clone();
         let st_c = Rc::clone(&state);
         let upd_c = Rc::clone(&updating);
-        let hc_w = hc_sw.clone();
-        let rm_w = rm_sw.clone();
-        let res_w = restore_btn.clone();
-        let lbl_w = status_lbl.clone();
-        let p_seg = preset_seg.clone();
-        let c_seg = cursor_seg.clone();
-        let s_seg = scale_seg.clone();
+        let hc_w = hc_sw.downgrade();
+        let rm_w = rm_sw.downgrade();
+        let res_w = restore_btn.downgrade();
+        let lbl_w = status_lbl.downgrade();
+        let p_seg = preset_seg.downgrade();
+        let c_seg = cursor_seg.downgrade();
+        let s_seg = scale_seg.downgrade();
+        let ro = runtime.read_only_mode;
         restore_btn.connect_clicked(move |_| {
+            if ro {
+                return;
+            }
             let niri_dir = rt
                 .niri_root_config
                 .parent()
@@ -358,14 +400,14 @@ pub(super) fn build_accessibility_card(
                 move |res| match res {
                     Ok(Ok(Some(restored))) => {
                         upd_d.set(true);
-                        hc_d.set_active(restored.high_contrast);
-                        rm_d.set_active(restored.reduced_motion);
+                        set_weak_switch(&hc_d, restored.high_contrast);
+                        set_weak_switch(&rm_d, restored.reduced_motion);
                         c_d.set_active(restored.cursor_size);
                         s_d.set_active(restored.text_scale_percent);
                         if let Some(p) = restored.matching_preset() {
                             p_d.set_active(p);
                         }
-                        res_d.set_sensitive(false);
+                        set_weak_btn_sensitive(&res_d, false);
                         upd_d.set(false);
                         *st_d.borrow_mut() = restored.clone();
                         {
@@ -376,21 +418,20 @@ pub(super) fn build_accessibility_card(
                             ts.opacity_override = None;
                         }
                         hk_d.sync_theme_change(&rt_d, &cd_d, false);
-                        lbl_d.set_text(tr(loc, "已恢复调整前的默认基线", "Restored prior baseline"));
+                        set_weak_label(&lbl_d, tr(loc, "已恢复调整前的默认基线", "Restored prior baseline"));
                     }
                     Ok(Ok(None)) => {
-                        res_d.set_sensitive(false);
-                        lbl_d.set_text(tr(loc, "未找到可恢复基线", "No saved baseline found"));
+                        set_weak_btn_sensitive(&res_d, false);
+                        set_weak_label(&lbl_d, tr(loc, "未找到可恢复基线", "No saved baseline found"));
                     }
                     Ok(Err(err)) => {
-                        lbl_d.set_text(&match loc {
-                            UiLocale::ZhCn => format!("恢复失败：{err}"),
-                            UiLocale::EnUs => format!("Restore failed: {err}"),
+                        let safe_err = sanitize_error_text(&err.to_string(), 160);
+                        set_weak_label(&lbl_d, &match loc {
+                            UiLocale::ZhCn => format!("恢复失败：{safe_err}"),
+                            UiLocale::EnUs => format!("Restore failed: {safe_err}"),
                         });
                     }
-                    Err(_) => {
-                        lbl_d.set_text(tr(loc, "后台任务异常中止", "Background task aborted"));
-                    }
+                    Err(_) => set_weak_label(&lbl_d, tr(loc, "后台任务异常中止", "Background task aborted")),
                 },
             );
         });
@@ -405,13 +446,14 @@ pub(super) fn build_accessibility_card(
             .unwrap_or_default();
         let st_i = Rc::clone(&state);
         let upd_i = Rc::clone(&updating);
-        let hc_i = hc_sw;
-        let rm_i = rm_sw;
-        let res_i = restore_btn;
-        let lbl_i = status_lbl;
-        let p_i = preset_seg;
-        let c_i = cursor_seg;
-        let s_i = scale_seg;
+        let hc_i = hc_sw.downgrade();
+        let rm_i = rm_sw.downgrade();
+        let res_i = restore_btn.downgrade();
+        let lbl_i = status_lbl.downgrade();
+        let p_i = preset_seg.downgrade();
+        let c_i = cursor_seg.downgrade();
+        let s_i = scale_seg.downgrade();
+        let ro = runtime.read_only_mode;
         coord.spawn_scoped(
             runtime,
             async move {
@@ -420,17 +462,17 @@ pub(super) fn build_accessibility_card(
             move |res| {
                 if let Ok(cur) = res {
                     upd_i.set(true);
-                    hc_i.set_active(cur.high_contrast);
-                    rm_i.set_active(cur.reduced_motion);
+                    set_weak_switch(&hc_i, cur.high_contrast);
+                    set_weak_switch(&rm_i, cur.reduced_motion);
                     c_i.set_active(cur.cursor_size);
                     s_i.set_active(cur.text_scale_percent);
                     if let Some(p) = cur.matching_preset() {
                         p_i.set_active(p);
                     }
-                    res_i.set_sensitive(cur.has_baseline);
+                    set_weak_btn_sensitive(&res_i, !ro && cur.has_baseline);
                     upd_i.set(false);
                     *st_i.borrow_mut() = cur;
-                    lbl_i.set_text(tr(loc, "已就绪", "Ready"));
+                    set_weak_label(&lbl_i, tr(loc, "已就绪", "Ready"));
                 }
             },
         );

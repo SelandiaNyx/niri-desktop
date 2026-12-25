@@ -1,8 +1,10 @@
 //! Curated wallpaper playlist queue renderer with reorder (`Move Up` / `Move Down`), `Apply Now`,
 //! and Undo-capable `Remove` actions for Card `"wallpapers-playlist"`.
 //!
-//! - **What this file owns**: `build_queue_list_rebuilder`, using a `Weak` self-reference slot
-//!   cleared on `connect_destroy` so row buttons never form strong `Rc` reference cycles.
+//! - **What this file owns**: `build_queue_list_rebuilder`, using weak widget handles and a
+//!   `Weak` self-reference slot cleared on `connect_destroy` so neither the list container nor
+//!   row buttons form strong `Rc` reference cycles, and sanitizing displayed titles/paths against
+//!   Bidi/control spoofing.
 //! - **Explicitly does NOT own**: Schedule controls (`card.rs`) or badge formatting (`helpers.rs`).
 
 use std::cell::RefCell;
@@ -22,6 +24,69 @@ use crate::runtime::StudioRuntime;
 
 use super::super::WallpaperDomainShared;
 use super::helpers::sync_playlist_badges;
+
+/// Maximum visible scalar values for playlist row titles.
+const QUEUE_TITLE_MAX_CHARS: usize = 160;
+/// Maximum visible scalar values for playlist row path tooltips.
+const QUEUE_TOOLTIP_MAX_CHARS: usize = 512;
+
+/// Returns `true` for Unicode Bidi overrides, isolates, and marks that can spoof visual order.
+const fn is_bidi_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// Whitespace-first bounded Bidi/control sanitizer for untrusted wallpaper titles and paths
+/// rendered in GTK labels and tooltips.
+fn sanitize_queue_display_text(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
+    let mut out_chars = 0usize;
+    let mut pending_space = false;
+    let mut truncated = false;
+
+    for c in raw.chars() {
+        // Collapse CR/LF/TAB and whitespace before is_control() so words stay separated.
+        if c.is_whitespace() {
+            if out_chars > 0 {
+                pending_space = true;
+            }
+            continue;
+        }
+        if is_bidi_format_char(c) || c.is_control() {
+            continue;
+        }
+        let needed = 1 + usize::from(pending_space);
+        if out_chars + needed > max_chars {
+            truncated = true;
+            break;
+        }
+        if pending_space {
+            out.push(' ');
+            out_chars += 1;
+            pending_space = false;
+        }
+        out.push(c);
+        out_chars += 1;
+    }
+
+    if !truncated {
+        return out;
+    }
+    let keep = max_chars.saturating_sub(1);
+    while out_chars > keep && out.pop().is_some() {
+        out_chars -= 1;
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out.push('…');
+    out
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_queue_list_rebuilder(
@@ -43,14 +108,22 @@ pub(super) fn build_queue_list_rebuilder(
         let rt = runtime.clone();
         let sh = shared.clone();
         let coord_c = coord.clone();
-        let list_box = queue_list_box.clone();
-        let q_badge = pl_queue_badge;
-        let s_badge = pl_status_badge;
-        let clr_btn = pl_clear_btn;
+        let list_box_w = queue_list_box.downgrade();
+        let q_badge_w = pl_queue_badge.downgrade();
+        let s_badge_w = pl_status_badge.downgrade();
+        let clr_btn_w = pl_clear_btn.downgrade();
         let persist_fn = persist_playlist_state;
         let slot_ref = Rc::downgrade(&rebuild_slot);
 
         Rc::new(move || {
+            let (Some(list_box), Some(q_badge), Some(s_badge), Some(clr_btn)) = (
+                list_box_w.upgrade(),
+                q_badge_w.upgrade(),
+                s_badge_w.upgrade(),
+                clr_btn_w.upgrade(),
+            ) else {
+                return;
+            };
             clear_box_children(&list_box);
 
             let (pl_snap, lib_snapshot) = {
@@ -108,7 +181,7 @@ pub(super) fn build_queue_list_rebuilder(
                 idx_badge.add_css_class("nd-badge");
                 idx_badge.add_css_class("nd-tabular");
 
-                let title_str = match matched_item {
+                let raw_title = match matched_item {
                     Some((lib_idx, it)) => localize_wallpaper_title(it, lib_idx, loc),
                     None => Path::new(&entry.path)
                         .file_name()
@@ -116,6 +189,14 @@ pub(super) fn build_queue_list_rebuilder(
                         .unwrap_or(&entry.path)
                         .to_string(),
                 };
+                let safe_title = sanitize_queue_display_text(&raw_title, QUEUE_TITLE_MAX_CHARS);
+                let title_str = if safe_title.is_empty() {
+                    tr(loc, "未命名壁纸", "Untitled Wallpaper").to_string()
+                } else {
+                    safe_title
+                };
+                let safe_tooltip =
+                    sanitize_queue_display_text(&entry.path, QUEUE_TOOLTIP_MAX_CHARS);
                 let title_lbl = gtk4::Label::new(Some(&title_str));
                 title_lbl.add_css_class("nd-row-title");
                 title_lbl.add_css_class("nd-user-content");
@@ -123,7 +204,8 @@ pub(super) fn build_queue_list_rebuilder(
                 title_lbl.set_xalign(0.0);
                 title_lbl.set_hexpand(true);
                 title_lbl.set_width_chars(1);
-                title_lbl.set_tooltip_text(Some(&entry.path));
+                title_lbl
+                    .set_tooltip_text((!safe_tooltip.is_empty()).then_some(safe_tooltip.as_str()));
                 configure_ellipsize(&title_lbl, 34);
 
                 let kind_badge = gtk4::Label::new(Some(match matched_item {
@@ -209,7 +291,7 @@ pub(super) fn build_queue_list_rebuilder(
                             return;
                         }
                         btn.set_sensitive(false);
-                        let btn_done = btn.clone();
+                        let btn_done = btn.downgrade();
                         let sock = rt_a.socket_path.clone();
                         let sh_done = sh_a.clone();
                         let coord_done = coord_a.clone();
@@ -229,7 +311,9 @@ pub(super) fn build_queue_list_rebuilder(
                                 .and_then(Result::ok)
                             },
                             move |resp| {
-                                btn_done.set_sensitive(true);
+                                if let Some(btn_done) = btn_done.upgrade() {
+                                    btn_done.set_sensitive(true);
+                                }
                                 if resp.is_some() {
                                     *sh_done.active_applied_key.borrow_mut() = Some(p_mark);
                                     sh_done.trigger_gallery_refresh();

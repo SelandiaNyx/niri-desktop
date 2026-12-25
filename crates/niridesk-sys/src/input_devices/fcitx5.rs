@@ -353,10 +353,39 @@ pub fn open_fcitx5_config() -> Result<(), SystemOpsError> {
             Ok(())
         });
     }
-    let mut child = cmd.spawn()?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
+    let child = cmd.spawn()?;
+    let child_slot = std::sync::Arc::new(std::sync::Mutex::new(Some(child)));
+    let thread_slot = std::sync::Arc::clone(&child_slot);
+    if let Err(err) = std::thread::Builder::new()
+        .name("nd-fcitx5-reap".to_string())
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            let child_opt = thread_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(mut c) = child_opt {
+                let _ = c.wait();
+            }
+        })
+    {
+        // Thread creation failed (e.g. EAGAIN/RLIMIT_NPROC); kill and bounded-reap to avoid zombies.
+        let child_opt = child_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(mut c) = child_opt {
+            let _ = c.kill();
+            let deadline = std::time::Instant::now() + Duration::from_millis(200);
+            while std::time::Instant::now() < deadline {
+                match c.try_wait() {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) => std::thread::sleep(Duration::from_millis(15)),
+                }
+            }
+        }
+        return Err(SystemOpsError::Io(err));
+    }
     Ok(())
 }
 

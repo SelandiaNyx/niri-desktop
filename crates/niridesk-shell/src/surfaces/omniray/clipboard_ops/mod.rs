@@ -4,7 +4,7 @@
 //! ## Submodules
 //! - `transforms`: HTML-to-plain-text stripping (delimiter-checked `<script>`/`<style>` blocks,
 //!   literal `<` preservation for math/code, numeric entity decoding), JSON pretty-printing, and
-//!   detached `gio open --` / `xdg-open --` URL launcher.
+//!   detached `gio open --` / `xdg-open` fallback URL launcher.
 //! - `ocr_runner`: `env_clear()`, `process_group(0)`, single shared wall-clock budget, named
 //!   pipe helper threads, `SIGKILL`+`wait()` reaping, and `64 KiB` stdout/stderr cap.
 //! - `tests`: unit tests covering transforms, entity decoding, timeouts, output caps, and env isolation.

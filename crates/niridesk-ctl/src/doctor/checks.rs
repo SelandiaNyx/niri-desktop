@@ -11,6 +11,31 @@ use super::types::{
     NiriValidateResult,
 };
 
+fn normalize_niri_status(raw: &str) -> &'static str {
+    match raw {
+        "ok" => "ok",
+        "invalid" => "invalid",
+        "tool_missing" => "tool_missing",
+        "config_missing" => "config_missing",
+        "error" => "error",
+        _ => "error",
+    }
+}
+
+fn normalize_active_state(raw: &str) -> &'static str {
+    match raw {
+        "active" => "active",
+        "reloading" => "reloading",
+        "inactive" => "inactive",
+        "failed" => "failed",
+        "activating" => "activating",
+        "deactivating" => "deactivating",
+        "maintenance" => "maintenance",
+        "refreshing" => "refreshing",
+        _ => "unknown",
+    }
+}
+
 pub(super) fn synthesize_checks(
     topo: &DoctorTopology,
     niri: &NiriValidateResult,
@@ -21,16 +46,17 @@ pub(super) fn synthesize_checks(
     journal_warn_lines: usize,
 ) -> Vec<DoctorCheck> {
     let mut checks = Vec::new();
+    let niri_status = normalize_niri_status(&niri.status);
     checks.push(DoctorCheck {
         id: "niri-config".into(),
-        severity: if niri.ok {
+        severity: if niri.ok && niri_status == "ok" {
             CheckSeverity::Ok
-        } else if niri.status == "tool_missing" {
+        } else if niri_status == "tool_missing" {
             CheckSeverity::Warn
         } else {
             CheckSeverity::Fail
         },
-        detail: niri.status.clone(),
+        detail: niri_status.into(),
     });
     checks.push(DoctorCheck {
         id: "shell-ipc".into(),
@@ -47,7 +73,8 @@ pub(super) fn synthesize_checks(
     });
     checks.push(synthesize_stage_check(stage));
     let shell_unit = units.iter().find(|u| u.id == "niridesk-shell.service");
-    let unit_ok = shell_unit.is_some_and(|u| u.active_state == "active");
+    let shell_state = shell_unit.map_or("unknown", |u| normalize_active_state(&u.active_state));
+    let unit_ok = shell_state == "active";
     checks.push(DoctorCheck {
         id: "systemd-shell".into(),
         severity: if unit_ok {
@@ -55,7 +82,7 @@ pub(super) fn synthesize_checks(
         } else {
             CheckSeverity::Warn
         },
-        detail: shell_unit.map_or_else(|| "unknown".into(), |u| u.active_state.clone()),
+        detail: shell_state.into(),
     });
     let portal_ok = units.iter().any(|u| {
         (u.id == "xdg-desktop-portal-gnome.service" || u.id == "xdg-desktop-portal-wlr.service")
@@ -79,9 +106,13 @@ pub(super) fn synthesize_checks(
         },
         detail: topo.gpus.len().to_string(),
     });
+    let wayland_display_ok = env_audit
+        .vars
+        .get("WAYLAND_DISPLAY")
+        .is_some_and(|v| !v.trim().is_empty());
     checks.push(DoctorCheck {
         id: "wayland-session".into(),
-        severity: if env_audit.vars.contains_key("WAYLAND_DISPLAY") && env_audit.niri_socket_set {
+        severity: if wayland_display_ok && env_audit.niri_socket_set {
             CheckSeverity::Ok
         } else {
             CheckSeverity::Warn

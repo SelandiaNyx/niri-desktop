@@ -221,20 +221,31 @@ fn fuzzy_window_scoring_handles_empty_query_and_camel_case_acronyms() {
 
 #[test]
 fn open_path_attempts_prefer_gio_and_protect_leading_dash_paths() {
-    let evil = Path::new("/tmp/-rf --evil");
-    let attempts = build_open_path_attempts(evil);
+    let abs_dash = Path::new("/tmp/-rf --evil");
+    let attempts = build_open_path_attempts(abs_dash);
     assert_eq!(attempts[0].0, "gio");
     assert_eq!(
         attempts[0].1,
         vec![
             OsString::from("open"),
             OsString::from("--"),
-            evil.as_os_str().to_os_string(),
+            abs_dash.as_os_str().to_os_string(),
         ]
     );
     assert_eq!(attempts[1].0, "xdg-open");
+    assert_eq!(attempts[1].1, vec![abs_dash.as_os_str().to_os_string()]);
+
+    let rel_dash = Path::new("-rf --evil");
+    let rel_attempts = build_open_path_attempts(rel_dash);
+    assert_eq!(rel_attempts[0].0, "gio");
     assert_eq!(
-        attempts[1].1,
-        vec![OsString::from("--"), evil.as_os_str().to_os_string()]
+        rel_attempts[0].1,
+        vec![
+            OsString::from("open"),
+            OsString::from("--"),
+            rel_dash.as_os_str().to_os_string(),
+        ]
     );
+    assert_eq!(rel_attempts[1].0, "xdg-open");
+    assert_eq!(rel_attempts[1].1, vec![OsString::from("./-rf --evil")]);
 }

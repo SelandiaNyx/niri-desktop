@@ -176,7 +176,8 @@ check_rust_production_guards() {
     # Pre-filter candidate production files before running the full Rust lexical + #[cfg(test)]
     # parser in awk so normal --config runs finish in milliseconds with zero false positives.
     # Also powers the bounded-I/O regression gate (forbidding unbounded `fs::read` /
-    # `fs::read_to_string` in non-test production code).
+    # `fs::read_to_string`) and the thread-spawn regression gate (forbidding bare panicking
+    # `thread::spawn(` / `std::thread::spawn(`) in non-test production code.
     local bounded_io_count=0
     local bio_file="" bio_rel=""
     for bio_file in "${prod_rs[@]}"; do
@@ -191,12 +192,13 @@ check_rust_production_guards() {
     local cand_file=""
     while IFS= read -r -d '' cand_file; do
         [[ -n "${cand_file}" ]] && candidate_rs+=("${cand_file}")
-    done < <({ printf '%s\0' "${prod_rs[@]}" | xargs -0 grep -lZE 'todo|unimplemented|pci-0000_00_02_0|pci-0000_03_00_0|0000:00:02\.0|0000:03:00\.0|/home/SelandiaNyx|"(DP-6|HDMI-A-1|eDP-1)"|(^|[^A-Za-z0-9_])(tokio::|std::)?fs::read(_to_string)?\(' 2>/dev/null || true; })
+    done < <({ printf '%s\0' "${prod_rs[@]}" | xargs -0 grep -lZE 'todo|unimplemented|pci-0000_00_02_0|pci-0000_03_00_0|0000:00:02\.0|0000:03:00\.0|/home/SelandiaNyx|"(DP-6|HDMI-A-1|eDP-1)"|(^|[^A-Za-z0-9_])(tokio::|std::)?fs::read(_to_string)?\(|(^|[^A-Za-z0-9_])(std::)?thread::spawn[[:space:]]*\(' 2>/dev/null || true; })
 
     local stub_hits=()
     local hardcode_hits=()
     local harness_notes=()
     local unbounded_io_hits=()
+    local thread_spawn_hits=()
     if (( ${#candidate_rs[@]} > 0 )) && command -v awk >/dev/null 2>&1; then
         local tag="" hit_file="" hit_line="" hit_text=""
         while IFS=$'\t' read -r tag hit_file hit_line hit_text; do
@@ -207,6 +209,7 @@ check_rust_production_guards() {
                 HARDCODE) hardcode_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
                 HARNESS_NOTE) harness_notes+=("${rel_hit}:${hit_line}") ;;
                 UNBOUNDED_IO) unbounded_io_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
+                THREAD_SPAWN) thread_spawn_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
             esac
         done < <(LC_ALL=C awk '
             function reset_file_state() {
@@ -429,6 +432,10 @@ check_rust_production_guards() {
                     code_no_str ~ /(^|[^A-Za-z0-9_])(tokio::|std::)?fs::read(_to_string)?\(/) {
                     printf "UNBOUNDED_IO\t%s\t%d\t%s\n", FILENAME, FNR, $0
                 }
+                if (!skip_unbounded_io &&
+                    code_no_str ~ /(^|[^A-Za-z0-9_])(std::)?thread::spawn[[:space:]]*\(/) {
+                    printf "THREAD_SPAWN\t%s\t%d\t%s\n", FILENAME, FNR, $0
+                }
                 if (code_with_str ~ /pci-0000_00_02_0|pci-0000_03_00_0|0000:00:02\.0|0000:03:00\.0|\/home\/SelandiaNyx|"(HDMI-A-1|eDP-1)"/) {
                     printf "HARDCODE\t%s\t%d\t%s\n", FILENAME, FNR, $0
                 } else if (code_with_str ~ /"DP-6"/) {
@@ -473,6 +480,19 @@ check_rust_production_guards() {
         local uio=""
         for uio in "${unbounded_io_hits[@]}"; do
             step_fail "Forbidden unbounded fs::read()/fs::read_to_string() in production Rust code: ${uio}"
+        done
+    fi
+
+    # Thread-Spawn Permanent Regression Gate:
+    # Forbid bare panicking `thread::spawn(` (incl. `std::thread::spawn(`) in non-test production
+    # code. Use `std::thread::Builder::new().name(...).spawn(...)` and handle the `Result` so
+    # OS thread exhaustion cannot abort the process.
+    if (( ${#thread_spawn_hits[@]} == 0 )); then
+        step_ok "Zero bare thread::spawn()/std::thread::spawn() calls in production Rust code (${bounded_io_count} files)"
+    else
+        local tsh=""
+        for tsh in "${thread_spawn_hits[@]}"; do
+            step_fail "Forbidden bare thread::spawn()/std::thread::spawn() in production Rust code: ${tsh}"
         done
     fi
 

@@ -31,6 +31,46 @@ use crate::domains::{
 };
 use crate::runtime::StudioRuntime;
 
+fn set_weak_label(w: &glib::WeakRef<gtk4::Label>, text: &str) {
+    if let Some(lbl) = w.upgrade() {
+        lbl.set_text(text);
+    }
+}
+
+/// Strip control chars and Unicode Bidi/invisible format markers, collapsing whitespace runs.
+fn sanitize_sysfs_display(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut last_space = true;
+    for ch in raw.chars() {
+        if count >= max_chars { break; }
+        if ch.is_whitespace() {
+            if !last_space {
+                out.push(' ');
+                count += 1;
+                last_space = true;
+            }
+        } else if !ch.is_control()
+            && !matches!(
+                ch,
+                '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+            )
+        {
+            out.push(ch);
+            count += 1;
+            last_space = false;
+        }
+    }
+    if out.ends_with(' ') { out.pop(); }
+    out
+}
+
+/// Accept only finite non-negative floats and normalize `-0.0` to `0.0`.
+fn finite_non_neg(v: f64) -> Option<f64> {
+    (v.is_finite() && v >= 0.0).then_some(if v == 0.0 { 0.0 } else { v })
+}
+
 fn format_eta(mins: u32, loc: UiLocale) -> String {
     let h = mins / 60;
     let m = mins % 60;
@@ -113,14 +153,17 @@ pub(in crate::domains::performance_gaming) fn build_power_endurance_card(
     let preset_seg = {
         let rt = runtime.clone();
         let cd = coord.clone();
-        let card_parent = card.clone();
-        let lbl_c = status_lbl.clone();
+        let card_w = card.downgrade();
+        let lbl_c = status_lbl.downgrade();
         let ref_slot = Rc::clone(&refresh_slot);
         let ro = runtime.read_only_mode;
         build_segmented(&preset_opts, PowerSavingPreset::Balanced, move |preset| {
             if ro {
                 return;
             }
+            let Some(card_parent) = card_w.upgrade() else {
+                return;
+            };
             let rt_ok = rt.clone();
             let cd_ok = cd.clone();
             let lbl_ok = lbl_c.clone();
@@ -146,7 +189,7 @@ pub(in crate::domains::performance_gaming) fn build_power_endurance_card(
                         },
                         move |res| match res {
                             Ok(Ok(_)) => {
-                                lbl_ok.set_text(tr(
+                                set_weak_label(&lbl_ok, tr(
                                     loc,
                                     "已写入并应用系统节能策略",
                                     "Power-saving policy written and applied",
@@ -160,23 +203,13 @@ pub(in crate::domains::performance_gaming) fn build_power_endurance_card(
                                 }
                             }
                             Ok(Err(err)) => {
-                                let msg = format_polkit_err(
-                                    &err,
-                                    "已取消授权",
-                                    "Authorization cancelled",
-                                    "应用失败",
-                                    "Apply failed",
-                                    loc,
+                                let msg = sanitize_sysfs_display(
+                                    &format_polkit_err(&err, "已取消授权", "Authorization cancelled", "应用失败", "Apply failed", loc),
+                                    200,
                                 );
-                                lbl_ok.set_text(&msg);
+                                set_weak_label(&lbl_ok, &msg);
                             }
-                            Err(_) => {
-                                lbl_ok.set_text(tr(
-                                    loc,
-                                    "后台任务异常中止",
-                                    "Background task aborted",
-                                ));
-                            }
+                            Err(_) => set_weak_label(&lbl_ok, tr(loc, "后台任务异常中止", "Background task aborted")),
                         },
                     );
                 },
@@ -204,11 +237,11 @@ pub(in crate::domains::performance_gaming) fn build_power_endurance_card(
     let do_refresh: Rc<dyn Fn()> = {
         let rt = runtime.clone();
         let cd = coord.clone();
-        let sum_l = summary_list.clone();
-        let det_l = details_list.clone();
-        let prof_row = profile_row.root.clone();
-        let prof_ctrl = profile_controls.clone();
-        let lbl_r = status_lbl.clone();
+        let sum_l = summary_list.downgrade();
+        let det_l = details_list.downgrade();
+        let prof_row = profile_row.root.downgrade();
+        let prof_ctrl = profile_controls.downgrade();
+        let lbl_r = status_lbl.downgrade();
         let slot_r = Rc::clone(&refresh_slot);
         let ro = runtime.read_only_mode;
         Rc::new(move || {
@@ -227,6 +260,11 @@ pub(in crate::domains::performance_gaming) fn build_power_endurance_card(
                     let Ok(snap): Result<PowerEnduranceSnapshot, _> = res else {
                         return;
                     };
+                    let (Some(sum_d), Some(det_d), Some(pr_d), Some(pc_d)) =
+                        (sum_d.upgrade(), det_d.upgrade(), pr_d.upgrade(), pc_d.upgrade())
+                    else {
+                        return;
+                    };
                     clear_box_children(&sum_d);
                     clear_box_children(&det_d);
                     clear_box_children(&pc_d);
@@ -234,6 +272,7 @@ pub(in crate::domains::performance_gaming) fn build_power_endurance_card(
                     // 1. Live power draw row
                     let watts_text = snap
                         .total_measured_watts
+                        .and_then(finite_non_neg)
                         .map_or_else(|| tr(loc, "暂不可用", "Unavailable").to_string(), |w| format!("{w:.1}W"));
                     let ac_text = match snap.ac_online {
                         Some(true) => tr(loc, "AC 外部供电", "AC Connected"),
@@ -254,9 +293,20 @@ pub(in crate::domains::performance_gaming) fn build_power_endurance_card(
                             .estimated_minutes
                             .map(|m| format_eta(m, loc))
                             .unwrap_or_else(|| tr(loc, "计算中", "Estimating").to_string());
-                        let title = format!("{} {}%", bat.name, bat.capacity_percent);
+                        let bat_name = sanitize_sysfs_display(&bat.name, 48);
+                        let bat_label = if bat_name.is_empty() {
+                            tr(loc, "电池", "Battery")
+                        } else {
+                            &bat_name
+                        };
+                        let cap = bat.capacity_percent.min(100);
+                        let title = format!("{bat_label} {cap}%");
                         let mut parts = vec![eta];
-                        if let Some(hp) = bat.health_percent {
+                        if let Some(hp) = bat
+                            .health_percent
+                            .and_then(finite_non_neg)
+                            .map(|v| v.clamp(0.0, 120.0))
+                        {
                             parts.push(match loc {
                                 UiLocale::ZhCn => format!("健康度 {hp:.0}%"),
                                 UiLocale::EnUs => format!("Health {hp:.0}%"),
@@ -296,7 +346,11 @@ pub(in crate::domains::performance_gaming) fn build_power_endurance_card(
                         pr_d.set_visible(true);
                         let current = snap.platform_profile.clone().unwrap_or_default();
                         for choice in &snap.platform_profile_choices {
-                            let btn = make_pill_button(choice, *choice == current);
+                            let display_choice = sanitize_sysfs_display(choice, 48);
+                            if display_choice.is_empty() {
+                                continue;
+                            }
+                            let btn = make_pill_button(&display_choice, *choice == current);
                             btn.add_css_class("nd-user-content");
                             btn.set_sensitive(!ro);
                             let ch = choice.clone();
@@ -305,6 +359,9 @@ pub(in crate::domains::performance_gaming) fn build_power_endurance_card(
                             let lbl_p = lbl_d.clone();
                             let slot_p = Rc::clone(&slot_d);
                             btn.connect_clicked(move |_| {
+                                if ro {
+                                    return;
+                                }
                                 let c = ch.clone();
                                 let lbl_cb = lbl_p.clone();
                                 let slot_cb = Rc::clone(&slot_p);
@@ -318,7 +375,7 @@ pub(in crate::domains::performance_gaming) fn build_power_endurance_card(
                                     },
                                     move |res| match res {
                                         Ok(Ok(())) => {
-                                            lbl_cb.set_text(tr(
+                                            set_weak_label(&lbl_cb, tr(
                                                 loc,
                                                 "已切换 ACPI 平台性能档位",
                                                 "ACPI platform profile updated",
@@ -332,23 +389,13 @@ pub(in crate::domains::performance_gaming) fn build_power_endurance_card(
                                             }
                                         }
                                         Ok(Err(err)) => {
-                                            let msg = format_polkit_err(
-                                                &err,
-                                                "已取消授权",
-                                                "Authorization cancelled",
-                                                "切换失败",
-                                                "Switch failed",
-                                                loc,
+                                            let msg = sanitize_sysfs_display(
+                                                &format_polkit_err(&err, "已取消授权", "Authorization cancelled", "切换失败", "Switch failed", loc),
+                                                200,
                                             );
-                                            lbl_cb.set_text(&msg);
+                                            set_weak_label(&lbl_cb, &msg);
                                         }
-                                        Err(_) => {
-                                            lbl_cb.set_text(tr(
-                                                loc,
-                                                "后台任务异常中止",
-                                                "Background task aborted",
-                                            ));
-                                        }
+                                        Err(_) => set_weak_label(&lbl_cb, tr(loc, "后台任务异常中止", "Background task aborted")),
                                     },
                                 );
                             });
@@ -373,13 +420,16 @@ pub(in crate::domains::performance_gaming) fn build_power_endurance_card(
                             snap.cpu_epp.as_deref(),
                         ),
                     ] {
+                        let sanitized = val
+                            .map(|v| sanitize_sysfs_display(v, 96))
+                            .filter(|s| !s.is_empty());
                         let r = build_list_row(
                             None,
                             label,
-                            Some(val.unwrap_or(tr(loc, "不支持", "Unavailable"))),
+                            Some(sanitized.as_deref().unwrap_or(tr(loc, "不支持", "Unavailable"))),
                             false,
                         );
-                        if val.is_some()
+                        if sanitized.is_some()
                             && let Some(sub) = &r.subtitle
                         {
                             sub.add_css_class("nd-user-content");
@@ -395,9 +445,20 @@ pub(in crate::domains::performance_gaming) fn build_power_endurance_card(
                     det_d.append(&build_list_row(None, tr(loc, "NMI 看门狗", "NMI Watchdog"), Some(nmi_txt), false).root);
 
                     for rail in &snap.power_rails {
-                        let w = format!("{:.2}W", rail.watts);
-                        let r = build_list_row(None, &rail.label, Some(&w), false);
-                        r.title.add_css_class("nd-user-content");
+                        let Some(watts) = finite_non_neg(rail.watts) else {
+                            continue;
+                        };
+                        let w = format!("{watts:.2}W");
+                        let raw_lbl = sanitize_sysfs_display(&rail.label, 64);
+                        let display_lbl = if raw_lbl.is_empty() {
+                            tr(loc, "功耗传感器", "Power Rail")
+                        } else {
+                            &raw_lbl
+                        };
+                        let r = build_list_row(None, display_lbl, Some(&w), false);
+                        if !raw_lbl.is_empty() {
+                            r.title.add_css_class("nd-user-content");
+                        }
                         det_d.append(&r.root);
                     }
                 },

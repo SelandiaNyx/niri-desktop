@@ -5,7 +5,8 @@
 //! - **Explicitly does NOT touch**: Tesseract OCR subprocess execution (`ocr_runner.rs`) or
 //!   GTK4 widgets (`list_rendering.rs`).
 //! - **Safety invariants**: Zero shell interpolation; URL launcher accepts strictly validated
-//!   `http://`/`https://` URLs and always places `--` immediately before the URL argument.
+//!   `http://`/`https://` URLs, passes `--` to `gio open`, and omits `--` on the `xdg-open`
+//!   fallback only when the URL does not start with `-`.
 
 use std::process::{Command, Stdio};
 
@@ -60,18 +61,23 @@ pub(crate) fn format_json_pretty(raw: &str) -> Option<String> {
     serde_json::to_string_pretty(&value).ok()
 }
 
-/// Build ordered detached URL open attempts (`gio open` first, falling back to `xdg-open`),
-/// always placing `--` immediately before `safe_url`.
-pub(crate) fn build_open_url_attempts(safe_url: &str) -> [(&'static str, Vec<String>); 2] {
-    [
-        ("gio", vec!["open".into(), "--".into(), safe_url.into()]),
-        ("xdg-open", vec!["--".into(), safe_url.into()]),
-    ]
+/// Build ordered detached URL open attempts (`gio open --` first, falling back to `xdg-open`).
+/// `gio` receives `--` before `safe_url`. Arch Linux `xdg-open` rejects `--` (and any argument
+/// starting with `-`) as an unexpected option, so the fallback omits `--` and is only emitted
+/// when `safe_url` does not start with `-`.
+pub(crate) fn build_open_url_attempts(safe_url: &str) -> Vec<(&'static str, Vec<String>)> {
+    let mut attempts = Vec::with_capacity(2);
+    attempts.push(("gio", vec!["open".into(), "--".into(), safe_url.into()]));
+    if !safe_url.starts_with('-') {
+        attempts.push(("xdg-open", vec![safe_url.into()]));
+    }
+    attempts
 }
 
 /// Launch a validated `http://` or `https://` URL detached via `gio open --` (falling back
-/// to `xdg-open --`) on a dedicated reaper thread so long-lived browsers never pin a GLib
-/// `GTask` thread-pool slot. Silently ignores any non-`http(s)` input.
+/// to `xdg-open` without `--`, since Arch Linux `xdg-open` rejects `--`) on a dedicated reaper
+/// thread so long-lived browsers never pin a GLib `GTask` thread-pool slot. Silently ignores any
+/// non-`http(s)` input.
 pub(crate) fn open_http_url_detached(raw_url: String) {
     let Some(safe_url) = extract_safe_http_url(&raw_url) else {
         return;

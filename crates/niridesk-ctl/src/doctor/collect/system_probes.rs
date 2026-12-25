@@ -63,10 +63,16 @@ const KEY_BINARIES: &[&str] = &[
 ];
 
 fn resolve_niri_config_path() -> Option<PathBuf> {
+    // Per XDG Base Directory Spec, relative paths must be ignored rather than passed to tools.
     env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|h| h.join(".config"))
+        })
         .map(|d| d.join("niri/config.kdl"))
 }
 
@@ -84,8 +90,9 @@ pub(super) async fn probe_niri_validate(ctx: &RedactionContext) -> (NiriValidate
         );
     };
     let (redacted_path, c) = redact_text(&cfg.display().to_string(), ctx);
-    redactions += c;
-    if !cfg.exists() {
+    redactions = redactions.saturating_add(c);
+    // `is_file()` follows symlinks (supporting symlinked `~/.config/niri`) while rejecting dirs/FIFOs.
+    if !cfg.is_file() {
         return (
             NiriValidateResult {
                 status: "config_missing".into(),
@@ -111,7 +118,7 @@ pub(super) async fn probe_niri_validate(ctx: &RedactionContext) -> (NiriValidate
     let result = match run_bounded_cmd("niri", &["validate", "-c", &cfg_str]).await {
         Ok((ok, raw)) => {
             let (clean, rc) = redact_text(&raw, ctx);
-            redactions += rc;
+            redactions = redactions.saturating_add(rc);
             NiriValidateResult {
                 status: if ok { "ok" } else { "invalid" }.into(),
                 config_path: redacted_path,
@@ -121,7 +128,7 @@ pub(super) async fn probe_niri_validate(ctx: &RedactionContext) -> (NiriValidate
         }
         Err(err) => {
             let (clean, rc) = redact_text(&err, ctx);
-            redactions += rc;
+            redactions = redactions.saturating_add(rc);
             NiriValidateResult {
                 status: "error".into(),
                 config_path: redacted_path,
@@ -196,7 +203,7 @@ pub(super) fn collect_env_audit(ctx: &RedactionContext) -> (DoctorEnvAudit, usiz
             && !val.is_empty()
         {
             let (clean, c) = redact_text(&val, ctx);
-            redactions += c;
+            redactions = redactions.saturating_add(c);
             vars.insert(key.to_string(), clean);
         }
     }
@@ -241,6 +248,14 @@ pub(super) async fn probe_journal_warnings(lines: usize, ctx: &RedactionContext)
         let mut cut = clean.len() - MAX_JOURNAL_BYTES;
         while cut < clean.len() && !clean.is_char_boundary(cut) {
             cut += 1;
+        }
+        // Prefer starting on a full line boundary so truncated output never splits
+        // timestamps or redaction markers (`<redacted-...>`).
+        if let Some(nl_rel) = clean[cut..].find('\n') {
+            let after_nl = cut + nl_rel + 1;
+            if after_nl < clean.len() {
+                cut = after_nl;
+            }
         }
         clean = clean[cut..].to_string();
     }

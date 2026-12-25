@@ -179,19 +179,29 @@ pub(crate) fn resolve_safe_home_dir() -> Option<PathBuf> {
     is_safe_file_search_root(&dir).then_some(dir)
 }
 
-/// Build ordered detached open attempts (`gio open` first, falling back to `xdg-open`),
-/// always placing `--` immediately before `path` so leading-dash filenames are never parsed as flags.
+/// Build ordered detached open attempts (`gio open --` first, falling back to `xdg-open`).
+/// `gio` receives `--` before `path`. Arch Linux `xdg-open` rejects `--` (and any argument
+/// starting with `-`) as an unexpected option, so the fallback omits `--` and prefixes relative
+/// leading-dash paths with `./` to preserve safety.
 pub(crate) fn build_open_path_attempts(path: &Path) -> [(&'static str, Vec<std::ffi::OsString>); 2] {
     let target = path.as_os_str().to_os_string();
+    let xdg_target = if target.as_encoded_bytes().starts_with(b"-") {
+        let mut prefixed = std::ffi::OsString::from("./");
+        prefixed.push(&target);
+        prefixed
+    } else {
+        target.clone()
+    };
     [
-        ("gio", vec!["open".into(), "--".into(), target.clone()]),
-        ("xdg-open", vec!["--".into(), target]),
+        ("gio", vec!["open".into(), "--".into(), target]),
+        ("xdg-open", vec![xdg_target]),
     ]
 }
 
-/// Open a file or directory detached via `gio open` (falling back to `xdg-open`) on a dedicated
+/// Open a file or directory detached via `gio open --` (falling back to `xdg-open`) on a dedicated
 /// reaper thread so long-lived handlers never pin a GLib `GTask` thread-pool slot. Uses direct
-/// `OsStr` argv, `--` separator, and `setsid()` session isolation with zero shell interpolation.
+/// `OsStr` argv (`--` for `gio`; leading-dash `./` guard without `--` for `xdg-open`), and
+/// `setsid()` session isolation with zero shell interpolation.
 pub(crate) fn open_path_detached(path: PathBuf) {
     let _ = std::thread::Builder::new()
         .name("niridesk-open-reap".to_string())
