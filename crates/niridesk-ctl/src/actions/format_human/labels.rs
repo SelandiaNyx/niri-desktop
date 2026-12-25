@@ -1,0 +1,184 @@
+//! Localized label and acknowledgment mapping helpers for `niridesk-ctl` human output.
+//!
+//! - **Owns**: `localize_surface_name`, `localize_preset_name`, `localize_ack_message`,
+//!   and `error_code_zh`.
+//! - **Does NOT own**: Response/event framing (`response.rs`, `events.rs`) or status lines
+//!   (`status.rs`).
+//! - **Copy invariant**: Rejects residual CJK in `en_US` ack strings and falls back to a safe
+//!   single-language message when `zh_CN` receives mixed-language or unrecognized text.
+//! - **Dependency boundary**: Zero GTK and zero `niridesk-sys` dependencies.
+
+use niridesk_design::find_preset;
+use niridesk_ipc::{DockEdge, ErrorCode, RailStyle, UiLocale};
+
+pub(super) fn localize_surface_name(surface: &str, locale: UiLocale) -> &'static str {
+    match (surface, locale) {
+        ("niridesk-omniray", UiLocale::ZhCn) => "Omni-Ray",
+        ("niridesk-ai", UiLocale::ZhCn) => "AI 侧栏",
+        ("niridesk-studio", UiLocale::ZhCn) => "Studio",
+        ("niridesk-notifications", UiLocale::ZhCn) => "通知中心",
+        ("niridesk-deck", UiLocale::ZhCn) => "快捷控制面板",
+        ("niridesk-island", UiLocale::ZhCn) => "灵动岛",
+        ("niridesk-power", UiLocale::ZhCn) => "电源菜单",
+        ("niridesk-osd", UiLocale::ZhCn) => "OSD",
+        ("niridesk-toast", UiLocale::ZhCn) => "通知横幅",
+        ("niridesk-rail", UiLocale::ZhCn) => "空间侧栏",
+        ("niridesk-rail-apps", UiLocale::ZhCn) => "应用坞悬浮岛",
+        ("niridesk-rail-center", UiLocale::ZhCn) => "时钟灵动岛",
+        ("niridesk-rail-telemetry", UiLocale::ZhCn) => "遥测与托盘岛",
+        ("niridesk-rail-end", UiLocale::ZhCn) => "快捷操作岛",
+        ("niridesk-polkit", UiLocale::ZhCn) => "Polkit 鉴权窗口",
+        ("niridesk-passkey", UiLocale::ZhCn) => "通行密钥验证窗口",
+        ("niridesk-wallpaper", UiLocale::ZhCn) => "桌面壁纸层",
+        (_, UiLocale::ZhCn) => "桌面浮层",
+        ("niridesk-omniray", UiLocale::EnUs) => "Omni-Ray",
+        ("niridesk-ai", UiLocale::EnUs) => "AI Drawer",
+        ("niridesk-studio", UiLocale::EnUs) => "Studio",
+        ("niridesk-notifications", UiLocale::EnUs) => "Notifications",
+        ("niridesk-deck", UiLocale::EnUs) => "Quick Deck",
+        ("niridesk-island", UiLocale::EnUs) => "Dynamic Island",
+        ("niridesk-power", UiLocale::EnUs) => "Power Menu",
+        ("niridesk-osd", UiLocale::EnUs) => "OSD",
+        ("niridesk-toast", UiLocale::EnUs) => "Notification Toast",
+        ("niridesk-rail", UiLocale::EnUs) => "Spatial Rail",
+        ("niridesk-rail-apps", UiLocale::EnUs) => "Rail Apps Island",
+        ("niridesk-rail-center", UiLocale::EnUs) => "Rail Center Island",
+        ("niridesk-rail-telemetry", UiLocale::EnUs) => "Rail Telemetry Island",
+        ("niridesk-rail-end", UiLocale::EnUs) => "Rail Actions Island",
+        ("niridesk-polkit", UiLocale::EnUs) => "Polkit Prompt",
+        ("niridesk-passkey", UiLocale::EnUs) => "Passkey Prompt",
+        ("niridesk-wallpaper", UiLocale::EnUs) => "Wallpaper Layer",
+        (_, UiLocale::EnUs) => "Shell Surface",
+    }
+}
+
+pub(super) fn localize_preset_name(preset_id: &str, locale: UiLocale) -> String {
+    if let Some(preset) = find_preset(preset_id) {
+        return preset.label(locale).to_string();
+    }
+    match locale {
+        UiLocale::ZhCn => "自定义主题".to_string(),
+        UiLocale::EnUs => preset_id.to_string(),
+    }
+}
+
+pub(super) fn localize_ack_message(raw: &str, locale: UiLocale) -> String {
+    let trimmed = raw.trim();
+    match locale {
+        UiLocale::EnUs => {
+            if niridesk_design::contains_cjk(trimmed) {
+                "Operation completed".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        }
+        UiLocale::ZhCn => {
+            match trimmed {
+                "clipboard cleared" => return "已清空剪贴板历史".to_string(),
+                "notifications cleared" => return "已清空全部通知".to_string(),
+                "wallpaper cycled" => return "已切换下一张壁纸".to_string(),
+                "wallpaper updated" => return "已应用新壁纸".to_string(),
+                "wallpaper display updated" => return "已重载壁纸显示参数".to_string(),
+                "session locked" | "session lock dispatched" => return "会话已锁定".to_string(),
+                "ocr captured" | "ocr_dispatched" => {
+                    return "已启动选区屏幕识字".to_string();
+                }
+                "screen_record_toggled" => return "已切换硬件屏幕录制状态".to_string(),
+                "notification rules reloaded" => return "已重载通知过滤规则".to_string(),
+                "power timers reloaded" => return "已重载空闲电源计时器".to_string(),
+                "performance policy reloaded" => return "已重载性能与游戏策略".to_string(),
+                _ => {}
+            }
+            if let Some(val) = trimmed.strip_prefix("dnd=") {
+                let on = val == "true";
+                return format!("勿扰模式：{}", if on { "已开启" } else { "已关闭" });
+            }
+            if let Some(val) = trimmed.strip_prefix("rail_edge=") {
+                let label = DockEdge::from_slug(val)
+                    .map(|e| e.label(UiLocale::ZhCn))
+                    .unwrap_or("左侧");
+                return format!("侧栏停靠位置：{label}");
+            }
+            if let Some(rest) = trimmed.strip_prefix("rail_style=") {
+                let mut parts = rest.split_whitespace();
+                let slug = parts.next().unwrap_or("");
+                let label = RailStyle::from_slug(slug)
+                    .map(|s| s.label(UiLocale::ZhCn))
+                    .unwrap_or("多段悬浮岛");
+                if let Some(telem) = parts.find_map(|tok| tok.strip_prefix("telemetry=")) {
+                    let state = if telem == "true" { "开启" } else { "关闭" };
+                    return format!("侧栏形态：{label}（遥测：{state}）");
+                }
+                return format!("侧栏形态：{label}");
+            }
+            if let Some(val) = trimmed.strip_prefix("locale=") {
+                return match UiLocale::from_code(val) {
+                    UiLocale::ZhCn => "界面语言：简体中文".to_string(),
+                    UiLocale::EnUs => "已切换为英文界面".to_string(),
+                };
+            }
+            if let Some(val) = trimmed.strip_prefix("audio_overamp=") {
+                let on = val == "true";
+                return format!("音量超幅上限：{}", if on { "150%" } else { "100%" });
+            }
+            if let Some(rest) = trimmed.strip_prefix("night_light=") {
+                let on = rest.starts_with("true");
+                return format!("护眼夜览：{}", if on { "已开启" } else { "已关闭" });
+            }
+            if let Some(val) = trimmed.strip_prefix("dark=") {
+                let is_dark = val == "true";
+                return format!("主题明暗：{}", if is_dark { "深色" } else { "浅色" });
+            }
+            if let Some(rest) = trimmed.strip_prefix("mode=") {
+                let slug = rest.split_whitespace().next().unwrap_or("");
+                return match slug {
+                    "focus" => "已切换至专注模式".to_string(),
+                    "gaming" => "已切换至游戏模式".to_string(),
+                    "presentation" => "已切换至演示模式".to_string(),
+                    "eco" => "已切换至省电模式".to_string(),
+                    "undo" => "已恢复先前桌面状态".to_string(),
+                    "none" => "当前没有可恢复的场景快照".to_string(),
+                    _ => "桌面场景模式已更新".to_string(),
+                };
+            }
+            if let Some(val) = trimmed.strip_prefix("recording_active=") {
+                let on = val == "true";
+                return format!("屏幕录制：{}", if on { "进行中" } else { "已停止" });
+            }
+            if let Some(val) = trimmed.strip_prefix("volume=") {
+                return format!("当前音量：{val}");
+            }
+            if let Some(val) = trimmed.strip_prefix("brightness=") {
+                return format!("屏幕亮度：{val}");
+            }
+            if let Some(val) = trimmed.strip_prefix("muted=") {
+                let on = val == "true";
+                return format!("音频静音：{}", if on { "已开启" } else { "已取消" });
+            }
+            if let Some(val) = trimmed.strip_prefix("mic_muted=") {
+                let on = val == "true";
+                return format!("麦克风静音：{}", if on { "已开启" } else { "已取消" });
+            }
+            if trimmed.starts_with("theme=") {
+                return "主题与外观配置已更新".to_string();
+            }
+            if trimmed.starts_with("media=") {
+                return "已发送媒体播放指令".to_string();
+            }
+            if niridesk_design::validate_single_language_copy(UiLocale::ZhCn, trimmed).is_ok() {
+                trimmed.to_string()
+            } else {
+                "操作已完成".to_string()
+            }
+        }
+    }
+}
+
+pub(super) const fn error_code_zh(code: ErrorCode) -> &'static str {
+    match code {
+        ErrorCode::InvalidArgument => "参数无效",
+        ErrorCode::UnsupportedOperation => "不支持该操作",
+        ErrorCode::SubsystemUnavailable => "子系统不可用",
+        ErrorCode::InternalError => "内部错误",
+    }
+}

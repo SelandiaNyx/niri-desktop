@@ -5,6 +5,17 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### 30-Worker Mega-Swarm Batch I63: Core Stage, Design, Capture, RGB & Ctl Splits (Round 4 — Sub-Wave I63, 1,510 Tests!)
+- **`niridesk-stage` `rail/telemetry_cells/`**: Split `telemetry_cells.rs` (`567` LoC) into 5 modules (`<= 328` LoC); rewrote `sanitize_telem_label` with whitespace-first collapsing, Bidi stripping, leading-space budget safety, and trailing space trim (+5 unit tests).
+- **`niridesk-design` `color_field/solver/`**: Split `solver.rs` (`563` LoC) into 5 modules (`<= 254` LoC) preserving OKLCH/WCAG AAA/APCA contrast shield math and ±12° ANSI corridor lock (+4 unit tests).
+- **`niridesk-capture` `overlay/canvas_render/`**: Split `canvas_render.rs` (`562` LoC) into 7 modules (`<= 187` LoC); added finite/positive guards across `frame.rs`, `annotating.rs`, `theme_helpers.rs`, `pills.rs`, and `handles.rs` before Cairo `scale()` and `rounded_rect_path()` (+4 unit tests).
+- **`niridesk-rgb` `probe/`**: Split `probe.rs` (`569` LoC) into 6 modules (`<= 210` LoC) preserving `read_sysfs_bytes_bounded` (no `O_NOFOLLOW`), whitespace-first Bidi sanitize, and added adjacent per-block `// SAFETY:` comments above all 3 metadata queries (+3 unit tests).
+- **`niridesk-rgb` `cli/parse/`**: Split `parse.rs` (`558` LoC) into 4 modules (`<= 258` LoC) preserving exact CLI parsing semantics and bounds (+3 unit tests).
+- **`niridesk-ctl` `actions/format_human/`**: Split `format_human.rs` (`569` LoC) into 6 modules (`<= 196` LoC) preserving zero-GTK/zero-`niridesk-sys` and single-language copy purity (+3 unit tests).
+- **Swarm & Independent Verification**: Authored concurrently in Round 4 Mega-Swarm (`gemini-helium-high`), audited by `i63-verifier` (`gemini-4-neon-xhigh`, all 3 findings — 2 MEDIUM, 1 LOW — fixed before final gates).
+- **Doc sync**: Updated `docs/FILE_MAP.md`, `HANDOVER.md`, `VALIDATION.md`, and `CHANGELOG.md`.
+- **Verified**: `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings, 7.26s), full 9-binary release build (2m 18s) + `./check.sh --config && ./check.sh --tests` exit 0 (`1,838` `.rs` / `1,506` prod / max `790` LoC / max prod `578` LoC / `228` `unsafe` 0 missing / **`SUITES=39 / 1,510 passed / 0 failed / 0 ignored`** / **8/8 `--self-test` green**). Isolated 240 Hz headless Chaos Monkey (**both modes green first try**): **`CAIRO_SOLO` `ACTUAL_MRC=0`** (`"passed": true`, 5/5 stages, `p50=161 us`, `p95=5,270 us`, `p99=13,724 us`, `max=19,235 us`, `rss_delta_kib=6,176`, `fd_delta=0`, `gtk_warnings=[]`, `SHELL_ISSUES=0`, `NIRI_ISSUES=0`) and **`VULKAN_FIRST` `ACTUAL_MRC=0`** (`"passed": true`, 5/5 stages, `p50=189 us`, `p95=4,890 us`, `p99=9,357 us`, `max=31,634 us`, `rss_delta_kib=1,256`, `fd_delta=0`, `gtk_warnings=[]`, `SHELL_ISSUES=0`, `NIRI_ISSUES=0`).
+
 ### 24-Worker Mega-Swarm Batch I62: `niridesk-studio` Remaining `>= 570` LoC Clearance (Round 3 Complete — 100% Prod `<= 578` LoC!)
 - **`niridesk-studio` `style/domain_widgets/`**: Split `domain_widgets.rs` (`663` LoC) into 6 modules (`<= 285` LoC); removed 3 extra blank separator lines (`15,109 B` exact byte parity vs pre-split) and added `\n\n\n` assertion (+3 unit tests).
 - **`niridesk-studio` `domains/audio_capture/`**: Shrunk `mod.rs` (`658 -> 48` LoC) into `shared_state.rs`, `row_helpers.rs`, `workspace.rs`, and `tests.rs`, keeping all 9 `register_card_in_subtab` registrations and `connect_destroy` teardown; downgraded `hero_badge` inside `shared.on_snapshot` (+2 unit tests).

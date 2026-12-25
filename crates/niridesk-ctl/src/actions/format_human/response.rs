@@ -1,0 +1,196 @@
+//! Human-readable formatting and terminal output routing for [`DaemonResponse`].
+//!
+//! - **Owns**: `format_response_human` and `print_response` (JSON vs. single-language human text,
+//!   routing `DaemonResponse::Error` to stderr).
+//! - **Does NOT own**: Label dictionaries (`labels.rs`), status helpers (`status.rs`), or event
+//!   stream/monkey suite formatting (`events.rs`).
+//! - **Copy invariant**: `StateSnapshot` honors `snap.locale`; other variants strictly follow the
+//!   caller-supplied `locale`.
+//! - **Dependency boundary**: Zero GTK and zero `niridesk-sys` dependencies.
+
+use std::time::Duration;
+
+use niridesk_ipc::{DaemonResponse, UiLocale};
+
+use crate::cli::OutputFormat;
+
+use super::labels::{
+    error_code_zh, localize_ack_message, localize_preset_name, localize_surface_name,
+};
+
+/// Format a [`DaemonResponse`] for terminal display strictly in `locale`.
+pub fn format_response_human(resp: &DaemonResponse, locale: UiLocale, rtt: Duration) -> String {
+    match resp {
+        DaemonResponse::Pong {
+            pid,
+            protocol_version,
+            ..
+        } => match locale {
+            UiLocale::ZhCn => format!(
+                "守护进程在线 PID={pid} 协议=v{protocol_version} 响应={:.3}ms",
+                rtt.as_secs_f64() * 1000.0
+            ),
+            UiLocale::EnUs => format!(
+                "Daemon online: PID={pid} protocol=v{protocol_version} rtt={:.3}ms",
+                rtt.as_secs_f64() * 1000.0
+            ),
+        },
+        DaemonResponse::Ack { message } => localize_ack_message(message, locale),
+        DaemonResponse::SurfaceState { surface, visible } => {
+            let name = localize_surface_name(surface, locale);
+            match locale {
+                UiLocale::ZhCn => {
+                    format!("{name}：{}", if *visible { "已打开" } else { "已关闭" })
+                }
+                UiLocale::EnUs => {
+                    format!("{name}: {}", if *visible { "open" } else { "closed" })
+                }
+            }
+        }
+        DaemonResponse::PerfState { mode, auto_enabled } => match locale {
+            UiLocale::ZhCn => format!(
+                "性能模式：{}，自动调度：{}，PipeWire 周期：{}",
+                mode.label(UiLocale::ZhCn),
+                if *auto_enabled { "开启" } else { "关闭" },
+                mode.pipewire_quantum()
+            ),
+            UiLocale::EnUs => format!(
+                "Performance: {} (auto={}, ppd={}, quantum={})",
+                mode.label(UiLocale::EnUs),
+                auto_enabled,
+                mode.ppd_profile(),
+                mode.pipewire_quantum()
+            ),
+        },
+        DaemonResponse::IdleState { inhibited } => match locale {
+            UiLocale::ZhCn => format!(
+                "保持唤醒：{}",
+                if *inhibited { "已开启" } else { "已关闭" }
+            ),
+            UiLocale::EnUs => format!(
+                "Idle inhibitor: {}",
+                if *inhibited { "enabled" } else { "disabled" }
+            ),
+        },
+        DaemonResponse::BarState { visible } => match locale {
+            UiLocale::ZhCn => format!(
+                "空间侧栏：{}",
+                if *visible { "常驻显示" } else { "自动隐藏" }
+            ),
+            UiLocale::EnUs => format!(
+                "Spatial Rail: {}",
+                if *visible { "visible" } else { "hidden" }
+            ),
+        },
+        DaemonResponse::StateSnapshot(snap) => {
+            let out_loc = snap.locale;
+            match out_loc {
+                UiLocale::ZhCn => {
+                    let open_labels: Vec<&str> = snap
+                        .open_surfaces
+                        .iter()
+                        .map(|s| localize_surface_name(s, UiLocale::ZhCn))
+                        .collect();
+                    let open_desc = if open_labels.is_empty() {
+                        "无".to_string()
+                    } else {
+                        open_labels.join("、")
+                    };
+                    format!(
+                        "NiriDesk 守护进程 PID={} 运行={}ms 侧栏={}（{}） 主题={}（{}） 性能={} 音量={}%{} 亮度={}% 勿扰={} 未读={} 录屏={} 托盘={} 窗口={} 活跃浮层={}",
+                        snap.daemon_pid,
+                        snap.uptime_ms,
+                        snap.rail_edge.label(UiLocale::ZhCn),
+                        if snap.rail_visible { "显示" } else { "隐藏" },
+                        localize_preset_name(&snap.active_theme_preset, UiLocale::ZhCn),
+                        if snap.dark_mode { "深色" } else { "浅色" },
+                        snap.perf_mode.label(UiLocale::ZhCn),
+                        snap.audio_volume_percent,
+                        if snap.audio_muted { "（静音）" } else { "" },
+                        snap.brightness_percent,
+                        if snap.dnd_enabled { "开启" } else { "关闭" },
+                        snap.unread_notifications,
+                        if snap.recording_active { "进行中" } else { "未开启" },
+                        snap.tray_item_count,
+                        snap.running_window_count,
+                        open_desc,
+                    )
+                }
+                UiLocale::EnUs => format!(
+                    "NiriDesk Shell PID={} uptime={}ms rail={}({}) locale={} theme={}({}) perf={}(auto={}) vol={}%{} bright={}% dnd={} unread={} recording={} tray={} windows={} surfaces={:?}",
+                    snap.daemon_pid,
+                    snap.uptime_ms,
+                    snap.rail_edge.label(UiLocale::EnUs),
+                    if snap.rail_visible { "visible" } else { "hidden" },
+                    snap.locale.as_code(),
+                    localize_preset_name(&snap.active_theme_preset, UiLocale::EnUs),
+                    if snap.dark_mode { "Dark" } else { "Light" },
+                    snap.perf_mode.label(UiLocale::EnUs),
+                    snap.perf_auto,
+                    snap.audio_volume_percent,
+                    if snap.audio_muted { " [muted]" } else { "" },
+                    snap.brightness_percent,
+                    snap.dnd_enabled,
+                    snap.unread_notifications,
+                    snap.recording_active,
+                    snap.tray_item_count,
+                    snap.running_window_count,
+                    snap.open_surfaces,
+                ),
+            }
+        }
+        DaemonResponse::MonkeyReport(rep) => match locale {
+            UiLocale::ZhCn => format!(
+                "健康探测：状态={} 内存={}KiB FD={} 组件数={} 延迟={}us 丢帧={} 告警数={}",
+                if rep.ok { "正常" } else { "异常" },
+                rep.rss_kib,
+                rep.open_fds,
+                rep.widget_count,
+                rep.last_dispatch_latency_us,
+                rep.dropped_frames,
+                rep.warnings.len()
+            ),
+            UiLocale::EnUs => format!(
+                "Health probe: ok={} rss={}KiB fds={} widgets={} latency={}us dropped_frames={} warnings={}",
+                rep.ok,
+                rep.rss_kib,
+                rep.open_fds,
+                rep.widget_count,
+                rep.last_dispatch_latency_us,
+                rep.dropped_frames,
+                rep.warnings.len()
+            ),
+        },
+        DaemonResponse::Subscribed => match locale {
+            UiLocale::ZhCn => "已订阅 IPC 事件流".to_string(),
+            UiLocale::EnUs => "Subscribed to IPC events".to_string(),
+        },
+        DaemonResponse::Error { code, message } => match locale {
+            UiLocale::ZhCn => format!(
+                "守护进程返回错误（代码={}): {}",
+                error_code_zh(*code),
+                localize_ack_message(message, UiLocale::ZhCn)
+            ),
+            UiLocale::EnUs => format!("Daemon error [{code:?}]: {message}"),
+        },
+    }
+}
+
+pub(in crate::actions) fn print_response(
+    resp: &DaemonResponse,
+    format: OutputFormat,
+    locale: UiLocale,
+    rtt: Duration,
+) {
+    if format == OutputFormat::Json {
+        if let Ok(json) = serde_json::to_string_pretty(resp) {
+            println!("{json}");
+        }
+        return;
+    }
+    if matches!(resp, DaemonResponse::Error { .. }) {
+        eprintln!("{}", format_response_human(resp, locale, rtt));
+    } else {
+        println!("{}", format_response_human(resp, locale, rtt));
+    }
+}
