@@ -1,0 +1,131 @@
+//! Static `Ctrl+K` jump-bar card specs for Domain 6 (`Performance & Gaming`).
+//!
+//! - **What this file owns**: Ordered `StaticCardSpec` entries for `StudioTab::PerformanceGaming`
+//!   (excluding Wave E convergence cards kept in `wave_e_convergence.rs` to preserve catalog order).
+//! - **Does NOT own**: Catalog assembly (`mod.rs`), ranking logic, or widget registration.
+//! - **Purity invariant**: Every `zh`/`en` title and subtitle must remain single-language pure.
+
+use niridesk_ipc::StudioTab;
+
+use super::super::model_and_search::StaticCardSpec;
+
+pub(super) const CARDS: &[StaticCardSpec] = &[
+    // Domain 6: Performance & Gaming
+    StaticCardSpec {
+        tab: StudioTab::PerformanceGaming,
+        card_id: "perf-modes",
+        zh: "四档性能模式、自动游戏识别与内核调度",
+        en: "4-Stage Performance Profiles, Auto-Gaming & Kernel Schedulers",
+        sub_zh: "切换节能、均衡、性能与游戏四档策略，查看 sched_ext 与 GameMode 状态",
+        sub_en: "Switch Eco, Balanced, Performance, and Gaming profiles with sched_ext and GameMode status",
+        kw: "performance eco balanced gaming auto scx gamemode 性能 节能 均衡 游戏 调度",
+    },
+    StaticCardSpec {
+        tab: StudioTab::PerformanceGaming,
+        card_id: "perf-scx-silicon",
+        zh: "sched_ext 内核调度器与 CPU 睿频调速",
+        en: "sched_ext Kernel Scheduler & CPU Silicon Control",
+        sub_zh: "切换 EEVDF 与 scx_lavd / scx_bpfland / scx_rusty / scx_flash 调度器，调节 CPU 调速器、EPP 与睿频",
+        sub_en: "Switch EEVDF and sched_ext (scx) BPF schedulers, CPU governor, EPP, and Turbo Boost",
+        kw: "sched_ext scx eevdf scx_lavd scx_bpfland scx_rusty scx_flash cpu governor epp turbo boost 内核调度 睿频 调速器 调度器",
+    },
+    StaticCardSpec {
+        tab: StudioTab::PerformanceGaming,
+        card_id: "perf-hwmon-matrix",
+        zh: "全系统 hwmon 温度与风扇转速矩阵",
+        en: "Full-System hwmon Thermal & Fan RPM Matrix",
+        sub_zh: "按处理器、显卡、存储与主板分类监控全机传感器温度与风扇 RPM 转速",
+        sub_en: "Monitor full-system hwmon temperatures and fan RPM sensors across CPU, GPU, storage, and motherboard",
+        kw: "hwmon temperature thermal fan rpm sensors cpu gpu nvme motherboard 温度 风扇 转速 传感器 散热",
+    },
+    StaticCardSpec {
+        tab: StudioTab::PerformanceGaming,
+        card_id: "perf-device-tree",
+        zh: "PCIe / IOMMU 与 USB 设备拓扑树及脱敏诊断",
+        en: "PCIe / IOMMU & USB Device Tree and Diagnostic Export",
+        sub_zh: "查看全机 PCIe 链路、内核驱动与 IOMMU 分组，检查 USB 速率并一键复制脱敏诊断报告",
+        sub_en: "Inspect PCIe link speeds, drivers, IOMMU groups, and USB speeds with one-click sanitized diagnostics",
+        kw: "pcie pci iommu vfio usb speed mbps driver lspci lsusb diagnostic report sanitize 设备树 拓扑 诊断报告 脱敏",
+    },
+    StaticCardSpec {
+        tab: StudioTab::PerformanceGaming,
+        card_id: "perf-wireless-battery",
+        zh: "无线外设电量中心",
+        en: "Wireless Device Batteries",
+        sub_zh: "汇总 UPower、内核 HID、BlueZ 蓝牙与 Razer 无线外设实时电量，并提供一键权限与协议开启",
+        sub_en: "Monitor live wireless mouse, keyboard, headset, and gamepad batteries across UPower, HID, BlueZ, and Razer with one-click fixes",
+        kw: "wireless battery mouse keyboard headset gamepad bluetooth bluez upower razer udev uaccess 无线外设 无线设备 电量 鼠标 键盘 耳机 手柄 蓝牙电量 权限",
+    },
+    StaticCardSpec {
+        tab: StudioTab::PerformanceGaming,
+        card_id: "perf-usb-power",
+        zh: "USB 外设防断连、充电上限与电源键策略",
+        en: "USB Anti-Autosuspend, Battery Limit & Power/Lid Policy",
+        sub_zh: "防止 USB 鼠标键盘与声卡自动休眠断连，设置笔记本充电上限并配置 logind 电源键与合盖动作",
+        sub_en: "Prevent USB peripheral autosuspend disconnects, set laptop battery charge limit, and configure logind power/lid actions",
+        kw: "usb autosuspend udev battery charge threshold limit power button lid logind USB防断连 防休眠 电池充电上限 合盖 电源键",
+    },
+    StaticCardSpec {
+        tab: StudioTab::PerformanceGaming,
+        card_id: "perf-mangohud",
+        zh: "MangoHud 游戏性能浮层四档预设",
+        en: "MangoHud 4-Preset Gaming HUD Overlay",
+        sub_zh: "一键切换极简帧率、横条基础信息、详细监控与完整信息四种 MangoHud 样式与角落位置",
+        sub_en: "Switch between Minimal FPS, Horizontal Bar, Detailed, and Full MangoHud presets and corner positions",
+        kw: "mangohud hud fps overlay minimal horizontal detailed full frametime 帧率 浮层 监控 极简 横条 详细 完整",
+    },
+    StaticCardSpec {
+        tab: StudioTab::PerformanceGaming,
+        card_id: "perf-cockpit",
+        zh: "处理器与显卡实时监控图表",
+        en: "Processor & GPU Live Telemetry Curves",
+        sub_zh: "实时查看 CPU 负载、温度频率及显卡显存占用、功耗与风扇转速",
+        sub_en: "Monitor live CPU load, clocks, and GPU VRAM usage, board power, and thermals",
+        kw: "cpu gpu processor graphics vram watts temp fan 处理器 显卡 显存 温度 功耗 风扇",
+    },
+    StaticCardSpec {
+        tab: StudioTab::PerformanceGaming,
+        card_id: "perf-net-disk-io",
+        zh: "网络吞吐与物理磁盘读写实时波形",
+        en: "Live Network & Physical Disk I/O Waveforms",
+        sub_zh: "实时采样活跃网卡收发速率、物理硬盘读写 MB/s 与 IOPS 波形及设备状态",
+        sub_en: "Stream real-time network RX/TX, physical disk read/write MB/s, and IOPS waveforms",
+        kw: "network disk io throughput waveform mb/s kb/s iops nvme nic rx tx packets 网络吞吐 磁盘读写 波形 网卡 硬盘 流量 速率",
+    },
+    StaticCardSpec {
+        tab: StudioTab::PerformanceGaming,
+        card_id: "perf-gpu-routing",
+        zh: "应用级显卡路由、CPU 绑核与启动配方",
+        en: "Per-App GPU Routing, CPU Affinity & Launch Recipes",
+        sub_zh: "为软件配置独显/核显策略、CPU 核心绑定、GameMode、MangoHud、强制 Wayland 与环境变量",
+        sub_en: "Assign dGPU/iGPU policy, CPU core pinning, GameMode, MangoHud, Force Wayland, and custom env recipes",
+        kw: "gpu routing dgpu igpu discrete integrated cpu affinity core pin p-core e-core ht smt taskset gamemode mangohud wayland proton env 独显 核显 显卡分配 核心绑定 绑核 P核 E核 超线程 启动配方 环境变量",
+    },
+    StaticCardSpec {
+        tab: StudioTab::PerformanceGaming,
+        card_id: "perf-app-profiles",
+        zh: "应用启动配方 (GameMode / MangoHud / Wayland)",
+        en: "Per-App Launch Profiles (GameMode / MangoHud / Wayland)",
+        sub_zh: "定制单个应用的 GameMode、MangoHud、强制 Wayland 与自定义环境变量启动配方",
+        sub_en: "Configure per-application GameMode, MangoHud, Force Wayland, and custom environment variables",
+        kw: "app launch profiles gamemode gamemoderun mangohud force wayland proton sdl electron custom env app_launch_profiles.json 启动配方 游戏模式 环境变量",
+    },
+    StaticCardSpec {
+        tab: StudioTab::PerformanceGaming,
+        card_id: "perf-processes",
+        zh: "实时进程、优先级、绑核与 GPU 任务管理器",
+        en: "Live Process, Priority, Affinity & GPU Task Manager",
+        sub_zh: "支持实时刷新、进程优先级调节、即时 CPU 绑核、暂停恢复、cgroup 详情与安全结束进程",
+        sub_en: "Live auto-refresh task manager with nice priority, CPU affinity, suspend/resume, cgroup inspection, and kill",
+        kw: "process task manager pid cpu ram kill terminate sigkill sigstop suspend resume nice renice priority affinity cgroup live 进程 任务管理器 内存 结束进程 优先级 绑核 暂停 恢复 实时刷新",
+    },
+    StaticCardSpec {
+        tab: StudioTab::PerformanceGaming,
+        card_id: "perf-power-timers",
+        zh: "空闲自动锁屏、息屏与休眠计时器",
+        en: "Idle Auto-Lock, Screen-Off & Suspend Power Timers",
+        sub_zh: "配置无操作自动锁定会话、关闭显示器背光与系统待机休眠时间",
+        sub_en: "Configure idle durations before locking session, turning off displays, and suspending",
+        kw: "power idle lock screen suspend sleep timer 电源 锁屏 息屏 休眠 待机",
+    },
+];

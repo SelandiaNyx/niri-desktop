@@ -1,0 +1,94 @@
+//! Static `Ctrl+K` jump-bar card specs for Domain 10 (`Configs & System Audit`).
+//!
+//! - **What this file owns**: Ordered `StaticCardSpec` entries for `StudioTab::ConfigsAudit`.
+//! - **Does NOT own**: Catalog assembly (`mod.rs`), ranking logic, or widget registration.
+//! - **Purity invariant**: Every `zh`/`en` title and subtitle must remain single-language pure.
+
+use niridesk_ipc::StudioTab;
+
+use super::super::model_and_search::StaticCardSpec;
+
+pub(super) const CARDS: &[StaticCardSpec] = &[
+    // Domain 10: Configs & System Audit
+    StaticCardSpec {
+        tab: StudioTab::ConfigsAudit,
+        card_id: "kernel-tunables",
+        zh: "内核参数、透明大页与 pacman 一键调优",
+        en: "Kernel Tunables, THP & Pacman Quick Controls",
+        sub_zh: "图形化切换透明大页按需模式、游戏内存映射预设与 pacman 并行下载",
+        sub_en: "Configure THP madvise mode, VM game mapping presets, and pacman parallel downloads via Polkit",
+        kw: "thp transparent hugepage madvise sysctl swappiness max_map_count pacman parallel downloads kernel tuning 透明大页 内核调优 内核参数 并行下载",
+    },
+    StaticCardSpec {
+        tab: StudioTab::ConfigsAudit,
+        card_id: "kernel-modules",
+        zh: "内核模块监控、开机自启与黑名单策略",
+        en: "Kernel Modules Inspector, Auto-Load & Blacklist",
+        sub_zh: "实时查看 /proc/modules 运行中模块，管理开机自动加载与安全模块黑名单独立规则",
+        sub_en: "Inspect live /proc/modules state and manage isolated boot auto-load and protected modprobe blacklist drop-ins",
+        kw: "kernel modules lsmod proc modules-load modprobe blacklist driver dropin 内核模块 模块 自启 黑名单 驱动",
+    },
+    StaticCardSpec {
+        tab: StudioTab::ConfigsAudit,
+        card_id: "configs-user-env",
+        zh: "用户会话环境变量",
+        en: "Session Environment Variables",
+        sub_zh: "通过 ~/.config/environment.d/61-niridesk-user-env.conf 独立管理会话环境变量与 Wayland 预设",
+        sub_en: "Manage isolated session environment variables (EDITOR, PROTON_ENABLE_WAYLAND, etc.) in 61-niridesk-user-env.conf",
+        kw: "env environment.d 61-niridesk-user-env editor proton electron wayland sdl qt 会话环境变量 环境变量 变量 预设",
+    },
+    StaticCardSpec {
+        tab: StudioTab::ConfigsAudit,
+        card_id: "configs-editor",
+        zh: "全系统配置文件编辑器、搜索、差异预览与撤销",
+        en: "Full-OS Config Editor, Search, Diff Preview & Undo",
+        sub_zh: "统一搜索并安全编辑 Niri、桌面应用与 /etc 系统配置，支持 Polkit 备份写入与一键撤销",
+        sub_en: "Search and safely edit Niri, desktop app, and /etc system configs with Polkit backups, diff preview, and undo",
+        kw: "kdl config editor etc sysctl tmpfiles udev diff preview validate undo backup polkit 配置 编辑器 系统配置 差异 校验 撤销",
+    },
+    StaticCardSpec {
+        tab: StudioTab::ConfigsAudit,
+        card_id: "system-audit",
+        zh: "七层系统健康诊断中心",
+        en: "7-Layer System Health Audit",
+        sub_zh: "一键全面体检合成器、显卡编解码、PipeWire、桌面门户、输入法、存储与安全",
+        sub_en: "Run a 7-layer diagnostic across compositor, GPU VA-API, PipeWire, portals, IME, ZRAM, and security",
+        kw: "audit health diagnostic check seven layer doctor bundle support export 诊断 体检 健康 检查 诊断包 脱敏 导出 排障",
+    },
+    StaticCardSpec {
+        tab: StudioTab::ConfigsAudit,
+        card_id: "pacnew-resolver",
+        zh: "Arch pacnew 与 pacsave 更新残留合并",
+        en: "Arch .pacnew & .pacsave Diff Resolver",
+        sub_zh: "扫描 /etc 下的 pacnew 与 pacsave 文件，对比差异并经 Polkit 备份应用或清理",
+        sub_en: "Scan /etc for .pacnew and .pacsave files, inspect unified diffs, and resolve safely via Polkit backups",
+        kw: "pacnew pacsave pacdiff merge diff etc pacman update resolve 更新残留 配置合并 差异 清理",
+    },
+    StaticCardSpec {
+        tab: StudioTab::ConfigsAudit,
+        card_id: "kdl-snapshots",
+        zh: "配置快照管理与恢复出厂默认设置",
+        en: "Config Snapshots & Transactional Factory Defaults",
+        sub_zh: "创建与恢复时间点配置快照，或在保留显示器与硬件参数前提下恢复出厂默认",
+        sub_en: "Create or restore config snapshots and run transactional factory reset preserving monitor guards",
+        kw: "snapshot backup restore rollback factory reset default 快照 备份 恢复 回滚 出厂设置",
+    },
+    StaticCardSpec {
+        tab: StudioTab::ConfigsAudit,
+        card_id: "config-backups-history",
+        zh: "单文件配置历史备份归档浏览",
+        en: "Config Backup History Archive",
+        sub_zh: "查看编辑器、内核调优、模块策略与 pacnew 处理前自动留存的历史备份文件",
+        sub_en: "Inspect and manage local .bak backups archived before config edits, tuning, and .pacnew actions",
+        kw: "config backups history bak archive preview delete 配置备份 历史备份 归档 预览",
+    },
+    StaticCardSpec {
+        tab: StudioTab::ConfigsAudit,
+        card_id: "configs-portable-bundle",
+        zh: "跨机便携迁移包与恢复",
+        en: "Portable Machine Migration Bundle",
+        sub_zh: "导出可移植配置的 tar.gz 迁移包，支持安全防穿越预览、KDL 语法校验与事务导入",
+        sub_en: "Export portable configs into a .tar.gz migration bundle with tar-slip-safe preview and KDL-validated import",
+        kw: "portable bundle migrate export import tar.gz backup migration 迁移包 导出 导入 跨机迁移 打包",
+    },
+];
