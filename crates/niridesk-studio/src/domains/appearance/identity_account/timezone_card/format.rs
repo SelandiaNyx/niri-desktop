@@ -1,0 +1,189 @@
+//! Pure formatting and fallback helpers for Card `"appearance-timezone"`.
+//!
+//! - **Owns**: Initial timezone default resolution (`resolve_timezone_defaults`), NTP badge
+//!   state mapping (`ntp_badge_spec`), `PolkitOutcome`, and dual-locale Polkit confirmation /
+//!   status message builders.
+//! - **Does NOT own**: GTK widget creation (`layout.rs`), async/signal wiring (`wiring.rs`), or
+//!   dual-clock preview formatting (`super::super::timezone_controls`).
+//! - **Fault-isolation & safety boundaries**: Pure, side-effect-free logic with no GTK runtime or
+//!   display-server dependency; keeps `zh_CN` and `en_US` strings strictly single-language.
+
+use niridesk_design::tr;
+use niridesk_ipc::UiLocale;
+
+use super::super::QUICK_TIMEZONES;
+use crate::domains::BadgeKind;
+
+/// Outcome bucket for privileged Polkit identity/NTP mutations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PolkitOutcome {
+    Applied,
+    Cancelled,
+    Failed,
+}
+
+/// Normalized badge tone and label text for NTP synchronization state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct NtpBadgeSpec {
+    pub(super) kind: BadgeKind,
+    pub(super) text: &'static str,
+}
+
+/// Status-label error flag paired with its localized user-facing message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct StatusFeedback {
+    pub(super) is_error: bool,
+    pub(super) message: &'static str,
+}
+
+/// Resolved startup values for OS timezone, sync toggle, bar clock timezone, and zone list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ResolvedTimezones {
+    pub(super) system_tz: String,
+    pub(super) sync_system_tz: bool,
+    pub(super) clock_tz: String,
+    pub(super) available_zones: Vec<String>,
+}
+
+/// Resolve initial timezone settings with safe fallbacks to `"UTC"` and `QUICK_TIMEZONES`.
+pub(super) fn resolve_timezone_defaults(
+    raw_sys_tz: &str,
+    sync_system_tz: bool,
+    raw_clock_tz: &str,
+    available: &[String],
+) -> ResolvedTimezones {
+    let system_tz = if !raw_sys_tz.trim().is_empty() {
+        raw_sys_tz.trim().to_string()
+    } else {
+        "UTC".to_string()
+    };
+    let clock_tz = if !raw_clock_tz.trim().is_empty() {
+        raw_clock_tz.trim().to_string()
+    } else {
+        system_tz.clone()
+    };
+    let available_zones = if available.is_empty() {
+        QUICK_TIMEZONES
+            .iter()
+            .map(|(z, _, _)| (*z).to_string())
+            .collect()
+    } else {
+        available.to_vec()
+    };
+    ResolvedTimezones {
+        system_tz,
+        sync_system_tz,
+        clock_tz,
+        available_zones,
+    }
+}
+
+/// Map probed `(ntp_enabled, ntp_synchronized)` flags to badge semantics and label copy.
+pub(super) fn ntp_badge_spec(
+    enabled: Option<bool>,
+    synced: Option<bool>,
+    loc: UiLocale,
+) -> NtpBadgeSpec {
+    match (enabled, synced) {
+        (Some(true), Some(true)) => NtpBadgeSpec {
+            kind: BadgeKind::Ok,
+            text: tr(loc, "已同步", "Synchronized"),
+        },
+        (Some(true), _) => NtpBadgeSpec {
+            kind: BadgeKind::Accent,
+            text: tr(loc, "已开启", "Enabled"),
+        },
+        (Some(false), _) => NtpBadgeSpec {
+            kind: BadgeKind::Neutral,
+            text: tr(loc, "已关闭", "Disabled"),
+        },
+        (None, _) => NtpBadgeSpec {
+            kind: BadgeKind::Warn,
+            text: tr(loc, "不可用", "Unavailable"),
+        },
+    }
+}
+
+/// Build status-line and toast feedback after toggling OS network time synchronization.
+pub(super) fn ntp_toggle_feedback(
+    outcome: PolkitOutcome,
+    effective: bool,
+    loc: UiLocale,
+) -> StatusFeedback {
+    match outcome {
+        PolkitOutcome::Applied => StatusFeedback {
+            is_error: false,
+            message: if effective {
+                tr(
+                    loc,
+                    "已开启系统网络自动校时。",
+                    "Enabled system network time synchronization.",
+                )
+            } else {
+                tr(
+                    loc,
+                    "已关闭系统网络自动校时。",
+                    "Disabled system network time synchronization.",
+                )
+            },
+        },
+        PolkitOutcome::Cancelled => StatusFeedback {
+            is_error: false,
+            message: tr(
+                loc,
+                "已取消管理员鉴权，网络校时设置保持不变。",
+                "Polkit authorization cancelled; network time sync unchanged.",
+            ),
+        },
+        PolkitOutcome::Failed => StatusFeedback {
+            is_error: true,
+            message: tr(
+                loc,
+                "切换网络自动校时失败，请检查系统时间服务状态。",
+                "Failed updating network time synchronization setting.",
+            ),
+        },
+    }
+}
+
+/// Build the localized confirmation body for changing the system hostname.
+pub(super) fn hostname_confirm_body(clean: &str, loc: UiLocale) -> String {
+    match loc {
+        UiLocale::ZhCn => {
+            format!("即将通过系统鉴权将本机主机名更改为 “{clean}”。是否继续？")
+        }
+        UiLocale::EnUs => {
+            format!("Change system hostname to \"{clean}\" via Polkit authentication?")
+        }
+    }
+}
+
+/// Build status-line and toast feedback after applying a new system hostname.
+pub(super) fn hostname_apply_feedback(outcome: PolkitOutcome, loc: UiLocale) -> StatusFeedback {
+    match outcome {
+        PolkitOutcome::Applied => StatusFeedback {
+            is_error: false,
+            message: tr(
+                loc,
+                "系统主机名已更新生效。",
+                "System hostname updated.",
+            ),
+        },
+        PolkitOutcome::Cancelled => StatusFeedback {
+            is_error: false,
+            message: tr(
+                loc,
+                "已取消管理员鉴权，系统主机名保持不变。",
+                "Polkit authorization cancelled; hostname unchanged.",
+            ),
+        },
+        PolkitOutcome::Failed => StatusFeedback {
+            is_error: true,
+            message: tr(
+                loc,
+                "更改系统主机名失败，请检查系统服务或权限设置。",
+                "Failed updating system hostname.",
+            ),
+        },
+    }
+}

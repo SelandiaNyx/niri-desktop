@@ -96,7 +96,7 @@ check_rust_production_guards() {
     fi
 
     # Rule 3 Permanent Regression Gate:
-    # Keep every non-test production Rust module under `crates/*/src` at or below 600 lines.
+    # Keep every non-test production Rust module under `crates/*/src` at or below 500 lines.
     local max_prod_lines=0
     local oversize_prod_rs=()
     if command -v awk >/dev/null 2>&1; then
@@ -104,13 +104,13 @@ check_rust_production_guards() {
         while IFS=$'\t' read -r pc_tag pc_count pc_file; do
             case "${pc_tag}" in
                 MAX) max_prod_lines="${pc_count}" ;;
-                OVER) oversize_prod_rs+=("${pc_file#"${root}/"} (${pc_count} > 600)") ;;
+                OVER) oversize_prod_rs+=("${pc_file#"${root}/"} (${pc_count} > 500)") ;;
             esac
         done < <(LC_ALL=C awk '
             FNR == 1 {
                 if (prev_file != "") {
                     if (prev_n > max_n) max_n = prev_n
-                    if (prev_n > 600) printf "OVER\t%d\t%s\n", prev_n, prev_file
+                    if (prev_n > 500) printf "OVER\t%d\t%s\n", prev_n, prev_file
                 }
                 prev_file = FILENAME
                 prev_n = 0
@@ -119,18 +119,18 @@ check_rust_production_guards() {
             END {
                 if (prev_file != "") {
                     if (prev_n > max_n) max_n = prev_n
-                    if (prev_n > 600) printf "OVER\t%d\t%s\n", prev_n, prev_file
+                    if (prev_n > 500) printf "OVER\t%d\t%s\n", prev_n, prev_file
                 }
                 printf "MAX\t%d\t\n", max_n
             }
         ' "${prod_rs[@]}")
     fi
     if (( ${#oversize_prod_rs[@]} == 0 )); then
-        step_ok "Zero production Rust files exceeding 600-line ceiling under crates/*/src (${#prod_rs[@]} files, max ${max_prod_lines} LoC)"
+        step_ok "Zero production Rust files exceeding 500-line ceiling under crates/*/src (${#prod_rs[@]} files, max ${max_prod_lines} LoC)"
     else
         local pov
         for pov in "${oversize_prod_rs[@]}"; do
-            step_fail "Production Rust file exceeds 600-line modularization ceiling: ${pov}"
+            step_fail "Production Rust file exceeds 500-line modularization ceiling: ${pov}"
         done
     fi
 
