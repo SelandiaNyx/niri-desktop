@@ -300,7 +300,7 @@
         let header_icon = hdr_kids[0].clone().downcast::<gtk4::Image>().unwrap();
         let header_badge = hdr_kids[1].clone().downcast::<gtk4::Label>().unwrap();
         let summary_lbl = hdr_kids[2].clone().downcast::<gtk4::Label>().unwrap();
-        let toggle_btn = hdr_kids[3].clone().downcast::<gtk4::Button>().unwrap();
+        let toggle_btn = hdr_kids[4].clone().downcast::<gtk4::Button>().unwrap();
 
         let items_state = Rc::new(RefCell::new(vec![
             evaluate_aur_helper_check(&sample_aur(Some("paru")), UiLocale::ZhCn),

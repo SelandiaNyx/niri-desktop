@@ -5,6 +5,18 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### 24-Worker Mega-Swarm Batch I53: Studio Quick Tiles, Repo Inventory, App Popover, Notif Rules, Output Assignment & Window Composer (Track 3 / Track 4 — Sub-Wave I53)
+- **`niridesk-studio` `home_dashboard/quick_tiles/controls_card/`**: Split `controls_card.rs` (`661` LoC) into 6 modules (`<= 326` LoC) preserving UI Design Freeze and pure `zh_CN`/`en_US` copy (+2 unit tests).
+- **`niridesk-studio` `packages_security/repo_upgrade/inventory_card/`**: Split `inventory_card.rs` (`640` LoC) into 5 modules (`<= 321` LoC); fixed `sanitize_display_text` ellipsis slot reservation so truncated output never exceeds `max_chars` (with `("AB", 1) == "…"` assertion) (+2 unit tests).
+- **`niridesk-studio` `packages_security/installed_autostart/app_popover/`**: Split `app_popover.rs` (`639` LoC) into 6 modules (`<= 338` LoC); fixed `gpu_section.rs` to track `committed_gpu` separately from optimistic state, roll back to `committed_gpu.get()` on failure, and suppress stale `Ok(())` toasts (+2 unit tests).
+- **`niridesk-studio` `notifications_keybinds/notif_rules/rules_list/`**: Split `rules_list.rs` (`639` LoC) into 5 modules (`<= 300` LoC) (+2 unit tests).
+- **`niridesk-studio` `wallpapers/output_policies/assignment_card/`**: Split `assignment_card.rs` (`638` LoC) into 6 modules (`<= 325` LoC); moved `save_outputs_state` disk write onto `tokio::task::spawn_blocking` via `lock_owned().await` (+2 unit tests).
+- **`niridesk-studio` `notifications_keybinds/window_rules_ui/composer_ui/`**: Split `composer_ui.rs` (`637` LoC) into 6 modules (`<= 299` LoC) (+2 unit tests).
+- **Pre-existing test fix**: Updated `home_dashboard/onboarding_strip/tests.rs:303` (`hdr_kids[3]` -> `hdr_kids[4]` after `welcome_btn` insertion) so `onboarding_strip` passes 3/3.
+- **Swarm & Independent Verification**: Authored concurrently in the 24-worker Mega-Swarm (`gemini-helium-high`), audited by `i53-verifier` (`gemini-4-neon-xhigh`, all 3 exact findings fixed before final gates).
+- **Doc sync**: Updated `docs/FILE_MAP.md`, `HANDOVER.md`, `VALIDATION.md`, and `CHANGELOG.md`.
+- **Verified**: `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings, 2.20s), `cargo test -p niridesk-studio --lib --offline` (196/196 passed), full 9-binary release build + `./check.sh --config && ./check.sh --tests` exit 0 (`1,582` `.rs` / `1,299` prod / max `790` LoC / `187` `unsafe` 0 missing / **`SUITES=39 / 1,339 passed / 0 failed / 0 ignored`** / **8/8 `--self-test` green** incl. `niridesk-studio` `max_domain_min_w=706`, `widgets=23193`, `zh/en=11778`, `jump_cards_audited=111`, `css_validated=152`, `fast_init_ms=5`).
+
 ### 24-Worker Mega-Swarm Batch I52: Sys SMART/Keybinds/Affinity, Greeter Chrome, RGB Hidraw & Capture Theme (Track 3 / Track 4 — Sub-Wave I52)
 - **`niridesk-sys` `timers_smart/smart_nvme/` (+ `timers_smart/mod.rs`)**: Split `smart_nvme.rs` (`596` LoC) into 5 modules (`<= 330` LoC), removed 3 dead unbounded helpers from `timers_smart/mod.rs`, applied bounded sysfs reads, `--` + `env_clear()` `smartctl`, integer temp bounds, saturating wear/spare math, whitespace-first Bidi sanitization, and moved `.take(MAX_HWMON_DIRS)` after `.filter_map` (+2 unit tests).
 - **`niridesk-sys` `system_identity/keybinds_codec/`**: Split `keybinds_codec.rs` (`595` LoC) into 6 modules (`<= 299` LoC), fixed UTF-8 escape scanning, nested comments, bounded multi-hash raw strings, prop/block comment spoofing (`/` terminator), silent `MAX_COMMAND_ARGS` truncation, and whitespace-first Bidi title sanitization (+2 unit tests).
