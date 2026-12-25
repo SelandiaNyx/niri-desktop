@@ -5,6 +5,16 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Round 5 Finale — Batch I72: `niridesk-studio` Part 2 Splits — 30/30 Round 5 Complete, Max Prod `540` LoC (`2,075` `.rs` / `1,747` Tests!)
+- **`niridesk-studio` `domains/network_remote/`**: Split `mod.rs` (`547 -> 133` LoC) into `subtabs.rs` (`149`), `sync_hooks.rs` (`214`), and `tests.rs` (`336`); introduced private `ConfirmDialogCopy` struct in `sync_hooks.rs` to satisfy `clippy::too-many-arguments`.
+- **`niridesk-studio` `domains/notifications_keybinds/notif_rules/history_card/`**: Split `history_card.rs` (`546` LoC) into 5 modules (`<= 304` LoC, `mod.rs` `96` LoC).
+- **`niridesk-studio` `domains/appearance/fonts_sync/fonts_card/`**: Split `fonts_card.rs` (`546` LoC) into 6 modules (`<= 328` LoC, `mod.rs` `139` LoC); fixed Bidi/control whitespace expectation in `fonts_card/tests.rs:26`.
+- **`niridesk-studio` `domains/storage_services/zram_maint/card/`**: Split `card.rs` (`543` LoC) into 6 modules (`<= 283` LoC, `mod.rs` `145` LoC).
+- **`niridesk-studio` `window/ctrl_k_jump/`**: Split `ctrl_k_jump.rs` (`536` LoC) into 6 modules (`<= 261` LoC, `mod.rs` `109` LoC).
+- **`niridesk-studio` `domains/packages_security/firewall_ports/ports_card/`**: Split `ports_card.rs` (`533` LoC) into 5 modules (`<= 293` LoC, `mod.rs` `145` LoC).
+- **Doc sync**: Updated `docs/FILE_MAP.md`, `HANDOVER.md`, `VALIDATION.md`, and `CHANGELOG.md`.
+- **Verified**: `cargo clippy -p niridesk-studio --all-targets --offline -- -D warnings` (0 warnings, 2.42s), `cargo test -p niridesk-studio --offline` (344/344), `cargo build --release -p niridesk-studio --bins --offline`, `./check.sh --config && ./check.sh --tests` exit 0 (`2,075` `.rs` / `1,682` prod / max `790` LoC / **max prod `540` LoC** / `250` `unsafe` 0 missing / **`SUITES=39 / 1,747 passed / 0 failed / 0 ignored`** / **8/8 `--self-test` green** incl. `niridesk-studio` `max_domain_min_w=706`, `widgets=23100`, `zh/en=11759`, `jump_cards_audited=111`, `css_validated=152`, `fast_init_ms=5`). Studio-only split (`niridesk-shell`/`stage`/`ipc`/`design`/`wayland` untouched; Chaos Monkey last verified green on I70 `85c65d2`).
+
 ### Round 5 Batch I71: `niridesk-studio` Part 1 Splits — Max Prod Drops `578 → 547` LoC (`2,049` `.rs` / `1,720` Tests!)
 - **`niridesk-studio` `domains/audio_capture/capture_record/wiring/`**: Split `wiring.rs` (`578` LoC) into 7 modules (`<= 237` LoC, `mod.rs` `51` LoC).
 - **`niridesk-studio` `domains/display_input/apps_peripherals/rgb_card/ene_section/`**: Split `ene_section.rs` (`553` LoC) into 5 modules (`<= 340` LoC, `mod.rs` `123` LoC); fixed two non-`Copy` `SemanticRoles` borrow sites and scoped zh_CN single-language test assertion in `ene_section/tests.rs` to static localized wrappers (`PermissionDenied` clean path + non-payload variants).
