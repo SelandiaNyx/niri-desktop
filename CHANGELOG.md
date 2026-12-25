@@ -5,6 +5,17 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### 30-Worker Mega-Swarm Batch I65: `niridesk-sys` Hardware, Audio, DB, KDL, Regex & Process Splits (Round 4 — Sub-Wave I65, 1,554 Tests!)
+- **`niridesk-sys` `hardware/gpu_telemetry/`**: Split `gpu_telemetry.rs` (`565` LoC) into 6 modules (`<= 221` LoC), preserving all 6 `// SAFETY:` proofs in `xe_ioctl.rs`, upstream D3cold `runtime_status != "suspended"` guard, bounded `nvidia-smi` fallback, and no `O_NOFOLLOW` on `/sys/*` or `/proc/*`.
+- **`niridesk-sys` `audio/controller/`**: Split `controller.rs` (`560` LoC) into 5 modules (`<= 224` LoC), preserving `libpulse` FFI ordering, `pw-metadata` bounds, epoch coalescing/join teardown, and tightening 5 internal `AudioController` fields back to private.
+- **`niridesk-sys` `db/clipboard_repo/`**: Split `clipboard_repo.rs` (`559` LoC) into 5 modules (`<= 263` LoC), preserving all 5 `BEGIN IMMEDIATE` WAL tx paths and `0o600` external BLOB staging (latent `pinned_count >= max` logged for Round 5).
+- **`niridesk-sys` `system_ops/kdl_and_prefs/input_kdl/`**: Split `input_kdl.rs` (`558` LoC) into 5 modules (`<= 242` LoC) with verbatim parity across `save_validated`, quote-aware comment/brace scanning, and default cursor invariants.
+- **`niridesk-sys` `system_ops/notification_rules/regex_vm/`**: Split `regex_vm.rs` (`557` LoC) into 4 modules (`<= 283` LoC), preserving `MAX_REGEX_DEPTH=64`, `MAX_REGEX_STEPS=65_536`, zero-width repetition guards, and tightening `MAX_REGEX_*`/`RegexFlags`/`RegexAst` back to private.
+- **`niridesk-sys` `process_ctrl/`**: Split `process_ctrl.rs` (`555` LoC) into 4 modules (`<= 218` LoC), preserving all 5 `// SAFETY:` proofs, `pid <= 1`/cross-UID/self-PID guards, and no `O_NOFOLLOW` on `/proc/*`.
+- **Swarm & Independent Verification**: Authored concurrently in Round 4 Mega-Swarm (`gemini-helium-high`), audited by `i65-verifier` (`gemini-4-neon-xhigh`, APPROVE — 0 HIGH, 0 MEDIUM; both optional LOW visibility-tightening nits applied).
+- **Doc sync**: Updated `docs/FILE_MAP.md`, `HANDOVER.md`, `VALIDATION.md`, and `CHANGELOG.md`.
+- **Verified**: `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings, 17.03s), full 9-binary release build (2m 19s) + `./check.sh --config && ./check.sh --tests` exit 0 (`1,887` `.rs` / `1,544` prod / max `790` LoC / max prod `578` LoC / `228` `unsafe` 0 missing / **`SUITES=39 / 1,554 passed / 0 failed / 0 ignored`** / **8/8 `--self-test` green** incl. `niridesk-studio` `max_domain_min_w=706`, `widgets=23116`, `zh/en=11778`, `jump_cards_audited=111`, `css_validated=152`, `fast_init_ms=1`). Backend-only split (`niridesk-shell` behavior unchanged; Chaos Monkey last verified green on I64 `b3b0a79`).
+
 ### 30-Worker Mega-Swarm Batch I64: `niridesk-shell` Surface & Lifecycle Splits (Round 4 — Sub-Wave I64, 1,533 Tests!)
 - **`niridesk-shell` `surfaces/omniray/list_rendering/preview_items_tools/`**: Split `preview_items_tools.rs` (`567` LoC) into 5 modules (`<= 255` LoC), preserving exact `render_preview_pane` signature, widget append order, `.nd-user-content` placement, and single-language `tr()` copy across all 8 inline tools.
 - **`niridesk-shell` `surfaces/dynamic_island/view_build/`**: Split `view_build.rs` (`566` LoC) into 7 modules (`<= 229` LoC), keeping `WeakRef`/`Rc::downgrade` cycle elimination across window/scrubber/debounce timers, hover/pin promotion, and capture-phase shortcuts.
