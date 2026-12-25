@@ -16,7 +16,11 @@ use niridesk_sys::{
 use super::super::shared::{
     AppControlShared, DomainSyncHooks, spawn_terminal_command_with_refresh,
 };
-use super::helpers::{format_candidate_repo_chip, format_severity_pill};
+use super::helpers::{
+    MAX_ERROR_TOAST_CHARS, MAX_PKG_DESC_CHARS, MAX_PKG_NAME_CHARS, format_candidate_repo_chip,
+    format_migrate_confirm_copy, format_package_version_meta, format_replacement_reason,
+    format_severity_pill, sanitize_migration_display_text,
+};
 use crate::domains::{
     DomainCoordinator, confirm_destructive, configure_ellipsize, make_pill_button, safe_icon,
     set_pointer,
@@ -55,12 +59,13 @@ pub(super) fn build_migration_row(
     left.set_size_request(200, -1);
 
     let left_top = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let pkg_lbl = gtk4::Label::new(Some(&item.name));
+    let safe_pkg_name = sanitize_migration_display_text(&item.name, MAX_PKG_NAME_CHARS);
+    let pkg_lbl = gtk4::Label::new(Some(&safe_pkg_name));
     pkg_lbl.add_css_class("nd-row-title");
     pkg_lbl.add_css_class("nd-tabular");
     pkg_lbl.add_css_class("nd-user-content");
     pkg_lbl.set_halign(gtk4::Align::Start);
-    pkg_lbl.set_tooltip_text(Some(&item.name));
+    pkg_lbl.set_tooltip_text(Some(&safe_pkg_name));
     configure_ellipsize(&pkg_lbl, 26);
 
     let (sev_txt, sev_cls) = format_severity_pill(&item.status, loc);
@@ -73,12 +78,7 @@ pub(super) fn build_migration_row(
     left_top.append(&sev_badge);
     left.append(&left_top);
 
-    let mut meta_txt = item.installed_version.clone();
-    if let Some(ref aur_v) = item.aur_version
-        && aur_v != &item.installed_version
-    {
-        meta_txt.push_str(&format!(" -> {aur_v}"));
-    }
+    let meta_txt = format_package_version_meta(&item.installed_version, item.aur_version.as_deref());
     let ver_lbl = gtk4::Label::new(Some(&meta_txt));
     ver_lbl.add_css_class("nd-caption");
     ver_lbl.add_css_class("nd-tabular");
@@ -87,8 +87,9 @@ pub(super) fn build_migration_row(
     configure_ellipsize(&ver_lbl, 34);
     left.append(&ver_lbl);
 
-    if !item.installed_desc.is_empty() {
-        let desc_lbl = gtk4::Label::new(Some(&item.installed_desc));
+    let safe_desc = sanitize_migration_display_text(&item.installed_desc, MAX_PKG_DESC_CHARS);
+    if !safe_desc.is_empty() {
+        let desc_lbl = gtk4::Label::new(Some(&safe_desc));
         desc_lbl.add_css_class("nd-caption");
         desc_lbl.add_css_class("nd-user-content");
         desc_lbl.set_halign(gtk4::Align::Start);
@@ -163,18 +164,7 @@ pub(super) fn build_migration_row(
                 }
                 chip_w.set_text(&chip_txt);
 
-                let reason = if loc.is_zh() {
-                    &cand.match_reason_zh
-                } else {
-                    &cand.match_reason_en
-                };
-                let full_reason = match cand.maintainer.as_deref() {
-                    Some(m) if !m.is_empty() => match loc {
-                        UiLocale::ZhCn => format!("维护者：{m} · {reason}"),
-                        UiLocale::EnUs => format!("Maintainer: {m} · {reason}"),
-                    },
-                    _ => reason.clone(),
-                };
+                let full_reason = format_replacement_reason(cand, loc);
                 reas_w.set_text(&full_reason);
                 reas_w.set_tooltip_text(Some(&full_reason));
             }
@@ -182,17 +172,23 @@ pub(super) fn build_migration_row(
 
         if item.replacements.len() == 1 {
             let cand = &item.replacements[0];
-            let cand_lbl = gtk4::Label::new(Some(&cand.name));
+            let safe_cand_name = sanitize_migration_display_text(&cand.name, MAX_PKG_NAME_CHARS);
+            let cand_lbl = gtk4::Label::new(Some(&safe_cand_name));
             cand_lbl.add_css_class("nd-row-title");
             cand_lbl.add_css_class("nd-tabular");
             cand_lbl.add_css_class("nd-user-content");
             cand_lbl.set_halign(gtk4::Align::Start);
-            cand_lbl.set_tooltip_text(Some(&cand.name));
+            cand_lbl.set_tooltip_text(Some(&safe_cand_name));
             configure_ellipsize(&cand_lbl, 26);
             right_top.append(&cand_lbl);
         } else {
-            let names: Vec<&str> = item.replacements.iter().map(|c| c.name.as_str()).collect();
-            let model = gtk4::StringList::new(&names);
+            let names: Vec<String> = item
+                .replacements
+                .iter()
+                .map(|c| sanitize_migration_display_text(&c.name, MAX_PKG_NAME_CHARS))
+                .collect();
+            let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            let model = gtk4::StringList::new(&name_refs);
             let dd = gtk4::DropDown::builder()
                 .model(&model)
                 .selected(0)
@@ -274,32 +270,18 @@ pub(super) fn build_migration_row(
                 let cmd_res =
                     build_terminal_migrate_package_command(&old_pkg, &new_pkg, new_is_aur);
                 if let Err(ref err) = cmd_res {
+                    let safe_err =
+                        sanitize_migration_display_text(&err.to_string(), MAX_ERROR_TOAST_CHARS);
                     let msg = match loc {
-                        UiLocale::ZhCn => format!("无法构建迁移命令：{err}"),
-                        UiLocale::EnUs => format!("Cannot build migration command: {err}"),
+                        UiLocale::ZhCn => format!("无法构建迁移命令：{safe_err}"),
+                        UiLocale::EnUs => format!("Cannot build migration command: {safe_err}"),
                     };
                     coord_c.toast(&msg);
                     return;
                 }
 
-                let heading = match loc {
-                    UiLocale::ZhCn => format!("在终端迁移 {old_pkg} 到 {new_pkg}？"),
-                    UiLocale::EnUs => format!("Migrate {old_pkg} to {new_pkg} in terminal?"),
-                };
-                let body = match (new_is_aur, loc) {
-                    (false, UiLocale::ZhCn) => format!(
-                        "将打开外部终端先从官方仓库同步安装 {new_pkg}，安装成功后再以安全模式卸载旧包 {old_pkg}（绝不级联删除其他软件）。是否继续？"
-                    ),
-                    (true, UiLocale::ZhCn) => format!(
-                        "将打开外部终端通过 AUR 助手构建安装 {new_pkg}，安装成功后再以安全模式卸载旧包 {old_pkg}（绝不级联删除其他软件）。是否继续？"
-                    ),
-                    (false, UiLocale::EnUs) => format!(
-                        "Opens an interactive terminal to install {new_pkg} via pacman -Syu --needed and then safely remove {old_pkg} via pacman -Rn (never -Rns)."
-                    ),
-                    (true, UiLocale::EnUs) => format!(
-                        "Opens an interactive terminal to build {new_pkg} from AUR and then safely remove {old_pkg} via pacman -Rn (never -Rns)."
-                    ),
-                };
+                let (heading, body) =
+                    format_migrate_confirm_copy(&old_pkg, &new_pkg, new_is_aur, loc);
 
                 let rt_run = rt_c.clone();
                 let coord_run = coord_c.clone();

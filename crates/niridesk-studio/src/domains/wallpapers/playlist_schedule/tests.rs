@@ -4,8 +4,8 @@ use niridesk_ipc::UiLocale;
 use niridesk_sys::WallpaperStateFile;
 
 use super::helpers::{
-    format_clear_playlist_confirm, format_finish_fallback_hint, format_playlist_badge,
-    format_playlist_queue_badge,
+    clamp_audio_volume, format_clear_playlist_confirm, format_finish_fallback_hint,
+    format_playlist_badge, format_playlist_queue_badge,
 };
 
 #[test]
@@ -97,5 +97,38 @@ fn anti_repeat_and_next_now_copy_is_strictly_single_language() {
             Ok(()),
             "en copy rejected: {en}"
         );
+    }
+}
+
+#[test]
+fn audio_volume_clamps_bounds_and_rejects_non_finite() {
+    assert_eq!(clamp_audio_volume(f64::NAN), 0);
+    assert_eq!(clamp_audio_volume(f64::INFINITY), 0);
+    assert_eq!(clamp_audio_volume(f64::NEG_INFINITY), 0);
+    assert_eq!(clamp_audio_volume(-15.6), 0);
+    assert_eq!(clamp_audio_volume(140.2), 100);
+    assert_eq!(clamp_audio_volume(63.4), 63);
+    assert_eq!(clamp_audio_volume(63.5), 64);
+}
+
+#[test]
+fn audio_volume_sweep_stays_within_u8_percent_bounds() {
+    let inputs = [
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::MIN,
+        f64::MAX,
+        -0.0,
+        0.0,
+        0.4,
+        0.5,
+        99.4,
+        99.5,
+        100.0,
+    ];
+    for raw in inputs {
+        let vol = clamp_audio_volume(raw);
+        assert!(vol <= 100, "volume out of bounds for {raw}: {vol}");
     }
 }

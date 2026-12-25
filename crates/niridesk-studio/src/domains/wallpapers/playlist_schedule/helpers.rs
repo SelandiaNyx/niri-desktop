@@ -1,9 +1,9 @@
 //! Pure candidate-key collection, badge state sync, and localized copy formatters for
 //! Card `"wallpapers-playlist"`.
 //!
-//! - **What this file owns**: `collect_rotation_candidate_keys`, `sync_playlist_badges`,
-//!   `format_playlist_queue_badge`, `format_finish_fallback_hint`, `format_playlist_badge`, and
-//!   `format_clear_playlist_confirm`.
+//! - **What this file owns**: `clamp_audio_volume`, `collect_rotation_candidate_keys`,
+//!   `sync_playlist_badges`, `format_playlist_queue_badge`, `format_finish_fallback_hint`,
+//!   `format_playlist_badge`, and `format_clear_playlist_confirm`.
 //! - **Explicitly does NOT own**: GTK card wiring (`card.rs`) or queue row rendering (`queue_list.rs`).
 
 use niridesk_design::tr;
@@ -11,6 +11,15 @@ use niridesk_ipc::UiLocale;
 use niridesk_sys::{PlaylistOrder, PlaylistTrigger, WallpaperLibraryFilter};
 
 use crate::domains::{BadgeKind, set_badge_state};
+
+/// Rounds and clamps wallpaper audio volume into `0..=100`, falling back to `0` on `NaN`/`±Inf`.
+pub(super) fn clamp_audio_volume(raw: f64) -> u8 {
+    if raw.is_finite() {
+        raw.round().clamp(0.0, 100.0) as u8
+    } else {
+        0
+    }
+}
 
 pub(super) fn collect_rotation_candidate_keys(
     library: &[niridesk_sys::WallpaperItem],

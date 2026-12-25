@@ -1,6 +1,9 @@
-//! Pure XKB option encoding/decoding and single-language copy helpers for Domain 3 Sub-Tab 4.
+//! Pure slider clamping, XKB option encoding/decoding, and single-language copy helpers for
+//! Domain 3 Sub-Tab 4.
 //!
 //! ## What This Module Owns
+//! - Finite-safe slider clamping constants & helpers (`clamp_accel_speed`, `snap_accel_speed`,
+//!   `clamp_repeat_delay`, `clamp_repeat_rate`).
 //! - `XKB_CODES`, `build_xkb_options`, `parse_xkb_option` (preserving custom layouts/variants).
 //! - `input_category_copy`, `input_bus_label`, `format_input_count_badge`.
 
@@ -10,7 +13,57 @@ use niridesk_sys::{InputBusType, InputDeviceCategory};
 
 use crate::domains::BadgeKind;
 
+pub(super) const ACCEL_SPEED_MIN: f64 = -1.0;
+pub(super) const ACCEL_SPEED_MAX: f64 = 1.0;
+pub(super) const ACCEL_SPEED_DEFAULT: f64 = 0.0;
+pub(super) const REPEAT_DELAY_MIN_MS: u32 = 150;
+pub(super) const REPEAT_DELAY_MAX_MS: u32 = 800;
+pub(super) const REPEAT_DELAY_DEFAULT_MS: u32 = 250;
+pub(super) const REPEAT_RATE_MIN: u32 = 15;
+pub(super) const REPEAT_RATE_MAX: u32 = 80;
+pub(super) const REPEAT_RATE_DEFAULT: u32 = 40;
+
 pub(super) const XKB_CODES: [&str; 5] = ["us", "us(intl)", "gb", "de", "jp"];
+
+/// Clamps libinput pointer/touchpad acceleration speed into `[-1.0, 1.0]`, falling back to `0.0`
+/// for non-finite (`NaN`/`±inf`) inputs and normalizing `-0.0` to `+0.0`.
+pub(super) fn clamp_accel_speed(raw: f64) -> f64 {
+    if raw.is_finite() {
+        let clamped = raw.clamp(ACCEL_SPEED_MIN, ACCEL_SPEED_MAX);
+        if clamped == 0.0 { 0.0 } else { clamped }
+    } else {
+        ACCEL_SPEED_DEFAULT
+    }
+}
+
+/// Snaps pointer/touchpad acceleration speed to `0.05` increments after finite-safe clamping,
+/// normalizing `-0.0` to `+0.0` so readouts never render `"-0.00"`.
+pub(super) fn snap_accel_speed(raw: f64) -> f64 {
+    let snapped = (clamp_accel_speed(raw) * 20.0).round() / 20.0;
+    if snapped == 0.0 { 0.0 } else { snapped }
+}
+
+/// Rounds and clamps keyboard repeat delay into `150..=800` ms, falling back to `250` ms for
+/// non-finite (`NaN`/`±inf`) inputs.
+pub(super) fn clamp_repeat_delay(raw: f64) -> u32 {
+    if raw.is_finite() {
+        raw.round()
+            .clamp(f64::from(REPEAT_DELAY_MIN_MS), f64::from(REPEAT_DELAY_MAX_MS)) as u32
+    } else {
+        REPEAT_DELAY_DEFAULT_MS
+    }
+}
+
+/// Rounds and clamps keyboard repeat rate into `15..=80` Hz, falling back to `40` Hz for
+/// non-finite (`NaN`/`±inf`) inputs.
+pub(super) fn clamp_repeat_rate(raw: f64) -> u32 {
+    if raw.is_finite() {
+        raw.round()
+            .clamp(f64::from(REPEAT_RATE_MIN), f64::from(REPEAT_RATE_MAX)) as u32
+    } else {
+        REPEAT_RATE_DEFAULT
+    }
+}
 
 /// Build XKB layout dropdown options while preserving any active layout/variant outside the
 /// built-in 5-item list (preventing silent overwrites to `"us"` for `fr`, `ru`, `dvorak`, `us,cn`).

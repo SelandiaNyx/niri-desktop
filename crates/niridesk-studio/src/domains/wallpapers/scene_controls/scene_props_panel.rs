@@ -17,7 +17,8 @@ use niridesk_sys::{
 };
 
 use super::helpers::{
-    format_scene_slider_value, parse_lwe_rgb_tuple, parse_lwe_rgb_tuple_strict,
+    clamp_scene_slider_value, format_scene_slider_value, parse_lwe_rgb_tuple,
+    parse_lwe_rgb_tuple_strict, sanitize_scene_slider_bounds,
 };
 use crate::domains::wallpapers::build_fit_slider_card;
 use crate::domains::{
@@ -46,13 +47,16 @@ pub(super) fn build_scene_props_rebuilder(ctx: ScenePropsPanelCtx) -> SceneProps
     let rt_p = ctx.runtime;
     let coord_p = ctx.coord;
     let st_ref = ctx.wp_state;
-    let box_w = ctx.scene_props_box;
-    let item_badge = ctx.scene_props_item_badge;
-    let reset_btn = ctx.reset_scene_props_btn;
+    let box_weak = ctx.scene_props_box.downgrade();
+    let badge_weak = ctx.scene_props_item_badge.downgrade();
+    let reset_weak = ctx.reset_scene_props_btn.downgrade();
     let sync_fn = ctx.persist_scene_and_sync;
     let loc = ctx.loc;
 
     Rc::new(move |selected: Option<(&WallpaperItem, &str)>, force: bool| {
+        let Some(box_w) = box_weak.upgrade() else {
+            return;
+        };
         let next_key = selected.map(|(it, _)| it.canonical_key.clone());
         if !force && *rendered_scene_key.borrow() == next_key {
             return;
@@ -66,8 +70,8 @@ pub(super) fn build_scene_props_rebuilder(ctx: ScenePropsPanelCtx) -> SceneProps
         }
 
         let Some((item, display_title)) = selected else {
-            item_badge.set_visible(false);
-            reset_btn.set_visible(false);
+            if let Some(b) = badge_weak.upgrade() { b.set_visible(false); }
+            if let Some(r) = reset_weak.upgrade() { r.set_visible(false); }
             let hint = gtk4::Label::new(Some(tr(
                 loc,
                 "请在“壁纸画廊”子页面中选择一张动态场景壁纸以查看和调节属性。",
@@ -82,8 +86,8 @@ pub(super) fn build_scene_props_rebuilder(ctx: ScenePropsPanelCtx) -> SceneProps
         };
 
         if !matches!(item.kind, WallpaperKind::Scene | WallpaperKind::Web) {
-            item_badge.set_visible(false);
-            reset_btn.set_visible(false);
+            if let Some(b) = badge_weak.upgrade() { b.set_visible(false); }
+            if let Some(r) = reset_weak.upgrade() { r.set_visible(false); }
             let hint = gtk4::Label::new(Some(tr(
                 loc,
                 "当前选中的是静态图片或视频壁纸；选中任意动态场景后，将在此显示 X-Ray、差分、眼动与滑块等专属属性。",
@@ -97,8 +101,10 @@ pub(super) fn build_scene_props_rebuilder(ctx: ScenePropsPanelCtx) -> SceneProps
             return;
         }
 
-        item_badge.set_text(display_title);
-        item_badge.set_visible(true);
+        if let Some(b) = badge_weak.upgrade() {
+            b.set_text(display_title);
+            b.set_visible(true);
+        }
         let proj_dir = item
             .project_dir
             .as_deref()
@@ -106,8 +112,8 @@ pub(super) fn build_scene_props_rebuilder(ctx: ScenePropsPanelCtx) -> SceneProps
             .to_path_buf();
         let canonical_key = item.canonical_key.clone();
         let seq_chk = Rc::clone(&props_load_seq);
-        let box_w = box_w.clone();
-        let reset_btn = reset_btn.clone();
+        let box_cb = box_weak.clone();
+        let reset_cb = reset_weak.clone();
         let st_ref = Rc::clone(&st_ref);
         let sync_fn = Rc::clone(&sync_fn);
 
@@ -120,6 +126,9 @@ pub(super) fn build_scene_props_rebuilder(ctx: ScenePropsPanelCtx) -> SceneProps
                     .unwrap_or_default()
             },
             move |defs| {
+                let Some(box_w) = box_cb.upgrade() else {
+                    return;
+                };
                 if seq_chk.get() != seq {
                     return;
                 }
@@ -127,7 +136,7 @@ pub(super) fn build_scene_props_rebuilder(ctx: ScenePropsPanelCtx) -> SceneProps
                     box_w.remove(&child);
                 }
                 if defs.is_empty() {
-                    reset_btn.set_visible(false);
+                    if let Some(r) = reset_cb.upgrade() { r.set_visible(false); }
                     let hint = gtk4::Label::new(Some(tr(
                         loc,
                         "此动态场景未声明额外自定义属性（仍支持上方的底部交互层、鼠标、视差与粒子开关）。",
@@ -141,7 +150,7 @@ pub(super) fn build_scene_props_rebuilder(ctx: ScenePropsPanelCtx) -> SceneProps
                     return;
                 }
 
-                reset_btn.set_visible(true);
+                if let Some(r) = reset_cb.upgrade() { r.set_visible(true); }
                 let grid = gtk4::Grid::builder()
                     .column_spacing(10)
                     .row_spacing(8)
@@ -209,24 +218,18 @@ pub(super) fn build_scene_props_rebuilder(ctx: ScenePropsPanelCtx) -> SceneProps
                             step,
                             precision,
                         } => {
-                            let cur = saved_val
+                            let prec = usize::from(precision);
+                            let bounds = sanitize_scene_slider_bounds(min, max, step, default, prec);
+                            let raw_cur = saved_val
                                 .as_deref()
                                 .and_then(|s| s.trim().parse::<f64>().ok())
-                                .filter(|v| v.is_finite())
-                                .unwrap_or(default)
-                                .clamp(min, max);
-                            let prec = usize::from(precision);
-                            let safe_step = if step.is_finite() && step > 0.0 {
-                                step
-                            } else {
-                                10_f64.powi(-(prec.min(4) as i32))
-                            };
-                            let safe_max = max.max(min + safe_step);
+                                .unwrap_or(bounds.default);
+                            let cur = clamp_scene_slider_value(raw_cur, bounds.min, bounds.max, bounds.default);
                             let (card, scale, val_lbl) = build_fit_slider_card(
                                 &label_text,
-                                min,
-                                safe_max,
-                                safe_step,
+                                bounds.min,
+                                bounds.adj_max,
+                                bounds.step,
                                 cur,
                                 format!("{cur:.prec$}"),
                             );
@@ -236,14 +239,17 @@ pub(super) fn build_scene_props_rebuilder(ctx: ScenePropsPanelCtx) -> SceneProps
                             {
                                 lbl_w.add_css_class("nd-user-content");
                             }
+                            let val_lbl_w = val_lbl.downgrade();
                             let st_c = Rc::clone(&st_ref);
                             let ck = canonical_key.clone();
                             let pk = def.key.clone();
                             let sync_c = Rc::clone(&sync_fn);
                             scale.connect_value_changed(move |sc| {
-                                let v = sc.value().clamp(min, max);
+                                let v = clamp_scene_slider_value(sc.value(), bounds.min, bounds.max, bounds.default);
                                 let formatted = format_scene_slider_value(v, prec);
-                                val_lbl.set_text(&formatted);
+                                if let Some(lbl) = val_lbl_w.upgrade() {
+                                    lbl.set_text(&formatted);
+                                }
                                 st_c.borrow_mut().set_scene_property(&ck, &pk, &formatted);
                                 sync_c(180);
                             });
@@ -270,28 +276,30 @@ pub(super) fn build_scene_props_rebuilder(ctx: ScenePropsPanelCtx) -> SceneProps
                                 .min_children_per_line(2)
                                 .hexpand(true)
                                 .build();
-                            let opt_btns: Rc<RefCell<Vec<(String, gtk4::Button)>>> =
-                                Rc::new(RefCell::new(Vec::new()));
+                            let mut strong_btns = Vec::with_capacity(options.len());
+                            let mut weak_btns = Vec::with_capacity(options.len());
                             for opt in options {
                                 let b = make_pill_button(&opt.label, opt.value == cur);
                                 b.add_css_class("nd-user-content");
                                 b.set_tooltip_text(Some(&opt.value));
                                 flow_opts.insert(&b, -1);
-                                opt_btns.borrow_mut().push((opt.value, b));
+                                weak_btns.push((opt.value.clone(), b.downgrade()));
+                                strong_btns.push((opt.value, b));
                             }
-                            for (val_str, btn) in opt_btns.borrow().iter() {
-                                let target_val = val_str.clone();
-                                let all_b = Rc::clone(&opt_btns);
+                            let all_btns = Rc::new(weak_btns);
+                            for (target_val, btn) in strong_btns {
+                                let all_b = Rc::clone(&all_btns);
                                 let st_c = Rc::clone(&st_ref);
                                 let ck = canonical_key.clone();
                                 let pk = def.key.clone();
                                 let sync_c = Rc::clone(&sync_fn);
                                 btn.connect_clicked(move |_| {
-                                    for (v, b) in all_b.borrow().iter() {
-                                        set_pill_active(b, v == &target_val);
+                                    for (v, b_weak) in all_b.iter() {
+                                        if let Some(b) = b_weak.upgrade() {
+                                            set_pill_active(&b, v == &target_val);
+                                        }
                                     }
-                                    st_c.borrow_mut()
-                                        .set_scene_property(&ck, &pk, &target_val);
+                                    st_c.borrow_mut().set_scene_property(&ck, &pk, &target_val);
                                     sync_c(0);
                                 });
                             }
@@ -348,33 +356,32 @@ pub(super) fn build_scene_props_rebuilder(ctx: ScenePropsPanelCtx) -> SceneProps
                             set_pointer(&apply_btn);
 
                             {
-                                let sw_live = swatch.clone();
+                                let sw_live = swatch.downgrade();
                                 let rgb_live = Rc::clone(&rgb_state);
-                                let apply_live = apply_btn.clone();
+                                let apply_live = apply_btn.downgrade();
                                 entry.connect_changed(move |e| {
                                     if let Some(parsed) = parse_lwe_rgb_tuple_strict(&e.text()) {
                                         e.remove_css_class("error");
-                                        apply_live.set_sensitive(true);
+                                        if let Some(b) = apply_live.upgrade() { b.set_sensitive(true); }
                                         rgb_live.set(parsed);
-                                        sw_live.queue_draw();
+                                        if let Some(sw) = sw_live.upgrade() { sw.queue_draw(); }
                                     } else {
                                         e.add_css_class("error");
-                                        apply_live.set_sensitive(false);
+                                        if let Some(b) = apply_live.upgrade() { b.set_sensitive(false); }
                                     }
                                 });
                             }
-
                             let commit_color = {
-                                let entry_c = entry.clone();
-                                let sw_c = swatch.clone();
+                                let entry_w = entry.downgrade();
+                                let sw_w = swatch.downgrade();
                                 let rgb_c = Rc::clone(&rgb_state);
                                 let st_c = Rc::clone(&st_ref);
                                 let ck = canonical_key.clone();
                                 let pk = def.key.clone();
                                 let sync_c = Rc::clone(&sync_fn);
                                 Rc::new(move || {
-                                    let Some((r, g, b)) = parse_lwe_rgb_tuple_strict(&entry_c.text())
-                                    else {
+                                    let Some(entry_c) = entry_w.upgrade() else { return; };
+                                    let Some((r, g, b)) = parse_lwe_rgb_tuple_strict(&entry_c.text()) else {
                                         entry_c.add_css_class("error");
                                         return;
                                     };
@@ -382,7 +389,7 @@ pub(super) fn build_scene_props_rebuilder(ctx: ScenePropsPanelCtx) -> SceneProps
                                     let norm = format!("{r:.4} {g:.4} {b:.4}");
                                     rgb_c.set((r, g, b));
                                     entry_c.set_text(&norm);
-                                    sw_c.queue_draw();
+                                    if let Some(sw_c) = sw_w.upgrade() { sw_c.queue_draw(); }
                                     st_c.borrow_mut().set_scene_property(&ck, &pk, &norm);
                                     sync_c(0);
                                 })
@@ -393,11 +400,9 @@ pub(super) fn build_scene_props_rebuilder(ctx: ScenePropsPanelCtx) -> SceneProps
                             }
                             {
                                 let c = Rc::clone(&commit_color);
-                                let apply_act = apply_btn.clone();
+                                let apply_act = apply_btn.downgrade();
                                 entry.connect_activate(move |_| {
-                                    if apply_act.is_sensitive() {
-                                        c();
-                                    }
+                                    if apply_act.upgrade().is_some_and(|b| b.is_sensitive()) { c(); }
                                 });
                             }
 
@@ -422,12 +427,13 @@ pub(super) fn build_scene_props_rebuilder(ctx: ScenePropsPanelCtx) -> SceneProps
                             apply_btn.add_css_class("nd-pill-btn");
                             set_pointer(&apply_btn);
                             let commit_txt = {
-                                let entry_c = entry.clone();
+                                let entry_w = entry.downgrade();
                                 let st_c = Rc::clone(&st_ref);
                                 let ck = canonical_key.clone();
                                 let pk = def.key.clone();
                                 let sync_c = Rc::clone(&sync_fn);
                                 Rc::new(move || {
+                                    let Some(entry_c) = entry_w.upgrade() else { return; };
                                     let txt = entry_c.text().to_string();
                                     st_c.borrow_mut().set_scene_property(&ck, &pk, &txt);
                                     sync_c(0);

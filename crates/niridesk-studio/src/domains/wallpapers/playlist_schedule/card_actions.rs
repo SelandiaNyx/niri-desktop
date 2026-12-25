@@ -21,7 +21,9 @@ use crate::domains::{DomainCoordinator, confirm_destructive};
 use crate::runtime::StudioRuntime;
 
 use super::super::{WallpaperDomainShared, sync_audio_mute_visual};
-use super::helpers::{collect_rotation_candidate_keys, format_clear_playlist_confirm};
+use super::helpers::{
+    clamp_audio_volume, collect_rotation_candidate_keys, format_clear_playlist_confirm,
+};
 
 pub(super) struct PlaylistActionRefs {
     pub(super) next_now_btn: gtk4::Button,
@@ -136,7 +138,7 @@ pub(super) fn wire_playlist_card_actions(
             }
 
             btn.set_sensitive(false);
-            let btn_done = btn.clone();
+            let btn_done = btn.downgrade();
             let ctrl = Arc::clone(&rt.wallpaper_ctrl);
             let sock = rt.socket_path.clone();
             let sh_done = sh.clone();
@@ -175,7 +177,9 @@ pub(super) fn wire_playlist_card_actions(
                     Ok(Some(path))
                 },
                 move |res| {
-                    btn_done.set_sensitive(true);
+                    if let Some(b) = btn_done.upgrade() {
+                        b.set_sensitive(true);
+                    }
                     match res {
                         Ok(Some(path)) => {
                             {
@@ -314,11 +318,13 @@ pub(super) fn wire_playlist_card_actions(
     };
     {
         let sh = shared.clone();
-        let lbl = audio_vol_lbl.clone();
+        let lbl = audio_vol_lbl.downgrade();
         let sync_audio = Rc::clone(&persist_audio_debounced);
         audio_scale.connect_value_changed(move |sc| {
-            let vol = sc.value().round().clamp(0.0, 100.0) as u8;
-            lbl.set_text(&format!("{vol}%"));
+            let vol = clamp_audio_volume(sc.value());
+            if let Some(label) = lbl.upgrade() {
+                label.set_text(&format!("{vol}%"));
+            }
             if sh.suppress_audio_feedback.get() {
                 return;
             }
@@ -334,10 +340,12 @@ pub(super) fn wire_playlist_card_actions(
     {
         let sh = shared.clone();
         let sync_audio = Rc::clone(&persist_audio_debounced);
-        let scale_c = audio_scale.clone();
-        let lbl_c = audio_vol_lbl.clone();
+        let scale_c = audio_scale.downgrade();
+        let lbl_c = audio_vol_lbl.downgrade();
         audio_mute_sw.connect_state_set(move |_, active| {
-            sync_audio_mute_visual(&scale_c, &lbl_c, active);
+            if let (Some(scale), Some(label)) = (scale_c.upgrade(), lbl_c.upgrade()) {
+                sync_audio_mute_visual(&scale, &label, active);
+            }
             if sh.suppress_audio_feedback.get() {
                 return glib::Propagation::Proceed;
             }
@@ -352,14 +360,20 @@ pub(super) fn wire_playlist_card_actions(
         });
     }
     {
-        let scale_c = audio_scale;
-        let lbl_c = audio_vol_lbl;
-        let sw_c = audio_mute_sw;
+        let scale_c = audio_scale.downgrade();
+        let lbl_c = audio_vol_lbl.downgrade();
+        let sw_c = audio_mute_sw.downgrade();
         shared.on_audio_changed(Rc::new(move |vol: u8, muted: bool| {
-            scale_c.set_value(f64::from(vol.min(100)));
-            lbl_c.set_text(&format!("{}%", vol.min(100)));
-            sw_c.set_active(muted);
-            sync_audio_mute_visual(&scale_c, &lbl_c, muted);
+            let (Some(scale), Some(label), Some(sw)) =
+                (scale_c.upgrade(), lbl_c.upgrade(), sw_c.upgrade())
+            else {
+                return;
+            };
+            let clamped = vol.min(100);
+            scale.set_value(f64::from(clamped));
+            label.set_text(&format!("{clamped}%"));
+            sw.set_active(muted);
+            sync_audio_mute_visual(&scale, &label, muted);
         }));
     }
 }

@@ -8,6 +8,7 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::InputSettingsKdl;
 
+use super::helpers::{ACCEL_SPEED_MAX, ACCEL_SPEED_MIN, clamp_accel_speed, snap_accel_speed};
 use crate::domains::{
     build_group_label, build_list, build_list_row, build_segmented, set_pointer,
 };
@@ -27,8 +28,15 @@ pub(super) fn build_mouse_section(
     m_speed_lbl.add_css_class("nd-row-title");
     m_speed_lbl.set_width_chars(8);
     m_speed_lbl.set_xalign(0.0);
-    let init_ms = input_cfg.borrow().mouse_accel_speed.clamp(-1.0, 1.0);
-    let m_speed_adj = gtk4::Adjustment::new(init_ms, -1.0, 1.0, 0.05, 0.2, 0.0);
+    let init_ms = clamp_accel_speed(input_cfg.borrow().mouse_accel_speed);
+    let m_speed_adj = gtk4::Adjustment::new(
+        init_ms,
+        ACCEL_SPEED_MIN,
+        ACCEL_SPEED_MAX,
+        0.05,
+        0.2,
+        0.0,
+    );
     let m_speed_scale = gtk4::Scale::new(gtk4::Orientation::Horizontal, Some(&m_speed_adj));
     m_speed_scale.add_css_class("nd-tactile-slider");
     m_speed_scale.set_draw_value(false);
@@ -174,11 +182,13 @@ pub(super) fn build_mouse_section(
 
     {
         let cfg = Rc::clone(input_cfg);
-        let ro = m_speed_ro;
+        let ro_weak = m_speed_ro.downgrade();
         m_speed_scale.connect_value_changed(move |sc| {
-            let v = ((sc.value() * 20.0).round() / 20.0).clamp(-1.0, 1.0);
+            let v = snap_accel_speed(sc.value());
             cfg.borrow_mut().mouse_accel_speed = v;
-            ro.set_text(&format!("{v:+.2}"));
+            if let Some(ro) = ro_weak.upgrade() {
+                ro.set_text(&format!("{v:+.2}"));
+            }
         });
     }
     {
@@ -228,8 +238,15 @@ pub(super) fn build_touchpad_section(
     tp_speed_lbl.add_css_class("nd-row-title");
     tp_speed_lbl.set_width_chars(8);
     tp_speed_lbl.set_xalign(0.0);
-    let init_ts = input_cfg.borrow().touchpad_accel_speed.clamp(-1.0, 1.0);
-    let tp_speed_adj = gtk4::Adjustment::new(init_ts, -1.0, 1.0, 0.05, 0.2, 0.0);
+    let init_ts = clamp_accel_speed(input_cfg.borrow().touchpad_accel_speed);
+    let tp_speed_adj = gtk4::Adjustment::new(
+        init_ts,
+        ACCEL_SPEED_MIN,
+        ACCEL_SPEED_MAX,
+        0.05,
+        0.2,
+        0.0,
+    );
     let tp_speed_scale = gtk4::Scale::new(gtk4::Orientation::Horizontal, Some(&tp_speed_adj));
     tp_speed_scale.add_css_class("nd-tactile-slider");
     tp_speed_scale.set_draw_value(false);
@@ -334,11 +351,13 @@ pub(super) fn build_touchpad_section(
 
     {
         let cfg = Rc::clone(input_cfg);
-        let ro = tp_speed_ro;
+        let ro_weak = tp_speed_ro.downgrade();
         tp_speed_scale.connect_value_changed(move |sc| {
-            let v = ((sc.value() * 20.0).round() / 20.0).clamp(-1.0, 1.0);
+            let v = snap_accel_speed(sc.value());
             cfg.borrow_mut().touchpad_accel_speed = v;
-            ro.set_text(&format!("{v:+.2}"));
+            if let Some(ro) = ro_weak.upgrade() {
+                ro.set_text(&format!("{v:+.2}"));
+            }
         });
     }
     {

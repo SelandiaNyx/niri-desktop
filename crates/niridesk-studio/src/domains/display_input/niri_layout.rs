@@ -26,6 +26,40 @@ use crate::domains::{
 };
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
+/// Minimum and maximum window gap values exposed by the Studio slider (px).
+const NIRI_GAPS_MIN_PX: u32 = 0;
+const NIRI_GAPS_MAX_PX: u32 = 32;
+/// Safe fallback gap width (px) when a slider emits a non-finite float (`NaN` / `±Inf`).
+const NIRI_GAPS_FALLBACK_PX: u32 = 8;
+
+/// Animation slowdown bounds, snap increment (`0.05x`), and non-finite fallback.
+const ANIM_SLOWDOWN_MIN: f64 = 0.25;
+const ANIM_SLOWDOWN_MAX: f64 = 3.0;
+const ANIM_SLOWDOWN_STEPS_PER_UNIT: f64 = 20.0;
+const ANIM_SLOWDOWN_FALLBACK: f64 = 1.0;
+
+/// Round and clamp a raw Niri window-gap value into `0..=32` px, returning `8` for non-finite input.
+pub(super) fn clamp_niri_gaps(raw: f64) -> u32 {
+    if !raw.is_finite() {
+        return NIRI_GAPS_FALLBACK_PX;
+    }
+    raw.round()
+        .clamp(f64::from(NIRI_GAPS_MIN_PX), f64::from(NIRI_GAPS_MAX_PX)) as u32
+}
+
+/// Snap and clamp an animation slowdown multiplier into `0.25..=3.0` (`0.05` step), returning
+/// `1.0` for non-finite input.
+///
+/// Clamping in `f64` *before* multiplying by `20.0` avoids overflowing `f64::MAX` to `inf`.
+pub(super) fn clamp_anim_slowdown(raw: f64) -> f64 {
+    if !raw.is_finite() {
+        return ANIM_SLOWDOWN_FALLBACK;
+    }
+    let clamped = raw.clamp(ANIM_SLOWDOWN_MIN, ANIM_SLOWDOWN_MAX);
+    ((clamped * ANIM_SLOWDOWN_STEPS_PER_UNIT).round() / ANIM_SLOWDOWN_STEPS_PER_UNIT)
+        .clamp(ANIM_SLOWDOWN_MIN, ANIM_SLOWDOWN_MAX)
+}
+
 /// Build Card `"display-tiling"` for Sub-Tab 3 (`"layout"`, `布局与动效`).
 pub(super) fn build_niri_layout_card(
     runtime: &StudioRuntime,
@@ -108,7 +142,7 @@ pub(super) fn build_niri_layout_card(
 
     let gaps_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
     gaps_row.add_css_class("nd-row");
-    let init_gaps = desktop_cfg.borrow().gaps.clamp(0, 32);
+    let init_gaps = clamp_niri_gaps(f64::from(desktop_cfg.borrow().gaps));
     let gaps_lbl = gtk4::Label::new(Some(tr(loc, "窗口间距", "Window Gaps")));
     gaps_lbl.add_css_class("nd-row-title");
     gaps_lbl.set_width_chars(12);
@@ -136,7 +170,7 @@ pub(super) fn build_niri_layout_card(
         let cfg_ref = Rc::clone(&desktop_cfg);
         let ro = gaps_ro.clone();
         gaps_scale.connect_value_changed(move |sc| {
-            let snapped = (sc.value().round() as u32).clamp(0, 32);
+            let snapped = clamp_niri_gaps(sc.value());
             cfg_ref.borrow_mut().gaps = snapped;
             ro.set_text(&format!("{snapped}px"));
         });
@@ -227,7 +261,7 @@ pub(super) fn build_niri_layout_card(
     speed_lbl.add_css_class("nd-row-title");
     speed_lbl.set_width_chars(14);
     speed_lbl.set_xalign(0.0);
-    let init_slow = desktop_cfg.borrow().animation_slowdown.clamp(0.5, 2.0);
+    let init_slow = clamp_anim_slowdown(desktop_cfg.borrow().animation_slowdown).clamp(0.5, 2.0);
     let speed_adj = gtk4::Adjustment::new(init_slow, 0.5, 2.0, 0.1, 0.25, 0.0);
     let speed_scale = gtk4::Scale::new(gtk4::Orientation::Horizontal, Some(&speed_adj));
     speed_scale.add_css_class("nd-tactile-slider");
@@ -266,7 +300,7 @@ pub(super) fn build_niri_layout_card(
         let cfg_ref = Rc::clone(&desktop_cfg);
         let ro = speed_ro.clone();
         speed_scale.connect_value_changed(move |sc| {
-            let v = (sc.value() * 20.0).round() / 20.0;
+            let v = clamp_anim_slowdown(sc.value());
             cfg_ref.borrow_mut().animation_slowdown = v;
             ro.set_text(&format!("{v:.2}x"));
         });
@@ -278,10 +312,11 @@ pub(super) fn build_niri_layout_card(
     layout_list.append(&speed_row);
     tile_body.append(&layout_list);
 
+    // Downgrade badge and button handles so async validation/reload never retains destroyed widgets.
     {
         let rt = runtime.clone();
         let cfg_ref = Rc::clone(&desktop_cfg);
-        let badge = desktop_status_badge;
+        let badge = desktop_status_badge.downgrade();
         let coord_c = coord.clone();
         save_desktop_btn.connect_clicked(move |btn| {
             let snap = cfg_ref.borrow().clone();
@@ -290,8 +325,10 @@ pub(super) fn build_niri_layout_card(
             }
             btn.set_sensitive(false);
             btn.set_label(tr(loc, "保存中…", "Saving…"));
-            badge.set_visible(true);
-            set_badge_state(&badge, BadgeKind::Neutral, tr(loc, "校验中…", "Validating…"));
+            if let Some(b) = badge.upgrade() {
+                b.set_visible(true);
+                set_badge_state(&b, BadgeKind::Neutral, tr(loc, "校验中…", "Validating…"));
+            }
             let root = rt.niri_root_config.clone();
             let target = root
                 .parent()
@@ -299,7 +336,7 @@ pub(super) fn build_niri_layout_card(
                 .join("conf/desktop-settings.kdl");
             let niri_c = rt.niri.clone();
             let badge_done = badge.clone();
-            let btn_done = btn.clone();
+            let btn_done = btn.downgrade();
             let coord_done = coord_c.clone();
             rt.spawn_on_main(
                 async move {
@@ -317,8 +354,13 @@ pub(super) fn build_niri_layout_card(
                     res.map(|()| reload_err).map_err(|e| e.to_string())
                 },
                 move |res| {
-                    btn_done.set_label(tr(loc, "保存布局设置", "Save Layout Settings"));
-                    btn_done.set_sensitive(true);
+                    if let Some(b_btn) = btn_done.upgrade() {
+                        b_btn.set_label(tr(loc, "保存布局设置", "Save Layout Settings"));
+                        b_btn.set_sensitive(true);
+                    }
+                    let Some(badge_done) = badge_done.upgrade() else {
+                        return;
+                    };
                     match res {
                         Ok(None) => {
                             let msg = tr(loc, "已保存并校验", "Saved & Validated");
@@ -359,4 +401,60 @@ pub(super) fn build_niri_layout_card(
     }
 
     tile_card
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_niri_gaps_handles_non_finite_values() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(clamp_niri_gaps(bad), 8);
+        }
+    }
+
+    #[test]
+    fn clamp_niri_gaps_clamps_and_rounds_within_bounds() {
+        assert_eq!(clamp_niri_gaps(-f64::MAX), 0);
+        assert_eq!(clamp_niri_gaps(-12.5), 0);
+        assert_eq!(clamp_niri_gaps(-0.0), 0);
+        assert_eq!(clamp_niri_gaps(0.4), 0);
+        assert_eq!(clamp_niri_gaps(0.5), 1);
+        assert_eq!(clamp_niri_gaps(15.6), 16);
+        assert_eq!(clamp_niri_gaps(32.0), 32);
+        assert_eq!(clamp_niri_gaps(99.9), 32);
+        assert_eq!(clamp_niri_gaps(f64::MAX), 32);
+    }
+
+    #[test]
+    fn clamp_anim_slowdown_handles_non_finite_values() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!((clamp_anim_slowdown(bad) - 1.0).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn clamp_anim_slowdown_clamps_and_snaps_to_005_step() {
+        assert!((clamp_anim_slowdown(-f64::MAX) - 0.25).abs() < 1e-12);
+        assert!((clamp_anim_slowdown(0.1) - 0.25).abs() < 1e-12);
+        assert!((clamp_anim_slowdown(0.25) - 0.25).abs() < 1e-12);
+        assert!((clamp_anim_slowdown(1.02) - 1.0).abs() < 1e-12);
+        assert!((clamp_anim_slowdown(1.03) - 1.05).abs() < 1e-12);
+        assert!((clamp_anim_slowdown(2.5) - 2.5).abs() < 1e-12);
+        assert!((clamp_anim_slowdown(3.0) - 3.0).abs() < 1e-12);
+        assert!((clamp_anim_slowdown(10.0) - 3.0).abs() < 1e-12);
+        assert!((clamp_anim_slowdown(f64::MAX) - 3.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn clamp_anim_slowdown_is_idempotent_across_grid() {
+        for step in 5..=60 {
+            let v = f64::from(step) / 20.0;
+            let once = clamp_anim_slowdown(v);
+            let twice = clamp_anim_slowdown(once);
+            assert!((once - v).abs() < 1e-12);
+            assert!((twice - once).abs() < 1e-12);
+        }
+    }
 }

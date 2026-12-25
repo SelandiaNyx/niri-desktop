@@ -11,8 +11,8 @@ use super::display_fit_card::{
     clamp_zoom_percent, take_slot,
 };
 use super::helpers::{
-    format_scene_slider_value, format_signed_percent, parse_lwe_rgb_tuple_strict,
-    scene_preview_fallback_notice,
+    clamp_scene_slider_value, format_scene_slider_value, format_signed_percent,
+    parse_lwe_rgb_tuple_strict, sanitize_scene_slider_bounds, scene_preview_fallback_notice,
 };
 use crate::domains::wallpapers::{fit_mode_label, fit_mode_tooltip};
 
@@ -127,4 +127,44 @@ fn take_slot_clears_once_and_skips_active_borrow() {
     }
     assert_eq!(take_slot(&borrowed), Some(7));
     assert_eq!(take_slot(&borrowed), None);
+}
+
+#[test]
+fn scene_slider_bounds_sanitizes_non_finite_and_reversed_ranges() {
+    let rev = sanitize_scene_slider_bounds(2.0, -1.0, 0.25, 9.0, 2);
+    assert_eq!(rev.min, -1.0);
+    assert_eq!(rev.max, 2.0);
+    assert_eq!(rev.adj_max, 2.0);
+    assert_eq!(rev.step, 0.25);
+    assert_eq!(rev.default, 2.0);
+
+    let bad = sanitize_scene_slider_bounds(f64::NAN, f64::INFINITY, -0.5, f64::NEG_INFINITY, 2);
+    assert_eq!(bad.min, 0.0);
+    assert_eq!(bad.max, 1.0);
+    assert_eq!(bad.adj_max, 1.0);
+    assert!((bad.step - 0.01).abs() < 1e-12);
+    assert_eq!(bad.default, 0.0);
+
+    let deg = sanitize_scene_slider_bounds(0.5, 0.5, 0.1, 0.5, 1);
+    assert_eq!(deg.min, 0.5);
+    assert_eq!(deg.max, 0.5);
+    assert!((deg.adj_max - 0.6).abs() < 1e-12);
+
+    let half_inf = sanitize_scene_slider_bounds(3.0, f64::INFINITY, 0.5, f64::NAN, 1);
+    assert_eq!(half_inf.min, 3.0);
+    assert_eq!(half_inf.max, 3.5);
+    assert_eq!(half_inf.default, 3.0);
+}
+
+#[test]
+fn scene_slider_value_clamps_and_rejects_non_finite() {
+    assert_eq!(clamp_scene_slider_value(f64::NAN, 0.0, 2.0, 1.25), 1.25);
+    assert_eq!(clamp_scene_slider_value(f64::INFINITY, 0.0, 2.0, 1.25), 1.25);
+    assert_eq!(clamp_scene_slider_value(f64::NEG_INFINITY, 0.0, 2.0, 9.0), 2.0);
+    assert_eq!(clamp_scene_slider_value(f64::NAN, 2.0, 0.0, f64::NAN), 0.0);
+    assert_eq!(clamp_scene_slider_value(1.5, f64::NAN, 2.0, 0.5), 1.0);
+    assert_eq!(clamp_scene_slider_value(-3.0, 0.0, 2.0, 1.0), 0.0);
+    assert_eq!(clamp_scene_slider_value(7.0, 0.0, 2.0, 1.0), 2.0);
+    assert_eq!(format_scene_slider_value(f64::NAN, 2), "0");
+    assert_eq!(format_scene_slider_value(f64::INFINITY, 0), "0");
 }

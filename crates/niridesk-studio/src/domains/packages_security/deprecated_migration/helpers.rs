@@ -10,6 +10,156 @@ use niridesk_sys::{
 
 use crate::domains::BadgeKind;
 
+pub(super) const MAX_PKG_NAME_CHARS: usize = 128;
+pub(super) const MAX_PKG_VERSION_CHARS: usize = 96;
+pub(super) const MAX_PKG_DESC_CHARS: usize = 240;
+pub(super) const MAX_REPO_NAME_CHARS: usize = 64;
+pub(super) const MAX_MAINTAINER_CHARS: usize = 96;
+pub(super) const MAX_MATCH_REASON_CHARS: usize = 180;
+pub(super) const MAX_ERROR_TOAST_CHARS: usize = 200;
+
+/// Returns `true` for Unicode Bidi format controls and BOM that can reorder or hide glyphs.
+const fn is_bidi_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Sanitize untrusted AUR/pacman metadata strictly for UI display.
+///
+/// Collapses whitespace (including `\r`, `\n`, `\t`, NBSP) into a single ASCII `' '` *before*
+/// filtering `char::is_control()` so line breaks separate tokens instead of fusing them, strips
+/// Unicode Bidi format controls and BOM, trims edges, and performs scalar-safe truncation
+/// reserving one slot for `'…'` when visible text exceeds `max_chars`.
+///
+/// **Never** pass the returned string to `pacman`, `paru`/`yay`, or AUR URL builders.
+pub(super) fn sanitize_migration_display_text(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
+    let mut count = 0_usize;
+    let mut pending_space = false;
+    let mut truncated = false;
+
+    for ch in raw.chars() {
+        // Collapse whitespace BEFORE char::is_control() so CR/LF/TAB separate adjacent tokens.
+        if ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if is_bidi_format_char(ch) || ch.is_control() {
+            continue;
+        }
+        let need = usize::from(pending_space) + 1;
+        if count.saturating_add(need) > max_chars {
+            truncated = true;
+            break;
+        }
+        if pending_space {
+            out.push(' ');
+            count += 1;
+            pending_space = false;
+        }
+        out.push(ch);
+        count += 1;
+    }
+
+    if truncated {
+        // Reserve one scalar slot for the trailing ellipsis so output never exceeds `max_chars`.
+        while count >= max_chars && out.pop().is_some() {
+            count -= 1;
+        }
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        out.push('…');
+    }
+    out
+}
+
+/// Format sanitized installed and optional upstream AUR version strings for comparison display.
+pub(super) fn format_package_version_meta(installed: &str, aur: Option<&str>) -> String {
+    let inst_clean = sanitize_migration_display_text(installed, MAX_PKG_VERSION_CHARS);
+    let aur_clean = aur
+        .map(|v| sanitize_migration_display_text(v, MAX_PKG_VERSION_CHARS))
+        .filter(|v| !v.is_empty());
+    match aur_clean {
+        Some(aur_v) if aur_v != inst_clean && !inst_clean.is_empty() => {
+            format!("{inst_clean} -> {aur_v}")
+        }
+        Some(aur_v) if inst_clean.is_empty() => aur_v,
+        _ => inst_clean,
+    }
+}
+
+/// Format a replacement candidate's sanitized maintainer and match reason line.
+pub(super) fn format_replacement_reason(
+    cand: &PackageReplacementCandidate,
+    loc: UiLocale,
+) -> String {
+    let raw_reason = if loc.is_zh() {
+        &cand.match_reason_zh
+    } else {
+        &cand.match_reason_en
+    };
+    let reason = sanitize_migration_display_text(raw_reason, MAX_MATCH_REASON_CHARS);
+    let maintainer = cand
+        .maintainer
+        .as_deref()
+        .map(|m| sanitize_migration_display_text(m, MAX_MAINTAINER_CHARS))
+        .filter(|m| !m.is_empty());
+    match (maintainer, reason.is_empty()) {
+        (Some(m), false) => match loc {
+            UiLocale::ZhCn => format!("维护者：{m} · {reason}"),
+            UiLocale::EnUs => format!("Maintainer: {m} · {reason}"),
+        },
+        (Some(m), true) => match loc {
+            UiLocale::ZhCn => format!("维护者：{m}"),
+            UiLocale::EnUs => format!("Maintainer: {m}"),
+        },
+        (None, _) => reason,
+    }
+}
+
+/// Format the destructive-confirmation heading and body using sanitized display package names.
+pub(super) fn format_migrate_confirm_copy(
+    old_pkg: &str,
+    new_pkg: &str,
+    new_is_aur: bool,
+    loc: UiLocale,
+) -> (String, String) {
+    let safe_old = sanitize_migration_display_text(old_pkg, MAX_PKG_NAME_CHARS);
+    let safe_new = sanitize_migration_display_text(new_pkg, MAX_PKG_NAME_CHARS);
+    let heading = match loc {
+        UiLocale::ZhCn => format!("在终端迁移 {safe_old} 到 {safe_new}？"),
+        UiLocale::EnUs => format!("Migrate {safe_old} to {safe_new} in terminal?"),
+    };
+    let body = match (new_is_aur, loc) {
+        (false, UiLocale::ZhCn) => format!(
+            "将打开外部终端先从官方仓库同步安装 {safe_new}，安装成功后再以安全模式卸载旧包 {safe_old}（绝不级联删除其他软件）。是否继续？"
+        ),
+        (true, UiLocale::ZhCn) => format!(
+            "将打开外部终端通过 AUR 助手构建安装 {safe_new}，安装成功后再以安全模式卸载旧包 {safe_old}（绝不级联删除其他软件）。是否继续？"
+        ),
+        (false, UiLocale::EnUs) => format!(
+            "Opens an interactive terminal to install {safe_new} via pacman -Syu --needed and then safely remove {safe_old} via pacman -Rn (never -Rns)."
+        ),
+        (true, UiLocale::EnUs) => format!(
+            "Opens an interactive terminal to build {safe_new} from AUR and then safely remove {safe_old} via pacman -Rn (never -Rns)."
+        ),
+    };
+    (heading, body)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MigrationFilter {
     All,
@@ -139,9 +289,14 @@ pub(super) fn format_candidate_repo_chip(
     loc: UiLocale,
 ) -> (String, &'static str, bool) {
     if cand.is_official {
-        let txt = match loc {
-            UiLocale::ZhCn => format!("官方 {}", cand.repo),
-            UiLocale::EnUs => format!("Official {}", cand.repo),
+        let repo = sanitize_migration_display_text(&cand.repo, MAX_REPO_NAME_CHARS);
+        let txt = if repo.is_empty() {
+            tr(loc, "官方", "Official").to_string()
+        } else {
+            match loc {
+                UiLocale::ZhCn => format!("官方 {repo}"),
+                UiLocale::EnUs => format!("Official {repo}"),
+            }
         };
         (txt, "nd-badge-ok", true)
     } else {

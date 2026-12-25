@@ -9,7 +9,10 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{InputSettingsKdl, NiriAction, open_fcitx5_config};
 
-use super::helpers::{build_xkb_options, parse_xkb_option};
+use super::helpers::{
+    REPEAT_DELAY_MAX_MS, REPEAT_DELAY_MIN_MS, REPEAT_RATE_MAX, REPEAT_RATE_MIN, build_xkb_options,
+    clamp_repeat_delay, clamp_repeat_rate, parse_xkb_option,
+};
 use super::settings_sections::{build_mouse_section, build_touchpad_section};
 use crate::domains::{
     BadgeKind, DomainCoordinator, build_form_grid, build_group_label, build_list, build_list_row,
@@ -126,8 +129,15 @@ pub(in super::super) fn build_input_settings_card(
     xkb_row.trailing.append(&xkb_dd);
     kb_list.append(&xkb_row.root);
 
-    let init_delay = input_cfg.borrow().repeat_delay_ms.clamp(150, 800);
-    let delay_adj = gtk4::Adjustment::new(f64::from(init_delay), 150.0, 800.0, 25.0, 50.0, 0.0);
+    let init_delay = clamp_repeat_delay(f64::from(input_cfg.borrow().repeat_delay_ms));
+    let delay_adj = gtk4::Adjustment::new(
+        f64::from(init_delay),
+        f64::from(REPEAT_DELAY_MIN_MS),
+        f64::from(REPEAT_DELAY_MAX_MS),
+        25.0,
+        50.0,
+        0.0,
+    );
     let delay_scale = gtk4::Scale::new(gtk4::Orientation::Horizontal, Some(&delay_adj));
     delay_scale.add_css_class("nd-tactile-slider");
     delay_scale.set_draw_value(false);
@@ -158,8 +168,15 @@ pub(in super::super) fn build_input_settings_card(
     delay_row.append(&delay_ro);
     kb_list.append(&delay_row);
 
-    let init_rate = input_cfg.borrow().repeat_rate.clamp(15, 80);
-    let rate_adj = gtk4::Adjustment::new(f64::from(init_rate), 15.0, 80.0, 5.0, 10.0, 0.0);
+    let init_rate = clamp_repeat_rate(f64::from(input_cfg.borrow().repeat_rate));
+    let rate_adj = gtk4::Adjustment::new(
+        f64::from(init_rate),
+        f64::from(REPEAT_RATE_MIN),
+        f64::from(REPEAT_RATE_MAX),
+        5.0,
+        10.0,
+        0.0,
+    );
     let rate_scale = gtk4::Scale::new(gtk4::Orientation::Horizontal, Some(&rate_adj));
     rate_scale.add_css_class("nd-tactile-slider");
     rate_scale.set_draw_value(false);
@@ -241,20 +258,24 @@ pub(in super::super) fn build_input_settings_card(
     }
     {
         let cfg = Rc::clone(&input_cfg);
-        let ro = delay_ro;
+        let ro_weak = delay_ro.downgrade();
         delay_scale.connect_value_changed(move |sc| {
-            let v = (sc.value().round() as u32).clamp(150, 800);
+            let v = clamp_repeat_delay(sc.value());
             cfg.borrow_mut().repeat_delay_ms = v;
-            ro.set_text(&format!("{v}ms"));
+            if let Some(ro) = ro_weak.upgrade() {
+                ro.set_text(&format!("{v}ms"));
+            }
         });
     }
     {
         let cfg = Rc::clone(&input_cfg);
-        let ro = rate_ro;
+        let ro_weak = rate_ro.downgrade();
         rate_scale.connect_value_changed(move |sc| {
-            let v = (sc.value().round() as u32).clamp(15, 80);
+            let v = clamp_repeat_rate(sc.value());
             cfg.borrow_mut().repeat_rate = v;
-            ro.set_text(&format!("{v}Hz"));
+            if let Some(ro) = ro_weak.upgrade() {
+                ro.set_text(&format!("{v}Hz"));
+            }
         });
     }
     {
@@ -269,7 +290,7 @@ pub(in super::super) fn build_input_settings_card(
     {
         let rt = runtime.clone();
         let cfg = Rc::clone(&input_cfg);
-        let badge = input_status_badge;
+        let badge_weak = input_status_badge.downgrade();
         let coord_c = coord.clone();
         save_input_btn.connect_clicked(move |btn| {
             let snap = cfg.borrow().clone();
@@ -278,16 +299,18 @@ pub(in super::super) fn build_input_settings_card(
             }
             btn.set_sensitive(false);
             btn.set_label(tr(loc, "保存中…", "Saving…"));
-            badge.set_visible(true);
-            set_badge_state(&badge, BadgeKind::Neutral, tr(loc, "校验中…", "Validating…"));
+            if let Some(badge) = badge_weak.upgrade() {
+                badge.set_visible(true);
+                set_badge_state(&badge, BadgeKind::Neutral, tr(loc, "校验中…", "Validating…"));
+            }
             let root = rt.niri_root_config.clone();
             let target = root
                 .parent()
                 .unwrap_or_else(|| std::path::Path::new("."))
                 .join("conf/input.kdl");
             let niri_c = rt.niri.clone();
-            let badge_done = badge.clone();
-            let btn_done = btn.clone();
+            let badge_done = badge_weak.clone();
+            let btn_done = btn.downgrade();
             let coord_done = coord_c.clone();
             rt.spawn_on_main(
                 async move {
@@ -305,13 +328,17 @@ pub(in super::super) fn build_input_settings_card(
                     res.map(|()| reload_err).map_err(|e| e.to_string())
                 },
                 move |res| {
-                    btn_done.set_label(tr(loc, "保存输入设置", "Save Input Settings"));
-                    btn_done.set_sensitive(true);
+                    if let Some(btn) = btn_done.upgrade() {
+                        btn.set_label(tr(loc, "保存输入设置", "Save Input Settings"));
+                        btn.set_sensitive(true);
+                    }
                     match res {
                         Ok(None) => {
-                            let msg = tr(loc, "已保存并校验", "Saved & Validated");
-                            set_badge_state(&badge_done, BadgeKind::Ok, msg);
-                            badge_done.set_tooltip_text(Some("conf/input.kdl"));
+                            if let Some(badge) = badge_done.upgrade() {
+                                let msg = tr(loc, "已保存并校验", "Saved & Validated");
+                                set_badge_state(&badge, BadgeKind::Ok, msg);
+                                badge.set_tooltip_text(Some("conf/input.kdl"));
+                            }
                             coord_done.toast(tr(
                                 loc,
                                 "输入设备配置已保存并通过校验。",
@@ -319,9 +346,11 @@ pub(in super::super) fn build_input_settings_card(
                             ));
                         }
                         Ok(Some(reload_err)) => {
-                            let msg = tr(loc, "已保存 · 重载失败", "Saved · Reload Failed");
-                            set_badge_state(&badge_done, BadgeKind::Warn, msg);
-                            badge_done.set_tooltip_text(Some(&reload_err));
+                            if let Some(badge) = badge_done.upgrade() {
+                                let msg = tr(loc, "已保存 · 重载失败", "Saved · Reload Failed");
+                                set_badge_state(&badge, BadgeKind::Warn, msg);
+                                badge.set_tooltip_text(Some(&reload_err));
+                            }
                             coord_done.toast(&match loc {
                                 UiLocale::ZhCn => {
                                     format!("已保存 input.kdl，但实时重载失败：{reload_err}")
@@ -332,9 +361,11 @@ pub(in super::super) fn build_input_settings_card(
                             });
                         }
                         Err(err) => {
-                            let msg = tr(loc, "校验未通过已回滚", "Validation Rolled Back");
-                            set_badge_state(&badge_done, BadgeKind::Err, msg);
-                            badge_done.set_tooltip_text(Some(&err));
+                            if let Some(badge) = badge_done.upgrade() {
+                                let msg = tr(loc, "校验未通过已回滚", "Validation Rolled Back");
+                                set_badge_state(&badge, BadgeKind::Err, msg);
+                                badge.set_tooltip_text(Some(&err));
+                            }
                             coord_done.toast(&match loc {
                                 UiLocale::ZhCn => format!("保存输入设置失败：{err}"),
                                 UiLocale::EnUs => format!("Failed saving input settings: {err}"),

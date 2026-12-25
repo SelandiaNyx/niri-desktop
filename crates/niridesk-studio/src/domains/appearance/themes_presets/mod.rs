@@ -22,11 +22,43 @@ pub(super) use archetypes_card::build_archetypes_card;
 pub(super) use archetypes_card::format_geometry_badge;
 pub(super) use presets_card::build_presets_card;
 
-/// Round and clamp a percentage slider reading while safely falling back on `NaN` or `±Inf`.
+pub(super) const OPACITY_PCT_MIN: f64 = 65.0;
+pub(super) const OPACITY_PCT_MAX: f64 = 100.0;
+pub(super) const OPACITY_PCT_DEFAULT: f64 = 95.0;
+pub(super) const FONT_SCALE_PCT_MIN: f64 = 85.0;
+pub(super) const FONT_SCALE_PCT_MAX: f64 = 135.0;
+pub(super) const FONT_SCALE_PCT_DEFAULT: f64 = 100.0;
+
+/// Round and clamp a percentage slider reading while safely falling back on `NaN`, `±Inf`,
+/// or swapped/non-finite bounds.
 pub(super) fn clamp_slider_pct(raw: f64, min: f64, max: f64, fallback: f64) -> f64 {
-    if !raw.is_finite() {
-        fallback.clamp(min, max)
+    let (lo, hi) = if min.is_finite() && max.is_finite() {
+        if min <= max { (min, max) } else { (max, min) }
     } else {
-        raw.round().clamp(min, max)
+        (0.0, 100.0)
+    };
+    if raw.is_finite() {
+        raw.round().clamp(lo, hi)
+    } else if fallback.is_finite() {
+        fallback.clamp(lo, hi)
+    } else {
+        lo
     }
+}
+
+/// Convert a raw opacity percentage slider reading into a finite override ratio in `[0.65, 1.0]`.
+pub(super) fn opacity_ratio_from_slider(raw_pct: f64) -> f32 {
+    (clamp_slider_pct(raw_pct, OPACITY_PCT_MIN, OPACITY_PCT_MAX, OPACITY_PCT_DEFAULT) as f32)
+        / 100.0
+}
+
+/// Convert a raw font-scale percentage slider reading into a finite scale ratio in `[0.85, 1.35]`.
+pub(super) fn font_scale_from_slider(raw_pct: f64) -> f32 {
+    (clamp_slider_pct(
+        raw_pct,
+        FONT_SCALE_PCT_MIN,
+        FONT_SCALE_PCT_MAX,
+        FONT_SCALE_PCT_DEFAULT,
+    ) as f32)
+        / 100.0
 }

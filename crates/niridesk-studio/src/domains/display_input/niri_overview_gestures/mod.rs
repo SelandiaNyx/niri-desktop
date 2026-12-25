@@ -2,13 +2,16 @@
 //! (`display-overview-gestures` inside Sub-Tab 3 `"layout"`).
 //!
 //! - **What this file owns**:
-//!   Structured controls for `OverviewSettingsKdl` (`conf/desktop-settings.kdl`: zoom, optional
-//!   backdrop color, workspace shadow, live Toggle Overview button) and `GesturesSettingsKdl`
-//!   (`conf/input.kdl`: 4-corner hot-corners, `dnd-edge-view-scroll`, `dnd-edge-workspace-switch`).
+//!   1. Pure finite-guarded clamping helpers [`clamp_overview_zoom`] (`0.1..=1.0`, step `0.01`)
+//!      and [`clamp_dnd_trigger_px`] (`1..=500` px) shared by widget initialization and callbacks.
+//!   2. Structured controls for `OverviewSettingsKdl` (`conf/desktop-settings.kdl`: zoom, optional
+//!      backdrop color, workspace shadow, live Toggle Overview button) and `GesturesSettingsKdl`
+//!      (`conf/input.kdl`: 4-corner hot-corners, `dnd-edge-view-scroll`, `dnd-edge-workspace-switch`).
 //! - **Explicitly does NOT touch**: Never writes `conf/display-settings.kdl` or `conf/workspaces.kdl`.
 //! - **Fault-isolation & safety boundaries**: Reloads the latest `DesktopSettingsKdl` /
 //!   `InputSettingsKdl` immediately before mutating so unrelated layout/input keys are preserved,
-//!   validates via `niri validate -c` atomically, and skips disk/IPC writes in `read_only_mode`.
+//!   validates via `niri validate -c` atomically, breaks widget strong-ref cycles via
+//!   `glib::WeakRef`, and skips disk/IPC writes in `read_only_mode`.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -23,6 +26,41 @@ use crate::domains::{
     build_segmented, set_badge_state, set_pointer,
 };
 use crate::runtime::{StudioInitialData, StudioRuntime};
+
+/// Overview zoom bounds, snap scale (`0.01` step), and non-finite fallback.
+const OVERVIEW_ZOOM_MIN: f64 = 0.1;
+const OVERVIEW_ZOOM_MAX: f64 = 1.0;
+const OVERVIEW_ZOOM_STEPS_PER_UNIT: f64 = 100.0;
+const OVERVIEW_ZOOM_FALLBACK: f64 = 0.5;
+
+/// Drag-and-drop edge trigger dimension bounds (px) and matching schema defaults.
+const DND_TRIGGER_MIN_PX: u32 = 1;
+const DND_TRIGGER_MAX_PX: u32 = 500;
+const DND_DEFAULT_VIEW_SCROLL_WIDTH_PX: u32 = 30;
+const DND_DEFAULT_WORKSPACE_HEIGHT_PX: u32 = 50;
+
+/// Clamp and snap a raw overview zoom factor into `0.1..=1.0` (`0.01` step), returning `0.5` for
+/// non-finite input.
+///
+/// Clamping in `f64` *before* multiplying by `100.0` prevents `f64::MAX` overflow.
+pub(super) fn clamp_overview_zoom(raw: f64) -> f64 {
+    if !raw.is_finite() {
+        return OVERVIEW_ZOOM_FALLBACK;
+    }
+    let clamped = raw.clamp(OVERVIEW_ZOOM_MIN, OVERVIEW_ZOOM_MAX);
+    ((clamped * OVERVIEW_ZOOM_STEPS_PER_UNIT).round() / OVERVIEW_ZOOM_STEPS_PER_UNIT)
+        .clamp(OVERVIEW_ZOOM_MIN, OVERVIEW_ZOOM_MAX)
+}
+
+/// Round and clamp a DnD edge trigger threshold into `1..=500` px, returning clamped `fallback`
+/// for non-finite input.
+pub(super) fn clamp_dnd_trigger_px(raw: f64, fallback: u32) -> u32 {
+    if !raw.is_finite() {
+        return fallback.clamp(DND_TRIGGER_MIN_PX, DND_TRIGGER_MAX_PX);
+    }
+    raw.round()
+        .clamp(f64::from(DND_TRIGGER_MIN_PX), f64::from(DND_TRIGGER_MAX_PX)) as u32
+}
 
 /// Build Card `"display-overview-gestures"` for Domain 3 Sub-Tab `"layout"`.
 pub(super) fn build_overview_gestures_card(
@@ -88,7 +126,9 @@ pub(super) fn build_overview_gestures_card(
         )),
         false,
     );
-    let init_zoom = ov_state.borrow().zoom.unwrap_or(0.5);
+    let init_zoom =
+        clamp_overview_zoom(ov_state.borrow().zoom.unwrap_or(OVERVIEW_ZOOM_FALLBACK))
+            .clamp(0.25, 1.0);
     let zoom_scale = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, 0.25, 1.0, 0.05);
     zoom_scale.set_size_request(140, -1);
     zoom_scale.set_draw_value(true);
@@ -102,22 +142,31 @@ pub(super) fn build_overview_gestures_card(
         .build();
     zoom_scale.set_sensitive(!runtime.read_only_mode && zoom_default_sw.is_active());
     set_pointer(&zoom_default_sw);
+    // Use WeakRef on both sides to break the `zoom_default_sw <-> zoom_scale` strong-ref cycle.
     {
         let st = Rc::clone(&ov_state);
-        let sc = zoom_scale.clone();
+        let sc = zoom_scale.downgrade();
         let ro = runtime.read_only_mode;
         zoom_default_sw.connect_state_set(move |_, active| {
-            sc.set_sensitive(!ro && active);
-            st.borrow_mut().zoom = if active { Some(sc.value()) } else { None };
+            if let Some(scale) = sc.upgrade() {
+                scale.set_sensitive(!ro && active);
+                st.borrow_mut().zoom = if active {
+                    Some(clamp_overview_zoom(scale.value()))
+                } else {
+                    None
+                };
+            } else if !active {
+                st.borrow_mut().zoom = None;
+            }
             glib::Propagation::Proceed
         });
     }
     {
         let st = Rc::clone(&ov_state);
-        let sw = zoom_default_sw.clone();
+        let sw = zoom_default_sw.downgrade();
         zoom_scale.connect_value_changed(move |sc| {
-            if sw.is_active() {
-                st.borrow_mut().zoom = Some((sc.value() * 100.0).round() / 100.0);
+            if sw.upgrade().is_some_and(|w| w.is_active()) {
+                st.borrow_mut().zoom = Some(clamp_overview_zoom(sc.value()));
             }
         });
     }
@@ -265,14 +314,23 @@ pub(super) fn build_overview_gestures_card(
             glib::Propagation::Proceed
         });
     }
-    let vs_width = gtk4::SpinButton::with_range(1.0, 500.0, 5.0);
-    vs_width.set_value(f64::from(g_now.dnd_edge_view_scroll_trigger_width));
+    let vs_width = gtk4::SpinButton::with_range(
+        f64::from(DND_TRIGGER_MIN_PX),
+        f64::from(DND_TRIGGER_MAX_PX),
+        5.0,
+    );
+    let init_vs_width = clamp_dnd_trigger_px(
+        f64::from(g_now.dnd_edge_view_scroll_trigger_width),
+        DND_DEFAULT_VIEW_SCROLL_WIDTH_PX,
+    );
+    vs_width.set_value(f64::from(init_vs_width));
     vs_width.set_sensitive(!runtime.read_only_mode);
     vs_width.set_tooltip_text(Some(tr(loc, "触发宽度（像素）", "Trigger width (px)")));
     {
         let s = Rc::clone(&gest_state);
         vs_width.connect_value_changed(move |sp| {
-            s.borrow_mut().dnd_edge_view_scroll_trigger_width = sp.value().round() as u32;
+            s.borrow_mut().dnd_edge_view_scroll_trigger_width =
+                clamp_dnd_trigger_px(sp.value(), DND_DEFAULT_VIEW_SCROLL_WIDTH_PX);
         });
     }
     view_scroll_row.trailing.append(&vs_width);
@@ -302,14 +360,23 @@ pub(super) fn build_overview_gestures_card(
             glib::Propagation::Proceed
         });
     }
-    let ws_height = gtk4::SpinButton::with_range(1.0, 500.0, 5.0);
-    ws_height.set_value(f64::from(g_now.dnd_edge_workspace_switch_trigger_height));
+    let ws_height = gtk4::SpinButton::with_range(
+        f64::from(DND_TRIGGER_MIN_PX),
+        f64::from(DND_TRIGGER_MAX_PX),
+        5.0,
+    );
+    let init_ws_height = clamp_dnd_trigger_px(
+        f64::from(g_now.dnd_edge_workspace_switch_trigger_height),
+        DND_DEFAULT_WORKSPACE_HEIGHT_PX,
+    );
+    ws_height.set_value(f64::from(init_ws_height));
     ws_height.set_sensitive(!runtime.read_only_mode);
     ws_height.set_tooltip_text(Some(tr(loc, "触发高度（像素）", "Trigger height (px)")));
     {
         let s = Rc::clone(&gest_state);
         ws_height.connect_value_changed(move |sp| {
-            s.borrow_mut().dnd_edge_workspace_switch_trigger_height = sp.value().round() as u32;
+            s.borrow_mut().dnd_edge_workspace_switch_trigger_height =
+                clamp_dnd_trigger_px(sp.value(), DND_DEFAULT_WORKSPACE_HEIGHT_PX);
         });
     }
     ws_switch_row.trailing.append(&ws_height);
@@ -325,14 +392,15 @@ pub(super) fn build_overview_gestures_card(
     body.append(&dnd_disc);
 
     // Save handler: reload latest files first so sibling fields are never clobbered.
+    // Downgrade badge and button handles to avoid a `save_btn` self-cycle and prevent
+    // retaining destroyed widgets across async validation/reload.
     {
         let rt = runtime.clone();
         let ov_s = Rc::clone(&ov_state);
         let gest_s = Rc::clone(&gest_state);
-        let badge = status_badge.clone();
-        let btn = save_btn.clone();
+        let badge = status_badge.downgrade();
         let _coord_ref = coord;
-        save_btn.connect_clicked(move |_| {
+        save_btn.connect_clicked(move |btn| {
             if rt.read_only_mode {
                 return;
             }
@@ -347,7 +415,7 @@ pub(super) fn build_overview_gestures_card(
             let in_path = niri_dir.join("conf/input.kdl");
             btn.set_sensitive(false);
             let badge_done = badge.clone();
-            let btn_done = btn.clone();
+            let btn_done = btn.downgrade();
             rt.spawn_on_main(
                 async move {
                     let mut desk = DesktopSettingsKdl::load_from(&desk_path)?;
@@ -366,7 +434,12 @@ pub(super) fn build_overview_gestures_card(
                     Ok::<(), niridesk_sys::SystemOpsError>(())
                 },
                 move |res| {
-                    btn_done.set_sensitive(true);
+                    if let Some(b_btn) = btn_done.upgrade() {
+                        b_btn.set_sensitive(true);
+                    }
+                    let Some(badge_done) = badge_done.upgrade() else {
+                        return;
+                    };
                     badge_done.set_visible(true);
                     match res {
                         Ok(()) => {
@@ -392,3 +465,6 @@ pub(super) fn build_overview_gestures_card(
 
     card
 }
+
+#[cfg(test)]
+mod tests;

@@ -17,7 +17,78 @@ pub(super) fn format_scene_layer_badge(is_bottom: bool, mouse_on: bool, locale: 
     }
 }
 
+/// Normalized bounds for a dynamic `project.json` slider so `clamp` and GTK adjustments never
+/// panic or propagate `NaN`/`±Inf`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct SceneSliderBounds {
+    pub(super) min: f64,
+    pub(super) max: f64,
+    pub(super) adj_max: f64,
+    pub(super) step: f64,
+    pub(super) default: f64,
+}
+
+/// Sanitizes `(min, max, step, default)` for a dynamic scene slider.
+pub(super) fn sanitize_scene_slider_bounds(
+    min: f64,
+    max: f64,
+    step: f64,
+    default: f64,
+    precision: usize,
+) -> SceneSliderBounds {
+    let safe_step = if step.is_finite() && step > 0.0 {
+        step
+    } else {
+        10_f64.powi(-(precision.min(4) as i32))
+    };
+    let (lo, hi) = match (min.is_finite(), max.is_finite()) {
+        (true, true) => {
+            if min <= max {
+                (min, max)
+            } else {
+                (max, min)
+            }
+        }
+        (true, false) => (min, min + safe_step),
+        (false, true) => (max - safe_step, max),
+        (false, false) => (0.0, 1.0),
+    };
+    let adj_max = hi.max(lo + safe_step);
+    let safe_default = if default.is_finite() {
+        default.clamp(lo, hi)
+    } else {
+        lo
+    };
+    SceneSliderBounds {
+        min: lo,
+        max: hi,
+        adj_max,
+        step: safe_step,
+        default: safe_default,
+    }
+}
+
+/// Clamps a dynamic scene slider reading into `[min, max]`, falling back on `NaN`/`±Inf` or
+/// invalid bounds.
+pub(super) fn clamp_scene_slider_value(raw: f64, min: f64, max: f64, fallback: f64) -> f64 {
+    let (lo, hi) = if min.is_finite() && max.is_finite() {
+        if min <= max { (min, max) } else { (max, min) }
+    } else {
+        (0.0, 1.0)
+    };
+    if raw.is_finite() {
+        raw.clamp(lo, hi)
+    } else if fallback.is_finite() {
+        fallback.clamp(lo, hi)
+    } else {
+        lo
+    }
+}
+
 pub(super) fn format_scene_slider_value(v: f64, precision: usize) -> String {
+    if !v.is_finite() {
+        return "0".to_string();
+    }
     if precision == 0 {
         format!("{}", v.round() as i64)
     } else {
