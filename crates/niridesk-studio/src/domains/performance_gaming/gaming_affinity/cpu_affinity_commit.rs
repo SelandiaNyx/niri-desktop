@@ -59,15 +59,15 @@ enum CpuCommitError {
 }
 
 pub(super) fn build_cpu_commit_binding(ctx: CpuCommitCtx<'_>) -> Rc<dyn Fn(Option<Vec<u32>>)> {
-    let mb_w = ctx.menu_btn.clone();
-    let pop_w = ctx.popover.clone();
+    let mb_w = ctx.menu_btn.downgrade();
+    let pop_w = ctx.popover.downgrade();
     let desktop_id = ctx.app.desktop_id.clone();
     let app_name = ctx.app_title.to_string();
     let prefs_r = Rc::clone(ctx.cpu_prefs);
     let topo_r = Rc::clone(ctx.topo);
     let idx_r = Rc::clone(ctx.app_index);
     let rt_c = ctx.rt.clone();
-    let badge_c = ctx.card_badge.clone();
+    let badge_c = ctx.card_badge.downgrade();
     let coord_c = ctx.coord.clone();
     let subapp_pkg_c = ctx.waydroid_subapp_pkg;
     let is_waydroid_container = ctx.is_waydroid_container;
@@ -89,7 +89,9 @@ pub(super) fn build_cpu_commit_binding(ctx: CpuCommitCtx<'_>) -> Rc<dyn Fn(Optio
                 }
             });
 
-            pop_w.popdown();
+            if let Some(pop) = pop_w.upgrade() {
+                pop.popdown();
+            }
             let id_bg = desktop_id.clone();
             let app_bg = app_name.clone();
             let idx_bg = (*idx_r).clone();
@@ -110,11 +112,13 @@ pub(super) fn build_cpu_commit_binding(ctx: CpuCommitCtx<'_>) -> Rc<dyn Fn(Optio
 
             let needs_polkit = is_waydroid_container || subapp_bg.is_some();
             let execute_commit = move || {
-                set_badge_state(
-                    &badge_fin,
-                    BadgeKind::Neutral,
-                    tr(loc, "应用中…", "Applying..."),
-                );
+                if let Some(badge) = badge_fin.upgrade() {
+                    set_badge_state(
+                        &badge,
+                        BadgeKind::Neutral,
+                        tr(loc, "应用中…", "Applying..."),
+                    );
+                }
                 let badge_done = badge_fin.clone();
                 coord_exec.spawn_scoped(
                     &rt_exec,
@@ -265,23 +269,31 @@ pub(super) fn build_cpu_commit_binding(ctx: CpuCommitCtx<'_>) -> Rc<dyn Fn(Optio
                                     prefs_fin
                                         .borrow_mut()
                                         .insert(id_fin.clone(), list.to_vec());
-                                    mb_fin.add_css_class("active");
+                                    if let Some(mb) = mb_fin.upgrade() {
+                                        mb.add_css_class("active");
+                                    }
                                 }
                                 None => {
                                     prefs_fin.borrow_mut().remove(&id_fin);
-                                    mb_fin.remove_css_class("active");
+                                    if let Some(mb) = mb_fin.upgrade() {
+                                        mb.remove_css_class("active");
+                                    }
                                 }
                             }
                             let new_lbl =
                                 format_cpu_binding_button_label(saved_ref, &topo_fin, loc);
-                            mb_fin.set_label(&new_lbl);
+                            if let Some(mb) = mb_fin.upgrade() {
+                                mb.set_label(&new_lbl);
+                            }
 
-                            set_badge_state(
-                                &badge_done,
-                                BadgeKind::Ok,
-                                tr(loc, "已保存", "Saved"),
-                            );
-                            badge_done.set_tooltip_text(Some("cpu_affinity_prefs.json"));
+                            if let Some(badge) = badge_done.upgrade() {
+                                set_badge_state(
+                                    &badge,
+                                    BadgeKind::Ok,
+                                    tr(loc, "已保存", "Saved"),
+                                );
+                                badge.set_tooltip_text(Some("cpu_affinity_prefs.json"));
+                            }
 
                             let msg = match report {
                                 CpuCommitReport::WaydroidContainer {
@@ -373,11 +385,13 @@ pub(super) fn build_cpu_commit_binding(ctx: CpuCommitCtx<'_>) -> Rc<dyn Fn(Optio
                             coord_fin.toast(&msg);
                         }
                         Err(CpuCommitError::Cancelled) => {
-                            set_badge_state(
-                                &badge_done,
-                                BadgeKind::Neutral,
-                                tr(loc, "未变更", "Unchanged"),
-                            );
+                            if let Some(badge) = badge_done.upgrade() {
+                                set_badge_state(
+                                    &badge,
+                                    BadgeKind::Neutral,
+                                    tr(loc, "未变更", "Unchanged"),
+                                );
+                            }
                             coord_fin.toast(tr(
                                 loc,
                                 "已取消 Polkit 授权，容器核心绑定未变更。",
@@ -385,12 +399,14 @@ pub(super) fn build_cpu_commit_binding(ctx: CpuCommitCtx<'_>) -> Rc<dyn Fn(Optio
                             ));
                         }
                         Err(CpuCommitError::Failed(err)) => {
-                            set_badge_state(
-                                &badge_done,
-                                BadgeKind::Err,
-                                tr(loc, "未生效", "Not Applied"),
-                            );
-                            badge_done.set_tooltip_text(Some(&err));
+                            if let Some(badge) = badge_done.upgrade() {
+                                set_badge_state(
+                                    &badge,
+                                    BadgeKind::Err,
+                                    tr(loc, "未生效", "Not Applied"),
+                                );
+                                badge.set_tooltip_text(Some(&err));
+                            }
                             coord_fin.toast(&match loc {
                                 UiLocale::ZhCn => format!("保存 CPU 绑核配置失败：{err}"),
                                 UiLocale::EnUs => format!("Failed saving CPU affinity: {err}"),
@@ -427,8 +443,9 @@ pub(super) fn build_cpu_commit_binding(ctx: CpuCommitCtx<'_>) -> Rc<dyn Fn(Optio
                         "Requests Polkit authorization to pin live Waydroid Android processes. Reset to Auto at any time.",
                     )
                 };
+                let mb_anchor = mb_w.upgrade();
                 super::super::confirm_suggested(
-                    Some(&mb_w),
+                    mb_anchor.as_ref(),
                     heading,
                     body,
                     tr(loc, "授权并应用", "Authorize & Apply"),
