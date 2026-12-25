@@ -17,6 +17,8 @@ mod output_row;
 mod smart_policies_card;
 
 #[cfg(test)]
+mod helpers_tests;
+#[cfg(test)]
 mod tests;
 
 pub(super) use assignment_card::build_output_assignment_card;

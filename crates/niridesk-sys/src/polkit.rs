@@ -12,9 +12,11 @@
 //!   timed-out sync children; never invokes a shell implicitly.
 
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read};
 use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -72,14 +74,29 @@ impl PkexecError {
     }
 }
 
-fn bin_in_path(bin: &str) -> bool {
-    let Some(path_var) = env::var_os("PATH") else {
-        return false;
-    };
-    env::split_paths(&path_var).any(|dir| {
-        let p = dir.join(bin);
-        fs::metadata(&p).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+/// Resolve a bare executable name strictly within absolute, non-empty `PATH` segments.
+///
+/// Rejects empty names, `.`, `..`, `/`, and `\0`, and skips empty or relative `PATH` entries so
+/// lookups never consult CWD. Returning an absolute path lets `build_pkexec_*_command` avoid
+/// `execvp` re-reading the parent process's `PATH` after `env_clear()`.
+fn resolve_bin_in_path_var(bin: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
+    if bin.is_empty() || bin == "." || bin == ".." || bin.contains('/') || bin.contains('\0') {
+        return None;
+    }
+    let path_var = path_var?;
+    env::split_paths(path_var).find_map(|dir| {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            return None;
+        }
+        let candidate = dir.join(bin);
+        fs::metadata(&candidate)
+            .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+            .then_some(candidate)
     })
+}
+
+fn resolve_bin_in_path(bin: &str) -> Option<PathBuf> {
+    resolve_bin_in_path_var(bin, env::var_os("PATH").as_deref())
 }
 
 /// Read up to `max_bytes` from `reader` into a `Vec<u8>`, draining any surplus bytes in a fixed
@@ -140,7 +157,10 @@ fn kill_and_reap_bounded(child: &mut std::process::Child) -> bool {
     false
 }
 
-/// Execute a synchronous command with `LC_ALL=C`, bounded stdout/stderr, and a hard timeout.
+/// Execute a caller-configured synchronous command with bounded stdout/stderr and a hard timeout.
+///
+/// Callers needing environment sanitization (`env_clear()`, `LC_ALL=C`, minimal `PATH`) must
+/// configure `cmd` beforehand or use [`run_pkexec_sync`].
 pub fn run_command_output_bounded_sync(
     mut cmd: StdCommand,
     timeout: Duration,
@@ -279,9 +299,9 @@ pub async fn run_command_output_bounded_async(
     }
 }
 
-/// Build a sanitized `std::process::Command` for `pkexec`.
-fn build_pkexec_std_command(args: &[String]) -> StdCommand {
-    let mut cmd = StdCommand::new("pkexec");
+/// Build a sanitized `std::process::Command` for the resolved absolute `pkexec` path.
+fn build_pkexec_std_command(pkexec_bin: &Path, args: &[String]) -> StdCommand {
+    let mut cmd = StdCommand::new(pkexec_bin);
     cmd.args(args)
         .env_clear()
         .env("PATH", SANITIZED_PKEXEC_PATH)
@@ -290,9 +310,9 @@ fn build_pkexec_std_command(args: &[String]) -> StdCommand {
     cmd
 }
 
-/// Build a sanitized `tokio::process::Command` for `pkexec`.
-fn build_pkexec_tokio_command(args: &[String]) -> TokioCommand {
-    let mut cmd = TokioCommand::new("pkexec");
+/// Build a sanitized `tokio::process::Command` for the resolved absolute `pkexec` path.
+fn build_pkexec_tokio_command(pkexec_bin: &Path, args: &[String]) -> TokioCommand {
+    let mut cmd = TokioCommand::new(pkexec_bin);
     cmd.args(args)
         .env_clear()
         .env("PATH", SANITIZED_PKEXEC_PATH)
@@ -307,11 +327,9 @@ pub fn run_pkexec_sync(
     timeout: Duration,
     label: &str,
 ) -> Result<Output, PkexecError> {
-    if !bin_in_path("pkexec") {
-        return Err(PkexecError::NotFound);
-    }
+    let pkexec_bin = resolve_bin_in_path("pkexec").ok_or(PkexecError::NotFound)?;
     let out = run_command_output_bounded_sync(
-        build_pkexec_std_command(args),
+        build_pkexec_std_command(&pkexec_bin, args),
         timeout,
         DEFAULT_MAX_OUTPUT_BYTES,
         label,
@@ -340,11 +358,9 @@ pub async fn run_pkexec_async(
     timeout: Duration,
     label: &str,
 ) -> Result<Output, PkexecError> {
-    if !bin_in_path("pkexec") {
-        return Err(PkexecError::NotFound);
-    }
+    let pkexec_bin = resolve_bin_in_path("pkexec").ok_or(PkexecError::NotFound)?;
     run_command_output_bounded_async(
-        build_pkexec_tokio_command(args),
+        build_pkexec_tokio_command(&pkexec_bin, args),
         timeout,
         DEFAULT_MAX_OUTPUT_BYTES,
         label,
@@ -407,5 +423,71 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, PkexecError::TimedOut { .. }));
+    }
+
+    #[test]
+    fn resolve_bin_in_path_rejects_bad_names_and_relative_or_empty_segments() {
+        let tmp = env::temp_dir().join(format!(
+            "niridesk-polkit-path-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let tool = tmp.join("tool-bin");
+        fs::write(&tool, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut path_with_noise = std::ffi::OsString::from(":./bin:relative/dir:");
+        path_with_noise.push(&tmp);
+        assert_eq!(
+            resolve_bin_in_path_var("tool-bin", Some(&path_with_noise)),
+            Some(tool.clone())
+        );
+        assert_eq!(
+            resolve_bin_in_path_var("tool-bin", Some(OsStr::new(":./bin:relative/dir"))),
+            None
+        );
+        for bad in ["", ".", "..", "sub/tool-bin", "tool\0bin"] {
+            assert_eq!(
+                resolve_bin_in_path_var(bad, Some(&path_with_noise)),
+                None,
+                "expected rejection for {bad:?}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn build_pkexec_commands_use_resolved_path_and_clean_env() {
+        let bin = Path::new("/usr/bin/pkexec");
+        let args = vec!["true".to_string()];
+        let expected_env = vec![
+            ("LC_ALL", Some("C")),
+            ("NO_COLOR", Some("1")),
+            ("PATH", Some(SANITIZED_PKEXEC_PATH)),
+        ];
+
+        let std_cmd = build_pkexec_std_command(bin, &args);
+        assert_eq!(std_cmd.get_program(), bin.as_os_str());
+        let mut std_envs: Vec<_> = std_cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_str().unwrap(), v.and_then(|s| s.to_str())))
+            .collect();
+        std_envs.sort_unstable();
+        assert_eq!(std_envs, expected_env);
+
+        let tokio_cmd = build_pkexec_tokio_command(bin, &args);
+        assert_eq!(tokio_cmd.as_std().get_program(), bin.as_os_str());
+        let mut tokio_envs: Vec<_> = tokio_cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| (k.to_str().unwrap(), v.and_then(|s| s.to_str())))
+            .collect();
+        tokio_envs.sort_unstable();
+        assert_eq!(tokio_envs, expected_env);
     }
 }

@@ -115,7 +115,7 @@ impl<W: Write> Write for BoundedWriter<W> {
     }
 }
 
-fn validate_archive_entry_path(archive_path: &str) -> Result<(), CtlError> {
+pub(super) fn validate_archive_entry_path(archive_path: &str) -> Result<(), CtlError> {
     if archive_path.is_empty()
         || archive_path.contains('\0')
         || archive_path.contains('\\')

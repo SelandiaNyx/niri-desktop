@@ -792,3 +792,5 @@ fn write_doctor_bundle_tar_headers_strip_host_metadata_and_match_manifest() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+mod hardening_tests;

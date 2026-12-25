@@ -102,9 +102,23 @@ pub(crate) fn is_executable_regular_file(candidate: &Path) -> bool {
 }
 
 /// Search a colon-separated `PATH` string for an executable regular file named `bin`.
+///
+/// Rejects empty, `.`, `..`, NUL-containing, or slash-containing binary names, and skips empty
+/// or non-absolute `PATH` segments to prevent accidental resolution relative to the current
+/// working directory.
 pub(crate) fn executable_in_path(bin: &str, search_path: Option<&str>) -> bool {
+    if bin.is_empty()
+        || bin == "."
+        || bin == ".."
+        || bin.contains('/')
+        || bin.contains('\0')
+    {
+        return false;
+    }
     let Some(path_var) = search_path else {
         return false;
     };
-    env::split_paths(path_var).any(|dir| is_executable_regular_file(&dir.join(bin)))
+    env::split_paths(path_var)
+        .filter(|dir| !dir.as_os_str().is_empty() && dir.is_absolute())
+        .any(|dir| is_executable_regular_file(&dir.join(bin)))
 }

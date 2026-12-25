@@ -4,8 +4,9 @@
 //!   `mangohud`, `force_wayland`, and `custom_env` recipes inside
 //!   `$XDG_STATE_HOME/niridesk/app_launch_profiles.json` (`0o600`).
 //! - **Safety boundaries**: Enforces `^[A-Z_][A-Z0-9_]*$` naming, rejects `LD_*`, `PATH`,
-//!   `BASH_ENV`, and other hijackable variables, forbids CR/LF/NUL, caps JSON reads at `2 MiB`,
-//!   and strips invalid hand-edited entries on load without affecting sibling apps.
+//!   `BASH_ENV`, `SHELLOPTS`, `BASHOPTS`, `PS4`, and other hijackable variables, forbids ASCII
+//!   control characters, caps JSON reads at `2 MiB`, and strips invalid hand-edited entries on
+//!   load without affecting sibling apps.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -59,6 +60,9 @@ const FORBIDDEN_CUSTOM_ENV_VARS: &[&str] = &[
     "IFS",
     "ENV",
     "BASH_ENV",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "PS4",
     "CDPATH",
     "GLOBIGNORE",
     "PATH",
@@ -102,16 +106,17 @@ pub fn validate_env_var_name(name: &str) -> Result<(), SystemOpsError> {
     Ok(())
 }
 
-/// Validate a custom environment variable value (forbids NUL, CR, LF, and excessive length).
+/// Validate a custom environment variable value (forbids ASCII control characters and excessive
+/// length).
 pub fn validate_env_var_value(value: &str) -> Result<(), SystemOpsError> {
     if value.len() > MAX_CUSTOM_ENV_VALUE_BYTES {
         return Err(SystemOpsError::Validation(
             "environment variable value exceeds 4096 bytes".into(),
         ));
     }
-    if value.bytes().any(|b| matches!(b, b'\0' | b'\n' | b'\r')) {
+    if value.chars().any(|c| c.is_ascii_control()) {
         return Err(SystemOpsError::Validation(
-            "environment variable value must not contain NUL or newline characters".into(),
+            "environment variable value must not contain ASCII control characters".into(),
         ));
     }
     Ok(())

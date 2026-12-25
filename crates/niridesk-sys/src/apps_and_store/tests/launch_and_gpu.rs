@@ -16,6 +16,7 @@ use crate::device_tree::AppLaunchProfile;
 use crate::hardware::GpuDeviceInfo;
 
 use super::TempTestDir;
+use super::super::AppsStoreError;
 use super::super::desktop_scanner::{DesktopAppEntry, parse_desktop_entry_str};
 use super::super::launch_spec::{
     GpuLaunchMode, build_app_launch_spec, build_app_launch_spec_with_gpus,
@@ -678,4 +679,93 @@ fn app_launch_profile_wraps_gamemode_mangohud_wayland_custom_env_and_gpu_offload
         term_spec.args,
         vec!["-e", "gamemoderun", "mangohud", "/usr/games/cyber", "-dx12"]
     );
+}
+
+#[test]
+fn launch_spec_rejects_dangerous_env_bad_argv_double_wrap_and_double_hex_prefix() {
+    let tmp_dir = TempTestDir::new("niridesk-launch-i92");
+    let tmp = tmp_dir.path();
+    for bin in ["gamemoderun", "mangohud"] {
+        let p = tmp.join(bin);
+        fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path_str = tmp.to_string_lossy().into_owned();
+    let mk_app = |id: &str, argv: Vec<&str>| DesktopAppEntry {
+        desktop_id: id.into(),
+        desktop_path: PathBuf::from(format!("/usr/share/applications/{id}")),
+        name_en: "Test".into(),
+        name_zh: None, generic_name: None, comment_en: None, comment_zh: None, icon: None,
+        exec_raw: argv.join(" "),
+        exec_argv: argv.into_iter().map(str::to_string).collect(),
+        working_dir: None, terminal: false, categories: vec![], keywords: vec![],
+        startup_wm_class: None, prefers_dgpu: false,
+    };
+    let mk_gpu = |card: &str, bdf: &str, vid: &str, did: &str, drv: &str| GpuDeviceInfo {
+        card_name: card.into(),
+        sysfs_card_path: tmp.join(card),
+        sysfs_device_path: tmp.join(card).join("device"),
+        render_node: None, pci_bdf: bdf.into(), vendor_id: vid.into(), device_id: did.into(),
+        driver: drv.into(), model_name: format!("{vid}:{did}"),
+        has_connected_display: card == "card0",
+    };
+
+    // 1. Shell-injection env keys (`SHELLOPTS`/`BASHOPTS`/`PS4`) and ASCII control chars rejected.
+    let wrap_profile = AppLaunchProfile {
+        gamemode: true,
+        mangohud: true,
+        force_wayland: false,
+        custom_env: BTreeMap::from([
+            ("DXVK_HUD".to_string(), "fps".to_string()),
+            ("SHELLOPTS".to_string(), "xtrace".to_string()),
+            ("BASHOPTS".to_string(), "xtrace".to_string()),
+            ("PS4".to_string(), "xtrace".to_string()),
+            ("BELL".to_string(), "a\x07b".to_string()),
+            ("ESC".to_string(), "\x1b[31mred".to_string()),
+        ]),
+    };
+    let run_wrap = |app: &DesktopAppEntry| {
+        build_app_launch_spec_with_gpus_and_profile(
+            app, GpuLaunchMode::Auto, Some(&path_str), false, &[], &wrap_profile,
+        )
+    };
+    let app = mk_app("good.desktop", vec!["/usr/games/cyber", "-dx12"]);
+    assert_eq!(
+        run_wrap(&app).unwrap().custom_env_overrides,
+        vec![("DXVK_HUD".to_string(), "fps".to_string())]
+    );
+
+    // 2. Empty/whitespace, leading-`-`, and embedded-NUL argv rejected with `InvalidExec`.
+    for bad_argv in [vec![], vec![""], vec!["   "], vec!["--help"], vec!["/bin/app", "a\0b"]] {
+        let bad = mk_app("bad.desktop", bad_argv);
+        assert!(matches!(run_wrap(&bad), Err(AppsStoreError::InvalidExec(id)) if id == "bad.desktop"));
+    }
+    let dash = mk_app("dash.desktop", vec!["--help"]);
+    assert!(matches!(
+        build_app_launch_spec_with_gpus(&dash, GpuLaunchMode::Auto, None, false, &[]),
+        Err(AppsStoreError::InvalidExec(id)) if id == "dash.desktop"
+    ));
+
+    // 3. Pre-wrapped `gamemoderun mangohud ...` is not double-wrapped with `mangohud`.
+    let pre = mk_app("pre.desktop", vec!["gamemoderun", "mangohud", "/usr/games/cyber", "-dx12"]);
+    let pre_spec = run_wrap(&pre).unwrap();
+    assert_eq!(pre_spec.program, "gamemoderun");
+    assert_eq!(pre_spec.args, vec!["mangohud", "/usr/games/cyber", "-dx12"]);
+
+    // 4. `normalize_pci_id_4hex` strips at most one `0x`/`0X` prefix (rejects `0x0x...`).
+    let igpu = mk_gpu("card0", "0000:00:02.0", "8086", "7d67", "i915");
+    let one = vec![igpu.clone(), mk_gpu("card1", "0000:0a:00.0", "0x8086", "0Xe20b", "xe")];
+    let ok = build_app_launch_spec_with_gpus(&app, GpuLaunchMode::Dgpu, None, false, &one).unwrap();
+    assert_eq!(
+        ok.env_overrides,
+        vec![
+            ("DRI_PRIME", "pci-0000_0a_00_0".to_string()),
+            ("MESA_VK_DEVICE_SELECT", "8086:e20b".to_string()),
+        ]
+    );
+    for (vid, did) in [("0x0x8086", "0xe20b"), ("0x8086", "0x0xe20b"), ("0x0x8086", "0x0xe20b")] {
+        let dbl = vec![igpu.clone(), mk_gpu("card1", "0000:0a:00.0", vid, did, "xe")];
+        let no_vk = build_app_launch_spec_with_gpus(&app, GpuLaunchMode::Dgpu, None, false, &dbl).unwrap();
+        assert_eq!(no_vk.env_overrides, vec![("DRI_PRIME", "pci-0000_0a_00_0".to_string())]);
+    }
 }

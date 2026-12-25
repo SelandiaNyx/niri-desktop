@@ -1,6 +1,7 @@
 //! Unit tests for `omniray_dev` covering core utilities, Cron/HTTP/errno/signal/Unicode tools,
 //! and strict anti-hijack checks ensuring bare words never steal desktop app search.
 
+use super::core_tools::{eval_b64_decode, eval_url_decode};
 use super::sysadmin_tools::eval_cron_at;
 use super::try_eval_dev_tool;
 
@@ -215,4 +216,34 @@ fn umask_ipv6_cidr_hidpi_and_data_rates_work_without_hijack() {
         "119.2093 MiB/s"
     );
     assert!(eval_omni_expression("100/s in Mbps").is_none());
+}
+
+#[test]
+fn base64_and_url_decode_reject_empty_whitespace_and_control_injections() {
+    // Direct `eval_b64_decode` rejects empty and whitespace-only payloads.
+    assert!(eval_b64_decode("").is_none());
+    assert!(eval_b64_decode("   ").is_none());
+    assert!(eval_b64_decode("\t\n ").is_none());
+    assert!(try_eval_dev_tool("b64dec    ").is_none());
+
+    // Direct `eval_url_decode` rejects empty, NUL (%00), and ANSI ESC (%1B) injections.
+    assert!(eval_url_decode("").is_none());
+    assert!(try_eval_dev_tool("urldecode    ").is_none());
+    assert!(eval_url_decode("%00").is_none());
+    assert!(try_eval_dev_tool("urldecode a%00b").is_none());
+    assert!(try_eval_dev_tool("urldecode %1B[31mred").is_none());
+    assert!(try_eval_dev_tool("urldecode %1b").is_none());
+    assert!(try_eval_dev_tool("urldecode %07").is_none());
+
+    // Preserves RFC 3986 literal `+`, decodes `%20` to space, and keeps valid `%0A`/`%09`.
+    assert_eq!(
+        try_eval_dev_tool("urldecode a+b%20c").unwrap().primary_output,
+        "a+b c"
+    );
+    assert_eq!(
+        try_eval_dev_tool("urldecode line1%0Aline2%09tab")
+            .unwrap()
+            .primary_output,
+        "line1\nline2\ttab"
+    );
 }

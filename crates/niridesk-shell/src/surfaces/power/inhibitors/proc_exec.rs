@@ -49,6 +49,10 @@ pub(crate) fn resolve_system_bin(name: &str, search_dirs: &[&Path]) -> Option<Pa
     }
 
     for dir in search_dirs {
+        // Skip empty or relative entries so resolution never falls back to CWD or yields relative paths.
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            continue;
+        }
         let candidate = dir.join(name);
         // `metadata` follows symlinks intentionally so merged-`/usr` layouts resolve cleanly.
         let Ok(meta) = std::fs::metadata(&candidate) else {

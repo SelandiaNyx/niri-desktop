@@ -4,7 +4,8 @@
 //!   `resolve_playable_path_for_selection`, `sort_outputs_primary_first`,
 //!   `format_output_hardware_summary`, `format_outputs_count_badge`, `format_topology_notice`,
 //!   `multi_monitor_sync_tooltip`, `multi_monitor_shuffle_tooltip`,
-//!   `build_dropdown_wallpaper_choices`, `push_unique_output_choice`, and `sync_policy_status_badge`.
+//!   `build_dropdown_wallpaper_choices`, `push_unique_output_choice`, and `sync_policy_status_badge`,
+//!   plus local Bidi/invisible/control sanitization for untrusted hardware and wallpaper labels.
 //! - **Explicitly does NOT own**: Async IPC/wallpaperd writes or GTK card assembly.
 
 use std::collections::{BTreeMap, HashSet};
@@ -22,7 +23,81 @@ use crate::i18n_helpers::localize_wallpaper_title;
 
 pub(super) const MAX_OUTPUT_DROPDOWN_ITEMS: usize = 200;
 
+/// Maximum displayed character count (including trailing `'…'`) for connector/make/model labels.
+const OUTPUT_FIELD_MAX_CHARS: usize = 96;
+/// Maximum displayed character count (including trailing `'…'`) for dropdown wallpaper titles.
+const DROPDOWN_TITLE_MAX_CHARS: usize = 160;
+
 pub(super) type DropdownChoice = (Option<String>, String, Option<WallpaperSelectionEntry>);
+
+/// Returns `true` for Unicode Bidi overrides/isolates/marks, zero-width formatters, and BOM
+/// that can spoof visual order or hide characters inside GTK labels and tooltips.
+const fn is_bidi_or_invisible_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Whitespace-first bounded sanitizer for untrusted hardware descriptors and wallpaper titles.
+///
+/// - Collapses `\r`, `\n`, `\t`, and non-control whitespace runs into a single ASCII space
+///   **before** stripping `is_control()` so line breaks never glue adjacent tokens together.
+/// - Strips Unicode Bidi/zero-width/BOM formatters and remaining C0/C1 controls (incl. `\0`,
+///   `\x1b`, `\x7f`, `\u{0085}`).
+/// - Bounds output to `max_chars` scalar values ending with `'…'`, trimming any space directly
+///   before `'…'`, without scanning or allocating beyond `max_chars`.
+pub(super) fn sanitize_output_display_text(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
+    let mut out_chars = 0usize;
+    let mut pending_space = false;
+    let mut truncated = false;
+
+    for c in raw.chars() {
+        if matches!(c, '\r' | '\n' | '\t') || (!c.is_control() && c.is_whitespace()) {
+            if out_chars > 0 {
+                pending_space = true;
+            }
+            continue;
+        }
+        if is_bidi_or_invisible_format(c) || c.is_control() {
+            continue;
+        }
+        let needed = 1 + usize::from(pending_space);
+        if out_chars + needed > max_chars {
+            truncated = true;
+            break;
+        }
+        if pending_space {
+            out.push(' ');
+            out_chars += 1;
+            pending_space = false;
+        }
+        out.push(c);
+        out_chars += 1;
+    }
+
+    if !truncated {
+        return out;
+    }
+    let keep = max_chars.saturating_sub(1);
+    while out_chars > keep && out.pop().is_some() {
+        out_chars -= 1;
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out.push('…');
+    out
+}
 
 pub(super) fn to_wd_fit(mode: WallpaperFitMode) -> WallpaperdFitMode {
     match mode {
@@ -87,13 +162,24 @@ pub(super) fn format_output_hardware_summary(out: &NiriOutput) -> String {
         .logical
         .as_ref()
         .map_or_else(|| "1.00×".to_string(), |l| format!("{:.2}×", l.scale));
-    let model = format!("{} {}", out.make.trim(), out.model.trim())
-        .trim()
-        .to_string();
-    if model.is_empty() {
-        format!("{} · {dims_txt} · {scale_txt}", out.name)
+    let safe_name = sanitize_output_display_text(&out.name, OUTPUT_FIELD_MAX_CHARS);
+    let name = if safe_name.is_empty() {
+        "Display"
     } else {
-        format!("{} ({model}) · {dims_txt} · {scale_txt}", out.name)
+        safe_name.as_str()
+    };
+    let make = sanitize_output_display_text(&out.make, OUTPUT_FIELD_MAX_CHARS);
+    let model_part = sanitize_output_display_text(&out.model, OUTPUT_FIELD_MAX_CHARS);
+    let model = match (make.is_empty(), model_part.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => make,
+        (true, false) => model_part,
+        (false, false) => format!("{make} {model_part}"),
+    };
+    if model.is_empty() {
+        format!("{name} · {dims_txt} · {scale_txt}")
+    } else {
+        format!("{name} ({model}) · {dims_txt} · {scale_txt}")
     }
 }
 
@@ -237,7 +323,13 @@ pub(super) fn push_unique_output_choice(
     if !seen_keys.insert(it.canonical_key.clone()) {
         return;
     }
-    let title = localize_wallpaper_title(it, idx, locale);
+    let raw_title = localize_wallpaper_title(it, idx, locale);
+    let safe_title = sanitize_output_display_text(&raw_title, DROPDOWN_TITLE_MAX_CHARS);
+    let title = if safe_title.is_empty() {
+        tr(locale, "未命名壁纸", "Untitled Wallpaper").to_string()
+    } else {
+        safe_title
+    };
     let entry = WallpaperSelectionEntry {
         path: it.canonical_key.clone(),
         mode: if it.kind == WallpaperKind::Image {

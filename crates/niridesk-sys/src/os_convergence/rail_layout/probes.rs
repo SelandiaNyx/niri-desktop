@@ -104,6 +104,10 @@ fn is_loopback_self_connect(local: SocketAddr, peer: SocketAddr) -> bool {
     local == peer
 }
 
+fn is_safe_runtime_dir(dir: &str) -> bool {
+    dir.starts_with('/') && !dir.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
 fn build_systemctl_probe_command(
     unit: &str,
     user_bus: bool,
@@ -117,13 +121,12 @@ fn build_systemctl_probe_command(
     if user_bus {
         cmd.arg("--user");
         if let Some(dir) = xdg_runtime_dir
-            && dir.starts_with('/')
-            && !dir.bytes().any(|b| b < 0x20 || b == 0x7f)
+            && is_safe_runtime_dir(dir)
         {
             cmd.env("XDG_RUNTIME_DIR", dir);
         }
         if let Some(addr) = dbus_session_addr
-            && !addr.is_empty()
+            && !addr.trim().is_empty()
             && !addr.bytes().any(|b| b < 0x20 || b == 0x7f)
         {
             cmd.env("DBUS_SESSION_BUS_ADDRESS", addr);
@@ -140,7 +143,7 @@ fn probe_systemd_unit(unit: &str, user_bus: bool) -> (bool, String) {
     let xdg_runtime_dir = if user_bus {
         std::env::var("XDG_RUNTIME_DIR")
             .ok()
-            .filter(|s| !s.trim().is_empty())
+            .filter(|s| is_safe_runtime_dir(s))
             .or_else(|| {
                 let cand = format!("/run/user/{}", fs_safe::effective_uid());
                 Path::new(&cand).is_dir().then_some(cand)
@@ -425,22 +428,28 @@ mod tests {
 
     #[test]
     fn systemctl_probe_command_rejects_relative_and_control_byte_session_env() {
-        for bad_rt in ["relative/dir", "/run/user/1000\nEVIL=1"] {
-            let cmd = build_systemctl_probe_command(
-                "pipewire.service",
-                true,
-                Some(bad_rt),
-                Some("unix:path=/tmp/a\r\n"),
-            );
-            let envs = env_map(&cmd);
-            assert!(
-                !envs.contains_key("XDG_RUNTIME_DIR"),
-                "expected rejection for XDG_RUNTIME_DIR={bad_rt:?}"
-            );
-            assert!(
-                !envs.contains_key("DBUS_SESSION_BUS_ADDRESS"),
-                "expected rejection for DBUS_SESSION_BUS_ADDRESS with CRLF"
-            );
+        for bad_rt in [
+            "relative/dir",
+            "/run/user/1000\nEVIL=1",
+            "/run/user/1000\0bad",
+        ] {
+            for bad_bus in ["unix:path=/tmp/a\r\n", "unix:path=/tmp/a\0b", "   "] {
+                let cmd = build_systemctl_probe_command(
+                    "pipewire.service",
+                    true,
+                    Some(bad_rt),
+                    Some(bad_bus),
+                );
+                let envs = env_map(&cmd);
+                assert!(
+                    !envs.contains_key("XDG_RUNTIME_DIR"),
+                    "expected rejection for XDG_RUNTIME_DIR={bad_rt:?}"
+                );
+                assert!(
+                    !envs.contains_key("DBUS_SESSION_BUS_ADDRESS"),
+                    "expected rejection for DBUS_SESSION_BUS_ADDRESS={bad_bus:?}"
+                );
+            }
         }
     }
 
