@@ -1,0 +1,284 @@
+//! High-level UI and internal event bus routed to the GTK4 main-loop coordinator (`events::ui_event`).
+//!
+//! - **What this file owns**: The `UiEvent` enum carrying surface transitions, compositor
+//!   actions, audio/brightness/connectivity commands, notification/calendar events, SNI tray
+//!   interactions, AI drawer streaming events, Polkit/Passkey prompts, and Stage rail updates.
+//! - **Explicitly does NOT own**: Event dispatch handlers (`daemon/ui_events/`) or background
+//!   Tokio worker commands (`backend_command.rs`).
+//! - **Safety invariants**: `UiEvent` intentionally omits `Debug` and carries credentials only
+//!   inside `SecretBytes` (zeroized across full allocation capacity on drop).
+
+use std::path::PathBuf;
+
+use niridesk_ipc::{
+    DockEdge, MediaCommand, OsdPayload, PerfMode, ShellSurface, StudioTab, SurfaceAction, UiLocale,
+};
+use niridesk_sys::{
+    AiCancelHandle, AiChatMessage, AiConnectionSettings, AiStreamEvent, AiWorkspaceConfig,
+    AudioSnapshot, BluetoothSnapshot, DesktopAppEntry, GpuLaunchMode, MprisTrackInfo,
+    NetworkStatus, NiriLiveState, OcrOutcome, PolkitAuthPrompt, ScreenRecordingResult,
+    SniItemSnapshot, SniScrollOrientation, SystemTelemetrySnapshot, TrayMenuNode,
+    WallpaperDisplayPrefs, WifiAccessPoint, WirelessBatterySnapshot,
+};
+
+use super::types::{OmniMode, PowerActionKind, QuickDeckSection, SecretBytes};
+use crate::notifications_dbus::{IncomingDbusNotification, NotificationCloseReason};
+
+/// High-level UI & internal events routed to the GTK4 main-loop coordinator.
+#[derive(Clone)]
+pub enum UiEvent {
+    // Surface visibility & navigation
+    Surface { surface: ShellSurface, action: SurfaceAction },
+    OpenOmni(OmniMode),
+    SetOmniMode(OmniMode),
+    OpenQuickDeck(QuickDeckSection),
+    SyncCompositorBlur,
+    BarToggle,
+    SetDockEdge(DockEdge),
+    SetRailStyle { style: niridesk_ipc::RailStyle, show_telemetry: Option<bool> },
+    SetLocale(UiLocale),
+    OpenStudioCard { tab: StudioTab, card_id: String },
+    OpenStudioWelcome,
+
+    // Niri workspace & window commands
+    FocusWorkspaceId(u64),
+    FocusWorkspaceIndex(u8),
+    StepWorkspace(i8),
+    FocusWindow(u64),
+    CloseWindow(u64),
+    ToggleOverview,
+
+    // Audio & Brightness
+    SetVolumePercent(u16),
+    StepVolume(i16),
+    ToggleMute,
+    ToggleMicMute,
+    SetOveramp(bool),
+    SelectSink(String),
+    SetSinkInputVolume { stream_index: u32, percent: u16 },
+    SetSinkInputMute { stream_index: u32, muted: bool },
+    MoveSinkInput { stream_index: u32, sink_name: String },
+    SetBrightnessPercent(u8),
+    StepBrightness(i16),
+    BrightnessUpdated(u8),
+    ToggleNightLight,
+    SetNightLight { enabled: bool, kelvin: Option<u32> },
+    ShowOsd(OsdPayload),
+    WifiConnectNeedsAuth(String),
+
+    // Connectivity
+    ToggleWifiRadio,
+    RefreshWifiScan,
+    ConnectWifiSsid(String),
+    DisconnectWifi,
+    ToggleBluetoothPower,
+    RefreshBluetooth,
+    ToggleBluetoothDevice { object_path: String, connect: bool },
+    RefreshWirelessBatteries,
+
+    // Performance, Focus, Idle, Theme, Wallpaper, Capture
+    CyclePerfMode,
+    SetPerfMode(PerfMode),
+    SetPerfModeAndAuto { mode: PerfMode, auto_enabled: Option<bool> },
+    TogglePerfAuto,
+    SetPerfAuto(bool),
+    ApplyDesktopMode(String),
+    ToggleDnd,
+    ToggleIdleInhibit,
+    CycleArchetypeTheme,
+    ToggleDarkLight,
+    ReloadTheme { preset: Option<String>, dark: Option<bool> },
+    CycleWallpaper,
+    SetWallpaper(String),
+    MediaControl(MediaCommand),
+    RefreshMprisPlayers,
+    SelectMprisPlayer(String),
+    MprisSeek { bus_name: Option<String>, position_us: i64 },
+    MprisSeekRelative { bus_name: Option<String>, offset_us: i64 },
+    MprisPlayerControl { bus_name: String, command: MediaCommand },
+    DynamicIslandRailClick,
+    DynamicIslandRailHover(bool),
+    DynamicIslandSurfaceHover(bool),
+    DynamicIslandPromotePin,
+    ToggleScreenRecord,
+    TriggerOcrCapture,
+    TriggerColorPick,
+    OpenCastMenu,
+    NiriCastsSynced(Vec<niridesk_sys::NiriCast>),
+    CastSetWindow(Option<u64>),
+    CastSetMonitor(Option<String>),
+    CastClearTarget,
+    CastStop(u64),
+    CastStopAll,
+    WorkspaceRename { name: String, workspace: Option<String> },
+    WorkspaceClearName { workspace: Option<String> },
+
+    // App launching & Clipboard actions
+    LaunchDesktopApp { app: Box<DesktopAppEntry>, gpu_mode: GpuLaunchMode },
+    ActivateClipboardRow {
+        row_id: i64,
+        mime_type: String,
+        auto_paste: bool,
+    },
+    LoadClipboardPreview(i64),
+    TogglePinClipboard { row_id: i64, pinned: bool },
+    DeleteClipboardRow(i64),
+    ClearClipboardHistory,
+    CopyTextAndClose { text: String, label: String },
+    CopyPlainText { text: String, toast_label: Option<String> },
+
+    // Notifications & Toast
+    DismissNotification {
+        db_id: i64,
+        external_id: Option<u32>,
+        reason: NotificationCloseReason,
+    },
+    InvokeNotificationAction {
+        db_id: i64,
+        external_id: Option<u32>,
+        action_key: String,
+    },
+    MarkNotificationRead(i64),
+    MarkAllNotificationsRead,
+    ClearAllNotifications,
+
+    // Calendar Reminders (persisted in SQLite `calendar_reminders`)
+    AddCalendarReminder {
+        date_ymd: String,
+        time_hhmm: Option<String>,
+        title: String,
+    },
+    ToggleCalendarReminder(i64),
+    DeleteCalendarReminder(i64),
+    RefreshCalendarReminders,
+
+    // Stage optical rail hover tooltip updates
+    StageRailHoverChanged {
+        target: Option<String>,
+        anchor_x: i32,
+        anchor_y: i32,
+    },
+
+    // Native SNI System Tray & DBusMenu
+    TrayActivate { registered_id: String, x: i32, y: i32 },
+    TraySecondaryActivate { registered_id: String, x: i32, y: i32 },
+    TrayContextMenu { registered_id: String, x: i32, y: i32 },
+    TrayScroll { registered_id: String, delta: i32, orientation: SniScrollOrientation },
+    TrayFetchMenu { registered_id: String, menu_path: String, x: i32, y: i32 },
+    TrayMenuClick { registered_id: String, menu_path: String, item_id: i32 },
+
+    // Native AI Assistant Drawer (`Mod+A`)
+    AiNewConversation,
+    AiSelectConversation(String),
+    AiDeleteConversation(String),
+    AiSubmitPrompt {
+        prompt: String,
+        attach_clipboard: bool,
+        attach_diagnostics: bool,
+    },
+    AiCancelStream,
+    AiStartStream {
+        conversation_id: String,
+        settings: Box<AiConnectionSettings>,
+        messages: Vec<AiChatMessage>,
+    },
+    AiSaveWorkspaceConfig(Box<AiWorkspaceConfig>),
+
+    // Session Power & Polkit
+    ExecutePowerAction(PowerActionKind),
+    SubmitPolkitAuth {
+        username: String,
+        cookie: String,
+        password: SecretBytes,
+    },
+    CancelPolkitPrompt { cookie: String },
+    ReloadNotificationRules,
+    ReloadRailLayout,
+    RailCapsulesEvaluated(Vec<niridesk_sys::EvaluatedRailCapsule>),
+    NiriConfigReloadFailed(String),
+
+    // Async Backend Updates arriving onto GTK thread
+    NiriUpdated(NiriLiveState),
+    AudioUpdated(AudioSnapshot),
+    NetworkUpdated {
+        status: Option<NetworkStatus>,
+        access_points: Vec<WifiAccessPoint>,
+    },
+    BluetoothUpdated(BluetoothSnapshot),
+    WirelessBatteriesUpdated(WirelessBatterySnapshot),
+    MprisUpdated(Option<MprisTrackInfo>),
+    MprisPlayersUpdated(Vec<MprisTrackInfo>),
+    HardwareSampled(SystemTelemetrySnapshot),
+    WaylandClipboardCaptured { mime_type: String, bytes: Vec<u8> },
+    DbusNotificationArrived { notif: Box<IncomingDbusNotification>, assigned_id: u32 },
+    DbusNotificationCloseRequested(u32),
+    PolkitPromptRequested(PolkitAuthPrompt),
+    PolkitPromptCancelled(String),
+    PolkitAuthFinished {
+        cookie: String,
+        authorized: bool,
+        error_message: Option<String>,
+    },
+    PasskeyPromptRequested(crate::surfaces::passkey::PasskeyPromptRequest),
+    PasskeyPromptCancelled(String),
+    SubmitPasskeyAuth { request_id: String, secret: SecretBytes },
+    CancelPasskeyPrompt { request_id: String },
+    PasskeyAuthFinished {
+        request_id: String,
+        authorized: bool,
+        error_message: Option<String>,
+    },
+    PerfOutcomeApplied { mode: PerfMode, recommended_dnd: Option<bool> },
+    TrayItemsUpdated(Vec<SniItemSnapshot>),
+    TrayMenuFetched {
+        registered_id: String,
+        menu_path: String,
+        root: TrayMenuNode,
+    },
+    AiStreamStarted {
+        request_id: u64,
+        conversation_id: String,
+        cancel_handle: AiCancelHandle,
+    },
+    AiStreamChunk {
+        request_id: u64,
+        conversation_id: String,
+        event: AiStreamEvent,
+    },
+    StudioProcessExited { pid: Option<u32> },
+    ScreenRecordingChanged {
+        active: bool,
+        elapsed_ms: u64,
+        finished: Option<ScreenRecordingResult>,
+        error: Option<String>,
+    },
+    OcrCaptureFinished(Result<OcrOutcome, String>),
+    ColorPickFinished(Result<Option<(u8, u8, u8)>, String>),
+    WallpaperBackdropUpdated {
+        image_path: Option<PathBuf>,
+        external_active: bool,
+        fallback_notice: Option<(String, String)>,
+    },
+    WallpaperColorFieldReady {
+        generation: Option<u64>,
+        path: String,
+        seeds_hex: Vec<String>,
+        /// Optional 4-edge 95th-percentile relative luminance (`[top, bottom, left, right]`) in `0..=1000`.
+        edge_luma_p95_permille: Option<[u16; 4]>,
+        /// Optional mean relative luminance in `0..=1000` (feeds histogram scene-cut detection).
+        mean_luma_permille: Option<u16>,
+        /// Explicit upstream scene-cut signal emitted by `niridesk-wallpaperd` or first static load.
+        scene_cut: bool,
+    },
+    WallpaperReloadDisplay,
+    WallpaperDisplayUpdated(WallpaperDisplayPrefs),
+    DesktopAppsUpdated(Vec<DesktopAppEntry>),
+    MonitorsChanged,
+
+    // Phase 2 M3: `niridesk-stage --role full` Optical Rail & UI Residence Policy
+    StageRailStateChanged { active: bool },
+    StageRailAction(niridesk_ipc::stage::StageRailAction),
+    StageNeedTrayIcon { item_id: String, icon_hash: u64, target_px: u16 },
+    StageTooltipPush(Option<niridesk_ipc::stage::StageTooltipState>),
+    SetStageUiResidencePolicy(niridesk_design::StageUiResidencePolicy),
+}
