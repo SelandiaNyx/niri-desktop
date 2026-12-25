@@ -4,12 +4,11 @@
 //!   `RemoteSecurityReport`, `parse_ufw_conf_enabled`, and `probe_remote_and_security`.
 //! - **Explicitly does NOT do**: Never starts/stops services, modifies `/etc/ufw/ufw.conf`, or
 //!   unlocks keyrings.
-//! - **Safety boundaries**: Uses read-only `systemctl is-active` probes, direct sysfs reads on
-//!   `/sys/class/net/tailscale0/operstate` (no `O_NOFOLLOW`), and delegates keyring inspection to
+//! - **Safety boundaries**: Uses read-only `systemctl is-active` probes, bounded non-`O_NOFOLLOW`
+//!   sysfs reads on `/sys/class/net/tailscale0/operstate`, and delegates keyring inspection to
 //!   `keyring_audit::probe_keyring_audit`. Missing daemons or configs degrade cleanly to `false`/`None`.
 
 use std::env;
-use std::fs;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -93,8 +92,13 @@ pub fn parse_ufw_conf_enabled(conf_path: &Path) -> Option<bool> {
 /// Probe Tailscale, SSH, UFW, firewalld, and keyring unlock state concurrently and read-only.
 pub async fn probe_remote_and_security() -> RemoteSecurityReport {
     let tailscale_installed = command_in_path("tailscale");
-    let tailscale_iface_up = fs::read_to_string("/sys/class/net/tailscale0/operstate")
-        .is_ok_and(|s| s.trim() != "down");
+    // Use 4096 (not 1024): Linux sysfs reports `st_size == PAGE_SIZE` (4096), which `read_string_bounded_strict` checks pre-read.
+    let tailscale_iface_up = crate::fs_safe::read_string_bounded_strict(
+        Path::new("/sys/class/net/tailscale0/operstate"),
+        4 * 1024,
+        false,
+    )
+    .is_ok_and(|s| s.trim() != "down");
     let (ts_svc, sshd_active, ufw_service_active, firewalld_active) = tokio::join!(
         systemctl_is_active("tailscaled.service", false),
         systemctl_is_active("sshd.service", false),

@@ -293,15 +293,15 @@ fn make_systemd_action_button(
     let coord_c = coord.clone();
     let slot_c = reload_slot.clone();
 
-    let run_unit_action: Rc<dyn Fn(gtk4::Button)> = {
+    let run_unit_action: Rc<dyn Fn(Option<gtk4::Button>)> = {
         let u_label = unit_disp.clone();
-        Rc::new(move |btn_w: gtk4::Button| {
-            btn_w.set_sensitive(false);
+        Rc::new(move |btn_opt: Option<gtk4::Button>| {
+            if let Some(b) = &btn_opt { b.set_sensitive(false); }
             let u = unit_name.clone();
             let ul = u_label.clone();
             let state_done = state_b.clone();
             let enable_done = enable_b.clone();
-            let btn_done = btn_w.clone();
+            let btn_done_w = btn_opt.as_ref().map(ObjectExt::downgrade);
             let coord_done = coord_c.clone();
             let slot_done = slot_c.clone();
             coord_c.spawn_scoped(
@@ -312,7 +312,7 @@ fn make_systemd_action_button(
                         .map_err(|e| e.to_string())
                 },
                 move |res| {
-                    btn_done.set_sensitive(true);
+                    if let Some(b) = btn_done_w.as_ref().and_then(glib::WeakRef::upgrade) { b.set_sensitive(true); }
                     match res {
                         Ok(()) => {
                             match action {
@@ -385,15 +385,13 @@ fn make_systemd_action_button(
         let needs_confirm =
             !user_scope || matches!(action, SystemdUnitAction::Stop | SystemdUnitAction::Disable);
         if needs_confirm {
-            let btn_c = btn.clone();
+            let btn_w = btn.downgrade();
             let run_c = Rc::clone(&run_unit_action);
             let (heading, body, accept_lbl) =
                 build_systemd_confirm_copy(&unit_for_confirm, user_scope, action, locale);
-            confirm_destructive(Some(btn), &heading, body, accept_lbl, move || {
-                run_c(btn_c)
-            });
+            confirm_destructive(Some(btn), &heading, body, accept_lbl, move || run_c(btn_w.upgrade()));
         } else {
-            run_unit_action(btn.clone());
+            run_unit_action(Some(btn.clone()));
         }
     });
 

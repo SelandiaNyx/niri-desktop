@@ -5,8 +5,12 @@
 //! `signal_nvim_theme_reload` inspects `/proc` for current-UID `nvim` processes and sends
 //! `SIGUSR1` directly in-process via `libc::kill` (zero `pkill` subprocesses or threads).
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::Path;
+
+const MAX_PROC_STATUS_BYTES: u64 = 64 * 1024;
+const MAX_PROC_COMM_BYTES: u64 = 4 * 1024;
 
 use crate::tokens::ResolvedTheme;
 
@@ -322,18 +326,41 @@ rules = [\n\
     )
 }
 
-pub(super) fn current_uid() -> Option<u32> {
-    if let Ok(status) = fs::read_to_string("/proc/self/status") {
-        for line in status.lines() {
-            if let Some(rest) = line.strip_prefix("Uid:") {
-                let mut cols = rest.split_whitespace();
-                let real = cols.next();
-                let effective = cols.next().or(real);
-                if let Some(uid) = effective.and_then(|s| s.parse::<u32>().ok()) {
-                    return Some(uid);
-                }
+/// Read a virtual `/proc` text file with a strict byte ceiling (`File::open` without `O_NOFOLLOW`,
+/// since `/proc/self/*` and `/proc/<pid>/*` are procfs magic files/symlinks). Returns `None` on
+/// I/O error, oversized content (`> max_bytes`), or invalid UTF-8.
+fn read_proc_file_bounded(path: &Path, max_bytes: u64) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+fn parse_effective_uid(status: &str) -> Option<u32> {
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            let mut cols = rest.split_whitespace();
+            let real = cols.next();
+            let effective = cols.next().or(real);
+            if let Some(uid) = effective.and_then(|s| s.parse::<u32>().ok()) {
+                return Some(uid);
             }
         }
+    }
+    None
+}
+
+pub(super) fn current_uid() -> Option<u32> {
+    if let Some(status) =
+        read_proc_file_bounded(Path::new("/proc/self/status"), MAX_PROC_STATUS_BYTES)
+        && let Some(uid) = parse_effective_uid(&status)
+    {
+        return Some(uid);
     }
     use std::os::unix::fs::MetadataExt;
     fs::metadata("/proc/self").ok().map(|m| m.uid())
@@ -366,7 +393,7 @@ pub(super) fn find_running_nvim_pids_for_uid(uid: u32) -> Vec<i32> {
         if meta.uid() != uid {
             continue;
         }
-        if let Ok(comm) = fs::read_to_string(entry.path().join("comm"))
+        if let Some(comm) = read_proc_file_bounded(&entry.path().join("comm"), MAX_PROC_COMM_BYTES)
             && comm.trim() == "nvim"
         {
             pids.push(pid);
@@ -408,5 +435,57 @@ pub fn signal_nvim_theme_reload() {
         unsafe {
             let _ = libc::kill(pid as libc::pid_t, libc::SIGUSR1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_PROC_STATUS_BYTES, parse_effective_uid, read_proc_file_bounded};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempFile(PathBuf);
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    fn temp_path(tag: &str) -> TempFile {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        TempFile(std::env::temp_dir().join(format!(
+            "nd-nvim-yazi-{}-{tag}-{id}",
+            std::process::id()
+        )))
+    }
+
+    #[test]
+    fn read_proc_file_bounded_enforces_limit_utf8_and_reads_proc_self_status() {
+        let ok = temp_path("exact");
+        assert!(fs::write(&ok.0, b"nvim\n").is_ok());
+        assert_eq!(read_proc_file_bounded(&ok.0, 5).as_deref(), Some("nvim\n"));
+
+        let over = temp_path("over");
+        assert!(fs::write(&over.0, b"nvim!!\n").is_ok());
+        assert_eq!(read_proc_file_bounded(&over.0, 5), None);
+
+        let bad_utf8 = temp_path("utf8");
+        assert!(fs::write(&bad_utf8.0, [0xff, 0x00]).is_ok());
+        assert_eq!(read_proc_file_bounded(&bad_utf8.0, 16), None);
+
+        let status = Path::new("/proc/self/status");
+        if status.exists() {
+            let raw = read_proc_file_bounded(status, MAX_PROC_STATUS_BYTES);
+            assert!(raw.as_deref().is_some_and(|s| s.contains("Uid:")));
+        }
+    }
+
+    #[test]
+    fn parse_effective_uid_prefers_effective_then_real() {
+        assert_eq!(parse_effective_uid("Uid:\t1000\t1001\t1001\t1001\n"), Some(1001));
+        assert_eq!(parse_effective_uid("Uid:\t1000\n"), Some(1000));
+        assert_eq!(parse_effective_uid("Name:\tsh\n"), None);
     }
 }

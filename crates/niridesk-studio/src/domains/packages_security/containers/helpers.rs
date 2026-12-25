@@ -21,6 +21,7 @@ pub(super) type WeakRefreshContainersSlot = std::rc::Weak<RefCell<Option<Rc<dyn 
 pub(super) type RenderContainersSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 pub(super) type WeakRenderContainersSlot = std::rc::Weak<RefCell<Option<Rc<dyn Fn()>>>>;
 
+#[cfg(test)]
 pub(in crate::domains::packages_security) fn short_container_id(id: &str) -> &str {
     if id.len() > 12 && id.is_char_boundary(12) {
         &id[..12]

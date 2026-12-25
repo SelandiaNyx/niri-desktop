@@ -6,6 +6,7 @@
 
 use std::fs;
 use std::io;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use zbus::names::WellKnownName;
@@ -22,7 +23,11 @@ pub struct ProcessHealth {
 impl ProcessHealth {
     /// Sample current process RSS (`VmRSS`), thread count, and open FD count without spawning subprocesses.
     pub fn sample_self() -> io::Result<Self> {
-        let status = fs::read_to_string("/proc/self/status")?;
+        let status = crate::fs_safe::read_string_bounded_strict(
+            Path::new("/proc/self/status"),
+            64 * 1024,
+            false,
+        )?;
         let mut rss_kib = 0_u64;
         let mut threads = 1_u32;
         let mut saw_rss = false;

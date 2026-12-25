@@ -151,7 +151,7 @@ pub(super) fn wire_greeter_wallpaper_sync(
                 "Requesting Polkit authentication to sync greeter wallpaper...",
             ));
 
-            let btn_done = btn.clone();
+            let btn_done = btn.downgrade();
             let rt_done = rt.clone();
             let coord_done = coord_c.clone();
             let st_done = st_lbl.clone();
@@ -172,7 +172,9 @@ pub(super) fn wire_greeter_wallpaper_sync(
                     (res, info)
                 },
                 move |(res, info)| {
-                    btn_done.set_sensitive(!rt_done.read_only_mode);
+                    if let Some(btn_done) = btn_done.upgrade() {
+                        btn_done.set_sensitive(!rt_done.read_only_mode);
+                    }
                     applier_done(&info);
                     match res {
                         Ok(target) => {
@@ -227,7 +229,7 @@ pub(super) fn wire_greeter_wallpaper_sync(
                 return;
             }
             let items = lib_items.clone();
-            let btn_c = btn.clone();
+            let btn_w = btn.downgrade();
             let st_done = st_lbl.clone();
             let coord_done = coord_c.clone();
             let sync_done = Rc::clone(&sync_fn);
@@ -244,7 +246,9 @@ pub(super) fn wire_greeter_wallpaper_sync(
                 },
                 move |img_opt| {
                     if let Some(img_path) = img_opt {
-                        sync_done(img_path, btn_c);
+                        if let Some(btn) = btn_w.upgrade() {
+                            sync_done(img_path, btn);
+                        }
                     } else {
                         st_done.remove_css_class("error");
                         let msg = tr(
@@ -293,13 +297,14 @@ pub(super) fn wire_greeter_wallpaper_sync(
                 .default_filter(&filter)
                 .build();
             let parent_win = btn.root().and_then(|r| r.downcast::<gtk4::Window>().ok());
-            let btn_c = btn.clone();
+            let btn_w = btn.downgrade();
             let sync_done = Rc::clone(&sync_fn);
             dialog.open(parent_win.as_ref(), gtk4::gio::Cancellable::NONE, move |res| {
                 if let Ok(file) = res
                     && let Some(path) = file.path()
+                    && let Some(btn) = btn_w.upgrade()
                 {
-                    sync_done(path, btn_c);
+                    sync_done(path, btn);
                 }
             });
         });

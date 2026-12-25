@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::env;
+use std::path::Path;
 use std::time::Duration;
 
 use tokio::sync::mpsc;
@@ -340,8 +341,20 @@ async fn resolve_session_id(conn: &Connection) -> Option<String> {
     is_valid_session_id(&sid).then_some(sid)
 }
 
+const MAX_PROC_SELF_STAT_BYTES: usize = 16 * 1024;
+
 async fn read_self_start_time_ticks() -> Option<u64> {
-    let stat = tokio::fs::read_to_string("/proc/self/stat").await.ok()?;
+    // Do not set `O_NOFOLLOW` on `/proc/*`: procfs paths may traverse symlinks.
+    let stat = tokio::task::spawn_blocking(|| {
+        crate::fs_safe::read_string_bounded_strict(
+            Path::new("/proc/self/stat"),
+            MAX_PROC_SELF_STAT_BYTES,
+            false,
+        )
+    })
+    .await
+    .ok()?
+    .ok()?;
     let after_comm = stat.rsplit_once(") ")?.1;
     // Field 22 of `/proc/pid/stat` is index 19 after `(comm) `
     after_comm.split_whitespace().nth(19)?.parse().ok()

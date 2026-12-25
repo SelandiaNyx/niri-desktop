@@ -6,6 +6,9 @@
 //!   `clamp_repeat_delay`, `clamp_repeat_rate`).
 //! - `XKB_CODES`, `build_xkb_options`, `parse_xkb_option` (preserving custom layouts/variants).
 //! - `input_category_copy`, `input_bus_label`, `format_input_count_badge`.
+//! - Whitespace-first bounded Bidi/control/BOM display sanitization for untrusted kernel input
+//!   device names and `/dev/input/*` node paths (`is_bidi_or_invisible_format`,
+//!   `sanitize_input_device_text`).
 
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
@@ -24,6 +27,76 @@ pub(super) const REPEAT_RATE_MAX: u32 = 80;
 pub(super) const REPEAT_RATE_DEFAULT: u32 = 40;
 
 pub(super) const XKB_CODES: [&str; 5] = ["us", "us(intl)", "gb", "de", "jp"];
+
+/// Maximum Unicode scalar count (including `'…'`) for sanitized input device names.
+pub(super) const INPUT_DEVICE_NAME_MAX_CHARS: usize = 96;
+/// Maximum Unicode scalar count (including `'…'`) for sanitized `/dev/input/*` node paths.
+pub(super) const INPUT_DEV_NODE_MAX_CHARS: usize = 96;
+
+/// Returns `true` for Unicode Bidi overrides, isolates, directional marks, zero-width format
+/// controls, and BOM (`U+FEFF`) that can reorder or disguise glyphs in single-line device labels.
+pub(super) const fn is_bidi_or_invisible_format(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Sanitize untrusted `/proc/bus/input/devices` display text (device name or `/dev/input/*` node):
+/// collapse whitespace (incl. `\r`, `\n`, `\t`, `\u{0085}`) into a single ASCII `' '` *before*
+/// filtering `char::is_control()` so breaks separate tokens instead of fusing them, strip Unicode
+/// Bidi/zero-width/BOM format characters, trim edges, and cap to `max_chars` Unicode scalar values
+/// with `'…'` (trimming any trailing space before `'…'`) when truncated.
+pub(super) fn sanitize_input_device_text(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
+    let (mut out_len, mut pending_space, mut truncated) = (0_usize, false, false);
+    for ch in raw.chars() {
+        // Collapse whitespace BEFORE `is_control()` so CR/LF/TAB separate adjacent tokens.
+        if matches!(ch, '\r' | '\n' | '\t') || ch.is_whitespace() {
+            if out_len > 0 {
+                pending_space = true;
+            }
+            continue;
+        }
+        if ch.is_control() || is_bidi_or_invisible_format(ch) {
+            continue;
+        }
+        let need = usize::from(pending_space) + 1;
+        if out_len.saturating_add(need) > max_chars {
+            truncated = true;
+            break;
+        }
+        if pending_space {
+            out.push(' ');
+            out_len += 1;
+            pending_space = false;
+        }
+        out.push(ch);
+        out_len += 1;
+    }
+    if truncated {
+        if max_chars == 1 {
+            out.clear();
+        } else {
+            while out_len >= max_chars && out.pop().is_some() {
+                out_len -= 1;
+            }
+            while out.ends_with(' ') {
+                out.pop();
+            }
+        }
+        out.push('…');
+    }
+    out
+}
 
 /// Clamps libinput pointer/touchpad acceleration speed into `[-1.0, 1.0]`, falling back to `0.0`
 /// for non-finite (`NaN`/`±inf`) inputs and normalizing `-0.0` to `+0.0`.

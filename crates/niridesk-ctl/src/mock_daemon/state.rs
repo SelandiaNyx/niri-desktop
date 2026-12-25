@@ -4,9 +4,13 @@
 //! Does NOT own D-Bus services ([`super::dbus_mocks`]) or IPC routing ([`super::request_handler`]).
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::Path;
 use std::pin::Pin;
 use std::time::Instant;
+
+const MAX_PROC_STATUS_BYTES: u64 = 64 * 1024;
 
 use niridesk_design::{
     ColorMode, CornerProfile, EyeCareMode, find_preset, generate_shell_gtk4_css,
@@ -316,23 +320,100 @@ impl MockDaemonState {
     }
 }
 
-fn read_self_rss_kib() -> u64 {
-    let Ok(status) = fs::read_to_string("/proc/self/status") else {
-        return 16_384;
-    };
+/// Read a virtual `/proc` text file with a strict byte ceiling (`File::open` without `O_NOFOLLOW`,
+/// since `/proc/self/*` entries are procfs magic files/symlinks). Returns `None` on I/O error,
+/// oversized content (`> max_bytes`), or invalid UTF-8.
+fn read_proc_file_bounded(path: &Path, max_bytes: u64) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+fn parse_vm_rss_kib(status: &str) -> Option<u64> {
     for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("VmRSS:") {
-            let digits = rest.split_whitespace().next().unwrap_or("0");
-            if let Ok(kib) = digits.parse::<u64>() {
-                return kib;
-            }
+        if let Some(rest) = line.strip_prefix("VmRSS:")
+            && let Some(kib) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+        {
+            return Some(kib);
         }
     }
-    16_384
+    None
+}
+
+fn read_self_rss_kib() -> u64 {
+    let Some(status) = read_proc_file_bounded(Path::new("/proc/self/status"), MAX_PROC_STATUS_BYTES)
+    else {
+        return 16_384;
+    };
+    parse_vm_rss_kib(&status).unwrap_or(16_384)
 }
 
 fn read_self_open_fds() -> u32 {
     fs::read_dir("/proc/self/fd")
         .map(|entries| entries.count() as u32)
         .unwrap_or(24)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_PROC_STATUS_BYTES, parse_vm_rss_kib, read_proc_file_bounded};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempFile(PathBuf);
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    fn temp_path(tag: &str) -> TempFile {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        TempFile(std::env::temp_dir().join(format!(
+            "nd-mock-state-{}-{tag}-{id}",
+            std::process::id()
+        )))
+    }
+
+    #[test]
+    fn read_proc_file_bounded_enforces_limit_utf8_and_reads_proc_self_status() {
+        let ok = temp_path("exact");
+        assert!(fs::write(&ok.0, b"abcd").is_ok());
+        assert_eq!(read_proc_file_bounded(&ok.0, 4).as_deref(), Some("abcd"));
+
+        let over = temp_path("over");
+        assert!(fs::write(&over.0, b"abcde").is_ok());
+        assert_eq!(read_proc_file_bounded(&over.0, 4), None);
+
+        let bad_utf8 = temp_path("utf8");
+        assert!(fs::write(&bad_utf8.0, [0xff, 0xfe]).is_ok());
+        assert_eq!(read_proc_file_bounded(&bad_utf8.0, 16), None);
+
+        let missing = temp_path("missing");
+        assert_eq!(read_proc_file_bounded(&missing.0, 16), None);
+
+        let status = Path::new("/proc/self/status");
+        if status.exists() {
+            let raw = read_proc_file_bounded(status, MAX_PROC_STATUS_BYTES);
+            assert!(raw.as_deref().is_some_and(|s| s.contains("VmRSS:") || s.contains("Pid:")));
+        }
+    }
+
+    #[test]
+    fn parse_vm_rss_kib_handles_valid_malformed_and_missing_lines() {
+        assert_eq!(parse_vm_rss_kib("Name:\tfoo\nVmRSS:\t   43210 kB\n"), Some(43_210));
+        assert_eq!(parse_vm_rss_kib("VmRSS:\tbad\nVmRSS:\t512 kB\n"), Some(512));
+        assert_eq!(parse_vm_rss_kib("VmSize:\t1024 kB\n"), None);
+    }
 }

@@ -161,7 +161,7 @@ pub(super) fn build_stage_policy_card(
         let rt = runtime.clone();
         let coord_c = coord.clone();
         let ren_desc_c = ren_desc.clone();
-        let restart_c = restart_btn.clone();
+        let restart_w = restart_btn.downgrade();
         let st_c = status_lbl.clone();
         let boot_r = Rc::clone(&boot_renderer);
         build_segmented(&ren_opts, init_cfg.ui_gtk_renderer, move |target| {
@@ -171,7 +171,9 @@ pub(super) fn build_stage_policy_card(
                 (g.clone(), g.stage_ui_residence)
             };
             ren_desc_c.set_text(target.description(loc));
-            restart_c.set_visible(target != boot_r.get());
+            if let Some(restart_btn) = restart_w.upgrade() {
+                restart_btn.set_visible(target != boot_r.get());
+            }
             st_c.set_text(&format_stage_policy_summary(&cfg_snapshot));
             rt.persist_stage_policy_and_reload(residence, target);
             coord_c.toast(tr(
@@ -199,7 +201,7 @@ pub(super) fn build_stage_policy_card(
                 return;
             }
             btn.set_sensitive(false);
-            let btn_done = btn.clone();
+            let btn_done = btn.downgrade();
             let coord_done = coord_c.clone();
             let st_done = st_c.clone();
             let boot_inner = Rc::clone(&boot_done);
@@ -212,11 +214,16 @@ pub(super) fn build_stage_policy_card(
                         .map_err(|e| e.to_string())
                 },
                 move |res| {
-                    btn_done.set_sensitive(true);
+                    let btn_opt = btn_done.upgrade();
+                    if let Some(ref btn) = btn_opt {
+                        btn.set_sensitive(true);
+                    }
                     match res {
                         Ok(_) => {
                             boot_inner.set(theme_inner.borrow().ui_gtk_renderer);
-                            btn_done.set_visible(false);
+                            if let Some(ref btn) = btn_opt {
+                                btn.set_visible(false);
+                            }
                             let msg = tr(
                                 loc,
                                 "已重启桌面会话服务并应用新的渲染后端。",

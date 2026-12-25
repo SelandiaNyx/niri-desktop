@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -47,6 +47,9 @@ const PROTECTED_SYSTEM_MOUNTPOINTS: &[&str] = &[
     "/.snapshots",
 ];
 
+const MAX_PROC_MOUNTS_BYTES: usize = 1024 * 1024;
+const MAX_SYSFS_ATTR_BYTES: usize = 4 * 1024;
+
 /// Decode Linux `/proc/mounts` octal escape sequences (`\040` space, `\011` tab, `\012` newline, `\134` `\`).
 pub fn unescape_proc_mounts_field(raw: &str) -> String {
     let bytes = raw.as_bytes();
@@ -75,7 +78,12 @@ pub async fn probe_storage_overview() -> StorageOverview {
     let sys_fut = tokio::task::spawn_blocking(|| {
         let mut mounts = Vec::new();
         let mut seen_mps = std::collections::HashSet::new();
-        if let Ok(proc_mounts) = fs::read_to_string("/proc/mounts") {
+        // Do not set `O_NOFOLLOW` on `/proc/*`: `/proc/mounts` is a symlink to `self/mounts`.
+        if let Ok(proc_mounts) = crate::fs_safe::read_string_bounded_strict(
+            Path::new("/proc/mounts"),
+            MAX_PROC_MOUNTS_BYTES,
+            false,
+        ) {
             for line in proc_mounts.lines() {
                 let parts: Vec<&str> = line.split_whitespace().collect();
                 if parts.len() < 3 {
@@ -236,7 +244,12 @@ async fn probe_removable_drives_udisks2_or_sysfs() -> Vec<RemovableDriveInfo> {
 
 fn probe_removable_drives_sysfs_fallback() -> Vec<RemovableDriveInfo> {
     let mut mounts: HashMap<String, (String, String)> = HashMap::new();
-    if let Ok(raw) = fs::read_to_string("/proc/mounts") {
+    // Do not set `O_NOFOLLOW` on `/proc/*`: `/proc/mounts` is a symlink to `self/mounts`.
+    if let Ok(raw) = crate::fs_safe::read_string_bounded_strict(
+        Path::new("/proc/mounts"),
+        MAX_PROC_MOUNTS_BYTES,
+        false,
+    ) {
         for line in raw.lines() {
             let parts: Vec<&str> = line.split_whitespace().collect();
             if parts.len() >= 3 {
@@ -256,9 +269,13 @@ fn probe_removable_drives_sysfs_fallback() -> Vec<RemovableDriveInfo> {
             continue;
         }
         let bdir = entry.path();
-        let rm = fs::read_to_string(bdir.join("removable"))
-            .ok()
-            .is_some_and(|v| v.trim() == "1");
+        let rm = crate::fs_safe::read_string_bounded_strict(
+            &bdir.join("removable"),
+            MAX_SYSFS_ATTR_BYTES,
+            false,
+        )
+        .ok()
+        .is_some_and(|v| v.trim() == "1");
         let is_usb = fs::canonicalize(bdir.join("device"))
             .ok()
             .is_some_and(|p| p.to_string_lossy().to_ascii_lowercase().contains("/usb"));
@@ -275,11 +292,15 @@ fn probe_removable_drives_sysfs_fallback() -> Vec<RemovableDriveInfo> {
             }
             None => (None, String::new()),
         };
-        let size_bytes = fs::read_to_string(bdir.join("size"))
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(0)
-            .saturating_mul(512);
+        let size_bytes = crate::fs_safe::read_string_bounded_strict(
+            &bdir.join("size"),
+            MAX_SYSFS_ATTR_BYTES,
+            false,
+        )
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+        .saturating_mul(512);
         out.push(RemovableDriveInfo {
             block_device: dev_path.clone(),
             label: dev_path,
@@ -393,7 +414,16 @@ pub async fn udisks2_mount_removable(block_dev: &str) -> Result<String, SystemOp
 pub async fn udisks2_unmount_removable(block_dev: &str) -> Result<(), SystemOpsError> {
     let dev_name = validate_removable_block_dev(block_dev)?;
     let target_canon = fs::canonicalize(block_dev).ok();
-    if let Ok(mounts) = tokio::fs::read_to_string("/proc/mounts").await {
+    // Do not set `O_NOFOLLOW` on `/proc/*`: `/proc/mounts` is a symlink to `self/mounts`.
+    if let Ok(Ok(mounts)) = tokio::task::spawn_blocking(|| {
+        crate::fs_safe::read_string_bounded_strict(
+            Path::new("/proc/mounts"),
+            MAX_PROC_MOUNTS_BYTES,
+            false,
+        )
+    })
+    .await
+    {
         for line in mounts.lines() {
             let mut parts = line.split_whitespace();
             let dev = unescape_proc_mounts_field(parts.next().unwrap_or(""));

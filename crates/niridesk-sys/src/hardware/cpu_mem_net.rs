@@ -13,7 +13,8 @@ use super::types::{
 };
 
 pub(super) fn read_proc_stat_ticks() -> io::Result<(CpuTicks, Vec<CpuTicks>)> {
-    let stat = fs::read_to_string("/proc/stat")?;
+    let stat =
+        crate::fs_safe::read_string_bounded_strict(Path::new("/proc/stat"), 256 * 1024, false)?;
     let mut agg = CpuTicks::default();
     let mut cores = Vec::new();
 
@@ -183,7 +184,8 @@ pub fn parse_meminfo_str(text: &str) -> MemoryTelemetry {
 
 /// Sample `/proc/meminfo` RAM and Swap usage without spawning subprocesses.
 pub fn sample_memory() -> io::Result<MemoryTelemetry> {
-    let text = fs::read_to_string("/proc/meminfo")?;
+    let text =
+        crate::fs_safe::read_string_bounded_strict(Path::new("/proc/meminfo"), 256 * 1024, false)?;
     Ok(parse_meminfo_str(&text))
 }
 
@@ -279,7 +281,9 @@ fn sample_hwmon_thermals_matching(subsystems: &[&str]) -> Vec<ThermalSensor> {
 }
 
 fn read_default_route_interface() -> Option<String> {
-    let raw = fs::read_to_string("/proc/net/route").ok()?;
+    let raw =
+        crate::fs_safe::read_string_bounded_strict(Path::new("/proc/net/route"), 256 * 1024, false)
+            .ok()?;
     for line in raw.lines().skip(1) {
         let mut cols = line.split_whitespace();
         let iface = cols.next()?;
@@ -292,7 +296,9 @@ fn read_default_route_interface() -> Option<String> {
 }
 
 pub(super) fn read_primary_net_bytes() -> Option<(String, u64, u64)> {
-    let raw = fs::read_to_string("/proc/net/dev").ok()?;
+    let raw =
+        crate::fs_safe::read_string_bounded_strict(Path::new("/proc/net/dev"), 256 * 1024, false)
+            .ok()?;
     let default_iface = read_default_route_interface();
     let mut fallback: Option<(String, u64, u64)> = None;
 

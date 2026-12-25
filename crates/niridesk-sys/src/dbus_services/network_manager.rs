@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncReadExt;
 use tokio::task::JoinSet;
 use zbus::{Connection, ObjectPath, OwnedObjectPath, OwnedVariant, Proxy, Variant};
 
@@ -456,11 +457,23 @@ impl NetworkManagerClient {
         }
 
         // Also detect kernel Tailscale interface (`tailscale0`) when managed outside NetworkManager.
+        // Skip pre-read `st_size` rejection because Linux sysfs attributes report `PAGE_SIZE` (4096).
         if !vpns.iter().any(|n| n.eq_ignore_ascii_case("tailscale0"))
-            && let Ok(state) = tokio::fs::read_to_string("/sys/class/net/tailscale0/operstate").await
-            && state.trim() != "down"
+            && let Ok(file) = tokio::fs::File::open("/sys/class/net/tailscale0/operstate").await
+            && file.metadata().await.is_ok_and(|m| m.is_file())
         {
-            vpns.push("Tailscale".into());
+            const MAX_OPERSTATE_BYTES: usize = 1024;
+            let mut buf = Vec::with_capacity(64);
+            if file
+                .take((MAX_OPERSTATE_BYTES as u64).saturating_add(1))
+                .read_to_end(&mut buf)
+                .await
+                .is_ok()
+                && buf.len() <= MAX_OPERSTATE_BYTES
+                && std::str::from_utf8(&buf).is_ok_and(|s| s.trim() != "down")
+            {
+                vpns.push("Tailscale".into());
+            }
         }
 
         Ok(vpns)

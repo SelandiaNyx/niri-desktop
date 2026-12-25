@@ -8,7 +8,10 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{InputDeviceInfo, probe_input_devices};
 
-use super::helpers::{format_input_count_badge, input_bus_label, input_category_copy};
+use super::helpers::{
+    INPUT_DEV_NODE_MAX_CHARS, INPUT_DEVICE_NAME_MAX_CHARS, format_input_count_badge,
+    input_bus_label, input_category_copy, sanitize_input_device_text,
+};
 use crate::domains::{
     BadgeKind, DomainCoordinator, build_list, build_list_row, build_section_card,
     clear_box_children, set_badge_state, set_pointer,
@@ -60,24 +63,31 @@ pub(in super::super) fn build_connected_input_devices_card(
     list_box.append(&initial_row);
     body.append(&list_box);
 
+    // Capture weak widget refs so `refresh_btn -> clicked -> trigger_probe` never forms a strong
+    // reference cycle and in-flight probes cannot retain destroyed card widgets.
     let probing = Rc::new(Cell::new(false));
     let trigger_probe: Rc<dyn Fn(bool)> = {
         let rt = runtime.clone();
         let coord_c = coord.clone();
-        let badge_c = count_badge;
-        let list_c = list_box;
-        let btn_c = refresh_btn.clone();
+        let badge_weak = count_badge.downgrade();
+        let list_weak = list_box.downgrade();
+        let btn_weak = refresh_btn.downgrade();
         let probing_c = Rc::clone(&probing);
 
         Rc::new(move |show_toast: bool| {
+            if list_weak.upgrade().is_none() || badge_weak.upgrade().is_none() {
+                return;
+            }
             if probing_c.replace(true) {
                 return;
             }
-            btn_c.set_sensitive(false);
+            if let Some(btn_now) = btn_weak.upgrade() {
+                btn_now.set_sensitive(false);
+            }
 
-            let badge_done = badge_c.clone();
-            let list_done = list_c.clone();
-            let btn_done = btn_c.clone();
+            let badge_done = badge_weak.clone();
+            let list_done = list_weak.clone();
+            let btn_done = btn_weak.clone();
             let probing_done = Rc::clone(&probing_c);
             let coord_done = coord_c.clone();
 
@@ -90,11 +100,18 @@ pub(in super::super) fn build_connected_input_devices_card(
                 },
                 move |devices: Vec<InputDeviceInfo>| {
                     probing_done.set(false);
-                    btn_done.set_sensitive(true);
+                    if let Some(btn_done) = btn_done.upgrade() {
+                        btn_done.set_sensitive(true);
+                    }
 
                     let (b_kind, b_txt) = format_input_count_badge(devices.len(), loc);
-                    set_badge_state(&badge_done, b_kind, &b_txt);
+                    if let Some(badge_done) = badge_done.upgrade() {
+                        set_badge_state(&badge_done, b_kind, &b_txt);
+                    }
 
+                    let Some(list_done) = list_done.upgrade() else {
+                        return;
+                    };
                     clear_box_children(&list_done);
                     if devices.is_empty() {
                         let empty = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
@@ -112,14 +129,35 @@ pub(in super::super) fn build_connected_input_devices_card(
                     } else {
                         for dev in &devices {
                             let (cat_label, icon_name) = input_category_copy(dev.category, loc);
-                            let meta_txt = if dev.vendor_id != 0 || dev.product_id != 0 {
-                                format!("{} · {}", dev.dev_node(), dev.vid_pid())
+                            // Sanitize untrusted `/proc/bus/input/devices` text against Bidi
+                            // override/isolate spoofing and control chars while keeping
+                            // `.nd-user-content` intact for locale purity checks.
+                            let safe_name = sanitize_input_device_text(
+                                &dev.name,
+                                INPUT_DEVICE_NAME_MAX_CHARS,
+                            );
+                            let display_name = if safe_name.is_empty() {
+                                "—"
                             } else {
-                                dev.dev_node()
+                                &safe_name
+                            };
+                            let safe_node = sanitize_input_device_text(
+                                &dev.dev_node(),
+                                INPUT_DEV_NODE_MAX_CHARS,
+                            );
+                            let display_node = if safe_node.is_empty() {
+                                "—"
+                            } else {
+                                &safe_node
+                            };
+                            let meta_txt = if dev.vendor_id != 0 || dev.product_id != 0 {
+                                format!("{display_node} · {}", dev.vid_pid())
+                            } else {
+                                display_node.to_string()
                             };
                             let row = build_list_row(
                                 Some(icon_name),
-                                &dev.name,
+                                display_name,
                                 Some(&meta_txt),
                                 false,
                             );

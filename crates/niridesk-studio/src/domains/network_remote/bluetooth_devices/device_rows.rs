@@ -174,7 +174,7 @@ pub(super) fn rebuild_bt_devices(
             btn.set_sensitive(false);
             let path = dev_path.clone();
             let badge_done = badge_c.clone();
-            let btn_done = btn.clone();
+            let btn_done_w = btn.downgrade();
             let coord_done = coord_c.clone();
             let slot_done = slot_c.clone();
             coord_c.spawn_scoped(
@@ -193,7 +193,9 @@ pub(super) fn rebuild_bt_devices(
                     bz.snapshot().await.map_err(|e| e.to_string())
                 },
                 move |res| {
-                    btn_done.set_sensitive(true);
+                    if let Some(btn_done) = btn_done_w.upgrade() {
+                        btn_done.set_sensitive(true);
+                    }
                     match res {
                         Ok(snap) => {
                             let msg = if was_connected {
@@ -263,7 +265,7 @@ pub(super) fn rebuild_bt_devices(
                 btn.set_label(tr(locale, "配对中…", "Pairing…"));
                 let path = pair_path.clone();
                 let badge_done = badge_p.clone();
-                let btn_done = btn.clone();
+                let btn_done_w = btn.downgrade();
                 let coord_done = coord_p.clone();
                 let slot_done = slot_p.clone();
                 coord_p.spawn_scoped(
@@ -278,8 +280,10 @@ pub(super) fn rebuild_bt_devices(
                         Ok::<_, String>((snap, trust_err))
                     },
                     move |res| {
-                        btn_done.set_label(tr(locale, "配对", "Pair"));
-                        btn_done.set_sensitive(true);
+                        if let Some(btn_done) = btn_done_w.upgrade() {
+                            btn_done.set_label(tr(locale, "配对", "Pair"));
+                            btn_done.set_sensitive(true);
+                        }
                         match res {
                             Ok((snap, None)) => {
                                 let msg = tr(
@@ -368,7 +372,7 @@ pub(super) fn rebuild_bt_devices(
                     "移除配对后将清除已保存的配对密钥，下次连接需重新配对。是否继续？",
                     "Removing this paired device clears its pairing keys; you will need to pair again to reconnect. Continue?",
                 );
-                let btn_c = btn.clone();
+                let btn_w = btn.downgrade();
                 let path = rem_path.clone();
                 let rt_bg = rt_f.clone();
                 let badge_bg = badge_f.clone();
@@ -380,9 +384,11 @@ pub(super) fn rebuild_bt_devices(
                     body,
                     tr(locale, "忘记设备", "Forget Device"),
                     move || {
-                        btn_c.set_sensitive(false);
+                        if let Some(btn_c) = btn_w.upgrade() {
+                            btn_c.set_sensitive(false);
+                        }
                         let badge_done = badge_bg.clone();
-                        let btn_done = btn_c.clone();
+                        let btn_done_w = btn_w.clone();
                         let coord_done = coord_bg.clone();
                         let slot_done = slot_bg.clone();
                         coord_bg.spawn_scoped(
@@ -395,7 +401,9 @@ pub(super) fn rebuild_bt_devices(
                                 bz.snapshot().await.map_err(|e| e.to_string())
                             },
                             move |res| {
-                                btn_done.set_sensitive(true);
+                                if let Some(btn_done) = btn_done_w.upgrade() {
+                                    btn_done.set_sensitive(true);
+                                }
                                 match res {
                                     Ok(snap) => {
                                         let msg = tr(

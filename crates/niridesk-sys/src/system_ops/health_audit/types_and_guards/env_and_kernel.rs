@@ -20,6 +20,7 @@ use crate::system_ops::config_manager::{
 };
 
 pub(super) const MAX_THP_READ_BYTES: usize = 4 * 1024;
+const MAX_PROC_CMDLINE_BYTES: usize = 64 * 1024;
 
 /// Parse `/sys/kernel/mm/transparent_hugepage/enabled` (e.g. `always [madvise] never`)
 /// into a canonical active mode token.
@@ -113,10 +114,14 @@ pub(in crate::system_ops::health_audit) fn inspect_session_env_dropins(xdg_confi
 }
 
 pub(in crate::system_ops::health_audit) fn has_active_xe_psr_guard() -> bool {
-    if let Ok(cmdline) = fs::read_to_string("/proc/cmdline")
-        && cmdline
-            .split_whitespace()
-            .any(|tok| tok == "xe.enable_psr=0")
+    // Do not set `O_NOFOLLOW` on `/proc/*`: procfs paths may traverse symlinks.
+    if let Ok(cmdline) = crate::fs_safe::read_string_bounded_strict(
+        Path::new("/proc/cmdline"),
+        MAX_PROC_CMDLINE_BYTES,
+        false,
+    ) && cmdline
+        .split_whitespace()
+        .any(|tok| tok == "xe.enable_psr=0")
     {
         return true;
     }

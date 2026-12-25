@@ -7,7 +7,6 @@
 //!   MangoHud preset rendering (`mangohud.rs`).
 //! - **Safety invariant**: All Polkit arguments pass validated numeric cpulists via positional `$1`.
 
-use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
@@ -72,10 +71,14 @@ pub struct WaydroidAffinityOutcome {
 
 /// Read the active kernel-enforced `cpuset.cpus.effective` of the running Waydroid container (if active).
 pub fn read_waydroid_effective_cpuset() -> Option<String> {
-    fs::read_to_string("/sys/fs/cgroup/lxc.payload.waydroid/cpuset.cpus.effective")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    crate::fs_safe::read_string_bounded_strict(
+        Path::new("/sys/fs/cgroup/lxc.payload.waydroid/cpuset.cpus.effective"),
+        16 * 1024,
+        false,
+    )
+    .ok()
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty())
 }
 
 fn validate_strict_cpulist(cpus: Option<&[u32]>) -> Result<String, SystemOpsError> {
@@ -173,9 +176,13 @@ pub fn apply_waydroid_container_cpu_affinity(
     })?;
 
     let effective_cpuset = read_waydroid_effective_cpuset();
-    let container_procs = fs::read_to_string("/sys/fs/cgroup/lxc.payload.waydroid/cgroup.procs")
-        .map(|raw| raw.lines().filter(|l| !l.trim().is_empty()).count())
-        .unwrap_or(0);
+    let container_procs = crate::fs_safe::read_string_bounded_strict(
+        Path::new("/sys/fs/cgroup/lxc.payload.waydroid/cgroup.procs"),
+        256 * 1024,
+        false,
+    )
+    .map(|raw| raw.lines().filter(|l| !l.trim().is_empty()).count())
+    .unwrap_or(0);
     let lxc_config_updated = Path::new("/var/lib/waydroid/lxc/waydroid/config").is_file();
 
     Ok(WaydroidAffinityOutcome {
@@ -268,13 +275,17 @@ pub struct GamingSchedulerStatus {
 pub async fn probe_scx_and_gamemode() -> GamingSchedulerStatus {
     let scx_state_path = Path::new("/sys/kernel/sched_ext/state");
     let scx_kernel_supported = scx_state_path.exists();
-    let scx_state = fs::read_to_string(scx_state_path)
+    let scx_state = crate::fs_safe::read_string_bounded_strict(scx_state_path, 4 * 1024, false)
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "unavailable".to_string());
-    let scx_active_ops = fs::read_to_string("/sys/kernel/sched_ext/root/ops")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let scx_active_ops = crate::fs_safe::read_string_bounded_strict(
+        Path::new("/sys/kernel/sched_ext/root/ops"),
+        4 * 1024,
+        false,
+    )
+    .ok()
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty());
     let scx_scheds_installed =
         command_in_path("scx_lavd") || command_in_path("scx_bpfland") || command_in_path("scx_rusty");
     let gamemoded_installed = command_in_path("gamemoded");

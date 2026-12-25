@@ -27,6 +27,9 @@ pub const USB_WAKEUP_UDEV_PATH: &str = "/etc/udev/rules.d/67-niridesk-usb-wakeup
 /// Isolated tmpfiles drop-in persisting disabled ACPI wakeup devices.
 pub const ACPI_WAKEUP_TMPFILES_PATH: &str = "/etc/tmpfiles.d/98-niridesk-acpi-wakeup.conf";
 
+const MAX_PROC_ACPI_WAKEUP_BYTES: usize = 128 * 1024;
+const MAX_SYSFS_ATTR_BYTES: usize = 4 * 1024;
+
 const USB_WAKEUP_PKEXEC_SCRIPT: &str = "\
 if [ -n \"$1\" ]; then \
   install -D -m 0644 -- \"$1\" \"$2\"; \
@@ -89,7 +92,11 @@ fn validate_acpi_device_code(code: &str) -> Result<&str, SystemOpsError> {
 }
 
 fn read_trim(path: &Path) -> String {
-    fs::read_to_string(path).unwrap_or_default().trim().to_string()
+    // Follow `/sys/*` symlinks (`reject_symlink = false`) while keeping reads bounded.
+    crate::fs_safe::read_string_bounded_strict(path, MAX_SYSFS_ATTR_BYTES, false)
+        .unwrap_or_default()
+        .trim()
+        .to_string()
 }
 
 fn resolve_acpi_label(device: &str, sysfs_node: &str) -> String {
@@ -176,7 +183,13 @@ pub fn scan_usb_wakeup_sources_in(sys_usb_root: &Path) -> Vec<UsbWakeupEntry> {
 
 /// Collect live ACPI and USB wakeup sources.
 pub fn probe_wakeup_sources() -> WakeupSourcesSnapshot {
-    let acpi_raw = fs::read_to_string("/proc/acpi/wakeup").unwrap_or_default();
+    // Do not set `O_NOFOLLOW` on `/proc/*`: procfs paths may traverse symlinks.
+    let acpi_raw = crate::fs_safe::read_string_bounded_strict(
+        Path::new("/proc/acpi/wakeup"),
+        MAX_PROC_ACPI_WAKEUP_BYTES,
+        false,
+    )
+    .unwrap_or_default();
     WakeupSourcesSnapshot {
         acpi: parse_proc_acpi_wakeup(&acpi_raw),
         usb: scan_usb_wakeup_sources_in(Path::new("/sys/bus/usb/devices")),

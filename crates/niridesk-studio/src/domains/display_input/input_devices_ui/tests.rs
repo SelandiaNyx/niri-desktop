@@ -3,14 +3,15 @@
 
 use niridesk_design::validate_single_language_copy;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{InputBusType, InputDeviceCategory, InputSettingsKdl};
+use niridesk_sys::{InputBusType, InputDeviceCategory, InputDeviceInfo, InputSettingsKdl};
 
 use super::helpers::{
-    ACCEL_SPEED_DEFAULT, ACCEL_SPEED_MAX, ACCEL_SPEED_MIN, REPEAT_DELAY_DEFAULT_MS,
-    REPEAT_DELAY_MAX_MS, REPEAT_DELAY_MIN_MS, REPEAT_RATE_DEFAULT, REPEAT_RATE_MAX,
-    REPEAT_RATE_MIN, XKB_CODES, build_xkb_options, clamp_accel_speed, clamp_repeat_delay,
-    clamp_repeat_rate, format_input_count_badge, input_bus_label, input_category_copy,
-    parse_xkb_option, snap_accel_speed,
+    ACCEL_SPEED_DEFAULT, ACCEL_SPEED_MAX, ACCEL_SPEED_MIN, INPUT_DEV_NODE_MAX_CHARS,
+    INPUT_DEVICE_NAME_MAX_CHARS, REPEAT_DELAY_DEFAULT_MS, REPEAT_DELAY_MAX_MS, REPEAT_DELAY_MIN_MS,
+    REPEAT_RATE_DEFAULT, REPEAT_RATE_MAX, REPEAT_RATE_MIN, XKB_CODES, build_xkb_options,
+    clamp_accel_speed, clamp_repeat_delay, clamp_repeat_rate, format_input_count_badge,
+    input_bus_label, input_category_copy, is_bidi_or_invisible_format, parse_xkb_option,
+    sanitize_input_device_text, snap_accel_speed,
 };
 
 #[test]
@@ -203,4 +204,64 @@ fn clamped_slider_values_round_trip_through_input_settings_kdl() {
     assert_eq!(reparsed.touchpad_accel_speed, ACCEL_SPEED_MAX);
     assert_eq!(reparsed.repeat_delay_ms, REPEAT_DELAY_DEFAULT_MS);
     assert_eq!(reparsed.repeat_rate, REPEAT_RATE_DEFAULT);
+}
+
+#[test]
+fn sanitize_input_device_text_strips_bidi_zero_width_and_bom() {
+    let hostile = "\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}Logitech\u{2066}\u{2067}\u{2068}\u{2069}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{061C}\u{2060}\u{FEFF} Mouse";
+    let clean = sanitize_input_device_text(hostile, INPUT_DEVICE_NAME_MAX_CHARS);
+    assert_eq!(clean, "Logitech Mouse");
+    assert!(clean.chars().all(|c| !is_bidi_or_invisible_format(c)));
+}
+
+#[test]
+fn sanitize_input_device_text_collapses_whitespace_before_controls_on_name_and_path() {
+    let dev = InputDeviceInfo {
+        name: "  USB\r\nKeyboard\t\u{00A0}\u{3000}\u{202E}Pro\x07\x1b[31m  ".to_string(),
+        bus: InputBusType::Usb,
+        vendor_id: 0x046d,
+        product_id: 0xc31c,
+        version: 0x0110,
+        event_handler: "event8\r\n\0\u{202E}fake\x07".to_string(),
+        handlers: vec!["event8".to_string()],
+        phys: String::new(),
+        sysfs_path: String::new(),
+        category: InputDeviceCategory::Keyboard,
+        is_virtual: false,
+    };
+    assert_eq!(
+        sanitize_input_device_text(&dev.name, INPUT_DEVICE_NAME_MAX_CHARS),
+        "USB Keyboard Pro[31m"
+    );
+    assert_eq!(
+        sanitize_input_device_text(&dev.dev_node(), INPUT_DEV_NODE_MAX_CHARS),
+        "/dev/input/event8 fake"
+    );
+    assert_eq!(
+        sanitize_input_device_text("event0\n\0spoof", INPUT_DEV_NODE_MAX_CHARS),
+        "event0 spoof"
+    );
+    assert_eq!(
+        sanitize_input_device_text("event0\0spoof", INPUT_DEV_NODE_MAX_CHARS),
+        "event0spoof"
+    );
+}
+
+#[test]
+fn sanitize_input_device_text_returns_empty_for_controls_only_or_zero_cap() {
+    let blank = " \r\n\t\u{0085}\u{00A0}\u{200B}\u{202E}\u{2066}\u{2069}\u{200E}\u{200F}\u{061C}\u{2060}\u{FEFF}\0\x07\x7f ";
+    assert_eq!(sanitize_input_device_text("", 32), "");
+    assert_eq!(sanitize_input_device_text(blank, 32), "");
+    assert_eq!(sanitize_input_device_text("event8", 0), "");
+}
+
+#[test]
+fn sanitize_input_device_text_truncates_scalar_safely_with_ellipsis() {
+    assert_eq!(sanitize_input_device_text("abc", 1), "…");
+    assert_eq!(sanitize_input_device_text("a", 1), "a");
+    assert_eq!(sanitize_input_device_text("alpha", 5), "alpha");
+    assert_eq!(sanitize_input_device_text("alpha   \u{202E}\x07", 5), "alpha");
+    assert_eq!(sanitize_input_device_text("alpha beta", 6), "alpha…");
+    assert_eq!(sanitize_input_device_text("alpha beta", 7), "alpha…");
+    assert_eq!(sanitize_input_device_text("机械键盘测试", 4), "机械键…");
 }

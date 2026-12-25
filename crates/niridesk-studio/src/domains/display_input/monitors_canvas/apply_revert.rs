@@ -236,14 +236,17 @@ pub(super) fn show_10s_auto_revert_dialog(
     {
         let flag = Rc::clone(&resolved_flag);
         let timer_c = Rc::clone(&timer_slot);
-        let overlay_c = overlay.clone();
-        let scrim_c = scrim.clone();
+        // Use WeakRef so `keep_btn` never creates a strong cycle back to `scrim`
+        // (`scrim -> center_wrap -> dialog -> btn_row -> keep_btn -> closure -> scrim`)
+        // or retains detached parent/status/apply widgets past teardown.
+        let overlay_weak = overlay.downgrade();
+        let scrim_weak = scrim.downgrade();
         let rt_c = runtime.clone();
         let prop_c = proposed;
         let base_c = Rc::clone(&baseline_monitors);
-        let status_c = status_lbl;
+        let status_weak = status_lbl.downgrade();
         let active_c = Rc::clone(&active_revert_dialog);
-        let apply_c = apply_btn;
+        let apply_weak = apply_btn.downgrade();
 
         keep_btn.connect_clicked(move |_| {
             if flag.replace(true) {
@@ -252,11 +255,15 @@ pub(super) fn show_10s_auto_revert_dialog(
             if let Some(sid) = timer_c.borrow_mut().take() {
                 sid.remove();
             }
-            if scrim_c.parent().is_some() {
-                overlay_c.remove_overlay(&scrim_c);
+            if let (Some(ov), Some(sc)) = (overlay_weak.upgrade(), scrim_weak.upgrade())
+                && sc.parent().is_some()
+            {
+                ov.remove_overlay(&sc);
             }
             active_c.set(false);
-            apply_c.set_sensitive(false);
+            if let Some(btn) = apply_weak.upgrade() {
+                btn.set_sensitive(false);
+            }
 
             let peer_outputs: Vec<&NiriOutput> = prop_c.iter().map(|m| &m.raw).collect();
             let typed_cfgs: Vec<DisplayOutputConfig> = prop_c
@@ -267,7 +274,13 @@ pub(super) fn show_10s_auto_revert_dialog(
 
             if rt_c.read_only_mode {
                 *base_c.borrow_mut() = prop_c.clone();
-                status_c.set_text(tr(loc, "预览模式：已确认显示配置。", "Preview mode: confirmed."));
+                if let Some(status_c) = status_weak.upgrade() {
+                    status_c.set_text(tr(
+                        loc,
+                        "预览模式：已确认显示配置。",
+                        "Preview mode: confirmed.",
+                    ));
+                }
                 return;
             }
 
@@ -276,7 +289,7 @@ pub(super) fn show_10s_auto_revert_dialog(
                 .parent()
                 .unwrap_or_else(|| std::path::Path::new("."))
                 .join("conf/display-settings.kdl");
-            let status_done = status_c.clone();
+            let status_done = status_weak.clone();
             let base_done = Rc::clone(&base_c);
             let prop_done = prop_c.clone();
             rt_c.spawn_on_main(
@@ -284,17 +297,23 @@ pub(super) fn show_10s_auto_revert_dialog(
                 move |res| match res {
                     Ok(()) => {
                         *base_done.borrow_mut() = prop_done;
-                        status_done.set_text(tr(
-                            loc,
-                            "已通过语法校验并保存至 display-settings.kdl。",
-                            "Validated and saved to display-settings.kdl.",
-                        ));
+                        if let Some(status_c) = status_done.upgrade() {
+                            status_c.set_text(tr(
+                                loc,
+                                "已通过语法校验并保存至 display-settings.kdl。",
+                                "Validated and saved to display-settings.kdl.",
+                            ));
+                        }
                     }
-                    Err(_) => status_done.set_text(tr(
-                        loc,
-                        "语法校验未通过，已自动回滚原文件。",
-                        "Validation failed; rolled back automatically.",
-                    )),
+                    Err(_) => {
+                        if let Some(status_c) = status_done.upgrade() {
+                            status_c.set_text(tr(
+                                loc,
+                                "语法校验未通过，已自动回滚原文件。",
+                                "Validation failed; rolled back automatically.",
+                            ));
+                        }
+                    }
                 },
             );
         });

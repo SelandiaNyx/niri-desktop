@@ -8,7 +8,6 @@
 
 use std::collections::BTreeSet;
 use std::env;
-use std::fs;
 use std::path::Path;
 
 use crate::audio::pulse_library_version;
@@ -251,7 +250,9 @@ fn read_os_pretty_name_fast() -> String {
 }
 
 fn read_mem_total_mib_fast() -> u64 {
-    let Ok(raw) = fs::read_to_string("/proc/meminfo") else {
+    let Ok(raw) =
+        crate::fs_safe::read_string_bounded_strict(Path::new("/proc/meminfo"), 256 * 1024, false)
+    else {
         return 0;
     };
     for line in raw.lines() {
@@ -295,9 +296,10 @@ pub fn generate_sanitized_diagnostic_report() -> String {
     let scx_state = read_sysfs_trimmed(Path::new("/sys/kernel/sched_ext/state"))
         .unwrap_or_else(|| "disabled".to_string());
     let scx_ops = read_sysfs_trimmed(Path::new("/sys/kernel/sched_ext/root/ops"));
-    let zram_active = fs::read_to_string("/proc/swaps")
-        .map(|s| s.contains("/dev/zram"))
-        .unwrap_or(false);
+    let zram_active =
+        crate::fs_safe::read_string_bounded_strict(Path::new("/proc/swaps"), 128 * 1024, false)
+            .map(|s| s.contains("/dev/zram"))
+            .unwrap_or(false);
 
     let snap = DiagnosticReportSnapshot {
         os_pretty_name: read_os_pretty_name_fast(),

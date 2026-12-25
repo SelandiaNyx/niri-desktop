@@ -1,12 +1,28 @@
-//! Unit tests for `storage-zram-maint` single-language copy and dynamic `/proc/swaps` parsing.
+//! Unit tests for `storage-zram-maint` single-language copy, hardened `/proc/swaps` parsing,
+//! and bounded `O_NONBLOCK` swap-table reading.
+
+use std::fs;
+use std::io;
+use std::os::unix::fs::symlink;
+use std::path::PathBuf;
 
 use niridesk_design::{tr, validate_single_language_copy};
 use niridesk_ipc::UiLocale;
+use niridesk_sys::fs_safe::private_runtime_or_temp_dir;
 
 use super::helpers::{
-    ZRAM_ALGO_PRESETS, ZRAM_SIZE_PRESETS, detect_active_zram_devices_from_swaps,
-    normalize_zram_algo, normalize_zram_size_preset,
+    MAX_PROC_SWAPS_BYTES, ZRAM_ALGO_PRESETS, ZRAM_SIZE_PRESETS,
+    detect_active_zram_devices_from_swaps, normalize_zram_algo, normalize_zram_size_preset,
+    read_proc_swaps_bounded,
 };
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
 
 #[test]
 fn zram_maint_copy_passes_single_language_audit() {
@@ -96,4 +112,103 @@ fn detect_active_zram_devices_parses_proc_swaps_dynamically() {
     );
     assert!(detect_active_zram_devices_from_swaps("Filename Type Size Used Priority\n").is_empty());
     assert!(detect_active_zram_devices_from_swaps("").is_empty());
+}
+
+#[test]
+fn detect_active_zram_devices_rejects_bidi_control_and_malformed_tokens() {
+    let sample = "\
+Filename\t\t\t\tType\t\tSize\tUsed\tPriority\n\
+/dev/zram\u{202E}0\tpartition\t8388604\t0\t100\n\
+/dev/zram0\u{202E}evil\tpartition\t8388604\t0\t100\n\
+\u{202E}/dev/zram0\tpartition\t8388604\t0\t100\n\
+/dev/zram0\u{200B}\tpartition\t8388604\t0\t100\n\
+/dev/zram0\u{2066}1\u{2069}\tpartition\t8388604\t0\t100\n\
+/dev/zram0\tpartition\t8388604\t0\t100\u{202E}\n\
+/dev/zram0\x00\tpartition\t8388604\t0\t100\n\
+/dev/zram0\x1b[31m\tpartition\t8388604\t0\t100\n\
+/dev/zram0\x08\tpartition\t8388604\t0\t100\n\
+/dev/zram0\x7f\tpartition\t8388604\t0\t100\n\
+/dev/zram0\r/dev/evil\tpartition\t8388604\t0\t100\n\
+/dev/zram\tpartition\t8388604\t0\t100\n\
+/dev/zram0p1\tpartition\t8388604\t0\t100\n\
+/dev/zram+1\tpartition\t8388604\t0\t100\n\
+/dev/zram0/../sda\tpartition\t8388604\t0\t100\n\
+/dev/zram\u{FF10}\tpartition\t8388604\t0\t100\n\
+/dev/zram0\u{00A0}spoof\tpartition\t8388604\t0\t100\n\
+/dev/zram12345678901\tpartition\t8388604\t0\t100\n\
+/dev/zram0                              partition\t8388604\t512\t100\n\
+/dev/zram12                             partition\t4194300\t0\t100\n";
+    assert_eq!(
+        detect_active_zram_devices_from_swaps(sample),
+        vec!["/dev/zram0".to_string(), "/dev/zram12".to_string()]
+    );
+}
+
+#[test]
+fn detect_active_zram_devices_handles_crlf_and_caps_line_count() {
+    let crlf = "Filename\tType\tSize\tUsed\tPriority\r\n/dev/zram3\tpartition\t1024\t0\t100\r\n";
+    assert_eq!(
+        detect_active_zram_devices_from_swaps(crlf),
+        vec!["/dev/zram3".to_string()]
+    );
+
+    let mut huge = String::from("Filename\tType\tSize\tUsed\tPriority\n");
+    for i in 0..4200 {
+        huge.push_str(&format!("/dev/zram{i}\tpartition\t1024\t0\t100\n"));
+    }
+    let parsed = detect_active_zram_devices_from_swaps(&huge);
+    assert_eq!(parsed.len(), 4096);
+    assert_eq!(parsed.first().map(String::as_str), Some("/dev/zram0"));
+    assert_eq!(parsed.last().map(String::as_str), Some("/dev/zram4095"));
+}
+
+#[test]
+fn read_proc_swaps_bounded_enforces_limit_allows_symlinks_and_validates_utf8() {
+    let dir = private_runtime_or_temp_dir("zram-maint-proc-swaps-test")
+        .expect("allocate private test dir");
+    let pid = std::process::id();
+
+    let valid_path = dir.join(format!("swaps-valid-{pid}.txt"));
+    let valid_guard = TempFileGuard(valid_path.clone());
+    let sample = "Filename\tType\tSize\tUsed\tPriority\n/dev/zram0\tpartition\t1024\t0\t100\n";
+    fs::write(&valid_path, sample).expect("write valid swaps fixture");
+    let read_ok = read_proc_swaps_bounded(&valid_path, MAX_PROC_SWAPS_BYTES)
+        .expect("valid swaps fixture should read cleanly");
+    assert_eq!(
+        detect_active_zram_devices_from_swaps(&read_ok),
+        vec!["/dev/zram0".to_string()]
+    );
+
+    // Exact boundary succeeds; cap + 1 fails with InvalidData.
+    let exact_ok =
+        read_proc_swaps_bounded(&valid_path, sample.len()).expect("exact limit should succeed");
+    assert_eq!(exact_ok, sample);
+    let over_err = read_proc_swaps_bounded(&valid_path, sample.len() - 1)
+        .expect_err("oversize file must be rejected");
+    assert_eq!(over_err.kind(), io::ErrorKind::InvalidData);
+
+    // Kernel `/proc/*` entries can be symlinks: `O_NOFOLLOW` must NOT be set.
+    let link_path = dir.join(format!("swaps-link-{pid}.txt"));
+    let _ = fs::remove_file(&link_path);
+    symlink(&valid_path, &link_path).expect("create symlink fixture");
+    let link_guard = TempFileGuard(link_path.clone());
+    let link_ok = read_proc_swaps_bounded(&link_path, MAX_PROC_SWAPS_BYTES)
+        .expect("symlink fixture should resolve cleanly without O_NOFOLLOW");
+    assert_eq!(link_ok, sample);
+
+    // Invalid UTF-8 bytes must fail cleanly with InvalidData.
+    let bad_utf8_path = dir.join(format!("swaps-bad-utf8-{pid}.bin"));
+    let bad_utf8_guard = TempFileGuard(bad_utf8_path.clone());
+    fs::write(&bad_utf8_path, [0xff, 0xfe, b'\n']).expect("write invalid utf8 fixture");
+    let utf8_err = read_proc_swaps_bounded(&bad_utf8_path, MAX_PROC_SWAPS_BYTES)
+        .expect_err("invalid utf8 must fail");
+    assert_eq!(utf8_err.kind(), io::ErrorKind::InvalidData);
+
+    // Missing file returns NotFound.
+    let missing_path = dir.join(format!("swaps-missing-{pid}.txt"));
+    let missing_err = read_proc_swaps_bounded(&missing_path, MAX_PROC_SWAPS_BYTES)
+        .expect_err("missing file must fail");
+    assert_eq!(missing_err.kind(), io::ErrorKind::NotFound);
+
+    drop((bad_utf8_guard, link_guard, valid_guard));
 }

@@ -172,13 +172,15 @@ pub(super) fn populate_timer_rows(
             let coord_c = coord.clone();
             let slot_c = reload_slot.clone();
 
-            let do_trigger: Rc<dyn Fn(gtk4::Button)> = {
+            let do_trigger: Rc<dyn Fn(Option<gtk4::Button>)> = {
                 let act_unit = activates.clone();
-                Rc::new(move |btn_w: gtk4::Button| {
-                    btn_w.set_sensitive(false);
+                Rc::new(move |btn_opt: Option<gtk4::Button>| {
+                    if let Some(btn_w) = &btn_opt {
+                        btn_w.set_sensitive(false);
+                    }
                     let u = act_unit.clone();
                     let u_async = u.clone();
-                    let btn_done_w = btn_w.downgrade();
+                    let btn_done_w = btn_opt.as_ref().map(ObjectExt::downgrade);
                     let coord_done = coord_c.clone();
                     let slot_done = slot_c.clone();
                     coord_c.spawn_scoped(
@@ -189,7 +191,9 @@ pub(super) fn populate_timer_rows(
                             })
                         },
                         move |res| {
-                            if let Some(btn_done) = btn_done_w.upgrade() {
+                            if let Some(btn_done) =
+                                btn_done_w.as_ref().and_then(glib::WeakRef::upgrade)
+                            {
                                 btn_done.set_sensitive(true);
                             }
                             match res {
@@ -225,9 +229,9 @@ pub(super) fn populate_timer_rows(
 
             run_btn.connect_clicked(move |btn| {
                 if scope.is_user() {
-                    do_trigger(btn.clone());
+                    do_trigger(Some(btn.clone()));
                 } else {
-                    let btn_c = btn.clone();
+                    let btn_w = btn.downgrade();
                     let trig = Rc::clone(&do_trigger);
                     let heading = match locale {
                         UiLocale::ZhCn => format!("立即运行 {}？", activates),
@@ -242,7 +246,7 @@ pub(super) fn populate_timer_rows(
                             "Running a system scheduled task immediately requests Polkit administrator authentication.",
                         ),
                         tr(locale, "鉴权并运行", "Authorize & Run"),
-                        move || trig(btn_c),
+                        move || trig(btn_w.upgrade()),
                     );
                 }
             });
@@ -289,13 +293,15 @@ pub(super) fn populate_timer_rows(
             let coord_c = coord.clone();
             let slot_c = reload_slot.clone();
 
-            let do_toggle: Rc<dyn Fn(gtk4::Button)> = {
+            let do_toggle: Rc<dyn Fn(Option<gtk4::Button>)> = {
                 let u_name = unit.clone();
-                Rc::new(move |btn_w: gtk4::Button| {
-                    btn_w.set_sensitive(false);
+                Rc::new(move |btn_opt: Option<gtk4::Button>| {
+                    if let Some(btn_w) = &btn_opt {
+                        btn_w.set_sensitive(false);
+                    }
                     let u = u_name.clone();
                     let u_async = u.clone();
-                    let btn_done_w = btn_w.downgrade();
+                    let btn_done_w = btn_opt.as_ref().map(ObjectExt::downgrade);
                     let coord_done = coord_c.clone();
                     let slot_done = slot_c.clone();
                     coord_c.spawn_scoped(
@@ -311,7 +317,9 @@ pub(super) fn populate_timer_rows(
                                 })
                         },
                         move |res| {
-                            if let Some(btn_done) = btn_done_w.upgrade() {
+                            if let Some(btn_done) =
+                                btn_done_w.as_ref().and_then(glib::WeakRef::upgrade)
+                            {
                                 btn_done.set_sensitive(true);
                             }
                             match res {
@@ -349,9 +357,9 @@ pub(super) fn populate_timer_rows(
 
             toggle_btn.connect_clicked(move |btn| {
                 if scope.is_user() && want_enable {
-                    do_toggle(btn.clone());
+                    do_toggle(Some(btn.clone()));
                 } else {
-                    let btn_c = btn.clone();
+                    let btn_w = btn.downgrade();
                     let tog = Rc::clone(&do_toggle);
                     let heading = match (want_enable, locale) {
                         (true, UiLocale::ZhCn) => format!("启用定时器 {unit}？"),
@@ -377,7 +385,9 @@ pub(super) fn populate_timer_rows(
                     } else {
                         tr(locale, "禁用定时器", "Disable Timer")
                     };
-                    confirm_destructive(Some(btn), &heading, body, accept, move || tog(btn_c));
+                    confirm_destructive(Some(btn), &heading, body, accept, move || {
+                        tog(btn_w.upgrade())
+                    });
                 }
             });
         }

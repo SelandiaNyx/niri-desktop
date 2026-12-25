@@ -172,19 +172,24 @@ pub(super) fn build_journal_logs_card(
         let rt = runtime.clone();
         let coord_c = coord.clone();
         let scope_ref = Rc::clone(&log_user_scope);
-        let unit_w = log_unit_entry.clone();
-        let sev_w = log_sev_dd.clone();
-        let kw_w = log_kw_entry.clone();
-        let buf = log_view.buffer();
-        let badge = log_count_badge;
-        let query_btn_c = log_query_btn.clone();
+        let unit_w = log_unit_entry.downgrade();
+        let sev_w = log_sev_dd.downgrade();
+        let kw_w = log_kw_entry.downgrade();
+        let buf_w = log_view.buffer().downgrade();
+        let badge_w = log_count_badge.downgrade();
+        let query_btn_w = log_query_btn.downgrade();
         let seq_ref = Rc::clone(&log_query_seq);
 
         Rc::new(move || {
+            let (Some(unit_e), Some(sev_dd), Some(kw_e)) =
+                (unit_w.upgrade(), sev_w.upgrade(), kw_w.upgrade())
+            else {
+                return;
+            };
             let this_seq = seq_ref.get().wrapping_add(1);
             seq_ref.set(this_seq);
-            let raw_unit = unit_w.text().trim().to_string();
-            let max_priority = match sev_w.selected() {
+            let raw_unit = unit_e.text().trim().to_string();
+            let max_priority = match sev_dd.selected() {
                 1 => Some(4),
                 2 => Some(3),
                 3 => Some(7),
@@ -198,13 +203,15 @@ pub(super) fn build_journal_logs_card(
                     Some(raw_unit)
                 },
                 max_priority,
-                keyword: kw_w.text().to_string(),
+                keyword: kw_e.text().to_string(),
                 limit: 120,
             };
-            query_btn_c.set_sensitive(false);
-            let btn_done = query_btn_c.clone();
-            let buf_done = buf.clone();
-            let badge_done = badge.clone();
+            if let Some(query_btn) = query_btn_w.upgrade() {
+                query_btn.set_sensitive(false);
+            }
+            let btn_done_w = query_btn_w.clone();
+            let buf_done_w = buf_w.clone();
+            let badge_done_w = badge_w.clone();
             let coord_done = coord_c.clone();
             let seq_done = Rc::clone(&seq_ref);
             coord_c.spawn_scoped(
@@ -218,32 +225,42 @@ pub(super) fn build_journal_logs_card(
                     if seq_done.get() != this_seq {
                         return;
                     }
-                    btn_done.set_sensitive(true);
+                    if let Some(btn_done) = btn_done_w.upgrade() {
+                        btn_done.set_sensitive(true);
+                    }
                     match res {
                         Ok(entries) => {
-                            set_badge_state(
-                                &badge_done,
-                                BadgeKind::Neutral,
-                                &match loc {
-                                    UiLocale::ZhCn => format!("{} 条日志", entries.len()),
-                                    UiLocale::EnUs => format!("{} Entries", entries.len()),
-                                },
-                            );
-                            badge_done.set_tooltip_text(None);
-                            buf_done.set_text(&format_journal_entries(&entries, loc));
+                            if let Some(badge_done) = badge_done_w.upgrade() {
+                                set_badge_state(
+                                    &badge_done,
+                                    BadgeKind::Neutral,
+                                    &match loc {
+                                        UiLocale::ZhCn => format!("{} 条日志", entries.len()),
+                                        UiLocale::EnUs => format!("{} Entries", entries.len()),
+                                    },
+                                );
+                                badge_done.set_tooltip_text(None);
+                            }
+                            if let Some(buf_done) = buf_done_w.upgrade() {
+                                buf_done.set_text(&format_journal_entries(&entries, loc));
+                            }
                         }
                         Err(err) => {
-                            set_badge_state(
-                                &badge_done,
-                                BadgeKind::Err,
-                                tr(loc, "查询失败", "Query Failed"),
-                            );
-                            badge_done.set_tooltip_text(Some(&err));
+                            if let Some(badge_done) = badge_done_w.upgrade() {
+                                set_badge_state(
+                                    &badge_done,
+                                    BadgeKind::Err,
+                                    tr(loc, "查询失败", "Query Failed"),
+                                );
+                                badge_done.set_tooltip_text(Some(&err));
+                            }
                             let msg = match loc {
                                 UiLocale::ZhCn => format!("读取 journalctl 日志失败：{err}"),
                                 UiLocale::EnUs => format!("Failed querying journalctl logs: {err}"),
                             };
-                            buf_done.set_text(&msg);
+                            if let Some(buf_done) = buf_done_w.upgrade() {
+                                buf_done.set_text(&msg);
+                            }
                             coord_done.toast(&msg);
                         }
                     }
@@ -310,19 +327,23 @@ pub(super) fn build_journal_logs_card(
 
     let jump_to_unit_logs: LogJumpFn = {
         let scope_ref = Rc::clone(&log_user_scope);
-        let scope_btn = log_scope_btn;
-        let unit_w = log_unit_entry;
+        let scope_btn_w = log_scope_btn.downgrade();
+        let unit_e_w = log_unit_entry.downgrade();
         let rq = Rc::clone(&run_log_query);
         let coord_c = coord.clone();
         Rc::new(move |unit: &str, user_scope: bool| {
             scope_ref.set(user_scope);
-            set_pill_active(&scope_btn, user_scope);
-            scope_btn.set_label(if user_scope {
-                tr(loc, "当前：会话日志", "Scope: Session")
-            } else {
-                tr(loc, "当前：系统日志", "Scope: System")
-            });
-            unit_w.set_text(unit);
+            if let Some(scope_btn) = scope_btn_w.upgrade() {
+                set_pill_active(&scope_btn, user_scope);
+                scope_btn.set_label(if user_scope {
+                    tr(loc, "当前：会话日志", "Scope: Session")
+                } else {
+                    tr(loc, "当前：系统日志", "Scope: System")
+                });
+            }
+            if let Some(unit_w) = unit_e_w.upgrade() {
+                unit_w.set_text(unit);
+            }
             rq();
             coord_c.navigate_to(niridesk_ipc::StudioTab::StorageServices, "services-journal");
         })

@@ -192,8 +192,8 @@ pub(super) fn build_single_output_row(out: &NiriOutput, ctx: &OutputRowContext<'
         let rt_f = ctx.rt.clone();
         let out_name_f = out.name.clone();
         let persist_f = Rc::clone(ctx.persist_fn);
-        let fit_badge_c = fit_badge;
-        let reset_btn_c = reset_out_btn.clone();
+        let fit_badge_w = fit_badge.downgrade();
+        let reset_btn_w = reset_out_btn.downgrade();
         build_segmented(&fit_opts, fit_override, move |target_opt| {
             let (has_any_ov, g_fit) = {
                 let mut g = sh_f.wp_state.borrow_mut();
@@ -203,12 +203,16 @@ pub(super) fn build_single_output_row(out: &NiriOutput, ctx: &OutputRowContext<'
                     g.display.fit_mode(),
                 )
             };
-            reset_btn_c.set_sensitive(has_any_ov);
+            if let Some(reset_btn) = reset_btn_w.upgrade() {
+                reset_btn.set_sensitive(has_any_ov);
+            }
             let (bkind, btxt) = match target_opt {
                 Some(m) => (BadgeKind::Accent, fit_mode_label(m, loc)),
                 None => (BadgeKind::Neutral, fit_mode_label(g_fit, loc)),
             };
-            set_badge_state(&fit_badge_c, bkind, btxt);
+            if let Some(fit_badge) = fit_badge_w.upgrade() {
+                set_badge_state(&fit_badge, bkind, btxt);
+            }
             if !rt_f.read_only_mode {
                 persist_f(out_name_f.clone(), None, false);
             }

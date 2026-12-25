@@ -135,7 +135,7 @@ pub(in super::super) fn build_health_audit_card(
             let rt_c = rt.clone();
             let coord_c = coord_b.clone();
             let busy_c = Rc::clone(&busy_r);
-            let btn_c = btn.clone();
+            let btn_w = btn.downgrade();
             let st_c = st_lbl.clone();
             let path_c = path_lbl.clone();
 
@@ -153,8 +153,10 @@ pub(in super::super) fn build_health_audit_card(
                 let sock_path = rt_c.socket_path.clone();
 
                 busy_c.set(true);
-                btn_c.set_sensitive(false);
-                btn_c.set_label(tr(loc, "导出中…", "Exporting…"));
+                if let Some(btn_c) = btn_w.upgrade() {
+                    btn_c.set_sensitive(false);
+                    btn_c.set_label(tr(loc, "导出中…", "Exporting…"));
+                }
                 st_c.remove_css_class("error");
                 st_c.set_visible(true);
                 st_c.set_text(tr(
@@ -165,7 +167,7 @@ pub(in super::super) fn build_health_audit_card(
                 path_c.set_visible(false);
 
                 let busy_done = Rc::clone(&busy_c);
-                let btn_done = btn_c.clone();
+                let btn_done = btn_w.clone();
                 let st_done = st_c.clone();
                 let path_done = path_c.clone();
                 let coord_done = coord_c.clone();
@@ -174,8 +176,10 @@ pub(in super::super) fn build_health_audit_card(
                     async move { export_doctor_bundle_via_ctl(dest_path, sock_path).await },
                     move |exp_res| {
                         busy_done.set(false);
-                        btn_done.set_label(tr(loc, "导出脱敏诊断包", "Export Support Bundle"));
-                        btn_done.set_sensitive(true);
+                        if let Some(btn_done) = btn_done.upgrade() {
+                            btn_done.set_label(tr(loc, "导出脱敏诊断包", "Export Support Bundle"));
+                            btn_done.set_sensitive(true);
+                        }
                         match exp_res {
                             Ok(summary) => {
                                 let msg = format_doctor_bundle_success(&summary, loc);
@@ -349,23 +353,24 @@ pub(in super::super) fn build_health_audit_card(
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
         let render_c = Rc::clone(&render_audit_report);
-        let btn_self = btn_run_audit.clone();
         let coord_a = coord.clone();
 
-        btn_run_audit.connect_clicked(move |_| {
-            btn_self.set_sensitive(false);
-            btn_self.set_label(tr(loc, "诊断中…", "Auditing…"));
+        btn_run_audit.connect_clicked(move |btn| {
+            btn.set_sensitive(false);
+            btn.set_label(tr(loc, "诊断中…", "Auditing…"));
             let dir_bg = niri_dir.clone();
             let render_done = Rc::clone(&render_c);
-            let btn_done = btn_self.clone();
+            let btn_done = btn.downgrade();
             let coord_done = coord_a.clone();
             coord_a.spawn_scoped(
                 &rt,
                 async move { run_seven_layer_health_audit(&dir_bg).await },
                 move |report| {
                     render_done(&report);
-                    btn_done.set_label(tr(loc, "执行七层系统诊断", "Run 7-Layer Health Audit"));
-                    btn_done.set_sensitive(true);
+                    if let Some(btn_done) = btn_done.upgrade() {
+                        btn_done.set_label(tr(loc, "执行七层系统诊断", "Run 7-Layer Health Audit"));
+                        btn_done.set_sensitive(true);
+                    }
                     coord_done.toast(tr(
                         loc,
                         "七层系统健康诊断已完成。",
