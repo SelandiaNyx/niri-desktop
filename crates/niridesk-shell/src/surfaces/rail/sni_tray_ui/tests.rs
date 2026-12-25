@@ -5,9 +5,12 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use niridesk_ipc::DockEdge;
+use niridesk_ipc::{DockEdge, UiLocale};
+use niridesk_sys::{SniIconPixmap, SniItemCategory, SniItemSnapshot, SniItemStatus, SniToolTip};
 
+use super::button::compute_tray_signature;
 use super::compute_standalone_tray_menu_placement;
+use super::dbusmenu::sanitize_tray_text;
 use super::icon_resolve::{
     MAX_DYNAMIC_ICON_THEME_PATHS, find_icon_in_theme_path, is_safe_absolute_icon_file,
     is_safe_icon_lookup_name, should_register_icon_theme_path,
@@ -101,6 +104,7 @@ fn rejects_path_traversal_and_unsafe_icon_lookup_names() {
         "foo\0bar",
         "bad\nname",
         "a..b",
+        "bidi\u{202E}name",
     ] {
         assert!(
             !is_safe_icon_lookup_name(bad),
@@ -177,4 +181,119 @@ fn safe_absolute_icon_file_requires_absolute_image_extension_and_bounds_theme_pa
     assert_eq!(added.len(), MAX_DYNAMIC_ICON_THEME_PATHS);
 
     let _ = fs::remove_dir_all(&root);
+}
+
+fn sample_tray_item() -> SniItemSnapshot {
+    SniItemSnapshot {
+        registered_id: "org.example.App/StatusNotifierItem".to_string(),
+        bus_name: "org.example.App".to_string(),
+        object_path: "/StatusNotifierItem".to_string(),
+        interface_name: "org.kde.StatusNotifierItem".to_string(),
+        id: "example".to_string(),
+        title: "Example".to_string(),
+        status: SniItemStatus::Active,
+        category: SniItemCategory::ApplicationStatus,
+        icon_name: "example-symbolic".to_string(),
+        icon_theme_path: None,
+        icon_pixmap: None,
+        label: None,
+        overlay_icon_name: None,
+        attention_icon_name: None,
+        tooltip: Some(SniToolTip {
+            icon_name: String::new(),
+            title: "Example".to_string(),
+            description: "Ready".to_string(),
+        }),
+        item_is_menu: false,
+        menu_path: Some("/MenuBar".to_string()),
+        owner_pid: Some(4242),
+        process_name: Some("example".to_string()),
+    }
+}
+
+#[test]
+fn tray_signature_reacts_to_status_locale_rail_width_and_pixmap_changes() {
+    let base_item = sample_tray_item();
+    let sig_base = compute_tray_signature(std::slice::from_ref(&base_item), 1, UiLocale::ZhCn, 44);
+    let sig_same = compute_tray_signature(std::slice::from_ref(&base_item), 1, UiLocale::ZhCn, 44);
+    assert_eq!(sig_base, sig_same);
+
+    assert_ne!(
+        sig_base,
+        compute_tray_signature(std::slice::from_ref(&base_item), 2, UiLocale::ZhCn, 44)
+    );
+    assert_ne!(
+        sig_base,
+        compute_tray_signature(std::slice::from_ref(&base_item), 1, UiLocale::EnUs, 44)
+    );
+    assert_ne!(
+        sig_base,
+        compute_tray_signature(std::slice::from_ref(&base_item), 1, UiLocale::ZhCn, 52)
+    );
+
+    let mut attention = base_item.clone();
+    attention.status = SniItemStatus::NeedsAttention;
+    assert_ne!(
+        sig_base,
+        compute_tray_signature(&[attention], 1, UiLocale::ZhCn, 44)
+    );
+
+    let mut pix = base_item;
+    pix.icon_pixmap = Some(SniIconPixmap {
+        width: 1,
+        height: 1,
+        rgba8: vec![255, 0, 0, 255],
+        cairo_bgra8_premultiplied: vec![0, 0, 255, 255],
+    });
+    assert_ne!(
+        sig_base,
+        compute_tray_signature(&[pix], 1, UiLocale::ZhCn, 44)
+    );
+}
+
+#[test]
+fn standalone_tray_menu_placement_fallback_anchors_and_tiny_monitor_clamp() {
+    // When `anchor_xy` is None, all four edges still place cleanly inside monitor bounds.
+    let top_fb = compute_standalone_tray_menu_placement(DockEdge::Top, 1280, 720, 240, 300, None);
+    assert_eq!(top_fb.margin_top, 6);
+    assert_eq!(top_fb.margin_left, 1280 - 240 - 8);
+
+    let bottom_fb =
+        compute_standalone_tray_menu_placement(DockEdge::Bottom, 1280, 720, 240, 300, None);
+    assert_eq!(bottom_fb.margin_bottom, 6);
+    assert_eq!(bottom_fb.margin_left, 1280 - 240 - 8);
+
+    let left_fb = compute_standalone_tray_menu_placement(DockEdge::Left, 1280, 720, 240, 300, None);
+    assert_eq!(left_fb.margin_left, 6);
+    assert_eq!(left_fb.margin_top, 102);
+
+    let right_fb =
+        compute_standalone_tray_menu_placement(DockEdge::Right, 1280, 720, 240, 300, None);
+    assert_eq!(right_fb.margin_right, 6);
+    assert_eq!(right_fb.margin_top, 102);
+
+    // Oversized menu on tiny monitor clamps without negative margins.
+    let tiny = compute_standalone_tray_menu_placement(
+        DockEdge::Top,
+        100,
+        100,
+        900,
+        900,
+        Some((-50, -50)),
+    );
+    assert_eq!(tiny.margin_top, 6);
+    assert_eq!(tiny.margin_left, 8);
+}
+
+#[test]
+fn sanitize_tray_text_strips_bidi_and_control_chars() {
+    let spoofed = "  Quit\u{202E}\u{2066}\u{061C}\u{200E}\u{200F}\0\x1b\n\t Now\u{2069}  ";
+    assert_eq!(sanitize_tray_text(spoofed), "Quit Now");
+    assert_eq!(sanitize_tray_text("\u{202A}\u{202E}\n\t\0"), "");
+    assert_eq!(sanitize_tray_text("中\u{202E}"), "中");
+    assert_eq!(sanitize_tray_text("Qu\0\x1bit"), "Quit");
+    let huge = "a".repeat(500);
+    assert_eq!(sanitize_tray_text(&huge).chars().count(), 256);
+    let spaced = format!("{} b", "x".repeat(255));
+    assert_eq!(sanitize_tray_text(&spaced).chars().count(), 255);
 }

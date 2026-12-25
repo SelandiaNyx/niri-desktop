@@ -13,6 +13,7 @@ use std::path::{Component, Path, PathBuf};
 use gtk4::prelude::*;
 use niridesk_sys::{SniItemSnapshot, SniItemStatus};
 
+use super::dbusmenu::{is_bidi_format_char, sanitize_tray_text};
 use crate::surfaces::resolve_first_available_icon;
 
 /// Upper bound on dynamic per-app `IconThemePath` entries registered on the GTK display theme.
@@ -33,7 +34,9 @@ pub(crate) fn is_safe_icon_lookup_name(icon_name: &str) -> bool {
     if icon_name.contains('/') || icon_name.contains('\\') || icon_name.contains("..") {
         return false;
     }
-    !icon_name.chars().any(|c| c == '\0' || c.is_control())
+    !icon_name
+        .chars()
+        .any(|c| c == '\0' || c.is_control() || is_bidi_format_char(c))
 }
 
 /// Validate a direct absolute icon file path exposed by an SNI item.
@@ -150,9 +153,9 @@ pub(super) fn build_sni_tray_widget(
 ) -> gtk4::Widget {
     // Support text-label tray items (e.g. Fcitx5 with `PreferTextIcon=True` exposing `"中"` / `"EN"`).
     if let Some(ref raw_label) = item.label {
-        let short = raw_label.trim();
+        let short = sanitize_tray_text(raw_label);
         if !short.is_empty() && short.chars().count() <= 3 && item.icon_name.trim().is_empty() {
-            let lbl = gtk4::Label::new(Some(short));
+            let lbl = gtk4::Label::new(Some(&short));
             lbl.add_css_class("nd-tabular");
             return lbl.upcast();
         }
@@ -234,7 +237,7 @@ fn build_sni_tray_image(
         if let Some(display) = gdk4::Display::default() {
             let icon_theme = gtk4::IconTheme::for_display(&display);
             for cand in &candidates {
-                if !cand.is_empty() && icon_theme.has_icon(cand) {
+                if is_safe_icon_lookup_name(cand) && icon_theme.has_icon(cand) {
                     return (gtk4::Image::from_icon_name(cand), 16);
                 }
             }
