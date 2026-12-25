@@ -4,7 +4,7 @@
 //! - **What this file owns**: Building and debounced-persisting global wallpaper fit settings.
 //! - **Explicitly does NOT touch**: Dynamic scene `project.json` properties or per-output policies.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,6 +24,45 @@ use crate::domains::{
     set_pointer,
 };
 use crate::runtime::{StudioInitialData, StudioRuntime};
+
+pub(super) const ALIGN_PCT_MIN: f64 = -100.0;
+pub(super) const ALIGN_PCT_MAX: f64 = 100.0;
+pub(super) const ZOOM_PCT_MIN: f64 = 50.0;
+pub(super) const ZOOM_PCT_MAX: f64 = 250.0;
+
+/// Rounds and clamps a horizontal/vertical alignment slider percent into `-100..=100`,
+/// falling back to `0` for non-finite (`NaN`/`±Inf`) inputs.
+pub(super) fn clamp_align_percent(raw: f64) -> i32 {
+    if raw.is_finite() {
+        raw.round().clamp(ALIGN_PCT_MIN, ALIGN_PCT_MAX) as i32
+    } else {
+        0
+    }
+}
+
+/// Rounds and clamps a zoom slider percent into `50..=250`, falling back to `100` for
+/// non-finite (`NaN`/`±Inf`) inputs.
+pub(super) fn clamp_zoom_percent(raw: f64) -> i32 {
+    if raw.is_finite() {
+        raw.round().clamp(ZOOM_PCT_MIN, ZOOM_PCT_MAX) as i32
+    } else {
+        100
+    }
+}
+
+/// Takes any pending value from `slot` without holding the `RefCell` borrow across drop/removal.
+pub(super) fn take_slot<T>(slot: &RefCell<Option<T>>) -> Option<T> {
+    slot.try_borrow_mut()
+        .ok()
+        .and_then(|mut pending| pending.take())
+}
+
+/// Idempotently removes a tracked `glib::SourceId` from `slot` after releasing the borrow.
+pub(super) fn clear_timer_slot(slot: &RefCell<Option<glib::SourceId>>) {
+    if let Some(id) = take_slot(slot) {
+        id.remove();
+    }
+}
 
 pub(in crate::domains::wallpapers) fn build_display_fit_card(
     runtime: &StudioRuntime,
@@ -65,12 +104,22 @@ pub(in crate::domains::wallpapers) fn build_display_fit_card(
 
     // Debounced live display-prefs persister (defined before segmented controls)
     let display_sync_seq = Rc::new(Cell::new(0_u64));
+    let display_sync_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+    {
+        let timer_destroy = Rc::clone(&display_sync_timer);
+        fit_card.connect_destroy(move |_| {
+            clear_timer_slot(&timer_destroy);
+        });
+    }
     let persist_display_and_sync: Rc<dyn Fn(u64)> = {
         let rt = runtime.clone();
         let sh = shared.clone();
         let seq_ref = Rc::clone(&display_sync_seq);
+        let timer_ref = Rc::clone(&display_sync_timer);
+        let card_weak = fit_card.downgrade();
 
         Rc::new(move |debounce_ms: u64| {
+            clear_timer_slot(&timer_ref);
             if rt.read_only_mode {
                 sh.notify_display_fit_changed();
                 return;
@@ -123,11 +172,20 @@ pub(in crate::domains::wallpapers) fn build_display_fit_card(
                 dispatch();
             } else {
                 let seq_check = Rc::clone(&seq_ref);
-                glib::timeout_add_local_once(Duration::from_millis(debounce_ms), move || {
-                    if seq_check.get() == seq {
-                        dispatch();
-                    }
-                });
+                let timer_done = Rc::clone(&timer_ref);
+                let card_check = card_weak.clone();
+                let src =
+                    glib::timeout_add_local_once(Duration::from_millis(debounce_ms), move || {
+                        // Clear the slot BEFORE running dispatch so destroy/reschedule cannot
+                        // double-remove this already-firing one-shot SourceId.
+                        let _ = take_slot(&timer_done);
+                        if seq_check.get() == seq && card_check.upgrade().is_some() {
+                            dispatch();
+                        }
+                    });
+                if let Ok(mut pending) = timer_ref.try_borrow_mut() {
+                    *pending = Some(src);
+                }
             }
         })
     };
@@ -150,13 +208,15 @@ pub(in crate::domains::wallpapers) fn build_display_fit_card(
         .collect();
     let mode_seg = {
         let st_ref = Rc::clone(&shared.wp_state);
-        let desc_lbl = mode_desc_lbl;
+        let desc_lbl_w = mode_desc_lbl.downgrade();
         let sync_fn = Rc::clone(&persist_display_and_sync);
         build_segmented(&mode_opts, init_mode, move |target_mode| {
             st_ref.borrow_mut().display.mode = target_mode.as_str().to_string();
             let tip = fit_mode_tooltip(target_mode, loc);
-            desc_lbl.set_text(tip);
-            desc_lbl.set_tooltip_text(Some(tip));
+            if let Some(desc_lbl) = desc_lbl_w.upgrade() {
+                desc_lbl.set_text(tip);
+                desc_lbl.set_tooltip_text(Some(tip));
+            }
             sync_fn(0);
         })
     };
@@ -207,33 +267,36 @@ pub(in crate::domains::wallpapers) fn build_display_fit_card(
         .hexpand(true)
         .build();
 
+    let init_ax_pct = clamp_align_percent(init_disp.clamped_align_x() * 100.0);
     let (ax_card, ax_scale, ax_val_lbl) = build_fit_slider_card(
         tr(loc, "水平位置（左 / 中 / 右）", "Horizontal Position"),
-        -100.0,
-        100.0,
+        ALIGN_PCT_MIN,
+        ALIGN_PCT_MAX,
         1.0,
-        (init_disp.clamped_align_x() * 100.0).round(),
-        format_signed_percent((init_disp.clamped_align_x() * 100.0).round() as i32),
+        f64::from(init_ax_pct),
+        format_signed_percent(init_ax_pct),
     );
     ax_scale.add_mark(0.0, gtk4::PositionType::Bottom, Some("0%"));
 
+    let init_ay_pct = clamp_align_percent(init_disp.clamped_align_y() * 100.0);
     let (ay_card, ay_scale, ay_val_lbl) = build_fit_slider_card(
         tr(loc, "垂直位置（上 / 中 / 下）", "Vertical Position"),
-        -100.0,
-        100.0,
+        ALIGN_PCT_MIN,
+        ALIGN_PCT_MAX,
         1.0,
-        (init_disp.clamped_align_y() * 100.0).round(),
-        format_signed_percent((init_disp.clamped_align_y() * 100.0).round() as i32),
+        f64::from(init_ay_pct),
+        format_signed_percent(init_ay_pct),
     );
     ay_scale.add_mark(0.0, gtk4::PositionType::Bottom, Some("0%"));
 
+    let init_zm_pct = clamp_zoom_percent(init_disp.clamped_zoom() * 100.0);
     let (zm_card, zm_scale, zm_val_lbl) = build_fit_slider_card(
         tr(loc, "画面缩放比例", "Zoom Scale"),
-        50.0,
-        250.0,
+        ZOOM_PCT_MIN,
+        ZOOM_PCT_MAX,
         5.0,
-        (init_disp.clamped_zoom() * 100.0).round(),
-        format!("{}%", (init_disp.clamped_zoom() * 100.0).round() as i32),
+        f64::from(init_zm_pct),
+        format!("{init_zm_pct}%"),
     );
     zm_scale.add_mark(100.0, gtk4::PositionType::Bottom, Some("100%"));
 
@@ -245,46 +308,52 @@ pub(in crate::domains::wallpapers) fn build_display_fit_card(
     let suppress_slider_sync = Rc::new(Cell::new(false));
     {
         let st_ref = Rc::clone(&shared.wp_state);
-        let lbl = ax_val_lbl.clone();
+        let lbl_w = ax_val_lbl.downgrade();
         let sup = Rc::clone(&suppress_slider_sync);
         let sync_fn = Rc::clone(&persist_display_and_sync);
         ax_scale.connect_value_changed(move |sc| {
-            let pct = sc.value().round().clamp(-100.0, 100.0);
-            lbl.set_text(&format_signed_percent(pct as i32));
+            let pct = clamp_align_percent(sc.value());
+            if let Some(lbl) = lbl_w.upgrade() {
+                lbl.set_text(&format_signed_percent(pct));
+            }
             if sup.get() {
                 return;
             }
-            st_ref.borrow_mut().display.align_x = pct / 100.0;
+            st_ref.borrow_mut().display.align_x = f64::from(pct) / 100.0;
             sync_fn(50);
         });
     }
     {
         let st_ref = Rc::clone(&shared.wp_state);
-        let lbl = ay_val_lbl.clone();
+        let lbl_w = ay_val_lbl.downgrade();
         let sup = Rc::clone(&suppress_slider_sync);
         let sync_fn = Rc::clone(&persist_display_and_sync);
         ay_scale.connect_value_changed(move |sc| {
-            let pct = sc.value().round().clamp(-100.0, 100.0);
-            lbl.set_text(&format_signed_percent(pct as i32));
+            let pct = clamp_align_percent(sc.value());
+            if let Some(lbl) = lbl_w.upgrade() {
+                lbl.set_text(&format_signed_percent(pct));
+            }
             if sup.get() {
                 return;
             }
-            st_ref.borrow_mut().display.align_y = pct / 100.0;
+            st_ref.borrow_mut().display.align_y = f64::from(pct) / 100.0;
             sync_fn(50);
         });
     }
     {
         let st_ref = Rc::clone(&shared.wp_state);
-        let lbl = zm_val_lbl.clone();
+        let lbl_w = zm_val_lbl.downgrade();
         let sup = Rc::clone(&suppress_slider_sync);
         let sync_fn = Rc::clone(&persist_display_and_sync);
         zm_scale.connect_value_changed(move |sc| {
-            let pct = sc.value().round().clamp(50.0, 250.0);
-            lbl.set_text(&format!("{}%", pct as i32));
+            let pct = clamp_zoom_percent(sc.value());
+            if let Some(lbl) = lbl_w.upgrade() {
+                lbl.set_text(&format!("{pct}%"));
+            }
             if sup.get() {
                 return;
             }
-            st_ref.borrow_mut().display.zoom = pct / 100.0;
+            st_ref.borrow_mut().display.zoom = f64::from(pct) / 100.0;
             sync_fn(50);
         });
     }
@@ -300,21 +369,33 @@ pub(in crate::domains::wallpapers) fn build_display_fit_card(
     {
         let st_ref = Rc::clone(&shared.wp_state);
         let sup = Rc::clone(&suppress_slider_sync);
-        let ax_s = ax_scale;
-        let ay_s = ay_scale;
-        let zm_s = zm_scale;
-        let ax_l = ax_val_lbl;
-        let ay_l = ay_val_lbl;
-        let zm_l = zm_val_lbl;
+        let ax_s = ax_scale.downgrade();
+        let ay_s = ay_scale.downgrade();
+        let zm_s = zm_scale.downgrade();
+        let ax_l = ax_val_lbl.downgrade();
+        let ay_l = ay_val_lbl.downgrade();
+        let zm_l = zm_val_lbl.downgrade();
         let sync_fn = Rc::clone(&persist_display_and_sync);
         reset_fit_btn.connect_clicked(move |_| {
             sup.set(true);
-            ax_s.set_value(0.0);
-            ay_s.set_value(0.0);
-            zm_s.set_value(100.0);
-            ax_l.set_text("0%");
-            ay_l.set_text("0%");
-            zm_l.set_text("100%");
+            if let Some(s) = ax_s.upgrade() {
+                s.set_value(0.0);
+            }
+            if let Some(s) = ay_s.upgrade() {
+                s.set_value(0.0);
+            }
+            if let Some(s) = zm_s.upgrade() {
+                s.set_value(100.0);
+            }
+            if let Some(l) = ax_l.upgrade() {
+                l.set_text("0%");
+            }
+            if let Some(l) = ay_l.upgrade() {
+                l.set_text("0%");
+            }
+            if let Some(l) = zm_l.upgrade() {
+                l.set_text("100%");
+            }
             sup.set(false);
             {
                 let mut g = st_ref.borrow_mut();

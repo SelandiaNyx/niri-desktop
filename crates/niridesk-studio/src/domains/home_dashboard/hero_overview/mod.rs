@@ -3,13 +3,17 @@
 //! ## Submodules
 //! - `probes`: bounded `64 KiB` procfs/os-release readers, `MemAvailable -> MemFree` fallback,
 //!   uptime/GPU selectors, and single-language formatters.
+//! - `sanitize`: whitespace-first Bidi/control sanitization and bounded display formatters for
+//!   raw OS, hostname, kernel, CPU, GPU, and Niri version text.
 //! - `tiles`: `OverviewStatKind`, `StatTile`, `build_stat_tile`, `set_raw_text`, `set_meter`,
 //!   and `apply_gpu_to_labels`.
 //! - `card_build`: `"home-overview"` card assembly using `glib::WeakRef` for async GPU fallback.
-//! - `tests`: unit tests covering procfs parsing, GPU preference, copy purity, and deep links.
+//! - `tests`: unit tests covering procfs parsing, sanitization, GPU preference, copy purity,
+//!   and deep links.
 
 mod card_build;
 mod probes;
+mod sanitize;
 #[cfg(test)]
 mod tests;
 mod tiles;

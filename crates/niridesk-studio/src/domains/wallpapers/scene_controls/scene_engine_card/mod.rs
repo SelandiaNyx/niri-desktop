@@ -80,8 +80,9 @@ pub(in crate::domains::wallpapers) fn build_scene_engine_card(
     scene_body.append(&preview_notice);
 
     let persist_scene_and_sync =
-        persistence::build_scene_persister(runtime, shared, &scene_layer_badge, loc);
-    let persist_audio_debounced = persistence::build_audio_persister(runtime, shared);
+        persistence::build_scene_persister(runtime, shared, &scene_card, &scene_layer_badge, loc);
+    let persist_audio_debounced =
+        persistence::build_audio_persister(runtime, shared, &scene_card);
 
     let handles = controls::build_scene_engine_controls(
         &scene_body,

@@ -6,6 +6,7 @@ use niridesk_ipc::{StudioTab, UiLocale};
 use niridesk_sys::GpuDeviceInfo;
 
 use super::probes::pick_primary_gpu;
+use super::sanitize::{RAW_TEXT_MAX_CHARS, format_gpu_display, sanitize_display_text};
 use crate::domains::{DomainCoordinator, safe_icon, set_pointer};
 
 /// Semantic identifier for each of the 8 Hardware Overview Stat Tiles (`"home-overview"`).
@@ -206,10 +207,14 @@ pub(super) fn build_stat_tile(
 
 /// Set a raw, machine-provided string (OS name, CPU/GPU model, kernel, SSID...) and mark it as
 /// user content so the strict single-language audit never rewrites real hardware names.
+///
+/// Sanitizes Bidi overrides, zero-width format characters, and control characters (collapsing
+/// whitespace first) as defense in depth before populating the label and optional tooltip.
 pub(in crate::domains::home_dashboard) fn set_raw_text(lbl: &gtk4::Label, text: &str) {
-    lbl.set_text(text);
-    if text.chars().count() > 28 {
-        lbl.set_tooltip_text(Some(text));
+    let clean = sanitize_display_text(text, RAW_TEXT_MAX_CHARS);
+    lbl.set_text(&clean);
+    if clean.chars().count() > 28 {
+        lbl.set_tooltip_text(Some(&clean));
     } else {
         lbl.set_tooltip_text(None);
     }
@@ -243,23 +248,14 @@ pub(super) fn apply_gpu_to_labels(
 ) {
     match pick_primary_gpu(gpus) {
         Some(primary) => {
-            let model = if primary.model_name.trim().is_empty() {
-                primary.card_name.clone()
-            } else {
-                primary.model_name.clone()
-            };
+            let (model, caption_txt) = format_gpu_display(
+                &primary.model_name,
+                &primary.card_name,
+                &primary.driver,
+                gpus.len(),
+                loc,
+            );
             set_raw_text(value, &model);
-            let driver = if primary.driver.trim().is_empty() {
-                "?"
-            } else {
-                primary.driver.trim()
-            };
-            let caption_txt = match (loc, gpus.len()) {
-                (UiLocale::ZhCn, n) if n > 1 => format!("驱动 {driver}，共 {n} 块显卡"),
-                (UiLocale::ZhCn, _) => format!("驱动 {driver}"),
-                (UiLocale::EnUs, n) if n > 1 => format!("Driver {driver}, {n} GPUs total"),
-                (UiLocale::EnUs, _) => format!("Driver {driver}"),
-            };
             set_raw_text(caption, &caption_txt);
         }
         None => {

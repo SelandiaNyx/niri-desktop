@@ -1,12 +1,13 @@
 //! GTK tile widget builders for Home Card 2 quick toggles, live subsystem cockpit tiles,
 //! and Card 3 (`"home-launchpad"`) plain-language shortcuts.
 //!
-//! - **Owns**: `QuickTileWidgets`, `build_quick_tile`, `set_tile_state`, `disable_tile_read_only`,
-//!   `CockpitTileWidgets`, `build_cockpit_tile`, `apply_cockpit_tile_view`,
-//!   `format_health_tile_tooltip`, and `build_launchpad_card`.
+//! - **Owns**: `sanitize_tile_display_text`, `QuickTileWidgets`, `build_quick_tile`,
+//!   `set_tile_state`, `disable_tile_read_only`, `CockpitTileWidgets`, `build_cockpit_tile`,
+//!   `apply_cockpit_tile_view`, `format_health_tile_tooltip`, and `build_launchpad_card`.
 //! - **Does NOT own**: Pure classifiers (`models_and_classify.rs`) or async probes (`cockpit_strip.rs`).
-//! - **Fault-isolation & safety boundaries**: Uses `safe_icon` fallback resolution and marks raw
-//!   names with `.nd-user-content`.
+//! - **Fault-isolation & safety boundaries**: Uses `safe_icon` fallback resolution, sanitizes raw
+//!   names against Bidi/BOM/control spoofing before rendering labels or tooltips (falling back to
+//!   `"—"` if empty after sanitization), and marks non-empty raw names with `.nd-user-content`.
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
@@ -18,6 +19,70 @@ use crate::domains::{
     BadgeKind, DomainCoordinator, build_section_card, configure_ellipsize, safe_icon,
     set_badge_state, set_pointer,
 };
+
+/// Maximum Unicode scalar count (including `'…'`) for raw text inside tile badges/details.
+const TILE_LABEL_MAX_CHARS: usize = 64;
+/// Maximum Unicode scalar count (including `'…'`) for raw text inside tile tooltips.
+const TILE_TOOLTIP_MAX_CHARS: usize = 160;
+/// Locale-neutral placeholder shown when raw untrusted text becomes empty after sanitization.
+const EMPTY_RAW_FALLBACK: &str = "—";
+
+/// Returns `true` for Unicode Bidi overrides, isolates, directional marks, and BOM (`U+FEFF`).
+const fn is_bidi_or_bom_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+    )
+}
+
+/// Sanitize untrusted single-line tile text: collapse whitespace (incl. `\r`/`\n`/`\t`/`\u{0085}`)
+/// *before* filtering `char::is_control()`, strip Bidi/BOM marks, trim, and cap to `max_chars`
+/// Unicode scalar values with `'…'` (trimming any trailing space before `'…'`) when truncated.
+pub(super) fn sanitize_tile_display_text(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
+    let (mut out_len, mut pending_space, mut truncated) = (0_usize, false, false);
+    for ch in raw.chars() {
+        // Collapse whitespace BEFORE `is_control()` so breaks separate tokens instead of gluing.
+        if matches!(ch, '\r' | '\n' | '\t') || ch.is_whitespace() {
+            if out_len > 0 {
+                pending_space = true;
+            }
+            continue;
+        }
+        if is_bidi_or_bom_char(ch) || ch.is_control() {
+            continue;
+        }
+        let need = usize::from(pending_space) + 1;
+        if out_len.saturating_add(need) > max_chars {
+            truncated = true;
+            break;
+        }
+        if pending_space {
+            out.push(' ');
+            out_len += 1;
+            pending_space = false;
+        }
+        out.push(ch);
+        out_len += 1;
+    }
+    if truncated {
+        if max_chars == 1 {
+            out.clear();
+        } else {
+            while out_len >= max_chars && out.pop().is_some() {
+                out_len -= 1;
+            }
+            while out.ends_with(' ') {
+                out.pop();
+            }
+        }
+        out.push('…');
+    }
+    out
+}
 
 #[derive(Clone)]
 pub(super) struct QuickTileWidgets {
@@ -70,6 +135,9 @@ pub(super) fn build_quick_tile(kind: QuickTile, loc: UiLocale) -> QuickTileWidge
 }
 
 /// Update a tile's active accent + status badge atomically.
+///
+/// When `raw` is `true`, untrusted display text is sanitized for both the badge label and tooltip
+/// (falling back to `"—"` without `.nd-user-content` if nothing printable remains).
 pub(super) fn set_tile_state(
     tile: &QuickTileWidgets,
     active: bool,
@@ -82,11 +150,22 @@ pub(super) fn set_tile_state(
     } else {
         tile.btn.remove_css_class("active");
     }
-    set_badge_state(&tile.badge, kind, text);
     if raw {
-        tile.badge.add_css_class("nd-user-content");
+        let safe_label = sanitize_tile_display_text(text, TILE_LABEL_MAX_CHARS);
+        if safe_label.is_empty() {
+            set_badge_state(&tile.badge, kind, EMPTY_RAW_FALLBACK);
+            tile.badge.remove_css_class("nd-user-content");
+            tile.badge.set_tooltip_text(None);
+        } else {
+            let safe_tip = sanitize_tile_display_text(text, TILE_TOOLTIP_MAX_CHARS);
+            set_badge_state(&tile.badge, kind, &safe_label);
+            tile.badge.add_css_class("nd-user-content");
+            tile.badge.set_tooltip_text(Some(&safe_tip));
+        }
     } else {
+        set_badge_state(&tile.badge, kind, text);
         tile.badge.remove_css_class("nd-user-content");
+        tile.badge.set_tooltip_text(None);
     }
 }
 
@@ -162,12 +241,25 @@ pub(super) fn build_cockpit_tile(signal: CockpitSignal, loc: UiLocale) -> Cockpi
 }
 
 pub(super) fn apply_cockpit_tile_view(tile: &CockpitTileWidgets, view: &CockpitSignalView) {
-    set_badge_state(&tile.badge, view.badge_kind, &view.badge_text);
-    tile.detail.set_text(&view.detail_text);
     if view.detail_is_raw {
-        tile.detail.add_css_class("nd-user-content");
-        tile.detail.set_tooltip_text(Some(&view.detail_text));
+        let safe_badge = sanitize_tile_display_text(&view.badge_text, TILE_LABEL_MAX_CHARS);
+        let badge_out = if safe_badge.is_empty() { EMPTY_RAW_FALLBACK } else { &safe_badge };
+        set_badge_state(&tile.badge, view.badge_kind, badge_out);
+
+        let safe_detail = sanitize_tile_display_text(&view.detail_text, TILE_LABEL_MAX_CHARS);
+        if safe_detail.is_empty() {
+            tile.detail.set_text(EMPTY_RAW_FALLBACK);
+            tile.detail.remove_css_class("nd-user-content");
+            tile.detail.set_tooltip_text(None);
+        } else {
+            let safe_tip = sanitize_tile_display_text(&view.detail_text, TILE_TOOLTIP_MAX_CHARS);
+            tile.detail.set_text(&safe_detail);
+            tile.detail.add_css_class("nd-user-content");
+            tile.detail.set_tooltip_text(Some(&safe_tip));
+        }
     } else {
+        set_badge_state(&tile.badge, view.badge_kind, &view.badge_text);
+        tile.detail.set_text(&view.detail_text);
         tile.detail.remove_css_class("nd-user-content");
         tile.detail.set_tooltip_text(None);
     }
@@ -247,4 +339,79 @@ pub(in crate::domains::home_dashboard) fn build_launchpad_card(
     }
     lp_body.append(&lp_grid);
     lp_card
+}
+
+#[cfg(test)]
+mod tests {
+    use niridesk_design::validate_single_language_copy;
+    use niridesk_ipc::{StudioTab, UiLocale};
+
+    use super::{
+        TILE_LABEL_MAX_CHARS, TILE_TOOLTIP_MAX_CHARS, format_health_tile_tooltip,
+        is_bidi_or_bom_char, sanitize_tile_display_text,
+    };
+
+    #[test]
+    fn sanitize_strips_bidi_overrides_isolates_marks_and_bom() {
+        let hostile = "\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}gpj.evil\u{2066}\u{2067}\u{2068}\u{2069}\u{200E}\u{200F}\u{061C}\u{FEFF}";
+        let clean = sanitize_tile_display_text(hostile, TILE_LABEL_MAX_CHARS);
+        assert_eq!(clean, "gpj.evil");
+        assert!(clean.chars().all(|c| !is_bidi_or_bom_char(c)));
+    }
+
+    #[test]
+    fn sanitize_collapses_whitespace_before_stripping_controls_and_nul() {
+        let raw = "  \tHome\r\n\0\x07\u{0085}\u{00A0}\u{3000}WiFi\x1b[31m\x7f\u{009B}\n\tLab  ";
+        assert_eq!(sanitize_tile_display_text(raw, TILE_TOOLTIP_MAX_CHARS), "Home WiFi[31m Lab");
+        assert_eq!(sanitize_tile_display_text("foo\n\0bar", 32), "foo bar");
+        assert_eq!(sanitize_tile_display_text("wg0\0down", 32), "wg0down");
+    }
+
+    #[test]
+    fn sanitize_returns_empty_when_only_controls_bidi_or_zero_cap() {
+        let blank = " \r\n\t\u{0085}\u{00A0}\u{202E}\u{2066}\u{2069}\u{200E}\u{200F}\u{061C}\u{FEFF}\0\x07\x7f ";
+        assert_eq!(sanitize_tile_display_text("", 32), "");
+        assert_eq!(sanitize_tile_display_text(blank, 32), "");
+        assert_eq!(sanitize_tile_display_text("visible", 0), "");
+        assert_eq!(sanitize_tile_display_text("\u{202E}\0 ", 1), "");
+        assert_eq!(sanitize_tile_display_text("visible", 1), "…");
+    }
+
+    #[test]
+    fn sanitize_truncates_cjk_utf8_safely_by_scalar_count() {
+        assert_eq!(sanitize_tile_display_text("你好世界", 4), "你好世界");
+        let cut = sanitize_tile_display_text("你好世界测试", 4);
+        assert_eq!(cut, "你好世…");
+        assert_eq!(cut.chars().count(), 4);
+        assert_eq!(sanitize_tile_display_text("你好 世界", 4), "你好…");
+    }
+
+    #[test]
+    fn sanitize_trims_trailing_space_and_respects_label_cap() {
+        assert_eq!(sanitize_tile_display_text("alpha   \r\n\t  ", 5), "alpha");
+        assert_eq!(sanitize_tile_display_text("alpha beta", 6), "alpha…");
+        assert_eq!(sanitize_tile_display_text("alpha beta", 7), "alpha…");
+        let long_id = "w".repeat(TILE_LABEL_MAX_CHARS + 10);
+        let bounded = sanitize_tile_display_text(&long_id, TILE_LABEL_MAX_CHARS);
+        assert_eq!(bounded.chars().count(), TILE_LABEL_MAX_CHARS);
+        assert!(bounded.ends_with('…'));
+    }
+
+    #[test]
+    fn health_tile_tooltip_is_strict_single_language() {
+        let targets = [
+            (StudioTab::ConfigsAudit, "system-audit"),
+            (StudioTab::ConfigsAudit, "pacnew-resolver"),
+            (StudioTab::ConfigsAudit, "kernel-tunables"),
+            (StudioTab::StorageServices, "storage-zram-maint"),
+            (StudioTab::PackagesSecurity, "pkg-security"),
+        ];
+        for loc in UiLocale::ALL {
+            for target in targets {
+                let tip = format_health_tile_tooltip(target, loc);
+                assert!(!tip.is_empty());
+                assert_eq!(validate_single_language_copy(loc, &tip), Ok(()));
+            }
+        }
+    }
 }

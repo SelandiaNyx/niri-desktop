@@ -11,6 +11,10 @@ use super::probes::{
     format_uptime, parse_cpuinfo_model, parse_meminfo_total_available,
     parse_os_release_pretty_name, parse_uptime_secs, read_trimmed_bounded, usage_caption,
 };
+use super::sanitize::{
+    format_cpu_model_display, format_hostname_caption, format_kernel_display,
+    format_niri_version_display, format_os_name_display,
+};
 use super::tiles::{
     OverviewStatKind, apply_gpu_to_labels, build_stat_tile, set_meter, set_raw_text,
 };
@@ -70,33 +74,30 @@ pub(in crate::domains::home_dashboard) fn build_overview_card(
     let t_session = build_stat_tile(OverviewStatKind::DesktopSession, coord, loc);
     let t_uptime = build_stat_tile(OverviewStatKind::Uptime, coord, loc);
 
-    let os_name = read_trimmed_bounded("/etc/os-release")
-        .and_then(|raw| parse_os_release_pretty_name(&raw))
-        .unwrap_or_else(|| "Linux".to_string());
+    let os_raw =
+        read_trimmed_bounded("/etc/os-release").and_then(|raw| parse_os_release_pretty_name(&raw));
+    let os_name = format_os_name_display(os_raw.as_deref());
     set_raw_text(&t_os.value, &os_name);
-    match read_trimmed_bounded("/proc/sys/kernel/hostname") {
-        Some(host) => {
-            let cap = match loc {
-                UiLocale::ZhCn => format!("主机名 {host}"),
-                UiLocale::EnUs => format!("Hostname {host}"),
-            };
-            set_raw_text(&t_os.caption, &cap);
-        }
+    match read_trimmed_bounded("/proc/sys/kernel/hostname")
+        .as_deref()
+        .and_then(|host| format_hostname_caption(host, loc))
+    {
+        Some(cap) => set_raw_text(&t_os.caption, &cap),
         None => t_os
             .caption
             .set_text(tr(loc, "主机名暂不可用", "Hostname unavailable")),
     }
 
-    let kernel =
-        read_trimmed_bounded("/proc/sys/kernel/osrelease").unwrap_or_else(|| "?".to_string());
+    let kernel_raw = read_trimmed_bounded("/proc/sys/kernel/osrelease");
+    let kernel = format_kernel_display(kernel_raw.as_deref());
     set_raw_text(&t_kernel.value, &kernel);
     set_raw_text(&t_kernel.caption, std::env::consts::ARCH);
 
     let topo = &initial.cpu_topology;
-    let cpu_model = Some(topo.model_name.trim().to_string())
+    let cpu_raw = Some(topo.model_name.trim().to_string())
         .filter(|s| !s.is_empty())
-        .or_else(|| read_trimmed_bounded("/proc/cpuinfo").and_then(|raw| parse_cpuinfo_model(&raw)))
-        .unwrap_or_else(|| tr(loc, "未知处理器", "Unknown processor").to_string());
+        .or_else(|| read_trimmed_bounded("/proc/cpuinfo").and_then(|raw| parse_cpuinfo_model(&raw)));
+    let cpu_model = format_cpu_model_display(cpu_raw.as_deref(), loc);
     set_raw_text(&t_cpu.value, &cpu_model);
     let threads = if topo.all_online_ids.is_empty() {
         std::thread::available_parallelism().map_or(1, usize::from)
@@ -206,12 +207,7 @@ pub(in crate::domains::home_dashboard) fn build_overview_card(
         }
     }
 
-    let niri_txt = initial
-        .niri_version
-        .as_deref()
-        .and_then(|v| v.split_whitespace().next())
-        .filter(|tok| !tok.is_empty())
-        .map_or_else(|| "Niri Wayland".to_string(), |tok| format!("Niri {tok}"));
+    let niri_txt = format_niri_version_display(initial.niri_version.as_deref());
     set_raw_text(&t_session.value, &niri_txt);
     t_session.caption.set_text(if initial.daemon_online {
         tr(loc, "桌面守护运行中", "Desktop shell running")

@@ -30,7 +30,9 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::passkey::{KdfParams, MasterKeyBackend, PasskeyVaultStore, UnlockedVault};
+use niridesk_sys::passkey::{
+    KdfParams, MasterKeyBackend, PasskeyError, PasskeyVaultStore, UnlockedVault,
+};
 
 use super::WeakRefreshSlot;
 use crate::domains::DomainCoordinator;
@@ -72,15 +74,19 @@ pub(super) fn open_or_create_vault_with_passphrase(
     vp: &Path,
     pw: &[u8],
 ) -> Result<UnlockedVault, String> {
-    let vault = if vp.is_file() {
-        PasskeyVaultStore::open_with_passphrase(vp, pw)
-    } else {
-        PasskeyVaultStore::create_with_passphrase(
-            vp,
-            pw,
-            MasterKeyBackend::Argon2idPassphrase,
-            KdfParams::production(),
-        )
+    // Attempt the strict O_NOFOLLOW open directly to avoid a `vp.is_file()` TOCTOU window;
+    // create a fresh vault only when the file genuinely does not exist (`NotFound`).
+    let vault = match PasskeyVaultStore::open_with_passphrase(vp, pw) {
+        Ok(existing) => Ok(existing),
+        Err(PasskeyError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+            PasskeyVaultStore::create_with_passphrase(
+                vp,
+                pw,
+                MasterKeyBackend::Argon2idPassphrase,
+                KdfParams::production(),
+            )
+        }
+        Err(err) => Err(err),
     };
     vault.map_err(|e| e.to_string())
 }
