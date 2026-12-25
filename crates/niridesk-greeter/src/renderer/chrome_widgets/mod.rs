@@ -27,5 +27,6 @@ pub(super) use self::captions_and_badges::{
     draw_vertically_centered_text,
 };
 pub(super) use self::footer_and_power::{draw_footer_hint_pill, draw_power_action_pill};
+pub(super) use self::guards::sanitize_display_text;
 pub(super) use self::selector_pill::draw_selector_pill;
 pub(super) use self::status_badges::{draw_frosted_status_badge, draw_status_overline_badge};

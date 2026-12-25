@@ -7,6 +7,16 @@ use crate::tokens::ResolvedTheme;
 
 use super::{compute_interactive_polarity_colors, drawers_css, rail_css, rail_pods_css};
 
+/// Return `value` unchanged when finite, or `fallback` to prevent `NaN`/`inf` from leaking into CSS.
+#[inline]
+fn finite_px(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value
+    } else {
+        fallback
+    }
+}
+
 
 /// Build the complete semantic CSS token substitution table for `theme`, shared across
 /// `niridesk-design`, `niridesk-studio`, and `niridesk-capture` during GTK 4.12 static flattening.
@@ -122,12 +132,22 @@ pub fn generate_shell_gtk4_css(theme: &ResolvedTheme) -> String {
     let island_bg = r.surface_card.to_rgba_css(e.rail_opacity);
     let deck_bg = r.surface_card.to_rgba_css(e.deck_opacity);
     let studio_bg = r.background.to_rgba_css(e.studio_opacity);
-    let osd_bg = r.surface_highest.to_rgba_css(e.osd_opacity);
-    let popover_bg = r.surface_highest.to_rgba_css(e.osd_opacity.max(0.92));
-    let shadow_alpha = if theme.mode.is_dark() {
+    let osd_opacity = if e.osd_opacity.is_finite() {
+        e.osd_opacity
+    } else {
+        0.0
+    };
+    let osd_bg = r.surface_highest.to_rgba_css(osd_opacity);
+    let popover_bg = r.surface_highest.to_rgba_css(osd_opacity.max(0.92));
+    let shadow_alpha_raw = if e.shadow_alpha.is_finite() {
         e.shadow_alpha
     } else {
-        (e.shadow_alpha * 0.44).clamp(0.10, 0.20)
+        0.0
+    };
+    let shadow_alpha = if theme.mode.is_dark() {
+        shadow_alpha_raw
+    } else {
+        (shadow_alpha_raw * 0.44).clamp(0.10, 0.20)
     };
     let shadow_color = Rgb::BLACK.to_rgba_css(shadow_alpha);
     let scrim_bg = if theme.mode.is_dark() {
@@ -215,17 +235,19 @@ pub fn generate_shell_gtk4_css(theme: &ResolvedTheme) -> String {
         "transform: scale(0.96);"
     };
 
-    let headline_px = (theme.base_size_px * 1.48).round().to_string();
-    let title_px = (theme.base_size_px * 1.11).round().to_string();
-    let caption_px = (theme.base_size_px * 0.88).max(11.5).round().to_string();
-    let overline_px = (theme.base_size_px * 0.81).max(10.5).round().to_string();
-    let telem_sub_px = (theme.base_size_px * 0.72).max(10.0).round().to_string();
-    let telem_num_px = (theme.base_size_px * 0.86).max(12.0).round().to_string();
-    let telem_val_px = (theme.base_size_px * 0.74).max(10.0).round().to_string();
+    let base_size_px = finite_px(theme.base_size_px, 14.0);
+    let headline_px = finite_px((base_size_px * 1.48).round(), 21.0).to_string();
+    let title_px = finite_px((base_size_px * 1.11).round(), 16.0).to_string();
+    let caption_px = finite_px((base_size_px * 0.88).max(11.5).round(), 12.0).to_string();
+    let overline_px = finite_px((base_size_px * 0.81).max(10.5).round(), 11.0).to_string();
+    let telem_sub_px = finite_px((base_size_px * 0.72).max(10.0).round(), 10.0).to_string();
+    let telem_num_px = finite_px((base_size_px * 0.86).max(12.0).round(), 12.0).to_string();
+    let telem_val_px = finite_px((base_size_px * 0.74).max(10.0).round(), 10.0).to_string();
+    let tracking_px = finite_px(theme.overline_tracking_px, 0.0);
 
     let (warn_s, base_s, body_w, border_w, rail_r, rail_w, ctrl_r) = (
         warn_tint.to_string(),
-        theme.base_size_px.to_string(),
+        base_size_px.to_string(),
         theme.body_weight.to_string(),
         g.border_width_px.to_string(),
         g.rail_radius_px.to_string(),
@@ -245,7 +267,7 @@ pub fn generate_shell_gtk4_css(theme: &ResolvedTheme) -> String {
         g.layout_gap_px.to_string(),
         g.card_radius_px.to_string(),
         theme.headline_weight.min(600).to_string(),
-        theme.overline_tracking_px.to_string(),
+        tracking_px.to_string(),
         g.pill_radius_px.to_string(),
         g.window_radius_px.to_string(),
         g.badge_radius_px.to_string(),
@@ -324,4 +346,54 @@ pub(super) fn render_css_template(tpl: &str, vars: &[(&str, &str)]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::presets::default_preset;
+    use crate::tokens::{ColorMode, EyeCareMode};
+
+    fn assert_no_non_finite_css(css: &str, label: &str) {
+        let lower = css.to_ascii_lowercase();
+        for forbidden in [
+            "nanpx", "infpx", "nan;", "inf;", "(nan", "(inf", ", nan", ", inf", " nan,", " inf,",
+            ": nan", ": inf",
+        ] {
+            assert!(
+                !lower.contains(forbidden),
+                "{label}: leaked non-finite CSS token '{forbidden}'"
+            );
+        }
+    }
+
+    #[test]
+    fn generate_shell_gtk4_css_guards_non_finite_theme_floats() {
+        for mode in [ColorMode::Dark, ColorMode::Light] {
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let mut theme = default_preset().resolve(mode, EyeCareMode::Standard, false);
+                theme.base_size_px = bad;
+                theme.overline_tracking_px = bad;
+                theme.elevation.rail_opacity = bad;
+                theme.elevation.deck_opacity = bad;
+                theme.elevation.studio_opacity = bad;
+                theme.elevation.osd_opacity = bad;
+                theme.elevation.shadow_alpha = bad;
+                let css = generate_shell_gtk4_css(&theme);
+                assert_no_non_finite_css(&css, "generate_shell_gtk4_css");
+                assert!(css.contains("font-size: 14px;"), "expected 14px fallback in {mode:?}");
+                for (_, val) in niridesk_css_tokens(&theme) {
+                    assert_no_non_finite_css(&val, "niridesk_css_tokens");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn generate_shell_gtk4_css_guards_scaled_overflow_from_f32_max() {
+        let mut theme = default_preset().resolve(ColorMode::Dark, EyeCareMode::Standard, false);
+        theme.base_size_px = f32::MAX;
+        let css = generate_shell_gtk4_css(&theme);
+        assert_no_non_finite_css(&css, "f32::MAX scaled typography");
+    }
 }

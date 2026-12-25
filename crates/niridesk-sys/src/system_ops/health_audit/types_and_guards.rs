@@ -87,10 +87,18 @@ pub(super) fn parse_transparent_hugepage_mode(raw: &str) -> &'static str {
     "unavailable"
 }
 
-pub(super) fn read_transparent_hugepage_mode() -> &'static str {
-    fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
+const MAX_THP_READ_BYTES: usize = 4 * 1024;
+
+/// Read THP mode from `path` using bounded (`<= 4 KiB`) `O_NONBLOCK` I/O without `O_NOFOLLOW`
+/// so kernel `/sys/*` symlinks resolve cleanly while rejecting oversized or non-regular files.
+pub(super) fn read_transparent_hugepage_mode_from(path: &Path) -> &'static str {
+    crate::fs_safe::read_string_bounded_strict(path, MAX_THP_READ_BYTES, false)
         .map(|s| parse_transparent_hugepage_mode(&s))
         .unwrap_or("unavailable")
+}
+
+pub(super) fn read_transparent_hugepage_mode() -> &'static str {
+    read_transparent_hugepage_mode_from(Path::new("/sys/kernel/mm/transparent_hugepage/enabled"))
 }
 
 const MAX_AUDIT_CONFIG_BYTES: u64 = 512 * 1024;
@@ -459,4 +467,46 @@ pub(super) fn has_active_xe_psr_guard() -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn read_transparent_hugepage_mode_bounds_and_follows_symlinks() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("nd-thp-guard-{}-{nanos}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let real = dir.join("enabled");
+        fs::write(&real, "always [madvise] never\n").unwrap();
+        assert_eq!(read_transparent_hugepage_mode_from(&real), "madvise");
+
+        // Sysfs paths may traverse symlinks; `O_NOFOLLOW` must NOT be used here.
+        let link = dir.join("enabled-link");
+        symlink(&real, &link).unwrap();
+        assert_eq!(read_transparent_hugepage_mode_from(&link), "madvise");
+
+        // Oversized (> 4 KiB) files are rejected as unavailable.
+        let huge = dir.join("huge");
+        let mut payload = String::from("always [never] madvise ");
+        payload.push_str(&"x".repeat(MAX_THP_READ_BYTES));
+        fs::write(&huge, payload).unwrap();
+        assert_eq!(read_transparent_hugepage_mode_from(&huge), "unavailable");
+
+        // Directory and missing paths degrade to unavailable.
+        assert_eq!(read_transparent_hugepage_mode_from(&dir), "unavailable");
+        assert_eq!(
+            read_transparent_hugepage_mode_from(&dir.join("missing")),
+            "unavailable"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

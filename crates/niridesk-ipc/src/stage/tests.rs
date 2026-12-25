@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::types::{current_uid, resolve_stage_socket_path_from};
+use super::types::{current_uid, resolve_stage_socket_path_from, sanitize_label};
 use super::*;
 
 #[test]
@@ -340,7 +340,7 @@ fn rail_state_sanitized_and_rgba_base64_enforce_strict_bounds() {
     assert_eq!(clean.cpu_pct, 100);
     assert_eq!(clean.mem_used_label.as_deref(), Some("12345678"));
     assert_eq!(clean.volume_pct, 150);
-    assert_eq!(clean.clock_primary, "12:34[31m");
+    assert_eq!(clean.clock_primary, "12:34 [31m");
     assert_eq!(clean.workspaces.len(), MAX_STAGE_RAIL_WORKSPACES);
     assert_eq!(clean.workspaces[0].idx, 1);
     assert_eq!(clean.workspaces[0].column_count, 12);
@@ -392,7 +392,7 @@ fn osd_tooltip_and_output_policy_sanitize_cleanly() {
     assert_eq!(tip.monitor_h, 480);
     assert_eq!(tip.anchor_x, -256);
     assert_eq!(tip.anchor_y, 736);
-    assert_eq!(tip.secondary.as_deref(), Some("SecondLine"));
+    assert_eq!(tip.secondary.as_deref(), Some("Second Line"));
 
     for p in StageRailOutputPolicy::ALL {
         assert_eq!(StageRailOutputPolicy::from_slug(p.as_str()), Some(p));
@@ -557,4 +557,32 @@ fn rail_state_sanitizes_control_order_and_custom_capsules() {
     assert_eq!(clean.custom_capsules.len(), 3);
     assert!(clean.custom_capsules.iter().all(|c| c.id.len() <= 24));
     assert!(clean.custom_capsules.iter().all(|c| c.text.chars().count() <= 16));
+}
+
+#[test]
+fn sanitize_label_collapses_whitespace_before_controls_and_strips_bidi() {
+    let raw = "  \u{202E}Alpha\r\n\t\u{0085}\u{00A0}\u{3000}Beta\x1b\x00\x07\u{2066}!\u{061C}\u{200E}\u{200F}\u{202A}\u{2069}  ";
+    assert_eq!(sanitize_label(raw, 64), "Alpha Beta!");
+
+    for bidi in [
+        '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202E}', '\u{2066}', '\u{2069}',
+    ] {
+        let s = format!("a{bidi}b");
+        assert_eq!(sanitize_label(&s, 8), "ab");
+    }
+    assert_eq!(sanitize_label("\r\n\t\u{0085}\u{202E}\x07", 16), "");
+}
+
+#[test]
+fn sanitize_label_caps_in_loop_and_trims_trailing_space() {
+    assert_eq!(sanitize_label("anything", 0), "");
+    assert_eq!(sanitize_label("ab   cd", 3), "ab");
+    assert_eq!(sanitize_label("1234567890", 4), "1234");
+
+    // Verify adversarial oversized input is bounded strictly to `max_chars`.
+    let huge = format!("hi   {}", "x".repeat(50_000));
+    let out = sanitize_label(&huge, 8);
+    assert_eq!(out, "hi xxxxx");
+    assert_eq!(out.chars().count(), 8);
+    assert!(out.capacity() <= 8 * 4);
 }

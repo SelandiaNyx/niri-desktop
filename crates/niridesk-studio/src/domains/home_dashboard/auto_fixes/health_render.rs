@@ -86,20 +86,23 @@ pub(in crate::domains::home_dashboard) fn wrap_hero_health_badge(
 }
 
 /// Everything the health strip needs to re-render itself after an async audit or fix.
+///
+/// All GTK widget fields are stored as [`glib::WeakRef`] so cloning `HealthCtx` into signal
+/// closures or async callbacks can never form strong GTK reference cycles.
 #[derive(Clone)]
 pub(super) struct HealthCtx {
     pub runtime: StudioRuntime,
     pub coord: DomainCoordinator,
     pub loc: UiLocale,
-    pub banner: gtk4::Box,
-    pub summary_trigger: gtk4::Button,
-    pub summary_icon: gtk4::Image,
-    pub summary_lbl: gtk4::Label,
-    pub review_btn: gtk4::Button,
-    pub issues_box: gtk4::Box,
-    pub rerun_btn: gtk4::Button,
-    pub hero_badge: gtk4::Label,
-    pub hero_badge_btn: gtk4::Button,
+    pub banner: glib::WeakRef<gtk4::Box>,
+    pub summary_trigger: glib::WeakRef<gtk4::Button>,
+    pub summary_icon: glib::WeakRef<gtk4::Image>,
+    pub summary_lbl: glib::WeakRef<gtk4::Label>,
+    pub review_btn: glib::WeakRef<gtk4::Button>,
+    pub issues_box: glib::WeakRef<gtk4::Box>,
+    pub rerun_btn: glib::WeakRef<gtk4::Button>,
+    pub hero_badge: glib::WeakRef<gtk4::Label>,
+    pub hero_badge_btn: glib::WeakRef<gtk4::Button>,
     pub top_target: Rc<Cell<(StudioTab, &'static str)>>,
     pub sync_health_tile: HealthTileSyncFn,
     pub refresh_pacnew: Rc<dyn Fn()>,
@@ -126,43 +129,56 @@ fn update_health_jump_affordances(
     let loc = ctx.loc;
     ctx.top_target.set(top_target);
     let tip = deep_link_destination_label(top_target.0, top_target.1, loc);
-    ctx.summary_trigger.set_tooltip_text(Some(tip));
-    ctx.hero_badge_btn.set_tooltip_text(Some(tip));
-    ctx.hero_badge_btn
-        .update_property(&[gtk4::accessible::Property::Label(tip)]);
-    ctx.review_btn.set_visible(show_review_btn);
-    if show_review_btn {
-        ctx.review_btn.set_tooltip_text(Some(tip));
-        ctx.review_btn
-            .update_property(&[gtk4::accessible::Property::Label(tip)]);
+    if let Some(trigger) = ctx.summary_trigger.upgrade() {
+        trigger.set_tooltip_text(Some(tip));
+    }
+    if let Some(hero_btn) = ctx.hero_badge_btn.upgrade() {
+        hero_btn.set_tooltip_text(Some(tip));
+        hero_btn.update_property(&[gtk4::accessible::Property::Label(tip)]);
+    }
+    if let Some(review_btn) = ctx.review_btn.upgrade() {
+        review_btn.set_visible(show_review_btn);
+        if show_review_btn {
+            review_btn.set_tooltip_text(Some(tip));
+            review_btn.update_property(&[gtk4::accessible::Property::Label(tip)]);
+        }
     }
 }
 
 pub(super) fn render_health(ctx: &HealthCtx, report: Option<&SystemHealthAuditReport>) {
+    let (Some(banner), Some(issues_box)) = (ctx.banner.upgrade(), ctx.issues_box.upgrade()) else {
+        return;
+    };
     let loc = ctx.loc;
-    clear_box_children(&ctx.issues_box);
+    clear_box_children(&issues_box);
     for cls in ["ok", "warn", "pending"] {
-        ctx.banner.remove_css_class(cls);
+        banner.remove_css_class(cls);
     }
 
     let Some(report) = report else {
         let audit_root = (StudioTab::ConfigsAudit, "system-audit");
-        ctx.banner.add_css_class("pending");
-        set_icon_safe(
-            &ctx.summary_icon,
-            "content-loading-symbolic",
-            "emblem-synchronizing-symbolic",
-        );
-        ctx.summary_lbl.set_text(tr(
-            loc,
-            "整机体检尚未完成，点击右侧按钮立即开始",
-            "Health check not finished yet. Run it now with the button on the right.",
-        ));
-        set_badge_state(
-            &ctx.hero_badge,
-            BadgeKind::Neutral,
-            tr(loc, "等待体检", "Check Pending"),
-        );
+        banner.add_css_class("pending");
+        if let Some(icon) = ctx.summary_icon.upgrade() {
+            set_icon_safe(
+                &icon,
+                "content-loading-symbolic",
+                "emblem-synchronizing-symbolic",
+            );
+        }
+        if let Some(lbl) = ctx.summary_lbl.upgrade() {
+            lbl.set_text(tr(
+                loc,
+                "整机体检尚未完成，点击右侧按钮立即开始",
+                "Health check not finished yet. Run it now with the button on the right.",
+            ));
+        }
+        if let Some(badge) = ctx.hero_badge.upgrade() {
+            set_badge_state(
+                &badge,
+                BadgeKind::Neutral,
+                tr(loc, "等待体检", "Check Pending"),
+            );
+        }
         update_health_jump_affordances(ctx, audit_root, false);
         (ctx.sync_health_tile)(
             false,
@@ -170,7 +186,7 @@ pub(super) fn render_health(ctx: &HealthCtx, report: Option<&SystemHealthAuditRe
             tr(loc, "待体检", "Pending"),
             audit_root,
         );
-        ctx.issues_box.set_visible(false);
+        issues_box.set_visible(false);
         return;
     };
 
@@ -187,21 +203,27 @@ pub(super) fn render_health(ctx: &HealthCtx, report: Option<&SystemHealthAuditRe
 
     if issues.is_empty() {
         let audit_root = (StudioTab::ConfigsAudit, "system-audit");
-        ctx.banner.add_css_class("ok");
-        set_icon_safe(
-            &ctx.summary_icon,
-            "emblem-ok-symbolic",
-            "emblem-default-symbolic",
-        );
+        banner.add_css_class("ok");
+        if let Some(icon) = ctx.summary_icon.upgrade() {
+            set_icon_safe(
+                &icon,
+                "emblem-ok-symbolic",
+                "emblem-default-symbolic",
+            );
+        }
         let msg = match loc {
             UiLocale::ZhCn => format!("整机运行状态良好 · 全部 {total} 项核心体检通过"),
             UiLocale::EnUs => format!("Everything looks healthy · all {total} core checks passed"),
         };
-        ctx.summary_lbl.set_text(&msg);
-        set_badge_state(&ctx.hero_badge, BadgeKind::Ok, &hero_txt);
+        if let Some(lbl) = ctx.summary_lbl.upgrade() {
+            lbl.set_text(&msg);
+        }
+        if let Some(badge) = ctx.hero_badge.upgrade() {
+            set_badge_state(&badge, BadgeKind::Ok, &hero_txt);
+        }
         update_health_jump_affordances(ctx, audit_root, false);
         (ctx.sync_health_tile)(false, BadgeKind::Ok, tr(loc, "状态良好", "Healthy"), audit_root);
-        ctx.issues_box.set_visible(false);
+        issues_box.set_visible(false);
         return;
     }
 
@@ -241,12 +263,14 @@ pub(super) fn render_health(ctx: &HealthCtx, report: Option<&SystemHealthAuditRe
             None => false,
         })
         .count();
-    ctx.banner.add_css_class("warn");
-    set_icon_safe(
-        &ctx.summary_icon,
-        "dialog-warning-symbolic",
-        "emblem-important-symbolic",
-    );
+    banner.add_css_class("warn");
+    if let Some(icon) = ctx.summary_icon.upgrade() {
+        set_icon_safe(
+            &icon,
+            "dialog-warning-symbolic",
+            "emblem-important-symbolic",
+        );
+    }
     let msg = match (loc, fixable) {
         (UiLocale::ZhCn, 0) => format!("发现 {} 项可优化，点击立即查看或前往处理", issues.len()),
         (UiLocale::ZhCn, f) => format!("发现 {} 项可优化，其中 {f} 项支持一键修复", issues.len()),
@@ -259,15 +283,19 @@ pub(super) fn render_health(ctx: &HealthCtx, report: Option<&SystemHealthAuditRe
             issues.len()
         ),
     };
-    ctx.summary_lbl.set_text(&msg);
-    set_badge_state(&ctx.hero_badge, BadgeKind::Warn, &hero_txt);
+    if let Some(lbl) = ctx.summary_lbl.upgrade() {
+        lbl.set_text(&msg);
+    }
+    if let Some(badge) = ctx.hero_badge.upgrade() {
+        set_badge_state(&badge, BadgeKind::Warn, &hero_txt);
+    }
     update_health_jump_affordances(ctx, top_target, true);
     let tile_txt = match loc {
         UiLocale::ZhCn => format!("{} 项待优化", issues.len()),
         UiLocale::EnUs => format!("{} To Review", issues.len()),
     };
     (ctx.sync_health_tile)(true, BadgeKind::Warn, &tile_txt, tile_target);
-    ctx.issues_box.set_visible(true);
+    issues_box.set_visible(true);
 
     for item in issues {
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
@@ -352,7 +380,7 @@ pub(super) fn render_health(ctx: &HealthCtx, report: Option<&SystemHealthAuditRe
             btn.connect_clicked(move |_| coord_c.navigate_to(tab, card));
             row.append(&btn);
         }
-        ctx.issues_box.append(&row);
+        issues_box.append(&row);
     }
 }
 
@@ -370,10 +398,15 @@ pub(super) fn rerun_health_audit(ctx: &HealthCtx, toast_on_done: bool) {
         return;
     }
     let loc = ctx.loc;
-    ctx.rerun_btn.set_sensitive(false);
-    ctx.review_btn.set_visible(false);
-    ctx.summary_lbl
-        .set_text(tr(loc, "正在进行整机体检…", "Running health check..."));
+    if let Some(btn) = ctx.rerun_btn.upgrade() {
+        btn.set_sensitive(false);
+    }
+    if let Some(review_btn) = ctx.review_btn.upgrade() {
+        review_btn.set_visible(false);
+    }
+    if let Some(lbl) = ctx.summary_lbl.upgrade() {
+        lbl.set_text(tr(loc, "正在进行整机体检…", "Running health check..."));
+    }
     (ctx.refresh_pacnew)();
     let dir = niri_dir_of(&ctx.runtime);
     let ctx_done = ctx.clone();
@@ -388,7 +421,12 @@ pub(super) fn rerun_health_audit(ctx: &HealthCtx, toast_on_done: bool) {
         },
         move |(report, fw_present)| {
             ctx_done.busy.set(false);
-            ctx_done.rerun_btn.set_sensitive(true);
+            if ctx_done.banner.upgrade().is_none() {
+                return;
+            }
+            if let Some(btn) = ctx_done.rerun_btn.upgrade() {
+                btn.set_sensitive(true);
+            }
             ctx_done.firewall_backend_present.set(Some(fw_present));
             *ctx_done.last_report.borrow_mut() = report.clone();
             render_health(&ctx_done, report.as_ref());
@@ -406,11 +444,13 @@ fn run_fix(ctx: &HealthCtx, fix: HomeFix, btn: &gtk4::Button) {
     let loc = ctx.loc;
     let (heading, body, accept, success) = fix_copy(fix, loc);
     let ctx_c = ctx.clone();
-    let btn_c = btn.clone();
+    let btn_w = btn.downgrade();
     confirm_action(Some(btn), heading, body, accept, move || {
-        btn_c.set_sensitive(false);
+        if let Some(btn_now) = btn_w.upgrade() {
+            btn_now.set_sensitive(false);
+        }
         let ctx_done = ctx_c.clone();
-        let btn_done = btn_c.clone();
+        let btn_done_w = btn_w.clone();
         ctx_c.coord.spawn_scoped(
             &ctx_c.runtime,
             async move {
@@ -427,7 +467,9 @@ fn run_fix(ctx: &HealthCtx, fix: HomeFix, btn: &gtk4::Button) {
                 res
             },
             move |res| {
-                btn_done.set_sensitive(true);
+                if let Some(btn_done) = btn_done_w.upgrade() {
+                    btn_done.set_sensitive(true);
+                }
                 match res {
                     Ok(()) => {
                         ctx_done.coord.toast(success);

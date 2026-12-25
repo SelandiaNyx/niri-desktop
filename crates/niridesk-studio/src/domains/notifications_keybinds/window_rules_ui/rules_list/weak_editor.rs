@@ -70,15 +70,20 @@ pub(super) fn sanitize_rule_display_text(raw: &str, max_chars: usize) -> String 
     let mut prev_ws = true;
     let mut count = 0_usize;
     for ch in raw.chars() {
-        if ch.is_control() || is_bidi_format_char(ch) {
+        if is_bidi_format_char(ch) {
             continue;
         }
+        // Collapse whitespace (`\r`, `\n`, `\t`, `\x0B`, `\x0C`, `\u{0085}`, Unicode spaces)
+        // BEFORE filtering `is_control()` so line breaks/tabs separate tokens instead of gluing.
         if ch.is_whitespace() {
             if !prev_ws && count < max_chars {
                 out.push(' ');
                 count += 1;
                 prev_ws = true;
             }
+            continue;
+        }
+        if ch.is_control() {
             continue;
         }
         if count >= max_chars {
@@ -88,7 +93,7 @@ pub(super) fn sanitize_rule_display_text(raw: &str, max_chars: usize) -> String 
         count += 1;
         prev_ws = false;
     }
-    if out.ends_with(' ') {
+    while out.ends_with(' ') {
         out.pop();
     }
     out

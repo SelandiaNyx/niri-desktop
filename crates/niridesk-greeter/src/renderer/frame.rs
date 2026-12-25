@@ -18,8 +18,20 @@ use super::capsule_icons::draw_password_capsule;
 use super::chrome_widgets::{
     draw_battery_badge, draw_footer_hint_pill, draw_frosted_status_badge, draw_layout_short_pill,
     draw_power_action_pill, draw_selector_pill, draw_status_overline_badge,
-    draw_top_corner_captions,
+    draw_top_corner_captions, sanitize_display_text,
 };
+
+const MAX_CLOCK_TIME_CHARS: usize = 16;
+const MAX_DATE_SUBTITLE_CHARS: usize = 96;
+
+/// Sanitize hero clock time and date subtitle strings using the greeter's whitespace-first
+/// Bidi/control sanitizer before handing them to Pango/Cairo.
+pub(super) fn sanitize_clock_display_fields(hh_mm: &str, date_subtitle: &str) -> (String, String) {
+    (
+        sanitize_display_text(hh_mm, MAX_CLOCK_TIME_CHARS),
+        sanitize_display_text(date_subtitle, MAX_DATE_SUBTITLE_CHARS),
+    )
+}
 use super::types_copy::{
     GreeterAuthVisualState, GreeterBackdropCache, GreeterFocus, GreeterFrameParams,
     GreeterHitMap, HitRect, HoveredTarget, capslock_badge_label, error_feedback_message,
@@ -126,12 +138,14 @@ pub fn paint_greeter_frame(
 
     let clock_px = (124.0 * vs * fs_hero).round();
     let clock_y = overline_y + (36.0 * s * fs.clamp(0.95, 1.2)).round();
+    let (clock_hh_mm, clock_date_subtitle) =
+        sanitize_clock_display_fields(&params.clock.hh_mm, &params.clock.date_subtitle);
     let (_, clock_h) = draw_centered_text_inner(
         cr,
         center_x,
         clock_y,
         None,
-        &params.clock.hh_mm,
+        &clock_hh_mm,
         &display_stack,
         clock_px,
         pango_weight_from_u16(theme.headline_weight.max(700)),
@@ -151,7 +165,7 @@ pub fn paint_greeter_frame(
         center_x,
         date_y,
         None,
-        &params.clock.date_subtitle,
+        &clock_date_subtitle,
         &sans_stack,
         (19.0 * vs * fs).round(),
         Weight::Medium,
@@ -498,5 +512,24 @@ pub fn compute_error_shake_px(
     reduced_motion: bool,
 ) -> f64 {
     error_shake_offset_px(elapsed_secs, duration_secs, reduced_motion)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_clock_display_fields;
+
+    #[test]
+    fn sanitize_clock_display_fields_strips_bidi_and_collapses_whitespace_first() {
+        let (hh_mm, date) = sanitize_clock_display_fields("09:42", "Friday, December 25");
+        assert_eq!(hh_mm, "09:42");
+        assert_eq!(date, "Friday, December 25");
+
+        let (hh_mm_dirty, date_dirty) = sanitize_clock_display_fields(
+            "\u{202E}09\t:\n42\x07",
+            "  Fri\n\t\u{0085}\u{2066}Dec\x1b 25\u{061C}  ",
+        );
+        assert_eq!(hh_mm_dirty, "09 : 42");
+        assert_eq!(date_dirty, "Fri Dec 25");
+    }
 }
 

@@ -23,8 +23,29 @@ use niridesk_wayland::official::wp_viewporter::{
 };
 
 use super::shm_surface::LINUX_BTN_LEFT;
-use super::state::LockerState;
+use super::state::{LockerState, MAX_LOCK_OUTPUTS};
 use crate::state_loader::ClockSnapshot;
+
+/// Returns `true` when pre-lock `candidate` is neither already bound nor queued and total tracked
+/// outputs (`outputs + pending_outputs`) stay strictly below [`MAX_LOCK_OUTPUTS`].
+fn should_queue_pending_output(
+    already_bound: bool,
+    existing_count: usize,
+    pending_names: impl IntoIterator<Item = u32>,
+    candidate: u32,
+) -> bool {
+    if already_bound {
+        return false;
+    }
+    let mut pending_len = 0usize;
+    for name in pending_names {
+        if name == candidate {
+            return false;
+        }
+        pending_len = pending_len.saturating_add(1);
+    }
+    existing_count.saturating_add(pending_len) < MAX_LOCK_OUTPUTS
+}
 
 impl Dispatch<wl_registry::WlRegistry, ()> for LockerState {
     fn event(
@@ -89,8 +110,15 @@ impl Dispatch<wl_registry::WlRegistry, ()> for LockerState {
                     );
                     if state.session_lock.is_some() {
                         state.bind_lock_surface_for_output(name, output, qh);
-                    } else {
+                    } else if should_queue_pending_output(
+                        state.outputs.contains_key(&name),
+                        state.outputs.len(),
+                        state.pending_outputs.iter().map(|(n, _)| *n),
+                        name,
+                    ) {
                         state.pending_outputs.push((name, output));
+                    } else if wayland_client::Proxy::version(&output) >= 3 {
+                        output.release();
                     }
                 }
                 _ => {}
@@ -385,6 +413,24 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for LockerState {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_LOCK_OUTPUTS, should_queue_pending_output};
+
+    #[test]
+    fn should_queue_pending_output_dedups_and_enforces_max_cap() {
+        assert!(should_queue_pending_output(false, 0, [10, 20], 30));
+        // Duplicate in `outputs` or `pending_outputs` is rejected.
+        assert!(!should_queue_pending_output(true, 1, [10, 20], 30));
+        assert!(!should_queue_pending_output(false, 0, [10, 20], 10));
+        // Combined count strictly bounded below `MAX_LOCK_OUTPUTS` (32).
+        assert_eq!(MAX_LOCK_OUTPUTS, 32);
+        assert!(should_queue_pending_output(false, MAX_LOCK_OUTPUTS - 2, [10], 20));
+        assert!(!should_queue_pending_output(false, MAX_LOCK_OUTPUTS - 1, [10], 20));
+        assert!(!should_queue_pending_output(false, MAX_LOCK_OUTPUTS, [], 99));
     }
 }
 

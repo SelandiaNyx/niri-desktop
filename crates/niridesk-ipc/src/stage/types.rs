@@ -50,11 +50,60 @@ pub(super) fn default_true() -> bool {
     true
 }
 
+/// Returns `true` for Unicode Bidi format controls (`U+061C`, `U+200E..=U+200F`,
+/// `U+202A..=U+202E`, `U+2066..=U+2069`) that can spoof visual text ordering.
+const fn is_bidi_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}' | '\u{200E}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// Sanitize an untrusted IPC label into a single-line, Bidi-safe string capped at `max_chars`.
+///
+/// Ordering matters: `\r`, `\n`, `\t`, `\u{0085}`, and non-control Unicode whitespace are
+/// collapsed into a single ASCII `' '` **before** `char::is_control()` drops remaining C0/C1
+/// controls (otherwise newlines/tabs would vanish and glue adjacent tokens together).
+/// Bidi format controls are stripped, leading/trailing spaces are trimmed, and allocation is
+/// strictly bounded inside the loop to at most `max_chars` characters (hard-capped without
+/// appending `'…'` so identifier fields like `item_id`, `app_id`, and `cap.id` stay valid).
 pub(super) fn sanitize_label(raw: &str, max_chars: usize) -> String {
-    raw.chars()
-        .filter(|ch| !ch.is_control())
-        .take(max_chars)
-        .collect()
+    if max_chars == 0 {
+        return String::new();
+    }
+
+    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
+    // Start true so leading whitespace is suppressed without a separate trim_start pass.
+    let mut prev_space = true;
+    let mut count = 0_usize;
+
+    for ch in raw.chars() {
+        // Check whitespace BEFORE `is_control()` because `\r`, `\n`, `\t`, and `\u{0085}` match both.
+        if matches!(ch, '\r' | '\n' | '\t' | '\u{0085}')
+            || (!ch.is_control() && ch.is_whitespace())
+        {
+            if !prev_space && count < max_chars {
+                out.push(' ');
+                count += 1;
+                prev_space = true;
+            }
+            continue;
+        }
+        if is_bidi_format_char(ch) || ch.is_control() {
+            continue;
+        }
+        if count >= max_chars {
+            break;
+        }
+        out.push(ch);
+        count += 1;
+        prev_space = false;
+    }
+
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
 }
 
 /// Zero-dependency RFC 4648 base64 encoder for compact HiDPI RGBA8 tray icon payloads.

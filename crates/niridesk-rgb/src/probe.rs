@@ -7,10 +7,10 @@
 //! It NEVER opens a device for writing and NEVER transmits a single byte to hardware.
 
 use std::ffi::CString;
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -22,9 +22,20 @@ use crate::hidraw::{HID_MAX_DESCRIPTOR_SIZE, HidrawDevice, HidrawIoctlInfo};
 
 /// Hard cap for reading `/sys/class/hidraw/*/device/uevent`.
 const MAX_SYSFS_UEVENT_BYTES: u64 = 16 * 1024;
+/// Hard cap for reading small sysfs attributes (`manufacturer`, `product`, `bInterface*`).
+const MAX_SYSFS_ATTR_BYTES: u64 = 4096;
 
 fn read_sysfs_bytes_bounded(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
-    let file = File::open(path).ok()?;
+    // Open with `O_NONBLOCK` and intentionally WITHOUT `O_NOFOLLOW` so kernel `/sys/*`
+    // symlinks resolve cleanly while `is_file()` rejects FIFOs, dirs, and device nodes.
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
     let mut buf = Vec::new();
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)
@@ -403,13 +414,54 @@ fn parse_phys_input_index(phys: Option<&str>) -> Option<u8> {
     idx.parse::<u8>().ok()
 }
 
+fn is_bidi_or_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Collapse whitespace (including `\r`/`\n`/`\t`/`\u{0085}`) BEFORE filtering `is_control()`,
+/// strip Bidi/format and control characters, and trim outer whitespace.
+fn sanitize_sysfs_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_SYSFS_ATTR_BYTES as usize));
+    let mut prev_ws = true;
+    for ch in raw.chars() {
+        if is_bidi_or_format_char(ch) {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        out.push(ch);
+        prev_ws = false;
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
 fn read_trimmed(path: &Path) -> Option<String> {
-    let text = fs::read_to_string(path).ok()?;
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
+    let bytes = read_sysfs_bytes_bounded(path, MAX_SYSFS_ATTR_BYTES)?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let clean = sanitize_sysfs_text(text);
+    if clean.is_empty() {
         None
     } else {
-        Some(trimmed.to_string())
+        Some(clean)
     }
 }
 
@@ -459,5 +511,59 @@ fn inspect_permissions(dev_path: &Path) -> DevicePermissions {
         readable,
         writable,
         status,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn read_trimmed_bounds_nonblock_follows_symlinks_and_sanitizes_bidi() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("nd-rgb-probe-{}-{nanos}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let poisoned = dir.join("product");
+        fs::write(&poisoned, "  \t\u{202E}Razer\n\u{0085}Death\x07Adder\u{2066}\x00  ").unwrap();
+        assert_eq!(read_trimmed(&poisoned).as_deref(), Some("Razer DeathAdder"));
+
+        // Sysfs symlinks must resolve cleanly (no `O_NOFOLLOW`).
+        let link = dir.join("product-link");
+        symlink(&poisoned, &link).unwrap();
+        assert_eq!(read_trimmed(&link).as_deref(), Some("Razer DeathAdder"));
+
+        // Valid hex attribute parsing remains intact.
+        let hex = dir.join("bInterfaceNumber");
+        fs::write(&hex, "0x03\r\n").unwrap();
+        assert_eq!(read_hex_u8(&hex), Some(0x03));
+        fs::write(&hex, "01\n").unwrap();
+        assert_eq!(read_hex_u8(&hex), Some(0x01));
+
+        // Empty / control-only files yield None.
+        let empty = dir.join("empty");
+        fs::write(&empty, " \t\n\u{202E}\x07").unwrap();
+        assert_eq!(read_trimmed(&empty), None);
+
+        // Oversized (> 4096 B) files are rejected.
+        let big = dir.join("big");
+        fs::write(&big, "a".repeat(MAX_SYSFS_ATTR_BYTES as usize + 1)).unwrap();
+        assert_eq!(read_trimmed(&big), None);
+
+        // FIFOs do not block under `O_NONBLOCK` and are rejected by `is_file()`.
+        let fifo = dir.join("fifo");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path in our temp directory.
+        let mk = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(mk, 0);
+        assert_eq!(read_trimmed(&fifo), None);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -121,9 +121,15 @@ pub fn parse_css_color(raw: &str) -> Option<(Rgb, f64)> {
 fn parse_u8_channel(s: &str) -> Option<u8> {
     if let Some(pct) = s.strip_suffix('%') {
         let v: f64 = pct.trim().parse().ok()?;
+        if !v.is_finite() {
+            return None;
+        }
         Some(((v.clamp(0.0, 100.0) / 100.0) * 255.0).round() as u8)
     } else {
         let v: f64 = s.parse().ok()?;
+        if !v.is_finite() {
+            return None;
+        }
         Some(v.clamp(0.0, 255.0).round() as u8)
     }
 }
@@ -131,20 +137,32 @@ fn parse_u8_channel(s: &str) -> Option<u8> {
 fn parse_alpha_value(s: &str) -> Option<f64> {
     if let Some(pct) = s.strip_suffix('%') {
         let v: f64 = pct.trim().parse().ok()?;
+        if !v.is_finite() {
+            return None;
+        }
         Some((v / 100.0).clamp(0.0, 1.0))
     } else {
         let v: f64 = s.parse().ok()?;
+        if !v.is_finite() {
+            return None;
+        }
         Some(v.clamp(0.0, 1.0))
+    }
+}
+
+/// Clamp a float to `0.0..=1.0`, mapping any non-finite (`NaN`/`±Inf`) value to `0.0`.
+#[inline]
+fn finite_unit(v: f64) -> f64 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
     }
 }
 
 /// Format `(Rgb, alpha)` as `#rrggbb` when effectively opaque, or `rgba(r, g, b, a)` otherwise.
 pub fn format_css_color(rgb: Rgb, alpha: f64) -> String {
-    let a = if alpha.is_nan() {
-        0.0
-    } else {
-        alpha.clamp(0.0, 1.0)
-    };
+    let a = finite_unit(alpha);
     if a >= 0.9995 {
         rgb.to_hex()
     } else if a <= 0.0005 {
@@ -160,8 +178,8 @@ pub fn format_css_color(rgb: Rgb, alpha: f64) -> String {
 /// semi-transparent inputs per CSS Color Module Level 5 §2.2 so mixing an accent with `transparent`
 /// scales alpha cleanly without pulling lightness toward black.
 pub fn mix_oklab_premul(c1: (Rgb, f64), c2: (Rgb, f64), w1: f64, w2: f64) -> String {
-    let p1 = w1.clamp(0.0, 1.0);
-    let p2 = w2.clamp(0.0, 1.0);
+    let p1 = finite_unit(w1);
+    let p2 = finite_unit(w2);
     let sum = p1 + p2;
     if sum <= 1e-9 {
         return "rgba(0, 0, 0, 0.000)".to_string();
@@ -172,8 +190,8 @@ pub fn mix_oklab_premul(c1: (Rgb, f64), c2: (Rgb, f64), w1: f64, w2: f64) -> Str
         (p1 / sum, p2 / sum, 1.0)
     };
 
-    let a1 = c1.1.clamp(0.0, 1.0);
-    let a2 = c2.1.clamp(0.0, 1.0);
+    let a1 = finite_unit(c1.1);
+    let a2 = finite_unit(c2.1);
     let premul_denom = a1 * norm1 + a2 * norm2;
     let a_out = premul_denom * alpha_mult;
     if premul_denom <= 1e-9 || a_out <= 0.0005 {
@@ -349,6 +367,9 @@ fn parse_color_mix_component(part: &str) -> Option<((Rgb, f64), Option<f64>)> {
     let (head, tail) = (trimmed[..last_ws].trim(), trimmed[last_ws..].trim());
     if let Some(pct_str) = tail.strip_suffix('%') {
         let pct: f64 = pct_str.trim().parse().ok()?;
+        if !pct.is_finite() {
+            return None;
+        }
         let color = parse_css_color(head)?;
         return Some((color, Some((pct / 100.0).clamp(0.0, 1.0))));
     }
@@ -356,6 +377,9 @@ fn parse_color_mix_component(part: &str) -> Option<((Rgb, f64), Option<f64>)> {
     let first_ws = trimmed.find(char::is_whitespace)?;
     let (lead, rest) = (trimmed[..first_ws].trim(), trimmed[first_ws..].trim());
     let pct: f64 = lead.strip_suffix('%')?.trim().parse().ok()?;
+    if !pct.is_finite() {
+        return None;
+    }
     let color = parse_css_color(rest)?;
     Some((color, Some((pct / 100.0).clamp(0.0, 1.0))))
 }
@@ -432,5 +456,54 @@ mod tests {
         let out = flatten_gtk4_css(".x { color: var(--missing, rgba(0, 0, 0, 0.5)); }", &[])
             .expect("balanced fallback parses");
         assert_eq!(out, ".x { color: rgba(0, 0, 0, 0.5); }");
+    }
+
+    #[test]
+    fn format_css_color_sanitizes_nan_and_infinities() {
+        let accent = Rgb::hex("#39c5bb");
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(format_css_color(accent, bad), "rgba(0, 0, 0, 0.000)");
+        }
+        assert_eq!(format_css_color(accent, 1.0), "#39c5bb");
+        assert_eq!(format_css_color(accent, 0.5), "rgba(57, 197, 187, 0.500)");
+    }
+
+    #[test]
+    fn mix_oklab_premul_sanitizes_non_finite_weights_and_alphas() {
+        let red = Rgb::hex("#e05252");
+        let blue = Rgb::hex("#3b82f6");
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            // Non-finite weights collapse to 0.0; both non-finite yields transparent black.
+            assert_eq!(
+                mix_oklab_premul((red, 1.0), (blue, 1.0), bad, bad),
+                "rgba(0, 0, 0, 0.000)"
+            );
+            // Non-finite w1 contributes 0.0 while finite w2=0.5 scales alpha cleanly.
+            assert_eq!(
+                mix_oklab_premul((red, 1.0), (blue, 1.0), bad, 0.5),
+                "rgba(59, 130, 246, 0.500)"
+            );
+            // Non-finite c1 alpha collapses to 0.0 without leaking NaN/inf.
+            let out_a1 = mix_oklab_premul((red, bad), (blue, 1.0), 0.5, 0.5);
+            assert_eq!(out_a1, "rgba(59, 130, 246, 0.500)");
+            let out_a2 = mix_oklab_premul((red, 1.0), (blue, bad), 0.5, 0.5);
+            assert_eq!(out_a2, "rgba(224, 82, 82, 0.500)");
+            // Both alphas non-finite collapses cleanly to transparent black.
+            assert_eq!(
+                mix_oklab_premul((red, bad), (blue, bad), 0.5, 0.5),
+                "rgba(0, 0, 0, 0.000)"
+            );
+        }
+    }
+
+    #[test]
+    fn parsers_reject_non_finite_floats() {
+        assert_eq!(parse_css_color("rgba(255, 0, 0, NaN)"), None);
+        assert_eq!(parse_css_color("rgba(NaN, 0, 0, 1)"), None);
+        assert_eq!(parse_css_color("rgba(inf, 0, 0, 0.5)"), None);
+        assert_eq!(parse_css_color("rgba(100%, 0%, 0%, inf%)"), None);
+        assert_eq!(parse_color_mix_component("#ff0000 NaN%"), None);
+        assert_eq!(parse_color_mix_component("inf% #0000ff"), None);
+        assert_eq!(parse_color_mix_component("#ff0000 -inf%"), None);
     }
 }

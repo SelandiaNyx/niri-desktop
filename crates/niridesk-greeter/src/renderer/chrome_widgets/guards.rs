@@ -125,7 +125,7 @@ pub(super) fn is_bidi_control(c: char) -> bool {
 ///    controls (`\0`, `\x07`, `\x1b`, `\x7f`, C1) are removed without adding spurious spaces.
 /// 3. Trim leading/trailing spaces and truncate to `max_chars` with `'…'` (trimming any trailing
 ///    space immediately before `'…'`).
-pub(super) fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
+pub(in crate::renderer) fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }

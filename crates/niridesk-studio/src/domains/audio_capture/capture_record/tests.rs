@@ -71,3 +71,11 @@ fn resolve_existing_folder_target_falls_back_to_parent_then_home() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn open_folder_error_toast_passes_single_language_copy() {
+    for loc in UiLocale::ALL {
+        let msg = wiring::format_open_folder_error_toast(loc);
+        assert_eq!(niridesk_design::validate_single_language_copy(loc, msg), Ok(()));
+    }
+}

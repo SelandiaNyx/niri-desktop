@@ -77,12 +77,14 @@ impl Rgb {
     }
 
     pub fn to_hex_alpha(self, alpha: f32) -> String {
-        let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let safe_alpha = if alpha.is_finite() { alpha } else { 0.0 };
+        let a = (safe_alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
         format!("#{:02x}{:02x}{:02x}{:02x}", self.r, self.g, self.b, a)
     }
 
     pub fn to_rgba_css(self, alpha: f32) -> String {
-        let clamped = alpha.clamp(0.0, 1.0);
+        let safe_alpha = if alpha.is_finite() { alpha } else { 0.0 };
+        let clamped = safe_alpha.clamp(0.0, 1.0);
         format!("rgba({}, {}, {}, {:.3})", self.r, self.g, self.b, clamped)
     }
 
@@ -499,5 +501,18 @@ mod tests {
         let rg = red.mix(green, 0.5);
         assert!(rb.r > 0 && rb.b > 0);
         assert!(rg.r > 0 && rg.g > 0);
+    }
+
+    #[test]
+    fn non_finite_alpha_sanitizes_to_zero_in_hex_and_rgba_css() {
+        let color = Rgb::hex("#39c5bb");
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(color.to_hex_alpha(bad), "#39c5bb00");
+            assert_eq!(color.to_rgba_css(bad), "rgba(57, 197, 187, 0.000)");
+        }
+        // Valid finite endpoints and midpoints remain exact.
+        assert_eq!(color.to_hex_alpha(-0.2), "#39c5bb00");
+        assert_eq!(color.to_hex_alpha(1.5), "#39c5bbff");
+        assert_eq!(color.to_rgba_css(0.5), "rgba(57, 197, 187, 0.500)");
     }
 }

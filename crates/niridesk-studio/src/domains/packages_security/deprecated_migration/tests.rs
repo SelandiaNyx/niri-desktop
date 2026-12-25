@@ -138,6 +138,7 @@ fn deprecated_migration_copy_passes_strict_single_language_validation() {
             .unwrap_or_else(|e| panic!("aur chip {aur_chip:?} ({loc}) -> {e}"));
 
         for static_copy in [
+            super::row_widget::format_open_aur_error_toast(loc),
             tr(
                 loc,
                 "过期与移出 AUR 软件包迁移",

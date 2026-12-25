@@ -25,6 +25,14 @@ use crate::runtime::StudioRuntime;
 
 type RenderSlotWeak = std::rc::Weak<RefCell<Option<Rc<dyn Fn()>>>>;
 
+pub(super) fn format_open_aur_error_toast(loc: UiLocale) -> &'static str {
+    tr(
+        loc,
+        "无法启动默认浏览器打开 AUR 页面。",
+        "Could not launch default browser for the AUR page.",
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_migration_row(
     item: &FlaggedPackageAuditItem,
@@ -360,16 +368,24 @@ pub(super) fn build_migration_row(
             let Ok(url) = aur_package_web_url(&pkg_name) else {
                 return;
             };
-            if let Err(err) = gtk4::gio::AppInfo::launch_default_for_uri(
+            let coord_launch = coord_u.clone();
+            let toast_w = coord_u.toast_overlay.downgrade();
+            let expected_gen = coord_u.generation();
+            gtk4::gio::AppInfo::launch_default_for_uri_async(
                 &url,
                 gtk4::gio::AppLaunchContext::NONE,
-            ) {
-                let msg = match loc {
-                    UiLocale::ZhCn => format!("无法打开浏览器：{err}"),
-                    UiLocale::EnUs => format!("Failed to open browser: {err}"),
-                };
-                coord_u.toast(&msg);
-            }
+                gtk4::gio::Cancellable::NONE,
+                move |res| {
+                    if let Err(err) = res {
+                        tracing::warn!(%err, "launch_default_for_uri_async failed for AUR package URL");
+                        if coord_launch.generation() == expected_gen
+                            && toast_w.upgrade().is_some_and(|t| t.is_mapped())
+                        {
+                            coord_launch.toast(format_open_aur_error_toast(loc));
+                        }
+                    }
+                },
+            );
         });
     }
     trailing.append(&aur_btn);

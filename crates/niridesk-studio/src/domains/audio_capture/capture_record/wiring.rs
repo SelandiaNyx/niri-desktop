@@ -26,6 +26,14 @@ use super::{format_capture_engine_badge, resolve_existing_folder_target};
 use crate::domains::{BadgeKind, DomainCoordinator, set_badge_state};
 use crate::runtime::StudioRuntime;
 
+pub(super) fn format_open_folder_error_toast(loc: UiLocale) -> &'static str {
+    tr(
+        loc,
+        "无法启动文件管理器打开输出目录。",
+        "Could not launch file manager for the output folder.",
+    )
+}
+
 pub(super) fn wire_capture_record_widgets(
     w: &CaptureRecordWidgets,
     runtime: &StudioRuntime,
@@ -216,15 +224,24 @@ pub(super) fn wire_capture_record_widgets(
                 },
                 move |target| {
                     let uri = gtk4::gio::File::for_path(&target).uri();
-                    if let Err(err) = gtk4::gio::AppInfo::launch_default_for_uri(
+                    let coord_launch = coord_done.clone();
+                    let toast_w = coord_done.toast_overlay.downgrade();
+                    let expected_gen = coord_done.generation();
+                    gtk4::gio::AppInfo::launch_default_for_uri_async(
                         &uri,
                         gtk4::gio::AppLaunchContext::NONE,
-                    ) {
-                        coord_done.toast(&match loc {
-                            UiLocale::ZhCn => format!("无法打开目录：{err}"),
-                            UiLocale::EnUs => format!("Failed to open folder: {err}"),
-                        });
-                    }
+                        gtk4::gio::Cancellable::NONE,
+                        move |res| {
+                            if let Err(err) = res {
+                                tracing::warn!(%err, "launch_default_for_uri_async failed for capture dir");
+                                if coord_launch.generation() == expected_gen
+                                    && toast_w.upgrade().is_some_and(|t| t.is_mapped())
+                                {
+                                    coord_launch.toast(format_open_folder_error_toast(loc));
+                                }
+                            }
+                        },
+                    );
                 },
             );
         });

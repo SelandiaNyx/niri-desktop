@@ -4,8 +4,12 @@ use super::weak_editor::{clamp_rule_ratio, sanitize_rule_display_text};
 
 #[test]
 fn rule_display_text_sanitizes_bidi_and_control_chars() {
-    let dirty = "  Firefox\u{202E}\u{0000}\n\tBrowser\u{2066}   Rule\u{061C}  ";
-    assert_eq!(sanitize_rule_display_text(dirty, 96), "FirefoxBrowser Rule");
+    let dirty = "  Firefox\u{202E}\u{0000}\n\tBrowser\r\u{0085}\u{2066}   Rule\x07\u{061C}  ";
+    assert_eq!(sanitize_rule_display_text(dirty, 96), "Firefox Browser Rule");
+
+    // Trailing whitespace before cap is trimmed and non-whitespace controls do not add spaces.
+    assert_eq!(sanitize_rule_display_text("alpha\t\x07beta", 6), "alpha");
+    assert_eq!(sanitize_rule_display_text("a\u{00A0}\u{0085}b", 16), "a b");
 
     let long: String = "r".repeat(120);
     assert_eq!(sanitize_rule_display_text(&long, 48).chars().count(), 48);

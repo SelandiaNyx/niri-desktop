@@ -116,19 +116,20 @@ pub(super) fn wire_health_banner(
     }
 
     let rerun_btn = widgets.rerun_btn.clone();
+    let banner_destroy = widgets.banner.clone();
     let health_ctx = HealthCtx {
         runtime: runtime.clone(),
         coord: coord.clone(),
         loc,
-        banner: widgets.banner,
-        summary_trigger: widgets.summary_trigger,
-        summary_icon: widgets.summary_icon,
-        summary_lbl: widgets.summary_lbl,
-        review_btn: widgets.review_btn,
-        issues_box: widgets.issues_box,
-        rerun_btn: widgets.rerun_btn,
-        hero_badge: hero_badge.clone(),
-        hero_badge_btn: hero_badge_btn.clone(),
+        banner: widgets.banner.downgrade(),
+        summary_trigger: widgets.summary_trigger.downgrade(),
+        summary_icon: widgets.summary_icon.downgrade(),
+        summary_lbl: widgets.summary_lbl.downgrade(),
+        review_btn: widgets.review_btn.downgrade(),
+        issues_box: widgets.issues_box.downgrade(),
+        rerun_btn: widgets.rerun_btn.downgrade(),
+        hero_badge: hero_badge.downgrade(),
+        hero_badge_btn: hero_badge_btn.downgrade(),
         top_target,
         sync_health_tile,
         refresh_pacnew,
@@ -141,9 +142,8 @@ pub(super) fn wire_health_banner(
         rerun_btn.set_sensitive(false);
         rerun_btn.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
     } else {
-        // Hold `HealthCtx` inside a destroy-cleared slot so `rerun_btn`'s closure never forms
-        // a permanent strong cycle (`rerun_btn -> closure -> HealthCtx -> rerun_btn/banner`).
-        let banner_destroy = health_ctx.banner.clone();
+        // Store `HealthCtx` with weak widget handles inside a destroy-cleared slot so
+        // `rerun_btn`'s closure never forms a strong GTK reference cycle.
         let ctx_slot = Rc::new(RefCell::new(Some(health_ctx)));
         let ctx_click = Rc::clone(&ctx_slot);
         rerun_btn.connect_clicked(move |_| {
