@@ -1,0 +1,97 @@
+//! Structured persistence for `~/.local/state/niridesk/language.json`.
+//!
+//! - **What this file owns**: [`LanguageConfigFile`], locale normalization, independent clock
+//!   timezone resolution, bounded reads, and atomic private JSON writes.
+//! - **Managed paths & protocols**: `$XDG_STATE_HOME/niridesk/language.json` (`0o600`).
+//! - **Explicitly does NOT own**: `appearance.json` (`appearance.rs`) or OS-level timezone
+//!   inspection/switching (`timezone.rs`).
+//! - **Safety invariants**: Reads via `fs_safe::read_bytes_bounded_strict` (256 KiB cap,
+//!   `O_NOFOLLOW`), validates `clock_timezone` via `is_valid_iana_timezone` (falling back to
+//!   system timezone sync if invalid), and writes atomically with `0o600` permissions.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use super::timezone::is_valid_iana_timezone;
+use crate::db::state_root_dir;
+use crate::system_ops::{SystemOpsError, atomic_write_file, default_true_val};
+
+/// Structured reader/writer for `~/.local/state/niridesk/language.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LanguageConfigFile {
+    #[serde(default = "default_zh_locale")]
+    pub ui_language: String,
+    #[serde(default)]
+    pub session_locale: String,
+    #[serde(default = "default_true_val")]
+    pub clock_sync_system_tz: bool,
+    #[serde(default)]
+    pub clock_timezone: String,
+}
+
+fn default_zh_locale() -> String {
+    "zh_CN".to_string()
+}
+
+impl Default for LanguageConfigFile {
+    fn default() -> Self {
+        Self {
+            ui_language: default_zh_locale(),
+            session_locale: String::new(),
+            clock_sync_system_tz: true,
+            clock_timezone: String::new(),
+        }
+    }
+}
+
+impl LanguageConfigFile {
+    pub fn default_path() -> PathBuf {
+        state_root_dir().join("language.json")
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        crate::fs_safe::read_bytes_bounded_strict(path, 256 * 1024, true)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    /// Return the active independent clock IANA timezone when `clock_sync_system_tz` is `false`
+    /// and `clock_timezone` is a valid installed IANA timezone identifier.
+    pub fn effective_clock_timezone(&self) -> Option<&str> {
+        if self.clock_sync_system_tz {
+            return None;
+        }
+        let tz = self.clock_timezone.trim();
+        if !tz.is_empty() && is_valid_iana_timezone(tz) {
+            Some(tz)
+        } else {
+            None
+        }
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<(), SystemOpsError> {
+        let normalized = if self.ui_language.starts_with("en") {
+            "en_US"
+        } else {
+            "zh_CN"
+        };
+        let clean_tz = self.clock_timezone.trim();
+        let valid_tz = if !clean_tz.is_empty() && is_valid_iana_timezone(clean_tz) {
+            clean_tz.to_string()
+        } else {
+            String::new()
+        };
+        let clean = Self {
+            ui_language: normalized.to_string(),
+            session_locale: self.session_locale.clone(),
+            clock_sync_system_tz: self.clock_sync_system_tz || valid_tz.is_empty(),
+            clock_timezone: valid_tz,
+        };
+        let mut bytes = serde_json::to_vec_pretty(&clean)?;
+        bytes.push(b'\n');
+        atomic_write_file(path, &bytes, 0o600)?;
+        Ok(())
+    }
+}

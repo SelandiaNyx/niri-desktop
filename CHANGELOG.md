@@ -5,6 +5,16 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Round 6 Batch I77: `niridesk-sys` Core Splits — Max Prod Drops `544 → 536` LoC (`2,127` `.rs` / `1,790` Tests!)
+- **`niridesk-sys` `passkey/ssh_agent/`**: Split `ssh_agent.rs` (`544` LoC) into 6 modules (`<= 235` LoC, `mod.rs` `73` LoC) preserving `SO_PEERCRED`, symlink/non-regular drop-in guards, and `zeroize()`.
+- **`niridesk-sys` `lib.rs` facade**: Shrunk `lib.rs` (`540 -> 87` LoC) into `exports_{core,system,desktop}.rs` (`<= 179` LoC) with 100% identical crate-root public API (`48` module decls, `44` `pub use` blocks).
+- **`niridesk-sys` `wallpaper_engine/state/state_file/`**: Split `state_file.rs` (`531` LoC) into 5 modules (`<= 237` LoC, `mod.rs` `63` LoC) preserving `fs_safe` bounded reads & `0o600` atomic writes.
+- **`niridesk-sys` `system_ops/kdl_and_prefs/prefs_and_tz/`**: Split `prefs_and_tz.rs` (`524` LoC) into 6 modules (`<= 222` LoC, `mod.rs` `27` LoC).
+- **`niridesk-sys` `audio_profiles/cards/`**: Split `cards.rs` (`524` LoC) into 6 modules (`<= 237` LoC, `mod.rs` `27` LoC) + 1-line doc update in `audio_profiles/mod.rs`.
+- **`niridesk-sys` `system_ops/gaming_and_affinity/mangohud/`**: Split `mangohud.rs` (`521` LoC) into 6 modules (`<= 211` LoC, `mod.rs` `30` LoC).
+- **Doc sync**: Updated `docs/FILE_MAP.md`, `HANDOVER.md`, `VALIDATION.md`, and `CHANGELOG.md`.
+- **Verified**: Zero-edit first-try `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings, 23.16s), `cargo test -p niridesk-sys --offline` (539/539), full 9-binary release build + `./check.sh --config && ./check.sh --tests` exit 0 (`10 docs, 0 broken links, 0 stale .rs refs`, **`2,127` `.rs` / `1,725` prod / max `790` / max prod `536` / `1,713` strict prod `0` unwrap/expect / `253` `unsafe` 0 missing / `SUITES=39 / 1,790 passed / 0 failed / 0 ignored` / 8/8 `--self-test` green**). Isolated 240 Hz headless Chaos Monkey (dynamic P-core affinity; **both modes green first try**): **`CAIRO_SOLO` `ACTUAL_MRC=0`** (`"passed": true`, 5/5, `p50=152 us`, `p95=5,127 us`, `p99=12,578 us`, `max=19,689 us`, `rss_delta_kib=3,584`, `fd_delta=0`, `gtk_warnings=[]`, `SHELL_ISSUES=0`, `NIRI_ISSUES=0`) and **`VULKAN_FIRST` `ACTUAL_MRC=0`** (`"passed": true`, 5/5, `p50=138 us`, `p95=4,509 us`, `p99=8,367 us`, `max=16,179 us`, `rss_delta_kib=1,624`, `fd_delta=0`, `gtk_warnings=[]`, `SHELL_ISSUES=0`, `NIRI_ISSUES=0`).
+
 ### Round 6 Batch I76: Permanent Zero-Prod-`.unwrap()`/`.expect()` Gate & Core Zero-GTK/Design/RGB/Ctl Splits (`2,100` `.rs` / `1,770` Tests!)
 - **`tools/lib/check-rust-guards.sh` (`575` LoC)**: Added permanent pure-`awk` **zero `.unwrap()`/`.expect()` regression gate** over all non-test production files (skipping inline `#[cfg(test)]` modules & comment lines; `shellcheck --severity=warning` 0 warnings; **`1,691` files, `0` hits**).
 - **`niridesk-rgb` `ene_argb/`**: Split `ene_argb.rs` (`530` LoC) into 5 modules (`<= 242` LoC, `mod.rs` `57` LoC) preserving 65B `0xEC` framing and 20-LED direct chunking.

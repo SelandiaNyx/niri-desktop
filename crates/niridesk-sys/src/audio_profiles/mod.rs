@@ -2,7 +2,7 @@
 //! Built-in WebRTC Echo-Cancel / Noise Suppression Drop-in Guard.
 //!
 //! - **Submodule layout**:
-//!   - `cards.rs` — Bus/codec classification, identifier validation, JSON parser, and `libpulse`
+//!   - `cards/` — Bus/codec classification, identifier validation, JSON parser, and `libpulse`
 //!     card enumeration / profile switching.
 //!   - `echo_cancel.rs` — Isolated `52-niridesk-echo-cancel.conf` WebRTC drop-in renderer/parser/
 //!     writer, PipeWire plugin & EasyEffects read-only detectors, and `try-restart` applier.

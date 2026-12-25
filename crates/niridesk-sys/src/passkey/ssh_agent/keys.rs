@@ -1,0 +1,122 @@
+//! OpenSSH public-key wire encoding, SHA-256 fingerprint formatting, and key generation.
+//!
+//! - **What this file owns**:
+//!   - [`format_openssh_ed25519_pubkey`] and [`format_openssh_sk_ed25519_pubkey`].
+//!   - [`ssh_sha256_fingerprint`] (`"SHA256:<unpadded base64>"`).
+//!   - [`create_ssh_key`] generating Ed25519 / SK-Ed25519 keys inside an [`UnlockedVault`].
+//! - **Explicitly does NOT own**: Agent wire frame dispatch (`protocol.rs`), Unix socket serving
+//!   (`server.rs`), or `environment.d` drop-in management (`env_dropin.rs`).
+//! - **Safety invariants**: Rejects empty or newline-containing comments and non-`ssh:` SK
+//!   application strings; zeroizes the transient PKCS#8 secret byte copy immediately after encoding.
+
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD as B64, STANDARD_NO_PAD as NO_PAD};
+use ring::rand::SystemRandom;
+use ring::signature::{Ed25519KeyPair, KeyPair};
+use zeroize::Zeroize;
+
+use super::super::PasskeyError;
+use super::super::crypto::{random_bytes, sha256_bytes};
+use super::super::vault::{SshKeyAlgorithm, SshKeyPublicRecord, UnlockedVault, now_unix_ms};
+use super::{SK_SSH_ED25519_TYPE, SSH_ED25519_TYPE, write_ssh_string};
+
+/// Format OpenSSH wire public key blob and authorized_keys line for `ssh-ed25519`.
+pub fn format_openssh_ed25519_pubkey(pub_bytes: &[u8; 32], comment: &str) -> (Vec<u8>, String) {
+    let mut blob = Vec::with_capacity(64);
+    write_ssh_string(&mut blob, SSH_ED25519_TYPE.as_bytes());
+    write_ssh_string(&mut blob, pub_bytes);
+    let line = format!("{SSH_ED25519_TYPE} {} {}", B64.encode(&blob), comment.trim());
+    (blob, line)
+}
+
+/// Format OpenSSH wire public key blob and authorized_keys line for `sk-ssh-ed25519@openssh.com`.
+pub fn format_openssh_sk_ed25519_pubkey(
+    pub_bytes: &[u8; 32],
+    application: &str,
+    comment: &str,
+) -> (Vec<u8>, String) {
+    let mut blob = Vec::with_capacity(80 + application.len());
+    write_ssh_string(&mut blob, SK_SSH_ED25519_TYPE.as_bytes());
+    write_ssh_string(&mut blob, pub_bytes);
+    write_ssh_string(&mut blob, application.as_bytes());
+    let line = format!(
+        "{SK_SSH_ED25519_TYPE} {} {}",
+        B64.encode(&blob),
+        comment.trim()
+    );
+    (blob, line)
+}
+
+/// Return OpenSSH-compatible SHA-256 fingerprint (`"SHA256:<unpadded base64>"`).
+pub fn ssh_sha256_fingerprint(pub_blob: &[u8]) -> String {
+    format!("SHA256:{}", NO_PAD.encode(sha256_bytes(pub_blob)))
+}
+
+/// Generate and register a new `ssh-ed25519` or `sk-ssh-ed25519@openssh.com` key inside `vault`.
+pub fn create_ssh_key(
+    vault: &mut UnlockedVault,
+    comment: &str,
+    algorithm: SshKeyAlgorithm,
+    application: Option<&str>,
+) -> Result<SshKeyPublicRecord, PasskeyError> {
+    let clean_comment = comment.trim();
+    if clean_comment.is_empty() || clean_comment.contains('\n') || clean_comment.contains('\r') {
+        return Err(PasskeyError::Validation("invalid SSH key comment".into()));
+    }
+    let app = match algorithm {
+        SshKeyAlgorithm::SshEd25519 => None,
+        SshKeyAlgorithm::SkSshEd25519 => {
+            let raw = application.unwrap_or("ssh:").trim();
+            if raw.is_empty() || !raw.starts_with("ssh:") {
+                return Err(PasskeyError::Validation(
+                    "SK SSH application must start with 'ssh:'".into(),
+                ));
+            }
+            Some(raw.to_string())
+        }
+    };
+
+    let rng = SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng)
+        .map_err(|_| PasskeyError::Crypto("SSH Ed25519 keygen failed".into()))?;
+    let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
+        .map_err(|_| PasskeyError::Crypto("SSH Ed25519 parse failed".into()))?;
+    let pub_arr: [u8; 32] = kp
+        .public_key()
+        .as_ref()
+        .try_into()
+        .map_err(|_| PasskeyError::Crypto("invalid Ed25519 pubkey len".into()))?;
+
+    let (blob, line) = match (algorithm, app.as_deref()) {
+        (SshKeyAlgorithm::SshEd25519, _) => format_openssh_ed25519_pubkey(&pub_arr, clean_comment),
+        (SshKeyAlgorithm::SkSshEd25519, Some(a)) => {
+            format_openssh_sk_ed25519_pubkey(&pub_arr, a, clean_comment)
+        }
+        (SshKeyAlgorithm::SkSshEd25519, None) => {
+            return Err(PasskeyError::Validation("missing SK application".into()));
+        }
+    };
+
+    let id_raw: [u8; 16] = random_bytes()?;
+    let key_id = NO_PAD.encode(id_raw);
+    let record = SshKeyPublicRecord {
+        key_id: key_id.clone(),
+        comment: clean_comment.to_string(),
+        algorithm,
+        application: app,
+        public_key_openssh: line,
+        public_key_blob_b64: B64.encode(&blob),
+        fingerprint_sha256: ssh_sha256_fingerprint(&blob),
+        sign_count: 0,
+        created_at_ms: now_unix_ms(),
+        last_used_at_ms: None,
+    };
+
+    let mut pkcs8_vec = pkcs8.as_ref().to_vec();
+    let pkcs8_b64 = B64.encode(&pkcs8_vec);
+    pkcs8_vec.zeroize();
+
+    vault.secrets.ssh_pkcs8_b64.insert(key_id, pkcs8_b64);
+    vault.public_index.ssh_keys.push(record.clone());
+    Ok(record)
+}
