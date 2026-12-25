@@ -8,6 +8,7 @@ use std::time::Duration;
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
+use niridesk_sys::polkit::{DEFAULT_MAX_OUTPUT_BYTES, run_command_output_bounded_async};
 use niridesk_sys::{
     DeprecatedPackagesAuditReport, audit_foreign_packages_and_replacements, load_bootstrap_profile,
     parse_pacman_qm_output, probe_aur_environment, probe_fcitx5_full_state,
@@ -30,19 +31,18 @@ const FOREIGN_AUDIT_TIMEOUT: Duration = Duration::from_secs(5);
 const LOCAL_QM_TIMEOUT: Duration = Duration::from_secs(2);
 
 async fn probe_local_foreign_packages_offline_safe() -> DeprecatedPackagesAuditReport {
-    let qm_res = tokio::time::timeout(
+    let mut cmd = tokio::process::Command::new("pacman");
+    cmd.arg("-Qm").env("LC_ALL", "C");
+    let qm_res = run_command_output_bounded_async(
+        cmd,
         LOCAL_QM_TIMEOUT,
-        tokio::process::Command::new("pacman")
-            .arg("-Qm")
-            .env("LC_ALL", "C")
-            .stdin(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .output(),
+        DEFAULT_MAX_OUTPUT_BYTES,
+        "pacman -Qm",
     )
     .await;
 
     let total_foreign = match qm_res {
-        Ok(Ok(out)) if out.status.success() => {
+        Ok(out) if out.status.success() => {
             parse_pacman_qm_output(&String::from_utf8_lossy(&out.stdout)).len()
         }
         _ => 0,

@@ -106,7 +106,12 @@ pub(crate) fn run_inline_tesseract_ocr(
         return Err(InlineOcrError::Timeout);
     }
 
-    let lang_spec = resolve_ocr_language_spec(preferred_lang, &installed_langs);
+    let raw_lang_spec = resolve_ocr_language_spec(preferred_lang, &installed_langs);
+    let lang_spec = if is_safe_tesseract_lang_spec(&raw_lang_spec) {
+        raw_lang_spec
+    } else {
+        "eng".to_string()
+    };
     let out = run_isolated_command(
         &tesseract_bin,
         &["stdin", "stdout", "-l", &lang_spec],
@@ -143,12 +148,29 @@ pub(super) struct BoundedCmdOutput {
     pub(super) stdout_truncated: bool,
 }
 
+fn is_safe_tesseract_lang_spec(spec: &str) -> bool {
+    !spec.is_empty()
+        && spec.len() <= 128
+        && !spec.starts_with('-')
+        && spec.split('+').all(|part| {
+            let mut bytes = part.bytes();
+            bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
+                && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        })
+}
+
 fn find_executable_in_path(name: &str, path_var: &OsStr) -> Option<PathBuf> {
-    if path_var.is_empty() {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\0'])
+        || path_var.is_empty()
+    {
         return None;
     }
     for dir in std::env::split_paths(path_var) {
-        if dir.as_os_str().is_empty() {
+        // Require absolute PATH entries so cwd or parent-PATH lookup cannot hijack `env_clear()` exec.
+        if !dir.is_absolute() {
             continue;
         }
         let candidate = dir.join(name);
@@ -202,6 +224,15 @@ pub(super) fn run_isolated_command(
     max_output_bytes: usize,
 ) -> Result<BoundedCmdOutput, InlineOcrError> {
     use std::os::unix::process::CommandExt;
+
+    // On Linux, `execvp` consults the *parent* process `PATH` even after `cmd.env_clear()`.
+    // Require an absolute path so callers always resolve via `find_executable_in_path` first.
+    if !exe.is_absolute() {
+        return Err(InlineOcrError::SpawnFailed(format!(
+            "refusing to execute non-absolute path under env_clear(): {}",
+            exe.display()
+        )));
+    }
 
     let mut cmd = Command::new(exe);
     cmd.env_clear();

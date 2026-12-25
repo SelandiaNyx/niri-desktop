@@ -39,7 +39,7 @@ mod tests;
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -199,23 +199,15 @@ pub(crate) fn secure_runtime_dir() -> PathBuf {
     {
         return dir;
     }
-    // SAFETY: `geteuid()` is infallible and thread-safe.
-    let euid = unsafe { libc::geteuid() };
-    let candidate = env::temp_dir().join(format!("niridesk-runtime-{euid}"));
-    if let Ok(meta) = fs::symlink_metadata(&candidate) {
-        if !meta.file_type().is_symlink()
-            && meta.is_dir()
-            && meta.uid() == euid
-            && (meta.permissions().mode() & 0o077) == 0
-        {
-            return candidate;
-        }
-    } else if fs::DirBuilder::new().mode(0o700).create(&candidate).is_ok() {
-        return candidate;
+    // Preserve `$XDG_RUNTIME_DIR` directly above for PID-file continuity across live upgrades;
+    // when unset, delegate fallback creation/ownership checks to `fs_safe` (never unverified `/tmp`).
+    if let Ok(dir) = crate::fs_safe::private_runtime_or_temp_dir("") {
+        return dir;
     }
-    let fallback = env::temp_dir().join(format!("niridesk-runtime-{euid}-{}", std::process::id()));
-    let _ = fs::DirBuilder::new().mode(0o700).create(&fallback);
-    fallback
+    PathBuf::from(format!(
+        "/run/user/{}/niridesk",
+        crate::fs_safe::effective_uid()
+    ))
 }
 
 pub(crate) fn runtime_renderer_pid_path() -> PathBuf {
@@ -240,7 +232,10 @@ pub(crate) fn reap_stale_managed_renderer_pid() {
     if pid <= 1 || pid == std::process::id() {
         return;
     }
-    let Ok(cmdline_bytes) = fs::read(format!("/proc/{pid}/cmdline")) else {
+    let cmdline_path = PathBuf::from(format!("/proc/{pid}/cmdline"));
+    let Ok(cmdline_bytes) =
+        crate::fs_safe::read_bytes_bounded_strict(&cmdline_path, 64 * 1024, false)
+    else {
         return;
     };
     let cmdline = String::from_utf8_lossy(&cmdline_bytes);

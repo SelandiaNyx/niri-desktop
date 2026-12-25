@@ -129,10 +129,19 @@ pub(crate) fn run_bounded_command(
         .process_group(0);
 
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-    let stdout_handle = child
-        .stdout
-        .take()
-        .map(|s| std::thread::spawn(move || read_stream_bounded(s, max_output_bytes)));
+    let stdout_handle = match child.stdout.take() {
+        Some(s) => match std::thread::Builder::new()
+            .name("niridesk-proc-out".to_string())
+            .spawn(move || read_stream_bounded(s, max_output_bytes))
+        {
+            Ok(h) => Some(h),
+            Err(err) => {
+                kill_process_group_and_reap(&mut child);
+                return Err(err.to_string());
+            }
+        },
+        None => None,
+    };
 
     let deadline = Instant::now() + timeout;
     let status = loop {

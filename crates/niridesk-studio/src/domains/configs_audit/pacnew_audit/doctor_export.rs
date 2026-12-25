@@ -5,24 +5,25 @@
 //!   - Default timestamped destination path (`default_doctor_bundle_path`).
 //!   - Safe `.tar.gz` extension normalizer (`ensure_tar_gz_extension`).
 //!   - Sibling / `PATH` resolver for `niridesk-ctl` (`resolve_niridesk_ctl_binary`).
-//!   - Bounded, timed async runner (`export_doctor_bundle_via_ctl`) with `kill_on_drop(true)` and
-//!     concurrent stream draining (prevents pipe deadlocks & premature `SIGPIPE`).
+//!   - Bounded, timed async runner (`export_doctor_bundle_via_ctl`) delegating to
+//!     `niridesk_sys::polkit::run_command_output_bounded_async` (`kill_on_drop(true)`, bounded reap,
+//!     and concurrent capped stream draining that prevents pipe deadlocks & premature `SIGPIPE`).
 //!   - Strict JSON response parser (`parse_doctor_bundle_json`) and single-language copy helper
 //!     (`format_doctor_bundle_success`).
 //! - **Explicitly does NOT own**: PII redaction rules, DRM/sysfs probing, or `.tar.gz` creation
 //!   (all delegated strictly to `niridesk-ctl doctor` so zero logic is duplicated).
-//! - **Safety boundaries**: Zero shell invocation, zero `sudo`, hard 20s timeout with explicit
-//!   kill+reap, and `512 KiB` stdout/stderr cap.
+//! - **Safety boundaries**: Zero shell invocation, zero `sudo`, `--opt=<path>` form immune to
+//!   leading `-`, hard 20s timeout with explicit kill and bounded reap, and `512 KiB` stream cap.
 
 use std::env;
+use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use niridesk_ipc::UiLocale;
 use niridesk_sys::default_bundle_export_path;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use niridesk_sys::polkit::{PkexecError, run_command_output_bounded_async};
 use tokio::process::Command;
 
 use crate::i18n_helpers::format_bytes_compact;
@@ -109,24 +110,6 @@ pub(super) fn resolve_niridesk_ctl_binary() -> Option<PathBuf> {
     None
 }
 
-/// Read up to `cap` bytes from an async pipe while draining any remainder to prevent `SIGPIPE`.
-async fn read_async_bounded_and_drain<R: AsyncRead + Unpin>(mut reader: R, cap: usize) -> Vec<u8> {
-    let mut captured = Vec::new();
-    let mut buf = [0u8; 8192];
-    loop {
-        match reader.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                if captured.len() < cap {
-                    let keep = (cap - captured.len()).min(n);
-                    captured.extend_from_slice(&buf[..keep]);
-                }
-            }
-        }
-    }
-    captured
-}
-
 /// Parse the `bundle` object from `niridesk-ctl --json doctor --bundle <path>`.
 pub(in crate::domains::configs_audit) fn parse_doctor_bundle_json(
     raw: &str,
@@ -172,57 +155,37 @@ pub(super) async fn export_doctor_bundle_via_ctl(
 
     let mut cmd = Command::new(&bin);
     if !socket_path.as_os_str().is_empty() {
-        cmd.arg("--socket").arg(&socket_path);
+        let mut sock_arg = OsString::from("--socket=");
+        sock_arg.push(&socket_path);
+        cmd.arg(sock_arg);
     }
-    cmd.args(["--json", "doctor", "--bundle"])
-        .arg(&dest_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+    let mut bundle_arg = OsString::from("--bundle=");
+    bundle_arg.push(&dest_path);
+    cmd.args(["--json", "doctor"]).arg(bundle_arg);
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to launch niridesk-ctl: {e}"))?;
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-
-    let wait_res = tokio::time::timeout(CTL_BUNDLE_TIMEOUT, async {
-        let out_fut = async {
-            match stdout_pipe {
-                Some(pipe) => read_async_bounded_and_drain(pipe, MAX_CTL_STREAM_BYTES).await,
-                None => Vec::new(),
-            }
-        };
-        let err_fut = async {
-            match stderr_pipe {
-                Some(pipe) => read_async_bounded_and_drain(pipe, MAX_CTL_STREAM_BYTES).await,
-                None => Vec::new(),
-            }
-        };
-        let (stdout, stderr, status) = tokio::join!(out_fut, err_fut, child.wait());
-        (stdout, stderr, status)
-    })
-    .await;
-
-    let (stdout, stderr, status_res) = match wait_res {
-        Ok(triple) => triple,
-        Err(_) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+    let out = match run_command_output_bounded_async(
+        cmd,
+        CTL_BUNDLE_TIMEOUT,
+        MAX_CTL_STREAM_BYTES,
+        "niridesk-ctl doctor --bundle",
+    )
+    .await
+    {
+        Ok(out) => out,
+        Err(PkexecError::TimedOut { .. }) => {
             return Err("diagnostic bundle export timed out after 20s".to_string());
         }
+        Err(err) => return Err(format!("failed to run niridesk-ctl: {err}")),
     };
-    let status = status_res.map_err(|e| format!("failed waiting on niridesk-ctl: {e}"))?;
-    if !status.success() {
-        let detail = String::from_utf8_lossy(&stderr).trim().to_string();
+    if !out.status.success() {
+        let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(if detail.is_empty() {
-            format!("niridesk-ctl exited with status {status}")
+            format!("niridesk-ctl exited with status {}", out.status)
         } else {
             detail
         });
     }
-    let out_str = String::from_utf8_lossy(&stdout);
+    let out_str = String::from_utf8_lossy(&out.stdout);
     parse_doctor_bundle_json(&out_str)
 }
 

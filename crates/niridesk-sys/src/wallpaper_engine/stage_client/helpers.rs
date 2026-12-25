@@ -86,7 +86,10 @@ pub(crate) fn reap_stale_stage_pid() {
     if pid <= 1 || pid == std::process::id() {
         return;
     }
-    let Ok(cmdline_bytes) = fs::read(format!("/proc/{pid}/cmdline")) else {
+    let cmdline_path = PathBuf::from(format!("/proc/{pid}/cmdline"));
+    let Ok(cmdline_bytes) =
+        crate::fs_safe::read_bytes_bounded_strict(&cmdline_path, 64 * 1024, false)
+    else {
         return;
     };
     let cmdline = String::from_utf8_lossy(&cmdline_bytes);

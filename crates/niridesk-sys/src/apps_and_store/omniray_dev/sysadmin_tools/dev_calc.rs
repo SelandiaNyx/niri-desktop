@@ -24,7 +24,8 @@ use crate::apps_and_store::omniray_eval::OmniEvalResult;
 const MAX_PPI_INPUT_BYTES: usize = 64;
 const MAX_MASK_INPUT_BYTES: usize = 32;
 const MAX_FREQ_INPUT_BYTES: usize = 48;
-const MAX_BASE_INPUT_BYTES: usize = 80;
+// Fits signed 64-bit nibble-grouped binary output (`-0b` + 64 bits + 15 `_` = 82 bytes) for round-tripping.
+const MAX_BASE_INPUT_BYTES: usize = 96;
 const MAX_DIMENSION_PX: u32 = 32_768;
 const MIN_DIAG_INCHES: f64 = 1.0;
 const MAX_DIAG_INCHES: f64 = 200.0;
@@ -59,9 +60,9 @@ fn trim_decimal(val: f64, decimals: usize) -> String {
 }
 
 fn format_val(val: f64) -> String {
-    if val >= 1.0 { trim_decimal(val, 3) }
-    else if val >= 1e-3 { trim_decimal(val, 6) }
-    else { format!("{val:.3e}") }
+    if val >= 1e9 || val < 1e-3 { format!("{val:.3e}") }
+    else if val >= 1.0 { trim_decimal(val, 3) }
+    else { trim_decimal(val, 6) }
 }
 
 fn parse_resolution(raw: &str) -> Option<(u32, u32)> {
@@ -155,9 +156,10 @@ pub(in crate::apps_and_store::omniray_dev) fn eval_ppi(arg: &str) -> Option<Omni
 
     let scale_label = trim_decimal(best_scale, 2);
     let logical_dpi = ppi / best_scale;
-    // `w, h <= 32_768` and `best_scale >= 1.0`, so rounded logical dimensions always fit in `u32`.
-    let log_w = (fw / best_scale).round() as u32;
-    let log_h = (fh / best_scale).round() as u32;
+    // `w, h <= 32_768` and `best_scale >= 1.0`, so rounded logical dimensions always fit in `u32`;
+    // clamp to `1` so extreme aspect ratios (e.g. `1×32768 1"`) never report a 0-px viewport.
+    let log_w = (fw / best_scale).round().max(1.0) as u32;
+    let log_h = (fh / best_scale).round().max(1.0) as u32;
 
     Some(OmniEvalResult {
         primary_output: format!("{ppi:.1} PPI · {scale_label}× scale ({log_w}×{log_h})"),
@@ -202,7 +204,10 @@ pub(in crate::apps_and_store::omniray_dev) fn eval_netmask(arg: &str) -> Option<
         (bits, bits.leading_ones() as u8)
     } else {
         let num = s.strip_prefix('/').unwrap_or(s);
-        if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
+        if num.is_empty()
+            || !num.bytes().all(|b| b.is_ascii_digit())
+            || (num.len() > 1 && num.starts_with('0'))
+        {
             return None;
         }
         let pfx: u8 = num.parse().ok()?;
@@ -314,7 +319,8 @@ pub(in crate::apps_and_store::omniray_dev) fn eval_freq(arg: &str) -> Option<Omn
 /// Evaluate `period <value>[s|ms|µs|us|ns]`. Bare numbers default to **ms**.
 pub(in crate::apps_and_store::omniray_dev) fn eval_period(arg: &str) -> Option<OmniEvalResult> {
     let (val, unit) = split_num_and_unit(arg)?;
-    let period_s = match unit.to_ascii_lowercase().as_str() {
+    // Use Unicode `to_lowercase()` so Greek capital Mu (`Μs`, U+039C) normalizes to `μs`.
+    let period_s = match unit.to_lowercase().as_str() {
         "" | "ms" => val * 1e-3,
         "s" | "sec" | "secs" => val,
         "us" | "µs" | "μs" => val * 1e-6,

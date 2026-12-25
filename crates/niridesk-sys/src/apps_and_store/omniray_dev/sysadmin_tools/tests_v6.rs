@@ -28,6 +28,19 @@ fn ppi_computes_density_pitch_physical_size_and_wayland_scale() {
     assert!(alt.primary_output.starts_with("282.4 PPI · 2.5× scale (1536×864)"));
     assert!(eval_ppi("3840X2160 32inch").is_some());
     assert!(eval_ppi("3840x2160 27″").is_some());
+
+    // Exact 1×/2×/3× scale targets, exact tie-break (224 PPI ties 1.75× and 2× -> prefers 1.75×).
+    assert_eq!(eval_ppi("960x720 10").expect("120 ppi").primary_output, "120.0 PPI · 1× scale (960×720)");
+    assert_eq!(eval_ppi("1920x1440 10").expect("240 ppi").primary_output, "240.0 PPI · 2× scale (960×720)");
+    assert_eq!(eval_ppi("2880x2160 10").expect("360 ppi").primary_output, "360.0 PPI · 3× scale (960×720)");
+    assert_eq!(eval_ppi("2240x1680 12.5").expect("224 ppi tie").primary_output, "224.0 PPI · 1.75× scale (1280×960)");
+
+    // Extreme aspect ratios & boundary dimensions (never produce a 0-px logical viewport).
+    assert_eq!(eval_ppi("1x32768 1").expect("1x32768 1").primary_output, "32768.0 PPI · 3× scale (1×10923)");
+    assert_eq!(eval_ppi("1x32768 200").expect("1x32768 200").primary_output, "163.8 PPI · 1.5× scale (1×21845)");
+    assert_eq!(eval_ppi("32768x32768 1").expect("max dims").primary_output, "46341.0 PPI · 3× scale (10923×10923)");
+    assert_eq!(eval_ppi("1x1 1").expect("min dims").primary_output, "1.4 PPI · 1× scale (1×1)");
+    assert!(eval_ppi("1x1 200").is_some());
 }
 
 #[test]
@@ -38,14 +51,19 @@ fn ppi_rejects_out_of_range_and_malformed_inputs() {
         "0x2160 27",
         "3840x0 27",
         "32769x2160 27",
+        "3840x32769 27",
         "3840x2160 0",
         "3840x2160 0.9",
         "3840x2160 200.1",
         "3840x2160 -27",
+        "3840x2160 +27",
+        "3840x2160 1e1",
+        "3840x2160 27.5.0",
         "3840x2160 NaN",
         "3840x2160 inf",
         "3840x2160 27cm",
         "3840x2160 27\"in",
+        "3840x2160 27in\"",
         "3840x2160 27 in extra",
     ] {
         assert!(eval_ppi(bad).is_none(), "expected None for ppi {bad:?}");
@@ -75,14 +93,18 @@ fn netmask_converts_dotted_cidr_hex_and_edges() {
     assert!(m0.subtitle.contains("Wildcard 255.255.255.255"));
     assert!(m0.subtitle.contains("0x00000000"));
     assert!(m0.subtitle.contains("Total 4294967296 · Usable 4294967294"));
+    assert_eq!(eval_netmask("0").expect("0"), m0);
+    assert_eq!(eval_netmask("0x00000000").expect("hex 0"), m0);
 
     let m31 = eval_netmask("255.255.255.254").expect("/31");
     assert_eq!(m31.primary_output, "255.255.255.254 (/31)");
     assert!(m31.subtitle.contains("Usable 2 (RFC 3021)"));
+    assert_eq!(eval_netmask("/31").expect("/31"), m31);
 
     let m32 = eval_netmask("32").expect("/32");
     assert_eq!(m32.primary_output, "255.255.255.255 (/32)");
     assert!(m32.subtitle.contains("Total 1 · Usable 1"));
+    assert_eq!(eval_netmask("0xffffffff").expect("hex 32"), m32);
 }
 
 #[test]
@@ -93,12 +115,19 @@ fn netmask_rejects_non_contiguous_and_invalid_masks() {
         "255.255.255.1",
         "127.0.0.0",
         "0xFF00FF00",
+        "0xf0f0f0f0",
         "0xFF",
+        "0x000000000",
         "/33",
         "33",
         "-1",
         "256.0.0.0",
         "01.0.0.0",
+        "255.255.255.00",
+        "024",
+        "/024",
+        "00",
+        "/00",
         "255.255.255.0 extra",
     ] {
         assert!(eval_netmask(bad).is_none(), "expected None for mask {bad:?}");
@@ -121,12 +150,20 @@ fn freq_and_period_convert_units_defaults_and_bpm() {
     let f120bpm = try_eval_dev_tool("freq 120bpm").expect("120bpm");
     assert_eq!(f120bpm.primary_output, "500 ms · 2 Hz");
     assert!(f120bpm.subtitle.contains("120 BPM · 2 beats/s · 0.5 s"));
+    assert_eq!(eval_freq("120BPM").expect("120BPM"), f120bpm);
 
     let f48k = eval_freq("48 kHz").expect("48khz");
     assert_eq!(f48k.primary_output, "20.833 µs");
+    assert_eq!(eval_freq("48KHZ").expect("48KHZ"), f48k);
+    assert_eq!(eval_freq("1Mhz").expect("1Mhz").primary_output, "1 µs");
 
     let f2g = eval_freq("2GHz").expect("2ghz");
     assert_eq!(f2g.primary_output, "0.5 ns");
+
+    // Tiny decimal inputs format via scientific notation instead of 40+ imprecise digits.
+    let f_tiny = eval_freq("0.000000000000000000000000000000000000000001").expect("tiny freq");
+    assert_eq!(f_tiny.primary_output, "1.000e42 s");
+    assert!(f_tiny.subtitle.starts_with("1.000e-42 Hz"));
 
     // Period conversions & bare-number default to ms.
     let p16 = try_eval_dev_tool("period 16.667ms").expect("16.667ms");
@@ -139,11 +176,17 @@ fn freq_and_period_convert_units_defaults_and_bpm() {
     let p4166 = try_eval_dev_tool("period 4166us").expect("4166us");
     assert_eq!(p4166.primary_output, "240.038 Hz");
 
-    let p_mu = eval_period("4166µs").expect("4166 micro");
-    assert_eq!(p_mu, p4166);
+    for variant in ["4166US", "4166µs", "4166µS", "4166μs", "4166μS", "4166Μs", "4166ΜS"] {
+        assert_eq!(eval_period(variant).expect(variant), p4166, "unit variant {variant}");
+    }
 
     let p500n = try_eval_dev_tool("period 500ns").expect("500ns");
     assert_eq!(p500n.primary_output, "2 MHz");
+    assert_eq!(eval_period("500NS").expect("500NS"), p500n);
+
+    let p_tiny = eval_period("0.000000000000000000000000000000000000000001ns").expect("tiny period");
+    assert_eq!(p_tiny.primary_output, "1.000e42 GHz");
+    assert!(p_tiny.subtitle.starts_with("1.000e-51 s"));
 
     let p2s = try_eval_dev_tool("period 2s").expect("2s");
     assert_eq!(p2s.primary_output, "0.5 Hz");
@@ -152,10 +195,10 @@ fn freq_and_period_convert_units_defaults_and_bpm() {
 
 #[test]
 fn freq_and_period_reject_invalid_cross_unit_and_non_positive_values() {
-    for bad in ["", "0", "0hz", "-60hz", "16ms", "12.3.4hz", "NaN", "inf", "100 hz extra"] {
+    for bad in ["", "0", "0.0", "-0", "0hz", "-60hz", "16ms", "12.3.4hz", "1e-300", "1e300", "NaN", "inf", "100 hz extra"] {
         assert!(eval_freq(bad).is_none(), "expected None for freq {bad:?}");
     }
-    for bad in ["", "0", "0ms", "-5ms", "144hz", "120bpm", "1.2.3s", "NaN", "10 ms extra"] {
+    for bad in ["", "0", "0.0", "-0", "0ms", "-5ms", "144hz", "120bpm", "1.2.3s", "1e-300", "1e300", "NaN", "inf", "10 ms extra"] {
         assert!(eval_period(bad).is_none(), "expected None for period {bad:?}");
     }
 }
@@ -200,13 +243,28 @@ fn base_converts_hex_dec_bin_oct_and_signed_negative_values() {
     let i64_min = eval_base("-9223372036854775808").expect("i64::MIN");
     assert!(i64_min.primary_output.starts_with("-9223372036854775808"));
     assert!(i64_min.subtitle.contains("i64"));
+    // Round-trip own 82-byte signed 64-bit nibble-grouped binary output.
+    assert_eq!(
+        eval_base("-0b1000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000").expect("i64::MIN bin"),
+        i64_min
+    );
+
+    let i64_max = eval_base("9223372036854775807").expect("i64::MAX");
+    assert_eq!(i64_max.primary_output, "0x7FFFFFFFFFFFFFFF · 9223372036854775807");
+    assert!(i64_max.subtitle.ends_with("· u64"));
 
     let u64_max = eval_base("0xFFFF_FFFF_FFFF_FFFF").expect("u64::MAX");
     assert!(u64_max.subtitle.contains("u64 · i64=-1"));
+    // Round-trip own 81-byte unsigned 64-bit nibble-grouped binary output.
+    assert_eq!(
+        eval_base("0b1111_1111_1111_1111_1111_1111_1111_1111_1111_1111_1111_1111_1111_1111_1111_1111").expect("u64::MAX bin"),
+        u64_max
+    );
 
     let zero = eval_base("-0").expect("-0");
     assert_eq!(zero.primary_output, "0x0 · 0");
     assert!(zero.subtitle.contains("0b0000_0000 · u8"));
+    assert_eq!(eval_base("0").expect("0"), zero);
 }
 
 #[test]
@@ -216,14 +274,24 @@ fn base_rejects_overflow_and_malformed_literals() {
         "0x",
         "0b",
         "0o",
+        "-0x",
+        "-0b",
+        "-0o",
         "0b102",
+        "0o8",
         "0o89",
+        "0xgg",
         "0xGG",
         "0x_FF",
         "0xFF_",
         "0xFF__00",
+        "_42",
+        "42_",
+        "4__2",
         "18446744073709551616",
+        "0x1_0000_0000_0000_0000",
         "-9223372036854775809",
+        "-0x8000000000000001",
         "42 extra",
     ] {
         assert!(eval_base(bad).is_none(), "expected None for base {bad:?}");

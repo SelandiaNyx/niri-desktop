@@ -56,11 +56,15 @@ pub(super) fn wire_playlist_card_actions(
         rebuild_queue_list,
     } = refs;
 
-    // Sync queue list when Gallery toggles playlist membership or rescans library
+    // Sync queue list when Gallery toggles playlist membership or rescans library.
+    // Hold a Weak handle because `queue_list_box`'s destroy-cleared slot owns the rebuilder;
+    // a strong clone here would keep the entire playlist card alive inside `shared`.
     {
-        let reb_q = Rc::clone(&rebuild_queue_list);
+        let reb_q = Rc::downgrade(&rebuild_queue_list);
         shared.on_playlist_changed(Rc::new(move || {
-            reb_q();
+            if let Some(reb) = reb_q.upgrade() {
+                reb();
+            }
         }));
     }
 
@@ -215,13 +219,15 @@ pub(super) fn wire_playlist_card_actions(
         });
     }
 
-    // Wire 2-step confirmed Clear Playlist button
+    // Wire 2-step confirmed Clear Playlist button.
+    // Downgrade `persist_playlist_state` and `rebuild_queue_list` because both capture
+    // strong clones of `pl_clear_btn` (direct widget -> signal -> closure -> widget cycle).
     {
         let rt = runtime.clone();
         let sh = shared.clone();
         let coord_c = coord.clone();
-        let persist_fn = Rc::clone(&persist_playlist_state);
-        let reb_q = Rc::clone(&rebuild_queue_list);
+        let persist_fn = Rc::downgrade(&persist_playlist_state);
+        let reb_q = Rc::downgrade(&rebuild_queue_list);
 
         pl_clear_btn.connect_clicked(move |btn| {
             if rt.read_only_mode {
@@ -235,24 +241,29 @@ pub(super) fn wire_playlist_card_actions(
             }
             let (heading, body, accept) = format_clear_playlist_confirm(queue_len, loc);
             let sh_ok = sh.clone();
-            let persist_ok = Rc::clone(&persist_fn);
-            let reb_ok = Rc::clone(&reb_q);
+            let persist_ok = persist_fn.clone();
+            let reb_ok = reb_q.clone();
             let coord_ok = coord_c.clone();
 
             confirm_destructive(Some(btn), heading, &body, accept, move || {
                 sh_ok.wp_state.borrow_mut().clear_playlist_items();
-                persist_ok();
-                reb_ok();
+                if let Some(persist) = persist_ok.upgrade() {
+                    persist();
+                }
+                if let Some(reb) = reb_ok.upgrade() {
+                    reb();
+                }
                 sh_ok.trigger_gallery_refresh();
                 coord_ok.toast(tr(loc, "已清空壁纸播放列表。", "Cleared wallpaper playlist."));
             });
         });
     }
 
-    // Wire Shuffle & Anti-Repeat switches
+    // Wire Shuffle & Anti-Repeat switches.
+    // Downgrade `persist_playlist_state` because it holds strong clones of both switches.
     {
         let st_ref = Rc::clone(&shared.wp_state);
-        let save = Rc::clone(&persist_playlist_state);
+        let save = Rc::downgrade(&persist_playlist_state);
         shuffle_switch.connect_state_set(move |_, active| {
             let order = if active {
                 PlaylistOrder::Shuffle
@@ -260,16 +271,20 @@ pub(super) fn wire_playlist_card_actions(
                 PlaylistOrder::Sequential
             };
             st_ref.borrow_mut().playlist.order = order.as_legacy_str().to_string();
-            save();
+            if let Some(save) = save.upgrade() {
+                save();
+            }
             glib::Propagation::Proceed
         });
     }
     {
         let st_ref = Rc::clone(&shared.wp_state);
-        let save = Rc::clone(&persist_playlist_state);
+        let save = Rc::downgrade(&persist_playlist_state);
         anti_repeat_switch.connect_state_set(move |_, active| {
             st_ref.borrow_mut().playlist.anti_repeat = active;
-            save();
+            if let Some(save) = save.upgrade() {
+                save();
+            }
             glib::Propagation::Proceed
         });
     }

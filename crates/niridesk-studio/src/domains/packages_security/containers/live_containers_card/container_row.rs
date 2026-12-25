@@ -22,100 +22,21 @@ use crate::domains::{
 use crate::runtime::StudioRuntime;
 
 use super::super::actions_and_logs::{build_container_logs_popover, wire_container_action_button};
+pub(super) use super::super::helpers::format_short_container_id;
+#[cfg(test)]
+pub(super) use super::super::helpers::sanitize_single_line as sanitize_container_display_text;
 use super::super::helpers::{
-    WeakRefreshContainersSlot, WeakRenderContainersSlot, format_container_state_label,
+    MAX_CONTAINER_NAME_CHARS, WeakRefreshContainersSlot, WeakRenderContainersSlot,
+    format_container_state_label, sanitize_single_line,
 };
 
-/// Visible scalar cap on container short IDs (matches Docker/Podman's 12-char short ID).
-const CONTAINER_SHORT_ID_CHARS: usize = 12;
-/// Upper bound of kept scalars when sanitizing a raw container ID prior to short-ID slicing.
-const MAX_CONTAINER_ID_RAW_CHARS: usize = 64;
-const MAX_CONTAINER_NAME_CHARS: usize = 128;
 const MAX_CONTAINER_IMAGE_CHARS: usize = 160;
 const MAX_CONTAINER_STATUS_CHARS: usize = 120;
 const MAX_CONTAINER_PORTS_CHARS: usize = 160;
 
-/// Returns `true` for Unicode Bidi format controls and BOM that can spoof visual ordering.
-const fn is_bidi_format_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200E}'
-            | '\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
-/// Sanitize untrusted container metadata strictly for UI display.
-///
-/// Collapses whitespace (including `\r`, `\n`, `\t`, NBSP) into a single ASCII `' '` *before*
-/// filtering `char::is_control()` so line breaks separate tokens instead of fusing them, strips
-/// Unicode Bidi format controls and BOM, trims edges, and performs scalar-safe truncation
-/// reserving one slot for `'…'` when visible text exceeds `max_chars`.
-///
-/// **Never** pass the returned string to Docker/Podman CLI commands.
-pub(super) fn sanitize_container_display_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    let mut count = 0_usize;
-    let mut pending_space = false;
-    let mut truncated = false;
-
-    for ch in raw.chars() {
-        // Collapse whitespace BEFORE char::is_control() so CR/LF/TAB separate adjacent tokens.
-        if ch.is_whitespace() {
-            if !out.is_empty() {
-                pending_space = true;
-            }
-            continue;
-        }
-        if is_bidi_format_char(ch) || ch.is_control() {
-            continue;
-        }
-        let need = usize::from(pending_space) + 1;
-        if count.saturating_add(need) > max_chars {
-            truncated = true;
-            break;
-        }
-        if pending_space {
-            out.push(' ');
-            count += 1;
-            pending_space = false;
-        }
-        out.push(ch);
-        count += 1;
-    }
-
-    if truncated {
-        // Reserve one scalar slot for the trailing ellipsis so output never exceeds `max_chars`.
-        while count >= max_chars && out.pop().is_some() {
-            count -= 1;
-        }
-        while out.ends_with(' ') {
-            out.pop();
-        }
-        out.push('…');
-    }
-    out
-}
-
-/// Sanitize a container ID first, then slice up to 12 Unicode scalar values without ellipsis.
-pub(super) fn format_short_container_id(raw_id: &str) -> String {
-    let clean = sanitize_container_display_text(raw_id, MAX_CONTAINER_ID_RAW_CHARS);
-    let sliced = match clean.char_indices().nth(CONTAINER_SHORT_ID_CHARS) {
-        Some((idx, _)) => &clean[..idx],
-        None => clean.as_str(),
-    };
-    sliced.trim_end().to_string()
-}
-
 /// Sanitize a container display name strictly for UI rendering.
 pub(super) fn format_container_name(raw_name: &str) -> String {
-    sanitize_container_display_text(raw_name, MAX_CONTAINER_NAME_CHARS)
+    sanitize_single_line(raw_name, MAX_CONTAINER_NAME_CHARS)
 }
 
 /// Shared borrowed context passed to each container row builder without inflating parameter lists.
@@ -137,15 +58,15 @@ pub(super) fn format_container_meta(cont: &LiveContainerInfo) -> String {
     if !id.is_empty() {
         meta_parts.push(id);
     }
-    let image = sanitize_container_display_text(&cont.image, MAX_CONTAINER_IMAGE_CHARS);
+    let image = sanitize_single_line(&cont.image, MAX_CONTAINER_IMAGE_CHARS);
     if !image.is_empty() {
         meta_parts.push(image);
     }
-    let status = sanitize_container_display_text(&cont.status, MAX_CONTAINER_STATUS_CHARS);
+    let status = sanitize_single_line(&cont.status, MAX_CONTAINER_STATUS_CHARS);
     if !status.is_empty() {
         meta_parts.push(status);
     }
-    let ports = sanitize_container_display_text(&cont.ports, MAX_CONTAINER_PORTS_CHARS);
+    let ports = sanitize_single_line(&cont.ports, MAX_CONTAINER_PORTS_CHARS);
     if !ports.is_empty() {
         meta_parts.push(ports);
     }

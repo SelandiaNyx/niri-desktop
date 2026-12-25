@@ -190,10 +190,13 @@ pub(super) async fn supervise_studio_child(
                         kill_rx = None;
                     }
                     Ok(()) => {
-                        if pid > 0 {
-                            // SAFETY: `pid` is our live child process and has not been reaped yet.
+                        if let Ok(p) = libc::pid_t::try_from(pid)
+                            && p > 1
+                        {
+                            // SAFETY: `p` is our live child process (`> 1`, no `u32 -> i32` wrap)
+                            // and has not been reaped yet.
                             unsafe {
-                                let _ = libc::kill(pid as libc::pid_t, libc::SIGTERM);
+                                let _ = libc::kill(p, libc::SIGTERM);
                             }
                         }
                         let exited =
@@ -283,7 +286,7 @@ pub(in crate::backend) fn build_studio_launch_spec(
         target_args.push("--tab".to_string());
         target_args.push(t.as_slug().to_string());
     }
-    if let Some(cid) = card_id.filter(|c| is_valid_studio_card_id(c)) {
+    if let Some(cid) = card_id.filter(|c| is_valid_studio_card_id(c) && !c.starts_with('-')) {
         target_args.push("--card".to_string());
         target_args.push(cid.to_string());
     }

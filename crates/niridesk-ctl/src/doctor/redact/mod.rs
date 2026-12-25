@@ -4,7 +4,8 @@
 //!   - `mod.rs`: Public facade (`RedactionContext`, `redact_text`, `audit_no_pii_leaks`).
 //!   - `context.rs`: Trusted `getpwuid_r` host identity resolution (4 `// SAFETY:` proofs).
 //!   - `text_secrets.rs`: Home paths, usernames, hostnames, PEM private-key blocks, SSH key blobs,
-//!     HTTP headers, labeled secrets (tab & quoted-line aware), and known token prefixes.
+//!     HTTP headers, and labeled secrets (tab & quoted-line aware).
+//!   - `token_prefixes.rs`: Cloud/VCS/AI/chat token prefix scanner shared by redaction & auditing.
 //!   - `network_addrs.rs`: MAC, IPv4, and IPv6 scrubbers preserving PCI BDFs, USB VID:PIDs, clocks,
 //!     and Rust `a::b::c` paths.
 //!   - `tests.rs`: Focused unit tests for tab/quote/header secrets, extended prefixes, and IPv6.
@@ -15,6 +16,7 @@
 mod context;
 mod network_addrs;
 mod text_secrets;
+mod token_prefixes;
 
 #[cfg(test)]
 mod tests;
@@ -23,9 +25,9 @@ pub use self::context::RedactionContext;
 use self::network_addrs::{redact_ipv4_addresses, redact_ipv6_addresses, redact_mac_addresses};
 use self::text_secrets::{
     RedactValueSpan, SENSITIVE_HEADER_LABELS, has_pem_private_key_marker, redact_home_paths,
-    redact_known_token_prefixes, redact_labeled_values, redact_pem_private_keys, redact_ssh_keys,
-    replace_word_exact,
+    redact_labeled_values, redact_pem_private_keys, redact_ssh_keys, replace_word_exact,
 };
+use self::token_prefixes::{find_leaked_token_prefixes, redact_known_token_prefixes};
 
 /// Apply all zero-PII redaction passes to `raw`, returning `(sanitized_text, redaction_count)`.
 ///
@@ -114,20 +116,8 @@ pub fn audit_no_pii_leaks(text: &str, ctx: &RedactionContext) -> Result<(), Vec<
             leaks.push("raw username survived redaction".to_string());
         }
     }
-    for marker in [
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "ghr_",
-        "github_pat_",
-        "glpat-",
-        "xoxb-",
-        "xoxp-",
-    ] {
-        if text.contains(marker) {
-            leaks.push(format!("secret token prefix '{marker}' survived redaction"));
-        }
+    for marker in find_leaked_token_prefixes(text) {
+        leaks.push(format!("secret token prefix '{marker}' survived redaction"));
     }
     let (_, bearer_hits) = redact_labeled_values(
         text,

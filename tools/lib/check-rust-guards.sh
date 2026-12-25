@@ -175,15 +175,28 @@ check_rust_production_guards() {
 
     # Pre-filter candidate production files before running the full Rust lexical + #[cfg(test)]
     # parser in awk so normal --config runs finish in milliseconds with zero false positives.
+    # Also powers the bounded-I/O regression gate (forbidding unbounded `fs::read` /
+    # `fs::read_to_string` in non-test production code).
+    local bounded_io_count=0
+    local bio_file="" bio_rel=""
+    for bio_file in "${prod_rs[@]}"; do
+        bio_rel="${bio_file#"${root}/"}"
+        case "${bio_rel}" in
+            */lib_tests.rs|*/lib_tests/*|*/self_test/*|*/tests_*.rs|*_tests.rs) ;;
+            *) bounded_io_count=$((bounded_io_count + 1)) ;;
+        esac
+    done
+
     local candidate_rs=()
     local cand_file=""
     while IFS= read -r -d '' cand_file; do
         [[ -n "${cand_file}" ]] && candidate_rs+=("${cand_file}")
-    done < <({ printf '%s\0' "${prod_rs[@]}" | xargs -0 grep -lZE 'todo|unimplemented|pci-0000_00_02_0|pci-0000_03_00_0|0000:00:02\.0|0000:03:00\.0|/home/SelandiaNyx|"(DP-6|HDMI-A-1|eDP-1)"' 2>/dev/null || true; })
+    done < <({ printf '%s\0' "${prod_rs[@]}" | xargs -0 grep -lZE 'todo|unimplemented|pci-0000_00_02_0|pci-0000_03_00_0|0000:00:02\.0|0000:03:00\.0|/home/SelandiaNyx|"(DP-6|HDMI-A-1|eDP-1)"|(^|[^A-Za-z0-9_])(tokio::|std::)?fs::read(_to_string)?\(' 2>/dev/null || true; })
 
     local stub_hits=()
     local hardcode_hits=()
     local harness_notes=()
+    local unbounded_io_hits=()
     if (( ${#candidate_rs[@]} > 0 )) && command -v awk >/dev/null 2>&1; then
         local tag="" hit_file="" hit_line="" hit_text=""
         while IFS=$'\t' read -r tag hit_file hit_line hit_text; do
@@ -193,6 +206,7 @@ check_rust_production_guards() {
                 STUB) stub_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
                 HARDCODE) hardcode_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
                 HARNESS_NOTE) harness_notes+=("${rel_hit}:${hit_line}") ;;
+                UNBOUNDED_IO) unbounded_io_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
             esac
         done < <(LC_ALL=C awk '
             function reset_file_state() {
@@ -207,9 +221,11 @@ check_rust_production_guards() {
                 cfg_test_pending = 0
                 cfg_test_body = 0
                 cfg_test_depth = 0
+                skip_unbounded_io = 0
             }
             FNR == 1 {
                 reset_file_state()
+                skip_unbounded_io = (FILENAME ~ /(\/tests_[^\/]*\.rs|_tests\.rs|\/lib_tests\.rs)$|\/(lib_tests|self_test)\//)
             }
             {
                 s = $0
@@ -409,6 +425,10 @@ check_rust_production_guards() {
                 if (code_no_str ~ /(^|[^A-Za-z0-9_])(todo|unimplemented)[[:space:]]*![[:space:]]*([(\[{]|$)/) {
                     printf "STUB\t%s\t%d\t%s\n", FILENAME, FNR, $0
                 }
+                if (!skip_unbounded_io &&
+                    code_no_str ~ /(^|[^A-Za-z0-9_])(tokio::|std::)?fs::read(_to_string)?\(/) {
+                    printf "UNBOUNDED_IO\t%s\t%d\t%s\n", FILENAME, FNR, $0
+                }
                 if (code_with_str ~ /pci-0000_00_02_0|pci-0000_03_00_0|0000:00:02\.0|0000:03:00\.0|\/home\/SelandiaNyx|"(HDMI-A-1|eDP-1)"/) {
                     printf "HARDCODE\t%s\t%d\t%s\n", FILENAME, FNR, $0
                 } else if (code_with_str ~ /"DP-6"/) {
@@ -441,6 +461,19 @@ check_rust_production_guards() {
     fi
     if (( ${#harness_notes[@]} > 0 )); then
         printf '  [INFO] Non-blocking self-test harness connector literals pending neutralization: %s\n' "${harness_notes[*]}"
+    fi
+
+    # Bounded-I/O Permanent Regression Gate:
+    # Forbid unbounded `fs::read(` / `fs::read_to_string(` (incl. `std::` and `tokio::`) in non-test
+    # production code. Use bounded readers (`niridesk_sys::fs_safe::read_*_bounded*` or
+    # `File::open` + `Read::take(limit + 1)`) so huge or special files cannot exhaust memory.
+    if (( ${#unbounded_io_hits[@]} == 0 )); then
+        step_ok "Zero unbounded fs::read()/fs::read_to_string() calls in production Rust code (${bounded_io_count} files)"
+    else
+        local uio=""
+        for uio in "${unbounded_io_hits[@]}"; do
+            step_fail "Forbidden unbounded fs::read()/fs::read_to_string() in production Rust code: ${uio}"
+        done
     fi
 
     # Rule 5.1 Permanent Regression Gate:

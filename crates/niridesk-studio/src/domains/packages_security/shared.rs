@@ -361,7 +361,7 @@ pub(super) fn spawn_terminal_command_with_refresh(
         coord.toast(invalid_msg);
         return;
     };
-    if argv.is_empty() {
+    if argv.is_empty() || argv[0].is_empty() {
         return;
     }
 
@@ -392,10 +392,12 @@ pub(super) fn spawn_terminal_command_with_refresh(
                     .stderr(Stdio::null())
                     .spawn()
                     .map_err(|e| e.to_string())?;
-                std::thread::spawn(move || {
-                    let code = child.wait().ok().and_then(|s| s.code());
-                    let _ = tx.send(code);
-                });
+                let _ = std::thread::Builder::new()
+                    .name("niridesk-term-wait".to_string())
+                    .spawn(move || {
+                        let code = child.wait().ok().and_then(|s| s.code());
+                        let _ = tx.send(code);
+                    });
                 Ok::<(), String>(())
             })
             .await

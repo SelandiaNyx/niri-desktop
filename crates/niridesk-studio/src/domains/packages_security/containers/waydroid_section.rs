@@ -20,7 +20,11 @@ use crate::domains::{
 };
 use crate::runtime::StudioRuntime;
 
-use super::helpers::{filter_waydroid_apps, format_waydroid_count_badge};
+use super::helpers::{filter_waydroid_apps, format_waydroid_count_badge, sanitize_single_line};
+
+const MAX_WAYDROID_NAME_CHARS: usize = 128;
+const MAX_WAYDROID_PKG_CHARS: usize = 160;
+const MAX_WAYDROID_ERR_CHARS: usize = 240;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_render_waydroid_ui(
@@ -180,12 +184,15 @@ pub(super) fn build_render_waydroid_ui(
         let populate_wd_flow: Rc<dyn Fn()> = {
             let wd_inner = Rc::clone(&wd_ref);
             let q_inner = Rc::clone(&q_ref);
-            let flow_w = flow.clone();
+            let flow_w = flow.downgrade();
             let rt_w = rt_c.clone();
             let coord_w = coord_c.clone();
             let fb_icon = waydroid_fallback_icon.clone();
 
             Rc::new(move || {
+                let Some(flow_w) = flow_w.upgrade() else {
+                    return;
+                };
                 while let Some(c) = flow_w.first_child() {
                     flow_w.remove(&c);
                 }
@@ -220,16 +227,30 @@ pub(super) fn build_render_waydroid_ui(
                     col.add_css_class("nd-user-content");
                     col.set_hexpand(true);
 
-                    let n_lbl = gtk4::Label::new(Some(&app.name));
+                    let display_name = sanitize_single_line(&app.name, MAX_WAYDROID_NAME_CHARS);
+                    let display_pkg = sanitize_single_line(&app.package_name, MAX_WAYDROID_PKG_CHARS);
+                    let title_text = if display_name.is_empty() {
+                        display_pkg.as_str()
+                    } else {
+                        display_name.as_str()
+                    };
+
+                    let n_lbl = gtk4::Label::new(Some(title_text));
                     n_lbl.add_css_class("nd-row-title");
                     n_lbl.add_css_class("nd-user-content");
                     n_lbl.set_halign(gtk4::Align::Start);
+                    if !title_text.is_empty() {
+                        n_lbl.set_tooltip_text(Some(title_text));
+                    }
                     configure_ellipsize(&n_lbl, 24);
 
-                    let p_lbl = gtk4::Label::new(Some(&app.package_name));
+                    let p_lbl = gtk4::Label::new(Some(&display_pkg));
                     p_lbl.add_css_class("nd-caption");
                     p_lbl.add_css_class("nd-user-content");
                     p_lbl.set_halign(gtk4::Align::Start);
+                    if !display_pkg.is_empty() {
+                        p_lbl.set_tooltip_text(Some(&display_pkg));
+                    }
                     configure_ellipsize(&p_lbl, 30);
 
                     col.append(&n_lbl);
@@ -245,8 +266,9 @@ pub(super) fn build_render_waydroid_ui(
                             "Read-only preview",
                         )));
                     } else {
+                        // Keep raw package_name strictly for CLI launch; sanitize display text for toasts.
                         let pkg = app.package_name.clone();
-                        let name_done = app.name.clone();
+                        let name_done = title_text.to_string();
                         let rt_l = rt_w.clone();
                         let coord_l = coord_w.clone();
                         launch_btn.connect_clicked(move |btn| {
@@ -254,7 +276,7 @@ pub(super) fn build_render_waydroid_ui(
                                 return;
                             }
                             btn.set_sensitive(false);
-                            let btn_done = btn.clone();
+                            let btn_done = btn.downgrade();
                             let pkg_bg = pkg.clone();
                             let name_toast = name_done.clone();
                             let coord_done = coord_l.clone();
@@ -268,7 +290,9 @@ pub(super) fn build_render_waydroid_ui(
                                     .map_err(|e| SystemOpsError::CommandFailed(e.to_string()))?
                                 },
                                 move |res| {
-                                    btn_done.set_sensitive(true);
+                                    if let Some(b) = btn_done.upgrade() {
+                                        b.set_sensitive(true);
+                                    }
                                     match res {
                                         Ok(_) => {
                                             let msg = match loc {
@@ -282,12 +306,16 @@ pub(super) fn build_render_waydroid_ui(
                                             coord_done.toast(&msg);
                                         }
                                         Err(err) => {
+                                            let err_txt = sanitize_single_line(
+                                                &err.to_string(),
+                                                MAX_WAYDROID_ERR_CHARS,
+                                            );
                                             let msg = match loc {
                                                 UiLocale::ZhCn => {
-                                                    format!("启动失败：{err}")
+                                                    format!("启动失败：{err_txt}")
                                                 }
                                                 UiLocale::EnUs => {
-                                                    format!("Launch failed: {err}")
+                                                    format!("Launch failed: {err_txt}")
                                                 }
                                             };
                                             coord_done.toast(&msg);

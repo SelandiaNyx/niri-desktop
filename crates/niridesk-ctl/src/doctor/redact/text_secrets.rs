@@ -1,5 +1,5 @@
-//! Home-path, username/hostname word, PEM private-key block, SSH key blob, labeled header/secret
-//! (tab & quote-safe), and known token-prefix redaction passes for `doctor::redact`.
+//! Home-path, username/hostname word, PEM private-key block, SSH key blob, and labeled
+//! header/secret (tab & quote-safe) redaction passes for `doctor::redact`.
 
 pub(super) const SENSITIVE_HEADER_LABELS: &[&str] = &[
     "authorization:",
@@ -426,57 +426,6 @@ pub(super) fn redact_labeled_values(
             i = val_end;
         } else {
             i = val_start;
-        }
-    }
-    out.push_str(&text[last..]);
-    (out, count)
-}
-
-const KNOWN_SECRET_PREFIXES: &[&str] = &[
-    "ghp_",
-    "gho_",
-    "ghu_",
-    "ghs_",
-    "ghr_",
-    "github_pat_",
-    "glpat-",
-    "AKIA",
-    "sk-",
-    "AIza",
-    "xoxb-",
-    "xoxp-",
-];
-
-pub(super) fn redact_known_token_prefixes(text: &str) -> (String, usize) {
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut count = 0_usize;
-    let mut i = 0_usize;
-    let mut last = 0_usize;
-    while i < bytes.len() {
-        let matched = KNOWN_SECRET_PREFIXES.iter().copied().find(|pfx| {
-            text[i..].starts_with(pfx)
-                && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
-        });
-        let Some(pfx) = matched else {
-            let step = text[i..].chars().next().map_or(1, char::len_utf8);
-            i += step;
-            continue;
-        };
-        let tail_start = i + pfx.len();
-        let tail_len = bytes[tail_start..]
-            .iter()
-            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-            .count();
-        // Require a realistic token tail so ordinary words like `sk-x` don't trigger noise.
-        if tail_len >= 8 {
-            out.push_str(&text[last..i]);
-            out.push_str("<redacted-secret>");
-            count += 1;
-            last = tail_start + tail_len;
-            i = last;
-        } else {
-            i = tail_start;
         }
     }
     out.push_str(&text[last..]);

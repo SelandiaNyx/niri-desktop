@@ -242,7 +242,8 @@ fn is_fcitx5_daemon_proc(proc_pid_dir: &Path) -> bool {
     {
         return true;
     }
-    if let Ok(bytes) = fs::read(proc_pid_dir.join("cmdline"))
+    if let Ok(bytes) =
+        crate::fs_safe::read_bytes_bounded_strict(&proc_pid_dir.join("cmdline"), 64 * 1024, false)
         && let Some(first_nul) = bytes.split(|&b| b == 0).next()
         && let Ok(argv0) = std::str::from_utf8(first_nul)
     {

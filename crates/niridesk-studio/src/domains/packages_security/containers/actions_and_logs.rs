@@ -5,9 +5,8 @@
 //!   and defensive Bidi/ANSI/control sanitization for container names, IDs, errors, and log output.
 //! - **Explicitly does NOT touch**: Container list layout (`live_containers_card/`), daemon unit
 //!   controls (`virt_overview_card.rs`), or raw container IDs passed to CLI backend calls.
-//! - **Sanitizer note**: Reuses `niridesk_sys::sanitize_terminal_text` for ANSI CSI/OSC stripping;
-//!   `is_bidi_format_char` stays local because `live_containers_card/container_row.rs` is private
-//!   to `live_containers_card`.
+//! - **Sanitizer note**: Reuses `niridesk_sys::sanitize_terminal_text` for ANSI CSI/OSC stripping
+//!   and the shared single-line/Bidi/short-ID helpers hoisted into `super::helpers`.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -27,76 +26,14 @@ use crate::domains::{
 use crate::runtime::StudioRuntime;
 
 use super::helpers::{
-    CONTAINER_LOG_TAIL_LINES, WeakRefreshContainersSlot, WeakRenderContainersSlot,
+    CONTAINER_LOG_TAIL_LINES, MAX_CONTAINER_NAME_CHARS, WeakRefreshContainersSlot,
+    WeakRenderContainersSlot, format_short_container_id, is_bidi_format_char, sanitize_single_line,
 };
 
-const CONTAINER_SHORT_ID_CHARS: usize = 12;
-const MAX_CONTAINER_ID_RAW_CHARS: usize = 64;
-const MAX_CONTAINER_NAME_CHARS: usize = 128;
 const MAX_CONTAINER_ERR_CHARS: usize = 240;
 const MAX_LOG_LINE_CHARS: usize = 2_048;
 const MAX_LOG_DISPLAY_BYTES: usize = 64 * 1024;
 const MAX_RAW_LOG_SCAN_BYTES: usize = MAX_LOG_DISPLAY_BYTES * 4;
-
-const fn is_bidi_format_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
-    )
-}
-
-/// Strip ANSI escapes, Bidi controls, BOM, and C0/C1 controls for single-line UI display.
-fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let mut end = raw.len().min(MAX_LOG_DISPLAY_BYTES);
-    while end > 0 && !raw.is_char_boundary(end) {
-        end -= 1;
-    }
-    let no_ansi = sanitize_terminal_text(&raw[..end]);
-    let mut out = String::with_capacity(no_ansi.len().min(max_chars.saturating_mul(4)));
-    let (mut count, mut pending_space, mut truncated) = (0_usize, false, false);
-    for ch in no_ansi.chars() {
-        if ch.is_whitespace() {
-            pending_space |= !out.is_empty();
-            continue;
-        }
-        if is_bidi_format_char(ch) || ch.is_control() {
-            continue;
-        }
-        let need = usize::from(pending_space) + 1;
-        if count.saturating_add(need) > max_chars {
-            truncated = true;
-            break;
-        }
-        if pending_space {
-            out.push(' ');
-            count += 1;
-            pending_space = false;
-        }
-        out.push(ch);
-        count += 1;
-    }
-    if truncated {
-        while count >= max_chars && out.pop().is_some() {
-            count -= 1;
-        }
-        while out.ends_with(' ') {
-            out.pop();
-        }
-        out.push('…');
-    }
-    out
-}
-
-fn format_short_container_id(raw_id: &str) -> String {
-    let clean = sanitize_single_line(raw_id, MAX_CONTAINER_ID_RAW_CHARS);
-    match clean.char_indices().nth(CONTAINER_SHORT_ID_CHARS) {
-        Some((idx, _)) => clean[..idx].trim_end().to_string(),
-        None => clean.trim_end().to_string(),
-    }
-}
 
 fn format_container_display_label(cont: &LiveContainerInfo) -> String {
     let name = sanitize_single_line(&cont.name, MAX_CONTAINER_NAME_CHARS);

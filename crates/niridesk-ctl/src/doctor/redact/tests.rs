@@ -1,5 +1,5 @@
 //! Focused unit tests for `doctor::redact` edge cases (tabs, quoted headers, escaped quotes,
-//! extended secret prefixes, and Rust `::` paths).
+//! cloud/API/dev secret token prefixes, false-positive guards, and Rust `::` paths).
 
 use super::{RedactionContext, audit_no_pii_leaks, redact_text};
 
@@ -316,4 +316,97 @@ fn audit_no_pii_leaks_rejects_raw_pem_headers_and_ssh_blobs_fail_closed() {
             "audit rejected redacted output '{redacted}' for raw input: {raw}"
         );
     }
+}
+
+#[test]
+fn redact_and_audit_cloud_api_and_dev_token_prefixes_fail_closed() {
+    let ctx = RedactionContext {
+        username: None,
+        home_dir: None,
+        hostname: None,
+    };
+    let cases = [
+        // AWS access keys (`AKIA[0-9A-Z]{16}`, `ASIA[0-9A-Z]{16}`)
+        ("AKIA", "aws=AKIAIOSFODNN7EXAMPLE"),
+        ("ASIA", "aws_temp=\"ASIA0123456789ABCDEF\""),
+        // GitHub classic (`gh[pousr]_`) and fine-grained (`github_pat_`) tokens
+        ("ghp_", "ghp_0123456789abcdefghij"),
+        ("gho_", "gho_0123456789abcdefghij"),
+        ("ghu_", "ghu_0123456789abcdefghij"),
+        ("ghs_", "ghs_0123456789abcdefghij"),
+        ("ghr_", "ghr_0123456789abcdefghij"),
+        ("github_pat_", "github_pat_0123456789_ABCDEFGHIJ"),
+        // OpenAI / Anthropic keys (`sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}`)
+        ("sk-", "key=sk-0123456789abcdefghij"),
+        ("sk-proj-", "OPENAI=sk-proj-0123456789_abcdef-GHIJ"),
+        ("sk-ant-", "ANTHROPIC=sk-ant-api03-0123456789_abcdef"),
+        // Slack tokens (`xox[baprs]-[A-Za-z0-9-]{10,}`)
+        ("xoxb-", "xoxb-1234567890-abcdef"),
+        ("xoxa-", "xoxa-1234567890-abcdef"),
+        ("xoxp-", "xoxp-1234567890-abcdef"),
+        ("xoxr-", "xoxr-1234567890-abcdef"),
+        ("xoxs-", "xoxs-1234567890-abcdef"),
+        // Google API key (`AIza[0-9A-Za-z_-]{35}`)
+        ("AIza", "url=https://example.com/?k=AIza0123456789abcdefghijklmnopqrs-_0123."),
+        // GitLab PAT (`glpat-[A-Za-z0-9_-]{20,}`)
+        ("glpat-", "glpat-0123456789abcdef_GHIJ"),
+    ];
+    for (prefix, raw) in cases {
+        let err = audit_no_pii_leaks(raw, &ctx).unwrap_err();
+        assert!(
+            err.iter().any(|m| m.contains(prefix)),
+            "expected leak audit error mentioning '{prefix}' for '{raw}', got: {err:?}"
+        );
+        let (redacted, count) = redact_text(raw, &ctx);
+        assert_eq!(count, 1, "expected 1 redaction for '{raw}', got {count}: {redacted}");
+        assert!(
+            redacted.contains("<redacted-secret>"),
+            "missing redaction marker for '{raw}': {redacted}"
+        );
+        assert!(
+            audit_no_pii_leaks(&redacted, &ctx).is_ok(),
+            "audit rejected redacted '{redacted}' for '{raw}'"
+        );
+        let (rescan, rescan_count) = redact_text(&redacted, &ctx);
+        assert_eq!(rescan, redacted);
+        assert_eq!(rescan_count, 0, "redaction must be idempotent for '{raw}'");
+    }
+    // Verify trailing sentence period is preserved after Google API key.
+    let (google_red, _) = redact_text("key AIza0123456789abcdefghijklmnopqrs-_0123.", &ctx);
+    assert_eq!(google_red, "key <redacted-secret>.");
+    // Verify UTF-8 non-ASCII prefix boundary does not panic and still scrubs.
+    let (utf8_red, utf8_count) = redact_text("密钥ghp_0123456789abcdefghij", &ctx);
+    assert_eq!(utf8_count, 1);
+    assert_eq!(utf8_red, "密钥<redacted-secret>");
+    // Verify repeated tokens produce a single deduplicated audit entry for that prefix.
+    let dup = audit_no_pii_leaks("AKIA0123456789ABCDEF AKIAFEDCBA9876543210", &ctx).unwrap_err();
+    assert_eq!(dup.len(), 1, "expected deduplicated audit error, got: {dup:?}");
+}
+
+#[test]
+fn redact_and_audit_ignore_normal_logs_uuids_paths_and_short_prefixes() {
+    let ctx = RedactionContext {
+        username: None,
+        home_dir: None,
+        hostname: None,
+    };
+    let benign = "\
+2026-12-25T09:15:52Z niridesk-shell-compositor-service[1234]: frame rendered in 0.42ms
+uuid=550e8400-e29b-41d4-a716-446655440000
+path=/usr/lib/systemd/system/niridesk-shell.service
+hash=deadbeef0123456789abcdef01234567
+region=ASIA_PACIFIC_REGION_CONFIG asian_market_data=1
+short_aws=AKIA12345678 lower_aws=akia0123456789abcdef
+short_gh=ghp_short github_pat_123456789
+short_gl=glpat-short123
+short_sk=sk-short-word sk-proj-123456789012345 sk-ant-short123456
+hyphen_id=my-sk-configuration-manager-service
+short_slack=xoxb-short xoxs-12345
+short_gapi=AIzaTooShort1234567890
+docs: checking for prefix ghp_ and sk- markers
+";
+    let (redacted, count) = redact_text(benign, &ctx);
+    assert_eq!(count, 0, "unexpected false-positive redactions in:\n{redacted}");
+    assert_eq!(redacted, benign);
+    assert!(audit_no_pii_leaks(benign, &ctx).is_ok());
 }

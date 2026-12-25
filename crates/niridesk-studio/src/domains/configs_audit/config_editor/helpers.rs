@@ -3,14 +3,17 @@
 
 use std::cell::RefCell;
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::time::Duration;
 
 use gtk4::prelude::*;
 use libadwaita::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
+use niridesk_sys::polkit::{PkexecError, run_command_output_bounded_async};
 use niridesk_sys::{ConfigCategory, NiriAction, SystemOpsError};
+
+const FCITX_RELOAD_TIMEOUT: Duration = Duration::from_secs(3);
+const FCITX_MAX_OUTPUT_BYTES: usize = 64 * 1024;
 
 pub(in crate::domains::configs_audit) fn category_label(cat: ConfigCategory, loc: UiLocale) -> &'static str {
     match (cat, loc) {
@@ -150,18 +153,18 @@ pub(super) async fn try_live_reload(
         let Some(bin) = find_command_in_path("fcitx5-remote") else {
             return LiveReloadOutcome::MissingTool("fcitx5-remote");
         };
-        let res = tokio::time::timeout(
-            Duration::from_secs(3),
-            tokio::process::Command::new(bin)
-                .arg("-r")
-                .stdin(Stdio::null())
-                .kill_on_drop(true)
-                .output(),
+        let mut cmd = tokio::process::Command::new(bin);
+        cmd.arg("-r");
+        let res = run_command_output_bounded_async(
+            cmd,
+            FCITX_RELOAD_TIMEOUT,
+            FCITX_MAX_OUTPUT_BYTES,
+            "fcitx5-remote -r",
         )
         .await;
         return match res {
-            Ok(Ok(out)) if out.status.success() => LiveReloadOutcome::Succeeded,
-            Ok(Ok(out)) => {
+            Ok(out) if out.status.success() => LiveReloadOutcome::Succeeded,
+            Ok(out) => {
                 let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
                 let detail = if stderr.is_empty() {
                     format!("fcitx5-remote exited with {}", out.status)
@@ -170,8 +173,10 @@ pub(super) async fn try_live_reload(
                 };
                 LiveReloadOutcome::Failed(detail)
             }
-            Ok(Err(err)) => LiveReloadOutcome::Failed(err.to_string()),
-            Err(_) => LiveReloadOutcome::Failed("fcitx5-remote -r timed out".into()),
+            Err(PkexecError::TimedOut { .. }) => {
+                LiveReloadOutcome::Failed("fcitx5-remote -r timed out".into())
+            }
+            Err(err) => LiveReloadOutcome::Failed(err.to_string()),
         };
     }
 
