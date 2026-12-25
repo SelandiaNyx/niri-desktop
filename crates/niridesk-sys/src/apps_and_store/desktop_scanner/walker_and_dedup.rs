@@ -24,6 +24,9 @@ pub fn scan_desktop_apps() -> Vec<DesktopAppEntry> {
 /// ensuring `/bin/foo`, `/usr/bin/foo`, and `foo` resolve identically while never collapsing
 /// distinct binaries like `/usr/bin/firefox` vs. `/usr/bin/flatpak` or `/opt/a/run` vs. `/opt/b/run`.
 fn normalize_exec_bin(cmd: &str, search_path: Option<&str>) -> String {
+    if cmd.is_empty() || matches!(cmd, "." | "..") || cmd.contains('\0') {
+        return cmd.to_string();
+    }
     if cmd.contains('/') {
         let p = Path::new(cmd);
         if let Ok(canon) = fs::canonicalize(p) {
@@ -33,6 +36,10 @@ fn normalize_exec_bin(cmd: &str, search_path: Option<&str>) -> String {
     }
     if let Some(paths) = search_path {
         for dir in env::split_paths(paths) {
+            // Skip empty segments and relative PATH entries to avoid cwd/relative hijacking.
+            if dir.as_os_str().is_empty() || !dir.is_absolute() {
+                continue;
+            }
             let cand = dir.join(cmd);
             if is_executable_regular_file(&cand) {
                 let resolved = fs::canonicalize(&cand).unwrap_or(cand);

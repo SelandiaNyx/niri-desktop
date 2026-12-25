@@ -128,18 +128,24 @@ pub(super) fn safe_hit_rect(rect: HitRect) -> Option<HitRect> {
     }
 }
 
-/// Returns `true` for Unicode Bidi overrides, isolates, and directional marks that can spoof
-/// visual text ordering inside single-line greeter capsules.
+/// Returns `true` for invisible Unicode format/Bidi controls (`U+061C`, `U+200B..=U+200F`,
+/// `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`, `U+FEFF`) that can spoof visual text ordering
+/// inside single-line greeter capsules.
 #[inline]
-fn is_bidi_format_char(ch: char) -> bool {
+const fn is_bidi_format_char(ch: char) -> bool {
     matches!(
         ch,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
     )
 }
 
-/// Sanitize a single-line untrusted PAM visible prompt with whitespace-first Bidi/control
-/// filtering and strict `<= max_chars` length (reserving one slot for `'…'` on truncation).
+/// Sanitize a single-line untrusted PAM visible prompt with whitespace-first invisible format/Bidi
+/// and control filtering and strict `<= max_chars` length (reserving one slot for `'…'` on truncation).
 pub(super) fn sanitize_prompt_display(raw: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
@@ -190,7 +196,7 @@ pub(super) fn sanitize_prompt_display(raw: &str, max_chars: usize) -> String {
 
 /// Sanitize single-line visible user input while preserving normal internal `' '` spaces,
 /// normalizing `\r`/`\n`/`\t` and non-`' '` whitespace to `' '` BEFORE `is_control()`,
-/// stripping Bidi/control chars, and capping at `max_chars` without ellipsis mutation.
+/// stripping invisible format/Bidi and control chars, and capping at `max_chars` without ellipsis mutation.
 pub(super) fn sanitize_visible_input(raw: &str, max_chars: usize) -> String {
     let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
     let mut count = 0_usize;

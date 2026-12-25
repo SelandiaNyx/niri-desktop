@@ -80,13 +80,15 @@ pub(super) fn nvme_controller_from_block_name(name: &str) -> Option<String> {
     }
 }
 
-/// Return `true` for Unicode Bidi control/isolate marks and invisible zero-width format chars.
+/// Return `true` for Unicode Bidi control/isolate marks and invisible zero-width format chars
+/// (`U+061C`, `U+200B..=U+200F`, `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`, `U+FEFF`).
 fn is_bidi_or_format_char(c: char) -> bool {
     matches!(
         c,
         '\u{061C}'
             | '\u{200B}'..='\u{200F}'
             | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
             | '\u{2066}'..='\u{2069}'
             | '\u{FEFF}'
     )

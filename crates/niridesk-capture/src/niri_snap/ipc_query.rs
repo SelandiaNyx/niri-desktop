@@ -8,7 +8,8 @@
 //!   (prevents IPC frame and CLI flag injection; clap rejects `--` before subcommands).
 //! - Subprocess fallback uses `.process_group(0)` and an RAII [`ChildReapGuard`] so early returns
 //!   or timeouts kill the entire process group and never leave zombies or deadlocked pipe readers.
-//! - Diagnostic error strings are stripped of ANSI CSI, Bidi overrides, and control characters.
+//! - Diagnostic error strings are stripped of ANSI CSI, invisible/Bidi format chars, and control
+//!   characters.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -25,15 +26,22 @@ pub(super) const MAX_NIRI_JSON_BYTES: usize = 4 * 1024 * 1024;
 const CLI_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_IPC_ERROR_CHARS: usize = 256;
 
+/// Returns `true` for invisible Unicode format/Bidi scalars that can spoof terminal or UI text.
 const fn is_bidi_format_char(c: char) -> bool {
     matches!(
         c,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
     )
 }
 
-/// Strip ANSI CSI escapes, Unicode Bidi format chars, and control characters from single-line
-/// IPC/CLI diagnostic strings, collapsing whitespace runs and capping length to `max_chars`.
+/// Strip ANSI CSI escapes, invisible Unicode format/Bidi chars, and control characters from
+/// single-line IPC/CLI diagnostic strings, collapsing whitespace runs and capping length to
+/// `max_chars`.
 pub(super) fn sanitize_ipc_text(raw: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();

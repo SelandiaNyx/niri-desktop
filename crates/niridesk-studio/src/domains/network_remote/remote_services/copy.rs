@@ -2,8 +2,8 @@
 //! `network_remote::remote_services` (`"net-remote"`).
 //!
 //! - **Owns**: Tooltip, confirmation-dialog, and toast copy for `sshd.service` and
-//!   `tailscaled.service`; badge/subtitle state mapping; Unicode Bidi/control sanitization for
-//!   backend error strings surfaced in toast notifications.
+//!   `tailscaled.service`; badge/subtitle state mapping; Unicode invisible/Bidi and control
+//!   sanitization for backend error strings surfaced in toast notifications.
 //! - **Does NOT own**: GTK widgets (`rows.rs`, `actions.rs`), async probing (`mod.rs`), or
 //!   systemd/Polkit mutations (`niridesk-sys`).
 //! - **Safety & invariants**: Pure functions only (zero GTK init, zero `unsafe`, zero panicking
@@ -19,15 +19,18 @@ use crate::domains::BadgeKind;
 /// Max visible Unicode scalar values for sanitized backend error messages in toasts.
 pub(super) const REMOTE_ERROR_MAX_CHARS: usize = 240;
 
-/// Returns `true` for Unicode Bidi overrides, isolates, and marks that can spoof visual order
-/// inside GTK toast notifications or labels.
+/// Returns `true` for Unicode invisible/Bidi format controls (ALM, ZWSP/ZWNJ/ZWJ/LRM/RLM,
+/// embeddings/overrides, Word Joiner, isolates, and BOM) that can spoof visual order inside GTK
+/// toast notifications or labels.
 const fn is_bidi_format_char(c: char) -> bool {
     matches!(
         c,
-        '\u{202A}'..='\u{202E}'
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
             | '\u{2066}'..='\u{2069}'
-            | '\u{200E}'..='\u{200F}'
-            | '\u{061C}'
+            | '\u{FEFF}'
     )
 }
 
@@ -35,8 +38,9 @@ const fn is_bidi_format_char(c: char) -> bool {
 ///
 /// - Collapses `\r`, `\n`, `\t`, and non-control whitespace runs into a single ASCII space
 ///   before checking `char::is_control()`.
-/// - Strips Unicode Bidi format controls (`U+202A..=U+202E`, `U+2066..=U+2069`,
-///   `U+200E..=U+200F`, `U+061C`) and remaining C0/C1 control characters.
+/// - Strips Unicode invisible/Bidi format controls (`U+061C`, `U+200B..=U+200F`,
+///   `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`, `U+FEFF`) and remaining C0/C1 control
+///   characters.
 /// - Trims leading/trailing spaces and caps length to `max_chars` scalar values with `'…'`.
 pub(super) fn sanitize_remote_error(raw: &str, max_chars: usize) -> String {
     if max_chars == 0 {

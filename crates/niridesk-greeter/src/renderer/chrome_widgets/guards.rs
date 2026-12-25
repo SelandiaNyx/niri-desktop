@@ -7,7 +7,8 @@
 //! - **Does NOT own**: Drawing primitives or localized copy.
 //! - **Why this matters**: In Rust, `f64::NAN.clamp(lo, hi)` returns `NaN`, and feeding `NaN` or
 //!   `±inf` into Cairo/Pango poisons the graphics context or produces wildly overflowing `i32`
-//!   widths. Likewise, Unicode Bidi overrides (`U+202E`, isolates) or control bytes in user/session
+//!   widths. Likewise, invisible Unicode format/Bidi controls (`U+061C`, `U+200B..=U+200F`,
+//!   `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`, `U+FEFF`) or control bytes in user/session
 //!   or PAM strings can spoof displayed text or inject line breaks inside single-line pills.
 
 use super::super::types_copy::HitRect;
@@ -109,17 +110,23 @@ pub(super) fn safe_hit_rect(rect: HitRect) -> Option<HitRect> {
     }
 }
 
-/// Return `true` for Unicode Bidi formatting controls capable of visual spoofing.
+/// Returns `true` for invisible Unicode format/Bidi controls (`U+061C`, `U+200B..=U+200F`,
+/// `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`, `U+FEFF`) capable of visual spoofing.
 #[inline]
-pub(super) fn is_bidi_control(c: char) -> bool {
+pub(super) const fn is_bidi_format_char(c: char) -> bool {
     matches!(
         c,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
     )
 }
 
 /// Sanitize untrusted single-line display text (user/session/layout strings):
-/// 1. Drop Unicode Bidi override/isolate/mark codepoints.
+/// 1. Drop invisible Unicode format/Bidi override/isolate/mark codepoints.
 /// 2. Collapse whitespace runs (`is_whitespace()`, including `\t`/`\n`/`\r`) into a single `' '`
 ///    **before** checking `is_control()`, so line breaks/tabs separate tokens while non-whitespace
 ///    controls (`\0`, `\x07`, `\x1b`, `\x7f`, C1) are removed without adding spurious spaces.
@@ -133,7 +140,7 @@ pub(in crate::renderer) fn sanitize_display_text(raw: &str, max_chars: usize) ->
     let mut out = String::with_capacity(raw.len());
     let mut prev_space = true;
     for c in raw.chars() {
-        if is_bidi_control(c) {
+        if is_bidi_format_char(c) {
             continue;
         }
         if c.is_whitespace() {
@@ -167,12 +174,13 @@ pub(in crate::renderer) fn sanitize_display_text(raw: &str, max_chars: usize) ->
     truncated
 }
 
-/// Strip Unicode Bidi and non-space control characters while preserving intentional multi-space
-/// visual separators in static localized UI strings (e.g., `"   ·   "` or `"⇪  "`).
+/// Strip invisible Unicode format/Bidi and non-space control characters while preserving
+/// intentional multi-space visual separators in static localized UI strings (e.g., `"   ·   "`
+/// or `"⇪  "`).
 pub(super) fn sanitize_preserving_spacing(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for c in raw.chars() {
-        if is_bidi_control(c) {
+        if is_bidi_format_char(c) {
             continue;
         }
         if c != ' ' && c.is_whitespace() {

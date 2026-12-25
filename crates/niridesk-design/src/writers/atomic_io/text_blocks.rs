@@ -57,7 +57,12 @@ pub(crate) fn sanitize_comment_token(raw: &str) -> String {
         .collect()
 }
 
-/// Escape `raw` for double-quoted Lua string literals (`niridesk_palette.lua`).
+/// Escape `raw` for double-quoted Lua string literals (`niridesk_palette.lua`) while stripping
+/// Unicode C1 control (`U+0080..=U+009F`) and invisible/Bidi formatting chars.
+///
+/// C0 controls (`U+0000..=U+001F`) and DEL (`U+007F`) use fixed 3-digit Lua decimal escapes
+/// (`\ddd`) so existing callers stay lossless even before ASCII digits; C1 controls are stripped
+/// instead of emitted as raw Latin-1 byte escapes that would produce invalid UTF-8.
 pub(crate) fn escape_lua_string(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -70,6 +75,7 @@ pub(crate) fn escape_lua_string(raw: &str) -> String {
             c if (c as u32) < 0x20 || c as u32 == 0x7f => {
                 out.push_str(&format!("\\{:03}", c as u32));
             }
+            c if c.is_control() || is_bidi_format_char(c) => {}
             c => out.push(c),
         }
     }
@@ -119,5 +125,30 @@ pub(crate) fn upsert_managed_block(existing: Option<&str>, managed_block: &str) 
         managed_block.to_string()
     } else {
         format!("{managed_block}\n{remainder}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::escape_lua_string;
+
+    #[test]
+    fn escape_lua_string_escapes_c0_del_and_strips_c1_and_bidi_chars() {
+        assert_eq!(
+            escape_lua_string("a\"b\\c\n\r\t\x00\x07\x7f1"),
+            r#"a\"b\\c\n\r\t\000\007\1271"#
+        );
+        let dirty = concat!(
+            "ok",
+            "\u{0080}\u{0085}\u{009B}\u{009F}",
+            "\u{061C}",
+            "\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}",
+            "\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}",
+            "\u{2060}",
+            "\u{2066}\u{2067}\u{2068}\u{2069}",
+            "\u{FEFF}",
+            "主题",
+        );
+        assert_eq!(escape_lua_string(dirty), "ok主题");
     }
 }

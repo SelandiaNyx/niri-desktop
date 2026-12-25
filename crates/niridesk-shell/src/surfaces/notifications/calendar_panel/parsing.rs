@@ -15,10 +15,18 @@ pub(crate) fn format_ymd(year: i32, month: i32, day: u8) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-fn is_bidi_control(c: char) -> bool {
+/// Return `true` for Unicode Bidi override/isolate/mark controls (`U+061C`, `U+200E..=U+200F`,
+/// `U+202A..=U+202E`, `U+2066..=U+2069`), zero-width format chars (`U+200B..=U+200D`, `U+2060`),
+/// and BOM/ZWNBSP (`U+FEFF`).
+const fn is_bidi_control(c: char) -> bool {
     matches!(
         c,
-        '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
     )
 }
 

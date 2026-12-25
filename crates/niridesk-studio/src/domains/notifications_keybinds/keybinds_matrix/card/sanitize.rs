@@ -1,9 +1,9 @@
 //! Display-only Bidi/control sanitization and localized error/warning formatters for
 //! `"keybinds-table"` save feedback.
 //!
-//! - **What this file owns**: Stripping Unicode Bidi controls and C0/C1 control characters from
-//!   untrusted backend/IPC error strings before displaying them in GTK labels or toasts, plus
-//!   formatting validated-save warning/error messages.
+//! - **What this file owns**: Stripping Unicode invisible/Bidi format controls and C0/C1 control
+//!   characters from untrusted backend/IPC error strings before displaying them in GTK labels or
+//!   toasts, plus formatting validated-save warning/error messages.
 //! - **Explicitly does NOT touch**: Raw keybind chords, command argv, or titles sent to KDL
 //!   validation/persistence (`validate_custom_keybind_chord`, `split_command_args`, and
 //!   `save_custom_keybinds_validated` always receive raw inputs untouched).
@@ -15,15 +15,18 @@ use niridesk_ipc::UiLocale;
 /// Maximum displayed character count (including trailing `'…'`) for backend error details.
 pub(super) const KEYBIND_ERROR_MAX_CHARS: usize = 240;
 
-/// Returns `true` for Unicode Bidi overrides, isolates, and marks that can spoof visual order
-/// inside GTK labels, tooltips, or toast notifications.
+/// Returns `true` for Unicode invisible/Bidi format controls (ALM, ZWSP/ZWNJ/ZWJ/LRM/RLM,
+/// embeddings/overrides, Word Joiner, isolates, and BOM) that can spoof visual order inside GTK
+/// labels, tooltips, or toast notifications.
 const fn is_bidi_format_char(c: char) -> bool {
     matches!(
         c,
-        '\u{202A}'..='\u{202E}'
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
             | '\u{2066}'..='\u{2069}'
-            | '\u{200E}'..='\u{200F}'
-            | '\u{061C}'
+            | '\u{FEFF}'
     )
 }
 
@@ -32,8 +35,10 @@ const fn is_bidi_format_char(c: char) -> bool {
 ///
 /// Ordering matters: `\r`, `\n`, `\t`, and non-control Unicode whitespace are collapsed into a
 /// single ASCII space **before** `char::is_control()` drops remaining C0/C1 control characters
-/// (otherwise newlines/tabs would vanish and glue adjacent tokens together). Any trailing space
-/// immediately preceding `'…'` is trimmed on truncation.
+/// (otherwise newlines/tabs would vanish and glue adjacent tokens together). Invisible/Bidi format
+/// controls (`U+061C`, `U+200B..=U+200F`, `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`,
+/// `U+FEFF`) are stripped as well, and any trailing space immediately preceding `'…'` is trimmed
+/// on truncation.
 pub(super) fn sanitize_keybind_display_text(raw: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();

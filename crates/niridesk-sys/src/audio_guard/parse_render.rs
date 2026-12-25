@@ -1,4 +1,4 @@
-//! `pw-dump` / `pw-top` parsers, Bidi/control sanitization, and SPA-JSON config renderers.
+//! `pw-dump` / `pw-top` parsers, Bidi/invisible-format/control sanitization, and SPA-JSON config renderers.
 
 use std::collections::HashMap;
 
@@ -6,11 +6,18 @@ use serde_json::Value;
 
 use super::{UsbAudioSinkGuardInfo, compute_usb_headroom_for_rate};
 
+/// Return `true` for control chars, Unicode Bidi control/isolate marks, and invisible zero-width
+/// format chars (`U+061C`, `U+200B..=U+200F`, `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`, `U+FEFF`).
 fn is_bidi_or_control(ch: char) -> bool {
     ch.is_control()
         || matches!(
             ch,
-            '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
         )
 }
 

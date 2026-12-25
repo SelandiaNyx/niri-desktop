@@ -28,15 +28,22 @@ pub const X11_SESSIONS_DIR: &str = "/usr/share/xsessions";
 /// Check if an executable referenced by `TryExec=` exists and has execute permissions.
 pub fn executable_exists(program: &str) -> bool {
     let trimmed = program.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.contains('\0') {
         return false;
     }
     let path = Path::new(trimmed);
-    if path.components().count() > 1 {
+    if trimmed.contains('/') {
         return is_executable_file(path);
+    }
+    if matches!(trimmed, "." | "..") {
+        return false;
     }
     if let Some(paths) = env::var_os("PATH") {
         for dir in env::split_paths(&paths) {
+            // Skip empty segments and relative PATH entries to avoid cwd/relative hijacking.
+            if dir.as_os_str().is_empty() || !dir.is_absolute() {
+                continue;
+            }
             if is_executable_file(&dir.join(trimmed)) {
                 return true;
             }

@@ -1,5 +1,6 @@
-//! Privacy-safe MPRIS metadata snapshot normalization (with Unicode Bidi override/isolate
-//! stripping), `NIRIDESK_LOCK_HIDE_MEDIA` env parsing, and shared Cairo hit-box geometry.
+//! Privacy-safe MPRIS metadata snapshot normalization (with invisible Unicode format/Bidi
+//! override/isolate stripping), `NIRIDESK_LOCK_HIDE_MEDIA` env parsing, and shared Cairo hit-box
+//! geometry.
 
 use std::env;
 
@@ -83,14 +84,23 @@ impl NowPlayingSnapshot {
     }
 }
 
-fn is_bidi_control(c: char) -> bool {
+/// Returns `true` for invisible Unicode format/Bidi controls (`U+061C`, `U+200B..=U+200F`,
+/// `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`, `U+FEFF`) capable of spoofing displayed
+/// metadata. Strips `U+200D` (ZWJ) for full workspace-canonical parity; no caller/test relies on
+/// preserving emoji ZWJ sequences.
+const fn is_bidi_format_char(c: char) -> bool {
     matches!(
         c,
-        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}'
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
     )
 }
 
-/// Strip Unicode Bidi override/isolate codepoints and control characters, collapse whitespace,
+/// Strip invisible Unicode format/Bidi codepoints and control characters, collapse whitespace,
 /// and truncate to `max_chars` with `"…"`.
 pub fn sanitize_and_truncate(raw: &str, max_chars: usize) -> String {
     if max_chars == 0 {
@@ -98,7 +108,7 @@ pub fn sanitize_and_truncate(raw: &str, max_chars: usize) -> String {
     }
     let cleaned: String = raw
         .chars()
-        .filter(|&c| !is_bidi_control(c))
+        .filter(|&c| !is_bidi_format_char(c))
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect::<String>()
         .split_whitespace()
