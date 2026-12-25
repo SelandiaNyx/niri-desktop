@@ -13,7 +13,17 @@
 //!     single-language audits pass cleanly across both `ZhCn` and `EnUs`.
 
 use std::fs;
+use std::io::Read;
+use std::path::Path;
 use std::rc::Rc;
+
+/// Read a `/proc/*` virtual file with an explicit byte ceiling (no `O_NOFOLLOW` on procfs).
+fn read_proc_bounded(path: &str, max_bytes: u64) -> Option<String> {
+    let file = fs::File::open(path).ok()?;
+    let mut buf = String::new();
+    file.take(max_bytes).read_to_string(&mut buf).ok()?;
+    Some(buf)
+}
 use std::time::Duration;
 
 use gtk4::prelude::*;
@@ -183,12 +193,15 @@ pub(super) fn build_step_readiness(
         cell
     };
 
-    let os_name = fs::read_to_string("/etc/os-release")
-        .ok()
-        .and_then(|raw| parse_os_release_pretty_name(&raw))
-        .unwrap_or_else(|| "Arch Linux".to_string());
-    let cpu_name = fs::read_to_string("/proc/cpuinfo")
-        .ok()
+    let os_name = niridesk_sys::fs_safe::read_string_bounded_strict(
+        Path::new("/etc/os-release"),
+        64 * 1024,
+        false,
+    )
+    .ok()
+    .and_then(|raw| parse_os_release_pretty_name(&raw))
+    .unwrap_or_else(|| "Arch Linux".to_string());
+    let cpu_name = read_proc_bounded("/proc/cpuinfo", 256 * 1024)
         .and_then(|raw| parse_cpuinfo_model(&raw))
         .unwrap_or_else(|| tr(loc, "未知处理器", "Unknown CPU").to_string());
     let gpu_infos: Vec<_> = initial

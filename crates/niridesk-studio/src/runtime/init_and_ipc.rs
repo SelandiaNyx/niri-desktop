@@ -188,18 +188,33 @@ pub(super) fn resolve_xdg_theme_targets() -> Option<ThemeTargetPaths> {
     }
 }
 
+fn build_studio_tokio_runtime() -> Arc<tokio::runtime::Runtime> {
+    if let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(3)
+        .enable_all()
+        .thread_name("niridesk-studio-io")
+        .build()
+    {
+        return Arc::new(rt);
+    }
+    eprintln!("niridesk-studio: multi-thread tokio runtime unavailable; falling back to current-thread");
+    match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => Arc::new(rt),
+        Err(err) => {
+            eprintln!("niridesk-studio: fatal tokio runtime initialization error: {err}");
+            std::process::exit(1);
+        }
+    }
+}
+
 impl StudioRuntime {
     /// Non-blocking `<10ms` initialization for instant single-press `<60ms` window presentation!
     /// Performs zero subprocess invocations and zero network/D-Bus awaits on the UI thread.
     pub fn initialize_fast(read_only_mode: bool) -> (Self, StudioInitialData) {
-        let tokio_rt = Arc::new(
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(3)
-                .enable_all()
-                .thread_name("niridesk-studio-io")
-                .build()
-                .expect("build tokio runtime for niridesk-studio"),
-        );
+        let tokio_rt = build_studio_tokio_runtime();
 
         let state_dir = state_root_dir();
         let user_state = load_user_desktop_state();

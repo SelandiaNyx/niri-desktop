@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 use std::ffi::CStr;
-use std::fs;
+use std::path::Path;
 use std::sync::{Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -40,12 +40,21 @@ pub struct LoginUser {
 /// `systemd-homed`, SSSD, and LDAP) respecting `/etc/login.defs` UID bounds, then select the initial
 /// user index. Falls back to pure username-input mode (`DEFAULT_GREETER_USER = ""`) if none exist.
 pub fn discover_login_users(preferred_user: Option<&str>) -> (Vec<LoginUser>, usize) {
-    let uid_range = fs::read_to_string("/etc/login.defs")
-        .ok()
-        .map(|s| parse_login_defs_uid_range(&s))
-        .unwrap_or((DEFAULT_UID_MIN, DEFAULT_UID_MAX));
+    let uid_range = niridesk_sys::fs_safe::read_string_bounded_strict(
+        Path::new("/etc/login.defs"),
+        512 * 1024,
+        false,
+    )
+    .ok()
+    .map(|s| parse_login_defs_uid_range(&s))
+    .unwrap_or((DEFAULT_UID_MIN, DEFAULT_UID_MAX));
 
-    let mut combined = fs::read_to_string("/etc/passwd").unwrap_or_default();
+    let mut combined = niridesk_sys::fs_safe::read_string_bounded_strict(
+        Path::new("/etc/passwd"),
+        512 * 1024,
+        false,
+    )
+    .unwrap_or_default();
     if let Some(nss_out) = run_getent_passwd_bounded(GETENT_TIMEOUT, GETENT_MAX_BYTES) {
         if !combined.is_empty() && !combined.ends_with('\n') {
             combined.push('\n');

@@ -1,8 +1,10 @@
 //! Unit tests for `omniray_dev::sysadmin_tools` century leap cron, Bidi labels, and errno aliases.
 
 use super::cron::eval_cron_at;
+use super::ports_and_display::{eval_display_aspect, eval_port_lookup};
 use super::tables::eval_linux_errno;
 use super::unicode_utf8::eval_unicode_char;
+use crate::apps_and_store::omniray_dev::try_eval_dev_tool;
 use crate::apps_and_store::omniray_eval::days_from_civil;
 
 #[test]
@@ -33,4 +35,65 @@ fn unicode_inspector_labels_bidi_safely_and_errno_resolves_aliases() {
     assert_eq!(ewould.primary_output, "EAGAIN (11)");
     let enotsup = eval_linux_errno("ENOTSUP").expect("ENOTSUP alias");
     assert_eq!(enotsup.primary_output, "EOPNOTSUPP (95)");
+}
+
+#[test]
+fn port_lookup_covers_forward_reverse_iana_bands_and_anti_hijack() {
+    let pg = eval_port_lookup("5432").expect("postgres port");
+    assert_eq!(pg.primary_output, "5432/TCP · PostgreSQL");
+    assert!(pg.subtitle.contains("Registered"));
+
+    let wg = eval_port_lookup("51820").expect("wireguard port");
+    assert_eq!(wg.primary_output, "51820/UDP · WireGuard");
+    assert!(wg.subtitle.contains("Dynamic / Ephemeral"));
+
+    let cups = eval_port_lookup("631").expect("cups port");
+    assert_eq!(cups.primary_output, "631/TCP · CUPS IPP");
+    assert!(cups.subtitle.contains("Well-Known (System)"));
+
+    let unlisted = eval_port_lookup("55000").expect("unlisted ephemeral port");
+    assert_eq!(unlisted.primary_output, "Port 55000");
+    assert!(unlisted.subtitle.contains("Dynamic / Ephemeral"));
+
+    assert!(eval_port_lookup("0").is_none());
+    assert!(eval_port_lookup("70000").is_none());
+    assert!(eval_port_lookup("s").is_none());
+
+    assert_eq!(
+        eval_port_lookup("postgres").expect("reverse postgres").primary_output,
+        "5432/TCP · PostgreSQL"
+    );
+    assert_eq!(
+        eval_port_lookup("wireguard").expect("reverse wireguard").primary_output,
+        "51820/UDP · WireGuard"
+    );
+    assert_eq!(
+        eval_port_lookup("cups").expect("reverse cups").primary_output,
+        "631/TCP · CUPS IPP"
+    );
+
+    // Anti-hijack: bare commands without arguments must not intercept desktop app search.
+    assert!(try_eval_dev_tool("port").is_none());
+    assert!(try_eval_dev_tool("ports").is_none());
+    assert!(try_eval_dev_tool("aspect").is_none());
+    assert!(try_eval_dev_tool("res").is_none());
+}
+
+#[test]
+fn display_aspect_computes_gcd_megapixels_and_wayland_scales() {
+    let uhd = eval_display_aspect("3840x2160").expect("4k uhd");
+    assert_eq!(uhd.primary_output, "16:9 · 8.29 MP (4K UHD)");
+    assert!(uhd.subtitle.contains("1.25× 3072×1728"));
+    assert!(uhd.subtitle.contains("1.5× 2560×1440"));
+    assert!(uhd.subtitle.contains("2× 1920×1080"));
+
+    let uw = try_eval_dev_tool("res 3440×1440").expect("uwqhd");
+    assert_eq!(uw.primary_output, "43:18 · 4.95 MP (UWQHD)");
+
+    let wqxga = eval_display_aspect("2560 x 1600").expect("wqxga");
+    assert_eq!(wqxga.primary_output, "16:10 · 4.10 MP (WQXGA)");
+
+    assert!(eval_display_aspect("0x1080").is_none());
+    assert!(eval_display_aspect("99999x1080").is_none());
+    assert!(eval_display_aspect("1920x1080px").is_none());
 }

@@ -5,14 +5,15 @@
 //!     - `core_tools`: POSIX `chmod`, IPv4 CIDR subnetting, Base64, RFC 3986 URL encode/decode,
 //!       SHA-256 digest (`ring`), and CSPRNG UUID v4.
 //!     - `sysadmin_tools`: 5-field Vixie Cron humanizer & next-fire calculator, RFC 9110 / WebDAV /
-//!       proxy HTTP status lookup, Linux x86_64 `errno` & signal tables, and Unicode / UTF-8 byte
-//!       inspectors.
+//!       proxy HTTP status lookup, Linux x86_64 `errno` & signal tables, Unicode / UTF-8 byte
+//!       inspectors, common TCP/UDP port lookup, and display aspect/scaling calculator.
 //! - **Explicitly does NOT own**: Math/unit/timestamp evaluation (`omniray_eval/`), CSS color
 //!   parsing (`omniray_colors.rs`), or GTK4 launcher rendering (`niridesk-shell`).
 //! - **Safety & anti-hijack invariants**:
 //!   - Zero network calls, zero subprocess spawns, zero new Cargo crates.
 //!   - Every new sysadmin command requires `<cmd> <non-empty arg>` so bare words (`"http"`,
-//!     `"cron"`, `"signal"`, `"sig"`, `"errno"`, `"char"`, `"utf8"`) never hijack desktop app search.
+//!     `"cron"`, `"signal"`, `"sig"`, `"errno"`, `"char"`, `"utf8"`, `"port"`, `"ports"`,
+//!     `"aspect"`, `"res"`) never hijack desktop app search.
 //!   - Bounded input sizes (`MAX_DEV_INPUT_BYTES = 4096`) and strict non-panicking parsing.
 
 mod core_tools;
@@ -54,6 +55,8 @@ pub fn try_eval_dev_tool(trimmed: &str) -> Option<OmniEvalResult> {
             "sig" | "signal" => return sysadmin_tools::eval_linux_signal(arg.trim()),
             "char" | "unicode" => return sysadmin_tools::eval_unicode_char(arg),
             "utf8" => return sysadmin_tools::eval_utf8_bytes(arg),
+            "port" | "ports" => return sysadmin_tools::eval_port_lookup(arg.trim()),
+            "aspect" | "res" => return sysadmin_tools::eval_display_aspect(arg.trim()),
             _ => {}
         }
     }
