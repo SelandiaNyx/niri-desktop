@@ -7,8 +7,12 @@
 //!
 //! What this file does NOT own: DRM discovery or `ffmpeg` CLI generation (`discovery_and_args.rs`).
 
+use std::env;
+use std::fs;
 use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -17,6 +21,25 @@ use crate::error::CaptureError;
 
 pub(in crate::recorder) const MAX_FFMPEG_STDERR_BYTES: usize = 64 * 1024;
 const MAX_FFMPEG_PROBE_STDOUT_BYTES: usize = 2 * 1024 * 1024;
+
+/// Resolve a bare executable strictly within absolute, non-empty `$PATH` segments so subprocess
+/// launches never consult CWD or rely on the parent's `PATH` after `env_clear()`.
+pub(super) fn resolve_bin_in_abs_path(bin: &str) -> Option<PathBuf> {
+    if bin.is_empty() || bin == "." || bin == ".." || bin.contains('/') || bin.contains('\0') {
+        return None;
+    }
+    let path_var = env::var_os("PATH")?;
+    env::split_paths(&path_var).find_map(|dir| {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            return None;
+        }
+        let candidate = dir.join(bin);
+        fs::metadata(&candidate)
+            .ok()
+            .filter(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+            .map(|_| candidate)
+    })
+}
 
 /// Drain `reader` completely to EOF so a child process never blocks on a full OS pipe buffer,
 /// while retaining at most the trailing `max_bytes` bytes in memory.
@@ -107,11 +130,15 @@ pub(in crate::recorder) fn wait_child_bounded(
     }
 }
 
-/// Query installed `ffmpeg` encoders via `ffmpeg -hide_banner -encoders` with bounded pipes
-/// and timeout.
+/// Query installed `ffmpeg` encoders via `ffmpeg -hide_banner -encoders` with a cleared
+/// environment, absolute binary resolution, bounded pipes, and timeout.
 pub fn probe_ffmpeg_encoders() -> Result<String, CaptureError> {
-    let mut child = Command::new("ffmpeg")
+    let ffmpeg_bin =
+        resolve_bin_in_abs_path("ffmpeg").ok_or_else(|| CaptureError::MissingTool("ffmpeg".into()))?;
+    let mut child = Command::new(&ffmpeg_bin)
         .args(["-hide_banner", "-encoders"])
+        .env_clear()
+        .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

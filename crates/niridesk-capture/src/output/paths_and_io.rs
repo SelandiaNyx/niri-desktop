@@ -27,8 +27,14 @@ static ATOMIC_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Resolve the absolute path of an executable in `$PATH`, returning `None` if missing.
 pub fn find_command_in_path(bin: &str) -> Option<PathBuf> {
+    if bin.is_empty() || bin == "." || bin == ".." || bin.contains(['/', '\0']) {
+        return None;
+    }
     let path_var = env::var_os("PATH")?;
     env::split_paths(&path_var).find_map(|dir| {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            return None;
+        }
         let p = dir.join(bin);
         fs::metadata(&p)
             .ok()

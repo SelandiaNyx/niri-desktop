@@ -22,8 +22,14 @@ pub(in crate::audio_profiles) fn command_exists_in_path(
     bin: &str,
     path_var: Option<&OsStr>,
 ) -> Option<PathBuf> {
+    if bin.is_empty() || bin == "." || bin == ".." || bin.contains('/') || bin.contains('\0') {
+        return None;
+    }
     let pv = path_var?;
     for dir in env::split_paths(pv) {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            continue;
+        }
         let candidate = dir.join(bin);
         if candidate
             .metadata()

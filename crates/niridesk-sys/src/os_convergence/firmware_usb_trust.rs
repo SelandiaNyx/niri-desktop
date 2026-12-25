@@ -121,7 +121,8 @@ pub async fn probe_fwupd_status() -> FwupdStatus {
 /// Trigger `fwupdmgr refresh --force` via Polkit when `fwupdmgr` is installed.
 pub fn refresh_fwupd_metadata_via_polkit() -> Result<(), SystemOpsError> {
     let has_fwupdmgr = std::env::var_os("PATH").is_some_and(|paths| {
-        std::env::split_paths(&paths).any(|d| d.join("fwupdmgr").is_file())
+        std::env::split_paths(&paths)
+            .any(|d| !d.as_os_str().is_empty() && d.is_absolute() && d.join("fwupdmgr").is_file())
     });
     if !has_fwupdmgr {
         return Err(SystemOpsError::CommandFailed(

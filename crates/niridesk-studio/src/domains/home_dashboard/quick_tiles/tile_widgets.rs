@@ -6,8 +6,9 @@
 //!   `apply_cockpit_tile_view`, `format_health_tile_tooltip`, and `build_launchpad_card`.
 //! - **Does NOT own**: Pure classifiers (`models_and_classify.rs`) or async probes (`cockpit_strip.rs`).
 //! - **Fault-isolation & safety boundaries**: Uses `safe_icon` fallback resolution, sanitizes raw
-//!   names against Bidi/BOM/control spoofing before rendering labels or tooltips (falling back to
-//!   `"—"` if empty after sanitization), and marks non-empty raw names with `.nd-user-content`.
+//!   names against Bidi/zero-width/BOM/control spoofing before rendering labels or tooltips
+//!   (falling back to `"—"` if empty after sanitization), and marks non-empty raw names with
+//!   `.nd-user-content`.
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
@@ -27,17 +28,24 @@ const TILE_TOOLTIP_MAX_CHARS: usize = 160;
 /// Locale-neutral placeholder shown when raw untrusted text becomes empty after sanitization.
 const EMPTY_RAW_FALLBACK: &str = "—";
 
-/// Returns `true` for Unicode Bidi overrides, isolates, directional marks, and BOM (`U+FEFF`).
-const fn is_bidi_or_bom_char(ch: char) -> bool {
+/// Returns `true` for Unicode Bidi overrides/isolates/marks, zero-width formatters
+/// (`ZWSP`/`ZWNJ`/`ZWJ`/`WJ`), and BOM (`U+FEFF`).
+const fn is_bidi_format_char(ch: char) -> bool {
     matches!(
         ch,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
     )
 }
 
 /// Sanitize untrusted single-line tile text: collapse whitespace (incl. `\r`/`\n`/`\t`/`\u{0085}`)
-/// *before* filtering `char::is_control()`, strip Bidi/BOM marks, trim, and cap to `max_chars`
-/// Unicode scalar values with `'…'` (trimming any trailing space before `'…'`) when truncated.
+/// *before* filtering `char::is_control()`, strip Bidi/zero-width/BOM marks, trim, and cap to
+/// `max_chars` Unicode scalar values with `'…'` (trimming any trailing space before `'…'`) when
+/// truncated.
 pub(super) fn sanitize_tile_display_text(raw: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
@@ -52,7 +60,7 @@ pub(super) fn sanitize_tile_display_text(raw: &str, max_chars: usize) -> String 
             }
             continue;
         }
-        if is_bidi_or_bom_char(ch) || ch.is_control() {
+        if is_bidi_format_char(ch) || ch.is_control() {
             continue;
         }
         let need = usize::from(pending_space) + 1;
@@ -348,15 +356,39 @@ mod tests {
 
     use super::{
         TILE_LABEL_MAX_CHARS, TILE_TOOLTIP_MAX_CHARS, format_health_tile_tooltip,
-        is_bidi_or_bom_char, sanitize_tile_display_text,
+        is_bidi_format_char, sanitize_tile_display_text,
     };
 
     #[test]
-    fn sanitize_strips_bidi_overrides_isolates_marks_and_bom() {
-        let hostile = "\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}gpj.evil\u{2066}\u{2067}\u{2068}\u{2069}\u{200E}\u{200F}\u{061C}\u{FEFF}";
+    fn sanitize_strips_bidi_overrides_isolates_zero_width_marks_and_bom() {
+        let hostile = concat!(
+            "\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}",
+            "gpj\u{200B}.\u{200C}e\u{200D}v\u{2060}il",
+            "\u{2066}\u{2067}\u{2068}\u{2069}",
+            "\u{200E}\u{200F}\u{061C}\u{FEFF}",
+        );
         let clean = sanitize_tile_display_text(hostile, TILE_LABEL_MAX_CHARS);
         assert_eq!(clean, "gpj.evil");
-        assert!(clean.chars().all(|c| !is_bidi_or_bom_char(c)));
+        assert!(clean.chars().all(|c| !is_bidi_format_char(c)));
+        for ch in [
+            '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
+            '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}',
+            '\u{2068}', '\u{2069}', '\u{FEFF}',
+        ] {
+            assert!(is_bidi_format_char(ch));
+        }
+    }
+
+    #[test]
+    fn sanitize_excludes_invisible_chars_from_cap_and_truncation() {
+        assert_eq!(
+            sanitize_tile_display_text("\u{FEFF}ab\u{200B}cd\u{200C}ef\u{200D}\u{2060}", 6),
+            "abcdef"
+        );
+        assert_eq!(
+            sanitize_tile_display_text("abcd\u{200B} ef\u{FEFF}gh", 6),
+            "abcd…"
+        );
     }
 
     #[test]
@@ -369,7 +401,12 @@ mod tests {
 
     #[test]
     fn sanitize_returns_empty_when_only_controls_bidi_or_zero_cap() {
-        let blank = " \r\n\t\u{0085}\u{00A0}\u{202E}\u{2066}\u{2069}\u{200E}\u{200F}\u{061C}\u{FEFF}\0\x07\x7f ";
+        let blank = concat!(
+            " \r\n\t\u{0085}\u{00A0}",
+            "\u{FEFF}\u{200B}\u{200C}\u{200D}\u{2060}",
+            "\u{202E}\u{2066}\u{2069}\u{200E}\u{200F}\u{061C}",
+            "\0\x07\x7f ",
+        );
         assert_eq!(sanitize_tile_display_text("", 32), "");
         assert_eq!(sanitize_tile_display_text(blank, 32), "");
         assert_eq!(sanitize_tile_display_text("visible", 0), "");

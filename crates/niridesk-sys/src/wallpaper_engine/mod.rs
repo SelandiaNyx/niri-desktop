@@ -72,11 +72,20 @@ pub enum WallpaperError {
     InvalidConfig(String),
 }
 
+fn is_valid_binary_name(bin: &str) -> bool {
+    !bin.is_empty() && bin != "." && bin != ".." && !bin.contains('/') && !bin.contains('\0')
+}
+
 /// Resolve a NiriDesk suite binary (e.g. `niridesk-wallpaperd`, `niridesk-capture`) by checking
 /// sibling to `current_exe()` first (so dev/release `target/` builds work seamlessly), then `$PATH`.
 pub fn resolve_suite_binary(bin: &str) -> Option<PathBuf> {
+    if !is_valid_binary_name(bin) {
+        return None;
+    }
     if let Ok(exe) = env::current_exe()
         && let Some(dir) = exe.parent()
+        && !dir.as_os_str().is_empty()
+        && dir.is_absolute()
     {
         let sibling = dir.join(bin);
         if is_executable_file(&sibling) {
@@ -84,9 +93,13 @@ pub fn resolve_suite_binary(bin: &str) -> Option<PathBuf> {
         }
     }
     let path_var = env::var_os("PATH")?;
-    env::split_paths(&path_var)
-        .map(|dir| dir.join(bin))
-        .find(|p| is_executable_file(p))
+    env::split_paths(&path_var).find_map(|dir| {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            return None;
+        }
+        let candidate = dir.join(bin);
+        is_executable_file(&candidate).then_some(candidate)
+    })
 }
 
 pub(crate) fn is_executable_file(path: &Path) -> bool {
@@ -94,10 +107,18 @@ pub(crate) fn is_executable_file(path: &Path) -> bool {
 }
 
 pub(crate) fn command_in_path(bin: &str) -> bool {
+    if !is_valid_binary_name(bin) {
+        return false;
+    }
     let Some(path_var) = env::var_os("PATH") else {
         return false;
     };
-    env::split_paths(&path_var).any(|dir| is_executable_file(&dir.join(bin)))
+    env::split_paths(&path_var).any(|dir| {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            return false;
+        }
+        is_executable_file(&dir.join(bin))
+    })
 }
 
 pub(crate) fn atomic_write_private(target: &Path, bytes: &[u8]) -> std::io::Result<()> {

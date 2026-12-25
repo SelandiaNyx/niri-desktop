@@ -84,6 +84,27 @@ impl Drop for TempPngGuard {
     }
 }
 
+/// Read up to `max_bytes` from `reader` while draining any surplus bytes into a fixed stack sink
+/// so noisy subprocess output never deadlocks on a full OS pipe or triggers premature `SIGPIPE`.
+fn read_stream_capped<R: Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
+    let mut kept = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if kept.len() < max_bytes {
+                    let take = (max_bytes - kept.len()).min(n);
+                    kept.extend_from_slice(&chunk[..take]);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    kept
+}
+
 /// Kill the entire isolated subprocess group and reap the child to guarantee zero zombies.
 fn kill_process_group_and_reap(child: &mut Child) {
     let pid = child.id() as libc::pid_t;
@@ -143,23 +164,13 @@ pub(super) fn run_isolated_bounded(
     let stdout_handle = child.stdout.take().and_then(|stdout| {
         thread::Builder::new()
             .name("niridesk-capture-qr-stdout".to_string())
-            .spawn(move || -> std::io::Result<Vec<u8>> {
-                let mut buf = Vec::new();
-                stdout.take(max_stdout as u64).read_to_end(&mut buf)?;
-                Ok(buf)
-            })
+            .spawn(move || read_stream_capped(stdout, max_stdout))
             .ok()
     });
     let stderr_handle = child.stderr.take().and_then(|stderr| {
         thread::Builder::new()
             .name("niridesk-capture-qr-stderr".to_string())
-            .spawn(move || -> std::io::Result<Vec<u8>> {
-                let mut buf = Vec::new();
-                stderr
-                    .take(MAX_QR_STDERR_BYTES as u64)
-                    .read_to_end(&mut buf)?;
-                Ok(buf)
-            })
+            .spawn(move || read_stream_capped(stderr, MAX_QR_STDERR_BYTES))
             .ok()
     });
 
@@ -200,11 +211,9 @@ pub(super) fn run_isolated_bounded(
 
     let stdout = stdout_handle
         .and_then(|h| h.join().ok())
-        .and_then(Result::ok)
         .unwrap_or_default();
     let stderr = stderr_handle
         .and_then(|h| h.join().ok())
-        .and_then(Result::ok)
         .unwrap_or_default();
 
     Ok((status, stdout, stderr))
@@ -219,7 +228,7 @@ pub fn scan_png_bytes_for_qr(
     png_bytes: &[u8],
     copy_result: bool,
 ) -> Result<QrScanResult, CaptureError> {
-    let Some(bin_path) = find_command_in_path("zbarimg") else {
+    let Some(bin_path) = find_command_in_path("zbarimg").filter(|p| p.is_absolute()) else {
         return Err(CaptureError::MissingTool("zbarimg".into()));
     };
 
@@ -228,6 +237,7 @@ pub fn scan_png_bytes_for_qr(
         std::ffi::OsStr::new("--quiet"),
         std::ffi::OsStr::new("--raw"),
         std::ffi::OsStr::new("--nodbus"),
+        std::ffi::OsStr::new("--"),
         temp_png.path().as_os_str(),
     ];
     let (status, stdout, stderr) =

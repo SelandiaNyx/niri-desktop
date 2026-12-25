@@ -64,7 +64,7 @@ pub fn find_rgb_binary_in(
 
     if let Some(raw_path) = path_env {
         for dir in std::env::split_paths(raw_path) {
-            if !dir.is_absolute() {
+            if dir.as_os_str().is_empty() || !dir.is_absolute() {
                 continue;
             }
             let candidate = dir.join("niridesk-rgb");

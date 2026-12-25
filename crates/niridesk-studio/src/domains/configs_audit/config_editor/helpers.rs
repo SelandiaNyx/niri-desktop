@@ -116,8 +116,14 @@ pub(super) enum LiveReloadOutcome {
 
 fn find_command_in_path(bin: &str) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
+    if bin.is_empty() || bin == "." || bin == ".." || bin.contains(['/', '\0']) {
+        return None;
+    }
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            continue;
+        }
         let candidate = dir.join(bin);
         if let Ok(meta) = std::fs::metadata(&candidate)
             && meta.is_file()

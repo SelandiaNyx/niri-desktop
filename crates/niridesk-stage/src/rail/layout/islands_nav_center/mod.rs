@@ -20,14 +20,20 @@ use super::builder::{RailDrawCtx, RailDrawOut};
 
 const MAX_CAPSULE_MEASURE_CHARS: usize = 64;
 
+/// Return `true` for Unicode invisible/format, BOM, and Bidi controls that can spoof visual order.
 pub(super) fn is_bidi_format_char(c: char) -> bool {
     matches!(
         c,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
     )
 }
 
-/// Strip control and Unicode Bidi formatting chars, trim outer whitespace, and cap length.
+/// Strip control and Unicode invisible/BOM/Bidi formatting chars, trim outer whitespace, and cap length.
 pub(super) fn sanitize_rail_text(raw: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut count = 0_usize;

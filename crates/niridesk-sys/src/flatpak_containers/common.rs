@@ -234,10 +234,16 @@ pub fn sanitize_terminal_text(raw: &str) -> String {
 }
 
 pub(super) fn executable_in_search_path(bin: &str, search_path: Option<&OsStr>) -> bool {
+    if bin.is_empty() || bin == "." || bin == ".." || bin.contains('/') || bin.contains('\0') {
+        return false;
+    }
     let Some(path_var) = search_path else {
         return false;
     };
     env::split_paths(path_var).any(|dir| {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            return false;
+        }
         let p = dir.join(bin);
         fs::metadata(&p).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
     })

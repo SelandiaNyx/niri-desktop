@@ -32,11 +32,16 @@ const TESSERACT_OCR_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_TESSERACT_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STATUS_TEXT_CHARS: usize = 512;
 
-/// Returns `true` for Unicode Bidi format/isolate/override scalars that can spoof terminal or UI text.
+/// Returns `true` for invisible Unicode format/Bidi scalars that can spoof terminal or UI text.
 const fn is_bidi_format_char(c: char) -> bool {
     matches!(
         c,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
     )
 }
 

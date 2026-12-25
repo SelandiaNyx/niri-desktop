@@ -37,7 +37,8 @@ fn read_string_bounded(path: &Path, max_bytes: usize) -> io::Result<String> {
 }
 
 use super::process_utils::{
-    MAX_FFMPEG_STDERR_BYTES, drain_stream_tail_bounded, wait_child_bounded,
+    MAX_FFMPEG_STDERR_BYTES, drain_stream_tail_bounded, resolve_bin_in_abs_path,
+    wait_child_bounded,
 };
 use super::{EncoderSelection, FfmpegRecordSpec, HardwareEncoderBackend, RecordCodecArg};
 use crate::error::CaptureError;
@@ -197,7 +198,11 @@ pub fn select_encoder_backend(
 
 fn safe_ffmpeg_output_arg(path: &Path) -> String {
     let s = path.to_string_lossy();
-    if s.starts_with('-') {
+    let has_protocol_prefix = s
+        .split(['/', '?'])
+        .next()
+        .is_some_and(|first| first.contains(':'));
+    if s.starts_with('-') || has_protocol_prefix {
         format!("./{s}")
     } else {
         s.into_owned()
@@ -386,8 +391,13 @@ pub fn verify_synthetic_encode_mp4() -> Result<u64, CaptureError> {
         microphone_source: String::new(),
     };
     let args = build_ffmpeg_record_args(&spec);
-    let mut child = Command::new("ffmpeg")
+    let ffmpeg_bin = resolve_bin_in_abs_path("ffmpeg").ok_or_else(|| {
+        CaptureError::CommandFailed("ffmpeg spawn failed: ffmpeg not found in PATH".into())
+    })?;
+    let mut child = Command::new(&ffmpeg_bin)
         .args(&args)
+        .env_clear()
+        .env("LC_ALL", "C")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())

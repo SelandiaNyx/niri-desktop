@@ -43,9 +43,19 @@ pub fn parse_scx_active_choice(ops: &str) -> ScxSchedulerChoice {
 }
 
 fn scheduler_binary_exists_in(bin_dirs: &[&Path], bin_name: &str) -> bool {
-    bin_dirs
-        .iter()
-        .any(|dir| is_executable_file(&dir.join(bin_name)))
+    if bin_name.is_empty()
+        || bin_name == "."
+        || bin_name == ".."
+        || bin_name.contains('/')
+        || bin_name.contains('\0')
+    {
+        return false;
+    }
+    bin_dirs.iter().any(|dir| {
+        !dir.as_os_str().is_empty()
+            && dir.is_absolute()
+            && is_executable_file(&dir.join(bin_name))
+    })
 }
 
 /// Testable read-only `sched_ext` runtime probe against explicit sysfs and binary directories.
@@ -115,6 +125,9 @@ pub fn probe_scx_runtime() -> ScxRuntimeStatus {
     let mut owned_dirs: Vec<PathBuf> = vec![PathBuf::from("/usr/bin")];
     if let Some(path_var) = env::var_os("PATH") {
         for dir in env::split_paths(&path_var) {
+            if dir.as_os_str().is_empty() || !dir.is_absolute() {
+                continue;
+            }
             if !owned_dirs.contains(&dir) {
                 owned_dirs.push(dir);
             }

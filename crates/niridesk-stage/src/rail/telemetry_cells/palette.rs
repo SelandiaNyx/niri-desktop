@@ -143,13 +143,18 @@ pub(super) fn meter_fill_fraction(pct: u8) -> f32 {
     (f32::from(pct.min(100)) / 100.0).clamp(0.0, 1.0)
 }
 
-/// Return `true` for Unicode Bidirectional formatting characters that could spoof displayed
-/// telemetry units or readings (Trojan Source / RLO-style injection).
+/// Return `true` for Unicode invisible/format, BOM, and Bidirectional formatting characters that
+/// could spoof displayed telemetry units or readings (Trojan Source / RLO-style injection).
 #[inline]
 pub(super) const fn is_bidi_format_char(c: char) -> bool {
     matches!(
         c,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
     )
 }
 

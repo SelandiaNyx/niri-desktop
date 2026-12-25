@@ -15,8 +15,10 @@
 pub mod encoder;
 pub mod portal;
 
+use std::env;
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -115,6 +117,40 @@ pub struct RecordReport {
     pub frames_written: u64,
     pub duration_ms: u64,
     pub file_size_bytes: u64,
+}
+
+/// Minimal runtime environment keys forwarded to `ffmpeg` after `env_clear()` so VA-API, NVENC,
+/// PulseAudio, and PipeWire keep working without inheriting `LD_*`, `BASH_ENV`, or `FFREPORT`.
+const FFMPEG_ALLOWED_ENV_KEYS: &[&str] = &[
+    "HOME",
+    "XDG_RUNTIME_DIR",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "TMPDIR",
+    "PULSE_SERVER",
+    "PULSE_COOKIE",
+    "PIPEWIRE_RUNTIME_DIR",
+    "PIPEWIRE_REMOTE",
+    "LIBVA_DRIVER_NAME",
+    "LIBVA_DRIVERS_PATH",
+    "VDPAU_DRIVER",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "NVIDIA_DRIVER_CAPABILITIES",
+];
+
+fn resolve_ffmpeg_in_path() -> Option<PathBuf> {
+    let path_var = env::var_os("PATH")?;
+    env::split_paths(&path_var).find_map(|dir| {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            return None;
+        }
+        let candidate = dir.join("ffmpeg");
+        fs::metadata(&candidate)
+            .ok()
+            .filter(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+            .map(|_| candidate)
+    })
 }
 
 fn default_recordings_dir() -> PathBuf {
@@ -244,22 +280,32 @@ pub fn execute_record(args: &RecordArgs) -> Result<RecordReport, CaptureError> {
         microphone_source: "@DEFAULT_SOURCE@".to_string(),
     };
     let ffmpeg_args = build_ffmpeg_record_args(&spec);
-    let mut child = Command::new("ffmpeg")
-        .args(&ffmpeg_args)
+    let ffmpeg_bin =
+        resolve_ffmpeg_in_path().ok_or_else(|| CaptureError::MissingTool("ffmpeg".into()))?;
+    let mut cmd = Command::new(&ffmpeg_bin);
+    cmd.args(&ffmpeg_args)
+        .env_clear()
+        .env("LC_ALL", "C")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         // Isolate `ffmpeg` in its own process group so terminal `SIGINT` hits only our signal
         // handler, letting us close stdin and finalize `-movflags +faststart` cleanly.
-        .process_group(0)
-        .spawn()
-        .map_err(|err| {
-            if err.kind() == std::io::ErrorKind::NotFound {
-                CaptureError::MissingTool("ffmpeg".into())
-            } else {
-                CaptureError::Io(err)
-            }
-        })?;
+        .process_group(0);
+    for key in FFMPEG_ALLOWED_ENV_KEYS {
+        if let Some(val) = env::var_os(key)
+            && !val.is_empty()
+        {
+            cmd.env(key, val);
+        }
+    }
+    let mut child = cmd.spawn().map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            CaptureError::MissingTool("ffmpeg".into())
+        } else {
+            CaptureError::Io(err)
+        }
+    })?;
 
     // Immediately drain stderr on a dedicated thread to prevent 64 KiB OS pipe deadlocks during
     // long or warning-heavy recordings.

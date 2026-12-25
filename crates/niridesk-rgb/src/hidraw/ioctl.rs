@@ -167,11 +167,16 @@ pub(super) fn validate_feature_report_len(len: usize) -> Result<(), RgbError> {
     Ok(())
 }
 
-/// Match Unicode Bidi format, override, and isolate characters used in Trojan-Source spoofing.
+/// Match invisible Unicode format/Bidi override and isolate characters used in spoofing.
 fn is_bidi_format_char(ch: char) -> bool {
     matches!(
         ch,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
     )
 }
 

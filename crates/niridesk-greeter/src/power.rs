@@ -1,11 +1,23 @@
 //! System power actions (`systemctl reboot` / `systemctl poweroff`) triggered from the greeter.
 
+use std::env;
+use std::ffi::OsStr;
+use std::fs;
 use std::io;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
+use niridesk_sys::polkit::SANITIZED_PKEXEC_PATH;
 use thiserror::Error;
+
+/// Upper bound on waiting for `systemctl reboot` / `systemctl poweroff` before forcing kill+reap
+/// so a stuck inhibitor never leaks a reaper thread or freezes the UI thread on `EAGAIN`.
+const POWER_ACTION_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// System power transitions exposed by the greeter action dock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -34,24 +46,101 @@ pub enum PowerError {
     },
 }
 
-/// Spawn `systemctl reboot` or `systemctl poweroff` cleanly without a shell, reaping the child
-/// process in a detached thread (or synchronously if spawning the reaper fails) so the greeter
-/// never leaks zombie processes.
+/// Resolve a bare executable strictly within absolute, non-empty segments of `path_var`.
+///
+/// Rejects empty names, `.`, `..`, `/`, and `\0`, and skips empty or relative `PATH` entries so
+/// lookups never consult CWD or an untrusted inherited `PATH`.
+fn resolve_system_bin_in_path(program: &str, path_var: &OsStr) -> Option<PathBuf> {
+    if program.is_empty()
+        || program == "."
+        || program == ".."
+        || program.contains('/')
+        || program.contains('\0')
+    {
+        return None;
+    }
+    env::split_paths(path_var).find_map(|dir| {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            return None;
+        }
+        let candidate = dir.join(program);
+        fs::metadata(&candidate)
+            .ok()
+            .filter(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+            .map(|_| candidate)
+    })
+}
+
+/// Spawn `systemctl reboot` or `systemctl poweroff` cleanly without a shell, with a cleared
+/// environment, sanitized system `PATH`, and absolute binary resolution, reaping the child process
+/// with a bounded wait in a detached thread (or synchronously if spawning the reaper fails).
 pub fn execute_power_action(action: PowerAction) -> Result<(), PowerError> {
     let (program, args) = action.command_argv();
-    let child = Command::new(program)
+    let bin_path = resolve_system_bin_in_path(program, OsStr::new(SANITIZED_PKEXEC_PATH))
+        .ok_or_else(|| PowerError::Spawn {
+            program,
+            source: io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{program} not found in sanitized system PATH"),
+            ),
+        })?;
+    let child = Command::new(&bin_path)
         .args(args)
+        .env_clear()
+        .env("PATH", SANITIZED_PKEXEC_PATH)
+        .env("LC_ALL", "C")
+        .env("SYSTEMD_COLORS", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .process_group(0)
         .spawn()
         .map_err(|source| PowerError::Spawn { program, source })?;
     reap_spawned_child(child);
     Ok(())
 }
 
+/// Wait for `child` up to `timeout`, killing and reaping it if it hangs or `try_wait` errors.
+fn wait_child_bounded(child: &mut Child, timeout: Duration) {
+    let started = Instant::now();
+    let deadline = started + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    tracing::warn!(
+                        pid = child.id(),
+                        timeout_ms = timeout.as_millis() as u64,
+                        "power action child timed out; sending SIGKILL and reaping"
+                    );
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                }
+                let elapsed = now.saturating_duration_since(started);
+                let step = if elapsed < Duration::from_millis(50) {
+                    Duration::from_millis(5)
+                } else if elapsed < Duration::from_millis(250) {
+                    Duration::from_millis(20)
+                } else {
+                    Duration::from_millis(50)
+                };
+                thread::sleep(step);
+            }
+            Err(err) => {
+                tracing::warn!(pid = child.id(), error = %err, "power action try_wait failed; reaping");
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+        }
+    }
+}
+
 /// Reap `child` on a tiny detached thread so the Wayland UI loop is never stalled waiting on
-/// systemd inhibitors, falling back to a direct `wait()` on the exact same `Child` if thread
+/// systemd inhibitors, falling back to a bounded wait on the exact same `Child` if thread
 /// creation fails (guaranteed zero zombie leak even under `EAGAIN`).
 fn reap_spawned_child(child: Child) {
     let slot = Arc::new(Mutex::new(Some(child)));
@@ -61,14 +150,14 @@ fn reap_spawned_child(child: Child) {
         .spawn(move || {
             let taken = worker_slot.lock().ok().and_then(|mut g| g.take());
             if let Some(mut c) = taken {
-                let _ = c.wait();
+                wait_child_bounded(&mut c, POWER_ACTION_WAIT_TIMEOUT);
             }
         })
     {
         tracing::warn!(error = %err, "failed to spawn power reaper thread; waiting synchronously");
         let taken = slot.lock().ok().and_then(|mut g| g.take());
         if let Some(mut c) = taken {
-            let _ = c.wait();
+            wait_child_bounded(&mut c, POWER_ACTION_WAIT_TIMEOUT);
         }
     }
 }
@@ -106,6 +195,19 @@ mod tests {
             PowerAction::PowerOff.command_argv(),
             ("systemctl", &["poweroff"][..])
         );
+    }
+
+    #[test]
+    fn resolve_system_bin_rejects_traversal_and_relative_path_entries() {
+        let bad_path = OsStr::new(".:relative:/nonexistent_niridesk_dir");
+        assert!(resolve_system_bin_in_path("true", bad_path).is_none());
+        let safe_path = OsStr::new(SANITIZED_PKEXEC_PATH);
+        assert!(resolve_system_bin_in_path("", safe_path).is_none());
+        assert!(resolve_system_bin_in_path(".", safe_path).is_none());
+        assert!(resolve_system_bin_in_path("..", safe_path).is_none());
+        assert!(resolve_system_bin_in_path("/usr/bin/true", safe_path).is_none());
+        assert!(resolve_system_bin_in_path("true\0", safe_path).is_none());
+        assert!(resolve_system_bin_in_path("true", safe_path).is_some_and(|p| p.is_absolute()));
     }
 
     #[test]

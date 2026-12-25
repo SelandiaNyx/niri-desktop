@@ -43,10 +43,16 @@ impl HostFirewallBackend {
 }
 
 fn command_in_path(bin: &str) -> bool {
+    if bin.is_empty() || bin == "." || bin == ".." || bin.contains('/') || bin.contains('\0') {
+        return false;
+    }
     let Some(path_var) = env::var_os("PATH") else {
         return false;
     };
     env::split_paths(&path_var).any(|dir| {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            return false;
+        }
         let candidate = dir.join(bin);
         fs::metadata(&candidate)
             .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)

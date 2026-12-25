@@ -28,14 +28,20 @@ pub(super) fn estimate_text_span_px(text: &str, ascii_px: i32, wide_px: i32) -> 
         })
 }
 
+/// Return `true` for Unicode invisible/format, BOM, and Bidi controls that can spoof visual order.
 fn is_bidi_format_char(c: char) -> bool {
     matches!(
         c,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
     )
 }
 
-/// Strip control and Unicode Bidi formatting chars, trim, and truncate to `max_chars` with `…`.
+/// Strip control and Unicode invisible/BOM/Bidi formatting chars, trim, and truncate to `max_chars` with `…`.
 pub(super) fn truncate_media_title(raw: &str, max_chars: usize) -> Option<String> {
     let clean: String = raw
         .chars()

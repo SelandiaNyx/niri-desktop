@@ -204,7 +204,8 @@ pub fn parse_snapper_status_diff(stdout: &str) -> Vec<SnapperFileChange> {
 
 fn snapper_installed() -> bool {
     std::env::var_os("PATH").is_some_and(|paths| {
-        std::env::split_paths(&paths).any(|d| d.join("snapper").is_file())
+        std::env::split_paths(&paths)
+            .any(|d| !d.as_os_str().is_empty() && d.is_absolute() && d.join("snapper").is_file())
     })
 }
 

@@ -246,6 +246,7 @@ pub(super) fn resolve_binary_in_dirs(
     }
     let path_var = search_path?;
     env::split_paths(path_var)
+        .filter(|d| !d.as_os_str().is_empty() && d.is_absolute())
         .map(|d| d.join(name))
         .find(|p| is_executable_file(p))
 }
@@ -270,7 +271,9 @@ pub(in crate::backend) fn executable_in_path(bin: &str, search_path: Option<&str
     let Some(path_var) = search_path else {
         return false;
     };
-    env::split_paths(path_var).any(|dir| is_executable_file(&dir.join(bin)))
+    env::split_paths(path_var)
+        .filter(|dir| !dir.as_os_str().is_empty() && dir.is_absolute())
+        .any(|dir| is_executable_file(&dir.join(bin)))
 }
 
 pub(in crate::backend) fn build_studio_launch_spec(

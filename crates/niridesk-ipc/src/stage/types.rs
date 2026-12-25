@@ -50,12 +50,17 @@ pub(super) fn default_true() -> bool {
     true
 }
 
-/// Returns `true` for Unicode Bidi format controls (`U+061C`, `U+200E..=U+200F`,
-/// `U+202A..=U+202E`, `U+2066..=U+2069`) that can spoof visual text ordering.
+/// Returns `true` for invisible Unicode format/Bidi controls (`U+061C`, `U+200B..=U+200F`,
+/// `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`, `U+FEFF`) that spoof text or IDs.
 const fn is_bidi_format_char(ch: char) -> bool {
     matches!(
         ch,
-        '\u{061C}' | '\u{200E}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
     )
 }
 

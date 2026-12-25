@@ -102,6 +102,9 @@ pub(super) fn resolve_niridesk_ctl_binary() -> Option<PathBuf> {
     }
     let path_var = env::var_os("PATH")?;
     for dir in env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            continue;
+        }
         let candidate = dir.join("niridesk-ctl");
         if is_executable_file(&candidate) {
             return Some(candidate);

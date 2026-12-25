@@ -18,10 +18,16 @@ use niridesk_design::ThemeTargetPaths;
 use super::EcoSyncState;
 
 fn command_exists_in_path(bin: &str) -> bool {
+    if bin.is_empty() || bin == "." || bin == ".." || bin.contains(['/', '\0']) {
+        return false;
+    }
     let Some(path_var) = env::var_os("PATH") else {
         return false;
     };
     env::split_paths(&path_var).any(|dir| {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            return false;
+        }
         let candidate = dir.join(bin);
         candidate
             .metadata()

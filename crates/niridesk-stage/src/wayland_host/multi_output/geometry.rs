@@ -211,14 +211,16 @@ pub(super) fn safe_u32_size(value: i32) -> u32 {
     value.clamp(0, MAX_PHYS_DIM) as u32
 }
 
-/// Return `true` for Unicode Bidi overrides, isolates, and marks that can spoof visual order.
+/// Return `true` for Unicode invisible/format, BOM, and Bidi controls that can spoof visual order.
 pub(super) const fn is_bidi_format_char(c: char) -> bool {
     matches!(
         c,
-        '\u{202A}'..='\u{202E}'
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
             | '\u{2066}'..='\u{2069}'
-            | '\u{200E}'..='\u{200F}'
-            | '\u{061C}'
+            | '\u{FEFF}'
     )
 }
 
