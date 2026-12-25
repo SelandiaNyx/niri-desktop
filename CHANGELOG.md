@@ -5,6 +5,16 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Round 7 Batch I83: `niridesk-studio` Part 1 Splits — Max Prod Drops `519 → 512` LoC (`2,288` `.rs` / `1,927` Tests!)
+- **`niridesk-studio` `domains/performance_gaming/task_manager/popover_inspect/`**: Split `popover_inspect.rs` (`519` LoC) into 5 modules (`mod.rs` `66`, `formatters.rs`, `resources_ui.rs`, `loader.rs`, `tests.rs` `180`, +5 unit tests); gated test-only `format_fd_breakdown_pills` / `format_socket_state_badge` re-exports behind `#[cfg(test)]`.
+- **`niridesk-studio` `domains/packages_security/flatpak_sandbox/inspector/header_actions/`**: Split `header_actions.rs` (`516` LoC) into 6 modules (`mod.rs` `26`, `action_helpers.rs`, `card.rs`, `launch_and_reset.rs`, `uninstall.rs`, `tests.rs` `272`, +5 unit tests); added `WeakRenderSlot` alias and removed unused `HeaderWidgets` re-export.
+- **`niridesk-studio` `runtime/sync_persist/`**: Split `sync_persist.rs` (`513` LoC) into 6 modules (`mod.rs` `26`, `atomic_json.rs`, `theme_sync.rs`, `shell_prefs.rs`, `locale_timezone.rs`, `tests.rs` `178`, +4 unit tests).
+- **`niridesk-studio` `domains/storage_services/disks_mounts/mounts_card/`**: Split `mounts_card.rs` (`513` LoC) into 5 modules (`mod.rs` `146`, `grouping.rs`, `partitions_view.rs`, `removable_view.rs`, `tests.rs` `202`, +8 unit tests).
+- **`niridesk-studio` `domains/packages_security/containers/live_containers_card/`**: Split `live_containers_card.rs` (`513` LoC) into 5 modules (`mod.rs` `148`, `runtime_status.rs`, `container_row.rs`, `refresh.rs`, `tests.rs` `168`, +3 unit tests).
+- **`niridesk-studio` `domains/configs_audit/backup_reset/config_backups/`**: Split `config_backups.rs` (`513` LoC) into 6 modules (`mod.rs` `28`, `helpers.rs`, `preview_panel.rs`, `row_build.rs`, `card_build.rs`, `tests.rs` `111`, +3 unit tests); removed unused `loc` binding in `row_build.rs`.
+- **Doc sync**: Updated `docs/FILE_MAP.md`, `HANDOVER.md`, `VALIDATION.md`, and `CHANGELOG.md`.
+- **Verified**: `cargo clippy -p niridesk-studio --all-targets --offline -- -D warnings` (0w, 9.58s), `cargo test -p niridesk-studio --offline` (390 passed), `cargo build --release -p niridesk-studio --bins --offline`, `./check.sh --config && ./check.sh --tests` exit 0 (`10 docs, 0 broken links, 0 stale .rs refs`, **`2,288` `.rs` / `1,851` prod / max `790` / max prod `512` / `1,839` strict prod `0` unwrap/expect / `287` `unsafe` 0 missing / `SUITES=39 / 1,927 passed / 0 failed / 0 ignored` / 8/8 `--self-test` green**, `fast_init_ms=1`). Only `niridesk-studio` modified; reuses I82 dual-mode 240 Hz Chaos Monkey baseline.
+
 ### Round 7 Batch I82: `niridesk-sys` Part 2 & `niridesk-shell` Splits (`2,261` `.rs` / `1,899` Tests!)
 - **`niridesk-sys` `deep_kernel/bootloader_snapper/probe/`**: Split `probe.rs` (`504` LoC) into 6 modules (`mod.rs` `81`, `config_parse.rs`, `kernel_scan.rs`, `snapper_probe.rs`, `runner.rs`, `tests.rs` `250`, +8 unit tests); widened `parse_grub_var` to `pub(in crate::deep_kernel::bootloader_snapper)`.
 - **`niridesk-sys` `os_convergence/cups_printers/`**: Split `cups_printers.rs` (`502` LoC) into 5 modules (`mod.rs` `84`, `codec.rs`, `extract.rs`, `client.rs`, `tests.rs` `316`, +4 unit/mock tests).

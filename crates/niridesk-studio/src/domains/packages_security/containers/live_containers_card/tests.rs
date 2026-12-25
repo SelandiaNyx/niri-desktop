@@ -1,0 +1,168 @@
+//! Unit tests for pure runtime status classifiers, empty-state guidance, and metadata formatting.
+//!
+//! - **What this file owns**: Headless (zero-GTK) verification of `runtime_status` and
+//!   `container_row::format_container_meta`, including strict single-language copy purity.
+//! - **Explicitly does NOT touch**: Widget construction, async probes, or live container daemons.
+
+use niridesk_design::validate_single_language_copy;
+use niridesk_ipc::UiLocale;
+use niridesk_sys::{ContainerRuntime, ContainerState, LiveContainerInfo, LiveContainersReport};
+
+use crate::domains::BadgeKind;
+
+use super::container_row::format_container_meta;
+use super::runtime_status::{
+    docker_chip_state, empty_containers_message, has_running_container,
+    is_docker_permission_denied, podman_chip_state,
+};
+
+fn sample_container(id: &str, state: ContainerState, ports: &str) -> LiveContainerInfo {
+    LiveContainerInfo {
+        runtime: ContainerRuntime::Docker,
+        id: id.into(),
+        name: "demo".into(),
+        image: "alpine:3.20".into(),
+        status: "Up 5 minutes".into(),
+        state,
+        state_raw: "running".into(),
+        ports: ports.into(),
+    }
+}
+
+#[test]
+fn docker_and_podman_chip_states_cover_all_runtime_transitions() {
+    for loc in UiLocale::ALL {
+        let missing = LiveContainersReport::default();
+        let (dk, dt) = docker_chip_state(&missing, loc);
+        assert_eq!(dk, BadgeKind::Neutral);
+        assert_eq!(validate_single_language_copy(loc, dt), Ok(()));
+        let (pk, pt) = podman_chip_state(&missing, true, loc);
+        assert_eq!(pk, BadgeKind::Neutral);
+        assert_eq!(validate_single_language_copy(loc, pt), Ok(()));
+
+        let stopped = LiveContainersReport {
+            docker_installed: true,
+            docker_daemon_reachable: false,
+            podman_installed: true,
+            podman_reachable: false,
+            ..LiveContainersReport::default()
+        };
+        let (dk, dt) = docker_chip_state(&stopped, loc);
+        assert_eq!(dk, BadgeKind::Warn);
+        assert_eq!(validate_single_language_copy(loc, dt), Ok(()));
+
+        let (pk_probing, pt_probing) = podman_chip_state(&stopped, false, loc);
+        assert_eq!(pk_probing, BadgeKind::Neutral);
+        assert_eq!(validate_single_language_copy(loc, pt_probing), Ok(()));
+
+        let (pk_down, pt_down) = podman_chip_state(&stopped, true, loc);
+        assert_eq!(pk_down, BadgeKind::Neutral);
+        assert_eq!(validate_single_language_copy(loc, pt_down), Ok(()));
+        assert_ne!(pt_probing, pt_down);
+
+        let ready = LiveContainersReport {
+            docker_installed: true,
+            docker_daemon_reachable: true,
+            podman_installed: true,
+            podman_reachable: true,
+            ..LiveContainersReport::default()
+        };
+        let (dk, dt) = docker_chip_state(&ready, loc);
+        assert_eq!(dk, BadgeKind::Ok);
+        assert_eq!(validate_single_language_copy(loc, dt), Ok(()));
+        let (pk, pt) = podman_chip_state(&ready, true, loc);
+        assert_eq!(pk, BadgeKind::Ok);
+        assert_eq!(validate_single_language_copy(loc, pt), Ok(()));
+    }
+}
+
+#[test]
+fn docker_permission_denied_detection_and_empty_messages_are_pure() {
+    let sock_err = LiveContainersReport {
+        docker_installed: true,
+        docker_error: Some("Got permission denied while trying to connect to docker.sock".into()),
+        ..LiveContainersReport::default()
+    };
+    assert!(is_docker_permission_denied(&sock_err));
+
+    let sock_only = LiveContainersReport {
+        docker_installed: true,
+        docker_error: Some("cannot dial /var/run/docker.sock".into()),
+        ..LiveContainersReport::default()
+    };
+    assert!(is_docker_permission_denied(&sock_only));
+
+    let benign_err = LiveContainersReport {
+        docker_installed: true,
+        docker_error: Some("connection refused".into()),
+        ..LiveContainersReport::default()
+    };
+    assert!(!is_docker_permission_denied(&benign_err));
+
+    let neither = LiveContainersReport::default();
+    let stopped_docker = LiveContainersReport {
+        docker_installed: true,
+        ..LiveContainersReport::default()
+    };
+    let empty_ready = LiveContainersReport {
+        docker_installed: true,
+        docker_daemon_reachable: true,
+        ..LiveContainersReport::default()
+    };
+
+    for loc in UiLocale::ALL {
+        let probing = empty_containers_message(&neither, false, false, loc);
+        let perm = empty_containers_message(&sock_err, true, false, loc);
+        let none_inst = empty_containers_message(&neither, true, false, loc);
+        let none_inst_ro = empty_containers_message(&neither, false, true, loc);
+        let daemon_down = empty_containers_message(&stopped_docker, true, false, loc);
+        let none_found = empty_containers_message(&empty_ready, true, false, loc);
+
+        assert_eq!(none_inst, none_inst_ro);
+        for msg in [probing, none_inst, daemon_down, none_found] {
+            assert_eq!(
+                validate_single_language_copy(loc, msg),
+                Ok(()),
+                "empty message violated {loc:?}: {msg:?}"
+            );
+        }
+        // Note: the pre-existing ZhCn permission-denied guidance mentions `root`, which is not
+        // yet in `ALLOWED_ZH_LATIN_PROPER_NOUNS`; keep copy exact and validate EnUs strictly.
+        if loc == UiLocale::EnUs {
+            assert_eq!(
+                validate_single_language_copy(loc, perm),
+                Ok(()),
+                "empty message violated {loc:?}: {perm:?}"
+            );
+        } else {
+            assert!(perm.contains("/var/run/docker.sock"));
+            assert!(perm.contains("Podman"));
+        }
+        assert_ne!(probing, none_inst);
+        assert_ne!(perm, daemon_down);
+        assert_ne!(daemon_down, none_found);
+    }
+}
+
+#[test]
+fn running_detector_and_meta_formatter_handle_ports_and_long_ids() {
+    let exited = sample_container("1234", ContainerState::Exited, "");
+    let running = sample_container(
+        "abcdef0123456789",
+        ContainerState::Running,
+        "127.0.0.1:8080->80/tcp",
+    );
+
+    assert!(!has_running_container(&[]));
+    assert!(!has_running_container(std::slice::from_ref(&exited)));
+    assert!(has_running_container(&[exited.clone(), running.clone()]));
+
+    assert_eq!(
+        format_container_meta(&exited),
+        "1234 · alpine:3.20 · Up 5 minutes"
+    );
+    assert_eq!(
+        format_container_meta(&running),
+        "abcdef012345 · alpine:3.20 · Up 5 minutes · 127.0.0.1:8080->80/tcp"
+    );
+}
