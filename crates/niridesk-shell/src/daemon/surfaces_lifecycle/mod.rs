@@ -2,7 +2,7 @@
 //! synchronization, locale/dirty-surface refresh, and QuickDeck telemetry timer management.
 //!
 //! - **Submodule layout**:
-//!   - `retire_unmap.rs` — Monitor hotplug rebind, `KeyboardMode` coalescing, frame-clock-aware
+//!   - `retire_unmap/` — Monitor hotplug rebind, `KeyboardMode` coalescing, frame-clock-aware
 //!     deferred offscreen unmap + next-idle `wl_region` click-through masks, sibling exclusion, blur.
 //!   - `studio_visibility.rs` — Locale/dirty-surface refresh, Omni-Ray visibility, Niri-aware
 //!     Studio `Mod+I` / `open_studio_card` lifecycle, and `set_surface_visibility`.

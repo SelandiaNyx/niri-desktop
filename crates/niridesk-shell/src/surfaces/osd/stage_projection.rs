@@ -220,7 +220,9 @@ pub(crate) fn project_osd_payload_to_stage(
                 state.swatch_rgb = Some([rgb.r, rgb.g, rgb.b]);
             }
             state.title = label.clone();
-            if let Some(p) = progress {
+            if let Some(p) = progress
+                && p.is_finite()
+            {
                 let c = p.clamp(0.0, 1.0);
                 state.progress = Some(c);
                 state.value_label = Some(format!("{:.0}%", c * 100.0));
