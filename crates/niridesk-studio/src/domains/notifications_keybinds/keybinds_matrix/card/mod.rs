@@ -290,7 +290,7 @@ pub(in crate::domains::notifications_keybinds) fn build_keybinds_matrix_card(
         let sel_ref = selected_cat;
         let all_btns_weak = Rc::downgrade(&cat_buttons_state);
         let coord_c = coord.clone();
-        *coord.inspect_keybind_hook.borrow_mut() = Some(Box::new(move |chord: &str| {
+        *coord.inspect_keybind_hook.borrow_mut() = Some(Rc::new(move |chord: &str| {
             let Some(search_hook_entry) = search_hook_weak.upgrade() else {
                 return;
             };

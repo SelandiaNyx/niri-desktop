@@ -427,7 +427,7 @@ pub fn build_appearance_domain(
         let rt = runtime.clone();
         let coord_c = coord.clone();
         let hooks_c = hooks.clone();
-        *coord.apply_preset_hook.borrow_mut() = Some(Box::new(move |preset_id: &str| {
+        *coord.apply_preset_hook.borrow_mut() = Some(Rc::new(move |preset_id: &str| {
             {
                 let mut guard = rt.theme_state.borrow_mut();
                 guard.preset_id = preset_id.to_string();

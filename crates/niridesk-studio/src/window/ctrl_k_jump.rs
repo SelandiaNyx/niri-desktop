@@ -220,7 +220,8 @@ pub(super) fn install_ctrl_k_jump_overlay(
                         *pending_c.borrow_mut() =
                             Some((StudioTab::Appearance, "appearance-presets".to_string()));
                     }
-                    if let Some(ref hook) = *coord_c.apply_preset_hook.borrow() {
+                    let hook = coord_c.apply_preset_hook.borrow().clone();
+                    if let Some(hook) = hook {
                         hook(preset_id);
                     }
                     coord_c.scroll_and_flash_card("appearance-presets");
@@ -234,7 +235,8 @@ pub(super) fn install_ctrl_k_jump_overlay(
                             "keybinds-table".to_string(),
                         ));
                     }
-                    if let Some(ref hook) = *coord_c.inspect_keybind_hook.borrow() {
+                    let hook = coord_c.inspect_keybind_hook.borrow().clone();
+                    if let Some(hook) = hook {
                         hook(&chord);
                     } else {
                         coord_c.scroll_and_flash_card("keybinds-table");

@@ -100,7 +100,8 @@ pub(super) fn build_step_language(coord: &DomainCoordinator, loc: UiLocale) -> g
 
         let coord_c = coord.clone();
         btn.connect_clicked(move |_| {
-            if let Some(ref hook) = *coord_c.locale_switch_hook.borrow() {
+            let hook = coord_c.locale_switch_hook.borrow().clone();
+            if let Some(hook) = hook {
                 hook(target_loc);
             }
         });

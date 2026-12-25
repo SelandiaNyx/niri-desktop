@@ -93,7 +93,7 @@ pub(super) fn wire_studio_hooks(ctx: WireHooksCtx<'_>) -> WiredHooks {
     // deferred via `idle_add_local_once` so child button signal emission unwinds cleanly first!)
     {
         let set_loc = Rc::clone(&set_locale_fn);
-        *coord.locale_switch_hook.borrow_mut() = Some(Box::new(move |target_locale: UiLocale| {
+        *coord.locale_switch_hook.borrow_mut() = Some(Rc::new(move |target_locale: UiLocale| {
             let sl = Rc::clone(&set_loc);
             glib::idle_add_local_once(move || {
                 sl(target_locale);

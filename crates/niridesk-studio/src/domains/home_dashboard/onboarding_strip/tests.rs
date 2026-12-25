@@ -266,9 +266,7 @@
 
     #[test]
     fn onboarding_strip_widget_auto_collapses_on_5_of_5_and_expands_on_gap() {
-        if !crate::init_adw_test_display() {
-            return;
-        }
+        crate::run_on_adw_test_thread(|| {
         let toast_overlay = libadwaita::ToastOverlay::new();
         let overlay_host = gtk4::Overlay::new();
         let coord = DomainCoordinator::new(toast_overlay, overlay_host, StudioTab::Home);
@@ -345,5 +343,6 @@
         assert!(revealer.reveals_child());
         assert_eq!(header_badge.text().as_str(), "待配置 · 4/5");
         assert_eq!(toggle_btn.label().as_deref(), Some("收起详情"));
+        });
     }
 

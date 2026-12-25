@@ -27,9 +27,7 @@ use super::*;
 
     #[test]
     fn coordinator_unwraps_viewport_handles_hidden_cards_and_audits_ancestors() {
-        if !crate::init_adw_test_display() {
-            return;
-        }
+        crate::run_on_adw_test_thread(|| {
         let toast_overlay = libadwaita::ToastOverlay::new();
         let overlay_host = gtk4::Overlay::new();
         toast_overlay.set_child(Some(&overlay_host));
@@ -127,4 +125,5 @@ use super::*;
         coord.clear_for_rebuild();
         assert!(coord.registered_card_ids().is_empty());
         win.close();
+        });
     }

@@ -96,9 +96,7 @@ use niridesk_design::validate_single_language_copy;
 
     #[test]
     fn studio_shell_navigate_to_card_switches_tab_and_survives_hydration() {
-        if !crate::init_adw_test_display() {
-            return;
-        }
+        crate::run_on_adw_test_thread(|| {
         let (runtime, fast_initial) = StudioRuntime::initialize_fast(true);
         let shell = build_studio_window(None, &runtime, &fast_initial, StudioTab::Home);
         shell.navigate_to_card(StudioTab::PerformanceGaming, "perf-scx-silicon");
@@ -150,6 +148,7 @@ use niridesk_design::validate_single_language_copy;
 
         shell.window.close();
         cold_shell.window.close();
+        });
     }
 
     #[test]

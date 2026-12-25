@@ -295,10 +295,42 @@ pub fn linked_adwaita_version() -> (u32, u32, u32) {
 
 
 #[cfg(test)]
-pub(crate) fn init_adw_test_display() -> bool {
-    // Check `gtk4::init()` + `Display::default()` BEFORE `libadwaita::init()` so headless CI
-    // never triggers `adw_init()` icon-theme Gtk-CRITICAL warnings or SIGSEGV on GTK 4.22+.
-    gtk4::init().is_ok()
-        && gtk4::gdk::Display::default().is_some()
-        && libadwaita::init().is_ok()
+pub(crate) fn run_on_adw_test_thread(f: impl FnOnce() + Send + 'static) {
+    use std::sync::{Mutex, OnceLock, mpsc};
+
+    type TestJob = (Box<dyn FnOnce() + Send + 'static>, mpsc::Sender<std::thread::Result<()>>);
+    static TX: OnceLock<Mutex<mpsc::Sender<TestJob>>> = OnceLock::new();
+
+    let tx_mutex = TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<TestJob>();
+        let _ = std::thread::Builder::new()
+            .name("studio-adw-test".to_string())
+            .spawn(move || {
+                // Initialize GTK4 / Display / Libadwaita once on this single dedicated thread so
+                // parallel `cargo test --workspace` never panics with "two different threads".
+                let ready = gtk4::init().is_ok()
+                    && gtk4::gdk::Display::default().is_some()
+                    && libadwaita::init().is_ok();
+                while let Ok((job, done_tx)) = rx.recv() {
+                    let outcome = if ready {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+                    } else {
+                        Ok(())
+                    };
+                    let _ = done_tx.send(outcome);
+                }
+            });
+        Mutex::new(tx)
+    });
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let sent = tx_mutex
+        .lock()
+        .is_ok_and(|tx| tx.send((Box::new(f), done_tx)).is_ok());
+    if !sent {
+        return;
+    }
+    if let Ok(Err(payload)) = done_rx.recv() {
+        std::panic::resume_unwind(payload);
+    }
 }
