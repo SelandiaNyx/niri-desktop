@@ -5,6 +5,16 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Round 5 Batch I71: `niridesk-studio` Part 1 Splits — Max Prod Drops `578 → 547` LoC (`2,049` `.rs` / `1,720` Tests!)
+- **`niridesk-studio` `domains/audio_capture/capture_record/wiring/`**: Split `wiring.rs` (`578` LoC) into 7 modules (`<= 237` LoC, `mod.rs` `51` LoC).
+- **`niridesk-studio` `domains/display_input/apps_peripherals/rgb_card/ene_section/`**: Split `ene_section.rs` (`553` LoC) into 5 modules (`<= 340` LoC, `mod.rs` `123` LoC); fixed two non-`Copy` `SemanticRoles` borrow sites and scoped zh_CN single-language test assertion in `ene_section/tests.rs` to static localized wrappers (`PermissionDenied` clean path + non-payload variants).
+- **`niridesk-studio` `domains/performance_gaming/wireless_battery/card_build/`**: Split `card_build.rs` (`552` LoC) into 7 modules (`<= 266` LoC, `mod.rs` `121` LoC); extracted `WeakRefreshSlot` alias and fixed whitespace typo in `sanitize_toast_error_text` test.
+- **`niridesk-studio` `domains/appearance/identity_account/user_account_card/`**: Split `user_account_card.rs` (`550` LoC) into 6 modules (`<= 285` LoC, `mod.rs` `90` LoC); fixed doc indentation and updated Bidi-spoofed shell test to verify raw literal `"/usr/bin/fish"` display without disguising as `"Fish"`.
+- **`niridesk-studio` `domains/disclosure_segmented/`**: Split `disclosure_segmented.rs` (`549` LoC) into 6 modules (`<= 264` LoC, `mod.rs` `30` LoC).
+- **`niridesk-studio` `domains/network_remote/wifi_interfaces/saved_profiles/`**: Split `saved_profiles.rs` (`547` LoC) into 5 modules (`<= 247` LoC, `mod.rs` `151` LoC); extracted `RefreshFnSlot` alias.
+- **Doc sync**: Updated `docs/FILE_MAP.md`, `HANDOVER.md`, `VALIDATION.md`, and `CHANGELOG.md`.
+- **Verified**: `cargo clippy -p niridesk-studio --all-targets --offline -- -D warnings` (0 warnings, 2.38s), `cargo test -p niridesk-studio --offline` (317/317), `cargo build --release -p niridesk-studio --bins --offline`, `./check.sh --config && ./check.sh --tests` exit 0 (`2,049` `.rs` / `1,662` prod / max `790` LoC / **max prod `547` LoC** / `250` `unsafe` 0 missing / **`SUITES=39 / 1,720 passed / 0 failed / 0 ignored`** / **8/8 `--self-test` green** incl. `niridesk-studio` `max_domain_min_w=706`, `widgets=23100`, `zh/en=11759`, `jump_cards_audited=111`, `css_validated=152`, `fast_init_ms=5`). Studio-only split (`niridesk-shell`/`stage`/`ipc`/`design`/`wayland` untouched; Chaos Monkey last verified green on I70 `85c65d2`).
+
 ### Round 5 Batch I70: `monkey/stage2_input` & `niridesk-sys` Security/IPC/Autostart Splits (2,019 `.rs` / 1,694 Tests!)
 - **`niridesk-ctl` `monkey/stage2_input/`**: Split `stage2_input.rs` (`624` LoC) into 5 Zero-GTK/Zero-`niridesk-sys` modules (`<= 344` LoC) with exact RNG order, Wayland keyboard gate, and zero threshold weakening.
 - **`niridesk-sys` `system_ops/storage_and_packages/packages_and_virt/`**: Split `packages_and_virt.rs` (`545` LoC) into 6 modules (`<= 224` LoC), preserving Polkit/argv bounds safety.
