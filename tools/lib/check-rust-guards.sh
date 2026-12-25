@@ -134,6 +134,45 @@ check_rust_production_guards() {
         done
     fi
 
+    # Rule 5.1 Permanent Regression Gate: zero `.unwrap()` / `.expect()` in non-test production code.
+    local strict_prod_rs=() unwrap_hits=() sp_rel="" sp_file=""
+    for sp_file in "${prod_rs[@]}"; do
+        sp_rel="${sp_file#"${root}/"}"
+        case "${sp_rel}" in
+            */lib_tests/*|*/self_test/*|*test*.rs) ;;
+            *) strict_prod_rs+=("${sp_file}") ;;
+        esac
+    done
+    if (( ${#strict_prod_rs[@]} > 0 )) && command -v awk >/dev/null 2>&1; then
+        local uw_line=""
+        while IFS= read -r uw_line; do
+            [[ -n "${uw_line}" ]] && unwrap_hits+=("${uw_line#"${root}/"}")
+        done < <(LC_ALL=C awk '
+            FNR == 1 { skip_test = 0; bc = 0 }
+            skip_test { next }
+            /^[[:space:]]*#\[cfg\(test\)\]/ { skip_test = 1; next }
+            {
+                s = $0; sub(/^[[:space:]]+/, "", s)
+                if (s ~ /^\/\//) next
+                if (bc > 0) {
+                    if (index(s, "*/") > 0) { bc = 0; sub(/^.*\*\//, "", s) } else next
+                }
+                while (index(s, "/*") > 0 && index(s, "*/") > index(s, "/*")) { sub(/\/\*([^*]|\*+[^\/])*\*+\//, "", s) }
+                if (index(s, "/*") > 0) { bc = 1; sub(/\/\*.*$/, "", s) }
+                sub(/\/\/.*$/, "", s)
+                if (s ~ /\.(unwrap|expect)\(/) printf "%s:%d: %s\n", FILENAME, FNR, s
+            }
+        ' "${strict_prod_rs[@]}")
+    fi
+    if (( ${#unwrap_hits[@]} == 0 )); then
+        step_ok "Zero .unwrap()/.expect() calls in production Rust code (${#strict_prod_rs[@]} files)"
+    else
+        local uh=""
+        for uh in "${unwrap_hits[@]}"; do
+            step_fail "Forbidden .unwrap()/.expect() in production Rust code: ${uh}"
+        done
+    fi
+
     # Pre-filter candidate production files before running the full Rust lexical + #[cfg(test)]
     # parser in awk so normal --config runs finish in milliseconds with zero false positives.
     local candidate_rs=()
