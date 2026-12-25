@@ -61,7 +61,7 @@ NiriDesk/
 │   │       ├── passkey/          # 纯 Rust WebAuthn / FIDO2 CTAP 2.1 通行密钥金库与 SO_PEERCRED SSH_AUTH_SOCK 代理（零浏览器登录态触碰）
 │   │       ├── process_tree/     # 5 阶段并查集混合智能应用分组树与 smaps_rollup PSS 聚合
 │   │       ├── desktop_modes/    # Focus / Gaming / Presentation / Eco 场景模式与原子 Undo 快照
-│   │       ├── lunar_calendar.rs # 纯 Rust 1900–2100 中国农历、24 节气与干支生肖算法
+│   │       ├── lunar_calendar/   # 纯 Rust 1900–2100 中国农历、24 节气与干支生肖算法
 │   │       ├── http_client.rs    # 共享纯 Rust reqwest + rustls 协议钉扎有界客户端
 │   │       ├── flatpak_containers/ # Flatseal 风格 Flatpak 用户权限覆写、Live Docker/Podman 容器控制与 Waydroid 应用启动器
 │   │       ├── device_tree/      # 零子进程 PCIe/IOMMU & USB 设备树、零 PII 脱敏诊断报告与统一单应用启动配方 (app_launch_profiles.json)
@@ -88,7 +88,7 @@ NiriDesk/
 │   │       ├── systemd_ctrl/     # User+System Polkit 单元启停/自启、systemctl cat、启动耗时分析、Snapper 概览
 │   │       ├── fs_safe/          # 安全 POSIX 原语：getpwuid_r 可信用户/家目录、严格 XDG 解析、O_NOFOLLOW 原子写/有界读取、0700 私有目录与图像魔数校验
 │   │       ├── polkit.rs         # 加固 Polkit (pkexec) 与有界子进程 I/O（env_clear 清空危险环境变量、超时杀除与 stdout/stderr 字节上限）
-│   │       └── hardware.rs / niri/ / audio.rs / brightness.rs / dbus_services.rs / sni_tray.rs / ai/ / capture/ / db/ / pam.rs / telemetry.rs / wireless_battery/
+│   │       └── hardware.rs / niri/ / audio.rs / brightness.rs / dbus_services.rs / sni_tray.rs / ai/ / capture/ / db/ / pam/ / telemetry.rs / wireless_battery/
 │   ├── niridesk-shell/    # 常驻空间守护进程（默认 VulkanFirst 渲染器 + StageUiResidencePolicy；src/backend/ 7 子模块 + src/daemon/ 11 子模块 + src/surfaces/ 含 rail/、quick_deck/、dynamic_island/、omniray/、notifications/、ai_drawer/ 等）
 │   ├── niridesk-studio/   # All-in-One 系统控制中枢（src/domains/ 11 个全模块化域目录 + 分段子标签工作区 + --tab/--card 深跳转 + --welcome/--oobe 向导）
 │   ├── niridesk-ctl/      # <0.5ms CLI 控制器（含 rail-reload、island、doctor --bundle）与模块化 src/monkey/（10 子模块）5 阶段 Chaos Monkey 压测套件

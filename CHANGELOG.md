@@ -5,6 +5,16 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Round 7 Batch I81: `niridesk-sys` Part 1 Splits (`2,234` `.rs` / `1,870` Tests!)
+- **`niridesk-sys` `apps_and_store/state_store/`**: Split `state_store.rs` (`515` LoC) into 6 modules (`mod.rs` `56`, `appearance.rs`, `wallpaper.rs`, `runtime_prefs.rs`, `loader.rs`, `tests.rs` `235`, +5 unit tests) preserving `fs_safe` bounded reads.
+- **`niridesk-sys` `lunar_calendar/`**: Split `lunar_calendar.rs` (`514` LoC) into 5 modules (`mod.rs` `100`, `tables.rs`, `solar_terms.rs`, `convert.rs`, `tests.rs` `122`, +1 unit test) with byte-identical lunar tables.
+- **`niridesk-sys` `system_ops/health_audit/types_and_guards/`**: Split `types_and_guards.rs` (`512` LoC) into 6 modules (`mod.rs` `36`, `models.rs`, `kdl_syntax.rs`, `niri_guards.rs`, `env_and_kernel.rs`, `tests.rs` `166`, +4 unit tests); widened internal items to `pub(in crate::system_ops::health_audit)`.
+- **`niridesk-sys` `os_convergence/users_biometrics_locale/`**: Split `users_biometrics_locale.rs` (`508` LoC) into 5 modules (`mod.rs` `36`, `users_groups.rs`, `fprintd_pam.rs`, `locale_vconsole.rs`, `tests.rs` `65`, +3 unit tests) preserving `7/7` `// SAFETY:` proofs & `getgrgid_r` `ERANGE` retry loop.
+- **`niridesk-sys` `deep_kernel/scx_sched/`**: Split `scx_sched.rs` (`508` LoC) into 6 modules (`mod.rs` `33`, `model.rs`, `probe.rs`, `render.rs`, `switch.rs`, `tests.rs` `238`, +8 unit tests).
+- **`niridesk-sys` `pam/`**: Split `pam.rs` (`505` LoC) into 6 modules (`mod.rs` `34`, `ffi.rs`, `secret.rs`, `conv.rs`, `auth.rs`, `tests.rs` `138`, +2 unit tests) preserving `33` `// SAFETY:` proofs & `ZeroizingBytes`; dropped unused `secure_zero_slice` re-export from `pam/mod.rs`.
+- **Doc sync**: Updated `README.md`, `docs/FILE_MAP.md`, `HANDOVER.md`, `VALIDATION.md`, and `CHANGELOG.md`.
+- **Verified**: `cargo clippy --workspace --all-targets --offline -- -D warnings` (0w, 22.44s), full 9-binary release build (2m 38s), `./check.sh --config && ./check.sh --tests` exit 0 (`10 docs, 0 broken links, 0 stale .rs refs`, **`2,234` `.rs` / `1,809` prod / max `790` / max prod `519` / `1,797` strict prod `0` unwrap/expect / `283` `unsafe` 0 missing / `SUITES=39 / 1,870 passed / 0 failed / 0 ignored` / 8/8 `--self-test` green**, `fast_init_ms=1`). Isolated 240 Hz headless Chaos Monkey (**both modes green first try**): **`CAIRO_SOLO` `ACTUAL_MRC=0`** (`p50=152 us`, `p95=5,006 us`, `p99=10,951 us`, `max=21,268 us`, `rss_delta_kib=5,132`, `fd_delta=0`, `gtk_warnings=[]`, `SHELL_ISSUES=0`, `NIRI_ISSUES=0`) and **`VULKAN_FIRST` `ACTUAL_MRC=0`** (`p50=142 us`, `p95=5,184 us`, `p99=8,891 us`, `max=19,562 us`, `rss_delta_kib=1,800`, `fd_delta=0`, `gtk_warnings=[]`, `SHELL_ISSUES=0`, `NIRI_ISSUES=0`).
+
 ### Round 7 Batch I80: Core Zero-GTK / Design / Wallpaperd / Stage / RGB / IPC Splits (`2,206` `.rs` / `1,847` Tests!)
 - **`niridesk-wallpaperd` `fit/`**: Split `fit.rs` (`509` LoC) into 5 modules (`mod.rs` `36`, `types.rs`, `geometry.rs`, `mpv_policy.rs`, `tests.rs` `231`, +5 unit tests).
 - **`niridesk-design` `css_flatten/`**: Split `css_flatten.rs` (`509` LoC) into 5 modules (`mod.rs` `57`, `color.rs`, `color_mix.rs`, `flatten.rs`, `tests.rs` `151`) with byte-identical flattened GTK 4.12 CSS output.

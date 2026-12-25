@@ -1,0 +1,140 @@
+//! `fprintd` biometric enrollment probing (`zbus`) and idempotent `pam_fprintd.so` PAM drop-in
+//! management.
+//!
+//! - **What this file owns**:
+//!   - [`FprintdPosture`] snapshot type and [`probe_fprintd_posture`] (`net.reactivated.Fprint`
+//!     system bus query bounded by a 700 ms timeout + bounded `/etc/pam.d/*` inspection).
+//!   - [`patch_pam_fprintd_text`] idempotent line insertion/removal and
+//!     [`configure_fprintd_pam_via_polkit`] backed-up atomic Polkit installation.
+//! - **Explicitly does NOT own**: GNOME Keyring PAM auto-unlock (`system_ops/keyring_audit/`),
+//!   user/group enumeration (`users_groups`), or locale/vconsole files (`locale_vconsole`).
+//! - **Safety invariants**: Restricts PAM edits to `ALLOWED_FPRINTD_PAM_SERVICES`, bounds every
+//!   `/etc/pam.d/*` read to 256 KiB via `read_string_bounded_strict`, and backs up before install.
+
+use std::path::Path;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use zbus::{Connection, OwnedObjectPath, Proxy};
+
+use crate::system_ops::SystemOpsError;
+
+use super::super::polkit_install_bytes;
+
+const FPRINTD_PAM_MARKER: &str = "# niridesk-fprintd";
+const FPRINTD_PAM_LINE: &str = "auth sufficient pam_fprintd.so # niridesk-fprintd";
+const ALLOWED_FPRINTD_PAM_SERVICES: &[&str] = &["niridesk-lock", "greetd", "polkit-1"];
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FprintdPosture {
+    pub fprintd_available: bool,
+    pub enrolled_fingers: Vec<String>,
+    pub pam_module_installed: bool,
+    pub lock_pam_enabled: bool,
+    pub greetd_pam_enabled: bool,
+    pub polkit_pam_enabled: bool,
+}
+
+fn pam_has_fprintd(path: &Path) -> bool {
+    crate::fs_safe::read_string_bounded_strict(path, 256 * 1024, false)
+        .ok()
+        .is_some_and(|s| {
+            s.lines()
+                .any(|l| !l.trim_start().starts_with('#') && l.contains("pam_fprintd.so"))
+        })
+}
+
+/// Probe `fprintd` fingerprint enrollment status via `zbus` and PAM configuration files.
+pub async fn probe_fprintd_posture(username: &str) -> FprintdPosture {
+    let pam_module_installed = Path::new("/usr/lib/security/pam_fprintd.so").is_file();
+    let lock_pam_enabled = pam_has_fprintd(Path::new("/etc/pam.d/niridesk-lock"));
+    let greetd_pam_enabled = pam_has_fprintd(Path::new("/etc/pam.d/greetd"));
+    let polkit_pam_enabled = pam_has_fprintd(Path::new("/etc/pam.d/polkit-1"));
+
+    let query = async {
+        let conn = Connection::system().await.ok()?;
+        let mgr = Proxy::new(
+            &conn,
+            "net.reactivated.Fprint",
+            "/net/reactivated/Fprint/Manager",
+            "net.reactivated.Fprint.Manager",
+        )
+        .await
+        .ok()?;
+        let dev_path: OwnedObjectPath = mgr.call("GetDefaultDevice", &()).await.ok()?;
+        let dev = Proxy::new(
+            &conn,
+            "net.reactivated.Fprint",
+            dev_path.as_str(),
+            "net.reactivated.Fprint.Device",
+        )
+        .await
+        .ok()?;
+        let fingers: Vec<String> = dev.call("ListEnrolledFingers", &(username,)).await.ok()?;
+        Some(fingers)
+    };
+    let (fprintd_available, enrolled_fingers) = match tokio::time::timeout(
+        Duration::from_millis(700),
+        query,
+    )
+    .await
+    {
+        Ok(Some(f)) => (true, f),
+        _ => (false, Vec::new()),
+    };
+
+    FprintdPosture {
+        fprintd_available,
+        enrolled_fingers,
+        pam_module_installed,
+        lock_pam_enabled,
+        greetd_pam_enabled,
+        polkit_pam_enabled,
+    }
+}
+
+/// Idempotently insert or remove the managed `auth sufficient pam_fprintd.so` line.
+pub fn patch_pam_fprintd_text(existing: &str, enable: bool) -> String {
+    let mut lines: Vec<String> = existing
+        .lines()
+        .filter(|l| !l.contains(FPRINTD_PAM_MARKER))
+        .map(ToOwned::to_owned)
+        .collect();
+    if enable {
+        let already = lines
+            .iter()
+            .any(|l| !l.trim_start().starts_with('#') && l.contains("pam_fprintd.so"));
+        if !already {
+            let insert_at = lines
+                .iter()
+                .position(|l| l.trim_start().starts_with("auth"))
+                .unwrap_or(lines.len());
+            lines.insert(insert_at, FPRINTD_PAM_LINE.to_string());
+        }
+    }
+    let mut out = lines.join("\n");
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+/// Safely enable or disable `pam_fprintd.so` on an allowlisted PAM service with backup + Polkit.
+pub fn configure_fprintd_pam_via_polkit(service: &str, enable: bool) -> Result<(), SystemOpsError> {
+    if !ALLOWED_FPRINTD_PAM_SERVICES.contains(&service) {
+        return Err(SystemOpsError::PermissionDenied(format!(
+            "PAM service '{service}' is not allowlisted for fprintd governance"
+        )));
+    }
+    let path = Path::new("/etc/pam.d").join(service);
+    let existing = crate::fs_safe::read_string_bounded_strict(&path, 256 * 1024, false)
+        .unwrap_or_default();
+    let updated = patch_pam_fprintd_text(&existing, enable);
+    polkit_install_bytes(
+        &format!("pam-fprintd-{service}"),
+        &path,
+        updated.as_bytes(),
+        "0644",
+        "configure fprintd PAM",
+    )
+}
