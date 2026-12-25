@@ -5,10 +5,14 @@ use std::fs;
 use std::io::Cursor;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use niridesk_wayland::{CapturedFrame, OutputTransform, ShmPixelFormat};
 
-use super::clipboard_ocr::read_pipe_capped_and_drain;
+use super::clipboard_ocr::{
+    is_valid_mime_type, read_pipe_capped_and_drain, run_command_with_timeout,
+    run_stdin_only_with_timeout, sanitize_ocr_text, sanitize_status_text,
+};
 use super::*;
 use crate::error::CaptureError;
 
@@ -182,4 +186,136 @@ fn read_pipe_capped_and_drain_caps_memory_while_consuming_entire_stream() {
     assert_eq!(kept.len(), 1024);
     assert!(kept.iter().all(|&b| b == b'Z'));
     assert_eq!(cursor.position() as usize, input.len());
+}
+
+#[test]
+fn parse_tesseract_list_langs_filters_flags_bidi_and_invalid_tokens() {
+    let raw = concat!(
+        "List of available languages in \"/usr/share/tessdata/\" (6):\n",
+        "-evil\n",
+        "--psm\n",
+        "../etc/passwd\n",
+        "\u{202E}eng\u{0007}\n",
+        "\x1b[31mchi_sim\n",
+        "chi_sim\n",
+        "eng\n",
+        "eng\n",
+        "osd\n",
+    );
+    assert_eq!(parse_tesseract_list_langs(raw), vec!["chi_sim", "eng", "osd"]);
+}
+
+#[test]
+fn sanitize_status_and_ocr_text_strip_bidi_ansi_and_controls() {
+    let dirty = "  \u{202E}err\x1b[31m\x07\r\n\t\u{2066}boom\u{2069}\u{061C}\u{200F}\x00\x7f  ";
+    assert_eq!(sanitize_status_text(dirty, 64), "err boom");
+    assert_eq!(sanitize_status_text(dirty, 0), "");
+    assert_eq!(sanitize_status_text("a   b", 2), "a");
+    assert_eq!(sanitize_status_text("a   b", 3), "a b");
+    assert_eq!(sanitize_status_text("\u{202E}\u{2066}\x07\n ", 32), "");
+
+    let ocr_dirty = "  line1\u{202E}\r\n\tline2\u{2066}\x07\x00  ";
+    assert_eq!(sanitize_ocr_text(ocr_dirty), "line1\n\tline2");
+}
+
+#[test]
+fn mime_type_validator_accepts_valid_and_rejects_flag_injection_or_bidi() {
+    assert!(is_valid_mime_type("image/png"));
+    assert!(is_valid_mime_type("text/plain;charset=utf-8"));
+    assert!(is_valid_mime_type("application/vnd.custom+json; charset=UTF-8"));
+
+    let too_long = format!("text/{}", "a".repeat(130));
+    for bad in [
+        "",
+        "-c",
+        "--paste-once",
+        "--type=image/png",
+        "image/png\n--clear",
+        "image/png\u{202E}",
+        "noslash",
+        "a/b/c",
+        "text/plain;",
+        "text/plain;badparam",
+        too_long.as_str(),
+    ] {
+        assert!(!is_valid_mime_type(bad), "expected MIME rejection for {bad:?}");
+    }
+}
+
+#[test]
+fn copy_bytes_to_wl_clipboard_rejects_flag_like_or_bidi_mime_without_spawning() {
+    let flag_err = copy_bytes_to_wl_clipboard("--paste-once", b"x")
+        .expect_err("flag-like MIME must be rejected");
+    assert!(
+        matches!(flag_err, CaptureError::CommandFailed(ref m) if m.contains("rejected unsafe clipboard MIME type")),
+        "unexpected error: {flag_err:?}"
+    );
+
+    let bidi_err = copy_bytes_to_wl_clipboard("image/png\u{202E}", b"x")
+        .expect_err("bidi MIME must be rejected");
+    let bidi_msg = bidi_err.to_string();
+    assert!(bidi_msg.contains("rejected unsafe clipboard MIME type"));
+    assert!(!bidi_msg.contains('\u{202E}'));
+}
+
+#[test]
+fn command_runners_reject_leading_dash_program_names() {
+    let err1 = run_command_with_timeout("-evil", &[], None, Duration::from_millis(50), 1024)
+        .expect_err("leading-dash program must fail");
+    assert!(err1.to_string().contains("rejected unsafe command name"));
+
+    let err2 = run_stdin_only_with_timeout("--clear", &[], b"x", Duration::from_millis(50))
+        .expect_err("leading-dash stdin program must fail");
+    assert!(err2.to_string().contains("rejected unsafe command name"));
+}
+
+#[test]
+fn command_runners_enforce_timeout_kill_and_sanitize_stderr() {
+    let started = Instant::now();
+    let timeout_err = run_command_with_timeout(
+        "/bin/sh",
+        &["-c", "sleep 10"],
+        None,
+        Duration::from_millis(100),
+        1024,
+    )
+    .expect_err("hanging child must time out");
+    assert!(timeout_err.to_string().contains("timed out"));
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    let started_stdin = Instant::now();
+    let stdin_timeout_err = run_stdin_only_with_timeout(
+        "/bin/sh",
+        &["-c", "sleep 10"],
+        b"payload",
+        Duration::from_millis(100),
+    )
+    .expect_err("hanging stdin child must time out");
+    assert!(stdin_timeout_err.to_string().contains("timed out"));
+    assert!(started_stdin.elapsed() < Duration::from_secs(2));
+
+    let (ok_status, ok_out, _) = run_command_with_timeout(
+        "/bin/sh",
+        &["-c", "printf 'ok\\n'"],
+        None,
+        Duration::from_secs(2),
+        1024,
+    )
+    .expect("short shell command should succeed");
+    assert!(ok_status.success());
+    assert_eq!(ok_out, b"ok\n");
+
+    let (fail_status, _, fail_err) = run_command_with_timeout(
+        "/bin/sh",
+        &["-c", "cat >&2; exit 3"],
+        Some("err\u{202E}\x1b[31mboom\n".as_bytes()),
+        Duration::from_secs(2),
+        1024,
+    )
+    .expect("failing shell command should return exit status");
+    assert!(!fail_status.success());
+    assert_eq!(
+        sanitize_status_text(&String::from_utf8_lossy(&fail_err), 64),
+        "errboom"
+    );
 }

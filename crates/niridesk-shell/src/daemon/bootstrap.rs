@@ -29,7 +29,7 @@ use niridesk_ipc::DaemonEvent;
 use niridesk_sys::BrightnessBackend;
 use tokio::sync::{broadcast, mpsc};
 
-use super::startup_wiring::wire_startup_signals_and_timers;
+use super::startup_wiring::{remove_source_if_live, wire_startup_signals_and_timers};
 use super::{CssCacheKey, ShellCoordinator, stage_rail_bridge, theme_engine};
 use crate::backend::BackendHandle;
 use crate::state::{ShellModel, UiEvent};
@@ -239,6 +239,7 @@ impl ShellCoordinator {
             last_stage_tray_anchor: None,
             residence_policy: initial_residence,
             eco_idle_trim_timer: None,
+            startup_clock_timer: None,
             _focus_timer_stage_sub: None,
             wallpaper,
             rail,
@@ -258,7 +259,8 @@ impl ShellCoordinator {
         coord.sync_compositor_blur_all();
 
         let rc = Rc::new(RefCell::new(coord));
-        wire_startup_signals_and_timers(&rc);
+        let clock_timer_sid = wire_startup_signals_and_timers(&rc);
+        rc.borrow_mut().startup_clock_timer = Some(clock_timer_sid);
         rc
     }
 }
@@ -283,6 +285,7 @@ impl Drop for ShellCoordinator {
         if let Some(src) = self.eco_idle_trim_timer.take() {
             src.remove();
         }
+        remove_source_if_live(&mut self.startup_clock_timer);
         theme_engine::cancel_day_night_scheduler();
     }
 }

@@ -3,11 +3,18 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use super::ipc_query::{MAX_NIRI_JSON_BYTES, query_niri_socket_variant, unwrap_niri_variant_json};
+use super::ipc_query::{
+    ChildReapGuard, MAX_NIRI_JSON_BYTES, is_safe_niri_subcmd, is_safe_niri_variant,
+    query_niri_socket_variant, run_niri_cli_bounded, sanitize_ipc_text, unwrap_niri_variant_json,
+};
 use super::{RectF, SnapSolver, SnapTargetKind};
 
 const SAMPLE_OUTPUTS_JSON: &str = r#"{
@@ -272,4 +279,135 @@ fn direct_niri_socket_ipc_queries_variants_and_rejects_errors_and_oversized_payl
 
     let _ = server.join();
     let _ = fs::remove_dir_all(&sock_dir);
+}
+
+#[test]
+fn niri_variant_and_subcmd_validators_reject_injection_and_flags() {
+    for good in ["Outputs", "Workspaces", "Windows"] {
+        assert!(is_safe_niri_variant(good));
+    }
+    let long = "a".repeat(65);
+    for bad in [
+        "",
+        "-j",
+        "--help",
+        "Outputs\"\n\"Action",
+        "Outputs\u{202E}",
+        "../sock",
+        long.as_str(),
+    ] {
+        assert!(!is_safe_niri_variant(bad), "expected variant rejection for {bad:?}");
+    }
+
+    for good in ["outputs", "workspaces", "windows", "overview-state"] {
+        assert!(is_safe_niri_subcmd(good));
+    }
+    for bad in [
+        "",
+        "-j",
+        "--json",
+        "Outputs",
+        "outputs;id",
+        "outputs\u{202E}",
+        "outputs\n",
+        long.as_str(),
+    ] {
+        assert!(!is_safe_niri_subcmd(bad), "expected subcmd rejection for {bad:?}");
+    }
+}
+
+#[test]
+fn query_niri_socket_variant_rejects_unsafe_variant_before_connecting() {
+    let missing = Path::new("/nonexistent/niridesk-snap.sock");
+    assert!(query_niri_socket_variant(missing, "Outputs\"\n\"Err").is_none());
+    assert!(query_niri_socket_variant(missing, "-evil").is_none());
+    assert!(query_niri_socket_variant(missing, "Outputs\u{202E}").is_none());
+    assert!(query_niri_socket_variant(Path::new(""), "Outputs").is_none());
+}
+
+#[test]
+fn sanitize_ipc_text_strips_bidi_ansi_controls_and_caps_length() {
+    let dirty = "  \u{202E}err\x1b[31m\x07\r\n\t\u{2066}msg\u{2069}\u{061C}\u{200E}\x00  ";
+    assert_eq!(sanitize_ipc_text(dirty, 64), "err msg");
+    assert_eq!(sanitize_ipc_text(dirty, 0), "");
+    assert_eq!(sanitize_ipc_text("a   b", 2), "a");
+    assert_eq!(sanitize_ipc_text("a   b", 3), "a b");
+    assert_eq!(sanitize_ipc_text("\u{202E}\u{2066}\x07\n ", 32), "");
+}
+
+#[test]
+fn run_niri_cli_bounded_rejects_leading_dash_program_and_subcmd() {
+    let prog_err = run_niri_cli_bounded("-niri", "outputs", Duration::from_millis(50), 1024)
+        .expect_err("leading-dash program must fail");
+    assert!(prog_err.contains("rejected unsafe command name"));
+
+    let flag_err = run_niri_cli_bounded("/bin/sh", "--help", Duration::from_millis(50), 1024)
+        .expect_err("flag subcmd must fail");
+    assert!(flag_err.contains("rejected unsafe subcommand"));
+
+    let bidi_err = run_niri_cli_bounded("/bin/sh", "bad\u{202E}cmd", Duration::from_millis(50), 1024)
+        .expect_err("bidi subcmd must fail");
+    assert!(bidi_err.contains("rejected unsafe subcommand"));
+    assert!(!bidi_err.contains('\u{202E}'));
+}
+
+#[test]
+fn run_niri_cli_bounded_kills_hanging_child_and_enforces_stdout_cap() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("niridesk-snap-cli-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("fake-niri.sh");
+    let body = r#"#!/bin/sh
+case "$3" in
+    outputs) sleep 10 ;;
+    workspaces) printf '0123456789abcdef0123456789abcdef' ;;
+    windows) printf '{}' ;;
+    *) exit 7 ;;
+esac
+"#;
+    fs::write(&script, body).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    let prog = script.to_str().unwrap();
+
+    let started = Instant::now();
+    let timeout_err = run_niri_cli_bounded(prog, "outputs", Duration::from_millis(120), 1024)
+        .expect_err("hanging fake niri must time out");
+    assert!(timeout_err.contains("timed out"));
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    let cap_err = run_niri_cli_bounded(prog, "workspaces", Duration::from_secs(2), 16)
+        .expect_err("oversized stdout must fail");
+    assert!(cap_err.contains("byte safety limit"));
+
+    let ok = run_niri_cli_bounded(prog, "windows", Duration::from_secs(2), 1024)
+        .expect("valid json should succeed");
+    assert_eq!(ok, "{}");
+
+    let exit_err = run_niri_cli_bounded(prog, "layers", Duration::from_secs(2), 1024)
+        .expect_err("non-zero exit must fail");
+    assert!(exit_err.contains("exited with status"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn child_reap_guard_kills_and_reaps_running_child_on_drop() {
+    let child = Command::new("sleep")
+        .arg("30")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .expect("spawn sleep");
+    let pid = child.id();
+    let proc_dir = Path::new("/proc").join(pid.to_string());
+    assert!(proc_dir.exists());
+    {
+        let _guard = ChildReapGuard::new(child);
+    }
+    assert!(!proc_dir.exists(), "reaped child pid {pid} must not linger");
 }

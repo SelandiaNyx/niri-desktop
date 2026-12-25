@@ -534,3 +534,261 @@ fn probe_topology_sorts_drm_cards_numerically_and_preserves_d3cold_guard() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn synthesize_checks_all_ok_branches() {
+    let report = sample_report();
+    let mut env_audit = report.env_audit.clone();
+    env_audit
+        .vars
+        .insert("WAYLAND_DISPLAY".into(), "wayland-1".into());
+    let mut units = report.units.clone();
+    units.push(DoctorUnitStatus {
+        id: "xdg-desktop-portal-gnome.service".into(),
+        load_state: "loaded".into(),
+        active_state: "active".into(),
+        sub_state: "running".into(),
+        result: "success".into(),
+        n_restarts: 0,
+        memory_current_bytes: None,
+    });
+    let checks = checks::synthesize_checks(
+        &report.topology,
+        &report.niri_validate,
+        &units,
+        &report.shell,
+        &report.stage,
+        &env_audit,
+        0,
+    );
+    let expected = [
+        ("niri-config", CheckSeverity::Ok, "ok"),
+        ("shell-ipc", CheckSeverity::Ok, "115us"),
+        ("stage-engine", CheckSeverity::Ok, "92us"),
+        ("systemd-shell", CheckSeverity::Ok, "active"),
+        ("screencast-portal", CheckSeverity::Ok, "active"),
+        ("gpu-discovery", CheckSeverity::Ok, "2"),
+        ("wayland-session", CheckSeverity::Ok, "online"),
+        ("journal-warnings", CheckSeverity::Ok, "0"),
+    ];
+    assert_eq!(checks.len(), expected.len());
+    for (chk, (id, sev, detail)) in checks.iter().zip(expected) {
+        assert_eq!(chk.id, id);
+        assert_eq!(chk.severity, sev, "unexpected severity for {id}");
+        assert_eq!(chk.detail, detail, "unexpected detail for {id}");
+    }
+}
+
+#[test]
+fn synthesize_checks_warn_and_fail_branches_including_portal_wlr_and_tool_missing() {
+    let report = sample_report();
+    fn find_check<'a>(checks: &'a [DoctorCheck], id: &str) -> &'a DoctorCheck {
+        checks
+            .iter()
+            .find(|c| c.id == id)
+            .unwrap_or_else(|| panic!("missing check '{id}'"))
+    }
+
+    // Case 1: `niri` missing => Warn (not Fail), portal via wlr => Ok, empty GPUs/offline IPC => Warn.
+    let mut empty_topo = report.topology.clone();
+    empty_topo.gpus.clear();
+    let missing_niri = NiriValidateResult {
+        status: "tool_missing".into(),
+        config_path: "~/.config/niri/config.kdl".into(),
+        ok: false,
+        output: String::new(),
+    };
+    let wlr_only = vec![DoctorUnitStatus {
+        id: "xdg-desktop-portal-wlr.service".into(),
+        load_state: "loaded".into(),
+        active_state: "active".into(),
+        sub_state: "running".into(),
+        result: "success".into(),
+        n_restarts: 0,
+        memory_current_bytes: None,
+    }];
+    let offline_shell = DoctorShellProbe {
+        reachable: false,
+        ipc_rtt_us: None,
+        ..report.shell.clone()
+    };
+    let offline_stage = DoctorStageProbe::default();
+    let no_wayland = DoctorEnvAudit {
+        vars: std::collections::BTreeMap::new(),
+        niri_socket_set: false,
+        dbus_session_set: false,
+        binaries: std::collections::BTreeMap::new(),
+    };
+    let warn_checks = checks::synthesize_checks(
+        &empty_topo,
+        &missing_niri,
+        &wlr_only,
+        &offline_shell,
+        &offline_stage,
+        &no_wayland,
+        7,
+    );
+    assert_eq!(find_check(&warn_checks, "niri-config").severity, CheckSeverity::Warn);
+    assert_eq!(find_check(&warn_checks, "niri-config").detail, "tool_missing");
+    assert_eq!(find_check(&warn_checks, "shell-ipc").severity, CheckSeverity::Warn);
+    assert_eq!(find_check(&warn_checks, "shell-ipc").detail, "offline");
+    assert_eq!(find_check(&warn_checks, "stage-engine").severity, CheckSeverity::Warn);
+    assert_eq!(find_check(&warn_checks, "stage-engine").detail, "offline");
+    assert_eq!(find_check(&warn_checks, "systemd-shell").severity, CheckSeverity::Warn);
+    assert_eq!(find_check(&warn_checks, "systemd-shell").detail, "unknown");
+    assert_eq!(find_check(&warn_checks, "screencast-portal").severity, CheckSeverity::Ok);
+    assert_eq!(find_check(&warn_checks, "screencast-portal").detail, "active");
+    assert_eq!(find_check(&warn_checks, "gpu-discovery").severity, CheckSeverity::Warn);
+    assert_eq!(find_check(&warn_checks, "gpu-discovery").detail, "0");
+    assert_eq!(find_check(&warn_checks, "wayland-session").severity, CheckSeverity::Warn);
+    assert_eq!(find_check(&warn_checks, "wayland-session").detail, "headless_or_external");
+    assert_eq!(find_check(&warn_checks, "journal-warnings").severity, CheckSeverity::Warn);
+    assert_eq!(find_check(&warn_checks, "journal-warnings").detail, "7");
+
+    // Case 2: Invalid Niri config => Fail, inactive units => Warn, socket without WAYLAND_DISPLAY => Warn.
+    let invalid_niri = NiriValidateResult {
+        status: "invalid".into(),
+        config_path: "~/.config/niri/config.kdl".into(),
+        ok: false,
+        output: "syntax error".into(),
+    };
+    let inactive_units = vec![DoctorUnitStatus {
+        id: "niridesk-shell.service".into(),
+        load_state: "loaded".into(),
+        active_state: "inactive".into(),
+        sub_state: "dead".into(),
+        result: "success".into(),
+        n_restarts: 1,
+        memory_current_bytes: None,
+    }];
+    let socket_only = DoctorEnvAudit {
+        vars: std::collections::BTreeMap::new(),
+        niri_socket_set: true,
+        dbus_session_set: true,
+        binaries: std::collections::BTreeMap::new(),
+    };
+    let fail_checks = checks::synthesize_checks(
+        &report.topology,
+        &invalid_niri,
+        &inactive_units,
+        &report.shell,
+        &report.stage,
+        &socket_only,
+        0,
+    );
+    assert_eq!(find_check(&fail_checks, "niri-config").severity, CheckSeverity::Fail);
+    assert_eq!(find_check(&fail_checks, "niri-config").detail, "invalid");
+    assert_eq!(find_check(&fail_checks, "systemd-shell").severity, CheckSeverity::Warn);
+    assert_eq!(find_check(&fail_checks, "systemd-shell").detail, "inactive");
+    assert_eq!(find_check(&fail_checks, "screencast-portal").severity, CheckSeverity::Warn);
+    assert_eq!(find_check(&fail_checks, "screencast-portal").detail, "inactive");
+    assert_eq!(find_check(&fail_checks, "wayland-session").severity, CheckSeverity::Warn);
+    assert_eq!(find_check(&fail_checks, "wayland-session").detail, "online");
+}
+
+#[test]
+fn write_doctor_bundle_scrubs_pem_ssh_and_auth_headers_with_zero_pii_audit() {
+    let dir = temp_dir("bundle-hardened");
+    let ctx = sample_ctx();
+    let mut report = sample_report();
+    report.niri_validate.output = "\
+ok
+X-API-Key=niri_eq_secret_99
+X-Auth-Token: niri_colon_tok_77
+"
+    .into();
+    report.journal_digest = "\
+aliceuser@workstation99 /home/aliceuser/.ssh/id_ed25519
+-----BEGIN RSA PRIVATE KEY-----
+MIIEvFakeBundleRsaBodyLine==
+-----END RSA PRIVATE KEY-----
+-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEFakeBundle==
+-----END OPENSSH PRIVATE KEY-----
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl aliceuser@workstation99
+x-api-key: journal_api_secret_55
+x-auth-token=journal_auth_secret_44
+"
+    .into();
+
+    let out_path = dir.join("hardened.tar.gz");
+    let outcome = write_doctor_bundle(&out_path, &report, &ctx).unwrap();
+    assert!(outcome.redactions_applied > report.redactions_applied);
+
+    let gz = GzDecoder::new(File::open(&out_path).unwrap());
+    let mut ar = Archive::new(gz);
+    for entry in ar.entries().unwrap() {
+        let mut entry = entry.unwrap();
+        let name = entry.path().unwrap().to_string_lossy().into_owned();
+        let mut body = String::new();
+        entry.read_to_string(&mut body).unwrap();
+        assert!(
+            audit_no_pii_leaks(&body, &ctx).is_ok(),
+            "PII audit failed in {name}:\n{body}"
+        );
+        for leaked in [
+            "aliceuser",
+            "workstation99",
+            "niri_eq_secret_99",
+            "niri_colon_tok_77",
+            "MIIEvFakeBundleRsaBodyLine",
+            "b3BlbnNzaC1rZXktdjEFakeBundle",
+            "BEGIN RSA PRIVATE KEY",
+            "BEGIN OPENSSH PRIVATE KEY",
+            "AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl",
+            "journal_api_secret_55",
+            "journal_auth_secret_44",
+        ] {
+            assert!(!body.contains(leaked), "leaked '{leaked}' in {name}:\n{body}");
+        }
+    }
+
+    // Existing directory destination must be rejected cleanly.
+    let sub_dir = dir.join("existing-dir");
+    fs::create_dir_all(&sub_dir).unwrap();
+    assert!(write_doctor_bundle(&sub_dir, &report, &ctx).is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn write_doctor_bundle_tar_headers_strip_host_metadata_and_match_manifest() {
+    let dir = temp_dir("bundle-meta");
+    let ctx = sample_ctx();
+    let report = sample_report();
+    let out_path = dir.join("meta.tar.gz");
+
+    let outcome = write_doctor_bundle(&out_path, &report, &ctx).unwrap();
+    assert_eq!(outcome.entries, 9);
+    assert_eq!(fs::metadata(&out_path).unwrap().permissions().mode() & 0o777, 0o600);
+
+    let gz = GzDecoder::new(File::open(&out_path).unwrap());
+    let mut ar = Archive::new(gz);
+    let mut actual_files = BTreeSet::new();
+    let mut manifest_files = BTreeSet::new();
+    for entry in ar.entries().unwrap() {
+        let mut entry = entry.unwrap();
+        let hdr = entry.header();
+        assert_eq!(hdr.uid().unwrap(), 0);
+        assert_eq!(hdr.gid().unwrap(), 0);
+        assert_eq!(hdr.mtime().unwrap(), 0);
+        assert_eq!(hdr.mode().unwrap() & 0o777, 0o644);
+        assert_eq!(hdr.username().unwrap().unwrap_or(""), "");
+        assert_eq!(hdr.groupname().unwrap().unwrap_or(""), "");
+        let name = entry.path().unwrap().to_string_lossy().into_owned();
+        let mut body = String::new();
+        entry.read_to_string(&mut body).unwrap();
+        assert!(audit_no_pii_leaks(&body, &ctx).is_ok(), "PII leaked in {name}");
+        if name == "niridesk-doctor/manifest.json" {
+            let val: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(val["schema"], "niridesk.doctor.v1");
+            for item in val["files"].as_array().unwrap() {
+                manifest_files.insert(item.as_str().unwrap().to_string());
+            }
+        }
+        actual_files.insert(name);
+    }
+    assert_eq!(manifest_files, actual_files);
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -12,7 +12,8 @@
 //!
 //! ## Concurrency & Shutdown Invariants
 //! - Tokio worker threads never touch GTK widgets; every cross-thread event crosses via `mpsc`.
-//! - On shutdown, the periodic WAL timer is removed before a final passive checkpoint runs,
+//! - On shutdown, the day/night scheduler, 15s startup clock/reminder timer, and periodic WAL/OOBE
+//!   timers are removed safely before a final passive checkpoint runs,
 //!   `ApplicationHoldGuard` is released, `ipc_handle.shutdown()` completes, and backend shutdown
 //!   is awaited up to 1200ms before `rt.shutdown_background()`.
 
@@ -36,6 +37,7 @@ use crate::backend::spawn_backend_hub;
 use crate::cli::ShellCliArgs;
 use crate::daemon::ShellCoordinator;
 use crate::daemon::ipc_dispatch::MainLoopIpcCall;
+use crate::daemon::remove_source_if_live;
 use crate::daemon::theme_engine::install_day_night_scheduler;
 use crate::state::{BackendCommand, ShellModel, UiEvent};
 
@@ -220,12 +222,18 @@ pub fn run_shell_daemon(args: ShellCliArgs) -> Result<(), String> {
                 glib::MainContext::default().spawn_local(async move {
                     if rx_quit.recv().await.is_some() {
                         crate::daemon::theme_engine::cancel_day_night_scheduler();
-                        for slot in [wal_timer_quit, oobe_timer_quit] {
-                            if let Some(sid) = slot.borrow_mut().take()
-                                && glib::MainContext::default().find_source_by_id(&sid).is_some()
-                            {
-                                sid.remove();
+                        match coord_quit.try_borrow_mut() {
+                            Ok(mut guard) => {
+                                remove_source_if_live(&mut guard.startup_clock_timer);
                             }
+                            Err(_) => {
+                                tracing::warn!(
+                                    "ShellCoordinator busy during shutdown; deferring startup clock timer removal to Drop"
+                                );
+                            }
+                        }
+                        for slot in [wal_timer_quit, oobe_timer_quit] {
+                            remove_source_if_live(&mut slot.borrow_mut());
                         }
                         if let Err(e) = coord_quit.borrow().model.store.checkpoint_wal_passive() {
                             tracing::warn!(error = %e, "shutdown passive SQLite WAL checkpoint failed");

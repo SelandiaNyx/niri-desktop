@@ -9,6 +9,9 @@ use niridesk_ipc::UiLocale;
 use niridesk_sys::{MprisPlaybackStatus, MprisTrackInfo, SinkInfo, StateStore, UserDesktopState};
 use tokio::sync::mpsc;
 
+use super::super::audio_brightness::{
+    clamp_deck_brightness_pct, clamp_deck_volume_pct, format_sink_row_label,
+};
 use super::super::media_telemetry::{
     ALBUM_ART_CACHE_CAP, AlbumArtCache, format_mpris_elapsed_total, format_mpris_time_us,
     validate_local_art_path,
@@ -276,6 +279,258 @@ fn quick_deck_mixer_mic_mute_and_mpris2_widgets_wire_and_stay_locale_pure() {
 }
 
 // ---------------------------------------------------------------------------
-// Focus / Pomodoro & 20-20-20 Eye-Break Timer Capsule Unit Tests (Track W7-B)
+// Audio / Brightness Finite Clamping, Weak Refs & Untrusted Display Hardening
 // ---------------------------------------------------------------------------
+
+#[test]
+fn clamp_deck_volume_pct_guards_non_finite_and_bounds() {
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(clamp_deck_volume_pct(bad), 0);
+    }
+    assert_eq!(clamp_deck_volume_pct(f64::MIN), 0);
+    assert_eq!(clamp_deck_volume_pct(-50.0), 0);
+    assert_eq!(clamp_deck_volume_pct(0.0), 0);
+    assert_eq!(clamp_deck_volume_pct(0.4), 0);
+    assert_eq!(clamp_deck_volume_pct(0.6), 1);
+    assert_eq!(clamp_deck_volume_pct(64.5), 65);
+    assert_eq!(clamp_deck_volume_pct(100.0), 100);
+    assert_eq!(clamp_deck_volume_pct(149.6), 150);
+    assert_eq!(clamp_deck_volume_pct(150.0), 150);
+    assert_eq!(clamp_deck_volume_pct(999.0), 150);
+    assert_eq!(clamp_deck_volume_pct(f64::MAX), 150);
+}
+
+#[test]
+fn clamp_deck_brightness_pct_guards_non_finite_and_bounds() {
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(clamp_deck_brightness_pct(bad), 50);
+    }
+    assert_eq!(clamp_deck_brightness_pct(f64::MIN), 1);
+    assert_eq!(clamp_deck_brightness_pct(-10.0), 1);
+    assert_eq!(clamp_deck_brightness_pct(0.0), 1);
+    assert_eq!(clamp_deck_brightness_pct(0.4), 1);
+    assert_eq!(clamp_deck_brightness_pct(1.0), 1);
+    assert_eq!(clamp_deck_brightness_pct(49.4), 49);
+    assert_eq!(clamp_deck_brightness_pct(49.6), 50);
+    assert_eq!(clamp_deck_brightness_pct(100.0), 100);
+    assert_eq!(clamp_deck_brightness_pct(150.0), 100);
+    assert_eq!(clamp_deck_brightness_pct(f64::MAX), 100);
+}
+
+#[test]
+fn format_sink_row_label_sanitizes_bidi_controls_and_falls_back_cleanly() {
+    let mk_sink = |name: &str, description: &str, vol: u16, is_default: bool| SinkInfo {
+        index: 7,
+        name: name.to_string(),
+        description: description.to_string(),
+        volume_percent: vol,
+        muted: false,
+        is_default,
+        icon_name: None,
+        active_port: None,
+        state: "RUNNING".to_string(),
+    };
+
+    let (label, is_user) = format_sink_row_label(
+        &mk_sink(
+            "alsa_output.raw-id",
+            "  \u{202E}Safe\r\n\tSink\u{2066}\x1B\u{FEFF}  ",
+            250,
+            true,
+        ),
+        UiLocale::EnUs,
+    );
+    assert_eq!(label, "● Safe Sink (150%)");
+    assert!(is_user);
+
+    // Pure Bidi/control description falls back to sanitized sink.name.
+    let (name_fb, is_user) = format_sink_row_label(
+        &mk_sink("usb\nheadset\u{202E}", "\u{202E}\u{2066}\x07\n", 80, false),
+        UiLocale::ZhCn,
+    );
+    assert_eq!(name_fb, "○ usb headset (80%)");
+    assert!(is_user);
+
+    // Both description and name stripped -> pure single-language localized fallback.
+    for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+        let (generic, is_user) = format_sink_row_label(
+            &mk_sink("\u{202E}\x00", "\u{FEFF}\x1B\t", 40, false),
+            loc,
+        );
+        assert!(!is_user);
+        assert_eq!(validate_single_language_copy(loc, &generic), Ok(()));
+    }
+
+    // Oversized descriptions are bounded cleanly with an ellipsis.
+    let long_desc = "A".repeat(120);
+    let (bounded, is_user) =
+        format_sink_row_label(&mk_sink("raw", &long_desc, 50, false), UiLocale::EnUs);
+    assert!(is_user);
+    assert!(bounded.contains('…'));
+    assert!(bounded.chars().count() < 80);
+}
+
+#[test]
+fn format_stream_display_name_sanitizes_bidi_controls_and_bounds() {
+    use niridesk_sys::SinkInputInfo;
+    let mk = |app: &str, bin: Option<&str>, media: Option<&str>| SinkInputInfo {
+        index: 99,
+        sink_index: 1,
+        app_name: app.to_string(),
+        binary_name: bin.map(str::to_string),
+        media_name: media.map(str::to_string),
+        icon_name: None,
+        pid: None,
+        volume_percent: 75,
+        muted: false,
+        corked: false,
+    };
+
+    assert_eq!(
+        format_stream_display_name(&mk(
+            "Fire\r\nfox\u{202E}\u{FEFF}",
+            Some("firefox"),
+            Some("\tLive\x1B\u{2066}\nAudio")
+        )),
+        "Fire fox · Live Audio"
+    );
+    assert_eq!(
+        format_stream_display_name(&mk("\u{202E}\x07\n", Some("  mpv\tbin\u{2067} "), None)),
+        "mpv bin"
+    );
+    assert_eq!(
+        format_stream_display_name(&mk("\u{202E}\x00", Some("\u{FEFF}\n"), Some("\x1B"))),
+        "#99"
+    );
+    assert_eq!(
+        format_stream_display_name(&mk("Firefox", Some("firefox"), Some("firefox"))),
+        "Firefox"
+    );
+
+    let long_app = "B".repeat(90);
+    let long_media = "C".repeat(80);
+    let rendered = format_stream_display_name(&mk(&long_app, None, Some(&long_media)));
+    let mut parts = rendered.split(" · ");
+    let app_part = parts.next().unwrap();
+    let media_part = parts.next().unwrap();
+    assert!(parts.next().is_none());
+    assert!(app_part.ends_with('…') && app_part.chars().count() <= 48);
+    assert!(media_part.ends_with('…') && media_part.chars().count() <= 32);
+}
+
+#[test]
+fn quick_deck_overamp_weak_ref_and_slider_clamping() {
+    crate::run_on_gtk_test_thread(move || {
+        if !crate::init_gtk_test_display() {
+            return;
+        }
+        let app = gtk4::Application::builder()
+            .application_id("org.niridesk.Shell.QuickDeckOverampWeakUnit")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let store = StateStore::open_in_memory().unwrap();
+        let mut model = ShellModel::new(true, store, UserDesktopState::default());
+        model.snapshot.audio_volume_percent = 200;
+        model.snapshot.brightness_percent = 0;
+        model.brightness_available = true;
+        let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
+        let deck = QuickDeckSurface::new(&app, &model, ui_tx);
+
+        deck.sync_from_model(&model);
+        assert_eq!(deck.audio_brightness.vol_scale.value(), 150.0);
+        assert_eq!(deck.audio_brightness.vol_value_label.text().as_str(), "150%");
+        assert_eq!(deck.audio_brightness.bright_scale.value(), 1.0);
+        assert_eq!(deck.audio_brightness.bright_value_label.text().as_str(), "1%");
+
+        deck.audio_brightness.overamp_btn.emit_clicked();
+        assert!(matches!(ui_rx.try_recv(), Ok(UiEvent::SetOveramp(true))));
+        assert_eq!(deck.audio_brightness.vol_scale.adjustment().upper(), 150.0);
+
+        let vol_weak = deck.audio_brightness.vol_scale.downgrade();
+        let overamp_weak = deck.audio_brightness.overamp_btn.downgrade();
+        let win = deck.window.clone();
+        drop(deck);
+        win.destroy();
+        drop(win);
+        assert!(vol_weak.upgrade().is_none());
+        assert!(overamp_weak.upgrade().is_none());
+    });
+}
+
+#[test]
+fn quick_deck_untrusted_sink_preserves_raw_id_and_copy_purity() {
+    use niridesk_sys::SinkInputInfo;
+    crate::run_on_gtk_test_thread(move || {
+        if !crate::init_gtk_test_display() {
+            return;
+        }
+        let app = gtk4::Application::builder()
+            .application_id("org.niridesk.Shell.QuickDeckSinkSanitizeUnit")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let store = StateStore::open_in_memory().unwrap();
+        let mut model = ShellModel::new(true, store, UserDesktopState::default());
+        let raw_sink_id = "alsa_output.pci-0000_00_1f.3.analog-stereo";
+        model.audio.sinks = vec![SinkInfo {
+            index: 1,
+            name: raw_sink_id.to_string(),
+            description: "Built-in\r\n\u{202E}Audio\x1B".to_string(),
+            volume_percent: 220,
+            muted: false,
+            is_default: true,
+            icon_name: None,
+            active_port: None,
+            state: "RUNNING".to_string(),
+        }];
+        model.audio.sink_inputs = vec![SinkInputInfo {
+            index: 77,
+            sink_index: 1,
+            app_name: "Player\u{202E}\nName".to_string(),
+            binary_name: Some("player".to_string()),
+            media_name: Some("\tTrack\x07".to_string()),
+            icon_name: None,
+            pid: Some(42),
+            volume_percent: 250,
+            muted: false,
+            corked: false,
+        }];
+        let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
+        let deck = QuickDeckSurface::new(&app, &model, ui_tx);
+
+        for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+            model.snapshot.locale = loc;
+            deck.sync_from_model(&model);
+            let pairs = crate::surfaces::collect_widget_copy_strings(&deck.window);
+            assert!(!pairs.is_empty());
+            for (ctx, txt) in pairs {
+                assert_eq!(
+                    validate_single_language_copy(loc, &txt),
+                    Ok(()),
+                    "invalid {loc:?} copy at {ctx}: {txt:?}"
+                );
+            }
+        }
+
+        let sink_btn = deck
+            .audio_brightness
+            .sink_revealer
+            .child()
+            .and_then(|c| c.downcast::<gtk4::Box>().ok())
+            .and_then(|b| b.first_child())
+            .and_then(|w| w.downcast::<gtk4::Button>().ok())
+            .unwrap();
+        assert!(sink_btn.has_css_class("nd-user-content"));
+        assert_eq!(
+            sink_btn.tooltip_text().as_deref(),
+            Some("● Built-in Audio (150%)")
+        );
+        sink_btn.emit_clicked();
+        match ui_rx.try_recv() {
+            Ok(UiEvent::SelectSink(id)) => assert_eq!(id, raw_sink_id),
+            _ => panic!("expected UiEvent::SelectSink with raw sink name"),
+        }
+    });
+}
 

@@ -37,6 +37,7 @@ pub(crate) use reclaim_budget::{
     trim_allocator_memory,
 };
 pub(crate) use stage_rail_bridge::match_desktop_app_for_stage;
+pub(in crate::daemon) use startup_wiring::remove_source_if_live;
 pub use runtime::{run_render_showcase, run_self_test, run_shell_daemon};
 pub use theme_engine::{CssCacheKey, ThemeUpdateParams};
 
@@ -150,6 +151,8 @@ pub struct ShellCoordinator {
     pub last_stage_tray_anchor: Option<(i32, i32)>,
     pub residence_policy: StageUiResidencePolicy,
     pub eco_idle_trim_timer: Option<glib::SourceId>,
+    /// Periodic 15s clock refresh and due SQLite `calendar_reminders` notification timer.
+    pub startup_clock_timer: Option<glib::SourceId>,
     _focus_timer_stage_sub: Option<crate::surfaces::quick_deck::focus_timer::RailBadgeCallback>,
 
     // Real GTK4 Spatial Surfaces

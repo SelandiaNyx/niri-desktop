@@ -3,8 +3,8 @@
 //! - **Submodules**:
 //!   - `mod.rs`: Public facade (`RedactionContext`, `redact_text`, `audit_no_pii_leaks`).
 //!   - `context.rs`: Trusted `getpwuid_r` host identity resolution (4 `// SAFETY:` proofs).
-//!   - `text_secrets.rs`: Home paths, usernames, hostnames, HTTP headers, labeled secrets (tab &
-//!     quoted-line aware), and known token prefixes.
+//!   - `text_secrets.rs`: Home paths, usernames, hostnames, PEM private-key blocks, SSH key blobs,
+//!     HTTP headers, labeled secrets (tab & quoted-line aware), and known token prefixes.
 //!   - `network_addrs.rs`: MAC, IPv4, and IPv6 scrubbers preserving PCI BDFs, USB VID:PIDs, clocks,
 //!     and Rust `a::b::c` paths.
 //!   - `tests.rs`: Focused unit tests for tab/quote/header secrets, extended prefixes, and IPv6.
@@ -22,7 +22,8 @@ mod tests;
 pub use self::context::RedactionContext;
 use self::network_addrs::{redact_ipv4_addresses, redact_ipv6_addresses, redact_mac_addresses};
 use self::text_secrets::{
-    RedactValueSpan, redact_home_paths, redact_known_token_prefixes, redact_labeled_values,
+    RedactValueSpan, SENSITIVE_HEADER_LABELS, has_pem_private_key_marker, redact_home_paths,
+    redact_known_token_prefixes, redact_labeled_values, redact_pem_private_keys, redact_ssh_keys,
     replace_word_exact,
 };
 
@@ -32,7 +33,11 @@ use self::text_secrets::{
 /// Rust `::` module paths (`dead::beef::cafe`), and 3-part kernel/semver versions (`6.14.2`, `0.2.0`).
 pub fn redact_text(raw: &str, ctx: &RedactionContext) -> (String, usize) {
     let mut total = 0_usize;
-    let (s, c) = redact_home_paths(raw, ctx.home_dir.as_deref());
+    let (s, c) = redact_pem_private_keys(raw);
+    total += c;
+    let (s, c) = redact_ssh_keys(&s);
+    total += c;
+    let (s, c) = redact_home_paths(&s, ctx.home_dir.as_deref());
     total += c;
     let (s, c) = match ctx.username.as_deref().filter(|u| u.len() >= 3) {
         Some(user) => replace_word_exact(&s, user, "<user>"),
@@ -46,14 +51,7 @@ pub fn redact_text(raw: &str, ctx: &RedactionContext) -> (String, usize) {
     total += c;
     let (s, c) = redact_labeled_values(
         &s,
-        &[
-            "authorization:",
-            "proxy-authorization:",
-            "cookie:",
-            "set-cookie:",
-            "x-api-key:",
-            "x-auth-token:",
-        ],
+        SENSITIVE_HEADER_LABELS,
         "<redacted-secret>",
         RedactValueSpan::Line,
     );
@@ -140,16 +138,16 @@ pub fn audit_no_pii_leaks(text: &str, ctx: &RedactionContext) -> Result<(), Vec<
     if bearer_hits > 0 {
         leaks.push("unredacted Bearer token survived redaction".to_string());
     }
+    if has_pem_private_key_marker(text) {
+        leaks.push("PEM private key marker survived redaction".to_string());
+    }
+    let (_, ssh_hits) = redact_ssh_keys(text);
+    if ssh_hits > 0 {
+        leaks.push("unredacted SSH key blob survived redaction".to_string());
+    }
     let (_, header_hits) = redact_labeled_values(
         text,
-        &[
-            "authorization:",
-            "proxy-authorization:",
-            "cookie:",
-            "set-cookie:",
-            "x-api-key:",
-            "x-auth-token:",
-        ],
+        SENSITIVE_HEADER_LABELS,
         "<redacted-secret>",
         RedactValueSpan::Line,
     );

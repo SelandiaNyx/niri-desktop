@@ -20,6 +20,7 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::{StudioTab, UiLocale};
+use niridesk_sys::SinkInfo;
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::per_app_mixer::PerAppMixerSection;
@@ -29,6 +30,49 @@ use super::{
 };
 use crate::state::{ShellModel, UiEvent};
 use crate::surfaces::clear_box_children;
+use crate::surfaces::mpris_shared::sanitize_mpris_text;
+
+pub(super) const DECK_VOL_MIN_PCT: u16 = 0;
+pub(super) const DECK_VOL_MAX_PCT: u16 = 150;
+pub(super) const DECK_BRIGHT_MIN_PCT: u8 = 1;
+pub(super) const DECK_BRIGHT_MAX_PCT: u8 = 100;
+pub(super) const DECK_BRIGHT_FALLBACK_PCT: u8 = 50;
+const MAX_SINK_LABEL_CHARS: usize = 64;
+
+/// Clamp a raw Quick Deck volume slider value into `0..=150`, mapping non-finite inputs to `0`.
+pub(super) fn clamp_deck_volume_pct(raw: f64) -> u16 {
+    if !raw.is_finite() {
+        return DECK_VOL_MIN_PCT;
+    }
+    raw.round()
+        .clamp(f64::from(DECK_VOL_MIN_PCT), f64::from(DECK_VOL_MAX_PCT)) as u16
+}
+
+/// Clamp a raw Quick Deck brightness slider value into `1..=100`, mapping non-finite inputs to `50`.
+pub(super) fn clamp_deck_brightness_pct(raw: f64) -> u8 {
+    if !raw.is_finite() {
+        return DECK_BRIGHT_FALLBACK_PCT;
+    }
+    raw.round()
+        .clamp(f64::from(DECK_BRIGHT_MIN_PCT), f64::from(DECK_BRIGHT_MAX_PCT)) as u8
+}
+
+/// Sanitize an untrusted PipeWire sink display label while leaving raw `sink.name` untouched for
+/// IPC actions. Returns `(row_text, is_user_content)`.
+pub(super) fn format_sink_row_label(sink: &SinkInfo, loc: UiLocale) -> (String, bool) {
+    let bullet = if sink.is_default { "● " } else { "○ " };
+    let vol = clamp_deck_volume_pct(f64::from(sink.volume_percent));
+    let desc = sanitize_mpris_text(&sink.description, MAX_SINK_LABEL_CHARS);
+    if !desc.is_empty() {
+        return (format!("{bullet}{desc} ({vol}%)"), true);
+    }
+    let name_fallback = sanitize_mpris_text(&sink.name, MAX_SINK_LABEL_CHARS);
+    if !name_fallback.is_empty() {
+        return (format!("{bullet}{name_fallback} ({vol}%)"), true);
+    }
+    let generic = tr(loc, "默认音频输出通道", "Default Audio Output");
+    (format!("{bullet}{generic} ({vol}%)"), false)
+}
 
 /// Tactile Audio Volume + Display Brightness card with mic mute pill, inline sink selector,
 /// collapsible per-app mixer, and Studio deep-jumps.
@@ -92,7 +136,7 @@ impl AudioBrightnessSection {
                 if sup.get() {
                     return;
                 }
-                let pct = scale.value().round().clamp(0.0, 150.0) as u16;
+                let pct = clamp_deck_volume_pct(scale.value());
                 let _ = tx.send(UiEvent::SetVolumePercent(pct));
             });
         }
@@ -116,14 +160,16 @@ impl AudioBrightnessSection {
         overamp_btn.set_cursor_from_name(Some("pointer"));
         {
             let tx = ui_tx.clone();
-            let scale_ref = vol_scale.clone();
+            let scale_weak = vol_scale.downgrade();
             let sup = Rc::clone(&suppress_slider_signals);
             overamp_btn.connect_clicked(move |btn| {
                 if sup.get() {
                     return;
                 }
                 let next = !btn.has_css_class("active");
-                scale_ref.set_range(0.0, if next { 150.0 } else { 100.0 });
+                if let Some(scale_ref) = scale_weak.upgrade() {
+                    scale_ref.set_range(0.0, if next { 150.0 } else { 100.0 });
+                }
                 let _ = tx.send(UiEvent::SetOveramp(next));
             });
         }
@@ -186,7 +232,7 @@ impl AudioBrightnessSection {
                 if sup.get() {
                     return;
                 }
-                let pct = scale.value().round().clamp(1.0, 100.0) as u8;
+                let pct = clamp_deck_brightness_pct(scale.value());
                 let _ = tx.send(UiEvent::SetBrightnessPercent(pct));
             });
         }
@@ -263,21 +309,20 @@ impl AudioBrightnessSection {
     pub(super) fn sync_sliders_only(&self, model: &ShellModel) {
         let loc = model.locale();
         self.suppress_slider_signals.set(true);
-        let max_vol = if model.audio.overamp_enabled || model.snapshot.audio_volume_percent > 100 {
-            150.0
+        let vol_pct = clamp_deck_volume_pct(f64::from(model.snapshot.audio_volume_percent));
+        let bright_pct = clamp_deck_brightness_pct(f64::from(model.snapshot.brightness_percent));
+        let max_vol = if model.audio.overamp_enabled || vol_pct > 100 {
+            f64::from(DECK_VOL_MAX_PCT)
         } else {
             100.0
         };
         self.vol_scale.set_range(0.0, max_vol);
-        self.vol_scale
-            .set_value(f64::from(model.snapshot.audio_volume_percent));
-        self.bright_scale
-            .set_value(f64::from(model.snapshot.brightness_percent));
+        self.vol_scale.set_value(f64::from(vol_pct));
+        self.bright_scale.set_value(f64::from(bright_pct));
         set_active_class(&self.overamp_btn, model.audio.overamp_enabled);
         self.suppress_slider_signals.set(false);
 
-        self.vol_value_label
-            .set_text(&format!("{}%", model.snapshot.audio_volume_percent));
+        self.vol_value_label.set_text(&format!("{vol_pct}%"));
         self.vol_mute_btn
             .set_icon_name(if model.snapshot.audio_muted {
                 "audio-volume-muted-symbolic"
@@ -305,8 +350,7 @@ impl AudioBrightnessSection {
 
         self.bright_scale.set_sensitive(model.brightness_available);
         if model.brightness_available {
-            self.bright_value_label
-                .set_text(&format!("{}%", model.snapshot.brightness_percent));
+            self.bright_value_label.set_text(&format!("{bright_pct}%"));
             set_accessible_tooltip(
                 &self.bright_scale,
                 tr(loc, "调节屏幕亮度", "Display Brightness"),
@@ -390,13 +434,11 @@ impl AudioBrightnessSection {
                 self.sink_list_box.append(&empty);
             } else {
                 for sink in model.audio.sinks.iter().take(12) {
-                    let row_text = format!(
-                        "{}{} ({}%)",
-                        if sink.is_default { "● " } else { "○ " },
-                        sink.description,
-                        sink.volume_percent
-                    );
+                    let (row_text, is_user_content) = format_sink_row_label(sink, loc);
                     let row_btn = make_ellipsized_list_row(&row_text);
+                    if is_user_content {
+                        row_btn.add_css_class("nd-user-content");
+                    }
                     set_active_class(&row_btn, sink.is_default);
                     let name = sink.name.clone();
                     let tx = self.ui_tx.clone();

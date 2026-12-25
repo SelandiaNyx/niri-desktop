@@ -6,13 +6,17 @@
 //! - Keeps `wl-copy` `stdout`/`stderr` redirected to `/dev/null` so forked clipboard daemons never
 //!   block pipe joins.
 //! - Validates preferred Tesseract `-l` tokens strictly against ASCII `[A-Za-z0-9_-]` without
-//!   leading `-` so CLI `--ocr-lang` can never inject flags or path separators.
+//!   leading `-` so CLI `--ocr-lang` can never inject flags or path separators, and validates
+//!   `wl-copy` MIME types while passing `--type=<mime>`.
+//! - Strips Unicode Bidi format/isolate/override chars, ANSI CSI escapes, and control characters
+//!   from error/status strings and strips Bidi/non-layout controls from OCR text.
 //!
 //! # Non-Responsibilities
 //! - Does NOT decode image files or manage filesystem temp dirs.
 
 use std::io::{Read, Write};
-use std::process::{Command, Stdio};
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,6 +30,156 @@ const WL_COPY_TIMEOUT: Duration = Duration::from_secs(5);
 const TESSERACT_LIST_TIMEOUT: Duration = Duration::from_secs(5);
 const TESSERACT_OCR_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_TESSERACT_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_STATUS_TEXT_CHARS: usize = 512;
+
+/// Returns `true` for Unicode Bidi format/isolate/override scalars that can spoof terminal or UI text.
+const fn is_bidi_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// Strip ANSI CSI escapes, Unicode Bidi format chars, and control characters from single-line
+/// error/status strings, collapsing whitespace runs and capping length to `max_chars`.
+pub(super) fn sanitize_status_text(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(raw.len().min(max_chars));
+    let mut chars = raw.chars().peekable();
+    let mut pending_space = false;
+    let mut count = 0_usize;
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                let _ = chars.next();
+                let _ = chars.by_ref().find(|c| ('@'..='~').contains(c));
+            }
+            continue;
+        }
+        if is_bidi_format_char(ch) {
+            continue;
+        }
+        if ch.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        if pending_space {
+            if count + 1 >= max_chars {
+                break;
+            }
+            out.push(' ');
+            count += 1;
+            pending_space = false;
+        }
+        if count >= max_chars {
+            break;
+        }
+        out.push(ch);
+        count += 1;
+    }
+    out
+}
+
+/// Strip Trojan Source Bidi overrides/isolates and non-layout control chars from OCR text while
+/// preserving normal line breaks (`\n`) and tabs (`\t`).
+pub(super) fn sanitize_ocr_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if is_bidi_format_char(ch) {
+            continue;
+        }
+        if ch.is_control() && !matches!(ch, '\n' | '\t') {
+            continue;
+        }
+        out.push(ch);
+    }
+    out.trim().to_string()
+}
+
+fn is_mime_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || b"-_.+!#$&^~".contains(&b)
+        })
+}
+
+fn is_mime_param_value(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.+".contains(&b))
+}
+
+/// Validate that `mime_type` is a safe `type/subtype[;key=val]` token without leading `-`,
+/// whitespace, control, or Unicode Bidi characters (prevents `wl-copy` flag injection).
+pub(super) fn is_valid_mime_type(mime_type: &str) -> bool {
+    if mime_type.is_empty() || mime_type.len() > 128 || mime_type.starts_with('-') {
+        return false;
+    }
+    let mut sections = mime_type.split(';');
+    let Some(essence) = sections.next() else {
+        return false;
+    };
+    let Some((top, sub)) = essence.split_once('/') else {
+        return false;
+    };
+    if sub.contains('/') || !is_mime_token(top) || !is_mime_token(sub) {
+        return false;
+    }
+    for param in sections {
+        let param = param.trim();
+        let Some((key, val)) = param.split_once('=') else {
+            return false;
+        };
+        if !is_mime_token(key) || !is_mime_param_value(val) {
+            return false;
+        }
+    }
+    true
+}
+
+/// RAII guard ensuring spawned subprocesses are killed (entire process group) and reaped on
+/// timeout, I/O error, or unexpected unwind, while allowing `disarm()` after clean exit (required
+/// so `wl-copy`'s forked clipboard daemon survives normal exit `0`).
+struct ChildReapGuard {
+    child: Option<Child>,
+}
+
+impl ChildReapGuard {
+    fn new(child: Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn as_mut(&mut self) -> Option<&mut Child> {
+        self.child.as_mut()
+    }
+
+    fn kill_and_reap(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            if let Ok(pid) = libc::pid_t::try_from(c.id()) && pid > 0 {
+                // SAFETY: Child was spawned with `.process_group(0)` and `wait()` has not yet
+                // completed, so `pid` is still owned as a running/zombie process group leader
+                // and cannot be recycled. `-pid` targets only that isolated process group.
+                unsafe { libc::kill(-pid, libc::SIGKILL); }
+            }
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.child = None;
+    }
+}
+
+impl Drop for ChildReapGuard {
+    fn drop(&mut self) {
+        self.kill_and_reap();
+    }
+}
 
 /// Result of offline Tesseract OCR execution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,184 +210,134 @@ pub(super) fn read_pipe_capped_and_drain<R: Read>(
     Ok(kept)
 }
 
-fn run_command_with_timeout(
+type PipeJoin = Option<thread::JoinHandle<std::io::Result<Vec<u8>>>>;
+
+fn join_pipe(handle: PipeJoin) -> Vec<u8> {
+    handle.and_then(|h| h.join().ok()).and_then(Result::ok).unwrap_or_default()
+}
+
+fn run_subprocess_with_timeout(
+    program: &str,
+    args: &[&str],
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+    max_stdout: Option<usize>,
+) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), CaptureError> {
+    if program.is_empty() || program.starts_with('-') {
+        return Err(CaptureError::CommandFailed(format!(
+            "rejected unsafe command name: {}",
+            sanitize_status_text(program, 64)
+        )));
+    }
+    let pipe_io = max_stdout.is_some();
+    let child = Command::new(program)
+        .args(args)
+        .stdin(if stdin_bytes.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(if pipe_io { Stdio::piped() } else { Stdio::null() })
+        .stderr(if pipe_io { Stdio::piped() } else { Stdio::null() })
+        .process_group(0)
+        .spawn()?;
+    let mut guard = ChildReapGuard::new(child);
+
+    let writer_handle = stdin_bytes.and_then(|data| {
+        let owned = data.to_vec();
+        guard.as_mut().and_then(|c| c.stdin.take()).and_then(|mut stdin| {
+            thread::Builder::new()
+                .name("niridesk-capture-stdin".to_string())
+                .spawn(move || { let _ = stdin.write_all(&owned); })
+                .ok()
+        })
+    });
+    let stdout_handle = max_stdout.and_then(|cap| {
+        guard.as_mut().and_then(|c| c.stdout.take()).and_then(|out| {
+            thread::Builder::new()
+                .name("niridesk-capture-stdout".to_string())
+                .spawn(move || read_pipe_capped_and_drain(out, cap))
+                .ok()
+        })
+    });
+    let stderr_handle = pipe_io.then(|| {
+        guard.as_mut().and_then(|c| c.stderr.take()).and_then(|err| {
+            thread::Builder::new()
+                .name("niridesk-capture-stderr".to_string())
+                .spawn(move || read_pipe_capped_and_drain(err, 64 * 1024))
+                .ok()
+        })
+    }).flatten();
+
+    let deadline = Instant::now().checked_add(timeout);
+    let status = loop {
+        let Some(c) = guard.as_mut() else {
+            return Err(CaptureError::CommandFailed("subprocess handle unavailable".into()));
+        };
+        match c.try_wait() {
+            Ok(Some(st)) => { guard.disarm(); break st; }
+            Ok(None) if deadline.is_some_and(|d| Instant::now() >= d) => {
+                guard.kill_and_reap();
+                if let Some(h) = writer_handle { let _ = h.join(); }
+                let _ = join_pipe(stdout_handle);
+                let _ = join_pipe(stderr_handle);
+                return Err(CaptureError::CommandFailed(format!(
+                    "{} timed out after {}ms",
+                    sanitize_status_text(program, 64),
+                    timeout.as_millis()
+                )));
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(10)),
+            Err(err) => {
+                guard.kill_and_reap();
+                if let Some(h) = writer_handle { let _ = h.join(); }
+                let _ = join_pipe(stdout_handle);
+                let _ = join_pipe(stderr_handle);
+                return Err(CaptureError::Io(err));
+            }
+        }
+    };
+
+    if let Some(h) = writer_handle { let _ = h.join(); }
+    Ok((status, join_pipe(stdout_handle), join_pipe(stderr_handle)))
+}
+
+pub(super) fn run_command_with_timeout(
     program: &str,
     args: &[&str],
     stdin_bytes: Option<&[u8]>,
     timeout: Duration,
     max_stdout: usize,
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), CaptureError> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(if stdin_bytes.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-
-    let writer_handle = if let Some(data) = stdin_bytes {
-        let owned = data.to_vec();
-        child.stdin.take().and_then(|mut stdin| {
-            thread::Builder::new()
-                .name("niridesk-capture-stdin".to_string())
-                .spawn(move || {
-                    let _ = stdin.write_all(&owned);
-                })
-                .ok()
-        })
-    } else {
-        None
-    };
-
-    let stdout_handle = child.stdout.take().and_then(|stdout| {
-        thread::Builder::new()
-            .name("niridesk-capture-stdout".to_string())
-            .spawn(move || read_pipe_capped_and_drain(stdout, max_stdout))
-            .ok()
-    });
-    let stderr_handle = child.stderr.take().and_then(|stderr| {
-        thread::Builder::new()
-            .name("niridesk-capture-stderr".to_string())
-            .spawn(move || read_pipe_capped_and_drain(stderr, 64 * 1024))
-            .ok()
-    });
-
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    if let Some(h) = writer_handle {
-                        let _ = h.join();
-                    }
-                    if let Some(h) = stdout_handle {
-                        let _ = h.join();
-                    }
-                    if let Some(h) = stderr_handle {
-                        let _ = h.join();
-                    }
-                    return Err(CaptureError::CommandFailed(format!(
-                        "{program} timed out after {}ms",
-                        timeout.as_millis()
-                    )));
-                }
-                thread::sleep(Duration::from_millis(15));
-            }
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                if let Some(h) = writer_handle {
-                    let _ = h.join();
-                }
-                if let Some(h) = stdout_handle {
-                    let _ = h.join();
-                }
-                if let Some(h) = stderr_handle {
-                    let _ = h.join();
-                }
-                return Err(CaptureError::Io(err));
-            }
-        }
-    };
-
-    if let Some(h) = writer_handle {
-        let _ = h.join();
-    }
-    let stdout = stdout_handle
-        .and_then(|h| h.join().ok())
-        .and_then(Result::ok)
-        .unwrap_or_default();
-    let stderr = stderr_handle
-        .and_then(|h| h.join().ok())
-        .and_then(Result::ok)
-        .unwrap_or_default();
-    Ok((status, stdout, stderr))
+    run_subprocess_with_timeout(program, args, stdin_bytes, timeout, Some(max_stdout))
 }
 
 /// Run a stdin-only helper (such as `wl-copy`) with `stdout`/`stderr` strictly redirected to
 /// `/dev/null` so a forked clipboard daemon inheriting `fd 2` can never deadlock pipe joins.
-fn run_stdin_only_with_timeout(
+pub(super) fn run_stdin_only_with_timeout(
     program: &str,
     args: &[&str],
     stdin_bytes: &[u8],
     timeout: Duration,
 ) -> Result<std::process::ExitStatus, CaptureError> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-
-    let writer_handle = {
-        let owned = stdin_bytes.to_vec();
-        child.stdin.take().and_then(|mut stdin| {
-            thread::Builder::new()
-                .name("niridesk-capture-wlcopy-stdin".to_string())
-                .spawn(move || {
-                    let _ = stdin.write_all(&owned);
-                })
-                .ok()
-        })
-    };
-
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    if let Some(h) = writer_handle {
-                        let _ = h.join();
-                    }
-                    return Err(CaptureError::CommandFailed(format!(
-                        "{program} timed out after {}ms",
-                        timeout.as_millis()
-                    )));
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                if let Some(h) = writer_handle {
-                    let _ = h.join();
-                }
-                return Err(CaptureError::Io(err));
-            }
-        }
-    };
-
-    if let Some(h) = writer_handle {
-        let _ = h.join();
-    }
-    Ok(status)
+    run_subprocess_with_timeout(program, args, Some(stdin_bytes), timeout, None).map(|(st, _, _)| st)
 }
 
 /// Publish raw bytes with `mime_type` to the Wayland clipboard via `wl-copy` with bounded timeout.
 pub fn copy_bytes_to_wl_clipboard(mime_type: &str, bytes: &[u8]) -> Result<(), CaptureError> {
+    if !is_valid_mime_type(mime_type) {
+        return Err(CaptureError::CommandFailed(format!(
+            "rejected unsafe clipboard MIME type: {}",
+            sanitize_status_text(mime_type, 64)
+        )));
+    }
     if !command_in_path("wl-copy") {
         return Err(CaptureError::MissingTool("wl-copy".into()));
     }
-    let status = run_stdin_only_with_timeout(
-        "wl-copy",
-        &["--type", mime_type],
-        bytes,
-        WL_COPY_TIMEOUT,
-    )?;
+    let type_arg = format!("--type={mime_type}");
+    let status =
+        run_stdin_only_with_timeout("wl-copy", &[type_arg.as_str()], bytes, WL_COPY_TIMEOUT)?;
     if status.success() {
         Ok(())
     } else {
         Err(CaptureError::CommandFailed(format!(
-            "wl-copy --type {mime_type} exited with status {status}"
+            "wl-copy {type_arg} exited with status {status}"
         )))
     }
 }
@@ -248,16 +352,13 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), CaptureError> {
     copy_bytes_to_wl_clipboard("text/plain;charset=utf-8", text.as_bytes())
 }
 
-/// Parse `tesseract --list-langs` output into installed language codes (e.g. `["chi_sim", "eng", "osd"]`).
+/// Parse `tesseract --list-langs` output into validated installed language codes
+/// (e.g. `["chi_sim", "eng", "osd"]`), discarding flags, Bidi/control chars, and path tokens.
 pub fn parse_tesseract_list_langs(stdout: &str) -> Vec<String> {
     let mut langs = Vec::new();
     for raw in stdout.lines() {
         let line = raw.trim();
-        if line.is_empty()
-            || line.starts_with("List of available languages")
-            || line.contains(' ')
-            || line.contains(':')
-        {
+        if !is_valid_tesseract_lang_token(line) {
             continue;
         }
         if !langs.iter().any(|l| l == line) {
@@ -349,13 +450,14 @@ pub fn run_ocr_on_png_bytes(
         MAX_TESSERACT_OUTPUT_BYTES,
     )?;
     if !status.success() {
-        let stderr_str = String::from_utf8_lossy(&stderr).trim().to_string();
+        let stderr_raw = String::from_utf8_lossy(&stderr);
+        let stderr_str = sanitize_status_text(&stderr_raw, MAX_STATUS_TEXT_CHARS);
         return Err(CaptureError::CommandFailed(format!(
             "tesseract -l {lang_spec} failed: {stderr_str}"
         )));
     }
 
-    let text = String::from_utf8_lossy(&stdout).trim().to_string();
+    let text = sanitize_ocr_text(&String::from_utf8_lossy(&stdout));
     let mut copied_to_clipboard = false;
     if copy_text && !text.is_empty() {
         copied_to_clipboard = copy_text_to_clipboard(&text).is_ok();

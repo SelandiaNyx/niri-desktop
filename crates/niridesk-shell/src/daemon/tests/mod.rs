@@ -7,10 +7,12 @@
 //! - `reflow_and_rules`: 4-way `DockEdge` reflow, `Mod+I` Studio toggle & notification rules.
 //! - `wallpaper_and_scrim`: wallpaper color extraction race/damper/persistence/adaptive scrim.
 //! - `modes_and_island`: desktop mode, deferred drawer sync & Dynamic Island lifecycle.
+//! - `startup_and_reminders`: startup timer teardown safety and calendar reminder sanitization.
 
 mod copy_audit;
 mod modes_and_island;
 mod reflow_and_rules;
+mod startup_and_reminders;
 mod wallpaper_and_scrim;
 
 pub(super) use std::collections::HashMap;

@@ -31,9 +31,14 @@ use niridesk_ipc::UiLocale;
 use niridesk_sys::{AudioController, SinkInfo, SinkInputInfo};
 use tokio::sync::mpsc::UnboundedSender;
 
+use super::audio_brightness::{DECK_VOL_MAX_PCT, clamp_deck_volume_pct};
 use super::{set_accessible_tooltip, set_active_class};
 use crate::state::{ShellModel, UiEvent};
 use crate::surfaces::clear_box_children;
+use crate::surfaces::mpris_shared::sanitize_mpris_text;
+
+const MAX_STREAM_APP_CHARS: usize = 48;
+const MAX_STREAM_MEDIA_CHARS: usize = 32;
 
 struct StreamRowWidgets {
     mute_btn: gtk4::Button,
@@ -106,7 +111,7 @@ impl PerAppMixerSection {
         let inputs = &model.audio.sink_inputs;
         let sinks = &model.audio.sinks;
         let max_vol = if model.audio.overamp_enabled {
-            150.0
+            f64::from(DECK_VOL_MAX_PCT)
         } else {
             100.0
         };
@@ -128,15 +133,15 @@ impl PerAppMixerSection {
             let Some(row) = rows.get(&stream.index) else {
                 continue;
             };
-            let ceil = if f64::from(stream.volume_percent) > max_vol {
-                150.0
+            let vol_pct = clamp_deck_volume_pct(f64::from(stream.volume_percent));
+            let ceil = if f64::from(vol_pct) > max_vol {
+                f64::from(DECK_VOL_MAX_PCT)
             } else {
                 max_vol
             };
             row.scale.set_range(0.0, ceil);
-            row.scale.set_value(f64::from(stream.volume_percent));
-            row.val_lbl
-                .set_text(&format!("{}%", stream.volume_percent));
+            row.scale.set_value(f64::from(vol_pct));
+            row.val_lbl.set_text(&format!("{vol_pct}%"));
             row.mute_btn.set_icon_name(if stream.muted {
                 "audio-volume-muted-symbolic"
             } else {
@@ -282,8 +287,9 @@ fn build_stream_row(
     top.append(&move_btn);
 
     let bot = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let max_vol = if overamp || stream.volume_percent > 100 {
-        150.0
+    let vol_pct = clamp_deck_volume_pct(f64::from(stream.volume_percent));
+    let max_vol = if overamp || vol_pct > 100 {
+        f64::from(DECK_VOL_MAX_PCT)
     } else {
         100.0
     };
@@ -292,7 +298,7 @@ fn build_stream_row(
     scale.set_draw_value(false);
     scale.set_hexpand(true);
     scale.set_cursor_from_name(Some("pointer"));
-    scale.set_value(f64::from(stream.volume_percent));
+    scale.set_value(f64::from(vol_pct));
     set_accessible_tooltip(&scale, tr(loc, "应用音量", "Application Volume"));
     {
         let tx = ui_tx.clone();
@@ -302,7 +308,7 @@ fn build_stream_row(
             if sup.get() {
                 return;
             }
-            let pct = sc.value().round().clamp(0.0, 150.0) as u16;
+            let pct = clamp_deck_volume_pct(sc.value());
             let _ = tx.send(UiEvent::SetSinkInputVolume {
                 stream_index: idx,
                 percent: pct,
@@ -310,7 +316,7 @@ fn build_stream_row(
         });
     }
 
-    let val_lbl = gtk4::Label::new(Some(&format!("{}%", stream.volume_percent)));
+    let val_lbl = gtk4::Label::new(Some(&format!("{vol_pct}%")));
     val_lbl.add_css_class("nd-telemetry-value");
     val_lbl.add_css_class("nd-caption");
     val_lbl.set_width_chars(4);
@@ -345,25 +351,29 @@ pub(super) fn format_mixer_toggle_label(stream_count: usize, loc: UiLocale) -> S
     }
 }
 
-/// Derive a compact display label for a PipeWire `sink-input`, preferring `app_name` and falling
-/// back to `binary_name` or stream index.
+/// Derive a bounded, Bidi/control-sanitized display label for a PipeWire `sink-input`,
+/// preferring `app_name` and falling back to `binary_name` or raw stream index.
 pub(super) fn format_stream_display_name(stream: &SinkInputInfo) -> String {
-    let base = if !stream.app_name.trim().is_empty() {
-        stream.app_name.trim()
-    } else if let Some(ref bin) = stream.binary_name
-        && !bin.trim().is_empty()
+    let app = sanitize_mpris_text(&stream.app_name, MAX_STREAM_APP_CHARS);
+    let base = if !app.is_empty() {
+        app
+    } else if let Some(bin) = stream
+        .binary_name
+        .as_deref()
+        .map(|b| sanitize_mpris_text(b, MAX_STREAM_APP_CHARS))
+        .filter(|b| !b.is_empty())
     {
-        bin.trim()
+        bin
     } else {
         return format!("#{}", stream.index);
     };
     if let Some(ref media) = stream.media_name {
-        let m = media.trim();
-        if !m.is_empty() && !m.eq_ignore_ascii_case(base) && m.chars().count() <= 32 {
+        let m = sanitize_mpris_text(media, MAX_STREAM_MEDIA_CHARS);
+        if !m.is_empty() && !m.eq_ignore_ascii_case(&base) {
             return format!("{base} · {m}");
         }
     }
-    base.to_string()
+    base
 }
 
 /// Hash only the structural identity of active streams & sinks so dragging a volume slider
