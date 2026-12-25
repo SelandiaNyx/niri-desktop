@@ -1,0 +1,27 @@
+//! Native GDK4-Wayland surface bridge facade:
+//!
+//! - **What this module owns**: Thin re-export boundary uniting click-through input regions
+//!   (`input_region`), foreign `wl_display` / `wl_surface` compositor blur binding (`blur`),
+//!   runtime-resolved GTK4/GObject Wayland ABI shims (`ffi`), and coalesced `LOW`-priority
+//!   `GdkGLContext` DMA-BUF reclamation (`gl_reclaim`).
+//! - **Explicitly does NOT own**: Layer-shell surface construction (`surfaces/`), compositor
+//!   IPC or daemon lifecycle (`daemon/`), or Wayland protocol codegen (`niridesk-wayland`).
+//! - **Safety & degradation invariants**: Preserves GTK 4.12 static ABI compatibility via lazy
+//!   `dlsym` resolution, keeps all main-thread hooks non-blocking with `WeakRef` surface tracking,
+//!   and degrades silently on headless, X11/Broadway, Vulkan, or Cairo backends.
+
+mod blur;
+mod ffi;
+mod gl_reclaim;
+mod input_region;
+#[cfg(test)]
+mod tests;
+
+pub use blur::WaylandBlurManager;
+#[cfg(test)]
+pub(crate) use gl_reclaim::is_gl_renderer_type_name;
+pub use gl_reclaim::{
+    cancel_pending_gl_dmabuf_reclaim, register_gl_reclaim_surface, schedule_gl_dmabuf_reclaim,
+    window_uses_gl_renderer,
+};
+pub use input_region::{apply_empty_input_region, install_click_through_guard};

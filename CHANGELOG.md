@@ -5,6 +5,16 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Round 6 Batch I78: `niridesk-shell` & `niridesk-sys/brightness` Splits — Crossed `1,800` Tests! (`2,150` `.rs` / `1,803` Tests!)
+- **`niridesk-shell` `surfaces/omniray/list_rendering/preview_items_media/`**: Split `preview_items_media.rs` (`529` LoC) into 5 modules (`<= 235` LoC, `mod.rs` `28` LoC); widened `render_{app,window,clipboard}_preview` to `pub(in crate::surfaces::omniray::list_rendering)`.
+- **`niridesk-shell` `surfaces/notifications/calendar_panel/`**: Shrunk `mod.rs` (`527 -> 125` LoC) by extracting `panel_shell.rs`, `controls_wire.rs`, and `reminder_form.rs` (`<= 199` LoC); widened cross-sibling methods to `pub(in crate::surfaces::notifications)`.
+- **`niridesk-shell` `wayland_bridge/`**: Split `wayland_bridge.rs` (`522` LoC) into 6 modules (`<= 300` LoC, `mod.rs` `26` LoC) preserving all `13/13` `// SAFETY:` proofs & `WeakRef` reclaim timers; gated test-only `is_gl_renderer_type_name` re-export with `#[cfg(test)]`.
+- **`niridesk-shell` `daemon/ui_events/system_and_tray/`**: Split `system_and_tray.rs` (`519` LoC) into 5 modules (`<= 229` LoC, `mod.rs` `137` LoC) preserving exact 74/74 `UiEvent` parity.
+- **`niridesk-shell` `surfaces/rail/tooltip_pill/surface/`**: Split `surface.rs` (`517` LoC) into 5 modules (`<= 260` LoC, `mod.rs` `66` LoC) preserving `disarm_window_tooltip_query` & `can_target(false)`.
+- **`niridesk-sys` `brightness/`**: Shrunk `mod.rs` (`517 -> 40` LoC) into `types.rs`, `backlight.rs`, and `controller.rs` (`<= 268` LoC) preserving Rule 1 multi-backlight discovery & zero `libddcutil`.
+- **Doc sync**: Updated `docs/FILE_MAP.md`, `HANDOVER.md`, `VALIDATION.md`, and `CHANGELOG.md`.
+- **Verified**: `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings, 1.65s), `cargo test -p niridesk-shell -p niridesk-sys --offline`, full 9-binary release build + `./check.sh --config && ./check.sh --tests` exit 0 (`10 docs, 0 broken links, 0 stale .rs refs`, **`2,150` `.rs` / `1,744` prod / max `790` / max prod `536` / `1,732` strict prod `0` unwrap/expect / `260` `unsafe` 0 missing / `SUITES=39 / 1,803 passed / 0 failed / 0 ignored` / 8/8 `--self-test` green**, `fast_init_ms=1`). Isolated 240 Hz headless Chaos Monkey (dynamic P-core affinity; **both modes green first try**): **`CAIRO_SOLO` `ACTUAL_MRC=0`** (`"passed": true`, 5/5, `p50=146 us`, `p95=5,121 us`, `p99=13,733 us`, `max=18,923 us`, `rss_delta_kib=3,080`, `fd_delta=0`, `gtk_warnings=[]`, `SHELL_ISSUES=0`, `NIRI_ISSUES=0`) and **`VULKAN_FIRST` `ACTUAL_MRC=0`** (`"passed": true`, 5/5, `p50=132 us`, `p95=5,114 us`, `p99=8,455 us`, `max=20,130 us`, `rss_delta_kib=1,896`, `fd_delta=0`, `gtk_warnings=[]`, `SHELL_ISSUES=0`, `NIRI_ISSUES=0`).
+
 ### Round 6 Batch I77: `niridesk-sys` Core Splits — Max Prod Drops `544 → 536` LoC (`2,127` `.rs` / `1,790` Tests!)
 - **`niridesk-sys` `passkey/ssh_agent/`**: Split `ssh_agent.rs` (`544` LoC) into 6 modules (`<= 235` LoC, `mod.rs` `73` LoC) preserving `SO_PEERCRED`, symlink/non-regular drop-in guards, and `zeroize()`.
 - **`niridesk-sys` `lib.rs` facade**: Shrunk `lib.rs` (`540 -> 87` LoC) into `exports_{core,system,desktop}.rs` (`<= 179` LoC) with 100% identical crate-root public API (`48` module decls, `44` `pub use` blocks).
