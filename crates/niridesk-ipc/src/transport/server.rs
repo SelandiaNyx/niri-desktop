@@ -1,25 +1,25 @@
-//! Asynchronous Tokio Unix-domain socket client and multi-client server transport.
+//! Bounded multi-client Tokio Unix-domain socket IPC server and managed shutdown handle.
 //!
-//! Provides `IpcClient` (request-ID-correlated RPC and oneshot CLI helpers with bounded timeouts),
-//! `IpcEventStream`, `bind_unix_listener`, `spawn_ipc_server`, and `spawn_ipc_server_with_shutdown`.
-//! Does NOT own frame serialization (`framing.rs`) or RPC message enums (`protocol.rs`).
-//! Safety invariants: creates sockets with `0o600` permissions inside `0o700` dirs, refuses to
-//! overwrite non-socket files or active daemons, caps concurrency (`128`), and checks `(dev, ino)` on unlink.
+//! Provides `IpcServerHandle`, `spawn_ipc_server`, `spawn_ipc_server_with_shutdown`, and the
+//! crate-internal `spawn_ipc_server_loop_with_limits` test hook for slow-client DoS isolation.
+//! Does NOT own client connections (`client.rs`), listener binding (`listener.rs`), wire frame
+//! encoding (`crate::framing`), or RPC message definitions (`crate::protocol`).
+//! Safety invariants: caps concurrent clients (`128` by default) via a `Semaphore`, enforces
+//! per-read/per-write timeouts, handles `RecvError::Lagged` without dropping subscribers, and
+//! unlinks the socket path on shutdown/drop only when its `(dev, ino)` still matches ownership.
 
 use std::fs;
 use std::future::Future;
-use std::io;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::UnixListener;
 use tokio::sync::{Semaphore, broadcast, watch};
 use tokio::task::JoinHandle;
 
-use crate::framing::{IpcError, WireCodec, read_frame, write_frame};
+use crate::framing::{WireCodec, read_frame, write_frame};
 use crate::protocol::{
     DaemonEvent, DaemonRequest, DaemonResponse, ErrorCode, RpcRequestEnvelope, RpcResponseEnvelope,
 };
@@ -27,206 +27,6 @@ use crate::protocol::{
 const MAX_CONCURRENT_IPC_CLIENTS: usize = 128;
 const IPC_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
-const DEFAULT_CLIENT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Persistent async RPC client over `$XDG_RUNTIME_DIR/niridesk-shell.sock`.
-pub struct IpcClient {
-    stream: UnixStream,
-    codec: WireCodec,
-    next_id: AtomicU64,
-}
-
-impl IpcClient {
-    /// Connect to `path` using the default fast `WireCodec::Bincode` framing.
-    pub async fn connect(path: impl AsRef<Path>) -> Result<Self, IpcError> {
-        Self::connect_with_codec(path, WireCodec::Bincode).await
-    }
-
-    /// Connect to `path` using an explicit `WireCodec` (`Bincode` or `Json`) with bounded timeout.
-    pub async fn connect_with_codec(
-        path: impl AsRef<Path>,
-        codec: WireCodec,
-    ) -> Result<Self, IpcError> {
-        Self::connect_with_codec_timeout(path, codec, DEFAULT_CLIENT_RPC_TIMEOUT).await
-    }
-
-    /// Connect to `path` using an explicit `WireCodec` and custom connect timeout.
-    pub async fn connect_with_codec_timeout(
-        path: impl AsRef<Path>,
-        codec: WireCodec,
-        timeout: Duration,
-    ) -> Result<Self, IpcError> {
-        let stream = tokio::time::timeout(timeout, UnixStream::connect(path.as_ref()))
-            .await
-            .map_err(|_| {
-                IpcError::Io(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "IPC socket connect timed out",
-                ))
-            })??;
-        Ok(Self {
-            stream,
-            codec,
-            next_id: AtomicU64::new(1),
-        })
-    }
-
-    /// Send a single correlated `DaemonRequest` and await its `DaemonResponse` (5s bounded timeout).
-    pub async fn call(&mut self, request: DaemonRequest) -> Result<DaemonResponse, IpcError> {
-        self.call_with_timeout(request, DEFAULT_CLIENT_RPC_TIMEOUT)
-            .await
-    }
-
-    /// Send a single correlated `DaemonRequest` and await its `DaemonResponse` within `timeout`.
-    pub async fn call_with_timeout(
-        &mut self,
-        request: DaemonRequest,
-        timeout: Duration,
-    ) -> Result<DaemonResponse, IpcError> {
-        let request_id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let envelope = RpcRequestEnvelope {
-            request_id,
-            request,
-        };
-        tokio::time::timeout(timeout, async {
-            write_frame(&mut self.stream, self.codec, &envelope).await?;
-            let (reply, _reply_codec): (RpcResponseEnvelope, WireCodec) =
-                read_frame(&mut self.stream)
-                    .await?
-                    .ok_or(IpcError::UnexpectedEof)?;
-            if reply.request_id != request_id {
-                return Err(IpcError::RequestIdMismatch {
-                    expected: request_id,
-                    actual: reply.request_id,
-                });
-            }
-            Ok(reply.response)
-        })
-        .await
-        .map_err(|_| {
-            IpcError::Io(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "IPC RPC read/write timed out",
-            ))
-        })?
-    }
-
-    /// Upgrade this client connection into a continuous `DaemonEvent` push stream.
-    pub async fn subscribe_events(mut self) -> Result<IpcEventStream, IpcError> {
-        let response = self.call(DaemonRequest::SubscribeEvents).await?;
-        match response {
-            DaemonResponse::Subscribed => Ok(IpcEventStream {
-                stream: self.stream,
-            }),
-            DaemonResponse::Error { message, .. } => {
-                Err(IpcError::Io(io::Error::other(message)))
-            }
-            other => Err(IpcError::Io(io::Error::other(format!(
-                "unexpected subscribe response: {other:?}"
-            )))),
-        }
-    }
-
-    /// Convenience helper for single CLI invocations (`niridesk-ctl`) bounded by 5s timeout.
-    pub async fn send_oneshot(
-        path: impl AsRef<Path>,
-        request: DaemonRequest,
-    ) -> Result<DaemonResponse, IpcError> {
-        Self::send_oneshot_with_timeout(path, request, DEFAULT_CLIENT_RPC_TIMEOUT).await
-    }
-
-    /// Convenience helper for single CLI invocations bounded by an explicit total `timeout`.
-    pub async fn send_oneshot_with_timeout(
-        path: impl AsRef<Path>,
-        request: DaemonRequest,
-        timeout: Duration,
-    ) -> Result<DaemonResponse, IpcError> {
-        tokio::time::timeout(timeout, async {
-            let mut client = Self::connect_with_codec_timeout(path, WireCodec::Bincode, timeout)
-                .await?;
-            client.call_with_timeout(request, timeout).await
-        })
-        .await
-        .map_err(|_| {
-            IpcError::Io(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "IPC oneshot RPC timed out",
-            ))
-        })?
-    }
-}
-
-/// Stream of `DaemonEvent` frames pushed by `niridesk-shell`.
-pub struct IpcEventStream {
-    stream: UnixStream,
-}
-
-impl IpcEventStream {
-    /// Await the next pushed `DaemonEvent`, or `Ok(None)` if the daemon closed the socket.
-    pub async fn next_event(&mut self) -> Result<Option<DaemonEvent>, IpcError> {
-        Ok(read_frame::<_, DaemonEvent>(&mut self.stream)
-            .await?
-            .map(|(ev, _)| ev))
-    }
-}
-
-/// Bind a Unix domain socket at `path` with `0o600` owner-only permissions,
-/// safely removing any stale leftover socket file only when `connect` gets `ConnectionRefused`.
-pub async fn bind_unix_listener(path: impl AsRef<Path>) -> Result<UnixListener, IpcError> {
-    let path = path.as_ref().to_path_buf();
-    if let Some(parent) = path.parent().map(Path::to_path_buf)
-        && !parent.as_os_str().is_empty()
-    {
-        tokio::task::spawn_blocking(move || {
-            use std::os::unix::fs::DirBuilderExt;
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&parent)
-        })
-        .await
-        .map_err(|e| IpcError::Io(io::Error::other(e.to_string())))??;
-    }
-
-    match tokio::fs::symlink_metadata(&path).await {
-        Ok(meta) => {
-            if meta.file_type().is_socket() {
-                match UnixStream::connect(&path).await {
-                    Ok(_) => {
-                        return Err(IpcError::Io(io::Error::new(
-                            io::ErrorKind::AddrInUse,
-                            format!(
-                                "active NiriDesk IPC daemon already listening on {}",
-                                path.display()
-                            ),
-                        )));
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => {
-                        if let Err(rm_err) = tokio::fs::remove_file(&path).await
-                            && rm_err.kind() != io::ErrorKind::NotFound
-                        {
-                            return Err(IpcError::Io(rm_err));
-                        }
-                    }
-                    Err(err) => {
-                        return Err(IpcError::Io(err));
-                    }
-                }
-            } else {
-                return Err(IpcError::Io(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!("refusing to overwrite non-socket file at {}", path.display()),
-                )));
-            }
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(IpcError::Io(err)),
-    }
-
-    let listener = UnixListener::bind(&path)?;
-    tokio::fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).await?;
-    Ok(listener)
-}
 
 /// Managed handle returned by [`spawn_ipc_server_with_shutdown`] supporting clean
 /// cancellation of accept + subscriber loops and inode-verified socket file cleanup.
@@ -270,7 +70,7 @@ impl Drop for IpcServerHandle {
     }
 }
 
-async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
+pub(super) async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
     if *rx.borrow() {
         return;
     }

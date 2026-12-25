@@ -1,0 +1,317 @@
+//! Unit tests for the `niridesk-rgb` CLI command dispatcher and human formatters.
+//!
+//! - **What this file owns**: Pure in-memory verification of `execute_cli` stateless/dry-run
+//!   paths and every formatter in `format.rs` (`probe`, ENE plans, theme sync, desktop mode,
+//!   mouse status/write previews, and self-test summary).
+//! - **Does NOT own**: Live `/dev/hidraw*` hardware I/O or parser tests (`cli/parse/tests.rs`).
+//! - **Safety boundaries**: Zero hardware writes and zero live device opens; all mutating
+//!   commands exercised here run strictly with `dry_run: true`.
+
+use std::path::PathBuf;
+
+use niridesk_design::{ColorMode, EyeCareMode};
+
+use crate::descriptor::{HidReportKind, HidReportSummary, ParsedReportDescriptor};
+use crate::ene_argb::{RgbColor, RgbMode, plan_set_mode_dry_run};
+use crate::probe::{AccessStatus, DevicePermissions, HidrawDeviceInfo, KnownDriver};
+use crate::razer::{
+    BatteryStatus, DpiPair, DpiStages, LowBatteryThreshold, MouseStatus, PollingRate,
+    RAZER_VARSTORE, cmd_set_dpi,
+};
+use crate::theme_sync::{DesktopLightingMode, resolve_theme_colors};
+
+use super::super::types::{
+    CliCommand, DesktopModeOutput, HELP_TEXT, MouseWriteOutput, SelfTestCheck, SelfTestReport,
+    ThemeSyncOutput,
+};
+use super::execute_cli;
+use super::format::{
+    format_desktop_mode_human, format_ene_plan_human, format_mouse_status_human,
+    format_mouse_write_human, format_probe_human, format_self_test_human, format_theme_sync_human,
+};
+
+fn sample_hidraw_info(
+    dev_path: &str,
+    status: AccessStatus,
+    has_posix_acl: bool,
+    with_descriptor: bool,
+) -> HidrawDeviceInfo {
+    HidrawDeviceInfo {
+        hidraw_name: "hidraw5".into(),
+        dev_path: PathBuf::from(dev_path),
+        sysfs_path: PathBuf::from("/sys/class/hidraw/hidraw5"),
+        bus_type: 0x0003,
+        vendor_id: 0x0cf2,
+        product_id: 0x7750,
+        vid_pid: "0cf2:7750".into(),
+        kernel_driver: Some("hid-generic".into()),
+        hid_name: with_descriptor.then(|| "ENE MS-ARGB".into()),
+        hid_phys: None,
+        hid_uniq: None,
+        modalias: None,
+        usb_manufacturer: None,
+        usb_product: None,
+        interface_number: with_descriptor.then_some(0),
+        interface_class: None,
+        interface_subclass: None,
+        interface_protocol: None,
+        permissions: DevicePermissions {
+            mode_octal: Some("0660".into()),
+            has_posix_acl,
+            readable: true,
+            writable: matches!(status, AccessStatus::ReadWrite),
+            status,
+        },
+        ioctl_info: None,
+        report_descriptor: with_descriptor.then(|| ParsedReportDescriptor {
+            raw_len: 32,
+            raw_hex: "06 72 ff".into(),
+            uses_numbered_reports: true,
+            collections: Vec::new(),
+            reports: vec![HidReportSummary {
+                report_id: 0xec,
+                numbered: true,
+                kind: HidReportKind::Output,
+                bit_length: 512,
+                payload_bytes: 64,
+                hidraw_buffer_bytes: 65,
+                usage_pages: vec![0xff72],
+                usages: vec![0x00a1],
+            }],
+        }),
+        driver: KnownDriver::EneMsArgb,
+        is_control_interface: with_descriptor,
+        notes: with_descriptor.then(|| "verified test descriptor".into()),
+    }
+}
+
+#[test]
+fn stateless_commands_and_self_test_dispatch() {
+    assert_eq!(execute_cli(CliCommand::Help).unwrap(), HELP_TEXT);
+    assert_eq!(
+        execute_cli(CliCommand::Version).unwrap(),
+        format!("niridesk-rgb {}", env!("CARGO_PKG_VERSION"))
+    );
+
+    let human = execute_cli(CliCommand::SelfTest { json: false }).unwrap();
+    assert!(human.contains("Self-test summary:"));
+    assert!(human.contains("0 bytes written to live hardware"));
+
+    let json = execute_cli(CliCommand::SelfTest { json: true }).unwrap();
+    let report: SelfTestReport = serde_json::from_str(&json).unwrap();
+    assert!(report.passed);
+    assert_eq!(report.total, report.checks.len());
+}
+
+#[test]
+fn format_probe_human_covers_empty_and_all_access_states() {
+    assert_eq!(
+        format_probe_human(&[]),
+        "No /sys/class/hidraw devices found."
+    );
+
+    let devices = vec![
+        sample_hidraw_info("/dev/hidraw5", AccessStatus::ReadWrite, true, true),
+        sample_hidraw_info("/dev/hidraw6", AccessStatus::ReadOnly, false, false),
+        sample_hidraw_info(
+            "/dev/hidraw7",
+            AccessStatus::RootOnlyNeedsUdev,
+            false,
+            false,
+        ),
+        sample_hidraw_info("/dev/hidraw8", AccessStatus::MissingNode, false, false),
+    ];
+    let text = format_probe_human(&devices);
+    assert!(text.contains("/dev/hidraw5  0cf2:7750  if0  driver=ene_ms_argb [CONTROL]  access=rw+uaccess  name=\"ENE MS-ARGB\""));
+    assert!(text.contains("desc=32B numbered=true reports=[id=0xec OUT:64B]"));
+    assert!(text.contains("note: verified test descriptor"));
+    assert!(text.contains("/dev/hidraw6  0cf2:7750  if?  driver=ene_ms_argb  access=ro  name=\"Unknown HID\""));
+    assert!(text.contains("access=root-only (needs udev uaccess)"));
+    assert!(text.contains("access=missing"));
+}
+
+#[test]
+fn format_ene_theme_and_desktop_mode_human_outputs() {
+    let theme = resolve_theme_colors(
+        Some("miku_blueprint"),
+        ColorMode::Dark,
+        EyeCareMode::Standard,
+        None,
+    );
+    let mut plan0 =
+        plan_set_mode_dry_run(0, RgbMode::Static, theme.accent, 80, 1, None).unwrap();
+    let dry_text = format_ene_plan_human(&plan0);
+    assert!(dry_text.contains("[DRY-RUN] ENE MS-ARGB channel=0 mode=static"));
+    assert!(dry_text.contains("Device: <not detected>"));
+    assert!(dry_text.contains("Packet #1:"));
+
+    plan0.dry_run = false;
+    plan0.device_path = Some(PathBuf::from("/dev/hidraw5"));
+    let live_text = format_ene_plan_human(&plan0);
+    assert!(!live_text.contains("[DRY-RUN]"));
+    assert!(live_text.contains("Device: /dev/hidraw5"));
+
+    let plan1 =
+        plan_set_mode_dry_run(1, RgbMode::Static, theme.secondary, 80, 1, None).unwrap();
+    let sync = ThemeSyncOutput {
+        theme: theme.clone(),
+        plans: vec![plan0.clone(), plan1],
+    };
+    let sync_text = format_theme_sync_human(&sync);
+    assert!(sync_text.contains("Theme Sync: preset=miku_blueprint"));
+    assert!(sync_text.contains("channel=0"));
+    assert!(sync_text.contains("channel=1"));
+
+    let lighting = DesktopLightingMode::Focus.lighting_preset(&theme);
+    let applied_out = DesktopModeOutput {
+        desktop_mode: DesktopLightingMode::Focus,
+        lighting: lighting.clone(),
+        theme: theme.clone(),
+        applied: true,
+        skipped_reason: None,
+        plan: plan0.clone(),
+    };
+    assert!(format_desktop_mode_human(&applied_out).contains("[applied]"));
+
+    let skipped_out = DesktopModeOutput {
+        desktop_mode: DesktopLightingMode::Focus,
+        lighting,
+        theme,
+        applied: false,
+        skipped_reason: None,
+        plan: plan0,
+    };
+    assert!(format_desktop_mode_human(&skipped_out).contains("[skipped]"));
+}
+
+#[test]
+fn format_mouse_status_write_and_self_test_helpers() {
+    let status = MouseStatus {
+        device_path: PathBuf::from("/dev/hidraw2"),
+        model: "Razer DeathAdder V3 HyperSpeed".into(),
+        battery: BatteryStatus {
+            raw_level: 209,
+            percent: 82,
+            charging: true,
+        },
+        dpi: DpiPair::uniform(1600).unwrap(),
+        dpi_stages: DpiStages::new(
+            2,
+            vec![
+                DpiPair::uniform(800).unwrap(),
+                DpiPair::new(1600, 1200).unwrap(),
+            ],
+        )
+        .unwrap(),
+        polling_rate_hz: 1000,
+        idle_sleep_seconds: 300,
+        low_battery_threshold: LowBatteryThreshold::from_raw(0x19),
+    };
+    let status_text = format_mouse_status_human(&status);
+    assert!(status_text.contains("Battery:    82% (raw 209/255, charging)"));
+    assert!(status_text.contains("DPI:        1600 x 1600"));
+    assert!(status_text.contains("DPI Stages: active #2 of 2 (800x800, 1600x1200)"));
+    assert!(status_text.contains("Polling:    1000 Hz"));
+    assert!(status_text.contains("Sleep:      300 s"));
+    assert!(status_text.contains("Low-Power:  10% (raw 0x19)"));
+
+    let req = cmd_set_dpi(RAZER_VARSTORE, DpiPair::uniform(1600).unwrap()).unwrap();
+    let dry_write = MouseWriteOutput {
+        action: "dpi".into(),
+        dry_run: true,
+        device_path: None,
+        summary: "Set Razer DPI to 1600x1600 (VARSTORE)".into(),
+        report: req.preview("Set Razer DPI to 1600x1600 (VARSTORE)"),
+    };
+    let dry_write_text = format_mouse_write_human(&dry_write);
+    assert!(dry_write_text.contains("[DRY-RUN] Set Razer DPI to 1600x1600 (VARSTORE)"));
+    assert!(dry_write_text.contains("Device: <not detected>"));
+
+    let live_write = MouseWriteOutput {
+        dry_run: false,
+        device_path: Some(PathBuf::from("/dev/hidraw2")),
+        ..dry_write
+    };
+    let live_write_text = format_mouse_write_human(&live_write);
+    assert!(!live_write_text.contains("[DRY-RUN]"));
+    assert!(live_write_text.contains("Device: /dev/hidraw2"));
+
+    let report = SelfTestReport {
+        passed: false,
+        total: 2,
+        checks: vec![
+            SelfTestCheck {
+                name: "ok_check".into(),
+                passed: true,
+                detail: "fine".into(),
+            },
+            SelfTestCheck {
+                name: "bad_check".into(),
+                passed: false,
+                detail: "mismatch".into(),
+            },
+        ],
+    };
+    let self_test_text = format_self_test_human(&report);
+    assert!(self_test_text.contains("[PASS] ok_check: fine"));
+    assert!(self_test_text.contains("[FAIL] bad_check: mismatch"));
+    assert!(self_test_text.contains("Self-test summary: 1/2 checks passed"));
+}
+
+#[test]
+fn mouse_dry_run_commands_emit_expected_actions() {
+    let stages = DpiStages::new(1, vec![DpiPair::uniform(800).unwrap()]).unwrap();
+    let cases = vec![
+        (
+            "stages",
+            CliCommand::MouseStages {
+                stages,
+                dry_run: true,
+                json: true,
+            },
+        ),
+        (
+            "polling",
+            CliCommand::MousePolling {
+                rate: PollingRate::Hz1000,
+                dry_run: true,
+                json: true,
+            },
+        ),
+        (
+            "sleep",
+            CliCommand::MouseSleep {
+                seconds: 300,
+                dry_run: true,
+                json: true,
+            },
+        ),
+        (
+            "low-power",
+            CliCommand::MouseLowPower {
+                threshold: LowBatteryThreshold::from_percent(15).unwrap(),
+                dry_run: true,
+                json: true,
+            },
+        ),
+    ];
+
+    for (expected_action, cmd) in cases {
+        let out = execute_cli(cmd).unwrap();
+        let parsed: MouseWriteOutput = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed.action, expected_action);
+        assert!(parsed.dry_run);
+    }
+
+    let rgb_human = execute_cli(CliCommand::RgbSet {
+        color: RgbColor::new(0x39, 0xc5, 0xbb),
+        mode: RgbMode::Static,
+        brightness: 50,
+        channel: 0,
+        led_count: 1,
+        dry_run: true,
+        json: false,
+    })
+    .unwrap();
+    assert!(rgb_human.contains("[DRY-RUN] ENE MS-ARGB"));
+}
