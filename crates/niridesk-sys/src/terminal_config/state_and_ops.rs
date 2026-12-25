@@ -120,7 +120,9 @@ fn resolve_current_login_shell() -> Option<String> {
     }
     // SAFETY: `libc::geteuid()` is a thread-safe, infallible POSIX syscall.
     let euid = unsafe { libc::geteuid() };
-    let passwd_raw = fs::read_to_string("/etc/passwd").ok()?;
+    let passwd_raw =
+        crate::fs_safe::read_string_bounded_strict(Path::new("/etc/passwd"), 512 * 1024, false)
+            .ok()?;
     parse_etc_passwd_for_uid(&passwd_raw, euid).map(|(_user, _real_name, shell)| shell)
 }
 

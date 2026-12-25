@@ -244,8 +244,12 @@ pub async fn probe_user_account_info() -> UserAccountInfo {
     let fs_fut = tokio::task::spawn_blocking(|| {
         // SAFETY: `getuid()` is thread-safe and infallible.
         let uid = unsafe { libc::getuid() };
-        let passwd_info = fs::read_to_string(ETC_PASSWD_PATH)
-            .ok()
+        let passwd_info = crate::fs_safe::read_string_bounded_strict(
+            Path::new(ETC_PASSWD_PATH),
+            512 * 1024,
+            false,
+        )
+        .ok()
             .and_then(|raw| parse_etc_passwd_for_uid(&raw, uid))
             .or_else(|| lookup_pwuid_libc(uid))
             .unwrap_or_else(|| {
@@ -256,8 +260,12 @@ pub async fn probe_user_account_info() -> UserAccountInfo {
 
         let groups = probe_user_groups_libc(uid);
 
-        let available_shells: Vec<String> = fs::read_to_string(ETC_SHELLS_PATH)
-            .map(|raw| parse_etc_shells(&raw))
+        let available_shells: Vec<String> = crate::fs_safe::read_string_bounded_strict(
+            Path::new(ETC_SHELLS_PATH),
+            512 * 1024,
+            false,
+        )
+        .map(|raw| parse_etc_shells(&raw))
             .unwrap_or_default()
             .into_iter()
             .filter(|s| Path::new(s).is_file())

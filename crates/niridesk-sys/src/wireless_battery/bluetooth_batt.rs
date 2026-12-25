@@ -4,7 +4,6 @@
 //! Safety invariant: preserves custom `main.conf` sections/comments, backs up existing files,
 //! and stages `0600` non-symlink files for `pkexec`.
 
-use std::fs;
 use std::io;
 use std::path::Path;
 
@@ -207,7 +206,7 @@ fn parse_active_experimental_line(raw_line: &str) -> Option<bool> {
 /// Returns `None` if `path` does not exist (or cannot be read), `Some(true)` if an active
 /// `Experimental = true` line is effective under `[General]`, and `Some(false)` otherwise.
 pub fn probe_bluez_experimental_in(path: &Path) -> Option<bool> {
-    let content = fs::read_to_string(path).ok()?;
+    let content = crate::fs_safe::read_string_bounded_strict(path, 256 * 1024, false).ok()?;
     let mut in_general = false;
     let mut enabled = false;
 
@@ -328,7 +327,7 @@ pub fn set_bluez_experimental_via_polkit(enabled: bool) -> Result<(), SystemOpsE
     }
 
     let conf_path = Path::new(BLUEZ_MAIN_CONF_PATH);
-    let existing = match fs::read_to_string(conf_path) {
+    let existing = match crate::fs_safe::read_string_bounded_strict(conf_path, 256 * 1024, false) {
         Ok(text) => text,
         Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
         Err(err) => return Err(SystemOpsError::Io(err)),

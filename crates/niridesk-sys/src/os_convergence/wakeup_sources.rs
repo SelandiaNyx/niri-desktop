@@ -267,7 +267,10 @@ pub fn set_usb_wakeup_via_polkit(
         return Err(SystemOpsError::Validation("invalid USB VID:PID".into()));
     }
     let rules_path = Path::new(USB_WAKEUP_UDEV_PATH);
-    let mut disabled = parse_existing_disabled_usb(&fs::read_to_string(rules_path).unwrap_or_default());
+    let mut disabled = parse_existing_disabled_usb(
+        &crate::fs_safe::read_string_bounded_strict(rules_path, 256 * 1024, false)
+            .unwrap_or_default(),
+    );
     disabled.retain(|(ev, ep)| !(ev == &v && ep == &p));
     if !enable {
         disabled.push((v, p));
@@ -333,7 +336,10 @@ pub fn set_usb_wakeup_via_polkit(
 pub fn toggle_acpi_wakeup_via_polkit(device: &str, disable_persist: bool) -> Result<(), SystemOpsError> {
     let code = validate_acpi_device_code(device)?;
     let tf_path = Path::new(ACPI_WAKEUP_TMPFILES_PATH);
-    let mut disabled = parse_existing_disabled_acpi(&fs::read_to_string(tf_path).unwrap_or_default());
+    let mut disabled = parse_existing_disabled_acpi(
+        &crate::fs_safe::read_string_bounded_strict(tf_path, 256 * 1024, false)
+            .unwrap_or_default(),
+    );
     disabled.retain(|d| d != code);
     if disable_persist {
         disabled.push(code.to_string());

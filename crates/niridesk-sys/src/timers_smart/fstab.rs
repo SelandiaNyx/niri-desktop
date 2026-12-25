@@ -206,7 +206,8 @@ pub fn probe_fstab_mounts_from(
     proc_mounts_path: &Path,
     proc_swaps_path: Option<&Path>,
 ) -> Vec<FstabEntry> {
-    let Ok(fstab_raw) = fs::read_to_string(fstab_path) else {
+    let Ok(fstab_raw) = crate::fs_safe::read_string_bounded_strict(fstab_path, 512 * 1024, false)
+    else {
         return Vec::new();
     };
     let proc_mounts_raw = fs::read_to_string(proc_mounts_path).unwrap_or_default();

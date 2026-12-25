@@ -696,3 +696,18 @@ AutoEnable=true
             }
         }
     }
+
+    #[test]
+    fn probe_bluez_experimental_returns_none_on_oversized_conf() {
+        let dir = std::env::temp_dir().join(format!(
+            "niridesk-bluez-oversize-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let big = dir.join("main.conf");
+        fs::write(&big, vec![b'#'; 260 * 1024]).unwrap();
+
+        assert_eq!(probe_bluez_experimental_in(&big), None);
+        let _ = fs::remove_dir_all(&dir);
+    }

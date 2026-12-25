@@ -5,6 +5,18 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Sub-Wave I74: Bounded Remaining `/etc`/Pacman-DB Reads & Permanent Zero-Python Active-Doc Gate (`1,755` Tests!)
+- **`niridesk-sys` bounded `/etc` & pacman-db reads (`reject_symlink=false`, `/proc`/`/sys` untouched)**:
+  - `os_convergence/users_biometrics_locale.rs`: bounded 6 PAM, `/etc/locale.conf`, and `/etc/vconsole.conf` reads (`256 KiB`, removed unused `use std::fs;`).
+  - `os_convergence/wakeup_sources.rs`: bounded USB udev rules & ACPI tmpfiles reads (`256 KiB`).
+  - `wireless_battery/bluetooth_batt.rs`: bounded `main.conf` reads (`256 KiB`, removed unused `use std::fs;`).
+  - `timers_smart/fstab.rs`: bounded `/etc/fstab` read (`512 KiB`, leaving `proc_mounts_path` untouched).
+  - `aur_onboarding/deprecated_rpc.rs`: bounded pacman local DB `desc` read (`256 KiB`).
+  - `app_store_and_netsec/account_greeter/{passwd_probe,login_shell}.rs` & `terminal_config/state_and_ops.rs`: bounded `/etc/passwd` and `/etc/shells` reads (`512 KiB`).
+  - Added 3 targeted oversized-file graceful-degradation tests in `timers_smart/tests.rs`, `os_convergence/tests.rs`, and `wireless_battery/tests.rs`.
+- **Permanent zero-Python active-doc integrity gate (`tools/lib/check-config-guards.sh` `513` LoC + `check-config-suite.sh`)**: Added pure Bash/Awk `check_active_docs_integrity` to `./check.sh --config`, auditing relative Markdown links, explicit `crates/.../*.rs` paths across all 10 live docs, and backticked bare `.rs` basenames across the 7 reference docs.
+- **Verified**: `bash -n` + `shellcheck --severity=warning` (19 files, 0 warnings), `cargo clippy --workspace --all-targets --offline -- -D warnings` (0 warnings, 7.03s), `cargo test -p niridesk-sys --offline` (517/517), full 9-binary release build + `./check.sh --config && ./check.sh --tests` exit 0 (`10 docs, 0 broken links, 0 stale .rs refs`, `2,075` `.rs` / `1,682` prod / max `790` LoC / max prod `544` LoC / `250` `unsafe` 0 missing / **`SUITES=39 / 1,755 passed / 0 failed / 0 ignored`** / **8/8 `--self-test` green**, `fast_init_ms=1`). Isolated 240 Hz headless Chaos Monkey (dynamic P-core affinity; **both modes green first try**): **`CAIRO_SOLO` `ACTUAL_MRC=0`** (`"passed": true`, 5/5 stages, `p50=150 us`, `p95=4,796 us`, `p99=10,047 us`, `max=20,407 us`, `rss_delta_kib=1,204`, `fd_delta=0`, `gtk_warnings=[]`, `SHELL_ISSUES=0`, `NIRI_ISSUES=0`) and **`VULKAN_FIRST` `ACTUAL_MRC=0`** (`"passed": true`, 5/5 stages, `p50=131 us`, `p95=4,444 us`, `p99=8,180 us`, `max=12,953 us`, `rss_delta_kib=280`, `fd_delta=0`, `gtk_warnings=[]`, `SHELL_ISSUES=0`, `NIRI_ISSUES=0`).
+
 ### Sub-Wave I73: Final Non-`/proc`/`/sys` Zero-TOCTOU Bounded Reads (`niridesk-sys`) & Active-Doc Zero-Drift Sync (`1,752` Tests!)
 - **`niridesk-sys` zero-TOCTOU & bounded I/O hardening**:
   - `db/schema_migrations.rs`: replaced `symlink_metadata` + `fs::read` in `read_external_blob` (`32 MiB`, `reject_symlink=true`) and `backup_db_before_blob_migration` (`64 MiB`, `reject_symlink=true`) with single-open `fs_safe::read_bytes_bounded_strict`.

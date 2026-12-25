@@ -13,7 +13,6 @@
 //!   `/etc/pam.d/*`, `locale.conf`, and `vconsole.conf` before Polkit replacement.
 
 use std::ffi::{CStr, CString};
-use std::fs;
 use std::path::Path;
 use std::ptr;
 use std::sync::Mutex;
@@ -253,10 +252,12 @@ pub fn set_user_group_membership_via_polkit(
 }
 
 fn pam_has_fprintd(path: &Path) -> bool {
-    fs::read_to_string(path).ok().is_some_and(|s| {
-        s.lines()
-            .any(|l| !l.trim_start().starts_with('#') && l.contains("pam_fprintd.so"))
-    })
+    crate::fs_safe::read_string_bounded_strict(path, 256 * 1024, false)
+        .ok()
+        .is_some_and(|s| {
+            s.lines()
+                .any(|l| !l.trim_start().starts_with('#') && l.contains("pam_fprintd.so"))
+        })
 }
 
 /// Probe `fprintd` fingerprint enrollment status via `zbus` and PAM configuration files.
@@ -342,7 +343,8 @@ pub fn configure_fprintd_pam_via_polkit(service: &str, enable: bool) -> Result<(
         )));
     }
     let path = Path::new("/etc/pam.d").join(service);
-    let existing = fs::read_to_string(&path).unwrap_or_default();
+    let existing = crate::fs_safe::read_string_bounded_strict(&path, 256 * 1024, false)
+        .unwrap_or_default();
     let updated = patch_pam_fprintd_text(&existing, enable);
     polkit_install_bytes(
         &format!("pam-fprintd-{service}"),
@@ -370,8 +372,12 @@ fn parse_kv_value(raw: &str, key: &str) -> String {
 
 /// Read `/etc/locale.conf` and `/etc/vconsole.conf` from `etc_dir`.
 pub fn read_system_locale_vconsole_in(etc_dir: &Path) -> SystemLocaleConsole {
-    let locale_raw = fs::read_to_string(etc_dir.join("locale.conf")).unwrap_or_default();
-    let vcon_raw = fs::read_to_string(etc_dir.join("vconsole.conf")).unwrap_or_default();
+    let locale_raw =
+        crate::fs_safe::read_string_bounded_strict(&etc_dir.join("locale.conf"), 256 * 1024, false)
+            .unwrap_or_default();
+    let vcon_raw =
+        crate::fs_safe::read_string_bounded_strict(&etc_dir.join("vconsole.conf"), 256 * 1024, false)
+            .unwrap_or_default();
     SystemLocaleConsole {
         lang: parse_kv_value(&locale_raw, "LANG"),
         keymap: parse_kv_value(&vcon_raw, "KEYMAP"),
@@ -448,7 +454,8 @@ pub fn save_system_locale_vconsole_via_polkit(
 ) -> Result<(), SystemOpsError> {
     if !lang.trim().is_empty() {
         let path = Path::new("/etc/locale.conf");
-        let existing = fs::read_to_string(path).unwrap_or_default();
+        let existing = crate::fs_safe::read_string_bounded_strict(path, 256 * 1024, false)
+            .unwrap_or_default();
         let rendered = render_kv_conf_lossless(&existing, &[("LANG", lang.trim())])?;
         polkit_install_bytes(
             "etc-locale-conf",
@@ -467,7 +474,8 @@ pub fn save_system_locale_vconsole_via_polkit(
     }
     if !vc_updates.is_empty() {
         let path = Path::new("/etc/vconsole.conf");
-        let existing = fs::read_to_string(path).unwrap_or_default();
+        let existing = crate::fs_safe::read_string_bounded_strict(path, 256 * 1024, false)
+            .unwrap_or_default();
         let rendered = render_kv_conf_lossless(&existing, &vc_updates)?;
         polkit_install_bytes(
             "etc-vconsole-conf",

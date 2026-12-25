@@ -461,3 +461,53 @@ check_niri_edge_isolation() {
     fi
 }
 
+# Pure Bash/Awk active documentation integrity gate (0 Python).
+# Audits relative Markdown links, explicit `crates/.../*.rs` paths, and backticked bare `.rs`
+# basenames across live reference docs so refactors never leave stale file pointers behind.
+check_active_docs_integrity() {
+    local link_docs=() ref_docs=() broken=() stale_rs=() f="" df="" doc="" rel="" dir="" target="" path_part="" line="" bn="" item=""
+    for f in "${root}/README.md" "${root}/AGENTS.md" "${root}/HANDOVER.md" "${root}/VALIDATION.md"; do
+        [[ -f "${f}" ]] && link_docs+=("${f}")
+    done
+    for df in "${root}"/docs/*.md; do
+        [[ -f "${df}" ]] && link_docs+=("${df}")
+    done
+    for f in "${root}/README.md" "${root}/docs/ARCHITECTURE.md" "${root}/docs/MAINTENANCE.md" \
+             "${root}/docs/ROADMAP.md" "${root}/docs/INSTALL.md" "${root}/VALIDATION.md" "${root}/docs/FILE_MAP.md"; do
+        [[ -f "${f}" ]] && ref_docs+=("${f}")
+    done
+
+    # 1. Relative Markdown links and explicit `crates/.../*.rs` paths across all active docs.
+    for doc in "${link_docs[@]}"; do
+        rel="${doc#"${root}/"}"
+        dir="$(dirname -- "${doc}")"
+        while IFS= read -r target; do
+            [[ -z "${target}" ]] && continue
+            case "${target}" in http://*|https://*|mailto:*|file://*|sidecar://*|'#'*) continue ;; esac
+            path_part="${target%%#*}"
+            [[ -n "${path_part}" && ! -e "${dir}/${path_part}" ]] && broken+=("${rel}: ${target}")
+        done < <(LC_ALL=C awk '{ s = $0; while (match(s, /\]\([^)#]+/)) { print substr(s, RSTART + 2, RLENGTH - 2); s = substr(s, RSTART + RLENGTH) } }' "${doc}")
+
+        while IFS= read -r line; do
+            [[ -n "${line}" && ! -f "${root}/${line}" ]] && stale_rs+=("${rel}: ${line}")
+        done < <(LC_ALL=C awk '{ s = $0; while (match(s, /crates\/[A-Za-z0-9_\/-]+\.rs/)) { print substr(s, RSTART, RLENGTH); s = substr(s, RSTART + RLENGTH) } }' "${doc}")
+    done
+
+    # 2. Backticked bare `.rs` basenames across the 7 live reference docs.
+    local rs_names=""
+    rs_names="$(find "${root}/crates" -type f -name '*.rs' -printf '%f\n' | LC_ALL=C sort -u)"
+    for doc in "${ref_docs[@]}"; do
+        rel="${doc#"${root}/"}"
+        while IFS= read -r bn; do
+            [[ -n "${bn}" ]] && ! grep -Fqx -- "${bn}" <<< "${rs_names}" && stale_rs+=("${rel}: \`${bn}\`")
+        done < <(LC_ALL=C awk '{ s = $0; while (match(s, /`[a-z0-9_]+\.rs`/)) { print substr(s, RSTART + 1, RLENGTH - 2); s = substr(s, RSTART + RLENGTH) } }' "${doc}" | LC_ALL=C sort -u)
+    done
+
+    if (( ${#broken[@]} == 0 && ${#stale_rs[@]} == 0 )); then
+        step_ok "Active documentation links & .rs references verified clean (${#link_docs[@]} docs, 0 broken links, 0 stale .rs refs)"
+    else
+        for item in "${broken[@]}"; do step_fail "Broken documentation link: ${item}"; done
+        for item in "${stale_rs[@]}"; do step_fail "Stale .rs reference in active docs: ${item}"; done
+    fi
+}
+

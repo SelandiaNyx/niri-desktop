@@ -561,3 +561,21 @@ fn rail_layout_config_sanitizes_persists_formats_clock_and_probes_safely() {
     assert!(!is_valid_systemd_unit("--force"));
     assert!(!is_valid_systemd_unit("../etc/passwd"));
 }
+
+#[test]
+fn read_system_locale_vconsole_degrades_on_oversized_files() {
+    let dir = std::env::temp_dir().join(format!(
+        "niridesk-locale-oversize-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("locale.conf"), vec![b'A'; 260 * 1024]).unwrap();
+    std::fs::write(dir.join("vconsole.conf"), vec![b'B'; 260 * 1024]).unwrap();
+
+    let got = users_biometrics_locale::read_system_locale_vconsole_in(&dir);
+    assert!(got.lang.is_empty());
+    assert!(got.keymap.is_empty());
+    assert!(got.console_font.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}

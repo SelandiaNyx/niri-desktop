@@ -583,5 +583,7 @@ EOF
     else
         step_fail "control.sh --dry-run status (exit=${status_rc})"
     fi
+
+    check_active_docs_integrity
 }
 

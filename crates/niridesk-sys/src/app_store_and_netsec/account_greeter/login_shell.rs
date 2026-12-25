@@ -91,7 +91,11 @@ pub async fn set_user_login_shell_via_polkit(
     username: &str,
     shell_path: &str,
 ) -> Result<(), SystemOpsError> {
-    let shells_raw = fs::read_to_string(ETC_SHELLS_PATH)?;
+    let shells_raw = crate::fs_safe::read_string_bounded_strict(
+        std::path::Path::new(ETC_SHELLS_PATH),
+        512 * 1024,
+        false,
+    )?;
     let allowed = parse_etc_shells(&shells_raw);
     let args = build_chsh_args_with_shells(username, shell_path, &allowed, true)?;
     if !command_in_path("chsh") {

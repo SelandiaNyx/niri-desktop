@@ -76,7 +76,9 @@ fn load_local_descriptions_and_names(local_db: &Path) -> (HashMap<String, String
         if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
             continue;
         }
-        let Ok(raw) = fs::read_to_string(entry.path().join("desc")) else {
+        let Ok(raw) =
+            crate::fs_safe::read_string_bounded_strict(&entry.path().join("desc"), 256 * 1024, false)
+        else {
             continue;
         };
         let mut name = String::new();

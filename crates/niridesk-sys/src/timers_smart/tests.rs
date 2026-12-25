@@ -381,3 +381,20 @@ UUID=cold-uuid /mnt/My\\040Media ext4 defaults,noauto,nofail 0 2
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn probe_fstab_mounts_from_returns_empty_on_oversized_fstab() {
+    let tmp = std::env::temp_dir().join(format!(
+        "niridesk-fstab-oversize-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let fstab_p = tmp.join("fstab");
+    let mounts_p = tmp.join("mounts");
+    fs::write(&fstab_p, vec![b'#'; 520 * 1024]).unwrap();
+    fs::write(&mounts_p, "").unwrap();
+
+    assert!(probe_fstab_mounts_from(&fstab_p, &mounts_p, None).is_empty());
+    let _ = fs::remove_dir_all(&tmp);
+}
