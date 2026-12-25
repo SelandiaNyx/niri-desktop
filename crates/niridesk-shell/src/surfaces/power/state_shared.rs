@@ -13,6 +13,8 @@
 //!   (`inhibitors.rs`).
 
 use std::cell::{Cell, RefCell};
+use std::io::Read;
+use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -29,6 +31,19 @@ use super::inhibitors::{
     trigger_uefi_firmware_reboot,
 };
 use super::{DESTRUCTIVE_COUNTDOWN_SECS, LOGOUT_DISARM_SECS, MAX_CARDS, PowerEntry, UEFI_CARD_IDX};
+
+/// Hard byte ceiling for reading `/proc/uptime` (real Linux output is ~25 bytes).
+const MAX_PROC_UPTIME_BYTES: u64 = 256;
+
+/// Read `/proc/uptime` with a strict byte cap without `O_NOFOLLOW` so procfs virtual files
+/// (which report zero size and may traverse kernel-managed links) work safely without unbounded
+/// heap allocation.
+pub(super) fn read_proc_uptime_bounded(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut raw = Vec::with_capacity(64);
+    file.take(MAX_PROC_UPTIME_BYTES).read_to_end(&mut raw).ok()?;
+    String::from_utf8(raw).ok()
+}
 
 /// Shared widget and reactive state bundle for closures inside `PowerOverlaySurface`.
 pub(super) struct PowerShared {
@@ -288,8 +303,7 @@ impl PowerShared {
     }
 
     pub(super) fn refresh_uptime(&self) {
-        let parsed = std::fs::read_to_string(PROC_UPTIME_PATH)
-            .ok()
+        let parsed = read_proc_uptime_bounded(Path::new(PROC_UPTIME_PATH))
             .and_then(|raw| parse_proc_uptime_secs(&raw));
         self.uptime_secs.set(parsed);
         self.sync_uptime();

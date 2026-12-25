@@ -379,3 +379,29 @@ async fn probe_system_identity_returns_populated_universal_fields() {
     assert_eq!(info.arch, env::consts::ARCH);
     assert!(!info.system_locale.is_empty());
 }
+
+#[test]
+fn read_first_nonempty_skips_oversized_non_proc_file_and_falls_back() {
+    let dir = unique_test_dir("niridesk-identity-oversized");
+    let oversized = dir.join("oversized-os-release");
+    let fallback = dir.join("fallback-os-release");
+
+    let mut huge = String::from("PRETTY_NAME=\"Too Big\"\n# ");
+    huge.push_str(&"a".repeat(64 * 1024 + 1));
+    fs::write(&oversized, huge).unwrap();
+    fs::write(&fallback, "Arch Fallback\n").unwrap();
+
+    let oversized_s = oversized.to_str().unwrap();
+    let fallback_s = fallback.to_str().unwrap();
+
+    assert_eq!(
+        super::identity_probe::read_first_nonempty(&[oversized_s]),
+        None
+    );
+    assert_eq!(
+        super::identity_probe::read_first_nonempty(&[oversized_s, fallback_s]).as_deref(),
+        Some("Arch Fallback")
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

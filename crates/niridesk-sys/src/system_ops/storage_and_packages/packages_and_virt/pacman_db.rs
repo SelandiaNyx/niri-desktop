@@ -110,7 +110,8 @@ pub(super) fn scan_installed_pacman_packages(
             continue;
         }
         let desc_path = item.path().join("desc");
-        if let Ok(raw) = fs::read_to_string(&desc_path)
+        if let Ok(raw) =
+            crate::fs_safe::read_string_bounded_strict(&desc_path, 256 * 1024, false)
             && let Some(pkg) = parse_pacman_desc_entry(&raw, foreign, orphans)
         {
             out.push(pkg);

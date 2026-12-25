@@ -25,6 +25,7 @@ use super::inhibitors::{
     parse_proc_uptime_secs, resolve_system_bin, run_bounded_command,
     trigger_uefi_firmware_reboot_from,
 };
+use super::state_shared::read_proc_uptime_bounded;
 use super::{
     PowerEntry, UEFI_CARD_IDX, format_countdown_prompt, power_action_for_key, power_card_badge,
     power_entry_badge, power_entry_for_key,
@@ -464,4 +465,38 @@ printf '[{"who":"pacman","uid":0,"user":"root","pid":4242,"comm":"pacman","what"
         .status()
         .expect("spawn resolved absolute stub with PATH=/nonexistent");
     assert!(status.success());
+}
+
+#[test]
+fn read_proc_uptime_bounded_handles_valid_oversized_symlink_and_missing_paths() {
+    let guard = TempDirGuard::new("proc-uptime-bounded");
+
+    // Valid procfs-like content reads cleanly and parses uptime seconds.
+    let valid_path = guard.path().join("uptime-valid");
+    std::fs::write(&valid_path, b"172860.87 3937100.81\n").expect("write valid uptime");
+    let valid = read_proc_uptime_bounded(&valid_path).expect("read valid uptime");
+    assert_eq!(valid, "172860.87 3937100.81\n");
+    assert_eq!(parse_proc_uptime_secs(&valid), Some(172_860));
+
+    // Oversized file is strictly capped at 256 bytes without unbounded allocation.
+    let oversized_path = guard.path().join("uptime-oversized");
+    let mut payload = String::from("42.75 99.10 ");
+    payload.push_str(&"x".repeat(2048));
+    std::fs::write(&oversized_path, payload.as_bytes()).expect("write oversized uptime");
+    let capped = read_proc_uptime_bounded(&oversized_path).expect("read oversized uptime");
+    assert_eq!(capped.len(), 256);
+    assert_eq!(parse_proc_uptime_secs(&capped), Some(42));
+
+    // Symlink target must still be readable (no O_NOFOLLOW on procfs-style reads).
+    let link_path = guard.path().join("uptime-link");
+    std::os::unix::fs::symlink(&valid_path, &link_path).expect("create uptime symlink");
+    let linked = read_proc_uptime_bounded(&link_path).expect("read symlinked uptime");
+    assert_eq!(parse_proc_uptime_secs(&linked), Some(172_860));
+
+    // Missing path and directory path degrade cleanly to None.
+    assert_eq!(
+        read_proc_uptime_bounded(&guard.path().join("does-not-exist")),
+        None
+    );
+    assert_eq!(read_proc_uptime_bounded(guard.path()), None);
 }

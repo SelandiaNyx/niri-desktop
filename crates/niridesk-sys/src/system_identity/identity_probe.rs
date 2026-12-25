@@ -14,7 +14,9 @@
 
 use std::env;
 use std::fs;
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -23,6 +25,7 @@ use crate::system_ops::SystemOpsError;
 
 const IDENTITY_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const IDENTITY_MUTATE_TIMEOUT: Duration = Duration::from_secs(30);
+const IDENTITY_FILE_MAX_BYTES: usize = 64 * 1024;
 
 /// Universal Linux / Arch system identity & network time synchronization snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,10 +166,29 @@ pub fn parse_locale_conf(raw: &str) -> String {
     lc_all.or(lang).unwrap_or_default()
 }
 
-fn read_first_nonempty(paths: &[&str]) -> Option<String> {
+fn read_proc_bounded(path: &str, max_bytes: u64) -> Option<String> {
+    // procfs files report st_size == 0, so read via a capped stream instead of `read_string_bounded_strict`.
+    let file = fs::File::open(path).ok()?;
+    let mut buf = String::new();
+    file.take(max_bytes).read_to_string(&mut buf).ok()?;
+    Some(buf)
+}
+
+pub(super) fn read_first_nonempty(paths: &[&str]) -> Option<String> {
     for path in paths {
-        if let Ok(raw) = fs::read_to_string(path) {
-            let trimmed = raw.trim();
+        let raw = if path.starts_with("/proc/") {
+            read_proc_bounded(path, IDENTITY_FILE_MAX_BYTES as u64)
+        } else {
+            // System identity files (e.g. `/etc/os-release`) are commonly symlinks.
+            crate::fs_safe::read_string_bounded_strict(
+                Path::new(path),
+                IDENTITY_FILE_MAX_BYTES,
+                false,
+            )
+            .ok()
+        };
+        if let Some(content) = raw {
+            let trimmed = content.trim();
             if !trimmed.is_empty() {
                 return Some(trimmed.to_string());
             }
@@ -223,7 +245,12 @@ pub async fn probe_system_identity() -> SystemIdentityInfo {
         let kernel_release = read_first_nonempty(&["/proc/sys/kernel/osrelease"])
             .unwrap_or_else(|| "unknown".to_string());
 
-        let locale_raw = fs::read_to_string("/etc/locale.conf").unwrap_or_default();
+        let locale_raw = crate::fs_safe::read_string_bounded_strict(
+            Path::new("/etc/locale.conf"),
+            IDENTITY_FILE_MAX_BYTES,
+            false,
+        )
+        .unwrap_or_default();
         let mut system_locale = parse_locale_conf(&locale_raw);
         if system_locale.is_empty() {
             system_locale = env::var("LC_ALL")

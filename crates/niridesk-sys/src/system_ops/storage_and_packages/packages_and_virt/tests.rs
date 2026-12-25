@@ -91,6 +91,28 @@ fn scan_installed_pacman_packages_sorts_explicit_first_and_skips_invalid_entries
 }
 
 #[test]
+fn scan_installed_pacman_packages_skips_oversized_desc_entry() {
+    let root = unique_temp_dir("pacman-db-oversized");
+    fs::create_dir_all(root.join("huge-1.0-1")).expect("mkdir huge");
+    let mut huge_desc = String::from("%NAME%\nhuge\n\n%VERSION%\n1.0-1\n\n%DESC%\n");
+    huge_desc.push_str(&"x".repeat(256 * 1024 + 1));
+    fs::write(root.join("huge-1.0-1/desc"), huge_desc).expect("write huge desc");
+
+    fs::create_dir_all(root.join("okpkg-1.0-1")).expect("mkdir okpkg");
+    fs::write(
+        root.join("okpkg-1.0-1/desc"),
+        "%NAME%\nokpkg\n\n%VERSION%\n1.0-1\n",
+    )
+    .expect("write okpkg desc");
+
+    let pkgs = scan_installed_pacman_packages(&root, &HashSet::new(), &HashSet::new());
+    let names: Vec<&str> = pkgs.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, vec!["okpkg"]);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn validate_arch_package_list_deduplicates_and_blocks_injection() {
     let valid = validate_arch_package_list(&[" yazi ", "gtk4", "yazi", "libstdc++", "foo_1.2-bar"])
         .expect("valid list");
@@ -157,6 +179,17 @@ fn parse_ufw_conf_enabled_handles_quotes_comments_case_and_missing_files() {
 
     let _ = fs::remove_dir_all(&root);
     assert_eq!(parse_ufw_conf_enabled(&conf), None);
+}
+
+#[test]
+fn parse_ufw_conf_enabled_returns_none_for_oversized_file() {
+    let root = unique_temp_dir("ufw-oversized");
+    let conf = root.join("ufw.conf");
+    let mut huge = String::from("ENABLED=yes\n# ");
+    huge.push_str(&"z".repeat(64 * 1024 + 1));
+    fs::write(&conf, huge).expect("write oversized ufw.conf");
+    assert_eq!(parse_ufw_conf_enabled(&conf), None);
+    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]

@@ -284,13 +284,11 @@ pub fn scan_icon_and_cursor_themes_in(
             }
 
             let index_path = entry_path.join("index.theme");
-            let parsed_index = if index_path.is_file() {
-                fs::read_to_string(&index_path)
+            // System/theme directories commonly ship symlinks, so keep `reject_symlink = false`.
+            let parsed_index =
+                crate::fs_safe::read_string_bounded_strict(&index_path, 512 * 1024, false)
                     .ok()
-                    .and_then(|txt| parse_icon_theme_index(&txt))
-            } else {
-                None
-            };
+                    .and_then(|txt| parse_icon_theme_index(&txt));
 
             if let Some(ref idx) = parsed_index
                 && idx.has_directories

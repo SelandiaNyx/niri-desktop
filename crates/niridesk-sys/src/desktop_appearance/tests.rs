@@ -168,6 +168,44 @@ fn scan_icon_and_cursor_themes_respects_xdg_priority_and_filters_incomplete_dirs
 }
 
 #[test]
+fn scan_icon_and_cursor_themes_skips_oversized_index_theme() {
+    let root = make_temp_sandbox("themes-oversized");
+    let icons_dir = root.join("icons");
+
+    // Oversized icon theme (> 512 KiB) must be skipped cleanly without aborting the scan.
+    let huge_icon_dir = icons_dir.join("HugeIcons");
+    fs::create_dir_all(&huge_icon_dir).unwrap();
+    let mut huge_index = String::from("[Icon Theme]\nName=Huge Icons\nDirectories=16x16/apps\n# ");
+    huge_index.push_str(&"x".repeat(512 * 1024 + 1));
+    fs::write(huge_icon_dir.join("index.theme"), huge_index).unwrap();
+
+    // Valid sibling icon theme must still be discovered.
+    let small_icon_dir = icons_dir.join("SmallIcons");
+    fs::create_dir_all(&small_icon_dir).unwrap();
+    fs::write(
+        small_icon_dir.join("index.theme"),
+        "[Icon Theme]\nName=Small Icons\nDirectories=16x16/apps\n",
+    )
+    .unwrap();
+
+    // Cursor theme with oversized index.theme still registers via `cursors/` with ID fallback name.
+    let huge_cursor_dir = icons_dir.join("HugeCursor");
+    fs::create_dir_all(huge_cursor_dir.join("cursors")).unwrap();
+    let mut huge_cursor_index = String::from("[Icon Theme]\nName=Should Ignore\n# ");
+    huge_cursor_index.push_str(&"y".repeat(512 * 1024 + 1));
+    fs::write(huge_cursor_dir.join("index.theme"), huge_cursor_index).unwrap();
+
+    let (icons, cursors) = scan_icon_and_cursor_themes_in(&[icons_dir]);
+    assert_eq!(icons.len(), 1);
+    assert_eq!(icons[0].id, "SmallIcons");
+    assert_eq!(cursors.len(), 1);
+    assert_eq!(cursors[0].id, "HugeCursor");
+    assert_eq!(cursors[0].display_name, "HugeCursor");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn gtk_settings_ini_roundtrip_preserves_unrelated_keys_and_rejects_symlinks() {
     let root = make_temp_sandbox("gtk-ini");
     let ini_path = root.join("gtk-4.0/settings.ini");

@@ -48,7 +48,9 @@ pub fn read_system_timezone() -> String {
             return rel.to_string();
         }
     }
-    if let Ok(raw) = fs::read_to_string("/etc/timezone") {
+    if let Ok(raw) =
+        crate::fs_safe::read_string_bounded_strict(Path::new("/etc/timezone"), 4 * 1024, false)
+    {
         let trimmed = raw.trim();
         if !trimmed.is_empty() && is_valid_iana_timezone(trimmed) {
             return trimmed.to_string();
@@ -60,7 +62,11 @@ pub fn read_system_timezone() -> String {
 /// Enumerate installed canonical IANA timezones from `/usr/share/zoneinfo/zone1970.tab` (+ `UTC`).
 pub fn list_available_timezones() -> Vec<String> {
     let mut zones: Vec<String> = Vec::with_capacity(440);
-    if let Ok(raw) = fs::read_to_string(Path::new(ZONEINFO_ROOT).join("zone1970.tab")) {
+    if let Ok(raw) = crate::fs_safe::read_string_bounded_strict(
+        &Path::new(ZONEINFO_ROOT).join("zone1970.tab"),
+        512 * 1024,
+        false,
+    ) {
         for line in raw.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {

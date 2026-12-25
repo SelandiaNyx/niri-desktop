@@ -232,7 +232,10 @@ pub fn render_sanitized_diagnostic_report(
 
 fn read_os_pretty_name_fast() -> String {
     for path in ["/etc/os-release", "/usr/lib/os-release"] {
-        if let Ok(raw) = fs::read_to_string(path) {
+        // `/etc/os-release` is commonly a symlink to `/usr/lib/os-release`.
+        if let Ok(raw) =
+            crate::fs_safe::read_string_bounded_strict(Path::new(path), 64 * 1024, false)
+        {
             for line in raw.lines() {
                 let t = line.trim();
                 if let Some(val) = t.strip_prefix("PRETTY_NAME=") {

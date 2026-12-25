@@ -72,7 +72,7 @@ pub struct RemoteSecurityReport {
 /// Parse `ENABLED=yes|no` from a `ufw.conf` file, ignoring comments and surrounding quotes.
 /// Returns `None` when the file is unreadable or contains no recognized `ENABLED` setting.
 pub fn parse_ufw_conf_enabled(conf_path: &Path) -> Option<bool> {
-    let text = fs::read_to_string(conf_path).ok()?;
+    let text = crate::fs_safe::read_string_bounded_strict(conf_path, 64 * 1024, false).ok()?;
     let mut found = None;
     for raw in text.lines() {
         let line = raw.split('#').next().unwrap_or("").trim();

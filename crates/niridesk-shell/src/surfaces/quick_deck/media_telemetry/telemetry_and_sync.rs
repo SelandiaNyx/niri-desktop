@@ -22,6 +22,7 @@ use super::waveform::{
 };
 use super::{MediaTelemetrySection, format_mpris_elapsed_total};
 use crate::state::ShellModel;
+use crate::surfaces::mpris_shared::{sanitize_mpris_labels, set_user_content_class};
 
 impl MediaTelemetrySection {
     pub(super) fn sync_mpris_card(&self, model: &ShellModel) {
@@ -46,38 +47,35 @@ impl MediaTelemetrySection {
             model.mpris.clone()
         };
 
+        let resolved_labels = resolved_track
+            .as_ref()
+            .map(|track| (track, sanitize_mpris_labels(track, loc)));
+
         // Multi-player switcher pill visibility (shown strictly when >1 eligible players exist)
         let multi = players.len() > 1;
         self.mpris_player_row.set_visible(multi);
-        if multi && let Some(ref active) = resolved_track {
+        if multi && let Some((active, clean)) = resolved_labels.as_ref() {
             let idx = players
                 .iter()
                 .position(|p| p.bus_name == active.bus_name)
                 .unwrap_or(0);
-            self.mpris_player_lbl.set_text(&active.player_identity);
+            set_user_content_class(&self.mpris_player_lbl, clean.player_is_user_content);
+            self.mpris_player_lbl.set_text(&clean.player_label);
             self.mpris_player_count_lbl
                 .set_text(&format!("{}/{}", idx + 1, players.len()));
         }
 
-        let has_track = resolved_track.is_some();
+        let has_track = resolved_labels.is_some();
         self.mpris_prev_btn.set_sensitive(has_track);
         self.mpris_play_btn.set_sensitive(has_track);
         self.mpris_next_btn.set_sensitive(has_track);
 
-        if let Some(ref track) = resolved_track {
+        if let Some((track, clean)) = resolved_labels.as_ref() {
             *self.active_bus.borrow_mut() = Some(track.bus_name.clone());
-            self.mpris_title.add_css_class("nd-user-content");
-            self.mpris_artist.add_css_class("nd-user-content");
-            self.mpris_title.set_text(if track.title.is_empty() {
-                &track.player_identity
-            } else {
-                &track.title
-            });
-            self.mpris_artist.set_text(if track.artist.is_empty() {
-                &track.player_identity
-            } else {
-                &track.artist
-            });
+            set_user_content_class(&self.mpris_title, clean.title_is_user_content);
+            set_user_content_class(&self.mpris_artist, clean.artist_is_user_content);
+            self.mpris_title.set_text(&clean.title);
+            self.mpris_artist.set_text(&clean.artist);
             self.mpris_play_btn
                 .set_icon_name(if track.status == MprisPlaybackStatus::Playing {
                     "media-playback-pause-symbolic"

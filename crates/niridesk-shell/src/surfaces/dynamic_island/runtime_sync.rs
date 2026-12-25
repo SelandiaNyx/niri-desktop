@@ -17,7 +17,8 @@ use super::types::ISLAND_ART_SIZE_PX;
 use super::view_build::set_accessible_tooltip;
 use crate::state::{ShellModel, UiEvent};
 use crate::surfaces::mpris_shared::{
-    decode_album_art_rgba, format_mpris_time_us, validate_local_art_path,
+    decode_album_art_rgba, format_mpris_time_us, sanitize_mpris_labels, set_user_content_class,
+    validate_local_art_path,
 };
 use crate::surfaces::{
     anchor_dynamic_island, animate_revealer_close, animate_revealer_open,
@@ -282,24 +283,12 @@ impl DynamicIslandSurface {
         self.right_btn.set_sensitive(has_track);
 
         if let Some(ref track) = resolved_track {
+            let clean = sanitize_mpris_labels(track, loc);
             *self.active_bus.borrow_mut() = Some(track.bus_name.clone());
-            self.title_label.add_css_class("nd-user-content");
-            self.subtitle_label.add_css_class("nd-user-content");
-
-            let title_text = if track.title.trim().is_empty() {
-                track.player_identity.trim()
-            } else {
-                track.title.trim()
-            };
-            self.title_label.set_text(title_text);
-
-            let subtitle_text = match (track.artist.trim(), track.album.trim()) {
-                ("", "") => track.player_identity.trim().to_string(),
-                (a, "") => a.to_string(),
-                ("", alb) => alb.to_string(),
-                (a, alb) => format!("{a} · {alb}"),
-            };
-            self.subtitle_label.set_text(&subtitle_text);
+            set_user_content_class(&self.title_label, clean.title_is_user_content);
+            set_user_content_class(&self.subtitle_label, clean.subtitle_is_user_content);
+            self.title_label.set_text(&clean.title);
+            self.subtitle_label.set_text(&clean.subtitle);
 
             let playing = track.status == MprisPlaybackStatus::Playing;
             self.active_playing.set(playing);
@@ -314,9 +303,9 @@ impl DynamicIslandSurface {
                 MprisPlaybackStatus::Stopped => tr(loc, "播放已结束", "Finished"),
             };
             self.status_label.set_text(status_txt);
-            if !track.player_identity.trim().is_empty() {
+            if !clean.player_identity.is_empty() {
                 self.player_name_label
-                    .set_text(&format!("· {}", track.player_identity.trim()));
+                    .set_text(&format!("· {}", clean.player_identity));
                 self.player_name_label.set_visible(true);
             } else {
                 self.player_name_label.set_visible(false);

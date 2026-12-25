@@ -343,3 +343,184 @@ fn fuzzy_scoring_penalizes_cjk_and_ascii_by_char_count_fairly() {
         "expected equal char-count position scores: zh={zh_mid} en={en_mid}"
     );
 }
+
+fn mk_test_desktop_app(id: &str, name: &str, keyword: &str) -> DesktopAppEntry {
+    DesktopAppEntry {
+        desktop_id: format!("{id}.desktop"),
+        desktop_path: std::path::PathBuf::from(format!("/usr/share/applications/{id}.desktop")),
+        name_en: name.to_string(),
+        name_zh: None,
+        generic_name: None,
+        comment_en: None,
+        comment_zh: None,
+        icon: Some("utilities-terminal-symbolic".to_string()),
+        exec_raw: id.to_string(),
+        exec_argv: vec![id.to_string()],
+        working_dir: None,
+        terminal: false,
+        categories: vec!["System".to_string()],
+        keywords: vec![keyword.to_string()],
+        startup_wm_class: None,
+        prefers_dgpu: false,
+    }
+}
+
+fn mk_test_shell_model(apps: Vec<DesktopAppEntry>) -> ShellModel {
+    let store = StateStore::open_in_memory().expect("in-memory store");
+    let mut model = ShellModel::new(true, store, UserDesktopState::default());
+    model.desktop_apps = apps;
+    model
+}
+
+#[test]
+fn omniray_v5_vercmp_ranks_calc_first_and_reports_epoch_ordering() {
+    let model = mk_test_shell_model(vec![mk_test_desktop_app("vercmp-gui", "Vercmp GUI", "vercmp")]);
+    let hits = build_omni_items(&model, OmniMode::Apps, "vercmp 1:2.0-1 2.5-1");
+    let Some(OmniItem::Calc(eval)) = hits.first() else {
+        panic!("expected top-ranked Calc item for vercmp query, got {hits:?}");
+    };
+    assert!(!eval.primary_output.is_empty());
+    assert!(!eval.subtitle.is_empty());
+    assert!(eval.color.is_none());
+    let combined = format!("{} {}", eval.primary_output, eval.subtitle);
+    assert!(
+        combined.contains('>'),
+        "expected epoch 1:2.0-1 > 2.5-1 comparison, got: {combined}"
+    );
+
+    assert_eq!(
+        effective_omni_mode(OmniMode::Apps, "=vercmp 1:2.0-1 2.5-1"),
+        OmniMode::Calc
+    );
+    let eq_hits = build_omni_items(&model, OmniMode::Calc, "=vercmp 1:2.0-1 2.5-1");
+    assert!(matches!(eq_hits.first(), Some(OmniItem::Calc(_))));
+}
+
+#[test]
+fn omniray_v5_exit_203_ranks_systemd_exec_calc_first() {
+    let model = mk_test_shell_model(Vec::new());
+    for query in ["exit 203", "exitcode 203"] {
+        let hits = build_omni_items(&model, OmniMode::Apps, query);
+        let Some(OmniItem::Calc(eval)) = hits.first() else {
+            panic!("expected top-ranked Calc item for '{query}', got {hits:?}");
+        };
+        assert!(!eval.primary_output.is_empty());
+        assert!(!eval.subtitle.is_empty());
+        assert!(eval.color.is_none());
+        let combined = format!("{} {}", eval.primary_output, eval.subtitle).to_ascii_uppercase();
+        assert!(combined.contains("203"), "expected 203 in: {combined}");
+        assert!(combined.contains("EXEC"), "expected EXEC in: {combined}");
+    }
+}
+
+#[test]
+fn omniray_v5_exit_137_ranks_sigkill_calc_first() {
+    let model = mk_test_shell_model(Vec::new());
+    let hits = build_omni_items(&model, OmniMode::Apps, "exit 137");
+    let Some(OmniItem::Calc(eval)) = hits.first() else {
+        panic!("expected top-ranked Calc item for 'exit 137', got {hits:?}");
+    };
+    assert!(!eval.primary_output.is_empty());
+    assert!(!eval.subtitle.is_empty());
+    assert!(eval.color.is_none());
+    let combined = format!("{} {}", eval.primary_output, eval.subtitle).to_ascii_uppercase();
+    assert!(combined.contains("137"), "expected 137 in: {combined}");
+    assert!(
+        combined.contains("SIGKILL") || combined.contains("KILL"),
+        "expected SIGKILL/KILL in: {combined}"
+    );
+}
+
+#[test]
+fn omniray_v5_oncal_daily_ranks_calc_first() {
+    let model = mk_test_shell_model(Vec::new());
+    for query in ["oncal daily", "oncalendar daily"] {
+        let hits = build_omni_items(&model, OmniMode::Apps, query);
+        let Some(OmniItem::Calc(eval)) = hits.first() else {
+            panic!("expected top-ranked Calc item for '{query}', got {hits:?}");
+        };
+        assert!(!eval.primary_output.is_empty());
+        assert!(!eval.subtitle.is_empty());
+        assert!(eval.color.is_none());
+    }
+}
+
+#[test]
+fn omniray_v5_oncal_weekday_range_ranks_calc_first() {
+    let model = mk_test_shell_model(Vec::new());
+    let hits = build_omni_items(&model, OmniMode::Apps, "oncal Mon..Fri 09:00");
+    let Some(OmniItem::Calc(eval)) = hits.first() else {
+        panic!("expected top-ranked Calc item for weekday oncal query, got {hits:?}");
+    };
+    assert!(!eval.primary_output.is_empty());
+    assert!(!eval.subtitle.is_empty());
+    assert!(eval.color.is_none());
+    let combined = format!("{} {}", eval.primary_output, eval.subtitle);
+    assert!(
+        combined.contains("09:00") || combined.contains("9:00"),
+        "expected schedule time 09:00 in: {combined}"
+    );
+}
+
+#[test]
+fn omniray_v5_bare_keywords_never_hijack_app_or_studio_search() {
+    let model = mk_test_shell_model(vec![
+        mk_test_desktop_app("vercmp", "vercmp", "package"),
+        mk_test_desktop_app("exit", "exit", "shell"),
+        mk_test_desktop_app("oncal", "oncal", "calendar"),
+    ]);
+
+    for bare in ["vercmp", "vercmp ", "exit", "exit ", "oncal", "oncal "] {
+        let hits = build_omni_items(&model, OmniMode::Apps, bare);
+        assert!(
+            !hits.iter().any(|i| matches!(i, OmniItem::Calc(_))),
+            "bare keyword '{bare}' must never emit Calc item: {hits:?}"
+        );
+        let expected_name = bare.trim();
+        assert!(
+            matches!(hits.first(), Some(OmniItem::App(app)) if app.name_en == expected_name),
+            "expected matching app '{expected_name}' ranked #1 for bare '{bare}', got {hits:?}"
+        );
+    }
+
+    for alias in ["exitcode", "oncalendar"] {
+        let hits = build_omni_items(&model, OmniMode::Apps, alias);
+        assert!(
+            !hits.iter().any(|i| matches!(i, OmniItem::Calc(_))),
+            "bare alias '{alias}' must never emit Calc item: {hits:?}"
+        );
+    }
+
+    for palette_q in ["vercmp", "exit", "oncal", "exitcode", "oncalendar"] {
+        let cmd_hits = query_command_palette_only(palette_q);
+        assert!(
+            !cmd_hits.iter().any(|i| matches!(i, OmniItem::Calc(_))),
+            "command palette query '{palette_q}' must never emit Calc item"
+        );
+    }
+}
+
+#[test]
+fn omniray_v5_clipboard_and_command_prefix_modes_stay_isolated() {
+    let model = mk_test_shell_model(Vec::new());
+    let queries = [
+        "vercmp 1:2.0-1 2.5-1",
+        "exit 203",
+        "exit 137",
+        "oncal daily",
+        "oncal Mon..Fri 09:00",
+    ];
+    for q in queries {
+        let clip_hits = build_omni_items(&model, OmniMode::Clipboard, q);
+        assert!(
+            !clip_hits.iter().any(|i| matches!(i, OmniItem::Calc(_))),
+            "clipboard mode must ignore Omni-Ray v5 query '{q}'"
+        );
+        let cmd_q = format!(">{q}");
+        let cmd_hits = build_omni_items(&model, OmniMode::Apps, &cmd_q);
+        assert!(
+            !cmd_hits.iter().any(|i| matches!(i, OmniItem::Calc(_))),
+            "command palette prefix must not emit Calc item for '{cmd_q}'"
+        );
+    }
+}
