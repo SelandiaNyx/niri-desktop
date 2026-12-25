@@ -1,0 +1,187 @@
+//! Omni-Ray right-pane preview builders for `File` and `Process` items.
+//!
+//! ## What This Module Owns
+//! - [`render_file_preview`]: file/directory metadata, detached open action, and path copy action.
+//! - [`render_process_preview`]: sanitized `/proc` details with two-step SIGKILL arming footer.
+//! - Pure localized metadata formatters ([`format_file_info_text`], [`format_process_info_text`]).
+//!
+//! ## What This Module Does NOT Own
+//! - Dispatcher routing (`super::render_preview_pane`).
+//! - Process signal dispatch or `/proc` Bidi sanitization (`super::super::super::power_modes`).
+//! - Action/calc/Studio or text/emoji/snippet previews (`actions`, `text_tools`).
+
+use std::rc::Rc;
+
+use gtk4::prelude::*;
+use niridesk_design::tr;
+use niridesk_ipc::{ShellSurface, SurfaceAction, UiLocale};
+use tokio::sync::mpsc::UnboundedSender;
+
+use super::super::super::power_modes::{
+    FileSearchResult, UserProcessEntry, format_rss_human, open_path_detached,
+};
+use super::super::listbox_and_icons::{OmniPreviewCtx, action_footer};
+use crate::state::{UiEvent, format_bytes_human};
+
+/// Format localized metadata lines for a quick-jump file or directory preview.
+pub(super) fn format_file_info_text(
+    is_dir: bool,
+    size_bytes: u64,
+    rel_display: &str,
+    locale: UiLocale,
+) -> String {
+    match locale {
+        UiLocale::ZhCn => {
+            if is_dir {
+                format!("类型：目录\n相对路径：{rel_display}")
+            } else {
+                format!(
+                    "类型：文件\n大小：{}\n相对路径：{rel_display}",
+                    format_bytes_human(size_bytes as usize),
+                )
+            }
+        }
+        UiLocale::EnUs => {
+            if is_dir {
+                format!("Type: Directory\nPath: ~/{rel_display}")
+            } else {
+                format!(
+                    "Type: File\nSize: {}\nPath: ~/{rel_display}",
+                    format_bytes_human(size_bytes as usize),
+                )
+            }
+        }
+    }
+}
+
+/// Format localized metadata lines for a user process preview.
+///
+/// `cmdline` is expected to already be Bidi/control-sanitized by `power_modes::proc_list`.
+pub(super) fn format_process_info_text(
+    pid: i32,
+    rss_kib: u64,
+    state: char,
+    cmdline: &str,
+    locale: UiLocale,
+) -> String {
+    let rss_str = format_rss_human(rss_kib);
+    let cmd_display = if cmdline.is_empty() { "-" } else { cmdline };
+    match locale {
+        UiLocale::ZhCn => {
+            format!("进程号：{pid}\n常驻内存：{rss_str}\n运行状态：{state}\n命令行：{cmd_display}")
+        }
+        UiLocale::EnUs => {
+            format!("PID: {pid}\nRSS: {rss_str}\nState: {state}\nCommand: {cmd_display}")
+        }
+    }
+}
+
+/// Render the live preview pane for a quick-jump file or directory hit.
+pub(super) fn render_file_preview(
+    preview_box: &gtk4::Box,
+    file: &FileSearchResult,
+    locale: UiLocale,
+    tx: &UnboundedSender<UiEvent>,
+) {
+    let title = gtk4::Label::new(Some(&file.name));
+    title.add_css_class("nd-headline");
+    title.add_css_class("nd-user-content");
+    title.set_halign(gtk4::Align::Start);
+    title.set_ellipsize(pango::EllipsizeMode::End);
+    preview_box.append(&title);
+
+    let info_txt = format_file_info_text(file.is_dir, file.size_bytes, &file.rel_display, locale);
+    let info = gtk4::Label::new(Some(&info_txt));
+    info.add_css_class("nd-code-preview");
+    info.add_css_class("nd-user-content");
+    info.set_xalign(0.0);
+    info.set_wrap(true);
+    preview_box.append(&info);
+
+    let spacer = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    spacer.set_vexpand(true);
+    preview_box.append(&spacer);
+
+    let open_btn = gtk4::Button::with_label(tr(locale, "打开 (Enter)", "Open (Enter)"));
+    let path_open = file.path.clone();
+    let tx_open = tx.clone();
+    open_btn.connect_clicked(move |_| {
+        let _ = tx_open.send(UiEvent::Surface {
+            surface: ShellSurface::Launcher,
+            action: SurfaceAction::Close,
+        });
+        open_path_detached(path_open.clone());
+    });
+
+    let copy_btn = gtk4::Button::with_label(tr(
+        locale,
+        "复制路径 (Shift+Enter)",
+        "Copy Path (Shift+Enter)",
+    ));
+    let path_str = file.path.to_string_lossy().into_owned();
+    let toast_lbl = match locale {
+        UiLocale::ZhCn => format!("已复制路径 {}", file.name),
+        UiLocale::EnUs => format!("Copied path {}", file.name),
+    };
+    let tx_cp = tx.clone();
+    copy_btn.connect_clicked(move |_| {
+        let _ = tx_cp.send(UiEvent::CopyTextAndClose {
+            text: path_str.clone(),
+            label: toast_lbl.clone(),
+        });
+    });
+    preview_box.append(&action_footer(&open_btn, Some(&copy_btn)));
+}
+
+/// Render the live preview pane for a running user process entry.
+pub(super) fn render_process_preview(
+    preview_box: &gtk4::Box,
+    proc: &UserProcessEntry,
+    locale: UiLocale,
+    ctx: &OmniPreviewCtx,
+) {
+    let armed = ctx.sigkill_armed_pid == Some(proc.pid);
+    let title = gtk4::Label::new(Some(&proc.name));
+    title.add_css_class("nd-headline");
+    title.add_css_class("nd-user-content");
+    title.set_halign(gtk4::Align::Start);
+    title.set_ellipsize(pango::EllipsizeMode::End);
+    preview_box.append(&title);
+
+    let info_txt =
+        format_process_info_text(proc.pid, proc.rss_kib, proc.state, &proc.cmdline, locale);
+    let info = gtk4::Label::new(Some(&info_txt));
+    info.add_css_class("nd-code-preview");
+    info.add_css_class("nd-user-content");
+    info.set_xalign(0.0);
+    info.set_wrap(true);
+    info.set_wrap_mode(pango::WrapMode::WordChar);
+    preview_box.append(&info);
+
+    let spacer = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    spacer.set_vexpand(true);
+    preview_box.append(&spacer);
+
+    let term_btn =
+        gtk4::Button::with_label(tr(locale, "礼貌结束 (Enter)", "Terminate (Enter)"));
+    let pid_t = proc.pid;
+    let name_t = proc.name.clone();
+    let on_term = Rc::clone(&ctx.on_process_signal);
+    term_btn.connect_clicked(move |_| {
+        on_term(pid_t, name_t.clone(), false);
+    });
+
+    let kill_btn = gtk4::Button::with_label(if armed {
+        tr(locale, "再次确认强制终止", "Confirm Force Kill")
+    } else {
+        tr(locale, "强制终止 (Shift+Enter)", "Force Kill (Shift+Enter)")
+    });
+    kill_btn.add_css_class("destructive");
+    let pid_k = proc.pid;
+    let name_k = proc.name.clone();
+    let on_kill = Rc::clone(&ctx.on_process_signal);
+    kill_btn.connect_clicked(move |_| {
+        on_kill(pid_k, name_k.clone(), true);
+    });
+    preview_box.append(&action_footer(&term_btn, Some(&kill_btn)));
+}
