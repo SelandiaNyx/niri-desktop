@@ -19,12 +19,17 @@ pub(super) const PAGE_SIZE_MAX: f64 = 10.0;
 pub(super) const PAGE_SIZE_DEFAULT: f64 = 7.0;
 pub(super) const PAGE_SIZE_STEP: f64 = 1.0;
 
-/// Returns `true` for Unicode Bidi overrides, isolates, and marks that can spoof visual order
-/// inside GTK tooltips or labels.
+/// Returns `true` for Unicode Bidi overrides, isolates, marks, and invisible format characters
+/// that can spoof visual order or inject hidden tokens inside GTK tooltips or labels.
 const fn is_bidi_format_char(c: char) -> bool {
     matches!(
         c,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
     )
 }
 

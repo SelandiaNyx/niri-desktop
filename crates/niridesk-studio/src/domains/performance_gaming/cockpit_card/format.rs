@@ -22,10 +22,12 @@ pub(super) const GPU_NAME_MAX_CHARS: usize = 64;
 const fn is_bidi_format_char(c: char) -> bool {
     matches!(
         c,
-        '\u{202A}'..='\u{202E}'
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
             | '\u{2066}'..='\u{2069}'
-            | '\u{200E}'..='\u{200F}'
-            | '\u{061C}'
+            | '\u{FEFF}'
     )
 }
 
@@ -33,8 +35,8 @@ const fn is_bidi_format_char(c: char) -> bool {
 ///
 /// - Collapses `\r`, `\n`, `\t`, and non-control whitespace runs into a single ASCII space
 ///   **before** filtering `is_control()`, trimming leading and trailing spaces.
-/// - Strips Unicode Bidi overrides/isolates/marks (`U+202A..=U+202E`, `U+2066..=U+2069`,
-///   `U+200E..=U+200F`, `U+061C`) and remaining C0/C1 control characters.
+/// - Strips Unicode Bidi/invisible format controls (`U+061C`, `U+200B..=U+200F`,
+///   `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`, `U+FEFF`) and remaining C0/C1 control chars.
 /// - Truncates to `max_chars` Unicode scalar values ending with `'…'`, trimming any trailing
 ///   space immediately before `'…'`.
 pub(super) fn sanitize_gpu_model_name(raw: &str, max_chars: usize) -> String {

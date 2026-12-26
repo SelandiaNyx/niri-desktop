@@ -29,12 +29,18 @@ pub(super) const WIFI_SSID_MAX_CHARS: usize = 64;
 /// Max visible scalar values for sanitized backend error messages in feedback labels and toasts.
 pub(super) const WIFI_ERROR_MAX_CHARS: usize = 240;
 
-/// Returns `true` for Unicode Bidi overrides, isolates, and marks that can spoof visual order
-/// inside GTK labels, tooltips, confirmation dialogs, or toast notifications.
+/// Returns `true` for Unicode Bidi overrides, isolates, marks, and invisible format controls that
+/// bypass `char::is_control()` and can spoof visual order inside GTK labels, tooltips,
+/// confirmation dialogs, or toast notifications.
 const fn is_bidi_format_char(c: char) -> bool {
     matches!(
         c,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
     )
 }
 
@@ -44,8 +50,9 @@ const fn is_bidi_format_char(c: char) -> bool {
 /// - Collapses `\r`, `\n`, `\t`, and non-control whitespace runs into a single ASCII space
 ///   **before** filtering `char::is_control()` so embedded newlines/tabs separate tokens instead of
 ///   gluing them together.
-/// - Strips Unicode Bidi format controls (`U+061C`, `U+200E..=U+200F`, `U+202A..=U+202E`,
-///   `U+2066..=U+2069`) and all remaining C0/C1 control characters.
+/// - Strips Unicode Bidi/invisible format controls (`U+061C`, `U+200B..=U+200F`,
+///   `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`, `U+FEFF`) and all remaining C0/C1 control
+///   characters.
 /// - Trims leading/trailing spaces and caps length to `max_chars` scalar values, trimming any
 ///   trailing space immediately before appending `'…'`.
 pub(super) fn sanitize_wifi_display_text(raw: &str, max_chars: usize) -> String {

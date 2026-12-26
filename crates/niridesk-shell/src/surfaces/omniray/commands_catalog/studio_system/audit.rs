@@ -31,7 +31,12 @@ pub(super) const MAX_CATALOG_KEYWORDS_BYTES: usize = 1024;
 pub(super) const fn is_bidi_format_char(ch: char) -> bool {
     matches!(
         ch,
-        '\u{061C}' | '\u{200E}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
     )
 }
 

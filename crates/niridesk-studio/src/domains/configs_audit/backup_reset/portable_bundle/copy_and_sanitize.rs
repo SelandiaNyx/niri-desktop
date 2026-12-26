@@ -18,23 +18,26 @@ pub(super) const BUNDLE_PATH_MAX_CHARS: usize = 160;
 /// Maximum displayed character count (including trailing `'…'`) for bundle error strings.
 pub(super) const BUNDLE_ERROR_MAX_CHARS: usize = 240;
 
-/// Returns `true` for Unicode Bidi overrides, isolates, and marks that can spoof visual order
-/// inside GTK labels, tooltips, or toast notifications.
+/// Returns `true` for Unicode Bidi overrides, isolates, directional marks, and invisible format
+/// chars that can spoof visual order inside GTK labels, tooltips, or toast notifications.
 const fn is_bidi_format_char(c: char) -> bool {
     matches!(
         c,
-        '\u{202A}'..='\u{202E}'
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
             | '\u{2066}'..='\u{2069}'
-            | '\u{200E}'..='\u{200F}'
-            | '\u{061C}'
+            | '\u{FEFF}'
     )
 }
 
 /// Sanitize untrusted archive paths or backend errors before placing them in single-line GTK
 /// labels, tooltips, or toasts.
 ///
-/// - Strips Unicode Bidi overrides/isolates/marks (`U+202A..=U+202E`, `U+2066..=U+2069`,
-///   `U+200E..=U+200F`, `U+061C`) and control characters (`\r`, `\n`, `\0`, C0/C1).
+/// - Strips Unicode Bidi/invisible format characters (`U+061C`, `U+200B..=U+200F`,
+///   `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`, `U+FEFF`) and control characters (`\r`, `\n`,
+///   `\0`, C0/C1).
 /// - Collapses whitespace runs into a single ASCII space and trims leading/trailing spaces.
 /// - Truncates to `max_chars` Unicode scalar values ending with `'…'`, trimming any trailing
 ///   space immediately before `'…'`.

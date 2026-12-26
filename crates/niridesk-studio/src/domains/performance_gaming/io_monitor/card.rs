@@ -30,6 +30,35 @@ const SAMPLE_INTERVAL_MS: u64 = 1500;
 const MIN_NET_SCALE_BPS: f64 = 64_000.0;
 const MIN_DISK_SCALE_BPS: f64 = 512_000.0;
 
+const fn is_bidi_or_invisible_format(c: char) -> bool {
+    matches!(c, '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+        | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+}
+
+/// Sanitize untrusted error text for single-line tooltips (whitespace collapse before `is_control`,
+/// strips the canonical 17 Bidi/ZWSP/WJ/BOM format chars, bounds length with `'…'`).
+fn sanitize_tooltip_text(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 { return String::new(); }
+    let (mut out, mut len, mut space, mut cut) =
+        (String::with_capacity(raw.len().min(max_chars.saturating_mul(4))), 0_usize, true, false);
+    for c in raw.chars() {
+        if matches!(c, '\r' | '\n' | '\t') || (!c.is_control() && c.is_whitespace()) {
+            space = true; continue;
+        }
+        if is_bidi_or_invisible_format(c) || c.is_control() { continue; }
+        let need_sp = space && !out.is_empty();
+        if len.saturating_add(usize::from(need_sp) + 1) > max_chars { cut = true; break; }
+        if need_sp { out.push(' '); len += 1; }
+        out.push(c); len += 1; space = false;
+    }
+    if cut {
+        while len >= max_chars && out.pop().is_some() { len -= 1; }
+        while out.ends_with(' ') { out.pop(); }
+        out.push('…');
+    }
+    out
+}
+
 /// Build Card `"perf-net-disk-io"` for Domain 6 Sub-Tab 2 (`"sensors"`).
 pub fn build_net_disk_io_card(
     runtime: &StudioRuntime,
@@ -38,11 +67,7 @@ pub fn build_net_disk_io_card(
     loc: UiLocale,
 ) -> gtk4::Box {
     let (card, actions, body) = build_section_card(
-        tr(
-            loc,
-            "网络吞吐与物理磁盘读写实时波形",
-            "Live Network & Physical Disk I/O Waveforms",
-        ),
+        tr(loc, "网络吞吐与物理磁盘读写实时波形", "Live Network & Physical Disk I/O Waveforms"),
         Some(tr(
             loc,
             "实时采样活跃网卡收发速率、包速率以及物理硬盘读写带宽与 IOPS，切换离开本页后自动休眠。",
@@ -51,29 +76,18 @@ pub fn build_net_disk_io_card(
     );
 
     let sampler_badge = gtk4::Label::new(None);
-    if runtime.read_only_mode {
-        set_badge_state(
-            &sampler_badge,
-            BadgeKind::Neutral,
-            tr(loc, "只读快照", "Snapshot"),
-        );
+    let init_badge = if runtime.read_only_mode {
+        tr(loc, "只读快照", "Snapshot")
     } else {
-        set_badge_state(
-            &sampler_badge,
-            BadgeKind::Neutral,
-            tr(loc, "就绪", "Ready"),
-        );
-    }
+        tr(loc, "就绪", "Ready")
+    };
+    set_badge_state(&sampler_badge, BadgeKind::Neutral, init_badge);
     let refresh_btn = make_pill_button(tr(loc, "刷新采样", "Sample"), false);
     actions.append(&sampler_badge);
     actions.append(&refresh_btn);
 
     let dual_grid = gtk4::Grid::builder()
-        .column_spacing(12)
-        .row_spacing(10)
-        .column_homogeneous(true)
-        .hexpand(true)
-        .build();
+        .column_spacing(12).row_spacing(10).column_homogeneous(true).hexpand(true).build();
 
     let net_history: Rc<RefCell<VecDeque<(f64, f64)>>> =
         Rc::new(RefCell::new(VecDeque::with_capacity(WAVEFORM_LEN)));
@@ -98,18 +112,10 @@ pub fn build_net_disk_io_card(
     net_hdr.append(&net_title);
     net_hdr.append(&net_readout);
 
-    let net_legend = build_dual_legend(
-        runtime,
-        coord,
-        tr(loc, "接收", "RX"),
-        tr(loc, "发送", "TX"),
-    );
+    let net_legend = build_dual_legend(runtime, coord, tr(loc, "接收", "RX"), tr(loc, "发送", "TX"));
 
     let net_wave = gtk4::DrawingArea::builder()
-        .content_width(200)
-        .content_height(104)
-        .hexpand(true)
-        .build();
+        .content_width(200).content_height(104).hexpand(true).build();
     {
         let hist = Rc::clone(&net_history);
         let rt_d = runtime.clone();
@@ -118,28 +124,15 @@ pub fn build_net_disk_io_card(
             let roles = &cfg.resolved.roles;
             let secondary = pick_secondary_series_color(roles);
             let palette = WaveformPalette {
-                primary: &roles.accent,
-                secondary: &secondary,
-                sunken: &roles.surface_sunken,
-                ink_muted: &roles.ink_muted,
+                primary: &roles.accent, secondary: &secondary,
+                sunken: &roles.surface_sunken, ink_muted: &roles.ink_muted,
             };
-            draw_dual_throughput_waveform(
-                cr,
-                f64::from(w),
-                f64::from(h),
-                &hist.borrow(),
-                MIN_NET_SCALE_BPS,
-                &palette,
-            );
+            draw_dual_throughput_waveform(cr, f64::from(w), f64::from(h), &hist.borrow(), MIN_NET_SCALE_BPS, &palette);
         });
     }
 
     let net_list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 5);
-    let net_init_lbl = gtk4::Label::new(Some(tr(
-        loc,
-        "正在探测活跃网络接口…",
-        "Probing active network interfaces...",
-    )));
+    let net_init_lbl = gtk4::Label::new(Some(tr(loc, "正在探测活跃网络接口…", "Probing active network interfaces...")));
     net_init_lbl.add_css_class("nd-caption");
     net_init_lbl.set_halign(gtk4::Align::Start);
     net_list_box.append(&net_init_lbl);
@@ -156,11 +149,7 @@ pub fn build_net_disk_io_card(
     disk_pane.add_css_class("nd-tile");
 
     let disk_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let disk_title = gtk4::Label::new(Some(tr(
-        loc,
-        "物理磁盘读写与 IOPS",
-        "Physical Disk I/O & IOPS",
-    )));
+    let disk_title = gtk4::Label::new(Some(tr(loc, "物理磁盘读写与 IOPS", "Physical Disk I/O & IOPS")));
     disk_title.add_css_class("nd-row-title");
     disk_title.set_halign(gtk4::Align::Start);
     disk_title.set_hexpand(true);
@@ -171,18 +160,10 @@ pub fn build_net_disk_io_card(
     disk_hdr.append(&disk_title);
     disk_hdr.append(&disk_readout);
 
-    let disk_legend = build_dual_legend(
-        runtime,
-        coord,
-        tr(loc, "读取", "Read"),
-        tr(loc, "写入", "Write"),
-    );
+    let disk_legend = build_dual_legend(runtime, coord, tr(loc, "读取", "Read"), tr(loc, "写入", "Write"));
 
     let disk_wave = gtk4::DrawingArea::builder()
-        .content_width(200)
-        .content_height(104)
-        .hexpand(true)
-        .build();
+        .content_width(200).content_height(104).hexpand(true).build();
     {
         let hist = Rc::clone(&disk_history);
         let rt_d = runtime.clone();
@@ -191,28 +172,15 @@ pub fn build_net_disk_io_card(
             let roles = &cfg.resolved.roles;
             let secondary = pick_secondary_series_color(roles);
             let palette = WaveformPalette {
-                primary: &roles.accent,
-                secondary: &secondary,
-                sunken: &roles.surface_sunken,
-                ink_muted: &roles.ink_muted,
+                primary: &roles.accent, secondary: &secondary,
+                sunken: &roles.surface_sunken, ink_muted: &roles.ink_muted,
             };
-            draw_dual_throughput_waveform(
-                cr,
-                f64::from(w),
-                f64::from(h),
-                &hist.borrow(),
-                MIN_DISK_SCALE_BPS,
-                &palette,
-            );
+            draw_dual_throughput_waveform(cr, f64::from(w), f64::from(h), &hist.borrow(), MIN_DISK_SCALE_BPS, &palette);
         });
     }
 
     let disk_list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 5);
-    let disk_init_lbl = gtk4::Label::new(Some(tr(
-        loc,
-        "正在探测物理块设备…",
-        "Probing physical block drives...",
-    )));
+    let disk_init_lbl = gtk4::Label::new(Some(tr(loc, "正在探测物理块设备…", "Probing physical block drives...")));
     disk_init_lbl.add_css_class("nd-caption");
     disk_init_lbl.set_halign(gtk4::Align::Start);
     disk_list_box.append(&disk_init_lbl);
@@ -269,7 +237,9 @@ pub fn build_net_disk_io_card(
                     loc,
                 ));
             }
-            let total_iops = snap.total_disk_read_iops + snap.total_disk_write_iops;
+            let r_iops = if snap.total_disk_read_iops.is_finite() { snap.total_disk_read_iops.max(0.0) } else { 0.0 };
+            let w_iops = if snap.total_disk_write_iops.is_finite() { snap.total_disk_write_iops.max(0.0) } else { 0.0 };
+            let total_iops = r_iops + w_iops;
             if let Some(disk_ro) = disk_ro_w.upgrade() {
                 disk_ro.set_text(&format_disk_summary(
                     snap.total_disk_read_bytes_per_sec,
@@ -357,12 +327,9 @@ pub fn build_net_disk_io_card(
                         Ok(None) => {}
                         Err(err) => {
                             if let Some(b) = badge_chk.upgrade() {
-                                set_badge_state(
-                                    &b,
-                                    BadgeKind::Warn,
-                                    tr(loc, "采样异常", "Sample Error"),
-                                );
-                                b.set_tooltip_text(Some(&err));
+                                set_badge_state(&b, BadgeKind::Warn, tr(loc, "采样异常", "Sample Error"));
+                                let safe_err = sanitize_tooltip_text(&err, 200);
+                                b.set_tooltip_text((!safe_err.is_empty()).then_some(safe_err.as_str()));
                             }
                         }
                     }
@@ -407,7 +374,8 @@ pub fn build_net_disk_io_card(
                     && card_w.upgrade().is_some_and(|c| c.is_mapped());
 
                 if !is_visible_now {
-                    if let Some(id) = slot_w.borrow_mut().take() {
+                    let removed = slot_w.try_borrow_mut().ok().and_then(|mut s| s.take());
+                    if let Some(id) = removed {
                         id.remove();
                     }
                     reprime_w.set(true);
@@ -421,8 +389,9 @@ pub fn build_net_disk_io_card(
                     set_badge_state(&b, BadgeKind::Ok, tr(loc, "实时监控中", "Live Telemetry"));
                 }
 
-                if slot_w.borrow().is_some() {
-                    return;
+                match slot_w.try_borrow() {
+                    Ok(s) if s.is_none() => {}
+                    _ => return,
                 }
 
                 // Re-prime baseline when returning from hidden state so no stale multi-minute average leaks
@@ -449,14 +418,12 @@ pub fn build_net_disk_io_card(
                             && card_t.upgrade().is_some_and(|c| c.is_mapped());
 
                         if !visible_tick {
-                            *slot_t.borrow_mut() = None;
+                            if let Ok(mut s) = slot_t.try_borrow_mut() {
+                                *s = None;
+                            }
                             reprime_t.set(true);
                             if let Some(b) = badge_t.upgrade() {
-                                set_badge_state(
-                                    &b,
-                                    BadgeKind::Neutral,
-                                    tr(loc, "后台已休眠", "Paused"),
-                                );
+                                set_badge_state(&b, BadgeKind::Neutral, tr(loc, "后台已休眠", "Paused"));
                             }
                             return glib::ControlFlow::Break;
                         }
@@ -467,33 +434,36 @@ pub fn build_net_disk_io_card(
                         glib::ControlFlow::Continue
                     },
                 );
-                *slot_w.borrow_mut() = Some(source_id);
+                if let Ok(mut s) = slot_w.try_borrow_mut() {
+                    *s = Some(source_id);
+                } else {
+                    source_id.remove();
+                }
             })
         };
 
         let keep_trig = Rc::new(RefCell::new(Some(trigger_sample)));
-        for widget in [
-            card.upcast_ref::<gtk4::Widget>(),
-            sensors_scroller.upcast_ref::<gtk4::Widget>(),
-        ] {
-            let sync_m = Rc::clone(&sync_visibility_timer);
-            widget.connect_map(move |_| sync_m());
-            let sync_u = Rc::clone(&sync_visibility_timer);
-            widget.connect_unmap(move |_| sync_u());
-        }
-        {
-            let sync_v = Rc::clone(&sync_visibility_timer);
-            sensors_scroller.connect_notify_local(Some("visible"), move |_, _| sync_v());
-        }
-        {
-            let slot_d = Rc::clone(&timer_slot);
-            card.connect_destroy(move |_| {
-                if let Some(id) = slot_d.borrow_mut().take() {
-                    id.remove();
-                }
-                *keep_trig.borrow_mut() = None;
-            });
-        }
+        let sync_cm = Rc::clone(&sync_visibility_timer);
+        card.connect_map(move |_| sync_cm());
+        let sync_cu = Rc::clone(&sync_visibility_timer);
+        card.connect_unmap(move |_| sync_cu());
+        let sync_sm = Rc::clone(&sync_visibility_timer);
+        let sc_map_id = sensors_scroller.connect_map(move |_| sync_sm());
+        let sync_su = Rc::clone(&sync_visibility_timer);
+        let sc_unmap_id = sensors_scroller.connect_unmap(move |_| sync_su());
+        let sync_sv = Rc::clone(&sync_visibility_timer);
+        let sc_vis_id =
+            sensors_scroller.connect_notify_local(Some("visible"), move |_, _| sync_sv());
+        let sc_sigs = RefCell::new(vec![sc_map_id, sc_unmap_id, sc_vis_id]);
+        let slot_d = Rc::clone(&timer_slot);
+        let sc_d = sc_weak;
+        card.connect_destroy(move |_| {
+            if let Some(id) = slot_d.try_borrow_mut().ok().and_then(|mut s| s.take()) { id.remove(); }
+            if let Some(sc) = sc_d.upgrade() && let Ok(mut ids) = sc_sigs.try_borrow_mut() {
+                for hid in ids.drain(..) { sc.disconnect(hid); }
+            }
+            if let Ok(mut kt) = keep_trig.try_borrow_mut() { *kt = None; }
+        });
     }
 
     card

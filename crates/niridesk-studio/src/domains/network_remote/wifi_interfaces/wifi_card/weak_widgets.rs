@@ -21,29 +21,37 @@ use crate::runtime::StudioRuntime;
 
 const MAX_NM_DISPLAY_CHARS: usize = 64;
 
-fn is_bidi_format_char(c: char) -> bool {
+const fn is_bidi_format_char(c: char) -> bool {
     matches!(
         c,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
     )
 }
 
-/// Strip control and Unicode Bidi chars, collapse whitespace runs, and cap length for display.
+/// Strip control and Unicode Bidi/invisible format chars, collapse whitespace runs (collapsing
+/// `\r`, `\n`, `\t`, and non-control whitespace before `is_control()`), and cap length for display.
 /// Never use on raw identifiers passed back to NetworkManager D-Bus APIs.
 pub(super) fn sanitize_nm_display_name(raw: &str) -> String {
     let mut out = String::new();
     let mut prev_ws = true;
     let mut count = 0_usize;
     for ch in raw.chars() {
-        if ch.is_control() || is_bidi_format_char(ch) {
-            continue;
-        }
-        if ch.is_whitespace() {
+        // Collapse CR/LF/TAB and non-control whitespace BEFORE checking is_control(), because Rust
+        // classifies '\r', '\n', and '\t' as control characters.
+        if matches!(ch, '\r' | '\n' | '\t') || (!ch.is_control() && ch.is_whitespace()) {
             if !prev_ws && count < MAX_NM_DISPLAY_CHARS {
                 out.push(' ');
                 count += 1;
                 prev_ws = true;
             }
+            continue;
+        }
+        if is_bidi_format_char(ch) || ch.is_control() {
             continue;
         }
         if count >= MAX_NM_DISPLAY_CHARS {

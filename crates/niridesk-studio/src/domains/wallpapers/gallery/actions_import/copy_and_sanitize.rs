@@ -15,15 +15,17 @@ use crate::i18n_helpers::format_bytes_compact;
 /// Maximum displayed character count (including trailing `'…'`) for backend error strings.
 pub(super) const IMPORT_ERROR_MAX_CHARS: usize = 240;
 
-/// Returns `true` for Unicode Bidi overrides, isolates, and directional marks that can spoof
-/// visual reading order inside GTK labels, tooltips, or toast notifications.
+/// Returns `true` for the canonical 17 Unicode Bidi, zero-width, and BOM format characters
+/// that can spoof visual reading order or hide characters inside GTK labels, tooltips, or toasts.
 const fn is_bidi_format_char(c: char) -> bool {
     matches!(
         c,
-        '\u{202A}'..='\u{202E}'
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
             | '\u{2066}'..='\u{2069}'
-            | '\u{200E}'..='\u{200F}'
-            | '\u{061C}'
+            | '\u{FEFF}'
     )
 }
 
@@ -32,8 +34,9 @@ const fn is_bidi_format_char(c: char) -> bool {
 ///
 /// - Collapses `\r`, `\n`, `\t`, and non-control Unicode whitespace BEFORE checking
 ///   `c.is_control()` so adjacent words never glue together.
-/// - Strips Unicode Bidi overrides/isolates/marks (`U+202A..=U+202E`, `U+2066..=U+2069`,
-///   `U+200E..=U+200F`, `U+061C`) and C0/C1 control characters.
+/// - Strips the canonical 17 Unicode Bidi/zero-width/BOM format chars (`U+061C`,
+///   `U+200B..=U+200F`, `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`, `U+FEFF`) and C0/C1
+///   control characters.
 /// - Trims leading/trailing spaces and truncates to `max_chars` scalar values ending with `'…'`,
 ///   trimming any trailing space immediately before `'…'`.
 pub(super) fn sanitize_import_display_text(raw: &str, max_chars: usize) -> String {

@@ -36,6 +36,7 @@ fn invisible_or_bidi_char_label(ch: char) -> Option<&'static str> {
         '\u{202C}' => Some("PDF"),
         '\u{202D}' => Some("LRO"),
         '\u{202E}' => Some("RLO"),
+        '\u{2060}' => Some("WJ"),
         '\u{2066}' => Some("LRI"),
         '\u{2067}' => Some("RLI"),
         '\u{2068}' => Some("FSI"),

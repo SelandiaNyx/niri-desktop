@@ -21,11 +21,22 @@ const FROSTED_OPACITY_THRESHOLD: f32 = 0.99;
 /// Fallback translucent studio opacity when enabling frosted mode on an opaque preset.
 const OPAQUE_PRESET_FROST_OVERRIDE: f32 = 0.92;
 
+/// Return a finite effective studio opacity in `[0.0, 1.0]`, falling back from non-finite
+/// overrides to `studio_opacity`, and finally to `1.0` if both stored values are non-finite.
+fn effective_studio_opacity(cfg: &ActiveThemeConfig) -> f32 {
+    cfg.opacity_override
+        .filter(|v| v.is_finite())
+        .or_else(|| {
+            let base = cfg.resolved.elevation.studio_opacity;
+            base.is_finite().then_some(base)
+        })
+        .unwrap_or(1.0)
+        .clamp(0.0, 1.0)
+}
+
 /// Return whether the effective studio surface opacity is below the frosted glass cutoff.
 pub(super) fn is_frosted_opacity(cfg: &ActiveThemeConfig) -> bool {
-    cfg.opacity_override
-        .unwrap_or(cfg.resolved.elevation.studio_opacity)
-        < FROSTED_OPACITY_THRESHOLD
+    effective_studio_opacity(cfg) < FROSTED_OPACITY_THRESHOLD
 }
 
 /// Compute the `opacity_override` written when toggling frosted glass translucency.
@@ -80,11 +91,8 @@ pub(super) fn frosted_badge_label(loc: UiLocale, frosted: bool) -> &'static str 
 
 /// Format the concise single-language summary caption for the active shell layout settings.
 pub(super) fn format_layout_summary(cfg: &ActiveThemeConfig) -> String {
-    let op_pct = (cfg
-        .opacity_override
-        .unwrap_or(cfg.resolved.elevation.studio_opacity)
-        * 100.0)
-        .round();
+    let raw_pct = (effective_studio_opacity(cfg) * 100.0).round();
+    let op_pct = if raw_pct == 0.0 { 0.0 } else { raw_pct };
     match cfg.locale {
         UiLocale::ZhCn => format!(
             "侧栏形态：{} · 遥测岛：{} · 停靠：{} · 圆角：{} · 动画：{} · 不透明度：{op_pct:.0}%",

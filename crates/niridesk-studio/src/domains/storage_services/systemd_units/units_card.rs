@@ -2,11 +2,13 @@
 //!
 //! - **What this file owns**: `build_systemd_units_card` assembling the search bar, scrollable
 //!   unit container, enablement map caches, monotonic search/reload sequence counter, and
-//!   `destroy` cleanup for the weak-referenced reload closure slot.
+//!   `destroy` cleanup for the weak-referenced reload closure slot, and debounced search timer
+//!   cancellation on `unmap`/`destroy`.
 //! - **Does NOT own**: Per-unit row widgets or action dialogs (`unit_rows.rs`) or boot timing
 //!   profiling (`boot_profile.rs`).
 //! - **Safety boundaries**: Never blocks the GTK main thread; stale async results are dropped
-//!   via `svc_search_seq`.
+//!   via `svc_search_seq`; closure/timer widget handles use `downgrade()` to eliminate strong
+//!   reference cycles; external error text is Bidi/control-sanitized before display.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -27,6 +29,61 @@ use crate::runtime::{StudioInitialData, StudioRuntime};
 use super::super::{LogJumpFn, RefreshSlot, RefreshWeakSlot};
 use super::inspector_and_badges::format_unit_count_badge;
 use super::unit_rows::populate_systemd_rows;
+
+const MAX_ERROR_DISPLAY_CHARS: usize = 160;
+
+/// Canonical 17-character set of Unicode Bidi controls, word joiner, zero-width marks, and BOM.
+const fn is_bidi_or_invisible_format(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Sanitize untrusted single-line backend error text for GTK labels, tooltips, and toasts.
+/// Collapses whitespace before `is_control()` so line breaks separate tokens instead of fusing them.
+fn sanitize_error_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_ERROR_DISPLAY_CHARS.saturating_mul(4)));
+    let (mut len, mut pending_space, mut truncated) = (0_usize, false, false);
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            pending_space |= !out.is_empty();
+        } else if !ch.is_control() && !is_bidi_or_invisible_format(ch) {
+            if len.saturating_add(usize::from(pending_space) + 1) > MAX_ERROR_DISPLAY_CHARS {
+                truncated = true;
+                break;
+            }
+            if std::mem::take(&mut pending_space) {
+                out.push(' ');
+                len += 1;
+            }
+            out.push(ch);
+            len += 1;
+        }
+    }
+    if truncated {
+        while len >= MAX_ERROR_DISPLAY_CHARS && out.pop().is_some() {
+            len -= 1;
+        }
+        out.truncate(out.trim_end().len());
+        out.push('…');
+    }
+    out
+}
+
+/// Cancel any pending debounce timer, releasing `RefMut` before calling `SourceId::remove()`.
+fn cancel_debounce_timer(seq: &Cell<u64>, timer: &RefCell<Option<glib::SourceId>>) {
+    seq.set(seq.get().wrapping_add(1));
+    let prev = timer.try_borrow_mut().ok().and_then(|mut s| s.take());
+    if let Some(src) = prev {
+        src.remove();
+    }
+}
 
 /// Build `"services-systemd"` (User + System Polkit systemd service control center).
 pub(in crate::domains::storage_services) fn build_systemd_units_card(
@@ -126,12 +183,12 @@ pub(in crate::domains::storage_services) fn build_systemd_units_card(
         let rt = runtime.clone();
         let coord_c = coord.clone();
         let scope_ref = Rc::clone(&user_scope_flag);
-        let search_w = svc_search.clone();
-        let list_w = svc_list_box.clone();
-        let count_lbl = svc_count_badge.clone();
+        let search_w = svc_search.downgrade();
+        let list_w = svc_list_box.downgrade();
+        let count_w = svc_count_badge.downgrade();
         let seq_ref = Rc::clone(&svc_search_seq);
         let slot_w = svc_reload_weak.clone();
-        let btn_rf = btn_svc_refresh.clone();
+        let btn_rf_w = btn_svc_refresh.downgrade();
         let cached_r = Rc::clone(&cached_services);
         let u_en_r = Rc::clone(&user_enablement);
         let s_en_r = Rc::clone(&sys_enablement);
@@ -140,15 +197,20 @@ pub(in crate::domains::storage_services) fn build_systemd_units_card(
         let jump_r = Rc::clone(jump_to_unit_logs);
 
         Rc::new(move || {
+            let Some(search_entry) = search_w.upgrade() else {
+                return;
+            };
             let user_scope = scope_ref.get();
-            let kw = search_w.text().to_string();
+            let kw = search_entry.text().to_string();
             let seq = seq_ref.get().wrapping_add(1);
             seq_ref.set(seq);
-            btn_rf.set_sensitive(false);
-            let btn_done = btn_rf.clone();
+            if let Some(btn_rf) = btn_rf_w.upgrade() {
+                btn_rf.set_sensitive(false);
+            }
+            let btn_done_w = btn_rf_w.clone();
             let seq_check = Rc::clone(&seq_ref);
-            let list_done = list_w.clone();
-            let count_done = count_lbl.clone();
+            let list_done_w = list_w.clone();
+            let count_done_w = count_w.clone();
             let rt_done = rt.clone();
             let coord_done = coord_c.clone();
             let slot_done = slot_w.clone();
@@ -177,20 +239,30 @@ pub(in crate::domains::storage_services) fn build_systemd_units_card(
                     if seq_check.get() != seq {
                         return;
                     }
-                    btn_done.set_sensitive(true);
+                    if let Some(btn_done) = btn_done_w.upgrade() {
+                        btn_done.set_sensitive(true);
+                    }
+                    let (Some(list_done), Some(count_done)) =
+                        (list_done_w.upgrade(), count_done_w.upgrade())
+                    else {
+                        return;
+                    };
                     let units = match svcs_res {
                         Ok(u) => u,
                         Err(err) => {
+                            let err_disp = sanitize_error_text(&err);
                             set_badge_state(
                                 &count_done,
                                 BadgeKind::Err,
                                 tr(loc, "读取失败", "Load Failed"),
                             );
-                            count_done.set_tooltip_text(Some(&err));
+                            count_done.set_tooltip_text(Some(&err_disp));
                             clear_box_children(&list_done);
                             let err_lbl = gtk4::Label::new(Some(&match loc {
-                                UiLocale::ZhCn => format!("读取 systemd 服务列表失败：{err}"),
-                                UiLocale::EnUs => format!("Failed listing systemd services: {err}"),
+                                UiLocale::ZhCn => format!("读取 systemd 服务列表失败：{err_disp}"),
+                                UiLocale::EnUs => {
+                                    format!("Failed listing systemd services: {err_disp}")
+                                }
                             }));
                             err_lbl.add_css_class("nd-caption");
                             err_lbl.add_css_class("error");
@@ -198,8 +270,8 @@ pub(in crate::domains::storage_services) fn build_systemd_units_card(
                             err_lbl.set_wrap(true);
                             list_done.append(&err_lbl);
                             coord_done.toast(&match loc {
-                                UiLocale::ZhCn => format!("读取服务列表失败：{err}"),
-                                UiLocale::EnUs => format!("Failed loading services: {err}"),
+                                UiLocale::ZhCn => format!("读取服务列表失败：{err_disp}"),
+                                UiLocale::EnUs => format!("Failed loading services: {err_disp}"),
                             });
                             return;
                         }
@@ -251,8 +323,8 @@ pub(in crate::domains::storage_services) fn build_systemd_units_card(
         let rt_init = runtime.clone();
         let coord_init = coord.clone();
         let scope_init = Rc::clone(&user_scope_flag);
-        let list_init = svc_list_box;
-        let count_init = svc_count_badge;
+        let list_init_w = svc_list_box.downgrade();
+        let count_init_w = svc_count_badge.downgrade();
         let cached_init = Rc::clone(&cached_services);
         let u_en_init = Rc::clone(&user_enablement);
         let u_loaded_init = Rc::clone(&user_enablement_loaded);
@@ -284,18 +356,22 @@ pub(in crate::domains::storage_services) fn build_systemd_units_card(
                             *cached_init.borrow_mut() = svcs;
                         }
                         Err(err) => {
-                            if scope_init.get() {
+                            if scope_init.get()
+                                && let (Some(list_init), Some(count_init)) =
+                                    (list_init_w.upgrade(), count_init_w.upgrade())
+                            {
+                                let err_disp = sanitize_error_text(&err);
                                 set_badge_state(
                                     &count_init,
                                     BadgeKind::Err,
                                     tr(loc, "读取失败", "Load Failed"),
                                 );
-                                count_init.set_tooltip_text(Some(&err));
+                                count_init.set_tooltip_text(Some(&err_disp));
                                 clear_box_children(&list_init);
                                 let err_lbl = gtk4::Label::new(Some(&match loc {
-                                    UiLocale::ZhCn => format!("读取用户会话服务失败：{err}"),
+                                    UiLocale::ZhCn => format!("读取用户会话服务失败：{err_disp}"),
                                     UiLocale::EnUs => {
-                                        format!("Failed loading user services: {err}")
+                                        format!("Failed loading user services: {err_disp}")
                                     }
                                 }));
                                 err_lbl.add_css_class("nd-caption");
@@ -308,7 +384,10 @@ pub(in crate::domains::storage_services) fn build_systemd_units_card(
                         }
                     }
                 }
-                if scope_init.get() {
+                if scope_init.get()
+                    && let (Some(list_init), Some(count_init)) =
+                        (list_init_w.upgrade(), count_init_w.upgrade())
+                {
                     let units = cached_init.borrow();
                     set_badge_state(
                         &count_init,
@@ -333,48 +412,83 @@ pub(in crate::domains::storage_services) fn build_systemd_units_card(
 
     {
         let scope_ref = Rc::clone(&user_scope_flag);
-        let b_u = btn_user_svcs.clone();
-        let b_s = btn_sys_svcs.clone();
-        let rel = Rc::clone(&reload_services);
+        let b_u_w = btn_user_svcs.downgrade();
+        let b_s_w = btn_sys_svcs.downgrade();
+        let rel_w = Rc::downgrade(&reload_services);
         btn_user_svcs.connect_clicked(move |_| {
             scope_ref.set(true);
-            set_pill_active(&b_u, true);
-            set_pill_active(&b_s, false);
-            rel();
+            if let Some(b_u) = b_u_w.upgrade() {
+                set_pill_active(&b_u, true);
+            }
+            if let Some(b_s) = b_s_w.upgrade() {
+                set_pill_active(&b_s, false);
+            }
+            if let Some(rel) = rel_w.upgrade() {
+                rel();
+            }
         });
     }
     {
         let scope_ref = Rc::clone(&user_scope_flag);
-        let b_u = btn_user_svcs;
-        let b_s = btn_sys_svcs.clone();
-        let rel = Rc::clone(&reload_services);
+        let b_u_w = btn_user_svcs.downgrade();
+        let b_s_w = btn_sys_svcs.downgrade();
+        let rel_w = Rc::downgrade(&reload_services);
         btn_sys_svcs.connect_clicked(move |_| {
             scope_ref.set(false);
-            set_pill_active(&b_u, false);
-            set_pill_active(&b_s, true);
-            rel();
+            if let Some(b_u) = b_u_w.upgrade() {
+                set_pill_active(&b_u, false);
+            }
+            if let Some(b_s) = b_s_w.upgrade() {
+                set_pill_active(&b_s, true);
+            }
+            if let Some(rel) = rel_w.upgrade() {
+                rel();
+            }
         });
     }
     {
-        let rel = Rc::clone(&reload_services);
-        btn_svc_refresh.connect_clicked(move |_| rel());
+        let rel_w = Rc::downgrade(&reload_services);
+        btn_svc_refresh.connect_clicked(move |_| {
+            if let Some(rel) = rel_w.upgrade() {
+                rel();
+            }
+        });
     }
     {
         let rel_weak = Rc::downgrade(&reload_services);
-        let seq_ref = Rc::clone(&svc_search_seq);
-        svc_search.connect_search_changed(move |_| {
-            let seq = seq_ref.get().wrapping_add(1);
-            seq_ref.set(seq);
-            let seq_check = Rc::clone(&seq_ref);
-            let rel_w = rel_weak.clone();
-            glib::timeout_add_local_once(Duration::from_millis(180), move || {
-                if seq_check.get() == seq
-                    && let Some(rel_c) = rel_w.upgrade()
-                {
-                    rel_c();
+        // Keep debounce sequence separate from `svc_search_seq` so tab unmap cannot strand
+        // an in-flight refresh with `btn_svc_refresh` permanently insensitive.
+        let debounce_seq = Rc::new(Cell::new(0_u64));
+        let debounce_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+        {
+            let seq_ref = Rc::clone(&debounce_seq);
+            let timer_ref = Rc::clone(&debounce_timer);
+            svc_search.connect_search_changed(move |entry| {
+                cancel_debounce_timer(&seq_ref, &timer_ref);
+                let seq = seq_ref.get();
+                let seq_check = Rc::clone(&seq_ref);
+                let timer_done = Rc::clone(&timer_ref);
+                let entry_w = entry.downgrade();
+                let rel_w = rel_weak.clone();
+                let src = glib::timeout_add_local_once(Duration::from_millis(180), move || {
+                    if let Ok(mut slot) = timer_done.try_borrow_mut() {
+                        slot.take();
+                    }
+                    if entry_w.upgrade().is_some()
+                        && seq_check.get() == seq
+                        && let Some(rel_c) = rel_w.upgrade()
+                    {
+                        rel_c();
+                    }
+                });
+                if let Ok(mut slot) = timer_ref.try_borrow_mut() {
+                    *slot = Some(src);
                 }
             });
-        });
+        }
+        let (seq_unmap, timer_unmap) = (Rc::clone(&debounce_seq), Rc::clone(&debounce_timer));
+        svc_search.connect_unmap(move |_| cancel_debounce_timer(&seq_unmap, &timer_unmap));
+        svc_search.connect_destroy(move |_| cancel_debounce_timer(&debounce_seq, &debounce_timer));
     }
 
     svc_card

@@ -33,23 +33,26 @@ pub(super) enum PickColorErr {
     Failed(String),
 }
 
-/// Returns `true` for Unicode Bidi embedding, override, isolate, and mark formatting controls
-/// that could spoof display order in labels, tooltips, or toasts.
+/// Returns `true` for Unicode Bidi embedding, override, isolate, mark, and invisible format
+/// controls that bypass `char::is_control()` and could spoof display order in labels, tooltips, or
+/// toasts.
 const fn is_bidi_format_char(c: char) -> bool {
     matches!(
         c,
-        '\u{202A}'..='\u{202E}'
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
             | '\u{2066}'..='\u{2069}'
-            | '\u{200E}'..='\u{200F}'
-            | '\u{061C}'
+            | '\u{FEFF}'
     )
 }
 
 /// Sanitize untrusted display text for single-line GTK labels, tooltips, accessible labels, and
 /// toasts.
 ///
-/// - Strips Unicode Bidi formatting controls (`U+202A..=U+202E`, `U+2066..=U+2069`,
-///   `U+200E..=U+200F`, `U+061C`).
+/// - Strips Unicode Bidi/invisible format controls (`U+061C`, `U+200B..=U+200F`,
+///   `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`, `U+FEFF`).
 /// - Collapses all whitespace (including `\r`, `\n`, `\t`, and Unicode spaces) into a single ASCII
 ///   space and trims leading/trailing whitespace.
 /// - Strips `\0` and all remaining C0/C1 control characters (`char::is_control`).

@@ -23,15 +23,17 @@ pub(super) const MAX_ENV_PART_CHARS: usize = 96;
 /// Maximum displayed character count (including `'…'`) for toast error strings.
 pub(super) const MAX_ERROR_DISPLAY_CHARS: usize = 240;
 
-/// Returns `true` for Unicode Bidi overrides, isolates, and marks that can spoof visual order
-/// inside GTK labels, badges, dropdown items, or toast notifications.
+/// Returns `true` for Unicode Bidi overrides, isolates, marks, and invisible format characters
+/// that can spoof visual order or inject hidden tokens inside GTK labels, dropdowns, or toasts.
 const fn is_bidi_format_char(c: char) -> bool {
     matches!(
         c,
-        '\u{202A}'..='\u{202E}'
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
             | '\u{2066}'..='\u{2069}'
-            | '\u{200E}'..='\u{200F}'
-            | '\u{061C}'
+            | '\u{FEFF}'
     )
 }
 

@@ -27,15 +27,18 @@ pub(super) const USER_ENV_ERROR_MAX_CHARS: usize = 240;
 /// secret content nor its length is exposed in row labels or hover tooltips.
 pub(super) const SENSITIVE_VALUE_MASK: &str = "••••••••";
 
-/// Returns `true` for Unicode Bidi overrides, isolates, and directional marks that can spoof
-/// visual ordering inside GTK labels, tooltips, dialogs, or toast notifications.
+/// Returns `true` for Unicode Bidi overrides, isolates, directional marks, and invisible format
+/// chars that can spoof visual ordering inside GTK labels, tooltips, dialogs, or toast
+/// notifications.
 const fn is_bidi_format_char(c: char) -> bool {
     matches!(
         c,
-        '\u{202A}'..='\u{202E}'
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
             | '\u{2066}'..='\u{2069}'
-            | '\u{200E}'..='\u{200F}'
-            | '\u{061C}'
+            | '\u{FEFF}'
     )
 }
 

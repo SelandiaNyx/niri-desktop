@@ -11,16 +11,41 @@ use crate::apps_and_store::{executable_in_path, is_executable_regular_file};
 fn is_bidi_format_char(c: char) -> bool {
     matches!(
         c,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
     )
 }
 
 fn sanitize_desktop_text(raw: &str) -> String {
-    raw.chars()
-        .filter(|&c| !c.is_control() && !is_bidi_format_char(c))
-        .collect::<String>()
-        .trim()
-        .to_string()
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_ws = true;
+    for ch in raw.chars() {
+        if is_bidi_format_char(ch) {
+            continue;
+        }
+        // Check whitespace BEFORE `is_control()` so `\t`, `\n`, `\r`, `\x0B`, `\x0C`
+        // collapse into single spaces instead of gluing adjacent words together.
+        if ch.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        out.push(ch);
+        prev_ws = false;
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
 }
 
 fn sanitize_working_dir(raw: &str) -> Option<PathBuf> {

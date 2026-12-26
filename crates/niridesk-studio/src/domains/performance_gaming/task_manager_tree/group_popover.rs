@@ -22,6 +22,47 @@ use crate::domains::{
     app_icon_widget, configure_ellipsize, confirm_destructive, make_pill_button, set_pointer,
 };
 
+const fn is_bidi_or_invisible_format(c: char) -> bool {
+    matches!(c, '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+        | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+}
+
+/// Sanitize untrusted process, cgroup, or backend error text for single-line GTK labels, dialogs,
+/// and toasts: collapses whitespace before `is_control()` and strips the canonical 17 Bidi/invisible
+/// format characters (`ALM`, `ZWSP..=RLM`, `LRE..=RLO`, `WJ`, `LRI..=PDI`, `BOM`).
+fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 { return String::new(); }
+    let (mut out, mut len, mut space, mut cut) =
+        (String::with_capacity(raw.len().min(max_chars.saturating_mul(4))), 0_usize, true, false);
+    for c in raw.chars() {
+        if matches!(c, '\r' | '\n' | '\t') || (!c.is_control() && c.is_whitespace()) {
+            space = true; continue;
+        }
+        if is_bidi_or_invisible_format(c) || c.is_control() { continue; }
+        let need_sp = space && !out.is_empty();
+        if len.saturating_add(usize::from(need_sp) + 1) > max_chars { cut = true; break; }
+        if need_sp { out.push(' '); len += 1; }
+        out.push(c); len += 1; space = false;
+    }
+    if cut {
+        while len >= max_chars && out.pop().is_some() { len -= 1; }
+        while out.ends_with(' ') { out.pop(); }
+        out.push('…');
+    }
+    out
+}
+
+fn format_group_err(
+    prefix_zh: &'static str,
+    prefix_en: &'static str,
+    err: &str,
+    loc: UiLocale,
+) -> String {
+    let safe = sanitize_display_text(err, 200);
+    if safe.is_empty() { return tr(loc, prefix_zh, prefix_en).to_string(); }
+    match loc { UiLocale::ZhCn => format!("{prefix_zh}：{safe}"), UiLocale::EnUs => format!("{prefix_en}: {safe}") }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_group_manage_popover(
     anchor: &gtk4::MenuButton,
@@ -50,17 +91,18 @@ pub(super) fn build_group_manage_popover(
             }
         });
     }
-    {
+    let release_and_flush: Rc<dyn Fn()> = {
         let pop_cnt = Rc::clone(active_popovers);
         let pend = Rc::clone(pending_render);
         let ren_slot = render_slot.clone();
         let counted = Rc::clone(&counted_open);
-        let anchor_w = anchor.downgrade();
-        popover.connect_closed(move |_| {
+        Rc::new(move || {
             if counted.replace(false) {
                 pop_cnt.set(pop_cnt.get().saturating_sub(1));
                 if pop_cnt.get() == 0 && pend.replace(false) {
                     let ren_idle = ren_slot.clone();
+                    // Weak-slot only: `connect_closed` immediately unparents this popover via
+                    // `set_popover(None)`, so cancelling in `connect_destroy` would drop the refresh.
                     glib::idle_add_local_once(move || {
                         if let Some(rc) = ren_idle.upgrade()
                             && let Some(ref f) = *rc.borrow()
@@ -70,10 +112,27 @@ pub(super) fn build_group_manage_popover(
                     });
                 }
             }
-            if let Some(mb) = anchor_w.upgrade() {
+        })
+    };
+    {
+        let rel = Rc::clone(&release_and_flush);
+        let anchor_w = anchor.downgrade();
+        popover.connect_closed(move |pop| {
+            rel();
+            if let Some(mb) = anchor_w.upgrade()
+                && mb.popover().as_ref() == Some(pop)
+            {
                 mb.set_popover(None::<&gtk4::Popover>);
             }
         });
+    }
+    {
+        let rel = Rc::clone(&release_and_flush);
+        popover.connect_unmap(move |_| rel());
+    }
+    {
+        let rel = release_and_flush;
+        popover.connect_destroy(move |_| rel());
     }
 
     let box_root = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
@@ -92,22 +151,16 @@ pub(super) fn build_group_manage_popover(
     ));
     let hdr_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
     hdr_col.set_hexpand(true);
-    let hdr_title = gtk4::Label::new(Some(&group.display_name));
+    let safe_name = sanitize_display_text(&group.display_name, 96);
+    let group_display = if safe_name.is_empty() { format!("PID {}", group.leader_pid) } else { safe_name };
+    let hdr_title = gtk4::Label::new(Some(&group_display));
     hdr_title.add_css_class("nd-row-title");
     hdr_title.add_css_class("nd-user-content");
     hdr_title.set_halign(gtk4::Align::Start);
     configure_ellipsize(&hdr_title, 28);
     let hdr_sub = gtk4::Label::new(Some(&match loc {
-        UiLocale::ZhCn => format!(
-            "共 {} 个进程 · 主进程 PID {}",
-            group.members.len(),
-            group.leader_pid
-        ),
-        UiLocale::EnUs => format!(
-            "{} processes · Leader PID {}",
-            group.members.len(),
-            group.leader_pid
-        ),
+        UiLocale::ZhCn => format!("共 {} 个进程 · 主进程 PID {}", group.members.len(), group.leader_pid),
+        UiLocale::EnUs => format!("{} processes · Leader PID {}", group.members.len(), group.leader_pid),
     }));
     hdr_sub.add_css_class("nd-caption");
     hdr_sub.add_css_class("nd-tabular");
@@ -127,12 +180,15 @@ pub(super) fn build_group_manage_popover(
     box_root.append(&summary_lbl);
 
     if let Some(ref cg) = group.cgroup_label {
-        let cg_lbl = gtk4::Label::new(Some(cg));
-        cg_lbl.add_css_class("nd-caption");
-        cg_lbl.add_css_class("nd-user-content");
-        cg_lbl.set_halign(gtk4::Align::Start);
-        configure_ellipsize(&cg_lbl, 44);
-        box_root.append(&cg_lbl);
+        let safe_cg = sanitize_display_text(cg, 128);
+        if !safe_cg.is_empty() {
+            let cg_lbl = gtk4::Label::new(Some(&safe_cg));
+            cg_lbl.add_css_class("nd-caption");
+            cg_lbl.add_css_class("nd-user-content");
+            cg_lbl.set_halign(gtk4::Align::Start);
+            configure_ellipsize(&cg_lbl, 44);
+            box_root.append(&cg_lbl);
+        }
     }
 
     let controllable = group.controllable_pids.clone();
@@ -163,26 +219,22 @@ pub(super) fn build_group_manage_popover(
     box_root.append(&aff_hdr);
 
     let aff_flow = gtk4::FlowBox::builder()
-        .selection_mode(gtk4::SelectionMode::None)
-        .row_spacing(6)
-        .column_spacing(6)
-        .homogeneous(false)
-        .max_children_per_line(3)
-        .build();
+        .selection_mode(gtk4::SelectionMode::None).row_spacing(6).column_spacing(6)
+        .homogeneous(false).max_children_per_line(3).build();
     for (preset_label, cpu_ids) in build_process_affinity_presets(cpu_topo, loc) {
         let btn = make_pill_button(&preset_label, false);
         let pids_c = controllable.clone();
         let rt_c = rt.clone();
-        let st_c = status_lbl.clone();
+        let st_w = status_lbl.downgrade();
         let coord_c = coord.clone();
         let pop_w = popover.downgrade();
         let preset_name = preset_label.clone();
         btn.connect_clicked(move |b| {
             b.set_sensitive(false);
-            let b_fin = b.clone();
+            let b_w = b.downgrade();
             let pids_bg = pids_c.clone();
             let cpus_bg = cpu_ids.clone();
-            let st_fin = st_c.clone();
+            let st_fin = st_w.clone();
             let coord_fin = coord_c.clone();
             let pop_fin = pop_w.clone();
             let preset_fin = preset_name.clone();
@@ -196,7 +248,7 @@ pub(super) fn build_group_manage_popover(
                     .map_err(|e| e.to_string())?
                 },
                 move |res| {
-                    b_fin.set_sensitive(true);
+                    if let Some(btn) = b_w.upgrade() { btn.set_sensitive(true); }
                     match res {
                         Ok(summary) => {
                             let msg = format_group_op_result(
@@ -205,18 +257,13 @@ pub(super) fn build_group_manage_popover(
                                 &summary,
                                 loc,
                             );
-                            st_fin.set_text(&msg);
+                            if let Some(st) = st_fin.upgrade() { st.set_text(&msg); }
                             coord_fin.toast(&msg);
-                            if let Some(p) = pop_fin.upgrade() {
-                                p.popdown();
-                            }
+                            if let Some(p) = pop_fin.upgrade() { p.popdown(); }
                         }
                         Err(err) => {
-                            let msg = match loc {
-                                UiLocale::ZhCn => format!("整组绑核失败：{err}"),
-                                UiLocale::EnUs => format!("Group CPU affinity failed: {err}"),
-                            };
-                            st_fin.set_text(&msg);
+                            let msg = format_group_err("整组绑核失败", "Group CPU affinity failed", &err, loc);
+                            if let Some(st) = st_fin.upgrade() { st.set_text(&msg); }
                             coord_fin.toast(&msg);
                         }
                     }
@@ -260,15 +307,15 @@ pub(super) fn build_group_manage_popover(
     ] {
         let pids_c = controllable.clone();
         let rt_c = rt.clone();
-        let st_c = status_lbl.clone();
+        let st_w = status_lbl.downgrade();
         let coord_c = coord.clone();
         let slot_c = refresh_slot.clone();
         let pop_w = popover.downgrade();
         btn.connect_clicked(move |b| {
             b.set_sensitive(false);
-            let b_fin = b.clone();
+            let b_w = b.downgrade();
             let pids_bg = pids_c.clone();
-            let st_fin = st_c.clone();
+            let st_fin = st_w.clone();
             let coord_fin = coord_c.clone();
             let slot_fin = slot_c.clone();
             let pop_fin = pop_w.clone();
@@ -283,27 +330,20 @@ pub(super) fn build_group_manage_popover(
                     .map_err(|e| e.to_string())?
                 },
                 move |res| {
-                    b_fin.set_sensitive(true);
+                    if let Some(btn) = b_w.upgrade() { btn.set_sensitive(true); }
                     match res {
                         Ok(summary) => {
                             let msg = format_group_op_result(act_zh, act_en, &summary, loc);
-                            st_fin.set_text(&msg);
+                            if let Some(st) = st_fin.upgrade() { st.set_text(&msg); }
                             coord_fin.toast(&msg);
-                            if let Some(p) = pop_fin.upgrade() {
-                                p.popdown();
-                            }
-                            if let Some(rc) = slot_fin.upgrade()
-                                && let Some(ref f) = *rc.borrow()
-                            {
+                            if let Some(p) = pop_fin.upgrade() { p.popdown(); }
+                            if let Some(rc) = slot_fin.upgrade() && let Some(ref f) = *rc.borrow() {
                                 f();
                             }
                         }
                         Err(err) => {
-                            let msg = match loc {
-                                UiLocale::ZhCn => format!("整组状态控制失败：{err}"),
-                                UiLocale::EnUs => format!("Group state control failed: {err}"),
-                            };
-                            st_fin.set_text(&msg);
+                            let msg = format_group_err("整组状态控制失败", "Group state control failed", &err, loc);
+                            if let Some(st) = st_fin.upgrade() { st.set_text(&msg); }
                             coord_fin.toast(&msg);
                         }
                     }
@@ -314,9 +354,9 @@ pub(super) fn build_group_manage_popover(
 
     {
         let pids_c = controllable;
-        let group_title = group.display_name.clone();
+        let group_title = group_display;
         let rt_c = rt.clone();
-        let st_c = status_lbl.clone();
+        let st_w = status_lbl.downgrade();
         let coord_c = coord.clone();
         let slot_c = refresh_slot.clone();
         let pop_w = popover.downgrade();
@@ -334,7 +374,7 @@ pub(super) fn build_group_manage_popover(
             let accept = tr(loc, "强制终止整组", "Force Kill Group");
             let pids_bg = pids_c.clone();
             let rt_bg = rt_c.clone();
-            let st_done = st_c.clone();
+            let st_done = st_w.clone();
             let coord_done = coord_c.clone();
             let slot_done = slot_c.clone();
             let pop_done = pop_w.clone();
@@ -363,20 +403,15 @@ pub(super) fn build_group_manage_popover(
                                 &summary,
                                 loc,
                             );
-                            st_fin.set_text(&msg);
+                            if let Some(st) = st_fin.upgrade() { st.set_text(&msg); }
                             coord_fin.toast(&msg);
-                            if let Some(rc) = slot_fin.upgrade()
-                                && let Some(ref f) = *rc.borrow()
-                            {
+                            if let Some(rc) = slot_fin.upgrade() && let Some(ref f) = *rc.borrow() {
                                 f();
                             }
                         }
                         Err(err) => {
-                            let msg = match loc {
-                                UiLocale::ZhCn => format!("强制终止应用组失败：{err}"),
-                                UiLocale::EnUs => format!("Force killing app group failed: {err}"),
-                            };
-                            st_fin.set_text(&msg);
+                            let msg = format_group_err("强制终止应用组失败", "Force killing app group failed", &err, loc);
+                            if let Some(st) = st_fin.upgrade() { st.set_text(&msg); }
                             coord_fin.toast(&msg);
                         }
                     },

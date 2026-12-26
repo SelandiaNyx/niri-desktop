@@ -18,14 +18,14 @@ pub(super) const MAX_MAINTAINER_CHARS: usize = 96;
 pub(super) const MAX_MATCH_REASON_CHARS: usize = 180;
 pub(super) const MAX_ERROR_TOAST_CHARS: usize = 200;
 
-/// Returns `true` for Unicode Bidi format controls and BOM that can reorder or hide glyphs.
+/// Returns `true` for Unicode Bidi/invisible format controls and BOM that can reorder or hide glyphs.
 const fn is_bidi_format_char(ch: char) -> bool {
     matches!(
         ch,
         '\u{061C}'
-            | '\u{200E}'
-            | '\u{200F}'
+            | '\u{200B}'..='\u{200F}'
             | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
             | '\u{2066}'..='\u{2069}'
             | '\u{FEFF}'
     )

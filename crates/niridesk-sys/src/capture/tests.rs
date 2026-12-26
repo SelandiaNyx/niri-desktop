@@ -295,12 +295,15 @@ fn is_safe_tesseract_lang_spec_accepts_valid_and_rejects_unsafe_specs() {
         );
     }
 
-    // NOTE: Current `is_safe_tesseract_lang_spec` only enforces non-empty ASCII
-    // `[A-Za-z0-9_+-]`, no leading `-`, and len <= MAX_TESSERACT_LANG_SPEC_LEN,
-    // so `"eng+"`, `"+eng"`, `"eng++chi_sim"`, and `"ENG"` are not rejected here yet.
     let over_max = "a".repeat(MAX_TESSERACT_LANG_SPEC_LEN + 1);
     for invalid in [
         "",
+        "+",
+        "eng+",
+        "+eng",
+        "eng++chi_sim",
+        "eng+-l",
+        "eng+-chi_sim",
         "-l",
         "-eng",
         "eng;rm",
@@ -399,4 +402,41 @@ async fn run_png_bytes_ocr_rejects_oversized_input_before_spawn() {
         ),
         "unexpected error for oversized PNG input: {err:?}"
     );
+}
+
+#[tokio::test]
+async fn run_png_bytes_ocr_rejects_empty_input_before_spawn() {
+    let err = run_png_bytes_ocr(&[], Some("eng"))
+        .await
+        .expect_err("empty PNG input must fail before spawning tesseract");
+    assert!(
+        matches!(&err, CaptureError::CommandFailed(msg) if msg.contains("empty")),
+        "unexpected error for empty PNG input: {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn run_png_bytes_ocr_rejects_unsafe_preferred_lang_before_spawn() {
+    let dummy_png = b"\x89PNG\r\n\x1a\n";
+    let over_max = "a".repeat(MAX_TESSERACT_LANG_SPEC_LEN + 1);
+    for bad_lang in [
+        "eng+",
+        "+eng",
+        "eng++chi_sim",
+        "eng+-l",
+        "-l",
+        "eng;rm",
+        "../eng",
+        "eng\0",
+        "eng\u{202E}",
+        over_max.as_str(),
+    ] {
+        let err = run_png_bytes_ocr(dummy_png, Some(bad_lang))
+            .await
+            .expect_err("unsafe preferred_lang must fail before spawning tesseract");
+        assert!(
+            matches!(&err, CaptureError::CommandFailed(msg) if msg.contains("unsafe")),
+            "unexpected error for unsafe preferred_lang {bad_lang:?}: {err:?}"
+        );
+    }
 }

@@ -46,10 +46,17 @@ fn pam_has_fprintd(path: &Path) -> bool {
 
 /// Probe `fprintd` fingerprint enrollment status via `zbus` and PAM configuration files.
 pub async fn probe_fprintd_posture(username: &str) -> FprintdPosture {
-    let pam_module_installed = Path::new("/usr/lib/security/pam_fprintd.so").is_file();
-    let lock_pam_enabled = pam_has_fprintd(Path::new("/etc/pam.d/niridesk-lock"));
-    let greetd_pam_enabled = pam_has_fprintd(Path::new("/etc/pam.d/greetd"));
-    let polkit_pam_enabled = pam_has_fprintd(Path::new("/etc/pam.d/polkit-1"));
+    let (pam_module_installed, lock_pam_enabled, greetd_pam_enabled, polkit_pam_enabled) =
+        tokio::task::spawn_blocking(|| {
+            (
+                Path::new("/usr/lib/security/pam_fprintd.so").is_file(),
+                pam_has_fprintd(Path::new("/etc/pam.d/niridesk-lock")),
+                pam_has_fprintd(Path::new("/etc/pam.d/greetd")),
+                pam_has_fprintd(Path::new("/etc/pam.d/polkit-1")),
+            )
+        })
+        .await
+        .unwrap_or((false, false, false, false));
 
     let query = async {
         let conn = Connection::system().await.ok()?;

@@ -37,32 +37,68 @@ pub(super) fn compute_fixed_clock_minutes(
     (dh * 60 + dm, nh * 60 + nm)
 }
 
+const MAX_TOAST_CHARS: usize = 240;
+
 fn is_bidi_or_control(ch: char) -> bool {
     ch.is_control()
         || matches!(
             ch,
-            '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
         )
 }
 
-pub(super) fn sanitize_pack_display_name(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut last_was_space = true;
-    for ch in raw.chars() {
-        if ch.is_whitespace() {
-            if !last_was_space {
-                out.push(' ');
-                last_was_space = true;
-            }
-        } else if !is_bidi_or_control(ch) {
-            out.push(ch);
-            last_was_space = false;
-        }
+fn sanitize_single_line(raw: &str, max_chars: Option<usize>) -> String {
+    if max_chars == Some(0) {
+        return String::new();
     }
-    if out.ends_with(' ') {
-        out.pop();
+    let cap = max_chars.map_or(raw.len(), |m| raw.len().min(m.saturating_mul(4)));
+    let mut out = String::with_capacity(cap);
+    let mut out_len = 0_usize;
+    let mut pending_space = false;
+    let mut truncated = false;
+    for ch in raw.chars() {
+        // Collapse CR/LF/TAB and Unicode whitespace before `is_control()` so words never fuse.
+        if ch.is_whitespace() {
+            if out_len > 0 {
+                pending_space = true;
+            }
+            continue;
+        }
+        if is_bidi_or_control(ch) {
+            continue;
+        }
+        let need = usize::from(pending_space) + 1;
+        if max_chars.is_some_and(|m| out_len.saturating_add(need) > m) {
+            truncated = true;
+            break;
+        }
+        if pending_space {
+            out.push(' ');
+            out_len += 1;
+            pending_space = false;
+        }
+        out.push(ch);
+        out_len += 1;
+    }
+    if let (true, Some(max_c)) = (truncated, max_chars) {
+        while out_len >= max_c && out.pop().is_some() {
+            out_len -= 1;
+        }
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        out.push('…');
     }
     out
+}
+
+pub(super) fn sanitize_pack_display_name(raw: &str) -> String {
+    sanitize_single_line(raw, None)
 }
 
 pub(super) fn pack_from_active_cfg(cfg: &ActiveThemeConfig) -> ThemePack {
@@ -167,8 +203,9 @@ pub(super) fn format_schedule_preview(schedule: &DayNightSchedule, loc: UiLocale
 }
 
 pub(super) fn toast_msg(coord: &DomainCoordinator, msg: String, timeout: u32) {
+    let clean = sanitize_single_line(&msg, Some(MAX_TOAST_CHARS));
     let toast = libadwaita::Toast::builder()
-        .title(&msg)
+        .title(&clean)
         .timeout(timeout)
         .build();
     coord.present_toast(toast);

@@ -41,24 +41,47 @@ pub(super) struct GalleryToolbarParts {
     pub(super) rf_mature_btn: gtk4::Button,
 }
 
-/// Returns `true` for Unicode Bidi overrides, isolates, and directional marks that can spoof
-/// visual reading order inside GTK labels or tooltips.
+/// Returns `true` for the canonical 17 Unicode Bidi, zero-width, and BOM format characters
+/// that can spoof visual reading order or hide characters inside GTK labels or tooltips.
 const fn is_bidi_format_char(c: char) -> bool {
     matches!(
         c,
-        '\u{202A}'..='\u{202E}'
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
             | '\u{2066}'..='\u{2069}'
-            | '\u{200E}'..='\u{200F}'
-            | '\u{061C}'
+            | '\u{FEFF}'
     )
 }
 
-/// Strip Unicode Bidi format controls and C0/C1 control characters from path strings strictly
-/// at the GTK display boundary so spoofed `$HOME` or directory names cannot reorder labels.
+/// Collapse `\r`/`\n`/`\t` and non-control whitespace runs before stripping the canonical 17
+/// Unicode Bidi/zero-width/BOM format chars and C0/C1 controls strictly at the GTK display
+/// boundary so spoofed `$HOME` or directory names cannot reorder labels or glue words together.
 pub(super) fn sanitize_path_display(raw: &str) -> String {
-    raw.chars()
-        .filter(|&c| !is_bidi_format_char(c) && !c.is_control())
-        .collect()
+    let mut cleaned = String::with_capacity(raw.len());
+    // Start true so leading whitespace is suppressed without a separate trim_start pass.
+    let mut prev_space = true;
+
+    for c in raw.chars() {
+        if matches!(c, '\r' | '\n' | '\t') || (!c.is_control() && c.is_whitespace()) {
+            if !prev_space {
+                cleaned.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        if is_bidi_format_char(c) || c.is_control() {
+            continue;
+        }
+        cleaned.push(c);
+        prev_space = false;
+    }
+
+    while cleaned.ends_with(' ') {
+        cleaned.pop();
+    }
+    cleaned
 }
 
 /// Format the local wallpapers directory for display, compacting a non-root `home` prefix to

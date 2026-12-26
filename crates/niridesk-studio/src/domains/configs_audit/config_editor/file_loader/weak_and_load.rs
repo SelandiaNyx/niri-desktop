@@ -46,15 +46,22 @@ pub(super) struct EditorAccessTierCopy {
     pub(super) status_text: &'static str,
 }
 
-fn is_bidi_format_char(c: char) -> bool {
+/// Returns `true` for Unicode Bidi overrides/isolates, directional marks, and invisible format
+/// chars that can spoof visual order in UI labels or tooltips.
+const fn is_bidi_format_char(c: char) -> bool {
     matches!(
         c,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
     )
 }
 
-/// Resolve a relative catalog path against `current_dir` (fallback `/`) and strip control/Bidi
-/// formatting chars for safe UI label display.
+/// Resolve a relative catalog path against `current_dir` (fallback `/`), collapse whitespace
+/// before dropping remaining controls, and strip Bidi/invisible formatting chars for UI display.
 pub(super) fn format_display_config_path(path: &Path) -> String {
     let abs_path = if path.is_absolute() {
         path.to_path_buf()
@@ -63,12 +70,27 @@ pub(super) fn format_display_config_path(path: &Path) -> String {
             .unwrap_or_else(|_| PathBuf::from("/"))
             .join(path)
     };
-    abs_path
-        .display()
-        .to_string()
-        .chars()
-        .filter(|&c| !c.is_control() && !is_bidi_format_char(c))
-        .collect()
+    let raw = abs_path.display().to_string();
+    let mut cleaned = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for c in raw.chars() {
+        if matches!(c, '\r' | '\n' | '\t') || (!c.is_control() && c.is_whitespace()) {
+            if !prev_space {
+                cleaned.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        if is_bidi_format_char(c) || c.is_control() {
+            continue;
+        }
+        cleaned.push(c);
+        prev_space = false;
+    }
+    while cleaned.ends_with(' ') {
+        cleaned.pop();
+    }
+    cleaned
 }
 
 pub(super) fn resolve_editor_access_tier_copy(

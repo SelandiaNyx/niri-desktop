@@ -14,12 +14,18 @@ use niridesk_ipc::UiLocale;
 /// Maximum displayed character count (including trailing `'…'`) for proxy error messages.
 pub(super) const PROXY_ERROR_MAX_CHARS: usize = 200;
 
-/// Returns `true` for Unicode Bidi overrides, isolates, and marks that can spoof visual order
-/// inside GTK labels or toast notifications.
+/// Returns `true` for Unicode Bidi overrides, isolates, marks, and invisible format controls that
+/// bypass `char::is_control()` and can spoof visual order inside GTK labels or toast
+/// notifications.
 const fn is_bidi_format_char(c: char) -> bool {
     matches!(
         c,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
     )
 }
 

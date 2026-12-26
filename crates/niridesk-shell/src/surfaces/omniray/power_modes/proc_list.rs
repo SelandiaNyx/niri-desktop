@@ -36,7 +36,12 @@ pub(super) fn sanitize_proc_text(raw: &str) -> String {
     for ch in raw.chars() {
         if matches!(
             ch,
-            '\u{061C}' | '\u{200E}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
         ) {
             continue;
         }

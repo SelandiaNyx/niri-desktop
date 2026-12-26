@@ -33,6 +33,15 @@ use super::{LogJumpFn, RefreshSlot, RefreshWeakSlot};
 use formatters::format_timer_count_badge;
 use rows::{TimerRowRenderCtx, populate_timer_rows};
 
+/// Cancel any pending debounce timer, releasing `RefMut` before calling `SourceId::remove()`.
+fn cancel_debounce_timer(seq: &Cell<u64>, timer: &RefCell<Option<glib::SourceId>>) {
+    seq.set(seq.get().wrapping_add(1));
+    let prev = timer.try_borrow_mut().ok().and_then(|mut s| s.take());
+    if let Some(src) = prev {
+        src.remove();
+    }
+}
+
 /// Build `"services-timers"` (User + System systemd timers & scheduled tasks card).
 pub(super) fn build_timers_panel_card(
     runtime: &StudioRuntime,
@@ -241,21 +250,36 @@ pub(super) fn build_timers_panel_card(
     {
         let render_weak = Rc::downgrade(&render_filtered);
         let search_seq = Rc::new(Cell::new(0_u64));
-        search_entry.connect_search_changed(move |entry| {
-            let seq = search_seq.get().wrapping_add(1);
-            search_seq.set(seq);
-            let seq_check = Rc::clone(&search_seq);
-            let entry_weak = entry.downgrade();
-            let r_w = render_weak.clone();
-            glib::timeout_add_local_once(Duration::from_millis(120), move || {
-                if entry_weak.upgrade().is_some()
-                    && seq_check.get() == seq
-                    && let Some(r) = r_w.upgrade()
-                {
-                    r();
+        let search_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+        {
+            let seq_ref = Rc::clone(&search_seq);
+            let timer_ref = Rc::clone(&search_timer);
+            search_entry.connect_search_changed(move |entry| {
+                cancel_debounce_timer(&seq_ref, &timer_ref);
+                let seq = seq_ref.get();
+                let seq_check = Rc::clone(&seq_ref);
+                let timer_done = Rc::clone(&timer_ref);
+                let entry_weak = entry.downgrade();
+                let r_w = render_weak.clone();
+                let src = glib::timeout_add_local_once(Duration::from_millis(120), move || {
+                    if let Ok(mut slot) = timer_done.try_borrow_mut() {
+                        slot.take();
+                    }
+                    if entry_weak.upgrade().is_some()
+                        && seq_check.get() == seq
+                        && let Some(r) = r_w.upgrade()
+                    {
+                        r();
+                    }
+                });
+                if let Ok(mut slot) = timer_ref.try_borrow_mut() {
+                    *slot = Some(src);
                 }
             });
-        });
+        }
+        let (seq_unmap, timer_unmap) = (Rc::clone(&search_seq), Rc::clone(&search_timer));
+        search_entry.connect_unmap(move |_| cancel_debounce_timer(&seq_unmap, &timer_unmap));
+        search_entry.connect_destroy(move |_| cancel_debounce_timer(&search_seq, &search_timer));
     }
 
     card

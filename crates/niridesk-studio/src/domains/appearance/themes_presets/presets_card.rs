@@ -5,10 +5,11 @@
 //! - **Owns**: [`build_presets_card`].
 //! - **Does NOT own**: Structural geometry archetypes (`archetypes_card.rs`) or Cairo rendering
 //!   (`cairo_draw.rs`).
-//! - **Lifecycle safety**: Both 150ms slider debounce timers and theme-updater closures hold
-//!   downgraded `WeakRef` handles so they never retain destroyed widgets or dispatch stale
-//!   `sync_theme_change` calls after Studio rebuild or close, and slider inputs route through
-//!   [`super::clamp_slider_pct`] / [`super::opacity_ratio_from_slider`] /
+//! - **Lifecycle safety**: The shared 150ms slider debounce timer stores its `glib::SourceId` in a
+//!   tracked slot (cleared before callback dispatch and cancelled on reschedule or card destroy),
+//!   and theme-updater closures hold downgraded `WeakRef` handles so they never retain destroyed
+//!   widgets or dispatch stale `sync_theme_change` calls after Studio rebuild or close. Slider
+//!   inputs route through [`super::clamp_slider_pct`] / [`super::opacity_ratio_from_slider`] /
 //!   [`super::font_scale_from_slider`] to guard non-finite values.
 
 use std::cell::{Cell, RefCell};
@@ -98,6 +99,18 @@ fn make_preview_chip(text: &str, classes: &[&str]) -> gtk4::Label {
     lbl
 }
 
+type TimerSlot = Rc<RefCell<Option<glib::SourceId>>>;
+
+fn take_timer_slot(slot: &RefCell<Option<glib::SourceId>>) -> Option<glib::SourceId> {
+    slot.try_borrow_mut().ok().and_then(|mut s| s.take())
+}
+
+fn cancel_timer_slot(slot: &RefCell<Option<glib::SourceId>>) {
+    if let Some(id) = take_timer_slot(slot) {
+        id.remove();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn wire_theme_pct_slider(
     scale: &gtk4::Scale,
@@ -107,14 +120,12 @@ fn wire_theme_pct_slider(
     coord: &DomainCoordinator,
     hooks: &AppearanceSyncHooks,
     seq_ref: &Rc<Cell<u64>>,
+    timer_ref: &TimerSlot,
     guard_ref: &Rc<Cell<bool>>,
     apply: fn(&mut ActiveThemeConfig, f64),
 ) {
-    let rt = runtime.clone();
-    let coord_c = coord.clone();
-    let hooks_c = hooks.clone();
-    let seq_ref = Rc::clone(seq_ref);
-    let guard_ref = Rc::clone(guard_ref);
+    let (rt, coord_c, hooks_c) = (runtime.clone(), coord.clone(), hooks.clone());
+    let (seq_ref, timer_ref, guard_ref) = (Rc::clone(seq_ref), Rc::clone(timer_ref), Rc::clone(guard_ref));
     let lbl_weak = val_lbl.downgrade();
     let (min, max, fallback) = bounds;
     scale.connect_value_changed(move |sc| {
@@ -126,18 +137,22 @@ fn wire_theme_pct_slider(
             lbl.set_text(&format!("{pct:.0}%"));
         }
         apply(&mut rt.theme_state.borrow_mut(), pct);
+        cancel_timer_slot(&timer_ref);
         let seq = seq_ref.get().wrapping_add(1);
         seq_ref.set(seq);
-        let seq_check = Rc::clone(&seq_ref);
-        let sc_weak = sc.downgrade();
-        let rt_d = rt.clone();
-        let coord_d = coord_c.clone();
-        let hooks_d = hooks_c.clone();
-        glib::timeout_add_local_once(Duration::from_millis(150), move || {
+        let (seq_check, timer_done, sc_weak) = (Rc::clone(&seq_ref), Rc::clone(&timer_ref), sc.downgrade());
+        let (rt_d, coord_d, hooks_d) = (rt.clone(), coord_c.clone(), hooks_c.clone());
+        let src = glib::timeout_add_local_once(Duration::from_millis(150), move || {
+            // Clear the slot BEFORE syncing so destroy/reschedule cannot double-remove this SourceId.
+            let _ = take_timer_slot(&timer_done);
             if sc_weak.upgrade().is_some() && seq_check.get() == seq {
                 hooks_d.sync_theme_change(&rt_d, &coord_d, false);
             }
         });
+        let prev = timer_ref.try_borrow_mut().ok().and_then(|mut s| s.replace(src));
+        if let Some(prev) = prev {
+            prev.remove();
+        }
     });
 }
 
@@ -373,6 +388,11 @@ pub(in crate::domains::appearance) fn build_presets_card(
 
     // Wire Opacity & Font Scale sliders (debounced 150ms, bidirectional sync guarded against loops)
     let slider_sync_seq = Rc::new(Cell::new(0_u64));
+    let slider_sync_timer: TimerSlot = Rc::new(RefCell::new(None));
+    {
+        let timer_destroy = Rc::clone(&slider_sync_timer);
+        preset_card.connect_destroy(move |_| cancel_timer_slot(&timer_destroy));
+    }
     let updating_sliders = Rc::new(Cell::new(false));
     wire_theme_pct_slider(
         &op_scale,
@@ -382,6 +402,7 @@ pub(in crate::domains::appearance) fn build_presets_card(
         coord,
         hooks,
         &slider_sync_seq,
+        &slider_sync_timer,
         &updating_sliders,
         |cfg, pct| cfg.opacity_override = Some(opacity_ratio_from_slider(pct)),
     );
@@ -393,6 +414,7 @@ pub(in crate::domains::appearance) fn build_presets_card(
         coord,
         hooks,
         &slider_sync_seq,
+        &slider_sync_timer,
         &updating_sliders,
         |cfg, pct| cfg.font_scale = font_scale_from_slider(pct),
     );
@@ -433,7 +455,7 @@ pub(in crate::domains::appearance) fn build_presets_card(
             let fs_pct = effective_font_scale_pct(cfg);
             guard_w.set(true);
             if let Some(op_sc) = op_sc_w.upgrade()
-                && (op_sc.value() - op_pct).abs() >= 0.5
+                && (!op_sc.value().is_finite() || (op_sc.value() - op_pct).abs() >= 0.5)
             {
                 op_sc.set_value(op_pct);
             }
@@ -441,7 +463,7 @@ pub(in crate::domains::appearance) fn build_presets_card(
                 op_lbl.set_text(&format!("{op_pct:.0}%"));
             }
             if let Some(fs_sc) = fs_sc_w.upgrade()
-                && (fs_sc.value() - fs_pct).abs() >= 0.5
+                && (!fs_sc.value().is_finite() || (fs_sc.value() - fs_pct).abs() >= 0.5)
             {
                 fs_sc.set_value(fs_pct);
             }

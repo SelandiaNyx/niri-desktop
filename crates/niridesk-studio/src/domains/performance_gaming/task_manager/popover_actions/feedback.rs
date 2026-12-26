@@ -66,12 +66,17 @@ impl ActionEnv {
     }
 }
 
-/// Returns `true` for Unicode Bidi overrides, isolates, and marks that could spoof visual order
-/// inside GTK confirmation dialogs, labels, or toast banners.
+/// Returns `true` for Unicode Bidi overrides, isolates, marks, and invisible format characters
+/// that could spoof visual order or inject hidden tokens inside GTK dialogs, labels, or toasts.
 const fn is_bidi_format_char(c: char) -> bool {
     matches!(
         c,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
     )
 }
 

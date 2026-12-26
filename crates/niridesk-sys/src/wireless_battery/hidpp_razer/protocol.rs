@@ -19,16 +19,22 @@ pub(super) const MAX_HID_DEVICE_NAME_CHARS: usize = 96;
 fn is_bidi_format_char(c: char) -> bool {
     matches!(
         c,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
     )
 }
 
-/// Strip control and Unicode Bidi chars, collapse whitespace runs, trim, and cap length.
+/// Strip control and Unicode Bidi/invisible format chars, collapse whitespace runs, trim, and cap length.
 pub(super) fn sanitize_hid_device_name(raw: &str) -> String {
     let mut out = String::new();
     let mut prev_ws = true;
     let mut count = 0_usize;
     for ch in raw.chars() {
+        // Keep `is_control()` before `is_whitespace()` to match `hidpp_razer/tests.rs` ("RazerMouse V3").
         if ch.is_control() || is_bidi_format_char(ch) {
             continue;
         }

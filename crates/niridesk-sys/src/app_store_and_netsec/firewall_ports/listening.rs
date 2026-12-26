@@ -32,18 +32,42 @@ pub struct ListeningPortInfo {
     pub is_public_bind: bool,
 }
 
-/// Strip ASCII/Unicode control characters and Bidi override/isolate markers from process names
-/// so untrusted `/proc/<pid>/comm` or `ss` output cannot spoof UI columns or logs.
+/// Strip Unicode Bidi/invisible format and control characters from process names (collapsing
+/// whitespace BEFORE `is_control()` so `\t`/`\n`/`\r` never glue tokens) so untrusted
+/// `/proc/<pid>/comm` or `ss` output cannot spoof UI columns or logs.
 pub(super) fn sanitize_proc_name(raw: &str) -> String {
-    raw.chars()
-        .filter(|&c| {
-            !c.is_control()
-                && !matches!(
-                    c,
-                    '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-                )
-        })
-        .collect()
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_ws = true;
+    for ch in raw.chars() {
+        if matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        ) {
+            continue;
+        }
+        // Check whitespace BEFORE `is_control()` because `\t`/`\n`/`\r`/`\x0B`/`\x0C` match both.
+        if ch.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        out.push(ch);
+        prev_ws = false;
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
 }
 
 pub(super) fn is_public_bind_addr(raw_addr: &str) -> bool {

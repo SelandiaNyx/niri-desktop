@@ -41,14 +41,18 @@ fn map_bounded_cmd_error(err: PkexecError) -> CaptureError {
     }
 }
 
-/// Validate a Tesseract `-l` language specification against flag injection and excessive length.
+/// Validate a Tesseract `-l` language specification against flag injection, empty `+` segments,
+/// leading `-` segments, and excessive length.
 pub(super) fn is_safe_tesseract_lang_spec(spec: &str) -> bool {
     !spec.is_empty()
         && spec.len() <= MAX_TESSERACT_LANG_SPEC_LEN
-        && !spec.starts_with('-')
-        && spec
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-'))
+        && spec.split('+').all(|part| {
+            !part.is_empty()
+                && !part.starts_with('-')
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,11 +152,24 @@ pub async fn run_png_bytes_ocr(
     png_bytes: &[u8],
     preferred_lang: Option<&str>,
 ) -> Result<OcrOutcome, CaptureError> {
+    if png_bytes.is_empty() {
+        return Err(CaptureError::CommandFailed(
+            "OCR PNG input is empty".into(),
+        ));
+    }
     if png_bytes.len() > MAX_OCR_PNG_INPUT_BYTES {
         return Err(CaptureError::CommandFailed(format!(
             "OCR PNG input exceeds {MAX_OCR_PNG_INPUT_BYTES} byte limit (got {} bytes)",
             png_bytes.len()
         )));
+    }
+    if preferred_lang
+        .map(str::trim)
+        .is_some_and(|lang| !lang.is_empty() && !is_safe_tesseract_lang_spec(lang))
+    {
+        return Err(CaptureError::CommandFailed(
+            "rejected unsafe OCR language specification".into(),
+        ));
     }
 
     let installed = list_installed_tesseract_langs().await?;

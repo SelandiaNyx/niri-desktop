@@ -31,14 +31,14 @@ pub(super) type WeakRefreshContainersSlot = std::rc::Weak<RefCell<Option<Rc<dyn 
 pub(super) type RenderContainersSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 pub(super) type WeakRenderContainersSlot = std::rc::Weak<RefCell<Option<Rc<dyn Fn()>>>>;
 
-/// Returns `true` for Unicode Bidi format controls and BOM that can spoof visual ordering.
+/// Returns `true` for Unicode Bidi/invisible format controls and BOM that can spoof visual ordering.
 pub(super) const fn is_bidi_format_char(ch: char) -> bool {
     matches!(
         ch,
         '\u{061C}'
-            | '\u{200E}'
-            | '\u{200F}'
+            | '\u{200B}'..='\u{200F}'
             | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
             | '\u{2066}'..='\u{2069}'
             | '\u{FEFF}'
     )
@@ -62,9 +62,9 @@ pub(super) fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
     }
     let slice = &raw[..end];
     let no_ansi: Cow<'_, str> = if slice.contains('\x1b') {
-        // Preserve VT/FF as word separators before `sanitize_terminal_text` drops control chars.
-        let normalized: Cow<'_, str> = if slice.contains(['\u{000B}', '\u{000C}']) {
-            Cow::Owned(slice.replace(['\u{000B}', '\u{000C}'], " "))
+        // Preserve VT/FF/NEL as word separators before `sanitize_terminal_text` drops control chars.
+        let normalized: Cow<'_, str> = if slice.contains(['\u{000B}', '\u{000C}', '\u{0085}']) {
+            Cow::Owned(slice.replace(['\u{000B}', '\u{000C}', '\u{0085}'], " "))
         } else {
             Cow::Borrowed(slice)
         };

@@ -32,7 +32,12 @@ fn strip_control_and_bidi(raw: &str) -> String {
             !c.is_control()
                 && !matches!(
                     c,
-                    '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+                    '\u{061C}'
+                        | '\u{200B}'..='\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2060}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{FEFF}'
                 )
         })
         .collect()

@@ -26,7 +26,12 @@ use crate::surfaces::quick_deck::focus_timer::FocusTimerRailBadge;
 fn is_bidi_format_char(c: char) -> bool {
     matches!(
         c,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
     )
 }
 
@@ -36,15 +41,16 @@ pub(super) fn sanitize_center_text(raw: &str, max_chars: usize) -> String {
     let mut prev_ws = true;
     let mut count = 0_usize;
     for ch in raw.chars() {
-        if ch.is_control() || is_bidi_format_char(ch) {
-            continue;
-        }
+        // Collapse whitespace FIRST so `\t`, `\n`, and `\r` separate words instead of gluing them.
         if ch.is_whitespace() {
             if !prev_ws && count < max_chars {
                 out.push(' ');
                 count += 1;
                 prev_ws = true;
             }
+            continue;
+        }
+        if ch.is_control() || is_bidi_format_char(ch) {
             continue;
         }
         if count >= max_chars {

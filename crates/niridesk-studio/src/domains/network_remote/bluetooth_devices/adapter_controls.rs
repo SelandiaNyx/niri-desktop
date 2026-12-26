@@ -14,6 +14,78 @@ use super::BtUiRendererWeakSlot;
 use crate::domains::{BadgeKind, DomainCoordinator, set_badge_state};
 use crate::runtime::StudioRuntime;
 
+/// Maximum visible Unicode scalar values for sanitized BlueZ error tooltips and toasts.
+const BLUEZ_ERROR_MAX_CHARS: usize = 200;
+
+/// Canonical 17-char set of Unicode Bidi overrides/isolates/marks, zero-width format chars,
+/// Word Joiner, and BOM that bypass `char::is_control()`.
+const fn is_bidi_or_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Whitespace-first bounded sanitization for backend errors shown in GTK tooltips or toasts.
+fn sanitize_bluez_error_or_unknown(raw: &str, loc: UiLocale) -> String {
+    let mut out = String::with_capacity(raw.len().min(BLUEZ_ERROR_MAX_CHARS.saturating_mul(4)));
+    let mut out_len = 0_usize;
+    let mut pending_space = false;
+    let mut truncated = false;
+
+    for ch in raw.chars() {
+        // Collapse CR/LF/TAB and Unicode whitespace BEFORE checking `is_control()`.
+        if ch.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if is_bidi_or_format_char(ch) || ch.is_control() {
+            continue;
+        }
+        let need = usize::from(pending_space) + 1;
+        if out_len.saturating_add(need) > BLUEZ_ERROR_MAX_CHARS {
+            truncated = true;
+            break;
+        }
+        if pending_space {
+            out.push(' ');
+            out_len += 1;
+            pending_space = false;
+        }
+        out.push(ch);
+        out_len += 1;
+    }
+
+    if truncated {
+        while out_len >= BLUEZ_ERROR_MAX_CHARS && out.pop().is_some() {
+            out_len -= 1;
+        }
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        out.push('…');
+    }
+
+    if out.is_empty() {
+        tr(loc, "未知错误", "unknown error").to_string()
+    } else {
+        out
+    }
+}
+
+/// Cancel a pending GLib timer, dropping `RefMut` before calling `SourceId::remove()`.
+fn cancel_timer_slot(slot: &Rc<RefCell<Option<glib::SourceId>>>) {
+    let id = slot.borrow_mut().take();
+    if let Some(id) = id {
+        id.remove();
+    }
+}
+
 /// Wire manual refresh, discovery polling timer (`SourceId` cleaned on unmap/destroy),
 /// adapter power switch, and scan toggle button for `"net-bluetooth"`.
 #[allow(clippy::too_many_arguments)]
@@ -36,7 +108,7 @@ pub(super) fn wire_adapter_controls(
         let rt_rf = runtime.clone();
         let coord_rf = coord.clone();
         let slot_rf = render_bt_weak.clone();
-        let badge_rf = bt_adapter_badge.clone();
+        let badge_w = bt_adapter_badge.downgrade();
         let busy_rf = Rc::clone(&bt_refresh_busy);
         bt_refresh_btn.connect_clicked(move |btn| {
             if busy_rf.get() {
@@ -44,9 +116,9 @@ pub(super) fn wire_adapter_controls(
             }
             busy_rf.set(true);
             btn.set_sensitive(false);
-            let btn_done = btn.clone();
+            let btn_w = btn.downgrade();
             let slot_done = slot_rf.clone();
-            let badge_done = badge_rf.clone();
+            let badge_done_w = badge_w.clone();
             let coord_done = coord_rf.clone();
             let busy_done = Rc::clone(&busy_rf);
             coord_rf.spawn_scoped(
@@ -59,7 +131,9 @@ pub(super) fn wire_adapter_controls(
                 },
                 move |res| {
                     busy_done.set(false);
-                    btn_done.set_sensitive(true);
+                    if let Some(btn_done) = btn_w.upgrade() {
+                        btn_done.set_sensitive(true);
+                    }
                     match res {
                         Ok(snap) => {
                             if let Some(slot) = slot_done.upgrade()
@@ -69,16 +143,19 @@ pub(super) fn wire_adapter_controls(
                             }
                         }
                         Err(err) => {
-                            set_badge_state(
-                                &badge_done,
-                                BadgeKind::Warn,
-                                tr(loc, "刷新失败", "Refresh Failed"),
-                            );
-                            badge_done.set_tooltip_text(Some(&err));
+                            let clean_err = sanitize_bluez_error_or_unknown(&err, loc);
+                            if let Some(badge_done) = badge_done_w.upgrade() {
+                                set_badge_state(
+                                    &badge_done,
+                                    BadgeKind::Warn,
+                                    tr(loc, "刷新失败", "Refresh Failed"),
+                                );
+                                badge_done.set_tooltip_text(Some(&clean_err));
+                            }
                             coord_done.toast(&match loc {
-                                UiLocale::ZhCn => format!("刷新蓝牙设备失败：{err}"),
+                                UiLocale::ZhCn => format!("刷新蓝牙设备失败：{clean_err}"),
                                 UiLocale::EnUs => {
-                                    format!("Failed refreshing Bluetooth devices: {err}")
+                                    format!("Failed refreshing Bluetooth devices: {clean_err}")
                                 }
                             });
                         }
@@ -100,8 +177,9 @@ pub(super) fn wire_adapter_controls(
         let tid_cleanup = Rc::clone(&timer_id);
         let start_poll = {
             let tid_slot = Rc::clone(&timer_id);
+            let coord_guard = coord.clone();
             move || {
-                if tid_slot.borrow().is_some() {
+                if tid_slot.borrow().is_some() || coord_guard.generation() != expected_gen {
                     return;
                 }
                 let card_w = card_w.clone();
@@ -159,14 +237,10 @@ pub(super) fn wire_adapter_controls(
         bt_card.connect_map(move |_| start_on_map());
         let tid_unmap = Rc::clone(&timer_id);
         bt_card.connect_unmap(move |_| {
-            if let Some(id) = tid_unmap.borrow_mut().take() {
-                id.remove();
-            }
+            cancel_timer_slot(&tid_unmap);
         });
         bt_card.connect_destroy(move |_| {
-            if let Some(id) = tid_cleanup.borrow_mut().take() {
-                id.remove();
-            }
+            cancel_timer_slot(&tid_cleanup);
         });
     }
 
@@ -184,7 +258,7 @@ pub(super) fn wire_adapter_controls(
                 return glib::Propagation::Stop;
             }
             sw.set_sensitive(false);
-            let sw_done = sw.clone();
+            let sw_w = sw.downgrade();
             let sup_done = Rc::clone(&sup);
             let slot_done = slot_b.clone();
             let coord_done = coord_c.clone();
@@ -199,7 +273,10 @@ pub(super) fn wire_adapter_controls(
                     bz.snapshot().await.map_err(|e| e.to_string())
                 },
                 move |res| {
-                    sw_done.set_sensitive(true);
+                    let sw_opt = sw_w.upgrade();
+                    if let Some(ref sw_done) = sw_opt {
+                        sw_done.set_sensitive(true);
+                    }
                     match res {
                         Ok(s) => {
                             if let Some(slot) = slot_done.upgrade()
@@ -214,13 +291,18 @@ pub(super) fn wire_adapter_controls(
                             });
                         }
                         Err(err) => {
-                            sup_done.set(true);
-                            sw_done.set_active(!powered);
-                            sw_done.set_state(!powered);
-                            sup_done.set(false);
+                            if let Some(sw_done) = sw_opt {
+                                sup_done.set(true);
+                                sw_done.set_active(!powered);
+                                sw_done.set_state(!powered);
+                                sup_done.set(false);
+                            }
+                            let clean_err = sanitize_bluez_error_or_unknown(&err, loc);
                             coord_done.toast(&match loc {
-                                UiLocale::ZhCn => format!("切换蓝牙开关失败：{err}"),
-                                UiLocale::EnUs => format!("Failed toggling Bluetooth power: {err}"),
+                                UiLocale::ZhCn => format!("切换蓝牙开关失败：{clean_err}"),
+                                UiLocale::EnUs => {
+                                    format!("Failed toggling Bluetooth power: {clean_err}")
+                                }
                             });
                         }
                     }
@@ -240,7 +322,7 @@ pub(super) fn wire_adapter_controls(
             }
             let active = btn.is_active();
             btn.set_sensitive(false);
-            let btn_done = btn.clone();
+            let btn_w = btn.downgrade();
             let sup_done = Rc::clone(&sup);
             let slot_done = slot_b.clone();
             let coord_done = coord_c.clone();
@@ -255,7 +337,10 @@ pub(super) fn wire_adapter_controls(
                     bz.snapshot().await.map_err(|e| e.to_string())
                 },
                 move |res| {
-                    btn_done.set_sensitive(true);
+                    let btn_opt = btn_w.upgrade();
+                    if let Some(ref btn_done) = btn_opt {
+                        btn_done.set_sensitive(true);
+                    }
                     match res {
                         Ok(s) => {
                             if let Some(slot) = slot_done.upgrade()
@@ -270,12 +355,15 @@ pub(super) fn wire_adapter_controls(
                             });
                         }
                         Err(err) => {
-                            sup_done.set(true);
-                            btn_done.set_active(!active);
-                            sup_done.set(false);
+                            if let Some(btn_done) = btn_opt {
+                                sup_done.set(true);
+                                btn_done.set_active(!active);
+                                sup_done.set(false);
+                            }
+                            let clean_err = sanitize_bluez_error_or_unknown(&err, loc);
                             coord_done.toast(&match loc {
-                                UiLocale::ZhCn => format!("蓝牙扫描操作失败：{err}"),
-                                UiLocale::EnUs => format!("Bluetooth scan failed: {err}"),
+                                UiLocale::ZhCn => format!("蓝牙扫描操作失败：{clean_err}"),
+                                UiLocale::EnUs => format!("Bluetooth scan failed: {clean_err}"),
                             });
                         }
                     }

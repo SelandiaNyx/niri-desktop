@@ -22,12 +22,17 @@ pub(super) const MAX_PROCESS_CPU_PERCENT: f32 = 100_000.0;
 /// Upper sanity cap for memory counters in KiB so `kib * 1024` never wraps or saturates.
 pub(super) const MAX_PROCESS_MEM_KIB: u64 = u64::MAX / 1024;
 
-/// Returns `true` for Unicode Bidi overrides, isolates, and marks that can spoof visual order
-/// inside GTK labels or toast banners.
+/// Returns `true` for Unicode Bidi overrides, isolates, marks, and invisible format characters
+/// that can spoof visual order or inject hidden tokens inside GTK labels or toast banners.
 const fn is_bidi_format_char(c: char) -> bool {
     matches!(
         c,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
     )
 }
 

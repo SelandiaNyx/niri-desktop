@@ -213,7 +213,12 @@ pub(super) fn confirm_suggested_action(
     );
 }
 
-/// Schedule a debounced UI callback for `SearchEntry` edits and clean up the timer on destroy.
+/// Cancel a tracked `glib::SourceId`, releasing `RefMut` before calling `remove()`.
+fn cancel_timer_slot(slot: &RefCell<Option<glib::SourceId>>) {
+    if let Some(src) = slot.try_borrow_mut().ok().and_then(|mut s| s.take()) { src.remove(); }
+}
+
+/// Schedule a debounced UI callback for `SearchEntry` edits and cancel pending timers on unmap/destroy.
 pub(super) fn connect_debounced_search(
     entry: &gtk4::SearchEntry,
     delay_ms: u64,
@@ -221,30 +226,47 @@ pub(super) fn connect_debounced_search(
 ) {
     let timer_slot: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
     let cb = Rc::new(callback);
-
     {
-        let slot = Rc::clone(&timer_slot);
-        let cb_c = Rc::clone(&cb);
-        entry.connect_search_changed(move |_| {
-            if let Some(src) = slot.borrow_mut().take() {
-                src.remove();
-            }
-            let slot_done = Rc::clone(&slot);
-            let cb_done = Rc::clone(&cb_c);
+        let (slot, cb_c) = (Rc::clone(&timer_slot), Rc::clone(&cb));
+        entry.connect_search_changed(move |e| {
+            cancel_timer_slot(&slot);
+            let (slot_done, cb_done, entry_w) = (Rc::clone(&slot), Rc::clone(&cb_c), e.downgrade());
             let src = glib::timeout_add_local_once(Duration::from_millis(delay_ms), move || {
-                slot_done.borrow_mut().take();
-                cb_done();
+                if let Ok(mut s) = slot_done.try_borrow_mut() { s.take(); }
+                if entry_w.upgrade().is_some() { cb_done(); }
             });
-            *slot.borrow_mut() = Some(src);
+            if let Ok(mut s) = slot.try_borrow_mut() { *s = Some(src); }
         });
     }
+    let slot_unmap = Rc::clone(&timer_slot);
+    entry.connect_unmap(move |_| cancel_timer_slot(&slot_unmap));
+    entry.connect_destroy(move |_| cancel_timer_slot(&timer_slot));
+}
 
-    let slot_destroy = Rc::clone(&timer_slot);
-    entry.connect_destroy(move |_| {
-        if let Some(src) = slot_destroy.borrow_mut().take() {
-            src.remove();
+/// Canonical 17-char Unicode Bidi, word-joiner, zero-width, and BOM format filter.
+const fn is_bidi_or_invisible(ch: char) -> bool {
+    matches!(ch, '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+}
+
+fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 { return String::new(); }
+    let (mut out, mut len, mut sp, mut truncated) = (String::new(), 0_usize, false, false);
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            sp |= !out.is_empty();
+        } else if !ch.is_control() && !is_bidi_or_invisible(ch) {
+            if len.saturating_add(usize::from(sp) + 1) > max_chars { truncated = true; break; }
+            if std::mem::take(&mut sp) { out.push(' '); len += 1; }
+            out.push(ch); len += 1;
         }
-    });
+    }
+    if truncated {
+        if max_chars == 1 { return "…".to_string(); }
+        while len >= max_chars && out.pop().is_some() { len -= 1; }
+        out.truncate(out.trim_end().len());
+        out.push('…');
+    }
+    out
 }
 
 pub(super) fn format_hero_pkg_badge(installed_count: usize, locale: UiLocale) -> String {
@@ -255,7 +277,8 @@ pub(super) fn format_hero_pkg_badge(installed_count: usize, locale: UiLocale) ->
 }
 
 pub(super) fn format_aur_badge_text(aur_helper: Option<&str>, locale: UiLocale) -> String {
-    match (aur_helper, locale) {
+    let clean = aur_helper.map(|h| sanitize_single_line(h, 64)).filter(|h| !h.is_empty());
+    match (clean.as_deref(), locale) {
         (Some(h), UiLocale::ZhCn) => format!("AUR 助手：{h}"),
         (Some(h), UiLocale::EnUs) => format!("AUR Helper: {h}"),
         (None, UiLocale::ZhCn) => "官方仓库 pacman".to_string(),
@@ -279,9 +302,10 @@ pub(super) fn toast_polkit_package_error(
             ));
         }
         other => {
+            let err_disp = sanitize_single_line(&other.to_string(), 160);
             let msg = match loc {
-                UiLocale::ZhCn => format!("{action_zh}失败：{other}"),
-                UiLocale::EnUs => format!("Failed to {action_en}: {other}"),
+                UiLocale::ZhCn => format!("{action_zh}失败：{err_disp}"),
+                UiLocale::EnUs => format!("Failed to {action_en}: {err_disp}"),
             };
             coord.toast(&msg);
         }
@@ -447,9 +471,10 @@ pub(super) fn spawn_terminal_command_with_refresh(
                 );
             }
             Err(err) => {
+                let err_disp = sanitize_single_line(&err, 160);
                 let msg = match locale {
-                    UiLocale::ZhCn => format!("{err_spawn}：{err}"),
-                    UiLocale::EnUs => format!("{err_spawn}: {err}"),
+                    UiLocale::ZhCn => format!("{err_spawn}：{err_disp}"),
+                    UiLocale::EnUs => format!("{err_spawn}: {err_disp}"),
                 };
                 if let Some(lbl) = lbl_spawn.as_ref().and_then(|w| w.upgrade()) {
                     lbl.set_text(&msg);

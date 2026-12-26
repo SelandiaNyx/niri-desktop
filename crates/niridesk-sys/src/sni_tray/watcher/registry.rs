@@ -55,10 +55,12 @@ fn is_disallowed_host_char(ch: char) -> bool {
         || ch.is_control()
         || matches!(
             ch,
-            '\u{202A}'..='\u{202E}'
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'
                 | '\u{2066}'..='\u{2069}'
-                | '\u{200E}'..='\u{200F}'
-                | '\u{061C}'
+                | '\u{FEFF}'
         )
 }
 

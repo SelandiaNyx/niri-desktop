@@ -20,7 +20,12 @@ use crate::runtime::StudioRuntime;
 fn is_bidi_format_char(c: char) -> bool {
     matches!(
         c,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
     )
 }
 
@@ -31,15 +36,21 @@ pub(super) fn sanitize_rule_display_text(raw: &str, max_chars: usize) -> String 
     let mut prev_ws = true;
     let mut count = 0_usize;
     for ch in raw.chars() {
-        if ch.is_control() || is_bidi_format_char(ch) {
+        if is_bidi_format_char(ch) {
             continue;
         }
-        if ch.is_whitespace() {
+        // Collapse CR/LF/TAB and non-control Unicode whitespace BEFORE `is_control()` so line
+        // breaks and tabs separate tokens while C0/C1 controls like `\x0B`/`\x0C`/`\u{0085}` are
+        // stripped cleanly.
+        if matches!(ch, '\r' | '\n' | '\t') || (!ch.is_control() && ch.is_whitespace()) {
             if !prev_ws && count < max_chars {
                 out.push(' ');
                 count += 1;
                 prev_ws = true;
             }
+            continue;
+        }
+        if ch.is_control() {
             continue;
         }
         if count >= max_chars {

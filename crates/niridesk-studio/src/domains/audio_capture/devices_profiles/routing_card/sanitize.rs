@@ -45,15 +45,18 @@ pub(super) fn clamp_level_percent(raw: f64, max_percent: u16) -> u16 {
     raw.round().clamp(0.0, f64::from(max_percent)) as u16
 }
 
-/// Returns `true` for Unicode Bidi overrides, isolates, and marks that can spoof visual text
-/// ordering inside GTK labels, tooltips, or accessible names.
+/// Returns `true` for Unicode Bidi overrides, isolates, marks, and invisible format controls that
+/// bypass `char::is_control()` and can spoof visual text ordering inside GTK labels, tooltips, or
+/// accessible names.
 const fn is_bidi_format_char(c: char) -> bool {
     matches!(
         c,
-        '\u{202A}'..='\u{202E}'
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
             | '\u{2066}'..='\u{2069}'
-            | '\u{200E}'..='\u{200F}'
-            | '\u{061C}'
+            | '\u{FEFF}'
     )
 }
 
@@ -61,8 +64,9 @@ const fn is_bidi_format_char(c: char) -> bool {
 ///
 /// - Collapses `\r`, `\n`, `\t`, and non-control whitespace runs to a single ASCII space
 ///   **before** checking `is_control()`.
-/// - Strips Unicode Bidi format controls (`U+202A..=U+202E`, `U+2066..=U+2069`,
-///   `U+200E..=U+200F`, `U+061C`) and remaining C0/C1 control characters.
+/// - Strips Unicode Bidi/invisible format controls (`U+061C`, `U+200B..=U+200F`,
+///   `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`, `U+FEFF`) and remaining C0/C1 control
+///   characters.
 /// - Trims leading/trailing ASCII spaces and truncates to at most `max_chars` scalar values
 ///   ending with `'…'`, trimming any trailing space immediately before `'…'`.
 pub(super) fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
