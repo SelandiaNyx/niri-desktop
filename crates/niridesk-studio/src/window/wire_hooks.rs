@@ -11,6 +11,7 @@ use niridesk_ipc::{DaemonRequest, DaemonResponse, IpcClient, StudioTab, UiLocale
 
 use super::nav_history::{CloseJumpFn, format_ipc_status_line, format_niri_version_badge};
 use super::rebuild_ui::build_domain_page;
+use super::window_build::sanitize_niri_version_input;
 use crate::domains::DomainCoordinator;
 use crate::i18n_helpers::localize_gtk_stock_chrome;
 use crate::runtime::{StudioInitialData, StudioRuntime};
@@ -34,67 +35,6 @@ pub(super) struct WireHooksCtx<'a> {
     pub(super) footer_ipc_val: &'a gtk4::Label,
     pub(super) hdr_mode_btn: &'a gtk4::Button,
     pub(super) hdr_loc_btn: &'a gtk4::Button,
-}
-
-const MAX_NIRI_VERSION_CHARS: usize = 64;
-
-/// Returns `true` for the canonical 17 Unicode Bidi override/isolate/mark and zero-width
-/// format characters that can reorder or conceal glyphs in single-line GTK labels.
-fn is_bidi_or_invisible_format(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
-/// Normalize external `niri --version` output before badge formatting: collapse whitespace
-/// (including `\r`, `\n`, `\t`, NBSP) to single ASCII `' '` *before* stripping control and
-/// Bidi/zero-width format characters, bounded to `MAX_NIRI_VERSION_CHARS`.
-fn sanitize_niri_version_badge_input(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len().min(MAX_NIRI_VERSION_CHARS.saturating_mul(4)));
-    let mut out_len = 0_usize;
-    let mut pending_space = false;
-    let mut truncated = false;
-
-    for ch in raw.chars() {
-        if ch.is_whitespace() {
-            if !out.is_empty() {
-                pending_space = true;
-            }
-            continue;
-        }
-        if ch.is_control() || is_bidi_or_invisible_format(ch) {
-            continue;
-        }
-        let need = usize::from(pending_space) + 1;
-        if out_len.saturating_add(need) > MAX_NIRI_VERSION_CHARS {
-            truncated = true;
-            break;
-        }
-        if pending_space {
-            out.push(' ');
-            out_len += 1;
-            pending_space = false;
-        }
-        out.push(ch);
-        out_len += 1;
-    }
-
-    if truncated {
-        while out_len >= MAX_NIRI_VERSION_CHARS && out.pop().is_some() {
-            out_len -= 1;
-        }
-        while out.ends_with(' ') {
-            out.pop();
-        }
-        out.push('…');
-    }
-    out
 }
 
 pub(super) struct WiredHooks {
@@ -276,7 +216,7 @@ pub(super) fn wire_studio_hooks(ctx: WireHooksCtx<'_>) -> WiredHooks {
                 let clean_ver = data_snap
                     .niri_version
                     .as_deref()
-                    .map(sanitize_niri_version_badge_input);
+                    .map(sanitize_niri_version_input);
                 nb.set_text(&format_niri_version_badge(clean_ver.as_deref(), loc));
             }
             if let Some(dot) = footer_ipc_dot_h.upgrade() {

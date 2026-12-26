@@ -16,7 +16,8 @@
 //! - `text_metrics`: UTF-8/UTF-16 text metrics (`wc`), sanitized ASCII ROT13 cipher (`rot13`), and bidirectional `u128` ms duration converter (`dur`).
 //! - `encoding_tools`: RFC 4648 Base32 (`b32`), offline JSON validator/minifier with iterative depth cap (`json`), and canonical bidirectional Roman numeral converter (`roman`).
 //! - `math_bit_tools`: Euclidean GCD & checked `u128` LCM (`gcd`), bounded deterministic primality test & factorization (`prime`), and non-echoing Shannon entropy analyzer (`entropy`).
-//! - `tests`, `tests_v5`, `tests_v6`, `tests_v7`, `tests_v8`, `tests_v9`, `tests_v10`, `tests_v11`, `tests_v12`, `tests_v13`, & `tests_v14`: Unit tests covering century leap cron, Bidi labels, `errno` aliases, ports, aspects, `vercmp`, exit codes, `OnCalendar=`, v6 engineering calculators, v7 MIME/ASCII/SemVer tools, v8 MAC/JWT/HTML tools, v9 IP/bits/hex tools, v10 SHA-512/CRC-32/case tools, v11 slug/glob/IEEE-754 tools, v12 `wc`/`rot13`/`dur` tools, v13 `b32`/`json`/`roman` tools, and v14 `gcd`/`prime`/`entropy` tools.
+//! - `web_text_tools`: Exact Unicode-scalar Levenshtein distance (`lev`), bidirectional ITU-R M.1677 Morse code (`morse`), and offline RFC 3986 URL decomposer with password redaction (`url`).
+//! - `tests`, `tests_v5`, `tests_v6`, `tests_v7`, `tests_v8`, `tests_v9`, `tests_v10`, `tests_v11`, `tests_v12`, `tests_v13`, `tests_v14`, & `tests_v15`: Unit tests covering century leap cron, Bidi labels, `errno` aliases, ports, aspects, `vercmp`, exit codes, `OnCalendar=`, v6 engineering calculators, v7 MIME/ASCII/SemVer tools, v8 MAC/JWT/HTML tools, v9 IP/bits/hex tools, v10 SHA-512/CRC-32/case tools, v11 slug/glob/IEEE-754 tools, v12 `wc`/`rot13`/`dur` tools, v13 `b32`/`json`/`roman` tools, v14 `gcd`/`prime`/`entropy` tools, and v15 `lev`/`morse`/`url` tools.
 //!
 //! - **Explicitly does NOT own**: Core crypto/encoding/CIDR tools (`core_tools.rs`) or launcher UI.
 
@@ -35,6 +36,7 @@ mod systemd_tools;
 mod tables;
 mod text_metrics;
 mod unicode_utf8;
+mod web_text_tools;
 
 #[cfg(test)]
 mod tests;
@@ -58,6 +60,8 @@ mod tests_v12;
 mod tests_v13;
 #[cfg(test)]
 mod tests_v14;
+#[cfg(test)]
+mod tests_v15;
 
 pub(super) use arch_vercmp::eval_arch_vercmp;
 pub(super) use cron::eval_cron;
@@ -76,3 +80,4 @@ pub(super) use systemd_tools::{eval_exit_status, eval_oncalendar};
 pub(super) use tables::{eval_http_status, eval_linux_errno, eval_linux_signal};
 pub(super) use text_metrics::{eval_dur, eval_rot13, eval_wc};
 pub(super) use unicode_utf8::{eval_unicode_char, eval_utf8_bytes};
+pub(super) use web_text_tools::{eval_lev, eval_morse, eval_url};

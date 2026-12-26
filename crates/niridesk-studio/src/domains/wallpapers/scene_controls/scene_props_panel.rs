@@ -28,6 +28,49 @@ use crate::runtime::StudioRuntime;
 
 pub(super) type ScenePropsRebuilder = Rc<dyn Fn(Option<(&WallpaperItem, &str)>, bool)>;
 
+const WORKSHOP_LABEL_MAX_CHARS: usize = 128;
+const WORKSHOP_TIP_MAX_CHARS: usize = 160;
+
+/// Returns `true` for the canonical 17 Unicode Bidi, zero-width, and BOM format characters.
+const fn is_bidi_format_char(c: char) -> bool {
+    matches!(c, '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+}
+
+/// Collapses whitespace before stripping C0/C1 controls and the 17 Bidi/invisible format chars,
+/// bounding length to `max_chars` Unicode scalars with a trailing `'…'` (no space before `'…'`).
+fn sanitize_workshop_text(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
+    let (mut n, mut pending_space, mut truncated) = (0usize, false, false);
+    for c in raw.chars() {
+        if matches!(c, '\r' | '\n' | '\t') || (!c.is_control() && c.is_whitespace()) {
+            if n > 0 { pending_space = true; }
+        } else if !is_bidi_format_char(c) && !c.is_control() {
+            if n + 1 + usize::from(pending_space) > max_chars { truncated = true; break; }
+            if pending_space { out.push(' '); n += 1; pending_space = false; }
+            out.push(c);
+            n += 1;
+        }
+    }
+    if !truncated { return out; }
+    let keep = max_chars.saturating_sub(1);
+    while n > keep && out.pop().is_some() { n -= 1; }
+    while out.ends_with(' ') { out.pop(); }
+    out.push('…');
+    out
+}
+
+fn append_hint(box_w: &gtk4::Box, text: &str) {
+    let hint = gtk4::Label::new(Some(text));
+    hint.add_css_class("nd-caption");
+    hint.set_halign(gtk4::Align::Start);
+    hint.set_wrap(true);
+    hint.set_xalign(0.0);
+    box_w.append(&hint);
+}
+
 pub(super) struct ScenePropsPanelCtx {
     pub(super) runtime: StudioRuntime,
     pub(super) coord: DomainCoordinator,
@@ -72,37 +115,19 @@ pub(super) fn build_scene_props_rebuilder(ctx: ScenePropsPanelCtx) -> SceneProps
         let Some((item, display_title)) = selected else {
             if let Some(b) = badge_weak.upgrade() { b.set_visible(false); }
             if let Some(r) = reset_weak.upgrade() { r.set_visible(false); }
-            let hint = gtk4::Label::new(Some(tr(
-                loc,
-                "请在“壁纸画廊”子页面中选择一张动态场景壁纸以查看和调节属性。",
-                "Select a dynamic scene wallpaper in the Gallery sub-tab to inspect and adjust properties.",
-            )));
-            hint.add_css_class("nd-caption");
-            hint.set_halign(gtk4::Align::Start);
-            hint.set_wrap(true);
-            hint.set_xalign(0.0);
-            box_w.append(&hint);
+            append_hint(&box_w, tr(loc, "请在“壁纸画廊”子页面中选择一张动态场景壁纸以查看和调节属性。", "Select a dynamic scene wallpaper in the Gallery sub-tab to inspect and adjust properties."));
             return;
         };
 
         if !matches!(item.kind, WallpaperKind::Scene | WallpaperKind::Web) {
             if let Some(b) = badge_weak.upgrade() { b.set_visible(false); }
             if let Some(r) = reset_weak.upgrade() { r.set_visible(false); }
-            let hint = gtk4::Label::new(Some(tr(
-                loc,
-                "当前选中的是静态图片或视频壁纸；选中任意动态场景后，将在此显示 X-Ray、差分、眼动与滑块等专属属性。",
-                "Selected item is a static image or video; pick any dynamic scene to adjust X-Ray, variants, eye tracking, and sliders.",
-            )));
-            hint.add_css_class("nd-caption");
-            hint.set_halign(gtk4::Align::Start);
-            hint.set_wrap(true);
-            hint.set_xalign(0.0);
-            box_w.append(&hint);
+            append_hint(&box_w, tr(loc, "当前选中的是静态图片或视频壁纸；选中任意动态场景后，将在此显示 X-Ray、差分、眼动与滑块等专属属性。", "Selected item is a static image or video; pick any dynamic scene to adjust X-Ray, variants, eye tracking, and sliders."));
             return;
         }
 
         if let Some(b) = badge_weak.upgrade() {
-            b.set_text(display_title);
+            b.set_text(&sanitize_workshop_text(display_title, WORKSHOP_LABEL_MAX_CHARS));
             b.set_visible(true);
         }
         let proj_dir = item
@@ -137,16 +162,7 @@ pub(super) fn build_scene_props_rebuilder(ctx: ScenePropsPanelCtx) -> SceneProps
                 }
                 if defs.is_empty() {
                     if let Some(r) = reset_cb.upgrade() { r.set_visible(false); }
-                    let hint = gtk4::Label::new(Some(tr(
-                        loc,
-                        "此动态场景未声明额外自定义属性（仍支持上方的底部交互层、鼠标、视差与粒子开关）。",
-                        "This scene declares no extra custom properties (layer, mouse, parallax, and particle toggles above still apply).",
-                    )));
-                    hint.add_css_class("nd-caption");
-                    hint.set_halign(gtk4::Align::Start);
-                    hint.set_wrap(true);
-                    hint.set_xalign(0.0);
-                    box_w.append(&hint);
+                    append_hint(&box_w, tr(loc, "此动态场景未声明额外自定义属性（仍支持上方的底部交互层、鼠标、视差与粒子开关）。", "This scene declares no extra custom properties (layer, mouse, parallax, and particle toggles above still apply)."));
                     return;
                 }
 
@@ -166,7 +182,7 @@ pub(super) fn build_scene_props_rebuilder(ctx: ScenePropsPanelCtx) -> SceneProps
                     let label_text: String = if is_scheme {
                         tr(loc, "配色方案", "Scheme Color").to_string()
                     } else {
-                        def.label.clone()
+                        sanitize_workshop_text(&def.label, WORKSHOP_LABEL_MAX_CHARS)
                     };
 
                     let (widget, span_full) = match def.kind {
@@ -279,9 +295,11 @@ pub(super) fn build_scene_props_rebuilder(ctx: ScenePropsPanelCtx) -> SceneProps
                             let mut strong_btns = Vec::with_capacity(options.len());
                             let mut weak_btns = Vec::with_capacity(options.len());
                             for opt in options {
-                                let b = make_pill_button(&opt.label, opt.value == cur);
+                                let opt_lbl = sanitize_workshop_text(&opt.label, WORKSHOP_LABEL_MAX_CHARS);
+                                let opt_tip = sanitize_workshop_text(&opt.value, WORKSHOP_TIP_MAX_CHARS);
+                                let b = make_pill_button(&opt_lbl, opt.value == cur);
                                 b.add_css_class("nd-user-content");
-                                b.set_tooltip_text(Some(&opt.value));
+                                b.set_tooltip_text((!opt_tip.is_empty()).then_some(opt_tip.as_str()));
                                 flow_opts.insert(&b, -1);
                                 weak_btns.push((opt.value.clone(), b.downgrade()));
                                 strong_btns.push((opt.value, b));
@@ -394,17 +412,13 @@ pub(super) fn build_scene_props_rebuilder(ctx: ScenePropsPanelCtx) -> SceneProps
                                     sync_c(0);
                                 })
                             };
-                            {
-                                let c = Rc::clone(&commit_color);
-                                apply_btn.connect_clicked(move |_| c());
-                            }
-                            {
-                                let c = Rc::clone(&commit_color);
-                                let apply_act = apply_btn.downgrade();
-                                entry.connect_activate(move |_| {
-                                    if apply_act.upgrade().is_some_and(|b| b.is_sensitive()) { c(); }
-                                });
-                            }
+                            let c = Rc::clone(&commit_color);
+                            apply_btn.connect_clicked(move |_| c());
+                            let c = Rc::clone(&commit_color);
+                            let apply_act = apply_btn.downgrade();
+                            entry.connect_activate(move |_| {
+                                if apply_act.upgrade().is_some_and(|b| b.is_sensitive()) { c(); }
+                            });
 
                             card.append(&swatch);
                             card.append(&lbl);
@@ -439,14 +453,10 @@ pub(super) fn build_scene_props_rebuilder(ctx: ScenePropsPanelCtx) -> SceneProps
                                     sync_c(0);
                                 })
                             };
-                            {
-                                let c = Rc::clone(&commit_txt);
-                                apply_btn.connect_clicked(move |_| c());
-                            }
-                            {
-                                let c = Rc::clone(&commit_txt);
-                                entry.connect_activate(move |_| c());
-                            }
+                            let c = Rc::clone(&commit_txt);
+                            apply_btn.connect_clicked(move |_| c());
+                            let c = Rc::clone(&commit_txt);
+                            entry.connect_activate(move |_| c());
                             card.append(&lbl);
                             card.append(&entry);
                             card.append(&apply_btn);
@@ -455,19 +465,13 @@ pub(super) fn build_scene_props_rebuilder(ctx: ScenePropsPanelCtx) -> SceneProps
                     };
 
                     if span_full {
-                        if col_idx > 0 {
-                            row_idx += 1;
-                            col_idx = 0;
-                        }
+                        if col_idx > 0 { row_idx += 1; col_idx = 0; }
                         grid.attach(&widget, 0, row_idx, 2, 1);
                         row_idx += 1;
                     } else {
                         grid.attach(&widget, col_idx, row_idx, 1, 1);
                         col_idx += 1;
-                        if col_idx >= 2 {
-                            col_idx = 0;
-                            row_idx += 1;
-                        }
+                        if col_idx >= 2 { col_idx = 0; row_idx += 1; }
                     }
                 }
                 box_w.append(&grid);

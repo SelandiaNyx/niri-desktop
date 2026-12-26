@@ -21,6 +21,100 @@ use niridesk_sys::{
 use crate::domains::DomainCoordinator;
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
+/// Maximum scalar count (including trailing `'…'`) for sanitized status/toast paths.
+const MAX_STATUS_PATH_CHARS: usize = 240;
+
+/// Maximum scalar count (including trailing `'…'`) for sanitized status/toast error strings.
+const MAX_STATUS_ERROR_CHARS: usize = 240;
+
+/// Returns `true` for the canonical 17 Unicode Bidi/zero-width format characters that can
+/// reorder or conceal glyphs inside single-line GTK labels and toasts.
+const fn is_bidi_or_invisible_format(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Sanitize untrusted external paths or error strings for single-line GTK status labels:
+/// collapse whitespace first (so `\r`/`\n`/`\t` never fuse adjacent tokens), then drop remaining
+/// control chars and canonical 17-char Bidi/zero-width markers, capping length with `'…'`.
+fn sanitize_status_text(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
+    let mut out_len = 0_usize;
+    let mut pending_space = false;
+    let mut truncated = false;
+
+    for ch in raw.chars() {
+        // Collapse whitespace (including \r, \n, \t, NBSP, etc.) BEFORE is_control() so
+        // line breaks and tabs separate tokens cleanly instead of concatenating them.
+        if ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if ch.is_control() || is_bidi_or_invisible_format(ch) {
+            continue;
+        }
+        let need = usize::from(pending_space) + 1;
+        if out_len.saturating_add(need) > max_chars {
+            truncated = true;
+            break;
+        }
+        if pending_space {
+            out.push(' ');
+            out_len += 1;
+            pending_space = false;
+        }
+        out.push(ch);
+        out_len += 1;
+    }
+
+    if truncated {
+        while out_len >= max_chars && out.pop().is_some() {
+            out_len -= 1;
+        }
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        out.push('…');
+    }
+    out
+}
+
+fn format_greeter_synced_msg(target: &Path, loc: UiLocale) -> String {
+    let raw = target.to_string_lossy();
+    let safe_target = sanitize_status_text(&raw, MAX_STATUS_PATH_CHARS);
+    let shown = if safe_target.is_empty() {
+        "—"
+    } else {
+        safe_target.as_str()
+    };
+    match loc {
+        UiLocale::ZhCn => format!("已成功将壁纸同步至 {shown}"),
+        UiLocale::EnUs => format!("Synced greeter wallpaper to {shown}"),
+    }
+}
+
+fn format_greeter_sync_failed_msg(err: &str, loc: UiLocale) -> String {
+    let safe_err = sanitize_status_text(err, MAX_STATUS_ERROR_CHARS);
+    match (loc, safe_err.is_empty()) {
+        (UiLocale::ZhCn, true) => "同步登录壁纸失败：未知错误".to_string(),
+        (UiLocale::ZhCn, false) => format!("同步登录壁纸失败：{safe_err}"),
+        (UiLocale::EnUs, true) => "Failed syncing greeter wallpaper: unknown error".to_string(),
+        (UiLocale::EnUs, false) => format!("Failed syncing greeter wallpaper: {safe_err}"),
+    }
+}
+
 fn is_supported_greeter_image_file(path: &Path) -> bool {
     if !path.is_file() {
         return false;
@@ -179,15 +273,7 @@ pub(super) fn wire_greeter_wallpaper_sync(
                     match res {
                         Ok(target) => {
                             st_done.remove_css_class("error");
-                            let target_str = target.display();
-                            let msg = match loc {
-                                UiLocale::ZhCn => {
-                                    format!("已成功将壁纸同步至 {target_str}")
-                                }
-                                UiLocale::EnUs => {
-                                    format!("Synced greeter wallpaper to {target_str}")
-                                }
-                            };
+                            let msg = format_greeter_synced_msg(&target, loc);
                             st_done.set_text(&msg);
                             coord_done.toast(&msg);
                         }
@@ -203,10 +289,7 @@ pub(super) fn wire_greeter_wallpaper_sync(
                         }
                         Err((false, err)) => {
                             st_done.add_css_class("error");
-                            let msg = match loc {
-                                UiLocale::ZhCn => format!("同步登录壁纸失败：{err}"),
-                                UiLocale::EnUs => format!("Failed syncing greeter wallpaper: {err}"),
-                            };
+                            let msg = format_greeter_sync_failed_msg(&err, loc);
                             st_done.set_text(&msg);
                             coord_done.toast(&msg);
                         }
@@ -308,5 +391,47 @@ pub(super) fn wire_greeter_wallpaper_sync(
                 }
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use niridesk_design::validate_single_language_copy;
+
+    use super::*;
+
+    const BIDI_ALL_17: &str = "\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}";
+
+    #[test]
+    fn sanitize_status_text_strips_17_bidi_and_collapses_whitespace_first() {
+        let hostile = format!("  /var/lib/{BIDI_ALL_17}greetd\r\n\t\u{00A0}\u{3000}wall\x07\x1b.png  ");
+        assert_eq!(sanitize_status_text(&hostile, 80), "/var/lib/greetd wall.png");
+        assert_eq!(sanitize_status_text(&format!("\r\n\t{BIDI_ALL_17}\x00\x7f"), 80), "");
+        assert_eq!(sanitize_status_text("abcdef", 0), "");
+        assert_eq!(sanitize_status_text("abcdef", 1), "…");
+        assert_eq!(sanitize_status_text("ab cdef", 4), "ab…");
+        assert_eq!(sanitize_status_text("abcdef", 4), "abc…");
+    }
+
+    #[test]
+    fn greeter_status_formatters_sanitize_paths_errors_and_fallbacks() {
+        let hostile_path = Path::new("/var/cache/wp\n\u{202E}evil\x1b.jpg");
+        assert_eq!(
+            format_greeter_synced_msg(hostile_path, UiLocale::EnUs),
+            "Synced greeter wallpaper to /var/cache/wp evil.jpg"
+        );
+        assert_eq!(
+            format_greeter_synced_msg(Path::new("\u{202E}\r\n\x07"), UiLocale::ZhCn),
+            "已成功将壁纸同步至 —"
+        );
+        let hostile_err = format!("denied\t{BIDI_ALL_17}\r\n\x1breason");
+        assert_eq!(
+            format_greeter_sync_failed_msg(&hostile_err, UiLocale::ZhCn),
+            "同步登录壁纸失败：denied reason"
+        );
+        for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+            let empty_err = format_greeter_sync_failed_msg(&format!("\n{BIDI_ALL_17}\x00"), loc);
+            assert_eq!(validate_single_language_copy(loc, &empty_err), Ok(()));
+        }
     }
 }

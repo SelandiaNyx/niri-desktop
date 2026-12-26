@@ -55,7 +55,7 @@ NiriDesk/
 │   │   └── src/
 │   │       ├── system_ops/       # 模块化 7 子模块：kdl_and_prefs / notification_rules / gaming_and_affinity / storage_and_packages / config_manager (含 5 项隔离 drop-in) / health_audit (深化 Layer 6/7) / keyring_audit (6 态密钥环解锁诊断与独立 PAM 自动解锁修复)
 │   │       ├── wallpaper_engine/ # 模块化 9 核心单元 + tests/*：mod / state/ / scanner/ / scene_props / policies / shuffle_bag / stage_client/ / wallpaperd_client / controller
-│   │       ├── apps_and_store/   # 模块化（44 非测试 / 60 总 `.rs`）：desktop_scanner / frecency_rank / launch_spec / omniray_colors / omniray_dev/ (v14: ppi/mask/freq/base/mime/ascii/semver/mac/jwt/html/ip/bits/hex/sha512/crc32/case/slug/glob/ieee/wc/rot13/dur/b32/json/roman/gcd/prime/entropy) / omniray_eval / omniray_emoji / omniray_snippets / state_store / tests/*
+│   │       ├── apps_and_store/   # 模块化（45 非测试 / 62 总 `.rs`）：desktop_scanner / frecency_rank / launch_spec / omniray_colors / omniray_dev/ (v15: ppi/mask/freq/base/mime/ascii/semver/mac/jwt/html/ip/bits/hex/sha512/crc32/case/slug/glob/ieee/wc/rot13/dur/b32/json/roman/gcd/prime/entropy/lev/morse/url) / omniray_eval / omniray_emoji / omniray_snippets / state_store / tests/*
 │   │       ├── app_store_and_netsec/ # 模块化 6 子模块：catalog_store (77 款精选原名商店) / repo_upgrade / firewall_ports / account_greeter / mod / tests
 │   │       ├── os_convergence/   # All-in-One OS 底层收敛：snapper_coredump / users_biometrics_locale / firmware_usb_trust / media_privacy / cups_printers / wakeup_sources / accessibility / power_endurance / rail_layout/ / oobe
 │   │       ├── passkey/          # 纯 Rust WebAuthn / FIDO2 CTAP 2.1 通行密钥金库与 SO_PEERCRED SSH_AUTH_SOCK 代理（零浏览器登录态触碰）

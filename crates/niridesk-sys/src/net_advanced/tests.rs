@@ -397,3 +397,50 @@ wg0\tBAD\u{202E}PEER\tPSK\t203.0.113.2:51820\t10.0.0.1/32\t0\t1\t2\toff
     assert_eq!(wg[0].peers[0].endpoint, None);
     assert_eq!(wg[0].peers[0].allowed_ips, vec!["10.0.0.0/24"]);
 }
+
+#[test]
+fn rejects_symlinked_proxy_dropin_on_read() {
+    let tmp = unique_tmp_dir("proxy-symlink");
+    let env_dir = tmp.join("environment.d");
+    fs::create_dir_all(&env_dir).unwrap();
+
+    let real_target = env_dir.join("real-proxy.conf");
+    let link_path = env_dir.join("60-niridesk-proxy.conf");
+    let cfg = SystemProxyConfig {
+        enabled: true,
+        http_proxy: "http://127.0.0.1:7890".into(),
+        https_proxy: String::new(),
+        all_proxy: String::new(),
+        no_proxy: "localhost,127.0.0.1".into(),
+    };
+    apply_system_proxy_config_at(&real_target, &cfg).unwrap();
+    let regular = probe_system_proxy_config_at(&real_target);
+
+    std::os::unix::fs::symlink(&real_target, &link_path).unwrap();
+    let via_link = probe_system_proxy_config_at(&link_path);
+    let write_rejected = apply_system_proxy_config_at(&link_path, &cfg).is_err();
+    let remove_rejected = apply_system_proxy_config_at(
+        &link_path,
+        &SystemProxyConfig {
+            enabled: false,
+            ..cfg
+        },
+    )
+    .is_err();
+    let target_intact = fs::read_to_string(&real_target)
+        .unwrap()
+        .contains("HTTP_PROXY=http://127.0.0.1:7890\n");
+
+    let _ = fs::remove_dir_all(&tmp);
+
+    assert!(regular.enabled);
+    assert_eq!(regular.http_proxy, "http://127.0.0.1:7890");
+    assert!(!via_link.enabled);
+    assert!(via_link.http_proxy.is_empty());
+    assert!(via_link.https_proxy.is_empty());
+    assert!(via_link.all_proxy.is_empty());
+    assert_eq!(via_link.no_proxy, "localhost,127.0.0.1,::1");
+    assert!(write_rejected);
+    assert!(remove_rejected);
+    assert!(target_intact);
+}

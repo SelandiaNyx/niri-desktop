@@ -70,10 +70,13 @@ pub(super) fn wire_overamp_switch(
         let sock = rt.socket_path.clone();
         rt.tokio_rt.spawn(async move {
             let _guard = write_lock.lock().await;
-            let app_path = niridesk_sys::AppearanceConfigFile::default_path();
-            let mut app_cfg = niridesk_sys::AppearanceConfigFile::load_from(&app_path);
-            app_cfg.audio_overamp = enabled;
-            let _ = app_cfg.save_to(&app_path);
+            let _ = tokio::task::spawn_blocking(move || {
+                let app_path = niridesk_sys::AppearanceConfigFile::default_path();
+                let mut app_cfg = niridesk_sys::AppearanceConfigFile::load_from(&app_path);
+                app_cfg.audio_overamp = enabled;
+                let _ = app_cfg.save_to(&app_path);
+            })
+            .await;
             let _ = tokio::time::timeout(
                 Duration::from_millis(500),
                 niridesk_ipc::IpcClient::send_oneshot(

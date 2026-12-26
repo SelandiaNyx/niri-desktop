@@ -165,7 +165,7 @@ pub(super) fn render_usb_section(lb: &gtk4::Box, matched_usb: &[&UsbDeviceNode],
         }
 
         if let Some(ref spd) = usb.speed_mbps {
-            let speed_val = spd.parse::<f64>().unwrap_or(0.0);
+            let speed_val = spd.parse::<f64>().ok().filter(|v| v.is_finite()).unwrap_or(0.0);
             let kind = if speed_val >= 5000.0 {
                 BadgeKind::Accent
             } else if speed_val >= 480.0 {

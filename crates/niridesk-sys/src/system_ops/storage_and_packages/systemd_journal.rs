@@ -272,9 +272,9 @@ pub struct JournalLogEntry {
     pub message: String,
 }
 
-/// Strip ANSI CSI/OSC/ESC terminal color sequences and stray non-printable C0/DEL control bytes
-/// from a journald message so GTK4 `TextView` renders clean human-readable log lines without
-/// hex tofu boxes (`\x1b`) or dangling `[0m` / `[33m` fragments.
+/// Strip ANSI CSI/OSC/ESC terminal color sequences, stray non-printable C0/DEL/C1 control bytes,
+/// and the canonical 17 Unicode Bidi/BOM/ZWSP format characters from a journald message while
+/// preserving valid UTF-8 text, tabs, and newlines so GTK4 `TextView` renders clean log lines.
 pub fn sanitize_journal_message(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut cleaned = Vec::with_capacity(bytes.len());
@@ -453,4 +453,22 @@ pub async fn query_journalctl_logs(
     .map_err(|err| map_bounded_err(err, || "journalctl timed out".into()))?;
     let text = String::from_utf8_lossy(&out.stdout);
     Ok(parse_journalctl_json_lines(&text, &filter.keyword))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_journal_message;
+
+    #[test]
+    fn sanitize_journal_message_strips_all_17_bidi_and_preserves_utf8_and_newlines() {
+        let bidi_all = "\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}";
+        let raw = format!("日志{bidi_all}第一行\t🚀\r\n\u{FEFF}line2\u{202E}!\u{0085}");
+        let clean = sanitize_journal_message(&raw);
+        assert_eq!(clean, "日志第一行\t🚀\nline2!");
+        for ch in bidi_all.chars() {
+            assert!(!clean.contains(ch));
+        }
+        assert!(clean.contains('\n'));
+        assert!(clean.contains('\t'));
+    }
 }

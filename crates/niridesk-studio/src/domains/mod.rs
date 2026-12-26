@@ -13,6 +13,7 @@ pub mod network_remote;
 pub mod notifications_keybinds;
 pub mod packages_security;
 pub mod performance_gaming;
+pub mod sanitize;
 pub mod storage_services;
 pub mod wallpapers;
 

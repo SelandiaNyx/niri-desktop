@@ -79,7 +79,7 @@ package() {
     niridesk-greeter \
     niridesk-capture \
     niridesk-rgb; do
-    install -Dm0755 "${root}/bin/${bin}" "${pkgdir}/usr/bin/${bin}"
+    install -Dm0755 -- "${root}/bin/${bin}" "${pkgdir}/usr/bin/${bin}"
   done
 
   # Native shell completions for niridesk-ctl (prefer pre-bundled tarball files, else generate)
@@ -101,22 +101,22 @@ package() {
     fi
   done
 
-  install -Dm0644 "${root}/lib/systemd/user/niridesk-shell.service" \
+  install -Dm0644 -- "${root}/lib/systemd/user/niridesk-shell.service" \
     "${pkgdir}/usr/lib/systemd/user/niridesk-shell.service"
-  install -Dm0644 "${root}/lib/systemd/user/niridesk-niri.target" \
+  install -Dm0644 -- "${root}/lib/systemd/user/niridesk-niri.target" \
     "${pkgdir}/usr/lib/systemd/user/niridesk-niri.target"
-  install -Dm0644 "${root}/lib/systemd/user/niri.service.d/10-gpu-render-guard.conf" \
+  install -Dm0644 -- "${root}/lib/systemd/user/niri.service.d/10-gpu-render-guard.conf" \
     "${pkgdir}/usr/lib/systemd/user/niri.service.d/10-gpu-render-guard.conf"
-  install -Dm0644 "${root}/lib/udev/rules.d/65-niridesk-rgb.rules" \
+  install -Dm0644 -- "${root}/lib/udev/rules.d/65-niridesk-rgb.rules" \
     "${pkgdir}/usr/lib/udev/rules.d/65-niridesk-rgb.rules"
-  install -Dm0644 "${root}/lib/tmpfiles.d/99-niridesk-thp-madvise.conf" \
+  install -Dm0644 -- "${root}/lib/tmpfiles.d/99-niridesk-thp-madvise.conf" \
     "${pkgdir}/usr/lib/tmpfiles.d/99-niridesk-thp-madvise.conf"
 
-  install -dm0755 "${pkgdir}/usr/share/niridesk"
-  cp -a "${root}/share/niridesk/." "${pkgdir}/usr/share/niridesk/"
+  install -dm0755 -- "${pkgdir}/usr/share/niridesk"
+  cp -a --no-preserve=ownership -- "${root}/share/niridesk/." "${pkgdir}/usr/share/niridesk/"
 
   if [[ -f "${root}/share/licenses/niridesk/LICENSE" ]]; then
-    install -Dm0644 "${root}/share/licenses/niridesk/LICENSE" \
+    install -Dm0644 -- "${root}/share/licenses/niridesk/LICENSE" \
       "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
   fi
 }

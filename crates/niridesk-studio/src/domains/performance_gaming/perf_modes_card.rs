@@ -239,21 +239,25 @@ pub(super) fn build_perf_modes_card(
                 &rt,
                 async move {
                     let _guard = lock.lock().await;
-                    // Read-modify-write from disk so Domain 2 wallpaper gaming flags are never clobbered.
-                    let perf_path = state_root_dir().join("performance.json");
-                    let mut disk_cfg = niridesk_sys::load_user_desktop_state().performance;
-                    if let Some(m) = mode_opt {
-                        disk_cfg.mode = m.as_slug().to_string();
-                        if m != PerfMode::Gaming {
-                            disk_cfg.work_mode = m.as_slug().to_string();
+                    let disk_err = tokio::task::spawn_blocking(move || {
+                        // Read-modify-write from disk so Domain 2 wallpaper gaming flags are never clobbered.
+                        let perf_path = state_root_dir().join("performance.json");
+                        let mut disk_cfg = niridesk_sys::load_user_desktop_state().performance;
+                        if let Some(m) = mode_opt {
+                            disk_cfg.mode = m.as_slug().to_string();
+                            if m != PerfMode::Gaming {
+                                disk_cfg.work_mode = m.as_slug().to_string();
+                            }
                         }
-                    }
-                    if let Some(a) = auto_opt {
-                        disk_cfg.auto_dynamic = a;
-                    }
-                    let disk_err = write_json_atomic(&perf_path, &disk_cfg)
-                        .err()
-                        .map(|e| e.to_string());
+                        if let Some(a) = auto_opt {
+                            disk_cfg.auto_dynamic = a;
+                        }
+                        write_json_atomic(&perf_path, &disk_cfg)
+                            .err()
+                            .map(|e| e.to_string())
+                    })
+                    .await
+                    .unwrap_or_else(|e| Some(e.to_string()));
 
                     let daemon_fallback = if let Some(target_mode) = mode_opt {
                         let ipc_ok = tokio::time::timeout(

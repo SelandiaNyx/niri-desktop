@@ -9,9 +9,19 @@ has_action=false
 explicit_packages=false
 skip_packages=false
 is_uninstall=false
+in_bootstrap=false
 
 for arg in "$@"; do
+    if "${in_bootstrap}"; then
+        forward_args+=("${arg}")
+        continue
+    fi
     case "${arg}" in
+        bootstrap)
+            has_action=true
+            in_bootstrap=true
+            forward_args+=("${arg}")
+            ;;
         --packages)
             explicit_packages=true
             ;;
@@ -24,7 +34,7 @@ for arg in "$@"; do
             has_action=true
             forward_args+=("uninstall")
             ;;
-        install|build|update|repair|uninstall|status|check|print-sudo-cleanup|clean-cache)
+        install|build|update|repair|uninstall|status|doctor|check|print-sudo-cleanup|print-cutover|clean-cache)
             has_action=true
             [[ "${arg}" != "uninstall" ]] || is_uninstall=true
             forward_args+=("${arg}")
@@ -48,4 +58,4 @@ if ! "${has_action}"; then
     forward_args=("install" "${forward_args[@]}")
 fi
 
-exec "${root}/control.sh" "${forward_args[@]}"
+exec -- "${root}/control.sh" "${forward_args[@]}"

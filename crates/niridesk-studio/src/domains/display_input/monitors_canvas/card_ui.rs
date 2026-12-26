@@ -144,10 +144,14 @@ pub(in crate::domains::display_input) fn build_monitors_canvas_card(
         .iter()
         .map(|m| m.raw.name.clone())
         .collect();
+    let has_monitor = !out_labels.is_empty();
     let out_refs: Vec<&str> = out_labels.iter().map(String::as_str).collect();
     let out_dropdown = gtk4::DropDown::from_strings(&out_refs);
     out_dropdown.add_css_class("nd-user-content");
-    out_dropdown.set_selected(0);
+    if has_monitor {
+        out_dropdown.set_selected(0);
+    }
+    out_dropdown.set_sensitive(has_monitor);
     out_dropdown.set_tooltip_text(Some(tr(
         loc,
         "选择要配置的物理显示器接口",
@@ -156,9 +160,61 @@ pub(in crate::domains::display_input) fn build_monitors_canvas_card(
     set_pointer(&out_dropdown);
 
     let mode_model = gtk4::StringList::new(&[]);
-    populate_mode_string_list(&mode_model, &monitors.borrow()[0]);
+    let (
+        init_mode_idx,
+        init_tf_idx,
+        init_scale,
+        init_vrr_supported,
+        init_vrr_enabled,
+        init_vrr_on_demand,
+        init_raw_selector,
+        init_id_reason,
+        init_id_mode,
+    ) = {
+        let guard = monitors.borrow();
+        let peers: Vec<&NiriOutput> = guard.iter().map(|m| &m.raw).collect();
+        if let Some(first) = guard.first() {
+            populate_mode_string_list(&mode_model, first);
+            let tf_idx = TRANSFORM_SLUGS
+                .iter()
+                .position(|t| *t == first.transform)
+                .unwrap_or(0);
+            let vrr_sup = first.raw.vrr_supported;
+            let (raw_sel, reason) = format_selector_hint(loc, first, &peers);
+            (
+                first.selected_mode_idx as u32,
+                tf_idx as u32,
+                first.scale,
+                vrr_sup,
+                vrr_sup && first.vrr_enabled,
+                first.vrr_on_demand,
+                raw_sel,
+                reason,
+                first.identity_mode,
+            )
+        } else {
+            (
+                0,
+                0,
+                1.0,
+                false,
+                false,
+                false,
+                String::new(),
+                tr(
+                    loc,
+                    "未检测到活动显示器输出",
+                    "No active display outputs detected",
+                ),
+                OutputIdentityMode::AutoEdid,
+            )
+        }
+    };
     let mode_dropdown = gtk4::DropDown::new(Some(mode_model.clone()), gtk4::Expression::NONE);
-    mode_dropdown.set_selected(monitors.borrow()[0].selected_mode_idx as u32);
+    if has_monitor {
+        mode_dropdown.set_selected(init_mode_idx);
+    }
+    mode_dropdown.set_sensitive(has_monitor);
     mode_dropdown.set_hexpand(true);
     mode_dropdown.set_tooltip_text(Some(tr(
         loc,
@@ -174,11 +230,8 @@ pub(in crate::domains::display_input) fn build_monitors_canvas_card(
         tr(loc, "顺时针 270°", "Rotate 270°"),
     ];
     let tf_dropdown = gtk4::DropDown::from_strings(&tf_labels);
-    let init_tf_idx = TRANSFORM_SLUGS
-        .iter()
-        .position(|t| *t == monitors.borrow()[0].transform)
-        .unwrap_or(0);
-    tf_dropdown.set_selected(init_tf_idx as u32);
+    tf_dropdown.set_selected(init_tf_idx);
+    tf_dropdown.set_sensitive(has_monitor);
     tf_dropdown.set_tooltip_text(Some(tr(
         loc,
         "设置屏幕旋转方向",
@@ -202,7 +255,6 @@ pub(in crate::domains::display_input) fn build_monitors_canvas_card(
         None,
         false,
     );
-    let init_scale = monitors.borrow()[0].scale;
     let init_scale_idx = SCALE_PRESETS
         .iter()
         .position(|&sc| (sc - init_scale).abs() < 0.02)
@@ -239,6 +291,7 @@ pub(in crate::domains::display_input) fn build_monitors_canvas_card(
         })
     };
     scale_seg.container.add_css_class("nd-tabular");
+    scale_seg.container.set_sensitive(has_monitor);
     *scale_seg_slot.borrow_mut() = Some(scale_seg.clone());
     scale_row.trailing.append(&scale_seg.container);
     controls_list.append(&scale_row.root);
@@ -249,8 +302,6 @@ pub(in crate::domains::display_input) fn build_monitors_canvas_card(
         None,
         false,
     );
-    let init_vrr_supported = monitors.borrow()[0].raw.vrr_supported;
-    let init_vrr_enabled = init_vrr_supported && monitors.borrow()[0].vrr_enabled;
     let vrr_switch = gtk4::Switch::builder()
         .active(init_vrr_enabled)
         .sensitive(!runtime.read_only_mode && init_vrr_supported)
@@ -260,7 +311,7 @@ pub(in crate::domains::display_input) fn build_monitors_canvas_card(
 
     let vrr_ondemand_btn = gtk4::ToggleButton::with_label(tr(loc, "按需开启", "On-Demand"));
     vrr_ondemand_btn.add_css_class("nd-pill-btn");
-    vrr_ondemand_btn.set_active(monitors.borrow()[0].vrr_on_demand);
+    vrr_ondemand_btn.set_active(init_vrr_on_demand);
     vrr_ondemand_btn.set_sensitive(!runtime.read_only_mode && init_vrr_supported && init_vrr_enabled);
     set_pointer(&vrr_ondemand_btn);
 
@@ -285,11 +336,6 @@ pub(in crate::domains::display_input) fn build_monitors_canvas_card(
     vrr_row.trailing.append(&vrr_switch);
     controls_list.append(&vrr_row.root);
 
-    let (init_raw_selector, init_id_reason) = {
-        let guard = monitors.borrow();
-        let peers: Vec<&NiriOutput> = guard.iter().map(|m| &m.raw).collect();
-        format_selector_hint(loc, &guard[0], &peers)
-    };
     let identity_row = build_list_row(
         None,
         tr(loc, "持久化匹配方式", "Persistent Match Mode"),
@@ -338,7 +384,7 @@ pub(in crate::domains::display_input) fn build_monitors_canvas_card(
         let mons = Rc::clone(&monitors);
         let sel = Rc::clone(&selected_idx);
         let ref_slot = Rc::clone(&id_refresh_slot);
-        build_segmented(&id_opts, monitors.borrow()[0].identity_mode, move |mode| {
+        build_segmented(&id_opts, init_id_mode, move |mode| {
             if let Some(m) = mons.borrow_mut().get_mut(sel.get()) {
                 m.identity_mode = mode;
             }
@@ -348,6 +394,7 @@ pub(in crate::domains::display_input) fn build_monitors_canvas_card(
             }
         })
     };
+    id_seg.container.set_sensitive(has_monitor);
     *id_seg_slot.borrow_mut() = Some(id_seg.clone());
     identity_row.trailing.append(&id_seg.container);
     controls_list.append(&identity_row.root);

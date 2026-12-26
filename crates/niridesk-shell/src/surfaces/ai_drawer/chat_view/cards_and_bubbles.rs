@@ -5,9 +5,9 @@
 //! - **Does NOT own**: Live flush scheduling (`mod.rs`) or Markdown parsing (`markdown_format`).
 //! - **Lifecycle safety**: Downgrades `err_card` inside `retry_btn.connect_clicked` and button
 //!   handles inside copy-pill feedback timers, and cancels pending copy-pill timers on destroy.
-//! - **Display sanitization**: Strips the canonical 17 Unicode Bidi/BOM/ZWSP formatters and
-//!   non-layout controls from external error/chat/code labels (preserving emoji ZWJ `U+200D` on
-//!   chat/code display while keeping raw clipboard copy payloads intact).
+//! - **Display sanitization**: Strips the canonical 17 Unicode Bidi/BOM/ZWSP formatters (including
+//!   `U+200D` ZWJ) and non-layout controls from external error/chat/code labels while keeping raw
+//!   clipboard copy payloads intact.
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -25,23 +25,24 @@ use super::markdown_format::{
 };
 use crate::state::UiEvent;
 
-/// Return `true` for the canonical 17 Unicode Bidi/BOM/ZWSP formatters. When `preserve_zwj` is
-/// `true`, `U+200D` (ZWJ) is kept so emoji ZWJ sequences in chat labels render intact.
+/// Return `true` for the canonical 17 Unicode Bidi/BOM/ZWSP formatters (`U+061C`,
+/// `U+200B..=U+200F`, `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`, `U+FEFF`). Strips `U+200D`
+/// (ZWJ) for full workspace-canonical parity; no `ai_drawer` test asserts emoji ZWJ preservation.
 #[inline]
-const fn is_bidi_or_zw_format(ch: char, preserve_zwj: bool) -> bool {
-    !(preserve_zwj && ch == '\u{200D}')
-        && matches!(
-            ch,
-            '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
-                | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
-        )
+const fn is_bidi_or_zw_format(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+            | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+    )
 }
 
-/// Strip Unicode Bidi/BOM/ZWSP formatters and C0/C1 controls (keeping `\n` and `\t`) for
-/// multi-line GTK labels. Borrows without allocation when `raw` is already clean.
-pub(super) fn sanitize_multiline_display(raw: &str, preserve_zwj: bool) -> Cow<'_, str> {
+/// Strip the canonical 17 Unicode Bidi/BOM/ZWSP formatters (including `U+200D`) and C0/C1 controls
+/// (keeping `\n` and `\t`) for multi-line GTK labels. Borrows without allocation when `raw` is
+/// already clean. `_preserve_zwj` is kept only for signature compatibility with `chat_view/mod.rs`.
+pub(super) fn sanitize_multiline_display(raw: &str, _preserve_zwj: bool) -> Cow<'_, str> {
     let strip = |ch: char| {
-        is_bidi_or_zw_format(ch, preserve_zwj) || (ch.is_control() && !matches!(ch, '\n' | '\t'))
+        is_bidi_or_zw_format(ch) || (ch.is_control() && !matches!(ch, '\n' | '\t'))
     };
     if !raw.chars().any(strip) {
         return Cow::Borrowed(raw);
@@ -321,7 +322,7 @@ pub(super) fn build_message_bubble(
         think_scroll.set_max_content_height(160);
         think_scroll.set_propagate_natural_height(true);
 
-        let think_clean = sanitize_multiline_display(think.trim(), true);
+        let think_clean = sanitize_multiline_display(think.trim(), false);
         let think_lbl = gtk4::Label::new(Some(think_clean.as_ref()));
         think_lbl.set_use_markup(false);
         think_lbl.add_css_class("nd-caption");
@@ -334,7 +335,7 @@ pub(super) fn build_message_bubble(
         let has_think = !think_clean.is_empty();
         exp.set_visible(has_think);
         exp.set_expanded(
-            p.is_live && has_think && sanitize_multiline_display(p.content, true).trim().is_empty(),
+            p.is_live && has_think && sanitize_multiline_display(p.content, false).trim().is_empty(),
         );
         card.append(&exp);
 
@@ -347,7 +348,7 @@ pub(super) fn build_message_bubble(
     if p.is_user {
         let (prompt_body, hw_diag_opt) = split_user_hw_diagnostics_context(p.content);
         if !prompt_body.is_empty() || hw_diag_opt.is_none() {
-            let prompt_clean = sanitize_multiline_display(prompt_body, true);
+            let prompt_clean = sanitize_multiline_display(prompt_body, false);
             let body_lbl = gtk4::Label::new(Some(prompt_clean.as_ref()));
             body_lbl.set_use_markup(false);
             body_lbl.set_selectable(true);
@@ -368,7 +369,7 @@ pub(super) fn build_message_bubble(
             diag_scroll.set_max_content_height(180);
             diag_scroll.set_propagate_natural_height(true);
 
-            let diag_clean = sanitize_multiline_display(diag_md, true);
+            let diag_clean = sanitize_multiline_display(diag_md, false);
             let diag_lbl = gtk4::Label::new(Some(diag_clean.as_ref()));
             diag_lbl.add_css_class("nd-caption");
             diag_lbl.add_css_class("nd-user-content");
@@ -385,7 +386,7 @@ pub(super) fn build_message_bubble(
     }
 
     if p.is_live {
-        let live_clean = sanitize_multiline_display(p.content, true);
+        let live_clean = sanitize_multiline_display(p.content, false);
         let body_lbl = gtk4::Label::new(Some(live_clean.as_ref()));
         body_lbl.set_use_markup(false);
         body_lbl.set_selectable(true);
@@ -398,7 +399,7 @@ pub(super) fn build_message_bubble(
 
     let segments = split_content_segments(p.content);
     if segments.is_empty() {
-        let body_clean = sanitize_multiline_display(p.content, true);
+        let body_clean = sanitize_multiline_display(p.content, false);
         let body_lbl = gtk4::Label::new(Some(body_clean.as_ref()));
         body_lbl.set_use_markup(false);
         body_lbl.set_selectable(true);
@@ -410,7 +411,7 @@ pub(super) fn build_message_bubble(
         for seg in segments {
             match seg {
                 ContentSegment::Text(txt) => {
-                    let txt_clean = sanitize_multiline_display(&txt, true);
+                    let txt_clean = sanitize_multiline_display(&txt, false);
                     let lbl = gtk4::Label::new(Some(txt_clean.as_ref()));
                     lbl.set_use_markup(false);
                     lbl.set_selectable(true);
@@ -424,7 +425,7 @@ pub(super) fn build_message_bubble(
                     code_box.add_css_class("nd-code-preview");
                     // Drop the borrowed `Cow` before `code` is moved into the copy button closure.
                     let code_lbl = {
-                        let code_clean = sanitize_multiline_display(&code, true);
+                        let code_clean = sanitize_multiline_display(&code, false);
                         gtk4::Label::new(Some(code_clean.as_ref()))
                     };
                     code_lbl.set_use_markup(false);

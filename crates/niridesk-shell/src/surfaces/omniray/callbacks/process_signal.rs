@@ -19,6 +19,7 @@ use super::super::query_engine::{OmniItem, effective_omni_mode};
 use super::super::{ImageOcrCallback, ProcessSignalCallback};
 use super::OmniCallbackWiring;
 use crate::state::UiEvent;
+use crate::surfaces::omniray::sanitize::is_bidi_format_char;
 
 /// Strip the canonical 17 Unicode Bidi/BOM/ZWSP format characters and ASCII/C1 controls from
 /// external process names before displaying them inside OSD labels, collapsing whitespace first
@@ -27,15 +28,7 @@ fn sanitize_process_label(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut pending_space = false;
     for ch in raw.chars() {
-        if matches!(
-            ch,
-            '\u{061C}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2060}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{FEFF}'
-        ) {
+        if is_bidi_format_char(ch) {
             continue;
         }
         if ch.is_whitespace() {

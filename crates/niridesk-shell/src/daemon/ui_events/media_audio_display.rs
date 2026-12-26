@@ -7,7 +7,7 @@ use std::time::Duration;
 use gtk4_layer_shell::KeyboardMode;
 use niridesk_ipc::{OsdPayload, ShellSurface, SurfaceAction, UiLocale};
 
-use super::super::ShellCoordinator;
+use super::super::{ShellCoordinator, remove_source_if_live};
 use super::persist_night_light_json;
 use crate::state::{BackendCommand, UiEvent};
 use crate::surfaces::dynamic_island::{
@@ -256,7 +256,7 @@ pub(super) fn handle_media_audio_display_event(
             }
         }
         UiEvent::DynamicIslandRailHover(entered) => {
-            let canceled = {
+            let mut canceled = {
                 let mut guard = rc_coord.borrow_mut();
                 guard.island_rail_hovered = entered;
                 if entered {
@@ -333,12 +333,10 @@ pub(super) fn handle_media_audio_display_event(
                     prev_open
                 }
             };
-            if let Some(src) = canceled {
-                src.remove();
-            }
+            remove_source_if_live(&mut canceled);
         }
         UiEvent::DynamicIslandSurfaceHover(entered) => {
-            let canceled = {
+            let mut canceled = {
                 let mut guard = rc_coord.borrow_mut();
                 if entered {
                     guard.island_hover_close_timer.take()
@@ -379,9 +377,7 @@ pub(super) fn handle_media_audio_display_event(
                     None
                 }
             };
-            if let Some(src) = canceled {
-                src.remove();
-            }
+            remove_source_if_live(&mut canceled);
         }
         UiEvent::DynamicIslandPromotePin => {
             let promoted = {

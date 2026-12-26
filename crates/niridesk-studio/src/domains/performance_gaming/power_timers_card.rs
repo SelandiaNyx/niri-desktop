@@ -68,8 +68,12 @@ pub(super) fn build_power_timers_card(
                 &rt,
                 async move {
                     let _guard = lock.lock().await;
-                    write_json_atomic(&state_root_dir().join("power.json"), &snap)
-                        .map_err(|e| e.to_string())?;
+                    tokio::task::spawn_blocking(move || {
+                        write_json_atomic(&state_root_dir().join("power.json"), &snap)
+                            .map_err(|e| e.to_string())
+                    })
+                    .await
+                    .map_err(|e| e.to_string())??;
                     let reload_err = match tokio::time::timeout(
                         Duration::from_millis(400),
                         IpcClient::send_oneshot(&sock, DaemonRequest::ReloadPowerTimers),

@@ -22,17 +22,15 @@ use super::ToastItem;
 use crate::notifications_dbus::NotificationCloseReason;
 use crate::state::UiEvent;
 
-/// Return `true` for Unicode bidirectional override/isolate marks, zero-width format chars
-/// (`U+200B`, `U+200C`, `U+2060`), and BOM/ZWNBSP (`U+FEFF`) that can spoof notification text.
-/// Deliberately keeps `U+200D` (ZWJ) so emoji ZWJ sequences in toast summaries/bodies render intact.
+/// Return `true` for the canonical 17 invisible Unicode Bidi/BOM/ZWSP formatters (`U+061C`,
+/// `U+200B..=U+200F`, `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`, `U+FEFF`) that can spoof
+/// notification text. Strips `U+200D` (ZWJ) for full workspace-canonical parity with upstream
+/// `notifications_dbus::sanitize`; no toast test asserts emoji ZWJ preservation.
 const fn is_bidi_control(ch: char) -> bool {
     matches!(
         ch,
         '\u{061C}'
-            | '\u{200B}'
-            | '\u{200C}'
-            | '\u{200E}'
-            | '\u{200F}'
+            | '\u{200B}'..='\u{200F}'
             | '\u{202A}'..='\u{202E}'
             | '\u{2060}'
             | '\u{2066}'..='\u{2069}'

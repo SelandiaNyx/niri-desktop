@@ -159,9 +159,16 @@ pub(super) fn build_persist_outputs_fn(
                             ASSIGNMENT_LOG_TOKEN_MAX_CHARS,
                         );
                         if let Some(sel) = pinned_sel {
-                            if let Some(path_str) =
-                                resolve_playable_path_for_selection(&sel, &lib_items)
-                            {
+                            let sel_bg = sel.clone();
+                            let path_opt = tokio::task::spawn_blocking(move || {
+                                resolve_playable_path_for_selection(&sel_bg, &lib_items)
+                            })
+                            .await
+                            .unwrap_or_else(|err| {
+                                tracing::warn!(%err, output = %safe_out, "wallpaper path resolve task failed");
+                                None
+                            });
+                            if let Some(path_str) = path_opt {
                                 let eff = full_state_snap.effective_display_for_output(
                                     Some(&sel.path),
                                     Some(&output_name),
@@ -204,25 +211,34 @@ pub(super) fn build_persist_outputs_fn(
                             }
                             if reload_all
                                 && let Some(global_sel) = full_state_snap.selection.as_ref()
-                                && let Some(path_str) =
-                                    resolve_playable_path_for_selection(global_sel, &lib_items)
                             {
-                                let audio = (
-                                    full_state_snap.playlist.is_finite_playback(),
-                                    full_state_snap.audio.volume,
-                                    full_state_snap.audio.muted,
-                                );
-                                if let Some(req) = build_validated_load_request(
-                                    &output_name,
-                                    path_str,
-                                    &eff,
-                                    Some(audio),
-                                ) {
-                                    if let Err(err) = client.load(req).await {
-                                        tracing::warn!(%err, output = %safe_out, "wallpaperd reload load failed");
+                                let sel_bg = global_sel.clone();
+                                let path_opt = tokio::task::spawn_blocking(move || {
+                                    resolve_playable_path_for_selection(&sel_bg, &lib_items)
+                                })
+                                .await
+                                .unwrap_or_else(|err| {
+                                    tracing::warn!(%err, output = %safe_out, "wallpaper reload path resolve task failed");
+                                    None
+                                });
+                                if let Some(path_str) = path_opt {
+                                    let audio = (
+                                        full_state_snap.playlist.is_finite_playback(),
+                                        full_state_snap.audio.volume,
+                                        full_state_snap.audio.muted,
+                                    );
+                                    if let Some(req) = build_validated_load_request(
+                                        &output_name,
+                                        path_str,
+                                        &eff,
+                                        Some(audio),
+                                    ) {
+                                        if let Err(err) = client.load(req).await {
+                                            tracing::warn!(%err, output = %safe_out, "wallpaperd reload load failed");
+                                        }
+                                    } else {
+                                        tracing::warn!(output = %safe_out, "skipped wallpaperd reload load due to invalid output or path");
                                     }
-                                } else {
-                                    tracing::warn!(output = %safe_out, "skipped wallpaperd reload load due to invalid output or path");
                                 }
                             }
                         }

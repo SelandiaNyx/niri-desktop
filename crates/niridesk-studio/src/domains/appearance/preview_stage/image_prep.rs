@@ -98,34 +98,50 @@ pub(super) fn decode_preview_images(path: &Path) -> Option<DecodedPreviewImages>
     })
 }
 
-fn pixbuf_to_premul_bgra(pb: &gtk4::gdk_pixbuf::Pixbuf) -> Option<(i32, i32, Vec<u8>)> {
-    let w = pb.width();
-    let h = pb.height();
-    let channels = pb.n_channels();
-    let rowstride = pb.rowstride();
-    if w <= 0 || h <= 0 || channels < 3 || rowstride <= 0 {
+/// Convert packed 8-bpc pixel bytes (1=luma, 2=luma+alpha, 3=RGB, 4=RGBA) into native-endian
+/// premultiplied Cairo `ARgb32` bytes without `unsafe` or unchecked geometry arithmetic.
+fn pixels_to_premul_bgra(
+    raw: &[u8],
+    w: i32,
+    h: i32,
+    channels: i32,
+    rowstride: i32,
+) -> Option<(i32, i32, Vec<u8>)> {
+    if w <= 0 || h <= 0 || !matches!(channels, 1..=4) || rowstride <= 0 {
         return None;
     }
-    let bytes = pb.read_pixel_bytes();
-    let raw = bytes.as_ref();
-    let uw = w as usize;
-    let uh = h as usize;
-    let uc = channels as usize;
-    let urs = rowstride as usize;
-    if raw.len() < urs.saturating_mul(uh.saturating_sub(1)).saturating_add(uw * uc) {
+    let uw = usize::try_from(w).ok()?;
+    let uh = usize::try_from(h).ok()?;
+    let uc = usize::try_from(channels).ok()?;
+    let urs = usize::try_from(rowstride).ok()?;
+    let row_bytes = uw.checked_mul(uc)?;
+    if urs < row_bytes {
         return None;
     }
-
-    let mut out = vec![0_u8; uw * uh * 4];
+    let min_len = urs.checked_mul(uh - 1)?.checked_add(row_bytes)?;
+    if raw.len() < min_len {
+        return None;
+    }
+    let out_len = uw.checked_mul(uh)?.checked_mul(4)?;
+    let mut out = vec![0_u8; out_len];
     for y in 0..uh {
-        let src_row = &raw[y * urs..];
-        let dst_row = &mut out[y * uw * 4..];
+        let src_row = &raw[y * urs..y * urs + row_bytes];
+        let dst_row = &mut out[y * uw * 4..(y + 1) * uw * 4];
         for x in 0..uw {
             let s = x * uc;
-            let r = src_row[s];
-            let g = src_row[s + 1];
-            let b = src_row[s + 2];
-            let a = if uc >= 4 { src_row[s + 3] } else { 255 };
+            let (r, g, b, a) = match uc {
+                1 => {
+                    let luma = src_row[s];
+                    (luma, luma, luma, 255)
+                }
+                2 => {
+                    let luma = src_row[s];
+                    (luma, luma, luma, src_row[s + 1])
+                }
+                3 => (src_row[s], src_row[s + 1], src_row[s + 2], 255),
+                4 => (src_row[s], src_row[s + 1], src_row[s + 2], src_row[s + 3]),
+                _ => return None,
+            };
             let af = u16::from(a);
             let pr = ((u16::from(r) * af + 127) / 255) as u8;
             let pg = ((u16::from(g) * af + 127) / 255) as u8;
@@ -140,6 +156,20 @@ fn pixbuf_to_premul_bgra(pb: &gtk4::gdk_pixbuf::Pixbuf) -> Option<(i32, i32, Vec
         }
     }
     Some((w, h, out))
+}
+
+fn pixbuf_to_premul_bgra(pb: &gtk4::gdk_pixbuf::Pixbuf) -> Option<(i32, i32, Vec<u8>)> {
+    if pb.bits_per_sample() != 8 {
+        return None;
+    }
+    let bytes = pb.read_pixel_bytes();
+    pixels_to_premul_bgra(
+        bytes.as_ref(),
+        pb.width(),
+        pb.height(),
+        pb.n_channels(),
+        pb.rowstride(),
+    )
 }
 
 /// Fast separable 2D box blur on a small BGRA thumbnail to simulate `niridesk-lock` frosted glass.
@@ -264,4 +294,68 @@ pub(super) fn format_stage_theme_pill(cfg: &ActiveThemeConfig) -> String {
     let name = cfg.resolved.label(cfg.locale);
     let mode = cfg.mode.label(cfg.locale);
     format!("{name} · {mode}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pixels_to_premul_bgra;
+
+    fn argb32(a: u8, r: u8, g: u8, b: u8) -> [u8; 4] {
+        ((u32::from(a) << 24) | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b))
+            .to_ne_bytes()
+    }
+
+    #[test]
+    fn expands_grayscale_luma_1ch_with_padded_rowstride() {
+        let raw = [0x20, 0x80, 0xFF, 0xAA, 0x10];
+        let (w, h, out) = pixels_to_premul_bgra(&raw, 2, 2, 1, 3).expect("1ch luma");
+        assert_eq!((w, h), (2, 2));
+        let expected: Vec<u8> = [
+            argb32(255, 0x20, 0x20, 0x20),
+            argb32(255, 0x80, 0x80, 0x80),
+            argb32(255, 0xAA, 0xAA, 0xAA),
+            argb32(255, 0x10, 0x10, 0x10),
+        ]
+        .concat();
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn expands_grayscale_luma_alpha_2ch_premultiplied_with_padded_rowstride() {
+        let raw = [
+            200, 0, 200, 128, 0xEE, 0xFF, // row 0 (stride 6, 2 padding bytes)
+            200, 255, 51, 128, // row 1 (exact row_bytes = 4)
+        ];
+        let (w, h, out) = pixels_to_premul_bgra(&raw, 2, 2, 2, 6).expect("2ch luma+alpha");
+        assert_eq!((w, h), (2, 2));
+        let p200 = ((200_u16 * 128 + 127) / 255) as u8;
+        let p51 = ((51_u16 * 128 + 127) / 255) as u8;
+        let expected: Vec<u8> = [
+            argb32(0, 0, 0, 0),
+            argb32(128, p200, p200, p200),
+            argb32(255, 200, 200, 200),
+            argb32(128, p51, p51, p51),
+        ]
+        .concat();
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn converts_rgb_3ch_and_premul_rgba_4ch_and_rejects_invalid_geometry() {
+        let (_, _, rgb_out) = pixels_to_premul_bgra(&[10, 20, 30], 1, 1, 3, 3).expect("3ch rgb");
+        assert_eq!(rgb_out, argb32(255, 10, 20, 30));
+
+        let (_, _, rgba_out) =
+            pixels_to_premul_bgra(&[255, 128, 0, 128], 1, 1, 4, 4).expect("4ch rgba");
+        let pr = ((255_u16 * 128 + 127) / 255) as u8;
+        let pg = ((128_u16 * 128 + 127) / 255) as u8;
+        assert_eq!(rgba_out, argb32(128, pr, pg, 0));
+
+        assert!(pixels_to_premul_bgra(&[0; 4], 1, 1, 0, 4).is_none());
+        assert!(pixels_to_premul_bgra(&[0; 8], 1, 1, 5, 8).is_none());
+        assert!(pixels_to_premul_bgra(&[0; 4], 0, 1, 1, 1).is_none());
+        assert!(pixels_to_premul_bgra(&[0; 4], 1, 0, 1, 1).is_none());
+        assert!(pixels_to_premul_bgra(&[0; 4], 2, 1, 2, 3).is_none());
+        assert!(pixels_to_premul_bgra(&[0; 3], 2, 2, 1, 3).is_none());
+    }
 }

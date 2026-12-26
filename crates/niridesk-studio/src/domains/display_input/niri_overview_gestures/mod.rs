@@ -419,11 +419,21 @@ pub(super) fn build_overview_gestures_card(
             let btn_done = btn.downgrade();
             rt.spawn_on_main(
                 async move {
-                    let mut desk = DesktopSettingsKdl::load_from(&desk_path)?;
+                    let desk_load_path = desk_path.clone();
+                    let mut desk = tokio::task::spawn_blocking(move || {
+                        DesktopSettingsKdl::load_from(&desk_load_path)
+                    })
+                    .await
+                    .map_err(|e| niridesk_sys::SystemOpsError::CommandFailed(e.to_string()))??;
                     desk.overview = next_ov;
                     desk.save_validated(&root_cfg, &desk_path).await?;
 
-                    let mut input = InputSettingsKdl::load_from(&in_path)?;
+                    let in_load_path = in_path.clone();
+                    let mut input = tokio::task::spawn_blocking(move || {
+                        InputSettingsKdl::load_from(&in_load_path)
+                    })
+                    .await
+                    .map_err(|e| niridesk_sys::SystemOpsError::CommandFailed(e.to_string()))??;
                     input.gestures = next_gest;
                     input.save_validated(&root_cfg, &in_path).await?;
 

@@ -9,8 +9,9 @@
 //! - **Degradation invariants**: When CUPS is absent or stopped, renders a calm empty state with
 //!   zero errors; all IPP calls run asynchronously via `coord.spawn_scoped`.
 
+use std::cell::RefCell;
 use std::path::Path;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
@@ -28,6 +29,19 @@ use crate::runtime::StudioRuntime;
 
 const CUPS_LABEL_MAX_CHARS: usize = 96;
 const CUPS_ERROR_MAX_CHARS: usize = 200;
+
+/// Weak handle to the card refresh closure so row action callbacks cannot form a strong `Rc` cycle.
+type RefreshSlot = Rc<RefCell<Option<Weak<dyn Fn()>>>>;
+
+fn trigger_weak_refresh(slot: &RefreshSlot) {
+    let rf = slot
+        .try_borrow()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(Weak::upgrade));
+    if let Some(f) = rf {
+        f();
+    }
+}
 
 /// Canonical 17-char set of Unicode Bidi overrides/isolates/marks, ZWSP/ZWNJ/ZWJ, WJ, and BOM.
 const fn is_bidi_or_format_char(ch: char) -> bool {
@@ -125,12 +139,14 @@ pub(in crate::domains::network_remote) fn build_cups_printers_card(
     body.append(&jobs_label);
     body.append(&jobs_list);
 
+    let do_refresh_slot: RefreshSlot = Rc::new(RefCell::new(None));
     let do_refresh: Rc<dyn Fn()> = {
         let rt = runtime.clone();
         let cd = coord.clone();
         let pl_w = printers_list.downgrade();
         let jl_w = jobs_list.downgrade();
         let jlbl_w = jobs_label.downgrade();
+        let rf_slot = Rc::clone(&do_refresh_slot);
         let ro = runtime.read_only_mode;
         Rc::new(move || {
             let rt_bg = rt.clone();
@@ -138,6 +154,7 @@ pub(in crate::domains::network_remote) fn build_cups_printers_card(
             let pl_dw = pl_w.clone();
             let jl_dw = jl_w.clone();
             let jlbl_dw = jlbl_w.clone();
+            let rf_done = Rc::clone(&rf_slot);
             cd.spawn_scoped(&rt, probe_cups_snapshot(), move |snap: CupsSnapshot| {
                 let (Some(pl_d), Some(jl_d), Some(jlbl_d)) =
                     (pl_dw.upgrade(), jl_dw.upgrade(), jlbl_dw.upgrade())
@@ -216,9 +233,11 @@ pub(in crate::domains::network_remote) fn build_cups_printers_card(
                             let name = p.name.clone();
                             let rt_c = rt_bg.clone();
                             let cd_c = cd_done.clone();
+                            let rf_c = Rc::clone(&rf_done);
                             def_btn.connect_clicked(move |_| {
                                 let n = name.clone();
                                 let cd_end = cd_c.clone();
+                                let rf_end = Rc::clone(&rf_c);
                                 cd_c.spawn_scoped(
                                     &rt_c,
                                     async move {
@@ -229,8 +248,17 @@ pub(in crate::domains::network_remote) fn build_cups_printers_card(
                                         .await
                                     },
                                     move |r| match r {
-                                        Ok(()) => cd_end.toast(tr(loc, "已设为默认打印机。", "Default printer updated.")),
-                                        Err(e) => cd_end.toast(&format_cups_error(&e.to_string(), loc)),
+                                        Ok(()) => {
+                                            cd_end.toast(tr(
+                                                loc,
+                                                "已设为默认打印机。",
+                                                "Default printer updated.",
+                                            ));
+                                            trigger_weak_refresh(&rf_end);
+                                        }
+                                        Err(e) => {
+                                            cd_end.toast(&format_cups_error(&e.to_string(), loc));
+                                        }
                                     },
                                 );
                             });
@@ -250,9 +278,11 @@ pub(in crate::domains::network_remote) fn build_cups_printers_card(
                         let pname = p.name.clone();
                         let rt_p = rt_bg.clone();
                         let cd_p = cd_done.clone();
+                        let rf_p = Rc::clone(&rf_done);
                         pr_btn.connect_clicked(move |_| {
                             let n = pname.clone();
                             let cd_end = cd_p.clone();
+                            let rf_end = Rc::clone(&rf_p);
                             cd_p.spawn_scoped(
                                 &rt_p,
                                 async move {
@@ -264,11 +294,14 @@ pub(in crate::domains::network_remote) fn build_cups_printers_card(
                                     .await
                                 },
                                 move |r| match r {
-                                    Ok(()) => cd_end.toast(if will_pause {
-                                        tr(loc, "打印机已暂停。", "Printer paused.")
-                                    } else {
-                                        tr(loc, "打印机已恢复。", "Printer resumed.")
-                                    }),
+                                    Ok(()) => {
+                                        cd_end.toast(if will_pause {
+                                            tr(loc, "打印机已暂停。", "Printer paused.")
+                                        } else {
+                                            tr(loc, "打印机已恢复。", "Printer resumed.")
+                                        });
+                                        trigger_weak_refresh(&rf_end);
+                                    }
                                     Err(e) => cd_end.toast(&format_cups_error(&e.to_string(), loc)),
                                 },
                             );
@@ -311,15 +344,24 @@ pub(in crate::domains::network_remote) fn build_cups_printers_card(
                         let jid = j.id;
                         let rt_j = rt_bg.clone();
                         let cd_j = cd_done.clone();
+                        let rf_j = Rc::clone(&rf_done);
                         cancel_btn.connect_clicked(move |_| {
                             let cd_end = cd_j.clone();
+                            let rf_end = Rc::clone(&rf_j);
                             cd_j.spawn_scoped(
                                 &rt_j,
                                 async move {
                                     cups_cancel_job(Path::new(DEFAULT_CUPS_SOCKET_PATH), jid).await
                                 },
                                 move |r| match r {
-                                    Ok(()) => cd_end.toast(tr(loc, "已取消打印任务。", "Print job canceled.")),
+                                    Ok(()) => {
+                                        cd_end.toast(tr(
+                                            loc,
+                                            "已取消打印任务。",
+                                            "Print job canceled.",
+                                        ));
+                                        trigger_weak_refresh(&rf_end);
+                                    }
                                     Err(e) => cd_end.toast(&format_cups_error(&e.to_string(), loc)),
                                 },
                             );
@@ -331,6 +373,10 @@ pub(in crate::domains::network_remote) fn build_cups_printers_card(
             });
         })
     };
+
+    if let Ok(mut slot) = do_refresh_slot.try_borrow_mut() {
+        *slot = Some(Rc::downgrade(&do_refresh));
+    }
 
     {
         let rf = Rc::clone(&do_refresh);

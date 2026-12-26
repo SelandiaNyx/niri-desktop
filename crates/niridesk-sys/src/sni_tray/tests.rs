@@ -774,3 +774,19 @@ use zbus::{OwnedVariant, Proxy, Structure, Variant};
         assert!(is_dbus_unknown_method_or_iface(&unk_iface));
         assert!(!is_dbus_unknown_method(&unk_iface));
     }
+
+    #[tokio::test]
+    async fn watcher_startup_timeout_bounds_hung_dbus_steps() {
+        assert_eq!(StatusNotifierWatcherHandle::STARTUP_DBUS_TIMEOUT, Duration::from_secs(5));
+        let t = Duration::from_millis(25);
+        let err = StatusNotifierWatcherHandle::with_startup_timeout(
+            tokio::time::Instant::now() + t, t, "hung bus",
+            std::future::pending::<zbus::Result<()>>(),
+        ).await.expect_err("hung startup step must time out");
+        assert!(is_dbus_timeout_error(&err));
+        let ok = StatusNotifierWatcherHandle::with_startup_timeout(
+            tokio::time::Instant::now() + Duration::from_secs(1), Duration::from_secs(1),
+            "ready step", async { Ok::<u8, zbus::Error>(42) },
+        ).await;
+        assert!(matches!(ok, Ok(42)));
+    }

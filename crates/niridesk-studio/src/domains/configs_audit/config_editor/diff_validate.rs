@@ -8,7 +8,10 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 
 use super::editor_ui::EditorUi;
-use super::helpers::{can_validate_editor_buffer, should_apply_async_editor_result};
+use super::helpers::{
+    EDITOR_ERROR_MAX_CHARS, can_validate_editor_buffer, sanitize_editor_display_text,
+    should_apply_async_editor_result,
+};
 use crate::domains::DomainCoordinator;
 use crate::runtime::StudioRuntime;
 
@@ -137,12 +140,16 @@ pub(super) fn wire_diff_and_validate(
                             df_buf_done.set_text(&err);
                             df_sc_done.set_visible(true);
                             status_done.add_css_class("error");
+                            let safe_err =
+                                sanitize_editor_display_text(&err, EDITOR_ERROR_MAX_CHARS);
                             status_done.set_text(&match loc {
                                 UiLocale::ZhCn => {
-                                    format!("读取磁盘原文件进行差异对比时失败：{err}")
+                                    format!("读取磁盘原文件进行差异对比时失败：{safe_err}")
                                 }
                                 UiLocale::EnUs => {
-                                    format!("Failed reading disk file for unified diff preview: {err}")
+                                    format!(
+                                        "Failed reading disk file for unified diff preview: {safe_err}"
+                                    )
                                 }
                             });
                         }

@@ -5,8 +5,8 @@
 //!   `$XDG_STATE_HOME/niridesk/app_launch_profiles.json` (`0o600`).
 //! - **Safety boundaries**: Enforces `^[A-Z_][A-Z0-9_]*$` naming, rejects `LD_*`, `PATH`,
 //!   `BASH_ENV`, `SHELLOPTS`, `BASHOPTS`, `PS4`, and other hijackable variables, forbids ASCII
-//!   control characters, caps JSON reads at `2 MiB`, and strips invalid hand-edited entries on
-//!   load without affecting sibling apps.
+//!   control characters, caps JSON reads at `2 MiB`, rejects symlinks on both read and write,
+//!   and strips invalid hand-edited entries on load without affecting sibling apps.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -138,11 +138,12 @@ fn sanitize_loaded_profile(mut profile: AppLaunchProfile) -> AppLaunchProfile {
 }
 
 /// Load all per-application launch profiles from `<state_dir>/app_launch_profiles.json`.
-/// Invalid `custom_env` entries or unreadable files degrade gracefully without affecting launches.
+/// Rejects symlinks (matching [`set_app_launch_profile`]); invalid `custom_env` entries or
+/// unreadable files degrade gracefully without affecting launches.
 pub fn load_app_launch_profiles(state_dir: &Path) -> BTreeMap<String, AppLaunchProfile> {
     let path = state_dir.join(APP_LAUNCH_PROFILES_FILENAME);
     let Ok(bytes) =
-        crate::fs_safe::read_bytes_bounded_strict(&path, MAX_PROFILE_JSON_BYTES as usize, false)
+        crate::fs_safe::read_bytes_bounded_strict(&path, MAX_PROFILE_JSON_BYTES as usize, true)
     else {
         return BTreeMap::new();
     };
@@ -201,4 +202,64 @@ pub fn set_app_launch_profile(
         true,
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::symlink;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    #[test]
+    fn rejects_symlinked_launch_profiles_on_read() -> std::io::Result<()> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "niridesk-launch-prof-sym-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+
+        let profile_path = dir.join(APP_LAUNCH_PROFILES_FILENAME);
+        let real_path = dir.join("real_profiles.json");
+        let payload = br#"{"steam.desktop":{"gamemode":true}}"#;
+        crate::fs_safe::atomic_write_bytes_strict(&profile_path, payload, 0o600, true)?;
+
+        let regular_loaded = load_app_launch_profiles(&dir);
+        std::fs::rename(&profile_path, &real_path)?;
+        symlink(&real_path, &profile_path)?;
+
+        let symlink_loaded = load_app_launch_profiles(&dir);
+        let write_rejected = set_app_launch_profile(
+            &dir,
+            "other.desktop",
+            &AppLaunchProfile {
+                gamemode: true,
+                ..AppLaunchProfile::default()
+            },
+        )
+        .is_err();
+        let target_intact = crate::fs_safe::read_bytes_bounded_strict(
+            &real_path,
+            MAX_PROFILE_JSON_BYTES as usize,
+            true,
+        )
+        .is_ok_and(|bytes| bytes.as_slice() == payload.as_slice());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            regular_loaded.contains_key("steam.desktop"),
+            "expected regular launch profiles file to load normally"
+        );
+        assert!(
+            symlink_loaded.is_empty(),
+            "expected symlinked launch profiles file to be rejected on read"
+        );
+        assert!(write_rejected, "expected symlinked write to be rejected");
+        assert!(target_intact, "expected symlink target to stay untouched");
+        Ok(())
+    }
 }

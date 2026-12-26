@@ -15,7 +15,8 @@
 //!       (`rot13`), & bidirectional duration converter (`dur`), RFC 4648 Base32 (`b32`), offline
 //!       JSON validator/minifier (`json`), & canonical Roman numeral converter (`roman`), and
 //!       Euclidean GCD/LCM (`gcd`), deterministic primality/factorization (`prime`), & Shannon
-//!       entropy analyzer (`entropy`).
+//!       entropy analyzer (`entropy`), and Levenshtein edit distance (`lev`), ITU-R M.1677 Morse
+//!       code (`morse`), & offline RFC 3986 URL decomposer (`url`).
 //! - **Explicitly does NOT own**: Math/unit/timestamp evaluation (`omniray_eval/`), CSS color
 //!   parsing (`omniray_colors.rs`), or GTK4 launcher rendering (`niridesk-shell`).
 //! - **Safety & anti-hijack invariants**:
@@ -26,7 +27,7 @@
 //!     `"ppi"`, `"dpi"`, `"mask"`, `"netmask"`, `"freq"`, `"period"`, `"base"`, `"radix"`,
 //!     `"mime"`, `"ascii"`, `"semver"`, `"mac"`, `"jwt"`, `"html"`, `"ip"`, `"bits"`, `"hex"`,
 //!     `"sha512"`, `"crc32"`, `"case"`, `"slug"`, `"glob"`, `"ieee"`, `"wc"`, `"rot13"`, `"dur"`,
-//!     `"b32"`, `"json"`, `"roman"`, `"gcd"`, `"prime"`, `"entropy"`)
+//!     `"b32"`, `"json"`, `"roman"`, `"gcd"`, `"prime"`, `"entropy"`, `"lev"`, `"morse"`, `"url"`)
 //!     never hijack desktop app search.
 //!   - Bounded input sizes (`MAX_DEV_INPUT_BYTES = 4096`) and strict non-panicking parsing.
 
@@ -103,6 +104,9 @@ pub fn try_eval_dev_tool(trimmed: &str) -> Option<OmniEvalResult> {
             "gcd" => return sysadmin_tools::eval_gcd(arg.trim()),
             "prime" => return sysadmin_tools::eval_prime(arg.trim()),
             "entropy" => return sysadmin_tools::eval_entropy(arg),
+            "lev" => return sysadmin_tools::eval_lev(arg.trim()),
+            "morse" => return sysadmin_tools::eval_morse(arg),
+            "url" => return sysadmin_tools::eval_url(arg.trim()),
             _ => {}
         }
     }

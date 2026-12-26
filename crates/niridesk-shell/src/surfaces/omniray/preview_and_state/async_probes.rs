@@ -24,6 +24,10 @@ use super::super::query_engine::{
 };
 use crate::state::now_epoch_ms;
 
+/// Matches `power_modes::proc_list::MAX_PROC_SNAPSHOT_ITEMS` so background `/proc` refreshes
+/// stay strictly bounded (the underlying enumerator also enforces `MAX_PROC_SCAN_ENTRIES`).
+const MAX_PROC_SNAPSHOT_ITEMS: usize = 2_048;
+
 impl OmniRaySurface {
     pub(super) fn spawn_file_prefix_scan(&self, q_str: &str) {
         let file_q = q_str.trim_start_matches('.').trim().to_string();
@@ -137,9 +141,10 @@ impl OmniRaySurface {
         let tx_c = self.ui_tx.clone();
         let apps_empty: Vec<DesktopAppEntry> = Vec::new();
         glib::spawn_future_local(async move {
-            let snapshot = gio::spawn_blocking(|| list_user_processes("", usize::MAX))
-                .await
-                .unwrap_or_default();
+            let snapshot =
+                gio::spawn_blocking(|| list_user_processes("", MAX_PROC_SNAPSHOT_ITEMS))
+                    .await
+                    .unwrap_or_default();
             if gen_arc.load(Ordering::Relaxed) != this_gen {
                 return;
             }

@@ -87,33 +87,41 @@ pub(super) fn wire_sync_all_button(btn: &gtk4::Button, ctx: &ActionWiringContext
             &rt,
             async move {
                 let wd_sock = save_outputs_state(&ctrl, outputs_snap).await?;
-                if let Some(global_sel) = full_state_snap.selection.as_ref()
-                    && let Some(path_str) =
-                        resolve_playable_path_for_selection(global_sel, &lib_items)
-                {
-                    let client =
-                        WallpaperdClient::new(&wd_sock).with_timeout(Duration::from_millis(600));
-                    if client.ping().await.is_ok() {
-                        for out_name in &out_names {
-                            let safe_out = sanitize_assignment_display_text(
-                                out_name,
-                                ASSIGNMENT_LOG_TOKEN_MAX_CHARS,
-                            );
-                            let eff = full_state_snap.effective_display_for_output(
-                                Some(&global_sel.path),
-                                Some(out_name),
-                            );
-                            if let Some(req) = build_validated_load_request(
-                                out_name,
-                                path_str.clone(),
-                                &eff,
-                                None,
-                            ) {
-                                if let Err(err) = client.load(req).await {
-                                    tracing::warn!(%err, output = %safe_out, "wallpaperd sync load failed");
+                if let Some(global_sel) = full_state_snap.selection.as_ref() {
+                    let sel_bg = global_sel.clone();
+                    let path_opt = tokio::task::spawn_blocking(move || {
+                        resolve_playable_path_for_selection(&sel_bg, &lib_items)
+                    })
+                    .await
+                    .unwrap_or_else(|err| {
+                        tracing::warn!(%err, "wallpaper sync path resolve task failed");
+                        None
+                    });
+                    if let Some(path_str) = path_opt {
+                        let client = WallpaperdClient::new(&wd_sock)
+                            .with_timeout(Duration::from_millis(600));
+                        if client.ping().await.is_ok() {
+                            for out_name in &out_names {
+                                let safe_out = sanitize_assignment_display_text(
+                                    out_name,
+                                    ASSIGNMENT_LOG_TOKEN_MAX_CHARS,
+                                );
+                                let eff = full_state_snap.effective_display_for_output(
+                                    Some(&global_sel.path),
+                                    Some(out_name),
+                                );
+                                if let Some(req) = build_validated_load_request(
+                                    out_name,
+                                    path_str.clone(),
+                                    &eff,
+                                    None,
+                                ) {
+                                    if let Err(err) = client.load(req).await {
+                                        tracing::warn!(%err, output = %safe_out, "wallpaperd sync load failed");
+                                    }
+                                } else {
+                                    tracing::warn!(output = %safe_out, "skipped wallpaperd sync load due to invalid output or path");
                                 }
-                            } else {
-                                tracing::warn!(output = %safe_out, "skipped wallpaperd sync load due to invalid output or path");
                             }
                         }
                     }
@@ -194,28 +202,46 @@ pub(super) fn wire_independent_shuffle_button(btn: &gtk4::Button, ctx: &ActionWi
                 let client =
                     WallpaperdClient::new(&wd_sock).with_timeout(Duration::from_millis(600));
                 if client.ping().await.is_ok() {
-                    for (out_name, _) in &assigned {
-                        if let Some(sel) = full_state_snap
-                            .output_override(out_name)
-                            .and_then(|o| o.selection.as_ref())
-                            && let Some(path_str) =
-                                resolve_playable_path_for_selection(sel, &lib_items)
+                    let pending_sels: Vec<(String, niridesk_sys::WallpaperSelectionEntry)> =
+                        assigned
+                            .iter()
+                            .filter_map(|(out_name, _)| {
+                                full_state_snap
+                                    .output_override(out_name)
+                                    .and_then(|o| o.selection.as_ref())
+                                    .map(|sel| (out_name.clone(), sel.clone()))
+                            })
+                            .collect();
+                    let resolved_paths = tokio::task::spawn_blocking(move || {
+                        pending_sels
+                            .into_iter()
+                            .filter_map(|(out_name, sel)| {
+                                let path_str =
+                                    resolve_playable_path_for_selection(&sel, &lib_items)?;
+                                Some((out_name, sel.path, path_str))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .await
+                    .unwrap_or_else(|err| {
+                        tracing::warn!(%err, "wallpaper shuffle path resolve task failed");
+                        Vec::new()
+                    });
+                    for (out_name, sel_path, path_str) in resolved_paths {
+                        let safe_out = sanitize_assignment_display_text(
+                            &out_name,
+                            ASSIGNMENT_LOG_TOKEN_MAX_CHARS,
+                        );
+                        let eff = full_state_snap
+                            .effective_display_for_output(Some(&sel_path), Some(&out_name));
+                        if let Some(req) =
+                            build_validated_load_request(&out_name, path_str, &eff, None)
                         {
-                            let safe_out = sanitize_assignment_display_text(
-                                out_name,
-                                ASSIGNMENT_LOG_TOKEN_MAX_CHARS,
-                            );
-                            let eff = full_state_snap
-                                .effective_display_for_output(Some(&sel.path), Some(out_name));
-                            if let Some(req) =
-                                build_validated_load_request(out_name, path_str, &eff, None)
-                            {
-                                if let Err(err) = client.load(req).await {
-                                    tracing::warn!(%err, output = %safe_out, "wallpaperd independent shuffle load failed");
-                                }
-                            } else {
-                                tracing::warn!(output = %safe_out, "skipped wallpaperd shuffle load due to invalid output or path");
+                            if let Err(err) = client.load(req).await {
+                                tracing::warn!(%err, output = %safe_out, "wallpaperd independent shuffle load failed");
                             }
+                        } else {
+                            tracing::warn!(output = %safe_out, "skipped wallpaperd shuffle load due to invalid output or path");
                         }
                     }
                 }

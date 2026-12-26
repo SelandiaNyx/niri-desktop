@@ -6,7 +6,9 @@
 //! - **Explicitly does NOT own**: USB autosuspend (`66-niridesk-usb-no-autosuspend.rules` in
 //!   `hwmon_usb_power.rs`) or RGB permissions (`65-niridesk-rgb.rules`).
 //! - **Safety invariants**: Single-prompt Polkit execution off the GTK main thread; failed or
-//!   rejected toggles revert switch state with a re-entrancy guard.
+//!   rejected toggles revert switch state with a re-entrancy guard; raw device labels and toast
+//!   errors pass through canonical 17-char whitespace-first Bidi/control sanitization while raw
+//!   sysfs/ACPI IDs are preserved verbatim for backend calls.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -24,6 +26,91 @@ use crate::domains::{
     build_section_card, clear_box_children, make_pill_button, set_pointer,
 };
 use crate::runtime::StudioRuntime;
+
+use super::hwmon_usb_power::format_polkit_err;
+
+const MAX_WAKEUP_LABEL_CHARS: usize = 96;
+const MAX_WAKEUP_TOAST_CHARS: usize = 200;
+
+/// Returns `true` for the canonical 17 Unicode Bidi override/isolate/mark, zero-width, word
+/// joiner, and BOM format characters that can reorder or conceal glyphs in single-line UI text.
+const fn is_bidi_or_invisible_format(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Whitespace-first, in-loop bounded canonical 17-char Bidi/control sanitizer for device labels
+/// and toast errors: collapses whitespace before `char::is_control()` so line breaks/tabs never
+/// fuse adjacent tokens, strips control + Bidi/ZWSP/BOM chars, and reserves `'…'` on truncation.
+fn sanitize_wakeup_text(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
+    let mut out_len = 0_usize;
+    let mut pending_space = false;
+    let mut truncated = false;
+
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if ch.is_control() || is_bidi_or_invisible_format(ch) {
+            continue;
+        }
+        let need = usize::from(pending_space) + 1;
+        if out_len.saturating_add(need) > max_chars {
+            truncated = true;
+            break;
+        }
+        if pending_space {
+            out.push(' ');
+            out_len += 1;
+            pending_space = false;
+        }
+        out.push(ch);
+        out_len += 1;
+    }
+
+    if truncated {
+        while out_len >= max_chars && out.pop().is_some() {
+            out_len -= 1;
+        }
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        out.push('…');
+    }
+    out
+}
+
+fn format_wakeup_join_err(
+    fail_zh: &'static str,
+    fail_en: &'static str,
+    raw_err: &str,
+    loc: UiLocale,
+) -> String {
+    let detail = sanitize_wakeup_text(raw_err, MAX_WAKEUP_TOAST_CHARS);
+    let prefix = tr(loc, fail_zh, fail_en);
+    if detail.is_empty() {
+        prefix.to_string()
+    } else {
+        match loc {
+            UiLocale::ZhCn => format!("{prefix}：{detail}"),
+            UiLocale::EnUs => format!("{prefix}: {detail}"),
+        }
+    }
+}
 
 /// Build Domain 6 card `"perf-wakeup-sources"`.
 pub(in crate::domains::performance_gaming) fn build_wakeup_sources_card(
@@ -82,11 +169,37 @@ pub(in crate::domains::performance_gaming) fn build_wakeup_sources_card(
                         ));
                     } else {
                         for dev in &snap.usb {
-                            let sub = format!("{}:{} · {}", dev.vid, dev.pid, dev.sys_id);
+                            let safe_sys_id =
+                                sanitize_wakeup_text(&dev.sys_id, MAX_WAKEUP_LABEL_CHARS);
+                            let safe_vid = sanitize_wakeup_text(&dev.vid, MAX_WAKEUP_LABEL_CHARS);
+                            let safe_pid = sanitize_wakeup_text(&dev.pid, MAX_WAKEUP_LABEL_CHARS);
+                            let safe_label =
+                                sanitize_wakeup_text(&dev.label, MAX_WAKEUP_LABEL_CHARS);
+                            let title_text = if safe_label.is_empty() {
+                                if safe_sys_id.is_empty() {
+                                    tr(loc, "USB 唤醒设备", "USB Wakeup Device").to_string()
+                                } else {
+                                    safe_sys_id.clone()
+                                }
+                            } else {
+                                safe_label
+                            };
+                            let id_pair = match (safe_vid.is_empty(), safe_pid.is_empty()) {
+                                (false, false) => format!("{safe_vid}:{safe_pid}"),
+                                (false, true) => safe_vid,
+                                (true, false) => safe_pid,
+                                (true, true) => String::new(),
+                            };
+                            let sub = match (id_pair.is_empty(), safe_sys_id.is_empty()) {
+                                (false, false) => format!("{id_pair} · {safe_sys_id}"),
+                                (false, true) => id_pair,
+                                (true, false) => safe_sys_id,
+                                (true, true) => String::new(),
+                            };
                             let row = build_list_row(
                                 Some("input-keyboard-symbolic"),
-                                &dev.label,
-                                Some(&sub),
+                                &title_text,
+                                (!sub.is_empty()).then_some(sub.as_str()),
                                 false,
                             );
                             row.title.add_css_class("nd-user-content");
@@ -132,13 +245,27 @@ pub(in crate::domains::performance_gaming) fn build_wakeup_sources_card(
                                             g_c.set(true);
                                             sw_c.set_active(!desired);
                                             g_c.set(false);
-                                            cd_end.toast(&e.to_string());
+                                            let msg = format_polkit_err(
+                                                &e,
+                                                "已取消授权",
+                                                "Authorization cancelled",
+                                                "更新 USB 唤醒策略失败",
+                                                "Failed to update USB wakeup policy",
+                                                loc,
+                                            );
+                                            cd_end.toast(&msg);
                                         }
                                         Err(e) => {
                                             g_c.set(true);
                                             sw_c.set_active(!desired);
                                             g_c.set(false);
-                                            cd_end.toast(&e.to_string());
+                                            let msg = format_wakeup_join_err(
+                                                "更新 USB 唤醒策略失败",
+                                                "Failed to update USB wakeup policy",
+                                                &e.to_string(),
+                                                loc,
+                                            );
+                                            cd_end.toast(&msg);
                                         }
                                     },
                                 );
@@ -157,11 +284,27 @@ pub(in crate::domains::performance_gaming) fn build_wakeup_sources_card(
                         ));
                     } else {
                         for entry in &snap.acpi {
-                            let sub = format!("{} · {}", entry.s_state, entry.label);
+                            let safe_dev =
+                                sanitize_wakeup_text(&entry.device, MAX_WAKEUP_LABEL_CHARS);
+                            let safe_state =
+                                sanitize_wakeup_text(&entry.s_state, MAX_WAKEUP_LABEL_CHARS);
+                            let safe_label =
+                                sanitize_wakeup_text(&entry.label, MAX_WAKEUP_LABEL_CHARS);
+                            let title_text = if safe_dev.is_empty() {
+                                tr(loc, "ACPI 节点", "ACPI Node").to_string()
+                            } else {
+                                safe_dev
+                            };
+                            let sub = match (safe_state.is_empty(), safe_label.is_empty()) {
+                                (false, false) => format!("{safe_state} · {safe_label}"),
+                                (false, true) => safe_state,
+                                (true, false) => safe_label,
+                                (true, true) => String::new(),
+                            };
                             let row = build_list_row(
                                 Some("system-shutdown-symbolic"),
-                                &entry.device,
-                                Some(&sub),
+                                &title_text,
+                                (!sub.is_empty()).then_some(sub.as_str()),
                                 false,
                             );
                             row.title.add_css_class("nd-user-content");
@@ -203,13 +346,27 @@ pub(in crate::domains::performance_gaming) fn build_wakeup_sources_card(
                                             g_c.set(true);
                                             sw_c.set_active(!desired);
                                             g_c.set(false);
-                                            cd_end.toast(&e.to_string());
+                                            let msg = format_polkit_err(
+                                                &e,
+                                                "已取消授权",
+                                                "Authorization cancelled",
+                                                "更新 ACPI 唤醒策略失败",
+                                                "Failed to update ACPI wakeup policy",
+                                                loc,
+                                            );
+                                            cd_end.toast(&msg);
                                         }
                                         Err(e) => {
                                             g_c.set(true);
                                             sw_c.set_active(!desired);
                                             g_c.set(false);
-                                            cd_end.toast(&e.to_string());
+                                            let msg = format_wakeup_join_err(
+                                                "更新 ACPI 唤醒策略失败",
+                                                "Failed to update ACPI wakeup policy",
+                                                &e.to_string(),
+                                                loc,
+                                            );
+                                            cd_end.toast(&msg);
                                         }
                                     },
                                 );

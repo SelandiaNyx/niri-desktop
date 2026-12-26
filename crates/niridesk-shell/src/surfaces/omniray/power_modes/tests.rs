@@ -12,9 +12,11 @@ use super::file_jump::{
 };
 use super::fuzzy_score::{extract_acronym, score_text_fuzzy, score_window_fuzzy};
 use super::proc_list::{
-    UserProcessEntry, filter_cached_user_processes, format_rss_human, is_safe_target_pid,
-    list_user_processes_in,
+    MAX_PROC_SCAN_ENTRIES, MAX_PROC_SNAPSHOT_ITEMS, UserProcessEntry,
+    filter_cached_user_processes, format_rss_human, is_safe_target_pid, list_user_processes_in,
+    sanitize_proc_text,
 };
+use crate::surfaces::omniray::sanitize::is_bidi_format_char;
 
 fn mk_win(id: u64, title: &str, app_id: &str, focused: bool) -> NiriWindow {
     NiriWindow {
@@ -248,4 +250,68 @@ fn open_path_attempts_prefer_gio_and_protect_leading_dash_paths() {
     );
     assert_eq!(rel_attempts[1].0, "xdg-open");
     assert_eq!(rel_attempts[1].1, vec![OsString::from("./-rf --evil")]);
+}
+
+#[test]
+fn proc_list_enforces_snapshot_cap_and_strips_all_17_bidi_format_chars() {
+    assert_eq!(MAX_PROC_SCAN_ENTRIES, 8_192);
+    assert_eq!(MAX_PROC_SNAPSHOT_ITEMS, 2_048);
+    const { assert!(MAX_PROC_SNAPSHOT_ITEMS < MAX_PROC_SCAN_ENTRIES) };
+
+    let all_bidi: [char; 17] = [
+        '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
+        '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}',
+        '\u{2068}', '\u{2069}', '\u{FEFF}',
+    ];
+    for ch in all_bidi {
+        assert!(is_bidi_format_char(ch), "expected {ch:?} to be flagged as Bidi");
+    }
+    assert!(!is_bidi_format_char('a'));
+    assert!(!is_bidi_format_char('中'));
+    let mut dirty = String::from("alpha");
+    dirty.extend(all_bidi);
+    dirty.push_str("\t\n  beta\x07中");
+    assert_eq!(sanitize_proc_text(&dirty), "alpha beta中");
+
+    let base =
+        std::env::temp_dir().join(format!("niridesk-omniray-proc-cap-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let total = MAX_PROC_SNAPSHOT_ITEMS + 25;
+    for idx in 0..total {
+        let pid = 1_000 + idx;
+        let d = base.join(pid.to_string());
+        fs::create_dir_all(&d).unwrap();
+        let rss = if idx == total - 1 {
+            999_999
+        } else if idx < 25 {
+            1
+        } else {
+            100 + idx
+        };
+        let status = format!(
+            "Name:\tproc{idx}\u{202E}\u{2066}\nState:\tS (sleeping)\nUid:\t1000\t1000\t1000\t1000\nVmRSS:\t{rss} kB\n"
+        );
+        fs::write(d.join("status"), status).unwrap();
+        fs::write(d.join("cmdline"), format!("proc{idx}\0--arg")).unwrap();
+    }
+
+    let capped_empty = list_user_processes_in(&base, 42, 1000, "", usize::MAX);
+    assert_eq!(capped_empty.len(), MAX_PROC_SNAPSHOT_ITEMS);
+    assert_eq!(capped_empty[0].pid, (1_000 + total - 1) as i32);
+    assert_eq!(capped_empty[0].rss_kib, 999_999);
+    assert!(!capped_empty[0].name.chars().any(is_bidi_format_char));
+    assert!(
+        capped_empty.iter().all(|p| p.rss_kib > 1),
+        "lowest-RSS entries must be evicted when snapshot exceeds MAX_PROC_SNAPSHOT_ITEMS"
+    );
+
+    let capped_query = list_user_processes_in(&base, 42, 1000, "proc", usize::MAX);
+    assert_eq!(capped_query.len(), MAX_PROC_SNAPSHOT_ITEMS);
+    assert!(
+        capped_query
+            .iter()
+            .all(|p| !p.name.chars().any(is_bidi_format_char))
+    );
+
+    let _ = fs::remove_dir_all(&base);
 }

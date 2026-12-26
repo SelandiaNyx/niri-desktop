@@ -3,7 +3,7 @@
 //! - **What this file owns**: Strict validation, parsing, rendering, atomic `0o600` persistence,
 //!   and clean removal of `$XDG_CONFIG_HOME/environment.d/60-niridesk-proxy.conf`.
 //! - **Fault-isolation boundary**: Never touches sibling `environment.d/*.conf` drop-ins and
-//!   rejects symlinks on write or removal.
+//!   rejects symlinks on read, write, or removal.
 
 use std::collections::HashSet;
 use std::fs;
@@ -370,8 +370,9 @@ pub fn render_proxy_environment_d_conf(cfg: &SystemProxyConfig) -> Result<String
 }
 
 /// Read the isolated proxy configuration from an explicit drop-in file path.
+/// Rejects symlinks (matching [`apply_system_proxy_config_at`]), returning the disabled default.
 pub fn probe_system_proxy_config_at(path: &Path) -> SystemProxyConfig {
-    let Ok(raw) = crate::fs_safe::read_string_bounded_strict(path, 256 * 1024, false) else {
+    let Ok(raw) = crate::fs_safe::read_string_bounded_strict(path, 256 * 1024, true) else {
         return SystemProxyConfig {
             enabled: false,
             http_proxy: String::new(),

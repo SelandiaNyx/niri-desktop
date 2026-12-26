@@ -35,45 +35,100 @@ pub struct StatusNotifierWatcherHandle {
 }
 
 impl StatusNotifierWatcherHandle {
+    /// Bounded internal D-Bus timeout for standalone session connect and watcher registration.
+    pub(in crate::sni_tray) const STARTUP_DBUS_TIMEOUT: Duration = Duration::from_secs(5);
+
+    pub(in crate::sni_tray) async fn with_startup_timeout<T, F>(
+        deadline: tokio::time::Instant,
+        timeout: Duration,
+        context: &str,
+        fut: F,
+    ) -> Result<T, SniError>
+    where
+        F: std::future::Future<Output = Result<T, zbus::Error>>,
+    {
+        match tokio::time::timeout_at(deadline, fut).await {
+            Ok(Ok(val)) => Ok(val),
+            Ok(Err(err)) => Err(SniError::Zbus(err)),
+            Err(_) => Err(SniError::Fdo(zbus::fdo::Error::Timeout(format!(
+                "{context} timed out after {}ms",
+                timeout.as_millis()
+            )))),
+        }
+    }
+
     /// Start `StatusNotifierWatcher` (`org.kde.StatusNotifierWatcher` +
     /// `org.freedesktop.StatusNotifierWatcher`) at `/StatusNotifierWatcher` on the session bus,
     /// register `org.kde.StatusNotifierHost-<pid>`, and monitor `NameOwnerChanged` disconnects.
+    ///
+    /// Enforces a shared internal [`Self::STARTUP_DBUS_TIMEOUT`] (5 s) across session connect,
+    /// object serving, bus name acquisition, and host signal emission so standalone callers never
+    /// hang indefinitely.
     pub async fn start_session() -> Result<Self, SniError> {
-        let conn = Connection::session().await?;
-        Self::start_on_connection(conn).await
+        let timeout = Self::STARTUP_DBUS_TIMEOUT;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let conn = Self::with_startup_timeout(
+            deadline,
+            timeout,
+            "StatusNotifierWatcher session bus connect",
+            Connection::session(),
+        )
+        .await?;
+        Self::start_on_connection_until(conn, deadline, timeout).await
     }
 
     /// Start on an explicit `zbus::Connection` (supports isolated `dbus-daemon` tests as well as live session).
     pub async fn start_on_connection(conn: Connection) -> Result<Self, SniError> {
+        let timeout = Self::STARTUP_DBUS_TIMEOUT;
+        let deadline = tokio::time::Instant::now() + timeout;
+        Self::start_on_connection_until(conn, deadline, timeout).await
+    }
+
+    async fn start_on_connection_until(
+        conn: Connection,
+        deadline: tokio::time::Instant,
+        timeout: Duration,
+    ) -> Result<Self, SniError> {
         let (shared, items_rx, _initial_ev_rx) = WatcherSharedState::new();
 
-        conn.object_server()
-            .at(
-                SNI_WATCHER_OBJECT_PATH,
-                KdeStatusNotifierWatcherObj {
-                    shared: Arc::clone(&shared),
-                },
-            )
-            .await?;
-        conn.object_server()
-            .at(
-                SNI_WATCHER_OBJECT_PATH,
-                FdoStatusNotifierWatcherObj {
-                    shared: Arc::clone(&shared),
-                },
-            )
-            .await?;
+        // Bound `object_server().at(...)`, `request_name(...)`, and initial signal emission under
+        // the shared startup deadline before spawning background tasks (zero leaked tasks on timeout).
+        Self::with_startup_timeout(
+            deadline,
+            timeout,
+            "StatusNotifierWatcher D-Bus registration",
+            async {
+                conn.object_server()
+                    .at(
+                        SNI_WATCHER_OBJECT_PATH,
+                        KdeStatusNotifierWatcherObj {
+                            shared: Arc::clone(&shared),
+                        },
+                    )
+                    .await?;
+                conn.object_server()
+                    .at(
+                        SNI_WATCHER_OBJECT_PATH,
+                        FdoStatusNotifierWatcherObj {
+                            shared: Arc::clone(&shared),
+                        },
+                    )
+                    .await?;
 
-        // Request primary KDE watcher bus name and best-effort Freedesktop alias + Host names.
-        conn.request_name(SNI_WATCHER_KDE_BUS_NAME).await?;
-        let _ = conn.request_name(SNI_WATCHER_FDO_BUS_NAME).await;
+                // Request primary KDE watcher bus name and best-effort Freedesktop alias + Host names.
+                conn.request_name(SNI_WATCHER_KDE_BUS_NAME).await?;
+                let _ = conn.request_name(SNI_WATCHER_FDO_BUS_NAME).await;
 
-        let pid = std::process::id();
-        let kde_host = format!("org.kde.StatusNotifierHost-{pid}");
-        let fdo_host = format!("org.freedesktop.StatusNotifierHost-{pid}");
-        let _ = conn.request_name(kde_host.as_str()).await;
-        let _ = conn.request_name(fdo_host.as_str()).await;
-        emit_watcher_host_registered(&conn).await;
+                let pid = std::process::id();
+                let kde_host = format!("org.kde.StatusNotifierHost-{pid}");
+                let fdo_host = format!("org.freedesktop.StatusNotifierHost-{pid}");
+                let _ = conn.request_name(kde_host.as_str()).await;
+                let _ = conn.request_name(fdo_host.as_str()).await;
+                emit_watcher_host_registered(&conn).await;
+                Ok::<(), zbus::Error>(())
+            },
+        )
+        .await?;
 
         let monitor_conn = conn.clone();
         let monitor_shared = Arc::clone(&shared);

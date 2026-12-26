@@ -1,18 +1,27 @@
 //! UID-filtered `/proc` user process quick-manager (`!`) for Omni-Ray.
 //!
 //! - **What this file owns**: `UserProcessEntry`, `is_safe_target_pid`, bounded `/proc`
-//!   status (`16 KiB`) and cmdline (`512 B`) readers, Bidi/control text sanitization,
+//!   scan/snapshot caps (`MAX_PROC_SCAN_ENTRIES`, `MAX_PROC_SNAPSHOT_ITEMS`), status (`16 KiB`)
+//!   and cmdline (`512 B`) readers, Bidi/control text sanitization (via shared `sanitize`),
 //!   `filter_cached_user_processes` (with fuzzy fallback), `list_user_processes`, and
 //!   `format_rss_human`.
 //! - **Safety invariants**: Strictly restricts targets to `pid > 1`, `pid != own_pid`, and
 //!   `uid == euid`; strips control and Unicode Bidi format characters from untrusted process names.
 
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 use std::fs;
 use std::io::Read;
 use std::path::Path;
 
+use crate::surfaces::omniray::sanitize::is_bidi_format_char;
+
 use super::fuzzy_score::score_text_fuzzy;
 
+/// Maximum `/proc` directory entries inspected per snapshot to bound syscalls and latency.
+pub(super) const MAX_PROC_SCAN_ENTRIES: usize = 8_192;
+/// Maximum matching user process entries retained in a single `/proc` snapshot.
+pub(super) const MAX_PROC_SNAPSHOT_ITEMS: usize = 2_048;
 /// Maximum bytes read from `/proc/<pid>/status`.
 pub(super) const MAX_PROC_STATUS_BYTES: u64 = 16 * 1024;
 /// Maximum bytes read from `/proc/<pid>/cmdline`.
@@ -34,15 +43,7 @@ pub(super) fn sanitize_proc_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut pending_space = false;
     for ch in raw.chars() {
-        if matches!(
-            ch,
-            '\u{061C}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2060}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{FEFF}'
-        ) {
+        if is_bidi_format_char(ch) {
             continue;
         }
         if matches!(ch, '\n' | '\r' | '\t' | ' ') {
@@ -136,7 +137,47 @@ pub(crate) fn list_user_processes(query: &str, limit: usize) -> Vec<UserProcessE
     list_user_processes_in(Path::new("/proc"), own_pid, current_uid, query, limit)
 }
 
+/// Reverse display priority so `BinaryHeap::peek()` yields the weakest entry to evict:
+/// lower score > higher score; lower RSS > higher RSS; higher PID > lower PID.
+fn cmp_proc_key(a: (f64, u64, i32), b: (f64, u64, i32)) -> Ordering {
+    b.0.total_cmp(&a.0)
+        .then_with(|| b.1.cmp(&a.1))
+        .then_with(|| a.2.cmp(&b.2))
+}
+
+struct RankedProc {
+    score: f64,
+    rss_kib: u64,
+    pid: i32,
+    entry: UserProcessEntry,
+}
+
+impl PartialEq for RankedProc {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for RankedProc {}
+
+impl PartialOrd for RankedProc {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for RankedProc {
+    fn cmp(&self, other: &Self) -> Ordering {
+        cmp_proc_key(
+            (self.score, self.rss_kib, self.pid),
+            (other.score, other.rss_kib, other.pid),
+        )
+    }
+}
+
 /// Testable `/proc` enumerator scoped to `proc_root` with explicit `own_pid` and `current_uid`.
+/// Scans at most [`MAX_PROC_SCAN_ENTRIES`] directory entries and retains at most
+/// [`MAX_PROC_SNAPSHOT_ITEMS`] highest-ranked matches.
 pub(crate) fn list_user_processes_in(
     proc_root: &Path,
     own_pid: u32,
@@ -144,16 +185,17 @@ pub(crate) fn list_user_processes_in(
     query: &str,
     limit: usize,
 ) -> Vec<UserProcessEntry> {
-    if limit == 0 {
+    let effective_limit = limit.min(MAX_PROC_SNAPSHOT_ITEMS);
+    if effective_limit == 0 {
         return Vec::new();
     }
     let Ok(read_dir) = fs::read_dir(proc_root) else {
         return Vec::new();
     };
     let q_low = query.trim().to_lowercase();
-    let mut ranked: Vec<(f64, u64, i32, UserProcessEntry)> = Vec::new();
+    let mut top: BinaryHeap<RankedProc> = BinaryHeap::with_capacity(effective_limit.min(64));
 
-    for entry_res in read_dir {
+    for entry_res in read_dir.take(MAX_PROC_SCAN_ENTRIES) {
         let Ok(entry) = entry_res else {
             continue;
         };
@@ -180,6 +222,15 @@ pub(crate) fn list_user_processes_in(
         if !is_safe_target_pid(pid, own_pid, uid, current_uid) {
             continue;
         }
+        if q_low.is_empty() && top.len() >= effective_limit {
+            let dominates_worst = top.peek().is_some_and(|worst| {
+                cmp_proc_key((1.0, rss_kib, pid), (worst.score, worst.rss_kib, worst.pid))
+                    == Ordering::Less
+            });
+            if !dominates_worst {
+                continue;
+            }
+        }
         let cmdline = read_proc_cmdline_bounded(&proc_dir.join("cmdline"));
 
         let score = if q_low.is_empty() {
@@ -200,26 +251,30 @@ pub(crate) fn list_user_processes_in(
             continue;
         }
 
-        ranked.push((
+        let candidate = RankedProc {
             score,
             rss_kib,
             pid,
-            UserProcessEntry {
+            entry: UserProcessEntry {
                 pid,
                 name,
                 cmdline,
                 rss_kib,
                 state,
             },
-        ));
+        };
+        if top.len() < effective_limit {
+            top.push(candidate);
+        } else {
+            let beats_worst = top.peek().is_some_and(|worst| candidate < *worst);
+            if beats_worst {
+                let _ = top.pop();
+                top.push(candidate);
+            }
+        }
     }
 
-    ranked.sort_by(|a, b| {
-        b.0.total_cmp(&a.0)
-            .then_with(|| b.1.cmp(&a.1))
-            .then_with(|| a.2.cmp(&b.2))
-    });
-    ranked.into_iter().take(limit).map(|(_, _, _, p)| p).collect()
+    top.into_sorted_vec().into_iter().map(|r| r.entry).collect()
 }
 
 fn read_proc_status_bounded(path: &Path) -> Option<String> {

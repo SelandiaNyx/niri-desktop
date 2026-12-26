@@ -17,7 +17,8 @@ use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::{StudioTab, UiLocale};
 use niridesk_sys::{
-    NiriCast, NiriCastKind, NiriCastTarget, NiriClient, NiriWindow, load_custom_window_rules,
+    NiriCast, NiriCastKind, NiriCastTarget, NiriClient, NiriError, NiriWindow,
+    load_custom_window_rules,
 };
 
 use crate::domains::{
@@ -28,6 +29,8 @@ use crate::runtime::StudioRuntime;
 
 /// Max visible Unicode scalar values for sanitized compositor output names.
 const MAX_OUTPUT_NAME_CHARS: usize = 64;
+/// Max visible Unicode scalar values for sanitized compositor error toast bodies.
+const MAX_CAST_ERROR_CHARS: usize = 200;
 
 /// Canonical 17-char set of Unicode Bidi overrides/isolates/marks, ZWSP/ZWNJ/ZWJ, WJ, and BOM.
 const fn is_bidi_or_format_char(ch: char) -> bool {
@@ -82,6 +85,44 @@ fn sanitize_cast_display_text(raw: &str, max_chars: usize) -> String {
         out.push('…');
     }
     out
+}
+
+/// Format a compositor cast-action error as a sanitized single-language toast message.
+fn format_cast_error(err: &NiriError, loc: UiLocale) -> String {
+    let raw = match err {
+        NiriError::SocketNotFound => {
+            return tr(
+                loc,
+                "投屏操作失败：未连接到合成器",
+                "Cast action failed: compositor IPC offline",
+            )
+            .to_string();
+        }
+        other => other.to_string(),
+    };
+    let cleaned = sanitize_cast_display_text(&raw, MAX_CAST_ERROR_CHARS);
+    let body = if cleaned.is_empty() {
+        tr(loc, "未知错误", "unknown error").to_string()
+    } else {
+        cleaned
+    };
+    match loc {
+        UiLocale::ZhCn => format!("投屏操作失败：{body}"),
+        UiLocale::EnUs => format!("Cast action failed: {body}"),
+    }
+}
+
+/// Run a cast IPC action scoped to the current coordinator generation and toast sanitized errors.
+fn spawn_cast_action<Fut>(rt: &StudioRuntime, coord: &DomainCoordinator, loc: UiLocale, fut: Fut)
+where
+    Fut: std::future::Future<Output = Result<(), NiriError>> + Send + 'static,
+{
+    let cd_end = coord.clone();
+    coord.spawn_scoped(rt, fut, move |res| {
+        if let Err(err) = res {
+            cd_end.toast(&format_cast_error(&err, loc));
+        }
+    });
 }
 
 /// Build Card `"capture-dynamic-cast"` for Domain 4 Sub-Tab `"capture"`.
@@ -143,6 +184,7 @@ pub(super) fn build_screencast_control_card(
                 return;
             }
             let rt_inner = rt.clone();
+            let coord_done = coord_c.clone();
             let list_done_w = list_w.clone();
             let badge_done_w = badge_w.clone();
             coord_c.spawn_scoped(
@@ -263,14 +305,12 @@ pub(super) fn build_screencast_control_card(
                                 set_pointer(&win_btn);
                                 if let Some(wid) = win_target_id {
                                     let r = rt_inner.clone();
+                                    let cd = coord_done.clone();
                                     win_btn.connect_clicked(move |_| {
-                                        r.spawn_on_main(
-                                            async move {
-                                                let c = NiriClient::from_env()?;
-                                                c.set_dynamic_cast_window(Some(wid)).await
-                                            },
-                                            |_| {},
-                                        );
+                                        spawn_cast_action(&r, &cd, loc, async move {
+                                            let c = NiriClient::from_env()?;
+                                            c.set_dynamic_cast_window(Some(wid)).await
+                                        });
                                     });
                                 }
                                 row.trailing.append(&win_btn);
@@ -282,15 +322,13 @@ pub(super) fn build_screencast_control_card(
                                 set_pointer(&mon_btn);
                                 if let Some(out_name) = mon_target_name {
                                     let r = rt_inner.clone();
+                                    let cd = coord_done.clone();
                                     mon_btn.connect_clicked(move |_| {
                                         let name_c = out_name.clone();
-                                        r.spawn_on_main(
-                                            async move {
-                                                let c = NiriClient::from_env()?;
-                                                c.set_dynamic_cast_monitor(Some(name_c)).await
-                                            },
-                                            |_| {},
-                                        );
+                                        spawn_cast_action(&r, &cd, loc, async move {
+                                            let c = NiriClient::from_env()?;
+                                            c.set_dynamic_cast_monitor(Some(name_c)).await
+                                        });
                                     });
                                 }
                                 row.trailing.append(&mon_btn);
@@ -300,14 +338,12 @@ pub(super) fn build_screencast_control_card(
                                 set_pointer(&clr_btn);
                                 {
                                     let r = rt_inner.clone();
+                                    let cd = coord_done.clone();
                                     clr_btn.connect_clicked(move |_| {
-                                        r.spawn_on_main(
-                                            async move {
-                                                let c = NiriClient::from_env()?;
-                                                c.clear_dynamic_cast_target().await
-                                            },
-                                            |_| {},
-                                        );
+                                        spawn_cast_action(&r, &cd, loc, async move {
+                                            let c = NiriClient::from_env()?;
+                                            c.clear_dynamic_cast_target().await
+                                        });
                                     });
                                 }
                                 row.trailing.append(&clr_btn);
@@ -319,14 +355,12 @@ pub(super) fn build_screencast_control_card(
                                 set_pointer(&stop_btn);
                                 let sid = cast.session_id;
                                 let r = rt_inner.clone();
+                                let cd = coord_done.clone();
                                 stop_btn.connect_clicked(move |_| {
-                                    r.spawn_on_main(
-                                        async move {
-                                            let c = NiriClient::from_env()?;
-                                            c.stop_cast(sid).await
-                                        },
-                                        |_| {},
-                                    );
+                                    spawn_cast_action(&r, &cd, loc, async move {
+                                        let c = NiriClient::from_env()?;
+                                        c.stop_cast(sid).await
+                                    });
                                 });
                                 row.trailing.append(&stop_btn);
                             }

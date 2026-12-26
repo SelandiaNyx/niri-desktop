@@ -4,12 +4,13 @@
 //! # Safety & Invariants
 //! - Raster icon files read once via `fs_safe::read_bytes_bounded_strict` (`4 MiB` cap) and decode
 //!   from a `gio::MemoryInputStream` (zero TOCTOU, rejects directories/FIFOs/oversized files).
-//! - SVG files (disk and `resource://`) are capped at `2 MiB`.
+//! - SVG and non-local (`resource://`) files are read with bounded caps (`2 MiB` SVG, `4 MiB` raster)
+//!   via `query_info` size pre-check plus a capped stream read loop (`max_bytes + 1`).
 //! - `find_icon_file_in_dir` enforces `is_safe_icon_lookup_name` and rejects relative/`..` theme dirs.
 
 use std::path::{Component, Path, PathBuf};
 
-use gio::prelude::FileExt;
+use gio::prelude::{FileExt, InputStreamExtManual};
 use niridesk_design::Rgb;
 use niridesk_ipc::stage::MAX_STAGE_TRAY_ICON_PX;
 use niridesk_sys::fs_safe::read_bytes_bounded_strict;
@@ -113,6 +114,68 @@ fn pixbuf_to_centered_rgba8(
     }
 }
 
+fn decode_bytes_with_pixbuf(bytes: Vec<u8>, target_px: u16) -> Option<(u16, u16, Vec<u8>)> {
+    let dim = target_px.clamp(16, MAX_STAGE_TRAY_ICON_PX);
+    let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from_owned(bytes));
+    let px = i32::from(dim);
+    let pb = gtk4::gdk_pixbuf::Pixbuf::from_stream_at_scale(
+        &stream,
+        px,
+        px,
+        true,
+        gtk4::gio::Cancellable::NONE,
+    )
+    .ok()?;
+    pixbuf_to_centered_rgba8(&pb, target_px)
+}
+
+/// Reads a non-local `gio::File` (such as `resource://`) strictly bounded to `max_bytes`
+/// before buffering the full payload: pre-checks `standard::size` when available and reads
+/// chunks capped at `max_bytes + 1`, rejecting empty or oversized streams.
+fn read_gio_file_bounded(file: &gtk4::gio::File, max_bytes: usize) -> Option<Vec<u8>> {
+    let mut prealloc = 0_usize;
+    let size_attr = gio::FILE_ATTRIBUTE_STANDARD_SIZE.as_str();
+    if let Ok(info) = file.query_info(
+        size_attr,
+        gio::FileQueryInfoFlags::NONE,
+        gtk4::gio::Cancellable::NONE,
+    ) && info.has_attribute(size_attr)
+    {
+        let sz = info.size();
+        if sz < 0 {
+            return None;
+        }
+        let sz_u = usize::try_from(sz).ok()?;
+        if sz_u > max_bytes {
+            return None;
+        }
+        prealloc = sz_u;
+    }
+    let stream = file.read(gtk4::gio::Cancellable::NONE).ok()?;
+    let limit_plus_one = max_bytes.checked_add(1)?;
+    let mut out = Vec::with_capacity(prealloc.min(64 * 1024));
+    let mut chunk = [0_u8; 8192];
+    loop {
+        let remaining = limit_plus_one - out.len();
+        let to_read = remaining.min(chunk.len());
+        let n = stream
+            .read(&mut chunk[..to_read], gtk4::gio::Cancellable::NONE)
+            .ok()?;
+        if n == 0 {
+            break;
+        }
+        if n > to_read {
+            return None;
+        }
+        let slice = chunk.get(..n)?;
+        out.extend_from_slice(slice);
+        if out.len() > max_bytes {
+            return None;
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
 pub(super) fn load_pixbuf_as_centered_rgba8(
     path: &Path,
     target_px: u16,
@@ -128,17 +191,7 @@ pub(super) fn load_pixbuf_as_centered_rgba8(
         return Some(img);
     }
     let bytes = read_bytes_bounded_strict(path, MAX_ICON_RASTER_BYTES, false).ok()?;
-    let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from_owned(bytes));
-    let px = i32::from(dim);
-    let pb = gtk4::gdk_pixbuf::Pixbuf::from_stream_at_scale(
-        &stream,
-        px,
-        px,
-        true,
-        gtk4::gio::Cancellable::NONE,
-    )
-    .ok()?;
-    pixbuf_to_centered_rgba8(&pb, target_px)
+    decode_bytes_with_pixbuf(bytes, target_px)
 }
 
 fn load_gio_file_as_centered_rgba8(
@@ -150,24 +203,15 @@ fn load_gio_file_as_centered_rgba8(
     }
     // Supports embedded `resource://` Adwaita symbolic icons on minimal Arch installs.
     let dim = target_px.clamp(16, MAX_STAGE_TRAY_ICON_PX);
-    if file.uri().to_ascii_lowercase().ends_with(".svg")
-        && let Ok((bytes, _)) = file.load_bytes(gtk4::gio::Cancellable::NONE)
-        && bytes.len() <= MAX_ICON_SVG_BYTES
-        && let Some(img) = rasterize_svg_rgba8(&bytes, dim, dim, None)
-    {
-        return Some(img);
+    if file.uri().to_ascii_lowercase().ends_with(".svg") {
+        let bytes = read_gio_file_bounded(file, MAX_ICON_SVG_BYTES)?;
+        if let Some(img) = rasterize_svg_rgba8(&bytes, dim, dim, None) {
+            return Some(img);
+        }
+        return decode_bytes_with_pixbuf(bytes, target_px);
     }
-    let stream = file.read(gtk4::gio::Cancellable::NONE).ok()?;
-    let px = i32::from(dim);
-    let pb = gtk4::gdk_pixbuf::Pixbuf::from_stream_at_scale(
-        &stream,
-        px,
-        px,
-        true,
-        gtk4::gio::Cancellable::NONE,
-    )
-    .ok()?;
-    pixbuf_to_centered_rgba8(&pb, target_px)
+    let bytes = read_gio_file_bounded(file, MAX_ICON_RASTER_BYTES)?;
+    decode_bytes_with_pixbuf(bytes, target_px)
 }
 
 pub(super) fn find_icon_file_in_dir(theme_dir: &Path, icon_name: &str) -> Option<PathBuf> {

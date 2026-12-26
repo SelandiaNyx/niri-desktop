@@ -186,14 +186,29 @@ pub fn remove_snippet_in(path: &Path, key: &str) -> std::io::Result<(Vec<Snippet
     Ok((list, removed))
 }
 
-/// Validate a snippet key (non-empty, `<= 64` chars, no whitespace or control characters, no `=`).
+/// Canonical 17-character Unicode Bidi override/isolate and invisible zero-width format set.
+#[inline]
+fn is_bidi_or_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Validate a snippet key (non-empty, `<= 64` chars, no whitespace, control, canonical 17-char
+/// Bidi/BOM/ZWSP format characters, or `=`).
 pub fn is_valid_snippet_key(key: &str) -> bool {
     let len = key.chars().count();
     len > 0
         && len <= MAX_SNIPPET_KEY_CHARS
-        && !key
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || c == '=')
+        && !key.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || is_bidi_or_format_char(c) || c == '='
+        })
 }
 
 /// Parse inline snippet commands after the `;` prefix:
@@ -334,4 +349,25 @@ pub(crate) fn unix_secs_to_ymd_hms(secs: i64) -> (i64, u32, u32, u32, u32, u32) 
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
     let year = y + i64::from(m <= 2);
     (year, m, d, hour, minute, second)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_SNIPPET_KEY_CHARS, is_valid_snippet_key, parse_snippet_command};
+
+    #[test]
+    fn snippet_key_rejects_canonical_17_bidi_bom_zwsp_chars() {
+        let bidi_all = "\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}";
+        for ch in bidi_all.chars() {
+            assert!(!is_valid_snippet_key(&format!("{ch}key")));
+            assert!(!is_valid_snippet_key(&format!("k{ch}ey")));
+            assert!(!is_valid_snippet_key(&format!("key{ch}")));
+            assert!(parse_snippet_command(&format!("+ k{ch}ey = value")).is_none());
+            assert!(parse_snippet_command(&format!("- k{ch}ey")).is_none());
+        }
+        assert!(is_valid_snippet_key("mail"));
+        assert!(is_valid_snippet_key("签名_1"));
+        assert!(is_valid_snippet_key(&"a".repeat(MAX_SNIPPET_KEY_CHARS)));
+        assert!(!is_valid_snippet_key(&"a".repeat(MAX_SNIPPET_KEY_CHARS + 1)));
+    }
 }
