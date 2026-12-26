@@ -6,7 +6,6 @@
 //!   `resolve_theme_pair_from_appearance`, and `resolve_initial_theme`.
 //! - **Explicitly does NOT touch**: Never mutates GTK CSS providers or persists theme state.
 
-use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -75,20 +74,15 @@ pub fn is_supported_raster_image(path: &Path) -> bool {
     )
 }
 
-/// Resolve an emblem/logo SVG path from `niri/assets/` if present on disk.
+/// Resolve an emblem/logo SVG path from `$XDG_CONFIG_HOME/niri/assets/` (else trusted
+/// `$HOME/.config/niri/assets/`) if present on disk. Never searches `env::current_dir()` so
+/// launching from an untrusted working directory cannot hijack brand assets.
 pub fn resolve_brand_svg_path() -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Ok(cwd) = env::current_dir() {
-        candidates.push(cwd.join("niri/assets/miku/miku-01-mark.svg"));
-        candidates.push(cwd.join("niri/assets/niridesk-glass.svg"));
-    }
-    if let Some(cfg) = env::var_os("XDG_CONFIG_HOME").map(PathBuf::from) {
-        candidates.push(cfg.join("niri/assets/miku/miku-01-mark.svg"));
-        candidates.push(cfg.join("niri/assets/niridesk-glass.svg"));
-    } else if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
-        candidates.push(home.join(".config/niri/assets/miku/miku-01-mark.svg"));
-        candidates.push(home.join(".config/niri/assets/niridesk-glass.svg"));
-    }
+    let cfg = niridesk_sys::fs_safe::resolve_xdg_dir_strict("XDG_CONFIG_HOME", ".config").ok()?;
+    let candidates = [
+        cfg.join("niri/assets/miku/miku-01-mark.svg"),
+        cfg.join("niri/assets/niridesk-glass.svg"),
+    ];
     candidates.into_iter().find(|p| p.is_file())
 }
 

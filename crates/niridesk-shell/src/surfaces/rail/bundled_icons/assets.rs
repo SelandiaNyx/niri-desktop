@@ -10,14 +10,13 @@
 //!   - Pure-fill symbolic Instrument Strip hardware telemetry icons (`niridesk-telem-cpu-symbolic.svg`,
 //!     `niridesk-telem-gpu-symbolic.svg`, `niridesk-telem-mem-symbolic.svg`, 16×16).
 //! - Disk-first lookup ([`resolve_bundled_asset_path`]) honoring user-customized overrides under
-//!   `niri/assets/` or `$XDG_CONFIG_HOME/niri/assets/`, falling back unconditionally to the
-//!   embedded bytes on any minimal Arch Linux installation.
+//!   `$XDG_CONFIG_HOME/niri/assets/` (or trusted `$HOME/.config/niri/assets/`), falling back
+//!   unconditionally to the embedded bytes on any minimal Arch Linux installation.
 //!
 //! ## What This File Does NOT Own
 //! - SVG rasterization, Cairo/librsvg FFI, or `gdk4::MemoryTexture` construction.
 
-use std::env;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
 pub(super) const BRAND_HORIZ_DARK_SVG: &[u8] =
@@ -50,18 +49,19 @@ pub(crate) enum TelemGlyph {
     Mem = 2,
 }
 
-/// Resolve a bundled asset relative to `niri/assets/` (dev tree or `$XDG_CONFIG_HOME/niri/assets/`).
+/// Resolve a bundled asset relative to `$XDG_CONFIG_HOME/niri/assets/` (or trusted
+/// `$HOME/.config/niri/assets/`). Never searches `env::current_dir()` and rejects absolute or
+/// traversal path components so untrusted CWDs cannot hijack bundled icons.
 pub(super) fn resolve_bundled_asset_path(rel_under_assets: &str) -> Option<PathBuf> {
-    let mut candidates = Vec::with_capacity(3);
-    if let Ok(cwd) = env::current_dir() {
-        candidates.push(cwd.join("niri/assets").join(rel_under_assets));
+    let rel = Path::new(rel_under_assets);
+    if rel.as_os_str().is_empty()
+        || !rel.components().all(|c| matches!(c, Component::Normal(_)))
+    {
+        return None;
     }
-    if let Some(cfg) = env::var_os("XDG_CONFIG_HOME").map(PathBuf::from) {
-        candidates.push(cfg.join("niri/assets").join(rel_under_assets));
-    } else if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
-        candidates.push(home.join(".config/niri/assets").join(rel_under_assets));
-    }
-    candidates.into_iter().find(|p| p.is_file())
+    let cfg = niridesk_sys::fs_safe::resolve_xdg_dir_strict("XDG_CONFIG_HOME", ".config").ok()?;
+    let candidate = cfg.join("niri/assets").join(rel);
+    candidate.is_file().then_some(candidate)
 }
 
 fn load_override_or_embedded(rel: &str, embedded: &[u8]) -> Vec<u8> {

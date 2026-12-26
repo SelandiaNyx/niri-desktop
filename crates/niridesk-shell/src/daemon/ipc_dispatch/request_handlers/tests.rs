@@ -1,9 +1,35 @@
 //! Unit tests for IPC input validators and error-snippet sanitization in `request_handlers`.
+//!
+//! ## What This File Owns
+//! - Boundary, trimming, UTF-8 scalar/byte limit, control-character, and Unicode Bidi checks for
+//!   `validate_workspace_name`, `validate_cast_output_name`, and `validate_wallpaper_ipc_path`.
+//! - Traversal, allowlist, and length checks for sibling validators invoked by `request_handlers`
+//!   (`is_valid_studio_card_id` and `is_valid_iana_timezone`).
+//! - Stripping and truncation boundary tests for `sanitize_error_snippet`.
+//!
+//! ## What This File Does NOT Own
+//! - Live GTK4 coordinator dispatch tests (requires a Wayland/display session).
+
+use niridesk_ipc::is_valid_studio_card_id;
+use niridesk_sys::is_valid_iana_timezone;
+use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
 
 use super::{
-    MAX_WALLPAPER_PATH_BYTES, sanitize_error_snippet, validate_cast_output_name,
-    validate_wallpaper_ipc_path, validate_workspace_name,
+    MAX_IPC_LABEL_CHARS, MAX_WALLPAPER_PATH_BYTES, sanitize_error_snippet,
+    validate_cast_output_name, validate_wallpaper_ipc_path, validate_workspace_name,
 };
+
+const ALL_17_BIDI: [char; 17] = [
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
+    '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    '\u{FEFF}',
+];
+
+fn all_c0_del_c1_controls() -> impl Iterator<Item = char> {
+    ('\u{0000}'..='\u{001F}')
+        .chain(std::iter::once('\u{007F}'))
+        .chain('\u{0080}'..='\u{009F}')
+}
 
 #[test]
 fn ipc_validators_reject_empty_bidi_control_and_oversized_inputs() {
@@ -46,4 +72,312 @@ fn sanitize_error_snippet_strips_bidi_controls_and_caps_length() {
     let long = "甲乙丙丁戊己庚辛";
     assert_eq!(sanitize_error_snippet(long, 4), "甲乙丙丁…");
     assert_eq!(sanitize_error_snippet("ok", 4), "ok");
+}
+
+#[test]
+fn workspace_name_validator_enforces_exact_scalar_bounds_and_trimming() {
+    let err_empty = Err("workspace name must be non-empty");
+    for empty in ["", "   ", "\t\r\n", "\u{00A0}\u{3000}"] {
+        assert_eq!(validate_workspace_name(empty), err_empty, "empty={empty:?}");
+    }
+
+    let ascii_max = "w".repeat(MAX_IPC_LABEL_CHARS);
+    assert_eq!(
+        validate_workspace_name(&format!("  \t{ascii_max}\r\n  ")),
+        Ok(ascii_max.clone())
+    );
+    assert_eq!(
+        validate_workspace_name(&format!("{ascii_max}x")),
+        Err("workspace name exceeds 64 characters")
+    );
+
+    // Limit is measured in Unicode scalar values, not UTF-8 byte length.
+    let cjk_max = "工".repeat(MAX_IPC_LABEL_CHARS);
+    assert_eq!(validate_workspace_name(&cjk_max), Ok(cjk_max.clone()));
+    assert_eq!(
+        validate_workspace_name(&format!("{cjk_max}作")),
+        Err("workspace name exceeds 64 characters")
+    );
+
+    let emoji_max = "🦀".repeat(MAX_IPC_LABEL_CHARS);
+    assert_eq!(validate_workspace_name(&emoji_max), Ok(emoji_max.clone()));
+    assert_eq!(
+        validate_workspace_name(&format!("{emoji_max}🦀")),
+        Err("workspace name exceeds 64 characters")
+    );
+
+    assert_eq!(
+        validate_workspace_name("  dev / main - 01  "),
+        Ok("dev / main - 01".to_string())
+    );
+}
+
+#[test]
+fn workspace_name_validator_rejects_all_17_bidi_and_all_65_controls() {
+    let err_hostile = Err("workspace name must contain no control or bidi formatting characters");
+
+    for ch in ALL_17_BIDI {
+        assert!(is_bidi_or_invisible_format(ch), "expected bidi {ch:?}");
+        assert_eq!(
+            validate_workspace_name(&format!("dev{ch}1")),
+            err_hostile,
+            "wrapped bidi={ch:?}"
+        );
+        assert_eq!(
+            validate_workspace_name(&ch.to_string()),
+            err_hostile,
+            "solo bidi={ch:?}"
+        );
+    }
+
+    let mut ctrl_count = 0_usize;
+    for ch in all_c0_del_c1_controls() {
+        ctrl_count += 1;
+        assert_eq!(
+            validate_workspace_name(&format!("dev{ch}1")),
+            err_hostile,
+            "wrapped ctrl={ch:?}"
+        );
+    }
+    assert_eq!(ctrl_count, 65);
+
+    // Safe non-Bidi Unicode punctuation/spacing remains accepted.
+    assert_eq!(
+        validate_workspace_name("dev\u{202F}1"),
+        Ok("dev\u{202F}1".to_string())
+    );
+    assert_eq!(
+        validate_workspace_name("中文\u{200A}组"),
+        Ok("中文\u{200A}组".to_string())
+    );
+}
+
+#[test]
+fn cast_output_name_validator_enforces_none_bounds_bidi_and_controls() {
+    let err_empty = Err("cast output name must be non-empty");
+    let err_len = Err("cast output name exceeds 64 characters");
+    let err_hostile = Err("cast output name must contain no control or bidi formatting characters");
+
+    assert_eq!(validate_cast_output_name(None), Ok(None));
+    for empty in ["", "   ", "\t\n\r", "\u{00A0}\u{3000}"] {
+        assert_eq!(
+            validate_cast_output_name(Some(empty.to_string())),
+            err_empty,
+            "empty={empty:?}"
+        );
+    }
+
+    let exact_ascii = "D".repeat(MAX_IPC_LABEL_CHARS);
+    assert_eq!(
+        validate_cast_output_name(Some(format!("  {exact_ascii}  "))),
+        Ok(Some(exact_ascii))
+    );
+    let exact_cjk = "屏".repeat(MAX_IPC_LABEL_CHARS);
+    assert_eq!(
+        validate_cast_output_name(Some(exact_cjk.clone())),
+        Ok(Some(exact_cjk.clone()))
+    );
+    assert_eq!(
+        validate_cast_output_name(Some(format!("{exact_cjk}幕"))),
+        err_len
+    );
+    assert_eq!(
+        validate_cast_output_name(Some("o".repeat(MAX_IPC_LABEL_CHARS + 1))),
+        err_len
+    );
+
+    for ch in ALL_17_BIDI {
+        assert_eq!(
+            validate_cast_output_name(Some(format!("DP-{ch}1"))),
+            err_hostile,
+            "bidi={ch:?}"
+        );
+    }
+    for ch in all_c0_del_c1_controls() {
+        assert_eq!(
+            validate_cast_output_name(Some(format!("DP-{ch}1"))),
+            err_hostile,
+            "ctrl={ch:?}"
+        );
+    }
+}
+
+#[test]
+fn wallpaper_ipc_path_validator_enforces_byte_bounds_bidi_and_controls() {
+    let err_empty = Err("wallpaper path must be non-empty");
+    let err_len = Err("wallpaper path exceeds 4096 bytes");
+    let err_hostile =
+        Err("wallpaper path must contain no control, NUL, or bidi formatting characters");
+
+    for empty in ["", "   ", "\t\r\n", "\u{3000}"] {
+        assert_eq!(
+            validate_wallpaper_ipc_path(empty),
+            err_empty,
+            "empty={empty:?}"
+        );
+    }
+
+    // Exact 4096-byte ASCII path (after trimming outer whitespace).
+    let max_ascii_path = format!("/{}", "a".repeat(MAX_WALLPAPER_PATH_BYTES - 1));
+    assert_eq!(max_ascii_path.len(), MAX_WALLPAPER_PATH_BYTES);
+    assert_eq!(
+        validate_wallpaper_ipc_path(&format!("  {max_ascii_path}  ")),
+        Ok(max_ascii_path)
+    );
+    assert_eq!(
+        validate_wallpaper_ipc_path(&format!("/{}", "a".repeat(MAX_WALLPAPER_PATH_BYTES))),
+        err_len
+    );
+
+    // Byte-length enforcement with 3-byte UTF-8 scalars (1 + 1365*3 = 4096; 1 + 1366*3 = 4099).
+    let max_cjk_chars = (MAX_WALLPAPER_PATH_BYTES - 1) / 3;
+    let max_cjk_path = format!("/{}", "壁".repeat(max_cjk_chars));
+    assert_eq!(max_cjk_path.len(), MAX_WALLPAPER_PATH_BYTES);
+    assert_eq!(validate_wallpaper_ipc_path(&max_cjk_path), Ok(max_cjk_path));
+    let over_cjk_path = format!("/{}", "壁".repeat(max_cjk_chars + 1));
+    assert!(over_cjk_path.len() > MAX_WALLPAPER_PATH_BYTES);
+    assert_eq!(validate_wallpaper_ipc_path(&over_cjk_path), err_len);
+
+    // Safe spaces and Unicode filenames are accepted verbatim after trimming.
+    assert_eq!(
+        validate_wallpaper_ipc_path(" /home/user/My Wallpapers/星云 (1).png "),
+        Ok("/home/user/My Wallpapers/星云 (1).png".to_string())
+    );
+
+    // Note: `validate_wallpaper_ipc_path` enforces framing/size/control/Bidi checks;
+    // traversal/allowlist rejection is handled by `is_valid_studio_card_id` and
+    // `is_valid_iana_timezone` below.
+    for ch in ALL_17_BIDI {
+        assert_eq!(
+            validate_wallpaper_ipc_path(&format!("/tmp/a{ch}b.png")),
+            err_hostile,
+            "bidi={ch:?}"
+        );
+    }
+    for ch in all_c0_del_c1_controls() {
+        assert_eq!(
+            validate_wallpaper_ipc_path(&format!("/tmp/a{ch}b.png")),
+            err_hostile,
+            "ctrl={ch:?}"
+        );
+    }
+}
+
+#[test]
+fn studio_card_id_validator_rejects_traversal_upper_bidi_control_and_oversized() {
+    let max_id = "0".repeat(MAX_IPC_LABEL_CHARS);
+    for valid in ["a", "perf_mode-1", "abc-123_xyz", max_id.as_str()] {
+        assert!(is_valid_studio_card_id(valid), "expected valid: {valid:?}");
+    }
+
+    let oversized = "a".repeat(MAX_IPC_LABEL_CHARS + 1);
+    for invalid in [
+        "",
+        " ",
+        "card id",
+        "Perf",
+        "aB",
+        oversized.as_str(),
+        "..",
+        "../etc/passwd",
+        "a/b",
+        "a\\b",
+        "a.b",
+        "card?x=1",
+        "card#frag",
+        "card\0id",
+        "card\nid",
+        "card\u{202E}id",
+        "card\u{200B}id",
+        "卡片",
+        "café",
+        "🦀",
+    ] {
+        assert!(
+            !is_valid_studio_card_id(invalid),
+            "expected invalid: {invalid:?}"
+        );
+    }
+}
+
+#[test]
+fn iana_timezone_validator_rejects_traversal_empty_hostile_and_oversized() {
+    // Keep UTC check tolerant of minimal chroots without tzdata while still asserting trim parity.
+    assert_eq!(
+        is_valid_iana_timezone("  UTC  "),
+        is_valid_iana_timezone("UTC")
+    );
+
+    let oversized = "A".repeat(MAX_IPC_LABEL_CHARS + 1);
+    let oversized_nested = format!("UTC/{}", "x".repeat(MAX_IPC_LABEL_CHARS - 2));
+    for invalid in [
+        "",
+        "   ",
+        "/UTC",
+        "UTC/",
+        "/Asia/Shanghai",
+        "..",
+        "../etc/passwd",
+        "Asia/../UTC",
+        "America/..",
+        "Asia//Shanghai",
+        "//UTC",
+        oversized.as_str(),
+        oversized_nested.as_str(),
+        "UTC\0",
+        "UTC\n",
+        "UTC\u{202E}",
+        "Asia/\u{2066}Tokyo",
+        "UTC;id",
+        "UTC$HOME",
+        "UTC:1",
+        "Asia\\Tokyo",
+        "UTC space",
+        "亚洲/上海",
+        "UTC🦀",
+    ] {
+        assert!(
+            !is_valid_iana_timezone(invalid),
+            "expected invalid tz: {invalid:?}"
+        );
+    }
+}
+
+#[test]
+fn sanitize_error_snippet_handles_zero_cap_unicode_and_all_hostile_chars() {
+    // Zero cap emits '…' only when at least one non-stripped scalar is encountered.
+    assert_eq!(sanitize_error_snippet("", 0), "");
+    assert_eq!(sanitize_error_snippet("\u{202E}\u{0007}\n", 0), "");
+    assert_eq!(sanitize_error_snippet("a", 0), "…");
+
+    // Exact cap never appends an ellipsis; trailing stripped chars do not trigger truncation.
+    assert_eq!(sanitize_error_snippet("abcd", 4), "abcd");
+    assert_eq!(sanitize_error_snippet("🦀🚀✨🌟", 4), "🦀🚀✨🌟");
+    assert_eq!(sanitize_error_snippet("🦀🚀✨🌟🎯", 4), "🦀🚀✨🌟…");
+    assert_eq!(sanitize_error_snippet("abcd\u{202E}\x00\n\x1b", 4), "abcd");
+    assert_eq!(sanitize_error_snippet("ab\u{202E}c\x07d\u{FEFF}", 4), "abcd");
+
+    // Ordinary spaces are preserved while control whitespace (\t, \r, \n) is stripped.
+    assert_eq!(sanitize_error_snippet("err: bad\tpath\r\nnow", 64), "err: badpathnow");
+    assert_eq!(sanitize_error_snippet("  \u{202E}ok  ", 64), "  ok  ");
+
+    // Exhaustive strip of all 17 Bidi + 65 C0/DEL/C1 control characters.
+    let mut hostile = String::from("ok");
+    hostile.extend(ALL_17_BIDI);
+    hostile.extend(all_c0_del_c1_controls());
+    hostile.push('!');
+    assert_eq!(sanitize_error_snippet(&hostile, MAX_IPC_LABEL_CHARS), "ok!");
+
+    // IPC label cap (64 scalars) boundary.
+    let exact_64 = "x".repeat(MAX_IPC_LABEL_CHARS);
+    assert_eq!(sanitize_error_snippet(&exact_64, MAX_IPC_LABEL_CHARS), exact_64);
+    assert_eq!(
+        sanitize_error_snippet(&format!("{exact_64}y"), MAX_IPC_LABEL_CHARS),
+        format!("{exact_64}…")
+    );
+    let accented_100 = "é".repeat(100);
+    assert_eq!(
+        sanitize_error_snippet(&accented_100, MAX_IPC_LABEL_CHARS),
+        format!("{}…", "é".repeat(MAX_IPC_LABEL_CHARS))
+    );
 }

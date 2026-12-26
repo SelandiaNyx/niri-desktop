@@ -19,6 +19,11 @@ const ZONEINFO_ROOT: &str = "/usr/share/zoneinfo";
 
 /// Validate that `tz` is a safe, installed IANA timezone identifier under `/usr/share/zoneinfo`.
 pub fn is_valid_iana_timezone(tz: &str) -> bool {
+    // Reject control chars (including trailing `\n`/`\r`/`\t`) before trimming spaces so
+    // header/line-injection payloads never slip past the ASCII allowlist.
+    if tz.chars().any(char::is_control) {
+        return false;
+    }
     let trimmed = tz.trim();
     if trimmed.is_empty()
         || trimmed.len() > 64

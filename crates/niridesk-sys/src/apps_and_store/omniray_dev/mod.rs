@@ -25,8 +25,9 @@
 //!       UUID v7 codec/generator (`uuid7`), simultaneous CRC-16 digests (`crc16`), & fixed-width
 //!       hex endianness/float inspector (`endian`), RFC 4648 §5 Base64url (`b64u`),
 //!       LEB128/ZigZag varint (`varint`), IPv4 <-> `u32` integer (`ipint`), and RFC 1950
-//!       Adler-32/DJB2/SDBM checksums (`adler`), IEEE-754 binary64 inspector (`ieee64`), &
-//!       IPv6 prefix mask/hostmask calculator (`mask6`).
+//!       Adler-32/DJB2/SDBM checksums (`adler`), IEEE-754 binary64 inspector (`ieee64`),
+//!       IPv6 prefix mask/hostmask calculator (`mask6`), Fletcher-16/32 & BSD-16 checksums
+//!       (`fletcher`), IEEE-754 binary16 inspector (`ieee16`), & signed Q16.16 fixed-point (`q16`).
 //! - **Explicitly does NOT own**: Math/unit/timestamp evaluation (`omniray_eval/`), CSS color
 //!   parsing (`omniray_colors.rs`), or GTK4 launcher rendering (`niridesk-shell`).
 //! - **Safety & anti-hijack invariants**:
@@ -41,7 +42,7 @@
 //!     `"b32"`, `"json"`, `"roman"`, `"gcd"`, `"prime"`, `"entropy"`, `"lev"`, `"morse"`, `"url"`,
 //!     `"contrast"`, `"subnet"`, `"puny"`, `"uuid5"`, `"b58"`, `"comb"`, `"ip6"`, `"b85"`, `"ham"`,
 //!     `"cidr6"`, `"ulid"`, `"fnv"`, `"crc16"`, `"endian"`, `"b64u"`, `"varint"`, `"ipint"`,
-//!     `"adler"`, `"ieee64"`, `"mask6"`)
+//!     `"adler"`, `"ieee64"`, `"mask6"`, `"fletcher"`, `"ieee16"`, `"q16"`)
 //!     never hijack desktop app search.
 //!   - Bounded input sizes (`MAX_DEV_INPUT_BYTES = 4096`) and strict non-panicking parsing.
 
@@ -145,6 +146,9 @@ pub fn try_eval_dev_tool(trimmed: &str) -> Option<OmniEvalResult> {
             "adler" => return sysadmin_tools::eval_adler(arg),
             "ieee64" => return sysadmin_tools::eval_ieee64(arg.trim()),
             "mask6" => return sysadmin_tools::eval_mask6(arg.trim()),
+            "fletcher" => return sysadmin_tools::eval_fletcher(arg),
+            "ieee16" => return sysadmin_tools::eval_ieee16(arg.trim()),
+            "q16" => return sysadmin_tools::eval_q16(arg.trim()),
             _ => {}
         }
     }

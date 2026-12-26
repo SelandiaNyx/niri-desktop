@@ -313,10 +313,16 @@ pub(super) fn measure_rail_metrics(
     // --- Non-overlapping 5-island major-axis anchor bounds ---
     let nav_pos = pad_ends;
     let apps_pos = nav_pos + nav_len + island_gap;
-    let left_floor = if apps_len > 0 {
-        apps_pos + apps_len + island_gap
+    let left_floor_no_apps = nav_pos + nav_len + island_gap;
+    let left_floor_with_apps = apps_pos + apps_len + island_gap;
+    // Drop optional running-apps island on ultra-narrow outputs when keeping it would collide
+    // with `center` or push `end` off the screen edge.
+    let apps_fits = apps_len > 0
+        && major_len - pad_ends - end_len >= left_floor_with_apps + 56 + island_gap;
+    let left_floor = if apps_fits {
+        left_floor_with_apps
     } else {
-        nav_pos + nav_len + island_gap
+        left_floor_no_apps
     };
     let end_pos = (major_len - pad_ends - end_len).max(left_floor + 40);
 
@@ -373,10 +379,11 @@ pub(super) fn measure_rail_metrics(
         .max(left_floor)
         .min((right_ceil - center_len).max(left_floor));
     let min_center_len = 56.min(center_len);
-    let actual_center_len = (right_ceil - center_pos).clamp(min_center_len, center_len);
+    let max_center_fit = (right_ceil - center_pos).max(1);
+    let actual_center_len = max_center_fit.clamp(min_center_len.min(max_center_fit), center_len);
 
     let show_apps_island =
-        apps_len > 0 && (unified || apps_pos + apps_len + island_gap <= center_pos);
+        apps_len > 0 && (unified || (apps_fits && apps_pos + apps_len + island_gap <= center_pos));
     let show_telem_island =
         telem_len > 0 && (unified || telem_pos >= center_pos + actual_center_len + island_gap);
 

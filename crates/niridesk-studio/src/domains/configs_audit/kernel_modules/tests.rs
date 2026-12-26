@@ -1,48 +1,340 @@
 //! Unit tests for `configs_audit::kernel_modules`.
+//!
+//! What this file owns: pure headless tests for shared `helpers.rs` badge/readout/confirm-body
+//! formatters, module-list normalization/toggle invariants, and strict single-language copy audits.
+//! What this file does NOT own: GTK widget tests, `tunables_card::clamp_parallel_downloads`,
+//! `actions_wire::messages`, `modules_card::view_build`, or `user_env_card` internal helpers.
 
 use niridesk_design::{tr, validate_single_language_copy};
 use niridesk_ipc::UiLocale;
+use niridesk_sys::{KernelModuleState, KernelTunablesSnapshot, THP_TMPFILES_PATH};
 
-use super::helpers::{format_thp_confirm_body, thp_mode_label};
+use super::helpers::{
+    MAX_RENDERED_MODULES, contains_module_norm, format_loaded_modules_badge,
+    format_module_state_badge, format_thp_confirm_body, format_vm_readout, thp_badge_copy,
+    thp_mode_label, toggle_module_in_list,
+};
 use super::user_env_card::format_user_env_count_badge;
+use crate::domains::BadgeKind;
 
+const ALL_17_BIDI: [char; 17] = [
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
+    '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}',
+    '\u{2068}', '\u{2069}', '\u{FEFF}',
+];
 
-    #[test]
-    fn user_env_card_copy_passes_strict_single_language_audit() {
-        for loc in UiLocale::ALL {
-            for count in [0, 3] {
-                validate_single_language_copy(loc, &format_user_env_count_badge(count, loc))
-                    .unwrap();
-            }
-            for s in [
-                tr(loc, "用户会话环境变量", "Session Environment Variables"),
-                tr(
-                    loc,
-                    "为桌面登录后的所有程序统一设置全局运行参数（如默认编辑器、游戏或软件的 Wayland 兼容开关）；日常保持默认即可，有调优需求时可点击下方预设一键填入。",
-                    "Set global login variables inherited by desktop apps (such as default editor or Wayland compatibility flags for games and apps). Leave empty for normal use, or click a preset below when needed.",
-                ),
-                tr(
-                    loc,
-                    "变量名无效：仅允许 1 至 64 位大写字母、数字或下划线，且不能以数字开头。",
-                    "Invalid key: must match ^[A-Z_][A-Z0-9_]{0,63}$.",
-                ),
-                tr(
-                    loc,
-                    "变量值无效：不能为空且禁止包含换行符或控制字符。",
-                    "Invalid value: must be non-empty without newlines or control chars.",
-                ),
-            ] {
-                validate_single_language_copy(loc, s).unwrap();
-            }
-            for mode in ["madvise", "always", "never"] {
-                let body = format_thp_confirm_body(mode, loc);
-                validate_single_language_copy(loc, &body).unwrap();
-                assert!(body.contains(niridesk_sys::THP_TMPFILES_PATH));
-                if loc.is_zh() {
-                    assert!(body.contains(thp_mode_label(mode, loc)));
-                } else {
-                    assert!(body.contains(mode));
-                }
+fn assert_single_language(loc: UiLocale, text: &str) {
+    assert_eq!(
+        validate_single_language_copy(loc, text),
+        Ok(()),
+        "single-language copy violation for {loc:?}: {text:?}"
+    );
+}
+
+#[test]
+fn user_env_card_copy_passes_strict_single_language_audit() {
+    for loc in UiLocale::ALL {
+        for count in [0, 3] {
+            assert_single_language(loc, &format_user_env_count_badge(count, loc));
+        }
+        for s in [
+            tr(loc, "用户会话环境变量", "Session Environment Variables"),
+            tr(
+                loc,
+                "为桌面登录后的所有程序统一设置全局运行参数（如默认编辑器、游戏或软件的 Wayland 兼容开关）；日常保持默认即可，有调优需求时可点击下方预设一键填入。",
+                "Set global login variables inherited by desktop apps (such as default editor or Wayland compatibility flags for games and apps). Leave empty for normal use, or click a preset below when needed.",
+            ),
+            tr(
+                loc,
+                "变量名无效：仅允许 1 至 64 位大写字母、数字或下划线，且不能以数字开头。",
+                "Invalid key: must match ^[A-Z_][A-Z0-9_]{0,63}$.",
+            ),
+            tr(
+                loc,
+                "变量值无效：不能为空且禁止包含换行符或控制字符。",
+                "Invalid value: must be non-empty without newlines or control chars.",
+            ),
+        ] {
+            assert_single_language(loc, s);
+        }
+        for mode in ["madvise", "always", "never"] {
+            let body = format_thp_confirm_body(mode, loc);
+            assert_single_language(loc, &body);
+            assert!(body.contains(THP_TMPFILES_PATH));
+            if loc.is_zh() {
+                assert!(body.contains(thp_mode_label(mode, loc)));
+            } else {
+                assert!(body.contains(mode));
             }
         }
     }
+}
+
+#[test]
+fn thp_mode_label_and_badge_copy_cover_valid_invalid_and_bidi_tokens() {
+    let valid_cases = [
+        ("madvise", "按需推荐", "madvise", "透明大页：按需推荐", "THP: madvise", BadgeKind::Ok),
+        ("always", "全局常开", "always", "透明大页：全局常开", "THP: always", BadgeKind::Warn),
+        ("never", "已关闭", "never", "透明大页：已关闭", "THP: never", BadgeKind::Neutral),
+    ];
+    for (mode, zh_lbl, en_lbl, zh_badge, en_badge, kind) in valid_cases {
+        assert_eq!(thp_mode_label(mode, UiLocale::ZhCn), zh_lbl);
+        assert_eq!(thp_mode_label(mode, UiLocale::EnUs), en_lbl);
+        assert_eq!(thp_badge_copy(mode, UiLocale::ZhCn), (zh_badge, kind));
+        assert_eq!(thp_badge_copy(mode, UiLocale::EnUs), (en_badge, kind));
+        assert_single_language(UiLocale::ZhCn, zh_lbl);
+        assert_single_language(UiLocale::EnUs, en_lbl);
+        assert_single_language(UiLocale::ZhCn, zh_badge);
+        assert_single_language(UiLocale::EnUs, en_badge);
+    }
+
+    let invalid_modes = [
+        "",
+        "   \t\r\n",
+        " madvise ",
+        "Madvise",
+        "ALWAYS",
+        "Never",
+        "defer+madvise",
+        "unavailable",
+        "madvise\n",
+        "always\0",
+        "never\x1b[31m",
+        "bogus",
+    ];
+    for bad in invalid_modes {
+        assert_eq!(thp_mode_label(bad, UiLocale::ZhCn), "未知");
+        assert_eq!(thp_mode_label(bad, UiLocale::EnUs), "unknown");
+        assert_eq!(
+            thp_badge_copy(bad, UiLocale::ZhCn),
+            ("透明大页：未启用", BadgeKind::Neutral)
+        );
+        assert_eq!(
+            thp_badge_copy(bad, UiLocale::EnUs),
+            ("THP: unavailable", BadgeKind::Neutral)
+        );
+    }
+    for ch in ALL_17_BIDI {
+        let spoofed = format!("madvise{ch}");
+        assert_eq!(thp_mode_label(&spoofed, UiLocale::ZhCn), "未知");
+        assert_eq!(thp_mode_label(&spoofed, UiLocale::EnUs), "unknown");
+        assert_eq!(
+            thp_badge_copy(&spoofed, UiLocale::ZhCn),
+            ("透明大页：未启用", BadgeKind::Neutral)
+        );
+        assert_eq!(
+            thp_badge_copy(&spoofed, UiLocale::EnUs),
+            ("THP: unavailable", BadgeKind::Neutral)
+        );
+    }
+    assert_single_language(UiLocale::ZhCn, thp_mode_label("unknown", UiLocale::ZhCn));
+    assert_single_language(UiLocale::EnUs, thp_mode_label("unknown", UiLocale::EnUs));
+    assert_single_language(UiLocale::ZhCn, thp_badge_copy("unknown", UiLocale::ZhCn).0);
+    assert_single_language(UiLocale::EnUs, thp_badge_copy("unknown", UiLocale::EnUs).0);
+}
+
+#[test]
+fn format_thp_confirm_body_covers_unknown_and_bidi_modes_per_locale() {
+    for bad in ["", "   ", "bogus", "madvise\u{202E}", "always\n\x07"] {
+        let zh = format_thp_confirm_body(bad, UiLocale::ZhCn);
+        assert!(zh.contains(THP_TMPFILES_PATH));
+        assert!(zh.contains("“未知”"));
+        assert!(!zh.contains('\u{202E}'));
+        assert!(!zh.contains('\n'));
+        assert!(!zh.contains('\x07'));
+        assert_single_language(UiLocale::ZhCn, &zh);
+
+        // `EnUs` currently interpolates `mode` verbatim rather than via `thp_mode_label`.
+        let en = format_thp_confirm_body(bad, UiLocale::EnUs);
+        assert!(en.contains(THP_TMPFILES_PATH));
+        assert!(en.contains(&format!("THP mode \"{bad}\"")));
+    }
+}
+
+#[test]
+fn format_vm_readout_handles_all_none_mixed_and_numeric_bounds() {
+    let default_snap = KernelTunablesSnapshot::default();
+    let zh_none = format_vm_readout(&default_snap, UiLocale::ZhCn);
+    let en_none = format_vm_readout(&default_snap, UiLocale::EnUs);
+    assert_eq!(
+        zh_none,
+        "当前生效：vm.swappiness 未知，vm.max_map_count 未知，vm.vfs_cache_pressure 未知"
+    );
+    assert_eq!(
+        en_none,
+        "Active: vm.swappiness=unknown · vm.max_map_count=unknown · vm.vfs_cache_pressure=unknown"
+    );
+    assert_single_language(UiLocale::ZhCn, &zh_none);
+    assert_single_language(UiLocale::EnUs, &en_none);
+
+    let gaming = KernelTunablesSnapshot {
+        thp_enabled: "\u{202E}bad\n\x07".to_string(),
+        thp_defrag: "\x1b[31mbad".to_string(),
+        vm_swappiness: Some(60),
+        vm_max_map_count: Some(1_048_576),
+        vm_vfs_cache_pressure: Some(50),
+        pacman_parallel_downloads: None,
+        pacman_color_enabled: false,
+    };
+    let zh_gaming = format_vm_readout(&gaming, UiLocale::ZhCn);
+    let en_gaming = format_vm_readout(&gaming, UiLocale::EnUs);
+    assert_eq!(
+        zh_gaming,
+        "当前生效：vm.swappiness 60，vm.max_map_count 1048576，vm.vfs_cache_pressure 50"
+    );
+    assert_eq!(
+        en_gaming,
+        "Active: vm.swappiness=60 · vm.max_map_count=1048576 · vm.vfs_cache_pressure=50"
+    );
+    assert!(!zh_gaming.contains('\u{202E}') && !en_gaming.contains('\x1b'));
+    assert_single_language(UiLocale::ZhCn, &zh_gaming);
+    assert_single_language(UiLocale::EnUs, &en_gaming);
+
+    let mixed = KernelTunablesSnapshot {
+        vm_swappiness: Some(0),
+        vm_max_map_count: None,
+        vm_vfs_cache_pressure: Some(100),
+        ..KernelTunablesSnapshot::default()
+    };
+    assert_eq!(
+        format_vm_readout(&mixed, UiLocale::ZhCn),
+        "当前生效：vm.swappiness 0，vm.max_map_count 未知，vm.vfs_cache_pressure 100"
+    );
+    assert_eq!(
+        format_vm_readout(&mixed, UiLocale::EnUs),
+        "Active: vm.swappiness=0 · vm.max_map_count=unknown · vm.vfs_cache_pressure=100"
+    );
+
+    let max_snap = KernelTunablesSnapshot {
+        vm_swappiness: Some(u32::MAX),
+        vm_max_map_count: Some(u64::MAX),
+        vm_vfs_cache_pressure: Some(u32::MAX),
+        ..KernelTunablesSnapshot::default()
+    };
+    assert_eq!(
+        format_vm_readout(&max_snap, UiLocale::ZhCn),
+        format!(
+            "当前生效：vm.swappiness {}，vm.max_map_count {}，vm.vfs_cache_pressure {}",
+            u32::MAX,
+            u64::MAX,
+            u32::MAX
+        )
+    );
+    assert_eq!(
+        format_vm_readout(&max_snap, UiLocale::EnUs),
+        format!(
+            "Active: vm.swappiness={} · vm.max_map_count={} · vm.vfs_cache_pressure={}",
+            u32::MAX,
+            u64::MAX,
+            u32::MAX
+        )
+    );
+}
+
+#[test]
+fn format_loaded_modules_badge_handles_zero_cap_and_max_counts() {
+    assert_eq!(MAX_RENDERED_MODULES, 120);
+    for count in [0, 1, MAX_RENDERED_MODULES, usize::MAX] {
+        let zh = format_loaded_modules_badge(count, UiLocale::ZhCn);
+        let en = format_loaded_modules_badge(count, UiLocale::EnUs);
+        assert_eq!(zh, format!("已加载 {count} 个"));
+        assert_eq!(en, format!("{count} Loaded"));
+        assert_single_language(UiLocale::ZhCn, &zh);
+        assert_single_language(UiLocale::EnUs, &en);
+    }
+}
+
+#[test]
+fn format_module_state_badge_covers_all_variants_and_hides_unknown_payload() {
+    let cases = [
+        (KernelModuleState::Live, "运行中", "Live", BadgeKind::Ok),
+        (KernelModuleState::Loading, "加载中", "Loading", BadgeKind::Accent),
+        (KernelModuleState::Unloading, "卸载中", "Unloading", BadgeKind::Warn),
+        (KernelModuleState::Unknown(String::new()), "未知", "Unknown", BadgeKind::Neutral),
+        (
+            KernelModuleState::Unknown("Live\u{202E}\n\x07payload".to_string()),
+            "未知",
+            "Unknown",
+            BadgeKind::Neutral,
+        ),
+        (
+            KernelModuleState::Unknown("x".repeat(512)),
+            "未知",
+            "Unknown",
+            BadgeKind::Neutral,
+        ),
+    ];
+    for (state, zh_lbl, en_lbl, kind) in cases {
+        let zh = format_module_state_badge(&state, UiLocale::ZhCn);
+        let en = format_module_state_badge(&state, UiLocale::EnUs);
+        assert_eq!(zh, (zh_lbl, kind));
+        assert_eq!(en, (en_lbl, kind));
+        assert_single_language(UiLocale::ZhCn, zh.0);
+        assert_single_language(UiLocale::EnUs, en.0);
+    }
+}
+
+#[test]
+fn contains_module_norm_normalizes_case_separators_and_whitespace() {
+    assert!(!contains_module_norm(&[], "ntsync"));
+    assert!(!contains_module_norm(&[], ""));
+
+    let list = vec![
+        "SND-HDA-INTEL".to_string(),
+        "  nt_sync\t\n".to_string(),
+        "nvidia_drm".to_string(),
+    ];
+    assert!(contains_module_norm(&list, "snd_hda_intel"));
+    assert!(contains_module_norm(&list, "  Nt-Sync "));
+    assert!(contains_module_norm(&list, "NVIDIA-DRM"));
+    assert!(!contains_module_norm(&list, "snd"));
+    assert!(!contains_module_norm(&list, "ntsync2"));
+    assert!(!contains_module_norm(&list, "drm"));
+    assert!(!contains_module_norm(&list, ""));
+    assert!(!contains_module_norm(&list, "   \t"));
+
+    // Bidi and control chars are NOT stripped by `contains_module_norm`.
+    assert!(!contains_module_norm(&list, "nt_sync\u{202E}"));
+    assert!(!contains_module_norm(&list, "\u{200B}nt_sync"));
+    assert!(!contains_module_norm(&list, "nt_sync\x07"));
+    let bidi_list = vec!["ntsync\u{202E}".to_string(), "   ".to_string()];
+    assert!(!contains_module_norm(&bidi_list, "ntsync"));
+    assert!(contains_module_norm(&bidi_list, ""));
+}
+
+#[test]
+fn toggle_module_in_list_deduplicates_and_preserves_unrelated_order() {
+    assert_eq!(
+        toggle_module_in_list(&[], "  nt-sync \t", true),
+        vec!["nt-sync".to_string()]
+    );
+    assert!(toggle_module_in_list(&[], "ntsync", false).is_empty());
+
+    let list = vec![
+        "ext4".to_string(),
+        "nt_sync".to_string(),
+        "btrfs".to_string(),
+        "  NT-SYNC ".to_string(),
+    ];
+
+    let added = toggle_module_in_list(&list, "  nt-sync\t", true);
+    assert_eq!(added, vec!["ext4", "btrfs", "nt-sync"]);
+    // Repeated add is idempotent.
+    assert_eq!(toggle_module_in_list(&added, "nt-sync", true), added);
+
+    let removed = toggle_module_in_list(&list, "NtSync", false);
+    assert_eq!(removed, list);
+    let removed_norm = toggle_module_in_list(&list, "NT-SYNC", false);
+    assert_eq!(removed_norm, vec!["ext4", "btrfs"]);
+
+    // Bidi-contaminated removal target must not delete the clean entry.
+    assert_eq!(
+        toggle_module_in_list(&added, "nt-sync\u{202E}", false),
+        added
+    );
+
+    // Removing then re-adding restores membership without duplicates.
+    let readded = toggle_module_in_list(&removed_norm, "nt_sync", true);
+    assert_eq!(readded, vec!["ext4", "btrfs", "nt_sync"]);
+    assert!(contains_module_norm(&readded, "nt-sync"));
+}

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Extended static Rust safety, memory, process-exit, and `SAFETY:` proof audit helpers for `check.sh`.
-# Runs `run_rust_guards_extra` as Gates 14–25 appended to `check_rust_production_guards`:
+# Runs `run_rust_guards_extra` as Gates 14–28 appended to `check_rust_production_guards`:
 #   - Gate 14 (`UNSAFE_API`): forbids unchecked UTF-8, `mem::forget`/`uninitialized`, direct link APIs.
 #   - Gate 15 (`ENV_MUT`): forbids `env::set_var`/`remove_var` outside `*/main.rs`.
 #   - Gate 16 (`TEMP_DIR`): forbids `env::temp_dir()` outside audited `0o700` private-dir helpers.
@@ -13,6 +13,9 @@
 #   - Gate 23 (`STATIC_MUT`): forbids `static mut` in prod code.
 #   - Gate 24 (`DEPRECATED_HOME_DIR`): forbids `(std::)?env::home_dir(` in prod code.
 #   - Gate 25 (`PROD_PANIC_MACRO`): forbids `(std::)?panic!(` outside 5 audited const assertion files.
+#   - Gate 26 (`SET_CURRENT_DIR`): forbids `(std::)?env::set_current_dir(` in prod code.
+#   - Gate 27 (`ALLOW_WARNINGS`): forbids `#![allow(warnings)]` / `#[allow(warnings)]` in prod code.
+#   - Gate 28 (`LIBC_SYSTEM_EXEC`): forbids `libc::(system|popen|exec*)` in prod code.
 # Boundaries: sourced library only; expects caller-scoped `root`, `rs_files`, `prod_rs`,
 # `bounded_io_count`, `step_ok`, and `step_fail`. Read-only inspection only.
 # shellcheck disable=SC2154
@@ -247,18 +250,29 @@ FNR == 1 {
             code_no_str ~ /(^|[^A-Za-z0-9_])(std::)?panic![[:space:]]*\(/) {
             printf "PROD_PANIC_MACRO\t%s\t%d\t%s\n", FILENAME, FNR, $0
         }
+        if (code_no_str ~ /(^|[^A-Za-z0-9_])(std::)?env::set_current_dir[[:space:]]*\(/) {
+            printf "SET_CURRENT_DIR\t%s\t%d\t%s\n", FILENAME, FNR, $0
+        }
+        if (code_no_str ~ /#[[:space:]]*!?[[:space:]]*\[[[:space:]]*allow[[:space:]]*\(([^)]*[^A-Za-z0-9_])?warnings([^A-Za-z0-9_]|$)/) {
+            printf "ALLOW_WARNINGS\t%s\t%d\t%s\n", FILENAME, FNR, $0
+        }
+        if (code_no_str ~ /(^|[^A-Za-z0-9_])libc::(system|popen|execv|execl|execvp|execlp|execve)([^A-Za-z0-9_]|$)/) {
+            printf "LIBC_SYSTEM_EXEC\t%s\t%d\t%s\n", FILENAME, FNR, $0
+        }
     }
 }
 AWK_EOF
 
     local extra_grep_re=""
     extra_grep_re='(^|[^A-Za-z0-9_])(from_utf8_unchecked|mem::(forget|uninitialized)|fs::(hard_link|soft_link)|unix::fs::symlink)[[:space:]]*\('
-    extra_grep_re+='|(^|[^A-Za-z0-9_])(std::)?env::(set_var|remove_var|temp_dir|home_dir)[[:space:]]*\('
+    extra_grep_re+='|(^|[^A-Za-z0-9_])(std::)?env::(set_var|remove_var|set_current_dir|temp_dir|home_dir)[[:space:]]*\('
     extra_grep_re+='|(^|[^A-Za-z0-9_])(std::)?process::(exit|abort)[[:space:]]*\('
     extra_grep_re+='|(^|[^A-Za-z0-9_])((Box|Vec|String)::leak|unreachable_unchecked|get_unchecked|get_unchecked_mut|unwrap_unchecked|unwrap_err_unchecked)[[:space:]]*\('
     extra_grep_re+='|\.partial_cmp[[:space:]]*\('
     extra_grep_re+='|(^|[^A-Za-z0-9_])(dbg!|unreachable!|(std::)?panic!)[[:space:]]*\('
     extra_grep_re+='|(^|[^A-Za-z0-9_])static[[:space:]]+mut([^A-Za-z0-9_]|$)'
+    extra_grep_re+='|#[[:space:]]*!?[[:space:]]*\[[[:space:]]*allow[[:space:]]*\(([^)]*[^A-Za-z0-9_])?warnings([^A-Za-z0-9_]|$)'
+    extra_grep_re+='|(^|[^A-Za-z0-9_])libc::(system|popen|execv|execl|execvp|execlp|execve)([^A-Za-z0-9_]|$)'
 
     local extra_cand_rs=()
     local ecand=""
@@ -277,6 +291,9 @@ AWK_EOF
     local static_mut_hits=()
     local deprecated_home_dir_hits=()
     local prod_panic_macro_hits=()
+    local set_current_dir_hits=()
+    local allow_warnings_hits=()
+    local libc_system_exec_hits=()
     if (( ${#extra_cand_rs[@]} > 0 )) && command -v awk >/dev/null 2>&1; then
         local tag="" hit_file="" hit_line="" hit_text=""
         while IFS=$'\t' read -r tag hit_file hit_line hit_text; do
@@ -294,6 +311,9 @@ AWK_EOF
                 STATIC_MUT) static_mut_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
                 DEPRECATED_HOME_DIR) deprecated_home_dir_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
                 PROD_PANIC_MACRO) prod_panic_macro_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
+                SET_CURRENT_DIR) set_current_dir_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
+                ALLOW_WARNINGS) allow_warnings_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
+                LIBC_SYSTEM_EXEC) libc_system_exec_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
             esac
         done < <(LC_ALL=C awk -v mode=prod "${extra_awk}" "${extra_cand_rs[@]}")
     fi
@@ -429,6 +449,36 @@ AWK_EOF
         local ppm=""
         for ppm in "${prod_panic_macro_hits[@]}"; do
             step_fail "Forbidden unauthorized panic!() macro in production Rust code (return Result/Option or graceful fallback): ${ppm}"
+        done
+    fi
+
+    # Gate 26 (Set-Current-Dir): forbid `(std::)?env::set_current_dir(` in production code (process-global race).
+    if (( ${#set_current_dir_hits[@]} == 0 )); then
+        step_ok "Zero env::set_current_dir() calls in production Rust code (${bounded_io_count} files)"
+    else
+        local scd=""
+        for scd in "${set_current_dir_hits[@]}"; do
+            step_fail "Forbidden env::set_current_dir() in production Rust code (pass Command::current_dir or absolute paths instead): ${scd}"
+        done
+    fi
+
+    # Gate 27 (Allow-Warnings): forbid `#![allow(warnings)]` / `#[allow(warnings)]` in production code.
+    if (( ${#allow_warnings_hits[@]} == 0 )); then
+        step_ok "Zero blanket allow(warnings) attributes in production Rust code (${bounded_io_count} files)"
+    else
+        local awh=""
+        for awh in "${allow_warnings_hits[@]}"; do
+            step_fail "Forbidden blanket allow(warnings) attribute in production Rust code (fix warnings or allow a specific lint): ${awh}"
+        done
+    fi
+
+    # Gate 28 (Libc-System-Exec): forbid raw `libc::(system|popen|exec*)` calls in production code.
+    if (( ${#libc_system_exec_hits[@]} == 0 )); then
+        step_ok "Zero libc::system/popen/exec* calls in production Rust code (${bounded_io_count} files)"
+    else
+        local lse=""
+        for lse in "${libc_system_exec_hits[@]}"; do
+            step_fail "Forbidden libc::system/popen/exec* call in production Rust code (use bounded niridesk_sys command runners): ${lse}"
         done
     fi
 }

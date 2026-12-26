@@ -5,6 +5,22 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Wave 36 Batch I115: 26th–28th Permanent Gates (`SET_CURRENT_DIR`, `ALLOW_WARNINGS`, `LIBC_SYSTEM_EXEC`), Untrusted-CWD SVG Fix, Capture `self_test/` Split, Omni-Ray v23 (`fletcher`/`ieee16`/`q16`) & 25 Test Expansions (`2,403` `.rs` / `3,083` Tests!)
+- **26th–28th permanent regression gates (`tools/lib/check-rust-guards-extra.sh`, `484` LoC, `u01`)**:
+  - Gate 26 (`SET_CURRENT_DIR`): forbids `(std::)?env::set_current_dir(` in prod Rust.
+  - Gate 27 (`ALLOW_WARNINGS`): forbids blanket `#![allow(warnings)]` / `#[allow(warnings)]` in prod Rust.
+  - Gate 28 (`LIBC_SYSTEM_EXEC`): forbids raw `libc::(system|popen|exec*)` calls in prod Rust.
+- **Real prod bug fixes (`u02` + coordinator)**:
+  - Fixed untrusted-CWD SVG hijack vectors in `niridesk-shell/src/state/theme_catalog.rs` and `surfaces/rail/bundled_icons/assets.rs` (removed `env::current_dir()` fallback and raw `env::var_os`, switched to `resolve_xdg_dir_strict` + `Component::Normal(_)` guard).
+  - `niridesk-sys/src/system_ops/kdl_and_prefs/prefs_and_tz/timezone.rs`: rejected `tz.chars().any(char::is_control)` before `.trim()` so `"UTC\n"` is no longer accepted.
+  - `niridesk-stage/src/rail/layout/builder/measure.rs`: added `apps_fits` fallback + `max_center_fit` clamp to prevent `center`/`end` overlap on narrow vertical rails (`major_len = 240`).
+- **Modularization & Omni-Ray Offline Toolkit v23 (`u03..u05`)**:
+  - Split `niridesk-capture/src/self_test.rs` (`543` LoC) into `self_test/{mod,imaging_and_snap,overlay_and_video}.rs` (88 / 320 / 237 LoC; replaced `fs::read` with `read_bytes_bounded`, fixture `"HDMI-A-1"` -> `"OUT-A"`).
+  - Added `net_port_fixed_tools.rs` / `tests_v23.rs` (`fletcher` [Fletcher-16/32 & BSD-16], `ieee16` [bidirectional IEEE-754 `f16`], `q16` [bidirectional signed Q16.16 fixed-point]; avoided collision with existing `port`/`ports`) and `query_engine/tests_v23.rs`.
+- **25 smallest `tests.rs` expansions (`u06..u18`, +189 tests total!)**: Expanded edge-case coverage across `niridesk-studio`, `niridesk-capture`, `niridesk-stage`, `niridesk-shell`, `niridesk-wallpaperd`, and `niridesk-sys`.
+- **Doc sync**: Synced `README.md`, `docs/{ARCHITECTURE,FILE_MAP,MAINTENANCE,ROADMAP}.md`, `VALIDATION.md`, `HANDOVER.md`, and `CHANGELOG.md` for **28 permanent gates**, `self_test/`, and Omni-Ray v23.
+- **Verified**: `cargo build --release --bins --offline`, `./check.sh --config && ./check.sh --tests` exit 0 (**28 permanent gates green**, `10 docs, 0 broken links, 0 stale .rs refs`, `2,403` `.rs` / `1,953` prod / max `797` / max prod `500` / `340` `unsafe` 0 missing / `1,899` strict prod 0 unwrap/expect / `1,902` prod `5` Bidi files 0 incomplete / `SUITES=39 / 3,083 passed / 0 failed / 0 ignored` / 8/8 `--self-test` green, `fast_init_ms=1`). Isolated 240 Hz `GSK_RENDERER=cairo` Chaos Monkey **`ACTUAL_MRC=0`** (`ops=1427`, `duration=6470ms`, `p50=216 us`, `p95=6,047 us`, `p99=12,778 us`, `max=25,029 us`, `Stage 1 p99=14,658 us`, `Stage 5 max=7,736 us`, **`rss_delta_kib=1,772`**, **`fd_delta=0`**, `gtk_warnings=[]`, `SHELL_STDERR_BYTES=0`, `NIRI_WARN_COUNT=0`).
+
 ### Fix: Center Bottom `Micro-OSD` (`niridesk-stage-osd` & GTK4 `niridesk-osd`) & `Omni-Ray` (`18d048c6`)
 - **`niridesk-stage-osd`**: Replaced single-edge `Anchor::Bottom` + unsynchronized in-place `set_size` with a full-width centered transparent strip (`Anchor::Bottom | Left | Right`, `exclusive_zone = -1`, `set_size(0, OSD_SURFACE_HEIGHT_PX)`), adding `build_osd_scene_in_width` and `compute_stage_osd_bottom_margin` (clears visible Bottom rail, keeps blur/fill/text/meter strictly inside `pill_rect`, centers Fresnel highlight on the pill).
 - **GTK4 fallback `niridesk-osd` & sibling `niridesk-omniray`**: Switched `exclusive_zone` to `-1` (keeping tight surface bounds so Niri blur/shadow stay tight), extracted shared `compute_rail_exclusive_zone_px`, and wired rail-clearance margin sync across bootstrap, hotplug, edge/style changes, bar toggle, and fallback presentation.
