@@ -5,6 +5,23 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Fix: Center Bottom `Micro-OSD` (`niridesk-stage-osd` & GTK4 `niridesk-osd`) & `Omni-Ray` (`18d048c6`)
+- **`niridesk-stage-osd`**: Replaced single-edge `Anchor::Bottom` + unsynchronized in-place `set_size` with a full-width centered transparent strip (`Anchor::Bottom | Left | Right`, `exclusive_zone = -1`, `set_size(0, OSD_SURFACE_HEIGHT_PX)`), adding `build_osd_scene_in_width` and `compute_stage_osd_bottom_margin` (clears visible Bottom rail, keeps blur/fill/text/meter strictly inside `pill_rect`, centers Fresnel highlight on the pill).
+- **GTK4 fallback `niridesk-osd` & sibling `niridesk-omniray`**: Switched `exclusive_zone` to `-1` (keeping tight surface bounds so Niri blur/shadow stay tight), extracted shared `compute_rail_exclusive_zone_px`, and wired rail-clearance margin sync across bootstrap, hotplug, edge/style changes, bar toggle, and fallback presentation.
+- **Verified**: Headless Niri `1280×800 @ 1.25×` pixel-diff (`niridesk-stage-osd` 4 edges + rapid `256→360→256` on Left rail all `err=+0.5px`, wide core `c_err=+0.0px`; GTK4 `niridesk-osd` Top/Left/Right `p_err=+0.0px`, Bottom `p_err=-0.5px`, `gap_bot=92px`; `Omni-Ray` Left/Top horizontally identical `143..1142`); 240 Hz `CAIRO` Chaos Monkey `passed=true` (`p50=0.167ms`, `p95=5.712ms`, `p99=12.267ms`, `max=21.834ms`, `RSS=+8,872 KiB`, `FD=+0`).
+
+### Wave 35 Batch I114: 23rd–25th Permanent Gates (`STATIC_MUT`, `DEPRECATED_HOME_DIR`, `PROD_PANIC_MACRO`), Deep Core Subsystem Tests (+131!) & Omni-Ray v22 (`adler`/`ieee64`/`mask6`) (`2,398` `.rs` / `2,894` Tests!)
+- **23rd–25th permanent regression gates (`tools/lib/check-rust-guards-extra.sh`, `434` LoC, `t01`)**:
+  - Gate 23 (`STATIC_MUT`): forbids `static mut` in prod Rust (`TP=4/4, FP=0`).
+  - Gate 24 (`DEPRECATED_HOME_DIR`): forbids `(std::)?env::home_dir(` in prod Rust (`TP=4/4, FP=0`).
+  - Gate 25 (`PROD_PANIC_MACRO`): forbids `(std::)?panic!(` outside the 5 audited compile-time const assertion files (`TP=3/3, FP=0`).
+- **Deep core subsystem edge-case unit test expansion (`t02..t12`, `t15..t16`, +131 tests total!)**:
+  - Expanded `niridesk-sys` (`arch_maintenance`, `arch_mirrors_bundle/tests/`, `audio_guard`, `autostart`, `capture`, `fcitx5_manager`, `flatpak_containers`, `input_devices`, `kernel_tunables`, `net_advanced`, `pam`, `resource_io`, `timers_smart`) and `niridesk-shell` (`notifications_dbus/tests.rs`).
+- **Omni-Ray Offline Toolkit v22 (`t13..t14`)**:
+  - Added `checksum_float_tools.rs` / `tests_v22.rs` (`adler` [Adler-32/DJB2/SDBM], `ieee64` [bidirectional IEEE-754 `f64` <-> `0x16HEX`], `mask6` [IPv6 `/0..=/128` netmask/hostmask/subnet counts]) and `query_engine/tests_v22.rs`.
+- **Doc sync**: Synced `README.md`, `docs/{ARCHITECTURE,FILE_MAP,MAINTENANCE,ROADMAP}.md`, `VALIDATION.md`, `HANDOVER.md`, and `CHANGELOG.md` for **25 permanent gates** and Omni-Ray v22.
+- **Verified**: `./check.sh --config && ./check.sh --tests` exit 0 (**25 permanent gates green**, `10 docs, 0 broken links, 0 stale .rs refs`, `2,398` `.rs` / `1,947` prod / max `797` / max prod `500` / `336` `unsafe` 0 missing / `1,898` strict prod 0 unwrap/expect / `1,901` prod `5` Bidi files 0 incomplete / `SUITES=39 / 2,894 passed / 0 failed / 0 ignored` / 8/8 `--self-test` green).
+
 ### Wave 34 Batch I113: 20th–22nd Permanent Gates (`FLOAT_PARTIAL_CMP`, `DBG_ABORT`, `UNREACHABLE_MACRO`), Zero Driftsort `NaN` Panics, Zero Prod `unreachable!()`, Cross-Crate Tests (+98!) & Omni-Ray v21 (`b64u`/`varint`/`ipint`) (`2,393` `.rs` / `2,763` Tests!)
 - **20th–22nd permanent regression gates (`tools/lib/check-rust-guards-extra.sh`, `384` LoC, `s01`)**:
   - Gate 20 (`FLOAT_PARTIAL_CMP`): forbids `\.partial_cmp\s*\(` in prod Rust (`TP=3/3, FP=0`).

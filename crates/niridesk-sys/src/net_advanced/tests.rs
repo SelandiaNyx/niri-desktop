@@ -444,3 +444,241 @@ fn rejects_symlinked_proxy_dropin_on_read() {
     assert!(remove_rejected);
     assert!(target_intact);
 }
+
+#[test]
+fn wireguard_dump_never_leaks_secrets_and_handles_edge_cases() {
+    let (priv_a, priv_b, psk_a) = ("WG_PRIV_CANARY_XY99", "WG_PRIV_CANARY_PF88", "WG_PSK_CANARY_ZZ88");
+    let (iface_15, iface_16) = ("wg0123456789abc", "wg0123456789abcd");
+    let dump = format!(
+        "wg1\tPEER_FIRST\t{psk_a}\t198.51.100.7:51820\t10.9.0.0/24, , (none), fd01::/64\t1700000001\tnotnum\t999999999999999999999999\t65535\textra\r\n\
+         wg1\t{priv_b}\tPUB_WG1_OLD\t0\toff\r\n\
+         wg1\t{priv_a}\tPUB_WG1_NEW\t1\toff\r\n\
+         {iface_15}\t{priv_a}\t(none)\t65535\toff\r\n\
+         {iface_16}\t{priv_a}\tPUB_TOO_LONG\t51820\toff\r\n\
+         wg 0\t{priv_a}\tPUB_SPACE\t51820\toff\r\n\
+         wg\x07\t{priv_a}\tPUB_CTRL\t51820\toff\r\n\
+         wg\u{202E}0\t{priv_a}\tPUB_BIDI\t51820\toff\r\n\
+         \t{priv_a}\tPUB_EMPTY\t51820\toff\r\n\
+         wg2\t{priv_a}\tPUB_PORT_OVER\t65536\toff\r\n\
+         wg2\t\t{psk_a}\t(none)\t\t0\t1\t2\t0\r\n\
+         wg2\t(none)\t{psk_a}\t(none)\t\t0\t1\t2\t0\r\n\
+         wg2\tPEER_EDGE\t{psk_a}\t(none)\t\tabc\t10\t20\t70000\r\n\
+         wg2\tPEER_KA1\t{psk_a}\t(none)\t(none)\t0\t0\t0\t1\r\n\
+         short\tline\tonly\tfour\r\n\
+         six\tcols\tare\tnot\tvalid\there\r\n\
+         eight\tcols\tare\talso\tnot\tvalid\tat\tall\r\n"
+    );
+
+    let wg = parse_wg_show_dump(&dump);
+    let (debug_repr, json_repr) = (format!("{wg:?}"), serde_json::to_string(&wg).unwrap());
+    for secret in [priv_a, priv_b, psk_a] {
+        assert!(!debug_repr.contains(secret) && !json_repr.contains(secret));
+    }
+    assert_eq!(wg.len(), 3);
+    assert_eq!((wg[0].interface.as_str(), wg[0].public_key.as_deref(), wg[0].listen_port), (iface_15, None, Some(65535)));
+    assert!(wg[0].peers.is_empty());
+
+    let p0 = &wg[1].peers[0];
+    assert_eq!((wg[1].interface.as_str(), wg[1].public_key.as_deref(), wg[1].listen_port), ("wg1", Some("PUB_WG1_NEW"), Some(1)));
+    assert_eq!(wg[1].peers.len(), 1);
+    assert_eq!((p0.public_key.as_str(), p0.latest_handshake_epoch, p0.rx_bytes, p0.tx_bytes, p0.persistent_keepalive), ("PEER_FIRST", Some(1_700_000_001), 0, 0, Some(65535)));
+    assert_eq!(p0.allowed_ips, vec!["10.9.0.0/24", "fd01::/64"]);
+
+    assert_eq!((wg[2].interface.as_str(), wg[2].listen_port, wg[2].peers.len()), ("wg2", None, 2));
+    assert_eq!((wg[2].peers[0].public_key.as_str(), wg[2].peers[0].latest_handshake_epoch, wg[2].peers[0].persistent_keepalive), ("PEER_EDGE", None, None));
+    assert!(wg[2].peers[0].allowed_ips.is_empty());
+    assert_eq!(wg[2].peers[1].persistent_keepalive, Some(1));
+
+    let tmp = unique_tmp_dir("wg-sysfs-edge");
+    assert!(probe_wireguard_sysfs_in(&tmp.join("does-not-exist")).is_empty());
+    for (name, uevent, oper, flags) in [
+        ("lo", "DEVTYPE=wireguard\n", "up", None),
+        ("wg_b", "DEVTYPE=WireGuard\n", "down", Some("0xd1\n")),
+        ("wg_a", "DEVTYPE=wireguard\n", "unknown", Some("123\n")),
+        ("wg_c", "DEVTYPE=wireguard\n", "unknown", Some("0xzzzz\n")),
+    ] {
+        let d = tmp.join(name);
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("uevent"), uevent).unwrap();
+        fs::write(d.join("operstate"), oper).unwrap();
+        if let Some(f) = flags { fs::write(d.join("flags"), f).unwrap(); }
+    }
+    let sf = probe_wireguard_sysfs_in(&tmp);
+    let _ = fs::remove_dir_all(&tmp);
+    assert_eq!(
+        sf.iter().map(|i| (i.interface.as_str(), i.operstate.as_str())).collect::<Vec<_>>(),
+        vec![("wg_a", "unknown"), ("wg_b", "down"), ("wg_c", "unknown")]
+    );
+    let merged = merge_wireguard_probes(
+        vec![WireGuardInterfaceInfo { interface: "wg_b".into(), operstate: "up".into(), telemetry_limited: false, ..Default::default() }],
+        sf,
+    );
+    assert_eq!((merged[1].operstate.as_str(), merged[1].telemetry_limited), ("down", false));
+}
+
+#[test]
+fn nmcli_connections_and_validators_cover_edge_cases() {
+    let raw = "\
+short:line\r\n\
+:11111111-1111-4111-8111-111111111111:802-3-ethernet:yes:eth0:activated\r\n\
+nolink::802-3-ethernet:yes:eth0:activated\r\n\
+lo:11111111-1111-4111-8111-111111111111:LOOPBACK:no:lo:activated\r\n\
+A\\:B\\\\C\\x\\\\:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa:802-3-ethernet:YES:eth0:ACTIVATED (externally)\r\n\
+beta:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb:TUN:true:--:deactivating\r\n\
+Alpha:cccccccc-cccc-4ccc-8ccc-cccccccccccc:WireGuard:1:--:disconnected\\\r\n\
+alpha:dddddddd-dddd-4ddd-8ddd-dddddddddddd:VPN:0:--:disconnected\r\n";
+
+    let conns = parse_nmcli_connections(raw);
+    assert_eq!(conns.len(), 4);
+    assert_eq!((conns[0].name.as_str(), conns[0].autoconnect, conns[0].is_active, conns[0].is_vpn_or_tunnel), ("A:B\\C\\x\\", true, true, false));
+    assert_eq!((conns[1].name.as_str(), conns[1].autoconnect, conns[1].is_active, conns[1].is_vpn_or_tunnel), ("beta", true, true, true));
+    assert_eq!((conns[2].name.as_str(), conns[2].autoconnect, conns[2].is_active, conns[2].state.as_deref()), ("Alpha", true, false, Some("disconnected\\")));
+    assert_eq!((conns[3].name.as_str(), conns[3].autoconnect, conns[3].is_vpn_or_tunnel), ("alpha", false, true));
+
+    let upper = "22222222-2222-4222-8222-AABBCCDDEEFF";
+    assert_eq!(validate_nm_uuid(&format!("  {upper}  ")).unwrap(), upper.to_ascii_lowercase());
+    assert!(validate_nm_uuid("22222222_2222-4222-8222-222222222222").is_err());
+    assert!(validate_nm_uuid("22222222-2222-4222-8222-2222222222220").is_err());
+    assert!(validate_nm_profile_name(&"n".repeat(256)).is_ok());
+    assert!(validate_nm_profile_name(&"n".repeat(257)).is_err());
+    assert!(validate_nm_profile_name(" -bad").is_err());
+    assert!(validate_nm_profile_name("bad\0name").is_err());
+
+    for (conn_type, state) in [("LOOPBACK", None), ("wireguard", Some("activating")), ("wireguard", Some("deactivating"))] {
+        let p = NmSavedConnection {
+            name: "Edge".into(), uuid: upper.into(), conn_type: conn_type.into(),
+            is_active: false, state: state.map(ToString::to_string), ..Default::default()
+        };
+        assert!(build_nmcli_delete_args(&p).is_err());
+    }
+}
+
+#[test]
+fn proxy_url_no_proxy_and_dropin_codec_cover_edge_cases() {
+    use std::os::unix::fs::PermissionsExt;
+
+    assert!(validate_proxy_url("   ").unwrap().is_empty());
+    for scheme in ["HTTP", "Https", "SOCKS4", "socks4a", "SoCkS5", "socks5h"] {
+        assert_eq!(validate_proxy_url(&format!("{scheme}://127.0.0.1:1080")).unwrap(), format!("{}://127.0.0.1:1080", scheme.to_ascii_lowercase()));
+    }
+    assert_eq!(validate_proxy_url("http://[2001:db8::1]:1").unwrap(), "http://[2001:db8::1]:1");
+    assert_eq!(validate_proxy_url("http://127.0.0.1:65535").unwrap(), "http://127.0.0.1:65535");
+    assert!(validate_proxy_url(&format!("http://{}@127.0.0.1:8080", "u".repeat(490))).is_ok());
+    assert!(validate_proxy_url(&format!("http://{}@127.0.0.1:8080", "u".repeat(491))).is_err());
+    for bad in [
+        "127.0.0.1:8080", "http:///", "http://127.0.0.1:8080//", "http://@127.0.0.1:8080",
+        "http://user@:8080", "http://[::1:8080", "http://[notv6]:8080", "http://[::1]",
+        "http://-bad:8080", "http://127.0.0.1:", "http://127.0.0.1:+80", "http://127.0.0.1:65536",
+        "http://127.0.0.1:8080?x=1", "http://127.0.0.1:8080\"x", "http://127.0.0.1:8080$x", "http://127.0.0.1:8080`id`",
+    ] {
+        assert!(validate_proxy_url(bad).is_err(), "expected err for {bad:?}");
+    }
+
+    assert!(validate_no_proxy_list("   ").unwrap().is_empty());
+    assert_eq!(
+        validate_no_proxy_list("*, LocalHost, localhost, [::1], 10.0.0.0/8, 192.168.1.0/32, fd00::/128, .corp.local:443, 127.0.0.1:3128").unwrap(),
+        "*,LocalHost,[::1],10.0.0.0/8,192.168.1.0/32,fd00::/128,.corp.local:443,127.0.0.1:3128"
+    );
+    for bad in ["10.0.0.0/33", "fd00::/129", "10.0.0.0/abc", "10.0.0.0/", "localhost:0", "localhost:65536", ".::1", ",localhost", "localhost,"] {
+        assert!(validate_no_proxy_list(bad).is_err(), "expected err for {bad:?}");
+    }
+    assert!(validate_no_proxy_list(&format!("{}:8080", "a".repeat(1020))).is_err());
+
+    let parsed = parse_proxy_environment_d_conf(
+        "# comment\nNO_EQUALS_LINE\nOTHER=ignored\nhttp_proxy=http://127.0.0.1:1001\n\
+         HTTP_PROXY='http://127.0.0.1:1002'\nhttps_proxy=\"http://127.0.0.1:1003\"\n\
+         ALL_PROXY=\"socks5://127.0.0.1:1004\nNO_PROXY=localhost\u{200B}\x07\n",
+    );
+    assert!(parsed.enabled);
+    assert_eq!(parsed.http_proxy, "http://127.0.0.1:1002");
+    assert_eq!(parsed.https_proxy, "http://127.0.0.1:1003");
+    assert_eq!(parsed.all_proxy, "\"socks5://127.0.0.1:1004");
+    assert_eq!(parsed.no_proxy, "localhost");
+    assert!(!parse_proxy_environment_d_conf("NO_PROXY=localhost\n").enabled);
+
+    let rendered = render_proxy_environment_d_conf(&SystemProxyConfig {
+        enabled: false, http_proxy: "http://127.0.0.1:7890".into(), ..Default::default()
+    }).unwrap();
+    assert!(rendered.contains("HTTP_PROXY=http://127.0.0.1:7890\n") && !rendered.contains("HTTPS_PROXY=") && !rendered.contains("NO_PROXY="));
+    assert!(render_proxy_environment_d_conf(&SystemProxyConfig::default()).is_err());
+    assert!(render_proxy_environment_d_conf(&SystemProxyConfig {
+        http_proxy: "http://127.0.0.1:7890".into(), no_proxy: "bad host".into(), ..Default::default()
+    }).is_err());
+
+    let tmp = unique_tmp_dir("proxy-edge");
+    let target = tmp.join("60-niridesk-proxy.conf");
+    let missing = probe_system_proxy_config_at(&target);
+    assert!(!missing.enabled);
+    assert_eq!(missing.no_proxy, "localhost,127.0.0.1,::1");
+    assert!(apply_system_proxy_config_at(&target, &missing).is_ok());
+    apply_system_proxy_config_at(&target, &SystemProxyConfig { enabled: true, http_proxy: "http://127.0.0.1:7890".into(), ..Default::default() }).unwrap();
+    let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+    let _ = fs::remove_dir_all(&tmp);
+    assert_eq!(mode, 0o600);
+}
+
+#[test]
+fn hosts_validation_crlf_marker_errors_and_malformed_lines() {
+    let mk = |hosts: Vec<String>, comment: Option<String>| CustomHostEntry { ip: "127.0.0.1".into(), hostnames: hosts, comment };
+
+    assert!(validate_hosts_ip("   ").is_err());
+    assert_eq!(validate_hosts_ip("  2001:0db8::1  ").unwrap(), "2001:db8::1");
+    assert!(validate_hosts_ip("fe80::1%eth0").is_err());
+
+    let lbl63 = "a".repeat(63);
+    assert_eq!(validate_hosts_hostname("localhost").unwrap(), "localhost");
+    assert!(validate_hosts_hostname(&lbl63).is_ok());
+    assert!(validate_hosts_hostname(&"a".repeat(64)).is_err());
+    assert!(validate_hosts_hostname(&format!("{lbl63}.{lbl63}.{lbl63}.{}", "b".repeat(61))).is_ok());
+    assert!(validate_hosts_hostname(&format!("{lbl63}.{lbl63}.{lbl63}.{}", "b".repeat(62))).is_err());
+    for bad in [".a.local", "a.local.", "a-.local", "api_dev.local", "本地.test"] {
+        assert!(validate_hosts_hostname(bad).is_err(), "expected err for {bad:?}");
+    }
+
+    assert_eq!(parse_hostnames_input("API.local  api.local\tweb.local").unwrap(), vec!["API.local", "web.local"]);
+    for bad in ["", "   ", "a\nb", "a\rb", "a\0b", "a #c"] { assert!(parse_hostnames_input(bad).is_err()); }
+
+    let ok_16: Vec<String> = (0..16).map(|i| format!("h{i}.local")).collect();
+    let bad_17: Vec<String> = (0..17).map(|i| format!("h{i}.local")).collect();
+    assert!(validate_custom_host_entry(&mk(vec![], None)).is_err());
+    assert!(validate_custom_host_entry(&mk(bad_17, None)).is_err());
+    assert_eq!(validate_custom_host_entry(&mk(ok_16, Some("  #  note  ".into()))).unwrap().comment.as_deref(), Some("note"));
+    assert_eq!(validate_custom_host_entry(&mk(vec!["a.local".into()], Some("  ###  ".into()))).unwrap().comment, None);
+    assert!(validate_custom_host_entry(&mk(vec!["a.local".into()], Some("c".repeat(120)))).is_ok());
+    for bad_c in ["c".repeat(121), "a\nb".into(), "a\rb".into(), "a\tb".into(), "a\x07b".into()] {
+        assert!(validate_custom_host_entry(&mk(vec!["a.local".into()], Some(bad_c))).is_err());
+    }
+
+    let sample = CustomHostEntry { ip: "10.0.0.5".into(), hostnames: vec!["dev.local".into()], comment: None };
+    assert!(patch_etc_hosts_block("", &[]).unwrap().is_empty());
+    assert!(patch_etc_hosts_block("", std::slice::from_ref(&sample)).unwrap().starts_with(HOSTS_BEGIN_MARKER));
+    assert!(patch_etc_hosts_block("127.0.0.1 localhost", std::slice::from_ref(&sample)).unwrap().contains("localhost\n\n# BEGIN NIRIDESK HOSTS\n"));
+    assert!(!patch_etc_hosts_block("127.0.0.1 localhost\n\n", std::slice::from_ref(&sample)).unwrap().contains("\n\n\n"));
+
+    let crlf_base = "127.0.0.1\tlocalhost\r\n::1\tlocalhost\r\n";
+    let crlf_patched = patch_etc_hosts_block(crlf_base, std::slice::from_ref(&sample)).unwrap();
+    assert!(crlf_patched.starts_with(crlf_base));
+    assert_eq!(patch_etc_hosts_block(&crlf_patched, &[]).unwrap(), crlf_base);
+    let crlf_mid = "127.0.0.1\tlocalhost\r\n# BEGIN NIRIDESK HOSTS\r\n10.0.0.1 old.local\r\n# END NIRIDESK HOSTS\r\n192.168.1.9\tkeep.local\r\n";
+    assert_eq!(parse_niridesk_hosts_block(crlf_mid).unwrap().len(), 1);
+    let crlf_updated = patch_etc_hosts_block(crlf_mid, std::slice::from_ref(&sample)).unwrap();
+    assert!(crlf_updated.starts_with("127.0.0.1\tlocalhost\r\n") && crlf_updated.ends_with("192.168.1.9\tkeep.local\r\n"));
+    assert_eq!(patch_etc_hosts_block(crlf_mid, &[]).unwrap(), "127.0.0.1\tlocalhost\r\n192.168.1.9\tkeep.local\r\n");
+
+    let no_eof_nl = "127.0.0.1 localhost\n# BEGIN NIRIDESK HOSTS\n10.0.0.1 a.local\n# END NIRIDESK HOSTS";
+    assert_eq!(parse_niridesk_hosts_block(no_eof_nl).unwrap().len(), 1);
+    assert_eq!(patch_etc_hosts_block(no_eof_nl, &[]).unwrap(), "127.0.0.1 localhost\n");
+
+    let dup_begin = format!("{HOSTS_BEGIN_MARKER}\n{HOSTS_BEGIN_MARKER}\n{HOSTS_END_MARKER}\n");
+    let end_first = format!("{HOSTS_END_MARKER}\n{HOSTS_BEGIN_MARKER}\n");
+    let dup_end = format!("{HOSTS_BEGIN_MARKER}\n{HOSTS_END_MARKER}\n{HOSTS_END_MARKER}\n");
+    let unclosed = format!("127.0.0.1 localhost\n{HOSTS_BEGIN_MARKER}\n10.0.0.1 orphan.local\n");
+    for broken in [&dup_begin, &end_first, &dup_end, &unclosed] {
+        assert!(parse_niridesk_hosts_block(broken).is_err() && patch_etc_hosts_block(broken, std::slice::from_ref(&sample)).is_err());
+    }
+    assert_eq!(count_external_hosts_entries(&unclosed), 2);
+
+    let messy = format!("{HOSTS_BEGIN_MARKER}\n\n# comment\nnot-an-ip a.local\n127.0.0.1\n127.0.0.1 bad_host good.local #\n{HOSTS_END_MARKER}\n");
+    assert_eq!(parse_niridesk_hosts_block(&messy).unwrap(), vec![mk(vec!["good.local".into()], None)]);
+    assert!(build_hosts_polkit_args(std::path::Path::new(ETC_HOSTS_PATH)).is_err());
+}

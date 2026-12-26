@@ -23,8 +23,10 @@
 //!       & bitwise/scalar Hamming distance (`ham`), and IPv6 CIDR calculator (`cidr6`), Crockford
 //!       Base32 ULID codec/generator (`ulid`), & FNV-1a 64/32-bit digest (`fnv`), and RFC 9562
 //!       UUID v7 codec/generator (`uuid7`), simultaneous CRC-16 digests (`crc16`), & fixed-width
-//!       hex endianness/float inspector (`endian`), and RFC 4648 §5 Base64url (`b64u`),
-//!       LEB128/ZigZag varint (`varint`), & IPv4 <-> `u32` integer (`ipint`).
+//!       hex endianness/float inspector (`endian`), RFC 4648 §5 Base64url (`b64u`),
+//!       LEB128/ZigZag varint (`varint`), IPv4 <-> `u32` integer (`ipint`), and RFC 1950
+//!       Adler-32/DJB2/SDBM checksums (`adler`), IEEE-754 binary64 inspector (`ieee64`), &
+//!       IPv6 prefix mask/hostmask calculator (`mask6`).
 //! - **Explicitly does NOT own**: Math/unit/timestamp evaluation (`omniray_eval/`), CSS color
 //!   parsing (`omniray_colors.rs`), or GTK4 launcher rendering (`niridesk-shell`).
 //! - **Safety & anti-hijack invariants**:
@@ -38,7 +40,8 @@
 //!     `"sha512"`, `"crc32"`, `"case"`, `"slug"`, `"glob"`, `"ieee"`, `"wc"`, `"rot13"`, `"dur"`,
 //!     `"b32"`, `"json"`, `"roman"`, `"gcd"`, `"prime"`, `"entropy"`, `"lev"`, `"morse"`, `"url"`,
 //!     `"contrast"`, `"subnet"`, `"puny"`, `"uuid5"`, `"b58"`, `"comb"`, `"ip6"`, `"b85"`, `"ham"`,
-//!     `"cidr6"`, `"ulid"`, `"fnv"`, `"crc16"`, `"endian"`, `"b64u"`, `"varint"`, `"ipint"`)
+//!     `"cidr6"`, `"ulid"`, `"fnv"`, `"crc16"`, `"endian"`, `"b64u"`, `"varint"`, `"ipint"`,
+//!     `"adler"`, `"ieee64"`, `"mask6"`)
 //!     never hijack desktop app search.
 //!   - Bounded input sizes (`MAX_DEV_INPUT_BYTES = 4096`) and strict non-panicking parsing.
 
@@ -139,6 +142,9 @@ pub fn try_eval_dev_tool(trimmed: &str) -> Option<OmniEvalResult> {
             "b64u" => return sysadmin_tools::eval_b64u(arg),
             "varint" => return sysadmin_tools::eval_varint(arg.trim()),
             "ipint" => return sysadmin_tools::eval_ipint(arg.trim()),
+            "adler" => return sysadmin_tools::eval_adler(arg),
+            "ieee64" => return sysadmin_tools::eval_ieee64(arg.trim()),
+            "mask6" => return sysadmin_tools::eval_mask6(arg.trim()),
             _ => {}
         }
     }

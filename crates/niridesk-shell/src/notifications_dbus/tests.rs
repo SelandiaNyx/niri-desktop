@@ -636,3 +636,156 @@ fn hint_limits_priority_fallbacks_and_image_data_edge_cases() {
     assert_eq!(clamp_expire_timeout_ms(MAX_EXPIRE_TIMEOUT_MS), MAX_EXPIRE_TIMEOUT_MS);
     assert_eq!(clamp_expire_timeout_ms(MAX_EXPIRE_TIMEOUT_MS + 1), MAX_EXPIRE_TIMEOUT_MS);
 }
+
+#[test]
+fn utf8_multibyte_boundaries_and_raw_byte_cap_truncation() {
+    assert_eq!(truncate_str_to_bytes("", 0), "");
+    assert_eq!(truncate_str_to_bytes("", 5), "");
+    assert_eq!(truncate_str_to_bytes("aé中😀", usize::MAX), "aé中😀");
+    // 4-byte emoji boundaries must never split a scalar.
+    for (cap, exp) in [(0, ""), (1, ""), (2, ""), (3, ""), (4, "😀"), (7, "😀"), (8, "😀😀")] {
+        assert_eq!(truncate_str_to_bytes("😀😀", cap), exp, "emoji cap={cap}");
+    }
+    // Mixed 1+2+3+4 byte UTF-8 sequence (boundaries at 0, 1, 3, 6, 10).
+    let mixed = "aé中😀";
+    for (cap, exp) in [(1, "a"), (2, "a"), (3, "aé"), (5, "aé"), (6, "aé中"), (9, "aé中"), (10, mixed)] {
+        assert_eq!(truncate_str_to_bytes(mixed, cap), exp, "mixed cap={cap}");
+    }
+    // Raw body byte cap drops a trailing 4-byte emoji cleanly at boundary without ellipsis.
+    let raw_body = format!("{}😀", "a".repeat(MAX_RAW_BODY_BYTES - 1));
+    let body_out = sanitize_notification_text(&raw_body, MAX_RAW_BODY_BYTES);
+    assert_eq!(body_out.len(), MAX_RAW_BODY_BYTES - 1);
+    assert!(!body_out.contains('😀') && !body_out.ends_with('…'));
+    // Single-line and raw wire ID honor byte boundary before char cap, and keep raw spaces.
+    assert_eq!(sanitize_notification_single_line("éé", 3, 10), "é");
+    assert_eq!(sanitize_raw_wire_id("éé", 3, 10), "é");
+    assert_eq!(sanitize_raw_wire_id("  a\u{202E}b\x07c  ", 64, 5), "  abc");
+    assert_eq!(sanitize_raw_wire_id("  a  b  ", 64, 16), "  a  b  ");
+}
+
+#[test]
+fn markup_comments_pi_broken_tags_and_entity_truncation_edges() {
+    // Comments, processing instructions, empty close tag, non-ASCII `<`, and trailing `<`.
+    assert_eq!(sanitize_notification_text("a<!--secret-->b<?xml version=\"1.0\"?>c</>d", 64), "abcd");
+    assert_eq!(sanitize_notification_text("a<!--unclosed comment", 64), "acomment");
+    assert_eq!(sanitize_notification_text("a<br />b</br>c<br0123456789abcdefx>d", 64), "a\nbcd");
+    assert_eq!(sanitize_notification_text("a<", 64), "a<");
+    assert_eq!(sanitize_notification_text("a<中>b", 64), "a<中>b");
+    assert_eq!(sanitize_notification_text("a<span", 64), "a");
+    assert_eq!(sanitize_notification_text("a<b\r\nc\td\u{202E}<b>e", 64), "ae");
+    assert_eq!(sanitize_notification_text("a <x bcdef", 4), "a b…");
+    assert_eq!(sanitize_notification_text("a<br> <x b c", 64), "a\nb c");
+    // Entity delimiter stops, malformed/overflow numeric entities, `#X`, and Bidi/WS entities.
+    assert_eq!(sanitize_notification_text("a&&amp;b&amp<b>x</b>&amp c&", 64), "a&&b&ampx&amp c&");
+    assert_eq!(
+        sanitize_notification_text("&;&#;&#x;&#xZZ;&#x110000;&#9999999999;", 64),
+        "&;&#;&#x;&#xZZ;&#x110000;&#9999999999;"
+    );
+    assert_eq!(
+        sanitize_notification_text("&#x0a;&#x00a0;&#X41;&#x2028;&#xFEFF;&#x061C;&#x2066;b", 64),
+        "A b"
+    );
+    assert_eq!(sanitize_notification_text("a&01234567890;b", 64), "a&01234567890;b");
+    // Truncation inside decoded entity, raw `&`, entity body, and trailing `;`.
+    assert_eq!(sanitize_notification_text("ab&amp;", 2), "a…");
+    assert_eq!(sanitize_notification_text("ab&foo", 2), "a…");
+    assert_eq!(sanitize_notification_text("a&foo", 3), "a&…");
+    assert_eq!(sanitize_notification_text("a&zz;", 4), "a&z…");
+}
+#[test]
+fn actions_and_wire_keys_cap_empty_and_fallback_edges() {
+    assert!(parse_dbus_actions(&[]).is_empty() && parse_dbus_actions(&["solo".to_string()]).is_empty());
+    // Valid pair past MAX_RAW_ACTION_ELEMENTS must never be inspected.
+    let mut all_bad = vec![String::new(); MAX_RAW_ACTION_ELEMENTS];
+    all_bad.extend(["valid".to_string(), "Valid".to_string()]);
+    assert!(parse_dbus_actions(&all_bad).is_empty());
+    // Outer ASCII whitespace trims, outer Bidi rejects, UTF-8 char cap, exact raw byte cap.
+    assert_eq!(validate_wire_key_exact("\t ok \n", 16), Some("ok".to_string()));
+    assert_eq!(validate_wire_key_exact("\u{202E}ok", 16), None);
+    let exact_utf8_key = "中".repeat(MAX_ACTION_KEY_CHARS);
+    assert_eq!(validate_wire_key_exact(&exact_utf8_key, MAX_ACTION_KEY_CHARS), Some(exact_utf8_key));
+    assert_eq!(validate_wire_key_exact(&"中".repeat(MAX_ACTION_KEY_CHARS + 1), MAX_ACTION_KEY_CHARS), None);
+    let exact_raw_key = format!("{}ok", " ".repeat(MAX_RAW_HINT_STR_BYTES - 2));
+    assert_eq!(validate_wire_key_exact(&exact_raw_key, 16), Some("ok".to_string()));
+    // Empty-after-strip label falls back to single-line-collapsed key; markup+CRLF collapses.
+    let parsed = parse_dbus_actions(&[
+        "a  b".to_string(), "<b></b><i></i>".to_string(),
+        "open".to_string(), "<b>Open</b><br/>\r\n\u{202E}now".to_string(),
+    ]);
+    assert_eq!(parsed, vec![("a  b".to_string(), "a b".to_string()), ("open".to_string(), "Open now".to_string())]);
+}
+#[test]
+fn hints_and_image_data_malformed_and_priority_edges() {
+    let str_var = |s: &str| OwnedVariant::try_from(Variant::from(s.to_string())).unwrap();
+    let empty: HashMap<String, OwnedVariant> = HashMap::new();
+    // Non-U8 numeric/float variants and wrong-case key normalize to Low (0).
+    for v in [Variant::U16(2), Variant::U64(2), Variant::I16(2), Variant::F64(2.0)] {
+        let mut m = HashMap::new();
+        m.insert("urgency".to_string(), OwnedVariant::try_from(v).unwrap());
+        assert_eq!(normalize_urgency_hint(&m), 0);
+    }
+    let mut wrong_case = HashMap::new();
+    wrong_case.insert("Urgency".to_string(), OwnedVariant::try_from(Variant::U8(2)).unwrap());
+    assert_eq!(normalize_urgency_hint(&wrong_case), 0);
+    // Sync tag & desktop-entry priority, fallbacks, and empty defaults.
+    assert_eq!((extract_sync_tag(&empty), extract_category_hint(&empty), extract_desktop_entry_hint(&empty)), (None, String::new(), String::new()));
+    let mut sync = HashMap::new();
+    sync.insert("x-canonical-private-synchronous".to_string(), OwnedVariant::try_from(Variant::U8(1)).unwrap());
+    sync.insert("synchronous".to_string(), str_var(&"s".repeat(MAX_RAW_HINT_STR_BYTES + 1)));
+    sync.insert("x-dunst-stack-tag".to_string(), str_var("\tstack\n"));
+    assert_eq!(extract_sync_tag(&sync), Some("stack".to_string()));
+    sync.insert("x-canonical-private-synchronous".to_string(), str_var("top"));
+    assert_eq!(extract_sync_tag(&sync), Some("top".to_string()));
+    let mut de = HashMap::new();
+    de.insert("desktop-entry".to_string(), OwnedVariant::try_from(Variant::U8(7)).unwrap());
+    de.insert("desktop_entry".to_string(), str_var("fallback.app"));
+    assert_eq!(extract_desktop_entry_hint(&de), "fallback.app");
+    de.insert("desktop-entry".to_string(), str_var("primary.app"));
+    assert_eq!(extract_desktop_entry_hint(&de), "primary.app");
+    // Malformed `image-data` masks valid `image_data` (no alias fallback once key is present).
+    let mut masked = HashMap::new();
+    masked.insert("image-data".to_string(), str_var("not-a-struct"));
+    let valid_alias_val = make_image_hint(1, 1, 4, true, 8, 4, &[0_u8; 4]).remove("image-data").unwrap();
+    masked.insert("image_data".to_string(), valid_alias_val);
+    assert!(has_image_data_hint(&masked));
+    assert_eq!(validate_image_data_hint(&masked), None);
+    masked.remove("image-data");
+    assert!(validate_image_data_hint(&masked).is_some());
+    // Exact MAX_IMAGE_DIMENSION edges and extra trailing bytes within MAX_IMAGE_DATA_BYTES.
+    let stride = (MAX_IMAGE_DIMENSION * 4) as i32;
+    let buf = vec![0_u8; (MAX_IMAGE_DIMENSION * 4) as usize];
+    let wide = make_image_hint(MAX_IMAGE_DIMENSION as i32, 1, stride, true, 8, 4, &buf);
+    let tall = make_image_hint(1, MAX_IMAGE_DIMENSION as i32, 4, true, 8, 4, &buf);
+    let extra = make_image_hint(1, 1, 4, true, 8, 4, &[0_u8; 8]);
+    assert_eq!(validate_image_data_hint(&wide).map(|m| (m.width, m.height)), Some((MAX_IMAGE_DIMENSION, 1)));
+    assert_eq!(validate_image_data_hint(&tall).map(|m| (m.width, m.height)), Some((1, MAX_IMAGE_DIMENSION)));
+    assert_eq!(validate_image_data_hint(&extra).map(|m| m.data_len), Some(8));
+    // 8-field struct, wrong field type (u32 width), negative/overflowing ints, height > max.
+    let st_8 = Structure::builder()
+        .add_field(1_i32).add_field(1_i32).add_field(4_i32).add_field(true)
+        .add_field(8_i32).add_field(4_i32)
+        .append_field(Variant::Array(Array::new(&Signature::U8))).add_field(0_i32)
+        .build().unwrap();
+    let st_u32 = Structure::builder()
+        .append_field(Variant::U32(1)).add_field(1_i32).add_field(4_i32).add_field(true)
+        .add_field(8_i32).add_field(4_i32)
+        .append_field(Variant::Array(Array::new(&Signature::U8)))
+        .build().unwrap();
+    for bad_st in [st_8, st_u32] {
+        let mut m = HashMap::new();
+        m.insert("image-data".to_string(), OwnedVariant::try_from(Variant::Structure(bad_st)).unwrap());
+        assert_eq!(validate_image_data_hint(&m), None);
+    }
+    for bad in [
+        make_image_hint(1, (MAX_IMAGE_DIMENSION + 1) as i32, 4, true, 8, 4, &[0_u8; 4]),
+        make_image_hint(1, -2, 4, true, 8, 4, &[0_u8; 4]),
+        make_image_hint(1, 1, -4, true, 8, 4, &[0_u8; 4]),
+        make_image_hint(1, 1, 4, true, 8, -4, &[0_u8; 4]),
+        make_image_hint(i32::MIN, 1, 4, true, 8, 4, &[0_u8; 4]),
+        make_image_hint(1, 1, 4, true, 256, 4, &[0_u8; 4]),
+        make_image_hint(1, 1, 4, true, 8, 256, &[0_u8; 4]),
+        make_image_hint(1, 2, i32::MAX, true, 8, 4, &[0_u8; 4]),
+    ] {
+        assert_eq!(validate_image_data_hint(&bad), None);
+    }
+}

@@ -2,11 +2,11 @@
 //! Bidi/control/NUL sanitization, bounded non-blocking reads, INI parsing/rendering/upsertion,
 //! symlink-write rejection, and scan/override precedence.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::env;
 use std::fs;
-use std::os::unix::fs::symlink;
-use std::path::PathBuf;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::MAX_AUTOSTART_FILE_BYTES;
@@ -15,12 +15,13 @@ use super::ini_codec::{
     resolve_localized_field, upsert_desktop_autostart_flags,
 };
 use super::io_and_paths::{
-    atomic_write_file, default_system_autostart_dir, default_user_autostart_dir,
-    read_bounded_desktop_file, sanitize_desktop_value, validate_desktop_id,
+    atomic_write_file, collect_autostart_desktop_ids, default_system_autostart_dir,
+    default_user_autostart_dir, read_bounded_desktop_file, sanitize_desktop_value,
+    validate_desktop_id,
 };
 use super::manager::{scan_autostart_entries_for_locale_in, set_app_autostart_in};
 use crate::apps_and_store::DesktopAppEntry;
-use crate::system_ops::current_unix_ms;
+use crate::system_ops::{SystemOpsError, current_unix_ms};
 
 struct TempDir {
     root: PathBuf,
@@ -247,4 +248,508 @@ fn scan_sanitizes_loaded_fields_and_skips_invalid_entries() {
     assert!(
         set_app_autostart_in("bad\u{202E}.desktop", true, None, &sys_dir, &user_dir).is_err()
     );
+}
+
+const ALL_17_BIDI_CHARS: [char; 17] = [
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
+    '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    '\u{FEFF}',
+];
+
+#[test]
+fn validate_desktop_id_covers_all_17_bidi_c1_unicode_ws_and_valid_edge_cases() {
+    for ok in [
+        ".hidden.desktop",
+        "app.desktop.desktop",
+        "桌面应用.desktop",
+        "a+b_1.2.desktop",
+    ] {
+        assert!(validate_desktop_id(ok).is_ok(), "expected valid id: {ok:?}");
+    }
+
+    for ch in ALL_17_BIDI_CHARS {
+        let stem = format!("app{ch}x.desktop");
+        let prefix = format!("{ch}app.desktop");
+        assert!(
+            matches!(validate_desktop_id(&stem), Err(SystemOpsError::Validation(_))),
+            "expected Bidi char in stem rejected: {ch:?}"
+        );
+        assert!(
+            matches!(
+                validate_desktop_id(&prefix),
+                Err(SystemOpsError::Validation(_))
+            ),
+            "expected Bidi char in prefix rejected: {ch:?}"
+        );
+    }
+
+    for bad in [
+        "\u{00A0}app.desktop",
+        "app.desktop\u{3000}",
+        "\u{2003}app.desktop",
+        "app.desktop\t",
+        "\napp.desktop",
+        "app\r.desktop",
+        "app\x7f.desktop",
+        "app\u{0085}.desktop",
+        "app\u{009F}.desktop",
+        "app.DESKTOP",
+        "app.Desktop",
+        "..desktop",
+        "a..b.desktop",
+        "app.desktop/",
+    ] {
+        assert!(
+            matches!(validate_desktop_id(bad), Err(SystemOpsError::Validation(_))),
+            "expected invalid id rejected: {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn sanitize_desktop_value_handles_unicode_ws_and_all_17_bidi_without_collapsing() {
+    // `strip_bidi_and_controls` drops CR/LF/TAB without inserting spaces, then `.trim()` trims
+    // leading/trailing Unicode whitespace while leaving interior spaces untouched.
+    assert_eq!(sanitize_desktop_value("  a\nb\tc\rd  "), "abcd");
+    assert_eq!(sanitize_desktop_value("  a  b  "), "a  b");
+    assert_eq!(
+        sanitize_desktop_value("\u{00A0}hi\u{200B}there\u{3000}"),
+        "hithere"
+    );
+    assert_eq!(sanitize_desktop_value("a\u{00A0}b\u{3000}c"), "a\u{00A0}b\u{3000}c");
+    assert_eq!(sanitize_desktop_value("\u{00A0}\u{3000}\u{200B}\x07\u{0085}"), "");
+
+    let mut dirty = String::from("  alpha");
+    dirty.extend(ALL_17_BIDI_CHARS);
+    dirty.push_str("\x00\x1f\x7f\u{0085}\u{009F}beta  ");
+    assert_eq!(sanitize_desktop_value(&dirty), "alphabeta");
+}
+
+#[test]
+fn parse_desktop_entry_fields_handles_crlf_duplicates_equals_bom_and_sections()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert!(parse_desktop_entry_fields("").is_none());
+    assert!(parse_desktop_entry_fields("# comment only\n# second\n").is_none());
+    // `.trim()` does not strip U+FEFF, so a leading BOM prevents matching `[Desktop Entry]`.
+    assert!(parse_desktop_entry_fields("\u{FEFF}[Desktop Entry]\nName=Bom\n").is_none());
+
+    let empty_section = parse_desktop_entry_fields("  [Desktop Entry]  \r\n")
+        .ok_or("expected empty Desktop Entry map")?;
+    assert!(empty_section.is_empty());
+
+    let raw = "\
+# leading comment\r
+\r
+[Ignored]\r
+Name=Wrong\r
+  [Desktop Entry]  \r
+Name = First \r
+Name=Second\r
+Exec=env FOO=1 /usr/bin/app --flag=2\r
+Comment=\r
+bare-line-without-equals\r
+OnlyShowIn=GNOME;KDE;\r
+NotShowIn=Niri;\r
+[Desktop Action Open]\r
+Name=ActionName\r
+OnlyShowIn=XFCE;\r
+[Desktop Entry]\r
+Name=SecondHeaderIgnored\r
+";
+    let parsed = parse_desktop_entry_fields(raw).ok_or("expected parsed Desktop Entry")?;
+    assert_eq!(parsed.get("Name").map(String::as_str), Some("Second"));
+    assert_eq!(
+        parsed.get("Exec").map(String::as_str),
+        Some("env FOO=1 /usr/bin/app --flag=2")
+    );
+    assert_eq!(parsed.get("Comment").map(String::as_str), Some(""));
+    assert_eq!(
+        parsed.get("OnlyShowIn").map(String::as_str),
+        Some("GNOME;KDE;")
+    );
+    assert_eq!(parsed.get("NotShowIn").map(String::as_str), Some("Niri;"));
+    assert!(!parsed.contains_key("bare-line-without-equals"));
+    Ok(())
+}
+
+#[test]
+fn resolve_localized_field_and_enabled_state_cover_full_fallback_chains() {
+    let mut name_fields = HashMap::new();
+    name_fields.insert("Name[zh_CN]".to_string(), "\u{202E}\u{200B} ".to_string());
+    name_fields.insert("Name[zh_CN.UTF-8]".to_string(), "简体UTF8".to_string());
+    assert_eq!(
+        resolve_localized_field(&name_fields, "Name", true).as_deref(),
+        Some("简体UTF8")
+    );
+    name_fields.remove("Name[zh_CN.UTF-8]");
+    name_fields.insert("Name[zh_SG]".to_string(), "新加坡".to_string());
+    assert_eq!(
+        resolve_localized_field(&name_fields, "Name", true).as_deref(),
+        Some("新加坡")
+    );
+    name_fields.remove("Name[zh_SG]");
+    name_fields.insert("Name[zh_Hans]".to_string(), "简体".to_string());
+    assert_eq!(
+        resolve_localized_field(&name_fields, "Name", true).as_deref(),
+        Some("简体")
+    );
+    name_fields.remove("Name[zh_Hans]");
+    name_fields.insert("Name[zh]".to_string(), "通用中文".to_string());
+    assert_eq!(
+        resolve_localized_field(&name_fields, "Name", true).as_deref(),
+        Some("通用中文")
+    );
+    name_fields.remove("Name[zh]");
+    name_fields.insert("Name".to_string(), "FallbackEn".to_string());
+    assert_eq!(
+        resolve_localized_field(&name_fields, "Name", true).as_deref(),
+        Some("FallbackEn")
+    );
+
+    let mut en_name = HashMap::new();
+    en_name.insert("Name[zh_CN]".to_string(), "仅中文".to_string());
+    assert_eq!(
+        resolve_localized_field(&en_name, "Name", false).as_deref(),
+        Some("仅中文")
+    );
+    en_name.insert("Name[en_US]".to_string(), "English US".to_string());
+    assert_eq!(
+        resolve_localized_field(&en_name, "Name", false).as_deref(),
+        Some("English US")
+    );
+    en_name.insert("Name".to_string(), "Base".to_string());
+    assert_eq!(
+        resolve_localized_field(&en_name, "Name", false).as_deref(),
+        Some("Base")
+    );
+
+    let mut comment_fields = HashMap::new();
+    comment_fields.insert("GenericName".to_string(), "GenericDesc".to_string());
+    assert_eq!(
+        resolve_localized_field(&comment_fields, "Comment", true).as_deref(),
+        Some("GenericDesc")
+    );
+    assert_eq!(
+        resolve_localized_field(&comment_fields, "Comment", false).as_deref(),
+        Some("GenericDesc")
+    );
+    comment_fields.insert("GenericName[zh_CN]".to_string(), "通用说明".to_string());
+    assert_eq!(
+        resolve_localized_field(&comment_fields, "Comment", true).as_deref(),
+        Some("通用说明")
+    );
+    comment_fields.insert("Comment[zh_CN]".to_string(), "中文注释".to_string());
+    assert_eq!(
+        resolve_localized_field(&comment_fields, "Comment", false).as_deref(),
+        Some("GenericDesc")
+    );
+    assert_eq!(
+        resolve_localized_field(&comment_fields, "GenericName", true).as_deref(),
+        Some("GenericDesc")
+    );
+    assert_eq!(
+        resolve_localized_field(&HashMap::new(), "UnknownKey", true),
+        None
+    );
+
+    let empty = HashMap::new();
+    assert!(fields_enabled_state(&empty));
+
+    let mut hidden_wins = HashMap::new();
+    hidden_wins.insert("Hidden".to_string(), "  TrUe  ".to_string());
+    hidden_wins.insert("X-GNOME-Autostart-enabled".to_string(), "true".to_string());
+    assert!(!fields_enabled_state(&hidden_wins));
+
+    let mut gnome_false = HashMap::new();
+    gnome_false.insert("Hidden".to_string(), "false".to_string());
+    gnome_false.insert(
+        "X-GNOME-Autostart-enabled".to_string(),
+        "  FaLsE ".to_string(),
+    );
+    assert!(!fields_enabled_state(&gnome_false));
+
+    let mut non_bool = HashMap::new();
+    non_bool.insert("Hidden".to_string(), "1".to_string());
+    non_bool.insert("X-GNOME-Autostart-enabled".to_string(), "no".to_string());
+    assert!(fields_enabled_state(&non_bool));
+    non_bool.insert("Hidden".to_string(), "yes".to_string());
+    non_bool.insert("X-GNOME-Autostart-enabled".to_string(), String::new());
+    assert!(fields_enabled_state(&non_bool));
+}
+
+#[test]
+fn render_and_upsert_handle_optional_omission_duplicates_spacing_and_crlf()
+-> Result<(), Box<dyn std::error::Error>> {
+    let minimal_app = DesktopAppEntry {
+        desktop_id: "minimal.desktop".into(),
+        desktop_path: PathBuf::from("/usr/share/applications/minimal.desktop"),
+        name_en: "Minimal".into(),
+        name_zh: Some("\u{202E}\n\x07".into()),
+        generic_name: None,
+        comment_en: None,
+        comment_zh: Some("\u{200B} ".into()),
+        icon: Some("\x00\u{FEFF}".into()),
+        exec_raw: "/usr/bin/minimal".into(),
+        exec_argv: vec!["minimal".into()],
+        working_dir: Some(PathBuf::from("\u{202E}\x07")),
+        terminal: false,
+        categories: vec![],
+        keywords: vec![],
+        startup_wm_class: None,
+        prefers_dgpu: false,
+    };
+    let rendered = render_new_autostart_desktop_file(&minimal_app)?;
+    assert_eq!(
+        rendered,
+        "[Desktop Entry]\nType=Application\nName=Minimal\nExec=/usr/bin/minimal\nHidden=false\nX-GNOME-Autostart-enabled=true\n"
+    );
+
+    assert_eq!(
+        upsert_desktop_autostart_flags("", true, false),
+        "[Desktop Entry]\nType=Application\nHidden=true\nX-GNOME-Autostart-enabled=false\n"
+    );
+
+    let complex = "\
+[Other]\r
+Hidden=true\r
+[Desktop Entry]\r
+  Name=Spaced  \r
+Hidden = true\r
+Hidden=true\r
+hidden=true\r
+X-GNOME-Autostart-enabled = false\r
+OnlyShowIn=GNOME;\r
+NotShowIn=KDE;\r
+[Desktop Action Alt]\r
+Hidden=true\r
+X-GNOME-Autostart-enabled=false\r
+";
+    let upserted = upsert_desktop_autostart_flags(complex, false, true);
+    assert_eq!(
+        upserted,
+        concat!(
+            "[Other]\n",
+            "Hidden=true\n",
+            "[Desktop Entry]\n",
+            "  Name=Spaced  \n",
+            "hidden=true\n",
+            "OnlyShowIn=GNOME;\n",
+            "NotShowIn=KDE;\n",
+            "Hidden=false\n",
+            "X-GNOME-Autostart-enabled=true\n",
+            "[Desktop Action Alt]\n",
+            "Hidden=true\n",
+            "X-GNOME-Autostart-enabled=false\n",
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn read_bounded_exact_limit_symlinks_and_collect_desktop_ids_edge_cases()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new("exact-symlink");
+    let exact = tmp.root.join("exact.desktop");
+    fs::write(&exact, vec![b'x'; MAX_AUTOSTART_FILE_BYTES])?;
+    let loaded = read_bounded_desktop_file(&exact).ok_or("exact limit should succeed")?;
+    assert_eq!(loaded.len(), MAX_AUTOSTART_FILE_BYTES);
+
+    let over = tmp.root.join("over.desktop");
+    fs::write(&over, vec![b'x'; MAX_AUTOSTART_FILE_BYTES + 1])?;
+    assert!(read_bounded_desktop_file(&over).is_none());
+
+    let scan_dir = tmp.root.join("scan");
+    let target_dir = tmp.root.join("targets");
+    fs::create_dir_all(&scan_dir)?;
+    fs::create_dir_all(&target_dir)?;
+
+    let real_target = target_dir.join("real.desktop");
+    fs::write(&real_target, "[Desktop Entry]\nType=Application\nExec=ok\n")?;
+    let good_link = scan_dir.join("linked.desktop");
+    symlink(&real_target, &good_link)?;
+    let loaded_link =
+        read_bounded_desktop_file(&good_link).ok_or("valid symlink should be readable")?;
+    assert!(loaded_link.contains("Exec=ok"));
+
+    let dangling_link = scan_dir.join("dangling.desktop");
+    symlink(target_dir.join("missing.desktop"), &dangling_link)?;
+    assert!(read_bounded_desktop_file(&dangling_link).is_none());
+
+    fs::create_dir(scan_dir.join("subdir.desktop"))?;
+    fs::write(scan_dir.join("notes.txt"), "skip")?;
+    fs::write(scan_dir.join(".desktop"), "skip")?;
+    fs::write(scan_dir.join("bad\u{202E}.desktop"), "skip")?;
+    fs::write(scan_dir.join("regular.desktop"), "ok")?;
+
+    let mut ids = BTreeSet::new();
+    collect_autostart_desktop_ids(Path::new(""), &mut ids);
+    collect_autostart_desktop_ids(&tmp.root.join("does-not-exist"), &mut ids);
+    assert!(ids.is_empty());
+
+    collect_autostart_desktop_ids(&scan_dir, &mut ids);
+    let expected: BTreeSet<String> = ["linked.desktop", "regular.desktop"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    assert_eq!(ids, expected);
+    Ok(())
+}
+
+#[test]
+fn scan_autostart_merge_override_sorting_locale_and_symlink_safety()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new("merge-edge");
+    let sys_dir = tmp.root.join("sys");
+    let user_dir = tmp.root.join("user");
+    let pkg_dir = tmp.root.join("pkg");
+    fs::create_dir_all(&sys_dir)?;
+    fs::create_dir_all(&user_dir)?;
+    fs::create_dir_all(&pkg_dir)?;
+
+    // System entry overridden with custom Exec/Name and empty Icon clears inherited Icon.
+    fs::write(
+        sys_dir.join("override.desktop"),
+        "[Desktop Entry]\nType=Application\nName=SysName\nName[zh_CN]=系统名\nIcon=sys-icon\nExec=/usr/bin/sys\n",
+    )?;
+    fs::write(
+        user_dir.join("override.desktop"),
+        "[Desktop Entry]\nName=CustomName\nIcon=\nExec=/usr/bin/custom --x\n",
+    )?;
+
+    // User override changing Type=Link or clearing Exec hides the system entry.
+    fs::write(
+        sys_dir.join("masked-type.desktop"),
+        "[Desktop Entry]\nType=Application\nName=MT\nExec=/usr/bin/mt\n",
+    )?;
+    fs::write(user_dir.join("masked-type.desktop"), "[Desktop Entry]\nType=Link\n")?;
+    fs::write(
+        sys_dir.join("masked-exec.desktop"),
+        "[Desktop Entry]\nType=Application\nName=ME\nExec=/usr/bin/me\n",
+    )?;
+    fs::write(
+        user_dir.join("masked-exec.desktop"),
+        "[Desktop Entry]\nExec=\u{202E}\x07\n",
+    )?;
+
+    // Omitted Type and trimmed Type= Application are kept; lowercase Type=application is skipped.
+    fs::write(
+        sys_dir.join("no-type.desktop"),
+        "[Desktop Entry]\nName=\u{202E}\nOnlyShowIn=GNOME;\nNotShowIn=Niri;\nExec=/usr/bin/nt\n",
+    )?;
+    fs::write(
+        sys_dir.join("spaced-type.desktop"),
+        "[Desktop Entry]\nType= Application \nName=beta\nExec=/usr/bin/b\n",
+    )?;
+    fs::write(
+        sys_dir.join("lower-type.desktop"),
+        "[Desktop Entry]\nType=application\nName=Skip\nExec=/usr/bin/skip\n",
+    )?;
+
+    // Case-insensitive sort tie-broken by desktop_id, plus valid symlink in system_dir.
+    let pkg_link_target = pkg_dir.join("alpha.desktop");
+    fs::write(
+        &pkg_link_target,
+        "[Desktop Entry]\nType=Application\nName=Beta\nExec=/usr/bin/alpha\n",
+    )?;
+    symlink(&pkg_link_target, sys_dir.join("alpha.desktop"))?;
+
+    let zh_entries = scan_autostart_entries_for_locale_in(&sys_dir, &user_dir, "  ZH_TW.UTF-8 ");
+    let ids: Vec<&str> = zh_entries.iter().map(|e| e.desktop_id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "alpha.desktop",
+            "spaced-type.desktop",
+            "no-type.desktop",
+            "override.desktop",
+        ]
+    );
+
+    let ov = zh_entries
+        .iter()
+        .find(|e| e.desktop_id == "override.desktop")
+        .ok_or("missing override.desktop")?;
+    assert_eq!(ov.name, "系统名");
+    assert_eq!(ov.exec, "/usr/bin/custom --x");
+    assert_eq!(ov.icon, None);
+    assert!(ov.is_system_provided);
+    assert_eq!(ov.source_path, sys_dir.join("override.desktop"));
+    assert_eq!(ov.user_override_path, Some(user_dir.join("override.desktop")));
+
+    let nt = zh_entries
+        .iter()
+        .find(|e| e.desktop_id == "no-type.desktop")
+        .ok_or("missing no-type.desktop")?;
+    assert_eq!(nt.name, "no-type");
+
+    // Empty user_dir skips user overrides cleanly.
+    let sys_only = scan_autostart_entries_for_locale_in(&sys_dir, Path::new(""), "C");
+    assert!(sys_only.iter().any(|e| e.desktop_id == "masked-type.desktop"));
+    let sys_ov = sys_only
+        .iter()
+        .find(|e| e.desktop_id == "override.desktop")
+        .ok_or("missing system override.desktop")?;
+    assert_eq!(sys_ov.name, "SysName");
+    assert_eq!(sys_ov.icon.as_deref(), Some("sys-icon"));
+    assert_eq!(sys_ov.user_override_path, None);
+
+    // System entry enabled by default + no user file -> Ok(true) without creating user file.
+    assert!(set_app_autostart_in("alpha.desktop", true, None, &sys_dir, &user_dir)?);
+    assert!(!user_dir.join("alpha.desktop").exists());
+
+    // System entry enabled by default + custom user Exec -> preserves override and sets enabled flags.
+    assert!(set_app_autostart_in("override.desktop", true, None, &sys_dir, &user_dir)?);
+    let ov_after = fs::read_to_string(user_dir.join("override.desktop"))?;
+    assert!(ov_after.contains("Exec=/usr/bin/custom --x"));
+    assert!(ov_after.contains("Hidden=false"));
+    assert!(ov_after.contains("X-GNOME-Autostart-enabled=true"));
+
+    // System entry disabled by default -> creates user override with explicit 0o644 mode.
+    fs::write(
+        sys_dir.join("off.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Off\nExec=/usr/bin/off\nHidden=true\n",
+    )?;
+    assert!(set_app_autostart_in("off.desktop", true, None, &sys_dir, &user_dir)?);
+    let off_mode = fs::metadata(user_dir.join("off.desktop"))?.permissions().mode() & 0o777;
+    assert_eq!(off_mode, 0o644);
+
+    // Symlink target protection when masking system entry vs deleting user-only symlink.
+    let victim = tmp.root.join("victim.desktop");
+    fs::write(&victim, "untouched")?;
+    let sys_link = user_dir.join("alpha.desktop");
+    symlink(&victim, &sys_link)?;
+    assert!(set_app_autostart_in("alpha.desktop", false, None, &sys_dir, &user_dir).is_err());
+    assert_eq!(fs::read_to_string(&victim)?, "untouched");
+
+    let user_link = user_dir.join("user-only-link.desktop");
+    symlink(&victim, &user_link)?;
+    assert!(!set_app_autostart_in(
+        "user-only-link.desktop",
+        false,
+        None,
+        &sys_dir,
+        &user_dir
+    )?);
+    assert!(fs::symlink_metadata(&user_link).is_err());
+    assert_eq!(fs::read_to_string(&victim)?, "untouched");
+
+    // User-only entry with empty/Bidi Exec requires DesktopAppEntry to regenerate.
+    fs::write(
+        user_dir.join("broken.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Broken\nExec=\u{202E}\x07\n",
+    )?;
+    assert!(matches!(
+        set_app_autostart_in("broken.desktop", true, None, &sys_dir, &user_dir),
+        Err(SystemOpsError::Validation(_))
+    ));
+    let app = sample_app("Repaired", "/usr/bin/repaired");
+    assert!(set_app_autostart_in(
+        "broken.desktop",
+        true,
+        Some(&app),
+        &sys_dir,
+        &user_dir
+    )?);
+    assert!(fs::read_to_string(user_dir.join("broken.desktop"))?.contains("Exec=/usr/bin/repaired"));
+    Ok(())
 }

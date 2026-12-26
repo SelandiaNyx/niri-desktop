@@ -5,15 +5,33 @@
 //! symlink/oversize rejection, and OCR language-spec/input-size safety guards.
 
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use super::ocr_and_color::{
     MAX_OCR_PNG_INPUT_BYTES, MAX_TESSERACT_LANG_SPEC_LEN, is_safe_tesseract_lang_spec,
 };
-use super::screenshot::{parse_niridesk_capture_ocr_output, parse_niridesk_capture_region_output};
+use super::screenshot::{
+    is_valid_abs_no_parent_env_path, parse_niridesk_capture_ocr_output,
+    parse_niridesk_capture_region_output,
+};
 use super::*;
 use crate::db::StateStore;
+
+const ALL_17_BIDI: [char; 17] = [
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
+    '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}',
+    '\u{2068}', '\u{2069}', '\u{FEFF}',
+];
+
+fn unique_test_dir(tag: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    env::temp_dir().join(format!("niridesk-cap-{tag}-{}-{nanos}", std::process::id()))
+}
 
 fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), CaptureError> {
     // Use `O_CREAT|O_EXCL|O_NOFOLLOW` with `0o600` before writing so screenshots/swatches are
@@ -469,5 +487,284 @@ fn screen_recorder_start_rejects_unsafe_output_target_before_spawn() {
             matches!(&err, CaptureError::CommandFailed(msg) if msg.contains("unsafe")),
             "unexpected error for unsafe output target {bad_output:?}: {err:?}"
         );
+    }
+}
+
+#[test]
+fn parse_tesseract_langs_dedups_and_resolve_ocr_handles_edge_cases() {
+    assert!(parse_tesseract_list_langs("").is_empty());
+    let parsed = parse_tesseract_list_langs(
+        "List of available languages (3):\n  eng \n\nchi_sim\neng\nError: skip me\nfoo bar\n",
+    );
+    assert_eq!(parsed, vec!["eng", "chi_sim"]);
+
+    let both = vec!["chi_sim".to_string(), "eng".to_string(), "osd".to_string()];
+    assert_eq!(resolve_ocr_language_spec(Some("   "), &both), "chi_sim+eng");
+    assert_eq!(resolve_ocr_language_spec(Some("   "), &[]), "eng");
+    assert_eq!(resolve_ocr_language_spec(None, &["chi_sim".to_string()]), "chi_sim");
+    assert_eq!(resolve_ocr_language_spec(None, &["eng".to_string()]), "eng");
+    assert_eq!(resolve_ocr_language_spec(None, &["osd".to_string()]), "eng");
+    assert_eq!(resolve_ocr_language_spec(None, &[]), "eng");
+    assert_eq!(
+        resolve_ocr_language_spec(Some("fra+deu"), &["fra".to_string(), "eng".to_string()]),
+        "fra"
+    );
+    assert_eq!(resolve_ocr_language_spec(Some("fra"), &[]), "fra");
+    assert_eq!(
+        resolve_ocr_language_spec(Some("chi_sim+eng"), &["jpn".to_string(), "kor".to_string()]),
+        "jpn"
+    );
+    assert_eq!(
+        resolve_ocr_language_spec(Some("  eng + chi_sim  "), &both),
+        "eng+chi_sim"
+    );
+}
+
+#[test]
+fn color_swatch_alpha_upsert_dedup_and_json_edge_cases() {
+    let opaque = PickedColorSwatch::from_rgba(0x39, 0xC5, 0xBB, 255, 5678);
+    assert_eq!(opaque.info.hex, "#39C5BB");
+    assert_eq!(opaque.rgb_css, "rgb(57, 197, 187)");
+    assert_eq!(opaque.picked_at_ms, 5678);
+
+    let translucent = PickedColorSwatch::from_rgba(0x39, 0xC5, 0xBB, 128, 1234);
+    assert_eq!(translucent.info.hex, "#39C5BB80");
+    assert_eq!(translucent.rgb_css, "rgba(57, 197, 187, 0.50)");
+    assert_eq!(translucent.picked_at_ms, 1234);
+
+    let tmp = unique_test_dir("swatch-edge");
+    fs::create_dir_all(&tmp).expect("create swatch temp dir");
+    let mirror = tmp.join("swatches.json");
+    let store = StateStore::open_in_memory().expect("open in-memory store");
+
+    for r in 0..24_u8 {
+        record_picked_color_swatch(&store, None, r, 197, 187, 255).expect("record swatch");
+    }
+    let before = list_picked_color_swatches(&store).expect("list 24 swatches");
+    assert_eq!(before.len(), 24);
+    assert_eq!(before[0].info.hex, "#17C5BB");
+    assert_eq!(before[23].info.hex, "#00C5BB");
+
+    // Re-recording the oldest swatch promotes it to index 0 without duplicating or growing past 24.
+    record_picked_color_swatch(&store, Some(&mirror), 0, 197, 187, 255).expect("upsert swatch");
+    let after = list_picked_color_swatches(&store).expect("list after upsert");
+    assert_eq!(after.len(), 24);
+    assert_eq!(after[0].info.hex, "#00C5BB");
+    assert_eq!(after[23].info.hex, "#01C5BB");
+    let mode = fs::metadata(&mirror).expect("stat mirror").permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
+    // Missing, malformed, and >24-entry JSON files all degrade/truncate deterministically.
+    assert!(load_swatches_json(&tmp.join("missing.json")).is_empty());
+    let bad_json = tmp.join("bad.json");
+    fs::write(&bad_json, b"{not-json").expect("write bad json");
+    assert!(load_swatches_json(&bad_json).is_empty());
+
+    let thirty: Vec<PickedColorSwatch> = (0..30_u8)
+        .map(|i| PickedColorSwatch::from_rgba(i, 1, 2, 255, i64::from(i)))
+        .collect();
+    let thirty_path = tmp.join("thirty.json");
+    fs::write(&thirty_path, serde_json::to_vec(&thirty).expect("serialize 30")).expect("write 30");
+    let truncated = load_swatches_json(&thirty_path);
+    assert_eq!(truncated.len(), 24);
+    assert_eq!(truncated[0].info.r, 0);
+    assert_eq!(truncated[23].info.r, 23);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn recorder_enums_audio_matrix_and_config_edge_cases() {
+    assert_eq!(RecordTarget::Screen.as_cli_arg(), "screen");
+    assert_eq!(RecordTarget::Portal.as_cli_arg(), "portal");
+    assert_eq!(RecordTarget::FocusedWindow.as_cli_arg(), "focused");
+    assert_eq!(
+        RecordTarget::Output("HDMI-A-1".to_string()).as_cli_arg(),
+        "HDMI-A-1"
+    );
+
+    assert_eq!(
+        RecordFps::ALL,
+        [RecordFps::Fps60, RecordFps::Fps120, RecordFps::Fps160]
+    );
+    for (raw, expected) in [
+        (0, RecordFps::Fps60),
+        (59, RecordFps::Fps60),
+        (60, RecordFps::Fps60),
+        (99, RecordFps::Fps60),
+        (100, RecordFps::Fps120),
+        (120, RecordFps::Fps120),
+        (159, RecordFps::Fps120),
+        (160, RecordFps::Fps160),
+        (240, RecordFps::Fps160),
+    ] {
+        assert_eq!(RecordFps::from_u32(raw), expected, "fps={raw}");
+    }
+
+    assert_eq!(RecordCodec::Auto.as_cli_arg(), "auto");
+    assert_eq!(RecordCodec::Av1.as_cli_arg(), "av1");
+    assert_eq!(RecordCodec::Hevc.as_cli_arg(), "hevc");
+    assert_eq!(RecordCodec::H264.as_cli_arg(), "h264");
+
+    for (desktop, mic, expected_audio) in [
+        (true, true, "both"),
+        (true, false, "desktop"),
+        (false, true, "mic"),
+        (false, false, "none"),
+    ] {
+        let cfg = ScreenRecorderConfig {
+            include_desktop_audio: desktop,
+            include_microphone: mic,
+            ..ScreenRecorderConfig::default()
+        };
+        let args = build_native_recorder_args(&cfg, Path::new("/tmp/cap.mp4"));
+        let idx = args.iter().position(|a| a == "--audio").expect("--audio flag");
+        assert_eq!(args[idx + 1], expected_audio);
+    }
+
+    let tmp = unique_test_dir("rec-edge");
+    fs::create_dir_all(&tmp).expect("create rec temp dir");
+    assert_eq!(
+        ScreenRecorderConfig::load_from(&tmp.join("missing.json")),
+        ScreenRecorderConfig::default()
+    );
+    let corrupt = tmp.join("corrupt.json");
+    fs::write(&corrupt, b"{broken").expect("write corrupt json");
+    assert_eq!(
+        ScreenRecorderConfig::load_from(&corrupt),
+        ScreenRecorderConfig::default()
+    );
+
+    let cfg_path = tmp.join("cfg.json");
+    ScreenRecorderConfig::default().save_to(&cfg_path).expect("save cfg");
+    assert_eq!(
+        fs::metadata(&cfg_path).expect("stat cfg").permissions().mode() & 0o777,
+        0o600
+    );
+    let sym = tmp.join("sym-cfg.json");
+    std::os::unix::fs::symlink(&cfg_path, &sym).expect("create cfg symlink");
+    assert!(matches!(
+        ScreenRecorderConfig::default().save_to(&sym),
+        Err(CaptureError::Io(err)) if err.kind() == std::io::ErrorKind::PermissionDenied
+    ));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn capture_json_and_path_validation_edge_cases() {
+    let neg_geo = NiriDeskCaptureGeometry {
+        x: -1920,
+        y: 1080,
+        width: 640,
+        height: 480,
+    };
+    assert_eq!(neg_geo.to_slurp_string(), "-1920,1080 640x480");
+    assert!(parse_niridesk_capture_json(b"").is_err());
+
+    let empty_obj = parse_niridesk_capture_json(b"{}").expect("parse empty object");
+    assert_eq!(empty_obj.mode, "");
+    assert!(!empty_obj.cancelled);
+    assert!(empty_obj.geometry.is_none());
+    assert_eq!(empty_obj.annotations_count, 0);
+
+    let planned = Path::new("/tmp/planned.png");
+    let reg = parse_niridesk_capture_region_output(b"{}", b"", true, planned, false)
+        .expect("parse minimal region json");
+    assert_eq!(reg.saved_path, planned);
+    assert_eq!(reg.geometry, "");
+    assert!(!reg.opened_in_satty);
+
+    let annotated = parse_niridesk_capture_region_output(
+        br#"{"annotations_count":1}"#,
+        b"",
+        true,
+        planned,
+        false,
+    )
+    .expect("parse annotated region json");
+    assert!(annotated.opened_in_satty);
+
+    assert!(matches!(
+        parse_niridesk_capture_region_output(b"{}", b"", false, planned, false),
+        Err(CaptureError::CommandFailed(msg)) if msg.contains("exited non-zero")
+    ));
+    assert!(matches!(
+        parse_niridesk_capture_region_output(b"oops", b"", false, planned, false),
+        Err(CaptureError::CommandFailed(msg)) if msg.contains("region failed")
+    ));
+    assert!(matches!(
+        parse_niridesk_capture_region_output(b"oops", b"", true, planned, false),
+        Err(CaptureError::Json(_))
+    ));
+
+    let ocr_pref = parse_niridesk_capture_ocr_output(
+        br#"{"ocr_text":"hi","ocr_language":"  "}"#,
+        b"",
+        true,
+        Some("chi_sim+eng"),
+    )
+    .expect("parse ocr blank language fallback");
+    assert_eq!(ocr_pref.language_used, "chi_sim+eng");
+    let ocr_eng = parse_niridesk_capture_ocr_output(
+        br#"{"ocr_text":"hi","ocr_language":"  "}"#,
+        b"",
+        true,
+        None,
+    )
+    .expect("parse ocr eng fallback");
+    assert_eq!(ocr_eng.language_used, "eng");
+    assert!(matches!(
+        parse_niridesk_capture_ocr_output(b"{}", b"boom", false, None),
+        Err(CaptureError::CommandFailed(msg)) if msg.contains("boom")
+    ));
+    assert!(matches!(
+        parse_niridesk_capture_ocr_output(b"oops", b"", false, None),
+        Err(CaptureError::CommandFailed(msg)) if msg.contains("region --ocr failed")
+    ));
+    assert!(matches!(
+        parse_niridesk_capture_ocr_output(b"oops", b"", true, None),
+        Err(CaptureError::Json(_))
+    ));
+
+    for bad_bin in ["", ".", "..", "a/b", "bin\0"] {
+        assert!(!command_in_path(bad_bin), "expected reject for {bad_bin:?}");
+    }
+    assert!(is_valid_abs_no_parent_env_path(OsStr::new("/usr/share/tessdata")));
+    for bad_path in ["", "rel/path", "/usr/../etc", "/tmp/a\0b", "/tmp/a\nb"] {
+        assert!(
+            !is_valid_abs_no_parent_env_path(OsStr::new(bad_path)),
+            "expected reject for env path {bad_path:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn recorder_controller_idle_state_and_bidi_control_rejection() {
+    let mut ctrl = ScreenRecorderController::new();
+    let status = ctrl.status();
+    assert!(!status.active);
+    assert!(status.pid.is_none());
+    assert_eq!(status.elapsed_ms, 0);
+    assert_eq!(status.fps, 0);
+    assert!(status.output_path.is_none());
+    assert!(ctrl.stop().await.expect("idle stop").is_none());
+
+    for ch in ALL_17_BIDI {
+        let target = format!("DP-1{ch}");
+        let cfg = ScreenRecorderConfig {
+            target: RecordTarget::Output(target),
+            ..ScreenRecorderConfig::default()
+        };
+        let err = ctrl.start(&cfg).expect_err("bidi target must be rejected");
+        assert!(matches!(&err, CaptureError::CommandFailed(msg) if msg.contains("unsafe")));
+    }
+    for bad_target in ["DP-1\0", "DP-1\n", "DP-1\r", "DP-1\x7f", "-e", "../DP-1"] {
+        let cfg = ScreenRecorderConfig {
+            target: RecordTarget::Output(bad_target.to_string()),
+            ..ScreenRecorderConfig::default()
+        };
+        let err = ctrl.start(&cfg).expect_err("unsafe target must be rejected");
+        assert!(matches!(&err, CaptureError::CommandFailed(msg) if msg.contains("unsafe")));
     }
 }

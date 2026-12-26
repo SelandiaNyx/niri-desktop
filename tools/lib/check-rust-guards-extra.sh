@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Extended static Rust safety, memory, process-exit, and `SAFETY:` proof audit helpers for `check.sh`.
-# Runs `run_rust_guards_extra` as Gates 14–22 appended to `check_rust_production_guards`:
+# Runs `run_rust_guards_extra` as Gates 14–25 appended to `check_rust_production_guards`:
 #   - Gate 14 (`UNSAFE_API`): forbids unchecked UTF-8, `mem::forget`/`uninitialized`, direct link APIs.
 #   - Gate 15 (`ENV_MUT`): forbids `env::set_var`/`remove_var` outside `*/main.rs`.
 #   - Gate 16 (`TEMP_DIR`): forbids `env::temp_dir()` outside audited `0o700` private-dir helpers.
@@ -10,6 +10,9 @@
 #   - Gate 20 (`FLOAT_PARTIAL_CMP`): forbids `\.partial_cmp(` in prod code (use `total_cmp`).
 #   - Gate 21 (`DBG_ABORT`): forbids `dbg!(` and `(std::)?process::abort(` in prod code.
 #   - Gate 22 (`UNREACHABLE_MACRO`): forbids `unreachable!(` in prod code.
+#   - Gate 23 (`STATIC_MUT`): forbids `static mut` in prod code.
+#   - Gate 24 (`DEPRECATED_HOME_DIR`): forbids `(std::)?env::home_dir(` in prod code.
+#   - Gate 25 (`PROD_PANIC_MACRO`): forbids `(std::)?panic!(` outside 5 audited const assertion files.
 # Boundaries: sourced library only; expects caller-scoped `root`, `rs_files`, `prod_rs`,
 # `bounded_io_count`, `step_ok`, and `step_fail`. Read-only inspection only.
 # shellcheck disable=SC2154
@@ -234,17 +237,28 @@ FNR == 1 {
         if (code_no_str ~ /(^|[^A-Za-z0-9_])unreachable![[:space:]]*\(/) {
             printf "UNREACHABLE_MACRO\t%s\t%d\t%s\n", FILENAME, FNR, $0
         }
+        if (code_no_str ~ /(^|[^A-Za-z0-9_])static[[:space:]]+mut([^A-Za-z0-9_]|$)/) {
+            printf "STATIC_MUT\t%s\t%d\t%s\n", FILENAME, FNR, $0
+        }
+        if (code_no_str ~ /(^|[^A-Za-z0-9_])(std::)?env::home_dir[[:space:]]*\(/) {
+            printf "DEPRECATED_HOME_DIR\t%s\t%d\t%s\n", FILENAME, FNR, $0
+        }
+        if (FILENAME !~ /(^|\/)(crates\/niridesk-design\/src\/contrast\/rgb\.rs|crates\/niridesk-design\/src\/gtk_css\/(rail_css|rail_pods_css|drawers_css)\/mod\.rs|crates\/niridesk-studio\/src\/search_jump\/catalog_system_domains\/mod\.rs)$/ &&
+            code_no_str ~ /(^|[^A-Za-z0-9_])(std::)?panic![[:space:]]*\(/) {
+            printf "PROD_PANIC_MACRO\t%s\t%d\t%s\n", FILENAME, FNR, $0
+        }
     }
 }
 AWK_EOF
 
     local extra_grep_re=""
     extra_grep_re='(^|[^A-Za-z0-9_])(from_utf8_unchecked|mem::(forget|uninitialized)|fs::(hard_link|soft_link)|unix::fs::symlink)[[:space:]]*\('
-    extra_grep_re+='|(^|[^A-Za-z0-9_])(std::)?env::(set_var|remove_var|temp_dir)[[:space:]]*\('
+    extra_grep_re+='|(^|[^A-Za-z0-9_])(std::)?env::(set_var|remove_var|temp_dir|home_dir)[[:space:]]*\('
     extra_grep_re+='|(^|[^A-Za-z0-9_])(std::)?process::(exit|abort)[[:space:]]*\('
     extra_grep_re+='|(^|[^A-Za-z0-9_])((Box|Vec|String)::leak|unreachable_unchecked|get_unchecked|get_unchecked_mut|unwrap_unchecked|unwrap_err_unchecked)[[:space:]]*\('
     extra_grep_re+='|\.partial_cmp[[:space:]]*\('
-    extra_grep_re+='|(^|[^A-Za-z0-9_])(dbg!|unreachable!)[[:space:]]*\('
+    extra_grep_re+='|(^|[^A-Za-z0-9_])(dbg!|unreachable!|(std::)?panic!)[[:space:]]*\('
+    extra_grep_re+='|(^|[^A-Za-z0-9_])static[[:space:]]+mut([^A-Za-z0-9_]|$)'
 
     local extra_cand_rs=()
     local ecand=""
@@ -260,6 +274,9 @@ AWK_EOF
     local float_partial_cmp_hits=()
     local dbg_abort_hits=()
     local unreachable_macro_hits=()
+    local static_mut_hits=()
+    local deprecated_home_dir_hits=()
+    local prod_panic_macro_hits=()
     if (( ${#extra_cand_rs[@]} > 0 )) && command -v awk >/dev/null 2>&1; then
         local tag="" hit_file="" hit_line="" hit_text=""
         while IFS=$'\t' read -r tag hit_file hit_line hit_text; do
@@ -274,6 +291,9 @@ AWK_EOF
                 FLOAT_PARTIAL_CMP) float_partial_cmp_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
                 DBG_ABORT) dbg_abort_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
                 UNREACHABLE_MACRO) unreachable_macro_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
+                STATIC_MUT) static_mut_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
+                DEPRECATED_HOME_DIR) deprecated_home_dir_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
+                PROD_PANIC_MACRO) prod_panic_macro_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
             esac
         done < <(LC_ALL=C awk -v mode=prod "${extra_awk}" "${extra_cand_rs[@]}")
     fi
@@ -379,6 +399,36 @@ AWK_EOF
         local urm=""
         for urm in "${unreachable_macro_hits[@]}"; do
             step_fail "Forbidden unreachable!() macro in production Rust code (handle exhaustively or return Result/fallback): ${urm}"
+        done
+    fi
+
+    # Gate 23 (Static-Mut): forbid `static mut` in production code (soundness/data-race risk).
+    if (( ${#static_mut_hits[@]} == 0 )); then
+        step_ok "Zero static mut items in production Rust code (${bounded_io_count} files)"
+    else
+        local smh=""
+        for smh in "${static_mut_hits[@]}"; do
+            step_fail "Forbidden static mut item in production Rust code (use OnceLock, Atomic*, or Mutex instead): ${smh}"
+        done
+    fi
+
+    # Gate 24 (Deprecated-Home-Dir): forbid `(std::)?env::home_dir(` in production code.
+    if (( ${#deprecated_home_dir_hits[@]} == 0 )); then
+        step_ok "Zero deprecated env::home_dir() calls in production Rust code (${bounded_io_count} files)"
+    else
+        local dhh=""
+        for dhh in "${deprecated_home_dir_hits[@]}"; do
+            step_fail "Forbidden deprecated env::home_dir() in production Rust code (use niridesk_sys::fs_safe home helper instead): ${dhh}"
+        done
+    fi
+
+    # Gate 25 (Prod-Panic-Macro): forbid `(std::)?panic!(` outside the 5 audited compile-time const assertion files.
+    if (( ${#prod_panic_macro_hits[@]} == 0 )); then
+        step_ok "Zero unauthorized panic!() macro calls in production Rust code (${bounded_io_count} files)"
+    else
+        local ppm=""
+        for ppm in "${prod_panic_macro_hits[@]}"; do
+            step_fail "Forbidden unauthorized panic!() macro in production Rust code (return Result/Option or graceful fallback): ${ppm}"
         done
     fi
 }

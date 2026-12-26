@@ -1,5 +1,8 @@
 //! Unit tests for `niridesk_sys::arch_mirrors_bundle`.
 
+mod bundle_guards;
+mod mirror_and_env;
+
 use super::*;
 use super::bundle_export::*;
 use super::bundle_import::*;

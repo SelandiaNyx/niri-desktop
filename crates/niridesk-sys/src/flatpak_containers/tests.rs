@@ -396,3 +396,358 @@ fn sanitizes_canonical_17_bidi_and_escapes_across_flatpak_containers_and_waydroi
     assert_eq!(st.session_state, "RUNNING");
     assert_eq!(st.ip_address.as_deref(), Some("10.0.0.1"));
 }
+
+#[test]
+fn validators_enforce_length_character_bidi_and_flag_injection_boundaries() {
+    let exact_255 = format!("a.{}", "b".repeat(253));
+    assert_eq!(exact_255.len(), 255);
+    assert_eq!(validate_flatpak_app_id(&exact_255).ok(), Some(exact_255.as_str()));
+    let over_255 = format!("a.{}", "b".repeat(254));
+    assert!(validate_flatpak_app_id(&over_255).is_err());
+
+    for ok_app in ["0.1", "org.123._foo-bar.App2", "a.b-c_d"] {
+        assert_eq!(validate_flatpak_app_id(ok_app).ok(), Some(ok_app));
+    }
+    for bad_app in [
+        "--override",
+        "-a.b",
+        "-\norg.a.b",
+        "org.a.b ",
+        "org.a.b\n",
+        "org.a\tb",
+        "org.a b",
+        "org.a/b",
+        "org.a\\b",
+        "org.a:b",
+        "org.a'b",
+        "org.a\"b",
+        "org.a&b",
+        "org.a|b",
+        "org.a`id`",
+        "org.a\0b",
+        "org.\u{202E}a.b",
+        "org.\u{200B}a.b",
+        "org.éxample.App",
+        ".",
+        "a.",
+        ".a",
+        "a..b",
+    ] {
+        assert!(
+            validate_flatpak_app_id(bad_app).is_err(),
+            "expected flatpak id rejection for {bad_app:?}"
+        );
+    }
+
+    let c128 = "a".repeat(128);
+    assert_eq!(validate_container_id_or_name("a").ok(), Some("a"));
+    assert_eq!(validate_container_id_or_name("0").ok(), Some("0"));
+    assert_eq!(validate_container_id_or_name("A0_.-z").ok(), Some("A0_.-z"));
+    assert_eq!(validate_container_id_or_name(&c128).ok(), Some(c128.as_str()));
+    for bad_c in [
+        "--format",
+        "-a",
+        " a",
+        "a ",
+        "a\n",
+        "a\tb",
+        "a/b",
+        "a\\b",
+        "a:b",
+        "a$b",
+        "a\0b",
+        "a\u{202E}b",
+        "容器",
+    ] {
+        assert!(
+            validate_container_id_or_name(bad_c).is_err(),
+            "expected container id rejection for {bad_c:?}"
+        );
+    }
+
+    let pkg_255 = format!("a.{}", "b".repeat(253));
+    assert_eq!(pkg_255.len(), 255);
+    assert_eq!(validate_android_package_name(&pkg_255).ok(), Some(pkg_255.as_str()));
+    let pkg_256 = format!("a.{}", "b".repeat(254));
+    assert!(validate_android_package_name(&pkg_256).is_err());
+    for ok_pkg in ["a._", "com._internal.app_2", "Org.Sample.App9"] {
+        assert_eq!(validate_android_package_name(ok_pkg).ok(), Some(ok_pkg));
+    }
+    for bad_pkg in [
+        "--",
+        "_com.app",
+        "com.1app",
+        ".a.b",
+        "a.b.",
+        "a.b ",
+        " a.b",
+        "a.b\n",
+        "a/b.c",
+        "a\\b.c",
+        "a.b\0c",
+        "a.\u{202E}b",
+        "a.é.b",
+    ] {
+        assert!(
+            validate_android_package_name(bad_pkg).is_err(),
+            "expected android pkg rejection for {bad_pkg:?}"
+        );
+    }
+    assert!(build_waydroid_launch_spec("-com.example.app", None, true).is_err());
+    assert!(build_waydroid_launch_spec("com.my-app.x", None, false).is_err());
+}
+
+#[test]
+fn common_helpers_sanitize_single_line_polkit_denials_and_search_path() {
+    assert_eq!(common::sanitize_single_line("abc", 0), "");
+    assert_eq!(common::sanitize_single_line("  hello\t\r\n  world  ", 64), "hello world");
+    // Truncates without appending ellipsis and trims trailing space at cutoff.
+    assert_eq!(common::sanitize_single_line("ab cd", 3), "ab");
+    assert_eq!(common::sanitize_single_line("ab cd", 4), "ab c");
+    assert_eq!(
+        common::sanitize_single_line("a\x1b[31mb\x07\u{202E}c", 16),
+        "abc"
+    );
+    assert_eq!(common::sanitize_single_line("   \t\r\n\u{200B}\x07   ", 16), "");
+
+    assert!(common::is_polkit_auth_denial(126, ""));
+    assert!(common::is_polkit_auth_denial(127, ""));
+    for msg in [
+        "Authentication Cancelled",
+        "authentication canceled",
+        "AUTHENTICATION FAILED",
+        "Not Authorized",
+        "dialog dismissed",
+        "Interactive authentication required",
+    ] {
+        assert!(common::is_polkit_auth_denial(1, msg), "missed {msg:?}");
+    }
+    assert!(!common::is_polkit_auth_denial(1, "no such file or directory"));
+    assert!(!common::is_polkit_auth_denial(0, ""));
+
+    let tmp = make_temp_dir("niridesk-fc-path-check");
+    assert!(!common::executable_in_search_path("", Some(tmp.as_os_str())));
+    assert!(!common::executable_in_search_path(".", Some(tmp.as_os_str())));
+    assert!(!common::executable_in_search_path("..", Some(tmp.as_os_str())));
+    assert!(!common::executable_in_search_path("a/b", Some(tmp.as_os_str())));
+    assert!(!common::executable_in_search_path("a\0b", Some(tmp.as_os_str())));
+    assert!(!common::executable_in_search_path("tool", None));
+    assert!(!common::executable_in_search_path("tool", Some(std::ffi::OsStr::new("rel/dir"))));
+
+    // Directory with +x bit must not count as an executable file.
+    let sub = tmp.join("tool");
+    assert!(fs::create_dir_all(&sub).is_ok());
+    assert!(!common::executable_in_search_path("tool", Some(tmp.as_os_str())));
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn docker_and_podman_parsers_cover_fallbacks_ports_errors_and_limits() {
+    assert_eq!(ContainerRuntime::Docker.binary(), "docker");
+    assert_eq!(ContainerRuntime::Podman.binary(), "podman");
+    assert_eq!(ContainerRuntime::Docker.label(), "Docker");
+    assert_eq!(ContainerRuntime::Podman.label(), "Podman");
+    assert_eq!(ContainerAction::Start.subcommand(), "start");
+    assert_eq!(ContainerAction::Stop.subcommand(), "stop");
+    assert_eq!(ContainerAction::Restart.subcommand(), "restart");
+
+    assert_eq!(ContainerState::from_raw("  RUNNING  "), ContainerState::Running);
+    assert_eq!(ContainerState::from_raw("Paused"), ContainerState::Paused);
+    assert_eq!(ContainerState::from_raw("exited"), ContainerState::Exited);
+    assert_eq!(ContainerState::from_raw("stopped"), ContainerState::Exited);
+    assert_eq!(ContainerState::from_raw("created"), ContainerState::Exited);
+    assert_eq!(ContainerState::from_raw("dead"), ContainerState::Other);
+    assert_eq!(ContainerState::from_raw(""), ContainerState::Other);
+
+    // Oversized outputs fail cleanly with Validation error.
+    let huge = "x".repeat(4 * 1024 * 1024 + 1);
+    assert!(parse_docker_ps_json_lines(&huge).is_err());
+    assert!(parse_podman_ps_json(&huge).is_err());
+
+    // Malformed JSON fails; blank lines & non-object values are skipped.
+    assert!(parse_docker_ps_json_lines("{not json").is_err());
+    assert!(parse_podman_ps_json("[{not json}]").is_err());
+    assert!(parse_podman_ps_json("   \n  ").is_ok_and(|v| v.is_empty()));
+
+    let docker_edge = concat!(
+        "\n",
+        "123\n",
+        "[]\n",
+        "{\"id\":\"0123456789abcdef\",\"names\":\"\",\"image\":\"alpine\",\"status\":\"Up 5m\"}\n",
+        "{\"Id\":\"abcdef0123456789\",\"Name\":[\"web-a\",\"web-b\"],\"Image\":\"nginx\",\"Status\":\"Exited (paused)\"}\n",
+        "{\"ID\":\"fedcba9876543210\",\"Names\":\"\\u202e\",\"Image\":\"busybox\",\"Status\":\"Up 1h (Paused)\"}\n",
+        "{\"ID\":\"1111222233334444\",\"Names\":\"idle\",\"Image\":\"scratch\",\"Status\":\"Created\"}\n",
+        "{\"ID\":\"5555666677778888\",\"Names\":\"raw\",\"Image\":\"scratch\",\"State\":\"running\",\"Status\":\"\"}\n",
+    );
+    let d_parsed = parse_docker_ps_json_lines(docker_edge);
+    assert!(d_parsed.is_ok());
+    if let Ok(list) = d_parsed {
+        assert_eq!(list.len(), 5);
+        assert_eq!(list[0].name, "0123456789ab");
+        assert_eq!(list[0].state, ContainerState::Running);
+        assert_eq!(list[1].name, "web-a, web-b");
+        assert_eq!(list[1].state, ContainerState::Paused);
+        assert_eq!(list[2].name, "fedcba987654");
+        assert_eq!(list[2].state, ContainerState::Running);
+        assert_eq!(list[3].state, ContainerState::Exited);
+        assert_eq!(list[4].status, "running");
+        assert_eq!(list[4].state, ContainerState::Running);
+    }
+
+    // Podman NDJSON fallback and all port value variants.
+    let podman_ndjson = concat!(
+        "{\"Id\":\"aaa111\",\"Names\":\"p1\",\"Image\":\"i\",\"State\":\"running\",\"Ports\":\"  90->90/tcp  \"}\n",
+        "{\"Id\":\"bbb222\",\"Names\":\"p2\",\"Image\":\"i\",\"State\":\"running\",\"Ports\":[\"\",\" 80/udp \"]}\n",
+        "{\"Id\":\"ccc333\",\"Names\":\"p3\",\"Image\":\"i\",\"State\":\"running\",\"Ports\":[",
+        "{\"host_port\":8080,\"container_port\":80,\"protocol\":\"\"},",
+        "{\"host_ip\":\"0.0.0.0\",\"host_port\":53,\"container_port\":53,\"protocol\":\"udp\"},",
+        "{\"container_port\":443},",
+        "{\"host_port\":0,\"container_port\":80},",
+        "42",
+        "]}\n",
+        "{\"Id\":\"ddd444\",\"Names\":\"p4\",\"Image\":\"i\",\"State\":\"running\",\"Ports\":42}\n",
+    );
+    let p_parsed = parse_podman_ps_json(podman_ndjson);
+    assert!(p_parsed.is_ok());
+    if let Ok(list) = p_parsed {
+        assert_eq!(list.len(), 4);
+        assert_eq!(list[0].ports, "90->90/tcp");
+        assert_eq!(list[1].ports, "80/udp");
+        assert_eq!(list[2].ports, "8080->80/tcp, 0.0.0.0:53->53/udp, 443/tcp");
+        assert_eq!(list[3].ports, "");
+    }
+
+    // Cap at MAX_CONTAINERS (512) for both Docker NDJSON and Podman JSON array.
+    let mut docker_many = String::new();
+    let mut podman_arr = Vec::with_capacity(516);
+    for i in 0..516 {
+        let line = format!(
+            "{{\"ID\":\"c{i:04}\",\"Names\":\"n{i}\",\"Image\":\"img\",\"State\":\"running\"}}"
+        );
+        docker_many.push_str(&line);
+        docker_many.push('\n');
+        podman_arr.push(line);
+    }
+    assert_eq!(parse_docker_ps_json_lines(&docker_many).ok().map(|v| v.len()), Some(512));
+    let podman_many = format!("[{}]", podman_arr.join(","));
+    assert_eq!(parse_podman_ps_json(&podman_many).ok().map(|v| v.len()), Some(512));
+}
+
+#[test]
+fn container_log_sanitizer_clamps_tail_truncates_utf8_and_strips_all_escapes() {
+    assert_eq!(sanitize_container_logs("", 10), "");
+    assert_eq!(sanitize_container_logs("first\nsecond\nthird", 0), "third");
+    assert_eq!(sanitize_container_logs("a\rb\r\nc\n", 10), "a\nb\nc");
+
+    let mut over_500 = String::new();
+    for i in 1..=520 {
+        over_500.push_str(&format!("l{i}\n"));
+    }
+    let capped = sanitize_container_logs(&over_500, 10_000);
+    let cap_lines: Vec<&str> = capped.lines().collect();
+    assert_eq!(cap_lines.len(), common::MAX_CONTAINER_LOG_TAIL_LINES);
+    assert_eq!(cap_lines[0], "l21");
+    assert_eq!(cap_lines[499], "l520");
+
+    // 20_000 4-byte emoji + 1-byte 'z' = 80_001 bytes; cut = 14_465 lands inside an emoji,
+    // advancing to 14_468 -> 65_533 bytes (16_383 emojis + 'z').
+    let multibyte = format!("{}z", "🦀".repeat(20_000));
+    let trunc = sanitize_container_logs(&multibyte, 10);
+    assert_eq!(trunc.len(), 65_533);
+    assert!(trunc.len() <= common::MAX_CONTAINER_LOG_BYTES);
+    assert!(trunc.starts_with('🦀'));
+    assert!(trunc.ends_with('z'));
+
+    // CSI, OSC (BEL & ST), DCS, APC, PM, SOS, C0/C1 controls, standalone ESC, and 17 Bidi chars.
+    let bidi_all = "\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}";
+    let hostile = format!(
+        "A\x1b[31;1mB\x1b]0;title\x07C\x1b]8;;https://x\x1b\\D\x1bPdcs\x1b\\E\x1b_apc\x1b\\F\x1b^pm\x1b\\G\x1bXsos\x1b\\H\x1b!\x00\x07\x08\x7f\u{009B}{bidi_all}\tI\nJ"
+    );
+    assert_eq!(sanitize_container_logs(&hostile, 10), "ABCDEFGH!\tI\nJ");
+}
+
+#[test]
+fn waydroid_scanner_handles_edge_cases_dedup_caps_and_non_file_icons() {
+    let status_edge = concat!(
+        "line without colon\n",
+        "SESSION:\trunning\n",
+        "container:\tFROZEN\n",
+        "IP ADDRESS:\t  \n",
+        "VENDOR TYPE:\tGAPPS\n",
+        "unknown key:\tignored\n",
+    );
+    let st = parse_waydroid_status_output(status_edge, false);
+    assert!(!st.waydroid_installed);
+    assert!(st.session_running);
+    assert_eq!(st.session_state, "running");
+    assert!(!st.container_running);
+    assert_eq!(st.container_state, "FROZEN");
+    assert_eq!(st.ip_address, None);
+    assert_eq!(st.vendor_type.as_deref(), Some("GAPPS"));
+
+    // Oversized app list returns empty Vec.
+    let huge = "Name: App\npackageName: com.example.app\n".repeat(120_000);
+    assert!(huge.len() > 4 * 1024 * 1024);
+    assert!(parse_waydroid_app_list_output(&huge, None).is_empty());
+
+    let tmp = make_temp_dir("niridesk-wd-edge-icons");
+    // A directory named `<pkg>.png` must NOT resolve as an icon file.
+    let dir_icon = tmp.join("com.example.diricon.png");
+    assert!(fs::create_dir_all(&dir_icon).is_ok());
+
+    let mut forty_cats = String::new();
+    for i in 0..40 {
+        forty_cats.push_str(&format!("\tcat.{i}\r\n"));
+    }
+    let raw = format!(
+        concat!(
+            "Name: OrphanNoPkg\r\n",
+            "Name: BadPkg\r\n",
+            "packageName: -com.evil.pkg\r\n",
+            "categories:\r\n",
+            "\tshould.not.leak\r\n",
+            "Name:   \r\n",
+            "packageName: com.example.noname\r\n",
+            "Name: FirstCopy\r\n",
+            "packageName: com.example.dup\r\n",
+            "Name: SecondCopy\r\n",
+            "packageName: com.example.dup\r\n",
+            "Name: DirIcon\r\n",
+            "packageName: com.example.diricon\r\n",
+            "categories:\r\n",
+            "\t\u{202E}\u{200B}\r\n",
+            "{}",
+            "UnindentedLineStopsCats\r\n",
+            "\tcat.after_stop\r\n",
+        ),
+        forty_cats
+    );
+    let apps = parse_waydroid_app_list_output(&raw, Some(&tmp));
+    assert_eq!(apps.len(), 3);
+    assert_eq!(apps[0].package_name, "com.example.noname");
+    assert_eq!(apps[0].name, "com.example.noname");
+    assert_eq!(apps[1].package_name, "com.example.diricon");
+    assert_eq!(apps[1].icon_path, None);
+    assert_eq!(apps[2].package_name, "com.example.dup");
+    assert_eq!(apps[2].name, "FirstCopy");
+    assert_eq!(apps[1].categories.len(), 32);
+    assert_eq!(apps[1].categories[0], "cat.0");
+    assert_eq!(apps[1].categories[31], "cat.31");
+
+    // Cap at MAX_WAYDROID_APPS (1024).
+    let mut many_wd = String::new();
+    for i in 0..1030 {
+        many_wd.push_str(&format!("Name: A{i}\npackageName: com.example.a{i}\n"));
+    }
+    assert_eq!(parse_waydroid_app_list_output(&many_wd, None).len(), 1024);
+
+    let fallback = build_waydroid_launch_spec("com.example.app", None, true);
+    assert!(fallback.is_ok());
+    if let Ok(s) = fallback {
+        assert!(!s.use_systemd_scope);
+        assert_eq!(s.program, "waydroid");
+        assert_eq!(s.args, vec!["app", "launch", "com.example.app"]);
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}

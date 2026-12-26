@@ -47,6 +47,8 @@ mod tests_v19;
 mod tests_v20;
 #[cfg(test)]
 mod tests_v21;
+#[cfg(test)]
+mod tests_v22;
 
 use std::cmp::Ordering;
 

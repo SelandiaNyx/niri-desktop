@@ -2,7 +2,9 @@
 //! parsing & critical blocklist, and config backup archive safety.
 
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -379,6 +381,355 @@ bad_mod 16384 0 - Unloading 0x0000000000000000
     let bl_args = build_modprobe_blacklist_polkit_args(&staged.file_path).unwrap();
     assert_eq!(bl_args[0], "install");
     assert_eq!(bl_args[3], MODPROBE_BLACKLIST_STUDIO_PATH);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn proc_modules_parser_handles_malformed_bounds_and_bidi() {
+    assert!(parse_proc_modules("").is_empty());
+    assert!(parse_proc_modules("   \n\t\n").is_empty());
+
+    let many_holders = (0..66)
+        .map(|i| format!("h{i}"))
+        .collect::<Vec<_>>()
+        .join(",")
+        + ",";
+    let long_name = "m".repeat(80);
+    let long_state = "S".repeat(40);
+    let raw = format!(
+        "\
+short_mod 4096 0 -
+bad_mem notnum 0 - Live 0x0
+\u{202E}\u{200B} 4096 0 - Live 0x0
+mod_rc 4096 badrc - Live 0x0
+mod_neg 8192 -1 dep1,-,dep2, Live 0x0
+{long_name} 16384 66 {many_holders} {long_state} 0x0
+"
+    );
+
+    let mods = parse_proc_modules(&raw);
+    assert_eq!(mods.len(), 3);
+
+    assert_eq!(mods[0].name, "mod_rc");
+    assert_eq!(mods[0].memory_bytes, 4096);
+    assert_eq!(mods[0].refcount, 0);
+    assert!(mods[0].holders.is_empty());
+    assert_eq!(mods[0].state, KernelModuleState::Live);
+
+    assert_eq!(mods[1].name, "mod_neg");
+    assert_eq!(mods[1].refcount, -1);
+    assert_eq!(mods[1].holders, vec!["dep1", "dep2"]);
+
+    assert_eq!(mods[2].name.len(), 64);
+    assert_eq!(mods[2].holders.len(), 64);
+    assert_eq!(mods[2].holders[0], "h0");
+    assert_eq!(mods[2].holders[63], "h63");
+    assert_eq!(
+        mods[2].state,
+        KernelModuleState::Unknown("S".repeat(32))
+    );
+
+    // Total parsed entries are capped at 4096 (`MAX_PARSED_MODULES`).
+    let bulk: String = (0..4_100_usize)
+        .map(|i| format!("mod_{i} 4096 0 - Live 0x0\n"))
+        .collect();
+    assert_eq!(parse_proc_modules(&bulk).len(), 4_096);
+}
+
+#[test]
+fn kernel_module_validators_blocklist_dropins_and_polkit_staging() {
+    // `.trim()` semantics, length boundary (64 ok / 65 err), single-char and trailing `-`.
+    assert_eq!(validate_kernel_module_name("  tcp_bbr  ").unwrap(), "tcp_bbr");
+    assert_eq!(validate_kernel_module_name("foo\t").unwrap(), "foo");
+    assert_eq!(validate_kernel_module_name("a").unwrap(), "a");
+    assert_eq!(validate_kernel_module_name("0").unwrap(), "0");
+    assert_eq!(validate_kernel_module_name("_").unwrap(), "_");
+    assert_eq!(validate_kernel_module_name("mod-").unwrap(), "mod-");
+    assert!(validate_kernel_module_name(&"a".repeat(64)).is_ok());
+    assert!(matches!(
+        validate_kernel_module_name(&"a".repeat(65)),
+        Err(SystemOpsError::Validation(_))
+    ));
+    for bad in [
+        "   \t\n",
+        "  -mod  ",
+        "foo.bar",
+        "foo\\bar",
+        "foo\nbar",
+        "café",
+        "foo\"bar",
+        "pcspkr\u{200B}",
+    ] {
+        assert!(
+            matches!(
+                validate_kernel_module_name(bad),
+                Err(SystemOpsError::Validation(_))
+            ),
+            "expected Validation for {bad:?}"
+        );
+    }
+
+    // Every entry in `CRITICAL_PROTECTED_MODULES` is guarded case-insensitively and across `-`/`_`.
+    for &critical in CRITICAL_PROTECTED_MODULES {
+        let hyphen_upper = format!("  {}  ", critical.to_ascii_uppercase().replace('_', "-"));
+        assert!(is_critical_protected_module(critical));
+        assert!(is_critical_protected_module(&hyphen_upper));
+        assert!(matches!(
+            validate_blacklist_module_name(&hyphen_upper),
+            Err(SystemOpsError::PermissionDenied(_))
+        ));
+    }
+
+    // Invalid names fail Validation before the blocklist check; near-misses stay allowed.
+    assert!(matches!(
+        validate_blacklist_module_name("-nvme"),
+        Err(SystemOpsError::Validation(_))
+    ));
+    for allowed in ["ext4_extra", "my_nvme", "hid_generic", "usbhid_custom"] {
+        assert!(!is_critical_protected_module(allowed));
+        assert!(validate_blacklist_module_name(allowed).is_ok());
+    }
+
+    // `modules-load.d` supports `#` and `;` inline comments and normalizes dedup keys.
+    let ml_raw = "\
+# full comment
+; semi comment
+  ntsync ; inline comment
+foo-bar
+FOO_BAR
+-bad
+two words
+mod_a # tail
+";
+    assert_eq!(
+        parse_modules_load_conf(ml_raw),
+        vec!["ntsync", "foo-bar", "mod_a"]
+    );
+
+    // `modprobe.d` recognizes only lowercase `blacklist <mod>` with `#` comments (not `;`).
+    let bl_raw = "\
+# comment
+; semi comment
+install foo /bin/true
+options foo a=1
+softdep foo pre: bar
+alias foo bar
+BLACKLIST foo
+blacklist
+blacklist foo bar
+blacklist -flag
+blacklist foo;bar
+blacklist pcspkr # no beep
+blacklist snd-hda-intel
+blacklist SND_HDA_INTEL
+";
+    assert_eq!(
+        parse_modprobe_blacklist_conf(bl_raw),
+        vec!["pcspkr", "snd-hda-intel"]
+    );
+
+    // Empty slices render comment-only headers; exact `MAX_CONFIGURED_MODULES` unique + dup passes.
+    let empty_ml = render_modules_load_conf(&[]).unwrap();
+    assert!(empty_ml.contains("# Managed by NiriDesk Studio"));
+    assert!(parse_modules_load_conf(&empty_ml).is_empty());
+
+    let empty_bl = render_modprobe_blacklist_conf(&[]).unwrap();
+    assert!(empty_bl.contains("# Managed by NiriDesk Studio"));
+    assert!(parse_modprobe_blacklist_conf(&empty_bl).is_empty());
+
+    let mut exact_max: Vec<String> = (0..kernel_modules::MAX_CONFIGURED_MODULES)
+        .map(|i| format!("mod_{i}"))
+        .collect();
+    exact_max.push("MOD-0".into());
+    let rendered_max_ml = render_modules_load_conf(&exact_max).unwrap();
+    assert_eq!(
+        parse_modules_load_conf(&rendered_max_ml).len(),
+        kernel_modules::MAX_CONFIGURED_MODULES
+    );
+    let rendered_max_bl = render_modprobe_blacklist_conf(&exact_max).unwrap();
+    assert_eq!(
+        parse_modprobe_blacklist_conf(&rendered_max_bl).len(),
+        kernel_modules::MAX_CONFIGURED_MODULES
+    );
+
+    // Case-insensitive / hyphenated critical module is blocked inside render too.
+    assert!(matches!(
+        render_modprobe_blacklist_conf(&["pcspkr".into(), "  NVME-CORE ".into()]),
+        Err(SystemOpsError::PermissionDenied(_))
+    ));
+    let dedup_bl = render_modprobe_blacklist_conf(&["foo-bar".into(), "FOO_BAR".into()]).unwrap();
+    assert_eq!(parse_modprobe_blacklist_conf(&dedup_bl), vec!["foo-bar"]);
+
+    // Missing probe files degrade cleanly to empty snapshot.
+    let tmp = unique_tmp_dir("kmod-edge");
+    let missing_snap = probe_kernel_modules_in(
+        &tmp.join("no_modules"),
+        &tmp.join("no_load.conf"),
+        &tmp.join("no_bl.conf"),
+    );
+    assert_eq!(missing_snap, KernelModulesSnapshot::default());
+
+    // Polkit arg builders reject loose permissions, symlinks, and missing staged files.
+    let loose = tmp.join("loose.conf");
+    fs::write(&loose, "ntsync\n").unwrap();
+    fs::set_permissions(&loose, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(matches!(
+        build_modules_load_polkit_args(&loose),
+        Err(SystemOpsError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        build_modprobe_blacklist_polkit_args(&loose),
+        Err(SystemOpsError::PermissionDenied(_))
+    ));
+
+    let valid_staged = write_staged_polkit_file(b"ntsync\n").unwrap();
+    let sym_staged = tmp.join("sym_staged.conf");
+    std::os::unix::fs::symlink(&valid_staged.file_path, &sym_staged).unwrap();
+    assert!(matches!(
+        build_modules_load_polkit_args(&sym_staged),
+        Err(SystemOpsError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        build_modprobe_blacklist_polkit_args(&tmp.join("missing.conf")),
+        Err(SystemOpsError::Io(_))
+    ));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn config_backups_sorting_cleanup_containment_and_pac_prepare_edges() {
+    let tmp = unique_tmp_dir("bak-edge");
+    let bak_root = tmp.join("backups");
+    let etc_dir = tmp.join("etc");
+    fs::create_dir_all(&etc_dir).unwrap();
+
+    // Missing backup root returns empty list and PermissionDenied on read/delete.
+    assert!(list_all_config_backups_in(&bak_root, 10).is_empty());
+    assert!(matches!(
+        read_stored_config_backup_in(&bak_root, &bak_root.join("spec/1.bak")),
+        Err(SystemOpsError::PermissionDenied(_))
+    ));
+
+    // Create spec dirs and test filtering + sort order (`ts DESC, spec ASC, backup_id DESC`).
+    let spec_a = bak_root.join("spec_a");
+    let spec_b = bak_root.join("spec_b");
+    fs::create_dir_all(spec_a.join("nested")).unwrap();
+    fs::create_dir_all(&spec_b).unwrap();
+    fs::create_dir_all(spec_a.join("999.bak")).unwrap();
+
+    fs::write(bak_root.join("top_level.bak"), "skip").unwrap();
+    fs::write(spec_a.join("notes.txt"), "skip").unwrap();
+    fs::write(spec_a.join("100.bak.tmp"), "skip").unwrap();
+    fs::write(spec_a.join("nested/500.bak"), "skip").unwrap();
+    fs::write(spec_b.join("200.bak"), "b200").unwrap();
+    fs::write(spec_a.join("200.bak"), "a200").unwrap();
+    fs::write(spec_a.join("100.bak"), "a100").unwrap();
+    fs::write(spec_a.join("manual.bak"), "manual").unwrap();
+    fs::write(spec_a.join("alpha.bak"), "alpha").unwrap();
+
+    let sym_bak = spec_a.join("300.bak");
+    std::os::unix::fs::symlink(spec_a.join("200.bak"), &sym_bak).unwrap();
+
+    let listed = list_all_config_backups_in(&bak_root, 20);
+    let ordered: Vec<(String, String, u64)> = listed
+        .iter()
+        .map(|i| (i.spec_id.clone(), i.backup_id.clone(), i.created_at_ms))
+        .collect();
+    assert_eq!(
+        ordered,
+        vec![
+            ("spec_a".to_string(), "200.bak".to_string(), 200),
+            ("spec_b".to_string(), "200.bak".to_string(), 200),
+            ("spec_a".to_string(), "100.bak".to_string(), 100),
+            ("spec_a".to_string(), "manual.bak".to_string(), 0),
+            ("spec_a".to_string(), "alpha.bak".to_string(), 0),
+        ]
+    );
+    assert!(list_all_config_backups_in(&bak_root, 0).is_empty());
+    assert_eq!(list_all_config_backups_in(&bak_root, 2).len(), 2);
+
+    // Containment refusals on read/delete.
+    let nul_bak = PathBuf::from(OsStr::from_bytes(b"/tmp/spec/1\x002.bak"));
+    let bad_cases = [
+        PathBuf::from("spec_a/100.bak"),
+        nul_bak,
+        spec_a.join("100.bak/"),
+        spec_a.join("../spec_b/200.bak"),
+        spec_a.join("notes.txt"),
+        bak_root.join("top_level.bak"),
+        sym_bak.clone(),
+        spec_a.join("999.bak"),
+    ];
+    for bad in &bad_cases {
+        assert!(
+            matches!(
+                read_stored_config_backup_in(&bak_root, bad),
+                Err(SystemOpsError::PermissionDenied(_))
+            ),
+            "expected PermissionDenied reading {}",
+            bad.display()
+        );
+        assert!(
+            matches!(
+                delete_stored_config_backup_in(&bak_root, bad),
+                Err(SystemOpsError::PermissionDenied(_))
+            ),
+            "expected PermissionDenied deleting {}",
+            bad.display()
+        );
+    }
+
+    // Invalid UTF-8 and oversized (> 1 MiB) backups return Validation error on read.
+    let bin_bak = spec_a.join("700.bak");
+    fs::write(&bin_bak, [0xff_u8, 0xfe, 0x00]).unwrap();
+    assert!(matches!(
+        read_stored_config_backup_in(&bak_root, &bin_bak),
+        Err(SystemOpsError::Validation(_))
+    ));
+    let huge_bak = spec_a.join("800.bak");
+    fs::write(&huge_bak, vec![b'z'; 1024 * 1024 + 1]).unwrap();
+    assert!(matches!(
+        read_stored_config_backup_in(&bak_root, &huge_bak),
+        Err(SystemOpsError::Validation(_))
+    ));
+
+    // Cleanup removes target file while leaving spec dir intact; second delete returns Io error.
+    let target = spec_b.join("200.bak");
+    delete_stored_config_backup_in(&bak_root, &target).unwrap();
+    assert!(!target.exists());
+    assert!(spec_b.is_dir());
+    assert!(matches!(
+        delete_stored_config_backup_in(&bak_root, &target),
+        Err(SystemOpsError::Io(_))
+    ));
+
+    // `prepare_pacnew_apply_in` without existing live file creates only 1 backup (`.pacnew`).
+    let prep_bak = tmp.join("prep_backups");
+    fs::create_dir_all(&prep_bak).unwrap();
+    let fresh_pac = etc_dir.join("brand_new.conf.pacnew");
+    fs::write(&fresh_pac, "new=1\n").unwrap();
+    let (fresh_baks, _) = prepare_pacnew_apply_in(&etc_dir, &prep_bak, &fresh_pac).unwrap();
+    assert_eq!(fresh_baks.len(), 1);
+    assert!(fresh_baks[0].spec_id.ends_with(".pacnew"));
+
+    // Removing a `.pacnew` tags backup role `.pacnew` (vs `.pacsave` for `.pacsave`).
+    let (rm_pacnew_bak, rm_pacnew_args) =
+        prepare_pac_remove_in(&etc_dir, &prep_bak, &fresh_pac).unwrap();
+    assert!(rm_pacnew_bak.spec_id.ends_with(".pacnew"));
+    assert_eq!(rm_pacnew_args[0], "rm");
+    assert_eq!(rm_pacnew_args[2], "--");
+
+    // Failed protected apply leaves `backups_root` untouched (no stray backup created).
+    let before_count = list_all_config_backups_in(&prep_bak, 50).len();
+    let shadow_pac = etc_dir.join("shadow.pacnew");
+    fs::write(&shadow_pac, "root::0:0:::::\n").unwrap();
+    assert!(matches!(
+        prepare_pacnew_apply_in(&etc_dir, &prep_bak, &shadow_pac),
+        Err(SystemOpsError::PermissionDenied(_))
+    ));
+    assert_eq!(list_all_config_backups_in(&prep_bak, 50).len(), before_count);
 
     let _ = fs::remove_dir_all(&tmp);
 }
