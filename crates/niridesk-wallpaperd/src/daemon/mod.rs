@@ -73,15 +73,7 @@ impl Default for DaemonConfig {
 
 /// Canonical 17-character Unicode Bidi / zero-width format character predicate.
 pub(super) fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
+    niridesk_design::tokens::is_bidi_format_char(c)
 }
 
 /// Create a non-blocking `O_CLOEXEC | O_NONBLOCK` wakeup pipe `(read_end, write_end)`.

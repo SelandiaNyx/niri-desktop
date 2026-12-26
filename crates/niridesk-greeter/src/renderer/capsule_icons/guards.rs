@@ -10,6 +10,8 @@
 //!   `move_to`, `set_line_width`, `set_source_rgba`) poisons the `Context` status permanently, and
 //!   converting overflowing floats to Pango `i32` widths produces garbage or saturated layouts.
 
+use niridesk_design::tokens::is_bidi_format_char;
+
 use super::super::types_copy::HitRect;
 
 /// Upper bound on font pixel sizes passed into Pango to prevent extreme allocation/overflow.
@@ -126,22 +128,6 @@ pub(super) fn safe_hit_rect(rect: HitRect) -> Option<HitRect> {
     } else {
         None
     }
-}
-
-/// Returns `true` for invisible Unicode format/Bidi controls (`U+061C`, `U+200B..=U+200F`,
-/// `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`, `U+FEFF`) that can spoof visual text ordering
-/// inside single-line greeter capsules.
-#[inline]
-const fn is_bidi_format_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
 }
 
 /// Sanitize a single-line untrusted PAM visible prompt with whitespace-first invisible format/Bidi

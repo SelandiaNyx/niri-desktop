@@ -4,7 +4,7 @@
 
 use std::env;
 
-use niridesk_design::tr;
+use niridesk_design::{tokens::is_bidi_format_char, tr};
 use niridesk_ipc::{MediaCommand, UiLocale};
 use niridesk_sys::{MprisPlaybackStatus, MprisTrackInfo, is_excluded_mpris_bus_name};
 
@@ -82,22 +82,6 @@ impl NowPlayingSnapshot {
             tr(locale, "已暂停", "Paused")
         }
     }
-}
-
-/// Returns `true` for invisible Unicode format/Bidi controls (`U+061C`, `U+200B..=U+200F`,
-/// `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`, `U+FEFF`) capable of spoofing displayed
-/// metadata. Strips `U+200D` (ZWJ) for full workspace-canonical parity; no caller/test relies on
-/// preserving emoji ZWJ sequences.
-const fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
 }
 
 /// Strip invisible Unicode format/Bidi codepoints and control characters, collapse whitespace,

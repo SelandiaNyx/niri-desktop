@@ -2,7 +2,7 @@
 # Static Rust safety, Zero-GTK isolation, ABI floor, and CSS dialect audit helpers for `check.sh`.
 # Runs `check_rust_production_guards` against `Cargo.toml` and `crates/*/src` (workspace lints,
 # zero-GTK boundaries, GTK 4.12 / Adw 1.5 ABI floors, flattened CSS, bounded/atomic I/O, safe
-# thread/command spawning, Bidi parity, unsafe APIs, and non-main env mutations).
+# thread/command spawning, Bidi parity, unsafe APIs, env mutations, and temp_dir).
 # Boundaries: sourced library only; reports via caller's `step_ok` and `step_fail`.
 # shellcheck disable=SC2154
 
@@ -181,7 +181,7 @@ check_rust_production_guards() {
     local cand_file=""
     while IFS= read -r -d '' cand_file; do
         [[ -n "${cand_file}" ]] && candidate_rs+=("${cand_file}")
-    done < <({ printf '%s\0' "${prod_rs[@]}" | xargs -0 grep -lZE 'todo|unimplemented|pci-0000_00_02_0|pci-0000_03_00_0|0000:00:02\.0|0000:03:00\.0|/home/SelandiaNyx|"(DP-6|HDMI-A-1|eDP-1)"|(^|[^A-Za-z0-9_])(tokio::|std::)?fs::read(_to_string)?\(|(^|[^A-Za-z0-9_])(tokio::|std::)?fs::write[[:space:]]*\(|(^|[^A-Za-z0-9_])(tokio::|std::)?fs::copy[[:space:]]*\(|(^|[^A-Za-z0-9_])(tokio::fs::|std::fs::|fs::)?File::create[[:space:]]*\(|(^|[^A-Za-z0-9_])(std::)?thread::spawn[[:space:]]*\(|\.(wait_with_)?output[[:space:]]*\(\)|(^|[^A-Za-z0-9_])(Std|Tokio)?Command::new[[:space:]]*\([[:space:]]*"|(^|[^A-Za-z0-9_])(from_utf8_unchecked|mem::(forget|uninitialized)|fs::(hard_link|soft_link)|unix::fs::symlink)[[:space:]]*\(|(^|[^A-Za-z0-9_])(std::)?env::(set_var|remove_var)[[:space:]]*\(|202[AaEe]' 2>/dev/null || true; })
+    done < <({ printf '%s\0' "${prod_rs[@]}" | xargs -0 grep -lZE 'todo|unimplemented|pci-0000_00_02_0|pci-0000_03_00_0|0000:00:02\.0|0000:03:00\.0|/home/SelandiaNyx|"(DP-6|HDMI-A-1|eDP-1)"|(^|[^A-Za-z0-9_])(tokio::|std::)?fs::read(_to_string)?\(|(^|[^A-Za-z0-9_])(tokio::|std::)?fs::write[[:space:]]*\(|(^|[^A-Za-z0-9_])(tokio::|std::)?fs::copy[[:space:]]*\(|(^|[^A-Za-z0-9_])(tokio::fs::|std::fs::|fs::)?File::create[[:space:]]*\(|(^|[^A-Za-z0-9_])(std::)?thread::spawn[[:space:]]*\(|\.(wait_with_)?output[[:space:]]*\(\)|(^|[^A-Za-z0-9_])(Std|Tokio)?Command::new[[:space:]]*\([[:space:]]*"|(^|[^A-Za-z0-9_])(from_utf8_unchecked|mem::(forget|uninitialized)|fs::(hard_link|soft_link)|unix::fs::symlink)[[:space:]]*\(|(^|[^A-Za-z0-9_])(std::)?env::(set_var|remove_var)[[:space:]]*\(|(^|[^A-Za-z0-9_])(std::)?env::temp_dir[[:space:]]*\(|202[AaEe]' 2>/dev/null || true; })
 
     local stub_hits=()
     local hardcode_hits=()
@@ -196,6 +196,7 @@ check_rust_production_guards() {
     local bidi_parity_hits=()
     local unsafe_api_hits=()
     local env_mut_hits=()
+    local temp_dir_hits=()
     local bidi_audited_count=0
     if (( ${#candidate_rs[@]} > 0 )) && command -v awk >/dev/null 2>&1; then
         local tag="" hit_file="" hit_line="" hit_text=""
@@ -216,6 +217,7 @@ check_rust_production_guards() {
                 BIDI_PARITY) bidi_parity_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
                 UNSAFE_API) unsafe_api_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
                 ENV_MUT) env_mut_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
+                TEMP_DIR) temp_dir_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
                 BIDI_COUNT) bidi_audited_count="${hit_file}" ;;
             esac
         done < <(LC_ALL=C awk '
@@ -501,6 +503,11 @@ check_rust_production_guards() {
                     code_no_str ~ /(^|[^A-Za-z0-9_])(std::)?env::(set_var|remove_var)[[:space:]]*\(/) {
                     printf "ENV_MUT\t%s\t%d\t%s\n", FILENAME, FNR, $0
                 }
+                if (!skip_unbounded_io &&
+                    FILENAME !~ /(^|\/)(crates\/niridesk-sys\/src\/fs_safe\/private_dirs\.rs|crates\/niridesk-capture\/src\/output\/paths_and_io\.rs|tests[^\/]*\.rs|tests\/.+)$/ &&
+                    code_no_str ~ /(^|[^A-Za-z0-9_])(std::)?env::temp_dir[[:space:]]*\(/) {
+                    printf "TEMP_DIR\t%s\t%d\t%s\n", FILENAME, FNR, $0
+                }
                 if (!skip_unbounded_io && code_with_str != "") {
                     u_code = toupper(code_with_str)
                     if (u_code ~ /202[AE]/) {
@@ -646,6 +653,16 @@ check_rust_production_guards() {
         local emh=""
         for emh in "${env_mut_hits[@]}"; do
             step_fail "Forbidden non-main env::set_var()/env::remove_var() in production Rust code (pass env via Command::env instead): ${emh}"
+        done
+    fi
+
+    # Temp-Dir Gate: forbid `env::temp_dir(` outside the 2 audited 0o700 private-dir helpers.
+    if (( ${#temp_dir_hits[@]} == 0 )); then
+        step_ok "Zero unaudited env::temp_dir() calls in production Rust code (${bounded_io_count} files)"
+    else
+        local tdh=""
+        for tdh in "${temp_dir_hits[@]}"; do
+            step_fail "Forbidden unaudited env::temp_dir() in production Rust code (use niridesk_sys::fs_safe::private_runtime_or_temp_dir): ${tdh}"
         done
     fi
 

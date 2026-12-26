@@ -127,6 +127,61 @@ fn canonical_17_bidi_and_css_metacharacters_are_blocked_in_tokens() {
 }
 
 #[test]
+fn is_bidi_format_char_matches_exact_canonical_17_set_and_rejects_safe_ranges() {
+    const CANONICAL_17_BIDI: [char; 17] = [
+        '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
+        '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}',
+        '\u{2068}', '\u{2069}', '\u{FEFF}',
+    ];
+
+    // Exact match: every canonical code point returns true and nothing else in Unicode does.
+    let matched: Vec<char> = ('\0'..=char::MAX)
+        .filter(|&c| is_bidi_format_char(c))
+        .collect();
+    assert_eq!(matched.as_slice(), CANONICAL_17_BIDI.as_slice());
+
+    // Explicit non-match checks for printable ASCII.
+    for ch in (0x20u8..=0x7Eu8).map(char::from) {
+        assert!(
+            !is_bidi_format_char(ch),
+            "safe ASCII char U+{:04X} falsely flagged as Bidi/format",
+            ch as u32
+        );
+    }
+
+    // Explicit non-match checks for C0, DEL, and C1 control characters (handled by is_control()).
+    for ch in (0x00u8..=0x1Fu8)
+        .map(char::from)
+        .chain(std::iter::once('\x7F'))
+        .chain((0x80u8..=0x9Fu8).map(char::from))
+    {
+        assert!(
+            !is_bidi_format_char(ch),
+            "control char U+{:04X} falsely flagged as Bidi/format",
+            ch as u32
+        );
+    }
+
+    // Explicit non-match checks for adjacent range boundaries, CJK/Kana/Hangul, and emoji.
+    for ch in [
+        // Range boundary neighbors.
+        '\u{061B}', '\u{061D}', '\u{200A}', '\u{2010}', '\u{2029}', '\u{202F}', '\u{205F}',
+        '\u{2061}', '\u{2065}', '\u{206A}', '\u{FEFE}', '\u{FF00}',
+        // CJK, Kana, Hangul, fullwidth punctuation, and Extension B.
+        '中', '文', '更', '纱', '黑', '体', 'あ', 'カ', '한', '글', '、', '。', '，', '（', '）',
+        '\u{3000}', '𠀀',
+        // Emoji and symbols (BMP and SMP).
+        '😀', '🎨', '🔥', '❤', '✨', '🚀', '🦀', '🖥', '🇨', '🇳',
+    ] {
+        assert!(
+            !is_bidi_format_char(ch),
+            "safe char U+{:04X} ({ch:?}) falsely flagged as Bidi/format",
+            ch as u32
+        );
+    }
+}
+
+#[test]
 fn gtk_css_generators_neutralize_injected_preset_and_font_tokens() {
     use crate::gtk_css::{
         GtkVersion, generate_app_gtk_css, generate_clean_gtk3_user_css, generate_shell_gtk4_css,

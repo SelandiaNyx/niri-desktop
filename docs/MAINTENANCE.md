@@ -9,7 +9,7 @@
 `~/.config/niri` 以符号链接指向本仓库的 `niri/` 目录。Niri 26.04 会在 KDL 文件保存后自动热加载合成器配置，但为防止语法错误影响运行会话，任何手动编辑后均应运行：
 
 ```bash
-./check.sh --config         # <2s 完成 config.kdl + preview.kdl + workspaces.kdl + custom-{window-rules,binds}.kdl + local.kdl + niri-greeter.kdl 校验、FileChooser=gtk;、5/5 悬浮岛规则对等、155 条键位去重、16 项 Rust 永久门禁（含空文件 / `<=800`&`<=500` 行 / `.unwrap()` / 桩代码 / Rule 1 / `fs::read*` / `FS_WRITE` / `FS_COPY` / `FILE_CREATE` / `thread::spawn` / `CMD_OUTPUT` / `BARE_CMD` / `BIDI_PARITY` / `UNSAFE_API` / `ENV_MUT` / `SAFETY:`）/ 0 Python / 活跃文档完整性、19 脚本 shellcheck（含 tools/lib/ 9 库）、hostile-path systemd-analyze 及无损脚本自检矩阵
+./check.sh --config         # <2s 完成 config.kdl + preview.kdl + workspaces.kdl + custom-{window-rules,binds}.kdl + local.kdl + niri-greeter.kdl 校验、FileChooser=gtk;、5/5 悬浮岛规则对等、155 条键位去重、17 项 Rust 永久门禁（含空文件 / `<=800`&`<=500` 行 / `.unwrap()` / 桩代码 / Rule 1 / `fs::read*` / `FS_WRITE` / `FS_COPY` / `FILE_CREATE` / `thread::spawn` / `CMD_OUTPUT` / `BARE_CMD` / `BIDI_PARITY` / `UNSAFE_API` / `ENV_MUT` / `TEMP_DIR` / `SAFETY:`）/ 0 Python / 活跃文档完整性、19 脚本 shellcheck（含 tools/lib/ 9 库）、hostile-path systemd-analyze 及无损脚本自检矩阵
 ./check.sh --tests          # clippy -D warnings + 14-crate（5 库 + 9 二进制）全工作区测试（最新计数见 ../VALIDATION.md）+ 全部 8 个支持 --self-test 的原生组件（lock / shell / wallpaperd / stage 10/10 / greeter / capture / rgb / studio）
 ./control.sh clean-cache    # 清理过期 Cargo 调试构建缓存（优先 cargo-sweep --time 14，否则安全清理 target/debug 并保留 target/release）
 ./control.sh repair         # install 的等价修复别名（重建链接与用户单元并刷新渲染守护）

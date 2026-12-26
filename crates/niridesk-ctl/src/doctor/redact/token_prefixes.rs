@@ -12,20 +12,9 @@
 
 const REDACTED_SECRET_MARKER: &str = "<redacted-secret>";
 
-/// Returns `true` for the canonical 17 Unicode Bidi/invisible format characters used in
-/// visual-spoofing / smuggling bypasses (`U+061C`, `U+200B..=U+200F`, `U+202A..=U+202E`,
-/// `U+2060`, `U+2066..=U+2069`, `U+FEFF`).
-pub(super) fn is_bidi_invisible(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
+/// Canonical 17 Unicode Bidi/invisible format characters (`niridesk_design::tokens`),
+/// re-exported as `is_bidi_invisible` for `doctor::redact::text_secrets`.
+pub(super) use niridesk_design::tokens::is_bidi_format_char as is_bidi_invisible;
 
 /// Match a non-empty ASCII `prefix` at byte offset 0 of `text`, skipping interior canonical 17
 /// Bidi/invisible format characters between characters of `prefix` (never before the first byte).

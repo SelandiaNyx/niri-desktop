@@ -20,7 +20,8 @@
 //! - `color_net_tools`: Exact WCAG 2.1 color contrast calculator (`contrast`), equal IPv4 CIDR subnet splitter (`subnet`), and offline RFC 3492 Punycode IDN converter (`puny`).
 //! - `math_crypto_tools`: Deterministic RFC 4122/9562 UUID v5 (`uuid5`), Bitcoin/IPFS Base58 (`b58`), and exact checked `u128` combinatorics (`comb`).
 //! - `sys_codec_tools`: RFC 5952 IPv6 canonical/expanded/prefix inspector (`ip6`), Adobe Ascii85 codec (`b85`), and bitwise/scalar Hamming distance (`ham`).
-//! - `tests`, `tests_v5`, `tests_v6`, `tests_v7`, `tests_v8`, `tests_v9`, `tests_v10`, `tests_v11`, `tests_v12`, `tests_v13`, `tests_v14`, `tests_v15`, `tests_v16`, `tests_v17`, & `tests_v18`: Unit tests covering century leap cron, Bidi labels, `errno` aliases, ports, aspects, `vercmp`, exit codes, `OnCalendar=`, v6 engineering calculators, v7 MIME/ASCII/SemVer tools, v8 MAC/JWT/HTML tools, v9 IP/bits/hex tools, v10 SHA-512/CRC-32/case tools, v11 slug/glob/IEEE-754 tools, v12 `wc`/`rot13`/`dur` tools, v13 `b32`/`json`/`roman` tools, v14 `gcd`/`prime`/`entropy` tools, v15 `lev`/`morse`/`url` tools, v16 `contrast`/`subnet`/`puny` tools, v17 `uuid5`/`b58`/`comb` tools, and v18 `ip6`/`b85`/`ham` tools.
+//! - `net_math_tools`: IPv6 CIDR calculator (`cidr6`), Crockford Base32 ULID codec/generator (`ulid`), and pure stdlib FNV-1a 64/32-bit digest (`fnv`).
+//! - `tests`, `tests_v5`, `tests_v6`, `tests_v7`, `tests_v8`, `tests_v9`, `tests_v10`, `tests_v11`, `tests_v12`, `tests_v13`, `tests_v14`, `tests_v15`, `tests_v16`, `tests_v17`, `tests_v18`, & `tests_v19`: Unit tests covering century leap cron, Bidi labels, `errno` aliases, ports, aspects, `vercmp`, exit codes, `OnCalendar=`, v6 engineering calculators, v7 MIME/ASCII/SemVer tools, v8 MAC/JWT/HTML tools, v9 IP/bits/hex tools, v10 SHA-512/CRC-32/case tools, v11 slug/glob/IEEE-754 tools, v12 `wc`/`rot13`/`dur` tools, v13 `b32`/`json`/`roman` tools, v14 `gcd`/`prime`/`entropy` tools, v15 `lev`/`morse`/`url` tools, v16 `contrast`/`subnet`/`puny` tools, v17 `uuid5`/`b58`/`comb` tools, v18 `ip6`/`b85`/`ham` tools, and v19 `cidr6`/`ulid`/`fnv` tools.
 //!
 //! - **Explicitly does NOT own**: Core crypto/encoding/CIDR tools (`core_tools.rs`) or launcher UI.
 
@@ -35,6 +36,7 @@ mod encoding_tools;
 mod math_bit_tools;
 mod math_crypto_tools;
 mod net_crypto_tools;
+mod net_math_tools;
 mod ports_and_display;
 mod ref_tools;
 mod sys_codec_tools;
@@ -74,6 +76,8 @@ mod tests_v16;
 mod tests_v17;
 #[cfg(test)]
 mod tests_v18;
+#[cfg(test)]
+mod tests_v19;
 
 pub(super) use arch_vercmp::eval_arch_vercmp;
 pub(super) use color_net_tools::{eval_contrast, eval_puny, eval_subnet};
@@ -88,6 +92,7 @@ pub(super) use encoding_tools::{eval_b32, eval_json, eval_roman};
 pub(super) use math_bit_tools::{eval_entropy, eval_gcd, eval_prime};
 pub(super) use math_crypto_tools::{eval_b58, eval_comb, eval_uuid5};
 pub(super) use net_crypto_tools::{eval_html, eval_jwt, eval_mac};
+pub(super) use net_math_tools::{eval_cidr6, eval_fnv, eval_ulid};
 pub(super) use ports_and_display::{eval_display_aspect, eval_port_lookup};
 pub(super) use ref_tools::{eval_ascii, eval_mime, eval_semver};
 pub(super) use sys_codec_tools::{eval_b85, eval_ham, eval_ip6};

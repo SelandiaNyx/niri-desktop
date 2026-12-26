@@ -11,6 +11,8 @@
 
 /// Returns `true` for the canonical 17 Unicode Bidi override/isolate/mark and invisible format
 /// characters (`U+061C`, `U+200B..=200F`, `U+202A..=202E`, `U+2060`, `U+2066..=2069`, `U+FEFF`).
+// `niridesk-sys` does not depend on `niridesk-design` (foundation crate stays theme-free),
+// so it keeps this single canonical 17-code-point definition locally instead of delegating.
 pub const fn is_bidi_or_invisible_format(ch: char) -> bool {
     matches!(
         ch,
@@ -114,9 +116,58 @@ mod tests {
         for ch in ALL_17_BIDI {
             assert!(is_bidi_or_invisible_format(ch), "missing {ch:?}");
         }
-        for safe in ['a', ' ', '\n', '\t', '…', '中', '\u{061B}', '\u{200A}', '\u{2010}'] {
+        for safe in [
+            'a', ' ', '\n', '\r', '\t', '…', '中', '🦀', '\x00', '\x7F', '\u{0085}',
+            '\u{061B}', '\u{061D}', '\u{200A}', '\u{2010}', '\u{2029}', '\u{202F}',
+            '\u{205F}', '\u{2061}', '\u{2065}', '\u{206A}', '\u{FEFE}', '\u{FFFD}',
+        ] {
             assert!(!is_bidi_or_invisible_format(safe), "false positive {safe:?}");
         }
+    }
+
+    #[test]
+    fn bidi_all_17_stripped_by_all_sanitizers() {
+        for ch in ALL_17_BIDI {
+            let wrapped = format!("x{ch}y");
+            assert_eq!(strip_bidi_and_controls(&wrapped, 8), "xy", "strip {ch:?}");
+            assert_eq!(sanitize_single_line(&wrapped, 8), "xy", "single {ch:?}");
+            assert_eq!(sanitize_single_line_optional(&wrapped, 8), Some("xy".to_string()), "opt {ch:?}");
+            assert_eq!(sanitize_multiline(&wrapped, 8), "xy", "multi {ch:?}");
+            let only = ch.to_string();
+            assert_eq!(strip_bidi_and_controls(&only, 8), "", "strip only {ch:?}");
+            assert_eq!(sanitize_single_line(&only, 8), "", "single only {ch:?}");
+            assert_eq!(sanitize_single_line_optional(&only, 8), None, "opt only {ch:?}");
+            assert_eq!(sanitize_multiline(&only, 8), "", "multi only {ch:?}");
+        }
+    }
+
+    #[test]
+    fn c0_and_c1_controls_exhaustively_handled() {
+        let controls = ('\u{0000}'..='\u{001F}')
+            .chain(std::iter::once('\u{007F}'))
+            .chain('\u{0080}'..='\u{009F}');
+        let mut count = 0_usize;
+        for ch in controls {
+            count += 1;
+            let wrapped = format!("a{ch}b");
+            assert_eq!(strip_bidi_and_controls(&wrapped, 8), "ab", "strip {ch:?}");
+            let expected_single = if matches!(
+                ch,
+                '\t' | '\n' | '\u{000B}' | '\u{000C}' | '\r' | '\u{0085}'
+            ) {
+                "a b"
+            } else {
+                "ab"
+            };
+            assert_eq!(sanitize_single_line(&wrapped, 8), expected_single, "single {ch:?}");
+            let expected_multi = match ch {
+                '\t' => "a\tb",
+                '\n' | '\r' => "a\nb",
+                _ => "ab",
+            };
+            assert_eq!(sanitize_multiline(&wrapped, 8), expected_multi, "multi {ch:?}");
+        }
+        assert_eq!(count, 65);
     }
 
     #[test]
@@ -125,29 +176,68 @@ mod tests {
         raw.extend(ALL_17_BIDI);
         raw.push_str("\x00\x07\x1b\x7f\r\n\t  c  ");
         assert_eq!(strip_bidi_and_controls(&raw, 64), "  a  b  c  ");
+        assert_eq!(strip_bidi_and_controls("a\u{00A0}b\u{2003}c\u{3000}d", 16), "a\u{00A0}b\u{2003}c\u{3000}d");
         assert_eq!(strip_bidi_and_controls("你好世界", 2), "你好");
+        assert_eq!(strip_bidi_and_controls("你好世界", 4), "你好世界");
+        assert_eq!(strip_bidi_and_controls("🦀é你", 2), "🦀é");
+        assert_eq!(strip_bidi_and_controls("🦀é你", 3), "🦀é你");
+        assert_eq!(strip_bidi_and_controls("\x00\u{200B}🦀", 1), "🦀");
+        assert_eq!(strip_bidi_and_controls("ab", 1), "a");
         assert_eq!(strip_bidi_and_controls("", 8), "");
         assert_eq!(strip_bidi_and_controls("abc", 0), "");
     }
 
     #[test]
-    fn single_line_collapses_whitespace_and_truncates() {
+    fn single_line_whitespace_first_and_collapse() {
         let mut hostile = String::from("  \u{202E}alpha\r\n\t\u{000B}\u{000C}\u{0085}\u{00A0}beta");
         hostile.extend(ALL_17_BIDI);
         hostile.push_str("\x00\x07\x1b\x7fgamma  ");
         assert_eq!(sanitize_single_line(&hostile, 64), "alpha betagamma");
         assert_eq!(sanitize_single_line("a\nb\rc\td\u{000B}e\u{000C}f\u{0085}g", 64), "a b c d e f g");
+        assert_eq!(sanitize_single_line("\u{2003}\u{2028}a\u{2029}\u{3000}b\u{00A0}\t\r\nc\u{200B} \x07 d", 64), "a b c d");
+        assert_eq!(sanitize_single_line("a\x07\u{202E}b", 64), "ab");
+    }
+
+    #[test]
+    fn single_line_truncation_and_boundaries() {
+        assert_eq!(sanitize_single_line("alpha beta", 11), "alpha beta");
+        assert_eq!(sanitize_single_line("alpha beta", 10), "alpha beta");
+        assert_eq!(sanitize_single_line("alpha beta", 9), "alpha be…");
         assert_eq!(sanitize_single_line("alpha beta", 7), "alpha…");
         assert_eq!(sanitize_single_line("alpha beta", 6), "alpha…");
+        assert_eq!(sanitize_single_line("a b", 2), "a…");
+        assert_eq!(sanitize_single_line("ab c", 2), "a…");
+        assert_eq!(sanitize_single_line("a b c", 3), "a…");
         assert_eq!(sanitize_single_line("你好世界测试", 4), "你好世…");
+        assert_eq!(sanitize_single_line("你好世界", 4), "你好世界");
+        assert_eq!(sanitize_single_line("🦀é你", 3), "🦀é你");
+        assert_eq!(sanitize_single_line("🦀é你a", 3), "🦀é…");
+        assert_eq!(sanitize_single_line("🦀", 1), "🦀");
+        assert_eq!(sanitize_single_line("🦀a", 1), "…");
         assert_eq!(sanitize_single_line("abc", 1), "…");
         assert_eq!(sanitize_single_line("a", 1), "a");
+        assert_eq!(sanitize_single_line("a ", 1), "a");
+        assert_eq!(sanitize_single_line("a\u{200B}", 1), "a");
+        assert_eq!(sanitize_single_line("a\u{200B}b", 1), "…");
         assert_eq!(sanitize_single_line("alpha \x07", 5), "alpha");
+        assert_eq!(sanitize_single_line("alpha\u{200B}", 5), "alpha");
         assert_eq!(sanitize_single_line("", 8), "");
         assert_eq!(sanitize_single_line("abc", 0), "");
+    }
+
+    #[test]
+    fn single_line_optional_edge_cases() {
+        assert_eq!(sanitize_single_line_optional("", 8), None);
+        assert_eq!(sanitize_single_line_optional("   \t\r\n\u{0085}\u{00A0}\u{3000}  ", 8), None);
         assert_eq!(sanitize_single_line_optional(" \u{200B}\x07\n ", 8), None);
+        assert_eq!(sanitize_single_line_optional("\u{202E}\u{2066}\u{FEFF}", 8), None);
+        assert_eq!(sanitize_single_line_optional("\x00\x1b\x7f\u{009F}", 8), None);
         assert_eq!(sanitize_single_line_optional("abc", 0), None);
         assert_eq!(sanitize_single_line_optional(" ok ", 8), Some("ok".to_string()));
+        assert_eq!(sanitize_single_line_optional("a\r\nb\tc", 5), Some("a b c".to_string()));
+        assert_eq!(sanitize_single_line_optional("a", 1), Some("a".to_string()));
+        assert_eq!(sanitize_single_line_optional("ab", 1), Some("…".to_string()));
+        assert_eq!(sanitize_single_line_optional("🦀é", 2), Some("🦀é".to_string()));
     }
 
     #[test]
@@ -156,9 +246,21 @@ mod tests {
         raw.extend(ALL_17_BIDI);
         raw.push_str("\x00\x07\x0B\x0C\x1b\x7f\u{0085}!");
         assert_eq!(sanitize_multiline(&raw, 64), "l1\n\tl2\nl3\n\nl4!");
+        assert_eq!(sanitize_multiline("\r\n", 8), "\n");
+        assert_eq!(sanitize_multiline("\r", 8), "\n");
+        assert_eq!(sanitize_multiline("\r\r", 8), "\n\n");
+        assert_eq!(sanitize_multiline("\n\r", 8), "\n\n");
+        assert_eq!(sanitize_multiline("\n\r\n", 8), "\n\n");
+        assert_eq!(sanitize_multiline("a\r", 8), "a\n");
         assert_eq!(sanitize_multiline("a\r\x00\nb", 16), "a\n\nb");
-        assert_eq!(sanitize_multiline("你好\r\n世界", 4), "你好\n世");
+        assert_eq!(sanitize_multiline("a\r\u{200B}\nb", 16), "a\n\nb");
+        assert_eq!(sanitize_multiline("a\r\nb", 3), "a\nb");
         assert_eq!(sanitize_multiline("a\r\nb", 2), "a\n");
+        assert_eq!(sanitize_multiline("\r\nb", 1), "\n");
+        assert_eq!(sanitize_multiline("\x00\u{200B}🦀", 1), "🦀");
+        assert_eq!(sanitize_multiline("你好\r\n世界", 4), "你好\n世");
+        assert_eq!(sanitize_multiline("é\r\n你🦀", 4), "é\n你🦀");
+        assert_eq!(sanitize_multiline("é\r\n你🦀", 3), "é\n你");
         assert_eq!(sanitize_multiline("", 8), "");
         assert_eq!(sanitize_multiline("a\nb", 0), "");
     }

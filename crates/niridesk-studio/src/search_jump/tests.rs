@@ -1,8 +1,54 @@
 //! Unit tests for `search_jump` (fuzzy ranking, full card parity, Home modes, and strict
 //! single-language copy purity across all `zh_CN` / `en_US` catalog entries).
 
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+
 use super::*;
 use niridesk_ipc::{StudioTab, UiLocale};
+use niridesk_sys::NiriKeybind;
+
+fn make_jump_item(
+    title_zh: &str,
+    title_en: &str,
+    tab: StudioTab,
+    action: JumpAction,
+) -> JumpItem {
+    JumpItem {
+        title_zh: title_zh.to_string(),
+        title_en: title_en.to_string(),
+        subtitle_zh: "子标题".to_string(),
+        subtitle_en: "sub".to_string(),
+        badge_zh: "徽章".to_string(),
+        badge_en: "badge".to_string(),
+        keywords: String::new(),
+        tab,
+        action,
+    }
+}
+
+fn with_meta(mut item: JumpItem, sub_zh: &str, sub_en: &str, badge_zh: &str, badge_en: &str, kw: &str) -> JumpItem {
+    item.subtitle_zh = sub_zh.to_string();
+    item.subtitle_en = sub_en.to_string();
+    item.badge_zh = badge_zh.to_string();
+    item.badge_en = badge_en.to_string();
+    item.keywords = kw.to_string();
+    item
+}
+
+fn make_keybind(chord: &str, category: &str, action: &str, title: Option<&str>) -> NiriKeybind {
+    NiriKeybind {
+        chord: chord.to_string(),
+        title: title.map(str::to_string),
+        action: action.to_string(),
+        category: category.to_string(),
+        allow_when_locked: false,
+        repeat: None,
+        cooldown_ms: None,
+        source_file: PathBuf::from("niri/conf/binds/test.kdl"),
+        line: 1,
+    }
+}
 
 #[test]
 fn jump_catalog_scores_wallpapers_display_fit_and_badge_zh() {
@@ -234,4 +280,392 @@ fn jump_catalog_all_entries_pass_strict_single_language_copy() {
             );
         }
     }
+}
+
+#[test]
+fn jump_search_ranking_tiers_subsequence_limit_and_action_boost() {
+    let nav = |id: &'static str| JumpAction::NavigateCard {
+        tab: StudioTab::Appearance,
+        card_id: id,
+    };
+    let catalog = vec![
+        make_jump_item("测试标题", "unrelated", StudioTab::Appearance, nav("exact-zh")),
+        make_jump_item("无关", "alpha", StudioTab::Appearance, nav("exact-en")),
+        with_meta(
+            make_jump_item("无关", "other", StudioTab::Appearance, nav("exact-badge")),
+            "子标题",
+            "sub",
+            "徽章",
+            "alpha",
+            "",
+        ),
+        with_meta(
+            make_jump_item("无关", "other", StudioTab::Appearance, nav("exact-kw")),
+            "子标题",
+            "sub",
+            "徽章",
+            "badge",
+            "alpha",
+        ),
+        make_jump_item("无关", "alphabet", StudioTab::Appearance, nav("prefix-en")),
+        with_meta(
+            make_jump_item("无关", "other", StudioTab::Appearance, nav("exact-sub")),
+            "子标题",
+            "alpha",
+            "徽章",
+            "badge",
+            "",
+        ),
+        make_jump_item("无关", "prealpha", StudioTab::Appearance, nav("contains-en")),
+        make_jump_item("无关", "a_l_p_h_a", StudioTab::Appearance, nav("subseq-en")),
+        make_jump_item(
+            "无关",
+            "alpha",
+            StudioTab::NotificationsKeybinds,
+            JumpAction::InspectKeybind {
+                chord: "Mod+A".to_string(),
+            },
+        ),
+        make_jump_item(
+            "无关",
+            "alpha",
+            StudioTab::Appearance,
+            JumpAction::ApplyThemePreset {
+                preset_id: "preset-a",
+            },
+        ),
+    ];
+
+    assert_eq!(catalog[0].title(UiLocale::ZhCn), "测试标题");
+    assert_eq!(catalog[0].title(UiLocale::EnUs), "unrelated");
+    assert_eq!(catalog[0].subtitle(UiLocale::ZhCn), "子标题");
+    assert_eq!(catalog[0].subtitle(UiLocale::EnUs), "sub");
+    assert_eq!(catalog[0].badge(UiLocale::ZhCn), "徽章");
+    assert_eq!(catalog[0].badge(UiLocale::EnUs), "badge");
+
+    let zh_exact = search_jump_catalog(&catalog, "测试标题", 10);
+    assert_eq!(zh_exact.len(), 1);
+    assert_eq!(zh_exact[0].score, 295);
+
+    let hits = search_jump_catalog(&catalog, "alpha", 20);
+    let score_of = |pred: &dyn Fn(&JumpAction) -> bool| -> i64 {
+        hits.iter()
+            .find(|h| pred(&h.item.action))
+            .map(|h| h.score)
+            .expect("expected matching item")
+    };
+
+    assert_eq!(score_of(&|a| *a == nav("exact-en")), 290);
+    assert_eq!(
+        score_of(&|a| matches!(a, JumpAction::ApplyThemePreset { .. })),
+        290
+    );
+    assert_eq!(score_of(&|a| *a == nav("exact-badge")), 285);
+    assert_eq!(
+        score_of(&|a| matches!(a, JumpAction::InspectKeybind { .. })),
+        265
+    );
+    assert_eq!(score_of(&|a| *a == nav("exact-kw")), 260);
+    assert_eq!(score_of(&|a| *a == nav("prefix-en")), 250);
+    assert_eq!(score_of(&|a| *a == nav("exact-sub")), 240);
+    assert_eq!(score_of(&|a| *a == nav("contains-en")), 210);
+    assert_eq!(score_of(&|a| *a == nav("subseq-en")), 97);
+
+    // Results must be sorted in non-increasing score order and respect `limit`.
+    assert!(hits.windows(2).all(|w| w[0].score >= w[1].score));
+    assert!(search_jump_catalog(&catalog, "alpha", 0).is_empty());
+    assert_eq!(search_jump_catalog(&catalog, "alpha", 3).len(), 3);
+    assert_eq!(search_jump_catalog(&catalog, "alpha", 99).len(), hits.len());
+
+    // Single-character queries must NOT trigger subsequence matching.
+    let single = [make_jump_item("乙丙", "ab", StudioTab::Home, nav("ab"))];
+    assert!(search_jump_catalog(&single, "x", 5).is_empty());
+
+    // Multi-token queries enforce AND semantics and sum best per-token scores plus boost.
+    let multi = [make_jump_item(
+        "甲",
+        "alpha beta",
+        StudioTab::Home,
+        nav("ab-both"),
+    )];
+    let both = search_jump_catalog(&multi, "alpha beta", 5);
+    assert_eq!(both.len(), 1);
+    assert_eq!(both[0].score, 225 + 185 + 25);
+    assert!(search_jump_catalog(&multi, "alpha missing", 5).is_empty());
+}
+
+#[test]
+fn jump_search_cjk_and_ascii_fairness_and_case_folding() {
+    let pair = vec![
+        with_meta(
+            make_jump_item(
+                "网络代理",
+                "other",
+                StudioTab::NetworkRemote,
+                JumpAction::NavigateCard {
+                    tab: StudioTab::NetworkRemote,
+                    card_id: "zh-card",
+                },
+            ),
+            "代理说明",
+            "desc",
+            "网络",
+            "net",
+            "",
+        ),
+        with_meta(
+            make_jump_item(
+                "其他",
+                "proxy",
+                StudioTab::NetworkRemote,
+                JumpAction::NavigateCard {
+                    tab: StudioTab::NetworkRemote,
+                    card_id: "en-card",
+                },
+            ),
+            "说明",
+            "details",
+            "其他",
+            "network",
+            "",
+        ),
+    ];
+
+    let zh_title = search_jump_catalog(&pair, "网络代理", 5);
+    let en_title = search_jump_catalog(&pair, "proxy", 5);
+    assert_eq!(zh_title[0].score, 295);
+    assert_eq!(en_title[0].score, 290);
+    assert!((zh_title[0].score - en_title[0].score).abs() <= 5);
+
+    let zh_badge = search_jump_catalog(&pair, "网络", 5);
+    let en_badge = search_jump_catalog(&pair, "network", 5);
+    assert_eq!(zh_badge[0].score, 285);
+    assert_eq!(en_badge[0].score, 285);
+
+    let zh_sub = search_jump_catalog(&pair, "代理说明", 5);
+    let en_sub = search_jump_catalog(&pair, "details", 5);
+    assert_eq!(zh_sub[0].score, 240);
+    assert_eq!(en_sub[0].score, 240);
+
+    // Real catalog: case-folding consistency, CJK/ASCII top hits, and mixed-script multi-token.
+    let catalog = build_jump_catalog(&[]);
+    let lower = search_jump_catalog(&catalog, "dark", 12);
+    let upper = search_jump_catalog(&catalog, "DARK", 12);
+    let mixed = search_jump_catalog(&catalog, "dArK", 12);
+    assert!(!lower.is_empty());
+    let signature = |res: &[ScoredJumpItem]| {
+        res.iter()
+            .map(|h| (h.item.action.clone(), h.score))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(signature(&lower), signature(&upper));
+    assert_eq!(signature(&lower), signature(&mixed));
+
+    let zh_overview = search_jump_catalog(&catalog, "系统总览", 5);
+    let en_overview = search_jump_catalog(&catalog, "System Overview", 5);
+    assert_eq!(
+        zh_overview[0].item.action,
+        JumpAction::NavigateCard {
+            tab: StudioTab::Home,
+            card_id: "home-overview",
+        }
+    );
+    assert_eq!(zh_overview[0].score, 295);
+    assert_eq!(
+        en_overview[0].item.action,
+        JumpAction::NavigateCard {
+            tab: StudioTab::Home,
+            card_id: "home-overview",
+        }
+    );
+    assert_eq!(en_overview[0].score, 510);
+
+    let cross_script = search_jump_catalog(&catalog, "壁纸 playlist", 5);
+    assert!(cross_script.iter().any(|h| matches!(
+        h.item.action,
+        JumpAction::NavigateCard {
+            tab: StudioTab::Wallpapers,
+            card_id: "wallpapers-playlist",
+        }
+    )));
+}
+
+#[test]
+fn jump_search_handles_empty_whitespace_bidi_zero_width_and_oversized_queries() {
+    assert!(search_jump_catalog(&[], "", 10).is_empty());
+    assert!(search_jump_catalog(&[], "theme", 10).is_empty());
+
+    let catalog = build_jump_catalog(&[]);
+    assert!(search_jump_catalog(&catalog, "", 0).is_empty());
+    assert!(search_jump_catalog(&catalog, "   ", 0).is_empty());
+
+    let full = search_jump_catalog(&catalog, "", usize::MAX);
+    assert_eq!(full.len(), catalog.len());
+
+    for ws in ["", "   ", "\t\n\r  "] {
+        let hits = search_jump_catalog(&catalog, ws, 5);
+        assert_eq!(hits.len(), 5);
+        for (idx, hit) in hits.iter().enumerate() {
+            assert_eq!(hit.score, 1000 - (idx as i64));
+            assert_eq!(hit.item.action, catalog[idx].action);
+        }
+    }
+
+    let ws_flood = " \t ".repeat(1_024);
+    let ws_hits = search_jump_catalog(&catalog, &ws_flood, 5);
+    assert_eq!(ws_hits.len(), 5);
+    assert_eq!(ws_hits[0].score, 1000);
+
+    // Bidi overrides/isolates and zero-width characters must never panic or falsely match.
+    for hostile in [
+        "\u{202E}system\u{202C}",
+        "\u{200E}wallpapers\u{200F}",
+        "\u{2066}theme\u{2069}",
+        "\u{200B}",
+        "\u{FEFF}",
+        "sys\u{200B}tem",
+    ] {
+        assert!(
+            search_jump_catalog(&catalog, hostile, 10).is_empty(),
+            "expected no false match for hostile query {hostile:?}"
+        );
+    }
+
+    let huge_ascii = "x".repeat(8_192);
+    let huge_cjk = "壁纸".repeat(2_048);
+    assert!(search_jump_catalog(&catalog, &huge_ascii, 10).is_empty());
+    assert!(search_jump_catalog(&catalog, &huge_cjk, 10).is_empty());
+
+    let repeated_valid = ["display"; 256].join(" ");
+    let repeated_hits = search_jump_catalog(&catalog, &repeated_valid, 5);
+    assert!(!repeated_hits.is_empty());
+    assert!(repeated_hits.iter().all(|h| h.score > 0));
+}
+
+#[test]
+fn jump_catalog_card_id_anchor_and_preset_uniqueness_invariants() {
+    let catalog = build_jump_catalog(&[]);
+    let mut seen_zh = HashSet::new();
+    let mut seen_en = HashSet::new();
+    let mut counts_by_anchor: HashMap<(&str, &str), usize> = HashMap::new();
+    let mut seen_presets = HashSet::new();
+
+    for item in &catalog {
+        match &item.action {
+            JumpAction::NavigateCard { tab, card_id } => {
+                assert_eq!(*tab, item.tab);
+                let slug = tab.as_slug();
+                assert!(StudioTab::ALL.contains(tab));
+                assert_eq!(StudioTab::from_slug(slug), Some(*tab));
+                assert!(!card_id.is_empty());
+                assert!(!card_id.starts_with('-'));
+                assert!(!card_id.ends_with('-'));
+                assert!(!card_id.contains("--"));
+                assert!(
+                    card_id
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
+                    "invalid card_id format: {card_id}"
+                );
+                assert!(
+                    seen_zh.insert((*tab, *card_id, item.title_zh.as_str())),
+                    "duplicate (tab, card_id, title_zh): {tab:?} / {card_id} / {}",
+                    item.title_zh
+                );
+                assert!(
+                    seen_en.insert((*tab, *card_id, item.title_en.as_str())),
+                    "duplicate (tab, card_id, title_en): {tab:?} / {card_id} / {}",
+                    item.title_en
+                );
+                *counts_by_anchor.entry((slug, *card_id)).or_default() += 1;
+            }
+            JumpAction::ApplyThemePreset { preset_id } => {
+                assert_eq!(item.tab, StudioTab::Appearance);
+                assert!(!preset_id.is_empty());
+                assert!(
+                    seen_presets.insert(*preset_id),
+                    "duplicate preset_id: {preset_id}"
+                );
+            }
+            JumpAction::InspectKeybind { .. } => {
+                panic!("unexpected InspectKeybind entry when building catalog with empty keybinds");
+            }
+        }
+    }
+
+    assert_eq!(seen_presets.len(), niridesk_design::all_presets().len());
+    for ((slug, card_id), count) in counts_by_anchor {
+        let expected = match (slug, card_id) {
+            ("home", "home-overview") | ("packages-security", "pkg-browser") => 2,
+            _ => 1,
+        };
+        assert_eq!(
+            count, expected,
+            "unexpected occurrence count for anchor ({slug}, {card_id})"
+        );
+    }
+}
+
+#[test]
+fn jump_catalog_keybind_entries_are_indexed_with_inspect_action_and_purity() {
+    let base = build_jump_catalog(&[]);
+    let keybinds = vec![
+        make_keybind("Mod+Q", "windows", "close-window", None),
+        make_keybind("Mod+F", "windows", "fullscreen-window", None),
+        make_keybind(
+            "XF86AudioMute",
+            "media-system",
+            "spawn wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle",
+            None,
+        ),
+    ];
+    let with_kb = build_jump_catalog(&keybinds);
+    assert_eq!(with_kb.len(), base.len() + keybinds.len());
+
+    let kb_items: Vec<&JumpItem> = with_kb
+        .iter()
+        .filter(|item| matches!(item.action, JumpAction::InspectKeybind { .. }))
+        .collect();
+    assert_eq!(kb_items.len(), keybinds.len());
+
+    for (item, kb) in kb_items.iter().zip(keybinds.iter()) {
+        assert_eq!(item.tab, StudioTab::NotificationsKeybinds);
+        assert_eq!(
+            item.action,
+            JumpAction::InspectKeybind {
+                chord: kb.chord.clone()
+            }
+        );
+        for loc in UiLocale::ALL {
+            assert_eq!(
+                niridesk_design::validate_single_language_copy(loc, item.title(loc)),
+                Ok(()),
+                "keybind title violation ({loc}): {:?}",
+                item.title(loc)
+            );
+            assert_eq!(
+                niridesk_design::validate_single_language_copy(loc, item.subtitle(loc)),
+                Ok(()),
+                "keybind subtitle violation ({loc}): {:?}",
+                item.subtitle(loc)
+            );
+            assert_eq!(
+                niridesk_design::validate_single_language_copy(loc, item.badge(loc)),
+                Ok(()),
+                "keybind badge violation ({loc}): {:?}",
+                item.badge(loc)
+            );
+        }
+    }
+
+    let chord_hits = search_jump_catalog(&with_kb, "Mod+Q", 10);
+    assert!(chord_hits.iter().any(|h| matches!(
+        &h.item.action,
+        JumpAction::InspectKeybind { chord } if chord == "Mod+Q"
+    )));
+    let action_hits = search_jump_catalog(&with_kb, "close-window", 10);
+    assert!(action_hits.iter().any(|h| matches!(
+        &h.item.action,
+        JumpAction::InspectKeybind { chord } if chord == "Mod+Q"
+    )));
 }

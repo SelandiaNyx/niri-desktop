@@ -1,25 +1,18 @@
 //! Canonical Unicode Bidi and invisible format character predicate for `niridesk-rgb`.
 //!
-//! - **What this file owns**: [`is_bidi_or_invisible_format`], the single source of truth for
-//!   the canonical 17-scalar Trojan Source / UI-spoofing blocklist used by sysfs metadata reads,
-//!   HID ioctl strings, and CLI error/output sanitizers.
+//! - **What this file owns**: [`is_bidi_or_invisible_format`], the crate-wide wrapper delegating
+//!   to `niridesk_design::tokens::is_bidi_format_char` for the canonical 17-scalar Trojan Source /
+//!   UI-spoofing blocklist used by sysfs metadata reads, HID ioctl strings, and CLI error/output
+//!   sanitizers.
 //! - **Does NOT own**: ANSI CSI stripping, whitespace collapsing, length capping, or I/O.
-//! - **Safety boundaries**: Pure `const fn`, allocation-free, panic-free, zero external deps.
+//! - **Safety boundaries**: Pure `const fn`, allocation-free, panic-free.
 
 /// Return `true` for the canonical 17 invisible Unicode format/Bidi override or isolate
 /// scalars (`U+061C`, `U+200B..=U+200F`, `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`,
 /// `U+FEFF`) that can spoof device names, diagnostics, or terminal output.
 #[must_use]
 pub const fn is_bidi_or_invisible_format(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
+    niridesk_design::tokens::is_bidi_format_char(ch)
 }
 
 /// All 17 canonical Bidi/invisible format scalars in ascending codepoint order for unit tests.

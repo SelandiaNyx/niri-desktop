@@ -13,7 +13,7 @@ use crate::i18n::{IntoUiLocale, UiLocale};
 
 /// Return `true` if `c` is one of the canonical 17 invisible Unicode Bidi/format characters
 /// (`U+061C`, `U+200B..=U+200F`, `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`, `U+FEFF`).
-pub(crate) fn is_bidi_format_char(c: char) -> bool {
+pub const fn is_bidi_format_char(c: char) -> bool {
     matches!(
         c,
         '\u{061C}'

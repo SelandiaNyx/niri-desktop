@@ -1,12 +1,13 @@
 //! Shared canonical Unicode Bidi / invisible format predicate for `niridesk-stage`.
 //!
 //! # Responsibilities
-//! - Provides the single crate-wide [`is_bidi_or_invisible_format`] predicate matching the
-//!   canonical 17 Unicode Bidi, zero-width, word-joiner, and BOM format code points.
+//! - Provides the single crate-wide [`is_bidi_or_invisible_format`] wrapper delegating to
+//!   `niridesk_design::tokens::is_bidi_format_char` for the canonical 17 Unicode Bidi,
+//!   zero-width, word-joiner, and BOM format code points.
 //!
 //! # Non-Responsibilities
-//! - Zero external dependencies, zero heap allocations, zero GTK/GDK/Cairo/Pango/MPV/`tokio`/
-//!   `niridesk-sys` coupling, zero `unsafe`.
+//! - Zero heap allocations, zero GTK/GDK/Cairo/Pango/MPV/`tokio`/`niridesk-sys` coupling, zero
+//!   `unsafe`.
 //! - Callers retain their own domain-specific whitespace-folding, trimming, and length-capping
 //!   wrappers around this predicate.
 
@@ -14,15 +15,7 @@
 /// that can spoof visual text order (Trojan Source / RLO-style injection).
 #[inline]
 pub(crate) const fn is_bidi_or_invisible_format(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
+    niridesk_design::tokens::is_bidi_format_char(ch)
 }
 
 #[cfg(test)]

@@ -250,14 +250,13 @@ fn run_self_test() -> Result<(), String> {
         .map_err(|e| format!("failed to create tokio runtime: {e}"))?;
 
     rt.block_on(async {
-        let sock = env::temp_dir().join(format!(
-            "niridesk-wallpaperd-selftest-{}.sock",
-            std::process::id()
-        ));
-        let harness = HeadlessDaemonHarness::start(sock.clone())
-            .await
-            .map_err(|e| format!("headless IPC start failed: {e}"))?;
-        let client = WallpaperdClient::new(&sock);
+        let (sock_dir, _) = create_private_selftest_png_path()?;
+        let sock = sock_dir.join("selftest.sock");
+        let res = async {
+            let harness = HeadlessDaemonHarness::start(sock.clone())
+                .await
+                .map_err(|e| format!("headless IPC start failed: {e}"))?;
+            let client = WallpaperdClient::new(&sock);
 
         let (pid, _) = client
             .ping()
@@ -357,12 +356,16 @@ fn run_self_test() -> Result<(), String> {
             return Err(format!("expected exact VideoEof event, got {eof_ev:?}"));
         }
 
-        client
-            .shutdown()
-            .await
-            .map_err(|e| format!("IPC Shutdown failed: {e}"))?;
-        harness.stop().await;
-        Ok::<(), String>(())
+            client
+                .shutdown()
+                .await
+                .map_err(|e| format!("IPC Shutdown failed: {e}"))?;
+            harness.stop().await;
+            Ok::<(), String>(())
+        }
+        .await;
+        let _ = std::fs::remove_dir_all(&sock_dir);
+        res
     })?;
 
     println!(
