@@ -20,12 +20,14 @@ pub(in crate::domains::notifications_keybinds::keybinds_matrix) const KEYBIND_ER
 /// Sanitize untrusted backend parse/reload/validation error strings before rendering them in
 /// single-line or wrapped GTK status labels and toasts.
 ///
-/// Ordering matters: `\r`, `\n`, `\t`, and non-control Unicode whitespace are collapsed into a
-/// single ASCII space **before** `char::is_control()` drops remaining C0/C1 control characters
-/// (otherwise newlines/tabs would vanish and glue adjacent tokens together). Invisible/Bidi format
-/// controls (`U+061C`, `U+200B..=U+200F`, `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`,
-/// `U+FEFF`) are stripped as well, and any trailing space immediately preceding `'…'` is trimmed
-/// on truncation.
+/// Ordering matters: `\r`, `\n`, `\t`, and non-control Unicode whitespace (`!is_control() &&
+/// is_whitespace()`) are collapsed into a single ASCII space **before** `char::is_control()` drops
+/// remaining C0/C1 control characters (so line breaks and tabs separate tokens instead of gluing
+/// them together). Control-whitespace characters VT (`\x0B`), FF (`\x0C`), and NEL (`\u{0085}`)
+/// satisfy `is_control()` and are therefore **stripped** rather than collapsed to `' '` (unlike
+/// `niridesk_sys::text_sanitize::sanitize_single_line`). Invisible/Bidi format controls (`U+061C`,
+/// `U+200B..=U+200F`, `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`, `U+FEFF`) are stripped as
+/// well, and any trailing space immediately preceding `'…'` is trimmed on truncation.
 pub(in crate::domains::notifications_keybinds::keybinds_matrix) fn sanitize_keybind_display_text(raw: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
@@ -67,40 +69,44 @@ pub(in crate::domains::notifications_keybinds::keybinds_matrix) fn sanitize_keyb
     truncated
 }
 
-/// Format post-save parse/reload warnings with sanitized backend details, or `None` if clean.
+/// Format post-save parse/reload warnings with sanitized backend details, or `None` if neither
+/// warning was reported. Empty or invisible-only detail strings omit their dangling label segment
+/// while keeping the base warning when at least one warning `Option` is `Some`.
 pub(in crate::domains::notifications_keybinds::keybinds_matrix) fn format_save_warnings_message(
     parse_err: Option<&str>,
     reload_err: Option<&str>,
     loc: UiLocale,
 ) -> Option<String> {
+    if parse_err.is_none() && reload_err.is_none() {
+        return None;
+    }
     let mut warns = Vec::new();
     if let Some(e) = parse_err {
-        warns.push(format!(
-            "{}{}",
-            tr(loc, "解析：", "parse: "),
-            sanitize_keybind_display_text(e, KEYBIND_ERROR_MAX_CHARS)
-        ));
+        let safe = sanitize_keybind_display_text(e, KEYBIND_ERROR_MAX_CHARS);
+        if !safe.is_empty() {
+            warns.push(format!("{}{safe}", tr(loc, "解析：", "parse: ")));
+        }
     }
     if let Some(e) = reload_err {
-        warns.push(format!(
-            "{}{}",
-            tr(loc, "重载：", "reload: "),
-            sanitize_keybind_display_text(e, KEYBIND_ERROR_MAX_CHARS)
-        ));
-    }
-    if warns.is_empty() {
-        return None;
+        let safe = sanitize_keybind_display_text(e, KEYBIND_ERROR_MAX_CHARS);
+        if !safe.is_empty() {
+            warns.push(format!("{}{safe}", tr(loc, "重载：", "reload: ")));
+        }
     }
     let base = tr(
         loc,
         "已保存 custom-binds.kdl，但重载或解析出现异常",
         "Saved custom-binds.kdl, but reload or re-parse failed",
     );
+    if warns.is_empty() {
+        return Some(base.to_string());
+    }
     let sep = tr(loc, "；", "; ");
     Some(format!("{base} ({})", warns.join(sep)))
 }
 
-/// Format a failed validation/save error message with sanitized backend details.
+/// Format a failed validation/save error message, omitting the detail suffix when sanitized text
+/// is empty.
 pub(super) fn format_save_error_message(err: &str, loc: UiLocale) -> String {
     let base = tr(
         loc,
@@ -108,5 +114,9 @@ pub(super) fn format_save_error_message(err: &str, loc: UiLocale) -> String {
         "Niri config validation failed; custom-binds.kdl left unchanged.",
     );
     let safe_err = sanitize_keybind_display_text(err, KEYBIND_ERROR_MAX_CHARS);
-    format!("{base} ({safe_err})")
+    if safe_err.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base} ({safe_err})")
+    }
 }

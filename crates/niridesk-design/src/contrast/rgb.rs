@@ -23,7 +23,8 @@ impl Rgb {
     /// Parse `#RRGGBB` or `RRGGBB`.
     pub fn from_hex(hex: &str) -> Result<Self, ColorParseError> {
         let raw = hex.trim().strip_prefix('#').unwrap_or(hex.trim());
-        if raw.len() != 6 || !raw.is_ascii() {
+        // Require ASCII hex digits up front: `u8::from_str_radix` accepts a leading `+` (e.g. `"+1+2+3"`).
+        if raw.len() != 6 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(ColorParseError::InvalidHex(hex.to_string()));
         }
         let r = u8::from_str_radix(&raw[0..2], 16)

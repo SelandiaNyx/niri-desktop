@@ -40,7 +40,7 @@ pub(super) fn clamp_slider_pct(raw: f64, min: f64, max: f64, fallback: f64) -> f
     if raw.is_finite() {
         raw.round().clamp(lo, hi)
     } else if fallback.is_finite() {
-        fallback.clamp(lo, hi)
+        fallback.round().clamp(lo, hi)
     } else {
         lo
     }

@@ -5,6 +5,24 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Wave 39 Batch I118: **40 Permanent Gates Milestone** (`check-rust-guards-security2.sh`), 8 Real Prod Bug Fixes (incl. Rule 1 Homogeneous+SMT CPU Labels & `Rgb::from_hex`), Omni-Ray v26 (`damm`/`isbn`/`ean`) & 14 Smallest Test Suites (`2,412` `.rs` / `3,488` Tests!)
+- **37th–40th permanent regression gates (NEW `tools/lib/check-rust-guards-security2.sh`, `413` LoC, wired in `check.sh`, `x01`)**:
+  - Gate 37 (`SYMBOL_EXPORT_ATTR`), Gate 38 (`EXTERN_SYSTEM_ABI`), Gate 39 (`MANUALLY_DROP`), and Gate 40 (`WORLD_WRITABLE_PERM`, covering `0o777/666/757/776/667/767/775` with non-consuming right-hand read-mask and `omniray_dev/core_tools.rs` umask calculator exemptions). Synthetic TP/FP `38/38` / `0` FP; **22** shell scripts (`tools/lib/` **12** modules) `shellcheck` 0w.
+- **8 real prod bug fixes (`x02..x09`)**:
+  - `niridesk-design/src/contrast/rgb.rs`: `Rgb::from_hex` now checks `raw.bytes().all(|b| b.is_ascii_hexdigit())` (rejecting `"+1+2+3"`/`"#+f+f+f"`).
+  - `niridesk-studio` `gaming_affinity/`: gated `P-Cores`/`E-Cores`/`P+HT` labels on `topo.is_hybrid` (Rule 1 fix: homogeneous+SMT CPUs report `"Physical"`/`"物理核"`!) + `normalize_cpu_binding` sorts/dedups `all_online_ids` before comparing.
+  - `appearance/sync_hooks.rs` & `themes_presets/mod.rs`: floor displayed WCAG tenths (`4.49 -> 4.4:1`, `6.99 -> 6.9:1`, never mislabeling `"Low Contrast 4.5:1"` or `"WCAG AA 7.0:1"`; updated `appearance/tests.rs`) and round non-finite `clamp_slider_pct` fallback.
+  - `repo_upgrade/inventory_card/helpers.rs`: `RefreshGuardState::finish_check` uses `check_busy.replace(false)` so duplicate calls return `false`; clean separator-free preview formatting on `max_items == 0` / `item_max_chars == 0` / control-only entries.
+  - `keybinds_matrix/card/sanitize.rs`: omit empty `"(解析：)"` / `"(parse: )"` / `" ()"` segments while keeping base warnings visible.
+  - `disks_mounts/cleaner_card.rs` & `wallpapers/gallery/tile_widget.rs`: English `"1 file"` singular; aligned `EnUs` `WallpaperFitMode::Center` copy (`"Active: Center (downscales oversized)"`).
+  - `home_dashboard/quick_tiles/controls_card/toggle_tiles.rs`: send clamped `2500..=6500` kelvin over IPC; log `PerfTransitionOutcome` fields, guard `outcome.mode != target`, and surface honest fallback toast copy.
+  - `ai_drawer/widgets_and_wire/`: expose `pub(super) sanitize_session_title` with exact doc comment; treat canonical 17 Bidi/invisible-only prompts as empty in `resolve_effective_prompt` so diagnostic fallback triggers cleanly.
+- **Omni-Ray Offline Toolkit v26 (`x10..x11`)**:
+  - Added `checkdigit_tools.rs` / `tests_v26.rs` (`damm` [non-echoing 10×10 antisymmetric quasigroup check-digit], `isbn` [bidirectional ISBN-10 <-> ISBN-13], `ean` [non-echoing GS1 EAN-8/UPC-A/EAN-13/GTIN-14]) and `query_engine/tests_v26.rs`.
+- **14 smallest `tests.rs` expansions (`x12..x18`, +133 tests total!)**: Expanded across `niridesk-design`, `niridesk-wayland`, `niridesk-sys`, `niridesk-shell`, and `niridesk-studio`.
+- **Doc sync**: Synced `README.md`, `docs/{ARCHITECTURE,FILE_MAP,MAINTENANCE,ROADMAP}.md`, `VALIDATION.md`, `HANDOVER.md`, and `CHANGELOG.md` for **40 permanent gates**, **22 shell scripts**, and Omni-Ray v26.
+- **Verified**: `cargo build --release --bins --offline`, `cargo clippy --workspace --all-targets --offline -- -D warnings` (0w), `./check.sh --config && ./check.sh --tests` exit 0 (**40 permanent gates green**, `10 docs, 0 broken links, 0 stale .rs refs`, `2,412` `.rs` / `1,962` prod / max `797` / max prod `500` / `345` `unsafe` 0 missing / `1,902` strict prod 0 unwrap/expect / `1,905` prod `5` Bidi files 0 incomplete / **`SUITES=39 / 3,488 passed / 0 failed / 0 ignored`** / 8/8 `--self-test` green, `widgets=23,062`, `zh/en=11,711`, `fast_init_ms=6`). Isolated 240 Hz `GSK_RENDERER=cairo` Chaos Monkey **`ACTUAL_MRC=0`** (`ops=1427`, `duration=6379ms`, `p50=176 us`, `p95=6,003 us`, `p99=12,534 us`, `max=20,964 us`, `Stage 1 p99=13,224 us`, `Stage 5 max=7,365 us`, **`rss_delta_kib=1,500`**, **`fd_delta=0`**, `gtk_warnings=[]`, `SHELL_STDERR_BYTES=0`, `NIRI_WARN_COUNT=0`).
+
 ### Wave 38 Batch I117: 33rd–36th Permanent Security Gates (`LIBC_PROC_INTERCEPT`, `UNSAFE_TRAIT`, `EXPOSED_PROVENANCE`, `PANIC_SET_HOOK`), 11 Real Prod Bug Fixes, Omni-Ray v25 (`siphash`/`bcd`/`luhn`) & 10 Smallest Test Suites (`2,409` `.rs` / `3,355` Tests!)
 - **33rd–36th permanent regression gates (`tools/lib/check-rust-guards-security.sh`, `431` LoC, `w01`)**:
   - Gate 33 (`LIBC_PROC_INTERCEPT`), Gate 34 (`UNSAFE_TRAIT`), Gate 35 (`EXPOSED_PROVENANCE`), and Gate 36 (`PANIC_SET_HOOK`). Synthetic TP/FP verified (`0` FP, `0` live hits across `1,904` prod files); `21` scripts `shellcheck` 0w.

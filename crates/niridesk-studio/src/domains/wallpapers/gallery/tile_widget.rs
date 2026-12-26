@@ -129,6 +129,9 @@ pub(super) fn format_inspector_fit_hint(
                 fit_mode_label(m, loc)
             ),
             WallpaperFitMode::Contain => format!("Active: {} (zero crop)", fit_mode_label(m, loc)),
+            WallpaperFitMode::Center => {
+                format!("Active: {} (downscales oversized)", fit_mode_label(m, loc))
+            }
             _ => format!("Active: {}", fit_mode_label(m, loc)),
         },
     }

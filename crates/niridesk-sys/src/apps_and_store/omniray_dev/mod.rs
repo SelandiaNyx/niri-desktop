@@ -30,7 +30,10 @@
 //!       (`fletcher`), IEEE-754 binary16 inspector (`ieee16`), & signed Q16.16 fixed-point (`q16`),
 //!       simultaneous CRC-8 digests (`crc8`), reflected binary Gray code (`gray`), & canonical
 //!       xxHash32 + Murmur3-x86-32 digests (`xxh32`), SipHash-2-4/1-3 (`siphash`), packed 8421 BCD
-//!       (`bcd`), & ISO/IEC 7812 Luhn validator/check-digit calculator (`luhn`).
+//!       (`bcd`), & ISO/IEC 7812 Luhn validator/check-digit calculator (`luhn`), canonical Damm
+//!       quasigroup check-digit validator/generator (`damm`), ISBN-10 / ISBN-13 validator &
+//!       bidirectional converter (`isbn`), & GS1 EAN-8 / UPC-A / EAN-13 / GTIN-14 validator &
+//!       check-digit calculator (`ean`).
 //! - **Explicitly does NOT own**: Math/unit/timestamp evaluation (`omniray_eval/`), CSS color
 //!   parsing (`omniray_colors.rs`), or GTK4 launcher rendering (`niridesk-shell`).
 //! - **Safety & anti-hijack invariants**:
@@ -46,7 +49,7 @@
 //!     `"contrast"`, `"subnet"`, `"puny"`, `"uuid5"`, `"b58"`, `"comb"`, `"ip6"`, `"b85"`, `"ham"`,
 //!     `"cidr6"`, `"ulid"`, `"fnv"`, `"crc16"`, `"endian"`, `"b64u"`, `"varint"`, `"ipint"`,
 //!     `"adler"`, `"ieee64"`, `"mask6"`, `"fletcher"`, `"ieee16"`, `"q16"`, `"crc8"`, `"gray"`,
-//!     `"xxh32"`, `"siphash"`, `"bcd"`, `"luhn"`)
+//!     `"xxh32"`, `"siphash"`, `"bcd"`, `"luhn"`, `"damm"`, `"isbn"`, `"ean"`)
 //!     never hijack desktop app search.
 //!   - Bounded input sizes (`MAX_DEV_INPUT_BYTES = 4096`) and strict non-panicking parsing.
 
@@ -159,6 +162,9 @@ pub fn try_eval_dev_tool(trimmed: &str) -> Option<OmniEvalResult> {
             "siphash" => return sysadmin_tools::eval_siphash(arg),
             "bcd" => return sysadmin_tools::eval_bcd(arg.trim()),
             "luhn" => return sysadmin_tools::eval_luhn(arg.trim()),
+            "damm" => return sysadmin_tools::eval_damm(arg.trim()),
+            "isbn" => return sysadmin_tools::eval_isbn(arg.trim()),
+            "ean" => return sysadmin_tools::eval_ean(arg.trim()),
             _ => {}
         }
     }

@@ -3,21 +3,29 @@
 //! ## What This Module Owns
 //! - Pure tests for `reply_cache::record_reply_duration` (overwrite-in-place, oldest-id eviction
 //!   with sparse/negative/extreme IDs, reverse-order insertion, zero/max durations, and capacity).
-//! - Pure tests for `prompt_input::resolve_effective_prompt` (whitespace trimming, hardware-over-
-//!   system diagnostic precedence, full flag matrix, Unicode whitespace, and monolingual
-//!   `zh_CN`/`en_US` fallback copy).
+//! - Pure tests for `prompt_input::resolve_effective_prompt` (whitespace/control/Bidi emptiness
+//!   checks, hardware-over-system diagnostic precedence, full flag matrix, Unicode whitespace, and
+//!   monolingual `zh_CN`/`en_US` fallback copy).
+//! - Pure tests for `header_and_sessions::sanitize_session_title` (collapsing `\r`/`\n`/`\t` and
+//!   non-control Unicode whitespace vs stripping `\x0B`/`\x0C`/`\u{0085}`, other controls, and the
+//!   canonical 17 Bidi/invisible format characters).
 //!
 //! ## What This Module Does NOT Own
 //! - GTK widget rendering or compositor lifecycle tests (`super::super::lifecycle_tests`).
-//! - `header_and_sessions::sanitize_session_title` (currently private to sibling module; cannot
-//!   be imported without changing production visibility).
 
 use std::collections::HashMap;
 
 use niridesk_ipc::UiLocale;
 
+use super::header_and_sessions::sanitize_session_title;
 use super::prompt_input::resolve_effective_prompt;
 use super::reply_cache::{MAX_REPLY_DURATIONS_CACHE, record_reply_duration};
+
+const ALL_17_BIDI: [char; 17] = [
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
+    '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}',
+    '\u{2068}', '\u{2069}', '\u{FEFF}',
+];
 
 type DurationMap = HashMap<i64, u64>;
 
@@ -118,13 +126,65 @@ fn resolve_effective_prompt_full_flag_matrix_matches_expected_emptiness() {
 }
 
 #[test]
-fn resolve_effective_prompt_documents_zwsp_not_trimmed_by_str_trim() {
-    // Current behavior (prod note at prompt_input.rs:105): `str::trim()` only checks Unicode
-    // `White_Space`, so a lone U+200B bypasses the empty-prompt diagnostic fallback.
+fn resolve_effective_prompt_treats_bidi_invisible_and_controls_as_empty() {
+    for ch in ALL_17_BIDI {
+        let only = ch.to_string();
+        assert_eq!(
+            resolve_effective_prompt(&only, true, true, UiLocale::EnUs),
+            "Analyze the attached sanitized hardware and system diagnostic report and suggest fixes or optimizations.",
+            "hw fallback failed for {ch:?}"
+        );
+        assert_eq!(
+            resolve_effective_prompt(&only, true, false, UiLocale::ZhCn),
+            "请分析当前系统与桌面运行状态并给出优化建议。",
+            "sys fallback failed for {ch:?}"
+        );
+        assert_eq!(
+            resolve_effective_prompt(&only, false, false, UiLocale::EnUs),
+            "",
+            "empty guard failed for {ch:?}"
+        );
+    }
     assert_eq!(
-        resolve_effective_prompt("\u{200B}", true, true, UiLocale::EnUs),
-        "\u{200B}"
+        resolve_effective_prompt(" \u{200B}\x00\x0B\x0C\u{0085}\u{FEFF}\t\n ", true, false, UiLocale::EnUs),
+        "Analyze the current desktop and hardware status and suggest optimizations."
     );
+    assert_eq!(
+        resolve_effective_prompt(" \u{200B}\x07\u{202E} ", false, false, UiLocale::ZhCn),
+        ""
+    );
+    // Visible text containing internal format chars is still forwarded unchanged after trim.
+    assert_eq!(
+        resolve_effective_prompt("  a\u{200B}b  ", true, true, UiLocale::EnUs),
+        "a\u{200B}b"
+    );
+}
+
+#[test]
+fn sanitize_session_title_collapses_expected_ws_and_strips_other_controls_and_bidi() {
+    // `\r`, `\n`, `\t` and non-control Unicode whitespace collapse to a single ASCII space.
+    assert_eq!(
+        sanitize_session_title("  alpha\r\n\tbeta\u{00A0}\u{3000}gamma  "),
+        "alpha beta gamma"
+    );
+    // `\x0B`, `\x0C`, and `\u{0085}` are stripped as controls without inserting spaces.
+    assert_eq!(
+        sanitize_session_title("a\x0Bb\x0Cc\u{0085}d\x00e\x1Bf\x7Fg"),
+        "abcdefg"
+    );
+    // Leading/trailing whitespace, controls, and Bidi formatters never emit edge spaces.
+    let mut hostile = String::from("\r\n\t\u{00A0}\x0B\u{0085}");
+    hostile.extend(ALL_17_BIDI);
+    hostile.push_str("  hello");
+    hostile.extend(ALL_17_BIDI);
+    hostile.push_str("\x0C\u{0085}\tworld\x0B\r\n ");
+    assert_eq!(sanitize_session_title(&hostile), "hello world");
+    // Inputs with only whitespace, controls, and canonical 17 Bidi chars become empty.
+    let mut empty_like = String::from(" \r\n\t\x0B\x0C\u{0085}\u{00A0}\u{3000}\x00\x7F");
+    empty_like.extend(ALL_17_BIDI);
+    assert_eq!(sanitize_session_title(&empty_like), "");
+    // Bidi between two spaces does not double-space or leave artifacts.
+    assert_eq!(sanitize_session_title("foo \u{202E} bar"), "foo bar");
 }
 
 #[test]

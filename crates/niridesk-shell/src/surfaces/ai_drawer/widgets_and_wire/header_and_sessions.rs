@@ -169,9 +169,13 @@ pub(in super::super) fn build_header_row(
     }
 }
 
-/// Sanitize persisted/external conversation titles for single-line dropdown display, collapsing
-/// whitespace *before* stripping remaining controls and the canonical 17 Bidi/BOM/ZWSP formatters.
-fn sanitize_session_title(raw: &str) -> String {
+/// Sanitize persisted/external conversation titles for single-line dropdown display.
+///
+/// Strips the canonical 17 Bidi/BOM/ZWSP format characters first, collapses `\r`, `\n`, `\t`,
+/// and non-control Unicode whitespace (`!ch.is_control() && ch.is_whitespace()`) into a single
+/// ASCII space between visible tokens (trimming leading/trailing runs), and strips remaining
+/// control characters (including `\x0B`, `\x0C`, and `\u{0085}`) without inserting spaces.
+pub(super) fn sanitize_session_title(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut pending_space = false;
     for ch in raw.chars() {

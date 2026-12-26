@@ -66,10 +66,11 @@ impl RefreshGuardState {
         Some(self.bump_gen())
     }
 
-    /// Always releases `check_busy` and returns `true` iff `expected_gen` is still current.
+    /// Always releases `check_busy` and returns `true` iff a check was active and
+    /// `expected_gen` is still current.
     pub(super) fn finish_check(&self, expected_gen: u64) -> bool {
-        self.check_busy.set(false);
-        self.refresh_gen.get() == expected_gen
+        let was_busy = self.check_busy.replace(false);
+        was_busy && self.refresh_gen.get() == expected_gen
     }
 }
 
@@ -86,14 +87,26 @@ pub(super) fn format_orphan_preview(
     max_items: usize,
     item_max_chars: usize,
 ) -> String {
+    if orphans.is_empty() {
+        return String::new();
+    }
+    if max_items == 0 || item_max_chars == 0 {
+        return format!("(+{})", orphans.len());
+    }
     let preview_items: Vec<String> = orphans
         .iter()
         .take(max_items)
         .map(|item| sanitize_display_text(item, item_max_chars))
+        .filter(|item| !item.is_empty())
         .collect();
     let mut preview = preview_items.join(", ");
     if orphans.len() > max_items {
-        preview.push_str(&format!(" … (+{})", orphans.len() - max_items));
+        let extra = orphans.len() - max_items;
+        if preview.is_empty() {
+            preview.push_str(&format!("(+{extra})"));
+        } else {
+            preview.push_str(&format!(" … (+{extra})"));
+        }
     }
     preview
 }
@@ -103,15 +116,26 @@ pub(super) fn format_pending_updates_text(
     max_items: usize,
     item_max_chars: usize,
 ) -> String {
+    if updates.is_empty() {
+        return String::new();
+    }
+    if max_items == 0 || item_max_chars == 0 {
+        return format!("... (+{})", updates.len());
+    }
     let shown: Vec<String> = updates
         .iter()
         .take(max_items)
         .map(|line| sanitize_display_text(line, item_max_chars))
+        .filter(|line| !line.is_empty())
         .collect();
     let mut text = shown.join("\n");
     if updates.len() > max_items {
         let extra = updates.len() - max_items;
-        text.push_str(&format!("\n... (+{extra})"));
+        if text.is_empty() {
+            text.push_str(&format!("... (+{extra})"));
+        } else {
+            text.push_str(&format!("\n... (+{extra})"));
+        }
     }
     text
 }

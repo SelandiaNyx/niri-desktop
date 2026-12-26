@@ -52,7 +52,7 @@ fn from_hex_const_hex_and_formatting_roundtrip() {
     assert_eq!(PARSED_HASH.to_string(), "#39c5bb");
     assert_eq!(PARSED_HASH.to_rgb_csv(), "57,197,187");
 
-    // Malformed, shorthand, alpha-bearing, duplicate-hash, and non-ASCII 6-byte inputs fail cleanly.
+    // Malformed, signed, shorthand, alpha-bearing, duplicate-hash, and non-ASCII 6-byte inputs fail cleanly.
     for bad in [
         "",
         "   ",
@@ -65,6 +65,10 @@ fn from_hex_const_hex_and_formatting_roundtrip() {
         "##112233",
         "#11223g",
         "zz0000",
+        "+1+2+3",
+        "#+f+f+f",
+        "+11223",
+        "-1-2-3",
         "ééé", // 6 UTF-8 bytes, 3 non-ASCII chars
     ] {
         let err = Rgb::from_hex(bad).expect_err("expected InvalidHex");

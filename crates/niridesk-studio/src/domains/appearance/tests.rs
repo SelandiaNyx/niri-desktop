@@ -182,7 +182,7 @@ fn format_wcag_contrast_badge_thresholds_and_nan_fallback() {
     );
     assert_eq!(
         format_wcag_contrast_badge(6.99, UiLocale::EnUs),
-        "WCAG AA 7.0:1"
+        "WCAG AA 6.9:1"
     );
     assert_eq!(
         format_wcag_contrast_badge(4.5, UiLocale::ZhCn),
@@ -190,7 +190,7 @@ fn format_wcag_contrast_badge_thresholds_and_nan_fallback() {
     );
     assert_eq!(
         format_wcag_contrast_badge(4.49, UiLocale::ZhCn),
-        "对比度偏低 4.5:1"
+        "对比度偏低 4.4:1"
     );
     assert!(
         format_wcag_contrast_badge(f64::NAN, UiLocale::EnUs).starts_with("Low Contrast ")

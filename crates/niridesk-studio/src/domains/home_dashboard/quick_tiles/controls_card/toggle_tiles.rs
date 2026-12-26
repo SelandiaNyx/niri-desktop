@@ -145,7 +145,7 @@ pub(super) fn wire_night_light_tile(
                         &sock,
                         DaemonRequest::SetNightLight {
                             enabled: snap.enabled,
-                            kelvin: Some(u32::from(snap.kelvin)),
+                            kelvin: Some(u32::from(snap.kelvin.clamp(2500, 6500))),
                         },
                     ),
                 )
@@ -262,12 +262,38 @@ pub(super) fn wire_performance_tile(
                 .await
                 .is_ok_and(|r| r.is_ok());
                 if !ipc_ok {
-                    let _outcome = orch.lock().await.apply_mode(target, false).await;
+                    // `PerfOrchestrator::apply_mode` returns an infallible `PerfTransitionOutcome`
+                    // (PPD/PipeWire/VRR errors degrade internally without returning `Err`), so
+                    // inspect `outcome.mode` and surface `daemon_fallback` instead of claiming a
+                    // clean daemon switch.
+                    let outcome = orch.lock().await.apply_mode(target, false).await;
+                    tracing::debug!(
+                        requested = target.as_slug(),
+                        applied = outcome.mode.as_slug(),
+                        ppd_profile = %outcome.ppd_profile,
+                        force_quantum = ?outcome.pipewire_force_quantum,
+                        vrr_outputs = outcome.vrr_touched_outputs.len(),
+                        "PerfSet IPC unavailable; local PerfOrchestrator fallback finished"
+                    );
+                    if outcome.mode != target {
+                        return Err(format!(
+                            "fallback settled on {} instead of {}",
+                            outcome.mode.as_slug(),
+                            target.as_slug()
+                        ));
+                    }
                 }
-                Ok::<_, String>(target)
+                Ok::<_, String>((target, !ipc_ok))
             },
             move |res| match res {
-                Ok(applied) => {
+                Ok((_, true)) => {
+                    coord_done.toast(tr(
+                        loc,
+                        "已保存配置，但守护进程未响应（已尝试本地回退应用）。",
+                        "Saved locally, but daemon did not respond (applied local fallback).",
+                    ));
+                }
+                Ok((applied, false)) => {
                     let (title, _, _) = perf_mode_copy(applied, loc);
                     let msg = match loc {
                         UiLocale::ZhCn => format!("已切换为{title}模式。"),

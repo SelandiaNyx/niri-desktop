@@ -27,6 +27,7 @@ use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::AiCancelHandle;
+use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::super::context_chips::{AiContextChips, LastUserPrompt};
@@ -94,31 +95,38 @@ pub(in super::super) struct PromptWireCtx<'a> {
     pub ui_tx: &'a UnboundedSender<UiEvent>,
 }
 
-/// Resolve the prompt sent to the backend, substituting localized diagnostic instructions when the
-/// user submits empty/whitespace text with diagnostic chips enabled.
+/// Resolve the prompt sent to the backend, substituting localized diagnostic instructions (or an
+/// empty string when no diagnostic chip is active) if `raw` contains only whitespace, control
+/// characters, or the canonical 17 Bidi/invisible format characters.
 pub(super) fn resolve_effective_prompt(
     raw: &str,
     attach_sys_diag: bool,
     attach_hw_diag: bool,
     loc: UiLocale,
 ) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() && attach_hw_diag {
-        tr(
-            loc,
-            "请分析附带的脱敏硬件与系统诊断报告，并定位潜在问题或优化建议。",
-            "Analyze the attached sanitized hardware and system diagnostic report and suggest fixes or optimizations.",
-        )
-        .to_string()
-    } else if trimmed.is_empty() && attach_sys_diag {
-        tr(
-            loc,
-            "请分析当前系统与桌面运行状态并给出优化建议。",
-            "Analyze the current desktop and hardware status and suggest optimizations.",
-        )
-        .to_string()
+    let is_effectively_empty = raw
+        .chars()
+        .all(|c| c.is_whitespace() || c.is_control() || is_bidi_or_invisible_format(c));
+    if is_effectively_empty {
+        if attach_hw_diag {
+            tr(
+                loc,
+                "请分析附带的脱敏硬件与系统诊断报告，并定位潜在问题或优化建议。",
+                "Analyze the attached sanitized hardware and system diagnostic report and suggest fixes or optimizations.",
+            )
+            .to_string()
+        } else if attach_sys_diag {
+            tr(
+                loc,
+                "请分析当前系统与桌面运行状态并给出优化建议。",
+                "Analyze the current desktop and hardware status and suggest optimizations.",
+            )
+            .to_string()
+        } else {
+            String::new()
+        }
     } else {
-        trimmed.to_string()
+        raw.trim().to_string()
     }
 }
 

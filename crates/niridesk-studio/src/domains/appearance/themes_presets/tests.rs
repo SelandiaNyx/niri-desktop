@@ -111,17 +111,29 @@ fn wcag_tier_badge_normalizes_non_finite_and_non_positive_inputs() {
 
 #[test]
 fn wcag_tier_badge_checks_exact_thresholds_and_bilingual_purity() {
-    // Tier selection compares the raw unrounded ratio; values just below a threshold
-    // may round up to that threshold in the formatted `:1` text.
+    // Tier selection compares the raw unrounded ratio while displayed tenths floor downward,
+    // so values strictly below a threshold never visually round up into the next tier.
     let cases = [
         (4.44, "Low Contrast 4.4:1", "对比度偏低 4.4:1"),
-        (4.49, "Low Contrast 4.5:1", "对比度偏低 4.5:1"),
+        (4.49, "Low Contrast 4.4:1", "对比度偏低 4.4:1"),
+        (4.5 - 1e-12, "Low Contrast 4.4:1", "对比度偏低 4.4:1"),
+        (
+            f64::from_bits(4.5_f64.to_bits() - 1),
+            "Low Contrast 4.4:1",
+            "对比度偏低 4.4:1",
+        ),
         (4.5, "WCAG AA 4.5:1", "WCAG AA 4.5:1"),
         (6.94, "WCAG AA 6.9:1", "WCAG AA 6.9:1"),
-        (6.99, "WCAG AA 7.0:1", "WCAG AA 7.0:1"),
+        (6.99, "WCAG AA 6.9:1", "WCAG AA 6.9:1"),
+        (7.0 - 1e-12, "WCAG AA 6.9:1", "WCAG AA 6.9:1"),
+        (
+            f64::from_bits(7.0_f64.to_bits() - 1),
+            "WCAG AA 6.9:1",
+            "WCAG AA 6.9:1",
+        ),
         (7.0, "WCAG AAA 7.0:1", "WCAG AAA 7.0:1"),
         (21.0, "WCAG AAA 21.0:1", "WCAG AAA 21.0:1"),
-        (42.56, "WCAG AAA 42.6:1", "WCAG AAA 42.6:1"),
+        (42.56, "WCAG AAA 42.5:1", "WCAG AAA 42.5:1"),
     ];
     for (ratio, expected_en, expected_zh) in cases {
         let en = format_wcag_contrast_badge(ratio, UiLocale::EnUs);
@@ -131,6 +143,11 @@ fn wcag_tier_badge_checks_exact_thresholds_and_bilingual_purity() {
         assert!(!contains_cjk(&en), "EnUs badge leaked CJK: {en}");
         assert!(en.ends_with(":1") && zh.ends_with(":1"));
     }
+
+    // Extremely large finite ratios must not overflow to `inf` when scaling for floor.
+    let huge_en = format_wcag_contrast_badge(f64::MAX, UiLocale::EnUs);
+    assert!(huge_en.starts_with("WCAG AAA ") && huge_en.ends_with(":1"));
+    assert!(!huge_en.contains("inf") && !huge_en.contains("NaN"));
 }
 
 #[test]
@@ -196,7 +213,7 @@ fn clamp_slider_pct_handles_swapped_or_non_finite_bounds() {
 
 #[test]
 fn clamp_slider_pct_rounding_fallback_and_degenerate_range() {
-    let cases: [ClampCase; 13] = [
+    let cases: [ClampCase; 15] = [
         // Half-away-from-zero rounding on finite inputs.
         (92.4, 65.0, 100.0, 95.0, 92.0),
         (92.5, 65.0, 100.0, 95.0, 93.0),
@@ -209,8 +226,10 @@ fn clamp_slider_pct_rounding_fallback_and_degenerate_range() {
         // Subnormal and negative zero collapse numerically to lower bound.
         (f64::MIN_POSITIVE, 0.0, 100.0, 50.0, 0.0),
         (-0.0, 0.0, 100.0, 50.0, 0.0),
-        // Fallback is clamped directly without rounding.
-        (f64::NAN, 65.0, 100.0, 95.4, 95.4),
+        // Fallback is rounded and clamped consistently with finite readings.
+        (f64::NAN, 65.0, 100.0, 95.4, 95.0),
+        (f64::INFINITY, 65.0, 100.0, 95.5, 96.0),
+        (f64::NEG_INFINITY, 65.0, 100.0, 64.4, 65.0),
         // Degenerate single-point range collapses every input to that value.
         (10.0, 80.0, 80.0, 95.0, 80.0),
         (f64::NAN, 80.0, 80.0, 50.0, 80.0),

@@ -169,14 +169,14 @@ fn format_inspector_fit_hint_covers_full_mode_matrix_single_language() {
         }
     }
 
-    // Documents current ZhCn vs EnUs parity asymmetry for `WallpaperFitMode::Center`.
+    // Verify ZhCn and EnUs parity for `WallpaperFitMode::Center`.
     assert!(
         format_inspector_fit_hint(WallpaperFitMode::Center, WallpaperFitMode::Center, UiLocale::ZhCn)
             .contains("大图自动缩小")
     );
     assert_eq!(
         format_inspector_fit_hint(WallpaperFitMode::Center, WallpaperFitMode::Center, UiLocale::EnUs),
-        "Active: Center"
+        "Active: Center (downscales oversized)"
     );
 }
 

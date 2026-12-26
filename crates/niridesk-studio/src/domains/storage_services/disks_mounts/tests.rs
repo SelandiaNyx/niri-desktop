@@ -125,7 +125,7 @@ fn storage_cache_and_smart_fstab_copy_pass_single_language_audit() {
 }
 
 #[test]
-fn format_cache_stat_handles_unit_boundaries_extremes_and_singular_quirk() {
+fn format_cache_stat_handles_unit_boundaries_extremes_and_singular_plural() {
     let cases: [CacheStatCase; 8] = [
         (0, 0, "0B"),
         (1, 1, "1B"),
@@ -151,14 +151,16 @@ fn format_cache_stat_handles_unit_boundaries_extremes_and_singular_quirk() {
                 }
                 UiLocale::EnUs => {
                     assert!(text.starts_with("Size: "));
-                    assert!(text.contains("files"));
+                    let expected_suffix = if files == 1 { "(1 file)" } else { "files)" };
+                    assert!(text.ends_with(expected_suffix), "unexpected noun in {text:?}");
                 }
             }
         }
     }
 
-    // Documents current prod pluralization quirk in EnUs: 1 file renders as "(1 files)".
-    assert_eq!(format_cache_stat(1, 1, UiLocale::EnUs), "Size: 1B (1 files)");
+    assert_eq!(format_cache_stat(0, 0, UiLocale::EnUs), "Size: 0B (0 files)");
+    assert_eq!(format_cache_stat(1, 1, UiLocale::EnUs), "Size: 1B (1 file)");
+    assert_eq!(format_cache_stat(1023, 2, UiLocale::EnUs), "Size: 1023B (2 files)");
 }
 
 #[test]

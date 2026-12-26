@@ -163,7 +163,7 @@ fn format_save_feedback_sanitizes_details_and_raw_kdl_inputs_stay_intact() {
 }
 
 #[test]
-fn format_save_warnings_covers_all_option_combinations_and_empty_detail_quirk() {
+fn format_save_warnings_covers_all_option_combinations_and_omits_empty_segments() {
     let cases: [WarningCase; 4] = [
         (None, None, false, false),
         (Some("10"), None, true, false),
@@ -172,9 +172,19 @@ fn format_save_warnings_covers_all_option_combinations_and_empty_detail_quirk() 
     ];
 
     for loc in UiLocale::ALL {
-        let (parse_tag, reload_tag, sep) = match loc {
-            UiLocale::ZhCn => ("解析：", "重载：", "；"),
-            UiLocale::EnUs => ("parse: ", "reload: ", "; "),
+        let (base, parse_tag, reload_tag, sep) = match loc {
+            UiLocale::ZhCn => (
+                "已保存 custom-binds.kdl，但重载或解析出现异常",
+                "解析：",
+                "重载：",
+                "；",
+            ),
+            UiLocale::EnUs => (
+                "Saved custom-binds.kdl, but reload or re-parse failed",
+                "parse: ",
+                "reload: ",
+                "; ",
+            ),
         };
         for (p, r, expect_parse, expect_reload) in cases {
             let out = format_save_warnings_message(p, r, loc);
@@ -193,11 +203,35 @@ fn format_save_warnings_covers_all_option_combinations_and_empty_detail_quirk() 
             }
         }
 
-        // Documents current prod quirk: empty or invisible-only error strings still emit a
-        // dangling label instead of returning `None` or omitting the empty warning segment.
-        let empty_parse = format_save_warnings_message(Some("\u{202E}\x07"), None, loc)
-            .expect("current code emits dangling empty segment");
-        assert!(empty_parse.ends_with(&format!("({parse_tag})")));
+        // Empty/invisible-only error details omit dangling label segments while preserving base warning.
+        for (p, r) in [
+            (Some("\u{202E}\x07"), None),
+            (None, Some("   \x00\t")),
+            (Some(""), Some("\r\n\u{2066}\x1B")),
+        ] {
+            let msg = format_save_warnings_message(p, r, loc)
+                .expect("reported warning must keep base message");
+            assert_eq!(msg, base);
+            assert!(!msg.contains(parse_tag));
+            assert!(!msg.contains(reload_tag));
+            assert!(!msg.contains("()"));
+            assert_eq!(validate_single_language_copy(loc, &msg), Ok(()));
+        }
+
+        // Mixed empty + non-empty keeps only the non-empty sanitized segment without a separator.
+        let only_reload = format_save_warnings_message(Some("\u{202E}\x07"), Some("99"), loc)
+            .expect("expected reload-only warning");
+        assert_eq!(only_reload, format!("{base} ({reload_tag}99)"));
+        assert!(!only_reload.contains(parse_tag));
+        assert!(!only_reload.contains(sep));
+        assert_eq!(validate_single_language_copy(loc, &only_reload), Ok(()));
+
+        let only_parse = format_save_warnings_message(Some("88"), Some(" \x07\t"), loc)
+            .expect("expected parse-only warning");
+        assert_eq!(only_parse, format!("{base} ({parse_tag}88)"));
+        assert!(!only_parse.contains(reload_tag));
+        assert!(!only_parse.contains(sep));
+        assert_eq!(validate_single_language_copy(loc, &only_parse), Ok(()));
     }
 }
 
@@ -253,11 +287,17 @@ fn format_save_error_handles_exact_bound_overflow_and_invisible_inputs() {
         assert!(multi.ends_with("(bad syntax)"));
         assert!(!has_control_or_bidi(&multi));
 
-        // Documents current prod quirk: empty/control-only errors emit trailing " ()".
-        let empty = format_save_error_message("", loc);
-        assert!(empty.ends_with(" ()"));
-        let bidi_only = format_save_error_message("\u{202E}\x00\t", loc);
-        assert!(bidi_only.ends_with(" ()"));
+        // Empty/control-only errors omit the trailing " ()" detail suffix.
+        let expected_base = match loc {
+            UiLocale::ZhCn => "Niri 配置校验失败，已拦截写入并保留原有 custom-binds.kdl。",
+            UiLocale::EnUs => "Niri config validation failed; custom-binds.kdl left unchanged.",
+        };
+        for empty_input in ["", "   \r\n\t", "\u{202E}\x00\t"] {
+            let msg = format_save_error_message(empty_input, loc);
+            assert_eq!(msg, expected_base);
+            assert!(!msg.contains(" ()"));
+            assert_eq!(validate_single_language_copy(loc, &msg), Ok(()));
+        }
     }
 }
 

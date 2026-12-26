@@ -241,10 +241,17 @@ pub(in crate::domains::storage_services) fn build_cleaner_card(
     clean_card
 }
 
-pub(in crate::domains::storage_services) fn format_cache_stat(bytes: u64, files: usize, locale: UiLocale) -> String {
+pub(in crate::domains::storage_services) fn format_cache_stat(
+    bytes: u64,
+    files: usize,
+    locale: UiLocale,
+) -> String {
     let sz = format_bytes_compact(bytes);
     match locale {
         UiLocale::ZhCn => format!("当前占用：{sz}（共 {files} 个文件）"),
-        UiLocale::EnUs => format!("Size: {sz} ({files} files)"),
+        UiLocale::EnUs => {
+            let noun = if files == 1 { "file" } else { "files" };
+            format!("Size: {sz} ({files} {noun})")
+        }
     }
 }

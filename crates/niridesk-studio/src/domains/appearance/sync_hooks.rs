@@ -60,6 +60,9 @@ impl Drop for NotifyGuard<'_> {
 
 /// Compute WCAG contrast compliance tier label (`AAA` >= 7.0, `AA` >= 4.5, otherwise low).
 /// Non-finite (`NaN`, `±inf`) and negative ratios normalize to `0.0` so labels never display `NaN`/`inf`.
+/// Displayed tenths floor downward without adding an epsilon so values strictly below a threshold
+/// never visually round up into the next tier (e.g. `4.49` renders `4.4:1`, `6.99` renders `6.9:1`),
+/// while tier selection still compares the true unrounded `ratio`.
 pub(in crate::domains) fn format_wcag_contrast_badge(
     ratio: f64,
     locale: UiLocale,
@@ -69,23 +72,29 @@ pub(in crate::domains) fn format_wcag_contrast_badge(
     } else {
         0.0
     };
+    // Skip scaling above 1e15 (already integral in binary64) to avoid `ratio * 10.0` overflowing to `inf`.
+    let shown = if ratio >= 1e15 {
+        ratio
+    } else {
+        (ratio * 10.0).floor() / 10.0
+    };
     match locale {
         UiLocale::ZhCn => {
             if ratio >= 7.0 {
-                format!("WCAG AAA {ratio:.1}:1")
+                format!("WCAG AAA {shown:.1}:1")
             } else if ratio >= 4.5 {
-                format!("WCAG AA {ratio:.1}:1")
+                format!("WCAG AA {shown:.1}:1")
             } else {
-                format!("对比度偏低 {ratio:.1}:1")
+                format!("对比度偏低 {shown:.1}:1")
             }
         }
         UiLocale::EnUs => {
             if ratio >= 7.0 {
-                format!("WCAG AAA {ratio:.1}:1")
+                format!("WCAG AAA {shown:.1}:1")
             } else if ratio >= 4.5 {
-                format!("WCAG AA {ratio:.1}:1")
+                format!("WCAG AA {shown:.1}:1")
             } else {
-                format!("Low Contrast {ratio:.1}:1")
+                format!("Low Contrast {shown:.1}:1")
             }
         }
     }

@@ -54,6 +54,8 @@ source "${root}/tools/lib/check-rust-guards.sh"
 source "${root}/tools/lib/check-rust-guards-extra.sh"
 # shellcheck source=tools/lib/check-rust-guards-security.sh
 source "${root}/tools/lib/check-rust-guards-security.sh"
+# shellcheck source=tools/lib/check-rust-guards-security2.sh
+source "${root}/tools/lib/check-rust-guards-security2.sh"
 # shellcheck source=tools/lib/check-config-guards.sh
 source "${root}/tools/lib/check-config-guards.sh"
 # shellcheck source=tools/lib/check-config-suite.sh
@@ -258,6 +260,7 @@ case "${mode}" in
     --config)
         run_config_checks
         run_rust_guards_security
+        run_rust_guards_security2
         ;;
     --tests)
         run_rust_tests
@@ -265,6 +268,7 @@ case "${mode}" in
     all)
         run_config_checks
         run_rust_guards_security
+        run_rust_guards_security2
         run_rust_tests
         run_runtime_and_session_checks
         ;;

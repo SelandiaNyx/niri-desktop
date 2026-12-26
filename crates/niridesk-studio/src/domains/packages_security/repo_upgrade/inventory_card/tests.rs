@@ -200,8 +200,8 @@ fn refresh_guard_shares_state_across_clones_and_isolates_distinct_instances() {
     // Clean sequential cycles advance monotonically without sticking busy.
     assert_eq!(g1.try_begin_check(), Some(5));
     assert!(g2.finish_check(5));
-    // Calling finish_check twice on the unchanged current generation still matches it.
-    assert!(g1.finish_check(5));
+    // Duplicate finish_check on the already-released current generation must return false.
+    assert!(!g1.finish_check(5));
 
     assert_eq!(g2.bump_gen(), 6);
     assert_eq!(g1.try_begin_check(), Some(7));
@@ -217,8 +217,8 @@ fn format_orphan_preview_covers_empty_bounds_truncation_and_max_constants() {
     // Exact fit omits overflow suffix.
     assert_eq!(format_orphan_preview(&two, 2, 32), "alpha, beta");
     assert_eq!(format_orphan_preview(&two, 5, 32), "alpha, beta");
-    // Current helper prepends " … (+N)" directly even when zero items are rendered.
-    assert_eq!(format_orphan_preview(&two, 0, 32), " … (+2)");
+    // Zero rendered items emit only the overflow count without a leading separator.
+    assert_eq!(format_orphan_preview(&two, 0, 32), "(+2)");
 
     // Per-item truncation trims trailing spaces before '…' without affecting overflow suffix.
     let long_items = vec![
@@ -230,15 +230,25 @@ fn format_orphan_preview_covers_empty_bounds_truncation_and_max_constants() {
         format_orphan_preview(&long_items, 2, 5),
         "long…, 你好世界… … (+1)"
     );
-    assert_eq!(format_orphan_preview(&two, 2, 0), ", ");
+    assert_eq!(format_orphan_preview(&[], 2, 0), "");
+    assert_eq!(format_orphan_preview(&two, 2, 0), "(+2)");
+    assert_eq!(format_orphan_preview(&two, 1, 0), "(+2)");
 
-    // Hostile entries containing Bidi/CRLF/control chars remain confined to their own slot.
+    // Hostile entries containing Bidi/CRLF/control chars remain confined to their own slot,
+    // and control-only entries are dropped rather than leaving dangling comma separators.
     let hostile = vec![
         "a\r\n\u{202E}b".to_string(),
         " \x07\u{200B} ".to_string(),
         "c\x1b[32md".to_string(),
     ];
-    assert_eq!(format_orphan_preview(&hostile, 3, 32), "a b, , c[32md");
+    assert_eq!(format_orphan_preview(&hostile, 3, 32), "a b, c[32md");
+
+    let all_blank_prefix = vec![
+        " \x07 ".to_string(),
+        "\u{200B}\r\n".to_string(),
+        "third".to_string(),
+    ];
+    assert_eq!(format_orphan_preview(&all_blank_prefix, 2, 32), "(+1)");
 
     let many: Vec<String> = (1..=MAX_ORPHAN_PREVIEW_ITEMS + 3)
         .map(|i| format!("orphan-{i}"))
@@ -263,8 +273,21 @@ fn format_pending_updates_text_covers_empty_bounds_injection_and_max_constants()
         format_pending_updates_text(&two, 10, 64),
         "pkg-a 1-1 -> 2-1\npkg-b 1-1 -> 2-1"
     );
-    // Current helper prepends "\n... (+N)" directly even when zero lines are shown.
-    assert_eq!(format_pending_updates_text(&two, 0, 64), "\n... (+2)");
+    // Zero rendered items or zero char cap emit only the overflow summary without leading newline.
+    assert_eq!(format_pending_updates_text(&two, 0, 64), "... (+2)");
+    assert_eq!(format_pending_updates_text(&[], 2, 0), "");
+    assert_eq!(format_pending_updates_text(&two, 2, 0), "... (+2)");
+    assert_eq!(format_pending_updates_text(&two, 1, 0), "... (+2)");
+
+    let all_blank_prefix = vec![
+        " \x07 ".to_string(),
+        "\u{200B}\r\n".to_string(),
+        "curl 8.0-1 -> 8.1-1".to_string(),
+    ];
+    assert_eq!(
+        format_pending_updates_text(&all_blank_prefix, 2, 64),
+        "... (+1)"
+    );
 
     // Embedded CRLF/Bidi/ANSI in one entry cannot forge an extra line in the output.
     let hostile = vec![

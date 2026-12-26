@@ -58,15 +58,17 @@ pub(crate) fn format_cpu_binding_button_label(
     }
     let compact = format_linux_cpulist(&sorted);
 
+    // Only match P/E preset labels on genuinely hybrid topologies so homogeneous+SMT hosts fall
+    // through to the "Physical" / "物理核" label instead of mislabeling cores as P-Cores.
     let p_sorted = sorted_unique_ids(&topo.p_core_ids);
-    if !p_sorted.is_empty() && sorted == p_sorted {
+    if topo.is_hybrid && !p_sorted.is_empty() && sorted == p_sorted {
         return match locale {
             UiLocale::ZhCn => format!("P 核 ({compact})"),
             UiLocale::EnUs => format!("P-Cores ({compact})"),
         };
     }
     let e_sorted = sorted_unique_ids(&topo.e_core_ids);
-    if !e_sorted.is_empty() && sorted == e_sorted {
+    if topo.is_hybrid && !e_sorted.is_empty() && sorted == e_sorted {
         return match locale {
             UiLocale::ZhCn => format!("E 核 ({compact})"),
             UiLocale::EnUs => format!("E-Cores ({compact})"),
@@ -79,7 +81,8 @@ pub(crate) fn format_cpu_binding_button_label(
             UiLocale::EnUs => format!("HT ({compact})"),
         };
     }
-    if topo.has_smt && !p_sorted.is_empty() && sorted == topo.p_cores_with_ht_ids() {
+    if topo.is_hybrid && topo.has_smt && !p_sorted.is_empty() && sorted == topo.p_cores_with_ht_ids()
+    {
         return match locale {
             UiLocale::ZhCn => format!("P 核 + 超线程 ({compact})"),
             UiLocale::EnUs => format!("P+HT ({compact})"),

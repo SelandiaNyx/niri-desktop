@@ -11,6 +11,7 @@ use niridesk_design::validate_single_language_copy;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{CpuCoreClass, CpuTopologyInfo, LogicalCpuInfo, MangoHudPosition, MangoHudPreset};
 
+use super::cpu_affinity_commit::normalize_cpu_binding;
 use super::cpu_affinity_popover::{format_cpu_binding_button_label, format_cpu_topology_badge};
 use super::custom_env::format_custom_env_button_label;
 use super::mangohud_card::{mangohud_position_label, mangohud_preset_copy};
@@ -398,6 +399,14 @@ fn cpu_binding_button_label_on_homogeneous_and_single_core_topologies() {
         "HT (1,3,5,7)"
     );
     assert_eq!(
+        format_cpu_binding_button_label(Some(&[0, 2, 4, 6]), &hom_smt, UiLocale::EnUs),
+        "Physical (4)"
+    );
+    assert_eq!(
+        format_cpu_binding_button_label(Some(&[6, 0, 4, 2, 2]), &hom_smt, UiLocale::ZhCn),
+        "物理核 (4)"
+    );
+    assert_eq!(
         format_cpu_binding_button_label(Some(&[0, 1, 2, 3, 4, 5, 6, 7]), &hom_smt, UiLocale::ZhCn),
         "CPU：自动"
     );
@@ -413,6 +422,109 @@ fn cpu_binding_button_label_on_homogeneous_and_single_core_topologies() {
         format_cpu_binding_button_label(Some(&[0]), &single, UiLocale::ZhCn),
         "CPU：自动"
     );
+}
+
+#[test]
+fn cpu_binding_button_label_never_mislabels_homogeneous_smt_as_p_or_e_cores() {
+    let mut cpus = Vec::new();
+    for (idx, p) in [0_u32, 2, 4, 6].into_iter().enumerate() {
+        cpus.push(mk_cpu(p, idx as u32, p, CpuCoreClass::Performance, false));
+        cpus.push(mk_cpu(p + 1, idx as u32, p, CpuCoreClass::HyperThread, false));
+    }
+    let hom_smt = CpuTopologyInfo {
+        model_name: "Generic Homogeneous SMT".into(),
+        cpus,
+        p_core_ids: vec![0, 2, 4, 6],
+        e_core_ids: Vec::new(),
+        ht_thread_ids: vec![1, 3, 5, 7],
+        all_online_ids: vec![7, 5, 3, 1, 6, 4, 2, 0],
+        is_hybrid: false,
+        has_smt: true,
+    };
+
+    // Physical cores on homogeneous+SMT must report Physical / 物理核, never P-Cores / P 核.
+    for (loc, exp) in [(UiLocale::ZhCn, "物理核 (4)"), (UiLocale::EnUs, "Physical (4)")] {
+        let got = format_cpu_binding_button_label(Some(&[6, 2, 0, 4]), &hom_smt, loc);
+        assert_eq!(got, exp);
+        assert!(validate_single_language_copy(loc, &got).is_ok());
+    }
+
+    // HT siblings and full online set remain accurate on homogeneous+SMT.
+    assert_eq!(
+        format_cpu_binding_button_label(Some(&[1, 3, 5, 7]), &hom_smt, UiLocale::ZhCn),
+        "超线程 (1,3,5,7)"
+    );
+    assert_eq!(
+        format_cpu_binding_button_label(Some(&[0, 1, 2, 3, 4, 5, 6, 7]), &hom_smt, UiLocale::EnUs),
+        "CPU: Auto"
+    );
+
+    // Malformed non-hybrid metadata with e_core_ids or partial p_cores_with_ht_ids must not emit
+    // hybrid-only P+HT / E-Cores labels.
+    let malformed_non_hybrid = CpuTopologyInfo {
+        model_name: "Malformed Non-Hybrid".into(),
+        cpus: vec![
+            mk_cpu(0, 0, 0, CpuCoreClass::Performance, false),
+            mk_cpu(1, 0, 0, CpuCoreClass::HyperThread, false),
+        ],
+        p_core_ids: vec![0],
+        e_core_ids: vec![2, 3],
+        ht_thread_ids: vec![1],
+        all_online_ids: vec![0, 1, 2, 3],
+        is_hybrid: false,
+        has_smt: true,
+    };
+    assert_eq!(
+        format_cpu_binding_button_label(Some(&[2, 3]), &malformed_non_hybrid, UiLocale::EnUs),
+        "CPU: 2-3"
+    );
+    assert_eq!(
+        format_cpu_binding_button_label(Some(&[0, 1]), &malformed_non_hybrid, UiLocale::EnUs),
+        "CPU: 0-1"
+    );
+
+    // Hybrid topologies (with and without SMT) continue emitting P-Cores / E-Cores labels.
+    let hyb_no_ht = hybrid_no_ht_topo();
+    assert_eq!(
+        format_cpu_binding_button_label(Some(&[0, 1, 2, 3]), &hyb_no_ht, UiLocale::EnUs),
+        "P-Cores (0-3)"
+    );
+    assert_eq!(
+        format_cpu_binding_button_label(Some(&[0, 1, 2, 3]), &hyb_no_ht, UiLocale::ZhCn),
+        "P 核 (0-3)"
+    );
+    assert_eq!(
+        format_cpu_binding_button_label(Some(&[4, 5, 6, 7]), &hyb_no_ht, UiLocale::EnUs),
+        "E-Cores (4-7)"
+    );
+    assert_eq!(
+        format_cpu_binding_button_label(Some(&[4, 5, 6, 7]), &hyb_no_ht, UiLocale::ZhCn),
+        "E 核 (4-7)"
+    );
+}
+
+#[test]
+fn normalize_cpu_binding_sorts_and_dedups_online_ids() {
+    // Unsorted with duplicate online IDs must still collapse a full selection to None ("Auto").
+    let unsorted_online = [7, 3, 1, 5, 3, 2, 0, 6, 4, 7];
+    assert_eq!(
+        normalize_cpu_binding(Some(vec![0, 1, 2, 3, 4, 5, 6, 7]), &unsorted_online),
+        None
+    );
+    assert_eq!(
+        normalize_cpu_binding(Some(vec![7, 7, 6, 5, 4, 3, 2, 1, 0]), &unsorted_online),
+        None
+    );
+    // Strict subset is returned sorted and deduplicated.
+    assert_eq!(
+        normalize_cpu_binding(Some(vec![6, 2, 2, 0, 4]), &unsorted_online),
+        Some(vec![0, 2, 4, 6])
+    );
+    // Empty selection and None collapse to None.
+    assert_eq!(normalize_cpu_binding(Some(vec![]), &unsorted_online), None);
+    assert_eq!(normalize_cpu_binding(None, &unsorted_online), None);
+    // Empty online list never discards a concrete selection.
+    assert_eq!(normalize_cpu_binding(Some(vec![2, 0]), &[]), Some(vec![0, 2]));
 }
 
 #[test]

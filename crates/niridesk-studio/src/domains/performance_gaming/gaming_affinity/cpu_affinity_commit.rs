@@ -58,6 +58,26 @@ enum CpuCommitError {
     Failed(String),
 }
 
+/// Canonicalize a user CPU selection against the host's online CPU IDs (order-independent and
+/// deduplicated on both sides), collapsing empty or all-online selections to `None` ("Auto").
+pub(super) fn normalize_cpu_binding(
+    new_cpus_opt: Option<Vec<u32>>,
+    all_online_ids: &[u32],
+) -> Option<Vec<u32>> {
+    let mut online_sorted = all_online_ids.to_vec();
+    online_sorted.sort_unstable();
+    online_sorted.dedup();
+    new_cpus_opt.and_then(|mut list| {
+        list.sort_unstable();
+        list.dedup();
+        if list.is_empty() || (!online_sorted.is_empty() && list == online_sorted) {
+            None
+        } else {
+            Some(list)
+        }
+    })
+}
+
 pub(super) fn build_cpu_commit_binding(ctx: CpuCommitCtx<'_>) -> Rc<dyn Fn(Option<Vec<u32>>)> {
     let mb_w = ctx.menu_btn.downgrade();
     let pop_w = ctx.popover.downgrade();
@@ -77,17 +97,7 @@ pub(super) fn build_cpu_commit_binding(ctx: CpuCommitCtx<'_>) -> Rc<dyn Fn(Optio
             if rt_c.read_only_mode {
                 return;
             }
-            let effective_opt = new_cpus_opt.and_then(|mut list| {
-                list.sort_unstable();
-                list.dedup();
-                if list.is_empty()
-                    || (!topo_r.all_online_ids.is_empty() && list == topo_r.all_online_ids)
-                {
-                    None
-                } else {
-                    Some(list)
-                }
-            });
+            let effective_opt = normalize_cpu_binding(new_cpus_opt, &topo_r.all_online_ids);
 
             if let Some(pop) = pop_w.upgrade() {
                 pop.popdown();
