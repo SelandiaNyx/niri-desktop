@@ -50,11 +50,28 @@ pub(super) struct TerminalPreviewWidgets {
     pub(super) css: gtk4::CssProvider,
 }
 
-fn finite_clamp_f32(val: f32, min: f32, max: f32, fallback: f32) -> f32 {
+pub(super) fn finite_clamp_f32(val: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    let (lo, hi) = match (min.is_finite(), max.is_finite()) {
+        (true, true) if min <= max => (min, max),
+        (true, true) => (max, min),
+        (true, false) => (min, min),
+        (false, true) => (max, max),
+        (false, false) => {
+            return if fallback.is_finite() {
+                fallback
+            } else if val.is_finite() {
+                val
+            } else {
+                0.0
+            };
+        }
+    };
     if val.is_finite() {
-        val.clamp(min, max)
+        val.clamp(lo, hi)
+    } else if fallback.is_finite() {
+        fallback.clamp(lo, hi)
     } else {
-        fallback.clamp(min, max)
+        lo
     }
 }
 

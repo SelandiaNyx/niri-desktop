@@ -352,6 +352,44 @@ use std::path::PathBuf;
     }
 
     #[test]
+    fn replacement_ranker_sanitizes_non_finite_popularity() {
+        let aur = vec![
+            AurRpcPackageInfo {
+                name: "bar-nan-bin".to_string(),
+                version: "1.0-1".to_string(),
+                description: "NaN popularity".to_string(),
+                maintainer: Some("alice".to_string()),
+                popularity: f64::NAN,
+                ..Default::default()
+            },
+            AurRpcPackageInfo {
+                name: "bar-inf-bin".to_string(),
+                version: "1.0-1".to_string(),
+                description: "Inf popularity".to_string(),
+                maintainer: Some("bob".to_string()),
+                popularity: f64::INFINITY,
+                ..Default::default()
+            },
+            AurRpcPackageInfo {
+                name: "bar-neginf-bin".to_string(),
+                version: "1.0-1".to_string(),
+                description: "Neg inf popularity".to_string(),
+                maintainer: Some("carol".to_string()),
+                popularity: f64::NEG_INFINITY,
+                ..Default::default()
+            },
+        ];
+
+        let ranked = rank_replacement_candidates("bar-old", "bar", &[], &aur, &HashSet::new());
+        assert_eq!(ranked.len(), 3);
+        for cand in &ranked {
+            assert!(cand.popularity.is_finite());
+            assert_eq!(cand.popularity, 0.0);
+        }
+        assert!(ranked.iter().all(|c| c.score == ranked[0].score));
+    }
+
+    #[test]
     fn migration_command_blocks_core_and_injection_and_uses_safe_flags() {
         let off = build_terminal_migrate_package_command("foo-latest-bin", "foo", false).unwrap();
         let off_script = &off[4];

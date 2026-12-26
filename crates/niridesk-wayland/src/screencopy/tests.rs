@@ -184,3 +184,41 @@ fn crop_guards_non_finite_scale_and_extreme_negative_origin() {
         Some((2500, 0, 1, 100))
     );
 }
+
+#[test]
+fn logical_rect_to_physical_crop_handles_zero_and_edge_dimensions() {
+    let valid = CaptureRegion::new(0, 0, 100, 100);
+    let zero_w = CaptureRegion::new(0, 0, 0, 100);
+    let zero_h = CaptureRegion::new(0, 0, 100, 0);
+    assert_eq!(logical_rect_to_physical_crop(valid, valid, 0, 100), None);
+    assert_eq!(logical_rect_to_physical_crop(valid, valid, 100, 0), None);
+    assert_eq!(logical_rect_to_physical_crop(valid, zero_w, 100, 100), None);
+    assert_eq!(logical_rect_to_physical_crop(valid, zero_h, 100, 100), None);
+    assert_eq!(
+        logical_rect_to_physical_crop(CaptureRegion::new(200, 200, 10, 10), valid, 100, 100),
+        None
+    );
+
+    // Minimum 1x1 physical frame keeps px0 + 1 <= frame_w.
+    let one_px = CaptureRegion::new(0, 0, 1, 1);
+    assert_eq!(
+        logical_rect_to_physical_crop(one_px, one_px, 1, 1),
+        Some((0, 0, 1, 1))
+    );
+
+    // Right/bottom edge sub-pixel that rounds up to frame_w/frame_h clamps cleanly to 1x1.
+    let logical_1000 = CaptureRegion::new(0, 0, 1000, 1000);
+    let corner_px = CaptureRegion::new(999, 999, 1, 1);
+    assert_eq!(
+        logical_rect_to_physical_crop(corner_px, logical_1000, 10, 10),
+        Some((9, 9, 1, 1))
+    );
+
+    // Near-u32::MAX frame width at the right edge must not overflow px0 + 1.
+    let huge_logical = CaptureRegion::new(0, 0, 1000, 10);
+    let right_edge = CaptureRegion::new(999, 0, 1, 10);
+    let (hx, hy, hw, hh) =
+        logical_rect_to_physical_crop(right_edge, huge_logical, u32::MAX, 10).unwrap();
+    assert!(hx < u32::MAX && hw >= 1 && hx.checked_add(hw).is_some());
+    assert_eq!((hy, hh), (0, 10));
+}

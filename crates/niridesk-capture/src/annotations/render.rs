@@ -137,16 +137,17 @@ pub fn paint_annotation_shape(cr: &Context, shape: &AnnotationShape) -> Result<(
             let dx = end.x - start.x;
             let dy = end.y - start.y;
             let len = dx.hypot(dy);
-            if len > 1.0 {
+            if len.is_finite() && len > 1.0 {
+                let safe_stroke = if stroke_width.is_finite() { (*stroke_width).max(0.0) } else { 4.0 };
                 let angle = dy.atan2(dx);
-                let head_len = (stroke_width * 4.2).clamp(14.0, (len * 0.55).max(14.0));
+                let head_len = (safe_stroke * 4.2).clamp(14.0, (len * 0.55).max(14.0));
                 let head_half_angle = 0.44_f64;
                 let shaft_end_x = end.x - (head_len * 0.72) * angle.cos();
                 let shaft_end_y = end.y - (head_len * 0.72) * angle.sin();
 
                 let (r, g, b, a) = color.to_cairo();
                 cr.set_source_rgba(r, g, b, a);
-                cr.set_line_width(*stroke_width);
+                cr.set_line_width(safe_stroke);
                 cr.set_line_cap(LineCap::Round);
                 cr.move_to(start.x, start.y);
                 cr.line_to(shaft_end_x, shaft_end_y);
@@ -441,7 +442,8 @@ pub(crate) fn create_pango_layout_styled(
     let mut desc = FontDescription::new();
     desc.set_family(font_families);
     desc.set_weight(weight);
-    desc.set_absolute_size(font_size_px.clamp(8.0, 96.0) * f64::from(pango::SCALE));
+    let safe_px = if font_size_px.is_finite() { font_size_px.clamp(8.0, 96.0) } else { 14.0 };
+    desc.set_absolute_size(safe_px * f64::from(pango::SCALE));
     layout.set_font_description(Some(&desc));
     if tabular_numerals {
         let attrs = AttrList::new();
@@ -468,7 +470,11 @@ pub(crate) fn show_pango_layout(cr: &Context, layout: &pango::Layout) {
 
 /// Trace a rounded rectangle subpath on `cr` (also reusable by overlay HUD pills).
 pub fn rounded_rect_path(cr: &Context, x: f64, y: f64, w: f64, h: f64, radius: f64) {
-    let r = radius.clamp(0.0, (w * 0.5).min(h * 0.5));
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w < 0.0 || h < 0.0 {
+        return;
+    }
+    let max_r = (w * 0.5).min(h * 0.5).max(0.0);
+    let r = if radius.is_finite() { radius.clamp(0.0, max_r) } else { 0.0 };
     cr.new_sub_path();
     cr.arc(x + w - r, y + r, r, -PI * 0.5, 0.0);
     cr.arc(x + w - r, y + h - r, r, 0.0, PI * 0.5);

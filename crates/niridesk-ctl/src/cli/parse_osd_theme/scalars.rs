@@ -37,6 +37,12 @@ pub(super) fn parse_ratio_in_range(
             })?
     };
 
+    if !min.is_finite() || !max.is_finite() || min > max {
+        return Err(CliParseError::InvalidArgument {
+            command: cmd.to_string(),
+            reason: format!("invalid {flag} range {min:.2}..={max:.2}"),
+        });
+    }
     if !value.is_finite() || value < min - 1e-5 || value > max + 1e-5 {
         return Err(CliParseError::InvalidArgument {
             command: cmd.to_string(),

@@ -18,7 +18,19 @@ pub(super) fn map_rect_to_physical(
     surf_w: i32,
     surf_h: i32,
 ) -> Option<(usize, usize, usize, usize, f64)> {
-    if surf_w <= 0 || surf_h <= 0 || logical_w <= 0.0 || logical_h <= 0.0 {
+    if surf_w <= 0
+        || surf_h <= 0
+        || !logical_w.is_finite()
+        || !logical_h.is_finite()
+        || logical_w <= 0.0
+        || logical_h <= 0.0
+        || !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.width.is_finite()
+        || !rect.height.is_finite()
+        || !rect.right().is_finite()
+        || !rect.bottom().is_finite()
+    {
         return None;
     }
     let sx = f64::from(surf_w) / logical_w;
@@ -49,8 +61,11 @@ pub fn apply_pixelate_region(
     if x >= surf_w || y >= surf_h || width == 0 || height == 0 {
         return Ok(());
     }
-    let end_x = (x + width).min(surf_w);
-    let end_y = (y + height).min(surf_h);
+    let end_x = x.saturating_add(width).min(surf_w);
+    let end_y = y.saturating_add(height).min(surf_h);
+    if end_x <= x || end_y <= y {
+        return Ok(());
+    }
     let blk = block_size.max(2);
 
     surface.flush();
@@ -58,10 +73,10 @@ pub fn apply_pixelate_region(
         let mut data = surface.data()?;
         let mut by = y;
         while by < end_y {
-            let tile_y1 = (by + blk).min(end_y);
+            let tile_y1 = by.saturating_add(blk).min(end_y);
             let mut bx = x;
             while bx < end_x {
-                let tile_x1 = (bx + blk).min(end_x);
+                let tile_x1 = bx.saturating_add(blk).min(end_x);
                 let mut sum_b: u64 = 0;
                 let mut sum_g: u64 = 0;
                 let mut sum_r: u64 = 0;
@@ -119,10 +134,15 @@ pub fn apply_blur_region(
     if x >= surf_w || y >= surf_h || width == 0 || height == 0 {
         return Ok(());
     }
-    let end_x = (x + width).min(surf_w);
-    let end_y = (y + height).min(surf_h);
-    let rw = end_x - x;
-    let rh = end_y - y;
+    let end_x = x.saturating_add(width).min(surf_w);
+    let end_y = y.saturating_add(height).min(surf_h);
+    let rw = end_x.saturating_sub(x);
+    let rh = end_y.saturating_sub(y);
+    if rw == 0 || rh == 0 {
+        return Ok(());
+    }
+    let max_x = rw - 1;
+    let max_y = rh - 1;
     let rad = radius.clamp(1, 64);
 
     surface.flush();
@@ -146,7 +166,7 @@ pub fn apply_blur_region(
                 let row_base = row * rw * 4;
                 let mut acc = [0_u32; 4];
                 for dx in -(rad as isize)..=(rad as isize) {
-                    let sx = dx.clamp(0, (rw - 1) as isize) as usize;
+                    let sx = dx.clamp(0, max_x as isize) as usize;
                     let off = row_base + sx * 4;
                     for c in 0..4 {
                         acc[c] += u32::from(buf[off + c]);
@@ -157,7 +177,7 @@ pub fn apply_blur_region(
                     for c in 0..4 {
                         tmp[dst + c] = (acc[c] / win) as u8;
                     }
-                    let add_x = (col + rad + 1).min(rw - 1);
+                    let add_x = col.saturating_add(rad).saturating_add(1).min(max_x);
                     let sub_x = col.saturating_sub(rad);
                     let add_off = row_base + add_x * 4;
                     let sub_off = row_base + sub_x * 4;
@@ -171,7 +191,7 @@ pub fn apply_blur_region(
             for col in 0..rw {
                 let mut acc = [0_u32; 4];
                 for dy in -(rad as isize)..=(rad as isize) {
-                    let sy = dy.clamp(0, (rh - 1) as isize) as usize;
+                    let sy = dy.clamp(0, max_y as isize) as usize;
                     let off = (sy * rw + col) * 4;
                     for c in 0..4 {
                         acc[c] += u32::from(tmp[off + c]);
@@ -182,7 +202,7 @@ pub fn apply_blur_region(
                     for c in 0..4 {
                         buf[dst + c] = (acc[c] / win) as u8;
                     }
-                    let add_y = (row + rad + 1).min(rh - 1);
+                    let add_y = row.saturating_add(rad).saturating_add(1).min(max_y);
                     let sub_y = row.saturating_sub(rad);
                     let add_off = (add_y * rw + col) * 4;
                     let sub_off = (sub_y * rw + col) * 4;

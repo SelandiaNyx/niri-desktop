@@ -21,12 +21,15 @@
 //!       deterministic RFC 4122/9562 UUID v5 (`uuid5`), Bitcoin/IPFS Base58 (`b58`), & exact checked
 //!       `u128` combinatorics (`comb`), and RFC 5952 IPv6 inspector (`ip6`), Adobe Ascii85 (`b85`),
 //!       & bitwise/scalar Hamming distance (`ham`), and IPv6 CIDR calculator (`cidr6`), Crockford
-//!       Base32 ULID codec/generator (`ulid`), & FNV-1a 64/32-bit digest (`fnv`).
+//!       Base32 ULID codec/generator (`ulid`), & FNV-1a 64/32-bit digest (`fnv`), and RFC 9562
+//!       UUID v7 codec/generator (`uuid7`), simultaneous CRC-16 digests (`crc16`), & fixed-width
+//!       hex endianness/float inspector (`endian`).
 //! - **Explicitly does NOT own**: Math/unit/timestamp evaluation (`omniray_eval/`), CSS color
 //!   parsing (`omniray_colors.rs`), or GTK4 launcher rendering (`niridesk-shell`).
 //! - **Safety & anti-hijack invariants**:
 //!   - Zero network calls, zero subprocess spawns, zero new Cargo crates.
-//!   - Every new sysadmin command requires `<cmd> <non-empty arg>` so bare words (`"http"`,
+//!   - `uuid` / `uuid4` / `uuid7` generate fresh IDs when bare; every other sysadmin command
+//!     requires `<cmd> <non-empty arg>` so bare words (`"http"`,
 //!     `"cron"`, `"signal"`, `"sig"`, `"errno"`, `"char"`, `"utf8"`, `"port"`, `"ports"`,
 //!     `"aspect"`, `"res"`, `"vercmp"`, `"exit"`, `"exitcode"`, `"oncal"`, `"oncalendar"`,
 //!     `"ppi"`, `"dpi"`, `"mask"`, `"netmask"`, `"freq"`, `"period"`, `"base"`, `"radix"`,
@@ -34,7 +37,7 @@
 //!     `"sha512"`, `"crc32"`, `"case"`, `"slug"`, `"glob"`, `"ieee"`, `"wc"`, `"rot13"`, `"dur"`,
 //!     `"b32"`, `"json"`, `"roman"`, `"gcd"`, `"prime"`, `"entropy"`, `"lev"`, `"morse"`, `"url"`,
 //!     `"contrast"`, `"subnet"`, `"puny"`, `"uuid5"`, `"b58"`, `"comb"`, `"ip6"`, `"b85"`, `"ham"`,
-//!     `"cidr6"`, `"ulid"`, `"fnv"`)
+//!     `"cidr6"`, `"ulid"`, `"fnv"`, `"crc16"`, `"endian"`)
 //!     never hijack desktop app search.
 //!   - Bounded input sizes (`MAX_DEV_INPUT_BYTES = 4096`) and strict non-panicking parsing.
 
@@ -55,6 +58,9 @@ pub fn try_eval_dev_tool(trimmed: &str) -> Option<OmniEvalResult> {
 
     if trimmed.eq_ignore_ascii_case("uuid") || trimmed.eq_ignore_ascii_case("uuid4") {
         return core_tools::eval_uuid_v4();
+    }
+    if trimmed.eq_ignore_ascii_case("uuid7") {
+        return sysadmin_tools::eval_uuid7_new();
     }
 
     if let Some((cmd, arg)) = split_cmd_and_arg(trimmed) {
@@ -126,6 +132,9 @@ pub fn try_eval_dev_tool(trimmed: &str) -> Option<OmniEvalResult> {
             "cidr6" => return sysadmin_tools::eval_cidr6(arg.trim()),
             "ulid" => return sysadmin_tools::eval_ulid(arg.trim()),
             "fnv" => return sysadmin_tools::eval_fnv(arg),
+            "uuid7" => return sysadmin_tools::eval_uuid7(arg.trim()),
+            "crc16" => return sysadmin_tools::eval_crc16(arg),
+            "endian" => return sysadmin_tools::eval_endian(arg.trim()),
             _ => {}
         }
     }
@@ -146,8 +155,9 @@ pub fn try_eval_dev_tool(trimmed: &str) -> Option<OmniEvalResult> {
 
 fn split_cmd_and_arg(input: &str) -> Option<(&str, &str)> {
     let idx = input.find(char::is_whitespace)?;
+    let ch = input[idx..].chars().next()?;
     let cmd = &input[..idx];
-    let rest = &input[idx + 1..];
+    let rest = &input[idx + ch.len_utf8()..];
     if cmd.is_empty() || rest.is_empty() || rest.len() > MAX_DEV_INPUT_BYTES {
         return None;
     }

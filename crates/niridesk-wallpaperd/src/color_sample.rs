@@ -47,7 +47,13 @@ pub fn frame_to_color_field_event(
     frame: &ColorFieldFrame,
     scene_cut: bool,
 ) -> WallpaperEvent {
-    let to_permille = |v: f32| -> u16 { (v.clamp(0.0, 1.0) * 1000.0).round() as u16 };
+    let to_permille = |v: f32| -> u16 {
+        if v.is_finite() {
+            (v.clamp(0.0, 1.0) * 1000.0).round() as u16
+        } else {
+            0
+        }
+    };
     WallpaperEvent::ColorFieldUpdated {
         output,
         path,
@@ -93,6 +99,33 @@ mod tests {
                 assert!(!seeds_hex.is_empty());
                 assert!(mean_luma_permille > 350 && mean_luma_permille < 650);
                 assert!(scene_cut);
+            }
+            other => panic!("unexpected event {other:?}"),
+        }
+    }
+
+    #[test]
+    fn frame_to_color_field_event_sanitizes_non_finite_and_out_of_range_luma() {
+        let frame = ColorFieldFrame {
+            seeds: Vec::new(),
+            edge_luma_p95: [f32::NAN, f32::NEG_INFINITY, f32::INFINITY, 1.5],
+            mean_luma: -0.25,
+            luma_hist: [0.0; 16],
+        };
+        let ev = frame_to_color_field_event(
+            "output-1".to_string(),
+            "/tmp/video.mp4".to_string(),
+            &frame,
+            false,
+        );
+        match ev {
+            WallpaperEvent::ColorFieldUpdated {
+                edge_luma_p95_permille,
+                mean_luma_permille,
+                ..
+            } => {
+                assert_eq!(edge_luma_p95_permille, [0, 0, 0, 1000]);
+                assert_eq!(mean_luma_permille, 0);
             }
             other => panic!("unexpected event {other:?}"),
         }

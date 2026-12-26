@@ -61,6 +61,9 @@ impl Rgb {
 
     /// Convert perceptual OKLab `(L, a, b)` coordinates back to clamped sRGB.
     pub fn from_oklab(ok_l: f64, ok_a: f64, ok_b: f64) -> Self {
+        if !ok_l.is_finite() || !ok_a.is_finite() || !ok_b.is_finite() {
+            return Self::BLACK;
+        }
         let (r, g, b) = oklab_to_linear_srgb(ok_l, ok_a, ok_b);
         Self {
             r: linear_to_channel(r),
@@ -84,6 +87,9 @@ impl Rgb {
     /// Convert cylindrical OKLCH `(L, C, H_deg)` to sRGB using constant-hue chroma reduction when
     /// the requested point lies outside the sRGB gamut (prevents channel-clipping hue shifts).
     pub fn from_oklch(l: f64, c: f64, h_deg: f64) -> Self {
+        if l.is_nan() {
+            return Self::BLACK;
+        }
         let l_clamped = l.clamp(0.0, 1.0);
         if l_clamped <= 1e-6 {
             return Self::BLACK;
@@ -91,9 +97,10 @@ impl Rgb {
         if l_clamped >= 1.0 - 1e-6 {
             return Self::WHITE;
         }
-        let h_rad = h_deg.rem_euclid(360.0).to_radians();
+        let safe_h = if h_deg.is_finite() { h_deg } else { 0.0 };
+        let h_rad = safe_h.rem_euclid(360.0).to_radians();
         let (sin_h, cos_h) = h_rad.sin_cos();
-        let target_c = c.max(0.0);
+        let target_c = if c.is_finite() { c.max(0.0) } else { 0.0 };
 
         let in_gamut = |chroma: f64| -> bool {
             let (r, g, b) = oklab_to_linear_srgb(l_clamped, chroma * cos_h, chroma * sin_h);

@@ -50,19 +50,22 @@ pub(crate) fn resize_rgba8_bilinear(
     let ox = (dw - fit_w) / 2;
     let oy = (dh - fit_h) / 2;
 
+    let max_x = src_w as usize - 1;
+    let max_y = src_h as usize - 1;
     let mut out = vec![0_u8; dw * dh * 4];
     for dy in 0..fit_h {
         let sy_f = ((dy as f32 + 0.5) * sh / fit_h as f32 - 0.5).clamp(0.0, (sh - 1.0).max(0.0));
-        let y0 = sy_f.floor() as usize;
-        let y1 = (y0 + 1).min(src_h as usize - 1);
-        let fy = sy_f - y0 as f32;
+        // Guard against f32 rounding overshoot for src_h > 2^24 before slicing `src`.
+        let y0 = (sy_f.floor() as usize).min(max_y);
+        let y1 = (y0 + 1).min(max_y);
+        let fy = (sy_f - y0 as f32).clamp(0.0, 1.0);
 
         for dx in 0..fit_w {
             let sx_f =
                 ((dx as f32 + 0.5) * sw / fit_w as f32 - 0.5).clamp(0.0, (sw - 1.0).max(0.0));
-            let x0 = sx_f.floor() as usize;
-            let x1 = (x0 + 1).min(src_w as usize - 1);
-            let fx = sx_f - x0 as f32;
+            let x0 = (sx_f.floor() as usize).min(max_x);
+            let x1 = (x0 + 1).min(max_x);
+            let fx = (sx_f - x0 as f32).clamp(0.0, 1.0);
 
             let idx = |x: usize, y: usize| -> usize { (y * src_w as usize + x) * 4 };
             let p00 = &src[idx(x0, y0)..idx(x0, y0) + 4];

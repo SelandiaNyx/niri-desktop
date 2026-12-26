@@ -32,12 +32,11 @@ pub(in crate::domains::appearance) fn format_contrast_shield_badge(
 }
 
 /// Clamp contrast telemetry metrics into a finite non-negative range before display or integer cast.
-fn clamp_metric_non_neg(val: f64, max: f64) -> f64 {
-    if val.is_finite() {
-        val.clamp(0.0, max)
-    } else {
-        0.0
+pub(super) fn clamp_metric_non_neg(val: f64, max: f64) -> f64 {
+    if !val.is_finite() || !max.is_finite() || max <= 0.0 {
+        return 0.0;
     }
+    val.clamp(0.0, max)
 }
 
 pub(super) fn format_contrast_shield_badge_from_report(

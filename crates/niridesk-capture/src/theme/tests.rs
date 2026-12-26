@@ -256,3 +256,14 @@ fn css_builder_clamps_non_finite_metrics_and_sanitizes_tokens() {
     };
     assert!(errors.is_empty(), "sanitized CSS failed GTK4 parse: {errors:?}");
 }
+
+#[test]
+fn clamp_finite_guards_inverted_and_non_finite_bounds() {
+    assert_eq!(clamp_finite(5.0, 0.5, 1.0, 0.0), 1.0);
+    assert_eq!(clamp_finite(-2.0, 0.5, 1.0, 0.0), 0.0);
+    assert_eq!(clamp_finite(f32::NAN, 0.5, 1.0, 0.0), 0.5);
+    assert_eq!(clamp_finite(f32::NAN, f32::NAN, 1.0, 0.0), 0.0);
+    assert_eq!(clamp_finite(0.5, 0.25, f32::NAN, 1.0), 0.25);
+    assert_eq!(clamp_finite(0.5, 0.25, 0.0, f32::INFINITY), 0.25);
+    assert_eq!(clamp_finite(0.5, f32::NAN, f32::NAN, f32::NAN), 0.0);
+}

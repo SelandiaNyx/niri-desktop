@@ -11,7 +11,8 @@ use niridesk_design::Rgb;
 use niridesk_ipc::UiLocale;
 
 use super::frame::{
-    render_into_shm_buffer, render_into_shm_buffer_full, render_offscreen_preview_png,
+    paint_lockscreen_frame_full, render_into_shm_buffer, render_into_shm_buffer_full,
+    render_offscreen_preview_png,
 };
 use super::types_copy::{
     AuthVisualState, LockFrameExtras, LockFrameParams, collect_lockscreen_copy,
@@ -475,5 +476,44 @@ use crate::state_loader::ClockSnapshot;
         let bytes = std::fs::read(&fresh).unwrap();
         assert_eq!(&bytes[0..8], b"\x89PNG\r\n\x1a\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_finite_frame_scale_font_scale_shadow_and_shake_stay_clean() {
+        assert_eq!(error_shake_offset_px(0.1, f64::NAN, false), 0.0);
+        assert_eq!(error_shake_offset_px(f64::NAN, 0.45, false), 0.0);
+        assert_eq!(error_shake_offset_px(0.1, 0.0, false), 0.0);
+        assert_eq!(error_shake_offset_px(0.1, -0.45, false), 0.0);
+        assert_eq!(error_shake_offset_px(0.1, f64::INFINITY, false), 0.0);
+
+        let mut theme = default_preset().resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
+        theme.font_scale = f32::NAN;
+        theme.elevation.shadow_alpha = f32::NAN;
+        let clock = ClockSnapshot::from_unix_timestamp_for_locale(1_733_659_200, UiLocale::EnUs);
+        let backdrop = BackdropCache::build(320, 180, 1.0, &theme, None).unwrap();
+        let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 320, 180).unwrap();
+        let cr = cairo::Context::new(&surf).unwrap();
+        let params = LockFrameParams {
+            theme: &theme,
+            username: "desktop",
+            clock: &clock,
+            auth_state: AuthVisualState::Error {
+                failed_attempts: 2,
+                shake_offset_px: f64::MAX,
+            },
+            caps_lock_active: true,
+            layout_short_name: Some("EN"),
+            scale_factor: f64::NAN,
+            locale: UiLocale::EnUs,
+        };
+        let _ = paint_lockscreen_frame_full(
+            &cr,
+            &backdrop,
+            &params,
+            None,
+            LockFrameExtras::default(),
+        )
+        .unwrap();
+        assert_eq!(cr.status(), Ok(()));
     }
 

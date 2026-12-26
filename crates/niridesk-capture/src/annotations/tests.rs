@@ -620,3 +620,79 @@ fn redaction_box_hit_test_matches_interior_and_translate_moves_effect() {
         read_blue(&mut rendered, 56, 20)
     );
 }
+
+#[test]
+fn rounded_rect_path_handles_negative_zero_and_non_finite_dimensions() {
+    let surf = ImageSurface::create(Format::ARgb32, 32, 32).unwrap();
+    let cr = Context::new(&surf).unwrap();
+
+    // Negative, zero, NaN, and infinite dimensions/radii must never panic.
+    let cases = [
+        (0.0, 0.0, -10.0, 20.0, 4.0),
+        (0.0, 0.0, 20.0, -10.0, 4.0),
+        (0.0, 0.0, -5.0, -5.0, 2.0),
+        (0.0, 0.0, 0.0, 0.0, 8.0),
+        (0.0, 0.0, 0.0, 12.0, 6.0),
+        (f64::NAN, 0.0, 20.0, 20.0, 4.0),
+        (0.0, f64::INFINITY, 20.0, 20.0, 4.0),
+        (0.0, 0.0, f64::NAN, 20.0, 4.0),
+        (0.0, 0.0, 20.0, f64::NEG_INFINITY, 4.0),
+        (0.0, 0.0, f64::INFINITY, f64::INFINITY, f64::NAN),
+        (0.0, 0.0, 20.0, 20.0, f64::NAN),
+        (0.0, 0.0, 20.0, 20.0, f64::INFINITY),
+        (0.0, 0.0, 20.0, 20.0, -4.0),
+    ];
+    for (x, y, w, h, r) in cases {
+        rounded_rect_path(&cr, x, y, w, h, r);
+    }
+
+    // Arrow with non-finite stroke width or endpoints must not panic or poison Cairo.
+    let bad_arrows = [
+        AnnotationShape::Arrow {
+            start: Point::new(0.0, 0.0),
+            end: Point::new(40.0, 20.0),
+            color: Rgba::rgb(255, 0, 0),
+            stroke_width: f64::NAN,
+        },
+        AnnotationShape::Arrow {
+            start: Point::new(0.0, 0.0),
+            end: Point::new(f64::INFINITY, 20.0),
+            color: Rgba::rgb(255, 0, 0),
+            stroke_width: 4.0,
+        },
+    ];
+    for shape in &bad_arrows {
+        paint_annotation_shape(&cr, shape).unwrap();
+    }
+}
+
+#[test]
+fn redaction_kernels_guard_overflow_and_non_finite_rects() {
+    assert_eq!(
+        map_rect_to_physical(RectF::new(0.0, 0.0, 10.0, 10.0), f64::NAN, 100.0, 100, 100),
+        None
+    );
+    assert_eq!(
+        map_rect_to_physical(RectF::new(0.0, 0.0, 10.0, 10.0), 100.0, f64::INFINITY, 100, 100),
+        None
+    );
+    assert_eq!(
+        map_rect_to_physical(RectF::new(f64::NAN, 0.0, 10.0, 10.0), 100.0, 100.0, 100, 100),
+        None
+    );
+    assert_eq!(
+        map_rect_to_physical(RectF::new(0.0, 0.0, f64::INFINITY, 10.0), 100.0, 100.0, 100, 100),
+        None
+    );
+
+    // Extreme width/height must saturate cleanly without usize overflow or zero-dim clamp panic.
+    let mut pix = make_checkerboard_surface(8, 8);
+    apply_pixelate_region(&mut pix, 2, 2, usize::MAX, usize::MAX, usize::MAX).unwrap();
+    assert_eq!(read_blue(&mut pix, 0, 0), 240);
+    assert_eq!(read_blue(&mut pix, 2, 2), read_blue(&mut pix, 7, 7));
+
+    let mut blur = make_checkerboard_surface(8, 8);
+    apply_blur_region(&mut blur, 4, 4, usize::MAX, usize::MAX, 4).unwrap();
+    assert_eq!(read_blue(&mut blur, 0, 0), 240);
+    assert_eq!(read_blue(&mut blur, 1, 0), 20);
+}

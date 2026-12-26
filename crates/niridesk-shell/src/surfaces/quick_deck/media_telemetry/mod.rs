@@ -31,8 +31,8 @@ use niridesk_sys::MprisTrackInfo;
 use self::waveform::WaveformPalette;
 #[cfg(test)]
 pub(super) use self::waveform::{
-    MAX_WAVEFORM_SAMPLES, compute_telemetry_sample_signature, draw_compact_waveform,
-    push_waveform_sample,
+    MAX_WAVEFORM_SAMPLES, clamp_curve_control_y, compute_telemetry_sample_signature,
+    draw_compact_waveform, push_waveform_sample,
 };
 pub(super) use crate::surfaces::mpris_shared::{
     AlbumArtCache, format_mpris_elapsed_total, validate_local_art_path,

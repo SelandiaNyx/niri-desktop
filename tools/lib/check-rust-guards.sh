@@ -2,7 +2,8 @@
 # Static Rust safety, Zero-GTK isolation, ABI floor, and CSS dialect audit helpers for `check.sh`.
 # Runs `check_rust_production_guards` against `Cargo.toml` and `crates/*/src` (workspace lints,
 # zero-GTK boundaries, GTK 4.12 / Adw 1.5 ABI floors, flattened CSS, bounded/atomic I/O, safe
-# thread/command spawning, Bidi parity, unsafe APIs, env mutations, and temp_dir).
+# safe thread/command spawning, and Bidi parity; delegates Gates 14–19 (`UNSAFE_API`, `ENV_MUT`,
+# `TEMP_DIR`, `SAFETY`, `PROCESS_EXIT`, `UNCHECKED_MEM`) to `check-rust-guards-extra.sh`.
 # Boundaries: sourced library only; reports via caller's `step_ok` and `step_fail`.
 # shellcheck disable=SC2154
 
@@ -181,7 +182,7 @@ check_rust_production_guards() {
     local cand_file=""
     while IFS= read -r -d '' cand_file; do
         [[ -n "${cand_file}" ]] && candidate_rs+=("${cand_file}")
-    done < <({ printf '%s\0' "${prod_rs[@]}" | xargs -0 grep -lZE 'todo|unimplemented|pci-0000_00_02_0|pci-0000_03_00_0|0000:00:02\.0|0000:03:00\.0|/home/SelandiaNyx|"(DP-6|HDMI-A-1|eDP-1)"|(^|[^A-Za-z0-9_])(tokio::|std::)?fs::read(_to_string)?\(|(^|[^A-Za-z0-9_])(tokio::|std::)?fs::write[[:space:]]*\(|(^|[^A-Za-z0-9_])(tokio::|std::)?fs::copy[[:space:]]*\(|(^|[^A-Za-z0-9_])(tokio::fs::|std::fs::|fs::)?File::create[[:space:]]*\(|(^|[^A-Za-z0-9_])(std::)?thread::spawn[[:space:]]*\(|\.(wait_with_)?output[[:space:]]*\(\)|(^|[^A-Za-z0-9_])(Std|Tokio)?Command::new[[:space:]]*\([[:space:]]*"|(^|[^A-Za-z0-9_])(from_utf8_unchecked|mem::(forget|uninitialized)|fs::(hard_link|soft_link)|unix::fs::symlink)[[:space:]]*\(|(^|[^A-Za-z0-9_])(std::)?env::(set_var|remove_var)[[:space:]]*\(|(^|[^A-Za-z0-9_])(std::)?env::temp_dir[[:space:]]*\(|202[AaEe]' 2>/dev/null || true; })
+    done < <({ printf '%s\0' "${prod_rs[@]}" | xargs -0 grep -lZE 'todo|unimplemented|pci-0000_00_02_0|pci-0000_03_00_0|0000:00:02\.0|0000:03:00\.0|/home/SelandiaNyx|"(DP-6|HDMI-A-1|eDP-1)"|(^|[^A-Za-z0-9_])(tokio::|std::)?fs::read(_to_string)?\(|(^|[^A-Za-z0-9_])(tokio::|std::)?fs::write[[:space:]]*\(|(^|[^A-Za-z0-9_])(tokio::|std::)?fs::copy[[:space:]]*\(|(^|[^A-Za-z0-9_])(tokio::fs::|std::fs::|fs::)?File::create[[:space:]]*\(|(^|[^A-Za-z0-9_])(std::)?thread::spawn[[:space:]]*\(|\.(wait_with_)?output[[:space:]]*\(\)|(^|[^A-Za-z0-9_])(Std|Tokio)?Command::new[[:space:]]*\([[:space:]]*"|202[AaEe]' 2>/dev/null || true; })
 
     local stub_hits=()
     local hardcode_hits=()
@@ -194,9 +195,6 @@ check_rust_production_guards() {
     local cmd_output_hits=()
     local bare_cmd_hits=()
     local bidi_parity_hits=()
-    local unsafe_api_hits=()
-    local env_mut_hits=()
-    local temp_dir_hits=()
     local bidi_audited_count=0
     if (( ${#candidate_rs[@]} > 0 )) && command -v awk >/dev/null 2>&1; then
         local tag="" hit_file="" hit_line="" hit_text=""
@@ -215,9 +213,6 @@ check_rust_production_guards() {
                 CMD_OUTPUT) cmd_output_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
                 BARE_CMD) bare_cmd_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
                 BIDI_PARITY) bidi_parity_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
-                UNSAFE_API) unsafe_api_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
-                ENV_MUT) env_mut_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
-                TEMP_DIR) temp_dir_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
                 BIDI_COUNT) bidi_audited_count="${hit_file}" ;;
             esac
         done < <(LC_ALL=C awk '
@@ -495,19 +490,6 @@ check_rust_production_guards() {
                 if (bare_cmd_hit) {
                     printf "BARE_CMD\t%s\t%d\t%s\n", FILENAME, FNR, $0
                 }
-                if (!skip_unbounded_io &&
-                    code_no_str ~ /(^|[^A-Za-z0-9_])(from_utf8_unchecked|mem::(forget|uninitialized)|fs::(hard_link|soft_link)|unix::fs::symlink)[[:space:]]*\(/) {
-                    printf "UNSAFE_API\t%s\t%d\t%s\n", FILENAME, FNR, $0
-                }
-                if (!skip_unbounded_io && FILENAME !~ /(^|\/)(main|tests[^\/]*)\.rs$/ &&
-                    code_no_str ~ /(^|[^A-Za-z0-9_])(std::)?env::(set_var|remove_var)[[:space:]]*\(/) {
-                    printf "ENV_MUT\t%s\t%d\t%s\n", FILENAME, FNR, $0
-                }
-                if (!skip_unbounded_io &&
-                    FILENAME !~ /(^|\/)(crates\/niridesk-sys\/src\/fs_safe\/private_dirs\.rs|crates\/niridesk-capture\/src\/output\/paths_and_io\.rs|tests[^\/]*\.rs|tests\/.+)$/ &&
-                    code_no_str ~ /(^|[^A-Za-z0-9_])(std::)?env::temp_dir[[:space:]]*\(/) {
-                    printf "TEMP_DIR\t%s\t%d\t%s\n", FILENAME, FNR, $0
-                }
                 if (!skip_unbounded_io && code_with_str != "") {
                     u_code = toupper(code_with_str)
                     if (u_code ~ /202[AE]/) {
@@ -535,22 +517,17 @@ check_rust_production_guards() {
         ' "${candidate_rs[@]}")
     fi
 
+    local hit=""
     if (( ${#stub_hits[@]} == 0 )); then
         step_ok "Zero todo!()/unimplemented!() stubs in production Rust code (${#prod_rs[@]} files)"
     else
-        local sh
-        for sh in "${stub_hits[@]}"; do
-            step_fail "Stub macro in production Rust code: ${sh}"
-        done
+        for hit in "${stub_hits[@]}"; do step_fail "Stub macro in production Rust code: ${hit}"; done
     fi
 
     if (( ${#hardcode_hits[@]} == 0 )); then
         step_ok "Zero Rule 1 hardcoding (PCI slots, /home/SelandiaNyx, display connectors) in production Rust code (${#prod_rs[@]} files)"
     else
-        local hh
-        for hh in "${hardcode_hits[@]}"; do
-            step_fail "Rule 1 hardcoding in production Rust code: ${hh}"
-        done
+        for hit in "${hardcode_hits[@]}"; do step_fail "Rule 1 hardcoding in production Rust code: ${hit}"; done
     fi
     if (( ${#harness_notes[@]} > 0 )); then
         printf '  [INFO] Non-blocking self-test harness connector literals pending neutralization: %s\n' "${harness_notes[*]}"
@@ -560,236 +537,58 @@ check_rust_production_guards() {
     if (( ${#unbounded_io_hits[@]} == 0 )); then
         step_ok "Zero unbounded fs::read()/fs::read_to_string() calls in production Rust code (${bounded_io_count} files)"
     else
-        local uio=""
-        for uio in "${unbounded_io_hits[@]}"; do
-            step_fail "Forbidden unbounded fs::read()/fs::read_to_string() in production Rust code: ${uio}"
-        done
+        for hit in "${unbounded_io_hits[@]}"; do step_fail "Forbidden unbounded fs::read()/fs::read_to_string() in production Rust code: ${hit}"; done
     fi
 
     # Atomic-Write Gate: forbid unatomic `fs::write(`; use `atomic_write_bytes_strict` or `OpenOptions::new().create_new(true)`.
     if (( ${#fs_write_hits[@]} == 0 )); then
         step_ok "Zero unatomic fs::write() calls in production Rust code (${bounded_io_count} files)"
     else
-        local fwh=""
-        for fwh in "${fs_write_hits[@]}"; do
-            step_fail "Forbidden unatomic fs::write() in production Rust code (use niridesk_sys::fs_safe::atomic_write_bytes_strict or OpenOptions::new().create_new(true)): ${fwh}"
-        done
+        for hit in "${fs_write_hits[@]}"; do step_fail "Forbidden unatomic fs::write() in production Rust code (use niridesk_sys::fs_safe::atomic_write_bytes_strict or OpenOptions::new().create_new(true)): ${hit}"; done
     fi
 
     # File-Copy Gate: forbid unbounded `fs::copy(`; use bounded read + strict atomic write.
     if (( ${#fs_copy_hits[@]} == 0 )); then
         step_ok "Zero unbounded fs::copy() calls in production Rust code (${bounded_io_count} files)"
     else
-        local fcp=""
-        for fcp in "${fs_copy_hits[@]}"; do
-            step_fail "Forbidden unbounded fs::copy() in production Rust code (use fs_safe::read_bytes_bounded_strict + atomic_write_bytes_strict): ${fcp}"
-        done
+        for hit in "${fs_copy_hits[@]}"; do step_fail "Forbidden unbounded fs::copy() in production Rust code (use fs_safe::read_bytes_bounded_strict + atomic_write_bytes_strict): ${hit}"; done
     fi
 
     # File-Create Gate: forbid symlink-following `File::create(` (incl. `fs::`, `std::fs::`, `tokio::fs::`).
     if (( ${#file_create_hits[@]} == 0 )); then
         step_ok "Zero symlink-following File::create() calls in production Rust code (${bounded_io_count} files)"
     else
-        local fch=""
-        for fch in "${file_create_hits[@]}"; do
-            step_fail "Forbidden symlink-following File::create() in production Rust code (use niridesk_sys::fs_safe::atomic_write_bytes_strict or OpenOptions::new().create_new(true)): ${fch}"
-        done
+        for hit in "${file_create_hits[@]}"; do step_fail "Forbidden symlink-following File::create() in production Rust code (use niridesk_sys::fs_safe::atomic_write_bytes_strict or OpenOptions::new().create_new(true)): ${hit}"; done
     fi
 
     # Thread-Spawn Gate: forbid bare `thread::spawn(`; use `thread::Builder::new().spawn(...)`.
     if (( ${#thread_spawn_hits[@]} == 0 )); then
         step_ok "Zero bare thread::spawn()/std::thread::spawn() calls in production Rust code (${bounded_io_count} files)"
     else
-        local tsh=""
-        for tsh in "${thread_spawn_hits[@]}"; do
-            step_fail "Forbidden bare thread::spawn()/std::thread::spawn() in production Rust code: ${tsh}"
-        done
+        for hit in "${thread_spawn_hits[@]}"; do step_fail "Forbidden bare thread::spawn()/std::thread::spawn() in production Rust code: ${hit}"; done
     fi
 
     # Command-Output Gate: forbid unbounded `.output()`/`.wait_with_output()`; use bounded runners.
     if (( ${#cmd_output_hits[@]} == 0 )); then
         step_ok "Zero unbounded .output()/.wait_with_output() calls in production Rust code (${bounded_io_count} files)"
     else
-        local coh=""
-        for coh in "${cmd_output_hits[@]}"; do
-            step_fail "Forbidden unbounded .output()/.wait_with_output() in production Rust code: ${coh}"
-        done
+        for hit in "${cmd_output_hits[@]}"; do step_fail "Forbidden unbounded .output()/.wait_with_output() in production Rust code: ${hit}"; done
     fi
 
     # Bare-Command Gate: forbid literal `Command::new("...")`; resolve via `cmd_env`/`polkit`.
     if (( ${#bare_cmd_hits[@]} == 0 )); then
         step_ok "Zero bare Command::new(\"literal\") calls in production Rust code (${bounded_io_count} files)"
     else
-        local bch=""
-        for bch in "${bare_cmd_hits[@]}"; do
-            step_fail "Forbidden bare Command::new(\"literal\") in production Rust code: ${bch}"
-        done
+        for hit in "${bare_cmd_hits[@]}"; do step_fail "Forbidden bare Command::new(\"literal\") in production Rust code: ${hit}"; done
     fi
 
     # Bidi/BOM/ZWSP Parity Gate: `202A`/`202E` filters must also cover `200B`, `2060`, and `FEFF`.
     if (( ${#bidi_parity_hits[@]} == 0 )); then
         step_ok "Zero incomplete Bidi/BOM/ZWSP filters in production Rust code (${bounded_io_count} files, ${bidi_audited_count} Bidi files audited)"
     else
-        local bph=""
-        for bph in "${bidi_parity_hits[@]}"; do
-            step_fail "Incomplete Bidi/BOM/ZWSP filter in production Rust code: ${bph}"
-        done
+        for hit in "${bidi_parity_hits[@]}"; do step_fail "Incomplete Bidi/BOM/ZWSP filter in production Rust code: ${hit}"; done
     fi
 
-    # Unsafe-API Gate: forbid unchecked UTF-8, `mem::forget`/`uninitialized`, and direct link APIs.
-    if (( ${#unsafe_api_hits[@]} == 0 )); then
-        step_ok "Zero forbidden unsafe API calls in production Rust code (${bounded_io_count} files)"
-    else
-        local uah=""
-        for uah in "${unsafe_api_hits[@]}"; do
-            step_fail "Forbidden unsafe API in production Rust code (use checked UTF-8, ManuallyDrop, MaybeUninit, or niridesk_sys::fs_safe): ${uah}"
-        done
-    fi
-
-    # Env-Mut Gate: forbid `env::(set_var|remove_var)(` outside `*/main.rs` (process-global UB across threads).
-    if (( ${#env_mut_hits[@]} == 0 )); then
-        step_ok "Zero non-main env::set_var()/env::remove_var() calls in production Rust code (${bounded_io_count} files)"
-    else
-        local emh=""
-        for emh in "${env_mut_hits[@]}"; do
-            step_fail "Forbidden non-main env::set_var()/env::remove_var() in production Rust code (pass env via Command::env instead): ${emh}"
-        done
-    fi
-
-    # Temp-Dir Gate: forbid `env::temp_dir(` outside the 2 audited 0o700 private-dir helpers.
-    if (( ${#temp_dir_hits[@]} == 0 )); then
-        step_ok "Zero unaudited env::temp_dir() calls in production Rust code (${bounded_io_count} files)"
-    else
-        local tdh=""
-        for tdh in "${temp_dir_hits[@]}"; do
-            step_fail "Forbidden unaudited env::temp_dir() in production Rust code (use niridesk_sys::fs_safe::private_runtime_or_temp_dir): ${tdh}"
-        done
-    fi
-
-    # Rule 5.1 Gate: `unsafe` items (except `unsafe extern "C" fn(`) require `SAFETY:`/`# Safety` within 12 lines.
-    local unsafe_cand_rs=()
-    local ucand=""
-    while IFS= read -r -d '' ucand; do
-        [[ -n "${ucand}" ]] && unsafe_cand_rs+=("${ucand}")
-    done < <({ printf '%s\0' "${rs_files[@]}" | xargs -0 grep -lZE '(^|[^A-Za-z0-9_])unsafe([^A-Za-z0-9_]|$)' 2>/dev/null || true; })
-
-    local safety_misses=()
-    if (( ${#unsafe_cand_rs[@]} > 0 )) && command -v awk >/dev/null 2>&1; then
-        local u_file="" u_line="" u_text=""
-        while IFS=$'\t' read -r u_file u_line u_text; do
-            [[ -n "${u_file}" ]] || continue
-            safety_misses+=("${u_file#"${root}/"}:${u_line}: ${u_text}")
-        done < <(LC_ALL=C awk '
-            function reset_state() {
-                bc_depth = 0
-                in_dq = 0
-                in_raw = 0
-                raw_hashes = 0
-                delete raw_hist
-            }
-            FNR == 1 {
-                reset_state()
-            }
-            {
-                raw_hist[FNR] = $0
-                if (FNR > 13) delete raw_hist[FNR - 13]
-
-                s = $0
-                n = length(s)
-                code_no_str = ""
-                i = 1
-                while (i <= n) {
-                    c = substr(s, i, 1)
-                    c2 = (i < n) ? substr(s, i, 2) : ""
-
-                    if (bc_depth > 0) {
-                        if (c2 == "/*") { bc_depth++; i += 2; continue }
-                        if (c2 == "*/") { bc_depth--; i += 2; continue }
-                        i++
-                        continue
-                    }
-                    if (in_raw) {
-                        if (c == "\"") {
-                            ok_end = 1
-                            if (i + raw_hashes <= n) {
-                                for (h = 1; h <= raw_hashes; h++) {
-                                    if (substr(s, i + h, 1) != "#") { ok_end = 0; break }
-                                }
-                            } else {
-                                ok_end = 0
-                            }
-                            if (ok_end) {
-                                in_raw = 0
-                                i += 1 + raw_hashes
-                                continue
-                            }
-                        }
-                        i++
-                        continue
-                    }
-                    if (in_dq) {
-                        if (c == "\\" && i < n) { i += 2; continue }
-                        if (c == "\"") { in_dq = 0 }
-                        i++
-                        continue
-                    }
-                    if (c2 == "//") { break }
-                    if (c2 == "/*") { bc_depth = 1; i += 2; continue }
-
-                    prev_c = (i > 1) ? substr(s, i - 1, 1) : ""
-                    raw_pfx = 0
-                    if (prev_c !~ /[A-Za-z0-9_]/) {
-                        if (c == "r") raw_pfx = 1
-                        else if (c2 == "br" || c2 == "cr") raw_pfx = 2
-                    }
-                    if (raw_pfx > 0) {
-                        k = i + raw_pfx
-                        h = 0
-                        while (k + h <= n && substr(s, k + h, 1) == "#") h++
-                        if (k + h <= n && substr(s, k + h, 1) == "\"") {
-                            code_no_str = code_no_str " "
-                            in_raw = 1
-                            raw_hashes = h
-                            i = k + h + 1
-                            continue
-                        }
-                    }
-                    if (c == "\"") {
-                        code_no_str = code_no_str " "
-                        in_dq = 1
-                        i++
-                        continue
-                    }
-                    code_no_str = code_no_str c
-                    i++
-                }
-
-                if (code_no_str ~ /(^|[^A-Za-z0-9_])unsafe[[:space:]]*(\{|fn([^A-Za-z0-9_]|$)|impl([^A-Za-z0-9_]|$)|trait([^A-Za-z0-9_]|$)|extern([^A-Za-z0-9_]|$))/ &&
-                    !(code_no_str ~ /(^|[^A-Za-z0-9_])unsafe[[:space:]]+extern[[:space:]]+fn[[:space:]]*\(/)) {
-                    found = 0
-                    start = (FNR > 12) ? FNR - 12 : 1
-                    for (j = start; j <= FNR; j++) {
-                        if (raw_hist[j] ~ /SAFETY:|# Safety/) {
-                            found = 1
-                            break
-                        }
-                    }
-                    if (!found) {
-                        printf "%s\t%d\t%s\n", FILENAME, FNR, $0
-                    }
-                }
-            }
-        ' "${unsafe_cand_rs[@]}")
-    fi
-
-    if (( ${#safety_misses[@]} == 0 )); then
-        step_ok "Zero undocumented unsafe blocks/items across crates/*/src (${#unsafe_cand_rs[@]} unsafe files audited)"
-    else
-        local sm
-        for sm in "${safety_misses[@]}"; do
-            step_fail "Missing // SAFETY: or # Safety proof: ${sm}"
-        done
-    fi
+    # Gates 14–19 live in `tools/lib/check-rust-guards-extra.sh`.
+    run_rust_guards_extra
 }
-
-# Rule 1 scan across tracked configs, systemd units, portals, tools, and scripts (comments stripped).

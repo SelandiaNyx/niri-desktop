@@ -16,7 +16,7 @@ use super::badges::{
 use super::capsule::draw_password_capsule;
 use super::guards::{
     finite_alpha, finite_or, finite_phase, finite_scale, is_finite_point, is_finite_rect,
-    safe_font_px, safe_letter_spacing,
+    safe_font_px, safe_letter_spacing, safe_shadow_alpha, safe_spine_width,
 };
 use super::indicators::{draw_typing_dots_and_keycap, draw_vector_padlock, draw_verifying_spinner};
 use super::super::types_copy::AuthVisualState;
@@ -236,4 +236,62 @@ fn badges_and_padlock_render_visible_pixels_in_dark_and_light_modes() {
         drop(cr);
         assert!(has_non_zero_pixel(&mut surf));
     }
+}
+
+#[test]
+fn clamp_guards_handle_negative_zero_nan_and_overflow_scales() {
+    // Valid spine widths preserve `(accent_spine_px * s).clamp(2.0 * s, 3.5 * s)`.
+    assert_eq!(safe_spine_width(0, 1.0), 2.0);
+    assert_eq!(safe_spine_width(3, 1.0), 3.0);
+    assert_eq!(safe_spine_width(10, 1.0), 3.5);
+    assert_eq!(safe_spine_width(3, 2.0), 6.0);
+    // Degenerate or overflowing scales never panic (`min > max`) or emit NaN/Inf.
+    for bad_scale in [
+        0.0,
+        -0.0,
+        -1.0,
+        -2.5,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        1e308,
+        f64::MAX / 4.0,
+    ] {
+        let w = safe_spine_width(3, bad_scale);
+        assert!(w.is_finite() && w > 0.0, "bad spine_w for s={bad_scale}: {w}");
+    }
+    assert!(safe_spine_width(u16::MAX, f64::MAX / 4.0).is_finite());
+
+    // Shadow alpha clamps valid finite inputs and maps NaN/Inf to 0.0 before clamping.
+    assert_eq!(safe_shadow_alpha(f32::NAN, true), 0.08);
+    assert_eq!(safe_shadow_alpha(f32::NAN, false), 0.03);
+    assert_eq!(safe_shadow_alpha(f32::INFINITY, true), 0.08);
+    assert_eq!(safe_shadow_alpha(f32::NEG_INFINITY, false), 0.03);
+    assert!((safe_shadow_alpha(0.4, true) - 0.12).abs() < 1e-6);
+    assert!((safe_shadow_alpha(0.4, false) - 0.056).abs() < 1e-6);
+    assert_eq!(safe_shadow_alpha(1.0, true), 0.16);
+    assert_eq!(safe_shadow_alpha(1.0, false), 0.08);
+
+    // End-to-end capsule draw with poisoned theme floats and extreme scale stays clean.
+    let mut theme = default_preset().resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
+    theme.elevation.shadow_alpha = f32::NAN;
+    theme.geometry.accent_spine_px = u16::MAX;
+    let (_surf, cr) = make_surface_ctx(128, 64);
+    for s in [-2.0, 0.0, f64::NAN, f64::INFINITY, 1e308] {
+        draw_password_capsule(
+            &cr,
+            10.0,
+            10.0,
+            100.0,
+            44.0,
+            s,
+            &theme,
+            UiLocale::EnUs,
+            &AuthVisualState::Typing { char_count: 3 },
+            "sans",
+            "monospace",
+        )
+        .unwrap();
+    }
+    assert_eq!(cr.status(), Ok(()));
 }

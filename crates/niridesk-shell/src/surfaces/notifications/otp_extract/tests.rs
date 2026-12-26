@@ -37,6 +37,19 @@ fn bounded_scan_handles_multibyte_boundaries_without_panicking() {
     let payload = format!("a{}{}", "中".repeat(800), " 验证码 654321");
     assert!(payload.len() > MAX_OTP_SCAN_BYTES);
     assert_eq!(extract_otp_code("", &payload), Some("654321".to_string()));
+
+    // Multibyte whitespace (`\u{3000}`) and multibyte URL segments around ±128-byte lookbacks.
+    let mb_url = format!(
+        "{}\u{3000}www.482913.例.com\u{3000}验证码",
+        "中".repeat(50)
+    );
+    assert_eq!(extract_otp_code("", &mb_url), None);
+    let mb_ok = format!(
+        "{}\u{3000}验证码\u{3000}654321\u{3000}{}",
+        "中".repeat(50),
+        "字".repeat(50)
+    );
+    assert_eq!(extract_otp_code("", &mb_ok), Some("654321".to_string()));
 }
 
 #[test]

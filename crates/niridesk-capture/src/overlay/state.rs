@@ -201,11 +201,40 @@ impl CaptureSessionState {
             .full_frame
             .as_ref()
             .ok_or_else(|| CaptureError::Image("missing frozen capture frame".into()))?;
+        if frame.logical_width == 0 || frame.logical_height == 0 {
+            return Err(CaptureError::Image(
+                "frozen capture frame has zero logical dimensions".into(),
+            ));
+        }
+        let max_w = f64::from(frame.logical_width);
+        let max_h = f64::from(frame.logical_height);
+        let max_x = f64::from(frame.logical_width.saturating_sub(1));
+        let max_y = f64::from(frame.logical_height.saturating_sub(1));
+        let safe_x = if local_rect.x.is_finite() {
+            local_rect.x
+        } else {
+            0.0
+        };
+        let safe_y = if local_rect.y.is_finite() {
+            local_rect.y
+        } else {
+            0.0
+        };
+        let safe_w = if local_rect.width.is_finite() {
+            local_rect.width
+        } else {
+            max_w
+        };
+        let safe_h = if local_rect.height.is_finite() {
+            local_rect.height
+        } else {
+            max_h
+        };
         let clamped = RectF::new(
-            local_rect.x.clamp(0.0, f64::from(frame.logical_width.saturating_sub(1))),
-            local_rect.y.clamp(0.0, f64::from(frame.logical_height.saturating_sub(1))),
-            local_rect.width.clamp(4.0, f64::from(frame.logical_width)),
-            local_rect.height.clamp(4.0, f64::from(frame.logical_height)),
+            safe_x.clamp(0.0, max_x),
+            safe_y.clamp(0.0, max_y),
+            safe_w.clamp(4.0_f64.min(max_w), max_w),
+            safe_h.clamp(4.0_f64.min(max_h), max_h),
         );
         let global_region = CaptureRegion::new(
             frame.logical_x + clamped.x.round() as i32,

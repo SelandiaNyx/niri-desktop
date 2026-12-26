@@ -31,9 +31,14 @@ pub fn cpu_squircle_sdf_grad(
     } else {
         4.0
     };
-    let safe_hx = hx.max(0.0);
-    let safe_hy = hy.max(0.0);
-    let radius = r.clamp(0.0, safe_hx.min(safe_hy));
+    let safe_hx = if hx.is_finite() { hx.max(0.0) } else { 0.0 };
+    let safe_hy = if hy.is_finite() { hy.max(0.0) } else { 0.0 };
+    let max_r = safe_hx.min(safe_hy);
+    let radius = if r.is_finite() {
+        r.clamp(0.0, max_r)
+    } else {
+        0.0
+    };
     let inner_x = (safe_hx - radius).max(0.0);
     let inner_y = (safe_hy - radius).max(0.0);
 
@@ -69,7 +74,12 @@ pub fn cpu_squircle_sdf_grad(
 
 /// Polynomial smooth-minimum (`smin`) for metaball pill morphing.
 pub fn cpu_smin(a: f32, b: f32, k: f32) -> f32 {
-    let kk = k.max(1e-6);
-    let h = (0.5 + 0.5 * (b - a) / kk).clamp(0.0, 1.0);
+    let kk = if k.is_finite() { k.max(1e-6) } else { 1e-6 };
+    let h_raw = 0.5 + 0.5 * (b - a) / kk;
+    let h = if h_raw.is_nan() {
+        0.0
+    } else {
+        h_raw.clamp(0.0, 1.0)
+    };
     b + (a - b) * h - kk * h * (1.0 - h)
 }

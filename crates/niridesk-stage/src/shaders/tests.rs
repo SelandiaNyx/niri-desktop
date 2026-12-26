@@ -213,3 +213,27 @@ fn cpu_smin_is_continuous_and_smoothly_blends_below_min() {
         prev = cur;
     }
 }
+
+#[test]
+fn cpu_sdf_and_smin_guard_negative_nan_and_infinite_inputs() {
+    for (hx, hy, r, p_exp) in [
+        (26.0, 90.0, f32::NAN, f32::NAN),
+        (26.0, 90.0, f32::INFINITY, 4.0),
+        (f32::INFINITY, f32::INFINITY, f32::INFINITY, 4.0),
+        (f32::NAN, f32::NAN, 10.0, 4.0),
+        (-10.0, -20.0, -5.0, 4.0),
+    ] {
+        for (px, py) in [(0.0, 0.0), (1.0, 1.0)] {
+            let (d, [gx, gy]) = cpu_squircle_sdf_grad(px, py, hx, hy, r, p_exp);
+            assert!(
+                d.is_finite() && gx.is_finite() && gy.is_finite(),
+                "non-finite output for ({px}, {py}, {hx}, {hy}, {r}, {p_exp})"
+            );
+        }
+    }
+
+    assert!(cpu_smin(1.0, 2.0, f32::INFINITY).is_finite());
+    assert!(cpu_smin(2.0, 2.0, f32::NAN).is_finite());
+    assert!(cpu_smin(2.0, 2.0, -5.0).is_finite());
+    assert!(cpu_smin(2.0, 2.0, 0.0).is_finite());
+}

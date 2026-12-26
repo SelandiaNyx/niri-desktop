@@ -511,3 +511,46 @@ fn aliases_scale_120_rounding_and_hex_sanitization_edges() {
     assert!((dg - 15.0 / 255.0).abs() < 1e-6);
     assert!((db - 20.0 / 255.0).abs() < 1e-6);
 }
+
+#[test]
+fn compute_draw_rect_and_uv_rect_handle_zero_negative_tiny_and_non_finite_dims() {
+    let dims = [
+        -1920.0,
+        0.0,
+        1e-6,
+        1.0,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    for mode in WallpaperFitMode::ALL {
+        let display = FitDisplayOptions {
+            fit_mode: mode,
+            align_x: f64::NAN,
+            align_y: f64::INFINITY,
+            zoom: f64::NEG_INFINITY,
+            ..FitDisplayOptions::default()
+        };
+        for &vw in &dims {
+            for &vh in &dims {
+                let rect = compute_draw_rect(vw, vh, vw, vh, &display);
+                assert!(rect.x.is_finite());
+                assert!(rect.y.is_finite());
+                assert!(rect.width.is_finite() && rect.width >= 1.0);
+                assert!(rect.height.is_finite() && rect.height >= 1.0);
+                let uv = rect.to_uv_rect(vw, vh);
+                assert!(uv.iter().all(|c| c.is_finite()));
+                assert!(uv[2] >= 1e-6 && uv[3] >= 1e-6);
+            }
+        }
+    }
+    let mixed = compute_draw_rect(
+        f64::INFINITY,
+        1080.0,
+        f64::INFINITY,
+        1080.0,
+        &FitDisplayOptions::default(),
+    );
+    assert!(mixed.x.is_finite() && mixed.y.is_finite());
+    assert!(mixed.width.is_finite() && mixed.height.is_finite());
+}

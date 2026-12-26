@@ -72,6 +72,10 @@ fn backend_request_validation_rejects_unsafe_names_and_clamps_non_finite_floats(
     assert_eq!(clamp_finite_f64(f64::INFINITY, 0.5, 2.5, 1.0), 1.0);
     assert_eq!(clamp_finite_f64(f64::NEG_INFINITY, 0.5, 2.5, 1.0), 1.0);
     assert_eq!(clamp_finite_f64(9.0, 0.5, 2.5, 1.0), 2.5);
+    assert_eq!(clamp_finite_f64(1.5, 2.5, 0.5, 1.0), 1.5);
+    assert_eq!(clamp_finite_f64(9.0, 2.5, 0.5, 1.0), 2.5);
+    assert_eq!(clamp_finite_f64(0.5, f64::NAN, 1.0, 0.0), 0.0);
+    assert_eq!(clamp_finite_f64(0.5, 0.0, f64::INFINITY, 1.0), 1.0);
 
     let poisoned_prefs = WallpaperDisplayPrefs {
         mode: "cover".to_string(),

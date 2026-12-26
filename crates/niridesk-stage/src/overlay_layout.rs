@@ -54,10 +54,15 @@ fn estimate_text_px(text: &str, char_px: f32) -> f32 {
 }
 
 fn ceil_px_i32(px: f32, min: i32, max: i32) -> i32 {
+    let (lo, hi) = (min.min(max), min.max(max));
     if !px.is_finite() {
-        return min;
+        return lo;
     }
-    px.ceil().clamp(min as f32, max as f32) as i32
+    let ceiled = px.ceil();
+    if !ceiled.is_finite() {
+        return if ceiled.is_sign_positive() { hi } else { lo };
+    }
+    ceiled.clamp(lo as f32, hi as f32) as i32
 }
 
 fn color_u8(r: u8, g: u8, b: u8, a: u8) -> [u8; 4] {

@@ -580,4 +580,24 @@ use niridesk_design::validate_single_language_copy;
         }
     }
 
+    #[test]
+    fn resolve_clamped_scroll_target_guards_non_finite_and_overflow() {
+        use super::input_handlers::resolve_clamped_scroll_target;
+
+        assert_eq!(resolve_clamped_scroll_target(f64::NAN, 0.0, 500.0, 200.0), None);
+        assert_eq!(resolve_clamped_scroll_target(10.0, f64::NAN, 500.0, 200.0), None);
+        assert_eq!(resolve_clamped_scroll_target(10.0, 0.0, f64::NAN, 200.0), None);
+        assert_eq!(resolve_clamped_scroll_target(10.0, 0.0, 500.0, f64::NAN), None);
+        assert_eq!(resolve_clamped_scroll_target(f64::INFINITY, 0.0, 500.0, 200.0), None);
+        assert_eq!(
+            resolve_clamped_scroll_target(10.0, 0.0, f64::MAX, -f64::MAX),
+            None
+        );
+
+        assert_eq!(resolve_clamped_scroll_target(-20.0, 10.0, 500.0, 200.0), Some(10.0));
+        assert_eq!(resolve_clamped_scroll_target(150.0, 0.0, 500.0, 200.0), Some(150.0));
+        assert_eq!(resolve_clamped_scroll_target(450.0, 0.0, 500.0, 200.0), Some(300.0));
+        assert_eq!(resolve_clamped_scroll_target(50.0, 10.0, 80.0, 200.0), Some(10.0));
+    }
+
 

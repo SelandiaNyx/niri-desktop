@@ -343,9 +343,11 @@ pub(super) fn build_step_appearance(
     page
 }
 
-fn parse_hex_rgb(hex: &str) -> (f64, f64, f64) {
+pub(super) fn parse_hex_rgb(hex: &str) -> (f64, f64, f64) {
     let clean = hex.trim().trim_start_matches('#');
-    if clean.len() != 6 {
+    // Guard `is_ascii()` before fixed byte-offset slicing (`0..2`, `2..4`, `4..6`) so
+    // 6-byte multi-byte UTF-8 inputs (e.g. `"中中"`, `"#3ébbb"`) never panic on char boundaries.
+    if clean.len() != 6 || !clean.is_ascii() {
         return (0.22, 0.77, 0.73);
     }
     let r = u8::from_str_radix(&clean[0..2], 16).unwrap_or(57);

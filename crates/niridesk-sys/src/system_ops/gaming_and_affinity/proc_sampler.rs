@@ -300,7 +300,7 @@ fn read_proc_stat_with_buf(
 pub(super) fn parse_proc_stat_fields(raw: &str) -> Option<(String, i32, u64, u64)> {
     let open = raw.find('(')?;
     let (comm_and_before, after_paren) = raw.rsplit_once(") ")?;
-    let comm = sanitize_single_line_text(&comm_and_before[open + 1..], 128);
+    let comm = sanitize_single_line_text(comm_and_before.get(open + 1..)?, 128);
     let mut fields = after_paren.split_whitespace();
     // Fields after `) `: 0=state (#3), 1=ppid (#4), ..., 11=utime (#14), 12=stime (#15), ..., 19=starttime (#22)
     let ppid: i32 = fields.nth(1)?.parse().ok()?;

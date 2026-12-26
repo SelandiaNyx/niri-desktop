@@ -63,4 +63,9 @@ fn clamp_rule_ratio_guards_non_finite_and_out_of_range_values() {
     assert!((clamp_rule_ratio(2.5, 0.20, 1.0) - 1.0).abs() < 1e-6);
     assert!((clamp_rule_ratio(0.85, 0.20, 1.0) - 0.85).abs() < 1e-6);
     assert!((clamp_rule_ratio_f32(f32::NAN, 0.20, 1.0) - 0.20).abs() < 1e-6);
+    // Inverted or non-finite bounds with min > 1.0 must never panic (`safe_max >= safe_min`).
+    assert!((clamp_rule_ratio_f32(1.5, 2.0, 1.0) - 2.0).abs() < 1e-6);
+    assert!((clamp_rule_ratio_f32(1.5, 2.0, f32::NAN) - 2.0).abs() < 1e-6);
+    assert!((clamp_rule_ratio(f32::NAN, f32::NAN, f32::NAN) - 0.20).abs() < 1e-6);
+    assert!((clamp_rule_ratio(0.5, f32::INFINITY, 0.1) - 0.5).abs() < 1e-6);
 }

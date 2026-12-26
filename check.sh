@@ -50,6 +50,8 @@ step_fail() {
 
 # shellcheck source=tools/lib/check-rust-guards.sh
 source "${root}/tools/lib/check-rust-guards.sh"
+# shellcheck source=tools/lib/check-rust-guards-extra.sh
+source "${root}/tools/lib/check-rust-guards-extra.sh"
 # shellcheck source=tools/lib/check-config-guards.sh
 source "${root}/tools/lib/check-config-guards.sh"
 # shellcheck source=tools/lib/check-config-suite.sh

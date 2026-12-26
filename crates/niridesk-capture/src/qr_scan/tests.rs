@@ -197,6 +197,15 @@ fn isolated_runner_caps_stdout_at_64kib() {
     assert_eq!(stdout.len(), MAX_QR_STDOUT_BYTES);
 }
 
+#[test]
+fn parse_wifi_payload_rejects_multibyte_utf8_prefix_without_panicking() {
+    for bad in ["ééé", "abc中", "中中中中", "WIFI:", ""] {
+        assert!(parse_wifi_payload(bad).is_none(), "input {bad:?} must return None");
+    }
+    let valid = parse_wifi_payload("wifi:S:Home;;").expect("lowercase wifi prefix must parse");
+    assert_eq!(valid.ssid, "Home");
+}
+
 fn find_command_in_path_var(bin: &str, path_var: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
     let path_var = path_var?;
     use std::os::unix::fs::PermissionsExt;

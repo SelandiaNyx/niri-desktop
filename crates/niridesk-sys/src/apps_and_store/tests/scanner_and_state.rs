@@ -385,3 +385,25 @@ fn omni_ray_sqlite_clipboard_and_notification_pruning_roundtrip() {
 
     store.checkpoint_wal_passive().expect("clean passive WAL checkpoint");
 }
+
+#[test]
+fn frecency_rank_handles_case_expanding_unicode_without_panic() {
+    let content = "\
+[Desktop Entry]
+Type=Application
+Name=İnterface App
+Exec=iface-app
+";
+    let entry = parse_desktop_entry_str(
+        "iface.desktop",
+        Path::new("/usr/share/applications/iface.desktop"),
+        content,
+    )
+    .expect("parse unicode desktop entry");
+    let frec = HashMap::new();
+    let apps = [entry];
+
+    assert_eq!(rank_desktop_apps(&apps, "face", &frec, 0, 5).len(), 1);
+    assert_eq!(rank_desktop_apps(&apps, "app", &frec, 0, 5).len(), 1);
+    assert_eq!(rank_desktop_apps(&apps, "İnter", &frec, 0, 5).len(), 1);
+}

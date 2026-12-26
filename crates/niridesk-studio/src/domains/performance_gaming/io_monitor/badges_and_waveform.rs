@@ -230,7 +230,11 @@ fn nice_throughput_ceiling(samples: &VecDeque<(f64, f64)>, min_floor_bps: f64) -
         .fold(0.0_f64, f64::max);
     let target = (peak * 1.15).max(min_floor_bps);
     if !target.is_finite() {
-        return min_floor_bps.max(64_000.0);
+        return if min_floor_bps.is_finite() {
+            min_floor_bps.max(64_000.0)
+        } else {
+            64_000.0
+        };
     }
     const STEPS: &[f64] = &[
         64_000.0,
@@ -359,7 +363,7 @@ fn draw_single_series(
     max_bps: f64,
     style: &SeriesStyle<'_>,
 ) {
-    if values.len() < 2 || max_bps <= 0.0 {
+    if values.len() < 2 || !max_bps.is_finite() || max_bps <= 0.0 {
         return;
     }
     let pad_top = 8.0;
@@ -386,6 +390,10 @@ fn draw_single_series(
     let sg = f64::from(style.rgb.g) / 255.0;
     let sb = f64::from(style.rgb.b) / 255.0;
 
+    // Keep min <= max even during tiny allocation passes (h < 4.0) to avoid clamp panic.
+    let cp_min_y = 2.0_f64.min(h * 0.5);
+    let cp_max_y = (h - 2.0).max(cp_min_y);
+
     let trace_curve = |ctx: &cairo::Context| {
         ctx.move_to(pts[0].0, pts[0].1);
         for i in 0..pts.len() - 1 {
@@ -399,9 +407,9 @@ fn draw_single_series(
             };
 
             let cp1x = p1.0 + (p2.0 - p0.0) / 6.0;
-            let cp1y = (p1.1 + (p2.1 - p0.1) / 6.0).clamp(2.0, h - 2.0);
+            let cp1y = (p1.1 + (p2.1 - p0.1) / 6.0).clamp(cp_min_y, cp_max_y);
             let cp2x = p2.0 - (p3.0 - p1.0) / 6.0;
-            let cp2y = (p2.1 - (p3.1 - p1.1) / 6.0).clamp(2.0, h - 2.0);
+            let cp2y = (p2.1 - (p3.1 - p1.1) / 6.0).clamp(cp_min_y, cp_max_y);
             ctx.curve_to(cp1x, cp1y, cp2x, cp2y, p2.0, p2.1);
         }
     };

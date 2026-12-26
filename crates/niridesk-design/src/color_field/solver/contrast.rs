@@ -33,14 +33,28 @@ pub(super) fn solve_oklch_contrast(
                 .all(|&s| apca_abs_lc(rgb, s) >= target_apca)
     };
 
-    let initial = Rgb::from_oklch(base_l, base_c, hue_deg);
+    let safe_base_l = if base_l.is_finite() {
+        base_l
+    } else if dark_mode {
+        0.75
+    } else {
+        0.35
+    };
+    let safe_base_c = if base_c.is_finite() {
+        base_c.max(0.0)
+    } else {
+        0.0
+    };
+    let safe_hue_deg = if hue_deg.is_finite() { hue_deg } else { 0.0 };
+
+    let initial = Rgb::from_oklch(safe_base_l, safe_base_c, safe_hue_deg);
     if meets_both(initial) {
         return initial;
     }
 
     // Try constant-hue lightness binary search first, tapering chroma in 10% steps if needed.
     for step in 0..=8 {
-        let c = base_c * (1.0 - f64::from(step) * 0.11).max(0.0);
+        let c = safe_base_c * (1.0 - f64::from(step) * 0.11).max(0.0);
         let candidate_search = |strict_apca: bool| -> Option<Rgb> {
             let check = |rgb: Rgb| {
                 if strict_apca {
@@ -50,18 +64,18 @@ pub(super) fn solve_oklch_contrast(
                 }
             };
             let extreme_l = if dark_mode { 0.995 } else { 0.005 };
-            if !check(Rgb::from_oklch(extreme_l, c, hue_deg)) {
+            if !check(Rgb::from_oklch(extreme_l, c, safe_hue_deg)) {
                 return None;
             }
             let (mut lo, mut hi) = if dark_mode {
-                (base_l.clamp(0.05, 0.99), 0.995)
+                (safe_base_l.clamp(0.05, 0.99), 0.995)
             } else {
-                (0.005, base_l.clamp(0.01, 0.95))
+                (0.005, safe_base_l.clamp(0.01, 0.95))
             };
-            let mut best = Rgb::from_oklch(extreme_l, c, hue_deg);
+            let mut best = Rgb::from_oklch(extreme_l, c, safe_hue_deg);
             for _ in 0..16 {
                 let mid = (lo + hi) * 0.5;
-                let probe = Rgb::from_oklch(mid, c, hue_deg);
+                let probe = Rgb::from_oklch(mid, c, safe_hue_deg);
                 if check(probe) {
                     best = probe;
                     if dark_mode {
@@ -122,14 +136,33 @@ pub(super) fn derive_corridor_ansi_slot(
     let (hl, hc, hh) = harmonized.to_oklch();
 
     // Clamp hue drift to strictly `<= ±12°` around canonical corridor.
-    let mut delta = (hh - canonical_hue_deg).rem_euclid(360.0);
+    let safe_canonical_hue = if canonical_hue_deg.is_finite() {
+        canonical_hue_deg
+    } else {
+        0.0
+    };
+    let mut delta = (hh - safe_canonical_hue).rem_euclid(360.0);
     if delta > 180.0 {
         delta -= 360.0;
     }
-    let locked_h = (canonical_hue_deg + delta.clamp(-12.0, 12.0)).rem_euclid(360.0);
-    let locked_c = hc.clamp(0.09, 0.18);
+    let safe_delta = if delta.is_finite() {
+        delta.clamp(-12.0, 12.0)
+    } else {
+        0.0
+    };
+    let locked_h = (safe_canonical_hue + safe_delta).rem_euclid(360.0);
+    let locked_c = if hc.is_finite() {
+        hc.clamp(0.09, 0.18)
+    } else {
+        0.09
+    };
+    let locked_l = if hl.is_finite() {
+        hl.clamp(0.20, 0.88)
+    } else {
+        base_l
+    };
     solve_oklch_contrast(
-        hl.clamp(0.20, 0.88),
+        locked_l,
         locked_c,
         locked_h,
         &[bg, surface_high],

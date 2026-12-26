@@ -130,9 +130,16 @@ pub(crate) fn generate_adaptive_scrim_css(theme: &ResolvedTheme, boost: f32) -> 
     let b = boost.clamp(0.0, MAX_ADAPTIVE_SCRIM_BOOST);
     let r = &theme.roles;
     let e = &theme.elevation;
-    let rail_op = (e.rail_opacity + b).clamp(MIN_OPACITY_OVERRIDE, MAX_OPACITY_OVERRIDE);
-    let deck_op = (e.deck_opacity + b).clamp(MIN_OPACITY_OVERRIDE, MAX_OPACITY_OVERRIDE);
-    let osd_op = (e.osd_opacity + b).clamp(MIN_OPACITY_OVERRIDE, MAX_OPACITY_OVERRIDE);
+    let safe_op = |base: f32| -> f32 {
+        if base.is_finite() {
+            (base + b).clamp(MIN_OPACITY_OVERRIDE, MAX_OPACITY_OVERRIDE)
+        } else {
+            MAX_OPACITY_OVERRIDE
+        }
+    };
+    let rail_op = safe_op(e.rail_opacity);
+    let deck_op = safe_op(e.deck_opacity);
+    let osd_op = safe_op(e.osd_opacity);
     let rail_bg = r.surface_low.to_rgba_css(rail_op);
     let island_bg = r.surface_card.to_rgba_css(rail_op);
     let deck_bg = r.surface_card.to_rgba_css(deck_op);

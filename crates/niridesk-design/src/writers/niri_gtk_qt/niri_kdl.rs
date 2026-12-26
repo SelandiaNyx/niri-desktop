@@ -29,10 +29,15 @@ pub fn render_niri_kdl_with_rail_style(theme: &ResolvedTheme, flush_unified_spin
     let insert_to = r.secondary.to_hex_alpha(0.27);
     let recent_active = r.accent.to_hex_alpha(0.82);
     let recent_urgent = r.error.to_hex_alpha(0.82);
-    let shadow_alpha = if theme.mode.is_dark() {
+    let shadow_alpha_raw = if e.shadow_alpha.is_finite() {
         e.shadow_alpha
     } else {
-        (e.shadow_alpha * 0.42).clamp(0.10, 0.24)
+        0.0
+    };
+    let shadow_alpha = if theme.mode.is_dark() {
+        shadow_alpha_raw
+    } else {
+        (shadow_alpha_raw * 0.42).clamp(0.10, 0.24)
     };
     let shadow_hex = Rgb::BLACK.to_hex_alpha(shadow_alpha);
 
@@ -48,7 +53,7 @@ pub fn render_niri_kdl_with_rail_style(theme: &ResolvedTheme, flush_unified_spin
     let island_sh_blur = (e.shadow_blur_px as f32 * 0.78).round().max(12.0) as u16;
     let island_sh_y = (f32::from(e.shadow_offset_y_px) * 0.65).round().max(3.0) as i16;
     let island_shadow_alpha = if theme.mode.is_dark() {
-        (e.shadow_alpha * 0.76).clamp(0.18, 0.38)
+        (shadow_alpha_raw * 0.76).clamp(0.18, 0.38)
     } else {
         (shadow_alpha * 0.72).clamp(0.08, 0.16)
     };

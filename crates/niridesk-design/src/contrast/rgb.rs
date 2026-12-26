@@ -162,6 +162,9 @@ pub(super) fn channel_to_linear(channel: u8) -> f64 {
 
 /// IEC 61966-2-1 linear light encode to clamped 8-bit sRGB channel.
 pub(super) fn linear_to_channel(linear: f64) -> u8 {
+    if linear.is_nan() {
+        return 0;
+    }
     let c = linear.clamp(0.0, 1.0);
     let srgb = if c <= 0.0031308 {
         12.92 * c

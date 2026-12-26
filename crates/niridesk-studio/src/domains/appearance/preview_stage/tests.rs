@@ -68,3 +68,42 @@ fn wallpaper_preview_resolver_returns_none_gracefully_for_empty_state() {
     let lib = WallpaperLibrarySnapshot::default();
     assert!(resolve_preview_wallpaper_path(&state, &lib, None).is_none());
 }
+
+#[test]
+fn preview_cairo_survives_narrow_short_and_non_finite_dimensions() {
+    let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 160, 120).unwrap();
+    let cr = cairo::Context::new(&surf).unwrap();
+    let cfg = ActiveThemeConfig::from_files(
+        &Default::default(),
+        &Default::default(),
+        &Default::default(),
+        1.0,
+    );
+
+    // Covers `48 < work_w < 80` and `42 < work_h < 52` for both horizontal and vertical rails.
+    let sizes = [
+        (76.0, 82.0),
+        (90.0, 72.0),
+        (100.0, 84.0),
+        (110.0, 70.0),
+        (f64::NAN, 100.0),
+        (100.0, f64::NAN),
+        (f64::INFINITY, 100.0),
+        (100.0, f64::NEG_INFINITY),
+        (0.0, 0.0),
+        (-20.0, 40.0),
+    ];
+    for edge in [
+        DockEdge::Top,
+        DockEdge::Bottom,
+        DockEdge::Left,
+        DockEdge::Right,
+    ] {
+        let mut c = cfg.clone();
+        c.rail_edge = edge;
+        for (w, h) in sizes {
+            draw_desktop_preview(&cr, w, h, &c, None);
+            draw_lock_preview(&cr, w, h, &c, None);
+        }
+    }
+}

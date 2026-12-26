@@ -1,10 +1,13 @@
 //! Unit tests verifying strict single-language copy purity and SI metric formatters for
 //! `"perf-net-disk-io"`.
 
-use niridesk_design::{tr, validate_single_language_copy};
+use std::collections::VecDeque;
+
+use niridesk_design::{Rgb, tr, validate_single_language_copy};
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{DiskIoRate, NetInterfaceIoRate, NetInterfaceKind};
 
+use super::badges_and_waveform::{WaveformPalette, draw_dual_throughput_waveform};
 use super::formatters::{
     format_disk_metrics, format_disk_summary, format_iops_compact, format_net_summary,
     format_nic_kind_label, format_nic_metrics, format_rate_compact,
@@ -88,5 +91,44 @@ fn io_monitor_copy_and_metric_formatters_pass_strict_single_language_validation(
                 "invalid io_monitor copy ({loc:?}): {copy:?}"
             );
         }
+    }
+}
+
+#[test]
+fn dual_throughput_waveform_handles_tiny_heights_and_non_finite_inputs() {
+    let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 32, 16)
+        .expect("cairo image surface");
+    let cr = cairo::Context::new(&surface).expect("cairo context");
+    let primary = Rgb { r: 80, g: 160, b: 255 };
+    let secondary = Rgb { r: 120, g: 220, b: 140 };
+    let sunken = Rgb { r: 16, g: 20, b: 28 };
+    let ink_muted = Rgb { r: 160, g: 170, b: 185 };
+    let palette = WaveformPalette {
+        primary: &primary,
+        secondary: &secondary,
+        sunken: &sunken,
+        ink_muted: &ink_muted,
+    };
+    let dirty_samples = VecDeque::from([
+        (f64::NAN, 128.0),
+        (512.0, f64::INFINITY),
+        (f64::NEG_INFINITY, -10.0),
+        (2_048.0, 1_024.0),
+    ]);
+    // Degenerate dimensions (including 0 < h < 4.0 where naive clamp(2.0, h - 2.0) panics)
+    // and non-finite floor ceilings must not panic.
+    for (w, h, floor) in [
+        (0.0, 16.0, 64_000.0),
+        (16.0, 0.0, 64_000.0),
+        (32.0, 1.0, 64_000.0),
+        (32.0, 2.0, 64_000.0),
+        (32.0, 3.9, 64_000.0),
+        (f64::NAN, 16.0, 64_000.0),
+        (32.0, f64::INFINITY, 64_000.0),
+        (32.0, 16.0, f64::NAN),
+        (32.0, 16.0, f64::INFINITY),
+        (32.0, 16.0, -5.0),
+    ] {
+        draw_dual_throughput_waveform(&cr, w, h, &dirty_samples, floor, &palette);
     }
 }

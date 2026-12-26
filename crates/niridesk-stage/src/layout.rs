@@ -155,7 +155,8 @@ pub fn compute_rail_layout(
     let top_len = ((usable_major as f32 * 0.19).round() as i32).clamp(64, 180);
     let bottom_len = ((usable_major as f32 * 0.19).round() as i32).clamp(64, 180);
     let max_center = (usable_major - top_len - bottom_len - 2 * PILL_GAP_PX).max(64);
-    let base_center = ((usable_major as f32 * 0.30).round() as i32).clamp(72, max_center);
+    let base_center =
+        ((usable_major as f32 * 0.30).round() as i32).clamp(72.min(max_center), max_center);
     let center_len =
         base_center + ((max_center - base_center) as f32 * morph).round() as i32;
 
@@ -284,8 +285,12 @@ fn append_squircle_scanlines(out: &mut Vec<IntRect>, rect: IntRect, radius_px: f
     if rect.is_empty() {
         return;
     }
-    let max_r = (rect.width.min(rect.height) as f32 * 0.5).floor();
-    let r = radius_px.clamp(0.0, max_r).floor() as i32;
+    let max_r = (rect.width.min(rect.height) as f32 * 0.5).floor().max(0.0);
+    let r = if radius_px.is_finite() {
+        radius_px.clamp(0.0, max_r).floor() as i32
+    } else {
+        0
+    };
     if r <= 1 {
         out.push(rect);
         return;
@@ -299,7 +304,7 @@ fn append_squircle_scanlines(out: &mut Vec<IntRect>, rect: IntRect, radius_px: f
         let t = (dy / rf).clamp(0.0, 1.0);
         let dx_norm = (1.0 - t.powf(p)).max(0.0).powf(inv_p);
         let inset = (rf * (1.0 - dx_norm)).ceil() as i32;
-        inset.clamp(0, (rect.width / 2).saturating_sub(1))
+        inset.clamp(0, (rect.width / 2).saturating_sub(1).max(0))
     };
 
     // Emit top rounded cap with run-length coalescing.

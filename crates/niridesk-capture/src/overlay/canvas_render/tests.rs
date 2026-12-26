@@ -228,3 +228,44 @@ fn render_guards_skip_non_finite_zero_and_negative_inputs() -> Result<(), Captur
     surface.flush();
     Ok(())
 }
+
+#[test]
+fn commit_selection_crop_guards_tiny_zero_and_non_finite_frames() -> Result<(), CaptureError> {
+    let mut st = sample_session_state(OverlayPhase::Selecting, false)?;
+    st.full_frame = Some(CapturedFrame {
+        width: 2,
+        height: 2,
+        rgba: vec![128_u8; 2 * 2 * 4],
+        logical_x: 0,
+        logical_y: 0,
+        logical_width: 2,
+        logical_height: 2,
+        scale: 1.0,
+        output_name: Some("DP-1".into()),
+        source_format: ShmPixelFormat::Xrgb8888,
+        y_inverted: false,
+        transform: OutputTransform::Normal,
+    });
+    st.commit_selection_crop(RectF::new(-5.0, -5.0, 20.0, 20.0))?;
+    assert_eq!(st.selection_local, RectF::new(0.0, 0.0, 2.0, 2.0));
+
+    st.commit_selection_crop(RectF::new(f64::NAN, f64::INFINITY, f64::NAN, -1.0))?;
+    assert_eq!(st.selection_local, RectF::new(0.0, 0.0, 2.0, 2.0));
+
+    st.full_frame = Some(CapturedFrame {
+        width: 0,
+        height: 0,
+        rgba: Vec::new(),
+        logical_x: 0,
+        logical_y: 0,
+        logical_width: 0,
+        logical_height: 0,
+        scale: 1.0,
+        output_name: Some("DP-1".into()),
+        source_format: ShmPixelFormat::Xrgb8888,
+        y_inverted: false,
+        transform: OutputTransform::Normal,
+    });
+    assert!(st.commit_selection_crop(RectF::new(0.0, 0.0, 10.0, 10.0)).is_err());
+    Ok(())
+}

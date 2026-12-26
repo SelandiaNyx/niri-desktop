@@ -94,10 +94,16 @@ pub(super) fn is_safe_wallpaper_path(path: &str) -> bool {
             .any(|c| c.is_control() || is_bidi_or_invisible_format(c))
 }
 
-/// Defense-in-depth clamp rejecting `NaN` and infinities before serializing IPC floats.
+/// Defense-in-depth clamp rejecting `NaN`/infinities and normalizing inverted bounds before
+/// serializing IPC floats.
 pub(super) fn clamp_finite_f64(value: f64, min: f64, max: f64, fallback: f64) -> f64 {
+    let (lo, hi) = if min.is_finite() && max.is_finite() {
+        if min <= max { (min, max) } else { (max, min) }
+    } else {
+        return fallback;
+    };
     if value.is_finite() {
-        value.clamp(min, max)
+        value.clamp(lo, hi)
     } else {
         fallback
     }

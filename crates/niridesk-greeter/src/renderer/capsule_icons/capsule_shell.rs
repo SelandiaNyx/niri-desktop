@@ -19,7 +19,9 @@ use niridesk_design::{ResolvedTheme, Rgb};
 use niridesk_lock::renderer::{RenderError, verifying_pulse_factor};
 
 use super::super::types_copy::{GreeterAuthVisualState, GreeterFocus, HitRect, HoveredTarget};
-use super::guards::{finite_or, safe_alpha, safe_phase, safe_radius, safe_stroke_width};
+use super::guards::{
+    finite_or, safe_alpha, safe_phase, safe_radius, safe_scale, safe_spine_width, safe_stroke_width,
+};
 use super::vector_icons::{draw_vector_key_prompt_icon, draw_vector_padlock};
 
 /// Paint the capsule's shadow stack, translucent glass card, specular rim, optional accent spine,
@@ -35,6 +37,7 @@ pub(super) fn draw_capsule_shell(
     hovered: Option<HoveredTarget>,
     auth_state: &GreeterAuthVisualState<'_>,
 ) -> Result<(), RenderError> {
+    let s = safe_scale(s);
     let r = &theme.roles;
     let dark = theme.mode.is_dark();
     let x = rect.x;
@@ -81,7 +84,7 @@ pub(super) fn draw_capsule_shell(
             _ => r.accent,
         };
         set_rgb_alpha(cr, spine_color, 0.92);
-        let spine_w = (f64::from(theme.geometry.accent_spine_px) * s).clamp(2.0 * s, 3.5 * s);
+        let spine_w = safe_spine_width(theme.geometry.accent_spine_px, s);
         let spine_h = (h - (26.0 * s)).max(2.0 * s);
         let spine_r = safe_radius(spine_w * 0.5, spine_w.min(spine_h) * 0.5);
         rounded_rect(cr, x + (5.0 * s), y + (13.0 * s), spine_w, spine_h, spine_r);
@@ -146,6 +149,7 @@ pub(super) fn draw_capsule_leading_icon(
     theme: &ResolvedTheme,
     auth_state: &GreeterAuthVisualState<'_>,
 ) -> Result<(), RenderError> {
+    let s = safe_scale(s);
     let r = &theme.roles;
     match auth_state {
         GreeterAuthVisualState::Verifying { spinner_phase, .. }

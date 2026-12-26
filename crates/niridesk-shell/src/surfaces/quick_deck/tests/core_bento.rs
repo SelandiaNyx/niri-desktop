@@ -21,8 +21,8 @@ use super::super::connectivity::{
     format_bluetooth_tile_subtitle, format_wifi_tile_subtitle,
 };
 use super::super::media_telemetry::{
-    MAX_WAVEFORM_SAMPLES, compute_telemetry_sample_signature, draw_compact_waveform,
-    push_waveform_sample,
+    MAX_WAVEFORM_SAMPLES, clamp_curve_control_y, compute_telemetry_sample_signature,
+    draw_compact_waveform, push_waveform_sample,
 };
 use super::super::{QuickDeckSurface, step_ring_index};
 use crate::state::{ShellModel, UiEvent};
@@ -549,5 +549,45 @@ fn quick_deck_accordion_weak_wiring_collapses_siblings_and_releases_on_drop() {
         assert!(sink_weak.upgrade().is_none());
         assert!(win_weak.upgrade().is_none());
     });
+}
+
+#[test]
+fn clamp_curve_control_y_handles_thin_heights_and_non_finite_values() {
+    // Normal height preserves exact `[1.5, h - 1.5]` clamping.
+    assert_eq!(clamp_curve_control_y(-5.0, 24.0), 1.5);
+    assert_eq!(clamp_curve_control_y(12.0, 24.0), 12.0);
+    assert_eq!(clamp_curve_control_y(30.0, 24.0), 22.5);
+    assert_eq!(clamp_curve_control_y(f64::NAN, 24.0), 1.5);
+    assert_eq!(clamp_curve_control_y(f64::INFINITY, 24.0), 1.5);
+    assert_eq!(clamp_curve_control_y(f64::NEG_INFINITY, 24.0), 1.5);
+
+    // Exact boundary (`h == 3.0`) and thin surfaces (`1.0 < h < 3.0`) never panic.
+    assert_eq!(clamp_curve_control_y(0.0, 3.0), 1.5);
+    assert_eq!(clamp_curve_control_y(9.0, 3.0), 1.5);
+    assert_eq!(clamp_curve_control_y(0.0, 2.0), 1.0);
+    assert_eq!(clamp_curve_control_y(2.0, 2.0), 1.0);
+    assert_eq!(clamp_curve_control_y(f64::NAN, 2.0), 1.0);
+
+    // Degenerate heights return `0.0` cleanly.
+    assert_eq!(clamp_curve_control_y(5.0, 0.0), 0.0);
+    assert_eq!(clamp_curve_control_y(5.0, -4.0), 0.0);
+    assert_eq!(clamp_curve_control_y(5.0, f64::NAN), 0.0);
+    assert_eq!(clamp_curve_control_y(5.0, f64::INFINITY), 0.0);
+
+    // Offscreen Cairo draw at `h = 2.0` with >= 2 samples exercises the curve branch safely.
+    let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 32, 2).unwrap();
+    let cr = cairo::Context::new(&surf).unwrap();
+    let mut samples = VecDeque::new();
+    push_waveform_sample(&mut samples, 10.0);
+    push_waveform_sample(&mut samples, 90.0);
+    draw_compact_waveform(
+        &cr,
+        32.0,
+        2.0,
+        &samples,
+        Rgb::new(57, 197, 187),
+        Rgb::new(16, 20, 28),
+        Rgb::new(90, 100, 120),
+    );
 }
 

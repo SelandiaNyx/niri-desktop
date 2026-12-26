@@ -52,7 +52,7 @@ pub(super) fn safe_font_scale(raw: f64) -> f64 {
 #[inline]
 pub(super) fn safe_shake_offset_px(raw_offset_px: f64, scale: f64) -> f64 {
     if raw_offset_px.is_finite() && scale.is_finite() {
-        (raw_offset_px * scale).round()
+        finite_or((raw_offset_px * scale).round(), 0.0)
     } else {
         0.0
     }

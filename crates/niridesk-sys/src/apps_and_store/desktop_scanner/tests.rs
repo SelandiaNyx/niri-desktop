@@ -66,3 +66,19 @@ fn bounded_reader_skips_directories_and_exec_rejects_nul_bytes() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn exec_argv_handles_non_ascii_whitespace_and_multibyte_percent_tokens() {
+    assert_eq!(
+        parse_xdg_exec_argv("myapp\u{3000}--flag\u{00A0}val"),
+        vec!["myapp".to_string(), "--flag".to_string(), "val".to_string()]
+    );
+    assert_eq!(
+        parse_xdg_exec_argv("myapp %🦀"),
+        vec!["myapp".to_string(), "%🦀".to_string()]
+    );
+    assert_eq!(
+        parse_xdg_exec_argv("myapp \"a\u{3000}b\""),
+        vec!["myapp".to_string(), "a\u{3000}b".to_string()]
+    );
+}

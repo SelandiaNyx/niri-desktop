@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use niridesk_sys::{SniItemCategory, SniItemSnapshot, SniItemStatus};
 
-use super::raster_io::{find_icon_file_in_dir, load_pixbuf_as_centered_rgba8};
+use super::raster_io::{find_icon_file_in_dir, load_pixbuf_as_centered_rgba8, resize_rgba8_bilinear};
 use super::resolvers::resolve_sni_tray_icon_rgba8;
 
 fn unique_tmp_dir(tag: &str) -> std::path::PathBuf {
@@ -87,4 +87,23 @@ fn resolve_sni_tray_icon_rejects_relative_and_traversal_direct_paths() {
         ..base
     };
     assert!(resolve_sni_tray_icon_rgba8(&rel, 26).is_none());
+}
+
+#[test]
+fn resize_rgba8_bilinear_rejects_degenerate_inputs_and_handles_unit_source() {
+    assert_eq!(resize_rgba8_bilinear(&[], 0, 1, 4, 4), None);
+    assert_eq!(resize_rgba8_bilinear(&[], 1, 0, 4, 4), None);
+    assert_eq!(resize_rgba8_bilinear(&[0; 16], 2, 2, 0, 4), None);
+    assert_eq!(resize_rgba8_bilinear(&[0; 16], 2, 2, 4, 0), None);
+    assert_eq!(resize_rgba8_bilinear(&[0; 15], 2, 2, 4, 4), None);
+
+    // 1x1 source hits the `(sh - 1.0) == 0.0` / `(sw - 1.0) == 0.0` clamp boundary.
+    let one = [10_u8, 20, 30, 255];
+    assert_eq!(resize_rgba8_bilinear(&one, 1, 1, 4, 4), Some(one.repeat(16)));
+
+    // 4x1 strip into 2x2 keeps aspect ratio with bottom transparent letterbox row.
+    let strip = [200_u8, 100, 50, 255].repeat(4);
+    let mut expected = [200_u8, 100, 50, 255].repeat(2);
+    expected.extend_from_slice(&[0_u8; 8]);
+    assert_eq!(resize_rgba8_bilinear(&strip, 4, 1, 2, 2), Some(expected));
 }

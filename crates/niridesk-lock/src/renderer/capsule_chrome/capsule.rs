@@ -23,7 +23,9 @@ use super::super::types_copy::{
     AuthVisualState, capsule_error_label, capsule_idle_placeholder, capsule_verifying_label,
     verifying_pulse_factor,
 };
-use super::guards::{finite_phase, finite_scale, is_finite_rect};
+use super::guards::{
+    finite_phase, finite_scale, is_finite_rect, safe_shadow_alpha, safe_spine_width,
+};
 use super::indicators::{draw_typing_dots_and_keycap, draw_vector_padlock, draw_verifying_spinner};
 
 #[allow(clippy::too_many_arguments)] // Cairo draw primitive takes explicit rect, theme, auth, and font stacks (11 > 7).
@@ -167,13 +169,10 @@ fn draw_capsule_shell(
     theme: &ResolvedTheme,
     auth_state: &AuthVisualState,
 ) -> Result<(), RenderError> {
+    let s = finite_scale(s);
     let r = &theme.roles;
     let dark = theme.mode.is_dark();
-    let shadow_layer_alpha = if dark {
-        (f64::from(theme.elevation.shadow_alpha) * 0.30).clamp(0.08, 0.16)
-    } else {
-        (f64::from(theme.elevation.shadow_alpha) * 0.14).clamp(0.03, 0.08)
-    };
+    let shadow_layer_alpha = safe_shadow_alpha(theme.elevation.shadow_alpha, dark);
 
     for i in 0..3 {
         let spread = f64::from(i + 1) * 3.5 * s;
@@ -207,7 +206,7 @@ fn draw_capsule_shell(
             _ => r.accent,
         };
         set_rgb_alpha(cr, spine_color, 0.92);
-        let spine_w = (f64::from(theme.geometry.accent_spine_px) * s).clamp(2.0 * s, 3.5 * s);
+        let spine_w = safe_spine_width(theme.geometry.accent_spine_px, s);
         rounded_rect(
             cr,
             x + (5.0 * s),

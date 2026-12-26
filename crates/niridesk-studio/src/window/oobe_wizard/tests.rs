@@ -4,6 +4,7 @@
 use niridesk_design::{find_preset, tr, validate_single_language_copy};
 use niridesk_ipc::UiLocale;
 
+use super::steps_identity_look::parse_hex_rgb;
 use super::steps_readiness_keys::OOBE_SHORTCUTS;
 use super::{CURATED_OOBE_PRESETS, OOBE_STEP_COUNT, next_button_label, step_badge_text};
 
@@ -82,4 +83,28 @@ fn oobe_chrome_and_shortcuts_pass_single_language_audit() {
                 .unwrap_or_else(|e| panic!("OOBE copy violation ({loc}): {s:?} -> {e}"));
         }
     }
+}
+
+#[test]
+fn parse_hex_rgb_handles_valid_and_multibyte_six_byte_inputs_without_panic() {
+    let (r, g, b) = parse_hex_rgb("#39c5bb");
+    assert!((r - 57.0 / 255.0).abs() < 1e-12);
+    assert!((g - 197.0 / 255.0).abs() < 1e-12);
+    assert!((b - 187.0 / 255.0).abs() < 1e-12);
+
+    assert_eq!(parse_hex_rgb("  #ff0080  "), (1.0, 0.0, 128.0 / 255.0));
+    assert_eq!(parse_hex_rgb("#fff"), (0.22, 0.77, 0.73));
+    assert_eq!(parse_hex_rgb(""), (0.22, 0.77, 0.73));
+
+    // All 6-byte multi-byte UTF-8 inputs used to panic on `&clean[0..2]` / `[2..4]` / `[4..6]`.
+    for hostile in ["#中中", "ééé", "#3ébbb", "39ébb", "#😀ab"] {
+        assert_eq!(hostile.trim().trim_start_matches('#').len(), 6);
+        assert_eq!(parse_hex_rgb(hostile), (0.22, 0.77, 0.73));
+    }
+
+    // ASCII 6-byte non-hex behavior remains unchanged.
+    let (fr, fg, fb) = parse_hex_rgb("ZZZZZZ");
+    assert!((fr - 57.0 / 255.0).abs() < 1e-12);
+    assert!((fg - 197.0 / 255.0).abs() < 1e-12);
+    assert!((fb - 187.0 / 255.0).abs() < 1e-12);
 }

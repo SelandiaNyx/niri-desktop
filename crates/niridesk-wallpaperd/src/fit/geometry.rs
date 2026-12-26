@@ -57,8 +57,16 @@ impl DrawRect {
     /// `media_uv = (screen_uv - offset) / scale`
     /// where `screen_uv` has `(0, 0)` at top-left and `(1, 1)` at bottom-right.
     pub fn to_uv_rect(self, viewport_w: f64, viewport_h: f64) -> [f32; 4] {
-        let vw = viewport_w.max(1.0);
-        let vh = viewport_h.max(1.0);
+        let vw = if viewport_w.is_finite() {
+            viewport_w.max(1.0)
+        } else {
+            1.0
+        };
+        let vh = if viewport_h.is_finite() {
+            viewport_h.max(1.0)
+        } else {
+            1.0
+        };
         [
             (self.x / vw) as f32,
             (self.y / vh) as f32,
@@ -77,10 +85,11 @@ pub fn compute_draw_rect(
     media_h: f64,
     display: &FitDisplayOptions,
 ) -> DrawRect {
-    let vw = viewport_w.max(1.0);
-    let vh = viewport_h.max(1.0);
-    let mw = media_w.max(1.0);
-    let mh = media_h.max(1.0);
+    let finite_pos = |v: f64| if v.is_finite() { v.max(1.0) } else { 1.0 };
+    let vw = finite_pos(viewport_w);
+    let vh = finite_pos(viewport_h);
+    let mw = finite_pos(media_w);
+    let mh = finite_pos(media_h);
 
     let effective = resolve_effective_fit_mode(
         display.fit_mode,

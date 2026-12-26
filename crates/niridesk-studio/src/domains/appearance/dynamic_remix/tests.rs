@@ -4,8 +4,8 @@ use niridesk_design::{ContrastShieldReport, ContrastTierMetric, Rgb};
 use niridesk_ipc::UiLocale;
 
 use super::decode_and_metrics::{
-    DEFAULT_FALLBACK_SEEDS, format_contrast_shield_badge_from_report, format_tier_metric_text,
-    normalized_five_seeds, pixbuf_channels_to_rgba,
+    DEFAULT_FALLBACK_SEEDS, clamp_metric_non_neg, format_contrast_shield_badge_from_report,
+    format_tier_metric_text, normalized_five_seeds, pixbuf_channels_to_rgba,
 };
 
 #[test]
@@ -99,4 +99,21 @@ fn contrast_shield_formatting_and_seed_normalization_preserve_fallbacks() {
     assert_eq!(seeds[0], Rgb::hex("#112233"));
     assert_eq!(seeds[1], Rgb::hex(DEFAULT_FALLBACK_SEEDS[1]));
     assert_eq!(seeds[4], Rgb::hex(DEFAULT_FALLBACK_SEEDS[4]));
+}
+
+#[test]
+fn clamp_metric_non_neg_guards_invalid_bounds_and_non_finite_values() {
+    assert_eq!(clamp_metric_non_neg(7.5, 21.0), 7.5);
+    assert_eq!(clamp_metric_non_neg(-3.0, 21.0), 0.0);
+    assert_eq!(clamp_metric_non_neg(99.0, 21.0), 21.0);
+    assert_eq!(clamp_metric_non_neg(f64::NAN, 21.0), 0.0);
+    assert_eq!(clamp_metric_non_neg(f64::INFINITY, 21.0), 0.0);
+    assert_eq!(clamp_metric_non_neg(5.0, -1.0), 0.0);
+    assert_eq!(clamp_metric_non_neg(5.0, 0.0), 0.0);
+    assert_eq!(clamp_metric_non_neg(5.0, f64::NAN), 0.0);
+    assert_eq!(clamp_metric_non_neg(5.0, f64::INFINITY), 0.0);
+    assert_eq!(
+        format_tier_metric_text("Bg", f64::NAN, f64::INFINITY, false),
+        "Bg AA 0.0:1 · Lc 0"
+    );
 }

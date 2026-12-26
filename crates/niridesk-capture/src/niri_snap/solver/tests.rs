@@ -270,3 +270,48 @@ fn magnetism_handles_point_snap_reverse_drag_and_guide_dedup() {
     assert_eq!(dup.guides.vertical_x.len(), 1);
     assert!(dup.matched_target_id.is_none());
 }
+
+#[test]
+fn scrolling_strip_handles_zero_negative_and_non_finite_output_rect() {
+    let win = NiriWindowRaw {
+        id: 1,
+        title: Some("A".to_string()),
+        app_id: None,
+        workspace_id: Some(1),
+        is_focused: true,
+        is_floating: false,
+        layout: NiriWindowLayoutRaw {
+            pos_in_scrolling_layout: Some([1, 1]),
+            tile_size: [200.0, 200.0],
+            window_size: [200, 200],
+            tile_pos_in_workspace_view: None,
+            window_offset_in_tile: [0.0, 0.0],
+        },
+    };
+    let bad_rects = [
+        RectF::new(0.0, 0.0, 0.0, 600.0),
+        RectF::new(0.0, 0.0, 800.0, -10.0),
+        RectF::new(0.0, 0.0, f64::NAN, 600.0),
+        RectF::new(f64::INFINITY, 0.0, 800.0, 600.0),
+    ];
+    for rect in bad_rects {
+        assert!(reconstruct_scrolling_strip_targets("DP-1", rect, &[&win]).is_empty());
+    }
+    let nan_win = NiriWindowRaw {
+        layout: NiriWindowLayoutRaw {
+            pos_in_scrolling_layout: Some([1, 1]),
+            tile_size: [f64::NAN, f64::NAN],
+            window_size: [200, 200],
+            tile_pos_in_workspace_view: None,
+            window_offset_in_tile: [0.0, 0.0],
+        },
+        ..win
+    };
+    let targets = reconstruct_scrolling_strip_targets(
+        "DP-1",
+        RectF::new(0.0, 0.0, 800.0, 600.0),
+        &[&nan_win],
+    );
+    assert_eq!(targets.len(), 1);
+    assert!(targets[0].rect.y.is_finite());
+}

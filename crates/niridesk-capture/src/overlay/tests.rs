@@ -106,3 +106,47 @@ use niridesk_wayland::CapturedFrame;
             }
         }
     }
+
+    #[test]
+    fn magnifier_loupe_skips_zero_short_and_non_finite_inputs() {
+        let mut theme = default_preset().resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
+        theme.font_scale = f32::NAN;
+        let ct = CaptureTheme {
+            theme,
+            locale: UiLocale::EnUs,
+        };
+        let surface = ImageSurface::create(Format::ARgb32, 64, 64).unwrap();
+        let cr = Context::new(&surface).unwrap();
+
+        let make_frame = |w: u32, h: u32, rgba: Vec<u8>| CapturedFrame {
+            width: w,
+            height: h,
+            rgba,
+            logical_x: 0,
+            logical_y: 0,
+            logical_width: w,
+            logical_height: h,
+            scale: 1.0,
+            output_name: Some("DP-1".into()),
+            source_format: ShmPixelFormat::Xrgb8888,
+            y_inverted: false,
+            transform: OutputTransform::Normal,
+        };
+
+        let zero_w = make_frame(0, 10, Vec::new());
+        let zero_h = make_frame(10, 0, Vec::new());
+        let short_buf = make_frame(4, 4, vec![0_u8; 8]);
+        let valid = make_frame(4, 4, vec![96_u8; 4 * 4 * 4]);
+
+        draw_magnifier_loupe(&cr, &zero_w, Point::new(0.0, 0.0), 100.0, 100.0, &ct).unwrap();
+        draw_magnifier_loupe(&cr, &zero_h, Point::new(0.0, 0.0), 100.0, 100.0, &ct).unwrap();
+        draw_magnifier_loupe(&cr, &short_buf, Point::new(1.0, 1.0), 100.0, 100.0, &ct).unwrap();
+        draw_magnifier_loupe(&cr, &valid, Point::new(f64::NAN, 1.0), 100.0, 100.0, &ct).unwrap();
+        draw_magnifier_loupe(&cr, &valid, Point::new(1.0, 1.0), 0.0, 100.0, &ct).unwrap();
+        draw_magnifier_loupe(&cr, &valid, Point::new(1.0, 1.0), 100.0, f64::NAN, &ct).unwrap();
+        // Valid frame with NaN font_scale must still render cleanly without panicking.
+        draw_magnifier_loupe(&cr, &valid, Point::new(10.0, 10.0), 100.0, 100.0, &ct).unwrap();
+
+        drop(cr);
+        surface.flush();
+    }

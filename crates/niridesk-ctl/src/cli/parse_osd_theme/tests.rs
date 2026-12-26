@@ -603,3 +603,33 @@ fn osd_and_theme_reject_non_finite_floats_double_percent_and_bidi_inputs() {
     let rendered = err.to_string();
     assert!(rendered.chars().all(|c| !c.is_control() && !ALL_BIDI_17.contains(&c)));
 }
+
+#[test]
+fn parse_ratio_in_range_guards_inverted_and_non_finite_bounds() {
+    // Narrow inversion within 1e-5 tolerance used to slip past value checks and panic in clamp().
+    assert!(parse_ratio_in_range("theme-reload", "--opacity", "0.500005", 0.50001, 0.5).is_err());
+    assert!(parse_ratio_in_range("theme-reload", "--opacity", "0.7", 0.9, 0.5).is_err());
+    assert!(parse_ratio_in_range("theme-reload", "--opacity", "0.5", f32::NAN, 1.0).is_err());
+    assert!(parse_ratio_in_range("theme-reload", "--opacity", "0.5", 0.0, f32::NAN).is_err());
+    assert!(parse_ratio_in_range("theme-reload", "--opacity", "0.5", f32::NAN, f32::NAN).is_err());
+    assert!(
+        parse_ratio_in_range("theme-reload", "--opacity", "0.5", f32::NEG_INFINITY, 1.0).is_err()
+    );
+    assert!(parse_ratio_in_range("theme-reload", "--opacity", "0.5", 0.0, f32::INFINITY).is_err());
+
+    // Valid equal and boundary ranges continue to clamp cleanly without behavior change.
+    assert_eq!(
+        parse_ratio_in_range("theme-reload", "--opacity", "0.5", 0.5, 0.5).expect("equal bounds"),
+        0.5
+    );
+    assert_eq!(
+        parse_ratio_in_range("theme-reload", "--opacity", "0.649995", 0.65, 1.0)
+            .expect("lower tolerance"),
+        0.65
+    );
+    assert_eq!(
+        parse_ratio_in_range("theme-reload", "--opacity", "100.0005%", 0.65, 1.0)
+            .expect("upper tolerance"),
+        1.0
+    );
+}

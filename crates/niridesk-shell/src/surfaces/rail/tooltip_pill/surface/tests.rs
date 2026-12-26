@@ -47,6 +47,16 @@ fn compute_tooltip_margins_clamps_all_four_edges_and_small_monitors() {
         compute_tooltip_margins(DockEdge::Top, 10, 10, 100, 100, 300, 150),
         (TOOLTIP_RAIL_GAP_PX, TOOLTIP_EDGE_CLAMP_PX)
     );
+
+    // Extreme i32 inputs saturate cleanly without overflow or min > max panics.
+    assert_eq!(
+        compute_tooltip_margins(DockEdge::Top, i32::MIN, 0, i32::MIN, 100, i32::MAX, 40),
+        (TOOLTIP_RAIL_GAP_PX, TOOLTIP_EDGE_CLAMP_PX)
+    );
+    assert_eq!(
+        compute_tooltip_margins(DockEdge::Left, 0, i32::MAX, 100, i32::MIN, 120, i32::MAX),
+        (TOOLTIP_RAIL_GAP_PX, TOOLTIP_EDGE_CLAMP_PX)
+    );
 }
 
 #[test]

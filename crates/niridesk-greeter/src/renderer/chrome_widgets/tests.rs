@@ -66,6 +66,9 @@ fn chrome_widgets_guard_non_finite_geometry_and_scale_without_poisoning_cairo() 
     assert_eq!(safe_alpha(f64::INFINITY), 0.0);
     assert_eq!(safe_alpha(1.5), 1.0);
     assert_eq!(safe_radius(f64::NAN, 40.0), 0.0);
+    assert_eq!(safe_radius(10.0, -40.0), 0.0);
+    assert_eq!(safe_radius(10.0, f64::NAN), 0.0);
+    assert_eq!(safe_radius(10.0, f64::INFINITY), 0.0);
     assert_eq!(safe_radius(999.0, 40.0), 20.0);
     assert_eq!(safe_pango_i32(f64::NAN), 0);
     assert!(safe_pango_width_i32(f64::INFINITY) >= 1);

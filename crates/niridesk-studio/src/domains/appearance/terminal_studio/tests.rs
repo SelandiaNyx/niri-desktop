@@ -7,7 +7,9 @@
 use niridesk_design::{ColorMode, EyeCareMode, find_preset, tr, validate_single_language_copy};
 use niridesk_ipc::UiLocale;
 
-use super::preview_and_helpers::format_terminal_preview_css;
+use super::preview_and_helpers::{
+    finite_clamp_f32, format_opacity_badge, format_terminal_preview_css,
+};
 
 #[test]
 fn terminal_studio_copy_passes_strict_single_language_audit() {
@@ -91,4 +93,17 @@ fn terminal_preview_css_passes_gtk4_blacklist() {
     assert!(css.contains(".nd-terminal-preview"));
     assert!(css.contains(".nd-terminal-preview-bar"));
     assert!(css.contains(".nd-terminal-preview-body"));
+}
+
+#[test]
+fn finite_clamp_f32_guards_swapped_and_non_finite_bounds() {
+    assert_eq!(finite_clamp_f32(0.8, 0.4, 1.0, 0.94), 0.8);
+    assert_eq!(finite_clamp_f32(f32::NAN, 0.4, 1.0, 0.94), 0.94);
+    assert_eq!(finite_clamp_f32(0.8, 1.0, 0.4, 0.94), 0.8);
+    assert_eq!(finite_clamp_f32(f32::NAN, 1.0, 0.4, f32::NAN), 0.4);
+    assert_eq!(finite_clamp_f32(0.2, 0.4, f32::NAN, 0.94), 0.4);
+    assert_eq!(finite_clamp_f32(0.2, f32::INFINITY, 1.0, 0.94), 1.0);
+    assert_eq!(finite_clamp_f32(0.8, f32::NAN, f32::INFINITY, 0.94), 0.94);
+    assert_eq!(finite_clamp_f32(f32::NAN, f32::NAN, f32::INFINITY, f32::NAN), 0.0);
+    assert_eq!(format_opacity_badge(f32::NAN), "94%");
 }

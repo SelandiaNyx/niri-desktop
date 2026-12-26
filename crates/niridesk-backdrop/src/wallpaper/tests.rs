@@ -677,3 +677,56 @@ fn extract_dither_blur_and_bgrx_respect_stride_padding_and_extremes() {
     box_blur_rgb_3pass(&mut square, 3, 3, usize::MAX);
     assert!(square.iter().all(|&b| b == 77));
 }
+
+#[test]
+fn glass_and_battery_badge_extreme_clamp_boundaries() {
+    let theme = default_preset().resolve(ColorMode::Dark, EyeCareMode::Standard, false);
+    for box_h in [-10.0, 0.0, f64::NAN, f64::NEG_INFINITY, f64::INFINITY] {
+        for s in [-2.0, 0.0, 1.0, f64::NAN, f64::INFINITY, f64::MAX] {
+            assert_eq!(crate::glass::pill_corner_radius(&theme, box_h, s), 0.0);
+            assert_eq!(crate::glass::capsule_corner_radius(&theme, box_h, s), 0.0);
+            assert_eq!(crate::glass::control_corner_radius(&theme, box_h, s), 0.0);
+        }
+    }
+    let subnormal_h = f64::from_bits(1);
+    for s in [1.0, f64::MAX] {
+        let r = crate::glass::pill_corner_radius(&theme, subnormal_h, s);
+        assert!(r.is_finite() && r >= 0.0 && r <= (subnormal_h * 0.5).max(0.0));
+    }
+
+    let surf = ImageSurface::create(Format::Rgb24, 64, 64).expect("surface");
+    let cr = Context::new(&surf).expect("context");
+    for (w, h, r) in [
+        (subnormal_h, subnormal_h, 1.0),
+        (1.0, -1.0, 2.0),
+        (0.5, 0.5, f64::NAN),
+        (10.0, 10.0, -5.0),
+    ] {
+        crate::glass::rounded_rect(&cr, 0.0, 0.0, w, h, r);
+    }
+    for percent in [0_u8, 1, 100, 255] {
+        let spec = crate::text_and_badges::BatteryBadgeSpec {
+            label: format!("{percent}%"),
+            percent,
+            charging: percent == 1,
+            full: percent >= 100,
+            low: percent <= 1,
+        };
+        for (w, s) in [
+            (-10.0, 1.0),
+            (0.0, 1.0),
+            (1.0, 0.01),
+            (64.0, 99.0),
+            (64.0, f64::NEG_INFINITY),
+            (64.0, f64::INFINITY),
+            (64.0, f64::NAN),
+        ] {
+            let (bx, cy) = crate::text_and_badges::draw_battery_badge(
+                &cr, w, s, &theme, "Sans", &spec,
+            )
+            .expect("battery badge boundary");
+            assert!(bx.is_finite() && cy.is_finite());
+        }
+    }
+    assert!(cr.status().is_ok());
+}

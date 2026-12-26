@@ -18,10 +18,27 @@ use crate::domains::sanitize::is_bidi_or_invisible_format;
 use crate::runtime::ActiveThemeConfig;
 
 pub(super) fn clamp_finite(val: f64, lo: f64, hi: f64, fallback: f64) -> f64 {
+    let (min, max) = match (lo.is_finite(), hi.is_finite()) {
+        (true, true) if lo <= hi => (lo, hi),
+        (true, true) => (hi, lo),
+        (true, false) => (lo, lo),
+        (false, true) => (hi, hi),
+        (false, false) => {
+            return if fallback.is_finite() {
+                fallback
+            } else if val.is_finite() {
+                val
+            } else {
+                0.0
+            };
+        }
+    };
     if val.is_finite() {
-        val.clamp(lo, hi)
+        val.clamp(min, max)
+    } else if fallback.is_finite() {
+        fallback.clamp(min, max)
     } else {
-        fallback.clamp(lo, hi)
+        min
     }
 }
 

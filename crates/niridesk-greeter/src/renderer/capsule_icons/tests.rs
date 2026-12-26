@@ -9,9 +9,10 @@ use cairo::{Context, Format, ImageSurface};
 use niridesk_design::{ColorMode, EyeCareMode, Rgb, default_preset};
 use niridesk_ipc::UiLocale;
 
+use super::capsule_shell::draw_capsule_shell;
 use super::guards::{
     safe_alpha, safe_font_px, safe_font_scale, safe_hit_rect, safe_icon_params,
-    safe_pango_width_i32, safe_phase, safe_radius, safe_scale, safe_stroke_width,
+    safe_pango_width_i32, safe_phase, safe_radius, safe_scale, safe_spine_width, safe_stroke_width,
 };
 use super::submit_keycap::draw_submit_keycap;
 use super::vector_icons::{draw_vector_key_prompt_icon, draw_vector_padlock};
@@ -213,5 +214,61 @@ fn password_capsule_returns_submit_hit_rect_for_typing_states_and_clamps_overflo
     )
     .unwrap();
     assert_eq!(visible_submit, secret_submit);
+    assert!(cr.status().is_ok());
+}
+
+#[test]
+fn capsule_guards_handle_negative_cap_nan_fallback_and_bad_spine_scale() {
+    assert_eq!(safe_radius(10.0, -5.0), 0.0);
+    assert_eq!(safe_radius(10.0, f64::NAN), 0.0);
+    assert_eq!(safe_radius(10.0, f64::INFINITY), 0.0);
+
+    assert_eq!(safe_font_px(f64::NAN, f64::NAN), 1.0);
+    assert_eq!(safe_font_px(-4.0, f64::NAN), 1.0);
+    assert_eq!(safe_font_px(f64::NAN, -5.0), 1.0);
+    assert_eq!(safe_font_px(f64::NAN, f64::INFINITY), 1.0);
+    assert_eq!(safe_font_px(f64::NAN, 0.0), 1.0);
+    assert_eq!(safe_font_px(18.0, f64::NAN), 18.0);
+
+    assert_eq!(safe_spine_width(0, 1.0), 2.0);
+    assert_eq!(safe_spine_width(3, 1.0), 3.0);
+    assert_eq!(safe_spine_width(10, 1.0), 3.5);
+    assert_eq!(safe_spine_width(3, 2.0), 6.0);
+    for bad_scale in [
+        0.0,
+        -0.0,
+        -1.0,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        1e308,
+    ] {
+        let w = safe_spine_width(u16::MAX, bad_scale);
+        assert!(w.is_finite() && w > 0.0, "bad spine_w for s={bad_scale}: {w}");
+    }
+
+    let mut theme = default_preset().resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
+    theme.geometry.accent_spine_px = u16::MAX;
+    let surf = ImageSurface::create(Format::ARgb32, 240, 100).unwrap();
+    let cr = Context::new(&surf).unwrap();
+    let rect = HitRect {
+        x: 20.0,
+        y: 20.0,
+        w: 200.0,
+        h: 58.0,
+    };
+    for s in [-2.0, 0.0, f64::NAN, f64::INFINITY, 1e308] {
+        draw_capsule_shell(
+            &cr,
+            rect,
+            12.0,
+            s,
+            &theme,
+            GreeterFocus::Password,
+            None,
+            &GreeterAuthVisualState::TypingSecret { char_count: 4 },
+        )
+        .unwrap();
+    }
     assert!(cr.status().is_ok());
 }

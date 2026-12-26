@@ -390,14 +390,26 @@ pub fn logical_rect_to_physical_crop(
     let local_x1 = local_x0 + f64::from(clipped.width);
     let local_y1 = local_y0 + f64::from(clipped.height);
 
-    let px0 = (local_x0 * sx).round().clamp(0.0, f64::from(frame_w - 1)) as u32;
-    let py0 = (local_y0 * sy).round().clamp(0.0, f64::from(frame_h - 1)) as u32;
-    let px1 = (local_x1 * sx)
-        .round()
-        .clamp(f64::from(px0 + 1), f64::from(frame_w)) as u32;
-    let py1 = (local_y1 * sy)
-        .round()
-        .clamp(f64::from(py0 + 1), f64::from(frame_h)) as u32;
+    let px0_max = frame_w.saturating_sub(1);
+    let py0_max = frame_h.saturating_sub(1);
+    let x0_scaled = (local_x0 * sx).round();
+    let y0_scaled = (local_y0 * sy).round();
+    let x1_scaled = (local_x1 * sx).round();
+    let y1_scaled = (local_y1 * sy).round();
+    if !x0_scaled.is_finite()
+        || !y0_scaled.is_finite()
+        || !x1_scaled.is_finite()
+        || !y1_scaled.is_finite()
+    {
+        return None;
+    }
 
-    Some((px0, py0, px1 - px0, py1 - py0))
+    let px0 = x0_scaled.clamp(0.0, f64::from(px0_max)) as u32;
+    let py0 = y0_scaled.clamp(0.0, f64::from(py0_max)) as u32;
+    let px1_min = px0.saturating_add(1).min(frame_w);
+    let py1_min = py0.saturating_add(1).min(frame_h);
+    let px1 = x1_scaled.clamp(f64::from(px1_min), f64::from(frame_w)) as u32;
+    let py1 = y1_scaled.clamp(f64::from(py1_min), f64::from(frame_h)) as u32;
+
+    Some((px0, py0, px1.saturating_sub(px0), py1.saturating_sub(py0)))
 }

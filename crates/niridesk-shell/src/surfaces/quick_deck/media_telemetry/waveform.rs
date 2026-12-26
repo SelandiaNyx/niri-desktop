@@ -78,6 +78,27 @@ pub(in crate::surfaces::quick_deck) fn compute_telemetry_sample_signature(
     h.finish()
 }
 
+/// Clamp a Cairo Bezier control-point Y coordinate inside `[1.5, h - 1.5]` when `h >= 3.0`,
+/// collapsing safely to `h * 0.5` for thin heights (`0 < h < 3.0`) and `0.0` for non-positive
+/// or non-finite inputs so `.clamp(min, max)` can never panic on `min > max` or `NaN`.
+pub(in crate::surfaces::quick_deck) fn clamp_curve_control_y(raw_y: f64, h: f64) -> f64 {
+    let y_min = if h.is_finite() && h > 0.0 {
+        1.5_f64.min(h * 0.5)
+    } else {
+        0.0
+    };
+    let y_max = if h.is_finite() {
+        (h - 1.5).max(y_min)
+    } else {
+        y_min
+    };
+    if raw_y.is_finite() {
+        raw_y.clamp(y_min, y_max)
+    } else {
+        y_min
+    }
+}
+
 pub(in crate::surfaces::quick_deck) fn draw_compact_waveform(
     cr: &cairo::Context,
     w: f64,
@@ -187,9 +208,9 @@ pub(in crate::surfaces::quick_deck) fn draw_compact_waveform(
             };
 
             let cp1x = p1.0 + (p2.0 - p0.0) / 6.0;
-            let cp1y = (p1.1 + (p2.1 - p0.1) / 6.0).clamp(1.5, h - 1.5);
+            let cp1y = clamp_curve_control_y(p1.1 + (p2.1 - p0.1) / 6.0, h);
             let cp2x = p2.0 - (p3.0 - p1.0) / 6.0;
-            let cp2y = (p2.1 - (p3.1 - p1.1) / 6.0).clamp(1.5, h - 1.5);
+            let cp2y = clamp_curve_control_y(p2.1 - (p3.1 - p1.1) / 6.0, h);
             ctx.curve_to(cp1x, cp1y, cp2x, cp2y, p2.0, p2.1);
         }
     };

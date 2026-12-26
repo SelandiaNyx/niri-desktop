@@ -67,6 +67,13 @@ fn finite_clamps_and_fixed_clock_minutes_handle_nan_and_bounds() {
     assert_eq!(clamp_finite(f64::INFINITY, 0.85, 1.35, 1.0), 1.0);
     assert_eq!(clamp_finite(1.5, 0.65, 1.0, 0.85), 1.0);
     assert_eq!(clamp_finite(0.2, 0.65, 1.0, 0.85), 0.65);
+    assert_eq!(clamp_finite(0.8, 1.0, 0.65, 0.85), 0.8);
+    assert_eq!(clamp_finite(f64::NAN, 1.0, 0.65, 0.85), 0.85);
+    assert_eq!(clamp_finite(f64::NAN, 0.65, 1.0, f64::NAN), 0.65);
+    assert_eq!(clamp_finite(0.2, 0.65, f64::NAN, 0.85), 0.65);
+    assert_eq!(clamp_finite(0.2, f64::INFINITY, 1.0, 0.85), 1.0);
+    assert_eq!(clamp_finite(0.8, f64::NAN, f64::INFINITY, 0.85), 0.85);
+    assert_eq!(clamp_finite(f64::NAN, f64::NAN, f64::INFINITY, f64::NAN), 0.0);
 
     assert_eq!(
         compute_fixed_clock_minutes(f64::NAN, f64::INFINITY, -5.0, 99.0),

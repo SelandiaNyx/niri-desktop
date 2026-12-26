@@ -67,6 +67,7 @@ fn finite_frame_guards_sanitize_nan_inf_and_non_positive_inputs() {
 
     assert_eq!(safe_shake_offset_px(f64::NAN, 1.25), 0.0);
     assert_eq!(safe_shake_offset_px(f64::INFINITY, 1.25), 0.0);
+    assert_eq!(safe_shake_offset_px(f64::MAX, 4.0), 0.0);
     assert_eq!(safe_shake_offset_px(-8.0, f64::NAN), 0.0);
     assert_eq!(safe_shake_offset_px(-8.0, 1.25), -10.0);
 

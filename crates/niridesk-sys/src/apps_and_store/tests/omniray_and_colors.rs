@@ -5,7 +5,7 @@
 //! - **Explicitly does NOT own**: Desktop app parsing (`scanner_and_state.rs`) or launching
 //!   (`launch_and_gpu.rs`).
 
-use super::super::omniray_colors::parse_hex_color;
+use super::super::omniray_colors::{parse_css_color_func, parse_hex_color};
 use super::super::omniray_eval::eval_omni_expression;
 
 #[test]
@@ -533,4 +533,60 @@ fn omni_eval_base_and_css_conversions_remain_exact() {
     assert_eq!(eval_omni_expression("255 to oct").unwrap().primary_output, "0o377");
     assert_eq!(eval_omni_expression("512 GiB to MiB").unwrap().primary_output, "524288 MiB");
     assert_eq!(eval_omni_expression("16px to rem").unwrap().primary_output, "1 rem");
+}
+
+#[test]
+fn omniray_boundary_non_ascii_case_whitespace_and_color_inputs_never_panic() {
+    // 8-byte multi-byte payloads and underscore-separated non-ASCII hex strings
+    assert!(parse_hex_color("🦀🦀").is_none());
+    assert!(parse_hex_color("12é4567").is_none());
+    assert!(parse_hex_color("1_2_🦀").is_none());
+    let rgba = parse_hex_color("39C5BB80").expect("valid 8-digit RGBA hex");
+    assert_eq!((rgba.hex.as_str(), rgba.r, rgba.g, rgba.b, rgba.a), ("#39C5BB80", 57, 197, 187, 128));
+
+    // CSS color function boundaries: empty/multi-byte names, NaN/Inf, out-of-range alpha/lightness
+    for bad in [
+        "()",
+        "🦀()",
+        "İ()",
+        "rgb(🦀, 0, 0)",
+        "rgb(NaN, 0, 0)",
+        "rgb(0, 0, 0, NaN)",
+        "rgb(0, 0, 0, Inf)",
+        "rgb(0, 0, 0, -0.1)",
+        "hsl(1e309, 50%, 50%)",
+        "hsl(180, 50%, -1%)",
+    ] {
+        assert!(parse_css_color_func(bad).is_none(), "expected None for {bad:?}");
+    }
+    let rgba_fn = parse_css_color_func("rgba(255, 0, 0, 0.5)").expect("valid rgba()");
+    assert_eq!((rgba_fn.hex.as_str(), rgba_fn.a), ("#FF000080", 128));
+
+    // 8-byte `0x` literals with non-ASCII tails must return None without slicing panic
+    assert!(eval_omni_expression("0x12🦀").is_none());
+    assert!(eval_omni_expression("0x🦀é").is_none());
+
+    // Case-expanding `'İ'` (2 UTF-8 bytes -> 3 bytes under full `to_lowercase()`) must not panic
+    // when splitting unit/datetime expressions via `to_ascii_lowercase()`
+    for q in [
+        "İ px in rem",
+        "İ16px in rem",
+        "16px in İrem",
+        "İ in utc",
+        "İ to epoch",
+        "100px\u{00A0}in\u{00A0}rem",
+        "1735000000\u{3000}to\u{3000}tokyo",
+        "1e\u{00A0}2 + 0",
+        "1e+é + 0",
+        "1E🦀 + 0",
+    ] {
+        assert!(eval_omni_expression(q).is_none(), "expected None for {q:?}");
+    }
+
+    // Multi-byte Unicode whitespace in MathParser::skip_ws / units / leading '=' trimming
+    assert_eq!(eval_omni_expression("1\u{3000}+\u{00A0}2").unwrap().primary_output, "3");
+    assert_eq!(eval_omni_expression("1\u{2009}*\u{200A}3").unwrap().primary_output, "3");
+    assert_eq!(eval_omni_expression("2\u{3000}**\u{3000}3").unwrap().primary_output, "8");
+    assert_eq!(eval_omni_expression("1\u{3000}GiB in MiB").unwrap().primary_output, "1024 MiB");
+    assert_eq!(eval_omni_expression("=\u{3000}#39c5bb").unwrap().primary_output, "#39C5BB");
 }

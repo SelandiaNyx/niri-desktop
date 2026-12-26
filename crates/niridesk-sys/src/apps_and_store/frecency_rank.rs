@@ -79,8 +79,7 @@ pub fn rank_desktop_apps(
 
     scored.sort_by(|a, b| {
         b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
+            .total_cmp(&a.score)
             .then_with(|| a.app.name_en.cmp(&b.app.name_en))
     });
     scored.truncate(limit);

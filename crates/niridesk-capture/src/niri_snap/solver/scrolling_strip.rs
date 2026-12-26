@@ -32,7 +32,14 @@ pub(super) fn reconstruct_scrolling_strip_targets(
             columns.entry(col).or_default().push((row, w));
         }
     }
-    if columns.is_empty() {
+    if columns.is_empty()
+        || !out_rect.x.is_finite()
+        || !out_rect.y.is_finite()
+        || !out_rect.width.is_finite()
+        || !out_rect.height.is_finite()
+        || out_rect.width <= 0.0
+        || out_rect.height <= 0.0
+    {
         return Vec::new();
     }
 
@@ -62,11 +69,20 @@ pub(super) fn reconstruct_scrolling_strip_targets(
                 + FALLBACK_TILE_GAP_PX * wins.len().saturating_sub(1) as f64
         })
         .unwrap_or(out_rect.height);
-    let side_margin = ((out_rect.width
+    let raw_side = (out_rect.width
         - col_list.iter().take(2).map(|(_, _, w)| *w).sum::<f64>())
-        / 3.0)
-        .clamp(8.0, 24.0);
-    let top_margin = ((out_rect.height - sample_col_h) * 0.5).clamp(8.0, 96.0);
+        / 3.0;
+    let side_margin = if raw_side.is_finite() {
+        raw_side.clamp(8.0, 24.0)
+    } else {
+        8.0
+    };
+    let raw_top = (out_rect.height - sample_col_h) * 0.5;
+    let top_margin = if raw_top.is_finite() {
+        raw_top.clamp(8.0, 96.0)
+    } else {
+        8.0
+    };
 
     // Compute raw horizontal offsets starting from column 0, then shift viewport so the focused column is visible.
     let mut col_x_offsets = Vec::with_capacity(col_list.len());
@@ -104,7 +120,18 @@ pub(super) fn reconstruct_scrolling_strip_targets(
         let mut tile_y = if total_h >= out_rect.height - 2.0 {
             out_rect.y
         } else {
-            out_rect.y + ((out_rect.height - total_h) * 0.5).clamp(0.0, top_margin.max(96.0))
+            let max_offset = if top_margin.is_finite() {
+                top_margin.max(96.0)
+            } else {
+                96.0
+            };
+            let raw_offset = (out_rect.height - total_h) * 0.5;
+            let offset = if raw_offset.is_finite() {
+                raw_offset.clamp(0.0, max_offset)
+            } else {
+                0.0
+            };
+            out_rect.y + offset
         };
 
         for win in wins {

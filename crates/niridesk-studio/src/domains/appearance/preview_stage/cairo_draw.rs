@@ -100,7 +100,7 @@ pub(super) fn draw_desktop_preview(
     cfg: &ActiveThemeConfig,
     imgs: Option<&DecodedPreviewImages>,
 ) {
-    if w <= 2.0 || h <= 2.0 {
+    if !w.is_finite() || !h.is_finite() || w <= 2.0 || h <= 2.0 {
         return;
     }
     let resolved = &cfg.resolved;
@@ -163,8 +163,10 @@ pub(super) fn draw_desktop_preview(
 
     // 2. Miniature Active Window showing surface hierarchy + active Niri Focus Ring
     if work_w > 48.0 && work_h > 42.0 {
-        let win_w = (work_w * 0.68).clamp(80.0, work_w);
-        let win_h = (work_h * 0.84).clamp(52.0, work_h);
+        // Guard against `min > max` panic when the narrow/short preview canvas yields `work_w < 80`
+        // or `work_h < 52`.
+        let win_w = (work_w * 0.68).clamp(work_w.min(80.0), work_w);
+        let win_h = (work_h * 0.84).clamp(work_h.min(52.0), work_h);
         let win_x = work_x + (work_w - win_w) * 0.5;
         let win_y = work_y + (work_h - win_h) * 0.5;
         let win_r = (f64::from(resolved.geometry.window_radius_px) * 0.55).clamp(2.0, 9.0);
@@ -377,7 +379,7 @@ pub(super) fn draw_lock_preview(
     cfg: &ActiveThemeConfig,
     imgs: Option<&DecodedPreviewImages>,
 ) {
-    if w <= 2.0 || h <= 2.0 {
+    if !w.is_finite() || !h.is_finite() || w <= 2.0 || h <= 2.0 {
         return;
     }
     let resolved = &cfg.resolved;

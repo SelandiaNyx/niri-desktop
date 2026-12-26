@@ -36,6 +36,21 @@ fn proc_sampler_and_terminate_user_process_enforce_guards() {
     assert_eq!(ticks, 165);
     assert_eq!(start, 123456);
 
+    // Malformed `/proc/<pid>/stat` lines where `") "` precedes `'('` must return `None`, not panic.
+    assert_eq!(parse_proc_stat_fields(") 1 (foo"), None);
+    assert_eq!(
+        parse_proc_stat_fields("123 ) S 1 1 1 0 -1 0 0 0 0 0 1 2 0 0 20 0 1 0 3 0 (bad"),
+        None
+    );
+    let utf8_stat = "42 (猫娘) S 1 42 42 0 -1 0 0 0 0 0 10 5 0 0 20 0 1 0 999 0\n";
+    let (utf8_comm, utf8_ppid, utf8_ticks, utf8_start) =
+        parse_proc_stat_fields(utf8_stat).unwrap();
+    assert_eq!(utf8_comm, "猫娘");
+    assert_eq!((utf8_ppid, utf8_ticks, utf8_start), (1, 15, 999));
+    let empty_comm_stat = "1 () S 0 1 1 0 -1 0 0 0 0 0 1 2 0 0 20 0 1 0 3 0\n";
+    let (empty_comm, _, _, _) = parse_proc_stat_fields(empty_comm_stat).unwrap();
+    assert_eq!(empty_comm, "");
+
     let smaps = "563eb740c000-7ffec1097000 ---p 00000000 00:00 0 [rollup]\nRss: 2556 kB\nPss: 362 kB\nPss_Dirty: 124 kB\n";
     assert_eq!(parse_proc_smaps_rollup_pss_kib(smaps), Some(362));
     assert_eq!(parse_proc_smaps_rollup_pss_kib("Rss: 2556 kB\n"), None);

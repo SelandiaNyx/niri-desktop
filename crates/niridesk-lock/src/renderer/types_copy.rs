@@ -240,6 +240,7 @@ pub fn error_shake_offset_px(
     if reduced_motion
         || !elapsed_secs.is_finite()
         || elapsed_secs < 0.0
+        || !shake_duration_secs.is_finite()
         || shake_duration_secs <= 0.0
         || elapsed_secs >= shake_duration_secs
     {

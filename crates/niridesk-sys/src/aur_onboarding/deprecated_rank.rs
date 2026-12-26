@@ -419,7 +419,12 @@ pub fn rank_replacement_candidates(
             }
         }
 
-        let popularity_bonus = (info.popularity.clamp(0.0, 20.0) * 5.0).round() as i64;
+        let safe_popularity = if info.popularity.is_finite() {
+            info.popularity
+        } else {
+            0.0
+        };
+        let popularity_bonus = (safe_popularity.clamp(0.0, 20.0) * 5.0).round() as i64;
         let votes_bonus = (info.num_votes.min(500) as i64) / 10;
         let is_installed = installed_names.contains(&info.name);
         let score = health_base + bonus + popularity_bonus + votes_bonus + if is_installed { 10 } else { 0 };
@@ -431,7 +436,7 @@ pub fn rank_replacement_candidates(
             description: info.description.clone(),
             maintainer: info.maintainer.clone(),
             num_votes: info.num_votes,
-            popularity: info.popularity,
+            popularity: safe_popularity,
             is_official: false,
             is_installed,
             out_of_date: info.out_of_date,

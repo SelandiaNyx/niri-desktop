@@ -356,5 +356,17 @@ mod tests {
         assert!(is_valid_snippet_key("签名_1"));
         assert!(is_valid_snippet_key(&"a".repeat(MAX_SNIPPET_KEY_CHARS)));
         assert!(!is_valid_snippet_key(&"a".repeat(MAX_SNIPPET_KEY_CHARS + 1)));
+
+        for ws in ['\u{00A0}', '\u{2009}', '\u{3000}'] {
+            assert!(!is_valid_snippet_key(&format!("a{ws}b")));
+            assert!(parse_snippet_command(&format!("+ a{ws}b = val")).is_none());
+        }
+        assert_eq!(
+            parse_snippet_command("+ key\u{3000}= val"),
+            Some(super::SnippetCommand::Add {
+                key: "key".to_string(),
+                text: "val".to_string(),
+            })
+        );
     }
 }

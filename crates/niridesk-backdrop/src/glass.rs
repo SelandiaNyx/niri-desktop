@@ -74,7 +74,7 @@ pub fn rounded_rect(cr: &Context, x: f64, y: f64, w: f64, h: f64, radius: f64) {
     {
         return;
     }
-    let max_r = w.min(h) * 0.5;
+    let max_r = (w.min(h) * 0.5).max(0.0);
     let r = if radius.is_finite() {
         radius.clamp(0.0, max_r)
     } else {
@@ -137,11 +137,12 @@ pub fn glass_surface_alpha(theme: &ResolvedTheme, tier_scale: f64, use_osd: bool
 
 #[inline]
 fn clamp_corner_radius(base_px: f64, box_h: f64, s: f64) -> f64 {
-    if !box_h.is_finite() || box_h <= 0.0 {
+    if !base_px.is_finite() || base_px <= 0.0 || !box_h.is_finite() || box_h <= 0.0 {
         return 0.0;
     }
     let scale = if s.is_finite() { s.max(0.0) } else { 1.0 };
-    (base_px * scale).round().clamp(0.0, box_h * 0.5)
+    let max_r = (box_h * 0.5).max(0.0);
+    (base_px * scale).round().clamp(0.0, max_r)
 }
 
 /// Pill/badge corner radius derived directly from `theme.geometry.pill_radius_px`.

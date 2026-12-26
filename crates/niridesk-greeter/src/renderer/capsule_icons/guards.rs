@@ -97,10 +97,27 @@ pub(super) fn safe_phase(raw: f64) -> f64 {
 pub(super) fn safe_font_px(raw: f64, fallback: f64) -> f64 {
     let base = if raw.is_finite() && raw > 0.0 {
         raw
-    } else {
+    } else if fallback.is_finite() {
         fallback
+    } else {
+        1.0
     };
     base.clamp(1.0, MAX_FONT_PX)
+}
+
+/// Compute a finite capsule accent spine width clamped to `[2.0 * s, 3.5 * s]` for sanitized
+/// positive scales, preventing `min > max` panics or `NaN`/`±inf` propagation on direct calls.
+#[inline]
+pub(super) fn safe_spine_width(accent_spine_px: u16, s: f64) -> f64 {
+    let s = safe_scale(s);
+    let lo = 2.0 * s;
+    let hi = 3.5 * s;
+    let raw = f64::from(accent_spine_px) * s;
+    if raw.is_finite() {
+        raw.clamp(lo, hi)
+    } else {
+        hi
+    }
 }
 
 /// Convert a positive pixel width into a Pango layout width `i32` (`>= 1`) without overflow.

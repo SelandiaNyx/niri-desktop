@@ -34,15 +34,37 @@ pub(super) fn draw_magnifier_loupe(
     let r = &theme.roles;
     let dark = theme.mode.is_dark();
 
-    let phys_x = ((cursor.x / widget_w.max(1.0)) * f64::from(frame.width))
-        .floor()
-        .clamp(0.0, f64::from(frame.width.saturating_sub(1))) as i32;
-    let phys_y = ((cursor.y / widget_h.max(1.0)) * f64::from(frame.height))
-        .floor()
-        .clamp(0.0, f64::from(frame.height.saturating_sub(1))) as i32;
+    if frame.width == 0
+        || frame.height == 0
+        || !cursor.x.is_finite()
+        || !cursor.y.is_finite()
+        || !widget_w.is_finite()
+        || !widget_h.is_finite()
+        || widget_w <= 0.0
+        || widget_h <= 0.0
+    {
+        return Ok(());
+    }
+    let (Ok(fw), Ok(fh)) = (i32::try_from(frame.width), i32::try_from(frame.height)) else {
+        return Ok(());
+    };
+    let Some(expected_len) = (frame.width as usize)
+        .checked_mul(frame.height as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return Ok(());
+    };
+    if frame.rgba.len() < expected_len {
+        return Ok(());
+    }
 
-    let fw = frame.width as i32;
-    let fh = frame.height as i32;
+    let phys_x = ((cursor.x / widget_w) * f64::from(frame.width))
+        .floor()
+        .clamp(0.0, f64::from(frame.width - 1)) as i32;
+    let phys_y = ((cursor.y / widget_h) * f64::from(frame.height))
+        .floor()
+        .clamp(0.0, f64::from(frame.height - 1)) as i32;
+
     let center_idx =
         ((phys_y.clamp(0, fh - 1) as usize) * (frame.width as usize) + (phys_x.clamp(0, fw - 1) as usize)) * 4;
     let center_rgb = (
@@ -58,7 +80,13 @@ pub(super) fn draw_magnifier_loupe(
         phys_x, phys_y, center_rgb.0, center_rgb.1, center_rgb.2
     );
     let mono_stack = capture_mono_font_stack(capture_theme);
-    let mono_px = (10.5 * f64::from(theme.font_scale).clamp(0.85, 1.35)).clamp(9.5, 14.5);
+    let raw_scale = f64::from(theme.font_scale);
+    let safe_scale = if raw_scale.is_finite() {
+        raw_scale.clamp(0.85, 1.35)
+    } else {
+        1.0
+    };
+    let mono_px = (10.5 * safe_scale).clamp(9.5, 14.5);
     let info_layout =
         create_pango_layout_styled(cr, &info, &mono_stack, mono_px, Weight::Semibold, true);
     let (info_pw, info_ph) = info_layout.pixel_size();
@@ -108,9 +136,9 @@ pub(super) fn draw_magnifier_loupe(
     let gy = ly + 4.0;
 
     for dy in -GRID_RADIUS..=GRID_RADIUS {
-        let sy = (phys_y + dy).clamp(0, fh - 1) as usize;
+        let sy = phys_y.saturating_add(dy).clamp(0, fh - 1) as usize;
         for dx in -GRID_RADIUS..=GRID_RADIUS {
-            let sx = (phys_x + dx).clamp(0, fw - 1) as usize;
+            let sx = phys_x.saturating_add(dx).clamp(0, fw - 1) as usize;
             let idx = (sy * frame.width as usize + sx) * 4;
             let pr = frame.rgba[idx];
             let pg = frame.rgba[idx + 1];

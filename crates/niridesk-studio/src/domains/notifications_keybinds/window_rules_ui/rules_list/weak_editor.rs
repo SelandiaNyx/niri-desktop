@@ -130,7 +130,7 @@ pub(super) fn clamp_rule_ratio_f32(val: f32, min: f32, max: f32) -> f32 {
     let safe_max = if max.is_finite() && max >= safe_min {
         max
     } else {
-        1.0
+        safe_min.max(1.0)
     };
     if val.is_finite() {
         val.clamp(safe_min, safe_max)

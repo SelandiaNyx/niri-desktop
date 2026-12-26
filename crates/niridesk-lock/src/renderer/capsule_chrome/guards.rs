@@ -70,3 +70,32 @@ pub(super) fn safe_font_px(px: f64) -> Option<f64> {
         None
     }
 }
+
+/// Computes a finite capsule elevation shadow layer opacity, mapping non-finite inputs to `0.0`.
+#[inline]
+pub(super) fn safe_shadow_alpha(shadow_alpha: f32, dark: bool) -> f64 {
+    let raw = finite_or(f64::from(shadow_alpha), 0.0);
+    if dark {
+        (raw * 0.30).clamp(0.08, 0.16)
+    } else {
+        (raw * 0.14).clamp(0.03, 0.08)
+    }
+}
+
+/// Computes a finite capsule accent spine width clamped to `[2.0 * s, 3.5 * s]` for positive
+/// finite scales, preventing `min > max` panics or `NaN`/`±Inf` propagation on invalid scales.
+#[inline]
+pub(super) fn safe_spine_width(accent_spine_px: u16, s: f64) -> f64 {
+    let s = finite_scale(s);
+    let lo = 2.0 * s;
+    let hi = 3.5 * s;
+    if !lo.is_finite() || !hi.is_finite() || lo > hi {
+        return 2.0;
+    }
+    let raw = f64::from(accent_spine_px) * s;
+    if raw.is_finite() {
+        raw.clamp(lo, hi)
+    } else {
+        hi
+    }
+}

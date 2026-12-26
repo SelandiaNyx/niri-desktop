@@ -63,12 +63,18 @@ pub(crate) fn compute_tooltip_margins(
 ) -> (i32, i32) {
     let cross_margin = TOOLTIP_RAIL_GAP_PX;
     let major_margin = if edge.is_horizontal() {
-        let raw = anchor_x - pill_w / 2;
-        let max_left = (monitor_w - pill_w - TOOLTIP_EDGE_CLAMP_PX).max(TOOLTIP_EDGE_CLAMP_PX);
+        let raw = anchor_x.saturating_sub(pill_w / 2);
+        let max_left = monitor_w
+            .saturating_sub(pill_w)
+            .saturating_sub(TOOLTIP_EDGE_CLAMP_PX)
+            .max(TOOLTIP_EDGE_CLAMP_PX);
         raw.clamp(TOOLTIP_EDGE_CLAMP_PX, max_left)
     } else {
-        let raw = anchor_y - pill_h / 2;
-        let max_top = (monitor_h - pill_h - TOOLTIP_EDGE_CLAMP_PX).max(TOOLTIP_EDGE_CLAMP_PX);
+        let raw = anchor_y.saturating_sub(pill_h / 2);
+        let max_top = monitor_h
+            .saturating_sub(pill_h)
+            .saturating_sub(TOOLTIP_EDGE_CLAMP_PX)
+            .max(TOOLTIP_EDGE_CLAMP_PX);
         raw.clamp(TOOLTIP_EDGE_CLAMP_PX, max_top)
     };
     (cross_margin, major_margin)

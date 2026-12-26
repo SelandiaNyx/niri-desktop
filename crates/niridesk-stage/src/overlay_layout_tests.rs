@@ -130,6 +130,10 @@ fn non_finite_helpers_and_osd_progress_boundaries() {
     assert_eq!(ceil_px_i32(-5.0, 16, 64), 16);
     assert_eq!(ceil_px_i32(999.0, 16, 64), 64);
     assert_eq!(ceil_px_i32(20.1, 16, 64), 21);
+    assert_eq!(ceil_px_i32(f32::NAN, 64, 16), 16);
+    assert_eq!(ceil_px_i32(-5.0, 64, 16), 16);
+    assert_eq!(ceil_px_i32(20.1, 64, 16), 21);
+    assert_eq!(ceil_px_i32(999.0, 64, 16), 64);
 
     assert_eq!(color_f32(255, 0, 128, f32::NAN)[3], 0.0);
     assert_eq!(color_f32(255, 0, 128, f32::INFINITY)[3], 0.0);

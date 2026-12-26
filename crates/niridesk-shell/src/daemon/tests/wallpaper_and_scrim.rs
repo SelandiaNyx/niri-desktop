@@ -226,6 +226,16 @@ fn adaptive_scrim_opacity_boost_and_css_protect_dark_and_light_edges() {
     assert!(!css.contains("var(--"), "adaptive scrim CSS must be GTK 4.12 flattened");
     assert!(!css.contains("color-mix("), "adaptive scrim CSS must not emit color-mix()");
     assert!(!css.contains("NaN"));
+
+    // Non-finite elevation opacities fall back to opaque 1.000 rather than NaN/0.000.
+    let mut bad_theme = dark_theme;
+    bad_theme.elevation.rail_opacity = f32::NAN;
+    bad_theme.elevation.deck_opacity = f32::INFINITY;
+    bad_theme.elevation.osd_opacity = f32::NEG_INFINITY;
+    let bad_css = generate_adaptive_scrim_css(&bad_theme, MAX_ADAPTIVE_SCRIM_BOOST);
+    assert!(!bad_css.contains("NaN"));
+    assert!(!bad_css.contains("0.000)"));
+    assert_eq!(bad_css.matches("1.000)").count(), 4);
 }
 
 #[test]

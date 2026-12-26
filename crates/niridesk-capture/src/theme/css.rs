@@ -47,12 +47,20 @@ pub(super) struct CaptureCssMetrics {
 }
 
 /// Clamp `value` into `[min, max]`, substituting `fallback` when `value` is `NaN` or infinite
-/// (Rust's `f32::NaN.clamp` returns `NaN`).
+/// (Rust's `f32::NaN.clamp` returns `NaN`). Swaps bounds if `min > max` and returns a finite
+/// fallback if either bound is non-finite so callers can never panic.
 pub(super) fn clamp_finite(value: f32, fallback: f32, min: f32, max: f32) -> f32 {
-    if value.is_finite() {
-        value.clamp(min, max)
+    let (lo, hi) = if min.is_finite() && max.is_finite() {
+        if min <= max { (min, max) } else { (max, min) }
     } else {
-        fallback.clamp(min, max)
+        return if fallback.is_finite() { fallback } else { 0.0 };
+    };
+    if value.is_finite() {
+        value.clamp(lo, hi)
+    } else if fallback.is_finite() {
+        fallback.clamp(lo, hi)
+    } else {
+        lo
     }
 }
 

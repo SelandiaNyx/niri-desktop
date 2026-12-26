@@ -87,8 +87,14 @@ impl OmniRaySurface {
             return;
         }
         let adj = self.list_scroller.vadjustment();
-        let max_v = (adj.upper() - adj.page_size()).max(adj.lower());
-        adj.set_value((adj.value() - dy).clamp(adj.lower(), max_v));
+        if let Some(next) = resolve_clamped_scroll_target(
+            adj.value() - dy,
+            adj.lower(),
+            adj.upper(),
+            adj.page_size(),
+        ) {
+            adj.set_value(next);
+        }
     }
 }
 
@@ -134,6 +140,24 @@ pub(crate) fn mode_for_ctrl_shortcut(ctrl: bool, keyval: gdk4::Key) -> Option<Om
     }
 }
 
+/// Clamp a scroll adjustment target safely when all bounds and the target are finite.
+/// Returns `None` instead of panicking or overwriting `adj.value()` on `NaN`/`±Inf` bounds.
+pub(super) fn resolve_clamped_scroll_target(
+    target: f64,
+    lower: f64,
+    upper: f64,
+    page_size: f64,
+) -> Option<f64> {
+    if !target.is_finite() || !lower.is_finite() || !upper.is_finite() || !page_size.is_finite() {
+        return None;
+    }
+    let max_v = (upper - page_size).max(lower);
+    if !max_v.is_finite() || max_v < lower {
+        return None;
+    }
+    Some(target.clamp(lower, max_v))
+}
+
 pub(super) fn select_listbox_index(
     listbox: &gtk4::ListBox,
     scroller: &gtk4::ScrolledWindow,
@@ -146,16 +170,26 @@ pub(super) fn select_listbox_index(
     if let Some(row) = listbox.row_at_index(idx as i32) {
         listbox.select_row(Some(&row));
         let adj = scroller.vadjustment();
+        let lower = adj.lower();
+        let upper = adj.upper();
         let page = adj.page_size();
-        let max_v = (adj.upper() - page).max(adj.lower());
         if let Some(bounds) = row.compute_bounds(listbox) {
             let top = f64::from(bounds.y());
             let bottom = top + f64::from(bounds.height());
             let val = adj.value();
+            if !top.is_finite() || !bottom.is_finite() || !val.is_finite() || !page.is_finite() {
+                return;
+            }
             if top < val {
-                adj.set_value(top.clamp(adj.lower(), max_v));
-            } else if bottom > val + page && page > 0.0 {
-                adj.set_value((bottom - page + 6.0).clamp(adj.lower(), max_v));
+                if let Some(next) = resolve_clamped_scroll_target(top, lower, upper, page) {
+                    adj.set_value(next);
+                }
+            } else if bottom > val + page
+                && page > 0.0
+                && let Some(next) =
+                    resolve_clamped_scroll_target(bottom - page + 6.0, lower, upper, page)
+            {
+                adj.set_value(next);
             }
         }
     }

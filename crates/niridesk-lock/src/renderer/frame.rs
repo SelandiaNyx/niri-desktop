@@ -64,7 +64,11 @@ pub fn paint_lockscreen_frame_full(
     let (pw, ph) = backdrop.dimensions();
     let w = f64::from(pw);
     let h = f64::from(ph);
-    let s = params.scale_factor.clamp(0.75, 4.0);
+    let s = if params.scale_factor.is_finite() {
+        params.scale_factor.clamp(0.75, 4.0)
+    } else {
+        1.0
+    };
     let theme = params.theme;
     let locale = params.locale;
     let r = &theme.roles;
@@ -117,7 +121,12 @@ pub fn paint_lockscreen_frame_full(
     )?;
 
     // 2. Upper-Center Swiss Architectural Clock & Single-Language Date Block (`y ≈ 19%..36%`).
-    let fs = theme_font_scale(theme);
+    let raw_fs = theme_font_scale(theme);
+    let fs = if raw_fs.is_finite() && raw_fs > 0.0 {
+        raw_fs
+    } else {
+        1.0
+    };
     let fs_hero = hero_font_scale(theme);
     let overline_y = (h * 0.175).round();
     draw_status_overline_badge(
@@ -190,7 +199,10 @@ pub fn paint_lockscreen_frame_full(
     let shake_dx = match params.auth_state {
         AuthVisualState::Error {
             shake_offset_px, ..
-        } => (shake_offset_px * s).round(),
+        } => {
+            let dx = (shake_offset_px * s).round();
+            if dx.is_finite() { dx } else { 0.0 }
+        }
         _ => 0.0,
     };
     let pill_x = (center_x - pill_w * 0.5 + shake_dx).round();

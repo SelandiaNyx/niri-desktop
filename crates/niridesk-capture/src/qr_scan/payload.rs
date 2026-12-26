@@ -248,10 +248,13 @@ pub fn is_inert_http_url(s: &str) -> bool {
 /// delimiters parse losslessly.
 pub fn parse_wifi_payload(input: &str) -> Option<WifiPayload> {
     let trimmed = input.trim();
-    if trimmed.len() < 6 || !trimmed[..5].eq_ignore_ascii_case("WIFI:") {
+    let body = trimmed
+        .get(..5)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("WIFI:"))
+        .and_then(|_| trimmed.get(5..))?;
+    if body.is_empty() {
         return None;
     }
-    let body = &trimmed[5..];
 
     let mut auth = String::new();
     let mut ssid = String::new();
@@ -337,7 +340,7 @@ fn split_first_unescaped_colon(segment: &str) -> Option<(&str, &str)> {
         if ch == '\\' {
             escaped = true;
         } else if ch == ':' {
-            return Some((&segment[..idx], &segment[idx + 1..]));
+            return Some((&segment[..idx], &segment[idx + ch.len_utf8()..]));
         }
     }
     None

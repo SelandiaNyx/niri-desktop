@@ -31,7 +31,7 @@ pub(super) fn draw_top_corner_captions(
 ) {
     let r = &theme.roles;
     let dark = theme.mode.is_dark();
-    let fs = theme_font_scale(theme);
+    let fs = { let v = theme_font_scale(theme); if v.is_finite() && v > 0.0 { v } else { 1.0 } };
     let margin = (32.0 * s).round();
     let header_px = (12.5 * vs * fs).round();
     let shadow_rgb = if dark { Rgb::BLACK } else { Rgb::WHITE };
@@ -115,7 +115,7 @@ pub(super) fn draw_input_status_row(
 
     let r = &theme.roles;
     let dark = theme.mode.is_dark();
-    let fs = theme_font_scale(theme);
+    let fs = { let v = theme_font_scale(theme); if v.is_finite() && v > 0.0 { v } else { 1.0 } };
     let pad_x = (13.0 * s).round();
     let pad_y = (5.0 * s).round();
     let gap = (8.0 * s).round();
@@ -243,7 +243,7 @@ pub(super) fn draw_now_playing_pill(
 ) -> Result<MediaHitTargets, RenderError> {
     let r = &theme.roles;
     let dark = theme.mode.is_dark();
-    let fs = theme_font_scale(theme);
+    let fs = { let v = theme_font_scale(theme); if v.is_finite() && v > 0.0 { v } else { 1.0 } };
     let pole = if dark { Rgb::WHITE } else { Rgb::BLACK };
 
     let margin = (32.0 * s).round();
@@ -253,11 +253,8 @@ pub(super) fn draw_now_playing_pill(
     let radius = capsule_corner_radius(theme, card_h, s);
 
     // Subtle elevation drop shadow matching the password capsule below.
-    let shadow_alpha = if dark {
-        (f64::from(theme.elevation.shadow_alpha) * 0.24).clamp(0.06, 0.13)
-    } else {
-        (f64::from(theme.elevation.shadow_alpha) * 0.11).clamp(0.02, 0.06)
-    };
+    let sa = { let v = f64::from(theme.elevation.shadow_alpha); if v.is_finite() { v } else { 0.0 } };
+    let shadow_alpha = if dark { (sa * 0.24).clamp(0.06, 0.13) } else { (sa * 0.11).clamp(0.02, 0.06) };
     rounded_rect(
         cr,
         card_x - 3.0 * s,
