@@ -1,22 +1,45 @@
-//! Shared state handle, formatters, search filter, and permission metadata for Flatpak sandbox UI.
+//! Shared state handle, display sanitizers, render-slot helper, formatters, search filter, and
+//! permission metadata for Flatpak sandbox UI.
 //!
-//! - **What this file owns**: `LoadPermsSlot`, `FlatpakSandboxState`,
-//!   `format_flatpak_count_badge`, `format_flatpak_scope_label`, `filter_flatpak_apps`,
-//!   `flatpak_permission_meta`, and `permission_value`.
+//! - **What this file owns**: `LoadPermsSlot`, `WeakLoadPermsSlot`, `WeakVoidHook`,
+//!   `FlatpakSandboxState`, `trigger_render_slot`, `sanitize_flatpak_single_line`,
+//!   `sanitize_flatpak_overrides_display`, `format_flatpak_count_badge`,
+//!   `format_flatpak_scope_label`, `filter_flatpak_apps`, `flatpak_permission_meta`, and
+//!   `permission_value`.
 //! - **Explicitly does NOT touch**: Never spawns Flatpak subprocesses or builds GTK containers.
+//! - **Lifecycle & safety invariants**: `FlatpakSandboxState` stores only `Weak` / `glib::WeakRef`
+//!   handles to widgets and callback slots so async completions and `render_inspector` never form
+//!   strong reference cycles. Display sanitizers strip ANSI escapes, the canonical 17-char
+//!   Bidi/BOM/ZWSP set, and control chars (collapsing whitespace before `is_control()`) strictly
+//!   for UI display; never pass sanitized strings to backend Flatpak commands.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{FlatpakAppInfo, FlatpakAppsReport, FlatpakPermission, FlatpakPermissions, FlatpakScope};
+use niridesk_sys::{
+    FlatpakAppInfo, FlatpakAppsReport, FlatpakPermission, FlatpakPermissions, FlatpakScope,
+    sanitize_terminal_text,
+};
 
-use super::super::shared::{AppControlShared, DomainSyncHooks, VoidHook};
+use super::super::shared::{AppControlShared, DomainSyncHooks};
 use crate::domains::{DomainCoordinator, score_search_match};
 use crate::runtime::StudioRuntime;
 
 pub(super) type LoadPermsSlot = Rc<RefCell<Option<Rc<dyn Fn(String)>>>>;
+pub(super) type WeakLoadPermsSlot = Weak<RefCell<Option<Rc<dyn Fn(String)>>>>;
+pub(super) type WeakVoidHook = Weak<RefCell<Option<Rc<dyn Fn()>>>>;
+
+/// Upper bound on single-line Flatpak display metadata (app names, IDs, versions, origins, sizes).
+pub(super) const MAX_FLATPAK_LABEL_CHARS: usize = 128;
+/// Upper bound on single-line backend error/summary text rendered in toasts and status labels.
+pub(super) const MAX_FLATPAK_ERROR_CHARS: usize = 200;
+/// Upper bound on multiline raw user override text rendered inside the disclosure expander.
+pub(super) const MAX_FLATPAK_OVERRIDES_CHARS: usize = 8192;
+/// Upper byte bound scanned from untrusted display text before UTF-8-safe truncation.
+const MAX_FLATPAK_SCAN_BYTES: usize = 64 * 1024;
 
 #[derive(Clone)]
 pub(super) struct FlatpakSandboxState {
@@ -30,14 +53,180 @@ pub(super) struct FlatpakSandboxState {
     pub selected_perms: Rc<RefCell<Option<FlatpakPermissions>>>,
     pub busy_flag: Rc<Cell<bool>>,
     pub filter_query: Rc<RefCell<String>>,
-    pub content_host: gtk4::Box,
-    pub count_badge: gtk4::Label,
+    pub content_host_weak: glib::WeakRef<gtk4::Box>,
+    pub count_badge_weak: glib::WeakRef<gtk4::Label>,
     pub inspector_host: Rc<RefCell<Option<glib::WeakRef<gtk4::Box>>>>,
     pub list_host: Rc<RefCell<Option<glib::WeakRef<gtk4::Box>>>>,
-    pub load_permissions_fn: LoadPermsSlot,
-    pub render_all_fn: VoidHook,
+    pub load_permissions_fn: WeakLoadPermsSlot,
+    pub render_all_fn: WeakVoidHook,
     pub refresh_btn_weak: glib::WeakRef<gtk4::Button>,
     pub update_all_weak: glib::WeakRef<gtk4::Button>,
+}
+
+/// Invoke the page render hook if its weak slot and closure are still alive.
+///
+/// Clones the `Rc` and drops the `RefCell` borrow before invoking `rf()` so re-entrant
+/// `connect_destroy` cleanup cannot trigger a `BorrowMutError`.
+pub(super) fn trigger_render_slot(render_w: &WeakVoidHook) {
+    let hook = render_w
+        .upgrade()
+        .and_then(|slot| slot.borrow().as_ref().map(Rc::clone));
+    if let Some(rf) = hook {
+        rf();
+    }
+}
+
+/// Canonical 17-character set of Unicode Bidi override/isolate/directional marks, ZWSP/ZWNJ/ZWJ,
+/// Word Joiner, and BOM that can reorder, disguise, or hide glyphs in UI labels.
+const fn is_bidi_or_invisible_format(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Slice `raw` to at most `MAX_FLATPAK_SCAN_BYTES` on a UTF-8 char boundary.
+fn bounded_scan_slice(raw: &str) -> &str {
+    let mut end = raw.len().min(MAX_FLATPAK_SCAN_BYTES);
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    &raw[..end]
+}
+
+/// Sanitize untrusted single-line Flatpak metadata/errors strictly for UI display.
+///
+/// Strips ANSI CSI/OSC escapes (preserving `\x0B`/`\x0C` as spaces), collapses all Unicode
+/// whitespace (including `\r`, `\n`, `\t`, NBSP) into a single ASCII `' '` *before*
+/// `char::is_control()` runs so line breaks separate tokens instead of fusing them, removes the
+/// canonical 17 Bidi/BOM/ZWSP format chars and controls, and truncates safely to `max_chars`
+/// scalars reserving `'…'` when cut. **Never** pass the result to backend Flatpak commands.
+pub(super) fn sanitize_flatpak_single_line(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let slice = bounded_scan_slice(raw);
+    let no_ansi: Cow<'_, str> = if slice.contains('\x1b') {
+        let normalized: Cow<'_, str> = if slice.contains(['\u{000B}', '\u{000C}']) {
+            Cow::Owned(slice.replace(['\u{000B}', '\u{000C}'], " "))
+        } else {
+            Cow::Borrowed(slice)
+        };
+        Cow::Owned(sanitize_terminal_text(&normalized))
+    } else {
+        Cow::Borrowed(slice)
+    };
+    let mut out = String::with_capacity(no_ansi.len().min(max_chars.saturating_mul(4)));
+    let (mut count, mut pending_space, mut truncated) = (0_usize, false, false);
+    for ch in no_ansi.chars() {
+        // Collapse whitespace BEFORE char::is_control() so CR/LF/TAB separate adjacent tokens.
+        if ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if ch.is_control() || is_bidi_or_invisible_format(ch) {
+            continue;
+        }
+        let need = usize::from(pending_space) + 1;
+        if count.saturating_add(need) > max_chars {
+            truncated = true;
+            break;
+        }
+        if pending_space {
+            out.push(' ');
+            count += 1;
+            pending_space = false;
+        }
+        out.push(ch);
+        count += 1;
+    }
+    if truncated {
+        while count >= max_chars && out.pop().is_some() {
+            count -= 1;
+        }
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        out.push('…');
+    }
+    out
+}
+
+/// Sanitize multiline `flatpak override --show` output strictly for display in the expander label.
+///
+/// Strips ANSI CSI/OSC escapes, normalizes `\r\n`/`\r` to `\n`, preserves `\t` and line breaks,
+/// removes the canonical 17 Bidi/BOM/ZWSP format chars and all other C0/C1 controls, trims outer
+/// whitespace, and caps output to `MAX_FLATPAK_OVERRIDES_CHARS` scalars reserving `'…'` when cut.
+pub(super) fn sanitize_flatpak_overrides_display(raw: &str) -> String {
+    let slice = bounded_scan_slice(raw);
+    let no_ansi: Cow<'_, str> = if slice.contains('\x1b') {
+        Cow::Owned(sanitize_terminal_text(slice))
+    } else {
+        Cow::Borrowed(slice)
+    };
+    let mut out = String::with_capacity(
+        no_ansi
+            .len()
+            .min(MAX_FLATPAK_OVERRIDES_CHARS.saturating_mul(4)),
+    );
+    let (mut count, mut prev_cr, mut truncated) = (0_usize, false, false);
+    for ch in no_ansi.chars() {
+        if ch == '\r' {
+            if !out.is_empty() {
+                if count >= MAX_FLATPAK_OVERRIDES_CHARS {
+                    truncated = true;
+                    break;
+                }
+                out.push('\n');
+                count += 1;
+            }
+            prev_cr = true;
+            continue;
+        }
+        if ch == '\n' {
+            if !prev_cr && !out.is_empty() {
+                if count >= MAX_FLATPAK_OVERRIDES_CHARS {
+                    truncated = true;
+                    break;
+                }
+                out.push('\n');
+                count += 1;
+            }
+            prev_cr = false;
+            continue;
+        }
+        prev_cr = false;
+        if is_bidi_or_invisible_format(ch) || (ch != '\t' && ch.is_control()) {
+            continue;
+        }
+        if out.is_empty() && ch.is_whitespace() {
+            continue;
+        }
+        if count >= MAX_FLATPAK_OVERRIDES_CHARS {
+            truncated = true;
+            break;
+        }
+        out.push(ch);
+        count += 1;
+    }
+    let mut result = out.trim_end().to_string();
+    if truncated {
+        let mut len = result.chars().count();
+        while len >= MAX_FLATPAK_OVERRIDES_CHARS && result.pop().is_some() {
+            len -= 1;
+        }
+        let trimmed_len = result.trim_end().len();
+        result.truncate(trimmed_len);
+        result.push('…');
+    }
+    result
 }
 
 pub(in crate::domains::packages_security) fn format_flatpak_count_badge(report: &FlatpakAppsReport, loc: UiLocale) -> String {

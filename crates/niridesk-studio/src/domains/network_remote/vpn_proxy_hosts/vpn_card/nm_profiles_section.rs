@@ -34,6 +34,15 @@ use crate::domains::{
 };
 use crate::runtime::StudioRuntime;
 
+/// Strip the 5 Unicode invisible/format characters (`ZWSP`/`ZWNJ`/`ZWJ`, Word Joiner, BOM) that
+/// `helpers::sanitize_vpn_display_text` does not filter, completing the canonical 17-char
+/// Bidi/BOM/ZWSP defense for displayed labels, tooltips, dialogs, and error toasts.
+fn strip_extra_format_chars(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| !matches!(c, '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}'))
+        .collect()
+}
+
 /// Rebuild the NetworkManager VPN & tunnel profile list inside `nm_box`.
 pub(super) fn render_nm_vpn_profiles(
     nm_box: &gtk4::Box,
@@ -62,8 +71,14 @@ pub(super) fn render_nm_vpn_profiles(
     }
 
     for conn in vpn_profiles {
-        let safe_name = sanitize_vpn_or_dash(&conn.name, VPN_NAME_MAX_CHARS);
-        let safe_uuid_tip = sanitize_vpn_or_dash(&conn.uuid, VPN_META_MAX_CHARS);
+        let safe_name = sanitize_vpn_or_dash(
+            &strip_extra_format_chars(&conn.name),
+            VPN_NAME_MAX_CHARS,
+        );
+        let safe_uuid_tip = sanitize_vpn_or_dash(
+            &strip_extra_format_chars(&conn.uuid),
+            VPN_META_MAX_CHARS,
+        );
 
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         row.add_css_class("nd-row");
@@ -109,7 +124,10 @@ pub(super) fn render_nm_vpn_profiles(
         col.append(&top);
 
         if let Some(ref dev) = conn.device {
-            let safe_dev = sanitize_vpn_or_dash(dev, VPN_IFACE_MAX_CHARS);
+            let safe_dev = sanitize_vpn_or_dash(
+                &strip_extra_format_chars(dev),
+                VPN_IFACE_MAX_CHARS,
+            );
             let dev_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
             let dev_prefix = gtk4::Label::new(Some(tr(loc, "隧道接口：", "Interface:")));
             dev_prefix.add_css_class("nd-caption");
@@ -217,7 +235,10 @@ fn build_autoconnect_control(
                             sw_done.set_state(prev_state);
                             sync_done.set(false);
                         }
-                        coord_done.toast(&format_autoconnect_error_toast(&err.to_string(), loc));
+                        coord_done.toast(&format_autoconnect_error_toast(
+                            &strip_extra_format_chars(&err.to_string()),
+                            loc,
+                        ));
                     }
                 }
             },
@@ -308,7 +329,10 @@ fn build_toggle_button(
                             hooks_done.trigger_interfaces();
                         }
                         Err(err) => {
-                            coord_done.toast(&format_tunnel_toggle_error_toast(&err.to_string(), loc));
+                            coord_done.toast(&format_tunnel_toggle_error_toast(
+                                &strip_extra_format_chars(&err.to_string()),
+                                loc,
+                            ));
                         }
                     }
                 },

@@ -24,7 +24,7 @@ use niridesk_sys::{
 use super::super::ui_layout::CaptureRecordWidgets;
 use super::sanitize::{
     format_daemon_timeout_error, format_recorder_error, format_recording_started_status,
-    format_unexpected_daemon_reply,
+    format_unexpected_daemon_reply, sanitize_path_display,
 };
 use crate::domains::{BadgeKind, DomainCoordinator, set_badge_state};
 use crate::runtime::StudioRuntime;
@@ -175,6 +175,7 @@ pub(super) fn wire_recording_toggle(
                         }
                         if let Some(st_done) = st_done_w.upgrade() {
                             let started_msg = format_recording_started_status(status.fps, loc);
+                            st_done.remove_css_class("nd-user-content");
                             st_done.set_text(&started_msg);
                             st_done.set_tooltip_text(None);
                         }
@@ -193,10 +194,11 @@ pub(super) fn wire_recording_toggle(
                         if let Some(parent) = done.output_path.parent() {
                             *dir_done.borrow_mut() = parent.to_path_buf();
                         }
-                        let full_path = done.output_path.display().to_string();
+                        let safe_path = sanitize_path_display(&done.output_path.display().to_string());
                         if let Some(st_done) = st_done_w.upgrade() {
-                            st_done.set_text(&full_path);
-                            st_done.set_tooltip_text(Some(&full_path));
+                            st_done.add_css_class("nd-user-content");
+                            st_done.set_text(&safe_path);
+                            st_done.set_tooltip_text(Some(&safe_path));
                         }
                         coord_done.toast(tr(loc, "录屏文件已保存。", "Screen recording saved."));
                     }
@@ -212,11 +214,13 @@ pub(super) fn wire_recording_toggle(
                             );
                         }
                         if let Some(st_done) = st_done_w.upgrade() {
+                            st_done.remove_css_class("nd-user-content");
                             st_done.set_text(tr(
                                 loc,
                                 "录屏已停止并由桌面守护进程保存。",
                                 "Screen recording stopped and saved by shell daemon.",
                             ));
+                            st_done.set_tooltip_text(None);
                         }
                     }
                     Err(err) => {
@@ -225,6 +229,7 @@ pub(super) fn wire_recording_toggle(
                         }
                         let msg = format_recorder_error(&err, loc);
                         if let Some(st_done) = st_done_w.upgrade() {
+                            st_done.remove_css_class("nd-user-content");
                             st_done.set_text(&msg);
                             st_done.set_tooltip_text(Some(&msg));
                         }

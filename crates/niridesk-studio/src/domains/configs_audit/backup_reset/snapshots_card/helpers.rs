@@ -12,24 +12,81 @@ pub(super) const INITIAL_SNAPSHOT_CAP: usize = 12;
 pub(in crate::domains::configs_audit::backup_reset) const INITIAL_BACKUP_CAP: usize = 40;
 pub(in crate::domains::configs_audit::backup_reset) const MAX_FETCH_BACKUPS: usize = 1000;
 const MAX_SNAPSHOT_LABEL_CHARS: usize = 120;
+pub(super) const MAX_SNAPSHOT_ERROR_CHARS: usize = 240;
 
-fn is_bidi_or_control(ch: char) -> bool {
-    ch.is_control()
-        || matches!(
-            ch,
-            '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-        )
+/// Returns `true` for the canonical 17 Unicode invisible/Bidi/BOM/ZWSP format characters
+/// (`U+061C`, `U+200B..=U+200F`, `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`, `U+FEFF`).
+const fn is_bidi_or_invisible(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
 }
 
-/// Sanitize a user-provided snapshot label: collapse whitespace runs, strip Unicode Bidi and
-/// control characters, cap at 120 Unicode chars, and supply a localized fallback when empty.
+fn is_bidi_invisible_or_control(ch: char) -> bool {
+    ch.is_control() || is_bidi_or_invisible(ch)
+}
+
+/// Sanitize untrusted single-line snapshot labels or backend errors for GTK labels, tooltips,
+/// accessible names, dialogs, and toasts.
+///
+/// - Collapses `\r`, `\n`, `\t`, and non-control Unicode whitespace into single ASCII spaces.
+/// - Strips the canonical 17 invisible/Bidi/BOM/ZWSP characters and C0/C1/DEL control characters.
+/// - Truncates to `max_chars` Unicode scalar values ending with `'…'`, trimming any trailing space
+///   immediately before `'…'`.
+pub(super) fn sanitize_snapshot_display(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+
+    let mut cleaned = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
+    let mut prev_ws = true;
+    for ch in raw.chars() {
+        if matches!(ch, '\r' | '\n' | '\t') || (!ch.is_control() && ch.is_whitespace()) {
+            if !prev_ws {
+                cleaned.push(' ');
+                prev_ws = true;
+            }
+            continue;
+        }
+        if is_bidi_invisible_or_control(ch) {
+            continue;
+        }
+        cleaned.push(ch);
+        prev_ws = false;
+    }
+
+    while cleaned.ends_with(' ') {
+        cleaned.pop();
+    }
+    if cleaned.chars().count() <= max_chars {
+        return cleaned;
+    }
+
+    let keep = max_chars.saturating_sub(1);
+    let mut truncated: String = cleaned.chars().take(keep).collect();
+    while truncated.ends_with(' ') {
+        truncated.pop();
+    }
+    truncated.push('…');
+    truncated
+}
+
+/// Sanitize a user-provided snapshot label: collapse whitespace runs, strip the canonical 17
+/// invisible/Bidi/BOM/ZWSP and control characters, cap at 120 Unicode chars (without ellipsis for
+/// stored labels), and supply a localized fallback when empty.
 pub(super) fn sanitize_snapshot_label(raw: &str, loc: UiLocale) -> String {
     let mut out = String::new();
-    let mut prev_ws = false;
+    let mut prev_ws = true;
     let mut char_count = 0usize;
     for ch in raw.chars() {
-        if ch.is_whitespace() {
-            if !out.is_empty() && !prev_ws {
+        if matches!(ch, '\r' | '\n' | '\t') || (!ch.is_control() && ch.is_whitespace()) {
+            if !prev_ws {
                 if char_count >= MAX_SNAPSHOT_LABEL_CHARS {
                     break;
                 }
@@ -39,7 +96,7 @@ pub(super) fn sanitize_snapshot_label(raw: &str, loc: UiLocale) -> String {
             }
             continue;
         }
-        if is_bidi_or_control(ch) {
+        if is_bidi_invisible_or_control(ch) {
             continue;
         }
         if char_count >= MAX_SNAPSHOT_LABEL_CHARS {
@@ -49,9 +106,11 @@ pub(super) fn sanitize_snapshot_label(raw: &str, loc: UiLocale) -> String {
         char_count += 1;
         prev_ws = false;
     }
-    let trimmed = out.trim();
-    if !trimmed.is_empty() {
-        trimmed.to_string()
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    if !out.is_empty() {
+        out
     } else if loc.is_zh() {
         "手动创建快照".to_string()
     } else {
@@ -75,7 +134,7 @@ pub(in crate::domains::configs_audit::backup_reset) fn validate_and_delete_snaps
         || snapshot_id.contains('\\')
         || snapshot_id.contains('\0')
         || snapshot_id.contains("..")
-        || snapshot_id.chars().any(char::is_control)
+        || snapshot_id.chars().any(is_bidi_invisible_or_control)
     {
         return Err("invalid snapshot identifier".to_string());
     }
@@ -102,10 +161,15 @@ pub(in crate::domains::configs_audit::backup_reset) fn format_reload_warning_suf
     reload_err: Option<&str>,
     loc: UiLocale,
 ) -> String {
-    match (reload_err, loc) {
-        (Some(err), UiLocale::ZhCn) => format!("（但 Niri 重载失败：{err}）"),
-        (Some(err), UiLocale::EnUs) => format!(" (but Niri reload failed: {err})"),
-        (None, _) => String::new(),
+    let Some(raw_err) = reload_err else {
+        return String::new();
+    };
+    let err = sanitize_snapshot_display(raw_err, MAX_SNAPSHOT_ERROR_CHARS);
+    match (err.is_empty(), loc) {
+        (true, UiLocale::ZhCn) => "（但 Niri 重载失败）".to_string(),
+        (true, UiLocale::EnUs) => " (but Niri reload failed)".to_string(),
+        (false, UiLocale::ZhCn) => format!("（但 Niri 重载失败：{err}）"),
+        (false, UiLocale::EnUs) => format!(" (but Niri reload failed: {err})"),
     }
 }
 
@@ -114,23 +178,23 @@ pub(in crate::domains::configs_audit) fn localize_snapshot_title(
     idx: usize,
     loc: UiLocale,
 ) -> String {
-    let clean = snap.label.trim();
+    let clean = sanitize_snapshot_display(&snap.label, MAX_SNAPSHOT_LABEL_CHARS);
     match loc {
         UiLocale::ZhCn => {
             if !clean.is_empty()
-                && validate_single_language_copy(DesignLocale::ZhCn, clean).is_ok()
+                && validate_single_language_copy(DesignLocale::ZhCn, &clean).is_ok()
             {
-                clean.to_string()
+                clean
             } else {
                 format!("配置恢复快照 #{:02}", idx + 1)
             }
         }
         UiLocale::EnUs => {
             if !clean.is_empty()
-                && !contains_cjk(clean)
-                && validate_single_language_copy(DesignLocale::EnUs, clean).is_ok()
+                && !contains_cjk(&clean)
+                && validate_single_language_copy(DesignLocale::EnUs, &clean).is_ok()
             {
-                clean.to_string()
+                clean
             } else {
                 format!("Recovery Snapshot #{:02}", idx + 1)
             }

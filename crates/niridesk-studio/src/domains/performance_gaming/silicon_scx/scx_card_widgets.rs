@@ -12,8 +12,11 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{ScxSchedulerChoice, SystemOpsError, switch_scx_scheduler_via_polkit};
 
-use super::formatters::{format_polkit_outcome_err, scx_full_tooltip, scx_pill_label, scx_short_label};
-use super::snapshot_sync::{attach_silicon_refresh, sanitize_sysfs_display_token};
+use super::formatters::{
+    format_polkit_outcome_err, sanitize_sysfs_display_token, scx_full_tooltip, scx_pill_label,
+    scx_short_label,
+};
+use super::snapshot_sync::attach_silicon_refresh;
 use crate::domains::{
     BadgeKind, DomainCoordinator, SegmentedControl, WeakSegmentedControl, build_list,
     build_list_row, build_section_card, build_segmented, make_pill_button, set_badge_state,
@@ -295,13 +298,14 @@ pub fn build_scx_silicon_card(
     silicon_list.append(&scx_hint_row);
 
     // Row 2: Processor & Scaling Driver telemetry row
+    let init_cpu_model = sanitize_sysfs_display_token(&initial.cpu_topology.model_name);
     let cpu_info_row = build_list_row(
         None,
         tr(loc, "处理器与调频驱动", "Processor & Scaling Driver"),
-        Some(if initial.cpu_topology.model_name.trim().is_empty() {
+        Some(if init_cpu_model.is_empty() {
             "—"
         } else {
-            initial.cpu_topology.model_name.trim()
+            init_cpu_model.as_str()
         }),
         false,
     );
@@ -451,7 +455,7 @@ pub fn build_scx_silicon_card(
         turbo_syncing,
         refresh_slot,
         refresh_slot_weak,
-        init_cpu_model: sanitize_sysfs_display_token(&initial.cpu_topology.model_name),
+        init_cpu_model,
     };
     attach_silicon_refresh(runtime, coord, widgets, loc);
 

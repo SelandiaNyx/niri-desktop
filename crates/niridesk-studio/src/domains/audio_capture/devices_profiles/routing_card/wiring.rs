@@ -58,7 +58,7 @@ pub(super) fn wire_overamp_switch(
         let max_v = f64::from(max_pct);
         if let Some(adj) = adj_weak.upgrade() {
             let cur = adj.value();
-            if !cur.is_finite() {
+            if !cur.is_finite() || cur < 0.0 {
                 adj.set_value(0.0);
             } else if cur > max_v {
                 adj.set_value(max_v);

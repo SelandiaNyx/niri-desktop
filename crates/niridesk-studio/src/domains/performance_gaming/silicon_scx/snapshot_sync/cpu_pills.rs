@@ -10,10 +10,9 @@ use niridesk_sys::{
     CpuSiliconStatus, SystemOpsError, set_cpu_epp_via_polkit, set_cpu_governor_via_polkit,
 };
 
-use super::weak_widgets::sanitize_sysfs_display_token;
 use crate::domains::performance_gaming::silicon_scx::formatters::{
     effective_epp_for_ui, format_polkit_outcome_err, localized_epp_label,
-    localized_governor_label_for,
+    localized_governor_label_for, sanitize_sysfs_display_token,
 };
 use crate::domains::performance_gaming::silicon_scx::scx_card_widgets::RefreshSlotWeak;
 use crate::domains::{DomainCoordinator, make_pill_button};
@@ -45,8 +44,10 @@ pub(super) fn rebuild_governor_pills(
             Some(lbl) => make_pill_button(lbl, is_active),
             None => {
                 let clean = sanitize_sysfs_display_token(gov);
-                let b = make_pill_button(if clean.is_empty() { gov } else { &clean }, is_active);
-                b.add_css_class("nd-user-content");
+                let b = make_pill_button(if clean.is_empty() { "—" } else { &clean }, is_active);
+                if !clean.is_empty() {
+                    b.add_css_class("nd-user-content");
+                }
                 b
             }
         };
@@ -75,8 +76,13 @@ pub(super) fn rebuild_governor_pills(
                     return;
                 }
                 let disp_clean = sanitize_sysfs_display_token(&gov_owned);
+                let disp_fallback = if disp_clean.is_empty() {
+                    "—"
+                } else {
+                    disp_clean.as_str()
+                };
                 let disp_lbl = localized_governor_label_for(&gov_owned, has_epp, loc)
-                    .unwrap_or(&disp_clean);
+                    .unwrap_or(disp_fallback);
                 let body = match loc {
                     UiLocale::ZhCn => format!(
                         "将通过 Polkit 管理员授权把 CPU 调频策略切换为“{disp_lbl}”。是否继续？"
@@ -124,10 +130,15 @@ pub(super) fn rebuild_governor_pills(
                                 match res {
                                     Ok(()) => {
                                         let disp_c = sanitize_sysfs_display_token(&gov_msg);
+                                        let disp_fb = if disp_c.is_empty() {
+                                            "—"
+                                        } else {
+                                            disp_c.as_str()
+                                        };
                                         let disp = localized_governor_label_for(
                                             &gov_msg, has_epp, loc,
                                         )
-                                        .unwrap_or(&disp_c);
+                                        .unwrap_or(disp_fb);
                                         let msg = match loc {
                                             UiLocale::ZhCn => {
                                                 format!("已应用 CPU 调频策略：{disp}")
@@ -200,8 +211,10 @@ pub(super) fn rebuild_epp_pills(
             Some(lbl) => make_pill_button(lbl, is_active),
             None => {
                 let clean = sanitize_sysfs_display_token(epp);
-                let b = make_pill_button(if clean.is_empty() { epp } else { &clean }, is_active);
-                b.add_css_class("nd-user-content");
+                let b = make_pill_button(if clean.is_empty() { "—" } else { &clean }, is_active);
+                if !clean.is_empty() {
+                    b.add_css_class("nd-user-content");
+                }
                 b
             }
         };
@@ -230,7 +243,12 @@ pub(super) fn rebuild_epp_pills(
                     return;
                 }
                 let disp_clean = sanitize_sysfs_display_token(&epp_owned);
-                let disp_lbl = localized_epp_label(&epp_owned, loc).unwrap_or(&disp_clean);
+                let disp_fallback = if disp_clean.is_empty() {
+                    "—"
+                } else {
+                    disp_clean.as_str()
+                };
+                let disp_lbl = localized_epp_label(&epp_owned, loc).unwrap_or(disp_fallback);
                 let body = match loc {
                     UiLocale::ZhCn => format!(
                         "将通过 Polkit 管理员授权把 CPU EPP 能效偏好切换为“{disp_lbl}”。是否继续？"
@@ -278,8 +296,13 @@ pub(super) fn rebuild_epp_pills(
                                 match res {
                                     Ok(()) => {
                                         let disp_c = sanitize_sysfs_display_token(&epp_msg);
+                                        let disp_fb = if disp_c.is_empty() {
+                                            "—"
+                                        } else {
+                                            disp_c.as_str()
+                                        };
                                         let disp = localized_epp_label(&epp_msg, loc)
-                                            .unwrap_or(&disp_c);
+                                            .unwrap_or(disp_fb);
                                         let msg = match (loc, will_switch_gov) {
                                             (UiLocale::ZhCn, true) => {
                                                 format!("已切换 EPP 能效偏好：{disp}（已自动切换为动态调频）")

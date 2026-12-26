@@ -87,7 +87,7 @@ ttf-jetbrains-mono-nerd
 # optional repo tesseract-data-chi_sim | Simplified Chinese offline OCR language pack
 # optional repo pacman-contrib | read-only `checkupdates` repository update checker
 # optional repo gamemode | automatic CPU/GPU game performance daemon (`gamemoded`)
-# optional repo ffmpeg | video wallpaper thumbnails
+# optional repo ffmpeg | native VA-API/NVENC screen recording & video wallpaper thumbnails
 # hardware-optional repo intel-media-driver | Intel iHD VA-API hardware video acceleration
 # hardware-optional repo mesa | Intel/AMD Mesa Vulkan & VA-API drivers
 # hardware-optional repo nvidia-utils | nvidia-smi metrics (NVIDIA GPUs only)

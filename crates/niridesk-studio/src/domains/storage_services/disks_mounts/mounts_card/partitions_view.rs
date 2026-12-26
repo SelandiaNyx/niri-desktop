@@ -10,7 +10,10 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{DiskTelemetry, ThermalSensor};
 
-use super::grouping::{format_mount_subtitle, group_mounts_by_device};
+use super::grouping::{
+    MAX_DISPLAY_PATH_CHARS, format_mount_subtitle, format_nvme_temp_pill, format_sensor_tooltip,
+    group_mounts_by_device, sanitize_display_text, sanitize_usage_percent,
+};
 use crate::domains::{build_disclosure, build_list, build_list_row, clear_box_children};
 use crate::i18n_helpers::format_bytes_compact;
 
@@ -21,11 +24,13 @@ pub(super) fn populate_thermals_bar(thermals_box: &gtk4::Box, sensors: &[Thermal
     clear_box_children(thermals_box);
 
     for sensor in sensors.iter().take(MAX_NVME_PILLS) {
-        let pill = gtk4::Label::new(Some(&format!("NVMe {:.0}°C", sensor.temp_c)));
+        let pill = gtk4::Label::new(Some(&format_nvme_temp_pill(sensor.temp_c)));
         pill.add_css_class("nd-badge");
         pill.add_css_class("nd-tabular");
         pill.add_css_class("nd-user-content");
-        pill.set_tooltip_text(Some(&format!("{} · {}", sensor.subsystem, sensor.label)));
+        if let Some(tip) = format_sensor_tooltip(&sensor.subsystem, &sensor.label) {
+            pill.set_tooltip_text(Some(&tip));
+        }
         thermals_box.append(&pill);
     }
     if sensors.len() > MAX_NVME_PILLS {
@@ -69,11 +74,17 @@ pub(super) fn populate_mounts_section(
         if g.sub_mounts.len() > 1 {
             extra_subvols.push((mp_str.clone(), g.sub_mounts.clone()));
         }
+        let mp_clean = sanitize_display_text(&mp_str, MAX_DISPLAY_PATH_CHARS);
+        let mp_disp = if mp_clean.is_empty() {
+            tr(locale, "未命名挂载点", "Unnamed mount")
+        } else {
+            &mp_clean
+        };
         let sub_meta = format_mount_subtitle(d, g.sub_mounts.len(), locale);
 
         let row = build_list_row(
             Some("drive-harddisk-symbolic"),
-            &mp_str,
+            mp_disp,
             sub_meta.as_deref(),
             false,
         );
@@ -86,19 +97,20 @@ pub(super) fn populate_mounts_section(
         pb.add_css_class("nd-meter");
         pb.set_size_request(140, -1);
         pb.set_valign(gtk4::Align::Center);
-        pb.update_property(&[gtk4::accessible::Property::Label(&mp_str)]);
-        if d.usage_percent >= 96.0 {
+        pb.update_property(&[gtk4::accessible::Property::Label(mp_disp)]);
+        let usage_pct = sanitize_usage_percent(d.usage_percent);
+        if usage_pct >= 96.0 {
             pb.add_css_class("err");
-        } else if d.usage_percent >= 90.0 {
+        } else if usage_pct >= 90.0 {
             pb.add_css_class("warn");
         }
-        pb.set_fraction(f64::from(d.usage_percent / 100.0).clamp(0.0, 1.0));
+        pb.set_fraction(f64::from(usage_pct / 100.0).clamp(0.0, 1.0));
 
         let v_lbl = gtk4::Label::new(Some(&format!(
             "{} / {} ({:.0}%)",
             format_bytes_compact(d.used_bytes),
             format_bytes_compact(d.total_bytes),
-            d.usage_percent
+            usage_pct
         )));
         v_lbl.add_css_class("nd-metric-sm");
         v_lbl.set_width_chars(22);
@@ -124,10 +136,16 @@ pub(super) fn populate_mounts_section(
             .build();
         for (_, mps) in &extra_subvols {
             for mp in mps {
-                let chip = gtk4::Label::new(Some(mp));
+                let clean_mp = sanitize_display_text(mp, MAX_DISPLAY_PATH_CHARS);
+                let chip_txt = if clean_mp.is_empty() {
+                    tr(locale, "未命名挂载点", "Unnamed mount")
+                } else {
+                    &clean_mp
+                };
+                let chip = gtk4::Label::new(Some(chip_txt));
                 chip.add_css_class("nd-badge");
                 chip.add_css_class("nd-user-content");
-                chip.set_tooltip_text(Some(mp));
+                chip.set_tooltip_text(Some(chip_txt));
                 let fbc = gtk4::FlowBoxChild::new();
                 fbc.set_focusable(false);
                 fbc.set_child(Some(&chip));

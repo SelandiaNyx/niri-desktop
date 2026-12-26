@@ -1,5 +1,11 @@
 //! Card 1 (`"audio-input-quantum"`): PipeWire low-latency clock quantum segmented control &
 //! universal high-rate (`>= 96 kHz`) USB / Wine anti-crackle guard.
+//!
+//! ## Lifecycle & Safety Invariants
+//! - Signal, snapshot, and async completion closures hold only `glib::WeakRef` and
+//!   `WeakSegmentedControl` handles (breaking the `guard_switch` and `quantum_seg` self-cycles).
+//! - Positive clock/rate values are resolved via [`resolve_clock_pair`]; backend errors and USB
+//!   hardware summaries pass through `sanitize_audio_display_text` before display.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -17,10 +23,98 @@ use super::formatters::{
     format_quantum_choice_label, format_quantum_short_label,
 };
 use crate::domains::{
-    BadgeKind, DomainCoordinator, SegmentedControl, build_list, build_list_row,
+    BadgeKind, DomainCoordinator, WeakSegmentedControl, build_list, build_list_row,
     build_section_card, build_segmented, set_badge_state,
 };
 use crate::runtime::{StudioInitialData, StudioRuntime};
+
+/// Maximum displayed character count (including trailing `'…'`) for audio stream/sink labels.
+pub(super) const AUDIO_DISPLAY_MAX_CHARS: usize = 128;
+
+/// Maximum displayed character count (including trailing `'…'`) for backend error toasts.
+const AUDIO_ERROR_MAX_CHARS: usize = 160;
+
+/// Maximum displayed character count (including trailing `'…'`) for USB guard hardware summaries.
+const AUDIO_HW_SUMMARY_MAX_CHARS: usize = 240;
+
+/// Canonical 17-char Unicode Bidi override/isolate/mark, ZWSP/ZWNJ/ZWJ, WJ, and BOM set.
+const fn is_bidi_or_invisible_format(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Collapse whitespace (`\r`, `\n`, `\t`, Unicode spaces) to single ASCII `' '` *before*
+/// dropping C0/C1 control chars and the canonical 17 Bidi/BOM/ZWSP format chars, bounding length
+/// to `max_chars` scalar values (ending in `'…'` on truncation).
+pub(super) fn sanitize_audio_display_text(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
+    let mut out_len = 0_usize;
+    let mut pending_space = false;
+    let mut truncated = false;
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if ch.is_control() || is_bidi_or_invisible_format(ch) {
+            continue;
+        }
+        let need = usize::from(pending_space) + 1;
+        if out_len.saturating_add(need) > max_chars {
+            truncated = true;
+            break;
+        }
+        if pending_space {
+            out.push(' ');
+            out_len += 1;
+            pending_space = false;
+        }
+        out.push(ch);
+        out_len += 1;
+    }
+    if truncated {
+        while out_len >= max_chars && out.pop().is_some() {
+            out_len -= 1;
+        }
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        out.push('…');
+    }
+    out
+}
+
+/// Resolve positive `(quantum_frames, sample_rate_hz)` with safe PipeWire defaults.
+fn resolve_clock_pair(
+    force_quantum: Option<u32>,
+    quantum: Option<u32>,
+    rate: Option<u32>,
+) -> (u32, u32) {
+    let q = force_quantum.or(quantum).filter(|&v| v > 0).unwrap_or(1024);
+    let r = rate.filter(|&v| v > 0).unwrap_or(48_000);
+    (q, r)
+}
+
+fn format_error_or_unknown(raw: &str, loc: UiLocale) -> String {
+    let safe = sanitize_audio_display_text(raw, AUDIO_ERROR_MAX_CHARS);
+    if safe.is_empty() {
+        tr(loc, "未知错误", "unknown error").to_string()
+    } else {
+        safe
+    }
+}
 
 pub(in super::super) fn build_quantum_guard_card(
     runtime: &StudioRuntime,
@@ -42,13 +136,11 @@ pub(in super::super) fn build_quantum_guard_card(
         )),
     );
 
-    let init_rate = initial.audio_snapshot.clock.rate.unwrap_or(48_000);
-    let init_q = initial
-        .audio_snapshot
-        .clock
-        .force_quantum
-        .or(initial.audio_snapshot.clock.quantum)
-        .unwrap_or(1024);
+    let (init_q, init_rate) = resolve_clock_pair(
+        initial.audio_snapshot.clock.force_quantum,
+        initial.audio_snapshot.clock.quantum,
+        initial.audio_snapshot.clock.rate,
+    );
     let clock_badge = gtk4::Label::new(Some(&format!("{init_q} · {init_rate}Hz")));
     clock_badge.add_css_class("nd-badge");
     clock_badge.add_css_class("nd-tabular");
@@ -83,11 +175,12 @@ pub(in super::super) fn build_quantum_guard_card(
     // segmented control back to the real PipeWire state without re-firing `on_select`.
     let applied_q: Rc<Cell<Option<u32>>> =
         Rc::new(Cell::new(initial.audio_snapshot.clock.force_quantum));
-    let seg_slot: Rc<RefCell<Option<SegmentedControl<Option<u32>>>>> = Rc::new(RefCell::new(None));
+    let seg_slot: Rc<RefCell<Option<WeakSegmentedControl<Option<u32>>>>> =
+        Rc::new(RefCell::new(None));
     let quantum_seg = {
         let rt = runtime.clone();
-        let c_badge = clock_badge.clone();
-        let cap_lbl = quantum_caption.clone();
+        let c_badge_w = clock_badge.downgrade();
+        let cap_lbl_w = quantum_caption.downgrade();
         let coord_c = coord.clone();
         let shared_c = shared.clone();
         let applied = Rc::clone(&applied_q);
@@ -102,14 +195,16 @@ pub(in super::super) fn build_quantum_guard_card(
                         "只读预览模式：无法更改缓冲帧。",
                         "Read-only preview mode.",
                     ));
-                    if let Some(seg) = slot.borrow().as_ref() {
+                    if let Ok(guard) = slot.try_borrow()
+                        && let Some(seg) = guard.as_ref()
+                    {
                         seg.set_active(applied.get());
                     }
                     return;
                 }
                 let audio_c = rt.audio.clone();
-                let c_badge_done = c_badge.clone();
-                let cap_done = cap_lbl.clone();
+                let c_badge_done_w = c_badge_w.clone();
+                let cap_done_w = cap_lbl_w.clone();
                 let coord_done = coord_c.clone();
                 let sh = shared_c.clone();
                 let applied_done = Rc::clone(&applied);
@@ -126,20 +221,30 @@ pub(in super::super) fn build_quantum_guard_card(
                     },
                     move |(set_res, snap_opt)| {
                         if let Err(err) = set_res {
+                            let msg = format_error_or_unknown(&err, loc);
                             coord_done.toast(&match loc {
-                                UiLocale::ZhCn => format!("切换 PipeWire 缓冲帧失败：{err}"),
-                                UiLocale::EnUs => format!("Failed setting PipeWire quantum: {err}"),
+                                UiLocale::ZhCn => format!("切换 PipeWire 缓冲帧失败：{msg}"),
+                                UiLocale::EnUs => format!("Failed setting PipeWire quantum: {msg}"),
                             });
                         }
                         if let Some(ref s) = snap_opt {
-                            let q = s.clock.force_quantum.or(s.clock.quantum).unwrap_or(1024);
-                            let r = s.clock.rate.unwrap_or(48_000);
-                            c_badge_done.set_text(&format!("{q} · {r}Hz"));
-                            cap_done.set_text(&format_quantum_caption(q, r, loc));
+                            let (q, r) = resolve_clock_pair(
+                                s.clock.force_quantum,
+                                s.clock.quantum,
+                                s.clock.rate,
+                            );
+                            if let Some(cb) = c_badge_done_w.upgrade() {
+                                cb.set_text(&format!("{q} · {r}Hz"));
+                            }
+                            if let Some(cap) = cap_done_w.upgrade() {
+                                cap.set_text(&format_quantum_caption(q, r, loc));
+                            }
                             applied_done.set(s.clock.force_quantum);
                             sh.apply_snapshot(s);
                         }
-                        if let Some(seg) = slot_done.borrow().as_ref() {
+                        if let Ok(guard) = slot_done.try_borrow()
+                            && let Some(seg) = guard.as_ref()
+                        {
                             seg.set_active(applied_done.get());
                         }
                     },
@@ -149,30 +254,41 @@ pub(in super::super) fn build_quantum_guard_card(
     };
     quantum_seg.container.add_css_class("nd-tabular");
     quantum_row.trailing.append(&quantum_seg.container);
-    *seg_slot.borrow_mut() = Some(quantum_seg.clone());
+    if let Ok(mut guard) = seg_slot.try_borrow_mut() {
+        *guard = Some(quantum_seg.downgrade());
+    }
     {
         let slot_clear = Rc::clone(&seg_slot);
         quantum_seg.container.connect_destroy(move |_| {
-            slot_clear.borrow_mut().take();
+            if let Ok(mut guard) = slot_clear.try_borrow_mut() {
+                guard.take();
+            }
         });
     }
     tune_list.append(&quantum_row.root);
 
     // Keep clock badge, caption & quantum segmented synced with incoming AudioSnapshot updates
     {
-        let cb = clock_badge.clone();
-        let cap_lbl = quantum_caption;
-        let seg = quantum_seg;
+        let cb_w = clock_badge.downgrade();
+        let cap_lbl_w = quantum_caption.downgrade();
+        let seg_w = quantum_seg.downgrade();
         let applied = Rc::clone(&applied_q);
         shared.on_snapshot(Rc::new(move |snap: &AudioSnapshot| {
-            let q = snap.clock.force_quantum.or(snap.clock.quantum).unwrap_or(1024);
-            let r = snap.clock.rate.unwrap_or(48_000);
-            cb.set_text(&format!("{q} · {r}Hz"));
-            cap_lbl.set_text(&format_quantum_caption(q, r, loc));
+            let (q, r) = resolve_clock_pair(
+                snap.clock.force_quantum,
+                snap.clock.quantum,
+                snap.clock.rate,
+            );
+            if let Some(cb) = cb_w.upgrade() {
+                cb.set_text(&format!("{q} · {r}Hz"));
+            }
+            if let Some(cap_lbl) = cap_lbl_w.upgrade() {
+                cap_lbl.set_text(&format_quantum_caption(q, r, loc));
+            }
             applied.set(snap.clock.force_quantum);
-            seg.set_active(snap.clock.force_quantum);
+            seg_w.set_active(snap.clock.force_quantum);
             for opt in quantum_choices {
-                seg.set_option_tooltip(opt, Some(&format_quantum_choice_label(opt, r, loc)));
+                seg_w.set_option_tooltip(opt, Some(&format_quantum_choice_label(opt, r, loc)));
             }
         }));
     }
@@ -223,22 +339,34 @@ pub(in super::super) fn build_quantum_guard_card(
 
     let guard_suppress = Rc::new(Cell::new(false));
     let render_guard_status = {
-        let badge_w = guard_badge.clone();
-        let hw_w = guard_hw_lbl;
-        let sw_w = guard_switch.clone();
+        let badge_w = guard_badge.downgrade();
+        let hw_w = guard_hw_lbl.downgrade();
+        let sw_w = guard_switch.downgrade();
         let sup = Rc::clone(&guard_suppress);
         Rc::new(move |st: &AudioGuardStatus| {
-            sup.set(true);
-            sw_w.set_active(st.is_enabled());
-            sup.set(false);
-            let (kind, badge_txt) = format_audio_guard_badge(st, loc);
-            set_badge_state(&badge_w, kind, badge_txt);
-            if let Some(hw_summary) = format_audio_guard_hw_summary(st, loc) {
-                hw_w.set_text(&hw_summary);
-                hw_w.set_tooltip_text(Some(&hw_summary));
-                hw_w.set_visible(true);
-            } else {
-                hw_w.set_visible(false);
+            if let Some(sw) = sw_w.upgrade() {
+                sup.set(true);
+                sw.set_active(st.is_enabled());
+                sup.set(false);
+            }
+            if let Some(badge) = badge_w.upgrade() {
+                let (kind, badge_txt) = format_audio_guard_badge(st, loc);
+                set_badge_state(&badge, kind, badge_txt);
+            }
+            if let Some(hw) = hw_w.upgrade() {
+                if let Some(raw_summary) = format_audio_guard_hw_summary(st, loc) {
+                    let safe_summary =
+                        sanitize_audio_display_text(&raw_summary, AUDIO_HW_SUMMARY_MAX_CHARS);
+                    if !safe_summary.is_empty() {
+                        hw.set_text(&safe_summary);
+                        hw.set_tooltip_text(Some(&safe_summary));
+                        hw.set_visible(true);
+                    } else {
+                        hw.set_visible(false);
+                    }
+                } else {
+                    hw.set_visible(false);
+                }
             }
         })
     };
@@ -264,7 +392,7 @@ pub(in super::super) fn build_quantum_guard_card(
                 return glib::Propagation::Proceed;
             }
             sw.set_sensitive(false);
-            let sw_done = sw.clone();
+            let sw_done_w = sw.downgrade();
             let render_done = Rc::clone(&render_fn);
             let coord_done = coord_c.clone();
             let audio_c = rt.audio.clone();
@@ -280,7 +408,9 @@ pub(in super::super) fn build_quantum_guard_card(
                     (res, st, snap)
                 },
                 move |(res, st, snap_opt)| {
-                    sw_done.set_sensitive(true);
+                    if let Some(sw_done) = sw_done_w.upgrade() {
+                        sw_done.set_sensitive(true);
+                    }
                     render_done(&st);
                     if let Some(ref s) = snap_opt {
                         sh.apply_snapshot(s);
@@ -303,9 +433,10 @@ pub(in super::super) fn build_quantum_guard_card(
                             coord_done.toast(msg);
                         }
                         Err(err) => {
+                            let msg = format_error_or_unknown(&err, loc);
                             coord_done.toast(&match loc {
-                                UiLocale::ZhCn => format!("更新音频防爆音保护失败：{err}"),
-                                UiLocale::EnUs => format!("Failed updating audio guard: {err}"),
+                                UiLocale::ZhCn => format!("更新音频防爆音保护失败：{msg}"),
+                                UiLocale::EnUs => format!("Failed updating audio guard: {msg}"),
                             });
                         }
                     }

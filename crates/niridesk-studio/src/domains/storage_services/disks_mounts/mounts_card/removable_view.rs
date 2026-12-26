@@ -10,7 +10,10 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{RemovableDriveInfo, udisks2_mount_removable, udisks2_unmount_removable};
 
-use super::grouping::format_removable_display_name;
+use super::grouping::{
+    MAX_DISPLAY_PATH_CHARS, MAX_ERROR_DISPLAY_CHARS, format_removable_display_name,
+    sanitize_display_text,
+};
 use crate::domains::storage_services::RefreshWeakSlot;
 use crate::domains::{
     DomainCoordinator, build_list, build_list_row, clear_box_children, confirm_destructive,
@@ -53,11 +56,21 @@ pub(super) fn populate_removable_section(
 
     let rem_list = build_list();
     for rem in drives {
-        let display_name = format_removable_display_name(&rem.label, &rem.block_device);
+        let formatted_name = format_removable_display_name(&rem.label, &rem.block_device);
+        let display_name = if formatted_name.is_empty() {
+            tr(locale, "未知移动设备", "Unknown removable drive").to_string()
+        } else {
+            formatted_name
+        };
+        let mp_display = rem
+            .mountpoint
+            .as_deref()
+            .map(|mp| sanitize_display_text(mp, MAX_DISPLAY_PATH_CHARS))
+            .filter(|s| !s.is_empty());
         let row = build_list_row(
             Some("drive-removable-media-symbolic"),
             &display_name,
-            rem.mountpoint.as_deref(),
+            mp_display.as_deref(),
             false,
         );
         row.title.add_css_class("nd-user-content");
@@ -136,14 +149,20 @@ pub(super) fn populate_removable_section(
                         }
                     },
                     move |res| {
-                        if let Some(b) = btn_done.upgrade() {
+                        let btn_alive = btn_done.upgrade().map(|b| {
                             b.set_sensitive(true);
-                        }
+                        });
                         let (msg, should_refresh) = match res {
                             Ok(Some(mp)) => {
-                                let msg = match locale {
-                                    UiLocale::ZhCn => format!("已挂载到 {mp}"),
-                                    UiLocale::EnUs => format!("Mounted at {mp}"),
+                                let mp_clean = sanitize_display_text(&mp, MAX_DISPLAY_PATH_CHARS);
+                                let msg = if mp_clean.is_empty() {
+                                    tr(locale, "已挂载移动设备。", "Removable drive mounted.")
+                                        .to_string()
+                                } else {
+                                    match locale {
+                                        UiLocale::ZhCn => format!("已挂载到 {mp_clean}"),
+                                        UiLocale::EnUs => format!("Mounted at {mp_clean}"),
+                                    }
                                 };
                                 (msg, true)
                             }
@@ -153,19 +172,34 @@ pub(super) fn populate_removable_section(
                                 true,
                             ),
                             Err(err) => {
-                                let msg = match locale {
-                                    UiLocale::ZhCn => format!("移动设备操作失败：{err}"),
-                                    UiLocale::EnUs => {
-                                        format!("Removable drive action failed: {err}")
+                                let err_clean =
+                                    sanitize_display_text(&err, MAX_ERROR_DISPLAY_CHARS);
+                                let msg = if err_clean.is_empty() {
+                                    tr(
+                                        locale,
+                                        "移动设备操作失败。",
+                                        "Removable drive action failed.",
+                                    )
+                                    .to_string()
+                                } else {
+                                    match locale {
+                                        UiLocale::ZhCn => {
+                                            format!("移动设备操作失败：{err_clean}")
+                                        }
+                                        UiLocale::EnUs => {
+                                            format!("Removable drive action failed: {err_clean}")
+                                        }
                                     }
                                 };
                                 (msg, false)
                             }
                         };
-                        if let Some(st) = st_done.upgrade() {
+                        let st_alive = st_done.upgrade().map(|st| {
                             st.set_text(&msg);
+                        });
+                        if btn_alive.is_some() || st_alive.is_some() {
+                            coord_done.toast(&msg);
                         }
-                        coord_done.toast(&msg);
                         if should_refresh
                             && let Some(slot) = slot_done.upgrade()
                             && let Some(ref f) = *slot.borrow()

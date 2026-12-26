@@ -8,9 +8,13 @@ use std::rc::{Rc, Weak};
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{CustomWindowRule, NiriAction, save_custom_window_rules_validated};
+use niridesk_sys::{
+    CustomWindowRule, MAX_WINDOW_RULE_COLUMN_PROPORTION, MAX_WINDOW_RULE_OPACITY,
+    MIN_WINDOW_RULE_COLUMN_PROPORTION, MIN_WINDOW_RULE_OPACITY, NiriAction,
+    save_custom_window_rules_validated,
+};
 
-use super::weak_editor::{WeakRuleEditorHandles, clamp_rule_ratio};
+use super::weak_editor::{WeakRuleEditorHandles, clamp_rule_ratio, format_error_with_detail};
 use crate::domains::notifications_keybinds::window_rules_ui::composer_ui::RebuildFn;
 use crate::domains::{DomainCoordinator, confirm_destructive, set_disclosure_expanded};
 use crate::runtime::StudioRuntime;
@@ -62,7 +66,8 @@ pub(super) fn wire_edit_button(
         }
 
         if let Some(op) = rule_c.opacity {
-            let clamped = clamp_rule_ratio(op, 0.10, 1.0);
+            let clamped =
+                clamp_rule_ratio(op, MIN_WINDOW_RULE_OPACITY, MAX_WINDOW_RULE_OPACITY);
             if let Some(w) = ed.opacity_sw.upgrade() {
                 w.set_active(true);
             }
@@ -82,7 +87,11 @@ pub(super) fn wire_edit_button(
             }
         }
         if let Some(wp) = rule_c.default_column_width_proportion {
-            let clamped = clamp_rule_ratio(wp, 0.10, 1.0);
+            let clamped = clamp_rule_ratio(
+                wp,
+                MIN_WINDOW_RULE_COLUMN_PROPORTION,
+                MAX_WINDOW_RULE_COLUMN_PROPORTION,
+            );
             if let Some(w) = ed.width_sw.upgrade() {
                 w.set_active(true);
             }
@@ -171,7 +180,7 @@ fn persist_rules_and_reload(
                     on_saved();
                     if let Some(re) = reload_err {
                         let base = tr(loc, reload_fail_zh, reload_fail_en);
-                        let msg = format!("{base} ({re})");
+                        let msg = format_error_with_detail(base, &re);
                         if let Some(sl) = status_weak.upgrade() {
                             sl.add_css_class("error");
                             sl.set_text(&msg);
@@ -188,7 +197,7 @@ fn persist_rules_and_reload(
                 }
                 Err(err) => {
                     let base = tr(loc, save_fail_zh, save_fail_en);
-                    let msg = format!("{base} ({err})");
+                    let msg = format_error_with_detail(base, &err);
                     if let Some(sl) = status_weak.upgrade() {
                         sl.add_css_class("error");
                         sl.set_text(&msg);

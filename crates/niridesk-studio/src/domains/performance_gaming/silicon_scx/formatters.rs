@@ -1,11 +1,15 @@
-//! Pure sysfs scaling-driver probe, single-language label helpers, PCIe Gen/ReBAR formatters,
-//! and Polkit error copy formatter for `silicon_scx`.
+//! Pure sysfs scaling-driver probe, single-language label helpers, canonical Bidi/control
+//! display sanitizers, PCIe Gen/ReBAR formatters, and Polkit error copy formatter for `silicon_scx`.
 //!
 //! - **Owns**: `SiliconSnapshot`, `probe_cpu_scaling_driver_in`, `probe_silicon_snapshot`,
-//!   `scx_pill_label`, `format_scx_ops_short`, `scx_short_label`, `scx_full_tooltip`,
-//!   `localized_governor_label[_for]`, `effective_epp_for_ui`, `localized_epp_label`,
-//!   `pcie_speed_to_gen`, `format_pcie_link_summary`, `format_rebar_badge`, and
-//!   `format_polkit_outcome_err`.
+//!   `MAX_SYSFS_DISPLAY_CHARS`, `MAX_TOAST_ERR_CHARS`, `sanitize_display_text_bounded`,
+//!   `sanitize_sysfs_display_token`, `scx_pill_label`, `format_scx_ops_short`, `scx_short_label`,
+//!   `scx_full_tooltip`, `localized_governor_label[_for]`, `effective_epp_for_ui`,
+//!   `localized_epp_label`, `pcie_speed_to_gen`, `format_pcie_link_summary`, `format_rebar_badge`,
+//!   and `format_polkit_outcome_err`.
+//! - **Safety invariant**: All untrusted sysfs/PCI/Polkit display strings pass through
+//!   [`sanitize_display_text_bounded`] (whitespace-first collapsing, 17-char Bidi/BOM/ZWSP +
+//!   control stripping, in-loop length bounding with `'…'` on truncation).
 
 use std::path::Path;
 
@@ -17,6 +21,81 @@ use niridesk_sys::{
 };
 
 use crate::domains::BadgeKind;
+
+/// Maximum characters preserved when rendering sysfs / PCI / driver tokens in labels or pills.
+pub(super) const MAX_SYSFS_DISPLAY_CHARS: usize = 96;
+
+/// Maximum characters preserved from an untrusted error payload in tooltips or toasts.
+pub(super) const MAX_TOAST_ERR_CHARS: usize = 200;
+
+/// Returns `true` for the canonical 17 Unicode Bidi override/isolate/mark, zero-width, word
+/// joiner, and BOM format characters that can reorder or conceal glyphs in single-line UI text.
+const fn is_bidi_or_invisible_format(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Whitespace-first, in-loop bounded Bidi/control sanitizer for untrusted display text:
+/// 1. Collapse `\r`, `\n`, `\t`, and Unicode whitespace into single ASCII `' '` *before*
+///    `char::is_control()` so line breaks and tabs never fuse adjacent tokens.
+/// 2. Strip remaining control characters and the canonical 17 Bidi/BOM/ZWSP format characters.
+/// 3. Bound output length inside the loop to `max_chars` (reserving `'…'` on truncation).
+pub(super) fn sanitize_display_text_bounded(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
+    let mut out_len = 0_usize;
+    let mut pending_space = false;
+    let mut truncated = false;
+
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if ch.is_control() || is_bidi_or_invisible_format(ch) {
+            continue;
+        }
+        let need = usize::from(pending_space) + 1;
+        if out_len.saturating_add(need) > max_chars {
+            truncated = true;
+            break;
+        }
+        if pending_space {
+            out.push(' ');
+            out_len += 1;
+            pending_space = false;
+        }
+        out.push(ch);
+        out_len += 1;
+    }
+
+    if truncated {
+        while out_len >= max_chars && out.pop().is_some() {
+            out_len -= 1;
+        }
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        out.push('…');
+    }
+    out
+}
+
+/// Sanitize a sysfs/PCI/driver display token with the canonical 17-char Bidi/BOM/ZWSP filter.
+pub(super) fn sanitize_sysfs_display_token(raw: &str) -> String {
+    sanitize_display_text_bounded(raw, MAX_SYSFS_DISPLAY_CHARS)
+}
 
 #[derive(Debug, Clone)]
 pub(super) struct SiliconSnapshot {
@@ -65,11 +144,11 @@ pub fn scx_pill_label(choice: ScxSchedulerChoice, loc: UiLocale) -> &'static str
 /// Compact human-readable badge text from a raw kernel `sched_ext` `ops` identifier such as
 /// `"lavd_1.1.5_x86_64_unknown_linux_gnu"` -> `"scx_lavd 1.1.5"` (preserving full string in tooltip).
 pub(super) fn format_scx_ops_short(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    let cleaned = sanitize_sysfs_display_token(raw);
+    if cleaned.is_empty() {
         return String::new();
     }
-    let parts: Vec<&str> = trimmed.split('_').collect();
+    let parts: Vec<&str> = cleaned.split('_').collect();
     if parts.len() >= 2 && parts[1].chars().next().is_some_and(|c| c.is_ascii_digit()) {
         let name = if parts[0].starts_with("scx") {
             parts[0].to_string()
@@ -78,7 +157,7 @@ pub(super) fn format_scx_ops_short(raw: &str) -> String {
         };
         return format!("{name} {}", parts[1]);
     }
-    trimmed.to_string()
+    cleaned
 }
 
 /// Compact segmented-button label (`EEVDF` / `scx_lavd` / `scx_bpfland` / `scx_rusty` / `scx_flash`);
@@ -148,6 +227,7 @@ pub fn localized_epp_label(raw: &str, loc: UiLocale) -> Option<&'static str> {
 }
 
 /// Map Linux sysfs PCIe link speed strings (e.g. `"16.0 GT/s PCIe"`) to compact `GenX` notation.
+/// Unknown raw speed strings are sanitized against control and Bidi/invisible format characters.
 pub fn pcie_speed_to_gen(speed: &str) -> String {
     let trimmed = speed.trim();
     if trimmed.starts_with("2.5") {
@@ -163,12 +243,13 @@ pub fn pcie_speed_to_gen(speed: &str) -> String {
     } else if trimmed.starts_with("64.0") {
         "Gen6".to_string()
     } else {
-        trimmed.to_string()
+        sanitize_sysfs_display_token(trimmed)
     }
 }
 
 fn format_pcie_pair(speed: Option<&str>, width: Option<u8>) -> Option<String> {
-    match (speed.map(pcie_speed_to_gen), width) {
+    let pcie_gen = speed.map(pcie_speed_to_gen).filter(|s| !s.is_empty());
+    match (pcie_gen, width) {
         (Some(pcie_gen), Some(w)) => Some(format!("{pcie_gen} x{w}")),
         (Some(pcie_gen), None) => Some(pcie_gen),
         (None, Some(w)) => Some(format!("x{w}")),
@@ -231,9 +312,17 @@ pub(super) fn format_polkit_outcome_err(
 ) -> String {
     match err {
         SystemOpsError::PermissionDenied(_) => tr(loc, cancel_zh, cancel_en).to_string(),
-        other => match loc {
-            UiLocale::ZhCn => format!("{fail_zh}：{other}"),
-            UiLocale::EnUs => format!("{fail_en}: {other}"),
-        },
+        other => {
+            let detail = sanitize_display_text_bounded(&other.to_string(), MAX_TOAST_ERR_CHARS);
+            let prefix = tr(loc, fail_zh, fail_en);
+            if detail.is_empty() {
+                prefix.to_string()
+            } else {
+                match loc {
+                    UiLocale::ZhCn => format!("{prefix}：{detail}"),
+                    UiLocale::EnUs => format!("{prefix}: {detail}"),
+                }
+            }
+        }
     }
 }

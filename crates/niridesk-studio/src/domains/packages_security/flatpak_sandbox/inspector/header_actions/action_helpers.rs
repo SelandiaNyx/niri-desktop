@@ -1,13 +1,10 @@
 //! Shared lifecycle and predicate helpers for Flatpak inspector header actions.
 //!
 //! - **What this file owns**: `can_update_all`, `is_same_selected_app`, `set_button_sensitive`,
-//!   `sync_update_all_button`, and `trigger_render_slot`.
+//!   and `sync_update_all_button`.
 //! - **Explicitly does NOT touch**: Never spawns Flatpak subprocesses or constructs widgets.
-//! - **Fault-isolation invariant**: Always upgrades `Weak` / `glib::WeakRef` handles before
+//! - **Fault-isolation invariant**: Always upgrades `glib::WeakRef` handles before
 //!   mutating UI state so destroyed inspector rows and toolbars never panic or leak cycles.
-
-use std::cell::RefCell;
-use std::rc::{Rc, Weak};
 
 use gtk4::prelude::*;
 use niridesk_sys::{FlatpakAppsReport, FlatpakScope};
@@ -41,17 +38,5 @@ pub(super) fn sync_update_all_button(
 ) {
     if let Some(b) = update_w.upgrade() {
         b.set_sensitive(can_update_all(read_only_mode, report));
-    }
-}
-
-/// Weak handle to a shared optional render callback slot.
-pub(super) type WeakRenderSlot = Weak<RefCell<Option<Rc<dyn Fn()>>>>;
-
-/// Invoke the inspector/page render hook if the weak slot and closure are still populated.
-pub(super) fn trigger_render_slot(render_w: &WeakRenderSlot) {
-    if let Some(slot) = render_w.upgrade()
-        && let Some(ref rf) = *slot.borrow()
-    {
-        rf();
     }
 }

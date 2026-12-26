@@ -16,7 +16,10 @@ use niridesk_sys::{
     set_flatpak_permission,
 };
 
-use super::super::helpers::{FlatpakSandboxState, flatpak_permission_meta, permission_value};
+use super::super::helpers::{
+    FlatpakSandboxState, MAX_FLATPAK_ERROR_CHARS, flatpak_permission_meta, permission_value,
+    sanitize_flatpak_overrides_display, sanitize_flatpak_single_line,
+};
 use crate::domains::{BadgeKind, safe_icon, set_badge_state, set_pointer};
 
 pub(super) fn build_raw_overrides_expander(
@@ -34,7 +37,8 @@ pub(super) fn build_raw_overrides_expander(
     raw_lbl.set_wrap(true);
     raw_lbl.set_xalign(0.0);
     if let Some(perms) = perms_opt {
-        if perms.raw_overrides.is_empty() {
+        let clean_overrides = sanitize_flatpak_overrides_display(&perms.raw_overrides);
+        if clean_overrides.is_empty() {
             raw_lbl.set_text(tr(
                 loc,
                 "当前无用户级覆写条目。",
@@ -42,7 +46,7 @@ pub(super) fn build_raw_overrides_expander(
             ));
         } else {
             raw_lbl.add_css_class("nd-user-content");
-            raw_lbl.set_text(&perms.raw_overrides);
+            raw_lbl.set_text(&clean_overrides);
         }
     }
     let raw_wrap = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
@@ -237,7 +241,9 @@ pub(super) fn build_permissions_grid(
                                 reset_w.set_sensitive(can_edit && updated.has_user_overrides);
                             }
                             if let Some(raw_w) = raw_done.upgrade() {
-                                if updated.raw_overrides.is_empty() {
+                                let clean_overrides =
+                                    sanitize_flatpak_overrides_display(&updated.raw_overrides);
+                                if clean_overrides.is_empty() {
                                     raw_w.remove_css_class("nd-user-content");
                                     raw_w.set_text(tr(
                                         loc,
@@ -246,7 +252,7 @@ pub(super) fn build_permissions_grid(
                                     ));
                                 } else {
                                     raw_w.add_css_class("nd-user-content");
-                                    raw_w.set_text(&updated.raw_overrides);
+                                    raw_w.set_text(&clean_overrides);
                                 }
                             }
                             *perms_done.borrow_mut() = Some(updated);
@@ -275,9 +281,13 @@ pub(super) fn build_permissions_grid(
                                             .is_some_and(|p| p.has_user_overrides),
                                 );
                             }
+                            let err_txt = sanitize_flatpak_single_line(
+                                &err.to_string(),
+                                MAX_FLATPAK_ERROR_CHARS,
+                            );
                             let msg = match loc {
-                                UiLocale::ZhCn => format!("修改沙盒权限失败：{err}"),
-                                UiLocale::EnUs => format!("Failed updating permission: {err}"),
+                                UiLocale::ZhCn => format!("修改沙盒权限失败：{err_txt}"),
+                                UiLocale::EnUs => format!("Failed updating permission: {err_txt}"),
                             };
                             coord_done.toast(&msg);
                         }

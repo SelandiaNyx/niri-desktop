@@ -218,8 +218,18 @@ pub(super) fn wire_dynamic_remix_controls(
                 else {
                     return;
                 };
-                let hn = hue_adj.value();
-                let cs = chroma_adj.value() / 100.0;
+                let raw_hn = hue_adj.value();
+                let hn = if raw_hn.is_finite() {
+                    raw_hn.clamp(MIN_HUE_NUDGE_DEG, MAX_HUE_NUDGE_DEG)
+                } else {
+                    0.0
+                };
+                let raw_cs = chroma_adj.value() / 100.0;
+                let cs = if raw_cs.is_finite() {
+                    raw_cs.clamp(MIN_CHROMA_SCALE, MAX_CHROMA_SCALE)
+                } else {
+                    1.0
+                };
                 state_c.set((hn, cs));
                 if let Some(lbl) = hue_lbl_w.upgrade() {
                     lbl.set_text(&format!("{hn:+.0}°"));
@@ -425,12 +435,12 @@ pub(super) fn wire_dynamic_remix_controls(
                     f64::from(v).clamp(MIN_CHROMA_SCALE, MAX_CHROMA_SCALE)
                 });
             if let Some(adj) = hue_adj_w.upgrade()
-                && (adj.value() - hn).abs() > 0.05
+                && (!adj.value().is_finite() || (adj.value() - hn).abs() > 0.05)
             {
                 adj.set_value(hn);
             }
             if let Some(adj) = chroma_adj_w.upgrade()
-                && (adj.value() - cs * 100.0).abs() > 0.05
+                && (!adj.value().is_finite() || (adj.value() - cs * 100.0).abs() > 0.05)
             {
                 adj.set_value(cs * 100.0);
             }

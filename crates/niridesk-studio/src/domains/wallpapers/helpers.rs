@@ -1,9 +1,11 @@
 //! Domain 2 UI builders, fit-mode copy, output rotation resolution, and bounded thumbnail loader.
 //!
 //! What this file owns:
-//! - Reusable switch row & recessed slider cell builders (zero `.expect()` panics).
+//! - Reusable switch row & recessed slider cell builders (zero `.expect()` panics, finite slider
+//!   bounds clamping, and canonical 17-char Bidi/BOM/ZWSP + control-char label sanitization).
 //! - Single-language fit-mode labels/tooltips and wallpaper backend status badges.
-//! - Rotation-aware primary output dimension lookup ([`resolve_primary_output_info`]).
+//! - Rotation-aware primary output dimension lookup ([`resolve_primary_output_info`]) with finite
+//!   positive scale fallback.
 //! - Semaphore-bounded async thumbnail decoding with `64 MiB` file pre-check and checked 1/2-channel
 //!   grayscale expansion so grayscale wallpapers render cleanly instead of being dropped.
 //!
@@ -23,6 +25,93 @@ use crate::domains::{BadgeKind, build_list_row, set_pointer};
 use crate::runtime::StudioRuntime;
 
 const MAX_THUMB_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
+const SLIDER_LABEL_MAX_CHARS: usize = 160;
+
+/// Returns `true` for the canonical 17 Unicode Bidi, zero-width, and BOM format characters.
+const fn is_bidi_or_invisible_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Collapse whitespace before stripping controls/Bidi/BOM/ZWSP formatters, bounded to `max_chars`.
+fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
+    let mut out_chars = 0usize;
+    let mut pending_space = false;
+    let mut truncated = false;
+    for c in raw.chars() {
+        if matches!(c, '\r' | '\n' | '\t') || (!c.is_control() && c.is_whitespace()) {
+            if out_chars > 0 {
+                pending_space = true;
+            }
+            continue;
+        }
+        if is_bidi_or_invisible_format(c) || c.is_control() {
+            continue;
+        }
+        let needed = 1 + usize::from(pending_space);
+        if out_chars.saturating_add(needed) > max_chars {
+            truncated = true;
+            break;
+        }
+        if pending_space {
+            out.push(' ');
+            out_chars += 1;
+            pending_space = false;
+        }
+        out.push(c);
+        out_chars += 1;
+    }
+    if !truncated {
+        return out;
+    }
+    let keep = max_chars.saturating_sub(1);
+    while out_chars > keep && out.pop().is_some() {
+        out_chars -= 1;
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out.push('…');
+    out
+}
+
+/// Ensure slider bounds and initial value are finite with `safe_min <= safe_max` and `safe_step > 0`.
+fn sanitize_slider_params(min: f64, max: f64, step: f64, initial: f64) -> (f64, f64, f64, f64) {
+    let safe_min = if min.is_finite() { min } else { 0.0 };
+    let safe_step = if step.is_finite() && step > 0.0 {
+        step
+    } else {
+        0.01
+    };
+    let min_span = safe_min + safe_step;
+    let floor = if min_span.is_finite() {
+        min_span
+    } else {
+        safe_min
+    };
+    let safe_max = if max.is_finite() {
+        max.max(floor)
+    } else {
+        floor
+    };
+    let safe_initial = if initial.is_finite() {
+        initial.clamp(safe_min, safe_max)
+    } else {
+        safe_min
+    };
+    (safe_min, safe_max, safe_step, safe_initial)
+}
 
 enum DecodedThumb {
     Pixels {
@@ -119,26 +208,25 @@ pub(super) fn build_fit_slider_card(
     card.set_hexpand(true);
 
     let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let lbl = gtk4::Label::new(Some(title));
+    let safe_title = sanitize_display_text(title, SLIDER_LABEL_MAX_CHARS);
+    let safe_badge = sanitize_display_text(&initial_badge, SLIDER_LABEL_MAX_CHARS);
+    let lbl = gtk4::Label::new(Some(&safe_title));
     lbl.add_css_class("nd-caption");
     lbl.set_halign(gtk4::Align::Start);
     lbl.set_hexpand(true);
-    let val = gtk4::Label::new(Some(&initial_badge));
+    let val = gtk4::Label::new(Some(&safe_badge));
     val.add_css_class("nd-badge");
     val.add_css_class("nd-tabular");
     top.append(&lbl);
     top.append(&val);
 
-    let safe_step = if step.is_finite() && step > 0.0 {
-        step
-    } else {
-        0.01
-    };
-    let safe_max = max.max(min + safe_step);
-    let scale = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, min, safe_max, safe_step);
+    let (safe_min, safe_max, safe_step, safe_initial) =
+        sanitize_slider_params(min, max, step, initial);
+    let scale =
+        gtk4::Scale::with_range(gtk4::Orientation::Horizontal, safe_min, safe_max, safe_step);
     scale.add_css_class("nd-tactile-slider");
     scale.set_draw_value(false);
-    scale.set_value(initial.clamp(min, safe_max));
+    scale.set_value(safe_initial);
     scale.set_hexpand(true);
     scale.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
         lbl.upcast_ref(),
@@ -205,7 +293,13 @@ pub(super) fn resolve_primary_output_info<'a>(
     preferred_name: Option<&str>,
 ) -> Option<(&'a str, u32, u32, f64)> {
     let out = crate::runtime::primary_niri_output(outputs, preferred_name)?;
-    let scale = out.logical.as_ref().map_or(1.0, |l| l.scale);
+    let scale = out.logical.as_ref().map_or(1.0, |l| {
+        if l.scale.is_finite() && l.scale > 0.0 {
+            l.scale
+        } else {
+            1.0
+        }
+    });
     let rotated = out.logical.as_ref().is_some_and(|l| {
         let t = l.transform.to_ascii_lowercase();
         t.contains("90") || t.contains("270")

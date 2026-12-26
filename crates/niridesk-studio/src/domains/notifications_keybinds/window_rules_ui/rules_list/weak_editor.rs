@@ -56,21 +56,34 @@ impl WeakRuleEditorHandles {
     }
 }
 
-fn is_bidi_format_char(c: char) -> bool {
+/// Maximum displayed character count for backend error details shown in status labels and toasts.
+pub(super) const MAX_RULE_ERROR_DISPLAY_CHARS: usize = 200;
+
+/// Returns `true` for the canonical 17 Unicode Bidi override/isolate/mark and zero-width/BOM
+/// format characters that can reorder or hide glyphs in GTK labels, a11y labels, or dialogs.
+const fn is_bidi_or_invisible_format(c: char) -> bool {
     matches!(
         c,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
     )
 }
 
-/// Strip control and Unicode Bidi formatting chars, collapse whitespace runs, trim, and cap length
-/// for safe UI display without mutating raw regexes loaded back into the Edit form.
+/// Strip control and canonical 17 Bidi/zero-width/BOM formatting chars, collapse whitespace runs,
+/// trim, and cap length for safe UI display without mutating raw regexes loaded into the Edit form.
 pub(super) fn sanitize_rule_display_text(raw: &str, max_chars: usize) -> String {
-    let mut out = String::new();
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
     let mut prev_ws = true;
     let mut count = 0_usize;
     for ch in raw.chars() {
-        if is_bidi_format_char(ch) {
+        if is_bidi_or_invisible_format(ch) {
             continue;
         }
         // Collapse whitespace (`\r`, `\n`, `\t`, `\x0B`, `\x0C`, `\u{0085}`, Unicode spaces)
@@ -99,18 +112,47 @@ pub(super) fn sanitize_rule_display_text(raw: &str, max_chars: usize) -> String 
     out
 }
 
-/// Guard non-finite ratios (`NaN`/`±Inf` -> `min`) and clamp to `min..=max` before updating sliders.
-pub(super) fn clamp_rule_ratio(val: f32, min: f32, max: f32) -> f64 {
-    let safe_min = if min.is_finite() { min } else { 0.1 };
+/// Sanitize a rule's display title, falling back to the sanitized `app_id_regex` when `name` is
+/// empty or contains only whitespace, control, or invisible Bidi/zero-width/BOM characters.
+pub(super) fn resolve_rule_display_title(
+    name: &str,
+    app_id_regex: &str,
+    max_chars: usize,
+) -> String {
+    let clean_name = sanitize_rule_display_text(name, max_chars);
+    if !clean_name.is_empty() {
+        clean_name
+    } else {
+        sanitize_rule_display_text(app_id_regex, max_chars)
+    }
+}
+
+/// Format a localized error prefix with sanitized backend error detail, omitting empty `()`.
+pub(super) fn format_error_with_detail(base: &str, detail: &str) -> String {
+    let clean = sanitize_rule_display_text(detail, MAX_RULE_ERROR_DISPLAY_CHARS);
+    if clean.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base} ({clean})")
+    }
+}
+
+/// Guard non-finite `f32` ratios (`NaN`/`±Inf` -> `safe_min`) and clamp to `min..=max`.
+pub(super) fn clamp_rule_ratio_f32(val: f32, min: f32, max: f32) -> f32 {
+    let safe_min = if min.is_finite() { min } else { 0.2 };
     let safe_max = if max.is_finite() && max >= safe_min {
         max
     } else {
         1.0
     };
-    let v = if val.is_finite() {
+    if val.is_finite() {
         val.clamp(safe_min, safe_max)
     } else {
         safe_min
-    };
-    f64::from(v)
+    }
+}
+
+/// Guard non-finite ratios (`NaN`/`±Inf` -> `min`) and clamp to `min..=max` before updating sliders.
+pub(super) fn clamp_rule_ratio(val: f32, min: f32, max: f32) -> f64 {
+    f64::from(clamp_rule_ratio_f32(val, min, max))
 }

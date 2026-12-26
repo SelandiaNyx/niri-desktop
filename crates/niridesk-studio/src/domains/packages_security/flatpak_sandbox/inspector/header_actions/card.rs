@@ -16,7 +16,9 @@ use niridesk_sys::{FlatpakAppInfo, FlatpakPermissions};
 
 use super::launch_and_reset::{wire_launch_button, wire_reset_button};
 use super::uninstall::wire_uninstall_button;
-use crate::domains::packages_security::flatpak_sandbox::helpers::FlatpakSandboxState;
+use crate::domains::packages_security::flatpak_sandbox::helpers::{
+    FlatpakSandboxState, MAX_FLATPAK_LABEL_CHARS, sanitize_flatpak_single_line,
+};
 use crate::domains::{
     BadgeKind, app_icon_widget, configure_ellipsize, make_pill_button, set_badge_state, set_pointer,
 };
@@ -28,17 +30,19 @@ pub(in crate::domains::packages_security::flatpak_sandbox::inspector) struct Hea
     pub(in crate::domains::packages_security::flatpak_sandbox::inspector) uninstall_btn: gtk4::Button,
 }
 
-/// Join non-empty app metadata fields into the single-line summary subtitle.
+/// Join sanitized non-empty app metadata fields into the single-line summary subtitle.
 pub(super) fn format_app_detail_line(app_info: &FlatpakAppInfo) -> String {
-    let mut detail_parts = vec![app_info.app_id.as_str()];
-    if !app_info.version.is_empty() {
-        detail_parts.push(app_info.version.as_str());
-    }
-    if !app_info.origin.is_empty() {
-        detail_parts.push(app_info.origin.as_str());
-    }
-    if !app_info.size.is_empty() {
-        detail_parts.push(app_info.size.as_str());
+    let mut detail_parts = Vec::with_capacity(4);
+    for raw in [
+        app_info.app_id.as_str(),
+        app_info.version.as_str(),
+        app_info.origin.as_str(),
+        app_info.size.as_str(),
+    ] {
+        let clean = sanitize_flatpak_single_line(raw, MAX_FLATPAK_LABEL_CHARS);
+        if !clean.is_empty() {
+            detail_parts.push(clean);
+        }
     }
     detail_parts.join(" · ")
 }
@@ -89,7 +93,8 @@ pub(in crate::domains::packages_security::flatpak_sandbox::inspector) fn build_a
     meta_col.add_css_class("nd-user-content");
     meta_col.set_hexpand(true);
 
-    let title_lbl = gtk4::Label::new(Some(&app_info.name));
+    let safe_name = sanitize_flatpak_single_line(&app_info.name, MAX_FLATPAK_LABEL_CHARS);
+    let title_lbl = gtk4::Label::new(Some(&safe_name));
     title_lbl.add_css_class("nd-row-title");
     title_lbl.add_css_class("nd-user-content");
     title_lbl.set_halign(gtk4::Align::Start);

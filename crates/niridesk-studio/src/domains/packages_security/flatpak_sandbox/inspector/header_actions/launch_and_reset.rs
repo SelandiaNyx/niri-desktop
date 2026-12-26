@@ -17,11 +17,12 @@ use niridesk_sys::{
     FlatpakAppInfo, SystemOpsError, launch_flatpak_app, reset_flatpak_overrides,
 };
 
-use super::action_helpers::{
-    is_same_selected_app, set_button_sensitive, sync_update_all_button, trigger_render_slot,
-};
+use super::action_helpers::{is_same_selected_app, set_button_sensitive, sync_update_all_button};
 use crate::domains::confirm_destructive;
-use crate::domains::packages_security::flatpak_sandbox::helpers::FlatpakSandboxState;
+use crate::domains::packages_security::flatpak_sandbox::helpers::{
+    FlatpakSandboxState, MAX_FLATPAK_ERROR_CHARS, MAX_FLATPAK_LABEL_CHARS,
+    sanitize_flatpak_single_line, trigger_render_slot,
+};
 
 /// Format the completion toast message for launching a Flatpak app.
 pub(super) fn format_launch_result_toast(
@@ -30,10 +31,22 @@ pub(super) fn format_launch_result_toast(
     loc: UiLocale,
 ) -> String {
     match (err, loc) {
-        (None, UiLocale::ZhCn) => format!("已启动 Flatpak 应用：{app_name}"),
-        (None, UiLocale::EnUs) => format!("Launched {app_name}"),
-        (Some(err), UiLocale::ZhCn) => format!("启动失败：{err}"),
-        (Some(err), UiLocale::EnUs) => format!("Launch failed: {err}"),
+        (None, UiLocale::ZhCn) => {
+            let name = sanitize_flatpak_single_line(app_name, MAX_FLATPAK_LABEL_CHARS);
+            format!("已启动 Flatpak 应用：{name}")
+        }
+        (None, UiLocale::EnUs) => {
+            let name = sanitize_flatpak_single_line(app_name, MAX_FLATPAK_LABEL_CHARS);
+            format!("Launched {name}")
+        }
+        (Some(err), UiLocale::ZhCn) => {
+            let err_txt = sanitize_flatpak_single_line(&err.to_string(), MAX_FLATPAK_ERROR_CHARS);
+            format!("启动失败：{err_txt}")
+        }
+        (Some(err), UiLocale::EnUs) => {
+            let err_txt = sanitize_flatpak_single_line(&err.to_string(), MAX_FLATPAK_ERROR_CHARS);
+            format!("Launch failed: {err_txt}")
+        }
     }
 }
 
@@ -43,14 +56,16 @@ pub(super) fn format_reset_dialog_copy(
     app_id: &str,
     loc: UiLocale,
 ) -> (String, String) {
+    let safe_name = sanitize_flatpak_single_line(app_name, MAX_FLATPAK_LABEL_CHARS);
+    let safe_id = sanitize_flatpak_single_line(app_id, MAX_FLATPAK_LABEL_CHARS);
     let heading = match loc {
-        UiLocale::ZhCn => format!("重置 {app_name} 的沙盒权限覆写？"),
-        UiLocale::EnUs => format!("Reset sandbox overrides for {app_name}?"),
+        UiLocale::ZhCn => format!("重置 {safe_name} 的沙盒权限覆写？"),
+        UiLocale::EnUs => format!("Reset sandbox overrides for {safe_name}?"),
     };
     let body = match loc {
-        UiLocale::ZhCn => format!("将清除 {app_id} 的全部用户级沙盒覆写并恢复应用默认权限。"),
+        UiLocale::ZhCn => format!("将清除 {safe_id} 的全部用户级沙盒覆写并恢复应用默认权限。"),
         UiLocale::EnUs => {
-            format!("Clears all user sandbox overrides for {app_id} and restores defaults.")
+            format!("Clears all user sandbox overrides for {safe_id} and restores defaults.")
         }
     };
     (heading, body)
@@ -63,10 +78,22 @@ pub(super) fn format_reset_result_toast(
     loc: UiLocale,
 ) -> String {
     match (err, loc) {
-        (None, UiLocale::ZhCn) => format!("已重置 {app_name} 的用户沙盒权限"),
-        (None, UiLocale::EnUs) => format!("Reset sandbox overrides for {app_name}"),
-        (Some(err), UiLocale::ZhCn) => format!("重置权限失败：{err}"),
-        (Some(err), UiLocale::EnUs) => format!("Reset failed: {err}"),
+        (None, UiLocale::ZhCn) => {
+            let name = sanitize_flatpak_single_line(app_name, MAX_FLATPAK_LABEL_CHARS);
+            format!("已重置 {name} 的用户沙盒权限")
+        }
+        (None, UiLocale::EnUs) => {
+            let name = sanitize_flatpak_single_line(app_name, MAX_FLATPAK_LABEL_CHARS);
+            format!("Reset sandbox overrides for {name}")
+        }
+        (Some(err), UiLocale::ZhCn) => {
+            let err_txt = sanitize_flatpak_single_line(&err.to_string(), MAX_FLATPAK_ERROR_CHARS);
+            format!("重置权限失败：{err_txt}")
+        }
+        (Some(err), UiLocale::EnUs) => {
+            let err_txt = sanitize_flatpak_single_line(&err.to_string(), MAX_FLATPAK_ERROR_CHARS);
+            format!("Reset failed: {err_txt}")
+        }
     }
 }
 
@@ -124,8 +151,8 @@ pub(super) fn wire_reset_button(
     let rep_r = Rc::clone(&state.report_state);
     let busy_r = Rc::clone(&state.busy_flag);
     let sel_r = Rc::clone(&state.selected_app);
-    let load_slot = Rc::downgrade(&state.load_permissions_fn);
-    let render_slot = Rc::downgrade(&state.render_all_fn);
+    let load_slot = state.load_permissions_fn.clone();
+    let render_slot = state.render_all_fn.clone();
     let ref_w = state.refresh_btn_weak.clone();
     let upd_w = state.update_all_weak.clone();
     reset_btn.connect_clicked(move |btn| {
@@ -183,8 +210,9 @@ pub(super) fn wire_reset_button(
                                 let msg = format_reset_result_toast(&name_go, None, loc);
                                 coord_done.toast(&msg);
                                 if still_selected
-                                    && let Some(slot) = load_done.upgrade()
-                                    && let Some(ref load_fn) = *slot.borrow()
+                                    && let Some(load_fn) = load_done
+                                        .upgrade()
+                                        .and_then(|slot| slot.borrow().as_ref().map(Rc::clone))
                                 {
                                     load_fn(id_done);
                                 }

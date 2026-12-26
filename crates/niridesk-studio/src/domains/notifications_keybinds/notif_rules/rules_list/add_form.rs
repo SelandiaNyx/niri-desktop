@@ -73,7 +73,11 @@ pub(super) fn wire_add_rule_form(ui: &NotifRulesUi<'_>, ctx: RuleListCtx) {
                 "Invalid regular expression syntax; check brackets, escapes, or unsupported extensions.",
             );
             let safe_err = sanitize_rule_display_text(&err, RULE_ERROR_MAX_CHARS);
-            status_c.set_text(&format!("{base} ({safe_err})"));
+            if safe_err.is_empty() {
+                status_c.set_text(base);
+            } else {
+                status_c.set_text(&format!("{base} ({safe_err})"));
+            }
             return;
         }
 

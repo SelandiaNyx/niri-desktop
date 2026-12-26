@@ -24,7 +24,7 @@ use super::super::resolve_existing_folder_target;
 use super::super::ui_layout::CaptureRecordWidgets;
 use super::sanitize::{
     format_compositor_screenshot_error, format_open_folder_error_toast,
-    format_region_capture_error,
+    format_region_capture_error, sanitize_path_display,
 };
 use crate::domains::DomainCoordinator;
 use crate::runtime::StudioRuntime;
@@ -121,18 +121,25 @@ fn wire_region_screenshot(
                         *dir_done.borrow_mut() = parent.to_path_buf();
                     }
                     if let Some(st_done) = st_done_w.upgrade() {
-                        st_done.set_text(&out.saved_path.display().to_string());
+                        let safe_path = sanitize_path_display(&out.saved_path.display().to_string());
+                        st_done.add_css_class("nd-user-content");
+                        st_done.set_text(&safe_path);
+                        st_done.set_tooltip_text(Some(&safe_path));
                     }
                 }
                 Err(CaptureError::Cancelled) => {
                     if let Some(st_done) = st_done_w.upgrade() {
+                        st_done.remove_css_class("nd-user-content");
                         st_done.set_text(tr(loc, "区域截图已取消。", "Region capture cancelled."));
+                        st_done.set_tooltip_text(None);
                     }
                 }
                 Err(err) => {
                     let msg = format_region_capture_error(&err, loc);
                     if let Some(st_done) = st_done_w.upgrade() {
+                        st_done.remove_css_class("nd-user-content");
                         st_done.set_text(&msg);
+                        st_done.set_tooltip_text(Some(&msg));
                     }
                     coord_done.toast(&msg);
                 }
@@ -169,17 +176,21 @@ fn wire_compositor_screenshots(
                 move |res| match res {
                     Ok(_) => {
                         if let Some(st_done) = st_done_w.upgrade() {
+                            st_done.remove_css_class("nd-user-content");
                             st_done.set_text(tr(
                                 loc,
                                 "已执行合成器原生截图。",
                                 "Screenshot captured.",
                             ));
+                            st_done.set_tooltip_text(None);
                         }
                     }
                     Err(err) => {
                         let msg = format_compositor_screenshot_error(&err, loc);
                         if let Some(st_done) = st_done_w.upgrade() {
+                            st_done.remove_css_class("nd-user-content");
                             st_done.set_text(&msg);
+                            st_done.set_tooltip_text(Some(&msg));
                         }
                         coord_done.toast(&msg);
                     }

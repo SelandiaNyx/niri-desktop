@@ -28,10 +28,10 @@ use super::{
 
 const MAX_TESSERACT_LIST_LANGS_BYTES: usize = 512 * 1024;
 const MAX_NIRIDESK_CAPTURE_OCR_BYTES: usize = 2 * 1024 * 1024;
-const MAX_OCR_PNG_INPUT_BYTES: usize = 32 * 1024 * 1024;
+pub(super) const MAX_OCR_PNG_INPUT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_OCR_STDOUT_BYTES: usize = 1024 * 1024;
 const MAX_OCR_STDERR_BYTES: usize = 256 * 1024;
-const MAX_TESSERACT_LANG_SPEC_LEN: usize = 64;
+pub(super) const MAX_TESSERACT_LANG_SPEC_LEN: usize = 64;
 const OCR_REAP_GRACE: Duration = Duration::from_millis(200);
 
 fn map_bounded_cmd_error(err: PkexecError) -> CaptureError {
@@ -42,7 +42,7 @@ fn map_bounded_cmd_error(err: PkexecError) -> CaptureError {
 }
 
 /// Validate a Tesseract `-l` language specification against flag injection and excessive length.
-fn is_safe_tesseract_lang_spec(spec: &str) -> bool {
+pub(super) fn is_safe_tesseract_lang_spec(spec: &str) -> bool {
     !spec.is_empty()
         && spec.len() <= MAX_TESSERACT_LANG_SPEC_LEN
         && !spec.starts_with('-')

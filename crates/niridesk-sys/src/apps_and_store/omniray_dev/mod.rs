@@ -8,7 +8,8 @@
 //!       proxy HTTP status lookup, Linux x86_64 `errno` & signal tables, Unicode / UTF-8 byte
 //!       inspectors, common TCP/UDP port lookup, display aspect/scaling & PPI calculators,
 //!       IPv4 netmask <-> CIDR, frequency <-> period, radix/base converter, Arch `vercmp`,
-//!       exit status lookup, and systemd `OnCalendar=` next-fire calculator.
+//!       exit status lookup, systemd `OnCalendar=` next-fire calculator, and MIME/ASCII/SemVer
+//!       reference tools.
 //! - **Explicitly does NOT own**: Math/unit/timestamp evaluation (`omniray_eval/`), CSS color
 //!   parsing (`omniray_colors.rs`), or GTK4 launcher rendering (`niridesk-shell`).
 //! - **Safety & anti-hijack invariants**:
@@ -16,7 +17,8 @@
 //!   - Every new sysadmin command requires `<cmd> <non-empty arg>` so bare words (`"http"`,
 //!     `"cron"`, `"signal"`, `"sig"`, `"errno"`, `"char"`, `"utf8"`, `"port"`, `"ports"`,
 //!     `"aspect"`, `"res"`, `"vercmp"`, `"exit"`, `"exitcode"`, `"oncal"`, `"oncalendar"`,
-//!     `"ppi"`, `"dpi"`, `"mask"`, `"netmask"`, `"freq"`, `"period"`, `"base"`, `"radix"`)
+//!     `"ppi"`, `"dpi"`, `"mask"`, `"netmask"`, `"freq"`, `"period"`, `"base"`, `"radix"`,
+//!     `"mime"`, `"ascii"`, `"semver"`)
 //!     never hijack desktop app search.
 //!   - Bounded input sizes (`MAX_DEV_INPUT_BYTES = 4096`) and strict non-panicking parsing.
 
@@ -69,6 +71,9 @@ pub fn try_eval_dev_tool(trimmed: &str) -> Option<OmniEvalResult> {
             "freq" => return sysadmin_tools::eval_freq(arg.trim()),
             "period" => return sysadmin_tools::eval_period(arg.trim()),
             "base" | "radix" => return sysadmin_tools::eval_base(arg.trim()),
+            "mime" => return sysadmin_tools::eval_mime(arg.trim()),
+            "ascii" => return sysadmin_tools::eval_ascii(arg.trim()),
+            "semver" => return sysadmin_tools::eval_semver(arg.trim()),
             _ => {}
         }
     }

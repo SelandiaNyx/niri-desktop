@@ -260,7 +260,7 @@ run_status() {
     fi
 
     local opt_tool opt_present=() opt_missing=()
-    for opt_tool in yazi zeditor nvtop btop gpu-screen-recorder greetd doggo; do
+    for opt_tool in yazi zeditor nvtop btop ffmpeg greetd doggo; do
         if command -v "${opt_tool}" >/dev/null 2>&1; then
             opt_present+=("${opt_tool}")
         else

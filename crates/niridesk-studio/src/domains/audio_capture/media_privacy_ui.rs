@@ -9,7 +9,10 @@
 //! - **Explicitly does NOT own**: Mixer volumes/profiles (`devices_profiles.rs`) or screencast
 //!   privacy layer rules (`screencast_control.rs`).
 //! - **Safety invariants**: Blocking `uvcvideo` prompts `confirm_destructive` and reverts the
-//!   switch cleanly on cancel/error; never blocks the GTK main thread.
+//!   switch cleanly on cancel/error; never blocks the GTK main thread; all async/refresh closures
+//!   capture `glib::WeakRef` widget handles to avoid strong reference cycles; external process/path
+//!   labels and error messages strip the canonical 17 invisible/Bidi/BOM/ZWSP marks and C0/C1/DEL
+//!   control chars while preserving `.nd-user-content` tagging.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -28,6 +31,82 @@ use crate::domains::{
     make_pill_button, set_badge_state, set_pointer,
 };
 use crate::runtime::StudioRuntime;
+
+const MAX_HOLDER_LABEL_CHARS: usize = 96;
+const MAX_ERROR_TOAST_CHARS: usize = 200;
+
+/// Returns `true` for the canonical 17 Unicode Bidi, directional, ZWSP, and BOM format chars.
+const fn is_bidi_or_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Collapse `\r`, `\n`, `\t`, and Unicode whitespace before stripping C0/C1/DEL controls and the
+/// canonical 17 invisible/Bidi/BOM/ZWSP characters, bounded to `max_chars` scalar values.
+fn sanitize_privacy_text(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
+    let mut out_len = 0_usize;
+    let mut pending_space = false;
+    let mut truncated = false;
+
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if ch.is_control() || is_bidi_or_format_char(ch) {
+            continue;
+        }
+        let need_space = pending_space && ch != '…';
+        let need = usize::from(need_space) + 1;
+        if out_len.saturating_add(need) > max_chars {
+            truncated = true;
+            break;
+        }
+        if need_space {
+            out.push(' ');
+            out_len += 1;
+        }
+        pending_space = false;
+        out.push(ch);
+        out_len += 1;
+    }
+
+    if !truncated {
+        return out;
+    }
+    while out_len >= max_chars && out.pop().is_some() {
+        out_len -= 1;
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out.push('…');
+    out
+}
+
+fn format_privacy_error(raw: &str, loc: UiLocale) -> String {
+    let cleaned = sanitize_privacy_text(raw, MAX_ERROR_TOAST_CHARS);
+    let body = if cleaned.is_empty() {
+        tr(loc, "未知错误", "unknown error").to_string()
+    } else {
+        cleaned
+    };
+    match loc {
+        UiLocale::ZhCn => format!("操作失败：{body}"),
+        UiLocale::EnUs => format!("Action failed: {body}"),
+    }
+}
 
 fn make_stat_tile(title: &str, value: &str) -> (gtk4::Box, gtk4::Label) {
     let tile = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
@@ -112,24 +191,24 @@ pub(in crate::domains::audio_capture) fn build_media_privacy_card(
     let do_refresh: Rc<dyn Fn()> = {
         let rt = runtime.clone();
         let cd = coord.clone();
-        let cv = cam_val;
-        let mv = mic_val;
-        let ksw = kill_sw.clone();
+        // Downgrade all GTK handles so `mic_mute_btn` / `kill_sw` -> `do_refresh` -> widget
+        // never forms a strong reference cycle and destroyed cards are never retained.
+        let cv_w = cam_val.downgrade();
+        let mv_w = mic_val.downgrade();
+        let ksw_w = kill_sw.downgrade();
         let sup = Rc::clone(&suppress_sw);
         let mm = Rc::clone(&mic_muted_state);
-        let mm_btn = mic_mute_btn.clone();
-        let hl = holders_list;
+        let mmb_w = mic_mute_btn.downgrade();
+        let hl_w = holders_list.downgrade();
         Rc::new(move || {
-            let cv_d = cv.clone();
-            let mv_d = mv.clone();
-            let ksw_d = ksw.clone();
+            let cv_d = cv_w.clone();
+            let mv_d = mv_w.clone();
+            let ksw_d = ksw_w.clone();
             let sup_d = Rc::clone(&sup);
             let mm_d = Rc::clone(&mm);
-            let mmb_d = mm_btn.clone();
-            let hl_d = hl.clone();
+            let mmb_d = mmb_w.clone();
+            let hl_d = hl_w.clone();
             cd.spawn_scoped(&rt, probe_media_privacy_snapshot(), move |snap: MediaPrivacySnapshot| {
-                clear_box_children(&hl_d);
-
                 let cam_txt = match loc {
                     UiLocale::ZhCn => {
                         if snap.camera_blocked_persistent {
@@ -154,7 +233,9 @@ pub(in crate::domains::audio_capture) fn build_media_privacy_card(
                         }
                     }
                 };
-                cv_d.set_text(&cam_txt);
+                if let Some(cv) = cv_d.upgrade() {
+                    cv.set_text(&cam_txt);
+                }
 
                 let mic_txt = match loc {
                     UiLocale::ZhCn => format!(
@@ -168,18 +249,29 @@ pub(in crate::domains::audio_capture) fn build_media_privacy_card(
                         if snap.default_mic_muted { "Muted" } else { "Live" }
                     ),
                 };
-                mv_d.set_text(&mic_txt);
+                if let Some(mv) = mv_d.upgrade() {
+                    mv.set_text(&mic_txt);
+                }
 
                 mm_d.set(snap.default_mic_muted);
-                mmb_d.set_label(if snap.default_mic_muted {
-                    tr(loc, "取消静音", "Unmute Mic")
-                } else {
-                    tr(loc, "静音麦克风", "Mute Mic")
-                });
+                if let Some(mmb) = mmb_d.upgrade() {
+                    mmb.set_label(if snap.default_mic_muted {
+                        tr(loc, "取消静音", "Unmute Mic")
+                    } else {
+                        tr(loc, "静音麦克风", "Mute Mic")
+                    });
+                }
 
-                sup_d.set(true);
-                ksw_d.set_active(snap.camera_blocked_persistent);
-                sup_d.set(false);
+                if let Some(ksw) = ksw_d.upgrade() {
+                    sup_d.set(true);
+                    ksw.set_active(snap.camera_blocked_persistent);
+                    sup_d.set(false);
+                }
+
+                let Some(hl) = hl_d.upgrade() else {
+                    return;
+                };
+                clear_box_children(&hl);
 
                 let combined: Vec<_> = snap
                     .active_camera_holders
@@ -187,7 +279,7 @@ pub(in crate::domains::audio_capture) fn build_media_privacy_card(
                     .chain(snap.active_mic_streams.iter())
                     .collect();
                 if combined.is_empty() {
-                    hl_d.append(&build_empty_state(
+                    hl.append(&build_empty_state(
                         "security-high-symbolic",
                         tr(loc, "当前无进程占用音视频设备", "No active camera or mic holders"),
                         tr(loc, "麦克风与摄像头均处于空闲状态。", "All capture devices are currently idle."),
@@ -198,8 +290,20 @@ pub(in crate::domains::audio_capture) fn build_media_privacy_card(
                             MediaPrivacyKind::Camera => "camera-web-symbolic",
                             MediaPrivacyKind::Microphone => "audio-input-microphone-symbolic",
                         };
-                        let sub = format!("PID {} · {}", h.pid, h.resource);
-                        let row = build_list_row(Some(icon), &h.comm, Some(&sub), false);
+                        let safe_comm = {
+                            let c = sanitize_privacy_text(&h.comm, MAX_HOLDER_LABEL_CHARS);
+                            if c.is_empty() {
+                                format!("pid-{}", h.pid)
+                            } else {
+                                c
+                            }
+                        };
+                        let safe_res = {
+                            let r = sanitize_privacy_text(&h.resource, MAX_HOLDER_LABEL_CHARS);
+                            if r.is_empty() { "—".to_string() } else { r }
+                        };
+                        let sub = format!("PID {} · {}", h.pid, safe_res);
+                        let row = build_list_row(Some(icon), &safe_comm, Some(&sub), false);
                         row.title.add_css_class("nd-user-content");
                         if let Some(sub) = &row.subtitle {
                             sub.add_css_class("nd-user-content");
@@ -215,7 +319,7 @@ pub(in crate::domains::audio_capture) fn build_media_privacy_card(
                             },
                         );
                         row.trailing.append(&badge);
-                        hl_d.append(&row.root);
+                        hl.append(&row.root);
                     }
                 }
             });
@@ -248,7 +352,7 @@ pub(in crate::domains::audio_capture) fn build_media_privacy_card(
                         });
                         rf_end();
                     }
-                    Err(e) => cd_end.toast(&e.to_string()),
+                    Err(e) => cd_end.toast(&format_privacy_error(&e.to_string(), loc)),
                 },
             );
         });
@@ -262,12 +366,12 @@ pub(in crate::domains::audio_capture) fn build_media_privacy_card(
             if sup.get() {
                 return glib::Propagation::Proceed;
             }
-            let sw_c = sw_ref.clone();
+            let sw_w = sw_ref.downgrade();
             let sup_c = Rc::clone(&sup);
             let rt_c = rt.clone();
             let cd_c = cd.clone();
             let rf_c = Rc::clone(&rf);
-            let run_toggle = move |block: bool, sw_done: gtk4::Switch, sup_done: Rc<Cell<bool>>, rt_i: StudioRuntime, cd_i: DomainCoordinator, rf_i: Rc<dyn Fn()>| {
+            let run_toggle = move |block: bool, sw_done_w: glib::WeakRef<gtk4::Switch>, sup_done: Rc<Cell<bool>>, rt_i: StudioRuntime, cd_i: DomainCoordinator, rf_i: Rc<dyn Fn()>| {
                 let cd_end = cd_i.clone();
                 cd_i.spawn_scoped(
                     &rt_i,
@@ -287,32 +391,34 @@ pub(in crate::domains::audio_capture) fn build_media_privacy_card(
                             rf_i();
                         }
                         Ok(Err(e)) => {
-                            sup_done.set(true);
-                            sw_done.set_active(!block);
-                            sup_done.set(false);
-                            cd_end.toast(&e.to_string());
+                            if let Some(sw_done) = sw_done_w.upgrade() {
+                                sup_done.set(true);
+                                sw_done.set_active(!block);
+                                sup_done.set(false);
+                            }
+                            cd_end.toast(&format_privacy_error(&e.to_string(), loc));
                         }
                         Err(e) => {
-                            sup_done.set(true);
-                            sw_done.set_active(!block);
-                            sup_done.set(false);
-                            cd_end.toast(&e.to_string());
+                            if let Some(sw_done) = sw_done_w.upgrade() {
+                                sup_done.set(true);
+                                sw_done.set_active(!block);
+                                sup_done.set(false);
+                            }
+                            cd_end.toast(&format_privacy_error(&e.to_string(), loc));
                         }
                     },
                 );
             };
             if desired {
-                let sw_revert = sw_c.clone();
                 let sup_revert = Rc::clone(&sup_c);
                 let rt_go = rt_c.clone();
                 let cd_go = cd_c.clone();
                 let rf_go = Rc::clone(&rf_c);
                 sup_c.set(true);
-                sw_c.set_active(false);
+                sw_ref.set_active(false);
                 sup_c.set(false);
-                let sw_parent = sw_revert.clone();
                 confirm_destructive(
-                    Some(&sw_parent),
+                    Some(sw_ref),
                     tr(loc, "屏蔽全部 USB 摄像头", "Block All USB Cameras"),
                     tr(
                         loc,
@@ -320,11 +426,11 @@ pub(in crate::domains::audio_capture) fn build_media_privacy_card(
                         "Write 98-niridesk-camera-block.conf and unload uvcvideo. Active video calls may disconnect.",
                     ),
                     tr(loc, "立即屏蔽", "Block"),
-                    move || run_toggle(true, sw_revert, sup_revert, rt_go, cd_go, rf_go),
+                    move || run_toggle(true, sw_w, sup_revert, rt_go, cd_go, rf_go),
                 );
                 glib::Propagation::Stop
             } else {
-                run_toggle(false, sw_c, sup_c, rt_c, cd_c, rf_c);
+                run_toggle(false, sw_w, sup_c, rt_c, cd_c, rf_c);
                 glib::Propagation::Proceed
             }
         });
@@ -332,4 +438,34 @@ pub(in crate::domains::audio_capture) fn build_media_privacy_card(
 
     do_refresh();
     card
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_privacy_text_strips_canonical_17_bidi_and_controls() {
+        let hostile = "  \u{202E}obs\r\n\t\u{00A0}studio\x07\x1b!\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}\x7f  ";
+        let clean = sanitize_privacy_text(hostile, 64);
+        assert_eq!(clean, "obs studio!");
+        assert_eq!(sanitize_privacy_text("\r\n\t\u{202E}\x00\u{200B}", 32), "");
+        assert_eq!(sanitize_privacy_text("ab", 1), "…");
+        assert_eq!(sanitize_privacy_text("alpha beta gamma", 6), "alpha…");
+    }
+
+    #[test]
+    fn format_privacy_error_falls_back_and_strips_bidi() {
+        for loc in UiLocale::ALL {
+            let empty = format_privacy_error("\u{202E}\r\n\t\x00", loc);
+            let fallback = match loc {
+                UiLocale::ZhCn => "未知错误",
+                UiLocale::EnUs => "unknown error",
+            };
+            assert!(empty.contains(fallback));
+
+            let noisy = format_privacy_error("bad\u{2066}\n\x1bboom", loc);
+            assert!(!noisy.contains('\u{2066}') && !noisy.contains('\n') && !noisy.contains('\x1b'));
+        }
+    }
 }

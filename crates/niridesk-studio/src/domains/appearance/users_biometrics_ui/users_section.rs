@@ -7,6 +7,10 @@
 //!   editing (`locale_section.rs`), or Polkit execution (`niridesk-sys`).
 //! - **Safety & degradation boundaries**: Read-only mode disables every pill button; refresh
 //!   callbacks use `WeakRefreshSlot` so row closures never form reference cycles with the card.
+//!   Displayed usernames, shells, and group labels pass through canonical Bidi/control sanitization
+//!   while raw `acct.username` is preserved verbatim for backend Polkit calls.
+
+use std::fmt::Display;
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
@@ -19,6 +23,10 @@ use crate::domains::{
 };
 use crate::runtime::StudioRuntime;
 
+use super::sanitize::{
+    MAX_GROUP_CHARS, MAX_SHELL_CHARS, MAX_USERNAME_CHARS, format_error_toast,
+    sanitize_field_or_fallback,
+};
 use super::{WeakRefreshSlot, trigger_refresh};
 
 pub(super) const CURATED_GROUPS: &[&str] = &[
@@ -36,28 +44,51 @@ pub(super) fn is_locked_last_wheel(group: &str, has_group: bool, wheel_admins: u
     group == "wheel" && has_group && wheel_admins <= 1
 }
 
+pub(super) fn format_user_row_title(username: &str, uid: u32) -> String {
+    let safe_user = sanitize_field_or_fallback(username, MAX_USERNAME_CHARS);
+    format!("{safe_user} (UID {uid})")
+}
+
+pub(super) fn format_shell_subtitle(shell: &str) -> Option<String> {
+    if shell.is_empty() {
+        return None;
+    }
+    Some(sanitize_field_or_fallback(shell, MAX_SHELL_CHARS))
+}
+
 pub(super) fn format_group_confirm_body(
     loc: UiLocale,
     username: &str,
     group: &str,
     add: bool,
 ) -> String {
+    let safe_user = sanitize_field_or_fallback(username, MAX_USERNAME_CHARS);
+    let safe_group = sanitize_field_or_fallback(group, MAX_GROUP_CHARS);
     match loc {
         UiLocale::ZhCn => {
             if add {
-                format!("确认将账户 {username} 加入用户组 {group}？")
+                format!("确认将账户 {safe_user} 加入用户组 {safe_group}？")
             } else {
-                format!("确认将账户 {username} 移出用户组 {group}？")
+                format!("确认将账户 {safe_user} 移出用户组 {safe_group}？")
             }
         }
         UiLocale::EnUs => {
             if add {
-                format!("Add user {username} to group {group}?")
+                format!("Add user {safe_user} to group {safe_group}?")
             } else {
-                format!("Remove user {username} from group {group}?")
+                format!("Remove user {safe_user} from group {safe_group}?")
             }
         }
     }
+}
+
+pub(super) fn format_group_failed_toast(loc: UiLocale, err: &dyn Display) -> String {
+    format_error_toast(
+        loc,
+        "更新用户组权限失败",
+        "Failed updating group membership",
+        err,
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -96,11 +127,12 @@ pub(super) fn populate_users_list(
     let wheel_admins = count_wheel_admins(users);
 
     for acct in users {
-        let title = format!("{} (UID {})", acct.username, acct.uid);
+        let title = format_user_row_title(&acct.username, acct.uid);
+        let subtitle = format_shell_subtitle(&acct.shell);
         let row = build_list_row(
             Some("avatar-default-symbolic"),
             &title,
-            Some(&acct.shell),
+            subtitle.as_deref(),
             false,
         );
         row.title.add_css_class("nd-user-content");
@@ -182,8 +214,8 @@ fn connect_group_pill(
                             cd_end.toast(tr(loc, "用户组权限已更新。", "Group membership updated."));
                             trigger_refresh(&rf_end);
                         }
-                        Ok(Err(e)) => cd_end.toast(&e.to_string()),
-                        Err(e) => cd_end.toast(&e.to_string()),
+                        Ok(Err(e)) => cd_end.toast(&format_group_failed_toast(loc, &e)),
+                        Err(e) => cd_end.toast(&format_group_failed_toast(loc, &e)),
                     },
                 );
             },

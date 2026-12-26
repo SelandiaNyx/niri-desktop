@@ -28,61 +28,74 @@ pub(super) const RULE_PATTERN_MAX_CHARS: usize = 200;
 /// Maximum displayed character count (including trailing `'…'`) for regex error details.
 pub(super) const RULE_ERROR_MAX_CHARS: usize = 200;
 
-/// Returns `true` for Unicode Bidi overrides, isolates, and marks that can spoof visual order
-/// inside GTK labels, accessible labels, or confirmation dialogs.
-const fn is_bidi_format_char(c: char) -> bool {
+/// Returns `true` for the canonical 17 Unicode Bidi override/isolate/mark and zero-width/BOM
+/// format characters that can reorder or hide glyphs inside GTK labels, a11y labels, or dialogs.
+const fn is_bidi_or_invisible_format(c: char) -> bool {
     matches!(
         c,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
     )
 }
 
 /// Sanitize untrusted rule names, regex summaries, or backend errors for single-line GTK display.
 ///
-/// - Collapses `\r`, `\n`, `\t`, and non-control whitespace BEFORE checking `char::is_control()`
-///   so line breaks and tabs become word separators instead of smashing tokens together.
-/// - Strips Unicode Bidi overrides/isolates/marks and remaining C0/C1 control characters.
-/// - Trims leading/trailing spaces and truncates to `max_chars` Unicode scalar values ending with
-///   `'…'`, trimming any trailing space immediately before `'…'`.
+/// - Strips the canonical 17 Bidi/zero-width/BOM format characters and remaining C0/C1 controls.
+/// - Collapses all Unicode whitespace (including `\r`, `\n`, `\t`, `\x0B`, `\x0C`, `\u{0085}`)
+///   BEFORE checking `char::is_control()` so line breaks/tabs separate tokens instead of fusing.
+/// - Bounds output inside the loop to `max_chars` Unicode scalar values, reserving trailing `'…'`
+///   on truncation and trimming any space immediately before `'…'`.
 pub(super) fn sanitize_rule_display_text(raw: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }
 
-    let mut cleaned = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    // Start true so leading whitespace is suppressed without a separate trim_start pass.
-    let mut prev_space = true;
+    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
+    let mut out_len = 0_usize;
+    let mut pending_space = false;
+    let mut truncated = false;
 
     for c in raw.chars() {
-        if matches!(c, '\r' | '\n' | '\t') || (!c.is_control() && c.is_whitespace()) {
-            if !prev_space {
-                cleaned.push(' ');
-                prev_space = true;
+        if is_bidi_or_invisible_format(c) {
+            continue;
+        }
+        if c.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
             }
             continue;
         }
-        if is_bidi_format_char(c) || c.is_control() {
+        if c.is_control() {
             continue;
         }
-        cleaned.push(c);
-        prev_space = false;
+        let need = usize::from(pending_space) + 1;
+        if out_len.saturating_add(need) > max_chars {
+            truncated = true;
+            break;
+        }
+        if pending_space {
+            out.push(' ');
+            out_len += 1;
+            pending_space = false;
+        }
+        out.push(c);
+        out_len += 1;
     }
 
-    while cleaned.ends_with(' ') {
-        cleaned.pop();
+    if truncated {
+        while out_len >= max_chars && out.pop().is_some() {
+            out_len -= 1;
+        }
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        out.push('…');
     }
-
-    if cleaned.chars().count() <= max_chars {
-        return cleaned;
-    }
-
-    let keep = max_chars.saturating_sub(1);
-    let mut truncated: String = cleaned.chars().take(keep).collect();
-    while truncated.ends_with(' ') {
-        truncated.pop();
-    }
-    truncated.push('…');
-    truncated
+    out
 }
 
 /// Format the fallback localized title for an unnamed or control-only notification rule.

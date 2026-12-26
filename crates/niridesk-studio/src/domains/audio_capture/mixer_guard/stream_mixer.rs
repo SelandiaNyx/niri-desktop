@@ -4,8 +4,13 @@
 //! ## Lifecycle Invariants
 //! - `refresh_audio_btn` runs via `DomainCoordinator::spawn_scoped` with a weak button handle so
 //!   rebuilds cancel pending refreshes cleanly.
-//! - The 150 ms slider debounce timer upgrades a weak `Scale` handle (`sc.downgrade()`) before
-//!   dispatching `set_sink_input_volume`, preventing stale RPCs after row teardown.
+//! - Snapshot/overamp listeners, `StreamRowWidgets`, and row signal closures hold only
+//!   `glib::WeakRef` handles; `streams_list_box.connect_destroy` clears `StreamMixerCache`.
+//! - The 150 ms slider debounce timer tracks its `glib::SourceId`, cancels prior pending timers,
+//!   and removes any live timer on both `connect_unmap` and `connect_destroy`.
+//! - Untrusted stream/sink display names pass through the canonical 17-char Bidi/BOM/ZWSP and
+//!   control-character sanitizer (whitespace-first) while raw `stream.index` and `sink.name` stay
+//!   intact for backend RPCs.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -23,12 +28,41 @@ use super::super::{
     sync_mute_button,
 };
 use super::formatters::{ROUTE_DROPDOWN_MAX_CHARS, STREAM_SLIDER_WIDTH, format_stream_count};
+use super::quantum_card::{AUDIO_DISPLAY_MAX_CHARS, sanitize_audio_display_text};
 use crate::domains::{
     DomainCoordinator, build_list, build_list_row, build_section_card, clear_box_children,
     safe_icon, set_pointer,
 };
 use crate::i18n_helpers::{localize_audio_device_name, localize_audio_stream_name};
 use crate::runtime::{StudioInitialData, StudioRuntime};
+
+fn format_stream_label(stream: &SinkInputInfo, locale: UiLocale) -> String {
+    let safe_app = sanitize_audio_display_text(&stream.app_name, AUDIO_DISPLAY_MAX_CHARS);
+    let safe_media = stream
+        .media_name
+        .as_deref()
+        .map(|m| sanitize_audio_display_text(m, AUDIO_DISPLAY_MAX_CHARS))
+        .filter(|m| !m.is_empty());
+    let joined = localize_audio_stream_name(&safe_app, safe_media.as_deref(), stream.pid, locale);
+    sanitize_audio_display_text(&joined, AUDIO_DISPLAY_MAX_CHARS)
+}
+
+fn sync_stream_tooltip(lbl: &gtk4::Label, app_txt: &str, pid: Option<u32>) {
+    if let Some(p) = pid.filter(|&p| p > 0) {
+        lbl.set_tooltip_text(Some(&format!("{app_txt} · PID {p}")));
+    } else {
+        lbl.set_tooltip_text(Some(app_txt));
+    }
+}
+
+fn cancel_debounce_timer(seq: &Cell<u64>, timer: &RefCell<Option<glib::SourceId>>) {
+    seq.set(seq.get().wrapping_add(1));
+    if let Ok(mut t) = timer.try_borrow_mut()
+        && let Some(prev) = t.take()
+    {
+        prev.remove();
+    }
+}
 
 #[derive(Default)]
 struct StreamMixerCache {
@@ -38,12 +72,12 @@ struct StreamMixerCache {
 }
 
 struct StreamRowWidgets {
-    app_lbl: gtk4::Label,
-    mute_btn: gtk4::ToggleButton,
-    adj: gtk4::Adjustment,
-    scale: gtk4::Scale,
-    val_lbl: gtk4::Label,
-    route_dd: Option<gtk4::DropDown>,
+    app_lbl: glib::WeakRef<gtk4::Label>,
+    mute_btn: glib::WeakRef<gtk4::ToggleButton>,
+    adj: glib::WeakRef<gtk4::Adjustment>,
+    scale: glib::WeakRef<gtk4::Scale>,
+    val_lbl: glib::WeakRef<gtk4::Label>,
+    route_dd: Option<glib::WeakRef<gtk4::DropDown>>,
 }
 
 pub(in super::super) fn build_stream_mixer_card(
@@ -83,26 +117,41 @@ pub(in super::super) fn build_stream_mixer_card(
     let stream_mixer_cache: Rc<RefCell<StreamMixerCache>> =
         Rc::new(RefCell::new(StreamMixerCache::default()));
 
-    // Register snapshot listener to keep mixer rows live
+    // Register snapshot listener to keep mixer rows live without retaining widgets strongly.
     {
         let rt_c = runtime.clone();
         let cache_r = Rc::clone(&stream_mixer_cache);
         let fb_r = Rc::clone(&shared.suppress_feedback);
-        let count_b = stream_count_badge;
-        let list_b = streams_list_box;
+        let count_b_w = stream_count_badge.downgrade();
+        let list_b_w = streams_list_box.downgrade();
 
         shared.on_snapshot(Rc::new(move |snap: &AudioSnapshot| {
-            count_b.set_text(&format_stream_count(snap.sink_inputs.len(), loc));
-            sync_stream_mixer_in_place(
-                &list_b,
-                &mut cache_r.borrow_mut(),
-                &snap.sink_inputs,
-                &snap.sinks,
-                &rt_c,
-                &fb_r,
-                loc,
-            );
+            if let (Some(count_b), Some(list_b)) = (count_b_w.upgrade(), list_b_w.upgrade())
+                && let Ok(mut cache) = cache_r.try_borrow_mut()
+            {
+                count_b.set_text(&format_stream_count(snap.sink_inputs.len(), loc));
+                sync_stream_mixer_in_place(
+                    &list_b,
+                    &mut cache,
+                    &snap.sink_inputs,
+                    &snap.sinks,
+                    &rt_c,
+                    &fb_r,
+                    loc,
+                );
+            }
         }));
+    }
+
+    {
+        let cache_destroy = Rc::clone(&stream_mixer_cache);
+        streams_list_box.connect_destroy(move |_| {
+            if let Ok(mut cache) = cache_destroy.try_borrow_mut() {
+                cache.rows.clear();
+                cache.stream_indices.clear();
+                cache.sink_names.clear();
+            }
+        });
     }
 
     // Register overamp listener to update slider ceilings when 150% switch changes in Sub-tab 1
@@ -110,11 +159,18 @@ pub(in super::super) fn build_stream_mixer_card(
         let cache_r = Rc::clone(&stream_mixer_cache);
         shared.on_overamp(Rc::new(move |enabled: bool| {
             let max_v = if enabled { 150.0 } else { 100.0 };
-            for w in cache_r.borrow().rows.values() {
-                if w.adj.value() > max_v {
-                    w.adj.set_value(max_v);
+            if let Ok(cache) = cache_r.try_borrow() {
+                for w in cache.rows.values() {
+                    if let Some(adj) = w.adj.upgrade() {
+                        let cur = adj.value();
+                        if !cur.is_finite() {
+                            adj.set_value(0.0);
+                        } else if cur > max_v {
+                            adj.set_value(max_v);
+                        }
+                        adj.set_upper(max_v);
+                    }
                 }
-                w.adj.set_upper(max_v);
             }
         }));
     }
@@ -165,35 +221,48 @@ fn sync_stream_mixer_in_place(
     {
         for stream in streams {
             if let Some(w) = cache.rows.get(&stream.index) {
-                let app_txt = localize_audio_stream_name(
-                    &stream.app_name,
-                    stream.media_name.as_deref(),
-                    stream.pid,
-                    locale,
-                );
-                w.app_lbl.set_text(&app_txt);
-                w.mute_btn.set_active(stream.muted);
-                sync_mute_button(&w.mute_btn, MuteKind::Stream, stream.muted, locale);
+                let app_txt = format_stream_label(stream, locale);
+                if let Some(lbl) = w.app_lbl.upgrade() {
+                    lbl.set_text(&app_txt);
+                    sync_stream_tooltip(&lbl, &app_txt, stream.pid);
+                }
+                if let Some(mute_btn) = w.mute_btn.upgrade() {
+                    mute_btn.set_active(stream.muted);
+                    sync_mute_button(&mute_btn, MuteKind::Stream, stream.muted, locale);
+                }
                 let max_ceil = f64::from(rt.audio.max_volume_percent().max(stream.volume_percent));
-                if (w.adj.upper() - max_ceil).abs() > f64::EPSILON {
-                    w.adj.set_upper(max_ceil);
+                if let Some(adj) = w.adj.upgrade() {
+                    let upper = adj.upper();
+                    if !upper.is_finite() || (upper - max_ceil).abs() > f64::EPSILON {
+                        adj.set_upper(max_ceil);
+                    }
+                    if let Some(scale) = w.scale.upgrade()
+                        && !scale.state_flags().contains(gtk4::StateFlags::ACTIVE)
+                    {
+                        adj.set_value(f64::from(stream.volume_percent));
+                        if let Some(val_lbl) = w.val_lbl.upgrade() {
+                            val_lbl.set_text(&format!("{}%", stream.volume_percent));
+                        }
+                    }
                 }
-                if !w.scale.state_flags().contains(gtk4::StateFlags::ACTIVE) {
-                    w.adj.set_value(f64::from(stream.volume_percent));
-                    w.val_lbl.set_text(&format!("{}%", stream.volume_percent));
-                }
-                apply_mute_and_overamp_visuals(
-                    &w.mute_btn,
-                    &w.scale,
-                    &w.val_lbl,
-                    stream.volume_percent,
-                    stream.muted,
-                    false,
-                );
-                if let Some(ref dd) = w.route_dd
-                    && let Some(cur_sink_pos) = sinks.iter().position(|s| s.index == stream.sink_index)
+                if let (Some(mute_btn), Some(scale), Some(val_lbl)) =
+                    (w.mute_btn.upgrade(), w.scale.upgrade(), w.val_lbl.upgrade())
                 {
-                    dd.set_selected(cur_sink_pos as u32);
+                    apply_mute_and_overamp_visuals(
+                        &mute_btn,
+                        &scale,
+                        &val_lbl,
+                        stream.volume_percent,
+                        stream.muted,
+                        false,
+                    );
+                }
+                if let Some(ref dd_w) = w.route_dd
+                    && let Some(dd) = dd_w.upgrade()
+                    && let Some(pos) = sinks.iter().position(|s| s.index == stream.sink_index)
+                    && let Ok(sel) = u32::try_from(pos)
+                {
+                    dd.set_selected(sel);
                 }
             }
         }
@@ -216,23 +285,19 @@ fn sync_stream_mixer_in_place(
     let sink_labels: Vec<String> = sinks
         .iter()
         .enumerate()
-        .map(|(i, s)| localize_audio_device_name(&s.description, false, i, locale))
+        .map(|(i, s)| {
+            let safe_desc = sanitize_audio_display_text(&s.description, AUDIO_DISPLAY_MAX_CHARS);
+            localize_audio_device_name(&safe_desc, false, i, locale)
+        })
         .collect();
 
     for stream in streams {
         // One compact `.nd-row` per stream: [app icon | app — media …] → [mute][slider][%][route]
-        let app_txt = localize_audio_stream_name(
-            &stream.app_name,
-            stream.media_name.as_deref(),
-            stream.pid,
-            locale,
-        );
+        let app_txt = format_stream_label(stream, locale);
         let row = build_list_row(None, &app_txt, None, false);
         let app_lbl = row.title.clone();
         app_lbl.add_css_class("nd-user-content");
-        if let Some(pid) = stream.pid.filter(|&p| p > 0) {
-            app_lbl.set_tooltip_text(Some(&format!("{app_txt} · PID {pid}")));
-        }
+        sync_stream_tooltip(&app_lbl, &app_txt, stream.pid);
         if let Some(inner) = row.root.downcast_ref::<gtk4::Box>() {
             let icon = safe_icon(stream.icon_name.as_deref(), "audio-speakers-symbolic");
             icon.set_pixel_size(16);
@@ -276,23 +341,32 @@ fn sync_stream_mixer_in_place(
         );
 
         let stream_idx = stream.index;
+        let s_seq = Rc::new(Cell::new(0_u64));
+        let s_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
         {
             let rt_c = rt.clone();
-            let val_lbl = s_val.clone();
+            let val_lbl_w = s_val.downgrade();
             let fb = Rc::clone(suppress_fb);
-            let s_seq = Rc::new(Cell::new(0_u64));
+            let seq_cb = Rc::clone(&s_seq);
+            let timer_cb = Rc::clone(&s_timer);
             s_scale.connect_value_changed(move |sc| {
                 let pct = clamp_volume_percent(sc.value());
-                val_lbl.set_text(&format!("{pct}%"));
+                if let Some(val_lbl) = val_lbl_w.upgrade() {
+                    val_lbl.set_text(&format!("{pct}%"));
+                }
                 if fb.get() || rt_c.read_only_mode {
                     return;
                 }
-                let seq = s_seq.get().wrapping_add(1);
-                s_seq.set(seq);
-                let seq_check = Rc::clone(&s_seq);
+                cancel_debounce_timer(&seq_cb, &timer_cb);
+                let seq = seq_cb.get();
+                let seq_check = Rc::clone(&seq_cb);
+                let timer_done = Rc::clone(&timer_cb);
                 let sc_weak = sc.downgrade();
                 let rt_bg = rt_c.clone();
-                glib::timeout_add_local_once(Duration::from_millis(150), move || {
+                let src = glib::timeout_add_local_once(Duration::from_millis(150), move || {
+                    if let Ok(mut t) = timer_done.try_borrow_mut() {
+                        *t = None;
+                    }
                     if sc_weak.upgrade().is_some() && seq_check.get() == seq {
                         let audio_c = rt_bg.audio.clone();
                         rt_bg.tokio_rt.spawn(async move {
@@ -300,25 +374,40 @@ fn sync_stream_mixer_in_place(
                         });
                     }
                 });
+                if let Ok(mut t) = timer_cb.try_borrow_mut() {
+                    *t = Some(src);
+                } else {
+                    src.remove();
+                }
             });
+        }
+        {
+            let timer_unmap = Rc::clone(&s_timer);
+            let seq_unmap = Rc::clone(&s_seq);
+            s_scale.connect_unmap(move |_| cancel_debounce_timer(&seq_unmap, &timer_unmap));
+            s_scale.connect_destroy(move |_| cancel_debounce_timer(&s_seq, &s_timer));
         }
         {
             let rt_c = rt.clone();
             let fb = Rc::clone(suppress_fb);
-            let s_scale_c = s_scale.clone();
-            let s_val_c = s_val.clone();
-            let s_adj_c = s_adj.clone();
+            let scale_w = s_scale.downgrade();
+            let val_w = s_val.downgrade();
+            let adj_w = s_adj.downgrade();
             s_mute.connect_toggled(move |tb| {
                 let muted = tb.is_active();
                 sync_mute_button(tb, MuteKind::Stream, muted, locale);
-                apply_mute_and_overamp_visuals(
-                    tb,
-                    &s_scale_c,
-                    &s_val_c,
-                    clamp_volume_percent(s_adj_c.value()),
-                    muted,
-                    false,
-                );
+                if let (Some(sc), Some(vl), Some(adj)) =
+                    (scale_w.upgrade(), val_w.upgrade(), adj_w.upgrade())
+                {
+                    apply_mute_and_overamp_visuals(
+                        tb,
+                        &sc,
+                        &vl,
+                        clamp_volume_percent(adj.value()),
+                        muted,
+                        false,
+                    );
+                }
                 if fb.get() || rt_c.read_only_mode {
                     return;
                 }
@@ -348,8 +437,10 @@ fn sync_stream_mixer_in_place(
                 "将该音频流热切换至指定输出设备",
                 "Route this audio stream to a specific output sink",
             )));
-            if let Some(cur_sink_pos) = sinks.iter().position(|s| s.index == stream.sink_index) {
-                route_dd.set_selected(cur_sink_pos as u32);
+            if let Some(pos) = sinks.iter().position(|s| s.index == stream.sink_index)
+                && let Ok(sel) = u32::try_from(pos)
+            {
+                route_dd.set_selected(sel);
             }
             let sinks_owned: Vec<String> = sinks.iter().map(|s| s.name.clone()).collect();
             let rt_c = rt.clone();
@@ -369,7 +460,7 @@ fn sync_stream_mixer_in_place(
                 }
             });
             row.trailing.append(&route_dd);
-            Some(route_dd)
+            Some(route_dd.downgrade())
         } else {
             None
         };
@@ -379,11 +470,11 @@ fn sync_stream_mixer_in_place(
         cache.rows.insert(
             stream.index,
             StreamRowWidgets {
-                app_lbl,
-                mute_btn: s_mute,
-                adj: s_adj,
-                scale: s_scale,
-                val_lbl: s_val,
+                app_lbl: app_lbl.downgrade(),
+                mute_btn: s_mute.downgrade(),
+                adj: s_adj.downgrade(),
+                scale: s_scale.downgrade(),
+                val_lbl: s_val.downgrade(),
                 route_dd: route_dd_opt,
             },
         );

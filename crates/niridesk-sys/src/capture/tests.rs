@@ -2,12 +2,15 @@
 //!
 //! Covers recorder CLI args, Tesseract fallback resolution, 24-color swatch ring + JSON mirror,
 //! collision-free atomic capture writes, `niridesk-capture` JSON contracts, and recorder config
-//! symlink/oversize rejection.
+//! symlink/oversize rejection, and OCR language-spec/input-size safety guards.
 
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use super::ocr_and_color::{
+    MAX_OCR_PNG_INPUT_BYTES, MAX_TESSERACT_LANG_SPEC_LEN, is_safe_tesseract_lang_spec,
+};
 use super::screenshot::{parse_niridesk_capture_ocr_output, parse_niridesk_capture_region_output};
 use super::*;
 use crate::db::StateStore;
@@ -273,4 +276,127 @@ fn load_swatches_json_rejects_symlink_and_oversize_files() {
     assert!(load_swatches_json(&big).is_empty());
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn is_safe_tesseract_lang_spec_accepts_valid_and_rejects_unsafe_specs() {
+    let exact_max = "a".repeat(MAX_TESSERACT_LANG_SPEC_LEN);
+    for valid in [
+        "eng",
+        "chi_sim+eng",
+        "jpn+kor+eng",
+        "chi_tra",
+        "deu-frak",
+        exact_max.as_str(),
+    ] {
+        assert!(
+            is_safe_tesseract_lang_spec(valid),
+            "expected valid lang spec to pass: {valid:?}"
+        );
+    }
+
+    // NOTE: Current `is_safe_tesseract_lang_spec` only enforces non-empty ASCII
+    // `[A-Za-z0-9_+-]`, no leading `-`, and len <= MAX_TESSERACT_LANG_SPEC_LEN,
+    // so `"eng+"`, `"+eng"`, `"eng++chi_sim"`, and `"ENG"` are not rejected here yet.
+    let over_max = "a".repeat(MAX_TESSERACT_LANG_SPEC_LEN + 1);
+    for invalid in [
+        "",
+        "-l",
+        "-eng",
+        "eng;rm",
+        "../eng",
+        "eng chi_sim",
+        " eng",
+        "eng ",
+        "eng\0",
+        "eng\u{202E}",
+        "eng\u{200B}",
+        "eng\u{FEFF}",
+        over_max.as_str(),
+    ] {
+        assert!(
+            !is_safe_tesseract_lang_spec(invalid),
+            "expected unsafe lang spec to be rejected: {invalid:?}"
+        );
+    }
+}
+
+#[test]
+fn resolve_ocr_language_spec_filters_unsafe_and_empty_segments() {
+    let installed = vec!["chi_sim".to_string(), "eng".to_string(), "osd".to_string()];
+
+    // Injection, traversal, control, Bidi, whitespace, and oversized specs fall back cleanly.
+    let too_long = "a".repeat(MAX_TESSERACT_LANG_SPEC_LEN + 1);
+    for unsafe_spec in [
+        "",
+        "-l",
+        "eng;rm",
+        "../eng",
+        "eng\0",
+        "eng\u{202E}",
+        "eng chi_sim",
+        too_long.as_str(),
+    ] {
+        assert_eq!(
+            resolve_ocr_language_spec(Some(unsafe_spec), &installed),
+            "chi_sim+eng",
+            "expected fallback for unsafe spec {unsafe_spec:?}"
+        );
+        assert_eq!(
+            resolve_ocr_language_spec(Some(unsafe_spec), &[]),
+            "eng",
+            "expected eng fallback with empty installed list for {unsafe_spec:?}"
+        );
+    }
+
+    // Empty segments around `+` are dropped during resolution.
+    assert_eq!(resolve_ocr_language_spec(Some("eng+"), &installed), "eng");
+    assert_eq!(resolve_ocr_language_spec(Some("+eng"), &installed), "eng");
+    assert_eq!(
+        resolve_ocr_language_spec(Some("eng++chi_sim"), &installed),
+        "eng+chi_sim"
+    );
+
+    // Malicious entries in `installed` are skipped during fallback selection.
+    let dirty_installed = vec![
+        "-l".to_string(),
+        "eng;rm".to_string(),
+        "osd".to_string(),
+        "fra".to_string(),
+    ];
+    assert_eq!(resolve_ocr_language_spec(None, &dirty_installed), "fra");
+
+    let no_safe_installed = vec!["-l".to_string(), "eng;rm".to_string(), "osd".to_string()];
+    assert_eq!(resolve_ocr_language_spec(None, &no_safe_installed), "eng");
+
+    // Multi-part joined spec exceeding `MAX_TESSERACT_LANG_SPEC_LEN` falls back cleanly.
+    let part_a = "a".repeat(35);
+    let part_b = "b".repeat(35);
+    let joined_pref = format!("{part_a}+{part_b}");
+    let long_installed = vec![part_a, part_b, "eng".to_string()];
+    assert_eq!(
+        resolve_ocr_language_spec(Some(&joined_pref), &long_installed),
+        "eng"
+    );
+}
+
+#[tokio::test]
+async fn run_png_bytes_ocr_rejects_oversized_input_before_spawn() {
+    let oversized_len = MAX_OCR_PNG_INPUT_BYTES + 1;
+    let oversized = vec![0_u8; oversized_len];
+    let err = run_png_bytes_ocr(&oversized, Some("eng"))
+        .await
+        .expect_err("oversized PNG input must fail before spawning tesseract");
+    drop(oversized);
+
+    let limit_text = MAX_OCR_PNG_INPUT_BYTES.to_string();
+    let got_text = oversized_len.to_string();
+    assert!(
+        matches!(
+            &err,
+            CaptureError::CommandFailed(msg)
+                if msg.contains("exceeds") && msg.contains(&limit_text) && msg.contains(&got_text)
+        ),
+        "unexpected error for oversized PNG input: {err:?}"
+    );
 }

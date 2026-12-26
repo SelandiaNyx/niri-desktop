@@ -1,8 +1,14 @@
 //! Compact GPU Silicon & Acceleration Depth Strip embedded inside `"perf-cockpit"`.
 //!
 //! - **Owns**: `build_gpu_depth_strip`.
-//! - **Does NOT own**: `sched_ext` or CPU controls (`scx_card_widgets.rs`, `snapshot_sync.rs`).
+//! - **Does NOT own**: `sched_ext` or CPU controls (`scx_card_widgets.rs`, `snapshot_sync/`).
+//! - **Lifecycle invariant**: `render_gpus` and `run_probe` hold only `glib::WeakRef` widget handles
+//!   (breaking the `refresh_btn -> clicked -> run_probe -> refresh_btn` cycle), and a monotonic
+//!   generation counter invalidated in `strip.connect_destroy` drops stale async probe results.
+//! - **Safety invariant**: Every GPU model, PCI BDF, driver, Vulkan ICD, VA-API driver, and error
+//!   string is sanitized through `formatters::sanitize_display_text_bounded` before display.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use gtk4::prelude::*;
@@ -10,7 +16,10 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{GpuHardwareDepthInfo, probe_gpu_hardware_depth};
 
-use super::formatters::{format_pcie_link_summary, format_rebar_badge};
+use super::formatters::{
+    MAX_TOAST_ERR_CHARS, format_pcie_link_summary, format_rebar_badge,
+    sanitize_display_text_bounded, sanitize_sysfs_display_token,
+};
 use crate::domains::{
     BadgeKind, DomainCoordinator, build_group_label, build_list, clear_box_children,
     configure_ellipsize, make_pill_button, set_badge_state,
@@ -63,9 +72,12 @@ pub fn build_gpu_depth_strip(
     strip.append(&list_box);
 
     let render_gpus: RenderGpusFn = {
-        let lb = list_box;
-        let cb = count_badge.clone();
+        let lb_w = list_box.downgrade();
+        let cb_w = count_badge.downgrade();
         Rc::new(move |gpus: &[GpuHardwareDepthInfo]| {
+            let (Some(lb), Some(cb)) = (lb_w.upgrade(), cb_w.upgrade()) else {
+                return;
+            };
             clear_box_children(&lb);
             cb.set_text(&match loc {
                 UiLocale::ZhCn => format!("{} 块显卡", gpus.len()),
@@ -93,26 +105,48 @@ pub fn build_gpu_depth_strip(
 
                 // Top line: Model name + PCI BDF + Driver + ReBAR badge
                 let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-                let name_lbl = gtk4::Label::new(Some(if gpu.model_name.trim().is_empty() {
-                    &gpu.pci_bdf
+                let bdf_clean = sanitize_sysfs_display_token(&gpu.pci_bdf);
+                let model_clean = sanitize_sysfs_display_token(&gpu.model_name);
+                let name_txt = if !model_clean.is_empty() {
+                    model_clean.as_str()
+                } else if !bdf_clean.is_empty() {
+                    bdf_clean.as_str()
                 } else {
-                    gpu.model_name.trim()
-                }));
+                    "—"
+                };
+                let name_lbl = gtk4::Label::new(Some(name_txt));
                 name_lbl.add_css_class("nd-row-title");
-                name_lbl.add_css_class("nd-user-content");
+                if name_txt != "—" {
+                    name_lbl.add_css_class("nd-user-content");
+                }
                 name_lbl.set_halign(gtk4::Align::Start);
                 name_lbl.set_hexpand(true);
                 configure_ellipsize(&name_lbl, 38);
 
-                let bdf_badge = gtk4::Label::new(Some(&gpu.pci_bdf));
+                let bdf_txt = if bdf_clean.is_empty() {
+                    "—"
+                } else {
+                    bdf_clean.as_str()
+                };
+                let bdf_badge = gtk4::Label::new(Some(bdf_txt));
                 bdf_badge.add_css_class("nd-badge");
                 bdf_badge.add_css_class("nd-tabular");
-                bdf_badge.add_css_class("nd-user-content");
+                if bdf_txt != "—" {
+                    bdf_badge.add_css_class("nd-user-content");
+                }
 
-                let drv_badge = gtk4::Label::new(Some(&gpu.driver));
+                let drv_clean = sanitize_sysfs_display_token(&gpu.driver);
+                let drv_txt = if drv_clean.is_empty() {
+                    "—"
+                } else {
+                    drv_clean.as_str()
+                };
+                let drv_badge = gtk4::Label::new(Some(drv_txt));
                 drv_badge.add_css_class("nd-badge");
                 drv_badge.add_css_class("nd-badge-accent");
-                drv_badge.add_css_class("nd-user-content");
+                if drv_txt != "—" {
+                    drv_badge.add_css_class("nd-user-content");
+                }
 
                 let (rebar_kind, rebar_txt) = format_rebar_badge(gpu, loc);
                 let rebar_badge = gtk4::Label::new(None);
@@ -153,28 +187,46 @@ pub fn build_gpu_depth_strip(
                 let accel = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
                 let vk_k = gtk4::Label::new(Some(tr(loc, "Vulkan 驱动：", "Vulkan:")));
                 vk_k.add_css_class("nd-caption");
-                let vk_txt = if gpu.vulkan_icds.is_empty() {
-                    tr(loc, "未检测到", "None").to_string()
+                let vk_items: Vec<String> = gpu
+                    .vulkan_icds
+                    .iter()
+                    .map(|s| sanitize_sysfs_display_token(s))
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let vk_has_raw = !vk_items.is_empty();
+                let vk_txt = if vk_has_raw {
+                    vk_items.join(", ")
                 } else {
-                    gpu.vulkan_icds.join(", ")
+                    tr(loc, "未检测到", "None").to_string()
                 };
                 let vk_v = gtk4::Label::new(Some(&vk_txt));
                 vk_v.add_css_class("nd-caption");
-                vk_v.add_css_class("nd-user-content");
+                if vk_has_raw {
+                    vk_v.add_css_class("nd-user-content");
+                }
                 vk_v.set_halign(gtk4::Align::Start);
                 vk_v.set_hexpand(true);
                 configure_ellipsize(&vk_v, 42);
 
                 let va_k = gtk4::Label::new(Some(tr(loc, "VA-API：", "VA-API:")));
                 va_k.add_css_class("nd-caption");
-                let va_txt = if gpu.vaapi_drivers.is_empty() {
-                    tr(loc, "未检测到", "None").to_string()
+                let va_items: Vec<String> = gpu
+                    .vaapi_drivers
+                    .iter()
+                    .map(|s| sanitize_sysfs_display_token(s))
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let va_has_raw = !va_items.is_empty();
+                let va_txt = if va_has_raw {
+                    va_items.join(", ")
                 } else {
-                    gpu.vaapi_drivers.join(", ")
+                    tr(loc, "未检测到", "None").to_string()
                 };
                 let va_v = gtk4::Label::new(Some(&va_txt));
                 va_v.add_css_class("nd-caption");
-                va_v.add_css_class("nd-user-content");
+                if va_has_raw {
+                    va_v.add_css_class("nd-user-content");
+                }
                 va_v.set_halign(gtk4::Align::Start);
                 configure_ellipsize(&va_v, 28);
 
@@ -189,18 +241,25 @@ pub fn build_gpu_depth_strip(
         })
     };
 
+    let probe_gen = Rc::new(Cell::new(0_u64));
     let run_probe: Rc<dyn Fn()> = {
         let rt_p = runtime.clone();
         let coord_p = coord.clone();
         let render_fn = Rc::clone(&render_gpus);
-        let btn_rf = refresh_btn.clone();
-        let badge_rf = count_badge;
+        let btn_rf_w = refresh_btn.downgrade();
+        let badge_rf_w = count_badge.downgrade();
+        let gen_ctr = Rc::clone(&probe_gen);
         Rc::new(move || {
-            btn_rf.set_sensitive(false);
-            let btn_done = btn_rf.clone();
-            let badge_done = badge_rf.clone();
+            let ticket = gen_ctr.get().wrapping_add(1);
+            gen_ctr.set(ticket);
+            if let Some(btn_rf) = btn_rf_w.upgrade() {
+                btn_rf.set_sensitive(false);
+            }
+            let btn_done_w = btn_rf_w.clone();
+            let badge_done_w = badge_rf_w.clone();
             let render_done = Rc::clone(&render_fn);
             let coord_done = coord_p.clone();
+            let gen_done = Rc::clone(&gen_ctr);
             coord_p.spawn_scoped(
                 &rt_p,
                 async move {
@@ -209,28 +268,55 @@ pub fn build_gpu_depth_strip(
                         .map_err(|e| e.to_string())
                 },
                 move |res| {
-                    btn_done.set_sensitive(true);
+                    if gen_done.get() != ticket {
+                        return;
+                    }
+                    if let Some(btn_done) = btn_done_w.upgrade() {
+                        btn_done.set_sensitive(true);
+                    }
                     match res {
                         Ok(gpus) => render_done(&gpus),
                         Err(err) => {
-                            set_badge_state(
-                                &badge_done,
-                                BadgeKind::Warn,
-                                tr(loc, "探测失败", "Probe Failed"),
+                            let detail = sanitize_display_text_bounded(&err, MAX_TOAST_ERR_CHARS);
+                            if let Some(badge_done) = badge_done_w.upgrade() {
+                                set_badge_state(
+                                    &badge_done,
+                                    BadgeKind::Warn,
+                                    tr(loc, "探测失败", "Probe Failed"),
+                                );
+                                badge_done.set_tooltip_text(if detail.is_empty() {
+                                    None
+                                } else {
+                                    Some(&detail)
+                                });
+                            }
+                            let prefix = tr(
+                                loc,
+                                "探测显卡总线信息失败",
+                                "Failed probing GPU hardware depth",
                             );
-                            badge_done.set_tooltip_text(Some(&err));
-                            coord_done.toast(&match loc {
-                                UiLocale::ZhCn => format!("探测显卡总线信息失败：{err}"),
-                                UiLocale::EnUs => {
-                                    format!("Failed probing GPU hardware depth: {err}")
+                            let msg = if detail.is_empty() {
+                                prefix.to_string()
+                            } else {
+                                match loc {
+                                    UiLocale::ZhCn => format!("{prefix}：{detail}"),
+                                    UiLocale::EnUs => format!("{prefix}: {detail}"),
                                 }
-                            });
+                            };
+                            coord_done.toast(&msg);
                         }
                     }
                 },
             );
         })
     };
+
+    {
+        let gen_invalidate = Rc::clone(&probe_gen);
+        strip.connect_destroy(move |_| {
+            gen_invalidate.set(gen_invalidate.get().wrapping_add(1));
+        });
+    }
 
     {
         let rp = Rc::clone(&run_probe);

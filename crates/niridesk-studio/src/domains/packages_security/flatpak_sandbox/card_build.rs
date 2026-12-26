@@ -22,7 +22,10 @@ use crate::domains::{DomainCoordinator, build_section_card, make_pill_button};
 use crate::runtime::StudioRuntime;
 
 use super::app_list::{build_load_permissions, build_render_all, build_render_list};
-use super::helpers::{FlatpakSandboxState, LoadPermsSlot};
+use super::helpers::{
+    FlatpakSandboxState, LoadPermsSlot, MAX_FLATPAK_ERROR_CHARS, sanitize_flatpak_single_line,
+    trigger_render_slot,
+};
 use super::inspector::build_render_inspector;
 
 /// Build `"pkg-flatpak-sandbox"` card for Domain 8.
@@ -73,6 +76,9 @@ pub(in crate::domains::packages_security) fn build_flatpak_sandbox_card(
     content_host.set_hexpand(true);
     body.append(&content_host);
 
+    let load_permissions_slot = LoadPermsSlot::default();
+    let render_all_slot = VoidHook::default();
+
     let state = FlatpakSandboxState {
         runtime: runtime.clone(),
         coord: coord.clone(),
@@ -84,31 +90,29 @@ pub(in crate::domains::packages_security) fn build_flatpak_sandbox_card(
         selected_perms: Rc::new(RefCell::new(None)),
         busy_flag: Rc::new(Cell::new(false)),
         filter_query: Rc::new(RefCell::new(String::new())),
-        content_host,
-        count_badge,
+        content_host_weak: content_host.downgrade(),
+        count_badge_weak: count_badge.downgrade(),
         inspector_host: Rc::new(RefCell::new(None)),
         list_host: Rc::new(RefCell::new(None)),
-        load_permissions_fn: LoadPermsSlot::default(),
-        render_all_fn: VoidHook::default(),
+        load_permissions_fn: Rc::downgrade(&load_permissions_slot),
+        render_all_fn: Rc::downgrade(&render_all_slot),
         refresh_btn_weak: refresh_btn.downgrade(),
         update_all_weak: update_all_btn.downgrade(),
     };
 
     let render_inspector = build_render_inspector(&state, loc);
     let load_permissions = build_load_permissions(&state, &render_inspector, loc);
-    *state.load_permissions_fn.borrow_mut() = Some(Rc::clone(&load_permissions));
+    *load_permissions_slot.borrow_mut() = Some(Rc::clone(&load_permissions));
     let render_list = build_render_list(&state, &load_permissions, loc);
     let render_all = build_render_all(&state, &render_list, &render_inspector, &load_permissions, loc);
-    *state.render_all_fn.borrow_mut() = Some(Rc::clone(&render_all));
+    *render_all_slot.borrow_mut() = Some(Rc::clone(&render_all));
 
     {
-        let lp_clear = Rc::clone(&state.load_permissions_fn);
-        let ra_clear = Rc::clone(&state.render_all_fn);
         let ih_clear = Rc::clone(&state.inspector_host);
         let lh_clear = Rc::clone(&state.list_host);
         card.connect_destroy(move |_| {
-            lp_clear.borrow_mut().take();
-            ra_clear.borrow_mut().take();
+            load_permissions_slot.borrow_mut().take();
+            render_all_slot.borrow_mut().take();
             *ih_clear.borrow_mut() = None;
             *lh_clear.borrow_mut() = None;
         });
@@ -120,11 +124,11 @@ pub(in crate::domains::packages_security) fn build_flatpak_sandbox_card(
     if !runtime.read_only_mode {
         let rep_ref = Rc::clone(&state.report_state);
         let probed_ref = Rc::clone(&state.probed_once);
-        let ra = Rc::clone(&render_all);
+        let ra_w = state.render_all_fn.clone();
         coord.spawn_scoped(runtime, probe_flatpak_apps(), move |rep| {
             *rep_ref.borrow_mut() = rep;
             probed_ref.set(true);
-            ra();
+            trigger_render_slot(&ra_w);
         });
     }
 
@@ -137,7 +141,7 @@ pub(in crate::domains::packages_security) fn build_flatpak_sandbox_card(
         let sel_ref = Rc::clone(&state.selected_app);
         let perms_ref = Rc::clone(&state.selected_perms);
         let busy_ref = Rc::clone(&state.busy_flag);
-        let ra = Rc::clone(&render_all);
+        let ra_w = state.render_all_fn.clone();
         refresh_btn.connect_clicked(move |btn| {
             if rt_c.read_only_mode || busy_ref.get() {
                 return;
@@ -148,7 +152,8 @@ pub(in crate::domains::packages_security) fn build_flatpak_sandbox_card(
             let probed_done = Rc::clone(&probed_ref);
             let sel_done = Rc::clone(&sel_ref);
             let perms_done = Rc::clone(&perms_ref);
-            let ra_done = Rc::clone(&ra);
+            let busy_done = Rc::clone(&busy_ref);
+            let ra_done = ra_w.clone();
             let coord_done = coord_c.clone();
             let cur_sel_id = sel_ref.borrow().as_ref().map(|(id, _)| id.clone());
 
@@ -167,7 +172,7 @@ pub(in crate::domains::packages_security) fn build_flatpak_sandbox_card(
                 },
                 move |(rep, perms)| {
                     if let Some(b) = btn_done.upgrade() {
-                        b.set_sensitive(true);
+                        b.set_sensitive(!busy_done.get());
                     }
                     let keep_sel = sel_done
                         .borrow()
@@ -179,7 +184,7 @@ pub(in crate::domains::packages_security) fn build_flatpak_sandbox_card(
                     *rep_done.borrow_mut() = rep;
                     *perms_done.borrow_mut() = perms;
                     probed_done.set(true);
-                    ra_done();
+                    trigger_render_slot(&ra_done);
                     coord_done.toast(tr(
                         loc,
                         "已刷新 Flatpak 应用与权限状态。",
@@ -200,7 +205,7 @@ pub(in crate::domains::packages_security) fn build_flatpak_sandbox_card(
         let perms_ref = Rc::clone(&state.selected_perms);
         let busy_ref = Rc::clone(&state.busy_flag);
         let ref_w = refresh_btn.downgrade();
-        let ra = Rc::clone(&render_all);
+        let ra_w = state.render_all_fn.clone();
         update_all_btn.connect_clicked(move |btn| {
             if rt_c.read_only_mode || busy_ref.get() {
                 return;
@@ -214,7 +219,7 @@ pub(in crate::domains::packages_security) fn build_flatpak_sandbox_card(
             let sel_run = Rc::clone(&sel_ref);
             let perms_run = Rc::clone(&perms_ref);
             let busy_run = Rc::clone(&busy_ref);
-            let ra_run = Rc::clone(&ra);
+            let ra_run = ra_w.clone();
 
             confirm_suggested_action(
                 Some(btn),
@@ -235,7 +240,7 @@ pub(in crate::domains::packages_security) fn build_flatpak_sandbox_card(
                     if let Some(r) = ref_run.upgrade() {
                         r.set_sensitive(false);
                     }
-                    ra_run();
+                    trigger_render_slot(&ra_run);
 
                     let btn_done = btn_run.clone();
                     let ref_done = ref_run.clone();
@@ -244,7 +249,7 @@ pub(in crate::domains::packages_security) fn build_flatpak_sandbox_card(
                     let probed_done = Rc::clone(&probed_run);
                     let sel_done = Rc::clone(&sel_run);
                     let perms_done = Rc::clone(&perms_run);
-                    let ra_done = Rc::clone(&ra_run);
+                    let ra_done = ra_run.clone();
                     let coord_done = coord_run.clone();
                     let cur_sel_id = sel_run.borrow().as_ref().map(|(id, _)| id.clone());
 
@@ -284,15 +289,13 @@ pub(in crate::domains::packages_security) fn build_flatpak_sandbox_card(
                                     *rep_done.borrow_mut() = rep;
                                     *perms_done.borrow_mut() = perms;
                                     probed_done.set(true);
-                                    ra_done();
-                                    let brief: String = summary
+                                    trigger_render_slot(&ra_done);
+                                    let brief = summary
                                         .lines()
-                                        .map(str::trim)
-                                        .rfind(|l| !l.is_empty())
-                                        .unwrap_or("")
-                                        .chars()
-                                        .take(120)
-                                        .collect();
+                                        .rev()
+                                        .map(|l| sanitize_flatpak_single_line(l, 120))
+                                        .find(|l| !l.is_empty())
+                                        .unwrap_or_default();
                                     let msg = if brief.is_empty() {
                                         tr(
                                             loc,
@@ -313,7 +316,7 @@ pub(in crate::domains::packages_security) fn build_flatpak_sandbox_card(
                                     coord_done.toast(&msg);
                                 }
                                 Err(SystemOpsError::PermissionDenied(_)) => {
-                                    ra_done();
+                                    trigger_render_slot(&ra_done);
                                     coord_done.toast(tr(
                                         loc,
                                         "已取消 Flatpak 更新授权。",
@@ -321,10 +324,14 @@ pub(in crate::domains::packages_security) fn build_flatpak_sandbox_card(
                                     ));
                                 }
                                 Err(err) => {
-                                    ra_done();
+                                    trigger_render_slot(&ra_done);
+                                    let err_txt = sanitize_flatpak_single_line(
+                                        &err.to_string(),
+                                        MAX_FLATPAK_ERROR_CHARS,
+                                    );
                                     let msg = match loc {
-                                        UiLocale::ZhCn => format!("Flatpak 更新失败：{err}"),
-                                        UiLocale::EnUs => format!("Flatpak update failed: {err}"),
+                                        UiLocale::ZhCn => format!("Flatpak 更新失败：{err_txt}"),
+                                        UiLocale::EnUs => format!("Flatpak update failed: {err_txt}"),
                                     };
                                     coord_done.toast(&msg);
                                 }

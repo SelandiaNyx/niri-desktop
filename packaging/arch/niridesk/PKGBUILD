@@ -39,7 +39,9 @@ depends=(
   'ttf-jetbrains-mono-nerd'
   'wireplumber'
   'wl-clipboard'
+  'xdg-desktop-portal-gnome'
   'xdg-desktop-portal-gtk'
+  'xdg-desktop-portal-wlr'
   'xdg-utils'
   'xwayland-satellite'
 )

@@ -19,8 +19,8 @@ use crate::domains::{
 };
 
 use super::helpers::{
-    FlatpakSandboxState, filter_flatpak_apps, format_flatpak_count_badge,
-    format_flatpak_scope_label,
+    FlatpakSandboxState, MAX_FLATPAK_ERROR_CHARS, MAX_FLATPAK_LABEL_CHARS, filter_flatpak_apps,
+    format_flatpak_count_badge, format_flatpak_scope_label, sanitize_flatpak_single_line,
 };
 
 pub(super) fn build_load_permissions(
@@ -62,10 +62,14 @@ pub(super) fn build_load_permissions(
                         insp_done();
                     }
                     Err(err) => {
+                        let err_txt = sanitize_flatpak_single_line(
+                            &err.to_string(),
+                            MAX_FLATPAK_ERROR_CHARS,
+                        );
                         let msg = match loc {
-                            UiLocale::ZhCn => format!("读取 Flatpak 权限失败：{err}"),
+                            UiLocale::ZhCn => format!("读取 Flatpak 权限失败：{err_txt}"),
                             UiLocale::EnUs => {
-                                format!("Failed reading Flatpak permissions: {err}")
+                                format!("Failed reading Flatpak permissions: {err_txt}")
                             }
                         };
                         coord_done.toast(&msg);
@@ -128,13 +132,15 @@ pub(super) fn build_render_list(
             let col = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
             col.add_css_class("nd-user-content");
             col.set_hexpand(true);
-            let n_lbl = gtk4::Label::new(Some(&app.name));
+            let safe_name = sanitize_flatpak_single_line(&app.name, MAX_FLATPAK_LABEL_CHARS);
+            let n_lbl = gtk4::Label::new(Some(&safe_name));
             n_lbl.add_css_class("nd-row-title");
             n_lbl.add_css_class("nd-user-content");
             n_lbl.set_halign(gtk4::Align::Start);
             configure_ellipsize(&n_lbl, 22);
 
-            let id_lbl = gtk4::Label::new(Some(&app.app_id));
+            let safe_id = sanitize_flatpak_single_line(&app.app_id, MAX_FLATPAK_LABEL_CHARS);
+            let id_lbl = gtk4::Label::new(Some(&safe_id));
             id_lbl.add_css_class("nd-caption");
             id_lbl.add_css_class("nd-user-content");
             id_lbl.set_halign(gtk4::Align::Start);
@@ -199,9 +205,9 @@ pub(super) fn build_render_all(
     let perms_ref = Rc::clone(&state.selected_perms);
     let query_ref = Rc::clone(&state.filter_query);
     let busy_ref = Rc::clone(&state.busy_flag);
-    let badge_w = state.count_badge.downgrade();
+    let badge_w = state.count_badge_weak.clone();
     let upd_w = state.update_all_weak.clone();
-    let host = state.content_host.downgrade();
+    let host = state.content_host_weak.clone();
     let insp_slot = Rc::clone(&state.inspector_host);
     let list_slot = Rc::clone(&state.list_host);
     let list_render = Rc::clone(render_list);
@@ -330,9 +336,19 @@ pub(super) fn build_render_all(
         if let Some(ref err) = rep.error {
             let err_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
             err_box.add_css_class("nd-inset");
-            let err_lbl = gtk4::Label::new(Some(err));
+            let safe_err = sanitize_flatpak_single_line(err, MAX_FLATPAK_ERROR_CHARS);
+            let err_lbl = if safe_err.is_empty() {
+                gtk4::Label::new(Some(tr(
+                    loc,
+                    "读取 Flatpak 应用列表失败。",
+                    "Failed to list Flatpak applications.",
+                )))
+            } else {
+                let lbl = gtk4::Label::new(Some(&safe_err));
+                lbl.add_css_class("nd-user-content");
+                lbl
+            };
             err_lbl.add_css_class("nd-caption");
-            err_lbl.add_css_class("nd-user-content");
             err_lbl.set_halign(gtk4::Align::Start);
             err_lbl.set_wrap(true);
             err_box.append(&err_lbl);

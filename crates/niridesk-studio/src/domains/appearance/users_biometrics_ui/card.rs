@@ -103,7 +103,10 @@ pub(in crate::domains::appearance) fn build_users_biometrics_card(
             cd.spawn_scoped(
                 &rt,
                 async move {
-                    let user = current_username();
+                    // Keep `getpwuid_r` off Tokio async worker threads.
+                    let user = tokio::task::spawn_blocking(current_username)
+                        .await
+                        .unwrap_or_default();
                     let (base, fp) = tokio::join!(
                         tokio::task::spawn_blocking(|| {
                             (

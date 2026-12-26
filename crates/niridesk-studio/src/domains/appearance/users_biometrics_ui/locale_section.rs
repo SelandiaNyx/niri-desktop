@@ -9,6 +9,8 @@
 //!   the click handler captures `glib::WeakRef` handles and `WeakRefreshSlot` so destroyed widgets
 //!   never leak or form reference cycles.
 
+use std::fmt::Display;
+
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
@@ -19,7 +21,17 @@ use crate::domains::{
 };
 use crate::runtime::StudioRuntime;
 
+use super::sanitize::format_error_toast;
 use super::{WeakRefreshSlot, trigger_refresh};
+
+pub(super) fn format_locale_failed_toast(loc: UiLocale, err: &dyn Display) -> String {
+    format_error_toast(
+        loc,
+        "保存系统语言与 TTY 配置失败",
+        "Failed saving locale.conf and vconsole.conf",
+        err,
+    )
+}
 
 pub(super) struct LocaleSection {
     pub(super) disclosure: gtk4::Box,
@@ -122,8 +134,8 @@ pub(super) fn build_locale_section(
                             ));
                             trigger_refresh(&rf_end);
                         }
-                        Ok(Err(e)) => cd_end.toast(&e.to_string()),
-                        Err(e) => cd_end.toast(&e.to_string()),
+                        Ok(Err(e)) => cd_end.toast(&format_locale_failed_toast(loc, &e)),
+                        Err(e) => cd_end.toast(&format_locale_failed_toast(loc, &e)),
                     },
                 );
             },

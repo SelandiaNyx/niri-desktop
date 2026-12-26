@@ -9,7 +9,8 @@ use niridesk_ipc::UiLocale;
 use niridesk_sys::{ConfigSnapshotMeta, NiriAction, state_root_dir};
 
 use super::helpers::{
-    format_reload_warning_suffix, localize_snapshot_title, validate_and_delete_snapshot_dir,
+    MAX_SNAPSHOT_ERROR_CHARS, format_reload_warning_suffix, localize_snapshot_title,
+    sanitize_snapshot_display, validate_and_delete_snapshot_dir,
 };
 use crate::domains::configs_audit::ConfigsAuditHooks;
 use crate::domains::{DomainCoordinator, confirm_destructive, configure_ellipsize, make_pill_button};
@@ -35,8 +36,10 @@ fn set_status_weak(status_w: &glib::WeakRef<gtk4::Label>, text: &str, is_error: 
     if let Some(st) = status_w.upgrade() {
         if is_error {
             st.add_css_class("error");
+            st.add_css_class("nd-user-content");
         } else {
             st.remove_css_class("error");
+            st.remove_css_class("nd-user-content");
         }
         st.set_text(text);
     }
@@ -62,6 +65,7 @@ pub(super) fn build_snapshot_row(
     let disp_title = localize_snapshot_title(snap, idx, loc);
     let t_lbl = gtk4::Label::new(Some(&disp_title));
     t_lbl.add_css_class("nd-row-title");
+    t_lbl.add_css_class("nd-user-content");
     t_lbl.set_halign(gtk4::Align::Start);
     configure_ellipsize(&t_lbl, 44);
 
@@ -205,9 +209,19 @@ pub(super) fn build_snapshot_row(
                                     coord_cb.toast(&msg);
                                 }
                                 Err(err) => {
-                                    let msg = match loc {
-                                        UiLocale::ZhCn => format!("快照恢复失败：{err}"),
-                                        UiLocale::EnUs => format!("Snapshot restore failed: {err}"),
+                                    let safe_err =
+                                        sanitize_snapshot_display(&err, MAX_SNAPSHOT_ERROR_CHARS);
+                                    let msg = match (safe_err.is_empty(), loc) {
+                                        (true, UiLocale::ZhCn) => "快照恢复失败。".to_string(),
+                                        (true, UiLocale::EnUs) => {
+                                            "Snapshot restore failed.".to_string()
+                                        }
+                                        (false, UiLocale::ZhCn) => {
+                                            format!("快照恢复失败：{safe_err}")
+                                        }
+                                        (false, UiLocale::EnUs) => {
+                                            format!("Snapshot restore failed: {safe_err}")
+                                        }
                                     };
                                     set_status_weak(&st_cb, &msg, true);
                                     coord_cb.toast(&msg);
@@ -320,10 +334,20 @@ pub(super) fn build_snapshot_row(
                                     {
                                         f();
                                     }
-                                    let msg = match loc {
-                                        UiLocale::ZhCn => format!("删除配置快照失败：{err}"),
-                                        UiLocale::EnUs => {
-                                            format!("Failed deleting configuration snapshot: {err}")
+                                    let safe_err =
+                                        sanitize_snapshot_display(&err, MAX_SNAPSHOT_ERROR_CHARS);
+                                    let msg = match (safe_err.is_empty(), loc) {
+                                        (true, UiLocale::ZhCn) => "删除配置快照失败。".to_string(),
+                                        (true, UiLocale::EnUs) => {
+                                            "Failed deleting configuration snapshot.".to_string()
+                                        }
+                                        (false, UiLocale::ZhCn) => {
+                                            format!("删除配置快照失败：{safe_err}")
+                                        }
+                                        (false, UiLocale::EnUs) => {
+                                            format!(
+                                                "Failed deleting configuration snapshot: {safe_err}"
+                                            )
                                         }
                                     };
                                     set_status_weak(&st_cb, &msg, true);

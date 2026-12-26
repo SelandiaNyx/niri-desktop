@@ -22,6 +22,7 @@ use niridesk_sys::os_convergence::{FprintdPosture, configure_fprintd_pam_via_pol
 use crate::domains::{DomainCoordinator, build_list_row, clear_box_children, set_pointer};
 use crate::runtime::StudioRuntime;
 
+use super::sanitize::{MAX_SERVICE_CHARS, format_error_toast, sanitize_field_or_fallback};
 use super::{WeakRefreshSlot, trigger_refresh};
 
 pub(super) fn format_fprintd_summary(loc: UiLocale, fp: &FprintdPosture) -> String {
@@ -60,17 +61,15 @@ pub(super) fn format_fprintd_summary(loc: UiLocale, fp: &FprintdPosture) -> Stri
 }
 
 pub(super) fn format_pam_updated_toast(loc: UiLocale, service: &str) -> String {
+    let safe_service = sanitize_field_or_fallback(service, MAX_SERVICE_CHARS);
     match loc {
-        UiLocale::ZhCn => format!("已更新 {service} 的 fprintd PAM 配置。"),
-        UiLocale::EnUs => format!("Updated fprintd PAM setting for {service}."),
+        UiLocale::ZhCn => format!("已更新 {safe_service} 的 fprintd PAM 配置。"),
+        UiLocale::EnUs => format!("Updated fprintd PAM setting for {safe_service}."),
     }
 }
 
 pub(super) fn format_pam_failed_toast(loc: UiLocale, err: &dyn Display) -> String {
-    match loc {
-        UiLocale::ZhCn => format!("更新 PAM 失败：{err}"),
-        UiLocale::EnUs => format!("Failed updating PAM: {err}"),
-    }
+    format_error_toast(loc, "更新 PAM 失败", "Failed updating PAM", err)
 }
 
 #[derive(Clone, Copy)]
@@ -183,7 +182,7 @@ fn make_pam_switch_row(
                         sw_c.set_active(orig);
                         g_done.set(false);
                     }
-                    cd_in.toast(&e.to_string());
+                    cd_in.toast(&format_pam_failed_toast(loc, &e));
                 }
             },
         );

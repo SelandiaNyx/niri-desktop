@@ -19,11 +19,10 @@ use niridesk_sys::{
     uninstall_flatpak_app,
 };
 
-use super::action_helpers::{
-    can_update_all, set_button_sensitive, sync_update_all_button, trigger_render_slot,
-};
+use super::action_helpers::{can_update_all, set_button_sensitive, sync_update_all_button};
 use crate::domains::packages_security::flatpak_sandbox::helpers::{
-    FlatpakSandboxState, format_flatpak_scope_label,
+    FlatpakSandboxState, MAX_FLATPAK_ERROR_CHARS, MAX_FLATPAK_LABEL_CHARS,
+    format_flatpak_scope_label, sanitize_flatpak_single_line, trigger_render_slot,
 };
 use crate::domains::{DesktopAppIndex, confirm_destructive};
 
@@ -35,13 +34,15 @@ pub(super) fn format_uninstall_dialog_copy(
     loc: UiLocale,
 ) -> (String, String) {
     let scope_lbl = format_flatpak_scope_label(scope, loc);
+    let safe_name = sanitize_flatpak_single_line(app_name, MAX_FLATPAK_LABEL_CHARS);
+    let safe_id = sanitize_flatpak_single_line(app_id, MAX_FLATPAK_LABEL_CHARS);
     let heading = match loc {
-        UiLocale::ZhCn => format!("卸载 Flatpak 应用 {app_name}？"),
-        UiLocale::EnUs => format!("Uninstall Flatpak app {app_name}?"),
+        UiLocale::ZhCn => format!("卸载 Flatpak 应用 {safe_name}？"),
+        UiLocale::EnUs => format!("Uninstall Flatpak app {safe_name}?"),
     };
     let body = match loc {
-        UiLocale::ZhCn => format!("将从{scope_lbl}范围卸载 {app_name} ({app_id})。"),
-        UiLocale::EnUs => format!("Uninstalls {app_name} ({app_id}) from {scope_lbl} scope."),
+        UiLocale::ZhCn => format!("将从{scope_lbl}范围卸载 {safe_name} ({safe_id})。"),
+        UiLocale::EnUs => format!("Uninstalls {safe_name} ({safe_id}) from {scope_lbl} scope."),
     };
     (heading, body)
 }
@@ -53,20 +54,26 @@ pub(super) fn format_uninstall_result_toast(
     loc: UiLocale,
 ) -> String {
     match err {
-        None => match loc {
-            UiLocale::ZhCn => format!("已卸载 Flatpak 应用：{app_name}"),
-            UiLocale::EnUs => format!("Uninstalled {app_name}"),
-        },
+        None => {
+            let safe_name = sanitize_flatpak_single_line(app_name, MAX_FLATPAK_LABEL_CHARS);
+            match loc {
+                UiLocale::ZhCn => format!("已卸载 Flatpak 应用：{safe_name}"),
+                UiLocale::EnUs => format!("Uninstalled {safe_name}"),
+            }
+        }
         Some(SystemOpsError::PermissionDenied(_)) => tr(
             loc,
             "已取消卸载授权，应用状态未变更。",
             "Authorization cancelled; Flatpak app unchanged.",
         )
         .to_string(),
-        Some(err) => match loc {
-            UiLocale::ZhCn => format!("卸载失败：{err}"),
-            UiLocale::EnUs => format!("Uninstall failed: {err}"),
-        },
+        Some(err) => {
+            let err_txt = sanitize_flatpak_single_line(&err.to_string(), MAX_FLATPAK_ERROR_CHARS);
+            match loc {
+                UiLocale::ZhCn => format!("卸载失败：{err_txt}"),
+                UiLocale::EnUs => format!("Uninstall failed: {err_txt}"),
+            }
+        }
     }
 }
 
@@ -87,7 +94,7 @@ pub(super) fn wire_uninstall_button(
     let rep_u = Rc::clone(&state.report_state);
     let sel_u = Rc::clone(&state.selected_app);
     let perms_u = Rc::clone(&state.selected_perms);
-    let render_slot = Rc::downgrade(&state.render_all_fn);
+    let render_slot = state.render_all_fn.clone();
     let ref_w = state.refresh_btn_weak.clone();
     let upd_w = state.update_all_weak.clone();
     uninstall_btn.connect_clicked(move |btn| {

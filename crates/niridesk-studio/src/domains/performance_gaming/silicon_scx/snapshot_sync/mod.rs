@@ -2,7 +2,7 @@
 //! Polkit switch wiring for Card `"perf-scx-silicon"`.
 //!
 //! Decomposed into cohesive submodules:
-//! - `weak_widgets`: `WeakSiliconWidgets` / `LiveSiliconWidgets`, Bidi-safe sysfs token sanitizer, and clock formatter.
+//! - `weak_widgets`: `WeakSiliconWidgets` / `LiveSiliconWidgets` and clock formatter.
 //! - `cpu_pills`: Governor & EPP pill rebuilders with weak `FlowBox` references.
 //! - `turbo_wire`: Turbo Boost Polkit switch with weak widget captures and guaranteed sensitivity recovery.
 //! - `tests`: Sysfs token sanitization and clock badge unit tests.
@@ -19,7 +19,8 @@ use niridesk_ipc::UiLocale;
 use niridesk_sys::ScxSchedulerChoice;
 
 use super::formatters::{
-    SiliconSnapshot, format_scx_ops_short, probe_silicon_snapshot, scx_full_tooltip,
+    MAX_TOAST_ERR_CHARS, SiliconSnapshot, format_scx_ops_short, probe_silicon_snapshot,
+    sanitize_display_text_bounded, sanitize_sysfs_display_token, scx_full_tooltip,
 };
 use super::scx_card_widgets::SiliconCardWidgets;
 use crate::domains::{BadgeKind, DomainCoordinator, set_badge_state};
@@ -32,7 +33,6 @@ mod weak_widgets;
 #[cfg(test)]
 mod tests;
 
-pub(super) use weak_widgets::sanitize_sysfs_display_token;
 use weak_widgets::{WeakSiliconWidgets, format_cpu_freq_badge};
 
 pub(super) fn attach_silicon_refresh(
@@ -314,20 +314,33 @@ pub(super) fn attach_silicon_refresh(
                     match res {
                         Ok(ref snap) => apply_done(snap),
                         Err(err) => {
+                            let detail = sanitize_display_text_bounded(&err, MAX_TOAST_ERR_CHARS);
                             if let Some(badge_done) = badge_done_w.upgrade() {
                                 set_badge_state(
                                     &badge_done,
                                     BadgeKind::Warn,
                                     tr(loc, "探测失败", "Probe Failed"),
                                 );
-                                badge_done.set_tooltip_text(Some(&err));
+                                badge_done.set_tooltip_text(if detail.is_empty() {
+                                    None
+                                } else {
+                                    Some(&detail)
+                                });
                             }
-                            coord_done.toast(&match loc {
-                                UiLocale::ZhCn => format!("探测调度器与处理器参数失败：{err}"),
-                                UiLocale::EnUs => {
-                                    format!("Failed probing sched_ext/CPU parameters: {err}")
+                            let prefix = tr(
+                                loc,
+                                "探测调度器与处理器参数失败",
+                                "Failed probing sched_ext/CPU parameters",
+                            );
+                            let msg = if detail.is_empty() {
+                                prefix.to_string()
+                            } else {
+                                match loc {
+                                    UiLocale::ZhCn => format!("{prefix}：{detail}"),
+                                    UiLocale::EnUs => format!("{prefix}: {detail}"),
                                 }
-                            });
+                            };
+                            coord_done.toast(&msg);
                         }
                     }
                 },

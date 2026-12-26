@@ -98,7 +98,6 @@ BOOST_PACKAGES=(
     scx-scheds
     btop
     nvtop
-    gpu-screen-recorder
     lsp-plugins-lv2
 )
 

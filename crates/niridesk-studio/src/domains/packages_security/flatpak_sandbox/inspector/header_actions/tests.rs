@@ -1,7 +1,8 @@
 //! Pure unit tests for `header_actions` copy formatting, badge mapping, and state predicates.
 //!
 //! - **Owns**: Display-server-free tests verifying exact `zh_CN` / `en_US` strings, badge tones,
-//!   sensitivity matrices, `Update All` eligibility, and `(app_id, scope)` identity checks.
+//!   sensitivity matrices, `Update All` eligibility, `(app_id, scope)` identity checks, and
+//!   canonical 17-char Bidi/BOM/ZWSP + control/ANSI display sanitization.
 //! - **Does NOT own**: Live GTK button rendering or Flatpak subprocess execution.
 
 use niridesk_ipc::UiLocale;
@@ -16,6 +17,9 @@ use super::launch_and_reset::{
 };
 use super::uninstall::{format_uninstall_dialog_copy, format_uninstall_result_toast};
 use crate::domains::BadgeKind;
+use crate::domains::packages_security::flatpak_sandbox::helpers::{
+    MAX_FLATPAK_OVERRIDES_CHARS, sanitize_flatpak_overrides_display, sanitize_flatpak_single_line,
+};
 
 fn sample_app() -> FlatpakAppInfo {
     FlatpakAppInfo {
@@ -268,5 +272,100 @@ fn launch_reset_and_uninstall_copy_match_bilingual_contract() {
     assert_eq!(
         format_uninstall_result_toast("Demo App", Some(&cmd_err), UiLocale::EnUs),
         format!("Uninstall failed: {cmd_err}")
+    );
+}
+
+#[test]
+fn sanitize_flatpak_single_line_strips_all_17_bidi_bom_zwsp_ansi_and_collapses_ws_first() {
+    let hostile = concat!(
+        "  \u{202E}App\r\n\t\u{00A0}\u{3000}(v1\x07\x1b[31m2\x1b[0m)",
+        "\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}",
+        "\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}",
+        "\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}  "
+    );
+    assert_eq!(sanitize_flatpak_single_line(hostile, 64), "App (v12)");
+    assert_eq!(
+        sanitize_flatpak_single_line("foo\x1b[31m\x0b\x1b[0mbar", 64),
+        "foo bar"
+    );
+    assert_eq!(
+        sanitize_flatpak_single_line("  \r\n\t\u{202E}\u{200B}\u{FEFF}\u{061C}\x00\x07", 64),
+        ""
+    );
+    assert_eq!(sanitize_flatpak_single_line("abc def", 5), "abc…");
+    assert_eq!(sanitize_flatpak_single_line("中文应用名称", 4), "中文应…");
+    assert_eq!(sanitize_flatpak_single_line("ab", 1), "…");
+    assert_eq!(sanitize_flatpak_single_line("abc", 0), "");
+}
+
+#[test]
+fn sanitize_flatpak_overrides_display_preserves_lines_and_strips_hostile_chars() {
+    let raw = "\n\u{202E}[Context]\r\n\tshared=network;\x07\x1b[32m\u{200B}\u{2066}\u{FEFF}\r\n";
+    assert_eq!(
+        sanitize_flatpak_overrides_display(raw),
+        "[Context]\n\tshared=network;"
+    );
+    assert_eq!(
+        sanitize_flatpak_overrides_display("\n\u{202E}\u{200B}\u{FEFF}\u{061C}\x00\x07\t  \r\n"),
+        ""
+    );
+    let oversized = "a".repeat(MAX_FLATPAK_OVERRIDES_CHARS + 50);
+    let capped = sanitize_flatpak_overrides_display(&oversized);
+    assert_eq!(capped.chars().count(), MAX_FLATPAK_OVERRIDES_CHARS);
+    assert!(capped.ends_with('…'));
+}
+
+#[test]
+fn header_formatters_sanitize_hostile_metadata_and_omit_noise_only_parts() {
+    let hostile = FlatpakAppInfo {
+        app_id: "org.example.\u{202E}Demo\nApp".to_string(),
+        name: "\u{202E}Demo\r\n\tApp\u{200B}\x07".to_string(),
+        version: "\u{202E}\u{200B}\x07\r\n".to_string(),
+        branch: "stable".to_string(),
+        origin: "flat\x1b[31mhub\x1b[0m".to_string(),
+        scope: FlatpakScope::User,
+        size: "120\u{00A0}MB\u{FEFF}".to_string(),
+    };
+    assert_eq!(
+        format_app_detail_line(&hostile),
+        "org.example.Demo App · flathub · 120 MB"
+    );
+
+    let err = SystemOpsError::CommandFailed("\u{202E}boom\r\n\x07\x1b[31mfail\x1b[0m".to_string());
+    assert_eq!(
+        format_launch_result_toast(&hostile.name, None, UiLocale::EnUs),
+        "Launched Demo App"
+    );
+    assert!(
+        !format_launch_result_toast(&hostile.name, Some(&err), UiLocale::ZhCn)
+            .contains(['\u{202E}', '\r', '\n', '\x07', '\x1b'])
+    );
+    assert_eq!(
+        format_reset_dialog_copy(&hostile.name, &hostile.app_id, UiLocale::EnUs),
+        (
+            "Reset sandbox overrides for Demo App?".to_string(),
+            "Clears all user sandbox overrides for org.example.Demo App and restores defaults."
+                .to_string(),
+        )
+    );
+    assert_eq!(
+        format_reset_result_toast(&hostile.name, None, UiLocale::ZhCn),
+        "已重置 Demo App 的用户沙盒权限"
+    );
+    assert_eq!(
+        format_uninstall_dialog_copy(
+            &hostile.name,
+            &hostile.app_id,
+            FlatpakScope::System,
+            UiLocale::EnUs
+        ),
+        (
+            "Uninstall Flatpak app Demo App?".to_string(),
+            "Uninstalls Demo App (org.example.Demo App) from System scope.".to_string(),
+        )
+    );
+    assert_eq!(
+        format_uninstall_result_toast(&hostile.name, None, UiLocale::ZhCn),
+        "已卸载 Flatpak 应用：Demo App"
     );
 }

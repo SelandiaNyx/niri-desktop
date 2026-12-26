@@ -1,5 +1,10 @@
 //! BlueZ Experimental battery-reporting toggle row (`"net-bluetooth"`) with initial probe,
 //! jump link to `"perf-wireless-battery"`, and Polkit-confirmed `bluetooth.service` restart.
+//!
+//! - **Safety & lifecycle**: Stores only `glib::WeakRef` handles inside `apply_bluez_exp_ui`,
+//!   async callbacks, and confirmation dialog closures to prevent strong GTK widget reference
+//!   cycles. Sanitizes backend error text with the canonical 17-char Bidi/BOM/ZWSP + control-char
+//!   filter before rendering tooltips or toast messages.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -21,6 +26,70 @@ use crate::domains::{
     set_pointer,
 };
 use crate::runtime::StudioRuntime;
+
+/// Maximum visible Unicode scalar values for sanitized BlueZ error tooltips and toasts.
+const BLUEZ_ERROR_MAX_CHARS: usize = 200;
+
+/// Canonical 17-char set of Unicode Bidi overrides/isolates/marks, zero-width format chars,
+/// Word Joiner, and BOM that bypass `char::is_control()`.
+const fn is_bidi_or_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Whitespace-first bounded sanitization for backend errors shown in GTK tooltips or toasts.
+fn sanitize_bluez_error_or_unknown(raw: &str, loc: UiLocale) -> String {
+    let mut out = String::with_capacity(raw.len().min(BLUEZ_ERROR_MAX_CHARS.saturating_mul(4)));
+    let mut out_len = 0_usize;
+    let mut pending_space = false;
+    let mut truncated = false;
+
+    for ch in raw.chars() {
+        // Collapse CR/LF/TAB and Unicode whitespace BEFORE checking `is_control()`.
+        if ch.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if is_bidi_or_format_char(ch) || ch.is_control() {
+            continue;
+        }
+        let need = usize::from(pending_space) + 1;
+        if out_len.saturating_add(need) > BLUEZ_ERROR_MAX_CHARS {
+            truncated = true;
+            break;
+        }
+        if pending_space {
+            out.push(' ');
+            out_len += 1;
+            pending_space = false;
+        }
+        out.push(ch);
+        out_len += 1;
+    }
+
+    if truncated {
+        while out_len >= BLUEZ_ERROR_MAX_CHARS && out.pop().is_some() {
+            out_len -= 1;
+        }
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        out.push('…');
+    }
+
+    if out.is_empty() {
+        tr(loc, "未知错误", "unknown error").to_string()
+    } else {
+        out
+    }
+}
 
 /// Build and wire the 1-line BlueZ Experimental battery reporting toggle + Battery Hub jump row.
 pub(super) fn build_and_wire_bluez_experimental_row(
@@ -79,33 +148,38 @@ pub(super) fn build_and_wire_bluez_experimental_row(
     let busy_bluez_exp = Rc::new(Cell::new(false));
     let apply_bluez_exp_ui: Rc<dyn Fn(Option<bool>)> = {
         let rt_c = runtime.clone();
-        let badge_c = bluez_exp_badge.clone();
-        let sw_c = bluez_exp_switch.clone();
+        // Hold weak widget handles so `bluez_exp_switch.connect_state_set` cannot form a strong
+        // GTK reference cycle back to `bluez_exp_switch` or `bluez_exp_badge`.
+        let badge_w = bluez_exp_badge.downgrade();
+        let sw_w = bluez_exp_switch.downgrade();
         let sync_c = Rc::clone(&syncing_bluez_exp);
         let busy_c = Rc::clone(&busy_bluez_exp);
         Rc::new(move |state: Option<bool>| {
             let (kind, txt, tip) = bluez_experimental_status_copy(state, loc);
-            set_badge_state(&badge_c, kind, txt);
-            badge_c.set_tooltip_text(Some(tip));
+            if let Some(badge_c) = badge_w.upgrade() {
+                set_badge_state(&badge_c, kind, txt);
+                badge_c.set_tooltip_text(Some(tip));
+            }
+            if let Some(sw_c) = sw_w.upgrade() {
+                sync_c.set(true);
+                let on = state == Some(true);
+                sw_c.set_active(on);
+                sw_c.set_state(on);
+                sync_c.set(false);
 
-            sync_c.set(true);
-            let on = state == Some(true);
-            sw_c.set_active(on);
-            sw_c.set_state(on);
-            sync_c.set(false);
-
-            sw_c.set_visible(state.is_some());
-            sw_c.set_sensitive(!rt_c.read_only_mode && state.is_some() && !busy_c.get());
-            if rt_c.read_only_mode {
-                sw_c.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
-            } else {
-                sw_c.set_tooltip_text(Some(tip));
+                sw_c.set_visible(state.is_some());
+                sw_c.set_sensitive(!rt_c.read_only_mode && state.is_some() && !busy_c.get());
+                if rt_c.read_only_mode {
+                    sw_c.set_tooltip_text(Some(tr(loc, "只读预览模式", "Read-only preview")));
+                } else {
+                    sw_c.set_tooltip_text(Some(tip));
+                }
             }
         })
     };
     {
         let apply_init = Rc::clone(&apply_bluez_exp_ui);
-        let badge_init = bluez_exp_badge.clone();
+        let badge_init_w = bluez_exp_badge.downgrade();
         coord.spawn_scoped(
             runtime,
             async move {
@@ -117,12 +191,15 @@ pub(super) fn build_and_wire_bluez_experimental_row(
                 Ok(state) => apply_init(state),
                 Err(err) => {
                     apply_init(None);
-                    set_badge_state(
-                        &badge_init,
-                        BadgeKind::Warn,
-                        tr(loc, "探测失败", "Probe Failed"),
-                    );
-                    badge_init.set_tooltip_text(Some(&err));
+                    if let Some(badge_init) = badge_init_w.upgrade() {
+                        set_badge_state(
+                            &badge_init,
+                            BadgeKind::Warn,
+                            tr(loc, "探测失败", "Probe Failed"),
+                        );
+                        let safe_err = sanitize_bluez_error_or_unknown(&err, loc);
+                        badge_init.set_tooltip_text(Some(&safe_err));
+                    }
                 }
             },
         );
@@ -179,20 +256,24 @@ pub(super) fn build_and_wire_bluez_experimental_row(
             let rt_inner = rt_run.clone();
             let apply_inner = Rc::clone(&apply_c);
             let bt_slot_inner = bt_slot_c.clone();
-            let sw_run = sw.clone();
-
+            let sw_run_w = sw.downgrade();
             let sync_cancel = Rc::clone(&sync_c);
-            let sw_cancel = sw.clone();
+            let sw_cancel_w = sw.downgrade();
             let run_toggle = move || {
+                if rt_inner.read_only_mode || busy_run.get() {
+                    return;
+                }
                 busy_run.set(true);
-                sw_run.set_sensitive(false);
+                if let Some(sw_run) = sw_run_w.upgrade() {
+                    sw_run.set_sensitive(false);
+                }
 
                 let sync_done = Rc::clone(&sync_run);
                 let busy_done = Rc::clone(&busy_run);
                 let coord_done = coord_inner.clone();
                 let apply_done = Rc::clone(&apply_inner);
                 let bt_slot_done = bt_slot_inner.clone();
-                let sw_done = sw_run.clone();
+                let sw_done_w = sw_run_w.clone();
 
                 coord_inner.spawn_scoped(
                     &rt_inner,
@@ -239,10 +320,12 @@ pub(super) fn build_and_wire_bluez_experimental_row(
                                 coord_done.toast(msg);
                             }
                             Err(SystemOpsError::PermissionDenied(_)) => {
-                                sync_done.set(true);
-                                sw_done.set_active(!desired);
-                                sw_done.set_state(!desired);
-                                sync_done.set(false);
+                                if let Some(sw_done) = sw_done_w.upgrade() {
+                                    sync_done.set(true);
+                                    sw_done.set_active(!desired);
+                                    sw_done.set_state(!desired);
+                                    sync_done.set(false);
+                                }
                                 coord_done.toast(tr(
                                     loc,
                                     "已取消 Polkit 授权，蓝牙电量配置未变更。",
@@ -250,14 +333,20 @@ pub(super) fn build_and_wire_bluez_experimental_row(
                                 ));
                             }
                             Err(err) => {
-                                sync_done.set(true);
-                                sw_done.set_active(!desired);
-                                sw_done.set_state(!desired);
-                                sync_done.set(false);
+                                if let Some(sw_done) = sw_done_w.upgrade() {
+                                    sync_done.set(true);
+                                    sw_done.set_active(!desired);
+                                    sw_done.set_state(!desired);
+                                    sync_done.set(false);
+                                }
+                                let safe_err =
+                                    sanitize_bluez_error_or_unknown(&err.to_string(), loc);
                                 let msg = match loc {
-                                    UiLocale::ZhCn => format!("更新蓝牙电量协议失败：{err}"),
+                                    UiLocale::ZhCn => format!("更新蓝牙电量协议失败：{safe_err}"),
                                     UiLocale::EnUs => {
-                                        format!("Failed updating BlueZ experimental setting: {err}")
+                                        format!(
+                                            "Failed updating BlueZ experimental setting: {safe_err}"
+                                        )
                                     }
                                 };
                                 coord_done.toast(&msg);
@@ -265,10 +354,15 @@ pub(super) fn build_and_wire_bluez_experimental_row(
                         }
                         match fresh_exp {
                             Ok(state) => apply_done(state),
-                            Err(err) => coord_done.toast(&match loc {
-                                UiLocale::ZhCn => format!("重新探测 BlueZ 状态失败：{err}"),
-                                UiLocale::EnUs => format!("Failed re-probing BlueZ state: {err}"),
-                            }),
+                            Err(err) => {
+                                let safe_err = sanitize_bluez_error_or_unknown(&err, loc);
+                                coord_done.toast(&match loc {
+                                    UiLocale::ZhCn => format!("重新探测 BlueZ 状态失败：{safe_err}"),
+                                    UiLocale::EnUs => {
+                                        format!("Failed re-probing BlueZ state: {safe_err}")
+                                    }
+                                });
+                            }
                         }
                         if let Some(bt_res) = fresh_bt {
                             match bt_res {
@@ -279,22 +373,31 @@ pub(super) fn build_and_wire_bluez_experimental_row(
                                         render_bt(&bt_snap);
                                     }
                                 }
-                                Err(err) => coord_done.toast(&match loc {
-                                    UiLocale::ZhCn => format!("刷新蓝牙设备列表失败：{err}"),
-                                    UiLocale::EnUs => {
-                                        format!("Failed refreshing Bluetooth devices: {err}")
-                                    }
-                                }),
+                                Err(err) => {
+                                    let safe_err = sanitize_bluez_error_or_unknown(&err, loc);
+                                    coord_done.toast(&match loc {
+                                        UiLocale::ZhCn => {
+                                            format!("刷新蓝牙设备列表失败：{safe_err}")
+                                        }
+                                        UiLocale::EnUs => {
+                                            format!(
+                                                "Failed refreshing Bluetooth devices: {safe_err}"
+                                            )
+                                        }
+                                    });
+                                }
                             }
                         }
                     },
                 );
             };
             let on_cancel = move || {
-                sync_cancel.set(true);
-                sw_cancel.set_active(!desired);
-                sw_cancel.set_state(!desired);
-                sync_cancel.set(false);
+                if let Some(sw_cancel) = sw_cancel_w.upgrade() {
+                    sync_cancel.set(true);
+                    sw_cancel.set_active(!desired);
+                    sw_cancel.set_state(!desired);
+                    sync_cancel.set(false);
+                }
             };
             if desired {
                 confirm_suggested(Some(sw), heading, body, accept, loc, run_toggle, on_cancel);

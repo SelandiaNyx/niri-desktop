@@ -10,8 +10,13 @@ use niridesk_sys::os_convergence::{FprintdPosture, ManagedUserAccount};
 use super::fprintd_section::{
     format_fprintd_summary, format_pam_failed_toast, format_pam_updated_toast,
 };
+use super::locale_section::format_locale_failed_toast;
+use super::sanitize::{
+    MAX_ERROR_CHARS, MAX_USERNAME_CHARS, sanitize_display_text, sanitize_field_or_fallback,
+};
 use super::users_section::{
-    CURATED_GROUPS, count_wheel_admins, format_group_confirm_body, is_locked_last_wheel,
+    CURATED_GROUPS, count_wheel_admins, format_group_confirm_body, format_group_failed_toast,
+    format_shell_subtitle, format_user_row_title, is_locked_last_wheel,
 };
 
 fn sample_user(username: &str, uid: u32, groups: &[&str]) -> ManagedUserAccount {
@@ -123,4 +128,78 @@ fn fprintd_summary_and_pam_toasts_cover_all_states_in_both_locales() {
         format_pam_failed_toast(UiLocale::EnUs, &"denied"),
         "Failed updating PAM: denied"
     );
+}
+
+#[test]
+fn sanitize_strips_all_17_bidi_invisible_and_controls_before_collapsing() {
+    let all_17 = concat!(
+        "\u{061C}",
+        "\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}",
+        "\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}",
+        "\u{2060}",
+        "\u{2066}\u{2067}\u{2068}\u{2069}",
+        "\u{FEFF}",
+    );
+    assert_eq!(all_17.chars().count(), 17);
+    assert_eq!(sanitize_display_text(all_17, 64), "");
+    assert_eq!(
+        sanitize_field_or_fallback(all_17, MAX_USERNAME_CHARS),
+        "—"
+    );
+
+    let hostile = format!("  \u{202E}alice\r\n\t\u{00A0}\u{3000}{all_17}smith\x00\x07\x1b  ");
+    assert_eq!(sanitize_display_text(&hostile, 64), "alice smith");
+    assert_eq!(sanitize_display_text("alice", 0), "");
+    assert_eq!(sanitize_display_text("alice", 1), "…");
+    assert_eq!(sanitize_display_text("abc   defgh", 5), "abc…");
+    assert_eq!(sanitize_display_text("你好世界测试", 4), "你好世…");
+}
+
+#[test]
+fn user_row_dialogs_and_error_toasts_sanitize_hostile_inputs() {
+    assert_eq!(format_user_row_title("alice", 1000), "alice (UID 1000)");
+    assert_eq!(
+        format_user_row_title(" \u{202E}alice\r\n\u{200B}doe\x07 ", 1001),
+        "alice doe (UID 1001)"
+    );
+    assert_eq!(format_user_row_title("\u{202E}\x00\u{FEFF}", 1002), "— (UID 1002)");
+
+    assert_eq!(format_shell_subtitle(""), None);
+    assert_eq!(
+        format_shell_subtitle("/bin/\u{202E}bash\r\n\u{200B}"),
+        Some("/bin/bash".to_string())
+    );
+    assert_eq!(
+        format_shell_subtitle("\u{2066}\x07\u{FEFF}"),
+        Some("—".to_string())
+    );
+
+    assert_eq!(
+        format_group_confirm_body(UiLocale::ZhCn, "\u{202E}bob\n\u{200B}", "wh\u{2060}eel", true),
+        "确认将账户 bob 加入用户组 wheel？"
+    );
+    assert_eq!(
+        format_pam_updated_toast(UiLocale::EnUs, "greetd\u{202E}\x07\u{FEFF}"),
+        "Updated fprintd PAM setting for greetd."
+    );
+    assert_eq!(
+        format_pam_failed_toast(UiLocale::ZhCn, &"\u{202E}\x00\u{200B}"),
+        "更新 PAM 失败：未知错误"
+    );
+    assert_eq!(
+        format_group_failed_toast(UiLocale::EnUs, &"denied\r\n\u{202E}now"),
+        "Failed updating group membership: denied now"
+    );
+    assert_eq!(
+        format_locale_failed_toast(UiLocale::ZhCn, &"\u{2066}\x1b\u{FEFF}"),
+        "保存系统语言与 TTY 配置失败：未知错误"
+    );
+
+    let long_err = "e".repeat(MAX_ERROR_CHARS + 40);
+    let rendered = format_group_failed_toast(UiLocale::EnUs, &long_err);
+    let detail = rendered
+        .strip_prefix("Failed updating group membership: ")
+        .unwrap_or_default();
+    assert_eq!(detail.chars().count(), MAX_ERROR_CHARS);
+    assert!(detail.ends_with('…'));
 }

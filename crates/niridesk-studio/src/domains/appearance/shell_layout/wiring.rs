@@ -30,6 +30,61 @@ use super::layout_rows::{EffectsControls, LayoutControls};
 use crate::domains::{BadgeKind, DomainCoordinator, set_badge_state};
 use crate::runtime::StudioRuntime;
 
+/// Maximum normalized diagnostic error characters displayed in the inline status label.
+const MAX_ERROR_DISPLAY_CHARS: usize = 240;
+
+/// Returns `true` for the canonical 17 Unicode Bidi, invisible format, ZWSP, and BOM chars.
+const fn is_bidi_or_invisible_format(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Whitespace-first Bidi/control sanitization for inline error text rendered in `status_lbl`.
+fn sanitize_error_display(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_ERROR_DISPLAY_CHARS.saturating_mul(4)));
+    let mut out_len = 0_usize;
+    let mut pending_space = false;
+    let mut truncated = false;
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if ch.is_control() || is_bidi_or_invisible_format(ch) {
+            continue;
+        }
+        let need = usize::from(pending_space && ch != '…') + 1;
+        if out_len.saturating_add(need) > MAX_ERROR_DISPLAY_CHARS {
+            truncated = true;
+            break;
+        }
+        if pending_space && ch != '…' {
+            out.push(' ');
+            out_len += 1;
+        }
+        pending_space = false;
+        out.push(ch);
+        out_len += 1;
+    }
+    if truncated {
+        while out_len >= MAX_ERROR_DISPLAY_CHARS && out.pop().is_some() {
+            out_len -= 1;
+        }
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        out.push('…');
+    }
+    out
+}
+
 /// Wire telemetry island, reduced motion, and frosted blur switches with bidirectional feedback
 /// suppression via `updating_switches`.
 pub(super) fn wire_effects_switches(
@@ -116,7 +171,13 @@ pub(super) fn wire_niri_animations_switch(
         coord_c.spawn_scoped(
             &rt,
             async move {
-                let mut cfg = DesktopSettingsKdl::load_from(&target)?;
+                let load_target = target.clone();
+                let mut cfg =
+                    tokio::task::spawn_blocking(move || DesktopSettingsKdl::load_from(&load_target))
+                        .await
+                        .map_err(|e| {
+                            niridesk_sys::SystemOpsError::Io(std::io::Error::other(e.to_string()))
+                        })??;
                 cfg.animations_enabled = want;
                 cfg.save_validated(&root, &target).await?;
                 if let Some(client) = niri_c
@@ -144,13 +205,16 @@ pub(super) fn wire_niri_animations_switch(
                     Ok(enabled) => {
                         let msg = niri_anim_result_message(loc, enabled);
                         if let Some(st_done) = st_done_w.upgrade() {
+                            st_done.remove_css_class("nd-user-content");
                             st_done.set_text(msg);
                         }
                         coord_done.toast(msg);
                     }
                     Err(err) => {
-                        let msg = niri_anim_error_message(loc, &err);
+                        let clean_err = sanitize_error_display(&err.to_string());
+                        let msg = niri_anim_error_message(loc, &clean_err);
                         if let Some(st_done) = st_done_w.upgrade() {
+                            st_done.add_css_class("nd-user-content");
                             st_done.set_text(&msg);
                         }
                         coord_done.toast(&msg);
@@ -214,6 +278,7 @@ pub(super) fn register_shell_layout_updater(
         }
 
         if let Some(st) = st_w.upgrade() {
+            st.remove_css_class("nd-user-content");
             st.set_text(&format_layout_summary(cfg));
         }
     });

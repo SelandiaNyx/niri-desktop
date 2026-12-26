@@ -21,14 +21,51 @@ use niridesk_sys::{
 };
 
 use super::super::super::{AudioDomainShared, build_compact_dropdown};
+use super::super::echo_cancel::sanitize_canonical_text;
 use super::super::routing_card::PROFILE_DROPDOWN_MAX_CHARS;
 use super::labels_sanitize::{
+    BT_ADDR_MAX_CHARS, CARD_DESC_MAX_CHARS, PROFILE_LABEL_MAX_CHARS, TOAST_ERROR_MAX_CHARS,
     advance_generation, format_card_subtitle, format_profile_dropdown_label,
     format_switch_error_toast, is_current_generation, localize_card_profile_label,
     sanitize_card_title,
 };
 use crate::domains::{DomainCoordinator, build_list_row, build_segmented, safe_icon};
 use crate::runtime::StudioRuntime;
+
+/// Clone an `AudioCardInfo` strictly for display formatting so the canonical 17-char
+/// invisible/Bidi/BOM/ZWSP sanitizer runs before fallback/separator logic without mutating raw
+/// backend identifiers passed to `set_card_profile`.
+fn sanitize_card_for_display(card: &AudioCardInfo) -> AudioCardInfo {
+    let mut clean = card.clone();
+    clean.description = sanitize_canonical_text(&card.description, CARD_DESC_MAX_CHARS);
+    clean.name = sanitize_canonical_text(&card.name, CARD_DESC_MAX_CHARS);
+    clean.bluetooth_address = card
+        .bluetooth_address
+        .as_deref()
+        .map(|s| sanitize_canonical_text(s, BT_ADDR_MAX_CHARS))
+        .filter(|s| !s.is_empty());
+    for p in &mut clean.profiles {
+        p.description = sanitize_canonical_text(&p.description, PROFILE_LABEL_MAX_CHARS);
+        if p.active && p.description.is_empty() {
+            let clean_pname = sanitize_canonical_text(&p.name, PROFILE_LABEL_MAX_CHARS);
+            if clean_pname.is_empty() {
+                // Prevent a dangling separator in `format_card_subtitle` when active profile is blank.
+                clean.active_profile = None;
+            } else if clean_pname != p.name {
+                p.description = clean_pname;
+            }
+        }
+    }
+    clean
+}
+
+/// Clone an `AudioCardProfileInfo` strictly for display formatting with canonical 17-char
+/// invisible/Bidi/BOM/ZWSP stripping applied to `description` while preserving raw `name`.
+fn sanitize_profile_for_display(profile: &AudioCardProfileInfo) -> AudioCardProfileInfo {
+    let mut clean = profile.clone();
+    clean.description = sanitize_canonical_text(&profile.description, PROFILE_LABEL_MAX_CHARS);
+    clean
+}
 
 /// Build one hairline-separated `.nd-row` unit representing a single audio card:
 /// headline (`icon | sanitized name + bus/profile caption | compact profile DropDown`) plus,
@@ -43,8 +80,9 @@ pub(super) fn build_single_card_profile_row(
     let box_card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     box_card.add_css_class("nd-row");
 
-    let (subtitle, sub_is_user) = format_card_subtitle(card_info, loc);
-    let safe_title = sanitize_card_title(card_info);
+    let display_card = sanitize_card_for_display(card_info);
+    let (subtitle, sub_is_user) = format_card_subtitle(&display_card, loc);
+    let safe_title = sanitize_card_title(&display_card);
 
     let head = build_list_row(None, &safe_title, Some(&subtitle), false);
     // The outer unit owns `.nd-row` padding + hairline; the inner headline line must not double it.
@@ -225,10 +263,11 @@ fn build_bluetooth_codec_bar(
                         });
                     }
                     Err(err) => {
+                        let clean_err = sanitize_canonical_text(&err, TOAST_ERROR_MAX_CHARS);
                         cd.toast(&format_switch_error_toast(
                             "切换声卡配置失败：",
                             "Failed switching profile: ",
-                            &err,
+                            &clean_err,
                             loc,
                         ));
                     }
@@ -275,7 +314,19 @@ fn build_profile_dropdown(
     let mut active_idx = 0_u32;
     let mut any_unlocalized = false;
     for (i, p) in selectable_profiles.iter().enumerate() {
-        let (safe_txt, is_user) = format_profile_dropdown_label(p, loc);
+        let clean_p = sanitize_profile_for_display(p);
+        let (raw_txt, is_user) = format_profile_dropdown_label(&clean_p, loc);
+        let mut safe_txt = if is_user {
+            sanitize_canonical_text(&raw_txt, PROFILE_LABEL_MAX_CHARS + 32)
+        } else {
+            raw_txt
+        };
+        if is_user && loc.is_zh() && safe_txt == "声卡模式 ()" {
+            safe_txt = clean_p.description.clone();
+            if safe_txt.is_empty() {
+                safe_txt = tr(loc, "声卡模式", "Profile").to_string();
+            }
+        }
         if is_user {
             any_unlocalized = true;
         }
@@ -366,10 +417,11 @@ fn build_profile_dropdown(
                         ));
                     }
                     Err(err) => {
+                        let clean_err = sanitize_canonical_text(&err, TOAST_ERROR_MAX_CHARS);
                         cd.toast(&format_switch_error_toast(
                             "切换声卡配置文件失败：",
                             "Failed setting card profile: ",
-                            &err,
+                            &clean_err,
                             loc,
                         ));
                     }

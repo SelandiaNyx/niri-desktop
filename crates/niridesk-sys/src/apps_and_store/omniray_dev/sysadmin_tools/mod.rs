@@ -7,8 +7,9 @@
 //! - `unicode_utf8`: Unicode codepoint/scalar inspector (safe labels for Bidi/zero-width chars) and UTF-8 hex encoder.
 //! - `ports_and_display`: Common TCP/UDP port reference (IANA bands & keyword search) and display aspect/scaling calculator.
 //! - `arch_vercmp`: Pure-Rust exact `libalpm`/Arch `vercmp` comparator (`epoch:pkgver-pkgrel`).
+//! - `ref_tools`: Bidirectional MIME <-> extension lookup, safe ASCII `0..=127` inspector, and strict SemVer 2.0.0 comparator.
 //! - `systemd_tools`: Offline POSIX/`sysexits.h`/signal/systemd exit status lookup and `OnCalendar=` calculator.
-//! - `tests`, `tests_v5`, & `tests_v6`: Unit tests covering century leap cron, Bidi labels, `errno` aliases, ports, aspects, `vercmp`, exit codes, `OnCalendar=`, and v6 engineering calculators.
+//! - `tests`, `tests_v5`, `tests_v6`, & `tests_v7`: Unit tests covering century leap cron, Bidi labels, `errno` aliases, ports, aspects, `vercmp`, exit codes, `OnCalendar=`, v6 engineering calculators, and v7 MIME/ASCII/SemVer tools.
 //!
 //! - **Explicitly does NOT own**: Core crypto/encoding/CIDR tools (`core_tools.rs`) or launcher UI.
 
@@ -16,6 +17,7 @@ mod arch_vercmp;
 mod cron;
 mod dev_calc;
 mod ports_and_display;
+mod ref_tools;
 mod systemd_tools;
 mod tables;
 mod unicode_utf8;
@@ -26,6 +28,8 @@ mod tests;
 mod tests_v5;
 #[cfg(test)]
 mod tests_v6;
+#[cfg(test)]
+mod tests_v7;
 
 pub(super) use arch_vercmp::eval_arch_vercmp;
 pub(super) use cron::eval_cron;
@@ -33,6 +37,7 @@ pub(super) use cron::eval_cron;
 pub(super) use cron::eval_cron_at;
 pub(super) use dev_calc::{eval_base, eval_freq, eval_netmask, eval_period, eval_ppi};
 pub(super) use ports_and_display::{eval_display_aspect, eval_port_lookup};
+pub(super) use ref_tools::{eval_ascii, eval_mime, eval_semver};
 pub(super) use systemd_tools::{eval_exit_status, eval_oncalendar};
 pub(super) use tables::{eval_http_status, eval_linux_errno, eval_linux_signal};
 pub(super) use unicode_utf8::{eval_unicode_char, eval_utf8_bytes};

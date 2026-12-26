@@ -102,7 +102,7 @@ sudo pacman -Rn -- eww gtk-layer-shell anyrun swaync swaybg swayidle cliphist wl
 
 ```bash
 # 通用现代开发与桌面伴侣（按需增删）：
-sudo pacman -Syu --needed -- greetd nautilus yazi zed neovim fd fzf lazygit rust-analyzer lua-language-server doggo power-profiles-daemon scx-scheds gamemode earlyoom zram-generator lm_sensors nvtop btop gpu-screen-recorder ffmpeg tesseract-data-chi_sim pacman-contrib mangohud
+sudo pacman -Syu --needed -- greetd nautilus yazi zed neovim fd fzf lazygit rust-analyzer lua-language-server doggo power-profiles-daemon scx-scheds gamemode earlyoom zram-generator lm_sensors nvtop btop ffmpeg tesseract-data-chi_sim pacman-contrib mangohud
 
 # 按实际显卡选装驱动/遥测伴侣（仅安装本机存在的硬件对应包）：
 # Intel:  intel-media-driver mesa

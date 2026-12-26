@@ -8,7 +8,10 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::ConfigSnapshotMeta;
 
-use super::helpers::{INITIAL_SNAPSHOT_CAP, sanitize_snapshot_label};
+use super::helpers::{
+    INITIAL_SNAPSHOT_CAP, MAX_SNAPSHOT_ERROR_CHARS, sanitize_snapshot_display,
+    sanitize_snapshot_label,
+};
 use super::row_build::{RebuildSnapsFn, SnapshotRowCtx, build_snapshot_row};
 use crate::domains::configs_audit::ConfigsAuditHooks;
 use crate::domains::configs_audit::backup_reset::factory_reset::append_factory_reset_section;
@@ -330,20 +333,28 @@ pub(in crate::domains::configs_audit) fn build_snapshots_and_factory_card(
                             );
                             if let Some(msg_done) = ww_done.status_lbl.upgrade() {
                                 msg_done.remove_css_class("error");
+                                msg_done.remove_css_class("nd-user-content");
                                 msg_done.set_text(msg);
                             }
                             coord_done.toast(msg);
                         }
                         Err(err) => {
                             rb_done();
-                            let msg = match loc {
-                                UiLocale::ZhCn => format!("创建配置快照失败：{err}"),
-                                UiLocale::EnUs => {
-                                    format!("Failed creating configuration snapshot: {err}")
+                            let safe_err =
+                                sanitize_snapshot_display(&err, MAX_SNAPSHOT_ERROR_CHARS);
+                            let msg = match (safe_err.is_empty(), loc) {
+                                (true, UiLocale::ZhCn) => "创建配置快照失败。".to_string(),
+                                (true, UiLocale::EnUs) => {
+                                    "Failed creating configuration snapshot.".to_string()
+                                }
+                                (false, UiLocale::ZhCn) => format!("创建配置快照失败：{safe_err}"),
+                                (false, UiLocale::EnUs) => {
+                                    format!("Failed creating configuration snapshot: {safe_err}")
                                 }
                             };
                             if let Some(msg_done) = ww_done.status_lbl.upgrade() {
                                 msg_done.add_css_class("error");
+                                msg_done.add_css_class("nd-user-content");
                                 msg_done.set_text(&msg);
                             }
                             coord_done.toast(&msg);

@@ -1,5 +1,4 @@
-//! Weak widget handle bundle, Bidi-safe sysfs token sanitizer, and CPU clock formatter
-//! for Card `"perf-scx-silicon"`.
+//! Weak widget handle bundle and CPU clock formatter for Card `"perf-scx-silicon"`.
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
@@ -7,9 +6,8 @@ use niridesk_ipc::UiLocale;
 use niridesk_sys::ScxSchedulerChoice;
 
 use crate::domains::WeakSegmentedControl;
+use crate::domains::performance_gaming::silicon_scx::formatters::sanitize_sysfs_display_token;
 use crate::domains::performance_gaming::silicon_scx::scx_card_widgets::SiliconCardWidgets;
-
-pub(super) const MAX_SYSFS_DISPLAY_CHARS: usize = 96;
 
 #[derive(Clone)]
 pub(super) struct WeakSiliconWidgets {
@@ -110,45 +108,6 @@ impl WeakSiliconWidgets {
             cpu_fallback_lbl: self.cpu_fallback_lbl.upgrade()?,
         })
     }
-}
-
-fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-    )
-}
-
-/// Strip control and Unicode Bidi formatting characters, collapse whitespace runs, trim, and cap length.
-pub(in crate::domains::performance_gaming::silicon_scx) fn sanitize_sysfs_display_token(
-    raw: &str,
-) -> String {
-    let mut out = String::new();
-    let mut prev_ws = true;
-    let mut count = 0_usize;
-    for ch in raw.chars() {
-        if ch.is_control() || is_bidi_format_char(ch) {
-            continue;
-        }
-        if ch.is_whitespace() {
-            if !prev_ws && count < MAX_SYSFS_DISPLAY_CHARS {
-                out.push(' ');
-                count += 1;
-                prev_ws = true;
-            }
-            continue;
-        }
-        if count >= MAX_SYSFS_DISPLAY_CHARS {
-            break;
-        }
-        out.push(ch);
-        count += 1;
-        prev_ws = false;
-    }
-    if out.ends_with(' ') {
-        out.pop();
-    }
-    out
 }
 
 pub(super) fn format_cpu_freq_badge(

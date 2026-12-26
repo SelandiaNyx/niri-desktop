@@ -29,6 +29,26 @@ use super::format::{
 use crate::domains::{DomainCoordinator, confirm_destructive};
 use crate::runtime::StudioRuntime;
 
+/// Strip Unicode Word Joiner (`U+2060`) so text already passed through
+/// `format::sanitize_profile_display_text` satisfies the canonical 17-char Bidi/BOM/ZWSP filter.
+fn strip_word_joiner(raw: &str) -> String {
+    raw.replace('\u{2060}', "")
+}
+
+/// Strip `U+2060` from a formatted profile display name, falling back to the localized
+/// placeholder when nothing visible remains.
+fn sanitize_display_name(raw_display_name: &str, loc: UiLocale) -> String {
+    let clean = strip_word_joiner(raw_display_name);
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        tr(loc, "未命名配置", "Unnamed Profile").to_string()
+    } else if trimmed.len() == clean.len() {
+        clean
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Shared context cloned into each row's async action handlers.
 #[derive(Clone)]
 pub(super) struct ProfileActionContext {
@@ -63,8 +83,8 @@ pub(super) fn wire_autoconnect_switch(ac_sw: &gtk4::Switch, ctx: &ProfileActionC
         let hooks_done = ctx_ac.sync_hooks.clone();
         let ref_done = ctx_ac.refresh_profiles.clone();
         let uuid_run = ctx_ac.raw_uuid.clone();
-        let name_disp = ctx_ac.display_name.clone();
         let loc = ctx_ac.loc;
+        let name_disp = sanitize_display_name(&ctx_ac.display_name, loc);
 
         ctx_ac.coord.spawn_scoped(
             &ctx_ac.runtime,
@@ -96,7 +116,7 @@ pub(super) fn wire_autoconnect_switch(ac_sw: &gtk4::Switch, ctx: &ProfileActionC
                             sync_done.set(false);
                         }
                         coord_done.toast(&format_profile_error(
-                            &err.to_string(),
+                            &strip_word_joiner(&err.to_string()),
                             ProfileActionErrorKind::Autoconnect,
                             loc,
                         ));
@@ -134,8 +154,8 @@ pub(super) fn wire_toggle_button(
             let hooks_done = ctx_run.sync_hooks.clone();
             let ref_done = ctx_run.refresh_profiles.clone();
             let uuid_run = ctx_run.raw_uuid.clone();
-            let name_toast = ctx_run.display_name.clone();
             let loc = ctx_run.loc;
+            let name_toast = sanitize_display_name(&ctx_run.display_name, loc);
 
             ctx_run.coord.spawn_scoped(
                 &ctx_run.runtime,
@@ -155,7 +175,7 @@ pub(super) fn wire_toggle_button(
                         }
                         Err(err) => {
                             coord_done.toast(&format_profile_error(
-                                &err.to_string(),
+                                &strip_word_joiner(&err.to_string()),
                                 ProfileActionErrorKind::Toggle,
                                 loc,
                             ));
@@ -168,7 +188,8 @@ pub(super) fn wire_toggle_button(
             do_toggle();
         } else {
             let loc = ctx_tg.loc;
-            let heading = format_disconnect_heading(&ctx_tg.display_name, loc);
+            let safe_heading_name = sanitize_display_name(&ctx_tg.display_name, loc);
+            let heading = format_disconnect_heading(&safe_heading_name, loc);
             confirm_destructive(
                 Some(btn),
                 &heading,
@@ -193,7 +214,8 @@ pub(super) fn wire_delete_button(del_btn: &gtk4::Button, ctx: &ProfileActionCont
             return;
         }
         let loc = ctx_del.loc;
-        let heading = format_delete_heading(&ctx_del.display_name, loc);
+        let safe_heading_name = sanitize_display_name(&ctx_del.display_name, loc);
+        let heading = format_delete_heading(&safe_heading_name, loc);
         let body = tr(
             loc,
             "删除后将移除该配置的连接参数与已保存密钥，若需恢复须重新配对或配置。是否继续？",
@@ -215,7 +237,7 @@ pub(super) fn wire_delete_button(del_btn: &gtk4::Button, ctx: &ProfileActionCont
             let hooks_done = ctx_bg.sync_hooks.clone();
             let ref_done = ctx_bg.refresh_profiles.clone();
             let uuid_run = ctx_bg.raw_uuid.clone();
-            let name_disp = ctx_bg.display_name.clone();
+            let name_disp = sanitize_display_name(&ctx_bg.display_name, loc);
 
             ctx_bg.coord.spawn_scoped(
                 &ctx_bg.runtime,
@@ -234,7 +256,7 @@ pub(super) fn wire_delete_button(del_btn: &gtk4::Button, ctx: &ProfileActionCont
                         }
                         Err(err) => {
                             coord_done.toast(&format_profile_error(
-                                &err.to_string(),
+                                &strip_word_joiner(&err.to_string()),
                                 ProfileActionErrorKind::Delete,
                                 loc,
                             ));

@@ -6,6 +6,7 @@
 //!   [`trigger_refresh`], and re-export of [`build_users_biometrics_card`].
 //! - **Sibling layout**:
 //!   - `card`: card shell assembly, async snapshot refresh, and destroy cleanup.
+//!   - `sanitize`: canonical 17-char Bidi/BOM/ZWSP + control-char display sanitizers.
 //!   - `users_section`: local account list (`1000..65534`), group pills, and `wheel` guards.
 //!   - `fprintd_section`: `fprintd` enrollment summary, PAM switches, and toast formatters.
 //!   - `locale_section`: collapsible `LANG` / `KEYMAP` / `FONT` editor with Polkit save.
@@ -20,6 +21,7 @@
 mod card;
 mod fprintd_section;
 mod locale_section;
+mod sanitize;
 mod users_section;
 
 #[cfg(test)]

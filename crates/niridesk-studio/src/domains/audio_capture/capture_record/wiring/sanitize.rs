@@ -1,13 +1,16 @@
 //! Whitespace-first bounded Bidi/control sanitization and localized feedback formatters for
 //! Domain 4 `"capture-center"` wiring.
 //!
-//! - **Owns**: [`sanitize_error_text`], [`ERROR_TEXT_MAX_CHARS`], and pure localized error/status
-//!   message formatters shared by `screenshots`, `recorder`, and unit tests.
-//! - **Does NOT own**: Widget updates, IPC transport, or filesystem path truncation.
+//! - **Owns**: [`sanitize_error_text`], [`sanitize_path_display`], [`ERROR_TEXT_MAX_CHARS`],
+//!   [`PATH_TEXT_MAX_CHARS`], and pure localized error/status message formatters shared by
+//!   `screenshots`, `recorder`, and unit tests.
+//! - **Does NOT own**: Widget updates, IPC transport, or filesystem path mutations.
 //! - **Safety invariants**: Pure, side-effect-free, zero `unsafe`, zero panicking paths. Collapses
-//!   `\r`, `\n`, `\t`, and all Unicode whitespace **before** filtering `is_control()` so
-//!   line-breaking controls become word separators while Bidi spoofing marks, invisible format
-//!   characters, and remaining C0/C1 controls are stripped.
+//!   `\r`, `\n`, `\t`, and all Unicode whitespace **before** filtering `is_control()` in error text
+//!   so line-breaking controls become word separators while Bidi spoofing marks, invisible format
+//!   characters, and remaining C0/C1/DEL controls are stripped. [`sanitize_path_display`] preserves
+//!   literal spaces inside displayed file paths while mapping `\r`/`\n`/`\t` to spaces and stripping
+//!   the canonical 17 invisible/Bidi/BOM/ZWSP marks plus C0/C1/DEL controls.
 
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
@@ -15,6 +18,9 @@ use niridesk_sys::CaptureError;
 
 /// Maximum Unicode scalar values (including trailing `'…'`) allowed in sanitized error text.
 pub(super) const ERROR_TEXT_MAX_CHARS: usize = 200;
+
+/// Maximum Unicode scalar values (including trailing `'…'`) allowed in displayed capture paths.
+pub(super) const PATH_TEXT_MAX_CHARS: usize = 512;
 
 /// Returns `true` for Unicode Bidi overrides, isolates, directional marks, and invisible
 /// zero-width/BOM format characters that can spoof visual order in GTK labels or toasts.
@@ -85,6 +91,40 @@ pub(super) fn sanitize_error_text(raw: &str, max_chars: usize) -> String {
         out.pop();
     }
     out.push('…');
+    out
+}
+
+/// Sanitize an untrusted filesystem path strictly for GTK label/tooltip display while callers
+/// keep the raw `PathBuf` untouched for filesystem and launch operations.
+///
+/// Maps `\r`, `\n`, and `\t` to ASCII spaces, preserves literal spaces inside paths, strips the
+/// canonical 17 invisible/Bidi/BOM/ZWSP marks plus remaining C0/C1/DEL control chars, and bounds
+/// output length to [`PATH_TEXT_MAX_CHARS`] Unicode scalar values.
+pub(super) fn sanitize_path_display(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(PATH_TEXT_MAX_CHARS.saturating_mul(4)));
+    let mut count = 0_usize;
+    let mut truncated = false;
+
+    for ch in raw.chars() {
+        let mapped = if matches!(ch, '\r' | '\n' | '\t') {
+            ' '
+        } else if ch.is_control() || is_bidi_or_format_char(ch) {
+            continue;
+        } else {
+            ch
+        };
+        if count >= PATH_TEXT_MAX_CHARS {
+            truncated = true;
+            break;
+        }
+        out.push(mapped);
+        count += 1;
+    }
+
+    if truncated {
+        out.pop();
+        out.push('…');
+    }
     out
 }
 

@@ -8,10 +8,16 @@ use std::rc::{Rc, Weak};
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::CustomWindowRule;
+use niridesk_sys::{
+    CustomWindowRule, MAX_WINDOW_RULE_COLUMN_PROPORTION, MAX_WINDOW_RULE_OPACITY,
+    MIN_WINDOW_RULE_COLUMN_PROPORTION, MIN_WINDOW_RULE_OPACITY,
+};
 
 use super::actions::{wire_delete_button, wire_edit_button, wire_toggle_switch};
-use super::weak_editor::{WeakRuleEditorHandles, sanitize_rule_display_text};
+use super::weak_editor::{
+    WeakRuleEditorHandles, clamp_rule_ratio_f32, resolve_rule_display_title,
+    sanitize_rule_display_text,
+};
 use crate::domains::notifications_keybinds::set_flow_children_unfocusable;
 use crate::domains::notifications_keybinds::window_rules_ui::composer_ui::RebuildFn;
 use crate::domains::notifications_keybinds::window_rules_ui::templates_helpers::{
@@ -46,12 +52,8 @@ pub(super) fn build_rule_row(
     row.add_css_class("compact");
     row.set_hexpand(true);
 
-    let raw_title = if rule.name.trim().is_empty() {
-        rule.app_id_regex.as_str()
-    } else {
-        rule.name.trim()
-    };
-    let title_str = sanitize_rule_display_text(raw_title, MAX_RULE_TITLE_DISPLAY_CHARS);
+    let title_str =
+        resolve_rule_display_title(&rule.name, &rule.app_id_regex, MAX_RULE_TITLE_DISPLAY_CHARS);
 
     let sw = gtk4::Switch::new();
     sw.set_active(rule.enabled);
@@ -81,11 +83,12 @@ pub(super) fn build_rule_row(
     text_col.append(&t_lbl);
 
     let app_pat = sanitize_rule_display_text(&rule.app_id_regex, MAX_RULE_PATTERN_DISPLAY_CHARS);
-    let pat_str = match rule.title_regex.as_deref().map(str::trim) {
-        Some(t) if !t.is_empty() => {
-            let t_clean = sanitize_rule_display_text(t, MAX_RULE_PATTERN_DISPLAY_CHARS);
-            format!("{app_pat}  |  {t_clean}")
-        }
+    let pat_str = match rule
+        .title_regex
+        .as_deref()
+        .map(|t| sanitize_rule_display_text(t, MAX_RULE_PATTERN_DISPLAY_CHARS))
+    {
+        Some(t_clean) if !t_clean.is_empty() => format!("{app_pat}  |  {t_clean}"),
         _ => app_pat,
     };
     let p_lbl = gtk4::Label::new(Some(&pat_str));
@@ -140,16 +143,22 @@ pub(super) fn build_rule_row(
         );
     }
     if let Some(op) = rule.opacity {
-        add_badge(&format_opacity_badge(op, loc), None, false);
+        let safe_op = clamp_rule_ratio_f32(op, MIN_WINDOW_RULE_OPACITY, MAX_WINDOW_RULE_OPACITY);
+        add_badge(&format_opacity_badge(safe_op, loc), None, false);
     }
     if let Some(wp) = rule.default_column_width_proportion {
-        add_badge(&format_width_badge(wp, loc), None, false);
+        let safe_wp = clamp_rule_ratio_f32(
+            wp,
+            MIN_WINDOW_RULE_COLUMN_PROPORTION,
+            MAX_WINDOW_RULE_COLUMN_PROPORTION,
+        );
+        add_badge(&format_width_badge(safe_wp, loc), None, false);
     }
-    if let Some(ref ws) = rule.open_on_workspace
-        && !ws.trim().is_empty()
-    {
-        let ws_clean = sanitize_rule_display_text(ws.trim(), 48);
-        add_badge(&format_workspace_badge(&ws_clean, loc), None, true);
+    if let Some(ref ws) = rule.open_on_workspace {
+        let ws_clean = sanitize_rule_display_text(ws, 48);
+        if !ws_clean.is_empty() {
+            add_badge(&format_workspace_badge(&ws_clean, loc), None, true);
+        }
     }
     if badges_row.first_child().is_some() {
         set_flow_children_unfocusable(&badges_row);

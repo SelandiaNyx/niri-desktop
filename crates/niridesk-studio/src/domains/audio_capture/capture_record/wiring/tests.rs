@@ -11,9 +11,10 @@ use niridesk_sys::{CaptureError, RecordCodec, RecordTarget};
 
 use super::config_sync::{codec_to_index, index_to_codec, index_to_target, target_to_index};
 use super::sanitize::{
-    ERROR_TEXT_MAX_CHARS, format_compositor_screenshot_error, format_daemon_timeout_error,
-    format_open_folder_error_toast, format_recorder_error, format_recording_started_status,
-    format_region_capture_error, format_unexpected_daemon_reply, sanitize_error_text,
+    ERROR_TEXT_MAX_CHARS, PATH_TEXT_MAX_CHARS, format_compositor_screenshot_error,
+    format_daemon_timeout_error, format_open_folder_error_toast, format_recorder_error,
+    format_recording_started_status, format_region_capture_error, format_unexpected_daemon_reply,
+    sanitize_error_text, sanitize_path_display,
 };
 
 #[test]
@@ -98,6 +99,18 @@ fn static_and_status_copy_passes_single_language_checks() {
             Ok(())
         );
     }
+}
+
+#[test]
+fn sanitize_path_display_strips_bidi_controls_and_preserves_spaces() {
+    let hostile = "/home/user/My  Captures/\u{202E}clip\r\n\t\x07\x1b\x7f\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}.mp4";
+    let clean = sanitize_path_display(hostile);
+    assert_eq!(clean, "/home/user/My  Captures/clip   .mp4");
+
+    let long = format!("/tmp/{}.mp4", "a".repeat(PATH_TEXT_MAX_CHARS + 50));
+    let bounded = sanitize_path_display(&long);
+    assert!(bounded.ends_with('…'));
+    assert_eq!(bounded.chars().count(), PATH_TEXT_MAX_CHARS);
 }
 
 #[test]

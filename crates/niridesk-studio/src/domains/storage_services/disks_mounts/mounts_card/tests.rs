@@ -8,8 +8,9 @@ use niridesk_ipc::UiLocale;
 use niridesk_sys::DiskTelemetry;
 
 use super::grouping::{
-    count_unique_filesystems, format_hero_badge, format_mount_subtitle,
-    format_removable_display_name, group_mounts_by_device,
+    count_unique_filesystems, format_hero_badge, format_mount_subtitle, format_nvme_temp_pill,
+    format_removable_display_name, format_sensor_tooltip, group_mounts_by_device,
+    sanitize_display_text, sanitize_usage_percent,
 };
 
 fn disk(mount_point: &str, device: &str, fs_type: &str) -> DiskTelemetry {
@@ -186,6 +187,10 @@ fn mounts_card_copy_passes_single_language_audit() {
                 "Mount this removable drive for file access",
             ),
             tr(loc, "已安全卸载移动设备。", "Device ejected safely."),
+            tr(loc, "未命名挂载点", "Unnamed mount"),
+            tr(loc, "未知移动设备", "Unknown removable drive"),
+            tr(loc, "已挂载移动设备。", "Removable drive mounted."),
+            tr(loc, "移动设备操作失败。", "Removable drive action failed."),
             tr(
                 loc,
                 "请确认没有正在进行的文件拷贝或打开的文件，卸载后即可安全拔出设备。是否继续？",
@@ -199,4 +204,72 @@ fn mounts_card_copy_passes_single_language_audit() {
             );
         }
     }
+}
+
+#[test]
+fn sanitize_display_text_strips_all_17_bidi_and_controls_after_whitespace() {
+    let all_17 = "\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\
+                  \u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2060}\
+                  \u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}";
+    assert_eq!(
+        sanitize_display_text(&format!("{all_17}\r\n\t\x00\x07\x1b\x7f"), 64),
+        ""
+    );
+    assert_eq!(
+        sanitize_display_text("  /mnt/a\t\n\u{202E}\u{2060}\x1b\x00b\r\n\u{FEFF}  ", 64),
+        "/mnt/a b"
+    );
+    assert_eq!(sanitize_display_text("alpha beta", 7), "alpha…");
+    assert_eq!(sanitize_display_text("abcdef", 4), "abc…");
+    assert_eq!(sanitize_display_text("abcdef", 1), "…");
+    assert_eq!(sanitize_display_text("abcdef", 0), "");
+    assert_eq!(sanitize_display_text("你好世界", 3), "你好…");
+}
+
+#[test]
+fn non_finite_floats_are_clamped_and_formatted_safely() {
+    assert_eq!(sanitize_usage_percent(f32::NAN), 0.0);
+    assert_eq!(sanitize_usage_percent(f32::INFINITY), 0.0);
+    assert_eq!(sanitize_usage_percent(f32::NEG_INFINITY), 0.0);
+    assert_eq!(sanitize_usage_percent(-5.0), 0.0);
+    assert_eq!(sanitize_usage_percent(-0.0).to_bits(), 0.0_f32.to_bits());
+    assert_eq!(sanitize_usage_percent(142.5), 100.0);
+    assert_eq!(sanitize_usage_percent(67.5), 67.5);
+
+    assert_eq!(format_nvme_temp_pill(f32::NAN), "NVMe --°C");
+    assert_eq!(format_nvme_temp_pill(f32::INFINITY), "NVMe --°C");
+    assert_eq!(format_nvme_temp_pill(f32::NEG_INFINITY), "NVMe --°C");
+    assert_eq!(format_nvme_temp_pill(-0.0), "NVMe 0°C");
+    assert_eq!(format_nvme_temp_pill(42.4), "NVMe 42°C");
+}
+
+#[test]
+fn formatters_sanitize_hostile_device_label_sensor_and_badge_text() {
+    let hostile = disk("/mnt/x", "\u{202E}/dev/nvme0n1p2\x07", "btrfs\u{2060}\n\x1b");
+    assert_eq!(
+        format_mount_subtitle(&hostile, 1, UiLocale::EnUs).as_deref(),
+        Some("btrfs · nvme0n1p2")
+    );
+    assert_eq!(
+        format_removable_display_name("\u{202E}\t\x00", "/dev/sdb1\u{2066}\x1b"),
+        "/dev/sdb1"
+    );
+    assert_eq!(
+        format_removable_display_name("My\nUSB\u{FEFF}", "/dev/sdb1\u{2060}"),
+        "My USB (/dev/sdb1)"
+    );
+    assert_eq!(
+        format_sensor_tooltip("nvme\u{202E}", "Composite\n\x07"),
+        Some("nvme · Composite".to_string())
+    );
+    assert_eq!(format_sensor_tooltip("\u{202E}", " \t\x00"), None);
+    let mounts = vec![disk("/", "/dev/nvme0n1p2", "btrfs")];
+    assert_eq!(
+        format_hero_badge("1 Disks · \u{202E}\x07\n", &mounts, UiLocale::EnUs),
+        "1 Disks"
+    );
+    assert_eq!(
+        format_hero_badge("1 Disks · \u{202E}12\tUnits\x07", &mounts, UiLocale::EnUs),
+        "1 Disks · 12 Units"
+    );
 }

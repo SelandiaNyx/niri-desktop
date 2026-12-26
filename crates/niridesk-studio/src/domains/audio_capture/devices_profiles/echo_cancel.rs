@@ -1,10 +1,14 @@
 //! Domain 4 Card 3 (`"audio-echo-cancel"`): PipeWire built-in WebRTC echo cancellation /
 //! noise suppression drop-in manager and read-only `EasyEffects` compatibility detection.
 //!
-//! - **Owns**: `format_echo_cancel_badge`, `format_easyeffects_badge`, and
-//!   `build_echo_cancel_card`.
+//! - **Owns**: `format_echo_cancel_badge`, `format_easyeffects_badge`, `sanitize_canonical_text`,
+//!   and `build_echo_cancel_card`.
 //! - **Does NOT own**: Device routing (`routing_card`) or card profile/codec switching
 //!   (`card_profiles`).
+//! - **Safety & lifecycle**: Every signal/async closure captures `glib::WeakRef` handles so no
+//!   strong widget reference cycle retains the card; displayed paths and error toasts pass through
+//!   [`sanitize_canonical_text`] (canonical 17-char invisible/Bidi/BOM/ZWSP + C0/C1/DEL stripping)
+//!   while the raw path is kept exclusively for clipboard copy.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -24,6 +28,56 @@ use crate::domains::{
 };
 use crate::runtime::StudioRuntime;
 
+const PATH_DISPLAY_MAX_CHARS: usize = 512;
+const ERROR_DISPLAY_MAX_CHARS: usize = 200;
+
+/// Sanitize untrusted display text using the canonical 17-char invisible/Bidi/BOM/ZWSP set plus
+/// C0/C1/DEL controls, collapsing whitespace before `is_control()` and capping length with `'…'`.
+pub(super) fn sanitize_canonical_text(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
+    let (mut len, mut prev_ws, mut cut) = (0_usize, true, false);
+    for c in raw.chars() {
+        if matches!(c, '\r' | '\n' | '\t') || (!c.is_control() && c.is_whitespace()) {
+            prev_ws = true;
+            continue;
+        }
+        if c.is_control()
+            || matches!(
+                c,
+                '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+            )
+        {
+            continue;
+        }
+        let sp = prev_ws && !out.is_empty();
+        if len.saturating_add(usize::from(sp) + 1) > max_chars {
+            cut = true;
+            break;
+        }
+        if sp {
+            out.push(' ');
+            len += 1;
+        }
+        out.push(c);
+        len += 1;
+        prev_ws = false;
+    }
+    if cut {
+        while len >= max_chars && out.pop().is_some() {
+            len -= 1;
+        }
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        out.push('…');
+    }
+    out
+}
+
 pub(in crate::domains::audio_capture) fn format_echo_cancel_badge(
     st: &EchoCancelStatus,
     loc: UiLocale,
@@ -33,10 +87,7 @@ pub(in crate::domains::audio_capture) fn format_echo_cancel_badge(
     } else if st.conf_installed && st.runtime_node_active {
         (BadgeKind::Ok, tr(loc, "已启用 · 运行中", "Active"))
     } else if st.conf_installed {
-        (
-            BadgeKind::Accent,
-            tr(loc, "已配置 · 待重载", "Configured · Reload Pending"),
-        )
+        (BadgeKind::Accent, tr(loc, "已配置 · 待重载", "Configured · Reload Pending"))
     } else {
         (BadgeKind::Neutral, tr(loc, "未启用", "Disabled"))
     }
@@ -49,15 +100,9 @@ pub(in crate::domains::audio_capture) fn format_easyeffects_badge(
     if ee.running {
         (BadgeKind::Ok, tr(loc, "EasyEffects 运行中", "EasyEffects Running"))
     } else if ee.installed {
-        (
-            BadgeKind::Neutral,
-            tr(loc, "EasyEffects 已安装", "EasyEffects Installed"),
-        )
+        (BadgeKind::Neutral, tr(loc, "EasyEffects 已安装", "EasyEffects Installed"))
     } else {
-        (
-            BadgeKind::Neutral,
-            tr(loc, "未安装 EasyEffects", "EasyEffects Not Installed"),
-        )
+        (BadgeKind::Neutral, tr(loc, "未安装 EasyEffects", "EasyEffects Not Installed"))
     }
 }
 
@@ -115,26 +160,14 @@ pub(in crate::domains::audio_capture) fn build_echo_cancel_card(
         set_pointer(&chk);
         chk
     };
-    let chk_ns = make_opt_check(
-        "背景噪声抑制 (消除风扇与键盘底噪)",
-        "Background Noise Suppression",
-        true,
-    );
+    let chk_ns = make_opt_check("背景噪声抑制 (消除风扇与键盘底噪)", "Background Noise Suppression", true);
     let chk_monitor = make_opt_check(
         "监听主输出防回声 (不额外增加虚拟扬声器)",
         "Monitor Default Output (Avoid Duplicate Sink)",
         true,
     );
-    let chk_agc = make_opt_check(
-        "自动麦克风增益均衡",
-        "Automatic Gain Control",
-        true,
-    );
-    let chk_hpf_vad = make_opt_check(
-        "高通低频滤波与人声活动检测",
-        "High-Pass Filter & Voice Detection",
-        true,
-    );
+    let chk_agc = make_opt_check("自动麦克风增益均衡", "Automatic Gain Control", true);
+    let chk_hpf_vad = make_opt_check("高通低频滤波与人声活动检测", "High-Pass Filter & Voice Detection", true);
 
     let checks_grid = gtk4::FlowBox::builder()
         .selection_mode(gtk4::SelectionMode::None)
@@ -159,7 +192,7 @@ pub(in crate::domains::audio_capture) fn build_echo_cancel_card(
     let conf_path_lbl = gtk4::Label::new(Some(&format!(
         "{} {}",
         tr(loc, "独立配置文件：", "Drop-in path:"),
-        conf_path_text.borrow()
+        sanitize_canonical_text(&conf_path_text.borrow(), PATH_DISPLAY_MAX_CHARS)
     )));
     conf_path_lbl.add_css_class("nd-caption");
     conf_path_lbl.add_css_class("nd-tabular");
@@ -222,29 +255,27 @@ pub(in crate::domains::audio_capture) fn build_echo_cancel_card(
     ee_row.trailing.append(&ee_badge);
     ee_list.append(&ee_row.root);
     body.append(&ee_list);
-    let ee_desc = ee_row
-        .subtitle
-        .clone()
-        .unwrap_or_else(|| gtk4::Label::new(None));
+    let ee_desc_weak = ee_row.subtitle.as_ref().map(|l| l.downgrade());
 
     let suppress_sw = Rc::new(Cell::new(false));
     let render_status = {
-        let sb = status_badge.clone();
-        let sw = main_switch.clone();
+        let (sb_w, sw_w) = (status_badge.downgrade(), main_switch.downgrade());
         let sup = Rc::clone(&suppress_sw);
-        let ns_w = chk_ns.clone();
-        let mon_w = chk_monitor.clone();
-        let agc_w = chk_agc.clone();
-        let hv_w = chk_hpf_vad.clone();
-        let grid_w = checks_grid;
-        let app_btn = apply_btn.clone();
-        let eb = ee_badge.clone();
-        let ed = ee_desc;
-        let path_w = conf_path_lbl;
+        let (ns_weak, mon_weak) = (chk_ns.downgrade(), chk_monitor.downgrade());
+        let (agc_weak, hv_weak) = (chk_agc.downgrade(), chk_hpf_vad.downgrade());
+        let (grid_weak, app_weak) = (checks_grid.downgrade(), apply_btn.downgrade());
+        let (eb_w, ed_w) = (ee_badge.downgrade(), ee_desc_weak);
+        let path_weak = conf_path_lbl.downgrade();
         let path_txt = Rc::clone(&conf_path_text);
         let ro_mode = runtime.read_only_mode;
 
         Rc::new(move |st: &EchoCancelStatus| {
+            let (Some(sb), Some(sw), Some(ns_w), Some(mon_w), Some(agc_w)) = (
+                sb_w.upgrade(), sw_w.upgrade(), ns_weak.upgrade(), mon_weak.upgrade(), agc_weak.upgrade(),
+            ) else { return; };
+            let (Some(hv_w), Some(grid_w), Some(app_btn), Some(eb), Some(path_w)) = (
+                hv_weak.upgrade(), grid_weak.upgrade(), app_weak.upgrade(), eb_w.upgrade(), path_weak.upgrade(),
+            ) else { return; };
             sup.set(true);
             sw.set_active(st.conf_installed);
             ns_w.set_active(st.options.noise_suppression);
@@ -273,13 +304,11 @@ pub(in crate::domains::audio_capture) fn build_echo_cancel_card(
             let (kind, b_txt) = format_echo_cancel_badge(st, loc);
             set_badge_state(&sb, kind, b_txt);
             app_btn.set_sensitive(controls_ok && st.conf_installed);
-            *path_txt.borrow_mut() = st.conf_path.display().to_string();
-            path_w.set_text(&format!(
-                "{} {}",
-                tr(loc, "独立配置文件：", "Drop-in path:"),
-                st.conf_path.display()
-            ));
-            path_w.set_tooltip_text(Some(&st.conf_path.display().to_string()));
+            let raw_path = st.conf_path.display().to_string();
+            let safe_path = sanitize_canonical_text(&raw_path, PATH_DISPLAY_MAX_CHARS);
+            *path_txt.borrow_mut() = raw_path;
+            path_w.set_text(&format!("{} {safe_path}", tr(loc, "独立配置文件：", "Drop-in path:")));
+            path_w.set_tooltip_text(Some(&safe_path));
 
             let (ee_kind, ee_txt) = format_easyeffects_badge(&st.easyeffects, loc);
             set_badge_state(&eb, ee_kind, ee_txt);
@@ -302,8 +331,10 @@ pub(in crate::domains::audio_capture) fn build_echo_cancel_card(
                     "EasyEffects is not installed; PipeWire's built-in WebRTC engine handles noise suppression directly.",
                 )
             };
-            ed.set_text(ee_msg);
-            ed.set_tooltip_text(Some(ee_msg));
+            if let Some(ed) = ed_w.as_ref().and_then(glib::WeakRef::upgrade) {
+                ed.set_text(ee_msg);
+                ed.set_tooltip_text(Some(ee_msg));
+            }
         })
     };
 
@@ -319,16 +350,17 @@ pub(in crate::domains::audio_capture) fn build_echo_cancel_card(
     }
 
     let collect_opts = {
-        let ns_w = chk_ns;
-        let mon_w = chk_monitor;
-        let agc_w = chk_agc;
-        let hv_w = chk_hpf_vad;
-        Rc::new(move || EchoCancelOptions {
-            noise_suppression: ns_w.is_active(),
-            gain_control: agc_w.is_active(),
-            high_pass_filter: hv_w.is_active(),
-            voice_detection: hv_w.is_active(),
-            monitor_mode: mon_w.is_active(),
+        let (ns_w, mon_w) = (chk_ns.downgrade(), chk_monitor.downgrade());
+        let (agc_w, hv_w) = (chk_agc.downgrade(), chk_hpf_vad.downgrade());
+        Rc::new(move || {
+            let hv_on = hv_w.upgrade()?.is_active();
+            Some(EchoCancelOptions {
+                noise_suppression: ns_w.upgrade()?.is_active(),
+                gain_control: agc_w.upgrade()?.is_active(),
+                high_pass_filter: hv_on,
+                voice_detection: hv_on,
+                monitor_mode: mon_w.upgrade()?.is_active(),
+            })
         })
     };
 
@@ -337,17 +369,22 @@ pub(in crate::domains::audio_capture) fn build_echo_cancel_card(
         let coord_c = coord.clone();
         let shared_c = shared.clone();
         let render_fn = Rc::clone(&render_status);
-        let sw_w = main_switch.clone();
-        let app_w = apply_btn.clone();
+        let (sw_w, app_w) = (main_switch.downgrade(), apply_btn.downgrade());
         let opts_fn = Rc::clone(&collect_opts);
 
         Rc::new(move |enable: bool| {
             if rt.read_only_mode {
                 return;
             }
-            sw_w.set_sensitive(false);
-            app_w.set_sensitive(false);
-            let opts = opts_fn();
+            let Some(opts) = opts_fn() else {
+                return;
+            };
+            if let Some(sw) = sw_w.upgrade() {
+                sw.set_sensitive(false);
+            }
+            if let Some(app) = app_w.upgrade() {
+                app.set_sensitive(false);
+            }
             let render_done = Rc::clone(&render_fn);
             let cd = coord_c.clone();
             let sh = shared_c.clone();
@@ -370,41 +407,39 @@ pub(in crate::domains::audio_capture) fn build_echo_cancel_card(
                     }
                     match res {
                         Ok(outcome) => {
-                            let msg = if outcome.enabled {
-                                if outcome.service_restarted {
-                                    tr(
-                                        loc,
-                                        "已启用 PipeWire 降噪与回声消除并重载服务。",
-                                        "Enabled PipeWire noise suppression and reloaded pipewire.service.",
-                                    )
-                                } else {
-                                    tr(
-                                        loc,
-                                        "已保存 PipeWire 降噪配置；未检测到 systemd 用户会话，重新登录或重启 PipeWire 后生效。",
-                                        "Saved PipeWire echo-cancel drop-in; systemd user session unavailable, restart PipeWire to apply.",
-                                    )
-                                }
-                            } else if outcome.service_restarted {
-                                tr(
+                            let msg = match (outcome.enabled, outcome.service_restarted) {
+                                (true, true) => tr(
+                                    loc,
+                                    "已启用 PipeWire 降噪与回声消除并重载服务。",
+                                    "Enabled PipeWire noise suppression and reloaded pipewire.service.",
+                                ),
+                                (true, false) => tr(
+                                    loc,
+                                    "已保存 PipeWire 降噪配置；未检测到 systemd 用户会话，重新登录或重启 PipeWire 后生效。",
+                                    "Saved PipeWire echo-cancel drop-in; systemd user session unavailable, restart PipeWire to apply.",
+                                ),
+                                (false, true) => tr(
                                     loc,
                                     "已关闭 PipeWire 降噪与回声消除并重载服务。",
                                     "Disabled PipeWire echo-cancel drop-in and reloaded pipewire.service.",
-                                )
-                            } else {
-                                tr(
+                                ),
+                                (false, false) => tr(
                                     loc,
                                     "已移除 PipeWire 降噪配置文件。",
                                     "Removed PipeWire echo-cancel drop-in configuration.",
-                                )
+                                ),
                             };
                             cd.toast(msg);
                         }
                         Err(err) => {
                             // Keep `render_done(&st)` authoritative so switch/apply states reflect
                             // actual disk state even on partial failures.
-                            cd.toast(&match loc {
-                                UiLocale::ZhCn => format!("更新降噪配置失败：{err}"),
-                                UiLocale::EnUs => format!("Failed updating echo-cancel config: {err}"),
+                            let safe_err = sanitize_canonical_text(&err, ERROR_DISPLAY_MAX_CHARS);
+                            cd.toast(&match (loc, safe_err.is_empty()) {
+                                (UiLocale::ZhCn, true) => "更新降噪配置失败：未知错误".to_string(),
+                                (UiLocale::ZhCn, false) => format!("更新降噪配置失败：{safe_err}"),
+                                (UiLocale::EnUs, true) => "Failed updating echo-cancel config: unknown error".to_string(),
+                                (UiLocale::EnUs, false) => format!("Failed updating echo-cancel config: {safe_err}"),
                             });
                         }
                     }
@@ -441,10 +476,10 @@ pub(in crate::domains::audio_capture) fn build_echo_cancel_card(
     }
 
     {
-        let sw_w = main_switch;
+        let sw_w = main_switch.downgrade();
         let apply_fn = Rc::clone(&run_apply);
         apply_btn.connect_clicked(move |_| {
-            if sw_w.is_active() {
+            if sw_w.upgrade().is_some_and(|sw| sw.is_active()) {
                 apply_fn(true);
             }
         });

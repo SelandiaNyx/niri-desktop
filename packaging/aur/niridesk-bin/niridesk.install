@@ -9,7 +9,9 @@ post_install() {
     2. Enable user session target inside Niri:
        systemctl --user daemon-reload
        systemctl --user add-wants niri.service niridesk-niri.target
-    3. Optional: install 'ddcutil' for external monitor DDC/CI brightness control.
+    3. Optional: install 'ddcutil' for external monitor DDC/CI brightness control,
+       'ffmpeg' for screen recording and video wallpaper thumbnails, and 'tesseract'
+       for offline OCR.
 EOF
 }
 

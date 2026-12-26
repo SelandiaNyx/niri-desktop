@@ -31,12 +31,21 @@ pub(in crate::domains::appearance) fn format_contrast_shield_badge(
     format_contrast_shield_badge_from_report(&compute_contrast_shield(&cfg.resolved), cfg.locale)
 }
 
+/// Clamp contrast telemetry metrics into a finite non-negative range before display or integer cast.
+fn clamp_metric_non_neg(val: f64, max: f64) -> f64 {
+    if val.is_finite() {
+        val.clamp(0.0, max)
+    } else {
+        0.0
+    }
+}
+
 pub(super) fn format_contrast_shield_badge_from_report(
     report: &ContrastShieldReport,
     locale: UiLocale,
 ) -> String {
-    let wcag = report.surface_card.wcag_ratio;
-    let lc = report.surface_card.apca_abs_lc.round() as u32;
+    let wcag = clamp_metric_non_neg(report.surface_card.wcag_ratio, 21.0);
+    let lc = clamp_metric_non_neg(report.surface_card.apca_abs_lc, 120.0).round() as u32;
     let tier = if report.all_pass_aaa {
         "WCAG AAA"
     } else if report.all_pass_aa {
@@ -56,8 +65,10 @@ pub(super) fn format_tier_metric_text(
     apca_lc: f64,
     passes_aaa: bool,
 ) -> String {
+    let safe_wcag = clamp_metric_non_neg(wcag, 21.0);
+    let safe_lc = clamp_metric_non_neg(apca_lc, 120.0).round() as u32;
     let mark = if passes_aaa { "AAA" } else { "AA" };
-    format!("{label} {mark} {wcag:.1}:1 · Lc {}", apca_lc.round() as u32)
+    format!("{label} {mark} {safe_wcag:.1}:1 · Lc {safe_lc}")
 }
 
 pub(super) fn normalized_five_seeds(seeds: &[String]) -> [Rgb; 5] {
