@@ -14,11 +14,13 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use gtk4::prelude::*;
+use niridesk_design::tr;
 use niridesk_ipc::{PerfMode, UiLocale};
 use niridesk_sys::{WirelessBatteryDevice, WirelessChargingState};
 
 use super::super::layout_reflow::RailCellDims;
 use super::super::set_accessible_tooltip;
+use crate::surfaces::mpris_shared::sanitize_mpris_text;
 use crate::surfaces::quick_deck::focus_timer::FocusTimerRailBadge;
 use crate::surfaces::resolve_first_available_icon;
 
@@ -56,7 +58,7 @@ pub(in crate::surfaces::rail) fn resolve_volume_scroll_step(
     current_percent: u16,
     overamp_enabled: bool,
 ) -> Option<(u16, i16)> {
-    if dy.abs() < 0.05 {
+    if !dy.is_finite() || dy.abs() < 0.05 {
         return None;
     }
     // Negative `dy` (scroll up) increases volume; multi-notch flicks are capped to `±4` notches
@@ -88,7 +90,7 @@ pub(in crate::surfaces::rail) fn resolve_brightness_scroll_step(
     current_percent: u8,
     available: bool,
 ) -> Option<(u8, i16)> {
-    if !available || dy.abs() < 0.05 {
+    if !available || !dy.is_finite() || dy.abs() < 0.05 {
         return None;
     }
     let steps = if dy.abs() >= 1.0 {
@@ -281,32 +283,37 @@ pub(super) fn apply_focus_timer_badge_widgets(
 }
 
 fn format_wireless_device_tooltip_line(dev: &WirelessBatteryDevice, loc: UiLocale) -> String {
+    let clean_name = sanitize_mpris_text(&dev.name, 64);
+    let name = if clean_name.is_empty() {
+        tr(loc, "无线外设", "Wireless Device")
+    } else {
+        &clean_name
+    };
     match dev.percent {
         Some(pct) => match dev.charging_state {
             WirelessChargingState::Charging => match loc {
-                UiLocale::ZhCn => format!("{} · {pct}%（充电中）", dev.name),
-                UiLocale::EnUs => format!("{} · {pct}% (Charging)", dev.name),
+                UiLocale::ZhCn => format!("{name} · {pct}%（充电中）"),
+                UiLocale::EnUs => format!("{name} · {pct}% (Charging)"),
             },
             WirelessChargingState::Full => match loc {
-                UiLocale::ZhCn => format!("{} · {pct}%（已充满）", dev.name),
-                UiLocale::EnUs => format!("{} · {pct}% (Full)", dev.name),
+                UiLocale::ZhCn => format!("{name} · {pct}%（已充满）"),
+                UiLocale::EnUs => format!("{name} · {pct}% (Full)"),
             },
             WirelessChargingState::Discharging
             | WirelessChargingState::NotCharging
-            | WirelessChargingState::Unknown => format!("{} · {pct}%", dev.name),
+            | WirelessChargingState::Unknown => format!("{name} · {pct}%"),
         },
         None if dev.needs_udev_permission => match loc {
             UiLocale::ZhCn => {
-                format!("{} · 需要外设读取权限（右键前往一键授权）", dev.name)
+                format!("{name} · 需要外设读取权限（右键前往一键授权）")
             }
             UiLocale::EnUs => format!(
-                "{} · Needs peripheral permission (Right-click to fix)",
-                dev.name
+                "{name} · Needs peripheral permission (Right-click to fix)"
             ),
         },
         None => match loc {
-            UiLocale::ZhCn => format!("{} · 电量暂不可用", dev.name),
-            UiLocale::EnUs => format!("{} · Battery unavailable", dev.name),
+            UiLocale::ZhCn => format!("{name} · 电量暂不可用"),
+            UiLocale::EnUs => format!("{name} · Battery unavailable"),
         },
     }
 }

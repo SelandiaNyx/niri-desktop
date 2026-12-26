@@ -31,6 +31,7 @@ use crate::polkit::{PkexecError, run_command_output_bounded_async};
 use crate::system_ops::{SystemOpsError, command_in_path};
 
 use super::proc_input::{MAX_TEXT_FILE_BYTES, SUBPROCESS_TIMEOUT, read_bounded_utf8};
+use super::strip_bidi_and_control_capped;
 
 const PROC_ROOT_PATH: &str = "/proc";
 const FCITX5_RESTART_TIMEOUT: Duration = Duration::from_secs(4);
@@ -141,28 +142,33 @@ pub fn parse_fcitx5_profile(raw: &str) -> Fcitx5ProfileSummary {
         match &section {
             Section::None => {}
             Section::GroupOrder => {
-                if !val.is_empty() {
-                    group_order.insert(parse_ordered_index(key), val.to_string());
+                let clean = strip_bidi_and_control_capped(val, 160);
+                if !clean.is_empty() {
+                    group_order.insert(parse_ordered_index(key), clean);
                 }
             }
             Section::Group(g_key) => {
                 let entry = raw_groups.entry(g_key.clone()).or_default();
-                match key {
-                    "Name" if !val.is_empty() => entry.name = Some(val.to_string()),
-                    "Default Layout" if !val.is_empty() => {
-                        entry.default_layout = Some(val.to_string());
+                let clean = strip_bidi_and_control_capped(val, 160);
+                if !clean.is_empty() {
+                    match key {
+                        "Name" => entry.name = Some(clean),
+                        "Default Layout" => entry.default_layout = Some(clean),
+                        "DefaultIM" => entry.default_im = Some(clean),
+                        _ => {}
                     }
-                    "DefaultIM" if !val.is_empty() => entry.default_im = Some(val.to_string()),
-                    _ => {}
                 }
             }
             Section::GroupItem(g_key, i_key) => {
                 let g_entry = raw_groups.entry(g_key.clone()).or_default();
                 let item_entry = g_entry.items.entry(i_key.clone()).or_insert((None, None));
-                match key {
-                    "Name" if !val.is_empty() => item_entry.0 = Some(val.to_string()),
-                    "Layout" if !val.is_empty() => item_entry.1 = Some(val.to_string()),
-                    _ => {}
+                let clean = strip_bidi_and_control_capped(val, 160);
+                if !clean.is_empty() {
+                    match key {
+                        "Name" => item_entry.0 = Some(clean),
+                        "Layout" => item_entry.1 = Some(clean),
+                        _ => {}
+                    }
                 }
             }
         }
@@ -284,7 +290,7 @@ pub fn resolve_fcitx5_configtool_binary() -> Option<&'static str> {
 fn non_empty_env_var(name: &str) -> Option<String> {
     env::var(name)
         .ok()
-        .map(|s| s.trim().to_string())
+        .map(|s| strip_bidi_and_control_capped(&s, 256))
         .filter(|s| !s.is_empty())
 }
 
@@ -330,10 +336,11 @@ pub fn open_fcitx5_config() -> Result<(), SystemOpsError> {
     };
     let mut cmd = sanitized_std_command(bin, SessionEnvScope::WaylandSession)?;
     cmd.stdout(Stdio::null()).stderr(Stdio::null());
-    // SAFETY: `pre_exec` runs in the forked child before `exec` and invokes only async-signal-safe `libc::setsid()`.
+    // SAFETY: `pre_exec` runs post-fork pre-exec in the child and calls only async-signal-safe
+    // `libc::setsid()` with zero heap allocation, zero locks, and zero panics.
     unsafe {
         cmd.pre_exec(|| {
-            libc::setsid();
+            let _ = libc::setsid();
             Ok(())
         });
     }
@@ -424,10 +431,11 @@ pub async fn restart_fcitx5() -> Result<Option<u32>, SystemOpsError> {
         // Forward validated Wayland/D-Bus session env via `cmd_env` for the GUI IME daemon.
         let mut cmd = sanitized_tokio_command("fcitx5", SessionEnvScope::WaylandSession)?;
         cmd.args(["-d", "-r"]);
-        // SAFETY: `pre_exec` runs post-fork pre-exec and calls only async-signal-safe `libc::setsid()`.
+        // SAFETY: `pre_exec` runs post-fork pre-exec in the child and calls only async-signal-safe
+        // `libc::setsid()` with zero heap allocation, zero locks, and zero panics.
         unsafe {
             cmd.pre_exec(|| {
-                libc::setsid();
+                let _ = libc::setsid();
                 Ok(())
             });
         }

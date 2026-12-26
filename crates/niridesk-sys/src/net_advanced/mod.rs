@@ -36,6 +36,29 @@ pub(super) const WG_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 pub(super) const PROXY_ALLOWED_SCHEMES: &[&str] =
     &["http", "https", "socks4", "socks4a", "socks5", "socks5h"];
 
+/// Match the canonical 17 invisible Unicode Bidi/ZWSP/BOM format characters.
+pub(super) const fn is_bidi_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Reject empty, slash-bearing, whitespace, or control-character interface names.
+pub(super) fn is_valid_wg_iface(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 15
+        && !name.starts_with('-')
+        && !name
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '/' || is_bidi_format_char(c))
+}
+
 pub use hosts::{
     CustomHostEntry, HostsEntriesSnapshot, apply_etc_hosts_entries_via_polkit,
     build_hosts_polkit_args, count_external_hosts_entries, parse_hostnames_input,

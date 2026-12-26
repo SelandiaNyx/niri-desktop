@@ -23,14 +23,15 @@ use super::super::user_env_dropin::{
 };
 use super::super::{
     BUNDLE_FORMAT_VERSION, BUNDLE_MANIFEST_FILENAME, MAX_BUNDLE_ENTRIES,
-    MAX_BUNDLE_SINGLE_FILE_BYTES,
+    MAX_BUNDLE_SINGLE_FILE_BYTES, MAX_USER_ENV_VARS,
 };
 use super::tar_guard::{extract_archive_pure_rust, verify_extracted_tree_recursive};
 use crate::db::sha256_hex;
+use crate::fs_safe::atomic_write_bytes_strict;
 use crate::niri::validate_niri_config;
 use crate::system_ops::{
-    SystemOpsError, TempStageDir, atomic_write_file, command_in_path, copy_kdl_tree,
-    create_config_backup_bytes, create_unique_stage_dir,
+    SystemOpsError, TempStageDir, command_in_path, copy_kdl_tree, create_config_backup_bytes,
+    create_unique_stage_dir,
 };
 
 async fn inspect_and_extract_bundle_staged(
@@ -74,10 +75,11 @@ async fn inspect_and_extract_bundle_staged(
                 )));
             }
 
-            let mut digest_map: HashMap<&str, &str> = HashMap::with_capacity(manifest.files.len());
+            let mut digest_map: HashMap<&str, (&str, u64)> =
+                HashMap::with_capacity(manifest.files.len());
             for f in &manifest.files {
                 if digest_map
-                    .insert(f.archive_path.as_str(), f.sha256.as_str())
+                    .insert(f.archive_path.as_str(), (f.sha256.as_str(), f.byte_len))
                     .is_some()
                 {
                     return Err(SystemOpsError::Validation(format!(
@@ -102,12 +104,17 @@ async fn inspect_and_extract_bundle_staged(
                     MAX_BUNDLE_SINGLE_FILE_BYTES as usize,
                     true,
                 )?;
-                let Some(&expected_sha) = digest_map.get(rel.as_str()) else {
+                let Some(&(expected_sha, expected_len)) = digest_map.get(rel.as_str()) else {
                     return Err(SystemOpsError::Validation(format!(
                         "archive member '{rel}' is missing from manifest.files"
                     )));
                 };
                 seen_manifest_paths.insert(rel.as_str());
+                if bytes.len() as u64 != expected_len {
+                    return Err(SystemOpsError::Validation(format!(
+                        "byte length mismatch for '{rel}' in portable bundle"
+                    )));
+                }
                 if sha256_hex(&bytes) != expected_sha {
                     return Err(SystemOpsError::Validation(format!(
                         "SHA-256 checksum mismatch for '{rel}' in portable bundle"
@@ -133,6 +140,7 @@ async fn inspect_and_extract_bundle_staged(
                             "61-niridesk-user-env.conf must be valid UTF-8".into(),
                         )
                     })?;
+                    let mut seen_env_keys = HashSet::new();
                     for line in text.lines() {
                         let t = line.trim();
                         if t.is_empty() || t.starts_with('#') {
@@ -143,7 +151,17 @@ async fn inspect_and_extract_bundle_staged(
                                 "invalid assignment in 61-niridesk-user-env.conf".into(),
                             )
                         })?;
-                        validate_posix_env_key(k)?;
+                        let key = validate_posix_env_key(k)?;
+                        if !seen_env_keys.insert(key) {
+                            return Err(SystemOpsError::Validation(
+                                "duplicate key in 61-niridesk-user-env.conf".into(),
+                            ));
+                        }
+                        if seen_env_keys.len() > MAX_USER_ENV_VARS {
+                            return Err(SystemOpsError::Validation(format!(
+                                "61-niridesk-user-env.conf exceeds {MAX_USER_ENV_VARS} variables"
+                            )));
+                        }
                         validate_env_value(&unquote_systemd_env_value(v))?;
                     }
                 }
@@ -195,7 +213,7 @@ pub async fn preview_portable_bundle_in(
         let category = is_portable_bundle_allowlisted(&rel);
         let will_overwrite = roots
             .resolve_target_path(&rel)
-            .is_some_and(|(dst, _)| dst.exists());
+            .is_some_and(|(dst, _)| fs::symlink_metadata(&dst).is_ok());
         archive_entries.push(PortableBundlePreviewEntry {
             archive_path: rel,
             category,
@@ -262,7 +280,7 @@ pub async fn import_portable_bundle_transactional_in(
                         MAX_BUNDLE_SINGLE_FILE_BYTES as usize,
                         true,
                     )?;
-                    atomic_write_file(&dst, &bytes, 0o600)?;
+                    atomic_write_bytes_strict(&dst, &bytes, 0o600, true)?;
                     targets.push(dst);
                 }
 
@@ -345,19 +363,25 @@ pub async fn import_portable_bundle_transactional_in(
 
             // Commit all imported files atomically; roll back all prior writes if any step fails.
             let mut imported_files = Vec::with_capacity(prepared.len());
-            for (idx, (dst_path, _root, mode, bytes, rel)) in prepared.iter().enumerate() {
-                if let Err(err) = atomic_write_file(dst_path, bytes, *mode) {
+            for (idx, (dst_path, base_root, mode, bytes, rel)) in prepared.iter().enumerate() {
+                if let Err(err) = ensure_no_symlink_components_under(base_root, dst_path)
+                    .and_then(|()| {
+                        atomic_write_bytes_strict(dst_path, bytes, *mode, true)
+                            .map_err(SystemOpsError::Io)
+                    })
+                {
                     for (rb_path, rb_mode, prev_opt) in rollback.iter().take(idx).rev() {
                         match prev_opt {
                             Some(prev_bytes) => {
-                                let _ = atomic_write_file(rb_path, prev_bytes, *rb_mode);
+                                let _ =
+                                    atomic_write_bytes_strict(rb_path, prev_bytes, *rb_mode, true);
                             }
                             None => {
                                 let _ = fs::remove_file(rb_path);
                             }
                         }
                     }
-                    return Err(SystemOpsError::Io(err));
+                    return Err(err);
                 }
                 imported_files.push(rel.clone());
             }

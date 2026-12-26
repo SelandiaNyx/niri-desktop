@@ -18,7 +18,9 @@ use super::grub_patch::{is_bidi_or_control, patch_grub_default_line, patch_grub_
 use super::probe::{
     BootloaderKind, MAX_BOOT_CONFIG_BYTES, parse_grub_var, probe_boot_and_kernels,
 };
-use crate::deep_kernel::{ETC_DEFAULT_GRUB_PATH, backup_etc_file_if_readable, run_pkexec_sync};
+use crate::deep_kernel::{
+    ETC_DEFAULT_GRUB_PATH, backup_etc_file_if_readable, run_pkexec_sync, sanitize_error_token,
+};
 use crate::fs_safe::read_string_bounded_strict;
 use crate::system_ops::{
     SystemOpsError, ensure_command_available, validate_ini_or_conf_text,
@@ -26,6 +28,7 @@ use crate::system_ops::{
 };
 
 pub(super) const GRUB_DEFAULT_PKEXEC_SCRIPT: &str = "\
+umask 077; \
 orig=\"\"; newcfg=\"\"; \
 cleanup() { if [ -n \"$orig\" ]; then rm -f -- \"$orig\"; fi; if [ -n \"$newcfg\" ]; then rm -f -- \"$newcfg\"; fi; }; \
 trap cleanup EXIT; \
@@ -33,7 +36,7 @@ if [ -L /etc/default/grub ] || [ -L /boot/grub/grub.cfg ]; then echo \"refusing 
 if [ -f /etc/default/grub ]; then orig=$(mktemp); cp -p /etc/default/grub \"$orig\"; fi; \
 newcfg=$(mktemp /boot/grub/grub.cfg.niridesk.XXXXXX); \
 install -Dm0644 \"$1\" /etc/default/grub; \
-if ! (grub-mkconfig -o \"$newcfg\" && [ -s \"$newcfg\" ] && mv -f \"$newcfg\" /boot/grub/grub.cfg); then \
+if ! (grub-mkconfig -o \"$newcfg\" && [ -s \"$newcfg\" ] && [ ! -L \"$newcfg\" ] && mv -f \"$newcfg\" /boot/grub/grub.cfg); then \
   if [ -n \"$orig\" ]; then install -Dm0644 \"$orig\" /etc/default/grub; fi; \
   exit 1; \
 fi";
@@ -48,7 +51,8 @@ fn validate_kernel_id(kernel_id: &str) -> Result<String, SystemOpsError> {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
     {
         return Err(SystemOpsError::Validation(format!(
-            "invalid kernel entry identifier '{clean}'"
+            "invalid kernel entry identifier '{}'",
+            sanitize_error_token(clean, 64)
         )));
     }
     Ok(clean.to_string())
@@ -164,7 +168,8 @@ pub fn build_snapper_create_polkit_args(
     let clean_cfg = config.trim();
     if !is_valid_snapper_config_name(clean_cfg) {
         return Err(SystemOpsError::Validation(format!(
-            "invalid snapper config name '{clean_cfg}' (expected [a-zA-Z0-9_-])"
+            "invalid snapper config name '{}' (expected [a-zA-Z0-9_-])",
+            sanitize_error_token(clean_cfg, 64)
         )));
     }
     let clean_desc = description.trim();
@@ -202,7 +207,8 @@ pub fn create_snapper_snapshot_via_polkit(
     let num = run_pkexec_sync(&args)?;
     if num.is_empty() || !num.chars().all(|c| c.is_ascii_digit()) {
         return Err(SystemOpsError::CommandFailed(format!(
-            "unexpected snapper snapshot number output: '{num}'"
+            "unexpected snapper snapshot number output: '{}'",
+            sanitize_error_token(&num, 64)
         )));
     }
     Ok(num)

@@ -232,7 +232,7 @@ pub fn default_bundle_export_path() -> PathBuf {
     let dir = env::var_os("XDG_DOCUMENTS_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .filter(|p| p.is_dir())
+        .filter(|p| p.is_absolute() && p.is_dir())
         .or_else(|| {
             crate::fs_safe::resolve_home_dir_trusted()
                 .ok()
@@ -320,6 +320,16 @@ pub async fn export_portable_bundle_from(
                 let Some((src_path, _mode)) = roots_owned.resolve_target_path(archive_rel) else {
                     continue;
                 };
+                let base_root = if archive_rel.starts_with("niri/") {
+                    &roots_owned.niri_dir
+                } else if archive_rel.starts_with("config/") {
+                    &roots_owned.xdg_config_dir
+                } else {
+                    &roots_owned.state_dir
+                };
+                if ensure_no_symlink_components_under(base_root, &src_path).is_err() {
+                    continue;
+                }
                 // Skip missing, symlinked, non-regular, or oversize per-file entries without TOCTOU.
                 let Ok(bytes) = crate::fs_safe::read_bytes_bounded_strict(
                     &src_path,
@@ -369,10 +379,13 @@ pub async fn export_portable_bundle_from(
             let canon_parent = fs::canonicalize(parent)?;
             static BUNDLE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
             let seq = BUNDLE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let base_name = dest_owned
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("bundle.tar.gz");
+            let Some(base_name) = dest_owned.file_name().and_then(|s| s.to_str()).filter(|s| {
+                !s.is_empty() && *s != "." && *s != ".." && !s.contains('\0')
+            }) else {
+                return Err(SystemOpsError::Validation(
+                    "invalid destination bundle filename".into(),
+                ));
+            };
             let tmp_dest = canon_parent.join(format!(
                 ".{base_name}.niridesk-tmp-{}-{seq}",
                 std::process::id()
@@ -417,6 +430,7 @@ pub async fn export_portable_bundle_from(
         }
         let gz = builder.into_inner()?;
         let out_file = gz.finish()?;
+        out_file.set_permissions(fs::Permissions::from_mode(0o600))?;
         out_file.sync_all()?;
         let len = out_file.metadata().map(|m| m.len()).unwrap_or(0);
         drop(stage_guard);
@@ -433,7 +447,15 @@ pub async fn export_portable_bundle_from(
         }
     };
 
-    let _ = fs::set_permissions(&tmp_dest, fs::Permissions::from_mode(0o600));
+    if let Ok(meta) = fs::symlink_metadata(dest_archive)
+        && meta.file_type().is_symlink()
+    {
+        let _ = fs::remove_file(&tmp_dest);
+        return Err(SystemOpsError::PermissionDenied(format!(
+            "refusing to overwrite symlinked bundle target: {}",
+            dest_archive.display()
+        )));
+    }
     if let Err(e) = fs::rename(&tmp_dest, dest_archive) {
         let _ = fs::remove_file(&tmp_dest);
         return Err(SystemOpsError::Io(e));

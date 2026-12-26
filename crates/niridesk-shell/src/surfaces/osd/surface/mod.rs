@@ -134,6 +134,7 @@ impl MicroOsdSurface {
 
 impl Drop for MicroOsdSurface {
     fn drop(&mut self) {
+        self.unmap_seq.set(self.unmap_seq.get().wrapping_add(1));
         lifecycle::cancel_hide_timer(&self.hide_timer);
     }
 }

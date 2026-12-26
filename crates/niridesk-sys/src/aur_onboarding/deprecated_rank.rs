@@ -7,10 +7,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::app_store_and_netsec::{RepoSearchResult, validate_arch_package_name};
+use crate::http_client::sanitize_single_line;
 use crate::system_ops::SystemOpsError;
 use super::{
     MAX_REPLACEMENTS_PER_PKG, MIN_NORMALIZED_STEM_LEN, OFFICIAL_AUR_URL, PACKAGE_VARIANT_SUFFIXES,
 };
+
+const MAX_AUR_RPC_RESULTS: usize = 512;
+const MAX_AUR_DEP_ENTRIES: usize = 64;
+const MAX_AUR_VERSION_CHARS: usize = 64;
+const MAX_AUR_DESC_CHARS: usize = 512;
+const MAX_AUR_LABEL_CHARS: usize = 128;
+const MAX_AUR_ERROR_CHARS: usize = 256;
 
 // ============================================================================
 // 5. Deprecated / Orphaned / Out-of-Date Audit & Upstream Replacement Engine
@@ -147,8 +155,9 @@ fn parse_string_array_field(obj: &Map<String, Value>, key: &str) -> Vec<String> 
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
+                .take(MAX_AUR_DEP_ENTRIES)
                 .filter_map(Value::as_str)
-                .map(|s| s.trim().to_string())
+                .map(|s| sanitize_single_line(s, MAX_AUR_LABEL_CHARS))
                 .filter(|s| !s.is_empty())
                 .collect()
         })
@@ -156,6 +165,7 @@ fn parse_string_array_field(obj: &Map<String, Value>, key: &str) -> Vec<String> 
 }
 
 /// Pure parser for AUR RPC v5 JSON responses (`info` and `search` endpoints).
+/// Caps result/dependency arrays, validates package names, and strips Bidi/control chars.
 pub fn parse_aur_rpc_v5_results(json_str: &str) -> Result<Vec<AurRpcPackageInfo>, SystemOpsError> {
     let root: Value = serde_json::from_str(json_str)?;
     let obj = root.as_object().ok_or_else(|| {
@@ -163,10 +173,11 @@ pub fn parse_aur_rpc_v5_results(json_str: &str) -> Result<Vec<AurRpcPackageInfo>
     })?;
 
     if obj.get("type").and_then(Value::as_str) == Some("error") {
-        let msg = obj
+        let raw_msg = obj
             .get("error")
             .and_then(Value::as_str)
             .unwrap_or("unknown AUR RPC error");
+        let msg = sanitize_single_line(raw_msg, MAX_AUR_ERROR_CHARS);
         return Err(SystemOpsError::CommandFailed(format!(
             "AUR RPC v5 error: {msg}"
         )));
@@ -176,8 +187,9 @@ pub fn parse_aur_rpc_v5_results(json_str: &str) -> Result<Vec<AurRpcPackageInfo>
         return Ok(Vec::new());
     };
 
-    let mut out = Vec::with_capacity(results.len());
-    for item in results {
+    let cap = results.len().min(MAX_AUR_RPC_RESULTS);
+    let mut out = Vec::with_capacity(cap);
+    for item in results.iter().take(MAX_AUR_RPC_RESULTS) {
         let Some(rec) = item.as_object() else {
             continue;
         };
@@ -185,31 +197,30 @@ pub fn parse_aur_rpc_v5_results(json_str: &str) -> Result<Vec<AurRpcPackageInfo>
             .get("Name")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| validate_arch_package_name(s).is_ok())
         else {
             continue;
         };
         let version = rec
             .get("Version")
             .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
+            .map(|s| sanitize_single_line(s, MAX_AUR_VERSION_CHARS))
+            .unwrap_or_default();
         let description = rec
             .get("Description")
             .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
+            .map(|s| sanitize_single_line(s, MAX_AUR_DESC_CHARS))
+            .unwrap_or_default();
         let maintainer = rec
             .get("Maintainer")
             .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
+            .map(|s| sanitize_single_line(s, MAX_AUR_LABEL_CHARS))
+            .filter(|s| !s.is_empty());
         let num_votes = rec.get("NumVotes").and_then(Value::as_u64).unwrap_or(0);
         let popularity = rec
             .get("Popularity")
             .and_then(Value::as_f64)
-            .filter(|p| p.is_finite())
+            .filter(|p| p.is_finite() && *p >= 0.0)
             .unwrap_or(0.0);
         let out_of_date = rec.get("OutOfDate").and_then(Value::as_u64);
 
@@ -256,7 +267,7 @@ pub fn parse_pacman_qm_output(stdout: &str) -> Vec<InstalledForeignPkg> {
         if validate_arch_package_name(name).is_ok() {
             out.push(InstalledForeignPkg {
                 name: name.to_string(),
-                version: version.to_string(),
+                version: sanitize_single_line(version, MAX_AUR_VERSION_CHARS),
                 description: String::new(),
             });
         }

@@ -14,7 +14,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::deep_kernel::{backup_etc_file_if_readable, read_trimmed_file, run_pkexec_sync};
+use crate::deep_kernel::{
+    backup_etc_file_if_readable, read_trimmed_file, run_pkexec_sync, sanitize_error_token,
+    strip_bidi_and_control,
+};
 use crate::system_ops::{
     SystemOpsError, ensure_command_available, validate_ini_or_conf_text,
     validate_staged_polkit_file, write_staged_polkit_file,
@@ -24,10 +27,32 @@ pub const USB_NO_AUTOSUSPEND_RULES_PATH: &str =
     "/etc/udev/rules.d/66-niridesk-usb-no-autosuspend.rules";
 const USB_DEVICES_ROOT: &str = "/sys/bus/usb/devices";
 
-const USB_LOCK_ON_PKEXEC_SCRIPT: &str =
-    "install -Dm0644 \"$1\" \"$2\" && udevadm control --reload-rules && udevadm trigger --subsystem-match=usb --attr-match=idVendor=\"$3\" --attr-match=idProduct=\"$4\"";
-const USB_LOCK_OFF_PKEXEC_SCRIPT: &str =
-    "install -Dm0644 \"$1\" \"$2\" && udevadm control --reload-rules && for d in /sys/bus/usb/devices/*; do if [ -f \"$d/idVendor\" ] && [ -f \"$d/idProduct\" ] && [ -w \"$d/power/control\" ] && [ ! -L \"$d/power/control\" ]; then IFS= read -r v < \"$d/idVendor\" || true; IFS= read -r p < \"$d/idProduct\" || true; if [ \"$v\" = \"$3\" ] && [ \"$p\" = \"$4\" ]; then printf \"auto\" > \"$d/power/control\"; fi; fi; done && udevadm trigger --subsystem-match=usb --attr-match=idVendor=\"$3\" --attr-match=idProduct=\"$4\"";
+pub(super) const USB_LOCK_ON_PKEXEC_SCRIPT: &str = "\
+umask 077; \
+orig=\"\"; \
+cleanup() { if [ -n \"$orig\" ]; then rm -f -- \"$orig\"; fi; }; \
+trap cleanup EXIT; \
+if [ -L \"$2\" ]; then echo \"refusing symlink target: $2\" >&2; exit 1; fi; \
+if [ -f \"$2\" ]; then orig=$(mktemp); cp -p \"$2\" \"$orig\"; fi; \
+install -Dm0644 \"$1\" \"$2\"; \
+if ! (udevadm control --reload-rules && udevadm trigger --subsystem-match=usb --attr-match=idVendor=\"$3\" --attr-match=idProduct=\"$4\"); then \
+  if [ -n \"$orig\" ]; then install -Dm0644 \"$orig\" \"$2\"; else rm -f \"$2\"; fi; \
+  udevadm control --reload-rules >/dev/null 2>&1 || true; \
+  exit 1; \
+fi";
+pub(super) const USB_LOCK_OFF_PKEXEC_SCRIPT: &str = "\
+umask 077; \
+orig=\"\"; \
+cleanup() { if [ -n \"$orig\" ]; then rm -f -- \"$orig\"; fi; }; \
+trap cleanup EXIT; \
+if [ -L \"$2\" ]; then echo \"refusing symlink target: $2\" >&2; exit 1; fi; \
+if [ -f \"$2\" ]; then orig=$(mktemp); cp -p \"$2\" \"$orig\"; fi; \
+install -Dm0644 \"$1\" \"$2\"; \
+if ! (udevadm control --reload-rules && for d in /sys/bus/usb/devices/*; do if [ -f \"$d/idVendor\" ] && [ ! -L \"$d/idVendor\" ] && [ -f \"$d/idProduct\" ] && [ ! -L \"$d/idProduct\" ] && [ -w \"$d/power/control\" ] && [ ! -L \"$d/power/control\" ]; then IFS= read -r v < \"$d/idVendor\" || true; IFS= read -r p < \"$d/idProduct\" || true; if [ \"$v\" = \"$3\" ] && [ \"$p\" = \"$4\" ]; then printf \"auto\" > \"$d/power/control\"; fi; fi; done && udevadm trigger --subsystem-match=usb --attr-match=idVendor=\"$3\" --attr-match=idProduct=\"$4\"); then \
+  if [ -n \"$orig\" ]; then install -Dm0644 \"$orig\" \"$2\"; else rm -f \"$2\"; fi; \
+  udevadm control --reload-rules >/dev/null 2>&1 || true; \
+  exit 1; \
+fi";
 
 /// Physical USB peripheral status and autosuspend lock state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,10 +70,15 @@ pub struct UsbPeripheralInfo {
 
 /// Strictly validate and lowercase-normalize a 4-hex-digit USB VID or PID (`[0-9a-f]{4}`).
 pub fn validate_usb_hex_id(id: &str, field_name: &str) -> Result<String, SystemOpsError> {
-    let clean = id.trim().trim_start_matches("0x").trim_start_matches("0X");
+    let trimmed = id.trim();
+    let clean = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
     if clean.len() != 4 || !clean.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(SystemOpsError::Validation(format!(
-            "invalid USB {field_name} '{id}' (expected 4 hexadecimal characters)"
+            "invalid USB {field_name} '{}' (expected 4 hexadecimal characters)",
+            sanitize_error_token(id, 32)
         )));
     }
     Ok(clean.to_ascii_lowercase())
@@ -72,7 +102,7 @@ pub fn parse_usb_no_autosuspend_rules(raw: &str) -> BTreeSet<(String, String)> {
     let mut pairs = BTreeSet::new();
     for line in raw.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        if trimmed.is_empty() || trimmed.starts_with('#') || !trimmed.contains("SUBSYSTEM==\"usb\"") {
             continue;
         }
         let Some(raw_vid) = extract_udev_quoted_attr(trimmed, "idVendor") else {
@@ -136,7 +166,7 @@ pub fn probe_usb_peripherals_in(
     udev_rules_path: &Path,
 ) -> Vec<UsbPeripheralInfo> {
     let persisted_pairs =
-        crate::fs_safe::read_string_bounded_strict(udev_rules_path, 256 * 1024, false)
+        crate::fs_safe::read_string_bounded_strict(udev_rules_path, 256 * 1024, true)
             .map(|raw| parse_usb_no_autosuspend_rules(&raw))
             .unwrap_or_default();
 
@@ -172,18 +202,25 @@ pub fn probe_usb_peripherals_in(
             continue;
         };
 
-        let manufacturer = read_trimmed_file(&dev_dir.join("manufacturer")).unwrap_or_default();
+        let manufacturer = read_trimmed_file(&dev_dir.join("manufacturer"))
+            .map(|s| strip_bidi_and_control(&s))
+            .unwrap_or_default();
         let product_name = read_trimmed_file(&dev_dir.join("product"))
+            .map(|s| strip_bidi_and_control(&s))
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("USB {vendor_id}:{product_id}"));
 
         if is_usb_root_hub(&vendor_id, &manufacturer, &product_name) {
             continue;
         }
 
-        let speed_mbps = read_trimmed_file(&dev_dir.join("speed")).unwrap_or_default();
-        let power_control =
+        let speed_mbps = read_trimmed_file(&dev_dir.join("speed"))
+            .map(|s| strip_bidi_and_control(&s))
+            .unwrap_or_default();
+        let raw_power_control =
             read_trimmed_file(&dev_dir.join("power/control")).unwrap_or_else(|| "unknown".into());
-        let autosuspend_locked_on = power_control == "on";
+        let autosuspend_locked_on = raw_power_control == "on";
+        let power_control = strip_bidi_and_control(&raw_power_control);
         let persisted_udev_rule = persisted_pairs.contains(&(vendor_id.clone(), product_id.clone()));
 
         out.push(UsbPeripheralInfo {
@@ -255,9 +292,11 @@ pub fn set_usb_no_autosuspend_via_polkit(
     }
 
     let rules_path = Path::new(USB_NO_AUTOSUSPEND_RULES_PATH);
-    let mut pairs = crate::fs_safe::read_string_bounded_strict(rules_path, 256 * 1024, false)
-        .map(|raw| parse_usb_no_autosuspend_rules(&raw))
-        .unwrap_or_default();
+    let mut pairs = match crate::fs_safe::read_string_bounded_strict(rules_path, 256 * 1024, true) {
+        Ok(raw) => parse_usb_no_autosuspend_rules(&raw),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => BTreeSet::new(),
+        Err(err) => return Err(SystemOpsError::Io(err)),
+    };
 
     if lock_on {
         pairs.insert((vid.clone(), pid.clone()));

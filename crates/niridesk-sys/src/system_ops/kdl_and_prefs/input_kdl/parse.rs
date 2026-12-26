@@ -122,7 +122,9 @@ impl InputSettingsKdl {
                 {
                     cfg.touchpad_disabled_on_external_mouse = true;
                 }
-                if let Some(n) = extract_kdl_number_after::<f64>(line, "accel-speed") {
+                if let Some(n) = extract_kdl_number_after::<f64>(line, "accel-speed")
+                    && n.is_finite()
+                {
                     cfg.touchpad_accel_speed = n;
                 }
                 if let Some(val) = extract_kdl_quoted_after(line, "accel-profile") {
@@ -145,13 +147,17 @@ impl InputSettingsKdl {
                 {
                     cfg.mouse_left_handed = true;
                 }
-                if let Some(n) = extract_kdl_number_after::<f64>(line, "accel-speed") {
+                if let Some(n) = extract_kdl_number_after::<f64>(line, "accel-speed")
+                    && n.is_finite()
+                {
                     cfg.mouse_accel_speed = n;
                 }
                 if let Some(val) = extract_kdl_quoted_after(line, "accel-profile") {
                     cfg.mouse_accel_profile = val;
                 }
-                if let Some(n) = extract_kdl_number_after::<f64>(line, "scroll-factor") {
+                if let Some(n) = extract_kdl_number_after::<f64>(line, "scroll-factor")
+                    && n.is_finite()
+                {
                     cfg.mouse_scroll_factor = n;
                 }
             } else if section == "cursor" {

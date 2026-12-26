@@ -13,7 +13,9 @@ use super::power_probe::{
     BATTERY_THRESHOLD_TMPFILES_PATH, LOGIND_POWER_DROPIN_PATH, POWER_SUPPLY_ROOT, PowerKeyAction,
     ZRAM_GENERATOR_DROPIN_PATH,
 };
-use crate::deep_kernel::{backup_etc_file_if_readable, run_pkexec_sync};
+use crate::deep_kernel::{
+    backup_etc_file_if_readable, is_bidi_or_control, run_pkexec_sync, sanitize_error_token,
+};
 use crate::system_ops::{
     SystemOpsError, ensure_command_available, validate_ini_or_conf_text,
     validate_staged_polkit_file, write_staged_polkit_file,
@@ -26,9 +28,13 @@ pub const ALLOWED_MAINTENANCE_UNITS: &[&str] =
 const ALLOWED_ZRAM_ALGOS: &[&str] = &["zstd", "lz4", "lzo-rle"];
 
 // Reload failures must propagate rather than being silenced via `|| true` so Studio surfaces errors truthfully.
-const LOGIND_APPLY_PKEXEC_SCRIPT: &str = "\
-orig=\"\"; if [ -f \"$2\" ]; then orig=$(mktemp); cp -p \"$2\" \"$orig\"; fi; \
-cleanup() { rm -f \"$orig\"; }; trap cleanup EXIT; \
+pub(super) const LOGIND_APPLY_PKEXEC_SCRIPT: &str = "\
+umask 077; \
+orig=\"\"; \
+cleanup() { if [ -n \"$orig\" ]; then rm -f -- \"$orig\"; fi; }; \
+trap cleanup EXIT; \
+if [ -L \"$2\" ]; then echo \"refusing symlink target: $2\" >&2; exit 1; fi; \
+if [ -f \"$2\" ]; then orig=$(mktemp); cp -p \"$2\" \"$orig\"; fi; \
 install -Dm0644 \"$1\" \"$2\"; \
 if systemctl is-active --quiet systemd-logind.service; then \
   if ! systemctl reload systemd-logind.service; then \
@@ -36,17 +42,25 @@ if systemctl is-active --quiet systemd-logind.service; then \
     exit 1; \
   fi; \
 fi";
-const BATTERY_THRESHOLD_PKEXEC_SCRIPT: &str = "\
-orig=\"\"; if [ -f \"$2\" ]; then orig=$(mktemp); cp -p \"$2\" \"$orig\"; fi; \
-cleanup() { rm -f \"$orig\"; }; trap cleanup EXIT; \
+pub(super) const BATTERY_THRESHOLD_PKEXEC_SCRIPT: &str = "\
+umask 077; \
+orig=\"\"; \
+cleanup() { if [ -n \"$orig\" ]; then rm -f -- \"$orig\"; fi; }; \
+trap cleanup EXIT; \
+if [ -L \"$2\" ]; then echo \"refusing symlink target: $2\" >&2; exit 1; fi; \
+if [ -f \"$2\" ]; then orig=$(mktemp); cp -p \"$2\" \"$orig\"; fi; \
 install -Dm0644 \"$1\" \"$2\"; \
 if ! systemd-tmpfiles --create \"$2\"; then \
   if [ -n \"$orig\" ]; then install -Dm0644 \"$orig\" \"$2\"; else rm -f \"$2\"; fi; \
   exit 1; \
 fi";
-const ZRAM_APPLY_PKEXEC_SCRIPT: &str = "\
-orig=\"\"; if [ -f \"$2\" ]; then orig=$(mktemp); cp -p \"$2\" \"$orig\"; fi; \
-cleanup() { rm -f \"$orig\"; }; trap cleanup EXIT; \
+pub(super) const ZRAM_APPLY_PKEXEC_SCRIPT: &str = "\
+umask 077; \
+orig=\"\"; \
+cleanup() { if [ -n \"$orig\" ]; then rm -f -- \"$orig\"; fi; }; \
+trap cleanup EXIT; \
+if [ -L \"$2\" ]; then echo \"refusing symlink target: $2\" >&2; exit 1; fi; \
+if [ -f \"$2\" ]; then orig=$(mktemp); cp -p \"$2\" \"$orig\"; fi; \
 install -Dm0644 \"$1\" \"$2\"; \
 if ! (systemctl daemon-reload && systemctl restart systemd-zram-setup@zram0.service); then \
   if [ -n \"$orig\" ]; then install -Dm0644 \"$orig\" \"$2\"; else rm -f \"$2\"; fi; \
@@ -119,7 +133,8 @@ pub fn validate_battery_name(battery_name: &str) -> Result<String, SystemOpsErro
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
     {
         return Err(SystemOpsError::Validation(format!(
-            "invalid battery name '{battery_name}' (expected [A-Za-z0-9_-]{{1,32}})"
+            "invalid battery name '{}' (expected [A-Za-z0-9_-]{{1,32}})",
+            sanitize_error_token(battery_name, 32)
         )));
     }
     Ok(clean.to_string())
@@ -139,7 +154,8 @@ pub fn render_battery_threshold_tmpfiles_conf(
         "charge_control_end_threshold" | "charge_stop_threshold"
     ) {
         return Err(SystemOpsError::Validation(format!(
-            "unsupported battery threshold sysfs attribute '{sysfs_attr}'"
+            "unsupported battery threshold sysfs attribute '{}'",
+            sanitize_error_token(sysfs_attr, 48)
         )));
     }
     let clamped = end_percent.clamp(50, 100);
@@ -216,19 +232,23 @@ fn validate_zram_size_expr(size_expr: &str) -> Result<String, SystemOpsError> {
 
     // Validate symbolic `ram`-based `zram-generator` arithmetic expressions strictly.
     let mut depth: i32 = 0;
-    let bytes = clean.as_bytes();
-    let mut idx = 0;
-    while idx < bytes.len() {
-        let ch = bytes[idx] as char;
+    let mut chars = clean.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
         if ch.is_ascii_alphabetic() {
-            let start = idx;
-            while idx < bytes.len() && (bytes[idx] as char).is_ascii_alphabetic() {
-                idx += 1;
+            let mut end = idx + ch.len_utf8();
+            while let Some(&(_, next_ch)) = chars.peek() {
+                if next_ch.is_ascii_alphabetic() {
+                    end += next_ch.len_utf8();
+                    chars.next();
+                } else {
+                    break;
+                }
             }
-            let word = &clean[start..idx];
+            let word = &clean[idx..end];
             if !matches!(word, "ram" | "min" | "max") {
                 return Err(SystemOpsError::Validation(format!(
-                    "disallowed identifier '{word}' in zram-size expression"
+                    "disallowed identifier '{}' in zram-size expression",
+                    sanitize_error_token(word, 32)
                 )));
             }
         } else if ch.is_ascii_digit()
@@ -244,10 +264,14 @@ fn validate_zram_size_expr(size_expr: &str) -> Result<String, SystemOpsError> {
                     ));
                 }
             }
-            idx += 1;
         } else {
             return Err(SystemOpsError::Validation(format!(
-                "disallowed character '{ch}' in zram-size expression"
+                "disallowed character '{}' in zram-size expression",
+                if is_bidi_or_control(ch) {
+                    "control/bidi".to_string()
+                } else {
+                    ch.to_string()
+                }
             )));
         }
     }
@@ -266,7 +290,8 @@ pub fn render_zram_generator_conf(size_expr: &str, algo: &str) -> Result<String,
     let clean_algo = algo.trim();
     if !ALLOWED_ZRAM_ALGOS.contains(&clean_algo) {
         return Err(SystemOpsError::Validation(format!(
-            "unsupported ZRAM compression algorithm '{clean_algo}' (expected zstd, lz4, or lzo-rle)"
+            "unsupported ZRAM compression algorithm '{}' (expected zstd, lz4, or lzo-rle)",
+            sanitize_error_token(clean_algo, 32)
         )));
     }
     Ok(format!(
@@ -329,7 +354,8 @@ pub fn build_maintenance_unit_polkit_args(
     let clean = unit.trim();
     if !ALLOWED_MAINTENANCE_UNITS.contains(&clean) {
         return Err(SystemOpsError::Validation(format!(
-            "maintenance unit '{clean}' is not in the allowlist ({})",
+            "maintenance unit '{}' is not in the allowlist ({})",
+            sanitize_error_token(clean, 64),
             ALLOWED_MAINTENANCE_UNITS.join(", ")
         )));
     }

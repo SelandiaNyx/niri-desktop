@@ -25,7 +25,7 @@ enum ActiveQuote {
 }
 
 /// Return `true` for Unicode Bidi override/isolate marks and invisible zero-width format chars.
-pub(super) fn is_bidi_format_char(c: char) -> bool {
+pub(in crate::system_identity) fn is_bidi_format_char(c: char) -> bool {
     matches!(
         c,
         '\u{061C}'
@@ -38,9 +38,9 @@ pub(super) fn is_bidi_format_char(c: char) -> bool {
 }
 
 /// Return `true` for characters forbidden inside argv strings (NUL, newlines, Bidi, and
-/// non-whitespace control characters).
+/// non-tab control characters).
 pub(super) fn is_forbidden_arg_char(c: char) -> bool {
-    matches!(c, '\0' | '\n' | '\r') || is_bidi_format_char(c) || (!c.is_whitespace() && c.is_control())
+    matches!(c, '\0' | '\n' | '\r') || is_bidi_format_char(c) || (c.is_control() && c != '\t')
 }
 
 /// Sanitize a `hotkey-overlay-title` for safe KDL rendering and UI display.

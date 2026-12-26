@@ -27,7 +27,7 @@ pub(super) fn is_bidi_or_format_char(ch: char) -> bool {
 ///
 /// Strips Bidi/format chars, collapses all whitespace BEFORE checking `is_control()`, strips any
 /// remaining control chars, trims trailing space, and caps the result at `max_chars`.
-pub(super) fn sanitize_display_path(raw: &str, max_chars: usize) -> String {
+pub(in crate::arch_maintenance) fn sanitize_display_path(raw: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }

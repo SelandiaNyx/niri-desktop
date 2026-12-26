@@ -44,8 +44,8 @@ pub fn detect_optional_tools() -> Vec<OptionalToolInfo> {
         || (Path::new("/var/lib/pacman/local").is_dir()
             && fs::read_dir("/var/lib/pacman/local")
                 .ok()
-                .is_some_and(|mut it| {
-                    it.any(|e| {
+                .is_some_and(|it| {
+                    it.take(20_000).any(|e| {
                         e.ok().is_some_and(|d| {
                             d.file_name().to_string_lossy().starts_with("scx-scheds-")
                         })

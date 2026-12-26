@@ -7,50 +7,57 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::system_ops::SystemOpsError;
-use super::{CPU_SYSFS_ROOT, read_trimmed_file, read_u64_file, run_pkexec_sync};
+use super::{
+    CPU_SYSFS_ROOT, is_bidi_or_control, read_trimmed_file, read_u64_file, run_pkexec_sync,
+    sanitize_error_token, strip_bidi_and_control,
+};
 
 const CPU_GOVERNOR_PKEXEC_SCRIPT: &str = "\
 written=0; \
 for f in /sys/devices/system/cpu/cpufreq/policy*/scaling_governor; do \
-  if [ -e \"$f\" ] && [ -w \"$f\" ] && printf \"%s\" \"$1\" > \"$f\"; then written=$((written + 1)); fi; \
+  if [ -f \"$f\" ] && [ ! -L \"$f\" ] && [ -w \"$f\" ] && printf \"%s\" \"$1\" > \"$f\"; then written=$((written + 1)); fi; \
 done; \
 if [ \"$written\" -eq 0 ]; then \
   for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do \
-    if [ -e \"$f\" ] && [ -w \"$f\" ] && printf \"%s\" \"$1\" > \"$f\"; then written=$((written + 1)); fi; \
+    if [ -f \"$f\" ] && [ ! -L \"$f\" ] && [ -w \"$f\" ] && printf \"%s\" \"$1\" > \"$f\"; then written=$((written + 1)); fi; \
   done; \
 fi; \
 [ \"$written\" -gt 0 ] || { echo \"no writable cpufreq scaling_governor nodes\" >&2; exit 1; }";
 const CPU_EPP_PKEXEC_SCRIPT: &str = "\
 written=0; \
 for f in /sys/devices/system/cpu/cpufreq/policy*/energy_performance_preference; do \
-  if [ -e \"$f\" ] && [ -w \"$f\" ] && printf \"%s\" \"$1\" > \"$f\"; then written=$((written + 1)); fi; \
+  if [ -f \"$f\" ] && [ ! -L \"$f\" ] && [ -w \"$f\" ] && printf \"%s\" \"$1\" > \"$f\"; then written=$((written + 1)); fi; \
 done; \
 if [ \"$written\" -eq 0 ]; then \
   for f in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do \
-    if [ -e \"$f\" ] && [ -w \"$f\" ] && printf \"%s\" \"$1\" > \"$f\"; then written=$((written + 1)); fi; \
+    if [ -f \"$f\" ] && [ ! -L \"$f\" ] && [ -w \"$f\" ] && printf \"%s\" \"$1\" > \"$f\"; then written=$((written + 1)); fi; \
   done; \
 fi; \
 [ \"$written\" -gt 0 ] || { echo \"no writable cpufreq energy_performance_preference nodes\" >&2; exit 1; }";
 const CPU_POWERSAVE_THEN_EPP_PKEXEC_SCRIPT: &str = "\
 gw=0; ew=0; \
 for f in /sys/devices/system/cpu/cpufreq/policy*/scaling_governor; do \
-  if [ -e \"$f\" ] && [ -w \"$f\" ] && printf \"powersave\" > \"$f\"; then gw=$((gw + 1)); fi; \
+  if [ -f \"$f\" ] && [ ! -L \"$f\" ] && [ -w \"$f\" ] && printf \"powersave\" > \"$f\"; then gw=$((gw + 1)); fi; \
 done; \
 if [ \"$gw\" -eq 0 ]; then \
   for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do \
-    if [ -e \"$f\" ] && [ -w \"$f\" ] && printf \"powersave\" > \"$f\"; then gw=$((gw + 1)); fi; \
+    if [ -f \"$f\" ] && [ ! -L \"$f\" ] && [ -w \"$f\" ] && printf \"powersave\" > \"$f\"; then gw=$((gw + 1)); fi; \
   done; \
 fi; \
 for f in /sys/devices/system/cpu/cpufreq/policy*/energy_performance_preference; do \
-  if [ -e \"$f\" ] && [ -w \"$f\" ] && printf \"%s\" \"$1\" > \"$f\"; then ew=$((ew + 1)); fi; \
+  if [ -f \"$f\" ] && [ ! -L \"$f\" ] && [ -w \"$f\" ] && printf \"%s\" \"$1\" > \"$f\"; then ew=$((ew + 1)); fi; \
 done; \
 if [ \"$ew\" -eq 0 ]; then \
   for f in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do \
-    if [ -e \"$f\" ] && [ -w \"$f\" ] && printf \"%s\" \"$1\" > \"$f\"; then ew=$((ew + 1)); fi; \
+    if [ -f \"$f\" ] && [ ! -L \"$f\" ] && [ -w \"$f\" ] && printf \"%s\" \"$1\" > \"$f\"; then ew=$((ew + 1)); fi; \
   done; \
 fi; \
 [ \"$gw\" -gt 0 ] && [ \"$ew\" -gt 0 ] || { echo \"no writable cpufreq governor/EPP nodes\" >&2; exit 1; }";
-const CPU_TURBO_PKEXEC_SCRIPT: &str = "printf \"%s\" \"$1\" > \"$2\"";
+const CPU_TURBO_PKEXEC_SCRIPT: &str = "\
+case \"$1\" in 0|1) ;; *) echo \"invalid turbo value\" >&2; exit 1 ;; esac; \
+case \"$2\" in /sys/devices/system/cpu/intel_pstate/no_turbo|/sys/devices/system/cpu/cpufreq/boost) ;; *) echo \"invalid turbo sysfs path\" >&2; exit 1 ;; esac; \
+if [ ! -f \"$2\" ] || [ -L \"$2\" ] || [ ! -w \"$2\" ]; then echo \"refusing non-regular or unwritable turbo sysfs target\" >&2; exit 1; fi; \
+printf \"%s\" \"$1\" > \"$2\"";
 
 // 2. Live CPU Silicon Control (`/sys/devices/system/cpu`)
 // ---------------------------------------------------------------------------
@@ -98,7 +105,11 @@ fn parse_whitespace_unique_tokens(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
     for tok in raw.split_whitespace() {
         let clean = tok.trim();
-        if !clean.is_empty() && !out.iter().any(|existing| existing == clean) {
+        if !clean.is_empty()
+            && clean.len() <= 64
+            && !clean.chars().any(is_bidi_or_control)
+            && !out.iter().any(|existing| existing == clean)
+        {
             out.push(clean.to_string());
         }
     }
@@ -155,16 +166,24 @@ pub fn probe_cpu_silicon_in(cpu_root: &Path) -> CpuSiliconStatus {
     let cpufreq_dirs = collect_sorted_cpufreq_dirs(cpu_root);
     let primary = cpufreq_dirs.first();
 
-    let scaling_driver = primary.and_then(|p| read_trimmed_file(&p.join("scaling_driver")));
+    let scaling_driver = primary
+        .and_then(|p| read_trimmed_file(&p.join("scaling_driver")))
+        .map(|s| strip_bidi_and_control(&s))
+        .filter(|s| !s.is_empty());
     let governor = primary
         .and_then(|p| read_trimmed_file(&p.join("scaling_governor")))
+        .map(|s| strip_bidi_and_control(&s))
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "unknown".to_string());
     let available_governors = primary
         .and_then(|p| read_trimmed_file(&p.join("scaling_available_governors")))
         .map(|s| parse_whitespace_unique_tokens(&s))
         .unwrap_or_default();
 
-    let epp = primary.and_then(|p| read_trimmed_file(&p.join("energy_performance_preference")));
+    let epp = primary
+        .and_then(|p| read_trimmed_file(&p.join("energy_performance_preference")))
+        .map(|s| strip_bidi_and_control(&s))
+        .filter(|s| !s.is_empty());
     let available_epps = primary
         .and_then(|p| read_trimmed_file(&p.join("energy_performance_available_preferences")))
         .map(|s| parse_whitespace_unique_tokens(&s))
@@ -197,11 +216,11 @@ pub fn probe_cpu_silicon_in(cpu_root: &Path) -> CpuSiliconStatus {
         }
     }
 
-    let min_mhz = min_khz.map_or(0, |khz| (khz / 1000) as u32);
-    let max_mhz = max_khz.map_or(0, |khz| (khz / 1000) as u32);
+    let min_mhz = min_khz.map_or(0, |khz| u32::try_from(khz / 1000).unwrap_or(u32::MAX));
+    let max_mhz = max_khz.map_or(0, |khz| u32::try_from(khz / 1000).unwrap_or(u32::MAX));
     let cur_avg_mhz = cur_sum_khz
         .checked_div(cur_count)
-        .map_or(0, |khz| (khz / 1000) as u32);
+        .map_or(0, |khz| u32::try_from(khz / 1000).unwrap_or(u32::MAX));
 
     // Intel `intel_pstate/no_turbo` uses inverted polarity (`0` = Turbo enabled, `1` = disabled),
     // whereas generic/AMD `cpufreq/boost` uses normal polarity (`1` = Boost enabled, `0` = disabled).
@@ -259,7 +278,8 @@ pub fn validate_cpu_policy_token(
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
     {
         return Err(SystemOpsError::Validation(format!(
-            "invalid {kind_label} token '{clean}' (must match [a-z0-9_])"
+            "invalid {kind_label} token '{}' (must match [a-z0-9_])",
+            sanitize_error_token(clean, 32)
         )));
     }
     if !available.iter().any(|item| item == clean) {

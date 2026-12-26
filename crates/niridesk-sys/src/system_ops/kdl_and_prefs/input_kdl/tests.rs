@@ -112,3 +112,59 @@ fn render_kdl_emits_managed_header_and_escapes_cursor_theme_with_slashes() {
     assert_eq!(reparsed.xcursor_size, 32);
     assert_eq!(reparsed, cfg);
 }
+
+#[test]
+fn validate_ranges_rejects_bidi_control_non_finite_and_oversized_fields() {
+    let base = InputSettingsKdl::default();
+    let cases = [
+        InputSettingsKdl {
+            xkb_variant: "dvorak\n}".into(),
+            ..base.clone()
+        },
+        InputSettingsKdl {
+            xkb_options: "grp:alt_shift_toggle\u{202E}".into(),
+            ..base.clone()
+        },
+        InputSettingsKdl {
+            track_layout: "other".into(),
+            ..base.clone()
+        },
+        InputSettingsKdl {
+            mouse_accel_speed: f64::NAN,
+            ..base.clone()
+        },
+        InputSettingsKdl {
+            touchpad_accel_speed: f64::INFINITY,
+            ..base.clone()
+        },
+        InputSettingsKdl {
+            mouse_scroll_factor: f64::NAN,
+            ..base.clone()
+        },
+        InputSettingsKdl {
+            mouse_scroll_factor: 9.0,
+            ..base.clone()
+        },
+        InputSettingsKdl {
+            xcursor_theme: "Adwaita\u{202E}".into(),
+            ..base.clone()
+        },
+        InputSettingsKdl {
+            xcursor_theme: "../theme".into(),
+            ..base.clone()
+        },
+        InputSettingsKdl {
+            xkb_layout: "a".repeat(129),
+            ..base
+        },
+    ];
+    for case in cases {
+        assert!(case.validate_ranges().is_err(), "expected error for {case:?}");
+    }
+
+    let non_finite_kdl = "input { touchpad { accel-speed NaN; }; mouse { accel-speed inf; scroll-factor -inf; }; }";
+    let parsed = InputSettingsKdl::parse_kdl(non_finite_kdl);
+    assert!(parsed.touchpad_accel_speed.is_finite());
+    assert!(parsed.mouse_accel_speed.is_finite());
+    assert!(parsed.mouse_scroll_factor.is_finite());
+}

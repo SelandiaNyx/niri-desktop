@@ -23,6 +23,7 @@ use super::super::{
     BUNDLE_MANIFEST_FILENAME, MAX_BUNDLE_ARCHIVE_BYTES, MAX_BUNDLE_ENTRIES,
     MAX_BUNDLE_SINGLE_FILE_BYTES, MAX_BUNDLE_TOTAL_UNCOMPRESSED_BYTES,
 };
+use crate::http_client::is_bidi_format_char;
 use crate::system_ops::SystemOpsError;
 
 /// Ceiling on the total decompressed tar byte stream (32 MiB payload + 4 MiB header/padding
@@ -44,7 +45,9 @@ pub(in crate::arch_mirrors_bundle) fn normalize_bundle_entry_path(raw: &str, is_
         || trimmed.starts_with('/')
         || trimmed.contains('\\')
         || trimmed.contains('\0')
-        || trimmed.chars().any(char::is_control)
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || is_bidi_format_char(c))
     {
         return Err(SystemOpsError::PermissionDenied(format!(
             "tar-slip guard rejected unsafe archive entry path: {raw:?}"
@@ -74,7 +77,9 @@ fn validate_single_tar_path(raw_path: &str, is_dir: bool) -> Result<(), SystemOp
         || raw_path.starts_with("./")
         || raw_path.contains('\\')
         || raw_path.contains('\0')
-        || raw_path.chars().any(char::is_control)
+        || raw_path
+            .chars()
+            .any(|c| c.is_control() || is_bidi_format_char(c))
     {
         return Err(SystemOpsError::PermissionDenied(format!(
             "tar-slip guard rejected unsafe archive entry path: {raw_path:?}"
@@ -240,12 +245,12 @@ pub fn validate_tar_entry_specs(
     Ok(files)
 }
 
-/// Open a bundle archive without following symlinks (`O_NOFOLLOW`) and verify it is a
-/// size-bounded regular file on the open file descriptor (eliminating stat->open TOCTOU).
+/// Open a bundle archive without following symlinks (`O_NOFOLLOW`) or blocking on FIFOs
+/// (`O_NONBLOCK`) and verify it is a size-bounded regular file on the open file descriptor.
 fn open_archive_strict_nofollow(archive_path: &Path) -> Result<fs::File, SystemOpsError> {
     let file = fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(archive_path)
         .map_err(|e| {
             if e.kind() == ErrorKind::NotFound {
@@ -373,6 +378,11 @@ pub(super) fn extract_archive_pure_rust(
             if buf.len() as u64 > read_cap {
                 return Err(SystemOpsError::Validation(format!(
                     "archive member '{norm}' exceeded uncompressed size safety cap"
+                )));
+            }
+            if buf.len() as u64 != declared_size {
+                return Err(SystemOpsError::Validation(format!(
+                    "archive member '{norm}' size mismatch (truncated or corrupt tar)"
                 )));
             }
             total_uncompressed = total_uncompressed.saturating_add(buf.len() as u64);

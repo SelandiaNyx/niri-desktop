@@ -16,7 +16,9 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
-use crate::app_store_and_netsec::{POLKIT_SHORT_TIMEOUT, command_in_path, run_pkexec_strict};
+use crate::app_store_and_netsec::{
+    POLKIT_SHORT_TIMEOUT, command_in_path, is_bidi_or_format_char, run_pkexec_strict,
+};
 use crate::system_ops::SystemOpsError;
 
 use super::passwd_probe::{ETC_SHELLS_PATH, parse_etc_shells};
@@ -55,8 +57,9 @@ pub fn build_chsh_args_with_shells(
     if shell_path.is_empty()
         || shell_path.len() > 256
         || !shell_path.starts_with('/')
-        || shell_path.chars().any(char::is_whitespace)
-        || shell_path.chars().any(char::is_control)
+        || shell_path
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || is_bidi_or_format_char(c))
     {
         return Err(SystemOpsError::Validation(format!(
             "invalid login shell path '{shell_path}'"

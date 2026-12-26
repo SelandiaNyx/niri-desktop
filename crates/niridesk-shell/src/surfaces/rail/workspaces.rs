@@ -30,6 +30,7 @@ use super::layout_reflow::RailCellDims;
 use super::set_accessible_tooltip;
 use crate::state::{OmniMode, ShellModel, UiEvent};
 use crate::surfaces::clear_box_children;
+use crate::surfaces::mpris_shared::sanitize_mpris_text;
 
 /// Start-zone widgets and signature state for the Brand sigil and Niri Workspaces strip.
 pub(super) struct WorkspacesSection {
@@ -56,7 +57,18 @@ pub(super) fn count_workspace_windows(model: &ShellModel, workspace_id: u64) -> 
 /// Prioritizes vertical scroll (`dy`) and falls back to horizontal scroll (`dx`) for `Top`/`Bottom`
 /// rails, ignoring sub-`0.05` micro-jitter.
 pub(super) fn resolve_workspace_scroll_dir(dx: f64, dy: f64) -> Option<i8> {
-    let primary = if dy.abs() >= dx.abs() { dy } else { dx };
+    let primary = match (dx.is_finite(), dy.is_finite()) {
+        (false, false) => return None,
+        (true, false) => dx,
+        (false, true) => dy,
+        (true, true) => {
+            if dy.abs() >= dx.abs() {
+                dy
+            } else {
+                dx
+            }
+        }
+    };
     if primary.abs() < 0.05 {
         None
     } else if primary > 0.0 {
@@ -287,6 +299,11 @@ impl WorkspacesSection {
                 pill_box.set_margin_end(6);
             }
 
+            let clean_ws_name = ws
+                .name
+                .as_deref()
+                .map(|s| sanitize_mpris_text(s, 64))
+                .filter(|s| !s.is_empty());
             if is_empty {
                 // Minimalist micro-dot for empty workspaces keeps the Navigation Island compact
                 // so more wallpaper breathes cleanly along the monitor edge.
@@ -296,16 +313,19 @@ impl WorkspacesSection {
                 dot.set_valign(gtk4::Align::Center);
                 pill_box.append(&dot);
             } else {
-                let ws_label = match ws.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let (ws_label, has_user_name) = match clean_ws_name.as_deref() {
                     Some(name) if horizontal => {
                         let short: String = name.chars().take(4).collect();
-                        format!("{:02}·{short}", ws.idx)
+                        (format!("{:02}·{short}", ws.idx), true)
                     }
-                    Some(_) => format!("{:02}·", ws.idx),
-                    None => format!("{:02}", ws.idx),
+                    Some(_) => (format!("{:02}·", ws.idx), false),
+                    None => (format!("{:02}", ws.idx), false),
                 };
                 let num_lbl = gtk4::Label::new(Some(&ws_label));
                 num_lbl.add_css_class("nd-workspace-index");
+                if has_user_name {
+                    num_lbl.add_css_class("nd-user-content");
+                }
                 pill_box.append(&num_lbl);
                 // Show crisp tabular (`tnum`) window count when multiple windows share a space.
                 if win_count >= 2 {
@@ -337,10 +357,7 @@ impl WorkspacesSection {
             }
 
             btn.set_child(Some(&pill_box));
-            let base_tip = match (
-                connected,
-                ws.name.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-            ) {
+            let base_tip = match (connected, clean_ws_name.as_deref()) {
                 (false, _) => match loc {
                     UiLocale::ZhCn => format!("工作区 {:02}（未连接 Niri）", ws.idx),
                     UiLocale::EnUs => format!("Workspace {:02} (Niri offline)", ws.idx),

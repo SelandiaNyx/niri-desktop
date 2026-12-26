@@ -20,6 +20,7 @@ use niridesk_sys::{NiriCastKind, NiriCastTarget};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::state::{ShellModel, UiEvent};
+use crate::surfaces::mpris_shared::sanitize_mpris_text;
 use crate::surfaces::{init_layer_window, resolve_primary_gdk_monitor, sync_window_monitor};
 
 /// Controller holding the optional live `niridesk-cast-menu` transient window.
@@ -113,9 +114,12 @@ impl CastMenuHost {
             row.add_css_class("nd-tray-menu-list");
 
             let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-            let target_text = format_cast_target_label(&cast.target, loc);
+            let (target_text, is_user_content) = format_cast_target_label(&cast.target, loc);
             let target_lbl = gtk4::Label::new(Some(&target_text));
             target_lbl.add_css_class("nd-body");
+            if is_user_content {
+                target_lbl.add_css_class("nd-user-content");
+            }
             target_lbl.set_hexpand(true);
             target_lbl.set_halign(gtk4::Align::Start);
             target_lbl.set_ellipsize(pango::EllipsizeMode::End);
@@ -257,17 +261,31 @@ impl CastMenuHost {
     }
 }
 
-fn format_cast_target_label(target: &NiriCastTarget, loc: UiLocale) -> String {
+fn format_cast_target_label(target: &NiriCastTarget, loc: UiLocale) -> (String, bool) {
     match target {
-        NiriCastTarget::Nothing {} => tr(loc, "当前无画面（已清空）", "No target (cleared)").to_string(),
-        NiriCastTarget::Output { name } => match loc {
-            UiLocale::ZhCn => format!("显示器 {name}"),
-            UiLocale::EnUs => format!("Monitor {name}"),
-        },
-        NiriCastTarget::Window { id } => match loc {
-            UiLocale::ZhCn => format!("窗口 #{id}"),
-            UiLocale::EnUs => format!("Window #{id}"),
-        },
-        NiriCastTarget::Other => tr(loc, "未知目标", "Unknown target").to_string(),
+        NiriCastTarget::Nothing {} => (
+            tr(loc, "当前无画面（已清空）", "No target (cleared)").to_string(),
+            false,
+        ),
+        NiriCastTarget::Output { name } => {
+            let clean = sanitize_mpris_text(name, 64);
+            if clean.is_empty() {
+                (tr(loc, "未知显示器", "Unknown monitor").to_string(), false)
+            } else {
+                let text = match loc {
+                    UiLocale::ZhCn => format!("显示器 {clean}"),
+                    UiLocale::EnUs => format!("Monitor {clean}"),
+                };
+                (text, true)
+            }
+        }
+        NiriCastTarget::Window { id } => {
+            let text = match loc {
+                UiLocale::ZhCn => format!("窗口 #{id}"),
+                UiLocale::EnUs => format!("Window #{id}"),
+            };
+            (text, false)
+        }
+        NiriCastTarget::Other => (tr(loc, "未知目标", "Unknown target").to_string(), false),
     }
 }

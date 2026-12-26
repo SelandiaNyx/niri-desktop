@@ -23,8 +23,9 @@ use crate::polkit::run_command_output_bounded_async;
 use crate::system_ops::{SystemOpsError, parse_ufw_conf_enabled, systemctl_is_active};
 
 use super::rules_parse::{
-    FirewallBackendKind, FirewallPortRule, FirewallRulesSnapshot, parse_firewalld_list_ports,
-    parse_ufw_status_numbered, parse_ufw_user_rules,
+    FirewallBackendKind, FirewallPortRule, FirewallRulesSnapshot, MAX_FIREWALL_RULES,
+    is_valid_firewalld_service_name, parse_firewalld_list_ports, parse_ufw_status_numbered,
+    parse_ufw_user_rules,
 };
 
 const UFW_CONF_PATH: &str = "/etc/ufw/ufw.conf";
@@ -116,6 +117,12 @@ pub async fn probe_firewall_rules() -> FirewallRulesSnapshot {
                 }
                 if let Some(stdout) = svcs_out {
                     for svc in stdout.split_whitespace() {
+                        if rules.len() >= MAX_FIREWALL_RULES {
+                            break;
+                        }
+                        if !is_valid_firewalld_service_name(svc) {
+                            continue;
+                        }
                         rules.push(FirewallPortRule {
                             rule_num: None,
                             target: format!("service:{svc}"),
@@ -240,13 +247,7 @@ pub fn build_delete_ufw_rule_args(rule_num: u32) -> Result<Vec<String>, SystemOp
 pub fn build_delete_firewalld_port_rule_args(target: &str) -> Result<Vec<String>, SystemOpsError> {
     let clean = target.trim();
     if let Some(svc) = clean.strip_prefix("service:") {
-        if svc.is_empty()
-            || svc.len() > 64
-            || svc.starts_with('-')
-            || !svc
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        {
+        if !is_valid_firewalld_service_name(svc) {
             return Err(SystemOpsError::Validation(format!(
                 "invalid firewalld service name '{svc}'"
             )));
@@ -265,19 +266,34 @@ pub fn build_delete_firewalld_port_rule_args(target: &str) -> Result<Vec<String>
         )));
     };
     let normalized_port = if let Some((lo_s, hi_s)) = port_s.split_once('-') {
+        if hi_s.contains('-')
+            || lo_s.is_empty()
+            || hi_s.is_empty()
+            || !lo_s.bytes().all(|b| b.is_ascii_digit())
+            || !hi_s.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(SystemOpsError::Validation(format!(
+                "invalid firewalld port range '{port_s}'"
+            )));
+        }
         let lo: u16 = lo_s.parse().map_err(|_| {
             SystemOpsError::Validation(format!("invalid firewalld range start '{lo_s}'"))
         })?;
         let hi: u16 = hi_s.parse().map_err(|_| {
             SystemOpsError::Validation(format!("invalid firewalld range end '{hi_s}'"))
         })?;
-        if lo == 0 || hi < lo {
+        if lo == 0 || hi == 0 || hi < lo {
             return Err(SystemOpsError::Validation(format!(
                 "invalid firewalld port range '{port_s}'"
             )));
         }
         format!("{lo}-{hi}")
     } else {
+        if port_s.is_empty() || !port_s.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(SystemOpsError::Validation(format!(
+                "invalid firewalld port '{port_s}'"
+            )));
+        }
         let port: u16 = port_s.parse().map_err(|_| {
             SystemOpsError::Validation(format!("invalid firewalld port '{port_s}'"))
         })?;

@@ -14,7 +14,12 @@
 //! - **Safety & fault-isolation boundaries**: Pure string functions with zero I/O, zero `unsafe`,
 //!   and zero panics (all slicing guards UTF-8 char boundaries explicitly).
 
-use crate::app_store_and_netsec::strip_ansi_escapes;
+use std::collections::VecDeque;
+
+pub(super) use crate::app_store_and_netsec::{
+    is_bidi_or_format_char, sanitize_single_line_bounded as sanitize_single_line,
+    strip_ansi_escapes as strip_ansi_sequences,
+};
 
 /// Maximum Unicode scalar characters retained in a package version field.
 pub(super) const MAX_VERSION_CHARS: usize = 64;
@@ -28,97 +33,6 @@ pub(super) const MAX_SNAPSHOT_ID_CHARS: usize = 64;
 pub(super) const MAX_OUTPUT_TAIL_LINES: usize = 32;
 /// Maximum UTF-8 bytes kept in `PackageOpOutcome::output_tail`.
 pub(super) const MAX_OUTPUT_TAIL_BYTES: usize = 4096;
-
-/// Return `true` for Unicode Bidi control/isolate marks and invisible zero-width format chars
-/// that are NOT classified as `char::is_control()`.
-pub(super) fn is_bidi_or_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
-/// Strip ANSI OSC (`\x1b]...\x07` or `\x1b]...\x1b\\`) and CSI (`\x1b[...[@-~]`) escape sequences.
-///
-/// Why OSC runs before CSI: hyperlink/title sequences (`\x1b]8;;url\x07`) can embed arbitrary
-/// printable text and terminators; stripping them first ensures leftover payloads do not corrupt
-/// header or indentation detection in `parse_pacman_ss_output`.
-pub(super) fn strip_ansi_sequences(raw: &str) -> String {
-    if !raw.contains('\x1b') {
-        return raw.to_string();
-    }
-    let mut no_osc = String::with_capacity(raw.len());
-    let mut chars = raw.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' && chars.peek() == Some(&']') {
-            chars.next();
-            while let Some(osc_ch) = chars.next() {
-                if osc_ch == '\n' {
-                    // Never let an unterminated OSC sequence swallow subsequent package lines.
-                    no_osc.push('\n');
-                    break;
-                }
-                if osc_ch == '\x07' {
-                    break;
-                }
-                if osc_ch == '\x1b' && chars.peek() == Some(&'\\') {
-                    chars.next();
-                    break;
-                }
-            }
-        } else {
-            no_osc.push(ch);
-        }
-    }
-    strip_ansi_escapes(&no_osc)
-}
-
-/// Strip ANSI escapes and Bidi/format chars, collapse whitespace BEFORE `is_control()` (so
-/// `\t`, `\n`, `\r`, `\x0B`, `\x0C` turn into single spaces instead of gluing tokens), drop any
-/// remaining control chars, trim edges, and cap length to `max_chars` Unicode scalar values.
-pub(super) fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 || raw.is_empty() {
-        return String::new();
-    }
-    let no_ansi = strip_ansi_sequences(raw);
-    let mut out = String::new();
-    let mut prev_ws = true;
-    let mut count = 0_usize;
-
-    for ch in no_ansi.chars() {
-        if is_bidi_or_format_char(ch) {
-            continue;
-        }
-        // Check whitespace BEFORE `is_control()` because `\t`/`\n`/`\r`/`\x0B`/`\x0C` match both.
-        if ch.is_whitespace() {
-            if !prev_ws && count < max_chars {
-                out.push(' ');
-                count += 1;
-                prev_ws = true;
-            }
-            continue;
-        }
-        if ch.is_control() {
-            continue;
-        }
-        if count >= max_chars {
-            break;
-        }
-        out.push(ch);
-        count += 1;
-        prev_ws = false;
-    }
-
-    if out.ends_with(' ') {
-        out.pop();
-    }
-    out
-}
 
 /// Append a sanitized description continuation chunk onto `dest` without exceeding `max_chars`.
 pub(super) fn sanitize_append_description(dest: &mut String, raw_piece: &str, max_chars: usize) {
@@ -147,18 +61,27 @@ pub(super) fn format_output_tail(stdout: &[u8], stderr: &[u8]) -> String {
     let out_s = String::from_utf8_lossy(stdout);
     let err_s = String::from_utf8_lossy(stderr);
 
-    let mut raw_lines: Vec<&str> = Vec::new();
+    let mut raw_lines: VecDeque<&str> = VecDeque::with_capacity(MAX_OUTPUT_TAIL_LINES);
     let out_trim = out_s.trim_end();
     if !out_trim.is_empty() {
-        raw_lines.extend(out_trim.lines());
+        for line in out_trim.lines() {
+            if raw_lines.len() >= MAX_OUTPUT_TAIL_LINES {
+                raw_lines.pop_front();
+            }
+            raw_lines.push_back(line);
+        }
     }
     let err_trim = err_s.trim_end();
     if !err_trim.is_empty() {
-        raw_lines.extend(err_trim.lines());
+        for line in err_trim.lines() {
+            if raw_lines.len() >= MAX_OUTPUT_TAIL_LINES {
+                raw_lines.pop_front();
+            }
+            raw_lines.push_back(line);
+        }
     }
 
-    let start_idx = raw_lines.len().saturating_sub(MAX_OUTPUT_TAIL_LINES);
-    let tail_joined = raw_lines[start_idx..]
+    let tail_joined = raw_lines
         .iter()
         .map(|line| sanitize_single_line(line, MAX_OUTPUT_TAIL_BYTES))
         .collect::<Vec<_>>()

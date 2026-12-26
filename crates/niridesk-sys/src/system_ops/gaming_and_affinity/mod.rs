@@ -17,6 +17,37 @@ mod waydroid_scx;
 #[cfg(test)]
 mod tests;
 
+/// Canonical 17-character Bidi / invisible format character predicate.
+pub(super) fn is_bidi_or_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+pub(super) fn has_control_or_bidi(s: &str) -> bool {
+    s.chars().any(|c| c.is_control() || is_bidi_or_format_char(c))
+}
+
+pub(super) fn sanitize_single_line_text(raw: &str, max_bytes: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_bytes));
+    for ch in raw.chars() {
+        if ch.is_control() || is_bidi_or_format_char(ch) {
+            continue;
+        }
+        if out.len().saturating_add(ch.len_utf8()) > max_bytes {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 pub use cpu_gpu_affinity::{
     CpuCoreClass, CpuTopologyInfo, LogicalCpuInfo, RawCpuTopologySample, apply_cpu_affinity_to_pid,
     apply_cpu_affinity_to_pids, build_libc_cpu_set, classify_cpu_topology_entries,

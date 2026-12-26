@@ -15,11 +15,14 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::app_store_and_netsec::sanitize_single_line_bounded;
 use crate::resource_io::{SocketProtocol, SocketState, load_proc_net_socket_table_in};
 
 const MAX_PORT_PROC_PIDS: usize = 2048;
 const MAX_PORT_FDS_PER_PID: usize = 256;
 const MAX_PROC_COMM_BYTES: usize = 4 * 1024;
+const MAX_PROC_NAME_CHARS: usize = 128;
+const MAX_LISTENING_PORTS: usize = 4_096;
 
 /// Active listening TCP/UDP socket parsed from `/proc/net/*` or `ss -H -tulpn`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,38 +39,7 @@ pub struct ListeningPortInfo {
 /// whitespace BEFORE `is_control()` so `\t`/`\n`/`\r` never glue tokens) so untrusted
 /// `/proc/<pid>/comm` or `ss` output cannot spoof UI columns or logs.
 pub(super) fn sanitize_proc_name(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut prev_ws = true;
-    for ch in raw.chars() {
-        if matches!(
-            ch,
-            '\u{061C}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2060}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{FEFF}'
-        ) {
-            continue;
-        }
-        // Check whitespace BEFORE `is_control()` because `\t`/`\n`/`\r`/`\x0B`/`\x0C` match both.
-        if ch.is_whitespace() {
-            if !prev_ws {
-                out.push(' ');
-                prev_ws = true;
-            }
-            continue;
-        }
-        if ch.is_control() {
-            continue;
-        }
-        out.push(ch);
-        prev_ws = false;
-    }
-    if out.ends_with(' ') {
-        out.pop();
-    }
-    out
+    sanitize_single_line_bounded(raw, MAX_PROC_NAME_CHARS)
 }
 
 pub(super) fn is_public_bind_addr(raw_addr: &str) -> bool {
@@ -127,6 +99,9 @@ fn parse_ss_users_column(line: &str) -> (String, Option<u32>) {
 pub fn parse_ss_tulpn_output(raw: &str) -> Vec<ListeningPortInfo> {
     let mut out = Vec::new();
     for raw_line in raw.lines() {
+        if out.len() >= MAX_LISTENING_PORTS {
+            break;
+        }
         let line = raw_line.trim();
         if line.is_empty() {
             continue;
@@ -151,6 +126,9 @@ pub fn parse_ss_tulpn_output(raw: &str) -> Vec<ListeningPortInfo> {
         let Ok(port) = port_part.parse::<u16>() else {
             continue;
         };
+        if port == 0 {
+            continue;
+        }
         let local_addr = addr_part.to_string();
         let is_public_bind = is_public_bind_addr(&local_addr);
         let (process_name, pid) = parse_ss_users_column(line);

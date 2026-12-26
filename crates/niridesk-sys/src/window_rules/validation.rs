@@ -70,7 +70,21 @@ pub struct CustomWindowRule {
     pub enabled: bool,
 }
 
+/// Return `true` for the canonical 17 Unicode Bidi override/isolate and zero-width format chars.
+pub(crate) fn is_bidi_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
 /// Escape an arbitrary string for safe placement inside a double-quoted KDL literal `"..."`.
+/// Strips NUL, remaining ASCII control chars, and canonical 17-char Unicode Bidi format controls.
 pub fn escape_kdl_string(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 8);
     for ch in raw.chars() {
@@ -80,6 +94,7 @@ pub fn escape_kdl_string(raw: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if c.is_control() || is_bidi_format_char(c) => {}
             _ => out.push(ch),
         }
     }
@@ -87,9 +102,12 @@ pub fn escape_kdl_string(raw: &str) -> String {
 }
 
 pub(super) fn validate_no_control_chars(label: &str, value: &str) -> Result<(), SystemOpsError> {
-    if value.chars().any(char::is_control) {
+    if value
+        .chars()
+        .any(|c| c.is_control() || is_bidi_format_char(c))
+    {
         return Err(SystemOpsError::Validation(format!(
-            "{label} must not contain control or newline characters"
+            "{label} must not contain control, Bidi, or newline characters"
         )));
     }
     Ok(())
@@ -343,6 +361,11 @@ fn validate_optional_quantifier(chars: &[char], pos: &mut usize) -> Result<(), S
             }
             if *pos < chars.len() && chars[*pos] == '?' {
                 *pos += 1;
+            }
+            if *pos < chars.len() && matches!(chars[*pos], '*' | '+' | '?' | '{') {
+                return Err(SystemOpsError::Validation(
+                    "stacked quantifier in window rule regex".into(),
+                ));
             }
         }
         _ => {}

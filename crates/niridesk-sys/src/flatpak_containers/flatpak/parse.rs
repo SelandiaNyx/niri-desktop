@@ -12,14 +12,25 @@ use std::ffi::OsStr;
 use crate::system_ops::SystemOpsError;
 
 use super::super::common::{
-    DetachedLaunchSpec, build_scoped_launch_spec, sanitize_terminal_text, validate_flatpak_app_id,
+    DetachedLaunchSpec, build_scoped_launch_spec, sanitize_single_line, sanitize_terminal_text,
+    validate_flatpak_app_id,
 };
 use super::types::{FlatpakAppInfo, FlatpakPermission, FlatpakPermissions, FlatpakScope};
 
+const MAX_FLATPAK_LIST_BYTES: usize = 4 * 1024 * 1024;
+const MAX_FLATPAK_APPS: usize = 1024;
+const MAX_OVERRIDE_DISPLAY_BYTES: usize = 64 * 1024;
+
 /// Parse `flatpak list --app --columns=application,name,version,branch,origin,installation,size`.
 pub fn parse_flatpak_list_output(raw: &str) -> Vec<FlatpakAppInfo> {
+    if raw.len() > MAX_FLATPAK_LIST_BYTES {
+        return Vec::new();
+    }
     let mut apps = Vec::new();
     for line in raw.lines() {
+        if apps.len() >= MAX_FLATPAK_APPS {
+            break;
+        }
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.trim().is_empty() {
             continue;
@@ -33,18 +44,27 @@ pub fn parse_flatpak_list_output(raw: &str) -> Vec<FlatpakAppInfo> {
             continue;
         }
         let raw_name = cols.get(1).map_or("", |s| s.trim());
-        let name = if raw_name.is_empty() {
+        let clean_name = sanitize_single_line(raw_name, 128);
+        let name = if clean_name.is_empty() {
             app_id.to_string()
         } else {
-            raw_name.to_string()
+            clean_name
         };
-        let version = cols.get(2).map_or("", |s| s.trim()).to_string();
-        let branch = cols.get(3).map_or("", |s| s.trim()).to_string();
-        let origin = cols.get(4).map_or("", |s| s.trim()).to_string();
+        let version = cols
+            .get(2)
+            .map_or_else(String::new, |s| sanitize_single_line(s, 64));
+        let branch = cols
+            .get(3)
+            .map_or_else(String::new, |s| sanitize_single_line(s, 64));
+        let origin = cols
+            .get(4)
+            .map_or_else(String::new, |s| sanitize_single_line(s, 64));
         let scope = cols
             .get(5)
             .map_or(FlatpakScope::System, |s| FlatpakScope::from_installation(s));
-        let size = cols.get(6).map_or("", |s| s.trim()).to_string();
+        let size = cols
+            .get(6)
+            .map_or_else(String::new, |s| sanitize_single_line(s, 64));
 
         apps.push(FlatpakAppInfo {
             app_id: app_id.to_string(),
@@ -160,14 +180,21 @@ pub fn parse_flatpak_permissions(
     acc.apply_keyfile_text(info_text);
     acc.apply_keyfile_text(override_text);
 
-    let sanitized_override = sanitize_terminal_text(override_text).trim().to_string();
+    let mut sanitized_override = sanitize_terminal_text(override_text).trim().to_string();
+    if sanitized_override.len() > MAX_OVERRIDE_DISPLAY_BYTES {
+        let mut end = MAX_OVERRIDE_DISPLAY_BYTES;
+        while end > 0 && !sanitized_override.is_char_boundary(end) {
+            end -= 1;
+        }
+        sanitized_override.truncate(end);
+    }
     let has_user_overrides = sanitized_override.lines().any(|raw| {
         let t = raw.trim();
         !t.is_empty() && !t.starts_with('#') && !t.starts_with('[') && t.contains('=')
     });
 
     FlatpakPermissions {
-        app_id: app_id.to_string(),
+        app_id: sanitize_single_line(app_id, 255),
         network: acc.network,
         ipc: acc.ipc,
         wayland: acc.wayland,

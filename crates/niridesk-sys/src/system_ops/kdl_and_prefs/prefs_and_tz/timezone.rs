@@ -44,6 +44,7 @@ pub fn read_system_timezone() -> String {
         let s = resolved.to_string_lossy();
         if let Some(rel) = s.strip_prefix("/usr/share/zoneinfo/")
             && !rel.is_empty()
+            && is_valid_iana_timezone(rel)
         {
             return rel.to_string();
         }
@@ -67,7 +68,10 @@ pub fn list_available_timezones() -> Vec<String> {
         512 * 1024,
         false,
     ) {
-        for line in raw.lines() {
+        for line in raw.lines().take(4096) {
+            if zones.len() >= 1024 {
+                break;
+            }
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;

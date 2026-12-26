@@ -22,6 +22,7 @@ pub(super) fn sanitize_ws_slide_offset(offset: f32) -> f32 {
 
 pub(super) fn estimate_text_span_px(text: &str, ascii_px: i32, wide_px: i32) -> i32 {
     text.chars()
+        .filter(|&c| !c.is_control() && !is_bidi_format_char(c))
         .take(MAX_TEXT_MEASURE_CHARS)
         .fold(0_i32, |acc, c| {
             acc.saturating_add(if c.is_ascii() { ascii_px } else { wide_px })

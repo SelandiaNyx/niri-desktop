@@ -233,7 +233,13 @@ pub(crate) fn project_osd_payload_to_stage(
 }
 
 pub(crate) fn swatch_ring_uses_light_border(r: f64, g: f64, b: f64) -> bool {
-    let to_u8 = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let to_u8 = |v: f64| {
+        if !v.is_finite() {
+            0
+        } else {
+            (v.clamp(0.0, 1.0) * 255.0).round() as u8
+        }
+    };
     let c = Rgb::new(to_u8(r), to_u8(g), to_u8(b));
     c.contrast_ratio(Rgb::WHITE) >= c.contrast_ratio(Rgb::BLACK)
 }

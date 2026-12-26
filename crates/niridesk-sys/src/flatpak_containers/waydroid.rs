@@ -18,9 +18,13 @@ use crate::system_ops::{SystemOpsError, command_in_path};
 
 use super::common::{
     DetachedLaunchSpec, PROBE_TIMEOUT, build_scoped_launch_spec, executable_in_search_path,
-    run_cmd_captured, sanitize_terminal_text, spawn_detached_with_reaper, user_systemd_is_active,
-    validate_android_package_name,
+    run_cmd_captured, sanitize_single_line, sanitize_terminal_text, spawn_detached_with_reaper,
+    user_systemd_is_active, validate_android_package_name,
 };
+
+const MAX_WAYDROID_LIST_BYTES: usize = 4 * 1024 * 1024;
+const MAX_WAYDROID_APPS: usize = 1024;
+const MAX_CATEGORIES_PER_APP: usize = 32;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WaydroidSessionStatus {
@@ -55,10 +59,13 @@ pub fn default_waydroid_icons_dir() -> Option<PathBuf> {
     env::var_os("XDG_DATA_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
         .or_else(|| {
             env::var_os("HOME")
                 .filter(|v| !v.is_empty())
-                .map(|h| PathBuf::from(h).join(".local/share"))
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|h| h.join(".local/share"))
         })
         .map(|d| d.join("waydroid/data/icons"))
 }
@@ -74,22 +81,22 @@ pub fn parse_waydroid_status_output(raw: &str, waydroid_installed: bool) -> Wayd
             continue;
         };
         let key = k.trim().to_ascii_lowercase();
-        let val = v.trim();
+        let val = sanitize_single_line(v, 128);
         if val.is_empty() {
             continue;
         }
         match key.as_str() {
             "session" => {
-                status.session_state = val.to_string();
                 status.session_running = val.eq_ignore_ascii_case("RUNNING");
+                status.session_state = val;
             }
             "container" => {
-                status.container_state = val.to_string();
                 status.container_running = val.eq_ignore_ascii_case("RUNNING");
+                status.container_state = val;
             }
-            "ip address" => status.ip_address = Some(val.to_string()),
-            "wayland display" => status.wayland_display = Some(val.to_string()),
-            "vendor type" => status.vendor_type = Some(val.to_string()),
+            "ip address" => status.ip_address = Some(val),
+            "wayland display" => status.wayland_display = Some(val),
+            "vendor type" => status.vendor_type = Some(val),
             _ => {}
         }
     }
@@ -102,6 +109,9 @@ pub fn parse_waydroid_app_list_output(
     raw: &str,
     icons_dir: Option<&Path>,
 ) -> Vec<WaydroidAppInfo> {
+    if raw.len() > MAX_WAYDROID_LIST_BYTES {
+        return Vec::new();
+    }
     let mut apps = Vec::new();
     let mut seen_pkgs = HashSet::new();
 
@@ -115,12 +125,13 @@ pub fn parse_waydroid_app_list_output(
                      cats: &mut Vec<String>,
                      out: &mut Vec<WaydroidAppInfo>| {
         if let Some(pkg) = pkg_opt.take()
+            && out.len() < MAX_WAYDROID_APPS
             && validate_android_package_name(&pkg).is_ok()
             && seen_pkgs.insert(pkg.clone())
         {
             let name = name_opt
                 .take()
-                .map(|n| n.trim().to_string())
+                .map(|n| sanitize_single_line(&n, 128))
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| pkg.clone());
             let icon_path = icons_dir
@@ -154,9 +165,11 @@ pub fn parse_waydroid_app_list_output(
         } else if trimmed.trim_start().starts_with("categories:") {
             reading_cats = true;
         } else if reading_cats && (trimmed.starts_with('\t') || trimmed.starts_with(' ')) {
-            let cat = trimmed.trim();
-            if !cat.is_empty() {
-                cur_cats.push(cat.to_string());
+            if cur_cats.len() < MAX_CATEGORIES_PER_APP {
+                let cat = sanitize_single_line(trimmed, 128);
+                if !cat.is_empty() {
+                    cur_cats.push(cat);
+                }
             }
         } else {
             reading_cats = false;

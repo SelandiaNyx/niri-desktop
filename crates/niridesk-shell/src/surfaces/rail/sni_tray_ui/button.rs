@@ -185,7 +185,7 @@ pub(super) fn build_tray_button(
         let rid = reg_id;
         let scroll = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::BOTH_AXES);
         scroll.connect_scroll(move |_, dx, dy| {
-            if dy.abs() >= 0.05 {
+            if dy.is_finite() && dy.abs() >= 0.05 {
                 let delta = if dy > 0.0 { 1 } else { -1 };
                 let _ = tx.send(UiEvent::TrayScroll {
                     registered_id: rid.clone(),
@@ -194,7 +194,7 @@ pub(super) fn build_tray_button(
                 });
                 return glib::Propagation::Stop;
             }
-            if dx.abs() >= 0.05 {
+            if dx.is_finite() && dx.abs() >= 0.05 {
                 let delta = if dx > 0.0 { 1 } else { -1 };
                 let _ = tx.send(UiEvent::TrayScroll {
                     registered_id: rid.clone(),
@@ -212,26 +212,30 @@ pub(super) fn build_tray_button(
 }
 
 fn tray_anchor_coords(btn: &gtk4::Button, local_xy: Option<(f64, f64)>) -> (i32, i32) {
+    let safe_round = |v: f64| if v.is_finite() { v.round() as i32 } else { 0 };
     if let Some(native) = btn.native() {
         let (tx, ty) = native.surface_transform();
         let root_widget: &gtk4::Widget = native.upcast_ref();
-        if let Some((lx, ly)) = local_xy {
+        if let Some((lx, ly)) = local_xy
+            && lx.is_finite()
+            && ly.is_finite()
+        {
             let pt = gtk4::graphene::Point::new(lx as f32, ly as f32);
             if let Some(mapped) = btn.compute_point(root_widget, &pt) {
                 return (
-                    (f64::from(mapped.x()) + tx).round() as i32,
-                    (f64::from(mapped.y()) + ty).round() as i32,
+                    safe_round(f64::from(mapped.x()) + tx),
+                    safe_round(f64::from(mapped.y()) + ty),
                 );
             }
         }
         if let Some(bounds) = btn.compute_bounds(root_widget) {
             return (
-                (f64::from(bounds.x() + bounds.width() * 0.5) + tx).round() as i32,
-                (f64::from(bounds.y() + bounds.height() * 0.5) + ty).round() as i32,
+                safe_round(f64::from(bounds.x() + bounds.width() * 0.5) + tx),
+                safe_round(f64::from(bounds.y() + bounds.height() * 0.5) + ty),
             );
         }
     }
     local_xy
-        .map(|(lx, ly)| (lx.round() as i32, ly.round() as i32))
+        .map(|(lx, ly)| (safe_round(lx), safe_round(ly)))
         .unwrap_or((0, 0))
 }

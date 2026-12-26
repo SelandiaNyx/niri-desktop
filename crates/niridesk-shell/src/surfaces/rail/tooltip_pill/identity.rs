@@ -12,6 +12,7 @@ use niridesk_ipc::UiLocale;
 use niridesk_sys::{DesktopAppEntry, NiriWindow, SniItemSnapshot};
 
 use crate::daemon::match_desktop_app_for_stage;
+use crate::surfaces::mpris_shared::sanitize_mpris_text;
 
 /// Structured 2-line tooltip identity payload for `niridesk-stage` hover cards and fallback tips.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,12 +32,12 @@ impl RailTooltipCopy {
         tech_id: Option<String>,
         secondary: Option<String>,
     ) -> Self {
-        let primary = primary.into().trim().to_string();
+        let primary = sanitize_mpris_text(&primary.into(), 128);
         let tech_id = tech_id
-            .map(|t| t.trim().to_string())
+            .map(|t| sanitize_mpris_text(&t, 96))
             .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case(&primary));
         let secondary = secondary
-            .map(|s| s.trim().to_string())
+            .map(|s| sanitize_mpris_text(&s, 192))
             .filter(|s| !s.is_empty());
         Self {
             primary,

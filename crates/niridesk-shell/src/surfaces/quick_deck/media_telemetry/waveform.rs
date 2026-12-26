@@ -87,7 +87,7 @@ pub(in crate::surfaces::quick_deck) fn draw_compact_waveform(
     sunken_rgb: Rgb,
     grid_rgb: Rgb,
 ) {
-    if w <= 1.0 || h <= 1.0 {
+    if !w.is_finite() || !h.is_finite() || w <= 1.0 || h <= 1.0 {
         return;
     }
 
@@ -145,7 +145,8 @@ pub(in crate::surfaces::quick_deck) fn draw_compact_waveform(
     let usable_h = (h - pad_top - pad_bot).max(4.0);
 
     if samples.len() == 1 {
-        let norm = (f64::from(samples[0]) / 100.0).clamp(0.04, 1.0);
+        let s0 = if samples[0].is_finite() { samples[0] } else { 0.0 };
+        let norm = (f64::from(s0) / 100.0).clamp(0.04, 1.0);
         let y = pad_top + usable_h * (1.0 - norm);
         cr.set_source_rgba(sr, sg, sb, 0.24);
         cr.rectangle(0.0, y, w, h - y);
@@ -166,7 +167,8 @@ pub(in crate::surfaces::quick_deck) fn draw_compact_waveform(
         .enumerate()
         .map(|(i, &v)| {
             let x = (i as f64) * step_x;
-            let norm = (f64::from(v) / 100.0).clamp(0.03, 1.0);
+            let sv = if v.is_finite() { v } else { 0.0 };
+            let norm = (f64::from(sv) / 100.0).clamp(0.03, 1.0);
             let y = pad_top + usable_h * (1.0 - norm);
             (x, y)
         })

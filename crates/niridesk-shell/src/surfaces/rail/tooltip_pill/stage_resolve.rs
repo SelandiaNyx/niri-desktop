@@ -14,6 +14,17 @@ use super::identity::{RailTooltipCopy, resolve_running_app_identity, resolve_tra
 use super::surface::format_rate_short;
 use crate::state::{ShellModel, local_clock_parts, month_en_short, weekday_short};
 
+fn finite_pct(v: f32) -> f32 {
+    if v.is_finite() { v.clamp(0.0, 100.0) } else { 0.0 }
+}
+
+fn finite_temp_label(raw: Option<f32>, loc: UiLocale) -> String {
+    match raw.filter(|c| c.is_finite() && *c > -40.0 && *c < 150.0) {
+        Some(c) => format!("{c:.0}°C"),
+        None => tr(loc, "无温度传感器", "No temp sensor").to_string(),
+    }
+}
+
 /// Resolve structured rich tooltip identity for any Stage rail hit-target key.
 pub(crate) fn resolve_stage_rail_tooltip_rich(
     model: &ShellModel,
@@ -77,11 +88,8 @@ pub(crate) fn resolve_stage_rail_tooltip_rich(
         }
         "telem_cpu" | "telem_sys" => {
             if let Some(t) = model.telemetry.as_ref() {
-                let pct = t.cpu.usage_percent.clamp(0.0, 100.0);
-                let temp = match t.cpu.package_temp_c {
-                    Some(c) => format!("{c:.0}°C"),
-                    None => tr(loc, "无温度传感器", "No temp sensor").to_string(),
-                };
+                let pct = finite_pct(t.cpu.usage_percent);
+                let temp = finite_temp_label(t.cpu.package_temp_c, loc);
                 Some(match loc {
                     UiLocale::ZhCn => RailTooltipCopy::new(
                         format!("处理器占用 {pct:.0}%"),
@@ -104,11 +112,8 @@ pub(crate) fn resolve_stage_rail_tooltip_rich(
         }
         "telem_gpu" => {
             if let Some(g) = model.telemetry.as_ref().and_then(|t| t.primary_gpu()) {
-                let pct = g.busy_percent.clamp(0.0, 100.0);
-                let temp = match g.pkg_temp_c {
-                    Some(c) => format!("{c:.0}°C"),
-                    None => tr(loc, "无温度传感器", "No temp sensor").to_string(),
-                };
+                let pct = finite_pct(g.busy_percent);
+                let temp = finite_temp_label(g.pkg_temp_c, loc);
                 Some(match loc {
                     UiLocale::ZhCn => RailTooltipCopy::new(
                         format!("显卡占用 {pct:.0}%"),
@@ -131,13 +136,10 @@ pub(crate) fn resolve_stage_rail_tooltip_rich(
         }
         "telem_mem" => {
             if let Some(t) = model.telemetry.as_ref() {
-                let pct = t.memory.usage_percent.clamp(0.0, 100.0);
+                let pct = finite_pct(t.memory.usage_percent);
                 let used = t.memory.used_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
                 let total = t.memory.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-                let temp = match t.memory_temp_c() {
-                    Some(c) => format!("{c:.0}°C"),
-                    None => tr(loc, "无温度传感器", "No temp sensor").to_string(),
-                };
+                let temp = finite_temp_label(t.memory_temp_c(), loc);
                 Some(match loc {
                     UiLocale::ZhCn => RailTooltipCopy::new(
                         format!("内存 {pct:.0}%"),

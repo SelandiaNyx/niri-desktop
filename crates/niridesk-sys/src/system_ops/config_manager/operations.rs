@@ -22,7 +22,8 @@ use crate::fs_safe;
 use crate::niri::validate_niri_config;
 
 use super::backups::{
-    create_config_backup_bytes, run_pkexec_args, sanitize_backup_dir_name, write_staged_polkit_file,
+    MAX_BACKUP_DIR_SCAN_ITEMS, create_config_backup_bytes, prune_old_backups, run_pkexec_args,
+    sanitize_backup_dir_name, write_staged_polkit_file,
 };
 use super::path_guard::is_isolated_user_dropin_spec;
 use super::validators::{
@@ -33,7 +34,7 @@ use super::validators::{
 use super::super::{command_in_path, copy_kdl_tree, create_unique_stage_dir};
 use super::{
     ConfigBackupMeta, ConfigCatalogEntry, ConfigFilesManager, ConfigSyntaxKind,
-    MAX_CONFIG_FILE_BYTES, SystemOpsError, atomic_write_file,
+    MAX_CONFIG_BACKUPS_PER_SPEC, MAX_CONFIG_FILE_BYTES, SystemOpsError,
 };
 
 fn user_config_file_mode(spec_id: &str) -> u32 {
@@ -258,10 +259,11 @@ impl ConfigFilesManager {
             let args = self.build_polkit_install_args(&staged.file_path, &entry)?;
             run_pkexec_args(&args).await?;
         } else {
-            atomic_write_file(
+            fs_safe::atomic_write_bytes_strict(
                 &entry.path,
                 proposed_text.as_bytes(),
                 user_config_file_mode(spec_id),
+                reject_symlink,
             )?;
         }
         Ok(backup_meta)
@@ -270,11 +272,17 @@ impl ConfigFilesManager {
     /// List timestamped backups for `spec_id` newest-first.
     pub fn list_backups(&self, spec_id: &str) -> Vec<ConfigBackupMeta> {
         let spec_dir = self.backups_root.join(sanitize_backup_dir_name(spec_id));
+        let Ok(dir_meta) = fs::symlink_metadata(&spec_dir) else {
+            return Vec::new();
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            return Vec::new();
+        }
         let Ok(entries) = fs::read_dir(&spec_dir) else {
             return Vec::new();
         };
         let mut out = Vec::new();
-        for item in entries.flatten() {
+        for item in entries.take(MAX_BACKUP_DIR_SCAN_ITEMS).flatten() {
             let path = item.path();
             if path.extension().and_then(|e| e.to_str()) != Some("bak") {
                 continue;
@@ -284,7 +292,9 @@ impl ConfigFilesManager {
                 .trim_end_matches(".bak")
                 .parse::<u64>()
                 .unwrap_or(0);
-            let byte_len = item.metadata().map_or(0, |m| m.len());
+            // Never follow symlinks when stating backup metadata; symlinked `.bak` entries stay
+            // visible so `undo_last_change` explicitly rejects them with `PermissionDenied`.
+            let byte_len = fs::symlink_metadata(&path).map_or(0, |m| m.len());
             out.push(ConfigBackupMeta {
                 backup_id: fname,
                 spec_id: spec_id.to_string(),
@@ -307,6 +317,7 @@ impl ConfigFilesManager {
             ));
         }
         self.verify_safe_entry_path(&entry)?;
+        let reject_symlink = is_isolated_user_dropin_spec(&entry.id);
         let mut backups = self.list_backups(spec_id);
         let Some(latest) = backups.drain(..).next() else {
             return Err(SystemOpsError::Validation(format!(
@@ -332,15 +343,21 @@ impl ConfigFilesManager {
             let args = self.build_polkit_install_args(&staged.file_path, &entry)?;
             run_pkexec_args(&args).await?;
         } else {
-            atomic_write_file(&entry.path, text.as_bytes(), user_config_file_mode(spec_id))?;
+            fs_safe::atomic_write_bytes_strict(
+                &entry.path,
+                text.as_bytes(),
+                user_config_file_mode(spec_id),
+                reject_symlink,
+            )?;
         }
         // Archive the applied snapshot into `restored/` so repeated Undo steps back through history.
         if let Some(parent) = latest.backup_path.parent()
             && let Some(fname) = latest.backup_path.file_name()
         {
             let restored_dir = parent.join("restored");
-            if fs::create_dir_all(&restored_dir).is_ok() {
+            if fs_safe::ensure_owned_private_dir(&restored_dir).is_ok() {
                 let _ = fs::rename(&latest.backup_path, restored_dir.join(fname));
+                prune_old_backups(&restored_dir, MAX_CONFIG_BACKUPS_PER_SPEC);
             }
         }
         Ok(latest)

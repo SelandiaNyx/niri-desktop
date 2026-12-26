@@ -8,8 +8,8 @@
 //! - Send `SIGSTOP`/`SIGCONT` strictly to verified user-owned non-protected processes.
 //!
 //! Boundaries & safety:
-//! - Intentionally reads `/proc/<pid>/status` and `/proc/<pid>/stat` without `O_NOFOLLOW` because
-//!   procfs entries are kernel-managed virtual files rather than user-writable paths.
+//! - Opens regular procfs metadata files (`/proc/<pid>/status`, `/proc/<pid>/stat`) with
+//!   `O_NOFOLLOW | O_NONBLOCK` and bounded reads via `fs_safe::read_string_bounded_strict`.
 //! - Every `unsafe` call (`geteuid`, `setpriority`, `kill`) carries an explicit `// SAFETY:` proof.
 
 use std::fs;
@@ -25,7 +25,7 @@ const MAX_PROC_META_BYTES: usize = 64 * 1024;
 
 /// Verify that `pid` is safe to control (`pid > 1`, `pid != self`, and owned by the active `geteuid()`).
 pub fn verify_user_controllable_pid(pid: i32) -> Result<(), SystemOpsError> {
-    if pid <= 1 || pid == std::process::id() as i32 {
+    if pid <= 1 || (pid as u32) == std::process::id() {
         return Err(SystemOpsError::PermissionDenied(format!(
             "refusing to control protected PID {pid}"
         )));
@@ -33,7 +33,7 @@ pub fn verify_user_controllable_pid(pid: i32) -> Result<(), SystemOpsError> {
 
     let status_path = PathBuf::from(format!("/proc/{pid}/status"));
     let status_txt =
-        match crate::fs_safe::read_string_bounded_strict(&status_path, MAX_PROC_META_BYTES, false) {
+        match crate::fs_safe::read_string_bounded_strict(&status_path, MAX_PROC_META_BYTES, true) {
         Ok(txt) => txt,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Err(SystemOpsError::Validation(format!(
@@ -120,7 +120,7 @@ pub async fn set_process_nice(pid: i32, nice: i32) -> Result<(), SystemOpsError>
     let status_txt = match crate::fs_safe::read_string_bounded_strict(
         &proc_dir.join("status"),
         MAX_PROC_META_BYTES,
-        false,
+        true,
     ) {
         Ok(txt) => txt,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -138,7 +138,7 @@ pub async fn set_process_nice(pid: i32, nice: i32) -> Result<(), SystemOpsError>
     let current_nice = crate::fs_safe::read_string_bounded_strict(
         &proc_dir.join("stat"),
         MAX_PROC_META_BYTES,
-        false,
+        true,
     )
     .ok()
     .and_then(|s| parse_proc_stat_nice(&s));

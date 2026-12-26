@@ -209,7 +209,21 @@ pub(super) fn is_polkit_auth_denial(code: i32, stderr: &str) -> bool {
         || lower.contains("interactive authentication required")
 }
 
-/// Strip ANSI CSI/OSC escape sequences and unsafe control characters while preserving `\n` and `\t`.
+/// Return `true` for the canonical 17 Unicode Bidi override/isolate and zero-width format chars.
+pub(super) fn is_bidi_or_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Strip ANSI CSI/OSC/DCS/APC/PM/SOS escape sequences, canonical 17-char Unicode Bidi format
+/// controls, and unsafe control characters while preserving `\n` and `\t`.
 pub fn sanitize_terminal_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
@@ -224,7 +238,7 @@ pub fn sanitize_terminal_text(raw: &str) -> String {
                         }
                     }
                 }
-                Some(']') => {
+                Some(']' | 'P' | '^' | '_' | 'X') => {
                     chars.next();
                     while let Some(seq_ch) = chars.next() {
                         if seq_ch == '\x07' || (seq_ch == '\x1b' && chars.peek() == Some(&'\\')) {
@@ -239,6 +253,9 @@ pub fn sanitize_terminal_text(raw: &str) -> String {
             }
             continue;
         }
+        if is_bidi_or_format_char(ch) {
+            continue;
+        }
         if ch == '\r' {
             if chars.peek() != Some(&'\n') {
                 out.push('\n');
@@ -248,6 +265,41 @@ pub fn sanitize_terminal_text(raw: &str) -> String {
         if ch == '\n' || ch == '\t' || !ch.is_control() {
             out.push(ch);
         }
+    }
+    out
+}
+
+/// Sanitize untrusted single-line metadata (strips ANSI escapes, 17-char Bidi, and control chars;
+/// collapses whitespace before `is_control()` so `\t`/`\n`/`\r` normalize to single spaces).
+pub(super) fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let stripped = sanitize_terminal_text(raw);
+    let mut out = String::new();
+    let mut prev_ws = true;
+    let mut count = 0_usize;
+    for ch in stripped.chars() {
+        if ch.is_whitespace() {
+            if !prev_ws && count < max_chars {
+                out.push(' ');
+                count += 1;
+                prev_ws = true;
+            }
+            continue;
+        }
+        if ch.is_control() || is_bidi_or_format_char(ch) {
+            continue;
+        }
+        if count >= max_chars {
+            break;
+        }
+        out.push(ch);
+        count += 1;
+        prev_ws = false;
+    }
+    if out.ends_with(' ') {
+        out.pop();
     }
     out
 }

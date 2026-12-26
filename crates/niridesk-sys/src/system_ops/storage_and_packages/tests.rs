@@ -166,3 +166,49 @@ fn collects_udisks2_removable_filesystems_and_skips_protected_root() {
     assert_eq!(drives[0].mountpoint.as_deref(), Some("/run/media/test/USBKEY"));
     assert!(drives[0].removable);
 }
+
+#[test]
+fn journal_and_udisks2_strip_canonical_17_bidi_and_bound_array_integers() {
+    let bidi_all = "\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}";
+    let cleaned = sanitize_journal_message(&format!("ok{bidi_all}\u{0085}\u{009B}!"));
+    assert_eq!(cleaned, "ok!");
+
+    let json_line = serde_json::json!({
+        "__REALTIME_TIMESTAMP": "1",
+        "PRIORITY": 99,
+        "_SYSTEMD_USER_UNIT": format!("app{bidi_all}.service"),
+        "MESSAGE": [b'h', 999, b'i'],
+    })
+    .to_string();
+    let entries = parse_journalctl_json_lines(&json_line, "");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].priority, 7);
+    assert_eq!(entries[0].unit, "app.service");
+    assert_eq!(entries[0].message, "hi");
+
+    let mut objects: UdisksManagedObjects = HashMap::new();
+    let drive_path =
+        zbus::OwnedObjectPath::try_from("/org/freedesktop/UDisks2/drives/USB_BIDI").unwrap();
+    let mut drive_props = HashMap::new();
+    drive_props.insert("Removable".to_string(), Variant::from(true).try_to_owned().unwrap());
+    let mut drive_ifaces = HashMap::new();
+    drive_ifaces.insert("org.freedesktop.UDisks2.Drive".to_string(), drive_props);
+    objects.insert(drive_path.clone(), drive_ifaces);
+
+    let part_path =
+        zbus::OwnedObjectPath::try_from("/org/freedesktop/UDisks2/block_devices/sdc1").unwrap();
+    let mut block = HashMap::new();
+    block.insert("Device".to_string(), Variant::from(b"/dev/sdc1\0".to_vec()).try_to_owned().unwrap());
+    block.insert("IdType".to_string(), Variant::from(format!("ext4{bidi_all}")).try_to_owned().unwrap());
+    block.insert("IdLabel".to_string(), Variant::from(format!("USB{bidi_all}\x07")).try_to_owned().unwrap());
+    block.insert("Drive".to_string(), Variant::from(drive_path).try_to_owned().unwrap());
+    let mut ifaces = HashMap::new();
+    ifaces.insert("org.freedesktop.UDisks2.Block".to_string(), block);
+    ifaces.insert("org.freedesktop.UDisks2.Filesystem".to_string(), HashMap::new());
+    objects.insert(part_path, ifaces);
+
+    let drives = collect_udisks2_removable(&objects);
+    assert_eq!(drives.len(), 1);
+    assert_eq!(drives[0].label, "USB");
+    assert_eq!(drives[0].fstype, "ext4");
+}

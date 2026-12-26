@@ -12,7 +12,7 @@
 
 use std::env;
 use std::fs;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
@@ -43,6 +43,7 @@ pub(super) fn validate_nm_connection_name(connection_name: &str) -> Result<&str,
     let trimmed = connection_name.trim();
     if connection_name.is_empty()
         || trimmed.is_empty()
+        || connection_name.len() > 256
         || connection_name.starts_with('-')
         || trimmed.starts_with('-')
         || connection_name.contains('\0')
@@ -56,8 +57,18 @@ pub(super) fn validate_nm_connection_name(connection_name: &str) -> Result<&str,
 }
 
 fn parse_canonical_ip(raw: &str) -> Option<IpAddr> {
-    let host = raw.trim().split('%').next()?;
-    host.parse::<IpAddr>().ok()
+    let trimmed = raw.trim();
+    if let Some((addr, zone)) = trimmed.split_once('%') {
+        if zone.is_empty()
+            || !zone
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        {
+            return None;
+        }
+        return addr.parse::<Ipv6Addr>().ok().map(IpAddr::V6);
+    }
+    trimmed.parse::<IpAddr>().ok()
 }
 
 /// Match an active DNS server list against a built-in [`DnsPreset`] (`None` when custom, router

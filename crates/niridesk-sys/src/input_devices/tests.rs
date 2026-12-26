@@ -350,3 +350,37 @@ fn extended_mime_roles_validate_args_and_match_desktop_files() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn sanitizes_bidi_controls_and_bounds_proc_input_and_desktop_ids() {
+    let bidi_all = "\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}";
+    assert!(validate_desktop_entry_id(".desktop").is_err());
+    for ch in bidi_all.chars() {
+        let bad = format!("app{ch}.desktop");
+        assert!(validate_desktop_entry_id(&bad).is_err(), "bidi U+{:04X}", ch as u32);
+    }
+
+    let huge_prefix = "0 ".repeat(80);
+    let raw = format!(
+        "I: Bus=0003 Vendor=046d Product=c077 Version=0111\n\
+         N: Name=\"Key{bidi_all}\x1bboard\"\n\
+         P: Phys=usb-1\u{202E}/input0\n\
+         S: Sysfs=/devices/usb1\x07\n\
+         H: Handlers=kbd sysrq event7 {}\n\
+         B: EV=120013\n\
+         B: KEY={huge_prefix}fffffffffffffffe\n",
+        (0..40).map(|i| format!("extra{i}")).collect::<Vec<_>>().join(" ")
+    );
+    let list = parse_proc_bus_input_devices(&raw);
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].name, "Keyboard");
+    assert_eq!(list[0].phys, "usb-1/input0");
+    assert_eq!(list[0].sysfs_path, "/devices/usb1");
+    assert_eq!(list[0].handlers.len(), 32);
+
+    let profile = parse_fcitx5_profile(&format!(
+        "[Groups/0]\nName=默认{bidi_all}\x07\n[Groups/0/Items/0]\nName=ri\u{202E}me\n"
+    ));
+    assert_eq!(profile.active_group.as_deref(), Some("默认"));
+    assert_eq!(profile.configured_ims, vec!["rime"]);
+}

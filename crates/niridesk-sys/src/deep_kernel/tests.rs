@@ -154,6 +154,8 @@ SCX_FLAGS='-s 700 -S'
         let intel_on = build_cpu_turbo_polkit_args_for(&intel_cpu, true).unwrap();
         assert_eq!(intel_on[4], "0");
         assert_eq!(intel_on[5], "/sys/devices/system/cpu/intel_pstate/no_turbo");
+        assert!(intel_on[2].contains("[ -L \"$2\" ]"));
+        assert!(intel_on[2].contains("case \"$1\" in 0|1)"));
         let intel_off = build_cpu_turbo_polkit_args_for(&intel_cpu, false).unwrap();
         assert_eq!(intel_off[4], "1");
 
@@ -226,6 +228,11 @@ SCX_FLAGS='-s 700 -S'
             Duration::from_millis(50),
         ));
         assert!(build_cpu_epp_polkit_args("bad-epp", &intel_status.available_epps).is_err());
+        let bidi_gov_err =
+            build_cpu_governor_polkit_args("bad\u{202E}\x07gov", &intel_status.available_governors)
+                .unwrap_err()
+                .to_string();
+        assert!(!bidi_gov_err.contains('\u{202E}') && !bidi_gov_err.contains('\x07'));
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -323,6 +330,29 @@ SCX_FLAGS='-s 700 -S'
         assert_eq!(depth[1].vulkan_icds, vec!["libvulkan_radeon.so (1.4.300)"]);
         assert_eq!(depth[1].vaapi_drivers, vec!["radeonsi_drv_video.so"]);
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pci_rebar_rejects_double_prefix_and_sanitizes_icd_vaapi_names() {
+        assert!(!parse_pci_resource_rebar(
+            "0x0x0000000000000000 0x0x00000000ffffffff 0x0x000000000014220c\n"
+        ));
+        let tmp = unique_tmp_dir("gpu-bidi");
+        let vk_dir = tmp.join("vulkan");
+        let dri_dir = tmp.join("dri");
+        fs::create_dir_all(&vk_dir).unwrap();
+        fs::create_dir_all(&dri_dir).unwrap();
+        fs::write(
+            vk_dir.join("intel_icd.json"),
+            "{\"ICD\":{\"api_version\":\"1.4\u{202E}\",\"library_path\":\"/usr/lib/libvulkan_intel\u{2066}.so\"}}",
+        )
+        .unwrap();
+        fs::write(dri_dir.join("iHD\u{202E}_drv_video.so"), b"").unwrap();
+        let icds = scan_vulkan_icds_in(&vk_dir);
+        assert_eq!(icds, vec!["libvulkan_intel.so (1.4)"]);
+        let drivers = scan_vaapi_drivers_in(&dri_dir);
+        assert_eq!(drivers, vec!["iHD_drv_video.so"]);
         let _ = fs::remove_dir_all(&tmp);
     }
 

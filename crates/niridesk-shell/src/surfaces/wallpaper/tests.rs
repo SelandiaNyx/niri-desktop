@@ -40,6 +40,8 @@ fn wallpaper_rect_sanitization_handles_extreme_ratios_and_degenerate_inputs() {
     assert_eq!(sanitize_wallpaper_rect(f64::NAN, 0.0, 100.0, 100.0), None);
     assert_eq!(sanitize_wallpaper_rect(0.0, 0.0, 0.0, 100.0), None);
     assert_eq!(sanitize_wallpaper_rect(0.0, 0.0, -5.0, 100.0), None);
+    assert_eq!(sanitize_wallpaper_rect(f64::MAX, 0.0, 100.0, 100.0), None);
+    assert_eq!(sanitize_wallpaper_rect(0.0, 0.0, f64::MAX, 100.0), None);
 
     // Extreme 32:9 ultrawide (5120x1440) with 9:16 portrait media (1080x1920)
     let prefs = WallpaperDisplayPrefs::default();

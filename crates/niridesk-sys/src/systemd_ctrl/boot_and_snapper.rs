@@ -11,9 +11,11 @@ use serde_json::Value;
 
 use crate::cmd_env::{SessionEnvScope, sanitized_tokio_command};
 use crate::polkit::run_command_output_bounded_async;
+use crate::process_ctrl::sanitize_display_text;
 
 /// Cap stdout/stderr captured from `systemd-analyze` and `snapper` probes to 2 MiB.
 const MAX_PROBE_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SNAPPER_CONFIGS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BootBlameEntry {
@@ -81,8 +83,9 @@ pub fn parse_systemd_duration_ms(raw: &str) -> Option<u64> {
         parsed_any = true;
     }
 
-    if parsed_any && total_ms.is_finite() && total_ms >= 0.0 {
-        Some(total_ms.round() as u64)
+    let rounded = total_ms.round();
+    if parsed_any && rounded.is_finite() && rounded >= 0.0 && rounded < (u64::MAX as f64) {
+        Some(rounded as u64)
     } else {
         None
     }
@@ -103,7 +106,7 @@ pub fn parse_systemd_analyze_time(raw: &str) -> BootTimeSummary {
     else {
         return BootTimeSummary {
             available: false,
-            summary_line: trimmed_lines.first().copied().unwrap_or("").to_string(),
+            summary_line: sanitize_display_text(trimmed_lines.first().copied().unwrap_or("")),
             ..BootTimeSummary::default()
         };
     };
@@ -120,7 +123,7 @@ pub fn parse_systemd_analyze_time(raw: &str) -> BootTimeSummary {
 
     let mut summary = BootTimeSummary {
         available: total_ms.is_some(),
-        summary_line: startup_line.to_string(),
+        summary_line: sanitize_display_text(startup_line),
         total_ms,
         ..BootTimeSummary::default()
     };
@@ -168,18 +171,20 @@ pub fn parse_systemd_analyze_blame(raw: &str, limit: usize) -> Vec<BootBlameEntr
         let Some((dur_raw, unit_raw)) = trimmed.rsplit_once(char::is_whitespace) else {
             continue;
         };
-        let unit = unit_raw.trim();
-        if unit.is_empty() || !unit.contains('.') {
+        let unit = sanitize_display_text(unit_raw);
+        if unit.is_empty() || !unit.contains('.') || unit.chars().any(char::is_whitespace) {
             continue;
         }
         let Some(duration_ms) = parse_systemd_duration_ms(dur_raw) else {
             continue;
         };
-        let duration_label = dur_raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        let duration_label = sanitize_display_text(
+            &dur_raw.split_whitespace().collect::<Vec<_>>().join(" "),
+        );
         entries.push(BootBlameEntry {
             duration_ms,
             duration_label,
-            unit: unit.to_string(),
+            unit,
         });
         if entries.len() >= limit {
             break;
@@ -259,6 +264,7 @@ fn is_safe_snapper_config_name(name: &str) -> bool {
         && name.len() <= 64
         && !name.starts_with('-')
         && !name.starts_with('.')
+        && !name.contains("..")
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
@@ -273,7 +279,7 @@ pub fn parse_snapper_configs_json(raw: &str) -> Vec<String> {
         return Vec::new();
     };
     let mut configs = Vec::new();
-    for item in arr {
+    for item in arr.iter().take(MAX_SNAPPER_CONFIGS) {
         if let Some(cfg) = item
             .get("config")
             .and_then(Value::as_str)
@@ -298,6 +304,9 @@ pub fn parse_snapper_json(raw: &str, limit: usize) -> Vec<SnapperSnapshotEntry> 
 
     let mut entries = Vec::new();
     for (config, arr_val) in map {
+        if !is_safe_snapper_config_name(&config) {
+            continue;
+        }
         let Some(arr) = arr_val.as_array() else {
             continue;
         };
@@ -311,24 +320,15 @@ pub fn parse_snapper_json(raw: &str, limit: usize) -> Vec<SnapperSnapshotEntry> 
             if id == 0 {
                 continue;
             }
-            let snap_type = item
-                .get("type")
-                .and_then(Value::as_str)
-                .unwrap_or("single")
-                .trim()
-                .to_string();
-            let date = item
-                .get("date")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let description = item
-                .get("description")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string();
+            let snap_type = sanitize_display_text(
+                item.get("type").and_then(Value::as_str).unwrap_or("single"),
+            );
+            let date = sanitize_display_text(
+                item.get("date").and_then(Value::as_str).unwrap_or(""),
+            );
+            let description = sanitize_display_text(
+                item.get("description").and_then(Value::as_str).unwrap_or(""),
+            );
 
             entries.push(SnapperSnapshotEntry {
                 config: config.clone(),

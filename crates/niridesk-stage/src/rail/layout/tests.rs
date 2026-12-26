@@ -629,3 +629,27 @@ use crate::cli::StageEdge;
             matches!(&b.target, RailHitTarget::CustomCapsule(id) if id == "ollama")
         }));
     }
+
+    #[test]
+    fn tray_fallback_badge_strips_bidi_and_control_chars() {
+        let theme = default_preset().resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
+        let mut st = sample_state("floating_islands", "top");
+        st.show_tray = true;
+        st.tray_items = vec![
+            StageRailTrayItem {
+                item_id: ":1.1/SNI".to_string(),
+                label: "\u{202E}\u{2066}\u{0007}".to_string(),
+                has_menu: false,
+                icon_hash: 0,
+            },
+            StageRailTrayItem {
+                item_id: ":1.2/SNI".to_string(),
+                label: "\u{202E}X\u{0007}Y\u{2069}".to_string(),
+                has_menu: false,
+                icon_hash: 0,
+            },
+        ];
+        let scene = build_rail_scene_layout(&st, &theme, StageEdge::Top, 1920, 1080, 8, 14, None, 0.0);
+        assert!(scene.texts.iter().any(|t| t.text == "XY"));
+        assert!(!scene.texts.iter().any(|t| t.text.contains('\u{202E}') || t.text.contains('\u{0007}')));
+    }

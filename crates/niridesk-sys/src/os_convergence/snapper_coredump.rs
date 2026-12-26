@@ -17,6 +17,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::cmd_env::{SessionEnvScope, resolve_abs_bin_in_path, sanitized_std_command};
+use crate::passkey::{has_control_or_bidi, is_bidi_or_format_char, sanitize_label_text};
 use crate::polkit::{run_command_output_bounded_sync, run_pkexec_sync};
 use crate::system_ops::SystemOpsError;
 
@@ -79,11 +80,7 @@ pub struct CoredumpInventory {
 }
 
 fn sanitize_text(raw: &str) -> String {
-    raw.chars()
-        .filter(|c| !c.is_control() || *c == ' ')
-        .collect::<String>()
-        .trim()
-        .to_string()
+    sanitize_label_text(raw, 1024)
 }
 
 /// Strictly validate a Snapper config name (`^[A-Za-z0-9_-]{1,32}$`).
@@ -106,20 +103,13 @@ pub fn validate_snapper_config_name(cfg: &str) -> Result<&str, SystemOpsError> {
 /// Validate a single-file restore path, blocking traversal and critical auth/boot files.
 pub fn validate_restore_target_path(path: &str) -> Result<&str, SystemOpsError> {
     let s = path.trim();
-    if !s.starts_with('/')
-        || s.len() > 1024
-        || s.contains('\0')
-        || s.chars().any(char::is_control)
-        || s.split('/').any(|seg| seg == "..")
-    {
-        return Err(SystemOpsError::Validation(format!(
-            "unsafe restore target path: {path:?}"
-        )));
+    if !s.starts_with('/') || s.len() > 1024 || has_control_or_bidi(s) || s.split('/').any(|seg| seg == "..") {
+        return Err(SystemOpsError::Validation(format!("unsafe restore target path: {path:?}")));
     }
-    if PROTECTED_RESTORE_PATHS.contains(&s) || s.starts_with("/etc/sudoers.d/") {
-        return Err(SystemOpsError::PermissionDenied(format!(
-            "refusing to overwrite protected system file: {s}"
-        )));
+    let segs: Vec<&str> = s.split('/').filter(|seg| !seg.is_empty() && *seg != ".").collect();
+    let norm = format!("/{}", segs.join("/"));
+    if segs.is_empty() || PROTECTED_RESTORE_PATHS.contains(&norm.as_str()) || norm == "/etc/sudoers.d" || norm.starts_with("/etc/sudoers.d/") {
+        return Err(SystemOpsError::PermissionDenied(format!("refusing to overwrite protected system file: {s}")));
     }
     Ok(s)
 }
@@ -254,7 +244,7 @@ pub fn probe_snapper_inventory(config: &str) -> SnapperInventory {
             snapper_installed: true,
             configs,
             snapshots: Vec::new(),
-            error: Some(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+            error: Some(sanitize_text(&String::from_utf8_lossy(&out.stderr))),
         },
         Err(e) => SnapperInventory {
             snapper_installed: true,
@@ -282,9 +272,7 @@ pub fn query_snapper_diff(
     )
     .map_err(map_pkexec_err)?;
     if !out.status.success() {
-        return Err(SystemOpsError::CommandFailed(
-            String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        ));
+        return Err(SystemOpsError::CommandFailed(sanitize_text(&String::from_utf8_lossy(&out.stderr))));
     }
     Ok(parse_snapper_status_diff(&String::from_utf8_lossy(&out.stdout)))
 }
@@ -324,9 +312,7 @@ pub fn restore_snapper_file_via_polkit(
     let out = run_pkexec_sync(&args, Duration::from_secs(30), "snapper undochange")
         .map_err(map_pkexec_err)?;
     if !out.status.success() {
-        return Err(SystemOpsError::CommandFailed(
-            String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        ));
+        return Err(SystemOpsError::CommandFailed(sanitize_text(&String::from_utf8_lossy(&out.stderr))));
     }
     Ok(())
 }
@@ -358,9 +344,7 @@ pub fn run_snapper_cleanup_via_polkit(config: &str, algo: &str) -> Result<(), Sy
     let out = run_pkexec_sync(&args, Duration::from_secs(30), "snapper cleanup")
         .map_err(map_pkexec_err)?;
     if !out.status.success() {
-        return Err(SystemOpsError::CommandFailed(
-            String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        ));
+        return Err(SystemOpsError::CommandFailed(sanitize_text(&String::from_utf8_lossy(&out.stderr))));
     }
     Ok(())
 }
@@ -378,7 +362,7 @@ pub fn parse_coredump_filename(name: &str) -> Option<(String, u32, u32, u64)> {
     let pid = parts[n - 3].parse::<u32>().ok()?;
     let _boot = parts[n - 4];
     let uid = parts[n - 5].parse::<u32>().ok()?;
-    let comm = parts[..n - 5].join(".");
+    let comm = sanitize_text(&parts[..n - 5].join("."));
     if comm.is_empty() {
         return None;
     }
@@ -397,7 +381,10 @@ pub fn scan_coredump_dir_in(dir: &Path) -> CoredumpInventory {
     let mut entries = Vec::new();
     let mut total_bytes = 0_u64;
     for item in rd.flatten() {
-        let filename = item.file_name().to_string_lossy().into_owned();
+        if !item.file_type().is_ok_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let filename = sanitize_text(&item.file_name().to_string_lossy());
         let Some((comm, uid, pid, timestamp_us)) = parse_coredump_filename(&filename) else {
             continue;
         };
@@ -427,25 +414,32 @@ pub fn scan_coredump_dir() -> CoredumpInventory {
 }
 
 fn redact_home_paths(raw: &str) -> String {
-    let mut out = Vec::new();
-    for line in raw.lines() {
-        let mut s = line.to_string();
-        while let Some(idx) = s.find("/home/") {
-            let after = &s[idx + 6..];
-            let end = after.find('/').unwrap_or(after.len());
-            if end == 0 {
-                break;
+    raw.lines()
+        .map(|line| {
+            let clean: String = line
+                .chars()
+                .filter(|c| !is_bidi_or_format_char(*c) && (!c.is_control() || *c == '\t'))
+                .collect();
+            let mut out = String::with_capacity(clean.len());
+            let mut rest = clean.as_str();
+            while let Some(idx) = rest.find("/home/") {
+                out.push_str(&rest[..idx + 6]);
+                let after = &rest[idx + 6..];
+                let end = after
+                    .find(|c: char| c.is_whitespace() || matches!(c, '/' | ':' | ';' | ',' | ')' | ']' | '}' | '"' | '\'' | '\\'))
+                    .unwrap_or(after.len());
+                if end == 0 {
+                    rest = after;
+                } else {
+                    out.push_str("<user>");
+                    rest = &after[end..];
+                }
             }
-            let user_seg = &after[..end];
-            if user_seg == "<user>" {
-                break;
-            }
-            let needle = format!("/home/{user_seg}");
-            s = s.replace(&needle, "/home/<user>");
-        }
-        out.push(s);
-    }
-    out.join("\n")
+            out.push_str(rest);
+            out
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Query sanitized crash summary for `pid` via bounded `coredumpctl --no-pager info`.
@@ -460,9 +454,7 @@ pub fn query_sanitized_coredump_info(pid: u32) -> Result<String, SystemOpsError>
     )
     .map_err(map_pkexec_err)?;
     if !out.status.success() {
-        return Err(SystemOpsError::CommandFailed(
-            String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        ));
+        return Err(SystemOpsError::CommandFailed(sanitize_text(&String::from_utf8_lossy(&out.stderr))));
     }
     Ok(redact_home_paths(&String::from_utf8_lossy(&out.stdout)))
 }
@@ -483,9 +475,7 @@ pub fn vacuum_coredumps_via_polkit() -> Result<(), SystemOpsError> {
     let out = run_pkexec_sync(&args, Duration::from_secs(20), "vacuum coredumps")
         .map_err(map_pkexec_err)?;
     if !out.status.success() {
-        return Err(SystemOpsError::CommandFailed(
-            String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        ));
+        return Err(SystemOpsError::CommandFailed(sanitize_text(&String::from_utf8_lossy(&out.stderr))));
     }
     Ok(())
 }

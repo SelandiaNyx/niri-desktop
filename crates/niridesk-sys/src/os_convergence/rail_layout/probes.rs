@@ -56,7 +56,7 @@ fn default_allowed_file_roots() -> Vec<PathBuf> {
 
 fn resolve_safe_capsule_file(raw: &str, allowed_roots: &[PathBuf]) -> Option<PathBuf> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 256 {
+    if trimmed.is_empty() || trimmed.len() > 256 || crate::passkey::has_control_or_bidi(trimmed) {
         return None;
     }
     let path = Path::new(trimmed);
@@ -107,9 +107,7 @@ fn is_loopback_self_connect(local: SocketAddr, peer: SocketAddr) -> bool {
 }
 
 fn is_safe_runtime_dir(dir: &str) -> bool {
-    dir.starts_with('/')
-        && !dir.bytes().any(|b| b < 0x20 || b == 0x7f)
-        && !dir.chars().any(char::is_control)
+    dir.starts_with('/') && !crate::passkey::has_control_or_bidi(dir)
 }
 
 fn build_systemctl_probe_command(
@@ -129,8 +127,7 @@ fn build_systemctl_probe_command(
         }
         if let Some(addr) = dbus_session_addr
             && !addr.trim().is_empty()
-            && !addr.bytes().any(|b| b < 0x20 || b == 0x7f)
-            && !addr.chars().any(char::is_control)
+            && !crate::passkey::has_control_or_bidi(addr)
         {
             cmd.env("DBUS_SESSION_BUS_ADDRESS", addr);
         }
@@ -201,7 +198,7 @@ fn probe_sysfs_thermal(sysfs_root: &Path, zone_name: &str) -> Option<(i16, Strin
     let mut scan_pair = |label: String, temp_path: PathBuf| {
         let raw = fs_safe::read_string_bounded_strict(&temp_path, 4 * 1024, false).ok()?;
         let milli = raw.trim().parse::<i64>().ok()?;
-        let deg_c = (milli / 1000) as i16;
+        let deg_c = i16::try_from(milli / 1000).ok()?;
         if !(-20..=140).contains(&deg_c) {
             return None;
         }
@@ -215,24 +212,24 @@ fn probe_sysfs_thermal(sysfs_root: &Path, zone_name: &str) -> Option<(i16, Strin
     };
 
     if let Ok(entries) = fs::read_dir(sysfs_root.join("class/thermal")) {
-        for entry in entries.filter_map(Result::ok) {
+        for entry in entries.filter_map(Result::ok).take(128) {
             let p = entry.path();
             if !entry.file_name().to_string_lossy().starts_with("thermal_zone") {
                 continue;
             }
             let name = fs_safe::read_string_bounded_strict(&p.join("type"), 4 * 1024, false)
                 .ok()
-                .map(|s| s.trim().to_string())
+                .map(|s| sanitize_single_line(&s, 48))
                 .unwrap_or_default();
             let _ = scan_pair(name, p.join("temp"));
         }
     }
     if let Ok(entries) = fs::read_dir(sysfs_root.join("class/hwmon")) {
-        for entry in entries.filter_map(Result::ok) {
+        for entry in entries.filter_map(Result::ok).take(128) {
             let p = entry.path();
             let name = fs_safe::read_string_bounded_strict(&p.join("name"), 4 * 1024, false)
                 .ok()
-                .map(|s| s.trim().to_string())
+                .map(|s| sanitize_single_line(&s, 48))
                 .unwrap_or_default();
             let _ = scan_pair(name, p.join("temp1_input"));
         }
@@ -293,7 +290,7 @@ pub fn evaluate_declarative_capsule_in(
             EvaluatedRailCapsule {
                 id: cap.id.clone(),
                 text,
-                tooltip: format!("{unit} ({scope}) · {detail}"),
+                tooltip: format!("{} ({scope}) · {detail}", sanitize_single_line(unit, 128)),
                 label,
                 active,
                 warn: false,
@@ -315,7 +312,10 @@ pub fn evaluate_declarative_capsule_in(
                 EvaluatedRailCapsule {
                     id: cap.id.clone(),
                     text: format!("{label} --"),
-                    tooltip: format!("thermal sensor unavailable ({zone_name})"),
+                    tooltip: format!(
+                        "thermal sensor unavailable ({})",
+                        sanitize_single_line(zone_name, 48)
+                    ),
                     label,
                     active: false,
                     warn: false,
@@ -336,7 +336,10 @@ pub fn evaluate_declarative_capsule_in(
                 EvaluatedRailCapsule {
                     id: cap.id.clone(),
                     text,
-                    tooltip: format!("{}: {snippet}", safe_path.display()),
+                    tooltip: format!(
+                        "{}: {snippet}",
+                        sanitize_single_line(&safe_path.to_string_lossy(), 256)
+                    ),
                     label,
                     active: !snippet.is_empty(),
                     warn: false,

@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zbus::{Connection, Proxy, Variant};
 
+use super::systemd_journal::sanitize_single_line_text;
 use crate::hardware::{DiskTelemetry, ThermalSensor, sample_disk_statvfs, sample_nvme_thermals_only};
 use crate::system_ops::SystemOpsError;
 
@@ -49,6 +50,11 @@ const PROTECTED_SYSTEM_MOUNTPOINTS: &[&str] = &[
 
 const MAX_PROC_MOUNTS_BYTES: usize = 1024 * 1024;
 const MAX_SYSFS_ATTR_BYTES: usize = 4 * 1024;
+const MAX_UDISKS_OBJECTS: usize = 4096;
+const MAX_REMOVABLE_DRIVES: usize = 128;
+const MAX_PROC_MOUNTS_LINES: usize = 4096;
+const MAX_BLOCK_DEV_NAME_BYTES: usize = 128;
+const UDISKS_ACTION_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Decode Linux `/proc/mounts` octal escape sequences (`\040` space, `\011` tab, `\012` newline, `\134` `\`).
 pub fn unescape_proc_mounts_field(raw: &str) -> String {
@@ -84,7 +90,7 @@ pub async fn probe_storage_overview() -> StorageOverview {
             MAX_PROC_MOUNTS_BYTES,
             false,
         ) {
-            for line in proc_mounts.lines() {
+            for line in proc_mounts.lines().take(MAX_PROC_MOUNTS_LINES) {
                 let parts: Vec<&str> = line.split_whitespace().collect();
                 if parts.len() < 3 {
                     continue;
@@ -129,14 +135,18 @@ pub(super) type UdisksManagedObjects = HashMap<
 >;
 
 fn decode_cstr_bytes(bytes: &[u8]) -> String {
-    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-    String::from_utf8_lossy(&bytes[..end]).into_owned()
+    let slice = &bytes[..bytes.len().min(MAX_SYSFS_ATTR_BYTES)];
+    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+    sanitize_single_line_text(&String::from_utf8_lossy(&slice[..end]), 512)
 }
 
 /// Extract removable/hotplug filesystems from `org.freedesktop.UDisks2` `GetManagedObjects`.
 pub fn collect_udisks2_removable(objects: &UdisksManagedObjects) -> Vec<RemovableDriveInfo> {
     let mut out = Vec::new();
-    for ifaces in objects.values() {
+    for ifaces in objects.values().take(MAX_UDISKS_OBJECTS) {
+        if out.len() >= MAX_REMOVABLE_DRIVES {
+            break;
+        }
         let Some(block) = ifaces.get("org.freedesktop.UDisks2.Block") else {
             continue;
         };
@@ -146,6 +156,7 @@ pub fn collect_udisks2_removable(objects: &UdisksManagedObjects) -> Vec<Removabl
         let fstype = block
             .get("IdType")
             .and_then(|v| String::try_from(v.clone()).ok())
+            .map(|s| sanitize_single_line_text(&s, 64))
             .unwrap_or_default();
         if fstype.is_empty() || fstype == "swap" {
             continue;
@@ -198,6 +209,7 @@ pub fn collect_udisks2_removable(objects: &UdisksManagedObjects) -> Vec<Removabl
         let label = block
             .get("IdLabel")
             .and_then(|v| String::try_from(v.clone()).ok())
+            .map(|s| sanitize_single_line_text(&s, 256))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| dev_path.clone());
         let size_bytes = block
@@ -250,7 +262,7 @@ fn probe_removable_drives_sysfs_fallback() -> Vec<RemovableDriveInfo> {
         MAX_PROC_MOUNTS_BYTES,
         false,
     ) {
-        for line in raw.lines() {
+        for line in raw.lines().take(MAX_PROC_MOUNTS_LINES) {
             let parts: Vec<&str> = line.split_whitespace().collect();
             if parts.len() >= 3 {
                 let dev = unescape_proc_mounts_field(parts[0]);
@@ -263,9 +275,16 @@ fn probe_removable_drives_sysfs_fallback() -> Vec<RemovableDriveInfo> {
     let Ok(entries) = fs::read_dir("/sys/block") else {
         return out;
     };
-    for entry in entries.flatten() {
+    for entry in entries.flatten().take(512) {
+        if out.len() >= MAX_REMOVABLE_DRIVES {
+            break;
+        }
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with("loop") || name.starts_with("zram") || name.starts_with("ram") {
+        if name.starts_with("loop")
+            || name.starts_with("zram")
+            || name.starts_with("ram")
+            || validate_removable_block_dev(&format!("/dev/{name}")).is_err()
+        {
             continue;
         }
         let bdir = entry.path();
@@ -381,6 +400,7 @@ fn validate_removable_block_dev(block_dev: &str) -> Result<&str, SystemOpsError>
         ));
     };
     if name.is_empty()
+        || name.len() > MAX_BLOCK_DEV_NAME_BYTES
         || name.contains('/')
         || name.contains("..")
         || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -396,17 +416,15 @@ fn validate_removable_block_dev(block_dev: &str) -> Result<&str, SystemOpsError>
 pub async fn udisks2_mount_removable(block_dev: &str) -> Result<String, SystemOpsError> {
     let dev_name = validate_removable_block_dev(block_dev)?;
     let obj_path = format!("/org/freedesktop/UDisks2/block_devices/{dev_name}");
-    let conn = Connection::system().await?;
-    let proxy = Proxy::new(
-        &conn,
-        "org.freedesktop.UDisks2",
-        obj_path.as_str(),
-        "org.freedesktop.UDisks2.Filesystem",
-    )
-    .await?;
-    let opts: HashMap<&str, Variant<'_>> = HashMap::new();
-    let mount_path: String = proxy.call("Mount", &(opts,)).await?;
-    Ok(mount_path)
+    tokio::time::timeout(UDISKS_ACTION_TIMEOUT, async {
+        let conn = Connection::system().await?;
+        let proxy = Proxy::new(&conn, "org.freedesktop.UDisks2", obj_path.as_str(), "org.freedesktop.UDisks2.Filesystem").await?;
+        let opts: HashMap<&str, Variant<'_>> = HashMap::new();
+        let mount_path: String = proxy.call("Mount", &(opts,)).await?;
+        Ok::<String, SystemOpsError>(mount_path)
+    })
+    .await
+    .map_err(|_| SystemOpsError::CommandFailed("UDisks2 mount timed out".into()))?
 }
 
 /// Unmount a removable drive via `org.freedesktop.UDisks2.Filesystem.Unmount` (`zbus 6.6` system bus),
@@ -415,39 +433,33 @@ pub async fn udisks2_unmount_removable(block_dev: &str) -> Result<(), SystemOpsE
     let dev_name = validate_removable_block_dev(block_dev)?;
     let target_canon = fs::canonicalize(block_dev).ok();
     // Do not set `O_NOFOLLOW` on `/proc/*`: `/proc/mounts` is a symlink to `self/mounts`.
-    if let Ok(Ok(mounts)) = tokio::task::spawn_blocking(|| {
-        crate::fs_safe::read_string_bounded_strict(
-            Path::new("/proc/mounts"),
-            MAX_PROC_MOUNTS_BYTES,
-            false,
-        )
+    // Fail closed if `/proc/mounts` cannot be read so protected OS partitions are never unmounted blind.
+    let mounts = tokio::task::spawn_blocking(|| {
+        crate::fs_safe::read_string_bounded_strict(Path::new("/proc/mounts"), MAX_PROC_MOUNTS_BYTES, false)
     })
     .await
-    {
-        for line in mounts.lines() {
-            let mut parts = line.split_whitespace();
-            let dev = unescape_proc_mounts_field(parts.next().unwrap_or(""));
-            let mp = unescape_proc_mounts_field(parts.next().unwrap_or(""));
-            let matches_dev = dev == block_dev
-                || (target_canon.is_some() && fs::canonicalize(&dev).ok() == target_canon);
-            if matches_dev && PROTECTED_SYSTEM_MOUNTPOINTS.contains(&mp.as_str()) {
-                return Err(SystemOpsError::PermissionDenied(format!(
-                    "refusing to unmount protected system partition {mp}"
-                )));
-            }
+    .map_err(|e| SystemOpsError::CommandFailed(format!("failed to inspect /proc/mounts: {e}")))?
+    .map_err(|e| SystemOpsError::PermissionDenied(format!("refusing unmount without /proc/mounts: {e}")))?;
+    for line in mounts.lines().take(MAX_PROC_MOUNTS_LINES) {
+        let mut parts = line.split_whitespace();
+        let dev = unescape_proc_mounts_field(parts.next().unwrap_or(""));
+        let mp = unescape_proc_mounts_field(parts.next().unwrap_or(""));
+        let matches_dev = dev == block_dev
+            || (target_canon.is_some() && fs::canonicalize(&dev).ok() == target_canon);
+        if matches_dev && PROTECTED_SYSTEM_MOUNTPOINTS.contains(&mp.as_str()) {
+            return Err(SystemOpsError::PermissionDenied(format!(
+                "refusing to unmount protected system partition {mp}"
+            )));
         }
     }
-
     let obj_path = format!("/org/freedesktop/UDisks2/block_devices/{dev_name}");
-    let conn = Connection::system().await?;
-    let proxy = Proxy::new(
-        &conn,
-        "org.freedesktop.UDisks2",
-        obj_path.as_str(),
-        "org.freedesktop.UDisks2.Filesystem",
-    )
-    .await?;
-    let opts: HashMap<&str, Variant<'_>> = HashMap::new();
-    proxy.call::<_, _, ()>("Unmount", &(opts,)).await?;
-    Ok(())
+    tokio::time::timeout(UDISKS_ACTION_TIMEOUT, async {
+        let conn = Connection::system().await?;
+        let proxy = Proxy::new(&conn, "org.freedesktop.UDisks2", obj_path.as_str(), "org.freedesktop.UDisks2.Filesystem").await?;
+        let opts: HashMap<&str, Variant<'_>> = HashMap::new();
+        proxy.call::<_, _, ()>("Unmount", &(opts,)).await?;
+        Ok::<(), SystemOpsError>(())
+    })
+    .await
+    .map_err(|_| SystemOpsError::CommandFailed("UDisks2 unmount timed out".into()))?
 }

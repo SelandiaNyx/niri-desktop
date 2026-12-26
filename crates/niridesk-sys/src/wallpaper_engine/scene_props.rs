@@ -101,7 +101,10 @@ pub fn parse_scene_properties(project_dir: &Path) -> Vec<ScenePropertyDef> {
         let Some(obj) = val.as_object() else {
             continue;
         };
-        if key.trim().is_empty() || key.contains('=') || key.contains('\0') {
+        if key.trim().is_empty()
+            || key.contains('=')
+            || key.chars().any(|c| c.is_control() || is_bidi_format_char(c))
+        {
             continue;
         }
         let raw_type = obj
@@ -263,6 +266,19 @@ fn json_scalar_to_string(v: Option<&Value>) -> String {
     }
 }
 
+/// Canonical 17-char Unicode Bidi, zero-width, and BOM format filter matching workspace parity.
+fn is_bidi_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
 fn clean_scene_prop_label(
     raw_text: &str,
     key: &str,
@@ -288,7 +304,16 @@ fn clean_scene_prop_label(
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
         .replace("&nbsp;", " ");
-    let collapsed = unescaped.split_whitespace().collect::<Vec<_>>().join(" ");
+    let collapsed = unescaped
+        .split_whitespace()
+        .map(|tok| {
+            tok.chars()
+                .filter(|&c| !c.is_control() && !is_bidi_format_char(c))
+                .collect::<String>()
+        })
+        .filter(|tok| !tok.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
     if collapsed.is_empty() {
         return (
             if had_img {
@@ -404,6 +429,46 @@ mod tests {
         symlink(&outside, sym_dir.join("project.json")).unwrap();
         assert!(parse_scene_properties(&sym_dir).is_empty());
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parse_scene_properties_strips_bidi_controls_and_rejects_non_finite_sliders() {
+        let tmp = env::temp_dir().join(format!(
+            "niridesk-wp-scene-bidi-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let bidi = "\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}";
+        let pj = format!(
+            r#"{{
+                "general": {{
+                    "properties": {{
+                        "bad\u0007key": {{"order": 1, "type": "bool", "value": true}},
+                        "bad\u202Ekey": {{"order": 2, "type": "bool", "value": true}},
+                        "gain": {{"order": 3, "text": "  Gain{bidi}\u0007\tLevel  ", "type": "slider", "min": "NaN", "max": "1e309", "step": "Infinity", "value": "-Infinity"}},
+                        "mode": {{"order": 4, "text": "Mode", "type": "combo", "value": "a", "options": [{{"label": "A{bidi}\u001B", "value": "a"}}]}}
+                    }}
+                }}
+            }}"#
+        );
+        fs::write(tmp.join("project.json"), pj).unwrap();
+        let props = parse_scene_properties(&tmp);
+        assert_eq!(props.len(), 2);
+        assert_eq!(props[0].key, "gain");
+        assert_eq!(props[0].label, "Gain Level");
+        match &props[0].kind {
+            ScenePropertyKind::Slider { default, min, max, step, .. } => {
+                assert!(default.is_finite() && min.is_finite() && max.is_finite() && step.is_finite());
+                assert_eq!((*min, *max, *default, *step), (0.0, 100.0, 0.0, 1.0));
+            }
+            other => panic!("expected slider, got {other:?}"),
+        }
+        match &props[1].kind {
+            ScenePropertyKind::Combo { options, .. } => assert_eq!(options[0].label, "A"),
+            other => panic!("expected combo, got {other:?}"),
+        }
         let _ = fs::remove_dir_all(&tmp);
     }
 }

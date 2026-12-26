@@ -28,7 +28,8 @@ use super::gtk_and_kdl::{
 };
 use super::types_and_validation::{
     DesktopAppearanceApplyOutcome, DesktopAppearanceSnapshot, default_gtk_settings_paths,
-    validate_cursor_size, validate_font_family_name, validate_font_size_pt, validate_theme_id,
+    sanitize_appearance_text, validate_cursor_size, validate_font_family_name,
+    validate_font_size_pt, validate_theme_id,
 };
 
 const REAP_GRACE_TIMEOUT: Duration = Duration::from_millis(200);
@@ -75,9 +76,9 @@ async fn get_gnome_interface_gsetting(key: &str) -> Option<String> {
     let unquoted = trimmed
         .strip_prefix('\'')
         .and_then(|s| s.strip_suffix('\''))
-        .unwrap_or(trimmed)
-        .trim();
-    (!unquoted.is_empty()).then(|| unquoted.to_string())
+        .unwrap_or(trimmed);
+    let clean = sanitize_appearance_text(unquoted);
+    (!clean.is_empty()).then_some(clean)
 }
 
 /// Probe fonts, XDG icon/cursor themes, GTK3/GTK4 `settings.ini`, `gsettings`, and Niri
@@ -162,9 +163,12 @@ pub async fn probe_desktop_appearance_snapshot(niri_dir: &Path) -> DesktopAppear
     } else {
         fonts.mono_fonts.first().cloned().unwrap_or_default()
     };
-    let effective_mono_font_size_pt = gs_mono_size
-        .unwrap_or_else(|| (app_cfg.mono_size.round() as u32).clamp(6, 48))
-        .clamp(6, 48);
+    let fallback_mono_pt = if app_cfg.mono_size.is_finite() {
+        (app_cfg.mono_size.round() as u32).clamp(6, 48)
+    } else {
+        10
+    };
+    let effective_mono_font_size_pt = gs_mono_size.unwrap_or(fallback_mono_pt).clamp(6, 48);
 
     let visible_icons = visible_icon_themes(&icon_themes, None);
     let effective_icon_theme = gtk4_settings
@@ -180,14 +184,13 @@ pub async fn probe_desktop_appearance_snapshot(niri_dir: &Path) -> DesktopAppear
 
     let effective_cursor_theme = input_kdl_opt
         .as_ref()
-        .map(|k| k.xcursor_theme.trim())
+        .map(|k| sanitize_appearance_text(&k.xcursor_theme))
         .filter(|s| !s.is_empty())
-        .or(gtk4_settings.cursor_theme_name.as_deref())
-        .or(gtk3_settings.cursor_theme_name.as_deref())
-        .or(gs_cursor.as_deref())
-        .map(str::trim)
+        .or_else(|| gtk4_settings.cursor_theme_name.clone())
+        .or_else(|| gtk3_settings.cursor_theme_name.clone())
+        .or_else(|| gs_cursor.clone())
+        .map(|s| sanitize_appearance_text(&s))
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
         .or_else(|| cursor_themes.first().map(|t| t.id.clone()))
         .unwrap_or_default();
 

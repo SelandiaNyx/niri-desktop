@@ -9,7 +9,6 @@
 //!   [`MAX_PROCESS_TREE_DEPTH`], breaks pure cycles by selecting a deterministic root, and drains
 //!   disconnected cycle orphans so zero members are ever lost.
 
-use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use crate::system_ops::ProcessEntry;
@@ -18,6 +17,7 @@ use super::super::models_and_classify::{
     MAX_PROCESS_TREE_DEPTH, ProcessAppIdentity, ProcessGroup, ProcessGroupSort, ProcessTreeNode,
     classify_subprocess_role,
 };
+use super::assemble::sanitize_cpu_percent;
 
 /// Build a cycle-safe pre-order indented subprocess tree from `PPid -> Pid` within a single group.
 pub(super) fn build_internal_tree(
@@ -57,68 +57,62 @@ pub(super) fn build_internal_tree(
         sort_member_indices(list, procs, identities, sort);
     }
 
-    struct TreeDfsCtx<'a> {
-        procs: &'a [ProcessEntry],
-        identities: &'a [Option<ProcessAppIdentity>],
-        children: &'a HashMap<usize, Vec<usize>>,
-        visited: HashSet<usize>,
-        out: Vec<ProcessTreeNode>,
-    }
-
-    fn dfs(idx: usize, depth: u8, is_last: bool, ctx: &mut TreeDfsCtx<'_>) {
-        if !ctx.visited.insert(idx) {
-            return;
+    fn visit_from_roots(
+        initial_roots: Vec<usize>,
+        procs: &[ProcessEntry],
+        identities: &[Option<ProcessAppIdentity>],
+        children: &HashMap<usize, Vec<usize>>,
+        visited: &mut HashSet<usize>,
+        out: &mut Vec<ProcessTreeNode>,
+    ) {
+        let mut stack: Vec<(usize, u8, bool)> = Vec::new();
+        let root_last = initial_roots.len().saturating_sub(1);
+        for (pos, r) in initial_roots.into_iter().enumerate().rev() {
+            stack.push((r, 0, pos == root_last));
         }
-        let proc = ctx.procs[idx].clone();
-        let role = classify_subprocess_role(&proc);
-        ctx.out.push(ProcessTreeNode {
-            process: proc,
-            depth: depth.min(MAX_PROCESS_TREE_DEPTH),
-            is_last_sibling: is_last,
-            app_identity: ctx.identities[idx].clone(),
-            role,
-        });
-        if let Some(kids) = ctx.children.get(&idx) {
-            let unvisited_kids: Vec<usize> = kids
-                .iter()
-                .copied()
-                .filter(|k| !ctx.visited.contains(k))
-                .collect();
-            let last_pos = unvisited_kids.len().saturating_sub(1);
-            for (pos, kid) in unvisited_kids.into_iter().enumerate() {
-                dfs(kid, depth.saturating_add(1), pos == last_pos, ctx);
+        while let Some((idx, depth, is_last)) = stack.pop() {
+            if !visited.insert(idx) {
+                continue;
+            }
+            let proc = procs[idx].clone();
+            let role = classify_subprocess_role(&proc);
+            out.push(ProcessTreeNode {
+                process: proc,
+                depth: depth.min(MAX_PROCESS_TREE_DEPTH),
+                is_last_sibling: is_last,
+                app_identity: identities[idx].clone(),
+                role,
+            });
+            if let Some(kids) = children.get(&idx) {
+                let unvisited_kids: Vec<usize> = kids
+                    .iter()
+                    .copied()
+                    .filter(|k| !visited.contains(k))
+                    .collect();
+                let kid_last = unvisited_kids.len().saturating_sub(1);
+                for (pos, kid) in unvisited_kids.into_iter().enumerate().rev() {
+                    stack.push((kid, depth.saturating_add(1), pos == kid_last));
+                }
             }
         }
     }
 
-    let mut ctx = TreeDfsCtx {
-        procs,
-        identities,
-        children: &children,
-        visited: HashSet::with_capacity(member_indices.len()),
-        out: Vec::with_capacity(member_indices.len()),
-    };
-
-    let root_last = roots.len().saturating_sub(1);
-    for (pos, r) in roots.into_iter().enumerate() {
-        dfs(r, 0, pos == root_last, &mut ctx);
-    }
+    let mut visited: HashSet<usize> = HashSet::with_capacity(member_indices.len());
+    let mut out: Vec<ProcessTreeNode> = Vec::with_capacity(member_indices.len());
+    visit_from_roots(roots, procs, identities, &children, &mut visited, &mut out);
 
     // Drain any disconnected cycle members so zero processes are ever lost.
-    if ctx.visited.len() < member_indices.len() {
+    if visited.len() < member_indices.len() {
         let mut orphans: Vec<usize> = member_indices
             .iter()
             .copied()
-            .filter(|idx| !ctx.visited.contains(idx))
+            .filter(|idx| !visited.contains(idx))
             .collect();
         sort_member_indices(&mut orphans, procs, identities, sort);
-        let orphan_last = orphans.len().saturating_sub(1);
-        for (pos, idx) in orphans.into_iter().enumerate() {
-            dfs(idx, 0, pos == orphan_last, &mut ctx);
-        }
+        visit_from_roots(orphans, procs, identities, &children, &mut visited, &mut out);
     }
 
-    ctx.out
+    out
 }
 
 fn sort_member_indices(
@@ -131,19 +125,16 @@ fn sort_member_indices(
         let pa = &procs[a];
         let pb = &procs[b];
         match sort {
-            ProcessGroupSort::Cpu => pb
-                .cpu_percent
-                .partial_cmp(&pa.cpu_percent)
-                .unwrap_or(Ordering::Equal)
+            ProcessGroupSort::Cpu => sanitize_cpu_percent(pb.cpu_percent)
+                .total_cmp(&sanitize_cpu_percent(pa.cpu_percent))
                 .then_with(|| pb.effective_mem_kib().cmp(&pa.effective_mem_kib()))
                 .then_with(|| pa.pid.cmp(&pb.pid)),
             ProcessGroupSort::Memory => pb
                 .effective_mem_kib()
                 .cmp(&pa.effective_mem_kib())
                 .then_with(|| {
-                    pb.cpu_percent
-                        .partial_cmp(&pa.cpu_percent)
-                        .unwrap_or(Ordering::Equal)
+                    sanitize_cpu_percent(pb.cpu_percent)
+                        .total_cmp(&sanitize_cpu_percent(pa.cpu_percent))
                 })
                 .then_with(|| pa.pid.cmp(&pb.pid)),
             ProcessGroupSort::Name => {
@@ -166,19 +157,16 @@ fn sort_member_indices(
 /// Sort materialized process groups by the requested column with deterministic tie-breakers.
 pub(super) fn sort_process_groups(groups: &mut [ProcessGroup], sort: ProcessGroupSort) {
     groups.sort_unstable_by(|a, b| match sort {
-        ProcessGroupSort::Cpu => b
-            .total_cpu_percent
-            .partial_cmp(&a.total_cpu_percent)
-            .unwrap_or(Ordering::Equal)
+        ProcessGroupSort::Cpu => sanitize_cpu_percent(b.total_cpu_percent)
+            .total_cmp(&sanitize_cpu_percent(a.total_cpu_percent))
             .then_with(|| b.total_mem_kib.cmp(&a.total_mem_kib))
             .then_with(|| a.leader_pid.cmp(&b.leader_pid)),
         ProcessGroupSort::Memory => b
             .total_mem_kib
             .cmp(&a.total_mem_kib)
             .then_with(|| {
-                b.total_cpu_percent
-                    .partial_cmp(&a.total_cpu_percent)
-                    .unwrap_or(Ordering::Equal)
+                sanitize_cpu_percent(b.total_cpu_percent)
+                    .total_cmp(&sanitize_cpu_percent(a.total_cpu_percent))
             })
             .then_with(|| a.leader_pid.cmp(&b.leader_pid)),
         ProcessGroupSort::Name => a

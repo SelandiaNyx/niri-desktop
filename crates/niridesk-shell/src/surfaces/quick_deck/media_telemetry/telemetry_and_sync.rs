@@ -22,7 +22,17 @@ use super::waveform::{
 };
 use super::{MediaTelemetrySection, format_mpris_elapsed_total};
 use crate::state::ShellModel;
-use crate::surfaces::mpris_shared::{sanitize_mpris_labels, set_user_content_class};
+use crate::surfaces::mpris_shared::{
+    sanitize_mpris_labels, sanitize_mpris_text, set_user_content_class,
+};
+
+fn finite_pct(v: f32) -> f32 {
+    if v.is_finite() { v.clamp(0.0, 100.0) } else { 0.0 }
+}
+
+fn finite_temp_c(v: Option<f32>) -> Option<f32> {
+    v.filter(|t| t.is_finite() && *t > -40.0 && *t < 150.0)
+}
 
 impl MediaTelemetrySection {
     pub(super) fn sync_mpris_card(&self, model: &ShellModel) {
@@ -168,25 +178,26 @@ impl MediaTelemetrySection {
         self.tele_cpu_key.set_text("CPU");
         self.tele_mem_key.set_text(tr(loc, "内存", "RAM"));
         if let Some(ref tele) = model.telemetry {
-            let cpu_temp = tele
-                .cpu
-                .package_temp_c
+            let cpu_temp = finite_temp_c(tele.cpu.package_temp_c)
                 .map(|t| format!("{t:.0}°C"))
                 .unwrap_or_else(|| "--°C".into());
             let cpu_val = format!(
                 "{:>3.0}% · {} · {}MHz",
-                tele.cpu.usage_percent, cpu_temp, tele.cpu.cur_freq_mhz
+                finite_pct(tele.cpu.usage_percent),
+                cpu_temp,
+                tele.cpu.cur_freq_mhz
             );
             self.tele_cpu_val.set_text(&cpu_val);
             self.tele_cpu_val.set_tooltip_text(Some(&cpu_val));
 
             let has_gpu = if let Some(gpu) = tele.primary_gpu() {
-                let model_clean = gpu.info.model_name.trim();
+                let model_clean = sanitize_mpris_text(&gpu.info.model_name, 64);
                 let gpu_key = if model_clean.is_empty() {
                     "GPU".to_string()
                 } else {
                     format!("GPU {model_clean}")
                 };
+                set_user_content_class(&self.tele_gpu_key, !model_clean.is_empty());
                 self.tele_gpu_key.set_text(&gpu_key);
                 self.tele_gpu_key.set_tooltip_text(Some(&gpu_key));
 
@@ -194,20 +205,21 @@ impl MediaTelemetrySection {
                 let vram_tot_gib = (gpu.vram_total_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
                 let watts = gpu
                     .power_watts
+                    .filter(|w| w.is_finite() && *w >= 0.0)
                     .map(|w| format!("{w:.0}W"))
                     .unwrap_or_else(|| "--W".into());
-                let gtemp = gpu
-                    .pkg_temp_c
+                let gtemp = finite_temp_c(gpu.pkg_temp_c)
                     .map(|t| format!("{t:.0}°C"))
                     .unwrap_or_else(|| "--°C".into());
+                let gpu_pct = finite_pct(gpu.busy_percent);
                 let gpu_val = match loc {
                     UiLocale::ZhCn => format!(
                         "{:>3.0}% · 显存 {:.1}GiB / {:.1}GiB · {} · {}",
-                        gpu.busy_percent, vram_used_gib, vram_tot_gib, watts, gtemp
+                        gpu_pct, vram_used_gib, vram_tot_gib, watts, gtemp
                     ),
                     UiLocale::EnUs => format!(
                         "{:>3.0}% · VRAM {:.1}GiB / {:.1}GiB · {} · {}",
-                        gpu.busy_percent, vram_used_gib, vram_tot_gib, watts, gtemp
+                        gpu_pct, vram_used_gib, vram_tot_gib, watts, gtemp
                     ),
                 };
                 let gpu_full = format!("{gpu_key}: {gpu_val}");
@@ -215,6 +227,7 @@ impl MediaTelemetrySection {
                 self.tele_gpu_val.set_tooltip_text(Some(&gpu_full));
                 true
             } else {
+                set_user_content_class(&self.tele_gpu_key, false);
                 self.tele_gpu_key.set_text("GPU");
                 self.tele_gpu_val.set_text("--");
                 let tip = tr(loc, "未检测到显卡设备", "No GPU detected");
@@ -228,7 +241,9 @@ impl MediaTelemetrySection {
             let ram_tot_gib = (tele.memory.total_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
             let mem_val = format!(
                 "{:>3.0}% · {:.1}GiB / {:.1}GiB",
-                tele.memory.usage_percent, ram_used_gib, ram_tot_gib
+                finite_pct(tele.memory.usage_percent),
+                ram_used_gib,
+                ram_tot_gib
             );
             self.tele_mem_val.set_text(&mem_val);
             self.tele_mem_val.set_tooltip_text(Some(&mem_val));

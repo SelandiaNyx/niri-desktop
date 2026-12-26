@@ -91,3 +91,30 @@ font_size=22
     assert!(rendered.contains("font_size=22\n"));
     assert!(!rendered.contains("gpu_stats=0"));
 }
+
+#[test]
+fn parser_rejects_bidi_invalid_pci_dev_and_non_finite_overrides() {
+    let poisoned = "\
+pci_dev=0000:01:00.0\u{202E}
+font_size=NaN
+font_scale=inf
+fps_limit=99999
+toggle_hud=Shift_R+F12\u{202E}
+fps_limit=60,120
+";
+    let (_, _, pci) = parse_mangohud_config(poisoned);
+    assert_eq!(pci, None);
+
+    let rendered = render_mangohud_config(
+        MangoHudPreset::Minimal,
+        MangoHudPosition::TopLeft,
+        Some("0000:01:00.0\u{202E}"),
+        Some(poisoned),
+    );
+    assert!(!rendered.contains("pci_dev="));
+    assert!(!rendered.contains("font_size="));
+    assert!(!rendered.contains("font_scale="));
+    assert!(!rendered.contains("99999"));
+    assert!(!rendered.contains("toggle_hud="));
+    assert!(rendered.contains("fps_limit=60,120\n"));
+}

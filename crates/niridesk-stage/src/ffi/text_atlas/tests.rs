@@ -96,3 +96,10 @@ fn overlong_and_nul_bearing_labels_are_bounded_on_utf8_boundaries() {
     assert!(entry.width <= MAX_GLYPH_W);
     assert!(entry.height <= MAX_GLYPH_H);
 }
+
+#[test]
+fn bidi_and_control_chars_are_stripped_from_atlas_labels() {
+    let hostile = "A\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}\u{0007}\nB";
+    assert_eq!(sanitize_label_text(hostile), "AB");
+    assert_eq!(sanitize_label_text("\u{202E}\u{2066}\u{0007}"), "");
+}

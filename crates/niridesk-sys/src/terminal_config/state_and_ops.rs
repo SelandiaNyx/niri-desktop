@@ -21,7 +21,7 @@ use super::models::{
     ALACRITTY_OVERRIDES_REL, COMPONENTS_STATE_FILE, FOOT_OVERRIDES_REL, GHOSTTY_OVERRIDES_REL,
     InstalledTerminalInfo, KITTY_OVERRIDES_REL, KNOWN_SHELL_BASENAMES, MAX_CONFIG_FILE_BYTES,
     TERMINAL_STUDIO_STATE_FILE, TerminalApplyOutcome, TerminalKind, TerminalStudioPrefs,
-    TerminalStudioState,
+    TerminalStudioState, is_bidi_or_format_char, sanitize_terminal_text,
 };
 use super::other_codecs::{
     patch_foot_ini_include, patch_ghostty_config_include, patch_kitty_conf_include,
@@ -31,9 +31,15 @@ use crate::app_store_and_netsec::{parse_etc_passwd_for_uid, parse_etc_shells};
 use crate::cmd_env::{SessionEnvScope, sanitized_std_command};
 use crate::db::state_root_dir;
 use crate::fs_safe::resolve_xdg_dir_private_fallback;
-use crate::system_ops::{
-    SystemOpsError, atomic_write_file, command_in_path, create_config_backup_bytes,
-};
+use crate::system_ops::{SystemOpsError, command_in_path, create_config_backup_bytes};
+
+fn atomic_write_file(target: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
+    crate::fs_safe::atomic_write_bytes_strict(target, bytes, mode, true)
+}
+
+fn is_safe_path_str(s: &str) -> bool {
+    !s.is_empty() && !s.chars().any(|c| c.is_control() || is_bidi_or_format_char(c))
+}
 
 fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Option<String> {
     crate::fs_safe::read_string_bounded_strict(path, max_bytes, true).ok()
@@ -87,7 +93,7 @@ fn read_components_terminal_pref(state_root: &Path) -> Option<String> {
     let val: Value = serde_json::from_str(&raw).ok()?;
     val.get("terminal")?
         .as_str()
-        .map(|s| s.trim().to_string())
+        .map(sanitize_terminal_text)
         .filter(|s| !s.is_empty())
 }
 
@@ -104,7 +110,7 @@ fn query_xdg_default_terminal() -> Option<String> {
     if !out.status.success() {
         return None;
     }
-    let val = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let val = sanitize_terminal_text(&String::from_utf8_lossy(&out.stdout));
     if val.is_empty() { None } else { Some(val) }
 }
 
@@ -112,7 +118,7 @@ fn resolve_current_login_shell() -> Option<String> {
     if let Some(shell) = env::var_os("SHELL")
         .and_then(|s| s.into_string().ok())
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        .filter(|s| is_safe_path_str(s))
     {
         return Some(shell);
     }
@@ -121,7 +127,9 @@ fn resolve_current_login_shell() -> Option<String> {
     let passwd_raw =
         crate::fs_safe::read_string_bounded_strict(Path::new("/etc/passwd"), 512 * 1024, false)
             .ok()?;
-    parse_etc_passwd_for_uid(&passwd_raw, euid).map(|(_user, _real_name, shell)| shell)
+    parse_etc_passwd_for_uid(&passwd_raw, euid)
+        .map(|(_user, _real_name, shell)| shell)
+        .filter(|s| is_safe_path_str(s))
 }
 
 fn discover_installed_shells_from(etc_shells_raw: &str) -> Vec<String> {
@@ -249,6 +257,11 @@ pub fn apply_terminal_studio_prefs_in(
                 let main_path = config_root.join("foot/foot.ini");
                 let existing = read_bounded_utf8(&main_path, MAX_CONFIG_FILE_BYTES).unwrap_or_default();
                 let ov_path_str = ov_path.to_string_lossy().into_owned();
+                if !is_safe_path_str(&ov_path_str) {
+                    return Err(SystemOpsError::Validation(
+                        "foot override path contains disallowed control or Bidi characters".into(),
+                    ));
+                }
                 let patched = patch_foot_ini_include(&existing, &ov_path_str, true);
                 write_file_with_backup(&main_path, backups_root, "foot.ini", &patched, 0o644)?;
                 applied.push(kind);

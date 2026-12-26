@@ -34,7 +34,7 @@ pub(super) fn is_bidi_format_char(c: char) -> bool {
 }
 
 /// Strip control and Unicode invisible/BOM/Bidi formatting chars, trim outer whitespace, and cap length.
-pub(super) fn sanitize_rail_text(raw: &str, max_chars: usize) -> String {
+pub(in crate::rail::layout) fn sanitize_rail_text(raw: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut count = 0_usize;
     for ch in raw.chars() {

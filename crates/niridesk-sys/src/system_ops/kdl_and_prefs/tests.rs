@@ -336,3 +336,57 @@ async fn gestures_and_overview_kdl_roundtrip_and_pass_niri_validate() {
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }
+
+#[test]
+fn kdl_helpers_escape_controls_and_desktop_kdl_rejects_injection_and_non_finite() {
+    let escaped = kdl_helpers::escape_kdl_str("a\nb\rc\td\"\\e\u{202E}");
+    assert_eq!(escaped, "a\\nb\\rc\\td\\\"\\\\e\\u{202e}");
+    let line = format!("layout \"{escaped}\"");
+    assert_eq!(
+        kdl_helpers::extract_kdl_quoted_after(&line, "layout").as_deref(),
+        Some("a\nb\rc\td\"\\e\u{202E}")
+    );
+    // Must not grab a quoted value belonging to a different attribute/argument later on the line.
+    assert_eq!(
+        kdl_helpers::extract_kdl_quoted_after("layout other=\"wrong\"", "layout"),
+        None
+    );
+
+    let base = DesktopSettingsKdl::default();
+    assert!(DesktopSettingsKdl {
+        default_column_width: f64::NAN,
+        ..base.clone()
+    }
+    .validate_ranges()
+    .is_err());
+    assert!(DesktopSettingsKdl {
+        animation_slowdown: f64::INFINITY,
+        ..base.clone()
+    }
+    .validate_ranges()
+    .is_err());
+    assert!(DesktopSettingsKdl {
+        preset_column_widths: vec![0.5, f64::NAN],
+        ..base.clone()
+    }
+    .validate_ranges()
+    .is_err());
+    assert!(DesktopSettingsKdl {
+        startup_commands: vec![vec!["app".into(), "arg\u{202E}".into()]],
+        ..base.clone()
+    }
+    .validate_ranges()
+    .is_err());
+    assert!(DesktopSettingsKdl {
+        startup_commands: vec![vec!["app".into(), "line1\nline2".into()]],
+        ..base
+    }
+    .validate_ranges()
+    .is_err());
+
+    let parsed = DesktopSettingsKdl::parse_kdl(
+        "spawn-at-startup-extra \"ignored\"\nanimations {\n slowdown NaN\n}\n",
+    );
+    assert!(parsed.startup_commands.is_empty());
+    assert!(parsed.animation_slowdown.is_finite());
+}

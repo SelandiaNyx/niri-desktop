@@ -20,7 +20,7 @@ use std::path::Path;
 use crate::system_ops::SystemOpsError;
 
 use super::kdl_parse::{find_marker_line_span, parse_custom_keybinds_from_local_kdl};
-use super::validate::{sanitize_overlay_title, validate_custom_entry};
+use super::validate::{is_bidi_format_char, sanitize_overlay_title, validate_custom_entry};
 use super::{
     CUSTOM_BINDS_BEGIN_MARKER, CUSTOM_BINDS_END_MARKER, CUSTOM_BINDS_REL_PATH, CustomKeybindEntry,
     LEGACY_LOCAL_REL_PATH, MAX_CUSTOM_BINDS_BYTES, MAX_CUSTOM_BIND_ENTRIES,
@@ -35,7 +35,7 @@ fn escape_kdl_str(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            '\0' => {}
+            c if c.is_control() || is_bidi_format_char(c) => {}
             other => out.push(other),
         }
     }

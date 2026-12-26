@@ -9,7 +9,6 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::Read;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -20,7 +19,9 @@ use crate::app_store_and_netsec::{
 use crate::fs_safe::resolve_xdg_dir_private_fallback;
 use crate::system_ops::SystemOpsError;
 
-use super::ini_primitives::{validate_fcitx5_token, validate_fcitx5_value};
+use super::ini_primitives::{
+    strip_bidi_and_control, validate_fcitx5_theme_name, validate_fcitx5_token,
+};
 use super::{
     FCITX5_SYSTEM_IM_DIR, FCITX5_SYSTEM_THEMES_DIR, FCITX5_TRACKED_PACKAGES,
     MAX_CONFIG_FILE_BYTES, PACMAN_LOCAL_DB_ROOT,
@@ -194,19 +195,7 @@ impl Fcitx5AvailableIm {
 }
 
 pub(super) fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Option<String> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return None;
-    }
-    let file = fs::File::open(path).ok()?;
-    let mut buf = Vec::new();
-    file.take((max_bytes + 1) as u64)
-        .read_to_end(&mut buf)
-        .ok()?;
-    if buf.len() > max_bytes {
-        buf.truncate(max_bytes);
-    }
-    String::from_utf8(buf).ok()
+    crate::fs_safe::read_string_bounded_strict(path, max_bytes, true).ok()
 }
 
 fn parse_input_method_conf(id: &str, raw: &str) -> Option<Fcitx5AvailableIm> {
@@ -233,16 +222,16 @@ fn parse_input_method_conf(id: &str, raw: &str) -> Option<Fcitx5AvailableIm> {
             continue;
         };
         let key = k_raw.trim();
-        let val = v_raw.trim();
+        let val = strip_bidi_and_control(v_raw, 160);
         if val.is_empty() {
             continue;
         }
         match key {
-            "Name" => name = Some(val.to_string()),
-            "Name[zh_CN]" => name_zh_cn = Some(val.to_string()),
-            "LangCode" => lang_code = val.to_string(),
-            "Addon" => addon = val.to_string(),
-            "Icon" => icon = Some(val.to_string()),
+            "Name" => name = Some(val),
+            "Name[zh_CN]" => name_zh_cn = Some(val),
+            "LangCode" => lang_code = val,
+            "Addon" => addon = val,
+            "Icon" => icon = Some(val),
             _ => {}
         }
     }
@@ -315,7 +304,7 @@ pub fn scan_available_fcitx5_themes_in(user_data_root: &Path, sys_themes_dir: &P
                 continue;
             }
             if let Some(name) = path.file_name().and_then(|s| s.to_str())
-                && validate_fcitx5_value(name, "theme name").is_ok()
+                && validate_fcitx5_theme_name(name).is_ok()
             {
                 names.insert(name.to_string());
             }

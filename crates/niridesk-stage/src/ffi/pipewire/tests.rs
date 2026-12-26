@@ -173,3 +173,22 @@ fn silence_gate_pauses_after_500ms_and_resumes_immediately() {
     assert!(gate.update(0.01, Duration::from_millis(16)));
     assert!(!gate.is_paused());
 }
+
+#[test]
+fn fft32_bands_scrubs_non_finite_and_extreme_samples() {
+    let mut samples = [0.0_f32; FFT_WINDOW_LEN];
+    for (i, dst) in samples.iter_mut().enumerate() {
+        *dst = match i % 5 {
+            0 => f32::NAN,
+            1 => f32::INFINITY,
+            2 => f32::NEG_INFINITY,
+            3 => f32::MAX,
+            _ => -f32::MAX,
+        };
+    }
+    let bands = compute_fft32_bands(&samples);
+    assert!(
+        bands.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)),
+        "FFT bands must remain finite in [0, 1] for hostile inputs"
+    );
+}

@@ -22,7 +22,7 @@ use std::ptr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::app_store_and_netsec::command_in_path;
+use crate::app_store_and_netsec::{command_in_path, is_bidi_or_format_char};
 
 use super::greeter_wallpaper::{GREETER_BG_TARGET_PATH, LEGACY_GREETER_BG_TARGET_PATH};
 
@@ -56,8 +56,9 @@ pub fn parse_etc_shells(raw: &str) -> Vec<String> {
             continue;
         }
         if !line.starts_with('/')
-            || line.chars().any(char::is_whitespace)
-            || line.chars().any(char::is_control)
+            || line
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || is_bidi_or_format_char(c))
         {
             continue;
         }

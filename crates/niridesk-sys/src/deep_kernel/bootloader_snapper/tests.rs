@@ -83,7 +83,13 @@ fn systemd_boot_scan_rejects_parent_dir_traversal_in_linux_path() {
 fn snapper_args_reject_bidi_and_grub_script_uses_mktemp_with_symlink_guards() {
     assert!(build_snapper_create_polkit_args("root", "pre\u{202E}fake").is_err());
     assert!(build_snapper_create_polkit_args("root", "\u{2066}isolate").is_err());
+    let cfg_err = build_snapper_create_polkit_args("bad\u{202E}\x07cfg", "ok")
+        .unwrap_err()
+        .to_string();
+    assert!(!cfg_err.contains('\u{202E}') && !cfg_err.contains('\x07'));
+    assert!(GRUB_DEFAULT_PKEXEC_SCRIPT.starts_with("umask 077;"));
     assert!(GRUB_DEFAULT_PKEXEC_SCRIPT.contains("mktemp /boot/grub/grub.cfg.niridesk.XXXXXX"));
     assert!(GRUB_DEFAULT_PKEXEC_SCRIPT.contains("-L /etc/default/grub"));
     assert!(GRUB_DEFAULT_PKEXEC_SCRIPT.contains("-L /boot/grub/grub.cfg"));
+    assert!(GRUB_DEFAULT_PKEXEC_SCRIPT.contains("[ ! -L \"$newcfg\" ]"));
 }

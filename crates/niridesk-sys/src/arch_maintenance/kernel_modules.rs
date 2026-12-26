@@ -12,6 +12,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use super::pac_files::sanitize_display_path;
 use crate::db::state_root_dir;
 use crate::system_ops::{
     SystemOpsError, create_config_backup_bytes, ensure_command_available, run_pkexec_args,
@@ -23,6 +24,9 @@ pub const MODULES_LOAD_STUDIO_PATH: &str = "/etc/modules-load.d/99-niridesk-stud
 pub const MODPROBE_BLACKLIST_STUDIO_PATH: &str = "/etc/modprobe.d/99-niridesk-blacklist.conf";
 
 const MAX_MODULE_NAME_LEN: usize = 64;
+const MAX_PARSED_MODULES: usize = 4_096;
+const MAX_HOLDERS_PER_MODULE: usize = 64;
+pub(super) const MAX_CONFIGURED_MODULES: usize = 256;
 
 /// Critical boot, root-filesystem, storage, and human-input kernel modules that must NEVER be
 /// added to the automated Studio modprobe blacklist.
@@ -86,20 +90,25 @@ pub fn is_critical_protected_module(name: &str) -> bool {
         .any(|&protected| protected == key)
 }
 
-/// Strictly validate a Linux kernel module name against `^[a-zA-Z0-9_-]{1,64}$`.
+/// Strictly validate a Linux kernel module name against `^[a-zA-Z0-9_][a-zA-Z0-9_-]{0,63}$`.
+///
+/// Rejecting a leading `-` prevents CLI flag/option confusion in `modprobe`/`rmmod` tooling.
 pub fn validate_kernel_module_name(name: &str) -> Result<String, SystemOpsError> {
     let trimmed = name.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_MODULE_NAME_LEN {
+        let display = sanitize_display_path(name, MAX_MODULE_NAME_LEN);
         return Err(SystemOpsError::Validation(format!(
-            "invalid kernel module name '{name}' (expected 1..={MAX_MODULE_NAME_LEN} characters)"
+            "invalid kernel module name '{display}' (expected 1..={MAX_MODULE_NAME_LEN} characters)"
         )));
     }
-    if !trimmed
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    if trimmed.starts_with('-')
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     {
+        let display = sanitize_display_path(trimmed, MAX_MODULE_NAME_LEN);
         return Err(SystemOpsError::Validation(format!(
-            "invalid kernel module name '{trimmed}' (only [a-zA-Z0-9_-] allowed)"
+            "invalid kernel module name '{display}' (expected [a-zA-Z0-9_][a-zA-Z0-9_-]*)"
         )));
     }
     Ok(trimmed.to_string())
@@ -120,6 +129,9 @@ pub fn validate_blacklist_module_name(name: &str) -> Result<String, SystemOpsErr
 pub fn parse_proc_modules(raw: &str) -> Vec<LoadedKernelModule> {
     let mut out = Vec::new();
     for line in raw.lines() {
+        if out.len() >= MAX_PARSED_MODULES {
+            break;
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -128,7 +140,10 @@ pub fn parse_proc_modules(raw: &str) -> Vec<LoadedKernelModule> {
         if parts.len() < 5 {
             continue;
         }
-        let name = parts[0].to_string();
+        let name = sanitize_display_path(parts[0], MAX_MODULE_NAME_LEN);
+        if name.is_empty() {
+            continue;
+        }
         let Ok(memory_bytes) = parts[1].parse::<u64>() else {
             continue;
         };
@@ -138,16 +153,16 @@ pub fn parse_proc_modules(raw: &str) -> Vec<LoadedKernelModule> {
         } else {
             parts[3]
                 .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && *s != "-")
-                .map(ToString::to_string)
+                .map(|s| sanitize_display_path(s, MAX_MODULE_NAME_LEN))
+                .filter(|s| !s.is_empty() && s != "-")
+                .take(MAX_HOLDERS_PER_MODULE)
                 .collect()
         };
         let state = match parts[4] {
             "Live" => KernelModuleState::Live,
             "Loading" => KernelModuleState::Loading,
             "Unloading" => KernelModuleState::Unloading,
-            other => KernelModuleState::Unknown(other.to_string()),
+            other => KernelModuleState::Unknown(sanitize_display_path(other, 32)),
         };
         out.push(LoadedKernelModule {
             name,
@@ -165,6 +180,9 @@ pub fn parse_modules_load_conf(raw: &str) -> Vec<String> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for raw_line in raw.lines() {
+        if out.len() >= MAX_CONFIGURED_MODULES {
+            break;
+        }
         let without_comment = raw_line
             .split(['#', ';'])
             .next()
@@ -191,6 +209,11 @@ pub fn render_modules_load_conf(modules: &[String]) -> Result<String, SystemOpsE
         let valid = validate_kernel_module_name(raw)?;
         let key = normalize_module_key(&valid);
         if seen.insert(key) {
+            if clean.len() >= MAX_CONFIGURED_MODULES {
+                return Err(SystemOpsError::Validation(format!(
+                    "at most {MAX_CONFIGURED_MODULES} unique autoload modules may be configured"
+                )));
+            }
             clean.push(valid);
         }
     }
@@ -210,6 +233,9 @@ pub fn parse_modprobe_blacklist_conf(raw: &str) -> Vec<String> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for raw_line in raw.lines() {
+        if out.len() >= MAX_CONFIGURED_MODULES {
+            break;
+        }
         let uncommented = raw_line.split('#').next().unwrap_or("").trim();
         if uncommented.is_empty() {
             continue;
@@ -243,6 +269,11 @@ pub fn render_modprobe_blacklist_conf(modules: &[String]) -> Result<String, Syst
         let valid = validate_blacklist_module_name(raw)?;
         let key = normalize_module_key(&valid);
         if seen.insert(key) {
+            if clean.len() >= MAX_CONFIGURED_MODULES {
+                return Err(SystemOpsError::Validation(format!(
+                    "at most {MAX_CONFIGURED_MODULES} unique blacklisted modules may be configured"
+                )));
+            }
             clean.push(valid);
         }
     }
@@ -322,7 +353,7 @@ fn backup_existing_dropin_in(
     backups_root: &Path,
     spec_id: &str,
 ) -> Result<(), SystemOpsError> {
-    if let Ok(bytes) = crate::fs_safe::read_bytes_bounded_strict(target, 256 * 1024, false) {
+    if let Ok(bytes) = crate::fs_safe::read_bytes_bounded_strict(target, 256 * 1024, true) {
         let _ = create_config_backup_bytes(backups_root, spec_id, &bytes)?;
     }
     Ok(())

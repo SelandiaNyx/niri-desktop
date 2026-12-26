@@ -118,15 +118,18 @@ pub(super) fn emit_islands_telem_and_end(ctx: &RailDrawCtx<'_>, out: &mut RailDr
                         fallback_badge: false,
                     });
                 } else if !item.label.is_empty() {
-                    texts.push(RailTextDraw {
-                        rect: slot_rect,
-                        text: item.label.chars().take(2).collect(),
-                        logical_px: 10.0,
-                        bold: true,
-                        mono: true,
-                        color_rgba: ink_u8,
-                        align: RailTextAlign::Center,
-                    });
+                    let badge = super::islands_nav_center::sanitize_rail_text(&item.label, 2);
+                    if !badge.is_empty() {
+                        texts.push(RailTextDraw {
+                            rect: slot_rect,
+                            text: badge,
+                            logical_px: 10.0,
+                            bold: true,
+                            mono: true,
+                            color_rgba: ink_u8,
+                            align: RailTextAlign::Center,
+                        });
+                    }
                 }
                 hit_boxes.push(RailHitBox {
                     rect: slot_rect,

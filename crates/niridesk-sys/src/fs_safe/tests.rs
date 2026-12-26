@@ -16,7 +16,8 @@ use std::path::Path;
 use super::{
     atomic_write_bytes_strict, current_username_trusted, ensure_owned_private_dir,
     has_valid_image_magic, lookup_effective_user_passwd, private_runtime_or_temp_dir,
-    read_bytes_bounded_strict, read_string_bounded_strict, resolve_home_dir_trusted,
+    read_bytes_bounded_strict, read_bytes_with_metadata_bounded_strict, read_string_bounded_strict,
+    read_string_with_metadata_bounded_strict, resolve_home_dir_trusted,
     resolve_xdg_dir_private_fallback, resolve_xdg_dir_strict,
 };
 
@@ -229,5 +230,41 @@ fn bounded_read_handles_regular_symlink_oversize_dir_and_dev_null() {
     let _ = fs::remove_file(&exact);
     let _ = fs::remove_file(&big);
     let _ = fs::remove_file(&bad_utf8);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn bounded_read_with_metadata_returns_fstat_and_rejects_symlinks_and_oversize() {
+    let base = private_runtime_or_temp_dir("fs-safe-read-meta").unwrap();
+    let reg = base.join("project.json");
+    let link = base.join("link.json");
+    let big = base.join("big.json");
+    let payload = br#"{"title":"meta"}"#;
+    fs::write(&reg, payload).unwrap();
+    symlink(&reg, &link).unwrap();
+    fs::write(&big, vec![b'x'; 65]).unwrap();
+
+    let (meta, bytes) = read_bytes_with_metadata_bounded_strict(&reg, 64, true).unwrap();
+    assert!(meta.is_file());
+    assert_eq!(meta.len(), payload.len() as u64);
+    assert_eq!(bytes, payload);
+
+    let (str_meta, text) = read_string_with_metadata_bounded_strict(&reg, 64, true).unwrap();
+    assert_eq!(str_meta.len(), payload.len() as u64);
+    assert_eq!(text, r#"{"title":"meta"}"#);
+
+    assert_eq!(
+        read_string_with_metadata_bounded_strict(&link, 64, true)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        read_bytes_with_metadata_bounded_strict(&big, 64, true)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidData
+    );
+
     let _ = fs::remove_dir_all(&base);
 }

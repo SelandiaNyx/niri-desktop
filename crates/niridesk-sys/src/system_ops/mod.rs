@@ -116,6 +116,12 @@ impl Drop for TempStageDir {
 
 pub(crate) fn create_unique_stage_dir(prefix: &str) -> std::io::Result<TempStageDir> {
     static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+    if prefix.is_empty() || prefix.contains('/') || prefix.contains("..") || prefix.contains('\0') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid stage directory prefix",
+        ));
+    }
     // Stage inside a UID-private `0o700` runtime/temp directory rather than directly under shared `/tmp`.
     let base = crate::fs_safe::private_runtime_or_temp_dir("stages")?;
     let pid = std::process::id();
@@ -135,9 +141,15 @@ pub(crate) fn create_unique_stage_dir(prefix: &str) -> std::io::Result<TempStage
     ))
 }
 
+const MAX_KDL_TREE_DIRS: usize = 128;
+const MAX_KDL_TREE_FILES: usize = 256;
+const MAX_KDL_TREE_SCAN_PER_DIR: usize = 512;
+const MAX_KDL_COPY_FILE_BYTES: usize = 2 * 1024 * 1024;
+
 pub(crate) fn copy_kdl_tree(src_root: &Path, dst_root: &Path) -> std::io::Result<()> {
     let mut visited = std::collections::HashSet::new();
-    copy_kdl_tree_inner(src_root, dst_root, 0, &mut visited)
+    let mut files_copied = 0_usize;
+    copy_kdl_tree_inner(src_root, dst_root, 0, &mut visited, &mut files_copied)
 }
 
 fn copy_kdl_tree_inner(
@@ -145,6 +157,7 @@ fn copy_kdl_tree_inner(
     dst_root: &Path,
     depth: usize,
     visited: &mut std::collections::HashSet<std::path::PathBuf>,
+    files_copied: &mut usize,
 ) -> std::io::Result<()> {
     if depth > 16 || !src_root.is_dir() {
         if depth == 0 {
@@ -152,27 +165,45 @@ fn copy_kdl_tree_inner(
         }
         return Ok(());
     }
+    if visited.len() >= MAX_KDL_TREE_DIRS || *files_copied >= MAX_KDL_TREE_FILES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "KDL staging tree exceeded directory or file count limit",
+        ));
+    }
     if let Ok(canon) = fs::canonicalize(src_root)
         && !visited.insert(canon)
     {
         return Ok(());
     }
     fs::create_dir_all(dst_root)?;
-    for entry in fs::read_dir(src_root)?.flatten() {
+    for entry in fs::read_dir(src_root)?.take(MAX_KDL_TREE_SCAN_PER_DIR).flatten() {
+        if *files_copied >= MAX_KDL_TREE_FILES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "KDL staging tree exceeded maximum file count",
+            ));
+        }
         let name = entry.file_name();
         if name == "recovery-snapshots" {
             continue;
         }
         let path = entry.path();
         let dst = dst_root.join(&name);
-        // Dereference symlinks safely (supports Stow / chezmoi dotfile setups) while bounding depth & cycles.
+        // Dereference symlinks safely (supports Stow / chezmoi dotfile setups) while bounding depth, cycles, and file sizes.
         let Ok(meta) = fs::metadata(&path) else {
             continue;
         };
         if meta.is_dir() {
-            copy_kdl_tree_inner(&path, &dst, depth + 1, visited)?;
+            copy_kdl_tree_inner(&path, &dst, depth + 1, visited, files_copied)?;
         } else if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some("kdl") {
-            fs::copy(&path, &dst)?;
+            let bytes = crate::fs_safe::read_bytes_bounded_strict(
+                &path,
+                MAX_KDL_COPY_FILE_BYTES,
+                false,
+            )?;
+            crate::fs_safe::atomic_write_bytes_strict(&dst, &bytes, 0o600, true)?;
+            *files_copied += 1;
         }
     }
     Ok(())

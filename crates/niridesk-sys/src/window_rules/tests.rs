@@ -329,3 +329,42 @@ fn custom_window_rules_read_rejects_oversized_kdl() {
     assert!(read_existing_file_and_mode(&path).is_err());
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn window_rules_security_bidi_quantifier_oversize_and_notify_guards() {
+    let bidi_all = "\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}";
+    assert_eq!(
+        escape_kdl_string(&format!("ok{bidi_all}\x00\x1b\"x")),
+        "ok\\\"x"
+    );
+    assert!(validate_window_rule_regex("a{2,3}*").is_err());
+    assert!(validate_window_rule_regex("a{2,3}+").is_err());
+    assert!(validate_window_rule_regex("a{2,3}{1,2}").is_err());
+    assert!(validate_window_rule_regex("^app\u{202E}$").is_err());
+
+    let bidi_rule = CustomWindowRule {
+        id: "bidi-test".into(),
+        name: "Bad\u{202E}Name".into(),
+        app_id_regex: "^foo$".into(),
+        title_regex: None,
+        open_floating: false,
+        open_maximized: false,
+        open_fullscreen: false,
+        opacity: Some(0.9),
+        block_out_from_screencast: false,
+        default_column_width_proportion: None,
+        open_on_workspace: None,
+        enabled: true,
+    };
+    assert!(validate_custom_window_rule(&bidi_rule).is_err());
+
+    let oversized = "/".repeat(MAX_CUSTOM_WINDOW_RULES_BYTES + 1);
+    assert!(parse_custom_window_rules_from_kdl(&oversized).is_empty());
+    assert!(upsert_custom_window_rules_in_kdl(&oversized, &[]).is_err());
+
+    assert!(build_notify_send_args("-a", "Summary", "Body", 1).is_err());
+    assert!(build_notify_send_args("App", "--expire-time=0", "Body", 1).is_err());
+    assert!(build_notify_send_args("App", "Sum\u{202E}", "Body", 1).is_err());
+    assert!(build_notify_send_args("App", "Summary", "Body\u{2066}", 1).is_err());
+    assert!(build_notify_send_args("App", "Summary", &"x".repeat(5000), 1).is_err());
+}

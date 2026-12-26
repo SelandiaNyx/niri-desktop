@@ -6,10 +6,12 @@
 //! - **Explicitly does NOT touch**: Host `/var/lib/pacman`, network repositories, or `pkexec`.
 //!   Core parser/guard regression tests remain intact in the sibling `app_store_and_netsec/tests.rs`.
 
+use std::collections::HashSet;
+
 use super::guard::{
-    MAX_PACKAGES_PER_OP, MAX_SEARCH_TERMS, build_polkit_install_packages_args,
-    build_polkit_uninstall_packages_args, build_search_args, validate_arch_package_name,
-    validate_arch_search_query,
+    MAX_PACKAGES_PER_OP, MAX_SEARCH_TERMS, PROTECTED_CORE_PACKAGES,
+    build_polkit_install_packages_args, build_polkit_uninstall_packages_args, build_search_args,
+    is_protected_core_package, validate_arch_package_name, validate_arch_search_query,
 };
 use super::sanitize::{
     MAX_DESCRIPTION_CHARS, MAX_OUTPUT_TAIL_BYTES, MAX_OUTPUT_TAIL_LINES, MAX_VERSION_CHARS,
@@ -123,4 +125,30 @@ fn parser_and_output_tail_sanitize_bidi_whitespace_first_and_enforce_caps() {
     assert!(tail.lines().count() <= MAX_OUTPUT_TAIL_LINES);
     assert!(!tail.contains('\u{202E}') && !tail.contains('\x07') && !tail.contains('\x1b'));
     assert!(tail.contains("汉"));
+}
+
+#[test]
+fn protected_core_package_guard_has_38_unique_entries_and_csi_stops_at_newline() {
+    assert_eq!(PROTECTED_CORE_PACKAGES.len(), 38);
+    let mut seen = HashSet::new();
+    for &pkg in PROTECTED_CORE_PACKAGES {
+        assert!(seen.insert(pkg), "duplicate protected package: {pkg}");
+        assert!(
+            validate_arch_package_name(pkg).is_ok(),
+            "protected package name invalid: {pkg}"
+        );
+        assert!(is_protected_core_package(pkg));
+        assert!(
+            build_polkit_uninstall_packages_args(&[pkg.to_string()]).is_err(),
+            "expected removal block for {pkg}"
+        );
+    }
+
+    // Unterminated CSI sequence must halt at `\n` instead of swallowing the next line.
+    let unterminated = "extra/a 1.0-1\x1b[31\nextra/firefox 1.0-1\n    Browser\n";
+    let stripped_direct = crate::app_store_and_netsec::strip_ansi_escapes(unterminated);
+    assert!(stripped_direct.contains("\nextra/firefox 1.0-1\n"));
+    let parsed = parse_pacman_ss_output(unterminated);
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[1].name, "firefox");
 }

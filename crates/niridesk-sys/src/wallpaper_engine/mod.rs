@@ -38,11 +38,8 @@ mod tests;
 
 use std::env;
 use std::fs;
-use std::io::{Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use stage_client::{
     MAX_STAGE_TRAY_ICON_PX, StageClient, StageDisplayPrefs, StageEvent, StageRailAction,
@@ -122,67 +119,21 @@ pub(crate) fn command_in_path(bin: &str) -> bool {
 }
 
 pub(crate) fn atomic_write_private(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    static WP_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    let pid = std::process::id();
-    let base_name = target
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("wallpaper.json");
-    for _ in 0..16 {
-        let seq = WP_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let tmp = parent.join(format!(".{base_name}.niridesk-wp-tmp-{pid}-{nonce}-{seq}"));
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)
-        {
-            Ok(mut file) => {
-                if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(err);
-                }
-                if let Err(err) = fs::rename(&tmp, target) {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(err);
-                }
-                return Ok(());
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "failed to create unique atomic temp file",
-    ))
+    crate::fs_safe::atomic_write_bytes_strict(target, bytes, 0o600, false)
 }
 
-/// Read a Workshop `project.json` bounded to 2 MiB while rejecting symlinks (`O_NOFOLLOW`-style guard).
+/// Read a Workshop `project.json` bounded to 2 MiB via single-open `O_NOFOLLOW | O_NONBLOCK`
+/// (`fstat` metadata from the open descriptor — zero TOCTOU window).
 pub(crate) fn read_bounded_project_json(
     project_json_path: &Path,
 ) -> Option<(fs::Metadata, String)> {
-    const MAX_PROJECT_JSON_BYTES: u64 = 2_000_000;
-    let meta = fs::symlink_metadata(project_json_path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_PROJECT_JSON_BYTES {
-        return None;
-    }
-    let file = fs::File::open(project_json_path).ok()?;
-    let mut bytes = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
-    file.take(MAX_PROJECT_JSON_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() as u64 > MAX_PROJECT_JSON_BYTES {
-        return None;
-    }
-    let text = String::from_utf8(bytes).ok()?;
-    Some((meta, text))
+    const MAX_PROJECT_JSON_BYTES: usize = 2_000_000;
+    crate::fs_safe::read_string_with_metadata_bounded_strict(
+        project_json_path,
+        MAX_PROJECT_JSON_BYTES,
+        true,
+    )
+    .ok()
 }
 
 pub(crate) fn clamp_playback_speed(speed: f64) -> f64 {
@@ -194,11 +145,15 @@ pub(crate) fn clamp_playback_speed(speed: f64) -> f64 {
 }
 
 pub(crate) fn is_process_alive(pid: u32) -> bool {
-    if pid <= 1 {
+    let Ok(pid_i32) = i32::try_from(pid) else {
+        return false;
+    };
+    if pid_i32 <= 1 {
         return false;
     }
-    // SAFETY: `kill(pid, 0)` performs a side-effect-free existence check.
-    let rc = unsafe { libc::kill(pid as i32, 0) };
+    // SAFETY: `pid_i32` is strictly within `2..=i32::MAX` (never `-1`, `0`, or negative group ID)
+    // and `kill(pid, 0)` performs a side-effect-free existence check.
+    let rc = unsafe { libc::kill(pid_i32, 0) };
     if rc == 0 {
         return true;
     }
@@ -214,21 +169,22 @@ pub(crate) fn remove_stale_non_symlink_socket(path: &Path) {
 }
 
 pub(crate) fn secure_runtime_dir() -> PathBuf {
+    let euid = crate::fs_safe::effective_uid();
     if let Some(dir) = env::var_os("XDG_RUNTIME_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
+        && dir.is_absolute()
+        && fs::symlink_metadata(&dir)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir() && m.uid() == euid)
     {
         return dir;
     }
-    // Preserve `$XDG_RUNTIME_DIR` directly above for PID-file continuity across live upgrades;
-    // when unset, delegate fallback creation/ownership checks to `fs_safe` (never unverified `/tmp`).
+    // Preserve verified `$XDG_RUNTIME_DIR` directly above for PID-file continuity across live
+    // upgrades; when unset/invalid, delegate fallback creation/ownership checks to `fs_safe`.
     if let Ok(dir) = crate::fs_safe::private_runtime_or_temp_dir("") {
         return dir;
     }
-    PathBuf::from(format!(
-        "/run/user/{}/niridesk",
-        crate::fs_safe::effective_uid()
-    ))
+    PathBuf::from(format!("/run/user/{euid}/niridesk"))
 }
 
 pub(crate) fn runtime_renderer_pid_path() -> PathBuf {
@@ -250,7 +206,10 @@ pub(crate) fn reap_stale_managed_renderer_pid() {
     let Ok(pid) = raw.trim().parse::<u32>() else {
         return;
     };
-    if pid <= 1 || pid == std::process::id() {
+    let Ok(pid_i32) = i32::try_from(pid) else {
+        return;
+    };
+    if pid_i32 <= 1 || pid == std::process::id() {
         return;
     }
     let cmdline_path = PathBuf::from(format!("/proc/{pid}/cmdline"));
@@ -262,9 +221,10 @@ pub(crate) fn reap_stale_managed_renderer_pid() {
     let cmdline = String::from_utf8_lossy(&cmdline_bytes);
     if cmdline.contains("niridesk-wallpaperd") {
         // Never SIGSTOP `niridesk-wallpaperd`; SIGTERM triggers clean Wayland/EGL teardown & socket unlink.
-        // SAFETY: Validated PID owns an orphaned managed `niridesk-wallpaperd` process.
+        // SAFETY: `pid_i32` is strictly within `2..=i32::MAX` (never `-1`/group) and its `/proc/<pid>/cmdline`
+        // identifies an orphaned managed `niridesk-wallpaperd` process.
         unsafe {
-            let _ = libc::kill(pid as i32, libc::SIGTERM);
+            let _ = libc::kill(pid_i32, libc::SIGTERM);
         }
     }
 }

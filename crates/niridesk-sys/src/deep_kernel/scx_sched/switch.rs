@@ -22,35 +22,53 @@ use std::time::{Duration, Instant};
 use crate::deep_kernel::{
     ETC_DEFAULT_SCX_PATH, ETC_SCX_LOADER_CONFIG_PATH, SCX_ROOT_DIR, backup_etc_file_if_readable,
     is_executable_file, read_trimmed_file, run_command_timeout, run_pkexec_sync,
+    sanitize_error_token,
 };
 use crate::system_ops::{
-    SystemOpsError, ensure_command_available, validate_staged_polkit_file, write_staged_polkit_file,
+    SystemOpsError, ensure_command_available, validate_ini_or_conf_text,
+    validate_staged_polkit_file, write_staged_polkit_file,
 };
 
 use super::model::ScxSchedulerChoice;
 use super::probe::{parse_scx_active_choice, resolve_scx_service_unit};
 use super::render::{render_etc_default_scx, render_scx_loader_toml};
 
-const SCX_LOADER_SWITCH_PKEXEC_SCRIPT: &str = "\
-orig=\"\"; if [ -f /etc/scx_loader/config.toml ]; then orig=$(mktemp); cp -p /etc/scx_loader/config.toml \"$orig\"; fi; \
+pub(super) const SCX_LOADER_SWITCH_PKEXEC_SCRIPT: &str = "\
+umask 077; \
+orig=\"\"; \
+cleanup() { if [ -n \"$orig\" ]; then rm -f -- \"$orig\"; fi; }; \
+trap cleanup EXIT; \
+if [ -L /etc/scx_loader/config.toml ]; then echo \"refusing symlink target: /etc/scx_loader/config.toml\" >&2; exit 1; fi; \
+if [ -f /etc/scx_loader/config.toml ]; then orig=$(mktemp); cp -p /etc/scx_loader/config.toml \"$orig\"; fi; \
 was_en=0; if systemctl is-enabled --quiet scx_loader.service 2>/dev/null; then was_en=1; fi; \
-cleanup() { rm -f \"$orig\"; }; trap cleanup EXIT; \
 install -Dm0644 \"$1\" /etc/scx_loader/config.toml; \
 if ! systemctl enable --now scx_loader.service || ! systemctl restart scx_loader.service; then \
   if [ -n \"$orig\" ]; then install -Dm0644 \"$orig\" /etc/scx_loader/config.toml; else rm -f /etc/scx_loader/config.toml; fi; \
   if [ \"$was_en\" -eq 0 ]; then systemctl disable --now scx_loader.service 2>/dev/null || true; fi; \
   exit 1; \
 fi";
-const SCX_SWITCH_PKEXEC_SCRIPT: &str = "\
-orig=\"\"; if [ -f /etc/default/scx ]; then orig=$(mktemp); cp -p /etc/default/scx \"$orig\"; fi; \
+pub(super) const SCX_SWITCH_PKEXEC_SCRIPT: &str = "\
+umask 077; \
+orig=\"\"; \
+cleanup() { if [ -n \"$orig\" ]; then rm -f -- \"$orig\"; fi; }; \
+trap cleanup EXIT; \
+if [ -L /etc/default/scx ]; then echo \"refusing symlink target: /etc/default/scx\" >&2; exit 1; fi; \
+if [ -f /etc/default/scx ]; then orig=$(mktemp); cp -p /etc/default/scx \"$orig\"; fi; \
 was_en=0; if systemctl is-enabled --quiet \"$2\" 2>/dev/null; then was_en=1; fi; \
-cleanup() { rm -f \"$orig\"; }; trap cleanup EXIT; \
 install -Dm0644 \"$1\" /etc/default/scx; \
 if ! (systemctl enable \"$2\" && systemctl restart \"$2\"); then \
   if [ \"$was_en\" -eq 0 ]; then systemctl disable \"$2\" >/dev/null 2>&1 || true; fi; \
   if [ -n \"$orig\" ]; then install -Dm0644 \"$orig\" /etc/default/scx; else rm -f /etc/default/scx; fi; \
   exit 1; \
 fi";
+
+fn read_existing_scx_config_or_default(path: &Path, default_text: &str) -> Result<String, SystemOpsError> {
+    match crate::fs_safe::read_string_bounded_strict(path, 256 * 1024, true) {
+        Ok(content) => Ok(content),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(default_text.to_string()),
+        Err(err) => Err(SystemOpsError::Io(err)),
+    }
+}
 
 /// Build validated `pkexec` argv for switching the live `sched_ext` scheduler or reverting to EEVDF.
 pub fn build_scx_switch_polkit_args(
@@ -60,7 +78,8 @@ pub fn build_scx_switch_polkit_args(
 ) -> Result<Vec<String>, SystemOpsError> {
     if !matches!(service_unit, "scx.service" | "scx_loader.service") {
         return Err(SystemOpsError::Validation(format!(
-            "unsupported scx service unit '{service_unit}'"
+            "unsupported scx service unit '{}'",
+            sanitize_error_token(service_unit, 64)
         )));
     }
     if choice == ScxSchedulerChoice::DefaultEevdf {
@@ -157,23 +176,24 @@ pub fn switch_scx_scheduler_via_polkit(choice: ScxSchedulerChoice) -> Result<(),
 
         let (staged, args) = if service_unit == "scx_loader.service" {
             let loader_path = Path::new(ETC_SCX_LOADER_CONFIG_PATH);
-            let existing =
-                crate::fs_safe::read_string_bounded_strict(loader_path, 256 * 1024, false)
-                    .unwrap_or_else(|_| {
-                        "# Configuration for scx_loader.service\ndefault_mode = \"Auto\"\n"
-                            .to_string()
-                    });
+            let existing = read_existing_scx_config_or_default(
+                loader_path,
+                "# Configuration for scx_loader.service\ndefault_mode = \"Auto\"\n",
+            )?;
             let rendered = render_scx_loader_toml(&existing, choice);
+            validate_ini_or_conf_text(&rendered)?;
             backup_etc_file_if_readable(loader_path, "etc.scx_loader")?;
             let staged = write_staged_polkit_file(rendered.as_bytes())?;
             let args = build_scx_switch_polkit_args(Some(&staged.file_path), choice, service_unit)?;
             (staged, args)
         } else {
             let scx_conf_path = Path::new(ETC_DEFAULT_SCX_PATH);
-            let existing =
-                crate::fs_safe::read_string_bounded_strict(scx_conf_path, 256 * 1024, false)
-                    .unwrap_or_else(|_| "# Configuration for scx.service\n".to_string());
+            let existing = read_existing_scx_config_or_default(
+                scx_conf_path,
+                "# Configuration for scx.service\n",
+            )?;
             let rendered = render_etc_default_scx(&existing, choice);
+            validate_ini_or_conf_text(&rendered)?;
             backup_etc_file_if_readable(scx_conf_path, "etc.scx")?;
             let staged = write_staged_polkit_file(rendered.as_bytes())?;
             let args = build_scx_switch_polkit_args(Some(&staged.file_path), choice, service_unit)?;
@@ -189,7 +209,8 @@ pub fn switch_scx_scheduler_via_polkit(choice: ScxSchedulerChoice) -> Result<(),
                 Duration::from_secs(2),
             )
             .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .map(|o| sanitize_error_token(String::from_utf8_lossy(&o.stdout).trim(), 32))
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "unknown".to_string());
             return Err(SystemOpsError::CommandFailed(format!(
                 "{bin} did not attach to /sys/kernel/sched_ext within 6s ({service_unit} status: {active})"

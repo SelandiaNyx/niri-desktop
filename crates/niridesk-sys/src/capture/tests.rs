@@ -440,3 +440,34 @@ async fn run_png_bytes_ocr_rejects_unsafe_preferred_lang_before_spawn() {
         );
     }
 }
+
+#[tokio::test]
+async fn run_screen_ocr_rejects_unsafe_preferred_lang_before_spawn() {
+    for bad_lang in ["-l", "eng;rm", "../eng", "eng\0", "eng\u{202E}"] {
+        let err = run_screen_ocr(Some(bad_lang), false)
+            .await
+            .expect_err("unsafe preferred_lang must fail before spawning niridesk-capture");
+        assert!(
+            matches!(&err, CaptureError::CommandFailed(msg) if msg.contains("unsafe")),
+            "unexpected error for unsafe screen OCR preferred_lang {bad_lang:?}: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn screen_recorder_start_rejects_unsafe_output_target_before_spawn() {
+    let mut ctrl = ScreenRecorderController::new();
+    for bad_output in ["", "--flag", "a/b", "DP-1\u{202E}", "DP-1\x07"] {
+        let cfg = ScreenRecorderConfig {
+            target: RecordTarget::Output(bad_output.to_string()),
+            ..ScreenRecorderConfig::default()
+        };
+        let err = ctrl
+            .start(&cfg)
+            .expect_err("unsafe output target must fail before spawning");
+        assert!(
+            matches!(&err, CaptureError::CommandFailed(msg) if msg.contains("unsafe")),
+            "unexpected error for unsafe output target {bad_output:?}: {err:?}"
+        );
+    }
+}

@@ -166,5 +166,9 @@ fn polkit_scripts_guard_against_symlinks_and_set_private_umask() {
         assert!(script.starts_with("umask 077;"), "missing umask 077: {script}");
         assert!(script.contains("[ -L \"$2\" ]"), "missing symlink guard: {script}");
         assert!(script.contains("trap cleanup EXIT"), "missing EXIT trap: {script}");
+        assert!(
+            script.contains("if [ -n \"$orig\" ]; then rm -f -- \"$orig\"; fi;"),
+            "missing empty-orig guard: {script}"
+        );
     }
 }

@@ -22,7 +22,8 @@ pub use identity::{
     resolve_home_dir_trusted, resolve_xdg_dir_strict,
 };
 pub use io::{
-    atomic_write_bytes_strict, read_bytes_bounded_strict, read_string_bounded_strict,
+    atomic_write_bytes_strict, read_bytes_bounded_strict, read_bytes_with_metadata_bounded_strict,
+    read_string_bounded_strict, read_string_with_metadata_bounded_strict,
 };
 pub use magic::has_valid_image_magic;
 pub use private_dirs::{

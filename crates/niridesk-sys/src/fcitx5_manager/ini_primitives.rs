@@ -10,10 +10,38 @@ use std::path::Path;
 
 use crate::system_ops::{SystemOpsError, atomic_write_file, create_config_backup_bytes};
 
+/// Match the canonical 17 invisible Unicode Bidi/ZWSP/BOM format characters.
+pub(super) const fn is_bidi_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Strip ASCII/C1 control characters and canonical 17 Bidi/ZWSP/BOM chars within `max_bytes`.
+pub(super) fn strip_bidi_and_control(raw: &str, max_bytes: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_bytes));
+    for c in raw.chars() {
+        if c.is_control() || is_bidi_format_char(c) {
+            continue;
+        }
+        if out.len() + c.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(c);
+    }
+    out.trim().to_string()
+}
+
 pub(super) fn validate_fcitx5_token(val: &str, label: &str) -> Result<(), SystemOpsError> {
-    if val.is_empty() || val.len() > 96 {
+    if val.is_empty() || val.len() > 96 || val.starts_with('-') || val.contains("..") {
         return Err(SystemOpsError::Validation(format!(
-            "invalid {label} '{val}': length must be 1..=96"
+            "invalid {label} '{val}': length must be 1..=96 without leading '-' or '..'"
         )));
     }
     if !val
@@ -33,10 +61,41 @@ pub(super) fn validate_fcitx5_value(val: &str, label: &str) -> Result<(), System
             "invalid {label}: exceeds 160 bytes"
         )));
     }
-    if val.chars().any(char::is_control) || val.contains('\n') || val.contains('\r') {
+    if val
+        .chars()
+        .any(|c| c.is_control() || is_bidi_format_char(c))
+    {
         return Err(SystemOpsError::Validation(format!(
-            "invalid {label}: contains forbidden control characters"
+            "invalid {label}: contains forbidden control or bidi characters"
         )));
+    }
+    Ok(())
+}
+
+pub(super) fn validate_fcitx5_theme_name(val: &str) -> Result<(), SystemOpsError> {
+    validate_fcitx5_value(val, "classicui theme")?;
+    if val.starts_with('-')
+        || val.contains("..")
+        || val
+            .chars()
+            .any(|c| matches!(c, '/' | '\\' | '=' | '[' | ']' | ';' | '#' | '"'))
+    {
+        return Err(SystemOpsError::Validation(
+            "invalid classicui theme: contains forbidden path or INI characters".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn validate_fcitx5_trigger_key(val: &str) -> Result<(), SystemOpsError> {
+    validate_fcitx5_value(val, "trigger key")?;
+    if val
+        .chars()
+        .any(|c| matches!(c, '=' | '[' | ']' | ';' | '#' | '\\' | '"'))
+    {
+        return Err(SystemOpsError::Validation(
+            "invalid trigger key: contains forbidden INI characters".into(),
+        ));
     }
     Ok(())
 }
@@ -56,7 +115,24 @@ pub(super) fn format_fcitx_bool(v: bool) -> &'static str {
 pub(super) fn unquote_fcitx_value(raw: &str) -> String {
     let trimmed = raw.trim();
     if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        inner.replace("\\\"", "\"").replace("\\\\", "\\")
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('\\') => out.push('\\'),
+                    Some('"') => out.push('"'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
     } else {
         trimmed.to_string()
     }

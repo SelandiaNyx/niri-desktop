@@ -21,6 +21,8 @@ use crate::system_ops::config_manager::{
 
 pub(super) const MAX_THP_READ_BYTES: usize = 4 * 1024;
 const MAX_PROC_CMDLINE_BYTES: usize = 64 * 1024;
+const MAX_MODPROBE_SCAN_ENTRIES: usize = 256;
+const MAX_MODPROBE_LINES_PER_FILE: usize = 4096;
 
 /// Parse `/sys/kernel/mm/transparent_hugepage/enabled` (e.g. `always [madvise] never`)
 /// into a canonical active mode token.
@@ -126,7 +128,7 @@ pub(in crate::system_ops::health_audit) fn has_active_xe_psr_guard() -> bool {
         return true;
     }
     if let Ok(entries) = fs::read_dir("/etc/modprobe.d") {
-        for entry in entries.flatten() {
+        for entry in entries.take(MAX_MODPROBE_SCAN_ENTRIES).flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) == Some("conf")
                 && let Ok(txt) = crate::fs_safe::read_string_bounded_strict(
@@ -135,9 +137,13 @@ pub(in crate::system_ops::health_audit) fn has_active_xe_psr_guard() -> bool {
                     false,
                 )
             {
-                for raw in txt.lines() {
+                for raw in txt.lines().take(MAX_MODPROBE_LINES_PER_FILE) {
                     let line = raw.split('#').next().unwrap_or("").trim();
-                    if line.starts_with("options xe ") && line.contains("enable_psr=0") {
+                    let mut parts = line.split_whitespace();
+                    if parts.next() == Some("options")
+                        && parts.next() == Some("xe")
+                        && parts.any(|tok| tok == "enable_psr=0")
+                    {
                         return true;
                     }
                 }

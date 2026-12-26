@@ -62,4 +62,33 @@ fn render_kv_conf_appends_missing_and_rejects_bad_tokens() {
     let too_long = "a".repeat(65);
     assert!(render_kv_conf_lossless("", &[("FONT", too_long.as_str())]).is_err());
     assert!(render_kv_conf_lossless("", &[("KEYMAP", "us;reboot")]).is_err());
+    assert!(render_kv_conf_lossless("", &[("KEYMAP", "-us")]).is_err());
+    assert!(render_kv_conf_lossless("", &[("FONT", "../ter-v16n")]).is_err());
+    assert!(render_kv_conf_lossless("", &[("LANG=EVIL", "en_US.UTF-8")]).is_err());
+    assert!(render_kv_conf_lossless("", &[("lang", "en_US.UTF-8")]).is_err());
+}
+
+#[test]
+fn getgrgid_r_clamps_excessive_initial_cap_and_locale_reader_strips_bidi() {
+    // SAFETY: `libc::getgid()` is infallible and thread-safe.
+    let gid = unsafe { libc::getgid() };
+    assert_eq!(
+        resolve_group_name_with_initial_cap(gid, usize::MAX),
+        resolve_group_name_with_initial_cap(gid, 4096)
+    );
+
+    let dir = std::env::temp_dir().join(format!(
+        "niridesk-locale-bidi-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let raw_lang = format!("LANG=\"\u{202E}en_US.UTF-8\t\u{061C}{}\"\n", "X".repeat(80));
+    std::fs::write(dir.join("locale.conf"), raw_lang).unwrap();
+    std::fs::write(dir.join("vconsole.conf"), "KEYMAP=\u{FEFF}us\u{200B}\n").unwrap();
+    let got = super::read_system_locale_vconsole_in(&dir);
+    assert!(!crate::passkey::has_control_or_bidi(&got.lang));
+    assert_eq!(got.lang.chars().count(), 64);
+    assert_eq!(got.keymap, "us");
+    let _ = std::fs::remove_dir_all(&dir);
 }

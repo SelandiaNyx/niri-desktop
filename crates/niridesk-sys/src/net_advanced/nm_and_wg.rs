@@ -292,12 +292,9 @@ pub async fn delete_nm_saved_connection(uuid: &str) -> Result<(), SystemOpsError
 }
 
 fn normalize_wg_none(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "(none)" {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
+    let t = raw.trim();
+    (!t.is_empty() && t != "(none)" && !t.chars().any(|c| c.is_control() || super::is_bidi_format_char(c)))
+        .then(|| t.to_string())
 }
 
 /// Parse `wg show all dump` TSV output into [`WireGuardInterfaceInfo`] records.
@@ -316,7 +313,7 @@ pub fn parse_wg_show_dump(raw: &str) -> Vec<WireGuardInterfaceInfo> {
         if cols.len() == 5 {
             // Interface line: <interface>\t<private-key>\t<public-key>\t<listen-port>\t<fwmark>
             let iface = cols[0].trim();
-            if iface.is_empty() {
+            if !super::is_valid_wg_iface(iface) {
                 continue;
             }
             let public_key = normalize_wg_none(cols[2]);
@@ -338,19 +335,17 @@ pub fn parse_wg_show_dump(raw: &str) -> Vec<WireGuardInterfaceInfo> {
             // Peer line: <iface>\t<pubkey>\t<psk>\t<endpoint>\t<allowed-ips>\t<handshake>\t<rx>\t<tx>\t<keepalive>
             let iface = cols[0].trim();
             let pubkey = cols[1].trim();
-            if iface.is_empty() || pubkey.is_empty() || pubkey == "(none)" {
+            if !super::is_valid_wg_iface(iface) || pubkey.is_empty() || pubkey == "(none)"
+                || pubkey.chars().any(|c| c.is_control() || super::is_bidi_format_char(c))
+            {
                 continue;
             }
             let endpoint = normalize_wg_none(cols[3]);
-            let allowed_ips = if let Some(ips_str) = normalize_wg_none(cols[4]) {
-                ips_str
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-                    .collect()
-            } else {
-                Vec::new()
+            let ips_raw = cols[4].trim();
+            let allowed_ips = if ips_raw.is_empty() || ips_raw == "(none)" { Vec::new() } else {
+                ips_raw.split(',').map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != "(none)" && !s.chars().any(|c| c.is_control() || super::is_bidi_format_char(c)))
+                    .map(ToString::to_string).collect()
             };
             let latest_handshake_epoch = cols[5].trim().parse::<u64>().ok().filter(|&t| t > 0);
             let rx_bytes = cols[6].trim().parse::<u64>().unwrap_or(0);

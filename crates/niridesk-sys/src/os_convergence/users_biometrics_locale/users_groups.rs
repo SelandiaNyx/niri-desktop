@@ -18,6 +18,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::app_store_and_netsec::validate_posix_username;
+use crate::passkey::{has_control_or_bidi, is_bidi_or_format_char, sanitize_label_text};
 use crate::polkit::run_pkexec_sync;
 use crate::system_ops::SystemOpsError;
 
@@ -54,12 +55,20 @@ unsafe fn cstr_lossy(p: *const libc::c_char) -> String {
 }
 
 const MAX_GROUP_BUF_BYTES: usize = 1024 * 1024;
+const MAX_USER_GROUPS: libc::c_int = 4096;
+const MAX_MANAGED_USERS: usize = 1024;
+
+fn strip_control_and_bidi(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control() && !is_bidi_or_format_char(*c))
+        .collect()
+}
 
 pub(super) fn resolve_group_name_with_initial_cap(
     gid: libc::gid_t,
     initial_cap: usize,
 ) -> Option<String> {
-    let mut cap = initial_cap.max(1);
+    let mut cap = initial_cap.clamp(1, MAX_GROUP_BUF_BYTES);
     loop {
         let mut str_buf = vec![0 as libc::c_char; cap];
         let mut grp = libc::group {
@@ -85,7 +94,7 @@ pub(super) fn resolve_group_name_with_initial_cap(
             // SAFETY: `getgrgid_r` succeeded with non-null `result`, so `grp.gr_name` points to a
             // valid NUL-terminated C string within `str_buf` (or NULL, which `cstr_lossy` handles).
             let gname = unsafe { cstr_lossy(grp.gr_name) };
-            return (!gname.is_empty()).then_some(gname);
+            return (!gname.is_empty() && !has_control_or_bidi(&gname)).then_some(gname);
         }
         return None;
     }
@@ -99,15 +108,18 @@ fn groups_for_user(name: &str, primary_gid: libc::gid_t) -> Vec<String> {
     let mut gids = vec![0 as libc::gid_t; ngroups as usize];
     // SAFETY: `cname` is valid NUL-terminated; `gids` holds `ngroups` elements.
     let rc = unsafe { libc::getgrouplist(cname.as_ptr(), primary_gid, gids.as_mut_ptr(), &mut ngroups) };
-    if rc < 0 && ngroups > 0 {
+    if rc < 0 {
+        if ngroups <= 0 || ngroups > MAX_USER_GROUPS {
+            return Vec::new();
+        }
         gids.resize(ngroups as usize, 0);
-        // SAFETY: Resized to libc-reported required count.
+        // SAFETY: Resized to bounded libc-reported required count.
         let rc2 = unsafe { libc::getgrouplist(cname.as_ptr(), primary_gid, gids.as_mut_ptr(), &mut ngroups) };
         if rc2 < 0 {
             return Vec::new();
         }
     }
-    let count = ngroups.max(0) as usize;
+    let count = ngroups.clamp(0, MAX_USER_GROUPS) as usize;
     let mut out = Vec::new();
     for &gid in gids.iter().take(count) {
         if let Some(gname) = resolve_group_name_with_initial_cap(gid, 4096)
@@ -133,16 +145,16 @@ pub fn list_regular_users_and_groups() -> Vec<ManagedUserAccount> {
                 break;
             }
             let entry = &*pw;
-            if (1000..65534).contains(&entry.pw_uid) {
+            if (1000..65534).contains(&entry.pw_uid) && raw_users.len() < MAX_MANAGED_USERS {
                 let username = cstr_lossy(entry.pw_name);
-                if !username.is_empty() {
+                if !username.is_empty() && !has_control_or_bidi(&username) {
                     raw_users.push((
                         username,
                         entry.pw_uid,
                         entry.pw_gid,
-                        cstr_lossy(entry.pw_gecos),
-                        cstr_lossy(entry.pw_dir),
-                        cstr_lossy(entry.pw_shell),
+                        sanitize_label_text(&cstr_lossy(entry.pw_gecos), 128),
+                        strip_control_and_bidi(&cstr_lossy(entry.pw_dir)),
+                        strip_control_and_bidi(&cstr_lossy(entry.pw_shell)),
                     ));
                 }
             }
@@ -223,9 +235,10 @@ pub fn set_user_group_membership_via_polkit(
     let out = run_pkexec_sync(&args, Duration::from_secs(20), "group membership update")
         .map_err(map_pkexec_err)?;
     if !out.status.success() {
-        return Err(SystemOpsError::CommandFailed(
-            String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        ));
+        return Err(SystemOpsError::CommandFailed(sanitize_label_text(
+            &String::from_utf8_lossy(&out.stderr),
+            256,
+        )));
     }
     Ok(())
 }

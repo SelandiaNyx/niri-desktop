@@ -15,6 +15,7 @@ use niridesk_ipc::DockEdge;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use super::super::kdl_helpers::strip_control_and_bidi;
 use crate::db::state_root_dir;
 use crate::system_ops::{SystemOpsError, atomic_write_file, default_true_val};
 
@@ -168,6 +169,22 @@ impl AppearanceConfigFile {
 
     pub fn save_to(&self, path: &Path) -> Result<(), SystemOpsError> {
         let mut clamped = self.clone();
+        clamped.font_size = if clamped.font_size.is_finite() {
+            clamped.font_size.clamp(6.0, 48.0)
+        } else {
+            Self::default().font_size
+        };
+        clamped.mono_size = if clamped.mono_size.is_finite() {
+            clamped.mono_size.clamp(6.0, 48.0)
+        } else {
+            Self::default().mono_size
+        };
+        clamped.font = strip_control_and_bidi(&clamped.font, 128);
+        clamped.mono_font = strip_control_and_bidi(&clamped.mono_font, 128);
+        clamped.icon_theme = clamped
+            .icon_theme
+            .map(|s| strip_control_and_bidi(&s, 128))
+            .filter(|s| !s.is_empty());
         clamped.opacity = if clamped.opacity.is_finite() {
             clamped.opacity.clamp(0.65, 1.0)
         } else {

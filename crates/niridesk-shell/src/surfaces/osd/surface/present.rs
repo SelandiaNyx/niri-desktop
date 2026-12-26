@@ -4,10 +4,10 @@
 //!   with exact single-language copy and semantic tone parity against `../stage_projection.rs`,
 //!   plus mutating GTK widgets and volume tone CSS classes.
 //! - **Does NOT own**: Window construction (`build.rs`) or hide timer lifecycle (`lifecycle.rs`).
-//! - **Safety boundaries**: Guards non-finite custom progress values identically to
-//!   `StageOsdState::sanitized()` (hiding the bar on `NaN`/±`inf`), marks dynamic wallpaper
-//!   filenames with `.nd-user-content` without leaking full paths, and emits strictly single-
-//!   language labels via `niridesk_design::tr`.
+//! - **Safety boundaries**: Guards non-finite custom progress values and strips canonical 17-char
+//!   Unicode Bidi/control chars identically to `StageOsdState::sanitized()` (hiding the bar on
+//!   `NaN`/±`inf`), marks dynamic wallpaper filenames with `.nd-user-content` without leaking full
+//!   paths, and emits strictly single-language labels via `niridesk_design::tr`.
 
 use std::path::Path;
 
@@ -56,6 +56,57 @@ pub(super) fn resolve_desktop_mode_view_model(mode_key: &str, locale: UiLocale) 
     }
 }
 
+/// Canonical 17 invisible Unicode Bidi/format controls (`U+061C`, `U+200B..=U+200F`,
+/// `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`, `U+FEFF`).
+#[inline]
+const fn is_bidi_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Sanitize an untrusted OSD title identically to `StageOsdState::sanitized()`:
+/// whitespace-first collapse, canonical 17-char Bidi/control strip, and 48-scalar hard cap.
+pub(super) fn sanitize_osd_title(raw: &str) -> String {
+    const MAX_OSD_TITLE_CHARS: usize = 48;
+    let mut out = String::with_capacity(raw.len().min(MAX_OSD_TITLE_CHARS * 4));
+    let mut prev_space = true;
+    let mut count = 0_usize;
+
+    for ch in raw.chars() {
+        if matches!(ch, '\r' | '\n' | '\t' | '\u{0085}')
+            || (!ch.is_control() && ch.is_whitespace())
+        {
+            if !prev_space && count < MAX_OSD_TITLE_CHARS {
+                out.push(' ');
+                count += 1;
+                prev_space = true;
+            }
+            continue;
+        }
+        if is_bidi_format_char(ch) || ch.is_control() {
+            continue;
+        }
+        if count >= MAX_OSD_TITLE_CHARS {
+            break;
+        }
+        out.push(ch);
+        count += 1;
+        prev_space = false;
+    }
+
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
 /// Project an [`OsdPayload`] into a GTK4 OSD view model matching `project_osd_payload_to_stage`.
 pub(super) fn resolve_payload_view_model(payload: &OsdPayload, loc: UiLocale) -> OsdViewModel {
     match payload {
@@ -82,10 +133,11 @@ pub(super) fn resolve_payload_view_model(payload: &OsdPayload, loc: UiLocale) ->
             };
             OsdViewModel {
                 visual: OsdVisual::StaticIcon(icon),
-                title: device_label
-                    .as_deref()
-                    .unwrap_or(tr(loc, "音频输出", "Audio Output"))
-                    .to_string(),
+                title: sanitize_osd_title(
+                    device_label
+                        .as_deref()
+                        .unwrap_or(tr(loc, "音频输出", "Audio Output")),
+                ),
                 is_user_content: false,
                 progress: Some(progress),
                 value_label: if *muted {
@@ -120,10 +172,11 @@ pub(super) fn resolve_payload_view_model(payload: &OsdPayload, loc: UiLocale) ->
             output_name,
         } => OsdViewModel {
             visual: OsdVisual::StaticIcon("display-brightness-symbolic"),
-            title: output_name
-                .as_deref()
-                .unwrap_or(tr(loc, "屏幕亮度", "Brightness"))
-                .to_string(),
+            title: sanitize_osd_title(
+                output_name
+                    .as_deref()
+                    .unwrap_or(tr(loc, "屏幕亮度", "Brightness")),
+            ),
             is_user_content: false,
             progress: Some((f64::from(*percent) / 100.0).clamp(0.0, 1.0)),
             value_label: format!("{percent}%"),
@@ -180,7 +233,7 @@ pub(super) fn resolve_payload_view_model(payload: &OsdPayload, loc: UiLocale) ->
             // Mark dynamic wallpaper filename as user content so `zh_CN` static copy checks
             // stay strict while never exposing the full home directory path.
             let (title, is_user_content) = match disp_opt {
-                Some(fname) => (fname.to_string(), true),
+                Some(fname) => (sanitize_osd_title(fname), true),
                 None => (tr(loc, "桌面壁纸", "Wallpaper").to_string(), false),
             };
             OsdViewModel {
@@ -209,7 +262,7 @@ pub(super) fn resolve_payload_view_model(payload: &OsdPayload, loc: UiLocale) ->
                 } else {
                     "media-playback-pause-symbolic"
                 }),
-                title: display_title,
+                title: sanitize_osd_title(&display_title),
                 is_user_content: false,
                 progress: None,
                 value_label: if *playing {
@@ -247,7 +300,7 @@ pub(super) fn resolve_payload_view_model(payload: &OsdPayload, loc: UiLocale) ->
             };
             OsdViewModel {
                 visual,
-                title: label.clone(),
+                title: sanitize_osd_title(label),
                 is_user_content: false,
                 progress: norm_progress,
                 value_label,

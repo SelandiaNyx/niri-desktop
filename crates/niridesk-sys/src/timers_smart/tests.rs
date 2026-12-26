@@ -398,3 +398,30 @@ fn probe_fstab_mounts_from_returns_empty_on_oversized_fstab() {
     assert!(probe_fstab_mounts_from(&fstab_p, &mounts_p, None).is_empty());
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn timers_and_fstab_guard_infinity_timestamps_bidi_and_traversal() {
+    assert_eq!(format_unix_usec_utc(u64::MAX), "-");
+    let inf_json = r#"[{"next": 18446744073709551615, "left": 0, "last": 18446744073709551615, "passed": 0, "unit": "paccache.timer", "activates": "paccache.service"}]"#;
+    let parsed = parse_timers_json(inf_json, TimerScope::System, 1_797_590_056_747_877).unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].next_unix_usec, None);
+    assert_eq!(parsed[0].last_unix_usec, None);
+
+    let unit_json = r#"[{"unit":"paccache.timer","active":"active\u202E","sub":"waiting\u0007","description":"Clean\tpkg\u061Ccache"}]"#;
+    let states = timers_parse::parse_timer_units_state_json(unit_json);
+    assert_eq!(
+        states["paccache.timer"],
+        ("active".into(), "waiting".into(), "Clean pkgcache".into())
+    );
+
+    let fstab = "UUID=../../etc/passwd none swap defaults 0 0\n/dev/../etc/shadow none swap defaults 0 0\n";
+    let entries = parse_fstab_with_live_mounts(
+        fstab,
+        "",
+        Some("Filename\tType\tSize\tUsed\tPriority\n/etc/passwd partition 1 0 1\n/etc/shadow partition 1 0 1\n"),
+    );
+    assert_eq!(entries.len(), 2);
+    assert!(!entries[0].live_mounted);
+    assert!(!entries[1].live_mounted);
+}

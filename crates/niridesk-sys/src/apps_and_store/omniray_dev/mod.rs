@@ -11,8 +11,10 @@
 //!       exit status lookup, systemd `OnCalendar=` next-fire calculator, MIME/ASCII/SemVer
 //!       reference tools, MAC/EUI-64, offline JWT, & HTML entity tools, IP/bitfield/hex tools,
 //!       IP/bitfield/hex tools, SHA-512, IEEE CRC-32, & identifier case converter tools,
-//!       URL slug, iterative glob matcher, & IEEE-754 `f32` inspector tools, and UTF-8/UTF-16
-//!       text metrics (`wc`), ASCII ROT13 cipher (`rot13`), & bidirectional duration converter (`dur`).
+//!       URL slug, iterative glob matcher, & IEEE-754 `f32` inspector tools, UTF-8/UTF-16
+//!       text metrics (`wc`), ASCII ROT13 cipher (`rot13`), & bidirectional duration converter (`dur`),
+//!       and RFC 4648 Base32 (`b32`), offline JSON validator/minifier (`json`), & canonical Roman
+//!       numeral converter (`roman`).
 //! - **Explicitly does NOT own**: Math/unit/timestamp evaluation (`omniray_eval/`), CSS color
 //!   parsing (`omniray_colors.rs`), or GTK4 launcher rendering (`niridesk-shell`).
 //! - **Safety & anti-hijack invariants**:
@@ -22,7 +24,8 @@
 //!     `"aspect"`, `"res"`, `"vercmp"`, `"exit"`, `"exitcode"`, `"oncal"`, `"oncalendar"`,
 //!     `"ppi"`, `"dpi"`, `"mask"`, `"netmask"`, `"freq"`, `"period"`, `"base"`, `"radix"`,
 //!     `"mime"`, `"ascii"`, `"semver"`, `"mac"`, `"jwt"`, `"html"`, `"ip"`, `"bits"`, `"hex"`,
-//!     `"sha512"`, `"crc32"`, `"case"`, `"slug"`, `"glob"`, `"ieee"`, `"wc"`, `"rot13"`, `"dur"`)
+//!     `"sha512"`, `"crc32"`, `"case"`, `"slug"`, `"glob"`, `"ieee"`, `"wc"`, `"rot13"`, `"dur"`,
+//!     `"b32"`, `"json"`, `"roman"`)
 //!     never hijack desktop app search.
 //!   - Bounded input sizes (`MAX_DEV_INPUT_BYTES = 4096`) and strict non-panicking parsing.
 
@@ -93,6 +96,9 @@ pub fn try_eval_dev_tool(trimmed: &str) -> Option<OmniEvalResult> {
             "wc" => return sysadmin_tools::eval_wc(arg),
             "rot13" => return sysadmin_tools::eval_rot13(arg),
             "dur" => return sysadmin_tools::eval_dur(arg.trim()),
+            "b32" => return sysadmin_tools::eval_b32(arg),
+            "json" => return sysadmin_tools::eval_json(arg.trim()),
+            "roman" => return sysadmin_tools::eval_roman(arg.trim()),
             _ => {}
         }
     }

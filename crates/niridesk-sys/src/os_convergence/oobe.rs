@@ -105,7 +105,9 @@ pub fn oobe_state_path(state_dir: &Path) -> PathBuf {
 pub fn load_oobe_state(state_dir: &Path) -> Option<OobeState> {
     let path = oobe_state_path(state_dir);
     let buf = fs_safe::read_bytes_bounded_strict(&path, MAX_OOBE_FILE_BYTES as usize, true).ok()?;
-    serde_json::from_slice::<OobeState>(&buf).ok()
+    let mut state = serde_json::from_slice::<OobeState>(&buf).ok()?;
+    state.app_version = crate::passkey::sanitize_label_text(&state.app_version, 64);
+    Some(state)
 }
 
 /// Atomically persist `state` to `state_dir/oobe.json` with `0o600` permissions and `O_NOFOLLOW`.
@@ -306,5 +308,19 @@ mod tests {
             detect_oobe_eligibility_in(dir.path(), false),
             OobeEligibility::AlreadySkipped
         );
+    }
+
+    #[test]
+    fn load_oobe_state_sanitizes_bidi_and_caps_app_version() {
+        let dir = TestDir::new("bidi");
+        let raw = format!(
+            r#"{{"schema_version":1,"completed":true,"skipped":false,"updated_at_unix":1,"app_version":"\u202E0.2.0\t\u061C{}"}}"#,
+            "9".repeat(120)
+        );
+        fs::write(oobe_state_path(dir.path()), raw).expect("write raw");
+        let loaded = load_oobe_state(dir.path()).expect("load state");
+        assert!(!crate::passkey::has_control_or_bidi(&loaded.app_version));
+        assert!(loaded.app_version.starts_with("0.2.0 "));
+        assert_eq!(loaded.app_version.chars().count(), 64);
     }
 }

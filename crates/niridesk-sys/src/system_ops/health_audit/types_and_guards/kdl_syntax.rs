@@ -10,6 +10,8 @@ use crate::window_rules::{
 };
 
 const WINDOW_RULE_META_PREFIX: &str = "// @niridesk-window-rule ";
+/// Upper bound on `#` delimiter count for KDL raw strings (`r###"..."###`) to avoid quadratic scans.
+const MAX_KDL_RAW_HASHES: usize = 64;
 
 /// Pure-Rust structural KDL check supporting `//` line comments, nested `/* ... */` block
 /// comments, standard `"..."` strings, and `r#"..."#` raw strings.
@@ -55,6 +57,9 @@ pub(in crate::system_ops::health_audit) fn validate_kdl_structural_syntax(raw: &
                 let mut j = i + 1;
                 while j < len && bytes[j] == b'#' {
                     hashes += 1;
+                    if hashes > MAX_KDL_RAW_HASHES {
+                        return Err("KDL raw string delimiter exceeds max hash count".into());
+                    }
                     j += 1;
                 }
                 if j < len && bytes[j] == b'"' {

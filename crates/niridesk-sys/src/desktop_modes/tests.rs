@@ -649,3 +649,42 @@ fn find_rgb_binary_skips_directories_named_niridesk_rgb() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn snapshot_sanitizes_power_profile_and_clamps_kelvin_on_capture_and_load() {
+    let dir = private_runtime_or_temp_dir("desktop-modes-ppd-sec").unwrap();
+    let snap_path = dir.join("tampered.json");
+    let nl = MigratedNightLightState {
+        enabled: true,
+        kelvin: 9999,
+        ..MigratedNightLightState::default()
+    };
+    let bidi_profile = "balanced\u{202E}\r\n\0";
+    let captured = DesktopModeSnapshot::from_runtime(
+        DesktopModeProfile::Focus,
+        &sample_shell(),
+        &nl,
+        Some(bidi_profile.into()),
+    );
+    assert_eq!(captured.night_light_kelvin, 6500);
+    assert_eq!(captured.power_profile, None);
+
+    let tampered = format!(
+        r#"{{
+            "version": {DESKTOP_MODE_SNAPSHOT_VERSION},
+            "active_mode": "focus",
+            "dnd_enabled": false,
+            "night_light_enabled": true,
+            "night_light_kelvin": 100,
+            "idle_inhibit": false,
+            "rail_visible": true,
+            "power_profile": "power-saver\u202E\n"
+        }}"#
+    );
+    fs::write(&snap_path, tampered).unwrap();
+    let loaded = load_desktop_mode_snapshot_from(&snap_path).expect("valid schema loads");
+    assert_eq!(loaded.night_light_kelvin, 2500);
+    assert_eq!(loaded.power_profile, None);
+
+    let _ = fs::remove_dir_all(&dir);
+}

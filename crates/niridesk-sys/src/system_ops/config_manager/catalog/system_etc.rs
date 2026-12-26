@@ -24,19 +24,20 @@ pub(super) const MAX_DYNAMIC_ETC_SCAN_ITEMS: usize = 1024;
 pub(super) const MAX_DYNAMIC_ETC_ENTRIES_PER_DIR: usize = 128;
 
 fn is_safe_etc_catalog_target(path: &Path, etc_canon: Option<&Path>) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
+    let (Some(canon_etc), Ok(meta)) = (etc_canon, fs::symlink_metadata(path)) else {
         return false;
     };
-    if meta.file_type().is_symlink() {
-        let (Some(canon_etc), Ok(canon_target)) = (etc_canon, fs::canonicalize(path)) else {
-            return false;
-        };
-        canon_target.starts_with(canon_etc)
-            && canon_target.is_file()
-            && !is_sensitive_etc_path(&canon_target)
-    } else {
-        meta.is_file()
+    if !meta.file_type().is_symlink() && !meta.is_file() {
+        return false;
     }
+    // Canonicalize in BOTH symlink and non-symlink branches so escaping parent-dir symlinks
+    // are always rejected alongside leaf symlinks.
+    let Ok(canon_target) = fs::canonicalize(path) else {
+        return false;
+    };
+    canon_target.starts_with(canon_etc)
+        && canon_target.is_file()
+        && !is_sensitive_etc_path(&canon_target)
 }
 
 pub(super) fn append_system_etc_entries(
@@ -266,13 +267,14 @@ pub(super) fn append_system_etc_entries(
 
     for (subdir, ext, syntax, id_prefix, zh_prefix, en_prefix, desc_zh, desc_en) in scan_specs {
         let dir_path = mgr.etc_dir.join(subdir);
-        if let Some(canon_etc) = etc_canon.as_ref() {
-            let Ok(canon_dir) = fs::canonicalize(&dir_path) else {
-                continue;
-            };
-            if !canon_dir.starts_with(canon_etc) {
-                continue;
-            }
+        let Some(canon_etc) = etc_canon.as_ref() else {
+            continue;
+        };
+        let Ok(canon_dir) = fs::canonicalize(&dir_path) else {
+            continue;
+        };
+        if !canon_dir.starts_with(canon_etc) || is_sensitive_etc_path(&canon_dir) {
+            continue;
         }
         let Ok(read_dir) = fs::read_dir(&dir_path) else {
             continue;

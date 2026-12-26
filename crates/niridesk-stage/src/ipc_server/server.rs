@@ -18,6 +18,9 @@ use super::socket_bind::{bind_private_listener, unlink_if_same_inode};
 /// Hard cap on simultaneous connected IPC clients (command + event subscribers).
 pub const MAX_CLIENTS: usize = 16;
 
+/// Hard cap on `accept()` calls processed inside a single `libc::poll()` tick.
+const MAX_ACCEPTS_PER_TICK: usize = MAX_CLIENTS * 2;
+
 /// Pure non-blocking NDJSON Unix-domain socket server integrated into `libc::poll()`.
 pub struct StageIpcServer {
     socket_path: PathBuf,
@@ -59,9 +62,9 @@ impl StageIpcServer {
             .collect()
     }
 
-    /// Accept all queued incoming connections (enforcing [`MAX_CLIENTS`] and `O_NONBLOCK`).
+    /// Accept queued incoming connections (enforcing [`MAX_CLIENTS`], per-tick accept cap, and `O_NONBLOCK`).
     pub fn accept_pending(&mut self) {
-        loop {
+        for _ in 0..MAX_ACCEPTS_PER_TICK {
             match self.listener.accept() {
                 Ok((stream, _addr)) => {
                     if self.clients.len() >= MAX_CLIENTS {

@@ -90,7 +90,7 @@ impl SpscAudioRing {
     pub fn pop(&self, out: &mut [f32]) -> usize {
         let r = self.read_idx.load(Ordering::Relaxed);
         let w = self.write_idx.load(Ordering::Acquire);
-        let avail = w.wrapping_sub(r);
+        let avail = w.wrapping_sub(r).min(AUDIO_RING_CAPACITY);
         let count = out.len().min(avail);
         for (i, dst) in out[..count].iter_mut().enumerate() {
             let slot = r.wrapping_add(i) & (AUDIO_RING_CAPACITY - 1);
@@ -203,7 +203,8 @@ pub fn compute_fft32_bands(samples: &[f32; FFT_WINDOW_LEN]) -> [f32; FFT_BAND_CO
     for i in 0..FFT_WINDOW_LEN {
         let w = 0.5 * (1.0 - (std::f32::consts::TAU * i as f32 / denom).cos());
         let s = if samples[i].is_finite() {
-            samples[i]
+            // Bound extreme finite samples so butterfly squares cannot overflow to Inf/NaN.
+            samples[i].clamp(-1.0e6, 1.0e6)
         } else {
             0.0
         };
@@ -229,13 +230,17 @@ pub fn compute_fft32_bands(samples: &[f32; FFT_WINDOW_LEN]) -> [f32; FFT_BAND_CO
         let mut peak = 0.0_f32;
         for k in b0..b1 {
             let mag = (re[k] * re[k] + im[k] * im[k]).sqrt() * norm;
-            if mag > peak {
+            if mag.is_finite() && mag > peak {
                 peak = mag;
             }
         }
         // Soft logarithmic compression keeps subtle music reactive without saturating on peaks.
         let shaped = (1.0 + peak * 12.0).ln() / (1.0 + 12.0_f32).ln();
-        *band_out = shaped.clamp(0.0, 1.0);
+        *band_out = if shaped.is_finite() {
+            shaped.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
     }
     bands
 }

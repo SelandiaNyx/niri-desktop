@@ -22,11 +22,11 @@ use crate::ffi::gles::{
     GL_DRAW_FRAMEBUFFER, GL_FRAMEBUFFER, GL_LINEAR, GL_MAP_READ_BIT, GL_PACK_ALIGNMENT,
     GL_PIXEL_PACK_BUFFER, GL_READ_FRAMEBUFFER, GL_RGBA, GL_SCISSOR_TEST, GL_STENCIL_TEST,
     GL_SYNC_FLUSH_COMMANDS_BIT, GL_SYNC_GPU_COMMANDS_COMPLETE, GL_TEXTURE_2D, GL_TEXTURE0,
-    GL_TEXTURE1, GL_TRIANGLE_STRIP, GL_UNSIGNED_BYTE, GLenum, GLsizeiptr, glActiveTexture,
-    glBindBuffer, glBindFramebuffer, glBindTexture, glBindVertexArray, glBlitFramebuffer,
-    glClientWaitSync, glDeleteSync, glDisable, glDrawArrays, glFenceSync, glMapBufferRange,
-    glPixelStorei, glReadPixels, glUniform1f, glUniform1i, glUniform2f, glUniform3f, glUnmapBuffer,
-    glUseProgram, glViewport,
+    GL_TEXTURE1, GL_TRIANGLE_STRIP, GL_UNSIGNED_BYTE, GL_WAIT_FAILED, GLenum, GLsizeiptr,
+    glActiveTexture, glBindBuffer, glBindFramebuffer, glBindTexture, glBindVertexArray,
+    glBlitFramebuffer, glClientWaitSync, glDeleteSync, glDisable, glDrawArrays, glFenceSync,
+    glMapBufferRange, glPixelStorei, glReadPixels, glUniform1f, glUniform1i, glUniform2f,
+    glUniform3f, glUnmapBuffer, glUseProgram, glViewport,
 };
 
 use super::gl_helpers::OffscreenTarget;
@@ -43,18 +43,29 @@ impl StageGpuPipeline {
         let w16 = (w8 / 2).max(4);
         let h16 = (h8 / 2).max(4);
 
-        let needs_alloc = self
-            .quarter_src
-            .as_ref()
-            .is_none_or(|t| t.width != w4 || t.height != h4);
+        let needs_alloc = self.lvl8.is_none()
+            || self.lvl16.is_none()
+            || self.blur_out.is_none()
+            || self
+                .quarter_src
+                .as_ref()
+                .is_none_or(|t| t.width != w4 || t.height != h4);
         if needs_alloc {
             self.release_pyramid_targets();
             // SAFETY: Caller invokes `ensure_blur_pyramid` while the owning GLES context is current.
-            unsafe {
-                self.quarter_src = Some(OffscreenTarget::new(w4, h4)?);
-                self.lvl8 = Some(OffscreenTarget::new(w8, h8)?);
-                self.lvl16 = Some(OffscreenTarget::new(w16, h16)?);
-                self.blur_out = Some(OffscreenTarget::new(w4, h4)?);
+            // Release all partially allocated targets on error so subsequent calls retry cleanly.
+            let alloc_res = (|| -> Result<(), String> {
+                unsafe {
+                    self.quarter_src = Some(OffscreenTarget::new(w4, h4)?);
+                    self.lvl8 = Some(OffscreenTarget::new(w8, h8)?);
+                    self.lvl16 = Some(OffscreenTarget::new(w16, h16)?);
+                    self.blur_out = Some(OffscreenTarget::new(w4, h4)?);
+                }
+                Ok(())
+            })();
+            if let Err(err) = alloc_res {
+                self.release_pyramid_targets();
+                return Err(err);
             }
             self.blur_dirty = true;
         }
@@ -246,6 +257,16 @@ impl StageGpuPipeline {
             }
             // SAFETY: Non-null `fence` created by `glFenceSync`; `timeout = 0` never stalls CPU.
             let wait_res = unsafe { glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 0) };
+            if wait_res == GL_WAIT_FAILED {
+                // SAFETY: `fence` is non-null and uniquely owned by slot `slot`; release it so
+                // failed sync objects never leak or pin `has_pending_pbo_readback()` true forever.
+                unsafe {
+                    glDeleteSync(fence);
+                }
+                self.fences[slot] = std::ptr::null_mut();
+                self.pbo_in_flight[slot] = false;
+                continue;
+            }
             if wait_res == GL_ALREADY_SIGNALED || wait_res == GL_CONDITION_SATISFIED {
                 // SAFETY: `fence` is non-null and uniquely owned by slot `slot` in the current context.
                 unsafe {

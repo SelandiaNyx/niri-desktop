@@ -16,9 +16,16 @@ mod parser;
 mod tests;
 
 /// Maximum recursive-descent AST evaluation steps allowed across a single `is_match_notempty` call.
+#[cfg(test)]
 const MAX_REGEX_STEPS: usize = 65_536;
-/// Maximum parenthesized group nesting depth accepted during pattern compilation.
+/// Maximum parenthesized group / scoped-flag nesting depth accepted during pattern compilation.
 const MAX_REGEX_DEPTH: usize = 64;
+/// Maximum regex pattern length in Unicode scalar values.
+const MAX_REGEX_PATTERN_CHARS: usize = 1024;
+/// Maximum AST nodes produced by compiling a single regex pattern.
+const MAX_REGEX_AST_NODES: usize = 512;
+/// Maximum notification field length inspected per regex match (aligned with DB body limit).
+const MAX_HAYSTACK_CHARS: usize = 8_192;
 
 /// Active matching flags, overridable lexically via `(?i)`, `(?m)`, `(?s)` scoped groups.
 #[derive(Debug, Clone, Copy)]
@@ -70,9 +77,16 @@ impl CompiledPattern {
         pattern: &str,
         multiline: bool,
     ) -> Result<Self, String> {
-        let chars: Vec<char> = pattern.chars().collect();
+        if pattern.contains('\0') {
+            return Err("regex pattern must not contain NUL bytes".into());
+        }
+        let chars: Vec<char> = pattern.chars().take(MAX_REGEX_PATTERN_CHARS + 1).collect();
+        if chars.len() > MAX_REGEX_PATTERN_CHARS {
+            return Err("regex pattern exceeds maximum length".into());
+        }
         let mut pos = 0;
-        let node = parser::parse_regex_alt(&chars, &mut pos, false, 0)?;
+        let mut node_count = 0_usize;
+        let node = parser::parse_regex_alt_counted(&chars, &mut pos, false, 0, &mut node_count)?;
         if pos != chars.len() {
             return Err("unexpected unmatched ')' in regex".into());
         }
@@ -86,23 +100,41 @@ impl CompiledPattern {
         })
     }
 
-    /// SwayNC `NOTEMPTY` search: returns `true` iff there is a non-empty match (`end > start`) in `haystack`.
-    pub(in crate::system_ops::notification_rules) fn is_match_notempty(&self, haystack: &str) -> bool {
+    /// SwayNC `NOTEMPTY` search bounded by a shared `total_steps` budget and `step_limit`.
+    pub(in crate::system_ops::notification_rules) fn is_match_notempty_budgeted(
+        &self,
+        haystack: &str,
+        total_steps: &mut usize,
+        step_limit: usize,
+    ) -> bool {
         if haystack.is_empty() {
             return false;
         }
-        let chars: Vec<char> = haystack.chars().collect();
-        let mut total_steps = 0_usize;
+        let chars: Vec<char> = haystack.chars().take(MAX_HAYSTACK_CHARS).collect();
         for start in 0..=chars.len() {
-            if total_steps > MAX_REGEX_STEPS {
+            if *total_steps > step_limit {
                 break;
             }
-            let ends = eval::eval_regex_node(&self.node, &chars, start, self.flags, &mut total_steps);
+            let ends = eval::eval_regex_node_bounded(
+                &self.node,
+                &chars,
+                start,
+                self.flags,
+                total_steps,
+                step_limit,
+            );
             if ends.into_iter().any(|end| end > start) {
                 return true;
             }
         }
         false
+    }
+
+    /// SwayNC `NOTEMPTY` search: returns `true` iff there is a non-empty match (`end > start`) in `haystack`.
+    #[cfg(test)]
+    pub(in crate::system_ops::notification_rules) fn is_match_notempty(&self, haystack: &str) -> bool {
+        let mut total_steps = 0_usize;
+        self.is_match_notempty_budgeted(haystack, &mut total_steps, MAX_REGEX_STEPS)
     }
 }
 

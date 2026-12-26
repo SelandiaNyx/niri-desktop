@@ -216,3 +216,64 @@ async fn controls_ephemeral_child_process_safely() {
         Err(SystemOpsError::Validation(_))
     ));
 }
+
+#[test]
+fn sanitizes_canonical_17_bidi_and_rejects_malformed_uid_nice_and_cgroup_traversal() {
+    let bidi_all = "\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}";
+    assert_eq!(
+        sanitize_display_text(&format!("  app\t{bidi_all}name\n\x1b[31m  ")),
+        "app name [31m"
+    );
+    assert_eq!(
+        sanitize_multiline_text(&format!("line1\n\t{bidi_all}line2\r\x07")),
+        "line1\n\tline2"
+    );
+
+    let bad_euid = parse_proc_status_fields("Uid:\t1000\tnot-a-uid\n");
+    assert!(!bad_euid.has_uid);
+    let dup_uid = parse_proc_status_fields("Uid:\t1000\t1000\nUid:\t0\t0\n");
+    assert!(dup_uid.has_uid);
+    assert_eq!((dup_uid.uid, dup_uid.euid), (1000, 1000));
+
+    let bad_nice_low = "123 (app) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 0 -21 1 0 0 0 0\n";
+    let bad_nice_high = "123 (app) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 0 20 1 0 0 0 0\n";
+    assert_eq!(parse_proc_stat_nice(bad_nice_low), None);
+    assert_eq!(parse_proc_stat_nice(bad_nice_high), None);
+
+    for bad_cg in [
+        "0::relative/path.scope\n",
+        "0::/user.slice/../../etc/shadow\n",
+        "0::/user.slice/./evil.scope\n",
+        "0::/user.slice/evil\u{202E}.scope\n",
+        "0::/user.slice/evil\x07.scope\n",
+    ] {
+        assert_eq!(parse_proc_cgroup_path(bad_cg), "", "must reject {bad_cg:?}");
+    }
+    assert_eq!(
+        parse_proc_cgroup_path("0::/user.slice/../bad.scope\n1:name=systemd:/fallback.scope\n"),
+        "",
+        "invalid v2 line must fail closed instead of falling back"
+    );
+}
+
+#[test]
+fn read_proc_cmdline_rejects_symlinks_and_strips_bidi() {
+    let base = std::env::temp_dir().join(format!(
+        "niridesk-proc-ctrl-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&base).unwrap();
+    let reg = base.join("cmdline");
+    let link = base.join("cmdline-link");
+    std::fs::write(&reg, b"/usr/bin/app\0--flag=\xE2\x80\xAEok\x07\0").unwrap();
+    std::os::unix::fs::symlink(&reg, &link).unwrap();
+
+    assert_eq!(proc_inspect::read_proc_cmdline(&reg), "/usr/bin/app --flag=ok");
+    assert_eq!(proc_inspect::read_proc_cmdline(&link), "");
+
+    let _ = std::fs::remove_dir_all(&base);
+}

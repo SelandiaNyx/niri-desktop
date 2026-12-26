@@ -9,17 +9,40 @@
 
 use crate::system_ops::SystemOpsError;
 
+use super::super::kdl_helpers::has_control_or_bidi;
 use super::InputSettingsKdl;
 
 impl InputSettingsKdl {
     pub fn validate_ranges(&self) -> Result<(), SystemOpsError> {
         if self.xkb_layout.trim().is_empty()
+            || self.xkb_layout.len() > 128
             || !self
                 .xkb_layout
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, ',' | '_' | '-' | '+'))
         {
             return Err(SystemOpsError::Validation("invalid XKB layout string".into()));
+        }
+        if self.xkb_variant.len() > 128
+            || !self
+                .xkb_variant
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, ',' | '_' | '-' | '+'))
+        {
+            return Err(SystemOpsError::Validation("invalid XKB variant string".into()));
+        }
+        if self.xkb_options.len() > 256
+            || !self
+                .xkb_options
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, ',' | '_' | '-' | '+' | ':' | ' '))
+        {
+            return Err(SystemOpsError::Validation("invalid XKB options string".into()));
+        }
+        if !matches!(self.track_layout.as_str(), "global" | "window") {
+            return Err(SystemOpsError::Validation(
+                "track-layout must be global or window".into(),
+            ));
         }
         if !(100..=2000).contains(&self.repeat_delay_ms) {
             return Err(SystemOpsError::Validation(
@@ -31,11 +54,20 @@ impl InputSettingsKdl {
                 "keyboard repeat-rate must be in 1..=100".into(),
             ));
         }
-        if !(-1.0..=1.0).contains(&self.mouse_accel_speed)
+        if !self.mouse_accel_speed.is_finite()
+            || !(-1.0..=1.0).contains(&self.mouse_accel_speed)
+            || !self.touchpad_accel_speed.is_finite()
             || !(-1.0..=1.0).contains(&self.touchpad_accel_speed)
         {
             return Err(SystemOpsError::Validation(
                 "pointer accel-speed must be in -1.0..=1.0".into(),
+            ));
+        }
+        if !self.mouse_scroll_factor.is_finite()
+            || !(0.1..=5.0).contains(&self.mouse_scroll_factor)
+        {
+            return Err(SystemOpsError::Validation(
+                "mouse scroll-factor must be in 0.1..=5.0".into(),
             ));
         }
         if !matches!(self.mouse_accel_profile.as_str(), "flat" | "adaptive")
@@ -73,6 +105,14 @@ impl InputSettingsKdl {
         {
             return Err(SystemOpsError::Validation(
                 "warp-mouse-to-focus mode must be empty, center-xy, or center-xy-always".into(),
+            ));
+        }
+        if self.xcursor_theme.len() > 128
+            || self.xcursor_theme.contains("..")
+            || has_control_or_bidi(&self.xcursor_theme)
+        {
+            return Err(SystemOpsError::Validation(
+                "invalid xcursor-theme identifier".into(),
             ));
         }
         if !(16..=96).contains(&self.xcursor_size) {

@@ -7,7 +7,7 @@
 
 use super::models::{
     ALACRITTY_OVERRIDES_IMPORT_STR, ALACRITTY_THEME_IMPORT_STR, TerminalCursorBlink,
-    TerminalCursorShape, TerminalDecorations, TerminalStudioPrefs,
+    TerminalCursorShape, TerminalDecorations, TerminalStudioPrefs, is_bidi_or_format_char,
 };
 use crate::system_ops::SystemOpsError;
 
@@ -20,6 +20,9 @@ pub(super) fn escape_toml_basic_string(raw: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000C}' => out.push_str("\\f"),
+            c if c.is_ascii_control() => out.push_str(&format!("\\u{:04X}", c as u32)),
             c => out.push(c),
         }
     }
@@ -27,8 +30,16 @@ pub(super) fn escape_toml_basic_string(raw: &str) -> String {
 }
 
 pub(super) fn format_f32_clean(v: f32) -> String {
+    if !v.is_finite() {
+        return String::from("0");
+    }
     let s = format!("{v:.2}");
-    s.trim_end_matches('0').trim_end_matches('.').to_string()
+    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() || trimmed == "-0" {
+        String::from("0")
+    } else {
+        trimmed.to_string()
+    }
 }
 
 /// Render an isolated Alacritty `>= 0.13` TOML override file (`alacritty/niridesk-overrides.toml`).
@@ -234,13 +245,19 @@ pub fn patch_alacritty_toml_imports(
                 .and_then(|(_, rest)| rest.rsplit_once(']'))
                 .map_or("", |(mid, _)| mid);
             for item in parse_toml_string_array_items(inner) {
-                if !is_managed_import(&item) && !preserved_imports.contains(&item) {
+                let has_unsafe = item
+                    .chars()
+                    .any(|c| c.is_control() || is_bidi_or_format_char(c));
+                if !has_unsafe && !is_managed_import(&item) && !preserved_imports.contains(&item) {
                     preserved_imports.push(item);
                 }
             }
-            // Placeholder replaced immediately after collecting so we keep position inside `[general]`.
-            out_lines.push(String::from("__NIRIDESK_IMPORT_SLOT__"));
-            import_inserted_in_general = true;
+            // Emit the placeholder at most once so duplicate `import = [...]` keys never leave a
+            // literal `__NIRIDESK_IMPORT_SLOT__` token behind.
+            if !import_inserted_in_general {
+                out_lines.push(String::from("__NIRIDESK_IMPORT_SLOT__"));
+                import_inserted_in_general = true;
+            }
             i += 1;
             continue;
         }

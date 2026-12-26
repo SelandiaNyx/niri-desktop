@@ -16,9 +16,14 @@ use crate::system_ops::SystemOpsError;
 use super::gestures_overview_kdl::OverviewSettingsKdl;
 use super::kdl_helpers::{
     count_kdl_braces_outside_quotes, escape_kdl_str, extract_all_kdl_quoted,
-    extract_kdl_number_after, extract_kdl_quoted_after, find_kdl_token, kdl_line_opens_block,
-    strip_kdl_line_comment,
+    extract_kdl_number_after, extract_kdl_quoted_after, find_kdl_token, has_control_or_bidi,
+    kdl_line_opens_block, strip_kdl_line_comment,
 };
+
+const MAX_PRESET_WIDTHS: usize = 32;
+const MAX_STARTUP_COMMANDS: usize = 64;
+const MAX_STARTUP_ARGS: usize = 64;
+const MAX_STARTUP_ARG_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DesktopSettingsKdl {
@@ -93,9 +98,18 @@ impl DesktopSettingsKdl {
                 "ring/border width must be in 1..=16".into(),
             ));
         }
-        if !(0.15..=1.0).contains(&self.default_column_width) {
+        if !self.default_column_width.is_finite()
+            || !(0.15..=1.0).contains(&self.default_column_width)
+        {
             return Err(SystemOpsError::Validation(
                 "default column width proportion must be in 0.15..=1.0".into(),
+            ));
+        }
+        if self.preset_column_widths.len() > MAX_PRESET_WIDTHS
+            || self.preset_column_widths.iter().any(|p| !p.is_finite())
+        {
+            return Err(SystemOpsError::Validation(
+                "preset column widths must contain at most 32 finite values".into(),
             ));
         }
         if !matches!(
@@ -106,10 +120,30 @@ impl DesktopSettingsKdl {
                 "center-focused-column must be never, on-overflow, or always".into(),
             ));
         }
-        if !(0.1..=5.0).contains(&self.animation_slowdown) {
+        if !self.animation_slowdown.is_finite() || !(0.1..=5.0).contains(&self.animation_slowdown) {
             return Err(SystemOpsError::Validation(
                 "animation slowdown must be in 0.1..=5.0".into(),
             ));
+        }
+        if self.startup_commands.len() > MAX_STARTUP_COMMANDS {
+            return Err(SystemOpsError::Validation(
+                "startup commands exceed maximum limit of 64".into(),
+            ));
+        }
+        for cmd in &self.startup_commands {
+            if cmd.len() > MAX_STARTUP_ARGS {
+                return Err(SystemOpsError::Validation(
+                    "startup command exceeds maximum of 64 arguments".into(),
+                ));
+            }
+            for arg in cmd {
+                if arg.len() > MAX_STARTUP_ARG_BYTES || has_control_or_bidi(arg) {
+                    return Err(SystemOpsError::Validation(
+                        "startup command argument contains forbidden control/Bidi chars or exceeds length limit"
+                            .into(),
+                    ));
+                }
+            }
         }
         self.overview.validate_ranges()?;
         Ok(())
@@ -221,12 +255,17 @@ impl DesktopSettingsKdl {
                     }
                 }
                 "default-col" => {
-                    if let Some(p) = extract_kdl_number_after::<f64>(line, "proportion") {
+                    if let Some(p) = extract_kdl_number_after::<f64>(line, "proportion")
+                        && p.is_finite()
+                    {
                         cfg.default_column_width = p;
                     }
                 }
                 "presets" => {
-                    if let Some(p) = extract_kdl_number_after::<f64>(line, "proportion") {
+                    if parsed_presets.len() < MAX_PRESET_WIDTHS
+                        && let Some(p) = extract_kdl_number_after::<f64>(line, "proportion")
+                        && p.is_finite()
+                    {
                         parsed_presets.push(p);
                     }
                 }
@@ -234,12 +273,16 @@ impl DesktopSettingsKdl {
                     if find_kdl_token(line, "off").is_some() {
                         cfg.animations_enabled = false;
                     }
-                    if let Some(s) = extract_kdl_number_after::<f64>(line, "slowdown") {
+                    if let Some(s) = extract_kdl_number_after::<f64>(line, "slowdown")
+                        && s.is_finite()
+                    {
                         cfg.animation_slowdown = s;
                     }
                 }
                 "overview" => {
-                    if let Some(z) = extract_kdl_number_after::<f64>(line, "zoom") {
+                    if let Some(z) = extract_kdl_number_after::<f64>(line, "zoom")
+                        && z.is_finite()
+                    {
                         cfg.overview.zoom = Some(z);
                     }
                     if let Some(c) = extract_kdl_quoted_after(line, "backdrop-color") {
@@ -256,8 +299,12 @@ impl DesktopSettingsKdl {
                 _ => {}
             }
 
-            if let Some(rest) = line.strip_prefix("spawn-at-startup") {
-                let args = extract_all_kdl_quoted(rest);
+            if cfg.startup_commands.len() < MAX_STARTUP_COMMANDS
+                && let Some(rest) = line.strip_prefix("spawn-at-startup")
+                && rest.starts_with(char::is_whitespace)
+            {
+                let mut args = extract_all_kdl_quoted(rest);
+                args.truncate(MAX_STARTUP_ARGS);
                 if !args.is_empty() {
                     cfg.startup_commands.push(args);
                 }

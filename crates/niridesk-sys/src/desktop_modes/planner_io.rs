@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use super::profiles::{
     DESKTOP_MODE_SNAPSHOT_FILENAME, DESKTOP_MODE_SNAPSHOT_VERSION, DesktopModeSnapshot,
-    DesktopModeTarget,
+    DesktopModeTarget, sanitize_power_profile,
 };
 use crate::apps_and_store::{MigratedNightLightState, MigratedPerformanceState};
 use crate::db::state_root_dir;
@@ -39,10 +39,12 @@ pub fn load_desktop_mode_snapshot_from(path: &Path) -> Option<DesktopModeSnapsho
         true,
     )
     .ok()?;
-    let snap: DesktopModeSnapshot = serde_json::from_slice(&buf).ok()?;
+    let mut snap: DesktopModeSnapshot = serde_json::from_slice(&buf).ok()?;
     if snap.version != DESKTOP_MODE_SNAPSHOT_VERSION {
         return None;
     }
+    snap.night_light_kelvin = snap.night_light_kelvin.clamp(2500, 6500);
+    snap.power_profile = snap.power_profile.as_deref().and_then(sanitize_power_profile);
     Some(snap)
 }
 

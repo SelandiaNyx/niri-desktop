@@ -11,9 +11,16 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::pac_files::{PacReadIssue, has_parent_dir_traversal, read_utf8_file_bounded};
+use super::pac_files::{
+    PacReadIssue, has_parent_dir_traversal, read_utf8_file_bounded, sanitize_display_path,
+};
 use crate::db::state_root_dir;
 use crate::system_ops::SystemOpsError;
+
+const MAX_BACKUP_SPEC_DIRS: usize = 512;
+const MAX_BACKUP_FILES_PER_SPEC: usize = 256;
+const MAX_TOTAL_BACKUP_ITEMS: usize = 4_096;
+const MAX_BACKUP_LABEL_CHARS: usize = 128;
 
 /// Metadata record for an individual `.bak` file stored under `config-backups/`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,7 +45,10 @@ pub fn list_all_config_backups_in(backups_root: &Path, limit: usize) -> Vec<Stor
         return Vec::new();
     };
     let mut items = Vec::new();
-    for dir_entry in spec_dirs.flatten() {
+    for dir_entry in spec_dirs.flatten().take(MAX_BACKUP_SPEC_DIRS) {
+        if items.len() >= MAX_TOTAL_BACKUP_ITEMS {
+            break;
+        }
         let dir_path = dir_entry.path();
         let Ok(dir_meta) = fs::symlink_metadata(&dir_path) else {
             continue;
@@ -46,11 +56,15 @@ pub fn list_all_config_backups_in(backups_root: &Path, limit: usize) -> Vec<Stor
         if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
             continue;
         }
-        let spec_id = dir_entry.file_name().to_string_lossy().into_owned();
+        let raw_spec_id = dir_entry.file_name().to_string_lossy().into_owned();
+        let spec_id = sanitize_display_path(&raw_spec_id, MAX_BACKUP_LABEL_CHARS);
         let Ok(files) = fs::read_dir(&dir_path) else {
             continue;
         };
-        for file_entry in files.flatten() {
+        for file_entry in files.flatten().take(MAX_BACKUP_FILES_PER_SPEC) {
+            if items.len() >= MAX_TOTAL_BACKUP_ITEMS {
+                break;
+            }
             let fpath = file_entry.path();
             if fpath.extension().and_then(|e| e.to_str()) != Some("bak") {
                 continue;
@@ -61,11 +75,12 @@ pub fn list_all_config_backups_in(backups_root: &Path, limit: usize) -> Vec<Stor
             if fmeta.file_type().is_symlink() || !fmeta.is_file() {
                 continue;
             }
-            let backup_id = file_entry.file_name().to_string_lossy().into_owned();
-            let created_at_ms = backup_id
+            let raw_backup_id = file_entry.file_name().to_string_lossy().into_owned();
+            let created_at_ms = raw_backup_id
                 .trim_end_matches(".bak")
                 .parse::<u64>()
                 .unwrap_or(0);
+            let backup_id = sanitize_display_path(&raw_backup_id, MAX_BACKUP_LABEL_CHARS);
             items.push(StoredConfigBackupItem {
                 spec_id: spec_id.clone(),
                 backup_id,
@@ -89,6 +104,9 @@ pub fn list_all_config_backups_in(backups_root: &Path, limit: usize) -> Vec<Stor
 fn validate_backup_item_path(backups_root: &Path, path: &Path) -> Result<PathBuf, SystemOpsError> {
     if !path.is_absolute()
         || has_parent_dir_traversal(path)
+        || path.as_os_str().as_encoded_bytes().contains(&0)
+        || backups_root.as_os_str().as_encoded_bytes().contains(&0)
+        || path.as_os_str().as_encoded_bytes().ends_with(b"/")
         || path.extension().and_then(|e| e.to_str()) != Some("bak")
     {
         return Err(SystemOpsError::PermissionDenied(
@@ -100,9 +118,17 @@ fn validate_backup_item_path(backups_root: &Path, path: &Path) -> Result<PathBuf
     let parent = path
         .parent()
         .ok_or_else(|| SystemOpsError::PermissionDenied("missing backup spec folder".into()))?;
+    let parent_meta = fs::symlink_metadata(parent)
+        .map_err(|_| SystemOpsError::PermissionDenied("invalid backup spec folder".into()))?;
+    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+        return Err(SystemOpsError::PermissionDenied(
+            "backup spec folder must be a real non-symlink directory".into(),
+        ));
+    }
     let canon_parent = fs::canonicalize(parent)
         .map_err(|_| SystemOpsError::PermissionDenied("invalid backup spec folder".into()))?;
-    if !canon_parent.starts_with(&canon_root) || canon_parent == canon_root {
+    // Match `list_all_config_backups_in`: backups live strictly at depth 1 (`<root>/<spec>/<ts>.bak`).
+    if canon_parent.parent() != Some(canon_root.as_path()) {
         return Err(SystemOpsError::PermissionDenied(
             "backup path escapes config-backups root".into(),
         ));

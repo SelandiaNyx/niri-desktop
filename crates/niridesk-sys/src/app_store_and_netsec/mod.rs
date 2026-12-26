@@ -7,7 +7,7 @@
 //! - `catalog_store`: 6-category 32-app everyday Arch GUI store catalog and `<5ms` zero-spawn
 //!   `/var/lib/pacman/local` installed-package DB probe.
 //! - `repo_upgrade`: Live `pacman`/`paru`/`yay -Ss` search parser & validator, strict Arch package
-//!   name and 18-package core-OS uninstallation guard, Polkit install/uninstall (`-Syu --needed`
+//!   name and 38-package core-OS uninstallation guard, Polkit install/uninstall (`-Syu --needed`
 //!   and `-Rn`, never `-Sy` or `-Rns`), and optional Snapper pre-upgrade snapshot + full upgrade.
 //! - `firewall_ports`: Live `ss -H -tulpn` TCP/UDP listening socket & process probe plus unified
 //!   `ufw` / `firewalld` rule parser (unprivileged `/etc/ufw/user{,6}.rules` + `firewall-cmd`)
@@ -58,13 +58,51 @@ pub(super) fn command_in_path(bin: &str) -> bool {
     })
 }
 
+/// Return `true` for the canonical 17 Unicode Bidi control/isolate marks and invisible zero-width
+/// format chars (`U+061C`, `U+200B..=200F`, `U+202A..=202E`, `U+2060`, `U+2066..=2069`, `U+FEFF`).
+pub(super) const fn is_bidi_or_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Strip ANSI OSC (`\x1b]...\x07` or `\x1b]...\x1b\\`) and CSI (`\x1b[...[@-~]`) escape sequences,
+/// halting unterminated sequences at `\n` so subsequent lines are never swallowed.
 pub(super) fn strip_ansi_escapes(raw: &str) -> String {
+    if !raw.contains('\x1b') {
+        return raw.to_string();
+    }
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
     while let Some(ch) = chars.next() {
-        if ch == '\x1b' && chars.peek() == Some(&'[') {
+        if ch == '\x1b' && chars.peek() == Some(&']') {
+            chars.next();
+            while let Some(osc_ch) = chars.next() {
+                if osc_ch == '\n' {
+                    out.push('\n');
+                    break;
+                }
+                if osc_ch == '\x07' {
+                    break;
+                }
+                if osc_ch == '\x1b' && chars.peek() == Some(&'\\') {
+                    chars.next();
+                    break;
+                }
+            }
+        } else if ch == '\x1b' && chars.peek() == Some(&'[') {
             chars.next();
             for seq_ch in chars.by_ref() {
+                if seq_ch == '\n' {
+                    out.push('\n');
+                    break;
+                }
                 if ('@'..='~').contains(&seq_ch) {
                     break;
                 }
@@ -72,6 +110,45 @@ pub(super) fn strip_ansi_escapes(raw: &str) -> String {
         } else {
             out.push(ch);
         }
+    }
+    out
+}
+
+/// Strip ANSI escapes and canonical Bidi/format chars, collapsing whitespace BEFORE `is_control()`
+/// (so `\t`/`\n`/`\r`/`\x0B`/`\x0C` become spaces instead of gluing tokens), capped at `max_chars`.
+pub(super) fn sanitize_single_line_bounded(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 || raw.is_empty() {
+        return String::new();
+    }
+    let no_ansi = strip_ansi_escapes(raw);
+    let mut out = String::new();
+    let mut prev_ws = true;
+    let mut count = 0_usize;
+    for ch in no_ansi.chars() {
+        if is_bidi_or_format_char(ch) {
+            continue;
+        }
+        // Check whitespace BEFORE `is_control()` because `\t`/`\n`/`\r`/`\x0B`/`\x0C` match both.
+        if ch.is_whitespace() {
+            if !prev_ws && count < max_chars {
+                out.push(' ');
+                count += 1;
+                prev_ws = true;
+            }
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        if count >= max_chars {
+            break;
+        }
+        out.push(ch);
+        count += 1;
+        prev_ws = false;
+    }
+    if out.ends_with(' ') {
+        out.pop();
     }
     out
 }
@@ -148,12 +225,8 @@ pub(super) async fn run_pkexec_strict(
 ) -> Result<String, SystemOpsError> {
     let cap = run_pkexec_captured(args, timeout, op_label).await?;
     if !cap.success {
-        let stderr = strip_ansi_escapes(&String::from_utf8_lossy(&cap.stderr))
-            .trim()
-            .to_string();
-        let stdout = strip_ansi_escapes(&String::from_utf8_lossy(&cap.stdout))
-            .trim()
-            .to_string();
+        let stderr = sanitize_single_line_bounded(&String::from_utf8_lossy(&cap.stderr), 512);
+        let stdout = sanitize_single_line_bounded(&String::from_utf8_lossy(&cap.stdout), 512);
         let detail = if !stderr.is_empty() {
             stderr
         } else if !stdout.is_empty() {

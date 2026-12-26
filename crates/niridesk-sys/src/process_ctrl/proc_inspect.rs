@@ -7,11 +7,12 @@
 //!
 //! Boundaries & safety:
 //! - Read-only and unprivileged; never sends signals or mutates process state.
-//! - Intentionally opens `/proc/*` pseudo-files without `O_NOFOLLOW` because procfs entries and
-//!   magic symlinks (e.g. `exe`) are kernel-managed virtual files rather than user-writable paths.
+//! - Uses `O_NOFOLLOW | O_NONBLOCK` + regular-file `fstat` for `/proc/<pid>/{status,stat,cgroup,cmdline}`
+//!   virtual files; magic symlink `/proc/<pid>/exe` is read via `fs::read_link` and Bidi-sanitized.
 
 use std::fs;
 use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -19,7 +20,75 @@ use serde::{Deserialize, Serialize};
 use crate::system_ops::SystemOpsError;
 
 const MAX_CMDLINE_BYTES: usize = 4096;
+const MAX_CGROUP_PATH_BYTES: usize = 4096;
 const MAX_PROC_META_BYTES: usize = 64 * 1024;
+
+/// Canonical 17-character Unicode Bidi/zero-width/BOM format character predicate.
+pub(crate) const fn is_bidi_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Strip canonical 17-char Bidi format characters and control characters from single-line
+/// untrusted metadata, turning `\t`/`\n`/`\r` into spaces and trimming outer ASCII spaces.
+pub(crate) fn sanitize_display_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = false;
+    for c in raw.chars() {
+        if is_bidi_format_char(c) {
+            continue;
+        }
+        if matches!(c, '\t' | '\n' | '\r') {
+            if !out.is_empty() && !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        if c.is_control() {
+            continue;
+        }
+        out.push(c);
+        prev_space = c == ' ';
+    }
+    let trimmed = out.trim_matches(' ');
+    if trimmed.len() == out.len() {
+        out
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Strip canonical 17-char Bidi format characters and non-layout control characters while
+/// preserving `\n` and `\t` for multi-line inspection views (e.g. `systemctl cat`).
+pub(crate) fn sanitize_multiline_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        if is_bidi_format_char(c) || (c.is_control() && !matches!(c, '\n' | '\t')) {
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn is_safe_proc_cgroup_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= MAX_CGROUP_PATH_BYTES
+        && path.starts_with('/')
+        && !path.chars().any(|c| c.is_control() || is_bidi_format_char(c))
+        && path
+            .trim_matches('/')
+            .split('/')
+            .all(|seg| seg != "." && seg != "..")
+}
 
 /// Deep `/proc/<pid>` snapshot returned by [`inspect_process_detail`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,27 +131,32 @@ pub fn parse_proc_status_fields(status_txt: &str) -> ProcStatusFields {
         } else if let Some(rest) = line.strip_prefix("Uid:") {
             let mut parts = rest.split_whitespace();
             if let Some(ruid) = parts.next().and_then(|s| s.parse::<u32>().ok()) {
-                let euid = parts
-                    .next()
-                    .and_then(|s| s.parse::<u32>().ok())
-                    .unwrap_or(ruid);
-                out.uid = ruid;
-                out.euid = euid;
-                out.has_uid = true;
+                let euid = match parts.next() {
+                    Some(raw) => match raw.parse::<u32>() {
+                        Ok(v) => v,
+                        Err(_) => continue,
+                    },
+                    None => ruid,
+                };
+                if !out.has_uid {
+                    out.uid = ruid;
+                    out.euid = euid;
+                    out.has_uid = true;
+                }
             }
         } else if let Some(rest) = line.strip_prefix("Threads:") {
             if let Ok(threads) = rest.trim().parse::<u32>() {
                 out.threads = threads;
             }
         } else if let Some(rest) = line.strip_prefix("State:") {
-            let state = rest.trim();
+            let state = sanitize_display_text(rest);
             if !state.is_empty() {
-                out.state = state.to_string();
+                out.state = state;
             }
         } else if let Some(rest) = line.strip_prefix("Cpus_allowed_list:") {
-            let list = rest.trim();
+            let list = sanitize_display_text(rest);
             if !list.is_empty() {
-                out.cpus_allowed_list = list.to_string();
+                out.cpus_allowed_list = list;
             }
         } else if let Some(rest) = line.strip_prefix("VmRSS:")
             && let Some(kib) = rest
@@ -105,11 +179,12 @@ pub fn parse_proc_stat_nice(stat_txt: &str) -> Option<i32> {
         return None;
     }
     // After `) `, field 0 is `state` (proc(5) #3), so index 16 is `nice` (proc(5) #19).
-    after_paren.split_whitespace().nth(16)?.parse::<i32>().ok()
+    let nice = after_paren.split_whitespace().nth(16)?.parse::<i32>().ok()?;
+    (-20..=19).contains(&nice).then_some(nice)
 }
 
 /// Extract the primary cgroup v2 path (`0::<path>`) or first cgroup hierarchy path from
-/// `/proc/<pid>/cgroup`.
+/// `/proc/<pid>/cgroup`, rejecting traversal segments, relative paths, and control/Bidi chars.
 pub fn parse_proc_cgroup_path(cgroup_txt: &str) -> String {
     let mut fallback: Option<String> = None;
     for raw in cgroup_txt.lines() {
@@ -118,7 +193,12 @@ pub fn parse_proc_cgroup_path(cgroup_txt: &str) -> String {
             continue;
         }
         if let Some(v2) = line.strip_prefix("0::") {
-            return v2.trim().to_string();
+            let p = v2.trim();
+            return if is_safe_proc_cgroup_path(p) {
+                p.to_string()
+            } else {
+                String::new()
+            };
         }
         if fallback.is_none() {
             let mut parts = line.splitn(3, ':');
@@ -126,7 +206,7 @@ pub fn parse_proc_cgroup_path(cgroup_txt: &str) -> String {
                 (parts.next(), parts.next(), parts.next())
             {
                 let p = path.trim();
-                if !p.is_empty() {
+                if is_safe_proc_cgroup_path(p) {
                     fallback = Some(p.to_string());
                 }
             }
@@ -135,10 +215,22 @@ pub fn parse_proc_cgroup_path(cgroup_txt: &str) -> String {
     fallback.unwrap_or_default()
 }
 
-fn read_proc_cmdline(cmdline_path: &Path) -> String {
-    let Ok(file) = fs::File::open(cmdline_path) else {
+pub(super) fn read_proc_cmdline(cmdline_path: &Path) -> String {
+    // Open once with O_NONBLOCK | O_NOFOLLOW and verify regular file; intentionally truncate
+    // via `.take(...)` instead of rejecting >4 KiB cmdlines so Chromium/JVM rows stay readable.
+    let Ok(file) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(cmdline_path)
+    else {
         return String::new();
     };
+    let Ok(meta) = file.metadata() else {
+        return String::new();
+    };
+    if !meta.is_file() {
+        return String::new();
+    }
     let mut buf = Vec::with_capacity(512);
     if file
         .take(MAX_CMDLINE_BYTES as u64)
@@ -148,11 +240,13 @@ fn read_proc_cmdline(cmdline_path: &Path) -> String {
     {
         return String::new();
     }
-    buf.split(|&b| b == 0)
+    let joined = buf
+        .split(|&b| b == 0)
         .filter(|s| !s.is_empty())
         .map(|s| String::from_utf8_lossy(s).into_owned())
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(" ");
+    sanitize_display_text(&joined)
 }
 
 /// Inspect detailed `/proc/<pid>` metadata (`status`, `stat`, `cgroup`, `cmdline`, `exe`).
@@ -165,7 +259,7 @@ pub fn inspect_process_detail(pid: i32) -> Result<ProcessDetailInfo, SystemOpsEr
     let status_txt = match crate::fs_safe::read_string_bounded_strict(
         &proc_dir.join("status"),
         MAX_PROC_META_BYTES,
-        false,
+        true,
     ) {
         Ok(txt) => txt,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -184,7 +278,7 @@ pub fn inspect_process_detail(pid: i32) -> Result<ProcessDetailInfo, SystemOpsEr
     let nice = crate::fs_safe::read_string_bounded_strict(
         &proc_dir.join("stat"),
         MAX_PROC_META_BYTES,
-        false,
+        true,
     )
     .ok()
     .and_then(|s| parse_proc_stat_nice(&s))
@@ -193,14 +287,14 @@ pub fn inspect_process_detail(pid: i32) -> Result<ProcessDetailInfo, SystemOpsEr
     let cgroup_path = crate::fs_safe::read_string_bounded_strict(
         &proc_dir.join("cgroup"),
         MAX_PROC_META_BYTES,
-        false,
+        true,
     )
     .map(|s| parse_proc_cgroup_path(&s))
     .unwrap_or_default();
 
     let exe_path = fs::read_link(proc_dir.join("exe"))
         .ok()
-        .map(|p| p.to_string_lossy().into_owned());
+        .map(|p| sanitize_display_text(&p.to_string_lossy()));
 
     let cmdline = read_proc_cmdline(&proc_dir.join("cmdline"));
 

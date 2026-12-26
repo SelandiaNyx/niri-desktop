@@ -110,7 +110,7 @@ pub(super) fn unique_capture_path(dir: &Path, prefix: &str, ext: &str) -> PathBu
             format!("{prefix}_{ts_ms}_{seq}.{ext}")
         };
         let candidate = dir.join(name);
-        if !candidate.exists() {
+        if fs::symlink_metadata(&candidate).is_err() {
             return candidate;
         }
     }

@@ -13,12 +13,15 @@ use std::collections::HashSet;
 
 use crate::system_ops::SystemOpsError;
 
+use super::persistence_and_notify::MAX_CUSTOM_WINDOW_RULES_BYTES;
 use super::validation::{
     CUSTOM_WINDOW_RULES_BEGIN_MARKER, CUSTOM_WINDOW_RULES_END_MARKER, CustomWindowRule,
     MAX_WINDOW_RULE_COLUMN_PROPORTION, MAX_WINDOW_RULE_OPACITY,
     MIN_WINDOW_RULE_COLUMN_PROPORTION, MIN_WINDOW_RULE_OPACITY, WINDOW_RULE_META_PREFIX,
     escape_kdl_string, validate_custom_window_rule,
 };
+
+const MAX_CUSTOM_WINDOW_RULES: usize = 256;
 
 fn render_single_rule_kdl(rule: &CustomWindowRule) -> Vec<String> {
     let mut lines = Vec::with_capacity(10);
@@ -42,15 +45,24 @@ fn render_single_rule_kdl(rule: &CustomWindowRule) -> Vec<String> {
     if rule.open_fullscreen {
         lines.push("    open-fullscreen true".to_string());
     }
-    if let Some(opacity) = rule.opacity {
-        lines.push(format!("    opacity {opacity:.2}"));
+    if let Some(opacity) = rule.opacity
+        && opacity.is_finite()
+    {
+        let clamped = opacity.clamp(MIN_WINDOW_RULE_OPACITY, MAX_WINDOW_RULE_OPACITY);
+        lines.push(format!("    opacity {clamped:.2}"));
     }
     if rule.block_out_from_screencast {
         lines.push("    block-out-from \"screen-capture\"".to_string());
     }
-    if let Some(prop) = rule.default_column_width_proportion {
+    if let Some(prop) = rule.default_column_width_proportion
+        && prop.is_finite()
+    {
+        let clamped = prop.clamp(
+            MIN_WINDOW_RULE_COLUMN_PROPORTION,
+            MAX_WINDOW_RULE_COLUMN_PROPORTION,
+        );
         lines.push(format!(
-            "    default-column-width {{ proportion {prop:.2}; }}"
+            "    default-column-width {{ proportion {clamped:.2}; }}"
         ));
     }
     if let Some(ref ws) = rule.open_on_workspace {
@@ -66,6 +78,11 @@ fn render_single_rule_kdl(rule: &CustomWindowRule) -> Vec<String> {
 pub fn render_custom_window_rules_block(
     rules: &[CustomWindowRule],
 ) -> Result<String, SystemOpsError> {
+    if rules.len() > MAX_CUSTOM_WINDOW_RULES {
+        return Err(SystemOpsError::Validation(format!(
+            "custom window rule count exceeds maximum of {MAX_CUSTOM_WINDOW_RULES}"
+        )));
+    }
     let mut seen_ids = HashSet::with_capacity(rules.len());
     let mut normalized = Vec::with_capacity(rules.len());
     for rule in rules {
@@ -248,6 +265,9 @@ fn parse_raw_window_rule_block(block: &str, fallback_idx: usize) -> Option<Custo
 /// Parse Studio-managed custom window rules from `conf/custom-window-rules.kdl` inside the
 /// `// BEGIN NIRIDESK CUSTOM WINDOW RULES` .. `// END NIRIDESK CUSTOM WINDOW RULES` block.
 pub fn parse_custom_window_rules_from_kdl(raw: &str) -> Vec<CustomWindowRule> {
+    if raw.len() > MAX_CUSTOM_WINDOW_RULES_BYTES {
+        return Vec::new();
+    }
     let Ok(Some((begin_idx, end_idx))) = find_marker_line_span(raw) else {
         return Vec::new();
     };
@@ -381,6 +401,11 @@ pub fn upsert_custom_window_rules_in_kdl(
     existing: &str,
     rules: &[CustomWindowRule],
 ) -> Result<String, SystemOpsError> {
+    if existing.len() > MAX_CUSTOM_WINDOW_RULES_BYTES {
+        return Err(SystemOpsError::Validation(format!(
+            "custom window rules KDL buffer exceeds maximum size of {MAX_CUSTOM_WINDOW_RULES_BYTES} bytes"
+        )));
+    }
     let span = find_marker_line_span(existing)?;
 
     if rules.is_empty() {

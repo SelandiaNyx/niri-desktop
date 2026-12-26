@@ -64,17 +64,18 @@ fn merge_cross_scope_root_pid(
     cgroups: &[Option<CgroupGroupUnit>],
     uf: &mut UnionFind,
 ) {
-    let mut by_scope_root_pid: HashMap<i32, usize> = HashMap::new();
+    let mut by_scope_root_pid: HashMap<(u32, i32), usize> = HashMap::new();
     for (i, cg) in cgroups.iter().enumerate() {
         if let Some(CgroupGroupUnit::AppScope {
             root_pid: Some(rpid),
             ..
         }) = cg
         {
-            if let Some(&first) = by_scope_root_pid.get(rpid) {
+            let key = (procs[i].uid, *rpid);
+            if let Some(&first) = by_scope_root_pid.get(&key) {
                 uf.union(first, i);
             } else {
-                by_scope_root_pid.insert(*rpid, i);
+                by_scope_root_pid.insert(key, i);
             }
             if let Some(&root_idx) = pid_to_idx.get(rpid)
                 && !is_session_barrier_process(&procs[root_idx])

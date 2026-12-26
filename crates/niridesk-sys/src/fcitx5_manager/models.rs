@@ -13,7 +13,9 @@ use crate::input_devices::Fcitx5Diagnostics;
 use crate::system_ops::SystemOpsError;
 
 use super::discovery::{Fcitx5AvailableIm, Fcitx5InstalledPackages};
-use super::ini_primitives::validate_fcitx5_value;
+use super::ini_primitives::{
+    validate_fcitx5_theme_name, validate_fcitx5_trigger_key, validate_fcitx5_value,
+};
 
 /// How Fcitx5 shares active input method state across windows/programs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -109,9 +111,12 @@ impl Fcitx5CoreConfig {
             if trimmed.is_empty() {
                 continue;
             }
-            validate_fcitx5_value(trimmed, "trigger key")?;
+            validate_fcitx5_trigger_key(trimmed)?;
             if !keys.iter().any(|existing| existing == trimmed) {
                 keys.push(trimmed.to_string());
+                if keys.len() >= 8 {
+                    break;
+                }
             }
         }
         if keys.is_empty() {
@@ -160,7 +165,7 @@ impl Fcitx5UiConfig {
         let theme_val = if theme.is_empty() {
             "default".to_string()
         } else {
-            validate_fcitx5_value(theme, "classicui theme")?;
+            validate_fcitx5_theme_name(theme)?;
             theme.to_string()
         };
         let font = self.font.trim();

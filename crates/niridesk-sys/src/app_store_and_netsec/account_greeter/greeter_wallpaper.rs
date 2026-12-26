@@ -16,9 +16,12 @@
 
 use std::fs;
 use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-use crate::app_store_and_netsec::{POLKIT_SHORT_TIMEOUT, command_in_path, run_pkexec_strict};
+use crate::app_store_and_netsec::{
+    POLKIT_SHORT_TIMEOUT, command_in_path, is_bidi_or_format_char, run_pkexec_strict,
+};
 use crate::system_ops::SystemOpsError;
 
 /// System-wide greeter backdrop destination readable by the unprivileged `greeter` user.
@@ -32,9 +35,14 @@ const MAX_GREETER_WALLPAPER_BYTES: u64 = 128 * 1024 * 1024;
 /// Validate that `image_path` is a regular, readable image file (`png`, `jpg`, `jpeg`, `webp`).
 pub fn validate_greeter_wallpaper_source(image_path: &Path) -> Result<PathBuf, SystemOpsError> {
     let raw_str = image_path.to_string_lossy();
-    if raw_str.is_empty() || raw_str.chars().any(char::is_control) {
+    if raw_str.is_empty()
+        || image_path.as_os_str().as_encoded_bytes().contains(&0)
+        || raw_str
+            .chars()
+            .any(|c| c.is_control() || is_bidi_or_format_char(c))
+    {
         return Err(SystemOpsError::Validation(
-            "greeter wallpaper path is empty or contains control characters".into(),
+            "greeter wallpaper path is empty or contains forbidden characters".into(),
         ));
     }
     let ext = image_path
@@ -81,12 +89,37 @@ pub fn validate_greeter_wallpaper_source(image_path: &Path) -> Result<PathBuf, S
         )));
     }
 
-    let mut f = fs::File::open(image_path).map_err(|e| {
+    // Open with `O_NOFOLLOW | O_NONBLOCK` and re-check `fstat` on the descriptor for zero TOCTOU
+    // and FIFO/device-node hang immunity.
+    let mut f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(image_path)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                SystemOpsError::PermissionDenied(format!(
+                    "refusing symlink greeter wallpaper '{}'",
+                    image_path.display()
+                ))
+            } else {
+                SystemOpsError::Validation(format!(
+                    "greeter wallpaper '{}' is not readable: {e}",
+                    image_path.display()
+                ))
+            }
+        })?;
+    let fmeta = f.metadata().map_err(|e| {
         SystemOpsError::Validation(format!(
-            "greeter wallpaper '{}' is not readable: {e}",
+            "failed inspecting greeter wallpaper '{}': {e}",
             image_path.display()
         ))
     })?;
+    if !fmeta.is_file() {
+        return Err(SystemOpsError::Validation(format!(
+            "greeter wallpaper '{}' is not a regular file",
+            image_path.display()
+        )));
+    }
     let mut probe = [0_u8; 16];
     let n = f.read(&mut probe).map_err(|e| {
         SystemOpsError::Validation(format!(
@@ -128,10 +161,9 @@ pub async fn sync_wallpaper_to_greeter_via_polkit(
         ));
     }
     let staged_bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, SystemOpsError> {
-        use std::os::unix::fs::OpenOptionsExt;
         let file = fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&validated_src)
             .map_err(|e| {
                 SystemOpsError::PermissionDenied(format!(
@@ -139,6 +171,13 @@ pub async fn sync_wallpaper_to_greeter_via_polkit(
                     validated_src.display()
                 ))
             })?;
+        let fmeta = file.metadata()?;
+        if !fmeta.is_file() {
+            return Err(SystemOpsError::PermissionDenied(format!(
+                "refusing non-regular wallpaper '{}'",
+                validated_src.display()
+            )));
+        }
         let mut bytes = Vec::new();
         file.take(MAX_GREETER_WALLPAPER_BYTES + 1)
             .read_to_end(&mut bytes)?;

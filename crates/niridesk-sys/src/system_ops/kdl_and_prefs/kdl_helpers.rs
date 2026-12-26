@@ -1,12 +1,59 @@
-//! Shared quote-aware KDL escaping, comment stripping, brace counting, and token extraction
-//! helpers for `system_ops::kdl_and_prefs`.
+//! Shared quote-aware KDL escaping, comment stripping, brace counting, Bidi/control detection,
+//! and token extraction helpers for `system_ops::kdl_and_prefs`.
 //!
 //! - **What this file owns**: Pure string-level KDL lexing helpers shared by `gestures_overview_kdl`,
-//!   `input_kdl`, and `desktop_kdl`.
+//!   `input_kdl`, `desktop_kdl`, and `prefs_and_tz`.
 //! - **Explicitly does NOT own**: Struct schemas, range validation, or file I/O.
 
+use std::fmt::Write;
+
+/// Canonical 17-character Bidi / invisible format character predicate.
+pub(super) fn is_bidi_or_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+pub(super) fn has_control_or_bidi(s: &str) -> bool {
+    s.chars().any(|c| c.is_control() || is_bidi_or_format_char(c))
+}
+
+pub(super) fn strip_control_and_bidi(s: &str, max_bytes: usize) -> String {
+    let mut out = String::with_capacity(s.len().min(max_bytes));
+    for c in s.chars() {
+        if c.is_control() || is_bidi_or_format_char(c) {
+            continue;
+        }
+        if out.len().saturating_add(c.len_utf8()) > max_bytes {
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
 pub(super) fn escape_kdl_str(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() || is_bidi_or_format_char(c) => {
+                let _ = write!(out, "\\u{{{:x}}}", c as u32);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 pub(super) fn is_valid_kdl_hex_color(s: &str) -> bool {
@@ -97,16 +144,52 @@ pub(super) fn find_kdl_token(line: &str, keyword: &str) -> Option<usize> {
     None
 }
 
+fn decode_kdl_escape(chars: &mut std::str::Chars<'_>) -> Option<char> {
+    let esc = chars.next()?;
+    match esc {
+        'n' => Some('\n'),
+        'r' => Some('\r'),
+        't' => Some('\t'),
+        '\\' => Some('\\'),
+        '"' => Some('"'),
+        'u' => {
+            if chars.next()? != '{' {
+                return None;
+            }
+            let mut hex = String::with_capacity(6);
+            let mut closed = false;
+            for c in chars.by_ref() {
+                if c == '}' {
+                    closed = true;
+                    break;
+                }
+                if hex.len() >= 6 || !c.is_ascii_hexdigit() {
+                    return None;
+                }
+                hex.push(c);
+            }
+            if !closed || hex.is_empty() {
+                return None;
+            }
+            u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32)
+        }
+        other => Some(other),
+    }
+}
+
 pub(super) fn extract_kdl_quoted_after(line: &str, keyword: &str) -> Option<String> {
     let idx = find_kdl_token(line, keyword)?;
-    let rest = line[idx + keyword.len()..].trim_start();
-    let start = rest.find('"')? + 1;
+    let mut rest = line[idx + keyword.len()..].trim_start();
+    if let Some(after_eq) = rest.strip_prefix('=') {
+        rest = after_eq.trim_start();
+    }
+    let body = rest.strip_prefix('"')?;
     let mut out = String::new();
-    let mut chars = rest[start..].chars();
+    let mut chars = body.chars();
     while let Some(c) = chars.next() {
         if c == '\\' {
-            if let Some(esc) = chars.next() {
-                out.push(esc);
+            if let Some(decoded) = decode_kdl_escape(&mut chars) {
+                out.push(decoded);
             }
         } else if c == '"' {
             return Some(out);
@@ -125,8 +208,8 @@ pub(super) fn extract_all_kdl_quoted(s: &str) -> Vec<String> {
             let mut cur = String::new();
             while let Some(inner) = chars.next() {
                 if inner == '\\' {
-                    if let Some(esc) = chars.next() {
-                        cur.push(esc);
+                    if let Some(decoded) = decode_kdl_escape(&mut chars) {
+                        cur.push(decoded);
                     }
                 } else if inner == '"' {
                     break;

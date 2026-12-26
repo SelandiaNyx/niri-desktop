@@ -198,6 +198,17 @@ fn ini_parse_localize_enabled_render_and_upsert_handle_edge_cases() {
         upserted_fallback,
         "[Desktop Entry]\nType=Application\nHidden=true\nX-GNOME-Autostart-enabled=false\nExec=orphan\n"
     );
+
+    let bidi_all = "\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}";
+    let upserted_clean = upsert_desktop_autostart_flags(
+        &format!("[Desktop Entry]\nName=App{bidi_all}\r\0\x1b\nExec=/usr/bin/app\n"),
+        false,
+        true,
+    );
+    assert_eq!(
+        upserted_clean,
+        "[Desktop Entry]\nName=App\nExec=/usr/bin/app\nHidden=false\nX-GNOME-Autostart-enabled=true\n"
+    );
 }
 
 #[test]

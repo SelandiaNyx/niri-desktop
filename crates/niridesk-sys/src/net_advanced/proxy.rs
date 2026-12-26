@@ -40,6 +40,7 @@ pub fn default_proxy_dropin_path() -> PathBuf {
 fn contains_forbidden_env_chars(raw: &str) -> bool {
     raw.chars().any(|c| {
         c.is_control()
+            || super::is_bidi_format_char(c)
             || matches!(
                 c,
                 '\0' | '\n' | '\r' | '"' | '\'' | '$' | '`' | '\\' | ';' | '#' | '&' | '|'
@@ -85,7 +86,7 @@ pub fn validate_proxy_url(raw: &str) -> Result<String, SystemOpsError> {
 
     let (userinfo_opt, host_port) = match authority.rsplit_once('@') {
         Some((ui, hp)) => {
-            if ui.is_empty() || hp.is_empty() {
+            if ui.is_empty() || hp.is_empty() || ui.contains('@') {
                 return Err(SystemOpsError::Validation(format!(
                     "malformed credentials in proxy URL: {trimmed:?}"
                 )));
@@ -174,10 +175,9 @@ fn validate_single_no_proxy_token(tok: &str) -> Result<(), SystemOpsError> {
             return Ok(());
         }
     }
-    let host_part = if let Some(after_dot) = tok.strip_prefix('.') {
-        after_dot
-    } else {
-        tok
+    let (has_leading_dot, host_part) = match tok.strip_prefix('.') {
+        Some(after_dot) => (true, after_dot),
+        None => (false, tok),
     };
     let host_only = match host_part.rsplit_once(':') {
         Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
@@ -193,7 +193,16 @@ fn validate_single_no_proxy_token(tok: &str) -> Result<(), SystemOpsError> {
         }
         _ => host_part,
     };
-    if host_only.parse::<IpAddr>().is_ok() || validate_hosts_hostname(host_only).is_ok() {
+    if host_only.parse::<IpAddr>().is_ok() {
+        return if has_leading_dot {
+            Err(SystemOpsError::Validation(format!(
+                "invalid leading dot on IP NO_PROXY entry '{tok}'"
+            )))
+        } else {
+            Ok(())
+        };
+    }
+    if validate_hosts_hostname(host_only).is_ok() {
         return Ok(());
     }
     Err(SystemOpsError::Validation(format!(
@@ -260,12 +269,17 @@ pub fn validate_system_proxy_config(
 
 fn unquote_env_value(raw: &str) -> String {
     let t = raw.trim();
-    if t.len() >= 2
+    let inner = if t.len() >= 2
         && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
     {
-        return t[1..t.len() - 1].trim().to_string();
-    }
-    t.to_string()
+        t[1..t.len() - 1].trim()
+    } else {
+        t
+    };
+    inner
+        .chars()
+        .filter(|&c| !c.is_control() && !super::is_bidi_format_char(c))
+        .collect()
 }
 
 /// Parse `~/.config/environment.d/60-niridesk-proxy.conf` contents into [`SystemProxyConfig`].

@@ -218,6 +218,38 @@ fn pacnew_validation_backups_and_polkit_args_enforce_containment() {
     delete_stored_config_backup_in(&bak_dir, &rm_bak.backup_path).unwrap();
     assert!(!rm_bak.backup_path.exists());
 
+    // Symlinked spec dir and depth-2 nested `.bak` inside `backups_root` must be rejected.
+    let nested_dir = bak_dir.join("spec_a/nested");
+    fs::create_dir_all(&nested_dir).unwrap();
+    let nested_bak = nested_dir.join("123.bak");
+    fs::write(&nested_bak, "nested\n").unwrap();
+    assert!(matches!(
+        read_stored_config_backup_in(&bak_dir, &nested_bak),
+        Err(SystemOpsError::PermissionDenied(_))
+    ));
+    let real_spec_dir = bak_dir.join("spec_a");
+    let sym_spec_dir = bak_dir.join("sym_spec");
+    std::os::unix::fs::symlink(&real_spec_dir, &sym_spec_dir).unwrap();
+    let real_bak = real_spec_dir.join("456.bak");
+    fs::write(&real_bak, "real\n").unwrap();
+    assert!(matches!(
+        delete_stored_config_backup_in(&bak_dir, &sym_spec_dir.join("456.bak")),
+        Err(SystemOpsError::PermissionDenied(_))
+    ));
+
+    // Bidi/control chars in backup filenames are stripped from display metadata only.
+    let bidi_spec = bak_dir.join("spec\u{202E}id");
+    fs::create_dir_all(&bidi_spec).unwrap();
+    let bidi_bak = bidi_spec.join("999\t\u{2066}.bak");
+    fs::write(&bidi_bak, "bidi\n").unwrap();
+    let after_bidi = list_all_config_backups_in(&bak_dir, 50);
+    let bidi_item = after_bidi
+        .iter()
+        .find(|i| i.backup_path == bidi_bak)
+        .unwrap();
+    assert_eq!(bidi_item.spec_id, "specid");
+    assert_eq!(bidi_item.backup_id, "999 .bak");
+
     let _ = fs::remove_dir_all(&tmp);
 }
 
@@ -241,14 +273,36 @@ bad_mod 16384 0 - Unloading 0x0000000000000000
     assert_eq!(mods[2].state, KernelModuleState::Loading);
     assert_eq!(mods[3].state, KernelModuleState::Unloading);
 
-    // Strict `^[a-zA-Z0-9_-]{1,64}$` validation
+    // Strict `^[a-zA-Z0-9_][a-zA-Z0-9_-]{0,63}$` validation (leading `-` rejected).
     assert!(validate_kernel_module_name("tcp_bbr").is_ok());
     assert!(validate_kernel_module_name("snd-hda-intel").is_ok());
+    assert!(validate_kernel_module_name("_custom_mod").is_ok());
     assert!(validate_kernel_module_name("").is_err());
+    assert!(validate_kernel_module_name("-").is_err());
+    assert!(validate_kernel_module_name("-all").is_err());
+    assert!(validate_kernel_module_name("--remove").is_err());
     assert!(validate_kernel_module_name(&"a".repeat(65)).is_err());
     assert!(validate_kernel_module_name("bad module").is_err());
     assert!(validate_kernel_module_name("bad;rm").is_err());
     assert!(validate_kernel_module_name("foo/bar").is_err());
+    assert!(validate_kernel_module_name("\u{202E}pcspkr").is_err());
+
+    // Bidi/control chars are sanitized in `/proc/modules` parsing and error messages.
+    let dirty_proc = "foo\u{202E} 4096 1 dep\u{2066},dep2, Live\x1b 0x0\n";
+    let dirty_mods = parse_proc_modules(dirty_proc);
+    assert_eq!(dirty_mods.len(), 1);
+    assert_eq!(dirty_mods[0].name, "foo");
+    assert_eq!(dirty_mods[0].holders, vec!["dep", "dep2"]);
+    assert_eq!(dirty_mods[0].state, KernelModuleState::Unknown("Live".into()));
+    let bad_err = validate_kernel_module_name("bad\u{202E}mod;x").unwrap_err();
+    assert!(!bad_err.to_string().contains('\u{202E}'));
+
+    // Module drop-in rendering enforces `MAX_CONFIGURED_MODULES`.
+    let too_many: Vec<String> = (0..=kernel_modules::MAX_CONFIGURED_MODULES)
+        .map(|i| format!("mod_{i}"))
+        .collect();
+    assert!(render_modules_load_conf(&too_many).is_err());
+    assert!(render_modprobe_blacklist_conf(&too_many).is_err());
 
     // Safety blocklist rejects critical boot/storage/input modules (including `-` vs `_`)
     for critical in [

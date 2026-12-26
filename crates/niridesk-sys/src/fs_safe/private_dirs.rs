@@ -13,7 +13,7 @@
 use std::env;
 use std::fs;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use super::identity::{effective_uid, resolve_xdg_dir_strict};
@@ -21,48 +21,67 @@ use super::identity::{effective_uid, resolve_xdg_dir_strict};
 /// Ensure `dir` exists as a real non-symlink directory owned by the effective UID with mode `0o700`.
 pub fn ensure_owned_private_dir(dir: &Path) -> io::Result<()> {
     let euid = effective_uid();
-    match fs::symlink_metadata(dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
+    for _ in 0..8 {
+        match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(dir)
+        {
+            Ok(file) => {
+                // Verify ownership/type and tighten permissions via `fstat`/`fchmod` on the open
+                // descriptor so there is zero symlink-swap TOCTOU window.
+                let meta = file.metadata()?;
+                if !meta.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("refusing non-directory at {}", dir.display()),
+                    ));
+                }
+                if meta.uid() != euid {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "directory {} is owned by uid {} (expected {})",
+                            dir.display(),
+                            meta.uid(),
+                            euid
+                        ),
+                    ));
+                }
+                if (meta.permissions().mode() & 0o077) != 0 {
+                    file.set_permissions(fs::Permissions::from_mode(0o700))?;
+                }
+                return Ok(());
+            }
+            Err(err) if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     format!("refusing non-directory or symlink at {}", dir.display()),
                 ));
             }
-            if meta.uid() != euid {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!(
-                        "directory {} is owned by uid {} (expected {})",
-                        dir.display(),
-                        meta.uid(),
-                        euid
-                    ),
-                ));
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if let Some(parent) = dir.parent()
+                    && !parent.as_os_str().is_empty()
+                    && !parent.exists()
+                {
+                    fs::DirBuilder::new()
+                        .recursive(true)
+                        .mode(0o700)
+                        .create(parent)?;
+                }
+                match fs::DirBuilder::new().mode(0o700).create(dir) {
+                    Ok(()) => return Ok(()),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                }
             }
-            if (meta.permissions().mode() & 0o077) != 0 {
-                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-            }
-            Ok(())
+            Err(err) => return Err(err),
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            if let Some(parent) = dir.parent()
-                && !parent.as_os_str().is_empty()
-                && !parent.exists()
-            {
-                fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(parent)?;
-            }
-            match fs::DirBuilder::new().mode(0o700).create(dir) {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => ensure_owned_private_dir(dir),
-                Err(e) => Err(e),
-            }
-        }
-        Err(err) => Err(err),
     }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("directory contention while securing {}", dir.display()),
+    ))
 }
 
 /// Return a UID-private `0o700` base directory for temporary staging/fallback paths:

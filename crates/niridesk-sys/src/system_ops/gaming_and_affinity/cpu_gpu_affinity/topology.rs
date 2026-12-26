@@ -16,6 +16,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use super::super::sanitize_single_line_text;
 use super::cpulist::parse_linux_cpulist;
 use super::read_virtual_file_bounded;
 
@@ -222,9 +223,9 @@ fn read_cpu_model_name(path: &Path) -> String {
         if let Some((k, v)) = line.split_once(':')
             && k.trim().eq_ignore_ascii_case("model name")
         {
-            let val = v.trim();
+            let val = sanitize_single_line_text(v.trim(), 128);
             if !val.is_empty() {
-                return val.to_string();
+                return val;
             }
         }
     }
@@ -252,7 +253,7 @@ pub fn detect_cpu_topology() -> CpuTopologyInfo {
 
     let mut samples = Vec::new();
     if let Ok(entries) = fs::read_dir("/sys/devices/system/cpu") {
-        for entry in entries.flatten() {
+        for entry in entries.flatten().take(MAX_CPU_DIRS * 2) {
             if samples.len() >= MAX_CPU_DIRS {
                 break;
             }

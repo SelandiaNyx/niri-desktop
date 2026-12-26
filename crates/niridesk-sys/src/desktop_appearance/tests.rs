@@ -367,3 +367,72 @@ fn validation_rejects_unsafe_fonts_themes_and_out_of_range_sizes() {
     assert!(patch_input_kdl_cursor(None, "Bad\"Theme", 24).is_err());
     assert!(patch_input_kdl_cursor(None, "ValidTheme", 120).is_err());
 }
+
+#[test]
+fn validation_and_ini_codecs_block_bidi_crlf_nul_and_ini_injection() {
+    let bidi_all = "\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}";
+    assert!(validate_font_family_name("-leading-dash").is_err());
+    assert!(validate_theme_id("-leading-dash").is_err());
+    for ch in bidi_all.chars() {
+        let s = format!("Inter{ch}Sans");
+        assert!(validate_font_family_name(&s).is_err(), "font allowed {ch:?}");
+        assert!(validate_theme_id(&s).is_err(), "theme allowed {ch:?}");
+    }
+
+    // `patch_gtk_settings_ini` silently ignores unsafe keys/values; `write_gtk_settings_ini_at` errors.
+    let patched = patch_gtk_settings_ini(
+        Some("[Settings]\ngtk-font-name=Inter 10\n"),
+        &[
+            ("gtk-font-name\n[Evil]", "Hack 10"),
+            ("gtk-icon-theme-name", "Papirus\r\n[Evil]\nfoo=bar"),
+            ("gtk-cursor-theme-name", "Breeze\u{202E}\0"),
+            ("gtk-cursor-theme-size", "24"),
+        ],
+    );
+    assert!(!patched.contains("[Evil]"));
+    assert!(!patched.contains('\u{202E}'));
+    assert!(!patched.contains('\0'));
+    assert!(patched.contains("gtk-font-name=Inter 10"));
+    assert!(patched.contains("gtk-cursor-theme-size=24"));
+
+    let root = make_temp_sandbox("gtk-inject");
+    let ini_path = root.join("gtk-4.0/settings.ini");
+    fs::create_dir_all(ini_path.parent().unwrap()).unwrap();
+    let err = write_gtk_settings_ini_at(&ini_path, &[("gtk-font-name", "Inter 10\r\n[Evil]")])
+        .unwrap_err();
+    assert!(matches!(err, SystemOpsError::Validation(_)));
+    assert!(!ini_path.exists());
+
+    // Symlinked parent directory must be refused.
+    let real_parent = root.join("real-gtk");
+    fs::create_dir_all(&real_parent).unwrap();
+    let link_parent = root.join("link-gtk");
+    symlink(&real_parent, &link_parent).unwrap();
+    let parent_err = write_gtk_settings_ini_at(
+        &link_parent.join("settings.ini"),
+        &[("gtk-font-name", "Inter 10")],
+    )
+    .unwrap_err();
+    assert!(matches!(parent_err, SystemOpsError::PermissionDenied(_)));
+
+    // `parse_gtk_settings_ini` and `scan_icon_and_cursor_themes_in` strip control/Bidi/NUL chars.
+    let parsed = parse_gtk_settings_ini(&format!(
+        "[Settings]\ngtk-font-name=Inter{bidi_all}\x07\0 11\ngtk-icon-theme-name=Papirus\r\x1bDark\n"
+    ));
+    assert_eq!(parsed.font_name.as_deref(), Some("Inter 11"));
+    assert_eq!(parsed.icon_theme_name.as_deref(), Some("PapirusDark"));
+
+    let icons_dir = root.join("icons");
+    fs::create_dir_all(icons_dir.join("DirtyIcons")).unwrap();
+    fs::write(
+        icons_dir.join("DirtyIcons/index.theme"),
+        format!("[Icon Theme]\nName=Clean{bidi_all}\x1bName\nComment=Safe\0Desc\nDirectories=16x16\n"),
+    )
+    .unwrap();
+    let (icons, _) = scan_icon_and_cursor_themes_in(&[icons_dir]);
+    assert_eq!(icons.len(), 1);
+    assert_eq!(icons[0].display_name, "CleanName");
+    assert_eq!(icons[0].comment.as_deref(), Some("SafeDesc"));
+
+    let _ = fs::remove_dir_all(&root);
+}

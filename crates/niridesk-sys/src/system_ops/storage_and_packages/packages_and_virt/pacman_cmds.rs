@@ -18,26 +18,37 @@ use crate::cmd_env::{SessionEnvScope, sanitized_tokio_command};
 use crate::polkit::run_command_output_bounded_async;
 use crate::system_ops::{SystemOpsError, command_in_path, resolve_installed_terminal_exec_argv};
 
+use super::super::systemd_journal::sanitize_single_line_text;
 use super::super::user_caches::measure_dir_non_symlink;
 use super::optional_tools::detect_optional_tools;
 use super::pacman_db::{ArchPackageReport, scan_installed_pacman_packages};
 
 /// Maximum stdout/stderr bytes captured per package list query (`pacman -Q*`, `checkupdates`).
 const MAX_PACKAGE_LIST_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PACKAGE_ARGS: usize = 256;
+const MAX_PACKAGE_NAME_BYTES: usize = 128;
+const MAX_PACKAGE_LIST_LINES: usize = 20_000;
 
 /// Validate, trim, and deduplicate Arch package identifiers while blocking option injection.
 pub(super) fn validate_arch_package_list(packages: &[&str]) -> Result<Vec<String>, SystemOpsError> {
+    if packages.len() > MAX_PACKAGE_ARGS {
+        return Err(SystemOpsError::Validation(
+            "too many packages specified in a single command".into(),
+        ));
+    }
     let mut clean_pkgs = Vec::new();
     for pkg in packages {
         let p = pkg.trim();
         if p.is_empty()
+            || p.len() > MAX_PACKAGE_NAME_BYTES
             || p.starts_with('-')
             || !p
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '.'))
         {
             return Err(SystemOpsError::Validation(format!(
-                "invalid Arch package identifier: {p}"
+                "invalid Arch package identifier: {}",
+                sanitize_single_line_text(p, 64)
             )));
         }
         if !clean_pkgs.contains(&p.to_string()) {
@@ -123,9 +134,9 @@ pub async fn probe_arch_packages(run_checkupdates: bool) -> ArchPackageReport {
         {
             Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
                 .lines()
-                .map(str::trim)
+                .take(MAX_PACKAGE_LIST_LINES)
+                .map(|s| sanitize_single_line_text(s.trim(), MAX_PACKAGE_NAME_BYTES))
                 .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
                 .collect::<Vec<_>>(),
             _ => Vec::new(),
         }
@@ -147,9 +158,9 @@ pub async fn probe_arch_packages(run_checkupdates: bool) -> ArchPackageReport {
         {
             Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
                 .lines()
-                .map(str::trim)
+                .take(MAX_PACKAGE_LIST_LINES)
+                .map(|s| sanitize_single_line_text(s.trim(), MAX_PACKAGE_NAME_BYTES))
                 .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
                 .collect::<HashSet<_>>(),
             _ => HashSet::new(),
         }
@@ -173,9 +184,9 @@ pub async fn probe_arch_packages(run_checkupdates: bool) -> ArchPackageReport {
         {
             Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
                 .lines()
-                .map(str::trim)
+                .take(MAX_PACKAGE_LIST_LINES)
+                .map(|s| sanitize_single_line_text(s.trim(), 256))
                 .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
                 .collect(),
             _ => Vec::new(),
         }

@@ -174,6 +174,23 @@ fn scan_arch_vmlinuz_kernels_uses_modules_fallback_and_sorts_linux_first() {
 }
 
 #[test]
+fn scan_arch_vmlinuz_kernels_rejects_traversal_pkgbase() {
+    let tmp = unique_tmp_dir("pkgbase-traversal");
+    let boot = tmp.join("boot");
+    let modules = tmp.join("modules");
+    fs::create_dir_all(&boot).unwrap();
+    fs::create_dir_all(modules.join("6.12.0-zen1-1-zen")).unwrap();
+    fs::write(modules.join("6.12.0-zen1-1-zen/pkgbase"), "../../etc/passwd\n").unwrap();
+
+    let entries = scan_arch_vmlinuz_kernels(&boot, &modules, "6.12.0-zen1-1-zen", None);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].id, "vmlinuz-linux-zen");
+    assert_eq!(entries[0].vmlinuz_path, boot.join("vmlinuz-linux-zen"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn scan_snapper_configs_dir_filters_invalid_and_puts_root_first() {
     let tmp = unique_tmp_dir("snapper");
     for name in ["home", "root", ".hidden", "bad name", "-flag", "data"] {

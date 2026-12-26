@@ -206,6 +206,27 @@ pub struct ScreenRecorderController {
     active: Option<ActiveRecording>,
 }
 
+fn is_bidi_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+fn is_safe_record_output_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && !name.contains('/')
+        && !name
+            .chars()
+            .any(|c| c.is_control() || is_bidi_format_char(c))
+}
+
 impl ScreenRecorderController {
     pub fn new() -> Self {
         Self { active: None }
@@ -256,6 +277,13 @@ impl ScreenRecorderController {
         if self.active.is_some() {
             return Ok(self.status());
         }
+        if let RecordTarget::Output(name) = &cfg.target
+            && !is_safe_record_output_name(name)
+        {
+            return Err(CaptureError::CommandFailed(
+                "rejected unsafe recording output target".into(),
+            ));
+        }
         let mut cmd = sanitized_niridesk_capture_tokio_command()?;
         if !command_in_path("ffmpeg") {
             return Err(CaptureError::MissingTool("ffmpeg".into()));
@@ -290,10 +318,13 @@ impl ScreenRecorderController {
         };
 
         let duration_ms = rec.started_at.elapsed().as_millis() as u64;
-        if rec.pid > 1 {
-            // SAFETY: Sending `SIGINT` to our own `niridesk-capture record` child PID (`> 1`).
+        if let Ok(pid_i32) = i32::try_from(rec.pid)
+            && pid_i32 > 1
+        {
+            // SAFETY: `pid_i32` is strictly within `2..=i32::MAX` (never `-1`/group) and is our
+            // own unreaped `niridesk-capture record` child PID.
             unsafe {
-                let _ = libc::kill(rec.pid as i32, libc::SIGINT);
+                let _ = libc::kill(pid_i32, libc::SIGINT);
             }
         }
 
@@ -301,10 +332,13 @@ impl ScreenRecorderController {
             .await
             .is_err()
         {
-            if rec.pid > 1 {
-                // SAFETY: Fallback `SIGTERM` to our own unresponsive child PID (`> 1`).
+            if let Ok(pid_i32) = i32::try_from(rec.pid)
+                && pid_i32 > 1
+            {
+                // SAFETY: `pid_i32` is strictly within `2..=i32::MAX` and is our own unresponsive
+                // unreaped child PID.
                 unsafe {
-                    let _ = libc::kill(rec.pid as i32, libc::SIGTERM);
+                    let _ = libc::kill(pid_i32, libc::SIGTERM);
                 }
             }
             if tokio::time::timeout(Duration::from_secs(1), rec.child.wait())
@@ -329,11 +363,13 @@ impl Drop for ScreenRecorderController {
         let Some(mut rec) = self.active.take() else {
             return;
         };
-        if rec.pid > 1 {
+        if let Ok(pid_i32) = i32::try_from(rec.pid)
+            && pid_i32 > 1
+        {
             // Send SIGINT so `niridesk-capture record` can finalize MP4 headers rather than instant SIGKILL.
-            // SAFETY: `rec.pid` is our own child PID (`> 1`).
+            // SAFETY: `pid_i32` is strictly within `2..=i32::MAX` and is our own unreaped child PID.
             unsafe {
-                let _ = libc::kill(rec.pid as i32, libc::SIGINT);
+                let _ = libc::kill(pid_i32, libc::SIGINT);
             }
             for _ in 0..50 {
                 if matches!(rec.child.try_wait(), Ok(Some(_))) {
@@ -341,9 +377,10 @@ impl Drop for ScreenRecorderController {
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
-            // SAFETY: Fallback SIGTERM + reap if child ignored SIGINT during Drop.
+            // SAFETY: `pid_i32` is strictly within `2..=i32::MAX`; fallback SIGTERM + reap if child
+            // ignored SIGINT during Drop.
             unsafe {
-                let _ = libc::kill(rec.pid as i32, libc::SIGTERM);
+                let _ = libc::kill(pid_i32, libc::SIGTERM);
             }
             let _ = rec.child.start_kill();
         }

@@ -355,3 +355,44 @@ packageName: ;rm -rf /
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn sanitizes_canonical_17_bidi_and_escapes_across_flatpak_containers_and_waydroid() {
+    let bidi_all = "\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}";
+    assert_eq!(
+        sanitize_terminal_text(&format!("ok{bidi_all}\x1bPignored\x1b\\!\x1b]0;title\x07")),
+        "ok!"
+    );
+
+    // Malicious container ID must be dropped even when Names is valid.
+    let bad_docker = r#"{"ID":"-evil;id","Names":"safe-name","Image":"nginx","State":"running"}
+{"ID":"550f1bdd6967","Names":"safe-name","Image":"nginx\u001b[31m\u202E:1","State":"running","Status":"Up\t1h\u061C","Ports":"80/tcp\u2066"}"#;
+    let parsed = parse_docker_ps_json_lines(bad_docker).unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].image, "nginx:1");
+    assert_eq!(parsed[0].status, "Up 1h");
+    assert_eq!(parsed[0].ports, "80/tcp");
+
+    let fp = parse_flatpak_list_output(&format!(
+        "org.example.App\tMy  App{bidi_all}\x1b[31m\t1.0{bidi_all}\tstable\tflathub\tuser\t10 MB\n"
+    ));
+    assert_eq!(fp.len(), 1);
+    assert_eq!(fp[0].name, "My App");
+    assert_eq!(fp[0].version, "1.0");
+
+    let wd = parse_waydroid_app_list_output(
+        &format!("Name: Test\tApp{bidi_all}\x07\npackageName: com.example.app\ncategories:\n\tcat{bidi_all}\n"),
+        None,
+    );
+    assert_eq!(wd.len(), 1);
+    assert_eq!(wd[0].name, "Test App");
+    assert_eq!(wd[0].categories, vec!["cat"]);
+
+    let st = parse_waydroid_status_output(
+        &format!("Session:\tRUNNING{bidi_all}\nIP address:\t10.0.0.1\x1b[31m\n"),
+        true,
+    );
+    assert!(st.session_running);
+    assert_eq!(st.session_state, "RUNNING");
+    assert_eq!(st.ip_address.as_deref(), Some("10.0.0.1"));
+}

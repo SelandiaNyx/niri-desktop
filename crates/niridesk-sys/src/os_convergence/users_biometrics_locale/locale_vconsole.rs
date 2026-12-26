@@ -16,6 +16,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::passkey::sanitize_label_text;
 use crate::system_ops::SystemOpsError;
 
 use super::super::polkit_install_bytes;
@@ -36,7 +37,7 @@ fn parse_kv_value(raw: &str, key: &str) -> String {
         if let Some((k, v)) = trimmed.split_once('=')
             && k.trim() == key
         {
-            return v.trim().trim_matches('"').to_string();
+            return sanitize_label_text(v.trim().trim_matches('"'), 64);
         }
     }
     String::new()
@@ -62,9 +63,27 @@ pub fn read_system_locale_vconsole() -> SystemLocaleConsole {
     read_system_locale_vconsole_in(Path::new("/etc"))
 }
 
+fn validate_kv_key(key: &str) -> Result<(), SystemOpsError> {
+    let bytes = key.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > 32
+        || !(bytes[0].is_ascii_uppercase() || bytes[0] == b'_')
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+    {
+        return Err(SystemOpsError::Validation(format!(
+            "invalid config key: {key:?}"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_kv_token(val: &str, label: &str) -> Result<(), SystemOpsError> {
     if val.is_empty()
         || val.len() > 64
+        || val.starts_with('-')
+        || val.contains("..")
         || !val
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'@'))
@@ -82,6 +101,7 @@ pub fn render_kv_conf_lossless(
     updates: &[(&str, &str)],
 ) -> Result<String, SystemOpsError> {
     for (k, v) in updates {
+        validate_kv_key(k)?;
         validate_kv_token(v, k)?;
     }
     let mut seen = vec![false; updates.len()];
@@ -126,8 +146,11 @@ pub fn save_system_locale_vconsole_via_polkit(
 ) -> Result<(), SystemOpsError> {
     if !lang.trim().is_empty() {
         let path = Path::new("/etc/locale.conf");
-        let existing = crate::fs_safe::read_string_bounded_strict(path, 256 * 1024, false)
-            .unwrap_or_default();
+        let existing = match crate::fs_safe::read_string_bounded_strict(path, 256 * 1024, false) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e.into()),
+        };
         let rendered = render_kv_conf_lossless(&existing, &[("LANG", lang.trim())])?;
         polkit_install_bytes(
             "etc-locale-conf",
@@ -146,8 +169,11 @@ pub fn save_system_locale_vconsole_via_polkit(
     }
     if !vc_updates.is_empty() {
         let path = Path::new("/etc/vconsole.conf");
-        let existing = crate::fs_safe::read_string_bounded_strict(path, 256 * 1024, false)
-            .unwrap_or_default();
+        let existing = match crate::fs_safe::read_string_bounded_strict(path, 256 * 1024, false) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e.into()),
+        };
         let rendered = render_kv_conf_lossless(&existing, &vc_updates)?;
         polkit_install_bytes(
             "etc-vconsole-conf",

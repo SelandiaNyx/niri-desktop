@@ -13,7 +13,12 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
+use super::sanitize_single_line_text;
 use crate::system_ops::SystemOpsError;
+
+const MAX_PROC_SCAN_ENTRIES: usize = 16_384;
+const MAX_PROC_STAT_BYTES: u64 = 4 * 1024;
+const MAX_PROC_STATUS_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProcessEntry {
@@ -85,7 +90,7 @@ impl ProcessSampler {
         let mut stat_buf = String::with_capacity(512);
         let mut scratch_path = PathBuf::with_capacity(64);
         if let Ok(dir) = fs::read_dir("/proc") {
-            for item in dir.flatten() {
+            for item in dir.flatten().take(MAX_PROC_SCAN_ENTRIES) {
                 let fname = item.file_name();
                 let Some(pid_str) = fname.to_str() else {
                     continue;
@@ -175,7 +180,7 @@ impl ProcessSampler {
         let mut scratch_path = PathBuf::with_capacity(64);
 
         if let Ok(dir) = fs::read_dir("/proc") {
-            for item in dir.flatten() {
+            for item in dir.flatten().take(MAX_PROC_SCAN_ENTRIES) {
                 let fname = item.file_name();
                 let Some(pid_str) = fname.to_str() else {
                     continue;
@@ -208,12 +213,19 @@ impl ProcessSampler {
 
                 next_ticks.insert(pid, (start_ticks, proc_ticks));
                 let cpu_percent = if dt_secs >= 0.02
+                    && self.clk_tck.is_finite()
+                    && self.clk_tck > 0.0
                     && let Some(&(prev_start, prev_t)) = self.prev_proc_ticks.get(&pid)
                     && prev_start == start_ticks
                     && proc_ticks >= prev_t
                 {
                     let delta_cpu_secs = ((proc_ticks - prev_t) as f64) / self.clk_tck;
-                    ((delta_cpu_secs / dt_secs) * 100.0) as f32
+                    let pct = ((delta_cpu_secs / dt_secs) * 100.0) as f32;
+                    if pct.is_finite() && pct >= 0.0 {
+                        pct
+                    } else {
+                        0.0
+                    }
                 } else {
                     0.0
                 };
@@ -277,14 +289,18 @@ fn read_proc_stat_with_buf(
     use std::io::Read;
 
     buf.clear();
-    fs::File::open(stat_path).ok()?.read_to_string(buf).ok()?;
+    fs::File::open(stat_path)
+        .ok()?
+        .take(MAX_PROC_STAT_BYTES)
+        .read_to_string(buf)
+        .ok()?;
     parse_proc_stat_fields(buf)
 }
 
 pub(super) fn parse_proc_stat_fields(raw: &str) -> Option<(String, i32, u64, u64)> {
     let open = raw.find('(')?;
     let (comm_and_before, after_paren) = raw.rsplit_once(") ")?;
-    let comm = comm_and_before[open + 1..].to_string();
+    let comm = sanitize_single_line_text(&comm_and_before[open + 1..], 128);
     let mut fields = after_paren.split_whitespace();
     // Fields after `) `: 0=state (#3), 1=ppid (#4), ..., 11=utime (#14), 12=stime (#15), ..., 19=starttime (#22)
     let ppid: i32 = fields.nth(1)?.parse().ok()?;
@@ -304,7 +320,7 @@ fn read_proc_cgroup_with_buf(cgroup_path: &Path, buf: &mut String) -> String {
     if file.take(2048).read_to_string(buf).is_err() {
         return String::new();
     }
-    crate::process_ctrl::parse_proc_cgroup_path(buf)
+    sanitize_single_line_text(&crate::process_ctrl::parse_proc_cgroup_path(buf), 512)
 }
 
 /// Parse kernel `Pss:` (in KiB) from `/proc/<pid>/smaps_rollup` output.
@@ -333,7 +349,11 @@ fn read_proc_status_with_buf(status_path: &Path, buf: &mut String) -> Option<(u3
     use std::io::Read;
 
     buf.clear();
-    fs::File::open(status_path).ok()?.read_to_string(buf).ok()?;
+    fs::File::open(status_path)
+        .ok()?
+        .take(MAX_PROC_STATUS_BYTES)
+        .read_to_string(buf)
+        .ok()?;
     let mut uid = None;
     let mut rss_kib = 0_u64;
     let mut saw_rss = false;
@@ -376,7 +396,8 @@ fn read_proc_cmdline_with_buf(cmdline_path: &Path, buf: &mut Vec<u8>) -> Option<
         .split(|&b| b == 0)
         .filter(|s| !s.is_empty())
         .take(8)
-        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .map(|s| sanitize_single_line_text(&String::from_utf8_lossy(s), 512))
+        .filter(|s| !s.is_empty())
         .collect();
     if parts.is_empty() {
         None

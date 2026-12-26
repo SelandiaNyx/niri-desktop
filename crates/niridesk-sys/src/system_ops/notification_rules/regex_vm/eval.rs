@@ -10,7 +10,9 @@
 //!   - Repetition frontiers only advance strictly (`np > p`) to prevent zero-width infinite loops,
 //!     and deduplicate frontier positions per iteration to bound memory growth.
 
-use super::{MAX_REGEX_STEPS, RegexAst, RegexFlags};
+#[cfg(test)]
+use super::MAX_REGEX_STEPS;
+use super::{RegexAst, RegexFlags};
 
 fn chars_match(a: char, b: char, case_insensitive: bool) -> bool {
     if case_insensitive {
@@ -20,7 +22,8 @@ fn chars_match(a: char, b: char, case_insensitive: bool) -> bool {
     }
 }
 
-/// Evaluates `node` at char offset `idx`, returning reachable end offsets (greedy-first for repeats).
+/// Evaluates `node` at char offset `idx` using the default per-pattern [`MAX_REGEX_STEPS`] budget.
+#[cfg(test)]
 pub(super) fn eval_regex_node(
     node: &RegexAst,
     chars: &[char],
@@ -28,8 +31,21 @@ pub(super) fn eval_regex_node(
     flags: RegexFlags,
     steps: &mut usize,
 ) -> Vec<usize> {
-    *steps += 1;
-    if *steps > MAX_REGEX_STEPS {
+    eval_regex_node_bounded(node, chars, idx, flags, steps, MAX_REGEX_STEPS)
+}
+
+/// Evaluates `node` at char offset `idx`, returning reachable end offsets (greedy-first for repeats)
+/// while strictly stopping once `*steps > step_limit`.
+pub(super) fn eval_regex_node_bounded(
+    node: &RegexAst,
+    chars: &[char],
+    idx: usize,
+    flags: RegexFlags,
+    steps: &mut usize,
+    step_limit: usize,
+) -> Vec<usize> {
+    *steps = steps.saturating_add(1);
+    if *steps > step_limit {
         return Vec::new();
     }
 
@@ -126,14 +142,17 @@ pub(super) fn eval_regex_node(
                 multiline: multiline.unwrap_or(flags.multiline),
                 dotall: dotall.unwrap_or(flags.dotall),
             };
-            eval_regex_node(inner, chars, idx, scoped, steps)
+            eval_regex_node_bounded(inner, chars, idx, scoped, steps, step_limit)
         }
         RegexAst::Seq(items) => {
             let mut positions = vec![idx];
             for item in items {
                 let mut next = Vec::new();
                 for p in positions {
-                    for np in eval_regex_node(item, chars, p, flags, steps) {
+                    if *steps > step_limit {
+                        return Vec::new();
+                    }
+                    for np in eval_regex_node_bounded(item, chars, p, flags, steps, step_limit) {
                         if !next.contains(&np) {
                             next.push(np);
                         }
@@ -149,7 +168,10 @@ pub(super) fn eval_regex_node(
         RegexAst::Alt(branches) => {
             let mut out = Vec::new();
             for br in branches {
-                for np in eval_regex_node(br, chars, idx, flags, steps) {
+                if *steps > step_limit {
+                    return Vec::new();
+                }
+                for np in eval_regex_node_bounded(br, chars, idx, flags, steps, step_limit) {
                     if !out.contains(&np) {
                         out.push(np);
                     }
@@ -168,10 +190,16 @@ pub(super) fn eval_regex_node(
             }
 
             while count < max_iters && !frontier.is_empty() {
+                if *steps > step_limit {
+                    break;
+                }
                 count += 1;
                 let mut next_frontier = Vec::new();
                 for p in frontier {
-                    for np in eval_regex_node(inner, chars, p, flags, steps) {
+                    if *steps > step_limit {
+                        break;
+                    }
+                    for np in eval_regex_node_bounded(inner, chars, p, flags, steps, step_limit) {
                         // Prevent zero-width infinite repetition loops
                         if np > p && !next_frontier.contains(&np) {
                             next_frontier.push(np);

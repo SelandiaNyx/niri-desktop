@@ -10,6 +10,7 @@
 
 use std::collections::HashSet;
 
+use crate::process_ctrl::sanitize_display_text;
 use crate::system_ops::ProcessEntry;
 
 use super::super::models_and_classify::{
@@ -17,6 +18,16 @@ use super::super::models_and_classify::{
     is_wrapper_or_generic_comm,
 };
 use super::tree::build_internal_tree;
+
+/// Clamp non-finite (`NaN`, `±Inf`) and negative CPU% readings to `0.0` so sums and sorts
+/// remain finite and strictly totally ordered.
+pub(super) fn sanitize_cpu_percent(val: f32) -> f32 {
+    if val.is_finite() && val > 0.0 {
+        val
+    } else {
+        0.0
+    }
+}
 
 /// Assemble a [`ProcessGroup`] from one Union-Find cluster bucket.
 pub(super) fn assemble_process_group(
@@ -27,7 +38,7 @@ pub(super) fn assemble_process_group(
     sort: ProcessGroupSort,
     self_pid: i32,
 ) -> ProcessGroup {
-    let mut total_cpu_percent: f32 = 0.0;
+    let mut total_cpu_percent_f64: f64 = 0.0;
     let mut total_mem_kib: u64 = 0;
     let mut total_rss_kib: u64 = 0;
     let mut uses_pss = false;
@@ -40,7 +51,7 @@ pub(super) fn assemble_process_group(
 
     for &idx in member_indices {
         let p = &procs[idx];
-        total_cpu_percent += p.cpu_percent;
+        total_cpu_percent_f64 += f64::from(sanitize_cpu_percent(p.cpu_percent));
         let eff = p.effective_mem_kib();
         total_mem_kib = total_mem_kib.saturating_add(eff);
         total_rss_kib = total_rss_kib.saturating_add(p.rss_kib);
@@ -104,10 +115,11 @@ pub(super) fn assemble_process_group(
     );
 
     let members = build_internal_tree(procs, identities, member_indices, sort);
+    let total_cpu_percent = total_cpu_percent_f64.min(f32::MAX as f64) as f32;
 
     ProcessGroup {
         key: stable_identity,
-        display_name,
+        display_name: sanitize_display_text(&display_name),
         icon,
         leader_pid: leader.pid,
         cgroup_label,
@@ -212,7 +224,8 @@ fn choose_group_leader(
         // Prefer top-level group roots (whose parent is outside the group) over deep helpers.
         let is_root: u8 = u8::from(!member_pids.contains(&p.ppid));
         let mem = p.effective_mem_kib();
-        let score = (desktop_tier, non_wrapper, is_root, mem, -p.pid);
+        let neg_pid = if p.pid > 0 { -p.pid } else { i32::MIN };
+        let score = (desktop_tier, non_wrapper, is_root, mem, neg_pid);
         if score > best_score {
             best_score = score;
             best_idx = idx;

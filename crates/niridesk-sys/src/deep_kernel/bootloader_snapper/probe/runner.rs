@@ -17,7 +17,7 @@ use super::snapper_probe::{probe_live_snapper_configs, scan_snapper_configs_dir}
 use super::{BootKernelStatus, BootProbePaths, BootloaderKind, MAX_BOOT_CONFIG_BYTES};
 use crate::deep_kernel::{
     BOOT_DIR, EFI_LOADER_INFO_PATH, ETC_DEFAULT_GRUB_PATH, MODULES_DIR, PROC_CMDLINE_PATH,
-    PROC_OSRELEASE_PATH, SNAPPER_CONFIGS_DIR, read_trimmed_file,
+    PROC_OSRELEASE_PATH, SNAPPER_CONFIGS_DIR, read_trimmed_file, strip_bidi_and_control,
 };
 use crate::fs_safe::read_string_bounded_strict;
 use crate::system_ops::ensure_command_available;
@@ -28,8 +28,10 @@ pub fn probe_boot_and_kernels_in(
     snapper_bin_present: bool,
 ) -> BootKernelStatus {
     let running_kernel = read_trimmed_file(paths.osrelease_path).unwrap_or_default();
-    let cmdline = read_trimmed_file(paths.cmdline_path).unwrap_or_default();
-    let grub_raw = read_string_bounded_strict(paths.etc_default_grub, MAX_BOOT_CONFIG_BYTES, false)
+    let cmdline = read_trimmed_file(paths.cmdline_path)
+        .map(|s| strip_bidi_and_control(&s))
+        .unwrap_or_default();
+    let grub_raw = read_string_bounded_strict(paths.etc_default_grub, MAX_BOOT_CONFIG_BYTES, true)
         .ok();
     let grub_default_entry = grub_raw
         .as_deref()

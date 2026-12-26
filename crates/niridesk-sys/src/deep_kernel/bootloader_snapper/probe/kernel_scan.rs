@@ -20,8 +20,18 @@ use super::config_parse::{
     parse_systemd_boot_default, resolve_boot_relative_path, systemd_boot_entry_matches_default,
 };
 use super::{InstalledKernelEntry, MAX_BOOT_CONFIG_BYTES};
-use crate::deep_kernel::read_trimmed_file;
+use crate::deep_kernel::{read_trimmed_file, strip_bidi_and_control};
 use crate::fs_safe::read_string_bounded_strict;
+
+fn is_safe_pkgbase(pkg: &str) -> bool {
+    !pkg.is_empty()
+        && pkg.len() <= 64
+        && !pkg.starts_with('-')
+        && !pkg.contains("..")
+        && pkg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '.'))
+}
 
 pub(super) fn kernel_matches_running(running_kernel: &str, pkgbase: &str, kver: Option<&str>) -> bool {
     if let Some(v) = kver
@@ -50,7 +60,7 @@ pub(super) fn scan_systemd_boot_entries(
     running_kernel: &str,
 ) -> Vec<InstalledKernelEntry> {
     let default_pat =
-        read_string_bounded_strict(&boot_dir.join("loader/loader.conf"), MAX_BOOT_CONFIG_BYTES, false)
+        read_string_bounded_strict(&boot_dir.join("loader/loader.conf"), MAX_BOOT_CONFIG_BYTES, true)
             .ok()
             .and_then(|s| parse_systemd_boot_default(&s));
     let entries_dir = boot_dir.join("loader/entries");
@@ -74,7 +84,7 @@ pub(super) fn scan_systemd_boot_entries(
         else {
             continue;
         };
-        let Ok(raw) = read_string_bounded_strict(&path, MAX_BOOT_CONFIG_BYTES, false) else {
+        let Ok(raw) = read_string_bounded_strict(&path, MAX_BOOT_CONFIG_BYTES, true) else {
             continue;
         };
         let mut title = None;
@@ -89,9 +99,19 @@ pub(super) fn scan_systemd_boot_entries(
             if let Some((key, val)) = trimmed.split_once(char::is_whitespace) {
                 let val = val.trim();
                 match key {
-                    "title" if !val.is_empty() => title = Some(val.to_string()),
+                    "title" if !val.is_empty() => {
+                        let clean = strip_bidi_and_control(val);
+                        if !clean.is_empty() {
+                            title = Some(clean);
+                        }
+                    }
                     "linux" if !val.is_empty() => linux_rel = Some(val.to_string()),
-                    "version" if !val.is_empty() => version = Some(val.to_string()),
+                    "version" if !val.is_empty() => {
+                        let clean = strip_bidi_and_control(val);
+                        if !clean.is_empty() {
+                            version = Some(clean);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -159,7 +179,9 @@ pub(super) fn scan_arch_vmlinuz_kernels(
             let Some(kver) = entry.file_name().to_str().map(ToString::to_string) else {
                 continue;
             };
-            let pkg = read_trimmed_file(&mod_path.join("pkgbase")).unwrap_or_else(|| {
+            let pkg = read_trimmed_file(&mod_path.join("pkgbase"))
+                .filter(|p| is_safe_pkgbase(p))
+                .unwrap_or_else(|| {
                 if kver.contains("-lts") {
                     "linux-lts".to_string()
                 } else if kver.contains("-zen") {

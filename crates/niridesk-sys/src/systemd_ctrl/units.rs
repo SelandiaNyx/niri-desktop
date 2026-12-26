@@ -14,12 +14,15 @@ use serde_json::Value;
 
 use crate::cmd_env::{SessionEnvScope, sanitized_tokio_command};
 use crate::polkit::{PkexecError, run_command_output_bounded_async};
+use crate::process_ctrl::{is_bidi_format_char, sanitize_display_text, sanitize_multiline_text};
 use crate::system_ops::{SystemOpsError, SystemdUnitAction};
 
 /// Hard cap (`32 KiB`) on `systemctl cat` unit file output returned to the UI.
 pub const MAX_UNIT_DEFINITION_BYTES: usize = 32 * 1024;
 /// Hard cap (`2 MiB`) on bulk `systemctl list-unit-files --output=json` output.
 const MAX_LIST_UNITS_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+/// Hard cap on parsed unit-file records from bulk `list-unit-files --output=json`.
+const MAX_UNIT_FILES_ENTRIES: usize = 16_384;
 /// Hard cap (`1 MiB`) on single-unit `systemctl` query/control output.
 const MAX_SINGLE_UNIT_OUTPUT_BYTES: usize = 1024 * 1024;
 
@@ -40,18 +43,22 @@ pub(super) fn command_in_path(bin: &str) -> bool {
 }
 
 /// Strictly validate a systemd unit name (`[a-zA-Z0-9._@-]`, non-empty, `<= 128` bytes,
-/// and never starting with `-` so CLI flag injection is impossible).
+/// no leading `-`/`.`/`@`, no trailing `.`, and no `..` traversal sequence).
 pub fn is_valid_systemd_unit_name(unit: &str) -> bool {
     !unit.is_empty()
         && unit.len() <= 128
         && !unit.starts_with('-')
+        && !unit.starts_with('.')
+        && !unit.starts_with('@')
+        && !unit.ends_with('.')
+        && !unit.contains("..")
         && unit
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
 }
 
-/// Return `true` for boot-fatal or session-critical system units whose `stop` or `disable`
-/// action must be blocked to protect PID1, D-Bus, udev, Polkit, login session, and core network.
+/// Return `true` for boot-fatal or session-critical system units (and their core `.socket`
+/// companions) whose `stop` or `disable` action must be blocked.
 pub fn is_protected_critical_system_unit(unit: &str) -> bool {
     let trimmed = unit.trim();
     if trimmed.is_empty() {
@@ -64,6 +71,17 @@ pub fn is_protected_critical_system_unit(unit: &str) -> bool {
     }
     let service_stem = if let Some(stem) = trimmed.strip_suffix(".service") {
         stem
+    } else if let Some(stem) = trimmed.strip_suffix(".socket") {
+        return matches!(
+            stem,
+            "dbus"
+                | "dbus-broker"
+                | "systemd-journald"
+                | "systemd-journald-dev-log"
+                | "systemd-journald-audit"
+                | "systemd-udevd-control"
+                | "systemd-udevd-kernel"
+        );
     } else if !trimmed.contains('.') {
         trimmed
     } else {
@@ -210,8 +228,8 @@ pub async fn control_systemd_unit(
 
     if !out.status.success() {
         let code = out.status.code().unwrap_or(-1);
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let stderr = sanitize_display_text(&String::from_utf8_lossy(&out.stderr));
+        let stdout = sanitize_display_text(&String::from_utf8_lossy(&out.stdout));
         let detail = if !stderr.is_empty() {
             stderr
         } else if !stdout.is_empty() {
@@ -231,26 +249,29 @@ pub fn parse_unit_files_json(raw: &str) -> HashMap<String, String> {
     let Ok(arr) = serde_json::from_str::<Vec<Value>>(raw) else {
         return HashMap::new();
     };
-    let mut map = HashMap::with_capacity(arr.len());
-    for item in arr {
+    let mut map = HashMap::with_capacity(arr.len().min(MAX_UNIT_FILES_ENTRIES));
+    for item in arr.into_iter().take(MAX_UNIT_FILES_ENTRIES) {
         let Some(unit) = item
             .get("unit_file")
             .or_else(|| item.get("unit"))
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| {
+                !s.is_empty()
+                    && !s.chars().any(|c| c.is_control() || is_bidi_format_char(c))
+            })
         else {
             continue;
         };
         let Some(state) = item
             .get("state")
             .and_then(Value::as_str)
-            .map(str::trim)
+            .map(sanitize_display_text)
             .filter(|s| !s.is_empty())
         else {
             continue;
         };
-        map.insert(unit.to_string(), state.to_string());
+        map.insert(unit.to_string(), state);
     }
     map
 }
@@ -323,6 +344,13 @@ pub(super) fn truncate_utf8_with_notice(text: &str, max_bytes: usize) -> String 
         return text.to_string();
     }
     const NOTICE: &str = "\n... [truncated at 32 KiB]";
+    if max_bytes < NOTICE.len() {
+        let mut end = max_bytes;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        return text[..end].to_string();
+    }
     let budget = max_bytes.saturating_sub(NOTICE.len());
     let mut end = budget.min(text.len());
     while end > 0 && !text.is_char_boundary(end) {
@@ -360,7 +388,7 @@ pub async fn inspect_systemd_unit_definition(
     if user_scope {
         cmd.arg("--user");
     }
-    cmd.args(["cat", "--no-pager", unit]);
+    cmd.args(["cat", "--no-pager", "--", unit]);
 
     let label = if user_scope {
         format!("systemctl --user cat {unit}")
@@ -383,7 +411,7 @@ pub async fn inspect_systemd_unit_definition(
     })?;
 
     if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stderr = sanitize_display_text(&String::from_utf8_lossy(&out.stderr));
         return Err(SystemOpsError::CommandFailed(if stderr.is_empty() {
             format!("no unit definition files found for {unit}")
         } else {
@@ -391,6 +419,6 @@ pub async fn inspect_systemd_unit_definition(
         }));
     }
 
-    let raw = String::from_utf8_lossy(&out.stdout);
-    Ok(truncate_utf8_with_notice(raw.trim_end(), MAX_UNIT_DEFINITION_BYTES))
+    let raw = sanitize_multiline_text(String::from_utf8_lossy(&out.stdout).trim_end());
+    Ok(truncate_utf8_with_notice(&raw, MAX_UNIT_DEFINITION_BYTES))
 }

@@ -266,3 +266,31 @@ fn drm_output_resolution_never_hardcodes_dp6() {
         Some("eDP-1")
     );
 }
+
+#[test]
+fn read_bounded_project_json_and_pid_guard_reject_unsafe_inputs() {
+    use super::super::{is_process_alive, read_bounded_project_json};
+
+    assert!(!is_process_alive(0));
+    assert!(!is_process_alive(1));
+    assert!(!is_process_alive((i32::MAX as u32) + 1));
+    assert!(!is_process_alive(u32::MAX));
+
+    let dir = TempTestDir::new("niridesk-wp-bounded-json");
+    let valid = dir.path().join("project.json");
+    let body = r#"{"title":"Safe","type":"scene"}"#;
+    fs::write(&valid, body).unwrap();
+    let (meta, text) = read_bounded_project_json(&valid).expect("valid regular project.json");
+    assert!(meta.is_file());
+    assert_eq!(meta.len(), body.len() as u64);
+    assert_eq!(text, body);
+
+    let sym = dir.path().join("sym.json");
+    symlink(&valid, &sym).unwrap();
+    assert!(read_bounded_project_json(&sym).is_none());
+    assert!(read_bounded_project_json(dir.path()).is_none());
+
+    let big = dir.path().join("big.json");
+    fs::write(&big, vec![b' '; 2_000_001]).unwrap();
+    assert!(read_bounded_project_json(&big).is_none());
+}

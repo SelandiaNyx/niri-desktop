@@ -60,11 +60,28 @@ pub(super) fn clamp_finite_f32(value: f32, lo: f32, hi: f32, fallback: f32) -> f
     }
 }
 
-/// Trim whitespace, strip embedded NUL bytes, and truncate cleanly on a UTF-8 char boundary at
-/// `MAX_LABEL_INPUT_BYTES` so callers never pass unbounded lengths or NULs to C/Pango.
+/// Return `true` for Unicode invisible/format, BOM, and Bidi controls that can spoof visual order.
+pub(super) const fn is_bidi_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Trim whitespace, strip control characters and Unicode invisible/BOM/Bidi formatting controls,
+/// and truncate cleanly on a UTF-8 char boundary at `MAX_LABEL_INPUT_BYTES` so callers never pass
+/// unbounded lengths, NULs, or Bidi overrides to C/Pango.
 pub(super) fn sanitize_label_text(raw: &str) -> Cow<'_, str> {
     let trimmed = raw.trim();
-    if !trimmed.contains('\0') {
+    let needs_scrub = trimmed
+        .chars()
+        .any(|ch| ch.is_control() || is_bidi_format_char(ch));
+    if !needs_scrub {
         if trimmed.len() <= MAX_LABEL_INPUT_BYTES {
             return Cow::Borrowed(trimmed);
         }
@@ -76,7 +93,7 @@ pub(super) fn sanitize_label_text(raw: &str) -> Cow<'_, str> {
     }
     let mut out = String::with_capacity(trimmed.len().min(MAX_LABEL_INPUT_BYTES));
     for ch in trimmed.chars() {
-        if ch == '\0' {
+        if ch.is_control() || is_bidi_format_char(ch) {
             continue;
         }
         if out.len() + ch.len_utf8() > MAX_LABEL_INPUT_BYTES {

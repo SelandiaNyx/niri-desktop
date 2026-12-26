@@ -26,12 +26,17 @@ enum CurlProbeResult {
 async fn run_curl_head_probe(url: &str) -> (CurlProbeResult, Option<String>) {
     let parsed = match crate::http_client::validate_http_url_scheme(url, false) {
         Ok(u) => u,
-        Err(e) => return (CurlProbeResult::Unreachable, Some(e)),
+        Err(e) => return (CurlProbeResult::Unreachable, Some(crate::http_client::sanitize_single_line(&e, 256))),
     };
     let timeout = Duration::from_secs(MIRROR_PROBE_TIMEOUT_SECS);
     let client = match crate::http_client::build_http_client(false, timeout, Some(timeout)) {
         Ok(c) => c,
-        Err(e) => return (CurlProbeResult::Unreachable, Some(e.to_string())),
+        Err(e) => {
+            return (
+                CurlProbeResult::Unreachable,
+                Some(crate::http_client::sanitize_single_line(&e.to_string(), 256)),
+            );
+        }
     };
 
     let start = Instant::now();
@@ -41,7 +46,12 @@ async fn run_curl_head_probe(url: &str) -> (CurlProbeResult, Option<String>) {
         Ok(Err(e)) if e.is_timeout() => {
             return (CurlProbeResult::Timeout, Some("probe timeout".into()));
         }
-        Ok(Err(e)) => return (CurlProbeResult::Unreachable, Some(e.to_string())),
+        Ok(Err(e)) => {
+            return (
+                CurlProbeResult::Unreachable,
+                Some(crate::http_client::sanitize_single_line(&e.to_string(), 256)),
+            );
+        }
         Err(_) => return (CurlProbeResult::Timeout, Some("probe timeout".into())),
     };
 

@@ -12,7 +12,10 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use super::super::systemd_journal::sanitize_single_line_text;
 use super::optional_tools::OptionalToolInfo;
+
+const MAX_PACMAN_DB_ENTRIES: usize = 20_000;
 
 /// Metadata for a single package parsed from `/var/lib/pacman/local/<pkg>/desc`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,9 +67,13 @@ pub fn parse_pacman_desc_entry(
         }
         // Keep only the first line for scalar fields so stray lines never overwrite identity data.
         match current_section {
-            Some("%NAME%") if name.is_empty() => name = trimmed.to_string(),
-            Some("%VERSION%") if version.is_empty() => version = trimmed.to_string(),
-            Some("%DESC%") if description.is_empty() => description = trimmed.to_string(),
+            Some("%NAME%") if name.is_empty() => name = sanitize_single_line_text(trimmed, 128),
+            Some("%VERSION%") if version.is_empty() => {
+                version = sanitize_single_line_text(trimmed, 128);
+            }
+            Some("%DESC%") if description.is_empty() => {
+                description = sanitize_single_line_text(trimmed, 512);
+            }
             Some("%SIZE%") => {
                 if let Ok(sz) = trimmed.parse::<u64>() {
                     installed_size_bytes = sz;
@@ -105,13 +112,13 @@ pub(super) fn scan_installed_pacman_packages(
         return Vec::new();
     };
     let mut out = Vec::with_capacity(1400);
-    for item in entries.flatten() {
+    for item in entries.flatten().take(MAX_PACMAN_DB_ENTRIES) {
         if !item.file_type().is_ok_and(|ft| ft.is_dir()) {
             continue;
         }
         let desc_path = item.path().join("desc");
         if let Ok(raw) =
-            crate::fs_safe::read_string_bounded_strict(&desc_path, 256 * 1024, false)
+            crate::fs_safe::read_string_bounded_strict(&desc_path, 256 * 1024, true)
             && let Some(pkg) = parse_pacman_desc_entry(&raw, foreign, orphans)
         {
             out.push(pkg);

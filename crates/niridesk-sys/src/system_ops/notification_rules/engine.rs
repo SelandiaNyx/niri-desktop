@@ -13,6 +13,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::regex_vm::{CompiledPattern, validate_notification_regex};
+use super::sanitize::{
+    MAX_EVAL_TOTAL_STEPS, MAX_NOTIFICATION_RULE_NAME_CHARS, MAX_NOTIFICATION_RULES,
+    MAX_SILENCE_APP_NAME_CHARS, bounded_ascii_slug, fnv1a_hash_str,
+    sanitize_notification_rule_label, sanitize_swaync_rule_id,
+};
 use crate::db::{StateStore, state_root_dir};
 use crate::system_ops::{SystemOpsError, atomic_write_file, default_true_val};
 
@@ -92,8 +97,8 @@ impl Default for NotificationRuleEngine {
 
 impl NotificationRuleEngine {
     pub fn new(raw_rules: Vec<NotificationRule>) -> Self {
-        let mut rules = Vec::with_capacity(raw_rules.len());
-        for meta in raw_rules {
+        let mut rules = Vec::with_capacity(raw_rules.len().min(MAX_NOTIFICATION_RULES));
+        for meta in raw_rules.into_iter().take(MAX_NOTIFICATION_RULES) {
             let mut valid = true;
             let compile_opt = |opt: &Option<String>, ml: bool, valid_flag: &mut bool| {
                 opt.as_ref()
@@ -136,7 +141,7 @@ impl NotificationRuleEngine {
             .get("notification-visibility")
             .and_then(Value::as_object)
         {
-            for (rule_key, entry) in vis {
+            for (rule_key, entry) in vis.into_iter().take(MAX_NOTIFICATION_RULES) {
                 let Some(obj) = entry.as_object() else {
                     continue;
                 };
@@ -165,9 +170,19 @@ impl NotificationRuleEngine {
                         .map(ToOwned::to_owned)
                 };
 
+                let clean_id = sanitize_swaync_rule_id(rule_key);
+                let clean_name = sanitize_notification_rule_label(
+                    rule_key,
+                    MAX_NOTIFICATION_RULE_NAME_CHARS,
+                );
+                let name = if clean_name.is_empty() {
+                    clean_id.clone()
+                } else {
+                    clean_name
+                };
                 parsed.push(NotificationRule {
-                    id: rule_key.clone(),
-                    name: rule_key.clone(),
+                    id: clean_id,
+                    name,
                     enabled: state != "disabled",
                     app_name_regex: str_field("app-name"),
                     summary_regex: str_field("summary"),
@@ -209,6 +224,7 @@ impl NotificationRuleEngine {
                 let parsed: Vec<NotificationRule> = rows
                     .into_iter()
                     .filter_map(|j| serde_json::from_str(&j).ok())
+                    .take(MAX_NOTIFICATION_RULES)
                     .collect();
                 return Self::new(parsed);
             }
@@ -233,6 +249,11 @@ impl NotificationRuleEngine {
         json_path: Option<&Path>,
     ) -> Result<(), SystemOpsError> {
         let list = self.rules();
+        if list.len() > MAX_NOTIFICATION_RULES {
+            return Err(SystemOpsError::Validation(format!(
+                "notification rule count exceeds limit ({MAX_NOTIFICATION_RULES})"
+            )));
+        }
         if let Some(p) = json_path {
             let mut bytes = serde_json::to_vec_pretty(&list)?;
             bytes.push(b'\n');
@@ -256,38 +277,31 @@ impl NotificationRuleEngine {
             _ => "Normal",
         };
 
+        let mut total_eval_steps = 0_usize;
         for rule in &self.rules {
+            if total_eval_steps > MAX_EVAL_TOTAL_STEPS {
+                break;
+            }
             if !rule.meta.enabled || !rule.valid {
                 continue;
             }
-            if let Some(ref pat) = rule.app_name
-                && !pat.is_match_notempty(input.app_name)
-            {
-                continue;
-            }
-            if let Some(ref pat) = rule.summary
-                && !pat.is_match_notempty(input.summary)
-            {
-                continue;
-            }
-            if let Some(ref pat) = rule.body
-                && !pat.is_match_notempty(input.body)
-            {
-                continue;
-            }
-            if let Some(ref pat) = rule.category
-                && !pat.is_match_notempty(input.category)
-            {
-                continue;
-            }
-            if let Some(ref pat) = rule.desktop_entry
-                && !pat.is_match_notempty(input.desktop_entry)
-            {
-                continue;
-            }
-            if let Some(ref pat) = rule.urgency
-                && !pat.is_match_notempty(urgency_name)
-            {
+            let fields = [
+                (&rule.app_name, input.app_name),
+                (&rule.summary, input.summary),
+                (&rule.body, input.body),
+                (&rule.category, input.category),
+                (&rule.desktop_entry, input.desktop_entry),
+                (&rule.urgency, urgency_name),
+            ];
+            let matched = fields.iter().all(|(pat_opt, value)| match pat_opt {
+                Some(pat) => pat.is_match_notempty_budgeted(
+                    value,
+                    &mut total_eval_steps,
+                    MAX_EVAL_TOTAL_STEPS,
+                ),
+                None => true,
+            });
+            if !matched {
                 continue;
             }
 
@@ -344,35 +358,14 @@ pub fn escape_regex_literal(raw: &str) -> String {
     out
 }
 
-/// Build a deterministic, collision-resistant rule ID for silencing a specific `app_name`.
+/// Build a deterministic, bounded, collision-resistant rule ID for silencing `app_name`.
 pub fn silence_app_rule_id(app_name: &str) -> String {
     let trimmed = app_name.trim();
-    let mut slug = String::new();
-    let mut prev_dash = false;
-    let mut has_non_ascii = false;
-    for ch in trimmed.chars() {
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch.to_ascii_lowercase());
-            prev_dash = false;
-        } else {
-            if !ch.is_ascii() {
-                has_non_ascii = true;
-            }
-            if !prev_dash && !slug.is_empty() {
-                slug.push('-');
-                prev_dash = true;
-            }
-        }
-    }
-    let slug = slug.trim_matches('-');
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in trimmed.to_lowercase().as_bytes() {
-        h ^= u64::from(*b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
+    let (slug, needs_hash) = bounded_ascii_slug(trimmed);
+    let h = fnv1a_hash_str(&trimmed.to_lowercase());
     if slug.is_empty() {
         format!("silence-app-{h:08x}")
-    } else if has_non_ascii {
+    } else if needs_hash {
         format!("silence-app-{slug}-{:06x}", h & 0x00ff_ffff)
     } else {
         format!("silence-app-{slug}")
@@ -388,11 +381,27 @@ pub fn build_silence_app_rule(app_name: &str) -> Result<NotificationRule, System
             "cannot silence an empty application name".to_string(),
         ));
     }
+    if trimmed.contains('\0') {
+        return Err(SystemOpsError::Validation(
+            "application name must not contain NUL bytes".to_string(),
+        ));
+    }
+    if trimmed.chars().count() > MAX_SILENCE_APP_NAME_CHARS {
+        return Err(SystemOpsError::Validation(format!(
+            "application name exceeds {MAX_SILENCE_APP_NAME_CHARS} characters"
+        )));
+    }
+    let clean_name = sanitize_notification_rule_label(trimmed, MAX_NOTIFICATION_RULE_NAME_CHARS);
+    if clean_name.is_empty() {
+        return Err(SystemOpsError::Validation(
+            "application name contains no printable characters".to_string(),
+        ));
+    }
     let pat = format!("^(?i)(?:{})$", escape_regex_literal(trimmed));
     validate_notification_regex(&pat).map_err(SystemOpsError::Validation)?;
     Ok(NotificationRule {
         id: silence_app_rule_id(trimmed),
-        name: trimmed.to_string(),
+        name: clean_name,
         enabled: true,
         app_name_regex: Some(pat),
         summary_regex: None,
@@ -431,6 +440,11 @@ pub fn upsert_silence_app_rule(
             existing.name.clone_from(&candidate.name);
         }
         return Ok(existing.clone());
+    }
+    if rules.len() >= MAX_NOTIFICATION_RULES {
+        return Err(SystemOpsError::Validation(format!(
+            "notification rule count exceeds limit ({MAX_NOTIFICATION_RULES})"
+        )));
     }
     rules.push(candidate.clone());
     Ok(candidate)

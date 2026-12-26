@@ -8,8 +8,6 @@
 //! - **Fault-isolation & safety**: Rejects symlinks via `symlink_metadata`, enforces an `8 KiB`
 //!   read bound, and returns `None` cleanly when absent or malformed on manually deployed hosts.
 
-use std::fs::{self, File};
-use std::io::Read;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -18,7 +16,24 @@ use serde::{Deserialize, Serialize};
 pub const BOOTSTRAP_PROFILE_FILENAME: &str = "bootstrap-profile.json";
 
 /// Maximum accepted JSON file size to bound memory on unexpected inputs.
-const MAX_BOOTSTRAP_PROFILE_BYTES: u64 = 8 * 1024;
+const MAX_BOOTSTRAP_PROFILE_BYTES: usize = 8 * 1024;
+/// Maximum accepted tier slug byte length (longest canonical/legacy name is `"standard"`).
+const MAX_TIER_TOKEN_BYTES: usize = 16;
+/// Maximum accepted `recorded_at` timestamp string byte length.
+const MAX_RECORDED_AT_BYTES: usize = 64;
+
+/// Return `true` for the canonical 17 Unicode Bidi override/isolate and invisible format chars.
+fn is_bidi_or_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
 
 /// Strictly nested 3-tier Arch official-repository bootstrap suites (`lite ⊂ standard ⊂ full`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,13 +48,25 @@ pub enum BootstrapProfileTier {
 }
 
 impl BootstrapProfileTier {
-    /// Parse canonical 3-tier names or legacy 4-tier aliases cleanly.
+    /// Parse canonical 3-tier names or legacy 4-tier aliases cleanly without heap allocation.
     pub fn parse_or_legacy(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "lite" | "minimal" => Some(Self::Lite),
-            "standard" | "desktop" => Some(Self::Standard),
-            "full" | "gaming" | "creator" => Some(Self::Full),
-            _ => None,
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_TIER_TOKEN_BYTES {
+            return None;
+        }
+        if trimmed.eq_ignore_ascii_case("lite") || trimmed.eq_ignore_ascii_case("minimal") {
+            Some(Self::Lite)
+        } else if trimmed.eq_ignore_ascii_case("standard")
+            || trimmed.eq_ignore_ascii_case("desktop")
+        {
+            Some(Self::Standard)
+        } else if trimmed.eq_ignore_ascii_case("full")
+            || trimmed.eq_ignore_ascii_case("gaming")
+            || trimmed.eq_ignore_ascii_case("creator")
+        {
+            Some(Self::Full)
+        } else {
+            None
         }
     }
 
@@ -86,28 +113,23 @@ struct RawBootstrapProfileRecord {
 }
 
 /// Safely load `<state_dir>/bootstrap-profile.json`, returning `None` if absent, symlinked,
-/// oversized, or malformed.
+/// non-regular, oversized, or malformed (single `O_NONBLOCK | O_NOFOLLOW` open + fd `fstat`).
 pub fn load_bootstrap_profile(state_dir: &Path) -> Option<BootstrapProfileRecord> {
     let path = state_dir.join(BOOTSTRAP_PROFILE_FILENAME);
-    let meta = fs::symlink_metadata(&path).ok()?;
-    if !meta.file_type().is_file() || meta.len() > MAX_BOOTSTRAP_PROFILE_BYTES {
-        return None;
-    }
-    let mut file = File::open(&path).ok()?;
-    let mut buf = String::new();
-    file.by_ref()
-        .take(MAX_BOOTSTRAP_PROFILE_BYTES + 1)
-        .read_to_string(&mut buf)
+    let buf = crate::fs_safe::read_string_bounded_strict(&path, MAX_BOOTSTRAP_PROFILE_BYTES, true)
         .ok()?;
-    if buf.len() as u64 > MAX_BOOTSTRAP_PROFILE_BYTES {
-        return None;
-    }
     let raw: RawBootstrapProfileRecord = serde_json::from_str(&buf).ok()?;
     let profile = BootstrapProfileTier::parse_or_legacy(&raw.profile)?;
     let recorded_at = raw
         .recorded_at
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= MAX_RECORDED_AT_BYTES
+                && !s
+                    .chars()
+                    .any(|c| c.is_control() || is_bidi_or_format_char(c))
+        });
     Some(BootstrapProfileRecord {
         profile,
         recorded_at,
@@ -117,6 +139,7 @@ pub fn load_bootstrap_profile(state_dir: &Path) -> Option<BootstrapProfileRecord
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::os::unix::fs::symlink;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -193,6 +216,32 @@ mod tests {
         fs::write(&file, r#"{"profile":"lite"}"#).expect("write target");
         symlink(&file, link_dir.join(BOOTSTRAP_PROFILE_FILENAME)).expect("create symlink");
         assert_eq!(load_bootstrap_profile(&link_dir), None);
+
+        // Oversized file and hostile/oversized `recorded_at` bounds.
+        fs::write(&file, vec![b' '; MAX_BOOTSTRAP_PROFILE_BYTES + 1]).expect("write oversized");
+        assert_eq!(load_bootstrap_profile(&dir), None);
+
+        fs::write(
+            &file,
+            r#"{"profile":"lite","recorded_at":"2026-12-23\u202E10:00:00Z"}"#,
+        )
+        .expect("write bidi timestamp");
+        let rec_bidi = load_bootstrap_profile(&dir).expect("load bidi timestamp");
+        assert_eq!(rec_bidi.recorded_at, None);
+
+        let long_ts = "9".repeat(MAX_RECORDED_AT_BYTES + 1);
+        fs::write(
+            &file,
+            format!(r#"{{"profile":"lite","recorded_at":"{long_ts}"}}"#),
+        )
+        .expect("write long timestamp");
+        let rec_long = load_bootstrap_profile(&dir).expect("load long timestamp");
+        assert_eq!(rec_long.recorded_at, None);
+
+        assert_eq!(
+            BootstrapProfileTier::parse_or_legacy(&"a".repeat(128)),
+            None
+        );
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&link_dir);

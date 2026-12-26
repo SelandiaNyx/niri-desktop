@@ -375,3 +375,34 @@ fn cyclic_ppid_graphs_never_loop_or_drop_members_and_protected_group_ops_fail_cl
     assert!(apply_cpu_affinity_to_group(&[1, self_pid], &[0]).is_err());
     assert!(apply_cpu_affinity_to_group(&[999_999], &[]).is_err());
 }
+
+#[test]
+fn cgroup_parser_rejects_traversal_bidi_controls_and_malformed_root_pid() {
+    let oversized = format!("/{}", "a".repeat(4097));
+    for bad in [
+        "user.slice/app-evil-123.scope",
+        "/user.slice/../../app-evil-123.scope",
+        "/user.slice/./app-evil-123.scope",
+        "/user.slice/app-\u{202E}evil-123.scope",
+        "/user.slice/app-evil\x07-123.scope",
+        "/lxc.payload.../../escape",
+        "/lxc.payload.-bad",
+        "/lxc.payload.foo bar",
+        oversized.as_str(),
+    ] {
+        assert_eq!(
+            extract_cgroup_grouping_unit(bad),
+            None,
+            "must reject {bad:?}"
+        );
+    }
+
+    assert_eq!(
+        extract_cgroup_grouping_unit("/app.slice/run-p+100-i1.scope"),
+        Some(CgroupGroupUnit::AppScope {
+            unit: "run-p+100-i1.scope".into(),
+            root_pid: None,
+            is_distinct_game_scope: false,
+        })
+    );
+}

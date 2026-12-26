@@ -90,5 +90,5 @@ pub(super) fn command_in_path(bin: &str) -> bool {
 pub(super) fn current_unix_usec() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_micros() as u64)
+        .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
 }

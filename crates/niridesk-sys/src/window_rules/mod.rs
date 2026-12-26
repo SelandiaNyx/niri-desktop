@@ -37,3 +37,4 @@ pub use validation::{
     MIN_WINDOW_RULE_COLUMN_PROPORTION, MIN_WINDOW_RULE_OPACITY, escape_kdl_string,
     validate_custom_window_rule, validate_window_rule_regex,
 };
+pub(crate) use validation::is_bidi_format_char;

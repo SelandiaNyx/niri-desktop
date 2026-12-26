@@ -105,6 +105,7 @@ pub fn probe_block_devices_sysfs_in(
         return Vec::new();
     };
     let mut names: Vec<String> = entries
+        .take(4096)
         .flatten()
         .filter_map(|e| e.file_name().to_str().map(ToOwned::to_owned))
         .filter(|n| is_physical_block_device_name(n))

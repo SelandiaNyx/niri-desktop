@@ -26,6 +26,7 @@ pub use kdl_parse::parse_custom_keybinds_from_local_kdl;
 pub(super) use kdl_parse::find_marker_line_span;
 pub use kdl_upsert::{load_custom_keybinds, upsert_custom_keybinds_in_local_kdl};
 pub use validate::{split_command_args, validate_custom_keybind_chord};
+pub(super) use validate::is_bidi_format_char;
 
 /// Beginning delimiter for Studio-managed custom Niri keybinds inside `conf/custom-binds.kdl`
 /// (and legacy `conf/local.kdl` blocks prior to migration).

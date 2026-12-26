@@ -12,6 +12,28 @@ use serde::{Deserialize, Serialize};
 
 use crate::system_ops::SystemOpsError;
 
+/// Canonical 17 Unicode Bidi override/isolate marks and invisible zero-width format characters.
+pub(super) fn is_bidi_or_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Strip ASCII/Unicode control chars and the canonical 17 Unicode Bidi/format chars, then trim.
+pub(super) fn sanitize_terminal_text(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| !c.is_control() && !is_bidi_or_format_char(c))
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 pub(super) const MAX_CONFIG_FILE_BYTES: usize = 256 * 1024;
 pub(super) const TERMINAL_STUDIO_STATE_FILE: &str = "terminal-studio.json";
 pub(super) const COMPONENTS_STATE_FILE: &str = "components.json";
@@ -230,9 +252,12 @@ impl TerminalStudioPrefs {
                 "terminal font family exceeds 160 bytes".into(),
             ));
         }
-        if font.chars().any(char::is_control) {
+        if font
+            .chars()
+            .any(|c| c.is_control() || is_bidi_or_format_char(c))
+        {
             return Err(SystemOpsError::Validation(
-                "terminal font family contains forbidden control characters".into(),
+                "terminal font family contains forbidden control or Bidi characters".into(),
             ));
         }
         let font_size = if self.font_size_pt.is_finite() {

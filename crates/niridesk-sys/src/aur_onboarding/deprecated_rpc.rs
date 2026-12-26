@@ -44,22 +44,20 @@ async fn run_aur_curl_get(url: &str) -> Result<String, SystemOpsError> {
         .map_err(|e| SystemOpsError::CommandFailed(format!("AUR HTTPS request failed: {e}")))?;
 
     if !resp.status().is_success() {
-        return Err(SystemOpsError::CommandFailed(format!(
-            "AUR RPC returned HTTP {}",
-            resp.status().as_u16()
-        )));
+        return Err(SystemOpsError::CommandFailed(format!("AUR RPC returned HTTP {}", resp.status().as_u16())));
     }
-
+    if resp.content_length().is_some_and(|n| n > MAX_AUR_RESPONSE_BYTES as u64) {
+        return Err(SystemOpsError::Validation("AUR RPC response exceeded 4 MiB safety limit".into()));
+    }
+    let deadline = tokio::time::Instant::now() + AUR_SUBPROCESS_GUARD_TIMEOUT;
     let mut buf = Vec::new();
-    while let Some(chunk) = tokio::time::timeout(AUR_SUBPROCESS_GUARD_TIMEOUT, resp.chunk())
+    while let Some(chunk) = tokio::time::timeout_at(deadline, resp.chunk())
         .await
         .map_err(|_| SystemOpsError::CommandFailed("AUR response stream timed out".into()))?
         .map_err(|e| SystemOpsError::CommandFailed(format!("AUR response read failed: {e}")))?
     {
         if buf.len().saturating_add(chunk.len()) > MAX_AUR_RESPONSE_BYTES {
-            return Err(SystemOpsError::Validation(
-                "AUR RPC response exceeded 4 MiB safety limit".into(),
-            ));
+            return Err(SystemOpsError::Validation("AUR RPC response exceeded 4 MiB safety limit".into()));
         }
         buf.extend_from_slice(&chunk);
     }
@@ -97,7 +95,9 @@ fn load_local_descriptions_and_names(local_db: &Path) -> (HashMap<String, String
             }
             match section {
                 Some("%NAME%") if name.is_empty() => name = trimmed.to_string(),
-                Some("%DESC%") if desc.is_empty() => desc = trimmed.to_string(),
+                Some("%DESC%") if desc.is_empty() => {
+                    desc = crate::http_client::sanitize_single_line(trimmed, 512);
+                }
                 _ => {}
             }
         }
@@ -190,7 +190,7 @@ pub async fn audit_foreign_packages_and_replacements() -> DeprecatedPackagesAudi
         // `pacman -Qm` exits 1 with empty stdout when zero foreign packages are installed.
         Ok(out) if out.status.code() == Some(1) && out.stdout.is_empty() => Vec::new(),
         Ok(out) => {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let err = crate::http_client::sanitize_single_line(&String::from_utf8_lossy(&out.stderr), 256);
             return empty_report(if err.is_empty() {
                 "pacman -Qm exited with an error".to_string()
             } else {

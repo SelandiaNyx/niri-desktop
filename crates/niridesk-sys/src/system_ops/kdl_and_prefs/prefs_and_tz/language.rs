@@ -83,9 +83,20 @@ impl LanguageConfigFile {
         } else {
             String::new()
         };
+        let raw_locale = self.session_locale.trim();
+        let session_locale = if raw_locale.len() <= 64
+            && !raw_locale.starts_with('-')
+            && raw_locale
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '@'))
+        {
+            raw_locale.to_string()
+        } else {
+            String::new()
+        };
         let clean = Self {
             ui_language: normalized.to_string(),
-            session_locale: self.session_locale.clone(),
+            session_locale,
             clock_sync_system_tz: self.clock_sync_system_tz || valid_tz.is_empty(),
             clock_timezone: valid_tz,
         };

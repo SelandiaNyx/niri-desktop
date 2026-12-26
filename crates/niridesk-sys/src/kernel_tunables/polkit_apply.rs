@@ -18,9 +18,11 @@ use crate::system_ops::{
 // for temporary backups.
 pub(super) const THP_APPLY_PKEXEC_SCRIPT: &str = "\
 umask 077; \
+orig=\"\"; \
+cleanup() { if [ -n \"$orig\" ]; then rm -f -- \"$orig\"; fi; }; \
+trap cleanup EXIT; \
 if [ -L \"$2\" ]; then echo \"refusing symlink target: $2\" >&2; exit 1; fi; \
-orig=\"\"; if [ -f \"$2\" ]; then orig=$(mktemp); cp -p \"$2\" \"$orig\"; fi; \
-cleanup() { rm -f \"$orig\"; }; trap cleanup EXIT; \
+if [ -f \"$2\" ]; then orig=$(mktemp); cp -p \"$2\" \"$orig\"; fi; \
 install -Dm0644 \"$1\" \"$2\"; \
 if ! systemd-tmpfiles --create \"$2\"; then \
   if [ -n \"$orig\" ]; then install -Dm0644 \"$orig\" \"$2\"; else rm -f \"$2\"; fi; \
@@ -28,9 +30,11 @@ if ! systemd-tmpfiles --create \"$2\"; then \
 fi";
 pub(super) const SYSCTL_APPLY_PKEXEC_SCRIPT: &str = "\
 umask 077; \
+orig=\"\"; \
+cleanup() { if [ -n \"$orig\" ]; then rm -f -- \"$orig\"; fi; }; \
+trap cleanup EXIT; \
 if [ -L \"$2\" ]; then echo \"refusing symlink target: $2\" >&2; exit 1; fi; \
-orig=\"\"; if [ -f \"$2\" ]; then orig=$(mktemp); cp -p \"$2\" \"$orig\"; fi; \
-cleanup() { rm -f \"$orig\"; }; trap cleanup EXIT; \
+if [ -f \"$2\" ]; then orig=$(mktemp); cp -p \"$2\" \"$orig\"; fi; \
 install -Dm0644 \"$1\" \"$2\"; \
 if ! sysctl --load=\"$2\"; then \
   if [ -n \"$orig\" ]; then install -Dm0644 \"$orig\" \"$2\"; else rm -f \"$2\"; fi; \
@@ -75,7 +79,7 @@ pub fn build_pacman_polkit_args(staged_path: &Path) -> Result<Vec<String>, Syste
 }
 
 fn backup_existing_etc_file_if_readable(target: &Path, spec_id: &str) -> Result<(), SystemOpsError> {
-    if let Ok(bytes) = crate::fs_safe::read_bytes_bounded_strict(target, 512 * 1024, false) {
+    if let Ok(bytes) = crate::fs_safe::read_bytes_bounded_strict(target, 512 * 1024, true) {
         let backups_root = state_root_dir().join("config-backups");
         let _ = create_config_backup_bytes(&backups_root, spec_id, &bytes)?;
     }
@@ -126,7 +130,7 @@ pub async fn apply_pacman_options_via_polkit(
         return Err(SystemOpsError::CommandFailed("install is unavailable".into()));
     }
     let pacman_path = Path::new(PACMAN_CONF_PATH);
-    let existing = crate::fs_safe::read_string_bounded_strict(pacman_path, 512 * 1024, false)?;
+    let existing = crate::fs_safe::read_string_bounded_strict(pacman_path, 512 * 1024, true)?;
     let patched = patch_pacman_conf_options(&existing, parallel_downloads, color);
     validate_ini_or_conf_text(&patched)?;
 

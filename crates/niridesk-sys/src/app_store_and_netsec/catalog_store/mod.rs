@@ -31,6 +31,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 const PACMAN_LOCAL_DB_DIR: &str = "/var/lib/pacman/local";
+const MAX_PACMAN_LOCAL_DB_ENTRIES: usize = 32_768;
 
 /// Category taxonomy for the curated everyday Arch Linux graphical software store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -177,7 +178,7 @@ pub fn probe_installed_package_names_in(local_db_root: &Path) -> HashSet<String>
         return HashSet::new();
     };
     let mut installed = HashSet::with_capacity(1400);
-    for entry in entries.flatten() {
+    for entry in entries.flatten().take(MAX_PACMAN_LOCAL_DB_ENTRIES) {
         if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
             continue;
         }

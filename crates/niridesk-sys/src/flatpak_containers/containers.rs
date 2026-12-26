@@ -14,8 +14,12 @@ use crate::system_ops::{SystemOpsError, command_in_path};
 
 use super::common::{
     CONTAINER_CTRL_TIMEOUT, LOGS_TIMEOUT, MAX_CONTAINER_LOG_BYTES, MAX_CONTAINER_LOG_TAIL_LINES,
-    PROBE_TIMEOUT, run_cmd_captured, sanitize_terminal_text, validate_container_id_or_name,
+    PROBE_TIMEOUT, run_cmd_captured, sanitize_single_line, sanitize_terminal_text,
+    validate_container_id_or_name,
 };
+
+const MAX_CONTAINER_LIST_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CONTAINERS: usize = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ContainerRuntime {
@@ -175,23 +179,20 @@ fn value_to_live_container(
 ) -> Option<LiveContainerInfo> {
     let obj = val.as_object()?;
     let id = json_str_field(obj, &["ID", "Id", "id"]);
-    if id.is_empty() {
+    if validate_container_id_or_name(&id).is_err() {
         return None;
     }
-    let mut name = json_str_field(obj, &["Names", "Name", "names", "name"]);
-    if name.is_empty() {
-        name = id.chars().take(12).collect();
-    }
-    // Validate at least one identifier (name or id) so invalid/corrupted outputs don't inject bad CLI args.
-    let ident_ok = validate_container_id_or_name(&id).is_ok()
-        || validate_container_id_or_name(&name).is_ok();
-    if !ident_ok {
-        return None;
-    }
+    let raw_name = json_str_field(obj, &["Names", "Name", "names", "name"]);
+    let name = if raw_name.is_empty() || validate_container_id_or_name(&raw_name).is_err() {
+        let clean = sanitize_single_line(&raw_name, 128);
+        if clean.is_empty() { id.chars().take(12).collect() } else { clean }
+    } else {
+        raw_name
+    };
 
-    let image = json_str_field(obj, &["Image", "image"]);
-    let state_raw = json_str_field(obj, &["State", "state"]);
-    let mut status = json_str_field(obj, &["Status", "status"]);
+    let image = sanitize_single_line(&json_str_field(obj, &["Image", "image"]), 256);
+    let state_raw = sanitize_single_line(&json_str_field(obj, &["State", "state"]), 64);
+    let mut status = sanitize_single_line(&json_str_field(obj, &["Status", "status"]), 128);
     if status.is_empty() {
         status = state_raw.clone();
     }
@@ -206,10 +207,13 @@ fn value_to_live_container(
     } else {
         ContainerState::from_raw(&state_raw)
     };
-    let ports = match runtime {
+    let ports_raw = match runtime {
         ContainerRuntime::Docker => json_str_field(obj, &["Ports", "ports"]),
-        ContainerRuntime::Podman => format_podman_ports_value(obj.get("Ports").or_else(|| obj.get("ports"))),
+        ContainerRuntime::Podman => {
+            format_podman_ports_value(obj.get("Ports").or_else(|| obj.get("ports")))
+        }
     };
+    let ports = sanitize_single_line(&ports_raw, 256);
 
     Some(LiveContainerInfo {
         runtime,
@@ -225,8 +229,16 @@ fn value_to_live_container(
 
 /// Parse NDJSON lines produced by `docker ps -a --format '{{json .}}'`.
 pub fn parse_docker_ps_json_lines(raw: &str) -> Result<Vec<LiveContainerInfo>, SystemOpsError> {
+    if raw.len() > MAX_CONTAINER_LIST_BYTES {
+        return Err(SystemOpsError::Validation(
+            "docker ps output exceeds maximum allowed size".into(),
+        ));
+    }
     let mut out = Vec::new();
     for line in raw.lines() {
+        if out.len() >= MAX_CONTAINERS {
+            break;
+        }
         let t = line.trim();
         if t.is_empty() {
             continue;
@@ -241,6 +253,11 @@ pub fn parse_docker_ps_json_lines(raw: &str) -> Result<Vec<LiveContainerInfo>, S
 
 /// Parse JSON array (or fallback NDJSON) produced by `podman ps -a --format json`.
 pub fn parse_podman_ps_json(raw: &str) -> Result<Vec<LiveContainerInfo>, SystemOpsError> {
+    if raw.len() > MAX_CONTAINER_LIST_BYTES {
+        return Err(SystemOpsError::Validation(
+            "podman ps output exceeds maximum allowed size".into(),
+        ));
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "null" || trimmed == "[]" {
         return Ok(Vec::new());
@@ -249,11 +266,15 @@ pub fn parse_podman_ps_json(raw: &str) -> Result<Vec<LiveContainerInfo>, SystemO
         let arr: Vec<serde_json::Value> = serde_json::from_str(trimmed)?;
         return Ok(arr
             .iter()
+            .take(MAX_CONTAINERS)
             .filter_map(|v| value_to_live_container(ContainerRuntime::Podman, v))
             .collect());
     }
     let mut out = Vec::new();
     for line in trimmed.lines() {
+        if out.len() >= MAX_CONTAINERS {
+            break;
+        }
         let t = line.trim();
         if t.is_empty() {
             continue;

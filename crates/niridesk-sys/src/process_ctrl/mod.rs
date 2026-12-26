@@ -21,6 +21,9 @@ pub use proc_inspect::{
     ProcStatusFields, ProcessDetailInfo, inspect_process_detail, parse_proc_cgroup_path,
     parse_proc_stat_nice, parse_proc_status_fields,
 };
+pub(crate) use proc_inspect::{
+    is_bidi_format_char, sanitize_display_text, sanitize_multiline_text,
+};
 
 #[cfg(test)]
 mod tests;

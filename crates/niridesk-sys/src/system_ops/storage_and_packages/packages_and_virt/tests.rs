@@ -213,3 +213,18 @@ fn reports_serde_defaults_remain_backward_compatible() {
     let sec_round = serde_json::to_string(&sec).expect("serialize");
     assert_eq!(serde_json::from_str::<RemoteSecurityReport>(&sec_round).expect("deser"), sec);
 }
+
+#[test]
+fn pacman_desc_sanitizes_bidi_and_validate_caps_counts_and_lengths() {
+    let bidi = "\u{202E}\u{200B}\u{061C}\u{FEFF}";
+    let raw = format!("%NAME%\nyazi{bidi}\n\n%VERSION%\n1.0{bidi}\n\n%DESC%\nfast{bidi}\x07 tool\n");
+    let pkg = parse_pacman_desc_entry(&raw, &HashSet::new(), &HashSet::new()).expect("valid");
+    assert_eq!(pkg.name, "yazi");
+    assert_eq!(pkg.version, "1.0");
+    assert_eq!(pkg.description, "fast tool");
+
+    let long_pkg = "a".repeat(129);
+    assert!(validate_arch_package_list(&[long_pkg.as_str()]).is_err());
+    let too_many: Vec<&str> = vec!["yazi"; 257];
+    assert!(validate_arch_package_list(&too_many).is_err());
+}

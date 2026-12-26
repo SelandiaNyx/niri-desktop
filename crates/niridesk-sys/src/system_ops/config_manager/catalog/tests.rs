@@ -42,6 +42,14 @@ fn catalog_rejects_escaped_etc_subdir_symlink_and_escaped_xe_psr_symlink() {
     assert!(!cat.iter().any(|e| e.id == "etc.xe_psr"));
     assert!(!cat.iter().any(|e| e.id == "etc.sysctl.99-escaped.conf"));
 
+    // A symlinked drop-in dir pointing into a sensitive subdir inside `etc_dir` must also be skipped.
+    let sens_dir = etc_dir.join("sudoers.d");
+    fs::create_dir_all(&sens_dir).unwrap();
+    fs::write(sens_dir.join("99-rule.conf"), "k = 1\n").unwrap();
+    std::os::unix::fs::symlink(&sens_dir, etc_dir.join("tmpfiles.d")).unwrap();
+    let cat2 = mgr.catalog();
+    assert!(!cat2.iter().any(|e| e.id == "etc.tmpfiles.99-rule.conf"));
+
     let _ = fs::remove_dir_all(&tmp);
 }
 

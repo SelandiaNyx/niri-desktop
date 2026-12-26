@@ -405,3 +405,18 @@ fn read_first_nonempty_skips_oversized_non_proc_file_and_falls_back() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn identity_parsers_and_hostname_sanitize_bidi_and_controls() {
+    let bidi_all = "\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}";
+    assert_eq!(
+        parse_os_release_pretty_name(&format!("PRETTY_NAME=\"Arch\t{bidi_all}Linux\x07\"\n")),
+        "Arch Linux"
+    );
+    assert_eq!(
+        parse_locale_conf(&format!("LANG=\"en_US{bidi_all}.UTF-8\x1b\"\n")),
+        "en_US.UTF-8"
+    );
+    assert!(validate_rfc1123_hostname("node01\n").is_err());
+    assert!(validate_rfc1123_hostname("node\u{202E}01").is_err());
+}

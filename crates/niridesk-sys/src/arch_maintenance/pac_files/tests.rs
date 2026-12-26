@@ -205,5 +205,28 @@ fn enforces_protected_etc_guards_symlink_script_refusal_and_size_bounds() {
         .unwrap();
     assert!(polkit_entry.is_sensitive_auth);
 
+    // Trailing slash must be rejected by `validate_etc_pac_path`.
+    assert!(validate_etc_pac_path(&etc_dir, &etc_dir.join("ok.conf.pacnew/"), None).is_err());
+
+    // Script preserves parent directory names containing a trailing newline (no `$(...)` strip bug).
+    let nl_dir = etc_dir.join("dir_nl\n");
+    fs::create_dir_all(&nl_dir).unwrap();
+    let nl_src = nl_dir.join("item.conf.pacnew");
+    let nl_dst = nl_dir.join("item.conf");
+    fs::write(&nl_src, "updated=1\n").unwrap();
+    fs::write(&nl_dst, "old=1\n").unwrap();
+    let nl_status = Command::new("/usr/bin/sh")
+        .args([
+            "-euc",
+            APPLY_PACNEW_PKEXEC_SCRIPT,
+            "niridesk-pacnew-apply",
+            &nl_src.to_string_lossy(),
+            &nl_dst.to_string_lossy(),
+        ])
+        .status()
+        .unwrap();
+    assert!(nl_status.success(), "script must handle parent dir ending with newline");
+    assert_eq!(fs::read_to_string(&nl_dst).unwrap(), "updated=1\n");
+
     let _ = fs::remove_dir_all(&tmp);
 }

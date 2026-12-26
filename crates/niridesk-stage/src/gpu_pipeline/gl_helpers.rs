@@ -172,7 +172,8 @@ unsafe fn compile_shader(stage: GLenum, src: &str, label: &str) -> Result<GLuint
         if ok != GLint::from(GL_TRUE) {
             let mut log_len: GLint = 0;
             glGetShaderiv(shader, GL_INFO_LOG_LENGTH, &mut log_len);
-            let mut buf = vec![0u8; log_len.max(1) as usize];
+            let alloc_len = usize::try_from(log_len.max(1)).unwrap_or(1).min(16 * 1024);
+            let mut buf = vec![0u8; alloc_len];
             let mut out_len: GLint = 0;
             glGetShaderInfoLog(
                 shader,
@@ -181,7 +182,8 @@ unsafe fn compile_shader(stage: GLenum, src: &str, label: &str) -> Result<GLuint
                 buf.as_mut_ptr().cast(),
             );
             glDeleteShader(shader);
-            let msg = String::from_utf8_lossy(&buf[..out_len.max(0) as usize]);
+            let slice_len = usize::try_from(out_len.max(0)).unwrap_or(0).min(buf.len());
+            let msg = String::from_utf8_lossy(&buf[..slice_len]);
             return Err(format!("shader '{label}' compile failed: {msg}"));
         }
         Ok(shader)
@@ -225,7 +227,8 @@ pub(super) unsafe fn link_program(
         if ok != GLint::from(GL_TRUE) {
             let mut log_len: GLint = 0;
             glGetProgramiv(prog, GL_INFO_LOG_LENGTH, &mut log_len);
-            let mut buf = vec![0u8; log_len.max(1) as usize];
+            let alloc_len = usize::try_from(log_len.max(1)).unwrap_or(1).min(16 * 1024);
+            let mut buf = vec![0u8; alloc_len];
             let mut out_len: GLint = 0;
             glGetProgramInfoLog(
                 prog,
@@ -234,7 +237,8 @@ pub(super) unsafe fn link_program(
                 buf.as_mut_ptr().cast(),
             );
             glDeleteProgram(prog);
-            let msg = String::from_utf8_lossy(&buf[..out_len.max(0) as usize]);
+            let slice_len = usize::try_from(out_len.max(0)).unwrap_or(0).min(buf.len());
+            let msg = String::from_utf8_lossy(&buf[..slice_len]);
             return Err(format!("program '{label}' link failed: {msg}"));
         }
         Ok(prog)

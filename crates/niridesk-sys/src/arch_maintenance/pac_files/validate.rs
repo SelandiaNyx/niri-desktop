@@ -133,6 +133,11 @@ pub fn validate_etc_pac_path(
             "path contains NUL byte".into(),
         ));
     }
+    if pac_path.as_os_str().as_encoded_bytes().ends_with(b"/") {
+        return Err(SystemOpsError::Validation(
+            "pacnew/pacsave path must not end with '/'".into(),
+        ));
+    }
     if !pac_path.starts_with(etc_root) {
         return Err(SystemOpsError::PermissionDenied(format!(
             "refusing access outside {}: {}",

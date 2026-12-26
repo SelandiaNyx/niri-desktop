@@ -211,11 +211,50 @@ fn ready_preset_and_full_state_work_in_isolated_temp_dirs() {
 
 #[test]
 fn validation_rejects_control_chars_and_invalid_tokens() {
+    let bidi_all = "\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}";
     assert!(render_fcitx5_profile_ims("", &["bad\nim".into()], "us").is_err());
+    assert!(render_fcitx5_profile_ims("", &["../rime".into()], "us").is_err());
+    assert!(render_fcitx5_profile_ims("", &["-flag".into()], "us").is_err());
     assert!(render_fcitx5_profile_ims("", &["pinyin".into()], "us;bad").is_err());
-    let bad_ui = Fcitx5UiConfig {
-        theme: "evil\nKey=Val".into(),
+    for bad_theme in ["evil\nKey=Val", "../etc", "-flag", "a=b", "[Sec]", "a;b"] {
+        let bad_ui = Fcitx5UiConfig {
+            theme: bad_theme.into(),
+            ..Default::default()
+        };
+        assert!(render_fcitx5_ui_config("", &bad_ui).is_err(), "theme={bad_theme:?}");
+    }
+    for ch in bidi_all.chars() {
+        let bad_ui = Fcitx5UiConfig {
+            theme: format!("ok{ch}"),
+            ..Default::default()
+        };
+        assert!(render_fcitx5_ui_config("", &bad_ui).is_err(), "bidi U+{:04X}", ch as u32);
+        let bad_core = Fcitx5CoreConfig {
+            trigger_keys: vec![format!("Control+space{ch}")],
+            ..Default::default()
+        };
+        assert!(render_fcitx5_core_config("", &bad_core).is_err(), "bidi U+{:04X}", ch as u32);
+    }
+    let bad_core = Fcitx5CoreConfig {
+        trigger_keys: vec!["Control=space".into()],
         ..Default::default()
     };
-    assert!(render_fcitx5_ui_config("", &bad_ui).is_err());
+    assert!(render_fcitx5_core_config("", &bad_core).is_err());
+
+    let poisoned_profile = "[Groups/0]\nName=默认\r\u{202E}\x07\n[Groups/1]\nName=Work\r\x00\n";
+    let cleaned = render_fcitx5_profile_ims(poisoned_profile, &["pinyin".into()], "us").unwrap();
+    assert!(cleaned.contains("Name=默认\n"));
+    assert!(!cleaned.contains('\r') && !cleaned.contains('\0') && !cleaned.contains('\u{202E}'));
+
+    let ui_other_sec = "Font=OldTop\n\n[Custom]\nFont=KeepSectionFont\n";
+    let ui_empty_font = Fcitx5UiConfig {
+        font: String::new(),
+        ..Default::default()
+    };
+    let ui_out = render_fcitx5_ui_config(ui_other_sec, &ui_empty_font).unwrap();
+    assert!(!ui_out.contains("Font=OldTop"));
+    assert!(ui_out.contains("[Custom]\nFont=KeepSectionFont"));
+
+    let p_cfg = parse_fcitx5_pinyin_config(None, Some("Backend=Google\u{202E}\x1b\n"), true);
+    assert_eq!(p_cfg.cloud_backend, "Google");
 }

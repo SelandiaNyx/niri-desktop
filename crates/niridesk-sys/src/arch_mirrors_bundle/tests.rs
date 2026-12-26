@@ -607,3 +607,158 @@ Server = https://mirror.hetzner.de/archlinux/$repo/os/$arch
         );
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn mirror_url_headers_env_and_tar_paths_reject_bidi_ssrf_and_signed_ports() {
+        for bad_url in [
+            "https://mirrors.example.org/arch\u{202E}linux/$repo/os/$arch",
+            "https://mirrors.example.org/$repo/os/$arch?x=1",
+            "https://169.254.169.254/$repo/os/$arch",
+            "https://2852039166/$repo/os/$arch",
+            "https://0xa9fea9fe/$repo/os/$arch",
+            "https://[::ffff:169.254.169.254]/$repo/os/$arch",
+            "https://metadata.google.internal/$repo/os/$arch",
+            "https://mirrors.example.org:+443/$repo/os/$arch",
+        ] {
+            assert!(
+                validate_mirror_url(bad_url).is_err(),
+                "expected validate_mirror_url to reject {bad_url:?}"
+            );
+        }
+
+        let doc = ArchMirrorlistDocument::default();
+        let entries = vec![ArchMirrorEntry {
+            id: 0,
+            url: "https://mirrors.example.org/archlinux/$repo/os/$arch".into(),
+            enabled: true,
+            region_header: Some("China\u{202E}\t\x1bRegion".into()),
+            comment_header: Some("Fast\u{200B}\x07\tMirror".into()),
+            rtt_ms: None,
+            probe_status: MirrorProbeStatus::Untested,
+            probe_detail: None,
+        }];
+        let rendered = render_mirrorlist(&doc, &entries).unwrap();
+        assert!(rendered.contains("## China Region\n"));
+        assert!(rendered.contains("# Fast Mirror\n"));
+        assert!(!rendered.chars().any(crate::http_client::is_bidi_format_char));
+
+        assert!(validate_env_value("ok\u{202E}val").is_err());
+        assert!(validate_env_value("ok\u{200B}val").is_err());
+        assert!(normalize_bundle_entry_path("niri/\u{202E}config.kdl", false).is_err());
+        assert!(
+            validate_tar_entry_specs(
+                "niridesk-bundle.json\nniri/\u{202E}config.kdl\n",
+                "-rw-r--r-- 0/0 10 2026-12-18 10:00 niridesk-bundle.json\n-rw-r--r-- 0/0 10 2026-12-18 10:00 niri/\u{202E}config.kdl\n",
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn bundle_import_rejects_fifo_len_mismatch_and_bad_env_and_export_skips_symlink_dir() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let tmp = unique_tmp_dir("bundle-sec-extra");
+        let dst_roots = PortableBundleRoots {
+            niri_dir: tmp.join("dst/niri"),
+            xdg_config_dir: tmp.join("dst/config"),
+            state_dir: tmp.join("dst/state"),
+            backups_root: tmp.join("dst/state/config-backups"),
+        };
+
+        // 1. FIFO archive must fail immediately via O_NONBLOCK + !is_file() without hanging.
+        let fifo_path = tmp.join("pipe.tar.gz");
+        let c_fifo = std::ffi::CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path pointer for a new file in `tmp`.
+        let mk_rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(mk_rc, 0);
+        let fifo_err = preview_portable_bundle_in(&dst_roots, &fifo_path)
+            .await
+            .unwrap_err();
+        assert!(matches!(fifo_err, SystemOpsError::PermissionDenied(_)));
+
+        let write_bundle = |path: &PathBuf, rel: &str, body: &[u8], declared_len: u64| {
+            let f = fs::File::create(path).unwrap();
+            let gz = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+            let mut builder = tar::Builder::new(gz);
+            let manifest = PortableBundleManifest {
+                format_version: BUNDLE_FORMAT_VERSION,
+                created_at_ms: current_unix_ms(),
+                niridesk_version: "0.1.0".into(),
+                files: vec![PortableBundleFileMeta {
+                    archive_path: rel.into(),
+                    category: PortableFileCategory::DesktopConfig,
+                    byte_len: declared_len,
+                    sha256: sha256_hex(body),
+                }],
+                excluded_note: String::new(),
+            };
+            let m_bytes = serde_json::to_vec(&manifest).unwrap();
+            for (name, bytes) in [(BUNDLE_MANIFEST_FILENAME, m_bytes.as_slice()), (rel, body)] {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(bytes.len() as u64);
+                hdr.set_mode(0o600);
+                hdr.set_cksum();
+                builder.append_data(&mut hdr, name, bytes).unwrap();
+            }
+            builder.into_inner().unwrap().finish().unwrap();
+        };
+
+        // 2. byte_len mismatch rejected even when SHA-256 matches.
+        let len_tar = tmp.join("bad-len.tar.gz");
+        let ok_body = b"{\"preset_id\":\"ok\"}";
+        write_bundle(&len_tar, "state/appearance.json", ok_body, ok_body.len() as u64 + 1);
+        let len_err = preview_portable_bundle_in(&dst_roots, &len_tar)
+            .await
+            .unwrap_err();
+        assert!(matches!(len_err, SystemOpsError::Validation(ref m) if m.contains("byte length")));
+
+        // 3. Duplicate key or Bidi char in imported 61-niridesk-user-env.conf rejected.
+        let dup_env_tar = tmp.join("dup-env.tar.gz");
+        let dup_env = b"EDITOR=nvim\nEDITOR=vim\n";
+        write_bundle(
+            &dup_env_tar,
+            "config/environment.d/61-niridesk-user-env.conf",
+            dup_env,
+            dup_env.len() as u64,
+        );
+        let dup_err = preview_portable_bundle_in(&dst_roots, &dup_env_tar)
+            .await
+            .unwrap_err();
+        assert!(matches!(dup_err, SystemOpsError::Validation(ref m) if m.contains("duplicate key")));
+
+        let bidi_env_tar = tmp.join("bidi-env.tar.gz");
+        let bidi_env = "EDITOR=nvim\u{202E}\n".as_bytes();
+        write_bundle(
+            &bidi_env_tar,
+            "config/environment.d/61-niridesk-user-env.conf",
+            bidi_env,
+            bidi_env.len() as u64,
+        );
+        assert!(matches!(
+            preview_portable_bundle_in(&dst_roots, &bidi_env_tar).await,
+            Err(SystemOpsError::Validation(_))
+        ));
+
+        // 4. Export skips files under a symlinked intermediate directory under niri_dir.
+        let src_roots = PortableBundleRoots {
+            niri_dir: tmp.join("src/niri"),
+            xdg_config_dir: tmp.join("src/config"),
+            state_dir: tmp.join("src/state"),
+            backups_root: tmp.join("src/state/config-backups"),
+        };
+        let real_conf = tmp.join("outside_conf");
+        fs::create_dir_all(&src_roots.niri_dir).unwrap();
+        fs::create_dir_all(&real_conf).unwrap();
+        fs::write(src_roots.niri_dir.join("config.kdl"), "// ok\n").unwrap();
+        fs::write(real_conf.join("input.kdl"), "// outside\n").unwrap();
+        std::os::unix::fs::symlink(&real_conf, src_roots.niri_dir.join("conf")).unwrap();
+        let out_tar = tmp.join("exported.tar.gz");
+        let exported = export_portable_bundle_from(&src_roots, &out_tar)
+            .await
+            .unwrap();
+        assert!(exported.manifest.files.iter().any(|f| f.archive_path == "niri/config.kdl"));
+        assert!(!exported.manifest.files.iter().any(|f| f.archive_path == "niri/conf/input.kdl"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }

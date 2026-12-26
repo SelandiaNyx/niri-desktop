@@ -9,8 +9,6 @@
 //!   ACPI/ALSA/companion-HID noise without spawning any subprocesses.
 
 use std::collections::HashSet;
-use std::fs;
-use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
 
@@ -18,6 +16,9 @@ use serde::{Deserialize, Serialize};
 
 const PROC_BUS_INPUT_DEVICES_PATH: &str = "/proc/bus/input/devices";
 const MAX_PROC_INPUT_BYTES: usize = 1024 * 1024;
+const MAX_INPUT_DEVICES: usize = 512;
+const MAX_KEY_WORDS: usize = 64;
+const MAX_HANDLERS: usize = 32;
 pub(super) const MAX_TEXT_FILE_BYTES: usize = 256 * 1024;
 pub(super) const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -166,15 +167,7 @@ struct RawInputStanza {
 }
 
 pub(super) fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Option<String> {
-    let file = fs::File::open(path).ok()?;
-    let mut buf = Vec::new();
-    file.take((max_bytes + 1) as u64)
-        .read_to_end(&mut buf)
-        .ok()?;
-    if buf.len() > max_bytes {
-        buf.truncate(max_bytes);
-    }
-    String::from_utf8(buf).ok()
+    crate::fs_safe::read_string_bounded_strict(path, max_bytes, false).ok()
 }
 
 fn parse_hex_u16_field(segment: &str, prefix: &str) -> Option<u16> {
@@ -183,13 +176,22 @@ fn parse_hex_u16_field(segment: &str, prefix: &str) -> Option<u16> {
 }
 
 fn parse_hex_word_list_msb(raw: &str) -> Vec<u64> {
-    raw.split_whitespace()
+    // Keep trailing LSB-side words only (`KEY_MAX` fits in 12 words; 64 words = 4096 bits).
+    let mut words: Vec<u64> = raw
+        .split_whitespace()
+        .rev()
         .filter_map(|w| u64::from_str_radix(w, 16).ok())
-        .collect()
+        .take(MAX_KEY_WORDS)
+        .collect();
+    words.reverse();
+    words
 }
 
 fn parse_single_u64_bitmask(raw: &str) -> u64 {
-    parse_hex_word_list_msb(raw).last().copied().unwrap_or(0)
+    raw.split_whitespace()
+        .rev()
+        .find_map(|w| u64::from_str_radix(w, 16).ok())
+        .unwrap_or(0)
 }
 
 fn bit_is_set_words_msb(words_msb: &[u64], bit: u16) -> bool {
@@ -207,11 +209,20 @@ fn bit_is_set_u64(mask: u64, bit: u16) -> bool {
 
 fn parse_quoted_name(raw: &str) -> String {
     let trimmed = raw.trim();
-    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        inner.replace("\\\"", "\"").replace("\\\\", "\\")
+    let unescaped = if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            match (ch, chars.clone().next()) {
+                ('\\', Some('\\')) | ('\\', Some('"')) => { out.push(chars.next().unwrap_or(ch)); }
+                _ => out.push(ch),
+            }
+        }
+        out
     } else {
         trimmed.to_string()
-    }
+    };
+    super::strip_bidi_and_control_capped(&unescaped, 256)
 }
 
 fn strip_phys_input_suffix(phys: &str) -> &str {
@@ -371,7 +382,9 @@ pub fn parse_proc_bus_input_devices(raw: &str) -> Vec<InputDeviceInfo> {
                         active: &mut bool,
                         out: &mut Vec<InputDeviceInfo>| {
         if *active {
-            if let Some(info) = classify_input_stanza(stanza) {
+            if out.len() < MAX_INPUT_DEVICES
+                && let Some(info) = classify_input_stanza(stanza)
+            {
                 out.push(info);
             }
             *stanza = RawInputStanza::default();
@@ -405,17 +418,18 @@ pub fn parse_proc_bus_input_devices(raw: &str) -> Vec<InputDeviceInfo> {
             }
         } else if let Some(rest) = trimmed.strip_prefix("P:") {
             if let Some(raw_phys) = rest.trim().strip_prefix("Phys=") {
-                current.phys = raw_phys.trim().to_string();
+                current.phys = super::strip_bidi_and_control_capped(raw_phys, 512);
             }
         } else if let Some(rest) = trimmed.strip_prefix("S:") {
             if let Some(raw_sysfs) = rest.trim().strip_prefix("Sysfs=") {
-                current.sysfs = raw_sysfs.trim().to_string();
+                current.sysfs = super::strip_bidi_and_control_capped(raw_sysfs, 512);
             }
         } else if let Some(rest) = trimmed.strip_prefix("H:") {
             if let Some(raw_handlers) = rest.trim().strip_prefix("Handlers=") {
                 current.handlers = raw_handlers
                     .split_whitespace()
-                    .map(ToOwned::to_owned)
+                    .take(MAX_HANDLERS)
+                    .map(|h| super::strip_bidi_and_control_capped(h, 64))
                     .collect();
             }
         } else if let Some(rest) = trimmed.strip_prefix("B:") {

@@ -17,6 +17,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use zbus::{Connection, OwnedObjectPath, Proxy};
 
+use crate::app_store_and_netsec::validate_posix_username;
+use crate::passkey::sanitize_label_text;
 use crate::system_ops::SystemOpsError;
 
 use super::super::polkit_install_bytes;
@@ -58,36 +60,42 @@ pub async fn probe_fprintd_posture(username: &str) -> FprintdPosture {
         .await
         .unwrap_or((false, false, false, false));
 
-    let query = async {
-        let conn = Connection::system().await.ok()?;
-        let mgr = Proxy::new(
-            &conn,
-            "net.reactivated.Fprint",
-            "/net/reactivated/Fprint/Manager",
-            "net.reactivated.Fprint.Manager",
-        )
-        .await
-        .ok()?;
-        let dev_path: OwnedObjectPath = mgr.call("GetDefaultDevice", &()).await.ok()?;
-        let dev = Proxy::new(
-            &conn,
-            "net.reactivated.Fprint",
-            dev_path.as_str(),
-            "net.reactivated.Fprint.Device",
-        )
-        .await
-        .ok()?;
-        let fingers: Vec<String> = dev.call("ListEnrolledFingers", &(username,)).await.ok()?;
-        Some(fingers)
-    };
-    let (fprintd_available, enrolled_fingers) = match tokio::time::timeout(
-        Duration::from_millis(700),
-        query,
-    )
-    .await
-    {
-        Ok(Some(f)) => (true, f),
-        _ => (false, Vec::new()),
+    let user = username.trim();
+    let (fprintd_available, enrolled_fingers) = if validate_posix_username(user).is_ok() {
+        let query = async {
+            let conn = Connection::system().await.ok()?;
+            let mgr = Proxy::new(
+                &conn,
+                "net.reactivated.Fprint",
+                "/net/reactivated/Fprint/Manager",
+                "net.reactivated.Fprint.Manager",
+            )
+            .await
+            .ok()?;
+            let dev_path: OwnedObjectPath = mgr.call("GetDefaultDevice", &()).await.ok()?;
+            let dev = Proxy::new(
+                &conn,
+                "net.reactivated.Fprint",
+                dev_path.as_str(),
+                "net.reactivated.Fprint.Device",
+            )
+            .await
+            .ok()?;
+            let fingers: Vec<String> = dev.call("ListEnrolledFingers", &(user,)).await.ok()?;
+            let clean: Vec<String> = fingers
+                .into_iter()
+                .take(32)
+                .map(|s| sanitize_label_text(&s, 64))
+                .filter(|s| !s.is_empty())
+                .collect();
+            Some(clean)
+        };
+        match tokio::time::timeout(Duration::from_millis(700), query).await {
+            Ok(Some(f)) => (true, f),
+            _ => (false, Vec::new()),
+        }
+    } else {
+        (false, Vec::new())
     };
 
     FprintdPosture {
@@ -134,8 +142,11 @@ pub fn configure_fprintd_pam_via_polkit(service: &str, enable: bool) -> Result<(
         )));
     }
     let path = Path::new("/etc/pam.d").join(service);
-    let existing = crate::fs_safe::read_string_bounded_strict(&path, 256 * 1024, false)
-        .unwrap_or_default();
+    let existing = match crate::fs_safe::read_string_bounded_strict(&path, 256 * 1024, false) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
     let updated = patch_pam_fprintd_text(&existing, enable);
     polkit_install_bytes(
         &format!("pam-fprintd-{service}"),

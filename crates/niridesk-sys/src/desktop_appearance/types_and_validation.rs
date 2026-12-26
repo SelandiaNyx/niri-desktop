@@ -12,6 +12,35 @@ use serde::{Deserialize, Serialize};
 
 use crate::system_ops::SystemOpsError;
 
+/// Canonical 17 Unicode Bidi override/isolate marks and invisible zero-width format characters.
+pub(super) fn is_bidi_or_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Strip ASCII/Unicode control chars (including `\r`, `\n`, `\0`, ESC) and the canonical 17
+/// Unicode Bidi/invisible format chars, then trim surrounding whitespace.
+pub(super) fn sanitize_appearance_text(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| !c.is_control() && !is_bidi_or_format_char(c))
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn is_clean_abs_dir(p: &std::path::Path) -> bool {
+    p.is_absolute()
+        && p.to_str()
+            .is_some_and(|s| !s.chars().any(|c| c.is_control() || is_bidi_or_format_char(c)))
+}
+
 /// Fontconfig-discovered font families partitioned into UI proportional, monospace, and Nerd Fonts.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FontCatalogSnapshot {
@@ -88,11 +117,15 @@ pub fn validate_font_family_name(raw: &str) -> Result<String, SystemOpsError> {
             "font family name must be 1..=128 characters".into(),
         ));
     }
-    if clean.chars().any(|c| {
-        c.is_control() || matches!(c, '[' | ']' | '=' | '"' | ';' | '\\' | '{' | '}')
-    }) {
+    if clean.starts_with('-')
+        || clean.chars().any(|c| {
+            c.is_control()
+                || is_bidi_or_format_char(c)
+                || matches!(c, '[' | ']' | '=' | '"' | ';' | '\\' | '{' | '}')
+        })
+    {
         return Err(SystemOpsError::Validation(
-            "font family name contains disallowed control or delimiter characters".into(),
+            "font family name contains disallowed control, Bidi, or delimiter characters".into(),
         ));
     }
     Ok(clean.to_string())
@@ -108,12 +141,15 @@ pub fn validate_theme_id(raw: &str) -> Result<String, SystemOpsError> {
     }
     if clean.contains("..")
         || clean.starts_with('.')
+        || clean.starts_with('-')
         || clean.chars().any(|c| {
-            c.is_control() || matches!(c, '/' | '\\' | '"' | '{' | '}' | ';' | '=' | '[' | ']')
+            c.is_control()
+                || is_bidi_or_format_char(c)
+                || matches!(c, '/' | '\\' | '"' | '{' | '}' | ';' | '=' | '[' | ']')
         })
     {
         return Err(SystemOpsError::Validation(
-            "theme name contains invalid path or delimiter characters".into(),
+            "theme name contains invalid path, Bidi, or delimiter characters".into(),
         ));
     }
     Ok(clean.to_string())
@@ -140,25 +176,15 @@ pub fn validate_cursor_size(size: u32) -> Result<u32, SystemOpsError> {
 }
 
 fn resolve_xdg_config_home() -> Option<PathBuf> {
-    env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(|h| PathBuf::from(h).join(".config"))
-        })
+    crate::fs_safe::resolve_xdg_dir_strict("XDG_CONFIG_HOME", ".config")
+        .ok()
+        .filter(|p| is_clean_abs_dir(p))
 }
 
 fn resolve_xdg_data_home() -> Option<PathBuf> {
-    env::var_os("XDG_DATA_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(|h| PathBuf::from(h).join(".local/share"))
-        })
+    crate::fs_safe::resolve_xdg_dir_strict("XDG_DATA_HOME", ".local/share")
+        .ok()
+        .filter(|p| is_clean_abs_dir(p))
 }
 
 /// Return `(gtk3_settings_ini, gtk4_settings_ini)` resolved strictly from XDG env vars.
@@ -183,8 +209,10 @@ pub fn default_icon_search_dirs() -> Vec<PathBuf> {
     if let Some(data_home) = resolve_xdg_data_home() {
         push_unique(data_home.join("icons"));
     }
-    if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
-        push_unique(PathBuf::from(home).join(".icons"));
+    if let Ok(home) = crate::fs_safe::resolve_home_dir_trusted()
+        && is_clean_abs_dir(&home)
+    {
+        push_unique(home.join(".icons"));
     }
 
     let xdg_data_dirs = env::var_os("XDG_DATA_DIRS")
@@ -197,7 +225,7 @@ pub fn default_icon_search_dirs() -> Vec<PathBuf> {
             ]
         });
     for base in xdg_data_dirs {
-        if base.is_absolute() {
+        if is_clean_abs_dir(&base) {
             push_unique(base.join("icons"));
         }
     }

@@ -20,6 +20,7 @@ use crate::cmd_env::{SessionEnvScope, resolve_abs_bin_in_path, sanitized_tokio_c
 use crate::polkit::{PkexecError, run_command_output_bounded_async};
 use crate::system_ops::SystemOpsError;
 
+use super::is_bidi_format_char;
 use super::proc_input::{MAX_TEXT_FILE_BYTES, SUBPROCESS_TIMEOUT, read_bounded_utf8};
 
 /// Extended media, document, and archive XDG MIME default application categories.
@@ -79,11 +80,14 @@ impl ExtendedMimeRole {
 pub fn validate_desktop_entry_id(desktop_id: &str) -> Result<String, SystemOpsError> {
     let trimmed = desktop_id.trim();
     if trimmed.is_empty()
+        || trimmed == ".desktop"
         || trimmed.starts_with('-')
         || trimmed.len() > 255
         || !trimmed.ends_with(".desktop")
         || trimmed.contains(['/', '\\', '\0'])
-        || trimmed.chars().any(char::is_control)
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || is_bidi_format_char(c))
     {
         return Err(SystemOpsError::Validation(format!(
             "invalid desktop entry ID: {trimmed}"
@@ -135,7 +139,7 @@ pub async fn query_extended_default_apps() -> HashMap<ExtendedMimeRole, Option<S
             .ok()
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .filter(|s| !s.is_empty());
+            .and_then(|s| validate_desktop_entry_id(&s).ok());
             (role, val)
         });
     }

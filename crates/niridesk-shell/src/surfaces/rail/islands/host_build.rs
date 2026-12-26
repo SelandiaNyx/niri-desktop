@@ -189,15 +189,70 @@ impl RailIslandHost {
         };
 
         // Wire reactive `GdkSurface::connect_layout` on `nav_window`, `center_window`, and
-        // `end_window` so whenever workspaces, recording/activity pills, or wireless badges resize
-        // an island, sibling offsets and `max_visible_app_groups` track pixel-for-pixel.
+        // `end_window` using weak GTK handles so neither `connect_realize` nor `connect_layout`
+        // pins the 5 island windows in a strong reference cycle.
+        let nav_w_weak = host.nav_window.downgrade();
+        let apps_w_weak = host.apps_window.downgrade();
+        let tele_w_weak = host.telemetry_window.downgrade();
+        let end_w_weak = host.end_window.downgrade();
+        let nav_i_weak = host.nav_island.downgrade();
+        let end_i_weak = host.end_island.downgrade();
+        let style_ref = Rc::clone(&host.active_style);
+        let edge_ref = Rc::clone(&host.active_edge);
+        let inset_ref = Rc::clone(&host.active_inset);
+        let gap_ref = Rc::clone(&host.active_island_gap);
+        let last_apps_ref = Rc::clone(&host.last_apps_offset);
+        let last_tele_ref = Rc::clone(&host.last_telemetry_offset);
         for win_ref in [&host.nav_window, &host.center_window, &host.end_window] {
-            let host_cb = host.clone();
+            let nav_w = nav_w_weak.clone();
+            let apps_w = apps_w_weak.clone();
+            let tele_w = tele_w_weak.clone();
+            let end_w = end_w_weak.clone();
+            let nav_i = nav_i_weak.clone();
+            let end_i = end_i_weak.clone();
+            let style_c = Rc::clone(&style_ref);
+            let edge_c = Rc::clone(&edge_ref);
+            let inset_c = Rc::clone(&inset_ref);
+            let gap_c = Rc::clone(&gap_ref);
+            let last_apps_c = Rc::clone(&last_apps_ref);
+            let last_tele_c = Rc::clone(&last_tele_ref);
             win_ref.connect_realize(move |win| {
                 if let Some(surf) = win.surface() {
-                    let h = host_cb.clone();
+                    let (nw, aw, tw, ew) = (nav_w.clone(), apps_w.clone(), tele_w.clone(), end_w.clone());
+                    let (ni, ei) = (nav_i.clone(), end_i.clone());
+                    let (st, ed, ins, gp) = (Rc::clone(&style_c), Rc::clone(&edge_c), Rc::clone(&inset_c), Rc::clone(&gap_c));
+                    let (la, lt) = (Rc::clone(&last_apps_c), Rc::clone(&last_tele_c));
                     surf.connect_layout(move |_, _, _| {
-                        h.sync_dynamic_offsets();
+                        if !st.get().is_floating() || !gtk4_layer_shell::is_supported() {
+                            return;
+                        }
+                        let (Some(nav_win), Some(apps_win), Some(tele_win), Some(end_win), Some(nav_box), Some(end_box)) =
+                            (nw.upgrade(), aw.upgrade(), tw.upgrade(), ew.upgrade(), ni.upgrade(), ei.upgrade())
+                        else {
+                            return;
+                        };
+                        let edge = ed.get();
+                        let horizontal = edge.is_horizontal();
+                        let (inset, gap) = (ins.get(), gp.get());
+                        let (start_e, end_e) = match edge {
+                            DockEdge::Left | DockEdge::Right => (gtk4_layer_shell::Edge::Top, gtk4_layer_shell::Edge::Bottom),
+                            DockEdge::Top | DockEdge::Bottom => (gtk4_layer_shell::Edge::Left, gtk4_layer_shell::Edge::Right),
+                        };
+                        let orient = if horizontal { gtk4::Orientation::Horizontal } else { gtk4::Orientation::Vertical };
+                        let measure = |w: &gtk4::ApplicationWindow, b: &gtk4::Box| -> i32 {
+                            let (_, nat, _, _) = b.measure(orient, -1);
+                            if nat > 16 { nat } else { (if horizontal { w.width() } else { w.height() }).max(48) }
+                        };
+                        let apps_off = inset + measure(&nav_win, &nav_box) + gap;
+                        if la.get() != apps_off {
+                            la.set(apps_off);
+                            apps_win.set_margin(start_e, apps_off);
+                        }
+                        let tele_off = inset + measure(&end_win, &end_box) + gap;
+                        if lt.get() != tele_off {
+                            lt.set(tele_off);
+                            tele_win.set_margin(end_e, tele_off);
+                        }
                     });
                 }
             });

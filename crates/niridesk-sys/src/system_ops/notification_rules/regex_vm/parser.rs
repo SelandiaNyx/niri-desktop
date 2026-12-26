@@ -8,28 +8,51 @@
 //! - **Safety boundaries**: Enforces [`MAX_REGEX_DEPTH`] on every group/alternation descent so
 //!   deeply nested untrusted input cannot trigger a stack overflow during compilation.
 
-use super::{MAX_REGEX_DEPTH, RegexAst};
+use super::{MAX_REGEX_AST_NODES, MAX_REGEX_DEPTH, RegexAst};
+
+fn bump_node_count(node_count: &mut usize) -> Result<(), String> {
+    *node_count = node_count.saturating_add(1);
+    if *node_count > MAX_REGEX_AST_NODES {
+        return Err("regex complexity limit exceeded".into());
+    }
+    Ok(())
+}
 
 /// Parses a `|`-separated alternation up to the enclosing group delimiter (if `in_group`).
+#[cfg(test)]
 pub(super) fn parse_regex_alt(
     chars: &[char],
     pos: &mut usize,
     in_group: bool,
     depth: usize,
 ) -> Result<RegexAst, String> {
+    let mut node_count = 0_usize;
+    parse_regex_alt_counted(chars, pos, in_group, depth, &mut node_count)
+}
+
+/// Parses a `|`-separated alternation while enforcing both [`MAX_REGEX_DEPTH`] and
+/// [`MAX_REGEX_AST_NODES`].
+pub(super) fn parse_regex_alt_counted(
+    chars: &[char],
+    pos: &mut usize,
+    in_group: bool,
+    depth: usize,
+    node_count: &mut usize,
+) -> Result<RegexAst, String> {
     if depth > MAX_REGEX_DEPTH {
         return Err("regex nesting depth exceeded".into());
     }
-    let mut branches = vec![parse_regex_seq(chars, pos, in_group, depth)?];
+    let mut branches = vec![parse_regex_seq(chars, pos, in_group, depth, node_count)?];
     while *pos < chars.len() && chars[*pos] == '|' {
         *pos += 1;
-        branches.push(parse_regex_seq(chars, pos, in_group, depth)?);
+        branches.push(parse_regex_seq(chars, pos, in_group, depth, node_count)?);
     }
     if branches.len() == 1
         && let Some(single) = branches.pop()
     {
         Ok(single)
     } else {
+        bump_node_count(node_count)?;
         Ok(RegexAst::Alt(branches))
     }
 }
@@ -39,6 +62,7 @@ fn parse_regex_seq(
     pos: &mut usize,
     in_group: bool,
     depth: usize,
+    node_count: &mut usize,
 ) -> Result<RegexAst, String> {
     let mut items = Vec::new();
     while *pos < chars.len() {
@@ -67,8 +91,13 @@ fn parse_regex_seq(
                 scan += 1;
             }
             if saw_flag && scan < chars.len() && chars[scan] == ')' {
+                if depth >= MAX_REGEX_DEPTH {
+                    return Err("regex nesting depth exceeded".into());
+                }
                 *pos = scan + 1;
-                let rest = parse_regex_alt(chars, pos, in_group, depth)?;
+                // Increment `depth` so repeated flat `(?i)(?i)...` flags cannot bypass MAX_REGEX_DEPTH.
+                let rest = parse_regex_alt_counted(chars, pos, in_group, depth + 1, node_count)?;
+                bump_node_count(node_count)?;
                 items.push(RegexAst::ScopedFlags {
                     ci: set_ci,
                     multiline: set_ml,
@@ -78,11 +107,12 @@ fn parse_regex_seq(
                 break;
             }
         }
-        let atom = parse_regex_atom(chars, pos, depth)?;
+        let atom = parse_regex_atom(chars, pos, depth, node_count)?;
         let quantified = if *pos < chars.len() {
             match chars[*pos] {
                 '*' => {
                     *pos += 1;
+                    bump_node_count(node_count)?;
                     RegexAst::Repeat {
                         inner: Box::new(atom),
                         min: 0,
@@ -91,6 +121,7 @@ fn parse_regex_seq(
                 }
                 '+' => {
                     *pos += 1;
+                    bump_node_count(node_count)?;
                     RegexAst::Repeat {
                         inner: Box::new(atom),
                         min: 1,
@@ -99,6 +130,7 @@ fn parse_regex_seq(
                 }
                 '?' => {
                     *pos += 1;
+                    bump_node_count(node_count)?;
                     RegexAst::Repeat {
                         inner: Box::new(atom),
                         min: 0,
@@ -117,7 +149,10 @@ fn parse_regex_seq(
     match items.len() {
         0 => Ok(RegexAst::Empty),
         1 => Ok(items.pop().unwrap_or(RegexAst::Empty)),
-        _ => Ok(RegexAst::Seq(items)),
+        _ => {
+            bump_node_count(node_count)?;
+            Ok(RegexAst::Seq(items))
+        }
     }
 }
 
@@ -125,7 +160,9 @@ fn parse_regex_atom(
     chars: &[char],
     pos: &mut usize,
     depth: usize,
+    node_count: &mut usize,
 ) -> Result<RegexAst, String> {
+    bump_node_count(node_count)?;
     let ch = chars[*pos];
     *pos += 1;
     match ch {
@@ -158,7 +195,7 @@ fn parse_regex_atom(
                 if *pos < chars.len() && chars[*pos] == ':' {
                     // Non-capturing or scoped-flag group `(?:...)` / `(?ims:...)`
                     *pos += 1;
-                    let inner = parse_regex_alt(chars, pos, true, depth + 1)?;
+                    let inner = parse_regex_alt_counted(chars, pos, true, depth + 1, node_count)?;
                     if *pos >= chars.len() || chars[*pos] != ')' {
                         return Err("unclosed '(?:' group".into());
                     }
@@ -176,7 +213,7 @@ fn parse_regex_atom(
                 }
                 return Err("unsupported '(?' regex extension".into());
             }
-            let inner = parse_regex_alt(chars, pos, true, depth + 1)?;
+            let inner = parse_regex_alt_counted(chars, pos, true, depth + 1, node_count)?;
             if *pos >= chars.len() || chars[*pos] != ')' {
                 return Err("unclosed '(' group".into());
             }

@@ -12,7 +12,7 @@ const MAX_CPULIST_ENTRIES: usize = 8192;
 /// Parse a Linux kernel cpulist string (e.g. `"0-7,12,14-15"`) into sorted unique CPU IDs.
 pub fn parse_linux_cpulist(spec: &str) -> Vec<u32> {
     let mut out = Vec::new();
-    for part in spec.trim().split(',') {
+    for part in spec.trim().split(',').take(MAX_CPULIST_ENTRIES) {
         if out.len() >= MAX_CPULIST_ENTRIES {
             break;
         }

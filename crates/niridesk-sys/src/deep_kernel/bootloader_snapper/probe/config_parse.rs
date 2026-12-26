@@ -15,6 +15,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use super::MAX_EFIVAR_BYTES;
+use crate::deep_kernel::strip_bidi_and_control;
 use crate::fs_safe::read_bytes_bounded_strict;
 
 fn unquote_shell_var(raw: &str) -> String {
@@ -54,11 +55,11 @@ pub(super) fn parse_efi_loader_info(efivar_path: &Path) -> Option<String> {
         .take_while(|&w| w != 0)
         .collect();
     let decoded = String::from_utf16(&u16_words).ok()?;
-    let trimmed = decoded.trim();
+    let trimmed = strip_bidi_and_control(&decoded);
     if trimmed.is_empty() {
         None
     } else {
-        Some(trimmed.to_string())
+        Some(trimmed)
     }
 }
 

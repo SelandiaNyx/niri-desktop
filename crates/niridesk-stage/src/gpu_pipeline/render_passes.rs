@@ -109,9 +109,11 @@ impl StageGpuPipeline {
             self.last_edge_luma_p95_ubo,
             adaptive_fade,
         );
-        if let Some(first_pill) = layout.pills.first() {
+        if let Some(first_pill) = layout.pills.first()
+            && first_pill.radius_px.is_finite()
+        {
             // Keep GLSL SDF corner radius pixel-identical to the squircle `wl_region` blur mask.
-            block.geometry_params[2] = first_pill.radius_px;
+            block.geometry_params[2] = first_pill.radius_px.max(0.0);
         }
         let ubo_bytes = block.to_std140_bytes();
 
@@ -132,6 +134,30 @@ impl StageGpuPipeline {
             pills_packed[base + 2] = hx;
             pills_packed[base + 3] = hy;
         }
+
+        let safe_smin_k = if smin_k.is_finite() {
+            smin_k.max(0.0)
+        } else {
+            0.0
+        };
+        let safe_cursor_x = if cursor_xy[0].is_finite() {
+            cursor_xy[0]
+        } else {
+            -10_000.0
+        };
+        let safe_cursor_y = if cursor_xy[1].is_finite() {
+            cursor_xy[1]
+        } else {
+            -10_000.0
+        };
+        let safe_fft32: [f32; 32] = std::array::from_fn(|i| {
+            let v = fft32[i];
+            if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        });
 
         let blur_tex = self.blur_out.as_ref().map_or(self.wallpaper_tex, |t| t.tex);
         let Some(rail_locs) = self.rail_locs.as_ref() else {
@@ -170,13 +196,13 @@ impl StageGpuPipeline {
                 glUniform1i(rail_locs.u_pill_count, pill_count as i32);
             }
             if rail_locs.u_smin_k >= 0 {
-                glUniform1f(rail_locs.u_smin_k, smin_k.max(0.0));
+                glUniform1f(rail_locs.u_smin_k, safe_smin_k);
             }
             if rail_locs.u_cursor >= 0 {
-                glUniform2f(rail_locs.u_cursor, cursor_xy[0], cursor_xy[1]);
+                glUniform2f(rail_locs.u_cursor, safe_cursor_x, safe_cursor_y);
             }
             if rail_locs.u_fft >= 0 {
-                glUniform1fv(rail_locs.u_fft, 32, fft32.as_ptr());
+                glUniform1fv(rail_locs.u_fft, 32, safe_fft32.as_ptr());
             }
             if rail_locs.u_resolution >= 0 {
                 glUniform2f(

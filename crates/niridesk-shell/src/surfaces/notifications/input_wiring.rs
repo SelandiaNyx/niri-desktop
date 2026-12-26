@@ -119,12 +119,15 @@ pub(super) fn install_outside_dismiss_handlers(
     ui_tx: &UnboundedSender<UiEvent>,
 ) {
     {
-        let outer_c = outer.clone();
-        let drawer_c = drawer.clone();
+        let outer_w = outer.downgrade();
+        let drawer_w = drawer.downgrade();
         let tx_c = ui_tx.clone();
         let click = gtk4::GestureClick::new();
         click.set_button(1);
         click.connect_released(move |_, _, x, y| {
+            let (Some(outer_c), Some(drawer_c)) = (outer_w.upgrade(), drawer_w.upgrade()) else {
+                return;
+            };
             let inside_drawer = outer_c
                 .pick(x, y, gtk4::PickFlags::DEFAULT)
                 .is_some_and(|w| w == drawer_c || w.is_ancestor(&drawer_c));
@@ -159,7 +162,7 @@ pub(super) fn install_outside_dismiss_handlers(
     }
 }
 
-/// Installs the capture-phase keyboard controller (`Mod+N`) with weak calendar lifetime guard.
+/// Installs the capture-phase keyboard controller (`Mod+N`) with weak lifetime guards.
 pub(super) fn install_drawer_key_controller(
     window: &gtk4::ApplicationWindow,
     calendar: &CalendarPanel,
@@ -170,17 +173,34 @@ pub(super) fn install_drawer_key_controller(
     clear_btn: &gtk4::Button,
 ) {
     let cal_weak = calendar.downgrade();
-    let rctx = render_ctx.clone();
-    let scroller_ref = scroller.clone();
-    let win_ref = window.clone();
-    let search_ref = search_entry.clone();
-    let dnd_focus_ref = dnd_btn.clone();
-    let clear_btn_ref = clear_btn.clone();
+    let rctx_weak = render_ctx.downgrade();
+    let scroller_weak = scroller.downgrade();
+    let win_weak = window.downgrade();
+    let search_weak = search_entry.downgrade();
+    let dnd_focus_weak = dnd_btn.downgrade();
+    let clear_btn_weak = clear_btn.downgrade();
 
     let key_ctrl = gtk4::EventControllerKey::new();
     key_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
     key_ctrl.connect_key_pressed(move |_, keyval, _, state| {
-        let Some(cal_ref) = cal_weak.upgrade() else {
+        let (
+            Some(cal_ref),
+            Some(rctx),
+            Some(scroller_ref),
+            Some(win_ref),
+            Some(search_ref),
+            Some(dnd_focus_ref),
+            Some(clear_btn_ref),
+        ) = (
+            cal_weak.upgrade(),
+            rctx_weak.upgrade(),
+            scroller_weak.upgrade(),
+            win_weak.upgrade(),
+            search_weak.upgrade(),
+            dnd_focus_weak.upgrade(),
+            clear_btn_weak.upgrade(),
+        )
+        else {
             return glib::Propagation::Proceed;
         };
         let ctrl = state.contains(gdk4::ModifierType::CONTROL_MASK);
@@ -250,11 +270,14 @@ pub(super) fn connect_search_changed_handler(
     unread_label: &gtk4::Label,
     last_unread_count: &Rc<Cell<u32>>,
 ) {
-    let rctx = render_ctx.clone();
+    let rctx_weak = render_ctx.downgrade();
     let pactive = Rc::clone(prewarm_active);
-    let unread_lbl = unread_label.clone();
+    let unread_weak = unread_label.downgrade();
     let last_unread = Rc::clone(last_unread_count);
     search_entry.connect_search_changed(move |entry| {
+        let (Some(rctx), Some(unread_lbl)) = (rctx_weak.upgrade(), unread_weak.upgrade()) else {
+            return;
+        };
         let q = entry.text().trim().to_string();
         *rctx.filter_query.borrow_mut() = q.clone();
         let total_rows = rctx.all_rows.borrow().clone();

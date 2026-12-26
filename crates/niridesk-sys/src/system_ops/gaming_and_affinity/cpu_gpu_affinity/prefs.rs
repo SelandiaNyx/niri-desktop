@@ -15,12 +15,14 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::super::has_control_or_bidi;
 use crate::apps_and_store::GpuLaunchMode;
 use crate::fs_safe::{atomic_write_bytes_strict, read_bytes_bounded_strict};
 use crate::system_ops::{SystemOpsError, current_unix_ms};
 
 const MAX_PREFS_JSON_BYTES: usize = 512 * 1024;
 const MAX_APP_ID_BYTES: usize = 256;
+const MAX_PREF_ENTRIES: usize = 2048;
 const GPU_PREFS_FILENAME: &str = "gpu_app_prefs.json";
 const CPU_PREFS_FILENAME: &str = "cpu_affinity_prefs.json";
 
@@ -51,12 +53,11 @@ fn validate_app_id(desktop_id: &str) -> Result<(), SystemOpsError> {
         )));
     }
     if desktop_id.contains("..")
-        || desktop_id
-            .chars()
-            .any(|c| c == '/' || c == '\\' || c == '\0' || c.is_control())
+        || desktop_id.chars().any(|c| c == '/' || c == '\\' || c == '\0')
+        || has_control_or_bidi(desktop_id)
     {
         return Err(SystemOpsError::Validation(
-            "application ID contains forbidden path or control characters".into(),
+            "application ID contains forbidden path, control, or Bidi characters".into(),
         ));
     }
     Ok(())
@@ -72,7 +73,7 @@ pub fn load_gpu_app_routing_prefs(state_dir: &Path) -> HashMap<String, GpuLaunch
         return HashMap::new();
     };
     let mut map = HashMap::new();
-    for (desktop_id, val) in raw {
+    for (desktop_id, val) in raw.into_iter().take(MAX_PREF_ENTRIES) {
         if validate_app_id(&desktop_id).is_err() {
             continue;
         }
@@ -133,8 +134,8 @@ pub fn load_cpu_affinity_prefs(state_dir: &Path) -> HashMap<String, Vec<u32>> {
     let Ok(raw) = serde_json::from_slice::<HashMap<String, CpuAffinityJsonRecord>>(&bytes) else {
         return HashMap::new();
     };
-    let mut map = HashMap::with_capacity(raw.len());
-    for (desktop_id, rec) in raw {
+    let mut map = HashMap::with_capacity(raw.len().min(MAX_PREF_ENTRIES));
+    for (desktop_id, rec) in raw.into_iter().take(MAX_PREF_ENTRIES) {
         if validate_app_id(&desktop_id).is_err() {
             continue;
         }

@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use crate::db::state_root_dir;
 use crate::niri::default_niri_config_path;
 
-use super::{SystemOpsError, atomic_write_file};
+use super::SystemOpsError;
 
 const MAX_CONFIG_BACKUPS_PER_SPEC: usize = 10;
 const MAX_CONFIG_FILE_BYTES: usize = 512 * 1024;

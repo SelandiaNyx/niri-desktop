@@ -159,3 +159,85 @@ fn validation_rejects_control_characters_in_font_family() {
     };
     assert!(render_alacritty_overrides_toml(&bad).is_err());
 }
+
+#[test]
+fn codecs_reject_bidi_delimiters_and_guard_non_finite_floats_and_symlinks() {
+    use std::os::unix::fs::symlink;
+    use super::alacritty_codec::{escape_toml_basic_string, format_f32_clean};
+
+    let bidi_all = "\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}";
+    for ch in bidi_all.chars() {
+        let bad = TerminalStudioPrefs {
+            font_family: format!("Hack{ch}"),
+            ..Default::default()
+        };
+        assert!(bad.sanitized().is_err(), "accepted Bidi char {ch:?}");
+    }
+
+    // Non-finite floats fall back to safe finite defaults and never emit `NaN`/`inf`.
+    let non_finite = TerminalStudioPrefs {
+        font_size_pt: f32::NAN,
+        opacity: f32::INFINITY,
+        ..Default::default()
+    };
+    let clean = non_finite.sanitized().unwrap();
+    assert_eq!(clean.font_size_pt, 11.5);
+    assert_eq!(clean.opacity, 0.94);
+    assert_eq!(format_f32_clean(f32::NAN), "0");
+    assert_eq!(format_f32_clean(f32::NEG_INFINITY), "0");
+    assert_eq!(format_f32_clean(-0.0), "0");
+
+    // TOML control escaping covers BEL/BS/FF/ESC/DEL/NUL.
+    assert_eq!(
+        escape_toml_basic_string("a\x00\x08\x0c\x1b\x7fb"),
+        "a\\u0000\\b\\f\\u001B\\u007Fb"
+    );
+
+    // Duplicate `[general] import` lines never leak placeholder token and drop unsafe imports.
+    let dup_toml = "[general]\nimport = [\"~/.config/a.toml\", \"bad\x1b.toml\"]\nimport = [\"~/.config/b.toml\", \"evil\u{202E}.toml\"]\n";
+    let patched_dup = patch_alacritty_toml_imports(dup_toml, true, true);
+    assert!(!patched_dup.contains("__NIRIDESK_IMPORT_SLOT__"));
+    assert!(patched_dup.contains("a.toml") && patched_dup.contains("b.toml"));
+    assert!(!patched_dup.contains("bad") && !patched_dup.contains("evil") && !patched_dup.contains('\u{202E}'));
+
+    // Non-TOML override renderers reject fontconfig/config delimiter injection.
+    let colon_font = TerminalStudioPrefs {
+        font_family: "Monospace:size=99".into(),
+        ..Default::default()
+    };
+    assert!(render_foot_overrides_ini(&colon_font).is_err());
+    for bad_fam in ["Hack=1", "Hack#comment", "Hack[sec]", "Hack;x", "Hack\"q"] {
+        let p = TerminalStudioPrefs {
+            font_family: bad_fam.into(),
+            ..Default::default()
+        };
+        assert!(render_foot_overrides_ini(&p).is_err());
+        assert!(render_kitty_overrides_conf(&p).is_err());
+        assert!(render_ghostty_overrides_conf(&p).is_err());
+    }
+
+    // `patch_foot_ini_include` refuses CRLF/NUL/Bidi override paths.
+    let foot_evil = patch_foot_ini_include(
+        "[main]\nfont=monospace:size=10\n",
+        "/tmp/foot\r\n[main]\nfont=evil\u{202E}\0",
+        true,
+    );
+    assert!(!foot_evil.contains("include="));
+    assert!(!foot_evil.contains("evil"));
+
+    // `apply_terminal_studio_prefs_in` refuses symlinked `terminal-studio.json`.
+    let stage = create_unique_stage_dir("term-symlink").unwrap();
+    let cfg = stage.0.join("config");
+    let state = stage.0.join("state");
+    let bak = stage.0.join("backups");
+    fs::create_dir_all(&cfg).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    let victim = stage.0.join("victim.json");
+    fs::write(&victim, "keep-me").unwrap();
+    symlink(&victim, state.join("terminal-studio.json")).unwrap();
+    assert!(
+        apply_terminal_studio_prefs_in(&cfg, &state, &bak, &TerminalStudioPrefs::default(), &[])
+            .is_err()
+    );
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "keep-me");
+}

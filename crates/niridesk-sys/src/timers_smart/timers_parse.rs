@@ -14,8 +14,48 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::system_ops::SystemOpsError;
+use crate::window_rules::is_bidi_format_char;
 
 use super::{EPOCH_2000_USEC, ONE_YEAR_USEC, PROTECTED_CRITICAL_SYSTEM_TIMERS};
+
+/// Upper bound (`9999-12-31T23:59:59Z`) rejecting systemd `USEC_INFINITY` (`u64::MAX`).
+const MAX_REASONABLE_UNIX_USEC: u64 = 253_402_300_799_000_000;
+const MAX_TIMER_INPUT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_TIMER_ENTRIES: usize = 1024;
+const MAX_TIMER_TEXT_CHARS: usize = 256;
+
+fn sanitize_timer_text(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut prev_ws = true;
+    let mut count = 0_usize;
+    for ch in raw.chars() {
+        if is_bidi_format_char(ch) {
+            continue;
+        }
+        // Collapse whitespace before `is_control()` so `\t`/`\n`/`\r` turn into single spaces.
+        if ch.is_whitespace() {
+            if !prev_ws && count < max_chars {
+                out.push(' ');
+                count += 1;
+                prev_ws = true;
+            }
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        if count >= max_chars {
+            break;
+        }
+        out.push(ch);
+        count += 1;
+        prev_ws = false;
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
 
 /// Execution bus scope for systemd timers and scheduled tasks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -113,7 +153,11 @@ pub fn format_duration_usec(usec: u64) -> String {
 }
 
 /// Format a Unix epoch timestamp in microseconds as UTC `YYYY-MM-DD HH:MM:SSZ` without `unsafe`.
+/// Returns `"-"` for sentinel values above `9999-12-31T23:59:59Z` (e.g. systemd `USEC_INFINITY`).
 pub fn format_unix_usec_utc(usec: u64) -> String {
+    if usec > MAX_REASONABLE_UNIX_USEC {
+        return "-".to_string();
+    }
     let secs = (usec / 1_000_000) as i64;
     let days = secs.div_euclid(86_400);
     let sec_of_day = secs.rem_euclid(86_400);
@@ -160,10 +204,15 @@ pub fn parse_timers_json(
     scope: TimerScope,
     now_unix_usec: u64,
 ) -> Result<Vec<SystemdTimerInfo>, SystemOpsError> {
+    if raw.len() > MAX_TIMER_INPUT_BYTES {
+        return Err(SystemOpsError::Validation(
+            "systemd timers JSON output exceeds maximum allowed size".into(),
+        ));
+    }
     let arr: Vec<Value> = serde_json::from_str(raw.trim())?;
-    let mut timers = Vec::with_capacity(arr.len());
+    let mut timers = Vec::with_capacity(arr.len().min(MAX_TIMER_ENTRIES));
 
-    for item in arr {
+    for item in arr.into_iter().take(MAX_TIMER_ENTRIES) {
         let Some(unit) = item
             .get("unit")
             .and_then(Value::as_str)
@@ -184,7 +233,8 @@ pub fn parse_timers_json(
             default_activates_for_timer(unit)
         };
 
-        let next_unix_usec = parse_json_u64_opt(item.get("next")).filter(|&v| v > 0);
+        let next_unix_usec =
+            parse_json_u64_opt(item.get("next")).filter(|&v| v > 0 && v <= MAX_REASONABLE_UNIX_USEC);
         let raw_left = parse_json_u64_opt(item.get("left"));
         let left_usec = match (next_unix_usec, raw_left) {
             (Some(next_u), _) if next_u >= EPOCH_2000_USEC && now_unix_usec >= EPOCH_2000_USEC => {
@@ -199,7 +249,8 @@ pub fn parse_timers_json(
             _ => None,
         };
 
-        let last_unix_usec = parse_json_u64_opt(item.get("last")).filter(|&v| v > 0);
+        let last_unix_usec =
+            parse_json_u64_opt(item.get("last")).filter(|&v| v > 0 && v <= MAX_REASONABLE_UNIX_USEC);
         let raw_passed = parse_json_u64_opt(item.get("passed"));
         let passed_usec = match (last_unix_usec, raw_passed) {
             (Some(last_u), _)
@@ -241,22 +292,22 @@ pub fn parse_timers_json(
 }
 
 fn clean_timer_text_cell(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "-" || trimmed.eq_ignore_ascii_case("n/a") {
+    let clean = sanitize_timer_text(raw, MAX_TIMER_TEXT_CHARS);
+    if clean.is_empty() || clean == "-" || clean.eq_ignore_ascii_case("n/a") {
         None
     } else {
-        Some(trimmed.split_whitespace().collect::<Vec<_>>().join(" "))
+        Some(clean)
     }
 }
 
 /// Extract leading datetime (`"Fri 2026-12-18 05:51:03 EST"`) or `"-"` / `"n/a"` and the
 /// trailing duration (`"16min"`, `"2 days"`, `"43min ago"`, `"-"`) from a half-row slice.
 fn split_datetime_and_duration(segment: &str) -> (Option<String>, Option<String>) {
-    let trimmed = segment.trim();
-    if trimmed.is_empty() {
+    let sanitized = sanitize_timer_text(segment, MAX_TIMER_TEXT_CHARS);
+    if sanitized.is_empty() {
         return (None, None);
     }
-    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let tokens: Vec<&str> = sanitized.split_whitespace().collect();
     if tokens.is_empty() {
         return (None, None);
     }
@@ -287,15 +338,21 @@ fn split_datetime_and_duration(segment: &str) -> (Option<String>, Option<String>
         return (None, dur);
     }
 
-    (Some(trimmed.to_string()), None)
+    (Some(sanitized), None)
 }
 
 /// Graceful plain-text fallback parser for `LC_ALL=C systemctl [--user] list-timers --all --no-pager`.
 pub fn parse_timers_text(raw: &str, scope: TimerScope) -> Vec<SystemdTimerInfo> {
+    if raw.len() > MAX_TIMER_INPUT_BYTES {
+        return Vec::new();
+    }
     let mut timers = Vec::new();
     let mut last_col_hint: Option<usize> = None;
 
     for line in raw.lines() {
+        if timers.len() >= MAX_TIMER_ENTRIES {
+            break;
+        }
         let trimmed = line.trim();
         if trimmed.is_empty()
             || trimmed.ends_with("timers listed.")
@@ -342,7 +399,7 @@ pub fn parse_timers_text(raw: &str, scope: TimerScope) -> Vec<SystemdTimerInfo> 
             (&schedule_prefix[..col], &schedule_prefix[col..])
         } else {
             // Heuristic fallback if header wasn't aligned: look for second `YYYY-MM-DD` date token.
-            let mid = schedule_prefix.len() / 2;
+            let mid = schedule_prefix.chars().count() / 2;
             let split_at = schedule_prefix.char_indices().nth(mid).map_or(0, |(i, _)| i);
             (&schedule_prefix[..split_at], &schedule_prefix[split_at..])
         };
@@ -375,11 +432,14 @@ pub fn parse_timers_text(raw: &str, scope: TimerScope) -> Vec<SystemdTimerInfo> 
 }
 
 pub(super) fn parse_timer_units_state_json(raw: &str) -> HashMap<String, (String, String, String)> {
+    if raw.len() > MAX_TIMER_INPUT_BYTES {
+        return HashMap::new();
+    }
     let Ok(arr) = serde_json::from_str::<Vec<Value>>(raw) else {
         return HashMap::new();
     };
-    let mut map = HashMap::with_capacity(arr.len());
-    for item in arr {
+    let mut map = HashMap::with_capacity(arr.len().min(MAX_TIMER_ENTRIES));
+    for item in arr.into_iter().take(MAX_TIMER_ENTRIES) {
         let Some(unit) = item
             .get("unit")
             .and_then(Value::as_str)
@@ -391,21 +451,19 @@ pub(super) fn parse_timer_units_state_json(raw: &str) -> HashMap<String, (String
         let active = item
             .get("active")
             .and_then(Value::as_str)
-            .unwrap_or("unknown")
-            .trim()
-            .to_string();
+            .map(|s| sanitize_timer_text(s, 64))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "unknown".to_string());
         let sub = item
             .get("sub")
             .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_string();
+            .map(|s| sanitize_timer_text(s, 64))
+            .unwrap_or_default();
         let desc = item
             .get("description")
             .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_string();
+            .map(|s| sanitize_timer_text(s, MAX_TIMER_TEXT_CHARS))
+            .unwrap_or_default();
         map.insert(unit.to_string(), (active, sub, desc));
     }
     map

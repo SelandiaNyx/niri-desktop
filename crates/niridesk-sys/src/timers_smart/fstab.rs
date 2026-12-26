@@ -15,6 +15,26 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::system_ops::unescape_proc_mounts_field;
+use crate::window_rules::is_bidi_format_char;
+
+const MAX_FSTAB_ENTRIES: usize = 512;
+const MAX_FSTAB_FIELD_CHARS: usize = 512;
+
+fn sanitize_fstab_field(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| !c.is_control() && !is_bidi_format_char(c))
+        .take(MAX_FSTAB_FIELD_CHARS)
+        .collect()
+}
+
+fn is_safe_disk_id_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && !seg.contains('/')
+        && !seg.contains('\0')
+        && !seg.contains("..")
+}
 
 /// Structured `/etc/fstab` record enriched with live mount status from `/proc/mounts` and `/proc/swaps`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,17 +62,33 @@ fn normalize_mountpoint_key(raw: &str) -> String {
 fn resolve_source_device_path(spec: &str, disk_by_dir: Option<&Path>) -> Option<String> {
     let base = disk_by_dir.unwrap_or_else(|| Path::new("/dev/disk"));
     if spec.starts_with("/dev/") {
+        if spec.contains('\0')
+            || Path::new(spec)
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return None;
+        }
         return fs::canonicalize(spec)
             .ok()
             .and_then(|p| p.to_str().map(ToOwned::to_owned))
             .or_else(|| Some(spec.to_string()));
     }
     let link = if let Some(uuid) = spec.strip_prefix("UUID=") {
+        if !is_safe_disk_id_segment(uuid) {
+            return None;
+        }
         base.join("by-uuid").join(uuid)
     } else if let Some(puuid) = spec.strip_prefix("PARTUUID=") {
+        if !is_safe_disk_id_segment(puuid) {
+            return None;
+        }
         base.join("by-partuuid").join(puuid)
     } else {
         let label = spec.strip_prefix("LABEL=")?;
+        if !is_safe_disk_id_segment(label) {
+            return None;
+        }
         base.join("by-label").join(label)
     };
     fs::canonicalize(link)
@@ -127,6 +163,9 @@ pub(super) fn parse_fstab_with_live_mounts_and_disk_dir(
     let mut entries = Vec::new();
 
     for line in fstab_raw.lines() {
+        if entries.len() >= MAX_FSTAB_ENTRIES {
+            break;
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
@@ -136,10 +175,10 @@ pub(super) fn parse_fstab_with_live_mounts_and_disk_dir(
             continue;
         }
 
-        let source = unescape_proc_mounts_field(cols[0]);
-        let mountpoint = unescape_proc_mounts_field(cols[1]);
-        let fs_type = cols[2].to_string();
-        let options = cols[3].to_string();
+        let source = sanitize_fstab_field(&unescape_proc_mounts_field(cols[0]));
+        let mountpoint = sanitize_fstab_field(&unescape_proc_mounts_field(cols[1]));
+        let fs_type = sanitize_fstab_field(cols[2]);
+        let options = sanitize_fstab_field(cols[3]);
         let dump = cols
             .get(4)
             .and_then(|s| s.parse::<u8>().ok())
@@ -192,8 +231,8 @@ pub(super) fn parse_fstab_with_live_mounts_and_disk_dir(
             dump,
             pass,
             live_mounted,
-            live_source,
-            live_fs_type,
+            live_source: live_source.map(|s| sanitize_fstab_field(&s)),
+            live_fs_type: live_fs_type.map(|s| sanitize_fstab_field(&s)),
         });
     }
 

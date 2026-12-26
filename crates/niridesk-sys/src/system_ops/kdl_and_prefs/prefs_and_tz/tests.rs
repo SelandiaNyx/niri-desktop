@@ -159,3 +159,55 @@ async fn iana_timezone_validation_rejects_traversal_and_invalid_chars() {
     let err = set_system_timezone("../UTC").await.unwrap_err();
     assert!(matches!(err, SystemOpsError::Validation(_)));
 }
+
+#[tokio::test]
+async fn prefs_reject_bidi_control_desktop_ids_and_clamp_font_sizes_and_locale() {
+    let overlong = format!("{}.desktop", "a".repeat(250));
+    for invalid in [
+        "app\\evil.desktop",
+        "../app.desktop",
+        "app name.desktop",
+        "app\u{202E}.desktop",
+        "app\n.desktop",
+        overlong.as_str(),
+    ] {
+        let err = set_default_app(DefaultAppRole::Browser, invalid)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SystemOpsError::Validation(_)), "expected error for {invalid:?}");
+    }
+
+    let tmp_dir = env::temp_dir().join(format!(
+        "niridesk-prefs-bidi-{}-{}",
+        std::process::id(),
+        current_unix_ms()
+    ));
+    fs::create_dir_all(&tmp_dir).unwrap();
+
+    let app_path = tmp_dir.join("appearance.json");
+    let app = AppearanceConfigFile {
+        font_size: f64::NAN,
+        mono_size: 999.0,
+        font: "Noto\u{202E}\x07 Sans".to_string(),
+        mono_font: "JetBrains\nMono".to_string(),
+        icon_theme: Some("Papirus\u{061C}".to_string()),
+        ..AppearanceConfigFile::default()
+    };
+    app.save_to(&app_path).unwrap();
+    let loaded_app = AppearanceConfigFile::load_from(&app_path);
+    assert_eq!(loaded_app.font_size, 14.0);
+    assert_eq!(loaded_app.mono_size, 48.0);
+    assert_eq!(loaded_app.font, "Noto Sans");
+    assert_eq!(loaded_app.mono_font, "JetBrainsMono");
+    assert_eq!(loaded_app.icon_theme.as_deref(), Some("Papirus"));
+
+    let lang_path = tmp_dir.join("language.json");
+    let lang = LanguageConfigFile {
+        session_locale: "en_US.UTF-8\nINJECT=1".to_string(),
+        ..LanguageConfigFile::default()
+    };
+    lang.save_to(&lang_path).unwrap();
+    assert!(LanguageConfigFile::load_from(&lang_path).session_locale.is_empty());
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}

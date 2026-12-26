@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::deep_kernel::{read_trimmed_file, read_u64_file};
+use crate::deep_kernel::{read_trimmed_file, read_u64_file, strip_bidi_and_control};
 use crate::hardware::is_device_runtime_suspended;
 
 const HWMON_SYSFS_ROOT: &str = "/sys/class/hwmon";
@@ -142,12 +142,18 @@ pub fn probe_all_hwmon_sensors_in(hwmon_root: &Path) -> Vec<HwmonSensorReading> 
         if dev_dir.exists() && is_device_runtime_suspended(&dev_dir) {
             continue;
         }
-        let Some(chip_name) = read_trimmed_file(&dir.join("name")) else {
+        let Some(raw_chip_name) = read_trimmed_file(&dir.join("name")) else {
             continue;
         };
-        let category = classify_hwmon_chip(&chip_name);
+        let category = classify_hwmon_chip(&raw_chip_name);
+        let chip_name = strip_bidi_and_control(&raw_chip_name);
+        if chip_name.is_empty() {
+            continue;
+        }
         let device_model = if category == SensorCategory::Storage {
             read_trimmed_file(&dev_dir.join("model"))
+                .map(|m| strip_bidi_and_control(&m))
+                .filter(|m| !m.is_empty())
         } else {
             None
         };
@@ -176,6 +182,8 @@ pub fn probe_all_hwmon_sensors_in(hwmon_root: &Path) -> Vec<HwmonSensorReading> 
                 continue;
             }
             let raw_label = read_trimmed_file(&dir.join(format!("temp{idx}_label")))
+                .map(|s| strip_bidi_and_control(&s))
+                .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| format!("temp{idx}"));
             let label = match device_model.as_deref() {
                 Some(model) => format!("{model} ({raw_label})"),
@@ -200,6 +208,8 @@ pub fn probe_all_hwmon_sensors_in(hwmon_root: &Path) -> Vec<HwmonSensorReading> 
                 continue;
             }
             let label = read_trimmed_file(&dir.join(format!("fan{idx}_label")))
+                .map(|s| strip_bidi_and_control(&s))
+                .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| format!("Fan {idx}"));
             out.push(HwmonSensorReading {
                 chip_name: chip_name.clone(),

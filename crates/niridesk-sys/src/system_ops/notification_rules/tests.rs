@@ -375,3 +375,54 @@ fn load_dnd_schedule_degrades_on_symlinked_or_oversized_json() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn rule_count_cap_id_bounds_and_canonical_17_char_bidi_sanitization() {
+    use super::engine::build_silence_app_rule;
+    use super::sanitize::{
+        MAX_NOTIFICATION_RULE_ID_BYTES, MAX_NOTIFICATION_RULES, sanitize_notification_rule_label,
+        sanitize_swaync_rule_id,
+    };
+
+    // Canonical 17-char Bidi/format set + whitespace-first control handling.
+    let bidi_all = "\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}";
+    let dirty = format!("  Slack\t{bidi_all}Chat\n\r\x07\x1bPro  ");
+    assert_eq!(sanitize_notification_rule_label(&dirty, 64), "Slack Chat Pro");
+    assert_eq!(sanitize_notification_rule_label(bidi_all, 64), "");
+
+    let silenced = build_silence_app_rule(&dirty).unwrap();
+    assert_eq!(silenced.name, "Slack Chat Pro");
+    assert!(silenced.id.len() <= MAX_NOTIFICATION_RULE_ID_BYTES);
+    assert!(build_silence_app_rule(bidi_all).is_err());
+    assert!(build_silence_app_rule("bad\0app").is_err());
+    assert!(build_silence_app_rule(&"a".repeat(200)).is_err());
+
+    // Oversized ASCII slug must stay bounded under MAX_NOTIFICATION_RULE_ID_BYTES.
+    let long_id = silence_app_rule_id(&"x".repeat(500));
+    assert!(long_id.len() <= MAX_NOTIFICATION_RULE_ID_BYTES);
+    let dirty_key_id = sanitize_swaync_rule_id(&format!("rule\u{202E}{}", "k".repeat(400)));
+    assert!(dirty_key_id.len() <= MAX_NOTIFICATION_RULE_ID_BYTES);
+    assert!(!dirty_key_id.chars().any(char::is_control));
+
+    // Rule count cap enforced in `new()` and `upsert_silence_app_rule()`.
+    let mut many: Vec<NotificationRule> = (0..(MAX_NOTIFICATION_RULES + 25))
+        .map(|i| NotificationRule {
+            id: format!("r-{i}"),
+            name: format!("Rule {i}"),
+            enabled: true,
+            app_name_regex: None,
+            summary_regex: None,
+            body_regex: None,
+            category_regex: None,
+            desktop_entry_regex: None,
+            urgency_regex: None,
+            action: NotificationRuleAction::ShowNormal,
+        })
+        .collect();
+    assert_eq!(
+        NotificationRuleEngine::new(many.clone()).rules().len(),
+        MAX_NOTIFICATION_RULES
+    );
+    many.truncate(MAX_NOTIFICATION_RULES);
+    assert!(upsert_silence_app_rule(&mut many, "New App").is_err());
+}

@@ -28,12 +28,15 @@ use crate::system_ops::{
 use super::kdl_codec::{parse_custom_window_rules_from_kdl, upsert_custom_window_rules_in_kdl};
 use super::validation::{
     CUSTOM_WINDOW_RULES_FILE_HEADER, CUSTOM_WINDOW_RULES_REL_PATH, CustomWindowRule,
-    validate_no_control_chars,
+    is_bidi_format_char, validate_no_control_chars,
 };
 
 const NIRI_VALIDATE_TIMEOUT: Duration = Duration::from_secs(5);
 const DBUS_NOTIFY_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) const MAX_CUSTOM_WINDOW_RULES_BYTES: usize = 512 * 1024;
+const MAX_NOTIFICATION_APP_BYTES: usize = 128;
+const MAX_NOTIFICATION_SUMMARY_BYTES: usize = 256;
+const MAX_NOTIFICATION_BODY_BYTES: usize = 4096;
 
 /// Transport used to dispatch a live test notification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,11 +219,27 @@ pub fn build_notify_send_args(
             "test notification app name and summary must not be empty".into(),
         ));
     }
+    if clean_app.len() > MAX_NOTIFICATION_APP_BYTES
+        || clean_summary.len() > MAX_NOTIFICATION_SUMMARY_BYTES
+        || clean_body.len() > MAX_NOTIFICATION_BODY_BYTES
+    {
+        return Err(SystemOpsError::Validation(
+            "test notification field exceeds maximum allowed length".into(),
+        ));
+    }
+    if clean_app.starts_with('-') || clean_summary.starts_with('-') {
+        return Err(SystemOpsError::Validation(
+            "notification app name and summary must not start with '-'".into(),
+        ));
+    }
     validate_no_control_chars("notification app name", clean_app)?;
     validate_no_control_chars("notification summary", clean_summary)?;
-    if clean_body.contains('\0') {
+    if clean_body
+        .chars()
+        .any(|c| is_bidi_format_char(c) || (c.is_control() && !matches!(c, '\n' | '\t')))
+    {
         return Err(SystemOpsError::Validation(
-            "notification body must not contain NUL bytes".into(),
+            "notification body must not contain Bidi or unsafe control characters".into(),
         ));
     }
 

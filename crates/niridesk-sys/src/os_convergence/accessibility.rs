@@ -177,8 +177,8 @@ fn gtk_animations_disabled_from_ini(path: &Path) -> Option<bool> {
     let raw = fs_safe::read_string_bounded_strict(path, MAX_GTK_INI_BYTES, false).ok()?;
     for line in raw.lines() {
         let trimmed = line.trim();
-        if let Some(val) = trimmed.strip_prefix("gtk-enable-animations")
-            && let Some((_, rhs)) = val.split_once('=')
+        if let Some((k, rhs)) = trimmed.split_once('=')
+            && k.trim() == "gtk-enable-animations"
         {
             let v = rhs.trim().to_ascii_lowercase();
             return Some(matches!(v.as_str(), "0" | "false" | "no"));
@@ -259,7 +259,11 @@ fn write_kdl_file_safe(path: &Path, content: &str, validate_root: Option<&Path>)
         && root.join("config.kdl").is_file()
         && let Ok(mut cmd) = sanitized_std_command("niri", SessionEnvScope::Minimal)
     {
-        let prev = fs_safe::read_string_bounded_strict(path, 512 * 1024, false).ok();
+        let prev = match fs_safe::read_string_bounded_strict(path, 512 * 1024, false) {
+            Ok(s) => Some(s),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
         fs_safe::atomic_write_bytes_strict(path, content.as_bytes(), 0o644, true)?;
         let cfg_str = root.join("config.kdl");
         cmd.args(["validate", "-c"]).arg(&cfg_str);
@@ -273,6 +277,8 @@ fn write_kdl_file_safe(path: &Path, content: &str, validate_root: Option<&Path>)
         if !ok {
             if let Some(old) = prev {
                 let _ = fs_safe::atomic_write_bytes_strict(path, old.as_bytes(), 0o644, true);
+            } else {
+                let _ = fs::remove_file(path);
             }
             return Err(SystemOpsError::Validation(format!(
                 "niri validate rejected updated {}",
@@ -319,7 +325,12 @@ pub fn apply_accessibility_state_in(
     }
 
     let input_kdl_path = niri_dir.join("conf/input.kdl");
-    let existing_input = fs_safe::read_string_bounded_strict(&input_kdl_path, 512 * 1024, false).ok();
+    let existing_input = match fs_safe::read_string_bounded_strict(&input_kdl_path, 512 * 1024, false)
+    {
+        Ok(s) => Some(s),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
     let cursor_theme = InputSettingsKdl::load_from(&input_kdl_path)
         .ok()
         .map(|i| i.xcursor_theme)

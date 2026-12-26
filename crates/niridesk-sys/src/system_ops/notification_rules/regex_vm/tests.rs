@@ -78,4 +78,25 @@ fn parser_rejects_malformed_and_unsupported_syntax() {
     assert!(CompiledPattern::compile(r"[a-z\", false).is_err());
     assert!(CompiledPattern::compile(r"(?:unclosed", false).is_err());
     assert!(CompiledPattern::compile(r"(?<=a)b", false).is_err());
+    assert!(CompiledPattern::compile("a\0b", false).is_err());
+}
+
+#[test]
+fn parser_bounds_flat_scoped_flags_length_and_ast_nodes() {
+    // Repeated flat inline flags `(?i)(?i)...` must NOT bypass MAX_REGEX_DEPTH.
+    let flat_flags = format!("{}a", "(?i)".repeat(80));
+    assert!(CompiledPattern::compile(&flat_flags, false).is_err());
+
+    // Oversized patterns and excessive flat alternations must be rejected cleanly.
+    let too_long = "a".repeat(2048);
+    assert!(CompiledPattern::compile(&too_long, false).is_err());
+
+    // 512 alternations = 1023 chars (<= 1024 length cap) and 513 AST nodes (> 512 node cap).
+    let many_alts = vec!["a"; 512].join("|");
+    assert!(CompiledPattern::compile(&many_alts, false).is_err());
+
+    // Oversized haystack is truncated safely without panicking or hanging.
+    let pat = CompiledPattern::compile("needle", false).expect("valid pattern");
+    let huge = format!("{}needle", "x".repeat(16_384));
+    assert!(!pat.is_match_notempty(&huge));
 }

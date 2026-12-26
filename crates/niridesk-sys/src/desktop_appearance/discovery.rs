@@ -16,7 +16,7 @@ use crate::polkit::run_command_output_bounded_async;
 
 use super::types_and_validation::{
     CursorThemeInfo, FontCatalogSnapshot, IconThemeInfo, default_icon_search_dirs,
-    validate_font_family_name, validate_theme_id,
+    sanitize_appearance_text, validate_font_family_name, validate_theme_id,
 };
 use super::{FC_LIST_TIMEOUT, MAX_ICON_SCAN_ENTRIES_PER_DIR};
 
@@ -248,10 +248,16 @@ fn parse_icon_theme_index(content: &str) -> Option<ParsedIconIndex> {
         };
         let key = raw_k.trim();
         let val = raw_v.trim();
-        if key == "Name" && !val.is_empty() && parsed.name.is_none() {
-            parsed.name = Some(val.to_string());
-        } else if key == "Comment" && !val.is_empty() && parsed.comment.is_none() {
-            parsed.comment = Some(val.to_string());
+        if key == "Name" && parsed.name.is_none() {
+            let clean = sanitize_appearance_text(val);
+            if !clean.is_empty() {
+                parsed.name = Some(clean);
+            }
+        } else if key == "Comment" && parsed.comment.is_none() {
+            let clean = sanitize_appearance_text(val);
+            if !clean.is_empty() {
+                parsed.comment = Some(clean);
+            }
         } else if key == "Directories" && !val.is_empty() {
             parsed.has_directories = true;
         } else if key == "Hidden" {

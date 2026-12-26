@@ -274,6 +274,14 @@ pub async fn run_screen_ocr(
     preferred_lang: Option<&str>,
     _copy_to_clipboard: bool,
 ) -> Result<OcrOutcome, CaptureError> {
+    if preferred_lang
+        .map(str::trim)
+        .is_some_and(|lang| !lang.is_empty() && !is_safe_tesseract_lang_spec(lang))
+    {
+        return Err(CaptureError::CommandFailed(
+            "rejected unsafe OCR language specification".into(),
+        ));
+    }
     let mut cmd = sanitized_niridesk_capture_tokio_command()?;
     let args = build_niridesk_capture_ocr_args(preferred_lang);
     cmd.args(&args);

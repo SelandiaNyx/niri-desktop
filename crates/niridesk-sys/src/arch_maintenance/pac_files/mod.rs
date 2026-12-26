@@ -38,8 +38,12 @@ pub(super) const MAX_DISPLAY_PATH_CHARS: usize = 512;
 /// Hardened Polkit apply script enforcing non-symlink parent dirs, regular non-symlink source,
 /// non-symlink/non-directory target (and regular target when replacing), and `--` option guards.
 pub(super) const APPLY_PACNEW_PKEXEC_SCRIPT: &str = concat!(
-    "[ -n \"$1\" ] && [ -n \"$2\" ] && ",
-    "p1=$(dirname -- \"$1\") && p2=$(dirname -- \"$2\") && ",
+    "[ -n \"$1\" ] && [ -n \"$2\" ] && [ \"$1\" != \"$2\" ] && ",
+    // Append a sentinel before closing `$(...)` so trailing `\n` in a parent directory name
+    // is never silently stripped by POSIX command substitution.
+    "p1=$(dirname -- \"$1\" && printf .) && p1=${p1%??} && ",
+    "p2=$(dirname -- \"$2\" && printf .) && p2=${p2%??} && ",
+    "[ -n \"$p1\" ] && [ -n \"$p2\" ] && ",
     "[ -d \"$p1\" ] && [ ! -L \"$p1\" ] && [ -d \"$p2\" ] && [ ! -L \"$p2\" ] && ",
     "[ ! -L \"$1\" ] && [ -f \"$1\" ] && ",
     "[ ! -L \"$2\" ] && [ ! -d \"$2\" ] && ",
@@ -100,5 +104,6 @@ pub use resolve::{
 pub use scanner::{scan_pac_files, scan_pac_files_in, scan_pac_files_in_with_limits};
 pub use validate::validate_etc_pac_path;
 
-// Shared internally with sibling `arch_maintenance::config_backups`.
+// Shared internally with sibling `arch_maintenance::{config_backups, kernel_modules}`.
+pub(super) use sanitize::sanitize_display_path;
 pub(super) use validate::{PacReadIssue, has_parent_dir_traversal, read_utf8_file_bounded};

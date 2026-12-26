@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 
-use super::io_and_paths::sanitize_desktop_value;
+use super::io_and_paths::{is_bidi_or_format_char, sanitize_desktop_value};
 use crate::apps_and_store::DesktopAppEntry;
 use crate::system_ops::SystemOpsError;
 
@@ -163,6 +163,12 @@ fn push_optional_line(lines: &mut Vec<String>, key: &str, raw: Option<&str>) {
     }
 }
 
+fn sanitize_preserved_line(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| !c.is_control() && !is_bidi_or_format_char(c))
+        .collect()
+}
+
 /// Rewrite or insert `Hidden=` and `X-GNOME-Autostart-enabled=` inside `[Desktop Entry]`,
 /// preserving all unrelated keys and subsequent sections (e.g. `[Desktop Action ...]`).
 pub(super) fn upsert_desktop_autostart_flags(
@@ -179,7 +185,8 @@ pub(super) fn upsert_desktop_autostart_flags(
     let gnome_line = format!("X-GNOME-Autostart-enabled={gnome_enabled}");
 
     for raw_line in content.lines() {
-        let trimmed = raw_line.trim();
+        let clean_line = sanitize_preserved_line(raw_line);
+        let trimmed = clean_line.trim();
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
             if in_desktop_entry && !flags_written {
                 out_lines.push(hidden_line.clone());
@@ -190,7 +197,7 @@ pub(super) fn upsert_desktop_autostart_flags(
             if in_desktop_entry {
                 saw_desktop_entry = true;
             }
-            out_lines.push(raw_line.to_string());
+            out_lines.push(clean_line);
             continue;
         }
         if in_desktop_entry
@@ -201,7 +208,7 @@ pub(super) fn upsert_desktop_autostart_flags(
                 continue;
             }
         }
-        out_lines.push(raw_line.to_string());
+        out_lines.push(clean_line);
     }
 
     if !saw_desktop_entry {

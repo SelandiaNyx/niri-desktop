@@ -10,6 +10,15 @@
 use super::parse::extract_preserved_mangohud_overrides;
 use super::types::{MangoHudPosition, MangoHudPreset};
 
+/// Validate a PCI BDF string strictly (hex digits, `:`, `.`, length `<= 32`) to prevent injection.
+pub(super) fn sanitize_pci_dev(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|s| {
+        !s.is_empty()
+            && s.len() <= 32
+            && s.chars().all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.'))
+    })
+}
+
 /// Render a clean, valid MangoHud 0.8+ configuration string for `preset` and `position`,
 /// preserving any non-style timing/hotkey/font user directives found in `existing_raw`.
 pub fn render_mangohud_config(
@@ -25,9 +34,7 @@ pub fn render_mangohud_config(
     ));
 
     // Only emit syntactically valid PCI BDF characters to prevent directive/newline injection.
-    let clean_pci = pci_dev
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.')));
+    let clean_pci = sanitize_pci_dev(pci_dev);
 
     match preset {
         MangoHudPreset::Minimal => {

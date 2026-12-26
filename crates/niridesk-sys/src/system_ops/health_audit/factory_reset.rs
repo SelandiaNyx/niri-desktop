@@ -51,7 +51,8 @@ pub async fn restore_factory_defaults_transactional(
 
     let (previous_contents, preserved_guards, reset_files) =
         tokio::task::spawn_blocking(move || -> Result<_, SystemOpsError> {
-            fs::create_dir_all(snap_dir_clone.parent().unwrap_or(Path::new(".")))?;
+            let snap_parent = snap_dir_clone.parent().unwrap_or(Path::new("."));
+            crate::fs_safe::ensure_owned_private_dir(snap_parent)?;
             fs::DirBuilder::new().mode(0o700).create(&snap_dir_clone)?;
 
             let desktop_kdl_path = niri_dir_owned.join("conf/desktop-settings.kdl");
@@ -60,20 +61,24 @@ pub async fn restore_factory_defaults_transactional(
             let power_path = state_dir_owned.join("power.json");
             let night_path = state_dir_owned.join("night-light.json");
 
-            let managed_targets: [(&str, &PathBuf, u32); 5] = [
-                ("desktop-settings.kdl", &desktop_kdl_path, 0o644),
-                ("appearance.json", &appearance_path, 0o644),
-                ("performance.json", &perf_path, 0o600),
-                ("power.json", &power_path, 0o600),
-                ("night-light.json", &night_path, 0o600),
+            let managed_targets: [(&str, &PathBuf, u32, bool); 5] = [
+                ("desktop-settings.kdl", &desktop_kdl_path, 0o644, false),
+                ("appearance.json", &appearance_path, 0o644, true),
+                ("performance.json", &perf_path, 0o600, true),
+                ("power.json", &power_path, 0o600, true),
+                ("night-light.json", &night_path, 0o600, true),
             ];
 
             // 1. Capture pre-reset snapshot & in-memory rollback buffers with original modes
             let mut previous_contents: Vec<(PathBuf, u32, Option<Vec<u8>>)> = Vec::new();
-            for (name, path, fallback_mode) in &managed_targets {
-                match crate::fs_safe::read_bytes_bounded_strict(path, 2 * 1024 * 1024, false) {
+            for (name, path, fallback_mode, reject_symlink) in &managed_targets {
+                match crate::fs_safe::read_bytes_bounded_strict(
+                    path,
+                    2 * 1024 * 1024,
+                    *reject_symlink,
+                ) {
                     Ok(bytes) => {
-                        let existing_mode = fs::metadata(path)
+                        let existing_mode = fs::symlink_metadata(path)
                             .map(|m| m.permissions().mode() & 0o777)
                             .unwrap_or(*fallback_mode);
                         atomic_write_file(&snap_dir_clone.join(name), &bytes, 0o600)?;
@@ -143,13 +148,30 @@ pub async fn restore_factory_defaults_transactional(
                 "end_hour": 7
             });
 
-            atomic_write_file(&desktop_kdl_path, default_desktop_kdl.as_bytes(), 0o644)?;
-            default_appearance.save_to(&appearance_path)?;
-            atomic_write_file(&perf_path, &serde_json::to_vec_pretty(&default_perf)?, 0o600)?;
-            atomic_write_file(&power_path, &serde_json::to_vec_pretty(&default_power)?, 0o600)?;
-            atomic_write_file(&night_path, &serde_json::to_vec_pretty(&default_night)?, 0o600)?;
+            // Roll back any already-written targets if a subsequent default write fails midway.
+            let write_res: Result<(), SystemOpsError> = (|| {
+                atomic_write_file(&desktop_kdl_path, default_desktop_kdl.as_bytes(), 0o644)?;
+                default_appearance.save_to(&appearance_path)?;
+                atomic_write_file(&perf_path, &serde_json::to_vec_pretty(&default_perf)?, 0o600)?;
+                atomic_write_file(&power_path, &serde_json::to_vec_pretty(&default_power)?, 0o600)?;
+                atomic_write_file(&night_path, &serde_json::to_vec_pretty(&default_night)?, 0o600)?;
+                Ok(())
+            })();
+            if let Err(err) = write_res {
+                for (path, orig_mode, prev) in previous_contents {
+                    match prev {
+                        Some(bytes) => {
+                            let _ = atomic_write_file(&path, &bytes, orig_mode);
+                        }
+                        None => {
+                            let _ = fs::remove_file(&path);
+                        }
+                    }
+                }
+                return Err(err);
+            }
 
-            let reset_files = managed_targets.iter().map(|(_, p, _)| (*p).clone()).collect();
+            let reset_files = managed_targets.iter().map(|(_, p, _, _)| (*p).clone()).collect();
             Ok((previous_contents, preserved_guards, reset_files))
         })
         .await

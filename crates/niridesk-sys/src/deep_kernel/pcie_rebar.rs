@@ -13,7 +13,7 @@ use crate::hardware::{
 };
 use super::{
     DRI_LIB_DIR, IORESOURCE_MEM, PCI_SYSFS_ROOT, REBAR_BAR_THRESHOLD_BYTES, VULKAN_ICD_DIR,
-    read_trimmed_file, read_u64_file,
+    read_trimmed_file, read_u64_file, strip_bidi_and_control,
 };
 
 // ---------------------------------------------------------------------------
@@ -35,12 +35,27 @@ pub struct GpuHardwareDepthInfo {
 }
 
 fn parse_pci_link_speed(raw: Option<String>) -> Option<String> {
-    let val = raw?;
+    let val = strip_bidi_and_control(&raw?);
     if val.eq_ignore_ascii_case("unknown") || val.is_empty() {
         None
     } else {
         Some(val)
     }
+}
+
+fn strip_single_hex_prefix(s: &str) -> &str {
+    s.strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s)
+}
+
+fn is_safe_pci_bdf(bdf: &str) -> bool {
+    !bdf.is_empty()
+        && bdf.len() <= 32
+        && !bdf.contains("..")
+        && bdf
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.'))
 }
 
 fn parse_pci_link_width(raw: Option<String>) -> Option<u8> {
@@ -63,13 +78,13 @@ pub fn parse_pci_resource_rebar(raw: &str) -> bool {
         else {
             continue;
         };
-        let Ok(start) = u64::from_str_radix(start_s.trim_start_matches("0x"), 16) else {
+        let Ok(start) = u64::from_str_radix(strip_single_hex_prefix(start_s), 16) else {
             continue;
         };
-        let Ok(end) = u64::from_str_radix(end_s.trim_start_matches("0x"), 16) else {
+        let Ok(end) = u64::from_str_radix(strip_single_hex_prefix(end_s), 16) else {
             continue;
         };
-        let Ok(flags) = u64::from_str_radix(flags_s.trim_start_matches("0x"), 16) else {
+        let Ok(flags) = u64::from_str_radix(strip_single_hex_prefix(flags_s), 16) else {
             continue;
         };
         if (flags & IORESOURCE_MEM) == 0 || end <= start {
@@ -115,15 +130,29 @@ pub fn scan_vulkan_icds_in(icd_dir: &Path) -> Vec<String> {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or(lib);
+            let clean_lib = strip_bidi_and_control(lib_name);
+            if clean_lib.is_empty() {
+                continue;
+            }
             let label = match icd_obj.get("api_version").and_then(Value::as_str) {
-                Some(ver) if !ver.trim().is_empty() => format!("{lib_name} ({})", ver.trim()),
-                _ => lib_name.to_string(),
+                Some(ver) => {
+                    let clean_ver = strip_bidi_and_control(ver);
+                    if clean_ver.is_empty() {
+                        clean_lib
+                    } else {
+                        format!("{clean_lib} ({clean_ver})")
+                    }
+                }
+                _ => clean_lib,
             };
             out.insert(label);
             continue;
         }
         if let Some(stem) = path.file_name().and_then(|s| s.to_str()) {
-            out.insert(stem.to_string());
+            let clean_stem = strip_bidi_and_control(stem);
+            if !clean_stem.is_empty() {
+                out.insert(clean_stem);
+            }
         }
     }
     out.into_iter().collect()
@@ -136,7 +165,7 @@ pub fn scan_vaapi_drivers_in(dri_dir: &Path) -> Vec<String> {
     };
     let mut out = BTreeSet::new();
     for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let name = strip_bidi_and_control(&entry.file_name().to_string_lossy());
         if name.ends_with("_drv_video.so") {
             out.insert(name);
         }
@@ -202,9 +231,13 @@ pub fn probe_gpu_hardware_depth_from(
 
     gpus.iter()
         .map(|gpu| {
-            let candidate_pci = pci_root.join(&gpu.pci_bdf);
-            let dev_dir = if candidate_pci.exists() {
-                candidate_pci
+            let dev_dir = if is_safe_pci_bdf(&gpu.pci_bdf) {
+                let candidate_pci = pci_root.join(&gpu.pci_bdf);
+                if candidate_pci.exists() {
+                    candidate_pci
+                } else {
+                    gpu.sysfs_device_path.clone()
+                }
             } else {
                 gpu.sysfs_device_path.clone()
             };

@@ -141,10 +141,20 @@ fn usb_peripheral_probe_skips_root_hubs_and_renders_validated_udev_rules() {
     assert_eq!(polkit_on[5], USB_NO_AUTOSUSPEND_RULES_PATH);
     assert_eq!(polkit_on[6], "20b1");
     assert_eq!(polkit_on[7], "3008");
+    assert!(polkit_on[2].starts_with("umask 077;"));
+    assert!(polkit_on[2].contains("[ -L \"$2\" ]"));
     let polkit_off =
         build_usb_autosuspend_polkit_args(&staged.file_path, "20B1", "3008", false).unwrap();
+    assert!(polkit_off[2].starts_with("umask 077;"));
+    assert!(polkit_off[2].contains("[ -L \"$2\" ]"));
+    assert!(polkit_off[2].contains("[ ! -L \"$d/idVendor\" ]"));
     assert!(polkit_off[2].contains("printf \"auto\""));
     assert_eq!(polkit_off[6], "20b1");
+    assert!(validate_usb_hex_id("0x0X1234", "vid").is_err());
+    let usb_err = validate_usb_hex_id("ab\u{202E}\x07", "vid")
+        .unwrap_err()
+        .to_string();
+    assert!(!usb_err.contains('\u{202E}') && !usb_err.contains('\x07'));
 
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -276,6 +286,70 @@ fn battery_logind_zram_and_maintenance_units_probe_render_and_validate() {
             && !zram_args[2].contains("restart systemd-zram-setup@zram0.service || true"),
         "zram reload errors must propagate with rollback"
     );
+    for script in [&logind_args[2], &bat_args[2], &zram_args[2]] {
+        assert!(script.starts_with("umask 077;"), "missing umask 077: {script}");
+        assert!(script.contains("[ -L \"$2\" ]"), "missing symlink guard: {script}");
+        assert!(script.contains("if [ -n \"$orig\" ]; then rm -f -- \"$orig\"; fi;"));
+    }
+    let zram_bidi_err = render_zram_generator_conf("ram\u{202E}/2", "zstd")
+        .unwrap_err()
+        .to_string();
+    assert!(!zram_bidi_err.contains('\u{202E}'));
+    assert!(zram_bidi_err.contains("control/bidi"));
+    let bat_err = validate_battery_name("BAT\u{202E}\x07").unwrap_err().to_string();
+    assert!(!bat_err.contains('\u{202E}') && !bat_err.contains('\x07'));
+    let unit_err = build_maintenance_unit_polkit_args("evil\u{202E}\x07.service", true)
+        .unwrap_err()
+        .to_string();
+    assert!(!unit_err.contains('\u{202E}') && !unit_err.contains('\x07'));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn hwmon_and_power_probes_sanitize_bidi_and_bound_extreme_numbers() {
+    let tmp = unique_tmp_dir("sanitize-bounds");
+    let hwmon_root = tmp.join("hwmon");
+    let h0 = hwmon_root.join("hwmon0");
+    fs::create_dir_all(&h0).unwrap();
+    fs::write(h0.join("name"), "coretemp\n").unwrap();
+    fs::write(h0.join("temp1_input"), format!("{}\n", i64::MAX)).unwrap();
+    fs::write(h0.join("temp2_input"), format!("{}\n", i64::MIN)).unwrap();
+    fs::write(h0.join("temp3_input"), "50000\n").unwrap();
+    fs::write(h0.join("temp3_label"), "Core\u{202E}\x07 0\n").unwrap();
+    fs::write(h0.join("fan1_input"), format!("{}\n", u64::MAX)).unwrap();
+    fs::write(h0.join("fan1_label"), "Pump\u{2066}\x07\n").unwrap();
+
+    let readings = probe_all_hwmon_sensors_in(&hwmon_root);
+    assert_eq!(readings.len(), 2);
+    assert_eq!(readings[0].label, "Core 0");
+    assert_eq!(readings[0].temp_c, Some(50.0));
+    assert_eq!(readings[1].label, "Pump");
+    assert_eq!(readings[1].fan_rpm, Some(u32::MAX));
+
+    let ps = tmp.join("ps");
+    let bat = ps.join("BAT0");
+    fs::create_dir_all(&bat).unwrap();
+    fs::write(bat.join("type"), "Battery\n").unwrap();
+    fs::write(bat.join("status"), "Char\u{202E}\x07ging\n").unwrap();
+    let zram_sys = tmp.join("zram0");
+    fs::create_dir_all(&zram_sys).unwrap();
+    fs::write(zram_sys.join("disksize"), "1048576\n").unwrap();
+    fs::write(zram_sys.join("comp_algorithm"), "[bad\u{202E}algo] zstd\n").unwrap();
+    let status = probe_power_hardware_status_in(
+        &PowerProbePaths {
+            power_supply_root: &ps,
+            logind_conf_path: &tmp.join("no_logind"),
+            logind_dropin_dir: &tmp.join("no_logind_d"),
+            zram_conf_path: &tmp.join("no_zram_conf"),
+            proc_swaps_path: &tmp.join("no_swaps"),
+            zram0_sysfs_dir: &zram_sys,
+        },
+        false,
+        false,
+    );
+    assert_eq!(status.battery_status.as_deref(), Some("Charging"));
+    assert_eq!(status.zram_algo, "zstd");
 
     let _ = fs::remove_dir_all(&tmp);
 }

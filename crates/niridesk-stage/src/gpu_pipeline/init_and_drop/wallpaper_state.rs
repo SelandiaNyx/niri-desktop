@@ -50,7 +50,13 @@ pub(super) fn validate_wallpaper_dims(
 
 /// Convert normalized `[0.0, 1.0]` edge luminance p95 values into clamped `0..=1000` permille.
 pub(super) fn edge_luma_p95_to_permille(luma: [f32; 4]) -> [u16; 4] {
-    luma.map(|v| (v.clamp(0.0, 1.0) * 1000.0).round() as u16)
+    luma.map(|v| {
+        if v.is_finite() {
+            (v.clamp(0.0, 1.0) * 1000.0).round() as u16
+        } else {
+            0
+        }
+    })
 }
 
 /// Determine whether an async PBO color-field readback should continue polling.

@@ -135,10 +135,21 @@ pub struct GroupOpSummary {
 
 /// Parse a dedicated cgroup v2 grouping unit from `/proc/<pid>/cgroup`.
 ///
-/// Returns `None` for generic session/root slices so unrelated apps are never falsely collapsed.
+/// Returns `None` for generic session/root slices, traversal segments (`.` / `..`), relative
+/// paths, oversized strings, or control/Bidi characters so unrelated or hostile paths never merge.
 pub fn extract_cgroup_grouping_unit(cgroup_path: &str) -> Option<CgroupGroupUnit> {
-    let trimmed = cgroup_path.trim().trim_matches('/');
-    if trimmed.is_empty() {
+    let raw_trimmed = cgroup_path.trim();
+    if raw_trimmed.is_empty()
+        || raw_trimmed.len() > 4096
+        || !raw_trimmed.starts_with('/')
+        || raw_trimmed
+            .chars()
+            .any(|c| c.is_control() || crate::process_ctrl::is_bidi_format_char(c))
+    {
+        return None;
+    }
+    let trimmed = raw_trimmed.trim_matches('/');
+    if trimmed.is_empty() || trimmed.split('/').any(|seg| seg == "." || seg == "..") {
         return None;
     }
 
@@ -148,6 +159,10 @@ pub fn extract_cgroup_grouping_unit(cgroup_path: &str) -> Option<CgroupGroupUnit
             .strip_prefix("lxc.payload.")
             .or_else(|| seg.strip_prefix("lxc.monitor."))
             && !name.is_empty()
+            && !name.starts_with('-')
+            && !name.starts_with('.')
+            && !name.contains('\\')
+            && !name.chars().any(char::is_whitespace)
         {
             return Some(CgroupGroupUnit::Container {
                 container_key: format!("lxc:{name}"),
@@ -209,11 +224,17 @@ fn parse_scope_root_pid(unit: &str) -> Option<i32> {
     let stem = unit.strip_suffix(".scope")?;
     if let Some(rest) = stem.strip_prefix("run-p") {
         let pid_str = rest.split('-').next()?;
+        if pid_str.is_empty() || !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
         let pid = pid_str.parse::<i32>().ok()?;
         return (pid > 1).then_some(pid);
     }
     if stem.starts_with("app-") {
         let tail = stem.rsplit('-').next()?;
+        if tail.is_empty() || !tail.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
         let pid = tail.parse::<i32>().ok()?;
         return (pid > 1).then_some(pid);
     }

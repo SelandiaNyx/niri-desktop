@@ -291,3 +291,20 @@ fn fallback_probe_reads_sys_net_and_resolv_conf_cleanly() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn rejects_ipv4_zone_id_and_overlong_nm_connection_names() {
+    assert_eq!(
+        parse_resolv_conf_nameservers("nameserver 1.1.1.1%junk\nnameserver fe80::1%eth0\n"),
+        vec!["fe80::1%eth0".to_string()]
+    );
+    assert_eq!(detect_matching_dns_preset(&["1.1.1.1%junk".to_string()]), None);
+    let too_long = "a".repeat(257);
+    assert!(matches!(
+        build_nmcli_dns_modify_args(&too_long, DnsPreset::Cloudflare),
+        Err(SystemOpsError::Validation(_))
+    ));
+    let raw = "GENERAL.DEVICE:eth0\nGENERAL.TYPE:ethernet\nIP4.DNS[1]:1.1.1.1%bad\nIP4.DNS[2]:1.1.1.1\n";
+    let parsed = parse_nmcli_device_show(raw);
+    assert_eq!(parsed[0].dns_servers, vec!["1.1.1.1".to_string()]);
+}

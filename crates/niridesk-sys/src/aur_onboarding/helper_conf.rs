@@ -9,6 +9,7 @@ use crate::db::state_root_dir;
 use crate::fs_safe::{
     atomic_write_bytes_strict, read_bytes_bounded_strict, resolve_xdg_dir_strict,
 };
+use crate::http_client::{is_bidi_format_char, is_blocked_metadata_host, validate_strict_port};
 use crate::system_ops::{ConfigBackupMeta, SystemOpsError, create_config_backup_bytes};
 use super::{OFFICIAL_AUR_URL, PARU_CONF_REL_PATH, YAY_CONFIG_REL_PATH};
 
@@ -62,6 +63,7 @@ pub fn validate_aur_url(raw: &str) -> Result<String, SystemOpsError> {
         || trimmed.chars().any(|c| {
             c.is_whitespace()
                 || c.is_control()
+                || is_bidi_format_char(c)
                 || matches!(
                     c,
                     '"' | '\'' | '`' | ';' | '|' | '&' | '<' | '>' | '#' | '\\' | '$' | '?'
@@ -107,37 +109,26 @@ pub fn validate_aur_url(raw: &str) -> Result<String, SystemOpsError> {
                 "invalid IPv6 host in AUR URL: {trimmed:?}"
             )));
         }
-        if !tail.is_empty() {
-            let Some(port_s) = tail.strip_prefix(':') else {
-                return Err(SystemOpsError::Validation(format!(
-                    "invalid trailing characters after IPv6 host in AUR URL: {trimmed:?}"
-                )));
-            };
-            if port_s.parse::<u16>().ok().filter(|&p| p > 0).is_none() {
-                return Err(SystemOpsError::Validation(format!(
-                    "invalid port in AUR URL: {trimmed:?}"
-                )));
-            }
+        if !tail.is_empty() && !tail.strip_prefix(':').is_some_and(validate_strict_port) {
+            return Err(SystemOpsError::Validation(format!("invalid port in AUR URL: {trimmed:?}")));
+        }
+        if is_blocked_metadata_host(v6) {
+            return Err(SystemOpsError::Validation(format!("AUR host blocked by SSRF policy: {trimmed:?}")));
         }
     } else {
         let host = authority.rsplit_once(':').map_or(authority, |(h, _)| h);
         if host.is_empty()
             || host.starts_with('.')
             || host.ends_with('.')
-            || !host
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+            || !host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+            || is_blocked_metadata_host(host)
         {
-            return Err(SystemOpsError::Validation(format!(
-                "invalid host '{host}' in AUR URL"
-            )));
+            return Err(SystemOpsError::Validation(format!("invalid or blocked host '{host}' in AUR URL")));
         }
         if let Some((_, port_s)) = authority.rsplit_once(':')
-            && port_s.parse::<u16>().ok().filter(|&p| p > 0).is_none()
+            && !validate_strict_port(port_s)
         {
-            return Err(SystemOpsError::Validation(format!(
-                "invalid port in AUR URL: {trimmed:?}"
-            )));
+            return Err(SystemOpsError::Validation(format!("invalid port in AUR URL: {trimmed:?}")));
         }
     }
 

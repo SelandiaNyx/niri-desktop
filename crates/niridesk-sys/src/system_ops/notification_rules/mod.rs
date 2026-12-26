@@ -20,6 +20,7 @@
 mod dnd_schedule;
 mod engine;
 mod regex_vm;
+mod sanitize;
 
 pub use dnd_schedule::{
     DndScheduleConfig, default_dnd_schedule_path, load_dnd_schedule_from, save_dnd_schedule_to,

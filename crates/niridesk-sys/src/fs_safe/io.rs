@@ -101,16 +101,17 @@ pub fn atomic_write_bytes_strict(
     ))
 }
 
-/// Read up to `max_bytes` from a regular file without blocking on FIFOs/devices or following
-/// symlinks (when `reject_symlink` is `true`).
+/// Read up to `max_bytes` along with the open file descriptor's `fstat` metadata from a regular
+/// file without blocking on FIFOs/devices or following symlinks (when `reject_symlink` is `true`).
 ///
 /// Opens once with `O_NONBLOCK | (O_NOFOLLOW)` and inspects `file.metadata()` (`fstat`) on the
-/// open descriptor so there is zero TOCTOU window between metadata checks and reading.
-pub fn read_bytes_bounded_strict(
+/// open descriptor so there is zero TOCTOU window between metadata checks, returned metadata,
+/// and reading.
+pub fn read_bytes_with_metadata_bounded_strict(
     path: &Path,
     max_bytes: usize,
     reject_symlink: bool,
-) -> io::Result<Vec<u8>> {
+) -> io::Result<(fs::Metadata, Vec<u8>)> {
     let flags = libc::O_NONBLOCK | if reject_symlink { libc::O_NOFOLLOW } else { 0 };
     let file = OpenOptions::new()
         .read(true)
@@ -160,7 +161,29 @@ pub fn read_bytes_bounded_strict(
             ),
         ));
     }
-    Ok(buf)
+    Ok((meta, buf))
+}
+
+/// Read up to `max_bytes` from a regular file without blocking on FIFOs/devices or following
+/// symlinks (when `reject_symlink` is `true`).
+pub fn read_bytes_bounded_strict(
+    path: &Path,
+    max_bytes: usize,
+    reject_symlink: bool,
+) -> io::Result<Vec<u8>> {
+    read_bytes_with_metadata_bounded_strict(path, max_bytes, reject_symlink).map(|(_, bytes)| bytes)
+}
+
+/// UTF-8 wrapper over [`read_bytes_with_metadata_bounded_strict`], returning `InvalidData` on
+/// non-UTF-8 content while preserving the exact `fstat` metadata from the open descriptor.
+pub fn read_string_with_metadata_bounded_strict(
+    path: &Path,
+    max_bytes: usize,
+    reject_symlink: bool,
+) -> io::Result<(fs::Metadata, String)> {
+    let (meta, bytes) = read_bytes_with_metadata_bounded_strict(path, max_bytes, reject_symlink)?;
+    let text = String::from_utf8(bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    Ok((meta, text))
 }
 
 /// UTF-8 wrapper over [`read_bytes_bounded_strict`], returning `InvalidData` on non-UTF-8 content.

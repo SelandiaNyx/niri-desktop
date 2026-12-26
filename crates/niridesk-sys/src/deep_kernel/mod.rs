@@ -130,11 +130,41 @@ pub(crate) fn run_pkexec_sync(args: &[String]) -> Result<String, SystemOpsError>
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+pub(crate) fn is_bidi_or_control(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+/// Strip control and canonical 17-char Unicode Bidi/invisible format chars, trimming whitespace.
+pub(crate) fn strip_bidi_and_control(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| !is_bidi_or_control(c))
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Sanitize untrusted input before embedding it in validation or error messages.
+pub(crate) fn sanitize_error_token(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|&c| !is_bidi_or_control(c))
+        .take(max_chars)
+        .collect()
+}
+
 pub(crate) fn backup_etc_file_if_readable(
     target: &Path,
     spec_id: &str,
 ) -> Result<(), SystemOpsError> {
-    if let Ok(bytes) = crate::fs_safe::read_bytes_bounded_strict(target, 256 * 1024, false) {
+    if let Ok(bytes) = crate::fs_safe::read_bytes_bounded_strict(target, 256 * 1024, true) {
         let backups_root = state_root_dir().join("config-backups");
         let _ = create_config_backup_bytes(&backups_root, spec_id, &bytes)?;
     }

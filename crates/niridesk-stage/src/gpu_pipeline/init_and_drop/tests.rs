@@ -47,6 +47,10 @@ fn edge_luma_p95_to_permille_clamps_and_rounds() {
         edge_luma_p95_to_permille([0.1236, 0.5, 0.9994, 0.9996]),
         [124, 500, 999, 1000]
     );
+    assert_eq!(
+        edge_luma_p95_to_permille([f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5]),
+        [0, 0, 0, 500]
+    );
 }
 
 #[test]

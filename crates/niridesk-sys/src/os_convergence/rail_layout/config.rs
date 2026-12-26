@@ -368,7 +368,7 @@ pub fn restore_rail_layout_baseline(path: &Path) -> Result<(RailLayoutConfig, bo
             .filter_map(Result::ok)
             .map(|e| e.path())
             .filter(|p| {
-                p.is_file()
+                p.symlink_metadata().is_ok_and(|m| m.is_file())
                     && p.file_name()
                         .and_then(|n| n.to_str())
                         .is_some_and(|n| n.starts_with(BACKUP_SPEC_ID))
@@ -433,11 +433,5 @@ pub fn is_valid_thermal_zone_query(raw: &str) -> bool {
 }
 
 pub(super) fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
-    raw.chars()
-        .filter(|c| !c.is_control())
-        .collect::<String>()
-        .trim()
-        .chars()
-        .take(max_chars)
-        .collect()
+    crate::passkey::sanitize_label_text(raw, max_chars)
 }

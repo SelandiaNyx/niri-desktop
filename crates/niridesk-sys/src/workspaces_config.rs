@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::niri::atomic_write_kdl_validated;
 use crate::system_ops::SystemOpsError;
-use crate::window_rules::escape_kdl_string;
+use crate::window_rules::{escape_kdl_string, is_bidi_format_char};
 
 /// Relative path under `niri_dir` for persistent named workspace declarations.
 pub const NAMED_WORKSPACES_REL_PATH: &str = "conf/workspaces.kdl";
@@ -69,9 +69,9 @@ pub fn validate_named_workspaces(specs: &[NamedWorkspaceSpec]) -> Result<(), Sys
                 "workspace name '{name}' exceeds {MAX_WORKSPACE_NAME_CHARS} characters"
             )));
         }
-        if name.chars().any(char::is_control) {
+        if name.chars().any(|c| c.is_control() || is_bidi_format_char(c)) {
             return Err(SystemOpsError::Validation(
-                "workspace name must not contain control or newline characters".into(),
+                "workspace name must not contain control, Bidi, or newline characters".into(),
             ));
         }
         if !seen.insert(name.to_string()) {
@@ -87,9 +87,10 @@ pub fn validate_named_workspaces(specs: &[NamedWorkspaceSpec]) -> Result<(), Sys
                         "output selector for workspace '{name}' exceeds 128 bytes"
                     )));
                 }
-                if trimmed.chars().any(char::is_control) {
+                if trimmed.chars().any(|c| c.is_control() || is_bidi_format_char(c)) {
                     return Err(SystemOpsError::Validation(
-                        "output selector must not contain control or newline characters".into(),
+                        "output selector must not contain control, Bidi, or newline characters"
+                            .into(),
                     ));
                 }
             }
@@ -130,6 +131,21 @@ pub fn render_named_workspaces_block(specs: &[NamedWorkspaceSpec]) -> String {
     out
 }
 
+fn find_marker_line_span(src: &str) -> Option<(usize, usize)> {
+    let (mut begin, mut end, mut off) = (None, None, 0_usize);
+    for seg in src.split_inclusive('\n') {
+        let t = seg.trim_end_matches(&['\r', '\n'][..]).trim();
+        if t == NAMED_WORKSPACES_BEGIN_MARKER && begin.is_none() {
+            begin = Some(off);
+        } else if t == NAMED_WORKSPACES_END_MARKER && begin.is_some() && end.is_none() {
+            end = Some(off + seg.len());
+            break;
+        }
+        off += seg.len();
+    }
+    Some((begin?, end?))
+}
+
 /// Upsert the Studio-managed named-workspace block inside `existing` while preserving all
 /// surrounding user comments and custom workspace declarations verbatim.
 pub fn upsert_named_workspaces_in_kdl(existing: &str, specs: &[NamedWorkspaceSpec]) -> String {
@@ -140,15 +156,7 @@ pub fn upsert_named_workspaces_in_kdl(existing: &str, specs: &[NamedWorkspaceSpe
         existing
     };
 
-    if let (Some(begin_idx), Some(end_line_start)) = (
-        base.find(NAMED_WORKSPACES_BEGIN_MARKER),
-        base.find(NAMED_WORKSPACES_END_MARKER),
-    ) && end_line_start >= begin_idx
-    {
-        let after_end = end_line_start + NAMED_WORKSPACES_END_MARKER.len();
-        let tail_start = base[after_end..]
-            .find('\n')
-            .map_or(base.len(), |off| after_end + off + 1);
+    if let Some((begin_idx, tail_start)) = find_marker_line_span(base) {
         let mut out = String::with_capacity(base.len() + rendered.len());
         out.push_str(&base[..begin_idx]);
         if !rendered.is_empty() {
@@ -218,19 +226,20 @@ fn extract_quoted_literal(s: &str) -> Option<(String, &str)> {
     None
 }
 
+fn brace_delta_outside_quotes(s: &str) -> isize {
+    let (mut d, mut q, mut esc) = (0_isize, false, false);
+    for b in s.bytes() {
+        if q { if esc { esc = false; } else if b == b'\\' { esc = true; } else if b == b'"' { q = false; } }
+        else if b == b'"' { q = true; } else if b == b'{' { d += 1; } else if b == b'}' { d -= 1; }
+    }
+    d
+}
+
 /// Parse persistent named workspaces from `conf/workspaces.kdl`.
 /// If the managed marker block exists, parses entries within that block; otherwise parses any
 /// active uncommented top-level `workspace "..."` declarations.
 pub fn parse_named_workspaces_from_kdl(src: &str) -> Vec<NamedWorkspaceSpec> {
-    let slice = if let (Some(b), Some(e)) = (
-        src.find(NAMED_WORKSPACES_BEGIN_MARKER),
-        src.find(NAMED_WORKSPACES_END_MARKER),
-    ) && e > b
-    {
-        &src[b + NAMED_WORKSPACES_BEGIN_MARKER.len()..e]
-    } else {
-        src
-    };
+    let slice = find_marker_line_span(src).map_or(src, |(b, e)| &src[b..e]);
 
     let mut out = Vec::new();
     let mut current: Option<NamedWorkspaceSpec> = None;
@@ -250,13 +259,7 @@ pub fn parse_named_workspaces_from_kdl(src: &str) -> Vec<NamedWorkspaceSpec> {
             {
                 spec.open_on_output = Some(output);
             }
-            for ch in line.chars() {
-                if ch == '{' {
-                    brace_depth += 1;
-                } else if ch == '}' {
-                    brace_depth = brace_depth.saturating_sub(1);
-                }
-            }
+            brace_depth = brace_depth.saturating_add_signed(brace_delta_outside_quotes(line));
             if brace_depth == 0
                 && let Some(done) = current.take()
             {
@@ -275,14 +278,7 @@ pub fn parse_named_workspaces_from_kdl(src: &str) -> Vec<NamedWorkspaceSpec> {
                 open_on_output: None,
             };
             if after.contains('{') {
-                let mut depth = 0_usize;
-                for ch in after.chars() {
-                    if ch == '{' {
-                        depth += 1;
-                    } else if ch == '}' {
-                        depth = depth.saturating_sub(1);
-                    }
-                }
+                let depth = 0_usize.saturating_add_signed(brace_delta_outside_quotes(after));
                 if let Some(oo_idx) = after.find("open-on-output")
                     && let Some((output, _)) = extract_quoted_literal(&after[oo_idx..])
                     && !output.trim().is_empty()
@@ -304,27 +300,26 @@ pub fn parse_named_workspaces_from_kdl(src: &str) -> Vec<NamedWorkspaceSpec> {
     out
 }
 
-/// Validate `conf/workspaces.kdl` marker integrity and parsed workspace specs for health auditing.
-pub fn validate_workspaces_kdl_text(raw: &str) -> Result<(), String> {
-    let mut begin_count = 0_usize;
-    let mut end_count = 0_usize;
+/// Validate `conf/workspaces.kdl` marker integrity (without rejecting hand-edited workspace entries).
+fn check_workspaces_markers(raw: &str) -> Result<(), String> {
+    let (mut begins, mut ends) = (0_usize, 0_usize);
     for line in raw.lines() {
         let t = line.trim();
         if t == NAMED_WORKSPACES_BEGIN_MARKER {
-            begin_count += 1;
-            if begin_count > 1 {
-                return Err("duplicate BEGIN marker in workspaces.kdl".into());
-            }
+            begins += 1;
+            if begins > 1 { return Err("duplicate BEGIN marker in workspaces.kdl".into()); }
         } else if t == NAMED_WORKSPACES_END_MARKER {
-            if begin_count == 0 || end_count > 0 {
-                return Err("unmatched END marker in workspaces.kdl".into());
-            }
-            end_count += 1;
+            if begins == 0 || ends > 0 { return Err("unmatched END marker in workspaces.kdl".into()); }
+            ends += 1;
         }
     }
-    if begin_count != end_count {
-        return Err("unclosed BEGIN marker in workspaces.kdl".into());
-    }
+    if begins != ends { return Err("unclosed BEGIN marker in workspaces.kdl".into()); }
+    Ok(())
+}
+
+/// Validate `conf/workspaces.kdl` marker integrity and parsed workspace specs for health auditing.
+pub fn validate_workspaces_kdl_text(raw: &str) -> Result<(), String> {
+    check_workspaces_markers(raw)?;
     let parsed = parse_named_workspaces_from_kdl(raw);
     validate_named_workspaces(&parsed).map_err(|e| e.to_string())
 }
@@ -362,6 +357,7 @@ pub async fn save_named_workspaces_validated(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(err) => return Err(SystemOpsError::Io(err)),
     };
+    check_workspaces_markers(&existing).map_err(SystemOpsError::Validation)?;
     let updated = upsert_named_workspaces_in_kdl(&existing, specs);
     atomic_write_kdl_validated(root_config, workspaces_kdl_path, &updated).await?;
     Ok(())
@@ -424,6 +420,21 @@ mod tests {
             open_on_output: None,
         }];
         assert!(validate_named_workspaces(&ctrl).is_err());
+        let bidi = vec![NamedWorkspaceSpec {
+            name: "bad\u{202E}name".into(),
+            open_on_output: None,
+        }];
+        assert!(validate_named_workspaces(&bidi).is_err());
+        let bidi_out = vec![NamedWorkspaceSpec {
+            name: "ok".into(),
+            open_on_output: Some("DP-1\u{061C}".into()),
+        }];
+        assert!(validate_named_workspaces(&bidi_out).is_err());
+        // Brace inside quoted workspace name must not open a block scope.
+        let brace_kdl = "workspace \"a {b}\"\nworkspace \"c\"\n";
+        assert_eq!(parse_named_workspaces_from_kdl(brace_kdl).len(), 2);
+        // Malformed marker text inside a comment must not truncate real markers.
+        assert!(check_workspaces_markers("// BEGIN NIRIDESK NAMED WORKSPACES\n").is_err());
     }
 
     #[tokio::test]

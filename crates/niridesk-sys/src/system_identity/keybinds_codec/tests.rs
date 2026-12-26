@@ -96,4 +96,17 @@ fn kdl_parser_resists_comments_utf8_escapes_raw_strings_and_prop_spoofing() {
          {CUSTOM_BINDS_END_MARKER}\n",
     );
     assert!(parse_custom_keybinds_from_local_kdl(&unclosed_kdl).is_empty());
+
+    // Reject multi-action semicolon injection, empty executable, and VT/FF control bytes.
+    let multi_action_kdl = format!(
+        "{CUSTOM_BINDS_BEGIN_MARKER}\n\
+         binds {{\n\
+             Mod+A {{ spawn \"true\"; quit; }}\n\
+             Mod+B {{ spawn \"\"; }}\n\
+         }}\n\
+         {CUSTOM_BINDS_END_MARKER}\n",
+    );
+    assert!(parse_custom_keybinds_from_local_kdl(&multi_action_kdl).is_empty());
+    assert!(split_command_args("echo\x0bhi").is_err());
+    assert!(split_command_args("echo\x0chi").is_err());
 }

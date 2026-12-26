@@ -78,7 +78,7 @@ pub fn apply_cpu_affinity_to_pid(pid: i32, cpus: &[u32]) -> Result<usize, System
     let mask = build_libc_cpu_set(cpus)?;
     let mut tids: Vec<i32> = Vec::new();
     if let Ok(entries) = fs::read_dir(format!("/proc/{pid}/task")) {
-        for e in entries.flatten() {
+        for e in entries.flatten().take(4096) {
             if let Ok(tid) = e.file_name().to_string_lossy().parse::<i32>()
                 && tid > 1
             {

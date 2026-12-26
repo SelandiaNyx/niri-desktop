@@ -16,7 +16,10 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::deep_kernel::{SCX_ROOT_DIR, is_executable_file, read_trimmed_file, run_command_timeout};
+use crate::deep_kernel::{
+    SCX_ROOT_DIR, is_executable_file, read_trimmed_file, run_command_timeout,
+    strip_bidi_and_control,
+};
 use crate::system_ops::ensure_command_available;
 
 use super::model::{ScxRuntimeStatus, ScxSchedulerChoice};
@@ -65,10 +68,10 @@ pub fn probe_scx_runtime_in(
     scx_service_enabled: bool,
 ) -> ScxRuntimeStatus {
     let kernel_supported = scx_root.exists();
-    let state = read_trimmed_file(&scx_root.join("state"))
-        .unwrap_or_else(|| "unavailable".to_string());
-    let active_ops = read_trimmed_file(&scx_root.join("root/ops"));
-    let active_choice = if state == "enabled" {
+    let raw_state = read_trimmed_file(&scx_root.join("state"));
+    let active_ops =
+        read_trimmed_file(&scx_root.join("root/ops")).map(|s| strip_bidi_and_control(&s));
+    let active_choice = if raw_state.as_deref() == Some("enabled") {
         active_ops
             .as_deref()
             .map(parse_scx_active_choice)
@@ -76,6 +79,10 @@ pub fn probe_scx_runtime_in(
     } else {
         ScxSchedulerChoice::DefaultEevdf
     };
+    let state = raw_state
+        .map(|s| strip_bidi_and_control(&s))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unavailable".to_string());
 
     let mut installed_schedulers = vec![ScxSchedulerChoice::DefaultEevdf];
     for choice in ScxSchedulerChoice::ALL {

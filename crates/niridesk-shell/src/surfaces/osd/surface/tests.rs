@@ -176,6 +176,25 @@ fn custom_non_finite_progress_and_invalid_swatch_match_stage_sanitization() {
 }
 
 #[test]
+fn osd_title_sanitization_matches_stage_and_strips_all_17_bidi_chars() {
+    let all_17 = "\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}";
+    let payload = OsdPayload::Custom {
+        icon: String::new(),
+        label: format!("  Vol{all_17}\r\n\t\x07\u{0085}OK  "),
+        progress: None,
+    };
+    let vm = resolve_payload_view_model(&payload, UiLocale::EnUs);
+    let stage = project_osd_payload_to_stage(&payload, UiLocale::EnUs, 1080, 1400);
+    assert_eq!(vm.title, "Vol OK");
+    assert_eq!(vm.title, stage.title);
+    assert!(crate::surfaces::osd::stage_projection::swatch_ring_uses_light_border(
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ));
+}
+
+#[test]
 fn wallpaper_changed_flags_only_non_empty_basename_as_user_content() {
     crate::run_on_gtk_test_thread(|| {
         let named = resolve_payload_view_model(

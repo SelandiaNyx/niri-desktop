@@ -9,6 +9,53 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::app_store_and_netsec::sanitize_single_line_bounded;
+
+pub(super) const MAX_FIREWALL_RULES: usize = 1_024;
+const MAX_RULE_FIELD_CHARS: usize = 128;
+
+/// Validate a `firewalld` service name (`[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}`).
+pub(super) fn is_valid_firewalld_service_name(svc: &str) -> bool {
+    !svc.is_empty()
+        && svc.len() <= 64
+        && !svc.starts_with('-')
+        && !svc.starts_with('.')
+        && svc
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn is_strict_valid_port_num(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| b.is_ascii_digit())
+        && s.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+fn is_valid_firewalld_port_spec(tok: &str) -> bool {
+    let Some((port_part, proto)) = tok.split_once('/') else {
+        return false;
+    };
+    if !matches!(proto, "tcp" | "udp" | "sctp" | "dccp") {
+        return false;
+    }
+    if let Some((lo_s, hi_s)) = port_part.split_once('-') {
+        if hi_s.contains('-')
+            || lo_s.is_empty()
+            || hi_s.is_empty()
+            || !lo_s.bytes().all(|b| b.is_ascii_digit())
+            || !hi_s.bytes().all(|b| b.is_ascii_digit())
+        {
+            return false;
+        }
+        matches!(
+            (lo_s.parse::<u16>(), hi_s.parse::<u16>()),
+            (Ok(lo), Ok(hi)) if lo > 0 && hi >= lo
+        )
+    } else {
+        is_strict_valid_port_num(port_part)
+    }
+}
+
 /// Host firewall implementation detected on the Arch Linux machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -102,6 +149,9 @@ pub fn parse_ufw_status_numbered(raw: &str) -> FirewallRulesSnapshot {
     let mut rules = Vec::new();
 
     for raw_line in raw.lines() {
+        if rules.len() >= MAX_FIREWALL_RULES {
+            break;
+        }
         let line = raw_line.trim();
         if line.is_empty() {
             continue;
@@ -117,14 +167,23 @@ pub fn parse_ufw_status_numbered(raw: &str) -> FirewallRulesSnapshot {
         if let Some(after_open) = line.strip_prefix('[')
             && let Some((num_str, rest)) = after_open.split_once(']')
             && let Ok(rule_num) = num_str.trim().parse::<u32>()
+            && rule_num > 0
             && let Some((target, action, from)) = split_ufw_rule_columns(rest.trim())
         {
-            rules.push(FirewallPortRule {
-                rule_num: Some(rule_num),
-                target,
-                action,
-                from,
-            });
+            if rules.len() >= MAX_FIREWALL_RULES {
+                break;
+            }
+            let target = sanitize_single_line_bounded(&target, MAX_RULE_FIELD_CHARS);
+            let action = sanitize_single_line_bounded(&action, MAX_RULE_FIELD_CHARS);
+            let from = sanitize_single_line_bounded(&from, MAX_RULE_FIELD_CHARS);
+            if !target.is_empty() && !action.is_empty() {
+                rules.push(FirewallPortRule {
+                    rule_num: Some(rule_num),
+                    target,
+                    action,
+                    from,
+                });
+            }
         }
     }
 
@@ -142,6 +201,9 @@ fn parse_ufw_tuple_lines(
     out: &mut Vec<FirewallPortRule>,
 ) {
     for raw_line in raw.lines() {
+        if out.len() >= MAX_FIREWALL_RULES {
+            break;
+        }
         let line = raw_line.trim();
         let Some(tuple_body) = line.strip_prefix("### tuple ### ") else {
             continue;
@@ -225,9 +287,9 @@ fn parse_ufw_tuple_lines(
 
         out.push(FirewallPortRule {
             rule_num: Some(*next_num),
-            target,
-            action,
-            from,
+            target: sanitize_single_line_bounded(&target, MAX_RULE_FIELD_CHARS),
+            action: sanitize_single_line_bounded(&action, MAX_RULE_FIELD_CHARS),
+            from: sanitize_single_line_bounded(&from, MAX_RULE_FIELD_CHARS),
         });
         *next_num = next_num.saturating_add(1);
     }
@@ -252,15 +314,13 @@ pub fn parse_ufw_user_rules(
 }
 
 /// Parse `firewall-cmd --list-ports` whitespace-separated output (e.g. `"22/tcp 443/tcp"`).
+///
+/// Strictly validates port bounds (`1..=65535`), ordered ranges (`lo <= hi`), known L4 protocols,
+/// and caps retained rules at [`MAX_FIREWALL_RULES`].
 pub fn parse_firewalld_list_ports(raw: &str) -> Vec<FirewallPortRule> {
     raw.split_whitespace()
-        .filter(|tok| {
-            if let Some((port, proto)) = tok.split_once('/') {
-                !port.is_empty() && !proto.is_empty()
-            } else {
-                false
-            }
-        })
+        .filter(|tok| is_valid_firewalld_port_spec(tok))
+        .take(MAX_FIREWALL_RULES)
         .map(|tok| FirewallPortRule {
             rule_num: None,
             target: tok.to_string(),

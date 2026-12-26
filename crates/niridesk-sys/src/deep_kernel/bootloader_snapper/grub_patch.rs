@@ -9,20 +9,8 @@
 //! - Strips all Unicode control and Bidi override/isolate characters.
 //! - Inside double quotes, escapes `\` first, then `"`, `$`, and `` ` ``.
 
+pub(super) use crate::deep_kernel::is_bidi_or_control;
 use crate::deep_kernel::scx_sched::{is_active_env_key, is_commented_env_key};
-
-pub(super) fn is_bidi_or_control(ch: char) -> bool {
-    ch.is_control()
-        || matches!(
-            ch,
-            '\u{061C}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2060}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{FEFF}'
-        )
-}
 
 pub(super) fn format_grub_value(value: &str) -> String {
     let clean: String = value.chars().filter(|&c| !is_bidi_or_control(c)).collect();

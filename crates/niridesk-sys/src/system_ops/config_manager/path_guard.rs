@@ -145,9 +145,19 @@ impl ConfigFilesManager {
             return Ok(());
         }
 
-        if is_isolated_user_dropin_spec(&entry.id)
-            && let Ok(rel) = entry.path.strip_prefix(&self.xdg_config_dir)
-        {
+        if is_isolated_user_dropin_spec(&entry.id) {
+            if !entry.path.is_absolute() {
+                return Err(SystemOpsError::PermissionDenied(format!(
+                    "refusing non-absolute isolated drop-in path: {}",
+                    entry.path.display()
+                )));
+            }
+            let Ok(rel) = entry.path.strip_prefix(&self.xdg_config_dir) else {
+                return Err(SystemOpsError::PermissionDenied(format!(
+                    "refusing isolated drop-in outside XDG config dir: {}",
+                    entry.path.display()
+                )));
+            };
             let mut cur = self.xdg_config_dir.clone();
             for comp in rel.components() {
                 cur.push(comp);
@@ -178,6 +188,26 @@ impl ConfigFilesManager {
                     entry.path.display()
                 )));
             }
+            return Ok(());
+        }
+
+        // Guard parent-directory symlinks pointing into sensitive `/etc` paths even when the
+        // leaf config file itself is a regular file or does not exist yet.
+        let mut probe: &Path = &entry.path;
+        while !probe.as_os_str().is_empty() {
+            if let Ok(canon) = fs::canonicalize(probe) {
+                if is_sensitive_etc_path(&canon) {
+                    return Err(SystemOpsError::PermissionDenied(format!(
+                        "refusing access through path resolving to sensitive location: {}",
+                        entry.path.display()
+                    )));
+                }
+                break;
+            }
+            let Some(parent) = probe.parent() else {
+                break;
+            };
+            probe = parent;
         }
         Ok(())
     }
@@ -295,6 +325,32 @@ mod tests {
         iso_entry.category = ConfigCategory::DesktopApps;
         assert!(matches!(
             mgr.verify_safe_entry_path(&iso_entry),
+            Err(SystemOpsError::PermissionDenied(_))
+        ));
+
+        let mut iso_outside = make_entry("app.niridesk_proxy", outside.clone(), false, false);
+        iso_outside.category = ConfigCategory::DesktopApps;
+        assert!(matches!(
+            mgr.verify_safe_entry_path(&iso_outside),
+            Err(SystemOpsError::PermissionDenied(_))
+        ));
+
+        // Parent directory symlink pointing to sensitive directory (e.g. `sudoers.d`).
+        let sens_dir = stage.0.join("sudoers.d");
+        fs::create_dir_all(&sens_dir).unwrap();
+        let sens_file = sens_dir.join("99-rule");
+        fs::write(&sens_file, b"rule\n").unwrap();
+        let parent_link = xdg_dir.join("alacritty");
+        symlink(&sens_dir, &parent_link).unwrap();
+        let mut parent_entry = make_entry(
+            "app.alacritty",
+            parent_link.join("99-rule"),
+            false,
+            false,
+        );
+        parent_entry.category = ConfigCategory::DesktopApps;
+        assert!(matches!(
+            mgr.verify_safe_entry_path(&parent_entry),
             Err(SystemOpsError::PermissionDenied(_))
         ));
     }

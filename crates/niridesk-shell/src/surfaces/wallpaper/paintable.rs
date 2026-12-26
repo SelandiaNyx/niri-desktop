@@ -188,9 +188,15 @@ pub(crate) fn sanitize_wallpaper_rect(
     {
         return None;
     }
+    let rx = x as f32;
+    let ry = y as f32;
     let rw = (w as f32).max(1.0);
     let rh = (h as f32).max(1.0);
-    Some((x as f32, y as f32, rw, rh))
+    // Guard against finite `f64` values exceeding `f32::MAX` overflowing to `±inf` on cast.
+    if !rx.is_finite() || !ry.is_finite() || !rw.is_finite() || !rh.is_finite() {
+        return None;
+    }
+    Some((rx, ry, rw, rh))
 }
 
 pub(crate) fn compute_ambient_blur_rect(

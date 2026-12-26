@@ -8,12 +8,28 @@
 use super::alacritty_codec::format_f32_clean;
 use super::models::{
     TerminalCursorBlink, TerminalCursorShape, TerminalDecorations, TerminalStudioPrefs,
+    is_bidi_or_format_char,
 };
 use crate::system_ops::SystemOpsError;
+
+fn validate_override_font_family(
+    font: &str,
+    extra_forbidden: &[char],
+) -> Result<(), SystemOpsError> {
+    if font.chars().any(|c| {
+        matches!(c, '[' | ']' | '=' | ';' | '#' | '"' | '\\') || extra_forbidden.contains(&c)
+    }) {
+        return Err(SystemOpsError::Validation(
+            "terminal font family contains disallowed config delimiter characters".into(),
+        ));
+    }
+    Ok(())
+}
 
 /// Render an isolated Foot INI override file (`foot/niridesk-overrides.ini`).
 pub fn render_foot_overrides_ini(prefs: &TerminalStudioPrefs) -> Result<String, SystemOpsError> {
     let p = prefs.sanitized()?;
+    validate_override_font_family(&p.font_family, &[':', ','])?;
     let shape = match p.cursor_shape {
         TerminalCursorShape::Beam => "beam",
         TerminalCursorShape::Block => "block",
@@ -76,7 +92,16 @@ pub fn render_foot_overrides_ini(prefs: &TerminalStudioPrefs) -> Result<String, 
 
 /// Losslessly insert or remove `include=<override_path>` under `[main]` in `foot.ini`.
 pub fn patch_foot_ini_include(existing: &str, override_path: &str, include: bool) -> String {
-    let target_line = format!("include={override_path}");
+    let safe_path = !override_path.is_empty()
+        && !override_path
+            .chars()
+            .any(|c| c.is_control() || is_bidi_or_format_char(c));
+    let effective_include = include && safe_path;
+    let target_line = if safe_path {
+        format!("include={override_path}")
+    } else {
+        String::new()
+    };
     let mut lines: Vec<String> = Vec::new();
     let mut in_main = false;
     let mut has_main = false;
@@ -85,7 +110,7 @@ pub fn patch_foot_ini_include(existing: &str, override_path: &str, include: bool
     for raw_line in existing.lines() {
         let trimmed = raw_line.trim();
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            if in_main && include && !saw_override {
+            if in_main && effective_include && !saw_override {
                 lines.push(target_line.clone());
                 saw_override = true;
             }
@@ -98,9 +123,10 @@ pub fn patch_foot_ini_include(existing: &str, override_path: &str, include: bool
             continue;
         }
         if trimmed.starts_with("include=")
-            && (trimmed == target_line || trimmed.ends_with("/foot/niridesk-overrides.ini"))
+            && ((!target_line.is_empty() && trimmed == target_line)
+                || trimmed.ends_with("/foot/niridesk-overrides.ini"))
         {
-            if include && in_main && !saw_override {
+            if effective_include && in_main && !saw_override {
                 lines.push(target_line.clone());
                 saw_override = true;
             }
@@ -109,7 +135,7 @@ pub fn patch_foot_ini_include(existing: &str, override_path: &str, include: bool
         lines.push(raw_line.to_string());
     }
 
-    if include && !saw_override {
+    if effective_include && !saw_override {
         if has_main {
             lines.push(target_line);
         } else {
@@ -132,6 +158,7 @@ pub fn patch_foot_ini_include(existing: &str, override_path: &str, include: bool
 /// Render an isolated Kitty config override file (`kitty/niridesk-overrides.conf`).
 pub fn render_kitty_overrides_conf(prefs: &TerminalStudioPrefs) -> Result<String, SystemOpsError> {
     let p = prefs.sanitized()?;
+    validate_override_font_family(&p.font_family, &[])?;
     let shape = match p.cursor_shape {
         TerminalCursorShape::Beam => "beam",
         TerminalCursorShape::Block => "block",
@@ -196,6 +223,7 @@ pub fn render_ghostty_overrides_conf(
     prefs: &TerminalStudioPrefs,
 ) -> Result<String, SystemOpsError> {
     let p = prefs.sanitized()?;
+    validate_override_font_family(&p.font_family, &[])?;
     let shape = match p.cursor_shape {
         TerminalCursorShape::Beam => "bar",
         TerminalCursorShape::Block => "block",

@@ -128,9 +128,12 @@ pub fn validate_custom_host_entry(
 
     let comment = match entry.comment.as_deref() {
         Some(raw_c) => {
-            if raw_c.chars().any(|c| c.is_control()) {
+            if raw_c
+                .chars()
+                .any(|c| c.is_control() || super::is_bidi_format_char(c))
+            {
                 return Err(SystemOpsError::Validation(
-                    "host entry comment must not contain control or newline characters".into(),
+                    "host entry comment must not contain control or bidi characters".into(),
                 ));
             }
             let trimmed = raw_c.trim().trim_start_matches('#').trim();

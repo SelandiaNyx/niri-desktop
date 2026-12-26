@@ -12,7 +12,8 @@ use crate::system_ops::SystemOpsError;
 
 use super::ini_primitives::{
     format_fcitx_bool, format_fcitx_font_value, parse_fcitx_bool, patch_ini_section_keys,
-    replace_ini_indexed_section, unquote_fcitx_value, validate_fcitx5_token,
+    replace_ini_indexed_section, strip_bidi_and_control, unquote_fcitx_value,
+    validate_fcitx5_token,
 };
 use super::models::{Fcitx5CoreConfig, Fcitx5PinyinConfig, Fcitx5ShareInputState, Fcitx5UiConfig};
 
@@ -38,10 +39,11 @@ pub fn parse_fcitx5_core_config(raw: &str) -> Fcitx5CoreConfig {
         let val = v_raw.trim();
 
         if section == "Hotkey/TriggerKeys" {
-            if let Ok(idx) = key.parse::<u32>()
-                && !val.is_empty()
-            {
-                trigger_map.insert(idx, val.to_string());
+            if let Ok(idx) = key.parse::<u32>() {
+                let clean = strip_bidi_and_control(val, 160);
+                if !clean.is_empty() {
+                    trigger_map.insert(idx, clean);
+                }
             }
         } else if section == "Behavior" {
             match key {
@@ -138,8 +140,13 @@ pub fn parse_fcitx5_ui_config(raw: &str) -> Fcitx5UiConfig {
                     cfg.vertical_candidate_list = b;
                 }
             }
-            "Theme" if !val.is_empty() => cfg.theme = unquote_fcitx_value(val),
-            "Font" => cfg.font = unquote_fcitx_value(val),
+            "Theme" if !val.is_empty() => {
+                let clean = strip_bidi_and_control(&unquote_fcitx_value(val), 160);
+                if !clean.is_empty() {
+                    cfg.theme = clean;
+                }
+            }
+            "Font" => cfg.font = strip_bidi_and_control(&unquote_fcitx_value(val), 160),
             "PerScreenDPI" => {
                 if let Some(b) = parse_fcitx_bool(val) {
                     cfg.per_screen_dpi = b;
@@ -200,11 +207,16 @@ pub fn render_fcitx5_ui_config(
     }
     let patched = patch_ini_section_keys(existing, "", &updates);
     if clean.font.is_empty() {
+        let mut in_top = true;
         let filtered: Vec<&str> = patched
             .lines()
             .filter(|l| {
                 let t = l.trim();
-                !t.starts_with("Font=") && !t.starts_with("Font ")
+                if t.starts_with('[') && t.ends_with(']') {
+                    in_top = false;
+                    return true;
+                }
+                !(in_top && (t.starts_with("Font=") || t.starts_with("Font ")))
             })
             .collect();
         let mut out = filtered.join("\n");
@@ -289,9 +301,9 @@ pub fn parse_fcitx5_pinyin_config(
             if let Some((k_raw, v_raw)) = line.split_once('=')
                 && k_raw.trim() == "Backend"
             {
-                let v = v_raw.trim();
+                let v = strip_bidi_and_control(v_raw, 64);
                 if !v.is_empty() {
-                    cfg.cloud_backend = v.to_string();
+                    cfg.cloud_backend = v;
                 }
             }
         }
@@ -389,16 +401,18 @@ pub fn render_fcitx5_profile_ims(
             in_group0 = section == "Groups/0" || section.starts_with("Groups/0/");
             in_group_order = section == "GroupOrder";
             if !in_group0 && !in_group_order {
-                other_sections.push(line.to_string());
+                other_sections.push(line.replace(['\r', '\0'], ""));
             }
             continue;
         }
         if section == "Groups/0" {
             if let Some((k, v)) = trimmed.split_once('=')
                 && k.trim() == "Name"
-                && !v.trim().is_empty()
             {
-                group_name = v.trim().to_string();
+                let clean = strip_bidi_and_control(v, 160);
+                if !clean.is_empty() {
+                    group_name = clean;
+                }
             }
             continue;
         }
@@ -410,12 +424,12 @@ pub fn render_fcitx5_profile_ims(
                 && k.trim() != "0"
                 && !trimmed.is_empty()
             {
-                extra_group_orders.push(line.to_string());
+                extra_group_orders.push(line.replace(['\r', '\0'], ""));
             }
             continue;
         }
         if !section.is_empty() {
-            other_sections.push(line.to_string());
+            other_sections.push(line.replace(['\r', '\0'], ""));
         }
     }
 

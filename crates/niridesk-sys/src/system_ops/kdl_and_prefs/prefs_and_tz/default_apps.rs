@@ -18,6 +18,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 
+use super::super::kdl_helpers::{has_control_or_bidi, strip_control_and_bidi};
 use crate::cmd_env::{SessionEnvScope, resolve_abs_bin_in_path, sanitized_tokio_command};
 use crate::polkit::{PkexecError, run_command_output_bounded_async};
 use crate::system_ops::SystemOpsError;
@@ -89,7 +90,11 @@ pub async fn query_default_apps() -> HashMap<DefaultAppRole, Option<String>> {
                     .await
                     .ok()
                     .filter(|o| o.status.success())
-                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .map(|o| {
+                        strip_control_and_bidi(&String::from_utf8_lossy(&o.stdout), 255)
+                            .trim()
+                            .to_string()
+                    })
                     .filter(|s| !s.is_empty())
                 }
                 Err(_) => None,
@@ -112,12 +117,18 @@ pub async fn set_default_app(
 ) -> Result<(), SystemOpsError> {
     let trimmed = desktop_id.trim();
     if trimmed.is_empty()
+        || trimmed.len() > 255
         || trimmed.starts_with('-')
         || !trimmed.ends_with(".desktop")
         || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.chars().any(char::is_whitespace)
+        || has_control_or_bidi(trimmed)
     {
+        let safe_id = strip_control_and_bidi(trimmed, 128);
         return Err(SystemOpsError::Validation(format!(
-            "invalid desktop entry ID: {trimmed}"
+            "invalid desktop entry ID: {safe_id}"
         )));
     }
     let mut cmd = sanitized_tokio_command("xdg-mime", SessionEnvScope::UserBus).map_err(|err| {

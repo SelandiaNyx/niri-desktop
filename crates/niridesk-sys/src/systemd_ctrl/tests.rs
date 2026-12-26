@@ -216,3 +216,74 @@ graphical.target reached after 2.481s in userspace.";
         assert!(snaps.len() <= 6);
         assert!(snaps.iter().all(|s| s.id > 0));
     }
+
+    #[test]
+    fn hardens_unit_validation_socket_guards_duration_overflow_and_bidi_sanitization() {
+        for bad_unit in [
+            ".",
+            "..",
+            "foo..bar.service",
+            ".hidden.service",
+            "@.service",
+            "trailing.",
+            "bidi\u{202E}.service",
+            "ctrl\x07.service",
+        ] {
+            assert!(!is_valid_systemd_unit_name(bad_unit), "must reject {bad_unit:?}");
+        }
+
+        for sock in [
+            "dbus.socket",
+            "dbus-broker.socket",
+            "systemd-journald.socket",
+            "systemd-udevd-control.socket",
+            "systemd-udevd-kernel.socket",
+        ] {
+            assert!(is_protected_critical_system_unit(sock), "must protect {sock}");
+            assert!(build_systemd_control_invocation(sock, false, SystemdUnitAction::Stop).is_err());
+        }
+
+        assert_eq!(parse_systemd_duration_ms("999999999999999999999w"), None);
+        assert_eq!(parse_systemd_duration_ms("2.5s"), Some(2_500));
+
+        let time_bidi = parse_systemd_analyze_time("Startup finished in 1s (kernel) = 1s\u{202E}\x07");
+        assert_eq!(time_bidi.summary_line, "Startup finished in 1s (kernel) = 1s");
+
+        let blame = parse_systemd_analyze_blame(
+            "1.2s dev-disk-by\\x2duuid-abc.device\n0.5s evil\u{202E}\x07.service\n",
+            8,
+        );
+        assert_eq!(blame.len(), 2);
+        assert_eq!(blame[0].unit, "dev-disk-by\\x2duuid-abc.device");
+        assert_eq!(blame[1].unit, "evil.service");
+
+        let units_json = r#"[
+            {"unit_file":"good.service","state":"en\u202Eabled\u0007"},
+            {"unit_file":"bad\u202E.service","state":"enabled"}
+        ]"#;
+        let units = parse_unit_files_json(units_json);
+        assert_eq!(units.len(), 1);
+        assert_eq!(units.get("good.service").map(String::as_str), Some("enabled"));
+
+        let cfgs = parse_snapper_configs_json(
+            r#"{"configs":[{"config":"../root"},{"config":"foo..bar"},{"config":"root"}]}"#,
+        );
+        assert_eq!(cfgs, vec!["root".to_string()]);
+
+        let snaps = parse_snapper_json(
+            r#"{
+              "../evil":[{"number":1,"type":"pre","date":"2026-01-01","description":"bad"}],
+              "root":[{"number":5,"type":"po\u202Est","date":"2026-01-02\u0007","description":"up\u2066date\n\u001b[31m"}]
+            }"#,
+            10,
+        );
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].config, "root");
+        assert_eq!(snaps[0].snap_type, "post");
+        assert_eq!(snaps[0].date, "2026-01-02");
+        assert_eq!(snaps[0].description, "update [31m");
+
+        let tiny = truncate_utf8_with_notice("hello world", 5);
+        assert!(tiny.len() <= 5);
+        assert_eq!(tiny, "hello");
+    }

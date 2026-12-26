@@ -361,3 +361,39 @@ fn lossless_hosts_marker_patch_and_polkit_args_work_cleanly() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn rejects_bidi_crlf_and_parser_differential_injection_in_net_advanced() {
+    let bidi_all = "\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}";
+    for ch in bidi_all.chars() {
+        let bad_url = format!("http://user{ch}:pw@127.0.0.1:7890");
+        assert!(validate_proxy_url(&bad_url).is_err(), "bidi U+{:04X}", ch as u32);
+        let bad_entry = CustomHostEntry {
+            ip: "127.0.0.1".into(),
+            hostnames: vec!["dev.local".into()],
+            comment: Some(format!("note{ch}")),
+        };
+        assert!(validate_custom_host_entry(&bad_entry).is_err(), "bidi U+{:04X}", ch as u32);
+    }
+    assert!(validate_proxy_url("http://user@evil.example@127.0.0.1:7890").is_err());
+    assert!(validate_no_proxy_list(".127.0.0.1").is_err());
+
+    let parsed = parse_proxy_environment_d_conf("HTTP_PROXY=\"http://127.0.0.1:7890\u{202E}\x07\"\n");
+    assert_eq!(parsed.http_proxy, "http://127.0.0.1:7890");
+
+    let poison_dump = "\
+../evil\tPRIV\tPUB\t51820\toff
+-wg0\tPRIV\tPUB\t51820\toff
+wg0\tPRIV\tPUB\x1b\t51820\toff
+wg0\tGOOD_PEER\tPSK\t203.0.113.1:51820\x07\t10.0.0.0/24,bad\u{202E}cidr\t0\t1\t2\toff
+wg0\tBAD\u{202E}PEER\tPSK\t203.0.113.2:51820\t10.0.0.1/32\t0\t1\t2\toff
+";
+    let wg = parse_wg_show_dump(poison_dump);
+    assert_eq!(wg.len(), 1);
+    assert_eq!(wg[0].interface, "wg0");
+    assert_eq!(wg[0].public_key, None);
+    assert_eq!(wg[0].peers.len(), 1);
+    assert_eq!(wg[0].peers[0].public_key, "GOOD_PEER");
+    assert_eq!(wg[0].peers[0].endpoint, None);
+    assert_eq!(wg[0].peers[0].allowed_ips, vec!["10.0.0.0/24"]);
+}

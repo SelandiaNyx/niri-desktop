@@ -19,7 +19,10 @@ use super::probe::{parse_scx_active_choice, probe_scx_runtime_in};
 use super::render::{
     is_active_env_key, is_commented_env_key, render_etc_default_scx, render_scx_loader_toml,
 };
-use super::switch::{build_scx_switch_polkit_args, wait_for_scx_transition_in};
+use super::switch::{
+    SCX_LOADER_SWITCH_PKEXEC_SCRIPT, SCX_SWITCH_PKEXEC_SCRIPT, build_scx_switch_polkit_args,
+    wait_for_scx_transition_in,
+};
 use crate::system_ops::write_staged_polkit_file;
 
 fn unique_tmp_dir(tag: &str) -> PathBuf {
@@ -201,6 +204,40 @@ fn polkit_args_validate_units_and_staged_paths() {
     .unwrap();
     assert_eq!(scx_args[3], "niridesk-scx-switch");
     assert_eq!(scx_args.last().map(String::as_str), Some("scx.service"));
+
+    let bad_unit_err = build_scx_switch_polkit_args(
+        Some(&staged.file_path),
+        ScxSchedulerChoice::ScxLavd,
+        "evil\u{202E}\x07.service",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(!bad_unit_err.contains('\u{202E}') && !bad_unit_err.contains('\x07'));
+
+    for (script, target) in [
+        (SCX_LOADER_SWITCH_PKEXEC_SCRIPT, "/etc/scx_loader/config.toml"),
+        (SCX_SWITCH_PKEXEC_SCRIPT, "/etc/default/scx"),
+    ] {
+        assert!(script.starts_with("umask 077;"), "missing umask 077: {script}");
+        assert!(script.contains(&format!("[ -L {target} ]")), "missing symlink guard: {script}");
+        assert!(script.contains("if [ -n \"$orig\" ]; then rm -f -- \"$orig\"; fi;"));
+    }
+}
+
+#[test]
+fn probe_scx_runtime_in_sanitizes_bidi_and_control_in_sysfs() {
+    let tmp = unique_tmp_dir("bidi");
+    let scx_root = tmp.join("sched_ext");
+    fs::create_dir_all(scx_root.join("root")).unwrap();
+    fs::write(scx_root.join("state"), "enab\x07led\u{202E}\n").unwrap();
+    fs::write(scx_root.join("root/ops"), "lavd\u{202E}\x07_1.0\n").unwrap();
+
+    let status = probe_scx_runtime_in(&scx_root, &[], false);
+    assert_eq!(status.state, "enabled");
+    assert_eq!(status.active_ops.as_deref(), Some("lavd_1.0"));
+    assert_eq!(status.active_choice, ScxSchedulerChoice::DefaultEevdf);
+
+    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]

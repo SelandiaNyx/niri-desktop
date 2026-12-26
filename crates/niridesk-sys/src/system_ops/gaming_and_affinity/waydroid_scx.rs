@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::system_ops::storage_and_packages::systemctl_is_active;
 use crate::system_ops::{SystemOpsError, command_in_path};
 
+use super::sanitize_single_line_text;
 use super::cpu_gpu_affinity::format_linux_cpulist;
 
 /// Return `true` if `desktop_id` is the top-level Waydroid container entry (`Waydroid.desktop`).
@@ -31,7 +32,18 @@ pub fn waydroid_subapp_android_package(desktop_id: &str) -> Option<String> {
         .unwrap_or(desktop_id.trim())
         .to_ascii_lowercase();
     let rest = stem.strip_prefix("waydroid.")?;
-    (!rest.is_empty()).then(|| rest.to_string())
+    if rest.is_empty()
+        || rest.len() > 255
+        || rest.starts_with('.')
+        || rest.ends_with('.')
+        || rest.contains("..")
+        || !rest
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_'))
+    {
+        return None;
+    }
+    Some(rest.to_string())
 }
 
 /// Pure helper updating `lxc.cgroup2.cpuset.cpus` inside a Waydroid LXC config string.
@@ -55,7 +67,12 @@ pub fn update_waydroid_lxc_cpuset_text(existing: &str, cpulist: &str) -> String 
         out.push('\n');
     }
     let clean = cpulist.trim();
-    if !clean.is_empty() {
+    if !clean.is_empty()
+        && clean.len() <= 256
+        && clean
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, ',' | '-'))
+    {
         out.push_str(&format!("lxc.cgroup2.cpuset.cpus = {clean}\n"));
     }
     out
@@ -77,7 +94,7 @@ pub fn read_waydroid_effective_cpuset() -> Option<String> {
         false,
     )
     .ok()
-    .map(|s| s.trim().to_string())
+    .map(|s| sanitize_single_line_text(s.trim(), 256))
     .filter(|s| !s.is_empty())
 }
 
@@ -91,9 +108,11 @@ fn validate_strict_cpulist(cpus: Option<&[u32]>) -> Result<String, SystemOpsErro
         ));
     }
     let formatted = format_linux_cpulist(list);
-    if !formatted
-        .chars()
-        .all(|c| c.is_ascii_digit() || matches!(c, ',' | '-'))
+    if formatted.starts_with('-')
+        || formatted.len() > 256
+        || !formatted
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, ',' | '-'))
     {
         return Err(SystemOpsError::Validation(format!(
             "invalid cpulist string: {formatted}"
@@ -197,6 +216,8 @@ cpulist="$1"
 shift
 ok=0
 for p in "$@"; do
+    case "$p" in ''|*[!0-9]*) continue ;; esac
+    [ "$p" -gt 1 ] || continue
     if taskset -apc "$cpulist" "$p" >/dev/null 2>&1; then
         ok=$((ok + 1))
     fi
@@ -210,12 +231,11 @@ pub fn apply_privileged_pids_cpu_affinity(
     pids: &[i32],
     cpus: &[u32],
 ) -> Result<usize, SystemOpsError> {
-    let clean_pids: Vec<String> = pids
-        .iter()
-        .copied()
-        .filter(|&p| p > 1)
-        .map(|p| p.to_string())
-        .collect();
+    let mut uniq_pids: Vec<i32> = pids.iter().copied().filter(|&p| p > 1).collect();
+    uniq_pids.sort_unstable();
+    uniq_pids.dedup();
+    uniq_pids.truncate(256);
+    let clean_pids: Vec<String> = uniq_pids.into_iter().map(|p| p.to_string()).collect();
     if clean_pids.is_empty() {
         return Ok(0);
     }
@@ -276,7 +296,7 @@ pub async fn probe_scx_and_gamemode() -> GamingSchedulerStatus {
     let scx_state_path = Path::new("/sys/kernel/sched_ext/state");
     let scx_kernel_supported = scx_state_path.exists();
     let scx_state = crate::fs_safe::read_string_bounded_strict(scx_state_path, 4 * 1024, false)
-        .map(|s| s.trim().to_string())
+        .map(|s| sanitize_single_line_text(s.trim(), 128))
         .unwrap_or_else(|_| "unavailable".to_string());
     let scx_active_ops = crate::fs_safe::read_string_bounded_strict(
         Path::new("/sys/kernel/sched_ext/root/ops"),
@@ -284,7 +304,7 @@ pub async fn probe_scx_and_gamemode() -> GamingSchedulerStatus {
         false,
     )
     .ok()
-    .map(|s| s.trim().to_string())
+    .map(|s| sanitize_single_line_text(s.trim(), 128))
     .filter(|s| !s.is_empty());
     let scx_scheds_installed =
         command_in_path("scx_lavd") || command_in_path("scx_bpfland") || command_in_path("scx_rusty");

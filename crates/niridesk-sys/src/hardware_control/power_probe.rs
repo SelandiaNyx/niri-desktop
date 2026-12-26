@@ -14,7 +14,9 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::deep_kernel::{read_trimmed_file, read_u64_file, run_command_timeout};
+use crate::deep_kernel::{
+    read_trimmed_file, read_u64_file, run_command_timeout, strip_bidi_and_control,
+};
 use crate::system_ops::ensure_command_available;
 
 pub const LOGIND_POWER_DROPIN_PATH: &str = "/etc/systemd/logind.conf.d/50-niridesk-power.conf";
@@ -179,7 +181,9 @@ fn probe_battery_in(
     };
 
     let percent = read_u64_file(&bat_dir.join("capacity")).map(|v| v.min(100) as u8);
-    let status = read_trimmed_file(&bat_dir.join("status"));
+    let status = read_trimmed_file(&bat_dir.join("status"))
+        .map(|s| strip_bidi_and_control(&s))
+        .filter(|s| !s.is_empty());
 
     let threshold_val = read_u64_file(&bat_dir.join("charge_control_end_threshold"))
         .or_else(|| read_u64_file(&bat_dir.join("charge_stop_threshold")));
@@ -241,6 +245,10 @@ fn parse_bracketed_zram_algo(raw: &str) -> Option<String> {
     for tok in raw.split_whitespace() {
         if let Some(active) = tok.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
             && !active.is_empty()
+            && active.len() <= 32
+            && active
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'_'))
         {
             return Some(active.to_string());
         }
@@ -265,7 +273,7 @@ fn probe_zram_in(
 
     let zram_size_expr = conf_map
         .get("zram-size")
-        .cloned()
+        .map(|s| strip_bidi_and_control(s))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| {
             if disksize_bytes > 0 {
@@ -277,7 +285,7 @@ fn probe_zram_in(
 
     let zram_algo = conf_map
         .get("compression-algorithm")
-        .cloned()
+        .map(|s| strip_bidi_and_control(s))
         .filter(|s| !s.is_empty())
         .or_else(|| {
             read_trimmed_file(&zram0_sysfs_dir.join("comp_algorithm"))

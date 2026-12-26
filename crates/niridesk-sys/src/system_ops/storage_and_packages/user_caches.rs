@@ -73,7 +73,18 @@ pub fn inspect_user_caches() -> UserCacheInspection {
     }
 }
 
+const MAX_CACHE_DEPTH: usize = 32;
+const MAX_CACHE_ENTRIES: usize = 100_000;
+
 pub(super) fn measure_dir_non_symlink(dir: &Path) -> (u64, usize) {
+    let mut visited = 0_usize;
+    measure_dir_non_symlink_inner(dir, 0, &mut visited)
+}
+
+fn measure_dir_non_symlink_inner(dir: &Path, depth: usize, visited: &mut usize) -> (u64, usize) {
+    if depth > MAX_CACHE_DEPTH || *visited >= MAX_CACHE_ENTRIES {
+        return (0, 0);
+    }
     let Ok(meta) = fs::symlink_metadata(dir) else {
         return (0, 0);
     };
@@ -84,6 +95,10 @@ pub(super) fn measure_dir_non_symlink(dir: &Path) -> (u64, usize) {
     let mut files = 0_usize;
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
+            if *visited >= MAX_CACHE_ENTRIES {
+                break;
+            }
+            *visited = visited.saturating_add(1);
             let Ok(ft) = entry.file_type() else {
                 continue;
             };
@@ -96,7 +111,7 @@ pub(super) fn measure_dir_non_symlink(dir: &Path) -> (u64, usize) {
                     files += 1;
                 }
             } else if ft.is_dir() {
-                let (b, f) = measure_dir_non_symlink(&entry.path());
+                let (b, f) = measure_dir_non_symlink_inner(&entry.path(), depth + 1, visited);
                 bytes = bytes.saturating_add(b);
                 files += f;
             }
@@ -124,22 +139,34 @@ pub fn clean_specific_cache_dir(root: &Path) -> Result<u64, SystemOpsError> {
             root.display()
         )));
     }
+    if !meta.is_dir() {
+        return Err(SystemOpsError::Validation(format!(
+            "cache target is not a directory: {}",
+            root.display()
+        )));
+    }
     let (freed_bytes, _) = measure_dir_non_symlink(root);
-    clear_children_preserve_root(root)?;
+    clear_children_preserve_root(root, 0)?;
     Ok(freed_bytes)
 }
 
-fn clear_children_preserve_root(dir: &Path) -> std::io::Result<()> {
+fn clear_children_preserve_root(dir: &Path, depth: usize) -> std::io::Result<()> {
+    if depth > MAX_CACHE_DEPTH {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "cache directory nesting exceeded safety limit",
+        ));
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return Ok(());
     };
-    for entry in entries.flatten() {
+    for entry in entries.flatten().take(MAX_CACHE_ENTRIES) {
         let path = entry.path();
         let ft = entry.file_type()?;
         if ft.is_symlink() || ft.is_file() {
             fs::remove_file(&path)?;
         } else if ft.is_dir() {
-            clear_children_preserve_root(&path)?;
+            clear_children_preserve_root(&path, depth + 1)?;
             fs::remove_dir(&path)?;
         }
     }

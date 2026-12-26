@@ -227,6 +227,35 @@ const fn default_true() -> bool {
     true
 }
 
+const MAX_PPD_PROFILE_BYTES: usize = 64;
+
+/// Canonical 17 Unicode Bidi override/isolate marks and invisible zero-width format characters.
+pub(super) fn is_bidi_or_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Validate and normalize an optional PPD profile slug (rejecting control/whitespace/Bidi).
+pub(super) fn sanitize_power_profile(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_PPD_PROFILE_BYTES
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || is_bidi_or_format_char(c))
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
 impl DesktopModeSnapshot {
     /// Build a reversible snapshot from live shell state, `night-light.json`, and optional PPD profile.
     pub fn from_runtime(
@@ -251,9 +280,7 @@ impl DesktopModeSnapshot {
             rail_show_telemetry: shell.rail_show_telemetry,
             perf_mode: shell.perf_mode,
             perf_auto: shell.perf_auto,
-            power_profile: power_profile
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
+            power_profile: power_profile.as_deref().and_then(sanitize_power_profile),
         }
     }
 

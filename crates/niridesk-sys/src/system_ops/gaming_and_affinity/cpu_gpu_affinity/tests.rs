@@ -76,6 +76,8 @@ fn prefs_sanitize_app_ids_reject_symlink_writes_and_virtual_reader_follows_symli
         "a\\b.desktop",
         "bad\0id.desktop",
         "bad\nid.desktop",
+        "bad\u{202E}id.desktop",
+        "bad\u{061C}id.desktop",
         long_id.as_str(),
     ] {
         assert!(set_gpu_app_routing_pref(&tmp, bad_id, GpuLaunchMode::Dgpu).is_err());

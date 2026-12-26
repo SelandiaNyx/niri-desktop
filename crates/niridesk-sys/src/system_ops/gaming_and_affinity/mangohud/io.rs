@@ -12,11 +12,12 @@
 use std::env;
 use std::path::{Path, PathBuf};
 
+use super::super::sanitize_single_line_text;
 use crate::hardware::discover_gpus;
 use crate::system_ops::{SystemOpsError, atomic_write_file, command_in_path};
 
 use super::parse::parse_mangohud_config;
-use super::render::render_mangohud_config;
+use super::render::{render_mangohud_config, sanitize_pci_dev};
 use super::types::{MangoHudPosition, MangoHudPreset, MangoHudStatus};
 
 /// Strict byte ceiling for reading user-managed `MangoHud.conf`.
@@ -36,7 +37,7 @@ pub fn default_mangohud_config_path() -> PathBuf {
 /// Probe MangoHud installation and read active preset from a specific config path.
 pub fn probe_mangohud_status_at(path: &Path) -> MangoHudStatus {
     let installed = command_in_path("mangohud");
-    let raw = crate::fs_safe::read_string_bounded_strict(path, MAX_MANGOHUD_CONFIG_BYTES, false)
+    let raw = crate::fs_safe::read_string_bounded_strict(path, MAX_MANGOHUD_CONFIG_BYTES, true)
         .ok();
     let config_exists = raw.is_some();
     let (active_preset, position, pci_dev) = raw
@@ -69,18 +70,23 @@ pub fn apply_mangohud_preset_at(
     preferred_pci_dev: Option<&str>,
 ) -> Result<MangoHudStatus, SystemOpsError> {
     let existing_raw =
-        crate::fs_safe::read_string_bounded_strict(path, MAX_MANGOHUD_CONFIG_BYTES, false).ok();
+        crate::fs_safe::read_string_bounded_strict(path, MAX_MANGOHUD_CONFIG_BYTES, true).ok();
     let existing_pci = existing_raw
         .as_deref()
         .and_then(|raw| parse_mangohud_config(raw).2);
 
     // Precedence: explicit caller choice -> existing config -> dynamically probed primary GPU.
-    let resolved_pci = preferred_pci_dev
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let resolved_pci = sanitize_pci_dev(preferred_pci_dev)
         .map(ToOwned::to_owned)
         .or(existing_pci)
-        .or_else(|| discover_gpus().into_iter().next().map(|g| g.pci_bdf));
+        .or_else(|| {
+            discover_gpus()
+                .into_iter()
+                .next()
+                .and_then(|g| sanitize_pci_dev(Some(&g.pci_bdf)).map(ToOwned::to_owned))
+        })
+        .map(|s| sanitize_single_line_text(&s, 32))
+        .filter(|s| !s.is_empty());
 
     let rendered = render_mangohud_config(
         preset,

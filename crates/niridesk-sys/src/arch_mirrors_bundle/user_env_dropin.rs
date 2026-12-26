@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::system_ops::{SystemOpsError, atomic_write_file};
+use crate::system_ops::SystemOpsError;
 use super::{MAX_USER_ENV_VALUE_BYTES, MAX_USER_ENV_VARS, USER_ENV_DROPIN_REL_PATH};
 
 // ============================================================================
@@ -124,9 +124,13 @@ pub fn validate_env_value(raw: &str) -> Result<String, SystemOpsError> {
             "environment variable value exceeds {MAX_USER_ENV_VALUE_BYTES} bytes"
         )));
     }
-    if raw.chars().any(|c| c == '\0' || c.is_control()) {
+    if raw
+        .chars()
+        .any(|c| c == '\0' || c.is_control() || crate::http_client::is_bidi_format_char(c))
+    {
         return Err(SystemOpsError::Validation(
-            "environment variable value must not contain newlines or control characters".into(),
+            "environment variable value must not contain newlines, control, or Bidi characters"
+                .into(),
         ));
     }
     Ok(trimmed.to_string())
@@ -285,7 +289,7 @@ pub fn save_user_env_vars_at(path: &Path, entries: &[UserEnvEntry]) -> Result<()
     }
 
     let rendered = render_user_env_conf(entries)?;
-    atomic_write_file(path, rendered.as_bytes(), 0o600)?;
+    crate::fs_safe::atomic_write_bytes_strict(path, rendered.as_bytes(), 0o600, true)?;
     Ok(())
 }
 

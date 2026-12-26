@@ -362,8 +362,19 @@ impl NotificationDrawerSurface {
             return;
         }
         let adj = self.scroller.vadjustment();
-        let max_v = (adj.upper() - adj.page_size()).max(adj.lower());
-        adj.set_value((adj.value() - dy).clamp(adj.lower(), max_v));
+        let lower = adj.lower();
+        let upper = adj.upper();
+        let page = adj.page_size();
+        let cur = adj.value();
+        if !lower.is_finite() || !upper.is_finite() || !page.is_finite() || !cur.is_finite() {
+            return;
+        }
+        let max_v = (upper - page).max(lower);
+        let target = cur - dy;
+        if !max_v.is_finite() || max_v < lower || !target.is_finite() {
+            return;
+        }
+        adj.set_value(target.clamp(lower, max_v));
     }
 
     /// Expose a reference to the notification `ui_tx` for completeness without breaking callers.

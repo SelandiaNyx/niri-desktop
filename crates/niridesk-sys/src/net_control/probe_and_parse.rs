@@ -10,7 +10,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::path::Path;
 
 use super::NetworkInterfaceSummary;
@@ -62,7 +62,7 @@ fn is_valid_nameserver_token(token: &str) -> bool {
     }
     if let Some((addr, zone)) = token.split_once('%') {
         return !zone.is_empty()
-            && addr.parse::<IpAddr>().is_ok()
+            && addr.parse::<Ipv6Addr>().is_ok()
             && zone
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
@@ -163,7 +163,9 @@ pub fn parse_nmcli_device_show(raw: &str) -> Vec<NetworkInterfaceSummary> {
                 entry.gateway = normalize_nmcli_field(raw_val);
             }
             "IP4.DNS" | "IP6.DNS" => {
-                if let Some(val) = normalize_nmcli_field(raw_val) {
+                if let Some(val) = normalize_nmcli_field(raw_val)
+                    && is_valid_nameserver_token(&val)
+                {
                     push_unique(&mut entry.dns_servers, val);
                 }
             }

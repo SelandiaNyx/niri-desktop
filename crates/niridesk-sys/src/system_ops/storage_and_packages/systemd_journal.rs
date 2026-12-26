@@ -15,6 +15,38 @@ use crate::cmd_env::{SessionEnvScope, sanitized_tokio_command};
 use crate::polkit::{PkexecError, run_command_output_bounded_async};
 use crate::system_ops::{SystemOpsError, is_safe_systemd_unit_name};
 
+const MAX_JOURNAL_ENTRIES: usize = 2000;
+const MAX_JOURNAL_ARRAY_BYTES: usize = 64 * 1024;
+const MAX_SYSTEMD_UNITS: usize = 4096;
+
+/// Canonical 17-character Bidi / invisible format character predicate.
+pub(super) fn is_bidi_or_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Strip control and canonical 17-char Bidi/format characters and cap UTF-8 byte length.
+pub(super) fn sanitize_single_line_text(raw: &str, max_bytes: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_bytes));
+    for ch in raw.chars() {
+        if ch.is_control() || is_bidi_or_format_char(ch) {
+            continue;
+        }
+        if out.len().saturating_add(ch.len_utf8()) > max_bytes {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn map_bounded_err(err: PkexecError, timeout_msg: impl FnOnce() -> String) -> SystemOpsError {
     match err {
         PkexecError::Io(io_err) => SystemOpsError::Io(io_err),
@@ -125,19 +157,22 @@ pub async fn list_systemd_services(
     let kw = keyword_filter.unwrap_or("").trim().to_lowercase();
     let mut units = Vec::new();
     for item in arr {
+        if units.len() >= MAX_SYSTEMD_UNITS {
+            break;
+        }
         let unit = item
             .get("unit")
             .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
+            .map(|s| sanitize_single_line_text(s, 256))
+            .unwrap_or_default();
         if unit.is_empty() {
             continue;
         }
         let description = item
             .get("description")
             .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
+            .map(|s| sanitize_single_line_text(s, 512))
+            .unwrap_or_default();
         if !kw.is_empty()
             && !unit.to_lowercase().contains(&kw)
             && !description.to_lowercase().contains(&kw)
@@ -149,18 +184,18 @@ pub async fn list_systemd_services(
             load_state: item
                 .get("load")
                 .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
+                .map(|s| sanitize_single_line_text(s, 64))
+                .unwrap_or_default(),
             active_state: item
                 .get("active")
                 .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
+                .map(|s| sanitize_single_line_text(s, 64))
+                .unwrap_or_default(),
             sub_state: item
                 .get("sub")
                 .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
+                .map(|s| sanitize_single_line_text(s, 64))
+                .unwrap_or_default(),
             description,
             user_scope,
         });
@@ -198,7 +233,9 @@ pub async fn control_systemd_user_unit(
     })?;
     if !out.status.success() {
         return Err(SystemOpsError::CommandFailed(
-            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            sanitize_journal_message(&String::from_utf8_lossy(&out.stderr))
+                .trim()
+                .to_string(),
         ));
     }
     Ok(())
@@ -293,7 +330,15 @@ pub fn sanitize_journal_message(raw: &str) -> String {
         cleaned.push(b);
         i += 1;
     }
-    String::from_utf8_lossy(&cleaned).into_owned()
+    let decoded = String::from_utf8_lossy(&cleaned);
+    let mut out = String::with_capacity(decoded.len());
+    for ch in decoded.chars() {
+        if is_bidi_or_format_char(ch) || ('\u{0080}'..='\u{009F}').contains(&ch) {
+            continue;
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// Parse NDJSON lines from `journalctl -o json` and apply optional keyword filtering.
@@ -301,6 +346,9 @@ pub fn parse_journalctl_json_lines(ndjson: &str, keyword_filter: &str) -> Vec<Jo
     let kw = keyword_filter.trim().to_lowercase();
     let mut entries = Vec::new();
     for line in ndjson.lines() {
+        if entries.len() >= MAX_JOURNAL_ENTRIES {
+            break;
+        }
         let trimmed = line.trim();
         if !trimmed.starts_with('{') {
             continue;
@@ -313,7 +361,8 @@ pub fn parse_journalctl_json_lines(ndjson: &str, keyword_filter: &str) -> Vec<Jo
             Some(Value::Array(bytes)) => {
                 let raw: Vec<u8> = bytes
                     .iter()
-                    .filter_map(|v| v.as_u64().map(|n| n as u8))
+                    .take(MAX_JOURNAL_ARRAY_BYTES)
+                    .filter_map(|v| v.as_u64().and_then(|n| u8::try_from(n).ok()))
                     .collect();
                 String::from_utf8_lossy(&raw).into_owned()
             }
@@ -326,8 +375,9 @@ pub fn parse_journalctl_json_lines(ndjson: &str, keyword_filter: &str) -> Vec<Jo
             .or_else(|| obj.get("_SYSTEMD_UNIT"))
             .or_else(|| obj.get("SYSLOG_IDENTIFIER"))
             .and_then(Value::as_str)
-            .unwrap_or("system")
-            .to_string();
+            .map(|s| sanitize_single_line_text(s, 256))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "system".to_string());
 
         if !kw.is_empty()
             && !message.to_lowercase().contains(&kw)
@@ -346,9 +396,10 @@ pub fn parse_journalctl_json_lines(ndjson: &str, keyword_filter: &str) -> Vec<Jo
             .and_then(|v| {
                 v.as_str()
                     .and_then(|s| s.parse::<u8>().ok())
-                    .or_else(|| v.as_u64().map(|n| n as u8))
+                    .or_else(|| v.as_u64().and_then(|n| u8::try_from(n).ok()))
             })
-            .unwrap_or(6);
+            .unwrap_or(6)
+            .min(7);
         let pid = obj
             .get("_PID")
             .and_then(Value::as_str)

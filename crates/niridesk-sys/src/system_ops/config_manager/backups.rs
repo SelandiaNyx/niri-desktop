@@ -12,9 +12,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::system_ops::current_unix_ms;
-use super::{
-    ConfigBackupMeta, MAX_CONFIG_BACKUPS_PER_SPEC, SystemOpsError, atomic_write_file,
-};
+use super::{ConfigBackupMeta, MAX_CONFIG_BACKUPS_PER_SPEC, SystemOpsError};
+
+pub(super) const MAX_BACKUP_DIR_SCAN_ITEMS: usize = 1024;
+const MAX_BACKUP_SPEC_DIR_CHARS: usize = 128;
 
 
 pub struct StagedPolkitFile {
@@ -77,15 +78,17 @@ pub fn create_config_backup_bytes(
     spec_id: &str,
     old_bytes: &[u8],
 ) -> Result<ConfigBackupMeta, SystemOpsError> {
+    crate::fs_safe::ensure_owned_private_dir(backups_root)?;
     let spec_dir = backups_root.join(sanitize_backup_dir_name(spec_id));
-    fs::create_dir_all(&spec_dir)?;
+    crate::fs_safe::ensure_owned_private_dir(&spec_dir)?;
     let mut backup_ts = current_unix_ms();
-    while spec_dir.join(format!("{backup_ts}.bak")).exists() {
+    // Use `symlink_metadata` so dangling symlinks cannot cause a filename collision.
+    while fs::symlink_metadata(spec_dir.join(format!("{backup_ts}.bak"))).is_ok() {
         backup_ts = backup_ts.saturating_add(1);
     }
     let backup_id = format!("{backup_ts}.bak");
     let backup_path = spec_dir.join(&backup_id);
-    atomic_write_file(&backup_path, old_bytes, 0o600)?;
+    crate::fs_safe::atomic_write_bytes_strict(&backup_path, old_bytes, 0o600, true)?;
     prune_old_backups(&spec_dir, MAX_CONFIG_BACKUPS_PER_SPEC);
     Ok(ConfigBackupMeta {
         backup_id,
@@ -119,7 +122,17 @@ pub(crate) async fn run_pkexec_args(args: &[String]) -> Result<(), SystemOpsErro
 }
 
 pub fn is_sensitive_etc_path(path: &Path) -> bool {
-    let sensitive_dirs = ["sudoers.d", "polkit-1", "pam.d", "security", "sshd_config.d"];
+    let sensitive_dirs = [
+        "sudoers.d",
+        "polkit-1",
+        "pam.d",
+        "security",
+        "sshd_config.d",
+        "gnupg",
+        "cryptsetup-keys.d",
+        "credstore",
+        "credstore.encrypted",
+    ];
     let sensitive_names = [
         "shadow",
         "shadow-",
@@ -131,6 +144,8 @@ pub fn is_sensitive_etc_path(path: &Path) -> bool {
         "group",
         "group-",
         "sudoers",
+        "doas.conf",
+        "ld.so.preload",
         "master.passwd",
         "crypttab",
         "subuid",
@@ -200,8 +215,9 @@ pub(crate) fn has_parent_dir_traversal(path: &Path) -> bool {
 
 
 pub(super) fn sanitize_backup_dir_name(spec_id: &str) -> String {
-    spec_id
+    let cleaned: String = spec_id
         .chars()
+        .take(MAX_BACKUP_SPEC_DIR_CHARS)
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
                 c
@@ -209,17 +225,33 @@ pub(super) fn sanitize_backup_dir_name(spec_id: &str) -> String {
                 '_'
             }
         })
-        .collect()
+        .collect();
+    if cleaned.is_empty() {
+        "_empty".to_string()
+    } else {
+        cleaned
+    }
 }
 
 pub(super) fn prune_old_backups(spec_dir: &Path, keep: usize) {
+    let Ok(dir_meta) = fs::symlink_metadata(spec_dir) else {
+        return;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return;
+    }
     let Ok(entries) = fs::read_dir(spec_dir) else {
         return;
     };
     let mut files: Vec<(u64, PathBuf)> = entries
+        .take(MAX_BACKUP_DIR_SCAN_ITEMS)
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("bak"))
+        .filter(|p| {
+            p.extension().and_then(|e| e.to_str()) == Some("bak")
+                && fs::symlink_metadata(p)
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+        })
         .map(|p| {
             let ts = p
                 .file_stem()

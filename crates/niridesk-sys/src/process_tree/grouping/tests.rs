@@ -250,3 +250,142 @@ fn disconnected_cycle_orphans_are_drained_and_services_or_foreign_uids_stay_isol
     assert_eq!(main.members.len(), 3, "disconnected cycle members must not be dropped");
     assert_eq!(main.total_mem_kib, 30_000);
 }
+
+#[test]
+fn clamps_nonfinite_cpu_saturates_pss_handles_i32_min_and_isolates_pass2_cross_uid() {
+    let procs = vec![
+        mk_proc(
+            8000,
+            1,
+            1000,
+            true,
+            "spoof\u{202E}\x07name",
+            f32::NAN,
+            u64::MAX - 5,
+            Some(u64::MAX - 5),
+            "/app.slice/app-spoof-8000.scope",
+        ),
+        mk_proc(
+            8001,
+            8000,
+            1000,
+            true,
+            "helper",
+            f32::INFINITY,
+            100,
+            Some(100),
+            "/app.slice/app-spoof-8000.scope",
+        ),
+        mk_proc(
+            8002,
+            8000,
+            1000,
+            true,
+            "neg",
+            -12.5,
+            100,
+            Some(100),
+            "/app.slice/app-spoof-8000.scope",
+        ),
+        mk_proc(
+            8003,
+            1,
+            1000,
+            true,
+            "finite",
+            7.5,
+            100,
+            Some(100),
+            "/app.slice/app-finite-8003.scope",
+        ),
+        // Same scope root_pid 8000 under another UID must NOT merge in Pass 2.
+        mk_proc(
+            8004,
+            1,
+            1001,
+            false,
+            "other-uid",
+            f32::NEG_INFINITY,
+            100,
+            Some(100),
+            "/app.slice/run-p8000-i99.scope",
+        ),
+        // Overflowing CPU sum clamps to f32::MAX without turning into Infinity.
+        mk_proc(
+            8005,
+            1,
+            1000,
+            true,
+            "max-a",
+            f32::MAX,
+            1,
+            Some(1),
+            "/app.slice/app-max-8005.scope",
+        ),
+        mk_proc(
+            8006,
+            8005,
+            1000,
+            true,
+            "max-b",
+            f32::MAX,
+            1,
+            Some(1),
+            "/app.slice/app-max-8005.scope",
+        ),
+        // i32::MIN PID must not panic on negation in leader scoring.
+        mk_proc(
+            i32::MIN,
+            1,
+            1000,
+            true,
+            "bad-pid",
+            1.0,
+            10,
+            Some(10),
+            "/app.slice/app-bad-2.scope",
+        ),
+    ];
+
+    let groups = build_process_groups(&procs, ProcessGroupSort::Cpu, 999_999, |_| None);
+    assert_eq!(groups.len(), 5, "cross-UID run-p8000 scope must stay separate");
+    assert!(groups.iter().all(|g| g.total_cpu_percent.is_finite() && g.total_cpu_percent >= 0.0));
+
+    let spoof = groups.iter().find(|g| g.leader_pid == 8000).expect("spoof");
+    assert_eq!(spoof.display_name, "spoofname");
+    assert_eq!(spoof.total_mem_kib, u64::MAX);
+    assert_eq!(spoof.total_rss_kib, u64::MAX);
+    assert_eq!(spoof.total_cpu_percent, 0.0);
+
+    let max_grp = groups.iter().find(|g| g.leader_pid == 8005).expect("max");
+    assert_eq!(max_grp.total_cpu_percent, f32::MAX);
+    assert_eq!(groups[0].leader_pid, 8005);
+    assert_eq!(groups[1].leader_pid, 8003);
+}
+
+#[test]
+fn iterative_tree_builder_handles_deep_ppid_chain_and_clamps_depth() {
+    let n = 512;
+    let procs: Vec<ProcessEntry> = (0..n)
+        .map(|i| {
+            let pid = 10_000 + i;
+            let ppid = if i == 0 { 1 } else { pid - 1 };
+            mk_proc(
+                pid,
+                ppid,
+                1000,
+                true,
+                "chain",
+                0.1,
+                10,
+                Some(10),
+                "/app.slice/app-chain-10000.scope",
+            )
+        })
+        .collect();
+    let groups = build_process_groups(&procs, ProcessGroupSort::Cpu, 999_999, |_| None);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].members.len(), n as usize);
+    assert_eq!(groups[0].members[0].depth, 0);
+    assert_eq!(groups[0].members.last().unwrap().depth, 4);
+}

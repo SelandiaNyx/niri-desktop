@@ -164,3 +164,11 @@ fn inspect_session_env_dropins_validates_regular_files_and_rejects_symlinks_or_o
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&sym_root);
 }
+
+#[test]
+fn validate_kdl_structural_syntax_rejects_excessive_raw_string_hashes() {
+    use super::kdl_syntax::validate_kdl_structural_syntax;
+    assert!(validate_kdl_structural_syntax("node r##\"hello\"##\n").is_ok());
+    let too_many = format!("node r{}\"x\"{}\n", "#".repeat(128), "#".repeat(128));
+    assert!(validate_kdl_structural_syntax(&too_many).is_err());
+}

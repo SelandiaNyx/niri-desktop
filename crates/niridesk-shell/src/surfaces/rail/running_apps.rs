@@ -31,6 +31,7 @@ use super::{
 };
 use crate::state::{ShellModel, UiEvent};
 use crate::surfaces::clear_box_children;
+use crate::surfaces::mpris_shared::sanitize_mpris_text;
 
 /// Live running applications strip state owned inside the rail Start Zone.
 pub(super) struct RunningAppsSection {
@@ -220,15 +221,20 @@ impl RunningAppsSection {
             }
 
             // Right-click: styled Popover (`聚焦窗口` / `关闭窗口`)
+            // Downgrade button and window handles to avoid `btn -> GestureClick -> btn` strong cycles.
             {
                 let tx = self.ui_tx.clone();
-                let btn_ref = btn.clone();
+                let btn_weak = btn.downgrade();
                 let pop_slot = Rc::clone(active_popover);
-                let win_ref = rail_window.clone();
+                let win_weak = rail_window.downgrade();
                 let wins_for_menu = wins.clone();
                 let right = gtk4::GestureClick::new();
                 right.set_button(3);
                 right.connect_released(move |_, _, _, _| {
+                    let (Some(btn_ref), Some(win_ref)) = (btn_weak.upgrade(), win_weak.upgrade())
+                    else {
+                        return;
+                    };
                     show_app_dock_context_popover(
                         &btn_ref,
                         &win_ref,
@@ -292,14 +298,24 @@ fn show_app_dock_context_popover(
     vbox.set_margin_start(6);
     vbox.set_margin_end(6);
 
+    // Use `WeakRef` so child button click closures never pin the popover in a strong cycle.
+    let pop_weak = popover.downgrade();
+
     if wins.len() > 1 {
         for w in wins.iter().take(6) {
-            let title = w
+            let raw_clean = w
                 .title
                 .as_deref()
+                .map(|s| sanitize_mpris_text(s, 96))
                 .filter(|s| !s.is_empty())
-                .or(w.app_id.as_deref())
-                .unwrap_or(tr(locale, "窗口", "Window"));
+                .or_else(|| {
+                    w.app_id
+                        .as_deref()
+                        .map(|s| sanitize_mpris_text(s, 96))
+                        .filter(|s| !s.is_empty())
+                });
+            let is_user_content = raw_clean.is_some();
+            let title = raw_clean.unwrap_or_else(|| tr(locale, "窗口", "Window").to_string());
             let wbtn = gtk4::Button::new();
             wbtn.add_css_class("nd-menu-row");
             wbtn.set_cursor_from_name(Some("pointer"));
@@ -308,16 +324,21 @@ fn show_app_dock_context_popover(
                 if w.is_focused { "● " } else { "○ " },
                 title
             )));
+            if is_user_content {
+                row_lbl.add_css_class("nd-user-content");
+            }
             row_lbl.set_xalign(0.0);
             row_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
             row_lbl.set_max_width_chars(32);
             wbtn.set_child(Some(&row_lbl));
-            wbtn.set_tooltip_text(Some(title));
+            wbtn.set_tooltip_text(Some(&title));
             let wid = w.id;
-            let pop_c = popover.clone();
+            let pop_w = pop_weak.clone();
             let tx_c = tx.clone();
             wbtn.connect_clicked(move |_| {
-                pop_c.popdown();
+                if let Some(p) = pop_w.upgrade() {
+                    p.popdown();
+                }
                 let _ = tx_c.send(UiEvent::FocusWindow(wid));
             });
             vbox.append(&wbtn);
@@ -334,10 +355,12 @@ fn show_app_dock_context_popover(
         "Switch workspace and focus this window",
     )));
     {
-        let pop_c = popover.clone();
+        let pop_w = pop_weak.clone();
         let tx_c = tx.clone();
         focus_btn.connect_clicked(move |_| {
-            pop_c.popdown();
+            if let Some(p) = pop_w.upgrade() {
+                p.popdown();
+            }
             let _ = tx_c.send(UiEvent::FocusWindow(target_close_id));
         });
     }
@@ -353,10 +376,12 @@ fn show_app_dock_context_popover(
         "Gracefully close this window",
     )));
     {
-        let pop_c = popover.clone();
+        let pop_w = pop_weak;
         let tx_c = tx.clone();
         close_btn.connect_clicked(move |_| {
-            pop_c.popdown();
+            if let Some(p) = pop_w.upgrade() {
+                p.popdown();
+            }
             let _ = tx_c.send(UiEvent::CloseWindow(target_close_id));
         });
     }

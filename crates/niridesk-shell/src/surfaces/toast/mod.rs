@@ -441,6 +441,7 @@ impl ToastOverlaySurface {
 
 impl Drop for ToastOverlaySurface {
     fn drop(&mut self) {
+        self.unmap_seq.set(self.unmap_seq.get().wrapping_add(1));
         if let Some(src) = self.rebuild_source.borrow_mut().take() {
             src.remove();
         }

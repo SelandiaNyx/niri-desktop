@@ -182,7 +182,14 @@ fn parse_spawn_args(action_body: &str) -> Vec<String> {
             s = s.get(next_i..).unwrap_or("").trim_start();
             continue;
         }
-        if s.starts_with(';') {
+        if let Some(rest) = s.strip_prefix(';') {
+            let mut tail = rest.trim_start();
+            while let Some(next_i) = skip_kdl_comment_at(tail, 0) {
+                tail = tail.get(next_i..).unwrap_or("").trim_start();
+            }
+            if !tail.is_empty() {
+                return Vec::new();
+            }
             break;
         }
         if args.len() >= MAX_COMMAND_ARGS {
@@ -211,6 +218,9 @@ fn parse_spawn_args(action_body: &str) -> Vec<String> {
             args.push(val.to_string());
             s = s.get(end..).unwrap_or("").trim_start();
         }
+    }
+    if args.first().is_none_or(|a| a.trim().is_empty()) {
+        return Vec::new();
     }
     args
 }

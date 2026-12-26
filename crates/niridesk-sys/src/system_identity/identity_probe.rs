@@ -23,9 +23,45 @@ use serde::{Deserialize, Serialize};
 
 use crate::system_ops::SystemOpsError;
 
+use super::keybinds_codec::is_bidi_format_char;
+
 const IDENTITY_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const IDENTITY_MUTATE_TIMEOUT: Duration = Duration::from_secs(30);
 const IDENTITY_FILE_MAX_BYTES: usize = 64 * 1024;
+const IDENTITY_VALUE_MAX_CHARS: usize = 256;
+
+fn sanitize_identity_value(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut prev_ws = true;
+    let mut count = 0_usize;
+    for ch in raw.chars() {
+        if is_bidi_format_char(ch) {
+            continue;
+        }
+        // Collapse whitespace before `is_control()` so `\t`/`\n`/`\r` normalize to single spaces.
+        if ch.is_whitespace() {
+            if !prev_ws && count < max_chars {
+                out.push(' ');
+                count += 1;
+                prev_ws = true;
+            }
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        if count >= max_chars {
+            break;
+        }
+        out.push(ch);
+        count += 1;
+        prev_ws = false;
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
 
 /// Universal Linux / Arch system identity & network time synchronization snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,12 +129,12 @@ pub fn parse_os_release_pretty_name(raw: &str) -> String {
         };
         let key = key.trim();
         if key == "PRETTY_NAME" {
-            let parsed = unquote_os_release_value(val);
+            let parsed = sanitize_identity_value(&unquote_os_release_value(val), IDENTITY_VALUE_MAX_CHARS);
             if !parsed.is_empty() {
                 pretty = Some(parsed);
             }
         } else if key == "NAME" {
-            let parsed = unquote_os_release_value(val);
+            let parsed = sanitize_identity_value(&unquote_os_release_value(val), IDENTITY_VALUE_MAX_CHARS);
             if !parsed.is_empty() {
                 name = Some(parsed);
             }
@@ -154,13 +190,13 @@ pub fn parse_locale_conf(raw: &str) -> String {
         };
         match key.trim() {
             "LC_ALL" => {
-                let v = unquote_os_release_value(val);
+                let v = sanitize_identity_value(&unquote_os_release_value(val), IDENTITY_VALUE_MAX_CHARS);
                 if !v.is_empty() {
                     lc_all = Some(v);
                 }
             }
             "LANG" => {
-                let v = unquote_os_release_value(val);
+                let v = sanitize_identity_value(&unquote_os_release_value(val), IDENTITY_VALUE_MAX_CHARS);
                 if !v.is_empty() {
                     lang = Some(v);
                 }
@@ -247,8 +283,12 @@ pub async fn probe_system_identity() -> SystemIdentityInfo {
         let os_pretty_name = parse_os_release_pretty_name(&os_raw);
 
         let hostname = read_first_nonempty(&["/proc/sys/kernel/hostname", "/etc/hostname"])
+            .map(|s| sanitize_identity_value(&s, IDENTITY_VALUE_MAX_CHARS))
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "localhost".to_string());
         let kernel_release = read_first_nonempty(&["/proc/sys/kernel/osrelease"])
+            .map(|s| sanitize_identity_value(&s, IDENTITY_VALUE_MAX_CHARS))
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "unknown".to_string());
 
         let locale_raw = crate::fs_safe::read_string_bounded_strict(
@@ -261,8 +301,14 @@ pub async fn probe_system_identity() -> SystemIdentityInfo {
         if system_locale.is_empty() {
             system_locale = env::var("LC_ALL")
                 .ok()
-                .filter(|v| !v.trim().is_empty())
-                .or_else(|| env::var("LANG").ok().filter(|v| !v.trim().is_empty()))
+                .map(|v| sanitize_identity_value(&v, IDENTITY_VALUE_MAX_CHARS))
+                .filter(|v| !v.is_empty())
+                .or_else(|| {
+                    env::var("LANG")
+                        .ok()
+                        .map(|v| sanitize_identity_value(&v, IDENTITY_VALUE_MAX_CHARS))
+                        .filter(|v| !v.is_empty())
+                })
                 .unwrap_or_else(|| "C.UTF-8".to_string());
         }
 
@@ -294,6 +340,11 @@ pub async fn probe_system_identity() -> SystemIdentityInfo {
 
 /// Validate a single-label RFC-1123 hostname (`1..=63` chars, `[a-zA-Z0-9-]`, no leading or trailing `-`).
 pub fn validate_rfc1123_hostname(name: &str) -> Result<String, SystemOpsError> {
+    if name.chars().any(|c| c.is_control() || is_bidi_format_char(c)) {
+        return Err(SystemOpsError::Validation(
+            "hostname must not contain control, Bidi, or newline characters".into(),
+        ));
+    }
     let clean = name.trim();
     if clean.is_empty() || clean.len() > 63 {
         return Err(SystemOpsError::Validation(

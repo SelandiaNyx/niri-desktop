@@ -63,6 +63,7 @@ relative/sh
 /usr/bin/bad shell
 /usr/bin/bad\tctrl
 /usr/bin/fish\x07
+/usr/bin/bidi\u{202E}sh
 /usr/bin/zsh
 ";
     assert_eq!(
@@ -178,6 +179,7 @@ fn build_chsh_args_enforces_allowlist_syntax_and_executable_file() {
     assert!(build_chsh_args_with_shells("alice", "bin/bash", &allowed, false).is_err());
     assert!(build_chsh_args_with_shells("alice", "/bin/bad sh", &allowed, false).is_err());
     assert!(build_chsh_args_with_shells("alice", "/bin/bad\x07sh", &allowed, false).is_err());
+    assert!(build_chsh_args_with_shells("alice", "/bin/bidi\u{202E}sh", &allowed, false).is_err());
     assert!(build_chsh_args_with_shells("alice", &overlong, &allowed, false).is_err());
     assert!(build_chsh_args_with_shells("-evil", &exec_str, &allowed, true).is_err());
 }
@@ -215,9 +217,10 @@ fn greeter_wallpaper_validation_covers_formats_magic_and_symlinks() {
         Err(SystemOpsError::PermissionDenied(_))
     ));
 
-    // Empty path, control char, missing ext, bad ext, directory, empty file, spoofed magic.
+    // Empty path, control/Bidi char, missing ext, bad ext, directory, empty file, spoofed magic.
     assert!(validate_greeter_wallpaper_source(Path::new("")).is_err());
     assert!(validate_greeter_wallpaper_source(Path::new("/tmp/bad\n.png")).is_err());
+    assert!(validate_greeter_wallpaper_source(Path::new("/tmp/bad\u{202E}.png")).is_err());
     let no_ext = tmp.0.join("noext");
     fs::write(&no_ext, b"\x89PNG\r\n\x1a\n").expect("write noext");
     assert!(validate_greeter_wallpaper_source(&no_ext).is_err());

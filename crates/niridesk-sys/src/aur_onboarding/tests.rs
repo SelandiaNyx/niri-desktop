@@ -397,3 +397,79 @@ use std::path::PathBuf;
         assert!(save_yay_config_json_in(&sym_yay, &backups, &prefs).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn aur_url_rejects_bidi_metadata_noncanonical_ipv4_and_signed_port() {
+        for bad in [
+            "https://aur.example.org/\u{202E}rpc",
+            "https://169.254.169.254/latest",
+            "https://2852039166/",
+            "https://0xa9fea9fe/",
+            "https://[::ffff:169.254.169.254]/",
+            "https://[fd00:ec2::254]/",
+            "https://metadata.google.internal/",
+            "https://aur.example.org:+443/",
+        ] {
+            assert!(validate_aur_url(bad).is_err(), "expected reject for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn aur_rpc_and_qm_sanitize_bidi_invalid_names_and_enforce_caps() {
+        let long_desc = "x".repeat(700);
+        let many_deps: Vec<String> = (0..80).map(|i| format!("dep-{i}\u{202E}\x07")).collect();
+        let mut results = vec![
+            serde_json::json!({
+                "Name": "--noconfirm",
+                "Version": "1.0",
+                "Description": "evil flag"
+            }),
+            serde_json::json!({
+                "Name": "bad\u{202E}pkg",
+                "Version": "1.0",
+                "Description": "bidi name"
+            }),
+            serde_json::json!({
+                "Name": "UpperCase",
+                "Version": "1.0",
+                "Description": "uppercase rejected"
+            }),
+            serde_json::json!({
+                "Name": "good-pkg",
+                "Version": "1.0\u{202E}\t-1\x1b",
+                "Description": format!("Fast\t\u{202E}\x07{long_desc}"),
+                "Maintainer": "alice\u{2066}\n\x07",
+                "NumVotes": 5,
+                "Popularity": -3.5,
+                "Provides": many_deps,
+            }),
+        ];
+        for i in 0..530 {
+            results.push(serde_json::json!({
+                "Name": format!("pkg-{i}"),
+                "Version": "1.0-1",
+            }));
+        }
+        let payload = serde_json::json!({ "version": 5, "type": "search", "results": results });
+        let parsed = parse_aur_rpc_v5_results(&payload.to_string()).unwrap();
+        // 3 invalid names sit within the first 512 scanned entries, leaving 509 valid records.
+        assert_eq!(parsed.len(), 509);
+        let good = &parsed[0];
+        assert_eq!(good.name, "good-pkg");
+        assert_eq!(good.version, "1.0 -1");
+        assert_eq!(good.maintainer.as_deref(), Some("alice"));
+        assert_eq!(good.popularity, 0.0);
+        assert!(good.description.chars().count() <= 512);
+        assert!(!good.description.contains('\u{202E}'));
+        assert_eq!(good.provides.len(), 64);
+        assert!(good.provides.iter().all(|d| !d.contains('\u{202E}') && !d.contains('\x07')));
+
+        let err_json = r#"{"version":5,"type":"error","error":"bad\u202E\tmsg\u0007"}"#;
+        let err_msg = parse_aur_rpc_v5_results(err_json).unwrap_err().to_string();
+        assert!(err_msg.contains("bad msg"));
+        assert!(!err_msg.contains('\u{202E}'));
+
+        let qm = parse_pacman_qm_output("good-pkg 1.0\u{202E}\x07-1\n");
+        assert_eq!(qm.len(), 1);
+        assert_eq!(qm[0].version, "1.0-1");
+    }

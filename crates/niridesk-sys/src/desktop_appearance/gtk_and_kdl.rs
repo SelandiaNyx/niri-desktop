@@ -10,12 +10,26 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use crate::system_ops::{InputSettingsKdl, SystemOpsError, atomic_write_file};
+use crate::system_ops::{InputSettingsKdl, SystemOpsError};
 
 use super::types_and_validation::{
-    GtkAppearanceSettings, validate_cursor_size, validate_font_family_name, validate_font_size_pt,
-    validate_theme_id,
+    GtkAppearanceSettings, is_bidi_or_format_char, sanitize_appearance_text,
+    validate_cursor_size, validate_font_family_name, validate_font_size_pt, validate_theme_id,
 };
+
+fn is_safe_ini_key(k: &str) -> bool {
+    !k.is_empty()
+        && !k.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || is_bidi_or_format_char(c)
+                || matches!(c, '=' | '[' | ']' | ';' | '#')
+        })
+}
+
+fn is_safe_ini_value(v: &str) -> bool {
+    !v.is_empty() && !v.chars().any(|c| c.is_control() || is_bidi_or_format_char(c))
+}
 
 /// Split a GTK `gtk-font-name` string (e.g. `"Adwaita Sans 10"` or `"JetBrainsMono Nerd Font 11.5"`)
 /// into `(family, optional_pt_size)`.
@@ -64,14 +78,14 @@ pub fn parse_gtk_settings_ini(src: &str) -> GtkAppearanceSettings {
             continue;
         };
         let key = raw_k.trim();
-        let val = raw_v.trim();
+        let val = sanitize_appearance_text(raw_v);
         if val.is_empty() {
             continue;
         }
         match key {
-            "gtk-font-name" => out.font_name = Some(val.to_string()),
-            "gtk-icon-theme-name" => out.icon_theme_name = Some(val.to_string()),
-            "gtk-cursor-theme-name" => out.cursor_theme_name = Some(val.to_string()),
+            "gtk-font-name" => out.font_name = Some(val),
+            "gtk-icon-theme-name" => out.icon_theme_name = Some(val),
+            "gtk-cursor-theme-name" => out.cursor_theme_name = Some(val),
             "gtk-cursor-theme-size" => {
                 if let Ok(sz) = val.parse::<u32>() {
                     out.cursor_theme_size = Some(sz);
@@ -91,7 +105,7 @@ pub fn patch_gtk_settings_ini(existing: Option<&str>, updates: &[(&str, &str)]) 
     for &(k, v) in updates {
         let kt = k.trim();
         let vt = v.trim();
-        if !kt.is_empty() && !vt.is_empty() {
+        if is_safe_ini_key(kt) && is_safe_ini_value(vt) {
             deduped.insert(kt, vt);
         }
     }
@@ -196,6 +210,14 @@ pub fn write_gtk_settings_ini_at(
     path: &Path,
     updates: &[(&str, &str)],
 ) -> Result<(), SystemOpsError> {
+    for &(k, v) in updates {
+        if !is_safe_ini_key(k.trim()) || !is_safe_ini_value(v.trim()) {
+            return Err(SystemOpsError::Validation(
+                "GTK settings.ini update contains disallowed control, Bidi, or delimiter characters"
+                    .into(),
+            ));
+        }
+    }
     reject_if_symlink(path)?;
     let existing = match crate::fs_safe::read_string_bounded_strict(path, 512 * 1024, true) {
         Ok(text) => Some(text),
@@ -209,7 +231,7 @@ pub fn write_gtk_settings_ini_at(
         Err(err) => return Err(err.into()),
     };
     let rendered = patch_gtk_settings_ini(existing.as_deref(), updates);
-    atomic_write_file(path, rendered.as_bytes(), 0o644)?;
+    crate::fs_safe::atomic_write_bytes_strict(path, rendered.as_bytes(), 0o644, true)?;
     Ok(())
 }
 

@@ -9,7 +9,12 @@
 
 use std::collections::HashSet;
 
+use super::super::has_control_or_bidi;
+use super::render::sanitize_pci_dev;
 use super::types::{MangoHudPosition, MangoHudPreset};
+
+const MAX_MANGOHUD_OVERRIDES: usize = 64;
+const MAX_MANGOHUD_OVERRIDE_BYTES: usize = 512;
 
 /// Parse active preset, HUD corner position, and `pci_dev=` from an existing `MangoHud.conf`.
 pub fn parse_mangohud_config(raw: &str) -> (MangoHudPreset, MangoHudPosition, Option<String>) {
@@ -59,10 +64,8 @@ pub fn parse_mangohud_config(raw: &str) -> (MangoHudPreset, MangoHudPosition, Op
                 }
             }
             "pci_dev" => {
-                if let Some(v) = val_opt
-                    && !v.is_empty()
-                {
-                    pci_dev = Some(v.to_string());
+                if let Some(clean) = sanitize_pci_dev(val_opt) {
+                    pci_dev = Some(clean.to_string());
                 }
             }
             "fps_only" if enabled => has_fps_only = true,
@@ -121,22 +124,52 @@ fn is_preserved_mangohud_override_key(key_lower: &str) -> bool {
     )
 }
 
+fn is_valid_override_value(key_lower: &str, val_opt: Option<&str>) -> bool {
+    let Some(val) = val_opt else {
+        return true;
+    };
+    match key_lower {
+        "font_size" => val.parse::<f64>().is_ok_and(|v| v.is_finite() && (6.0..=96.0).contains(&v)),
+        "font_scale" => {
+            val.parse::<f64>().is_ok_and(|v| v.is_finite() && (0.25..=4.0).contains(&v))
+        }
+        "fps_limit" => {
+            let mut count = 0_usize;
+            val.split(',').all(|part| {
+                count += 1;
+                count <= 16 && part.trim().parse::<u32>().is_ok_and(|n| n <= 10_000)
+            }) && count > 0
+        }
+        _ => true,
+    }
+}
+
 /// Extract deduplicated non-style user override lines (timing, hotkeys, fonts, logging)
 /// from an existing `MangoHud.conf` so switching presets never discards custom tuning.
 pub(super) fn extract_preserved_mangohud_overrides(raw: &str) -> Vec<String> {
     let mut kept = Vec::new();
     let mut seen = HashSet::new();
     for line in raw.lines() {
+        if kept.len() >= MAX_MANGOHUD_OVERRIDES {
+            break;
+        }
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        if trimmed.is_empty()
+            || trimmed.starts_with('#')
+            || trimmed.len() > MAX_MANGOHUD_OVERRIDE_BYTES
+            || has_control_or_bidi(trimmed)
+        {
             continue;
         }
-        let key = trimmed
-            .split_once('=')
-            .map_or(trimmed, |(k, _)| k)
-            .trim()
-            .to_ascii_lowercase();
-        if is_preserved_mangohud_override_key(&key) && seen.insert(key) {
+        let (key_raw, val_opt) = match trimmed.split_once('=') {
+            Some((k, v)) => (k.trim(), Some(v.trim())),
+            None => (trimmed, None),
+        };
+        let key = key_raw.to_ascii_lowercase();
+        if is_preserved_mangohud_override_key(&key)
+            && is_valid_override_value(&key, val_opt)
+            && seen.insert(key)
+        {
             kept.push(trimmed.to_string());
         }
     }

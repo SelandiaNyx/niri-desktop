@@ -258,4 +258,16 @@ fn cpu_topology_classifies_p_e_and_hyperthreads_across_architectures() {
     let cleared = update_waydroid_lxc_cpuset_text(&updated, "");
     assert!(!cleared.contains("lxc.cgroup2.cpuset.cpus"));
     assert!(cleared.contains("lxc.init.cmd = /init"));
+
+    let injected = update_waydroid_lxc_cpuset_text(base_lxc, "0-3\nlxc.hook.pre-start = /bin/sh");
+    assert!(!injected.contains("lxc.hook.pre-start"));
+    assert!(!injected.contains("lxc.cgroup2.cpuset.cpus"));
+
+    assert_eq!(waydroid_subapp_android_package("waydroid.com.evil/../x.desktop"), None);
+    assert_eq!(waydroid_subapp_android_package("waydroid.com.\u{202E}pkg.desktop"), None);
+    assert!(terminate_user_process(0, false).is_err());
+    assert!(terminate_user_process(-1, true).is_err());
+    assert!(apply_cpu_affinity_to_pid(1, &[0]).is_err());
+    assert!(apply_cpu_affinity_to_pid(0, &[0]).is_err());
+    assert!(build_libc_cpu_set(&[libc::CPU_SETSIZE as u32]).is_err());
 }
