@@ -5,6 +5,24 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Wave 40 Batch I119: **43 Permanent Gates** (`UNSPECIFIED_BIND`, `HINT_BLACK_BOX`, `DEV_MEM_ACCESS`), 8 Real Security/Correctness Bug Fixes, Omni-Ray v27 (`verhoeff`/`iban`/`vin`) & 14 Smallest Test Suites (`2,415` `.rs` / `3,612` Tests!)
+- **41st–43rd permanent regression gates (`tools/lib/check-rust-guards-security2.sh`, `465` LoC, `y01`)**:
+  - Gate 41 (`UNSPECIFIED_BIND`), Gate 42 (`HINT_BLACK_BOX`), and Gate 43 (`DEV_MEM_ACCESS`). Synthetic TP/FP verified (`32` TP + `after_cfg_test_decl` / `0` FP / `0` live hits across `1,906` prod files); raised `tools/lib/check-config-suite.sh` `shellcheck` timeout `20s -> 45s` (`22` scripts `shellcheck` 0w).
+- **8 real security & correctness bug fixes (`y02..y09`)**:
+  - `backup_reset/snapshots_card/{helpers,row_build}.rs`: strip trailing `/` and `/.` before `symlink_metadata`, reject symlinked/non-dir `recovery-snapshots` root, allow benign `"snap..01"`, `saturating_add(1)`, and `i64::try_from` timestamps.
+  - `capture_record/{mod,wiring/screenshots}.rs`: require `is_dir()`, walk ancestors for nearest existing non-root dir before trusted `resolve_home_dir_trusted()` (called inside `spawn_blocking` off the GTK main thread).
+  - `passkey_vault/vault_card/lists_and_backup/{mod,backup_disclosure}.rs`: drop `RefCell` borrow before invoking refresh callback (preventing `BorrowMutError` on re-entrant mutations) and pass `reject_symlink = true` on backup import.
+  - `repo_upgrade/mirrorlist_helpers.rs`: filter `u64::MAX` sort sentinel as `Untested` and report real `{reachable}/{total}` in both `ZhCn` and `EnUs` when `reachable > 0` without RTT.
+  - `snapper_coredump_ui/sanitize.rs`: trim trailing `' '`/`'\n'`/`'\t'` before `'…'`, omit leading `" · "` when config label is empty, and sanitize `size_label` via `sanitize_single_line`.
+  - `wallpaper_engine/{controller/dispatch,stage_client/helpers}.rs`: compute live `effective_muted_for_live_display()` before `send_load`; replace unchecked `pid as i32` with `i32::try_from(pid)` and `pid_i32 <= 1` guard in `reap_stale_stage_pid`.
+  - `desktop_scanner/{exec_argv,ini_parser,walker_and_dedup}.rs`: drop only ASCII alphabetic `%X` field codes (preserving `%1`/`%$`; updated `apps_and_store/tests.rs`), sanitize `Icon`/`StartupWMClass` with 17-char Bidi/control stripping, and scope `visited_dirs` per root while skipping canonical roots at `depth > 0`.
+  - `hidpp_razer/{protocol,hidraw_io}.rs`: remove blind `desc.windows(3)` fast-path so the bounded USB HID 1.11 descriptor parser is single source of truth (updated `wireless_battery/tests.rs:454`), and set `needs_udev_permission` strictly on `io::ErrorKind::PermissionDenied`.
+- **Omni-Ray Offline Toolkit v27 (`y10..y11`)**:
+  - Added `iso_id_tools.rs` / `tests_v27.rs` (`verhoeff` [D5 dihedral check digit], `iban` [38-country SWIFT ISO 13616 mod-97], `vin` [ISO 3779 check digit] — all non-echoing) and `query_engine/tests_v27.rs`.
+- **14 smallest `tests.rs` expansions (`y12..y18`, +124 net new tests!)**: Expanded across `niridesk-design`, `niridesk-stage`, `niridesk-sys`, `niridesk-shell`, and `niridesk-studio`.
+- **Doc sync**: Synced `README.md`, `docs/{ARCHITECTURE,FILE_MAP,MAINTENANCE}.md`, `VALIDATION.md`, `HANDOVER.md`, and `CHANGELOG.md` for **43 permanent gates**, **2,415** `.rs`, **3,612** tests, and Omni-Ray v27.
+- **Verified**: `cargo build --release --bins --offline`, `cargo clippy --workspace --all-targets --offline -- -D warnings` (0w), `./check.sh --config && ./check.sh --tests` exit 0 (**43 permanent gates green**, `10 docs, 0 broken links, 0 stale .rs refs`, `2,415` `.rs` / `1,965` prod / max `797` / max prod `500` / `347` `unsafe` 0 missing / `1,903` strict prod 0 unwrap/expect / `1,906` prod `5` Bidi files 0 incomplete / **`SUITES=39 / 3,612 passed / 0 failed / 0 ignored`** / 8/8 `--self-test` green, `widgets=23,105`, `zh/en=11,713`, `fast_init_ms=1`). Zero prod edits in `niridesk-{shell,stage,ipc,design,wayland}`; reuses `I118` 240 Hz `GSK_RENDERER=cairo` Chaos Monkey baseline (`ACTUAL_MRC=0`, `p50=0.176ms`, `p99=12.534ms`, `RSS=+1,500 KiB`, `FD=+0`).
+
 ### Wave 39 Batch I118: **40 Permanent Gates Milestone** (`check-rust-guards-security2.sh`), 8 Real Prod Bug Fixes (incl. Rule 1 Homogeneous+SMT CPU Labels & `Rgb::from_hex`), Omni-Ray v26 (`damm`/`isbn`/`ean`) & 14 Smallest Test Suites (`2,412` `.rs` / `3,488` Tests!)
 - **37th–40th permanent regression gates (NEW `tools/lib/check-rust-guards-security2.sh`, `413` LoC, wired in `check.sh`, `x01`)**:
   - Gate 37 (`SYMBOL_EXPORT_ATTR`), Gate 38 (`EXTERN_SYSTEM_ABI`), Gate 39 (`MANUALLY_DROP`), and Gate 40 (`WORLD_WRITABLE_PERM`, covering `0o777/666/757/776/667/767/775` with non-consuming right-hand read-mask and `omniray_dev/core_tools.rs` umask calculator exemptions). Synthetic TP/FP `38/38` / `0` FP; **22** shell scripts (`tools/lib/` **12** modules) `shellcheck` 0w.

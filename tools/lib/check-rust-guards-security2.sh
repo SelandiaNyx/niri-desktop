@@ -1,26 +1,24 @@
 #!/usr/bin/env bash
-# Extended static Rust symbol-export, ABI, manual-drop-leak, and world-writable permission
-# audit helpers for `check.sh` (split out from `check-rust-guards-security.sh` to stay <= 500 LoC).
+# Extended static Rust security audit helpers for `check.sh` (split from
+# `check-rust-guards-security.sh` to stay <= 500 LoC).
 #
 # Responsibility:
-#   - Implements `run_rust_guards_security2` as Gates 37–40 over non-test production Rust files:
+#   - Implements `run_rust_guards_security2` as Gates 37–43 over non-test production Rust files:
 #       * Gate 37 (`SYMBOL_EXPORT_ATTR`): forbids `#\[(unsafe\()?(export_name|no_mangle|link_section)\b`.
-#       * Gate 38 (`EXTERN_SYSTEM_ABI`): forbids `\bextern[[:space:]]+"system"` (checked before
-#         string-literal blanking, including multi-line `extern\n"system"` and `extern/*c*/"system"`).
-#       * Gate 39 (`MANUALLY_DROP`): forbids
-#         `(^|[^A-Za-z0-9_])((std|core)::)?mem::ManuallyDrop::new[[:space:]]*\(`.
-#       * Gate 40 (`WORLD_WRITABLE_PERM`): forbids `0o(777|666|757|776|667|767|775)` (live prod
-#         audit found 0 hits for `775`, `757`, `776`, `667`, `767`). Right-hand bitmask reads
-#         (`mode() & 0o777`) and the single audited POSIX umask calculator in
-#         `omniray_dev/core_tools.rs` (`mask > 0o777`, `0o666 & !mask`, `0o777 & !mask`) are
-#         exempted precisely without allowing raw world-writable permission literals.
-#   - Reuses the exact same Rust lexer stripping model as `check-rust-guards-security.sh` (nested
-#     block comments, line comments, double-quoted & raw strings, char literals, `#[cfg(test)]` /
-#     `#[cfg(all(test, ...))]`, and test/harness file exclusions).
+#       * Gate 38 (`EXTERN_SYSTEM_ABI`): forbids `\bextern[[:space:]]+"system"` (pre-blanking).
+#       * Gate 39 (`MANUALLY_DROP`): forbids `((std|core)::)?mem::ManuallyDrop::new[[:space:]]*\(`.
+#       * Gate 40 (`WORLD_WRITABLE_PERM`): forbids `0o(777|666|757|776|667|767|775)`; exempts
+#         right-hand `& 0o777` read masks and `omniray_dev/core_tools.rs` umask math.
+#       * Gate 41 (`UNSPECIFIED_BIND`): forbids `bind(...(Ipv4Addr|Ipv6Addr)::UNSPECIFIED...)`
+#         (single- or multi-line; string-literal `bind("0.0.0.0` is covered by Gate 30).
+#       * Gate 42 (`HINT_BLACK_BOX`): forbids `((std|core)::)?hint::black_box[[:space:]]*\(`.
+#       * Gate 43 (`DEV_MEM_ACCESS`): forbids `"/dev/mem"`, `"/dev/kmem"`, `"/dev/port"`,
+#         `"/proc/self/mem"` string literals (normal, byte/C, and raw; checked pre-blanking).
+#   - Reuses the exact Rust lexer stripper from `check-rust-guards-security.sh` (nested block
+#     comments, line comments, dq/raw strings, char literals, `#[cfg(test)]`, test exclusions).
 # Boundaries:
 #   - Sourced library only; expects caller-scoped `root`, `step_ok`, and `step_fail`.
-#   - Reuses caller-scoped `prod_rs` / `bounded_io_count` when present, or discovers
-#     `${root}/crates/*/src/**/*.rs` standalone. Read-only inspection only.
+#   - Reuses `prod_rs` / `bounded_io_count` or discovers `${root}/crates/*/src/**/*.rs`. Read-only.
 # shellcheck disable=SC2154
 
 run_rust_guards_security2() {
@@ -47,7 +45,7 @@ run_rust_guards_security2() {
             [[ -d "${d}" ]] && src_dirs+=("${d}")
         done
         if (( ${#src_dirs[@]} == 0 )); then
-            step_fail "No crates/*/src directories discovered for Rust security guards (Gates 37-40)"
+            step_fail "No crates/*/src directories discovered for Rust security guards (Gates 37-43)"
             return 0
         fi
         while IFS= read -r -d '' rs_file; do
@@ -66,76 +64,43 @@ run_rust_guards_security2() {
     fi
 
     if (( ${#sec_prod_rs[@]} == 0 )); then
-        step_fail "No non-test production Rust files discovered for Rust security guards (Gates 37-40)"
+        step_fail "No non-test production Rust files discovered for Rust security guards (Gates 37-43)"
         return 0
     fi
 
     local sec2_awk=""
     read -r -d '' sec2_awk <<'AWK_EOF' || true
 function reset_file_state() {
-    bc_depth = 0
-    in_dq = 0
-    in_raw = 0
-    raw_hashes = 0
-    brace_depth = 0
-    in_attr = 0
-    attr_bracket_depth = 0
-    attr_buf = ""
-    cfg_test_pending = 0
-    cfg_test_body = 0
-    cfg_test_depth = 0
-    skip_unbounded_io = 0
-    extern_pending = 0
+    bc_depth = 0; in_dq = 0; in_raw = 0; raw_hashes = 0; brace_depth = 0
+    in_attr = 0; attr_bracket_depth = 0; attr_buf = ""
+    cfg_test_pending = 0; cfg_test_body = 0; cfg_test_depth = 0
+    skip_unbounded_io = 0; extern_pending = 0
+    paren_depth = 0; bind_kw_pending = 0; bind_active = 0; bind_paren = 0; bind_buf = ""
 }
 function strip_read_perm_masks(src,    rem, res, pos, len, prev) {
-    rem = src
-    res = ""
-    # Strip only right-hand `& 0o777` permission-bit masks without consuming the left operand
-    # (so `0o777&0o777` still flags the left literal and `&& 0o777` is never exempted).
+    rem = src; res = ""
+    # Strip right-hand `& 0o777` masks without eating left operands or `&& 0o777`.
     while (match(rem, /&[[:space:]]*0o0*777([^0-7A-Za-z_]|$)/)) {
-        pos = RSTART
-        len = RLENGTH
+        pos = RSTART; len = RLENGTH
         prev = (pos > 1) ? substr(rem, pos - 1, 1) : substr(res, length(res), 1)
-        if (prev == "&") {
-            res = res substr(rem, 1, pos)
-            rem = substr(rem, pos + 1)
-        } else {
-            res = res substr(rem, 1, pos - 1) " "
-            rem = substr(rem, pos + len)
-        }
+        if (prev == "&") { res = res substr(rem, 1, pos); rem = substr(rem, pos + 1) }
+        else { res = res substr(rem, 1, pos - 1) " "; rem = substr(rem, pos + len) }
     }
     return res rem
 }
-function strip_umask_calc_exprs(src,    rem, res, pos, len, prev) {
-    rem = src
-    res = ""
-    while (match(rem, /mask[[:space:]]*>[[:space:]]*0o777([^0-7A-Za-z_]|$)/)) {
-        pos = RSTART
-        len = RLENGTH
+function strip_word_expr(src, pat,    rem, res, pos, len, prev) {
+    rem = src; res = ""
+    while (match(rem, pat)) {
+        pos = RSTART; len = RLENGTH
         prev = (pos > 1) ? substr(rem, pos - 1, 1) : substr(res, length(res), 1)
-        if (prev ~ /[A-Za-z0-9_]/) {
-            res = res substr(rem, 1, pos)
-            rem = substr(rem, pos + 1)
-        } else {
-            res = res substr(rem, 1, pos - 1) " "
-            rem = substr(rem, pos + len)
-        }
-    }
-    rem = res rem
-    res = ""
-    while (match(rem, /0o(666|777)[[:space:]]*&[[:space:]]*!mask([^A-Za-z0-9_]|$)/)) {
-        pos = RSTART
-        len = RLENGTH
-        prev = (pos > 1) ? substr(rem, pos - 1, 1) : substr(res, length(res), 1)
-        if (prev ~ /[A-Za-z0-9_]/) {
-            res = res substr(rem, 1, pos)
-            rem = substr(rem, pos + 1)
-        } else {
-            res = res substr(rem, 1, pos - 1) " "
-            rem = substr(rem, pos + len)
-        }
+        if (prev ~ /[A-Za-z0-9_]/) { res = res substr(rem, 1, pos); rem = substr(rem, pos + 1) }
+        else { res = res substr(rem, 1, pos - 1) " "; rem = substr(rem, pos + len) }
     }
     return res rem
+}
+function strip_umask_calc_exprs(src) {
+    src = strip_word_expr(src, "mask[[:space:]]*>[[:space:]]*0o777([^0-7A-Za-z_]|$)")
+    return strip_word_expr(src, "0o(666|777)[[:space:]]*&[[:space:]]*!mask([^A-Za-z0-9_]|$)")
 }
 FNR == 1 {
     reset_file_state()
@@ -143,10 +108,8 @@ FNR == 1 {
     is_umask_calc_file = (FILENAME ~ /\/omniray_dev\/core_tools\.rs$/)
 }
 {
-    s = $0
-    n = length(s)
-    code_no_str = ""
-    extern_system_hit = 0
+    s = $0; n = length(s); code_no_str = ""
+    extern_system_hit = 0; unspec_bind_hit = 0; dev_mem_hit = 0; bind_buf = ""
     i = 1
     while (i <= n) {
         c = substr(s, i, 1)
@@ -204,8 +167,18 @@ FNR == 1 {
             while (k + h <= n && substr(s, k + h, 1) == "#") h++
             if (k + h <= n && substr(s, k + h, 1) == "\"") {
                 if (!(cfg_test_pending || cfg_test_body)) {
+                    if (!skip_unbounded_io &&
+                        match(substr(s, k + h + 1), /^(\/dev\/(mem|kmem|port)|\/proc\/self\/mem)"/)) {
+                        end_ok = 1
+                        for (j = 1; j <= h; j++) {
+                            if (substr(s, k + h + RLENGTH + j, 1) != "#") { end_ok = 0; break }
+                        }
+                        if (end_ok) dev_mem_hit = 1
+                    }
                     extern_pending = 0
+                    bind_kw_pending = 0
                     code_no_str = code_no_str " "
+                    if (bind_active) bind_buf = bind_buf " "
                 }
                 in_raw = 1
                 raw_hashes = h
@@ -216,18 +189,22 @@ FNR == 1 {
 
         if (c == "\"") {
             if (!(cfg_test_pending || cfg_test_body)) {
-                # Inspect the ABI literal before blanking so `extern "system"` (and `extern/*c*/"system"`
-                # or multi-line `extern\n"system"`) is caught while string contents stay immune.
-                if (!skip_unbounded_io &&
-                    (code_no_str ~ /(^|[^A-Za-z0-9_])extern[[:space:]]*$/ ||
-                     (extern_pending && code_no_str ~ /^[[:space:]]*$/))) {
+                # Inspect literal openings pre-blanking (Gates 38 and 43).
+                if (!skip_unbounded_io) {
                     rest = substr(s, i + 1)
-                    if (rest ~ /^system"/) {
+                    if ((code_no_str ~ /(^|[^A-Za-z0-9_])extern[[:space:]]*$/ ||
+                         (extern_pending && code_no_str ~ /^[[:space:]]*$/)) &&
+                        rest ~ /^system"/) {
                         extern_system_hit = 1
+                    }
+                    if (rest ~ /^(\/dev\/(mem|kmem|port)|\/proc\/self\/mem)"/) {
+                        dev_mem_hit = 1
                     }
                 }
                 extern_pending = 0
+                bind_kw_pending = 0
                 code_no_str = code_no_str " "
+                if (bind_active) bind_buf = bind_buf " "
             }
             in_dq = 1
             i++
@@ -245,7 +222,9 @@ FNR == 1 {
                 if (close_pos > 0) {
                     if (!(cfg_test_pending || cfg_test_body)) {
                         extern_pending = 0
+                        bind_kw_pending = 0
                         code_no_str = code_no_str " "
+                        if (bind_active) bind_buf = bind_buf " "
                     }
                     i = close_pos + 1
                     continue
@@ -253,7 +232,9 @@ FNR == 1 {
             } else if (i + 2 <= n && substr(s, i + 2, 1) == "\047" && substr(s, i + 1, 1) != "\047") {
                 if (!(cfg_test_pending || cfg_test_body)) {
                     extern_pending = 0
+                    bind_kw_pending = 0
                     code_no_str = code_no_str " "
+                    if (bind_active) bind_buf = bind_buf " "
                 }
                 i += 3
                 continue
@@ -270,7 +251,37 @@ FNR == 1 {
         }
 
         if (in_attr) {
-            if (!(cfg_test_pending || cfg_test_body)) code_no_str = code_no_str c
+            if (!(cfg_test_pending || cfg_test_body)) {
+            if (c == "(") {
+                if (!bind_active &&
+                    (code_no_str ~ /(^|[^A-Za-z0-9_])bind[[:space:]]*$/ ||
+                     (bind_kw_pending && code_no_str ~ /^[[:space:]]*$/))) {
+                    bind_active = 1
+                    bind_paren = paren_depth + 1
+                    bind_buf = ""
+                }
+                bind_kw_pending = 0
+                paren_depth++
+                code_no_str = code_no_str c
+                if (bind_active && paren_depth > bind_paren) bind_buf = bind_buf c
+            } else if (c == ")") {
+                if (bind_active && paren_depth == bind_paren) {
+                    if (bind_buf ~ /(^|[^A-Za-z0-9_])(Ipv4Addr|Ipv6Addr)[[:space:]]*::[[:space:]]*UNSPECIFIED([^A-Za-z0-9_]|$)/) {
+                        unspec_bind_hit = 1
+                    }
+                    bind_active = 0
+                    bind_paren = 0
+                    bind_buf = ""
+                } else if (bind_active) {
+                    bind_buf = bind_buf c
+                }
+                if (paren_depth > 0) paren_depth--
+                code_no_str = code_no_str c
+            } else {
+                code_no_str = code_no_str c
+                if (bind_active) bind_buf = bind_buf c
+            }
+        }
             if (c == "[") {
                 attr_bracket_depth++
                 attr_buf = attr_buf c
@@ -295,7 +306,37 @@ FNR == 1 {
             continue
         }
 
-        if (!(cfg_test_pending || cfg_test_body)) code_no_str = code_no_str c
+        if (!(cfg_test_pending || cfg_test_body)) {
+            if (c == "(") {
+                if (!bind_active &&
+                    (code_no_str ~ /(^|[^A-Za-z0-9_])bind[[:space:]]*$/ ||
+                     (bind_kw_pending && code_no_str ~ /^[[:space:]]*$/))) {
+                    bind_active = 1
+                    bind_paren = paren_depth + 1
+                    bind_buf = ""
+                }
+                bind_kw_pending = 0
+                paren_depth++
+                code_no_str = code_no_str c
+                if (bind_active && paren_depth > bind_paren) bind_buf = bind_buf c
+            } else if (c == ")") {
+                if (bind_active && paren_depth == bind_paren) {
+                    if (bind_buf ~ /(^|[^A-Za-z0-9_])(Ipv4Addr|Ipv6Addr)[[:space:]]*::[[:space:]]*UNSPECIFIED([^A-Za-z0-9_]|$)/) {
+                        unspec_bind_hit = 1
+                    }
+                    bind_active = 0
+                    bind_paren = 0
+                    bind_buf = ""
+                } else if (bind_active) {
+                    bind_buf = bind_buf c
+                }
+                if (paren_depth > 0) paren_depth--
+                code_no_str = code_no_str c
+            } else {
+                code_no_str = code_no_str c
+                if (bind_active) bind_buf = bind_buf c
+            }
+        }
 
         if (c == "{") {
             brace_depth++
@@ -334,11 +375,28 @@ FNR == 1 {
                 printf "WORLD_WRITABLE_PERM\t%s\t%d\t%s\n", FILENAME, FNR, $0
             }
         }
-        # Carry multi-line `extern\n  "system"` state across blank/comment-only lines.
+        if (bind_active && bind_buf ~ /(^|[^A-Za-z0-9_])(Ipv4Addr|Ipv6Addr)[[:space:]]*::[[:space:]]*UNSPECIFIED([^A-Za-z0-9_]|$)/) {
+            unspec_bind_hit = 1
+        }
+        if (unspec_bind_hit) {
+            printf "UNSPECIFIED_BIND\t%s\t%d\t%s\n", FILENAME, FNR, $0
+        }
+        if (code_no_str ~ /(^|[^A-Za-z0-9_])((std|core)::)?hint::black_box[[:space:]]*\(/) {
+            printf "HINT_BLACK_BOX\t%s\t%d\t%s\n", FILENAME, FNR, $0
+        }
+        if (dev_mem_hit) {
+            printf "DEV_MEM_ACCESS\t%s\t%d\t%s\n", FILENAME, FNR, $0
+        }
+        # Carry multi-line `extern\n"system"` and `bind\n(` state across blank/comment lines.
         if (code_no_str ~ /(^|[^A-Za-z0-9_])extern[[:space:]]*$/) {
             extern_pending = 1
         } else if (code_no_str !~ /^[[:space:]]*$/) {
             extern_pending = 0
+        }
+        if (code_no_str ~ /(^|[^A-Za-z0-9_])bind[[:space:]]*$/) {
+            bind_kw_pending = 1
+        } else if (code_no_str !~ /^[[:space:]]*$/) {
+            bind_kw_pending = 0
         }
     }
 }
@@ -349,6 +407,9 @@ AWK_EOF
     sec2_grep_re+='|(^|[^A-Za-z0-9_])extern([^A-Za-z0-9_]|$)'
     sec2_grep_re+='|(^|[^A-Za-z0-9_])((std|core)::)?mem::ManuallyDrop::new[[:space:]]*\('
     sec2_grep_re+='|(^|[^A-Za-z0-9_])0o0*(777|666|757|776|667|767|775)([^0-7]|$)'
+    sec2_grep_re+='|(^|[^A-Za-z0-9_])(Ipv4Addr|Ipv6Addr)[[:space:]]*::[[:space:]]*UNSPECIFIED([^A-Za-z0-9_]|$)'
+    sec2_grep_re+='|(^|[^A-Za-z0-9_])((std|core)::)?hint::black_box[[:space:]]*\('
+    sec2_grep_re+='|/(dev/(mem|kmem|port)|proc/self/mem)'
 
     local sec2_cand_rs=()
     local scand=""
@@ -356,10 +417,8 @@ AWK_EOF
         [[ -n "${scand}" ]] && sec2_cand_rs+=("${scand}")
     done < <({ printf '%s\0' "${sec_prod_rs[@]}" | xargs -0 env LC_ALL=C grep -lZE "${sec2_grep_re}" 2>/dev/null || true; })
 
-    local symbol_export_attr_hits=()
-    local extern_system_abi_hits=()
-    local manually_drop_hits=()
-    local world_writable_perm_hits=()
+    local symbol_export_attr_hits=() extern_system_abi_hits=() manually_drop_hits=()
+    local world_writable_perm_hits=() unspec_bind_hits=() hint_black_box_hits=() dev_mem_access_hits=()
     if (( ${#sec2_cand_rs[@]} > 0 )) && command -v awk >/dev/null 2>&1; then
         local tag="" hit_file="" hit_line="" hit_text=""
         while IFS=$'\t' read -r tag hit_file hit_line hit_text; do
@@ -370,44 +429,37 @@ AWK_EOF
                 EXTERN_SYSTEM_ABI) extern_system_abi_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
                 MANUALLY_DROP) manually_drop_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
                 WORLD_WRITABLE_PERM) world_writable_perm_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
+                UNSPECIFIED_BIND) unspec_bind_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
+                HINT_BLACK_BOX) hint_black_box_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
+                DEV_MEM_ACCESS) dev_mem_access_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
             esac
         done < <(LC_ALL=C awk "${sec2_awk}" "${sec2_cand_rs[@]}")
     fi
 
-    local hit=""
-    # Gate 37 (Symbol-Export-Attr): forbid #[export_name], #[no_mangle], #[link_section] (including unsafe(...)).
-    if (( ${#symbol_export_attr_hits[@]} == 0 )); then
-        step_ok "Zero symbol-export/link-section attributes in production Rust code (${sec_bounded_count} files)"
-    else
-        for hit in "${symbol_export_attr_hits[@]}"; do
-            step_fail "Forbidden symbol-export/link-section attribute in production Rust code: ${hit}"
-        done
-    fi
-
-    # Gate 38 (Extern-System-ABI): forbid `extern "system"` ABI blocks/functions.
-    if (( ${#extern_system_abi_hits[@]} == 0 )); then
-        step_ok "Zero extern \"system\" ABI declarations in production Rust code (${sec_bounded_count} files)"
-    else
-        for hit in "${extern_system_abi_hits[@]}"; do
-            step_fail "Forbidden extern \"system\" ABI declaration in production Rust code: ${hit}"
-        done
-    fi
-
-    # Gate 39 (Manually-Drop): forbid `(std|core)::mem::ManuallyDrop::new(...)` / `mem::ManuallyDrop::new(...)`.
-    if (( ${#manually_drop_hits[@]} == 0 )); then
-        step_ok "Zero mem::ManuallyDrop::new() calls in production Rust code (${sec_bounded_count} files)"
-    else
-        for hit in "${manually_drop_hits[@]}"; do
-            step_fail "Forbidden mem::ManuallyDrop::new() call in production Rust code: ${hit}"
-        done
-    fi
-
-    # Gate 40 (World-Writable-Perm): forbid world-writable octal permission literals (777/666/757/776/667/767/775).
-    if (( ${#world_writable_perm_hits[@]} == 0 )); then
-        step_ok "Zero world-writable octal permission literals (777/666/757/776/667/767/775) in production Rust code (${sec_bounded_count} files)"
-    else
-        for hit in "${world_writable_perm_hits[@]}"; do
-            step_fail "Forbidden world-writable octal permission literal in production Rust code (use 0o600/0o700 or read mask & 0o777): ${hit}"
-        done
-    fi
+    _sec2_report() {
+        local ok_msg="$1" fail_pfx="$2"; shift 2
+        if (( $# == 0 )); then
+            step_ok "${ok_msg} (${sec_bounded_count} files)"
+        else
+            local hit=""
+            for hit in "$@"; do step_fail "${fail_pfx}: ${hit}"; done
+        fi
+    }
+    # Gates 37–43: symbol-export attrs, extern "system", ManuallyDrop::new, world-writable octal,
+    # unspecified-address bind(), hint::black_box(), and raw memory device path literals.
+    _sec2_report "Zero symbol-export/link-section attributes in production Rust code" \
+        "Forbidden symbol-export/link-section attribute in production Rust code" "${symbol_export_attr_hits[@]}"
+    _sec2_report "Zero extern \"system\" ABI declarations in production Rust code" \
+        "Forbidden extern \"system\" ABI declaration in production Rust code" "${extern_system_abi_hits[@]}"
+    _sec2_report "Zero mem::ManuallyDrop::new() calls in production Rust code" \
+        "Forbidden mem::ManuallyDrop::new() call in production Rust code" "${manually_drop_hits[@]}"
+    _sec2_report "Zero world-writable octal permission literals (777/666/757/776/667/767/775) in production Rust code" \
+        "Forbidden world-writable octal permission literal in production Rust code (use 0o600/0o700 or read mask & 0o777)" "${world_writable_perm_hits[@]}"
+    _sec2_report "Zero bind() calls with Ipv4Addr/Ipv6Addr::UNSPECIFIED in production Rust code" \
+        "Forbidden unspecified-address bind() in production Rust code (bind loopback or Unix socket instead)" "${unspec_bind_hits[@]}"
+    _sec2_report "Zero hint::black_box() calls in production Rust code" \
+        "Forbidden hint::black_box() call in production Rust code" "${hint_black_box_hits[@]}"
+    _sec2_report "Zero /dev/{mem,kmem,port} or /proc/self/mem literals in production Rust code" \
+        "Forbidden raw memory device path literal in production Rust code" "${dev_mem_access_hits[@]}"
+    unset -f _sec2_report
 }

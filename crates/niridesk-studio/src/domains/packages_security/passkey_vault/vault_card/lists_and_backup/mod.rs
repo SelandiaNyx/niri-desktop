@@ -53,9 +53,9 @@ pub(super) struct VaultActionCtx {
 }
 
 pub(super) fn invoke_refresh(weak: &WeakRefreshSlot) {
-    if let Some(slot_rc) = weak.upgrade()
-        && let Some(f) = slot_rc.borrow().as_ref()
-    {
+    // Clone the Rc callback and drop the RefCell borrow guard before invoking `f()` so
+    // synchronous `borrow_mut()` calls inside the callback cannot panic with `BorrowMutError`.
+    if let Some(f) = weak.upgrade().and_then(|slot_rc| slot_rc.borrow().clone()) {
         f();
     }
 }

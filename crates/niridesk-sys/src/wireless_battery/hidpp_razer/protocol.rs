@@ -82,7 +82,7 @@ pub fn build_razer_readonly_report(tx_id: u8, command_id: u8) -> [u8; RAZER_REPO
 }
 
 /// Return `true` if a raw USB HID 1.11 Report Descriptor contains a 90-byte Feature Report
-/// (`720` Feature bits under a single Report ID, or explicit `95 5a b1` sequence).
+/// (`720` Feature bits under a single Report ID).
 ///
 /// Caps input at `MAX_HID_REPORT_DESC_BYTES` and Global Push nesting at `MAX_HID_PUSH_STACK_DEPTH`
 /// to prevent malicious descriptor stack-exhaustion DoS.
@@ -92,9 +92,6 @@ pub fn has_razer_90b_feature_report(desc: &[u8]) -> bool {
     } else {
         desc
     };
-    if desc.windows(3).any(|w| w == [0x95, 0x5a, 0xb1]) {
-        return true;
-    }
 
     let mut report_size: u32 = 0;
     let mut report_count: u32 = 0;

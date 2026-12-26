@@ -64,14 +64,71 @@ pub(super) fn sanitize_snapshot_label(raw: &str, loc: UiLocale) -> String {
     }
 }
 
+/// Strip repeated trailing `/` and `/.` segments (and `\` / `\.` on non-Unix) so paths like
+/// `<symlink>/.` or `<symlink>/` cannot bypass `symlink_metadata(...).is_symlink()`.
+fn strip_trailing_slash_and_dot(path: &Path) -> std::borrow::Cow<'_, Path> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+
+        let mut bytes = path.as_os_str().as_bytes();
+        loop {
+            if let Some(rest) = bytes.strip_suffix(b"/") {
+                if rest.is_empty() {
+                    break;
+                }
+                bytes = rest;
+            } else if let Some(rest) = bytes.strip_suffix(b"/.") {
+                if rest.is_empty() {
+                    bytes = b"/";
+                    break;
+                }
+                bytes = rest;
+            } else {
+                break;
+            }
+        }
+        std::borrow::Cow::Borrowed(Path::new(std::ffi::OsStr::from_bytes(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        let raw = path.to_string_lossy();
+        let mut s = raw.as_ref();
+        loop {
+            if let Some(rest) = s.strip_suffix('/').or_else(|| s.strip_suffix('\\')) {
+                if rest.is_empty() {
+                    break;
+                }
+                s = rest;
+            } else if let Some(rest) = s.strip_suffix("/.").or_else(|| s.strip_suffix("\\.")) {
+                if rest.is_empty() {
+                    s = "/";
+                    break;
+                }
+                s = rest;
+            } else {
+                break;
+            }
+        }
+        if s.len() == raw.len() {
+            std::borrow::Cow::Borrowed(path)
+        } else {
+            std::borrow::Cow::Owned(std::path::PathBuf::from(s))
+        }
+    }
+}
+
 /// Strict local snapshot deletion guard (kept inside `configs_audit` until `niridesk-sys`
-/// exposes `NiriSnapshotManager::delete_snapshot`). Rejects symlinks, traversal, control chars,
-/// wrong parent directories, and mismatched folder names before calling `remove_dir_all`.
+/// exposes `NiriSnapshotManager::delete_snapshot`). Rejects symlinks (including `<symlink>/.`
+/// and symlinked `recovery-snapshots` roots), traversal, control chars, wrong parent directories,
+/// and mismatched folder names before calling `remove_dir_all`.
 pub(in crate::domains::configs_audit::backup_reset) fn validate_and_delete_snapshot_dir(
     state_root: &Path,
     snapshot_id: &str,
     snapshot_dir: &Path,
 ) -> Result<(), String> {
+    // Reject exact `.`/`..` and path separators while permitting benign double-dot names
+    // such as `"snap..01"`.
     if snapshot_id.is_empty()
         || snapshot_id.len() > 128
         || snapshot_id == "."
@@ -79,21 +136,31 @@ pub(in crate::domains::configs_audit::backup_reset) fn validate_and_delete_snaps
         || snapshot_id.contains('/')
         || snapshot_id.contains('\\')
         || snapshot_id.contains('\0')
-        || snapshot_id.contains("..")
         || snapshot_id.chars().any(is_bidi_invisible_or_control)
     {
         return Err("invalid snapshot identifier".to_string());
     }
-    let meta = std::fs::symlink_metadata(snapshot_dir)
+    // Strip trailing `/` and `/.` before `symlink_metadata` so POSIX does not dereference a
+    // symlinked snapshot directory into its target (e.g. a sibling snapshot).
+    let trimmed_dir = strip_trailing_slash_and_dot(snapshot_dir);
+    let meta = std::fs::symlink_metadata(&trimmed_dir)
         .map_err(|e| format!("snapshot path inaccessible: {e}"))?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err("refusing to delete symlink or non-directory snapshot".to_string());
     }
     let canon_state = std::fs::canonicalize(state_root)
         .map_err(|e| format!("state root unavailable: {e}"))?;
-    let expected_parent = std::fs::canonicalize(canon_state.join("recovery-snapshots"))
+    // Verify `recovery-snapshots` itself is a real directory before canonicalizing it so a
+    // symlinked root cannot redirect deletion outside `state_root` (or elsewhere).
+    let snaps_root = canon_state.join("recovery-snapshots");
+    let snaps_meta = std::fs::symlink_metadata(&snaps_root)
         .map_err(|e| format!("recovery-snapshots dir unavailable: {e}"))?;
-    let canon_dir = std::fs::canonicalize(snapshot_dir)
+    if snaps_meta.file_type().is_symlink() || !snaps_meta.is_dir() {
+        return Err("refusing to delete through symlinked recovery-snapshots root".to_string());
+    }
+    let expected_parent = std::fs::canonicalize(&snaps_root)
+        .map_err(|e| format!("recovery-snapshots dir unavailable: {e}"))?;
+    let canon_dir = std::fs::canonicalize(&trimmed_dir)
         .map_err(|e| format!("snapshot dir canonicalization failed: {e}"))?;
     if canon_dir.parent() != Some(expected_parent.as_path())
         || canon_dir.file_name().and_then(|s| s.to_str()) != Some(snapshot_id)
@@ -132,7 +199,7 @@ pub(in crate::domains::configs_audit) fn localize_snapshot_title(
             {
                 clean
             } else {
-                format!("配置恢复快照 #{:02}", idx + 1)
+                format!("配置恢复快照 #{:02}", idx.saturating_add(1))
             }
         }
         UiLocale::EnUs => {
@@ -142,7 +209,7 @@ pub(in crate::domains::configs_audit) fn localize_snapshot_title(
             {
                 clean
             } else {
-                format!("Recovery Snapshot #{:02}", idx + 1)
+                format!("Recovery Snapshot #{:02}", idx.saturating_add(1))
             }
         }
     }

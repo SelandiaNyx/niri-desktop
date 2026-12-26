@@ -181,7 +181,7 @@ fn invoke_refresh_reflects_replacement_clearing_and_nested_immutable_borrow() {
     let os = Rc::clone(&observed_some);
     let slot_reader = Rc::clone(&slot);
     *slot.borrow_mut() = Some(Rc::new(move || {
-        // Shared immutable re-borrow of the slot succeeds while `invoke_refresh` holds `borrow()`.
+        // Re-borrowing the slot succeeds after `invoke_refresh` drops its borrow guard.
         os.set(slot_reader.borrow().is_some());
         sc.set(sc.get() + 1);
     }));
@@ -194,6 +194,40 @@ fn invoke_refresh_reflects_replacement_clearing_and_nested_immutable_borrow() {
     slot.borrow_mut().take();
     invoke_refresh(&weak);
     assert_eq!((first_calls.get(), second_calls.get()), (1, 2));
+}
+
+#[test]
+fn invoke_refresh_allows_reentrant_borrow_mut_inside_callback() {
+    let first_calls = Rc::new(Cell::new(0_usize));
+    let second_calls = Rc::new(Cell::new(0_usize));
+
+    let slot: RefreshSlot = Rc::new(RefCell::new(None));
+    let weak: WeakRefreshSlot = Rc::downgrade(&slot);
+
+    let fc = Rc::clone(&first_calls);
+    let sc = Rc::clone(&second_calls);
+    let slot_mut = Rc::clone(&slot);
+    let weak_inner = weak.clone();
+    *slot.borrow_mut() = Some(Rc::new(move || {
+        fc.set(fc.get() + 1);
+        // Replacing the slot synchronously inside the callback must not panic with BorrowMutError.
+        let sc_next = Rc::clone(&sc);
+        let slot_clear = Rc::clone(&slot_mut);
+        *slot_mut.borrow_mut() = Some(Rc::new(move || {
+            sc_next.set(sc_next.get() + 1);
+            slot_clear.borrow_mut().take();
+        }));
+        // Re-entrant invoke_refresh should observe and run the replacement callback.
+        invoke_refresh(&weak_inner);
+    }));
+
+    invoke_refresh(&weak);
+    assert_eq!((first_calls.get(), second_calls.get()), (1, 1));
+    assert!(slot.borrow().is_none());
+
+    // Further calls after re-entrant clearing remain safe no-ops.
+    invoke_refresh(&weak);
+    assert_eq!((first_calls.get(), second_calls.get()), (1, 1));
 }
 
 #[test]

@@ -131,21 +131,26 @@ fn sanitize_multiline_text_bounds_utf8_scalars_and_handles_edge_caps() {
     assert_eq!(sanitize_multiline_text("a", 1), "a");
     assert_eq!(sanitize_multiline_text("🦀", 1), "🦀");
     assert_eq!(sanitize_multiline_text("🦀a", 1), "…");
-    assert_eq!(sanitize_multiline_text("你好\n世界", 4), "你好\n…");
+    assert_eq!(sanitize_multiline_text("你好\n世界", 4), "你好…");
     assert_eq!(sanitize_multiline_text("你好\n世界", 5), "你好\n世界");
     assert_eq!(sanitize_multiline_text("line1", 0), "");
     assert_eq!(sanitize_multiline_text("abc def", 5), "abc…");
     assert_eq!(sanitize_multiline_text("keep", usize::MAX), "keep");
 
-    // Note: truncate_chars strips trailing ASCII ' ' but not '\n' or '\t' before '…'.
+    // Truncating directly after trailing spaces, newlines, or tabs strips them before '…'.
     let cut_at_nl = sanitize_multiline_text("line1\nline2", 7);
-    assert!(cut_at_nl.chars().count() <= 7);
-    assert!(cut_at_nl.ends_with('…'));
-    assert!(!cut_at_nl.contains('\r'));
+    assert_eq!(cut_at_nl, "line1…");
+    assert!(!cut_at_nl.contains("\n…"));
 
     let cut_at_tab = sanitize_multiline_text("a\tb\nc", 3);
-    assert!(cut_at_tab.chars().count() <= 3);
-    assert!(cut_at_tab.ends_with('…'));
+    assert_eq!(cut_at_tab, "a…");
+    assert!(!cut_at_tab.contains("\t…"));
+
+    let cut_at_mixed_ws = sanitize_multiline_text("ab \t\ncd", 6);
+    assert_eq!(cut_at_mixed_ws, "ab…");
+    assert!(!cut_at_mixed_ws.contains(" …"));
+    assert!(!cut_at_mixed_ws.contains("\t…"));
+    assert!(!cut_at_mixed_ws.contains("\n…"));
 }
 
 #[test]
@@ -216,20 +221,25 @@ fn format_snapper_tile_sanitizes_config_caps_length_and_counts() {
         let cfg_part = tile.split(" · ").next().unwrap_or("");
         assert_eq!(cfg_part.chars().count(), 64);
 
-        // Empty and invisible-only configs still report count without Bidi/controls.
+        // Empty and invisible-only configs omit the leading separator and still report count.
         let empty_tile = format_snapper_tile(loc, "", 0);
         assert!(empty_tile.contains('0'));
+        assert!(!empty_tile.contains(" · "));
         let inv_tile = format_snapper_tile(loc, "\u{202E}\u{200B}\x07\r\n", usize::MAX);
         assert!(inv_tile.contains(&usize::MAX.to_string()));
+        assert!(!inv_tile.contains(" · "));
         assert!(!inv_tile.contains('\u{202E}'));
         assert!(!inv_tile.contains('\x07'));
+        assert_eq!(validate_single_language_copy(loc, &empty_tile), Ok(()));
     }
+    assert_eq!(format_snapper_tile(UiLocale::ZhCn, "", 0), "0 个快照");
+    assert_eq!(format_snapper_tile(UiLocale::EnUs, "", 0), "0 snapshots");
     assert_eq!(format_snapper_tile(UiLocale::ZhCn, "root", 3), "root · 3 个快照");
     assert_eq!(format_snapper_tile(UiLocale::EnUs, "root", 3), "root · 3 snapshots");
 }
 
 #[test]
-fn format_coredump_tile_covers_boundary_counts_and_locales() {
+fn format_coredump_tile_covers_boundary_counts_sanitizes_size_and_locales() {
     assert_eq!(format_coredump_tile(UiLocale::ZhCn, 0, "0 B"), "0 个 · 0 B");
     assert_eq!(format_coredump_tile(UiLocale::EnUs, 0, "0 B"), "0 dumps · 0 B");
     assert_eq!(format_coredump_tile(UiLocale::ZhCn, 1, "4.2 MB"), "1 个 · 4.2 MB");
@@ -237,6 +247,22 @@ fn format_coredump_tile_covers_boundary_counts_and_locales() {
     let max_str = usize::MAX.to_string();
     assert!(format_coredump_tile(UiLocale::EnUs, usize::MAX, "99 GiB").contains(&max_str));
     assert!(format_coredump_tile(UiLocale::ZhCn, 42, "").contains("42"));
+
+    let dirty_size = "4.2\u{202E}\r\n\t\x07\x1b MiB";
+    assert_eq!(
+        format_coredump_tile(UiLocale::ZhCn, 2, dirty_size),
+        "2 个 · 4.2 MiB"
+    );
+    assert_eq!(
+        format_coredump_tile(UiLocale::EnUs, 2, dirty_size),
+        "2 dumps · 4.2 MiB"
+    );
+
+    let long_size = format!("{} GiB", "9".repeat(40));
+    let capped = format_coredump_tile(UiLocale::EnUs, 3, &long_size);
+    let size_part = capped.split(" · ").nth(1).unwrap_or("");
+    assert_eq!(size_part.chars().count(), 32);
+    assert!(size_part.ends_with('…'));
 }
 
 #[test]

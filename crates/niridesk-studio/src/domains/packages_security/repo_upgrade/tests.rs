@@ -155,14 +155,23 @@ fn format_mirror_enabled_badge_covers_ratio_and_empty_boundaries() {
 
 #[test]
 fn format_mirror_rtt_badge_enforces_status_precedence_and_latency_threshold() {
-    let cases: [RttBadgeCase; 14] = [
+    let cases: [RttBadgeCase; 17] = [
         // Reachable latency threshold boundary at 250ms (`< 250` => Ok, `>= 250` => Warn).
         (MirrorProbeStatus::Reachable, Some(0), UiLocale::EnUs, "0ms", BadgeKind::Ok),
         (MirrorProbeStatus::Reachable, Some(249), UiLocale::ZhCn, "249ms", BadgeKind::Ok),
         (MirrorProbeStatus::Reachable, Some(250), UiLocale::ZhCn, "250ms", BadgeKind::Warn),
         (MirrorProbeStatus::Reachable, Some(251), UiLocale::EnUs, "251ms", BadgeKind::Warn),
         (MirrorProbeStatus::Reachable, Some(10_000), UiLocale::EnUs, "10000ms", BadgeKind::Warn),
-        // Reachable without measured latency falls back to Untested / Neutral.
+        (
+            MirrorProbeStatus::Reachable,
+            Some(u64::MAX - 1),
+            UiLocale::EnUs,
+            "18446744073709551614ms",
+            BadgeKind::Warn,
+        ),
+        // Reachable without measured latency or carrying the `u64::MAX` sort sentinel falls back to Untested / Neutral.
+        (MirrorProbeStatus::Reachable, Some(u64::MAX), UiLocale::ZhCn, "未测速", BadgeKind::Neutral),
+        (MirrorProbeStatus::Reachable, Some(u64::MAX), UiLocale::EnUs, "Untested", BadgeKind::Neutral),
         (MirrorProbeStatus::Reachable, None, UiLocale::ZhCn, "未测速", BadgeKind::Neutral),
         (MirrorProbeStatus::Reachable, None, UiLocale::EnUs, "Untested", BadgeKind::Neutral),
         // Non-reachable probe statuses override any stale `rtt_ms`.
@@ -185,7 +194,7 @@ fn format_mirror_rtt_badge_enforces_status_precedence_and_latency_threshold() {
 
 #[test]
 fn format_mirror_benchmark_summary_covers_reachable_offline_and_zero_totals() {
-    let cases: [BenchmarkSummaryCase; 8] = [
+    let cases: [BenchmarkSummaryCase; 13] = [
         (
             0,
             0,
@@ -213,6 +222,41 @@ fn format_mirror_benchmark_summary_covers_reachable_offline_and_zero_totals() {
             None,
             UiLocale::EnUs,
             "Benchmark finished: 0/5 mirrors reachable (offline or timed out).",
+        ),
+        (
+            0,
+            5,
+            Some(u64::MAX),
+            UiLocale::EnUs,
+            "Benchmark finished: 0/5 mirrors reachable (offline or timed out).",
+        ),
+        (
+            2,
+            5,
+            None,
+            UiLocale::ZhCn,
+            "测速完成：2/5 个镜像可达（未获取有效 RTT）。",
+        ),
+        (
+            2,
+            5,
+            None,
+            UiLocale::EnUs,
+            "Benchmark finished: 2/5 mirrors reachable (RTT unavailable).",
+        ),
+        (
+            2,
+            5,
+            Some(u64::MAX),
+            UiLocale::ZhCn,
+            "测速完成：2/5 个镜像可达（未获取有效 RTT）。",
+        ),
+        (
+            2,
+            5,
+            Some(u64::MAX),
+            UiLocale::EnUs,
+            "Benchmark finished: 2/5 mirrors reachable (RTT unavailable).",
         ),
         (
             3,

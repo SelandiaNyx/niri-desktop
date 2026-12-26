@@ -286,10 +286,10 @@ fn parse_xdg_exec_argv_quote_escape_and_field_code_boundaries() {
     assert_eq!(parse_xdg_exec_argv(r#"app "unclosed\"#), vec!["app", "unclosed"]);
     assert_eq!(parse_xdg_exec_argv(r#"app "unclosed arg"#), vec!["app", "unclosed arg"]);
 
-    // Standalone 2-char `%X` (other than `%%`) is dropped; inline `%%` -> `%` and `%<alpha>` stripped.
+    // Standalone 2-char `%<alpha>` is dropped; non-alpha `%1`, inline `%%` -> `%`, and `%<alpha>` stripped.
     assert_eq!(
         parse_xdg_exec_argv("app %f %F %u %U %i %c %k %d %1 %% %%U --url=%u 100%% a%1 x% foo%bar"),
-        vec!["app", "%", "%U", "--url=", "100%", "a%1", "x%", "fooar"]
+        vec!["app", "%1", "%", "%U", "--url=", "100%", "a%1", "x%", "fooar"]
     );
 }
 

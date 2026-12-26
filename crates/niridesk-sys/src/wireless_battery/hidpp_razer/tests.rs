@@ -190,13 +190,13 @@ fn scanner_rejects_non_numeric_hidraw_names_and_overflowing_hid_id() {
         &sysfs,
         "hidraw_evil",
         "HID_ID=0003:00001532:000000B7\n",
-        Some(&[0x95, 0x5a, 0xb1]),
+        Some(&[0x75, 0x08, 0x95, 0x5a, 0xb1, 0x01]),
     );
     write_mock_hidraw_node(
         &sysfs,
         "hidraw0",
         "HID_ID=0003:00011532:000000B7\n",
-        Some(&[0x95, 0x5a, 0xb1]),
+        Some(&[0x75, 0x08, 0x95, 0x5a, 0xb1, 0x01]),
     );
     assert!(scan_razer_hidraw_candidates_in(&sysfs, &dev).is_empty());
 }
@@ -349,17 +349,29 @@ fn descriptor_parser_handles_truncation_overflow_and_caps() {
         assert!(!has_razer_90b_feature_report(bad), "unexpected match for {bad:02x?}");
     }
 
+    // Spoofed `95 5a b1` (and full `75 08 95 5a b1 01`) inside a `0xFE` long item must NOT match.
+    for spoof in [
+        &[0xFE, 0x03, 0xAA, 0x95, 0x5A, 0xB1][..],
+        &[0xFE, 0x06, 0xAA, 0x75, 0x08, 0x95, 0x5A, 0xB1, 0x01],
+        // Truncated bare `95 5a b1` or missing Report Size (0x75, 0x08) must NOT match without parser state.
+        &[0x95, 0x5A, 0xB1],
+        &[0x95, 0x5A, 0xB1, 0x01],
+    ] {
+        assert!(!has_razer_90b_feature_report(spoof), "spoofed descriptor matched: {spoof:02x?}");
+    }
+
     // Sequence after byte 4096 is ignored; ending right at byte 4096 matches.
-    let mut past_cap = vec![0x00_u8; MAX_HID_REPORT_DESC_BYTES - 1];
-    past_cap.extend_from_slice(&[0x95, 0x5A, 0xB1]);
+    let valid_90b = [0x75_u8, 0x08, 0x95, 0x5A, 0xB1, 0x01];
+    let mut past_cap = vec![0x00_u8; MAX_HID_REPORT_DESC_BYTES - (valid_90b.len() - 1)];
+    past_cap.extend_from_slice(&valid_90b);
     assert!(!has_razer_90b_feature_report(&past_cap));
 
-    let mut at_cap = vec![0x00_u8; MAX_HID_REPORT_DESC_BYTES - 3];
-    at_cap.extend_from_slice(&[0x95, 0x5A, 0xB1]);
+    let mut at_cap = vec![0x00_u8; MAX_HID_REPORT_DESC_BYTES - valid_90b.len()];
+    at_cap.extend_from_slice(&valid_90b);
     assert!(has_razer_90b_feature_report(&at_cap));
 
-    // Exactly 32 nested pushes still parse the trailing 90B feature (use 16*45 to avoid raw fast-path);
-    // the 33rd push breaks out of the parser loop.
+    // Exactly 32 nested pushes still parse the trailing 90B feature;
+    // the 33rd push breaks out of the parser loop even for literal `75 08 95 5a b1 01` bytes.
     let mut push_32 = vec![0xA4_u8; MAX_HID_PUSH_STACK_DEPTH];
     push_32.extend_from_slice(&[0x75, 16, 0x95, 45, 0xB1, 0x02]);
     assert!(has_razer_90b_feature_report(&push_32));
@@ -367,6 +379,10 @@ fn descriptor_parser_handles_truncation_overflow_and_caps() {
     let mut push_33 = vec![0xA4_u8; MAX_HID_PUSH_STACK_DEPTH + 1];
     push_33.extend_from_slice(&[0x75, 16, 0x95, 45, 0xB1, 0x02]);
     assert!(!has_razer_90b_feature_report(&push_33));
+
+    let mut push_33_razer = vec![0xA4_u8; MAX_HID_PUSH_STACK_DEPTH + 1];
+    push_33_razer.extend_from_slice(&valid_90b);
+    assert!(!has_razer_90b_feature_report(&push_33_razer));
 }
 
 #[test]
@@ -440,7 +456,7 @@ fn scanner_sorts_numerically_filters_bad_entries_and_dedups_by_vid_pid_and_phys(
     fs::create_dir_all(&dev).unwrap();
     assert!(scan_razer_hidraw_candidates_in(&tmp.path().join("missing"), &dev).is_empty());
 
-    let valid_desc = [0x95_u8, 0x5A, 0xB1];
+    let valid_desc = [0x75_u8, 0x08, 0x95, 0x5A, 0xB1, 0x01];
     for name in ["hidraw", "hidraw-1", "hidraw1a", "other0", "hidraw999999999999"] {
         write_mock_hidraw_node(&sysfs, name, "HID_ID=0003:00001532:000000B7\n", Some(&valid_desc));
     }
@@ -489,7 +505,7 @@ fn scanner_name_fallbacks_and_probe_degrades_on_non_char_dev_node() {
     let tmp = TempDir::new("name-fallback");
     let (sysfs, dev) = (tmp.path().join("sysfs"), tmp.path().join("dev"));
     fs::create_dir_all(&dev).unwrap();
-    let valid_desc = [0x95_u8, 0x5A, 0xB1];
+    let valid_desc = [0x75_u8, 0x08, 0x95, 0x5A, 0xB1, 0x01];
 
     write_mock_hidraw_node(
         &sysfs,
@@ -503,25 +519,35 @@ fn scanner_name_fallbacks_and_probe_degrades_on_non_char_dev_node() {
         "HID_ID=0003:00001532:000000C5\nHID_PHYS=phys-b/input0\n",
         Some(&valid_desc),
     );
+    write_mock_hidraw_node(
+        &sysfs,
+        "hidraw2",
+        "HID_ID=0003:00001532:000000D0\nHID_PHYS=phys-c/input0\n",
+        Some(&valid_desc),
+    );
     fs::write(sysfs.join("product"), "  Razer\u{202E} Viper V3 Pro  \n").unwrap();
 
-    // Writable regular file at dev/hidraw1 exercises open_rw_nonblock rejection even under root.
+    // Writable regular file at dev/hidraw1 exercises `InvalidInput` rejection (not udev permission),
+    // and symlink at dev/hidraw2 exercises `ELOOP` rejection (not udev permission).
     let fake_dev = dev.join("hidraw1");
     fs::write(&fake_dev, b"regular-file").unwrap();
     fs::set_permissions(&fake_dev, Permissions::from_mode(0o600)).unwrap();
+    let fake_link = dev.join("hidraw2");
+    std::os::unix::fs::symlink(&fake_dev, &fake_link).unwrap();
 
     let probed = probe_razer_hidraw_devices_in(&sysfs, &dev);
-    assert_eq!(probed.len(), 2);
-    for (dev_info, expected_id, expected_name) in [
-        (&probed[0], "razer-hidraw:1532:00b7:phys-a", "Razer Device (1532:00b7)"),
-        (&probed[1], "razer-hidraw:1532:00c5:phys-b", "Razer Viper V3 Pro"),
+    assert_eq!(probed.len(), 3);
+    for (dev_info, expected_id, expected_name, expected_needs_udev) in [
+        (&probed[0], "razer-hidraw:1532:00b7:phys-a", "Razer Device (1532:00b7)", true),
+        (&probed[1], "razer-hidraw:1532:00c5:phys-b", "Razer Viper V3 Pro", false),
+        (&probed[2], "razer-hidraw:1532:00d0:phys-c", "Razer Viper V3 Pro", false),
     ] {
         assert_eq!(dev_info.id, expected_id);
         assert_eq!(dev_info.name, expected_name);
         assert_eq!(dev_info.source, WirelessBatterySource::RazerHidraw);
         assert_eq!(dev_info.percent, None);
         assert_eq!(dev_info.charging_state, WirelessChargingState::Unknown);
-        assert!(dev_info.needs_udev_permission);
+        assert_eq!(dev_info.needs_udev_permission, expected_needs_udev);
     }
 }
 

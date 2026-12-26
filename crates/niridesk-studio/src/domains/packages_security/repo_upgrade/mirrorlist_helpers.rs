@@ -40,7 +40,8 @@ pub(super) fn format_mirror_rtt_badge(
     loc: UiLocale,
 ) -> (String, BadgeKind) {
     match (entry.probe_status, entry.rtt_ms) {
-        (MirrorProbeStatus::Reachable, Some(ms)) => {
+        // Filter the `u64::MAX` unreachable sort sentinel (matching `normalize_rtt_ms`).
+        (MirrorProbeStatus::Reachable, Some(ms)) if ms < u64::MAX => {
             let kind = if ms < 250 {
                 BadgeKind::Ok
             } else {
@@ -69,18 +70,25 @@ pub(super) fn format_mirror_benchmark_summary(
     fastest_ms: Option<u64>,
     loc: UiLocale,
 ) -> String {
+    let fastest_ms = fastest_ms.filter(|&ms| ms < u64::MAX);
     match (loc, fastest_ms) {
         (UiLocale::ZhCn, Some(ms)) => {
             format!("测速完成：{reachable}/{total} 个镜像可达，最快 RTT {ms}ms。")
         }
-        (UiLocale::ZhCn, None) => {
+        (UiLocale::ZhCn, None) if reachable == 0 => {
             format!("测速完成：{total} 个镜像当前均不可达或超时（离线环境不影响现有配置）。")
+        }
+        (UiLocale::ZhCn, None) => {
+            format!("测速完成：{reachable}/{total} 个镜像可达（未获取有效 RTT）。")
         }
         (UiLocale::EnUs, Some(ms)) => {
             format!("Benchmark finished: {reachable}/{total} mirrors reachable (fastest RTT {ms}ms).")
         }
-        (UiLocale::EnUs, None) => {
+        (UiLocale::EnUs, None) if reachable == 0 => {
             format!("Benchmark finished: 0/{total} mirrors reachable (offline or timed out).")
+        }
+        (UiLocale::EnUs, None) => {
+            format!("Benchmark finished: {reachable}/{total} mirrors reachable (RTT unavailable).")
         }
     }
 }

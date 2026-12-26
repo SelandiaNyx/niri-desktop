@@ -49,8 +49,9 @@ pub fn parse_xdg_exec_argv(exec_line: &str) -> Vec<String> {
 
     let mut clean = Vec::with_capacity(raw_tokens.len());
     for tok in raw_tokens {
-        // Pure field-code token (`%U`, `%F`, `%f`, `%u`, etc.) is dropped when launching without file args.
-        if tok.len() == 2 && tok.starts_with('%') && tok != "%%" {
+        // Pure ASCII field-code token (`%U`, `%F`, `%f`, `%u`, etc.) is dropped when launching
+        // without file args; non-alpha tokens like `%1`/`%$` pass through like `replace_exec_field_codes`.
+        if tok.len() == 2 && tok.starts_with('%') && tok.as_bytes()[1].is_ascii_alphabetic() {
             continue;
         }
         let expanded = replace_exec_field_codes(&tok);

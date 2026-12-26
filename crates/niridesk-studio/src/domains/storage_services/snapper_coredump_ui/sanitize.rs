@@ -38,7 +38,7 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
         return "…".to_string();
     }
     let mut out: String = prefix.chars().take(max_chars - 1).collect();
-    while out.ends_with(' ') {
+    while out.ends_with([' ', '\n', '\t']) {
         out.pop();
     }
     out.push('…');
@@ -97,17 +97,20 @@ pub(super) fn format_error_toast(raw: &str, loc: UiLocale) -> String {
 /// Format the Snapper stat tile summary with a sanitized config name.
 pub(super) fn format_snapper_tile(loc: UiLocale, cfg: &str, count: usize) -> String {
     let safe_cfg = sanitize_display_text(cfg, 64);
-    match loc {
-        UiLocale::ZhCn => format!("{safe_cfg} · {count} 个快照"),
-        UiLocale::EnUs => format!("{safe_cfg} · {count} snapshots"),
+    match (safe_cfg.is_empty(), loc) {
+        (true, UiLocale::ZhCn) => format!("{count} 个快照"),
+        (true, UiLocale::EnUs) => format!("{count} snapshots"),
+        (false, UiLocale::ZhCn) => format!("{safe_cfg} · {count} 个快照"),
+        (false, UiLocale::EnUs) => format!("{safe_cfg} · {count} snapshots"),
     }
 }
 
-/// Format the coredump stat tile summary.
+/// Format the coredump stat tile summary with a sanitized size label.
 pub(super) fn format_coredump_tile(loc: UiLocale, count: usize, size_label: &str) -> String {
+    let safe_size = sanitize_display_text(size_label, 32);
     match loc {
-        UiLocale::ZhCn => format!("{count} 个 · {size_label}"),
-        UiLocale::EnUs => format!("{count} dumps · {size_label}"),
+        UiLocale::ZhCn => format!("{count} 个 · {safe_size}"),
+        UiLocale::EnUs => format!("{count} dumps · {safe_size}"),
     }
 }
 

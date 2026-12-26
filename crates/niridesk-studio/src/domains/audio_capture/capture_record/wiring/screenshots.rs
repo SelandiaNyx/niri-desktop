@@ -54,12 +54,12 @@ fn wire_open_folder(
     let coord_open = coord.clone();
     w.open_cap_dir_btn.connect_clicked(move |_| {
         let candidate = dir_ref.borrow().clone();
-        let home = std::env::var_os("HOME").map(PathBuf::from);
         let coord_done = coord_open.clone();
         coord_open.spawn_scoped(
             &rt_open,
             async move {
                 tokio::task::spawn_blocking(move || {
+                    let home = niridesk_sys::fs_safe::resolve_home_dir_trusted().ok();
                     resolve_existing_folder_target(&candidate, home.as_deref())
                 })
                 .await

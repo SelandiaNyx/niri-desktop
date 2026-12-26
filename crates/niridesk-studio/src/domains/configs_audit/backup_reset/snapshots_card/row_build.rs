@@ -77,9 +77,9 @@ pub(super) fn build_snapshot_row(
     t_lbl.set_halign(gtk4::Align::Start);
     configure_ellipsize(&t_lbl, 44);
 
-    let ts_secs = (snap.created_at_ms / 1000) as i64;
-    let ts_txt = glib::DateTime::from_unix_local(ts_secs)
+    let ts_txt = i64::try_from(snap.created_at_ms / 1000)
         .ok()
+        .and_then(|ts_secs| glib::DateTime::from_unix_local(ts_secs).ok())
         .and_then(|dt| dt.format("%Y-%m-%d %H:%M").ok())
         .map(|g| g.to_string())
         .unwrap_or_default();

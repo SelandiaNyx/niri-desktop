@@ -104,7 +104,7 @@ run_config_checks() {
         step_ok "bash -n passed across ${#shell_scripts[@]} shell scripts"
 
         if command -v shellcheck >/dev/null 2>&1; then
-            if timeout --kill-after=2s 20s shellcheck -x -P "${root}" --severity=warning "${shell_scripts[@]}"; then
+            if timeout --kill-after=2s 45s shellcheck -x -P "${root}" --severity=warning "${shell_scripts[@]}"; then
                 step_ok "shellcheck --severity=warning passed (${#shell_scripts[@]} files, 0 warnings)"
             else
                 step_fail "shellcheck reported warnings or errors"

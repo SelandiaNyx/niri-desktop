@@ -31,6 +31,9 @@ impl WallpaperBackendController {
         let engine_prefs = self.state.engine.clone();
         let audio_prefs = self.state.audio.clone();
 
+        let effective_mute = self.effective_muted_for_live_display();
+        self.effective_muted = effective_mute;
+
         let active_state = self
             .wallpaperd
             .send_load(
@@ -40,7 +43,7 @@ impl WallpaperBackendController {
                 effective_display,
                 &engine_prefs,
                 &audio_prefs,
-                self.effective_muted,
+                effective_mute,
                 finite_playback,
                 target_paused,
                 preview.clone(),

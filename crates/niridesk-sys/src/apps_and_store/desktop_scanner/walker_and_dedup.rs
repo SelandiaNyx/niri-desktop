@@ -149,14 +149,28 @@ pub fn scan_desktop_apps_in(search_dirs: &[PathBuf]) -> Vec<DesktopAppEntry> {
     let env_path = env::var_os("PATH");
     let search_path = env_path.as_ref().and_then(|p| p.to_str());
 
-    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+    let canonical_roots: HashSet<PathBuf> = search_dirs
+        .iter()
+        .filter(|r| r.is_dir())
+        .map(|r| fs::canonicalize(r).unwrap_or_else(|_| r.to_path_buf()))
+        .collect();
     let mut per_root_files: Vec<Vec<(String, PathBuf)>> = Vec::with_capacity(search_dirs.len());
     let mut id_max_root: HashMap<String, usize> = HashMap::new();
 
     for (root_idx, root) in search_dirs.iter().enumerate() {
         let mut files = Vec::new();
         if root.is_dir() {
-            collect_desktop_files(root, root, 0, &mut visited_dirs, &mut files);
+            // Scope visited canonical dirs per root so a symlink inside an earlier root cannot
+            // suppress traversal of a later root, while still preventing symlink loops within each root.
+            let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+            collect_desktop_files(
+                root,
+                root,
+                0,
+                &mut visited_dirs,
+                &canonical_roots,
+                &mut files,
+            );
             // Sort deterministically so filesystem hash order never picks random duplicate winners.
             files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
             for (desktop_id, _) in &files {
@@ -262,6 +276,7 @@ fn collect_desktop_files(
     dir: &Path,
     depth: usize,
     visited_dirs: &mut HashSet<PathBuf>,
+    canonical_roots: &HashSet<PathBuf>,
     out: &mut Vec<(String, PathBuf)>,
 ) {
     if depth > MAX_DESKTOP_SCAN_DEPTH
@@ -272,6 +287,11 @@ fn collect_desktop_files(
     }
     // Canonicalizing before insert catches both direct and nested symlink directory loops.
     let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    // Do not let a symlink inside one root capture another configured root's files under a
+    // prefixed `desktop_id`; each root is scanned independently under its own `visited_dirs`.
+    if depth > 0 && canonical_roots.contains(&canonical) {
+        return;
+    }
     if !visited_dirs.insert(canonical) {
         return;
     }
@@ -290,7 +310,7 @@ fn collect_desktop_files(
             continue;
         }
         if path.is_dir() {
-            collect_desktop_files(root, &path, depth + 1, visited_dirs, out);
+            collect_desktop_files(root, &path, depth + 1, visited_dirs, canonical_roots, out);
         } else if path.extension().and_then(|e| e.to_str()) == Some("desktop")
             && let Ok(rel) = path.strip_prefix(root)
         {

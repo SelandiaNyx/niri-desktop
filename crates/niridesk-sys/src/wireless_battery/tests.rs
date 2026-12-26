@@ -451,7 +451,10 @@ use std::time::Duration;
         let mouse_only_desc: [u8; 8] = [0x05, 0x01, 0x09, 0x02, 0x75, 0x08, 0x95, 0x05];
 
         assert!(has_razer_90b_feature_report(&razer_desc));
-        assert!(has_razer_90b_feature_report(&[0x95, 0x5a, 0xb1, 0x01]));
+        assert!(has_razer_90b_feature_report(&[
+            0x75, 0x08, 0x95, 0x5a, 0xb1, 0x01,
+        ]));
+        assert!(!has_razer_90b_feature_report(&[0x95, 0x5a, 0xb1, 0x01]));
         assert!(!has_razer_90b_feature_report(&mouse_only_desc));
 
         for (name, input_idx, desc) in [

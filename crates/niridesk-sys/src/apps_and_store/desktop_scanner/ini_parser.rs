@@ -145,7 +145,10 @@ pub(in crate::apps_and_store) fn parse_desktop_entry_with_path(
         .or_else(|| fields.get("Comment[zh]"))
         .map(|s| sanitize_desktop_text(s))
         .filter(|s| !s.is_empty());
-    let icon = fields.get("Icon").filter(|s| !s.is_empty()).cloned();
+    let icon = fields
+        .get("Icon")
+        .map(|s| sanitize_desktop_text(s))
+        .filter(|s| !s.is_empty());
     let working_dir = fields.get("Path").and_then(|s| sanitize_working_dir(s));
     let terminal = fields.get("Terminal").is_some_and(|v| v == "true");
     let prefers_dgpu = fields
@@ -154,8 +157,8 @@ pub(in crate::apps_and_store) fn parse_desktop_entry_with_path(
         .is_some_and(|v| v == "true");
     let startup_wm_class = fields
         .get("StartupWMClass")
-        .filter(|s| !s.is_empty())
-        .cloned();
+        .map(|s| sanitize_desktop_text(s))
+        .filter(|s| !s.is_empty());
 
     let categories: Vec<String> = fields
         .get("Categories")

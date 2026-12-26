@@ -578,3 +578,58 @@ fn controller_pause_precedence_playlist_persist_and_drm_edge_cases() {
     fs::write(drm.join("card0-DP-2").join("status"), "connected\n").unwrap();
     assert_eq!(first_connected_drm_output_in(&drm).as_deref(), Some("DP-2"));
 }
+
+#[test]
+fn apply_video_via_wallpaperd_uses_live_mute_state_on_load() {
+    use super::controller::WallpaperBackendController;
+    use super::state::WallpaperStateFile;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let dir = TempTestDir::new("nd-wp-live-mute-load");
+    let sock_path = dir.path().join("niridesk-wallpaperd.sock");
+    let state_path = dir.path().join("wallpaper.json");
+    let video_path = dir.path().join("clip.mp4");
+    fs::write(&video_path, b"mp4").unwrap();
+    let item = make_test_item("clip", WallpaperKind::Video, &video_path, None);
+
+    rt.block_on(async {
+        let harness = niridesk_wallpaperd::HeadlessDaemonHarness::start(sock_path.clone())
+            .await
+            .expect("start headless niridesk-wallpaperd harness");
+
+        // Initialize with `muted = false` so cached `effective_muted` starts `false`.
+        let mut init_state = WallpaperStateFile::default();
+        init_state.audio.muted = false;
+        let mut ctrl = WallpaperBackendController::new(&state_path, init_state);
+        ctrl.set_wallpaperd_socket_path(&sock_path);
+        ctrl.set_stage_enabled(false);
+
+        // Mutate live config without calling `sync_smart_mute` / `apply_display_live`.
+        ctrl.state_mut().audio.muted = true;
+        ctrl.apply_wallpaper_for_output(&item, Some("DP-1"), Some((1920, 1080)), None)
+            .await
+            .expect("load muted video via niridesk-wallpaperd");
+        let st_muted = ctrl.wallpaperd_client().status().await.unwrap();
+        assert!(
+            st_muted.outputs[0].muted,
+            "Load must use live mute state instead of stale cached effective_muted"
+        );
+
+        // Flip back to unmuted without intermediate sync calls and confirm `Load` sends `false`.
+        ctrl.state_mut().audio.muted = false;
+        ctrl.apply_wallpaper_for_output(&item, Some("DP-1"), Some((1920, 1080)), None)
+            .await
+            .expect("load unmuted video via niridesk-wallpaperd");
+        let st_unmuted = ctrl.wallpaperd_client().status().await.unwrap();
+        assert!(
+            !st_unmuted.outputs[0].muted,
+            "Load must clear mute when live audio.muted is false"
+        );
+
+        harness.stop().await;
+    });
+}

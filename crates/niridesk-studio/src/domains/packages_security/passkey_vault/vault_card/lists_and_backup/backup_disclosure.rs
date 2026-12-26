@@ -168,7 +168,7 @@ pub(in crate::domains::packages_security::passkey_vault::vault_card) fn append_a
                                 let raw = niridesk_sys::fs_safe::read_bytes_bounded_strict(
                                     &src,
                                     BACKUP_IMPORT_MAX_BYTES,
-                                    false,
+                                    true,
                                 )
                                 .map_err(|e| e.to_string())?;
                                 let (pub_idx, sec) =

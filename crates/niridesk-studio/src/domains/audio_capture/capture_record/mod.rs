@@ -44,18 +44,23 @@ pub(super) fn build_capture_record_card(
     widgets.card
 }
 
-/// Resolve an existing directory for "Open Folder": prefer `path`, then its existing parent, then
-/// `home`, and finally `"/"`. Always execute off the GTK main thread.
+/// Resolve an existing directory for "Open Folder": prefer `path`, then walk its non-root
+/// ancestor directories for the nearest existing directory, then `home` (only if it is an
+/// existing directory), and finally `"/"`. Always execute off the GTK main thread.
 pub(super) fn resolve_existing_folder_target(path: &Path, home: Option<&Path>) -> PathBuf {
-    if path.exists() {
+    if path.is_dir() {
         return path.to_path_buf();
     }
-    if let Some(parent) = path.parent()
-        && parent.exists()
-    {
-        return parent.to_path_buf();
+    for ancestor in path.ancestors().skip(1) {
+        if ancestor == Path::new("/") || ancestor.as_os_str().is_empty() {
+            break;
+        }
+        if ancestor.is_dir() {
+            return ancestor.to_path_buf();
+        }
     }
-    home.map(Path::to_path_buf)
+    home.filter(|dir| dir.is_dir())
+        .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("/"))
 }
 

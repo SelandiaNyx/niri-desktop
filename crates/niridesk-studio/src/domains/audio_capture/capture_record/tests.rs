@@ -152,10 +152,16 @@ fn capture_engine_badges_have_exact_copy_and_distinct_states() {
 }
 
 #[test]
-fn resolve_existing_folder_target_falls_back_to_parent_then_home() {
+fn resolve_existing_folder_target_walks_ancestors_then_existing_home_then_root() {
     let tmp = TempDir::new("cap-folder");
     let base = tmp.path();
+    let existing_sub = base.join("captures");
+    fs::create_dir_all(&existing_sub).expect("create existing subdir");
     let fallback_home = base.join("fallback-home");
+    fs::create_dir_all(&fallback_home).expect("create fallback home");
+    let missing_home = base.join("missing-home");
+    let file_home = base.join("file-home");
+    fs::write(&file_home, b"not a directory").expect("create file home");
 
     // Existing directory returned as-is.
     assert_eq!(
@@ -168,15 +174,52 @@ fn resolve_existing_folder_target_falls_back_to_parent_then_home() {
         resolve_existing_folder_target(&missing_child, Some(&fallback_home)),
         base
     );
-    // Missing parent skips ancestor walking and falls back to provided home, then "/".
-    let deep_missing = base.join("no/such/dir");
+    // Deep missing children walk ancestors until the nearest existing directory.
+    let deep_missing = existing_sub.join("2026/12/session");
     assert_eq!(
         resolve_existing_folder_target(&deep_missing, Some(&fallback_home)),
+        existing_sub
+    );
+    // Path with no existing non-root ancestor prefers an existing home directory over "/".
+    let orphan_abs = Path::new("/niridesk-nonexistent-root/no/such/dir");
+    assert_eq!(
+        resolve_existing_folder_target(orphan_abs, Some(&fallback_home)),
         fallback_home
     );
+    // Missing, non-directory, or absent home falls back to "/".
     assert_eq!(
-        resolve_existing_folder_target(&deep_missing, None),
+        resolve_existing_folder_target(orphan_abs, Some(&missing_home)),
         Path::new("/")
+    );
+    assert_eq!(
+        resolve_existing_folder_target(orphan_abs, Some(&file_home)),
+        Path::new("/")
+    );
+    assert_eq!(
+        resolve_existing_folder_target(orphan_abs, None),
+        Path::new("/")
+    );
+}
+
+#[test]
+fn resolve_existing_folder_target_rejects_regular_files() {
+    let tmp = TempDir::new("cap-regular-file");
+    let base = tmp.path();
+    let regular_file = base.join("shot.png");
+    fs::write(&regular_file, b"png").expect("create regular file");
+    let fallback_home = base.join("fallback-home");
+    fs::create_dir_all(&fallback_home).expect("create fallback home");
+
+    // Regular file is never returned as a folder target; resolves to its parent directory.
+    assert_eq!(
+        resolve_existing_folder_target(&regular_file, Some(&fallback_home)),
+        base
+    );
+    // Missing child under a regular file skips the file and resolves to its parent directory.
+    let under_file = regular_file.join("nested/sub");
+    assert_eq!(
+        resolve_existing_folder_target(&under_file, Some(&fallback_home)),
+        base
     );
 }
 
@@ -186,6 +229,7 @@ fn resolve_existing_folder_target_handles_trailing_slashes_and_special_names() {
     let special_dir = tmp.path().join("My 'Shots' & 截图 $100% \\ dir");
     fs::create_dir_all(&special_dir).expect("create special dir");
     let fallback_home = tmp.path().join("home-alt");
+    fs::create_dir_all(&fallback_home).expect("create fallback home");
 
     // Existing directory with spaces, quotes, shell metacharacters, backslash, and CJK.
     assert_eq!(
@@ -198,10 +242,14 @@ fn resolve_existing_folder_target_handles_trailing_slashes_and_special_names() {
         resolve_existing_folder_target(&missing_with_slash, Some(&fallback_home)),
         special_dir
     );
-    // Empty path has no parent and falls back to provided home or "/".
+    // Empty path has no parent and falls back to existing home, then "/".
     assert_eq!(
         resolve_existing_folder_target(Path::new(""), Some(&fallback_home)),
         fallback_home
+    );
+    assert_eq!(
+        resolve_existing_folder_target(Path::new(""), Some(&tmp.path().join("missing-home"))),
+        Path::new("/")
     );
     assert_eq!(
         resolve_existing_folder_target(Path::new(""), None),
@@ -246,7 +294,7 @@ fn resolve_existing_folder_target_handles_symlinks_and_broken_links() {
     fs::create_dir_all(&real_dir).expect("create real dir");
     let fallback_home = tmp.path().join("fallback-home");
 
-    // Valid symlink to an existing directory passes `exists()` and is returned verbatim.
+    // Valid symlink to an existing directory passes `is_dir()` and is returned verbatim.
     let valid_link = tmp.path().join("link-captures");
     symlink(&real_dir, &valid_link).expect("create valid symlink");
     assert_eq!(
@@ -254,7 +302,17 @@ fn resolve_existing_folder_target_handles_symlinks_and_broken_links() {
         valid_link
     );
 
-    // Broken symlink fails `exists()` (follows link) and falls back cleanly to its parent dir.
+    // Symlink to a regular file fails `is_dir()` and falls back to its parent dir.
+    let regular_file = tmp.path().join("target.png");
+    fs::write(&regular_file, b"png").expect("create target file");
+    let file_link = tmp.path().join("link-to-file");
+    symlink(&regular_file, &file_link).expect("create file symlink");
+    assert_eq!(
+        resolve_existing_folder_target(&file_link, Some(&fallback_home)),
+        tmp.path()
+    );
+
+    // Broken symlink fails `is_dir()` (follows link) and falls back cleanly to its parent dir.
     let broken_link = tmp.path().join("broken-link");
     symlink(tmp.path().join("gone-target"), &broken_link).expect("create broken symlink");
     assert_eq!(

@@ -33,7 +33,9 @@
 //!       (`bcd`), & ISO/IEC 7812 Luhn validator/check-digit calculator (`luhn`), canonical Damm
 //!       quasigroup check-digit validator/generator (`damm`), ISBN-10 / ISBN-13 validator &
 //!       bidirectional converter (`isbn`), & GS1 EAN-8 / UPC-A / EAN-13 / GTIN-14 validator &
-//!       check-digit calculator (`ean`).
+//!       check-digit calculator (`ean`), canonical Verhoeff D5 validator/generator (`verhoeff`),
+//!       ISO 13616 / MOD-97-10 IBAN validator (`iban`), & ISO 3779 17-character VIN validator
+//!       (`vin`).
 //! - **Explicitly does NOT own**: Math/unit/timestamp evaluation (`omniray_eval/`), CSS color
 //!   parsing (`omniray_colors.rs`), or GTK4 launcher rendering (`niridesk-shell`).
 //! - **Safety & anti-hijack invariants**:
@@ -49,7 +51,8 @@
 //!     `"contrast"`, `"subnet"`, `"puny"`, `"uuid5"`, `"b58"`, `"comb"`, `"ip6"`, `"b85"`, `"ham"`,
 //!     `"cidr6"`, `"ulid"`, `"fnv"`, `"crc16"`, `"endian"`, `"b64u"`, `"varint"`, `"ipint"`,
 //!     `"adler"`, `"ieee64"`, `"mask6"`, `"fletcher"`, `"ieee16"`, `"q16"`, `"crc8"`, `"gray"`,
-//!     `"xxh32"`, `"siphash"`, `"bcd"`, `"luhn"`, `"damm"`, `"isbn"`, `"ean"`)
+//!     `"xxh32"`, `"siphash"`, `"bcd"`, `"luhn"`, `"damm"`, `"isbn"`, `"ean"`, `"verhoeff"`,
+//!     `"iban"`, `"vin"`)
 //!     never hijack desktop app search.
 //!   - Bounded input sizes (`MAX_DEV_INPUT_BYTES = 4096`) and strict non-panicking parsing.
 
@@ -165,6 +168,9 @@ pub fn try_eval_dev_tool(trimmed: &str) -> Option<OmniEvalResult> {
             "damm" => return sysadmin_tools::eval_damm(arg.trim()),
             "isbn" => return sysadmin_tools::eval_isbn(arg.trim()),
             "ean" => return sysadmin_tools::eval_ean(arg.trim()),
+            "verhoeff" => return sysadmin_tools::eval_verhoeff(arg.trim()),
+            "iban" => return sysadmin_tools::eval_iban(arg.trim()),
+            "vin" => return sysadmin_tools::eval_vin(arg.trim()),
             _ => {}
         }
     }

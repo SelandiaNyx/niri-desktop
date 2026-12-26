@@ -28,7 +28,8 @@
 //! - `hash_bit_tools`: Simultaneous CRC-8 digests (`crc8`), bidirectional reflected binary Gray code converter (`gray`), and canonical xxHash32 + Murmur3-x86-32 digests (`xxh32`).
 //! - `sip_bcd_luhn_tools`: Canonical SipHash-2-4 / SipHash-1-3 digests (`siphash`), packed 8421 BCD converter (`bcd`), and ISO/IEC 7812 Luhn validator / check-digit calculator (`luhn`).
 //! - `checkdigit_tools`: Canonical Damm quasigroup check-digit validator/generator (`damm`), ISBN-10 / ISBN-13 validator & bidirectional converter (`isbn`), and GS1 EAN-8 / UPC-A / EAN-13 / GTIN-14 validator & check-digit calculator (`ean`).
-//! - `tests`, `tests_v5`, `tests_v6`, `tests_v7`, `tests_v8`, `tests_v9`, `tests_v10`, `tests_v11`, `tests_v12`, `tests_v13`, `tests_v14`, `tests_v15`, `tests_v16`, `tests_v17`, `tests_v18`, `tests_v19`, `tests_v20`, `tests_v21`, `tests_v22`, `tests_v23`, `tests_v24`, `tests_v25`, & `tests_v26`: Unit tests covering century leap cron, Bidi labels, `errno` aliases, ports, aspects, `vercmp`, exit codes, `OnCalendar=`, v6 engineering calculators, v7 MIME/ASCII/SemVer tools, v8 MAC/JWT/HTML tools, v9 IP/bits/hex tools, v10 SHA-512/CRC-32/case tools, v11 slug/glob/IEEE-754 tools, v12 `wc`/`rot13`/`dur` tools, v13 `b32`/`json`/`roman` tools, v14 `gcd`/`prime`/`entropy` tools, v15 `lev`/`morse`/`url` tools, v16 `contrast`/`subnet`/`puny` tools, v17 `uuid5`/`b58`/`comb` tools, v18 `ip6`/`b85`/`ham` tools, v19 `cidr6`/`ulid`/`fnv` tools, v20 `uuid7`/`crc16`/`endian` tools, v21 `b64u`/`varint`/`ipint` tools, v22 `adler`/`ieee64`/`mask6` tools, v23 `fletcher`/`ieee16`/`q16` tools, v24 `crc8`/`gray`/`xxh32` tools, v25 `siphash`/`bcd`/`luhn` tools, and v26 `damm`/`isbn`/`ean` tools plus Unicode whitespace split safety.
+//! - `iso_id_tools`: Canonical Verhoeff D5 check-digit validator/generator (`verhoeff`), ISO 13616 / MOD-97-10 IBAN validator (`iban`), and ISO 3779 17-character VIN check-digit validator (`vin`).
+//! - `tests`, `tests_v5`, `tests_v6`, `tests_v7`, `tests_v8`, `tests_v9`, `tests_v10`, `tests_v11`, `tests_v12`, `tests_v13`, `tests_v14`, `tests_v15`, `tests_v16`, `tests_v17`, `tests_v18`, `tests_v19`, `tests_v20`, `tests_v21`, `tests_v22`, `tests_v23`, `tests_v24`, `tests_v25`, `tests_v26`, & `tests_v27`: Unit tests covering century leap cron, Bidi labels, `errno` aliases, ports, aspects, `vercmp`, exit codes, `OnCalendar=`, v6 engineering calculators, v7 MIME/ASCII/SemVer tools, v8 MAC/JWT/HTML tools, v9 IP/bits/hex tools, v10 SHA-512/CRC-32/case tools, v11 slug/glob/IEEE-754 tools, v12 `wc`/`rot13`/`dur` tools, v13 `b32`/`json`/`roman` tools, v14 `gcd`/`prime`/`entropy` tools, v15 `lev`/`morse`/`url` tools, v16 `contrast`/`subnet`/`puny` tools, v17 `uuid5`/`b58`/`comb` tools, v18 `ip6`/`b85`/`ham` tools, v19 `cidr6`/`ulid`/`fnv` tools, v20 `uuid7`/`crc16`/`endian` tools, v21 `b64u`/`varint`/`ipint` tools, v22 `adler`/`ieee64`/`mask6` tools, v23 `fletcher`/`ieee16`/`q16` tools, v24 `crc8`/`gray`/`xxh32` tools, v25 `siphash`/`bcd`/`luhn` tools, v26 `damm`/`isbn`/`ean` tools, and v27 `verhoeff`/`iban`/`vin` tools plus Unicode whitespace split safety.
 //!
 //! - **Explicitly does NOT own**: Core crypto/encoding/CIDR tools (`core_tools.rs`) or launcher UI.
 
@@ -44,6 +45,7 @@ mod dev_calc;
 mod dev_formats;
 mod encoding_tools;
 mod hash_bit_tools;
+mod iso_id_tools;
 mod math_bit_tools;
 mod math_crypto_tools;
 mod net_crypto_tools;
@@ -106,6 +108,8 @@ mod tests_v24;
 mod tests_v25;
 #[cfg(test)]
 mod tests_v26;
+#[cfg(test)]
+mod tests_v27;
 
 pub(super) use arch_vercmp::eval_arch_vercmp;
 pub(super) use binary_proto_tools::{eval_crc16, eval_endian, eval_uuid7, eval_uuid7_new};
@@ -121,6 +125,7 @@ pub(super) use dev_calc::{eval_base, eval_freq, eval_netmask, eval_period, eval_
 pub(super) use dev_formats::{eval_glob, eval_ieee, eval_slug};
 pub(super) use encoding_tools::{eval_b32, eval_json, eval_roman};
 pub(super) use hash_bit_tools::{eval_crc8, eval_gray, eval_xxh32};
+pub(super) use iso_id_tools::{eval_iban, eval_verhoeff, eval_vin};
 pub(super) use math_bit_tools::{eval_entropy, eval_gcd, eval_prime};
 pub(super) use math_crypto_tools::{eval_b58, eval_comb, eval_uuid5};
 pub(super) use net_crypto_tools::{eval_html, eval_jwt, eval_mac};

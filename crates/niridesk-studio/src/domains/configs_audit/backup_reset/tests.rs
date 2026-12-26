@@ -210,6 +210,18 @@ fn snapshot_delete_guard_rejects_traversal_symlinks_and_escapes() {
         assert!(
             validate_and_delete_snapshot_dir(&state_root, "link-sibling", &link_sibling).is_err()
         );
+        // Trailing `/` and `/.` (including repeated variants) must not bypass `is_symlink()`.
+        for suffix in ["/", "/.", "/./", "//.//."] {
+            let suffixed = PathBuf::from(format!("{}{suffix}", link_sibling.display()));
+            assert!(
+                validate_and_delete_snapshot_dir(&state_root, "link-sibling", &suffixed).is_err(),
+                "expected rejection for {suffixed:?}"
+            );
+            assert!(
+                validate_and_delete_snapshot_dir(&state_root, "manual-02", &suffixed).is_err(),
+                "expected rejection for sibling-spoofed {suffixed:?}"
+            );
+        }
         assert!(sibling_snap.is_dir());
         let _ = fs::remove_file(&link_sibling);
 
@@ -237,7 +249,6 @@ fn snapshot_delete_guard_rejects_invalid_and_overlong_identifiers() {
         String::new(),
         ".".to_string(),
         "..".to_string(),
-        "snap..01".to_string(),
         "sub/snap".to_string(),
         "sub\\snap".to_string(),
         "nul\0id".to_string(),
@@ -268,11 +279,12 @@ fn snapshot_delete_guard_accepts_boundary_and_unicode_ids_recursively() {
     let exact_128 = "s".repeat(128);
     let unicode_126 = "快".repeat(42); // 42 * 3 = 126 UTF-8 bytes
     let spaced_id = "manual snap 01";
+    let double_dot_id = "snap..01";
     let keeper_id = "keep-intact";
     let keeper_dir = snaps_root.join(keeper_id);
     fs::create_dir_all(&keeper_dir).unwrap();
 
-    for id in [exact_128.as_str(), unicode_126.as_str(), spaced_id] {
+    for id in [exact_128.as_str(), unicode_126.as_str(), spaced_id, double_dot_id] {
         let dir = snaps_root.join(id);
         let nested = dir.join("conf");
         fs::create_dir_all(&nested).unwrap();
@@ -328,6 +340,55 @@ fn snapshot_delete_guard_rejects_missing_roots_regular_files_and_case_mismatch()
     // Nonexistent snapshot directory under a valid parent.
     let missing_snap = snaps_root.join("ghost-01");
     assert!(validate_and_delete_snapshot_dir(&state_root, "ghost-01", &missing_snap).is_err());
+
+    // Symlinked or regular-file `recovery-snapshots` root must be rejected before canonicalizing.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let escaped_state = tmp.path().join("escaped-state");
+        let escaped_target = tmp.path().join("real-target");
+        let escaped_snap = escaped_target.join("manual-01");
+        fs::create_dir_all(&escaped_state).unwrap();
+        fs::create_dir_all(&escaped_snap).unwrap();
+        symlink(&escaped_target, escaped_state.join("recovery-snapshots")).unwrap();
+        assert!(
+            validate_and_delete_snapshot_dir(
+                &escaped_state,
+                "manual-01",
+                &escaped_state.join("recovery-snapshots").join("manual-01"),
+            )
+            .is_err()
+        );
+        assert!(escaped_snap.is_dir());
+
+        let internal_state = tmp.path().join("internal-symlink-state");
+        let internal_target = internal_state.join("alt-snaps");
+        let internal_snap = internal_target.join("manual-01");
+        fs::create_dir_all(&internal_snap).unwrap();
+        symlink(&internal_target, internal_state.join("recovery-snapshots")).unwrap();
+        assert!(
+            validate_and_delete_snapshot_dir(
+                &internal_state,
+                "manual-01",
+                &internal_state.join("recovery-snapshots").join("manual-01"),
+            )
+            .is_err()
+        );
+        assert!(internal_snap.is_dir());
+    }
+
+    let file_root_state = tmp.path().join("file-snaps-root-state");
+    fs::create_dir_all(&file_root_state).unwrap();
+    fs::write(file_root_state.join("recovery-snapshots"), "not-a-dir").unwrap();
+    assert!(
+        validate_and_delete_snapshot_dir(
+            &file_root_state,
+            "manual-01",
+            &file_root_state.join("recovery-snapshots").join("manual-01"),
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -362,6 +423,14 @@ fn localize_snapshot_title_handles_indices_locales_bidi_and_truncation() {
     assert_eq!(
         localize_snapshot_title(&noise, 99, UiLocale::ZhCn),
         "配置恢复快照 #100"
+    );
+    assert_eq!(
+        localize_snapshot_title(&noise, usize::MAX, UiLocale::EnUs),
+        format!("Recovery Snapshot #{}", usize::MAX)
+    );
+    assert_eq!(
+        localize_snapshot_title(&noise, usize::MAX, UiLocale::ZhCn),
+        format!("配置恢复快照 #{}", usize::MAX)
     );
 
     // Overlong label caps at 120 Unicode scalars with trailing ellipsis.

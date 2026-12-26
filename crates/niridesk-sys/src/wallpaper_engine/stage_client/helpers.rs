@@ -83,7 +83,10 @@ pub(crate) fn reap_stale_stage_pid() {
     let Ok(pid) = raw.trim().parse::<u32>() else {
         return;
     };
-    if pid <= 1 || pid == std::process::id() {
+    let Ok(pid_i32) = i32::try_from(pid) else {
+        return;
+    };
+    if pid_i32 <= 1 || pid == std::process::id() {
         return;
     }
     let cmdline_path = PathBuf::from(format!("/proc/{pid}/cmdline"));
@@ -94,9 +97,10 @@ pub(crate) fn reap_stale_stage_pid() {
     };
     let cmdline = String::from_utf8_lossy(&cmdline_bytes);
     if cmdline.contains("niridesk-stage") {
-        // SAFETY: Validated PID owns an orphaned managed `niridesk-stage` process.
+        // SAFETY: `pid_i32` is strictly within `2..=i32::MAX` (never `-1`/group) and its
+        // `/proc/<pid>/cmdline` identifies an orphaned managed `niridesk-stage` process.
         unsafe {
-            let _ = libc::kill(pid as i32, libc::SIGTERM);
+            let _ = libc::kill(pid_i32, libc::SIGTERM);
         }
     }
 }

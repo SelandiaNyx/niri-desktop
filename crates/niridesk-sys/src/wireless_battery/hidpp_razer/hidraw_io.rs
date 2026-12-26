@@ -296,20 +296,26 @@ pub fn probe_razer_hidraw_devices_in(
             continue;
         }
 
-        let Ok(mut transport) = LiveHidrawFeatureTransport::open_rw_nonblock(&cand.dev_path) else {
-            out.push(WirelessBatteryDevice {
-                id,
-                name: cand.name,
-                kind,
-                source: WirelessBatterySource::RazerHidraw,
-                percent: None,
-                charging_state: WirelessChargingState::Unknown,
-                needs_udev_permission: true,
-                dev_path: Some(dev_path_str),
-                vid_pid: Some(cand.vid_pid),
-                mac_address: None,
-            });
-            continue;
+        let mut transport = match LiveHidrawFeatureTransport::open_rw_nonblock(&cand.dev_path) {
+            Ok(transport) => transport,
+            Err(err) => {
+                // Only flag udev remediation on real permission denials (`EACCES`/`EPERM`),
+                // not on non-char devices (`InvalidInput`) or symlinks (`ELOOP`).
+                let needs_udev_permission = err.kind() == io::ErrorKind::PermissionDenied;
+                out.push(WirelessBatteryDevice {
+                    id,
+                    name: cand.name,
+                    kind,
+                    source: WirelessBatterySource::RazerHidraw,
+                    percent: None,
+                    charging_state: WirelessChargingState::Unknown,
+                    needs_udev_permission,
+                    dev_path: Some(dev_path_str),
+                    vid_pid: Some(cand.vid_pid),
+                    mac_address: None,
+                });
+                continue;
+            }
         };
 
         if let Ok(Some((percent, charging_state))) = query_razer_battery_over_transport(

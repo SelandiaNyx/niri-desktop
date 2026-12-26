@@ -74,6 +74,8 @@ Type=Application
 Name=My\u{202E}App\u{0007}
 Name[zh_CN]=\u{2066}测试应用\u{2069}
 Comment=Clean\u{200F}Desc
+Icon=my\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}-icon\u{0007}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}
+StartupWMClass=My\u{202E}\u{2066}Class\u{0000}\u{001B}\u{FEFF}
 Keywords=alpha\u{202E};beta\u{0007};
 Categories=Utility\u{202A};
 Path=relative/subdir
@@ -88,9 +90,26 @@ Exec=myapp --flag
     assert_eq!(entry.name_en, "MyApp");
     assert_eq!(entry.name_zh.as_deref(), Some("测试应用"));
     assert_eq!(entry.comment_en.as_deref(), Some("CleanDesc"));
+    assert_eq!(entry.icon.as_deref(), Some("my-icon"));
+    assert_eq!(entry.startup_wm_class.as_deref(), Some("MyClass"));
     assert_eq!(entry.categories, vec!["Utility".to_string()]);
     assert_eq!(entry.keywords, vec!["alpha".to_string(), "beta".to_string()]);
     assert_eq!(entry.working_dir, None);
+
+    // Icon / StartupWMClass consisting solely of control/Bidi chars collapse to None.
+    let bidi_meta = "\
+[Desktop Entry]
+Type=Application
+Name=Clean
+Icon=\u{202E}\u{200B}\u{FEFF}\u{0007}
+StartupWMClass=\u{061C}\u{2066}\u{2069}\u{001B}
+Exec=myapp
+";
+    let parsed_meta =
+        parse_desktop_entry_str("meta.desktop", Path::new("/tmp/meta.desktop"), bidi_meta)
+            .expect("valid entry");
+    assert_eq!(parsed_meta.icon, None);
+    assert_eq!(parsed_meta.startup_wm_class, None);
 
     // Name consisting solely of control/Bidi chars is rejected.
     let bidi_name = "[Desktop Entry]\nType=Application\nName=\u{202E}\u{0007}\nExec=myapp\n";
@@ -151,9 +170,8 @@ fn exec_argv_quotes_escapes_and_field_code_edge_cases() {
         ("myapp --url=%u foo%fbar %a%b", &["myapp", "--url=", "foobar"]),
         ("myapp %a", &["myapp"]),
         ("myapp %Z", &["myapp"]),
-        // Document current behavior: standalone 2-byte `%<non-alpha>` token is dropped,
-        // whereas embedded `a%1` is preserved by `replace_exec_field_codes`.
-        ("myapp %1 a%1", &["myapp", "a%1"]),
+        // Standalone non-alpha `%<ch>` tokens pass through like `replace_exec_field_codes`.
+        ("myapp %1 %$ a%1", &["myapp", "%1", "%$", "a%1"]),
         ("env FOO=bar myapp --x=1", &["env", "FOO=bar", "myapp", "--x=1"]),
         ("   \"/opt/my app/bin\"   \"--flag=val\"  ", &["/opt/my app/bin", "--flag=val"]),
     ];
@@ -592,5 +610,56 @@ fn scan_desktop_apps_in_handles_shadowing_symlinks_depth_and_dedup() {
     assert!(
         betas.contains(&"beta-distinct.desktop"),
         "distinct StartupWMClass must stay separate: {betas:?}"
+    );
+}
+
+#[test]
+fn scan_desktop_apps_in_scopes_visited_dirs_per_root_and_breaks_intra_root_loops() {
+    let tmp = TempDir::new("per_root_visited");
+    let root_user = tmp.path().join("user_apps");
+    let root_sys = tmp.path().join("sys_apps");
+    let shared_dir = tmp.path().join("shared_apps");
+    fs::create_dir_all(root_user.join("d1/d2/d3/d4")).expect("mkdir user deep");
+    fs::create_dir_all(root_sys.join("inner")).expect("mkdir sys inner");
+    fs::create_dir_all(&shared_dir).expect("mkdir shared");
+
+    // Root 0 symlinks directly to Root 1 and hides `shadowed.desktop`.
+    symlink(&root_sys, root_user.join("captured")).expect("symlink to sys root");
+    write_file(
+        &root_user.join("shadowed.desktop"),
+        "[Desktop Entry]\nType=Application\nHidden=true\nName=Shadowed\nExec=shadowed\n",
+    );
+    // Root 0 reaches a shared non-root dir at depth 4 (files at depth 5 exceed cap);
+    // Root 1 must still visit it under its own `visited_dirs`.
+    symlink(&shared_dir, root_user.join("d1/d2/d3/d4/deep_shared")).expect("symlink deep shared");
+    symlink(&shared_dir, root_sys.join("shared")).expect("symlink sys shared");
+    write_file(
+        &shared_dir.join("shared.desktop"),
+        "[Desktop Entry]\nType=Application\nName=SharedApp\nExec=shared-app\n",
+    );
+
+    write_file(
+        &root_sys.join("plain.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Plain\nExec=plain-app\n",
+    );
+    write_file(
+        &root_sys.join("shadowed.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Shadowed\nExec=shadowed\n",
+    );
+    write_file(
+        &root_sys.join("inner/inside.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Inside\nExec=inside-app\n",
+    );
+    symlink(root_sys.join("inner"), root_sys.join("inner/cycle")).expect("intra-root loop");
+
+    let apps = scan_desktop_apps_in(&[root_user, root_sys]);
+    let ids: Vec<&str> = apps.iter().map(|a| a.desktop_id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "inner-inside.desktop",
+            "plain.desktop",
+            "shared-shared.desktop"
+        ]
     );
 }
