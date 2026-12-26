@@ -293,3 +293,49 @@ fn oversized_project_json_and_symlink_cycles_are_safely_rejected() {
 
     let _ = fs::remove_dir_all(&unique);
 }
+
+#[test]
+fn vdf_caps_and_import_bidi_and_symlink_fingerprint_guards_work() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let mut vdf = String::new();
+    for i in 0..80 {
+        vdf.push_str(&format!("\"path\" \"/mnt/lib{i}\"\n"));
+    }
+    vdf.push_str("\"path\" \"/mnt/bad\x07path\"\n");
+    vdf.push_str(&format!("\"path\" \"/{}\"\n", "a".repeat(5000)));
+    let parsed = parse_vdf_library_paths(&vdf);
+    assert_eq!(parsed.len(), 64);
+    assert!(parsed.iter().all(|p| !p.contains('\x07') && p.len() <= 4096));
+
+    let unique = env::temp_dir().join(format!(
+        "niridesk-wp-sec-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let dest = unique.join("dest");
+    let src_dir = unique.join("src");
+    fs::create_dir_all(&dest).unwrap();
+    fs::create_dir_all(&src_dir).unwrap();
+
+    let bidi_src = src_dir.join("safe\u{202E}\u{061C}\x07_art.png");
+    fs::write(&bidi_src, b"BIDI_IMG_PAYLOAD").unwrap();
+    let (imported, copied) = import_file_to_wallpapers_dir(&bidi_src, &dest).unwrap();
+    assert!(copied);
+    let fname = imported.file_name().unwrap().to_string_lossy();
+    assert!(!fname.contains('\u{202E}') && !fname.contains('\u{061C}') && !fname.contains('\x07'));
+    assert_eq!(fname, "safe_art.png");
+    assert_eq!(
+        fs::metadata(&imported).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let sym = unique.join("sym.png");
+    symlink(&imported, &sym).unwrap();
+    assert!(file_content_fingerprint_sha256(&sym).is_err());
+
+    let _ = fs::remove_dir_all(&unique);
+}

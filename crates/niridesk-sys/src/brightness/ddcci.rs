@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -39,6 +40,7 @@ const DDC_RETRY_DELAY: Duration = Duration::from_millis(50);
 const DDC_MAX_ATTEMPTS: usize = 3;
 const DDC_FAILURE_COOLDOWN: Duration = Duration::from_secs(30);
 const DDC_FAILURE_THRESHOLD: u8 = 3;
+const MAX_I2C_BUSES: usize = 256;
 
 /// Encode a 5-byte VESA DDC/CI `Get VCP Feature` request payload (sent to slave `0x37`).
 pub fn encode_vcp_get_request(vcp_code: u8) -> [u8; 5] {
@@ -124,6 +126,7 @@ pub fn enumerate_i2c_bus_numbers_in(dev_root: &Path) -> Vec<i32> {
     };
     let mut buses: Vec<i32> = entries
         .flatten()
+        .take(4096)
         .filter_map(|entry| {
             let name = entry.file_name();
             let s = name.to_str()?;
@@ -135,6 +138,7 @@ pub fn enumerate_i2c_bus_numbers_in(dev_root: &Path) -> Vec<i32> {
         })
         .collect();
     buses.sort_unstable();
+    buses.truncate(MAX_I2C_BUSES);
     buses
 }
 
@@ -205,10 +209,16 @@ fn ddc_bus_guards() -> &'static DdcBusGuardMap {
 }
 
 fn ddc_bus_guard(bus: i32) -> Result<DdcBusGuard, BrightnessError> {
+    if bus < 0 {
+        return Err(BrightnessError::Ddc { status: -libc::EINVAL, target: format!("invalid I2C bus {bus}") });
+    }
     let mut map = ddc_bus_guards().lock().map_err(|_| BrightnessError::Ddc {
         status: -1,
         target: "ddc_bus_guards mutex poisoned".into(),
     })?;
+    if map.len() >= MAX_I2C_BUSES && !map.contains_key(&bus) {
+        return Err(BrightnessError::Ddc { status: -libc::ENOMEM, target: "ddc_bus_guards table full".into() });
+    }
     Ok(Arc::clone(
         map.entry(bus)
             .or_insert_with(|| Arc::new(Mutex::new(DdcBusGuardState::default()))),
@@ -226,7 +236,7 @@ fn ddc_detected_bus_cache() -> &'static Mutex<Option<i32>> {
 }
 
 fn cache_ddc_vcp10_max(bus: i32, max_raw: u32) {
-    if let Ok(mut guard) = ddc_vcp10_max_cache().lock() {
+    if bus >= 0 && let Ok(mut guard) = ddc_vcp10_max_cache().lock() && (guard.len() < MAX_I2C_BUSES || guard.contains_key(&bus)) {
         guard.insert(bus, max_raw.max(100));
     }
 }
@@ -251,22 +261,18 @@ fn is_transient_i2c_error(err: &io::Error) -> bool {
 }
 
 fn open_i2c_ddc_file(bus: i32) -> Result<fs::File, (BrightnessError, bool)> {
+    if bus < 0 {
+        return Err((BrightnessError::Ddc { status: -libc::EINVAL, target: format!("invalid I2C bus {bus}") }, false));
+    }
     let path = format!("/dev/i2c-{bus}");
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&path)
-        .map_err(|err| {
-            let perm = is_permission_error(&err);
-            let status = err.raw_os_error().unwrap_or(-1);
-            (
-                BrightnessError::Ddc {
-                    status,
-                    target: format!("open {path}: {err}"),
-                },
-                perm,
-            )
-        })?;
+    let file = OpenOptions::new().read(true).write(true).custom_flags(libc::O_NOFOLLOW).open(&path).map_err(|err| {
+        let perm = is_permission_error(&err);
+        let status = err.raw_os_error().unwrap_or(-1);
+        (BrightnessError::Ddc { status, target: format!("open {path}: {err}") }, perm)
+    })?;
+    if !file.metadata().map(|m| m.file_type().is_char_device()).unwrap_or(false) {
+        return Err((BrightnessError::Ddc { status: -libc::EINVAL, target: format!("non-char I2C node {path}") }, false));
+    }
     let fd = file.as_raw_fd();
     // SAFETY: `fd` is a live open `/dev/i2c-<N>` descriptor owned by `file`, and `I2C_SLAVE`
     // (`0x0703`) takes a plain integer 7-bit I2C slave address (`0x37`) with no pointer dereference.
@@ -452,7 +458,7 @@ pub(crate) fn ddc_get_brightness_vcp10(i2c_bus: Option<i32>) -> Result<u8, Brigh
         }
     };
     cache_ddc_vcp10_max(bus, u32::from(max));
-    let pct = ((u64::from(cur) * 100 + u64::from(max) / 2) / u64::from(max)).min(100) as u8;
+    let pct = ((u64::from(cur) * 100 + u64::from(max) / 2) / u64::from(max).max(1)).min(100) as u8;
     Ok(pct)
 }
 

@@ -8,14 +8,20 @@
 //! - **Safety invariants**: Malformed/missing attributes degrade safely to defaults or skip
 //!   incomplete entries; out-of-range marker levels (`<0` or `>100`) map to `None`.
 
+use crate::os_convergence::firmware_usb_trust::sanitize_single_line;
+
 use super::codec::{TAG_JOB_ATTRS, TAG_PRINTER_ATTRS};
 use super::{CupsJobInfo, CupsPrinterInfo, IppAttrMap, IppResponse, PrinterState};
 
-pub(super) fn attr_str(map: &IppAttrMap, key: &str) -> String {
+fn attr_str_capped(map: &IppAttrMap, key: &str, max_chars: usize) -> String {
     map.get(key)
         .and_then(|vs| vs.first())
-        .map(|b| String::from_utf8_lossy(b).into_owned())
+        .map(|b| sanitize_single_line(&String::from_utf8_lossy(b), max_chars))
         .unwrap_or_default()
+}
+
+pub(super) fn attr_str(map: &IppAttrMap, key: &str) -> String {
+    attr_str_capped(map, key, 256)
 }
 
 fn attr_u32(map: &IppAttrMap, key: &str) -> Option<u32> {
@@ -53,11 +59,12 @@ fn parse_job_state(code: Option<u32>) -> String {
 
 pub(super) fn extract_printers(resp: &IppResponse, default_name: &str) -> Vec<CupsPrinterInfo> {
     let mut out = Vec::new();
+    let default_clean = sanitize_single_line(default_name, 128);
     for (tag, map) in &resp.groups {
         if *tag != TAG_PRINTER_ATTRS {
             continue;
         }
-        let name = attr_str(map, "printer-name");
+        let name = attr_str_capped(map, "printer-name", 128);
         if name.is_empty() {
             continue;
         }
@@ -66,11 +73,11 @@ pub(super) fn extract_printers(resp: &IppResponse, default_name: &str) -> Vec<Cu
             .filter(|&v| (0..=100).contains(&v))
             .map(|v| v as u8);
         out.push(CupsPrinterInfo {
-            is_default: !default_name.is_empty() && name == default_name,
+            is_default: !default_clean.is_empty() && name == default_clean,
             name,
-            info: attr_str(map, "printer-info"),
-            make_model: attr_str(map, "printer-make-and-model"),
-            uri: attr_str(map, "printer-uri-supported"),
+            info: attr_str_capped(map, "printer-info", 256),
+            make_model: attr_str_capped(map, "printer-make-and-model", 256),
+            uri: attr_str_capped(map, "printer-uri-supported", 512),
             state: parse_printer_state(attr_u32(map, "printer-state")),
             accepting_jobs: attr_bool(map, "printer-is-accepting-jobs").unwrap_or(true),
             marker_level_pct,
@@ -89,12 +96,12 @@ pub(super) fn extract_jobs(resp: &IppResponse) -> Vec<CupsJobInfo> {
         let Some(id) = attr_u32(map, "job-id") else {
             continue;
         };
-        let uri = attr_str(map, "job-printer-uri");
-        let printer_name = uri.rsplit('/').next().unwrap_or("").to_string();
+        let uri = attr_str_capped(map, "job-printer-uri", 512);
+        let printer_name = sanitize_single_line(uri.rsplit('/').next().unwrap_or(""), 128);
         out.push(CupsJobInfo {
             id,
             printer_name,
-            title: attr_str(map, "job-name"),
+            title: attr_str_capped(map, "job-name", 256),
             state: parse_job_state(attr_u32(map, "job-state")),
         });
     }

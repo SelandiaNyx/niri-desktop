@@ -17,6 +17,7 @@ mod launch_profiles;
 mod pcie;
 mod redact;
 mod report;
+mod sanitize_hw;
 mod usb;
 
 #[cfg(test)]

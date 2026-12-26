@@ -18,9 +18,10 @@ use crate::system_ops::{
 use super::hidpp_razer::{probe_peripheral_udev_rule_installed, probe_razer_hidraw_devices};
 use super::sysfs_power::{probe_sysfs_peripheral_batteries, scan_unreported_wireless_usb};
 use super::types::{
-    BLUEZ_MAIN_CONF_PATH, DBUS_PROBE_TIMEOUT, WirelessBatteryDevice, WirelessBatterySnapshot,
-    WirelessBatterySource, WirelessChargingState, deduplicate_battery_devices, extract_embedded_mac,
-    infer_bluez_device_kind, sort_battery_devices,
+    BLUEZ_MAIN_CONF_PATH, DBUS_PROBE_TIMEOUT, MAX_BATTERY_NAME_CHARS, WirelessBatteryDevice,
+    WirelessBatterySnapshot, WirelessBatterySource, WirelessChargingState,
+    deduplicate_battery_devices, extract_embedded_mac, infer_bluez_device_kind,
+    sanitize_battery_text, sort_battery_devices,
 };
 use super::upower_dbus::probe_upower_peripheral_batteries;
 
@@ -59,11 +60,11 @@ fn bluez_device_to_battery_device(dev: &BluetoothDeviceInfo) -> Option<WirelessB
     let mac_address = extract_embedded_mac(&dev.address)
         .or_else(|| extract_embedded_mac(&dev.object_path))
         .or_else(|| {
-            let trimmed = dev.address.trim();
-            if trimmed.is_empty() {
+            let cleaned = sanitize_battery_text(&dev.address, MAX_BATTERY_NAME_CHARS);
+            if cleaned.is_empty() {
                 None
             } else {
-                Some(trimmed.to_ascii_uppercase())
+                Some(cleaned.to_ascii_uppercase())
             }
         });
     let id_suffix = if dev.address.trim().is_empty() {
@@ -71,10 +72,16 @@ fn bluez_device_to_battery_device(dev: &BluetoothDeviceInfo) -> Option<WirelessB
     } else {
         dev.address.trim()
     };
+    let clean_name = sanitize_battery_text(&dev.name, MAX_BATTERY_NAME_CHARS);
+    let name = if clean_name.is_empty() {
+        "Bluetooth Device".to_string()
+    } else {
+        clean_name
+    };
 
     Some(WirelessBatteryDevice {
         id: format!("bluez:{id_suffix}"),
-        name: dev.name.clone(),
+        name,
         kind: infer_bluez_device_kind(&dev.icon, &dev.name),
         source: WirelessBatterySource::BluezBattery1,
         percent: Some(pct),

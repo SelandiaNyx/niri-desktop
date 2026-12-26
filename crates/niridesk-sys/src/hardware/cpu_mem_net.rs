@@ -8,8 +8,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use super::types::{
-    CpuTicks, DiskTelemetry, MemoryTelemetry, ThermalSensor, read_i64_sysfs, read_trimmed_sysfs,
-    read_u64_sysfs,
+    CpuTicks, DiskTelemetry, MemoryTelemetry, ThermalSensor, millidegrees_to_celsius,
+    read_i64_sysfs, read_trimmed_sysfs, read_u64_sysfs, sanitize_display_name,
 };
 
 pub(super) fn read_proc_stat_ticks() -> io::Result<(CpuTicks, Vec<CpuTicks>)> {
@@ -40,8 +40,12 @@ fn parse_cpu_stat_fields(fields: &str) -> CpuTicks {
         .filter_map(|v| v.parse::<u64>().ok())
         .collect();
     // user, nice, system, idle, iowait, irq, softirq, steal
-    let total: u64 = nums.iter().take(8).sum();
-    let idle = nums.get(3).copied().unwrap_or(0) + nums.get(4).copied().unwrap_or(0);
+    let total: u64 = nums.iter().take(8).copied().fold(0_u64, u64::saturating_add);
+    let idle = nums
+        .get(3)
+        .copied()
+        .unwrap_or(0)
+        .saturating_add(nums.get(4).copied().unwrap_or(0));
     CpuTicks {
         active: total.saturating_sub(idle),
         total,
@@ -81,17 +85,17 @@ pub(super) fn discover_cpu_freq_paths() -> Vec<PathBuf> {
 }
 
 pub(super) fn sample_average_cpu_freq_from_paths(paths: &[PathBuf]) -> Option<u32> {
-    let mut sum_khz = 0_u64;
-    let mut count = 0_u64;
+    let mut sum_khz = 0_u128;
+    let mut count = 0_u128;
     for path in paths {
         if let Some(khz) = read_u64_sysfs(path) {
-            sum_khz += khz;
-            count += 1;
+            sum_khz = sum_khz.saturating_add(khz as u128);
+            count = count.saturating_add(1);
         }
     }
     sum_khz
         .checked_div(count)
-        .map(|avg_khz| (avg_khz / 1000) as u32)
+        .map(|avg_khz| u32::try_from(avg_khz / 1000).unwrap_or(u32::MAX))
 }
 
 pub(super) fn discover_cpu_package_temp_path() -> Option<PathBuf> {
@@ -125,7 +129,7 @@ pub(super) fn sample_cpu_package_temp_c() -> Option<f32> {
     discover_cpu_package_temp_path()
         .as_deref()
         .and_then(read_i64_sysfs)
-        .map(|mc| mc as f32 / 1000.0)
+        .and_then(millidegrees_to_celsius)
 }
 
 /// Parse `/proc/meminfo` text safely with saturated byte conversions and zero-division guards.
@@ -210,7 +214,9 @@ pub fn sample_disk_statvfs(mount_point: impl AsRef<Path>) -> io::Result<DiskTele
         stat.f_bsize as u64
     };
     let total_bytes = (stat.f_blocks as u64).saturating_mul(frsize);
-    let available_bytes = (stat.f_bavail as u64).saturating_mul(frsize);
+    let available_bytes = (stat.f_bavail as u64)
+        .saturating_mul(frsize)
+        .min(total_bytes);
     let free_all_bytes = (stat.f_bfree as u64).saturating_mul(frsize);
     let used_bytes = total_bytes.saturating_sub(free_all_bytes);
     let usage_percent = if total_bytes > 0 {
@@ -260,19 +266,25 @@ fn sample_hwmon_thermals_matching(subsystems: &[&str]) -> Vec<ThermalSensor> {
         if !subsystems.contains(&name.as_str()) {
             continue;
         }
-        if let Some(mc) = read_i64_sysfs(&dir.join("temp1_input")) {
-            let hwmon_id = entry.file_name().to_string_lossy().into_owned();
+        if let Some(temp_c) =
+            read_i64_sysfs(&dir.join("temp1_input")).and_then(millidegrees_to_celsius)
+        {
+            let hwmon_id = sanitize_display_name(&entry.file_name().to_string_lossy());
             let sub_label = read_trimmed_sysfs(&dir.join("temp1_label"))
+                .map(|s| sanitize_display_name(&s))
+                .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| hwmon_id.clone());
-            let device_model = read_trimmed_sysfs(&dir.join("device/model"));
+            let device_model = read_trimmed_sysfs(&dir.join("device/model"))
+                .map(|s| sanitize_display_name(&s))
+                .filter(|s| !s.is_empty());
             let label = match device_model {
-                Some(model) if !model.is_empty() => format!("{model} ({sub_label})"),
-                _ => format!("{name}:{hwmon_id} ({sub_label})"),
+                Some(model) => format!("{model} ({sub_label})"),
+                None => format!("{name}:{hwmon_id} ({sub_label})"),
             };
             out.push(ThermalSensor {
                 subsystem: name,
                 label,
-                temp_c: mc as f32 / 1000.0,
+                temp_c,
             });
         }
     }

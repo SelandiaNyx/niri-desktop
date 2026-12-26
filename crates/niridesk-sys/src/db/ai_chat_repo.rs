@@ -6,7 +6,21 @@ use std::collections::HashMap;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use super::{MAX_COLOR_SWATCHES, StateStore, StoreError};
+use super::{
+    MAX_COLOR_SWATCHES, StateStore, StoreError, has_control_or_bidi, invalid_input,
+    sanitize_multiline_text, sanitize_single_line_text,
+};
+
+const MAX_DESKTOP_ID_BYTES: usize = 512;
+const MAX_FRECENCY_ROWS: i64 = 4_096;
+const MAX_AI_ID_BYTES: usize = 128;
+const MAX_AI_PROFILE_ID_CHARS: usize = 128;
+const MAX_AI_TITLE_CHARS: usize = 256;
+const MAX_AI_MODEL_CHARS: usize = 128;
+const MAX_AI_SYSTEM_PROMPT_CHARS: usize = 16_384;
+const MAX_AI_CONV_LIST_LIMIT: usize = 1_000;
+const MAX_AI_MESSAGE_BYTES: usize = 512 * 1024;
+const MAX_AI_MESSAGES_FETCH: i64 = 10_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct AppFrecency {
@@ -68,11 +82,21 @@ impl AppFrecency {
 impl StateStore {
     /// Increment launch counter and update last-launched timestamp for `desktop_id`.
     pub fn record_app_launch(&self, desktop_id: &str, now_ms: i64) -> Result<(), StoreError> {
+        if desktop_id.is_empty()
+            || desktop_id.len() > MAX_DESKTOP_ID_BYTES
+            || has_control_or_bidi(desktop_id)
+        {
+            return Err(invalid_input("invalid desktop_id"));
+        }
         self.conn.execute(
             "INSERT INTO app_frecency (desktop_id, launch_count, last_launched_ms)
              VALUES (?1, 1, ?2)
              ON CONFLICT(desktop_id) DO UPDATE SET
-                 launch_count = app_frecency.launch_count + 1,
+                 launch_count = CASE
+                     WHEN app_frecency.launch_count < 9007199254740991
+                     THEN app_frecency.launch_count + 1
+                     ELSE app_frecency.launch_count
+                 END,
                  last_launched_ms = excluded.last_launched_ms",
             params![desktop_id, now_ms],
         )?;
@@ -82,10 +106,13 @@ impl StateStore {
     /// Load the full `desktop_id -> AppFrecency` map for Omni-Ray launcher ranking.
     pub fn app_frecencies(&self) -> Result<HashMap<String, AppFrecency>, StoreError> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT desktop_id, launch_count, last_launched_ms FROM app_frecency",
+            "SELECT desktop_id, launch_count, last_launched_ms
+             FROM app_frecency
+             ORDER BY last_launched_ms DESC
+             LIMIT ?1",
         )?;
         let mut map = HashMap::new();
-        let mut rows = stmt.query([])?;
+        let mut rows = stmt.query(params![MAX_FRECENCY_ROWS])?;
         while let Some(row) = rows.next()? {
             let id: String = row.get(0)?;
             let count: i64 = row.get(1)?;
@@ -107,6 +134,14 @@ impl StateStore {
 
     /// Create or update an AI conversation metadata row.
     pub fn upsert_ai_conversation(&self, conv: &AiConversationRow) -> Result<(), StoreError> {
+        if conv.id.is_empty() || conv.id.len() > MAX_AI_ID_BYTES || has_control_or_bidi(&conv.id) {
+            return Err(invalid_input("invalid AI conversation id"));
+        }
+        let profile_id = sanitize_single_line_text(&conv.profile_id, MAX_AI_PROFILE_ID_CHARS);
+        let title = sanitize_single_line_text(&conv.title, MAX_AI_TITLE_CHARS);
+        let model = sanitize_single_line_text(&conv.model, MAX_AI_MODEL_CHARS);
+        let system_prompt =
+            sanitize_multiline_text(&conv.system_prompt, MAX_AI_SYSTEM_PROMPT_CHARS);
         self.conn.execute(
             "INSERT INTO ai_conversations
                  (id, profile_id, title, model, system_prompt, created_at_ms, updated_at_ms)
@@ -119,10 +154,10 @@ impl StateStore {
                  updated_at_ms = excluded.updated_at_ms",
             params![
                 conv.id,
-                conv.profile_id,
-                conv.title,
-                conv.model,
-                conv.system_prompt,
+                profile_id,
+                title,
+                model,
+                system_prompt,
                 conv.created_at_ms,
                 conv.updated_at_ms,
             ],
@@ -163,6 +198,10 @@ impl StateStore {
         profile_filter: Option<&str>,
         limit: usize,
     ) -> Result<Vec<AiConversationRow>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let bounded_limit = i64::try_from(limit.min(MAX_AI_CONV_LIST_LIMIT)).unwrap_or(i64::MAX);
         let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<AiConversationRow> {
             Ok(AiConversationRow {
                 id: row.get(0)?,
@@ -183,7 +222,7 @@ impl StateStore {
                  ORDER BY updated_at_ms DESC, created_at_ms DESC
                  LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![pid, limit as i64], map_row)?;
+            let rows = stmt.query_map(params![pid, bounded_limit], map_row)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::from)
         } else {
             let mut stmt = self.conn.prepare_cached(
@@ -192,7 +231,7 @@ impl StateStore {
                  ORDER BY updated_at_ms DESC, created_at_ms DESC
                  LIMIT ?1",
             )?;
-            let rows = stmt.query_map(params![limit as i64], map_row)?;
+            let rows = stmt.query_map(params![bounded_limit], map_row)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::from)
         }
     }
@@ -215,6 +254,18 @@ impl StateStore {
         content: &str,
         now_ms: i64,
     ) -> Result<i64, StoreError> {
+        if conversation_id.is_empty()
+            || conversation_id.len() > MAX_AI_ID_BYTES
+            || has_control_or_bidi(conversation_id)
+        {
+            return Err(invalid_input("invalid AI conversation id"));
+        }
+        if !matches!(role, "system" | "user" | "assistant") {
+            return Err(invalid_input("invalid AI message role"));
+        }
+        if content.len() > MAX_AI_MESSAGE_BYTES {
+            return Err(invalid_input("AI message exceeds 512 KiB limit"));
+        }
         let tx = self.begin_immediate()?;
         self.conn.execute(
             "INSERT INTO ai_messages (conversation_id, role, content, created_at_ms)
@@ -230,15 +281,16 @@ impl StateStore {
         Ok(msg_id)
     }
 
-    /// Fetch all messages in `conversation_id` in chronological order.
+    /// Fetch messages in `conversation_id` in chronological order (bounded to prevent OOM).
     pub fn list_ai_messages(&self, conversation_id: &str) -> Result<Vec<AiMessageRow>, StoreError> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT id, conversation_id, role, content, created_at_ms
              FROM ai_messages
              WHERE conversation_id = ?1
-             ORDER BY id ASC",
+             ORDER BY id ASC
+             LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![conversation_id], |row| {
+        let rows = stmt.query_map(params![conversation_id, MAX_AI_MESSAGES_FETCH], |row| {
             Ok(AiMessageRow {
                 id: row.get(0)?,
                 conversation_id: row.get(1)?,
@@ -280,11 +332,12 @@ impl StateStore {
             format!("#{r:02X}{g:02X}{b:02X}{a:02X}")
         };
         let tx = self.begin_immediate()?;
-        let next_seq: i64 = self.conn.query_row(
-            "SELECT COALESCE(MAX(seq), 0) + 1 FROM color_swatches",
+        let max_seq: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM color_swatches",
             [],
             |row| row.get(0),
         )?;
+        let next_seq = max_seq.saturating_add(1);
         self.conn.execute(
             "INSERT INTO color_swatches (hex, r, g, b, a, picked_at_ms, seq)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -309,7 +362,7 @@ impl StateStore {
         let total: i64 =
             self.conn
                 .query_row("SELECT COUNT(*) FROM color_swatches", [], |row| row.get(0))?;
-        let excess = total - (MAX_COLOR_SWATCHES as i64);
+        let excess = total.saturating_sub(MAX_COLOR_SWATCHES as i64);
         if excess > 0 {
             self.conn.execute(
                 "DELETE FROM color_swatches

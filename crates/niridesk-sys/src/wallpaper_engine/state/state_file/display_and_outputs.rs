@@ -35,6 +35,10 @@ impl WallpaperStateFile {
     /// onto global `self.display`.
     pub fn effective_display_for(&self, canonical_key: Option<&str>) -> WallpaperDisplayPrefs {
         let mut out = self.display.clone();
+        out.align_x = out.clamped_align_x();
+        out.align_y = out.clamped_align_y();
+        out.zoom = out.clamped_zoom();
+        out.duration = out.clamped_duration();
         let Some(key) = canonical_key.map(str::trim).filter(|s| !s.is_empty()) else {
             return out;
         };

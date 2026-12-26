@@ -1,20 +1,28 @@
 //! Pure-Rust Async SSE & NDJSON Token Streamer with Cancellation (`ai::streaming`).
 //!
-//! - **What this file owns**: `AiStreamEvent`, `AiCancelHandle`, OpenAI SSE / Ollama NDJSON
-//!   line parsers, endpoint URL resolution, and bounded `reqwest` + `rustls` streaming task.
-//! - **Safety boundaries**: Caps single SSE line size at `1 MiB`, total response at `16 MiB`,
-//!   error body at `8 KiB`, and redacts secrets from every surfaced error message.
+//! - **What this file owns**: `AiStreamEvent`, `AiCancelHandle`, endpoint URL resolution, and
+//!   bounded `reqwest` + `rustls` streaming task with immediate cancel/drop abort.
+//! - **Safety boundaries**: Caps single SSE line at `1 MiB`, emitted content + reasoning text at
+//!   `16 MiB`, raw stream bytes at `32 MiB`, error body at `8 KiB`, validates redirects + DNS via
+//!   `build_ai_http_client`, and strips Bidi/control chars + secrets from every error message.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::sync::{mpsc, watch};
 
 use super::config::{AiChatMessage, AiConnectionSettings, AiError};
-use super::security::{redact_ai_secrets, validate_and_classify_endpoint};
+use super::sanitize::{is_bidi_format_char, sanitize_ai_error_text};
+use super::security::{build_ai_http_client, validate_and_classify_endpoint};
+use super::sse_parse::{ParsedStreamChunk, parse_sse_or_ndjson_events};
+
+const MAX_MODEL_NAME_CHARS: usize = 256;
+const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
+const MAX_RESPONSE_TEXT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_RAW_STREAM_BYTES: usize = 32 * 1024 * 1024;
+const MAX_ERROR_BODY_BYTES: usize = 8192;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AiStreamEvent {
@@ -24,7 +32,7 @@ pub enum AiStreamEvent {
     ReasoningDelta(String),
     /// Stream completed cleanly with the concatenated assistant reply.
     Done { full_text: String },
-    /// Sanitized error message (any secret tokens redacted).
+    /// Sanitized error message (any secret tokens and Bidi/control chars stripped).
     Error(String),
 }
 
@@ -70,124 +78,13 @@ async fn wait_for_cancel(rx: &mut watch::Receiver<bool>) {
     std::future::pending::<()>().await;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ParsedStreamChunk {
-    Delta(String),
-    ReasoningDelta(String),
-    Done,
-    Error(String),
-    Ignore,
-}
-
-/// Parse a single line from an OpenAI-compatible SSE (`data: {...}`) or Ollama NDJSON stream.
-pub fn parse_sse_or_ndjson_line(raw_line: &str) -> ParsedStreamChunk {
-    let mut events = parse_sse_or_ndjson_events(raw_line);
-    if let Some(pos) = events
-        .iter()
-        .position(|ev| matches!(ev, ParsedStreamChunk::Delta(_)))
-    {
-        events.swap_remove(pos)
-    } else {
-        events
-            .into_iter()
-            .next()
-            .unwrap_or(ParsedStreamChunk::Ignore)
-    }
-}
-
-/// Parse a single SSE/NDJSON line into 0..=2 ordered events (emitting `ReasoningDelta` before
-/// `Delta` when both `reasoning_content` and `content` arrive in the same chunk).
-pub(super) fn parse_sse_or_ndjson_events(raw_line: &str) -> Vec<ParsedStreamChunk> {
-    let line = raw_line.trim();
-    if line.is_empty()
-        || line.starts_with(':')
-        || line.starts_with("event:")
-        || line.starts_with("id:")
-    {
-        return Vec::new();
-    }
-
-    let json_slice = if let Some(after_data) = line.strip_prefix("data:") {
-        let payload = after_data.trim();
-        if payload == "[DONE]" {
-            return vec![ParsedStreamChunk::Done];
-        }
-        payload
-    } else if line.starts_with('{') {
-        line
-    } else {
-        return Vec::new();
-    };
-
-    let Ok(val) = serde_json::from_str::<Value>(json_slice) else {
-        return Vec::new();
-    };
-
-    // 1. Provider error object `{"error": {"message": "..."}}` or `{"error": "..."}`
-    if let Some(err_val) = val.get("error") {
-        let msg = err_val
-            .get("message")
-            .and_then(Value::as_str)
-            .or_else(|| err_val.as_str())
-            .unwrap_or("upstream AI provider returned an error");
-        return vec![ParsedStreamChunk::Error(msg.to_string())];
-    }
-
-    let mut out = Vec::new();
-
-    // 2. OpenAI-compatible SSE `choices[0].delta.{reasoning_content, content}`
-    if let Some(choice0) = val
-        .get("choices")
-        .and_then(Value::as_array)
-        .and_then(|a| a.first())
-    {
-        if let Some(delta) = choice0.get("delta") {
-            if let Some(reasoning) = delta.get("reasoning_content").and_then(Value::as_str)
-                && !reasoning.is_empty()
-            {
-                out.push(ParsedStreamChunk::ReasoningDelta(reasoning.to_string()));
-            }
-            if let Some(content) = delta.get("content").and_then(Value::as_str)
-                && !content.is_empty()
-            {
-                out.push(ParsedStreamChunk::Delta(content.to_string()));
-            }
-        }
-        // Non-streaming fallback if upstream returned `choices[0].message.content`
-        if out.is_empty()
-            && let Some(content) = choice0
-                .get("message")
-                .and_then(|m| m.get("content"))
-                .and_then(Value::as_str)
-                && !content.is_empty()
-        {
-            out.push(ParsedStreamChunk::Delta(content.to_string()));
-        }
-        return out;
-    }
-
-    // 3. Native Ollama NDJSON `{"message":{"content":"..."},"done":false}`
-    if let Some(content) = val
-        .get("message")
-        .and_then(|m| m.get("content"))
-        .and_then(Value::as_str)
-        && !content.is_empty()
-    {
-        out.push(ParsedStreamChunk::Delta(content.to_string()));
-        return out;
-    }
-    if val.get("done").and_then(Value::as_bool) == Some(true) {
-        out.push(ParsedStreamChunk::Done);
-    }
-
-    out
-}
-
-fn resolve_chat_completions_url(settings: &AiConnectionSettings) -> Result<(String, bool), AiError> {
-    let (base, _is_loopback) = validate_and_classify_endpoint(&settings.endpoint)?;
+fn resolve_chat_completions_url(
+    settings: &AiConnectionSettings,
+) -> Result<(String, bool, bool), AiError> {
+    let (base, is_loopback) = validate_and_classify_endpoint(&settings.endpoint)?;
     // Determine whether to hit native Ollama `/api/chat` vs OpenAI `/chat/completions`:
-    // - If `provider == "ollama"` AND base does NOT end with `/v1`, use `<base>/api/chat` (native Ollama).
-    // - If base ends with `/v1` or `/openai` or `provider != "ollama"`, use `<base>/chat/completions`.
+    // - If `provider == "ollama"` AND base does NOT end with `/v1`, use `<base>/api/chat`.
+    // - Otherwise use `<base>/chat/completions`.
     let use_native_ollama = settings.provider == "ollama" && !base.ends_with("/v1");
     if use_native_ollama {
         let full = if base.ends_with("/api/chat") {
@@ -195,15 +92,100 @@ fn resolve_chat_completions_url(settings: &AiConnectionSettings) -> Result<(Stri
         } else {
             format!("{base}/api/chat")
         };
-        Ok((full, true))
+        Ok((full, is_loopback, true))
     } else {
         let full = if base.ends_with("/chat/completions") {
             base
         } else {
             format!("{base}/chat/completions")
         };
-        Ok((full, false))
+        Ok((full, is_loopback, false))
     }
+}
+
+enum LineOutcome {
+    Continue,
+    Done,
+    Stop,
+}
+
+async fn send_ev_cancellable(
+    tx: &mpsc::Sender<AiStreamEvent>,
+    cancel_rx: &mut watch::Receiver<bool>,
+    ev: AiStreamEvent,
+) -> bool {
+    tokio::select! {
+        biased;
+        _ = wait_for_cancel(cancel_rx) => false,
+        res = tx.send(ev) => res.is_ok(),
+    }
+}
+
+async fn dispatch_stream_line(
+    raw_line: &[u8],
+    tx: &mpsc::Sender<AiStreamEvent>,
+    cancel_rx: &mut watch::Receiver<bool>,
+    full_text: &mut String,
+    total_emitted_bytes: &mut usize,
+    api_key: Option<&str>,
+) -> LineOutcome {
+    let text_line = String::from_utf8_lossy(raw_line);
+    for parsed in parse_sse_or_ndjson_events(&text_line) {
+        match parsed {
+            ParsedStreamChunk::Delta(delta) => {
+                let next = total_emitted_bytes.saturating_add(delta.len());
+                if next > MAX_RESPONSE_TEXT_BYTES {
+                    let _ = send_ev_cancellable(
+                        tx,
+                        cancel_rx,
+                        AiStreamEvent::Error("AI response exceeded 16 MiB safety limit".into()),
+                    )
+                    .await;
+                    return LineOutcome::Stop;
+                }
+                *total_emitted_bytes = next;
+                full_text.push_str(&delta);
+                if !send_ev_cancellable(tx, cancel_rx, AiStreamEvent::Delta(delta)).await {
+                    return LineOutcome::Stop;
+                }
+            }
+            ParsedStreamChunk::ReasoningDelta(r_delta) => {
+                let next = total_emitted_bytes.saturating_add(r_delta.len());
+                if next > MAX_RESPONSE_TEXT_BYTES {
+                    let _ = send_ev_cancellable(
+                        tx,
+                        cancel_rx,
+                        AiStreamEvent::Error("AI response exceeded 16 MiB safety limit".into()),
+                    )
+                    .await;
+                    return LineOutcome::Stop;
+                }
+                *total_emitted_bytes = next;
+                if !send_ev_cancellable(tx, cancel_rx, AiStreamEvent::ReasoningDelta(r_delta)).await
+                {
+                    return LineOutcome::Stop;
+                }
+            }
+            ParsedStreamChunk::Done => {
+                let _ = send_ev_cancellable(
+                    tx,
+                    cancel_rx,
+                    AiStreamEvent::Done {
+                        full_text: full_text.clone(),
+                    },
+                )
+                .await;
+                return LineOutcome::Done;
+            }
+            ParsedStreamChunk::Error(err_msg) => {
+                let clean = sanitize_ai_error_text(&err_msg, api_key);
+                let _ = send_ev_cancellable(tx, cancel_rx, AiStreamEvent::Error(clean)).await;
+                return LineOutcome::Stop;
+            }
+            ParsedStreamChunk::Ignore => {}
+        }
+    }
+    LineOutcome::Continue
 }
 
 /// Stream a multi-turn chat completion asynchronously using pure-Rust `reqwest` + `rustls`
@@ -213,8 +195,15 @@ pub fn stream_chat_completion(
     messages: Vec<AiChatMessage>,
 ) -> Result<(mpsc::Receiver<AiStreamEvent>, AiCancelHandle), AiError> {
     let model = settings.model.trim();
-    if model.is_empty() || model.chars().any(char::is_control) {
-        return Err(AiError::InvalidConfig("model name must not be empty".into()));
+    if model.is_empty()
+        || model.chars().count() > MAX_MODEL_NAME_CHARS
+        || model
+            .chars()
+            .any(|c| c.is_control() || is_bidi_format_char(c))
+    {
+        return Err(AiError::InvalidConfig(
+            "model name is empty, too long, or contains control/Bidi characters".into(),
+        ));
     }
     if messages.is_empty() {
         return Err(AiError::InvalidConfig(
@@ -222,7 +211,8 @@ pub fn stream_chat_completion(
         ));
     }
 
-    let (target_url, _is_ollama_native) = resolve_chat_completions_url(settings)?;
+    let (target_url, is_loopback, _is_ollama_native) = resolve_chat_completions_url(settings)?;
+    let require_https = target_url.starts_with("https://");
     let api_key = settings.resolve_api_key()?;
     let request_json = serde_json::to_string(&json!({
         "model": model,
@@ -241,22 +231,19 @@ pub fn stream_chat_completion(
         if task_cancel.is_cancelled() {
             return;
         }
-        let parsed_url = match crate::http_client::validate_http_url_scheme(&target_url, false) {
-            Ok(u) => u,
-            Err(err) => {
-                let clean = redact_ai_secrets(&err, api_key.as_deref());
-                let _ = tx.send(AiStreamEvent::Error(clean)).await;
-                return;
-            }
-        };
-        let client = match crate::http_client::build_http_client(
-            false,
-            Duration::from_secs(15),
-            Some(Duration::from_secs(120)),
-        ) {
+        let parsed_url =
+            match crate::http_client::validate_http_url_scheme(&target_url, require_https) {
+                Ok(u) => u,
+                Err(err) => {
+                    let clean = sanitize_ai_error_text(&err, api_key.as_deref());
+                    let _ = tx.send(AiStreamEvent::Error(clean)).await;
+                    return;
+                }
+            };
+        let client = match build_ai_http_client(require_https, is_loopback) {
             Ok(c) => c,
             Err(err) => {
-                let clean = redact_ai_secrets(&err.to_string(), api_key.as_deref());
+                let clean = sanitize_ai_error_text(&err.to_string(), api_key.as_deref());
                 let _ = tx.send(AiStreamEvent::Error(clean)).await;
                 return;
             }
@@ -275,11 +262,12 @@ pub fn stream_chat_completion(
         let resp = match tokio::select! {
             biased;
             _ = wait_for_cancel(&mut cancel_rx) => return,
+            _ = tx.closed() => return,
             res = req.send() => res,
         } {
             Ok(r) => r,
             Err(err) => {
-                let clean = redact_ai_secrets(&err.to_string(), api_key.as_deref());
+                let clean = sanitize_ai_error_text(&err.to_string(), api_key.as_deref());
                 let _ = tx.send(AiStreamEvent::Error(clean)).await;
                 return;
             }
@@ -292,12 +280,13 @@ pub fn stream_chat_completion(
             while let Some(chunk_res) = tokio::select! {
                 biased;
                 _ = wait_for_cancel(&mut cancel_rx) => return,
+                _ = tx.closed() => return,
                 item = err_stream.next() => item,
             } {
                 if let Ok(c) = chunk_res {
-                    let take = (8192_usize).saturating_sub(err_buf.len()).min(c.len());
+                    let take = MAX_ERROR_BODY_BYTES.saturating_sub(err_buf.len()).min(c.len());
                     err_buf.extend_from_slice(&c[..take]);
-                    if err_buf.len() >= 8192 {
+                    if err_buf.len() >= MAX_ERROR_BODY_BYTES {
                         break;
                     }
                 } else {
@@ -310,34 +299,48 @@ pub fn stream_chat_completion(
             } else {
                 format!("HTTP {status_code}: {}", body_txt.trim())
             };
-            let clean = redact_ai_secrets(&raw_msg, api_key.as_deref());
+            let clean = sanitize_ai_error_text(&raw_msg, api_key.as_deref());
             let _ = tx.send(AiStreamEvent::Error(clean)).await;
             return;
         }
 
-        const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
-        const MAX_RESPONSE_TEXT_BYTES: usize = 16 * 1024 * 1024;
-
         let mut byte_stream = resp.bytes_stream();
         let mut pending_buf: Vec<u8> = Vec::with_capacity(1024);
         let mut full_text = String::new();
+        let mut total_emitted_bytes = 0usize;
+        let mut total_raw_bytes = 0usize;
         let mut done_emitted = false;
 
         'outer: while let Some(chunk_res) = tokio::select! {
             biased;
             _ = wait_for_cancel(&mut cancel_rx) => return,
+            _ = tx.closed() => return,
             item = byte_stream.next() => item,
         } {
             let chunk = match chunk_res {
                 Ok(c) => c,
                 Err(err) => {
-                    let clean = redact_ai_secrets(&err.to_string(), api_key.as_deref());
+                    let clean = sanitize_ai_error_text(&err.to_string(), api_key.as_deref());
                     let _ = tx.send(AiStreamEvent::Error(clean)).await;
                     return;
                 }
             };
-            pending_buf.extend_from_slice(&chunk);
-            if pending_buf.len() > MAX_SSE_LINE_BYTES && !pending_buf.contains(&b'\n') {
+            let next_raw = total_raw_bytes.saturating_add(chunk.len());
+            if next_raw > MAX_RAW_STREAM_BYTES {
+                let _ = tx
+                    .send(AiStreamEvent::Error(
+                        "AI raw stream exceeded 32 MiB safety limit".into(),
+                    ))
+                    .await;
+                return;
+            }
+            total_raw_bytes = next_raw;
+
+            let incoming_before_nl = chunk
+                .iter()
+                .position(|&b| b == b'\n')
+                .unwrap_or(chunk.len());
+            if pending_buf.len().saturating_add(incoming_before_nl) > MAX_SSE_LINE_BYTES {
                 let _ = tx
                     .send(AiStreamEvent::Error(
                         "AI stream line exceeded 1 MiB safety limit".into(),
@@ -345,6 +348,7 @@ pub fn stream_chat_completion(
                     .await;
                 return;
             }
+            pending_buf.extend_from_slice(&chunk);
 
             while let Some(nl_pos) = pending_buf.iter().position(|&b| b == b'\n') {
                 let raw_line: Vec<u8> = pending_buf.drain(..=nl_pos).collect();
@@ -356,56 +360,31 @@ pub fn stream_chat_completion(
                         .await;
                     return;
                 }
-                let text_line = String::from_utf8_lossy(&raw_line);
-                for parsed in parse_sse_or_ndjson_events(&text_line) {
-                    match parsed {
-                        ParsedStreamChunk::Delta(delta) => {
-                            if full_text.len().saturating_add(delta.len()) > MAX_RESPONSE_TEXT_BYTES
-                            {
-                                let _ = tx
-                                    .send(AiStreamEvent::Error(
-                                        "AI response exceeded 16 MiB safety limit".into(),
-                                    ))
-                                    .await;
-                                return;
-                            }
-                            full_text.push_str(&delta);
-                            let send_ok = tokio::select! {
-                                biased;
-                                _ = wait_for_cancel(&mut cancel_rx) => return,
-                                res = tx.send(AiStreamEvent::Delta(delta)) => res.is_ok(),
-                            };
-                            if !send_ok {
-                                return;
-                            }
-                        }
-                        ParsedStreamChunk::ReasoningDelta(r_delta) => {
-                            let send_ok = tokio::select! {
-                                biased;
-                                _ = wait_for_cancel(&mut cancel_rx) => return,
-                                res = tx.send(AiStreamEvent::ReasoningDelta(r_delta)) => res.is_ok(),
-                            };
-                            if !send_ok {
-                                return;
-                            }
-                        }
-                        ParsedStreamChunk::Done => {
-                            done_emitted = true;
-                            let _ = tx
-                                .send(AiStreamEvent::Done {
-                                    full_text: full_text.clone(),
-                                })
-                                .await;
-                            break 'outer;
-                        }
-                        ParsedStreamChunk::Error(err_msg) => {
-                            let clean = redact_ai_secrets(&err_msg, api_key.as_deref());
-                            let _ = tx.send(AiStreamEvent::Error(clean)).await;
-                            return;
-                        }
-                        ParsedStreamChunk::Ignore => {}
+                match dispatch_stream_line(
+                    &raw_line,
+                    &tx,
+                    &mut cancel_rx,
+                    &mut full_text,
+                    &mut total_emitted_bytes,
+                    api_key.as_deref(),
+                )
+                .await
+                {
+                    LineOutcome::Continue => {}
+                    LineOutcome::Done => {
+                        done_emitted = true;
+                        break 'outer;
                     }
+                    LineOutcome::Stop => return,
                 }
+            }
+            if pending_buf.len() > MAX_SSE_LINE_BYTES {
+                let _ = tx
+                    .send(AiStreamEvent::Error(
+                        "AI stream line exceeded 1 MiB safety limit".into(),
+                    ))
+                    .await;
+                return;
             }
         }
 
@@ -413,36 +392,23 @@ pub fn stream_chat_completion(
             return;
         }
         if !done_emitted && !pending_buf.is_empty() {
-            let text_line = String::from_utf8_lossy(&pending_buf);
-            for parsed in parse_sse_or_ndjson_events(&text_line) {
-                match parsed {
-                    ParsedStreamChunk::Delta(delta) => {
-                        full_text.push_str(&delta);
-                        let _ = tx.send(AiStreamEvent::Delta(delta)).await;
-                    }
-                    ParsedStreamChunk::ReasoningDelta(r_delta) => {
-                        let _ = tx.send(AiStreamEvent::ReasoningDelta(r_delta)).await;
-                    }
-                    ParsedStreamChunk::Done => {
-                        done_emitted = true;
-                        let _ = tx
-                            .send(AiStreamEvent::Done {
-                                full_text: full_text.clone(),
-                            })
-                            .await;
-                        break;
-                    }
-                    ParsedStreamChunk::Error(err_msg) => {
-                        let clean = redact_ai_secrets(&err_msg, api_key.as_deref());
-                        let _ = tx.send(AiStreamEvent::Error(clean)).await;
-                        return;
-                    }
-                    ParsedStreamChunk::Ignore => {}
-                }
+            match dispatch_stream_line(
+                &pending_buf,
+                &tx,
+                &mut cancel_rx,
+                &mut full_text,
+                &mut total_emitted_bytes,
+                api_key.as_deref(),
+            )
+            .await
+            {
+                LineOutcome::Continue => {}
+                LineOutcome::Done => done_emitted = true,
+                LineOutcome::Stop => return,
             }
         }
         if !done_emitted {
-            let _ = tx.send(AiStreamEvent::Done { full_text }).await;
+            let _ = send_ev_cancellable(&tx, &mut cancel_rx, AiStreamEvent::Done { full_text }).await;
         }
     });
 

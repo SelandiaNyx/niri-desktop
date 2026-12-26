@@ -31,6 +31,8 @@ pub(super) use nvidia_smi::query_nvidia_smi_fallback;
 pub(super) use nvidia_smi::parse_nvidia_smi_csv_line;
 #[allow(unused_imports)]
 pub(super) use nvidia_smi::NvidiaSmiSample;
+#[cfg(test)]
+pub(super) use xe_ioctl::parse_xe_mem_regions;
 #[allow(unused_imports)]
 pub(super) use xe_ioctl::{DrmXeDeviceQuery, DrmXeMemRegion};
 pub use xe_ioctl::{

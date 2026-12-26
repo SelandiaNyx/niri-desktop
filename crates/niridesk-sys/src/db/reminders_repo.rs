@@ -7,7 +7,72 @@ use std::collections::HashMap;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use super::{StateStore, StoreError};
+use super::{StateStore, StoreError, invalid_input, sanitize_single_line_text};
+
+const MAX_REMINDER_TITLE_CHARS: usize = 120;
+
+fn is_leap_year(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: i32, month: u8) -> u8 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+/// Strictly validate `YYYY-MM-DD` using ASCII digits only and calendar day bounds.
+fn parse_strict_date_ymd(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    let b = t.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    if !b
+        .iter()
+        .enumerate()
+        .all(|(i, &ch)| i == 4 || i == 7 || ch.is_ascii_digit())
+    {
+        return None;
+    }
+    let year: i32 = t[0..4].parse().ok()?;
+    let month: u8 = t[5..7].parse().ok()?;
+    let day: u8 = t[8..10].parse().ok()?;
+    if !(1..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return None;
+    }
+    if day < 1 || day > days_in_month(year, month) {
+        return None;
+    }
+    Some(format!("{year:04}-{month:02}-{day:02}"))
+}
+
+/// Strictly validate `HH:MM` (24-hour) using ASCII digits only (rejecting `"+5:+0"`).
+fn parse_strict_time_hhmm(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    let b = t.as_bytes();
+    if b.len() != 5 || b[2] != b':' {
+        return None;
+    }
+    if !b
+        .iter()
+        .enumerate()
+        .all(|(i, &ch)| i == 2 || ch.is_ascii_digit())
+    {
+        return None;
+    }
+    let hh: u8 = t[0..2].parse().ok()?;
+    let mm: u8 = t[3..5].parse().ok()?;
+    if hh < 24 && mm < 60 {
+        Some(format!("{hh:02}:{mm:02}"))
+    } else {
+        None
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CalendarReminderRow {
@@ -31,33 +96,17 @@ impl StateStore {
         title: &str,
         now_ms: i64,
     ) -> Result<i64, StoreError> {
-        let clean_title: String = title
-            .trim()
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(120)
-            .collect();
+        let clean_date = parse_strict_date_ymd(date_ymd)
+            .ok_or_else(|| invalid_input("reminder date must be valid YYYY-MM-DD"))?;
+        let clean_title = sanitize_single_line_text(title, MAX_REMINDER_TITLE_CHARS);
         if clean_title.is_empty() {
-            return Err(StoreError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "reminder title cannot be empty",
-            )));
+            return Err(invalid_input("reminder title cannot be empty"));
         }
-        let clean_time = time_hhmm.and_then(|raw| {
-            let t = raw.trim();
-            if t.len() == 5 && t.as_bytes()[2] == b':' {
-                let hh: u8 = t[0..2].parse().ok()?;
-                let mm: u8 = t[3..5].parse().ok()?;
-                if hh < 24 && mm < 60 {
-                    return Some(format!("{hh:02}:{mm:02}"));
-                }
-            }
-            None
-        });
+        let clean_time = time_hhmm.and_then(parse_strict_time_hhmm);
         self.conn.execute(
             "INSERT INTO calendar_reminders (date_ymd, time_hhmm, title, done, notified, created_at_ms)
              VALUES (?1, ?2, ?3, 0, 0, ?4)",
-            params![date_ymd.trim(), clean_time, clean_title, now_ms],
+            params![clean_date, clean_time, clean_title, now_ms],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
@@ -67,13 +116,16 @@ impl StateStore {
         &self,
         date_ymd: &str,
     ) -> Result<Vec<CalendarReminderRow>, StoreError> {
+        let Some(clean_date) = parse_strict_date_ymd(date_ymd) else {
+            return Ok(Vec::new());
+        };
         let mut stmt = self.conn.prepare_cached(
             "SELECT id, date_ymd, time_hhmm, title, done, notified, created_at_ms
              FROM calendar_reminders
              WHERE date_ymd = ?1
              ORDER BY done ASC, COALESCE(time_hhmm, '99:99') ASC, id ASC",
         )?;
-        let rows = stmt.query_map(params![date_ymd.trim()], |row| {
+        let rows = stmt.query_map(params![clean_date], |row| {
             Ok(CalendarReminderRow {
                 id: row.get(0)?,
                 date_ymd: row.get(1)?,
@@ -93,6 +145,9 @@ impl StateStore {
         year: i32,
         month: i32,
     ) -> Result<HashMap<u8, (usize, usize)>, StoreError> {
+        if !(1..=9999).contains(&year) || !(1..=12).contains(&month) {
+            return Ok(HashMap::new());
+        }
         let prefix = format!("{year:04}-{month:02}-%");
         let mut stmt = self.conn.prepare_cached(
             "SELECT date_ymd,
@@ -109,8 +164,8 @@ impl StateStore {
             if let Some(day_str) = ymd.rsplit('-').next()
                 && let Ok(day) = day_str.parse::<u8>()
             {
-                let pending = row.get::<_, i64>(1)?.max(0) as usize;
-                let total = row.get::<_, i64>(2)?.max(0) as usize;
+                let pending = usize::try_from(row.get::<_, i64>(1)?.max(0)).unwrap_or(0);
+                let total = usize::try_from(row.get::<_, i64>(2)?.max(0)).unwrap_or(0);
                 map.insert(day, (pending, total));
             }
         }
@@ -153,6 +208,10 @@ impl StateStore {
         today_ymd: &str,
         now_hhmm: &str,
     ) -> Result<Vec<CalendarReminderRow>, StoreError> {
+        let clean_date = parse_strict_date_ymd(today_ymd)
+            .ok_or_else(|| invalid_input("today_ymd must be valid YYYY-MM-DD"))?;
+        let clean_time = parse_strict_time_hhmm(now_hhmm)
+            .ok_or_else(|| invalid_input("now_hhmm must be valid HH:MM"))?;
         let tx = self.begin_immediate()?;
         let due: Vec<CalendarReminderRow> = {
             let mut stmt = self.conn.prepare_cached(
@@ -167,7 +226,7 @@ impl StateStore {
                    )
                  ORDER BY COALESCE(time_hhmm, '09:00') ASC, id ASC",
             )?;
-            let rows = stmt.query_map(params![today_ymd, now_hhmm], |row| {
+            let rows = stmt.query_map(params![clean_date, clean_time], |row| {
                 Ok(CalendarReminderRow {
                     id: row.get(0)?,
                     date_ymd: row.get(1)?,

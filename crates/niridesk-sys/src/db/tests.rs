@@ -4,7 +4,6 @@ use super::*;
 use super::clipboard_repo::*;
 use super::hash_and_media::*;
 use super::notifications_repo::*;
-use super::schema_migrations::*;
 use rusqlite::params;
 use std::path::PathBuf;
 
@@ -48,14 +47,16 @@ use std::path::PathBuf;
 
     #[test]
     fn sqlite_wal_dedup_ring_prune_and_notifications_work_cleanly() {
-        let path = std::env::temp_dir().join(format!(
-            "niridesk-sqlite-test-{}-{}.db",
+        let dir = std::env::temp_dir().join(format!(
+            "niridesk-sqlite-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shell.db");
         let mut store = StateStore::open_wal(&path).expect("open WAL db");
         let version = store.sqlite_version().expect("sqlite_version");
         assert!(version.starts_with("3."), "unexpected sqlite version {version}");
@@ -145,11 +146,7 @@ use std::path::PathBuf;
         drop(store_b);
 
         drop(store);
-        let _ = std::fs::remove_dir_all(clipboard_blob_dir_for_db(&path));
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
-        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
-        let _ = std::fs::remove_file(format!("{}.pre-phase0.bak", path.display()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -597,8 +594,12 @@ use std::path::PathBuf;
     #[test]
     fn read_external_blob_rejects_symlink_targets() {
         let dir = std::env::temp_dir().join(format!(
-            "niridesk-db-blob-sym-test-{}",
-            std::process::id()
+            "niridesk-db-blob-sym-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -609,10 +610,175 @@ use std::path::PathBuf;
 
         let real = dir.join("secret.bin");
         std::fs::write(&real, b"outside-secret").unwrap();
-        let blob_name = format!("{}.bin", "a".repeat(64));
-        std::os::unix::fs::symlink(&real, blob_dir.join(&blob_name)).unwrap();
+        // Invalid extension is ignored before touching the filesystem.
+        let bad_ext = format!("{}.bin", "a".repeat(64));
+        std::os::unix::fs::symlink(&real, blob_dir.join(&bad_ext)).unwrap();
+        assert!(store.read_external_blob(&bad_ext).unwrap().is_none());
 
-        let res = store.read_external_blob(&blob_name).expect("graceful none on symlink");
-        assert!(res.is_none());
+        // Valid `.blob` symlink must fail closed with PermissionDenied (O_NOFOLLOW).
+        let blob_name = format!("{}.blob", "b".repeat(64));
+        std::os::unix::fs::symlink(&real, blob_dir.join(&blob_name)).unwrap();
+        let err = store
+            .read_external_blob(&blob_name)
+            .expect_err("symlinked .blob must fail closed");
+        assert!(matches!(
+            err,
+            StoreError::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied
+        ));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_enforces_private_modes_rejects_symlinks_and_tightens_widened_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "niridesk-wal-sec-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let db_path = dir.join("shell.db");
+
+        // Opening tightens parent dir to 0o700 and DB/WAL/SHM to 0o600.
+        let store = StateStore::open_wal(&db_path).expect("open WAL db");
+        store.set_meta("k", "v").unwrap();
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        for candidate in [
+            db_path.clone(),
+            wal_security::append_path_suffix(&db_path, "-wal"),
+            wal_security::append_path_suffix(&db_path, "-shm"),
+        ] {
+            if candidate.exists() {
+                assert_eq!(
+                    std::fs::metadata(&candidate).unwrap().permissions().mode() & 0o777,
+                    0o600,
+                    "expected 0o600 on {}",
+                    candidate.display()
+                );
+            }
+        }
+        let trusted: i64 = store
+            .conn
+            .query_row("PRAGMA trusted_schema;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(trusted, 0);
+        let secure_del: i64 = store
+            .conn
+            .query_row("PRAGMA secure_delete;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(secure_del, 1);
+        drop(store);
+
+        // Widened existing DB/WAL files must be re-tightened to 0o600 on reopen.
+        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let reopened = StateStore::open_wal(&db_path).unwrap();
+        assert_eq!(std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777, 0o600);
+        drop(reopened);
+
+        // Symlinked DB target and symlinked WAL sidecar must both be refused.
+        let real = dir.join("real.db");
+        std::fs::write(&real, b"").unwrap();
+        let sym_db = dir.join("sym.db");
+        std::os::unix::fs::symlink(&real, &sym_db).unwrap();
+        assert!(StateStore::open_wal(&sym_db).is_err());
+
+        let wal_sym_db = dir.join("walsym.db");
+        let wal_sym = wal_security::append_path_suffix(&wal_sym_db, "-wal");
+        std::os::unix::fs::symlink(&real, &wal_sym).unwrap();
+        assert!(StateStore::open_wal(&wal_sym_db).is_err());
+
+        // Symlinked parent directory must be refused.
+        let sym_dir = std::env::temp_dir().join(format!("niridesk-wal-symdir-{}", std::process::id()));
+        let _ = std::fs::remove_file(&sym_dir);
+        std::os::unix::fs::symlink(&dir, &sym_dir).unwrap();
+        assert!(StateStore::open_wal(sym_dir.join("shell.db")).is_err());
+        let _ = std::fs::remove_file(&sym_dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repos_enforce_bidi_sanitization_strict_dates_roles_and_overflow_safe_bounds() {
+        let store = StateStore::open_in_memory().unwrap();
+
+        // URL validator and text preview reject canonical 17-char Bidi without mutating payload.
+        for bad_url in [
+            "https://example.com/\u{202E}txt.exe",
+            "https://bank.com\u{200B}.evil.com",
+            "https://example.com\u{2066}",
+            "\u{FEFF}https://example.com",
+            "https://example.com/\u{FFFD}",
+        ] {
+            assert_eq!(extract_safe_http_url(bad_url), None, "must reject {bad_url:?}");
+        }
+        let poisoned = "https://example.com/\u{202E}spoof";
+        let cid = store
+            .record_clipboard("text/plain", poisoned.as_bytes(), 10)
+            .unwrap();
+        assert_eq!(
+            store.get_clipboard_payload(cid).unwrap().as_deref(),
+            Some(poisoned.as_bytes()),
+            "raw clipboard payload must remain untouched"
+        );
+        let summary = store.recent_clipboard_summaries(1).unwrap();
+        assert!(!summary[0].is_link(), "poisoned URL must not become Links");
+        assert!(
+            !summary[0]
+                .text_preview
+                .as_deref()
+                .unwrap_or("")
+                .contains('\u{202E}')
+        );
+
+        // Notifications: overflow-safe prune/list and Bidi stripping + bounds.
+        store
+            .insert_notification(&NewNotification {
+                external_id: Some(1),
+                app_name: "App\u{202E}\u{0007}Name".into(),
+                app_icon: "icon\u{2066}".into(),
+                summary: "Sum\u{200B}mary".into(),
+                body: "line1\nline2\u{202E}\x07".into(),
+                category: "cat\u{061C}".into(),
+                urgency: 1,
+                actions: vec![("k\u{202E}".into(), "Label\u{FEFF}".into())],
+                timestamp_ms: 100,
+                read: false,
+            })
+            .unwrap();
+        assert_eq!(store.prune_notifications(usize::MAX).unwrap(), 0);
+        let listed = store.list_notifications(usize::MAX, false).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].app_name, "AppName");
+        assert_eq!(listed[0].body, "line1\nline2");
+        assert_eq!(listed[0].actions[0], ("k".into(), "Label".into()));
+
+        // Reminders: strict YYYY-MM-DD, leap year check, reject "+5:+0", strip Bidi.
+        assert!(store.add_calendar_reminder("2026-02-29", None, "bad leap", 1).is_err());
+        assert!(store.add_calendar_reminder("2024-02-29", Some("+5:+0"), "leap\u{202E}day", 1).is_ok());
+        let leap = store.list_calendar_reminders_for_date("2024-02-29").unwrap();
+        assert_eq!(leap[0].title, "leapday");
+        assert_eq!(leap[0].time_hhmm, None);
+        assert!(store.claim_due_calendar_reminders("2024-02-29", "+9:+0").is_err());
+        assert!(store.list_calendar_reminder_counts_for_month(2024, 99).unwrap().is_empty());
+
+        // AI chat & meta validation + overflow-safe limit.
+        assert!(store.set_meta("bad\u{202E}key", "v").is_err());
+        assert!(store.set_meta("ok", &"x".repeat(65 * 1024)).is_err());
+        store
+            .upsert_ai_conversation(&AiConversationRow {
+                id: "conv-1".into(),
+                profile_id: "p\u{202E}".into(),
+                title: "Title\u{2066}".into(),
+                model: "m\u{FEFF}".into(),
+                system_prompt: "s\n1\u{200B}".into(),
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            })
+            .unwrap();
+        assert!(store.append_ai_message("conv-1", "root", "hi", 2).is_err());
+        assert!(store.append_ai_message("conv-1", "user", &"a".repeat(512 * 1024 + 1), 2).is_err());
+        assert_eq!(store.list_ai_conversations(None, usize::MAX).unwrap().len(), 1);
     }

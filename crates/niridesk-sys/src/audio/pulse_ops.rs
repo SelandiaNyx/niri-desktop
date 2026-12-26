@@ -170,7 +170,10 @@ pub(crate) fn set_sink_input_volume_blocking(idx: u32, percent: u16) -> Result<(
         eol: c_int,
         userdata: *mut c_void,
     ) {
-        // SAFETY: `userdata` points to live stack `CollectState<u8>` until `wait_op_locked` completes.
+        if userdata.is_null() {
+            return;
+        }
+        // SAFETY: Non-null `userdata` points to live stack `CollectState<u8>` until `wait_op_locked` completes.
         let st = unsafe { &mut *(userdata as *mut CollectState<u8>) };
         if eol != 0 || info.is_null() {
             st.done = true;
@@ -180,7 +183,13 @@ pub(crate) fn set_sink_input_volume_blocking(idx: u32, percent: u16) -> Result<(
         }
         // SAFETY: `info` is valid for the duration of this callback when non-null and `eol == 0`.
         let i = unsafe { &*info };
-        st.items.push(i.volume.channels.max(1));
+        let ch = if i.has_volume != 0 {
+            i.volume.channels
+        } else {
+            i.sample_spec.channels
+        }
+        .clamp(1, PA_CHANNELS_MAX as u8);
+        st.items.push(ch);
     }
     // SAFETY: Lock held across `pa_context_get_sink_input_info` and `wait_op_locked`.
     unsafe {
@@ -192,6 +201,8 @@ pub(crate) fn set_sink_input_volume_blocking(idx: u32, percent: u16) -> Result<(
     }
     let ch = st.items.into_iter().next().unwrap_or(2);
     let vol = make_cvolume(ch, percent);
+    // SAFETY: `run_success_op` invokes this closure under `pa_threaded_mainloop_lock` with valid
+    // `c`, `cb`, `ud`; `vol` lives on the stack until the operation finishes.
     sess.run_success_op("set_sink_input_volume", |c, cb, ud| unsafe {
         pa_context_set_sink_input_volume(c, idx, &vol, cb, ud)
     })

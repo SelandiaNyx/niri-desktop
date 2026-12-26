@@ -140,3 +140,43 @@ fn scene_properties_crud_filters_invalid_keys_coerces_types_and_extracts_roots()
     assert!(st.reset_scene_properties(key));
     assert!(!st.reset_scene_properties(trimmed));
 }
+
+#[test]
+fn scene_props_reject_nul_and_embedded_roots_enforce_traversal_and_count_caps() {
+    let mut st = WallpaperStateFile {
+        assets: Some("relative/steamapps/common/wallpaper_engine/assets".to_string()),
+        ..Default::default()
+    };
+    st.set_scene_property("/steam/workshop/content/431960/1", "bad_val", "a\0b");
+    assert!(
+        st.scene_property_value("/steam/workshop/content/431960/1", "bad_val")
+            .is_none()
+    );
+
+    let mut sp = serde_json::Map::new();
+    sp.insert(
+        "/steam/../etc/workshop/content/431960/1".to_string(),
+        Value::Object(serde_json::Map::new()),
+    );
+    sp.insert(
+        "/steam/bad\x07/workshop/content/431960/2".to_string(),
+        Value::Object(serde_json::Map::new()),
+    );
+    for i in 0..50 {
+        sp.insert(
+            format!("/mnt/lib{i}/steamapps/workshop/content/431960/1"),
+            Value::Object(serde_json::Map::new()),
+        );
+    }
+    st.extra.insert("scene_properties".to_string(), Value::Object(sp));
+    let roots = st.embedded_workshop_roots();
+    assert_eq!(roots.len(), 32);
+    assert!(roots.iter().all(|r| r.is_absolute()));
+
+    st.playlist.push_recent_history("/wp/bad\0key", 10);
+    assert!(st.playlist.recent_history.is_empty());
+    for i in 0..300 {
+        st.playlist.push_recent_history(&format!("/wp/{i}.png"), 10_000);
+    }
+    assert_eq!(st.playlist.recent_history.len(), 256);
+}

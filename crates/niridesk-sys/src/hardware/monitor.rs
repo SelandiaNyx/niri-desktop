@@ -22,7 +22,8 @@ use super::gpu_telemetry::{
 use super::types::{
     CpuTelemetry, CpuTicks, DrmFdinfoSnapshot, EnergyReading, GpuDeviceInfo, GpuEngineUtilization,
     GpuTelemetry, HardwareError, NetBytesReading, NetworkTelemetry, SystemTelemetrySnapshot,
-    read_i64_sysfs, read_trimmed_sysfs, read_u64_sysfs,
+    millidegrees_to_celsius, read_i64_sysfs, read_trimmed_sysfs, read_u64_sysfs,
+    sanitize_display_name,
 };
 
 /// NVMe, `statvfs`, `/proc/net/dev`, and Intel Arc B580 `xe` / `i915` / `amdgpu` DRM).
@@ -62,19 +63,25 @@ impl HardwareMonitor {
         let cpu_temp_path = discover_cpu_package_temp_path();
         let cpu_min_freq_mhz =
             read_u64_sysfs(Path::new("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_min_freq"))
-                .map(|khz| (khz / 1000) as u32)
+                .map(|khz| u32::try_from(khz / 1000).unwrap_or(u32::MAX))
                 .unwrap_or(0);
         let cpu_max_freq_mhz =
             read_u64_sysfs(Path::new("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq"))
-                .map(|khz| (khz / 1000) as u32)
+                .map(|khz| u32::try_from(khz / 1000).unwrap_or(u32::MAX))
                 .unwrap_or(0);
         let cpu_scaling_driver =
             read_trimmed_sysfs(Path::new("/sys/devices/system/cpu/cpu0/cpufreq/scaling_driver"))
+                .map(|s| sanitize_display_name(&s))
                 .unwrap_or_default();
         let cpu_available_epp = read_trimmed_sysfs(Path::new(
             "/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_available_preferences",
         ))
-        .map(|s| s.split_whitespace().map(ToOwned::to_owned).collect())
+        .map(|s| {
+            s.split_whitespace()
+                .map(sanitize_display_name)
+                .filter(|t| !t.is_empty())
+                .collect()
+        })
         .unwrap_or_default();
 
         let mut monitor = Self {
@@ -106,9 +113,20 @@ impl HardwareMonitor {
             self.prev_cpu_agg = Some(agg);
             self.prev_cpu_cores = cores;
         }
-        let all_fdinfo = scan_drm_fdinfo_by_pdev(&self.gpus);
+        // Skip runtime-suspended (D3cold) GPUs so opening DRM fdinfo never wakes a sleeping dGPU.
+        let active_gpus: Vec<GpuDeviceInfo> = self
+            .gpus
+            .iter()
+            .filter(|g| !is_device_runtime_suspended(&g.sysfs_device_path))
+            .cloned()
+            .collect();
+        let all_fdinfo = if active_gpus.is_empty() {
+            HashMap::new()
+        } else {
+            scan_drm_fdinfo_by_pdev(&active_gpus)
+        };
         let now = Instant::now();
-        for gpu in &self.gpus {
+        for gpu in &active_gpus {
             if is_device_runtime_suspended(&gpu.sysfs_device_path) {
                 continue;
             }
@@ -119,8 +137,9 @@ impl HardwareMonitor {
                     .insert(gpu.pci_bdf.clone(), EnergyReading { energy_uj: uj, at: now });
             }
             if let Some(snap) = all_fdinfo.get(&gpu.pci_bdf) {
-                self.prev_gpu_fdinfo
-                    .insert(gpu.pci_bdf.clone(), snap.clone());
+                let mut stamped = snap.clone();
+                stamped.sample_at = Some(now);
+                self.prev_gpu_fdinfo.insert(gpu.pci_bdf.clone(), stamped);
             }
         }
         if let Some((iface, rx, tx)) = read_primary_net_bytes() {
@@ -222,22 +241,25 @@ impl HardwareMonitor {
             read_u64_sysfs(Path::new(
                 "/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq",
             ))
-            .map(|khz| (khz / 1000) as u32)
+            .map(|khz| u32::try_from(khz / 1000).unwrap_or(u32::MAX))
             .unwrap_or(0)
         });
         let scaling_governor = read_trimmed_sysfs(Path::new(
             "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor",
         ))
+        .map(|s| sanitize_display_name(&s))
         .unwrap_or_default();
         let epp = read_trimmed_sysfs(Path::new(
             "/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference",
-        ));
+        ))
+        .map(|s| sanitize_display_name(&s))
+        .filter(|s| !s.is_empty());
 
         let package_temp_c = self
             .cpu_temp_path
             .as_deref()
             .and_then(read_i64_sysfs)
-            .map(|mc| mc as f32 / 1000.0)
+            .and_then(millidegrees_to_celsius)
             .or_else(sample_cpu_package_temp_c);
 
         Ok(CpuTelemetry {
@@ -273,6 +295,8 @@ impl HardwareMonitor {
 
         for gpu in &self.gpus {
             if is_device_runtime_suspended(&gpu.sysfs_device_path) {
+                self.prev_gpu_energy.remove(&gpu.pci_bdf);
+                self.prev_gpu_fdinfo.remove(&gpu.pci_bdf);
                 out.push(GpuTelemetry {
                     info: gpu.clone(),
                     runtime_suspended: true,
@@ -355,7 +379,7 @@ impl HardwareMonitor {
                 fan_rpm = read_gpu_max_fan_rpm(&hwmon);
                 power_cap_watts = read_u64_sysfs(&hwmon.join("power1_cap"))
                     .map(|uw| uw as f64 / 1_000_000.0)
-                    .filter(|w| w.is_finite())
+                    .filter(|w| w.is_finite() && *w > 0.0)
                     .map(|w| w as f32);
 
                 if let Some(cur_uj) = read_u64_sysfs(&hwmon.join("energy1_input")) {

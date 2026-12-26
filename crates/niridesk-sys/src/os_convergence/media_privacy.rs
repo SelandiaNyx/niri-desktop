@@ -22,11 +22,15 @@ use crate::audio::AudioController;
 use crate::polkit::run_pkexec_sync;
 use crate::system_ops::SystemOpsError;
 
+use super::firmware_usb_trust::sanitize_single_line;
 use super::{backup_existing_file, map_pkexec_err};
 
 /// Isolated modprobe drop-in disabling USB UVC cameras on demand.
 pub const CAMERA_BLOCK_MODPROBE_PATH: &str = "/etc/modprobe.d/98-niridesk-camera-block.conf";
 const MAX_FDS_PER_PID: usize = 512;
+const MAX_V4L2_CAMERAS: usize = 64;
+const MAX_MEDIA_HOLDERS: usize = 128;
+const AUDIO_QUERY_TIMEOUT: Duration = Duration::from_millis(800);
 
 const CAMERA_SHIELD_PKEXEC_SCRIPT: &str = "\
 if [ -n \"$1\" ]; then \
@@ -69,15 +73,20 @@ pub fn scan_v4l2_cameras_in(sys_v4l2: &Path) -> Vec<String> {
     };
     let mut names = Vec::new();
     for entry in rd.flatten() {
+        if names.len() >= MAX_V4L2_CAMERAS {
+            break;
+        }
         let fname = entry.file_name().to_string_lossy().into_owned();
-        if !fname.starts_with("video") {
+        let Some(rest) = fname.strip_prefix("video") else {
+            continue;
+        };
+        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
-        let name =
+        let raw_name =
             crate::fs_safe::read_string_bounded_strict(&entry.path().join("name"), 16 * 1024, false)
-                .unwrap_or_default()
-                .trim()
-                .to_string();
+                .unwrap_or_default();
+        let name = sanitize_single_line(&raw_name, 128);
         let display = if name.is_empty() { fname } else { name };
         if !names.contains(&display) {
             names.push(display);
@@ -88,14 +97,13 @@ pub fn scan_v4l2_cameras_in(sys_v4l2: &Path) -> Vec<String> {
 }
 
 fn read_comm(proc_root: &Path, pid: u32) -> String {
-    crate::fs_safe::read_string_bounded_strict(
+    let raw = crate::fs_safe::read_string_bounded_strict(
         &proc_root.join(pid.to_string()).join("comm"),
         4 * 1024,
         false,
     )
-    .unwrap_or_default()
-    .trim()
-    .to_string()
+    .unwrap_or_default();
+    sanitize_single_line(&raw, 64)
 }
 
 fn is_video_device_path(target: &str) -> bool {
@@ -112,6 +120,9 @@ pub fn scan_camera_holders_in(proc_root: &Path) -> Vec<ActiveMediaHolder> {
     };
     let mut out = Vec::new();
     for entry in rd.flatten() {
+        if out.len() >= MAX_MEDIA_HOLDERS {
+            break;
+        }
         let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
             continue;
         };
@@ -120,6 +131,9 @@ pub fn scan_camera_holders_in(proc_root: &Path) -> Vec<ActiveMediaHolder> {
             continue;
         };
         for fd_entry in fds.flatten().take(MAX_FDS_PER_PID) {
+            if out.len() >= MAX_MEDIA_HOLDERS {
+                break;
+            }
             let Ok(target) = fs::read_link(fd_entry.path()) else {
                 continue;
             };
@@ -149,22 +163,38 @@ pub fn scan_alsa_capture_in(proc_asound: &Path, proc_root: &Path) -> Vec<ActiveM
     };
     let mut out = Vec::new();
     for card in cards.flatten() {
+        if out.len() >= MAX_MEDIA_HOLDERS {
+            break;
+        }
         let cname = card.file_name().to_string_lossy().into_owned();
-        if !cname.starts_with("card") {
+        if !cname
+            .strip_prefix("card")
+            .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
+        {
             continue;
         }
         let Ok(pcms) = fs::read_dir(card.path()) else {
             continue;
         };
         for pcm in pcms.flatten() {
+            if out.len() >= MAX_MEDIA_HOLDERS {
+                break;
+            }
             let pname = pcm.file_name().to_string_lossy().into_owned();
-            if !(pname.starts_with("pcm") && pname.ends_with('c')) {
+            if !pname
+                .strip_prefix("pcm")
+                .and_then(|s| s.strip_suffix('c'))
+                .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
+            {
                 continue;
             }
             let Ok(subs) = fs::read_dir(pcm.path()) else {
                 continue;
             };
             for sub in subs.flatten() {
+                if out.len() >= MAX_MEDIA_HOLDERS {
+                    break;
+                }
                 let status_path = sub.path().join("status");
                 let Ok(raw) =
                     crate::fs_safe::read_string_bounded_strict(&status_path, 64 * 1024, false)
@@ -224,10 +254,11 @@ pub async fn probe_media_privacy_snapshot() -> MediaPrivacySnapshot {
     .await
     .unwrap_or_default();
 
-    let default_mic_muted = AudioController::new(false)
-        .refresh_snapshot()
+    let audio = AudioController::new(false);
+    let default_mic_muted = tokio::time::timeout(AUDIO_QUERY_TIMEOUT, audio.refresh_snapshot())
         .await
         .ok()
+        .and_then(Result::ok)
         .and_then(|s| s.active_source().map(|src| src.muted))
         .unwrap_or(false);
 

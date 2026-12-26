@@ -3,7 +3,10 @@
 use std::time::Duration;
 
 use super::controller::{parse_average_volume_percent, parse_pactl_percent, parse_sinks_json};
-use super::pulse_ffi::{pa_volume_to_percent, percent_to_pa_volume};
+use super::pulse_ffi::{
+    PA_CHANNELS_MAX, PA_VOLUME_INVALID, PA_VOLUME_MAX, PA_VOLUME_NORM, PaCVolume, cvolume_avg_safe,
+    pa_volume_to_percent, percent_to_pa_volume,
+};
 use super::*;
 
 #[test]
@@ -143,5 +146,33 @@ fn next_sink_for_input_cycles_across_multiple_sinks() {
     assert_eq!(
         AudioController::next_sink_for_input(&two, 99).map(|s| s.name.as_str()),
         Some("headphones")
+    );
+}
+
+#[test]
+fn volume_conversion_rejects_invalid_sentinels_and_bad_channel_counts() {
+    assert_eq!(pa_volume_to_percent(PA_VOLUME_INVALID), 0);
+    assert_eq!(pa_volume_to_percent(PA_VOLUME_MAX.saturating_add(1)), 0);
+    assert_eq!(pa_volume_to_percent(PA_VOLUME_NORM), 100);
+    assert_eq!(pa_volume_to_percent(PA_VOLUME_MAX), u16::MAX);
+    assert!(percent_to_pa_volume(u16::MAX) <= PA_VOLUME_MAX);
+
+    let mk = |channels: u8, vals: &[u32]| {
+        let mut values = [0_u32; PA_CHANNELS_MAX];
+        for (dst, &src) in values.iter_mut().zip(vals.iter()) {
+            *dst = src;
+        }
+        PaCVolume { channels, values }
+    };
+    assert_eq!(cvolume_avg_safe(&mk(0, &[PA_VOLUME_NORM])), 0);
+    assert_eq!(cvolume_avg_safe(&mk(200, &[PA_VOLUME_NORM])), 0);
+    assert_eq!(cvolume_avg_safe(&mk(2, &[PA_VOLUME_NORM, PA_VOLUME_NORM])), PA_VOLUME_NORM);
+    assert_eq!(
+        cvolume_avg_safe(&mk(2, &[PA_VOLUME_INVALID, PA_VOLUME_NORM])),
+        PA_VOLUME_NORM
+    );
+    assert_eq!(
+        cvolume_avg_safe(&mk(2, &[PA_VOLUME_INVALID, PA_VOLUME_MAX.saturating_add(1)])),
+        0
     );
 }

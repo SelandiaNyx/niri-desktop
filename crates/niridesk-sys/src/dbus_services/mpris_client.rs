@@ -8,9 +8,20 @@ use std::time::Duration;
 use niridesk_ipc::MediaCommand;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
-use zbus::{Connection, ObjectPath, OwnedObjectPath, OwnedVariant, Proxy};
+use zbus::{Connection, OwnedObjectPath, OwnedVariant, Proxy};
 
-use super::{DbusServiceError, next_stream_item, variant_as_i64, variant_as_str};
+use super::{
+    DBUS_CALL_TIMEOUT, DBUS_CONNECT_TIMEOUT, DbusServiceError, is_bidi_or_format_char,
+    next_stream_item, sanitize_bounded_url, sanitize_display_text, variant_as_i64, variant_as_str,
+    with_dbus_timeout,
+};
+
+const MAX_MPRIS_PLAYERS: usize = 32;
+const MAX_MPRIS_IDENTITY_CHARS: usize = 128;
+const MAX_MPRIS_META_CHARS: usize = 256;
+const MAX_MPRIS_ART_URL_CHARS: usize = 2048;
+const MAX_MPRIS_ARTISTS: usize = 16;
+const MPRIS_PLAYER_TIMEOUT: Duration = Duration::from_millis(800);
 
 // ============================================================================
 // 4. MPRIS Media Controller (`org.mpris.MediaPlayer2`, Session Bus)
@@ -58,106 +69,110 @@ impl MprisController {
     }
 
     pub async fn connect_session() -> Result<Self, DbusServiceError> {
-        Ok(Self::new(Connection::session().await?))
+        let conn = with_dbus_timeout(DBUS_CONNECT_TIMEOUT, "MPRIS connect_session", async {
+            Ok(Connection::session().await?)
+        })
+        .await?;
+        Ok(Self::new(conn))
+    }
+
+    async fn player_proxy<'a>(&'a self, bus_name: &'a str) -> Result<Proxy<'a>, DbusServiceError> {
+        Ok(Proxy::new(
+            &self.conn,
+            bus_name,
+            "/org/mpris/MediaPlayer2",
+            "org.mpris.MediaPlayer2.Player",
+        )
+        .await?)
     }
 
     pub async fn list_player_bus_names(&self) -> Result<Vec<String>, DbusServiceError> {
-        let dbus = zbus::fdo::DBusProxy::new(&self.conn).await?;
-        let names = dbus.list_names().await?;
+        let names = with_dbus_timeout(DBUS_CALL_TIMEOUT, "MPRIS list_names", async {
+            let dbus = zbus::fdo::DBusProxy::new(&self.conn).await?;
+            Ok(dbus.list_names().await?)
+        })
+        .await?;
         let mut players: Vec<String> = names
             .into_iter()
             .map(|n| n.to_string())
-            .filter(|n| {
-                n.starts_with("org.mpris.MediaPlayer2.") && !is_excluded_mpris_bus_name(n)
-            })
+            .filter(|n| is_valid_mpris_bus_name(n))
             .collect();
         players.sort();
+        players.truncate(MAX_MPRIS_PLAYERS);
         Ok(players)
     }
 
     pub async fn list_tracks(&self) -> Result<Vec<MprisTrackInfo>, DbusServiceError> {
         let names = self.list_player_bus_names().await?;
-        let mut tracks = Vec::new();
-
+        let mut tracks = Vec::with_capacity(names.len());
         for bus_name in names {
-            let Ok(root_proxy) = Proxy::new(
-                &self.conn,
-                bus_name.as_str(),
-                "/org/mpris/MediaPlayer2",
-                "org.mpris.MediaPlayer2",
-            )
-            .await
+            let Ok(Some(track)) =
+                tokio::time::timeout(MPRIS_PLAYER_TIMEOUT, self.probe_player_track(&bus_name))
+                    .await
             else {
                 continue;
             };
-            let Ok(player_proxy) = Proxy::new(
-                &self.conn,
-                bus_name.as_str(),
-                "/org/mpris/MediaPlayer2",
-                "org.mpris.MediaPlayer2.Player",
-            )
-            .await
-            else {
-                continue;
-            };
-
-            let player_identity = root_proxy
-                .get_property::<String>("Identity")
-                .await
-                .unwrap_or_else(|_| {
-                    bus_name
-                        .trim_start_matches("org.mpris.MediaPlayer2.")
-                        .to_string()
-                });
-            if is_excluded_mpris_bus_name(&player_identity) {
-                continue;
-            }
-            let status_raw = player_proxy
-                .get_property::<String>("PlaybackStatus")
-                .await
-                .unwrap_or_else(|_| "Stopped".into());
-            let status = MprisPlaybackStatus::from_dbus(&status_raw);
-            let position_us = player_proxy.get_property::<i64>("Position").await.unwrap_or(0);
-            let meta: HashMap<String, OwnedVariant> = player_proxy
-                .get_property("Metadata")
-                .await
-                .unwrap_or_default();
-
-            let title = meta
-                .get("xesam:title")
-                .and_then(variant_as_str)
-                .unwrap_or_default();
-            let artist = extract_mpris_artist(meta.get("xesam:artist"));
-            let album = meta
-                .get("xesam:album")
-                .and_then(variant_as_str)
-                .unwrap_or_default();
-            let art_url = meta
-                .get("mpris:artUrl")
-                .and_then(variant_as_str)
-                .filter(|s| !s.is_empty());
-            let length_us = meta.get("mpris:length").and_then(variant_as_i64);
-
-            tracks.push(MprisTrackInfo {
-                bus_name,
-                player_identity,
-                title,
-                artist,
-                album,
-                art_url,
-                status,
-                position_us,
-                length_us,
-            });
+            tracks.push(track);
         }
-
         // Prioritize `Playing` over `Paused` over `Stopped`
         tracks.sort_by_key(|t| match t.status {
             MprisPlaybackStatus::Playing => 0_u8,
             MprisPlaybackStatus::Paused => 1,
             MprisPlaybackStatus::Stopped => 2,
         });
+        tracks.truncate(MAX_MPRIS_PLAYERS);
         Ok(tracks)
+    }
+
+    async fn probe_player_track(&self, bus_name: &str) -> Option<MprisTrackInfo> {
+        let root_proxy = Proxy::new(
+            &self.conn,
+            bus_name,
+            "/org/mpris/MediaPlayer2",
+            "org.mpris.MediaPlayer2",
+        )
+        .await
+        .ok()?;
+        let player_proxy = self.player_proxy(bus_name).await.ok()?;
+        let raw_identity = root_proxy
+            .get_property::<String>("Identity")
+            .await
+            .unwrap_or_else(|_| bus_name.trim_start_matches("org.mpris.MediaPlayer2.").to_string());
+        if is_excluded_mpris_bus_name(&raw_identity) {
+            return None;
+        }
+        let cleaned_id = sanitize_display_text(&raw_identity, MAX_MPRIS_IDENTITY_CHARS);
+        let player_identity = if cleaned_id.is_empty() {
+            sanitize_display_text(
+                bus_name.trim_start_matches("org.mpris.MediaPlayer2."),
+                MAX_MPRIS_IDENTITY_CHARS,
+            )
+        } else {
+            cleaned_id
+        };
+        if is_excluded_mpris_bus_name(&player_identity) {
+            return None;
+        }
+        let status_raw = player_proxy
+            .get_property::<String>("PlaybackStatus")
+            .await
+            .unwrap_or_else(|_| "Stopped".into());
+        let position_us = player_proxy
+            .get_property::<i64>("Position")
+            .await
+            .unwrap_or(0)
+            .max(0);
+        let meta: HashMap<String, OwnedVariant> = player_proxy
+            .get_property("Metadata")
+            .await
+            .unwrap_or_default();
+        Some(build_sanitized_mpris_track(
+            bus_name.to_string(),
+            player_identity,
+            &status_raw,
+            position_us,
+            &meta,
+        ))
     }
 
     /// Return the primary eligible MPRIS media player track (`Playing` > `Paused` > `Stopped`),
@@ -190,42 +205,25 @@ impl MprisController {
             .cloned()
             .ok_or_else(|| DbusServiceError::Rejected("no active MPRIS media player".into()))?;
         let clamped_us = clamp_mpris_seek_position_us(target_position_us, track.length_us);
-
-        let player_proxy = Proxy::new(
-            &self.conn,
-            track.bus_name.as_str(),
-            "/org/mpris/MediaPlayer2",
-            "org.mpris.MediaPlayer2.Player",
-        )
-        .await?;
-
-        let meta: HashMap<String, OwnedVariant> = player_proxy
-            .get_property("Metadata")
-            .await
-            .unwrap_or_default();
-        let track_id_opt = meta
-            .get("mpris:trackid")
-            .and_then(|v| {
-                OwnedObjectPath::try_from(v.clone())
-                    .ok()
-                    .map(|p| p.to_string())
-                    .or_else(|| variant_as_str(v))
-            })
-            .filter(|id| !id.is_empty() && !id.ends_with("/NoTrack"));
-
-        if let Some(track_id_str) = track_id_opt
-            && let Ok(track_obj) = ObjectPath::try_from(track_id_str.as_str())
-            && player_proxy
-                .call::<_, _, ()>("SetPosition", &(track_obj, clamped_us))
+        with_dbus_timeout(DBUS_CALL_TIMEOUT, "MPRIS SetPosition", async {
+            let player_proxy = self.player_proxy(&track.bus_name).await?;
+            let meta: HashMap<String, OwnedVariant> = player_proxy
+                .get_property("Metadata")
                 .await
-                .is_ok()
-        {
-            return Ok(());
-        }
-
-        let offset_us = clamped_us.saturating_sub(track.position_us.max(0));
-        player_proxy.call::<_, _, ()>("Seek", &(offset_us,)).await?;
-        Ok(())
+                .unwrap_or_default();
+            if let Some(track_obj) = extract_track_id(&meta)
+                && player_proxy
+                    .call::<_, _, ()>("SetPosition", &(&track_obj, clamped_us))
+                    .await
+                    .is_ok()
+            {
+                return Ok(());
+            }
+            let offset_us = clamped_us.saturating_sub(track.position_us.max(0));
+            player_proxy.call::<_, _, ()>("Seek", &(offset_us,)).await?;
+            Ok(())
+        })
+        .await
     }
 
     /// Seek an MPRIS player relatively by `offset_us` microseconds (`org.mpris.MediaPlayer2.Player.Seek`),
@@ -239,46 +237,31 @@ impl MprisController {
         let track = select_mpris_track(&tracks, target_bus)
             .cloned()
             .ok_or_else(|| DbusServiceError::Rejected("no active MPRIS media player".into()))?;
-        let player_proxy = Proxy::new(
-            &self.conn,
-            track.bus_name.as_str(),
-            "/org/mpris/MediaPlayer2",
-            "org.mpris.MediaPlayer2.Player",
-        )
-        .await?;
-        if player_proxy.call::<_, _, ()>("Seek", &(offset_us,)).await.is_ok() {
-            return Ok(());
-        }
-        // Fallback for players whose `Seek` is unsupported or errors at track bounds:
-        // compute clamped target timestamp and issue `SetPosition`.
-        let clamped_us = clamp_mpris_seek_position_us(
-            track.position_us.max(0).saturating_add(offset_us),
-            track.length_us,
-        );
-        let meta: HashMap<String, OwnedVariant> = player_proxy
-            .get_property("Metadata")
-            .await
-            .unwrap_or_default();
-        if let Some(track_id_str) = meta
-            .get("mpris:trackid")
-            .and_then(|v| {
-                OwnedObjectPath::try_from(v.clone())
-                    .ok()
-                    .map(|p| p.to_string())
-                    .or_else(|| variant_as_str(v))
-            })
-            .filter(|id| !id.is_empty() && !id.ends_with("/NoTrack"))
-            && let Ok(track_obj) = ObjectPath::try_from(track_id_str.as_str())
-        {
-            player_proxy
-                .call::<_, _, ()>("SetPosition", &(track_obj, clamped_us))
-                .await?;
-            return Ok(());
-        }
-        Err(DbusServiceError::Rejected(format!(
-            "player '{}' rejected Seek({offset_us}) and exposed no usable mpris:trackid",
-            track.player_identity
-        )))
+        with_dbus_timeout(DBUS_CALL_TIMEOUT, "MPRIS Seek", async {
+            let player_proxy = self.player_proxy(&track.bus_name).await?;
+            if player_proxy.call::<_, _, ()>("Seek", &(offset_us,)).await.is_ok() {
+                return Ok(());
+            }
+            let clamped_us = clamp_mpris_seek_position_us(
+                track.position_us.max(0).saturating_add(offset_us),
+                track.length_us,
+            );
+            let meta: HashMap<String, OwnedVariant> = player_proxy
+                .get_property("Metadata")
+                .await
+                .unwrap_or_default();
+            if let Some(track_obj) = extract_track_id(&meta) {
+                player_proxy
+                    .call::<_, _, ()>("SetPosition", &(&track_obj, clamped_us))
+                    .await?;
+                return Ok(());
+            }
+            Err(DbusServiceError::Rejected(format!(
+                "player '{}' rejected Seek({offset_us}) and exposed no usable mpris:trackid",
+                track.player_identity
+            )))
+        })
+        .await
     }
 
     /// Subscribe to real-time MPRIS player `PropertiesChanged`, `Seeked`, and `NameOwnerChanged`
@@ -289,15 +272,18 @@ impl MprisController {
     {
         // Use a dedicated session connection for `AddMatch` signal streaming so MPRIS
         // `PropertiesChanged` rules never compete with method calls on the shared client bus.
-        let sig_conn = Connection::session().await?;
-        if let Ok(dbus_proxy) = Proxy::new(
-            &sig_conn,
-            "org.freedesktop.DBus",
-            "/org/freedesktop/DBus",
-            "org.freedesktop.DBus",
-        )
-        .await
-        {
+        let sig_conn = with_dbus_timeout(DBUS_CONNECT_TIMEOUT, "MPRIS subscribe session", async {
+            Ok(Connection::session().await?)
+        })
+        .await?;
+        let _ = with_dbus_timeout(DBUS_CALL_TIMEOUT, "MPRIS AddMatch", async {
+            let dbus_proxy = Proxy::new(
+                &sig_conn,
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+            )
+            .await?;
             for rule in [
                 "type='signal',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/mpris/MediaPlayer2'",
                 "type='signal',interface='org.mpris.MediaPlayer2.Player',member='Seeked',path='/org/mpris/MediaPlayer2'",
@@ -305,7 +291,9 @@ impl MprisController {
             ] {
                 let _ = dbus_proxy.call::<_, _, ()>("AddMatch", &(rule,)).await;
             }
-        }
+            Ok(())
+        })
+        .await;
 
         let (tx, rx) = mpsc::channel(16);
         let controller = self.clone();
@@ -353,30 +341,32 @@ impl MprisController {
         target_bus: Option<&str>,
     ) -> Result<(), DbusServiceError> {
         let resolved_bus = match target_bus {
-            Some(b) => b.to_string(),
+            Some(b) => {
+                if !is_valid_mpris_bus_name(b) {
+                    return Err(DbusServiceError::Rejected(
+                        "invalid MPRIS player bus name".into(),
+                    ));
+                }
+                b.to_string()
+            }
             None => self
                 .active_track()
                 .await?
                 .map(|t| t.bus_name)
                 .ok_or_else(|| DbusServiceError::Rejected("no active MPRIS media player".into()))?,
         };
-
-        let player_proxy = Proxy::new(
-            &self.conn,
-            resolved_bus.as_str(),
-            "/org/mpris/MediaPlayer2",
-            "org.mpris.MediaPlayer2.Player",
-        )
-        .await?;
-
         let method = match command {
             MediaCommand::PlayPause => "PlayPause",
             MediaCommand::Next => "Next",
             MediaCommand::Previous => "Previous",
             MediaCommand::Stop => "Stop",
         };
-        player_proxy.call::<_, _, ()>(method, &()).await?;
-        Ok(())
+        with_dbus_timeout(DBUS_CALL_TIMEOUT, "MPRIS dispatch", async {
+            let player_proxy = self.player_proxy(&resolved_bus).await?;
+            player_proxy.call::<_, _, ()>(method, &()).await?;
+            Ok(())
+        })
+        .await
     }
 }
 
@@ -399,67 +389,77 @@ pub fn clamp_mpris_seek_position_us(target_us: i64, length_us: Option<i64>) -> i
     }
 }
 
+fn is_eligible_track(t: &MprisTrackInfo) -> bool {
+    !is_excluded_mpris_bus_name(&t.bus_name) && !is_excluded_mpris_bus_name(&t.player_identity)
+}
+
 /// Select the preferred MPRIS track by `bus_name`, ignoring excluded wallpaper renderers and
 /// gracefully falling back to the first `Playing`/`Paused`/titled track when unavailable.
-pub fn select_mpris_track<'a>(
-    tracks: &'a [MprisTrackInfo],
-    preferred_bus: Option<&str>,
-) -> Option<&'a MprisTrackInfo> {
+pub fn select_mpris_track<'a>(tracks: &'a [MprisTrackInfo], preferred_bus: Option<&str>) -> Option<&'a MprisTrackInfo> {
     if let Some(bus) = preferred_bus.filter(|b| !b.is_empty() && !is_excluded_mpris_bus_name(b))
-        && let Some(found) = tracks
-            .iter()
-            .find(|t| t.bus_name == bus && !is_excluded_mpris_bus_name(&t.player_identity))
+        && let Some(found) = tracks.iter().find(|t| t.bus_name == bus && !is_excluded_mpris_bus_name(&t.player_identity))
     {
         return Some(found);
     }
     tracks
         .iter()
-        .filter(|t| {
-            !is_excluded_mpris_bus_name(&t.bus_name)
-                && !is_excluded_mpris_bus_name(&t.player_identity)
-        })
+        .filter(|t| is_eligible_track(t))
         .find(|t| t.status != MprisPlaybackStatus::Stopped || !t.title.is_empty())
-        .or_else(|| {
-            tracks.iter().find(|t| {
-                !is_excluded_mpris_bus_name(&t.bus_name)
-                    && !is_excluded_mpris_bus_name(&t.player_identity)
-            })
-        })
+        .or_else(|| tracks.iter().find(|t| is_eligible_track(t)))
 }
 
 /// Step forward/backward across eligible MPRIS player bus names, wrapping around cleanly.
-pub fn cycle_mpris_player_bus(
-    tracks: &[MprisTrackInfo],
-    current_bus: Option<&str>,
-    step: isize,
-) -> Option<String> {
-    let eligible: Vec<&MprisTrackInfo> = tracks
-        .iter()
-        .filter(|t| {
-            !is_excluded_mpris_bus_name(&t.bus_name)
-                && !is_excluded_mpris_bus_name(&t.player_identity)
-        })
-        .collect();
+pub fn cycle_mpris_player_bus(tracks: &[MprisTrackInfo], current_bus: Option<&str>, step: isize) -> Option<String> {
+    let eligible: Vec<&MprisTrackInfo> = tracks.iter().filter(|t| is_eligible_track(t)).collect();
     if eligible.is_empty() {
         return None;
     }
-    let idx = current_bus
-        .and_then(|bus| eligible.iter().position(|t| t.bus_name == bus))
-        .unwrap_or(0);
+    let idx = current_bus.and_then(|bus| eligible.iter().position(|t| t.bus_name == bus)).unwrap_or(0);
     let next = (idx as isize + step).rem_euclid(eligible.len() as isize) as usize;
     Some(eligible[next].bus_name.clone())
 }
 
-fn extract_mpris_artist(val: Option<&OwnedVariant>) -> String {
-    let Some(v) = val else {
-        return String::new();
+pub(super) fn is_valid_mpris_bus_name(name: &str) -> bool {
+    name.starts_with("org.mpris.MediaPlayer2.")
+        && name.len() <= 255
+        && !name.chars().any(|c| c.is_control() || c.is_whitespace() || is_bidi_or_format_char(c))
+        && !is_excluded_mpris_bus_name(name)
+}
+
+fn extract_track_id(meta: &HashMap<String, OwnedVariant>) -> Option<OwnedObjectPath> {
+    let raw = meta.get("mpris:trackid").and_then(|v| {
+        OwnedObjectPath::try_from(v.clone()).ok().map(|p| p.to_string()).or_else(|| variant_as_str(v))
+    })?;
+    (!raw.is_empty() && !raw.ends_with("/NoTrack")).then(|| OwnedObjectPath::try_from(raw).ok()).flatten()
+}
+
+pub(super) fn build_sanitized_mpris_track(
+    bus_name: String,
+    player_identity: String,
+    status_raw: &str,
+    position_us: i64,
+    meta: &HashMap<String, OwnedVariant>,
+) -> MprisTrackInfo {
+    let clean_field = |key: &str| {
+        meta.get(key).and_then(variant_as_str).map(|s| sanitize_display_text(&s, MAX_MPRIS_META_CHARS)).unwrap_or_default()
     };
+    MprisTrackInfo {
+        bus_name,
+        player_identity,
+        title: clean_field("xesam:title"),
+        artist: sanitize_display_text(&extract_mpris_artist(meta.get("xesam:artist")), MAX_MPRIS_META_CHARS),
+        album: clean_field("xesam:album"),
+        art_url: meta.get("mpris:artUrl").and_then(variant_as_str).and_then(|s| sanitize_bounded_url(&s, MAX_MPRIS_ART_URL_CHARS)),
+        status: MprisPlaybackStatus::from_dbus(status_raw),
+        position_us: position_us.max(0),
+        length_us: meta.get("mpris:length").and_then(variant_as_i64).filter(|&len| len > 0),
+    }
+}
+
+fn extract_mpris_artist(val: Option<&OwnedVariant>) -> String {
+    let Some(v) = val else { return String::new(); };
     if let Ok(list) = Vec::<String>::try_from(v.clone()) {
-        return list
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(", ");
+        return list.into_iter().filter(|s| !s.is_empty()).take(MAX_MPRIS_ARTISTS).collect::<Vec<_>>().join(", ");
     }
     variant_as_str(v).unwrap_or_default()
 }

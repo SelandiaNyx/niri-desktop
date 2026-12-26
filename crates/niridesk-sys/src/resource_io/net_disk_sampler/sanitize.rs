@@ -89,7 +89,7 @@ fn is_bidi_or_format_char(c: char) -> bool {
 /// Strip Bidi/format chars, collapse whitespace BEFORE `is_control()` (so `\t`/`\n`/`\r` turn into
 /// single spaces instead of gluing adjacent tokens), strip remaining control chars, trim, and cap
 /// length to `max_chars`. Returns `None` if nothing visible remains.
-pub(super) fn sanitize_single_line(raw: &str, max_chars: usize) -> Option<String> {
+pub(in crate::resource_io) fn sanitize_single_line(raw: &str, max_chars: usize) -> Option<String> {
     if max_chars == 0 {
         return None;
     }

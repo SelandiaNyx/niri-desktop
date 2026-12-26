@@ -22,6 +22,7 @@ mod scan_roots;
 #[cfg(test)]
 mod tests;
 
+pub(super) use metadata::is_bidi_or_format_char;
 pub use project_parser::{describe_standalone_media_file, parse_workshop_project_dir};
 #[cfg(test)]
 pub(super) use scan_roots::scan_dir_recursive;

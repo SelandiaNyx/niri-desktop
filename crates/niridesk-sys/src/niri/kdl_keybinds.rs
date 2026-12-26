@@ -6,11 +6,12 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use super::models::NiriKeybind;
-use super::NiriError;
+use super::{NiriError, is_bidi_or_format_char};
 
+const MAX_INCLUDE_DEPTH: usize = 32;
 
 /// Recursively parse all keybindings starting from `root_config` (following `include` directives).
 pub fn parse_niri_keybinds(root_config: impl AsRef<Path>) -> Result<Vec<NiriKeybind>, NiriError> {
@@ -18,7 +19,7 @@ pub fn parse_niri_keybinds(root_config: impl AsRef<Path>) -> Result<Vec<NiriKeyb
     let root_dir = root.parent().unwrap_or_else(|| Path::new("."));
     let mut visited = HashSet::new();
     let mut out = Vec::new();
-    parse_kdl_file_recursive(root, root_dir, false, &mut visited, &mut out)?;
+    parse_kdl_file_recursive(root, root_dir, false, 0, &mut visited, &mut out)?;
     Ok(out)
 }
 
@@ -45,9 +46,13 @@ fn parse_kdl_file_recursive(
     file_path: &Path,
     root_dir: &Path,
     optional: bool,
+    depth: usize,
     visited: &mut HashSet<PathBuf>,
     out: &mut Vec<NiriKeybind>,
 ) -> Result<(), NiriError> {
+    if depth > MAX_INCLUDE_DEPTH {
+        return Ok(());
+    }
     if !file_path.exists() {
         if optional {
             return Ok(());
@@ -81,13 +86,21 @@ fn parse_kdl_file_recursive(
         {
             let is_opt = rest.contains("optional=true");
             if let Some(inc_rel) = extract_first_kdl_string(rest) {
-                let candidate_local = current_dir.join(&inc_rel);
+                let inc_path = Path::new(&inc_rel);
+                if inc_rel.is_empty()
+                    || inc_rel.chars().any(|c| c.is_control() || is_bidi_or_format_char(c))
+                    || inc_path.is_absolute()
+                    || inc_path.components().any(|c| matches!(c, Component::ParentDir))
+                {
+                    continue;
+                }
+                let candidate_local = current_dir.join(inc_path);
                 let resolved = if candidate_local.exists() {
                     candidate_local
                 } else {
-                    root_dir.join(&inc_rel)
+                    root_dir.join(inc_path)
                 };
-                parse_kdl_file_recursive(&resolved, root_dir, is_opt, visited, out)?;
+                parse_kdl_file_recursive(&resolved, root_dir, is_opt, depth + 1, visited, out)?;
             }
         }
     }

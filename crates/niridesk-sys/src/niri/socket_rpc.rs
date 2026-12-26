@@ -6,18 +6,21 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, watch};
 
 use super::actions::{NiriAction, NiriOutputAction};
-use super::event_stream::{NiriEvent, NiriLiveState, parse_niri_event};
+use super::event_stream::{NiriEvent, NiriLiveState};
 use super::models::{
     NiriCast, NiriKeyboardLayouts, NiriLayerSurface, NiriOutput, NiriOverviewState, NiriWindow,
     NiriWorkspace, WorkspaceReference,
+};
+use super::socket_io::{
+    BoundedLineStatus, MAX_NIRI_RESPONSE_BYTES, NIRI_RPC_TIMEOUT, connect_niri_socket,
+    open_event_stream, read_line_bounded, spawn_event_subscription,
 };
 use super::{NiriError, resolve_niri_socket};
 
@@ -64,11 +67,7 @@ impl NiriClient {
 
     /// Send a raw JSON request value and return the unwrapped `"Ok"` payload (bounded by 3s I/O timeout).
     pub async fn request_raw(&self, request: &Value) -> Result<Value, NiriError> {
-        const NIRI_RPC_TIMEOUT: Duration = Duration::from_secs(3);
-        const MAX_NIRI_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
-        let mut stream = tokio::time::timeout(NIRI_RPC_TIMEOUT, UnixStream::connect(&self.socket_path))
-            .await
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "NIRI_SOCKET connect timed out"))??;
+        let mut stream = connect_niri_socket(&self.socket_path, NIRI_RPC_TIMEOUT).await?;
         let mut payload = serde_json::to_vec(request)?;
         payload.push(b'\n');
         tokio::time::timeout(NIRI_RPC_TIMEOUT, async {
@@ -76,20 +75,30 @@ impl NiriClient {
             stream.flush().await
         })
         .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "NIRI_SOCKET write timed out"))??;
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "NIRI_SOCKET write timed out")
+        })??;
 
-        let mut reader = BufReader::new(stream).take((MAX_NIRI_RESPONSE_BYTES + 1) as u64);
+        let mut reader = BufReader::new(stream);
         let mut raw_line = Vec::new();
-        let n = tokio::time::timeout(NIRI_RPC_TIMEOUT, reader.read_until(b'\n', &mut raw_line))
-            .await
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "NIRI_SOCKET read timed out"))??;
-        if n == 0 {
-            return Err(NiriError::UnexpectedResponse("EOF on NIRI_SOCKET".into()));
-        }
-        if raw_line.len() > MAX_NIRI_RESPONSE_BYTES {
-            return Err(NiriError::UnexpectedResponse(format!(
-                "NIRI_SOCKET response exceeded {MAX_NIRI_RESPONSE_BYTES} bytes"
-            )));
+        let status = tokio::time::timeout(
+            NIRI_RPC_TIMEOUT,
+            read_line_bounded(&mut reader, &mut raw_line, MAX_NIRI_RESPONSE_BYTES),
+        )
+        .await
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "NIRI_SOCKET read timed out")
+        })??;
+        match status {
+            BoundedLineStatus::Eof => {
+                return Err(NiriError::UnexpectedResponse("EOF on NIRI_SOCKET".into()));
+            }
+            BoundedLineStatus::TooLong => {
+                return Err(NiriError::UnexpectedResponse(format!(
+                    "NIRI_SOCKET response exceeded {MAX_NIRI_RESPONSE_BYTES} bytes"
+                )));
+            }
+            BoundedLineStatus::Complete | BoundedLineStatus::TruncatedEof => {}
         }
         let line = String::from_utf8(raw_line).map_err(|_| {
             NiriError::UnexpectedResponse("non-UTF-8 response on NIRI_SOCKET".into())
@@ -135,14 +144,22 @@ impl NiriClient {
     pub async fn windows(&self) -> Result<Vec<NiriWindow>, NiriError> {
         let ok = self.request_raw(&json!("Windows")).await?;
         let inner = Self::extract_variant(ok, "Windows")?;
-        Ok(serde_json::from_value(inner)?)
+        let mut list: Vec<NiriWindow> = serde_json::from_value(inner)?;
+        for win in &mut list {
+            win.layout.sanitize_non_finite();
+        }
+        Ok(list)
     }
 
     /// Query `"FocusedWindow"`.
     pub async fn focused_window(&self) -> Result<Option<NiriWindow>, NiriError> {
         let ok = self.request_raw(&json!("FocusedWindow")).await?;
         let inner = Self::extract_variant(ok, "FocusedWindow")?;
-        Ok(serde_json::from_value(inner)?)
+        let mut win: Option<NiriWindow> = serde_json::from_value(inner)?;
+        if let Some(ref mut w) = win {
+            w.layout.sanitize_non_finite();
+        }
+        Ok(win)
     }
 
     /// Query `"KeyboardLayouts"`.
@@ -225,6 +242,9 @@ impl NiriClient {
         {
             let to_u8 = |v: &Value| -> u8 {
                 let f = v.as_f64().unwrap_or(0.0);
+                if !f.is_finite() {
+                    return 0;
+                }
                 if f <= 1.0 {
                     (f.clamp(0.0, 1.0) * 255.0).round() as u8
                 } else {
@@ -251,6 +271,7 @@ impl NiriClient {
         output: &str,
         action: NiriOutputAction,
     ) -> Result<String, NiriError> {
+        action.validate()?;
         let ok = self.request_raw(&action.to_wire_json(output)).await?;
         if let Some(s) = ok.as_str() {
             return Ok(s.to_string());
@@ -304,38 +325,9 @@ impl NiriClient {
         .await
     }
 
-    /// Open a dedicated `"EventStream"` socket, consume `"Handled"` (with 3s timeout), and return a line reader.
-    pub async fn open_raw_event_stream(
-        &self,
-    ) -> Result<BufReader<UnixStream>, NiriError> {
-        const NIRI_RPC_TIMEOUT: Duration = Duration::from_secs(3);
-        let mut stream = tokio::time::timeout(NIRI_RPC_TIMEOUT, UnixStream::connect(&self.socket_path))
-            .await
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "NIRI_SOCKET connect timed out"))??;
-        tokio::time::timeout(NIRI_RPC_TIMEOUT, async {
-            stream.write_all(b"\"EventStream\"\n").await?;
-            stream.flush().await
-        })
-        .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "NIRI_SOCKET EventStream write timed out"))??;
-
-        let mut reader = BufReader::new(stream);
-        let mut ack = String::new();
-        let n = tokio::time::timeout(NIRI_RPC_TIMEOUT, reader.read_line(&mut ack))
-            .await
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "NIRI_SOCKET EventStream ack timed out"))??;
-        if n == 0 {
-            return Err(NiriError::UnexpectedResponse(
-                "EOF waiting for EventStream Handled".into(),
-            ));
-        }
-        let ok = unwrap_niri_envelope(&ack)?;
-        if ok.as_str() != Some("Handled") {
-            return Err(NiriError::UnexpectedResponse(format!(
-                "expected Handled ack for EventStream, got {ok}"
-            )));
-        }
-        Ok(reader)
+    /// Open a dedicated `"EventStream"` socket, consume `"Handled"` (with 3s timeout and byte cap), and return a line reader.
+    pub async fn open_raw_event_stream(&self) -> Result<BufReader<UnixStream>, NiriError> {
+        open_event_stream(&self.socket_path).await
     }
 
     /// Spawn an auto-reconnecting background `"EventStream"` task that maintains a live
@@ -349,118 +341,7 @@ impl NiriClient {
         mpsc::Receiver<NiriEvent>,
         tokio::task::JoinHandle<()>,
     ) {
-        let (state_tx, state_rx) = watch::channel(NiriLiveState::default());
-        let (event_tx, event_rx) = mpsc::channel(256);
-        let client = self.clone();
-
-        async fn both_receivers_closed(
-            state_tx: &watch::Sender<NiriLiveState>,
-            event_tx: &mpsc::Sender<NiriEvent>,
-        ) {
-            tokio::join!(state_tx.closed(), event_tx.closed());
-        }
-
-        let handle = tokio::spawn(async move {
-            let mut backoff = Duration::from_millis(500);
-            loop {
-                if state_tx.is_closed() && event_tx.is_closed() {
-                    break;
-                }
-
-                // Resolve socket dynamically on reconnect in case Niri restarted cleanly.
-                let active_client = if client.socket_path.exists() {
-                    client.clone()
-                } else if let Ok(fresh) = Self::from_env() {
-                    fresh
-                } else {
-                    client.clone()
-                };
-
-                let open_res = tokio::select! {
-                    biased;
-                    _ = both_receivers_closed(&state_tx, &event_tx) => break,
-                    res = active_client.open_raw_event_stream() => res,
-                };
-
-                match open_res {
-                    Ok(mut reader) => {
-                        let mut live = NiriLiveState {
-                            connected: true,
-                            ..NiriLiveState::default()
-                        };
-                        let _ = state_tx.send(live.clone());
-
-                        let mut saw_valid_event = false;
-                        let mut line = String::new();
-                        loop {
-                            line.clear();
-                            if line.capacity() > 64 * 1024 {
-                                line = String::new();
-                            }
-                            let read_res = tokio::select! {
-                                biased;
-                                _ = both_receivers_closed(&state_tx, &event_tx) => {
-                                    return;
-                                }
-                                res = reader.read_line(&mut line) => res,
-                            };
-                            match read_res {
-                                Ok(0) => {
-                                    tracing::warn!("Niri EventStream reached EOF; resetting state and reconnecting");
-                                    break;
-                                }
-                                Ok(_) => {
-                                    // Drop incomplete trailing EOF lines that lack a newline terminator so partial
-                                    // frames are never mistakenly parsed as complete JSON objects.
-                                    if !line.ends_with('\n') {
-                                        tracing::debug!("ignoring incomplete trailing EventStream fragment before EOF");
-                                        continue;
-                                    }
-                                    let trimmed = line.trim();
-                                    if trimmed.is_empty() {
-                                        continue;
-                                    }
-                                    match parse_niri_event(trimmed) {
-                                        Ok(ev) => {
-                                            if !saw_valid_event {
-                                                saw_valid_event = true;
-                                                backoff = Duration::from_millis(500);
-                                            }
-                                            live.apply_event(&ev);
-                                            let _ = state_tx.send(live.clone());
-                                            let _ = event_tx.try_send(ev);
-                                        }
-                                        Err(err) => {
-                                            tracing::debug!(?err, "ignoring malformed Niri EventStream line");
-                                        }
-                                    }
-                                }
-                                Err(err) => {
-                                    tracing::warn!(?err, "Niri EventStream read error; reconnecting");
-                                    break;
-                                }
-                            }
-                        }
-
-                        live.reset();
-                        let _ = state_tx.send(live);
-                        drop(reader);
-                    }
-                    Err(err) => {
-                        tracing::debug!(?err, "waiting for NIRI_SOCKET EventStream availability");
-                    }
-                }
-
-                tokio::select! {
-                    biased;
-                    _ = both_receivers_closed(&state_tx, &event_tx) => break,
-                    _ = tokio::time::sleep(backoff) => {}
-                }
-                backoff = (backoff * 2).min(Duration::from_secs(8));
-            }
-        });
-
-        (state_rx, event_rx, handle)
+        spawn_event_subscription(self.clone())
     }
 }
 

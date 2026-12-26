@@ -17,7 +17,12 @@ use rusqlite::{OptionalExtension, params};
 
 use crate::db::hash_and_media::{extract_text_preview, sha256_hex, sniff_image_dimensions};
 use crate::db::schema_migrations::{blob_filename_for_payload, should_externalize_clipboard};
-use crate::db::{StateStore, StoreError};
+use crate::db::{
+    MAX_CLIPBOARD_PAYLOAD_BYTES, StateStore, StoreError, has_control_or_bidi, invalid_input,
+};
+
+const MAX_MIME_TYPE_BYTES: usize = 128;
+const MAX_CONTENT_HASH_BYTES: usize = 128;
 
 impl StateStore {
     /// Compute SHA-256 hash, sniff PNG/WebP/JPEG dimensions, upsert into `clipboard_entries`,
@@ -42,11 +47,27 @@ impl StateStore {
         payload: &[u8],
         now_ms: i64,
     ) -> Result<i64, StoreError> {
+        if payload.len() > MAX_CLIPBOARD_PAYLOAD_BYTES {
+            return Err(invalid_input("clipboard payload exceeds 32 MiB limit"));
+        }
+        if mime_type.is_empty()
+            || mime_type.len() > MAX_MIME_TYPE_BYTES
+            || has_control_or_bidi(mime_type)
+        {
+            return Err(invalid_input("invalid clipboard MIME type"));
+        }
+        if content_hash.is_empty()
+            || content_hash.len() > MAX_CONTENT_HASH_BYTES
+            || has_control_or_bidi(content_hash)
+        {
+            return Err(invalid_input("invalid clipboard content hash"));
+        }
         let preview = extract_text_preview(mime_type, payload);
         let dims = sniff_image_dimensions(mime_type, payload);
         let width = dims.map(|(w, _)| i64::from(w));
         let height = dims.map(|(_, h)| i64::from(h));
-        let payload_len = payload.len() as i64;
+        let payload_len = i64::try_from(payload.len())
+            .map_err(|_| invalid_input("clipboard payload length overflow"))?;
 
         // Stage the 0o600 external blob before starting the SQLite transaction so a write
         // failure aborts cleanly without ever leaving a dangling DB reference.
@@ -128,7 +149,8 @@ impl StateStore {
         let total: i64 =
             self.conn
                 .query_row("SELECT COUNT(*) FROM clipboard_entries", [], |r| r.get(0))?;
-        let excess = total - (max_entries as i64);
+        let cap = i64::try_from(max_entries).unwrap_or(i64::MAX);
+        let excess = total.saturating_sub(cap);
         if excess <= 0 {
             return Ok((0, Vec::new()));
         }

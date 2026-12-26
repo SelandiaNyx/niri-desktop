@@ -17,7 +17,13 @@ use super::icon_decode::{
 };
 use super::proc_identity::{resolve_process_name_from_proc_in, strip_simple_html_tags};
 use super::{
+    DBUS_CALL_TIMEOUT, DBUS_GET_ALL_TIMEOUT, MAX_SERVICE_ADDRESS_BYTES, MAX_TRAY_CATEGORY_CHARS,
+    MAX_TRAY_ID_CHARS, MAX_TRAY_LABEL_CHARS, MAX_TRAY_TITLE_CHARS, MAX_TRAY_TOOLTIP_CHARS,
     OWNER_PID_QUERY_TIMEOUT, SNI_ITEM_FDO_INTERFACE, SNI_ITEM_KDE_INTERFACE, SniError,
+    call_dbus_with_timeout, is_dbus_timeout_error, is_dbus_unknown_method_or_iface,
+    is_disallowed_control_or_bidi, sanitize_icon_theme_name, sanitize_multiline_text,
+    sanitize_single_line_text, sanitize_sni_icon_name, sanitize_sni_icon_theme_path,
+    validate_dbus_target,
 };
 
 // ============================================================================
@@ -59,7 +65,7 @@ impl SniItemCategory {
             "Communications" => Self::Communications,
             "SystemServices" => Self::SystemServices,
             "Hardware" => Self::Hardware,
-            other => Self::Other(other.to_string()),
+            other => Self::Other(sanitize_single_line_text(other, MAX_TRAY_CATEGORY_CHARS)),
         }
     }
 }
@@ -119,22 +125,26 @@ impl SniItemSnapshot {
     /// Best human-readable tooltip text combining `tooltip.title`, `tooltip.description`, or `title`.
     pub fn effective_tooltip_text(&self) -> String {
         if let Some(ref tt) = self.tooltip {
-            let t = tt.title.trim();
-            let d = strip_simple_html_tags(tt.description.trim());
+            let t = sanitize_single_line_text(&tt.title, MAX_TRAY_TITLE_CHARS);
+            let d = sanitize_multiline_text(
+                &strip_simple_html_tags(&tt.description),
+                MAX_TRAY_TOOLTIP_CHARS,
+            );
             if !t.is_empty() && !d.is_empty() && d != t {
                 return format!("{t}\n{d}");
             }
             if !t.is_empty() {
-                return t.to_string();
+                return t;
             }
             if !d.is_empty() {
                 return d;
             }
         }
-        if !self.title.trim().is_empty() {
-            return self.title.trim().to_string();
+        let title = sanitize_single_line_text(&self.title, MAX_TRAY_TITLE_CHARS);
+        if !title.is_empty() {
+            return title;
         }
-        self.id.clone()
+        sanitize_single_line_text(&self.id, MAX_TRAY_ID_CHARS)
     }
 }
 
@@ -155,7 +165,7 @@ impl SniItemClient {
     ) -> Result<Self, SniError> {
         let bus_name = bus_name.into();
         let object_path = object_path.into();
-        if bus_name.trim().is_empty() || zbus::ObjectPath::try_from(object_path.as_str()).is_err() {
+        if !validate_dbus_target(&bus_name, &object_path) {
             return Err(SniError::InvalidServiceAddress(format!(
                 "{bus_name}{object_path}"
             )));
@@ -194,12 +204,16 @@ impl SniItemClient {
         .await?;
 
         for iface in [SNI_ITEM_KDE_INTERFACE, SNI_ITEM_FDO_INTERFACE] {
-            if let Ok(map) = props_proxy
-                .call::<_, _, HashMap<String, OwnedVariant>>("GetAll", &(iface,))
-                .await
-                && !map.is_empty()
+            match call_dbus_with_timeout(
+                props_proxy.call::<_, _, HashMap<String, OwnedVariant>>("GetAll", &(iface,)),
+                DBUS_GET_ALL_TIMEOUT,
+                "Properties.GetAll",
+            )
+            .await
             {
-                return Ok((iface.to_string(), map));
+                Ok(map) if !map.is_empty() => return Ok((iface.to_string(), map)),
+                Err(err) if is_dbus_timeout_error(&err) => return Err(err),
+                _ => {}
             }
         }
 
@@ -294,11 +308,14 @@ impl SniItemClient {
         let id = props
             .get("Id")
             .and_then(owned_variant_to_string)
+            .map(|s| sanitize_single_line_text(&s, MAX_TRAY_ID_CHARS))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| self.bus_name.clone());
         let title = props
             .get("Title")
             .and_then(owned_variant_to_string)
+            .map(|s| sanitize_single_line_text(&s, MAX_TRAY_TITLE_CHARS))
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| id.clone());
         let status = props
             .get("Status")
@@ -313,19 +330,21 @@ impl SniItemClient {
         let icon_name = props
             .get("IconName")
             .and_then(owned_variant_to_string)
+            .map(|s| sanitize_sni_icon_name(&s))
             .unwrap_or_default();
         let icon_theme_path = props
             .get("IconThemePath")
             .and_then(owned_variant_to_string)
-            .filter(|s| !s.trim().is_empty());
+            .and_then(|s| sanitize_sni_icon_theme_path(&s));
         let overlay_icon_name = props
             .get("OverlayIconName")
             .and_then(owned_variant_to_string)
-            .filter(|s| !s.trim().is_empty());
+            .and_then(|s| sanitize_icon_theme_name(s.trim()));
         let attention_icon_name = props
             .get("AttentionIconName")
             .and_then(owned_variant_to_string)
-            .filter(|s| !s.trim().is_empty());
+            .map(|s| sanitize_sni_icon_name(&s))
+            .filter(|s| !s.is_empty());
 
         let icon_pixmap = props
             .get("IconPixmap")
@@ -334,7 +353,7 @@ impl SniItemClient {
         let label = props
             .get("XAyatanaLabel")
             .and_then(owned_variant_to_string)
-            .map(|s| s.trim().to_string())
+            .map(|s| sanitize_single_line_text(&s, MAX_TRAY_LABEL_CHARS))
             .filter(|s| !s.is_empty());
 
         let tooltip = props.get("ToolTip").and_then(extract_sni_tooltip);
@@ -345,7 +364,13 @@ impl SniItemClient {
         let menu_path = props
             .get("Menu")
             .and_then(owned_variant_to_string)
-            .filter(|p| !p.is_empty() && p != "/");
+            .filter(|p| {
+                !p.is_empty()
+                    && p != "/"
+                    && p.len() <= MAX_SERVICE_ADDRESS_BYTES
+                    && !p.chars().any(is_disallowed_control_or_bidi)
+                    && zbus::ObjectPath::try_from(p.as_str()).is_ok()
+            });
 
         Ok(SniItemSnapshot {
             registered_id: self.registered_id.clone(),
@@ -382,12 +407,15 @@ impl SniItemClient {
             SNI_ITEM_KDE_INTERFACE,
         )
         .await?;
-        match kde_proxy.call::<_, _, ()>(method, body).await {
+        match call_dbus_with_timeout(
+            kde_proxy.call::<_, _, ()>(method, body),
+            DBUS_CALL_TIMEOUT,
+            method,
+        )
+        .await
+        {
             Ok(()) => Ok(()),
-            Err(zbus::Error::MethodError(ref name, _, _))
-                if name.as_str().contains("UnknownInterface")
-                    || name.as_str().contains("UnknownMethod") =>
-            {
+            Err(err) if is_dbus_unknown_method_or_iface(&err) => {
                 let fdo_proxy = Proxy::new(
                     &self.conn,
                     self.bus_name.as_str(),
@@ -395,10 +423,14 @@ impl SniItemClient {
                     SNI_ITEM_FDO_INTERFACE,
                 )
                 .await?;
-                fdo_proxy.call::<_, _, ()>(method, body).await?;
-                Ok(())
+                call_dbus_with_timeout(
+                    fdo_proxy.call::<_, _, ()>(method, body),
+                    DBUS_CALL_TIMEOUT,
+                    method,
+                )
+                .await
             }
-            Err(err) => Err(SniError::Zbus(err)),
+            Err(err) => Err(err),
         }
     }
 

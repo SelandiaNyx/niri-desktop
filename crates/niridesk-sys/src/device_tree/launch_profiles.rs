@@ -9,14 +9,13 @@
 //!   load without affecting sibling apps.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::io::Read;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::system_ops::{SystemOpsError, atomic_write_file};
 
+use super::sanitize_hw::is_bidi_or_format_char;
 use super::{
     APP_LAUNCH_PROFILES_FILENAME, MAX_CUSTOM_ENV_NAME_BYTES, MAX_CUSTOM_ENV_VALUE_BYTES,
     MAX_PROFILE_JSON_BYTES,
@@ -142,25 +141,23 @@ fn sanitize_loaded_profile(mut profile: AppLaunchProfile) -> AppLaunchProfile {
 /// Invalid `custom_env` entries or unreadable files degrade gracefully without affecting launches.
 pub fn load_app_launch_profiles(state_dir: &Path) -> BTreeMap<String, AppLaunchProfile> {
     let path = state_dir.join(APP_LAUNCH_PROFILES_FILENAME);
-    let Ok(file) = fs::File::open(path) else {
+    let Ok(bytes) =
+        crate::fs_safe::read_bytes_bounded_strict(&path, MAX_PROFILE_JSON_BYTES as usize, false)
+    else {
         return BTreeMap::new();
     };
-    let mut bytes = Vec::new();
-    if file
-        .take(MAX_PROFILE_JSON_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .is_err()
-        || bytes.len() as u64 > MAX_PROFILE_JSON_BYTES
-    {
-        return BTreeMap::new();
-    }
     let Ok(raw) = serde_json::from_slice::<BTreeMap<String, AppLaunchProfile>>(&bytes) else {
         return BTreeMap::new();
     };
     let mut out = BTreeMap::new();
     for (desktop_id, prof) in raw {
         let clean = sanitize_loaded_profile(prof);
-        if !clean.is_default() && !desktop_id.trim().is_empty() {
+        let id_safe = !desktop_id.trim().is_empty()
+            && !desktop_id.contains('/')
+            && !desktop_id
+                .chars()
+                .any(|c| c.is_control() || is_bidi_or_format_char(c));
+        if !clean.is_default() && id_safe {
             out.insert(desktop_id, clean);
         }
     }
@@ -178,7 +175,9 @@ pub fn set_app_launch_profile(
     if trimmed_id.is_empty()
         || trimmed_id.len() > 256
         || trimmed_id.contains('/')
-        || trimmed_id.bytes().any(|b| matches!(b, b'\0' | b'\n' | b'\r'))
+        || trimmed_id
+            .chars()
+            .any(|c| c.is_control() || is_bidi_or_format_char(c))
     {
         return Err(SystemOpsError::Validation(
             "invalid desktop_id for app launch profile".into(),

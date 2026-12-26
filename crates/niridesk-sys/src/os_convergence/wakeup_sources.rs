@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::polkit::run_pkexec_sync;
 use crate::system_ops::SystemOpsError;
 
+use super::firmware_usb_trust::sanitize_single_line;
 use super::{backup_existing_file, map_pkexec_err};
 
 /// Isolated udev rule persisting disabled USB wakeup sources.
@@ -29,6 +30,7 @@ pub const ACPI_WAKEUP_TMPFILES_PATH: &str = "/etc/tmpfiles.d/98-niridesk-acpi-wa
 
 const MAX_PROC_ACPI_WAKEUP_BYTES: usize = 128 * 1024;
 const MAX_SYSFS_ATTR_BYTES: usize = 4 * 1024;
+const MAX_WAKEUP_ENTRIES: usize = 256;
 
 const USB_WAKEUP_PKEXEC_SCRIPT: &str = "\
 if [ -n \"$1\" ]; then \
@@ -36,8 +38,11 @@ if [ -n \"$1\" ]; then \
 else \
   rm -f -- \"$2\"; \
 fi; \
-if [ -n \"$4\" ] && [ -w \"/sys/bus/usb/devices/$4/power/wakeup\" ]; then \
-  printf '%s\\n' \"$3\" > \"/sys/bus/usb/devices/$4/power/wakeup\" || true; \
+if [ -n \"$4\" ]; then \
+  target=\"/sys/bus/usb/devices/$4/power/wakeup\"; \
+  if [ -f \"$target\" ] && [ ! -L \"$target\" ] && [ -w \"$target\" ]; then \
+    printf '%s\\n' \"$3\" > \"$target\" || true; \
+  fi; \
 fi; \
 udevadm control --reload-rules || true";
 
@@ -79,6 +84,38 @@ fn is_hex4(s: &str) -> bool {
     s.len() == 4 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn is_pci_bdf(s: &str) -> bool {
+    let Some((domain_bus_dev, func)) = s.split_once('.') else {
+        return false;
+    };
+    let mut parts = domain_bus_dev.split(':');
+    let (Some(domain), Some(bus), Some(dev), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let hex_ok = |p: &str, min: usize, max: usize| {
+        (min..=max).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_hexdigit())
+    };
+    hex_ok(domain, 4, 8) && hex_ok(bus, 2, 2) && hex_ok(dev, 2, 2) && hex_ok(func, 1, 1)
+}
+
+fn is_valid_usb_sys_id(s: &str) -> bool {
+    if s.is_empty() || s.len() > 64 {
+        return false;
+    }
+    let Some((bus, port_chain)) = s.split_once('-') else {
+        return false;
+    };
+    if bus.is_empty() || !bus.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    !port_chain.is_empty()
+        && port_chain
+            .split('.')
+            .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn validate_acpi_device_code(code: &str) -> Result<&str, SystemOpsError> {
     let s = code.trim();
     if !(2..=6).contains(&s.len())
@@ -101,21 +138,30 @@ fn read_trim(path: &Path) -> String {
 
 fn resolve_acpi_label(device: &str, sysfs_node: &str) -> String {
     if let Some(bdf) = sysfs_node.strip_prefix("pci:") {
+        if !is_pci_bdf(bdf) {
+            return sanitize_single_line(device, 32);
+        }
         let drv_link = Path::new("/sys/bus/pci/devices").join(bdf).join("driver");
         if let Ok(target) = fs::read_link(drv_link)
             && let Some(drv) = target.file_name().and_then(|s| s.to_str())
         {
-            return format!("{drv} ({bdf})");
+            let clean_drv = sanitize_single_line(drv, 48);
+            if !clean_drv.is_empty() {
+                return format!("{clean_drv} ({bdf})");
+            }
         }
         return bdf.to_string();
     }
-    device.to_string()
+    sanitize_single_line(device, 32)
 }
 
 /// Parse `/proc/acpi/wakeup` table lines (`Device S-state Status Sysfs node`).
 pub fn parse_proc_acpi_wakeup(raw: &str) -> Vec<AcpiWakeupEntry> {
     let mut out = Vec::new();
     for line in raw.lines() {
+        if out.len() >= MAX_WAKEUP_ENTRIES {
+            break;
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with("Device") {
             continue;
@@ -124,11 +170,14 @@ pub fn parse_proc_acpi_wakeup(raw: &str) -> Vec<AcpiWakeupEntry> {
         if cols.len() < 3 {
             continue;
         }
-        let device = cols[0].to_string();
-        let s_state = cols[1].to_string();
-        let enabled = cols[2].contains("enabled");
-        let sysfs_node = cols.get(3).copied().unwrap_or("").to_string();
-        let label = resolve_acpi_label(&device, &sysfs_node);
+        let device = sanitize_single_line(cols[0], 32);
+        if device.is_empty() {
+            continue;
+        }
+        let s_state = sanitize_single_line(cols[1], 16);
+        let enabled = cols[2].trim_start_matches('*') == "enabled";
+        let sysfs_node = sanitize_single_line(cols.get(3).copied().unwrap_or(""), 64);
+        let label = sanitize_single_line(&resolve_acpi_label(&device, &sysfs_node), 96);
         out.push(AcpiWakeupEntry {
             device,
             s_state,
@@ -147,8 +196,11 @@ pub fn scan_usb_wakeup_sources_in(sys_usb_root: &Path) -> Vec<UsbWakeupEntry> {
     };
     let mut out = Vec::new();
     for entry in rd.flatten() {
+        if out.len() >= MAX_WAKEUP_ENTRIES {
+            break;
+        }
         let sys_id = entry.file_name().to_string_lossy().into_owned();
-        if sys_id.starts_with("usb") || sys_id.contains(':') {
+        if !is_valid_usb_sys_id(&sys_id) {
             continue;
         }
         let p = entry.path();
@@ -161,10 +213,10 @@ pub fn scan_usb_wakeup_sources_in(sys_usb_root: &Path) -> Vec<UsbWakeupEntry> {
         if !is_hex4(&vid) || !is_hex4(&pid) || vid == "1d6b" {
             continue;
         }
-        let prod = read_trim(&p.join("product"));
-        let mfg = read_trim(&p.join("manufacturer"));
+        let prod = sanitize_single_line(&read_trim(&p.join("product")), 128);
+        let mfg = sanitize_single_line(&read_trim(&p.join("manufacturer")), 128);
         let label = match (mfg.is_empty(), prod.is_empty()) {
-            (false, false) => format!("{mfg} {prod}"),
+            (false, false) => sanitize_single_line(&format!("{mfg} {prod}"), 128),
             (true, false) => prod,
             (false, true) => mfg,
             (true, true) => format!("USB {vid}:{pid}"),
@@ -281,7 +333,7 @@ pub fn set_usb_wakeup_via_polkit(
     }
     let rules_path = Path::new(USB_WAKEUP_UDEV_PATH);
     let mut disabled = parse_existing_disabled_usb(
-        &crate::fs_safe::read_string_bounded_strict(rules_path, 256 * 1024, false)
+        &crate::fs_safe::read_string_bounded_strict(rules_path, 256 * 1024, true)
             .unwrap_or_default(),
     );
     disabled.retain(|(ev, ep)| !(ev == &v && ep == &p));
@@ -307,13 +359,7 @@ pub fn set_usb_wakeup_via_polkit(
     };
 
     let clean_sys_id = sys_id.trim();
-    let sys_id_arg = if !clean_sys_id.is_empty()
-        && !clean_sys_id.contains('/')
-        && !clean_sys_id.contains("..")
-        && clean_sys_id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
-    {
+    let sys_id_arg = if is_valid_usb_sys_id(clean_sys_id) {
         clean_sys_id.to_string()
     } else {
         String::new()
@@ -350,7 +396,7 @@ pub fn toggle_acpi_wakeup_via_polkit(device: &str, disable_persist: bool) -> Res
     let code = validate_acpi_device_code(device)?;
     let tf_path = Path::new(ACPI_WAKEUP_TMPFILES_PATH);
     let mut disabled = parse_existing_disabled_acpi(
-        &crate::fs_safe::read_string_bounded_strict(tf_path, 256 * 1024, false)
+        &crate::fs_safe::read_string_bounded_strict(tf_path, 256 * 1024, true)
             .unwrap_or_default(),
     );
     disabled.retain(|d| d != code);

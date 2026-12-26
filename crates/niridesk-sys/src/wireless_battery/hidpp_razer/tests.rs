@@ -53,3 +53,33 @@ fn descriptor_parser_caps_push_stack_and_udev_script_rejects_symlink() {
 
     assert!(PERIPHERAL_UDEV_PKEXEC_SCRIPT.contains("[ ! -L /etc/udev/rules.d/65-niridesk-rgb.rules ]"));
 }
+
+#[test]
+fn scanner_rejects_non_numeric_hidraw_names_and_overflowing_hid_id() {
+    use super::hidraw_io::scan_razer_hidraw_candidates_in;
+
+    let tmp = env::temp_dir().join(format!(
+        "niridesk-razer-scan-guard-{}-{}",
+        std::process::id(),
+        current_unix_ms()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    let sysfs = tmp.join("sysfs");
+    let dev = tmp.join("dev");
+    fs::create_dir_all(&dev).unwrap();
+
+    // Malformed non-numeric entry name must be skipped even with a valid Razer descriptor.
+    let bad_name = sysfs.join("hidraw_evil").join("device");
+    fs::create_dir_all(&bad_name).unwrap();
+    fs::write(bad_name.join("uevent"), "HID_ID=0003:00001532:000000B7\n").unwrap();
+    fs::write(bad_name.join("report_descriptor"), [0x95_u8, 0x5a, 0xb1]).unwrap();
+
+    // Overflowing VID (0x11532 truncates to 0x1532 if cast directly) must be rejected.
+    let overflow_vid = sysfs.join("hidraw0").join("device");
+    fs::create_dir_all(&overflow_vid).unwrap();
+    fs::write(overflow_vid.join("uevent"), "HID_ID=0003:00011532:000000B7\n").unwrap();
+    fs::write(overflow_vid.join("report_descriptor"), [0x95_u8, 0x5a, 0xb1]).unwrap();
+
+    assert!(scan_razer_hidraw_candidates_in(&sysfs, &dev).is_empty());
+    let _ = fs::remove_dir_all(&tmp);
+}

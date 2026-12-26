@@ -15,17 +15,21 @@ use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use zeroize::Zeroize;
 
-use super::super::PasskeyError;
 use super::super::crypto::{random_bytes, sha256_bytes};
 use super::super::vault::{SshKeyAlgorithm, SshKeyPublicRecord, UnlockedVault, now_unix_ms};
+use super::super::{PasskeyError, has_control_or_bidi, sanitize_label_text};
 use super::{SK_SSH_ED25519_TYPE, SSH_ED25519_TYPE, write_ssh_string};
+
+const MAX_SSH_COMMENT_CHARS: usize = 256;
+const MAX_SSH_APP_BYTES: usize = 255;
 
 /// Format OpenSSH wire public key blob and authorized_keys line for `ssh-ed25519`.
 pub fn format_openssh_ed25519_pubkey(pub_bytes: &[u8; 32], comment: &str) -> (Vec<u8>, String) {
     let mut blob = Vec::with_capacity(64);
     write_ssh_string(&mut blob, SSH_ED25519_TYPE.as_bytes());
     write_ssh_string(&mut blob, pub_bytes);
-    let line = format!("{SSH_ED25519_TYPE} {} {}", B64.encode(&blob), comment.trim());
+    let clean_comment = sanitize_label_text(comment, MAX_SSH_COMMENT_CHARS);
+    let line = format!("{SSH_ED25519_TYPE} {} {clean_comment}", B64.encode(&blob));
     (blob, line)
 }
 
@@ -39,10 +43,10 @@ pub fn format_openssh_sk_ed25519_pubkey(
     write_ssh_string(&mut blob, SK_SSH_ED25519_TYPE.as_bytes());
     write_ssh_string(&mut blob, pub_bytes);
     write_ssh_string(&mut blob, application.as_bytes());
+    let clean_comment = sanitize_label_text(comment, MAX_SSH_COMMENT_CHARS);
     let line = format!(
-        "{SK_SSH_ED25519_TYPE} {} {}",
-        B64.encode(&blob),
-        comment.trim()
+        "{SK_SSH_ED25519_TYPE} {} {clean_comment}",
+        B64.encode(&blob)
     );
     (blob, line)
 }
@@ -60,16 +64,24 @@ pub fn create_ssh_key(
     application: Option<&str>,
 ) -> Result<SshKeyPublicRecord, PasskeyError> {
     let clean_comment = comment.trim();
-    if clean_comment.is_empty() || clean_comment.contains('\n') || clean_comment.contains('\r') {
+    if clean_comment.is_empty()
+        || clean_comment.chars().count() > MAX_SSH_COMMENT_CHARS
+        || has_control_or_bidi(clean_comment)
+    {
         return Err(PasskeyError::Validation("invalid SSH key comment".into()));
     }
     let app = match algorithm {
         SshKeyAlgorithm::SshEd25519 => None,
         SshKeyAlgorithm::SkSshEd25519 => {
             let raw = application.unwrap_or("ssh:").trim();
-            if raw.is_empty() || !raw.starts_with("ssh:") {
+            if raw.is_empty()
+                || raw.len() > MAX_SSH_APP_BYTES
+                || !raw.starts_with("ssh:")
+                || raw.chars().any(char::is_whitespace)
+                || has_control_or_bidi(raw)
+            {
                 return Err(PasskeyError::Validation(
-                    "SK SSH application must start with 'ssh:'".into(),
+                    "SK SSH application must start with 'ssh:' without whitespace, control, or bidi chars".into(),
                 ));
             }
             Some(raw.to_string())

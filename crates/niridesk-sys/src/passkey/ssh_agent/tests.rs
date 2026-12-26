@@ -217,3 +217,52 @@ fn socket_bind_and_env_dropin_refuse_symlink_and_non_regular() {
     }
     assert!(dropin.is_dir());
 }
+
+#[test]
+fn ssh_key_rejects_bidi_control_and_bind_refuses_regular_file() {
+    let td = TempDir::new("bidi-sock");
+    let mut vault = new_test_vault(&td);
+    let bidi = "\u{061C}\u{200B}\u{202E}\u{2066}\u{2069}\u{FEFF}";
+
+    // Comments and SK application strings containing controls or Bidi marks must be rejected
+    assert!(create_ssh_key(&mut vault, &format!("dev{bidi}"), SshKeyAlgorithm::SshEd25519, None).is_err());
+    assert!(create_ssh_key(&mut vault, "dev\x1b[31m", SshKeyAlgorithm::SshEd25519, None).is_err());
+    assert!(
+        create_ssh_key(
+            &mut vault,
+            "dev",
+            SshKeyAlgorithm::SkSshEd25519,
+            Some(&format!("ssh:git{bidi}")),
+        )
+        .is_err()
+    );
+    assert!(
+        create_ssh_key(
+            &mut vault,
+            "dev",
+            SshKeyAlgorithm::SkSshEd25519,
+            Some("ssh:bad app"),
+        )
+        .is_err()
+    );
+
+    // Direct formatters sanitize Bidi/control chars from comments
+    let (_, ed_line) = format_openssh_ed25519_pubkey(&[0x42; 32], &format!("a{bidi}\x07\nb"));
+    assert!(ed_line.ends_with(" a b"));
+    let (_, sk_line) =
+        format_openssh_sk_ed25519_pubkey(&[0x42; 32], "ssh:git", &format!("u{bidi}\x1b"));
+    assert!(sk_line.ends_with(" u"));
+
+    // Regular non-socket file at socket_path must NOT be unlinked by bind()
+    let regular = td.0.join("existing.sock");
+    fs::write(&regular, b"do-not-delete").expect("write regular file");
+    let vault_arc = Arc::new(Mutex::new(vault));
+    let verify_fn = Arc::new(Mutex::new(|_: &SshSignRequestContext| {
+        SshUserVerifyOutcome::Approved
+    }));
+    let Err(err) = SshAgentServer::bind(regular.clone(), vault_arc, verify_fn) else {
+        panic!("expected bind to refuse regular file");
+    };
+    assert!(matches!(err, PasskeyError::Validation(_)));
+    assert!(regular.exists(), "regular file must remain intact");
+}

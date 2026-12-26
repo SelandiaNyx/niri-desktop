@@ -10,13 +10,15 @@
 //!   `SO_PEERCRED` (`cred.uid() == effective_uid()`), and rejects zero-length or `> 256 KiB` frames.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, Semaphore, watch};
+use zeroize::Zeroize;
 
 use crate::fs_safe;
 
@@ -24,6 +26,9 @@ use super::super::PasskeyError;
 use super::super::vault::UnlockedVault;
 use super::protocol::{SshSignRequestContext, SshUserVerifyOutcome, handle_ssh_agent_frame};
 use super::{MAX_SSH_FRAME_BYTES, SSH_AGENT_FAILURE};
+
+const MAX_CONCURRENT_CLIENTS: usize = 32;
+const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Async Tokio Unix domain socket OpenSSH agent server enforcing `SO_PEERCRED` same-UID access.
 pub struct SshAgentServer {
@@ -42,25 +47,34 @@ impl SshAgentServer {
     where
         F: FnMut(&SshSignRequestContext) -> SshUserVerifyOutcome + Send + 'static,
     {
+        if let Some(parent) = socket_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs_safe::ensure_owned_private_dir(parent)?;
+        }
         if let Ok(meta) = fs::symlink_metadata(&socket_path) {
             if meta.file_type().is_symlink() {
                 return Err(PasskeyError::Validation(
                     "refusing to replace symlink at SSH_AUTH_SOCK".into(),
                 ));
             }
-            let _ = fs::remove_file(&socket_path);
-        }
-        if let Some(parent) = socket_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs_safe::ensure_owned_private_dir(parent)?;
+            if !meta.file_type().is_socket() {
+                return Err(PasskeyError::Validation(
+                    "refusing to replace non-socket file at SSH_AUTH_SOCK".into(),
+                ));
+            }
+            fs::remove_file(&socket_path)?;
         }
         let listener = UnixListener::bind(&socket_path)?;
-        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))?;
+        if let Err(err) = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)) {
+            let _ = fs::remove_file(&socket_path);
+            return Err(err.into());
+        }
 
         let my_uid = fs_safe::effective_uid();
         let (stop_tx, mut stop_rx) = watch::channel(false);
         let locked = Arc::new(Mutex::new(false));
+        let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_CLIENTS));
 
         let task = tokio::spawn(async move {
             loop {
@@ -76,11 +90,15 @@ impl SshAgentServer {
                         if cred.uid() != my_uid {
                             continue;
                         }
+                        let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                            continue;
+                        };
                         let peer_pid = cred.pid().and_then(|p| u32::try_from(p).ok());
                         let v_clone = Arc::clone(&vault);
                         let l_clone = Arc::clone(&locked);
                         let f_clone = Arc::clone(&verify_fn);
                         tokio::spawn(async move {
+                            let _permit = permit;
                             let _ = serve_ssh_client(stream, peer_pid, v_clone, l_clone, f_clone).await;
                         });
                     }
@@ -129,18 +147,29 @@ where
 {
     let mut len_buf = [0_u8; 4];
     loop {
-        if stream.read_exact(&mut len_buf).await.is_err() {
+        if !matches!(
+            tokio::time::timeout(CLIENT_IO_TIMEOUT, stream.read_exact(&mut len_buf)).await,
+            Ok(Ok(_))
+        ) {
             break;
         }
         let len = u32::from_be_bytes(len_buf) as usize;
         if len == 0 || len > MAX_SSH_FRAME_BYTES {
             let fail = [SSH_AGENT_FAILURE];
-            let _ = stream.write_all(&(fail.len() as u32).to_be_bytes()).await;
-            let _ = stream.write_all(&fail).await;
+            let _ = tokio::time::timeout(
+                CLIENT_IO_TIMEOUT,
+                stream.write_all(&(fail.len() as u32).to_be_bytes()),
+            )
+            .await;
+            let _ = tokio::time::timeout(CLIENT_IO_TIMEOUT, stream.write_all(&fail)).await;
             break;
         }
         let mut req = vec![0_u8; len];
-        if stream.read_exact(&mut req).await.is_err() {
+        if !matches!(
+            tokio::time::timeout(CLIENT_IO_TIMEOUT, stream.read_exact(&mut req)).await,
+            Ok(Ok(_))
+        ) {
+            req.zeroize();
             break;
         }
         let resp = {
@@ -149,14 +178,20 @@ where
             let mut f = verify_fn.lock().await;
             handle_ssh_agent_frame(&mut v, &mut l, &req, peer_pid, |ctx| (*f)(ctx))
         };
-        if stream
-            .write_all(&(resp.len() as u32).to_be_bytes())
-            .await
-            .is_err()
-        {
+        req.zeroize();
+        let Ok(resp_len) = u32::try_from(resp.len()) else {
+            break;
+        };
+        if !matches!(
+            tokio::time::timeout(CLIENT_IO_TIMEOUT, stream.write_all(&resp_len.to_be_bytes())).await,
+            Ok(Ok(()))
+        ) {
             break;
         }
-        if stream.write_all(&resp).await.is_err() {
+        if !matches!(
+            tokio::time::timeout(CLIENT_IO_TIMEOUT, stream.write_all(&resp)).await,
+            Ok(Ok(()))
+        ) {
             break;
         }
     }

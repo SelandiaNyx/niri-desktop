@@ -13,7 +13,8 @@
 //! - `data_tools`: IPv4/IPv6 scope classifier & PTR lookup, `u64` bit inspector, and UTF-8 <-> lowercase hex encoder/decoder.
 //! - `net_crypto_tools`: IEEE 48-bit MAC & RFC 4291 EUI-64 derivation, offline read-only JWT decoder, and HTML entity encoder/decoder.
 //! - `systemd_tools`: Offline POSIX/`sysexits.h`/signal/systemd exit status lookup and `OnCalendar=` calculator.
-//! - `tests`, `tests_v5`, `tests_v6`, `tests_v7`, `tests_v8`, `tests_v9`, `tests_v10`, & `tests_v11`: Unit tests covering century leap cron, Bidi labels, `errno` aliases, ports, aspects, `vercmp`, exit codes, `OnCalendar=`, v6 engineering calculators, v7 MIME/ASCII/SemVer tools, v8 MAC/JWT/HTML tools, v9 IP/bits/hex tools, v10 SHA-512/CRC-32/case tools, and v11 slug/glob/IEEE-754 tools.
+//! - `text_metrics`: UTF-8/UTF-16 text metrics (`wc`), sanitized ASCII ROT13 cipher (`rot13`), and bidirectional `u128` ms duration converter (`dur`).
+//! - `tests`, `tests_v5`, `tests_v6`, `tests_v7`, `tests_v8`, `tests_v9`, `tests_v10`, `tests_v11`, & `tests_v12`: Unit tests covering century leap cron, Bidi labels, `errno` aliases, ports, aspects, `vercmp`, exit codes, `OnCalendar=`, v6 engineering calculators, v7 MIME/ASCII/SemVer tools, v8 MAC/JWT/HTML tools, v9 IP/bits/hex tools, v10 SHA-512/CRC-32/case tools, v11 slug/glob/IEEE-754 tools, and v12 `wc`/`rot13`/`dur` tools.
 //!
 //! - **Explicitly does NOT own**: Core crypto/encoding/CIDR tools (`core_tools.rs`) or launcher UI.
 
@@ -28,6 +29,7 @@ mod ports_and_display;
 mod ref_tools;
 mod systemd_tools;
 mod tables;
+mod text_metrics;
 mod unicode_utf8;
 
 #[cfg(test)]
@@ -46,6 +48,8 @@ mod tests_v9;
 mod tests_v10;
 #[cfg(test)]
 mod tests_v11;
+#[cfg(test)]
+mod tests_v12;
 
 pub(super) use arch_vercmp::eval_arch_vercmp;
 pub(super) use cron::eval_cron;
@@ -60,4 +64,5 @@ pub(super) use ports_and_display::{eval_display_aspect, eval_port_lookup};
 pub(super) use ref_tools::{eval_ascii, eval_mime, eval_semver};
 pub(super) use systemd_tools::{eval_exit_status, eval_oncalendar};
 pub(super) use tables::{eval_http_status, eval_linux_errno, eval_linux_signal};
+pub(super) use text_metrics::{eval_dur, eval_rot13, eval_wc};
 pub(super) use unicode_utf8::{eval_unicode_char, eval_utf8_bytes};

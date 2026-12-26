@@ -9,13 +9,17 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::io::{BufRead, BufReader, Read};
+use std::io::BufRead;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use super::pcie::{normalize_4hex_id, read_symlink_basename, read_sysfs_trimmed, split_hex_id_and_name};
-use super::{MAX_HWDATA_IDS_BYTES, USB_IDS_PATH, USB_SYSFS_ROOT};
+use super::sanitize_hw::{
+    MAX_HW_TEXT_CHARS, MAX_SYSFS_SCAN_ENTRIES, MAX_USB_CHILD_SCAN, for_each_hwdata_line,
+    open_hwdata_ids_reader, sanitize_hw_text,
+};
+use super::{USB_IDS_PATH, USB_SYSFS_ROOT};
 
 /// Discovered USB device node with speed, runtime power control, and bound interface drivers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,13 +58,9 @@ fn parse_usb_ids_reader<R: BufRead>(
     let mut out = UsbIdsSubset::default();
     let mut current_vendor: Option<String> = None;
 
-    for line_res in reader.lines() {
-        let Ok(raw_line) = line_res else {
-            break;
-        };
-        let trimmed_end = raw_line.trim_end_matches(['\r', '\n']);
+    for_each_hwdata_line(reader, |trimmed_end| {
         if trimmed_end.is_empty() || trimmed_end.starts_with('#') {
-            continue;
+            return true;
         }
         // `usb.ids` appends device classes / HID / audio terminal tables prefixed by these tags
         // after the vendor/device table; stop before them so hex IDs never collide with vendors.
@@ -70,11 +70,11 @@ fn parse_usb_ids_reader<R: BufRead>(
         .iter()
         .any(|tag| trimmed_end.starts_with(tag))
         {
-            break;
+            return false;
         }
 
         if trimmed_end.starts_with("\t\t") {
-            continue;
+            return true;
         }
         if let Some(rest) = trimmed_end.strip_prefix('\t') {
             if let Some(ref vid) = current_vendor
@@ -82,19 +82,26 @@ fn parse_usb_ids_reader<R: BufRead>(
             {
                 let key = (vid.clone(), pid);
                 if needed_devices.contains(&key) {
-                    out.devices.insert(key, prod_name.to_string());
+                    let clean = sanitize_hw_text(prod_name, MAX_HW_TEXT_CHARS);
+                    if !clean.is_empty() {
+                        out.devices.insert(key, clean);
+                    }
                 }
             }
-            continue;
+            return true;
         }
 
         if let Some((vid, vendor_name)) = split_hex_id_and_name(trimmed_end, 4) {
             if needed_vendors.contains(&vid) {
-                out.vendors.insert(vid.clone(), vendor_name.to_string());
+                let clean = sanitize_hw_text(vendor_name, MAX_HW_TEXT_CHARS);
+                if !clean.is_empty() {
+                    out.vendors.insert(vid.clone(), clean);
+                }
             }
             current_vendor = Some(vid);
         }
-    }
+        true
+    });
 
     out
 }
@@ -104,13 +111,9 @@ fn load_usb_ids_subset(
     needed_vendors: &HashSet<String>,
     needed_devices: &HashSet<(String, String)>,
 ) -> UsbIdsSubset {
-    let Some(path) = usb_ids_path else {
+    let Some(reader) = usb_ids_path.and_then(open_hwdata_ids_reader) else {
         return UsbIdsSubset::default();
     };
-    let Ok(file) = fs::File::open(path) else {
-        return UsbIdsSubset::default();
-    };
-    let reader = BufReader::new(file.take(MAX_HWDATA_IDS_BYTES));
     parse_usb_ids_reader(reader, needed_vendors, needed_devices)
 }
 
@@ -144,8 +147,12 @@ pub fn probe_usb_tree_in(usb_root: &Path, usb_ids_path: Option<&Path>) -> Vec<Us
     let mut iface_drivers_by_dev: HashMap<String, BTreeSet<String>> = HashMap::new();
     let mut device_dirs = Vec::new();
 
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
+    for entry in entries.flatten().take(MAX_SYSFS_SCAN_ENTRIES) {
+        let raw_name = entry.file_name().to_string_lossy().into_owned();
+        let name = sanitize_hw_text(&raw_name, 64);
+        if name.is_empty() || name != raw_name {
+            continue;
+        }
         let path = entry.path();
         if let Some((parent_id, _iface)) = name.split_once(':') {
             if let Some(drv) = read_symlink_basename(&path.join("driver")) {
@@ -187,7 +194,7 @@ pub fn probe_usb_tree_in(usb_root: &Path, usb_ids_path: Option<&Path>) -> Vec<Us
         // Also inspect child interface directories nested directly inside `dev_dir` (e.g. `3-10.4/3-10.4:1.0`).
         let iface_prefix = format!("{sysfs_id}:");
         if let Ok(children) = fs::read_dir(&dev_dir) {
-            for child in children.flatten() {
+            for child in children.flatten().take(MAX_USB_CHILD_SCAN) {
                 let cname = child.file_name().to_string_lossy().into_owned();
                 if cname.starts_with(&iface_prefix)
                     && let Some(drv) = read_symlink_basename(&child.path().join("driver"))

@@ -299,3 +299,41 @@ fn upsert_protects_new_entry_when_pinned_at_or_above_max_and_evicts_prior_unpinn
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn clipboard_bounds_reject_bad_inputs_and_handle_usize_max_limits_without_panic_or_wipe() {
+    let store = StateStore::open_in_memory().unwrap();
+    let id = store
+        .record_clipboard("text/plain", b"https://archlinux.org/", 100)
+        .unwrap();
+
+    // `usize::MAX` limit must neither panic in `clamp` nor wrap negative in SQLite `LIMIT`.
+    assert_eq!(store.prune_clipboard_ring(usize::MAX).unwrap(), 0);
+    assert_eq!(store.recent_clipboard(usize::MAX).unwrap().len(), 1);
+    assert_eq!(store.recent_clipboard_summaries(usize::MAX).unwrap().len(), 1);
+    assert_eq!(
+        store
+            .search_clipboard_summaries_filtered("", ClipboardCategory::Links, usize::MAX)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        store
+            .search_clipboard_summaries_filtered("arch", ClipboardCategory::Text, usize::MAX)
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        store.get_clipboard_payload(id).unwrap().as_deref(),
+        Some(&b"https://archlinux.org/"[..])
+    );
+
+    // Invalid MIME type, content hash, or zero limits fail safely.
+    assert!(store.upsert_clipboard("text/plain\u{202E}", &"a".repeat(64), b"x", 1).is_err());
+    assert!(store.upsert_clipboard("", &"a".repeat(64), b"x", 1).is_err());
+    assert!(store.upsert_clipboard("text/plain", "bad\nhash", b"x", 1).is_err());
+    assert!(store.recent_clipboard(0).unwrap().is_empty());
+    assert!(store.search_clipboard("arch", 0).unwrap().is_empty());
+}

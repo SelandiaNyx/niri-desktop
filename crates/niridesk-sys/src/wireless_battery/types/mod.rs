@@ -40,5 +40,7 @@ pub use normalize::{
     normalize_device_name, normalize_mac_key,
 };
 pub(super) use normalize::{
-    compose_vendor_model_name, extract_vid_pid_from_uevent, is_generic_device_name,
+    MAX_BATTERY_NAME_CHARS, MAX_BATTERY_PATH_CHARS, compose_vendor_model_name,
+    extract_vid_pid_from_uevent, is_bidi_format_char, is_generic_device_name,
+    sanitize_battery_text,
 };

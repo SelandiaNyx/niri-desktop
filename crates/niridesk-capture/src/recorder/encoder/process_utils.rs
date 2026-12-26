@@ -10,34 +10,51 @@
 use std::env;
 use std::fs;
 use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Component, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::error::CaptureError;
 
+/// Minimal safe `PATH` assigned to sanitized `ffmpeg` subprocesses after `env_clear()`.
+pub(super) const SANITIZED_PATH: &str =
+    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 pub(in crate::recorder) const MAX_FFMPEG_STDERR_BYTES: usize = 64 * 1024;
 const MAX_FFMPEG_PROBE_STDOUT_BYTES: usize = 2 * 1024 * 1024;
 
-/// Resolve a bare executable strictly within absolute, non-empty `$PATH` segments so subprocess
-/// launches never consult CWD or rely on the parent's `PATH` after `env_clear()`.
+/// Resolve a bare executable strictly within absolute, traversal-free, control-free `$PATH`
+/// segments so subprocess launches never consult CWD or rely on parent `PATH` after `env_clear()`.
 pub(super) fn resolve_bin_in_abs_path(bin: &str) -> Option<PathBuf> {
-    if bin.is_empty() || bin == "." || bin == ".." || bin.contains('/') || bin.contains('\0') {
+    if bin.is_empty()
+        || bin == "."
+        || bin.starts_with('-')
+        || bin.contains("..")
+        || bin.contains('/')
+        || bin.contains('\\')
+        || bin.contains('\0')
+        || bin.chars().any(char::is_control)
+    {
         return None;
     }
     let path_var = env::var_os("PATH")?;
     env::split_paths(&path_var).find_map(|dir| {
-        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+        let bytes = dir.as_os_str().as_bytes();
+        if bytes.is_empty()
+            || bytes.iter().any(|&b| b < 0x20 || b == 0x7f)
+            || dir.to_str().is_some_and(|s| s.chars().any(char::is_control))
+            || !dir.is_absolute()
+            || dir.components().any(|c| matches!(c, Component::ParentDir))
+        {
             return None;
         }
         let candidate = dir.join(bin);
         fs::metadata(&candidate)
-            .ok()
-            .filter(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
-            .map(|_| candidate)
+            .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+            .then_some(candidate)
     })
 }
 
@@ -79,10 +96,11 @@ pub(in crate::recorder) fn drain_stream_tail_bounded<R: Read>(
 }
 
 fn kill_process_group_and_reap(child: &mut Child) {
-    let pid = child.id() as libc::pid_t;
-    if pid > 0 {
-        // SAFETY: Child was spawned with `process_group(0)`, so `-pid` targets only the isolated
-        // child process group (the child plus any descendants).
+    if let Ok(pid) = libc::pid_t::try_from(child.id())
+        && pid > 0
+    {
+        // SAFETY: Child was spawned with `process_group(0)` and has not been reaped yet, so
+        // `-pid` targets only the isolated child process group (the child plus any descendants).
         unsafe {
             libc::kill(-pid, libc::SIGKILL);
         }
@@ -99,20 +117,18 @@ pub(in crate::recorder) fn wait_child_bounded(
     label: &str,
 ) -> Result<ExitStatus, CaptureError> {
     let started = Instant::now();
-    let deadline = started + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Ok(status),
             Ok(None) => {
-                let now = Instant::now();
-                if now >= deadline {
+                let elapsed = Instant::now().saturating_duration_since(started);
+                if elapsed >= timeout {
                     kill_process_group_and_reap(child);
                     return Err(CaptureError::CommandFailed(format!(
                         "{label} timed out after {}ms",
                         timeout.as_millis()
                     )));
                 }
-                let elapsed = now.saturating_duration_since(started);
                 let step = if elapsed < Duration::from_millis(50) {
                     Duration::from_millis(5)
                 } else if elapsed < Duration::from_millis(250) {
@@ -138,7 +154,9 @@ pub fn probe_ffmpeg_encoders() -> Result<String, CaptureError> {
     let mut child = Command::new(&ffmpeg_bin)
         .args(["-hide_banner", "-encoders"])
         .env_clear()
+        .env("PATH", SANITIZED_PATH)
         .env("LC_ALL", "C")
+        .env("NO_COLOR", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

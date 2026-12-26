@@ -5,7 +5,9 @@
 use std::io::Read;
 use std::path::Path;
 
-use super::{MAX_PROC_CMDLINE_BYTES, MAX_PROC_COMM_BYTES, MAX_PROCESS_NAME_CHARS};
+use super::{
+    MAX_PROC_CMDLINE_BYTES, MAX_PROC_COMM_BYTES, MAX_PROCESS_NAME_CHARS, sanitize_single_line_text,
+};
 
 pub(super) fn strip_simple_html_tags(input: &str) -> String {
     if !input.contains('<') {
@@ -69,16 +71,10 @@ fn cross_platform_basename(raw: &str) -> &str {
         .unwrap_or(raw)
 }
 
-/// Strip control characters / newlines and clamp process names to a safe display length.
+/// Strip control/Bidi characters, normalize whitespace, and clamp process names to a safe length.
 fn sanitize_process_name(raw: &str) -> Option<String> {
-    let cleaned: String = raw
-        .trim()
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(MAX_PROCESS_NAME_CHARS)
-        .collect();
-    let trimmed = cleaned.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
+    let cleaned = sanitize_single_line_text(raw, MAX_PROCESS_NAME_CHARS);
+    (!cleaned.is_empty()).then_some(cleaned)
 }
 
 fn read_bounded_bytes(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {

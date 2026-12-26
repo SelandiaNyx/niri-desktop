@@ -6,7 +6,24 @@
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
-use super::{MAX_NOTIFICATION_ENTRIES, StateStore, StoreError};
+use super::{
+    MAX_NOTIFICATION_ENTRIES, StateStore, StoreError, has_control_or_bidi, invalid_input,
+    sanitize_multiline_text, sanitize_single_line_text,
+};
+
+const MAX_NOTIF_APP_NAME_CHARS: usize = 128;
+const MAX_NOTIF_ICON_CHARS: usize = 512;
+const MAX_NOTIF_SUMMARY_CHARS: usize = 256;
+const MAX_NOTIF_BODY_CHARS: usize = 8_192;
+const MAX_NOTIF_CATEGORY_CHARS: usize = 128;
+const MAX_NOTIF_ACTIONS: usize = 32;
+const MAX_NOTIF_ACTION_KEY_CHARS: usize = 128;
+const MAX_NOTIF_ACTION_LABEL_CHARS: usize = 128;
+const MAX_NOTIF_ACTIONS_JSON_BYTES: usize = 16 * 1024;
+const MAX_NOTIF_LIST_LIMIT: usize = 10_000;
+const MAX_NOTIFICATION_RULES: usize = 512;
+const MAX_NOTIFICATION_RULE_ID_BYTES: usize = 256;
+const MAX_NOTIFICATION_RULE_JSON_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewNotification {
@@ -42,18 +59,37 @@ pub struct NotificationRow {
 impl StateStore {
     /// Persist a notification in the `notifications` archive and return its SQLite row ID.
     pub fn insert_notification(&self, notif: &NewNotification) -> Result<i64, StoreError> {
-        let actions_json = serde_json::to_string(&notif.actions)?;
+        let app_name = sanitize_single_line_text(&notif.app_name, MAX_NOTIF_APP_NAME_CHARS);
+        let app_icon = sanitize_single_line_text(&notif.app_icon, MAX_NOTIF_ICON_CHARS);
+        let summary = sanitize_single_line_text(&notif.summary, MAX_NOTIF_SUMMARY_CHARS);
+        let body = sanitize_multiline_text(&notif.body, MAX_NOTIF_BODY_CHARS);
+        let category = sanitize_single_line_text(&notif.category, MAX_NOTIF_CATEGORY_CHARS);
+        let actions: Vec<(String, String)> = notif
+            .actions
+            .iter()
+            .take(MAX_NOTIF_ACTIONS)
+            .map(|(k, v)| {
+                (
+                    sanitize_single_line_text(k, MAX_NOTIF_ACTION_KEY_CHARS),
+                    sanitize_single_line_text(v, MAX_NOTIF_ACTION_LABEL_CHARS),
+                )
+            })
+            .collect();
+        let actions_json = serde_json::to_string(&actions)?;
+        if actions_json.len() > MAX_NOTIF_ACTIONS_JSON_BYTES {
+            return Err(invalid_input("notification actions payload too large"));
+        }
         self.conn.execute(
             "INSERT INTO notifications
                  (external_id, app_name, app_icon, summary, body, category, urgency, actions_json, timestamp_ms, is_read)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 notif.external_id.map(i64::from),
-                notif.app_name,
-                notif.app_icon,
-                notif.summary,
-                notif.body,
-                notif.category,
+                app_name,
+                app_icon,
+                summary,
+                body,
+                category,
                 i64::from(notif.urgency),
                 actions_json,
                 notif.timestamp_ms,
@@ -70,7 +106,8 @@ impl StateStore {
         let total: i64 =
             self.conn
                 .query_row("SELECT COUNT(*) FROM notifications", [], |r| r.get(0))?;
-        let excess = total - (max_entries as i64);
+        let cap = i64::try_from(max_entries).unwrap_or(i64::MAX);
+        let excess = total.saturating_sub(cap);
         if excess <= 0 {
             return Ok(0);
         }
@@ -92,6 +129,10 @@ impl StateStore {
         limit: usize,
         unread_only: bool,
     ) -> Result<Vec<NotificationRow>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let bounded_limit = i64::try_from(limit.min(MAX_NOTIF_LIST_LIMIT)).unwrap_or(i64::MAX);
         let sql = if unread_only {
             "SELECT id, external_id, app_name, app_icon, summary, body, category, urgency, actions_json, timestamp_ms, is_read
              FROM notifications
@@ -105,10 +146,14 @@ impl StateStore {
              LIMIT ?1"
         };
         let mut stmt = self.conn.prepare_cached(sql)?;
-        let rows = stmt.query_map(params![limit as i64], |row| {
+        let rows = stmt.query_map(params![bounded_limit], |row| {
             let actions_raw: String = row.get(8)?;
-            let actions: Vec<(String, String)> =
-                serde_json::from_str(&actions_raw).unwrap_or_default();
+            let mut actions: Vec<(String, String)> = if actions_raw.len() <= MAX_NOTIF_ACTIONS_JSON_BYTES {
+                serde_json::from_str(&actions_raw).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            actions.truncate(MAX_NOTIF_ACTIONS);
             Ok(NotificationRow {
                 id: row.get(0)?,
                 external_id: row
@@ -170,30 +215,36 @@ impl StateStore {
     /// Prune notifications older than the newest `max_keep` rows without loading notification
     /// `body` text, returning deleted `external_id`s so callers can prune in-memory maps cheaply.
     pub fn prune_notifications_beyond(&self, max_keep: usize) -> Result<Vec<u32>, StoreError> {
-        let keep = max_keep.max(1) as i64;
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT id, external_id FROM notifications ORDER BY timestamp_ms DESC, id DESC LIMIT -1 OFFSET ?1",
-        )?;
-        let stale: Vec<(i64, Option<u32>)> = stmt
-            .query_map(params![keep], |row| {
+        let keep = i64::try_from(max_keep.max(1)).unwrap_or(i64::MAX);
+        let tx = self.begin_immediate()?;
+        let stale: Vec<(i64, Option<u32>)> = {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT id, external_id FROM notifications ORDER BY timestamp_ms DESC, id DESC LIMIT -1 OFFSET ?1",
+            )?;
+            let rows = stmt.query_map(params![keep], |row| {
                 let id: i64 = row.get(0)?;
                 let ext: Option<i64> = row.get(1)?;
                 Ok((id, ext.and_then(|v| u32::try_from(v).ok())))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
         if stale.is_empty() {
+            tx.commit()?;
             return Ok(Vec::new());
         }
-        let mut del_stmt = self
-            .conn
-            .prepare_cached("DELETE FROM notifications WHERE id = ?1")?;
         let mut removed_ext_ids = Vec::new();
-        for (id, ext) in stale {
-            let _ = del_stmt.execute(params![id])?;
-            if let Some(ext_id) = ext {
-                removed_ext_ids.push(ext_id);
+        {
+            let mut del_stmt = self
+                .conn
+                .prepare_cached("DELETE FROM notifications WHERE id = ?1")?;
+            for (id, ext) in stale {
+                let _ = del_stmt.execute(params![id])?;
+                if let Some(ext_id) = ext {
+                    removed_ext_ids.push(ext_id);
+                }
             }
         }
+        tx.commit()?;
         Ok(removed_ext_ids)
     }
 
@@ -207,14 +258,27 @@ impl StateStore {
         &mut self,
         rows: &[(String, String)],
     ) -> Result<(), StoreError> {
+        if rows.len() > MAX_NOTIFICATION_RULES {
+            return Err(invalid_input("too many notification rules"));
+        }
+        for (id, json_str) in rows {
+            if id.is_empty() || id.len() > MAX_NOTIFICATION_RULE_ID_BYTES || has_control_or_bidi(id)
+            {
+                return Err(invalid_input("invalid notification rule id"));
+            }
+            if json_str.len() > MAX_NOTIFICATION_RULE_JSON_BYTES {
+                return Err(invalid_input("notification rule JSON exceeds 64 KiB limit"));
+            }
+        }
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute("DELETE FROM notification_rules", [])?;
         for (idx, (id, json_str)) in rows.iter().enumerate() {
+            let pos = i64::try_from(idx).unwrap_or(i64::MAX);
             tx.execute(
                 "INSERT INTO notification_rules (id, position, rule_json) VALUES (?1, ?2, ?3)",
-                params![id, idx as i64, json_str],
+                params![id, pos, json_str],
             )?;
         }
         tx.commit()?;

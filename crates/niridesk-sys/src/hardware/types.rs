@@ -81,11 +81,17 @@ pub struct GpuEngineUtilization {
 
 impl GpuEngineUtilization {
     pub fn max_busy_percent(&self) -> f32 {
-        self.render_3d_percent
-            .max(self.video_decode_percent)
-            .max(self.video_enhance_percent)
-            .max(self.copy_percent)
-            .max(self.compute_percent)
+        [
+            self.render_3d_percent,
+            self.video_decode_percent,
+            self.video_enhance_percent,
+            self.copy_percent,
+            self.compute_percent,
+        ]
+        .into_iter()
+        .filter(|v| v.is_finite())
+        .fold(0.0_f32, f32::max)
+        .clamp(0.0, 100.0)
     }
 }
 
@@ -159,7 +165,7 @@ impl SystemTelemetrySnapshot {
     pub fn memory_temp_c(&self) -> Option<f32> {
         self.nvme_temps
             .iter()
-            .filter(|s| matches!(s.subsystem.as_str(), "spd5118" | "jc42"))
+            .filter(|s| matches!(s.subsystem.as_str(), "spd5118" | "jc42") && s.temp_c.is_finite())
             .map(|s| s.temp_c)
             .fold(None, |acc: Option<f32>, t| Some(acc.map_or(t, |a| a.max(t))))
     }
@@ -207,6 +213,54 @@ pub(super) fn read_trimmed_sysfs(path: &Path) -> Option<String> {
 
 pub(super) fn read_u64_sysfs(path: &Path) -> Option<u64> {
     read_trimmed_sysfs(path)?.parse().ok()
+}
+
+/// Canonical 17-character Unicode Bidi override/isolate and invisible format character matcher.
+pub(super) fn is_bidi_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Sanitize kernel/firmware-provided display names (GPU models, NVMe/hwmon labels, cpufreq tokens).
+/// Collapses whitespace BEFORE checking `is_control()` so tabs/newlines become spaces instead of
+/// concatenating adjacent words, and strips canonical Bidi/format and non-whitespace control chars.
+pub(super) fn sanitize_display_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_ws = true;
+    for ch in raw.chars() {
+        if is_bidi_format_char(ch) {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        out.push(ch);
+        prev_ws = false;
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// Convert hwmon millidegrees Celsius into a finite, physically plausible `f32` temperature.
+pub(super) fn millidegrees_to_celsius(mc: i64) -> Option<f32> {
+    let celsius = mc as f64 / 1000.0;
+    (celsius.is_finite() && (-50.0..=250.0).contains(&celsius)).then_some(celsius as f32)
 }
 
 pub(super) fn read_i64_sysfs(path: &Path) -> Option<i64> {

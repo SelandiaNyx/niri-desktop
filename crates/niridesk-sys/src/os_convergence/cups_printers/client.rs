@@ -20,14 +20,14 @@ use tokio::net::UnixStream;
 use crate::system_ops::SystemOpsError;
 
 use super::codec::{
-    TAG_KEYWORD, TAG_PRINTER_ATTRS, TAG_URI, encode_ipp_request, parse_ipp_response,
-    validate_cups_printer_name,
+    MAX_IPP_RESPONSE_BYTES, TAG_KEYWORD, TAG_PRINTER_ATTRS, TAG_URI, encode_ipp_request,
+    parse_ipp_response, validate_cups_printer_name,
 };
 use super::extract::{attr_str, extract_jobs, extract_printers};
 use super::{CupsSnapshot, DEFAULT_CUPS_SOCKET_PATH, IppAttr, IppResponse};
 
 const CUPS_TIMEOUT: Duration = Duration::from_millis(600);
-const MAX_IPP_RESPONSE_BYTES: usize = 128 * 1024;
+const MAX_HTTP_HEADER_BYTES: usize = 8 * 1024;
 
 // IPP operation codes (RFC 8011 & CUPS extensions)
 const OP_CANCEL_JOB: u16 = 0x0008;
@@ -43,6 +43,9 @@ async fn send_ipp_http(
     http_path: &str,
     ipp_body: &[u8],
 ) -> Result<IppResponse, String> {
+    if !http_path.starts_with('/') || http_path.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err("invalid CUPS HTTP request path".to_string());
+    }
     let work = async {
         let mut stream = UnixStream::connect(sock_path)
             .await
@@ -59,14 +62,38 @@ async fn send_ipp_http(
 
         let mut buf = Vec::with_capacity(4096);
         stream
-            .take(MAX_IPP_RESPONSE_BYTES as u64)
+            .take((MAX_IPP_RESPONSE_BYTES as u64).saturating_add(1))
             .read_to_end(&mut buf)
             .await
             .map_err(|e| e.to_string())?;
-        let sep = buf
+        if buf.len() > MAX_IPP_RESPONSE_BYTES {
+            return Err("CUPS IPP response exceeded 128 KiB limit".to_string());
+        }
+        let header_slice = &buf[..buf.len().min(MAX_HTTP_HEADER_BYTES)];
+        let sep = header_slice
             .windows(4)
             .position(|w| w == b"\r\n\r\n")
             .ok_or_else(|| "invalid HTTP response from CUPS".to_string())?;
+        let status_end = header_slice[..sep]
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .unwrap_or(sep);
+        let status_line = std::str::from_utf8(&header_slice[..status_end])
+            .map_err(|_| "invalid HTTP status line from CUPS".to_string())?;
+        let mut parts = status_line.split_whitespace();
+        let version = parts.next().unwrap_or("");
+        let code = parts.next().unwrap_or("");
+        if !version.starts_with("HTTP/1.") {
+            return Err("unsupported HTTP version from CUPS".to_string());
+        }
+        if code != "200" {
+            let safe_code = if code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit()) {
+                code
+            } else {
+                "invalid"
+            };
+            return Err(format!("CUPS HTTP error status {safe_code}"));
+        }
         parse_ipp_response(&buf[sep + 4..])
     };
     tokio::time::timeout(CUPS_TIMEOUT, work)
@@ -183,6 +210,11 @@ pub async fn cups_set_printer_paused(
 
 /// Cancel a queued print job via IPP 2.0.
 pub async fn cups_cancel_job(sock_path: &Path, job_id: u32) -> Result<(), SystemOpsError> {
+    if job_id == 0 || i32::try_from(job_id).is_err() {
+        return Err(SystemOpsError::Validation(format!(
+            "invalid CUPS job id: {job_id}"
+        )));
+    }
     let uri = format!("ipp://localhost/jobs/{job_id}");
     let req = encode_ipp_request(
         OP_CANCEL_JOB,

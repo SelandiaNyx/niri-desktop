@@ -376,3 +376,72 @@ use std::time::Instant;
 
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn sanitizers_temp_bounds_and_non_finite_guards_hold() {
+        let all_bidi = "\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}";
+        let dirty = format!("  NVMe\t\tModel{all_bidi}\x07\x1b[X]  ");
+        assert_eq!(sanitize_display_name(&dirty), "NVMe Model[X]");
+        assert_eq!(
+            identify_gpu_model("1234\u{202E}", "abcd\x07", "drm"),
+            "DRM GPU (1234:abcd)"
+        );
+
+        assert_eq!(millidegrees_to_celsius(45_500), Some(45.5));
+        assert_eq!(millidegrees_to_celsius(-50_000), Some(-50.0));
+        assert_eq!(millidegrees_to_celsius(250_000), Some(250.0));
+        assert_eq!(millidegrees_to_celsius(250_001), None);
+        assert_eq!(millidegrees_to_celsius(-50_001), None);
+        assert_eq!(millidegrees_to_celsius(i64::MAX), None);
+        assert_eq!(millidegrees_to_celsius(i64::MIN), None);
+
+        let eng = GpuEngineUtilization {
+            render_3d_percent: f32::NAN,
+            video_decode_percent: f32::INFINITY,
+            video_enhance_percent: f32::NEG_INFINITY,
+            copy_percent: 12.5,
+            compute_percent: -5.0,
+        };
+        assert_eq!(eng.max_busy_percent(), 12.5);
+
+        let snap = SystemTelemetrySnapshot {
+            cpu: CpuTelemetry {
+                usage_percent: 0.0,
+                per_core_percent: Vec::new(),
+                cur_freq_mhz: 0,
+                min_freq_mhz: 0,
+                max_freq_mhz: 0,
+                scaling_driver: String::new(),
+                scaling_governor: String::new(),
+                epp: None,
+                available_epp: Vec::new(),
+                package_temp_c: None,
+            },
+            memory: MemoryTelemetry {
+                total_bytes: 0,
+                available_bytes: 0,
+                used_bytes: 0,
+                usage_percent: 0.0,
+                swap_total_bytes: 0,
+                swap_free_bytes: 0,
+                swap_used_bytes: 0,
+                swap_usage_percent: 0.0,
+            },
+            disks: Vec::new(),
+            nvme_temps: vec![
+                ThermalSensor {
+                    subsystem: "spd5118".into(),
+                    label: "DIMM0".into(),
+                    temp_c: f32::NAN,
+                },
+                ThermalSensor {
+                    subsystem: "jc42".into(),
+                    label: "DIMM1".into(),
+                    temp_c: 41.0,
+                },
+            ],
+            gpus: Vec::new(),
+            network: NetworkTelemetry::default(),
+        };
+        assert_eq!(snap.memory_temp_c(), Some(41.0));
+    }

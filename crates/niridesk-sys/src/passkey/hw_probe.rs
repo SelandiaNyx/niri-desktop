@@ -14,6 +14,7 @@ use std::ffi::CString;
 use std::fs;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::Duration;
 
@@ -139,7 +140,7 @@ fn parse_hid_uevent(uevent: &str) -> (String, u16, u16) {
     let mut pid = 0_u16;
     for line in uevent.lines() {
         if let Some(v) = line.strip_prefix("HID_NAME=") {
-            name = v.trim().to_string();
+            name = super::sanitize_label_text(v, 128);
         } else if let Some(v) = line.strip_prefix("HID_ID=") {
             // Format: BUS:VVVVVVVV:PPPPPPPP
             let mut parts = v.trim().split(':');
@@ -166,10 +167,17 @@ pub fn scan_fido_hid_devices_in(sys_hidraw_root: &Path) -> Vec<FidoHidDeviceInfo
     };
     let mut out = Vec::new();
     for entry in entries.flatten() {
-        let hidraw_name = entry.file_name().to_string_lossy().into_owned();
+        let hidraw_name = super::sanitize_label_text(&entry.file_name().to_string_lossy(), 64);
+        if hidraw_name.is_empty() {
+            continue;
+        }
         let dev_dir = entry.path().join("device");
         let desc_path = dev_dir.join("report_descriptor");
-        let Ok(file) = fs::File::open(desc_path) else {
+        let Ok(file) = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(desc_path)
+        else {
             continue;
         };
         let mut desc = Vec::new();
@@ -233,13 +241,17 @@ async fn open_secret_service() -> Result<(Connection, OwnedObjectPath, OwnedObje
         .await
         .map_err(|_| PasskeyError::KeyringUnavailable("D-Bus connect timed out".into()))?
         .map_err(|e| PasskeyError::KeyringUnavailable(e.to_string()))?;
-    let svc = Proxy::new(
-        &conn,
-        "org.freedesktop.secrets",
-        "/org/freedesktop/secrets",
-        "org.freedesktop.Secret.Service",
+    let svc = tokio::time::timeout(
+        SECRET_SERVICE_TIMEOUT,
+        Proxy::new(
+            &conn,
+            "org.freedesktop.secrets",
+            "/org/freedesktop/secrets",
+            "org.freedesktop.Secret.Service",
+        ),
     )
     .await
+    .map_err(|_| PasskeyError::KeyringUnavailable("Service proxy timed out".into()))?
     .map_err(|e| PasskeyError::KeyringUnavailable(e.to_string()))?;
     let (_out_param, session_path): (OwnedValue, OwnedObjectPath) = tokio::time::timeout(
         SECRET_SERVICE_TIMEOUT,
@@ -258,15 +270,24 @@ async fn open_secret_service() -> Result<(Connection, OwnedObjectPath, OwnedObje
     if col_path.as_str() == "/" {
         return Err(PasskeyError::KeyringUnavailable("no default collection".into()));
     }
-    let col = Proxy::new(
-        &conn,
-        "org.freedesktop.secrets",
-        col_path.as_str(),
-        "org.freedesktop.Secret.Collection",
+    let col = tokio::time::timeout(
+        SECRET_SERVICE_TIMEOUT,
+        Proxy::new(
+            &conn,
+            "org.freedesktop.secrets",
+            col_path.as_str(),
+            "org.freedesktop.Secret.Collection",
+        ),
     )
     .await
+    .map_err(|_| PasskeyError::KeyringUnavailable("Collection proxy timed out".into()))?
     .map_err(|e| PasskeyError::KeyringUnavailable(e.to_string()))?;
-    if col.get_property::<bool>("Locked").await.unwrap_or(true) {
+    let locked = tokio::time::timeout(SECRET_SERVICE_TIMEOUT, col.get_property::<bool>("Locked"))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(true);
+    if locked {
         return Err(PasskeyError::KeyringLocked);
     }
     Ok((conn, session_path, col_path))
@@ -275,13 +296,17 @@ async fn open_secret_service() -> Result<(Connection, OwnedObjectPath, OwnedObje
 /// Store the base64-encoded vault master key in the unlocked session Secret Service keyring.
 pub async fn store_master_key_secret_service(key_b64: &str) -> Result<(), PasskeyError> {
     let (conn, session_path, col_path) = open_secret_service().await?;
-    let col = Proxy::new(
-        &conn,
-        "org.freedesktop.secrets",
-        col_path.as_str(),
-        "org.freedesktop.Secret.Collection",
+    let col = tokio::time::timeout(
+        SECRET_SERVICE_TIMEOUT,
+        Proxy::new(
+            &conn,
+            "org.freedesktop.secrets",
+            col_path.as_str(),
+            "org.freedesktop.Secret.Collection",
+        ),
     )
     .await
+    .map_err(|_| PasskeyError::KeyringUnavailable("Collection proxy timed out".into()))?
     .map_err(|e| PasskeyError::KeyringUnavailable(e.to_string()))?;
     let mut attrs: HashMap<&str, &str> = HashMap::new();
     attrs.insert("application", SECRET_APP_TAG);
@@ -307,13 +332,17 @@ pub async fn store_master_key_secret_service(key_b64: &str) -> Result<(), Passke
 /// Load the base64-encoded vault master key from the unlocked session Secret Service keyring.
 pub async fn load_master_key_secret_service() -> Result<Option<SensitiveBytes>, PasskeyError> {
     let (conn, session_path, _col_path) = open_secret_service().await?;
-    let svc = Proxy::new(
-        &conn,
-        "org.freedesktop.secrets",
-        "/org/freedesktop/secrets",
-        "org.freedesktop.Secret.Service",
+    let svc = tokio::time::timeout(
+        SECRET_SERVICE_TIMEOUT,
+        Proxy::new(
+            &conn,
+            "org.freedesktop.secrets",
+            "/org/freedesktop/secrets",
+            "org.freedesktop.Secret.Service",
+        ),
     )
     .await
+    .map_err(|_| PasskeyError::KeyringUnavailable("Service proxy timed out".into()))?
     .map_err(|e| PasskeyError::KeyringUnavailable(e.to_string()))?;
     let mut attrs: HashMap<&str, &str> = HashMap::new();
     attrs.insert("application", SECRET_APP_TAG);
@@ -330,13 +359,17 @@ pub async fn load_master_key_secret_service() -> Result<Option<SensitiveBytes>, 
         }
         return Ok(None);
     };
-    let item = Proxy::new(
-        &conn,
-        "org.freedesktop.secrets",
-        item_path.as_str(),
-        "org.freedesktop.Secret.Item",
+    let item = tokio::time::timeout(
+        SECRET_SERVICE_TIMEOUT,
+        Proxy::new(
+            &conn,
+            "org.freedesktop.secrets",
+            item_path.as_str(),
+            "org.freedesktop.Secret.Item",
+        ),
     )
     .await
+    .map_err(|_| PasskeyError::KeyringUnavailable("Item proxy timed out".into()))?
     .map_err(|e| PasskeyError::KeyringUnavailable(e.to_string()))?;
     let (_sess, _params, value, _ct): (OwnedObjectPath, Vec<u8>, Vec<u8>, String) =
         tokio::time::timeout(SECRET_SERVICE_TIMEOUT, item.call("GetSecret", &(session_path,)))

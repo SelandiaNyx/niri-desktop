@@ -8,15 +8,17 @@
 //! - **Security boundaries**:
 //!   - Persists input PNG bytes strictly via an RAII `O_CREAT | O_EXCL | O_NOFOLLOW | 0o600` temp
 //!     file under `crate::output::private_runtime_or_temp_dir("capture-qr")`, deleted on drop.
-//!   - Runs `zbarimg` with `env_clear()`, minimal `LC_ALL=C`, `process_group(0)`, strict timeout,
-//!     and `libc::kill(-pid, SIGKILL)` + `wait()` cleanup (zero zombies).
+//!   - Runs `zbarimg` with `env_clear()`, sanitized `PATH`, `LC_ALL=C`, `NO_COLOR=1`, strict
+//!     absolute executable validation, `process_group(0)`, strict timeout, and
+//!     `libc::kill(-pid, SIGKILL)` + `wait()` cleanup (zero zombies).
 //!   - Always invoke from a worker thread (`gio::spawn_blocking`), never on the GTK main loop.
 
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -36,8 +38,31 @@ pub const MAX_QR_STDOUT_BYTES: usize = 64 * 1024;
 /// Strict upper bound on captured `zbarimg` stderr bytes (`16 KiB`).
 const MAX_QR_STDERR_BYTES: usize = 16 * 1024;
 
+/// Minimal safe `PATH` assigned after `env_clear()` so helper tools never inherit parent `PATH`.
+const SANITIZED_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
 /// `zbarimg` exit code indicating the image decoded cleanly with zero barcodes present.
 const ZBAR_EXIT_NO_CODES: i32 = 4;
+
+/// Require an absolute, traversal-free, control-free regular executable path.
+/// `fs::metadata` follows symlinks (e.g. `/bin/sh -> bash`) while rejecting broken links,
+/// directories, FIFOs, sockets, device nodes, and non-executable files.
+fn is_valid_abs_executable(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.is_empty()
+        || bytes.iter().any(|&b| b < 0x20 || b == 0x7f)
+        || path
+            .to_str()
+            .is_some_and(|s| s.chars().any(char::is_control))
+        || !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return false;
+    }
+    fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+}
 
 static QR_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -107,10 +132,12 @@ fn read_stream_capped<R: Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
 
 /// Kill the entire isolated subprocess group and reap the child to guarantee zero zombies.
 fn kill_process_group_and_reap(child: &mut Child) {
-    let pid = child.id() as libc::pid_t;
-    if pid > 0 {
-        // SAFETY: Child was spawned with `.process_group(0)`, so `-pid` targets only the isolated
-        // subprocess group (the child plus any descendants holding stdout/stderr pipes open).
+    if let Ok(pid) = libc::pid_t::try_from(child.id())
+        && pid > 0
+    {
+        // SAFETY: Child was spawned with `.process_group(0)` and has not been reaped yet, so
+        // `-pid` targets only the isolated subprocess group (the child plus any descendants
+        // holding stdout/stderr pipes open).
         unsafe {
             libc::kill(-pid, libc::SIGKILL);
         }
@@ -134,8 +161,9 @@ pub(crate) fn qr_poll_interval(elapsed: Duration) -> Duration {
     }
 }
 
-/// Run an isolated binary with `env_clear()`, minimal `LC_ALL=C`, `process_group(0)`, bounded
-/// stdout/stderr readers, and strict timeout + process-group kill/reap.
+/// Run an isolated binary with `env_clear()`, sanitized `PATH`, `LC_ALL=C`, `NO_COLOR=1`,
+/// strict executable validation, `process_group(0)`, bounded stdout/stderr readers, and strict
+/// timeout + process-group kill/reap.
 ///
 /// Must be called on a background worker thread (never directly on the GTK main loop).
 pub(super) fn run_isolated_bounded(
@@ -144,10 +172,17 @@ pub(super) fn run_isolated_bounded(
     timeout: Duration,
     max_stdout: usize,
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), CaptureError> {
+    if !is_valid_abs_executable(bin_path) {
+        return Err(CaptureError::CommandFailed(
+            "rejected invalid or non-executable binary path".into(),
+        ));
+    }
     let mut child = Command::new(bin_path)
         .args(args)
         .env_clear()
+        .env("PATH", SANITIZED_PATH)
         .env("LC_ALL", "C")
+        .env("NO_COLOR", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -175,13 +210,12 @@ pub(super) fn run_isolated_bounded(
     });
 
     let started = Instant::now();
-    let deadline = started + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {
-                let now = Instant::now();
-                if now >= deadline {
+                let elapsed = Instant::now().saturating_duration_since(started);
+                if elapsed >= timeout {
                     kill_process_group_and_reap(&mut child);
                     if let Some(h) = stdout_handle {
                         let _ = h.join();
@@ -194,7 +228,7 @@ pub(super) fn run_isolated_bounded(
                         timeout.as_millis()
                     )));
                 }
-                thread::sleep(qr_poll_interval(now.saturating_duration_since(started)));
+                thread::sleep(qr_poll_interval(elapsed));
             }
             Err(err) => {
                 kill_process_group_and_reap(&mut child);
@@ -228,7 +262,9 @@ pub fn scan_png_bytes_for_qr(
     png_bytes: &[u8],
     copy_result: bool,
 ) -> Result<QrScanResult, CaptureError> {
-    let Some(bin_path) = find_command_in_path("zbarimg").filter(|p| p.is_absolute()) else {
+    let Some(bin_path) =
+        find_command_in_path("zbarimg").filter(|p| is_valid_abs_executable(p))
+    else {
         return Err(CaptureError::MissingTool("zbarimg".into()));
     };
 

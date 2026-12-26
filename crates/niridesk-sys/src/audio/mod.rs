@@ -32,9 +32,9 @@ pub fn pulse_library_version() -> String {
         return String::from("unknown");
     }
     // SAFETY: Non-null static string from `libpulse`.
-    unsafe { CStr::from_ptr(ptr) }
-        .to_string_lossy()
-        .into_owned()
+    let raw = unsafe { CStr::from_ptr(ptr) }.to_string_lossy();
+    pulse_client::sanitize_audio_text(&raw, pulse_client::MAX_AUDIO_META_CHARS)
+        .unwrap_or_else(|| String::from("unknown"))
 }
 
 #[derive(Debug, Error)]

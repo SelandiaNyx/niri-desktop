@@ -25,4 +25,5 @@ mod tests;
 
 pub use proc_parse::{parse_proc_diskstats, parse_proc_net_dev};
 pub use sampler::{ResourceIoSampler, compute_resource_io_snapshot};
+pub(super) use sanitize::sanitize_single_line;
 pub use sysfs_probe::{classify_net_interface_in, discover_physical_whole_disks_in};

@@ -601,3 +601,176 @@ use zbus::{OwnedVariant, Proxy, Structure, Variant};
         assert_eq!(snap.owner_pid, None);
         assert_eq!(snap.process_name, None);
     }
+
+    #[test]
+    fn sanitizes_bidi_controls_and_caps_menu_tooltip_proc_and_service_fields() {
+        let all_bidi = "\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}";
+
+        // Whitespace-first single-line & multiline sanitization strips all 17 canonical Bidi chars.
+        let dirty_label = format!("  _Open{all_bidi}\r\n\t\x07File__Name  ");
+        let clean_single = sanitize_single_line_text(&dirty_label, MAX_MENU_LABEL_CHARS);
+        assert_eq!(clean_single, "_Open File__Name");
+        assert_eq!(strip_dbusmenu_mnemonic(&clean_single), "Open File_Name");
+        for ch in all_bidi.chars() {
+            assert!(!clean_single.contains(ch), "leaked {ch:?}");
+        }
+
+        let dirty_desc = format!("line1{all_bidi}\t\x07a\r\n  line2  ");
+        assert_eq!(
+            sanitize_multiline_text(&dirty_desc, MAX_TRAY_TOOLTIP_CHARS),
+            "line1 a\nline2"
+        );
+
+        // Menu node bounds label length, strips Bidi/control, and rejects traversal icon names.
+        let long_label = format!("_{}", "x".repeat(MAX_MENU_LABEL_CHARS + 50));
+        let mut props = HashMap::new();
+        props.insert(
+            "label".to_string(),
+            OwnedVariant::try_from(Variant::from(long_label)).unwrap(),
+        );
+        props.insert(
+            "icon-name".to_string(),
+            OwnedVariant::try_from(Variant::from("../../etc/passwd".to_string())).unwrap(),
+        );
+        props.insert(
+            "disposition".to_string(),
+            OwnedVariant::try_from(Variant::from(format!("alert{all_bidi}\nnow"))).unwrap(),
+        );
+        let node = parse_dbusmenu_top_tuple(0, &props, &[]);
+        assert_eq!(node.raw_label.chars().count(), MAX_MENU_LABEL_CHARS);
+        assert_eq!(node.icon_name, None);
+        assert_eq!(node.disposition.as_deref(), Some("alert now"));
+
+        // Tooltip extraction & effective_tooltip_text sanitize Bidi/control and icon names.
+        let tt_var = OwnedVariant::try_from(Variant::from((
+            "../evil.png".to_string(),
+            Vec::<(i32, i32, Vec<u8>)>::new(),
+            format!("Tray{all_bidi}\nTitle"),
+            format!("<b>Line1</b>\r\nLine2{all_bidi}\x07"),
+        )))
+        .unwrap();
+        let tt = extract_sni_tooltip(&tt_var).expect("tooltip parsed");
+        assert_eq!(tt.icon_name, "");
+        assert_eq!(tt.title, "Tray Title");
+        assert_eq!(tt.description, "<b>Line1</b>\nLine2");
+        let snap = SniItemSnapshot {
+            registered_id: ":1.1/StatusNotifierItem".into(),
+            bus_name: ":1.1".into(),
+            object_path: "/StatusNotifierItem".into(),
+            interface_name: SNI_ITEM_KDE_INTERFACE.into(),
+            id: "id".into(),
+            title: "title".into(),
+            status: SniItemStatus::Active,
+            category: SniItemCategory::from_dbus(&format!("Custom{all_bidi}\nCat")),
+            icon_name: String::new(),
+            icon_theme_path: None,
+            icon_pixmap: None,
+            label: None,
+            overlay_icon_name: None,
+            attention_icon_name: None,
+            tooltip: Some(tt),
+            item_is_menu: false,
+            menu_path: None,
+            owner_pid: None,
+            process_name: None,
+        };
+        assert_eq!(snap.category, SniItemCategory::Other("Custom Cat".into()));
+        assert_eq!(snap.effective_tooltip_text(), "Tray Title\nLine1\nLine2");
+
+        // Process identity strips Bidi chars from /proc/<pid>/comm.
+        let root = TempProcRoot::new("bidi");
+        root.write_pid(200, "app\u{202E}name\u{2066}", &[], None);
+        assert_eq!(
+            resolve_process_name_from_proc_in(&root.0, 200).as_deref(),
+            Some("appname")
+        );
+
+        // Service registration rejects Bidi/control/oversize/invalid bus names.
+        assert!(parse_sni_service_registration(":1.42/Item\u{202E}", None).is_err());
+        assert!(parse_sni_service_registration("/StatusNotifierItem", Some(":1.42\n")).is_err());
+        assert!(parse_sni_service_registration("not valid/StatusNotifierItem", None).is_err());
+        let huge = format!(":1.42/{}", "a".repeat(MAX_SERVICE_ADDRESS_BYTES));
+        assert!(parse_sni_service_registration(&huge, None).is_err());
+    }
+
+    #[test]
+    fn icon_paths_reject_traversal_non_images_and_symlinks() {
+        assert_eq!(sanitize_icon_theme_name("fcitx-kbd").as_deref(), Some("fcitx-kbd"));
+        for bad in ["", ".", "..", "a/b", "a\\b", "a..b", "bad\u{202E}", "bad\0"] {
+            assert_eq!(sanitize_icon_theme_name(bad), None, "expected reject for {bad:?}");
+        }
+        assert_eq!(sanitize_sni_icon_name("/etc/passwd"), "");
+        assert_eq!(sanitize_sni_icon_name("/usr/../etc/icon.png"), "");
+        assert_eq!(sanitize_sni_icon_name("relative/icon.png"), "");
+        assert_eq!(sanitize_sni_icon_theme_path("relative/theme"), None);
+        assert_eq!(sanitize_sni_icon_theme_path("/usr/../share/icons"), None);
+
+        #[cfg(unix)]
+        {
+            let root = TempProcRoot::new("sym");
+            let real_dir = root.0.join("real_theme");
+            let link_dir = root.0.join("link_theme");
+            let real_png = real_dir.join("ok.png");
+            let link_png = real_dir.join("sym.png");
+            std::fs::create_dir_all(&real_dir).unwrap();
+            std::fs::write(&real_png, [0_u8; 4]).unwrap();
+            std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+            std::os::unix::fs::symlink(&real_png, &link_png).unwrap();
+
+            assert_eq!(
+                sanitize_sni_icon_theme_path(real_dir.to_str().unwrap()),
+                Some(real_dir.to_str().unwrap().to_string())
+            );
+            assert_eq!(sanitize_sni_icon_theme_path(link_dir.to_str().unwrap()), None);
+            assert_eq!(
+                sanitize_sni_icon_name(real_png.to_str().unwrap()),
+                real_png.to_str().unwrap()
+            );
+            assert_eq!(sanitize_sni_icon_name(link_png.to_str().unwrap()), "");
+        }
+    }
+
+    #[test]
+    fn pixmap_array_bounds_candidates_dimensions_and_byte_caps() {
+        // Direct conversion caps output at MAX_PIXMAP_BYTES.
+        let oversized_raw = vec![0xAA_u8; MAX_PIXMAP_BYTES + 16];
+        assert_eq!(argb32_be_to_rgba8_straight(&oversized_raw).len(), MAX_PIXMAP_BYTES);
+        assert_eq!(
+            argb32_be_to_cairo_bgra8_premultiplied(&oversized_raw).len(),
+            MAX_PIXMAP_BYTES
+        );
+        assert_eq!(checked_pixmap_byte_len(512, 512), Some(MAX_PIXMAP_BYTES));
+        assert_eq!(checked_pixmap_byte_len(513, 1), None);
+        assert_eq!(checked_pixmap_byte_len(i32::MAX, 2), None);
+
+        // Build > MAX_PIXMAP_CANDIDATES entries plus invalid/oversized entries.
+        let mut items: Vec<(i32, i32, Vec<u8>)> = vec![
+            (513, 1, vec![0; 513 * 4]),
+            (2, 2, vec![0; 4]),
+            (1, 1, vec![255, 10, 20, 30]),
+        ];
+        for _ in 0..(MAX_PIXMAP_CANDIDATES + 4) {
+            items.push((1, 1, vec![255, 1, 2, 3]));
+        }
+        let arr_var = OwnedVariant::try_from(Variant::from(items)).unwrap();
+        let extracted = extract_sni_pixmap_array(&arr_var).expect("pixmap array extracted");
+        // First 16 candidates examined; 2 invalid dropped -> 14 valid kept.
+        assert_eq!(extracted.len(), MAX_PIXMAP_CANDIDATES - 2);
+        assert_eq!(extracted[0], (1, 1, vec![255, 10, 20, 30]));
+    }
+
+    #[test]
+    fn zbus_fdo_errors_and_timeouts_are_recognized() {
+        let timeout_err = SniError::Fdo(zbus::fdo::Error::Timeout("hung".into()));
+        assert!(is_dbus_timeout_error(&timeout_err));
+        let unk_method = SniError::Zbus(zbus::Error::FDO(Box::new(
+            zbus::fdo::Error::UnknownMethod("no method".into()),
+        )));
+        assert!(is_dbus_unknown_method(&unk_method));
+        assert!(is_dbus_unknown_method_or_iface(&unk_method));
+        let unk_iface = SniError::Zbus(zbus::Error::FDO(Box::new(
+            zbus::fdo::Error::UnknownInterface("no iface".into()),
+        )));
+        assert!(is_dbus_unknown_method_or_iface(&unk_iface));
+        assert!(!is_dbus_unknown_method(&unk_iface));
+    }

@@ -6,10 +6,11 @@ use std::collections::HashMap;
 use zbus::{Connection, ObjectPath, OwnedObjectPath, Proxy, Variant};
 
 use super::types_and_encode::{
-    NM_ACTIVE_IFACE, NM_BUS, NM_CONN_IFACE, NM_DEVICE_IFACE, NM_IFACE, NM_MUTATE_TIMEOUT, NM_PATH,
-    NM_SETTINGS_IFACE, NM_SETTINGS_PATH, NmSettingsMap, apply_dns_to_settings_map,
-    classify_nm_dbus_err, encode_ipv4_dns_u32, encode_ipv6_dns_bytes, is_uuid_or_path_active,
-    validate_nm_connection_name_dbus, validate_nm_uuid,
+    MAX_NM_ACTIVE_CONNECTIONS, MAX_NM_SAVED_CONNECTIONS, NM_ACTIVE_IFACE, NM_BUS, NM_CONN_IFACE,
+    NM_DEVICE_IFACE, NM_IFACE, NM_MUTATE_TIMEOUT, NM_PATH, NM_SETTINGS_IFACE, NM_SETTINGS_PATH,
+    NmSettingsMap, apply_dns_to_settings_map, classify_nm_dbus_err, encode_ipv4_dns_u32,
+    encode_ipv6_dns_bytes, is_uuid_or_path_active, validate_nm_connection_name_dbus,
+    validate_nm_uuid,
 };
 use crate::net_control::DnsPreset;
 use crate::system_ops::SystemOpsError;
@@ -33,7 +34,7 @@ pub async fn apply_nm_connection_dns_dbus(
             .map_err(|e| classify_nm_dbus_err(e, "ListConnections"))?;
 
         let mut target: Option<(OwnedObjectPath, NmSettingsMap)> = None;
-        for cpath in conn_paths {
+        for cpath in conn_paths.into_iter().take(MAX_NM_SAVED_CONNECTIONS) {
             let Ok(cproxy) = Proxy::new(&conn, NM_BUS, cpath.as_str(), NM_CONN_IFACE).await else {
                 continue;
             };
@@ -77,7 +78,7 @@ pub async fn apply_nm_connection_dns_dbus(
             .await
             .unwrap_or_default();
         let mut active_dev: Option<OwnedObjectPath> = None;
-        for apath in active_paths {
+        for apath in active_paths.into_iter().take(MAX_NM_ACTIVE_CONNECTIONS) {
             let Ok(ap) = Proxy::new(&conn, NM_BUS, apath.as_str(), NM_ACTIVE_IFACE).await else {
                 continue;
             };
@@ -155,7 +156,7 @@ pub async fn set_nm_connection_active_dbus(
             .get_property("ActiveConnections")
             .await
             .unwrap_or_default();
-        for apath in active_paths {
+        for apath in active_paths.into_iter().take(MAX_NM_ACTIVE_CONNECTIONS) {
             let Ok(ap) = Proxy::new(&conn, NM_BUS, apath.as_str(), NM_ACTIVE_IFACE).await else {
                 continue;
             };
@@ -243,7 +244,7 @@ pub async fn delete_nm_saved_connection_dbus(uuid: &str) -> Result<(), SystemOps
             .await
             .unwrap_or_default();
         let mut active_entries: Vec<(String, OwnedObjectPath)> = Vec::new();
-        for apath in active_paths {
+        for apath in active_paths.into_iter().take(MAX_NM_ACTIVE_CONNECTIONS) {
             let Ok(ap) = Proxy::new(&conn, NM_BUS, apath.as_str(), NM_ACTIVE_IFACE).await else {
                 continue;
             };

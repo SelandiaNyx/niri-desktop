@@ -14,6 +14,12 @@ use crate::system_ops::SystemOpsError;
 
 use super::{IppAttr, IppGroup, IppResponse};
 
+pub(super) const MAX_IPP_RESPONSE_BYTES: usize = 128 * 1024;
+const MAX_IPP_GROUPS: usize = 512;
+const MAX_IPP_ATTRS_PER_GROUP: usize = 512;
+const MAX_IPP_VALUES_PER_ATTR: usize = 256;
+const MAX_IPP_NAME_BYTES: usize = 255;
+
 // IPP delimiter & value tags
 const TAG_OPERATION_ATTRS: u8 = 0x01;
 pub(super) const TAG_JOB_ATTRS: u8 = 0x02;
@@ -67,10 +73,16 @@ pub fn encode_ipp_request(op_id: u16, request_id: u32, attrs: &[IppAttr]) -> Vec
         out.extend_from_slice(val);
     }
     for attr in attrs {
+        let Ok(nlen) = u16::try_from(attr.name.len()) else {
+            continue;
+        };
+        let Ok(vlen) = u16::try_from(attr.value.len()) else {
+            continue;
+        };
         out.push(attr.tag);
-        out.extend_from_slice(&(attr.name.len() as u16).to_be_bytes());
+        out.extend_from_slice(&nlen.to_be_bytes());
         out.extend_from_slice(attr.name.as_bytes());
-        out.extend_from_slice(&(attr.value.len() as u16).to_be_bytes());
+        out.extend_from_slice(&vlen.to_be_bytes());
         out.extend_from_slice(&attr.value);
     }
     out.push(TAG_END_OF_ATTRS);
@@ -79,12 +91,18 @@ pub fn encode_ipp_request(op_id: u16, request_id: u32, attrs: &[IppAttr]) -> Vec
 
 /// Parse an RFC 8010 binary IPP response frame into attribute groups.
 pub fn parse_ipp_response(body: &[u8]) -> Result<IppResponse, String> {
+    if body.len() > MAX_IPP_RESPONSE_BYTES {
+        return Err("IPP response exceeds 128 KiB limit".into());
+    }
     if body.len() < 9 {
         return Err("truncated IPP response header".into());
     }
+    if !(1..=2).contains(&body[0]) {
+        return Err("unsupported IPP major version".into());
+    }
     let status_code = u16::from_be_bytes([body[2], body[3]]);
     let request_id = u32::from_be_bytes([body[4], body[5], body[6], body[7]]);
-    let mut pos = 8;
+    let mut pos: usize = 8;
     let mut groups: Vec<IppGroup> = Vec::new();
     let mut cur_group: Option<IppGroup> = None;
     let mut last_name = String::new();
@@ -98,20 +116,29 @@ pub fn parse_ipp_response(body: &[u8]) -> Result<IppResponse, String> {
             }
             break;
         }
+        if tag == 0x00 {
+            return Err("invalid IPP delimiter tag 0x00".into());
+        }
         if tag <= 0x0F {
             if let Some(g) = cur_group.take() {
                 groups.push(g);
+            }
+            if groups.len() >= MAX_IPP_GROUPS {
+                return Err("IPP response exceeded group limit".into());
             }
             cur_group = Some((tag, HashMap::new()));
             last_name.clear();
             continue;
         }
-        if body.len() < pos + 2 {
+        if body.len() - pos < 2 {
             return Err("truncated IPP attribute name length".into());
         }
         let nlen = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
         pos += 2;
-        if body.len() < pos + nlen + 2 {
+        if nlen > MAX_IPP_NAME_BYTES {
+            return Err("IPP attribute name exceeds length limit".into());
+        }
+        if body.len() - pos < nlen || body.len() - pos - nlen < 2 {
             return Err("truncated IPP attribute name".into());
         }
         let name = if nlen > 0 {
@@ -124,15 +151,25 @@ pub fn parse_ipp_response(body: &[u8]) -> Result<IppResponse, String> {
         pos += nlen;
         let vlen = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
         pos += 2;
-        if body.len() < pos + vlen {
+        if body.len() - pos < vlen {
             return Err("truncated IPP attribute value".into());
         }
-        let val = body[pos..pos + vlen].to_vec();
+        let val_slice = &body[pos..pos + vlen];
         pos += vlen;
         if let Some((_, ref mut map)) = cur_group
             && !name.is_empty()
         {
-            map.entry(name).or_default().push(val);
+            if let Some(vals) = map.get_mut(&name) {
+                if vals.len() >= MAX_IPP_VALUES_PER_ATTR {
+                    return Err("IPP attribute exceeded value count limit".into());
+                }
+                vals.push(val_slice.to_vec());
+            } else {
+                if map.len() >= MAX_IPP_ATTRS_PER_GROUP {
+                    return Err("IPP group exceeded attribute count limit".into());
+                }
+                map.insert(name, vec![val_slice.to_vec()]);
+            }
         }
     }
     if let Some(g) = cur_group {

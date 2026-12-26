@@ -29,6 +29,9 @@ use crate::wallpaper_engine::scanner::models::{
 use crate::wallpaper_engine::state::WallpaperStateFile;
 use crate::wallpaper_engine::{IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, read_bounded_project_json};
 
+const MAX_WORKSHOP_ID_CHARS: usize = 32;
+const MAX_RAW_TAGS_INSPECTED: usize = 256;
+
 /// Parse a Wallpaper Engine / Steam Workshop `431960/<id>/project.json` directory.
 pub fn parse_workshop_project_dir(
     project_dir: &Path,
@@ -69,9 +72,16 @@ pub fn parse_workshop_project_dir(
                 .map(ToOwned::to_owned)
                 .or_else(|| v.as_u64().map(|n| n.to_string()))
         })
-        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= MAX_WORKSHOP_ID_CHARS
+                && s.chars().all(|c| c.is_ascii_digit())
+        })
         .or_else(|| {
-            if folder_name.chars().all(|c| c.is_ascii_digit()) {
+            if !folder_name.is_empty()
+                && folder_name.len() <= MAX_WORKSHOP_ID_CHARS
+                && folder_name.chars().all(|c| c.is_ascii_digit())
+            {
                 Some(folder_name.to_string())
             } else {
                 None
@@ -190,7 +200,7 @@ fn parse_bounded_tags(raw_tags: Option<&Value>) -> Vec<String> {
     };
 
     if let Some(arr) = raw_tags.and_then(Value::as_array) {
-        for t in arr {
+        for t in arr.iter().take(MAX_RAW_TAGS_INSPECTED) {
             if tags.len() >= MAX_TAGS {
                 break;
             }
@@ -199,7 +209,7 @@ fn parse_bounded_tags(raw_tags: Option<&Value>) -> Vec<String> {
             }
         }
     } else if let Some(s) = raw_tags.and_then(Value::as_str) {
-        for part in s.split(',') {
+        for part in s.split(',').take(MAX_RAW_TAGS_INSPECTED) {
             if tags.len() >= MAX_TAGS {
                 break;
             }
@@ -214,8 +224,11 @@ fn resolve_safe_child_file_canonical(
     base_dir: &Path,
     rel_raw: &str,
 ) -> Option<PathBuf> {
+    if rel_raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
     let cleaned = rel_raw.trim().replace('\\', "/");
-    if cleaned.is_empty() || cleaned.starts_with('/') || cleaned.contains('\0') {
+    if cleaned.is_empty() || cleaned.starts_with('/') {
         return None;
     }
     let joined = base_dir.join(&cleaned);
@@ -250,7 +263,10 @@ pub fn describe_standalone_media_file(
         return None;
     };
 
-    let meta = fs::metadata(path).ok()?;
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
     let path_str = path.to_string_lossy().into_owned();
     let raw_title = path
         .file_stem()

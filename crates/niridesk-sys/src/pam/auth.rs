@@ -39,6 +39,31 @@ pub enum PamError {
     },
 }
 
+struct PamHandleGuard {
+    handle: *mut pam_handle_t,
+    status: i32,
+}
+
+impl Drop for PamHandleGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            // SAFETY: `self.handle` is non-null, originated from `pam_start`, and has not yet
+            // been passed to `pam_end`.
+            unsafe {
+                let _ = pam_end(self.handle, self.status);
+            }
+        }
+    }
+}
+
+fn is_valid_service_name(service: &str) -> bool {
+    !service.is_empty()
+        && service != "."
+        && service != ".."
+        && !service.contains('/')
+        && !service.contains('\\')
+}
+
 /// Perform synchronous PAM password verification (intended to run inside `tokio::task::spawn_blocking`
 /// for `niridesk-lock` / Polkit agent).
 pub fn verify_user_password(
@@ -46,6 +71,9 @@ pub fn verify_user_password(
     username: &str,
     password: &[u8],
 ) -> Result<Vec<String>, PamError> {
+    if !is_valid_service_name(service) || username.is_empty() {
+        return Err(PamError::InvalidInput);
+    }
     let c_service = CString::new(service).map_err(|_| PamError::InvalidInput)?;
     let c_user = CString::new(username).map_err(|_| PamError::InvalidInput)?;
 
@@ -59,18 +87,18 @@ pub fn verify_user_password(
     };
 
     let mut handle: *mut pam_handle_t = ptr::null_mut();
-    // SAFETY: Valid C strings, stack-pinned `conv` and `ctx` outliving `pam_end`.
+    // SAFETY: Valid C strings, stack-pinned `conv` and `ctx` outliving `PamHandleGuard` (`pam_end`).
     let start_rc =
         unsafe { pam_start(c_service.as_ptr(), c_user.as_ptr(), &raw const conv, &raw mut handle) };
-    if start_rc != PAM_SUCCESS || handle.is_null() {
-        // SAFETY: `handle` came directly from `pam_start` (NULL or live handle prior to `pam_end`).
-        let msg = unsafe { strerror_with_handle(handle, start_rc) };
-        if !handle.is_null() {
-            // SAFETY: `handle` is non-null and has not yet been passed to `pam_end`.
-            unsafe {
-                let _ = pam_end(handle, start_rc);
-            }
-        }
+    // Declared after `ctx` and `conv` so `pam_end` always runs before stack-pinned pointers drop.
+    let mut guard = PamHandleGuard {
+        handle,
+        status: start_rc,
+    };
+    if start_rc != PAM_SUCCESS || guard.handle.is_null() {
+        // SAFETY: `guard.handle` came directly from `pam_start` (NULL or live handle prior to `pam_end`).
+        let msg = unsafe { strerror_with_handle(guard.handle, start_rc) };
+        drop(guard);
         return Err(PamError::Rejected {
             code: start_rc,
             message: msg,
@@ -78,28 +106,26 @@ pub fn verify_user_password(
         });
     }
 
-    // SAFETY: `handle` is non-null and initialized by `pam_start`.
-    let mut rc = unsafe { pam_authenticate(handle, 0) };
+    // SAFETY: `guard.handle` is non-null and initialized by `pam_start`.
+    let mut rc = unsafe { pam_authenticate(guard.handle, 0) };
     if rc == PAM_SUCCESS {
-        // SAFETY: `handle` is live and authenticated prior to `pam_end`.
-        rc = unsafe { pam_acct_mgmt(handle, 0) };
+        // SAFETY: `guard.handle` is live and authenticated prior to `pam_end`.
+        rc = unsafe { pam_acct_mgmt(guard.handle, 0) };
     }
     if rc == PAM_SUCCESS {
-        // SAFETY: `handle` is live and passed account management prior to `pam_end`.
-        let _ = unsafe { pam_setcred(handle, PAM_REFRESH_CRED) };
+        // SAFETY: `guard.handle` is live and passed account management prior to `pam_end`.
+        let _ = unsafe { pam_setcred(guard.handle, PAM_REFRESH_CRED) };
     }
 
+    guard.status = rc;
     let err_text = if rc == PAM_SUCCESS {
         String::new()
     } else {
-        // SAFETY: `handle` is live prior to `pam_end`.
-        unsafe { strerror_with_handle(handle, rc) }
+        // SAFETY: `guard.handle` is live prior to `pam_end`.
+        unsafe { strerror_with_handle(guard.handle, rc) }
     };
 
-    // SAFETY: Always close the PAM transaction via `pam_end`.
-    unsafe {
-        let _ = pam_end(handle, rc);
-    }
+    drop(guard);
 
     if rc == PAM_SUCCESS {
         tracing::debug!(service, username, "PAM authentication succeeded");

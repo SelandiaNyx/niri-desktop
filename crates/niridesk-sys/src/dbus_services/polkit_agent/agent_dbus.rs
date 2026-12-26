@@ -18,7 +18,9 @@ use tokio::sync::mpsc;
 use zbus::{Connection, OwnedVariant, Proxy, Variant};
 
 use super::super::power_logind::LogindManager;
-use super::super::{DbusServiceError, variant_as_str, variant_as_u32};
+use super::super::{
+    DBUS_CALL_TIMEOUT, DbusServiceError, variant_as_str, variant_as_u32, with_dbus_timeout,
+};
 use super::pending::{PendingRegistry, PolkitAgentDbusError};
 use super::sanitize::{
     MAX_POLKIT_CANDIDATE_USERS, MAX_POLKIT_IDENTITIES, build_sanitized_prompt, is_valid_cookie,
@@ -219,42 +221,58 @@ impl PolkitAgentRegistration {
             )
             .await?;
 
-        let authority = Proxy::new(
-            &conn,
-            "org.freedesktop.PolicyKit1",
-            "/org/freedesktop/PolicyKit1/Authority",
-            "org.freedesktop.PolicyKit1.Authority",
-        )
-        .await?;
-
         let session_id = resolve_session_id(&conn).await;
         let effective_locale = sanitize_locale(locale);
 
-        let subject_record = if let Some(ref sid) = session_id {
-            let mut subj_details: HashMap<&str, Variant<'_>> = HashMap::new();
-            subj_details.insert("session-id", Variant::from(sid.as_str()));
-            let subject = ("unix-session", subj_details);
-            authority
-                .call::<_, _, ()>(
-                    "RegisterAuthenticationAgent",
-                    &(subject, effective_locale, POLKIT_AGENT_OBJECT_PATH),
+        let subject_record = with_dbus_timeout(
+            DBUS_CALL_TIMEOUT,
+            "Polkit RegisterAuthenticationAgent",
+            async {
+                let authority = Proxy::new(
+                    &conn,
+                    "org.freedesktop.PolicyKit1",
+                    "/org/freedesktop/PolicyKit1/Authority",
+                    "org.freedesktop.PolicyKit1.Authority",
                 )
                 .await?;
-            PolkitSubject::Session(sid.clone())
-        } else {
-            let pid = std::process::id();
-            let start_time = read_self_start_time_ticks().await.unwrap_or(1);
-            let mut subj_details: HashMap<&str, Variant<'_>> = HashMap::new();
-            subj_details.insert("pid", Variant::from(pid));
-            subj_details.insert("start-time", Variant::from(start_time));
-            let subject = ("unix-process", subj_details);
-            authority
-                .call::<_, _, ()>(
-                    "RegisterAuthenticationAgent",
-                    &(subject, effective_locale, POLKIT_AGENT_OBJECT_PATH),
-                )
-                .await?;
-            PolkitSubject::UnixProcess { pid, start_time }
+                if let Some(ref sid) = session_id {
+                    let mut subj_details: HashMap<&str, Variant<'_>> = HashMap::new();
+                    subj_details.insert("session-id", Variant::from(sid.as_str()));
+                    let subject = ("unix-session", subj_details);
+                    authority
+                        .call::<_, _, ()>(
+                            "RegisterAuthenticationAgent",
+                            &(subject, effective_locale, POLKIT_AGENT_OBJECT_PATH),
+                        )
+                        .await?;
+                    Ok(PolkitSubject::Session(sid.clone()))
+                } else {
+                    let pid = std::process::id();
+                    let start_time = read_self_start_time_ticks().await.unwrap_or(1);
+                    let mut subj_details: HashMap<&str, Variant<'_>> = HashMap::new();
+                    subj_details.insert("pid", Variant::from(pid));
+                    subj_details.insert("start-time", Variant::from(start_time));
+                    let subject = ("unix-process", subj_details);
+                    authority
+                        .call::<_, _, ()>(
+                            "RegisterAuthenticationAgent",
+                            &(subject, effective_locale, POLKIT_AGENT_OBJECT_PATH),
+                        )
+                        .await?;
+                    Ok(PolkitSubject::UnixProcess { pid, start_time })
+                }
+            },
+        )
+        .await;
+        let subject_record = match subject_record {
+            Ok(subj) => subj,
+            Err(err) => {
+                let _ = conn
+                    .object_server()
+                    .remove::<PolkitAgentDbusObject, _>(POLKIT_AGENT_OBJECT_PATH)
+                    .await;
+                return Err(err);
+            }
         };
 
         Ok((
@@ -280,38 +298,48 @@ impl PolkitAgentRegistration {
     /// Cleanly unregister the authentication agent from `polkitd`.
     pub async fn unregister(self) -> Result<(), DbusServiceError> {
         self.pending.drain_all("agent shutting down").await;
-        let authority = Proxy::new(
-            &self.conn,
-            "org.freedesktop.PolicyKit1",
-            "/org/freedesktop/PolicyKit1/Authority",
-            "org.freedesktop.PolicyKit1.Authority",
+        let conn = self.conn.clone();
+        let subject = &self.subject;
+        let _ = with_dbus_timeout(
+            DBUS_CALL_TIMEOUT,
+            "Polkit UnregisterAuthenticationAgent",
+            async {
+                let authority = Proxy::new(
+                    &conn,
+                    "org.freedesktop.PolicyKit1",
+                    "/org/freedesktop/PolicyKit1/Authority",
+                    "org.freedesktop.PolicyKit1.Authority",
+                )
+                .await?;
+                match subject {
+                    PolkitSubject::Session(sid) => {
+                        let mut subj_details: HashMap<&str, Variant<'_>> = HashMap::new();
+                        subj_details.insert("session-id", Variant::from(sid.as_str()));
+                        let subject_arg = ("unix-session", subj_details);
+                        let _: Result<(), _> = authority
+                            .call(
+                                "UnregisterAuthenticationAgent",
+                                &(subject_arg, POLKIT_AGENT_OBJECT_PATH),
+                            )
+                            .await;
+                    }
+                    PolkitSubject::UnixProcess { pid, start_time } => {
+                        let mut subj_details: HashMap<&str, Variant<'_>> = HashMap::new();
+                        subj_details.insert("pid", Variant::from(*pid));
+                        subj_details.insert("start-time", Variant::from(*start_time));
+                        let subject_arg = ("unix-process", subj_details);
+                        let _: Result<(), _> = authority
+                            .call(
+                                "UnregisterAuthenticationAgent",
+                                &(subject_arg, POLKIT_AGENT_OBJECT_PATH),
+                            )
+                            .await;
+                    }
+                }
+                Ok(())
+            },
         )
-        .await?;
-        match self.subject {
-            PolkitSubject::Session(ref sid) => {
-                let mut subj_details: HashMap<&str, Variant<'_>> = HashMap::new();
-                subj_details.insert("session-id", Variant::from(sid.as_str()));
-                let subject = ("unix-session", subj_details);
-                let _: Result<(), _> = authority
-                    .call(
-                        "UnregisterAuthenticationAgent",
-                        &(subject, POLKIT_AGENT_OBJECT_PATH),
-                    )
-                    .await;
-            }
-            PolkitSubject::UnixProcess { pid, start_time } => {
-                let mut subj_details: HashMap<&str, Variant<'_>> = HashMap::new();
-                subj_details.insert("pid", Variant::from(pid));
-                subj_details.insert("start-time", Variant::from(start_time));
-                let subject = ("unix-process", subj_details);
-                let _: Result<(), _> = authority
-                    .call(
-                        "UnregisterAuthenticationAgent",
-                        &(subject, POLKIT_AGENT_OBJECT_PATH),
-                    )
-                    .await;
-            }
-        }
+        .await;
         let _ = self
             .conn
             .object_server()
@@ -329,15 +357,18 @@ async fn resolve_session_id(conn: &Connection) -> Option<String> {
     }
     let logind = LogindManager::new(conn.clone());
     let path = logind.current_session_path().await.ok()?;
-    let proxy = Proxy::new(
-        conn,
-        "org.freedesktop.login1",
-        path.as_str(),
-        "org.freedesktop.login1.Session",
-    )
+    let sid = with_dbus_timeout(DBUS_CALL_TIMEOUT, "logind Session.Id", async {
+        let proxy = Proxy::new(
+            conn,
+            "org.freedesktop.login1",
+            path.as_str(),
+            "org.freedesktop.login1.Session",
+        )
+        .await?;
+        Ok(proxy.get_property::<String>("Id").await?)
+    })
     .await
     .ok()?;
-    let sid = proxy.get_property::<String>("Id").await.ok()?;
     is_valid_session_id(&sid).then_some(sid)
 }
 

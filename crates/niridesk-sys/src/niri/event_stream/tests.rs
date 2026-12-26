@@ -297,3 +297,42 @@ fn window_focus_layout_pips_session_flags_and_reset() {
     state.reset();
     assert_eq!(state, NiriLiveState::default());
 }
+
+#[test]
+fn window_layout_and_logical_output_guard_non_finite_geometry() {
+    use super::super::models::NiriLogicalOutput;
+
+    let valid_log = NiriLogicalOutput {
+        x: 0,
+        y: 0,
+        width: 3072,
+        height: 1728,
+        scale: 1.25,
+        transform: "Normal".into(),
+    };
+    assert!(valid_log.has_valid_geometry());
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -1.0] {
+        let mut log = valid_log.clone();
+        log.scale = bad;
+        assert!(!log.has_valid_geometry());
+    }
+    let mut zero_dim = valid_log;
+    zero_dim.width = 0;
+    assert!(!zero_dim.has_valid_geometry());
+
+    let mut state = NiriLiveState::default();
+    let mut win = sample_win(7, 1, Some(1), true);
+    win.layout = NiriWindowLayout {
+        pos_in_scrolling_layout: Some([1, 1]),
+        tile_size: [f64::NAN, -50.0],
+        window_size: [-10, 800],
+        tile_pos_in_workspace_view: Some([f64::INFINITY, 10.0]),
+        window_offset_in_tile: [f64::NEG_INFINITY, -12.5],
+    };
+    state.apply_event(&NiriEvent::WindowsChanged { windows: vec![win] });
+    let stored = &state.windows[&7].layout;
+    assert_eq!(stored.tile_size, [0.0, 0.0]);
+    assert_eq!(stored.window_size, [0, 800]);
+    assert_eq!(stored.tile_pos_in_workspace_view, None);
+    assert_eq!(stored.window_offset_in_tile, [0.0, -12.5]);
+}

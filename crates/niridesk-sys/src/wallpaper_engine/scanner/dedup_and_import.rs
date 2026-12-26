@@ -9,12 +9,23 @@
 use std::collections::HashMap;
 use std::env;
 use std::fs;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::library_scan::is_bidi_or_format_char;
 use super::models::{FULL_SHA256_MAX_BYTES, LARGE_SAMPLE_BYTES};
 use crate::db::Sha256Hasher;
 use crate::wallpaper_engine::{IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, WallpaperError};
+
+const MAX_VDF_LIBRARY_PATHS: usize = 64;
+const MAX_VDF_PATH_BYTES: usize = 4096;
+const MAX_LOCAL_DEDUP_FILES: usize = 10_000;
+const MAX_LOCAL_DEDUP_DIRS: usize = 6_000;
+const MAX_LOCAL_DIR_ENTRIES: usize = 16_384;
+const MAX_IMPORT_SUFFIX: u32 = 10_000;
 
 /// Discover Steam root & secondary SteamLibrary folders from `libraryfolders.vdf`.
 pub fn discover_steam_libraries(home_dir: Option<&Path>) -> Vec<PathBuf> {
@@ -58,6 +69,9 @@ pub fn discover_steam_libraries(home_dir: Option<&Path>) -> Vec<PathBuf> {
 pub fn parse_vdf_library_paths(vdf_text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for raw_line in vdf_text.lines() {
+        if out.len() >= MAX_VDF_LIBRARY_PATHS {
+            break;
+        }
         let line = raw_line.trim();
         let Some(rest) = line.strip_prefix("\"path\"") else {
             continue;
@@ -78,8 +92,15 @@ pub fn parse_vdf_library_paths(vdf_text: &str) -> Vec<String> {
             } else {
                 val.push(ch);
             }
+            if val.len() > MAX_VDF_PATH_BYTES {
+                break;
+            }
         }
-        if val.starts_with('/') && !out.contains(&val) {
+        if val.starts_with('/')
+            && val.len() <= MAX_VDF_PATH_BYTES
+            && !val.bytes().any(|b| b < 0x20 || b == 0x7f)
+            && !out.contains(&val)
+        {
             out.push(val);
         }
     }
@@ -102,15 +123,25 @@ fn is_supported_media_extension(path: &Path) -> bool {
     IMAGE_EXTENSIONS.contains(&lower.as_str()) || VIDEO_EXTENSIONS.contains(&lower.as_str())
 }
 
+fn open_regular_file_nofollow(path: &Path) -> io::Result<(fs::File, u64)> {
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = f.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is not a regular file",
+        ));
+    }
+    Ok((f, meta.len()))
+}
+
 /// Compute a content SHA-256 fingerprint for deduplication using a fixed 64 KiB streaming buffer
 /// (full SHA-256 for files `<= 64 MiB`; length + head 1 MiB + tail 1 MiB SHA-256 for huge videos `> 64 MiB`).
-pub(crate) fn file_content_fingerprint_sha256(
-    path: &Path,
-) -> std::io::Result<(u64, String, bool)> {
-    use std::io::{Read, Seek, SeekFrom};
-    let meta = fs::metadata(path)?;
-    let len = meta.len();
-    let mut f = fs::File::open(path)?;
+pub(crate) fn file_content_fingerprint_sha256(path: &Path) -> io::Result<(u64, String, bool)> {
+    let (mut f, len) = open_regular_file_nofollow(path)?;
     let mut chunk = [0_u8; 64 * 1024];
 
     if len <= FULL_SHA256_MAX_BYTES {
@@ -153,10 +184,12 @@ pub(crate) fn file_content_fingerprint_sha256(
     Ok((len, format!("large:{}", hasher.finalize_hex()), false))
 }
 
-fn files_byte_equal(a: &Path, b: &Path) -> std::io::Result<bool> {
-    use std::io::Read;
-    let mut fa = fs::File::open(a)?;
-    let mut fb = fs::File::open(b)?;
+fn files_byte_equal(a: &Path, b: &Path) -> io::Result<bool> {
+    let (mut fa, len_a) = open_regular_file_nofollow(a)?;
+    let (mut fb, len_b) = open_regular_file_nofollow(b)?;
+    if len_a != len_b {
+        return Ok(false);
+    }
     let mut ba = vec![0_u8; 256 * 1024];
     let mut bb = vec![0_u8; 256 * 1024];
     loop {
@@ -174,19 +207,35 @@ fn files_byte_equal(a: &Path, b: &Path) -> std::io::Result<bool> {
     }
 }
 
-fn collect_local_media_files_sorted(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-    if depth > 3 || !dir.is_dir() {
+fn collect_local_media_files_sorted(
+    dir: &Path,
+    depth: usize,
+    visited_dirs: &mut usize,
+    out: &mut Vec<PathBuf>,
+) {
+    if depth > 3
+        || *visited_dirs >= MAX_LOCAL_DEDUP_DIRS
+        || out.len() >= MAX_LOCAL_DEDUP_FILES
+        || !dir.is_dir()
+    {
         return;
     }
-    if dir.join("project.json").is_file() {
+    if depth > 0 && fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return;
+    }
+    *visited_dirs += 1;
+    if fs::symlink_metadata(dir.join("project.json")).is_ok_and(|m| m.is_file()) {
         return;
     }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    let mut children: Vec<_> = entries.flatten().collect();
+    let mut children: Vec<_> = entries.flatten().take(MAX_LOCAL_DIR_ENTRIES).collect();
     children.sort_by_key(|e| e.file_name());
     for entry in children {
+        if *visited_dirs >= MAX_LOCAL_DEDUP_DIRS || out.len() >= MAX_LOCAL_DEDUP_FILES {
+            break;
+        }
         let Ok(ft) = entry.file_type() else {
             continue;
         };
@@ -202,7 +251,7 @@ fn collect_local_media_files_sorted(dir: &Path, depth: usize, out: &mut Vec<Path
         }
         let path = entry.path();
         if ft.is_dir() {
-            collect_local_media_files_sorted(&path, depth + 1, out);
+            collect_local_media_files_sorted(&path, depth + 1, visited_dirs, out);
         } else if ft.is_file() && is_supported_media_extension(&path) {
             out.push(path);
         }
@@ -213,8 +262,9 @@ fn scan_local_wallpaper_duplicates(dir: &Path) -> Vec<(PathBuf, u64)> {
     if !dir.is_dir() {
         return Vec::new();
     }
+    let mut visited_dirs = 0_usize;
     let mut files = Vec::new();
-    collect_local_media_files_sorted(dir, 0, &mut files);
+    collect_local_media_files_sorted(dir, 0, &mut visited_dirs, &mut files);
     files.sort();
 
     let mut seen: HashMap<(u64, String), Vec<PathBuf>> = HashMap::new();
@@ -295,14 +345,15 @@ pub(crate) fn import_file_to_wallpapers_dir(
     }
 
     let (src_len, src_fp, src_exact) = file_content_fingerprint_sha256(&src_canon)?;
+    let mut visited_dirs = 0_usize;
     let mut existing = Vec::new();
-    collect_local_media_files_sorted(&dest_root_canon, 0, &mut existing);
+    collect_local_media_files_sorted(&dest_root_canon, 0, &mut visited_dirs, &mut existing);
     existing.sort();
     for cand in existing {
-        let Ok(meta) = fs::metadata(&cand) else {
+        let Ok(meta) = fs::symlink_metadata(&cand) else {
             continue;
         };
-        if meta.len() != src_len {
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() != src_len {
             continue;
         }
         let Ok((_, cand_fp, _)) = file_content_fingerprint_sha256(&cand) else {
@@ -314,11 +365,22 @@ pub(crate) fn import_file_to_wallpapers_dir(
         }
     }
 
-    let orig_name = src
+    let raw_name = src
         .file_name()
         .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty() && !s.starts_with('.'))
         .unwrap_or("wallpaper.png");
+    let cleaned_name: String = raw_name
+        .chars()
+        .filter(|&c| !c.is_control() && !is_bidi_or_format_char(c) && c != '/' && c != '\\')
+        .collect();
+    let orig_name = if !cleaned_name.is_empty()
+        && !cleaned_name.starts_with('.')
+        && cleaned_name != ".."
+    {
+        cleaned_name.as_str()
+    } else {
+        "wallpaper.png"
+    };
     let stem = Path::new(orig_name)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -327,24 +389,54 @@ pub(crate) fn import_file_to_wallpapers_dir(
     let ext = Path::new(orig_name)
         .extension()
         .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
         .unwrap_or("png");
 
     let mut target = dest_root_canon.join(orig_name);
-    let mut suffix = 2_u32;
-    while target.exists() {
-        target = dest_root_canon.join(format!("{stem}-{suffix}.{ext}"));
-        suffix = suffix.saturating_add(1);
+    if target.exists() {
+        let mut found = false;
+        for suffix in 2..=MAX_IMPORT_SUFFIX {
+            let candidate = dest_root_canon.join(format!("{stem}-{suffix}.{ext}"));
+            if !candidate.exists() {
+                target = candidate;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return Err(WallpaperError::Io(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "too many colliding wallpaper filenames in destination directory",
+            )));
+        }
     }
 
+    static IMPORT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = IMPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let tmp = dest_root_canon.join(format!(".niridesk-import-{}-{nonce}.tmp", std::process::id()));
-    if let Err(err) = fs::copy(&src_canon, &tmp) {
+    let tmp = dest_root_canon.join(format!(
+        ".niridesk-import-{}-{nonce}-{seq}.tmp",
+        std::process::id()
+    ));
+    let (mut src_file, _) = open_regular_file_nofollow(&src_canon)?;
+    let mut dst_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)?;
+    if let Err(err) = io::copy(&mut src_file, &mut dst_file)
+        .and_then(|_| dst_file.flush())
+        .and_then(|()| dst_file.sync_all())
+    {
+        drop(dst_file);
         let _ = fs::remove_file(&tmp);
         return Err(WallpaperError::Io(err));
     }
+    drop(dst_file);
     if let Err(err) = fs::rename(&tmp, &target) {
         let _ = fs::remove_file(&tmp);
         return Err(WallpaperError::Io(err));

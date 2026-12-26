@@ -83,7 +83,10 @@ where
                     entries.push((blob, rec.comment.as_bytes().to_vec()));
                 }
             }
-            out.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+            let Ok(count) = u32::try_from(entries.len()) else {
+                return vec![SSH_AGENT_FAILURE];
+            };
+            out.extend_from_slice(&count.to_be_bytes());
             for (blob, comment) in entries {
                 write_ssh_string(&mut out, &blob);
                 write_ssh_string(&mut out, &comment);
@@ -101,7 +104,10 @@ where
             let Ok(data) = read_ssh_string(payload, &mut pos) else {
                 return vec![SSH_AGENT_FAILURE];
             };
-            if payload.len() < pos + 4 {
+            let Some(flags_end) = pos.checked_add(4) else {
+                return vec![SSH_AGENT_FAILURE];
+            };
+            if payload.len() < flags_end {
                 return vec![SSH_AGENT_FAILURE];
             }
             let idx = vault.public_index.ssh_keys.iter().position(|rec| {
@@ -190,7 +196,7 @@ pub fn verify_ssh_signature(
         .decode(&record.public_key_blob_b64)
         .map_err(|_| PasskeyError::TamperedVault)?;
     let mut ppos = 0;
-    let _ktype = read_ssh_string(&pub_blob, &mut ppos)?;
+    let ktype = read_ssh_string(&pub_blob, &mut ppos)?;
     let pub_bytes = read_ssh_string(&pub_blob, &mut ppos)?;
     let pub_arr: [u8; 32] = pub_bytes
         .try_into()
@@ -203,6 +209,11 @@ pub fn verify_ssh_signature(
 
     match record.algorithm {
         SshKeyAlgorithm::SshEd25519 => {
+            if ktype != SSH_ED25519_TYPE.as_bytes() || ppos != pub_blob.len() {
+                return Err(PasskeyError::Crypto(
+                    "invalid ssh-ed25519 public key blob".into(),
+                ));
+            }
             if sig_type != SSH_ED25519_TYPE.as_bytes() || spos != sig_blob.len() {
                 return Err(PasskeyError::Crypto(
                     "invalid ssh-ed25519 signature blob".into(),
@@ -213,7 +224,19 @@ pub fn verify_ssh_signature(
                 .map_err(|_| PasskeyError::Crypto("ssh-ed25519 signature invalid".into()))
         }
         SshKeyAlgorithm::SkSshEd25519 => {
-            if sig_type != SK_SSH_ED25519_TYPE.as_bytes() || sig_blob.len() != spos + 5 {
+            let app = record.application.as_deref().unwrap_or("ssh:");
+            let blob_app = read_ssh_string(&pub_blob, &mut ppos)?;
+            if ktype != SK_SSH_ED25519_TYPE.as_bytes()
+                || blob_app != app.as_bytes()
+                || ppos != pub_blob.len()
+            {
+                return Err(PasskeyError::Crypto(
+                    "invalid sk-ssh-ed25519 public key blob".into(),
+                ));
+            }
+            if sig_type != SK_SSH_ED25519_TYPE.as_bytes()
+                || spos.checked_add(5) != Some(sig_blob.len())
+            {
                 return Err(PasskeyError::Crypto(
                     "invalid sk-ssh-ed25519 signature blob".into(),
                 ));
@@ -225,7 +248,6 @@ pub fn verify_ssh_signature(
                 sig_blob[spos + 3],
                 sig_blob[spos + 4],
             ]);
-            let app = record.application.as_deref().unwrap_or("ssh:");
             let msg = build_sk_signed_payload(app, flags, counter, data);
             verifier
                 .verify(&msg, raw_sig)

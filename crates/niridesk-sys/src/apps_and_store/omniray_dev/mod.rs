@@ -10,8 +10,9 @@
 //!       IPv4 netmask <-> CIDR, frequency <-> period, radix/base converter, Arch `vercmp`,
 //!       exit status lookup, systemd `OnCalendar=` next-fire calculator, MIME/ASCII/SemVer
 //!       reference tools, MAC/EUI-64, offline JWT, & HTML entity tools, IP/bitfield/hex tools,
-//!       IP/bitfield/hex tools, SHA-512, IEEE CRC-32, & identifier case converter tools, and
-//!       URL slug, iterative glob matcher, & IEEE-754 `f32` inspector tools.
+//!       IP/bitfield/hex tools, SHA-512, IEEE CRC-32, & identifier case converter tools,
+//!       URL slug, iterative glob matcher, & IEEE-754 `f32` inspector tools, and UTF-8/UTF-16
+//!       text metrics (`wc`), ASCII ROT13 cipher (`rot13`), & bidirectional duration converter (`dur`).
 //! - **Explicitly does NOT own**: Math/unit/timestamp evaluation (`omniray_eval/`), CSS color
 //!   parsing (`omniray_colors.rs`), or GTK4 launcher rendering (`niridesk-shell`).
 //! - **Safety & anti-hijack invariants**:
@@ -21,7 +22,7 @@
 //!     `"aspect"`, `"res"`, `"vercmp"`, `"exit"`, `"exitcode"`, `"oncal"`, `"oncalendar"`,
 //!     `"ppi"`, `"dpi"`, `"mask"`, `"netmask"`, `"freq"`, `"period"`, `"base"`, `"radix"`,
 //!     `"mime"`, `"ascii"`, `"semver"`, `"mac"`, `"jwt"`, `"html"`, `"ip"`, `"bits"`, `"hex"`,
-//!     `"sha512"`, `"crc32"`, `"case"`, `"slug"`, `"glob"`, `"ieee"`)
+//!     `"sha512"`, `"crc32"`, `"case"`, `"slug"`, `"glob"`, `"ieee"`, `"wc"`, `"rot13"`, `"dur"`)
 //!     never hijack desktop app search.
 //!   - Bounded input sizes (`MAX_DEV_INPUT_BYTES = 4096`) and strict non-panicking parsing.
 
@@ -89,6 +90,9 @@ pub fn try_eval_dev_tool(trimmed: &str) -> Option<OmniEvalResult> {
             "slug" => return sysadmin_tools::eval_slug(arg),
             "glob" => return sysadmin_tools::eval_glob(arg),
             "ieee" => return sysadmin_tools::eval_ieee(arg.trim()),
+            "wc" => return sysadmin_tools::eval_wc(arg),
+            "rot13" => return sysadmin_tools::eval_rot13(arg),
+            "dur" => return sysadmin_tools::eval_dur(arg.trim()),
             _ => {}
         }
     }

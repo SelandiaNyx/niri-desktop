@@ -15,11 +15,20 @@
 use rusqlite::{OptionalExtension, params};
 
 use super::types::{ClipboardCategory, ClipboardRow, ClipboardSummary};
-use crate::db::{MAX_CLIPBOARD_ENTRIES, StateStore, StoreError};
+use crate::db::{MAX_CLIPBOARD_ENTRIES, MAX_TEXT_PREVIEW_CHARS, StateStore, StoreError};
+
+const MAX_CLIPBOARD_QUERY_LIMIT: usize = MAX_CLIPBOARD_ENTRIES * 4;
+
+fn clamp_clipboard_limit(limit: usize) -> i64 {
+    i64::try_from(limit.min(MAX_CLIPBOARD_QUERY_LIMIT)).unwrap_or(i64::MAX)
+}
 
 impl StateStore {
     /// Fetch most recent clipboard items (pinned first, then newest).
     pub fn recent_clipboard(&self, limit: usize) -> Result<Vec<ClipboardRow>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let raw_rows: Vec<(ClipboardRow, Option<String>)> = {
             let mut stmt = self.conn.prepare_cached(
                 "SELECT id, mime_type, content_hash, payload, text_preview, width, height, pinned, updated_at_ms, blob_file
@@ -27,16 +36,20 @@ impl StateStore {
                  ORDER BY pinned DESC, updated_at_ms DESC, id DESC
                  LIMIT ?1",
             )?;
-            let rows = stmt.query_map(params![limit as i64], Self::map_clipboard_row_with_blob)?;
+            let rows = stmt.query_map(
+                params![clamp_clipboard_limit(limit)],
+                Self::map_clipboard_row_with_blob,
+            )?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
         self.hydrate_clipboard_rows(raw_rows)
     }
 
     fn clipboard_like_pattern(trimmed_query: &str) -> String {
+        let bounded: String = trimmed_query.chars().take(MAX_TEXT_PREVIEW_CHARS).collect();
         format!(
             "%{}%",
-            trimmed_query
+            bounded
                 .replace('\\', "\\\\")
                 .replace('%', "\\%")
                 .replace('_', "\\_")
@@ -49,6 +62,9 @@ impl StateStore {
         query: &str,
         limit: usize,
     ) -> Result<Vec<ClipboardRow>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let trimmed = query.trim();
         if trimmed.is_empty() {
             return self.recent_clipboard(limit);
@@ -64,7 +80,7 @@ impl StateStore {
                  LIMIT ?2",
             )?;
             let rows = stmt.query_map(
-                params![pattern, limit as i64],
+                params![pattern, clamp_clipboard_limit(limit)],
                 Self::map_clipboard_row_with_blob,
             )?;
             rows.collect::<Result<Vec<_>, _>>()?
@@ -77,13 +93,19 @@ impl StateStore {
         &self,
         limit: usize,
     ) -> Result<Vec<ClipboardSummary>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let mut stmt = self.conn.prepare_cached(
             "SELECT id, mime_type, content_hash, COALESCE(payload_len, LENGTH(payload)), text_preview, width, height, pinned, updated_at_ms
              FROM clipboard_entries
              ORDER BY pinned DESC, updated_at_ms DESC, id DESC
              LIMIT ?1",
         )?;
-        let rows = stmt.query_map(params![limit as i64], Self::map_clipboard_summary)?;
+        let rows = stmt.query_map(
+            params![clamp_clipboard_limit(limit)],
+            Self::map_clipboard_summary,
+        )?;
         rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::from)
     }
 
@@ -93,6 +115,9 @@ impl StateStore {
         query: &str,
         limit: usize,
     ) -> Result<Vec<ClipboardSummary>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let trimmed = query.trim();
         if trimmed.is_empty() {
             return self.recent_clipboard_summaries(limit);
@@ -106,7 +131,10 @@ impl StateStore {
              ORDER BY pinned DESC, updated_at_ms DESC, id DESC
              LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![pattern, limit as i64], Self::map_clipboard_summary)?;
+        let rows = stmt.query_map(
+            params![pattern, clamp_clipboard_limit(limit)],
+            Self::map_clipboard_summary,
+        )?;
         rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::from)
     }
 
@@ -134,48 +162,104 @@ impl StateStore {
             return self.search_clipboard_summaries(trimmed, limit);
         }
 
-        let category_sql = match category {
-            ClipboardCategory::All => "1=1",
-            ClipboardCategory::Pinned => "pinned = 1",
-            ClipboardCategory::Images => "mime_type LIKE 'image/%'",
-            ClipboardCategory::Links => {
-                "mime_type NOT LIKE 'image/%' AND text_preview IS NOT NULL AND (text_preview LIKE 'http://%' OR text_preview LIKE 'https://%')"
-            }
-            ClipboardCategory::Text => {
-                "mime_type NOT LIKE 'image/%' AND (mime_type LIKE 'text/%' OR text_preview IS NOT NULL)"
-            }
-        };
-
         let sql_limit = if matches!(category, ClipboardCategory::Links | ClipboardCategory::Text) {
-            // Over-fetch slightly so Rust-side strict URL filtering still fills `limit`.
-            limit.saturating_mul(4).clamp(limit, MAX_CLIPBOARD_ENTRIES) as i64
+            // Over-fetch slightly so Rust-side strict URL filtering still fills `limit`
+            // (never panics on `limit = usize::MAX`).
+            let capped = limit.min(MAX_CLIPBOARD_ENTRIES);
+            capped.saturating_mul(4).min(MAX_CLIPBOARD_ENTRIES) as i64
         } else {
-            limit as i64
+            clamp_clipboard_limit(limit)
         };
 
         let rows: Vec<ClipboardSummary> = if has_query {
             let pattern = Self::clipboard_like_pattern(trimmed);
-            let sql = format!(
-                "SELECT id, mime_type, content_hash, COALESCE(payload_len, LENGTH(payload)), text_preview, width, height, pinned, updated_at_ms
-                 FROM clipboard_entries
-                 WHERE ({category_sql})
-                   AND ((text_preview IS NOT NULL AND text_preview LIKE ?1 ESCAPE '\\')
-                        OR mime_type LIKE ?1 ESCAPE '\\')
-                 ORDER BY pinned DESC, updated_at_ms DESC, id DESC
-                 LIMIT ?2"
-            );
-            let mut stmt = self.conn.prepare(&sql)?;
+            let sql = match category {
+                ClipboardCategory::All => {
+                    "SELECT id, mime_type, content_hash, COALESCE(payload_len, LENGTH(payload)), text_preview, width, height, pinned, updated_at_ms
+                     FROM clipboard_entries
+                     WHERE (text_preview IS NOT NULL AND text_preview LIKE ?1 ESCAPE '\\')
+                        OR mime_type LIKE ?1 ESCAPE '\\'
+                     ORDER BY pinned DESC, updated_at_ms DESC, id DESC
+                     LIMIT ?2"
+                }
+                ClipboardCategory::Pinned => {
+                    "SELECT id, mime_type, content_hash, COALESCE(payload_len, LENGTH(payload)), text_preview, width, height, pinned, updated_at_ms
+                     FROM clipboard_entries
+                     WHERE (pinned = 1)
+                       AND ((text_preview IS NOT NULL AND text_preview LIKE ?1 ESCAPE '\\')
+                            OR mime_type LIKE ?1 ESCAPE '\\')
+                     ORDER BY pinned DESC, updated_at_ms DESC, id DESC
+                     LIMIT ?2"
+                }
+                ClipboardCategory::Images => {
+                    "SELECT id, mime_type, content_hash, COALESCE(payload_len, LENGTH(payload)), text_preview, width, height, pinned, updated_at_ms
+                     FROM clipboard_entries
+                     WHERE (mime_type LIKE 'image/%')
+                       AND ((text_preview IS NOT NULL AND text_preview LIKE ?1 ESCAPE '\\')
+                            OR mime_type LIKE ?1 ESCAPE '\\')
+                     ORDER BY pinned DESC, updated_at_ms DESC, id DESC
+                     LIMIT ?2"
+                }
+                ClipboardCategory::Links => {
+                    "SELECT id, mime_type, content_hash, COALESCE(payload_len, LENGTH(payload)), text_preview, width, height, pinned, updated_at_ms
+                     FROM clipboard_entries
+                     WHERE (mime_type NOT LIKE 'image/%' AND text_preview IS NOT NULL AND (text_preview LIKE 'http://%' OR text_preview LIKE 'https://%'))
+                       AND ((text_preview IS NOT NULL AND text_preview LIKE ?1 ESCAPE '\\')
+                            OR mime_type LIKE ?1 ESCAPE '\\')
+                     ORDER BY pinned DESC, updated_at_ms DESC, id DESC
+                     LIMIT ?2"
+                }
+                ClipboardCategory::Text => {
+                    "SELECT id, mime_type, content_hash, COALESCE(payload_len, LENGTH(payload)), text_preview, width, height, pinned, updated_at_ms
+                     FROM clipboard_entries
+                     WHERE (mime_type NOT LIKE 'image/%' AND (mime_type LIKE 'text/%' OR text_preview IS NOT NULL))
+                       AND ((text_preview IS NOT NULL AND text_preview LIKE ?1 ESCAPE '\\')
+                            OR mime_type LIKE ?1 ESCAPE '\\')
+                     ORDER BY pinned DESC, updated_at_ms DESC, id DESC
+                     LIMIT ?2"
+                }
+            };
+            let mut stmt = self.conn.prepare_cached(sql)?;
             let mapped = stmt.query_map(params![pattern, sql_limit], Self::map_clipboard_summary)?;
             mapped.collect::<Result<Vec<_>, _>>()?
         } else {
-            let sql = format!(
-                "SELECT id, mime_type, content_hash, COALESCE(payload_len, LENGTH(payload)), text_preview, width, height, pinned, updated_at_ms
-                 FROM clipboard_entries
-                 WHERE {category_sql}
-                 ORDER BY pinned DESC, updated_at_ms DESC, id DESC
-                 LIMIT ?1"
-            );
-            let mut stmt = self.conn.prepare(&sql)?;
+            let sql = match category {
+                ClipboardCategory::All => {
+                    "SELECT id, mime_type, content_hash, COALESCE(payload_len, LENGTH(payload)), text_preview, width, height, pinned, updated_at_ms
+                     FROM clipboard_entries
+                     ORDER BY pinned DESC, updated_at_ms DESC, id DESC
+                     LIMIT ?1"
+                }
+                ClipboardCategory::Pinned => {
+                    "SELECT id, mime_type, content_hash, COALESCE(payload_len, LENGTH(payload)), text_preview, width, height, pinned, updated_at_ms
+                     FROM clipboard_entries
+                     WHERE pinned = 1
+                     ORDER BY pinned DESC, updated_at_ms DESC, id DESC
+                     LIMIT ?1"
+                }
+                ClipboardCategory::Images => {
+                    "SELECT id, mime_type, content_hash, COALESCE(payload_len, LENGTH(payload)), text_preview, width, height, pinned, updated_at_ms
+                     FROM clipboard_entries
+                     WHERE mime_type LIKE 'image/%'
+                     ORDER BY pinned DESC, updated_at_ms DESC, id DESC
+                     LIMIT ?1"
+                }
+                ClipboardCategory::Links => {
+                    "SELECT id, mime_type, content_hash, COALESCE(payload_len, LENGTH(payload)), text_preview, width, height, pinned, updated_at_ms
+                     FROM clipboard_entries
+                     WHERE mime_type NOT LIKE 'image/%' AND text_preview IS NOT NULL AND (text_preview LIKE 'http://%' OR text_preview LIKE 'https://%')
+                     ORDER BY pinned DESC, updated_at_ms DESC, id DESC
+                     LIMIT ?1"
+                }
+                ClipboardCategory::Text => {
+                    "SELECT id, mime_type, content_hash, COALESCE(payload_len, LENGTH(payload)), text_preview, width, height, pinned, updated_at_ms
+                     FROM clipboard_entries
+                     WHERE mime_type NOT LIKE 'image/%' AND (mime_type LIKE 'text/%' OR text_preview IS NOT NULL)
+                     ORDER BY pinned DESC, updated_at_ms DESC, id DESC
+                     LIMIT ?1"
+                }
+            };
+            let mut stmt = self.conn.prepare_cached(sql)?;
             let mapped = stmt.query_map(params![sql_limit], Self::map_clipboard_summary)?;
             mapped.collect::<Result<Vec<_>, _>>()?
         };

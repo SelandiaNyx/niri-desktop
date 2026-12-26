@@ -16,11 +16,13 @@ pub mod encoder;
 pub mod portal;
 
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -119,6 +121,9 @@ pub struct RecordReport {
     pub file_size_bytes: u64,
 }
 
+/// Minimal safe `PATH` assigned to `ffmpeg` after `env_clear()`.
+const SANITIZED_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
 /// Minimal runtime environment keys forwarded to `ffmpeg` after `env_clear()` so VA-API, NVENC,
 /// PulseAudio, and PipeWire keep working without inheriting `LD_*`, `BASH_ENV`, or `FFREPORT`.
 const FFMPEG_ALLOWED_ENV_KEYS: &[&str] = &[
@@ -139,17 +144,96 @@ const FFMPEG_ALLOWED_ENV_KEYS: &[&str] = &[
     "NVIDIA_DRIVER_CAPABILITIES",
 ];
 
+fn is_safe_env_value(val: &OsStr) -> bool {
+    let bytes = val.as_bytes();
+    !bytes.is_empty()
+        && !bytes.iter().any(|&b| b < 0x20 || b == 0x7f)
+        && val.to_str().is_none_or(|s| !s.chars().any(char::is_control))
+}
+
+fn is_safe_abs_env_path(val: &OsStr) -> bool {
+    let p = Path::new(val);
+    is_safe_env_value(val)
+        && p.is_absolute()
+        && !p.components().any(|c| matches!(c, Component::ParentDir))
+}
+
+fn is_safe_driver_token(val: &OsStr) -> bool {
+    let b = val.as_bytes();
+    !b.is_empty()
+        && b[0] != b'-'
+        && b.iter()
+            .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+}
+
+fn is_safe_display(val: &OsStr) -> bool {
+    let b = val.as_bytes();
+    if !is_safe_env_value(val) {
+        return false;
+    }
+    if b.starts_with(b"/") {
+        !Path::new(val)
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    } else {
+        b.iter().all(u8::is_ascii_graphic) && b.contains(&b':')
+    }
+}
+
+fn is_safe_wayland_display(val: &OsStr) -> bool {
+    let b = val.as_bytes();
+    if !is_safe_env_value(val) {
+        return false;
+    }
+    if b.starts_with(b"/") {
+        !Path::new(val)
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    } else {
+        b != b"." && b != b".." && !b.contains(&b'/') && !b.contains(&b'\\')
+    }
+}
+
+fn is_safe_ffmpeg_env(key: &str, val: &OsStr) -> bool {
+    match key {
+        "HOME" | "XDG_RUNTIME_DIR" | "XDG_CACHE_HOME" | "XDG_CONFIG_HOME" | "TMPDIR"
+        | "PULSE_COOKIE" | "PIPEWIRE_RUNTIME_DIR" => is_safe_abs_env_path(val),
+        "LIBVA_DRIVERS_PATH" => {
+            is_safe_env_value(val) && env::split_paths(val).all(|p| is_safe_abs_env_path(p.as_os_str()))
+        }
+        "LIBVA_DRIVER_NAME" | "VDPAU_DRIVER" => is_safe_driver_token(val),
+        "WAYLAND_DISPLAY" => is_safe_wayland_display(val),
+        "DISPLAY" => is_safe_display(val),
+        "PULSE_SERVER" => {
+            is_safe_env_value(val) && !val.as_bytes().iter().any(u8::is_ascii_whitespace)
+        }
+        "PIPEWIRE_REMOTE" => {
+            val.as_bytes() != b"."
+                && is_safe_env_value(val)
+                && !Path::new(val)
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir))
+        }
+        "NVIDIA_DRIVER_CAPABILITIES" => {
+            let b = val.as_bytes();
+            !b.is_empty()
+                && b.iter()
+                    .all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b','))
+        }
+        _ => false,
+    }
+}
+
 fn resolve_ffmpeg_in_path() -> Option<PathBuf> {
     let path_var = env::var_os("PATH")?;
     env::split_paths(&path_var).find_map(|dir| {
-        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+        if !is_safe_abs_env_path(dir.as_os_str()) {
             return None;
         }
         let candidate = dir.join("ffmpeg");
         fs::metadata(&candidate)
-            .ok()
-            .filter(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
-            .map(|_| candidate)
+            .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+            .then_some(candidate)
     })
 }
 
@@ -285,7 +369,9 @@ pub fn execute_record(args: &RecordArgs) -> Result<RecordReport, CaptureError> {
     let mut cmd = Command::new(&ffmpeg_bin);
     cmd.args(&ffmpeg_args)
         .env_clear()
+        .env("PATH", SANITIZED_PATH)
         .env("LC_ALL", "C")
+        .env("NO_COLOR", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -294,7 +380,7 @@ pub fn execute_record(args: &RecordArgs) -> Result<RecordReport, CaptureError> {
         .process_group(0);
     for key in FFMPEG_ALLOWED_ENV_KEYS {
         if let Some(val) = env::var_os(key)
-            && !val.is_empty()
+            && is_safe_ffmpeg_env(key, &val)
         {
             cmd.env(key, val);
         }

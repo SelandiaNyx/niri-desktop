@@ -9,12 +9,16 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{BufRead, BufReader, Read};
+use std::io::BufRead;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use super::{MAX_HWDATA_IDS_BYTES, PCI_IDS_PATH, PCI_SYSFS_ROOT};
+use super::sanitize_hw::{
+    MAX_HW_TEXT_CHARS, MAX_SYSFS_ATTR_BYTES, MAX_SYSFS_SCAN_ENTRIES, for_each_hwdata_line,
+    open_hwdata_ids_reader, sanitize_hw_text,
+};
+use super::{PCI_IDS_PATH, PCI_SYSFS_ROOT};
 
 /// Discovered PCIe/PCI device node with link status, kernel driver, and IOMMU group.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,14 +82,12 @@ fn pci_speed_to_gen(speed: &str) -> String {
 }
 
 pub(super) fn read_sysfs_trimmed(path: &Path) -> Option<String> {
-    let file = fs::File::open(path).ok()?;
-    let mut buf = String::new();
-    file.take(1024).read_to_string(&mut buf).ok()?;
-    let trimmed = buf.trim();
-    if trimmed.is_empty() {
+    let raw = crate::fs_safe::read_string_bounded_strict(path, MAX_SYSFS_ATTR_BYTES, false).ok()?;
+    let cleaned = sanitize_hw_text(&raw, MAX_HW_TEXT_CHARS);
+    if cleaned.is_empty() {
         None
     } else {
-        Some(trimmed.to_string())
+        Some(cleaned)
     }
 }
 
@@ -106,13 +108,16 @@ fn normalize_pci_class_hex(raw: &str) -> (String, Option<(u8, u8, u8)>) {
         .trim()
         .trim_start_matches("0x")
         .trim_start_matches("0X");
-    if let Ok(val) = u32::from_str_radix(hex, 16) {
+    if !hex.is_empty()
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        && let Ok(val) = u32::from_str_radix(hex, 16)
+    {
         let base = ((val >> 16) & 0xff) as u8;
         let sub = ((val >> 8) & 0xff) as u8;
         let prog_if = (val & 0xff) as u8;
         (format!("0x{val:06x}"), Some((base, sub, prog_if)))
     } else {
-        (raw.trim().to_string(), None)
+        (sanitize_hw_text(raw, 32), None)
     }
 }
 
@@ -121,9 +126,8 @@ pub(super) fn read_symlink_basename(link_path: &Path) -> Option<String> {
     target
         .file_name()
         .and_then(|s| s.to_str())
-        .map(str::trim)
+        .map(|s| sanitize_hw_text(s, MAX_HW_TEXT_CHARS))
         .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
 }
 
 fn pci_class_fallback_name(base: u8, sub: u8, prog_if: u8) -> &'static str {
@@ -170,13 +174,16 @@ struct PciIdsSubset {
 }
 
 pub(super) fn split_hex_id_and_name(s: &str, expected_hex_len: usize) -> Option<(String, &str)> {
-    if s.len() <= expected_hex_len {
+    if s.len() <= expected_hex_len || !s.is_char_boundary(expected_hex_len) {
+        return None;
+    }
+    if !s.as_bytes()[..expected_hex_len]
+        .iter()
+        .all(|b| b.is_ascii_hexdigit())
+    {
         return None;
     }
     let (id_part, rest) = s.split_at(expected_hex_len);
-    if !id_part.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
     if !rest.starts_with(char::is_whitespace) {
         return None;
     }
@@ -198,13 +205,9 @@ fn parse_pci_ids_reader<R: BufRead>(
     let mut current_class: Option<u8> = None;
     let mut in_classes = false;
 
-    for line_res in reader.lines() {
-        let Ok(raw_line) = line_res else {
-            break;
-        };
-        let trimmed_end = raw_line.trim_end_matches(['\r', '\n']);
+    for_each_hwdata_line(reader, |trimmed_end| {
         if trimmed_end.is_empty() || trimmed_end.starts_with('#') {
-            continue;
+            return true;
         }
 
         if let Some(after_c) = trimmed_end.strip_prefix("C ") {
@@ -216,15 +219,18 @@ fn parse_pci_ids_reader<R: BufRead>(
             {
                 current_class = Some(base);
                 if needed_classes.iter().any(|(b, _)| *b == base) {
-                    out.base_classes.insert(base, cls_name.to_string());
+                    let clean = sanitize_hw_text(cls_name, MAX_HW_TEXT_CHARS);
+                    if !clean.is_empty() {
+                        out.base_classes.insert(base, clean);
+                    }
                 }
             }
-            continue;
+            return true;
         }
 
         if in_classes {
             if trimmed_end.starts_with("\t\t") {
-                continue;
+                return true;
             }
             if let Some(rest) = trimmed_end.strip_prefix('\t')
                 && let Some(base) = current_class
@@ -232,13 +238,16 @@ fn parse_pci_ids_reader<R: BufRead>(
                 && let Ok(sub) = u8::from_str_radix(&sub_hex, 16)
                 && needed_classes.contains(&(base, sub))
             {
-                out.subclasses.insert((base, sub), sub_name.to_string());
+                let clean = sanitize_hw_text(sub_name, MAX_HW_TEXT_CHARS);
+                if !clean.is_empty() {
+                    out.subclasses.insert((base, sub), clean);
+                }
             }
-            continue;
+            return true;
         }
 
         if trimmed_end.starts_with("\t\t") {
-            continue;
+            return true;
         }
         if let Some(rest) = trimmed_end.strip_prefix('\t') {
             if let Some(ref vid) = current_vendor
@@ -246,19 +255,26 @@ fn parse_pci_ids_reader<R: BufRead>(
             {
                 let key = (vid.clone(), did);
                 if needed_devices.contains(&key) {
-                    out.devices.insert(key, dev_name.to_string());
+                    let clean = sanitize_hw_text(dev_name, MAX_HW_TEXT_CHARS);
+                    if !clean.is_empty() {
+                        out.devices.insert(key, clean);
+                    }
                 }
             }
-            continue;
+            return true;
         }
 
         if let Some((vid, vendor_name)) = split_hex_id_and_name(trimmed_end, 4) {
             if needed_vendors.contains(&vid) {
-                out.vendors.insert(vid.clone(), vendor_name.to_string());
+                let clean = sanitize_hw_text(vendor_name, MAX_HW_TEXT_CHARS);
+                if !clean.is_empty() {
+                    out.vendors.insert(vid.clone(), clean);
+                }
             }
             current_vendor = Some(vid);
         }
-    }
+        true
+    });
 
     out
 }
@@ -269,13 +285,9 @@ fn load_pci_ids_subset(
     needed_devices: &HashSet<(String, String)>,
     needed_classes: &HashSet<(u8, u8)>,
 ) -> PciIdsSubset {
-    let Some(path) = pci_ids_path else {
+    let Some(reader) = pci_ids_path.and_then(open_hwdata_ids_reader) else {
         return PciIdsSubset::default();
     };
-    let Ok(file) = fs::File::open(path) else {
-        return PciIdsSubset::default();
-    };
-    let reader = BufReader::new(file.take(MAX_HWDATA_IDS_BYTES));
     parse_pci_ids_reader(reader, needed_vendors, needed_devices, needed_classes)
 }
 
@@ -306,8 +318,12 @@ pub fn probe_pcie_devices_in(
     let mut needed_devices = HashSet::new();
     let mut needed_classes = HashSet::new();
 
-    for entry in entries.flatten() {
-        let bdf = entry.file_name().to_string_lossy().into_owned();
+    for entry in entries.flatten().take(MAX_SYSFS_SCAN_ENTRIES) {
+        let raw_bdf = entry.file_name().to_string_lossy().into_owned();
+        let bdf = sanitize_hw_text(&raw_bdf, 64);
+        if bdf.is_empty() || bdf != raw_bdf {
+            continue;
+        }
         let dev_dir = entry.path();
         if !dev_dir.is_dir() {
             continue;

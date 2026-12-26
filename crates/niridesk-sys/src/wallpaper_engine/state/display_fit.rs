@@ -100,6 +100,16 @@ pub fn resolve_effective_fit_mode(
     }
 }
 
+const MAX_DRAW_DIM: f64 = 1_000_000.0;
+
+fn sanitize_draw_dim(value: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(1.0, MAX_DRAW_DIM)
+    } else {
+        1.0
+    }
+}
+
 /// Compute destination `(x, y, width, height, resolved_mode)` inside `(viewport_w, viewport_h)`
 /// matching mpv's `video-align-x` / `video-align-y` (`-1.0` top/left .. `0.0` center .. `+1.0` bottom/right)
 /// and linear `zoom` (`0.5..=2.5`).
@@ -110,10 +120,10 @@ pub fn compute_wallpaper_draw_rect(
     media_h: f64,
     display: &WallpaperDisplayPrefs,
 ) -> (f64, f64, f64, f64, WallpaperFitMode) {
-    let vw = viewport_w.max(1.0);
-    let vh = viewport_h.max(1.0);
-    let mw = media_w.max(1.0);
-    let mh = media_h.max(1.0);
+    let vw = sanitize_draw_dim(viewport_w);
+    let vh = sanitize_draw_dim(viewport_h);
+    let mw = sanitize_draw_dim(media_w);
+    let mh = sanitize_draw_dim(media_h);
 
     let requested = display.fit_mode();
     let effective = resolve_effective_fit_mode(
@@ -211,6 +221,16 @@ impl WallpaperDisplayPrefs {
             self.zoom.clamp(0.5, 2.5)
         } else {
             1.0
+        }
+    }
+
+    /// Return sanitized crossfade duration in seconds (`0.0..=5.0`), defaulting non-finite or
+    /// negative values to `0.6`.
+    pub fn clamped_duration(&self) -> f64 {
+        if self.duration.is_finite() && self.duration >= 0.0 {
+            self.duration.clamp(0.0, 5.0)
+        } else {
+            default_duration_0_6()
         }
     }
 

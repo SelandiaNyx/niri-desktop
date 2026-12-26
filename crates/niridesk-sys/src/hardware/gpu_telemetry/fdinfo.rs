@@ -13,7 +13,11 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 
+use std::os::unix::fs::OpenOptionsExt;
+
 use crate::hardware::types::{DrmFdinfoSnapshot, ENGINE_KEYS, GpuDeviceInfo, GpuEngineUtilization};
+
+const MAX_FDINFO_BYTES: usize = 64 * 1024;
 
 /// Fast `/proc/<pid>/fdinfo/*` DRM cycle scanner using `read_link("/proc/<pid>/fd/<fd>")`
 /// to touch ONLY `/dev/dri/*` descriptors, skipping kernel threads and reusing scratch buffers.
@@ -46,7 +50,7 @@ pub(in crate::hardware) fn scan_drm_fdinfo_by_pdev(
         let Some(pid_str) = pid_os.to_str() else {
             continue;
         };
-        if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+        if pid_str.is_empty() || !pid_str.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
 
@@ -55,7 +59,10 @@ pub(in crate::hardware) fn scan_drm_fdinfo_by_pdev(
         scratch_path.clear();
         scratch_path.push(&proc_path);
         scratch_path.push("cmdline");
-        let is_user_proc = fs::File::open(&scratch_path)
+        let is_user_proc = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&scratch_path)
             .and_then(|mut f| f.read(&mut cmdline_probe))
             .is_ok_and(|n| n > 0);
         if !is_user_proc {
@@ -82,8 +89,14 @@ pub(in crate::hardware) fn scan_drm_fdinfo_by_pdev(
             scratch_path.push("fdinfo");
             scratch_path.push(fd_entry.file_name());
             fdinfo_buf.clear();
-            if let Ok(mut f) = fs::File::open(&scratch_path)
-                && f.read_to_string(&mut fdinfo_buf).is_ok()
+            if let Ok(f) = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&scratch_path)
+                && f.take((MAX_FDINFO_BYTES as u64).saturating_add(1))
+                    .read_to_string(&mut fdinfo_buf)
+                    .is_ok()
+                && fdinfo_buf.len() <= MAX_FDINFO_BYTES
             {
                 parse_single_drm_fdinfo(&fdinfo_buf, &target_pdevs, &mut out);
             }
@@ -180,8 +193,8 @@ pub(in crate::hardware) fn compute_fdinfo_engine_utilization(
     cur: &DrmFdinfoSnapshot,
 ) -> GpuEngineUtilization {
     let mut pcts = [0.0_f32; 5];
-    let dt_ns = match (prev.sample_at, cur.sample_at) {
-        (Some(t0), Some(t1)) => t1.saturating_duration_since(t0).as_nanos() as u64,
+    let dt_ns: u128 = match (prev.sample_at, cur.sample_at) {
+        (Some(t0), Some(t1)) => t1.saturating_duration_since(t0).as_nanos(),
         _ => 0,
     };
 

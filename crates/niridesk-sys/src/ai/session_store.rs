@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::db::{AiConversationRow, AiMessageRow, StateStore};
 
 use super::config::{AiChatMessage, AiError, AiProfile};
+use super::sanitize::sanitize_single_line_text;
 
 /// High-level SQLite session helper for creating/continuing conversations in the `Mod+A` AI Drawer.
 pub struct AiSessionManager<'a> {
@@ -30,16 +31,16 @@ impl<'a> AiSessionManager<'a> {
         let now_ms = current_unix_ms();
         let seq = CONV_SEQ.fetch_add(1, Ordering::Relaxed);
         let id = format!("conv-{now_ms}-{:04x}-{seq}", std::process::id() & 0xffff);
-        let clean_title = if title.trim().is_empty() {
-            "New Chat"
-        } else {
-            title.trim()
-        };
+        let sanitized_title = sanitize_single_line_text(title, 120);
         let row = AiConversationRow {
             id,
-            profile_id: profile.id.clone(),
-            title: clean_title.chars().take(120).collect(),
-            model: profile.settings.model.clone(),
+            profile_id: sanitize_single_line_text(&profile.id, 64),
+            title: if sanitized_title.is_empty() {
+                "New Chat".to_string()
+            } else {
+                sanitized_title
+            },
+            model: sanitize_single_line_text(&profile.settings.model, 256),
             system_prompt: profile.settings.system_prompt.clone(),
             created_at_ms: now_ms,
             updated_at_ms: now_ms,

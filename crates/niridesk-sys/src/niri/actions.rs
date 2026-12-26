@@ -6,6 +6,7 @@
 use serde_json::{Value, json};
 
 use super::models::{LayoutSwitchTarget, WorkspaceReference};
+use super::NiriError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NiriAction {
@@ -182,6 +183,40 @@ pub enum NiriOutputAction {
 }
 
 impl NiriOutputAction {
+    /// Reject non-finite or non-positive geometry/scale/refresh values before IPC transmission.
+    pub(super) fn validate(&self) -> Result<(), NiriError> {
+        match self {
+            Self::Mode {
+                width,
+                height,
+                refresh,
+            } => {
+                if *width == 0 || *height == 0 {
+                    return Err(NiriError::ValidationFailed(
+                        "output mode width and height must be positive".into(),
+                    ));
+                }
+                if let Some(hz) = refresh
+                    && (!hz.is_finite() || *hz <= 0.0)
+                {
+                    return Err(NiriError::ValidationFailed(
+                        "output mode refresh rate must be finite and positive".into(),
+                    ));
+                }
+                Ok(())
+            }
+            Self::Scale(scale) => {
+                if !scale.is_finite() || *scale <= 0.0 {
+                    return Err(NiriError::ValidationFailed(
+                        "output scale must be finite and positive".into(),
+                    ));
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub fn to_wire_json(&self, output: &str) -> Value {
         let action = match self {
             Self::Off => json!("Off"),
@@ -197,13 +232,20 @@ impl NiriOutputAction {
                         "Specific": {
                             "width": width,
                             "height": height,
-                            "refresh": refresh,
+                            "refresh": refresh.filter(|hz| hz.is_finite() && *hz > 0.0),
                         }
                     }
                 }
             }),
             Self::AutomaticScale => json!({ "Scale": { "scale": "Automatic" } }),
-            Self::Scale(scale) => json!({ "Scale": { "scale": { "Specific": scale } } }),
+            Self::Scale(scale) => {
+                let scale_val = if scale.is_finite() && *scale > 0.0 {
+                    json!(scale)
+                } else {
+                    Value::Null
+                };
+                json!({ "Scale": { "scale": { "Specific": scale_val } } })
+            }
             Self::Vrr { vrr, on_demand } => {
                 json!({ "Vrr": { "vrr": { "vrr": vrr, "on_demand": on_demand } } })
             }

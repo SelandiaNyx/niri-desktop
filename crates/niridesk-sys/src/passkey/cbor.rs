@@ -136,10 +136,20 @@ fn encode_into(val: &CborValue, out: &mut Vec<u8>, depth: usize) -> Result<(), P
             }
         }
         CborValue::Bytes(b) => {
+            if b.len() > MAX_CBOR_BYTES {
+                return Err(PasskeyError::InvalidCbor(
+                    "CBOR byte string exceeds size limit".into(),
+                ));
+            }
             write_head(out, 2, b.len() as u64);
             out.extend_from_slice(b);
         }
         CborValue::Text(s) => {
+            if s.len() > MAX_CBOR_BYTES {
+                return Err(PasskeyError::InvalidCbor(
+                    "CBOR text string exceeds size limit".into(),
+                ));
+            }
             write_head(out, 3, s.len() as u64);
             out.extend_from_slice(s.as_bytes());
         }
@@ -288,9 +298,12 @@ impl<'a> Decoder<'a> {
                 if n > MAX_CBOR_ITEMS {
                     return Err(PasskeyError::InvalidCbor("map exceeds item budget".into()));
                 }
-                let mut out = Vec::with_capacity(n);
+                let mut out: Vec<(CborValue, CborValue)> = Vec::with_capacity(n);
                 for _ in 0..n {
                     let k = self.decode_value(depth + 1)?;
+                    if out.iter().any(|(existing, _)| existing == &k) {
+                        return Err(PasskeyError::InvalidCbor("duplicate CBOR map key".into()));
+                    }
                     let v = self.decode_value(depth + 1)?;
                     out.push((k, v));
                 }
@@ -370,6 +383,15 @@ pub fn decode_cose_public_key(cose_bytes: &[u8]) -> Result<DecodedCoseKey, Passk
         .ok_or_else(|| PasskeyError::InvalidCbor("COSE key missing alg (3)".into()))?;
     match (kty, alg) {
         (2, -7) => {
+            let crv = val
+                .map_get_int(-1)
+                .and_then(CborValue::as_i64)
+                .ok_or_else(|| PasskeyError::InvalidCbor("COSE P-256 missing crv (-1)".into()))?;
+            if crv != 1 {
+                return Err(PasskeyError::InvalidCbor(format!(
+                    "unsupported COSE EC2 curve: {crv}"
+                )));
+            }
             let x = val
                 .map_get_int(-2)
                 .and_then(CborValue::as_bytes)
@@ -388,6 +410,15 @@ pub fn decode_cose_public_key(cose_bytes: &[u8]) -> Result<DecodedCoseKey, Passk
             Ok(DecodedCoseKey::P256Sec1(sec1))
         }
         (1, -8) => {
+            let crv = val
+                .map_get_int(-1)
+                .and_then(CborValue::as_i64)
+                .ok_or_else(|| PasskeyError::InvalidCbor("COSE Ed25519 missing crv (-1)".into()))?;
+            if crv != 6 {
+                return Err(PasskeyError::InvalidCbor(format!(
+                    "unsupported COSE OKP curve: {crv}"
+                )));
+            }
             let pub_b = val
                 .map_get_int(-2)
                 .and_then(CborValue::as_bytes)

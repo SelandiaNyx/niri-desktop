@@ -10,8 +10,10 @@ use super::icon_decode::{
     extract_string_variant_map, variant_to_bool, variant_to_i32, variant_to_string,
 };
 use super::{
-    DBUSMENU_INTERFACE, DBUSMENU_LAYOUT_PROPERTIES, MAX_MENU_RECURSION_DEPTH, MAX_MENU_TOTAL_NODES,
-    SniError,
+    DBUS_CALL_TIMEOUT, DBUSMENU_INTERFACE, DBUSMENU_LAYOUT_PROPERTIES, MAX_MENU_DISPOSITION_CHARS,
+    MAX_MENU_LABEL_CHARS, MAX_MENU_PROPS_ENTRIES, MAX_MENU_RECURSION_DEPTH, MAX_MENU_TOTAL_NODES,
+    SniError, call_dbus_with_timeout, is_dbus_unknown_method, sanitize_icon_theme_name,
+    sanitize_single_line_text, validate_dbus_target,
 };
 
 // ============================================================================
@@ -126,7 +128,7 @@ fn parse_dbusmenu_structure_bounded(
     let mut children = Vec::new();
     let child_field = unwrap_variant(&fields[2]);
     if let Variant::Array(arr) = child_field {
-        for elem in arr.inner() {
+        for elem in arr.inner().iter().take(MAX_MENU_TOTAL_NODES) {
             if *remaining_nodes == 0 {
                 break;
             }
@@ -144,13 +146,14 @@ pub(super) fn parse_dbusmenu_top_tuple(
     raw_props: &HashMap<String, OwnedVariant>,
     raw_children: &[OwnedVariant],
 ) -> TrayMenuNode {
-    let mut props: HashMap<String, &Variant<'_>> = HashMap::with_capacity(raw_props.len());
-    for (k, v) in raw_props {
+    let mut props: HashMap<String, &Variant<'_>> =
+        HashMap::with_capacity(raw_props.len().min(MAX_MENU_PROPS_ENTRIES));
+    for (k, v) in raw_props.iter().take(MAX_MENU_PROPS_ENTRIES) {
         props.insert(k.clone(), unwrap_variant(v));
     }
     let mut remaining_nodes = MAX_MENU_TOTAL_NODES.saturating_sub(1);
     let mut children = Vec::new();
-    for elem in raw_children {
+    for elem in raw_children.iter().take(MAX_MENU_TOTAL_NODES) {
         if remaining_nodes == 0 {
             break;
         }
@@ -169,6 +172,7 @@ fn build_tray_menu_node_from_props(
     let raw_label = props
         .get("label")
         .and_then(|v| variant_to_string(v))
+        .map(|s| sanitize_single_line_text(&s, MAX_MENU_LABEL_CHARS))
         .unwrap_or_default();
     let label = strip_dbusmenu_mnemonic(&raw_label);
     let enabled = props
@@ -208,11 +212,12 @@ fn build_tray_menu_node_from_props(
     let icon_name = props
         .get("icon-name")
         .and_then(|v| variant_to_string(v))
-        .filter(|s| !s.trim().is_empty());
+        .and_then(|s| sanitize_icon_theme_name(s.trim()));
     let disposition = props
         .get("disposition")
         .and_then(|v| variant_to_string(v))
-        .filter(|s| !s.trim().is_empty());
+        .map(|s| sanitize_single_line_text(&s, MAX_MENU_DISPOSITION_CHARS))
+        .filter(|s| !s.is_empty());
 
     let has_submenu = children_display == "submenu" || !children.is_empty();
 
@@ -248,7 +253,7 @@ impl DbusMenuClient {
     ) -> Result<Self, SniError> {
         let bus_name = bus_name.into();
         let menu_path = menu_path.into();
-        if bus_name.trim().is_empty() || zbus::ObjectPath::try_from(menu_path.as_str()).is_err() {
+        if !validate_dbus_target(&bus_name, &menu_path) {
             return Err(SniError::InvalidServiceAddress(format!(
                 "{bus_name}{menu_path}"
             )));
@@ -273,15 +278,17 @@ impl DbusMenuClient {
     /// Notify the application that submenu `id` (`0` for root) is about to open (`AboutToShow(id)`).
     pub async fn about_to_show(&self, id: i32) -> Result<bool, SniError> {
         let proxy = self.proxy().await?;
-        match proxy.call::<_, _, bool>("AboutToShow", &(id,)).await {
+        match call_dbus_with_timeout(
+            proxy.call::<_, _, bool>("AboutToShow", &(id,)),
+            DBUS_CALL_TIMEOUT,
+            "DBusMenu.AboutToShow",
+        )
+        .await
+        {
             Ok(need_update) => Ok(need_update),
             // Some minimal DBusMenu servers omit `AboutToShow`; treat as non-fatal `false`.
-            Err(zbus::Error::MethodError(ref name, _, _))
-                if name.as_str().contains("UnknownMethod") =>
-            {
-                Ok(false)
-            }
-            Err(err) => Err(SniError::Zbus(err)),
+            Err(err) if is_dbus_unknown_method(&err) => Ok(false),
+            Err(err) => Err(err),
         }
     }
 
@@ -292,13 +299,22 @@ impl DbusMenuClient {
         parent_id: i32,
         recursion_depth: i32,
     ) -> Result<(u32, TrayMenuNode), SniError> {
+        let max_depth = MAX_MENU_RECURSION_DEPTH as i32;
+        let bounded_depth = if recursion_depth < 0 || recursion_depth > max_depth {
+            max_depth
+        } else {
+            recursion_depth
+        };
         let proxy = self.proxy().await?;
-        let msg = proxy
-            .call_method(
+        let msg = call_dbus_with_timeout(
+            proxy.call_method(
                 "GetLayout",
-                &(parent_id, recursion_depth, DBUSMENU_LAYOUT_PROPERTIES),
-            )
-            .await?;
+                &(parent_id, bounded_depth, DBUSMENU_LAYOUT_PROPERTIES),
+            ),
+            DBUS_CALL_TIMEOUT,
+            "DBusMenu.GetLayout",
+        )
+        .await?;
 
         // Standard Canonical DBusMenu return signature: `u(ia{sv}av)`
         if let Ok((revision, (root_id, root_props, root_children))) = msg
@@ -336,9 +352,12 @@ impl DbusMenuClient {
                 .unwrap_or(0)
         });
         let data = Variant::I32(0);
-        proxy
-            .call::<_, _, ()>("Event", &(id, event_id, data, ts))
-            .await?;
+        call_dbus_with_timeout(
+            proxy.call::<_, _, ()>("Event", &(id, event_id, data, ts)),
+            DBUS_CALL_TIMEOUT,
+            "DBusMenu.Event",
+        )
+        .await?;
         Ok(())
     }
 

@@ -27,7 +27,7 @@ pub fn classify_net_interface_in(
     iface: &str,
 ) -> (NetInterfaceKind, String, bool) {
     let clean_iface = sanitize_single_line(iface, MAX_IFACE_NAME_CHARS).unwrap_or_default();
-    if !is_safe_sysfs_entry_name(&clean_iface, MAX_IFACE_NAME_CHARS) {
+    if clean_iface != iface || !is_safe_sysfs_entry_name(&clean_iface, MAX_IFACE_NAME_CHARS) {
         return (NetInterfaceKind::Other, "unknown".to_string(), false);
     }
 

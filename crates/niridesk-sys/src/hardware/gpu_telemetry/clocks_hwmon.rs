@@ -8,14 +8,19 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::hardware::types::{GpuDeviceInfo, read_i64_sysfs, read_trimmed_sysfs, read_u64_sysfs};
+use crate::hardware::types::{
+    GpuDeviceInfo, millidegrees_to_celsius, read_i64_sysfs, read_trimmed_sysfs, read_u64_sysfs,
+    sanitize_display_name,
+};
 
 pub(in crate::hardware) fn parse_xe_power_profile(raw: &str) -> String {
     // `xe` formats active profile in brackets: `"[base]    power_saving"`
-    raw.split_whitespace()
+    let selected = raw
+        .split_whitespace()
         .find(|tok| tok.starts_with('[') && tok.ends_with(']') && tok.len() >= 2)
-        .map(|tok| tok[1..tok.len() - 1].to_string())
-        .unwrap_or_else(|| raw.trim().to_string())
+        .map(|tok| &tok[1..tok.len() - 1])
+        .unwrap_or(raw);
+    sanitize_display_name(selected)
 }
 
 pub(in crate::hardware) fn read_gpu_clocks_and_profile(gpu: &GpuDeviceInfo) -> (u32, u32, u32, Option<String>) {
@@ -30,15 +35,18 @@ pub(in crate::hardware) fn read_gpu_clocks_and_profile(gpu: &GpuDeviceInfo) -> (
                 .or_else(|| read_u64_sysfs(&freq_dir.join("max_freq")))
                 .map_or(0, |v| u32::try_from(v).unwrap_or(u32::MAX));
             let profile = read_trimmed_sysfs(&freq_dir.join("power_profile"))
-                .filter(|s| !s.is_empty())
-                .map(|raw| parse_xe_power_profile(&raw));
+                .map(|raw| parse_xe_power_profile(&raw))
+                .filter(|s| !s.is_empty());
             (act, cur, max, profile)
         }
         "i915" => {
             let gt_dir = gpu.sysfs_card_path.join("gt/gt0");
-            let act = read_u64_sysfs(&gt_dir.join("rps_act_freq_mhz")).unwrap_or(0) as u32;
-            let cur = read_u64_sysfs(&gt_dir.join("rps_cur_freq_mhz")).unwrap_or(0) as u32;
-            let max = read_u64_sysfs(&gt_dir.join("rps_RP0_freq_mhz")).unwrap_or(0) as u32;
+            let act = read_u64_sysfs(&gt_dir.join("rps_act_freq_mhz"))
+                .map_or(0, |v| u32::try_from(v).unwrap_or(u32::MAX));
+            let cur = read_u64_sysfs(&gt_dir.join("rps_cur_freq_mhz"))
+                .map_or(0, |v| u32::try_from(v).unwrap_or(u32::MAX));
+            let max = read_u64_sysfs(&gt_dir.join("rps_RP0_freq_mhz"))
+                .map_or(0, |v| u32::try_from(v).unwrap_or(u32::MAX));
             (act, cur, max, None)
         }
         "amdgpu" => {
@@ -52,7 +60,7 @@ pub(in crate::hardware) fn read_gpu_clocks_and_profile(gpu: &GpuDeviceInfo) -> (
             .unwrap_or((0, 0));
             let hwmon_cur = find_first_hwmon(&gpu.sysfs_device_path)
                 .and_then(|hwmon| read_u64_sysfs(&hwmon.join("freq1_input")))
-                .map(|hz| (hz / 1_000_000) as u32)
+                .map(|hz| u32::try_from(hz / 1_000_000).unwrap_or(u32::MAX))
                 .unwrap_or(0);
             let cur = if hwmon_cur > 0 { hwmon_cur } else { dpm_cur };
             (cur, cur, dpm_max, None)
@@ -106,13 +114,11 @@ pub(in crate::hardware) fn read_gpu_hwmon_temps(hwmon: &Path) -> (Option<f32>, O
     let mut vram_temp = None;
 
     for idx in 1..=20 {
-        let Some(mc) = read_i64_sysfs(&hwmon.join(format!("temp{idx}_input"))) else {
+        let Some(celsius) =
+            read_i64_sysfs(&hwmon.join(format!("temp{idx}_input"))).and_then(millidegrees_to_celsius)
+        else {
             continue;
         };
-        let celsius = mc as f32 / 1000.0;
-        if !celsius.is_finite() || !(-50.0..=250.0).contains(&celsius) {
-            continue;
-        }
         let label = read_trimmed_sysfs(&hwmon.join(format!("temp{idx}_label")))
             .unwrap_or_default()
             .to_ascii_lowercase();
@@ -143,7 +149,7 @@ pub(in crate::hardware) fn read_gpu_max_fan_rpm(hwmon: &Path) -> Option<u32> {
     let mut max_rpm: Option<u32> = None;
     for idx in 1..=4 {
         if let Some(rpm) = read_u64_sysfs(&hwmon.join(format!("fan{idx}_input"))) {
-            let val = rpm as u32;
+            let val = u32::try_from(rpm).unwrap_or(u32::MAX);
             max_rpm = Some(max_rpm.map_or(val, |prev| prev.max(val)));
         }
     }

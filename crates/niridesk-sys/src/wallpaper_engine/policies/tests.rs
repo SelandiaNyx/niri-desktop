@@ -396,3 +396,20 @@ fn scheduler_anti_repeat_resolves_media_path_selection_and_guards_zero_rng() {
     assert_eq!(picked.canonical_key, "workshop:1002");
     assert_ne!(sched.rng_state, 0);
 }
+
+#[test]
+fn sink_input_pid_match_ignores_init_pid_one() {
+    let init_stream = SinkInputInfo {
+        index: 9,
+        sink_index: 0,
+        app_name: "System".to_string(),
+        binary_name: Some("systemd".to_string()),
+        media_name: None,
+        icon_name: None,
+        pid: Some(1),
+        volume_percent: 100,
+        muted: false,
+        corked: false,
+    };
+    assert!(!is_wallpaper_sink_input(&init_stream, Some(1)));
+}

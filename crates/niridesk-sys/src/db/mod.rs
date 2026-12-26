@@ -5,7 +5,9 @@
 //! `color_swatches` (24), `notification_rules`, and `calendar_reminders`, plus header-only
 //! `sniff_image_dimensions` (PNG/WebP/JPEG).
 //! Does NOT own XDG `.desktop` scanning (`apps_and_store.rs`) or AI HTTP streaming (`ai.rs`).
-//! Safety invariants: bounds `text_preview` to 512 chars and streams SHA-256 over fixed stack buffers.
+//! Safety invariants: bounds `text_preview` to 512 chars, enforces `0o700` parent / `0o600`
+//! DB/WAL/SHM/blob modes with `O_NOFOLLOW`, caps clipboard payloads at 32 MiB, and streams
+//! SHA-256 over fixed stack buffers.
 
 use std::path::PathBuf;
 
@@ -13,11 +15,13 @@ use rusqlite::Connection;
 use thiserror::Error;
 
 mod ai_chat_repo;
+mod blob_storage;
 mod clipboard_repo;
 mod hash_and_media;
 mod notifications_repo;
 mod reminders_repo;
 mod schema_migrations;
+mod wal_security;
 
 #[cfg(test)]
 mod tests;
@@ -46,8 +50,60 @@ pub const MAX_COLOR_SWATCHES: usize = 24;
 /// WAL stores, keeping `shell.db` compact while preserving `payload BLOB NOT NULL`.
 pub const EXTERNAL_CLIPBOARD_BLOB_THRESHOLD_BYTES: usize = 16 * 1024;
 
+/// Maximum clipboard payload byte length accepted for inline or external blob storage (`32 MiB`).
+pub const MAX_CLIPBOARD_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
+
 /// Maximum number of characters stored in `text_preview` for fast SQLite `LIKE` search.
 pub(super) const MAX_TEXT_PREVIEW_CHARS: usize = 512;
+
+/// Canonical 17 Unicode Bidi/BOM/ZWSP format characters stripped from untrusted metadata strings.
+pub(super) fn is_bidi_or_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Return `true` if `s` contains any control character or canonical 17-char Bidi/invisible char.
+pub(super) fn has_control_or_bidi(s: &str) -> bool {
+    s.chars().any(|c| c.is_control() || is_bidi_or_invisible(c))
+}
+
+/// Strip control and canonical 17-char Bidi/invisible characters, trim, and cap to `max_chars`.
+pub(super) fn sanitize_single_line_text(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|&c| !c.is_control() && !is_bidi_or_invisible(c))
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
+/// Strip canonical 17-char Bidi/invisible and unsafe control characters (preserving `\n`/`\t`),
+/// trim, and cap to `max_chars`.
+pub(super) fn sanitize_multiline_text(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|&c| !is_bidi_or_invisible(c) && (!c.is_control() || matches!(c, '\n' | '\t')))
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
+/// Construct an `InvalidInput` [`StoreError`] with a static/contextual message.
+pub(super) fn invalid_input(msg: impl Into<String>) -> StoreError {
+    StoreError::Io(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        msg.into(),
+    ))
+}
 
 #[derive(Debug, Error)]
 pub enum StoreError {

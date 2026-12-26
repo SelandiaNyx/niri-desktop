@@ -82,7 +82,7 @@ pub fn compute_output_occlusion(
 /// Identify whether a PipeWire `SinkInputInfo` belongs to the wallpaper renderer itself.
 pub fn is_wallpaper_sink_input(stream: &SinkInputInfo, wallpaper_pid: Option<u32>) -> bool {
     if let Some(wp_pid) = wallpaper_pid
-        && wp_pid > 0
+        && wp_pid > 1
         && stream.pid == Some(wp_pid)
     {
         return true;

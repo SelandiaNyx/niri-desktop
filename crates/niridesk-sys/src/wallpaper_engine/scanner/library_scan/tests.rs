@@ -164,3 +164,44 @@ fn classifies_resolution_and_aspect_from_tags_and_pixel_dimensions() {
         (WallpaperResolution::Unknown, AspectCategory::Other)
     );
 }
+
+#[test]
+fn rejects_symlink_standalone_and_bounds_workshop_id_tags_and_control_paths() {
+    use std::os::unix::fs::symlink;
+
+    let root = make_temp_dir("parser-sec");
+    let state = WallpaperStateFile::default();
+
+    let real_img = root.join("real.png");
+    fs::write(&real_img, b"PNG_DATA").unwrap();
+    let sym_img = root.join("link.png");
+    symlink(&real_img, &sym_img).unwrap();
+    assert!(describe_standalone_media_file(&sym_img, &state).is_none());
+
+    let proj_dir = root.join("non_numeric_proj");
+    fs::create_dir_all(&proj_dir).unwrap();
+    fs::write(proj_dir.join("ok.png"), b"PNG").unwrap();
+    let mut tags: Vec<String> = (0..300).map(|_| "\u{202E}\x07 ".to_string()).collect();
+    tags.push("LateTag".to_string());
+    let json_path = proj_dir.join("project.json");
+    fs::write(
+        &json_path,
+        serde_json::json!({
+            "title": "Bounds",
+            "type": "image",
+            "workshopid": "1234567890123456789012345678901234567890",
+            "file": "ok.png\n",
+            "preview": "ok.png\x1b",
+            "tags": tags
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let item = parse_workshop_project_dir(&proj_dir, &json_path, &state).unwrap();
+    assert!(item.workshop_id.is_none());
+    assert_eq!(item.media_path, proj_dir);
+    assert!(item.preview_path.is_none());
+    assert!(item.tags.is_empty());
+
+    let _ = fs::remove_dir_all(&root);
+}

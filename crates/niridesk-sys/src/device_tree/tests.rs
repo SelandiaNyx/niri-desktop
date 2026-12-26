@@ -280,3 +280,75 @@ fn probes_live_host_pcie_usb_and_sanitized_report_readonly() {
         );
     }
 }
+
+#[test]
+fn hardens_hwdata_utf8_boundaries_bidi_sanitization_and_profile_ids() {
+    use super::pcie::split_hex_id_and_name;
+    use super::sanitize_hw::for_each_hwdata_line;
+
+    // Multi-byte UTF-8 straddling `expected_hex_len` must return `None` instead of panicking.
+    assert_eq!(split_hex_id_and_name("aaaé Vendor", 4), None);
+    assert_eq!(split_hex_id_and_name("80é\tVendor", 2), None);
+    assert_eq!(
+        split_hex_id_and_name("8086  Intel", 4),
+        Some(("8086".to_string(), "Intel"))
+    );
+
+    // Oversized line (> 4096 B) is skipped without stopping subsequent valid entries.
+    let mut corpus = format!("8086 {}\n", "A".repeat(4200));
+    corpus.push_str("10de  NVIDIA\n");
+    let mut seen = Vec::new();
+    for_each_hwdata_line(std::io::Cursor::new(corpus.as_bytes()), |line| {
+        seen.push(line.to_string());
+        true
+    });
+    assert_eq!(seen, vec!["10de  NVIDIA"]);
+
+    // `sanitize_diagnostic_text` strips all 17 canonical Bidi/format chars + ANSI escapes
+    // while keeping `\n`, `\t`, PCI BDFs, and USB IDs intact.
+    let bidi_all = "\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}";
+    let dirty = format!("PCI:\t0000:01:00.0{bidi_all}\x1b[31m\nUSB: 1532:00c5\n");
+    let clean = sanitize_diagnostic_text(&dirty, None, None);
+    assert_eq!(clean, "PCI:\t0000:01:00.0[31m\nUSB: 1532:00c5\n");
+
+    // PCIe / USB probes sanitize `pci.ids`/`usb.ids` names and skip Bidi-spoofed directory names.
+    let tmp = unique_temp_dir("niridesk-hw-bidi");
+    let pci_root = tmp.join("pci");
+    let dev_dir = pci_root.join("0000:02:00.0");
+    let evil_dir = pci_root.join("0000:02:00.1\u{202E}");
+    fs::create_dir_all(&dev_dir).unwrap();
+    fs::create_dir_all(&evil_dir).unwrap();
+    for d in [&dev_dir, &evil_dir] {
+        fs::write(d.join("vendor"), "0x8086\n").unwrap();
+        fs::write(d.join("device"), "0x1234\n").unwrap();
+        fs::write(d.join("class"), "0x+030000\n").unwrap();
+    }
+    let pci_ids = tmp.join("pci.ids");
+    fs::write(
+        &pci_ids,
+        format!("8086  Intel{bidi_all}\x07 Corp\n\t1234  Arc{bidi_all}\x1b GPU\n"),
+    )
+    .unwrap();
+    let pcie = probe_pcie_devices_in(&pci_root, Some(&pci_ids));
+    assert_eq!(pcie.len(), 1);
+    assert_eq!(pcie[0].vendor_name, "Intel Corp");
+    assert_eq!(pcie[0].device_name, "Arc GPU");
+    assert_eq!(pcie[0].class_name, "PCI device");
+
+    // Launch profiles reject Bidi/control `desktop_id` on both save and load.
+    let prof = AppLaunchProfile {
+        gamemode: true,
+        ..AppLaunchProfile::default()
+    };
+    assert!(set_app_launch_profile(&tmp, "evil\u{202E}.desktop", &prof).is_err());
+    fs::write(
+        tmp.join(APP_LAUNCH_PROFILES_FILENAME),
+        r#"{"evil\u202e.desktop":{"gamemode":true},"good.desktop":{"gamemode":true}}"#,
+    )
+    .unwrap();
+    let loaded = load_app_launch_profiles(&tmp);
+    assert_eq!(loaded.len(), 1);
+    assert!(loaded.contains_key("good.desktop"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}

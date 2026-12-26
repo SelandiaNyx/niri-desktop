@@ -1,61 +1,69 @@
-//! `StateStore` opening (WAL & in-memory), schema DDL migrations, external clipboard blob
-//! directory I/O, inline-blob migration backup/vacuum, metadata KV, and WAL checkpointing.
+//! `StateStore` opening (WAL & in-memory), schema DDL migrations, metadata KV, and WAL
+//! checkpointing.
 //!
-//! Safety invariant: `clipboard_blobs/` files are written atomically with `0o600` permissions
-//! and strict filename validation against path traversal.
+//! Safety invariants:
+//! - File-backed stores enforce `0o700` parent directory, `0o600` DB/WAL/SHM modes, and
+//!   symlink rejection via `wal_security`.
+//! - Schema column upgrades use static allowlisted DDL literals (zero SQL `format!`).
+//! - External clipboard BLOB I/O and inline-blob migration live in `blob_storage.rs`.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::hash_and_media::sha256_hex;
+pub(super) use super::blob_storage::{
+    blob_filename_for_payload, clipboard_blob_dir_for_db, should_externalize_clipboard,
+};
+use super::wal_security::{
+    open_sqlite_wal_connection, prepare_wal_db_path, tighten_wal_file_modes,
+};
 use super::{
-    EXTERNAL_CLIPBOARD_BLOB_THRESHOLD_BYTES, ImmediateTxGuard, MAX_CLIPBOARD_ENTRIES, StateStore,
-    StoreError,
+    ImmediateTxGuard, MAX_CLIPBOARD_ENTRIES, StateStore, StoreError, has_control_or_bidi,
+    invalid_input,
 };
 
-pub(super) fn clipboard_blob_dir_for_db(db_path: &Path) -> PathBuf {
-    let parent = db_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let file_name = db_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("shell.db");
-    if file_name == "shell.db" {
-        parent.join("clipboard_blobs")
-    } else {
-        parent.join(format!("{file_name}.blobs"))
-    }
+const MAX_META_KEY_BYTES: usize = 256;
+const MAX_META_VALUE_BYTES: usize = 64 * 1024;
+
+struct ColumnMigration {
+    pragma_sql: &'static str,
+    col_name: &'static str,
+    alter_sql: &'static str,
 }
 
-fn is_valid_blob_filename(name: &str) -> bool {
-    let Some(hex) = name.strip_suffix(".blob") else {
-        return false;
-    };
-    hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-pub(super) fn blob_filename_for_payload(content_hash: &str, payload: &[u8]) -> String {
-    if content_hash.len() == 64
-        && content_hash
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        format!("{content_hash}.blob")
-    } else {
-        format!("{}.blob", sha256_hex(payload))
-    }
-}
-
-pub(super) fn should_externalize_clipboard(mime_type: &str, payload: &[u8]) -> bool {
-    !payload.is_empty()
-        && (payload.len() > EXTERNAL_CLIPBOARD_BLOB_THRESHOLD_BYTES
-            || mime_type.starts_with("image/"))
-}
-
+const COLUMN_MIGRATIONS: [ColumnMigration; 6] = [
+    ColumnMigration {
+        pragma_sql: "PRAGMA table_info(clipboard_entries)",
+        col_name: "payload_len",
+        alter_sql: "ALTER TABLE clipboard_entries ADD COLUMN payload_len INTEGER",
+    },
+    ColumnMigration {
+        pragma_sql: "PRAGMA table_info(clipboard_entries)",
+        col_name: "blob_file",
+        alter_sql: "ALTER TABLE clipboard_entries ADD COLUMN blob_file TEXT",
+    },
+    ColumnMigration {
+        pragma_sql: "PRAGMA table_info(clipboard_entries)",
+        col_name: "text_preview",
+        alter_sql: "ALTER TABLE clipboard_entries ADD COLUMN text_preview TEXT",
+    },
+    ColumnMigration {
+        pragma_sql: "PRAGMA table_info(clipboard_entries)",
+        col_name: "width",
+        alter_sql: "ALTER TABLE clipboard_entries ADD COLUMN width INTEGER",
+    },
+    ColumnMigration {
+        pragma_sql: "PRAGMA table_info(clipboard_entries)",
+        col_name: "height",
+        alter_sql: "ALTER TABLE clipboard_entries ADD COLUMN height INTEGER",
+    },
+    ColumnMigration {
+        pragma_sql: "PRAGMA table_info(color_swatches)",
+        col_name: "seq",
+        alter_sql: "ALTER TABLE color_swatches ADD COLUMN seq INTEGER NOT NULL DEFAULT 0",
+    },
+];
 
 impl StateStore {
     pub(super) fn begin_immediate(&self) -> Result<ImmediateTxGuard<'_>, StoreError> {
@@ -66,15 +74,12 @@ impl StateStore {
         })
     }
 
-    /// Open or create a WAL-mode SQLite database at `path` (creating parent directories if needed).
+    /// Open or create a WAL-mode SQLite database at `path` with `0o700` parent dir, `0o600`
+    /// DB/WAL/SHM permissions, and symlink rejection.
     pub fn open_wal(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref();
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        let conn = Connection::open(path)?;
+        prepare_wal_db_path(path)?;
+        let conn = open_sqlite_wal_connection(path)?;
         let store = Self {
             conn,
             max_clipboard_entries: MAX_CLIPBOARD_ENTRIES,
@@ -82,6 +87,7 @@ impl StateStore {
             blob_dir: Some(clipboard_blob_dir_for_db(path)),
         };
         store.configure_and_migrate()?;
+        tighten_wal_file_modes(path)?;
         Ok(store)
     }
 
@@ -108,200 +114,14 @@ impl StateStore {
         self.max_clipboard_entries = max_entries.max(1);
     }
 
-    pub(super) fn write_external_blob(&self, file_name: &str, payload: &[u8]) -> Result<(), StoreError> {
-        let Some(dir) = self.blob_dir.as_deref() else {
-            return Ok(());
-        };
-        if !is_valid_blob_filename(file_name) {
-            return Err(StoreError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "invalid clipboard blob filename",
-            )));
-        }
-        crate::fs_safe::ensure_owned_private_dir(dir)?;
-        let target = dir.join(file_name);
-        if let Ok(meta) = std::fs::symlink_metadata(&target)
-            && !meta.file_type().is_symlink()
-            && meta.is_file()
-            && meta.len() == payload.len() as u64
-        {
-            return Ok(());
-        }
-        crate::fs_safe::atomic_write_bytes_strict(&target, payload, 0o600, true)?;
-        Ok(())
-    }
-
-    pub(super) fn read_external_blob(&self, file_name: &str) -> Result<Option<Vec<u8>>, StoreError> {
-        let Some(dir) = self.blob_dir.as_deref() else {
-            return Ok(None);
-        };
-        if !is_valid_blob_filename(file_name) {
-            return Ok(None);
-        }
-        let target = dir.join(file_name);
-        match crate::fs_safe::read_bytes_bounded_strict(&target, 32 * 1024 * 1024, true) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidInput
-                ) =>
-            {
-                Ok(None)
-            }
-            Err(e) => Err(StoreError::Io(e)),
-        }
-    }
-
-    pub(super) fn remove_unreferenced_blobs(&self, candidates: &[String]) {
-        let Some(dir) = self.blob_dir.as_deref() else {
-            return;
-        };
-        for file_name in candidates {
-            if !is_valid_blob_filename(file_name) {
-                continue;
-            }
-            let still_used: bool = self
-                .conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM clipboard_entries WHERE blob_file = ?1)",
-                    params![file_name],
-                    |r| r.get::<_, i64>(0),
-                )
-                .map(|v| v != 0)
-                .unwrap_or(true);
-            if still_used {
-                continue;
-            }
-            let target = dir.join(file_name);
-            if let Ok(meta) = std::fs::symlink_metadata(&target)
-                && !meta.file_type().is_symlink()
-                && meta.is_file()
-            {
-                let _ = std::fs::remove_file(&target);
-            }
-        }
-    }
-
-    fn gc_orphan_blobs(&self) {
-        let Some(dir) = self.blob_dir.as_deref() else {
-            return;
-        };
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        let mut live: std::collections::HashSet<String> = std::collections::HashSet::new();
-        if let Ok(mut stmt) = self
-            .conn
-            .prepare("SELECT blob_file FROM clipboard_entries WHERE blob_file IS NOT NULL")
-            && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
-        {
-            for name in rows.flatten() {
-                live.insert(name);
-            }
-        } else {
-            return;
-        }
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if !is_valid_blob_filename(name) || live.contains(name) {
-                continue;
-            }
-            if let Ok(meta) = std::fs::symlink_metadata(&path)
-                && !meta.file_type().is_symlink()
-                && meta.is_file()
-            {
-                let _ = std::fs::remove_file(&path);
-            }
-        }
-    }
-
-    fn backup_db_before_blob_migration(&self) -> Result<(), StoreError> {
-        let Some(db_path) = self.db_path.as_deref() else {
-            return Ok(());
-        };
-        let bak_path = PathBuf::from(format!("{}.pre-phase0.bak", db_path.display()));
-        if std::fs::symlink_metadata(&bak_path).is_ok() {
-            return Ok(());
-        }
-        // Flush any pending WAL frames into the main DB file before snapshotting.
-        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-        if let Ok(bytes) = crate::fs_safe::read_bytes_bounded_strict(db_path, 64 * 1024 * 1024, true) {
-            crate::fs_safe::atomic_write_bytes_strict(&bak_path, &bytes, 0o600, true)?;
-        }
-        Ok(())
-    }
-
-    fn migrate_inline_clipboard_blobs(&self) -> Result<(), StoreError> {
-        if self.blob_dir.is_none() {
-            return Ok(());
-        }
-        let threshold = EXTERNAL_CLIPBOARD_BLOB_THRESHOLD_BYTES as i64;
-        let pending_ids: Vec<i64> = {
-            let mut stmt = self.conn.prepare(
-                "SELECT id FROM clipboard_entries
-                 WHERE blob_file IS NULL
-                   AND LENGTH(payload) > 0
-                   AND (LENGTH(payload) > ?1 OR mime_type LIKE 'image/%')",
-            )?;
-            let rows = stmt.query_map(params![threshold], |r| r.get::<_, i64>(0))?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        };
-        if pending_ids.is_empty() {
-            return Ok(());
-        }
-
-        self.backup_db_before_blob_migration()?;
-
-        let mut migrated = 0usize;
-        for id in pending_ids {
-            let row_data: Option<(String, Vec<u8>)> = self
-                .conn
-                .query_row(
-                    "SELECT content_hash, payload FROM clipboard_entries
-                     WHERE id = ?1 AND blob_file IS NULL",
-                    params![id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            let Some((content_hash, payload)) = row_data else {
-                continue;
-            };
-            if payload.is_empty() {
-                continue;
-            }
-            let file_name = blob_filename_for_payload(&content_hash, &payload);
-            self.write_external_blob(&file_name, &payload)?;
-            let tx = self.begin_immediate()?;
-            // Preserve `payload BLOB NOT NULL` by storing an empty BLOB `X''` alongside `payload_len`
-            // and `blob_file` rather than `NULL`.
-            self.conn.execute(
-                "UPDATE clipboard_entries
-                 SET payload = X'', payload_len = ?1, blob_file = ?2
-                 WHERE id = ?3 AND blob_file IS NULL",
-                params![payload.len() as i64, &file_name, id],
-            )?;
-            tx.commit()?;
-            migrated += 1;
-        }
-
-        if migrated > 0 {
-            let _ = self
-                .conn
-                .execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
-        }
-        Ok(())
-    }
-
     fn configure_and_migrate(&self) -> Result<(), StoreError> {
         self.conn.busy_timeout(Duration::from_millis(2_500))?;
         self.conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
+             PRAGMA trusted_schema = OFF;
+             PRAGMA secure_delete = ON;
              PRAGMA cache_size = -1024;
              PRAGMA wal_autocheckpoint = 1000;
              PRAGMA temp_store = MEMORY;
@@ -419,13 +239,10 @@ impl StateStore {
                  ON calendar_reminders(date_ymd ASC, done ASC, time_hhmm ASC, id ASC);",
         )?;
 
-        // Idempotent schema upgrade if `clipboard_entries` existed from an earlier schema without dimension/blob columns.
-        self.ensure_column("clipboard_entries", "payload_len", "INTEGER")?;
-        self.ensure_column("clipboard_entries", "blob_file", "TEXT")?;
-        self.ensure_column("clipboard_entries", "text_preview", "TEXT")?;
-        self.ensure_column("clipboard_entries", "width", "INTEGER")?;
-        self.ensure_column("clipboard_entries", "height", "INTEGER")?;
-        self.ensure_column("color_swatches", "seq", "INTEGER NOT NULL DEFAULT 0")?;
+        // Idempotent schema upgrades via static allowlisted DDL (zero SQL `format!`).
+        for mig in &COLUMN_MIGRATIONS {
+            self.ensure_static_column(mig)?;
+        }
 
         self.migrate_inline_clipboard_blobs()?;
         self.gc_orphan_blobs();
@@ -433,14 +250,13 @@ impl StateStore {
         Ok(())
     }
 
-    fn ensure_column(&self, table: &str, col: &str, sql_type: &str) -> Result<(), StoreError> {
-        let pragma = format!("PRAGMA table_info({table})");
-        let mut stmt = self.conn.prepare(&pragma)?;
+    fn ensure_static_column(&self, mig: &ColumnMigration) -> Result<(), StoreError> {
+        let mut stmt = self.conn.prepare(mig.pragma_sql)?;
         let mut exists = false;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let name: String = row.get(1)?;
-            if name == col {
+            if name == mig.col_name {
                 exists = true;
                 break;
             }
@@ -449,8 +265,7 @@ impl StateStore {
         drop(stmt);
 
         if !exists {
-            let alter = format!("ALTER TABLE {table} ADD COLUMN {col} {sql_type}");
-            self.conn.execute(&alter, [])?;
+            self.conn.execute(mig.alter_sql, [])?;
         }
         Ok(())
     }
@@ -464,6 +279,9 @@ impl StateStore {
 
     /// Read a persistent metadata key from `kv_meta`.
     pub fn get_meta(&self, key: &str) -> Result<Option<String>, StoreError> {
+        if key.is_empty() || key.len() > MAX_META_KEY_BYTES || has_control_or_bidi(key) {
+            return Err(invalid_input("invalid metadata key"));
+        }
         Ok(self
             .conn
             .query_row(
@@ -476,6 +294,12 @@ impl StateStore {
 
     /// Write a persistent metadata key into `kv_meta`.
     pub fn set_meta(&self, key: &str, value: &str) -> Result<(), StoreError> {
+        if key.is_empty() || key.len() > MAX_META_KEY_BYTES || has_control_or_bidi(key) {
+            return Err(invalid_input("invalid metadata key"));
+        }
+        if value.len() > MAX_META_VALUE_BYTES {
+            return Err(invalid_input("metadata value exceeds 64 KiB limit"));
+        }
         self.conn.execute(
             "INSERT INTO kv_meta (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -490,6 +314,4 @@ impl StateStore {
             .execute_batch("PRAGMA wal_checkpoint(PASSIVE); PRAGMA optimize;")?;
         Ok(())
     }
-
-
 }

@@ -97,7 +97,7 @@ impl WallpaperBackendController {
         self.effective_muted = mute_now;
 
         self.wallpaperd
-            .sync_audio(mute_now, self.state.audio.volume)
+            .sync_audio(mute_now, self.state.audio.clamped_volume())
             .await;
 
         for stream in &snapshot.sink_inputs {

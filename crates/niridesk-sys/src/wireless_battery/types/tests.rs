@@ -108,3 +108,28 @@ fn sort_orders_readable_lowest_first_then_udev_needed_entries() {
     let ids: Vec<&str> = list.iter().map(|d| d.id.as_str()).collect();
     assert_eq!(ids, vec!["upower:low", "upower:high", "bluez:unk", "razer:blocked"]);
 }
+
+#[test]
+fn sanitizes_canonical_17_bidi_and_rejects_truncating_uevent_hex() {
+    use super::sanitize_battery_text;
+
+    let bidi_all = "\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}";
+    assert_eq!(
+        sanitize_battery_text(&format!("  Razer\t{bidi_all}Viper\n\x1bV3  "), 64),
+        "Razer Viper V3"
+    );
+    assert_eq!(
+        compose_vendor_model_name(
+            &format!("8BitDo{bidi_all}"),
+            "8BitDo\tRetro\x07 108",
+            "",
+            ""
+        ),
+        "8BitDo Retro 108"
+    );
+
+    // Reject signed hex and values that would silently truncate when cast to `u16`.
+    assert_eq!(extract_vid_pid_from_uevent("HID_ID=0003:+1532:000000B7\n"), None);
+    assert_eq!(extract_vid_pid_from_uevent("HID_ID=0003:00011532:000000B7\n"), None);
+    assert_eq!(extract_vid_pid_from_uevent("PRODUCT=3/11532/c547/100\n"), None);
+}

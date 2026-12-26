@@ -16,8 +16,23 @@ use super::types::{
     UnreportedWirelessPeripheral, WIRELESS_PRODUCT_KEYWORDS, WirelessBatteryDevice,
     WirelessBatterySource, WirelessChargingState, WirelessDeviceKind, compose_vendor_model_name,
     extract_embedded_mac, extract_vid_pid_from_uevent, infer_device_kind_from_text,
-    is_generic_device_name, normalize_device_name,
+    is_bidi_format_char, is_generic_device_name, normalize_device_name,
 };
+
+const MAX_SYSFS_SCAN_ENTRIES: usize = 1024;
+const MAX_USB_IFACE_SCAN_ENTRIES: usize = 256;
+
+fn is_safe_sysfs_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && !name
+            .chars()
+            .any(|c| c.is_control() || is_bidi_format_char(c))
+}
 
 // ---------------------------------------------------------------------------
 // Source 2: Linux Kernel `/sys/class/power_supply/*`
@@ -66,7 +81,14 @@ pub fn probe_sysfs_peripheral_batteries_in(root: &Path) -> Vec<WirelessBatteryDe
 
     let mut dirs: Vec<(String, PathBuf)> = entries
         .flatten()
-        .filter_map(|e| Some((e.file_name().to_str()?.to_string(), e.path())))
+        .take(MAX_SYSFS_SCAN_ENTRIES)
+        .filter_map(|e| {
+            let name = e.file_name().to_str()?.to_string();
+            if !is_safe_sysfs_name(&name) {
+                return None;
+            }
+            Some((name, e.path()))
+        })
         .collect();
     dirs.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -170,7 +192,7 @@ fn usb_device_has_excluded_class(usb_root: &Path, sysfs_id: &str, dev_dir: &Path
     // Check direct child interface directories (real sysfs puts `3-5:1.0` inside `3-5/` AND in `usb_root`).
     for parent in [dev_dir, usb_root] {
         if let Ok(children) = fs::read_dir(parent) {
-            for child in children.flatten() {
+            for child in children.flatten().take(MAX_USB_IFACE_SCAN_ENTRIES) {
                 let Some(fname) = child.file_name().to_str().map(ToOwned::to_owned) else {
                     continue;
                 };
@@ -223,9 +245,10 @@ pub fn scan_unreported_wireless_usb_in(
 
     let mut dirs: Vec<(String, PathBuf)> = entries
         .flatten()
+        .take(MAX_SYSFS_SCAN_ENTRIES)
         .filter_map(|e| {
             let name = e.file_name().to_str()?.to_string();
-            if name.starts_with("usb") || name.contains(':') {
+            if name.starts_with("usb") || name.contains(':') || !is_safe_sysfs_name(&name) {
                 return None;
             }
             Some((name, e.path()))

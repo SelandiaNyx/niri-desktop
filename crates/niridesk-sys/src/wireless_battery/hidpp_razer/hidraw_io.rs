@@ -35,6 +35,7 @@ const IOC_WRITE: u32 = 1;
 const IOC_READ: u32 = 2;
 const HIDRAW_IOCTL_MAGIC: u8 = b'H';
 const MAX_SYSFS_UEVENT_BYTES: usize = 16 * 1024;
+const MAX_HIDRAW_DIR_SCAN: usize = 1024;
 
 const fn linux_ioc(dir: u32, ty: u8, nr: u8, size: usize) -> libc::Ioctl {
     let raw = (dir << IOC_DIRSHIFT)
@@ -52,14 +53,22 @@ const fn hidiocgfeature(len: usize) -> libc::Ioctl {
     linux_ioc(IOC_WRITE | IOC_READ, HIDRAW_IOCTL_MAGIC, 0x07, len)
 }
 
+fn parse_hex_u16_strict(raw: &str) -> Option<u16> {
+    if raw.is_empty() || raw.len() > 8 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let val = u32::from_str_radix(raw, 16).ok()?;
+    u16::try_from(val).ok()
+}
+
 fn parse_hid_id_vid_pid(uevent_text: &str) -> Option<(u16, u16)> {
     for line in uevent_text.lines() {
         let trimmed = line.trim();
         if let Some(val) = trimmed.strip_prefix("HID_ID=") {
             let mut parts = val.split(':');
             let _bus = parts.next()?;
-            let vid = u32::from_str_radix(parts.next()?, 16).ok()? as u16;
-            let pid = u32::from_str_radix(parts.next()?, 16).ok()? as u16;
+            let vid = parse_hex_u16_strict(parts.next()?)?;
+            let pid = parse_hex_u16_strict(parts.next()?)?;
             return Some((vid, pid));
         }
     }
@@ -100,15 +109,14 @@ pub fn scan_razer_hidraw_candidates_in(
 
     let mut nodes: Vec<(u32, String, PathBuf)> = entries
         .flatten()
+        .take(MAX_HIDRAW_DIR_SCAN)
         .filter_map(|e| {
             let name = e.file_name().to_str()?.to_string();
-            if !name.starts_with("hidraw") {
+            let suffix = name.strip_prefix("hidraw")?;
+            if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
-            let num = name
-                .strip_prefix("hidraw")
-                .and_then(|s| s.parse::<u32>().ok())
-                .unwrap_or(u32::MAX);
+            let num = suffix.parse::<u32>().ok()?;
             Some((num, name, e.path()))
         })
         .collect();
@@ -231,8 +239,11 @@ impl RazerFeatureTransport for LiveHidrawFeatureTransport {
         }
         let fd = self.file.as_raw_fd();
         let req = hidiocsfeature(buf.len());
-        // SAFETY: `fd` is an open `hidraw` descriptor and `buf` is a 91-byte `[report_id=0, ...90B]` buffer.
-        let rc = unsafe { libc::ioctl(fd, req, buf.as_ptr()) };
+        let mut tx = *buf;
+        // SAFETY: `fd` is an open, char-device-verified `hidraw` descriptor and `tx` is a local
+        // mutable 91-byte `[report_id=0, ...90B]` buffer matching `HIDIOCSFEATURE(91)` (which uses
+        // `_IOC_WRITE|_IOC_READ` in `<linux/hidraw.h>`).
+        let rc = unsafe { libc::ioctl(fd, req, tx.as_mut_ptr()) };
         if rc < 0 {
             return Err(io::Error::last_os_error());
         }

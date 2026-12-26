@@ -23,7 +23,8 @@ pub const PAM_PROMPT_ECHO_ON: c_int = 2;
 pub const PAM_ERROR_MSG: c_int = 3;
 pub const PAM_TEXT_INFO: c_int = 4;
 
-pub const PAM_REFRESH_CRED: c_int = 0x0008;
+/// Extend lifetime of user credentials (`_pam_types.h`: `0x0010U`; `0x0008U` is `PAM_REINITIALIZE_CRED`).
+pub const PAM_REFRESH_CRED: c_int = 0x0010;
 
 /// Opaque handle defined privately inside Linux-PAM (`libpam.so`).
 #[repr(C)]

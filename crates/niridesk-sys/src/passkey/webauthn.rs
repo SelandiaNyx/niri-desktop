@@ -20,13 +20,13 @@ use ring::signature::{
 };
 use zeroize::Zeroize;
 
-use super::PasskeyError;
 use super::cbor::{
     CborValue, DecodedCoseKey, decode_cose_public_key, encode_cbor, encode_cose_ed25519_key,
     encode_cose_p256_key,
 };
-use super::crypto::{constant_time_eq, random_bytes, sha256_bytes};
+use super::crypto::{SensitiveBytes, constant_time_eq, random_bytes, sha256_bytes};
 use super::vault::{PasskeyAlgorithm, PasskeyPublicRecord, UnlockedVault, now_unix_ms};
+use super::{PasskeyError, is_bidi_or_format_char, sanitize_label_text};
 
 /// Fixed 16-byte AAGUID identifying the NiriDesk Platform Passkey Authenticator.
 pub const NIRIDESK_AAGUID: [u8; 16] = [
@@ -38,6 +38,7 @@ const FLAG_UP: u8 = 0x01; // User Present
 const FLAG_UV: u8 = 0x04; // User Verified
 const FLAG_BE: u8 = 0x08; // Backup Eligible
 const FLAG_AT: u8 = 0x40; // Attested Credential Data included
+const MAX_LABEL_CHARS: usize = 128;
 
 /// Validate and normalize a WebAuthn Relying Party ID (strict ASCII hostname, no scheme/port/path/IP).
 pub fn validate_and_normalize_rp_id(raw: &str) -> Result<String, PasskeyError> {
@@ -45,8 +46,13 @@ pub fn validate_and_normalize_rp_id(raw: &str) -> Result<String, PasskeyError> {
     if trimmed.is_empty() || trimmed.len() > 253 {
         return Err(PasskeyError::InvalidRpId("RP ID must be 1..=253 ASCII bytes".into()));
     }
-    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err(PasskeyError::InvalidRpId("RP ID contains whitespace or control chars".into()));
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || is_bidi_or_format_char(c))
+    {
+        return Err(PasskeyError::InvalidRpId(
+            "RP ID contains whitespace, control, or bidi chars".into(),
+        ));
     }
     if trimmed.contains('/')
         || trimmed.contains(':')
@@ -144,9 +150,22 @@ pub fn authenticator_make_credential(
     if req.user_id.is_empty() || req.user_id.len() > 64 {
         return Err(PasskeyError::Validation("user_id must be 1..=64 bytes".into()));
     }
-    if req.user_name.trim().is_empty() {
+    let user_name = sanitize_label_text(&req.user_name, MAX_LABEL_CHARS);
+    if user_name.is_empty() {
         return Err(PasskeyError::Validation("user_name must not be empty".into()));
     }
+    let rp_name_san = sanitize_label_text(&req.rp_name, MAX_LABEL_CHARS);
+    let rp_name = if rp_name_san.is_empty() {
+        rp_id.clone()
+    } else {
+        rp_name_san
+    };
+    let display_san = sanitize_label_text(&req.user_display_name, MAX_LABEL_CHARS);
+    let user_display_name = if display_san.is_empty() {
+        user_name.clone()
+    } else {
+        display_san
+    };
 
     // Reject duplicate excluded credentials belonging to this RP ID.
     for existing in &vault.public_index.passkeys {
@@ -164,7 +183,7 @@ pub fn authenticator_make_credential(
     }
 
     let rng = SystemRandom::new();
-    let (mut pkcs8_bytes, cose_public_key) = match req.algorithm {
+    let (pkcs8_raw, cose_public_key) = match req.algorithm {
         PasskeyAlgorithm::Es256 => {
             let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
                 .map_err(|_| PasskeyError::Crypto("P-256 keygen failed".into()))?;
@@ -196,6 +215,7 @@ pub fn authenticator_make_credential(
         }
     };
 
+    let pkcs8_bytes = SensitiveBytes::new(pkcs8_raw);
     let cred_id: [u8; 32] = random_bytes()?;
     let cred_id_b64 = B64.encode(cred_id);
     let rp_id_hash = sha256_bytes(rp_id.as_bytes());
@@ -222,10 +242,10 @@ pub fn authenticator_make_credential(
     let record = PasskeyPublicRecord {
         credential_id_b64: cred_id_b64.clone(),
         rp_id,
-        rp_name: req.rp_name.clone(),
+        rp_name,
         user_id_b64: B64.encode(&req.user_id),
-        user_name: req.user_name.clone(),
-        user_display_name: req.user_display_name.clone(),
+        user_name,
+        user_display_name,
         algorithm: req.algorithm,
         cose_public_key_b64: B64.encode(&cose_public_key),
         sign_count: 0,
@@ -233,8 +253,8 @@ pub fn authenticator_make_credential(
         last_used_at_ms: None,
     };
 
-    let pkcs8_b64 = B64.encode(&pkcs8_bytes);
-    pkcs8_bytes.zeroize();
+    let pkcs8_b64 = B64.encode(pkcs8_bytes.as_bytes());
+    drop(pkcs8_bytes);
 
     vault
         .secrets
@@ -282,7 +302,7 @@ pub fn authenticator_get_assertion(
     let idx = match_idx.ok_or(PasskeyError::CredentialNotFound)?;
 
     let (cred_id_b64, algorithm, new_count, user_id, user_name, user_display_name) = {
-        let rec = &mut vault.public_index.passkeys[idx];
+        let rec = &vault.public_index.passkeys[idx];
         let next_count = rec
             .sign_count
             .checked_add(1)
@@ -290,8 +310,6 @@ pub fn authenticator_get_assertion(
         let user_id = B64
             .decode(&rec.user_id_b64)
             .map_err(|_| PasskeyError::TamperedVault)?;
-        rec.sign_count = next_count;
-        rec.last_used_at_ms = Some(now_unix_ms());
         (
             rec.credential_id_b64.clone(),
             rec.algorithm,
@@ -342,6 +360,8 @@ pub fn authenticator_get_assertion(
     };
     pkcs8.zeroize();
     let signature = sig_res?;
+    vault.public_index.passkeys[idx].sign_count = new_count;
+    vault.public_index.passkeys[idx].last_used_at_ms = Some(now_unix_ms());
 
     Ok(GetAssertionResponse {
         credential_id: cred_id,

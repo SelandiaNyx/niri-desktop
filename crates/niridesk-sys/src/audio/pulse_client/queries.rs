@@ -9,6 +9,7 @@
 
 use std::ffi::{c_int, c_void};
 
+use super::sanitize::{MAX_AUDIO_DESC_CHARS, MAX_AUDIO_META_CHARS, sanitize_audio_text};
 use super::session::{CollectState, PulseSession, cstr_opt, cstr_to_string, cstring_checked, proplist_get};
 use crate::audio::pulse_ffi::*;
 use crate::audio::{AudioError, SinkInfo, SinkInputInfo, SourceInfo};
@@ -60,12 +61,17 @@ impl PulseSession {
                 let i = &*info;
                 let name = cstr_to_string(i.name);
                 if !name.is_empty() {
-                    let desc = cstr_opt(i.description).unwrap_or_else(|| name.clone());
-                    let icon_name = proplist_get(i.proplist, c"device.icon_name");
+                    let desc = cstr_opt(i.description)
+                        .and_then(|s| sanitize_audio_text(&s, MAX_AUDIO_DESC_CHARS))
+                        .or_else(|| sanitize_audio_text(&name, MAX_AUDIO_DESC_CHARS))
+                        .unwrap_or_default();
+                    let icon_name = proplist_get(i.proplist, c"device.icon_name")
+                        .and_then(|s| sanitize_audio_text(&s, MAX_AUDIO_META_CHARS));
                     let active_port = if i.active_port.is_null() {
                         None
                     } else {
                         cstr_opt((*i.active_port).name)
+                            .and_then(|s| sanitize_audio_text(&s, MAX_AUDIO_META_CHARS))
                     };
                     let state = match i.state {
                         PA_SINK_RUNNING => "RUNNING",
@@ -74,7 +80,7 @@ impl PulseSession {
                         _ => "UNKNOWN",
                     }
                     .to_string();
-                    let avg = pa_cvolume_avg(&i.volume);
+                    let avg = cvolume_avg_safe(&i.volume);
                     st.items.push(SinkInfo {
                         index: i.index,
                         name,
@@ -134,13 +140,17 @@ impl PulseSession {
                 let i = &*info;
                 let name = cstr_to_string(i.name);
                 if !name.is_empty() {
-                    let desc = cstr_opt(i.description).unwrap_or_else(|| name.clone());
+                    let desc = cstr_opt(i.description)
+                        .and_then(|s| sanitize_audio_text(&s, MAX_AUDIO_DESC_CHARS))
+                        .or_else(|| sanitize_audio_text(&name, MAX_AUDIO_DESC_CHARS))
+                        .unwrap_or_default();
                     let dev_class = proplist_get(i.proplist, c"device.class");
                     let is_monitor = name.ends_with(".monitor")
                         || i.monitor_of_sink != PA_INVALID_INDEX
                         || dev_class.as_deref() == Some("monitor");
-                    let icon_name = proplist_get(i.proplist, c"device.icon_name");
-                    let avg = pa_cvolume_avg(&i.volume);
+                    let icon_name = proplist_get(i.proplist, c"device.icon_name")
+                        .and_then(|s| sanitize_audio_text(&s, MAX_AUDIO_META_CHARS));
+                    let avg = cvolume_avg_safe(&i.volume);
                     st.items.push(SourceInfo {
                         index: i.index,
                         name,
@@ -195,16 +205,28 @@ impl PulseSession {
                     return;
                 }
                 let i = &*info;
-                let binary_name = proplist_get(i.proplist, c"application.process.binary");
+                let binary_name = proplist_get(i.proplist, c"application.process.binary")
+                    .and_then(|s| sanitize_audio_text(&s, MAX_AUDIO_META_CHARS));
                 let app_name = proplist_get(i.proplist, c"application.name")
+                    .and_then(|s| sanitize_audio_text(&s, MAX_AUDIO_DESC_CHARS))
                     .or_else(|| binary_name.clone())
                     .unwrap_or_else(|| format!("Stream #{}", i.index));
-                let media_name = proplist_get(i.proplist, c"media.name");
+                let media_name = proplist_get(i.proplist, c"media.name")
+                    .and_then(|s| sanitize_audio_text(&s, MAX_AUDIO_DESC_CHARS));
                 let icon_name = proplist_get(i.proplist, c"application.icon_name")
-                    .or_else(|| proplist_get(i.proplist, c"media.icon_name"));
+                    .and_then(|s| sanitize_audio_text(&s, MAX_AUDIO_META_CHARS))
+                    .or_else(|| {
+                        proplist_get(i.proplist, c"media.icon_name")
+                            .and_then(|s| sanitize_audio_text(&s, MAX_AUDIO_META_CHARS))
+                    });
                 let pid = proplist_get(i.proplist, c"application.process.id")
                     .and_then(|s| s.parse::<u32>().ok());
-                let avg = pa_cvolume_avg(&i.volume);
+                // Per libpulse/introspect.h, `i.volume` is unspecified when `has_volume == 0`.
+                let volume_percent = if i.has_volume != 0 {
+                    pa_volume_to_percent(cvolume_avg_safe(&i.volume))
+                } else {
+                    100
+                };
                 st.items.push(SinkInputInfo {
                     index: i.index,
                     sink_index: i.sink,
@@ -213,7 +235,7 @@ impl PulseSession {
                     media_name,
                     icon_name,
                     pid,
-                    volume_percent: pa_volume_to_percent(avg),
+                    volume_percent,
                     muted: i.mute != 0,
                     corked: i.corked != 0,
                 });
@@ -260,9 +282,12 @@ impl PulseSession {
                     return;
                 }
                 let i = &*info;
-                let avg = pa_cvolume_avg(&i.volume);
-                st.items
-                    .push((i.volume.channels.max(1), pa_volume_to_percent(avg), i.mute != 0));
+                let avg = cvolume_avg_safe(&i.volume);
+                st.items.push((
+                    i.volume.channels.clamp(1, PA_CHANNELS_MAX as u8),
+                    pa_volume_to_percent(avg),
+                    i.mute != 0,
+                ));
             }
         }
 
@@ -314,9 +339,12 @@ impl PulseSession {
                     return;
                 }
                 let i = &*info;
-                let avg = pa_cvolume_avg(&i.volume);
-                st.items
-                    .push((i.volume.channels.max(1), pa_volume_to_percent(avg), i.mute != 0));
+                let avg = cvolume_avg_safe(&i.volume);
+                st.items.push((
+                    i.volume.channels.clamp(1, PA_CHANNELS_MAX as u8),
+                    pa_volume_to_percent(avg),
+                    i.mute != 0,
+                ));
             }
         }
 
@@ -370,15 +398,24 @@ impl PulseSession {
                 if name.is_empty() {
                     return;
                 }
-                let driver = cstr_to_string(i.driver);
+                let driver = sanitize_audio_text(&cstr_to_string(i.driver), MAX_AUDIO_META_CHARS)
+                    .unwrap_or_default();
                 let description = proplist_get(i.proplist, c"device.description")
-                    .or_else(|| proplist_get(i.proplist, c"device.product.name"))
-                    .unwrap_or_else(|| name.clone());
-                let bus_raw = proplist_get(i.proplist, c"device.bus");
+                    .and_then(|s| sanitize_audio_text(&s, MAX_AUDIO_DESC_CHARS))
+                    .or_else(|| {
+                        proplist_get(i.proplist, c"device.product.name")
+                            .and_then(|s| sanitize_audio_text(&s, MAX_AUDIO_DESC_CHARS))
+                    })
+                    .or_else(|| sanitize_audio_text(&name, MAX_AUDIO_DESC_CHARS))
+                    .unwrap_or_default();
+                let bus_raw = proplist_get(i.proplist, c"device.bus")
+                    .and_then(|s| sanitize_audio_text(&s, MAX_AUDIO_META_CHARS));
                 let bus_prop = bus_raw.as_deref().unwrap_or("");
-                let icon_name = proplist_get(i.proplist, c"device.icon_name");
+                let icon_name = proplist_get(i.proplist, c"device.icon_name")
+                    .and_then(|s| sanitize_audio_text(&s, MAX_AUDIO_META_CHARS));
                 let bluetooth_address = if name.starts_with("bluez_card.") {
                     proplist_get(i.proplist, c"device.string")
+                        .and_then(|s| sanitize_audio_text(&s, MAX_AUDIO_META_CHARS))
                 } else {
                     None
                 };
@@ -396,7 +433,10 @@ impl PulseSession {
                         let p = &*(*p_ptr);
                         let pname = cstr_to_string(p.name);
                         if !pname.is_empty() && pname != "off" {
-                            let pdesc = cstr_opt(p.description).unwrap_or_else(|| pname.clone());
+                            let pdesc = cstr_opt(p.description)
+                                .and_then(|s| sanitize_audio_text(&s, MAX_AUDIO_DESC_CHARS))
+                                .or_else(|| sanitize_audio_text(&pname, MAX_AUDIO_DESC_CHARS))
+                                .unwrap_or_default();
                             let active = active_profile.as_deref() == Some(pname.as_str());
                             let bluetooth_codec = if bus == AudioCardBus::Bluetooth {
                                 BluetoothCodecKind::from_profile_name(&pname)

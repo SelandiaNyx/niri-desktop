@@ -579,3 +579,101 @@ fn read_system_locale_vconsole_degrades_on_oversized_files() {
     assert!(got.console_font.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn os_conv_security_bidi_utf8_nonfinite_and_traversal_guards() {
+    // 1. firmware_usb_trust: multi-byte UTF-8 UUID redaction never panics & Bidi stripped.
+    let td = TempDirGuard::new("sec-trust");
+    let tb = td.0.join("tb/0-1");
+    fs::create_dir_all(&tb).unwrap();
+    fs::write(tb.join("authorized"), "1\n").unwrap();
+    fs::write(tb.join("device_name"), "\u{202E}Dock\t\nPro\x07\u{200B}\n").unwrap();
+    fs::write(tb.join("vendor_name"), "\u{FEFF}Acme\u{061C}\n").unwrap();
+    fs::write(tb.join("unique_id"), "a1b2-ééé\u{202E}\n").unwrap();
+    let devs = scan_bus_trust_devices_in(&td.0.join("tb"), &td.0.join("usb"));
+    assert_eq!(devs.len(), 1);
+    assert_eq!(devs[0].name, "Dock Pro");
+    assert_eq!(devs[0].vendor, "Acme");
+    assert_eq!(devs[0].id_tag, "…-ééé");
+
+    // 2. media_privacy: rejects non-numeric video*/card* & strips Bidi from names/comm.
+    let v4l2 = td.0.join("v4l2");
+    fs::create_dir_all(v4l2.join("video0")).unwrap();
+    fs::create_dir_all(v4l2.join("video_bogus")).unwrap();
+    fs::write(v4l2.join("video0/name"), "Cam\t\u{202E}HD\x07\n").unwrap();
+    fs::write(v4l2.join("video_bogus/name"), "ShouldSkip\n").unwrap();
+    assert_eq!(scan_v4l2_cameras_in(&v4l2), vec!["Cam HD"]);
+
+    let asound = td.0.join("asound");
+    fs::create_dir_all(asound.join("card0/pcm0c/sub0")).unwrap();
+    fs::create_dir_all(asound.join("card_x/pcm0c/sub0")).unwrap();
+    fs::write(
+        asound.join("card0/pcm0c/sub0/status"),
+        "state: RUNNING\nowner_pid: 77\n",
+    )
+    .unwrap();
+    fs::write(
+        asound.join("card_x/pcm0c/sub0/status"),
+        "state: RUNNING\nowner_pid: 77\n",
+    )
+    .unwrap();
+    let proc_dir = td.0.join("proc");
+    fs::create_dir_all(proc_dir.join("77")).unwrap();
+    fs::write(proc_dir.join("77/comm"), "rec\u{202E}\x1bapp\n").unwrap();
+    let mics = scan_alsa_capture_in(&asound, &proc_dir);
+    assert_eq!(mics.len(), 1);
+    assert_eq!(mics[0].comm, "recapp");
+
+    // 3. power_endurance: non-finite intermediate overflow and negative energy become None.
+    let sys = td.0.join("pwr/sys");
+    let proc_pwr = td.0.join("pwr/proc");
+    fs::create_dir_all(sys.join("class/power_supply/BAT0")).unwrap();
+    fs::create_dir_all(sys.join("class/hwmon/hwmon0")).unwrap();
+    fs::write(sys.join("class/power_supply/BAT0/type"), "Battery\n").unwrap();
+    fs::write(sys.join("class/power_supply/BAT0/status"), "Discharging\n").unwrap();
+    fs::write(sys.join("class/power_supply/BAT0/voltage_now"), "1e305\n").unwrap();
+    fs::write(sys.join("class/power_supply/BAT0/charge_now"), "1e305\n").unwrap();
+    fs::write(sys.join("class/power_supply/BAT0/charge_full"), "1e305\n").unwrap();
+    fs::write(sys.join("class/power_supply/BAT0/charge_full_design"), "1e305\n").unwrap();
+    fs::write(sys.join("class/power_supply/BAT0/current_now"), "1e305\n").unwrap();
+    fs::write(sys.join("class/hwmon/hwmon0/name"), "cpu\u{202E}pkg\t\n").unwrap();
+    fs::write(sys.join("class/hwmon/hwmon0/power1_average"), "15000000\n").unwrap();
+    let psnap = probe_power_endurance_in(&sys, &proc_pwr, &td.0.join("missing.conf"));
+    let bat = psnap.battery.expect("BAT0 present");
+    assert!(bat.energy_now_wh.is_none());
+    assert!(bat.energy_full_wh.is_none());
+    assert!(bat.energy_design_wh.is_none());
+    assert!(bat.power_watts.is_none());
+    assert!(bat.health_percent.is_none());
+    assert!(bat.estimated_minutes.is_none());
+    assert_eq!(psnap.power_rails[0].label, "cpupkg");
+
+    // Negative direct energy is rejected as None.
+    fs::write(sys.join("class/power_supply/BAT0/energy_now"), "-5000000\n").unwrap();
+    let psnap2 = probe_power_endurance_in(&sys, &proc_pwr, &td.0.join("missing.conf"));
+    assert!(psnap2.battery.unwrap().energy_now_wh.is_none());
+
+    // 4. wakeup_sources: PCI traversal blocked, invalid USB sys_ids skipped, Bidi stripped.
+    let acpi = parse_proc_acpi_wakeup(
+        "XHC\u{202E}\tS3\t*enabled\tpci:../../../../etc\nGLAN\tS4\tnot_enabled\tpci:0000:00:1f.6\n",
+    );
+    assert_eq!(acpi.len(), 2);
+    assert_eq!(acpi[0].device, "XHC");
+    assert_eq!(acpi[0].label, "XHC");
+    assert!(acpi[0].enabled);
+    assert!(!acpi[1].enabled);
+
+    let usb_w = td.0.join("usb-wake");
+    for name in ["1-3", "usb1", "1-3:1.0", "bad_id"] {
+        let d = usb_w.join(name);
+        fs::create_dir_all(d.join("power")).unwrap();
+        fs::write(d.join("power/wakeup"), "enabled\n").unwrap();
+        fs::write(d.join("idVendor"), "1532\n").unwrap();
+        fs::write(d.join("idProduct"), "00c5\n").unwrap();
+        fs::write(d.join("product"), "Mouse\u{202E}\tV3\n").unwrap();
+    }
+    let uw = scan_usb_wakeup_sources_in(&usb_w);
+    assert_eq!(uw.len(), 1);
+    assert_eq!(uw[0].sys_id, "1-3");
+    assert_eq!(uw[0].label, "Mouse V3");
+}

@@ -35,6 +35,13 @@ pub struct NiriLogicalOutput {
     pub transform: String,
 }
 
+impl NiriLogicalOutput {
+    /// Return `true` when dimensions are positive and `scale` is finite and positive.
+    pub fn has_valid_geometry(&self) -> bool {
+        self.width > 0 && self.height > 0 && self.scale.is_finite() && self.scale > 0.0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NiriOutput {
     pub name: String,
@@ -146,6 +153,40 @@ pub struct NiriWindowLayout {
     pub tile_pos_in_workspace_view: Option<[f64; 2]>,
     #[serde(default)]
     pub window_offset_in_tile: [f64; 2],
+}
+
+impl NiriWindowLayout {
+    /// Scrub non-finite floats (`NaN`/`±inf`) and negative sizes while preserving valid signed positions/offsets.
+    pub fn sanitize_non_finite(&mut self) {
+        self.tile_size = [
+            if self.tile_size[0].is_finite() && self.tile_size[0] >= 0.0 {
+                self.tile_size[0]
+            } else {
+                0.0
+            },
+            if self.tile_size[1].is_finite() && self.tile_size[1] >= 0.0 {
+                self.tile_size[1]
+            } else {
+                0.0
+            },
+        ];
+        self.window_size = [self.window_size[0].max(0), self.window_size[1].max(0)];
+        self.tile_pos_in_workspace_view = self
+            .tile_pos_in_workspace_view
+            .filter(|[x, y]| x.is_finite() && y.is_finite());
+        self.window_offset_in_tile = [
+            if self.window_offset_in_tile[0].is_finite() {
+                self.window_offset_in_tile[0]
+            } else {
+                0.0
+            },
+            if self.window_offset_in_tile[1].is_finite() {
+                self.window_offset_in_tile[1]
+            } else {
+                0.0
+            },
+        ];
+    }
 }
 
 impl Default for NiriWindowLayout {

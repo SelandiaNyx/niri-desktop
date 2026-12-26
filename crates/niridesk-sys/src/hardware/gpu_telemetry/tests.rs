@@ -6,9 +6,10 @@ use std::fs;
 use std::time::{Duration, Instant};
 
 use super::{
+    DRM_XE_MEM_REGION_CLASS_SYSMEM, DRM_XE_MEM_REGION_CLASS_VRAM,
     compute_fdinfo_engine_utilization, parse_amdgpu_pp_dpm_sclk, parse_nvidia_smi_csv_line,
-    parse_single_drm_fdinfo, parse_xe_power_profile, query_nvidia_smi_fallback, query_xe_vram_ioctl,
-    read_gpu_hwmon_temps,
+    parse_single_drm_fdinfo, parse_xe_mem_regions, parse_xe_power_profile,
+    query_nvidia_smi_fallback, query_xe_vram_ioctl, read_gpu_hwmon_temps, read_gpu_max_fan_rpm,
 };
 use crate::hardware::types::{DrmFdinfoSnapshot, HardwareError};
 
@@ -112,4 +113,62 @@ fn hwmon_temps_prefer_pkg_over_junction_and_skip_out_of_range() {
     assert_eq!(read_gpu_hwmon_temps(&tmp), (Some(54.0), Some(61.0)));
 
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn parse_xe_mem_regions_handles_truncation_huge_counts_and_saturation() {
+    let push_region = |buf: &mut Vec<u8>, mem_class: u16, total_size: u64, used: u64| {
+        buf.extend_from_slice(&mem_class.to_ne_bytes());
+        buf.extend_from_slice(&0_u16.to_ne_bytes());
+        buf.extend_from_slice(&4096_u32.to_ne_bytes());
+        buf.extend_from_slice(&total_size.to_ne_bytes());
+        buf.extend_from_slice(&used.to_ne_bytes());
+        buf.extend_from_slice(&[0_u8; 64]);
+    };
+
+    // Short headers and incomplete entries return zero without panicking.
+    assert_eq!(parse_xe_mem_regions(&[]), (0, 0, 0));
+    assert_eq!(parse_xe_mem_regions(&[1, 0, 0, 0]), (0, 0, 0));
+    assert_eq!(parse_xe_mem_regions(&[1, 0, 0, 0, 0, 0, 0, 0, 1, 2]), (0, 0, 0));
+
+    // Huge `num_regions` clamps safely to complete regions present in buffer.
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&u32::MAX.to_ne_bytes());
+    buf.extend_from_slice(&0_u32.to_ne_bytes());
+    push_region(&mut buf, DRM_XE_MEM_REGION_CLASS_SYSMEM, 32_000, 1_500);
+    push_region(&mut buf, DRM_XE_MEM_REGION_CLASS_VRAM, u64::MAX - 10, u64::MAX - 5);
+    push_region(&mut buf, DRM_XE_MEM_REGION_CLASS_VRAM, 100, 100);
+    buf.extend_from_slice(&[0xAA_u8; 12]); // trailing partial entry ignored safely
+    assert_eq!(parse_xe_mem_regions(&buf), (u64::MAX, u64::MAX, 1_500));
+}
+
+#[test]
+fn power_profile_strips_bidi_controls_and_fan_rpm_saturates() {
+    assert_eq!(
+        parse_xe_power_profile("[\u{202E}base\u{2066}\x07]  power_saving"),
+        "base"
+    );
+    assert_eq!(parse_xe_power_profile("\u{202A}\u{FEFF}\x1b"), "");
+
+    let tmp = std::env::temp_dir().join(format!(
+        "niridesk-gpu-telem-fan-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).expect("create temp fan dir");
+    fs::write(tmp.join("fan1_input"), format!("{}\n", u64::MAX)).expect("write fan1_input");
+    assert_eq!(read_gpu_max_fan_rpm(&tmp), Some(u32::MAX));
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn query_xe_vram_ioctl_rejects_regular_file() {
+    let tmp = std::env::temp_dir().join(format!(
+        "niridesk-gpu-telem-notchr-{}",
+        std::process::id()
+    ));
+    fs::write(&tmp, b"not a drm char device").expect("create temp file");
+    let err = query_xe_vram_ioctl(&tmp).expect_err("regular file must be rejected");
+    assert!(matches!(err, HardwareError::XeIoctl { .. }));
+    let _ = fs::remove_file(&tmp);
 }

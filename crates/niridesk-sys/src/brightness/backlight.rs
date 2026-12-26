@@ -22,7 +22,8 @@
 
 use std::env;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -62,8 +63,12 @@ fn detect_sysfs_backlight(backlight_root: &Path) -> Option<BrightnessBackend> {
     let entries = fs::read_dir(backlight_root).ok()?;
     let mut best: Option<(u64, String, PathBuf)> = None;
 
-    for entry in entries.flatten() {
+    for entry in entries.flatten().take(256) {
         let dir = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+            continue;
+        }
         let max_raw =
             crate::fs_safe::read_string_bounded_strict(&dir.join("max_brightness"), 4 * 1024, false)
                 .ok()
@@ -72,7 +77,6 @@ fn detect_sysfs_backlight(backlight_root: &Path) -> Option<BrightnessBackend> {
         if max_raw == 0 {
             continue;
         }
-        let name = entry.file_name().to_string_lossy().into_owned();
         if best
             .as_ref()
             .is_none_or(|(prev_max, _, _)| max_raw > *prev_max)
@@ -90,11 +94,11 @@ fn detect_sysfs_backlight(backlight_root: &Path) -> Option<BrightnessBackend> {
     )
 }
 
-fn detect_drm_ddc_bus(drm_root: &Path) -> Option<(String, i32)> {
+pub(super) fn detect_drm_ddc_bus(drm_root: &Path) -> Option<(String, i32)> {
     let entries = fs::read_dir(drm_root).ok()?;
     let mut candidates: Vec<(String, i32)> = Vec::new();
 
-    for entry in entries.flatten() {
+    for entry in entries.flatten().take(256) {
         let raw_name = entry.file_name().to_string_lossy().into_owned();
         // Match `card0-DP-1` / `card1-HDMI-A-1` connector entries without hardcoding names.
         let Some((_card, output_name)) = raw_name.split_once('-') else {
@@ -111,6 +115,8 @@ fn detect_drm_ddc_bus(drm_root: &Path) -> Option<(String, i32)> {
         if let Ok(ddc_link) = fs::read_link(path.join("ddc"))
             && let Some(i2c_name) = ddc_link.file_name().and_then(|s| s.to_str())
             && let Some(bus_str) = i2c_name.strip_prefix("i2c-")
+            && !bus_str.is_empty()
+            && bus_str.bytes().all(|b| b.is_ascii_digit())
             && let Ok(bus_no) = bus_str.parse::<i32>()
         {
             candidates.push((output_name.to_string(), bus_no));
@@ -129,6 +135,13 @@ pub fn read_hardware_brightness_blocking(
         BrightnessBackend::SysfsBacklight {
             sysfs_dir, max_raw, ..
         } => {
+            if *max_raw == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "backlight max_brightness is 0",
+                )
+                .into());
+            }
             let cur: u64 = crate::fs_safe::read_string_bounded_strict(
                 &sysfs_dir.join("brightness"),
                 4 * 1024,
@@ -136,9 +149,17 @@ pub fn read_hardware_brightness_blocking(
             )?
             .trim()
             .parse()
-            .unwrap_or(*max_raw);
-            let pct = ((cur.saturating_mul(100) + (*max_raw / 2)) / (*max_raw).max(1)).min(100);
-            Ok(pct as u8)
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid backlight brightness value",
+                )
+            })?;
+            let cur_clamped = cur.min(*max_raw);
+            let pct = ((u128::from(cur_clamped) * 100 + u128::from(*max_raw) / 2)
+                / u128::from(*max_raw))
+            .min(100) as u8;
+            Ok(pct)
         }
         BrightnessBackend::DdcCi { i2c_bus, .. } => ddcci::ddc_get_brightness_vcp10(*i2c_bus),
         BrightnessBackend::Unavailable => Err(BrightnessError::NoDisplayAvailable),
@@ -151,13 +172,17 @@ async fn set_backlight_via_logind(device_name: &str, raw: u32) -> Result<(), Bri
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "logind connect timed out"))?
         .map_err(|e| io::Error::other(e.to_string()))?;
 
-    let mgr = zbus::Proxy::new(
-        &conn,
-        "org.freedesktop.login1",
-        "/org/freedesktop/login1",
-        "org.freedesktop.login1.Manager",
+    let mgr = tokio::time::timeout(
+        Duration::from_secs(2),
+        zbus::Proxy::new(
+            &conn,
+            "org.freedesktop.login1",
+            "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager",
+        ),
     )
     .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "logind Manager proxy timed out"))?
     .map_err(|e| io::Error::other(e.to_string()))?;
 
     let session_path: zbus::OwnedObjectPath = if let Ok(sid) = env::var("XDG_SESSION_ID")
@@ -180,13 +205,17 @@ async fn set_backlight_via_logind(device_name: &str, raw: u32) -> Result<(), Bri
         .map_err(|e| io::Error::other(e.to_string()))?
     };
 
-    let session = zbus::Proxy::new(
-        &conn,
-        "org.freedesktop.login1",
-        session_path.as_str(),
-        "org.freedesktop.login1.Session",
+    let session = tokio::time::timeout(
+        Duration::from_secs(2),
+        zbus::Proxy::new(
+            &conn,
+            "org.freedesktop.login1",
+            session_path.as_str(),
+            "org.freedesktop.login1.Session",
+        ),
     )
     .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "logind Session proxy timed out"))?
     .map_err(|e| io::Error::other(e.to_string()))?;
 
     tokio::time::timeout(
@@ -210,6 +239,15 @@ fn write_backlight_via_logind_blocking(device_name: &str, raw: u32) -> Result<()
     }
 }
 
+fn write_backlight_attr(path: &Path, value: &str) -> io::Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    file.write_all(value.as_bytes())
+}
+
 /// Synchronously write target luminance (`0..=100%`) to `backend` (intended for blocking worker).
 pub fn write_hardware_brightness_blocking(
     backend: &BrightnessBackend,
@@ -222,12 +260,20 @@ pub fn write_hardware_brightness_blocking(
             sysfs_dir,
             max_raw,
         } => {
+            if *max_raw == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "backlight max_brightness is 0",
+                )
+                .into());
+            }
             // Keep >= 1 raw unit when percent > 0 so laptop panels don't go pitch black at 1%.
-            let mut raw = (u64::from(clamped) * (*max_raw) + 50) / 100;
+            let mut raw = ((u128::from(clamped) * u128::from(*max_raw) + 50) / 100)
+                .min(u128::from(*max_raw)) as u64;
             if clamped > 0 && raw == 0 {
                 raw = 1;
             }
-            match fs::write(sysfs_dir.join("brightness"), raw.to_string()) {
+            match write_backlight_attr(&sysfs_dir.join("brightness"), &raw.to_string()) {
                 Ok(()) => Ok(()),
                 Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
                     write_backlight_via_logind_blocking(device_name, raw.min(u32::MAX as u64) as u32)

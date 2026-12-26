@@ -10,6 +10,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use super::net_disk_sampler::sanitize_single_line;
 use super::process_sockets::{
     FdCategory, OpenFdBreakdown, OpenFdEntry, ProcessFdAccess, ProcessIoAccess,
     ProcessResourceInspection, categorize_fd_target, load_proc_net_socket_table_in,
@@ -22,6 +23,8 @@ use super::types::{
 
 /// Byte ceiling for `/proc/<pid>/io` (small key-value table, well above typical ~200 B).
 const MAX_PROC_IO_BYTES: usize = 64 * 1024;
+/// Display character cap for sanitized `/proc/<pid>/fd/*` symlink targets.
+const MAX_FD_TARGET_CHARS: usize = 512;
 
 /// Inspect per-process `/proc/<pid>/io`, `/proc/<pid>/fd` (max 256), and resolved TCP/UDP sockets
 /// on the live `/proc` filesystem, degrading cleanly on `EACCES` for root-owned processes.
@@ -136,15 +139,17 @@ fn inspect_pid_fds_in(pid_dir: &Path, proc_root: &Path) -> ProcessFdAccess {
     let mut seen_files = HashSet::new();
     let mut seen_sockets = HashSet::new();
 
-    for (fd, target) in raw_links {
-        let (category, socket_inode) = categorize_fd_target(&target);
+    for (fd, raw_target) in raw_links {
+        let (category, socket_inode) = categorize_fd_target(&raw_target);
         let socket = socket_inode.and_then(|ino| socket_table.get(&ino).cloned());
+        let target = sanitize_single_line(&raw_target, MAX_FD_TARGET_CHARS).unwrap_or_default();
 
         match category {
             FdCategory::RegularFile => {
                 breakdown.regular_files += 1;
                 let clean = target.trim_end_matches(" (deleted)").to_string();
-                if breakdown.notable_files.len() < MAX_NOTABLE_FILES_LISTED
+                if !clean.is_empty()
+                    && breakdown.notable_files.len() < MAX_NOTABLE_FILES_LISTED
                     && seen_files.insert(clean.clone())
                 {
                     breakdown.notable_files.push(clean);
@@ -163,7 +168,7 @@ fn inspect_pid_fds_in(pid_dir: &Path, proc_root: &Path) -> ProcessFdAccess {
             }
             FdCategory::AnonInode => {
                 breakdown.anon_inodes += 1;
-                let lower = target.to_ascii_lowercase();
+                let lower = raw_target.to_ascii_lowercase();
                 if lower.contains("eventpoll") || lower.contains("epoll") {
                     breakdown.epoll_count += 1;
                 } else if lower.contains("eventfd") {
@@ -172,7 +177,8 @@ fn inspect_pid_fds_in(pid_dir: &Path, proc_root: &Path) -> ProcessFdAccess {
             }
             FdCategory::Device => {
                 breakdown.devices += 1;
-                if breakdown.device_paths.len() < MAX_DEVICE_PATHS_LISTED
+                if !target.is_empty()
+                    && breakdown.device_paths.len() < MAX_DEVICE_PATHS_LISTED
                     && seen_devices.insert(target.clone())
                 {
                     breakdown.device_paths.push(target.clone());

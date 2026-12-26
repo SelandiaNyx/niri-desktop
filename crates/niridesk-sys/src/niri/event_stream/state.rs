@@ -153,7 +153,9 @@ impl NiriLiveState {
                     if win.is_focused {
                         self.focused_window_id = Some(win.id);
                     }
-                    self.windows.insert(win.id, win.clone());
+                    let mut clean = win.clone();
+                    clean.layout.sanitize_non_finite();
+                    self.windows.insert(clean.id, clean);
                 }
             }
             NiriEvent::WindowOpenedOrChanged { window } => {
@@ -165,7 +167,9 @@ impl NiriLiveState {
                 } else if self.focused_window_id == Some(window.id) {
                     self.focused_window_id = None;
                 }
-                self.windows.insert(window.id, window.clone());
+                let mut clean = window.clone();
+                clean.layout.sanitize_non_finite();
+                self.windows.insert(clean.id, clean);
             }
             NiriEvent::WindowClosed { id } => {
                 self.windows.remove(id);
@@ -200,7 +204,9 @@ impl NiriLiveState {
             NiriEvent::WindowLayoutsChanged { changes } => {
                 for (id, layout) in changes {
                     if let Some(win) = self.windows.get_mut(id) {
-                        win.layout = layout.clone();
+                        let mut clean = layout.clone();
+                        clean.sanitize_non_finite();
+                        win.layout = clean;
                     }
                 }
             }

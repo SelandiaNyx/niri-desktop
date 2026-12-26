@@ -10,9 +10,28 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::models::{ConfigSnapshotMeta, DisplayOutputConfig};
-use super::{NiriError, default_niri_config_path};
+use super::{NiriError, default_niri_config_path, is_bidi_or_format_char};
 use crate::cmd_env::{SessionEnvScope, sanitized_tokio_command};
 use crate::system_ops::{TempStageDir, create_unique_stage_dir};
+
+/// Escape a value for safe placement inside a double-quoted KDL literal `"..."`.
+/// Escapes `\`, `"`, `\n`, `\r`, `\t`, and strips all ASCII/Unicode control characters plus
+/// the canonical 17 Bidi/zero-width format characters to prevent injection or visual spoofing.
+pub(super) fn escape_kdl_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() || is_bidi_or_format_char(c) => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
 
 /// Render `conf/display-settings.kdl` from typed `DisplayOutputConfig` entries.
 pub fn render_display_settings_kdl(outputs: &[DisplayOutputConfig]) -> String {
@@ -24,18 +43,23 @@ pub fn render_display_settings_kdl(outputs: &[DisplayOutputConfig]) -> String {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(&out.name);
-        let escaped_name = selector.replace('\\', "\\\\").replace('"', "\\\"");
+        let escaped_name = escape_kdl_value(selector);
         kdl.push_str(&format!("output \"{escaped_name}\" {{\n"));
         if !out.enabled {
             kdl.push_str("    off\n}\n");
             continue;
         }
         if let Some(ref mode) = out.mode {
-            let escaped_mode = mode.replace('\\', "\\\\").replace('"', "\\\"");
+            let escaped_mode = escape_kdl_value(mode);
             kdl.push_str(&format!("    mode \"{escaped_mode}\"\n"));
         }
-        kdl.push_str(&format!("    scale {:.2}\n", out.scale));
-        let tf = out.transform.trim().to_ascii_lowercase();
+        let scale = if out.scale.is_finite() && out.scale > 0.0 {
+            out.scale.clamp(0.1, 16.0)
+        } else {
+            1.0
+        };
+        kdl.push_str(&format!("    scale {scale:.2}\n"));
+        let tf = escape_kdl_value(&out.transform.trim().to_ascii_lowercase());
         if !tf.is_empty() {
             kdl.push_str(&format!("    transform \"{tf}\"\n"));
         }
@@ -217,7 +241,7 @@ impl NiriSnapshotManager {
         fs::create_dir_all(&files_dir)?;
 
         let mut kdl_files = Vec::new();
-        collect_kdl_files(&self.niri_dir, &self.niri_dir, &mut kdl_files)?;
+        collect_kdl_files(&self.niri_dir, &self.niri_dir, true, &mut kdl_files)?;
         for rel in &kdl_files {
             let src = self.niri_dir.join(rel);
             let dst = files_dir.join(rel);
@@ -292,7 +316,7 @@ impl NiriSnapshotManager {
         let niri_dir = self.niri_dir.clone();
         tokio::task::spawn_blocking(move || -> Result<usize, NiriError> {
             let mut rel_files = Vec::new();
-            collect_kdl_files(&files_dir, &files_dir, &mut rel_files)?;
+            collect_kdl_files(&files_dir, &files_dir, false, &mut rel_files)?;
             for rel in &rel_files {
                 let bytes = crate::fs_safe::read_bytes_bounded_strict(
                     &files_dir.join(rel),
@@ -312,15 +336,24 @@ impl NiriSnapshotManager {
     }
 }
 
-fn collect_kdl_files(base: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+fn collect_kdl_files(
+    base: &Path,
+    dir: &Path,
+    allow_file_symlinks: bool,
+    out: &mut Vec<PathBuf>,
+) -> std::io::Result<()> {
     if !dir.is_dir() {
         return Ok(());
     }
     for entry in fs::read_dir(dir)?.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
         let path = entry.path();
-        if path.is_dir() {
-            collect_kdl_files(base, &path, out)?;
-        } else if path.extension().and_then(|e| e.to_str()) == Some("kdl")
+        if ft.is_dir() {
+            collect_kdl_files(base, &path, allow_file_symlinks, out)?;
+        } else if (ft.is_file() || (allow_file_symlinks && ft.is_symlink()))
+            && path.extension().and_then(|e| e.to_str()) == Some("kdl")
             && let Ok(rel) = path.strip_prefix(base)
         {
             out.push(rel.to_path_buf());

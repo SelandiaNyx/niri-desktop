@@ -229,7 +229,7 @@ impl WallpaperBackendController {
             let effective_mute = self.effective_muted_for_live_display();
             self.effective_muted = effective_mute;
             let engine_prefs = self.state.engine.clone();
-            let volume = self.state.audio.volume;
+            let volume = self.state.audio.clamped_volume();
             return self
                 .wallpaperd
                 .apply_display_live(

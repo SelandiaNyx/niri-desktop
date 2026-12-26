@@ -12,7 +12,22 @@ use std::collections::HashMap;
 
 use zbus::{Connection, OwnedVariant, Proxy};
 
-use super::super::{DbusServiceError, variant_as_str};
+use super::super::{
+    DBUS_CALL_TIMEOUT, DBUS_CONNECT_TIMEOUT, DbusServiceError, is_bidi_or_format_char,
+    sanitize_display_text, variant_as_str, with_dbus_timeout,
+};
+
+const MAX_PPD_PROFILES: usize = 16;
+const MAX_PPD_PROFILE_CHARS: usize = 64;
+
+#[inline]
+pub(super) fn is_valid_ppd_profile(profile: &str) -> bool {
+    !profile.is_empty()
+        && profile.len() <= MAX_PPD_PROFILE_CHARS
+        && !profile
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || is_bidi_or_format_char(c))
+}
 
 #[derive(Clone)]
 pub struct PowerProfilesClient {
@@ -25,7 +40,11 @@ impl PowerProfilesClient {
     }
 
     pub async fn connect_system() -> Result<Self, DbusServiceError> {
-        Ok(Self::new(Connection::system().await?))
+        let conn = with_dbus_timeout(DBUS_CONNECT_TIMEOUT, "PPD connect_system", async {
+            Ok(Connection::system().await?)
+        })
+        .await?;
+        Ok(Self::new(conn))
     }
 
     async fn ppd_proxy(&self) -> Result<Proxy<'_>, DbusServiceError> {
@@ -37,7 +56,13 @@ impl PowerProfilesClient {
             "org.freedesktop.UPower.PowerProfiles",
         )
         .await?;
-        if primary.get_property::<String>("ActiveProfile").await.is_ok() {
+        if tokio::time::timeout(
+            DBUS_CALL_TIMEOUT,
+            primary.get_property::<String>("ActiveProfile"),
+        )
+        .await
+        .is_ok_and(|res| res.is_ok())
+        {
             return Ok(primary);
         }
         Ok(Proxy::new(
@@ -50,23 +75,42 @@ impl PowerProfilesClient {
     }
 
     pub async fn active_profile(&self) -> Result<String, DbusServiceError> {
-        let proxy = self.ppd_proxy().await?;
-        Ok(proxy.get_property("ActiveProfile").await?)
+        let raw: String = with_dbus_timeout(DBUS_CALL_TIMEOUT, "PPD ActiveProfile", async {
+            let proxy = self.ppd_proxy().await?;
+            Ok(proxy.get_property("ActiveProfile").await?)
+        })
+        .await?;
+        Ok(sanitize_display_text(&raw, MAX_PPD_PROFILE_CHARS))
     }
 
     pub async fn set_active_profile(&self, profile: &str) -> Result<(), DbusServiceError> {
-        let proxy = self.ppd_proxy().await?;
-        proxy.set_property("ActiveProfile", profile).await?;
-        Ok(())
+        if !is_valid_ppd_profile(profile) {
+            return Err(DbusServiceError::Rejected(
+                "invalid power profile name".into(),
+            ));
+        }
+        with_dbus_timeout(DBUS_CALL_TIMEOUT, "PPD set ActiveProfile", async {
+            let proxy = self.ppd_proxy().await?;
+            proxy.set_property("ActiveProfile", profile).await?;
+            Ok(())
+        })
+        .await
     }
 
     pub async fn available_profiles(&self) -> Result<Vec<String>, DbusServiceError> {
-        let proxy = self.ppd_proxy().await?;
-        let rows: Vec<HashMap<String, OwnedVariant>> = proxy.get_property("Profiles").await?;
-        let mut names = Vec::with_capacity(rows.len());
-        for row in rows {
+        let rows: Vec<HashMap<String, OwnedVariant>> =
+            with_dbus_timeout(DBUS_CALL_TIMEOUT, "PPD Profiles", async {
+                let proxy = self.ppd_proxy().await?;
+                Ok(proxy.get_property("Profiles").await?)
+            })
+            .await?;
+        let mut names = Vec::with_capacity(rows.len().min(MAX_PPD_PROFILES));
+        for row in rows.into_iter().take(MAX_PPD_PROFILES) {
             if let Some(p) = row.get("Profile").and_then(variant_as_str) {
-                names.push(p);
+                let clean = sanitize_display_text(&p, MAX_PPD_PROFILE_CHARS);
+                if !clean.is_empty() {
+                    names.push(clean);
+                }
             }
         }
         Ok(names)

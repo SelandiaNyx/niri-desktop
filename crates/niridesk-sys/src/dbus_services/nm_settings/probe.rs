@@ -4,11 +4,14 @@ use std::collections::HashMap;
 
 use zbus::{Connection, OwnedObjectPath, OwnedVariant, Proxy};
 
+use super::super::sanitize_display_text;
 use super::types_and_encode::{
-    NM_ACTIVE_IFACE, NM_BUS, NM_CONN_IFACE, NM_DEVICE_IFACE, NM_IFACE, NM_IP4_IFACE, NM_IP6_IFACE,
-    NM_PATH, NM_PROBE_TIMEOUT, NM_SETTINGS_IFACE, NM_SETTINGS_PATH, NmSettingsMap,
-    classify_nm_dbus_err, extract_address_data, extract_nameserver_data, is_valid_obj_path,
-    nm_active_state_slug, nm_device_state_slug, nm_device_type_slug,
+    MAX_NM_ACTIVE_CONNECTIONS, MAX_NM_CONN_NAME_CHARS, MAX_NM_DEVICES, MAX_NM_DNS_SERVERS,
+    MAX_NM_FIELD_CHARS, MAX_NM_SAVED_CONNECTIONS, NM_ACTIVE_IFACE, NM_BUS, NM_CONN_IFACE,
+    NM_DEVICE_IFACE, NM_IFACE, NM_IP4_IFACE, NM_IP6_IFACE, NM_PATH, NM_PROBE_TIMEOUT,
+    NM_SETTINGS_IFACE, NM_SETTINGS_PATH, NmSettingsMap, classify_nm_dbus_err,
+    extract_address_data, extract_nameserver_data, is_valid_obj_path, nm_active_state_slug,
+    nm_device_state_slug, nm_device_type_slug,
 };
 use crate::net_advanced::NmSavedConnection;
 use crate::net_control::NetworkInterfaceSummary;
@@ -29,17 +32,27 @@ pub async fn probe_nm_devices_dbus() -> Result<Vec<NetworkInterfaceSummary>, Sys
             .map_err(|e| classify_nm_dbus_err(e, "GetDevices"))?;
 
         let mut out = Vec::new();
-        for dpath in dev_paths {
+        for dpath in dev_paths.into_iter().take(MAX_NM_DEVICES) {
             let Ok(dev) = Proxy::new(&conn, NM_BUS, dpath.as_str(), NM_DEVICE_IFACE).await else {
                 continue;
             };
-            let device: String = dev.get_property("Interface").await.unwrap_or_default();
+            let device = sanitize_display_text(
+                &dev.get_property::<String>("Interface")
+                    .await
+                    .unwrap_or_default(),
+                MAX_NM_FIELD_CHARS,
+            );
             if device.is_empty() || device == "lo" {
                 continue;
             }
             let dev_type: u32 = dev.get_property("DeviceType").await.unwrap_or(0);
             let state_num: u32 = dev.get_property("State").await.unwrap_or(0);
-            let hw_addr: String = dev.get_property("HwAddress").await.unwrap_or_default();
+            let hw_addr = sanitize_display_text(
+                &dev.get_property::<String>("HwAddress")
+                    .await
+                    .unwrap_or_default(),
+                MAX_NM_FIELD_CHARS,
+            );
             let mac = (!hw_addr.is_empty()).then_some(hw_addr);
 
             let connection = match dev.get_property::<OwnedObjectPath>("ActiveConnection").await {
@@ -47,7 +60,10 @@ pub async fn probe_nm_devices_dbus() -> Result<Vec<NetworkInterfaceSummary>, Sys
                     if let Ok(ap) =
                         Proxy::new(&conn, NM_BUS, apath.as_str(), NM_ACTIVE_IFACE).await
                     {
-                        ap.get_property::<String>("Id").await.unwrap_or_default()
+                        sanitize_display_text(
+                            &ap.get_property::<String>("Id").await.unwrap_or_default(),
+                            MAX_NM_CONN_NAME_CHARS,
+                        )
                     } else {
                         String::new()
                     }
@@ -68,16 +84,20 @@ pub async fn probe_nm_devices_dbus() -> Result<Vec<NetworkInterfaceSummary>, Sys
                 {
                     ipv4_addrs = extract_address_data(addrs);
                 }
-                if let Ok(gw) = ip4.get_property::<String>("Gateway").await
-                    && !gw.trim().is_empty()
-                {
-                    gateway = Some(gw);
+                if let Ok(gw) = ip4.get_property::<String>("Gateway").await {
+                    let clean_gw = sanitize_display_text(&gw, MAX_NM_FIELD_CHARS);
+                    if !clean_gw.is_empty() {
+                        gateway = Some(clean_gw);
+                    }
                 }
                 if let Ok(ns) = ip4
                     .get_property::<Vec<HashMap<String, OwnedVariant>>>("NameserverData")
                     .await
                 {
                     for s in extract_nameserver_data(ns) {
+                        if dns_servers.len() >= MAX_NM_DNS_SERVERS {
+                            break;
+                        }
                         if !dns_servers.contains(&s) {
                             dns_servers.push(s);
                         }
@@ -101,6 +121,9 @@ pub async fn probe_nm_devices_dbus() -> Result<Vec<NetworkInterfaceSummary>, Sys
                     .await
                 {
                     for s in extract_nameserver_data(ns) {
+                        if dns_servers.len() >= MAX_NM_DNS_SERVERS {
+                            break;
+                        }
                         if !dns_servers.contains(&s) {
                             dns_servers.push(s);
                         }
@@ -142,22 +165,29 @@ pub async fn probe_nm_saved_connections_dbus() -> Result<Vec<NmSavedConnection>,
             .get_property("ActiveConnections")
             .await
             .unwrap_or_default();
-        for apath in active_paths {
+        for apath in active_paths.into_iter().take(MAX_NM_ACTIVE_CONNECTIONS) {
             let Ok(ap) = Proxy::new(&conn, NM_BUS, apath.as_str(), NM_ACTIVE_IFACE).await else {
                 continue;
             };
             let Ok(uuid) = ap.get_property::<String>("Uuid").await else {
                 continue;
             };
+            let uuid = sanitize_display_text(&uuid, MAX_NM_FIELD_CHARS);
+            if uuid.is_empty() {
+                continue;
+            }
             let st_num: u32 = ap.get_property("State").await.unwrap_or(0);
             let dev_name = match ap.get_property::<Vec<OwnedObjectPath>>("Devices").await {
                 Ok(devs) if !devs.is_empty() => {
                     if let Ok(dp) =
                         Proxy::new(&conn, NM_BUS, devs[0].as_str(), NM_DEVICE_IFACE).await
                     {
-                        dp.get_property::<String>("Interface")
-                            .await
-                            .unwrap_or_default()
+                        sanitize_display_text(
+                            &dp.get_property::<String>("Interface")
+                                .await
+                                .unwrap_or_default(),
+                            MAX_NM_FIELD_CHARS,
+                        )
                     } else {
                         String::new()
                     }
@@ -179,7 +209,7 @@ pub async fn probe_nm_saved_connections_dbus() -> Result<Vec<NmSavedConnection>,
             .map_err(|e| classify_nm_dbus_err(e, "ListConnections"))?;
 
         let mut list = Vec::new();
-        for cpath in conn_paths {
+        for cpath in conn_paths.into_iter().take(MAX_NM_SAVED_CONNECTIONS) {
             let Ok(cproxy) = Proxy::new(&conn, NM_BUS, cpath.as_str(), NM_CONN_IFACE).await else {
                 continue;
             };
@@ -189,21 +219,30 @@ pub async fn probe_nm_saved_connections_dbus() -> Result<Vec<NmSavedConnection>,
             let Some(conn_sec) = map.get("connection") else {
                 continue;
             };
-            let kind = conn_sec
-                .get("type")
-                .and_then(|v| String::try_from(v.clone()).ok())
-                .unwrap_or_default();
+            let kind = sanitize_display_text(
+                &conn_sec
+                    .get("type")
+                    .and_then(|v| String::try_from(v.clone()).ok())
+                    .unwrap_or_default(),
+                MAX_NM_FIELD_CHARS,
+            );
             if kind == "loopback" {
                 continue;
             }
-            let name = conn_sec
-                .get("id")
-                .and_then(|v| String::try_from(v.clone()).ok())
-                .unwrap_or_default();
-            let uuid = conn_sec
-                .get("uuid")
-                .and_then(|v| String::try_from(v.clone()).ok())
-                .unwrap_or_default();
+            let name = sanitize_display_text(
+                &conn_sec
+                    .get("id")
+                    .and_then(|v| String::try_from(v.clone()).ok())
+                    .unwrap_or_default(),
+                MAX_NM_CONN_NAME_CHARS,
+            );
+            let uuid = sanitize_display_text(
+                &conn_sec
+                    .get("uuid")
+                    .and_then(|v| String::try_from(v.clone()).ok())
+                    .unwrap_or_default(),
+                MAX_NM_FIELD_CHARS,
+            );
             if uuid.is_empty() {
                 continue;
             }

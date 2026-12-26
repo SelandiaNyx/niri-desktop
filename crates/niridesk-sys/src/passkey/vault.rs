@@ -269,7 +269,6 @@ pub struct UnlockedVault {
 impl UnlockedVault {
     /// Atomically seal and persist the vault to disk with `0o600` permissions and `O_NOFOLLOW`.
     pub fn save(&self) -> Result<(), PasskeyError> {
-        let key_arr = self.master_key.to_key_array()?;
         let aad = build_vault_aad(
             VAULT_FORMAT_VERSION,
             self.backend,
@@ -279,7 +278,9 @@ impl UnlockedVault {
         )?;
         let mut pt = serde_json::to_vec(&self.secrets)
             .map_err(|e| PasskeyError::Crypto(format!("serialize secrets failed: {e}")))?;
+        let mut key_arr = self.master_key.to_key_array().inspect_err(|_| pt.zeroize())?;
         let seal_res = aead_seal(&key_arr, &aad, &pt);
+        key_arr.zeroize();
         pt.zeroize();
         let (nonce, ct) = seal_res?;
 
@@ -338,7 +339,6 @@ impl UnlockedVault {
         }
         let salt: [u8; SALT_LEN] = random_bytes()?;
         let backup_key = derive_key_argon2id(backup_passphrase, &salt, kdf)?;
-        let key_arr = backup_key.to_key_array()?;
         let payload = BackupPlaintext {
             public_index: self.public_index.clone(),
             secrets: PasskeyVaultSecrets {
@@ -354,8 +354,11 @@ impl UnlockedVault {
             kdf,
             &salt,
             &self.public_index,
-        )?;
+        )
+        .inspect_err(|_| pt.zeroize())?;
+        let mut key_arr = backup_key.to_key_array().inspect_err(|_| pt.zeroize())?;
         let seal_res = aead_seal(&key_arr, &aad, &pt);
+        key_arr.zeroize();
         pt.zeroize();
         let (nonce, ct) = seal_res?;
         let env = EncryptedBackupEnvelope {
@@ -437,9 +440,11 @@ impl PasskeyVaultStore {
         let ct = B64
             .decode(env.ciphertext_b64.trim())
             .map_err(|_| PasskeyError::TamperedVault)?;
-        let key_arr: [u8; KEY_LEN] = master_key.to_key_array()?;
         let aad = build_vault_aad(env.version, env.backend, env.kdf, &salt, &env.public_index)?;
-        let pt = aead_open(&key_arr, &nonce, &aad, &ct)?;
+        let mut key_arr: [u8; KEY_LEN] = master_key.to_key_array()?;
+        let pt_res = aead_open(&key_arr, &nonce, &aad, &ct);
+        key_arr.zeroize();
+        let pt = pt_res?;
         let secrets: PasskeyVaultSecrets =
             serde_json::from_slice(pt.as_bytes()).map_err(|_| PasskeyError::TamperedVault)?;
         Ok(UnlockedVault {
@@ -473,7 +478,6 @@ impl PasskeyVaultStore {
             .decode(env.ciphertext_b64.trim())
             .map_err(|_| PasskeyError::TamperedVault)?;
         let key = derive_key_argon2id(backup_passphrase, &salt, env.kdf)?;
-        let key_arr = key.to_key_array()?;
         let aad = build_vault_aad(
             env.version,
             MasterKeyBackend::Argon2idPassphrase,
@@ -481,7 +485,10 @@ impl PasskeyVaultStore {
             &salt,
             &env.public_index,
         )?;
-        let pt = aead_open(&key_arr, &nonce, &aad, &ct)?;
+        let mut key_arr = key.to_key_array()?;
+        let pt_res = aead_open(&key_arr, &nonce, &aad, &ct);
+        key_arr.zeroize();
+        let pt = pt_res?;
         let payload: BackupPlaintext =
             serde_json::from_slice(pt.as_bytes()).map_err(|_| PasskeyError::TamperedVault)?;
         Ok((payload.public_index, payload.secrets))

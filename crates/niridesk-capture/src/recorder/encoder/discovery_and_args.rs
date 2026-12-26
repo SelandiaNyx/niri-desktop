@@ -37,7 +37,7 @@ fn read_string_bounded(path: &Path, max_bytes: usize) -> io::Result<String> {
 }
 
 use super::process_utils::{
-    MAX_FFMPEG_STDERR_BYTES, drain_stream_tail_bounded, resolve_bin_in_abs_path,
+    MAX_FFMPEG_STDERR_BYTES, SANITIZED_PATH, drain_stream_tail_bounded, resolve_bin_in_abs_path,
     wait_child_bounded,
 };
 use super::{EncoderSelection, FfmpegRecordSpec, HardwareEncoderBackend, RecordCodecArg};
@@ -397,7 +397,9 @@ pub fn verify_synthetic_encode_mp4() -> Result<u64, CaptureError> {
     let mut child = Command::new(&ffmpeg_bin)
         .args(&args)
         .env_clear()
+        .env("PATH", SANITIZED_PATH)
         .env("LC_ALL", "C")
+        .env("NO_COLOR", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())

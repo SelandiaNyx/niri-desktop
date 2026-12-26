@@ -14,6 +14,7 @@
 
 use std::fs;
 use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use crate::db::sniff_image_dimensions;
@@ -25,7 +26,7 @@ pub(super) const MAX_TAGS: usize = 64;
 pub(super) const MAX_CONTENT_RATING_CHARS: usize = 32;
 
 /// Return `true` for Unicode Bidi override/isolate marks and invisible zero-width format chars.
-fn is_bidi_or_format_char(c: char) -> bool {
+pub(in crate::wallpaper_engine::scanner) fn is_bidi_or_format_char(c: char) -> bool {
     matches!(
         c,
         '\u{061C}'
@@ -83,7 +84,17 @@ pub(super) fn sanitize_wallpaper_text(raw: &str, max_chars: usize) -> Option<Str
 
 /// Read a bounded prefix of an image file to sniff its `(width, height)` without full decoding.
 pub(super) fn sniff_file_dimensions_fast(path: &Path) -> Option<(u32, u32)> {
-    let mut f = fs::File::open(path).ok()?;
+    // Reject symlinks and non-regular files atomically via `O_NOFOLLOW | O_NONBLOCK` + `fstat`
+    // so a swapped FIFO or symlink cannot block or escape the library root.
+    let mut f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
     // EXIF-rich JPEGs often place SOF0/SOF2 past 4 KiB; read up to 64 KiB for JPEG headers.
     let cap = if path
         .extension()

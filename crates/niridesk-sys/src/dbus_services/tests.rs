@@ -285,3 +285,125 @@ use tokio::net::UnixStream;
         );
         assert_eq!(cycle_mpris_player_bus(&[], None, 1), None);
     }
+
+    #[test]
+    fn dbus_sanitizers_strip_all_17_bidi_chars_and_bound_fields() {
+        use super::{clamp_percent_u8, is_bidi_or_format_char, sanitize_bounded_url, sanitize_display_text};
+
+        let bidi_17 = [
+            '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}',
+            '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}',
+            '\u{2060}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{FEFF}',
+        ];
+        for ch in bidi_17 {
+            assert!(is_bidi_or_format_char(ch), "expected bidi/format for {ch:?}");
+            assert_eq!(sanitize_display_text(&format!("a{ch}b"), 16), "ab");
+        }
+        assert_eq!(sanitize_display_text("  Hi\t\n\r\x1B\x07world  ", 32), "Hi world");
+        assert_eq!(sanitize_display_text("abcdefg", 5), "abcd…");
+        assert_eq!(sanitize_display_text("abc", 0), "");
+
+        assert_eq!(
+            sanitize_bounded_url("https://example.com/art.jpg", 128).as_deref(),
+            Some("https://example.com/art.jpg")
+        );
+        assert_eq!(
+            sanitize_bounded_url("http://example.com/a.png", 128).as_deref(),
+            Some("http://example.com/a.png")
+        );
+        assert_eq!(
+            sanitize_bounded_url("file:///tmp/cover.png", 128).as_deref(),
+            Some("file:///tmp/cover.png")
+        );
+        for bad_url in [
+            "",
+            "javascript:alert(1)",
+            "data:image/svg+xml;base64,AAAA",
+            "ftp://example.com/a.png",
+            "https://example.com/a b.png",
+            "https://example.com/\u{202E}art.png",
+            "https://example.com/\nart.png",
+        ] {
+            assert_eq!(sanitize_bounded_url(bad_url, 128), None, "url={bad_url:?}");
+        }
+        assert_eq!(sanitize_bounded_url("https://example.com/long", 12), None);
+
+        assert_eq!(clamp_percent_u8(0), 0);
+        assert_eq!(clamp_percent_u8(73), 73);
+        assert_eq!(clamp_percent_u8(100), 100);
+        assert_eq!(clamp_percent_u8(101), 100);
+        assert_eq!(clamp_percent_u8(u8::MAX), 100);
+    }
+
+    #[test]
+    fn wifi_bluez_and_mpris_validators_and_track_sanitizer() {
+        use std::collections::HashMap;
+        use zbus::{OwnedVariant, Variant};
+
+        assert_eq!(sanitize_wifi_ssid("Home\t\u{202E}WiFi\x1B!".as_bytes()), "Home WiFi!");
+        assert!(is_valid_wifi_ssid("HomeWiFi"));
+        assert!(!is_valid_wifi_ssid(""));
+        assert!(!is_valid_wifi_ssid("bad\u{202E}ssid"));
+        assert!(!is_valid_wifi_ssid("bad\0ssid"));
+        assert!(!is_valid_wifi_ssid(&"x".repeat(33)));
+
+        assert!(is_valid_bluez_path("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF"));
+        assert!(!is_valid_bluez_path("/org/freedesktop/NetworkManager"));
+        assert!(!is_valid_bluez_path("/org/bluez/hci0/\u{202E}dev"));
+        assert!(!is_valid_bluez_path("/org/bluez/hci0/bad\npath"));
+        assert!(!is_valid_bluez_path(&format!("/org/bluez/{}", "a".repeat(260))));
+
+        assert!(is_valid_mpris_bus_name("org.mpris.MediaPlayer2.spotify"));
+        assert!(!is_valid_mpris_bus_name("org.freedesktop.DBus"));
+        assert!(!is_valid_mpris_bus_name("org.mpris.MediaPlayer2.mpvpaper"));
+        assert!(!is_valid_mpris_bus_name("org.mpris.MediaPlayer2.bad\u{2066}name"));
+
+        let mut meta: HashMap<String, OwnedVariant> = HashMap::new();
+        meta.insert(
+            "xesam:title".into(),
+            Variant::from("Track\t\u{202E}One\x07").try_to_owned().unwrap(),
+        );
+        meta.insert(
+            "xesam:artist".into(),
+            Variant::from((0..20).map(|i| format!("A{i}")).collect::<Vec<_>>())
+                .try_to_owned()
+                .unwrap(),
+        );
+        meta.insert(
+            "mpris:artUrl".into(),
+            Variant::from("javascript:alert(1)").try_to_owned().unwrap(),
+        );
+        meta.insert("mpris:length".into(), Variant::from(-500_i64).try_to_owned().unwrap());
+
+        let track = build_sanitized_mpris_track(
+            "org.mpris.MediaPlayer2.spotify".into(),
+            "Spotify".into(),
+            "Playing",
+            -999,
+            &meta,
+        );
+        assert_eq!(track.title, "Track One");
+        assert_eq!(track.artist.split(", ").count(), 16);
+        assert_eq!(track.art_url, None);
+        assert_eq!(track.position_us, 0);
+        assert_eq!(track.length_us, None);
+    }
+
+    #[tokio::test]
+    async fn dbus_timeout_wrapper_returns_ok_and_rejects_stalled_future() {
+        use std::time::Duration;
+        use super::{DbusServiceError, with_dbus_timeout};
+
+        let ok = with_dbus_timeout(Duration::from_millis(200), "fast op", async { Ok(7_u32) })
+            .await
+            .expect("fast op succeeds");
+        assert_eq!(ok, 7);
+
+        let err = with_dbus_timeout(Duration::from_millis(20), "hung daemon", async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok(())
+        })
+        .await
+        .expect_err("stalled future must time out");
+        assert!(matches!(err, DbusServiceError::Rejected(msg) if msg.contains("timed out")));
+    }

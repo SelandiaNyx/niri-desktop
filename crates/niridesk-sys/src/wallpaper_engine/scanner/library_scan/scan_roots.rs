@@ -28,6 +28,8 @@ use crate::wallpaper_engine::state::WallpaperStateFile;
 
 /// Maximum recursive directory depth beneath a configured scan root.
 pub(super) const MAX_SCAN_DEPTH: usize = 3;
+/// Hard ceiling on raw entries collected from any single directory before sorting.
+const MAX_DIR_ENTRIES_PER_DIR: usize = 16_384;
 
 /// Scan the strictly fixed local wallpaper directory (`~/Pictures/Wallpapers`, deduplicated by
 /// SHA-256 content hash) AND all Steam Workshop `431960` libraries.
@@ -202,7 +204,7 @@ pub(in crate::wallpaper_engine::scanner) fn scan_dir_recursive(
     }
 
     let project_json = resolved.join("project.json");
-    if project_json.is_file() {
+    if fs::symlink_metadata(&project_json).is_ok_and(|m| m.is_file()) {
         if let Some(item) = parse_workshop_project_dir(&resolved, &project_json, state) {
             out.insert(item.canonical_key.clone(), item);
         }
@@ -212,7 +214,7 @@ pub(in crate::wallpaper_engine::scanner) fn scan_dir_recursive(
     let Ok(entries) = fs::read_dir(&resolved) else {
         return;
     };
-    let mut children: Vec<_> = entries.flatten().collect();
+    let mut children: Vec<_> = entries.flatten().take(MAX_DIR_ENTRIES_PER_DIR).collect();
     children.sort_by_key(|e| e.file_name());
 
     for entry in children {

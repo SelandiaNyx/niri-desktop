@@ -177,12 +177,19 @@ pub fn parse_proc_pid_io(raw: &str) -> ProcessIoCounters {
     out
 }
 
+fn is_ascii_hex_str(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Decode a Linux `/proc/net/{tcp,tcp6,udp,udp6}` socket hex `ADDR:PORT` token.
 pub fn decode_proc_net_endpoint(raw: &str, is_v6: bool) -> Option<String> {
     let (addr_hex, port_hex) = raw.trim().split_once(':')?;
+    if port_hex.len() > 4 || !is_ascii_hex_str(port_hex) || !is_ascii_hex_str(addr_hex) {
+        return None;
+    }
     let port = u16::from_str_radix(port_hex, 16).ok()?;
     if is_v6 {
-        if addr_hex.len() != 32 || !addr_hex.is_ascii() {
+        if addr_hex.len() != 32 {
             return None;
         }
         let mut bytes = [0_u8; 16];
@@ -204,7 +211,12 @@ pub fn decode_proc_net_endpoint(raw: &str, is_v6: bool) -> Option<String> {
 }
 
 fn decode_socket_state(hex_code: &str, proto: SocketProtocol) -> SocketState {
-    let code = u8::from_str_radix(hex_code.trim(), 16).unwrap_or(0);
+    let trimmed = hex_code.trim();
+    let code = if trimmed.len() <= 2 && is_ascii_hex_str(trimmed) {
+        u8::from_str_radix(trimmed, 16).unwrap_or(0)
+    } else {
+        0
+    };
     match code {
         0x01 => SocketState::Established,
         0x02 => SocketState::SynSent,
@@ -227,6 +239,9 @@ fn decode_socket_state(hex_code: &str, proto: SocketProtocol) -> SocketState {
     }
 }
 
+/// Hard row cap when parsing a single `/proc/net/*` table directly or from disk.
+const MAX_PROC_NET_SOCKET_ROWS: usize = 16_384;
+
 /// Parse one `/proc/net/{tcp,tcp6,udp,udp6}` table into socket entries keyed by `inode`.
 pub fn parse_proc_net_sockets_into(
     raw: &str,
@@ -234,12 +249,12 @@ pub fn parse_proc_net_sockets_into(
     out: &mut HashMap<u64, ProcNetSocketEntry>,
 ) {
     let is_v6 = matches!(protocol, SocketProtocol::Tcp6 | SocketProtocol::Udp6);
-    for line in raw.lines() {
+    for line in raw.lines().take(MAX_PROC_NET_SOCKET_ROWS) {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with("sl ") || !trimmed.contains(':') {
             continue;
         }
-        let cols: Vec<&str> = trimmed.split_whitespace().collect();
+        let cols: Vec<&str> = trimmed.split_whitespace().take(10).collect();
         if cols.len() < 10 {
             continue;
         }
@@ -298,6 +313,8 @@ pub fn categorize_fd_target(target: &str) -> (FdCategory, Option<u64>) {
     let t = target.trim();
     if let Some(rest) = t.strip_prefix("socket:[")
         && let Some(num) = rest.strip_suffix(']')
+        && !num.is_empty()
+        && num.bytes().all(|b| b.is_ascii_digit())
         && let Ok(inode) = num.parse::<u64>()
     {
         return (FdCategory::Socket, Some(inode));

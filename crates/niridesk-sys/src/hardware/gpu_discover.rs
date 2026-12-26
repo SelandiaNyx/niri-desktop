@@ -7,7 +7,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::types::{GpuDeviceInfo, GpuKind, read_trimmed_sysfs, read_u64_sysfs};
+use super::types::{
+    GpuDeviceInfo, GpuKind, read_trimmed_sysfs, read_u64_sysfs, sanitize_display_name,
+};
 
 /// Auto-discover PCI DRM GPUs (`xe`, `i915`, `amdgpu`, `nouveau`), ordering connected discrete GPUs first.
 pub fn discover_gpus() -> Vec<GpuDeviceInfo> {
@@ -39,20 +41,26 @@ pub fn discover_gpus() -> Vec<GpuDeviceInfo> {
         }
         let pci_bdf = fs::read_link(&sysfs_device_path)
             .ok()
-            .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+            .and_then(|p| {
+                p.file_name()
+                    .map(|s| sanitize_display_name(&s.to_string_lossy()))
+            })
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| card_name.clone());
         let driver = fs::read_link(sysfs_device_path.join("driver"))
             .ok()
-            .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+            .and_then(|p| {
+                p.file_name()
+                    .map(|s| sanitize_display_name(&s.to_string_lossy()))
+            })
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "drm".into());
         let vendor_id = read_trimmed_sysfs(&sysfs_device_path.join("vendor"))
-            .unwrap_or_default()
-            .trim_start_matches("0x")
-            .to_ascii_lowercase();
+            .map(|v| sanitize_display_name(&normalize_pci_hex(&v)))
+            .unwrap_or_default();
         let device_id = read_trimmed_sysfs(&sysfs_device_path.join("device"))
-            .unwrap_or_default()
-            .trim_start_matches("0x")
-            .to_ascii_lowercase();
+            .map(|v| sanitize_display_name(&normalize_pci_hex(&v)))
+            .unwrap_or_default();
 
         let render_node = find_render_node(&sysfs_device_path);
         let has_connected_display = connector_connected
@@ -326,7 +334,10 @@ pub fn is_discrete_gpu(gpu: &GpuDeviceInfo) -> bool {
 }
 
 pub(super) fn identify_gpu_model(vendor: &str, device: &str, driver: &str) -> String {
-    match (vendor, device) {
+    let vendor = sanitize_display_name(vendor);
+    let device = sanitize_display_name(device);
+    let driver = sanitize_display_name(driver);
+    match (vendor.as_str(), device.as_str()) {
         ("8086", "e20b") => "Intel Arc B580".into(),
         ("8086", "e20c") => "Intel Arc B570".into(),
         ("8086", "56a0") => "Intel Arc A770".into(),
@@ -344,7 +355,10 @@ fn find_render_node(sysfs_device_path: &Path) -> Option<PathBuf> {
     let drm_dir = sysfs_device_path.join("drm");
     for entry in fs::read_dir(drm_dir).ok()?.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with("renderD") {
+        if let Some(rest) = name.strip_prefix("renderD")
+            && !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+        {
             let dev_node = PathBuf::from("/dev/dri").join(name);
             if dev_node.exists() {
                 return Some(dev_node);

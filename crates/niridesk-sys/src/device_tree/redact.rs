@@ -374,5 +374,6 @@ pub fn sanitize_diagnostic_text(
     let step3 = redact_serial_patterns(&step2);
     let step4 = redact_mac_addresses(&step3);
     let step5 = redact_ipv4_addresses(&step4);
-    redact_ipv6_addresses(&step5)
+    let step6 = redact_ipv6_addresses(&step5);
+    super::sanitize_hw::strip_bidi_and_non_layout_controls(&step6)
 }

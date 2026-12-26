@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use zbus::{OwnedObjectPath, OwnedVariant, Variant};
 
+use super::super::{is_bidi_or_format_char, sanitize_display_text};
 use crate::system_ops::SystemOpsError;
 
 pub(super) const NM_BUS: &str = "org.freedesktop.NetworkManager";
@@ -21,6 +22,14 @@ pub(super) const NM_IP6_IFACE: &str = "org.freedesktop.NetworkManager.IP6Config"
 
 pub(super) const NM_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 pub(super) const NM_MUTATE_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub(super) const MAX_NM_DEVICES: usize = 64;
+pub(super) const MAX_NM_ACTIVE_CONNECTIONS: usize = 64;
+pub(super) const MAX_NM_SAVED_CONNECTIONS: usize = 256;
+pub(super) const MAX_NM_ADDR_ENTRIES: usize = 64;
+pub(super) const MAX_NM_DNS_SERVERS: usize = 32;
+pub(super) const MAX_NM_FIELD_CHARS: usize = 64;
+pub(super) const MAX_NM_CONN_NAME_CHARS: usize = 128;
 
 pub(super) type NmSettingsMap = HashMap<String, HashMap<String, OwnedVariant>>;
 
@@ -120,7 +129,9 @@ pub(super) fn validate_nm_connection_name_dbus(name: &str) -> Result<&str, Syste
         || trimmed.is_empty()
         || name.len() > 256
         || name.contains('\0')
-        || name.chars().any(char::is_control)
+        || name
+            .chars()
+            .any(|c| c.is_control() || is_bidi_or_format_char(c))
     {
         return Err(SystemOpsError::Validation(format!(
             "invalid NetworkManager connection name: {name:?}"
@@ -141,10 +152,13 @@ pub(super) fn is_uuid_or_path_active(
 
 pub(super) fn extract_address_data(list: Vec<HashMap<String, OwnedVariant>>) -> Vec<String> {
     list.into_iter()
+        .take(MAX_NM_ADDR_ENTRIES)
         .filter_map(|entry| {
             let addr = entry
                 .get("address")
-                .and_then(|v| String::try_from(v.clone()).ok())?;
+                .and_then(|v| String::try_from(v.clone()).ok())
+                .map(|s| sanitize_display_text(&s, MAX_NM_FIELD_CHARS))
+                .filter(|s| !s.is_empty())?;
             let prefix = entry.get("prefix").and_then(|v| u32::try_from(v.clone()).ok());
             Some(match prefix {
                 Some(p) => format!("{addr}/{p}"),
@@ -156,10 +170,13 @@ pub(super) fn extract_address_data(list: Vec<HashMap<String, OwnedVariant>>) -> 
 
 pub(super) fn extract_nameserver_data(list: Vec<HashMap<String, OwnedVariant>>) -> Vec<String> {
     list.into_iter()
+        .take(MAX_NM_DNS_SERVERS)
         .filter_map(|entry| {
             entry
                 .get("address")
                 .and_then(|v| String::try_from(v.clone()).ok())
+                .map(|s| sanitize_display_text(&s, MAX_NM_FIELD_CHARS))
+                .filter(|s| !s.is_empty())
         })
         .collect()
 }

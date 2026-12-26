@@ -5,13 +5,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use super::backlight::detect_drm_ddc_bus;
 use super::ddcci::{
-    DdcBusGuardState, encode_vcp_get_request, encode_vcp_set_request,
-    enumerate_i2c_bus_numbers_in, has_any_i2c_dev_in, parse_vcp_get_reply, scale_percent_to_vcp,
+    DdcBusGuardState, ddc_get_brightness_vcp10, ddc_set_brightness_vcp10, encode_vcp_get_request,
+    encode_vcp_set_request, enumerate_i2c_bus_numbers_in, has_any_i2c_dev_in, parse_vcp_get_reply,
+    scale_percent_to_vcp,
 };
 use super::{
     BrightnessBackend, BrightnessController, VCP_FEATURE_LUMINANCE, detect_brightness_backend,
-    read_hardware_brightness_blocking,
+    read_hardware_brightness_blocking, write_hardware_brightness_blocking,
 };
 
 fn make_temp_dir(prefix: &str) -> PathBuf {
@@ -129,6 +131,8 @@ fn dynamic_i2c_dev_scan_detects_and_sorts_high_numbered_gpu_buses() {
     let tmp = make_temp_dir("niridesk-i2c-scan");
     assert!(!has_any_i2c_dev_in(&tmp));
     fs::write(tmp.join("i2c-bad"), "").unwrap();
+    fs::write(tmp.join("i2c--1"), "").unwrap();
+    fs::write(tmp.join("i2c-+3"), "").unwrap();
     assert!(!has_any_i2c_dev_in(&tmp));
     fs::write(tmp.join("i2c-29"), "").unwrap();
     fs::write(tmp.join("i2c-3"), "").unwrap();
@@ -224,4 +228,79 @@ fn unavailable_controller_and_concurrent_bursts_work_safely() {
         drop(ctrl);
         let _ = fs::remove_dir_all(&tmp);
     });
+}
+
+#[test]
+fn sysfs_backlight_rejects_zero_max_and_avoids_u64_overflow() {
+    let tmp = make_temp_dir("niridesk-backlight-bounds");
+    fs::write(tmp.join("brightness"), "0\n").unwrap();
+
+    let zero_backend = BrightnessBackend::SysfsBacklight {
+        device_name: "zero_bl".into(),
+        sysfs_dir: tmp.clone(),
+        max_raw: 0,
+    };
+    assert!(read_hardware_brightness_blocking(&zero_backend).is_err());
+    assert!(write_hardware_brightness_blocking(&zero_backend, 50).is_err());
+    assert_eq!(
+        fs::read_to_string(tmp.join("brightness")).unwrap().trim(),
+        "0"
+    );
+
+    let huge_backend = BrightnessBackend::SysfsBacklight {
+        device_name: "huge_bl".into(),
+        sysfs_dir: tmp.clone(),
+        max_raw: u64::MAX,
+    };
+    write_hardware_brightness_blocking(&huge_backend, 50).unwrap();
+    assert_eq!(
+        fs::read_to_string(tmp.join("brightness")).unwrap().trim(),
+        "9223372036854775808"
+    );
+    assert_eq!(read_hardware_brightness_blocking(&huge_backend).unwrap(), 50);
+
+    fs::write(tmp.join("brightness"), "not-a-number\n").unwrap();
+    assert!(read_hardware_brightness_blocking(&huge_backend).is_err());
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn write_hardware_brightness_rejects_symlink_target() {
+    let tmp = make_temp_dir("niridesk-backlight-symlink");
+    let real = tmp.join("real_brightness");
+    fs::write(&real, "500\n").unwrap();
+    std::os::unix::fs::symlink(&real, tmp.join("brightness")).unwrap();
+
+    let backend = BrightnessBackend::SysfsBacklight {
+        device_name: "sym_bl".into(),
+        sysfs_dir: tmp.clone(),
+        max_raw: 1000,
+    };
+    assert!(write_hardware_brightness_blocking(&backend, 10).is_err());
+    assert_eq!(fs::read_to_string(&real).unwrap().trim(), "500");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn ddcci_and_drm_bus_validation_reject_invalid_bus_numbers() {
+    assert!(ddc_get_brightness_vcp10(Some(-1)).is_err());
+    assert!(ddc_set_brightness_vcp10(Some(-1), 50).is_err());
+
+    let tmp = make_temp_dir("niridesk-drm-ddc-validate");
+    let conn_dir = tmp.join("card0-DP-1");
+    fs::create_dir_all(&conn_dir).unwrap();
+    fs::write(conn_dir.join("status"), "connected\n").unwrap();
+
+    let ddc_link = conn_dir.join("ddc");
+    std::os::unix::fs::symlink("i2c--1", &ddc_link).unwrap();
+    assert!(detect_drm_ddc_bus(&tmp).is_none());
+
+    fs::remove_file(&ddc_link).unwrap();
+    std::os::unix::fs::symlink("i2c-+3", &ddc_link).unwrap();
+    assert!(detect_drm_ddc_bus(&tmp).is_none());
+
+    fs::remove_file(&ddc_link).unwrap();
+    std::os::unix::fs::symlink("i2c-7", &ddc_link).unwrap();
+    assert_eq!(detect_drm_ddc_bus(&tmp), Some(("DP-1".to_string(), 7)));
+    let _ = fs::remove_dir_all(&tmp);
 }

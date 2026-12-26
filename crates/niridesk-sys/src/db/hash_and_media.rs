@@ -3,7 +3,7 @@
 //!
 //! Zero SQLite or filesystem side effects; zero external crypto dependencies.
 
-use super::MAX_TEXT_PREVIEW_CHARS;
+use super::{MAX_TEXT_PREVIEW_CHARS, is_bidi_or_invisible};
 
 /// Streaming FIPS 180-4 SHA-256 hasher so large files can be fingerprinted with a fixed stack buffer.
 pub struct Sha256Hasher {
@@ -281,15 +281,33 @@ pub(super) fn extract_text_preview(mime_type: &str, payload: &[u8]) -> Option<St
     if trimmed.is_empty() {
         return Some(String::new());
     }
-    let preview: String = trimmed.chars().take(MAX_TEXT_PREVIEW_CHARS).collect();
+    let bytes = trimmed.as_bytes();
+    let stripped_lead = trimmed.trim_start_matches(is_bidi_or_invisible);
+    let sb = stripped_lead.as_bytes();
+    let looks_like_http = (sb.len() >= 7 && sb[..7].eq_ignore_ascii_case(b"http://"))
+        || (sb.len() >= 8 && sb[..8].eq_ignore_ascii_case(b"https://"));
+    // Keep raw `payload` untouched; strip canonical 17-char Bidi/invisible chars from display
+    // previews, and mark URL-like entries with U+FFFD if poisoned so `is_link()` rejects them.
+    let mut preview = String::with_capacity(bytes.len().min(MAX_TEXT_PREVIEW_CHARS * 4));
+    for ch in trimmed.chars().take(MAX_TEXT_PREVIEW_CHARS) {
+        if is_bidi_or_invisible(ch) {
+            if looks_like_http {
+                preview.push('\u{FFFD}');
+            }
+        } else if ch.is_control() && looks_like_http {
+            preview.push('\u{FFFD}');
+        } else {
+            preview.push(ch);
+        }
+    }
     Some(preview)
 }
 
 /// Strict pure-Rust validator accepting ONLY single-line `http://` or `https://` URLs.
 ///
 /// Rejects dangerous schemes (`file://`, `javascript:`, `data:`, `vbscript:`, `ftp://`,
-/// `mailto:`, etc.), embedded whitespace or control characters, backslashes right after
-/// the scheme, and empty hosts.
+/// `mailto:`, etc.), embedded whitespace, control, canonical 17-char Bidi/invisible or
+/// replacement (`U+FFFD`) characters, backslashes right after the scheme, and empty hosts.
 pub fn extract_safe_http_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 2048 {
@@ -297,7 +315,7 @@ pub fn extract_safe_http_url(raw: &str) -> Option<String> {
     }
     if trimmed
         .chars()
-        .any(|c| c.is_whitespace() || c.is_control())
+        .any(|c| c.is_whitespace() || c.is_control() || is_bidi_or_invisible(c) || c == '\u{FFFD}')
     {
         return None;
     }

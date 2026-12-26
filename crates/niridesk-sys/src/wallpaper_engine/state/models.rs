@@ -36,12 +36,21 @@ fn default_volume_100() -> u8 {
     100
 }
 
+const MAX_RECENT_HISTORY_ENTRIES: usize = 256;
+
 impl Default for WallpaperAudioConfig {
     fn default() -> Self {
         Self {
             muted: false,
             volume: 100,
         }
+    }
+}
+
+impl WallpaperAudioConfig {
+    /// Return audio volume clamped to `0..=100` so hand-edited JSON cannot send out-of-range gain.
+    pub const fn clamped_volume(&self) -> u8 {
+        if self.volume > 100 { 100 } else { self.volume }
     }
 }
 
@@ -109,15 +118,16 @@ impl WallpaperPlaylistConfig {
 
     /// Record `canonical_key` in the bounded `recent_history` ring (deduplicating consecutive hits).
     pub fn push_recent_history(&mut self, canonical_key: &str, max_entries: usize) {
+        let cap = max_entries.min(MAX_RECENT_HISTORY_ENTRIES);
         let trimmed = canonical_key.trim();
-        if trimmed.is_empty() || max_entries == 0 {
+        if trimmed.is_empty() || trimmed.contains('\0') || cap == 0 {
             return;
         }
         if self.recent_history.last().map(String::as_str) != Some(trimmed) {
             self.recent_history.push(trimmed.to_string());
         }
-        if self.recent_history.len() > max_entries {
-            let drain = self.recent_history.len() - max_entries;
+        if self.recent_history.len() > cap {
+            let drain = self.recent_history.len() - cap;
             self.recent_history.drain(0..drain);
         }
     }
@@ -162,6 +172,16 @@ fn default_hwdec_auto() -> String {
 }
 
 impl WallpaperEnginePrefs {
+    /// Return sanitized playback speed (`0.25..=4.0`), falling back to `1.0` for non-finite or
+    /// non-positive values.
+    pub fn clamped_speed(&self) -> f64 {
+        if self.speed.is_finite() && self.speed > 0.0 {
+            self.speed.clamp(0.25, 4.0)
+        } else {
+            default_speed_1()
+        }
+    }
+
     /// Return sanitized `wlr-layer-shell` target layer (`"bottom"` preserves Wayland `wl_pointer`
     /// input for X-Ray & parallax interaction; `"background"` pairs with Niri's `place-within-backdrop`).
     pub fn sanitized_layer(&self) -> &'static str {
@@ -256,10 +276,9 @@ impl WallpaperOutputOverride {
             .as_ref()
             .is_some_and(|s| !s.path.trim().is_empty());
         let has_fit = self.parsed_fit_mode().is_some();
-        !has_sel
-            && !has_fit
-            && self.align_x.is_none()
-            && self.align_y.is_none()
-            && self.zoom.is_none()
+        let has_align_x = self.align_x.is_some_and(f64::is_finite);
+        let has_align_y = self.align_y.is_some_and(f64::is_finite);
+        let has_zoom = self.zoom.is_some_and(|z| z.is_finite() && z > 0.0);
+        !has_sel && !has_fit && !has_align_x && !has_align_y && !has_zoom
     }
 }

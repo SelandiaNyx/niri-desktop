@@ -6,11 +6,39 @@
 //! - **Explicitly does NOT own**: `project.json` schema parsing (`../../scene_props.rs`) or state
 //!   file I/O (`persistence.rs`).
 
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path, PathBuf};
 
 use serde_json::{Map, Value};
 
 use super::WallpaperStateFile;
+
+const MAX_EMBEDDED_WORKSHOP_ROOTS: usize = 32;
+const MAX_EMBEDDED_ROOT_BYTES: usize = 4096;
+
+fn is_safe_embedded_root(path: &Path) -> bool {
+    let raw = path.as_os_str().as_bytes();
+    if raw.is_empty()
+        || raw.len() > MAX_EMBEDDED_ROOT_BYTES
+        || !path.is_absolute()
+        || raw.iter().any(|&b| b < 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    !path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+}
+
+fn push_safe_embedded_root(roots: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, root: PathBuf) {
+    if roots.len() < MAX_EMBEDDED_WORKSHOP_ROOTS
+        && is_safe_embedded_root(&root)
+        && seen.insert(root.clone())
+    {
+        roots.push(root);
+    }
+}
 
 impl WallpaperStateFile {
     /// Return sorted `(property_key, string_value)` overrides stored under
@@ -66,7 +94,12 @@ impl WallpaperStateFile {
     pub fn set_scene_property(&mut self, canonical_key: &str, prop_key: &str, value: &str) {
         let key = canonical_key.trim().trim_end_matches('/');
         let pkey = prop_key.trim();
-        if key.is_empty() || pkey.is_empty() || pkey.contains('=') || pkey.contains('\0') {
+        if key.is_empty()
+            || pkey.is_empty()
+            || pkey.contains('=')
+            || pkey.contains('\0')
+            || value.contains('\0')
+        {
             return;
         }
         let root = self
@@ -108,26 +141,41 @@ impl WallpaperStateFile {
         root_map.len() != before
     }
 
-    /// Extract Workshop `431960` root hints embedded in `assets`, `scene_properties`, or `wallpaper_properties`.
+    /// Extract bounded, validated Workshop `431960` root hints embedded in `assets`,
+    /// `scene_properties`, or `wallpaper_properties`.
     pub fn embedded_workshop_roots(&self) -> Vec<PathBuf> {
         let mut roots = Vec::new();
+        let mut seen = HashSet::new();
+
         if let Some(ref assets) = self.assets
             && let Some(idx) = assets.find("/steamapps/")
         {
             let base = PathBuf::from(&assets[..idx]);
-            roots.push(base.join("steamapps/workshop/content/431960"));
-            roots.push(base.join("steamapps/common/wallpaper_engine/projects/myprojects"));
+            push_safe_embedded_root(
+                &mut roots,
+                &mut seen,
+                base.join("steamapps/workshop/content/431960"),
+            );
+            push_safe_embedded_root(
+                &mut roots,
+                &mut seen,
+                base.join("steamapps/common/wallpaper_engine/projects/myprojects"),
+            );
         }
 
         for map_key in ["scene_properties", "wallpaper_properties"] {
+            if roots.len() >= MAX_EMBEDDED_WORKSHOP_ROOTS {
+                break;
+            }
             if let Some(obj) = self.extra.get(map_key).and_then(Value::as_object) {
                 for item_path in obj.keys() {
+                    if roots.len() >= MAX_EMBEDDED_WORKSHOP_ROOTS {
+                        break;
+                    }
                     if let Some(idx) = item_path.find("/workshop/content/431960") {
                         let root =
                             PathBuf::from(&item_path[..idx + "/workshop/content/431960".len()]);
-                        if !roots.contains(&root) {
-                            roots.push(root);
-                        }
+                        push_safe_embedded_root(&mut roots, &mut seen, root);
                     }
                 }
             }

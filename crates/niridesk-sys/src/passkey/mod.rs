@@ -109,3 +109,64 @@ pub enum PasskeyError {
     #[error("passkey validation error: {0}")]
     Validation(String),
 }
+
+/// Return `true` for the canonical 17 Unicode Bidi control/isolate marks and invisible format chars
+/// (`U+061C`, `U+200B..=U+200F`, `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`, `U+FEFF`).
+pub(crate) fn is_bidi_or_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Return `true` if `s` contains any control char (C0/C1/DEL) or canonical 17 Bidi/format char.
+pub(crate) fn has_control_or_bidi(s: &str) -> bool {
+    s.chars()
+        .any(|ch| ch.is_control() || is_bidi_or_format_char(ch))
+}
+
+/// Sanitize a single-line display label (RP name, username, device name, SSH comment).
+///
+/// Strips the canonical 17 Bidi/invisible format chars, collapses whitespace before `is_control()`
+/// so `\t`/`\n`/`\r` never glue adjacent tokens together, drops remaining control chars, and
+/// caps the output at `max_chars`.
+pub(crate) fn sanitize_label_text(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
+    let mut prev_ws = true;
+    let mut count = 0_usize;
+    for ch in raw.chars() {
+        if is_bidi_or_format_char(ch) {
+            continue;
+        }
+        // Check whitespace BEFORE `is_control()` so `\t`/`\n`/`\r`/`\x0B`/`\x0C` become spaces.
+        if ch.is_whitespace() {
+            if !prev_ws && count < max_chars {
+                out.push(' ');
+                count += 1;
+                prev_ws = true;
+            }
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        if count >= max_chars {
+            break;
+        }
+        out.push(ch);
+        count += 1;
+        prev_ws = false;
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}

@@ -16,9 +16,10 @@ use thiserror::Error;
 use crate::db::{AiConversationRow, StateStore, StoreError, state_root_dir};
 
 use super::LEGACY_AI_MIGRATION_KEY;
-use super::security::{
-    is_valid_env_var_name, validate_and_classify_endpoint, validate_ascii_header_token,
+use super::sanitize::{
+    is_valid_env_var_name, sanitize_single_line_text, validate_ascii_header_token,
 };
+use super::security::validate_and_classify_endpoint;
 use super::session_store::current_unix_ms;
 
 #[derive(Debug, Error)]
@@ -182,9 +183,10 @@ impl AiConnectionSettings {
             return Ok(None);
         }
         if !is_valid_env_var_name(env_name) {
-            return Err(AiError::InvalidConfig(format!(
-                "invalid API key environment variable identifier: {env_name}"
-            )));
+            // Do not echo the raw value in case a secret or Bidi text was pasted into `api_key_env`.
+            return Err(AiError::InvalidConfig(
+                "invalid API key environment variable identifier".into(),
+            ));
         }
         match env::var(env_name) {
             Ok(val) if !val.trim().is_empty() => {
@@ -243,13 +245,10 @@ impl AiProfile {
             }
             _ => {
                 if let Some((en, zh)) = self.name.split_once(" / ") {
-                    if is_zh {
-                        zh.trim().to_string()
-                    } else {
-                        en.trim().to_string()
-                    }
+                    let chosen = if is_zh { zh } else { en };
+                    sanitize_single_line_text(chosen, 120)
                 } else {
-                    self.name.clone()
+                    sanitize_single_line_text(&self.name, 120)
                 }
             }
         }
@@ -406,11 +405,16 @@ pub fn load_and_migrate_ai_workspace(
     let now_ms = current_unix_ms();
     let mut imported = 0_usize;
     for conv in &cfg.conversations {
+        let clean_title = sanitize_single_line_text(&conv.title, 120);
         store.upsert_ai_conversation(&AiConversationRow {
-            id: conv.id.clone(),
-            profile_id: conv.profile_id.clone(),
-            title: conv.title.clone(),
-            model: conv.settings.model.clone(),
+            id: sanitize_single_line_text(&conv.id, 128),
+            profile_id: sanitize_single_line_text(&conv.profile_id, 64),
+            title: if clean_title.is_empty() {
+                "New Chat".to_string()
+            } else {
+                clean_title
+            },
+            model: sanitize_single_line_text(&conv.settings.model, 256),
             system_prompt: conv.settings.system_prompt.clone(),
             created_at_ms: now_ms,
             updated_at_ms: now_ms,

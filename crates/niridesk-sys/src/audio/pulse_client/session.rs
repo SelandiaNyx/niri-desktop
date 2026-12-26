@@ -11,6 +11,7 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr;
 use std::time::{Duration, Instant};
 
+use super::sanitize::{MAX_AUDIO_DESC_CHARS, sanitize_audio_text};
 use crate::audio::AudioError;
 use crate::audio::pulse_ffi::*;
 
@@ -135,14 +136,19 @@ impl PulseSession {
             ));
         }
         // SAFETY: `ml` is valid and non-null; `api` borrows `ml`, and `name_c` is NUL-terminated.
-        // If `pa_context_new` fails, `ml` has not been started yet so we free it directly.
+        // If `api` is null or `pa_context_new` fails, `ml` has not been started yet so we free it directly.
         let ctx = unsafe {
             let api = pa_threaded_mainloop_get_api(ml);
-            let ctx = pa_context_new(api, name_c.as_ptr());
-            if ctx.is_null() {
+            if api.is_null() {
                 pa_threaded_mainloop_free(ml);
+                ptr::null_mut()
+            } else {
+                let ctx = pa_context_new(api, name_c.as_ptr());
+                if ctx.is_null() {
+                    pa_threaded_mainloop_free(ml);
+                }
+                ctx
             }
-            ctx
         };
         if ctx.is_null() {
             return Err(AudioError::CommandFailed("pa_context_new failed".into()));
@@ -279,11 +285,8 @@ impl PulseSession {
                 if !info.is_null() {
                     let i = &*info;
                     let sname = cstr_to_string(i.server_name);
-                    st.server_name = if sname.is_empty() {
-                        "PipeWire".to_string()
-                    } else {
-                        sname
-                    };
+                    st.server_name = sanitize_audio_text(&sname, MAX_AUDIO_DESC_CHARS)
+                        .unwrap_or_else(|| "PipeWire".to_string());
                     st.default_sink = cstr_opt(i.default_sink_name);
                     st.default_source = cstr_opt(i.default_source_name);
                 }

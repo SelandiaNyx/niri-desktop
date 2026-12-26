@@ -10,11 +10,14 @@ use tokio::time::timeout;
 use zbus::{Connection, OwnedObjectPath, OwnedVariant, Proxy};
 
 use super::types::{
-    DBUS_PROBE_TIMEOUT, DBUS_PROPS_IFACE, UPOWER_BUS_NAME, UPOWER_DEVICE_IFACE,
-    UPOWER_MANAGER_IFACE, UPOWER_MANAGER_PATH, WirelessBatteryDevice, WirelessBatterySource,
-    WirelessChargingState, WirelessDeviceKind, compose_vendor_model_name, extract_embedded_mac,
-    infer_device_kind_from_text,
+    DBUS_PROBE_TIMEOUT, DBUS_PROPS_IFACE, MAX_BATTERY_PATH_CHARS, UPOWER_BUS_NAME,
+    UPOWER_DEVICE_IFACE, UPOWER_MANAGER_IFACE, UPOWER_MANAGER_PATH, WirelessBatteryDevice,
+    WirelessBatterySource, WirelessChargingState, WirelessDeviceKind, compose_vendor_model_name,
+    extract_embedded_mac, infer_device_kind_from_text, sanitize_battery_text,
 };
+
+/// Upper bound on UPower D-Bus object paths inspected per refresh.
+const MAX_UPOWER_DEVICES: usize = 256;
 
 // ---------------------------------------------------------------------------
 
@@ -146,10 +149,11 @@ pub fn upower_properties_to_device(
     };
 
     let mac_address = extract_embedded_mac(serial).or_else(|| extract_embedded_mac(native_path));
-    let dev_path = if native_path.trim().is_empty() {
+    let clean_dev_path = sanitize_battery_text(native_path, MAX_BATTERY_PATH_CHARS);
+    let dev_path = if clean_dev_path.is_empty() {
         None
     } else {
-        Some(native_path.trim().to_string())
+        Some(clean_dev_path)
     };
 
     Some(WirelessBatteryDevice {
@@ -182,7 +186,7 @@ pub async fn probe_upower_peripheral_batteries() -> (bool, Vec<WirelessBatteryDe
         let paths: Vec<OwnedObjectPath> = mgr.call("EnumerateDevices", &()).await.ok()?;
 
         let mut devices = Vec::new();
-        for obj_path in paths {
+        for obj_path in paths.into_iter().take(MAX_UPOWER_DEVICES) {
             let path_str = obj_path.as_str();
             if path_str.ends_with("/DisplayDevice") {
                 continue;

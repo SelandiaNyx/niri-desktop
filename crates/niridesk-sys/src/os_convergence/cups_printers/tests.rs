@@ -314,3 +314,125 @@ async fn mock_unix_socket_probe_and_controls() {
 
     server.await.expect("mock server task");
 }
+
+#[test]
+fn ipp_codec_hardening_and_bidi_sanitization() {
+    assert!(parse_ipp_response(&[3, 0, 0, 0, 0, 0, 0, 1, 0x03]).is_err());
+    assert!(parse_ipp_response(&[2, 0, 0, 0, 0, 0, 0, 1, 0x00, 0x03]).is_err());
+
+    let mut oversized = start_ipp_response(0, 1);
+    oversized.resize(128 * 1024 + 1, 0x03);
+    assert!(parse_ipp_response(&oversized).is_err());
+
+    let mut too_many_groups = start_ipp_response(0, 1);
+    too_many_groups.resize(too_many_groups.len() + 513, TAG_PRINTER_ATTRS);
+    too_many_groups.push(0x03);
+    assert!(parse_ipp_response(&too_many_groups).is_err());
+
+    let mut long_name = start_ipp_response(0, 1);
+    long_name.push(TAG_PRINTER_ATTRS);
+    long_name.push(0x41);
+    long_name.extend_from_slice(&256_u16.to_be_bytes());
+    long_name.resize(long_name.len() + 256, b'a');
+    long_name.extend_from_slice(&0_u16.to_be_bytes());
+    long_name.push(0x03);
+    assert!(parse_ipp_response(&long_name).is_err());
+
+    // Oversized outbound attribute (> u16::MAX) is skipped instead of corrupting the frame.
+    let req = encode_ipp_request(
+        0x4002,
+        7,
+        &[
+            IppAttr {
+                tag: 0x41,
+                name: "too-big".into(),
+                value: vec![b'x'; 70_000],
+            },
+            IppAttr {
+                tag: 0x44,
+                name: "requested-attributes".into(),
+                value: b"all".to_vec(),
+            },
+        ],
+    );
+    let parsed_req = parse_ipp_response(&req).expect("frame stays valid after skipping oversize attr");
+    assert_eq!(
+        parsed_req.groups[0].1.get("requested-attributes"),
+        Some(&vec![b"all".to_vec()])
+    );
+    assert!(!parsed_req.groups[0].1.contains_key("too-big"));
+
+    // Canonical 17-char Bidi and control chars are stripped from extracted display fields.
+    let mut raw = start_ipp_response(0, 8);
+    raw.push(TAG_PRINTER_ATTRS);
+    push_attr(&mut raw, 0x42, "printer-name", b"Office");
+    push_attr(
+        &mut raw,
+        0x41,
+        "printer-info",
+        "\u{202E}Evil\t\nPrinter\x07\u{200B}\u{061C}".as_bytes(),
+    );
+    raw.push(TAG_JOB_ATTRS);
+    push_attr(&mut raw, 0x21, "job-id", &9_u32.to_be_bytes());
+    push_attr(
+        &mut raw,
+        0x45,
+        "job-printer-uri",
+        b"ipp://localhost/printers/Office",
+    );
+    push_attr(
+        &mut raw,
+        0x42,
+        "job-name",
+        "\u{FEFF}Doc\r\n\u{2066}Title\u{2060}".as_bytes(),
+    );
+    raw.push(0x03);
+    let resp = parse_ipp_response(&raw).expect("valid response");
+    let printers = extract_printers(&resp, "Office");
+    assert_eq!(printers[0].info, "Evil Printer");
+    let jobs = extract_jobs(&resp);
+    assert_eq!(jobs[0].title, "Doc Title");
+}
+
+#[tokio::test]
+async fn mock_unix_socket_rejects_http_error_oversize_and_zero_job_id() {
+    let guard = TempSockGuard::new("hardening");
+    assert!(matches!(
+        cups_cancel_job(&guard.sock, 0).await,
+        Err(SystemOpsError::Validation(_))
+    ));
+
+    let listener = UnixListener::bind(&guard.sock).expect("bind mock cups socket");
+    let server = tokio::spawn(async move {
+        let (mut s1, _) = listener.accept().await.expect("accept 403");
+        let _ = read_one_ipp_request(&mut s1).await;
+        let _ = s1
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        let _ = s1.shutdown().await;
+        drop(s1);
+
+        let (mut s2, _) = listener.accept().await.expect("accept oversize");
+        let _ = read_one_ipp_request(&mut s2).await;
+        let hdr = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/ipp\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            128 * 1024 + 64
+        );
+        let _ = s2.write_all(hdr.as_bytes()).await;
+        let _ = s2.write_all(&vec![0x03_u8; 128 * 1024 + 64]).await;
+        let _ = s2.shutdown().await;
+        drop(s2);
+    });
+
+    let err_403 = cups_set_default_printer(&guard.sock, "Studio")
+        .await
+        .expect_err("HTTP 403 should fail");
+    assert!(format!("{err_403}").contains("403"));
+
+    let err_big = cups_set_default_printer(&guard.sock, "Studio")
+        .await
+        .expect_err("oversize HTTP response should fail");
+    assert!(format!("{err_big}").contains("128 KiB"));
+
+    server.await.expect("mock hardening server");
+}

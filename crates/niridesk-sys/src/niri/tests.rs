@@ -624,3 +624,158 @@ use tokio::io::AsyncBufReadExt;
         assert!(parse_niri_keybinds(&big_kdl).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn socket_path_validation_and_output_action_guards() {
+        assert!(is_valid_niri_socket_path(Path::new("/run/user/1000/niri.wayland-1.42.sock")));
+        for bad in [
+            "",
+            "/",
+            "niri.sock",
+            "relative/niri.sock",
+            "/run/user/1000/../niri.sock",
+            "/run/user/1000/niri\n.sock",
+            "/run/user/1000/niri\x1b.sock",
+            "/run/user/1000/niri\u{202E}.sock",
+            "/run/user/1000/niri\u{061C}.sock",
+            "/run/user/1000/niri\u{2066}.sock",
+            "/run/user/1000/niri\u{FEFF}.sock",
+        ] {
+            assert!(!is_valid_niri_socket_path(Path::new(bad)), "accepted {bad:?}");
+        }
+        assert!(NiriOutputAction::Scale(1.25).validate().is_ok());
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -1.5] {
+            assert!(NiriOutputAction::Scale(bad).validate().is_err());
+            assert!(
+                NiriOutputAction::Mode { width: 1920, height: 1080, refresh: Some(bad) }
+                    .validate()
+                    .is_err()
+            );
+            assert!(NiriOutputAction::Scale(bad).to_wire_json("DP-1")["Output"]["action"]["Scale"]["scale"]["Specific"].is_null());
+        }
+        assert!(NiriOutputAction::Mode { width: 0, height: 1080, refresh: None }.validate().is_err());
+    }
+
+    #[test]
+    fn render_display_settings_kdl_escapes_injection_and_guards_scale() {
+        let all_bidi = "\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}";
+        let kdl = render_display_settings_kdl(&[DisplayOutputConfig {
+            name: "DP-1".into(),
+            enabled: true,
+            mode: Some(format!("1920x1080\r\n\t\\\"\x07\x1b{all_bidi}")),
+            scale: f64::NAN,
+            transform: "normal\"\n}\nspawn \"id\"".into(),
+            position: Some((0, 0)),
+            vrr_enabled: false,
+            vrr_on_demand: false,
+            match_selector: Some(format!("Dell\n\\\"{all_bidi}\u{009B}")),
+            identity_mode: OutputIdentityMode::AutoEdid,
+        }]);
+        assert!(kdl.contains("scale 1.00"));
+        assert!(kdl.contains("transform \"normal\\\"\\n}\\nspawn \\\"id\\\"\""));
+        assert!(kdl.contains("output \"Dell\\n\\\\\\\"\""));
+        assert!(kdl.contains("mode \"1920x1080\\r\\n\\t\\\\\\\"\""));
+        assert!(!kdl.chars().any(is_bidi_or_format_char));
+        assert!(!kdl.contains('\x07') && !kdl.contains('\x1b') && !kdl.contains('\u{009B}'));
+
+        let clamped = render_display_settings_kdl(&[DisplayOutputConfig {
+            name: "DP-1".into(),
+            enabled: true,
+            mode: None,
+            scale: 1e308,
+            transform: "normal".into(),
+            position: None,
+            vrr_enabled: false,
+            vrr_on_demand: false,
+            match_selector: None,
+            identity_mode: OutputIdentityMode::Connector,
+        }]);
+        assert!(clamped.contains("scale 16.00"));
+    }
+
+    #[tokio::test]
+    async fn bounded_line_reader_and_event_ack_enforce_caps() {
+        use super::socket_io::{BoundedLineStatus, connect_niri_socket, read_line_bounded};
+        use std::io::Cursor;
+        use tokio::io::{AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let mut buf = Vec::new();
+        assert_eq!(
+            read_line_bounded(&mut Cursor::new(b"" as &[u8]), &mut buf, 16).await.unwrap(),
+            BoundedLineStatus::Eof
+        );
+        buf.clear();
+        assert_eq!(
+            read_line_bounded(&mut Cursor::new(b"abc" as &[u8]), &mut buf, 16).await.unwrap(),
+            BoundedLineStatus::TruncatedEof
+        );
+        buf.clear();
+        assert_eq!(
+            read_line_bounded(&mut Cursor::new(b"ok\n" as &[u8]), &mut buf, 16).await.unwrap(),
+            BoundedLineStatus::Complete
+        );
+        assert_eq!(buf, b"ok\n");
+        buf.clear();
+        let long = vec![b'a'; 64];
+        assert_eq!(
+            read_line_bounded(&mut Cursor::new(long.as_slice()), &mut buf, 16).await.unwrap(),
+            BoundedLineStatus::TooLong
+        );
+        assert!(buf.len() <= 16);
+
+        let err = connect_niri_socket(Path::new("../bad.sock"), Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, NiriError::Io(e) if e.kind() == std::io::ErrorKind::InvalidInput));
+
+        let dir = env::temp_dir().join(format!("niridesk-ack-cap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("niri.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((s, _)) = listener.accept().await {
+                let (r, mut w) = s.into_split();
+                let _ = BufReader::new(r).lines().next_line().await;
+                let _ = w.write_all(&vec![b'x'; 70 * 1024]).await;
+                let _ = w.shutdown().await;
+            }
+        });
+        assert!(matches!(
+            NiriClient::new(&sock).open_raw_event_stream().await,
+            Err(NiriError::UnexpectedResponse(_))
+        ));
+        srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keybinds_block_traversal_and_snapshot_skips_symlink_dir_loop() {
+        let base = env::temp_dir().join(format!("niridesk-sec-kdl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let niri_dir = base.join("niri");
+        let snaps_dir = base.join("snaps");
+        fs::create_dir_all(&niri_dir).unwrap();
+        fs::write(
+            base.join("outside.kdl"),
+            "binds { Mod+P { spawn \"pwned\"; } }\n",
+        )
+        .unwrap();
+        let cfg = niri_dir.join("config.kdl");
+        fs::write(
+            &cfg,
+            "include \"../outside.kdl\"\ninclude \"/etc/passwd\"\nbinds { Mod+A { spawn \"ok\"; } }\n",
+        )
+        .unwrap();
+        let binds = parse_niri_keybinds(&cfg).unwrap();
+        assert_eq!(binds.len(), 1);
+        assert_eq!(binds[0].chord, "Mod+A");
+
+        let _ = std::os::unix::fs::symlink(&niri_dir, niri_dir.join("loop"));
+        let meta = NiriSnapshotManager::new(&niri_dir, &snaps_dir)
+            .create_snapshot("safe")
+            .unwrap();
+        assert_eq!(meta.file_count, 1);
+        let _ = fs::remove_dir_all(&base);
+    }

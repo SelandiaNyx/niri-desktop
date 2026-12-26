@@ -16,6 +16,16 @@ pub(crate) fn secure_zero_slice(buf: &mut [u8]) {
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Volatile-zero both initialized bytes and spare heap capacity of a `Vec<u8>`.
+pub(super) fn zero_vec_and_spare(buf: &mut Vec<u8>) {
+    secure_zero_slice(buf);
+    for slot in buf.spare_capacity_mut() {
+        // SAFETY: `slot` points to valid writable storage within `buf`'s owned heap allocation.
+        unsafe { ptr::write_volatile(slot.as_mut_ptr(), 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Owned secret byte buffer that volatile-zeroes its contents on drop (even if an async future is cancelled).
 pub(crate) struct ZeroizingBytes(Vec<u8>);
 
@@ -37,6 +47,6 @@ impl std::fmt::Debug for ZeroizingBytes {
 
 impl Drop for ZeroizingBytes {
     fn drop(&mut self) {
-        secure_zero_slice(&mut self.0);
+        zero_vec_and_spare(&mut self.0);
     }
 }

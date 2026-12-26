@@ -2,14 +2,18 @@
 //!
 //! - **Submodule layout**:
 //!   - `config`: Provider presets, `ai-workspace.json` schema, and idempotent legacy migration.
+//!   - `sanitize`: Canonical 17-char Bidi/control sanitization, token checks, and secret redaction.
 //!   - `session_store`: SQLite WAL multi-turn conversation helper (`AiSessionManager`).
-//!   - `security`: Endpoint SSRF guard, non-canonical IPv4 blocking, and secret redaction.
-//!   - `streaming`: Pure-Rust `reqwest` + `rustls` SSE / NDJSON token streamer with cancel handle.
+//!   - `security`: Endpoint SSRF guard, IPv4/IPv6/NAT64 blocking, and DNS/redirect-pinned client.
+//!   - `sse_parse`: OpenAI SSE / Ollama NDJSON line parser (`ParsedStreamChunk`).
+//!   - `streaming`: Pure-Rust `reqwest` + `rustls` token streamer with cancel handle.
 //! - **Explicitly does NOT touch**: Never logs inline API keys or allows non-loopback `http://`.
 
 mod config;
+mod sanitize;
 mod security;
 mod session_store;
+mod sse_parse;
 mod streaming;
 
 #[cfg(test)]
@@ -27,9 +31,8 @@ pub use config::{
     AiChatMessage, AiConnectionSettings, AiError, AiProfile, AiProviderPreset, AiWorkspaceConfig,
     LegacyAiConversation, built_in_ai_profiles, load_and_migrate_ai_workspace,
 };
-pub use security::{redact_ai_secrets, validate_and_classify_endpoint};
+pub use sanitize::redact_ai_secrets;
+pub use security::validate_and_classify_endpoint;
 pub use session_store::AiSessionManager;
-pub use streaming::{
-    AiCancelHandle, AiStreamEvent, ParsedStreamChunk, parse_sse_or_ndjson_line,
-    stream_chat_completion,
-};
+pub use sse_parse::{ParsedStreamChunk, parse_sse_or_ndjson_line};
+pub use streaming::{AiCancelHandle, AiStreamEvent, stream_chat_completion};

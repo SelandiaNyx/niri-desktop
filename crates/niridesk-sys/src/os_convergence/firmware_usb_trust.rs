@@ -13,6 +13,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
 
@@ -25,6 +26,62 @@ use crate::system_ops::SystemOpsError;
 use super::map_pkexec_err;
 
 const FWUPD_TIMEOUT: Duration = Duration::from_millis(900);
+const FWUPD_UPDATES_TIMEOUT: Duration = Duration::from_millis(450);
+const MAX_FWUPD_DEVICES: usize = 256;
+const MAX_BUS_TRUST_DEVICES: usize = 512;
+
+/// Return `true` for the canonical 17 Unicode Bidi control/isolate and zero-width format chars.
+fn is_bidi_or_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Strip canonical Bidi/format chars, collapse whitespace BEFORE `is_control()`, strip remaining
+/// control chars, trim, and cap length at `max_chars`.
+pub(super) fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(raw.len().min(max_chars));
+    let mut prev_ws = true;
+    let mut count = 0_usize;
+
+    for ch in raw.chars() {
+        if is_bidi_or_format_char(ch) {
+            continue;
+        }
+        // Check whitespace BEFORE `is_control()` so `\t`/`\n`/`\r` collapse to spaces.
+        if ch.is_whitespace() {
+            if !prev_ws && count < max_chars {
+                out.push(' ');
+                count += 1;
+                prev_ws = true;
+            }
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        if count >= max_chars {
+            break;
+        }
+        out.push(ch);
+        count += 1;
+        prev_ws = false;
+    }
+
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FirmwareDeviceInfo {
@@ -54,11 +111,12 @@ pub struct BusTrustDevice {
     pub id_tag: String,
 }
 
-fn map_str(map: &HashMap<String, OwnedVariant>, key: &str) -> String {
-    map.get(key)
+fn map_str(map: &HashMap<String, OwnedVariant>, key: &str, max_chars: usize) -> String {
+    let raw = map
+        .get(key)
         .and_then(|v| <&str>::try_from(v).ok())
-        .unwrap_or("")
-        .to_string()
+        .unwrap_or("");
+    sanitize_single_line(raw, max_chars)
 }
 
 /// Query `org.freedesktop.fwupd` over system D-Bus without spawning `fwupdmgr`.
@@ -74,22 +132,24 @@ pub async fn probe_fwupd_status() -> FwupdStatus {
         .await?;
         let devs_raw: Vec<HashMap<String, OwnedVariant>> = proxy.call("GetDevices", &()).await?;
         let mut updates_map: HashMap<String, String> = HashMap::new();
-        if let Ok(upd_raw) = proxy
-            .call::<_, _, Vec<HashMap<String, OwnedVariant>>>("GetUpdates", &())
-            .await
+        if let Ok(Ok(upd_raw)) = tokio::time::timeout(
+            FWUPD_UPDATES_TIMEOUT,
+            proxy.call::<_, _, Vec<HashMap<String, OwnedVariant>>>("GetUpdates", &()),
+        )
+        .await
         {
-            for u in &upd_raw {
-                let id = map_str(u, "DeviceId");
-                let ver = map_str(u, "Version");
+            for u in upd_raw.iter().take(MAX_FWUPD_DEVICES) {
+                let id = map_str(u, "DeviceId", 128);
+                let ver = map_str(u, "Version", 96);
                 if !id.is_empty() && !ver.is_empty() {
                     updates_map.insert(id, ver);
                 }
             }
         }
-        let mut devices = Vec::with_capacity(devs_raw.len());
-        for d in &devs_raw {
-            let device_id = map_str(d, "DeviceId");
-            let name = map_str(d, "Name");
+        let mut devices = Vec::with_capacity(devs_raw.len().min(MAX_FWUPD_DEVICES));
+        for d in devs_raw.iter().take(MAX_FWUPD_DEVICES) {
+            let device_id = map_str(d, "DeviceId", 128);
+            let name = map_str(d, "Name", 160);
             if name.is_empty() {
                 continue;
             }
@@ -97,10 +157,10 @@ pub async fn probe_fwupd_status() -> FwupdStatus {
             devices.push(FirmwareDeviceInfo {
                 device_id,
                 name,
-                vendor: map_str(d, "Vendor"),
-                version: map_str(d, "Version"),
+                vendor: map_str(d, "Vendor", 128),
+                version: map_str(d, "Version", 96),
                 update_version,
-                summary: map_str(d, "Summary"),
+                summary: map_str(d, "Summary", 256),
             });
         }
         let updates_count = devices.iter().filter(|d| d.update_version.is_some()).count();
@@ -121,8 +181,13 @@ pub async fn probe_fwupd_status() -> FwupdStatus {
 /// Trigger `fwupdmgr refresh --force` via Polkit when `fwupdmgr` is installed.
 pub fn refresh_fwupd_metadata_via_polkit() -> Result<(), SystemOpsError> {
     let has_fwupdmgr = std::env::var_os("PATH").is_some_and(|paths| {
-        std::env::split_paths(&paths)
-            .any(|d| !d.as_os_str().is_empty() && d.is_absolute() && d.join("fwupdmgr").is_file())
+        std::env::split_paths(&paths).any(|d| {
+            let cand = d.join("fwupdmgr");
+            !d.as_os_str().is_empty()
+                && d.is_absolute()
+                && fs::metadata(&cand)
+                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
     });
     if !has_fwupdmgr {
         return Err(SystemOpsError::CommandFailed(
@@ -145,18 +210,19 @@ pub fn refresh_fwupd_metadata_via_polkit() -> Result<(), SystemOpsError> {
 }
 
 fn read_trim(path: &Path) -> String {
-    crate::fs_safe::read_string_bounded_strict(path, 16 * 1024, false)
-        .unwrap_or_default()
-        .trim()
-        .to_string()
+    let raw = crate::fs_safe::read_string_bounded_strict(path, 16 * 1024, false)
+        .unwrap_or_default();
+    sanitize_single_line(&raw, 256)
 }
 
 fn redact_tb_uuid(uuid: &str) -> String {
-    let clean = uuid.trim();
-    if clean.len() <= 4 {
-        return clean.to_string();
+    let clean = sanitize_single_line(uuid, 128);
+    let char_count = clean.chars().count();
+    if char_count <= 4 {
+        return clean;
     }
-    format!("…{}", &clean[clean.len() - 4..])
+    let tail: String = clean.chars().skip(char_count - 4).collect();
+    format!("…{tail}")
 }
 
 /// Zero-subprocess sysfs scan for Thunderbolt & USB authorization state (redacts full UUIDs).
@@ -164,14 +230,17 @@ pub fn scan_bus_trust_devices_in(tb_root: &Path, usb_root: &Path) -> Vec<BusTrus
     let mut out = Vec::new();
     if let Ok(rd) = fs::read_dir(tb_root) {
         for entry in rd.flatten() {
+            if out.len() >= MAX_BUS_TRUST_DEVICES {
+                break;
+            }
             let p = entry.path();
             let auth_raw = read_trim(&p.join("authorized"));
             if auth_raw.is_empty() {
                 continue;
             }
-            let sys_name = entry.file_name().to_string_lossy().into_owned();
-            let name = read_trim(&p.join("device_name"));
-            let vendor = read_trim(&p.join("vendor_name"));
+            let sys_name = sanitize_single_line(&entry.file_name().to_string_lossy(), 64);
+            let name = sanitize_single_line(&read_trim(&p.join("device_name")), 160);
+            let vendor = sanitize_single_line(&read_trim(&p.join("vendor_name")), 128);
             let uuid = read_trim(&p.join("unique_id"));
             out.push(BusTrustDevice {
                 bus: "Thunderbolt".into(),
@@ -185,26 +254,30 @@ pub fn scan_bus_trust_devices_in(tb_root: &Path, usb_root: &Path) -> Vec<BusTrus
     }
     if let Ok(rd) = fs::read_dir(usb_root) {
         for entry in rd.flatten() {
-            let sys_name = entry.file_name().to_string_lossy().into_owned();
-            if sys_name.starts_with("usb") || sys_name.contains(':') {
+            if out.len() >= MAX_BUS_TRUST_DEVICES {
+                break;
+            }
+            let raw_name = entry.file_name().to_string_lossy().into_owned();
+            if raw_name.starts_with("usb") || raw_name.contains(':') {
                 continue;
             }
+            let sys_name = sanitize_single_line(&raw_name, 64);
             let p = entry.path();
-            let vid = read_trim(&p.join("idVendor"));
-            let pid = read_trim(&p.join("idProduct"));
+            let vid = sanitize_single_line(&read_trim(&p.join("idVendor")), 16);
+            let pid = sanitize_single_line(&read_trim(&p.join("idProduct")), 16);
             if vid.is_empty() || pid.is_empty() || vid == "1d6b" {
                 continue;
             }
             let auth_raw = read_trim(&p.join("authorized"));
-            let product = read_trim(&p.join("product"));
-            let mfg = read_trim(&p.join("manufacturer"));
+            let product = sanitize_single_line(&read_trim(&p.join("product")), 160);
+            let mfg = sanitize_single_line(&read_trim(&p.join("manufacturer")), 128);
             out.push(BusTrustDevice {
                 bus: "USB".into(),
                 sys_name: sys_name.clone(),
                 name: if product.is_empty() { sys_name } else { product },
                 vendor: mfg,
                 authorized: auth_raw.is_empty() || auth_raw == "1",
-                id_tag: format!("{vid}:{pid}"),
+                id_tag: sanitize_single_line(&format!("{vid}:{pid}"), 64),
             });
         }
     }

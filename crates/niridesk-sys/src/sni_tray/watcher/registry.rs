@@ -14,6 +14,7 @@ use zbus::Connection;
 use zbus::message::Header;
 
 use super::super::icon_decode::{SniServiceAddress, parse_sni_service_registration};
+use super::super::{OWNER_PID_QUERY_TIMEOUT, is_disallowed_control_or_bidi};
 use super::dbus_ifaces::{
     emit_watcher_host_registered, emit_watcher_item_registered, emit_watcher_item_unregistered,
 };
@@ -50,20 +51,6 @@ impl fmt::Display for RegistryLimitError {
 
 impl std::error::Error for RegistryLimitError {}
 
-fn is_disallowed_host_char(ch: char) -> bool {
-    ch == '\0'
-        || ch.is_control()
-        || matches!(
-            ch,
-            '\u{061C}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2060}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{FEFF}'
-        )
-}
-
 #[derive(Default)]
 pub(super) struct WatcherRegistry {
     /// Ordered list of active items preserving registration order.
@@ -87,7 +74,7 @@ impl WatcherRegistry {
     /// cannot slip through silently. An empty trimmed string is returned as `Ok("")`
     /// so the D-Bus handler can substitute the caller's unique sender name.
     pub(super) fn validate_host_id(raw_service: &str) -> Result<String, &'static str> {
-        if raw_service.chars().any(is_disallowed_host_char) {
+        if raw_service.chars().any(is_disallowed_control_or_bidi) {
             return Err("host identifier contains control or bidirectional formatting characters");
         }
         let trimmed = raw_service.trim();
@@ -212,9 +199,12 @@ impl WatcherSharedState {
 
         // Resolve unique owner if the app registered a well-known name without a `:1.x` sender match.
         if addr.unique_owner.is_none()
-            && let Ok(dbus) = zbus::fdo::DBusProxy::new(conn).await
-            && let Ok(bus_name) = zbus::names::BusName::try_from(addr.bus_name.as_str())
-            && let Ok(owner) = dbus.get_name_owner(bus_name).await
+            && let Ok(Some(owner)) = tokio::time::timeout(OWNER_PID_QUERY_TIMEOUT, async {
+                let dbus = zbus::fdo::DBusProxy::new(conn).await.ok()?;
+                let bus_name = zbus::names::BusName::try_from(addr.bus_name.as_str()).ok()?;
+                dbus.get_name_owner(bus_name).await.ok()
+            })
+            .await
         {
             addr.unique_owner = Some(owner.to_string());
         }

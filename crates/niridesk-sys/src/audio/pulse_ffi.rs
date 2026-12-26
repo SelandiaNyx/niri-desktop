@@ -12,6 +12,9 @@ use std::ffi::{c_char, c_int, c_void};
 
 pub const PA_CHANNELS_MAX: usize = 32;
 pub const PA_VOLUME_NORM: u32 = 0x10000;
+pub const PA_VOLUME_MAX: u32 = u32::MAX / 2;
+#[cfg(test)]
+pub const PA_VOLUME_INVALID: u32 = u32::MAX;
 pub const PA_INVALID_INDEX: u32 = u32::MAX;
 
 pub const PA_CONTEXT_READY: c_int = 4;
@@ -39,7 +42,11 @@ pub const PA_SUBSCRIPTION_EVENT_SERVER: u32 = 0x0007;
 pub const PA_SUBSCRIPTION_EVENT_CARD: u32 = 0x0009;
 
 /// Convert a PulseAudio linear `pa_volume_t` value to rounded integer percentage (`0..=65535`).
+/// Invalid values (`> PA_VOLUME_MAX`, including `PA_VOLUME_INVALID`) return `0`.
 pub fn pa_volume_to_percent(vol: u32) -> u16 {
+    if vol > PA_VOLUME_MAX {
+        return 0;
+    }
     let pct = (u64::from(vol) * 100 + u64::from(PA_VOLUME_NORM / 2)) / u64::from(PA_VOLUME_NORM);
     pct.min(u64::from(u16::MAX)) as u16
 }
@@ -47,7 +54,34 @@ pub fn pa_volume_to_percent(vol: u32) -> u16 {
 /// Convert an integer percentage (`0..=150` typical) to PulseAudio `pa_volume_t`.
 pub fn percent_to_pa_volume(percent: u16) -> u32 {
     let raw = (u64::from(percent) * u64::from(PA_VOLUME_NORM) + 50) / 100;
-    raw.min(u64::from(u32::MAX / 2)) as u32
+    raw.min(u64::from(PA_VOLUME_MAX)) as u32
+}
+
+/// Compute average channel volume safely without letting invalid `channels` or out-of-range
+/// values (`> PA_VOLUME_MAX` / `PA_VOLUME_INVALID`) trigger `libpulse` assertions or `65535%`.
+pub fn cvolume_avg_safe(vol: &PaCVolume) -> u32 {
+    let ch = usize::from(vol.channels);
+    if ch == 0 || ch > PA_CHANNELS_MAX {
+        return 0;
+    }
+    let active = &vol.values[..ch];
+    if active.iter().all(|&v| v <= PA_VOLUME_MAX) {
+        // SAFETY: `ch` is within `1..=PA_CHANNELS_MAX` and all active channels are `<= PA_VOLUME_MAX`.
+        let avg = unsafe { pa_cvolume_avg(vol) };
+        if avg <= PA_VOLUME_MAX {
+            return avg;
+        }
+    }
+    let mut sum = 0_u64;
+    let mut count = 0_u64;
+    for &v in active {
+        if v <= PA_VOLUME_MAX {
+            sum = sum.saturating_add(u64::from(v));
+            count += 1;
+        }
+    }
+    sum.checked_div(count)
+        .map_or(0, |avg| avg.min(u64::from(PA_VOLUME_MAX)) as u32)
 }
 
 #[repr(C)]

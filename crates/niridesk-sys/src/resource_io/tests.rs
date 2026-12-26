@@ -363,3 +363,60 @@ fn handles_eacces_permission_boundary_in_temp_fixture() {
         assert_eq!(res.fds, ProcessFdAccess::PermissionDenied);
     }
 }
+
+#[test]
+fn hardens_fd_bidi_sanitization_socket_hex_and_row_caps() {
+    // Reject signed/malformed hex tokens and signed socket inode strings.
+    assert_eq!(decode_proc_net_endpoint("+100007F:1F90", false), None);
+    assert_eq!(decode_proc_net_endpoint("0100007F:+1F9", false), None);
+    assert_eq!(
+        decode_proc_net_endpoint("00000000000000000000000001000000:+14E", true),
+        None
+    );
+    assert_eq!(categorize_fd_target("socket:[+42]"), (FdCategory::Socket, None));
+    assert_eq!(categorize_fd_target("socket:[42]"), (FdCategory::Socket, Some(42)));
+
+    // Bidi-spoofed interface name must not alias onto a real sysfs interface directory.
+    let tmp = TempRoot::new("bidi-iface");
+    let sys_net = tmp.0.join("sys_net");
+    let lo_dir = sys_net.join("lo");
+    fs::create_dir_all(&lo_dir).unwrap();
+    fs::write(lo_dir.join("type"), "772\n").unwrap();
+    assert_eq!(
+        classify_net_interface_in(&sys_net, "lo\u{202E}"),
+        (NetInterfaceKind::Other, "unknown".to_string(), false)
+    );
+
+    // FD targets, `notable_files`, and `device_paths` strip canonical 17-char Bidi + controls.
+    let pid_dir = tmp.0.join("777");
+    let fd_dir = pid_dir.join("fd");
+    fs::create_dir_all(&fd_dir).unwrap();
+    symlink(
+        "/tmp/doc\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}\x1b.txt",
+        fd_dir.join("0"),
+    )
+    .unwrap();
+    symlink("/dev/hidraw0\u{202E}\x07", fd_dir.join("1")).unwrap();
+
+    let res = inspect_process_resources_in(777, &tmp.0);
+    match res.fds {
+        ProcessFdAccess::Available(b) => {
+            assert_eq!(b.notable_files, vec!["/tmp/doc.txt"]);
+            assert_eq!(b.device_paths, vec!["/dev/hidraw0"]);
+            assert_eq!(b.entries[0].target, "/tmp/doc.txt");
+            assert_eq!(b.entries[1].target, "/dev/hidraw0");
+        }
+        other => panic!("expected available fd breakdown, got {other:?}"),
+    }
+
+    // Direct `parse_proc_net_sockets_into` enforces the row cap (16_384).
+    let mut big_table = String::new();
+    for i in 1..=16_400_u64 {
+        big_table.push_str(&format!(
+            "0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 {i}\n"
+        ));
+    }
+    let mut parsed = std::collections::HashMap::new();
+    parse_proc_net_sockets_into(&big_table, SocketProtocol::Tcp, &mut parsed);
+    assert_eq!(parsed.len(), 16_384);
+}

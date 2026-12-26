@@ -152,3 +152,22 @@ async fn perf_orchestrator_accessors_and_noop_focus_events() {
     );
     assert_eq!(orch.current_mode(), PerfMode::Eco);
 }
+
+#[test]
+fn logind_session_id_and_ppd_profile_validators_reject_unsafe_inputs() {
+    use super::logind::is_valid_logind_session_id;
+    use super::power_profiles::is_valid_ppd_profile;
+
+    assert!(is_valid_logind_session_id("c2"));
+    assert!(is_valid_logind_session_id("12"));
+    for bad in ["", "c2\nfoo", "c2 bar", "c2\u{202E}x", &"s".repeat(129)] {
+        assert!(!is_valid_logind_session_id(bad), "sid={bad:?}");
+    }
+
+    assert!(is_valid_ppd_profile("power-saver"));
+    assert!(is_valid_ppd_profile("balanced"));
+    assert!(is_valid_ppd_profile("performance"));
+    for bad in ["", "balanced\n", "eco mode", "bal\u{2066}anced", &"p".repeat(65)] {
+        assert!(!is_valid_ppd_profile(bad), "profile={bad:?}");
+    }
+}

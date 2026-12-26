@@ -4,9 +4,10 @@ use std::env;
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Component, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -46,28 +47,38 @@ pub enum PowerError {
     },
 }
 
-/// Resolve a bare executable strictly within absolute, non-empty segments of `path_var`.
+/// Resolve a bare executable strictly within absolute, traversal-free, control-free segments of
+/// `path_var`.
 ///
-/// Rejects empty names, `.`, `..`, `/`, and `\0`, and skips empty or relative `PATH` entries so
-/// lookups never consult CWD or an untrusted inherited `PATH`.
+/// Rejects empty names, `.`, leading `-`, `..`, `/`, `\`, `\0`, and control chars, and skips
+/// empty, relative, traversal, or control-char `PATH` entries so lookups never consult CWD or an
+/// untrusted inherited `PATH`.
 fn resolve_system_bin_in_path(program: &str, path_var: &OsStr) -> Option<PathBuf> {
     if program.is_empty()
         || program == "."
-        || program == ".."
+        || program.starts_with('-')
+        || program.contains("..")
         || program.contains('/')
+        || program.contains('\\')
         || program.contains('\0')
+        || program.chars().any(char::is_control)
     {
         return None;
     }
     env::split_paths(path_var).find_map(|dir| {
-        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+        let bytes = dir.as_os_str().as_bytes();
+        if bytes.is_empty()
+            || bytes.iter().any(|&b| b < 0x20 || b == 0x7f)
+            || dir.to_str().is_some_and(|s| s.chars().any(char::is_control))
+            || !dir.is_absolute()
+            || dir.components().any(|c| matches!(c, Component::ParentDir))
+        {
             return None;
         }
         let candidate = dir.join(program);
         fs::metadata(&candidate)
-            .ok()
-            .filter(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
-            .map(|_| candidate)
+            .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+            .then_some(candidate)
     })
 }
 
@@ -89,6 +100,7 @@ pub fn execute_power_action(action: PowerAction) -> Result<(), PowerError> {
         .env_clear()
         .env("PATH", SANITIZED_PKEXEC_PATH)
         .env("LC_ALL", "C")
+        .env("NO_COLOR", "1")
         .env("SYSTEMD_COLORS", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -100,26 +112,41 @@ pub fn execute_power_action(action: PowerAction) -> Result<(), PowerError> {
     Ok(())
 }
 
+/// Kill `child` (and its isolated process group when `pid` is the group leader) and reap it.
+fn kill_child_and_reap(child: &mut Child) {
+    if let Ok(pid) = libc::pid_t::try_from(child.id())
+        && pid > 0
+    {
+        // SAFETY: `getpgid` and `kill` are POSIX calls on our own un-reaped child PID. We signal
+        // `-pid` only when `pid` is its own process group leader (set via `.process_group(0)` in
+        // `execute_power_action`), ensuring we never signal an unrelated process group.
+        unsafe {
+            if libc::getpgid(pid) == pid {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Wait for `child` up to `timeout`, killing and reaping it if it hangs or `try_wait` errors.
 fn wait_child_bounded(child: &mut Child, timeout: Duration) {
     let started = Instant::now();
-    let deadline = started + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(_)) => return,
             Ok(None) => {
-                let now = Instant::now();
-                if now >= deadline {
+                let elapsed = Instant::now().saturating_duration_since(started);
+                if elapsed >= timeout {
                     tracing::warn!(
                         pid = child.id(),
                         timeout_ms = timeout.as_millis() as u64,
                         "power action child timed out; sending SIGKILL and reaping"
                     );
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_child_and_reap(child);
                     return;
                 }
-                let elapsed = now.saturating_duration_since(started);
                 let step = if elapsed < Duration::from_millis(50) {
                     Duration::from_millis(5)
                 } else if elapsed < Duration::from_millis(250) {
@@ -131,8 +158,7 @@ fn wait_child_bounded(child: &mut Child, timeout: Duration) {
             }
             Err(err) => {
                 tracing::warn!(pid = child.id(), error = %err, "power action try_wait failed; reaping");
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_child_and_reap(child);
                 return;
             }
         }
@@ -206,7 +232,10 @@ mod tests {
         assert!(resolve_system_bin_in_path(".", safe_path).is_none());
         assert!(resolve_system_bin_in_path("..", safe_path).is_none());
         assert!(resolve_system_bin_in_path("/usr/bin/true", safe_path).is_none());
+        assert!(resolve_system_bin_in_path("-true", safe_path).is_none());
+        assert!(resolve_system_bin_in_path("true\n", safe_path).is_none());
         assert!(resolve_system_bin_in_path("true\0", safe_path).is_none());
+        assert!(resolve_system_bin_in_path("true", OsStr::new("/usr/../usr/bin")).is_none());
         assert!(resolve_system_bin_in_path("true", safe_path).is_some_and(|p| p.is_absolute()));
     }
 

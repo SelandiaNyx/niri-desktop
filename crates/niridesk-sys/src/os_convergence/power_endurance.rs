@@ -26,6 +26,7 @@ use crate::fs_safe;
 use crate::polkit::run_pkexec_sync;
 use crate::system_ops::SystemOpsError;
 
+use super::firmware_usb_trust::sanitize_single_line;
 use super::{backup_existing_file, map_pkexec_err};
 
 pub const POWER_TUNE_TMPFILES_PATH: &str = "/etc/tmpfiles.d/98-niridesk-power-tune.conf";
@@ -40,7 +41,7 @@ const POWER_TUNE_PKEXEC_SCRIPT: &str = r#"
 stage="$1"
 dest="$2"
 install -D -m 0644 -- "$stage" "$dest"
-systemd-tmpfiles --create "$dest"
+systemd-tmpfiles --create -- "$dest"
 "#;
 
 /// User-facing power-saving policy presets rendered to `/etc/tmpfiles.d/98-niridesk-power-tune.conf`.
@@ -105,12 +106,16 @@ pub struct PowerEnduranceSnapshot {
 fn read_trim(path: &Path) -> Option<String> {
     fs_safe::read_string_bounded_strict(path, 4 * 1024, false)
         .ok()
-        .map(|s| s.trim().to_string())
+        .map(|s| sanitize_single_line(&s, 512))
         .filter(|s| !s.is_empty())
 }
 
 fn read_f64(path: &Path) -> Option<f64> {
     read_trim(path)?.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+fn finite_nonneg(v: f64) -> Option<f64> {
+    (v.is_finite() && v >= 0.0).then_some(v)
 }
 
 fn parse_bracketed_token(raw: &str) -> Option<String> {
@@ -180,45 +185,30 @@ fn probe_primary_battery_in(power_supply_root: &Path) -> Option<BatteryEndurance
     });
     let (name, bat_dir) = candidates.into_iter().next()?;
 
+    let name = sanitize_single_line(&name, 64);
     let status = read_trim(&bat_dir.join("status")).unwrap_or_else(|| "Unknown".into());
     let capacity_percent = read_f64(&bat_dir.join("capacity"))
         .map_or(0, |v| v.round().clamp(0.0, 100.0) as u8);
 
     // Prefer direct µWh/µW energy metrics; fall back to µAh/µA × µV when kernels expose charge_*.
-    let voltage_v = read_f64(&bat_dir.join("voltage_now")).map(|uv| uv / 1_000_000.0);
+    let voltage_v = read_f64(&bat_dir.join("voltage_now")).and_then(|uv| finite_nonneg(uv / 1_000_000.0));
     let energy_now_wh = read_f64(&bat_dir.join("energy_now"))
-        .map(|uwh| uwh / 1_000_000.0)
-        .or_else(|| {
-            let uah = read_f64(&bat_dir.join("charge_now"))?;
-            let v = voltage_v?;
-            Some((uah / 1_000_000.0) * v)
-        });
+        .and_then(|uwh| finite_nonneg(uwh / 1_000_000.0))
+        .or_else(|| finite_nonneg((read_f64(&bat_dir.join("charge_now"))? / 1_000_000.0) * voltage_v?));
     let energy_full_wh = read_f64(&bat_dir.join("energy_full"))
-        .map(|uwh| uwh / 1_000_000.0)
-        .or_else(|| {
-            let uah = read_f64(&bat_dir.join("charge_full"))?;
-            let v = voltage_v?;
-            Some((uah / 1_000_000.0) * v)
-        });
+        .and_then(|uwh| finite_nonneg(uwh / 1_000_000.0))
+        .or_else(|| finite_nonneg((read_f64(&bat_dir.join("charge_full"))? / 1_000_000.0) * voltage_v?));
     let energy_design_wh = read_f64(&bat_dir.join("energy_full_design"))
-        .map(|uwh| uwh / 1_000_000.0)
-        .or_else(|| {
-            let uah = read_f64(&bat_dir.join("charge_full_design"))?;
-            let v = voltage_v?;
-            Some((uah / 1_000_000.0) * v)
-        });
+        .and_then(|uwh| finite_nonneg(uwh / 1_000_000.0))
+        .or_else(|| finite_nonneg((read_f64(&bat_dir.join("charge_full_design"))? / 1_000_000.0) * voltage_v?));
     let power_watts = read_f64(&bat_dir.join("power_now"))
         .map(|uw| (uw / 1_000_000.0).abs())
-        .or_else(|| {
-            let ua = read_f64(&bat_dir.join("current_now"))?.abs();
-            let v = voltage_v?.abs();
-            Some((ua / 1_000_000.0) * v)
-        })
-        .filter(|&w| w > 0.0 && w < 500.0);
+        .or_else(|| Some((read_f64(&bat_dir.join("current_now"))?.abs() / 1_000_000.0) * voltage_v?))
+        .filter(|&w| w.is_finite() && w > 0.0 && w < 500.0);
 
     let health_percent = match (energy_full_wh, energy_design_wh) {
         (Some(full), Some(design)) if design > 0.1 => {
-            Some(((full / design) * 100.0).clamp(0.0, 120.0))
+            finite_nonneg((full / design) * 100.0).map(|p| p.clamp(0.0, 120.0))
         }
         _ => None,
     };
@@ -229,13 +219,13 @@ fn probe_primary_battery_in(power_supply_root: &Path) -> Option<BatteryEndurance
     let estimated_minutes = match (power_watts, energy_now_wh, energy_full_wh) {
         (Some(w), Some(now), _) if w >= 0.5 && status.eq_ignore_ascii_case("discharging") => {
             let mins = ((now / w) * 60.0).round();
-            (mins >= 1.0).then(|| mins.clamp(1.0, 6000.0) as u32)
+            (mins.is_finite() && mins >= 1.0).then(|| mins.clamp(1.0, 6000.0) as u32)
         }
         (Some(w), Some(now), Some(full))
             if w >= 0.5 && full > now && status.eq_ignore_ascii_case("charging") =>
         {
             let mins = (((full - now) / w) * 60.0).round();
-            (mins >= 1.0).then(|| mins.clamp(1.0, 6000.0) as u32)
+            (mins.is_finite() && mins >= 1.0).then(|| mins.clamp(1.0, 6000.0) as u32)
         }
         _ => None,
     };
@@ -262,6 +252,9 @@ fn probe_power_rails_in(hwmon_root: &Path) -> Vec<PowerRailReading> {
     dirs.sort();
     let mut rails = Vec::new();
     for dir in dirs {
+        if rails.len() >= 64 {
+            break;
+        }
         // D3cold guard: NEVER read power sensors from a runtime-suspended PCI device.
         let rt_status = read_trim(&dir.join("device/power/runtime_status"));
         if rt_status.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("suspended")) {
@@ -280,8 +273,11 @@ fn probe_power_rails_in(hwmon_root: &Path) -> Vec<PowerRailReading> {
                 .unwrap_or("hwmon")
                 .to_string()
         });
-        let label = read_trim(&dir.join("power1_label"))
-            .map_or_else(|| chip.clone(), |l| format!("{chip} {l}"));
+        let label = sanitize_single_line(
+            &read_trim(&dir.join("power1_label"))
+                .map_or_else(|| chip.clone(), |l| format!("{chip} {l}")),
+            128,
+        );
         rails.push(PowerRailReading { label, watts });
     }
     rails
@@ -318,7 +314,8 @@ pub fn probe_power_endurance_in(
             if power_rails.is_empty() {
                 None
             } else {
-                Some(power_rails.iter().map(|r| r.watts).sum())
+                let sum: f64 = power_rails.iter().map(|r| r.watts).sum();
+                sum.is_finite().then_some(sum)
             }
         });
 

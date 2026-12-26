@@ -106,38 +106,97 @@ pub(in crate::wireless_battery) fn is_generic_device_name(norm: &str) -> bool {
         )
 }
 
+/// Character cap for sanitized battery/peripheral display names.
+pub(in crate::wireless_battery) const MAX_BATTERY_NAME_CHARS: usize = 128;
+/// Character cap for sanitized device/object paths stored on battery records.
+pub(in crate::wireless_battery) const MAX_BATTERY_PATH_CHARS: usize = 512;
+
+/// Canonical 17-char Unicode Bidi control/isolate and invisible zero-width format predicate.
+pub(in crate::wireless_battery) fn is_bidi_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Strip canonical 17-char Bidi/format chars, collapse whitespace BEFORE `is_control()`, strip
+/// remaining control chars, trim, and cap length to `max_chars`.
+pub(in crate::wireless_battery) fn sanitize_battery_text(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut prev_ws = true;
+    let mut count = 0_usize;
+
+    for ch in raw.chars() {
+        if is_bidi_format_char(ch) {
+            continue;
+        }
+        // Check whitespace BEFORE `is_control()` so `\t`/`\n`/`\r` collapse to spaces.
+        if ch.is_whitespace() {
+            if !prev_ws && count < max_chars {
+                out.push(' ');
+                count += 1;
+                prev_ws = true;
+            }
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        if count >= max_chars {
+            break;
+        }
+        out.push(ch);
+        count += 1;
+        prev_ws = false;
+    }
+
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
 /// Combine optional vendor and model names without repeating the vendor prefix (for example,
-/// `vendor = "8BitDo"` + `model = "8BitDo Retro 108 Keyboard"` -> `"8BitDo Retro 108 Keyboard"`).
+/// `vendor = "8BitDo"` + `model = "8BitDo Retro 108 Keyboard"` -> `"8BitDo Retro 108 Keyboard"`),
+/// sanitizing Bidi/control characters on every input branch.
 pub(in crate::wireless_battery) fn compose_vendor_model_name(
     vendor: &str,
     model: &str,
     fallback_primary: &str,
     fallback_secondary: &str,
 ) -> String {
-    let v = vendor.trim();
-    let m = model.trim();
+    let v = sanitize_battery_text(vendor, MAX_BATTERY_NAME_CHARS);
+    let m = sanitize_battery_text(model, MAX_BATTERY_NAME_CHARS);
     match (v.is_empty(), m.is_empty()) {
         (false, false) => {
             let v_low = v.to_ascii_lowercase();
             let m_low = m.to_ascii_lowercase();
             if m_low.starts_with(&v_low) || m_low.contains(&v_low) {
-                m.to_string()
+                m
             } else {
-                format!("{v} {m}")
+                sanitize_battery_text(&format!("{v} {m}"), MAX_BATTERY_NAME_CHARS)
             }
         }
-        (true, false) => m.to_string(),
-        (false, true) => v.to_string(),
+        (true, false) => m,
+        (false, true) => v,
         (true, true) => {
-            let p = fallback_primary.trim();
+            let p = sanitize_battery_text(fallback_primary, MAX_BATTERY_NAME_CHARS);
             if !p.is_empty() {
-                p.to_string()
+                p
             } else {
-                let s = fallback_secondary.trim();
+                let s = sanitize_battery_text(fallback_secondary, MAX_BATTERY_NAME_CHARS);
                 if s.is_empty() {
                     "Wireless Device".to_string()
                 } else {
-                    s.to_string()
+                    s
                 }
             }
         }
@@ -240,6 +299,14 @@ pub fn infer_bluez_device_kind(icon: &str, name: &str) -> WirelessDeviceKind {
     }
 }
 
+fn parse_hex_u16_strict(raw: &str) -> Option<u16> {
+    if raw.is_empty() || raw.len() > 8 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let val = u32::from_str_radix(raw, 16).ok()?;
+    u16::try_from(val).ok()
+}
+
 /// Extract normalized `vvvv:pppp` from `HID_ID=BBBB:VVVVVVVV:PPPPPPPP` or `PRODUCT=bus/vid/pid/ver`.
 pub(in crate::wireless_battery) fn extract_vid_pid_from_uevent(uevent_text: &str) -> Option<String> {
     for line in uevent_text.lines() {
@@ -247,16 +314,16 @@ pub(in crate::wireless_battery) fn extract_vid_pid_from_uevent(uevent_text: &str
         if let Some(val) = line.strip_prefix("HID_ID=") {
             let mut parts = val.split(':');
             let _bus = parts.next()?;
-            let vid = u32::from_str_radix(parts.next()?, 16).ok()?;
-            let pid = u32::from_str_radix(parts.next()?, 16).ok()?;
-            return Some(format!("{:04x}:{:04x}", vid as u16, pid as u16));
+            let vid = parse_hex_u16_strict(parts.next()?)?;
+            let pid = parse_hex_u16_strict(parts.next()?)?;
+            return Some(format!("{vid:04x}:{pid:04x}"));
         }
         if let Some(val) = line.strip_prefix("PRODUCT=") {
             let mut parts = val.split('/');
             let _bus = parts.next()?;
-            let vid = u32::from_str_radix(parts.next()?, 16).ok()?;
-            let pid = u32::from_str_radix(parts.next()?, 16).ok()?;
-            return Some(format!("{:04x}:{:04x}", vid as u16, pid as u16));
+            let vid = parse_hex_u16_strict(parts.next()?)?;
+            let pid = parse_hex_u16_strict(parts.next()?)?;
+            return Some(format!("{vid:04x}:{pid:04x}"));
         }
     }
     None

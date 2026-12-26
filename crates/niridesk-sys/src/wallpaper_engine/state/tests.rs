@@ -164,3 +164,54 @@ fn per_output_overrides_playlist_reorder_and_legacy_json_roundtrip_work() {
     st.clear_playlist_items();
     assert!(st.playlist.items.is_empty());
 }
+
+#[test]
+fn non_finite_floats_and_out_of_range_volume_and_speed_are_clamped() {
+    let dirty = WallpaperDisplayPrefs {
+        align_x: f64::NAN,
+        align_y: f64::INFINITY,
+        zoom: f64::NEG_INFINITY,
+        duration: f64::NAN,
+        ..Default::default()
+    };
+    assert_eq!(dirty.clamped_align_x(), 0.0);
+    assert_eq!(dirty.clamped_align_y(), 0.0);
+    assert_eq!(dirty.clamped_zoom(), 1.0);
+    assert!((dirty.clamped_duration() - 0.6).abs() < 1e-6);
+
+    for (vw, vh, mw, mh) in [
+        (f64::NAN, 1080.0, 1920.0, 1080.0),
+        (f64::INFINITY, f64::INFINITY, 1920.0, f64::NEG_INFINITY),
+        (1e308, 1080.0, 1.0, 1e308),
+    ] {
+        let (x, y, dw, dh, _) = compute_wallpaper_draw_rect(vw, vh, mw, mh, &dirty);
+        assert!(x.is_finite() && y.is_finite() && dw.is_finite() && dh.is_finite());
+        assert!(dw > 0.0 && dh > 0.0);
+    }
+
+    let st = WallpaperStateFile {
+        display: dirty,
+        audio: WallpaperAudioConfig {
+            muted: false,
+            volume: 250,
+        },
+        engine: WallpaperEnginePrefs {
+            speed: f64::NAN,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert_eq!(st.audio.clamped_volume(), 100);
+    assert_eq!(st.engine.clamped_speed(), 1.0);
+    let eff = st.effective_display_for(None);
+    assert!(eff.align_x.is_finite() && eff.align_y.is_finite());
+    assert!(eff.zoom.is_finite() && eff.duration.is_finite());
+
+    let corrupt_ov = WallpaperOutputOverride {
+        align_x: Some(f64::NAN),
+        align_y: Some(f64::INFINITY),
+        zoom: Some(-1.0),
+        ..Default::default()
+    };
+    assert!(corrupt_ov.is_empty());
+}
