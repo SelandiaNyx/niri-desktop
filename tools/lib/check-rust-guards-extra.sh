@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # Extended static Rust safety, memory, process-exit, and `SAFETY:` proof audit helpers for `check.sh`.
-# Runs `run_rust_guards_extra` as Gates 14–19 appended to `check_rust_production_guards`:
+# Runs `run_rust_guards_extra` as Gates 14–22 appended to `check_rust_production_guards`:
 #   - Gate 14 (`UNSAFE_API`): forbids unchecked UTF-8, `mem::forget`/`uninitialized`, direct link APIs.
 #   - Gate 15 (`ENV_MUT`): forbids `env::set_var`/`remove_var` outside `*/main.rs`.
 #   - Gate 16 (`TEMP_DIR`): forbids `env::temp_dir()` outside audited `0o700` private-dir helpers.
 #   - Gate 17 (`SAFETY`): requires `// SAFETY:` or `# Safety` within 12 lines of `unsafe` items.
 #   - Gate 18 (`PROCESS_EXIT`): forbids `(std::)?process::exit(` outside `*/main.rs` and 2 audited files.
 #   - Gate 19 (`UNCHECKED_MEM`): forbids `(Box|Vec|String)::leak(` and `*_unchecked(` in prod code.
+#   - Gate 20 (`FLOAT_PARTIAL_CMP`): forbids `\.partial_cmp(` in prod code (use `total_cmp`).
+#   - Gate 21 (`DBG_ABORT`): forbids `dbg!(` and `(std::)?process::abort(` in prod code.
+#   - Gate 22 (`UNREACHABLE_MACRO`): forbids `unreachable!(` in prod code.
 # Boundaries: sourced library only; expects caller-scoped `root`, `rs_files`, `prod_rs`,
 # `bounded_io_count`, `step_ok`, and `step_fail`. Read-only inspection only.
 # shellcheck disable=SC2154
@@ -222,21 +225,41 @@ FNR == 1 {
         if (code_no_str ~ /(^|[^A-Za-z0-9_])((Box|Vec|String)::leak|unreachable_unchecked|get_unchecked|get_unchecked_mut|unwrap_unchecked|unwrap_err_unchecked)[[:space:]]*\(/) {
             printf "UNCHECKED_MEM\t%s\t%d\t%s\n", FILENAME, FNR, $0
         }
+        if (code_no_str ~ /\.partial_cmp[[:space:]]*\(/) {
+            printf "FLOAT_PARTIAL_CMP\t%s\t%d\t%s\n", FILENAME, FNR, $0
+        }
+        if (code_no_str ~ /(^|[^A-Za-z0-9_])(dbg!|(std::)?process::abort)[[:space:]]*\(/) {
+            printf "DBG_ABORT\t%s\t%d\t%s\n", FILENAME, FNR, $0
+        }
+        if (code_no_str ~ /(^|[^A-Za-z0-9_])unreachable![[:space:]]*\(/) {
+            printf "UNREACHABLE_MACRO\t%s\t%d\t%s\n", FILENAME, FNR, $0
+        }
     }
 }
 AWK_EOF
+
+    local extra_grep_re=""
+    extra_grep_re='(^|[^A-Za-z0-9_])(from_utf8_unchecked|mem::(forget|uninitialized)|fs::(hard_link|soft_link)|unix::fs::symlink)[[:space:]]*\('
+    extra_grep_re+='|(^|[^A-Za-z0-9_])(std::)?env::(set_var|remove_var|temp_dir)[[:space:]]*\('
+    extra_grep_re+='|(^|[^A-Za-z0-9_])(std::)?process::(exit|abort)[[:space:]]*\('
+    extra_grep_re+='|(^|[^A-Za-z0-9_])((Box|Vec|String)::leak|unreachable_unchecked|get_unchecked|get_unchecked_mut|unwrap_unchecked|unwrap_err_unchecked)[[:space:]]*\('
+    extra_grep_re+='|\.partial_cmp[[:space:]]*\('
+    extra_grep_re+='|(^|[^A-Za-z0-9_])(dbg!|unreachable!)[[:space:]]*\('
 
     local extra_cand_rs=()
     local ecand=""
     while IFS= read -r -d '' ecand; do
         [[ -n "${ecand}" ]] && extra_cand_rs+=("${ecand}")
-    done < <({ printf '%s\0' "${prod_rs[@]}" | xargs -0 grep -lZE '(^|[^A-Za-z0-9_])(from_utf8_unchecked|mem::(forget|uninitialized)|fs::(hard_link|soft_link)|unix::fs::symlink)[[:space:]]*\(|(^|[^A-Za-z0-9_])(std::)?env::(set_var|remove_var|temp_dir)[[:space:]]*\(|(^|[^A-Za-z0-9_])(std::)?process::exit[[:space:]]*\(|(^|[^A-Za-z0-9_])((Box|Vec|String)::leak|unreachable_unchecked|get_unchecked|get_unchecked_mut|unwrap_unchecked|unwrap_err_unchecked)[[:space:]]*\(' 2>/dev/null || true; })
+    done < <({ printf '%s\0' "${prod_rs[@]}" | xargs -0 env LC_ALL=C grep -lZE "${extra_grep_re}" 2>/dev/null || true; })
 
     local unsafe_api_hits=()
     local env_mut_hits=()
     local temp_dir_hits=()
     local process_exit_hits=()
     local unchecked_mem_hits=()
+    local float_partial_cmp_hits=()
+    local dbg_abort_hits=()
+    local unreachable_macro_hits=()
     if (( ${#extra_cand_rs[@]} > 0 )) && command -v awk >/dev/null 2>&1; then
         local tag="" hit_file="" hit_line="" hit_text=""
         while IFS=$'\t' read -r tag hit_file hit_line hit_text; do
@@ -248,6 +271,9 @@ AWK_EOF
                 TEMP_DIR) temp_dir_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
                 PROCESS_EXIT) process_exit_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
                 UNCHECKED_MEM) unchecked_mem_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
+                FLOAT_PARTIAL_CMP) float_partial_cmp_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
+                DBG_ABORT) dbg_abort_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
+                UNREACHABLE_MACRO) unreachable_macro_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
             esac
         done < <(LC_ALL=C awk -v mode=prod "${extra_awk}" "${extra_cand_rs[@]}")
     fi
@@ -323,6 +349,36 @@ AWK_EOF
         local umh=""
         for umh in "${unchecked_mem_hits[@]}"; do
             step_fail "Forbidden leak/unchecked call in production Rust code: ${umh}"
+        done
+    fi
+
+    # Gate 20 (Float-Partial-Cmp): forbid `\.partial_cmp(` in production code (use `total_cmp` instead).
+    if (( ${#float_partial_cmp_hits[@]} == 0 )); then
+        step_ok "Zero .partial_cmp() calls in production Rust code (${bounded_io_count} files)"
+    else
+        local fpch=""
+        for fpch in "${float_partial_cmp_hits[@]}"; do
+            step_fail "Forbidden .partial_cmp() in production Rust code (use total_cmp instead): ${fpch}"
+        done
+    fi
+
+    # Gate 21 (Dbg-Abort): forbid `dbg!(` and `(std::)?process::abort(` in production code.
+    if (( ${#dbg_abort_hits[@]} == 0 )); then
+        step_ok "Zero dbg!() or process::abort() calls in production Rust code (${bounded_io_count} files)"
+    else
+        local dah=""
+        for dah in "${dbg_abort_hits[@]}"; do
+            step_fail "Forbidden dbg!() or process::abort() in production Rust code: ${dah}"
+        done
+    fi
+
+    # Gate 22 (Unreachable-Macro): forbid `unreachable!(` in production code (handle exhaustively or return Result/fallback).
+    if (( ${#unreachable_macro_hits[@]} == 0 )); then
+        step_ok "Zero unreachable!() macro calls in production Rust code (${bounded_io_count} files)"
+    else
+        local urm=""
+        for urm in "${unreachable_macro_hits[@]}"; do
+            step_fail "Forbidden unreachable!() macro in production Rust code (handle exhaustively or return Result/fallback): ${urm}"
         done
     fi
 }

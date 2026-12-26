@@ -77,19 +77,18 @@ impl NiriOutput {
 
         let make = self.make.trim();
         let model = self.model.trim();
-        if make.is_empty() && model.is_empty() {
+        let make_model = if !make.is_empty() && !model.is_empty() {
+            format!("{make} {model}")
+        } else if !make.is_empty() {
+            make.to_string()
+        } else if !model.is_empty() {
+            model.to_string()
+        } else {
             return OutputSelectorResolution {
                 selector: self.name.clone(),
                 uses_edid: false,
                 fallback_reason: Some(EdidFallbackReason::MissingEdid),
             };
-        }
-
-        let make_model = match (make.is_empty(), model.is_empty()) {
-            (false, false) => format!("{make} {model}"),
-            (false, true) => make.to_string(),
-            (true, false) => model.to_string(),
-            (true, true) => unreachable!(),
         };
 
         let norm_mm = (make.to_ascii_lowercase(), model.to_ascii_lowercase());

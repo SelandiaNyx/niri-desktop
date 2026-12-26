@@ -160,3 +160,185 @@ fn resolve_sessions_with_override_handles_custom_and_empty_lists() {
         Err(SessionParseError::UnterminatedQuote(_))
     ));
 }
+
+fn owned_args(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| (*s).to_string()).collect()
+}
+
+#[test]
+fn exec_parser_handles_mixed_and_empty_quoting_boundaries() {
+    // Adjacent unquoted/double/single segments coalesce into a single argument.
+    assert_eq!(
+        parse_desktop_exec(r#"pre"mid space"'tail "q"' "" '' """" ''"" "#),
+        Ok(owned_args(&[r#"premid spacetail "q""#, "", "", "", ""]))
+    );
+    // Double quotes treat single quotes literally; single quotes treat double quotes and backslashes literally.
+    assert_eq!(
+        parse_desktop_exec(r#""it's ok" 'a"b\c' "a\"b" 'x\'"#),
+        Ok(owned_args(&["it's ok", r#"a"b\c"#, r#"a"b"#, r"x\"]))
+    );
+    // Intentional empty quoted arg is preserved even when alone; stripped-only quoted token is dropped.
+    assert_eq!(parse_desktop_exec(r#""""#), Ok(owned_args(&[""])));
+    assert_eq!(parse_desktop_exec("''"), Ok(owned_args(&[""])));
+    assert_eq!(
+        parse_desktop_exec(r#"cmd ""%f ""%u """#),
+        Ok(owned_args(&["cmd", ""]))
+    );
+    // Unterminated single or double quotes return UnterminatedQuote with the raw input.
+    assert_eq!(
+        parse_desktop_exec("cmd 'unterminated"),
+        Err(SessionParseError::UnterminatedQuote(
+            "cmd 'unterminated".to_string()
+        ))
+    );
+    assert_eq!(
+        parse_desktop_exec(r#"cmd "unterminated"#),
+        Err(SessionParseError::UnterminatedQuote(
+            r#"cmd "unterminated"#.to_string()
+        ))
+    );
+    // Unterminated empty quote variants.
+    assert!(matches!(
+        parse_desktop_exec("\""),
+        Err(SessionParseError::UnterminatedQuote(_))
+    ));
+    assert!(matches!(
+        parse_desktop_exec("'"),
+        Err(SessionParseError::UnterminatedQuote(_))
+    ));
+    // Re-opened single quote after literal close (`'\''` closes at 2nd quote and re-opens at 3rd).
+    assert!(matches!(
+        parse_desktop_exec(r"'\''"),
+        Err(SessionParseError::UnterminatedQuote(_))
+    ));
+}
+
+#[test]
+fn exec_parser_handles_unquoted_and_double_quoted_escapes() {
+    // Unquoted backslash escapes the next char directly, including spaces, quotes, `%`, and `\`.
+    assert_eq!(
+        parse_desktop_exec(r#"my\ app --eq\=1 \\ \" \' \%f \$ \`x\` \t"#),
+        Ok(owned_args(&[
+            "my app", "--eq=1", r"\", "\"", "'", "%f", "$", "`x`", "t"
+        ]))
+    );
+    // Double-quoted backslash unescapes only `"`, `\`, `$`, and `` ` ``; others keep the backslash.
+    assert_eq!(
+        parse_desktop_exec(r#""\" \\ \$ \` \n \t \' \%f" "end\\""#),
+        Ok(owned_args(&[r#"" \ $ ` \n \t \' \%f"#, r"end\"]))
+    );
+    // Trailing unquoted backslash does not emit a literal backslash or fail.
+    assert_eq!(parse_desktop_exec(r"cmd \"), Ok(owned_args(&["cmd"])));
+    assert_eq!(
+        parse_desktop_exec(r"\"),
+        Err(SessionParseError::EmptyCommand)
+    );
+}
+
+#[test]
+fn exec_parser_strips_field_codes_and_decodes_percent_sequences() {
+    // All spec field codes are stripped standalone, while `%%` becomes literal `%`.
+    assert_eq!(
+        parse_desktop_exec("app %f %F %u %U %d %D %n %N %i %c %k %v %m %%"),
+        Ok(owned_args(&["app", "%"]))
+    );
+    // Combined `%f`/`%u` with surrounding text and `%%` adjacency.
+    assert_eq!(
+        parse_desktop_exec(r#"app --file=%f "--url=%u" %%%f %%f %%%% % "#),
+        Ok(owned_args(&[
+            "app", "--file=", "--url=", "%", "%f", "%%", "%"
+        ]))
+    );
+    // Trailing percent right before closing double quote is preserved.
+    assert_eq!(
+        parse_desktop_exec(r#"app "100%""#),
+        Ok(owned_args(&["app", "100%"]))
+    );
+    // Single quotes prevent both field-code stripping and `%%` decoding.
+    assert_eq!(
+        parse_desktop_exec("app '%f' '%u' '%%'"),
+        Ok(owned_args(&["app", "%f", "%u", "%%"]))
+    );
+    // Command composed solely of stripped field codes yields EmptyCommand.
+    assert_eq!(
+        parse_desktop_exec("%f %u %F %U"),
+        Err(SessionParseError::EmptyCommand)
+    );
+}
+
+#[test]
+fn exec_parser_preserves_bidi_and_control_chars_without_panicking() {
+    let rlo = '\u{202E}';
+    let lri = '\u{2066}';
+    let pdi = '\u{2069}';
+    let zwsp = '\u{200B}';
+    let nul = '\u{0000}';
+    let esc = '\u{001B}';
+    let bidi_arg = format!("app{rlo}gpj.exe{lri}x{pdi}");
+    let ctrl_arg = format!("a{zwsp}b{nul}c{esc}[31m");
+    let input = format!("{bidi_arg} \"{ctrl_arg}\" \"tab\there\nline\r\" \t\n\r{bidi_arg}\u{00A0}end");
+
+    assert_eq!(
+        parse_desktop_exec(&input),
+        Ok(vec![
+            bidi_arg.clone(),
+            ctrl_arg,
+            "tab\there\nline\r".to_string(),
+            bidi_arg,
+            "end".to_string(),
+        ])
+    );
+    // Non-empty Unicode whitespace only behaves as EmptyCommand.
+    assert_eq!(
+        parse_desktop_exec("\u{00A0}\u{2003}\u{3000}\t\r\n"),
+        Err(SessionParseError::EmptyCommand)
+    );
+}
+
+#[test]
+fn exec_parser_handles_oversized_exec_lines_and_discovery_cap() {
+    // 64 KiB quoted argument + 1000 short tokens with interleaved `%f`/`%u`/`%%`.
+    let big_arg = "x".repeat(64 * 1024);
+    let mut parts = Vec::with_capacity(1002);
+    parts.push("viewer".to_string());
+    parts.push(format!("\"{big_arg}\""));
+    for i in 0..1000 {
+        parts.push(format!("--arg-{i}=%%val%f%u"));
+    }
+    let big_exec = parts.join(" ");
+    let parsed = parse_desktop_exec(&big_exec);
+    let Ok(argv) = parsed else {
+        panic!("oversized valid Exec= line should parse cleanly");
+    };
+    assert_eq!(argv.len(), 1002);
+    assert_eq!(argv[0], "viewer");
+    assert_eq!(argv[1].len(), 64 * 1024);
+    assert_eq!(argv[2], "--arg-0=%val");
+    assert_eq!(argv[1001], "--arg-999=%val");
+
+    // Oversized unterminated quote returns UnterminatedQuote intact.
+    let bad_big = format!("\"{big_arg}");
+    assert!(matches!(
+        parse_desktop_exec(&bad_big),
+        Err(SessionParseError::UnterminatedQuote(s)) if s.len() == bad_big.len()
+    ));
+
+    // Directory discovery rejects `.desktop` files exceeding the 256 KiB bounded read cap.
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = env::temp_dir().join(format!(
+        "niridesk-greeter-oversized-{}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&base).unwrap();
+    let oversized_exec = "a".repeat(260 * 1024);
+    let oversized_desktop = format!("[Desktop Entry]\nName=Huge\nExec=huge {oversized_exec}\n");
+    fs::write(base.join("huge.desktop"), oversized_desktop).unwrap();
+
+    let discovered = discover_sessions_in_dirs(&[base.as_path()], &[], false);
+    assert_eq!(discovered, vec![DesktopSession::default_niri()]);
+
+    let _ = fs::remove_dir_all(&base);
+}

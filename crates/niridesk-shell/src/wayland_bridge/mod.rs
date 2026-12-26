@@ -17,6 +17,8 @@ mod input_region;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+pub(crate) use blur::compute_blur_region_rect;
 pub use blur::WaylandBlurManager;
 #[cfg(test)]
 pub(crate) use gl_reclaim::is_gl_renderer_type_name;
@@ -24,4 +26,6 @@ pub use gl_reclaim::{
     cancel_pending_gl_dmabuf_reclaim, register_gl_reclaim_surface, schedule_gl_dmabuf_reclaim,
     window_uses_gl_renderer,
 };
+#[cfg(test)]
+pub(crate) use input_region::create_empty_input_region;
 pub use input_region::{apply_empty_input_region, install_click_through_guard};

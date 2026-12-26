@@ -29,6 +29,17 @@ pub struct SnapSolver {
     pub targets: Vec<SnapTarget>,
 }
 
+/// Map non-finite areas (`NaN`, `±Inf`) to `+Inf` so ascending `total_cmp` enforces a
+/// strict total order and driftsort never panics.
+#[inline]
+fn finite_or_inf(area: f64) -> f64 {
+    if area.is_finite() {
+        area
+    } else {
+        f64::INFINITY
+    }
+}
+
 impl SnapSolver {
     /// Construct a solver directly from pre-built snap targets.
     pub fn from_targets(mut targets: Vec<SnapTarget>) -> Self {
@@ -38,11 +49,7 @@ impl SnapSolver {
                 .cmp(&a.kind.priority())
                 .then_with(|| b.is_focused.cmp(&a.is_focused))
                 .then_with(|| {
-                    // Treat NaN areas as equal so sorting never panics on degenerate inputs.
-                    a.rect
-                        .area()
-                        .partial_cmp(&b.rect.area())
-                        .unwrap_or(std::cmp::Ordering::Equal)
+                    finite_or_inf(a.rect.area()).total_cmp(&finite_or_inf(b.rect.area()))
                 })
         });
         Self { targets }

@@ -764,3 +764,33 @@ fn event_stream_unknown_ids_noop_outputs_and_pips_edge_cases() {
     assert!(state.workspaces.iter().find(|w| w.id == 1).unwrap().is_focused);
     assert!(state.workspaces.iter().find(|w| w.id == 2).unwrap().is_active);
 }
+
+#[test]
+fn edid_selector_partial_make_model_boundary_combinations() {
+    let make_real = mk_output("DP-1", "  Dell ", "   ", Some(" SN-M "));
+    assert_eq!(
+        make_real.resolve_kdl_selector(&[&make_real], OutputIdentityMode::AutoEdid),
+        OutputSelectorResolution { selector: "Dell SN-M".into(), uses_edid: true, fallback_reason: None }
+    );
+    let make_ph = mk_output("DP-2", "Dell", "", Some("0000"));
+    let make_with_model = mk_output("DP-3", "Dell", "U2723QE", Some("0000"));
+    assert_eq!(
+        make_ph.resolve_kdl_selector(&[&make_ph, &make_with_model], OutputIdentityMode::AutoEdid),
+        OutputSelectorResolution { selector: "Dell".into(), uses_edid: true, fallback_reason: Some(EdidFallbackReason::PlaceholderSerial) }
+    );
+    let model_ph1 = mk_output("DP-4", "", "PG27UCDM", None);
+    let model_ph2 = mk_output("DP-5", "  ", " pg27ucdm ", Some("FFFF"));
+    assert_eq!(
+        model_ph1.resolve_kdl_selector(&[&model_ph1, &model_ph2], OutputIdentityMode::AutoEdid),
+        OutputSelectorResolution { selector: "DP-4".into(), uses_edid: false, fallback_reason: Some(EdidFallbackReason::DuplicateModelWithoutSerial) }
+    );
+    let missing = mk_output("HDMI-A-1", " ", "", None);
+    assert_eq!(
+        missing.resolve_kdl_selector(&[&missing], OutputIdentityMode::Connector),
+        OutputSelectorResolution { selector: "HDMI-A-1".into(), uses_edid: false, fallback_reason: None }
+    );
+    assert_eq!(
+        make_real.resolve_kdl_selector(&[&make_real, &make_real], OutputIdentityMode::AutoEdid),
+        OutputSelectorResolution { selector: "Dell SN-M".into(), uses_edid: true, fallback_reason: None }
+    );
+}

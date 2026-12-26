@@ -24,23 +24,39 @@ pub enum BadgeKind {
     Err,
 }
 
+pub(super) const BADGE_VARIANT_CLASSES: [&str; 4] = [
+    "nd-badge-accent",
+    "nd-badge-ok",
+    "nd-badge-warn",
+    "nd-badge-err",
+];
+
+pub(super) fn badge_css_class(kind: BadgeKind) -> Option<&'static str> {
+    match kind {
+        BadgeKind::Neutral => None,
+        BadgeKind::Accent => Some("nd-badge-accent"),
+        BadgeKind::Ok => Some("nd-badge-ok"),
+        BadgeKind::Warn => Some("nd-badge-warn"),
+        BadgeKind::Err => Some("nd-badge-err"),
+    }
+}
+
+pub(super) fn confirm_cancel_label(heading: &str, accept_label: &str) -> &'static str {
+    if niridesk_design::contains_cjk(accept_label) || niridesk_design::contains_cjk(heading) {
+        "取消"
+    } else {
+        "Cancel"
+    }
+}
+
 /// Atomically replace sibling `nd-badge-*` semantic classes and update badge text.
 pub fn set_badge_state(lbl: &gtk4::Label, kind: BadgeKind, text: &str) {
-    for cls in [
-        "nd-badge-accent",
-        "nd-badge-ok",
-        "nd-badge-warn",
-        "nd-badge-err",
-    ] {
+    for cls in BADGE_VARIANT_CLASSES {
         lbl.remove_css_class(cls);
     }
     lbl.add_css_class("nd-badge");
-    match kind {
-        BadgeKind::Neutral => {}
-        BadgeKind::Accent => lbl.add_css_class("nd-badge-accent"),
-        BadgeKind::Ok => lbl.add_css_class("nd-badge-ok"),
-        BadgeKind::Warn => lbl.add_css_class("nd-badge-warn"),
-        BadgeKind::Err => lbl.add_css_class("nd-badge-err"),
+    if let Some(cls) = badge_css_class(kind) {
+        lbl.add_css_class(cls);
     }
     lbl.set_text(text);
 }
@@ -91,13 +107,7 @@ fn present_confirm_dialog(
     appearance: libadwaita::ResponseAppearance,
     on_confirm: impl FnOnce() + 'static,
 ) {
-    let cancel_label = if niridesk_design::contains_cjk(accept_label)
-        || niridesk_design::contains_cjk(heading)
-    {
-        "取消"
-    } else {
-        "Cancel"
-    };
+    let cancel_label = confirm_cancel_label(heading, accept_label);
     let dialog = libadwaita::AlertDialog::builder()
         .heading(heading)
         .body(body)

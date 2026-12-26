@@ -304,3 +304,56 @@ fn rejects_non_regular_directory_paths_without_blocking() {
     assert!(hdr_err.contains("non-regular image file"), "unexpected: {hdr_err}");
     assert!(body_err.contains("non-regular image file"), "unexpected: {body_err}");
 }
+
+#[test]
+fn sniffs_magic_bytes_handles_exact_minimum_and_truncated_headers() {
+    assert_eq!(sniff_image_format(&[]), ImageFormat::Unknown);
+    assert_eq!(sniff_image_format(b"\x89PNG\r\n\x1a"), ImageFormat::Unknown);
+    assert_eq!(sniff_image_format(b"\x89PNG\r\n\x1a\n"), ImageFormat::Png);
+
+    assert_eq!(sniff_image_format(b"RIFF\x00\x00\x00\x00WEB"), ImageFormat::Unknown);
+    assert_eq!(sniff_image_format(b"RIFF\x00\x00\x00\x00WAVE"), ImageFormat::Unknown);
+    assert_eq!(sniff_image_format(b"RIFF\x00\x00\x00\x00WEBP"), ImageFormat::Webp);
+
+    assert_eq!(sniff_image_format(&[0xFF, 0xD8]), ImageFormat::Unknown);
+    assert_eq!(sniff_image_format(&[0xFF, 0xD8, 0xFF]), ImageFormat::Jpeg);
+}
+
+#[test]
+fn supported_extension_filter_handles_dotfiles_and_directory_dots() {
+    assert!(!is_supported_static_image_path(Path::new(".png")));
+    assert!(!is_supported_static_image_path(Path::new("a.")));
+    assert!(!is_supported_static_image_path(Path::new("dir.png/file")));
+    assert!(is_supported_static_image_path(Path::new("dir.png/file.JPEG")));
+}
+
+#[test]
+fn load_static_image_handles_empty_files_and_short_header_reads() {
+    let unknown_path = unique_tmp_path("empty-unknown", "bin");
+    std::fs::write(&unknown_path, b"").expect("write empty bin");
+    let unknown_err = load_static_image_rgba(&unknown_path)
+        .expect_err("empty unknown file must return unsupported format error");
+    let _ = std::fs::remove_file(&unknown_path);
+    assert!(
+        unknown_err.contains("unsupported static image format"),
+        "unexpected error for empty unknown file: {unknown_err}"
+    );
+
+    let png_path = unique_tmp_path("empty-png", "PNG");
+    std::fs::write(&png_path, b"").expect("write empty png");
+    let zero_hdr = read_header(&png_path, 0).expect("zero-length header read succeeds");
+    let png_err = decode_image_file(&png_path)
+        .expect_err("empty .PNG file must fail cleanly in decoder");
+    let _ = std::fs::remove_file(&png_path);
+    assert!(zero_hdr.is_empty());
+    assert!(
+        !png_err.contains("unsupported static image format"),
+        "uppercase .PNG fallback should dispatch to PNG codec, got: {png_err}"
+    );
+
+    let short_path = unique_tmp_path("short-hdr", "dat");
+    std::fs::write(&short_path, [1u8, 2, 3, 4]).expect("write short file");
+    let short_hdr = read_header(&short_path, 16).expect("short header read succeeds");
+    let _ = std::fs::remove_file(&short_path);
+    assert_eq!(short_hdr, vec![1u8, 2, 3, 4]);
+}

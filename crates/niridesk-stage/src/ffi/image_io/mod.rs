@@ -200,7 +200,10 @@ pub fn load_static_image_rgba(path: &Path) -> Result<DecodedRgbaImage, String> {
         ImageFormat::Png => png_codec::decode_png_bytes(&data, path),
         ImageFormat::Jpeg => jpeg_webp::decode_jpeg_bytes(&data, path),
         ImageFormat::Webp => jpeg_webp::decode_webp_bytes(&data, path),
-        ImageFormat::Unknown => unreachable!(),
+        ImageFormat::Unknown => Err(format!(
+            "unsupported static image format for '{}' (niridesk-stage supports PNG, JPEG, WebP)",
+            path.display()
+        )),
     }
 }
 

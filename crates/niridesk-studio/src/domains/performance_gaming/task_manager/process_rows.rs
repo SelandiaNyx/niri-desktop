@@ -44,6 +44,65 @@ pub(in crate::domains::performance_gaming) fn format_mem_badge_tooltip(proc: &Pr
     }
 }
 
+/// Map non-finite (`NaN`, `±Inf`) CPU readings to `f32::NEG_INFINITY` so descending
+/// `f32::total_cmp` maintains a strict total order and sinks invalid readings below finite rows.
+#[inline]
+pub(in crate::domains::performance_gaming) fn cmp_cpu_percent_desc(
+    a: f32,
+    b: f32,
+) -> std::cmp::Ordering {
+    let ka = if a.is_finite() { a } else { f32::NEG_INFINITY };
+    let kb = if b.is_finite() { b } else { f32::NEG_INFINITY };
+    kb.total_cmp(&ka)
+}
+
+pub(super) fn sort_filtered_processes(
+    filtered: &mut [(u32, &ProcessEntry, Option<String>, Option<String>)],
+    sort: ProcSortMode,
+    searching: bool,
+) {
+    match sort {
+        ProcSortMode::Cpu => {
+            filtered.sort_unstable_by(|a, b| {
+                let rel = if searching {
+                    b.0.cmp(&a.0)
+                } else {
+                    std::cmp::Ordering::Equal
+                };
+                rel.then_with(|| cmp_cpu_percent_desc(a.1.cpu_percent, b.1.cpu_percent))
+                    .then_with(|| b.1.effective_mem_kib().cmp(&a.1.effective_mem_kib()))
+                    .then_with(|| a.1.pid.cmp(&b.1.pid))
+            });
+        }
+        ProcSortMode::Ram => {
+            filtered.sort_unstable_by(|a, b| {
+                let rel = if searching {
+                    b.0.cmp(&a.0)
+                } else {
+                    std::cmp::Ordering::Equal
+                };
+                rel.then_with(|| b.1.effective_mem_kib().cmp(&a.1.effective_mem_kib()))
+                    .then_with(|| a.1.pid.cmp(&b.1.pid))
+            });
+        }
+        ProcSortMode::Name => {
+            filtered.sort_unstable_by(|a, b| {
+                let rel = if searching {
+                    b.0.cmp(&a.0)
+                } else {
+                    std::cmp::Ordering::Equal
+                };
+                rel.then_with(|| {
+                    let an = a.3.as_deref().unwrap_or(&a.1.name).to_ascii_lowercase();
+                    let bn = b.3.as_deref().unwrap_or(&b.1.name).to_ascii_lowercase();
+                    an.cmp(&bn)
+                })
+                .then_with(|| a.1.pid.cmp(&b.1.pid))
+            });
+        }
+    }
+}
+
 pub(super) fn populate_process_rows(
     container: &gtk4::Box,
     count_lbl: &gtk4::Label,
@@ -100,50 +159,7 @@ pub(super) fn populate_process_rows(
         }
     }
 
-    match opts.sort {
-        ProcSortMode::Cpu => {
-            filtered.sort_unstable_by(|a, b| {
-                let rel = if searching {
-                    b.0.cmp(&a.0)
-                } else {
-                    std::cmp::Ordering::Equal
-                };
-                rel.then_with(|| {
-                    b.1.cpu_percent
-                        .partial_cmp(&a.1.cpu_percent)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .then_with(|| b.1.effective_mem_kib().cmp(&a.1.effective_mem_kib()))
-                .then_with(|| a.1.pid.cmp(&b.1.pid))
-            });
-        }
-        ProcSortMode::Ram => {
-            filtered.sort_unstable_by(|a, b| {
-                let rel = if searching {
-                    b.0.cmp(&a.0)
-                } else {
-                    std::cmp::Ordering::Equal
-                };
-                rel.then_with(|| b.1.effective_mem_kib().cmp(&a.1.effective_mem_kib()))
-                    .then_with(|| a.1.pid.cmp(&b.1.pid))
-            });
-        }
-        ProcSortMode::Name => {
-            filtered.sort_unstable_by(|a, b| {
-                let rel = if searching {
-                    b.0.cmp(&a.0)
-                } else {
-                    std::cmp::Ordering::Equal
-                };
-                rel.then_with(|| {
-                    let an = a.3.as_deref().unwrap_or(&a.1.name).to_ascii_lowercase();
-                    let bn = b.3.as_deref().unwrap_or(&b.1.name).to_ascii_lowercase();
-                    an.cmp(&bn)
-                })
-                .then_with(|| a.1.pid.cmp(&b.1.pid))
-            });
-        }
-    }
+    sort_filtered_processes(&mut filtered, opts.sort, searching);
 
     let total_matched = filtered.len();
     let total_all = procs.len();

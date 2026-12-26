@@ -315,3 +315,100 @@ fn scrolling_strip_handles_zero_negative_and_non_finite_output_rect() {
     assert_eq!(targets.len(), 1);
     assert!(targets[0].rect.y.is_finite());
 }
+
+#[test]
+fn from_targets_driftsort_handles_interleaved_nan_inf_and_finite_areas() {
+    // 28 targets (> 20) ensure Rust's driftsort exercises full run/partition consistency checks.
+    // `RectF::area()` clamps negative/NaN dimensions to 0.0 via `max(0.0)`, so `Inf * 0.0` and
+    // `Inf * NegInf` are included to produce genuine `NaN` areas alongside `+Inf` and finite values.
+    let cases: [(&str, f64, f64); 28] = [
+        ("nan-inf-zero", f64::INFINITY, 0.0),
+        ("f-5000", 100.0, 50.0),
+        ("inf-pos-1", f64::INFINITY, 10.0),
+        ("f-10", 2.0, 5.0),
+        ("neg-inf-w", f64::NEG_INFINITY, 10.0),
+        ("f-3000", 60.0, 50.0),
+        ("nan-zero-inf", 0.0, f64::INFINITY),
+        ("f-100", 10.0, 10.0),
+        ("overflow-inf", f64::MAX, 2.0),
+        ("f-900", 30.0, 30.0),
+        ("nan-w-clamped", f64::NAN, 100.0),
+        ("f-1", 1.0, 1.0),
+        ("nan-inf-neginf", f64::INFINITY, f64::NEG_INFINITY),
+        ("f-2000", 40.0, 50.0),
+        ("inf-pos-2", 10.0, f64::INFINITY),
+        ("f-50", 5.0, 10.0),
+        ("neg-inf-h", 10.0, f64::NEG_INFINITY),
+        ("f-4000", 80.0, 50.0),
+        ("nan-h-clamped", 100.0, f64::NAN),
+        ("f-250", 25.0, 10.0),
+        ("neg-w-clamped", -5.0, 10.0),
+        ("f-750", 25.0, 30.0),
+        ("nan-inf-zero-2", f64::INFINITY, 0.0),
+        ("f-6000", 120.0, 50.0),
+        ("zero", 0.0, 0.0),
+        ("f-5", 1.0, 5.0),
+        ("inf-pos-3", f64::MAX, f64::MAX),
+        ("f-1500", 30.0, 50.0),
+    ];
+
+    let targets: Vec<SnapTarget> = cases
+        .iter()
+        .map(|&(id, w, h)| {
+            make_target(
+                id,
+                SnapTargetKind::TiledWindow,
+                RectF::new(0.0, 0.0, w, h),
+                false,
+            )
+        })
+        .collect();
+
+    assert!(targets.len() >= 24);
+    assert!(targets.iter().any(|t| t.rect.area().is_nan()));
+    assert!(targets.iter().any(|t| t.rect.area() == f64::INFINITY));
+    assert!(targets.iter().any(|t| t.rect.width == f64::NEG_INFINITY));
+    assert!(targets.iter().any(|t| t.rect.area() > 0.0 && t.rect.area().is_finite()));
+
+    let solver = SnapSolver::from_targets(targets);
+    let ids: Vec<&str> = solver.targets.iter().map(|t| t.id.as_str()).collect();
+    let expected: [&str; 28] = [
+        // Zero/clamped finite areas preserve input order under stable sort.
+        "neg-inf-w",
+        "nan-w-clamped",
+        "neg-inf-h",
+        "nan-h-clamped",
+        "neg-w-clamped",
+        "zero",
+        // Positive finite areas in ascending order.
+        "f-1",
+        "f-5",
+        "f-10",
+        "f-50",
+        "f-100",
+        "f-250",
+        "f-750",
+        "f-900",
+        "f-1500",
+        "f-2000",
+        "f-3000",
+        "f-4000",
+        "f-5000",
+        "f-6000",
+        // All non-finite areas (NaN and +Inf) map to +Inf, sort last, and keep input order.
+        "nan-inf-zero",
+        "inf-pos-1",
+        "nan-zero-inf",
+        "overflow-inf",
+        "nan-inf-neginf",
+        "inf-pos-2",
+        "nan-inf-zero-2",
+        "inf-pos-3",
+    ];
+    assert_eq!(ids, expected);
+    assert!(solver.targets[..20].iter().all(|t| t.rect.area().is_finite()));
+    assert!(solver.targets[20..].iter().all(|t| !t.rect.area().is_finite()));
+    assert!(solver.targets[..20]
+        .windows(2)
+        .all(|pair| pair[0].rect.area().total_cmp(&pair[1].rect.area()).is_le()));
+}

@@ -11,12 +11,18 @@
 use gdk4::prelude::*;
 use gtk4::prelude::*;
 
+/// Build an empty `0×0` `cairo::Region` so pointer clicks, drags, and scrolls pass straight through.
+pub(crate) fn create_empty_input_region() -> cairo::Region {
+    let empty = cairo::Region::create();
+    debug_assert_eq!(empty.num_rectangles(), 0);
+    empty
+}
+
 /// Apply an empty `0×0` `cairo::Region` input region onto `window`'s underlying `gdk4::Surface`
 /// so pointer clicks, drags, and scroll events pass 100% straight through to client windows below.
 pub fn apply_empty_input_region(window: &impl IsA<gtk4::Window>) {
     if let Some(surface) = window.as_ref().surface() {
-        let empty = cairo::Region::create();
-        debug_assert_eq!(empty.num_rectangles(), 0);
+        let empty = create_empty_input_region();
         surface.set_input_region(Some(&empty));
     }
 }

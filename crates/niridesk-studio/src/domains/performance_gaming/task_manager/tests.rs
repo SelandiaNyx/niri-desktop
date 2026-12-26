@@ -2,12 +2,14 @@
 
 use niridesk_design::{tr, validate_single_language_copy};
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{CpuTopologyInfo, OpenFdBreakdown, SocketState};
+use niridesk_sys::{CpuTopologyInfo, OpenFdBreakdown, ProcessEntry, SocketState};
 
+use super::ProcSortMode;
 use super::popover_inspect::{
     build_process_affinity_presets, format_fd_breakdown_pills, format_nice_value,
     format_socket_state_badge, process_priority_presets,
 };
+use super::process_rows::{cmp_cpu_percent_desc, sort_filtered_processes};
 
 
     #[test]
@@ -171,3 +173,138 @@ use super::popover_inspect::{
             }
         }
     }
+
+#[test]
+fn sort_filtered_processes_driftsort_handles_interleaved_non_finite_cpu_without_panic() {
+    use std::cmp::Ordering;
+
+    assert_eq!(cmp_cpu_percent_desc(f32::NAN, f32::NAN), Ordering::Equal);
+    assert_eq!(
+        cmp_cpu_percent_desc(f32::NAN, f32::INFINITY),
+        Ordering::Equal
+    );
+    assert_eq!(
+        cmp_cpu_percent_desc(f32::NEG_INFINITY, f32::INFINITY),
+        Ordering::Equal
+    );
+    assert_eq!(cmp_cpu_percent_desc(f32::MIN, f32::NAN), Ordering::Less);
+    assert_eq!(cmp_cpu_percent_desc(f32::NAN, f32::MIN), Ordering::Greater);
+    assert_eq!(cmp_cpu_percent_desc(0.0, -0.0), Ordering::Less);
+    assert_eq!(cmp_cpu_percent_desc(12.5, 42.0), Ordering::Greater);
+
+    let samples: [f32; 32] = [
+        f32::NAN,
+        15.0,
+        f32::INFINITY,
+        0.0,
+        f32::NEG_INFINITY,
+        88.5,
+        -f32::NAN,
+        2.5,
+        f32::from_bits(0x7fc0_0001),
+        -0.0,
+        54.25,
+        f32::NAN,
+        9.0,
+        f32::INFINITY,
+        -3.5,
+        31.0,
+        f32::NEG_INFINITY,
+        f32::MAX,
+        0.25,
+        f32::NAN,
+        f32::MIN,
+        15.0,
+        f32::INFINITY,
+        4.75,
+        -10.0,
+        f32::NAN,
+        73.0,
+        f32::NEG_INFINITY,
+        22.5,
+        -0.0,
+        f32::from_bits(0x7fc0_0002),
+        0.0,
+    ];
+
+    let entries: Vec<ProcessEntry> = samples
+        .iter()
+        .enumerate()
+        .map(|(i, &cpu)| ProcessEntry {
+            pid: 2000 + i as i32,
+            ppid: 1,
+            uid: 1000,
+            owned_by_current_user: true,
+            name: format!("proc-{i}"),
+            cmdline: String::new(),
+            cpu_percent: cpu,
+            rss_kib: (i as u64 + 1) * 512,
+            pss_kib: None,
+            cgroup_path: String::new(),
+            uses_drm_gpu: false,
+        })
+        .collect();
+
+    assert!(entries.len() >= 24);
+    let expected_finite = samples.iter().filter(|v| v.is_finite()).count();
+
+    // Non-search mode ignores relevance score across all 32 entries.
+    let mut rows: Vec<(u32, &ProcessEntry, Option<String>, Option<String>)> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, p)| ((i % 3) as u32 * 10, p, None, None))
+        .collect();
+    sort_filtered_processes(&mut rows, ProcSortMode::Cpu, false);
+    assert_eq!(rows.len(), samples.len());
+
+    let first_non_finite = rows
+        .iter()
+        .position(|r| !r.1.cpu_percent.is_finite())
+        .unwrap_or(rows.len());
+    assert_eq!(first_non_finite, expected_finite);
+    for pair in rows[..first_non_finite].windows(2) {
+        assert_ne!(
+            pair[0].1.cpu_percent.total_cmp(&pair[1].1.cpu_percent),
+            Ordering::Less,
+            "finite process CPU order violated: {} before {}",
+            pair[0].1.cpu_percent,
+            pair[1].1.cpu_percent
+        );
+    }
+    for r in &rows[first_non_finite..] {
+        assert!(!r.1.cpu_percent.is_finite());
+    }
+    for pair in rows[first_non_finite..].windows(2) {
+        assert!(
+            pair[0].1.effective_mem_kib() >= pair[1].1.effective_mem_kib(),
+            "non-finite process mem tie-breaker violated: {} before {}",
+            pair[0].1.effective_mem_kib(),
+            pair[1].1.effective_mem_kib()
+        );
+    }
+
+    // Search mode orders by relevance score first, then CPU descending with NaN at tail.
+    let mut search_rows: Vec<(u32, &ProcessEntry, Option<String>, Option<String>)> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (if i == 31 { 50 } else { 10 }, p, None, None))
+        .collect();
+    search_rows[0].0 = 5;
+    sort_filtered_processes(&mut search_rows, ProcSortMode::Cpu, true);
+    assert_eq!(search_rows[0].0, 50);
+    assert_eq!(search_rows[search_rows.len() - 1].0, 5);
+    let mid = &search_rows[1..search_rows.len() - 1];
+    let mid_non_finite = mid
+        .iter()
+        .position(|r| !r.1.cpu_percent.is_finite())
+        .unwrap_or(mid.len());
+    for pair in mid[..mid_non_finite].windows(2) {
+        assert_ne!(
+            pair[0].1.cpu_percent.total_cmp(&pair[1].1.cpu_percent),
+            Ordering::Less
+        );
+    }
+    for r in &mid[mid_non_finite..] {
+        assert!(!r.1.cpu_percent.is_finite());
+    }
+}

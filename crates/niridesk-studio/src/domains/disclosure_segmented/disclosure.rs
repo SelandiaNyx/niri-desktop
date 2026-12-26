@@ -16,7 +16,7 @@ use gtk4::prelude::*;
 
 use crate::domains::widgets_kit::set_pointer;
 
-fn disclosure_icon_name(expanded: bool) -> &'static str {
+pub(super) fn disclosure_icon_name(expanded: bool) -> &'static str {
     if expanded {
         "pan-down-symbolic"
     } else {

@@ -368,3 +368,127 @@ fn window_rules_security_bidi_quantifier_oversize_and_notify_guards() {
     assert!(build_notify_send_args("App", "Summary", "Body\u{2066}", 1).is_err());
     assert!(build_notify_send_args("App", "Summary", &"x".repeat(5000), 1).is_err());
 }
+
+#[test]
+fn window_rules_validation_and_codec_boundary_cases() {
+    // Regex length (512 ok, 513 err) and nesting depth (64 ok, 65 err) boundaries.
+    assert!(validate_window_rule_regex(&"a".repeat(512)).is_ok());
+    assert!(validate_window_rule_regex(&"a".repeat(513)).is_err());
+    let depth_64 = format!("{}a{}", "(".repeat(64), ")".repeat(64));
+    let depth_65 = format!("{}a{}", "(".repeat(65), ")".repeat(65));
+    assert!(validate_window_rule_regex(&depth_64).is_ok());
+    assert!(validate_window_rule_regex(&depth_65).is_err());
+    assert!(validate_window_rule_regex("(?:unclosed").is_err());
+    assert!(validate_window_rule_regex("(?i)").is_ok());
+    assert!(validate_window_rule_regex("(?i-m)").is_ok());
+
+    // Rule field exact bounds and whitespace normalization.
+    let boundary_rule = CustomWindowRule {
+        id: "r".repeat(64),
+        name: "n".repeat(128),
+        app_id_regex: "^ok$".into(),
+        title_regex: Some("   ".into()),
+        open_floating: false,
+        open_maximized: false,
+        open_fullscreen: false,
+        opacity: Some(0.2),
+        block_out_from_screencast: false,
+        default_column_width_proportion: Some(1.0),
+        open_on_workspace: Some("\t ".into()),
+        enabled: true,
+    };
+    let normalized = validate_custom_window_rule(&boundary_rule).unwrap();
+    assert_eq!(normalized.title_regex, None);
+    assert_eq!(normalized.open_on_workspace, None);
+
+    let mut over_id = boundary_rule.clone();
+    over_id.id = "r".repeat(65);
+    assert!(validate_custom_window_rule(&over_id).is_err());
+    let mut over_name = boundary_rule.clone();
+    over_name.name = "n".repeat(129);
+    assert!(validate_custom_window_rule(&over_name).is_err());
+    let mut over_ws = boundary_rule.clone();
+    over_ws.open_on_workspace = Some("w".repeat(65));
+    assert!(validate_custom_window_rule(&over_ws).is_err());
+    let mut exact_ws = boundary_rule.clone();
+    exact_ws.open_on_workspace = Some("w".repeat(64));
+    assert!(validate_custom_window_rule(&exact_ws).is_ok());
+
+    // Marker errors, duplicate IDs, CRLF marker preservation, and raw KDL fallback parsing.
+    let dup_begin = format!(
+        "{CUSTOM_WINDOW_RULES_BEGIN_MARKER}\n{CUSTOM_WINDOW_RULES_BEGIN_MARKER}\n{CUSTOM_WINDOW_RULES_END_MARKER}\n"
+    );
+    let unmatched_end = format!("{CUSTOM_WINDOW_RULES_END_MARKER}\n");
+    let unclosed_begin = format!("{CUSTOM_WINDOW_RULES_BEGIN_MARKER}\n");
+    assert!(upsert_custom_window_rules_in_kdl(&dup_begin, &[]).is_err());
+    assert!(upsert_custom_window_rules_in_kdl(&unmatched_end, &[]).is_err());
+    assert!(upsert_custom_window_rules_in_kdl(&unclosed_begin, &[]).is_err());
+    assert!(upsert_custom_window_rules_in_kdl("", &[normalized.clone(), normalized.clone()]).is_err());
+
+    let crlf = format!(
+        "window-rule {{ match app-id=\"^keep$\"; }}\r\n{CUSTOM_WINDOW_RULES_BEGIN_MARKER}\r\n{CUSTOM_WINDOW_RULES_END_MARKER}\r\n"
+    );
+    let crlf_cleared = upsert_custom_window_rules_in_kdl(&crlf, &[]).unwrap();
+    assert_eq!(crlf_cleared, "window-rule { match app-id=\"^keep$\"; }\r\n");
+
+    let raw_fallback = format!(
+        "{CUSTOM_WINDOW_RULES_BEGIN_MARKER}\n\
+         window-rule {{\n\
+             match app-id=r#\"^raw\\.app$\"# title=\"He said \\\"hi\\\"\"\n\
+             opacity 1.50\n\
+             default-column-width {{ proportion 0.10; }}\n\
+             open-on-workspace \"dev\"\n\
+         }}\n\
+         {CUSTOM_WINDOW_RULES_END_MARKER}\n"
+    );
+    let parsed_raw = parse_custom_window_rules_from_kdl(&raw_fallback);
+    assert_eq!(parsed_raw.len(), 1);
+    assert_eq!(parsed_raw[0].app_id_regex, r"^raw\.app$");
+    assert_eq!(parsed_raw[0].title_regex.as_deref(), Some("He said \"hi\""));
+    assert_eq!(parsed_raw[0].opacity, None);
+    assert_eq!(parsed_raw[0].default_column_width_proportion, None);
+    assert_eq!(parsed_raw[0].open_on_workspace.as_deref(), Some("dev"));
+}
+
+#[test]
+fn notify_args_and_history_boundary_cases() {
+    // Urgency mapping: 0=low, 1=normal, 2=critical, >2 clamps to critical.
+    assert_eq!(build_notify_send_args("App", "Sum", "", 0).unwrap()[3], "low");
+    assert_eq!(build_notify_send_args("App", "Sum", "   ", 1).unwrap().len(), 7);
+    assert_eq!(build_notify_send_args("App", "Sum", "line1\n\tline2", 99).unwrap()[3], "critical");
+    assert!(build_notify_send_args("App", "Sum", "bell\x07", 1).is_err());
+    assert!(build_notify_send_args("App", "Sum", "esc\x1b", 1).is_err());
+    assert!(build_notify_send_args("App\nLine", "Sum", "", 1).is_err());
+    assert!(build_notify_send_args("App", "Sum\tTab", "", 1).is_err());
+    assert!(build_notify_send_args(&"a".repeat(128), &"s".repeat(256), &"b".repeat(4096), 2).is_ok());
+    assert!(build_notify_send_args(&"a".repeat(129), "Sum", "", 1).is_err());
+    assert!(build_notify_send_args("App", &"s".repeat(257), "", 1).is_err());
+    assert!(build_notify_send_args("App", "Sum", &"b".repeat(4097), 1).is_err());
+
+    // Missing DB clear returns Ok(0); limit=0 clamps to 1 row on populated DB.
+    let dir = unique_temp_dir("niridesk-notif-bounds");
+    let db_path = dir.join("shell.db");
+    assert_eq!(clear_notification_history_from(&db_path).unwrap(), 0);
+    let store = StateStore::open_wal(&db_path).unwrap();
+    for i in 1..=2_u32 {
+        store
+            .insert_notification(&NewNotification {
+                external_id: Some(i),
+                app_name: format!("App{i}"),
+                app_icon: "".into(),
+                summary: format!("S{i}"),
+                body: "".into(),
+                category: "".into(),
+                urgency: 1,
+                actions: Vec::new(),
+                timestamp_ms: 1_700_000_000_000 + i64::from(i),
+                read: false,
+            })
+            .unwrap();
+    }
+    drop(store);
+    let rows = load_recent_notification_history_from(&db_path, 0).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].app_name, "App2");
+    let _ = fs::remove_dir_all(&dir);
+}

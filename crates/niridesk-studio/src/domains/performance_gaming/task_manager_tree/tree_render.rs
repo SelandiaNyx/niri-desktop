@@ -18,16 +18,33 @@ use super::formatters::localize_subprocess_role;
 use super::group_row::build_expandable_group_widget;
 use crate::domains::performance_gaming::task_manager::{
     DEFAULT_GROUP_DISPLAY_CAP, ProcScopeFilter, ProcSortMode, ProcessRowContext,
-    build_process_row_widget,
+    build_process_row_widget, cmp_cpu_percent_desc,
 };
 use crate::domains::{DesktopAppIndex, clear_box_children, score_search_match};
 
-struct FilteredGroup {
-    score: u32,
-    group: ProcessGroup,
+pub(super) struct FilteredGroup {
+    pub(super) score: u32,
+    pub(super) group: ProcessGroup,
     /// When search matched only specific child subprocesses (not the group headline),
     /// store the matching child PIDs so the group auto-expands directly onto them.
-    matched_child_pids: Option<HashSet<i32>>,
+    pub(super) matched_child_pids: Option<HashSet<i32>>,
+}
+
+pub(super) fn sort_filtered_groups(filtered_groups: &mut [FilteredGroup], sort: ProcSortMode) {
+    filtered_groups.sort_unstable_by(|a, b| {
+        b.score.cmp(&a.score).then_with(|| match sort {
+            ProcSortMode::Cpu => {
+                cmp_cpu_percent_desc(a.group.total_cpu_percent, b.group.total_cpu_percent)
+                    .then_with(|| b.group.total_mem_kib.cmp(&a.group.total_mem_kib))
+            }
+            ProcSortMode::Ram => b.group.total_mem_kib.cmp(&a.group.total_mem_kib),
+            ProcSortMode::Name => a
+                .group
+                .display_name
+                .to_ascii_lowercase()
+                .cmp(&b.group.display_name.to_ascii_lowercase()),
+        })
+    });
 }
 
 /// Populate `container` with Windows-style expandable application process groups.
@@ -198,22 +215,7 @@ pub(in crate::domains::performance_gaming) fn populate_grouped_process_tree(
     }
 
     if searching {
-        filtered_groups.sort_unstable_by(|a, b| {
-            b.score.cmp(&a.score).then_with(|| match sort {
-                ProcSortMode::Cpu => b
-                    .group
-                    .total_cpu_percent
-                    .partial_cmp(&a.group.total_cpu_percent)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| b.group.total_mem_kib.cmp(&a.group.total_mem_kib)),
-                ProcSortMode::Ram => b.group.total_mem_kib.cmp(&a.group.total_mem_kib),
-                ProcSortMode::Name => a
-                    .group
-                    .display_name
-                    .to_ascii_lowercase()
-                    .cmp(&b.group.display_name.to_ascii_lowercase()),
-            })
-        });
+        sort_filtered_groups(&mut filtered_groups, sort);
     }
 
     let total_groups = filtered_groups.len();

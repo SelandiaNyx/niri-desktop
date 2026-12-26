@@ -5,12 +5,20 @@
 //! - Verify badge CSS class swapping, icon size clamping and fallback handling, ellipsize setup,
 //!   clamp dimensions, scroller policies, `DomainFrame` sub-tab wiring, and card/header layouts
 //!   on `crate::run_on_adw_test_thread`.
+//! - Exercise pure-Rust badge, dialog cancel-label, icon fallback, sanitization, and boundary
+//!   helpers with zero GTK display initialization (empty, whitespace, Bidi, CJK, and extremes).
 //!
 //! Does NOT present blocking modal `AlertDialog` windows, touch host config files, or use D-Bus.
 
 use gtk4::prelude::*;
 use niridesk_ipc::StudioTab;
 
+use super::badges_dialogs::{BADGE_VARIANT_CLASSES, badge_css_class, confirm_cancel_label};
+use super::icons_text::{
+    FALLBACK_ICON_NAME, ICON_EXTENSIONS, ICON_MAX_PX, ICON_MIN_PX, clamp_icon_pixel_size,
+    normalize_ellipsize_max_chars, normalize_preferred_app_icon, resolve_app_icon_theme_name,
+    resolve_safe_icon_name,
+};
 use super::*;
 use crate::domains::coordinator::DomainCoordinator;
 
@@ -185,4 +193,216 @@ fn headers_empty_state_hero_and_section_card_contracts() {
             .map(|l| l.next_sibling().is_some());
         assert_eq!(no_sub_count, Some(false));
     });
+}
+
+#[test]
+fn pure_badge_css_class_mapping_and_variant_invariants() {
+    let cases = [
+        (BadgeKind::Neutral, None),
+        (BadgeKind::Accent, Some("nd-badge-accent")),
+        (BadgeKind::Ok, Some("nd-badge-ok")),
+        (BadgeKind::Warn, Some("nd-badge-warn")),
+        (BadgeKind::Err, Some("nd-badge-err")),
+    ];
+    for (kind, expected) in cases {
+        let copied = kind;
+        assert_eq!(copied, kind);
+        assert_eq!(badge_css_class(kind), expected);
+        if let Some(cls) = expected {
+            assert!(BADGE_VARIANT_CLASSES.contains(&cls));
+            assert!(cls.starts_with("nd-badge-"));
+            assert_ne!(cls, "nd-badge");
+        }
+    }
+    assert_eq!(BADGE_VARIANT_CLASSES.len(), 4);
+    for (idx, cls) in BADGE_VARIANT_CLASSES.iter().enumerate() {
+        assert!(!BADGE_VARIANT_CLASSES[idx + 1..].contains(cls));
+    }
+}
+
+#[test]
+fn pure_confirm_cancel_label_handles_empty_ascii_bidi_and_cjk() {
+    let cancel_cases = [
+        ("", ""),
+        ("   \t\n", "\r\n "),
+        ("Delete item", "Delete"),
+        ("Delete", "حذف"),
+        ("حذف الملف", "מחק"),
+        ("\u{202E}evil\u{202C}", "ok"),
+        ("\u{2066}Confirm\u{2069}", "\u{200F}Apply\u{200E}"),
+        ("⚠️ 100%", "OK ✓"),
+    ];
+    for (heading, accept) in cancel_cases {
+        assert_eq!(
+            confirm_cancel_label(heading, accept),
+            "Cancel",
+            "expected English cancel label for ({heading:?}, {accept:?})"
+        );
+    }
+
+    let cjk_cases = [
+        ("删除配置", "Delete"),
+        ("Confirm", "应用"),
+        ("确认重置", "重置"),
+        ("ひらがな", "OK"),
+        ("カタカナ", "OK"),
+        ("한국어", "OK"),
+        ("Fullwidth！", "OK"),
+        ("\u{200F}删除\u{200E}", "OK"),
+        ("\u{20000}", "OK"),
+        ("Confirm", "\u{3400}"),
+    ];
+    for (heading, accept) in cjk_cases {
+        assert_eq!(
+            confirm_cancel_label(heading, accept),
+            "取消",
+            "expected CJK cancel label for ({heading:?}, {accept:?})"
+        );
+    }
+}
+
+#[test]
+fn pure_icon_pixel_size_ellipsize_and_clamp_boundaries() {
+    assert_eq!(ICON_MIN_PX, 16);
+    assert_eq!(ICON_MAX_PX, 64);
+    assert_eq!(clamp_icon_pixel_size(i32::MIN), 16);
+    assert_eq!(clamp_icon_pixel_size(-100), 16);
+    assert_eq!(clamp_icon_pixel_size(0), 16);
+    assert_eq!(clamp_icon_pixel_size(15), 16);
+    assert_eq!(clamp_icon_pixel_size(16), 16);
+    assert_eq!(clamp_icon_pixel_size(32), 32);
+    assert_eq!(clamp_icon_pixel_size(64), 64);
+    assert_eq!(clamp_icon_pixel_size(65), 64);
+    assert_eq!(clamp_icon_pixel_size(200), 64);
+    assert_eq!(clamp_icon_pixel_size(i32::MAX), 64);
+
+    assert_eq!(normalize_ellipsize_max_chars(i32::MIN), None);
+    assert_eq!(normalize_ellipsize_max_chars(-1), None);
+    assert_eq!(normalize_ellipsize_max_chars(0), None);
+    assert_eq!(normalize_ellipsize_max_chars(1), Some(1));
+    assert_eq!(normalize_ellipsize_max_chars(24), Some(24));
+    assert_eq!(normalize_ellipsize_max_chars(30), Some(30));
+    assert_eq!(normalize_ellipsize_max_chars(i32::MAX), Some(i32::MAX));
+
+    assert_eq!(STUDIO_CLAMP_TIGHTEN_PX, 900);
+    assert_eq!(STUDIO_CLAMP_MAX_PX, 1120);
+}
+
+#[test]
+fn pure_normalize_preferred_app_icon_handles_empty_whitespace_bidi_and_cjk() {
+    assert_eq!(normalize_preferred_app_icon(None), None);
+    assert_eq!(normalize_preferred_app_icon(Some("")), None);
+    assert_eq!(normalize_preferred_app_icon(Some("   \t\n\r  ")), None);
+    assert_eq!(
+        normalize_preferred_app_icon(Some("  firefox  ")),
+        Some("firefox")
+    );
+    assert_eq!(
+        normalize_preferred_app_icon(Some("  /usr/share/pixmaps/app icon.png \n")),
+        Some("/usr/share/pixmaps/app icon.png")
+    );
+    assert_eq!(
+        normalize_preferred_app_icon(Some("  应用图标.png  ")),
+        Some("应用图标.png")
+    );
+    assert_eq!(
+        normalize_preferred_app_icon(Some(" \u{202E}icon\u{202C} ")),
+        Some("\u{202E}icon\u{202C}")
+    );
+}
+
+#[test]
+fn pure_resolve_safe_icon_name_fallback_order_and_edge_cases() {
+    let mut probes = Vec::new();
+    let hit = resolve_safe_icon_name(Some("preferred-sym"), "fallback-sym", |name| {
+        probes.push(name.to_string());
+        name == "preferred-sym"
+    });
+    assert_eq!(hit, "preferred-sym");
+    assert_eq!(probes, vec!["preferred-sym"]);
+
+    let mut probes = Vec::new();
+    let empty_pref = resolve_safe_icon_name(Some(""), "fallback-sym", |name| {
+        probes.push(name.to_string());
+        name == "fallback-sym"
+    });
+    assert_eq!(empty_pref, "fallback-sym");
+    assert_eq!(probes, vec!["fallback-sym"]);
+
+    let mut probes = Vec::new();
+    let none_pref = resolve_safe_icon_name(None, "fallback-sym", |name| {
+        probes.push(name.to_string());
+        name == "fallback-sym"
+    });
+    assert_eq!(none_pref, "fallback-sym");
+    assert_eq!(probes, vec!["fallback-sym"]);
+
+    let miss_all = resolve_safe_icon_name(Some("missing"), "also-missing", |_| false);
+    assert_eq!(miss_all, FALLBACK_ICON_NAME);
+    assert_eq!(FALLBACK_ICON_NAME, "emblem-system-symbolic");
+
+    let cjk_miss = resolve_safe_icon_name(Some("缺失图标"), "", |_| false);
+    assert_eq!(cjk_miss, FALLBACK_ICON_NAME);
+
+    let bidi_hit = resolve_safe_icon_name(
+        Some("\u{202E}rtl-icon\u{202C}"),
+        "fallback-sym",
+        |name| name == "\u{202E}rtl-icon\u{202C}",
+    );
+    assert_eq!(bidi_hit, "\u{202E}rtl-icon\u{202C}");
+}
+
+#[test]
+fn pure_resolve_app_icon_theme_name_case_extension_and_probe_order() {
+    for ext in ICON_EXTENSIONS {
+        assert!(ext.starts_with('.'));
+        assert_eq!(ext, ext.to_ascii_lowercase());
+        let name = format!("demo{ext}");
+        let resolved = resolve_app_icon_theme_name(&name, |candidate| candidate == "demo");
+        assert_eq!(resolved.as_deref(), Some("demo"));
+    }
+
+    let mut probes = Vec::new();
+    let exact = resolve_app_icon_theme_name("Steam", |name| {
+        probes.push(name.to_string());
+        name == "Steam"
+    });
+    assert_eq!(exact.as_deref(), Some("Steam"));
+    assert_eq!(probes, vec!["Steam"]);
+
+    let mut probes = Vec::new();
+    let lower = resolve_app_icon_theme_name("Steam", |name| {
+        probes.push(name.to_string());
+        name == "steam"
+    });
+    assert_eq!(lower.as_deref(), Some("steam"));
+    assert_eq!(probes, vec!["Steam", "steam"]);
+
+    let mut probes = Vec::new();
+    let stem_lower = resolve_app_icon_theme_name("MyApp.png", |name| {
+        probes.push(name.to_string());
+        name == "myapp"
+    });
+    assert_eq!(stem_lower.as_deref(), Some("myapp"));
+    assert_eq!(probes, vec!["MyApp.png", "myapp.png", "MyApp", "myapp"]);
+
+    let mut probes = Vec::new();
+    let no_dup = resolve_app_icon_theme_name("steam.png", |name| {
+        probes.push(name.to_string());
+        false
+    });
+    assert_eq!(no_dup, None);
+    assert_eq!(probes, vec!["steam.png", "steam"]);
+
+    // Case-sensitive `strip_suffix`: uppercase `.PNG` falls back via lowercase full name.
+    let upper_ext_full =
+        resolve_app_icon_theme_name("Foo.PNG", |name| name == "foo.png");
+    assert_eq!(upper_ext_full.as_deref(), Some("foo.png"));
+    let upper_ext_stem = resolve_app_icon_theme_name("Foo.PNG", |name| name == "foo");
+    assert_eq!(upper_ext_stem, None);
+
+    // Empty, bare extension, CJK, and Bidi inputs never panic on miss.
+    for edge in ["", ".png", "图标.svg", "\u{202E}app\u{202C}.ico"] {
+        assert_eq!(resolve_app_icon_theme_name(edge, |_| false), None);
+    }
 }

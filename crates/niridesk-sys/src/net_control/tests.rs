@@ -308,3 +308,330 @@ fn rejects_ipv4_zone_id_and_overlong_nm_connection_names() {
     let parsed = parse_nmcli_device_show(raw);
     assert_eq!(parsed[0].dns_servers, vec!["1.1.1.1".to_string()]);
 }
+
+const ALL_17_BIDI: [char; 17] = [
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
+    '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}',
+    '\u{2068}', '\u{2069}', '\u{FEFF}',
+];
+
+fn owned_strs(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| (*s).to_string()).collect()
+}
+
+#[test]
+fn dual_stack_dns_presets_match_all_providers_canonically() {
+    assert_eq!(DnsPreset::ALL.len(), 5);
+    assert!(DnsPreset::AutomaticDhcp.ipv4_servers().is_empty());
+    assert!(DnsPreset::AutomaticDhcp.ipv6_servers().is_empty());
+
+    let expanded_pairs = [
+        (
+            DnsPreset::Cloudflare,
+            ["1.1.1.1", "1.0.0.1"],
+            ["2606:4700:4700:0:0:0:0:1111", "2606:4700:4700:0:0:0:0:1001"],
+        ),
+        (
+            DnsPreset::Quad9,
+            ["9.9.9.9", "149.112.112.112"],
+            ["2620:00fe:0000:0000:0000:0000:0000:00fe", "2620:00fe::0009"],
+        ),
+        (
+            DnsPreset::Google,
+            ["8.8.8.8", "8.8.4.4"],
+            ["2001:4860:4860:0:0:0:0:8888", "2001:4860:4860:0:0:0:0:8844"],
+        ),
+        (
+            DnsPreset::AliDns,
+            ["223.5.5.5", "223.6.6.6"],
+            ["2400:3200:0:0:0:0:0:1", "2400:3200:baba:0:0:0:0:1"],
+        ),
+    ];
+
+    for (preset, v4_pair, v6_expanded) in expanded_pairs {
+        let v4 = preset.ipv4_servers();
+        let v6 = preset.ipv6_servers();
+        assert_eq!(v4.len(), 2);
+        assert_eq!(v6.len(), 2);
+        assert!(v4.iter().all(|s| s.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_ipv4())));
+        assert!(v6.iter().all(|s| s.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_ipv6())));
+
+        // IPv4-only, IPv6-only (expanded), dual-stack, and primary-v4 + secondary-v6 all match.
+        assert_eq!(detect_matching_dns_preset(&owned_strs(&[v4_pair[0]])), Some(preset));
+        assert_eq!(detect_matching_dns_preset(&owned_strs(&v4_pair)), Some(preset));
+        assert_eq!(detect_matching_dns_preset(&owned_strs(&[v6_expanded[0]])), Some(preset));
+        assert_eq!(detect_matching_dns_preset(&owned_strs(&v6_expanded)), Some(preset));
+        assert_eq!(
+            detect_matching_dns_preset(&owned_strs(&[v4_pair[0], v6_expanded[0]])),
+            Some(preset)
+        );
+        assert_eq!(
+            detect_matching_dns_preset(&owned_strs(&[v4_pair[0], v6_expanded[1]])),
+            Some(preset)
+        );
+
+        // Reversed primary/secondary alone must not match the preset.
+        assert_eq!(detect_matching_dns_preset(&owned_strs(&[v4_pair[1], v4_pair[0]])), None);
+        assert_eq!(
+            detect_matching_dns_preset(&owned_strs(&[v6_expanded[1], v6_expanded[0]])),
+            None
+        );
+
+        // Dual-stack nmcli args always set both ipv4.* and ipv6.* ignore-auto-dns=yes.
+        let args = build_nmcli_dns_modify_args("Uplink", preset)
+            .expect("static preset args must build");
+        assert_eq!(
+            args,
+            vec![
+                "connection".to_string(),
+                "modify".to_string(),
+                "id".to_string(),
+                "Uplink".to_string(),
+                "ipv4.dns".to_string(),
+                v4.join(" "),
+                "ipv4.ignore-auto-dns".to_string(),
+                "yes".to_string(),
+                "ipv6.dns".to_string(),
+                v6.join(" "),
+                "ipv6.ignore-auto-dns".to_string(),
+                "yes".to_string(),
+            ]
+        );
+    }
+
+    // Whitespace padding and blank entries are ignored around a valid dual-stack list.
+    assert_eq!(
+        detect_matching_dns_preset(&owned_strs(&["", "  \t ", " 1.1.1.1 ", "\t2606:4700:4700::1111\n"])),
+        Some(DnsPreset::Cloudflare)
+    );
+    assert_eq!(
+        detect_matching_dns_preset(&owned_strs(&["2606:4700:4700::1111%enp3s0.1"])),
+        Some(DnsPreset::Cloudflare)
+    );
+}
+
+#[test]
+fn ipv6_dns_leak_guard_rejects_mismatched_and_malformed_resolvers() {
+    let cases: &[&[&str]] = &[
+        // Empty / blank lists
+        &[],
+        &["", "   \t\n "],
+        // Cross-provider IPv6 leaks paired with preset IPv4
+        &["1.1.1.1", "2001:4860:4860::8888"],
+        &["9.9.9.9", "2606:4700:4700::1111"],
+        &["8.8.8.8", "2400:3200::1"],
+        &["223.5.5.5", "2620:fe::fe"],
+        // ISP / link-local / IPv4-mapped IPv6 leaks
+        &["1.1.1.1", "2001:db8::53"],
+        &["1.1.1.1", "fe80::1%eth0"],
+        &["1.1.1.1", "::ffff:1.1.1.1"],
+        &["1.1.1.1", "2606:4700:4700::1111", "2001:db8::99"],
+        // Preset IPv6 leaked with LAN IPv4 or mixed IPv4 providers
+        &["2606:4700:4700::1111", "192.168.1.1"],
+        &["1.1.1.1", "8.8.8.8"],
+        // Malformed IPv6 zone IDs and invalid tokens
+        &["2606:4700:4700::1111%"],
+        &["2606:4700:4700::1111%eth0;rm"],
+        &["fe80::1%eth 0"],
+        &["1.1.1.1", "not-an-ip"],
+        &["1.1.1.1\u{202E}"],
+    ];
+    for list in cases {
+        assert_eq!(
+            detect_matching_dns_preset(&owned_strs(list)),
+            None,
+            "expected None for DNS list {list:?}"
+        );
+    }
+}
+
+#[test]
+fn remote_service_allowlist_and_polkit_argv_contain_no_extra_units_or_flags() {
+    assert_eq!(
+        ALLOWED_REMOTE_SERVICE_UNITS,
+        &["sshd.service", "tailscaled.service"]
+    );
+    assert_eq!(RemoteServiceKind::ALL.len(), ALLOWED_REMOTE_SERVICE_UNITS.len());
+
+    for (kind, unit) in [
+        (RemoteServiceKind::Sshd, "sshd.service"),
+        (RemoteServiceKind::Tailscaled, "tailscaled.service"),
+    ] {
+        assert_eq!(kind.unit_name(), unit);
+        for (enable, verb) in [(true, "enable"), (false, "disable")] {
+            let args = build_remote_service_polkit_args(kind, enable);
+            assert_eq!(args, vec!["systemctl", verb, "--now", unit]);
+            assert!(!args.iter().any(|a| a.contains(';') || a.contains(' ') || a.contains('\0')));
+        }
+    }
+}
+
+#[test]
+fn nm_connection_validation_rejects_bidi_controls_and_utf8_overlength() {
+    // All 17 canonical Bidi/invisible format characters must be rejected.
+    for ch in ALL_17_BIDI {
+        let hostile = format!("Home{ch}WiFi");
+        assert!(
+            matches!(
+                build_nmcli_dns_modify_args(&hostile, DnsPreset::Cloudflare),
+                Err(SystemOpsError::Validation(_))
+            ),
+            "expected Validation error for Bidi char {ch:?}"
+        );
+    }
+
+    // C0, DEL, C1 controls, leading dashes (including after Unicode whitespace), and blanks.
+    for hostile in [
+        "",
+        "   \t",
+        "-",
+        "--system",
+        "\u{00A0}-evil",
+        "bad\x01conn",
+        "bad\rconn",
+        "bad\tconn",
+        "bad\x1b[31mconn",
+        "bad\x7fconn",
+        "bad\u{0085}conn",
+        "bad\u{009F}conn",
+    ] {
+        assert!(
+            matches!(
+                build_nmcli_dns_modify_args(hostile, DnsPreset::Quad9),
+                Err(SystemOpsError::Validation(_))
+            ),
+            "expected Validation error for hostile connection name {hostile:?}"
+        );
+    }
+
+    // Byte-length boundary: 256 bytes allowed, 257 bytes rejected (both ASCII and UTF-8).
+    let exact_ascii = "a".repeat(256);
+    assert!(build_nmcli_dns_modify_args(&exact_ascii, DnsPreset::Google).is_ok());
+    let utf8_ok = "你".repeat(85); // 255 bytes
+    assert!(build_nmcli_dns_modify_args(&utf8_ok, DnsPreset::Google).is_ok());
+    let utf8_too_long = "你".repeat(86); // 258 bytes
+    assert!(matches!(
+        build_nmcli_dns_modify_args(&utf8_too_long, DnsPreset::Google),
+        Err(SystemOpsError::Validation(_))
+    ));
+
+    // Shell metacharacters without leading dash/control/Bidi stay allowed (direct argv, no shell).
+    let tricky = "Cafe's Wi-Fi (5G) $HOME; id";
+    let args = build_nmcli_dns_modify_args(tricky, DnsPreset::AliDns)
+        .expect("direct-argv connection name should be accepted");
+    assert_eq!(args[3], tricky);
+
+    // primary_active_nm_connection skips hostile connection names and picks a clean uplink.
+    let ifaces = vec![
+        NetworkInterfaceSummary {
+            device: "enp1s0".to_string(),
+            kind: "ethernet".to_string(),
+            state: "100 (connected)".to_string(),
+            connection: "Evil\u{202E}LAN".to_string(),
+            gateway: Some("10.0.0.1".to_string()),
+            ..NetworkInterfaceSummary::default()
+        },
+        NetworkInterfaceSummary {
+            device: "enp2s0".to_string(),
+            kind: "ethernet".to_string(),
+            state: "100 (connected)".to_string(),
+            connection: "-dashed-name".to_string(),
+            gateway: Some("10.0.0.1".to_string()),
+            ..NetworkInterfaceSummary::default()
+        },
+        NetworkInterfaceSummary {
+            device: "wlan0".to_string(),
+            kind: "wifi".to_string(),
+            state: "100 (connected)".to_string(),
+            connection: "Studio 5G".to_string(),
+            gateway: Some("192.168.1.1".to_string()),
+            ..NetworkInterfaceSummary::default()
+        },
+    ];
+    let primary = primary_active_nm_connection(&ifaces).expect("clean fallback uplink");
+    assert_eq!(primary.device, "wlan0");
+    assert_eq!(primary.connection, "Studio 5G");
+}
+
+#[test]
+fn parses_malformed_resolv_conf_and_nmcli_edge_cases() {
+    assert!(parse_resolv_conf_nameservers("").is_empty());
+    assert!(parse_resolv_conf_nameservers("# only comment\n; legacy\n   \r\n").is_empty());
+
+    let hostile_resolv = "\
+NAMESERVER 1.1.1.1\r\n\
+options ndots:5\r\n\
+nameserver\r\n\
+nameserver #empty\r\n\
+nameserver ;empty\r\n\
+nameserver 999.999.999.999\r\n\
+nameserver 1.1.1.1:53\r\n\
+nameserver [::1]\r\n\
+nameserver 1.1.1.1/24\r\n\
+nameserver fe80::1%\r\n\
+nameserver fe80::1%eth/0\r\n\
+nameserver fe80::1%eth;0\r\n\
+nameserver 1.1.1.1\u{202E}\r\n\
+nameserver 1.1.1.1\x00\r\n\
+nameserver 1.1.1.1#inline\r\n\
+nameserver 8.8.8.8;inline\r\n\
+nameserver 9.9.9.9 trailing-ignored\r\n\
+nameserver fe80::1%enp3s0_v1.2-a\r\n\
+nameserver 1.1.1.1\r\n\
+";
+    assert_eq!(
+        parse_resolv_conf_nameservers(hostile_resolv),
+        owned_strs(&[
+            "fe80::1%eth",
+            "1.1.1.1",
+            "8.8.8.8",
+            "9.9.9.9",
+            "fe80::1%enp3s0_v1.2-a",
+        ])
+    );
+
+    // nmcli parser: CRLF, missing colon, consecutive devices without blank line, trailing escape,
+    // unknown escape sequence, uppercase LOOPBACK, `--` sentinel, and invalid DNS with Bidi char.
+    let nmcli_edge = concat!(
+        "line-without-colon\r\n",
+        "GENERAL.DEVICE:lo0\r\n",
+        "GENERAL.TYPE:LOOPBACK\r\n",
+        "GENERAL.DEVICE:eth0\r\n",
+        "GENERAL.TYPE:ethernet\r\n",
+        "GENERAL.STATE:100 (connected)\r\n",
+        "GENERAL.CONNECTION:Lab\\xNet\\\r\n",
+        "GENERAL.HWADDR:--\r\n",
+        "IP4.DNS[1]:1.1.1.1\u{202E}\r\n",
+        "IP4.DNS[2]:1.1.1.1\r\n",
+        "IP6.DNS[1]:fe80\\:\\:1%eth0;bad\r\n",
+        "IP6.DNS[2]:2606\\:4700\\:4700\\:\\:1111\r\n",
+        "GENERAL.DEVICE:virbr0\r\n",
+        "GENERAL.TYPE:bridge\r\n",
+        "GENERAL.STATE:100 (connected)\r\n",
+        "IP4.ADDRESS[1]:192.168.122.1/24\r\n",
+    );
+    let parsed = parse_nmcli_device_show(nmcli_edge);
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].device, "eth0");
+    assert_eq!(parsed[0].connection, "Lab\\xNet\\");
+    assert_eq!(parsed[0].mac, None);
+    assert_eq!(parsed[0].dns_servers, owned_strs(&["1.1.1.1", "2606:4700:4700::1111"]));
+    assert_eq!(parsed[1].device, "virbr0");
+
+    // External virtual bridge without gateway is hidden while real uplink is present.
+    let shown = select_display_interfaces(&parsed);
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].device, "eth0");
+
+    // When only DNS/external bridges exist, fallback keeps non-empty DNS entries visible.
+    let dns_only = vec![NetworkInterfaceSummary {
+        device: "resolv.conf".to_string(),
+        kind: "dns".to_string(),
+        state: "configured".to_string(),
+        dns_servers: owned_strs(&["9.9.9.9"]),
+        ..NetworkInterfaceSummary::default()
+    }];
+    let shown_fallback = select_display_interfaces(&dns_only);
+    assert_eq!(shown_fallback.len(), 1);
+    assert_eq!(shown_fallback[0].device, "resolv.conf");
+}

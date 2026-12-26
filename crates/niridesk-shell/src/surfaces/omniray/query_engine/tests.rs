@@ -707,3 +707,68 @@ fn omniray_v6_clipboard_and_command_prefix_modes_stay_isolated() {
         );
     }
 }
+
+#[test]
+fn cmp_score_desc_driftsort_handles_interleaved_nan_infinities_and_finite_values() {
+    assert_eq!(cmp_score_desc(0.0, f64::NAN), Ordering::Less);
+    assert_eq!(cmp_score_desc(f64::MIN, f64::INFINITY), Ordering::Less);
+    assert_eq!(cmp_score_desc(f64::MIN, f64::NEG_INFINITY), Ordering::Less);
+    assert_eq!(cmp_score_desc(f64::NAN, f64::INFINITY), Ordering::Equal);
+    assert_eq!(cmp_score_desc(f64::NAN, -f64::NAN), Ordering::Equal);
+
+    let mut rows: Vec<(f64, u8, usize)> = vec![
+        (f64::NAN, 1, 0),
+        (120.5, 0, 1),
+        (f64::INFINITY, 2, 2),
+        (-10.0, 1, 3),
+        (0.0, 0, 4),
+        (f64::NEG_INFINITY, 0, 5),
+        (-f64::NAN, 2, 6),
+        (245.0, 0, 7),
+        (120.5, 1, 8),
+        (f64::MIN, 0, 9),
+        (f64::NAN, 0, 10),
+        (42.25, 2, 11),
+        (-0.0, 0, 12),
+        (f64::MAX, 1, 13),
+        (f64::INFINITY, 0, 14),
+        (120.5, 0, 15),
+        (f64::MIN_POSITIVE, 1, 16),
+        (f64::NEG_INFINITY, 1, 17),
+        (-f64::NAN, 0, 18),
+        (0.5, 2, 19),
+        (f64::from_bits(1), 0, 20),
+        (f64::NAN, 2, 21),
+        (88.0, 1, 22),
+        (-1e-12, 0, 23),
+        (f64::INFINITY, 1, 24),
+        (12.0, 0, 25),
+        (f64::NEG_INFINITY, 2, 26),
+        (245.0, 1, 27),
+        (-250.0, 2, 28),
+        (f64::NAN, 1, 29),
+        (1.0, 0, 30),
+        (-f64::MIN_POSITIVE, 2, 31),
+    ];
+    assert!(rows.len() >= 24);
+
+    rows.sort_by(|a, b| {
+        cmp_score_desc(a.0, b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+
+    let finite_count = rows.iter().take_while(|r| r.0.is_finite()).count();
+    assert_eq!(finite_count, 20);
+    assert!(rows[finite_count..].iter().all(|r| !r.0.is_finite()));
+
+    for pair in rows[..finite_count].windows(2) {
+        assert_ne!(cmp_score_desc(pair[0].0, pair[1].0), Ordering::Greater);
+        if cmp_score_desc(pair[0].0, pair[1].0) == Ordering::Equal {
+            assert!((pair[0].1, pair[0].2) <= (pair[1].1, pair[1].2));
+        }
+    }
+    for pair in rows[finite_count..].windows(2) {
+        assert!((pair[0].1, pair[0].2) <= (pair[1].1, pair[1].2));
+    }
+}

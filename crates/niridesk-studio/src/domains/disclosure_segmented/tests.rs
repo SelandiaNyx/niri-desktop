@@ -4,6 +4,8 @@
 //! Responsibilities:
 //! - Verify GTK4 widget structure, CSS classes, tooltips, and weak-reference lifecycle safety
 //!   using `crate::run_on_adw_test_thread`.
+//! - Exercise pure-Rust disclosure icon, tile-grid boundary clamping, and segmented guard helpers
+//!   with zero GTK display initialization.
 //! - Confirm `SegmentedControl` suppression semantics, `WeakSegmentedControl` post-drop no-ops,
 //!   and `build_disclosure` ancestor-chain preservation across collapse/expand transitions.
 //!
@@ -14,6 +16,9 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 
+use super::disclosure::disclosure_icon_name;
+use super::grids_controls::{clamp_grid_max_cols, normalize_min_child_width};
+use super::segmented::{is_callback_allowed, should_activate_option};
 use super::*;
 
 fn find_toggle_buttons(container: &gtk4::Box) -> Vec<gtk4::ToggleButton> {
@@ -261,4 +266,58 @@ fn grids_pills_clear_box_and_labeled_field_contracts() {
         }
         assert_eq!(count.get(), 2);
     });
+}
+
+#[test]
+fn pure_disclosure_icon_name_maps_both_states() {
+    let expanded = disclosure_icon_name(true);
+    let collapsed = disclosure_icon_name(false);
+    assert_eq!(expanded, "pan-down-symbolic");
+    assert_eq!(collapsed, "pan-end-symbolic");
+    assert_ne!(expanded, collapsed);
+    assert!(expanded.ends_with("-symbolic"));
+    assert!(collapsed.ends_with("-symbolic"));
+}
+
+#[test]
+fn pure_tile_grid_column_and_min_width_boundaries() {
+    assert_eq!(clamp_grid_max_cols(0), 1);
+    assert_eq!(clamp_grid_max_cols(1), 1);
+    assert_eq!(clamp_grid_max_cols(2), 2);
+    assert_eq!(clamp_grid_max_cols(4), 4);
+    assert_eq!(clamp_grid_max_cols(u32::MAX), u32::MAX);
+
+    assert_eq!(normalize_min_child_width(i32::MIN), None);
+    assert_eq!(normalize_min_child_width(-1), None);
+    assert_eq!(normalize_min_child_width(0), None);
+    assert_eq!(normalize_min_child_width(1), Some(1));
+    assert_eq!(normalize_min_child_width(180), Some(180));
+    assert_eq!(normalize_min_child_width(i32::MAX), Some(i32::MAX));
+}
+
+#[test]
+fn pure_segmented_activation_and_callback_guards() {
+    assert!(should_activate_option(0_usize, 0_usize, false));
+    assert!(!should_activate_option(0_usize, 0_usize, true));
+    assert!(!should_activate_option(0_usize, usize::MAX, false));
+    assert!(!should_activate_option(0_usize, usize::MAX, true));
+
+    assert!(should_activate_option("", "", false));
+    assert!(should_activate_option("选项一", "选项一", false));
+    assert!(!should_activate_option("选项一", "选项二", false));
+    assert!(should_activate_option(
+        "\u{202E}rtl\u{202C}",
+        "\u{202E}rtl\u{202C}",
+        false
+    ));
+    assert!(!should_activate_option(
+        "\u{202E}rtl\u{202C}",
+        "rtl",
+        false
+    ));
+
+    assert!(!is_callback_allowed(true, true));
+    assert!(!is_callback_allowed(true, false));
+    assert!(!is_callback_allowed(false, false));
+    assert!(is_callback_allowed(false, true));
 }

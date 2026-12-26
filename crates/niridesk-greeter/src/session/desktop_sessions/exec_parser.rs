@@ -24,6 +24,13 @@ const DESKTOP_FIELD_CODES: &[char] = &[
     'f', 'F', 'u', 'U', 'd', 'D', 'n', 'N', 'i', 'c', 'k', 'v', 'm',
 ];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QuoteState {
+    None,
+    Double,
+    Single,
+}
+
 /// Parse a FreeDesktop `.desktop` `Exec=` command string into an `argv` vector:
 /// - handles double quotes (`"..."`) with `\"`, `\\`, `\$`, `` \` `` unescaping,
 /// - handles single quotes (`'...'`) literally,
@@ -38,13 +45,13 @@ pub fn parse_desktop_exec(input: &str) -> Result<Vec<String>, SessionParseError>
     let mut token_stripped_field_code = false;
 
     let mut chars = input.chars().peekable();
-    let mut quote: Option<char> = None;
+    let mut quote = QuoteState::None;
 
     while let Some(ch) = chars.next() {
         match quote {
-            Some('"') => match ch {
+            QuoteState::Double => match ch {
                 '"' => {
-                    quote = None;
+                    quote = QuoteState::None;
                 }
                 '\\' => {
                     if let Some(next) = chars.next() {
@@ -68,15 +75,14 @@ pub fn parse_desktop_exec(input: &str) -> Result<Vec<String>, SessionParseError>
                 }
                 other => current.push(other),
             },
-            Some('\'') => {
+            QuoteState::Single => {
                 if ch == '\'' {
-                    quote = None;
+                    quote = QuoteState::None;
                 } else {
                     current.push(ch);
                 }
             }
-            Some(_) => unreachable!(),
-            None => match ch {
+            QuoteState::None => match ch {
                 c if c.is_whitespace() => {
                     if in_token {
                         push_parsed_token(
@@ -90,8 +96,13 @@ pub fn parse_desktop_exec(input: &str) -> Result<Vec<String>, SessionParseError>
                         token_stripped_field_code = false;
                     }
                 }
-                '"' | '\'' => {
-                    quote = Some(ch);
+                '"' => {
+                    quote = QuoteState::Double;
+                    in_token = true;
+                    token_had_quotes = true;
+                }
+                '\'' => {
+                    quote = QuoteState::Single;
                     in_token = true;
                     token_had_quotes = true;
                 }
@@ -117,7 +128,7 @@ pub fn parse_desktop_exec(input: &str) -> Result<Vec<String>, SessionParseError>
         }
     }
 
-    if quote.is_some() {
+    if quote != QuoteState::None {
         return Err(SessionParseError::UnterminatedQuote(input.to_string()));
     }
 

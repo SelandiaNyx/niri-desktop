@@ -97,3 +97,40 @@ fn omni_mode_and_power_action_cycle_and_single_language_copy_invariants() {
     assert_eq!(zh_badges.len(), PowerActionKind::ALL.len());
     assert_eq!(icons.len(), PowerActionKind::ALL.len());
 }
+
+#[test]
+fn secret_bytes_zeroize_scrubs_spare_capacity_after_truncate() {
+    let mut buf = vec![0xA5_u8; 64];
+    let cap = buf.capacity();
+    assert!(cap >= 64);
+    buf.truncate(8);
+    assert_eq!(buf.len(), 8);
+
+    zeroize_vec_capacity(&mut buf);
+    assert_eq!(buf.len(), 8);
+    assert!(buf.iter().all(|&b| b == 0));
+
+    // SAFETY: `zeroize_vec_capacity` wrote initialized `0u8` bytes across `0..buf.capacity()`,
+    // `64 <= cap`, and `u8` has no drop glue or validity constraints beyond initialization.
+    unsafe {
+        buf.set_len(64);
+    }
+    assert!(buf.iter().all(|&b| b == 0));
+}
+
+#[test]
+fn power_action_badge_scripts_match_locale_purity() {
+    for action in PowerActionKind::ALL {
+        let zh_badge = action.display_badge(UiLocale::ZhCn);
+        assert!(
+            zh_badge.chars().all(|c| c.is_ascii_digit()),
+            "ZhCn badge must be pure digits, got {zh_badge:?}"
+        );
+        let en_badge = action.display_badge(UiLocale::EnUs);
+        assert_eq!(en_badge.len(), 1);
+        assert!(
+            en_badge.chars().all(|c| c.is_ascii_uppercase()),
+            "EnUs badge must be single uppercase ASCII keycap, got {en_badge:?}"
+        );
+    }
+}

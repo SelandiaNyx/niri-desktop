@@ -99,6 +99,24 @@ delegate_noop!(BlurRegistryState: wl_compositor::WlCompositor);
 delegate_noop!(BlurRegistryState: wl_region::WlRegion);
 delegate_noop!(BlurRegistryState: ExtBackgroundEffectSurfaceV1);
 
+/// Compute the full-surface compositor blur rectangle from GDK surface and GTK window dimensions.
+///
+/// Selects the larger extent along each axis and clamps degenerate or negative sizes to at least
+/// `1×1` so `wl_region::add` never receives empty or negative bounds.
+pub(crate) fn compute_blur_region_rect(
+    surf_w: i32,
+    surf_h: i32,
+    win_w: i32,
+    win_h: i32,
+) -> BlurRegionRect {
+    BlurRegionRect {
+        x: 0,
+        y: 0,
+        width: surf_w.max(win_w).max(1),
+        height: surf_h.max(win_h).max(1),
+    }
+}
+
 /// Foreign Wayland compositor blur manager bound to GTK4's active `GdkWaylandDisplay`.
 pub struct WaylandBlurManager {
     conn: Connection,
@@ -256,19 +274,14 @@ impl WaylandBlurManager {
             self.bound_surfaces.insert(key, effect);
         }
 
-        let w = gdk_surf.width().max(window.width()).max(1);
-        let h = gdk_surf.height().max(window.height()).max(1);
+        let rect = compute_blur_region_rect(
+            gdk_surf.width(),
+            gdk_surf.height(),
+            window.width(),
+            window.height(),
+        );
         if let Some(effect) = self.bound_surfaces.get(&key) {
-            effect.set_blur_region(
-                comp,
-                &self.qh,
-                &[BlurRegionRect {
-                    x: 0,
-                    y: 0,
-                    width: w,
-                    height: h,
-                }],
-            );
+            effect.set_blur_region(comp, &self.qh, &[rect]);
             self.commit_surface_blur(surf_ptr, wl_surf_ptr);
         }
     }

@@ -8,12 +8,10 @@
 //! ## What This Module Does NOT Own
 //! - Static catalog declarations (`commands_catalog/`) or LRU caches (`caches.rs`).
 
-use std::cmp::Ordering;
-
 use niridesk_ipc::UiLocale;
 
 use super::super::commands_catalog::{OS_ACTIONS, OsActionEntry, STUDIO_SETTINGS, StudioSettingEntry};
-use super::{MAX_COMMAND_PALETTE_RESULTS, OmniItem};
+use super::{MAX_COMMAND_PALETTE_RESULTS, OmniItem, cmp_score_desc};
 use crate::state::ShellModel;
 
 /// Minimum relevance score required for commands/settings to surface alongside `.desktop` apps
@@ -61,8 +59,7 @@ pub(crate) fn query_command_palette_with_model(
     }
 
     scored.sort_by(|a, b| {
-        b.0.partial_cmp(&a.0)
-            .unwrap_or(Ordering::Equal)
+        cmp_score_desc(a.0, b.0)
             .then_with(|| a.1.cmp(&b.1))
             .then_with(|| a.2.cmp(&b.2))
     });

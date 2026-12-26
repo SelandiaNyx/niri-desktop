@@ -5,6 +5,8 @@ use niridesk_ipc::UiLocale;
 use niridesk_sys::{GroupOpSummary, ProcessGroup, SubprocessRole};
 
 use super::formatters::{format_group_mem_tooltip, format_group_op_result, localize_subprocess_role};
+use super::tree_render::{FilteredGroup, sort_filtered_groups};
+use crate::domains::performance_gaming::task_manager::ProcSortMode;
 
 #[test]
 fn grouped_task_manager_copy_and_role_labels_pass_strict_single_language_audit() {
@@ -127,4 +129,115 @@ fn grouped_task_manager_copy_and_role_labels_pass_strict_single_language_audit()
             );
         }
     }
+}
+
+#[test]
+fn sort_filtered_groups_driftsort_handles_interleaved_non_finite_cpu_without_panic() {
+    use std::cmp::Ordering;
+
+    let samples: [f32; 32] = [
+        f32::NAN,
+        12.5,
+        f32::INFINITY,
+        0.0,
+        f32::NEG_INFINITY,
+        42.0,
+        -f32::NAN,
+        1.25,
+        f32::from_bits(0x7fc0_0001),
+        -0.0,
+        99.5,
+        f32::NAN,
+        7.5,
+        f32::INFINITY,
+        -5.0,
+        24.0,
+        f32::NEG_INFINITY,
+        f32::MAX,
+        0.5,
+        f32::NAN,
+        f32::MIN,
+        12.5,
+        f32::INFINITY,
+        3.25,
+        -1.0,
+        f32::NAN,
+        64.0,
+        f32::NEG_INFINITY,
+        18.75,
+        -0.0,
+        f32::from_bits(0x7fc0_0002),
+        0.0,
+    ];
+
+    let mut groups: Vec<FilteredGroup> = samples
+        .iter()
+        .enumerate()
+        .map(|(i, &cpu)| FilteredGroup {
+            score: 100,
+            group: ProcessGroup {
+                key: format!("app:1000:proc-{i}"),
+                display_name: format!("Group {i}"),
+                icon: None,
+                leader_pid: 1000 + i as i32,
+                cgroup_label: None,
+                total_cpu_percent: cpu,
+                total_mem_kib: (i as u64 + 1) * 1024,
+                total_rss_kib: (i as u64 + 1) * 2048,
+                uses_pss: true,
+                all_pss_exact: true,
+                uses_drm_gpu: false,
+                owned_by_current_user: true,
+                controllable_pids: Vec::new(),
+                members: Vec::new(),
+            },
+            matched_child_pids: None,
+        })
+        .collect();
+
+    assert!(groups.len() >= 24);
+    sort_filtered_groups(&mut groups, ProcSortMode::Cpu);
+    assert_eq!(groups.len(), samples.len());
+
+    let first_non_finite = groups
+        .iter()
+        .position(|fg| !fg.group.total_cpu_percent.is_finite())
+        .unwrap_or(groups.len());
+    let expected_finite = samples.iter().filter(|v| v.is_finite()).count();
+    assert_eq!(first_non_finite, expected_finite);
+
+    // Finite prefix must be non-increasing under IEEE total order.
+    for pair in groups[..first_non_finite].windows(2) {
+        assert_ne!(
+            pair[0]
+                .group
+                .total_cpu_percent
+                .total_cmp(&pair[1].group.total_cpu_percent),
+            Ordering::Less,
+            "finite group CPU order violated: {} before {}",
+            pair[0].group.total_cpu_percent,
+            pair[1].group.total_cpu_percent
+        );
+    }
+
+    // All non-finite entries must sink to the tail and break ties by memory descending.
+    for fg in &groups[first_non_finite..] {
+        assert!(!fg.group.total_cpu_percent.is_finite());
+    }
+    for pair in groups[first_non_finite..].windows(2) {
+        assert!(
+            pair[0].group.total_mem_kib >= pair[1].group.total_mem_kib,
+            "non-finite group mem tie-breaker violated: {} before {}",
+            pair[0].group.total_mem_kib,
+            pair[1].group.total_mem_kib
+        );
+    }
+
+    // Score ordering must still take priority over CPU values.
+    groups[0].score = 50;
+    let last_idx = groups.len() - 1;
+    groups[last_idx].score = 200;
+    sort_filtered_groups(&mut groups, ProcSortMode::Cpu);
+    assert_eq!(groups[0].score, 200);
+    assert_eq!(groups[groups.len() - 1].score, 50);
 }

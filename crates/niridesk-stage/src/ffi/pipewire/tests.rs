@@ -192,3 +192,94 @@ fn fft32_bands_scrubs_non_finite_and_extreme_samples() {
         "FFT bands must remain finite in [0, 1] for hostile inputs"
     );
 }
+
+#[test]
+fn spsc_audio_ring_full_empty_and_zero_length_boundaries() {
+    let ring = SpscAudioRing::default();
+    assert!(ring.is_empty());
+    assert_eq!(ring.len(), 0);
+    assert_eq!(ring.push(&[]), 0);
+
+    let mut empty_out = [0.0_f32; 8];
+    assert_eq!(ring.pop(&mut empty_out), 0);
+    assert_eq!(ring.pop(&mut []), 0);
+
+    let overflow_input: Vec<f32> = (0..(AUDIO_RING_CAPACITY + 128)).map(|i| i as f32).collect();
+    assert_eq!(ring.push(&overflow_input), AUDIO_RING_CAPACITY);
+    assert_eq!(ring.len(), AUDIO_RING_CAPACITY);
+    assert!(!ring.is_empty());
+    assert_eq!(ring.push(&[999.0]), 0);
+
+    let mut drained = vec![0.0_f32; AUDIO_RING_CAPACITY + 16];
+    assert_eq!(ring.pop(&mut drained), AUDIO_RING_CAPACITY);
+    assert_eq!(drained[0], 0.0);
+    assert_eq!(drained[AUDIO_RING_CAPACITY - 1], (AUDIO_RING_CAPACITY - 1) as f32);
+    assert!(ring.is_empty());
+}
+
+#[test]
+fn drain_ring_into_window_handles_empty_partial_shift_and_non_finite_peak() {
+    let ring = SpscAudioRing::new();
+    let mut window = [0.0_f32; FFT_WINDOW_LEN];
+    for (i, slot) in window.iter_mut().enumerate() {
+        *slot = i as f32;
+    }
+    let initial_last = window[FFT_WINDOW_LEN - 1];
+    let expected_shifted_zero = window[16];
+
+    assert_eq!(drain_ring_into_window(&ring, &mut window), 0.0);
+    assert_eq!(window[FFT_WINDOW_LEN - 1], initial_last);
+
+    let mut partial = [0.0_f32; 16];
+    partial[0] = f32::NAN;
+    partial[1] = f32::INFINITY;
+    partial[2] = f32::NEG_INFINITY;
+    partial[15] = -0.42;
+    assert_eq!(ring.push(&partial), 16);
+
+    let peak = drain_ring_into_window(&ring, &mut window);
+    assert!(ring.is_empty());
+    assert!((peak - 0.42).abs() < 1e-6, "expected finite peak 0.42, got {peak}");
+    assert_eq!(window[0], expected_shifted_zero);
+    assert_eq!(window[FFT_WINDOW_LEN - 17], initial_last);
+    assert_eq!(window[FFT_WINDOW_LEN - 1], -0.42);
+}
+
+#[test]
+fn silence_gate_handles_non_finite_and_exact_threshold_boundaries() {
+    let mut gate = SilenceGate::new(Duration::from_millis(100));
+    assert!(gate.is_paused());
+
+    for amp in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, SILENCE_AMPLITUDE_EPS] {
+        assert!(!gate.update(amp, Duration::from_millis(50)));
+        assert!(gate.is_paused());
+    }
+
+    assert!(gate.update(SILENCE_AMPLITUDE_EPS * 2.0, Duration::from_millis(1)));
+    assert!(!gate.is_paused());
+
+    assert!(gate.update(SILENCE_AMPLITUDE_EPS, Duration::from_millis(99)));
+    assert!(!gate.is_paused());
+    assert!(!gate.update(SILENCE_AMPLITUDE_EPS, Duration::from_millis(1)));
+    assert!(gate.is_paused());
+}
+
+#[test]
+fn parse_audio_format_pod_body_handles_short_body_and_channel_bounds() {
+    assert_eq!(parse_audio_format_pod_body(&[]), (None, None));
+    assert_eq!(parse_audio_format_pod_body(&[0u8; 7]), (None, None));
+
+    let mut body = Vec::new();
+    body.extend_from_slice(&SPA_TYPE_OBJECT_FORMAT.to_ne_bytes());
+    body.extend_from_slice(&SPA_PARAM_FORMAT.to_ne_bytes());
+    push_pod_prop_u32(&mut body, SPA_FORMAT_AUDIO_CHANNELS, 0);
+    push_pod_prop_u32(&mut body, SPA_FORMAT_AUDIO_CHANNELS, 17);
+    assert_eq!(parse_audio_format_pod_body(&body), (None, None));
+
+    push_pod_prop_u32(&mut body, SPA_FORMAT_AUDIO_CHANNELS, 1);
+    assert_eq!(parse_audio_format_pod_body(&body), (Some(1), None));
+
+    push_pod_prop_u32(&mut body, SPA_FORMAT_AUDIO_CHANNELS, 16);
+    push_pod_prop_u32(&mut body, SPA_FORMAT_AUDIO_FORMAT, SPA_AUDIO_FORMAT_F32_LE);
+    assert_eq!(parse_audio_format_pod_body(&body), (Some(16), Some(false)));
+}

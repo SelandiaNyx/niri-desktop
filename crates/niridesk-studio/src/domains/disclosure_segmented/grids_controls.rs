@@ -11,6 +11,14 @@ use gtk4::prelude::*;
 
 use crate::domains::widgets_kit::set_pointer;
 
+pub(super) fn clamp_grid_max_cols(max_cols: u32) -> u32 {
+    max_cols.max(1)
+}
+
+pub(super) fn normalize_min_child_width(min_child_w: i32) -> Option<i32> {
+    (min_child_w > 0).then_some(min_child_w)
+}
+
 /// Build a responsive homogeneous tile grid (`FlowBox`) with zero extra `FlowBoxChild` chrome.
 /// Use [`append_tile_to_grid`] to insert tiles with non-focusable wrappers (clean Tab navigation).
 ///
@@ -23,7 +31,7 @@ pub fn build_tile_grid(max_cols: u32) -> gtk4::FlowBox {
         .selection_mode(gtk4::SelectionMode::None)
         .homogeneous(true)
         .min_children_per_line(1)
-        .max_children_per_line(max_cols.max(1))
+        .max_children_per_line(clamp_grid_max_cols(max_cols))
         .column_spacing(8)
         .row_spacing(8)
         .hexpand(true)
@@ -39,8 +47,8 @@ pub fn append_tile_to_grid(
     child: &impl IsA<gtk4::Widget>,
     min_child_w: i32,
 ) {
-    if min_child_w > 0 {
-        child.set_size_request(min_child_w, -1);
+    if let Some(width) = normalize_min_child_width(min_child_w) {
+        child.set_size_request(width, -1);
     }
     let fb_child = gtk4::FlowBoxChild::new();
     fb_child.set_focusable(false);

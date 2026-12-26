@@ -5,6 +5,25 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Wave 34 Batch I113: 20th–22nd Permanent Gates (`FLOAT_PARTIAL_CMP`, `DBG_ABORT`, `UNREACHABLE_MACRO`), Zero Driftsort `NaN` Panics, Zero Prod `unreachable!()`, Cross-Crate Tests (+98!) & Omni-Ray v21 (`b64u`/`varint`/`ipint`) (`2,393` `.rs` / `2,763` Tests!)
+- **20th–22nd permanent regression gates (`tools/lib/check-rust-guards-extra.sh`, `384` LoC, `s01`)**:
+  - Gate 20 (`FLOAT_PARTIAL_CMP`): forbids `\.partial_cmp\s*\(` in prod Rust (`TP=3/3, FP=0`).
+  - Gate 21 (`DBG_ABORT`): forbids `dbg!(` and `(std::)?process::abort(` in prod Rust (`TP=8/8, FP=0`).
+  - Gate 22 (`UNREACHABLE_MACRO`): forbids `unreachable!(` in prod Rust (`TP=3/3, FP=0`).
+  - Combined `shellcheck --severity=warning` 0w, live repo `1,900` prod files `0` violations.
+- **Zero driftsort `NaN` panics — eliminated ALL 8 prod `.partial_cmp()` calls (`s02..s05`)**:
+  - Replaced with `NaN`-safe `total_cmp` comparators + 28–32-element interleaved `NaN`/`±Inf`/finite driftsort regression tests in `niridesk-capture/niri_snap/solver`, `niridesk-sys/gaming_and_affinity/proc_sampler`, `niridesk-studio/performance_gaming/{task_manager,task_manager_tree}`, and `niridesk-shell/omniray/query_engine`.
+- **Eliminated ALL 5 prod `unreachable!()` calls (`s06..s08`)**:
+  - `niridesk-stage`: `ffi/pipewire/dsp.rs` & `ffi/image_io/mod.rs`.
+  - `niridesk-greeter`: `session/desktop_sessions/exec_parser.rs` (`enum QuoteState`).
+  - `niridesk-sys`: `niri/edid_selector.rs` & `window_rules/persistence_and_notify.rs`.
+- **Cross-crate pure-Rust edge-case test expansion (`s09..s12`, `s15..s16`, +98 tests total!)**:
+  - Expanded tests in `niridesk-sys` (`lunar_calendar`, `brightness`, `net_control` [+Bidi connection-name rejection in `dns_and_remote.rs`!], `process_ctrl`, `systemd_ctrl`, `hardware_control`, `terminal_config`, `desktop_modes`), `niridesk-shell` (`wayland_bridge`, `state`), and `niridesk-studio` (`widgets_kit`, `disclosure_segmented`).
+- **Omni-Ray Offline Toolkit v21 (`s13..s14`)**:
+  - Added `wire_codec_tools.rs`/`tests_v21.rs` & `query_engine/tests_v21.rs` implementing RFC 4648 §5 URL-safe `b64u` (`enc`/`dec` with zero raw-text echo & canonical trailing-bits check), LEB128/ZigZag `varint` (u64/i64 encode & strict 1..=10 B hex decode), and bidirectional `ipint` (`a.b.c.d` <-> `u32`/`0xHEX`/dotted binary/`::ffff:` IPv4-mapped IPv6).
+- **Doc sync**: Synced `docs/{FILE_MAP,ARCHITECTURE,ROADMAP,MAINTENANCE}.md`, `README.md`, `VALIDATION.md`, `HANDOVER.md`, and `CHANGELOG.md` for **22 permanent gates** and Omni-Ray v21.
+- **Verified**: `cargo clippy --workspace --all-targets --offline -- -D warnings` (0w), `cargo build --release --bins --offline` (2m 43s), `./check.sh --config && ./check.sh --tests` exit 0 (**22 permanent gates green**, `10 docs, 0 broken links, 0 stale .rs refs`, `2,393` `.rs` / `1,944` prod / max `796` / max prod `500` / `335` `unsafe` 0 missing / `1,897` strict prod 0 unwrap/expect / `1,900` prod `5` Bidi files 0 incomplete / `0` `FLOAT_PARTIAL_CMP` / `0` `DBG_ABORT` / `0` `UNREACHABLE_MACRO` / `SUITES=39 / 2,763 passed / 0 failed / 0 ignored` [+98 tests!] / 8/8 `--self-test` green, `fast_init_ms=1`, `widgets=23,104`, `zh/en=11,712`). Isolated 240 Hz headless Chaos Monkey (**both modes 5/5 zero warnings first try!**): **`CAIRO_SOLO` `ACTUAL_MRC=0`** (`p50=234 us`, `p95=4,957 us`, `p99=12,919 us`, `max=22,289 us`, **`rss_delta_kib=588`**, `fd_delta=0`, `SHELL_ISSUES=0`, `NIRI_ISSUES=0`) and **`VULKAN_FIRST` `ACTUAL_MRC=0`** (`p50=215 us`, **`p95=4,546 us`**, **`p99=8,211 us`**, **`max=14,791 us`**, **`rss_delta_kib=-2,488`**, `fd_delta=0`, `SHELL_ISSUES=0`, `NIRI_ISSUES=0`).
+
 ### Wave 33 Batch I112: Split `check-rust-guards-extra.sh` + 18th/19th Permanent Gates (`PROCESS_EXIT` & `UNCHECKED_MEM`), Workspace `.clamp()`/UTF-8 Slice Panic Audit Across 12 Crates & Omni-Ray v20 (`uuid7`/`crc16`/`endian`) (`2,390` `.rs` / `2,665` Tests!)
 - **Guard split + 18th & 19th permanent regression gates (`check.sh`, `tools/lib/check-rust-guards.sh` `594` LoC, NEW `tools/lib/check-rust-guards-extra.sh` `328` LoC, `r01`)**:
   - Split Gates 14–17 (`UNSAFE_API`, `ENV_MUT`, `TEMP_DIR`, `SAFETY`) into `tools/lib/check-rust-guards-extra.sh` (`run_rust_guards_extra()`), bringing `tools/lib/` to 10 modules (all `<= 594` LoC) and 20 shell scripts (`shellcheck --severity=warning` 0w).

@@ -119,13 +119,7 @@ impl ProcessSampler {
     /// then `effective_mem_kib DESC`, then `pid ASC`.
     pub fn sample_all_processes(&mut self) -> Vec<ProcessEntry> {
         let mut entries = self.collect_all_processes();
-        entries.sort_unstable_by(|a, b| {
-            b.cpu_percent
-                .partial_cmp(&a.cpu_percent)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| b.effective_mem_kib().cmp(&a.effective_mem_kib()))
-                .then_with(|| a.pid.cmp(&b.pid))
-        });
+        entries.sort_unstable_by(cmp_process_by_cpu_desc);
         entries
     }
 
@@ -134,17 +128,7 @@ impl ProcessSampler {
         let mut entries = self.collect_all_processes();
 
         let mut cpu_order: Vec<usize> = (0..entries.len()).collect();
-        cpu_order.sort_unstable_by(|&a, &b| {
-            entries[b]
-                .cpu_percent
-                .partial_cmp(&entries[a].cpu_percent)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| {
-                    entries[b]
-                        .effective_mem_kib()
-                        .cmp(&entries[a].effective_mem_kib())
-                })
-        });
+        cpu_order.sort_unstable_by(|&a, &b| cmp_process_by_cpu_desc(&entries[a], &entries[b]));
         let by_cpu: Vec<ProcessEntry> = cpu_order
             .into_iter()
             .take(limit)
@@ -280,6 +264,26 @@ impl ProcessSampler {
         self.prev_sampled_at = Some(now);
         entries
     }
+}
+
+/// Map non-finite `cpu_percent` (`NaN`, `+inf`, `-inf`) to `f32::NEG_INFINITY` so
+/// they sink below all finite values under IEEE-754 `total_cmp` without breaking driftsort.
+#[inline]
+fn cpu_sort_key(cpu_percent: f32) -> f32 {
+    if cpu_percent.is_finite() {
+        cpu_percent
+    } else {
+        f32::NEG_INFINITY
+    }
+}
+
+/// Strict total-order comparator for `cpu_percent DESC`, `effective_mem_kib DESC`, `pid ASC`.
+#[inline]
+pub(super) fn cmp_process_by_cpu_desc(a: &ProcessEntry, b: &ProcessEntry) -> std::cmp::Ordering {
+    cpu_sort_key(b.cpu_percent)
+        .total_cmp(&cpu_sort_key(a.cpu_percent))
+        .then_with(|| b.effective_mem_kib().cmp(&a.effective_mem_kib()))
+        .then_with(|| a.pid.cmp(&b.pid))
 }
 
 fn read_proc_stat_with_buf(

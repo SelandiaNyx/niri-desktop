@@ -45,6 +45,8 @@ mod tests_v18;
 mod tests_v19;
 #[cfg(test)]
 mod tests_v20;
+#[cfg(test)]
+mod tests_v21;
 
 use std::cmp::Ordering;
 
@@ -77,6 +79,18 @@ use scoring::{NORMAL_SEARCH_COMMAND_THRESHOLD, score_os_action, score_studio_set
 
 pub(crate) const MAX_DISPLAY_RESULTS: usize = 48;
 pub(crate) const MAX_COMMAND_PALETTE_RESULTS: usize = 192;
+
+/// Total descending comparator for Omni-Ray ranking scores.
+///
+/// Maps non-finite values (`NaN`, `+inf`, `-inf`) to `f64::NEG_INFINITY` before calling
+/// [`f64::total_cmp`] so sorting preserves strict weak/total ordering (preventing driftsort
+/// panics on `NaN`) and corrupted scores always sink below every finite value.
+#[inline]
+pub(super) fn cmp_score_desc(a: f64, b: f64) -> Ordering {
+    let sa = if a.is_finite() { a } else { f64::NEG_INFINITY };
+    let sb = if b.is_finite() { b } else { f64::NEG_INFINITY };
+    sb.total_cmp(&sa)
+}
 
 /// Active Omni-Ray prefix power mode when the user starts a query with `>`, `:`, `;`, `.`, or `!`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -316,8 +330,7 @@ pub(crate) fn build_omni_items_with_all(
                 }
 
                 merged.sort_by(|a, b| {
-                    b.0.partial_cmp(&a.0)
-                        .unwrap_or(Ordering::Equal)
+                    cmp_score_desc(a.0, b.0)
                         .then_with(|| a.1.cmp(&b.1))
                         .then_with(|| a.2.cmp(&b.2))
                 });
@@ -354,8 +367,7 @@ pub(crate) fn build_omni_items_with_all(
                 .filter_map(|w| score_window_fuzzy(w, q_str).map(|s| (s, w.clone())))
                 .collect();
             scored_wins.sort_by(|a, b| {
-                b.0.partial_cmp(&a.0)
-                    .unwrap_or(Ordering::Equal)
+                cmp_score_desc(a.0, b.0)
                     .then_with(|| b.1.is_focused.cmp(&a.1.is_focused))
                     .then_with(|| a.1.workspace_id.cmp(&b.1.workspace_id))
                     .then_with(|| a.1.id.cmp(&b.1.id))

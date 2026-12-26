@@ -47,7 +47,10 @@ pub(super) fn validate_nm_connection_name(connection_name: &str) -> Result<&str,
         || connection_name.starts_with('-')
         || trimmed.starts_with('-')
         || connection_name.contains('\0')
-        || connection_name.chars().any(char::is_control)
+        // Reject control chars AND canonical 17 Bidi/invisible format chars (matches D-Bus path).
+        || connection_name
+            .chars()
+            .any(|c| c.is_control() || crate::text_sanitize::is_bidi_or_invisible_format(c))
     {
         return Err(SystemOpsError::Validation(format!(
             "invalid NetworkManager connection name: {connection_name:?}"

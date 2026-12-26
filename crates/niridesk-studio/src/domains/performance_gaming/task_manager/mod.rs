@@ -70,4 +70,6 @@ pub(in crate::domains::performance_gaming) const DEFAULT_GROUP_DISPLAY_CAP: usiz
 
 pub use card_shell::build_task_manager_card;
 pub(in crate::domains::performance_gaming) use popover_inspect::build_process_affinity_presets;
-pub(in crate::domains::performance_gaming) use process_rows::build_process_row_widget;
+pub(in crate::domains::performance_gaming) use process_rows::{
+    build_process_row_widget, cmp_cpu_percent_desc,
+};

@@ -4,7 +4,7 @@
 use std::env;
 use std::fs;
 
-use super::proc_sampler::parse_proc_stat_fields;
+use super::proc_sampler::{cmp_process_by_cpu_desc, parse_proc_stat_fields};
 use super::*;
 
 #[test]
@@ -285,4 +285,106 @@ fn cpu_topology_classifies_p_e_and_hyperthreads_across_architectures() {
     assert!(apply_cpu_affinity_to_pid(1, &[0]).is_err());
     assert!(apply_cpu_affinity_to_pid(0, &[0]).is_err());
     assert!(build_libc_cpu_set(&[libc::CPU_SETSIZE as u32]).is_err());
+}
+
+#[test]
+fn proc_cpu_sort_handles_interleaved_nan_and_infinities_without_panic() {
+    let make_entry = |pid: i32, cpu_percent: f32, rss_kib: u64, pss_kib: Option<u64>| ProcessEntry {
+        pid,
+        ppid: 1,
+        uid: 1000,
+        owned_by_current_user: true,
+        name: format!("p{pid}"),
+        cmdline: format!("p{pid}"),
+        cpu_percent,
+        rss_kib,
+        pss_kib,
+        cgroup_path: String::new(),
+        uses_drm_gpu: false,
+    };
+
+    // 28 interleaved non-finite (`NaN`, `-NaN`, payload NaN, `+inf`, `-inf`) and finite samples
+    // so driftsort exercises its non-trivial partitioning/merging paths (> 20 elements).
+    let samples: Vec<(i32, f32, u64, Option<u64>)> = vec![
+        (101, f32::NAN, 4096, Some(1024)),
+        (102, 42.5, 2048, None),
+        (103, f32::INFINITY, 8192, Some(2048)),
+        (104, 12.0, 512, Some(256)),
+        (105, f32::NEG_INFINITY, 1024, Some(4096)),
+        (106, -0.0, 1024, None),
+        (107, -f32::NAN, 3072, Some(512)),
+        (108, 99.75, 100, None),
+        (109, 0.0, 2048, Some(1024)),
+        (110, f32::from_bits(0x7fc0_0001), 4096, None),
+        (111, 42.5, 4096, Some(3072)),
+        (112, -1.5, 512, None),
+        (113, f32::NAN, 2048, None),
+        (114, 12.0, 2048, Some(256)),
+        (115, f32::INFINITY, 1024, None),
+        (116, 0.25, 4096, Some(512)),
+        (117, f32::NEG_INFINITY, 512, None),
+        (118, 42.5, 4096, Some(3072)),
+        (119, 88.0, 1024, None),
+        (120, f32::NAN, 8192, Some(4096)),
+        (121, 5.5, 1024, Some(512)),
+        (122, -2.0, 8192, None),
+        (123, f32::INFINITY, 4096, Some(2048)),
+        (124, 100.0, 256, None),
+        (125, -f32::NAN, 1024, Some(2048)),
+        (126, 0.0, 1024, None),
+        (127, 12.0, 512, None),
+        (128, f32::NEG_INFINITY, 8192, Some(4096)),
+    ];
+    assert!(samples.len() >= 24);
+
+    let mut direct: Vec<ProcessEntry> = samples
+        .iter()
+        .map(|&(pid, cpu, rss, pss)| make_entry(pid, cpu, rss, pss))
+        .collect();
+    let mut cpu_order: Vec<usize> = (0..direct.len()).collect();
+    cpu_order.sort_unstable_by(|&a, &b| cmp_process_by_cpu_desc(&direct[a], &direct[b]));
+    let indexed_pids: Vec<i32> = cpu_order.iter().map(|&idx| direct[idx].pid).collect();
+
+    direct.sort_unstable_by(cmp_process_by_cpu_desc);
+    let direct_pids: Vec<i32> = direct.iter().map(|e| e.pid).collect();
+    assert_eq!(direct_pids, indexed_pids);
+
+    // Every finite entry must precede every non-finite entry.
+    let first_non_finite = direct
+        .iter()
+        .position(|e| !e.cpu_percent.is_finite())
+        .unwrap_or(direct.len());
+    assert!(first_non_finite > 0 && first_non_finite < direct.len());
+    assert!(direct[..first_non_finite]
+        .iter()
+        .all(|e| e.cpu_percent.is_finite()));
+    assert!(direct[first_non_finite..]
+        .iter()
+        .all(|e| !e.cpu_percent.is_finite()));
+
+    // Verify strict ordering across adjacent pairs and total-order antisymmetry.
+    for pair in direct.windows(2) {
+        let ord = cmp_process_by_cpu_desc(&pair[0], &pair[1]);
+        assert_eq!(ord, std::cmp::Ordering::Less);
+        assert_eq!(
+            cmp_process_by_cpu_desc(&pair[1], &pair[0]),
+            std::cmp::Ordering::Greater
+        );
+    }
+    for entry in &direct {
+        assert_eq!(
+            cmp_process_by_cpu_desc(entry, entry),
+            std::cmp::Ordering::Equal
+        );
+    }
+
+    // Highest finite CPU% leads; ties break by `effective_mem_kib DESC`, then `pid ASC`.
+    assert_eq!(direct[0].pid, 124); // 100.0%
+    assert_eq!(direct[1].pid, 108); // 99.75%
+    assert_eq!(direct[2].pid, 119); // 88.0%
+    // Non-finite bucket starts with highest `effective_mem_kib` (4096), breaking ties by `pid ASC`.
+    assert_eq!(direct[first_non_finite].pid, 105);
+    assert_eq!(direct[first_non_finite + 1].pid, 110);
+    assert_eq!(direct[first_non_finite + 2].pid, 120);
+    assert_eq!(direct[first_non_finite + 3].pid, 128);
 }

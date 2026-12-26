@@ -56,7 +56,8 @@ impl SpscAudioRing {
         }
         let boxed: Box<[std::cell::UnsafeCell<f32>; AUDIO_RING_CAPACITY]> = match vec.try_into() {
             Ok(arr) => arr,
-            Err(_) => unreachable!("exact capacity allocated"),
+            // Defensive zero-initialized fallback; `vec` is always allocated to exact length.
+            Err(_) => Box::new(std::array::from_fn(|_| std::cell::UnsafeCell::new(0.0_f32))),
         };
         Self {
             buf: boxed,

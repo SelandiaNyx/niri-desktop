@@ -16,6 +16,66 @@ use std::path::Path;
 
 use gtk4::prelude::*;
 
+pub(super) const FALLBACK_ICON_NAME: &str = "emblem-system-symbolic";
+pub(super) const ICON_MIN_PX: i32 = 16;
+pub(super) const ICON_MAX_PX: i32 = 64;
+pub(super) const ICON_EXTENSIONS: [&str; 5] = [".png", ".svg", ".xpm", ".ico", ".webp"];
+
+pub(super) fn clamp_icon_pixel_size(pixel_size: i32) -> i32 {
+    pixel_size.clamp(ICON_MIN_PX, ICON_MAX_PX)
+}
+
+pub(super) fn normalize_ellipsize_max_chars(max_chars: i32) -> Option<i32> {
+    (max_chars > 0).then_some(max_chars)
+}
+
+pub(super) fn normalize_preferred_app_icon(preferred: Option<&str>) -> Option<&str> {
+    let raw = preferred?.trim();
+    (!raw.is_empty()).then_some(raw)
+}
+
+pub(super) fn resolve_safe_icon_name<'a>(
+    preferred: Option<&'a str>,
+    fallback: &'a str,
+    mut has_icon: impl FnMut(&str) -> bool,
+) -> &'a str {
+    if let Some(p) = preferred
+        && !p.is_empty()
+        && has_icon(p)
+    {
+        return p;
+    }
+    if has_icon(fallback) {
+        return fallback;
+    }
+    FALLBACK_ICON_NAME
+}
+
+pub(super) fn resolve_app_icon_theme_name(
+    raw: &str,
+    mut has_icon: impl FnMut(&str) -> bool,
+) -> Option<String> {
+    if has_icon(raw) {
+        return Some(raw.to_string());
+    }
+    let lower = raw.to_ascii_lowercase();
+    if lower != raw && has_icon(&lower) {
+        return Some(lower);
+    }
+    for ext in ICON_EXTENSIONS {
+        if let Some(stem) = raw.strip_suffix(ext) {
+            if has_icon(stem) {
+                return Some(stem.to_string());
+            }
+            let stem_lower = stem.to_ascii_lowercase();
+            if stem_lower != stem && has_icon(&stem_lower) {
+                return Some(stem_lower);
+            }
+        }
+    }
+    None
+}
+
 /// Set pointer cursor via GTK4 widget API (never forbidden CSS `cursor:`).
 pub fn set_pointer(widget: &impl IsA<gtk4::Widget>) {
     widget.set_cursor_from_name(Some("pointer"));
@@ -23,31 +83,22 @@ pub fn set_pointer(widget: &impl IsA<gtk4::Widget>) {
 
 /// Create a `gtk4::Image` guaranteed to resolve in the active `GtkIconTheme` (zero missing-glyph boxes).
 pub fn safe_icon(preferred: Option<&str>, fallback: &str) -> gtk4::Image {
-    if let Some(display) = gdk4::Display::default() {
+    let name = if let Some(display) = gdk4::Display::default() {
         let theme = gtk4::IconTheme::for_display(&display);
-        if let Some(p) = preferred
-            && !p.is_empty()
-            && theme.has_icon(p)
-        {
-            return gtk4::Image::from_icon_name(p);
-        }
-        if theme.has_icon(fallback) {
-            return gtk4::Image::from_icon_name(fallback);
-        }
-    }
-    gtk4::Image::from_icon_name("emblem-system-symbolic")
+        resolve_safe_icon_name(preferred, fallback, |n| theme.has_icon(n))
+    } else {
+        FALLBACK_ICON_NAME
+    };
+    gtk4::Image::from_icon_name(name)
 }
 
 /// Create a crisp pixel-sized `gtk4::Image` supporting BOTH absolute icon file paths
 /// (e.g. `/usr/share/pixmaps/*.png`, Steam/WeChat/Chrome assets) AND `GtkIconTheme` icon names
 /// (exact, lowercase, or extension-stripped), with guaranteed clean fallback.
 pub fn app_icon_widget(preferred: Option<&str>, fallback: &str, pixel_size: i32) -> gtk4::Image {
-    let size = pixel_size.clamp(16, 64);
+    let size = clamp_icon_pixel_size(pixel_size);
     let img = (|| -> Option<gtk4::Image> {
-        let raw = preferred?.trim();
-        if raw.is_empty() {
-            return None;
-        }
+        let raw = normalize_preferred_app_icon(preferred)?;
         if raw.contains('/') {
             let path = Path::new(raw);
             if path.is_file() {
@@ -56,25 +107,8 @@ pub fn app_icon_widget(preferred: Option<&str>, fallback: &str, pixel_size: i32)
         }
         let display = gdk4::Display::default()?;
         let theme = gtk4::IconTheme::for_display(&display);
-        if theme.has_icon(raw) {
-            return Some(gtk4::Image::from_icon_name(raw));
-        }
-        let lower = raw.to_ascii_lowercase();
-        if lower != raw && theme.has_icon(&lower) {
-            return Some(gtk4::Image::from_icon_name(&lower));
-        }
-        for ext in [".png", ".svg", ".xpm", ".ico", ".webp"] {
-            if let Some(stem) = raw.strip_suffix(ext) {
-                if theme.has_icon(stem) {
-                    return Some(gtk4::Image::from_icon_name(stem));
-                }
-                let stem_lower = stem.to_ascii_lowercase();
-                if theme.has_icon(&stem_lower) {
-                    return Some(gtk4::Image::from_icon_name(&stem_lower));
-                }
-            }
-        }
-        None
+        resolve_app_icon_theme_name(raw, |n| theme.has_icon(n))
+            .map(|name| gtk4::Image::from_icon_name(name.as_str()))
     })()
     .unwrap_or_else(|| safe_icon(None, fallback));
     img.set_pixel_size(size);
@@ -86,7 +120,7 @@ pub fn app_icon_widget(preferred: Option<&str>, fallback: &str, pixel_size: i32)
 pub fn configure_ellipsize(label: &gtk4::Label, max_chars: i32) {
     label.set_single_line_mode(true);
     label.set_ellipsize(pango::EllipsizeMode::End);
-    if max_chars > 0 {
-        label.set_max_width_chars(max_chars);
+    if let Some(limit) = normalize_ellipsize_max_chars(max_chars) {
+        label.set_max_width_chars(limit);
     }
 }

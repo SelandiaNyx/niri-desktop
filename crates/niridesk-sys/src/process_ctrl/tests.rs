@@ -277,3 +277,204 @@ fn read_proc_cmdline_rejects_symlinks_and_strips_bidi() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+const ALL_17_BIDI: [char; 17] = [
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
+    '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}',
+    '\u{2068}', '\u{2069}', '\u{FEFF}',
+];
+
+#[test]
+fn parses_proc_stat_nice_utf8_empty_comm_and_exact_bounds() {
+    // Full-length stat line with empty `comm` (`()`) is structurally valid when `nice` is present.
+    let empty_comm = "123 () S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 0 -5 1 0 0 0 0\n";
+    assert_eq!(parse_proc_stat_nice(empty_comm), Some(-5));
+
+    // Multi-byte UTF-8 `comm` containing nested parens and embedded `") "` delimiter.
+    let utf8_comm = "42 (火狐 (浏览器) 🦀) 后台) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 0 -20 1 0 0 0 0\n";
+    assert_eq!(parse_proc_stat_nice(utf8_comm), Some(-20));
+
+    // Exact trailing `')'` inside `comm` before real `") "`.
+    let trailing_paren = "7 (foo)) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 0 0 1 0 0 0 0\n";
+    assert_eq!(parse_proc_stat_nice(trailing_paren), Some(0));
+
+    // Exact boundary values (-20, 0, 19) and exact 17-field tail ending on nice.
+    let exact_tail_min = "9 (x) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 0 -20";
+    let exact_tail_max = "9 (x) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 0 19";
+    let one_field_short = "9 (x) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 0";
+    assert_eq!(parse_proc_stat_nice(exact_tail_min), Some(-20));
+    assert_eq!(parse_proc_stat_nice(exact_tail_max), Some(19));
+    assert_eq!(parse_proc_stat_nice(one_field_short), None);
+
+    // Malformed delimiters, missing open paren, inverted parens, non-integer/overflow/OOB nice.
+    for bad in [
+        "",
+        "   ",
+        "42 foo) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 0 0 1 0 0 0 0\n",
+        "42 ) (foo S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 0 0 1 0 0 0 0\n",
+        "9 (x) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 0 -21 1\n",
+        "9 (x) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 0 20 1\n",
+        "9 (x) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 0 99999999999999999999 1\n",
+        "9 (x) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 0 1.5 1\n",
+        "9 (x) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 0 abc 1\n",
+    ] {
+        assert_eq!(parse_proc_stat_nice(bad), None, "expected None for stat {bad:?}");
+    }
+}
+
+#[test]
+fn parses_malformed_proc_status_uid_overflow_and_bidi_fields() {
+    // Invalid first `Uid:` line must be skipped so a subsequent valid `Uid:` line is parsed.
+    let recovered = parse_proc_status_fields(
+        "Uid:\t1000\tbad\r\nUid:\t4294967296\t0\r\nUid:\t1001\t0\t0\t0\r\n",
+    );
+    assert!(recovered.has_uid);
+    assert_eq!((recovered.uid, recovered.euid), (1001, 0));
+
+    // Empty / negative / overflow numeric fields stay at graceful defaults.
+    let malformed = parse_proc_status_fields(
+        "\
+PPid:\t99999999999999\r\n\
+Uid:\t-1\t0\r\n\
+Threads:\t-5\r\n\
+VmRSS:\t9999999999999999999999999 kB\r\n\
+State:\t\u{202E}\x07\x1b   \r\n\
+Cpus_allowed_list:\t\u{200B}\u{FEFF}\x00\r\n\
+",
+    );
+    assert_eq!(malformed.ppid, 0);
+    assert!(!malformed.has_uid);
+    assert_eq!(malformed.threads, 0);
+    assert_eq!(malformed.vm_rss_kib, 0);
+    assert!(malformed.state.is_empty());
+    assert!(malformed.cpus_allowed_list.is_empty());
+
+    // Extreme valid integer bounds and Bidi-stripped text fields.
+    let extremes = parse_proc_status_fields(&format!(
+        "PPid:\t123 junk\nThreads:\t{}\nVmRSS:\t{} kB\nState:\tR\u{202E} (running)\nCpus_allowed_list:\t0-3\u{200B},8\n",
+        u32::MAX,
+        u64::MAX
+    ));
+    assert_eq!(extremes.ppid, 0);
+    assert_eq!(extremes.threads, u32::MAX);
+    assert_eq!(extremes.vm_rss_kib, u64::MAX);
+    assert_eq!(extremes.state, "R (running)");
+    assert_eq!(extremes.cpus_allowed_list, "0-3,8");
+}
+
+#[test]
+fn parses_cgroup_boundaries_utf8_and_fails_closed_on_hostile_v2() {
+    assert_eq!(parse_proc_cgroup_path("0::/\n"), "/");
+    assert_eq!(
+        parse_proc_cgroup_path("0::/user.slice/测试.scope\n"),
+        "/user.slice/测试.scope"
+    );
+    // Double dots inside a segment name (not equal to `..`) remain valid.
+    assert_eq!(
+        parse_proc_cgroup_path("0::/user.slice/app..v2.scope\n"),
+        "/user.slice/app..v2.scope"
+    );
+
+    // Exact length limit: 4096 accepted, 4097 rejected.
+    let exact_ok = format!("/{}", "a".repeat(4095));
+    assert_eq!(exact_ok.len(), 4096);
+    assert_eq!(parse_proc_cgroup_path(&format!("0::{exact_ok}\n")), exact_ok);
+    let too_long = format!("/{}", "a".repeat(4096));
+    assert_eq!(too_long.len(), 4097);
+    assert_eq!(parse_proc_cgroup_path(&format!("0::{too_long}\n")), "");
+
+    // Empty v2 line fails closed even if a valid hybrid line follows.
+    assert_eq!(
+        parse_proc_cgroup_path("0::\n1:name=systemd:/fallback.scope\n"),
+        ""
+    );
+    assert_eq!(
+        parse_proc_cgroup_path("0::   \n1:name=systemd:/fallback.scope\n"),
+        ""
+    );
+
+    // Every canonical Bidi char and control char in cgroup path must be rejected.
+    for ch in ALL_17_BIDI {
+        assert_eq!(
+            parse_proc_cgroup_path(&format!("0::/user.slice/x{ch}y.scope\n")),
+            "",
+            "must reject Bidi char {ch:?}"
+        );
+    }
+    for ctrl in ['\x00', '\t', '\x1b', '\x7f', '\u{0085}', '\u{009F}'] {
+        assert_eq!(
+            parse_proc_cgroup_path(&format!("0::/user.slice/x{ctrl}y.scope\n")),
+            "",
+            "must reject control char {ctrl:?}"
+        );
+    }
+
+    // Hybrid fallback skips invalid/malformed earlier entries and selects first valid path.
+    assert_eq!(
+        parse_proc_cgroup_path("malformed\n1:only-two\n2:cpu:relative\n3:pids:/ok.slice\n"),
+        "/ok.slice"
+    );
+    assert_eq!(parse_proc_cgroup_path("malformed\n1:only-two\n"), "");
+}
+
+#[test]
+fn sanitizes_all_17_bidi_and_control_chars_individually() {
+    for ch in ALL_17_BIDI {
+        assert!(is_bidi_format_char(ch), "expected Bidi predicate for {ch:?}");
+        let wrapped = format!("proc{ch}name");
+        assert_eq!(sanitize_display_text(&wrapped), "procname");
+        assert_eq!(sanitize_multiline_text(&wrapped), "procname");
+        assert_eq!(sanitize_display_text(&ch.to_string()), "");
+        assert_eq!(sanitize_multiline_text(&ch.to_string()), "");
+    }
+
+    // Single-line collapses `\t`/`\n`/`\r` into single ASCII spaces and strips C0/C1/DEL.
+    assert_eq!(
+        sanitize_display_text("  \r\n\t火狐\t\r\n浏览器\u{000B}\u{000C}\u{0085}\x00\x7f🦀  "),
+        "火狐 浏览器🦀"
+    );
+    // Multiline keeps `\n` and `\t` while stripping `\r`, bells, escapes, and C1 controls.
+    assert_eq!(
+        sanitize_multiline_text("a\r\n\tb\x00\x1b\x7f\u{0085}\u{009F}c"),
+        "a\n\tbc"
+    );
+    // Only controls + whitespace collapses cleanly to empty string.
+    assert_eq!(sanitize_display_text("\r\n\t \x00\x07\x1b\x7f\u{202E}"), "");
+}
+
+#[test]
+fn nice_bounds_and_protected_pid_extremes_are_strictly_rejected() {
+    assert_eq!(
+        build_pkexec_renice_args(2, -20).expect("min valid pid and nice"),
+        vec!["renice", "-n", "-20", "-p", "2"]
+    );
+    assert_eq!(
+        build_pkexec_renice_args(i32::MAX, 19).expect("max valid pid and nice"),
+        vec!["renice", "-n", "19", "-p", &i32::MAX.to_string()]
+    );
+    for bad_nice in [i32::MIN, -21, 20, i32::MAX] {
+        assert!(
+            matches!(
+                build_pkexec_renice_args(4321, bad_nice),
+                Err(SystemOpsError::Validation(_))
+            ),
+            "expected Validation for nice {bad_nice}"
+        );
+    }
+    for bad_pid in [i32::MIN, -1, 0, 1] {
+        assert!(
+            matches!(
+                build_pkexec_renice_args(bad_pid, 0),
+                Err(SystemOpsError::PermissionDenied(_))
+            ),
+            "expected PermissionDenied for pid {bad_pid}"
+        );
+        assert!(
+            matches!(
+                suspend_or_resume_process(bad_pid, false),
+                Err(SystemOpsError::PermissionDenied(_))
+            ),
+            "expected PermissionDenied resuming pid {bad_pid}"
+        );
+    }
+}

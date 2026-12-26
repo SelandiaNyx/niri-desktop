@@ -310,19 +310,16 @@ pub async fn send_test_desktop_notification(
     })
     .await;
 
-    if let Ok(Ok(assigned_id)) = dbus_attempt {
-        return Ok(TestNotificationOutcome {
+    match dbus_attempt {
+        Ok(Ok(assigned_id)) => Ok(TestNotificationOutcome {
             method: TestNotificationDeliveryMethod::Dbus,
             assigned_id,
-        });
+        }),
+        Ok(Err(err)) => Err(SystemOpsError::CommandFailed(format!(
+            "D-Bus org.freedesktop.Notifications unavailable: {err}"
+        ))),
+        Err(_) => Err(SystemOpsError::CommandFailed(
+            "D-Bus org.freedesktop.Notifications unavailable: timed out".to_string(),
+        )),
     }
-
-    let detail = match dbus_attempt {
-        Ok(Err(err)) => err.to_string(),
-        Err(_) => "timed out".to_string(),
-        Ok(Ok(_)) => unreachable!(),
-    };
-    Err(SystemOpsError::CommandFailed(format!(
-        "D-Bus org.freedesktop.Notifications unavailable: {detail}"
-    )))
 }

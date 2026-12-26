@@ -17,6 +17,18 @@ use gtk4::prelude::*;
 
 use crate::domains::widgets_kit::set_pointer;
 
+pub(super) fn should_activate_option<T: Copy + PartialEq>(
+    val: T,
+    target: T,
+    currently_active: bool,
+) -> bool {
+    val == target && !currently_active
+}
+
+pub(super) fn is_callback_allowed(suppressed: bool, is_active: bool) -> bool {
+    !suppressed && is_active
+}
+
 /// Unified 28px 1-of-N segmented radio control backed by grouped `gtk4::ToggleButton`s.
 /// Programmatic [`Self::set_active`] updates suppress `on_select` to prevent telemetry feedback loops.
 #[derive(Clone)]
@@ -32,7 +44,7 @@ impl<T: Copy + PartialEq + 'static> SegmentedControl<T> {
         // Save/restore prior suppression flag so nested programmatic updates cannot unmask it early.
         let prev = self.suppress.replace(true);
         for (opt, btn) in self.buttons.iter() {
-            if *opt == value && !btn.is_active() {
+            if should_activate_option(*opt, value, btn.is_active()) {
                 btn.set_active(true);
             }
         }
@@ -102,7 +114,7 @@ impl<T: Copy + PartialEq + 'static> WeakSegmentedControl<T> {
         for (opt, weak) in &self.buttons {
             if *opt == value
                 && let Some(btn) = weak.upgrade()
-                && !btn.is_active()
+                && should_activate_option(*opt, value, btn.is_active())
             {
                 btn.set_active(true);
             }
@@ -178,7 +190,7 @@ pub fn build_segmented<T: Copy + PartialEq + 'static>(
         let sup_c = Rc::clone(&suppress);
         let cb_c = Rc::clone(&on_select_rc);
         btn.connect_toggled(move |tb| {
-            if !sup_c.get() && tb.is_active() {
+            if is_callback_allowed(sup_c.get(), tb.is_active()) {
                 cb_c(val);
             }
         });

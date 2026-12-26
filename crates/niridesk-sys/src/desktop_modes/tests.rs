@@ -688,3 +688,107 @@ fn snapshot_sanitizes_power_profile_and_clamps_kelvin_on_capture_and_load() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn profiles_aliases_bidi_rejection_and_single_language_metadata() {
+    for (alias, expected) in [
+        ("work", DesktopModeProfile::Focus),
+        ("STUDY", DesktopModeProfile::Focus),
+        ("game", DesktopModeProfile::Gaming),
+        ("present", DesktopModeProfile::Presentation),
+        ("meeting", DesktopModeProfile::Presentation),
+        ("saver", DesktopModeProfile::Eco),
+    ] {
+        assert_eq!(DesktopModeProfile::from_slug(alias), Some(expected));
+    }
+    for bad in ["", "   ", "focus\u{202E}", "gaming\x07", "eco\0", "turbo"] {
+        assert_eq!(DesktopModeProfile::from_slug(bad), None);
+        assert_eq!(rgb_args_for_desktop_mode(bad), None);
+    }
+    for mode in DesktopModeProfile::ALL {
+        assert_eq!(mode.target_state().perf_auto, Some(false));
+        assert!(!mode.title(UiLocale::ZhCn).chars().any(|c| c.is_ascii_alphabetic()));
+        assert!(!mode.description(UiLocale::ZhCn).chars().any(|c| c.is_ascii_alphabetic()));
+        assert!(!mode.title(UiLocale::EnUs).chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)));
+        assert!(!mode.description(UiLocale::EnUs).chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)));
+    }
+}
+
+#[test]
+fn snapshot_recovers_from_empty_truncated_typed_bidi_and_preserves_unknown_fields() {
+    let dir = private_runtime_or_temp_dir("desktop-modes-corrupt").unwrap();
+    let p = dir.join("snap.json");
+    for payload in [
+        "",
+        "{\"version\":1,\"active_mode\":\"fo",
+        "[]",
+        "null",
+        r#"{"version":1,"active_mode":"turbo","dnd_enabled":false,"night_light_enabled":false,"idle_inhibit":false,"rail_visible":true}"#,
+        r#"{"version":1,"active_mode":"focus","dnd_enabled":"yes","night_light_enabled":false,"idle_inhibit":false,"rail_visible":true}"#,
+    ] {
+        fs::write(&p, payload).unwrap();
+        assert!(load_desktop_mode_snapshot_from(&p).is_none(), "accepted {payload:?}");
+    }
+    let bidi_all = "\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}";
+    let long_prof = "a".repeat(65);
+    for bad_ppd in ["   ", "power saver", "eco\nevil", long_prof.as_str()] {
+        let raw = serde_json::json!({"version":1,"active_mode":"eco","dnd_enabled":false,"night_light_enabled":true,"idle_inhibit":false,"rail_visible":true,"power_profile":bad_ppd});
+        fs::write(&p, raw.to_string()).unwrap();
+        assert_eq!(load_desktop_mode_snapshot_from(&p).unwrap().power_profile, None);
+    }
+    for ch in bidi_all.chars() {
+        let raw = serde_json::json!({"version":1,"active_mode":"focus","dnd_enabled":false,"night_light_enabled":true,"idle_inhibit":false,"rail_visible":true,"power_profile":format!("balanced{ch}")});
+        fs::write(&p, raw.to_string()).unwrap();
+        assert_eq!(load_desktop_mode_snapshot_from(&p).unwrap().power_profile, None);
+    }
+    fs::write(&p, r#"{"version":1,"active_mode":"presentation","dnd_enabled":true,"night_light_enabled":false,"idle_inhibit":true,"rail_visible":true,"future_key":"ignored"}"#).unwrap();
+    assert_eq!(load_desktop_mode_snapshot_from(&p).unwrap().active_mode, DesktopModeProfile::Presentation);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multihop_undo_roundtrip_and_planner_style_auto_unknown_nl_edges() {
+    let dir = private_runtime_or_temp_dir("desktop-modes-edges").unwrap();
+    let base = ShellStateSnapshot { rail_style: RailStyle::UnifiedSpine, perf_mode: PerfMode::Performance, ..sample_shell() };
+    let nl = MigratedNightLightState { enabled: true, kelvin: 3500, ..MigratedNightLightState::default() };
+    let s1 = DesktopModeSnapshot::next_for_mode(None, DesktopModeProfile::Focus, &base, &nl, Some("performance".into()));
+    let s2 = DesktopModeSnapshot::next_for_mode(Some(s1), DesktopModeProfile::Presentation, &ShellStateSnapshot::default(), &MigratedNightLightState::default(), None);
+    let mut s3 = DesktopModeSnapshot::next_for_mode(Some(s2), DesktopModeProfile::Eco, &ShellStateSnapshot::default(), &MigratedNightLightState::default(), None);
+    let path = dir.join(DESKTOP_MODE_SNAPSHOT_FILENAME);
+    save_desktop_mode_snapshot_to(&path, &s3).unwrap();
+    let loaded = load_desktop_mode_snapshot_from(&path).unwrap();
+    assert_eq!(loaded.active_mode, DesktopModeProfile::Eco);
+    assert_eq!(loaded.rail_style, RailStyle::UnifiedSpine);
+    assert_eq!(loaded.perf_mode, PerfMode::Performance);
+    assert_eq!(loaded.power_profile.as_deref(), Some("performance"));
+    s3.night_light_kelvin = 100;
+    assert_eq!(s3.to_restore_target().night_light_kelvin, Some(2500));
+
+    let style_target = DesktopModeTarget { rail_style: Some(RailStyle::FloatingIslands), perf_mode: Some(PerfMode::Performance), perf_auto: Some(false), ..DesktopModeTarget::default() };
+    let reqs = plan_desktop_mode_requests(&base, None, &style_target);
+    assert!(reqs.contains(&DaemonRequest::SetRailStyle { style: RailStyle::FloatingIslands, show_telemetry: None }));
+    assert!(reqs.contains(&DaemonRequest::PerfSet { mode: PerfMode::Performance, auto_enabled: Some(false) }));
+    assert!(plan_desktop_mode_requests(&base, None, &DesktopModeProfile::Focus.target_state()).iter().any(|r| matches!(r, DaemonRequest::SetNightLight { enabled: true, .. })));
+    let pres_now = ShellStateSnapshot { dnd_enabled: true, idle_inhibited: true, rail_visible: true, rail_show_telemetry: false, perf_mode: PerfMode::Balanced, perf_auto: false, ..base };
+    assert!(plan_desktop_mode_requests(&pres_now, Some(false), &DesktopModeProfile::Presentation.target_state()).is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn state_sync_recovers_corrupt_files_isolates_symlinks_and_runner_rejects_bad_paths() {
+    let dir = private_runtime_or_temp_dir("desktop-modes-sync-edge").unwrap();
+    let victim = dir.join("victim.json");
+    fs::write(&victim, "keep").unwrap();
+    fs::write(dir.join("performance.json"), "{\"mode\":\"ec").unwrap();
+    symlink(&victim, dir.join("night-light.json")).unwrap();
+    let mut warnings = Vec::new();
+    sync_state_files_for_target(&dir, &DesktopModeProfile::Eco.target_state(), &mut warnings);
+    assert!(warnings.iter().any(|w| w.contains("night-light.json")));
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
+    let perf: MigratedPerformanceState = read_json_default_bounded(&dir.join("performance.json"));
+    assert_eq!(perf.mode, "eco");
+    assert!(run_rgb_cli_bounded(Path::new("relative/niridesk-rgb"), &["rgb"], Duration::from_millis(50)).is_err());
+    assert!(run_rgb_cli_bounded(&dir.join("../niridesk-rgb"), &["rgb"], Duration::from_millis(50)).is_err());
+    let _ = fs::remove_dir_all(&dir);
+}
