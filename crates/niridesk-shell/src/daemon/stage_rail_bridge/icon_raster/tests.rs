@@ -23,8 +23,8 @@ use crate::state::ShellModel;
 use crate::surfaces::rail::bundled_icons::TelemGlyph;
 
 use super::raster_io::{
-    find_icon_file_in_dir, load_icon_theme_as_rgba8, load_pixbuf_as_centered_rgba8,
-    resize_rgba8_bilinear,
+    clamp_square_icon_dim, find_icon_file_in_dir, load_icon_theme_as_rgba8,
+    load_pixbuf_as_centered_rgba8, resize_rgba8_bilinear,
 };
 use super::resolvers::{
     resolve_app_icon_rgba8, resolve_sni_tray_icon_rgba8, resolve_ui_slot_icon_rgba8,
@@ -45,11 +45,6 @@ const _: () = {
     assert!(MAX_STAGE_ICON_PIXELS == 8_192);
     assert!(64_usize * 64_usize <= MAX_STAGE_ICON_PIXELS);
     assert!(128_usize * 64_usize <= MAX_STAGE_ICON_PIXELS);
-    // Locks the known gap between square MAX_STAGE_TRAY_ICON_PX and MAX_STAGE_ICON_PIXELS.
-    assert!(
-        (MAX_STAGE_TRAY_ICON_PX as usize) * (MAX_STAGE_TRAY_ICON_PX as usize)
-            > MAX_STAGE_ICON_PIXELS
-    );
     assert!(FNV1A_OFFSET_BASIS != 0);
     assert!(TEST_SVG_CAP_BYTES < TEST_RASTER_CAP_BYTES);
 };
@@ -90,6 +85,16 @@ fn minimal_solid_svg(color: &str) -> Vec<u8> {
     )
     .into_bytes()
 }
+
+/// Valid 1×1 opaque cyan PNG bytes (used to detect SVG-to-raster loader fallthrough and test
+/// non-image symlink rejection independently of magic-byte sniffing).
+const MINIMAL_SOLID_PNG_1X1: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+    0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x60, 0xF8, 0xCF, 0xC0,
+    0xF0, 0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99, 0x3D, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x49,
+    0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+];
 
 fn base_sni_item(icon_name: &str) -> SniItemSnapshot {
     SniItemSnapshot {
@@ -215,18 +220,49 @@ fn find_icon_file_in_dir_extension_priority_subdirs_and_symlinks() {
     fs::write(&sub_svg, b"svg").expect("write sub svg");
     assert_eq!(find_icon_file_in_dir(&theme_dir, "nested"), Some(sub_svg));
 
-    // Symlink edge cases: dangling/dir links rejected; regular-file link currently followed.
+    // Symlink edge cases: valid image symlinks pass; dangling, dir, loop, and non-image targets fail.
     let dangling = theme_dir.join("dangling.png");
     symlink(root.path().join("does-not-exist.png"), &dangling).expect("dangling symlink");
     assert_eq!(find_icon_file_in_dir(&theme_dir, "dangling"), None);
     let dir_link = theme_dir.join("dirlink.png");
     symlink(&sub_dir, &dir_link).expect("dir symlink");
     assert_eq!(find_icon_file_in_dir(&theme_dir, "dirlink"), None);
+    let fake_dir_png = root.path().join("dir.png");
+    fs::create_dir_all(&fake_dir_png).expect("create dir named .png");
+    let fake_dir_link = theme_dir.join("fakedir.png");
+    symlink(&fake_dir_png, &fake_dir_link).expect("dir.png symlink");
+    assert_eq!(find_icon_file_in_dir(&theme_dir, "fakedir"), None);
+    let secret_txt = root.path().join("secret.txt");
+    fs::write(&secret_txt, b"secret").expect("write secret txt");
+    let non_img_link = theme_dir.join("evil.png");
+    symlink(&secret_txt, &non_img_link).expect("non-image symlink");
+    assert_eq!(find_icon_file_in_dir(&theme_dir, "evil"), None);
+    let sub_evil_link = sub_dir.join("subevil.png");
+    symlink(&secret_txt, &sub_evil_link).expect("subdir non-image symlink");
+    assert_eq!(find_icon_file_in_dir(&theme_dir, "subevil"), None);
+    let no_ext_file = root.path().join("passwd");
+    fs::write(&no_ext_file, b"root:x:0:0").expect("write extensionless target");
+    let no_ext_link = theme_dir.join("noext.svg");
+    symlink(&no_ext_file, &no_ext_link).expect("extensionless symlink");
+    assert_eq!(find_icon_file_in_dir(&theme_dir, "noext"), None);
+    let (loop_a, loop_b) = (theme_dir.join("loopa.svg"), theme_dir.join("loopb.svg"));
+    symlink(&loop_b, &loop_a).expect("loop a");
+    symlink(&loop_a, &loop_b).expect("loop b");
+    assert_eq!(find_icon_file_in_dir(&theme_dir, "loopa"), None);
+
     let target_img = root.path().join("real.png");
     fs::write(&target_img, b"img").expect("write target img");
     let valid_link = theme_dir.join("linked.png");
     symlink(&target_img, &valid_link).expect("valid img symlink");
     assert_eq!(find_icon_file_in_dir(&theme_dir, "linked"), Some(valid_link));
+    let target_svg = root.path().join("real.svg");
+    fs::write(&target_svg, minimal_solid_svg("#39C5BB")).expect("write target svg");
+    let valid_svg_link = theme_dir.join("linkedsvg.svg");
+    symlink(&target_svg, &valid_svg_link).expect("valid svg symlink");
+    assert_eq!(find_icon_file_in_dir(&theme_dir, "linkedsvg"), Some(valid_svg_link));
+    let cross_ext_link = theme_dir.join("cross.png");
+    symlink(&target_svg, &cross_ext_link).expect("cross-ext image symlink");
+    assert_eq!(find_icon_file_in_dir(&theme_dir, "cross"), Some(cross_ext_link));
 }
 
 #[test]
@@ -268,10 +304,68 @@ fn bounded_icon_loader_enforces_file_corrupt_oversize_and_svg_bounds() {
         .expect("set big svg len");
     assert!(load_pixbuf_as_centered_rgba8(&big_svg, 32).is_none());
 
-    // Valid SVG rasterizes cleanly; `rasterize_svg_rgba8` clamps `target_px` to `16..=128` and
-    // iteratively scales square sizes by `3/4` to fit `MAX_STAGE_ICON_PIXELS` (128 -> 96 -> 72).
+    // Valid SVG padded past the 2 MiB SVG cap (still < 4 MiB raster cap) must NOT fall through
+    // to `MAX_ICON_RASTER_BYTES` + `gdk_pixbuf` decoding.
+    let mut padded_svg = minimal_solid_svg("#39C5BB");
+    let need_pad = (TEST_SVG_CAP_BYTES as usize + 1).saturating_sub(padded_svg.len());
+    let comment_prefix = b"<!--";
+    let comment_suffix = b"-->";
+    padded_svg.extend_from_slice(comment_prefix);
+    padded_svg.resize(
+        padded_svg.len() + need_pad.saturating_sub(comment_prefix.len() + comment_suffix.len()),
+        b'x',
+    );
+    padded_svg.extend_from_slice(comment_suffix);
+    assert!(padded_svg.len() > TEST_SVG_CAP_BYTES as usize);
+    assert!(padded_svg.len() < TEST_RASTER_CAP_BYTES as usize);
+    let oversized_valid_svg = dir.join("oversized-valid.svg");
+    fs::write(&oversized_valid_svg, &padded_svg).expect("write oversized valid svg");
+    assert!(load_pixbuf_as_centered_rgba8(&oversized_valid_svg, 32).is_none());
+    let oversized_svg_via_png_link = dir.join("via-link.png");
+    symlink(&oversized_valid_svg, &oversized_svg_via_png_link).expect("symlink oversized svg");
+    assert!(load_pixbuf_as_centered_rgba8(&oversized_svg_via_png_link, 32).is_none());
+    let oversized_svgz = dir.join("oversized.svgz");
+    fs::write(&oversized_svgz, &padded_svg).expect("write oversized svgz");
+    assert!(load_pixbuf_as_centered_rgba8(&oversized_svgz, 32).is_none());
+
+    // PNG payloads masquerading as `.svg`/`.svgz` must return `None` without falling through to
+    // `gdk_pixbuf` magic-byte sniffing.
+    let fake_svg = dir.join("fake.svg");
+    fs::write(&fake_svg, MINIMAL_SOLID_PNG_1X1).expect("write fake svg");
+    assert!(load_pixbuf_as_centered_rgba8(&fake_svg, 32).is_none());
+    let fake_svgz = dir.join("fake.svgz");
+    fs::write(&fake_svgz, MINIMAL_SOLID_PNG_1X1).expect("write fake svgz");
+    assert!(load_pixbuf_as_centered_rgba8(&fake_svgz, 32).is_none());
+
+    // Symlink validation in `load_pixbuf_as_centered_rgba8`: reject non-image targets (even with
+    // valid PNG bytes), dir targets, loops, and relative paths; keep valid `.svg -> .svg` links.
+    let png_in_txt = dir.join("disguised.txt");
+    fs::write(&png_in_txt, MINIMAL_SOLID_PNG_1X1).expect("write png in txt");
+    assert!(load_pixbuf_as_centered_rgba8(&png_in_txt, 32).is_none());
+    let sneaky_link = dir.join("sneaky.png");
+    symlink(&png_in_txt, &sneaky_link).expect("sneaky non-image symlink");
+    assert!(load_pixbuf_as_centered_rgba8(&sneaky_link, 32).is_none());
+    let fake_dir = dir.join("dir.png");
+    fs::create_dir_all(&fake_dir).expect("create dir.png");
+    let dir_link = dir.join("dirlink.png");
+    symlink(&fake_dir, &dir_link).expect("dir link");
+    assert!(load_pixbuf_as_centered_rgba8(&dir_link, 32).is_none());
+    assert!(load_pixbuf_as_centered_rgba8(Path::new("relative/icon.png"), 32).is_none());
+
+    // Valid PNG respects `clamp_square_icon_dim` (`<= MAX_STAGE_ICON_PIXELS`) even for large requests.
+    let good_png = dir.join("solid.png");
+    fs::write(&good_png, MINIMAL_SOLID_PNG_1X1).expect("write solid png");
+    if let Some((w, h, rgba)) = load_pixbuf_as_centered_rgba8(&good_png, 200) {
+        assert_eq!((w, h), (72, 72));
+        assert_eq!(rgba.len(), 72 * 72 * 4);
+        assert!(usize::from(w) * usize::from(h) <= MAX_STAGE_ICON_PIXELS);
+    }
+
+    // Valid SVG and valid SVG symlink rasterize cleanly within `MAX_STAGE_ICON_PIXELS`.
     let good_svg = dir.join("solid.svg");
     fs::write(&good_svg, minimal_solid_svg("#39C5BB")).expect("write solid svg");
+    let good_svg_link = dir.join("alias.svg");
+    symlink(&good_svg, &good_svg_link).expect("valid svg symlink");
     for (req, expected_dim) in [(0_u16, 16_u16), (24, 24), (64, 64), (200, 72)] {
         let icon: IconOutcome = load_pixbuf_as_centered_rgba8(&good_svg, req);
         if let Some((w, h, rgba)) = icon {
@@ -280,6 +374,28 @@ fn bounded_icon_loader_enforces_file_corrupt_oversize_and_svg_bounds() {
             assert!(usize::from(w) * usize::from(h) <= MAX_STAGE_ICON_PIXELS);
             assert!(rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 8));
         }
+    }
+    if let Some((w, h, _)) = load_pixbuf_as_centered_rgba8(&good_svg_link, 24) {
+        assert_eq!((w, h), (24, 24));
+    }
+
+    // Direct invariant check on `clamp_square_icon_dim`.
+    for (req, expected) in [
+        (0_u16, 16_u16),
+        (16, 16),
+        (24, 24),
+        (64, 64),
+        (90, 90),
+        (91, 68),
+        (128, 72),
+        (200, 72),
+    ] {
+        assert_eq!(clamp_square_icon_dim(req), expected, "req={req}");
+    }
+    for req in 0..=256_u16 {
+        let d = clamp_square_icon_dim(req);
+        assert!((16..=MAX_STAGE_TRAY_ICON_PX).contains(&d));
+        assert!(usize::from(d) * usize::from(d) <= MAX_STAGE_ICON_PIXELS);
     }
 
     // Fully transparent SVG is dropped by visibility threshold (`alpha > 8`).
@@ -381,21 +497,27 @@ fn resolve_sni_tray_icon_validates_paths_clamps_pixmap_and_handles_fcitx() {
     });
     assert!(resolve_sni_tray_icon_rgba8(&bad_pix, 24).is_none());
 
-    // Visibility threshold alpha == 9 succeeds and clamps target_px to 16..=MAX_STAGE_TRAY_ICON_PX.
+    // Visibility threshold alpha == 9 succeeds and clamps target_px to `16..=64` so square SNI
+    // pixmaps always stay strictly within `MAX_STAGE_ICON_PIXELS` (`8_192`).
     let mut ok_pix = base_sni_item("bad\u{202E}\nicon");
     ok_pix.id = "org.fcitx.Fcitx5".into();
     ok_pix.title = "输入法".into();
     ok_pix.icon_pixmap = Some(solid_pixmap(2, 2, [64, 180, 220, 9]));
-    for (req, expected_dim) in [(0_u16, 16_u16), (16, 16), (32, 32), (64, 64)] {
+    for (req, expected_dim) in [
+        (0_u16, 16_u16),
+        (16, 16),
+        (32, 32),
+        (64, 64),
+        (90, 64),
+        (91, 64),
+        (128, 64),
+        (200, 64),
+    ] {
         let (w, h, px) = resolve_sni_tray_icon_rgba8(&ok_pix, req).expect("visible pixmap");
-        assert_eq!((w, h), (expected_dim, expected_dim));
+        assert_eq!((w, h), (expected_dim, expected_dim), "req={req}");
         assert_eq!(px.len(), usize::from(w) * usize::from(h) * 4);
         assert!(usize::from(w) * usize::from(h) <= MAX_STAGE_ICON_PIXELS);
     }
-    // Current prod clamps pixmap to MAX_STAGE_TRAY_ICON_PX (128), exceeding MAX_STAGE_ICON_PIXELS.
-    let (cw, ch, cpx) = resolve_sni_tray_icon_rgba8(&ok_pix, 200).expect("clamped pixmap");
-    assert_eq!((cw, ch), (MAX_STAGE_TRAY_ICON_PX, MAX_STAGE_TRAY_ICON_PX));
-    assert_eq!(cpx.len(), usize::from(cw) * usize::from(ch) * 4);
 
     // Direct absolute SVG file path and NeedsAttention + icon_theme_path resolution.
     let theme_dir = root.path().join("icons");

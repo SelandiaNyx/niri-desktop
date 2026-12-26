@@ -15,7 +15,8 @@ use niridesk_design::{tr, validate_single_language_copy};
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{NotificationRule, NotificationRuleAction};
 
-use super::super::helpers::localize_rule_title_and_pattern;
+use super::super::helpers::{format_persist_feedback_message, localize_rule_title_and_pattern};
+use super::add_form::next_rule_id;
 use super::row_actions::{
     delete_rule_by_id, move_rule_down_by_id, move_rule_up_by_id, toggle_rule_by_id,
 };
@@ -425,7 +426,7 @@ fn rule_mutations_preserve_all_fields_and_pin_duplicate_id_semantics() {
     );
     assert_eq!(rules[2].urgency_regex.as_deref(), Some("^critical$"));
 
-    // Duplicate-ID contract: toggle/move operate on the first match, whereas delete removes ALL.
+    // Duplicate-ID contract: toggle/move/delete ALL operate only on the first matching index.
     let mut dupes = vec![
         sample_rule("dup", "First", Some("^a$")),
         sample_rule("other", "Middle", Some("^b$")),
@@ -446,8 +447,15 @@ fn rule_mutations_preserve_all_fields_and_pin_duplicate_id_semantics() {
     assert_eq!(dupes[2].name, "Second");
 
     assert!(delete_rule_by_id(&mut dupes, "dup"));
+    assert_eq!(dupes.len(), 2);
+    assert_eq!(dupes[0].id, "other");
+    assert_eq!(dupes[1].id, "dup");
+    assert_eq!(dupes[1].name, "Second");
+
+    assert!(delete_rule_by_id(&mut dupes, "dup"));
     assert_eq!(dupes.len(), 1);
     assert_eq!(dupes[0].id, "other");
+    assert!(!delete_rule_by_id(&mut dupes, "dup"));
 
     // Empty raw ID matches only another empty raw ID.
     let mut empty_id_rules = vec![sample_rule("", "EmptyId", None), sample_rule("a", "A", None)];
@@ -457,6 +465,50 @@ fn rule_mutations_preserve_all_fields_and_pin_duplicate_id_semantics() {
     assert!(delete_rule_by_id(&mut empty_id_rules, ""));
     assert_eq!(empty_id_rules.len(), 1);
     assert_eq!(empty_id_rules[0].id, "a");
+}
+
+#[test]
+fn format_persist_feedback_sanitizes_and_bounds_daemon_and_io_details() {
+    let base = "Rules saved, but notification daemon reload failed";
+    let dirty = "  \u{202E}ipc\x07\r\n\t  timeout\u{2066}\u{001B}\u{FEFF}  ";
+    let out = format_persist_feedback_message(base, dirty);
+    assert_eq!(out, format!("{base} (ipc timeout)"));
+    assert!(!out.chars().any(char::is_control));
+    assert!(!out.chars().any(is_bidi_or_invisible_format));
+
+    // Control-only or Bidi-only details collapse cleanly to `base` without empty `()`.
+    for empty_like in ["", "   \t\r\n  ", "\u{202E}\u{200B}\u{FEFF}\x07\x1B"] {
+        assert_eq!(format_persist_feedback_message(base, empty_like), base);
+    }
+
+    // Oversized error payloads are bounded to `RULE_ERROR_MAX_CHARS`.
+    let oversized = "err ".repeat(RULE_ERROR_MAX_CHARS + 25);
+    let bounded = format_persist_feedback_message(base, &oversized);
+    let detail = bounded
+        .strip_prefix(&format!("{base} ("))
+        .and_then(|s| s.strip_suffix(')'))
+        .expect("bounded detail wrapped in parens");
+    assert!(detail.ends_with('…'));
+    assert!(!detail.ends_with(" …"));
+    assert!(detail.chars().count() <= RULE_ERROR_MAX_CHARS);
+}
+
+#[test]
+fn next_rule_id_is_monotonic_and_collision_free_on_rapid_calls() {
+    let mut seen = std::collections::HashSet::new();
+    let mut prev_seq: Option<u64> = None;
+    for _ in 0..64 {
+        let id = next_rule_id();
+        assert!(seen.insert(id.clone()), "duplicate generated rule id: {id}");
+        let rest = id.strip_prefix("rule-").expect("rule- prefix");
+        let (ts_part, seq_part) = rest.split_once('-').expect("rule-{ts}-{seq} format");
+        assert!(!ts_part.is_empty() && ts_part.bytes().all(|b| b.is_ascii_digit()));
+        let seq: u64 = seq_part.parse().expect("numeric sequence suffix");
+        if let Some(prev) = prev_seq {
+            assert!(seq > prev, "sequence must strictly increase: {prev} -> {seq}");
+        }
+        prev_seq = Some(seq);
+    }
 }
 
 #[test]

@@ -43,7 +43,7 @@ pub(super) fn compute_tick_position_us(
     elapsed: Duration,
     length_us: i64,
 ) -> i64 {
-    let elapsed_us = i64::try_from(elapsed.as_micros()).unwrap_or(0);
+    let elapsed_us = i64::try_from(elapsed.as_micros()).unwrap_or(i64::MAX);
     clamp_mpris_seek_position_us(base_pos_us.saturating_add(elapsed_us), Some(length_us))
 }
 

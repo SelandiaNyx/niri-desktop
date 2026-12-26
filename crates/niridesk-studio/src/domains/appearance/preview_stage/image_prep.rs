@@ -1,10 +1,12 @@
 //! Wallpaper path resolution, bounded BGRA Pixbuf decoding/blurring, and lock-screen clock
 //! formatters for the Domain 1 miniature preview stage.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
+use gtk4::gdk_pixbuf::{InterpType, Pixbuf, PixbufLoader, prelude::PixbufLoaderExt};
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
+use niridesk_sys::fs_safe::read_bytes_bounded_strict;
 use niridesk_sys::{WallpaperLibrarySnapshot, WallpaperStateFile};
 
 use crate::runtime::ActiveThemeConfig;
@@ -18,6 +20,15 @@ pub(super) struct DecodedPreviewImages {
     pub(super) lock_w: i32,
     pub(super) lock_h: i32,
     pub(super) lock_bgra: Vec<u8>,
+}
+
+fn is_safe_preview_path(path: &Path) -> bool {
+    path.is_absolute() && !path.components().any(|c| matches!(c, Component::ParentDir))
+}
+
+fn is_safe_preview_regular_file(path: &Path) -> bool {
+    is_safe_preview_path(path)
+        && std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
 }
 
 /// Resolve the best static preview image path for the active wallpaper (zero hardcoded paths).
@@ -46,18 +57,20 @@ pub(super) fn resolve_preview_wallpaper_path(
                 || it.project_dir.as_deref() == Some(p)
                 || it.canonical_key == raw
         }) && let Some(preview) = item.effective_preview_image()
+            && is_safe_preview_regular_file(preview)
         {
             return Some(preview.to_path_buf());
         }
-        if p.is_file() && is_static_image_ext(p) {
+        if is_safe_preview_regular_file(p) && is_static_image_ext(p) {
             return Some(p.to_path_buf());
         }
     }
 
-    library
-        .items
-        .iter()
-        .find_map(|it| it.effective_preview_image().map(Path::to_path_buf))
+    library.items.iter().find_map(|it| {
+        it.effective_preview_image()
+            .filter(|preview| is_safe_preview_regular_file(preview))
+            .map(Path::to_path_buf)
+    })
 }
 
 fn is_static_image_ext(path: &Path) -> bool {
@@ -70,20 +83,74 @@ fn is_static_image_ext(path: &Path) -> bool {
     )
 }
 
-/// Hard pre-decode regular-file ceiling (`64 MiB`) guarding `Pixbuf::from_file_at_scale`.
-const MAX_WALLPAPER_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+/// Hard pre-decode regular-file ceiling (`64 MiB`) guarding `read_bytes_bounded_strict`.
+const MAX_WALLPAPER_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+const PREVIEW_DESKTOP_MAX_W: i32 = 440;
+const PREVIEW_DESKTOP_MAX_H: i32 = 248;
+const PREVIEW_LOCK_MAX_W: i32 = 220;
+const PREVIEW_LOCK_MAX_H: i32 = 140;
 
-/// Decode and downscale a static wallpaper image into a crisp desktop buffer (`<= 440×248`) and a
-/// softly frosted lock-screen buffer (`<= 240×150`) with zero `unsafe`.
-pub(super) fn decode_preview_images(path: &Path) -> Option<DecodedPreviewImages> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_WALLPAPER_IMAGE_BYTES {
+fn fit_dimensions_preserving_aspect(
+    src_w: i32,
+    src_h: i32,
+    max_w: i32,
+    max_h: i32,
+) -> Option<(i32, i32)> {
+    if src_w <= 0 || src_h <= 0 || max_w <= 0 || max_h <= 0 {
         return None;
     }
-    let pb = gtk4::gdk_pixbuf::Pixbuf::from_file_at_scale(path, 440, 248, true).ok()?;
+    let scale = (f64::from(max_w) / f64::from(src_w)).min(f64::from(max_h) / f64::from(src_h));
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let target_w = ((f64::from(src_w) * scale).round() as i32).clamp(1, max_w);
+    let target_h = ((f64::from(src_h) * scale).round() as i32).clamp(1, max_h);
+    Some((target_w, target_h))
+}
+
+fn decode_pixbuf_from_bytes_at_scale(bytes: &[u8], max_w: i32, max_h: i32) -> Option<Pixbuf> {
+    let loader = PixbufLoader::new();
+    loader.connect_size_prepared(move |ldr, src_w, src_h| {
+        if let Some((tw, th)) = fit_dimensions_preserving_aspect(src_w, src_h, max_w, max_h) {
+            ldr.set_size(tw, th);
+        }
+    });
+    let write_res = loader.write(bytes);
+    let close_res = loader.close();
+    write_res.ok()?;
+    close_res.ok()?;
+    let pb = loader.pixbuf()?;
+    if pb.width() <= 0 || pb.height() <= 0 {
+        return None;
+    }
+    if pb.width() > max_w || pb.height() > max_h {
+        let (tw, th) = fit_dimensions_preserving_aspect(pb.width(), pb.height(), max_w, max_h)?;
+        return pb.scale_simple(tw, th, InterpType::Bilinear);
+    }
+    Some(pb)
+}
+
+/// Decode and downscale a static wallpaper image from a single `O_NOFOLLOW | O_NONBLOCK` bounded
+/// read into a crisp desktop buffer (`<= 440×248`) and a softly frosted lock-screen buffer
+/// (`<= 220×140`) with zero TOCTOU and zero `unsafe`.
+pub(super) fn decode_preview_images(path: &Path) -> Option<DecodedPreviewImages> {
+    if !is_safe_preview_path(path) {
+        return None;
+    }
+    let bytes = read_bytes_bounded_strict(path, MAX_WALLPAPER_IMAGE_BYTES, true).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let pb = decode_pixbuf_from_bytes_at_scale(&bytes, PREVIEW_DESKTOP_MAX_W, PREVIEW_DESKTOP_MAX_H)?;
     let (desktop_w, desktop_h, desktop_bgra) = pixbuf_to_premul_bgra(&pb)?;
 
-    let lock_pb = gtk4::gdk_pixbuf::Pixbuf::from_file_at_scale(path, 220, 140, true).ok()?;
+    let (lock_target_w, lock_target_h) = fit_dimensions_preserving_aspect(
+        pb.width(),
+        pb.height(),
+        PREVIEW_LOCK_MAX_W,
+        PREVIEW_LOCK_MAX_H,
+    )?;
+    let lock_pb = pb.scale_simple(lock_target_w, lock_target_h, InterpType::Bilinear)?;
     let (lock_w, lock_h, mut lock_bgra) = pixbuf_to_premul_bgra(&lock_pb)?;
     box_blur_bgra_in_place(&mut lock_bgra, lock_w as usize, lock_h as usize, 4);
     box_blur_bgra_in_place(&mut lock_bgra, lock_w as usize, lock_h as usize, 3);

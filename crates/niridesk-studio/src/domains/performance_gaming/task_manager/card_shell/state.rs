@@ -96,14 +96,21 @@ impl WeakCardWidgets {
     }
 }
 
-/// Idempotently take and remove a `glib::SourceId` from `slot`.
-/// Drops the `RefMut` borrow before calling `remove()` so re-entrant callbacks never panic or
-/// double-remove the source.
-pub(super) fn clear_source_id(slot: &RefCell<Option<glib::SourceId>>) {
+/// Idempotently take and destroy a `glib::SourceId` attached to `ctx`.
+/// Drops the `RefMut` borrow before destroying the source so re-entrant callbacks never panic or
+/// double-remove, and silently ignores already-destroyed IDs instead of panicking in `id.remove()`.
+pub(super) fn clear_source_id_in(slot: &RefCell<Option<glib::SourceId>>, ctx: &glib::MainContext) {
     let pending = slot.try_borrow_mut().ok().and_then(|mut g| g.take());
-    if let Some(id) = pending {
-        id.remove();
+    if let Some(id) = pending
+        && let Some(src) = ctx.find_source_by_id(&id)
+    {
+        src.destroy();
     }
+}
+
+/// Idempotently take and destroy a `glib::SourceId` attached to `glib::MainContext::default()`.
+pub(super) fn clear_source_id(slot: &RefCell<Option<glib::SourceId>>) {
+    clear_source_id_in(slot, &glib::MainContext::default());
 }
 
 /// Invoke a weak callback slot safely by cloning the `Rc` and releasing the `RefCell` borrow

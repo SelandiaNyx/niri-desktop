@@ -31,7 +31,8 @@
 //! - `iso_id_tools`: Canonical Verhoeff D5 check-digit validator/generator (`verhoeff`), ISO 13616 / MOD-97-10 IBAN validator (`iban`), and ISO 3779 17-character VIN check-digit validator (`vin`).
 //! - `fs_codec_tools`: Castagnoli CRC-32C checksum (`crc32c`), Base62 `u128` codec (`b62`), and ZeroMQ RFC 32 Z85 binary-to-text codec (`z85`).
 //! - `hash_radix_tools`: CRC-64/XZ checksum (`crc64`), unsigned 7-bit big-endian MIDI VLQ codec (`vlq`), and Base36 `u128` codec (`b36`).
-//! - `tests`, `tests_v5`, `tests_v6`, `tests_v7`, `tests_v8`, `tests_v9`, `tests_v10`, `tests_v11`, `tests_v12`, `tests_v13`, `tests_v14`, `tests_v15`, `tests_v16`, `tests_v17`, `tests_v18`, `tests_v19`, `tests_v20`, `tests_v21`, `tests_v22`, `tests_v23`, `tests_v24`, `tests_v25`, `tests_v26`, `tests_v27`, `tests_v28`, & `tests_v29`: Unit tests covering century leap cron, Bidi labels, `errno` aliases, ports, aspects, `vercmp`, exit codes, `OnCalendar=`, v6 engineering calculators, v7 MIME/ASCII/SemVer tools, v8 MAC/JWT/HTML tools, v9 IP/bits/hex tools, v10 SHA-512/CRC-32/case tools, v11 slug/glob/IEEE-754 tools, v12 `wc`/`rot13`/`dur` tools, v13 `b32`/`json`/`roman` tools, v14 `gcd`/`prime`/`entropy` tools, v15 `lev`/`morse`/`url` tools, v16 `contrast`/`subnet`/`puny` tools, v17 `uuid5`/`b58`/`comb` tools, v18 `ip6`/`b85`/`ham` tools, v19 `cidr6`/`ulid`/`fnv` tools, v20 `uuid7`/`crc16`/`endian` tools, v21 `b64u`/`varint`/`ipint` tools, v22 `adler`/`ieee64`/`mask6` tools, v23 `fletcher`/`ieee16`/`q16` tools, v24 `crc8`/`gray`/`xxh32` tools, v25 `siphash`/`bcd`/`luhn` tools, v26 `damm`/`isbn`/`ean` tools, v27 `verhoeff`/`iban`/`vin` tools, v28 `crc32c`/`b62`/`z85` tools, and v29 `crc64`/`vlq`/`b36` tools plus Unicode whitespace split safety.
+//! - `wire_geo_tools`: Consistent Overhead Byte Stuffing (`cobs`), base32 Geohash (`geohash`), and basE91 binary-to-text codec (`b91`).
+//! - `tests`, `tests_v5`, `tests_v6`, `tests_v7`, `tests_v8`, `tests_v9`, `tests_v10`, `tests_v11`, `tests_v12`, `tests_v13`, `tests_v14`, `tests_v15`, `tests_v16`, `tests_v17`, `tests_v18`, `tests_v19`, `tests_v20`, `tests_v21`, `tests_v22`, `tests_v23`, `tests_v24`, `tests_v25`, `tests_v26`, `tests_v27`, `tests_v28`, `tests_v29`, & `tests_v30`: Unit tests covering century leap cron, Bidi labels, `errno` aliases, ports, aspects, `vercmp`, exit codes, `OnCalendar=`, v6 engineering calculators, v7 MIME/ASCII/SemVer tools, v8 MAC/JWT/HTML tools, v9 IP/bits/hex tools, v10 SHA-512/CRC-32/case tools, v11 slug/glob/IEEE-754 tools, v12 `wc`/`rot13`/`dur` tools, v13 `b32`/`json`/`roman` tools, v14 `gcd`/`prime`/`entropy` tools, v15 `lev`/`morse`/`url` tools, v16 `contrast`/`subnet`/`puny` tools, v17 `uuid5`/`b58`/`comb` tools, v18 `ip6`/`b85`/`ham` tools, v19 `cidr6`/`ulid`/`fnv` tools, v20 `uuid7`/`crc16`/`endian` tools, v21 `b64u`/`varint`/`ipint` tools, v22 `adler`/`ieee64`/`mask6` tools, v23 `fletcher`/`ieee16`/`q16` tools, v24 `crc8`/`gray`/`xxh32` tools, v25 `siphash`/`bcd`/`luhn` tools, v26 `damm`/`isbn`/`ean` tools, v27 `verhoeff`/`iban`/`vin` tools, v28 `crc32c`/`b62`/`z85` tools, v29 `crc64`/`vlq`/`b36` tools, and v30 `cobs`/`geohash`/`b91` tools plus Unicode whitespace split safety.
 //!
 //! - **Explicitly does NOT own**: Core crypto/encoding/CIDR tools (`core_tools.rs`) or launcher UI.
 
@@ -65,6 +66,7 @@ mod text_metrics;
 mod unicode_utf8;
 mod web_text_tools;
 mod wire_codec_tools;
+mod wire_geo_tools;
 
 #[cfg(test)]
 mod tests;
@@ -118,6 +120,8 @@ mod tests_v27;
 mod tests_v28;
 #[cfg(test)]
 mod tests_v29;
+#[cfg(test)]
+mod tests_v30;
 
 pub(super) use arch_vercmp::eval_arch_vercmp;
 pub(super) use binary_proto_tools::{eval_crc16, eval_endian, eval_uuid7, eval_uuid7_new};
@@ -151,3 +155,4 @@ pub(super) use text_metrics::{eval_dur, eval_rot13, eval_wc};
 pub(super) use unicode_utf8::{eval_unicode_char, eval_utf8_bytes};
 pub(super) use web_text_tools::{eval_lev, eval_morse, eval_url};
 pub(super) use wire_codec_tools::{eval_b64u, eval_ipint, eval_varint};
+pub(super) use wire_geo_tools::{eval_b91, eval_cobs, eval_geohash};

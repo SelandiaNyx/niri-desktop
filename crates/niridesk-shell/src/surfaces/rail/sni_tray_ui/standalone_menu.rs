@@ -169,5 +169,13 @@ pub(super) fn present_standalone_menu(
 
     win.set_child(Some(&frame));
     *standalone_menu.borrow_mut() = Some(win.clone());
-    win.present();
+    win.set_visible(true);
+    // Layer-shell `KeyboardMode::Exclusive` + `wl_surface.commit` grants focus directly;
+    // calling `win.present()` on a layer-shell surface triggers GTK4's synchronous
+    // `xdg_activation_v1` `wl_display_dispatch_queue()` roundtrip (`serial=0`), which can
+    // deadlock waiting on `xdg_activation_token_v1.done` (GTK 4.24 + Niri 26.04).
+    if !gtk4_layer_shell::is_supported() {
+        win.present();
+    }
+    win.queue_draw();
 }

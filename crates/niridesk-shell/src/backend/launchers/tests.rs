@@ -221,6 +221,14 @@ fn is_safe_abs_dir_and_executable_enforce_traversal_control_and_mode_rules() {
         "", ".", "..", "relative/bin", "/tmp/../etc", "/a/b/..", "/../usr/bin",
         "/tmp/bad\0dir", "/tmp/bad\ndir", "/tmp/bad\rdir", "/tmp/bad\tdir",
         "/tmp/bad\x1bdir", "/tmp/bad\x7fdir",
+        // C1 control characters (`U+0080..=U+009F`).
+        "/tmp/bad\u{0080}dir", "/tmp/bad\u{0085}dir", "/tmp/bad\u{009b}dir", "/tmp/bad\u{009f}dir",
+        // All 17 canonical Bidi/invisible format characters.
+        "/tmp/bad\u{061c}dir", "/tmp/bad\u{200b}dir", "/tmp/bad\u{200c}dir", "/tmp/bad\u{200d}dir",
+        "/tmp/bad\u{200e}dir", "/tmp/bad\u{200f}dir", "/tmp/bad\u{202a}dir", "/tmp/bad\u{202b}dir",
+        "/tmp/bad\u{202c}dir", "/tmp/bad\u{202d}dir", "/tmp/bad\u{202e}dir", "/tmp/bad\u{2060}dir",
+        "/tmp/bad\u{2066}dir", "/tmp/bad\u{2067}dir", "/tmp/bad\u{2068}dir", "/tmp/bad\u{2069}dir",
+        "/tmp/bad\u{feff}dir",
     ] {
         assert!(!is_safe_abs_dir(Path::new(bad)), "must reject {bad:?}");
     }
@@ -390,6 +398,11 @@ async fn ephemeral_capture_helpers_and_screen_recorder_state_lifecycle() {
     match ui_rx.try_recv() {
         Ok(UiEvent::ScreenRecordingChanged { active: false, elapsed_ms: 0, finished: Some(res), error: None }) => {
             assert!(res.duration_ms >= first_elapsed && res.file_size_bytes == 0);
+            assert!(
+                !res.output_path.starts_with("/tmp") && res.output_path == Path::new("ephemeral.mp4"),
+                "ephemeral recording label must stay inert and non-/tmp, got {:?}",
+                res.output_path
+            );
         }
         _ => panic!("expected stopped ScreenRecordingChanged event"),
     }

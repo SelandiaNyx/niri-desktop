@@ -20,7 +20,10 @@ use super::super::super::sanitize::is_bidi_format_char;
 use super::super::listbox_and_icons::MAX_CODE_PREVIEW_CHARS;
 use super::app_and_window::{format_window_info_text, format_window_position};
 use super::clipboard_media::format_clipboard_meta_text;
-use super::clipboard_text::{format_clipboard_stats_text, sanitize_code_preview};
+use super::clipboard_text::{
+    MAX_CLIPBOARD_PREVIEW_BYTES, format_clipboard_stats_text, sample_clipboard_payload,
+    sanitize_code_preview,
+};
 use crate::state::format_bytes_human;
 
 type WindowPosCase = (Option<[usize; 2]>, &'static str, &'static str);
@@ -254,10 +257,11 @@ fn clipboard_meta_text_covers_kind_pin_and_byte_unit_boundaries() {
 
 #[test]
 fn clipboard_stats_text_covers_zero_singular_plural_truncated_and_max() {
-    let cases: [ClipboardStatsCase; 7] = [
+    let cases: [ClipboardStatsCase; 8] = [
         (0, false, "共 0 行", "0 lines"),
         (0, true, "共 0+ 行", "0+ lines"),
-        (1, false, "共 1 行", "1 lines"), // Pins current contract (no singular "line" branch).
+        (1, false, "共 1 行", "1 line"),
+        (1, true, "共 1+ 行", "1+ lines"),
         (5, false, "共 5 行", "5 lines"),
         (5, true, "共 5+ 行", "5+ lines"),
         (12, false, "共 12 行", "12 lines"),
@@ -277,6 +281,57 @@ fn clipboard_stats_text_covers_zero_singular_plural_truncated_and_max() {
     let max_en = format_clipboard_stats_text(usize::MAX, true, UiLocale::EnUs);
     assert_eq!(max_zh, format!("共 {}+ 行", usize::MAX));
     assert_eq!(max_en, format!("{}+ lines", usize::MAX));
+}
+
+#[test]
+fn sample_clipboard_payload_uses_pre_lossy_length_for_truncation() {
+    let (empty_text, empty_trunc) = sample_clipboard_payload(b"");
+    assert_eq!(empty_text, "");
+    assert!(!empty_trunc);
+
+    // Single valid line: not truncated, English stats use singular "1 line".
+    let (single_text, single_trunc) = sample_clipboard_payload(b"hello");
+    assert_eq!(single_text, "hello");
+    assert!(!single_trunc);
+    assert_eq!(
+        format_clipboard_stats_text(1, single_trunc, UiLocale::EnUs),
+        "1 line"
+    );
+
+    // Exact 16 KiB ASCII cap is not truncated; +1 byte is truncated.
+    let exact_ascii = vec![b'a'; MAX_CLIPBOARD_PREVIEW_BYTES];
+    let (exact_text, exact_trunc) = sample_clipboard_payload(&exact_ascii);
+    assert_eq!(exact_text.len(), MAX_CLIPBOARD_PREVIEW_BYTES);
+    assert!(!exact_trunc);
+
+    let over_ascii = vec![b'a'; MAX_CLIPBOARD_PREVIEW_BYTES + 1];
+    let (over_text, over_trunc) = sample_clipboard_payload(&over_ascii);
+    assert_eq!(over_text.len(), MAX_CLIPBOARD_PREVIEW_BYTES);
+    assert!(over_trunc);
+
+    // Invalid UTF-8 bytes expand 3x to U+FFFD (EF BF BD): exact cap must NOT truncate.
+    let exact_invalid = vec![0xFF; MAX_CLIPBOARD_PREVIEW_BYTES];
+    let (exact_inv_text, exact_inv_trunc) = sample_clipboard_payload(&exact_invalid);
+    assert_eq!(exact_inv_text.len(), 3 * MAX_CLIPBOARD_PREVIEW_BYTES);
+    assert!(!exact_inv_trunc);
+
+    // Over cap invalid UTF-8 expands past `raw.len()`, yet pre-lossy comparison MUST still
+    // report truncation so the stats label keeps its "+" suffix and plural "1+ lines".
+    let over_invalid = vec![0xFF; MAX_CLIPBOARD_PREVIEW_BYTES + 1];
+    let (over_inv_text, over_inv_trunc) = sample_clipboard_payload(&over_invalid);
+    assert_eq!(over_inv_text.len(), 3 * MAX_CLIPBOARD_PREVIEW_BYTES);
+    assert!(over_inv_text.len() > over_invalid.len());
+    assert!(over_inv_trunc);
+    let sampled_lines = over_inv_text.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1;
+    assert_eq!(sampled_lines, 1);
+    assert_eq!(
+        format_clipboard_stats_text(sampled_lines, over_inv_trunc, UiLocale::ZhCn),
+        "共 1+ 行"
+    );
+    assert_eq!(
+        format_clipboard_stats_text(sampled_lines, over_inv_trunc, UiLocale::EnUs),
+        "1+ lines"
+    );
 }
 
 #[test]

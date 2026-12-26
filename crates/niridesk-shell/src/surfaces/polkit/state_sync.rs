@@ -157,7 +157,13 @@ impl PolkitDialogSurface {
         }
         self.window.set_can_target(true);
         self.window.set_visible(true);
-        self.window.present();
+        // Layer-shell `KeyboardMode::Exclusive` + `wl_surface.commit` grants focus directly;
+        // calling `present()` on a layer-shell surface triggers GTK4's synchronous
+        // `xdg_activation_v1` `wl_display_dispatch_queue()` roundtrip (`serial=0`), which can
+        // deadlock waiting on `xdg_activation_token_v1.done` (GTK 4.24 + Niri 26.04).
+        if !gtk4_layer_shell::is_supported() {
+            self.window.present();
+        }
         self.grab_initial_focus();
     }
 

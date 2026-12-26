@@ -76,7 +76,7 @@ pub(super) fn sanitize_label_text(raw: &str) -> Cow<'_, str> {
         while end > 0 && !trimmed.is_char_boundary(end) {
             end -= 1;
         }
-        return Cow::Borrowed(&trimmed[..end]);
+        return Cow::Borrowed(trimmed[..end].trim_end());
     }
     let mut out = String::with_capacity(trimmed.len().min(MAX_LABEL_INPUT_BYTES));
     for ch in trimmed.chars() {

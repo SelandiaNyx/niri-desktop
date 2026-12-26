@@ -10,6 +10,8 @@
 //!   - Repetition frontiers only advance strictly (`np > p`) to prevent zero-width infinite loops,
 //!     and deduplicate frontier positions per iteration to bound memory growth.
 
+use std::cmp::Ordering;
+
 #[cfg(test)]
 use super::MAX_REGEX_STEPS;
 use super::{RegexAst, RegexFlags};
@@ -20,6 +22,34 @@ fn chars_match(a: char, b: char, case_insensitive: bool) -> bool {
     } else {
         a == b
     }
+}
+
+/// Returns the sole lowercased scalar when `ch.to_lowercase()` does not expand to multiple chars.
+/// Zero-allocation and bounded (Unicode `to_lowercase()` yields at most 3 scalars).
+fn fold_single_lower(ch: char) -> Option<char> {
+    let mut iter = ch.to_lowercase();
+    let first = iter.next()?;
+    iter.next().is_none().then_some(first)
+}
+
+fn char_in_range(c: char, lo: char, hi: char, case_insensitive: bool) -> bool {
+    if !case_insensitive {
+        return c >= lo && c <= hi;
+    }
+    if lo == hi {
+        return chars_match(c, lo, true);
+    }
+    if let (Some(c_lo), Some(lo_lc), Some(hi_lc)) = (
+        fold_single_lower(c),
+        fold_single_lower(lo),
+        fold_single_lower(hi),
+    ) {
+        return c_lo >= lo_lc && c_lo <= hi_lc;
+    }
+    // Multi-char lowercase expansion (e.g. U+0130 `'İ'` -> `"i\u{307}"`): fall back to raw scalar
+    // bounds only when the folded endpoints themselves are ordered, avoiding bogus matches like
+    // `'İ'` inside `(?i)[a-z]`.
+    c >= lo && c <= hi && lo.to_lowercase().cmp(hi.to_lowercase()) != Ordering::Greater
 }
 
 /// Evaluates `node` at char offset `idx` using the default per-pattern [`MAX_REGEX_STEPS`] budget.
@@ -114,13 +144,7 @@ pub(super) fn eval_regex_node_bounded(
                 _ => false,
             });
             for &(lo, hi) in ranges {
-                if flags.ci {
-                    let c_lo = c.to_ascii_lowercase();
-                    if c_lo >= lo.to_ascii_lowercase() && c_lo <= hi.to_ascii_lowercase() {
-                        in_range = true;
-                        break;
-                    }
-                } else if c >= lo && c <= hi {
+                if char_in_range(c, lo, hi, flags.ci) {
                     in_range = true;
                     break;
                 }

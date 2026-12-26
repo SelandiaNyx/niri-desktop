@@ -257,7 +257,13 @@ impl CastMenuHost {
         }
 
         *self.slot.borrow_mut() = Some(win.clone());
-        win.present();
+        win.set_visible(true);
+        // Avoid GTK4's synchronous `xdg_activation_v1` roundtrip deadlock on layer-shell surfaces
+        // (and preserve `KeyboardMode::None` non-focus-stealing behavior on compositors).
+        if !gtk4_layer_shell::is_supported() {
+            win.present();
+        }
+        win.queue_draw();
     }
 }
 

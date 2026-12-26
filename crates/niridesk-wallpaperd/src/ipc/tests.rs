@@ -21,8 +21,11 @@ use crate::crossfade::{DEFAULT_CROSSFADE_MS, MAX_CROSSFADE_MS};
 use crate::fit::{WallpaperFitMode, WallpaperLayer};
 use crate::image_decode::MediaKind;
 
-use super::paths_and_types::MAX_IPC_LINE_BYTES;
-use super::server::{read_bounded_line, write_ndjson};
+use super::paths_and_types::{
+    MAX_IPC_LINE_BYTES, current_uid, has_safe_dir_metadata, is_non_tmp_abs_clean,
+    is_safe_nested_socket_dir, resolve_socket_path_from,
+};
+use super::server::{publish_staged_socket, read_bounded_line, write_ndjson};
 use super::{
     BIND_STAGE_SEQ, DEFAULT_SOCKET_FILENAME, DaemonStatus, IpcError, IpcRequest, IpcResponse,
     LoadRequest, OutputStatus, SetFitModeRequest, WallpaperEvent, WallpaperdClient,
@@ -370,9 +373,90 @@ async fn read_bounded_line_enforces_exact_cap_chunk_boundaries_and_utf8() -> Ipc
     assert_eq!(read_bounded_line(&mut multi, &mut buf).await?, Some(r#"{"cmd":"status"}"#.into()));
     assert_eq!(read_bounded_line(&mut multi, &mut buf).await?, None);
 
-    // Invalid UTF-8 bytes are lossily converted to U+FFFD (flagged in report).
+    // Invalid UTF-8 bytes are rejected cleanly instead of lossily replaced with U+FFFD.
     let mut bad_utf8 = BufReader::new(&b"{\"cmd\":\"load\",\"path\":\"/a\xffb\"}\n"[..]);
-    assert!(read_bounded_line(&mut bad_utf8, &mut buf).await?.unwrap().contains('\u{fffd}'));
+    let utf8_err = read_bounded_line(&mut bad_utf8, &mut buf).await.unwrap_err();
+    assert!(matches!(utf8_err, IpcError::Io(ref e) if e.kind() == io::ErrorKind::InvalidData));
+    assert!(utf8_err.to_string().contains("UTF-8"));
+
+    // Valid multi-byte UTF-8 split across chunk boundaries still decodes cleanly.
+    let split_utf8: [&[u8]; 2] = [&[b'\"', 0xe2, 0x9c], &[0x93, b'\"', b'\n']];
+    let mut r_utf8 = BufReader::new(ChunkedReader { chunks: &split_utf8, idx: 0, offset: 0 });
+    assert_eq!(read_bounded_line(&mut r_utf8, &mut buf).await?, Some("\"\u{2713}\"".into()));
+    Ok(())
+}
+
+#[test]
+fn socket_dir_privacy_invariants_reject_unsafe_paths_and_modes() -> IpcTestResult {
+    let uid = current_uid();
+    let tmp = TempDir::new("dir-invariants");
+
+    // Path shape checks: reject relative, `/tmp`, `/var/tmp`, and `..` traversal.
+    for bad in [
+        "relative/dir",
+        ".",
+        "/tmp",
+        "/tmp/custom-xdg",
+        "/var/tmp/custom-xdg",
+        "/run/user/1000/../1001",
+    ] {
+        assert!(!is_non_tmp_abs_clean(Path::new(bad)), "expected reject for {bad}");
+    }
+    assert!(is_non_tmp_abs_clean(Path::new("/run/user/1000")));
+    assert!(is_non_tmp_abs_clean(Path::new("/tmpx/private")));
+
+    // Env resolution rejects unsafe candidates and fails closed when all candidates are invalid.
+    let err = resolve_socket_path_from(
+        Some(PathBuf::from("rel/rt")),
+        PathBuf::from("/tmp/fake-run-user"),
+        Some(PathBuf::from("/tmp/state")),
+        Some(PathBuf::from("/var/tmp/home")),
+        Some(PathBuf::from("/run/user/1000/../../tmp/pw")),
+        uid,
+    );
+    assert!(matches!(err, Err(e) if e.kind() == io::ErrorKind::NotFound));
+
+    // Directory metadata checks: strict `0700` vs non-writable base `0755`, symlinks, files.
+    let d700 = tmp.path().join("d700");
+    let d755 = tmp.path().join("d755");
+    let d775 = tmp.path().join("d775");
+    let d777 = tmp.path().join("d777");
+    for (p, mode) in [(&d700, 0o700), (&d755, 0o755), (&d775, 0o775), (&d777, 0o777)] {
+        fs::create_dir(p)?;
+        fs::set_permissions(p, fs::Permissions::from_mode(mode))?;
+    }
+    let link = tmp.path().join("link-to-700");
+    symlink(&d700, &link)?;
+    let reg = tmp.path().join("regular");
+    fs::write(&reg, b"x")?;
+    fs::set_permissions(&reg, fs::Permissions::from_mode(0o700))?;
+
+    assert!(has_safe_dir_metadata(&d700, uid, true));
+    assert!(!has_safe_dir_metadata(&d755, uid, true));
+    assert!(has_safe_dir_metadata(&d755, uid, false));
+    assert!(!has_safe_dir_metadata(&d775, uid, false));
+    assert!(!has_safe_dir_metadata(&d777, uid, false));
+    assert!(!has_safe_dir_metadata(&link, uid, false));
+    assert!(!has_safe_dir_metadata(&reg, uid, true));
+
+    // Nested socket dir check: missing leaf OK, `0700` leaf OK, `0755` leaf or symlink rejected.
+    let base = tmp.path().join("state-base");
+    fs::create_dir(&base)?;
+    fs::set_permissions(&base, fs::Permissions::from_mode(0o755))?;
+    assert!(is_safe_nested_socket_dir(&base, &["niridesk-wallpaperd"], uid, false));
+
+    let leaf = base.join("niridesk-wallpaperd");
+    fs::create_dir(&leaf)?;
+    fs::set_permissions(&leaf, fs::Permissions::from_mode(0o755))?;
+    assert!(!is_safe_nested_socket_dir(&base, &["niridesk-wallpaperd"], uid, false));
+    fs::set_permissions(&leaf, fs::Permissions::from_mode(0o700))?;
+    assert!(is_safe_nested_socket_dir(&base, &["niridesk-wallpaperd"], uid, false));
+
+    let sym_base = tmp.path().join("sym-state");
+    fs::create_dir(&sym_base)?;
+    fs::set_permissions(&sym_base, fs::Permissions::from_mode(0o700))?;
+    symlink(&leaf, sym_base.join("niridesk-wallpaperd"))?;
+    assert!(!is_safe_nested_socket_dir(&sym_base, &["niridesk-wallpaperd"], uid, false));
     Ok(())
 }
 
@@ -435,6 +519,49 @@ async fn bind_private_socket_refuses_invalid_targets_and_stages_shared_dirs() ->
         .count();
     assert_eq!(leaked, 0);
     drop(listener);
+
+    // Direct `publish_staged_socket` test simulates a post-check TOCTOU race in a shared dir:
+    // `renameat2(RENAME_NOREPLACE)` must refuse to overwrite files, symlinks, dangling symlinks,
+    // or sockets, and must still clean up `.niridesk-wp-bind-*` staging dirs.
+    let race_file = shared.join("race-file.sock");
+    fs::write(&race_file, b"untouched")?;
+    assert!(matches!(
+        publish_staged_socket(&shared, &race_file),
+        Err(IpcError::Io(ref e)) if e.kind() == io::ErrorKind::AlreadyExists
+    ));
+    assert_eq!(fs::read(&race_file)?, b"untouched");
+
+    let race_sym = shared.join("race-sym.sock");
+    symlink(&race_file, &race_sym)?;
+    assert!(matches!(
+        publish_staged_socket(&shared, &race_sym),
+        Err(IpcError::RefusedSymlink(_))
+    ));
+    assert!(fs::symlink_metadata(&race_sym)?.file_type().is_symlink());
+
+    let race_dangling = shared.join("race-dangling.sock");
+    symlink(shared.join("nonexistent-target"), &race_dangling)?;
+    assert!(matches!(
+        publish_staged_socket(&shared, &race_dangling),
+        Err(IpcError::RefusedSymlink(_))
+    ));
+    assert!(fs::symlink_metadata(&race_dangling)?.file_type().is_symlink());
+
+    let race_sock = shared.join("race-existing.sock");
+    let existing_listener = UnixListener::bind(&race_sock)?;
+    let existing_ino = fs::symlink_metadata(&race_sock)?.ino();
+    assert!(matches!(
+        publish_staged_socket(&shared, &race_sock),
+        Err(IpcError::Io(ref e)) if e.kind() == io::ErrorKind::AlreadyExists
+    ));
+    assert_eq!(fs::symlink_metadata(&race_sock)?.ino(), existing_ino);
+    drop(existing_listener);
+
+    let leaked_after_race = fs::read_dir(&shared)?
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".niridesk-wp-bind-"))
+        .count();
+    assert_eq!(leaked_after_race, 0);
     Ok(())
 }
 
@@ -505,6 +632,15 @@ async fn server_client_round_trips_commands_wakeup_fd_malformed_and_oversize() -
     assert!(matches!(err_resp, IpcResponse::Error { message } if message.contains("invalid NDJSON")));
     let pong_resp: IpcResponse = serde_json::from_str(&read_bounded_line(&mut reader, &mut buf).await?.unwrap())?;
     assert!(matches!(pong_resp, IpcResponse::Pong { .. }));
+
+    // Invalid UTF-8 frame returns Error mentioning UTF-8 and closes the connection cleanly.
+    let (rh, mut wh) = UnixStream::connect(&sock).await?.into_split();
+    wh.write_all(b"{\"cmd\":\"load\",\"path\":\"/a\xffb\"}\n").await?;
+    wh.flush().await?;
+    let (mut reader, mut buf) = (BufReader::new(rh), Vec::new());
+    let utf8_resp: IpcResponse = serde_json::from_str(&read_bounded_line(&mut reader, &mut buf).await?.unwrap())?;
+    assert!(matches!(utf8_resp, IpcResponse::Error { message } if message.contains("UTF-8")));
+    assert_eq!(read_bounded_line(&mut reader, &mut buf).await?, None);
 
     // Oversize line (> 64 KiB) returns Error mentioning cap and closes connection.
     let (rh, mut wh) = UnixStream::connect(&sock).await?.into_split();

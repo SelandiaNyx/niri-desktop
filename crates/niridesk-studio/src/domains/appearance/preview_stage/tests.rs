@@ -364,12 +364,11 @@ fn preview_cairo_survives_narrow_short_and_non_finite_dimensions() {
 }
 
 #[test]
-fn preview_cairo_unified_spine_edge_placement_observed_for_normal_and_short_heights() {
-    // At normal height (60px), Bottom UnifiedSpine sits at the bottom (`y = 47..60`).
-    // At short height (30px), `y = h - margin - rail_thick = 12 < 20` triggers the top-edge
-    // branch in `draw_mini_horizontal_rail` (documented prod bug in `[done]`).
+fn preview_cairo_unified_spine_respects_explicit_edge_at_normal_and_compact_sizes() {
+    // Regression guard: UnifiedSpine must branch explicitly on `cfg.rail_edge` instead of
+    // guessing from `y < 20.0` / `x < 20.0`, which previously flipped Bottom spines to the top
+    // edge when `h < 38.0` and Right spines to the left edge when `w < 38.0`.
     let mut cfg = base_cfg();
-    cfg.rail_edge = DockEdge::Bottom;
     cfg.rail_style = RailStyle::UnifiedSpine;
     let accent = cfg.resolved.roles.accent;
     let is_near_accent = |px: &[u8]| -> bool {
@@ -386,19 +385,52 @@ fn preview_cairo_unified_spine_edge_placement_observed_for_normal_and_short_heig
         let data = surf.data().expect("surface bytes");
         (0..w).any(|x| is_near_accent(&data[(y * w + x) * 4..(y * w + x) * 4 + 4]))
     };
+    let col_has_accent = |surf: &mut cairo::ImageSurface, w: usize, h: usize, x: usize| -> bool {
+        let data = surf.data().expect("surface bytes");
+        (0..h).any(|y| is_near_accent(&data[(y * w + x) * 4..(y * w + x) * 4 + 4]))
+    };
 
-    let (mut norm, n_cr) = new_canvas(120, 60);
-    draw_desktop_preview(&n_cr, 120.0, 60.0, &cfg, None);
-    drop(n_cr);
-    norm.flush();
-    assert!(row_has_accent(&mut norm, 120, 53));
-    assert!(!row_has_accent(&mut norm, 120, 6));
+    // Normal height (60px): Bottom sits at bottom (`y = 47..60`, pill row `53`), Top at top (`y = 0..13`, pill row `6`).
+    cfg.rail_edge = DockEdge::Bottom;
+    let (mut norm_bot, cr) = new_canvas(120, 60);
+    draw_desktop_preview(&cr, 120.0, 60.0, &cfg, None);
+    drop(cr);
+    norm_bot.flush();
+    assert!(row_has_accent(&mut norm_bot, 120, 53));
+    assert!(!row_has_accent(&mut norm_bot, 120, 6));
 
-    let (mut short, s_cr) = new_canvas(120, 30);
-    draw_desktop_preview(&s_cr, 120.0, 30.0, &cfg, None);
-    drop(s_cr);
-    short.flush();
-    assert!(row_has_accent(&mut short, 120, 6));
+    // Short height (30px, where `y = h - margin - rail_thick = 12 < 20`): Bottom must stay at bottom (`y = 17..30`, pill row `23`).
+    let (mut short_bot, cr) = new_canvas(120, 30);
+    draw_desktop_preview(&cr, 120.0, 30.0, &cfg, None);
+    drop(cr);
+    short_bot.flush();
+    assert!(row_has_accent(&mut short_bot, 120, 23));
+    assert!(!row_has_accent(&mut short_bot, 120, 6));
+
+    cfg.rail_edge = DockEdge::Top;
+    let (mut short_top, cr) = new_canvas(120, 30);
+    draw_desktop_preview(&cr, 120.0, 30.0, &cfg, None);
+    drop(cr);
+    short_top.flush();
+    assert!(row_has_accent(&mut short_top, 120, 6));
+    assert!(!row_has_accent(&mut short_top, 120, 23));
+
+    // Narrow width (30px, where `x = w - margin - rail_thick = 12 < 20`): Right must stay at right (`x = 17..30`, pill col `23`).
+    cfg.rail_edge = DockEdge::Right;
+    let (mut narrow_right, cr) = new_canvas(30, 120);
+    draw_desktop_preview(&cr, 30.0, 120.0, &cfg, None);
+    drop(cr);
+    narrow_right.flush();
+    assert!(col_has_accent(&mut narrow_right, 30, 120, 23));
+    assert!(!col_has_accent(&mut narrow_right, 30, 120, 6));
+
+    cfg.rail_edge = DockEdge::Left;
+    let (mut narrow_left, cr) = new_canvas(30, 120);
+    draw_desktop_preview(&cr, 30.0, 120.0, &cfg, None);
+    drop(cr);
+    narrow_left.flush();
+    assert!(col_has_accent(&mut narrow_left, 30, 120, 6));
+    assert!(!col_has_accent(&mut narrow_left, 30, 120, 23));
 }
 
 #[test]
@@ -529,18 +561,67 @@ fn wallpaper_preview_resolver_prioritizes_output_global_library_and_extensions()
         );
     }
 
-    // Dangling symlink is rejected cleanly because `is_file()` returns false.
+    // Relative path, parent traversal (`..`), live symlink, and dangling symlink are rejected.
+    let sub_dir = root.path().join("sub");
+    fs::create_dir_all(&sub_dir).expect("create sub dir");
+    let parent_traversal = sub_dir.join("..").join("out.WEBP");
+    let live_link = root.path().join("live-link.png");
+    symlink(&p_webp, &live_link).expect("live symlink");
     let dangling = root.path().join("dangling.png");
     symlink(root.path().join("missing.png"), &dangling).expect("dangling link");
-    let st_dangling = WallpaperStateFile {
-        selection: Some(WallpaperSelectionEntry {
-            path: dangling.to_string_lossy().into_owned(),
+
+    for rejected in [
+        "relative/wallpaper.png".to_string(),
+        parent_traversal.to_string_lossy().into_owned(),
+        live_link.to_string_lossy().into_owned(),
+        dangling.to_string_lossy().into_owned(),
+    ] {
+        let st = WallpaperStateFile {
+            selection: Some(WallpaperSelectionEntry {
+                path: rejected.clone(),
+                ..Default::default()
+            }),
             ..Default::default()
-        }),
-        ..Default::default()
+        };
+        assert_eq!(
+            resolve_preview_wallpaper_path(&st, &empty_lib, None),
+            None,
+            "expected unsafe path {rejected:?} to be rejected"
+        );
+    }
+
+    // Library fallback also skips unsafe symlink/traversal preview paths.
+    let unsafe_lib = WallpaperLibrarySnapshot {
+        items: vec![
+            sample_item(
+                "sym",
+                "sym-key",
+                None,
+                live_link.clone(),
+                Some(live_link),
+            ),
+            sample_item(
+                "trav",
+                "trav-key",
+                None,
+                parent_traversal.clone(),
+                Some(parent_traversal),
+            ),
+            sample_item(
+                "rel",
+                "rel-key",
+                None,
+                PathBuf::from("rel.png"),
+                Some(PathBuf::from("rel.png")),
+            ),
+        ],
+        assets_dir: None,
+        backends: WallpaperBackendsInstalled::default(),
+        scanned_roots: vec![],
+        truncated: false,
     };
     assert_eq!(
-        resolve_preview_wallpaper_path(&st_dangling, &empty_lib, None),
+        resolve_preview_wallpaper_path(&empty_state, &unsafe_lib, None),
         None
     );
 }
@@ -576,26 +657,35 @@ fn decode_preview_images_rejects_bad_files_oversize_and_blurs_valid_bmp() {
     )
     .expect("write two-tone bmp");
 
-    if let Some(decoded) = decode_preview_images(&two_tone) {
-        assert!((1..=PREVIEW_DESKTOP_MAX_W).contains(&decoded.desktop_w));
-        assert!((1..=PREVIEW_DESKTOP_MAX_H).contains(&decoded.desktop_h));
-        assert_eq!(
-            decoded.desktop_bgra.len(),
-            (decoded.desktop_w as usize) * (decoded.desktop_h as usize) * 4
-        );
-        assert!((1..=PREVIEW_LOCK_MAX_W).contains(&decoded.lock_w));
-        assert!((1..=PREVIEW_LOCK_MAX_H).contains(&decoded.lock_h));
-        assert_eq!(
-            decoded.lock_bgra.len(),
-            (decoded.lock_w as usize) * (decoded.lock_h as usize) * 4
-        );
+    // Relative path, parent traversal (`..`), and live symlink to a valid BMP must all be rejected.
+    let sub_dir = dir.join("sub");
+    fs::create_dir_all(&sub_dir).expect("create sub dir");
+    let traversal_bmp = sub_dir.join("..").join("two_tone.bmp");
+    let link_bmp = dir.join("link_two_tone.bmp");
+    symlink(&two_tone, &link_bmp).expect("symlink to valid bmp");
+    assert!(decode_preview_images(Path::new("two_tone.bmp")).is_none());
+    assert!(decode_preview_images(&traversal_bmp).is_none());
+    assert!(decode_preview_images(&link_bmp).is_none());
 
-        // Two-pass box blur smears the sharp black/white seam into intermediate gray pixels.
-        let has_mid_gray = decoded.lock_bgra.as_chunks::<4>().0.iter().any(|px| {
-            let argb = u32::from_ne_bytes(*px);
-            let r = (argb >> 16) & 0xff;
-            r > 20 && r < 235
-        });
-        assert!(has_mid_gray, "expected frosted lock blur to produce intermediate gray");
-    }
+    let decoded = decode_preview_images(&two_tone).expect("valid two-tone bmp must decode");
+    assert!((1..=PREVIEW_DESKTOP_MAX_W).contains(&decoded.desktop_w));
+    assert!((1..=PREVIEW_DESKTOP_MAX_H).contains(&decoded.desktop_h));
+    assert_eq!(
+        decoded.desktop_bgra.len(),
+        (decoded.desktop_w as usize) * (decoded.desktop_h as usize) * 4
+    );
+    assert!((1..=PREVIEW_LOCK_MAX_W).contains(&decoded.lock_w));
+    assert!((1..=PREVIEW_LOCK_MAX_H).contains(&decoded.lock_h));
+    assert_eq!(
+        decoded.lock_bgra.len(),
+        (decoded.lock_w as usize) * (decoded.lock_h as usize) * 4
+    );
+
+    // Two-pass box blur smears the sharp black/white seam into intermediate gray pixels.
+    let has_mid_gray = decoded.lock_bgra.as_chunks::<4>().0.iter().any(|px| {
+        let argb = u32::from_ne_bytes(*px);
+        let r = (argb >> 16) & 0xff;
+        r > 20 && r < 235
+    });
+    assert!(has_mid_gray, "expected frosted lock blur to produce intermediate gray");
 }

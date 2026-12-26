@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use niridesk_ipc::{StudioTab, is_valid_studio_card_id};
+use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot};
 
@@ -230,13 +231,22 @@ pub(super) fn is_executable_file(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
 }
 
-/// Return `true` when `dir` is an absolute path without `..` traversal or ASCII control bytes.
+/// Return `true` when `dir` is an absolute path without `..` traversal, control characters
+/// (ASCII C0/DEL and Unicode C1 `U+0080..=U+009F`), or canonical Bidi/invisible format characters.
 pub(super) fn is_safe_abs_dir(dir: &Path) -> bool {
     let raw = dir.as_os_str().as_encoded_bytes();
-    !raw.is_empty()
-        && !raw.iter().any(|&b| b < 0x20 || b == 0x7f)
-        && dir.is_absolute()
-        && !dir.components().any(|c| matches!(c, Component::ParentDir))
+    if raw.is_empty()
+        || !dir.is_absolute()
+        || dir.components().any(|c| matches!(c, Component::ParentDir))
+        || raw.iter().any(|&b| b < 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    // Decode UTF-8 lossily so valid C1 (`U+0080..=U+009F`) and 17 Bidi/invisible scalars are
+    // caught without falsely rejecting multi-byte UTF-8 continuation bytes in normal paths.
+    !dir.to_string_lossy()
+        .chars()
+        .any(|c| c.is_control() || is_bidi_or_invisible_format(c))
 }
 
 /// Return `true` when `path` is a safe absolute path pointing to a regular executable file.

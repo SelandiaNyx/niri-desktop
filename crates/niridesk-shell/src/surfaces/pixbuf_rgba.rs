@@ -5,8 +5,8 @@
 //!   8-bit pixbuf rows into tightly packed RGBA8 bytes with overflow-checked bounds validation
 //!   (eliminating the `n_channels().max(3)` out-of-bounds read/panic class across Shell).
 //! - Single audited `unsafe { pb.pixels() }` access point in `niridesk-shell`.
-//! - Bounded regular-file image loading (`64 MiB` cap for wallpaper color extraction, custom cap
-//!   for album art).
+//! - Bounded, symlink-rejecting regular-file image loading (`64 MiB` cap for wallpaper color
+//!   extraction, custom cap for album art) via `O_NONBLOCK | O_NOFOLLOW` single-open reads.
 //!
 //! What this file does NOT own: wallpaper color extraction (`daemon/domain_pipelines/`), SNI
 //! tray icon resizing (`daemon/stage_rail_bridge/`), or SVG rasterization (`surfaces/rail/`).
@@ -84,17 +84,85 @@ pub(crate) fn pixbuf_to_rgba_checked(
 }
 
 /// Decode a bounded regular image file into tightly packed RGBA8 bytes scaled within `max_w × max_h`.
+///
+/// Opens the target once via `niridesk_sys::fs_safe::read_bytes_bounded_strict` with
+/// `O_NONBLOCK | O_NOFOLLOW` so symlinks, FIFOs, devices, directories, and oversized files are
+/// rejected without a metadata-to-decode TOCTOU window.
 pub(crate) fn decode_file_to_rgba_bounded(
     path: &Path,
     max_w: i32,
     max_h: i32,
     max_bytes: u64,
 ) -> Option<(Vec<u8>, u32, u32)> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() == 0 || meta.len() > max_bytes {
+    let cap = usize::try_from(max_bytes).ok()?;
+    let bytes = niridesk_sys::fs_safe::read_bytes_bounded_strict(path, cap, true).ok()?;
+    if bytes.is_empty() {
         return None;
     }
-    let pb = gtk4::gdk_pixbuf::Pixbuf::from_file_at_scale(path, max_w, max_h, true).ok()?;
+    let stream = gtk4::gio::MemoryInputStream::from_bytes(&glib::Bytes::from_owned(bytes));
+    let pb = gtk4::gdk_pixbuf::Pixbuf::from_stream_at_scale(
+        &stream,
+        max_w,
+        max_h,
+        true,
+        gtk4::gio::Cancellable::NONE,
+    )
+    .ok()?;
     let (rgba, w, h) = pixbuf_to_rgba_checked(&pb)?;
     Some((rgba, u32::try_from(w).ok()?, u32::try_from(h).ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_file_to_rgba_bounded;
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "niridesk-pixbuf-rgba-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn decode_file_to_rgba_bounded_decodes_regular_and_rejects_symlink_and_oversized() {
+        let dir = TempDir::new();
+        // Minimal 1x1 red binary PPM (P6) decoded cleanly without PNG/zlib overhead.
+        let ppm = b"P6\n1 1\n255\n\xff\x00\x00";
+        let regular = dir.0.join("pixel.ppm");
+        let link = dir.0.join("pixel-link.ppm");
+        let empty = dir.0.join("empty.ppm");
+        std::fs::write(&regular, ppm).expect("write ppm");
+        std::fs::write(&empty, b"").expect("write empty");
+        symlink(&regular, &link).expect("create symlink");
+
+        let (rgba, w, h) = decode_file_to_rgba_bounded(&regular, 16, 16, 1024)
+            .expect("regular file must decode");
+        assert_eq!((w, h), (16, 16));
+        assert_eq!(rgba.len(), 16 * 16 * 4);
+        assert!(rgba.as_chunks::<4>().0.iter().all(|px| *px == [255, 0, 0, 255]));
+
+        assert_eq!(decode_file_to_rgba_bounded(&link, 16, 16, 1024), None);
+        assert_eq!(decode_file_to_rgba_bounded(&empty, 16, 16, 1024), None);
+        assert_eq!(decode_file_to_rgba_bounded(&regular, 16, 16, 4), None);
+        assert_eq!(decode_file_to_rgba_bounded(&dir.0, 16, 16, 1024), None);
+    }
 }

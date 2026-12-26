@@ -6,6 +6,7 @@
 //! - **Explicitly does NOT touch**: GTK signal wiring (`init_probe.rs`, `thp_vm.rs`, `pacman.rs`)
 //!   or `clamp_parallel_downloads` tests (`tunables_card/tests.rs`).
 
+use niridesk_design::validate_single_language_copy;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
 
@@ -106,9 +107,20 @@ fn assert_locale_purity(msg: &str, loc: UiLocale, context: &str) {
     }
 }
 
-fn extract_detail<'a>(full: &'a str, empty_prefix: &str) -> &'a str {
-    full.strip_prefix(empty_prefix)
-        .unwrap_or_else(|| panic!("expected {full:?} to start with prefix {empty_prefix:?}"))
+fn detail_separator(loc: UiLocale) -> &'static str {
+    match loc {
+        UiLocale::ZhCn => "：",
+        UiLocale::EnUs => ": ",
+    }
+}
+
+fn with_detail_separator(base: &str, loc: UiLocale) -> String {
+    format!("{base}{}", detail_separator(loc))
+}
+
+fn extract_detail<'a>(full: &'a str, prefix_with_sep: &str) -> &'a str {
+    full.strip_prefix(prefix_with_sep)
+        .unwrap_or_else(|| panic!("expected {full:?} to start with prefix {prefix_with_sep:?}"))
 }
 
 #[test]
@@ -272,7 +284,7 @@ fn sanitizes_all_17_bidi_controls_and_unicode_whitespace_before_controls() {
     ];
 
     for loc in LOCALES {
-        let probe_prefix = format_probe_error("", loc);
+        let probe_prefix = with_detail_separator(&format_probe_error("", loc), loc);
         let probe_out = format_probe_error(&hostile, loc);
         assert_clean_display_line(&probe_out, "probe hostile");
         assert_eq!(extract_detail(&probe_out, &probe_prefix), "alpha betagamma");
@@ -280,7 +292,8 @@ fn sanitizes_all_17_bidi_controls_and_unicode_whitespace_before_controls() {
         for kind in ALL_KINDS {
             for &(label, build_err, expected_err) in builders {
                 let empty_res = build_err(String::new());
-                let (prefix, _) = format_polkit_outcome(kind, &empty_res, loc);
+                let (base, _) = format_polkit_outcome(kind, &empty_res, loc);
+                let prefix = with_detail_separator(&base, loc);
                 let hostile_res = build_err(hostile.clone());
                 let (msg, is_err) = format_polkit_outcome(kind, &hostile_res, loc);
                 assert_eq!(is_err, expected_err, "{kind:?}/{label}");
@@ -312,7 +325,7 @@ fn truncates_details_at_exact_240_unicode_scalar_boundary() {
     let space_before_cut = format!("{} tail", "w".repeat(EXPECTED_DETAIL_MAX_CHARS - 1));
 
     for loc in LOCALES {
-        let probe_prefix = format_probe_error("", loc);
+        let probe_prefix = with_detail_separator(&format_probe_error("", loc), loc);
         for raw in [&exact_ascii, &exact_cjk, &exact_emoji] {
             let out = format_probe_error(raw, loc);
             let detail = extract_detail(&out, &probe_prefix);
@@ -347,7 +360,8 @@ fn truncates_details_at_exact_240_unicode_scalar_boundary() {
                 PolkitOpError::CancelledOrDenied as fn(String) -> PolkitOpError,
                 PolkitOpError::Failed as fn(String) -> PolkitOpError,
             ] {
-                let (prefix, _) = format_polkit_outcome(kind, &Err(build_err(String::new())), loc);
+                let (base, _) = format_polkit_outcome(kind, &Err(build_err(String::new())), loc);
+                let prefix = with_detail_separator(&base, loc);
                 let (out, _) = format_polkit_outcome(kind, &Err(build_err(over_cjk.clone())), loc);
                 let detail = extract_detail(&out, &prefix);
                 assert_eq!(detail.chars().count(), EXPECTED_DETAIL_MAX_CHARS);
@@ -362,9 +376,17 @@ fn empty_and_invisible_only_details_never_panic_or_leak_controls() {
     let invisible_only = "  \r\n\t\u{000B}\u{000C}\u{0085}\u{00A0}\u{200B}\u{202E}\u{FEFF}\x00\x07\x1b\x7f  ";
 
     for loc in LOCALES {
+        let sep = detail_separator(loc);
         let empty_probe = format_probe_error("", loc);
         assert_eq!(format_probe_error(invisible_only, loc), empty_probe);
-        assert_clean_display_line(&empty_probe, "empty probe");
+        assert!(!empty_probe.ends_with(sep));
+        assert!(!empty_probe.ends_with(':'));
+        assert_locale_purity(&empty_probe, loc, "empty probe");
+        assert_eq!(
+            validate_single_language_copy(loc, &empty_probe),
+            Ok(()),
+            "empty probe failed strict locale validator for {loc:?}: {empty_probe:?}"
+        );
 
         for kind in ALL_KINDS {
             for (err_ctor, expected_err) in [
@@ -378,7 +400,14 @@ fn empty_and_invisible_only_details_never_panic_or_leak_controls() {
                 assert_eq!(empty_flag, expected_err);
                 assert_eq!(inv_flag, expected_err);
                 assert_eq!(inv_msg, empty_msg);
-                assert_clean_display_line(&empty_msg, "empty polkit detail");
+                assert!(!empty_msg.ends_with(sep), "{kind:?}/{loc:?}: trailing separator in {empty_msg:?}");
+                assert!(!empty_msg.ends_with(':'), "{kind:?}/{loc:?}: trailing colon in {empty_msg:?}");
+                assert_locale_purity(&empty_msg, loc, "empty polkit detail");
+                assert_eq!(
+                    validate_single_language_copy(loc, &empty_msg),
+                    Ok(()),
+                    "{kind:?}/{loc:?}: failed strict locale validator: {empty_msg:?}"
+                );
             }
         }
     }

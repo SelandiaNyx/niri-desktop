@@ -282,11 +282,16 @@ fn draw_mini_horizontal_rail(
 ) {
     let roles = &cfg.resolved.roles;
     if cfg.rail_style == RailStyle::UnifiedSpine {
+        let spine_y = match cfg.rail_edge {
+            DockEdge::Top => 0.0,
+            DockEdge::Bottom => y + margin,
+            DockEdge::Left | DockEdge::Right => return,
+        };
         set_rgb(cr, roles.surface_card, alpha);
-        cr.rectangle(x, if y < 20.0 { 0.0 } else { y + margin }, w, h);
+        cr.rectangle(x, spine_y, w, h);
         let _ = cr.fill();
         // Active workspace accent pill
-        rounded_rect(cr, x + 8.0, if y < 20.0 { 3.0 } else { y + margin + 3.0 }, 16.0, h - 6.0, 3.0);
+        rounded_rect(cr, x + 8.0, spine_y + 3.0, 16.0, h - 6.0, 3.0);
         set_rgb(cr, roles.accent, 0.92);
         let _ = cr.fill();
         return;
@@ -337,10 +342,15 @@ fn draw_mini_vertical_rail(
 ) {
     let roles = &cfg.resolved.roles;
     if cfg.rail_style == RailStyle::UnifiedSpine {
+        let spine_x = match cfg.rail_edge {
+            DockEdge::Left => 0.0,
+            DockEdge::Right => x + margin,
+            DockEdge::Top | DockEdge::Bottom => return,
+        };
         set_rgb(cr, roles.surface_card, alpha);
-        cr.rectangle(if x < 20.0 { 0.0 } else { x + margin }, y, w, h);
+        cr.rectangle(spine_x, y, w, h);
         let _ = cr.fill();
-        rounded_rect(cr, if x < 20.0 { 3.0 } else { x + margin + 3.0 }, y + 8.0, w - 6.0, 14.0, 3.0);
+        rounded_rect(cr, spine_x + 3.0, y + 8.0, w - 6.0, 14.0, 3.0);
         set_rgb(cr, roles.accent, 0.92);
         let _ = cr.fill();
         return;

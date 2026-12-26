@@ -156,6 +156,40 @@ fn parse_regex_seq(
     }
 }
 
+fn is_shorthand_class(c: char) -> bool {
+    matches!(c, 'd' | 'D' | 'w' | 'W' | 's' | 'S')
+}
+
+fn parse_char_range_pair(
+    chars: &[char],
+    pos: &mut usize,
+    start_ch: char,
+) -> Result<(char, char), String> {
+    if *pos + 1 < chars.len() && chars[*pos] == '-' && chars[*pos + 1] != ']' {
+        *pos += 1;
+        let end_raw = chars[*pos];
+        *pos += 1;
+        let end_ch = if end_raw == '\\' {
+            if *pos >= chars.len() {
+                return Err("trailing '\\' in char range".into());
+            }
+            let esc = chars[*pos];
+            *pos += 1;
+            if is_shorthand_class(esc) {
+                return Err(format!(
+                    "shorthand '\\{esc}' cannot be a character range endpoint"
+                ));
+            }
+            unescape_regex_char(esc)
+        } else {
+            end_raw
+        };
+        Ok((start_ch, end_ch))
+    } else {
+        Ok((start_ch, start_ch))
+    }
+}
+
 fn parse_regex_atom(
     chars: &[char],
     pos: &mut usize,
@@ -189,6 +223,9 @@ fn parse_regex_atom(
                     *pos += 1;
                 }
                 if *pos < chars.len() && chars[*pos] == ')' {
+                    if set_ci.is_none() && set_ml.is_none() && set_dotall.is_none() {
+                        return Err("empty '(?)' flag group".into());
+                    }
                     *pos += 1;
                     return Ok(RegexAst::Empty);
                 }
@@ -247,51 +284,15 @@ fn parse_regex_atom(
                     }
                     let esc = chars[*pos];
                     *pos += 1;
-                    if matches!(esc, 'd' | 'D' | 'w' | 'W' | 's' | 'S') {
+                    if is_shorthand_class(esc) {
                         shorthands.push(esc);
                         continue;
                     }
                     let start_ch = unescape_regex_char(esc);
-                    if *pos + 1 < chars.len() && chars[*pos] == '-' && chars[*pos + 1] != ']' {
-                        *pos += 1;
-                        let end_raw = chars[*pos];
-                        *pos += 1;
-                        let end_ch = if end_raw == '\\' {
-                            if *pos >= chars.len() {
-                                return Err("trailing '\\' in char range".into());
-                            }
-                            let e2 = chars[*pos];
-                            *pos += 1;
-                            unescape_regex_char(e2)
-                        } else {
-                            end_raw
-                        };
-                        ranges.push((start_ch, end_ch));
-                    } else {
-                        ranges.push((start_ch, start_ch));
-                    }
+                    ranges.push(parse_char_range_pair(chars, pos, start_ch)?);
                     continue;
                 }
-                let start_ch = c;
-
-                if *pos + 1 < chars.len() && chars[*pos] == '-' && chars[*pos + 1] != ']' {
-                    *pos += 1;
-                    let end_raw = chars[*pos];
-                    *pos += 1;
-                    let end_ch = if end_raw == '\\' {
-                        if *pos >= chars.len() {
-                            return Err("trailing '\\' in char range".into());
-                        }
-                        let esc = chars[*pos];
-                        *pos += 1;
-                        unescape_regex_char(esc)
-                    } else {
-                        end_raw
-                    };
-                    ranges.push((start_ch, end_ch));
-                } else {
-                    ranges.push((start_ch, start_ch));
-                }
+                ranges.push(parse_char_range_pair(chars, pos, c)?);
             }
             Err("unclosed '[' character class".into())
         }

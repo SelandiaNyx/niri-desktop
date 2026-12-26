@@ -53,12 +53,32 @@ pub(super) fn probe_ok_status(loc: UiLocale) -> &'static str {
 /// Maximum displayed character count (including trailing `'…'`) for probe and Polkit detail copy.
 const TUNABLE_ERROR_MAX_CHARS: usize = 240;
 
-pub(super) fn format_probe_error(err: &str, loc: UiLocale) -> String {
-    let safe = sanitize_single_line(err, TUNABLE_ERROR_MAX_CHARS);
-    match loc {
-        UiLocale::ZhCn => format!("读取当前内核调优参数失败：{safe}"),
-        UiLocale::EnUs => format!("Failed probing kernel tunables: {safe}"),
+fn format_with_optional_detail(
+    loc: UiLocale,
+    zh_prefix: &str,
+    en_prefix: &str,
+    detail: &str,
+) -> String {
+    let safe = sanitize_single_line(detail, TUNABLE_ERROR_MAX_CHARS);
+    if safe.is_empty() {
+        return match loc {
+            UiLocale::ZhCn => zh_prefix.to_string(),
+            UiLocale::EnUs => en_prefix.to_string(),
+        };
     }
+    match loc {
+        UiLocale::ZhCn => format!("{zh_prefix}：{safe}"),
+        UiLocale::EnUs => format!("{en_prefix}: {safe}"),
+    }
+}
+
+pub(super) fn format_probe_error(err: &str, loc: UiLocale) -> String {
+    format_with_optional_detail(
+        loc,
+        "读取当前内核调优参数失败",
+        "Failed probing kernel tunables",
+        err,
+    )
 }
 
 pub(super) fn format_polkit_progress(kind: PolkitMutationKind, loc: UiLocale) -> &'static str {
@@ -100,30 +120,24 @@ pub(super) fn format_polkit_outcome(
             .to_string(),
             false,
         ),
-        (PolkitMutationKind::Thp, Err(PolkitOpError::CancelledOrDenied(detail))) => {
-            let safe = sanitize_single_line(detail, TUNABLE_ERROR_MAX_CHARS);
-            (
-                match loc {
-                    UiLocale::ZhCn => {
-                        format!("已取消管理员鉴权或受安全限制，透明大页配置保持不变：{safe}")
-                    }
-                    UiLocale::EnUs => {
-                        format!("Polkit cancelled or denied; THP configuration unchanged: {safe}")
-                    }
-                },
-                false,
-            )
-        }
-        (PolkitMutationKind::Thp, Err(PolkitOpError::Failed(detail))) => {
-            let safe = sanitize_single_line(detail, TUNABLE_ERROR_MAX_CHARS);
-            (
-                match loc {
-                    UiLocale::ZhCn => format!("应用透明大页策略失败：{safe}"),
-                    UiLocale::EnUs => format!("Failed applying THP policy: {safe}"),
-                },
-                true,
-            )
-        }
+        (PolkitMutationKind::Thp, Err(PolkitOpError::CancelledOrDenied(detail))) => (
+            format_with_optional_detail(
+                loc,
+                "已取消管理员鉴权或受安全限制，透明大页配置保持不变",
+                "Polkit cancelled or denied; THP configuration unchanged",
+                detail,
+            ),
+            false,
+        ),
+        (PolkitMutationKind::Thp, Err(PolkitOpError::Failed(detail))) => (
+            format_with_optional_detail(
+                loc,
+                "应用透明大页策略失败",
+                "Failed applying THP policy",
+                detail,
+            ),
+            true,
+        ),
         (PolkitMutationKind::VmPreset, Ok(())) => (
             tr(
                 loc,
@@ -133,30 +147,24 @@ pub(super) fn format_polkit_outcome(
             .to_string(),
             false,
         ),
-        (PolkitMutationKind::VmPreset, Err(PolkitOpError::CancelledOrDenied(detail))) => {
-            let safe = sanitize_single_line(detail, TUNABLE_ERROR_MAX_CHARS);
-            (
-                match loc {
-                    UiLocale::ZhCn => {
-                        format!("已取消管理员鉴权或受安全限制，内核内存参数保持不变：{safe}")
-                    }
-                    UiLocale::EnUs => {
-                        format!("Polkit cancelled or denied; VM tunables unchanged: {safe}")
-                    }
-                },
-                false,
-            )
-        }
-        (PolkitMutationKind::VmPreset, Err(PolkitOpError::Failed(detail))) => {
-            let safe = sanitize_single_line(detail, TUNABLE_ERROR_MAX_CHARS);
-            (
-                match loc {
-                    UiLocale::ZhCn => format!("应用虚拟内存预设失败：{safe}"),
-                    UiLocale::EnUs => format!("Failed applying VM preset: {safe}"),
-                },
-                true,
-            )
-        }
+        (PolkitMutationKind::VmPreset, Err(PolkitOpError::CancelledOrDenied(detail))) => (
+            format_with_optional_detail(
+                loc,
+                "已取消管理员鉴权或受安全限制，内核内存参数保持不变",
+                "Polkit cancelled or denied; VM tunables unchanged",
+                detail,
+            ),
+            false,
+        ),
+        (PolkitMutationKind::VmPreset, Err(PolkitOpError::Failed(detail))) => (
+            format_with_optional_detail(
+                loc,
+                "应用虚拟内存预设失败",
+                "Failed applying VM preset",
+                detail,
+            ),
+            true,
+        ),
         (PolkitMutationKind::Pacman, Ok(())) => (
             tr(
                 loc,
@@ -166,30 +174,24 @@ pub(super) fn format_polkit_outcome(
             .to_string(),
             false,
         ),
-        (PolkitMutationKind::Pacman, Err(PolkitOpError::CancelledOrDenied(detail))) => {
-            let safe = sanitize_single_line(detail, TUNABLE_ERROR_MAX_CHARS);
-            (
-                match loc {
-                    UiLocale::ZhCn => {
-                        format!("已取消管理员鉴权或受安全限制，/etc/pacman.conf 未改动：{safe}")
-                    }
-                    UiLocale::EnUs => {
-                        format!("Polkit cancelled or denied; /etc/pacman.conf untouched: {safe}")
-                    }
-                },
-                false,
-            )
-        }
-        (PolkitMutationKind::Pacman, Err(PolkitOpError::Failed(detail))) => {
-            let safe = sanitize_single_line(detail, TUNABLE_ERROR_MAX_CHARS);
-            (
-                match loc {
-                    UiLocale::ZhCn => format!("更新 /etc/pacman.conf 失败：{safe}"),
-                    UiLocale::EnUs => format!("Failed updating /etc/pacman.conf: {safe}"),
-                },
-                true,
-            )
-        }
+        (PolkitMutationKind::Pacman, Err(PolkitOpError::CancelledOrDenied(detail))) => (
+            format_with_optional_detail(
+                loc,
+                "已取消管理员鉴权或受安全限制，/etc/pacman.conf 未改动",
+                "Polkit cancelled or denied; /etc/pacman.conf untouched",
+                detail,
+            ),
+            false,
+        ),
+        (PolkitMutationKind::Pacman, Err(PolkitOpError::Failed(detail))) => (
+            format_with_optional_detail(
+                loc,
+                "更新 /etc/pacman.conf 失败",
+                "Failed updating /etc/pacman.conf",
+                detail,
+            ),
+            true,
+        ),
     }
 }
 

@@ -18,7 +18,10 @@ use niridesk_sys::{TerminalCursorShape, TerminalKind, TerminalStudioPrefs};
 use super::card::sanitize_terminal_error;
 use super::preview_and_helpers::{
     FEATURED_TERMINALS, cursor_glyph, finite_clamp_f32, format_opacity_badge,
-    format_preview_meta_badge, format_terminal_preview_css,
+    format_preview_meta_badge, format_terminal_preview_css, initial_preview_deco_label,
+};
+use super::snapshot_and_tiles::{
+    format_set_default_error_toast, format_terminal_preview_title, format_test_launch_error_toast,
 };
 
 /// `(val, min, max, fallback, expected)` case for [`finite_clamp_f32`].
@@ -123,7 +126,7 @@ fn terminal_studio_copy_passes_strict_single_language_audit() {
             tr(loc, "测试启动", "Test Launch"),
             tr(loc, "前往安装", "Install"),
             tr(loc, "实时终端效果预览", "Live Terminal Preview"),
-            tr(loc, "无边框模式", "Borderless"),
+            initial_preview_deco_label(loc),
             tr(loc, "排版、透明与光标", "Typography, Opacity & Cursor"),
             tr(loc, "终端等宽字体", "Monospace Font"),
             tr(loc, "跟随系统默认等宽字体", "System Default Monospace"),
@@ -395,4 +398,77 @@ fn sanitize_terminal_error_strips_all_17_bidi_controls_and_unicode_whitespace() 
     assert_eq!(sanitize_terminal_error("ok", usize::MAX), "ok");
     let clean_ws: String = UNICODE_WHITESPACE_SAMPLES.into_iter().collect();
     assert_eq!(sanitize_terminal_error(&clean_ws, 32), "");
+}
+
+#[test]
+fn tile_error_toasts_sanitize_bidi_controls_and_fallback_when_empty() {
+    let dirty = "denied\u{202E}\n\t\x07\x1b[31m";
+    for loc in UiLocale::ALL {
+        let def_msg = format_set_default_error_toast(loc, dirty);
+        let test_msg = format_test_launch_error_toast(loc, dirty);
+        for msg in [&def_msg, &test_msg] {
+            assert!(msg.contains("denied"), "expected sanitized text in {msg:?}");
+            assert!(
+                !msg.chars()
+                    .any(|c| ALL_17_BIDI_CHARS.contains(&c) || c.is_control()),
+                "unsanitized Bidi/control char leaked in {msg:?}"
+            );
+            assert_eq!(validate_single_language_copy(loc, &msg.replace("denied", "").replace("[31m", "")), Ok(()));
+        }
+    }
+
+    let empty_dirty = "\u{202E}\u{200B}\n\t\x07";
+    assert_eq!(
+        format_set_default_error_toast(UiLocale::ZhCn, empty_dirty),
+        "切换默认终端失败：未知错误"
+    );
+    assert_eq!(
+        format_set_default_error_toast(UiLocale::EnUs, empty_dirty),
+        "Failed setting default terminal: unknown error"
+    );
+    assert_eq!(
+        format_test_launch_error_toast(UiLocale::ZhCn, empty_dirty),
+        "测试启动失败：未知错误"
+    );
+    assert_eq!(
+        format_test_launch_error_toast(UiLocale::EnUs, empty_dirty),
+        "Failed launching test terminal: unknown error"
+    );
+
+    let long_err = "x".repeat(250);
+    let capped_zh = format_set_default_error_toast(UiLocale::ZhCn, &long_err);
+    assert!(capped_zh.ends_with('…'));
+    assert!(capped_zh.chars().count() < 220);
+}
+
+#[test]
+fn terminal_preview_title_omits_separator_when_sanitized_shell_is_empty() {
+    assert_eq!(
+        format_terminal_preview_title(Some(TerminalKind::Alacritty), Some("\u{202E}\u{200B}\n\t\x07")),
+        "Alacritty"
+    );
+    assert_eq!(
+        format_terminal_preview_title(None, Some("   \u{00A0}\u{3000}  ")),
+        "Terminal"
+    );
+    let hostile_dir = format!("bin{}\u{202E}\x07", std::path::MAIN_SEPARATOR);
+    assert_eq!(
+        format_terminal_preview_title(Some(TerminalKind::Foot), Some(&hostile_dir)),
+        "Foot"
+    );
+    let normal_shell = format!("bin{}zsh\u{202E}\n", std::path::MAIN_SEPARATOR);
+    assert_eq!(
+        format_terminal_preview_title(Some(TerminalKind::Kitty), Some(&normal_shell)),
+        "Kitty — zsh"
+    );
+    assert_eq!(
+        format_terminal_preview_title(Some(TerminalKind::Ghostty), None),
+        "Ghostty — sh"
+    );
+}
+
+#[test]
+fn initial_preview_deco_label_matches_borderless_badge_copy() {
+    assert_eq!(initial_preview_deco_label(UiLocale::ZhCn), "无边框");
+    assert_eq!(initial_preview_deco_label(UiLocale::EnUs), "Borderless");
 }

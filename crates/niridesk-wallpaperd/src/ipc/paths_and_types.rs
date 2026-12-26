@@ -5,11 +5,12 @@
 //! `/run/user/<uid>`, then `$XDG_STATE_HOME` / `$HOME/.local/state/niridesk-wallpaperd/`.
 
 use std::env;
-use std::ffi::CStr;
+use std::ffi::{CStr, OsStr};
 use std::fs;
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::AtomicU64;
 
@@ -64,47 +65,142 @@ fn current_unix_home_dir() -> Option<PathBuf> {
             return None;
         }
         // SAFETY: `pwd.pw_dir` points to a NUL-terminated C string inside `buf`.
-        let dir = unsafe { CStr::from_ptr(pwd.pw_dir) }
-            .to_string_lossy()
-            .into_owned();
-        return (!dir.is_empty()).then(|| PathBuf::from(dir));
+        let dir_bytes = unsafe { CStr::from_ptr(pwd.pw_dir) }.to_bytes();
+        if dir_bytes.is_empty() {
+            return None;
+        }
+        let dir = PathBuf::from(OsStr::from_bytes(dir_bytes));
+        return dir.is_absolute().then_some(dir);
     }
 }
 
-/// Strictly resolve a private per-user IPC socket path without ever falling back to world-writable
-/// `/tmp`: prefers `$XDG_RUNTIME_DIR`, then verified `0700` `/run/user/<uid>`, then
-/// `$XDG_STATE_HOME/niridesk-wallpaperd/` or `$HOME/.local/state/niridesk-wallpaperd/`.
-pub fn resolve_default_socket_path() -> io::Result<PathBuf> {
-    if let Some(dir) = env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) {
-        return Ok(PathBuf::from(dir).join(DEFAULT_SOCKET_FILENAME));
+/// Reject relative paths, `..` traversal components, and shared temporary roots (`/tmp`, `/var/tmp`).
+pub(super) fn is_non_tmp_abs_clean(path: &Path) -> bool {
+    path.is_absolute()
+        && !path.starts_with("/tmp")
+        && !path.starts_with("/var/tmp")
+        && !path.components().any(|c| matches!(c, Component::ParentDir))
+}
+
+/// Verify an existing directory entry is a real (non-symlink) directory owned by `uid` with no
+/// forbidden permission bits (`0o077` for strict `0700` socket dirs, `0o022` for parent bases).
+pub(super) fn has_safe_dir_metadata(path: &Path, uid: u32, require_strict_0700: bool) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() || meta.uid() != uid {
+        return false;
     }
-    let uid = current_uid();
-    let run_user = PathBuf::from(format!("/run/user/{uid}"));
-    if let Ok(meta) = fs::symlink_metadata(&run_user)
-        && meta.file_type().is_dir()
-        && meta.uid() == uid
-        && (meta.mode() & 0o077) == 0
+    let forbidden_bits = if require_strict_0700 { 0o077 } else { 0o022 };
+    (meta.mode() & forbidden_bits) == 0
+}
+
+fn is_safe_base_dir(path: &Path, uid: u32, require_strict_0700: bool) -> bool {
+    is_non_tmp_abs_clean(path) && has_safe_dir_metadata(path, uid, require_strict_0700)
+}
+
+/// Verify `base` is a clean non-`/tmp` directory owned by `uid` without group/other write bits,
+/// and that every existing component in `suffix` is likewise a safe real directory owned by `uid`
+/// with the final socket-holding leaf strictly private (`mode & 0o077 == 0`).
+/// Missing suffix components are allowed because `bind_private_socket` creates them with `0o700`.
+pub(super) fn is_safe_nested_socket_dir(
+    base: &Path,
+    suffix: &[&str],
+    uid: u32,
+    check_non_tmp: bool,
+) -> bool {
+    if check_non_tmp && !is_non_tmp_abs_clean(base) {
+        return false;
+    }
+    if !has_safe_dir_metadata(base, uid, false) {
+        return false;
+    }
+    let mut cur = base.to_path_buf();
+    for (idx, comp) in suffix.iter().enumerate() {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() || meta.uid() != uid
+                {
+                    return false;
+                }
+                let is_leaf = idx + 1 == suffix.len();
+                let forbidden_bits = if is_leaf { 0o077 } else { 0o022 };
+                if (meta.mode() & forbidden_bits) != 0 {
+                    return false;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return true,
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+pub(super) fn resolve_socket_path_from(
+    xdg_runtime: Option<PathBuf>,
+    run_user: PathBuf,
+    xdg_state: Option<PathBuf>,
+    home: Option<PathBuf>,
+    passwd_home: Option<PathBuf>,
+    uid: u32,
+) -> io::Result<PathBuf> {
+    if let Some(dir) = xdg_runtime
+        && is_safe_base_dir(&dir, uid, true)
     {
+        return Ok(dir.join(DEFAULT_SOCKET_FILENAME));
+    }
+    if is_safe_base_dir(&run_user, uid, true) {
         return Ok(run_user.join(DEFAULT_SOCKET_FILENAME));
     }
-    if let Some(state) = env::var_os("XDG_STATE_HOME").filter(|d| !d.is_empty()) {
-        return Ok(PathBuf::from(state)
+    if let Some(state) = xdg_state
+        && is_safe_nested_socket_dir(&state, &["niridesk-wallpaperd"], uid, true)
+    {
+        return Ok(state
             .join("niridesk-wallpaperd")
             .join(DEFAULT_SOCKET_FILENAME));
     }
-    if let Some(home) = env::var_os("HOME")
-        .filter(|d| !d.is_empty())
-        .map(PathBuf::from)
-        .or_else(current_unix_home_dir)
-    {
-        return Ok(home
-            .join(".local/state/niridesk-wallpaperd")
-            .join(DEFAULT_SOCKET_FILENAME));
+    for candidate_home in [home, passwd_home].into_iter().flatten() {
+        if is_safe_nested_socket_dir(
+            &candidate_home,
+            &[".local", "state", "niridesk-wallpaperd"],
+            uid,
+            true,
+        ) {
+            return Ok(candidate_home
+                .join(".local/state/niridesk-wallpaperd")
+                .join(DEFAULT_SOCKET_FILENAME));
+        }
     }
     Err(io::Error::new(
         io::ErrorKind::NotFound,
-        "cannot resolve private IPC socket directory (XDG_RUNTIME_DIR, /run/user/<uid>, XDG_STATE_HOME, and HOME are all unavailable)",
+        "cannot resolve private IPC socket directory (XDG_RUNTIME_DIR, /run/user/<uid>, XDG_STATE_HOME, and HOME are all unavailable or failed privacy checks)",
     ))
+}
+
+/// Strictly resolve a private per-user IPC socket path without ever falling back to world-writable
+/// `/tmp`: prefers verified `0700` `$XDG_RUNTIME_DIR`, then verified `0700` `/run/user/<uid>`, then
+/// verified `$XDG_STATE_HOME/niridesk-wallpaperd/` or `$HOME/.local/state/niridesk-wallpaperd/`.
+pub fn resolve_default_socket_path() -> io::Result<PathBuf> {
+    let uid = current_uid();
+    let xdg_runtime = env::var_os("XDG_RUNTIME_DIR")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from);
+    let run_user = PathBuf::from(format!("/run/user/{uid}"));
+    let xdg_state = env::var_os("XDG_STATE_HOME")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from);
+    let home = env::var_os("HOME")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from);
+    resolve_socket_path_from(
+        xdg_runtime,
+        run_user,
+        xdg_state,
+        home,
+        current_unix_home_dir(),
+        uid,
+    )
 }
 
 /// Resolve the default IPC socket path: `$XDG_RUNTIME_DIR/niridesk-wallpaperd.sock`, falling back

@@ -4,9 +4,11 @@
 //! Enforces `0o600` private socket creation (staged inside a `0o700` sibling directory when the
 //! parent is shared), symlink/UID/inode checks, connection caps, and read/write timeouts.
 
+use std::ffi::CString;
 use std::fs::{self, DirBuilder};
 use std::io;
 use std::os::fd::RawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -34,6 +36,71 @@ const IPC_CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Timeout when probing whether an existing socket path belongs to a live daemon.
 const STALE_SOCKET_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Atomically move `src` to `dst` only if `dst` does not exist (refusing to overwrite any
+/// raced-in regular file, symlink, dangling symlink, FIFO, or replacement socket).
+#[cfg(target_os = "linux")]
+fn rename_noreplace(src: &Path, dst: &Path) -> io::Result<()> {
+    let src_c = CString::new(src.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "source path contains NUL"))?;
+    let dst_c = CString::new(dst.as_os_str().as_bytes()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "destination path contains NUL",
+        )
+    })?;
+    // SAFETY: `src_c` and `dst_c` are valid NUL-terminated C strings passed to `renameat2` with
+    // `AT_FDCWD` and `RENAME_NOREPLACE`; the kernel does not retain either pointer after return.
+    let rc = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            src_c.as_ptr(),
+            libc::AT_FDCWD,
+            dst_c.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Bind a `0o600` socket inside a private `0o700` sibling directory and atomically publish it to
+/// `socket_path` via `renameat2(RENAME_NOREPLACE)` so no concurrent file/symlink race can be
+/// clobbered and no local user can connect between `bind()` and `chmod(0600)`.
+pub(super) fn publish_staged_socket(
+    parent: &Path,
+    socket_path: &Path,
+) -> Result<UnixListener, IpcError> {
+    let seq = BIND_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stage_dir = parent.join(format!(
+        ".niridesk-wp-bind-{}-{seq}",
+        std::process::id()
+    ));
+    DirBuilder::new().mode(0o700).create(&stage_dir)?;
+    let staged_sock = stage_dir.join("s");
+    let res = (|| -> Result<UnixListener, IpcError> {
+        let listener = UnixListener::bind(&staged_sock)?;
+        fs::set_permissions(&staged_sock, fs::Permissions::from_mode(0o600))?;
+        match rename_noreplace(&staged_sock, socket_path) {
+            Ok(()) => Ok(listener),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                if fs::symlink_metadata(socket_path)
+                    .is_ok_and(|meta| meta.file_type().is_symlink())
+                {
+                    Err(IpcError::RefusedSymlink(socket_path.to_path_buf()))
+                } else {
+                    Err(IpcError::Io(err))
+                }
+            }
+            Err(err) => Err(IpcError::Io(err)),
+        }
+    })();
+    let _ = fs::remove_dir_all(&stage_dir);
+    res
+}
 
 /// Prepare and bind a private (`0o600`) Unix socket listener without a permission race:
 /// - creates missing parent directories with `0o700`,
@@ -103,23 +170,8 @@ pub async fn bind_private_socket(socket_path: &Path) -> Result<UnixListener, Ipc
     }
 
     // Shared parent dir (e.g., explicit `--socket /tmp/custom.sock`): bind inside a private
-    // `0o700` sibling directory, set `0o600`, then atomically rename into `socket_path` so no
-    // other local user can connect between `bind()` and `chmod(0600)`.
-    let seq = BIND_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let stage_dir = parent.join(format!(
-        ".niridesk-wp-bind-{}-{seq}",
-        std::process::id()
-    ));
-    DirBuilder::new().mode(0o700).create(&stage_dir)?;
-    let staged_sock = stage_dir.join("s");
-    let res = (|| -> Result<UnixListener, IpcError> {
-        let listener = UnixListener::bind(&staged_sock)?;
-        fs::set_permissions(&staged_sock, fs::Permissions::from_mode(0o600))?;
-        fs::rename(&staged_sock, socket_path)?;
-        Ok(listener)
-    })();
-    let _ = fs::remove_dir_all(&stage_dir);
-    res
+    // `0o700` sibling directory, set `0o600`, then atomically publish via `RENAME_NOREPLACE`.
+    publish_staged_socket(parent, socket_path)
 }
 
 /// Remove `socket_path` on shutdown only if it still refers to the exact `(dev, ino)` socket
@@ -242,7 +294,15 @@ pub(super) async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
         reader.consume(len);
     }
 
-    let text = String::from_utf8_lossy(buf).trim().to_string();
+    let text = std::str::from_utf8(buf)
+        .map_err(|err| {
+            IpcError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("IPC frame contains invalid UTF-8: {err}"),
+            ))
+        })?
+        .trim()
+        .to_string();
     Ok(Some(text))
 }
 

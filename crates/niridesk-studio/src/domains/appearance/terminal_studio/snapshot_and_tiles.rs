@@ -49,6 +49,63 @@ pub(super) struct TerminalSnapshotCtx {
     pub(super) ro_tip: &'static str,
 }
 
+/// Maximum visible Unicode scalar values kept in sanitized terminal error toasts.
+const MAX_TERMINAL_ERROR_CHARS: usize = 200;
+
+/// Format localized error toast when setting the default terminal emulator fails.
+pub(super) fn format_set_default_error_toast(loc: UiLocale, err: &str) -> String {
+    let safe = sanitize_terminal_error(err, MAX_TERMINAL_ERROR_CHARS);
+    let msg = if safe.is_empty() {
+        tr(loc, "未知错误", "unknown error")
+    } else {
+        &safe
+    };
+    match loc {
+        UiLocale::ZhCn => format!("切换默认终端失败：{msg}"),
+        UiLocale::EnUs => format!("Failed setting default terminal: {msg}"),
+    }
+}
+
+/// Format localized error toast when launching a test terminal fails.
+pub(super) fn format_test_launch_error_toast(loc: UiLocale, err: &str) -> String {
+    let safe = sanitize_terminal_error(err, MAX_TERMINAL_ERROR_CHARS);
+    let msg = if safe.is_empty() {
+        tr(loc, "未知错误", "unknown error")
+    } else {
+        &safe
+    };
+    match loc {
+        UiLocale::ZhCn => format!("测试启动失败：{msg}"),
+        UiLocale::EnUs => format!("Failed launching test terminal: {msg}"),
+    }
+}
+
+/// Format the miniature preview title from default terminal kind and optional shell path.
+///
+/// Omits the `" — "` separator when the sanitized shell basename is empty (e.g. a shell path
+/// containing only Bidi overrides, control characters, or whitespace).
+pub(super) fn format_terminal_preview_title(
+    active_default: Option<TerminalKind>,
+    current_shell: Option<&str>,
+) -> String {
+    let term_title = active_default
+        .map(|k| k.display_name())
+        .unwrap_or("Terminal");
+    let raw_shell = current_shell.unwrap_or("sh");
+    let shell_base = sanitize_terminal_error(
+        std::path::Path::new(raw_shell)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("sh"),
+        32,
+    );
+    if shell_base.is_empty() {
+        term_title.to_string()
+    } else {
+        format!("{term_title} — {shell_base}")
+    }
+}
+
 pub(super) fn apply_terminal_probe_snapshot(
     ctx: &TerminalSnapshotCtx,
     bundle: ProbedTerminalBundle,
@@ -122,18 +179,10 @@ pub(super) fn apply_terminal_probe_snapshot(
     // Shell & Starship status (sanitize untrusted shell paths against Bidi/control spoofing)
     let shell_short = sanitize_terminal_error(state.current_shell.as_deref().unwrap_or("sh"), 64);
     ctx.shell_badge.set_text(&shell_short);
-    let shell_base = sanitize_terminal_error(
-        std::path::Path::new(state.current_shell.as_deref().unwrap_or("sh"))
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("sh"),
-        32,
-    );
-    let term_title = state
-        .active_default
-        .map(|k| k.display_name())
-        .unwrap_or("Terminal");
-    ctx.title_lbl.set_text(&format!("{term_title} — {shell_base}"));
+    ctx.title_lbl.set_text(&format_terminal_preview_title(
+        state.active_default,
+        state.current_shell.as_deref(),
+    ));
 
     if state.starship_installed && state.starship_config_exists {
         set_badge_state(
@@ -268,10 +317,9 @@ fn build_terminal_tile(
                                 )
                             }
                         }),
-                        Err(err) => coord_done.toast(&match loc {
-                            UiLocale::ZhCn => format!("切换默认终端失败：{err}"),
-                            UiLocale::EnUs => format!("Failed setting default terminal: {err}"),
-                        }),
+                        Err(err) => {
+                            coord_done.toast(&format_set_default_error_toast(loc, &err))
+                        }
                     }
                     if let Some(ref rf) = *slot_done.borrow() {
                         rf();
@@ -305,10 +353,7 @@ fn build_terminal_tile(
                 },
                 move |res| {
                     if let Err(err) = res {
-                        coord_done.toast(&match loc {
-                            UiLocale::ZhCn => format!("测试启动失败：{err}"),
-                            UiLocale::EnUs => format!("Failed launching test terminal: {err}"),
-                        });
+                        coord_done.toast(&format_test_launch_error_toast(loc, &err));
                     }
                 },
             );

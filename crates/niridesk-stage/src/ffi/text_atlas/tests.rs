@@ -165,6 +165,27 @@ fn sanitize_label_text_truncates_on_utf8_boundaries_fast_and_slow_paths() {
     assert!(clean.len() <= MAX_LABEL_INPUT_BYTES);
     assert!(!clean.is_empty());
 
+    // Fast path trims trailing whitespace exposed when truncation stops before the next char
+    // (matching the slow path's `out.trim()`).
+    let mut fast_ws = "a".repeat(MAX_LABEL_INPUT_BYTES - 1);
+    fast_ws.push_str(" 中");
+    let fast_ws_clean = sanitize_label_text(&fast_ws);
+    assert!(matches!(fast_ws_clean, Cow::Borrowed(_)));
+    assert_eq!(fast_ws_clean.len(), MAX_LABEL_INPUT_BYTES - 1);
+    assert!(!fast_ws_clean.ends_with(char::is_whitespace));
+
+    let mut fast_multi_ws = "c".repeat(MAX_LABEL_INPUT_BYTES - 4);
+    fast_multi_ws.push_str(" \u{3000}🔥");
+    let fast_multi_ws_clean = sanitize_label_text(&fast_multi_ws);
+    assert!(matches!(fast_multi_ws_clean, Cow::Borrowed(_)));
+    assert_eq!(fast_multi_ws_clean.len(), MAX_LABEL_INPUT_BYTES - 4);
+    assert!(!fast_multi_ws_clean.ends_with(char::is_whitespace));
+
+    // Exact parity between fast path and slow path across boundary trailing whitespace.
+    let mut slow_ws_parity = String::from("\u{200B}");
+    slow_ws_parity.push_str(&fast_multi_ws);
+    assert_eq!(fast_multi_ws_clean.as_ref(), sanitize_label_text(&slow_ws_parity).as_ref());
+
     // Slow path trims trailing whitespace exposed when truncation stops before the next char.
     let mut slow_ws = String::from("\u{200B}");
     slow_ws.push_str(&"a".repeat(MAX_LABEL_INPUT_BYTES - 2));

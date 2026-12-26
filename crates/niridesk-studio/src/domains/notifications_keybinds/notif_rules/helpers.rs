@@ -12,6 +12,7 @@ use niridesk_sys::{
     default_state_db_path, validate_notification_regex as sys_validate_notification_regex,
 };
 
+use super::rules_list::{RULE_ERROR_MAX_CHARS, sanitize_rule_display_text};
 use crate::domains::DomainCoordinator;
 use crate::runtime::StudioRuntime;
 
@@ -181,6 +182,17 @@ pub(super) fn validate_notification_regex(pattern: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Format a persistence warning or error status message, sanitizing and bounding untrusted
+/// daemon/I/O detail text so control or Bidi characters can never reach labels or toasts.
+pub(super) fn format_persist_feedback_message(base: &str, detail: &str) -> String {
+    let safe_detail = sanitize_rule_display_text(detail, RULE_ERROR_MAX_CHARS);
+    if safe_detail.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base} ({safe_detail})")
+    }
+}
+
 /// Persist `rules` off the async worker via `spawn_blocking`, reload the shell daemon, and invoke
 /// `on_done(persisted)` FIRST (`true` = saved to SQLite+JSON so commit candidate; `false` = failed
 /// so roll back), then write the final status label and toast so input-clearing / validation hooks
@@ -252,7 +264,7 @@ pub(super) fn persist_notification_rules_with_feedback(
                         "规则已保存，但通知服务热重载失败",
                         "Rules saved, but notification daemon reload failed",
                     );
-                    let msg = format!("{base} ({warn})");
+                    let msg = format_persist_feedback_message(base, warn);
                     if let Some(status_c) = status_weak.upgrade() {
                         status_c.add_css_class("error");
                         status_c.set_text(&msg);
@@ -265,7 +277,7 @@ pub(super) fn persist_notification_rules_with_feedback(
                         "保存通知规则失败，已回滚未保存的更改",
                         "Failed saving notification rules; unsaved change reverted",
                     );
-                    let msg = format!("{base} ({err})");
+                    let msg = format_persist_feedback_message(base, err);
                     if let Some(status_c) = status_weak.upgrade() {
                         status_c.add_css_class("error");
                         status_c.set_text(&msg);

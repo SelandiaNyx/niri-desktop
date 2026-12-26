@@ -167,8 +167,8 @@ fn compute_tick_position_us_clamps_and_handles_overflow_edges() {
         // Non-positive lengths are treated as unknown duration by `clamp_mpris_seek_position_us`.
         (10_000_000, Duration::from_secs(5), 0, 15_000_000),
         (10_000_000, Duration::from_secs(5), -10, 15_000_000),
-        // Current `lifecycle.rs:46` uses `.unwrap_or(0)` when `elapsed.as_micros()` exceeds `i64::MAX`.
-        (10_000_000, Duration::MAX, 60_000_000, 10_000_000),
+        // When `elapsed.as_micros()` exceeds `i64::MAX`, saturate to `i64::MAX` and clamp to length.
+        (10_000_000, Duration::MAX, 60_000_000, 60_000_000),
     ];
     for (base, elapsed, len, expected) in cases {
         assert_eq!(
@@ -183,7 +183,11 @@ fn compute_tick_position_us_clamps_and_handles_overflow_edges() {
             Duration::from_micros((i64::MAX as u64) + 1),
             60_000_000
         ),
-        12_345
+        60_000_000
+    );
+    assert_eq!(
+        compute_tick_position_us(10_000_000, Duration::MAX, 0),
+        i64::MAX
     );
 }
 

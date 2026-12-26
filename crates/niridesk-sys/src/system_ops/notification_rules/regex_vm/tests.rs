@@ -284,10 +284,30 @@ fn char_classes_shorthands_escapes_and_boundary_syntax() {
         );
     }
 
-    // Current quirk in parser.rs:255-268: `[a-\d]` parses `\d` as literal `'d'`, forming range a..=d.
-    let quirk = CompiledPattern::compile(r"^[a-\d]$", false).expect("currently accepted");
-    assert!(quirk.is_match_notempty("c"));
-    assert!(!quirk.is_match_notempty("5"));
+    // Shorthand classes cannot be used as range endpoints (neither after literal nor escaped start).
+    for bad_range in [
+        r"[a-\d]",
+        r"[a-\w]",
+        r"[a-\s]",
+        r"[a-\D]",
+        r"[a-\W]",
+        r"[a-\S]",
+        r"[\t-\d]",
+        r"[\n-\s]",
+        r"[\x-\w]",
+        r"[\t-\D]",
+        r"[\t-\W]",
+        r"[\t-\S]",
+    ] {
+        assert!(
+            CompiledPattern::compile(bad_range, false).is_err(),
+            "expected error for shorthand range endpoint {bad_range:?}"
+        );
+        assert!(
+            validate_notification_regex(bad_range).is_err(),
+            "expected validator error for {bad_range:?}"
+        );
+    }
 }
 
 #[test]
@@ -313,9 +333,19 @@ fn unicode_bidi_controls_and_case_folding_behavior() {
         ("(?i)σ", "ς", false, false), // Rust `char::to_lowercase` keeps final sigma distinct
         ("(?i)ß", "ẞ", false, true),
         ("(?i)İ", "i", false, false),
-        // Known asymmetry in eval.rs:118-119: CharClass uses `to_ascii_lowercase()`, not `to_lowercase()`.
-        ("(?i)[é]", "É", false, false),
+        // CharClass uses Unicode-aware `char::to_lowercase()`, aligned with Literal.
+        ("(?i)[é]", "É", false, true),
         ("(?i)[é]", "é", false, true),
+        ("(?i)[^é]", "É", false, false),
+        ("(?i)[^é]", "x", false, true),
+        ("(?i)[σ]", "Σ", false, true),
+        ("(?i)[σ]", "ς", false, false),
+        ("(?i)[ß]", "ẞ", false, true),
+        ("(?i)[İ]", "i", false, false),
+        ("(?i)[İ]", "İ", false, true),
+        ("(?i)[é-ë]", "Ê", false, true),
+        ("(?i)[a-z]", "İ", false, false),
+        ("(?i)[İ-Ĳ]", "İ", false, true),
         ("(?i)[Z-a]", "a", false, false),
         // Multibyte surrogate-free UTF-8 boundaries.
         ("🦀+", "ab🦀🦀cd", false, true),
@@ -353,6 +383,11 @@ fn parser_rejects_malformed_and_unsupported_syntax() {
         (r"a|*", false),
         (r"|+a", false),
         (r"(?i)*", false),
+        (r"(?)", false),
+        (r"(?)a", false),
+        (r"((?))", false),
+        (r"(?i)(?)", false),
+        (r"(?)*", false),
         (r"(?<=a)b", false),
         (r"(?<!a)b", false),
         (r"(?=a)", false),
@@ -380,9 +415,9 @@ fn parser_rejects_malformed_and_unsupported_syntax() {
     assert!(validate_notification_regex("").is_ok());
     assert!(validate_notification_regex(r"(?i)^alert:\s+\d+$").is_ok());
 
-    // Current parser quirk (parser.rs:191-194): `(?)`, `(?:)`, and `(?i:)` compile as empty AST.
-    for empty_group in ["(?)", "(?:)", "(?i:)"] {
-        let pat = CompiledPattern::compile(empty_group, false).expect("currently accepted");
+    // Legitimate empty non-capturing and scoped-flag groups still compile as empty AST.
+    for empty_group in ["(?:)", "(?i:)"] {
+        let pat = CompiledPattern::compile(empty_group, false).expect("valid empty group");
         assert!(!pat.is_match_notempty(""));
         assert!(!pat.is_match_notempty("abc"));
     }

@@ -4,7 +4,8 @@
 //! - [`render_clipboard_text_section`]: bounded payload sampling (16 KiB preview / 32 KiB sync
 //!   fetch cap), line-count stats label, inline OKLCH color swatch detection, scrollable
 //!   NUL-sanitized code preview, and Copy Plain / Format JSON / Open Link action buttons.
-//! - Pure helpers [`format_clipboard_stats_text`] and [`sanitize_code_preview`].
+//! - Pure helpers [`format_clipboard_stats_text`], [`sample_clipboard_payload`], and
+//!   [`sanitize_code_preview`].
 //!
 //! ## What This Module Does NOT Own
 //! - Clipboard metadata header, image decoding, OCR button, or paste/pin footer
@@ -33,6 +34,21 @@ use super::super::color_swatches::build_color_swatch_widget;
 use super::super::listbox_and_icons::MAX_CODE_PREVIEW_CHARS;
 use crate::state::UiEvent;
 
+/// Bounded byte cap for clipboard text preview sampling.
+pub(super) const MAX_CLIPBOARD_PREVIEW_BYTES: usize = 16 * 1024;
+
+/// Sample at most [`MAX_CLIPBOARD_PREVIEW_BYTES`] from `raw_bytes` for preview.
+///
+/// Truncation MUST compare `raw_bytes.len()` against the pre-lossy `sample_slice.len()`
+/// rather than `lossy.len()`: invalid UTF-8 bytes expand up to 3x into `U+FFFD` during
+/// [`String::from_utf8_lossy`], which would otherwise exceed `raw_bytes.len()` and silently
+/// suppress the `"+"` truncation indicator.
+pub(super) fn sample_clipboard_payload(raw_bytes: &[u8]) -> (Cow<'_, str>, bool) {
+    let sample_slice = &raw_bytes[..raw_bytes.len().min(MAX_CLIPBOARD_PREVIEW_BYTES)];
+    let truncated = raw_bytes.len() > sample_slice.len();
+    (String::from_utf8_lossy(sample_slice), truncated)
+}
+
 /// Format localized line-count stats for a sampled clipboard text payload.
 pub(super) fn format_clipboard_stats_text(
     sampled_lines: usize,
@@ -42,6 +58,7 @@ pub(super) fn format_clipboard_stats_text(
     let line_suffix = if truncated { "+" } else { "" };
     match locale {
         UiLocale::ZhCn => format!("共 {sampled_lines}{line_suffix} 行"),
+        UiLocale::EnUs if sampled_lines == 1 && !truncated => "1 line".to_string(),
         UiLocale::EnUs => format!("{sampled_lines}{line_suffix} lines"),
     }
 }
@@ -73,17 +90,14 @@ pub(super) fn render_clipboard_text_section(
             store.and_then(|s| s.get_clipboard_payload(clip.id).ok().flatten())
         };
     let bytes_opt = loaded_payload.or(fetched_owned.as_deref());
-    let (lossy, total_len): (Cow<'_, str>, usize) = if let Some(raw_bytes) = bytes_opt {
-        let sample_slice = &raw_bytes[..raw_bytes.len().min(16 * 1024)];
-        (String::from_utf8_lossy(sample_slice), raw_bytes.len())
+    let (lossy, truncated): (Cow<'_, str>, bool) = if let Some(raw_bytes) = bytes_opt {
+        sample_clipboard_payload(raw_bytes)
     } else {
         if clip.payload_len > 512 {
             let _ = tx.send(UiEvent::LoadClipboardPreview(clip.id));
         }
-        (
-            Cow::Borrowed(clip.text_preview.as_deref().unwrap_or("")),
-            clip.payload_len,
-        )
+        let preview = clip.text_preview.as_deref().unwrap_or("");
+        (Cow::Borrowed(preview), clip.payload_len > preview.len())
     };
     let full_text_for_transform: Cow<'_, str> = if let Some(raw_bytes) = bytes_opt {
         String::from_utf8_lossy(raw_bytes)
@@ -91,7 +105,7 @@ pub(super) fn render_clipboard_text_section(
         Cow::Borrowed(lossy.as_ref())
     };
     let sampled_lines = lossy.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1;
-    let stats_txt = format_clipboard_stats_text(sampled_lines, total_len > lossy.len(), locale);
+    let stats_txt = format_clipboard_stats_text(sampled_lines, truncated, locale);
     let stats = gtk4::Label::new(Some(&stats_txt));
     stats.add_css_class("nd-tabular");
     stats.add_css_class("nd-caption");

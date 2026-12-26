@@ -171,6 +171,11 @@ pub(super) fn format_opacity_badge(opacity: f32) -> String {
     format!("{pct}%")
 }
 
+/// Initial placeholder badge label for preview decoration mode (aligned with `card::preview_sync`).
+pub(super) fn initial_preview_deco_label(loc: UiLocale) -> &'static str {
+    tr(loc, "无边框", "Borderless")
+}
+
 pub(super) fn format_preview_meta_badge(prefs: &TerminalStudioPrefs) -> String {
     let pct = (finite_clamp_f32(prefs.opacity, 0.40, 1.00, 0.94) * 100.0).round() as u32;
     let pt = format!("{:.1}", finite_clamp_f32(prefs.font_size_pt, 8.0, 28.0, 11.5));
@@ -222,7 +227,7 @@ pub(super) fn build_terminal_preview(
     preview_title_lbl.set_halign(gtk4::Align::Center);
     configure_ellipsize(&preview_title_lbl, 36);
 
-    let preview_deco_badge = gtk4::Label::new(Some(tr(loc, "无边框模式", "Borderless")));
+    let preview_deco_badge = gtk4::Label::new(Some(initial_preview_deco_label(loc)));
     preview_deco_badge.add_css_class("nd-badge");
 
     let preview_meta_badge = gtk4::Label::new(Some("94% · 11.5pt"));

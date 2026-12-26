@@ -57,11 +57,15 @@ pub(super) fn move_rule_down_by_id(rules: &mut [NotificationRule], rule_id: &str
     }
 }
 
-/// Pure helper: remove all rules matching raw `rule_id`. Returns `true` if at least one was removed.
+/// Pure helper: remove the first rule matching raw `rule_id` (matching `toggle`/`move_up`/
+/// `move_down`). Returns `true` if a rule was removed.
 pub(super) fn delete_rule_by_id(rules: &mut Vec<NotificationRule>, rule_id: &str) -> bool {
-    let before = rules.len();
-    rules.retain(|r| r.id != rule_id);
-    rules.len() != before
+    if let Some(pos) = rules.iter().position(|r| r.id == rule_id) {
+        rules.remove(pos);
+        true
+    } else {
+        false
+    }
 }
 
 /// Build one notification rule row and connect its toggle, move-up, move-down, and delete actions.

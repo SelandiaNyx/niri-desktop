@@ -10,8 +10,15 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use niridesk_ipc::stage::MAX_STAGE_TRAY_ICON_PX;
+use niridesk_ipc::stage::{MAX_STAGE_ICON_PIXELS, MAX_STAGE_TRAY_ICON_PX};
 use niridesk_sys::SniItemSnapshot;
+
+/// Maximum square edge for SNI tray icons (`64 × 64 = 4_096 <= MAX_STAGE_ICON_PIXELS`).
+const MAX_SNI_ICON_PX: u16 = 64;
+
+const _: () = {
+    assert!((MAX_SNI_ICON_PX as usize) * (MAX_SNI_ICON_PX as usize) <= MAX_STAGE_ICON_PIXELS);
+};
 
 use super::raster_io::{
     find_icon_file_in_dir, load_gio_icon_from_theme, load_icon_theme_as_rgba8,
@@ -138,7 +145,7 @@ pub(crate) fn resolve_sni_tray_icon_rgba8(
     item: &SniItemSnapshot,
     target_px: u16,
 ) -> Option<(u16, u16, Vec<u8>)> {
-    let dim = target_px.clamp(16, MAX_STAGE_TRAY_ICON_PX);
+    let dim = target_px.clamp(16, MAX_SNI_ICON_PX);
     let preferred_name = preferred_sni_icon_name(item);
     let is_fcitx = item.id.to_ascii_lowercase().contains("fcitx")
         || item.title.contains("输入法")

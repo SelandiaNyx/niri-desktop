@@ -9,6 +9,7 @@
 //!   passed raw to `NotificationRule` for backend matching; only validation error strings are
 //!   sanitized before rendering into `rules_status_lbl`.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gtk4::prelude::*;
@@ -21,6 +22,18 @@ use super::sanitize::{
     RULE_ERROR_MAX_CHARS, RuleListCtx, WeakNotifAddWidgets, fallback_rule_title,
     sanitize_rule_display_text,
 };
+
+static NEXT_RULE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Build a collision-free rule ID from Unix epoch milliseconds and a monotonic process-local
+/// sequence counter so rapid submissions within the same millisecond never collide.
+pub(super) fn next_rule_id() -> String {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let seq = NEXT_RULE_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("rule-{ts}-{seq}")
+}
 
 /// Wire `Enter` submission on all add-rule entries and the `Add Rule` click handler using weak
 /// widget references to avoid strong GTK reference cycles.
@@ -81,9 +94,6 @@ pub(super) fn wire_add_rule_form(ui: &NotifRulesUi<'_>, ctx: RuleListCtx) {
             return;
         }
 
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis());
         let raw_title = ne.text().trim().to_string();
         let next_idx = ctx.state.borrow().len();
         let rule_name = if !raw_title.is_empty() {
@@ -93,7 +103,7 @@ pub(super) fn wire_add_rule_form(ui: &NotifRulesUi<'_>, ctx: RuleListCtx) {
         };
 
         let new_rule = NotificationRule {
-            id: format!("rule-{ts}"),
+            id: next_rule_id(),
             name: rule_name,
             enabled: true,
             app_name_regex: (!app_pat.is_empty()).then_some(app_pat),

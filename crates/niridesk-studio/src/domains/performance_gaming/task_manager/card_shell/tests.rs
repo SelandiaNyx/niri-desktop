@@ -400,9 +400,10 @@ fn invoke_weak_slot_handles_dropped_empty_and_reentrant_callbacks() {
 #[test]
 fn clear_source_id_is_idempotent_borrow_safe_and_cancels_glib_source() {
     use std::cell::RefCell;
-    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
-    use super::state::clear_source_id;
+    use super::state::{clear_source_id, clear_source_id_in};
 
     let empty_slot: RefCell<Option<glib::SourceId>> = RefCell::new(None);
     clear_source_id(&empty_slot);
@@ -413,20 +414,23 @@ fn clear_source_id_is_idempotent_borrow_safe_and_cancels_glib_source() {
     clear_source_id(&empty_slot);
     drop(_guard);
 
-    // Cancel a real GLib SourceId on an isolated headless MainContext (zero GTK display).
+    // Attach and cancel a real GLib SourceId on an isolated MainContext (never touches
+    // `MainContext::default()`, which may be acquired by parallel GTK test threads).
     let ctx = glib::MainContext::new();
-    ctx.with_thread_default(|| {
-        let fired = Rc::new(Cell::new(false));
-        let fired_cb = Rc::clone(&fired);
-        let id = glib::idle_add_local_once(move || {
-            fired_cb.set(true);
-        });
-        let slot = RefCell::new(Some(id));
-        clear_source_id(&slot);
-        clear_source_id(&slot);
-        assert!(slot.borrow().is_none());
-        while ctx.iteration(false) {}
-        assert!(!fired.get(), "cancelled idle source must never fire");
-    })
-    .unwrap();
+    let fired = Arc::new(AtomicBool::new(false));
+    let fired_cb = Arc::clone(&fired);
+    let source = glib::idle_source_new(None, glib::Priority::DEFAULT_IDLE, move || {
+        fired_cb.store(true, Ordering::SeqCst);
+        glib::ControlFlow::Break
+    });
+    let id = source.attach(Some(&ctx));
+    let slot = RefCell::new(Some(id));
+    clear_source_id_in(&slot, &ctx);
+    clear_source_id_in(&slot, &ctx);
+    assert!(slot.borrow().is_none());
+    while ctx.iteration(false) {}
+    assert!(
+        !fired.load(Ordering::SeqCst),
+        "cancelled idle source must never fire"
+    );
 }

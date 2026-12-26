@@ -178,7 +178,8 @@ impl ScreenRecorderState {
                     active: false,
                     elapsed_ms: 0,
                     finished: Some(ScreenRecordingResult {
-                        output_path: PathBuf::from("/tmp/ephemeral.mp4"),
+                        // Inert virtual label (never written to disk and never under `/tmp`).
+                        output_path: PathBuf::from("ephemeral.mp4"),
                         duration_ms: dur,
                         file_size_bytes: 0,
                     }),

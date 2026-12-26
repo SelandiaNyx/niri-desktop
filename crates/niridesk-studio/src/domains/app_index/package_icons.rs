@@ -75,8 +75,12 @@ impl DesktopAppIndex {
             return a.to_string();
         }
 
-        // Check active GtkIconTheme directly by package name (Papirus ships icons for hundreds of packages)
-        if let Some(display) = gdk4::Display::default() {
+        // Check active GtkIconTheme directly by package name (Papirus ships icons for hundreds of
+        // packages). Gate on `is_initialized_main_thread()` because GTK widgets/themes panic if
+        // queried from a background worker or non-main test thread.
+        if gtk4::is_initialized_main_thread()
+            && let Some(display) = gdk4::Display::default()
+        {
             let theme = gtk4::IconTheme::for_display(&display);
             if theme.has_icon(&lower) {
                 return lower;
