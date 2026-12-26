@@ -35,7 +35,7 @@ pub(super) fn format_thp_confirm_body(mode: &str, loc: UiLocale) -> String {
         )
     } else {
         format!(
-            "Write THP mode \"{mode}\" to {} and apply Transparent Huge Pages policy immediately via Polkit? A backup will be saved first.",
+            "Write THP mode \"{label}\" to {} and apply Transparent Huge Pages policy immediately via Polkit? A backup will be saved first.",
             niridesk_sys::THP_TMPFILES_PATH
         )
     }

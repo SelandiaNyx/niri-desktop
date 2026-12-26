@@ -23,11 +23,15 @@ use super::builder::{RailDrawCtx, RailDrawOut};
 const MAX_CAPSULE_MEASURE_CHARS: usize = 64;
 
 /// Strip control and Unicode invisible/BOM/Bidi formatting chars, trim outer whitespace, and cap length.
+/// Leading whitespace is skipped before counting toward `max_chars` so padding never truncates visible text.
 pub(in crate::rail::layout) fn sanitize_rail_text(raw: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut count = 0_usize;
     for ch in raw.chars() {
         if ch.is_control() || is_bidi_or_invisible_format(ch) {
+            continue;
+        }
+        if count == 0 && ch.is_whitespace() {
             continue;
         }
         if count >= max_chars {
@@ -36,7 +40,9 @@ pub(in crate::rail::layout) fn sanitize_rail_text(raw: &str, max_chars: usize) -
         out.push(ch);
         count += 1;
     }
-    out.trim().to_string()
+    let trimmed_len = out.trim_end().len();
+    out.truncate(trimmed_len);
+    out
 }
 
 /// Compute a bounded, overflow-safe capsule span from at most `MAX_CAPSULE_MEASURE_CHARS` chars.

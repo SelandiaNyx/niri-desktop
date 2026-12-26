@@ -238,9 +238,23 @@ fn media_path_validator_enforces_empty_control_utf8_cap_and_traversal_contract()
         validate_wallpaper_media_path("/home/user/My Walls/a'b \"c\" $d & %20 \\x.png").is_ok()
     );
 
-    // Current contract: `validate_wallpaper_media_path` enforces byte cap, NUL/control/Bidi, and
-    // non-empty checks only; it does not reject `..` path traversal segments.
-    assert!(validate_wallpaper_media_path("/tmp/../wall.png").is_ok());
+    // `..` path traversal segments are rejected cleanly via `Component::ParentDir`.
+    assert_eq!(
+        validate_wallpaper_media_path("/tmp/../wall.png"),
+        Err("wallpaper path must not contain parent directory (..) traversal segments")
+    );
+}
+
+#[test]
+fn media_path_validator_rejects_parent_dir_segments_and_allows_inline_double_dots() {
+    for traversal in ["/a/../b.png", "../wall.png", "a/..", ".."] {
+        assert_eq!(
+            validate_wallpaper_media_path(traversal),
+            Err("wallpaper path must not contain parent directory (..) traversal segments"),
+            "expected traversal rejection for {traversal:?}"
+        );
+    }
+    assert!(validate_wallpaper_media_path("/a/sky..2.mp4").is_ok());
 }
 
 #[test]

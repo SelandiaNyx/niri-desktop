@@ -39,10 +39,26 @@ pub(crate) fn is_safe_icon_lookup_name(icon_name: &str) -> bool {
         .any(|c| c == '\0' || c.is_control() || is_bidi_format_char(c))
 }
 
+/// Return `true` if `path` has a recognized image file extension (ASCII case-insensitive).
+fn has_recognized_icon_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|ext| {
+            matches!(
+                ext.as_str(),
+                "svg" | "png" | "xpm" | "ico" | "webp" | "jpg" | "jpeg"
+            )
+        })
+}
+
 /// Validate a direct absolute icon file path exposed by an SNI item.
 ///
-/// Requires an absolute path without `..` components, a recognized lowercase image extension,
-/// and an existing regular file.
+/// Requires an absolute path without `..` components, a recognized image extension
+/// (ASCII case-insensitive), and an existing regular file. Symlinks are resolved via
+/// `std::fs::canonicalize` so legitimate icon-theme symlinks (e.g. `foo.png -> bar.svg`) still
+/// pass while symlinks to non-image files (e.g. `evil.png -> /etc/passwd`), dangling links, or
+/// directories are rejected.
 pub(crate) fn is_safe_absolute_icon_file(raw: &str) -> Option<&Path> {
     if raw.is_empty() || raw.contains('\0') {
         return None;
@@ -54,17 +70,27 @@ pub(crate) fn is_safe_absolute_icon_file(raw: &str) -> Option<&Path> {
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
         return None;
     }
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)?;
-    if !matches!(
-        ext.as_str(),
-        "svg" | "png" | "xpm" | "ico" | "webp" | "jpg" | "jpeg"
-    ) {
+    if !has_recognized_icon_extension(path) {
         return None;
     }
-    path.is_file().then_some(path)
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    let ft = meta.file_type();
+    if ft.is_file() {
+        return Some(path);
+    }
+    if ft.is_symlink() {
+        // Resolve the full symlink chain and verify the final target is also a regular image file
+        // with no embedded NUL byte so `evil.png -> /etc/passwd` cannot bypass extension checks.
+        let target = std::fs::canonicalize(path).ok()?;
+        if target.as_os_str().as_encoded_bytes().contains(&0)
+            || !has_recognized_icon_extension(&target)
+        {
+            return None;
+        }
+        let target_meta = std::fs::symlink_metadata(&target).ok()?;
+        return target_meta.file_type().is_file().then_some(path);
+    }
+    None
 }
 
 /// Return `true` if `tp` should be appended to `gtk4::IconTheme` search paths.

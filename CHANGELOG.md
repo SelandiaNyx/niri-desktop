@@ -5,6 +5,23 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Wave 37 Batch I116: 29th–32nd Permanent Security Gates (`check-rust-guards-security.sh`), 7 Real Bug Fixes, Omni-Ray v24 (`crc8`/`gray`/`xxh32`) & 17 Smallest Test Suites (`2,406` `.rs` / `3,240` Tests!)
+- **29th–32nd permanent regression gates (NEW `tools/lib/check-rust-guards-security.sh`, `365` LoC, wired in `check.sh`, `v01`)**:
+  - Gate 29 (`LIBC_UNSAFE_C_API`), Gate 30 (`BIND_ALL_INTERFACES`, string-literal-aware `bind("0.0.0.0"/"[::]")`), Gate 31 (`INLINE_ASM`), and Gate 32 (`BLANKET_INNER_ALLOW`). Synthetic TP/FP verified `32/32` TP / `0` FP; `shellcheck --severity=warning` 0w across **21** scripts (`tools/lib/` **11** modules).
+- **7 real security & boundary bug fixes (`v02..v08`)**:
+  - `niridesk-sys/src/system_ops/config_manager/mod.rs`: `from_default_paths()` now uses `fs_safe::resolve_xdg_dir_strict`.
+  - `niridesk-studio/src/domains/configs_audit/kernel_modules/helpers.rs`: `format_thp_confirm_body` now uses `thp_mode_label(mode, loc)` in `EnUs` (no raw untrusted `{mode}` leak).
+  - `niridesk-shell` `sanitize_osd_text` & `sanitize_notification_text`: collapse `\r`/`\n`/`\t` and non-control Unicode whitespace to `' '` BEFORE stripping controls (while keeping `\x0B`/`\x0C`/`\u{0085}`/`\0`/17 Bidi stripped, no ellipsis).
+  - `niridesk-shell` `validate_wallpaper_ipc_path` & `niridesk-wallpaperd` `validate_wallpaper_media_path`: reject `Component::ParentDir` (`..`) traversal segments while preserving inline `..` filenames (`foo..bar.png`).
+  - `niridesk-shell` `resolve_polkit_cancel_cookie`: trims `requested` before checking emptiness.
+  - `niridesk-stage` `islands_nav_center/{mod,center_island}.rs`: skip leading whitespace before counting `max_chars`; clamp `clock`/`recording`/`cast`/`focus_timer`/`media`/dots strictly within `center_end`.
+  - `niridesk-shell` `is_safe_absolute_icon_file`: verify symlink canonical targets are regular files with recognized image extensions (`evil.png -> secret.txt` / `/etc/passwd` rejected; updated `card_widgets/tests.rs` assertion).
+- **Omni-Ray Offline Toolkit v24 (`v09..v10`)**:
+  - Added `hash_bit_tools.rs` / `tests_v24.rs` (`crc8` [SMBus/MAXIM/AUTOSAR], `gray` [bidirectional reflected binary Gray code], `xxh32` [canonical xxHash32 verified against `/usr/bin/xxh32sum` + Murmur3-x86-32]; zero raw-text echo) and `query_engine/tests_v24.rs`.
+- **17 smallest `tests.rs` expansions (`v11..v18`, +157 tests total!)**: Expanded across `niridesk-studio`, `niridesk-shell`, `niridesk-stage`, and `niridesk-wallpaperd` (also fixed 5 test clippy lints).
+- **Doc sync**: Synced `README.md`, `docs/{ARCHITECTURE,FILE_MAP,MAINTENANCE,ROADMAP}.md`, `VALIDATION.md`, `HANDOVER.md`, and `CHANGELOG.md` for **32 permanent gates**, **21 shell scripts**, and Omni-Ray v24.
+- **Verified**: `cargo build --release --bins --offline`, `cargo clippy --workspace --all-targets --offline -- -D warnings` (0w), `./check.sh --config` (**32 permanent gates green**, `10 docs, 0 broken links, 0 stale .rs refs`, `2,406` `.rs` / `1,956` prod / max `797` / max prod `500` / `341` `unsafe` 0 missing / `1,900` strict prod 0 unwrap/expect / `1,903` prod `5` Bidi files 0 incomplete), `SUITES=39 / 3,240 passed / 0 failed / 0 ignored`, 8/8 `--self-test` green (`fast_init_ms=1`). Isolated 240 Hz `GSK_RENDERER=cairo` Chaos Monkey **`ACTUAL_MRC=0`** (`ops=1427`, `duration=6382ms`, `p50=150 us`, `p95=5,753 us`, `p99=14,001 us`, `max=24,971 us`, `Stage 1 p99=14,596 us`, `Stage 5 max=8,507 us`, **`rss_delta_kib=2,984`**, **`fd_delta=0`**, `gtk_warnings=[]`, `SHELL_STDERR_BYTES=0`, `NIRI_WARN_COUNT=0`).
+
 ### Wave 36 Batch I115: 26th–28th Permanent Gates (`SET_CURRENT_DIR`, `ALLOW_WARNINGS`, `LIBC_SYSTEM_EXEC`), Untrusted-CWD SVG Fix, Capture `self_test/` Split, Omni-Ray v23 (`fletcher`/`ieee16`/`q16`) & 25 Test Expansions (`2,403` `.rs` / `3,083` Tests!)
 - **26th–28th permanent regression gates (`tools/lib/check-rust-guards-extra.sh`, `484` LoC, `u01`)**:
   - Gate 26 (`SET_CURRENT_DIR`): forbids `(std::)?env::set_current_dir(` in prod Rust.

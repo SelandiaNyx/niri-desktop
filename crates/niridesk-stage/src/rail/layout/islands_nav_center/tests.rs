@@ -191,6 +191,14 @@ fn sanitize_rail_text_strips_bidi_controls_and_caps_length() {
         sanitize_rail_text("\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{FEFF}OK", 8),
         "OK"
     );
+    // Leading whitespace (ASCII + NBSP + Bidi/control mix) must not eat into `max_chars`.
+    assert_eq!(sanitize_rail_text("    ABCDE", 3), "ABC");
+    assert_eq!(sanitize_rail_text("\u{202E} \u{00A0}\u{200B}  OK!", 3), "OK!");
+    // Internal whitespace is preserved and counted; trailing whitespace trimmed after cap.
+    assert_eq!(sanitize_rail_text("  a b  ", 3), "a b");
+    assert_eq!(sanitize_rail_text("  a   b", 3), "a");
+    assert_eq!(sanitize_rail_text("   hello", 0), "");
+    assert_eq!(sanitize_rail_text("  \u{00A0}\t\u{200B}  ", 4), "");
 }
 
 #[test]
@@ -598,13 +606,110 @@ fn narrow_monitor_clamps_nav_apps_media_and_custom_capsules() {
                 assert!(s.hit_boxes.iter().filter(|b| matches!(b.target, RailHitTarget::AppWindow(_))).all(|b| contains_rect(apps_pill.rect, b.rect)));
             }
             let center = pill_rect(&s, "center");
-            let media_rect = hitbox_rect(&s, &RailHitTarget::MediaCapsule);
-            let media_span = if edge.is_vertical() { media_rect.height } else { media_rect.width };
-            assert!(media_span >= 24, "media span < 24px on {edge:?} {w}x{h}");
-            if media_span < 54 {
-                assert!(!s.texts.iter().any(|t| media_rect.intersects(t.rect)));
+            if let Some(media_hb) = s.hit_boxes.iter().find(|b| b.target == RailHitTarget::MediaCapsule) {
+                let media_span = if edge.is_vertical() { media_hb.rect.height } else { media_hb.rect.width };
+                assert!(contains_rect(center, media_hb.rect), "media overflows center on {edge:?} {w}x{h}");
+                assert!(media_span >= 24, "media span < 24px on {edge:?} {w}x{h}");
+                if media_span < 54 {
+                    assert!(!s.texts.iter().any(|t| media_hb.rect.intersects(t.rect)));
+                }
             }
-            assert!(s.hit_boxes.iter().filter(|b| matches!(b.target, RailHitTarget::CustomCapsule(_))).all(|b| contains_rect(center, b.rect)));
+            assert!(s
+                .hit_boxes
+                .iter()
+                .filter(|b| matches!(
+                    b.target,
+                    RailHitTarget::Clock
+                        | RailHitTarget::Recording
+                        | RailHitTarget::CastPill
+                        | RailHitTarget::MediaCapsule
+                        | RailHitTarget::CustomCapsule(_)
+                ))
+                .all(|b| contains_rect(center, b.rect)));
+        }
+    }
+}
+
+#[test]
+fn narrow_and_partial_center_clamps_all_activity_pills_and_dots_within_center() {
+    let theme = test_theme();
+    let margin = rail_edge_margin_px(&theme);
+    let dims = [(320, 240), (480, 360), (640, 480), (800, 600), (1024, 768), (1280, 720)];
+
+    for edge in StageEdge::ALL {
+        let st = rich_state(edge);
+        let vert = edge.is_vertical();
+        for (w, h) in dims {
+            let s = build_rail_scene_layout(&st, &theme, edge, w, h, margin, 14, None, 0.0);
+            let center = pill_rect(&s, "center");
+            let other_pills: Vec<IntRect> = s
+                .geometry
+                .pills
+                .iter()
+                .filter(|p| p.id == "telemetry" || p.id == "end")
+                .map(|p| p.rect)
+                .collect();
+
+            // Check every center-owned hitbox stays inside `center` and disjoint from Islands 4/5.
+            // Note: `QuickDeck` exists in both Island 3 (focus timer) and Island 5 (deck button).
+            for hb in &s.hit_boxes {
+                let is_center_target = matches!(
+                    hb.target,
+                    RailHitTarget::Clock
+                        | RailHitTarget::Recording
+                        | RailHitTarget::CastPill
+                        | RailHitTarget::MediaCapsule
+                        | RailHitTarget::CustomCapsule(_)
+                ) || (hb.target == RailHitTarget::QuickDeck
+                    && center.intersects(hb.rect));
+                if is_center_target {
+                    assert!(
+                        contains_rect(center, hb.rect),
+                        "center hitbox {:?} ({:?}) overflows center {:?} on {edge:?} {w}x{h}",
+                        hb.target,
+                        hb.rect,
+                        center
+                    );
+                    for op in &other_pills {
+                        assert!(
+                            !hb.rect.intersects(*op),
+                            "center hitbox {:?} overlaps Island 4/5 {:?} on {edge:?} {w}x{h}",
+                            hb.target,
+                            op
+                        );
+                    }
+                }
+            }
+
+            // Activity dots (mic_muted=0xB003, awake=0xB004) and media icon/meter must not leak.
+            for ic in s.icons.iter().filter(|ic| matches!(ic.icon_hash, 0xB002..=0xB004)) {
+                assert!(
+                    contains_rect(center, ic.rect),
+                    "center icon {:#x} ({:?}) overflows center {:?} on {edge:?} {w}x{h}",
+                    ic.icon_hash,
+                    ic.rect,
+                    center
+                );
+            }
+            for m in &s.meters {
+                if center.intersects(m.track_rect) {
+                    assert!(
+                        contains_rect(center, m.track_rect),
+                        "media meter {:?} overflows center {:?} on {edge:?} {w}x{h}",
+                        m.track_rect,
+                        center
+                    );
+                }
+            }
+            // Clock / activity texts inside center must not bleed onto Islands 4/5.
+            if vert {
+                for op in &other_pills {
+                    assert!(
+                        !s.texts.iter().any(|t| (t.text == "14" || t.text == "25" || t.text == "Fri") && t.rect.intersects(*op)),
+                        "vertical clock text leaked onto Island 4/5 on {edge:?} {w}x{h}"
+                    );
+                }
+            }
         }
     }
 }

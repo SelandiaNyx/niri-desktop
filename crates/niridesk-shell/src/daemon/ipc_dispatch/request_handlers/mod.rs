@@ -15,8 +15,8 @@
 //! - **Safety & invariants**:
 //!   - Never holds a `RefCell` borrow across `handle_ui_event`, `set_surface_visibility`, or
 //!     `schedule_deferred_theme_housekeeping`.
-//!   - Rejects empty, oversized, control-character, and Unicode Bidi formatting inputs at the IPC
-//!     boundary and sanitizes echoed error snippets.
+//!   - Rejects empty, oversized, control-character, Unicode Bidi formatting, and parent-directory
+//!     (`..`) path inputs at the IPC boundary and sanitizes echoed error snippets.
 
 mod clock_cast_workspace;
 mod media_perf_theme;
@@ -26,6 +26,7 @@ mod surfaces_and_shell;
 mod tests;
 
 use std::cell::RefCell;
+use std::path::{Component, Path};
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -102,6 +103,12 @@ pub(super) fn validate_wallpaper_ipc_path(raw: &str) -> Result<String, &'static 
         .any(|c| c == '\0' || c.is_control() || is_bidi_or_invisible_format(c))
     {
         return Err("wallpaper path must contain no control, NUL, or bidi formatting characters");
+    }
+    if Path::new(trimmed)
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err("wallpaper path must not contain parent directory (..) segments");
     }
     Ok(trimmed.to_string())
 }

@@ -128,6 +128,13 @@ pub struct ConfigFilesManager {
     backups_root: PathBuf,
 }
 
+fn resolve_default_xdg_config_from(xdg_result: std::io::Result<PathBuf>) -> PathBuf {
+    xdg_result
+        .ok()
+        .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from("/etc/xdg"))
+}
+
 impl ConfigFilesManager {
     pub fn new(
         niri_dir: impl Into<PathBuf>,
@@ -173,12 +180,42 @@ impl ConfigFilesManager {
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
-        let xdg_cfg = env::var_os("XDG_CONFIG_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-            .unwrap_or_else(|| PathBuf::from("/etc/xdg"));
+        let xdg_cfg = resolve_default_xdg_config_from(crate::fs_safe::resolve_xdg_dir_strict(
+            "XDG_CONFIG_HOME",
+            ".config",
+        ));
         let backups_root = state_root_dir().join("config-backups");
         Self::new(niri_dir, xdg_cfg, backups_root)
+    }
+}
+
+#[cfg(test)]
+mod default_xdg_tests {
+    use std::io;
+    use std::path::PathBuf;
+
+    use super::resolve_default_xdg_config_from;
+
+    #[test]
+    fn resolve_default_xdg_config_accepts_absolute_and_falls_back_otherwise() {
+        assert_eq!(
+            resolve_default_xdg_config_from(Ok(PathBuf::from("/home/user/.config"))),
+            PathBuf::from("/home/user/.config")
+        );
+        assert_eq!(
+            resolve_default_xdg_config_from(Ok(PathBuf::from("relative/.config"))),
+            PathBuf::from("/etc/xdg")
+        );
+        assert_eq!(
+            resolve_default_xdg_config_from(Ok(PathBuf::from(""))),
+            PathBuf::from("/etc/xdg")
+        );
+        assert_eq!(
+            resolve_default_xdg_config_from(Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no trusted home",
+            ))),
+            PathBuf::from("/etc/xdg")
+        );
     }
 }

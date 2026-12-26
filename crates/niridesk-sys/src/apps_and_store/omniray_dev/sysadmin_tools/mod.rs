@@ -25,7 +25,8 @@
 //! - `wire_codec_tools`: RFC 4648 §5 unpadded/strict Base64url (`b64u`), LEB128 / Protobuf ZigZag Varint (`varint`), and IPv4 <-> `u32` integer (`ipint`).
 //! - `checksum_float_tools`: RFC 1950 Adler-32 / DJB2 / SDBM 32-bit checksums (`adler`), bidirectional IEEE-754 binary64 inspector (`ieee64`), and IPv6 prefix mask/hostmask calculator (`mask6`).
 //! - `net_port_fixed_tools`: Fletcher-16 / Fletcher-32 / BSD-16 checksums (`fletcher`), bidirectional IEEE-754 binary16 inspector (`ieee16`), and signed Q16.16 fixed-point converter (`q16`).
-//! - `tests`, `tests_v5`, `tests_v6`, `tests_v7`, `tests_v8`, `tests_v9`, `tests_v10`, `tests_v11`, `tests_v12`, `tests_v13`, `tests_v14`, `tests_v15`, `tests_v16`, `tests_v17`, `tests_v18`, `tests_v19`, `tests_v20`, `tests_v21`, `tests_v22`, & `tests_v23`: Unit tests covering century leap cron, Bidi labels, `errno` aliases, ports, aspects, `vercmp`, exit codes, `OnCalendar=`, v6 engineering calculators, v7 MIME/ASCII/SemVer tools, v8 MAC/JWT/HTML tools, v9 IP/bits/hex tools, v10 SHA-512/CRC-32/case tools, v11 slug/glob/IEEE-754 tools, v12 `wc`/`rot13`/`dur` tools, v13 `b32`/`json`/`roman` tools, v14 `gcd`/`prime`/`entropy` tools, v15 `lev`/`morse`/`url` tools, v16 `contrast`/`subnet`/`puny` tools, v17 `uuid5`/`b58`/`comb` tools, v18 `ip6`/`b85`/`ham` tools, v19 `cidr6`/`ulid`/`fnv` tools, v20 `uuid7`/`crc16`/`endian` tools, v21 `b64u`/`varint`/`ipint` tools, v22 `adler`/`ieee64`/`mask6` tools, and v23 `fletcher`/`ieee16`/`q16` tools plus Unicode whitespace split safety.
+//! - `hash_bit_tools`: Simultaneous CRC-8 digests (`crc8`), bidirectional reflected binary Gray code converter (`gray`), and canonical xxHash32 + Murmur3-x86-32 digests (`xxh32`).
+//! - `tests`, `tests_v5`, `tests_v6`, `tests_v7`, `tests_v8`, `tests_v9`, `tests_v10`, `tests_v11`, `tests_v12`, `tests_v13`, `tests_v14`, `tests_v15`, `tests_v16`, `tests_v17`, `tests_v18`, `tests_v19`, `tests_v20`, `tests_v21`, `tests_v22`, `tests_v23`, & `tests_v24`: Unit tests covering century leap cron, Bidi labels, `errno` aliases, ports, aspects, `vercmp`, exit codes, `OnCalendar=`, v6 engineering calculators, v7 MIME/ASCII/SemVer tools, v8 MAC/JWT/HTML tools, v9 IP/bits/hex tools, v10 SHA-512/CRC-32/case tools, v11 slug/glob/IEEE-754 tools, v12 `wc`/`rot13`/`dur` tools, v13 `b32`/`json`/`roman` tools, v14 `gcd`/`prime`/`entropy` tools, v15 `lev`/`morse`/`url` tools, v16 `contrast`/`subnet`/`puny` tools, v17 `uuid5`/`b58`/`comb` tools, v18 `ip6`/`b85`/`ham` tools, v19 `cidr6`/`ulid`/`fnv` tools, v20 `uuid7`/`crc16`/`endian` tools, v21 `b64u`/`varint`/`ipint` tools, v22 `adler`/`ieee64`/`mask6` tools, v23 `fletcher`/`ieee16`/`q16` tools, and v24 `crc8`/`gray`/`xxh32` tools plus Unicode whitespace split safety.
 //!
 //! - **Explicitly does NOT own**: Core crypto/encoding/CIDR tools (`core_tools.rs`) or launcher UI.
 
@@ -39,6 +40,7 @@ mod data_tools;
 mod dev_calc;
 mod dev_formats;
 mod encoding_tools;
+mod hash_bit_tools;
 mod math_bit_tools;
 mod math_crypto_tools;
 mod net_crypto_tools;
@@ -94,6 +96,8 @@ mod tests_v21;
 mod tests_v22;
 #[cfg(test)]
 mod tests_v23;
+#[cfg(test)]
+mod tests_v24;
 
 pub(super) use arch_vercmp::eval_arch_vercmp;
 pub(super) use binary_proto_tools::{eval_crc16, eval_endian, eval_uuid7, eval_uuid7_new};
@@ -107,6 +111,7 @@ pub(super) use data_tools::{eval_bits, eval_hex, eval_ip};
 pub(super) use dev_calc::{eval_base, eval_freq, eval_netmask, eval_period, eval_ppi};
 pub(super) use dev_formats::{eval_glob, eval_ieee, eval_slug};
 pub(super) use encoding_tools::{eval_b32, eval_json, eval_roman};
+pub(super) use hash_bit_tools::{eval_crc8, eval_gray, eval_xxh32};
 pub(super) use math_bit_tools::{eval_entropy, eval_gcd, eval_prime};
 pub(super) use math_crypto_tools::{eval_b58, eval_comb, eval_uuid5};
 pub(super) use net_crypto_tools::{eval_html, eval_jwt, eval_mac};

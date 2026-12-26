@@ -1,13 +1,31 @@
 //! Unit tests for `configs_audit::backup_reset::portable_bundle`.
+//!
+//! - **Owns**: Display-free, deterministic edge-case tests covering Bidi/control/whitespace
+//!   sanitization, scalar-safe truncation caps, category badges, preview summaries (byte unit
+//!   boundaries and KDL notice flag), localized error formatters, `WeakBundleWidgets` torn-down
+//!   safety, and `BundleState` sharing semantics.
+//! - **Does NOT own**: Live GTK file-dialog tests or archive filesystem I/O (covered in
+//!   `niridesk-sys`).
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use niridesk_design::validate_single_language_copy;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::PortableFileCategory;
 
 use super::copy_and_sanitize::{
-    format_bundle_category_badge, format_bundle_export_error, format_bundle_import_error,
-    format_bundle_preview_error, sanitize_bundle_display_text,
+    BUNDLE_ERROR_MAX_CHARS, BUNDLE_PATH_MAX_CHARS, format_bundle_category_badge,
+    format_bundle_export_error, format_bundle_import_error, format_bundle_preview_error,
+    format_bundle_preview_summary, sanitize_bundle_display_text,
 };
+use super::widgets_and_export::{BundleState, WeakBundleWidgets};
+
+const ALL_17_BIDI_CHARS: [char; 17] = [
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
+    '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    '\u{FEFF}',
+];
 
 #[test]
 fn sanitize_bundle_display_text_strips_bidi_controls_and_trims_before_ellipsis() {
@@ -15,10 +33,7 @@ fn sanitize_bundle_display_text_strips_bidi_controls_and_trims_before_ellipsis()
     let clean = sanitize_bundle_display_text(dirty, 160);
     assert_eq!(clean, "niri/config file.kdl");
     assert!(!clean.chars().any(char::is_control));
-    for forbidden in [
-        '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2066}', '\u{2067}',
-        '\u{2068}', '\u{2069}', '\u{200E}', '\u{200F}', '\u{061C}',
-    ] {
+    for forbidden in ALL_17_BIDI_CHARS {
         assert!(!clean.contains(forbidden));
     }
 
@@ -29,7 +44,167 @@ fn sanitize_bundle_display_text_strips_bidi_controls_and_trims_before_ellipsis()
     assert_eq!(sanitize_bundle_display_text("hello", 0), "");
     assert_eq!(sanitize_bundle_display_text("hello", 1), "…");
     // Bare \r, \n, \t must collapse to ' ' so adjacent words never glue together.
-    assert_eq!(sanitize_bundle_display_text("line1\nline2\tcol\rend", 160), "line1 line2 col end");
+    assert_eq!(
+        sanitize_bundle_display_text("line1\nline2\tcol\rend", 160),
+        "line1 line2 col end"
+    );
+}
+
+#[test]
+fn sanitize_bundle_display_text_strips_all_17_bidi_and_c0_c1_controls() {
+    for ch in ALL_17_BIDI_CHARS {
+        let wrapped = format!("niri/{ch}config.kdl");
+        assert_eq!(
+            sanitize_bundle_display_text(&wrapped, BUNDLE_PATH_MAX_CHARS),
+            "niri/config.kdl",
+            "failed to strip {ch:?}"
+        );
+        assert_eq!(
+            sanitize_bundle_display_text(&ch.to_string(), BUNDLE_PATH_MAX_CHARS),
+            "",
+            "standalone {ch:?} should collapse to empty"
+        );
+    }
+
+    // VT, FF, NEL, NBSP, and ideographic space must separate tokens before control filtering.
+    assert_eq!(
+        sanitize_bundle_display_text("a\u{000B}b\u{000C}c\u{0085}d\u{00A0}e\u{3000}f", 64),
+        "a b c d e f"
+    );
+    // Non-whitespace C0/C1 controls (NUL, BEL, ESC, DEL, PAD, APC) are stripped cleanly.
+    assert_eq!(
+        sanitize_bundle_display_text("ok\x00\x07\x1b\x7f\u{0080}\u{009F}end", 64),
+        "okend"
+    );
+    // Empty, whitespace-only, and invisible-only inputs collapse to "".
+    assert_eq!(sanitize_bundle_display_text("", 64), "");
+    assert_eq!(
+        sanitize_bundle_display_text(" \r\n\t\u{00A0}\u{3000}\u{202E}\u{2066}\u{FEFF}\x07 ", 64),
+        ""
+    );
+}
+
+#[test]
+fn sanitize_bundle_display_text_enforces_path_and_error_caps_on_multibyte_utf8() {
+    // Single-char edge cases: exact fit vs truncation vs trailing space stripped.
+    assert_eq!(sanitize_bundle_display_text("a", 1), "a");
+    assert_eq!(sanitize_bundle_display_text("a\u{200B} ", 1), "a");
+    assert_eq!(sanitize_bundle_display_text("ab", 1), "…");
+    assert_eq!(sanitize_bundle_display_text("📦é中", 3), "📦é中");
+    assert_eq!(sanitize_bundle_display_text("📦é中!", 3), "📦é…");
+
+    for cap in [BUNDLE_PATH_MAX_CHARS, BUNDLE_ERROR_MAX_CHARS] {
+        let exact = "x".repeat(cap);
+        assert_eq!(sanitize_bundle_display_text(&exact, cap), exact);
+
+        let over_cjk = "配置".repeat(cap);
+        let cut = sanitize_bundle_display_text(&over_cjk, cap);
+        assert_eq!(cut.chars().count(), cap);
+        assert!(cut.ends_with('…'));
+
+        // Space right before the cut word must be dropped so output never ends with " …".
+        let spaced = format!("{} tail words", "p".repeat(cap - 2));
+        let cut_spaced = sanitize_bundle_display_text(&spaced, cap);
+        assert_eq!(cut_spaced, format!("{}…", "p".repeat(cap - 2)));
+        assert!(!cut_spaced.ends_with(" …"));
+    }
+}
+
+#[test]
+fn sanitize_bundle_display_text_flattens_spoofed_archive_paths() {
+    let spoofed = "../../etc/\u{202E}ldk.gif\n\x1b[31mshadow\x00\u{2066}real.kdl\u{2069}";
+    let clean = sanitize_bundle_display_text(spoofed, BUNDLE_PATH_MAX_CHARS);
+    assert_eq!(clean, "../../etc/ldk.gif [31mshadowreal.kdl");
+    assert!(!clean.chars().any(char::is_control));
+    assert!(!clean.contains('\u{202E}'));
+    assert!(!clean.contains('\u{2066}'));
+    assert!(!clean.contains('\u{2069}'));
+}
+
+#[test]
+fn format_bundle_category_badge_covers_all_variants_and_locales() {
+    let cases = [
+        (
+            Some(PortableFileCategory::NiriConfig),
+            "Niri 配置",
+            "Niri KDL",
+        ),
+        (
+            Some(PortableFileCategory::DesktopConfig),
+            "桌面偏好",
+            "Desktop Config",
+        ),
+        (
+            Some(PortableFileCategory::NiriDeskState),
+            "系统状态",
+            "Studio State",
+        ),
+        (None, "清单文件", "Manifest"),
+    ];
+    for (cat, zh_expected, en_expected) in cases {
+        let zh = format_bundle_category_badge(cat, UiLocale::ZhCn);
+        let en = format_bundle_category_badge(cat, UiLocale::EnUs);
+        assert_eq!(zh, zh_expected);
+        assert_eq!(en, en_expected);
+        validate_single_language_copy(UiLocale::ZhCn, zh).unwrap();
+        validate_single_language_copy(UiLocale::EnUs, en).unwrap();
+    }
+}
+
+#[test]
+fn format_bundle_preview_summary_covers_kdl_flag_counts_and_byte_units() {
+    let byte_cases = [
+        (0_u64, "0B"),
+        (1_023, "1023B"),
+        (1_024, "1KiB"),
+        (1_024 * 1_024, "1.0MiB"),
+        (5 * 1_024 * 1_024 / 2, "2.5MiB"),
+        (1_024 * 1_024 * 1_024, "1.00GiB"),
+        (1_024_u64.pow(4), "1.00TiB"),
+    ];
+
+    for loc in UiLocale::ALL {
+        for count in [0_usize, 1, 12, 9_999] {
+            for (bytes, expected_unit) in byte_cases {
+                for has_kdl in [false, true] {
+                    let msg = format_bundle_preview_summary(count, bytes, has_kdl, loc);
+                    validate_single_language_copy(loc, &msg).unwrap();
+                    assert!(msg.contains(&count.to_string()), "missing count in {msg:?}");
+                    assert!(
+                        msg.contains(expected_unit),
+                        "expected {expected_unit} in {msg:?}"
+                    );
+                    let mentions_kdl = msg.contains("KDL");
+                    assert_eq!(mentions_kdl, has_kdl, "has_kdl mismatch in {msg:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn format_bundle_preview_summary_handles_rounding_boundaries_and_u64_max() {
+    // Documents format_bytes_compact rounding behavior just below 1 MiB (1023.999... -> "1024KiB").
+    let below_mib = format_bundle_preview_summary(3, 1_024 * 1_024 - 1, false, UiLocale::EnUs);
+    assert!(below_mib.contains("1024KiB"), "got {below_mib:?}");
+    validate_single_language_copy(UiLocale::EnUs, &below_mib).unwrap();
+
+    // Exact MiB switches cleanly to MiB units; u64::MAX never panics or wraps.
+    let at_mib = format_bundle_preview_summary(3, 1_024 * 1_024, true, UiLocale::EnUs);
+    assert!(at_mib.contains("1.0MiB"), "got {at_mib:?}");
+
+    for loc in UiLocale::ALL {
+        for boundary in [
+            1_024_u64.pow(2) - 1,
+            1_024_u64.pow(3) - 1,
+            1_024_u64.pow(4) - 1,
+            u64::MAX,
+        ] {
+            let msg = format_bundle_preview_summary(1, boundary, false, loc);
+            validate_single_language_copy(loc, &msg).unwrap();
+            assert!(!msg.is_empty());
+        }
+    }
 }
 
 #[test]
@@ -61,4 +236,134 @@ fn bundle_error_and_category_formatters_preserve_single_language_purity() {
             }
         }
     }
+}
+
+#[test]
+fn bundle_error_formatters_distinguish_prefixes_and_handle_empty_and_invisible_inputs() {
+    let invisible_only = " \r\n\t\x07\x1b\u{202E}\u{2066}\u{FEFF} ";
+    for loc in UiLocale::ALL {
+        let exp_empty = format_bundle_export_error("", loc);
+        let prev_empty = format_bundle_preview_error("", loc);
+        let imp_empty = format_bundle_import_error("", loc);
+
+        // Distinct prefixes for export, preview, and import.
+        assert_ne!(exp_empty, prev_empty);
+        assert_ne!(exp_empty, imp_empty);
+        assert_ne!(prev_empty, imp_empty);
+
+        for (empty, invis) in [
+            (
+                &exp_empty,
+                format_bundle_export_error(invisible_only, loc),
+            ),
+            (
+                &prev_empty,
+                format_bundle_preview_error(invisible_only, loc),
+            ),
+            (
+                &imp_empty,
+                format_bundle_import_error(invisible_only, loc),
+            ),
+        ] {
+            validate_single_language_copy(loc, empty).unwrap();
+            assert_eq!(empty, &invis);
+            assert!(!invis.chars().any(char::is_control));
+            for forbidden in ALL_17_BIDI_CHARS {
+                assert!(!invis.contains(forbidden));
+            }
+        }
+    }
+}
+
+#[test]
+fn bundle_error_formatters_bound_overlong_and_space_boundary_errors() {
+    let long_err = format!("{} trailing-detail", "e".repeat(BUNDLE_ERROR_MAX_CHARS + 50));
+    let space_boundary = format!("{} word", "w".repeat(BUNDLE_ERROR_MAX_CHARS - 2));
+    let exact_cap = "z".repeat(BUNDLE_ERROR_MAX_CHARS);
+    let over_cjk = "错".repeat(BUNDLE_ERROR_MAX_CHARS + 20);
+
+    for loc in UiLocale::ALL {
+        let prefixes = [
+            format_bundle_export_error("", loc),
+            format_bundle_preview_error("", loc),
+            format_bundle_import_error("", loc),
+        ];
+        let formatters: [fn(&str, UiLocale) -> String; 3] = [
+            format_bundle_export_error,
+            format_bundle_preview_error,
+            format_bundle_import_error,
+        ];
+
+        for (prefix, fmt) in prefixes.iter().zip(formatters.iter()) {
+            let cut = fmt(&long_err, loc);
+            let body = cut.strip_prefix(prefix.as_str()).unwrap();
+            assert_eq!(body.chars().count(), BUNDLE_ERROR_MAX_CHARS);
+            assert!(body.ends_with('…'));
+            assert!(!body.ends_with(" …"));
+
+            let spaced = fmt(&space_boundary, loc);
+            let spaced_body = spaced.strip_prefix(prefix.as_str()).unwrap();
+            assert_eq!(
+                spaced_body,
+                format!("{}…", "w".repeat(BUNDLE_ERROR_MAX_CHARS - 2))
+            );
+
+            let exact = fmt(&exact_cap, loc);
+            let exact_body = exact.strip_prefix(prefix.as_str()).unwrap();
+            assert_eq!(exact_body, exact_cap);
+            assert!(!exact_body.contains('…'));
+
+            let cjk_cut = fmt(&over_cjk, loc);
+            let cjk_body = cjk_cut.strip_prefix(prefix.as_str()).unwrap();
+            assert_eq!(cjk_body.chars().count(), BUNDLE_ERROR_MAX_CHARS);
+            assert!(cjk_body.ends_with('…'));
+            if loc.is_zh() {
+                validate_single_language_copy(loc, &cjk_cut).unwrap();
+            } else {
+                validate_single_language_copy(loc, &cut).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn weak_bundle_widgets_dropped_handles_are_safe_noops() {
+    let empty = WeakBundleWidgets {
+        btn_export: glib::WeakRef::new(),
+        btn_preview: glib::WeakRef::new(),
+        btn_import: glib::WeakRef::new(),
+        status_lbl: glib::WeakRef::new(),
+        preview_panel: glib::WeakRef::new(),
+        prev_path_lbl: glib::WeakRef::new(),
+        prev_count_badge: glib::WeakRef::new(),
+        prev_list_box: glib::WeakRef::new(),
+    };
+    let cloned = empty.clone();
+
+    for busy in [false, true] {
+        for has_preview in [false, true] {
+            for read_only in [false, true] {
+                cloned.sync_buttons(busy, has_preview, read_only);
+            }
+        }
+    }
+    empty.set_status("ok", false);
+    empty.set_status("error\n\u{202E}", true);
+    empty.set_status("", false);
+}
+
+#[test]
+fn bundle_state_clone_shares_busy_and_preview_cells() {
+    let state = BundleState {
+        busy: Rc::new(Cell::new(false)),
+        preview: Rc::new(RefCell::new(None)),
+    };
+    let alias = state.clone();
+    assert!(!alias.busy.get());
+    assert!(alias.preview.borrow().is_none());
+
+    state.busy.set(true);
+    assert!(alias.busy.get());
+    alias.busy.set(false);
+    assert!(!state.busy.get());
 }

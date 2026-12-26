@@ -3,8 +3,10 @@
 //! ## Coverage
 //! - Bounded FIFO eviction, `sync_tag` reuse/eviction/compaction, `replaces_id` collision
 //!   avoidance, zero-capacity clamping, and idempotent closes in `notif_relay.rs`.
-//! - Control-first stripping (all 17 Bidi/invisible format chars and 65 C0/DEL/C1 controls),
-//!   Unicode whitespace collapsing, trailing-space trimming, and scalar capping in `net_bt_media.rs`.
+//! - Whitespace-first collapsing (`\r`, `\n`, `\t`, and non-control Unicode whitespace before
+//!   `is_control()`), stripping of all 17 Bidi/invisible format chars and remaining C0/DEL/C1
+//!   controls (including `\x0B`, `\x0C`, `\u{0085}`, `\0`), edge trimming, and scalar capping
+//!   without ellipsis in `net_bt_media.rs`.
 
 use super::net_bt_media::sanitize_osd_text;
 use super::notif_relay::{
@@ -43,10 +45,12 @@ fn notification_id_tracker_uses_fifo_eviction_and_cleans_sync_tags_on_close() {
 #[test]
 fn sanitize_osd_text_strips_bidi_controls_and_caps_length() {
     let dirty = "  Track\u{202E}\u{0000}\n\tTitle\u{2066}   Live\u{061C}  ";
-    assert_eq!(sanitize_osd_text(dirty, 96), "TrackTitle Live");
+    assert_eq!(sanitize_osd_text(dirty, 96), "Track Title Live");
 
     let long: String = "x".repeat(120);
-    assert_eq!(sanitize_osd_text(&long, 96).chars().count(), 96);
+    let capped = sanitize_osd_text(&long, 96);
+    assert_eq!(capped.chars().count(), 96);
+    assert!(!capped.contains('…'));
 }
 
 #[test]
@@ -248,8 +252,8 @@ fn sanitize_osd_text_strips_all_17_bidi_and_c0_c1_controls() {
         assert_eq!(sanitize_osd_text(&alone, 16), "", "alone {ch:?}");
     }
 
-    // `sanitize_osd_text` drops `is_control()` before checking `is_whitespace()`,
-    // so C0/DEL/C1 controls (including `\t`, `\n`, `\r`, and NEL) never insert spaces.
+    // `\r`, `\n`, `\t`, and non-control Unicode whitespace collapse to `' '` before `is_control()`,
+    // while remaining C0/DEL/C1 controls (including `\x0B`, `\x0C`, `\u{0085}`, and `\0`) are stripped.
     let controls = ('\u{0000}'..='\u{001F}')
         .chain(std::iter::once('\u{007F}'))
         .chain('\u{0080}'..='\u{009F}');
@@ -257,10 +261,18 @@ fn sanitize_osd_text_strips_all_17_bidi_and_c0_c1_controls() {
     for ch in controls {
         seen += 1;
         let sample = format!("a{ch}b");
-        assert_eq!(sanitize_osd_text(&sample, 16), "ab", "control {ch:?}");
+        let expected = if matches!(ch, '\r' | '\n' | '\t') {
+            "a b"
+        } else {
+            "ab"
+        };
+        assert_eq!(sanitize_osd_text(&sample, 16), expected, "control {ch:?}");
     }
     assert_eq!(seen, 65);
 
+    assert_eq!(sanitize_osd_text("a\x0Bb\x0Cc\u{0085}d\0e", 32), "abcde");
+    assert_eq!(sanitize_osd_text("\t\n\ra\r\n\tb\tc\r\u{00A0}d\n", 32), "a b c d");
+    assert_eq!(sanitize_osd_text("a\u{202E}\n\t\x00b", 32), "a b");
     assert_eq!(
         sanitize_osd_text("\u{00A0}a\u{2003}b\u{2028}c\u{2029}d\u{3000}", 32),
         "a b c d"
@@ -275,7 +287,11 @@ fn sanitize_osd_text_caps_unicode_scalars_and_trims_trailing_space() {
     assert_eq!(sanitize_osd_text("🦀", 1), "🦀");
     assert_eq!(sanitize_osd_text("\u{202E}\x00🦀", 1), "🦀");
 
-    // Trailing collapsed space inserted before `max_chars` is popped cleanly on return.
+    // Multi-byte UTF-8 and pending collapsed space boundary behavior (no ellipsis).
+    assert_eq!(sanitize_osd_text("🦀é 你好", 4), "🦀é 你");
+    assert_eq!(sanitize_osd_text("🦀é 你好", 3), "🦀é");
+    assert_eq!(sanitize_osd_text("a\r\nb", 2), "a");
+    assert_eq!(sanitize_osd_text("a\r\nb", 3), "a b");
     assert_eq!(sanitize_osd_text("ab cd", 3), "ab");
     assert_eq!(sanitize_osd_text("ab cd", 4), "ab c");
     assert_eq!(sanitize_osd_text("a ", 1), "a");

@@ -27,8 +27,9 @@ pub(super) fn is_studio_app_id(app_id: Option<&str>) -> bool {
 }
 
 pub(super) fn resolve_polkit_cancel_cookie(requested: String, active: Option<String>) -> String {
-    if !requested.is_empty() {
-        requested
+    let trimmed = requested.trim();
+    if !trimmed.is_empty() {
+        trimmed.to_string()
     } else {
         active.unwrap_or_default()
     }

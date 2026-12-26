@@ -134,20 +134,71 @@ fn thp_mode_label_and_badge_copy_cover_valid_invalid_and_bidi_tokens() {
 }
 
 #[test]
-fn format_thp_confirm_body_covers_unknown_and_bidi_modes_per_locale() {
-    for bad in ["", "   ", "bogus", "madvise\u{202E}", "always\n\x07"] {
-        let zh = format_thp_confirm_body(bad, UiLocale::ZhCn);
-        assert!(zh.contains(THP_TMPFILES_PATH));
-        assert!(zh.contains("“未知”"));
-        assert!(!zh.contains('\u{202E}'));
-        assert!(!zh.contains('\n'));
-        assert!(!zh.contains('\x07'));
-        assert_single_language(UiLocale::ZhCn, &zh);
+fn format_thp_confirm_body_covers_known_unknown_and_bidi_modes_per_locale() {
+    let expected_zh = |label: &str| {
+        format!(
+            "将向 {THP_TMPFILES_PATH} 写入透明大页“{label}”策略并立即刷新生效，系统会先自动备份原有配置。是否继续？"
+        )
+    };
+    let expected_en = |label: &str| {
+        format!(
+            "Write THP mode \"{label}\" to {THP_TMPFILES_PATH} and apply Transparent Huge Pages policy immediately via Polkit? A backup will be saved first."
+        )
+    };
 
-        // `EnUs` currently interpolates `mode` verbatim rather than via `thp_mode_label`.
-        let en = format_thp_confirm_body(bad, UiLocale::EnUs);
-        assert!(en.contains(THP_TMPFILES_PATH));
-        assert!(en.contains(&format!("THP mode \"{bad}\"")));
+    for (mode, zh_lbl, en_lbl) in [
+        ("madvise", "按需推荐", "madvise"),
+        ("always", "全局常开", "always"),
+        ("never", "已关闭", "never"),
+    ] {
+        let zh = format_thp_confirm_body(mode, UiLocale::ZhCn);
+        let en = format_thp_confirm_body(mode, UiLocale::EnUs);
+        assert_eq!(zh, expected_zh(zh_lbl));
+        assert_eq!(en, expected_en(en_lbl));
+        assert_single_language(UiLocale::ZhCn, &zh);
+        assert_single_language(UiLocale::EnUs, &en);
+    }
+
+    let safe_zh = expected_zh("未知");
+    let safe_en = expected_en("unknown");
+    assert_single_language(UiLocale::ZhCn, &safe_zh);
+    assert_single_language(UiLocale::EnUs, &safe_en);
+
+    let untrusted = [
+        "",
+        "   ",
+        "bogus",
+        "Madvise",
+        "ALWAYS",
+        " madvise ",
+        "defer+madvise",
+        "madvise\u{202E}",
+        "always\n\x07",
+        "never\r\nFAKE_LINE",
+        "madvise\" --evil\n\x1b[31mINJECTED",
+        "never\0null-tail",
+        "自定义中文注入",
+        "raw-english-payload",
+    ];
+    for bad in untrusted {
+        assert_eq!(format_thp_confirm_body(bad, UiLocale::ZhCn), safe_zh);
+        assert_eq!(format_thp_confirm_body(bad, UiLocale::EnUs), safe_en);
+    }
+
+    for ch in ALL_17_BIDI {
+        for spoofed in [
+            format!("{ch}madvise"),
+            format!("mad{ch}vise"),
+            format!("always{ch}"),
+            format!("never{ch}INJECT"),
+        ] {
+            let zh = format_thp_confirm_body(&spoofed, UiLocale::ZhCn);
+            let en = format_thp_confirm_body(&spoofed, UiLocale::EnUs);
+            assert_eq!(zh, safe_zh);
+            assert_eq!(en, safe_en);
+            assert!(!zh.contains(ch));
+            assert!(!en.contains(ch));
+        }
     }
 }
 

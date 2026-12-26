@@ -27,7 +27,9 @@
 //!       LEB128/ZigZag varint (`varint`), IPv4 <-> `u32` integer (`ipint`), and RFC 1950
 //!       Adler-32/DJB2/SDBM checksums (`adler`), IEEE-754 binary64 inspector (`ieee64`),
 //!       IPv6 prefix mask/hostmask calculator (`mask6`), Fletcher-16/32 & BSD-16 checksums
-//!       (`fletcher`), IEEE-754 binary16 inspector (`ieee16`), & signed Q16.16 fixed-point (`q16`).
+//!       (`fletcher`), IEEE-754 binary16 inspector (`ieee16`), & signed Q16.16 fixed-point (`q16`),
+//!       simultaneous CRC-8 digests (`crc8`), reflected binary Gray code (`gray`), & canonical
+//!       xxHash32 + Murmur3-x86-32 digests (`xxh32`).
 //! - **Explicitly does NOT own**: Math/unit/timestamp evaluation (`omniray_eval/`), CSS color
 //!   parsing (`omniray_colors.rs`), or GTK4 launcher rendering (`niridesk-shell`).
 //! - **Safety & anti-hijack invariants**:
@@ -42,7 +44,8 @@
 //!     `"b32"`, `"json"`, `"roman"`, `"gcd"`, `"prime"`, `"entropy"`, `"lev"`, `"morse"`, `"url"`,
 //!     `"contrast"`, `"subnet"`, `"puny"`, `"uuid5"`, `"b58"`, `"comb"`, `"ip6"`, `"b85"`, `"ham"`,
 //!     `"cidr6"`, `"ulid"`, `"fnv"`, `"crc16"`, `"endian"`, `"b64u"`, `"varint"`, `"ipint"`,
-//!     `"adler"`, `"ieee64"`, `"mask6"`, `"fletcher"`, `"ieee16"`, `"q16"`)
+//!     `"adler"`, `"ieee64"`, `"mask6"`, `"fletcher"`, `"ieee16"`, `"q16"`, `"crc8"`, `"gray"`,
+//!     `"xxh32"`)
 //!     never hijack desktop app search.
 //!   - Bounded input sizes (`MAX_DEV_INPUT_BYTES = 4096`) and strict non-panicking parsing.
 
@@ -149,6 +152,9 @@ pub fn try_eval_dev_tool(trimmed: &str) -> Option<OmniEvalResult> {
             "fletcher" => return sysadmin_tools::eval_fletcher(arg),
             "ieee16" => return sysadmin_tools::eval_ieee16(arg.trim()),
             "q16" => return sysadmin_tools::eval_q16(arg.trim()),
+            "crc8" => return sysadmin_tools::eval_crc8(arg),
+            "gray" => return sysadmin_tools::eval_gray(arg.trim()),
+            "xxh32" => return sysadmin_tools::eval_xxh32(arg),
             _ => {}
         }
     }

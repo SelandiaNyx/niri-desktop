@@ -47,10 +47,12 @@ impl Drop for TempDir {
 #[test]
 fn sanitize_notification_text_strips_bidi_controls_and_caps_action_labels() {
     let dirty = "  Alert\u{202E}\u{0000}\n\tPopup\u{2066}   OK\u{061C}  ";
-    assert_eq!(sanitize_notification_text(dirty, 32), "AlertPopup OK");
+    assert_eq!(sanitize_notification_text(dirty, 32), "Alert Popup OK");
 
     let long_label: String = "X".repeat(120);
-    assert_eq!(sanitize_notification_text(&long_label, 32).chars().count(), 32);
+    let capped = sanitize_notification_text(&long_label, 32);
+    assert_eq!(capped.chars().count(), 32);
+    assert!(!capped.contains('…'));
 }
 
 #[test]
@@ -90,10 +92,9 @@ fn sanitize_notification_text_strips_all_17_canonical_bidi_and_invisible_format_
 }
 
 #[test]
-fn sanitize_notification_text_strips_all_c0_del_c1_controls_before_whitespace_check() {
-    // Unlike `niridesk_sys::text_sanitize::sanitize_single_line`, `sanitize_notification_text`
-    // drops `char::is_control()` before checking `char::is_whitespace()`, so `\n`/`\r`/`\t`/VT/FF/NEL
-    // are removed cleanly without injecting spaces.
+fn sanitize_notification_text_collapses_crlf_tab_and_unicode_ws_and_strips_other_controls() {
+    // `\r`, `\n`, `\t`, and non-control Unicode whitespace collapse to `' '` before `is_control()`,
+    // while remaining C0/DEL/C1 controls (including `\x0B`, `\x0C`, `\u{0085}`, and `\0`) are stripped.
     let controls = ('\u{0000}'..='\u{001F}')
         .chain(std::iter::once('\u{007F}'))
         .chain('\u{0080}'..='\u{009F}');
@@ -101,9 +102,25 @@ fn sanitize_notification_text_strips_all_c0_del_c1_controls_before_whitespace_ch
     for ch in controls {
         count += 1;
         let wrapped = format!("a{ch}b");
-        assert_eq!(sanitize_notification_text(&wrapped, 16), "ab", "ctrl {ch:?}");
+        let expected = if matches!(ch, '\r' | '\n' | '\t') {
+            "a b"
+        } else {
+            "ab"
+        };
+        assert_eq!(
+            sanitize_notification_text(&wrapped, 16),
+            expected,
+            "ctrl {ch:?}"
+        );
     }
     assert_eq!(count, 65);
+
+    assert_eq!(sanitize_notification_text("a\x0Bb\x0Cc\u{0085}d\0e", 32), "abcde");
+    assert_eq!(
+        sanitize_notification_text("\t\n\ra\r\n\tb\tc\r\u{00A0}d\n", 32),
+        "a b c d"
+    );
+    assert_eq!(sanitize_notification_text("a\u{202E}\n\t\x00b", 32), "a b");
 
     // Non-control Unicode whitespace still collapses to a single ASCII space and trims edges.
     assert_eq!(
@@ -129,10 +146,15 @@ fn sanitize_notification_text_respects_unicode_scalar_caps_without_ellipsis() {
     assert_eq!(sanitize_notification_text("🦀", 1), "🦀");
     assert_eq!(sanitize_notification_text("🦀a", 1), "🦀");
 
-    // Trailing collapsed space that lands on the cap boundary is popped cleanly.
+    // Pending collapsed space that lands on the cap boundary is suppressed cleanly.
     assert_eq!(sanitize_notification_text("a   b", 2), "a");
+    assert_eq!(sanitize_notification_text("a\r\nb", 2), "a");
+    assert_eq!(sanitize_notification_text("a\r\nb", 3), "a b");
+    assert_eq!(sanitize_notification_text("🦀é 你好", 4), "🦀é 你");
+    assert_eq!(sanitize_notification_text("🦀é 你好", 3), "🦀é");
     assert_eq!(sanitize_notification_text("a\u{200B} ", 2), "a");
     assert_eq!(sanitize_notification_text("a b", 3), "a b");
+    assert_eq!(sanitize_notification_text("a b", usize::MAX), "a b");
 
     // Card field caps used in `group_header.rs` and `notif_card.rs`: 32, 48, 120, 160.
     for cap in [32_usize, 48, 120, 160] {
@@ -289,11 +311,8 @@ fn icon_absolute_file_and_bounded_read_handle_symlinks_and_size_cap() {
         is_safe_absolute_icon_file(link_png.to_str().expect("utf8 path")),
         Some(link_png.as_path())
     );
-    // Extension is checked on the link path itself (target extension is not re-checked).
-    assert_eq!(
-        is_safe_absolute_icon_file(masked_png.to_str().expect("utf8 path")),
-        Some(masked_png.as_path())
-    );
+    // Symlinks whose resolved target does not carry a recognized image extension are rejected.
+    assert!(is_safe_absolute_icon_file(masked_png.to_str().expect("utf8 path")).is_none());
 
     // Bounded reader matches `resolve_group_app_icon` (`reject_symlink = false`) and also enforces
     // strict symlink rejection when callers pass `reject_symlink = true`.

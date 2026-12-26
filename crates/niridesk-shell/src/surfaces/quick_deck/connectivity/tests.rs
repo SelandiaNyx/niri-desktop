@@ -1,66 +1,388 @@
-//! Pure-Rust unit tests for `quick_deck::connectivity` sanitization and formatters.
+//! Pure-Rust unit tests for `quick_deck::connectivity` sanitization, formatting, and signatures.
 
+use niridesk_design::validate_single_language_copy;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{BluetoothDeviceInfo, NetworkStatus};
+use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
+use niridesk_sys::{
+    BluetoothDeviceInfo, NetworkStatus, WirelessBatteryDevice, WirelessBatterySource,
+    WirelessChargingState, WirelessDeviceKind,
+};
 
 use super::drawers::{
     format_bluetooth_device_row, format_bluetooth_tile_subtitle, format_wifi_tile_subtitle,
     sanitize_device_display_name,
 };
+use super::wireless_batteries::compute_wireless_batteries_signature;
+
+const ALL_17_BIDI: [char; 17] = [
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
+    '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    '\u{FEFF}',
+];
+
+fn sample_net_status(
+    wifi_enabled: bool,
+    connected: bool,
+    active_ssid: Option<&str>,
+) -> NetworkStatus {
+    NetworkStatus {
+        nm_state: if connected { 70 } else { 20 },
+        connected,
+        connectivity: if connected { 4 } else { 1 },
+        primary_connection_type: if active_ssid.is_some() {
+            "802-11-wireless"
+        } else if connected {
+            "802-3-ethernet"
+        } else {
+            ""
+        }
+        .to_string(),
+        wifi_enabled,
+        wifi_hardware_enabled: true,
+        active_ssid: active_ssid.map(str::to_string),
+        vpn_active: false,
+        active_vpn_names: Vec::new(),
+    }
+}
+
+fn sample_bt_device(name: &str, connected: bool, battery_percent: Option<u8>) -> BluetoothDeviceInfo {
+    BluetoothDeviceInfo {
+        object_path: "/org/bluez/hci0/dev_01".to_string(),
+        address: "AA:BB:CC:DD:EE:FF".to_string(),
+        name: name.to_string(),
+        icon: "input-mouse".to_string(),
+        paired: true,
+        trusted: true,
+        connected,
+        battery_percent,
+    }
+}
+
+fn sample_wireless_device(id: &str) -> WirelessBatteryDevice {
+    WirelessBatteryDevice {
+        id: id.to_string(),
+        name: "Wireless Mouse".to_string(),
+        kind: WirelessDeviceKind::Mouse,
+        source: WirelessBatterySource::RazerHidraw,
+        percent: Some(75),
+        charging_state: WirelessChargingState::Discharging,
+        needs_udev_permission: false,
+        dev_path: Some("/dev/hidraw0".to_string()),
+        vid_pid: Some("1532:00b2".to_string()),
+        mac_address: Some("11:22:33:44:55:66".to_string()),
+    }
+}
 
 #[test]
-fn sanitize_device_display_name_strips_bidi_and_controls() {
+fn sanitize_device_display_name_strips_all_17_bidi_controls_and_collapses_whitespace() {
+    for ch in ALL_17_BIDI {
+        assert!(is_bidi_or_invisible_format(ch));
+        assert_eq!(sanitize_device_display_name(&ch.to_string()), "");
+        assert_eq!(sanitize_device_display_name(&format!("A{ch}B")), "AB");
+    }
+
     assert_eq!(
         sanitize_device_display_name("  \u{202E}Corp\x07\t Wi-Fi \u{2066}5G\u{200F}\n "),
         "Corp Wi-Fi 5G"
     );
-    assert_eq!(sanitize_device_display_name("\u{202A}\x00\t"), "");
+    // Unlike `apply_live::sanitize_theme_err_token`, `sanitize_single_line` checks
+    // `is_whitespace()` before `is_control()`, so VT/FF/NEL separate tokens cleanly.
+    assert_eq!(sanitize_device_display_name("Lab\x0BWiFi"), "Lab WiFi");
+    assert_eq!(sanitize_device_display_name("Lab\x0CWiFi"), "Lab WiFi");
+    assert_eq!(sanitize_device_display_name("Lab\u{0085}WiFi"), "Lab WiFi");
+    assert_eq!(sanitize_device_display_name("A\u{00A0}\u{3000}\r\n\tB"), "A B");
+    assert_eq!(sanitize_device_display_name("\u{202A}\x00\x1B\x7F\u{009F}\t"), "");
     assert_eq!(sanitize_device_display_name("家里的路由器"), "家里的路由器");
+    assert_eq!(sanitize_device_display_name("Café 5G · 📶"), "Café 5G · 📶");
+    assert_eq!(sanitize_device_display_name("\x1B[31mAP\x1B[0m"), "[31mAP[0m");
+
+    // Device names use `usize::MAX`, so long SSIDs/names are not truncated.
+    let long_name = "X".repeat(200);
+    assert_eq!(sanitize_device_display_name(&long_name), long_name);
+    assert_eq!(sanitize_device_display_name(&sanitize_device_display_name("  \u{202E}A\t\tB\x07 ")), "A B");
 }
 
 #[test]
-fn connectivity_formatters_sanitize_untrusted_names_and_keep_locale_copy() {
-    let status = NetworkStatus {
-        nm_state: 70,
-        connected: true,
-        connectivity: 4,
-        primary_connection_type: "802-11-wireless".to_string(),
-        wifi_enabled: true,
-        wifi_hardware_enabled: true,
-        active_ssid: Some("\u{202E}Office\x1bNet".to_string()),
-        vpn_active: false,
-        active_vpn_names: Vec::new(),
-    };
+fn wifi_tile_subtitle_covers_states_sanitization_and_copy_purity() {
+    assert_eq!(format_wifi_tile_subtitle(None, UiLocale::ZhCn), "正在检测…");
+    assert_eq!(format_wifi_tile_subtitle(None, UiLocale::EnUs), "Detecting…");
+
+    // `wifi_enabled == false` always takes precedence over `connected` and `active_ssid`.
+    let off_with_stale_ssid = sample_net_status(false, true, Some("ShouldStayHidden"));
     assert_eq!(
-        format_wifi_tile_subtitle(Some(&status), UiLocale::ZhCn),
-        "OfficeNet"
+        format_wifi_tile_subtitle(Some(&off_with_stale_ssid), UiLocale::ZhCn),
+        "无线已关闭"
+    );
+    assert_eq!(
+        format_wifi_tile_subtitle(Some(&off_with_stale_ssid), UiLocale::EnUs),
+        "Wi-Fi Off"
     );
 
-    let blank_ssid = NetworkStatus {
-        active_ssid: Some("\u{202E}\x00".to_string()),
-        ..status
+    let off_hw = NetworkStatus {
+        wifi_hardware_enabled: false,
+        ..sample_net_status(false, false, None)
     };
+    assert_eq!(format_wifi_tile_subtitle(Some(&off_hw), UiLocale::ZhCn), "无线已关闭");
+    assert_eq!(format_wifi_tile_subtitle(Some(&off_hw), UiLocale::EnUs), "Wi-Fi Off");
+
+    // Valid SSID is sanitized and shown verbatim in both locales.
+    let active = sample_net_status(true, true, Some("  \u{202E}Office\x1b\r\nNet  "));
+    assert_eq!(format_wifi_tile_subtitle(Some(&active), UiLocale::ZhCn), "Office Net");
+    assert_eq!(format_wifi_tile_subtitle(Some(&active), UiLocale::EnUs), "Office Net");
+
+    let cjk = sample_net_status(true, true, Some("家里的路由器"));
+    assert_eq!(format_wifi_tile_subtitle(Some(&cjk), UiLocale::ZhCn), "家里的路由器");
+
+    // Non-empty SSID is displayed even before `connected` flips true (e.g. associating).
+    let associating = sample_net_status(true, false, Some("AssocSSID"));
     assert_eq!(
-        format_wifi_tile_subtitle(Some(&blank_ssid), UiLocale::EnUs),
-        "Wired Connected"
+        format_wifi_tile_subtitle(Some(&associating), UiLocale::EnUs),
+        "AssocSSID"
     );
 
-    let dev = BluetoothDeviceInfo {
-        object_path: "/org/bluez/hci0/dev_01".to_string(),
-        address: "AA:BB:CC:DD:EE:FF".to_string(),
-        name: "Mouse\u{202D}\x07Pro".to_string(),
-        icon: "input-mouse".to_string(),
-        paired: true,
-        trusted: true,
-        connected: true,
-        battery_percent: Some(150),
-    };
+    // Blank/control-only/empty SSID falls back to wired-connected or disconnected.
+    for fallback_ssid in [None, Some(""), Some("\u{202E}\x00\t  ")] {
+        let wired = sample_net_status(true, true, fallback_ssid);
+        assert_eq!(
+            format_wifi_tile_subtitle(Some(&wired), UiLocale::ZhCn),
+            "有线网络在线"
+        );
+        assert_eq!(
+            format_wifi_tile_subtitle(Some(&wired), UiLocale::EnUs),
+            "Wired Connected"
+        );
+
+        let disc = sample_net_status(true, false, fallback_ssid);
+        assert_eq!(format_wifi_tile_subtitle(Some(&disc), UiLocale::ZhCn), "未连接");
+        assert_eq!(format_wifi_tile_subtitle(Some(&disc), UiLocale::EnUs), "Disconnected");
+    }
+
+    // All localized chrome fallback strings obey single-language copy purity.
+    for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+        for status in [
+            None,
+            Some(sample_net_status(false, false, None)),
+            Some(sample_net_status(true, true, None)),
+            Some(sample_net_status(true, false, None)),
+        ] {
+            let text = format_wifi_tile_subtitle(status.as_ref(), loc);
+            assert_eq!(validate_single_language_copy(loc, &text), Ok(()), "bad copy: {text:?}");
+        }
+    }
+}
+
+#[test]
+fn bluetooth_tile_subtitle_covers_power_selection_clamping_and_copy_purity() {
+    assert_eq!(format_bluetooth_tile_subtitle(false, &[], UiLocale::ZhCn), "已关闭");
+    assert_eq!(format_bluetooth_tile_subtitle(false, &[], UiLocale::EnUs), "Off");
     assert_eq!(
-        format_bluetooth_tile_subtitle(true, std::slice::from_ref(&dev), UiLocale::EnUs),
+        format_bluetooth_tile_subtitle(true, &[], UiLocale::ZhCn),
+        "已开启 · 未连接"
+    );
+    assert_eq!(
+        format_bluetooth_tile_subtitle(true, &[], UiLocale::EnUs),
+        "On · Idle"
+    );
+
+    let idle_only = [sample_bt_device("Keyboard", false, Some(90))];
+    assert_eq!(
+        format_bluetooth_tile_subtitle(true, &idle_only, UiLocale::EnUs),
+        "On · Idle"
+    );
+    assert_eq!(
+        format_bluetooth_tile_subtitle(false, &idle_only, UiLocale::ZhCn),
+        "已关闭"
+    );
+
+    // Selects the first connected device in slice order, skipping disconnected ones.
+    let mixed = [
+        sample_bt_device("IgnoredOff", false, Some(10)),
+        sample_bt_device("Mouse\u{202D}\x07Pro", true, Some(150)),
+        sample_bt_device("SecondOn", true, Some(50)),
+    ];
+    assert_eq!(
+        format_bluetooth_tile_subtitle(true, &mixed, UiLocale::EnUs),
         "MousePro · 100%"
     );
     assert_eq!(
-        format_bluetooth_device_row(&dev, UiLocale::ZhCn),
+        format_bluetooth_tile_subtitle(true, &mixed, UiLocale::ZhCn),
+        "MousePro · 100%"
+    );
+
+    // Pin current precedence: a connected device takes priority over `powered == false` (stale snapshot).
+    let stale_connected = [sample_bt_device("Headset", true, Some(42))];
+    assert_eq!(
+        format_bluetooth_tile_subtitle(false, &stale_connected, UiLocale::EnUs),
+        "Headset · 42%"
+    );
+
+    // Battery boundaries: None omits suffix, 0 and 100 stay exact, u8::MAX clamps to 100.
+    assert_eq!(
+        format_bluetooth_tile_subtitle(true, &[sample_bt_device("Buds", true, None)], UiLocale::EnUs),
+        "Buds"
+    );
+    assert_eq!(
+        format_bluetooth_tile_subtitle(true, &[sample_bt_device("Buds", true, Some(0))], UiLocale::ZhCn),
+        "Buds · 0%"
+    );
+    assert_eq!(
+        format_bluetooth_tile_subtitle(true, &[sample_bt_device("Buds", true, Some(u8::MAX))], UiLocale::EnUs),
+        "Buds · 100%"
+    );
+
+    // All-control name currently leaves only battery suffix (or empty when battery is None).
+    assert_eq!(
+        format_bluetooth_tile_subtitle(true, &[sample_bt_device("\u{202E}\x00", true, Some(75))], UiLocale::EnUs),
+        " · 75%"
+    );
+    assert_eq!(
+        format_bluetooth_tile_subtitle(true, &[sample_bt_device("\u{202E}\x00", true, None)], UiLocale::EnUs),
+        ""
+    );
+
+    for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+        for powered in [false, true] {
+            let text = format_bluetooth_tile_subtitle(powered, &[], loc);
+            assert_eq!(validate_single_language_copy(loc, &text), Ok(()), "bad copy: {text:?}");
+        }
+    }
+}
+
+#[test]
+fn bluetooth_device_row_formats_status_battery_clamping_and_locales() {
+    let conn_over = sample_bt_device("Mouse\u{202D}\x07Pro", true, Some(150));
+    assert_eq!(
+        format_bluetooth_device_row(&conn_over, UiLocale::ZhCn),
         "● MousePro · 电量 100%"
+    );
+    assert_eq!(
+        format_bluetooth_device_row(&conn_over, UiLocale::EnUs),
+        "● MousePro · 100%"
+    );
+    assert_eq!(
+        validate_single_language_copy(
+            UiLocale::EnUs,
+            &format_bluetooth_device_row(&conn_over, UiLocale::EnUs)
+        ),
+        Ok(())
+    );
+
+    let disc_zero = sample_bt_device("  Pad\r\n1 ", false, Some(0));
+    assert_eq!(
+        format_bluetooth_device_row(&disc_zero, UiLocale::ZhCn),
+        "○ Pad 1 · 电量 0%"
+    );
+    assert_eq!(
+        format_bluetooth_device_row(&disc_zero, UiLocale::EnUs),
+        "○ Pad 1 · 0%"
+    );
+
+    let conn_no_bat = sample_bt_device("Speaker", true, None);
+    assert_eq!(format_bluetooth_device_row(&conn_no_bat, UiLocale::ZhCn), "● Speaker");
+    assert_eq!(format_bluetooth_device_row(&conn_no_bat, UiLocale::EnUs), "● Speaker");
+
+    let disc_no_bat = sample_bt_device("Keyboard", false, None);
+    assert_eq!(format_bluetooth_device_row(&disc_no_bat, UiLocale::ZhCn), "○ Keyboard");
+    assert_eq!(format_bluetooth_device_row(&disc_no_bat, UiLocale::EnUs), "○ Keyboard");
+
+    let disc_max = sample_bt_device("GamePad", false, Some(u8::MAX));
+    assert_eq!(
+        format_bluetooth_device_row(&disc_max, UiLocale::ZhCn),
+        "○ GamePad · 电量 100%"
+    );
+
+    let stripped_only = sample_bt_device("\u{202E}\x00", true, None);
+    assert_eq!(format_bluetooth_device_row(&stripped_only, UiLocale::EnUs), "● ");
+}
+
+#[test]
+fn wireless_batteries_signature_tracks_all_rendered_fields_and_ignores_extra_metadata() {
+    let empty_zh = compute_wireless_batteries_signature(&[], UiLocale::ZhCn);
+    let empty_en = compute_wireless_batteries_signature(&[], UiLocale::EnUs);
+    assert_eq!(empty_zh, compute_wireless_batteries_signature(&[], UiLocale::ZhCn));
+    assert_ne!(empty_zh, empty_en);
+
+    let base = sample_wireless_device("d1");
+    let base_sig = compute_wireless_batteries_signature(std::slice::from_ref(&base), UiLocale::ZhCn);
+    assert_eq!(
+        base_sig,
+        compute_wireless_batteries_signature(std::slice::from_ref(&base), UiLocale::ZhCn)
+    );
+    assert_ne!(base_sig, empty_zh);
+    assert_ne!(
+        base_sig,
+        compute_wireless_batteries_signature(std::slice::from_ref(&base), UiLocale::EnUs)
+    );
+
+    // Every rendered field must perturb the signature.
+    let diff_id = WirelessBatteryDevice { id: "d2".to_string(), ..base.clone() };
+    let diff_name = WirelessBatteryDevice { name: "Other".to_string(), ..base.clone() };
+    let diff_kind = WirelessBatteryDevice { kind: WirelessDeviceKind::Keyboard, ..base.clone() };
+    let diff_source = WirelessBatteryDevice { source: WirelessBatterySource::UPower, ..base.clone() };
+    let diff_pct_none = WirelessBatteryDevice { percent: None, ..base.clone() };
+    let diff_pct_val = WirelessBatteryDevice { percent: Some(74), ..base.clone() };
+    let diff_udev = WirelessBatteryDevice { needs_udev_permission: true, ..base.clone() };
+    for (label, dev) in [
+        ("id", diff_id),
+        ("name", diff_name),
+        ("kind", diff_kind),
+        ("source", diff_source),
+        ("percent=None", diff_pct_none),
+        ("percent=74", diff_pct_val),
+        ("needs_udev_permission", diff_udev),
+    ] {
+        assert_ne!(
+            base_sig,
+            compute_wireless_batteries_signature(std::slice::from_ref(&dev), UiLocale::ZhCn),
+            "signature ignored {label}"
+        );
+    }
+
+    // Raw percent is hashed unclamped, so Some(100) and Some(101) yield distinct signatures.
+    let pct_100 = WirelessBatteryDevice { percent: Some(100), ..base.clone() };
+    let pct_101 = WirelessBatteryDevice { percent: Some(101), ..base.clone() };
+    assert_ne!(
+        compute_wireless_batteries_signature(&[pct_100], UiLocale::EnUs),
+        compute_wireless_batteries_signature(&[pct_101], UiLocale::EnUs)
+    );
+
+    // All 5 charging states produce distinct signatures.
+    let state_sigs: Vec<u64> = [
+        WirelessChargingState::Unknown,
+        WirelessChargingState::Charging,
+        WirelessChargingState::Discharging,
+        WirelessChargingState::Full,
+        WirelessChargingState::NotCharging,
+    ]
+    .into_iter()
+    .map(|charging_state| {
+        let dev = WirelessBatteryDevice { charging_state, ..base.clone() };
+        compute_wireless_batteries_signature(&[dev], UiLocale::ZhCn)
+    })
+    .collect();
+    for i in 0..state_sigs.len() {
+        for j in (i + 1)..state_sigs.len() {
+            assert_ne!(state_sigs[i], state_sigs[j], "collision between states {i} and {j}");
+        }
+    }
+
+    // Device order matters.
+    let second = sample_wireless_device("d2");
+    assert_ne!(
+        compute_wireless_batteries_signature(&[base.clone(), second.clone()], UiLocale::ZhCn),
+        compute_wireless_batteries_signature(&[second, base.clone()], UiLocale::ZhCn)
+    );
+
+    // Unrendered transport metadata (`dev_path`, `vid_pid`, `mac_address`) intentionally
+    // does not trigger unnecessary widget rebuilds.
+    let same_rendered = WirelessBatteryDevice {
+        dev_path: Some("/dev/hidraw9".to_string()),
+        vid_pid: Some("046d:c547".to_string()),
+        mac_address: Some("FF:EE:DD:CC:BB:AA".to_string()),
+        ..base
+    };
+    assert_eq!(
+        base_sig,
+        compute_wireless_batteries_signature(&[same_rendered], UiLocale::ZhCn)
     );
 }

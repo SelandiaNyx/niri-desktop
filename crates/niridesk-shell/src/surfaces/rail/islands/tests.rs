@@ -1,8 +1,10 @@
-//! Unit tests verifying `compute_island_should_be_visible` across `FloatingIslands`,
-//! `UnifiedSpine`, elastic content toggles, and hidden rail state.
+//! Pure-Rust unit tests verifying `compute_island_should_be_visible` across `FloatingIslands`,
+//! `UnifiedSpine`, elastic content toggles, hidden rail state, and out-of-bounds indices, plus
+//! `compute_max_visible_app_groups` pixel-budget solver invariants and edge cases.
 
 use niridesk_ipc::RailStyle;
 
+use super::compute_max_visible_app_groups;
 use super::visibility_and_reclaim::compute_island_should_be_visible;
 
 #[test]
@@ -69,4 +71,161 @@ fn compute_island_should_be_visible_guards_elastic_and_spine_modes() {
         false,
         4
     ));
+}
+
+#[test]
+fn compute_island_should_be_visible_exhaustive_matrix_and_oob_indices() {
+    let indices = [0, 1, 2, 3, 4, 5, 6, 99, usize::MAX];
+    for rail_visible in [false, true] {
+        for style in [RailStyle::FloatingIslands, RailStyle::UnifiedSpine] {
+            for has_apps in [false, true] {
+                for has_tele in [false, true] {
+                    for idx in indices {
+                        let expected = if !rail_visible {
+                            false
+                        } else {
+                            match style {
+                                RailStyle::UnifiedSpine => idx == 0,
+                                RailStyle::FloatingIslands => match idx {
+                                    0 | 2 | 4 => true,
+                                    1 => has_apps,
+                                    3 => has_tele,
+                                    _ => false,
+                                },
+                            }
+                        };
+                        assert_eq!(
+                            compute_island_should_be_visible(
+                                rail_visible,
+                                style,
+                                has_apps,
+                                has_tele,
+                                idx
+                            ),
+                            expected,
+                            "vis={rail_visible} style={style:?} apps={has_apps} tele={has_tele} idx={idx}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn compute_max_visible_app_groups_standard_resolutions() {
+    // Representative spans covering 1280×720, 1920×1080, 2560×1440, and 3840×2160.
+    let spans = [720, 1080, 1280, 1440, 1920, 2160, 2560, 3840];
+    let mut prev = 0_usize;
+    for span in spans {
+        let max_groups = compute_max_visible_app_groups(span, 10, 180, 8, 96, 40);
+        assert!(
+            (1..=12).contains(&max_groups),
+            "span={span} produced out-of-range count {max_groups}"
+        );
+        assert!(
+            max_groups >= prev,
+            "span={span} dropped from {prev} to {max_groups}"
+        );
+        prev = max_groups;
+    }
+    // 720p vertical rail has very tight half-span budget (available=84, (84-12)/40=1); 4K hits cap.
+    assert_eq!(compute_max_visible_app_groups(720, 10, 180, 8, 96, 40), 1);
+    assert_eq!(compute_max_visible_app_groups(3840, 10, 180, 8, 96, 40), 12);
+}
+
+#[test]
+fn compute_max_visible_app_groups_clamps_small_spans_and_extreme_center() {
+    // monitor_span_px below 600 must behave identically to 600.
+    let baseline_span = compute_max_visible_app_groups(600, 0, 0, 0, 56, 30);
+    for small in [-500, -1, 0, 320, 599] {
+        assert_eq!(
+            compute_max_visible_app_groups(small, 0, 0, 0, 56, 30),
+            baseline_span,
+            "small span={small}"
+        );
+    }
+
+    // center_extent_px below 56 must behave identically to 56.
+    let baseline_center = compute_max_visible_app_groups(1440, 8, 120, 8, 56, 36);
+    for small_center in [-40, -1, 0, 20, 55] {
+        assert_eq!(
+            compute_max_visible_app_groups(1440, 8, 120, 8, small_center, 36),
+            baseline_center,
+            "small center={small_center}"
+        );
+    }
+
+    // Exhausted / negative available budget always degrades cleanly to 1.
+    assert_eq!(compute_max_visible_app_groups(1080, 10, 900, 8, 96, 40), 1);
+    assert_eq!(compute_max_visible_app_groups(1080, 500, 100, 50, 200, 40), 1);
+    assert_eq!(compute_max_visible_app_groups(1080, 10, 180, 8, 2000, 40), 1);
+}
+
+#[test]
+fn compute_max_visible_app_groups_cell_step_threshold_and_floor() {
+    // For span=1200 (half=600), inset=0, nav=0, gap=0, center=56 (center_half=42):
+    // available = 600 - 0 - 0 - 0 - 42 - 16 = 542 -> (542 - 12) = 530.
+    // cell_step_px <= 30 must all divide by the clamped floor step of 30.
+    let expected_floor = (530 / 30).clamp(1, 12) as usize; // 12
+    for step in [-10, 0, 1, 15, 29, 30] {
+        assert_eq!(
+            compute_max_visible_app_groups(1200, 0, 0, 0, 56, step),
+            expected_floor,
+            "step={step}"
+        );
+    }
+
+    // Exact floor with smaller available: span=800 (half=400), nav=150, center=56 (half=42):
+    // available = 400 - 0 - 150 - 0 - 42 - 16 = 192 -> (192 - 12) / 30 = 6.
+    assert_eq!(compute_max_visible_app_groups(800, 0, 150, 0, 56, 30), 6);
+    assert_eq!(compute_max_visible_app_groups(800, 0, 150, 0, 56, 1), 6);
+    assert_eq!(compute_max_visible_app_groups(800, 0, 150, 0, 56, 0), 6);
+    assert_eq!(compute_max_visible_app_groups(800, 0, 150, 0, 56, -5), 6);
+    // Raising step above 30 reduces count accordingly: 180 / 45 = 4, 180 / 46 = 3.
+    assert_eq!(compute_max_visible_app_groups(800, 0, 150, 0, 56, 45), 4);
+    assert_eq!(compute_max_visible_app_groups(800, 0, 150, 0, 56, 46), 3);
+
+    // When available <= cell_step_px, returns 1 even if step is large.
+    // span=600 (half=300), nav=180, center=56 (half=42): available = 300 - 180 - 42 - 16 = 62.
+    assert_eq!(compute_max_visible_app_groups(600, 0, 180, 0, 56, 62), 1);
+    assert_eq!(compute_max_visible_app_groups(600, 0, 180, 0, 56, 63), 1);
+    // Just above threshold: available=62, cell_step=61 -> (62-12)/61 = 0 -> clamped to 1.
+    assert_eq!(compute_max_visible_app_groups(600, 0, 180, 0, 56, 61), 1);
+}
+
+#[test]
+fn compute_max_visible_app_groups_exact_arithmetic_boundaries() {
+    // span=1000 (half=500), inset=0, gap=0, center=56 (half=42), step=40:
+    // available = 500 - nav - 58 = 442 - nav; (available - 12) = 430 - nav.
+    // nav=270 -> 160 / 40 = 4; nav=271 -> 159 / 40 = 3; nav=269 -> 161 / 40 = 4.
+    assert_eq!(compute_max_visible_app_groups(1000, 0, 269, 0, 56, 40), 4);
+    assert_eq!(compute_max_visible_app_groups(1000, 0, 270, 0, 56, 40), 4);
+    assert_eq!(compute_max_visible_app_groups(1000, 0, 271, 0, 56, 40), 3);
+
+    // Upper clamp transition: 12 * 40 = 480; 13 * 40 = 520.
+    // span=1600 (half=800), inset=0, gap=0, center=56 (half=42): available - 12 = 730 - nav.
+    // nav=210 -> 520 / 40 = 13 -> clamped to 12.
+    // nav=251 -> 479 / 40 = 11.
+    assert_eq!(compute_max_visible_app_groups(1600, 0, 210, 0, 56, 40), 12);
+    assert_eq!(compute_max_visible_app_groups(1600, 0, 250, 0, 56, 40), 12);
+    assert_eq!(compute_max_visible_app_groups(1600, 0, 251, 0, 56, 40), 11);
+}
+
+#[test]
+fn compute_max_visible_app_groups_monotonic_in_budget_inputs() {
+    let base = compute_max_visible_app_groups(1920, 8, 160, 8, 100, 36);
+    assert!(compute_max_visible_app_groups(1920, 32, 160, 8, 100, 36) <= base);
+    assert!(compute_max_visible_app_groups(1920, 8, 280, 8, 100, 36) <= base);
+    assert!(compute_max_visible_app_groups(1920, 8, 160, 32, 100, 36) <= base);
+    assert!(compute_max_visible_app_groups(1920, 8, 160, 8, 240, 36) <= base);
+    assert!(compute_max_visible_app_groups(1920, 8, 160, 8, 100, 48) <= base);
+    assert!(compute_max_visible_app_groups(1920, 8, 160, 8, 100, 36) <= 12);
+}
+
+#[test]
+fn compute_max_visible_app_groups_upper_clamp_at_twelve() {
+    for span in [3840, 5120, 7680, 16_384] {
+        assert_eq!(compute_max_visible_app_groups(span, 8, 140, 8, 80, 32), 12);
+    }
 }

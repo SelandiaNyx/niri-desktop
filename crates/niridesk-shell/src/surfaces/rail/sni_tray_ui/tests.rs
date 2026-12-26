@@ -183,6 +183,50 @@ fn safe_absolute_icon_file_requires_absolute_image_extension_and_bounds_theme_pa
     let _ = fs::remove_dir_all(&root);
 }
 
+#[test]
+fn safe_absolute_icon_file_validates_symlink_targets_and_rejects_non_files() {
+    use std::os::unix::fs::symlink;
+
+    let root = unique_temp_dir("symlink-ext");
+    fs::create_dir_all(&root).unwrap();
+
+    let regular_png = root.join("regular.png");
+    let target_svg = root.join("real.svg");
+    let secret_txt = root.join("secret.txt");
+    let dir_named_png = root.join("foo.png");
+    fs::write(&regular_png, b"\x89PNG").unwrap();
+    fs::write(&target_svg, "<svg/>").unwrap();
+    fs::write(&secret_txt, "top-secret").unwrap();
+    fs::create_dir_all(&dir_named_png).unwrap();
+
+    let valid_link = root.join("alias.png");
+    let secret_link = root.join("evil-secret.png");
+    let passwd_link = root.join("evil-passwd.png");
+    let dangling_link = root.join("dangling.png");
+    let dir_link = root.join("dir-alias.png");
+    symlink(&target_svg, &valid_link).unwrap();
+    symlink(&secret_txt, &secret_link).unwrap();
+    symlink("/etc/passwd", &passwd_link).unwrap();
+    symlink(root.join("missing.png"), &dangling_link).unwrap();
+    symlink(&dir_named_png, &dir_link).unwrap();
+
+    assert_eq!(
+        is_safe_absolute_icon_file(regular_png.to_str().unwrap()),
+        Some(regular_png.as_path())
+    );
+    assert_eq!(
+        is_safe_absolute_icon_file(valid_link.to_str().unwrap()),
+        Some(valid_link.as_path())
+    );
+    assert!(is_safe_absolute_icon_file(secret_link.to_str().unwrap()).is_none());
+    assert!(is_safe_absolute_icon_file(passwd_link.to_str().unwrap()).is_none());
+    assert!(is_safe_absolute_icon_file(dangling_link.to_str().unwrap()).is_none());
+    assert!(is_safe_absolute_icon_file(dir_named_png.to_str().unwrap()).is_none());
+    assert!(is_safe_absolute_icon_file(dir_link.to_str().unwrap()).is_none());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
 fn sample_tray_item() -> SniItemSnapshot {
     SniItemSnapshot {
         registered_id: "org.example.App/StatusNotifierItem".to_string(),

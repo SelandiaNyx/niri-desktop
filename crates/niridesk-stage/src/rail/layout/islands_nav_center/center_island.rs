@@ -32,6 +32,10 @@ pub(super) fn emit_center_island(ctx: &RailDrawCtx<'_>, out: &mut RailDrawOut<'_
         .saturating_add(ctx.actual_center_len)
         .saturating_sub(inner_pad);
     let mut ccur = ctx.center_pos.saturating_add(inner_pad);
+    let avail_center = center_end.saturating_sub(ccur);
+    if avail_center <= 0 {
+        return;
+    }
     let activity_deduct = if ctx.center_has_activity {
         divider_span.saturating_add(ctx.activity_span)
     } else {
@@ -41,7 +45,8 @@ pub(super) fn emit_center_island(ctx: &RailDrawCtx<'_>, out: &mut RailDrawOut<'_
         .actual_center_len
         .saturating_sub(inner_pad.saturating_mul(2))
         .saturating_sub(activity_deduct)
-        .max(48);
+        .max(48)
+        .min(avail_center);
     let clk_rect = ctx.make_rect(ccur, clock_span, btn_cross_inset, btn_cross);
 
     if hovered_target == Some(&RailHitTarget::Clock) {
@@ -83,7 +88,7 @@ pub(super) fn emit_center_island(ctx: &RailDrawCtx<'_>, out: &mut RailDrawOut<'_
             color_rgba: ctx.ink_u8,
             align: RailTextAlign::Center,
         });
-        if !mm.is_empty() {
+        if !mm.is_empty() && clock_span >= 35 {
             texts.push(RailTextDraw {
                 rect: mm_rect,
                 text: mm.to_string(),
@@ -94,7 +99,9 @@ pub(super) fn emit_center_island(ctx: &RailDrawCtx<'_>, out: &mut RailDrawOut<'_
                 align: RailTextAlign::Center,
             });
         }
-        if let Some(sec) = safe_sec {
+        if clock_span >= 50
+            && let Some(sec) = safe_sec
+        {
             let day_rect = IntRect::new(
                 track_origin_cross.saturating_add(2),
                 ccur.saturating_add(36),
@@ -128,7 +135,7 @@ pub(super) fn emit_center_island(ctx: &RailDrawCtx<'_>, out: &mut RailDrawOut<'_
     });
     ccur = ccur.saturating_add(clock_span);
 
-    if !ctx.center_has_activity {
+    if !ctx.center_has_activity || center_end.saturating_sub(ccur) < divider_span {
         return;
     }
 
@@ -137,8 +144,9 @@ pub(super) fn emit_center_island(ctx: &RailDrawCtx<'_>, out: &mut RailDrawOut<'_
     let pill_h = (btn_cross - 4).max(4);
     let pill_r = ((btn_cross - 4).max(0) as f32) * 0.5;
 
-    if state.recording_active {
-        let rec_span = if vertical { 24 } else { 60 };
+    let rem_rec = center_end.saturating_sub(ccur);
+    if state.recording_active && rem_rec >= 20 {
+        let rec_span = (if vertical { 24 } else { 60 }).min(rem_rec);
         let rec_rect = ctx.make_rect(ccur, rec_span, btn_cross_inset.saturating_add(2), pill_h);
         fills.push(RailFillRect {
             rect: rec_rect,
@@ -170,8 +178,9 @@ pub(super) fn emit_center_island(ctx: &RailDrawCtx<'_>, out: &mut RailDrawOut<'_
         ccur = ccur.saturating_add(rec_span).saturating_add(2);
     }
 
-    if ctx.cast_visible {
-        let cast_span = if vertical { 24 } else { 64 };
+    let rem_cast = center_end.saturating_sub(ccur);
+    if ctx.cast_visible && rem_cast >= 20 {
+        let cast_span = (if vertical { 24 } else { 64 }).min(rem_cast);
         let cast_rect = ctx.make_rect(ccur, cast_span, btn_cross_inset.saturating_add(2), pill_h);
         let is_hovered = hovered_target == Some(&RailHitTarget::CastPill);
         let cast_bg = if state.active_cast_dynamic {
@@ -225,8 +234,11 @@ pub(super) fn emit_center_island(ctx: &RailDrawCtx<'_>, out: &mut RailDrawOut<'_
         ccur = ccur.saturating_add(cast_span).saturating_add(2);
     }
 
-    if let Some(ref timer) = state.focus_timer_label {
-        let tm_span = if vertical { 32 } else { 56 };
+    let rem_tm = center_end.saturating_sub(ccur);
+    if let Some(ref timer) = state.focus_timer_label
+        && rem_tm >= 20
+    {
+        let tm_span = (if vertical { 32 } else { 56 }).min(rem_tm);
         let tm_rect = ctx.make_rect(ccur, tm_span, btn_cross_inset, btn_cross);
         fills.push(RailFillRect {
             rect: tm_rect,
@@ -249,9 +261,9 @@ pub(super) fn emit_center_island(ctx: &RailDrawCtx<'_>, out: &mut RailDrawOut<'_
         ccur = ccur.saturating_add(tm_span).saturating_add(2);
     }
 
-    if ctx.media_visible {
-        let max_rem = center_end.saturating_sub(ccur).max(24);
-        let pill_span = ctx.media_span.min(max_rem);
+    let max_media_rem = center_end.saturating_sub(ccur);
+    if ctx.media_visible && max_media_rem >= 24 {
+        let pill_span = ctx.media_span.min(max_media_rem);
         let pill_rect = ctx.make_rect(ccur, pill_span, btn_cross_inset, btn_cross);
         let is_hovered = hovered_target == Some(&RailHitTarget::MediaCapsule);
         let fill_rgba = if state.media_island_open || state.media_playing {
@@ -328,7 +340,7 @@ pub(super) fn emit_center_island(ctx: &RailDrawCtx<'_>, out: &mut RailDrawOut<'_
                     2,
                 )
             } else {
-                let bar_w = (pill_span - 16).max(14);
+                let bar_w = (pill_span - 16).max(0);
                 IntRect::new(
                     ccur.saturating_add(8),
                     track_origin_cross
@@ -339,17 +351,19 @@ pub(super) fn emit_center_island(ctx: &RailDrawCtx<'_>, out: &mut RailDrawOut<'_
                     2,
                 )
             };
-            meters.push(RailMeterBar {
-                track_rect: bar_rect,
-                fill_fraction: f32::from(permille.min(1000)) / 1000.0,
-                fill_rgba: if state.media_playing {
-                    ctx.accent_f
-                } else {
-                    ctx.muted_dot_f
-                },
-                track_rgba: ctx.trough_f,
-                axis: RailMeterAxis::Horizontal,
-            });
+            if bar_rect.width > 0 {
+                meters.push(RailMeterBar {
+                    track_rect: bar_rect,
+                    fill_fraction: f32::from(permille.min(1000)) / 1000.0,
+                    fill_rgba: if state.media_playing {
+                        ctx.accent_f
+                    } else {
+                        ctx.muted_dot_f
+                    },
+                    track_rgba: ctx.trough_f,
+                    axis: RailMeterAxis::Horizontal,
+                });
+            }
         }
 
         hit_boxes.push(RailHitBox {
@@ -359,7 +373,7 @@ pub(super) fn emit_center_island(ctx: &RailDrawCtx<'_>, out: &mut RailDrawOut<'_
         ccur = ccur.saturating_add(pill_span).saturating_add(2);
     }
 
-    if state.show_activity_dots && state.mic_muted {
+    if state.show_activity_dots && state.mic_muted && center_end.saturating_sub(ccur) >= 16 {
         let ic = 14_i32;
         if let Some(h) = state.ui_icon_hash("mic_muted") {
             icons.push(RailIconDraw {
@@ -371,7 +385,7 @@ pub(super) fn emit_center_island(ctx: &RailDrawCtx<'_>, out: &mut RailDrawOut<'_
         ccur = ccur.saturating_add(20);
     }
 
-    if state.show_activity_dots && state.idle_inhibited {
+    if state.show_activity_dots && state.idle_inhibited && center_end.saturating_sub(ccur) >= 16 {
         let ic = 14_i32;
         if let Some(h) = state.ui_icon_hash("awake") {
             icons.push(RailIconDraw {

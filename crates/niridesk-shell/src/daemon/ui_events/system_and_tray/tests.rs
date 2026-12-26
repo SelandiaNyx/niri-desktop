@@ -139,10 +139,18 @@ fn resolve_polkit_cancel_cookie_handles_empty_active_and_verbatim_values() {
         resolve_polkit_cancel_cookie(String::new(), Some(String::new())),
         ""
     );
-    // Current contract checks `!requested.is_empty()` without trimming whitespace.
+    // Whitespace-only requested cookies fall back to active; explicit cookies are trimmed.
     assert_eq!(
         resolve_polkit_cancel_cookie("   ".to_string(), Some("act-2".to_string())),
-        "   "
+        "act-2"
+    );
+    assert_eq!(
+        resolve_polkit_cancel_cookie("\t\r\n".to_string(), None),
+        ""
+    );
+    assert_eq!(
+        resolve_polkit_cancel_cookie("  req-trimmed \t".to_string(), Some("act-2".to_string())),
+        "req-trimmed"
     );
     assert_eq!(
         resolve_polkit_cancel_cookie(String::new(), Some("cookie:with-sep".to_string())),

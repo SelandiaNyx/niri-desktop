@@ -52,6 +52,8 @@ step_fail() {
 source "${root}/tools/lib/check-rust-guards.sh"
 # shellcheck source=tools/lib/check-rust-guards-extra.sh
 source "${root}/tools/lib/check-rust-guards-extra.sh"
+# shellcheck source=tools/lib/check-rust-guards-security.sh
+source "${root}/tools/lib/check-rust-guards-security.sh"
 # shellcheck source=tools/lib/check-config-guards.sh
 source "${root}/tools/lib/check-config-guards.sh"
 # shellcheck source=tools/lib/check-config-suite.sh
@@ -255,12 +257,14 @@ run_runtime_and_session_checks() {
 case "${mode}" in
     --config)
         run_config_checks
+        run_rust_guards_security
         ;;
     --tests)
         run_rust_tests
         ;;
     all)
         run_config_checks
+        run_rust_guards_security
         run_rust_tests
         run_runtime_and_session_checks
         ;;

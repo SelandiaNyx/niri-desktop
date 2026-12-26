@@ -244,9 +244,14 @@ fn wallpaper_ipc_path_validator_enforces_byte_bounds_bidi_and_controls() {
         Ok("/home/user/My Wallpapers/星云 (1).png".to_string())
     );
 
-    // Note: `validate_wallpaper_ipc_path` enforces framing/size/control/Bidi checks;
-    // traversal/allowlist rejection is handled by `is_valid_studio_card_id` and
-    // `is_valid_iana_timezone` below.
+    // Rejects `..` path components while allowing `..` embedded inside ordinary filenames.
+    let err_parent = Err("wallpaper path must not contain parent directory (..) segments");
+    for traversal in ["..", "../wp.png", "/tmp/..", "/tmp/a/../b.png", "/home/u/../../etc/passwd"] {
+        assert_eq!(validate_wallpaper_ipc_path(traversal), err_parent, "traversal={traversal:?}");
+    }
+    for dotted in ["/tmp/foo..bar.png", "/tmp/..hidden.png", "/tmp/dir..1/wp...png", "/tmp/end.."] {
+        assert_eq!(validate_wallpaper_ipc_path(dotted), Ok(dotted.to_string()), "dotted={dotted:?}");
+    }
     for ch in ALL_17_BIDI {
         assert_eq!(
             validate_wallpaper_ipc_path(&format!("/tmp/a{ch}b.png")),

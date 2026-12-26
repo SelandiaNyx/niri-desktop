@@ -1,7 +1,7 @@
 //! Media path / `hwdec` / crossfade validators and static/video loading onto Wayland outputs
 //! for `daemon::app_commands`.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
 use super::DaemonApp;
@@ -27,6 +27,14 @@ pub(super) fn validate_wallpaper_media_path(raw: &str) -> Result<(), &'static st
     }
     if raw.trim().is_empty() {
         return Err("wallpaper path must be non-empty");
+    }
+    // Reject `..` traversal components while permitting filenames that merely contain `..`
+    // (e.g., `sky..2.mp4`), since `Path::components()` splits strictly on path separators.
+    if Path::new(raw)
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err("wallpaper path must not contain parent directory (..) traversal segments");
     }
     Ok(())
 }
