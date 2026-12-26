@@ -34,7 +34,7 @@ use std::time::Instant;
 use gtk4::prelude::*;
 use gtk4_layer_shell::{Edge, LayerShell};
 use niridesk_design::tr;
-use niridesk_ipc::{RailStyle, UiLocale};
+use niridesk_ipc::{DockEdge, RailStyle, UiLocale};
 use niridesk_sys::ClipboardSummary;
 use niridesk_sys::apps_and_store::SnippetEntry;
 use niridesk_sys::db::ClipboardCategory;
@@ -49,8 +49,8 @@ use query_engine::{
 
 use crate::state::{OmniMode, ShellModel, UiEvent};
 use crate::surfaces::{
-    animate_revealer_close, animate_revealer_open, resolve_monitor_height_px,
-    trigger_reliable_focus_grab,
+    animate_revealer_close, animate_revealer_open, compute_rail_exclusive_zone_px,
+    resolve_monitor_height_px, trigger_reliable_focus_grab,
 };
 
 /// Compute upper-third top margin for `Omni-Ray` proportionally to active monitor height so
@@ -59,6 +59,22 @@ pub(crate) fn compute_omniray_top_margin(monitor_height_px: i32) -> i32 {
     ((f64::from(monitor_height_px.max(600))) * 0.14)
         .round()
         .clamp(72.0, 180.0) as i32
+}
+
+/// Compute Layer-Shell top margin for `Omni-Ray` (`exclusive_zone = -1`), adding docked Top-rail
+/// clearance when visible while keeping horizontal centering unaffected by Left/Right rails.
+pub(crate) fn compute_omniray_top_margin_for_edge(
+    monitor_height_px: i32,
+    rail_edge: DockEdge,
+    rail_visible: bool,
+    rail_exclusive_zone_px: i32,
+) -> i32 {
+    let base = compute_omniray_top_margin(monitor_height_px);
+    if rail_edge == DockEdge::Top && rail_visible {
+        base.saturating_add(rail_exclusive_zone_px.clamp(0, 256))
+    } else {
+        base
+    }
 }
 
 type OmniRenderKey = (
@@ -118,6 +134,9 @@ pub struct OmniRaySurface {
     preview_box: gtk4::Box,
     items: Rc<RefCell<Vec<OmniItem>>>,
     locale: Rc<Cell<UiLocale>>,
+    rail_edge: Cell<DockEdge>,
+    rail_visible: Cell<bool>,
+    rail_exclusive_zone_px: Cell<i32>,
     current_rail_style: Rc<Cell<RailStyle>>,
     snippets_cache: Rc<RefCell<Option<Vec<SnippetEntry>>>>,
     latest_clipboard_text: Rc<RefCell<Option<String>>>,
@@ -256,6 +275,15 @@ impl OmniRaySurface {
             preview_box: chrome.preview_box,
             items,
             locale,
+            rail_edge: Cell::new(model.snapshot.rail_edge),
+            rail_visible: Cell::new(model.snapshot.rail_visible),
+            rail_exclusive_zone_px: Cell::new(compute_rail_exclusive_zone_px(
+                model.snapshot.rail_visible,
+                model.snapshot.rail_style,
+                model.theme.corner_profile,
+                i32::from(model.theme.geometry.rail_width_px),
+                i32::from(model.theme.geometry.island_margin_px),
+            )),
             current_rail_style,
             snippets_cache,
             latest_clipboard_text,
@@ -293,14 +321,32 @@ impl OmniRaySurface {
         trigger_reliable_focus_grab(&self.search_entry, &self.pending_focus);
     }
 
-    /// Re-synchronize `Omni-Ray`'s top margin to the active monitor's logical height.
+    /// Re-synchronize `Omni-Ray`'s top margin to the active monitor height and rail clearance.
     pub fn sync_monitor_placement(&self) {
         if gtk4_layer_shell::is_supported() {
             self.window.set_margin(
                 Edge::Top,
-                compute_omniray_top_margin(resolve_monitor_height_px()),
+                compute_omniray_top_margin_for_edge(
+                    resolve_monitor_height_px(),
+                    self.rail_edge.get(),
+                    self.rail_visible.get(),
+                    self.rail_exclusive_zone_px.get(),
+                ),
             );
         }
+    }
+
+    /// Update docked-rail clearance metadata so `exclusive_zone = -1` clears a visible Top rail.
+    pub fn sync_rail_clearance(
+        &self,
+        rail_edge: DockEdge,
+        rail_visible: bool,
+        rail_exclusive_zone_px: i32,
+    ) {
+        self.rail_edge.set(rail_edge);
+        self.rail_visible.set(rail_visible);
+        self.rail_exclusive_zone_px.set(rail_exclusive_zone_px);
+        self.sync_monitor_placement();
     }
 
     pub fn animate_open(&self, reduced_motion: bool) {

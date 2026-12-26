@@ -8,6 +8,8 @@ use std::time::Duration;
 use gtk4::prelude::*;
 use tokio::sync::mpsc::UnboundedSender;
 
+use niridesk_ipc::DockEdge;
+
 use crate::state::UiEvent;
 
 pub(super) const OSD_TIMEOUT_MS: u64 = 1400;
@@ -21,6 +23,23 @@ pub(crate) fn compute_osd_bottom_margin(monitor_height_px: i32) -> i32 {
     ((f64::from(monitor_height_px.max(600))) * 0.06)
         .round()
         .clamp(44.0, 72.0) as i32
+}
+
+/// Compute Layer-Shell bottom margin for GTK4 `niridesk-osd` (`exclusive_zone = -1`),
+/// adding docked Bottom-rail clearance when visible while keeping horizontal centering
+/// unaffected by Left/Right rails.
+pub(crate) fn compute_osd_bottom_margin_for_edge(
+    monitor_height_px: i32,
+    rail_edge: DockEdge,
+    rail_visible: bool,
+    rail_exclusive_zone_px: i32,
+) -> i32 {
+    let base = compute_osd_bottom_margin(monitor_height_px);
+    if rail_edge == DockEdge::Bottom && rail_visible {
+        base.saturating_add(rail_exclusive_zone_px.clamp(0, 256))
+    } else {
+        base
+    }
 }
 
 fn schedule_osd_reclaim(

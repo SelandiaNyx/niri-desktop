@@ -171,13 +171,13 @@ impl LayerSurfaceSpec {
         }
     }
 
-    /// Non-focus-stealing Micro-OSD (`KeyboardMode::None`, `Layer::Overlay`).
+    /// Non-focus-stealing Micro-OSD (`KeyboardMode::None`, `Layer::Overlay`, `exclusive_zone = -1`).
     pub const fn micro_osd() -> Self {
         Self {
             namespace: "niridesk-osd",
             layer: Layer::Overlay,
             keyboard_mode: KeyboardMode::None,
-            exclusive_zone: 0,
+            exclusive_zone: -1,
             anchors: [false, false, false, true],
         }
     }
@@ -193,13 +193,13 @@ impl LayerSurfaceSpec {
         }
     }
 
-    /// Keyboard-driven Omni-Ray launcher & clipboard (`KeyboardMode::Exclusive`, `Layer::Overlay`).
+    /// Keyboard-driven Omni-Ray launcher & clipboard (`KeyboardMode::Exclusive`, `Layer::Overlay`, `exclusive_zone = -1`).
     pub const fn omniray() -> Self {
         Self {
             namespace: "niridesk-omniray",
             layer: Layer::Overlay,
             keyboard_mode: KeyboardMode::Exclusive,
-            exclusive_zone: 0,
+            exclusive_zone: -1,
             anchors: [false, false, true, false],
         }
     }
@@ -328,10 +328,9 @@ mod tests {
             LayerSurfaceSpec::ai_drawer(cfg.rail_edge).keyboard_mode,
             KeyboardMode::Exclusive
         );
-        assert_eq!(
-            LayerSurfaceSpec::omniray().keyboard_mode,
-            KeyboardMode::Exclusive
-        );
+        let omniray = LayerSurfaceSpec::omniray();
+        assert_eq!(omniray.keyboard_mode, KeyboardMode::Exclusive);
+        assert_eq!(omniray.exclusive_zone, -1);
         assert_eq!(
             LayerSurfaceSpec::power_overlay().keyboard_mode,
             KeyboardMode::Exclusive
@@ -344,6 +343,7 @@ mod tests {
         let osd = LayerSurfaceSpec::micro_osd();
         assert_eq!(osd.keyboard_mode, KeyboardMode::None);
         assert_eq!(osd.layer, Layer::Overlay);
+        assert_eq!(osd.exclusive_zone, -1);
 
         let toast = LayerSurfaceSpec::toast_overlay();
         assert_eq!(toast.keyboard_mode, KeyboardMode::None);

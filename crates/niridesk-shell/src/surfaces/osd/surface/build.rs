@@ -15,10 +15,10 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use niridesk_design::tr;
-use niridesk_ipc::UiLocale;
+use niridesk_ipc::{DockEdge, UiLocale};
 
 use super::MicroOsdSurface;
-use crate::surfaces::osd::reclaim::compute_osd_bottom_margin;
+use crate::surfaces::osd::reclaim::compute_osd_bottom_margin_for_edge;
 use crate::surfaces::osd::stage_projection::{loc_or_def, swatch_ring_uses_light_border};
 use crate::surfaces::{init_layer_window, resolve_monitor_height_px};
 use crate::wayland_bridge::install_click_through_guard;
@@ -47,20 +47,24 @@ pub(super) fn build_osd_widgets(app: &gtk4::Application, locale: UiLocale) -> Os
     install_click_through_guard(&window);
 
     if gtk4_layer_shell::is_supported() {
-        window.set_exclusive_zone(0);
+        // Ignore Left/Right rail exclusive zones so the pill stays mathematically centered on the
+        // full monitor; vertical clearance above a visible Bottom rail is applied via margin.
+        window.set_exclusive_zone(-1);
         window.set_anchor(Edge::Bottom, true);
         window.set_margin(
             Edge::Bottom,
-            compute_osd_bottom_margin(resolve_monitor_height_px()),
+            compute_osd_bottom_margin_for_edge(resolve_monitor_height_px(), DockEdge::Left, true, 0),
         );
     }
 
     let outer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    outer.set_halign(gtk4::Align::Center);
     outer.set_can_target(false);
 
     let pill = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
     pill.add_css_class("nd-osd-pill");
     pill.set_size_request(248, 48);
+    pill.set_halign(gtk4::Align::Center);
     pill.set_valign(gtk4::Align::Center);
     pill.set_can_target(false);
     pill.set_margin_top(0);
@@ -151,12 +155,22 @@ fn build_swatch_dot(swatch_rgb: &Rc<Cell<(f64, f64, f64)>>) -> gtk4::DrawingArea
     swatch_dot
 }
 
-/// Re-synchronize the layer-shell bottom offset to the active monitor's logical height.
-pub(super) fn sync_monitor_margin(window: &gtk4::ApplicationWindow) {
+/// Re-synchronize the layer-shell bottom offset to the active monitor height and rail clearance.
+pub(super) fn sync_monitor_margin(
+    window: &gtk4::ApplicationWindow,
+    rail_edge: DockEdge,
+    rail_visible: bool,
+    rail_exclusive_zone_px: i32,
+) {
     if gtk4_layer_shell::is_supported() {
         window.set_margin(
             Edge::Bottom,
-            compute_osd_bottom_margin(resolve_monitor_height_px()),
+            compute_osd_bottom_margin_for_edge(
+                resolve_monitor_height_px(),
+                rail_edge,
+                rail_visible,
+                rail_exclusive_zone_px,
+            ),
         );
     }
 }

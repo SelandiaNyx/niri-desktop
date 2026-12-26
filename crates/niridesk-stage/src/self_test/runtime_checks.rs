@@ -281,6 +281,26 @@ pub(super) fn check_optical_overlays_and_output_manager() -> Result<String, Stri
     if osd_scene.geometry.exclusive_zone != 0 || osd_scene.meters.len() != 1 {
         return Err("OSD scene invariant violation".to_string());
     }
+    let wide_osd = crate::overlay_layout::build_osd_scene_in_width(
+        &StageOsdState {
+            title: "Performance".to_string(),
+            value_label: Some("Gaming".to_string()),
+            ..StageOsdState::default()
+        },
+        &theme,
+        Some(3072),
+    );
+    let wide_pill = wide_osd
+        .geometry
+        .pills
+        .first()
+        .ok_or_else(|| "wide OSD scene missing pill".to_string())?
+        .rect;
+    if wide_osd.geometry.surface_width != 3072
+        || (wide_pill.x - (3072 - wide_pill.right())).abs() > 1
+    {
+        return Err("wide OSD horizontal centering invariant violation".to_string());
+    }
     let (tip_scene, _placement) = build_tooltip_scene(
         &StageTooltipState {
             primary: "Fcitx5".to_string(),

@@ -207,6 +207,7 @@ pub(super) fn handle_surface_and_niri_event(
                         guard.backend.send(BackendCommand::SampleHardwareOnce);
                     }
                 }
+                guard.sync_overlay_rail_clearance();
                 guard.sync_compositor_blur_all();
                 let need_timer = !guard.model.ephemeral
                     && (guard.is_quick_deck_open()

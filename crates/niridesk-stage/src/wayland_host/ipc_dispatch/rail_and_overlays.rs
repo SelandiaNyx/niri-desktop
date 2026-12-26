@@ -198,6 +198,7 @@ pub(super) fn handle_show_osd(
         if let Err(err) = ctx.overlay_host.show_osd(
             state,
             ctx.theme,
+            (*ctx.active_edge, ctx.rail_ctrl.rail_visible(), ctx.layout.exclusive_zone),
             &mut ctx.session.state,
             &mut ctx.session.eq,
             &ctx.session.qh,

@@ -70,6 +70,11 @@ impl ShellCoordinator {
                     state: Box::new(state),
                 })));
         } else {
+            self.osd.sync_rail_clearance(
+                self.model.snapshot.rail_edge,
+                self.model.snapshot.rail_visible,
+                self.active_rail_exclusive_zone_px(),
+            );
             self.osd.show_payload(payload);
         }
     }
@@ -89,6 +94,11 @@ impl ShellCoordinator {
                     state: Box::new(state),
                 })));
         } else {
+            self.osd.sync_rail_clearance(
+                self.model.snapshot.rail_edge,
+                self.model.snapshot.rail_visible,
+                self.active_rail_exclusive_zone_px(),
+            );
             self.osd.show_desktop_mode(mode_key, locale);
         }
     }

@@ -45,6 +45,7 @@ pub use anchoring_and_focus::{
     init_layer_window, install_reliable_focus_grab, resolve_monitor_height_px,
     resolve_primary_gdk_monitor, sync_window_monitor, trigger_reliable_focus_grab,
 };
+pub(crate) use anchoring_and_focus::compute_rail_exclusive_zone_px;
 #[cfg(test)]
 pub(crate) use anchoring_and_focus::select_preferred_monitor_index;
 pub use frame_clock::{

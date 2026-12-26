@@ -7,7 +7,7 @@
 //!   holding **0** swapchain buffers, **0** DMA-BUF FDs, and **0** `wl_surface::frame` callbacks
 //!   so `libc::poll()` returns strictly to timeout `-1` (**Idle 0 FPS, 0 CPU ticks**).
 //! - **Click-through & zero focus steal**: Strictly `Layer::Overlay`, `KeyboardInteractivity::None`,
-//!   `exclusive_zone = 0`, and explicit empty `0×0` input region.
+//!   `exclusive_zone = -1` for full-width centered `Micro-OSD` (`0` for `Tooltip`), and empty `0×0` input region.
 
 use std::time::{Duration, Instant};
 
@@ -29,7 +29,8 @@ use crate::egl_device::{StageEglContext, StageWindowSurface};
 use crate::ffi::text_atlas::TextAtlas;
 use crate::gpu_pipeline::StageGpuPipeline;
 use crate::overlay_layout::{
-    OVERLAY_SHADOW_PAD_PX, build_osd_scene, build_tooltip_scene,
+    OSD_SURFACE_HEIGHT_PX, build_osd_scene_in_width, build_tooltip_scene,
+    compute_stage_osd_bottom_margin,
 };
 use crate::rail::TrayIconCache;
 
@@ -127,13 +128,15 @@ impl StageOverlayHost {
         }
     }
 
-    /// Present or update the click-through optical `Micro-OSD` pill with 1 swap (no frame callback).
+    /// Present or update the click-through optical `Micro-OSD` pill centered in a full-width strip
+    /// (`exclusive_zone = -1`, zero horizontal resize race across rapid payload updates).
     // Explicit borrow-split across Wayland queue/compositor, EGL, pipeline, text atlas, and icon cache.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn show_osd(
         &mut self,
         osd_state: &StageOsdState,
         theme: &ResolvedTheme,
+        rail_ctx: (StageEdge, bool, i32),
         state: &mut StageWaylandState,
         eq: &mut EventQueue<StageWaylandState>,
         qh: &QueueHandle<StageWaylandState>,
@@ -144,55 +147,29 @@ impl StageOverlayHost {
         icons: &mut TrayIconCache,
     ) -> Result<(), String> {
         let clean = osd_state.sanitized();
-        let scene = build_osd_scene(&clean, theme);
-        let sw = scene.geometry.surface_width;
-        let sh = scene.geometry.surface_height;
-        let bottom_margin = clean
-            .bottom_margin_px
-            .saturating_sub(OVERLAY_SHADOW_PAD_PX)
-            .max(-OVERLAY_SHADOW_PAD_PX);
-
+        let (edge, rail_visible, rail_ez) = rail_ctx;
+        let bottom_margin = compute_stage_osd_bottom_margin(clean.bottom_margin_px, edge, rail_visible, rail_ez);
+        let osd_anchor = Anchor::Bottom | Anchor::Left | Anchor::Right;
         if self.osd.is_none() || state.osd_closed {
             self.hide_osd();
-            state.osd_closed = false;
-            state.osd_configured = false;
+            (state.osd_closed, state.osd_configured) = (false, false);
+            (state.osd_logical_w, state.osd_logical_h) = (0, 0);
             state.osd_scale_120 = clamp_scale_120(state.fractional_scale_120);
             let slot = create_overlay_slot(
-                state,
-                eq,
-                qh,
-                compositor,
-                OSD_NAMESPACE,
-                SurfaceKind::Osd,
-                ScaleTarget::Osd,
-                Anchor::Bottom,
-                [0, 0, bottom_margin, 0],
-                sw,
-                sh,
-                egl,
+                state, eq, qh, compositor, OSD_NAMESPACE, SurfaceKind::Osd, ScaleTarget::Osd,
+                osd_anchor, -1, [0, 0, bottom_margin, 0], 0, OSD_SURFACE_HEIGHT_PX, egl,
             )?;
             self.osd = Some(slot);
         } else if let Some(slot) = self.osd.as_ref() {
-            slot.layer_surface.set_anchor(Anchor::Bottom);
             slot.layer_surface.set_margin(0, 0, bottom_margin, 0);
-            slot.layer_surface
-                .set_size(safe_u32_size(sw.max(16)), safe_u32_size(sh.max(16)));
         }
-
+        let vp_w = if state.osd_logical_w > 0 { state.osd_logical_w } else { state.bg_logical_w };
+        let scene = build_osd_scene_in_width(&clean, theme, Some(vp_w));
         if let Some(slot) = self.osd.as_mut() {
             let scale_120 = clamp_scale_120(state.osd_scale_120);
             render_overlay_once(
-                slot,
-                &scene,
-                theme,
-                scale_120,
-                state.blur_supported,
-                compositor,
-                qh,
-                egl,
-                pipeline,
-                text_atlas,
-                icons,
+                slot, &scene, theme, scale_120, state.blur_supported,
+                compositor, qh, egl, pipeline, text_atlas, icons,
             )?;
         }
         self.osd_hide_deadline = Some(Instant::now() + Duration::from_millis(u64::from(clean.timeout_ms)));
@@ -229,18 +206,9 @@ impl StageOverlayHost {
             state.tooltip_configured = false;
             state.tooltip_scale_120 = clamp_scale_120(state.fractional_scale_120);
             let slot = create_overlay_slot(
-                state,
-                eq,
-                qh,
-                compositor,
-                TOOLTIP_NAMESPACE,
-                SurfaceKind::Tooltip,
-                ScaleTarget::Tooltip,
-                anchor,
-                placement.margins,
-                placement.surface_w,
-                placement.surface_h,
-                egl,
+                state, eq, qh, compositor, TOOLTIP_NAMESPACE, SurfaceKind::Tooltip,
+                ScaleTarget::Tooltip, anchor, 0, placement.margins,
+                placement.surface_w, placement.surface_h, egl,
             )?;
             self.tooltip = Some(slot);
         } else if let Some(slot) = self.tooltip.as_ref() {
@@ -309,6 +277,7 @@ fn create_overlay_slot(
     kind: SurfaceKind,
     scale_target: ScaleTarget,
     anchor: Anchor,
+    exclusive_zone: i32,
     margins: [i32; 4],
     logical_w: i32,
     logical_h: i32,
@@ -333,11 +302,13 @@ fn create_overlay_slot(
     );
     layer_surface.set_anchor(anchor);
     layer_surface.set_margin(margins[0], margins[1], margins[2], margins[3]);
-    layer_surface.set_size(
-        safe_u32_size(logical_w.max(16)),
-        safe_u32_size(logical_h.max(16)),
-    );
-    layer_surface.set_exclusive_zone(0);
+    let req_w = if anchor.contains(Anchor::Left | Anchor::Right) {
+        0
+    } else {
+        safe_u32_size(logical_w.max(16))
+    };
+    layer_surface.set_size(req_w, safe_u32_size(logical_h.max(16)));
+    layer_surface.set_exclusive_zone(exclusive_zone);
     layer_surface.set_keyboard_interactivity(KeyboardInteractivity::None);
 
     let viewport = state
@@ -390,7 +361,12 @@ fn create_overlay_slot(
         SurfaceKind::Tooltip => clamp_scale_120(state.tooltip_scale_120),
         _ => clamp_scale_120(state.fractional_scale_120),
     };
-    let (pw, ph) = safe_phys_size(logical_w, logical_h, scale_120);
+    let init_w = match kind {
+        SurfaceKind::Osd if state.osd_logical_w > 0 => state.osd_logical_w,
+        _ if logical_w > 0 => logical_w,
+        _ => state.bg_logical_w.max(16),
+    };
+    let (pw, ph) = safe_phys_size(init_w, logical_h.max(16), scale_120);
     // SAFETY: `wl_surface` is owned by `slot` and outlives `egl_surface`; on error
     // `slot.destroy_wayland()` releases all Wayland proxies before returning.
     match unsafe { egl.create_window_surface(slot.wl_surface.id().as_ptr().cast(), pw, ph) } {
@@ -455,7 +431,10 @@ fn render_overlay_once(
         effect.set_blur_region(compositor, qh, &converted);
     }
 
-    let cursor_xy = [log_w as f32 * 0.5, log_h as f32 * 0.5];
+    let cursor_xy = scene.geometry.pills.first().map_or(
+        [log_w as f32 * 0.5, log_h as f32 * 0.5],
+        |p| [p.rect.x as f32 + p.rect.width as f32 * 0.5, p.rect.y as f32 + p.rect.height as f32 * 0.5],
+    );
     let zero_fft = [0.0_f32; 32];
     let _ = pipeline.render_rail_surface(
         egl_surf.width(),

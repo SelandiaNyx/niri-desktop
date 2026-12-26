@@ -26,7 +26,7 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
-use niridesk_ipc::{OsdPayload, UiLocale};
+use niridesk_ipc::{DockEdge, OsdPayload, UiLocale};
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::reclaim::{OSD_EPHEMERAL_TIMEOUT_MS, OSD_TIMEOUT_MS};
@@ -43,6 +43,9 @@ pub struct MicroOsdSurface {
     pub(super) level_bar: gtk4::LevelBar,
     pub(super) value_label: gtk4::Label,
     pub(super) locale: Cell<UiLocale>,
+    pub(super) rail_edge: Cell<DockEdge>,
+    pub(super) rail_visible: Cell<bool>,
+    pub(super) rail_exclusive_zone_px: Cell<i32>,
     pub(super) ephemeral: bool,
     pub(super) reduced_motion: Rc<Cell<bool>>,
     pub(super) timeout_ms: u64,
@@ -70,6 +73,9 @@ impl MicroOsdSurface {
             level_bar: widgets.level_bar,
             value_label: widgets.value_label,
             locale: Cell::new(locale),
+            rail_edge: Cell::new(DockEdge::Left),
+            rail_visible: Cell::new(true),
+            rail_exclusive_zone_px: Cell::new(0),
             ephemeral,
             reduced_motion: Rc::new(Cell::new(false)),
             timeout_ms: if ephemeral {
@@ -88,9 +94,27 @@ impl MicroOsdSurface {
         self.reduced_motion.set(reduced);
     }
 
-    /// Re-synchronize `Micro-OSD` bottom offset to the active monitor's logical height.
+    /// Re-synchronize `Micro-OSD` bottom offset to the active monitor height and rail clearance.
     pub fn sync_monitor_placement(&self) {
-        build::sync_monitor_margin(&self.window);
+        build::sync_monitor_margin(
+            &self.window,
+            self.rail_edge.get(),
+            self.rail_visible.get(),
+            self.rail_exclusive_zone_px.get(),
+        );
+    }
+
+    /// Update docked-rail clearance metadata so `exclusive_zone = -1` clears a visible Bottom rail.
+    pub fn sync_rail_clearance(
+        &self,
+        rail_edge: DockEdge,
+        rail_visible: bool,
+        rail_exclusive_zone_px: i32,
+    ) {
+        self.rail_edge.set(rail_edge);
+        self.rail_visible.set(rail_visible);
+        self.rail_exclusive_zone_px.set(rail_exclusive_zone_px);
+        self.sync_monitor_placement();
     }
 
     pub fn set_locale(&self, loc: UiLocale) {

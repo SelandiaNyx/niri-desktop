@@ -18,9 +18,11 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use super::input_handlers::icon_for_mode;
 use super::query_engine::PowerPrefix;
-use super::{clipboard_category_label, compute_omniray_top_margin};
+use super::{clipboard_category_label, compute_omniray_top_margin_for_edge};
 use crate::state::{OmniMode, ShellModel, UiEvent};
-use crate::surfaces::{init_layer_window, resolve_monitor_height_px};
+use crate::surfaces::{
+    compute_rail_exclusive_zone_px, init_layer_window, resolve_monitor_height_px,
+};
 
 pub(super) struct OmniRayChrome {
     pub window: gtk4::ApplicationWindow,
@@ -58,11 +60,25 @@ pub(super) fn build_omniray_chrome(
     );
 
     if gtk4_layer_shell::is_supported() {
-        window.set_exclusive_zone(0);
+        // Ignore Left/Right rail exclusive zones so Omni-Ray stays centered on the full monitor;
+        // vertical clearance below a visible Top rail is applied via Edge::Top margin.
+        let rail_ez = compute_rail_exclusive_zone_px(
+            model.snapshot.rail_visible,
+            model.snapshot.rail_style,
+            model.theme.corner_profile,
+            i32::from(model.theme.geometry.rail_width_px),
+            i32::from(model.theme.geometry.island_margin_px),
+        );
+        window.set_exclusive_zone(-1);
         window.set_anchor(Edge::Top, true);
         window.set_margin(
             Edge::Top,
-            compute_omniray_top_margin(resolve_monitor_height_px()),
+            compute_omniray_top_margin_for_edge(
+                resolve_monitor_height_px(),
+                model.snapshot.rail_edge,
+                model.snapshot.rail_visible,
+                rail_ez,
+            ),
         );
     }
 

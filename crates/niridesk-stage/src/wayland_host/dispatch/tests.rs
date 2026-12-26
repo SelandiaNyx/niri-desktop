@@ -51,3 +51,92 @@ fn rejects_non_finite_pointer_coords_and_bounds_event_queues() {
         Some((15.5, 7.0, 8.0))
     );
 }
+
+#[test]
+fn osd_scene_in_width_centers_exact_pill_and_clears_only_visible_bottom_rail() {
+    use niridesk_design::{ColorMode, EyeCareMode};
+    use niridesk_ipc::stage::StageOsdState;
+
+    use crate::cli::StageEdge;
+    use crate::overlay_layout::{
+        OSD_SURFACE_HEIGHT_PX, OVERLAY_SHADOW_PAD_PX, build_osd_scene_in_width,
+        compute_stage_osd_bottom_margin,
+    };
+
+    let state = StageWaylandState::new();
+    assert_eq!((state.osd_logical_w, state.osd_logical_h), (0, 0));
+
+    let theme = niridesk_design::default_preset().resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
+    let payloads = [
+        ("性能调度", Some("平衡"), None),
+        ("性能调度", Some("性能"), None),
+        ("性能调度", Some("游戏性能"), None),
+        ("性能调度（自动）", Some("游戏性能"), None),
+        ("音频输出", Some("125%"), Some(125.0 / 150.0)),
+    ];
+
+    for vp_w in [1024, 1920, 2560, 3072, 3440, 5120] {
+        for (title, val, progress) in payloads {
+            let scene = build_osd_scene_in_width(
+                &StageOsdState {
+                    title: title.to_string(),
+                    value_label: val.map(str::to_string),
+                    progress,
+                    swatch_rgb: if progress.is_none() { Some([57, 197, 187]) } else { None },
+                    ..StageOsdState::default()
+                },
+                &theme,
+                Some(vp_w),
+            );
+            let pill = scene.geometry.pills[0].rect;
+            assert_eq!(scene.geometry.surface_width, vp_w);
+            assert_eq!(scene.geometry.surface_height, OSD_SURFACE_HEIGHT_PX);
+            assert_eq!(scene.geometry.exclusive_zone, 0);
+            assert!(
+                (pill.x - (vp_w - pill.right())).abs() <= 1,
+                "pill not centered for vp_w={vp_w} title={title} val={val:?}: pill={pill:?}"
+            );
+            assert_eq!(pill.y, OVERLAY_SHADOW_PAD_PX);
+
+            for fill in &scene.fills {
+                assert!(fill.rect.x >= pill.x && fill.rect.right() <= pill.right());
+                assert!(fill.rect.y >= pill.y && fill.rect.bottom() <= pill.bottom());
+            }
+            for text in &scene.texts {
+                assert!(text.rect.x >= pill.x && text.rect.right() <= pill.right());
+                assert!(text.rect.y >= pill.y && text.rect.bottom() <= pill.bottom());
+            }
+            for meter in &scene.meters {
+                assert!(meter.track_rect.x >= pill.x && meter.track_rect.right() <= pill.right());
+                assert!(meter.track_rect.y >= pill.y && meter.track_rect.bottom() <= pill.bottom());
+            }
+            for br in scene.geometry.build_squircle_blur_rects(4.0) {
+                assert!(br.x >= pill.x && br.right() <= pill.right());
+                assert!(br.y >= pill.y && br.bottom() <= pill.bottom());
+            }
+        }
+    }
+
+    for narrow in [0, -50, 100] {
+        let s = build_osd_scene_in_width(&StageOsdState::default(), &theme, Some(narrow));
+        assert_eq!(s.geometry.surface_width, 256 + OVERLAY_SHADOW_PAD_PX * 2);
+        assert_eq!(s.geometry.pills[0].rect.x, OVERLAY_SHADOW_PAD_PX);
+    }
+    let huge = build_osd_scene_in_width(&StageOsdState::default(), &theme, Some(99_999));
+    assert_eq!(huge.geometry.surface_width, 16_384);
+    let hp = huge.geometry.pills[0].rect;
+    assert!((hp.x - (16_384 - hp.right())).abs() <= 1);
+
+    let pad = OVERLAY_SHADOW_PAD_PX;
+    for edge in [StageEdge::Top, StageEdge::Left, StageEdge::Right] {
+        assert_eq!(compute_stage_osd_bottom_margin(64, edge, true, 60), 64 - pad);
+        assert_eq!(compute_stage_osd_bottom_margin(64, edge, false, 60), 64 - pad);
+    }
+    assert_eq!(compute_stage_osd_bottom_margin(64, StageEdge::Bottom, true, 60), 64 + 60 - pad);
+    assert_eq!(compute_stage_osd_bottom_margin(64, StageEdge::Bottom, false, 60), 64 - pad);
+    assert_eq!(compute_stage_osd_bottom_margin(i32::MIN, StageEdge::Bottom, true, -20), 24 - pad);
+    assert_eq!(
+        compute_stage_osd_bottom_margin(i32::MAX, StageEdge::Bottom, true, i32::MAX),
+        160 + 256 - pad
+    );
+}

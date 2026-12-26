@@ -179,6 +179,12 @@ impl Dispatch<ZwlrLayerSurfaceV1, SurfaceKind> for StageWaylandState {
                         state.rail_configured = true;
                     }
                     SurfaceKind::Osd => {
+                        if width > 0 {
+                            state.osd_logical_w = clamp_logical_dim(width);
+                        }
+                        if height > 0 {
+                            state.osd_logical_h = clamp_logical_dim(height);
+                        }
                         state.osd_configured = true;
                     }
                     SurfaceKind::Tooltip => {

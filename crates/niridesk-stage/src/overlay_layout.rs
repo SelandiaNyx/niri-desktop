@@ -19,6 +19,8 @@ use crate::rail::{
     RailFillRect, RailMeterAxis, RailMeterBar, RailSceneLayout, RailTextAlign, RailTextDraw,
 };
 
+/// Total logical height of the `niridesk-stage-osd` layer surface (`pill_h + 2 * pad`).
+pub const OSD_SURFACE_HEIGHT_PX: i32 = 48 + OVERLAY_SHADOW_PAD_PX * 2;
 /// Transparent outer shadow padding shared with `niridesk-stage-rail` (`px`).
 pub const OVERLAY_SHADOW_PAD_PX: i32 = 14;
 /// Gap between the optical rail's exclusive zone edge and the tooltip pill (`px`).
@@ -79,8 +81,38 @@ fn color_f32(r: u8, g: u8, b: u8, a: f32) -> [f32; 4] {
     ]
 }
 
+/// Compute Layer-Shell bottom margin for `niridesk-stage-osd` (`exclusive_zone = -1`),
+/// compensating for `OVERLAY_SHADOW_PAD_PX` and clearing a visible Bottom rail.
+pub fn compute_stage_osd_bottom_margin(
+    bottom_margin_px: i32,
+    active_edge: StageEdge,
+    rail_visible: bool,
+    rail_exclusive_zone_px: i32,
+) -> i32 {
+    let rail_clearance = if active_edge == StageEdge::Bottom && rail_visible {
+        rail_exclusive_zone_px.clamp(0, 256)
+    } else {
+        0
+    };
+    bottom_margin_px
+        .clamp(24, 160)
+        .saturating_add(rail_clearance)
+        .saturating_sub(OVERLAY_SHADOW_PAD_PX)
+        .max(-OVERLAY_SHADOW_PAD_PX)
+}
+
 /// Build the pure single-pill optical `Micro-OSD` scene layout for `StageGpuPipeline`.
 pub fn build_osd_scene(state: &StageOsdState, theme: &ResolvedTheme) -> RailSceneLayout {
+    build_osd_scene_in_width(state, theme, None)
+}
+
+/// Build the pure single-pill optical `Micro-OSD` scene layout centered horizontally within an
+/// optional full-output `viewport_logical_w` (`None` keeps the tight `pill_w + 2 * pad` surface).
+pub fn build_osd_scene_in_width(
+    state: &StageOsdState,
+    theme: &ResolvedTheme,
+    viewport_logical_w: Option<i32>,
+) -> RailSceneLayout {
     let clean = state.sanitized();
     let pad = OVERLAY_SHADOW_PAD_PX;
     let has_progress = clean.progress.is_some();
@@ -97,11 +129,15 @@ pub fn build_osd_scene(state: &StageOsdState, theme: &ResolvedTheme) -> RailScen
         .saturating_add(16)
         .clamp(256, 360);
     let pill_h = 48;
-    let surface_w = pill_w + pad * 2;
-    let surface_h = pill_h + pad * 2;
+    let min_surface_w = pill_w + pad * 2;
+    let surface_w = viewport_logical_w
+        .filter(|&w| w > 0)
+        .map_or(min_surface_w, |w| w.clamp(min_surface_w, 16_384));
+    let surface_h = OSD_SURFACE_HEIGHT_PX;
+    let pill_x = (surface_w - pill_w) / 2;
     let radius = f32::from(theme.geometry.island_radius_px).clamp(12.0, 24.0);
 
-    let pill_rect = IntRect::new(pad, pad, pill_w, pill_h);
+    let pill_rect = IntRect::new(pill_x, pad, pill_w, pill_h);
     let geometry = StageSurfaceGeometry {
         edge: StageEdge::Bottom,
         surface_width: surface_w,
@@ -137,13 +173,13 @@ pub fn build_osd_scene(state: &StageOsdState, theme: &ResolvedTheme) -> RailScen
 
     // Subtle crisp glass rim border accent inside pill perimeter.
     fills.push(RailFillRect {
-        rect: IntRect::new(pad + 1, pad + 1, pill_w - 2, pill_h - 2),
+        rect: IntRect::new(pill_x + 1, pad + 1, pill_w - 2, pill_h - 2),
         radius_px: (radius - 1.0).max(8.0),
         rgba: color_f32(pal.surface_high.r, pal.surface_high.g, pal.surface_high.b, 0.28),
     });
 
     // Left visual indicator: either color-picker swatch circle or tone-tinted status badge.
-    let badge_x = pad + 14;
+    let badge_x = pill_x + 14;
     let badge_y = pad + (pill_h - 20) / 2;
     if let Some([r, g, b]) = clean.swatch_rgb {
         let luminance = 0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b);
@@ -176,8 +212,8 @@ pub fn build_osd_scene(state: &StageOsdState, theme: &ResolvedTheme) -> RailScen
     }
 
     let mid_x = badge_x + 30;
-    let right_pad = pad + 14;
-    let mid_w = (surface_w - right_pad - val_w - if val_w > 0 { 10 } else { 0 } - mid_x).max(60);
+    let inner_right = pill_x + pill_w - 14;
+    let mid_w = (inner_right - val_w - if val_w > 0 { 10 } else { 0 } - mid_x).max(60);
 
     if has_progress {
         texts.push(RailTextDraw {
@@ -214,7 +250,7 @@ pub fn build_osd_scene(state: &StageOsdState, theme: &ResolvedTheme) -> RailScen
 
     if !val_text.is_empty() && val_w > 0 {
         texts.push(RailTextDraw {
-            rect: IntRect::new(surface_w - right_pad - val_w, pad + 13, val_w, 22),
+            rect: IntRect::new(inner_right - val_w, pad + 13, val_w, 22),
             text: val_text.to_string(),
             logical_px: 12.5,
             bold: true,

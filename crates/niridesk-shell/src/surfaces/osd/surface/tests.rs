@@ -276,3 +276,33 @@ fn gtk_osd_click_through_prewarm_locale_and_drop_cleanup() {
         let _ = win_weak.upgrade();
     });
 }
+
+#[test]
+fn osd_bottom_margin_for_edge_clears_only_visible_bottom_rail() {
+    use crate::surfaces::osd::reclaim::{
+        compute_osd_bottom_margin, compute_osd_bottom_margin_for_edge,
+    };
+    use niridesk_ipc::DockEdge;
+
+    let base = compute_osd_bottom_margin(1080);
+    for edge in [DockEdge::Top, DockEdge::Left, DockEdge::Right] {
+        assert_eq!(compute_osd_bottom_margin_for_edge(1080, edge, true, 60), base);
+        assert_eq!(compute_osd_bottom_margin_for_edge(1080, edge, false, 60), base);
+    }
+    assert_eq!(
+        compute_osd_bottom_margin_for_edge(1080, DockEdge::Bottom, true, 60),
+        base + 60
+    );
+    assert_eq!(
+        compute_osd_bottom_margin_for_edge(1080, DockEdge::Bottom, false, 60),
+        base
+    );
+    assert_eq!(
+        compute_osd_bottom_margin_for_edge(1080, DockEdge::Bottom, true, -20),
+        base
+    );
+    assert_eq!(
+        compute_osd_bottom_margin_for_edge(1080, DockEdge::Bottom, true, i32::MAX),
+        base + 256
+    );
+}

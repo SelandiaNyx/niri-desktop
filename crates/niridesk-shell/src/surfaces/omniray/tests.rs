@@ -600,4 +600,42 @@ use niridesk_design::validate_single_language_copy;
         assert_eq!(resolve_clamped_scroll_target(50.0, 10.0, 80.0, 200.0), Some(10.0));
     }
 
+    #[test]
+    fn omniray_top_margin_for_edge_and_rail_ez_match_dock_rules() {
+        use super::{compute_omniray_top_margin, compute_omniray_top_margin_for_edge};
+        use crate::surfaces::compute_rail_exclusive_zone_px;
+        use niridesk_design::CornerProfile;
+        use niridesk_ipc::{DockEdge, RailStyle};
+
+        let base = compute_omniray_top_margin(1080);
+        for edge in [DockEdge::Bottom, DockEdge::Left, DockEdge::Right] {
+            assert_eq!(compute_omniray_top_margin_for_edge(1080, edge, true, 60), base);
+            assert_eq!(compute_omniray_top_margin_for_edge(1080, edge, false, 60), base);
+        }
+        assert_eq!(compute_omniray_top_margin_for_edge(1080, DockEdge::Top, true, 60), base + 60);
+        assert_eq!(compute_omniray_top_margin_for_edge(1080, DockEdge::Top, false, 60), base);
+        assert_eq!(compute_omniray_top_margin_for_edge(1080, DockEdge::Top, true, -10), base);
+        assert_eq!(
+            compute_omniray_top_margin_for_edge(1080, DockEdge::Top, true, i32::MAX),
+            base + 256
+        );
+
+        assert_eq!(
+            compute_rail_exclusive_zone_px(false, RailStyle::FloatingIslands, CornerProfile::SoftTactile, 48, 12),
+            0
+        );
+        assert_eq!(
+            compute_rail_exclusive_zone_px(true, RailStyle::FloatingIslands, CornerProfile::ArchitecturalCrisp, 48, 12),
+            60
+        );
+        assert_eq!(
+            compute_rail_exclusive_zone_px(true, RailStyle::UnifiedSpine, CornerProfile::SoftTactile, 48, 12),
+            56
+        );
+        assert_eq!(
+            compute_rail_exclusive_zone_px(true, RailStyle::UnifiedSpine, CornerProfile::ArchitecturalCrisp, 48, 12),
+            48
+        );
+    }
+
 

@@ -140,6 +140,7 @@ impl ShellCoordinator {
             &self.model,
             !(u.explicit_empty_reload || u.edge_changed || u.rail_style_changed),
         );
+        self.sync_overlay_rail_clearance();
         if self.is_quick_deck_open() {
             self.quick_deck.update_anchor(&self.model);
             self.quick_deck_anchor_dirty = false;

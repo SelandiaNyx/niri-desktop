@@ -279,6 +279,7 @@ impl ShellCoordinator {
             passkey,
         };
         coord.drain_css_errors();
+        coord.sync_overlay_rail_clearance();
         coord.sync_compositor_blur_all();
 
         let rc = Rc::new(RefCell::new(coord));

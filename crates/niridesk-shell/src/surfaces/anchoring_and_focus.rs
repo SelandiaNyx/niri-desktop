@@ -17,7 +17,34 @@ use std::time::Duration;
 
 use gtk4::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
-use niridesk_ipc::DockEdge;
+use niridesk_design::CornerProfile;
+use niridesk_ipc::{DockEdge, RailStyle};
+
+/// Compute the docked rail's effective exclusive zone (`0` when hidden), matching
+/// `rail/layout_reflow.rs` (`FloatingIslands` -> `island_margin_px`; `UnifiedSpine` -> `8` for
+/// `SoftTactile`, else `0`).
+pub(crate) fn compute_rail_exclusive_zone_px(
+    rail_visible: bool,
+    style: RailStyle,
+    corner_profile: CornerProfile,
+    rail_width_px: i32,
+    island_margin_px: i32,
+) -> i32 {
+    if !rail_visible {
+        return 0;
+    }
+    let inset = match style {
+        RailStyle::FloatingIslands => island_margin_px,
+        RailStyle::UnifiedSpine => {
+            if corner_profile == CornerProfile::SoftTactile {
+                8
+            } else {
+                0
+            }
+        }
+    };
+    rail_width_px.max(0).saturating_add(inset.max(0))
+}
 
 /// Select the preferred primary monitor index from `(valid, is_primary_or_first)` flags.
 pub(crate) fn select_preferred_monitor_index(monitors: &[(bool, bool)]) -> Option<u32> {

@@ -7,9 +7,31 @@
 use gtk4::prelude::*;
 
 use crate::daemon::ShellCoordinator;
-use crate::surfaces::{resolve_primary_gdk_monitor, sync_window_monitor};
+use crate::surfaces::{
+    compute_rail_exclusive_zone_px, resolve_primary_gdk_monitor, sync_window_monitor,
+};
 
 impl ShellCoordinator {
+    /// Active docked rail exclusive zone in logical pixels (`0` when hidden).
+    pub(in crate::daemon) fn active_rail_exclusive_zone_px(&self) -> i32 {
+        compute_rail_exclusive_zone_px(
+            self.model.snapshot.rail_visible,
+            self.model.snapshot.rail_style,
+            self.model.theme.corner_profile,
+            i32::from(self.model.theme.geometry.rail_width_px),
+            i32::from(self.model.theme.geometry.island_margin_px),
+        )
+    }
+
+    /// Synchronize centered `exclusive_zone = -1` overlays (`Omni-Ray` & GTK4 `Micro-OSD`)
+    /// with the active docked rail's edge, visibility, and exclusive zone thickness.
+    pub(in crate::daemon) fn sync_overlay_rail_clearance(&self) {
+        let edge = self.model.snapshot.rail_edge;
+        let vis = self.model.snapshot.rail_visible;
+        let ez = self.active_rail_exclusive_zone_px();
+        self.omniray.sync_rail_clearance(edge, vis, ez);
+        self.osd.sync_rail_clearance(edge, vis, ez);
+    }
     /// Rebind Layer-Shell surfaces after GDK monitor hotplug or DPMS wake without resurrecting an
     /// intentionally suspended static wallpaper while an external renderer owns the background.
     pub fn handle_monitors_changed(&mut self) {
@@ -46,8 +68,7 @@ impl ShellCoordinator {
             }
             self.rail.sync_dynamic_offsets();
         }
-        self.omniray.sync_monitor_placement();
-        self.osd.sync_monitor_placement();
+        self.sync_overlay_rail_clearance();
         if self.is_quick_deck_open() {
             self.quick_deck.update_anchor(&self.model);
             self.quick_deck_anchor_dirty = false;
