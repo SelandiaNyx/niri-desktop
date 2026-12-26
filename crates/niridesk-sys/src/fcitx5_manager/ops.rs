@@ -10,13 +10,13 @@
 
 use std::env;
 use std::path::Path;
-use std::process::Stdio;
 
 use tokio::process::Command;
 
 use crate::db::state_root_dir;
 use crate::fs_safe::resolve_xdg_dir_private_fallback;
 use crate::input_devices::{probe_fcitx5_diagnostics_in, probe_fcitx5_pid_in, restart_fcitx5};
+use crate::polkit::run_command_output_bounded_async;
 use crate::system_ops::{SystemOpsError, command_in_path};
 
 use super::config_codec::{
@@ -322,6 +322,8 @@ pub fn probe_fcitx5_full_state() -> Fcitx5FullState {
     )
 }
 
+const MAX_FCITX5_REMOTE_OUTPUT_BYTES: usize = 256 * 1024;
+
 /// Reload a running `fcitx5` daemon via `fcitx5-remote -r` when active (avoiding stale-memory
 /// overwrites on exit), or fall back to [`restart_fcitx5`] when stopped or `fcitx5-remote` is absent.
 pub async fn reload_or_restart_fcitx5() -> Result<Option<u32>, SystemOpsError> {
@@ -331,15 +333,18 @@ pub async fn reload_or_restart_fcitx5() -> Result<Option<u32>, SystemOpsError> {
 
     if running_pid.is_some() && command_in_path("fcitx5-remote") {
         let mut remote_cmd = Command::new("fcitx5-remote");
-        remote_cmd
-            .arg("-r")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let out = tokio::time::timeout(FCITX5_REMOTE_TIMEOUT, remote_cmd.output()).await;
+        remote_cmd.arg("-r");
+        // Preserve session environment (DBUS_SESSION_BUS_ADDRESS / WAYLAND_DISPLAY / XDG_RUNTIME_DIR)
+        // so `fcitx5-remote` reaches the running user daemon; bounded runner handles stdio + kill_on_drop + timeout.
+        let out = run_command_output_bounded_async(
+            remote_cmd,
+            FCITX5_REMOTE_TIMEOUT,
+            MAX_FCITX5_REMOTE_OUTPUT_BYTES,
+            "fcitx5-remote -r",
+        )
+        .await;
 
-        if let Ok(Ok(output)) = out
+        if let Ok(output) = out
             && output.status.success()
         {
             return Ok(probe_fcitx5_pid_in(Path::new(PROC_ROOT_PATH), Some(euid)));

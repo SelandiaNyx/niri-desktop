@@ -5,7 +5,7 @@
 # Responsibility:
 #   - Runs `check_rust_production_guards` against `Cargo.toml` and `crates/*/src` to enforce
 #     workspace lints, zero-GTK boundaries, GTK 4.12 / Adw 1.5 ABI floors, flattened CSS, and
-#     absence of forbidden runtime shortcuts.
+#     absence of forbidden runtime shortcuts (including unbounded `.output()`/`.wait_with_output()`).
 # Boundaries:
 #   - Sourced library only; reports via caller's `step_ok` and `step_fail`.
 # shellcheck disable=SC2154
@@ -176,8 +176,9 @@ check_rust_production_guards() {
     # Pre-filter candidate production files before running the full Rust lexical + #[cfg(test)]
     # parser in awk so normal --config runs finish in milliseconds with zero false positives.
     # Also powers the bounded-I/O regression gate (forbidding unbounded `fs::read` /
-    # `fs::read_to_string`) and the thread-spawn regression gate (forbidding bare panicking
-    # `thread::spawn(` / `std::thread::spawn(`) in non-test production code.
+    # `fs::read_to_string`), the thread-spawn regression gate (forbidding bare panicking
+    # `thread::spawn(` / `std::thread::spawn(`), and the command-output regression gate
+    # (forbidding unbounded `.output()` / `.wait_with_output()`) in non-test production code.
     local bounded_io_count=0
     local bio_file="" bio_rel=""
     for bio_file in "${prod_rs[@]}"; do
@@ -192,13 +193,14 @@ check_rust_production_guards() {
     local cand_file=""
     while IFS= read -r -d '' cand_file; do
         [[ -n "${cand_file}" ]] && candidate_rs+=("${cand_file}")
-    done < <({ printf '%s\0' "${prod_rs[@]}" | xargs -0 grep -lZE 'todo|unimplemented|pci-0000_00_02_0|pci-0000_03_00_0|0000:00:02\.0|0000:03:00\.0|/home/SelandiaNyx|"(DP-6|HDMI-A-1|eDP-1)"|(^|[^A-Za-z0-9_])(tokio::|std::)?fs::read(_to_string)?\(|(^|[^A-Za-z0-9_])(std::)?thread::spawn[[:space:]]*\(' 2>/dev/null || true; })
+    done < <({ printf '%s\0' "${prod_rs[@]}" | xargs -0 grep -lZE 'todo|unimplemented|pci-0000_00_02_0|pci-0000_03_00_0|0000:00:02\.0|0000:03:00\.0|/home/SelandiaNyx|"(DP-6|HDMI-A-1|eDP-1)"|(^|[^A-Za-z0-9_])(tokio::|std::)?fs::read(_to_string)?\(|(^|[^A-Za-z0-9_])(std::)?thread::spawn[[:space:]]*\(|\.(wait_with_)?output[[:space:]]*\(\)' 2>/dev/null || true; })
 
     local stub_hits=()
     local hardcode_hits=()
     local harness_notes=()
     local unbounded_io_hits=()
     local thread_spawn_hits=()
+    local cmd_output_hits=()
     if (( ${#candidate_rs[@]} > 0 )) && command -v awk >/dev/null 2>&1; then
         local tag="" hit_file="" hit_line="" hit_text=""
         while IFS=$'\t' read -r tag hit_file hit_line hit_text; do
@@ -210,6 +212,7 @@ check_rust_production_guards() {
                 HARNESS_NOTE) harness_notes+=("${rel_hit}:${hit_line}") ;;
                 UNBOUNDED_IO) unbounded_io_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
                 THREAD_SPAWN) thread_spawn_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
+                CMD_OUTPUT) cmd_output_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
             esac
         done < <(LC_ALL=C awk '
             function reset_file_state() {
@@ -436,6 +439,10 @@ check_rust_production_guards() {
                     code_no_str ~ /(^|[^A-Za-z0-9_])(std::)?thread::spawn[[:space:]]*\(/) {
                     printf "THREAD_SPAWN\t%s\t%d\t%s\n", FILENAME, FNR, $0
                 }
+                if (!skip_unbounded_io &&
+                    code_no_str ~ /\.(wait_with_)?output[[:space:]]*\(\)/) {
+                    printf "CMD_OUTPUT\t%s\t%d\t%s\n", FILENAME, FNR, $0
+                }
                 if (code_with_str ~ /pci-0000_00_02_0|pci-0000_03_00_0|0000:00:02\.0|0000:03:00\.0|\/home\/SelandiaNyx|"(HDMI-A-1|eDP-1)"/) {
                     printf "HARDCODE\t%s\t%d\t%s\n", FILENAME, FNR, $0
                 } else if (code_with_str ~ /"DP-6"/) {
@@ -493,6 +500,19 @@ check_rust_production_guards() {
         local tsh=""
         for tsh in "${thread_spawn_hits[@]}"; do
             step_fail "Forbidden bare thread::spawn()/std::thread::spawn() in production Rust code: ${tsh}"
+        done
+    fi
+
+    # Command-Output Permanent Regression Gate:
+    # Forbid unbounded `.output()` / `.wait_with_output()` in non-test production code. Use bounded
+    # child runners (`niridesk_sys::polkit` or timeout + stdout/stderr byte caps with
+    # `kill_on_drop(true)`) so stalled or noisy subprocesses cannot hang or exhaust memory.
+    if (( ${#cmd_output_hits[@]} == 0 )); then
+        step_ok "Zero unbounded .output()/.wait_with_output() calls in production Rust code (${bounded_io_count} files)"
+    else
+        local coh=""
+        for coh in "${cmd_output_hits[@]}"; do
+            step_fail "Forbidden unbounded .output()/.wait_with_output() in production Rust code: ${coh}"
         done
     fi
 

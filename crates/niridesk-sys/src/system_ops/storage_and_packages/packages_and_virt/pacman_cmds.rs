@@ -6,21 +6,25 @@
 //!   for an interactive user terminal.
 //! - **Safety boundaries**: Strictly rejects flag-injection package names and inserts `--` before
 //!   package arguments. Generates `-S --needed --` (never `-Sy <pkg>` partial upgrades) and
-//!   `-Rn --` (never blind `-Rns` cascade removals). All read-only subprocesses use `LC_ALL=C`,
-//!   `Stdio::null()` stdin, `kill_on_drop(true)`, and bounded timeouts.
+//!   `-Rn --` (never blind `-Rns` cascade removals). All read-only subprocesses use `LC_ALL=C`
+//!   and execute via `run_command_output_bounded_async` (null stdin, `kill_on_drop(true)`, bounded
+//!   timeouts and output caps).
 
 use std::collections::HashSet;
 use std::path::Path;
-use std::process::Stdio;
 use std::time::Duration;
 
 use tokio::process::Command;
 
+use crate::polkit::run_command_output_bounded_async;
 use crate::system_ops::{SystemOpsError, command_in_path, resolve_installed_terminal_exec_argv};
 
 use super::super::user_caches::measure_dir_non_symlink;
 use super::optional_tools::detect_optional_tools;
 use super::pacman_db::{ArchPackageReport, scan_installed_pacman_packages};
+
+/// Maximum stdout/stderr bytes captured per package list query (`pacman -Q*`, `checkupdates`).
+const MAX_PACKAGE_LIST_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 
 /// Validate, trim, and deduplicate Arch package identifiers while blocking option injection.
 pub(super) fn validate_arch_package_list(packages: &[&str]) -> Result<Vec<String>, SystemOpsError> {
@@ -102,80 +106,80 @@ pub fn build_terminal_uninstall_command(packages: &[&str]) -> Result<Vec<String>
 }
 
 /// Read-only Arch Linux package inventory (`/var/lib/pacman/local/*/desc`, `pacman -Qmq`, `pacman -Qtdq`,
-/// `checkupdates`) executed concurrently with bounded timeouts.
+/// `checkupdates`) executed concurrently with bounded timeouts and output caps.
 pub async fn probe_arch_packages(run_checkupdates: bool) -> ArchPackageReport {
     let orphan_fut = async {
-        if command_in_path("pacman")
-            && let Ok(Ok(out)) = tokio::time::timeout(
-                Duration::from_secs(4),
-                Command::new("pacman")
-                    .arg("-Qtdq")
-                    .env("LC_ALL", "C")
-                    .stdin(Stdio::null())
-                    .kill_on_drop(true)
-                    .output(),
-            )
-            .await
-            && out.status.success()
+        if !command_in_path("pacman") {
+            return Vec::new();
+        }
+        let mut cmd = Command::new("pacman");
+        cmd.arg("-Qtdq").env("LC_ALL", "C");
+        // Timeout, I/O error, and non-zero exit (e.g. no orphans) all degrade to an empty list.
+        match run_command_output_bounded_async(
+            cmd,
+            Duration::from_secs(4),
+            MAX_PACKAGE_LIST_OUTPUT_BYTES,
+            "pacman -Qtdq",
+        )
+        .await
         {
-            String::from_utf8_lossy(&out.stdout)
+            Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
                 .lines()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
         }
     };
 
     let foreign_fut = async {
-        if command_in_path("pacman")
-            && let Ok(Ok(out)) = tokio::time::timeout(
-                Duration::from_secs(4),
-                Command::new("pacman")
-                    .arg("-Qmq")
-                    .env("LC_ALL", "C")
-                    .stdin(Stdio::null())
-                    .kill_on_drop(true)
-                    .output(),
-            )
-            .await
-            && out.status.success()
+        if !command_in_path("pacman") {
+            return HashSet::new();
+        }
+        let mut cmd = Command::new("pacman");
+        cmd.arg("-Qmq").env("LC_ALL", "C");
+        // Timeout, I/O error, and non-zero exit degrade to an empty set.
+        match run_command_output_bounded_async(
+            cmd,
+            Duration::from_secs(4),
+            MAX_PACKAGE_LIST_OUTPUT_BYTES,
+            "pacman -Qmq",
+        )
+        .await
         {
-            String::from_utf8_lossy(&out.stdout)
+            Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
                 .lines()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
-                .collect::<HashSet<_>>()
-        } else {
-            HashSet::new()
+                .collect::<HashSet<_>>(),
+            _ => HashSet::new(),
         }
     };
 
     let updates_fut = async {
-        if run_checkupdates
-            && command_in_path("checkupdates")
-            && let Ok(Ok(out)) = tokio::time::timeout(
-                Duration::from_secs(10),
-                Command::new("checkupdates")
-                    .env("LC_ALL", "C")
-                    .stdin(Stdio::null())
-                    .kill_on_drop(true)
-                    .output(),
-            )
-            .await
-            && out.status.success()
+        if !run_checkupdates || !command_in_path("checkupdates") {
+            return Vec::new();
+        }
+        let mut cmd = Command::new("checkupdates");
+        cmd.env("LC_ALL", "C");
+        // Timeout, I/O error, and non-zero exit (e.g. exit 2 = up to date) degrade to empty.
+        match run_command_output_bounded_async(
+            cmd,
+            Duration::from_secs(10),
+            MAX_PACKAGE_LIST_OUTPUT_BYTES,
+            "checkupdates",
+        )
+        .await
         {
-            String::from_utf8_lossy(&out.stdout)
+            Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
                 .lines()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
-                .collect()
-        } else {
-            Vec::new()
+                .collect(),
+            _ => Vec::new(),
         }
     };
 

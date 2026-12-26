@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
@@ -14,6 +15,7 @@ use tokio::process::Command;
 use crate::apps_and_store::{ColorSwatchInfo, eval_omni_expression};
 use crate::db::{ColorSwatchRow, MAX_COLOR_SWATCHES, StateStore, state_root_dir};
 use crate::niri::NiriClient;
+use crate::polkit::{PkexecError, read_async_stream_bounded, run_command_output_bounded_async};
 
 use super::screenshot::{
     build_niridesk_capture_ocr_args, parse_niridesk_capture_ocr_output,
@@ -23,6 +25,31 @@ use super::{
     CAPTURE_INTERACTIVE_TIMEOUT, CAPTURE_OCR_TIMEOUT, CAPTURE_TOOL_TIMEOUT, CaptureError,
     command_in_path, current_unix_ms,
 };
+
+const MAX_TESSERACT_LIST_LANGS_BYTES: usize = 512 * 1024;
+const MAX_NIRIDESK_CAPTURE_OCR_BYTES: usize = 2 * 1024 * 1024;
+const MAX_OCR_PNG_INPUT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_OCR_STDOUT_BYTES: usize = 1024 * 1024;
+const MAX_OCR_STDERR_BYTES: usize = 256 * 1024;
+const MAX_TESSERACT_LANG_SPEC_LEN: usize = 64;
+const OCR_REAP_GRACE: Duration = Duration::from_millis(200);
+
+fn map_bounded_cmd_error(err: PkexecError) -> CaptureError {
+    match err {
+        PkexecError::Io(io_err) => CaptureError::Io(io_err),
+        other => CaptureError::CommandFailed(other.to_string()),
+    }
+}
+
+/// Validate a Tesseract `-l` language specification against flag injection and excessive length.
+fn is_safe_tesseract_lang_spec(spec: &str) -> bool {
+    !spec.is_empty()
+        && spec.len() <= MAX_TESSERACT_LANG_SPEC_LEN
+        && !spec.starts_with('-')
+        && spec
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-'))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OcrOutcome {
@@ -55,16 +82,16 @@ pub async fn list_installed_tesseract_langs() -> Result<Vec<String>, CaptureErro
     if !command_in_path("tesseract") {
         return Err(CaptureError::MissingTool("tesseract".into()));
     }
-    let out = tokio::time::timeout(
+    let mut cmd = Command::new("tesseract");
+    cmd.arg("--list-langs");
+    let out = run_command_output_bounded_async(
+        cmd,
         CAPTURE_TOOL_TIMEOUT,
-        Command::new("tesseract")
-            .arg("--list-langs")
-            .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .output(),
+        MAX_TESSERACT_LIST_LANGS_BYTES,
+        "tesseract --list-langs",
     )
     .await
-    .map_err(|_| CaptureError::CommandFailed("tesseract --list-langs timed out".into()))??;
+    .map_err(map_bounded_cmd_error)?;
     let combined = format!(
         "{}\n{}",
         String::from_utf8_lossy(&out.stdout),
@@ -82,14 +109,21 @@ pub fn resolve_ocr_language_spec(preferred: Option<&str>, installed: &[String]) 
         let valid_parts: Vec<&str> = pref
             .split('+')
             .map(str::trim)
-            .filter(|part| !part.is_empty() && (installed.is_empty() || has_lang(part)))
+            .filter(|part| {
+                !part.is_empty()
+                    && is_safe_tesseract_lang_spec(part)
+                    && (installed.is_empty() || has_lang(part))
+            })
             .collect();
         if !valid_parts.is_empty() {
-            return valid_parts.join("+");
+            let joined = valid_parts.join("+");
+            if is_safe_tesseract_lang_spec(&joined) {
+                return joined;
+            }
         }
     }
 
-    if has_lang("chi_sim") && has_lang("eng") {
+    let resolved = if has_lang("chi_sim") && has_lang("eng") {
         "chi_sim+eng".to_string()
     } else if has_lang("chi_sim") {
         "chi_sim".to_string()
@@ -98,9 +132,14 @@ pub fn resolve_ocr_language_spec(preferred: Option<&str>, installed: &[String]) 
     } else {
         installed
             .iter()
-            .find(|l| l.as_str() != "osd")
+            .find(|l| l.as_str() != "osd" && is_safe_tesseract_lang_spec(l))
             .cloned()
             .unwrap_or_else(|| "eng".to_string())
+    };
+    if is_safe_tesseract_lang_spec(&resolved) {
+        resolved
+    } else {
+        "eng".to_string()
     }
 }
 
@@ -109,8 +148,20 @@ pub async fn run_png_bytes_ocr(
     png_bytes: &[u8],
     preferred_lang: Option<&str>,
 ) -> Result<OcrOutcome, CaptureError> {
+    if png_bytes.len() > MAX_OCR_PNG_INPUT_BYTES {
+        return Err(CaptureError::CommandFailed(format!(
+            "OCR PNG input exceeds {MAX_OCR_PNG_INPUT_BYTES} byte limit (got {} bytes)",
+            png_bytes.len()
+        )));
+    }
+
     let installed = list_installed_tesseract_langs().await?;
-    let lang_spec = resolve_ocr_language_spec(preferred_lang, &installed);
+    let candidate_lang = resolve_ocr_language_spec(preferred_lang, &installed);
+    let lang_spec = if is_safe_tesseract_lang_spec(&candidate_lang) {
+        candidate_lang
+    } else {
+        "eng".to_string()
+    };
 
     let mut child = Command::new("tesseract")
         .args(["stdin", "stdout", "-l", &lang_spec])
@@ -120,24 +171,65 @@ pub async fn run_png_bytes_ocr(
         .kill_on_drop(true)
         .spawn()?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        tokio::time::timeout(CAPTURE_OCR_TIMEOUT, stdin.write_all(png_bytes))
-            .await
-            .map_err(|_| CaptureError::CommandFailed("tesseract stdin timed out".into()))??;
-        let _ = stdin.shutdown().await;
-    }
+    let stdin_pipe = child.stdin.take();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
 
-    let out = tokio::time::timeout(CAPTURE_OCR_TIMEOUT, child.wait_with_output())
-        .await
-        .map_err(|_| CaptureError::CommandFailed("tesseract timed out".into()))??;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    // Drive stdin write, bounded stdout/stderr draining, and child exit concurrently so large
+    // PNG inputs or verbose OCR output cannot deadlock pipes or trigger SIGPIPE.
+    let ocr_fut = async {
+        let write_stdin_fut = async {
+            if let Some(mut stdin) = stdin_pipe {
+                let res = stdin.write_all(png_bytes).await;
+                let _ = stdin.shutdown().await;
+                drop(stdin);
+                res
+            } else {
+                Ok(())
+            }
+        };
+        let stdout_fut = async {
+            match stdout_pipe {
+                Some(r) => read_async_stream_bounded(r, MAX_OCR_STDOUT_BYTES).await,
+                None => Vec::new(),
+            }
+        };
+        let stderr_fut = async {
+            match stderr_pipe {
+                Some(r) => read_async_stream_bounded(r, MAX_OCR_STDERR_BYTES).await,
+                None => Vec::new(),
+            }
+        };
+        tokio::join!(write_stdin_fut, stdout_fut, stderr_fut, child.wait())
+    };
+
+    let (stdin_res, stdout, stderr, status_res) =
+        match tokio::time::timeout(CAPTURE_OCR_TIMEOUT, ocr_fut).await {
+            Ok(res) => res,
+            Err(_) => {
+                let _ = child.start_kill();
+                if tokio::time::timeout(OCR_REAP_GRACE, child.wait())
+                    .await
+                    .is_err()
+                {
+                    tokio::spawn(async move {
+                        let _ = child.wait().await;
+                    });
+                }
+                return Err(CaptureError::CommandFailed("tesseract timed out".into()));
+            }
+        };
+
+    let status = status_res?;
+    if !status.success() {
+        let stderr_text = String::from_utf8_lossy(&stderr).trim().to_string();
         return Err(CaptureError::CommandFailed(format!(
-            "tesseract -l {lang_spec} failed: {stderr}"
+            "tesseract -l {lang_spec} failed: {stderr_text}"
         )));
     }
+    stdin_res?;
 
-    let recognized = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let recognized = String::from_utf8_lossy(&stdout).trim().to_string();
     Ok(OcrOutcome {
         text: recognized,
         language_used: lang_spec,
@@ -153,18 +245,16 @@ pub async fn run_screen_ocr(
     let bin = resolve_niridesk_capture_binary()
         .ok_or_else(|| CaptureError::MissingTool("niridesk-capture".into()))?;
     let args = build_niridesk_capture_ocr_args(preferred_lang);
-    let out = tokio::time::timeout(
+    let mut cmd = Command::new(&bin);
+    cmd.args(&args);
+    let out = run_command_output_bounded_async(
+        cmd,
         CAPTURE_INTERACTIVE_TIMEOUT,
-        Command::new(&bin)
-            .args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .output(),
+        MAX_NIRIDESK_CAPTURE_OCR_BYTES,
+        "niridesk-capture region --ocr",
     )
     .await
-    .map_err(|_| CaptureError::CommandFailed("niridesk-capture OCR timed out".into()))??;
+    .map_err(map_bounded_cmd_error)?;
     parse_niridesk_capture_ocr_output(
         &out.stdout,
         &out.stderr,

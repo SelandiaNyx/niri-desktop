@@ -8,7 +8,6 @@ use std::env;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -384,19 +383,19 @@ pub async fn apply_echo_cancel_guard(
     .await
     .map_err(|e| AudioError::Io(std::io::Error::other(e.to_string())))??;
 
-    let (service_restarted, restart_notice) = match tokio::time::timeout(
+    let mut cmd = Command::new("systemctl");
+    cmd.args(["--user", "try-restart", "pipewire.service"])
+        .env("LC_ALL", "C");
+    let (service_restarted, restart_notice) = match crate::polkit::run_command_output_bounded_async(
+        cmd,
         Duration::from_secs(SYSTEMCTL_TIMEOUT_SECS),
-        Command::new("systemctl")
-            .args(["--user", "try-restart", "pipewire.service"])
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .output(),
+        1024 * 1024,
+        "systemctl --user try-restart pipewire.service",
     )
     .await
     {
-        Ok(Ok(out)) if out.status.success() => (true, None),
-        Ok(Ok(out)) => {
+        Ok(out) if out.status.success() => (true, None),
+        Ok(out) => {
             let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
             (
                 false,
@@ -407,11 +406,12 @@ pub async fn apply_echo_cancel_guard(
                 }),
             )
         }
-        Ok(Err(err)) => (false, Some(err.to_string())),
-        Err(_) => (
+        Err(crate::polkit::PkexecError::TimedOut { .. }) => (
             false,
             Some("systemctl --user try-restart pipewire.service timed out".to_string()),
         ),
+        Err(crate::polkit::PkexecError::Io(err)) => (false, Some(err.to_string())),
+        Err(err) => (false, Some(err.to_string())),
     };
 
     Ok(EchoCancelApplyOutcome {

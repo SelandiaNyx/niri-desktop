@@ -6,14 +6,22 @@
 //! - **Explicitly does NOT touch**: Never executes privileged system-unit mutations
 //!   (`systemd_ctrl.rs`).
 
-use std::process::Stdio;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::process::Command;
 
+use crate::polkit::{PkexecError, run_command_output_bounded_async};
 use crate::system_ops::{SystemOpsError, command_in_path, is_safe_systemd_unit_name};
+
+fn map_bounded_err(err: PkexecError, timeout_msg: impl FnOnce() -> String) -> SystemOpsError {
+    match err {
+        PkexecError::Io(io_err) => SystemOpsError::Io(io_err),
+        PkexecError::TimedOut { .. } => SystemOpsError::CommandFailed(timeout_msg()),
+        other => SystemOpsError::CommandFailed(other.to_string()),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -55,13 +63,12 @@ pub async fn systemctl_is_active(unit: &str, user_scope: bool) -> bool {
     if user_scope {
         cmd.arg("--user");
     }
-    let Ok(Ok(out)) = tokio::time::timeout(
+    cmd.args(["is-active", unit]).env("LC_ALL", "C");
+    let Ok(out) = run_command_output_bounded_async(
+        cmd,
         Duration::from_secs(4),
-        cmd.args(["is-active", unit])
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .output(),
+        2 * 1024 * 1024,
+        "systemctl is-active",
     )
     .await
     else {
@@ -82,22 +89,22 @@ pub async fn list_systemd_services(
     if user_scope {
         cmd.arg("--user");
     }
-    let out = tokio::time::timeout(
+    cmd.args([
+        "list-units",
+        "--type=service,timer",
+        "--all",
+        "--no-pager",
+        "--output=json",
+    ])
+    .env("LC_ALL", "C");
+    let out = run_command_output_bounded_async(
+        cmd,
         Duration::from_secs(8),
-        cmd.args([
-            "list-units",
-            "--type=service,timer",
-            "--all",
-            "--no-pager",
-            "--output=json",
-        ])
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output(),
+        2 * 1024 * 1024,
+        "systemctl list-units",
     )
     .await
-    .map_err(|_| SystemOpsError::CommandFailed("systemctl list-units timed out".into()))??;
+    .map_err(|err| map_bounded_err(err, || "systemctl list-units timed out".into()))?;
 
     let Ok(arr) = serde_json::from_slice::<Vec<Value>>(&out.stdout) else {
         return Ok(Vec::new());
@@ -159,23 +166,25 @@ pub async fn control_systemd_user_unit(
             "invalid systemd unit identifier: {unit}"
         )));
     }
-    let out = tokio::time::timeout(
+    let mut cmd = Command::new("systemctl");
+    cmd.args(["--user", action.as_cli_verb(), unit])
+        .env("LC_ALL", "C");
+    let out = run_command_output_bounded_async(
+        cmd,
         Duration::from_secs(15),
-        Command::new("systemctl")
-            .args(["--user", action.as_cli_verb(), unit])
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .output(),
+        2 * 1024 * 1024,
+        "systemctl --user",
     )
     .await
-    .map_err(|_| {
-        SystemOpsError::CommandFailed(format!(
-            "systemctl --user {} {} timed out",
-            action.as_cli_verb(),
-            unit
-        ))
-    })??;
+    .map_err(|err| {
+        map_bounded_err(err, || {
+            format!(
+                "systemctl --user {} {} timed out",
+                action.as_cli_verb(),
+                unit
+            )
+        })
+    })?;
     if !out.status.success() {
         return Err(SystemOpsError::CommandFailed(
             String::from_utf8_lossy(&out.stderr).trim().to_string(),
@@ -367,15 +376,15 @@ pub async fn query_journalctl_logs(
         cmd.args(["-p", &prio.min(7).to_string()]);
     }
 
-    let out = tokio::time::timeout(
+    cmd.env("LC_ALL", "C");
+    let out = run_command_output_bounded_async(
+        cmd,
         Duration::from_secs(8),
-        cmd.env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .output(),
+        2 * 1024 * 1024,
+        "journalctl",
     )
     .await
-    .map_err(|_| SystemOpsError::CommandFailed("journalctl timed out".into()))??;
+    .map_err(|err| map_bounded_err(err, || "journalctl timed out".into()))?;
     let text = String::from_utf8_lossy(&out.stdout);
     Ok(parse_journalctl_json_lines(&text, &filter.keyword))
 }

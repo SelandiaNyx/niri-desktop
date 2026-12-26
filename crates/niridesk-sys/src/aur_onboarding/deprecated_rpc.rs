@@ -4,7 +4,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::process::Stdio;
 use std::sync::Arc;
 
 use tokio::process::Command;
@@ -14,6 +13,7 @@ use tokio::task::JoinSet;
 use crate::app_store_and_netsec::repo_upgrade::{
     RepoSearchResult, is_protected_core_package, parse_pacman_ss_output, validate_arch_package_name,
 };
+use crate::polkit::{DEFAULT_MAX_OUTPUT_BYTES, PkexecError, run_command_output_bounded_async};
 use crate::system_ops::{SystemOpsError, command_in_path};
 use super::deprecated_rank::{
     AurRpcPackageInfo, DeprecatedPackagesAuditReport, FlaggedPackageAuditItem,
@@ -29,6 +29,7 @@ use super::{
 };
 
 const MAX_AUR_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PACMAN_QM_BYTES: usize = 2 * 1024 * 1024;
 
 async fn run_aur_curl_get(url: &str) -> Result<String, SystemOpsError> {
     let parsed = crate::http_client::validate_http_url_scheme(url, true)
@@ -117,10 +118,15 @@ async fn search_official_repo_for_stem(stem: &str) -> Vec<RepoSearchResult> {
     let mut cmd = Command::new("pacman");
     cmd.args(["-Ss", "--color", "never", "--", stem])
         .env("LC_ALL", "C")
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
-    let Ok(Ok(out)) = tokio::time::timeout(PACMAN_CMD_TIMEOUT, cmd.output()).await else {
+        .env("NO_COLOR", "1");
+    let Ok(out) = run_command_output_bounded_async(
+        cmd,
+        PACMAN_CMD_TIMEOUT,
+        DEFAULT_MAX_OUTPUT_BYTES,
+        "pacman -Ss",
+    )
+    .await
+    else {
         return Vec::new();
     };
     if !out.status.success() {
@@ -158,54 +164,44 @@ pub async fn audit_foreign_packages_and_replacements() -> DeprecatedPackagesAudi
         };
     }
 
-    let qm_out = tokio::time::timeout(
+    let mut qm_cmd = Command::new("pacman");
+    qm_cmd.arg("-Qm").env("LC_ALL", "C");
+    let qm_out = run_command_output_bounded_async(
+        qm_cmd,
         PACMAN_CMD_TIMEOUT,
-        Command::new("pacman")
-            .arg("-Qm")
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .output(),
+        MAX_PACMAN_QM_BYTES,
+        "pacman -Qm",
     )
     .await;
 
+    let empty_report = |warning: String| DeprecatedPackagesAuditReport {
+        total_foreign: 0,
+        flagged: Vec::new(),
+        healthy_count: 0,
+        aur_reachable: false,
+        warning: Some(warning),
+    };
     let mut foreign_pkgs = match qm_out {
-        Ok(Ok(out)) if out.status.success() => {
+        Ok(out) if out.status.success() => {
             parse_pacman_qm_output(&String::from_utf8_lossy(&out.stdout))
         }
         // `pacman -Qm` exits 1 with empty stdout when zero foreign packages are installed.
-        Ok(Ok(out)) if out.status.code() == Some(1) && out.stdout.is_empty() => Vec::new(),
-        Ok(Ok(out)) => {
+        Ok(out) if out.status.code() == Some(1) && out.stdout.is_empty() => Vec::new(),
+        Ok(out) => {
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return DeprecatedPackagesAuditReport {
-                total_foreign: 0,
-                flagged: Vec::new(),
-                healthy_count: 0,
-                aur_reachable: false,
-                warning: Some(if err.is_empty() {
-                    "pacman -Qm exited with an error".to_string()
-                } else {
-                    err
-                }),
-            };
+            return empty_report(if err.is_empty() {
+                "pacman -Qm exited with an error".to_string()
+            } else {
+                err
+            });
         }
-        Ok(Err(e)) => {
-            return DeprecatedPackagesAuditReport {
-                total_foreign: 0,
-                flagged: Vec::new(),
-                healthy_count: 0,
-                aur_reachable: false,
-                warning: Some(e.to_string()),
+        Err(e) => {
+            let msg = match e {
+                PkexecError::TimedOut { .. } => "pacman -Qm timed out".to_string(),
+                PkexecError::Io(io) => io.to_string(),
+                other => other.to_string(),
             };
-        }
-        Err(_) => {
-            return DeprecatedPackagesAuditReport {
-                total_foreign: 0,
-                flagged: Vec::new(),
-                healthy_count: 0,
-                aur_reachable: false,
-                warning: Some("pacman -Qm timed out".to_string()),
-            };
+            return empty_report(msg);
         }
     };
 

@@ -8,18 +8,22 @@
 //! - **Explicitly does NOT own**: `AudioController` state (`mod.rs`), `libpulse` mixer operations
 //!   (`mixer.rs`), or persistent WirePlumber/PipeWire drop-in configs (`audio_guard.rs`).
 //! - **Safety & degradation invariants**:
-//!   - Every `pw-metadata` subprocess enforces `LC_ALL=C`, `Stdio::null()` stdin, `kill_on_drop(true)`,
+//!   - Every `pw-metadata` subprocess runs via `crate::polkit::run_command_output_bounded_async`
+//!     with `LC_ALL=C`, `Stdio::null()` stdin, `kill_on_drop(true)`, a `256 KiB` output cap,
 //!     and a `4 s` timeout.
 //!   - Failed queries degrade silently to `PipeWireClockSettings::default()`; forced values of `0`
 //!     normalize to `None` (PipeWire's "automatic / unforced" sentinel).
 
 use std::collections::HashMap;
-use std::process::Stdio;
 use std::time::Duration;
 
 use tokio::process::Command;
 
 use crate::audio::{AudioError, PipeWireClockSettings};
+use crate::polkit::{PkexecError, run_command_output_bounded_async};
+
+const PW_METADATA_TIMEOUT: Duration = Duration::from_secs(4);
+const MAX_PW_METADATA_OUTPUT_BYTES: usize = 256 * 1024;
 
 /// Return `true` only for state-bearing audio topology events (`sink`, `source`, `sink-input`, `server`, `card`).
 pub fn is_relevant_pactl_event(line: &str) -> bool {
@@ -35,14 +39,13 @@ pub fn is_relevant_pactl_event(line: &str) -> bool {
 
 /// Read PipeWire runtime clock settings via `pw-metadata -n settings 0`.
 pub async fn query_pipewire_clock_settings() -> PipeWireClockSettings {
-    let Ok(Ok(output)) = tokio::time::timeout(
-        Duration::from_secs(4),
-        Command::new("pw-metadata")
-            .args(["-n", "settings", "0"])
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .output(),
+    let mut cmd = Command::new("pw-metadata");
+    cmd.args(["-n", "settings", "0"]).env("LC_ALL", "C");
+    let Ok(output) = run_command_output_bounded_async(
+        cmd,
+        PW_METADATA_TIMEOUT,
+        MAX_PW_METADATA_OUTPUT_BYTES,
+        "pw-metadata -n settings 0",
     )
     .await
     else {
@@ -89,17 +92,21 @@ pub fn parse_pw_metadata_settings(stdout: &str) -> PipeWireClockSettings {
 }
 
 pub(super) async fn run_pw_metadata_set(key: &str, value: &str) -> Result<(), AudioError> {
-    let output = tokio::time::timeout(
-        Duration::from_secs(4),
-        Command::new("pw-metadata")
-            .args(["-n", "settings", "0", key, value])
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .output(),
+    let mut cmd = Command::new("pw-metadata");
+    cmd.args(["-n", "settings", "0", key, value])
+        .env("LC_ALL", "C");
+    let output = run_command_output_bounded_async(
+        cmd,
+        PW_METADATA_TIMEOUT,
+        MAX_PW_METADATA_OUTPUT_BYTES,
+        "pw-metadata",
     )
     .await
-    .map_err(|_| AudioError::CommandFailed("pw-metadata timed out".into()))??;
+    .map_err(|err| match err {
+        PkexecError::TimedOut { .. } => AudioError::CommandFailed("pw-metadata timed out".into()),
+        PkexecError::Io(io_err) => AudioError::Io(io_err),
+        other => AudioError::CommandFailed(format!("pw-metadata {key}={value} failed: {other}")),
+    })?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();

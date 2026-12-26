@@ -8,8 +8,9 @@
 //! - **Does NOT own**: Flatpak/Docker/Podman/Waydroid domain parsers (`flatpak.rs`,
 //!   `containers.rs`, `waydroid.rs`).
 //! - **Safety & degradation boundaries**: All subprocesses use `LC_ALL=C`, `NO_COLOR=1`,
-//!   `Stdio::null()`, `kill_on_drop(true)`, and bounded `tokio::time::timeout`; `pre_exec` calls
-//!   only async-signal-safe `libc::setsid()`.
+//!   `Stdio::null()`, `kill_on_drop(true)`, bounded stdout/stderr (4 MiB per stream), and bounded
+//!   timeouts via `crate::polkit::run_command_output_bounded_async`; `pre_exec` calls only
+//!   async-signal-safe `libc::setsid()`.
 
 use std::env;
 use std::ffi::OsStr;
@@ -22,6 +23,7 @@ use std::time::Duration;
 
 use tokio::process::Command;
 
+use crate::polkit::PkexecError;
 use crate::system_ops::SystemOpsError;
 
 pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
@@ -154,20 +156,28 @@ pub(super) async fn run_cmd_captured(
     label: &str,
 ) -> Result<CapturedOutput, SystemOpsError> {
     let mut cmd = Command::new(program);
-    cmd.args(args)
-        .env("LC_ALL", "C")
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
+    cmd.args(args).env("LC_ALL", "C").env("NO_COLOR", "1");
 
-    let out = tokio::time::timeout(timeout, cmd.output())
-        .await
-        .map_err(|_| {
-            SystemOpsError::CommandFailed(format!(
-                "timed out after {}s while running {label}",
-                timeout.as_secs()
-            ))
-        })??;
+    // Bound stdout/stderr at 4 MiB per stream while draining surplus bytes so children never stall
+    // on full pipes or exhaust memory; `run_command_output_bounded_async` also enforces
+    // `Stdio::null()`, `kill_on_drop(true)`, and bounded timeout reaping.
+    let out = crate::polkit::run_command_output_bounded_async(
+        cmd,
+        timeout,
+        4 * 1024 * 1024,
+        label,
+    )
+    .await
+    .map_err(|err| match err {
+        PkexecError::TimedOut {
+            timeout_secs,
+            label,
+        } => SystemOpsError::CommandFailed(format!(
+            "timed out after {timeout_secs}s while running {label}"
+        )),
+        PkexecError::Io(io_err) => SystemOpsError::Io(io_err),
+        other => SystemOpsError::CommandFailed(other.to_string()),
+    })?;
 
     Ok(CapturedOutput {
         success: out.status.success(),

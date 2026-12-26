@@ -50,12 +50,11 @@ optdepends=(
   'tesseract: offline OCR text recognition in niridesk-capture'
   'tesseract-data-eng: English OCR language pack'
   'tesseract-data-chi_sim: Simplified Chinese OCR language pack'
-  'gpu-screen-recorder: hardware VA-API/NVENC screen recording'
   'power-profiles-daemon: CPU EPP and 4-stage performance profiles'
   'scx-scheds: sched_ext low-latency BPF schedulers'
   'mangohud: in-game telemetry overlay presets'
   'gamemode: automatic CPU/GPU game performance mode'
-  'ffmpeg: video wallpaper thumbnail extraction'
+  'ffmpeg: native VA-API/NVENC screen recording and video wallpaper thumbnail extraction'
 )
 install='niridesk.install'
 source=("${url}/releases/download/v${pkgver}/niridesk-${pkgver}-x86_64.tar.zst")

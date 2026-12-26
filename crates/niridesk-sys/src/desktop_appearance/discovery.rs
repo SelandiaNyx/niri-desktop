@@ -9,11 +9,11 @@
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::time::Duration;
 
 use tokio::process::Command;
 
+use crate::polkit::run_command_output_bounded_async;
 use crate::system_ops::command_in_path;
 
 use super::types_and_validation::{
@@ -175,6 +175,8 @@ pub fn parse_fc_list_fonts(
     }
 }
 
+const MAX_COMMAND_OUTPUT_BYTES: usize = 1024 * 1024;
+
 pub(super) async fn run_bounded_stdout(
     bin: &str,
     args: &[&str],
@@ -184,12 +186,10 @@ pub(super) async fn run_bounded_stdout(
         return None;
     }
     let mut cmd = Command::new(bin);
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let out = tokio::time::timeout(timeout, cmd.output()).await.ok()?.ok()?;
+    cmd.args(args);
+    let out = run_command_output_bounded_async(cmd, timeout, MAX_COMMAND_OUTPUT_BYTES, bin)
+        .await
+        .ok()?;
     if !out.status.success() {
         return None;
     }

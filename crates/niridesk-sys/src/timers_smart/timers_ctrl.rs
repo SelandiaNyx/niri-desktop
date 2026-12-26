@@ -2,18 +2,18 @@
 //!
 //! - **Owns**: Concurrent `systemctl list-timers` / `list-units` / `list-unit-files` enumeration,
 //!   validated `enable --now` / `disable --now` / `start` invocation builders, and execution via
-//!   bounded `tokio::process::Command` (user scope) or `crate::polkit::run_pkexec_strict_async`
-//!   (system scope).
+//!   `crate::polkit::run_command_output_bounded_async` (user scope) or
+//!   `crate::polkit::run_pkexec_strict_async` (system scope).
 //! - **Does NOT own**: Pure JSON/text parsing and unit validators (`timers_parse.rs`), `.service`
 //!   management (`systemd_ctrl.rs`), or SMART/fstab probing (`smart_nvme.rs`, `fstab.rs`).
 //! - **Safety & degradation boundaries**: Protected critical system timers reject `disable`;
 //!   missing `systemctl` or `pkexec` returns empty lists (probes) or typed errors (mutations).
 
 use std::collections::{HashMap, HashSet};
-use std::process::Stdio;
 
 use tokio::process::Command;
 
+use crate::polkit::{PkexecError, run_command_output_bounded_async};
 use crate::system_ops::SystemOpsError;
 use crate::systemd_ctrl::{list_systemd_unit_enablement, lookup_unit_enablement};
 
@@ -26,6 +26,9 @@ use super::{
     POLKIT_CONTROL_TIMEOUT, SUBPROCESS_PROBE_TIMEOUT, USER_CONTROL_TIMEOUT, command_in_path,
     current_unix_usec,
 };
+
+/// Per-pipe stdout/stderr ceiling for `systemctl` timer probes and user-scope control commands.
+const MAX_TIMER_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 
 /// List both active and configured `*.timer` units in `scope`, merging `systemctl list-timers`,
 /// `list-units --type=timer`, and `list-unit-files --type=timer`.
@@ -48,10 +51,14 @@ pub async fn list_systemd_timers(scope: TimerScope) -> Vec<SystemdTimerInfo> {
             "--no-pager",
             "--output=json",
         ])
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
-        tokio::time::timeout(SUBPROCESS_PROBE_TIMEOUT, cmd.output()).await
+        .env("LC_ALL", "C");
+        run_command_output_bounded_async(
+            cmd,
+            SUBPROCESS_PROBE_TIMEOUT,
+            MAX_TIMER_OUTPUT_BYTES,
+            "systemctl list-timers --output=json",
+        )
+        .await
     };
 
     let units_json_fut = async {
@@ -66,10 +73,14 @@ pub async fn list_systemd_timers(scope: TimerScope) -> Vec<SystemdTimerInfo> {
             "--no-pager",
             "--output=json",
         ])
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
-        tokio::time::timeout(SUBPROCESS_PROBE_TIMEOUT, cmd.output()).await
+        .env("LC_ALL", "C");
+        run_command_output_bounded_async(
+            cmd,
+            SUBPROCESS_PROBE_TIMEOUT,
+            MAX_TIMER_OUTPUT_BYTES,
+            "systemctl list-units --type=timer --output=json",
+        )
+        .await
     };
 
     let enablement_fut = list_systemd_unit_enablement(user_scope);
@@ -78,7 +89,7 @@ pub async fn list_systemd_timers(scope: TimerScope) -> Vec<SystemdTimerInfo> {
         tokio::join!(timers_json_fut, units_json_fut, enablement_fut);
 
     let mut timers = match timers_res {
-        Ok(Ok(out)) if out.status.success() => {
+        Ok(out) if out.status.success() => {
             let stdout = String::from_utf8_lossy(&out.stdout);
             match parse_timers_json(&stdout, scope, now_usec) {
                 Ok(parsed) => parsed,
@@ -89,7 +100,7 @@ pub async fn list_systemd_timers(scope: TimerScope) -> Vec<SystemdTimerInfo> {
     };
 
     let unit_states = match units_res {
-        Ok(Ok(out)) if out.status.success() => {
+        Ok(out) if out.status.success() => {
             parse_timer_units_state_json(&String::from_utf8_lossy(&out.stdout))
         }
         _ => HashMap::new(),
@@ -161,10 +172,15 @@ async fn list_timers_text_fallback(user_scope: bool, scope: TimerScope) -> Vec<S
         cmd.arg("--user");
     }
     cmd.args(["list-timers", "--all", "--no-pager"])
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
-    let Ok(Ok(out)) = tokio::time::timeout(SUBPROCESS_PROBE_TIMEOUT, cmd.output()).await else {
+        .env("LC_ALL", "C");
+    let Ok(out) = run_command_output_bounded_async(
+        cmd,
+        SUBPROCESS_PROBE_TIMEOUT,
+        MAX_TIMER_OUTPUT_BYTES,
+        "systemctl list-timers",
+    )
+    .await
+    else {
         return Vec::new();
     };
     if !out.status.success() {
@@ -287,14 +303,17 @@ async fn run_systemctl_invocation(
     }
 
     let mut cmd = Command::new(program);
-    cmd.args(&args)
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
+    cmd.args(&args).env("LC_ALL", "C");
 
-    let out = tokio::time::timeout(timeout, cmd.output())
+    let out = run_command_output_bounded_async(cmd, timeout, MAX_TIMER_OUTPUT_BYTES, desc)
         .await
-        .map_err(|_| SystemOpsError::CommandFailed(format!("timed out running {desc}")))??;
+        .map_err(|err| match err {
+            PkexecError::Io(io_err) => SystemOpsError::Io(io_err),
+            PkexecError::TimedOut { .. } => {
+                SystemOpsError::CommandFailed(format!("timed out running {desc}"))
+            }
+            other => SystemOpsError::CommandFailed(other.to_string()),
+        })?;
 
     if !out.status.success() {
         let code = out.status.code().unwrap_or(-1);

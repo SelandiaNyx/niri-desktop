@@ -6,18 +6,18 @@
 //! - **Does NOT own**: Core 4 `DefaultAppRole` handling (`kdl_and_prefs`), `/proc/bus/input`
 //!   parsing (`proc_input.rs`), or Fcitx5 diagnostics (`fcitx5.rs`).
 //! - **Safety boundaries**: Validates `.desktop` IDs against path traversal, leading `-`, and
-//!   control bytes; caps `.desktop` reads at `256 KiB`; sets timeouts and `kill_on_drop(true)` on
-//!   all `xdg-mime` calls.
+//!   control bytes; caps `.desktop` reads and `xdg-mime` stdout/stderr at `256 KiB` with timeouts
+//!   and `kill_on_drop(true)` via [`run_command_output_bounded_async`].
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use tokio::task::JoinSet;
 
+use crate::polkit::{PkexecError, run_command_output_bounded_async};
 use crate::system_ops::{SystemOpsError, command_in_path};
 
 use super::proc_input::{MAX_TEXT_FILE_BYTES, SUBPROCESS_TIMEOUT, read_bounded_utf8};
@@ -121,17 +121,16 @@ pub async fn query_extended_default_apps() -> HashMap<ExtendedMimeRole, Option<S
     for role in ExtendedMimeRole::ALL {
         let primary_mime = role.primary_mime();
         set.spawn(async move {
-            let val = tokio::time::timeout(
+            let mut cmd = Command::new("xdg-mime");
+            cmd.args(["query", "default", primary_mime]);
+            let val = run_command_output_bounded_async(
+                cmd,
                 SUBPROCESS_TIMEOUT,
-                Command::new("xdg-mime")
-                    .args(["query", "default", primary_mime])
-                    .stdin(Stdio::null())
-                    .kill_on_drop(true)
-                    .output(),
+                MAX_TEXT_FILE_BYTES,
+                "xdg-mime query default",
             )
             .await
             .ok()
-            .and_then(Result::ok)
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .filter(|s| !s.is_empty());
@@ -157,16 +156,22 @@ pub async fn set_extended_default_app(
             "xdg-mime is not installed".into(),
         ));
     }
-    let res = tokio::time::timeout(
+    let mut cmd = Command::new("xdg-mime");
+    cmd.args(&args);
+    let res = run_command_output_bounded_async(
+        cmd,
         Duration::from_secs(3),
-        Command::new("xdg-mime")
-            .args(&args)
-            .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .output(),
+        MAX_TEXT_FILE_BYTES,
+        "xdg-mime default",
     )
     .await
-    .map_err(|_| SystemOpsError::CommandFailed("xdg-mime timed out".into()))??;
+    .map_err(|err| match err {
+        PkexecError::TimedOut { .. } => {
+            SystemOpsError::CommandFailed("xdg-mime timed out".into())
+        }
+        PkexecError::Io(io_err) => SystemOpsError::Io(io_err),
+        other => SystemOpsError::CommandFailed(other.to_string()),
+    })?;
     if !res.status.success() {
         return Err(SystemOpsError::CommandFailed(
             String::from_utf8_lossy(&res.stderr).trim().to_string(),

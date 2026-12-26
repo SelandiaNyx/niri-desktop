@@ -5,7 +5,9 @@
 //!   `execute_color_pick`, `format_picked_color_osd_label`, and `dispatch_picked_color_to_shell`.
 //! - **Does NOT own**: CLI routing (`dispatch.rs`) or launcher resolution (`launcher.rs`).
 //! - **Safety invariants**: Rejects non-finite RGB channels, skips symlinks when reading
-//!   `omni_frontend_state.json`, and bounds `wl-copy` subprocess writes to 2s with `kill_on_drop(true)`.
+//!   `omni_frontend_state.json`, reads `niri msg --json pick-color` through concurrent `64 KiB`
+//!   draining pipes with a generous 180s interactive timeout (kill+reap on expiry), and bounds
+//!   `wl-copy` subprocess writes to 2s with `kill_on_drop(true)`.
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -15,10 +17,37 @@ use std::time::Duration;
 use niridesk_ipc::{
     DaemonRequest, DaemonResponse, IpcClient, MonkeyAction, OsdPayload, UiLocale,
 };
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 use super::launcher::find_executable_in_path;
 use super::{CtlError, PickedColor, resolve_active_cli_locale};
 use crate::cli::{ColorFormat, OutputFormat};
+
+const MAX_PICK_COLOR_STREAM_BYTES: usize = 64 * 1024;
+const PICK_COLOR_TIMEOUT: Duration = Duration::from_secs(180);
+const PICK_COLOR_REAP_GRACE: Duration = Duration::from_millis(200);
+
+/// Read up to `cap` bytes from an async pipe while draining any surplus bytes into a small
+/// stack scratch buffer until EOF so `niri` never hits premature `SIGPIPE` and memory stays capped.
+async fn read_pipe_bounded<R: AsyncRead + Unpin>(mut reader: R, cap: usize) -> Vec<u8> {
+    let mut kept = Vec::new();
+    let mut scratch = vec![0_u8; 4096];
+    loop {
+        match reader.read(&mut scratch).await {
+            Ok(0) => break,
+            Ok(n) => {
+                let rem = cap.saturating_sub(kept.len());
+                if rem > 0 {
+                    let take = n.min(rem);
+                    kept.extend_from_slice(&scratch[..take]);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    kept
+}
 
 impl PickedColor {
     pub fn to_hex(self) -> String {
@@ -164,18 +193,59 @@ pub(super) async fn execute_color_pick(
     explicit_fmt: Option<ColorFormat>,
     output_format: OutputFormat,
 ) -> Result<(), CtlError> {
-    let niri_output = tokio::process::Command::new("niri")
+    let mut child = tokio::process::Command::new("niri")
         .args(["msg", "--json", "pick-color"])
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
-        .output()
-        .await
+        .spawn()
         .map_err(|e| {
             CtlError::ColorPick(format!("failed to invoke 'niri msg --json pick-color': {e}"))
         })?;
 
-    if !niri_output.status.success() {
-        let stderr = String::from_utf8_lossy(&niri_output.stderr);
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    // Generous interactive timeout: users may take well over 5s to choose a pixel.
+    let waited = tokio::time::timeout(PICK_COLOR_TIMEOUT, async {
+        let out_fut = async {
+            match stdout_pipe {
+                Some(pipe) => read_pipe_bounded(pipe, MAX_PICK_COLOR_STREAM_BYTES).await,
+                None => Vec::new(),
+            }
+        };
+        let err_fut = async {
+            match stderr_pipe {
+                Some(pipe) => read_pipe_bounded(pipe, MAX_PICK_COLOR_STREAM_BYTES).await,
+                None => Vec::new(),
+            }
+        };
+        let (raw_out, raw_err, status_res) = tokio::join!(out_fut, err_fut, child.wait());
+        status_res.map(|status| (raw_out, raw_err, status))
+    })
+    .await;
+
+    let (raw_out, raw_err, status) = match waited {
+        Ok(Ok(tuple)) => tuple,
+        Ok(Err(e)) => {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(PICK_COLOR_REAP_GRACE, child.wait()).await;
+            return Err(CtlError::ColorPick(format!(
+                "failed to wait on 'niri msg --json pick-color': {e}"
+            )));
+        }
+        Err(_) => {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(PICK_COLOR_REAP_GRACE, child.wait()).await;
+            return Err(CtlError::ColorPick(format!(
+                "'niri msg --json pick-color' timed out after {}s",
+                PICK_COLOR_TIMEOUT.as_secs()
+            )));
+        }
+    };
+
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&raw_err);
         let detail = stderr.trim();
         return Err(CtlError::ColorPick(if detail.is_empty() {
             "color pick cancelled".to_string()
@@ -184,7 +254,7 @@ pub(super) async fn execute_color_pick(
         }));
     }
 
-    let stdout = String::from_utf8_lossy(&niri_output.stdout);
+    let stdout = String::from_utf8_lossy(&raw_out);
     let color = parse_niri_picked_color(&stdout)?;
     let fmt = explicit_fmt.unwrap_or_else(read_preferred_picker_format);
     let formatted = color.format(fmt);

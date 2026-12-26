@@ -9,7 +9,6 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
-use std::process::Stdio;
 
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
@@ -476,11 +475,15 @@ pub async fn probe_wireguard_interfaces() -> Vec<WireGuardInterfaceInfo> {
             return Vec::new();
         }
         let mut cmd = Command::new("wg");
-        cmd.args(["show", "all", "dump"])
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .kill_on_drop(true);
-        let Ok(Ok(out)) = tokio::time::timeout(WG_PROBE_TIMEOUT, cmd.output()).await else {
+        cmd.args(["show", "all", "dump"]).env("LC_ALL", "C");
+        let Ok(out) = crate::polkit::run_command_output_bounded_async(
+            cmd,
+            WG_PROBE_TIMEOUT,
+            512 * 1024,
+            "wg show all dump",
+        )
+        .await
+        else {
             return Vec::new();
         };
         if !out.status.success() {

@@ -100,10 +100,10 @@ fn resolve_bin_in_path(bin: &str) -> Option<PathBuf> {
 }
 
 /// Read up to `max_bytes` from `reader` into a `Vec<u8>`, draining any surplus bytes in a fixed
-/// 4 KiB stack buffer so the child process does not deadlock on a full pipe.
+/// 4 KiB heap buffer so the child process does not deadlock on a full pipe.
 pub fn read_stream_bounded<R: Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
     let mut kept = Vec::new();
-    let mut chunk = [0_u8; 4096];
+    let mut chunk = vec![0_u8; 4096];
     loop {
         match reader.read(&mut chunk) {
             Ok(0) => break,
@@ -126,7 +126,7 @@ where
     R: tokio::io::AsyncRead + Unpin,
 {
     let mut kept = Vec::new();
-    let mut chunk = [0_u8; 4096];
+    let mut chunk = vec![0_u8; 4096];
     loop {
         match reader.read(&mut chunk).await {
             Ok(0) => break,
@@ -257,7 +257,7 @@ pub async fn run_command_output_bounded_async(
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
-    let wait_fut = async {
+    let wait_fut = Box::pin(async {
         let out_fut = async {
             match stdout_pipe {
                 Some(r) => read_async_stream_bounded(r, max_output_bytes).await,
@@ -277,7 +277,7 @@ pub async fn run_command_output_bounded_async(
             stdout,
             stderr,
         })
-    };
+    });
 
     match tokio::time::timeout(timeout, wait_fut).await {
         Ok(res) => Ok(res?),

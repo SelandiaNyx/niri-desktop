@@ -58,18 +58,22 @@ pub fn render_display_settings_kdl(outputs: &[DisplayOutputConfig]) -> String {
 /// Validate a Niri KDL configuration file using the host `niri validate -c <path>` binary.
 pub async fn validate_niri_config(config_path: impl AsRef<Path>) -> Result<(), NiriError> {
     let path = config_path.as_ref();
-    let output = tokio::time::timeout(
+    let mut cmd = Command::new("niri");
+    cmd.arg("validate").arg("-c").arg(path);
+    let output = crate::polkit::run_command_output_bounded_async(
+        cmd,
         std::time::Duration::from_secs(5),
-        Command::new("niri")
-            .arg("validate")
-            .arg("-c")
-            .arg(path)
-            .stdin(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .output(),
+        1024 * 1024,
+        "niri validate",
     )
     .await
-    .map_err(|_| NiriError::ValidationFailed("niri validate timed out".into()))??;
+    .map_err(|err| match err {
+        crate::polkit::PkexecError::TimedOut { .. } => {
+            NiriError::ValidationFailed("niri validate timed out".into())
+        }
+        crate::polkit::PkexecError::Io(io_err) => NiriError::Io(io_err),
+        other => NiriError::Io(std::io::Error::other(other.to_string())),
+    })?;
 
     if output.status.success() {
         return Ok(());

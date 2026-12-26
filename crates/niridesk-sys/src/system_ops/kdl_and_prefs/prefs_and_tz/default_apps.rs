@@ -6,18 +6,22 @@
 //! - **Explicitly does NOT own**: Extended MIME roles (`input_devices::mime_roles`), `.desktop`
 //!   file parsing, or JSON appearance/language preferences.
 //! - **Safety invariants**: Rejects empty, option-like (`-`), path-containing (`/`), or
-//!   non-`.desktop` entry IDs before spawning `xdg-mime`; bounds every subprocess with
-//!   `tokio::time::timeout`, `Stdio::null()`, and `kill_on_drop(true)`.
+//!   non-`.desktop` entry IDs before spawning `xdg-mime`; bounds every subprocess via
+//!   `polkit::run_command_output_bounded_async` (hard timeout, `Stdio::null()`, `kill_on_drop(true)`,
+//!   and 256 KiB stdout/stderr pipe cap).
 
 use std::collections::HashMap;
-use std::process::Stdio;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use tokio::task::JoinSet;
 
+use crate::polkit::{PkexecError, run_command_output_bounded_async};
 use crate::system_ops::{SystemOpsError, command_in_path};
+
+/// Maximum stdout/stderr bytes captured from each `xdg-mime` invocation.
+const MAX_XDG_MIME_OUTPUT_BYTES: usize = 256 * 1024;
 
 /// XDG MIME default application categories managed in Studio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -71,17 +75,16 @@ pub async fn query_default_apps() -> HashMap<DefaultAppRole, Option<String>> {
     for role in DefaultAppRole::ALL {
         let primary_mime = role.mime_types()[0];
         set.spawn(async move {
-            let val = tokio::time::timeout(
+            let mut cmd = Command::new("xdg-mime");
+            cmd.args(["query", "default", primary_mime]);
+            let val = run_command_output_bounded_async(
+                cmd,
                 Duration::from_secs(2),
-                Command::new("xdg-mime")
-                    .args(["query", "default", primary_mime])
-                    .stdin(Stdio::null())
-                    .kill_on_drop(true)
-                    .output(),
+                MAX_XDG_MIME_OUTPUT_BYTES,
+                "xdg-mime query default",
             )
             .await
             .ok()
-            .and_then(Result::ok)
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .filter(|s| !s.is_empty());
@@ -117,14 +120,21 @@ pub async fn set_default_app(
         ));
     }
     let mut cmd = Command::new("xdg-mime");
-    cmd.arg("default")
-        .arg(trimmed)
-        .args(role.mime_types())
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
-    let res = tokio::time::timeout(Duration::from_secs(5), cmd.output())
-        .await
-        .map_err(|_| SystemOpsError::CommandFailed("xdg-mime default timed out".into()))??;
+    cmd.arg("default").arg(trimmed).args(role.mime_types());
+    let res = run_command_output_bounded_async(
+        cmd,
+        Duration::from_secs(5),
+        MAX_XDG_MIME_OUTPUT_BYTES,
+        "xdg-mime default",
+    )
+    .await
+    .map_err(|err| match err {
+        PkexecError::Io(io_err) => SystemOpsError::Io(io_err),
+        PkexecError::TimedOut { .. } => {
+            SystemOpsError::CommandFailed("xdg-mime default timed out".into())
+        }
+        other => SystemOpsError::CommandFailed(other.to_string()),
+    })?;
     if !res.status.success() {
         return Err(SystemOpsError::CommandFailed(
             String::from_utf8_lossy(&res.stderr).trim().to_string(),

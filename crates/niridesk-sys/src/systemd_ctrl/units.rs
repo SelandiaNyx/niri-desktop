@@ -7,16 +7,20 @@ use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::process::Stdio;
 use std::time::Duration;
 
 use serde_json::Value;
 use tokio::process::Command;
 
+use crate::polkit::{PkexecError, run_command_output_bounded_async};
 use crate::system_ops::{SystemOpsError, SystemdUnitAction};
 
 /// Hard cap (`32 KiB`) on `systemctl cat` unit file output returned to the UI.
 pub const MAX_UNIT_DEFINITION_BYTES: usize = 32 * 1024;
+/// Hard cap (`2 MiB`) on bulk `systemctl list-unit-files --output=json` output.
+const MAX_LIST_UNITS_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+/// Hard cap (`1 MiB`) on single-unit `systemctl` query/control output.
+const MAX_SINGLE_UNIT_OUTPUT_BYTES: usize = 1024 * 1024;
 
 pub(super) fn command_in_path(bin: &str) -> bool {
     if bin.is_empty() || bin == "." || bin == ".." || bin.contains('/') || bin.contains('\0') {
@@ -179,20 +183,23 @@ pub async fn control_systemd_unit(
     }
 
     let mut cmd = Command::new(program);
-    cmd.args(&args)
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
+    cmd.args(&args).env("LC_ALL", "C");
 
-    let out = tokio::time::timeout(timeout, cmd.output())
-        .await
-        .map_err(|_| {
-            SystemOpsError::CommandFailed(format!(
-                "timed out running {} {} {unit}",
-                program,
-                action.as_cli_verb()
-            ))
-        })??;
+    let label = format!("{program} {} {unit}", action.as_cli_verb());
+    let out = run_command_output_bounded_async(
+        cmd,
+        timeout,
+        MAX_SINGLE_UNIT_OUTPUT_BYTES,
+        &label,
+    )
+    .await
+    .map_err(|err| match err {
+        PkexecError::Io(io_err) => SystemOpsError::Io(io_err),
+        PkexecError::TimedOut { .. } => {
+            SystemOpsError::CommandFailed(format!("timed out running {label}"))
+        }
+        other => SystemOpsError::CommandFailed(other.to_string()),
+    })?;
 
     if !out.status.success() {
         let code = out.status.code().unwrap_or(-1);
@@ -277,11 +284,21 @@ pub async fn list_systemd_unit_enablement(user_scope: bool) -> HashMap<String, S
         "--no-pager",
         "--output=json",
     ])
-    .env("LC_ALL", "C")
-    .stdin(Stdio::null())
-    .kill_on_drop(true);
+    .env("LC_ALL", "C");
 
-    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(5), cmd.output()).await else {
+    let label = if user_scope {
+        "systemctl --user list-unit-files"
+    } else {
+        "systemctl list-unit-files"
+    };
+    let Ok(out) = run_command_output_bounded_async(
+        cmd,
+        Duration::from_secs(5),
+        MAX_LIST_UNITS_OUTPUT_BYTES,
+        label,
+    )
+    .await
+    else {
         return HashMap::new();
     };
     if !out.status.success() {
@@ -328,16 +345,27 @@ pub async fn inspect_systemd_unit_definition(
     if user_scope {
         cmd.arg("--user");
     }
-    cmd.args(["cat", "--no-pager", unit])
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
+    cmd.args(["cat", "--no-pager", unit]).env("LC_ALL", "C");
 
-    let out = tokio::time::timeout(Duration::from_secs(4), cmd.output())
-        .await
-        .map_err(|_| {
+    let label = if user_scope {
+        format!("systemctl --user cat {unit}")
+    } else {
+        format!("systemctl cat {unit}")
+    };
+    let out = run_command_output_bounded_async(
+        cmd,
+        Duration::from_secs(4),
+        MAX_SINGLE_UNIT_OUTPUT_BYTES,
+        &label,
+    )
+    .await
+    .map_err(|err| match err {
+        PkexecError::Io(io_err) => SystemOpsError::Io(io_err),
+        PkexecError::TimedOut { .. } => {
             SystemOpsError::CommandFailed(format!("timed out reading unit definition for {unit}"))
-        })??;
+        }
+        other => SystemOpsError::CommandFailed(other.to_string()),
+    })?;
 
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();

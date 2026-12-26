@@ -15,7 +15,6 @@ use std::fs;
 use std::net::IpAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::Stdio;
 use std::time::Duration;
 
 use tokio::process::Command;
@@ -255,17 +254,22 @@ pub async fn restart_xdg_portal_user() -> Result<(), SystemOpsError> {
 
     let mut cmd = Command::new("systemctl");
     cmd.args(["--user", "restart", "xdg-desktop-portal.service"])
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
+        .env("LC_ALL", "C");
 
-    let out = tokio::time::timeout(Duration::from_secs(10), cmd.output())
-        .await
-        .map_err(|_| {
-            SystemOpsError::CommandFailed(
-                "timed out restarting user xdg-desktop-portal.service".into(),
-            )
-        })??;
+    let out = crate::polkit::run_command_output_bounded_async(
+        cmd,
+        Duration::from_secs(10),
+        1024 * 1024,
+        "systemctl",
+    )
+    .await
+    .map_err(|err| match err {
+        crate::polkit::PkexecError::TimedOut { .. } => SystemOpsError::CommandFailed(
+            "timed out restarting user xdg-desktop-portal.service".into(),
+        ),
+        crate::polkit::PkexecError::Io(io_err) => SystemOpsError::Io(io_err),
+        other => SystemOpsError::CommandFailed(other.to_string()),
+    })?;
 
     if !out.status.success() {
         return Err(SystemOpsError::CommandFailed(

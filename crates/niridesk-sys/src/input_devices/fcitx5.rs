@@ -6,9 +6,9 @@
 //!   (honoring `fcitx5.service` when active).
 //! - **Does NOT own**: `/proc/bus/input/devices` parsing (`proc_input.rs`), extended MIME roles
 //!   (`mime_roles.rs`), or profile mutation/addon management (`fcitx5_manager/`).
-//! - **Safety boundaries**: Caps profile reads at `256 KiB`, enforces `FCITX5_RESTART_TIMEOUT`
-//!   and `kill_on_drop(true)` on subprocesses, and executes only async-signal-safe `libc::setsid()`
-//!   inside `pre_exec`.
+//! - **Safety boundaries**: Caps profile reads and subprocess output at `256 KiB` (via
+//!   `run_command_output_bounded_async`), enforces `FCITX5_RESTART_TIMEOUT` / `SUBPROCESS_TIMEOUT`
+//!   and `kill_on_drop(true)`, and executes only async-signal-safe `libc::setsid()` in `pre_exec`.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -21,6 +21,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
+use crate::polkit::{PkexecError, run_command_output_bounded_async};
 use crate::system_ops::{SystemOpsError, command_in_path};
 
 use super::proc_input::{MAX_TEXT_FILE_BYTES, SUBPROCESS_TIMEOUT, read_bounded_utf8};
@@ -397,6 +398,12 @@ pub async fn restart_fcitx5() -> Result<Option<u32>, SystemOpsError> {
         ));
     }
 
+    let map_run_err = |err: PkexecError, timeout_msg: &str| match err {
+        PkexecError::TimedOut { .. } => SystemOpsError::CommandFailed(timeout_msg.into()),
+        PkexecError::Io(io_err) => SystemOpsError::Io(io_err),
+        other => SystemOpsError::CommandFailed(other.to_string()),
+    };
+
     // Honor systemd user supervision if active (some desktop setups run `fcitx5.service`).
     if command_in_path("systemctl") {
         let is_unit_active = tokio::time::timeout(
@@ -415,18 +422,16 @@ pub async fn restart_fcitx5() -> Result<Option<u32>, SystemOpsError> {
         .is_some_and(|st| st.success());
 
         if is_unit_active {
-            let out = tokio::time::timeout(
+            let mut restart_cmd = Command::new("systemctl");
+            restart_cmd.args(["--user", "restart", "fcitx5.service"]);
+            let out = run_command_output_bounded_async(
+                restart_cmd,
                 FCITX5_RESTART_TIMEOUT,
-                Command::new("systemctl")
-                    .args(["--user", "restart", "fcitx5.service"])
-                    .stdin(Stdio::null())
-                    .kill_on_drop(true)
-                    .output(),
+                MAX_TEXT_FILE_BYTES,
+                "systemctl restart fcitx5",
             )
             .await
-            .map_err(|_| {
-                SystemOpsError::CommandFailed("systemctl restart fcitx5 timed out".into())
-            })??;
+            .map_err(|err| map_run_err(err, "systemctl restart fcitx5 timed out"))?;
             if !out.status.success() {
                 return Err(SystemOpsError::CommandFailed(
                     String::from_utf8_lossy(&out.stderr).trim().to_string(),
@@ -441,10 +446,7 @@ pub async fn restart_fcitx5() -> Result<Option<u32>, SystemOpsError> {
     }
 
     let mut cmd = Command::new("fcitx5");
-    cmd.args(["-d", "-r"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+    cmd.args(["-d", "-r"]);
     // SAFETY: `pre_exec` runs post-fork pre-exec and calls only async-signal-safe `libc::setsid()`.
     unsafe {
         cmd.pre_exec(|| {
@@ -452,10 +454,14 @@ pub async fn restart_fcitx5() -> Result<Option<u32>, SystemOpsError> {
             Ok(())
         });
     }
-    let child = cmd.spawn()?;
-    let output = tokio::time::timeout(FCITX5_RESTART_TIMEOUT, child.wait_with_output())
-        .await
-        .map_err(|_| SystemOpsError::CommandFailed("fcitx5 -d -r timed out".into()))??;
+    let output = run_command_output_bounded_async(
+        cmd,
+        FCITX5_RESTART_TIMEOUT,
+        MAX_TEXT_FILE_BYTES,
+        "fcitx5 -d -r",
+    )
+    .await
+    .map_err(|err| map_run_err(err, "fcitx5 -d -r timed out"))?;
     if !output.status.success() {
         let err_msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(SystemOpsError::CommandFailed(if err_msg.is_empty() {

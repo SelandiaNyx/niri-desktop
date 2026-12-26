@@ -4,14 +4,18 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::process::Stdio;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::process::Command;
 
+use crate::polkit::run_command_output_bounded_async;
+
 use super::units::command_in_path;
+
+/// Cap stdout/stderr captured from `systemd-analyze` and `snapper` probes to 2 MiB.
+const MAX_PROBE_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BootBlameEntry {
@@ -193,37 +197,35 @@ pub async fn probe_boot_performance(limit: usize) -> BootPerformanceReport {
         return BootPerformanceReport::default();
     }
 
-    let time_fut = tokio::time::timeout(
+    let mut time_cmd = Command::new("systemd-analyze");
+    time_cmd.arg("time").env("LC_ALL", "C");
+    let time_fut = run_command_output_bounded_async(
+        time_cmd,
         Duration::from_secs(4),
-        Command::new("systemd-analyze")
-            .arg("time")
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .output(),
+        MAX_PROBE_OUTPUT_BYTES,
+        "systemd-analyze time",
     );
 
-    let blame_fut = tokio::time::timeout(
+    let mut blame_cmd = Command::new("systemd-analyze");
+    blame_cmd.arg("blame").env("LC_ALL", "C");
+    let blame_fut = run_command_output_bounded_async(
+        blame_cmd,
         Duration::from_secs(4),
-        Command::new("systemd-analyze")
-            .arg("blame")
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .output(),
+        MAX_PROBE_OUTPUT_BYTES,
+        "systemd-analyze blame",
     );
 
     let (time_res, blame_res) = tokio::join!(time_fut, blame_fut);
 
     let time_summary = match time_res {
-        Ok(Ok(out)) if out.status.success() => {
+        Ok(out) if out.status.success() => {
             parse_systemd_analyze_time(&String::from_utf8_lossy(&out.stdout))
         }
         _ => BootTimeSummary::default(),
     };
 
     let blame_entries = match blame_res {
-        Ok(Ok(out)) if out.status.success() => {
+        Ok(out) if out.status.success() => {
             parse_systemd_analyze_blame(&String::from_utf8_lossy(&out.stdout), limit)
         }
         _ => Vec::new(),
@@ -352,14 +354,15 @@ pub async fn probe_snapper_snapshots(limit: usize) -> Vec<SnapperSnapshotEntry> 
     }
 
     let mut configs = Vec::new();
-    if let Ok(Ok(out)) = tokio::time::timeout(
+    let mut list_configs_cmd = Command::new("snapper");
+    list_configs_cmd
+        .args(["--jsonout", "list-configs"])
+        .env("LC_ALL", "C");
+    if let Ok(out) = run_command_output_bounded_async(
+        list_configs_cmd,
         Duration::from_secs(2),
-        Command::new("snapper")
-            .args(["--jsonout", "list-configs"])
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .output(),
+        MAX_PROBE_OUTPUT_BYTES,
+        "snapper list-configs",
     )
     .await
         && out.status.success()
@@ -386,14 +389,13 @@ pub async fn probe_snapper_snapshots(limit: usize) -> Vec<SnapperSnapshotEntry> 
 
     let mut all_entries = Vec::new();
     if configs.is_empty() {
-        if let Ok(Ok(out)) = tokio::time::timeout(
+        let mut list_cmd = Command::new("snapper");
+        list_cmd.args(["--jsonout", "list"]).env("LC_ALL", "C");
+        if let Ok(out) = run_command_output_bounded_async(
+            list_cmd,
             Duration::from_secs(3),
-            Command::new("snapper")
-                .args(["--jsonout", "list"])
-                .env("LC_ALL", "C")
-                .stdin(Stdio::null())
-                .kill_on_drop(true)
-                .output(),
+            MAX_PROBE_OUTPUT_BYTES,
+            "snapper list",
         )
         .await
             && out.status.success()
@@ -402,14 +404,15 @@ pub async fn probe_snapper_snapshots(limit: usize) -> Vec<SnapperSnapshotEntry> 
         }
     } else {
         for cfg in configs.into_iter().take(4) {
-            if let Ok(Ok(out)) = tokio::time::timeout(
+            let mut list_cfg_cmd = Command::new("snapper");
+            list_cfg_cmd
+                .args(["--jsonout", "-c", &cfg, "list"])
+                .env("LC_ALL", "C");
+            if let Ok(out) = run_command_output_bounded_async(
+                list_cfg_cmd,
                 Duration::from_secs(3),
-                Command::new("snapper")
-                    .args(["--jsonout", "-c", &cfg, "list"])
-                    .env("LC_ALL", "C")
-                    .stdin(Stdio::null())
-                    .kill_on_drop(true)
-                    .output(),
+                MAX_PROBE_OUTPUT_BYTES,
+                "snapper -c list",
             )
             .await
                 && out.status.success()

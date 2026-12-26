@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
 use crate::niri::{NiriAction, NiriClient};
+use crate::polkit::{PkexecError, run_command_output_bounded_async};
 
 use super::ocr_and_color::OcrOutcome;
 use super::{
@@ -283,18 +284,22 @@ pub async fn capture_region_screenshot(
     fs::create_dir_all(&target_dir)?;
     let planned_path = unique_capture_path(&target_dir, "Screenshot", "png");
     let args = build_niridesk_capture_region_args(&planned_path, open_in_satty);
-    let out = tokio::time::timeout(
+    let mut cmd = Command::new(&bin);
+    cmd.args(&args);
+    let out = run_command_output_bounded_async(
+        cmd,
         CAPTURE_INTERACTIVE_TIMEOUT,
-        Command::new(&bin)
-            .args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .output(),
+        1024 * 1024,
+        "niridesk-capture",
     )
     .await
-    .map_err(|_| CaptureError::CommandFailed("niridesk-capture timed out".into()))??;
+    .map_err(|err| match err {
+        PkexecError::TimedOut { .. } => {
+            CaptureError::CommandFailed("niridesk-capture timed out".into())
+        }
+        PkexecError::Io(io_err) => CaptureError::Io(io_err),
+        other => CaptureError::CommandFailed(other.to_string()),
+    })?;
     parse_niridesk_capture_region_output(
         &out.stdout,
         &out.stderr,
