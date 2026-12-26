@@ -161,6 +161,36 @@ fn infer_effective_dns_preset_handles_whitespace_entries() {
         infer_effective_dns_preset(&mock_iface(Some("192.168.1.1"), &[""])),
         None
     );
+    // Empty or whitespace-only gateway and DNS pairs must not match AutomaticDhcp.
+    assert_eq!(
+        infer_effective_dns_preset(&mock_iface(Some(""), &[""])),
+        None
+    );
+    assert_eq!(
+        infer_effective_dns_preset(&mock_iface(Some("   "), &["\t\n"])),
+        None
+    );
+    assert_eq!(
+        infer_effective_dns_preset(&mock_iface(Some(" \t "), &["   "])),
+        None
+    );
+    assert_eq!(
+        infer_effective_dns_preset(&mock_iface(Some(""), &["192.168.1.1"])),
+        None
+    );
+    // Surrounding whitespace on DNS and/or gateway still matches single-gateway AutomaticDhcp.
+    assert_eq!(
+        infer_effective_dns_preset(&mock_iface(Some("192.168.1.1"), &[" 192.168.1.1 "])),
+        Some(DnsPreset::AutomaticDhcp)
+    );
+    assert_eq!(
+        infer_effective_dns_preset(&mock_iface(Some(" 192.168.1.1\n"), &["\t192.168.1.1 "])),
+        Some(DnsPreset::AutomaticDhcp)
+    );
+    assert_eq!(
+        infer_effective_dns_preset(&mock_iface(Some("  192.168.1.1 "), &["192.168.1.1"])),
+        Some(DnsPreset::AutomaticDhcp)
+    );
 }
 
 #[test]

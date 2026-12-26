@@ -5,6 +5,27 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Wave 38 Batch I117: 33rd–36th Permanent Security Gates (`LIBC_PROC_INTERCEPT`, `UNSAFE_TRAIT`, `EXPOSED_PROVENANCE`, `PANIC_SET_HOOK`), 11 Real Prod Bug Fixes, Omni-Ray v25 (`siphash`/`bcd`/`luhn`) & 10 Smallest Test Suites (`2,409` `.rs` / `3,355` Tests!)
+- **33rd–36th permanent regression gates (`tools/lib/check-rust-guards-security.sh`, `431` LoC, `w01`)**:
+  - Gate 33 (`LIBC_PROC_INTERCEPT`), Gate 34 (`UNSAFE_TRAIT`), Gate 35 (`EXPOSED_PROVENANCE`), and Gate 36 (`PANIC_SET_HOOK`). Synthetic TP/FP verified (`0` FP, `0` live hits across `1,904` prod files); `21` scripts `shellcheck` 0w.
+- **11 real prod bug fixes (`w02..w12`)**:
+  - `config_manager/mod.rs`: `ConfigFilesManager::new()` switched from raw `HOME` to `fs_safe::resolve_home_dir_trusted()`.
+  - `focus_timer/state.rs` & `rail/islands/host_build.rs`: `saturating_add` for `Duration::MAX`, `saturating_sub` + pre-guard `step = cell_step_px.max(30)`.
+  - `connectivity/{drawers,wireless_batteries}.rs`: hide stale SSID when `!connected`, check `primary_connection_type.contains("ethernet")`, check `powered` before connected BT devices, guard empty sanitized names, clamp `percent.min(100)` before hashing signature.
+  - `niridesk-stage/gpu_pipeline/init_and_drop/wallpaper_state.rs`: `reload_wallpaper_tx` commits `display`/`generation`/`ready_color_field` only after `upload_wallpaper` succeeds.
+  - `niridesk-wallpaperd/renderer/output_renderer/{mod,passes}.rs`: keep GL FBO/texture handles if `make_current` fails; validate `make_current` & `ensure_size` before `wl_egl_window_resize` and committing `width`/`height`.
+  - `wifi_card/weak_widgets.rs`: trim & reject empty DNS/gateway equality in `infer_effective_dns_preset`.
+  - `niri_overview_gestures/mod.rs`: align `OVERVIEW_ZOOM_MIN` `0.1 -> 0.25` (matching schema/scale) + two-phase `prepare_overview_gestures_pair` validation with best-effort `orig_desk` rollback on `input.save_validated` error.
+  - `performance_gaming/`: sanitize `gpu_model` tooltip, sanitize `perf_modes_card`/`power_timers_card` errors, stop clipping `'…'` off `format_polkit_err` in `power_endurance_ui`.
+  - `i18n_helpers/media_and_apps.rs`: `idx.saturating_add(1)` + promote rounding boundaries cleanly (`1_048_575 -> "1.0MiB"` instead of `"1024KiB"`; updated `portable_bundle/tests.rs` assertion).
+  - `portable_bundle/` & `window_rules_ui/rules_list/actions.rs`: English `"1 File"` singular, case-insensitive `.tar.gz`/`.tgz`, clear cached preview after import, reset `opacity_ro`/`width_ro` on `None`.
+  - `fcitx5_studio/snapshot_sync/`: trim active theme consistently, omit empty post-sanitize env vars (`XMODIFIERS=`), restore previous `prev: bool` in `GuardReset::drop`.
+- **Omni-Ray Offline Toolkit v25 (`w13..w14`)**:
+  - Added `sip_bcd_luhn_tools.rs` / `tests_v25.rs` (`siphash` [zero-key SipHash-2-4/1-3 verified against `veorq/SipHash` spec vectors], `bcd` [packed 8421 BCD codec], `luhn` [non-echoing ISO/IEC 7812 validator/check-digit]) and `query_engine/tests_v25.rs`.
+- **10 smallest `tests.rs` expansions (`w15..w18`, +115 tests total!)**: Expanded across `niridesk-design`, `niridesk-sys`, `niridesk-shell`, and `niridesk-studio`.
+- **Doc sync**: Synced `README.md`, `docs/{ARCHITECTURE,FILE_MAP,MAINTENANCE,ROADMAP}.md`, `VALIDATION.md`, `HANDOVER.md`, and `CHANGELOG.md` for **36 permanent gates** and Omni-Ray v25.
+- **Verified**: `cargo build --release --bins --offline`, `cargo clippy --workspace --all-targets --offline -- -D warnings` (0w), `./check.sh --config` (**36 permanent gates green**, `10 docs, 0 broken links, 0 stale .rs refs`, `2,409` `.rs` / `1,959` prod / max `797` / max prod `500` / `343` `unsafe` 0 missing / `1,901` strict prod 0 unwrap/expect / `1,904` prod `5` Bidi files 0 incomplete), **`SUITES=39 / 3,355 passed / 0 failed / 0 ignored`**, 8/8 `--self-test` green (`widgets=23,139`, `zh/en=11,732`, `fast_init_ms=6`). Isolated 240 Hz `GSK_RENDERER=cairo` Chaos Monkey **`ACTUAL_MRC=0`** (`ops=1427`, `duration=6465ms`, `p50=183 us`, `p95=6,745 us`, `p99=12,765 us`, `max=25,234 us`, `Stage 1 p99=15,274 us`, `Stage 5 max=8,166 us`, **`rss_delta_kib=2,704`**, **`fd_delta=0`**, `gtk_warnings=[]`, `SHELL_STDERR_BYTES=0`, `NIRI_WARN_COUNT=0`).
+
 ### Wave 37 Batch I116: 29th–32nd Permanent Security Gates (`check-rust-guards-security.sh`), 7 Real Bug Fixes, Omni-Ray v24 (`crc8`/`gray`/`xxh32`) & 17 Smallest Test Suites (`2,406` `.rs` / `3,240` Tests!)
 - **29th–32nd permanent regression gates (NEW `tools/lib/check-rust-guards-security.sh`, `365` LoC, wired in `check.sh`, `v01`)**:
   - Gate 29 (`LIBC_UNSAFE_C_API`), Gate 30 (`BIND_ALL_INTERFACES`, string-literal-aware `bind("0.0.0.0"/"[::]")`), Gate 31 (`INLINE_ASM`), and Gate 32 (`BLANKET_INNER_ALLOW`). Synthetic TP/FP verified `32/32` TP / `0` FP; `shellcheck --severity=warning` 0w across **21** scripts (`tools/lib/` **11** modules).

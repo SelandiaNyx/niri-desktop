@@ -50,6 +50,25 @@ pub(super) struct ApplyContext {
     pub(super) loc: UiLocale,
 }
 
+/// Merge the active Fcitx5 theme into `discovered_themes` using trimmed comparison so
+/// whitespace-padded theme names never insert duplicate dropdown items.
+pub(super) fn resolve_theme_dropdown_options(
+    discovered_themes: Vec<String>,
+    active_theme: &str,
+) -> (Vec<String>, usize) {
+    let trimmed = active_theme.trim();
+    let mut theme_list = discovered_themes;
+    if !trimmed.is_empty() && !theme_list.iter().any(|t| t == trimmed) {
+        theme_list.insert(0, trimmed.to_string());
+    }
+    let sel_theme_idx = if trimmed.is_empty() {
+        0
+    } else {
+        theme_list.iter().position(|t| t == trimmed).unwrap_or(0)
+    };
+    (theme_list, sel_theme_idx)
+}
+
 /// Apply `bundle` onto live widgets if the card has not been destroyed.
 pub(super) fn apply_fcitx5_snapshot(ctx: &ApplyContext, bundle: ProbedFcitx5Bundle) {
     let Some(ui) = ctx.weak_ui.upgrade() else {
@@ -187,14 +206,7 @@ pub(super) fn apply_fcitx5_snapshot(ctx: &ApplyContext, bundle: ProbedFcitx5Bund
         .set_value(f64::from(state.core.page_size.clamp(3, 10)));
     let follow_niridesk = state.ui.theme.trim() == "niridesk";
     ui.follow_theme_sw.set_active(follow_niridesk);
-    let mut theme_list = themes;
-    if !state.ui.theme.trim().is_empty() && !theme_list.iter().any(|t| t == &state.ui.theme) {
-        theme_list.insert(0, state.ui.theme.clone());
-    }
-    let sel_theme_idx = theme_list
-        .iter()
-        .position(|t| t == &state.ui.theme)
-        .unwrap_or(0);
+    let (theme_list, sel_theme_idx) = resolve_theme_dropdown_options(themes, &state.ui.theme);
     let theme_labels: Vec<String> = theme_list
         .iter()
         .map(|t| sanitize_fcitx5_display_text(t, MAX_THEME_LABEL_CHARS))

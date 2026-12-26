@@ -229,3 +229,89 @@ fn compute_max_visible_app_groups_upper_clamp_at_twelve() {
         assert_eq!(compute_max_visible_app_groups(span, 8, 140, 8, 80, 32), 12);
     }
 }
+
+#[test]
+fn compute_max_visible_app_groups_saturates_i32_extremes() {
+    // Huge positive subtractions must saturate low and return 1 instead of wrapping positive.
+    assert_eq!(
+        compute_max_visible_app_groups(1080, i32::MAX, i32::MAX, i32::MAX, i32::MAX, 40),
+        1
+    );
+    assert_eq!(
+        compute_max_visible_app_groups(i32::MIN, i32::MAX, 0, 0, 56, 30),
+        1
+    );
+    assert_eq!(
+        compute_max_visible_app_groups(i32::MAX, i32::MAX, i32::MAX, 0, 56, 30),
+        1
+    );
+    assert_eq!(
+        compute_max_visible_app_groups(i32::MAX, 0, 0, 0, i32::MAX, 30),
+        1
+    );
+
+    // Huge negative subtractions must saturate high and clamp to 12 instead of panicking/wrapping.
+    assert_eq!(
+        compute_max_visible_app_groups(i32::MAX, i32::MIN, i32::MIN, i32::MIN, i32::MIN, 30),
+        12
+    );
+    assert_eq!(
+        compute_max_visible_app_groups(600, i32::MIN, 0, 0, 56, 30),
+        12
+    );
+    assert_eq!(
+        compute_max_visible_app_groups(600, 0, i32::MIN, 0, 56, 30),
+        12
+    );
+    assert_eq!(
+        compute_max_visible_app_groups(600, 0, 0, i32::MIN, 56, 30),
+        12
+    );
+
+    // Extreme cell_step_px values must stay safe alongside extreme available budgets.
+    assert_eq!(
+        compute_max_visible_app_groups(i32::MAX, i32::MIN, 0, 0, 56, i32::MAX),
+        1
+    );
+    assert_eq!(
+        compute_max_visible_app_groups(i32::MIN, i32::MAX, 0, 0, 56, i32::MIN),
+        1
+    );
+    assert_eq!(
+        compute_max_visible_app_groups(i32::MAX, i32::MIN, 0, 0, 56, i32::MIN),
+        12
+    );
+}
+
+#[test]
+fn compute_max_visible_app_groups_applies_step_floor_before_guard() {
+    // span=600 (half=300), inset=0, gap=0, center=56 (center_half=42):
+    // available = 300 - nav - 42 - 16 = 242 - nav.
+    // For cell_step_px < 30, effective step is 30, so available <= 30 guards directly to 1.
+    for step in [i32::MIN, -100, -1, 0, 1, 10, 29, 30] {
+        // available = 25 (between step and 30 for small step values).
+        assert_eq!(
+            compute_max_visible_app_groups(600, 0, 217, 0, 56, step),
+            1,
+            "available=25 step={step}"
+        );
+        // available = 30 (exact floor boundary).
+        assert_eq!(
+            compute_max_visible_app_groups(600, 0, 212, 0, 56, step),
+            1,
+            "available=30 step={step}"
+        );
+        // available = 71 -> (71 - 12) / 30 = 1.
+        assert_eq!(
+            compute_max_visible_app_groups(600, 0, 171, 0, 56, step),
+            1,
+            "available=71 step={step}"
+        );
+        // available = 72 -> (72 - 12) / 30 = 2.
+        assert_eq!(
+            compute_max_visible_app_groups(600, 0, 170, 0, 56, step),
+            2,
+            "available=72 step={step}"
+        );
+    }
+}

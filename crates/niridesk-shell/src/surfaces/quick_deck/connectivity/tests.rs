@@ -133,16 +133,23 @@ fn wifi_tile_subtitle_covers_states_sanitization_and_copy_purity() {
     let cjk = sample_net_status(true, true, Some("家里的路由器"));
     assert_eq!(format_wifi_tile_subtitle(Some(&cjk), UiLocale::ZhCn), "家里的路由器");
 
-    // Non-empty SSID is displayed even before `connected` flips true (e.g. associating).
-    let associating = sample_net_status(true, false, Some("AssocSSID"));
+    // Stale SSID must stay hidden when `connected` is false.
+    let stale_disconnected = sample_net_status(true, false, Some("AssocSSID"));
     assert_eq!(
-        format_wifi_tile_subtitle(Some(&associating), UiLocale::EnUs),
-        "AssocSSID"
+        format_wifi_tile_subtitle(Some(&stale_disconnected), UiLocale::ZhCn),
+        "未连接"
+    );
+    assert_eq!(
+        format_wifi_tile_subtitle(Some(&stale_disconnected), UiLocale::EnUs),
+        "Disconnected"
     );
 
-    // Blank/control-only/empty SSID falls back to wired-connected or disconnected.
+    // Blank/control-only/empty SSID falls back to wired (ethernet), generic connected, or disconnected.
     for fallback_ssid in [None, Some(""), Some("\u{202E}\x00\t  ")] {
-        let wired = sample_net_status(true, true, fallback_ssid);
+        let wired = NetworkStatus {
+            primary_connection_type: "802-3-ethernet".to_string(),
+            ..sample_net_status(true, true, fallback_ssid)
+        };
         assert_eq!(
             format_wifi_tile_subtitle(Some(&wired), UiLocale::ZhCn),
             "有线网络在线"
@@ -150,6 +157,32 @@ fn wifi_tile_subtitle_covers_states_sanitization_and_copy_purity() {
         assert_eq!(
             format_wifi_tile_subtitle(Some(&wired), UiLocale::EnUs),
             "Wired Connected"
+        );
+
+        let non_eth = NetworkStatus {
+            primary_connection_type: "802-11-wireless".to_string(),
+            ..sample_net_status(true, true, fallback_ssid)
+        };
+        assert_eq!(
+            format_wifi_tile_subtitle(Some(&non_eth), UiLocale::ZhCn),
+            "已连接"
+        );
+        assert_eq!(
+            format_wifi_tile_subtitle(Some(&non_eth), UiLocale::EnUs),
+            "Connected"
+        );
+
+        let unknown_type = NetworkStatus {
+            primary_connection_type: String::new(),
+            ..sample_net_status(true, true, fallback_ssid)
+        };
+        assert_eq!(
+            format_wifi_tile_subtitle(Some(&unknown_type), UiLocale::ZhCn),
+            "已连接"
+        );
+        assert_eq!(
+            format_wifi_tile_subtitle(Some(&unknown_type), UiLocale::EnUs),
+            "Connected"
         );
 
         let disc = sample_net_status(true, false, fallback_ssid);
@@ -163,6 +196,10 @@ fn wifi_tile_subtitle_covers_states_sanitization_and_copy_purity() {
             None,
             Some(sample_net_status(false, false, None)),
             Some(sample_net_status(true, true, None)),
+            Some(NetworkStatus {
+                primary_connection_type: "tun".to_string(),
+                ..sample_net_status(true, true, None)
+            }),
             Some(sample_net_status(true, false, None)),
         ] {
             let text = format_wifi_tile_subtitle(status.as_ref(), loc);
@@ -209,11 +246,15 @@ fn bluetooth_tile_subtitle_covers_power_selection_clamping_and_copy_purity() {
         "MousePro · 100%"
     );
 
-    // Pin current precedence: a connected device takes priority over `powered == false` (stale snapshot).
+    // `powered == false` always takes precedence over stale `connected == true` entries.
     let stale_connected = [sample_bt_device("Headset", true, Some(42))];
     assert_eq!(
+        format_bluetooth_tile_subtitle(false, &stale_connected, UiLocale::ZhCn),
+        "已关闭"
+    );
+    assert_eq!(
         format_bluetooth_tile_subtitle(false, &stale_connected, UiLocale::EnUs),
-        "Headset · 42%"
+        "Off"
     );
 
     // Battery boundaries: None omits suffix, 0 and 100 stay exact, u8::MAX clamps to 100.
@@ -230,19 +271,32 @@ fn bluetooth_tile_subtitle_covers_power_selection_clamping_and_copy_purity() {
         "Buds · 100%"
     );
 
-    // All-control name currently leaves only battery suffix (or empty when battery is None).
+    // Empty/control-only sanitized names fall back to a localized label instead of " · 75%".
+    assert_eq!(
+        format_bluetooth_tile_subtitle(true, &[sample_bt_device("\u{202E}\x00", true, Some(75))], UiLocale::ZhCn),
+        "已连接 · 75%"
+    );
     assert_eq!(
         format_bluetooth_tile_subtitle(true, &[sample_bt_device("\u{202E}\x00", true, Some(75))], UiLocale::EnUs),
-        " · 75%"
+        "Connected · 75%"
+    );
+    assert_eq!(
+        format_bluetooth_tile_subtitle(true, &[sample_bt_device("\u{202E}\x00", true, None)], UiLocale::ZhCn),
+        "已连接"
     );
     assert_eq!(
         format_bluetooth_tile_subtitle(true, &[sample_bt_device("\u{202E}\x00", true, None)], UiLocale::EnUs),
-        ""
+        "Connected"
     );
 
     for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
-        for powered in [false, true] {
-            let text = format_bluetooth_tile_subtitle(powered, &[], loc);
+        for (powered, devs) in [
+            (false, Vec::new()),
+            (true, Vec::new()),
+            (true, vec![sample_bt_device("\u{202E}\x00", true, Some(75))]),
+            (true, vec![sample_bt_device("\u{202E}\x00", true, None)]),
+        ] {
+            let text = format_bluetooth_tile_subtitle(powered, &devs, loc);
             assert_eq!(validate_single_language_copy(loc, &text), Ok(()), "bad copy: {text:?}");
         }
     }
@@ -338,13 +392,15 @@ fn wireless_batteries_signature_tracks_all_rendered_fields_and_ignores_extra_met
         );
     }
 
-    // Raw percent is hashed unclamped, so Some(100) and Some(101) yield distinct signatures.
+    // Percent is clamped to 0..=100 before hashing so 100, 101, and u8::MAX share one signature.
+    let pct_99 = WirelessBatteryDevice { percent: Some(99), ..base.clone() };
     let pct_100 = WirelessBatteryDevice { percent: Some(100), ..base.clone() };
     let pct_101 = WirelessBatteryDevice { percent: Some(101), ..base.clone() };
-    assert_ne!(
-        compute_wireless_batteries_signature(&[pct_100], UiLocale::EnUs),
-        compute_wireless_batteries_signature(&[pct_101], UiLocale::EnUs)
-    );
+    let pct_max = WirelessBatteryDevice { percent: Some(u8::MAX), ..base.clone() };
+    let sig_100 = compute_wireless_batteries_signature(&[pct_100], UiLocale::EnUs);
+    assert_eq!(sig_100, compute_wireless_batteries_signature(&[pct_101], UiLocale::EnUs));
+    assert_eq!(sig_100, compute_wireless_batteries_signature(&[pct_max], UiLocale::EnUs));
+    assert_ne!(sig_100, compute_wireless_batteries_signature(&[pct_99], UiLocale::EnUs));
 
     // All 5 charging states produce distinct signatures.
     let state_sigs: Vec<u64> = [

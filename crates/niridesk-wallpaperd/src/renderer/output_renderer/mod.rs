@@ -148,11 +148,15 @@ impl OutputSurfaceRenderer {
     /// or video playback does not retain an unused full-resolution GPU framebuffer.
     pub fn release_previous_target(&mut self, egl: &mut EglState) {
         self.has_prev_frame = false;
-        if let Some(mut prev) = self.prev_target.take()
-            && self.egl_surface != egl::EGL_NO_SURFACE
-            // SAFETY: `self.egl_surface` is a valid live `EGLSurface` owned by `self`.
-            && unsafe { egl.make_current(self.egl_surface) }.is_ok()
-        {
+        if self.prev_target.is_none() || self.egl_surface == egl::EGL_NO_SURFACE {
+            return;
+        }
+        // SAFETY: `self.egl_surface` is a valid live `EGLSurface` owned by `self`.
+        if unsafe { egl.make_current(self.egl_surface) }.is_err() {
+            // Keep `self.prev_target` stored so a later call with a valid context destroys it cleanly.
+            return;
+        }
+        if let Some(mut prev) = self.prev_target.take() {
             // SAFETY: Context is current; destroying owned offscreen FBO + texture.
             unsafe { prev.destroy() };
         }
@@ -167,12 +171,6 @@ impl OutputSurfaceRenderer {
         if self.width == w && self.height == h {
             return Ok(());
         }
-        self.width = w;
-        self.height = h;
-        // SAFETY: `self.wl_egl_window` is valid and owned (non-null checked above).
-        unsafe {
-            egl::wl_egl_window_resize(self.wl_egl_window, w, h, 0, 0);
-        }
         // SAFETY: `self.egl_surface` is a valid EGLSurface owned by `self`.
         unsafe { egl.make_current(self.egl_surface)? };
         // SAFETY: EGL context is current.
@@ -186,6 +184,12 @@ impl OutputSurfaceRenderer {
                 prev.ensure_size(w, h)?;
             }
         }
+        // SAFETY: `self.wl_egl_window` is valid and owned (non-null checked above).
+        unsafe {
+            egl::wl_egl_window_resize(self.wl_egl_window, w, h, 0, 0);
+        }
+        self.width = w;
+        self.height = h;
         Ok(())
     }
 

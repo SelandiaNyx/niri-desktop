@@ -3,6 +3,7 @@
 //!
 //! Runs purely on CPU without requiring an active Wayland display or EGL/GLES context.
 
+use std::ffi::c_void;
 use std::ptr;
 
 use super::OutputSurfaceRenderer;
@@ -11,7 +12,8 @@ use super::validation::{
     sanitize_rgb, sanitize_uv_rect,
 };
 use crate::ffi::egl;
-use crate::renderer::render_target::RenderTarget;
+use crate::renderer::egl_state::EglState;
+use crate::renderer::render_target::{RenderTarget, StaticTexture};
 
 fn dummy_renderer(
     width: i32,
@@ -41,6 +43,86 @@ fn synthetic_target(fbo: u32, tex: u32) -> RenderTarget {
         width: 1920,
         height: 1080,
     }
+}
+
+fn synthetic_egl() -> EglState {
+    EglState {
+        display: egl::EGL_NO_DISPLAY,
+        config: ptr::null_mut(),
+        context: egl::EGL_NO_CONTEXT,
+        wl_display_ptr: ptr::null_mut(),
+        gles_dl_handle: ptr::null_mut(),
+        programs: None,
+        egl_major: 0,
+        egl_minor: 0,
+    }
+}
+
+#[test]
+fn release_and_clear_retain_gl_handles_when_surface_missing_or_make_current_fails() {
+    let mut egl = synthetic_egl();
+
+    // Missing EGLSurface: handles must stay stored so a valid context can destroy them later.
+    let mut no_surface = dummy_renderer(1920, 1080, Some(synthetic_target(11, 101)), None, true, false);
+    no_surface.static_texture = Some(StaticTexture {
+        tex: 202,
+        width: 64,
+        height: 64,
+    });
+    no_surface.release_previous_target(&mut egl);
+    assert!(!no_surface.has_prev_frame());
+    assert!(no_surface.has_prev_target());
+    assert_eq!(no_surface.prev_target.as_ref().map(|t| (t.fbo, t.tex)), Some((11, 101)));
+
+    no_surface.clear_static_texture(&mut egl);
+    assert_eq!(no_surface.static_texture.as_ref().map(|s| s.tex), Some(202));
+
+    // Non-null surface with EGL_NO_DISPLAY forces `egl.make_current` to fail with `EGL_BAD_DISPLAY`.
+    let mut bad_ctx = dummy_renderer(1920, 1080, Some(synthetic_target(33, 303)), None, true, false);
+    bad_ctx.egl_surface = ptr::dangling_mut::<c_void>();
+    bad_ctx.static_texture = Some(StaticTexture {
+        tex: 404,
+        width: 32,
+        height: 32,
+    });
+    bad_ctx.release_previous_target(&mut egl);
+    assert!(!bad_ctx.has_prev_frame());
+    assert!(bad_ctx.has_prev_target());
+    assert_eq!(bad_ctx.prev_target.as_ref().map(|t| (t.fbo, t.tex)), Some((33, 303)));
+
+    bad_ctx.clear_static_texture(&mut egl);
+    assert_eq!(bad_ctx.static_texture.as_ref().map(|s| s.tex), Some(404));
+
+    // Zero texture handle owns no GL resource and may be cleared without a live context.
+    bad_ctx.static_texture = Some(StaticTexture {
+        tex: 0,
+        width: 32,
+        height: 32,
+    });
+    bad_ctx.clear_static_texture(&mut egl);
+    assert!(bad_ctx.static_texture.is_none());
+}
+
+#[test]
+fn resize_keeps_previous_dimensions_when_make_current_fails() {
+    let mut egl = synthetic_egl();
+    let mut r = dummy_renderer(
+        1920,
+        1080,
+        Some(synthetic_target(11, 101)),
+        Some(synthetic_target(22, 202)),
+        false,
+        true,
+    );
+    // Non-null sentinels enter the resize body; `egl.make_current` fails before `wl_egl_window_resize`.
+    r.wl_egl_window = ptr::dangling_mut::<egl::wl_egl_window>();
+    r.egl_surface = ptr::dangling_mut::<c_void>();
+
+    let err = r.resize(&mut egl, 3840, 2160);
+    assert!(err.is_err());
+    assert_eq!(r.physical_size(), (1920, 1080));
+    assert_eq!(r.curr_target.as_ref().map(|t| (t.width, t.height)), Some((1920, 1080)));
+    assert_eq!(r.prev_target.as_ref().map(|t| (t.width, t.height)), Some((1920, 1080)));
 }
 
 #[test]

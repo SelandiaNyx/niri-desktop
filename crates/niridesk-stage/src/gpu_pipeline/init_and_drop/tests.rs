@@ -10,7 +10,8 @@
 //! - Does NOT create GL contexts or exercise shader compilation (covered by nested smoke tests).
 
 use niridesk_design::ThemeUniformBlock;
-use niridesk_design::color_field::{SAMPLE_HEIGHT, SAMPLE_WIDTH};
+use niridesk_design::color_field::{ColorFieldFrame, SAMPLE_HEIGHT, SAMPLE_WIDTH};
+use niridesk_ipc::stage::{StageDisplayPrefs, StageWallpaperFitMode};
 
 use crate::shaders::{
     DUAL_KAWASE_DOWN_FS, DUAL_KAWASE_UP_FS, FULLSCREEN_QUAD_VS, RAIL_OPTICAL_STAGE_FS,
@@ -19,7 +20,8 @@ use crate::shaders::{
 
 use super::super::{COLOR_FIELD_BYTES, MAX_PILLS, PBO_SLOTS, THEME_UBO_BYTES};
 use super::wallpaper_state::{
-    edge_luma_p95_to_permille, pbo_readback_is_pending, validate_wallpaper_dims,
+    WallpaperCommitTarget, edge_luma_p95_to_permille, pbo_readback_is_pending,
+    reload_wallpaper_tx, validate_wallpaper_dims,
 };
 
 #[test]
@@ -292,4 +294,85 @@ fn programs_uniform_lookups_match_shader_declarations() {
     ] {
         assert!(!src.contains('\0'), "{name} must not contain interior NUL bytes");
     }
+}
+
+#[test]
+fn reload_wallpaper_tx_preserves_previous_state_on_upload_error() {
+    let old_display = StageDisplayPrefs {
+        fit_mode: StageWallpaperFitMode::Cover,
+        align_x: 0.2,
+        align_y: 0.8,
+        zoom: 1.25,
+        bg_color: "#112233".to_string(),
+        blur_backdrop: false,
+    };
+    let new_display = StageDisplayPrefs {
+        fit_mode: StageWallpaperFitMode::Contain,
+        align_x: 0.9,
+        align_y: 0.1,
+        zoom: 2.0,
+        bg_color: "#abcdef".to_string(),
+        blur_backdrop: true,
+    };
+    let cached_frame = ColorFieldFrame {
+        mean_luma: 0.42,
+        ..ColorFieldFrame::default()
+    };
+
+    let mut display = old_display.clone();
+    let mut generation = 7_u64;
+    let mut ready_color_field = Some(cached_frame.clone());
+    let mut pending_enqueue = false;
+
+    let res: Result<(i32, i32), String> = reload_wallpaper_tx(
+        WallpaperCommitTarget {
+            display: &mut display,
+            wallpaper_generation: &mut generation,
+            ready_color_field: &mut ready_color_field,
+            pending_color_field_enqueue: &mut pending_enqueue,
+        },
+        &new_display,
+        || Err("invalid wallpaper RGBA buffer dimensions".to_string()),
+    );
+
+    assert!(res.is_err());
+    assert_eq!(display, old_display);
+    assert_eq!(generation, 7);
+    assert_eq!(ready_color_field, Some(cached_frame));
+    assert!(!pending_enqueue);
+}
+
+#[test]
+fn reload_wallpaper_tx_commits_sanitized_display_and_invalidates_color_field_on_ok() {
+    let mut display = StageDisplayPrefs::default();
+    let mut generation = u64::MAX;
+    let mut ready_color_field = Some(ColorFieldFrame::default());
+    let mut pending_enqueue = false;
+
+    let unsanitized = StageDisplayPrefs {
+        fit_mode: StageWallpaperFitMode::Contain,
+        align_x: 5.0,
+        align_y: f64::NAN,
+        zoom: 9.0,
+        bg_color: "not-a-hex".to_string(),
+        blur_backdrop: false,
+    };
+
+    let res = reload_wallpaper_tx(
+        WallpaperCommitTarget {
+            display: &mut display,
+            wallpaper_generation: &mut generation,
+            ready_color_field: &mut ready_color_field,
+            pending_color_field_enqueue: &mut pending_enqueue,
+        },
+        &unsanitized,
+        || Ok((1920, 1080)),
+    );
+
+    assert_eq!(res, Ok((1920, 1080)));
+    assert_eq!(display, unsanitized.sanitized());
+    // `u64::MAX.wrapping_add(1).max(1)` wraps to 0 and clamps to 1 (non-zero generation sentinel).
+    assert_eq!(generation, 1);
+    assert_eq!(ready_color_field, None);
+    assert!(pending_enqueue);
 }

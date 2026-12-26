@@ -22,19 +22,26 @@ use crate::domains::WeakSegmentedControl;
 /// strong `refresh_hook -> trigger_probe -> apply_snapshot -> refresh_hook` cycle.
 pub(super) type WeakRefreshHook = Weak<RefCell<Option<Rc<dyn Fn()>>>>;
 
-/// RAII guard resetting a `Rc<Cell<bool>>` re-entrancy flag (`updating_ui`) on scope exit.
-pub(super) struct GuardReset(Rc<Cell<bool>>);
+/// RAII guard setting a `Rc<Cell<bool>>` re-entrancy flag (`updating_ui`) to `true` on entry
+/// and restoring its previous value on scope exit (safe for nested guards and panics).
+pub(super) struct GuardReset {
+    flag: Rc<Cell<bool>>,
+    prev: bool,
+}
 
 impl GuardReset {
     pub(super) fn enter(flag: &Rc<Cell<bool>>) -> Self {
-        flag.set(true);
-        Self(Rc::clone(flag))
+        let prev = flag.replace(true);
+        Self {
+            flag: Rc::clone(flag),
+            prev,
+        }
     }
 }
 
 impl Drop for GuardReset {
     fn drop(&mut self) {
-        self.0.set(false);
+        self.flag.set(self.prev);
     }
 }
 

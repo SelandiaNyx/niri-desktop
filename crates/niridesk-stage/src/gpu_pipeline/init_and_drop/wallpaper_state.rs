@@ -24,7 +24,7 @@ use niridesk_ipc::stage::{StageDisplayPrefs, StageRole};
 use crate::ffi::gles::{
     GL_CLAMP_TO_EDGE, GL_LINEAR, GL_RGBA, GL_RGBA8, GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER,
     GL_TEXTURE_MIN_FILTER, GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_UNPACK_ALIGNMENT,
-    GL_UNSIGNED_BYTE, GLint, glBindTexture, glPixelStorei, glTexImage2D, glTexParameteri,
+    GL_UNSIGNED_BYTE, GLint, GLuint, glBindTexture, glPixelStorei, glTexImage2D, glTexParameteri,
 };
 use crate::ffi::image_io::DecodedRgbaImage;
 
@@ -72,6 +72,67 @@ pub(super) fn pbo_readback_is_pending(
     in_flight.iter().any(|&f| f) || (pending_enqueue && !blur_dirty)
 }
 
+/// Mutable wallpaper metadata committed atomically only after GPU upload succeeds.
+pub(super) struct WallpaperCommitTarget<'a> {
+    pub(super) display: &'a mut StageDisplayPrefs,
+    pub(super) wallpaper_generation: &'a mut u64,
+    pub(super) ready_color_field: &'a mut Option<ColorFieldFrame>,
+    pub(super) pending_color_field_enqueue: &'a mut bool,
+}
+
+/// Run `upload` strictly before committing `new_display` and generation/color-field state.
+///
+/// Strong exception-safety invariant: because `upload` does not read `target.display`, returning
+/// early on `Err` leaves the previous display preferences, wallpaper generation, cached
+/// color-field frame, and enqueue flag untouched (never pairing an old wallpaper with new prefs).
+pub(super) fn reload_wallpaper_tx<T, F>(
+    target: WallpaperCommitTarget<'_>,
+    new_display: &StageDisplayPrefs,
+    upload: F,
+) -> Result<T, String>
+where
+    F: FnOnce() -> Result<T, String>,
+{
+    let uploaded = upload()?;
+    *target.display = new_display.sanitized();
+    *target.wallpaper_generation = target.wallpaper_generation.wrapping_add(1).max(1);
+    // Drop any cached frame belonging to an older wallpaper generation.
+    *target.ready_color_field = None;
+    *target.pending_color_field_enqueue = true;
+    Ok(uploaded)
+}
+
+/// Validate and upload a decoded RGBA wallpaper into `wallpaper_tex`, dropping the CPU buffer
+/// immediately after upload. Does not read or mutate [`StageDisplayPrefs`].
+fn upload_wallpaper_texture(wallpaper_tex: GLuint, img: DecodedRgbaImage) -> Result<(i32, i32), String> {
+    let (w, h) = validate_wallpaper_dims(img.width, img.height, img.rgba.len())?;
+
+    // SAFETY: Current GLES context; `img.rgba` holds at least `w * h * 4` tightly packed bytes.
+    unsafe {
+        glBindTexture(GL_TEXTURE_2D, wallpaper_tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glTexImage2D(
+            GL_TEXTURE_2D,
+            0,
+            GL_RGBA8 as GLint,
+            w,
+            h,
+            0,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            img.rgba.as_ptr().cast::<c_void>(),
+        );
+    }
+
+    // Explicitly drop CPU pixels right here so zero duplicate CPU buffer lingers in RAM.
+    drop(img);
+    Ok((w, h))
+}
+
 impl StageGpuPipeline {
     pub fn role(&self) -> StageRole {
         self.role
@@ -88,17 +149,32 @@ impl StageGpuPipeline {
 
     /// Upload a new static wallpaper, update display preferences, drop CPU pixels immediately, and
     /// schedule Dual-Kawase + async `64×36` PBO color-field refresh (zero `glFinish()`).
+    ///
+    /// # Commit / Rollback Invariant
+    /// [`upload_wallpaper_texture`] does not read `self.display` and runs strictly before
+    /// committing `self.display`, `self.wallpaper_w`, `self.wallpaper_h`, `self.blur_dirty`,
+    /// `self.wallpaper_generation`, `self.ready_color_field`, or
+    /// `self.pending_color_field_enqueue`. If validation/upload fails, all previous wallpaper and
+    /// display state remain untouched so an old wallpaper is never paired with new display prefs.
     pub fn reload_wallpaper(
         &mut self,
         img: DecodedRgbaImage,
         display: &StageDisplayPrefs,
     ) -> Result<(), String> {
-        self.display = display.sanitized();
-        self.upload_wallpaper(img)?;
-        self.wallpaper_generation = self.wallpaper_generation.wrapping_add(1).max(1);
-        // Drop any cached frame belonging to an older wallpaper generation.
-        self.ready_color_field = None;
-        self.pending_color_field_enqueue = true;
+        let wallpaper_tex = self.wallpaper_tex;
+        let (w, h) = reload_wallpaper_tx(
+            WallpaperCommitTarget {
+                display: &mut self.display,
+                wallpaper_generation: &mut self.wallpaper_generation,
+                ready_color_field: &mut self.ready_color_field,
+                pending_color_field_enqueue: &mut self.pending_color_field_enqueue,
+            },
+            display,
+            || upload_wallpaper_texture(wallpaper_tex, img),
+        )?;
+        self.wallpaper_w = w;
+        self.wallpaper_h = h;
+        self.blur_dirty = true;
         Ok(())
     }
 
@@ -132,34 +208,10 @@ impl StageGpuPipeline {
 
     /// Upload a decoded static wallpaper to the GPU and **immediately drop** the CPU pixel buffer.
     pub fn upload_wallpaper(&mut self, img: DecodedRgbaImage) -> Result<(), String> {
-        let (w, h) = validate_wallpaper_dims(img.width, img.height, img.rgba.len())?;
-
-        // SAFETY: Current GLES context; `img.rgba` holds at least `w * h * 4` tightly packed bytes.
-        unsafe {
-            glBindTexture(GL_TEXTURE_2D, self.wallpaper_tex);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-            glTexImage2D(
-                GL_TEXTURE_2D,
-                0,
-                GL_RGBA8 as GLint,
-                w,
-                h,
-                0,
-                GL_RGBA,
-                GL_UNSIGNED_BYTE,
-                img.rgba.as_ptr().cast::<c_void>(),
-            );
-        }
-
+        let (w, h) = upload_wallpaper_texture(self.wallpaper_tex, img)?;
         self.wallpaper_w = w;
         self.wallpaper_h = h;
         self.blur_dirty = true;
-        // Explicitly drop CPU pixels right here so zero duplicate CPU buffer lingers in RAM.
-        drop(img);
         Ok(())
     }
 

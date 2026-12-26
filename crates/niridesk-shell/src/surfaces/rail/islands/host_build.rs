@@ -40,12 +40,17 @@ pub(crate) fn compute_max_visible_app_groups(
     let span = monitor_span_px.max(600);
     let half_span = span / 2;
     let center_half = (center_extent_px.max(56) / 2) + 14;
-    let available = half_span - inset_px - nav_extent_px - island_gap_px - center_half - 16;
-    if available <= cell_step_px {
+    let available = half_span
+        .saturating_sub(inset_px)
+        .saturating_sub(nav_extent_px)
+        .saturating_sub(island_gap_px)
+        .saturating_sub(center_half)
+        .saturating_sub(16);
+    let step = cell_step_px.max(30);
+    if available <= step {
         return 1;
     }
-    let step = cell_step_px.max(30);
-    ((available - 12) / step).clamp(1, 12) as usize
+    (available.saturating_sub(12) / step).clamp(1, 12) as usize
 }
 
 impl RailIslandHost {

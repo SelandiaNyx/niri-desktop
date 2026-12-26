@@ -8,18 +8,20 @@
 //!   `niridesk-sys`).
 
 use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use niridesk_design::validate_single_language_copy;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::PortableFileCategory;
+use niridesk_sys::{PortableBundlePreview, PortableFileCategory};
 
 use super::copy_and_sanitize::{
     BUNDLE_ERROR_MAX_CHARS, BUNDLE_PATH_MAX_CHARS, format_bundle_category_badge,
     format_bundle_export_error, format_bundle_import_error, format_bundle_preview_error,
     format_bundle_preview_summary, sanitize_bundle_display_text,
 };
-use super::widgets_and_export::{BundleState, WeakBundleWidgets};
+use super::preview_and_import::{clear_imported_preview_state, format_bundle_count_badge};
+use super::widgets_and_export::{BundleState, WeakBundleWidgets, ensure_bundle_export_extension};
 
 const ALL_17_BIDI_CHARS: [char; 17] = [
     '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
@@ -184,9 +186,9 @@ fn format_bundle_preview_summary_covers_kdl_flag_counts_and_byte_units() {
 
 #[test]
 fn format_bundle_preview_summary_handles_rounding_boundaries_and_u64_max() {
-    // Documents format_bytes_compact rounding behavior just below 1 MiB (1023.999... -> "1024KiB").
+    // format_bytes_compact promotes values that would round to 1024KiB cleanly up to "1.0MiB".
     let below_mib = format_bundle_preview_summary(3, 1_024 * 1_024 - 1, false, UiLocale::EnUs);
-    assert!(below_mib.contains("1024KiB"), "got {below_mib:?}");
+    assert!(below_mib.contains("1.0MiB"), "got {below_mib:?}");
     validate_single_language_copy(UiLocale::EnUs, &below_mib).unwrap();
 
     // Exact MiB switches cleanly to MiB units; u64::MAX never panics or wraps.
@@ -366,4 +368,68 @@ fn bundle_state_clone_shares_busy_and_preview_cells() {
     assert!(alias.busy.get());
     alias.busy.set(false);
     assert!(!state.busy.get());
+}
+
+#[test]
+fn format_bundle_count_badge_handles_english_singular_and_plural() {
+    assert_eq!(format_bundle_count_badge(0, UiLocale::EnUs), "0 Files");
+    assert_eq!(format_bundle_count_badge(1, UiLocale::EnUs), "1 File");
+    assert_eq!(format_bundle_count_badge(2, UiLocale::EnUs), "2 Files");
+    assert_eq!(format_bundle_count_badge(1, UiLocale::ZhCn), "1 项文件");
+    assert_eq!(format_bundle_count_badge(3, UiLocale::ZhCn), "3 项文件");
+    for count in [0, 1, 2, 12] {
+        for loc in UiLocale::ALL {
+            let badge = format_bundle_count_badge(count, loc);
+            validate_single_language_copy(loc, &badge).unwrap();
+        }
+    }
+}
+
+#[test]
+fn ensure_bundle_export_extension_is_case_insensitive() {
+    for existing in [
+        "/tmp/bundle.tar.gz",
+        "/tmp/bundle.TAR.GZ",
+        "/tmp/bundle.Tar.Gz",
+        "/tmp/bundle.tgz",
+        "/tmp/bundle.TGZ",
+        "/tmp/bundle.TgZ",
+    ] {
+        let p = PathBuf::from(existing);
+        assert_eq!(ensure_bundle_export_extension(p.clone()), p);
+    }
+    assert_eq!(
+        ensure_bundle_export_extension(PathBuf::from("/tmp/bundle")),
+        PathBuf::from("/tmp/bundle.tar.gz")
+    );
+    assert_eq!(
+        ensure_bundle_export_extension(PathBuf::from("/tmp/bundle.tar")),
+        PathBuf::from("/tmp/bundle.tar.tar.gz")
+    );
+}
+
+#[test]
+fn clear_imported_preview_state_clears_cached_preview_safely() {
+    let state = BundleState {
+        busy: Rc::new(Cell::new(false)),
+        preview: Rc::new(RefCell::new(Some(PortableBundlePreview {
+            archive_path: PathBuf::from("/tmp/test.tar.gz"),
+            manifest: None,
+            archive_entries: Vec::new(),
+            total_uncompressed_bytes: 0,
+            has_niri_kdl: false,
+        }))),
+    };
+    let empty_widgets = WeakBundleWidgets {
+        btn_export: glib::WeakRef::new(),
+        btn_preview: glib::WeakRef::new(),
+        btn_import: glib::WeakRef::new(),
+        status_lbl: glib::WeakRef::new(),
+        preview_panel: glib::WeakRef::new(),
+        prev_path_lbl: glib::WeakRef::new(),
+        prev_count_badge: glib::WeakRef::new(),
+        prev_list_box: glib::WeakRef::new(),
+    };
+    clear_imported_preview_state(&state, &empty_widgets, false);
+    assert!(state.preview.borrow().is_none());
 }

@@ -68,14 +68,20 @@ pub(in crate::domains::network_remote::wifi_interfaces) fn sanitize_nm_error_tex
 }
 
 /// Match an active interface's DNS list against known presets; only infer DHCP automatic DNS when
-/// the list is empty or equals the single gateway address (avoids mislabelling custom multi-DNS).
+/// the list is empty or its sole trimmed non-empty entry equals the trimmed non-empty gateway
+/// address (avoids mislabelling custom multi-DNS or empty/whitespace-only pairs).
 pub(super) fn infer_effective_dns_preset(primary: &NetworkInterfaceSummary) -> Option<DnsPreset> {
     detect_matching_dns_preset(&primary.dns_servers).or_else(|| {
-        let is_router_dhcp = primary.dns_servers.is_empty()
-            || (primary.dns_servers.len() == 1
-                && primary.gateway.is_some()
-                && primary.dns_servers.first() == primary.gateway.as_ref());
-        is_router_dhcp.then_some(DnsPreset::AutomaticDhcp)
+        let is_single_gateway_dns = matches!(
+            (primary.dns_servers.as_slice(), primary.gateway.as_deref()),
+            ([dns], Some(gw)) if {
+                let dns = dns.trim();
+                let gw = gw.trim();
+                !dns.is_empty() && dns == gw
+            }
+        );
+        (primary.dns_servers.is_empty() || is_single_gateway_dns)
+            .then_some(DnsPreset::AutomaticDhcp)
     })
 }
 

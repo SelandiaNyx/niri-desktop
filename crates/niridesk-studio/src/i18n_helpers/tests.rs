@@ -79,3 +79,67 @@ fn dynamic_localizers_sanitize_foreign_prose_and_pass_copy_audit() {
     assert_eq!(localize_keybind_category("workspaces", UiLocale::ZhCn), "工作区导航");
     assert_eq!(localize_keybind_category("workspaces", UiLocale::EnUs), "Workspaces");
 }
+
+#[test]
+fn format_bytes_compact_promotes_cleanly_at_rounding_boundaries() {
+    const KIB: u64 = 1024;
+    const MIB: u64 = KIB * 1024;
+    const GIB: u64 = MIB * 1024;
+    const TIB: u64 = GIB * 1024;
+
+    // Normal exact values across all supported units.
+    assert_eq!(format_bytes_compact(0), "0B");
+    assert_eq!(format_bytes_compact(512), "512B");
+    assert_eq!(format_bytes_compact(KIB - 1), "1023B");
+    assert_eq!(format_bytes_compact(KIB), "1KiB");
+    assert_eq!(format_bytes_compact(MIB + MIB / 2), "1.5MiB");
+    assert_eq!(format_bytes_compact(2 * GIB), "2.00GiB");
+    assert_eq!(format_bytes_compact(TIB + TIB / 4), "1.25TiB");
+
+    // KiB -> MiB rounding boundary (1023.5 KiB rounds to 1024 under ties-to-even).
+    assert_eq!(format_bytes_compact(1_048_063), "1023KiB");
+    assert_eq!(format_bytes_compact(1_048_064), "1.0MiB");
+    assert_eq!(format_bytes_compact(MIB - 1), "1.0MiB");
+    assert_eq!(format_bytes_compact(MIB), "1.0MiB");
+
+    // MiB -> GiB rounding boundary (ceil(1023.95 MiB) = 1_073_689_396).
+    assert_eq!(format_bytes_compact(1_073_689_395), "1023.9MiB");
+    assert_eq!(format_bytes_compact(1_073_689_396), "1.00GiB");
+    assert_eq!(format_bytes_compact(GIB - 1), "1.00GiB");
+    assert_eq!(format_bytes_compact(GIB), "1.00GiB");
+
+    // GiB -> TiB rounding boundary (ceil(1023.995 GiB) = 1_099_506_259_067).
+    assert_eq!(format_bytes_compact(1_099_506_259_066), "1023.99GiB");
+    assert_eq!(format_bytes_compact(1_099_506_259_067), "1.00TiB");
+    assert_eq!(format_bytes_compact(TIB - 1), "1.00TiB");
+    assert_eq!(format_bytes_compact(TIB), "1.00TiB");
+}
+
+#[test]
+fn fallback_labels_saturate_at_usize_max() {
+    let expected = usize::MAX.to_string();
+    assert_eq!(
+        localize_audio_device_name("", true, usize::MAX, UiLocale::ZhCn),
+        format!("音频输入 #{expected}")
+    );
+    assert_eq!(
+        localize_audio_device_name("  ", false, usize::MAX, UiLocale::ZhCn),
+        format!("音频输出 #{expected}")
+    );
+    assert_eq!(
+        localize_audio_device_name("", true, usize::MAX, UiLocale::EnUs),
+        format!("Audio Input #{expected}")
+    );
+    assert_eq!(
+        localize_audio_device_name("  ", false, usize::MAX, UiLocale::EnUs),
+        format!("Audio Output #{expected}")
+    );
+    assert_eq!(
+        sanitize_external_device_label("", "无线网络", "Wi-Fi", usize::MAX, UiLocale::ZhCn),
+        format!("无线网络 #{expected}")
+    );
+    assert_eq!(
+        sanitize_external_device_label("", "无线网络", "Wi-Fi", usize::MAX, UiLocale::EnUs),
+        format!("Wi-Fi #{expected}")
+    );
+}

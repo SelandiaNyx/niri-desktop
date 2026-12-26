@@ -19,7 +19,6 @@
 //!   proxy/session-env drop-ins; exposes `pub(crate)` Polkit & drop-in validation primitives for
 //!   sibling modules.
 
-use std::env;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -100,6 +99,8 @@ mod path_guard;
 mod validators;
 
 #[cfg(test)]
+use std::env;
+#[cfg(test)]
 use std::fs;
 #[cfg(test)]
 mod tests;
@@ -135,6 +136,22 @@ fn resolve_default_xdg_config_from(xdg_result: std::io::Result<PathBuf>) -> Path
         .unwrap_or_else(|| PathBuf::from("/etc/xdg"))
 }
 
+fn resolve_home_dir_from(home_result: std::io::Result<PathBuf>, xdg_config_dir: &Path) -> PathBuf {
+    home_result
+        .ok()
+        .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
+        .unwrap_or_else(|| {
+            if xdg_config_dir.file_name().and_then(|n| n.to_str()) == Some(".config") {
+                xdg_config_dir
+                    .parent()
+                    .unwrap_or_else(|| Path::new("/"))
+                    .to_path_buf()
+            } else {
+                xdg_config_dir.to_path_buf()
+            }
+        })
+}
+
 impl ConfigFilesManager {
     pub fn new(
         niri_dir: impl Into<PathBuf>,
@@ -142,19 +159,8 @@ impl ConfigFilesManager {
         backups_root: impl Into<PathBuf>,
     ) -> Self {
         let xdg_config_dir = xdg_config_dir.into();
-        let home_dir = env::var_os("HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                if xdg_config_dir.file_name().and_then(|n| n.to_str()) == Some(".config") {
-                    xdg_config_dir
-                        .parent()
-                        .unwrap_or_else(|| Path::new("/"))
-                        .to_path_buf()
-                } else {
-                    xdg_config_dir.clone()
-                }
-            });
+        let home_dir =
+            resolve_home_dir_from(crate::fs_safe::resolve_home_dir_trusted(), &xdg_config_dir);
         Self {
             niri_dir: niri_dir.into(),
             xdg_config_dir,
@@ -192,9 +198,9 @@ impl ConfigFilesManager {
 #[cfg(test)]
 mod default_xdg_tests {
     use std::io;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
-    use super::resolve_default_xdg_config_from;
+    use super::{resolve_default_xdg_config_from, resolve_home_dir_from};
 
     #[test]
     fn resolve_default_xdg_config_accepts_absolute_and_falls_back_otherwise() {
@@ -216,6 +222,38 @@ mod default_xdg_tests {
                 "no trusted home",
             ))),
             PathBuf::from("/etc/xdg")
+        );
+    }
+
+    #[test]
+    fn resolve_home_dir_accepts_absolute_and_falls_back_to_xdg_parent() {
+        let xdg_dot_config = Path::new("/home/bob/.config");
+        assert_eq!(
+            resolve_home_dir_from(Ok(PathBuf::from("/home/alice")), xdg_dot_config),
+            PathBuf::from("/home/alice")
+        );
+        assert_eq!(
+            resolve_home_dir_from(Ok(PathBuf::from("relative/home")), xdg_dot_config),
+            PathBuf::from("/home/bob")
+        );
+        assert_eq!(
+            resolve_home_dir_from(Ok(PathBuf::from("")), xdg_dot_config),
+            PathBuf::from("/home/bob")
+        );
+        assert_eq!(
+            resolve_home_dir_from(
+                Err(io::Error::new(io::ErrorKind::NotFound, "no trusted home")),
+                xdg_dot_config,
+            ),
+            PathBuf::from("/home/bob")
+        );
+        let custom_xdg = Path::new("/custom/xdg");
+        assert_eq!(
+            resolve_home_dir_from(
+                Err(io::Error::new(io::ErrorKind::NotFound, "no trusted home")),
+                custom_xdg,
+            ),
+            PathBuf::from("/custom/xdg")
         );
     }
 }

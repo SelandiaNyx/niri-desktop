@@ -324,7 +324,9 @@ pub(in crate::surfaces::quick_deck) fn format_countdown_mm_ss(remaining: Duratio
     let total_secs = if remaining.is_zero() {
         0
     } else {
-        remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0)
+        remaining
+            .as_secs()
+            .saturating_add(u64::from(remaining.subsec_nanos() > 0))
     };
     let hours = total_secs / 3600;
     let mins = (total_secs % 3600) / 60;

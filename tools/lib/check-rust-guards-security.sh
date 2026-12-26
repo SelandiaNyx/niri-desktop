@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Extended static Rust security, network-binding, inline-assembly, and blanket inner-allow
-# audit helpers for `check.sh`.
+# Extended static Rust security, network-binding, inline-assembly, blanket inner-allow,
+# process-interception, unsafe-trait, exposed-provenance, and panic-hook audit helpers for `check.sh`.
 #
 # Responsibility:
-#   - Implements `run_rust_guards_security` as Gates 29–32 over non-test production Rust files:
+#   - Implements `run_rust_guards_security` as Gates 29–36 over non-test production Rust files:
 #       * Gate 29 (`LIBC_UNSAFE_C_API`): forbids `libc::(getenv|setenv|unsetenv|putenv|mktemp|
 #         mkstemp|tmpnam|tempnam|sprintf|snprintf|strcpy|strcat|gets|rand|srand)\b`.
 #       * Gate 30 (`BIND_ALL_INTERFACES`): forbids `bind("0.0.0.0...")` and `bind("[::]...")`
@@ -12,6 +12,12 @@
 #       * Gate 31 (`INLINE_ASM`): forbids `\b(core|std)::arch::` and `\b(asm|global_asm|naked_asm)!`.
 #       * Gate 32 (`BLANKET_INNER_ALLOW`): forbids
 #         `#![allow(clippy::all|clippy::pedantic|unused|dead_code)]`.
+#       * Gate 33 (`LIBC_PROC_INTERCEPT`): forbids
+#         `libc::(fork|vfork|clone|daemon|ptrace|syscall)\b`.
+#       * Gate 34 (`UNSAFE_TRAIT`): forbids `\bunsafe\s+trait\b`.
+#       * Gate 35 (`EXPOSED_PROVENANCE`): forbids
+#         `\b(from_exposed_addr|from_exposed_addr_mut|expose_addr)\b`.
+#       * Gate 36 (`PANIC_SET_HOOK`): forbids `(std::)?panic::set_hook\s*\(`.
 #   - Reuses the same Rust lexer stripping model as `check-rust-guards-extra.sh` (nested block
 #     comments, line comments, double-quoted & raw strings, char literals, `#[cfg(test)]` /
 #     `#[cfg(all(test, ...))]`, and test/harness file exclusions).
@@ -46,7 +52,7 @@ run_rust_guards_security() {
             [[ -d "${d}" ]] && src_dirs+=("${d}")
         done
         if (( ${#src_dirs[@]} == 0 )); then
-            step_fail "No crates/*/src directories discovered for Rust security guards (Gates 29-32)"
+            step_fail "No crates/*/src directories discovered for Rust security guards (Gates 29-36)"
             return 0
         fi
         while IFS= read -r -d '' rs_file; do
@@ -65,7 +71,7 @@ run_rust_guards_security() {
     fi
 
     if (( ${#sec_prod_rs[@]} == 0 )); then
-        step_fail "No non-test production Rust files discovered for Rust security guards (Gates 29-32)"
+        step_fail "No non-test production Rust files discovered for Rust security guards (Gates 29-36)"
         return 0
     fi
 
@@ -285,6 +291,18 @@ FNR == 1 {
         if (code_no_str ~ /#[[:space:]]*![[:space:]]*\[[[:space:]]*allow[[:space:]]*\([[:space:]]*(clippy::all|clippy::pedantic|unused|dead_code)[[:space:]]*\)[[:space:]]*\]/) {
             printf "BLANKET_INNER_ALLOW\t%s\t%d\t%s\n", FILENAME, FNR, $0
         }
+        if (code_no_str ~ /(^|[^A-Za-z0-9_])libc::(fork|vfork|clone|daemon|ptrace|syscall)([^A-Za-z0-9_]|$)/) {
+            printf "LIBC_PROC_INTERCEPT\t%s\t%d\t%s\n", FILENAME, FNR, $0
+        }
+        if (code_no_str ~ /(^|[^A-Za-z0-9_])unsafe[[:space:]]+trait([^A-Za-z0-9_]|$)/) {
+            printf "UNSAFE_TRAIT\t%s\t%d\t%s\n", FILENAME, FNR, $0
+        }
+        if (code_no_str ~ /(^|[^A-Za-z0-9_])(from_exposed_addr|from_exposed_addr_mut|expose_addr)([^A-Za-z0-9_]|$)/) {
+            printf "EXPOSED_PROVENANCE\t%s\t%d\t%s\n", FILENAME, FNR, $0
+        }
+        if (code_no_str ~ /(^|[^A-Za-z0-9_])(std::)?panic::set_hook[[:space:]]*\(/) {
+            printf "PANIC_SET_HOOK\t%s\t%d\t%s\n", FILENAME, FNR, $0
+        }
         # Carry multi-line `bind(\n  "0.0.0.0:..."\n)` state across blank/comment-only lines.
         if (code_no_str ~ /(^|[^A-Za-z0-9_])bind[[:space:]]*\([[:space:]]*$/) {
             bind_call_pending = 1
@@ -301,6 +319,10 @@ AWK_EOF
     sec_grep_re+='|(^|[^A-Za-z0-9_])(core|std)::arch::'
     sec_grep_re+='|(^|[^A-Za-z0-9_])(asm|global_asm|naked_asm)!'
     sec_grep_re+='|#[[:space:]]*![[:space:]]*\[[[:space:]]*allow[[:space:]]*\([[:space:]]*(clippy::all|clippy::pedantic|unused|dead_code)[[:space:]]*\)[[:space:]]*\]'
+    sec_grep_re+='|(^|[^A-Za-z0-9_])libc::(fork|vfork|clone|daemon|ptrace|syscall)([^A-Za-z0-9_]|$)'
+    sec_grep_re+='|(^|[^A-Za-z0-9_])unsafe[[:space:]]+trait([^A-Za-z0-9_]|$)'
+    sec_grep_re+='|(^|[^A-Za-z0-9_])(from_exposed_addr|from_exposed_addr_mut|expose_addr)([^A-Za-z0-9_]|$)'
+    sec_grep_re+='|(^|[^A-Za-z0-9_])(std::)?panic::set_hook[[:space:]]*\('
 
     local sec_cand_rs=()
     local scand=""
@@ -312,6 +334,10 @@ AWK_EOF
     local bind_all_interfaces_hits=()
     local inline_asm_hits=()
     local blanket_inner_allow_hits=()
+    local libc_proc_intercept_hits=()
+    local unsafe_trait_hits=()
+    local exposed_provenance_hits=()
+    local panic_set_hook_hits=()
     if (( ${#sec_cand_rs[@]} > 0 )) && command -v awk >/dev/null 2>&1; then
         local tag="" hit_file="" hit_line="" hit_text=""
         while IFS=$'\t' read -r tag hit_file hit_line hit_text; do
@@ -322,6 +348,10 @@ AWK_EOF
                 BIND_ALL_INTERFACES) bind_all_interfaces_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
                 INLINE_ASM) inline_asm_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
                 BLANKET_INNER_ALLOW) blanket_inner_allow_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
+                LIBC_PROC_INTERCEPT) libc_proc_intercept_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
+                UNSAFE_TRAIT) unsafe_trait_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
+                EXPOSED_PROVENANCE) exposed_provenance_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
+                PANIC_SET_HOOK) panic_set_hook_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
             esac
         done < <(LC_ALL=C awk "${sec_awk}" "${sec_cand_rs[@]}")
     fi
@@ -360,6 +390,42 @@ AWK_EOF
     else
         for hit in "${blanket_inner_allow_hits[@]}"; do
             step_fail "Forbidden blanket inner #![allow(...)] attribute in production Rust code: ${hit}"
+        done
+    fi
+
+    # Gate 33 (Libc-Proc-Intercept): forbid raw libc fork/vfork/clone/daemon/ptrace/syscall calls.
+    if (( ${#libc_proc_intercept_hits[@]} == 0 )); then
+        step_ok "Zero libc process-interception/syscall calls in production Rust code (${sec_bounded_count} files)"
+    else
+        for hit in "${libc_proc_intercept_hits[@]}"; do
+            step_fail "Forbidden libc process-interception/syscall call in production Rust code: ${hit}"
+        done
+    fi
+
+    # Gate 34 (Unsafe-Trait): forbid `unsafe trait` declarations in production Rust code.
+    if (( ${#unsafe_trait_hits[@]} == 0 )); then
+        step_ok "Zero unsafe trait declarations in production Rust code (${sec_bounded_count} files)"
+    else
+        for hit in "${unsafe_trait_hits[@]}"; do
+            step_fail "Forbidden unsafe trait declaration in production Rust code: ${hit}"
+        done
+    fi
+
+    # Gate 35 (Exposed-Provenance): forbid strict-provenance-violating exposed-addr APIs.
+    if (( ${#exposed_provenance_hits[@]} == 0 )); then
+        step_ok "Zero exposed-provenance pointer API calls in production Rust code (${sec_bounded_count} files)"
+    else
+        for hit in "${exposed_provenance_hits[@]}"; do
+            step_fail "Forbidden exposed-provenance API usage in production Rust code: ${hit}"
+        done
+    fi
+
+    # Gate 36 (Panic-Set-Hook): forbid installing custom global panic hooks in production Rust code.
+    if (( ${#panic_set_hook_hits[@]} == 0 )); then
+        step_ok "Zero panic::set_hook calls in production Rust code (${sec_bounded_count} files)"
+    else
+        for hit in "${panic_set_hook_hits[@]}"; do
+            step_fail "Forbidden panic::set_hook call in production Rust code: ${hit}"
         done
     fi
 }

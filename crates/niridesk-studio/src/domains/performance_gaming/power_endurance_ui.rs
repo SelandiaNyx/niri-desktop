@@ -199,9 +199,13 @@ pub(in crate::domains::performance_gaming) fn build_power_endurance_card(
                                 }
                             }
                             Ok(Err(err)) => {
-                                let msg = sanitize_sysfs_display(
-                                    &format_polkit_err(&err, "已取消授权", "Authorization cancelled", "应用失败", "Apply failed", loc),
-                                    200,
+                                let msg = format_polkit_err(
+                                    &err,
+                                    "已取消授权",
+                                    "Authorization cancelled",
+                                    "应用失败",
+                                    "Apply failed",
+                                    loc,
                                 );
                                 set_weak_label(&lbl_ok, &msg);
                             }
@@ -385,9 +389,13 @@ pub(in crate::domains::performance_gaming) fn build_power_endurance_card(
                                             }
                                         }
                                         Ok(Err(err)) => {
-                                            let msg = sanitize_sysfs_display(
-                                                &format_polkit_err(&err, "已取消授权", "Authorization cancelled", "切换失败", "Switch failed", loc),
-                                                200,
+                                            let msg = format_polkit_err(
+                                                &err,
+                                                "已取消授权",
+                                                "Authorization cancelled",
+                                                "切换失败",
+                                                "Switch failed",
+                                                loc,
                                             );
                                             set_weak_label(&lbl_cb, &msg);
                                         }

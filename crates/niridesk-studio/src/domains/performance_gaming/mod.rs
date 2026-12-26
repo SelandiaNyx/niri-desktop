@@ -57,6 +57,7 @@ use niridesk_design::{contains_cjk, tr, validate_single_language_copy};
 use niridesk_ipc::UiLocale;
 use niridesk_sys::CpuTopologyInfo;
 
+use crate::domains::sanitize::sanitize_single_line;
 use crate::domains::{
     DesktopAppIndex, DomainCoordinator, SubtabSpec, build_disclosure, build_domain_frame,
     create_subtab_scroller,
@@ -446,11 +447,16 @@ pub(super) fn format_perf_hero_badge(mode_title: &str, auto_on: bool, locale: Ui
     }
 }
 
+const MAX_HERO_GPU_MODEL_CHARS: usize = 96;
+
 pub(super) fn format_perf_hero_desc(gpu_model: Option<&str>, loc: UiLocale) -> String {
-    let trimmed = gpu_model.map(str::trim).filter(|s| !s.is_empty());
+    let cleaned = gpu_model
+        .map(|s| sanitize_single_line(s, MAX_HERO_GPU_MODEL_CHARS))
+        .filter(|s| !s.is_empty());
     match loc {
         UiLocale::ZhCn => {
-            let gpu_label = trimmed
+            let gpu_label = cleaned
+                .as_deref()
                 .filter(|name| validate_single_language_copy(UiLocale::ZhCn, name).is_ok())
                 .unwrap_or("显卡设备");
             format!(
@@ -458,7 +464,8 @@ pub(super) fn format_perf_hero_desc(gpu_model: Option<&str>, loc: UiLocale) -> S
             )
         }
         UiLocale::EnUs => {
-            let gpu_label = trimmed
+            let gpu_label = cleaned
+                .as_deref()
                 .filter(|name| {
                     !contains_cjk(name) && validate_single_language_copy(UiLocale::EnUs, name).is_ok()
                 })

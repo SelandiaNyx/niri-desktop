@@ -17,6 +17,8 @@ use niridesk_sys::SystemOpsError;
 use crate::i18n_helpers::perf_mode_copy;
 
 use super::hwmon_usb_power::format_polkit_err;
+use super::perf_modes_card::format_perf_apply_err;
+use super::power_timers_card::format_power_timer_err;
 use super::{format_perf_hero_badge, format_perf_hero_desc, subtab_labels};
 
 const ALL_17_BIDI_CHARS: [char; 17] = [
@@ -270,4 +272,141 @@ fn format_polkit_err_handles_cancel_sanitization_truncation_and_locale_punctuati
         UiLocale::EnUs,
     );
     assert_eq!(en_io, "Read failed: system I/O error: read blocked!");
+}
+
+#[test]
+fn perf_hero_desc_sanitizes_control_bidi_and_bounds_long_gpu_model() {
+    let mut hostile_en = String::from("  AMD\r\n\t\u{0085}Radeon\x07\x1b");
+    hostile_en.extend(ALL_17_BIDI_CHARS);
+    hostile_en.push_str(" RX 7900 XTX  ");
+
+    let desc_en = format_perf_hero_desc(Some(&hostile_en), UiLocale::EnUs);
+    assert!(
+        desc_en.contains("AMD Radeon RX 7900 XTX"),
+        "unexpected EnUs: {desc_en:?}"
+    );
+    assert!(
+        !desc_en
+            .chars()
+            .any(|c| c.is_control() || ALL_17_BIDI_CHARS.contains(&c)),
+        "control/Bidi leaked into EnUs hero desc: {desc_en:?}"
+    );
+    assert_eq!(validate_single_language_copy(UiLocale::EnUs, &desc_en), Ok(()));
+
+    let desc_zh_fallback = format_perf_hero_desc(Some(&hostile_en), UiLocale::ZhCn);
+    assert!(desc_zh_fallback.contains("显卡设备"));
+    assert!(
+        !desc_zh_fallback
+            .chars()
+            .any(|c| c.is_control() || ALL_17_BIDI_CHARS.contains(&c))
+    );
+    assert_eq!(
+        validate_single_language_copy(UiLocale::ZhCn, &desc_zh_fallback),
+        Ok(())
+    );
+
+    let mut hostile_zh = String::from("  测试\r\n\t\u{0085}显卡\x07\x1b");
+    hostile_zh.extend(ALL_17_BIDI_CHARS);
+    hostile_zh.push_str(" GPU  ");
+    let desc_zh = format_perf_hero_desc(Some(&hostile_zh), UiLocale::ZhCn);
+    assert!(desc_zh.contains("测试 显卡 GPU"), "unexpected ZhCn: {desc_zh:?}");
+    assert!(
+        !desc_zh
+            .chars()
+            .any(|c| c.is_control() || ALL_17_BIDI_CHARS.contains(&c))
+    );
+    assert_eq!(validate_single_language_copy(UiLocale::ZhCn, &desc_zh), Ok(()));
+
+    // Control/Bidi-only GPU name collapses to empty and falls back cleanly.
+    let mut invisible = String::from(" \r\n\t\x07\x1b");
+    invisible.extend(ALL_17_BIDI_CHARS);
+    assert!(format_perf_hero_desc(Some(&invisible), UiLocale::ZhCn).contains("显卡设备"));
+    assert!(format_perf_hero_desc(Some(&invisible), UiLocale::EnUs).contains("live GPU &"));
+
+    // Overlong GPU model name is bounded with ellipsis without breaking single-language copy.
+    let long_gpu = "G".repeat(160);
+    let bounded_en = format_perf_hero_desc(Some(&long_gpu), UiLocale::EnUs);
+    assert!(bounded_en.contains(&format!("{}…", "G".repeat(95))));
+    assert!(!bounded_en.contains(&"G".repeat(97)));
+}
+
+#[test]
+fn perf_modes_and_power_timers_errors_sanitize_and_bound_output() {
+    let mut hostile = String::from("  write\r\n\t\u{0085}failed\x07\x1b");
+    hostile.extend(ALL_17_BIDI_CHARS);
+    hostile.push_str("disk full  ");
+
+    assert_eq!(
+        format_perf_apply_err(&hostile, UiLocale::ZhCn),
+        "应用性能模式失败（已回滚）：write faileddisk full"
+    );
+    assert_eq!(
+        format_perf_apply_err(&hostile, UiLocale::EnUs),
+        "Failed applying performance profile (reverted): write faileddisk full"
+    );
+    assert_eq!(
+        format_perf_apply_err("\r\n\x07\u{202E}", UiLocale::ZhCn),
+        "应用性能模式失败（已回滚）"
+    );
+    assert_eq!(
+        format_perf_apply_err(&"e".repeat(250), UiLocale::EnUs),
+        format!(
+            "Failed applying performance profile (reverted): {}…",
+            "e".repeat(199)
+        )
+    );
+
+    let (tip_zh, toast_zh) = format_power_timer_err(
+        &hostile,
+        "保存空闲电源策略失败",
+        "Failed saving idle power policy",
+        UiLocale::ZhCn,
+    );
+    assert_eq!(tip_zh, "write faileddisk full");
+    assert_eq!(toast_zh, "保存空闲电源策略失败：write faileddisk full");
+
+    let (tip_empty, toast_empty) = format_power_timer_err(
+        "\t\x00\u{202E}\u{FEFF}",
+        "保存空闲电源策略失败",
+        "Failed saving idle power policy",
+        UiLocale::EnUs,
+    );
+    assert!(tip_empty.is_empty());
+    assert_eq!(toast_empty, "Failed saving idle power policy");
+
+    let (tip_long, toast_long) = format_power_timer_err(
+        &"x".repeat(260),
+        "电源策略已写入，但通知桌面守护重载失败",
+        "Saved power policy, but daemon timer reload failed",
+        UiLocale::EnUs,
+    );
+    assert!(tip_long.ends_with('…'));
+    assert_eq!(tip_long.chars().count(), 200);
+    assert!(toast_long.ends_with('…'));
+}
+
+#[test]
+fn polkit_err_ellipsis_is_not_clipped_by_caller() {
+    let long_err = SystemOpsError::Validation("d".repeat(260));
+    let formatted_en = format_polkit_err(
+        &long_err,
+        "已取消授权",
+        "Authorization cancelled",
+        "Apply failed",
+        "Apply failed",
+        UiLocale::EnUs,
+    );
+    assert!(formatted_en.chars().count() > 200);
+    assert!(formatted_en.ends_with('…'));
+
+    let formatted_zh = format_polkit_err(
+        &long_err,
+        "已取消授权",
+        "Authorization cancelled",
+        "切换失败",
+        "Switch failed",
+        UiLocale::ZhCn,
+    );
+    assert!(formatted_zh.chars().count() > 200);
+    assert!(formatted_zh.ends_with('…'));
 }

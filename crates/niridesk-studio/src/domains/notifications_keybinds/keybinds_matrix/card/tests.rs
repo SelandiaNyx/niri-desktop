@@ -1,8 +1,9 @@
 //! Unit tests for `keybinds_matrix::card` display sanitization, save warning/error formatting,
 //! and raw KDL chord/command preservation.
 
-use niridesk_design::validate_single_language_copy;
+use niridesk_design::{contains_cjk, validate_single_language_copy};
 use niridesk_ipc::UiLocale;
+use niridesk_sys::text_sanitize::sanitize_single_line;
 use niridesk_sys::{split_command_args, validate_custom_keybind_chord};
 
 use super::sanitize::{
@@ -10,21 +11,106 @@ use super::sanitize::{
     sanitize_keybind_display_text,
 };
 
+const ALL_17_BIDI_CHARS: [char; 17] = [
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
+    '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    '\u{FEFF}',
+];
+
+type WarningCase = (Option<&'static str>, Option<&'static str>, bool, bool);
+
+fn has_control_or_bidi(s: &str) -> bool {
+    s.chars()
+        .any(|c| c.is_control() || ALL_17_BIDI_CHARS.contains(&c))
+}
+
+#[test]
+fn keybind_error_max_chars_constant_is_bounded() {
+    const {
+        assert!(KEYBIND_ERROR_MAX_CHARS >= 64);
+        assert!(KEYBIND_ERROR_MAX_CHARS <= 512);
+    }
+}
+
 #[test]
 fn sanitize_keybind_display_text_collapses_whitespace_strips_bidi_and_trims_ellipsis() {
     let dirty = "  \u{202E}err\x00line\r\n\t\u{2066}next\x1B\u{200F}   \u{061C}end\x7F\u{0085}\u{009B}  ";
     let cleaned = sanitize_keybind_display_text(dirty, 80);
     assert_eq!(cleaned, "errline next end");
-    assert!(
-        cleaned
-            .chars()
-            .all(|c| !c.is_control() && !('\u{202A}'..='\u{202E}').contains(&c))
-    );
+    assert!(!has_control_or_bidi(&cleaned));
 
     // Truncation must trim trailing space immediately before '…' and respect max_chars.
     assert_eq!(sanitize_keybind_display_text("abc defgh", 5), "abc…");
     assert_eq!(sanitize_keybind_display_text("anything", 0), "");
     assert_eq!(sanitize_keybind_display_text("\r\n\t\u{202A}\x07", 20), "");
+}
+
+#[test]
+fn sanitize_strips_all_17_bidi_chars_and_keeps_safe_neighbors() {
+    let mut only_bidi = String::new();
+    let mut embedded = String::from("pre");
+    for ch in ALL_17_BIDI_CHARS {
+        only_bidi.push(ch);
+        embedded.push(ch);
+    }
+    embedded.push_str("post");
+
+    assert_eq!(sanitize_keybind_display_text(&only_bidi, 64), "");
+    assert_eq!(sanitize_keybind_display_text(&embedded, 64), "prepost");
+
+    let safe_neighbors = "\u{061B}\u{200A}\u{2010}中文🦀";
+    let cleaned = sanitize_keybind_display_text(safe_neighbors, 64);
+    assert_eq!(cleaned, "\u{061B} \u{2010}中文🦀");
+    assert!(!has_control_or_bidi(&cleaned));
+}
+
+#[test]
+fn sanitize_collapses_ascii_and_unicode_whitespace_and_documents_vt_ff_nel_divergence() {
+    // Standard line breaks, tabs, NBSP, and ideographic space collapse to single ASCII spaces.
+    assert_eq!(
+        sanitize_keybind_display_text("  a\r\nb\rc\nd\te\u{00A0}f\u{3000}g  ", 64),
+        "a b c d e f g"
+    );
+    // Remaining C0/C1 non-whitespace controls are dropped cleanly.
+    assert_eq!(
+        sanitize_keybind_display_text("err\x00\x07\x08\x1B\x7F\u{009B}code", 64),
+        "errcode"
+    );
+    // Known prod divergence vs canonical `niridesk_sys::text_sanitize::sanitize_single_line`:
+    // VT (\x0B), FF (\x0C), and NEL (\u{0085}) satisfy both `is_control()` and `is_whitespace()`,
+    // so `sanitize_keybind_display_text` strips them without inserting a space (fusing tokens),
+    // whereas canonical `sanitize_single_line` checks `is_whitespace()` first and inserts `' '`.
+    assert_eq!(sanitize_single_line("tok\x0Bsep\x0Cmid\u{0085}end", 64), "tok sep mid end");
+    assert_eq!(
+        sanitize_keybind_display_text("tok\x0Bsep\x0Cmid\u{0085}end", 64),
+        "toksepmidend"
+    );
+}
+
+#[test]
+fn sanitize_truncation_handles_exact_fit_tiny_bounds_and_multibyte_utf8() {
+    assert_eq!(sanitize_keybind_display_text("", 10), "");
+    assert_eq!(sanitize_keybind_display_text("a", 1), "a");
+    assert_eq!(sanitize_keybind_display_text("ab", 1), "…");
+    assert_eq!(sanitize_keybind_display_text("   \t\r\n", 1), "");
+
+    // Exact fit must never append an ellipsis.
+    assert_eq!(sanitize_keybind_display_text("abcdef", 6), "abcdef");
+    assert_eq!(sanitize_keybind_display_text("你好世界", 4), "你好世界");
+    // Collapsing runs happens before measuring against max_chars.
+    assert_eq!(sanitize_keybind_display_text("a    b", 3), "a b");
+
+    // One character over limit truncates and keeps total scalar count <= max_chars.
+    assert_eq!(sanitize_keybind_display_text("abcdefg", 6), "abcde…");
+    assert_eq!(sanitize_keybind_display_text("你好世界!", 4), "你好世…");
+    assert_eq!(sanitize_keybind_display_text("🦀🚀🔥🎯", 3), "🦀🚀…");
+
+    // Trailing space before ellipsis is trimmed even when it lands right at max_chars - 1.
+    assert_eq!(sanitize_keybind_display_text("abc def", 5), "abc…");
+    assert_eq!(sanitize_keybind_display_text("abc def", 4), "abc…");
+
+    // Extreme max_chars must not overflow capacity calculation.
+    assert_eq!(sanitize_keybind_display_text("ok", usize::MAX), "ok");
 }
 
 #[test]
@@ -37,9 +123,8 @@ fn format_save_feedback_sanitizes_details_and_raw_kdl_inputs_stay_intact() {
             Some("ipc\t\u{2066}down"),
             loc,
         )
-        .unwrap();
-        assert!(!warn_msg.contains('\r') && !warn_msg.contains('\n') && !warn_msg.contains('\t'));
-        assert!(!warn_msg.contains('\u{202E}') && !warn_msg.contains('\u{2066}'));
+        .expect("non-empty warning expected");
+        assert!(!has_control_or_bidi(&warn_msg));
         match loc {
             UiLocale::ZhCn => {
                 assert!(warn_msg.contains("解析：bad kdl"));
@@ -50,13 +135,14 @@ fn format_save_feedback_sanitizes_details_and_raw_kdl_inputs_stay_intact() {
                 assert!(warn_msg.contains("reload: ipc down"));
             }
         }
-        let clean_warn = format_save_warnings_message(Some("1"), Some("2"), loc).unwrap();
+        let clean_warn = format_save_warnings_message(Some("1"), Some("2"), loc)
+            .expect("clean numeric warning expected");
         assert_eq!(validate_single_language_copy(loc, &clean_warn), Ok(()));
 
         let oversized = format!("{} {}", "x".repeat(KEYBIND_ERROR_MAX_CHARS + 20), "tail");
         let err_msg = format_save_error_message(&oversized, loc);
         assert!(err_msg.contains('…'));
-        assert!(err_msg.chars().all(|c| !c.is_control()));
+        assert!(!has_control_or_bidi(&err_msg));
 
         // Base copy with numeric error code remains strictly single-language compliant.
         let clean_err = format_save_error_message("1", loc);
@@ -66,12 +152,168 @@ fn format_save_feedback_sanitizes_details_and_raw_kdl_inputs_stay_intact() {
 
     // Raw chords/actions passed directly to niridesk-sys remain strictly validated and verbatim.
     assert_eq!(
-        validate_custom_keybind_chord("Mod+Shift+T").unwrap(),
+        validate_custom_keybind_chord("Mod+Shift+T").expect("valid chord"),
         "Mod+Shift+T"
     );
     assert!(validate_custom_keybind_chord("Mod+Shift T").is_err());
     assert_eq!(
-        split_command_args("alacritty -e \"tmux new\"").unwrap(),
+        split_command_args("alacritty -e \"tmux new\"").expect("valid quoted command"),
         vec!["alacritty", "-e", "tmux new"]
     );
+}
+
+#[test]
+fn format_save_warnings_covers_all_option_combinations_and_empty_detail_quirk() {
+    let cases: [WarningCase; 4] = [
+        (None, None, false, false),
+        (Some("10"), None, true, false),
+        (None, Some("20"), false, true),
+        (Some("10"), Some("20"), true, true),
+    ];
+
+    for loc in UiLocale::ALL {
+        let (parse_tag, reload_tag, sep) = match loc {
+            UiLocale::ZhCn => ("解析：", "重载：", "；"),
+            UiLocale::EnUs => ("parse: ", "reload: ", "; "),
+        };
+        for (p, r, expect_parse, expect_reload) in cases {
+            let out = format_save_warnings_message(p, r, loc);
+            if !expect_parse && !expect_reload {
+                assert_eq!(out, None);
+                continue;
+            }
+            let msg = out.expect("expected Some warning");
+            assert_eq!(msg.contains(parse_tag), expect_parse);
+            assert_eq!(msg.contains(reload_tag), expect_reload);
+            assert_eq!(msg.contains(sep), expect_parse && expect_reload);
+            assert_eq!(validate_single_language_copy(loc, &msg), Ok(()));
+            match loc {
+                UiLocale::ZhCn => assert!(contains_cjk(&msg)),
+                UiLocale::EnUs => assert!(!contains_cjk(&msg)),
+            }
+        }
+
+        // Documents current prod quirk: empty or invisible-only error strings still emit a
+        // dangling label instead of returning `None` or omitting the empty warning segment.
+        let empty_parse = format_save_warnings_message(Some("\u{202E}\x07"), None, loc)
+            .expect("current code emits dangling empty segment");
+        assert!(empty_parse.ends_with(&format!("({parse_tag})")));
+    }
+}
+
+#[test]
+fn format_save_warnings_truncates_parse_and_reload_independently() {
+    let long_parse = format!("P{}", "p".repeat(KEYBIND_ERROR_MAX_CHARS + 40));
+    let long_reload = format!("R{}", "r".repeat(KEYBIND_ERROR_MAX_CHARS + 40));
+
+    for loc in UiLocale::ALL {
+        let msg = format_save_warnings_message(Some(&long_parse), Some(&long_reload), loc)
+            .expect("expected combined warning");
+        assert!(!has_control_or_bidi(&msg));
+        assert_eq!(msg.matches('…').count(), 2);
+
+        let expected_parse_prefix = format!(
+            "{}{}",
+            match loc {
+                UiLocale::ZhCn => "解析：",
+                UiLocale::EnUs => "parse: ",
+            },
+            sanitize_keybind_display_text(&long_parse, KEYBIND_ERROR_MAX_CHARS)
+        );
+        let expected_reload_prefix = format!(
+            "{}{}",
+            match loc {
+                UiLocale::ZhCn => "重载：",
+                UiLocale::EnUs => "reload: ",
+            },
+            sanitize_keybind_display_text(&long_reload, KEYBIND_ERROR_MAX_CHARS)
+        );
+        assert!(msg.contains(&expected_parse_prefix));
+        assert!(msg.contains(&expected_reload_prefix));
+    }
+}
+
+#[test]
+fn format_save_error_handles_exact_bound_overflow_and_invisible_inputs() {
+    let exact = "e".repeat(KEYBIND_ERROR_MAX_CHARS);
+    let over = format!("{exact}z");
+
+    for loc in UiLocale::ALL {
+        let exact_msg = format_save_error_message(&exact, loc);
+        assert!(!exact_msg.contains('…'));
+        assert!(exact_msg.ends_with(&format!("({exact})")));
+
+        let over_msg = format_save_error_message(&over, loc);
+        assert_eq!(over_msg.matches('…').count(), 1);
+        assert!(over_msg.ends_with("…)"));
+        assert!(!over_msg.ends_with(" …)"));
+        assert!(!has_control_or_bidi(&over_msg));
+
+        let multi = format_save_error_message("bad\r\n\t\u{202E}syntax\x07", loc);
+        assert!(multi.ends_with("(bad syntax)"));
+        assert!(!has_control_or_bidi(&multi));
+
+        // Documents current prod quirk: empty/control-only errors emit trailing " ()".
+        let empty = format_save_error_message("", loc);
+        assert!(empty.ends_with(" ()"));
+        let bidi_only = format_save_error_message("\u{202E}\x00\t", loc);
+        assert!(bidi_only.ends_with(" ()"));
+    }
+}
+
+#[test]
+fn raw_kdl_validators_accept_edge_valid_forms_and_reject_hostile_inputs() {
+    for valid_chord in [
+        "XF86AudioRaiseVolume",
+        "Mod+1",
+        "Mod+Shift+KP_Enter",
+        "Super+Ctrl+Alt+F12",
+    ] {
+        assert_eq!(
+            validate_custom_keybind_chord(valid_chord).expect("expected valid chord"),
+            valid_chord
+        );
+    }
+
+    let oversized_chord = format!("Mod+{}", "A".repeat(200));
+    for invalid_chord in [
+        "",
+        "+Mod",
+        "Mod+",
+        "Mod++T",
+        "Mod+Shift T",
+        "Mod+\nT",
+        "Mod+\u{202E}T",
+        "Mod+\"T\"",
+        "Mod+{T}",
+        "Mod+T;",
+        "Mod+a/b",
+        "Mod+a\\b",
+        oversized_chord.as_str(),
+    ] {
+        assert!(
+            validate_custom_keybind_chord(invalid_chord).is_err(),
+            "chord should be rejected: {invalid_chord:?}"
+        );
+    }
+
+    assert_eq!(
+        split_command_args("sh -c 'echo hi' \"a\\\"b\\\\c\" \"\"").expect("valid argv"),
+        vec!["sh", "-c", "echo hi", "a\"b\\c", ""]
+    );
+    for invalid_cmd in [
+        "",
+        "   \t  ",
+        "alacritty \"unclosed",
+        "alacritty 'unclosed",
+        "alacritty \"dangling\\",
+        "alacritty\nwhoami",
+        "alacritty\0whoami",
+        "alacritty \u{202E}foo",
+    ] {
+        assert!(
+            split_command_args(invalid_cmd).is_err(),
+            "command should be rejected: {invalid_cmd:?}"
+        );
+    }
 }

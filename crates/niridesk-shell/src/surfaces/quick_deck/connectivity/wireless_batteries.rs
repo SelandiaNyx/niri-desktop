@@ -57,7 +57,7 @@ pub(in crate::surfaces::quick_deck) fn compute_wireless_batteries_signature(
         dev.name.hash(&mut h);
         dev.kind.hash(&mut h);
         dev.source.hash(&mut h);
-        dev.percent.hash(&mut h);
+        dev.percent.map(|p| p.min(100)).hash(&mut h);
         dev.charging_state.hash(&mut h);
         dev.needs_udev_permission.hash(&mut h);
     }

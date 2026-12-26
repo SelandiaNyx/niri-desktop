@@ -11,6 +11,9 @@ use niridesk_sys::{
 use super::super::templates_helpers::{
     format_opacity_badge, format_width_badge, format_workspace_badge,
 };
+use super::actions::{
+    DEFAULT_EDIT_OPACITY_RATIO, DEFAULT_EDIT_WIDTH_RATIO, resolve_ratio_editor_state,
+};
 use super::weak_editor::{
     MAX_RULE_ERROR_DISPLAY_CHARS, clamp_rule_ratio, clamp_rule_ratio_f32, format_error_with_detail,
     resolve_rule_display_title, sanitize_rule_display_text,
@@ -357,4 +360,47 @@ fn row_build_pure_badge_pipeline_handles_hostile_ratios_and_workspaces() {
         assert!(ws_badge.contains("work 2"));
         assert!(ws_badge.chars().all(|c| !is_bidi_or_invisible_format(c) && !c.is_control()));
     }
+}
+
+#[test]
+fn resolve_ratio_editor_state_resets_defaults_when_none_and_clamps_some() {
+    let (active_op, val_op, txt_op) = resolve_ratio_editor_state(
+        None,
+        MIN_WINDOW_RULE_OPACITY,
+        MAX_WINDOW_RULE_OPACITY,
+        DEFAULT_EDIT_OPACITY_RATIO,
+    );
+    assert!(!active_op);
+    assert!((val_op - 0.90).abs() < 1e-6);
+    assert_eq!(txt_op, "0.90");
+
+    let (active_wp, val_wp, txt_wp) = resolve_ratio_editor_state(
+        None,
+        MIN_WINDOW_RULE_COLUMN_PROPORTION,
+        MAX_WINDOW_RULE_COLUMN_PROPORTION,
+        DEFAULT_EDIT_WIDTH_RATIO,
+    );
+    assert!(!active_wp);
+    assert!((val_wp - 0.50).abs() < 1e-6);
+    assert_eq!(txt_wp, "0.50");
+
+    let (active_some, val_some, txt_some) = resolve_ratio_editor_state(
+        Some(0.73),
+        MIN_WINDOW_RULE_OPACITY,
+        MAX_WINDOW_RULE_OPACITY,
+        DEFAULT_EDIT_OPACITY_RATIO,
+    );
+    assert!(active_some);
+    assert!((val_some - 0.73).abs() < 1e-6);
+    assert_eq!(txt_some, "0.73");
+
+    let (active_nan, val_nan, txt_nan) = resolve_ratio_editor_state(
+        Some(f32::NAN),
+        MIN_WINDOW_RULE_OPACITY,
+        MAX_WINDOW_RULE_OPACITY,
+        DEFAULT_EDIT_OPACITY_RATIO,
+    );
+    assert!(active_nan);
+    assert!((val_nan - f64::from(MIN_WINDOW_RULE_OPACITY)).abs() < 1e-6);
+    assert_eq!(txt_nan, format!("{MIN_WINDOW_RULE_OPACITY:.2}"));
 }

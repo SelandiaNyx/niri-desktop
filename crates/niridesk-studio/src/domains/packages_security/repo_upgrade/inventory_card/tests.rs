@@ -1,14 +1,35 @@
 //! Unit tests for `packages_security::repo_upgrade::inventory_card` helpers and guards.
 //!
 //! - **Owns**: pure unit tests covering display sanitization (`\r`/`\n`/`\t` collapsing before
-//!   `is_control()`, Bidi stripping, trailing-space trim before `'…'`), orphan/update preview
-//!   formatting, and `RefreshGuardState` concurrency/generation invariants.
+//!   `is_control()`, Bidi stripping, trailing-space trim before `'…'`), AUR helper badge
+//!   sanitization, orphan/update preview formatting, and `RefreshGuardState` concurrency/generation
+//!   invariants.
 //! - **Does NOT own**: GTK widget creation or live `pacman`/`checkupdates` calls.
 
 use super::helpers::{
+    MAX_AUR_HELPER_DISPLAY_CHARS, MAX_ORPHAN_NAME_DISPLAY_CHARS, MAX_ORPHAN_PREVIEW_ITEMS,
+    MAX_PENDING_UPDATE_ITEMS, MAX_PENDING_UPDATE_LINE_CHARS, MAX_TOOL_PKG_DISPLAY_CHARS,
     RefreshGuardState, format_orphan_preview, format_pending_updates_text,
     sanitize_aur_helper_display, sanitize_display_text,
 };
+
+const ALL_17_BIDI_CHARS: [char; 17] = [
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
+    '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    '\u{FEFF}',
+];
+
+#[test]
+fn display_limit_constants_are_positive_and_ordered() {
+    const {
+        assert!(MAX_ORPHAN_PREVIEW_ITEMS > 0);
+        assert!(MAX_ORPHAN_NAME_DISPLAY_CHARS >= 32);
+        assert!(MAX_PENDING_UPDATE_ITEMS > 0);
+        assert!(MAX_PENDING_UPDATE_LINE_CHARS >= 64);
+        assert!(MAX_AUR_HELPER_DISPLAY_CHARS >= 16);
+        assert!(MAX_TOOL_PKG_DISPLAY_CHARS >= 32);
+    }
+}
 
 #[test]
 fn sanitize_display_text_collapses_whitespace_before_controls_and_trims_before_ellipsis() {
@@ -36,6 +57,84 @@ fn sanitize_display_text_collapses_whitespace_before_controls_and_trims_before_e
         sanitize_aur_helper_display(Some("  paru\n")),
         Some("paru".to_string())
     );
+}
+
+#[test]
+fn sanitize_display_text_strips_all_17_bidi_and_normalizes_unicode_whitespace() {
+    for ch in ALL_17_BIDI_CHARS {
+        let input = format!("pkg{ch}name");
+        assert_eq!(sanitize_display_text(&input, 32), "pkgname", "bidi {ch:?}");
+        assert_eq!(
+            sanitize_display_text(&ch.to_string(), 32),
+            "",
+            "bidi-only {ch:?}"
+        );
+    }
+    let mixed_ws = "\u{000B}\u{000C}\u{0085}\u{00A0}a\u{2003}b\u{2028}c\u{2029}d\u{3000}e\r\nf\tg";
+    assert_eq!(sanitize_display_text(mixed_ws, 32), "a b c d e f g");
+    assert_eq!(sanitize_display_text("a\x00\x07\x1b\x7f\u{0080}\u{009F}b", 32), "ab");
+    assert_eq!(sanitize_display_text("   \r\n\t\u{00A0}\x1b  ", 32), "");
+}
+
+#[test]
+fn sanitize_display_text_bounds_multibyte_scalars_and_extreme_caps() {
+    assert_eq!(sanitize_display_text("你好世界", 4), "你好世界");
+    assert_eq!(sanitize_display_text("你好世界测试", 4), "你好世…");
+    assert_eq!(sanitize_display_text("🦀é你", 3), "🦀é你");
+    assert_eq!(sanitize_display_text("🦀é你a", 3), "🦀é…");
+    assert_eq!(sanitize_display_text("🦀", 1), "🦀");
+    assert_eq!(sanitize_display_text("🦀a", 1), "…");
+    assert_eq!(sanitize_display_text("  a\u{200B} ", 1), "a");
+    assert_eq!(sanitize_display_text("a\u{200B}b", 1), "…");
+    assert_eq!(sanitize_display_text("ok", usize::MAX), "ok");
+}
+
+#[test]
+fn sanitize_aur_helper_display_handles_none_invisible_and_cap_boundaries() {
+    assert_eq!(sanitize_aur_helper_display(None), None);
+    assert_eq!(sanitize_aur_helper_display(Some("")), None);
+    assert_eq!(
+        sanitize_aur_helper_display(Some("  \r\n\t\u{00A0}\u{200B}\u{FEFF}\x1b  ")),
+        None
+    );
+    assert_eq!(
+        sanitize_aur_helper_display(Some("yay\u{202E}\t")),
+        Some("yay".to_string())
+    );
+    assert_eq!(
+        sanitize_aur_helper_display(Some("paru\r\n--wrap")),
+        Some("paru --wrap".to_string())
+    );
+
+    let exact_cap = "a".repeat(MAX_AUR_HELPER_DISPLAY_CHARS);
+    assert_eq!(
+        sanitize_aur_helper_display(Some(&exact_cap)),
+        Some(exact_cap.clone())
+    );
+
+    let over_cap = "b".repeat(MAX_AUR_HELPER_DISPLAY_CHARS + 1);
+    let truncated = sanitize_aur_helper_display(Some(&over_cap)).unwrap_or_default();
+    assert_eq!(truncated.chars().count(), MAX_AUR_HELPER_DISPLAY_CHARS);
+    assert!(truncated.ends_with('…'));
+
+    // `"c"*(cap-2) + " x"` is exactly `cap` chars and must fit untruncated.
+    let space_exact_fit = format!("{} x", "c".repeat(MAX_AUR_HELPER_DISPLAY_CHARS - 2));
+    assert_eq!(
+        sanitize_aur_helper_display(Some(&space_exact_fit)),
+        Some(space_exact_fit.clone())
+    );
+
+    // `"c"*(cap-2) + " xy"` overflows by 1 char: pops 'x', trims trailing ' ', then appends '…'.
+    let space_at_boundary = format!("{} xy", "c".repeat(MAX_AUR_HELPER_DISPLAY_CHARS - 2));
+    let trimmed = sanitize_aur_helper_display(Some(&space_at_boundary)).unwrap_or_default();
+    assert!(trimmed.ends_with('…'));
+    assert!(!trimmed.ends_with(" …"));
+    assert_eq!(trimmed.chars().count(), MAX_AUR_HELPER_DISPLAY_CHARS - 1);
+
+    let cjk_over = "助".repeat(MAX_AUR_HELPER_DISPLAY_CHARS + 5);
+    let cjk_out = sanitize_aur_helper_display(Some(&cjk_over)).unwrap_or_default();
+    assert_eq!(cjk_out.chars().count(), MAX_AUR_HELPER_DISPLAY_CHARS);
+    assert!(cjk_out.ends_with('…'));
 }
 
 #[test]
@@ -73,4 +172,118 @@ fn refresh_guard_and_display_formatters_enforce_stale_drop_and_sanitized_preview
         format_pending_updates_text(&updates, 2, 64),
         "mesa 1.0-1 -> 1.1-1\ngtk4 4.12-1 -> 4.12-2\n... (+1)"
     );
+}
+
+#[test]
+fn refresh_guard_shares_state_across_clones_and_isolates_distinct_instances() {
+    let g1 = RefreshGuardState::new();
+    let g2 = g1.clone();
+    let independent = RefreshGuardState::new();
+
+    assert_eq!(g1.try_begin_check(), Some(1));
+    // Clone sees busy lock and blocks overlapping launch.
+    assert_eq!(g2.try_begin_check(), None);
+    // Independent instance maintains its own counter and lock.
+    assert_eq!(independent.try_begin_check(), Some(1));
+    assert!(independent.finish_check(1));
+
+    // Multiple external bumps while in flight keep the busy lock held until finish_check.
+    assert_eq!(g2.bump_gen(), 2);
+    assert_eq!(g1.bump_gen(), 3);
+    assert_eq!(g2.try_begin_check(), None);
+
+    // Finishing with a non-current generation still releases the busy lock.
+    assert!(!g2.finish_check(2));
+    assert_eq!(g1.try_begin_check(), Some(4));
+    assert!(!g2.finish_check(999));
+
+    // Clean sequential cycles advance monotonically without sticking busy.
+    assert_eq!(g1.try_begin_check(), Some(5));
+    assert!(g2.finish_check(5));
+    // Calling finish_check twice on the unchanged current generation still matches it.
+    assert!(g1.finish_check(5));
+
+    assert_eq!(g2.bump_gen(), 6);
+    assert_eq!(g1.try_begin_check(), Some(7));
+    assert!(g1.finish_check(7));
+}
+
+#[test]
+fn format_orphan_preview_covers_empty_bounds_truncation_and_max_constants() {
+    assert_eq!(format_orphan_preview(&[], 12, 128), "");
+    assert_eq!(format_orphan_preview(&[], 0, 128), "");
+
+    let two = vec!["alpha".to_string(), "beta".to_string()];
+    // Exact fit omits overflow suffix.
+    assert_eq!(format_orphan_preview(&two, 2, 32), "alpha, beta");
+    assert_eq!(format_orphan_preview(&two, 5, 32), "alpha, beta");
+    // Current helper prepends " … (+N)" directly even when zero items are rendered.
+    assert_eq!(format_orphan_preview(&two, 0, 32), " … (+2)");
+
+    // Per-item truncation trims trailing spaces before '…' without affecting overflow suffix.
+    let long_items = vec![
+        "long pkg name".to_string(),
+        "你好世界测试".to_string(),
+        "third".to_string(),
+    ];
+    assert_eq!(
+        format_orphan_preview(&long_items, 2, 5),
+        "long…, 你好世界… … (+1)"
+    );
+    assert_eq!(format_orphan_preview(&two, 2, 0), ", ");
+
+    // Hostile entries containing Bidi/CRLF/control chars remain confined to their own slot.
+    let hostile = vec![
+        "a\r\n\u{202E}b".to_string(),
+        " \x07\u{200B} ".to_string(),
+        "c\x1b[32md".to_string(),
+    ];
+    assert_eq!(format_orphan_preview(&hostile, 3, 32), "a b, , c[32md");
+
+    let many: Vec<String> = (1..=MAX_ORPHAN_PREVIEW_ITEMS + 3)
+        .map(|i| format!("orphan-{i}"))
+        .collect();
+    let preview = format_orphan_preview(&many, MAX_ORPHAN_PREVIEW_ITEMS, MAX_ORPHAN_NAME_DISPLAY_CHARS);
+    assert!(preview.starts_with("orphan-1, orphan-2"));
+    assert!(preview.ends_with("orphan-12 … (+3)"));
+    assert!(!preview.contains("orphan-13"));
+}
+
+#[test]
+fn format_pending_updates_text_covers_empty_bounds_injection_and_max_constants() {
+    assert_eq!(format_pending_updates_text(&[], 60, 200), "");
+    assert_eq!(format_pending_updates_text(&[], 0, 200), "");
+
+    let two = vec!["pkg-a 1-1 -> 2-1".to_string(), "pkg-b 1-1 -> 2-1".to_string()];
+    assert_eq!(
+        format_pending_updates_text(&two, 2, 64),
+        "pkg-a 1-1 -> 2-1\npkg-b 1-1 -> 2-1"
+    );
+    assert_eq!(
+        format_pending_updates_text(&two, 10, 64),
+        "pkg-a 1-1 -> 2-1\npkg-b 1-1 -> 2-1"
+    );
+    // Current helper prepends "\n... (+N)" directly even when zero lines are shown.
+    assert_eq!(format_pending_updates_text(&two, 0, 64), "\n... (+2)");
+
+    // Embedded CRLF/Bidi/ANSI in one entry cannot forge an extra line in the output.
+    let hostile = vec![
+        "mesa 1.0 -> 1.1\r\nfake-pkg 9.9 -> 10.0\u{202E}\x1b[31m".to_string(),
+        "系统库 1.2 -> 1.3".to_string(),
+    ];
+    let rendered = format_pending_updates_text(&hostile, 5, 24);
+    let lines: Vec<&str> = rendered.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0], "mesa 1.0 -> 1.1 fake-pk…");
+    assert_eq!(lines[1], "系统库 1.2 -> 1.3");
+
+    let many: Vec<String> = (1..=MAX_PENDING_UPDATE_ITEMS + 3)
+        .map(|i| format!("pkg-{i} 1.0-1 -> 1.1-1"))
+        .collect();
+    let out = format_pending_updates_text(&many, MAX_PENDING_UPDATE_ITEMS, MAX_PENDING_UPDATE_LINE_CHARS);
+    let out_lines: Vec<&str> = out.lines().collect();
+    assert_eq!(out_lines.len(), MAX_PENDING_UPDATE_ITEMS + 1);
+    assert_eq!(out_lines[0], "pkg-1 1.0-1 -> 1.1-1");
+    assert_eq!(out_lines[MAX_PENDING_UPDATE_ITEMS - 1], "pkg-60 1.0-1 -> 1.1-1");
+    assert_eq!(out_lines[MAX_PENDING_UPDATE_ITEMS], "... (+3)");
 }

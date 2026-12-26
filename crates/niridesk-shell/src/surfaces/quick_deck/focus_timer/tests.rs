@@ -401,6 +401,26 @@ fn format_countdown_mm_ss_ceiling_rounding_and_hour_rollover() {
 }
 
 #[test]
+fn format_countdown_mm_ss_saturates_duration_max_without_overflow() {
+    let expected_max = format!(
+        "{}:{:02}:{:02}",
+        u64::MAX / 3600,
+        (u64::MAX % 3600) / 60,
+        u64::MAX % 60
+    );
+    assert_eq!(format_countdown_mm_ss(Duration::MAX), expected_max);
+    assert_eq!(
+        format_countdown_mm_ss(Duration::new(u64::MAX, 1)),
+        expected_max
+    );
+    assert_eq!(
+        format_countdown_mm_ss(Duration::new(u64::MAX - 1, 1)),
+        expected_max
+    );
+    assert_ne!(format_countdown_mm_ss(Duration::MAX), "00:00");
+}
+
+#[test]
 fn format_status_caption_exhaustive_matrix_and_locale_purity() {
     let statuses = [
         FocusRunStatus::Idle,

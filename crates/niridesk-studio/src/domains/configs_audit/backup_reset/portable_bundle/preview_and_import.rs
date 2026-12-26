@@ -35,6 +35,33 @@ use crate::domains::{
 use crate::i18n_helpers::format_bytes_compact;
 use crate::runtime::StudioRuntime;
 
+pub(super) fn format_bundle_count_badge(count: usize, loc: UiLocale) -> String {
+    if loc.is_zh() {
+        format!("{count} 项文件")
+    } else if count == 1 {
+        "1 File".to_string()
+    } else {
+        format!("{count} Files")
+    }
+}
+
+/// Clear stale preview manifest state, rows, panel visibility, and button sensitivity after a
+/// successful transactional import.
+pub(super) fn clear_imported_preview_state(
+    state: &BundleState,
+    widgets: &WeakBundleWidgets,
+    read_only: bool,
+) {
+    *state.preview.borrow_mut() = None;
+    if let Some(plb) = widgets.prev_list_box.upgrade() {
+        clear_box_children(&plb);
+    }
+    if let Some(pp) = widgets.preview_panel.upgrade() {
+        pp.set_visible(false);
+    }
+    widgets.sync_buttons(false, false, read_only);
+}
+
 fn populate_preview_rows(plb: &gtk4::Box, preview: &PortableBundlePreview, loc: UiLocale) {
     for entry in &preview.archive_entries {
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
@@ -89,8 +116,7 @@ fn render_preview_success(
         ppl.set_tooltip_text(Some(&safe_archive));
     }
     if let Some(pcb) = widgets.prev_count_badge.upgrade() {
-        let badge_txt =
-            if loc.is_zh() { format!("{count} 项文件") } else { format!("{count} Files") };
+        let badge_txt = format_bundle_count_badge(count, loc);
         set_badge_state(&pcb, BadgeKind::Ok, &badge_txt);
     }
     if let Some(plb) = widgets.prev_list_box.upgrade() {
@@ -276,9 +302,9 @@ pub(super) fn wire_import_button(
                     },
                     move |(res, reload_err, post_state)| {
                         st_done.busy.set(false);
-                        widgets_done.sync_buttons(false, st_done.preview.borrow().is_some(), read_only);
                         match res {
                             Ok(outcome) => {
+                                clear_imported_preview_state(&st_done, &widgets_done, read_only);
                                 hooks_done.trigger_reload_active_editor();
                                 hooks_done.trigger_refresh_backup_archive();
                                 hooks_done.trigger_refresh_editor_catalog();
@@ -297,6 +323,11 @@ pub(super) fn wire_import_button(
                                 coord_done.toast(&msg);
                             }
                             Err(err) => {
+                                widgets_done.sync_buttons(
+                                    false,
+                                    st_done.preview.borrow().is_some(),
+                                    read_only,
+                                );
                                 let msg = format_bundle_import_error(&err.to_string(), loc);
                                 widgets_done.set_status(&msg, true);
                                 coord_done.toast(&msg);

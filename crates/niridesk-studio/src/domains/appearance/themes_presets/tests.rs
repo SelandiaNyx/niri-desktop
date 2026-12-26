@@ -1,16 +1,62 @@
-//! Unit tests for WCAG tier badges and non-finite slider clamping in `themes_presets`.
+//! Unit tests for WCAG tier badges, geometry readout formatting, and non-finite slider clamping
+//! in `themes_presets`.
 //!
 //! - **Owns**: Offline pure-logic tests without requiring a live GTK display.
 //! - **Does NOT own**: Cairo pixel assertions or live theme writes.
 
+use niridesk_design::{ColorMode, CornerProfile, EyeCareMode, all_presets, contains_cjk};
 use niridesk_ipc::UiLocale;
 
 use super::super::format_wcag_contrast_badge;
 use super::{
     FONT_SCALE_PCT_DEFAULT, FONT_SCALE_PCT_MAX, FONT_SCALE_PCT_MIN, OPACITY_PCT_DEFAULT,
     OPACITY_PCT_MAX, OPACITY_PCT_MIN, clamp_slider_pct, font_scale_from_slider,
-    opacity_ratio_from_slider,
+    format_geometry_badge, opacity_ratio_from_slider,
 };
+
+type ClampCase = (f64, f64, f64, f64, f64);
+
+fn assert_close_f64(actual: f64, expected: f64, tol: f64, ctx: &str) {
+    assert!(
+        (actual - expected).abs() <= tol,
+        "{ctx}: expected {expected}, got {actual}"
+    );
+}
+
+#[test]
+fn slider_constants_satisfy_ordering_and_default_invariants() {
+    const {
+        assert!(OPACITY_PCT_MIN.is_finite());
+        assert!(OPACITY_PCT_MAX.is_finite());
+        assert!(OPACITY_PCT_DEFAULT.is_finite());
+        assert!(OPACITY_PCT_MIN > 0.0);
+        assert!(OPACITY_PCT_MIN < OPACITY_PCT_MAX);
+        assert!(OPACITY_PCT_MAX <= 100.0);
+        assert!(OPACITY_PCT_DEFAULT >= OPACITY_PCT_MIN);
+        assert!(OPACITY_PCT_DEFAULT <= OPACITY_PCT_MAX);
+
+        assert!(FONT_SCALE_PCT_MIN.is_finite());
+        assert!(FONT_SCALE_PCT_MAX.is_finite());
+        assert!(FONT_SCALE_PCT_DEFAULT.is_finite());
+        assert!(FONT_SCALE_PCT_MIN > 0.0);
+        assert!(FONT_SCALE_PCT_MIN < FONT_SCALE_PCT_DEFAULT);
+        assert!(FONT_SCALE_PCT_DEFAULT < FONT_SCALE_PCT_MAX);
+        assert!(FONT_SCALE_PCT_DEFAULT == 100.0);
+    }
+
+    assert_close_f64(
+        f64::from(opacity_ratio_from_slider(OPACITY_PCT_DEFAULT)),
+        OPACITY_PCT_DEFAULT / 100.0,
+        1e-6,
+        "opacity default ratio",
+    );
+    assert_close_f64(
+        f64::from(font_scale_from_slider(FONT_SCALE_PCT_DEFAULT)),
+        FONT_SCALE_PCT_DEFAULT / 100.0,
+        1e-6,
+        "font scale default ratio",
+    );
+}
 
 #[test]
 fn wcag_tier_badge_reports_aaa_aa_and_low_contrast() {
@@ -33,6 +79,87 @@ fn wcag_tier_badge_reports_aaa_aa_and_low_contrast() {
 }
 
 #[test]
+fn wcag_tier_badge_normalizes_non_finite_and_non_positive_inputs() {
+    let invalid_ratios = [
+        f64::NAN,
+        f64::from_bits(0x7ff8_0000_0000_0001),
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::MIN,
+        -21.0,
+        -0.01,
+        -0.0,
+        0.0,
+    ];
+    for ratio in invalid_ratios {
+        assert_eq!(
+            format_wcag_contrast_badge(ratio, UiLocale::EnUs),
+            "Low Contrast 0.0:1",
+            "EnUs for {ratio:?}"
+        );
+        assert_eq!(
+            format_wcag_contrast_badge(ratio, UiLocale::ZhCn),
+            "对比度偏低 0.0:1",
+            "ZhCn for {ratio:?}"
+        );
+    }
+    assert_eq!(
+        format_wcag_contrast_badge(f64::MIN_POSITIVE, UiLocale::EnUs),
+        "Low Contrast 0.0:1"
+    );
+}
+
+#[test]
+fn wcag_tier_badge_checks_exact_thresholds_and_bilingual_purity() {
+    // Tier selection compares the raw unrounded ratio; values just below a threshold
+    // may round up to that threshold in the formatted `:1` text.
+    let cases = [
+        (4.44, "Low Contrast 4.4:1", "对比度偏低 4.4:1"),
+        (4.49, "Low Contrast 4.5:1", "对比度偏低 4.5:1"),
+        (4.5, "WCAG AA 4.5:1", "WCAG AA 4.5:1"),
+        (6.94, "WCAG AA 6.9:1", "WCAG AA 6.9:1"),
+        (6.99, "WCAG AA 7.0:1", "WCAG AA 7.0:1"),
+        (7.0, "WCAG AAA 7.0:1", "WCAG AAA 7.0:1"),
+        (21.0, "WCAG AAA 21.0:1", "WCAG AAA 21.0:1"),
+        (42.56, "WCAG AAA 42.6:1", "WCAG AAA 42.6:1"),
+    ];
+    for (ratio, expected_en, expected_zh) in cases {
+        let en = format_wcag_contrast_badge(ratio, UiLocale::EnUs);
+        let zh = format_wcag_contrast_badge(ratio, UiLocale::ZhCn);
+        assert_eq!(en, expected_en, "EnUs mismatch for {ratio}");
+        assert_eq!(zh, expected_zh, "ZhCn mismatch for {ratio}");
+        assert!(!contains_cjk(&en), "EnUs badge leaked CJK: {en}");
+        assert!(en.ends_with(":1") && zh.ends_with(":1"));
+    }
+}
+
+#[test]
+fn wcag_tier_badge_all_presets_stay_finite_and_pass_aa_floor() {
+    let presets = all_presets();
+    assert_eq!(presets.len(), 19);
+    for preset in presets {
+        for mode in [ColorMode::Dark, ColorMode::Light] {
+            for eye in [EyeCareMode::Standard, EyeCareMode::Comfort, EyeCareMode::NightWarm] {
+                let resolved = preset.resolve(mode, eye, false);
+                let ratio = resolved.roles.ink.contrast_ratio(resolved.roles.surface_card);
+                assert!(ratio.is_finite() && ratio > 0.0, "invalid ratio for {}", preset.id);
+                for locale in [UiLocale::ZhCn, UiLocale::EnUs] {
+                    let badge = format_wcag_contrast_badge(ratio, locale);
+                    assert!(
+                        badge.starts_with("WCAG AA ") || badge.starts_with("WCAG AAA "),
+                        "preset {} ({mode:?}/{eye:?}/{locale:?}) fell below AA: {badge}",
+                        preset.id
+                    );
+                    if locale == UiLocale::EnUs {
+                        assert!(!contains_cjk(&badge));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn clamp_slider_pct_guards_bounds_and_non_finite_values() {
     assert_eq!(clamp_slider_pct(f64::NAN, 65.0, 100.0, 95.0), 95.0);
     assert_eq!(clamp_slider_pct(f64::INFINITY, 65.0, 100.0, 95.0), 95.0);
@@ -49,6 +176,57 @@ fn clamp_slider_pct_handles_swapped_or_non_finite_bounds() {
     assert_eq!(clamp_slider_pct(f64::NAN, 100.0, 65.0, f64::NAN), 65.0);
     assert_eq!(clamp_slider_pct(120.0, f64::NAN, 100.0, 50.0), 100.0);
     assert_eq!(clamp_slider_pct(f64::INFINITY, f64::NAN, f64::INFINITY, 50.0), 50.0);
+
+    let extra_cases: [ClampCase; 8] = [
+        (-5.0, f64::NEG_INFINITY, 100.0, 50.0, 0.0),
+        (55.4, 0.0, f64::INFINITY, 50.0, 55.0),
+        (f64::NAN, f64::NAN, f64::NAN, f64::INFINITY, 0.0),
+        (f64::NAN, 135.0, 85.0, 200.0, 135.0),
+        (f64::NEG_INFINITY, 135.0, 85.0, 10.0, 85.0),
+        (f64::NAN, 65.0, 100.0, f64::NEG_INFINITY, 65.0),
+        (f64::MAX, 65.0, 100.0, 95.0, 100.0),
+        (f64::MIN, 65.0, 100.0, 95.0, 65.0),
+    ];
+    for (raw, min, max, fallback, expected) in extra_cases {
+        let got = clamp_slider_pct(raw, min, max, fallback);
+        assert!(got.is_finite(), "non-finite output for ({raw}, {min}, {max}, {fallback})");
+        assert_close_f64(got, expected, 0.0, "swapped/non-finite bound case");
+    }
+}
+
+#[test]
+fn clamp_slider_pct_rounding_fallback_and_degenerate_range() {
+    let cases: [ClampCase; 13] = [
+        // Half-away-from-zero rounding on finite inputs.
+        (92.4, 65.0, 100.0, 95.0, 92.0),
+        (92.5, 65.0, 100.0, 95.0, 93.0),
+        (64.4, 65.0, 100.0, 95.0, 65.0),
+        (64.5, 65.0, 100.0, 95.0, 65.0),
+        (100.4, 65.0, 100.0, 95.0, 100.0),
+        (100.5, 65.0, 100.0, 95.0, 100.0),
+        (-2.5, -10.0, -2.0, -5.0, -3.0),
+        (-2.4, -10.0, -2.0, -5.0, -2.0),
+        // Subnormal and negative zero collapse numerically to lower bound.
+        (f64::MIN_POSITIVE, 0.0, 100.0, 50.0, 0.0),
+        (-0.0, 0.0, 100.0, 50.0, 0.0),
+        // Fallback is clamped directly without rounding.
+        (f64::NAN, 65.0, 100.0, 95.4, 95.4),
+        // Degenerate single-point range collapses every input to that value.
+        (10.0, 80.0, 80.0, 95.0, 80.0),
+        (f64::NAN, 80.0, 80.0, 50.0, 80.0),
+    ];
+    for (raw, min, max, fallback, expected) in cases {
+        let got = clamp_slider_pct(raw, min, max, fallback);
+        assert_close_f64(got, expected, 1e-12, "rounding/fallback case");
+    }
+
+    // Rounding and clamping must be idempotent for finite readings.
+    for pct in -20..=160 {
+        let raw = f64::from(pct) + 0.3;
+        let once = clamp_slider_pct(raw, 65.0, 100.0, 95.0);
+        let twice = clamp_slider_pct(once, 65.0, 100.0, 95.0);
+        assert_close_f64(once, twice, 0.0, "clamp idempotence");
+    }
 }
 
 #[test]
@@ -72,4 +250,99 @@ fn opacity_and_font_scale_helpers_stay_finite_and_bounded() {
     assert_eq!(font_scale_from_slider(50.0), fs_lo);
     assert_eq!(font_scale_from_slider(250.0), fs_hi);
     assert!((font_scale_from_slider(114.6) - 1.15).abs() < 1e-6);
+}
+
+#[test]
+fn opacity_and_font_scale_helpers_are_monotone_across_full_sweep() {
+    let op_lo = (OPACITY_PCT_MIN as f32) / 100.0;
+    let op_hi = (OPACITY_PCT_MAX as f32) / 100.0;
+    let fs_lo = (FONT_SCALE_PCT_MIN as f32) / 100.0;
+    let fs_hi = (FONT_SCALE_PCT_MAX as f32) / 100.0;
+
+    let mut prev_op = opacity_ratio_from_slider(-10.0);
+    let mut prev_fs = font_scale_from_slider(-10.0);
+    for pct in 0..=200 {
+        let raw = f64::from(pct);
+        let op = opacity_ratio_from_slider(raw);
+        let fs = font_scale_from_slider(raw);
+        assert!(op.is_finite() && op >= op_lo && op <= op_hi);
+        assert!(fs.is_finite() && fs >= fs_lo && fs <= fs_hi);
+        assert!(op >= prev_op, "opacity decreased at {pct}%");
+        assert!(fs >= prev_fs, "font scale decreased at {pct}%");
+        if (OPACITY_PCT_MIN as i32 + 1..=OPACITY_PCT_MAX as i32).contains(&pct) {
+            assert!(op > prev_op, "opacity step collapsed at {pct}%");
+        }
+        if (FONT_SCALE_PCT_MIN as i32 + 1..=FONT_SCALE_PCT_MAX as i32).contains(&pct) {
+            assert!(fs > prev_fs, "font scale step collapsed at {pct}%");
+        }
+        prev_op = op;
+        prev_fs = fs;
+    }
+
+    assert!((opacity_ratio_from_slider(64.5) - op_lo).abs() < 1e-6);
+    assert!((opacity_ratio_from_slider(99.5) - op_hi).abs() < 1e-6);
+    assert!((opacity_ratio_from_slider(f64::from_bits(0x7ff8_0000_0000_0001)) - 0.95).abs() < 1e-6);
+    assert!((font_scale_from_slider(84.5) - fs_lo).abs() < 1e-6);
+    assert!((font_scale_from_slider(134.5) - fs_hi).abs() < 1e-6);
+    assert!((font_scale_from_slider(f64::MAX) - fs_hi).abs() < 1e-6);
+    assert!((font_scale_from_slider(f64::MIN) - fs_lo).abs() < 1e-6);
+}
+
+#[test]
+fn format_geometry_badge_distinguishes_fields_profiles_and_locales() {
+    let base_preset = &all_presets()[0];
+    let mut resolved = base_preset.resolve(ColorMode::Dark, EyeCareMode::Standard, false);
+    resolved.geometry.rail_width_px = 41;
+    resolved.geometry.window_radius_px = 17;
+    resolved.geometry.card_radius_px = 9;
+    assert_eq!(
+        format_geometry_badge(&resolved, UiLocale::ZhCn),
+        "侧栏 41px · 窗口 17px · 卡片 9px"
+    );
+    assert_eq!(
+        format_geometry_badge(&resolved, UiLocale::EnUs),
+        "Rail 41px · Window 17px · Card 9px"
+    );
+
+    resolved.geometry.rail_width_px = 0;
+    resolved.geometry.window_radius_px = u16::MAX;
+    resolved.geometry.card_radius_px = 1;
+    assert_eq!(
+        format_geometry_badge(&resolved, UiLocale::EnUs),
+        "Rail 0px · Window 65535px · Card 1px"
+    );
+
+    for profile in CornerProfile::ALL {
+        let mut prof_theme = base_preset.resolve(ColorMode::Light, EyeCareMode::Standard, false);
+        prof_theme.geometry = profile.geometry();
+        let g = prof_theme.geometry;
+        let zh = format_geometry_badge(&prof_theme, UiLocale::ZhCn);
+        let en = format_geometry_badge(&prof_theme, UiLocale::EnUs);
+        assert_eq!(
+            zh,
+            format!("侧栏 {}px · 窗口 {}px · 卡片 {}px", g.rail_width_px, g.window_radius_px, g.card_radius_px)
+        );
+        assert_eq!(
+            en,
+            format!("Rail {}px · Window {}px · Card {}px", g.rail_width_px, g.window_radius_px, g.card_radius_px)
+        );
+        assert!(!contains_cjk(&en), "EnUs geometry badge leaked CJK: {en}");
+    }
+}
+
+#[test]
+fn format_geometry_badge_handles_all_presets_without_empty_or_mixed_copy() {
+    for preset in all_presets() {
+        for mode in [ColorMode::Dark, ColorMode::Light] {
+            let resolved = preset.resolve(mode, EyeCareMode::Standard, false);
+            let g = &resolved.geometry;
+            let zh = format_geometry_badge(&resolved, UiLocale::ZhCn);
+            let en = format_geometry_badge(&resolved, UiLocale::EnUs);
+            assert!(zh.contains(&format!("{}px", g.rail_width_px)));
+            assert!(zh.contains(&format!("{}px", g.window_radius_px)));
+            assert!(zh.contains(&format!("{}px", g.card_radius_px)));
+            assert!(en.starts_with("Rail ") && en.contains(" · Window ") && en.contains(" · Card "));
+            assert!(!contains_cjk(&en));
+        }
+    }
 }

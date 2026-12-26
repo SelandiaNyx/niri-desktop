@@ -22,6 +22,7 @@ use niridesk_design::tr;
 use niridesk_ipc::{DaemonRequest, IpcClient, PerfMode, UiLocale};
 use niridesk_sys::state_root_dir;
 
+use crate::domains::sanitize::sanitize_error_text;
 use crate::domains::{
     DomainCoordinator, append_tile_to_grid, build_section_card, build_tile_grid,
     configure_ellipsize, set_pointer,
@@ -30,6 +31,26 @@ use crate::i18n_helpers::perf_mode_copy;
 use crate::runtime::{StudioInitialData, StudioRuntime, write_json_atomic};
 
 use super::format_perf_hero_badge;
+
+const MAX_PERF_ERR_CHARS: usize = 200;
+
+/// Format a sanitized single-line error toast for performance profile persistence failures.
+pub(super) fn format_perf_apply_err(raw_err: &str, loc: UiLocale) -> String {
+    let safe = sanitize_error_text(raw_err, MAX_PERF_ERR_CHARS);
+    let prefix = tr(
+        loc,
+        "应用性能模式失败（已回滚）",
+        "Failed applying performance profile (reverted)",
+    );
+    if safe.is_empty() {
+        prefix.to_string()
+    } else {
+        match loc {
+            UiLocale::ZhCn => format!("{prefix}：{safe}"),
+            UiLocale::EnUs => format!("{prefix}: {safe}"),
+        }
+    }
+}
 
 pub(super) fn build_perf_modes_card(
     runtime: &StudioRuntime,
@@ -309,12 +330,7 @@ pub(super) fn build_perf_modes_card(
                             g.auto_dynamic = prev_auto;
                         }
                         rb_ui(prev_mode, prev_auto);
-                        coord_done.toast(&match loc {
-                            UiLocale::ZhCn => format!("应用性能模式失败（已回滚）：{err}"),
-                            UiLocale::EnUs => {
-                                format!("Failed applying performance profile (reverted): {err}")
-                            }
-                        });
+                        coord_done.toast(&format_perf_apply_err(&err, loc));
                     } else if daemon_fallback {
                         coord_done.toast(tr(
                             loc,

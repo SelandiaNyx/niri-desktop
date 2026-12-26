@@ -45,8 +45,9 @@ pub(super) fn format_hero_group_summary(
     format!("{grp} ({lay}) · {def_im}")
 }
 
-/// Format session IM environment diagnostics with each variable value sanitized, falling back
-/// to `"Wayland text-input-v3"` when none are present.
+/// Format session IM environment diagnostics with each variable value sanitized, omitting
+/// values that are absent or empty after sanitization and falling back to
+/// `"Wayland text-input-v3"` when none remain.
 pub(super) fn format_session_env_summary(
     xmodifiers: Option<&str>,
     gtk_im_module: Option<&str>,
@@ -60,7 +61,9 @@ pub(super) fn format_session_env_summary(
     ] {
         if let Some(val) = raw {
             let clean = sanitize_fcitx5_display_text(val, MAX_ENV_PART_CHARS);
-            env_parts.push(format!("{name}={clean}"));
+            if !clean.is_empty() {
+                env_parts.push(format!("{name}={clean}"));
+            }
         }
     }
     if env_parts.is_empty() {

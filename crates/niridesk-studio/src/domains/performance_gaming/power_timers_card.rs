@@ -20,11 +20,34 @@ use niridesk_design::tr;
 use niridesk_ipc::{DaemonRequest, IpcClient, UiLocale};
 use niridesk_sys::state_root_dir;
 
+use crate::domains::sanitize::sanitize_error_text;
 use crate::domains::{
     BadgeKind, DomainCoordinator, build_section_card, make_pill_button, set_badge_state,
     set_pill_active,
 };
 use crate::runtime::{StudioInitialData, StudioRuntime, write_json_atomic};
+
+const MAX_POWER_ERR_CHARS: usize = 200;
+
+/// Format sanitized tooltip and toast text for power-timer IPC reload or disk save failures.
+pub(super) fn format_power_timer_err(
+    raw_err: &str,
+    prefix_zh: &'static str,
+    prefix_en: &'static str,
+    loc: UiLocale,
+) -> (String, String) {
+    let safe = sanitize_error_text(raw_err, MAX_POWER_ERR_CHARS);
+    let prefix = tr(loc, prefix_zh, prefix_en);
+    let toast = if safe.is_empty() {
+        prefix.to_string()
+    } else {
+        match loc {
+            UiLocale::ZhCn => format!("{prefix}：{safe}"),
+            UiLocale::EnUs => format!("{prefix}: {safe}"),
+        }
+    };
+    (safe, toast)
+}
 
 pub(super) fn build_power_timers_card(
     runtime: &StudioRuntime,
@@ -94,36 +117,42 @@ pub(super) fn build_power_timers_card(
                         }
                     }
                     Ok(Some(err)) => {
+                        let (safe_err, toast_msg) = format_power_timer_err(
+                            &err,
+                            "电源策略已写入，但通知桌面守护重载失败",
+                            "Saved power policy, but daemon timer reload failed",
+                            loc,
+                        );
                         if let Some(b) = badge_done.upgrade() {
                             set_badge_state(
                                 &b,
                                 BadgeKind::Warn,
                                 tr(loc, "已保存（待重载）", "Saved (Reload Pending)"),
                             );
-                            b.set_tooltip_text(Some(&err));
+                            b.set_tooltip_text(
+                                (!safe_err.is_empty()).then_some(safe_err.as_str()),
+                            );
                         }
-                        coord_done.toast(&match loc {
-                            UiLocale::ZhCn => {
-                                format!("电源策略已写入，但通知桌面守护重载失败：{err}")
-                            }
-                            UiLocale::EnUs => {
-                                format!("Saved power policy, but daemon timer reload failed: {err}")
-                            }
-                        });
+                        coord_done.toast(&toast_msg);
                     }
                     Err(err) => {
+                        let (safe_err, toast_msg) = format_power_timer_err(
+                            &err,
+                            "保存空闲电源策略失败",
+                            "Failed saving idle power policy",
+                            loc,
+                        );
                         if let Some(b) = badge_done.upgrade() {
                             set_badge_state(
                                 &b,
                                 BadgeKind::Err,
                                 tr(loc, "保存失败", "Save Failed"),
                             );
-                            b.set_tooltip_text(Some(&err));
+                            b.set_tooltip_text(
+                                (!safe_err.is_empty()).then_some(safe_err.as_str()),
+                            );
                         }
-                        coord_done.toast(&match loc {
-                            UiLocale::ZhCn => format!("保存空闲电源策略失败：{err}"),
-                            UiLocale::EnUs => format!("Failed saving idle power policy: {err}"),
-                        });
+                        coord_done.toast(&toast_msg);
                     }
                 },
             );

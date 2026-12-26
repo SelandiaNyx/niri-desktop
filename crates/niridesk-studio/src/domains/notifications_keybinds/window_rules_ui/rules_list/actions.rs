@@ -19,6 +19,46 @@ use crate::domains::notifications_keybinds::window_rules_ui::composer_ui::Rebuil
 use crate::domains::{DomainCoordinator, confirm_destructive, set_disclosure_expanded};
 use crate::runtime::StudioRuntime;
 
+pub(super) const DEFAULT_EDIT_OPACITY_RATIO: f64 = 0.90;
+pub(super) const DEFAULT_EDIT_WIDTH_RATIO: f64 = 0.50;
+
+pub(super) fn resolve_ratio_editor_state(
+    value: Option<f32>,
+    min: f32,
+    max: f32,
+    default_ratio: f64,
+) -> (bool, f64, String) {
+    match value {
+        Some(raw) => {
+            let clamped = clamp_rule_ratio(raw, min, max);
+            (true, clamped, format!("{clamped:.2}"))
+        }
+        None => (false, default_ratio, format!("{default_ratio:.2}")),
+    }
+}
+
+fn apply_ratio_editor_state(
+    sw_w: &glib::WeakRef<gtk4::Switch>,
+    sc_w: &glib::WeakRef<gtk4::Scale>,
+    ro_w: &glib::WeakRef<gtk4::Label>,
+    value: Option<f32>,
+    min: f32,
+    max: f32,
+    default_ratio: f64,
+) {
+    let (active, scale_val, text) = resolve_ratio_editor_state(value, min, max, default_ratio);
+    if let Some(w) = sw_w.upgrade() {
+        w.set_active(active);
+    }
+    if let Some(w) = sc_w.upgrade() {
+        w.set_value(scale_val);
+        w.set_sensitive(active);
+    }
+    if let Some(w) = ro_w.upgrade() {
+        w.set_text(&text);
+    }
+}
+
 fn invoke_rebuild(slot_weak: &Weak<RefCell<Option<RebuildFn>>>) {
     // Clone callback and drop `RefCell` borrow before invoking so re-entrant teardown never panics.
     let cb = slot_weak.upgrade().and_then(|slot| slot.borrow().clone());
@@ -73,51 +113,24 @@ pub(super) fn wire_edit_button(
             w.set_active(rule_c.block_out_from_screencast);
         }
 
-        if let Some(op) = rule_c.opacity {
-            let clamped =
-                clamp_rule_ratio(op, MIN_WINDOW_RULE_OPACITY, MAX_WINDOW_RULE_OPACITY);
-            if let Some(w) = ed.opacity_sw.upgrade() {
-                w.set_active(true);
-            }
-            if let Some(w) = ed.opacity_scale.upgrade() {
-                w.set_sensitive(true);
-                w.set_value(clamped);
-            }
-            if let Some(w) = ed.opacity_ro.upgrade() {
-                w.set_text(&format!("{clamped:.2}"));
-            }
-        } else {
-            if let Some(w) = ed.opacity_sw.upgrade() {
-                w.set_active(false);
-            }
-            if let Some(w) = ed.opacity_scale.upgrade() {
-                w.set_sensitive(false);
-            }
-        }
-        if let Some(wp) = rule_c.default_column_width_proportion {
-            let clamped = clamp_rule_ratio(
-                wp,
-                MIN_WINDOW_RULE_COLUMN_PROPORTION,
-                MAX_WINDOW_RULE_COLUMN_PROPORTION,
-            );
-            if let Some(w) = ed.width_sw.upgrade() {
-                w.set_active(true);
-            }
-            if let Some(w) = ed.width_scale.upgrade() {
-                w.set_sensitive(true);
-                w.set_value(clamped);
-            }
-            if let Some(w) = ed.width_ro.upgrade() {
-                w.set_text(&format!("{clamped:.2}"));
-            }
-        } else {
-            if let Some(w) = ed.width_sw.upgrade() {
-                w.set_active(false);
-            }
-            if let Some(w) = ed.width_scale.upgrade() {
-                w.set_sensitive(false);
-            }
-        }
+        apply_ratio_editor_state(
+            &ed.opacity_sw,
+            &ed.opacity_scale,
+            &ed.opacity_ro,
+            rule_c.opacity,
+            MIN_WINDOW_RULE_OPACITY,
+            MAX_WINDOW_RULE_OPACITY,
+            DEFAULT_EDIT_OPACITY_RATIO,
+        );
+        apply_ratio_editor_state(
+            &ed.width_sw,
+            &ed.width_scale,
+            &ed.width_ro,
+            rule_c.default_column_width_proportion,
+            MIN_WINDOW_RULE_COLUMN_PROPORTION,
+            MAX_WINDOW_RULE_COLUMN_PROPORTION,
+            DEFAULT_EDIT_WIDTH_RATIO,
+        );
 
         if let Some(w) = ed.btn_save_rule.upgrade() {
             w.set_label(tr(loc, "校验并保存修改", "Validate & Save Changes"));

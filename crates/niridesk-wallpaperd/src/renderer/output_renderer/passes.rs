@@ -24,11 +24,23 @@ use crate::renderer::render_target::{RenderTarget, StaticTexture};
 impl OutputSurfaceRenderer {
     /// Clear any cached static image GPU texture (e.g., when switching to live video).
     pub fn clear_static_texture(&mut self, egl: &mut EglState) {
+        let Some(ref st) = self.static_texture else {
+            return;
+        };
+        if st.tex == 0 {
+            self.static_texture = None;
+            return;
+        }
+        if self.egl_surface == egl::EGL_NO_SURFACE {
+            return;
+        }
+        // SAFETY: `self.egl_surface` is a valid live `EGLSurface` owned by `self`.
+        if unsafe { egl.make_current(self.egl_surface) }.is_err() {
+            // Keep `self.static_texture` stored so a later call with a valid context deletes it cleanly.
+            return;
+        }
         if let Some(st) = self.static_texture.take()
             && st.tex != 0
-            && self.egl_surface != egl::EGL_NO_SURFACE
-            // SAFETY: `self.egl_surface` is a valid live `EGLSurface` owned by `self`.
-            && unsafe { egl.make_current(self.egl_surface) }.is_ok()
         {
             // SAFETY: Context is current; deleting owned texture.
             unsafe { gles::glDeleteTextures(1, &st.tex) };

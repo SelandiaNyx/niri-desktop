@@ -51,6 +51,7 @@ impl ConnectivitySection {
         set_active_class(&self.wifi_card, wifi_on);
         let has_ssid = model.network_status.as_ref().is_some_and(|s| {
             s.wifi_enabled
+                && s.connected
                 && s.active_ssid
                     .as_deref()
                     .is_some_and(|ssid| !sanitize_device_display_name(ssid).is_empty())
@@ -159,7 +160,13 @@ impl ConnectivitySection {
             .as_ref()
             .is_some_and(|a| a.powered);
         set_active_class(&self.bt_card, bt_on);
-        let has_connected_dev = model.bluetooth.devices.iter().any(|d| d.connected);
+        let has_connected_dev = bt_on
+            && model
+                .bluetooth
+                .devices
+                .iter()
+                .find(|d| d.connected)
+                .is_some_and(|d| !sanitize_device_display_name(&d.name).is_empty());
         set_user_content_class(&self.bt_subtitle, has_connected_dev);
         let bt_sub = format_bluetooth_tile_subtitle(bt_on, &model.bluetooth.devices, loc);
         self.bt_subtitle.set_text(&bt_sub);
@@ -229,16 +236,17 @@ pub(in crate::surfaces::quick_deck) fn format_wifi_tile_subtitle(
 ) -> String {
     match status {
         Some(st) if !st.wifi_enabled => tr(loc, "无线已关闭", "Wi-Fi Off").to_string(),
+        Some(st) if !st.connected => tr(loc, "未连接", "Disconnected").to_string(),
         Some(st) => st
             .active_ssid
             .as_deref()
             .map(sanitize_device_display_name)
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| {
-                if st.connected {
+                if st.primary_connection_type.contains("ethernet") {
                     tr(loc, "有线网络在线", "Wired Connected").into()
                 } else {
-                    tr(loc, "未连接", "Disconnected").into()
+                    tr(loc, "已连接", "Connected").into()
                 }
             }),
         None => tr(loc, "正在检测…", "Detecting…").to_string(),
@@ -250,16 +258,22 @@ pub(in crate::surfaces::quick_deck) fn format_bluetooth_tile_subtitle(
     devices: &[BluetoothDeviceInfo],
     loc: UiLocale,
 ) -> String {
+    if !powered {
+        return tr(loc, "已关闭", "Off").to_string();
+    }
     if let Some(dev) = devices.iter().find(|d| d.connected) {
         let name = sanitize_device_display_name(&dev.name);
+        let label = if name.is_empty() {
+            tr(loc, "已连接", "Connected")
+        } else {
+            &name
+        };
         match dev.battery_percent {
-            Some(bat) => format!("{name} · {}%", bat.min(100)),
-            None => name,
+            Some(bat) => format!("{label} · {}%", bat.min(100)),
+            None => label.to_string(),
         }
-    } else if powered {
-        tr(loc, "已开启 · 未连接", "On · Idle").to_string()
     } else {
-        tr(loc, "已关闭", "Off").to_string()
+        tr(loc, "已开启 · 未连接", "On · Idle").to_string()
     }
 }
 

@@ -2,16 +2,16 @@
 //! (`display-overview-gestures` inside Sub-Tab 3 `"layout"`).
 //!
 //! - **What this file owns**:
-//!   1. Pure finite-guarded clamping helpers [`clamp_overview_zoom`] (`0.1..=1.0`, step `0.01`)
+//!   1. Pure finite-guarded clamping helpers [`clamp_overview_zoom`] (`0.25..=1.0`, step `0.01`)
 //!      and [`clamp_dnd_trigger_px`] (`1..=500` px) shared by widget initialization and callbacks.
 //!   2. Structured controls for `OverviewSettingsKdl` (`conf/desktop-settings.kdl`: zoom, optional
 //!      backdrop color, workspace shadow, live Toggle Overview button) and `GesturesSettingsKdl`
 //!      (`conf/input.kdl`: 4-corner hot-corners, `dnd-edge-view-scroll`, `dnd-edge-workspace-switch`).
 //! - **Explicitly does NOT touch**: Never writes `conf/display-settings.kdl` or `conf/workspaces.kdl`.
-//! - **Fault-isolation & safety boundaries**: Reloads the latest `DesktopSettingsKdl` /
-//!   `InputSettingsKdl` immediately before mutating so unrelated layout/input keys are preserved,
-//!   validates via `niri validate -c` atomically, breaks widget strong-ref cycles via
-//!   `glib::WeakRef`, and skips disk/IPC writes in `read_only_mode`.
+//! - **Fault-isolation & safety boundaries**: Reloads and validates both `DesktopSettingsKdl` and
+//!   `InputSettingsKdl` before writing either file, best-effort restores `desktop-settings.kdl` if
+//!   writing `input.kdl` fails, validates via `niri validate -c`, breaks widget strong-ref cycles
+//!   via `glib::WeakRef`, and skips disk/IPC writes in `read_only_mode`.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -19,7 +19,10 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::{DesktopSettingsKdl, InputSettingsKdl, NiriAction, NiriClient};
+use niridesk_sys::{
+    DesktopSettingsKdl, GesturesSettingsKdl, InputSettingsKdl, NiriAction, NiriClient,
+    OverviewSettingsKdl, SystemOpsError,
+};
 
 use super::monitors_canvas::sanitize_error_text;
 use crate::domains::{
@@ -28,8 +31,8 @@ use crate::domains::{
 };
 use crate::runtime::{StudioInitialData, StudioRuntime};
 
-/// Overview zoom bounds, snap scale (`0.01` step), and non-finite fallback.
-const OVERVIEW_ZOOM_MIN: f64 = 0.1;
+/// Overview zoom bounds (matching `OverviewSettingsKdl::validate_ranges`), snap step `0.01`, and fallback.
+const OVERVIEW_ZOOM_MIN: f64 = 0.25;
 const OVERVIEW_ZOOM_MAX: f64 = 1.0;
 const OVERVIEW_ZOOM_STEPS_PER_UNIT: f64 = 100.0;
 const OVERVIEW_ZOOM_FALLBACK: f64 = 0.5;
@@ -40,7 +43,7 @@ const DND_TRIGGER_MAX_PX: u32 = 500;
 const DND_DEFAULT_VIEW_SCROLL_WIDTH_PX: u32 = 30;
 const DND_DEFAULT_WORKSPACE_HEIGHT_PX: u32 = 50;
 
-/// Clamp and snap a raw overview zoom factor into `0.1..=1.0` (`0.01` step), returning `0.5` for
+/// Clamp and snap a raw overview zoom factor into `0.25..=1.0` (`0.01` step), returning `0.5` for
 /// non-finite input.
 ///
 /// Clamping in `f64` *before* multiplying by `100.0` prevents `f64::MAX` overflow.
@@ -61,6 +64,22 @@ pub(super) fn clamp_dnd_trigger_px(raw: f64, fallback: u32) -> u32 {
     }
     raw.round()
         .clamp(f64::from(DND_TRIGGER_MIN_PX), f64::from(DND_TRIGGER_MAX_PX)) as u32
+}
+
+/// Apply pending overview and gesture edits onto loaded configs and validate both before any write.
+pub(super) fn prepare_overview_gestures_pair(
+    orig_desk: &DesktopSettingsKdl,
+    orig_input: &InputSettingsKdl,
+    next_ov: OverviewSettingsKdl,
+    next_gest: GesturesSettingsKdl,
+) -> Result<(DesktopSettingsKdl, InputSettingsKdl), SystemOpsError> {
+    let mut desk = orig_desk.clone();
+    desk.overview = next_ov;
+    let mut input = orig_input.clone();
+    input.gestures = next_gest;
+    desk.validate_ranges()?;
+    input.validate_ranges()?;
+    Ok((desk, input))
 }
 
 /// Build Card `"display-overview-gestures"` for Domain 3 Sub-Tab `"layout"`.
@@ -127,15 +146,17 @@ pub(super) fn build_overview_gestures_card(
         )),
         false,
     );
-    let init_zoom =
-        clamp_overview_zoom(ov_state.borrow().zoom.unwrap_or(OVERVIEW_ZOOM_FALLBACK))
-            .clamp(0.25, 1.0);
-    let zoom_scale = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, 0.25, 1.0, 0.05);
+    let init_zoom = clamp_overview_zoom(ov_state.borrow().zoom.unwrap_or(OVERVIEW_ZOOM_FALLBACK));
+    let zoom_scale = gtk4::Scale::with_range(
+        gtk4::Orientation::Horizontal,
+        OVERVIEW_ZOOM_MIN,
+        OVERVIEW_ZOOM_MAX,
+        0.05,
+    );
     zoom_scale.set_size_request(140, -1);
     zoom_scale.set_draw_value(true);
     zoom_scale.set_digits(2);
     zoom_scale.set_value(init_zoom);
-    zoom_scale.set_sensitive(!runtime.read_only_mode);
     let zoom_default_sw = gtk4::Switch::builder()
         .active(ov_state.borrow().zoom.is_some())
         .sensitive(!runtime.read_only_mode)
@@ -246,48 +267,21 @@ pub(super) fn build_overview_gestures_card(
         false,
     );
     let hc_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-    let mk_hc_toggle = |label: &str, active: bool, setter: Box<dyn Fn(bool)>| {
+    let add_hc = |label: &str, active: bool, setter: fn(&mut GesturesSettingsKdl, bool)| {
         let btn = gtk4::ToggleButton::with_label(label);
         btn.add_css_class("nd-pill-btn");
         btn.set_active(active);
         btn.set_sensitive(!runtime.read_only_mode);
         set_pointer(&btn);
-        btn.connect_toggled(move |b| setter(b.is_active()));
-        btn
+        let s = Rc::clone(&gest_state);
+        btn.connect_toggled(move |b| setter(&mut s.borrow_mut(), b.is_active()));
+        hc_box.append(&btn);
     };
     let g_now = gest_state.borrow().clone();
-    hc_box.append(&mk_hc_toggle(
-        tr(loc, "左上", "TL"),
-        g_now.hot_corners_top_left,
-        Box::new({
-            let s = Rc::clone(&gest_state);
-            move |v| s.borrow_mut().hot_corners_top_left = v
-        }),
-    ));
-    hc_box.append(&mk_hc_toggle(
-        tr(loc, "右上", "TR"),
-        g_now.hot_corners_top_right,
-        Box::new({
-            let s = Rc::clone(&gest_state);
-            move |v| s.borrow_mut().hot_corners_top_right = v
-        }),
-    ));
-    hc_box.append(&mk_hc_toggle(
-        tr(loc, "左下", "BL"),
-        g_now.hot_corners_bottom_left,
-        Box::new({
-            let s = Rc::clone(&gest_state);
-            move |v| s.borrow_mut().hot_corners_bottom_left = v
-        }),
-    ));
-    hc_box.append(&mk_hc_toggle(
-        tr(loc, "右下", "BR"),
-        g_now.hot_corners_bottom_right,
-        Box::new({
-            let s = Rc::clone(&gest_state);
-            move |v| s.borrow_mut().hot_corners_bottom_right = v
-        }),
-    ));
+    add_hc(tr(loc, "左上", "TL"), g_now.hot_corners_top_left, |g, v| g.hot_corners_top_left = v);
+    add_hc(tr(loc, "右上", "TR"), g_now.hot_corners_top_right, |g, v| g.hot_corners_top_right = v);
+    add_hc(tr(loc, "左下", "BL"), g_now.hot_corners_bottom_left, |g, v| g.hot_corners_bottom_left = v);
+    add_hc(tr(loc, "右下", "BR"), g_now.hot_corners_bottom_right, |g, v| g.hot_corners_bottom_right = v);
     hc_row.trailing.append(&hc_box);
     list.append(&hc_row.root);
 
@@ -420,29 +414,30 @@ pub(super) fn build_overview_gestures_card(
             rt.spawn_on_main(
                 async move {
                     let desk_load_path = desk_path.clone();
-                    let mut desk = tokio::task::spawn_blocking(move || {
-                        DesktopSettingsKdl::load_from(&desk_load_path)
-                    })
-                    .await
-                    .map_err(|e| niridesk_sys::SystemOpsError::CommandFailed(e.to_string()))??;
-                    desk.overview = next_ov;
-                    desk.save_validated(&root_cfg, &desk_path).await?;
-
                     let in_load_path = in_path.clone();
-                    let mut input = tokio::task::spawn_blocking(move || {
-                        InputSettingsKdl::load_from(&in_load_path)
+                    let (orig_desk, desk, input) = tokio::task::spawn_blocking(move || {
+                        let orig_desk = DesktopSettingsKdl::load_from(&desk_load_path)?;
+                        let orig_input = InputSettingsKdl::load_from(&in_load_path)?;
+                        let (desk, input) = prepare_overview_gestures_pair(
+                            &orig_desk, &orig_input, next_ov, next_gest,
+                        )?;
+                        Ok::<_, SystemOpsError>((orig_desk, desk, input))
                     })
                     .await
-                    .map_err(|e| niridesk_sys::SystemOpsError::CommandFailed(e.to_string()))??;
-                    input.gestures = next_gest;
-                    input.save_validated(&root_cfg, &in_path).await?;
-
+                    .map_err(|e| SystemOpsError::CommandFailed(e.to_string()))??;
+                    desk.save_validated(&root_cfg, &desk_path).await?;
+                    if let Err(err) = input.save_validated(&root_cfg, &in_path).await {
+                        if let Err(rb_err) = orig_desk.save_validated(&root_cfg, &desk_path).await {
+                            tracing::warn!(%rb_err, "failed to restore desktop-settings.kdl");
+                        }
+                        return Err(err);
+                    }
                     if let Ok(client) = NiriClient::from_env() {
                         let _ = client
                             .action(NiriAction::LoadConfigFile { path: None })
                             .await;
                     }
-                    Ok::<(), niridesk_sys::SystemOpsError>(())
+                    Ok::<(), SystemOpsError>(())
                 },
                 move |res| {
                     if let Some(b_btn) = btn_done.upgrade() {

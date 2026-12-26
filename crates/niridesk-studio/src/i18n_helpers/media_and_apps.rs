@@ -12,20 +12,33 @@ use niridesk_sys::{
 
 /// Format a byte count with tightly attached technical units (`512MiB`, `11.93GiB`) so both
 /// `ZhCn` and `EnUs` pass `validate_single_language_copy` cleanly.
+///
+/// Promotes to the next binary unit at exact ties-to-even rounding boundaries so values such as
+/// `1024 * 1024 - 1` emit `1.0MiB` instead of `1024KiB`.
 pub fn format_bytes_compact(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = 1024.0 * 1024.0;
-    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-    const TIB: f64 = 1024.0 * 1024.0 * 1024.0 * 1024.0;
+    const KIB_U64: u64 = 1024;
+    const MIB_U64: u64 = KIB_U64 * 1024;
+    const GIB_U64: u64 = MIB_U64 * 1024;
+    const TIB_U64: u64 = GIB_U64 * 1024;
+    // Exact promotion thresholds where `format!` (round-half-to-even) would otherwise produce
+    // `1024KiB`, `1024.0MiB`, or `1024.00GiB`:
+    // - KiB ({:.0}): bytes >= 1023.5 * KiB (1023.5 rounds to even 1024)
+    // - MiB ({:.1}): bytes >= ceil(1023.95 * MiB)
+    // - GiB ({:.2}): bytes >= ceil(1023.995 * GiB)
+    // Exact binary divisors mean `b / UNIT` is exact in `f64` for all `bytes < 2^53`.
+    const PROMOTE_TO_MIB: u64 = 1023 * KIB_U64 + KIB_U64 / 2;
+    const PROMOTE_TO_GIB: u64 = (20_479 * MIB_U64).div_ceil(20);
+    const PROMOTE_TO_TIB: u64 = (204_799 * GIB_U64).div_ceil(200);
+
     let b = bytes as f64;
-    if b >= TIB {
-        format!("{:.2}TiB", b / TIB)
-    } else if b >= GIB {
-        format!("{:.2}GiB", b / GIB)
-    } else if b >= MIB {
-        format!("{:.1}MiB", b / MIB)
-    } else if b >= KIB {
-        format!("{:.0}KiB", b / KIB)
+    if bytes >= PROMOTE_TO_TIB {
+        format!("{:.2}TiB", b / TIB_U64 as f64)
+    } else if bytes >= PROMOTE_TO_GIB {
+        format!("{:.2}GiB", b / GIB_U64 as f64)
+    } else if bytes >= PROMOTE_TO_MIB {
+        format!("{:.1}MiB", b / MIB_U64 as f64)
+    } else if bytes >= KIB_U64 {
+        format!("{:.0}KiB", b / KIB_U64 as f64)
     } else {
         format!("{bytes}B")
     }
@@ -199,8 +212,8 @@ pub fn localize_wallpaper_title(item: &WallpaperItem, idx: usize, locale: UiLoca
         };
     }
     match locale {
-        UiLocale::ZhCn => format!("本地壁纸 #{:02}", idx + 1),
-        UiLocale::EnUs => format!("Local Wallpaper #{:02}", idx + 1),
+        UiLocale::ZhCn => format!("本地壁纸 #{:02}", idx.saturating_add(1)),
+        UiLocale::EnUs => format!("Local Wallpaper #{:02}", idx.saturating_add(1)),
     }
 }
 
@@ -270,16 +283,16 @@ pub fn localize_audio_device_name(
     match locale {
         UiLocale::ZhCn => {
             if is_input {
-                format!("音频输入 #{}", idx + 1)
+                format!("音频输入 #{}", idx.saturating_add(1))
             } else {
-                format!("音频输出 #{}", idx + 1)
+                format!("音频输出 #{}", idx.saturating_add(1))
             }
         }
         UiLocale::EnUs => {
             if is_input {
-                format!("Audio Input #{}", idx + 1)
+                format!("Audio Input #{}", idx.saturating_add(1))
             } else {
-                format!("Audio Output #{}", idx + 1)
+                format!("Audio Output #{}", idx.saturating_add(1))
             }
         }
     }
@@ -322,7 +335,7 @@ pub fn sanitize_external_device_label(
         return trimmed.to_string();
     }
     match locale {
-        UiLocale::ZhCn => format!("{fallback_zh} #{}", idx + 1),
-        UiLocale::EnUs => format!("{fallback_en} #{}", idx + 1),
+        UiLocale::ZhCn => format!("{fallback_zh} #{}", idx.saturating_add(1)),
+        UiLocale::EnUs => format!("{fallback_en} #{}", idx.saturating_add(1)),
     }
 }

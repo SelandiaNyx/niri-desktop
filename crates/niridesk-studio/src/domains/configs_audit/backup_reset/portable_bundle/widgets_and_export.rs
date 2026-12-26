@@ -102,6 +102,19 @@ impl WeakBundleWidgets {
     }
 }
 
+/// Ensure an export destination path ends with `.tar.gz` or `.tgz` (ASCII case-insensitive),
+/// preserving original casing and raw OS bytes when appending `.tar.gz`.
+pub(super) fn ensure_bundle_export_extension(dest_path: PathBuf) -> PathBuf {
+    let lower = dest_path.to_string_lossy().to_ascii_lowercase();
+    if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        dest_path
+    } else {
+        let mut os = dest_path.into_os_string();
+        os.push(".tar.gz");
+        PathBuf::from(os)
+    }
+}
+
 fn wire_export_button(
     btn_export: &gtk4::Button,
     runtime: &StudioRuntime,
@@ -143,16 +156,10 @@ fn wire_export_button(
             let Ok(file) = res else {
                 return;
             };
-            let Some(mut dest_path) = file.path() else {
+            let Some(dest_path) = file.path() else {
                 return;
             };
-            if !dest_path.to_string_lossy().ends_with(".tar.gz")
-                && !dest_path.to_string_lossy().ends_with(".tgz")
-            {
-                let mut os = dest_path.into_os_string();
-                os.push(".tar.gz");
-                dest_path = PathBuf::from(os);
-            }
+            let dest_path = ensure_bundle_export_extension(dest_path);
 
             st_c.busy.set(true);
             widgets_c.sync_buttons(true, st_c.preview.borrow().is_some(), rt_c.read_only_mode);

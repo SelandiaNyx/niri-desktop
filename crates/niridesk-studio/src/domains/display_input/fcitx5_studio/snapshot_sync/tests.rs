@@ -17,6 +17,7 @@ use super::super::helpers::{
     CloudBackendChoice, TriggerHotkeyChoice, available_im_dropdown_label, friendly_im_name,
     promote_im_to_default,
 };
+use super::apply::resolve_theme_dropdown_options;
 use super::sanitize::{
     MAX_ENV_PART_CHARS, MAX_ERROR_DISPLAY_CHARS, MAX_HERO_PART_CHARS, MAX_HOTKEY_DISPLAY_CHARS,
     MAX_IM_ID_CHARS, MAX_IM_LABEL_CHARS, MAX_THEME_LABEL_CHARS, format_hero_group_summary,
@@ -215,7 +216,7 @@ fn format_session_env_summary_covers_all_eight_presence_combinations() {
 }
 
 #[test]
-fn format_session_env_summary_bounds_values_and_documents_empty_after_sanitize_behavior() {
+fn format_session_env_summary_bounds_values_and_omits_empty_after_sanitize() {
     let long_x = format!("{} tail", "X".repeat(MAX_ENV_PART_CHARS - 2));
     let long_g = "G".repeat(MAX_ENV_PART_CHARS + 20);
     let out = format_session_env_summary(Some(&long_x), Some(&long_g), None);
@@ -226,12 +227,19 @@ fn format_session_env_summary_bounds_values_and_documents_empty_after_sanitize_b
     );
     assert_eq!(out, expected);
 
-    // Current behavior: values present as Some("") or invisible-only emit `NAME=` rather than
-    // being omitted (probe_fcitx5_diagnostics_in filters raw empty vars, though whitespace/bidi-only
-    // env values would pass non_empty_env_var and render as `XMODIFIERS=`).
+    // Values that are empty or collapse to empty after sanitization must be omitted so we never
+    // emit bare `NAME=` entries, falling back to Wayland text-input-v3 when none remain.
     assert_eq!(
         format_session_env_summary(Some(""), Some("  \u{202E}\n\x07  "), None),
-        "XMODIFIERS= · GTK_IM_MODULE="
+        "Wayland text-input-v3"
+    );
+    assert_eq!(
+        format_session_env_summary(Some(""), Some("\u{200B}"), Some("\t\r\n")),
+        "Wayland text-input-v3"
+    );
+    assert_eq!(
+        format_session_env_summary(Some("  \u{202E}\n\x07  "), Some("fcitx"), Some("")),
+        "GTK_IM_MODULE=fcitx"
     );
 }
 
@@ -297,8 +305,8 @@ fn guard_reset_sets_flag_on_enter_and_resets_on_drop_or_panic() {
     assert!(panic_res.is_err());
     assert!(!flag.get());
 
-    // Documents non-nested GuardReset contract: dropping the inner guard clears the flag
-    // unconditionally even while an outer guard is still alive.
+    // Nested GuardReset restores the previous value on drop, preserving the outer guard's
+    // active state across both normal scope exit and inner panics.
     {
         let _outer = GuardReset::enter(&flag);
         assert!(flag.get());
@@ -306,9 +314,64 @@ fn guard_reset_sets_flag_on_enter_and_resets_on_drop_or_panic() {
             let _inner = GuardReset::enter(&flag);
             assert!(flag.get());
         }
-        assert!(!flag.get());
+        assert!(flag.get());
+
+        let inner_panic = catch_unwind(AssertUnwindSafe(|| {
+            let _inner = GuardReset::enter(&flag);
+            assert!(flag.get());
+            panic!("simulated nested failure");
+        }));
+        assert!(inner_panic.is_err());
+        assert!(flag.get());
     }
     assert!(!flag.get());
+
+    // Pre-set true flag must also be restored to true rather than cleared unconditionally.
+    flag.set(true);
+    {
+        let _guard = GuardReset::enter(&flag);
+        assert!(flag.get());
+    }
+    assert!(flag.get());
+    flag.set(false);
+}
+
+#[test]
+fn resolve_theme_dropdown_options_trims_consistently_without_duplicates() {
+    let base = vec!["default".to_string(), "niridesk".to_string()];
+
+    // Whitespace-padded match must select the existing entry without inserting a duplicate.
+    assert_eq!(
+        resolve_theme_dropdown_options(base.clone(), "  niridesk\t "),
+        (base.clone(), 1)
+    );
+
+    // Whitespace-padded custom theme must be inserted trimmed at index 0.
+    assert_eq!(
+        resolve_theme_dropdown_options(base.clone(), "  my-custom  "),
+        (
+            vec![
+                "my-custom".to_string(),
+                "default".to_string(),
+                "niridesk".to_string(),
+            ],
+            0
+        )
+    );
+
+    // Empty or whitespace-only active themes leave the discovered list untouched.
+    assert_eq!(resolve_theme_dropdown_options(base.clone(), ""), (base.clone(), 0));
+    assert_eq!(resolve_theme_dropdown_options(base.clone(), " \t\n "), (base.clone(), 0));
+
+    // Exact match selects existing entry in place.
+    assert_eq!(resolve_theme_dropdown_options(base.clone(), "default"), (base, 0));
+
+    // Empty discovered list behavior.
+    assert_eq!(
+        resolve_theme_dropdown_options(Vec::new(), "  custom  "),
+        (vec!["custom".to_string()], 0)
+    );
+    assert_eq!(resolve_theme_dropdown_options(Vec::new(), "   "), (Vec::new(), 0));
 }
 
 #[test]
