@@ -467,80 +467,80 @@ fn process_info_text_handles_rss_transitions_pid_bounds_states_and_cmdline() {
             0,
             'S',
             "",
-            "进程号：0\n常驻内存：0 KiB\n运行状态：S\n命令行：-",
-            "PID: 0\nRSS: 0 KiB\nState: S\nCommand: -",
+            "进程号：0\n常驻内存：0KiB\n运行状态：S\n命令行：-",
+            "PID: 0\nRSS: 0KiB\nState: S\nCommand: -",
         ),
         (
             1,
             1023,
             'R',
             "init",
-            "进程号：1\n常驻内存：1023 KiB\n运行状态：R\n命令行：init",
-            "PID: 1\nRSS: 1023 KiB\nState: R\nCommand: init",
+            "进程号：1\n常驻内存：1023KiB\n运行状态：R\n命令行：init",
+            "PID: 1\nRSS: 1023KiB\nState: R\nCommand: init",
         ),
         (
             42,
             1024,
             'D',
             "niri --session",
-            "进程号：42\n常驻内存：1.0 MiB\n运行状态：D\n命令行：niri --session",
-            "PID: 42\nRSS: 1.0 MiB\nState: D\nCommand: niri --session",
+            "进程号：42\n常驻内存：1.0MiB\n运行状态：D\n命令行：niri --session",
+            "PID: 42\nRSS: 1.0MiB\nState: D\nCommand: niri --session",
         ),
         (
             100,
             1536,
             'Z',
             "defunct",
-            "进程号：100\n常驻内存：1.5 MiB\n运行状态：Z\n命令行：defunct",
-            "PID: 100\nRSS: 1.5 MiB\nState: Z\nCommand: defunct",
+            "进程号：100\n常驻内存：1.5MiB\n运行状态：Z\n命令行：defunct",
+            "PID: 100\nRSS: 1.5MiB\nState: Z\nCommand: defunct",
         ),
         (
             101,
             1024 * 1024 - 1,
             'T',
             "paused",
-            "进程号：101\n常驻内存：1024.0 MiB\n运行状态：T\n命令行：paused",
-            "PID: 101\nRSS: 1024.0 MiB\nState: T\nCommand: paused",
+            "进程号：101\n常驻内存：1024.0MiB\n运行状态：T\n命令行：paused",
+            "PID: 101\nRSS: 1024.0MiB\nState: T\nCommand: paused",
         ),
         (
             102,
             1024 * 1024,
             't',
             "traced",
-            "进程号：102\n常驻内存：1.0 GiB\n运行状态：t\n命令行：traced",
-            "PID: 102\nRSS: 1.0 GiB\nState: t\nCommand: traced",
+            "进程号：102\n常驻内存：1.0GiB\n运行状态：t\n命令行：traced",
+            "PID: 102\nRSS: 1.0GiB\nState: t\nCommand: traced",
         ),
         (
             103,
             1536 * 1024,
             'X',
             "dead",
-            "进程号：103\n常驻内存：1.5 GiB\n运行状态：X\n命令行：dead",
-            "PID: 103\nRSS: 1.5 GiB\nState: X\nCommand: dead",
+            "进程号：103\n常驻内存：1.5GiB\n运行状态：X\n命令行：dead",
+            "PID: 103\nRSS: 1.5GiB\nState: X\nCommand: dead",
         ),
         (
             i32::MAX,
             512,
             'I',
             "kworker",
-            "进程号：2147483647\n常驻内存：512 KiB\n运行状态：I\n命令行：kworker",
-            "PID: 2147483647\nRSS: 512 KiB\nState: I\nCommand: kworker",
+            "进程号：2147483647\n常驻内存：512KiB\n运行状态：I\n命令行：kworker",
+            "PID: 2147483647\nRSS: 512KiB\nState: I\nCommand: kworker",
         ),
         (
             i32::MIN,
             256,
             '?',
             "   ",
-            "进程号：-2147483648\n常驻内存：256 KiB\n运行状态：?\n命令行：   ",
-            "PID: -2147483648\nRSS: 256 KiB\nState: ?\nCommand:    ",
+            "进程号：-2147483648\n常驻内存：256KiB\n运行状态：?\n命令行：-",
+            "PID: -2147483648\nRSS: 256KiB\nState: ?\nCommand: -",
         ),
         (
             -1,
             u64::MAX,
             'S',
             "app --flag",
-            "进程号：-1\n常驻内存：17592186044416.0 GiB\n运行状态：S\n命令行：app --flag",
-            "PID: -1\nRSS: 17592186044416.0 GiB\nState: S\nCommand: app --flag",
+            "进程号：-1\n常驻内存：17592186044416.0GiB\n运行状态：S\n命令行：app --flag",
+            "PID: -1\nRSS: 17592186044416.0GiB\nState: S\nCommand: app --flag",
         ),
     ];
 
@@ -556,18 +556,33 @@ fn process_info_text_handles_rss_transitions_pid_bounds_states_and_cmdline() {
         );
     }
 
-    // `format_rss_human` inserts a space before KiB/MiB/GiB (`power_modes/proc_list.rs:343-351`),
-    // unlike `format_bytes_human` which attaches the unit directly (`time_calendar.rs:26-34`).
-    let zh_proc_raw = format_process_info_text(42, 2048, '?', "应用", UiLocale::ZhCn);
-    assert!(validate_single_language_copy(UiLocale::ZhCn, &zh_proc_raw).is_err());
-    let zh_proc_attached = zh_proc_raw
-        .replace(" KiB", "KiB")
-        .replace(" MiB", "MiB")
-        .replace(" GiB", "GiB");
+    // Attached KiB/MiB/GiB units pass single-language validation directly in ZhCn and EnUs.
+    for rss in [512, 2048, 2 * 1024 * 1024] {
+        let zh_proc = format_process_info_text(42, rss, '?', "应用", UiLocale::ZhCn);
+        let en_proc = format_process_info_text(42, rss, '?', "app", UiLocale::EnUs);
+        assert_pure_pair((&zh_proc, &en_proc), &format!("proc/rss_{rss}"));
+    }
+
+    // Whitespace-only, control-only, and canonical 17-Bidi-only cmdlines collapse to "-".
+    let all_bidi: String = ALL_17_BIDI_CHARS.iter().copied().collect();
+    for blank in ["   ", "\t\r\n", "\u{00A0}\u{2003}\u{3000}", "\x07\x1B", all_bidi.as_str()] {
+        let zh_blank = format_process_info_text(7, 128, 'S', blank, UiLocale::ZhCn);
+        let en_blank = format_process_info_text(7, 128, 'S', blank, UiLocale::EnUs);
+        assert!(zh_blank.ends_with("命令行：-"), "blank zh={zh_blank:?}");
+        assert!(en_blank.ends_with("Command: -"), "blank en={en_blank:?}");
+    }
+
+    // Defense-in-depth sanitization of Bidi, controls, and whitespace inside non-empty cmdlines.
+    for ch in ALL_17_BIDI_CHARS {
+        let dirty = format!("cmd{ch}--flag");
+        let en = format_process_info_text(8, 128, 'S', &dirty, UiLocale::EnUs);
+        assert!(!en.contains(ch), "cmdline kept Bidi {ch:?}");
+        assert!(en.ends_with("Command: cmd--flag"), "en={en:?}");
+    }
+    let hostile_cmd = "  \u{00A0}app\r\n\t\u{0085}\x1b\x07\u{202E}--arg\u{3000}v1  ";
     assert_eq!(
-        validate_single_language_copy(UiLocale::ZhCn, &zh_proc_attached),
-        Ok(()),
-        "zh proc chrome must be pure once unit space is removed: {zh_proc_attached:?}"
+        format_process_info_text(9, 128, 'R', hostile_cmd, UiLocale::EnUs),
+        "PID: 9\nRSS: 128KiB\nState: R\nCommand: app --arg v1"
     );
 
     let cjk_cmd = format_process_info_text(77, 2048, 'R', "测试应用 --lang=zh 🦀", UiLocale::ZhCn);

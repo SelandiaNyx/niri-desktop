@@ -31,42 +31,51 @@ pub(in super::super) fn severity_badge_copy(
     }
 }
 
+/// Upper scalar cap matching `niridesk-sys` `MAX_AUDIT_TEXT_CHARS` so long valid audit
+/// descriptions stay intact while hostile payloads stay bounded.
+const AUDIT_TEXT_MAX_CHARS: usize = 1024;
+
 /// Guarantee every dynamic audit string (which may embed raw PCI ID database strings or
-/// `"unknown"`) passes `validate_single_language_copy`.
+/// `"unknown"`) is free of C0/C1 controls and the canonical 17 Bidi/invisible format chars
+/// (collapsing Unicode whitespace before control stripping) and passes
+/// `validate_single_language_copy`.
 pub(in super::super) fn sanitize_audit_text(
     raw: &str,
     fallback_zh: &str,
     fallback_en: &str,
     loc: UiLocale,
 ) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    let clean = sanitize_pacnew_display_text(raw, AUDIT_TEXT_MAX_CHARS);
+    if clean.is_empty() {
         return String::new();
     }
     match loc {
         UiLocale::EnUs => {
-            if !contains_cjk(trimmed)
-                && validate_single_language_copy(DesignLocale::EnUs, trimmed).is_ok()
+            if !contains_cjk(&clean)
+                && validate_single_language_copy(DesignLocale::EnUs, &clean).is_ok()
             {
-                trimmed.to_string()
+                clean
             } else {
-                fallback_en.to_string()
+                sanitize_pacnew_display_text(fallback_en, AUDIT_TEXT_MAX_CHARS)
             }
         }
         UiLocale::ZhCn => {
-            if validate_single_language_copy(DesignLocale::ZhCn, trimmed).is_ok() {
-                return trimmed.to_string();
+            if validate_single_language_copy(DesignLocale::ZhCn, &clean).is_ok() {
+                return clean;
             }
-            let normalized = trimmed
-                .replace("Intel Corporation", "Intel")
-                .replace("Graphics", "图形核心")
-                .replace("Device", "设备")
-                .replace("Corporation", "")
-                .replace("unknown", "未知");
+            let normalized = sanitize_pacnew_display_text(
+                &clean
+                    .replace("Intel Corporation", "Intel")
+                    .replace("Graphics", "图形核心")
+                    .replace("Device", "设备")
+                    .replace("Corporation", "")
+                    .replace("unknown", "未知"),
+                AUDIT_TEXT_MAX_CHARS,
+            );
             if validate_single_language_copy(DesignLocale::ZhCn, &normalized).is_ok() {
                 normalized
             } else {
-                fallback_zh.to_string()
+                sanitize_pacnew_display_text(fallback_zh, AUDIT_TEXT_MAX_CHARS)
             }
         }
     }

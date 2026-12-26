@@ -66,7 +66,7 @@ impl<'a> StyleVars<'a> {
         let r = &theme.roles;
 
         // Honor `g.accent_spine_px` faithfully: `0` in `SoftTactile` omits harsh vertical side stripes,
-        // while `ArchitecturalCrisp` / `TechnicalChamfer` render crisp `3px` architectural spines.
+        // while `ArchitecturalCrisp` renders `2px` and `TechnicalChamfer` renders `3px` architectural spines.
         let spine_w = g.accent_spine_px;
         // Freeze density across archetypes: only Chamfer shaves 2px off outer card padding (`14px` vs `16px`).
         let card_pad: u32 = match theme.corner_profile {

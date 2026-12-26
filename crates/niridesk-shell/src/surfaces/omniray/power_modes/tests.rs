@@ -124,9 +124,9 @@ fn list_user_processes_in_filters_mock_proc_by_uid_and_excludes_protected_pids()
     assert_eq!(by_pid.len(), 1);
     assert_eq!(by_pid[0].name, "alacritty");
 
-    assert_eq!(format_rss_human(512), "512 KiB");
-    assert_eq!(format_rss_human(2048), "2.0 MiB");
-    assert_eq!(format_rss_human(2 * 1024 * 1024), "2.0 GiB");
+    assert_eq!(format_rss_human(512), "512KiB");
+    assert_eq!(format_rss_human(2048), "2.0MiB");
+    assert_eq!(format_rss_human(2 * 1024 * 1024), "2.0GiB");
 
     let _ = fs::remove_dir_all(&base);
 }

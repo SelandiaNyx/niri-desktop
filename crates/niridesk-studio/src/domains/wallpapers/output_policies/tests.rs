@@ -314,10 +314,8 @@ fn sanitize_output_display_text_strips_all_17_bidi_controls_and_unicode_whitespa
         assert_eq!(sanitize_output_display_text(&ch.to_string(), 32), "");
     }
 
-    // All 65 C0/C1 controls must never leak into sanitized output.
-    // NOTE: helpers.rs:52 checks `matches!(c, '\r' | '\n' | '\t') || (!c.is_control() && c.is_whitespace())`,
-    // so VT (\u{000B}), FF (\u{000C}), and NEL (\u{0085}) are currently dropped rather than turned into
-    // spaces; assert zero control leaks and CR/LF/TAB separation without enshrining token fusion.
+    // All 65 C0/C1 controls must never leak into sanitized output, and all whitespace controls
+    // (TAB, LF, VT, FF, CR, NEL) collapse to `' '` before `is_control()` so tokens never fuse.
     let controls = ('\u{0000}'..='\u{001F}')
         .chain(std::iter::once('\u{007F}'))
         .chain('\u{0080}'..='\u{009F}');
@@ -326,8 +324,10 @@ fn sanitize_output_display_text_strips_all_17_bidi_controls_and_unicode_whitespa
         control_count += 1;
         let out = sanitize_output_display_text(&format!("a{ch}b"), 16);
         assert!(!out.chars().any(char::is_control), "leaked U+{:04X}: {out:?}", ch as u32);
-        if matches!(ch, '\r' | '\n' | '\t') {
+        if matches!(ch, '\t' | '\n' | '\u{000B}' | '\u{000C}' | '\r' | '\u{0085}') {
             assert_eq!(out, "a b", "separator failed for U+{:04X}", ch as u32);
+        } else {
+            assert_eq!(out, "ab", "strip failed for U+{:04X}", ch as u32);
         }
     }
     assert_eq!(control_count, 65);
@@ -441,23 +441,38 @@ fn build_dropdown_wallpaper_choices_prioritizes_pinned_dedupes_and_caps_catalog(
     assert_eq!(choices[1].2.as_ref().map(|e| e.mode.as_str()), Some("live"));
     assert_eq!(choices[4].2.as_ref().map(|e| e.mode.as_str()), Some("preview"));
 
-    // Bidi-only title bypasses localize_wallpaper_title::trim() and is sanitized to empty -> untitled.
+    // Bidi-only titles trigger the same `localize_wallpaper_title` fallback chain as empty titles.
     let mut manual = Vec::new();
     let mut seen = HashSet::new();
     let bidi_title = mk_item("k1", "\u{200B}\u{202E}", WallpaperKind::Video, PathBuf::new(), None, None);
     push_unique_output_choice(&mut manual, &mut seen, 0, &bidi_title, UiLocale::ZhCn);
     push_unique_output_choice(&mut manual, &mut seen, 1, &bidi_title, UiLocale::ZhCn);
     assert_eq!(manual.len(), 1);
-    assert_eq!(manual[0].1, "未命名壁纸");
+    assert_eq!(manual[0].1, "本地壁纸 #01");
     assert_eq!(manual[0].2.as_ref().map(|e| e.mode.as_str()), Some("live"));
     assert_eq!(
         niridesk_design::validate_single_language_copy(niridesk_design::UiLocale::ZhCn, &manual[0].1),
         Ok(())
     );
+    // Bidi-only title with an explicit media path falls back to its filename stem.
+    let bidi_with_stem = mk_item(
+        "k1b",
+        "\u{200B}\u{202E}\x07",
+        WallpaperKind::Image,
+        PathBuf::from("/virtual/aurora.png"),
+        None,
+        None,
+    );
+    push_unique_output_choice(&mut manual, &mut seen, 1, &bidi_with_stem, UiLocale::EnUs);
+    assert_eq!(manual[1].1, "aurora");
     // Truly empty title + path + no workshop_id uses localize_wallpaper_title numbered fallback.
     let empty_item = mk_item("k2", "", WallpaperKind::Scene, PathBuf::new(), None, None);
-    push_unique_output_choice(&mut manual, &mut seen, 0, &empty_item, UiLocale::ZhCn);
-    assert_eq!(manual[1].1, "本地壁纸 #01");
+    push_unique_output_choice(&mut manual, &mut seen, 2, &empty_item, UiLocale::ZhCn);
+    assert_eq!(manual[2].1, "本地壁纸 #03");
+    // Bidi-only title + path + workshop_id uses Workshop fallback.
+    let bidi_ws = mk_item("k3", "\u{2066}\u{2069}", WallpaperKind::Web, PathBuf::new(), None, Some("42"));
+    push_unique_output_choice(&mut manual, &mut seen, 3, &bidi_ws, UiLocale::EnUs);
+    assert_eq!(manual[3].1, "Workshop #42");
 }
 
 #[test]
@@ -473,6 +488,7 @@ fn resolve_playable_path_for_selection_handles_existing_files_and_fallbacks() {
     let dir_path = tmp.0.join("folder");
     fs::create_dir_all(&dir_path).expect("create subdir");
 
+    let missing_prev = tmp.0.join("missing_preview.jpg");
     let items = vec![
         mk_item("key://image", "Img", WallpaperKind::Image, img.clone(), None, None),
         mk_item("key://video", "Vid", WallpaperKind::Video, vid.clone(), Some(prev.clone()), None),
@@ -484,11 +500,19 @@ fn resolve_playable_path_for_selection_handles_existing_files_and_fallbacks() {
             Some(prev.clone()),
             None,
         ),
-        // NOTE: helpers.rs:109-111 + models.rs:87 return preview_path without checking is_file();
-        // keep preview_path=None here to verify clean fallback to sel.fallback.
-        mk_item("key://web-no-prev", "Web", WallpaperKind::Web, web_missing_media, None, None),
+        // Non-existent `preview_path` must not short-circuit `sel.fallback` or `None`.
+        mk_item(
+            "key://web-missing-prev",
+            "Web",
+            WallpaperKind::Web,
+            web_missing_media,
+            Some(missing_prev.clone()),
+            None,
+        ),
+        mk_item("key://web-no-prev", "Web2", WallpaperKind::Web, missing_prev, None, None),
     ];
 
+    assert_eq!(items[3].effective_preview_image(), None);
     assert_eq!(
         resolve_playable_path_for_selection(&mk_sel("key://image", "preview", None), &items),
         Some(img.to_string_lossy().into_owned())
@@ -500,6 +524,17 @@ fn resolve_playable_path_for_selection_handles_existing_files_and_fallbacks() {
     assert_eq!(
         resolve_playable_path_for_selection(&mk_sel("key://scene", "live", None), &items),
         Some(prev.to_string_lossy().into_owned())
+    );
+    assert_eq!(
+        resolve_playable_path_for_selection(
+            &mk_sel("key://web-missing-prev", "live", Some(&fb.to_string_lossy())),
+            &items
+        ),
+        Some(fb.to_string_lossy().into_owned())
+    );
+    assert_eq!(
+        resolve_playable_path_for_selection(&mk_sel("key://web-missing-prev", "live", None), &items),
+        None
     );
     assert_eq!(
         resolve_playable_path_for_selection(

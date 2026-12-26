@@ -59,7 +59,8 @@ pub(super) fn format_file_info_text(
 
 /// Format localized metadata lines for a user process preview.
 ///
-/// `cmdline` is expected to already be Bidi/control-sanitized by `power_modes::proc_list`.
+/// Sanitizes `cmdline` via [`sanitize_single_line`] (defense-in-depth beyond
+/// `power_modes::proc_list`) and renders `"-"` when empty, whitespace-only, or invisible-only.
 pub(super) fn format_process_info_text(
     pid: i32,
     rss_kib: u64,
@@ -68,7 +69,12 @@ pub(super) fn format_process_info_text(
     locale: UiLocale,
 ) -> String {
     let rss_str = format_rss_human(rss_kib);
-    let cmd_display = if cmdline.is_empty() { "-" } else { cmdline };
+    let cmd_clean = sanitize_single_line(cmdline);
+    let cmd_display = if cmd_clean.is_empty() {
+        "-"
+    } else {
+        cmd_clean.as_str()
+    };
     match locale {
         UiLocale::ZhCn => {
             format!("进程号：{pid}\n常驻内存：{rss_str}\n运行状态：{state}\n命令行：{cmd_display}")

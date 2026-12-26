@@ -280,12 +280,77 @@ fn sanitize_audit_text_enforces_locale_purity_and_normalizes_gpu_tokens() {
         ),
         "回退文本"
     );
-    // Document helpers.rs:36-73 behavior: sanitize_audit_text alone does not strip Bidi/controls
-    // when validate_single_language_copy accepts them; UI must pair with sanitize_pacnew_display_text.
+    // Controls and canonical 17 Bidi/invisible format chars must be stripped with whitespace
+    // collapsed before control filtering while preserving single-language validation.
     let bidi_en = "ok\u{202E}\x07";
     assert_eq!(
         sanitize_audit_text(bidi_en, "回退", "Fallback", UiLocale::EnUs),
-        bidi_en
+        "ok"
+    );
+    let ws_en = "alpha\r\n\t\u{000B}\u{000C}\u{0085}\u{00A0}beta\u{2066}\x1b";
+    assert_eq!(
+        sanitize_audit_text(ws_en, "回退", "Fallback", UiLocale::EnUs),
+        "alpha beta"
+    );
+    for ch in CANONICAL_17_BIDI {
+        let hostile_en = format!("ok{ch}done");
+        assert_eq!(
+            sanitize_audit_text(&hostile_en, "回退", "Fallback", UiLocale::EnUs),
+            "okdone"
+        );
+        let hostile_zh = format!("正常{ch}状态");
+        assert_eq!(
+            sanitize_audit_text(&hostile_zh, "回退", "Fallback", UiLocale::ZhCn),
+            "正常状态"
+        );
+        assert_eq!(
+            sanitize_audit_text(&ch.to_string(), "回退", "Fallback", UiLocale::ZhCn),
+            ""
+        );
+    }
+    for ctrl in ('\u{0000}'..='\u{001F}')
+        .chain(std::iter::once('\u{007F}'))
+        .chain('\u{0080}'..='\u{009F}')
+    {
+        let expected = if matches!(ctrl, '\t' | '\n' | '\u{000B}' | '\u{000C}' | '\r' | '\u{0085}')
+        {
+            "a b"
+        } else {
+            "ab"
+        };
+        assert_eq!(
+            sanitize_audit_text(&format!("a{ctrl}b"), "回退", "Fallback", UiLocale::EnUs),
+            expected,
+            "control U+{:04X}",
+            ctrl as u32
+        );
+    }
+    assert_eq!(
+        sanitize_audit_text(
+            "Intel Corporation\r\nGraphics\u{202E} Device | unknown",
+            "回退",
+            "Fallback",
+            UiLocale::ZhCn
+        ),
+        "Intel 图形核心 设备 | 未知"
+    );
+    assert_eq!(
+        sanitize_audit_text(
+            "\u{202E}核心服务 · English status prose",
+            "回退\u{202E}\x07文本",
+            "Fallback",
+            UiLocale::ZhCn
+        ),
+        "回退文本"
+    );
+    assert_eq!(
+        sanitize_audit_text(
+            "状态正常",
+            "回退",
+            "Fallback\u{202E}\x07",
+            UiLocale::EnUs
+        ),
+        "Fallback"
     );
 }
 
@@ -428,13 +493,29 @@ fn doctor_bundle_json_parser_handles_valid_edge_and_malformed_payloads() {
     assert_eq!(max_parsed.bytes, u64::MAX);
     assert_eq!(max_parsed.entries, usize::try_from(u64::MAX).unwrap_or(usize::MAX));
 
-    // Document doctor_export.rs:152-157: parse accepts Bidi/controls in path; UI sanitizes display.
-    let bidi_json = r#"{"bundle":{"path":"dir/\u202Eevil\nname.tar.gz","bytes":0,"entries":0,"redactions_applied":0}}"#;
-    let bidi_parsed = parse_doctor_bundle_json(bidi_json).expect("non-empty path accepted");
-    assert_eq!(
-        sanitize_pacnew_display_text(&bidi_parsed.path, PAC_PATH_MAX_CHARS),
-        "dir/evil name.tar.gz"
-    );
+    // Fail closed: reject control chars (C0/DEL/C1) and canonical 17 Bidi/invisible format chars
+    // in bundle.path instead of returning or displaying hostile paths.
+    for ch in CANONICAL_17_BIDI {
+        let escaped = format!(r#"\u{:04X}"#, ch as u32);
+        let hostile_json = format!(
+            r#"{{"bundle":{{"path":"dir/{escaped}evil.tar.gz","bytes":0,"entries":0,"redactions_applied":0}}}}"#
+        );
+        let err = parse_doctor_bundle_json(&hostile_json)
+            .expect_err("Bidi/format char in bundle.path must be rejected");
+        assert!(!err.contains(ch), "error must not echo hostile Bidi char");
+    }
+    for ch in ('\u{0000}'..='\u{001F}')
+        .chain(std::iter::once('\u{007F}'))
+        .chain('\u{0080}'..='\u{009F}')
+    {
+        let escaped = format!(r#"\u{:04X}"#, ch as u32);
+        let hostile_json = format!(
+            r#"{{"bundle":{{"path":"dir/{escaped}evil.tar.gz","bytes":0,"entries":0,"redactions_applied":0}}}}"#
+        );
+        let err = parse_doctor_bundle_json(&hostile_json)
+            .expect_err("control char in bundle.path must be rejected");
+        assert!(!err.contains(ch), "error must not echo control char");
+    }
 
     for bad in [
         "",

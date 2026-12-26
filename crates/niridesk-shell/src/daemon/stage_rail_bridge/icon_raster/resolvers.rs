@@ -191,7 +191,11 @@ pub(crate) fn resolve_sni_tray_icon_rgba8(
             }
         }
 
-        if let Some(display) = gdk4::Display::default() {
+        // Gate on `is_initialized_main_thread()` so concurrent test threads or background callers
+        // never touch GTK `Display`/`IconTheme` off the GTK main thread (which panics).
+        if gtk4::is_initialized_main_thread()
+            && let Some(display) = gdk4::Display::default()
+        {
             let icon_theme = gtk4::IconTheme::for_display(&display);
             if let Some(ref theme_path) = item.icon_theme_path {
                 let tp = Path::new(theme_path);

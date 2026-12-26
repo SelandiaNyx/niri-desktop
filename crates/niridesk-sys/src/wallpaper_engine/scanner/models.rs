@@ -74,7 +74,7 @@ pub struct WallpaperItem {
 }
 
 impl WallpaperItem {
-    /// Best static preview image path for thumbnails or fallback backdrop rendering.
+    /// Best existing static preview image path for thumbnails or fallback backdrop rendering.
     pub fn effective_preview_image(&self) -> Option<&Path> {
         if let Some(ref p) = self.preview_path
             && p.is_file()
@@ -84,7 +84,7 @@ impl WallpaperItem {
         if self.kind == WallpaperKind::Image && self.media_path.is_file() {
             return Some(self.media_path.as_path());
         }
-        self.preview_path.as_deref()
+        None
     }
 }
 

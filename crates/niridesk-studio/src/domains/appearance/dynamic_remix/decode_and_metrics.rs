@@ -12,7 +12,9 @@
 
 use std::path::Path;
 
-use niridesk_design::{ContrastShieldReport, Rgb, compute_contrast_shield};
+use niridesk_design::{
+    ContrastShieldReport, Rgb, WCAG_AA_NORMAL, WCAG_AAA_NORMAL, compute_contrast_shield,
+};
 use niridesk_ipc::UiLocale;
 
 use crate::runtime::ActiveThemeConfig;
@@ -31,23 +33,29 @@ pub(in crate::domains::appearance) fn format_contrast_shield_badge(
     format_contrast_shield_badge_from_report(&compute_contrast_shield(&cfg.resolved), cfg.locale)
 }
 
-/// Clamp contrast telemetry metrics into a finite non-negative range before display or integer cast.
+/// Clamp contrast telemetry metrics into a finite non-negative range before display or integer
+/// cast, normalizing IEEE-754 `-0.0` to `+0.0` so formatted readouts never render `"-0.0"`.
 pub(super) fn clamp_metric_non_neg(val: f64, max: f64) -> f64 {
     if !val.is_finite() || !max.is_finite() || max <= 0.0 {
         return 0.0;
     }
-    val.clamp(0.0, max)
+    let clamped = val.clamp(0.0, max);
+    if clamped == 0.0 { 0.0 } else { clamped }
 }
 
 pub(super) fn format_contrast_shield_badge_from_report(
     report: &ContrastShieldReport,
     locale: UiLocale,
 ) -> String {
-    let wcag = clamp_metric_non_neg(report.surface_card.wcag_ratio, 21.0);
-    let lc = clamp_metric_non_neg(report.surface_card.apca_abs_lc, 120.0).round() as u32;
-    let tier = if report.all_pass_aaa {
+    // Report the weakest audited surface (`min_wcag_ratio` / `min_apca_abs_lc`) so the badge
+    // numbers always agree with the worst-case tier classification (`all_pass_aaa`/`all_pass_aa`).
+    let wcag = clamp_metric_non_neg(report.min_wcag_ratio, 21.0);
+    let lc = clamp_metric_non_neg(report.min_apca_abs_lc, 120.0).round() as u32;
+    let all_wcag_finite = report.min_wcag_ratio.is_finite()
+        && report.tiers().iter().all(|t| t.wcag_ratio.is_finite());
+    let tier = if all_wcag_finite && report.all_pass_aaa && wcag >= WCAG_AAA_NORMAL {
         "WCAG AAA"
-    } else if report.all_pass_aa {
+    } else if all_wcag_finite && report.all_pass_aa && wcag >= WCAG_AA_NORMAL {
         "WCAG AA"
     } else {
         match locale {
@@ -66,7 +74,17 @@ pub(super) fn format_tier_metric_text(
 ) -> String {
     let safe_wcag = clamp_metric_non_neg(wcag, 21.0);
     let safe_lc = clamp_metric_non_neg(apca_lc, 120.0).round() as u32;
-    let mark = if passes_aaa { "AAA" } else { "AA" };
+    // Use locale-neutral tier tokens (`AAA`, `AA`, `< AA`, `--`) so both `zh_CN` and `en_US`
+    // pass `validate_single_language_copy` without needing a locale parameter here.
+    let mark = if !wcag.is_finite() {
+        "--"
+    } else if passes_aaa && safe_wcag >= WCAG_AAA_NORMAL {
+        "AAA"
+    } else if safe_wcag >= WCAG_AA_NORMAL {
+        "AA"
+    } else {
+        "< AA"
+    };
     format!("{label} {mark} {safe_wcag:.1}:1 · Lc {safe_lc}")
 }
 

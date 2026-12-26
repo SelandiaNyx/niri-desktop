@@ -238,6 +238,9 @@ fn scroll_y_math_covers_offsets_bounds_non_finite_and_monotonicity() {
         (100.0, f64::INFINITY, 400.0, 0.0),
         (100.0, 800.0, f64::NAN, 0.0),
         (100.0, 800.0, f64::NEG_INFINITY, 0.0),
+        (200.0, 800.0, 0.0, 0.0),
+        (200.0, 800.0, -10.0, 0.0),
+        (200.0, 800.0, -f64::MIN_POSITIVE, 0.0),
     ];
 
     for &(card_y, upper, page_size, expected) in CASES {
@@ -272,6 +275,9 @@ fn centered_pill_x_math_covers_centering_oversized_non_finite_and_monotonicity()
         (200.0, 400.0, 900.0, 400.0, 200.0),
         (600.0, 600.0, 900.0, 400.0, 500.0),
         (100.0, -10.0, 900.0, 400.0, 0.0),
+        (400.0, -10.0, 900.0, 400.0, 0.0),
+        (400.0, -f64::MIN_POSITIVE, 900.0, 400.0, 0.0),
+        (400.0, 0.0, 900.0, 400.0, 200.0),
         (f64::MAX, 100.0, 900.0, 400.0, 500.0),
         (-f64::MAX, 100.0, 900.0, 400.0, 0.0),
         (f64::NAN, 100.0, 900.0, 400.0, 0.0),

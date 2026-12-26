@@ -98,17 +98,14 @@ fn assignment_constants_and_canonical_17_bidi_stripping() {
     raw.push_str("bar\u{00A0}\u{2003}\u{3000}baz  ");
     assert_eq!(sanitize_assignment_display_text(&raw, 64), "foo bar baz");
 
-    // \r/\n/\t and non-control whitespace collapse to spaces BEFORE is_control() so words never fuse.
-    // Note: VT (\u{000B}), FF (\u{000C}), and NEL (\u{0085}) are currently dropped instead of
-    // collapsed because `copy_and_sanitize.rs:42` gates `is_whitespace()` behind `!c.is_control()`,
-    // fusing adjacent tokens across those three breaks.
+    // All whitespace (incl. VT/FF/NEL and Unicode spaces) collapses to ' ' before is_control().
     assert_eq!(
         sanitize_assignment_display_text("a\nb\rc\td\u{00A0}e\u{2003}f\u{3000}g", 64),
         "a b c d e f g"
     );
     assert_eq!(
         sanitize_assignment_display_text("d\u{000B}e\u{000C}f\u{0085}g", 64),
-        "defg"
+        "d e f g"
     );
 
     // Controls/Bidi/whitespace-only inputs yield empty string.
@@ -209,7 +206,7 @@ fn error_formatters_sanitize_truncate_and_obey_single_language_purity() {
 
 #[test]
 fn output_name_validation_rejects_empty_padded_controls_and_all_17_bidi() {
-    for valid in ["DP-1", "HDMI-A-1", "eDP-1", "HEADLESS-1", "DP-6"] {
+    for valid in ["DP-1", "HDMI-A-1", "eDP-1", "winit-1", "headless-0", "HEADLESS-1", "DP-6"] {
         assert!(is_safe_output_name(valid), "expected valid: {valid:?}");
     }
 
@@ -219,6 +216,10 @@ fn output_name_validation_rejects_empty_padded_controls_and_all_17_bidi() {
         "\t",
         " DP-1",
         "DP-1 ",
+        "DP 1",
+        "DP\u{00A0}1",
+        "DP\u{2003}1",
+        "DP\u{3000}1",
         "\u{00A0}DP-1",
         "DP-1\u{3000}",
         "DP-1\n",

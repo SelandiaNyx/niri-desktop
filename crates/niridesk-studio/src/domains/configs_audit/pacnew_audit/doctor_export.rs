@@ -30,6 +30,7 @@ use niridesk_sys::default_bundle_export_path;
 use niridesk_sys::polkit::{PkexecError, run_command_output_bounded_async};
 use tokio::process::Command;
 
+use crate::domains::sanitize::is_bidi_or_invisible_format;
 use crate::i18n_helpers::format_bytes_compact;
 
 const CTL_BUNDLE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -149,12 +150,19 @@ pub(in crate::domains::configs_audit) fn parse_doctor_bundle_json(
     let Some(bundle) = val.get("bundle").and_then(serde_json::Value::as_object) else {
         return Err("doctor response did not include a bundle summary".to_string());
     };
-    let path = bundle
+    let raw_path = bundle
         .get("path")
         .and_then(serde_json::Value::as_str)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "bundle summary missing path".to_string())?
-        .to_string();
+        .ok_or_else(|| "bundle summary missing path".to_string())?;
+    // Fail closed: never return or echo hostile paths carrying controls or Bidi/format chars.
+    if raw_path
+        .chars()
+        .any(|c| c.is_control() || is_bidi_or_invisible_format(c))
+    {
+        return Err("bundle summary path contains invalid control or format characters".to_string());
+    }
+    let path = raw_path.to_string();
     let bytes = bundle
         .get("bytes")
         .and_then(serde_json::Value::as_u64)

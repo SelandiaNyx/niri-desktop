@@ -250,16 +250,20 @@ fn clamp_metric_non_neg_handles_non_finite_negative_zero_and_bounds() {
         assert_eq!(got, expected, "val={val:?}, max={max:?}");
     }
 
-    // PROD BUG (decode_and_metrics.rs:39): `(-0.0_f64).clamp(0.0, 21.0)` preserves `-0.0`,
-    // causing `format!("{wcag:.1}")` to emit `"-0.0"`.
+    // `-0.0` is normalized to `+0.0` so `format!("{wcag:.1}")` never emits `"-0.0"`.
     let neg_zero = clamp_metric_non_neg(-0.0, 21.0);
     assert_eq!(neg_zero, 0.0);
-    assert!(neg_zero.is_sign_negative());
-    assert_eq!(format!("{neg_zero:.1}"), "-0.0");
+    assert!(neg_zero.is_sign_positive());
+    assert_eq!(format!("{neg_zero:.1}"), "0.0");
+
+    // Negative values clamped to zero also remain `+0.0`.
+    let clamped_neg = clamp_metric_non_neg(-3.0, 21.0);
+    assert!(clamped_neg.is_sign_positive());
+    assert_eq!(format!("{clamped_neg:.1}"), "0.0");
 }
 
 #[test]
-fn format_contrast_shield_badge_covers_all_tiers_non_finite_and_mismatch_bug() {
+fn format_contrast_shield_badge_covers_all_tiers_non_finite_and_min_metrics() {
     let aaa = make_report(
         make_metric("background", 12.0, 96.0, true),
         make_metric("surface_card", 8.4, 82.0, true),
@@ -267,11 +271,11 @@ fn format_contrast_shield_badge_covers_all_tiers_non_finite_and_mismatch_bug() {
     );
     assert_eq!(
         format_contrast_shield_badge_from_report(&aaa, UiLocale::EnUs),
-        "WCAG AAA 8.4:1 · APCA Lc 82"
+        "WCAG AAA 7.5:1 · APCA Lc 76"
     );
     assert_eq!(
         format_contrast_shield_badge_from_report(&aaa, UiLocale::ZhCn),
-        "WCAG AAA 8.4:1 · APCA Lc 82"
+        "WCAG AAA 7.5:1 · APCA Lc 76"
     );
 
     let aa = make_report(
@@ -281,11 +285,11 @@ fn format_contrast_shield_badge_covers_all_tiers_non_finite_and_mismatch_bug() {
     );
     assert_eq!(
         format_contrast_shield_badge_from_report(&aa, UiLocale::EnUs),
-        "WCAG AA 5.2:1 · APCA Lc 63"
+        "WCAG AA 4.6:1 · APCA Lc 58"
     );
     assert_eq!(
         format_contrast_shield_badge_from_report(&aa, UiLocale::ZhCn),
-        "WCAG AA 5.2:1 · APCA Lc 63"
+        "WCAG AA 4.6:1 · APCA Lc 58"
     );
 
     let low = make_report(
@@ -295,15 +299,14 @@ fn format_contrast_shield_badge_covers_all_tiers_non_finite_and_mismatch_bug() {
     );
     assert_eq!(
         format_contrast_shield_badge_from_report(&low, UiLocale::ZhCn),
-        "对比度偏低 3.2:1 · APCA Lc 35"
+        "对比度偏低 3.0:1 · APCA Lc 32"
     );
     assert_eq!(
         format_contrast_shield_badge_from_report(&low, UiLocale::EnUs),
-        "Low Contrast 3.2:1 · APCA Lc 35"
+        "Low Contrast 3.0:1 · APCA Lc 32"
     );
 
-    // PROD BUG (decode_and_metrics.rs:46-47): badge classifies tier from `all_pass_aaa`/
-    // `all_pass_aa` but prints `surface_card` metrics instead of `min_wcag_ratio`/`min_apca_abs_lc`.
+    // Weakest checked surface (`surface_high` at `3.1:1`, `Lc 34`) governs both tier and metrics.
     let mismatch = make_report(
         make_metric("background", 12.0, 96.0, true),
         make_metric("surface_card", 8.4, 82.0, true),
@@ -313,14 +316,40 @@ fn format_contrast_shield_badge_covers_all_tiers_non_finite_and_mismatch_bug() {
     assert_eq!(mismatch.min_wcag_ratio, 3.1);
     assert_eq!(
         format_contrast_shield_badge_from_report(&mismatch, UiLocale::EnUs),
-        "Low Contrast 8.4:1 · APCA Lc 82"
+        "Low Contrast 3.1:1 · APCA Lc 34"
     );
     assert_eq!(
         format_contrast_shield_badge_from_report(&mismatch, UiLocale::ZhCn),
-        "对比度偏低 8.4:1 · APCA Lc 82"
+        "对比度偏低 3.1:1 · APCA Lc 34"
     );
 
-    // Non-finite and overflowed metrics clamp safely.
+    // Inconsistent `all_pass_aaa` / `all_pass_aa` flags cannot override a sub-threshold min ratio or NaN tier.
+    let mut forged_pass = mismatch;
+    forged_pass.all_pass_aaa = true;
+    forged_pass.all_pass_aa = true;
+    assert_eq!(
+        format_contrast_shield_badge_from_report(&forged_pass, UiLocale::EnUs),
+        "Low Contrast 3.1:1 · APCA Lc 34"
+    );
+
+    let mut nan_tier = aaa;
+    nan_tier.background.wcag_ratio = f64::NAN;
+    assert_eq!(
+        format_contrast_shield_badge_from_report(&nan_tier, UiLocale::EnUs),
+        "Low Contrast 7.5:1 · APCA Lc 76"
+    );
+
+    // Non-finite, negative-zero, and overflowed metrics clamp safely to `+0.0`.
+    let neg_zero_report = make_report(
+        make_metric("background", 12.0, 96.0, true),
+        make_metric("surface_card", 8.4, 82.0, true),
+        make_metric("surface_high", -0.0, -0.0, false),
+    );
+    assert_eq!(
+        format_contrast_shield_badge_from_report(&neg_zero_report, UiLocale::EnUs),
+        "Low Contrast 0.0:1 · APCA Lc 0"
+    );
+
     let broken = make_report(
         make_metric("background", f64::NAN, f64::INFINITY, false),
         make_metric("surface_card", f64::NEG_INFINITY, 999.0, false),
@@ -328,15 +357,19 @@ fn format_contrast_shield_badge_covers_all_tiers_non_finite_and_mismatch_bug() {
     );
     assert_eq!(
         format_contrast_shield_badge_from_report(&broken, UiLocale::EnUs),
-        "Low Contrast 0.0:1 · APCA Lc 120"
+        "Low Contrast 0.0:1 · APCA Lc 0"
     );
 
     for loc in UiLocale::ALL {
-        for report in [aaa, aa, low, mismatch, broken] {
+        for report in [aaa, aa, low, mismatch, forged_pass, nan_tier, neg_zero_report, broken] {
             let badge = format_contrast_shield_badge_from_report(&report, loc);
             assert!(
                 badge.chars().all(|c| !c.is_control() && !is_bidi_or_invisible_format(c)),
                 "control/bidi in badge: {badge:?}"
+            );
+            assert!(
+                !badge.contains("-0.0"),
+                "negative zero leaked in badge: {badge:?}"
             );
             assert_eq!(
                 validate_single_language_copy(loc, &badge),
@@ -348,48 +381,86 @@ fn format_contrast_shield_badge_covers_all_tiers_non_finite_and_mismatch_bug() {
 }
 
 #[test]
-fn format_tier_metric_text_bounds_rounding_and_sub_aa_label_bug() {
+fn format_tier_metric_text_bounds_rounding_and_accurate_tier_marks() {
     assert_eq!(
         format_tier_metric_text("Bg", 12.0, 96.2, true),
         "Bg AAA 12.0:1 · Lc 96"
+    );
+    assert_eq!(
+        format_tier_metric_text("Bg", 7.0, 75.0, true),
+        "Bg AAA 7.0:1 · Lc 75"
+    );
+    // `passes_aaa = true` cannot promote a sub-AAA ratio (`< 7.0`) or `NaN` to `AAA`.
+    assert_eq!(
+        format_tier_metric_text("Card", 6.9, 72.0, true),
+        "Card AA 6.9:1 · Lc 72"
+    );
+    assert_eq!(
+        format_tier_metric_text("Bg", 8.4, 82.0, false),
+        "Bg AA 8.4:1 · Lc 82"
     );
     assert_eq!(
         format_tier_metric_text("Card", 5.25, 62.5, false),
         "Card AA 5.2:1 · Lc 63"
     );
     assert_eq!(
+        format_tier_metric_text("Card", 4.5, 55.0, false),
+        "Card AA 4.5:1 · Lc 55"
+    );
+    assert_eq!(
         format_tier_metric_text("High", 25.0, 120.4, true),
         "High AAA 21.0:1 · Lc 120"
     );
+    // Finite sub-AA ratios classify as `< AA` instead of falsely stamping `AA`.
     assert_eq!(
         format_tier_metric_text("Bg", -5.0, -10.0, false),
-        "Bg AA 0.0:1 · Lc 0"
-    );
-    // PROD BUG (decode_and_metrics.rs:69): stamps `"AA"` even when `wcag` is `NaN` / `< 4.5`
-    // because `format_tier_metric_text` only accepts `passes_aaa: bool` and omits `passes_aa`.
-    assert_eq!(
-        format_tier_metric_text("Bg", f64::NAN, f64::INFINITY, false),
-        "Bg AA 0.0:1 · Lc 0"
+        "Bg < AA 0.0:1 · Lc 0"
     );
     assert_eq!(
         format_tier_metric_text("High", 3.1, 34.0, false),
-        "High AA 3.1:1 · Lc 34"
+        "High < AA 3.1:1 · Lc 34"
     );
-    // PROD BUG (decode_and_metrics.rs:39): negative zero formats as `"-0.0:1"`.
+    assert_eq!(
+        format_tier_metric_text("High", 3.1, 34.0, true),
+        "High < AA 3.1:1 · Lc 34"
+    );
+    // Non-finite WCAG ratios classify as `--` (invalid / unavailable).
+    assert_eq!(
+        format_tier_metric_text("Bg", f64::NAN, f64::INFINITY, false),
+        "Bg -- 0.0:1 · Lc 0"
+    );
+    assert_eq!(
+        format_tier_metric_text("Bg", f64::INFINITY, 50.0, true),
+        "Bg -- 0.0:1 · Lc 50"
+    );
+    assert_eq!(
+        format_tier_metric_text("Bg", f64::NEG_INFINITY, 50.0, false),
+        "Bg -- 0.0:1 · Lc 50"
+    );
+    // Negative zero normalizes to `+0.0` (`0.0:1`, never `-0.0:1`).
     assert_eq!(
         format_tier_metric_text("Bg", -0.0, -0.0, false),
-        "Bg AA -0.0:1 · Lc 0"
+        "Bg < AA 0.0:1 · Lc 0"
     );
 
     for loc in UiLocale::ALL {
         for (zh, en) in [("背景", "Bg"), ("卡片", "Card"), ("浮层", "High")] {
             let lbl = tr(loc, zh, en);
-            let txt = format_tier_metric_text(lbl, 8.4, 82.0, true);
-            assert_eq!(
-                validate_single_language_copy(loc, &txt),
-                Ok(()),
-                "tier copy violation ({loc:?}): {txt:?}"
-            );
+            for (wcag, lc, passes_aaa) in [
+                (8.4, 82.0, true),
+                (5.2, 62.5, false),
+                (3.1, 34.0, false),
+                (f64::NAN, 0.0, false),
+                (-0.0, -0.0, false),
+            ] {
+                let txt = format_tier_metric_text(lbl, wcag, lc, passes_aaa);
+                assert!(!txt.contains("-0.0"), "negative zero leaked: {txt:?}");
+                assert_eq!(
+                    validate_single_language_copy(loc, &txt),
+                    Ok(()),
+                    "tier copy violation ({loc:?}): {txt:?}"
+                );
+            }
         }
     }
 }

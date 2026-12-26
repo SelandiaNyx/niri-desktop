@@ -20,7 +20,7 @@ pub(in crate::domains) fn resolve_scroll_content_root(
 }
 
 pub(in crate::domains) fn compute_settled_scroll_y(card_y: f64, upper: f64, page_size: f64) -> f64 {
-    if !card_y.is_finite() || !upper.is_finite() || !page_size.is_finite() {
+    if !card_y.is_finite() || !upper.is_finite() || !page_size.is_finite() || page_size <= 0.0 {
         return 0.0;
     }
     let max_y = (upper - page_size).max(0.0);
@@ -40,6 +40,7 @@ pub(in crate::domains) fn compute_centered_pill_x(
         || !pill_w.is_finite()
         || !upper.is_finite()
         || !page_size.is_finite()
+        || pill_w < 0.0
         || page_size <= 0.0
         || upper <= page_size
     {

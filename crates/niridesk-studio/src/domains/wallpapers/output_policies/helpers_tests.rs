@@ -64,7 +64,7 @@
     #[test]
     fn sanitize_output_display_text_strips_bidi_invisible_and_controls_with_bounded_ellipsis() {
         let hostile = " \tfoo\r\n\u{202E}bar\u{2066}\u{0000}\u{0085}\u{200B}\u{2060}\u{FEFF}baz\u{200F}\u{061C}\u{00A0}\u{3000}qux\x1b\x7f ";
-        assert_eq!(sanitize_output_display_text(hostile, 64), "foo barbaz qux");
+        assert_eq!(sanitize_output_display_text(hostile, 64), "foo bar baz qux");
         assert_eq!(sanitize_output_display_text("alpha beta", 7), "alpha…");
         assert_eq!(sanitize_output_display_text("hello\u{200B}", 5), "hello");
         assert_eq!(sanitize_output_display_text("hello   ", 5), "hello");
@@ -154,24 +154,32 @@
         assert_eq!(zh[2].0.as_deref(), Some(raw_key_2));
         assert_eq!(zh[2].1, "stem name");
         assert_eq!(zh[3].0.as_deref(), Some(raw_key_3));
-        assert_eq!(zh[3].1, "未命名壁纸");
+        assert_eq!(zh[3].1, "fallback");
         assert_eq!(zh[4].0.as_deref(), Some(raw_key_4));
         assert_eq!(zh[4].1, "创意工坊 #123456");
+
+        let en = build_dropdown_wallpaper_choices(&items, &wp_outputs, None, None, UiLocale::EnUs);
+        assert_eq!(en[3].1, "fallback");
+        assert_eq!(en[4].1, "Workshop #123456");
+        // Verify localized fallback strings remain single-language pure when no stem/id exists.
+        let bare = mk_item("/wallpapers/bare", "\u{200B}\x07", "", None);
+        let bare_zh =
+            build_dropdown_wallpaper_choices(std::slice::from_ref(&bare), &wp_outputs, None, None, UiLocale::ZhCn);
+        let bare_en =
+            build_dropdown_wallpaper_choices(&[bare], &wp_outputs, None, None, UiLocale::EnUs);
+        assert_eq!(bare_zh[1].1, "本地壁纸 #01");
+        assert_eq!(bare_en[1].1, "Local Wallpaper #01");
         assert_eq!(
             niridesk_design::validate_single_language_copy(
                 niridesk_design::UiLocale::ZhCn,
-                &zh[3].1,
+                &bare_zh[1].1,
             ),
             Ok(())
         );
-
-        let en = build_dropdown_wallpaper_choices(&items, &wp_outputs, None, None, UiLocale::EnUs);
-        assert_eq!(en[3].1, "Untitled Wallpaper");
-        assert_eq!(en[4].1, "Workshop #123456");
         assert_eq!(
             niridesk_design::validate_single_language_copy(
                 niridesk_design::UiLocale::EnUs,
-                &en[3].1,
+                &bare_en[1].1,
             ),
             Ok(())
         );

@@ -339,13 +339,14 @@ fn read_proc_cmdline_bounded(path: &Path) -> String {
     sanitize_proc_text(&joined)
 }
 
-/// Format KiB RSS values concisely with binary units (`KiB` / `MiB` / `GiB`).
+/// Format KiB RSS values concisely with attached binary units (`512KiB`, `2.0MiB`, `2.0GiB`)
+/// so both `ZhCn` and `EnUs` copy validators treat them as valid numeric measurement tokens.
 pub(crate) fn format_rss_human(rss_kib: u64) -> String {
     if rss_kib >= 1024 * 1024 {
-        format!("{:.1} GiB", rss_kib as f64 / (1024.0 * 1024.0))
+        format!("{:.1}GiB", rss_kib as f64 / (1024.0 * 1024.0))
     } else if rss_kib >= 1024 {
-        format!("{:.1} MiB", rss_kib as f64 / 1024.0)
+        format!("{:.1}MiB", rss_kib as f64 / 1024.0)
     } else {
-        format!("{rss_kib} KiB")
+        format!("{rss_kib}KiB")
     }
 }

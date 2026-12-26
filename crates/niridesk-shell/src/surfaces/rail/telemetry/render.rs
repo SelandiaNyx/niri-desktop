@@ -1,11 +1,15 @@
 //! Pure-logic telemetry formatters, sanitizers, and live cell renderer for `rail/telemetry`.
 //!
 //! - **What this file owns**: `sanitize_pct_f32`, `format_tooltip_rate`, `format_vertical_ipv4`,
-//!   `round_temp_c`, `build_metric_tooltip`, CSS severity/tone helpers, and `render_monitor_cell`.
+//!   `format_net_ip_label`, `round_temp_c`, `build_metric_tooltip`, CSS severity/tone helpers, and
+//!   `render_monitor_cell`.
 //! - **Does NOT own**: Widget construction (`cell_build`) or hardware sampling (`niridesk-sys`).
-//! - **Safety invariant**: Non-finite percentages (`NaN`/`±Inf`) clamp to `0.0%`; out-of-range
-//!   temperatures (`<= -40°C` or `>= 150°C`) and control/Bidi chars are stripped consistently
-//!   across cell labels and tooltips.
+//! - **Safety invariant**: Non-finite percentages (`NaN`/`±Inf`) clamp to `+0.0%` (no `-0%`);
+//!   tooltip rates promote to `GB/s` before rounding to `1000.0MB/s`; out-of-range temperatures
+//!   (`<= -40°C` or `>= 150°C`), controls, 17 canonical Bidi chars, and Unicode whitespace are
+//!   sanitized within a 64-scalar IP cap consistently across cell labels and tooltips.
+
+use std::net::Ipv4Addr;
 
 use gtk4::prelude::*;
 use niridesk_design::telemetry_policy::{
@@ -15,20 +19,26 @@ use niridesk_design::telemetry_policy::{
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::SystemTelemetrySnapshot;
-use niridesk_sys::text_sanitize::strip_bidi_and_controls;
+use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
 
 use super::{MonitorCell, MonitorKind};
 
+const MAX_IPV4_DISPLAY_CHARS: usize = 64;
+
 pub(super) fn sanitize_pct_f32(v: f32) -> f32 {
     if v.is_finite() {
-        v.clamp(0.0, 100.0)
+        let clamped = v.clamp(0.0, 100.0);
+        // Normalize IEEE 754 `-0.0` to `+0.0` so `format!("{pct:.0}%")` never renders `"-0%"`.
+        if clamped == 0.0 { 0.0 } else { clamped }
     } else {
         0.0
     }
 }
 
 pub(super) fn format_tooltip_rate(bytes_per_sec: u64) -> String {
-    if bytes_per_sec >= 1_000_000_000 {
+    // Promote at `999_950_000` so `{:.1}MB/s` never rounds up to `"1000.0MB/s"` below 1 GB/s.
+    // (`KB/s` uses truncating integer division, so `999_999 / 1_000 == 999` cannot overflow.)
+    if bytes_per_sec >= 999_950_000 {
         format!("{:.2}GB/s", bytes_per_sec as f64 / 1_000_000_000.0)
     } else if bytes_per_sec >= 1_000_000 {
         format!("{:.1}MB/s", bytes_per_sec as f64 / 1_000_000.0)
@@ -39,21 +49,60 @@ pub(super) fn format_tooltip_rate(bytes_per_sec: u64) -> String {
     }
 }
 
+fn sanitize_ip_display(ip: &str) -> String {
+    let mut out = String::with_capacity(ip.len().min(MAX_IPV4_DISPLAY_CHARS));
+    let mut count = 0_usize;
+    let mut pending_space = false;
+    // Strip controls (including VT/FF/NEL) and canonical 17 Bidi/invisible format chars before
+    // collapsing Unicode whitespace to single ASCII `' '`, so hostile padding neither leaks into
+    // labels nor fuses digits across whitespace. Bound output to 64 visible scalars.
+    for ch in ip.chars() {
+        if ch.is_control() || is_bidi_or_invisible_format(ch) {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        let need = usize::from(pending_space) + 1;
+        if count.saturating_add(need) > MAX_IPV4_DISPLAY_CHARS {
+            break;
+        }
+        if pending_space {
+            out.push(' ');
+            count += 1;
+            pending_space = false;
+        }
+        out.push(ch);
+        count += 1;
+    }
+    out
+}
+
 pub(super) fn format_vertical_ipv4(ip: &str) -> String {
-    let clean = strip_bidi_and_controls(ip.trim(), usize::MAX);
-    let mut parts = clean.split('.');
-    if let (Some(a), Some(b), Some(c), Some(d), None) = (
-        parts.next(),
-        parts.next(),
-        parts.next(),
-        parts.next(),
-        parts.next(),
-    ) && ![a, b, c, d].iter().any(|s| s.is_empty())
-    {
+    let clean = sanitize_ip_display(ip);
+    // Validate strictly as `Ipv4Addr` so non-IP dotted text (e.g. `"a.b.c.d"`, `"999.999.999.999"`,
+    // or `"01.02.03.04"`) is never mis-split across lines.
+    if let Ok(addr) = clean.parse::<Ipv4Addr>() {
+        let [a, b, c, d] = addr.octets();
         format!("{a}.{b}\n.{c}.{d}")
     } else {
         clean
     }
+}
+
+pub(super) fn format_net_ip_label(raw: Option<&str>, horizontal: bool, loc: UiLocale) -> String {
+    raw.map(|addr| {
+        if horizontal {
+            sanitize_ip_display(addr)
+        } else {
+            format_vertical_ipv4(addr)
+        }
+    })
+    .filter(|s| !s.is_empty())
+    .unwrap_or_else(|| tr(loc, "未分配", "N/A").to_string())
 }
 
 pub(super) fn round_temp_c(v: Option<f32>) -> Option<i16> {
@@ -246,16 +295,11 @@ pub(super) fn render_monitor_cell(
             if let Some(ref rows) = cell.net_rows {
                 rows[1].set_visible(false);
             }
-            let ip_txt = telemetry
-                .and_then(|t| t.network.ipv4.as_deref())
-                .map(|addr| {
-                    if horizontal {
-                        strip_bidi_and_controls(addr.trim(), usize::MAX)
-                    } else {
-                        format_vertical_ipv4(addr)
-                    }
-                })
-                .unwrap_or_else(|| tr(loc, "未分配", "N/A").to_string());
+            let ip_txt = format_net_ip_label(
+                telemetry.and_then(|t| t.network.ipv4.as_deref()),
+                horizontal,
+                loc,
+            );
             cell.num_label.set_text(&ip_txt);
             cell.num_label.remove_css_class("idle");
             cell.num_label.set_xalign(0.5);
@@ -311,7 +355,7 @@ pub(super) fn render_monitor_cell(
                 .network
                 .ipv4
                 .as_deref()
-                .map(|s| strip_bidi_and_controls(s.trim(), usize::MAX))
+                .map(sanitize_ip_display)
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| tr(loc, "未分配", "Unassigned").to_string());
             let tip = match loc {

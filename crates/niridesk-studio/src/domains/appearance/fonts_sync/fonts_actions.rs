@@ -72,7 +72,8 @@ pub(super) fn wire_fonts_card_actions(
             if guard.get() { return; }
             let fam = list_ref.borrow().get(dd.selected() as usize).cloned();
             if let (Some(fam), Some(sp), Some(spec)) = (fam, spin_w.upgrade(), spec_w.upgrade()) {
-                apply_pango_font_preview(&spec, &fam, clamp_font_size_f64(sp.value(), 11));
+                let clean_fam = sanitize_display_text(&fam, MAX_META_TEXT_CHARS);
+                apply_pango_font_preview(&spec, &clean_fam, clamp_font_size_f64(sp.value(), 11));
             }
         });
     }
@@ -83,7 +84,8 @@ pub(super) fn wire_fonts_card_actions(
             let Some(dd) = dd_w.upgrade() else { return; };
             let fam = list_ref.borrow().get(dd.selected() as usize).cloned();
             if let (Some(fam), Some(spec)) = (fam, spec_w.upgrade()) {
-                apply_pango_font_preview(&spec, &fam, clamp_font_size_f64(sp.value(), 11));
+                let clean_fam = sanitize_display_text(&fam, MAX_META_TEXT_CHARS);
+                apply_pango_font_preview(&spec, &clean_fam, clamp_font_size_f64(sp.value(), 11));
             }
         });
     }
@@ -93,7 +95,8 @@ pub(super) fn wire_fonts_card_actions(
             if guard.get() { return; }
             let fam = list_ref.borrow().get(dd.selected() as usize).cloned();
             if let (Some(fam), Some(sp), Some(spec)) = (fam, spin_w.upgrade(), spec_w.upgrade()) {
-                apply_pango_font_preview(&spec, &fam, clamp_font_size_f64(sp.value(), 11));
+                let clean_fam = sanitize_display_text(&fam, MAX_META_TEXT_CHARS);
+                apply_pango_font_preview(&spec, &clean_fam, clamp_font_size_f64(sp.value(), 11));
             }
         });
     }
@@ -104,7 +107,8 @@ pub(super) fn wire_fonts_card_actions(
             let Some(dd) = dd_w.upgrade() else { return; };
             let fam = list_ref.borrow().get(dd.selected() as usize).cloned();
             if let (Some(fam), Some(spec)) = (fam, spec_w.upgrade()) {
-                apply_pango_font_preview(&spec, &fam, clamp_font_size_f64(sp.value(), 11));
+                let clean_fam = sanitize_display_text(&fam, MAX_META_TEXT_CHARS);
+                apply_pango_font_preview(&spec, &clean_fam, clamp_font_size_f64(sp.value(), 11));
             }
         });
     }
@@ -165,14 +169,14 @@ pub(super) fn wire_fonts_card_actions(
             let Some(family) = list_ref.borrow().get(dd.selected() as usize).cloned() else { return; };
             let size_pt = clamp_font_size_f64(sp.value(), 11);
             btn.set_sensitive(false);
-            let (btn_w, rt_done, coord_done, st_done_w, badge_done_w, fam_disp) = (btn.downgrade(), rt.clone(), coord_c.clone(), st_w.clone(), badge_w.clone(), family.clone());
+            let (btn_w, rt_done, coord_done, st_done_w, badge_done_w, list_done, fam_disp) = (btn.downgrade(), rt.clone(), coord_c.clone(), st_w.clone(), badge_w.clone(), Rc::clone(&list_ref), family.clone());
             let fam_safe = sanitize_display_text(&fam_disp, MAX_META_TEXT_CHARS);
 
             coord_c.spawn_scoped(
                 &rt,
                 async move { apply_ui_font(&family, size_pt).await.map_err(|e| e.to_string()) },
                 move |res| {
-                    if let Some(b) = btn_w.upgrade() { b.set_sensitive(!rt_done.read_only_mode); }
+                    if let Some(b) = btn_w.upgrade() { b.set_sensitive(!rt_done.read_only_mode && !list_done.borrow().is_empty()); }
                     match res {
                         Ok(_) => {
                             if let Some(badge) = badge_done_w.upgrade() {
@@ -218,14 +222,14 @@ pub(super) fn wire_fonts_card_actions(
             let Some(family) = list_ref.borrow().get(dd.selected() as usize).cloned() else { return; };
             let size_pt = clamp_font_size_f64(sp.value(), 11);
             btn.set_sensitive(false);
-            let (btn_w, rt_done, coord_done, st_done_w, badge_done_w, fam_disp) = (btn.downgrade(), rt.clone(), coord_c.clone(), st_w.clone(), badge_w.clone(), family.clone());
+            let (btn_w, rt_done, coord_done, st_done_w, badge_done_w, list_done, fam_disp) = (btn.downgrade(), rt.clone(), coord_c.clone(), st_w.clone(), badge_w.clone(), Rc::clone(&list_ref), family.clone());
             let fam_safe = sanitize_display_text(&fam_disp, MAX_META_TEXT_CHARS);
 
             coord_c.spawn_scoped(
                 &rt,
                 async move { apply_mono_font(&family, size_pt).await.map_err(|e| e.to_string()) },
                 move |res| {
-                    if let Some(b) = btn_w.upgrade() { b.set_sensitive(!rt_done.read_only_mode); }
+                    if let Some(b) = btn_w.upgrade() { b.set_sensitive(!rt_done.read_only_mode && !list_done.borrow().is_empty()); }
                     match res {
                         Ok(_) => {
                             if let Some(badge) = badge_done_w.upgrade() {
@@ -270,14 +274,14 @@ pub(super) fn wire_fonts_card_actions(
             let Some(dd) = dd_w.upgrade() else { return; };
             let Some(theme_id) = list_ref.borrow().get(dd.selected() as usize).cloned() else { return; };
             btn.set_sensitive(false);
-            let (btn_w, rt_done, coord_done, st_done_w, badge_done_w, id_disp) = (btn.downgrade(), rt.clone(), coord_c.clone(), st_w.clone(), badge_w.clone(), theme_id.clone());
+            let (btn_w, rt_done, coord_done, st_done_w, badge_done_w, list_done, id_disp) = (btn.downgrade(), rt.clone(), coord_c.clone(), st_w.clone(), badge_w.clone(), Rc::clone(&list_ref), theme_id.clone());
             let id_safe = sanitize_display_text(&id_disp, MAX_META_TEXT_CHARS);
 
             coord_c.spawn_scoped(
                 &rt,
                 async move { apply_icon_theme(&theme_id).await.map_err(|e| e.to_string()) },
                 move |res| {
-                    if let Some(b) = btn_w.upgrade() { b.set_sensitive(!rt_done.read_only_mode); }
+                    if let Some(b) = btn_w.upgrade() { b.set_sensitive(!rt_done.read_only_mode && !list_done.borrow().is_empty()); }
                     match res {
                         Ok(_) => {
                             if let Some(badge) = badge_done_w.upgrade() {
@@ -323,7 +327,7 @@ pub(super) fn wire_fonts_card_actions(
             let Some(theme_id) = list_ref.borrow().get(dd.selected() as usize).cloned() else { return; };
             let size = clamp_cursor_size_f64(sp.value(), 24);
             btn.set_sensitive(false);
-            let (root, niri_c, btn_w, rt_done, coord_done, st_done_w, badge_done_w, id_disp) = (rt.niri_root_config.clone(), rt.niri.clone(), btn.downgrade(), rt.clone(), coord_c.clone(), st_w.clone(), badge_w.clone(), theme_id.clone());
+            let (root, niri_c, btn_w, rt_done, coord_done, st_done_w, badge_done_w, list_done, id_disp) = (rt.niri_root_config.clone(), rt.niri.clone(), btn.downgrade(), rt.clone(), coord_c.clone(), st_w.clone(), badge_w.clone(), Rc::clone(&list_ref), theme_id.clone());
             let id_safe = sanitize_display_text(&id_disp, MAX_META_TEXT_CHARS);
 
             coord_c.spawn_scoped(
@@ -334,7 +338,7 @@ pub(super) fn wire_fonts_card_actions(
                         .map_err(|e| e.to_string())
                 },
                 move |res| {
-                    if let Some(b) = btn_w.upgrade() { b.set_sensitive(!rt_done.read_only_mode); }
+                    if let Some(b) = btn_w.upgrade() { b.set_sensitive(!rt_done.read_only_mode && !list_done.borrow().is_empty()); }
                     match res {
                         Ok(outcome) => {
                             if let Some(badge) = badge_done_w.upgrade() {
@@ -342,9 +346,9 @@ pub(super) fn wire_fonts_card_actions(
                             }
                             rt_done.send_daemon_ipc(niridesk_ipc::DaemonRequest::reload_theme_simple(None, None));
                             let msg = match (loc, outcome.niri_input_kdl_updated) {
-                                (UiLocale::ZhCn, true) => format!("已将指针主题设为 {id_safe} ({size}px)，并已校验写入 Niri input.kdl 与 GTK3/GTK4 settings.ini。"),
+                                (UiLocale::ZhCn, true) => format!("已将指针主题设为 {id_safe} ({size}px)，并已校验写入 Niri input.kdl、GTK3/GTK4 settings.ini 与 gsettings。"),
                                 (UiLocale::ZhCn, false) => format!("已将指针主题设为 {id_safe} ({size}px)（已更新 GTK3/GTK4 settings.ini）。"),
-                                (UiLocale::EnUs, true) => format!("Cursor theme set to {id_safe} ({size}px) across Niri input.kdl, GTK3/GTK4 settings.ini, and gsettings."),
+                                (UiLocale::EnUs, true) => format!("Cursor theme set to {id_safe} ({size}px) across validated Niri input.kdl, GTK3/GTK4 settings.ini, and gsettings."),
                                 (UiLocale::EnUs, false) => format!("Cursor theme set to {id_safe} ({size}px) in GTK3/GTK4 settings.ini."),
                             };
                             if let Some(st) = st_done_w.upgrade() { st.set_text(&msg); }

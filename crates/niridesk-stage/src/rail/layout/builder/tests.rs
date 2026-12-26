@@ -234,23 +234,39 @@ fn truncate_media_title_strips_all_17_bidi_controls_and_truncates_by_scalar() {
         truncate_media_title("Track\u{202E} One", 12),
         Some("Track One".to_string())
     );
-    // Control whitespace (\n, \r, \t) is filtered via is_control() before trimming.
+    // Whitespace (including CR/LF/TAB/VT/FF/NEL) collapses to a single ASCII space before
+    // stripping remaining controls and Bidi chars so tokens never fuse together.
     assert_eq!(
         truncate_media_title("Track\n\r\tOne", 12),
-        Some("TrackOne".to_string())
+        Some("Track One".to_string())
     );
-    // Exact fit produces no ellipsis; +1 scalar appends '…'; zero cap yields ellipsis for non-empty.
+    assert_eq!(
+        truncate_media_title("Track\u{000B}\u{000C}\u{0085}One", 12),
+        Some("Track One".to_string())
+    );
+    assert_eq!(
+        truncate_media_title("  Track \u{200B}  One  ", 12),
+        Some("Track One".to_string())
+    );
+    assert_eq!(
+        truncate_media_title("A\u{0000}B", 12),
+        Some("AB".to_string())
+    );
+    // Exact fit produces no ellipsis; overflowing reserves 1 scalar for '…'; cap 0 returns None.
     assert_eq!(
         truncate_media_title("ABCDEFGHIJKL", 12),
         Some("ABCDEFGHIJKL".to_string())
     );
-    assert_eq!(
-        truncate_media_title("ABCDEFGHIJKLMNO", 12),
-        Some("ABCDEFGHIJKL…".to_string())
-    );
-    assert_eq!(truncate_media_title("你好世界测试", 4), Some("你好世界…".to_string()));
-    assert_eq!(truncate_media_title("🎵🔥✨🚀", 2), Some("🎵🔥…".to_string()));
-    assert_eq!(truncate_media_title("abc", 0), Some("…".to_string()));
+    let trunc_ascii = truncate_media_title("ABCDEFGHIJKLMNO", 12);
+    assert_eq!(trunc_ascii, Some("ABCDEFGHIJK…".to_string()));
+    assert_eq!(trunc_ascii.as_deref().map(|s| s.chars().count()), Some(12));
+    assert_eq!(truncate_media_title("你好世界测试", 4), Some("你好世…".to_string()));
+    assert_eq!(truncate_media_title("🎵🔥✨🚀", 2), Some("🎵…".to_string()));
+    assert_eq!(truncate_media_title("Track One Two", 7), Some("Track…".to_string()));
+    assert_eq!(truncate_media_title("a", 1), Some("a".to_string()));
+    assert_eq!(truncate_media_title("ab", 1), Some("…".to_string()));
+    assert_eq!(truncate_media_title("a\u{200B}b", 1), Some("…".to_string()));
+    assert_eq!(truncate_media_title("abc", 0), None);
     assert_eq!(truncate_media_title("   ", 0), None);
 }
 
@@ -390,20 +406,40 @@ fn measure_rail_metrics_enforces_caps_toggles_and_narrow_fallback() {
     assert!(!m_narrow.show_apps_island);
     assert!(m_narrow.telem_compact || !m_narrow.show_telem_island);
 
-    // Document current prod quirk at measure.rs:327 — tiny 320px viewport + MAX_RAIL_PAD pushes
-    // end_pos + end_len past surface_w because end_pos clamps to max(left_floor + 40).
-    let m_tiny_pad = measure_rail_metrics(&full, &theme, StageEdge::Top, 320, 240, 64, 64);
-    assert_eq!(m_tiny_pad.surface_w, 320);
-    assert!(m_tiny_pad.end_pos + m_tiny_pad.end_len > m_tiny_pad.surface_w);
+    // Verify measure.rs end_pos clamp: tiny 320x240 viewport + MAX_RAIL_PAD keeps end island inside
+    // major_len on all 4 edges with populated workspaces and end controls.
+    for edge in StageEdge::ALL {
+        let tiny_state = populated_state("floating_islands", edge);
+        let m_tiny = measure_rail_metrics(&tiny_state, &theme, edge, 320, 240, MAX_RAIL_PAD, MAX_RAIL_PAD);
+        assert!(m_tiny.end_pos >= 0, "negative end_pos on {edge:?}");
+        assert!(
+            m_tiny.end_pos + m_tiny.end_len <= m_tiny.major_len,
+            "end overflow on {edge:?}: {} + {} > {}",
+            m_tiny.end_pos,
+            m_tiny.end_len,
+            m_tiny.major_len
+        );
+        if edge.is_vertical() {
+            assert_eq!(m_tiny.surface_h, 240);
+            assert!(m_tiny.end_pos + m_tiny.end_len <= m_tiny.surface_h);
+        } else {
+            assert_eq!(m_tiny.surface_w, 320);
+            assert!(m_tiny.end_pos + m_tiny.end_len <= m_tiny.surface_w);
+        }
+    }
 
-    // Document measure.rs:210 — vertical clock_main_span checks is_some() instead of !is_empty().
+    // Verify vertical clock_main_span treats Some("") identically to None.
     let mut empty_sec = empty_state("floating_islands");
     empty_sec.clock_secondary = None;
     let m_none = measure_rail_metrics(&empty_sec, &theme, StageEdge::Left, 1920, 1080, 8, 12);
     empty_sec.clock_secondary = Some(String::new());
     let m_some_empty = measure_rail_metrics(&empty_sec, &theme, StageEdge::Left, 1920, 1080, 8, 12);
     assert_eq!(m_none.clock_inline_text, m_some_empty.clock_inline_text);
-    assert!(m_some_empty.actual_center_len > m_none.actual_center_len);
+    assert_eq!(m_some_empty.actual_center_len, m_none.actual_center_len);
+    empty_sec.clock_secondary = Some("Fri".to_string());
+    let m_some_non_empty =
+        measure_rail_metrics(&empty_sec, &theme, StageEdge::Left, 1920, 1080, 8, 12);
+    assert!(m_some_non_empty.actual_center_len > m_none.actual_center_len);
 
     // Unknown end_controls_order slots are ignored cleanly; empty state hides optional islands.
     let mut unknown_slots = empty_state("floating_islands");

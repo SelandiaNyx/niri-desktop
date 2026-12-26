@@ -8,9 +8,11 @@
 //!   identifiers (raw `card_info.name` and `profile.name` are always passed unmodified to
 //!   `niridesk_sys::set_card_profile`).
 //! - **Safety & boundaries**: Pure, side-effect-free, zero `unsafe`, zero panicking paths.
-//!   Display sanitization collapses `\r`, `\n`, `\t`, and non-control whitespace **before**
-//!   filtering `is_control()`, strips Unicode Bidi overrides/isolates/marks and C0/C1 controls,
-//!   and trims trailing spaces before appending `'…'`.
+//!   Display sanitization delegates to `crate::domains::sanitize::sanitize_single_line`
+//!   (`niridesk_sys::text_sanitize::sanitize_single_line`), collapsing **all** Unicode whitespace
+//!   (including `\r`, `\n`, `\t`, VT `\u{000B}`, FF `\u{000C}`, and NEL `\u{0085}`) **before**
+//!   filtering `is_control()`, stripping Unicode Bidi overrides/isolates/marks and C0/C1 controls,
+//!   and trimming trailing spaces before appending `'…'`.
 
 use std::cell::Cell;
 
@@ -20,7 +22,8 @@ use niridesk_sys::{
     AudioCardInfo, AudioCardProfileInfo, AudioCardsProbe, AudioSnapshot, BluetoothCodecKind,
 };
 
-use crate::domains::{BadgeKind, sanitize::is_bidi_or_invisible_format};
+use crate::domains::BadgeKind;
+pub(super) use crate::domains::sanitize::sanitize_single_line as sanitize_display_text;
 
 /// Maximum displayed chars (including trailing `'…'`) for hardware card descriptions.
 pub(super) const CARD_DESC_MAX_CHARS: usize = 128;
@@ -30,61 +33,6 @@ pub(super) const BT_ADDR_MAX_CHARS: usize = 64;
 pub(super) const PROFILE_LABEL_MAX_CHARS: usize = 128;
 /// Maximum displayed chars (including trailing `'…'`) for IPC/backend error payloads in toasts.
 pub(super) const TOAST_ERROR_MAX_CHARS: usize = 200;
-
-/// Sanitize untrusted external text (Pulse/PipeWire descriptions, profile names, BT addresses,
-/// error payloads) strictly at the UI display boundary.
-///
-/// - Collapses `\r`, `\n`, `\t`, and non-control whitespace runs into a single ASCII space
-///   **before** checking `is_control()`, trimming leading and trailing spaces.
-/// - Strips Unicode Bidi overrides/isolates/marks and remaining C0/C1 control characters.
-/// - Truncates to `max_chars` Unicode scalar values ending with `'…'`, trimming any trailing
-///   space immediately before `'…'`.
-pub(super) fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-
-    let mut cleaned = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    let mut out_len = 0_usize;
-    let mut prev_space = true;
-    let mut truncated = false;
-
-    for c in raw.chars() {
-        if matches!(c, '\r' | '\n' | '\t') || (!c.is_control() && c.is_whitespace()) {
-            prev_space = true;
-            continue;
-        }
-        if is_bidi_or_invisible_format(c) || c.is_control() {
-            continue;
-        }
-        let need_space = prev_space && !cleaned.is_empty();
-        let need = usize::from(need_space) + 1;
-        if out_len.saturating_add(need) > max_chars {
-            truncated = true;
-            break;
-        }
-        if need_space {
-            cleaned.push(' ');
-            out_len += 1;
-        }
-        cleaned.push(c);
-        out_len += 1;
-        prev_space = false;
-    }
-
-    if !truncated {
-        return cleaned;
-    }
-
-    while out_len >= max_chars && cleaned.pop().is_some() {
-        out_len -= 1;
-    }
-    while cleaned.ends_with(' ') {
-        cleaned.pop();
-    }
-    cleaned.push('…');
-    cleaned
-}
 
 /// Advance a monotonic `u64` refresh/action generation counter and return the newly issued token.
 ///
@@ -128,12 +76,19 @@ pub(in crate::domains::audio_capture) fn format_card_count_badge(
             tr(loc, "PipeWire 离线", "PipeWire Offline").to_string(),
         )
     } else {
+        let card_count = probe.cards.len();
         let bt_count = probe.cards.iter().filter(|c| c.is_bluetooth()).count();
         let txt = match (loc, bt_count) {
-            (UiLocale::ZhCn, 0) => format!("{} 张声卡", probe.cards.len()),
-            (UiLocale::ZhCn, b) => format!("{} 张声卡 · {b} 蓝牙", probe.cards.len()),
-            (UiLocale::EnUs, 0) => format!("{} Cards", probe.cards.len()),
-            (UiLocale::EnUs, b) => format!("{} Cards · {b} BT", probe.cards.len()),
+            (UiLocale::ZhCn, 0) => format!("{card_count} 张声卡"),
+            (UiLocale::ZhCn, b) => format!("{card_count} 张声卡 · {b} 蓝牙"),
+            (UiLocale::EnUs, 0) => {
+                let noun = if card_count == 1 { "Card" } else { "Cards" };
+                format!("{card_count} {noun}")
+            }
+            (UiLocale::EnUs, b) => {
+                let noun = if card_count == 1 { "Card" } else { "Cards" };
+                format!("{card_count} {noun} · {b} BT")
+            }
         };
         (BadgeKind::Accent, txt)
     }
@@ -202,7 +157,7 @@ pub(in crate::domains::audio_capture) fn localize_card_profile_label(
             .nth(1)
             .and_then(|s| s.split('+').next())
             .and_then(|n| n.parse::<u32>().ok())
-            .map(|n| n + 1);
+            .and_then(|n| n.checked_add(1));
         return match suffix {
             Some(port_num) => (format!("{txt} #{port_num}"), false),
             None => (txt.to_string(), false),
@@ -239,7 +194,9 @@ pub(in crate::domains::audio_capture) fn localize_card_profile_label(
         );
     }
     if name_low.contains("analog-surround") {
-        let ch = if name_low.contains("51") {
+        let ch = if name_low.contains("71") {
+            "7.1"
+        } else if name_low.contains("51") {
             "5.1"
         } else if name_low.contains("41") {
             "4.1"

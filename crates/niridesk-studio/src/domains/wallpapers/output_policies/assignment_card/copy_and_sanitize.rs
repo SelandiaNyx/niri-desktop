@@ -2,9 +2,10 @@
 //! clamping helpers for `"wallpapers-output-assign"`.
 //!
 //! - **What this file owns**:
-//!   - [`sanitize_assignment_display_text`]: strips Unicode Bidi controls and C0/C1 controls,
-//!     collapses `\r`/`\n`/`\t` and whitespace runs, and trims trailing spaces before `'…'`.
-//!   - [`is_safe_output_name`] and [`is_safe_wallpaper_path`]: rejects empty, whitespace-padded
+//!   - [`sanitize_assignment_display_text`]: re-exports canonical `sanitize_single_line`, which
+//!     collapses all Unicode whitespace (incl. `\r`/`\n`/`\t`/VT/FF/NEL) before stripping controls
+//!     and the 17 Unicode Bidi/invisible format characters, and trims spaces before `'…'`.
+//!   - [`is_safe_output_name`] and [`is_safe_wallpaper_path`]: rejects empty, whitespace
 //!     (for output names), control, or Bidi-containing strings before forwarding to `wallpaperd`.
 //!   - [`clamp_finite_f64`]: defense-in-depth clamping rejecting `NaN` and infinities.
 //!   - Single-language toast error formatters for save, sync, and shuffle failures.
@@ -14,73 +15,23 @@
 use niridesk_ipc::UiLocale;
 
 use crate::domains::sanitize::is_bidi_or_invisible_format;
+pub(super) use crate::domains::sanitize::sanitize_single_line as sanitize_assignment_display_text;
 
 /// Maximum displayed character count (including trailing `'…'`) for error toast strings.
 pub(super) const ASSIGNMENT_ERROR_MAX_CHARS: usize = 240;
 /// Maximum displayed character count (including trailing `'…'`) for log diagnostic tokens.
 pub(super) const ASSIGNMENT_LOG_TOKEN_MAX_CHARS: usize = 96;
 
-/// Sanitize untrusted backend errors or connector tokens before placing them in single-line GTK
-/// toasts or structured log fields.
-///
-/// - Collapses `\r`, `\n`, `\t`, and non-control whitespace runs into a single ASCII space
-///   **before** filtering `is_control()`, preventing glued tokens across line breaks.
-/// - Strips the canonical 17 Unicode Bidi/zero-width/BOM format chars via
-///   [`is_bidi_or_invisible_format`] and remaining C0/C1 control characters (including `\0`).
-/// - Truncates to `max_chars` Unicode scalar values ending with `'…'`, trimming any trailing
-///   space immediately before `'…'`.
-pub(super) fn sanitize_assignment_display_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-
-    let mut cleaned = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    // Start true so leading whitespace is suppressed without a separate trim_start pass.
-    let mut prev_space = true;
-
-    for c in raw.chars() {
-        if matches!(c, '\r' | '\n' | '\t') || (!c.is_control() && c.is_whitespace()) {
-            if !prev_space {
-                cleaned.push(' ');
-                prev_space = true;
-            }
-            continue;
-        }
-        if is_bidi_or_invisible_format(c) || c.is_control() {
-            continue;
-        }
-        cleaned.push(c);
-        prev_space = false;
-    }
-
-    while cleaned.ends_with(' ') {
-        cleaned.pop();
-    }
-
-    if cleaned.chars().count() <= max_chars {
-        return cleaned;
-    }
-
-    let keep = max_chars.saturating_sub(1);
-    let mut truncated: String = cleaned.chars().take(keep).collect();
-    while truncated.ends_with(' ') {
-        truncated.pop();
-    }
-    truncated.push('…');
-    truncated
-}
-
 /// Validates a Wayland connector name before sending it to `niridesk-wallpaperd`.
 ///
-/// Rejects empty strings, leading/trailing whitespace, control characters (incl. `\0`, `\r`,
-/// `\n`), and Unicode Bidi format controls while permitting normal names such as `DP-1`,
-/// `HDMI-A-1`, `eDP-1`, or `HEADLESS-1`.
+/// Rejects empty strings, any whitespace (leading, trailing, or internal, incl. Unicode spaces,
+/// VT/FF/NEL), control characters (incl. `\0`, `\r`, `\n`), and Unicode Bidi format controls while
+/// permitting normal names such as `DP-1`, `HDMI-A-1`, `eDP-1`, `winit-1`, or `headless-0`.
 pub(super) fn is_safe_output_name(name: &str) -> bool {
     !name.is_empty()
-        && name == name.trim()
         && !name
             .chars()
-            .any(|c| c.is_control() || is_bidi_or_invisible_format(c))
+            .any(|c| c.is_whitespace() || c.is_control() || is_bidi_or_invisible_format(c))
 }
 
 /// Validates a wallpaper filesystem path before sending it to `niridesk-wallpaperd`.

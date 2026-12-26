@@ -2,7 +2,7 @@
 //! playlist/alignment state contracts, and preview-image fallback behavior.
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use niridesk_design::{UiLocale as DesignLocale, contains_cjk, validate_single_language_copy};
 use niridesk_ipc::UiLocale;
@@ -252,10 +252,9 @@ fn effective_preview_image_fallback_for_nonexistent_virtual_paths() {
         "/virtual/nonexistent/img2.png",
         Some("/virtual/nonexistent/img2_thumb.jpg"),
     );
-    assert_eq!(
-        image_with_preview.effective_preview_image(),
-        Some(Path::new("/virtual/nonexistent/img2_thumb.jpg"))
-    );
+    // Non-existent preview paths must not be returned by `effective_preview_image()` so callers
+    // cleanly fall through to `sel.fallback` or `None`.
+    assert_eq!(image_with_preview.effective_preview_image(), None);
 
     for kind in [WallpaperKind::Video, WallpaperKind::Scene, WallpaperKind::Web] {
         let no_prev = make_wallpaper_item("k0", "K0", kind, "/virtual/nonexistent/m", None);
@@ -268,10 +267,7 @@ fn effective_preview_image_fallback_for_nonexistent_virtual_paths() {
             "/virtual/nonexistent/m",
             Some("/virtual/nonexistent/preview.jpg"),
         );
-        assert_eq!(
-            with_prev.effective_preview_image(),
-            Some(Path::new("/virtual/nonexistent/preview.jpg"))
-        );
+        assert_eq!(with_prev.effective_preview_image(), None);
     }
 }
 

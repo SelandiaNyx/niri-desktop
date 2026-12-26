@@ -4,19 +4,39 @@
 //!   corner placement, sanitized dynamic `pci_dev=`, and preserved custom user overrides.
 //! - **Explicitly does NOT own**: config parsing (`parse.rs`), GPU discovery
 //!   (`niridesk_sys::hardware`), or filesystem writes (`io.rs`).
-//! - **Safety invariant**: `pci_dev` is filtered to ASCII hex digits plus `:` / `.` so untrusted
-//!   or malformed strings can never inject extra directives or newlines into `MangoHud.conf`.
+//! - **Safety invariant**: `pci_dev` must match a real PCI DBDF (`DDDD:BB:DD.F` with 4..=8 hex
+//!   domain digits, or short `BB:DD.F`) and 3-bit function `0..=7`, preventing directive/newline
+//!   injection and rejecting malformed punctuation-only strings in `MangoHud.conf`.
 
 use super::parse::extract_preserved_mangohud_overrides;
 use super::types::{MangoHudPosition, MangoHudPreset};
 
-/// Validate a PCI BDF string strictly (hex digits, `:`, `.`, length `<= 32`) to prevent injection.
+/// Return `true` when `s` matches a real PCI BDF in full (`DDDD:BB:DD.F`, domain 4..=8 hex digits)
+/// or short (`BB:DD.F`) form with ASCII hex digits and PCI function `0..=7`.
+fn is_valid_pci_bdf(s: &str) -> bool {
+    if crate::hardware::parse_pci_bdf(s).is_some() {
+        return true;
+    }
+    // Short form without PCI domain: `BB:DD.F` (e.g. `03:00.0`).
+    let Some((bus, dev_fn)) = s.split_once(':') else {
+        return false;
+    };
+    let Some((dev, func)) = dev_fn.split_once('.') else {
+        return false;
+    };
+    bus.len() == 2
+        && bus.bytes().all(|b| b.is_ascii_hexdigit())
+        && dev.len() == 2
+        && dev.bytes().all(|b| b.is_ascii_hexdigit())
+        && func.len() == 1
+        && matches!(func.as_bytes()[0], b'0'..=b'7')
+}
+
+/// Validate a PCI BDF string strictly (`DDDD:BB:DD.F` or `BB:DD.F`, len `7..=16`) to prevent
+/// injection and reject malformed or punctuation-only values.
 pub(super) fn sanitize_pci_dev(raw: Option<&str>) -> Option<&str> {
-    raw.map(str::trim).filter(|s| {
-        !s.is_empty()
-            && s.len() <= 32
-            && s.chars().all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.'))
-    })
+    raw.map(str::trim)
+        .filter(|s| (7..=16).contains(&s.len()) && is_valid_pci_bdf(s))
 }
 
 /// Render a clean, valid MangoHud 0.8+ configuration string for `preset` and `position`,

@@ -16,7 +16,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::super::has_control_or_bidi;
 use super::io::{apply_mangohud_preset_at, probe_mangohud_status_at};
-use super::parse::{extract_preserved_mangohud_overrides, parse_mangohud_config};
+use super::parse::{
+    MAX_MANGOHUD_OVERRIDES, extract_preserved_mangohud_overrides, parse_mangohud_config,
+};
 use super::render::{render_mangohud_config, sanitize_pci_dev};
 use super::types::{MangoHudPosition, MangoHudPreset, MangoHudStatus};
 
@@ -106,6 +108,7 @@ fn const_invariants_defaults_and_control_bidi_predicate() {
     const { assert!(MangoHudPreset::ALL.len() == 4) };
     const { assert!(MangoHudPosition::ALL.len() == 4) };
     const { assert!(ALL_PRESERVED_OVERRIDE_KEYS.len() == 23) };
+    const { assert!(MAX_MANGOHUD_OVERRIDES == ALL_PRESERVED_OVERRIDE_KEYS.len()) };
     const { assert!(std::mem::size_of::<MangoHudPreset>() > 0) };
     const { assert!(std::mem::size_of::<MangoHudPosition>() > 0) };
     const { assert!(std::mem::size_of::<MangoHudStatus>() > 0) };
@@ -203,26 +206,56 @@ fn sanitize_pci_dev_filters_length_bidi_controls_and_injection() {
     let exact_32 = "0".repeat(32);
     let too_long_33 = "0".repeat(33);
 
+    // Valid full DBDF (`DDDD:BB:DD.F` / 8-digit domain) and short (`BB:DD.F`) forms.
     assert_eq!(sanitize_pci_dev(Some("0000:00:02.0")), Some("0000:00:02.0"));
     assert_eq!(sanitize_pci_dev(Some(" 0000:03:00.0 ")), Some("0000:03:00.0"));
     assert_eq!(
         sanitize_pci_dev(Some("\u{00A0}abcd:EF:12.3\u{3000}")),
         Some("abcd:EF:12.3")
     );
-    assert_eq!(sanitize_pci_dev(Some(&exact_32)), Some(exact_32.as_str()));
-    assert_eq!(sanitize_pci_dev(Some(&too_long_33)), None);
-    assert_eq!(sanitize_pci_dev(None), None);
-    assert_eq!(sanitize_pci_dev(Some("")), None);
-    assert_eq!(sanitize_pci_dev(Some("   \t\r\n\u{00A0}\u{3000}")), None);
-    assert_eq!(sanitize_pci_dev(Some("0000:01:00.0\nfps_limit=1")), None);
-    assert_eq!(sanitize_pci_dev(Some("0000:01:00.0;id")), None);
-    assert_eq!(sanitize_pci_dev(Some("pci_dev=0000:01:00.0")), None);
-    assert_eq!(sanitize_pci_dev(Some("0000:0g:00.0")), None);
-    assert_eq!(sanitize_pci_dev(Some("../0000:01:00.0")), None);
+    assert_eq!(
+        sanitize_pci_dev(Some("00000000:03:00.7")),
+        Some("00000000:03:00.7")
+    );
+    assert_eq!(sanitize_pci_dev(Some("03:00.0")), Some("03:00.0"));
+    assert_eq!(sanitize_pci_dev(Some(" 0a:1F.7 ")), Some("0a:1F.7"));
 
-    // Current behavior: `sanitize_pci_dev` checks allowed characters only, not BDF grammar.
-    assert_eq!(sanitize_pci_dev(Some(":::")), Some(":::"));
-    assert_eq!(sanitize_pci_dev(Some("...")), Some("..."));
+    // Reject non-BDF hex runs, oversized strings, empty/whitespace, and injection payloads.
+    for rejected in [
+        exact_32.as_str(),
+        too_long_33.as_str(),
+        "",
+        "   \t\r\n\u{00A0}\u{3000}",
+        "0000:01:00.0\nfps_limit=1",
+        "0000:01:00.0;id",
+        "pci_dev=0000:01:00.0",
+        "0000:0g:00.0",
+        "../0000:01:00.0",
+        // Punctuation-only and malformed BDF grammar cases.
+        ":::",
+        "...",
+        "..",
+        "a:b:c",
+        "0000:03:00",
+        "03:00",
+        "0000:03:00.8",
+        "03:00.8",
+        "03:00.f",
+        "0000:03:00.0.1",
+        "0000:03:00.0:1",
+        "000:03:00.0",
+        "000000000:03:00.0",
+        "3:00.0",
+        "03:0.0",
+        "00:00:00.0",
+    ] {
+        assert_eq!(
+            sanitize_pci_dev(Some(rejected)),
+            None,
+            "expected reject for {rejected:?}"
+        );
+    }
+    assert_eq!(sanitize_pci_dev(None), None);
 
     for ch in ALL_17_BIDI_CHARS {
         let embedded = format!("0000:01{ch}:00.0");
@@ -380,7 +413,7 @@ fn extract_preserved_overrides_enforces_allowlist_ranges_length_and_bidi() {
     all_keys_buf.push_str("gpu_stats=0\ncpu_stats=0\nbackground_alpha=0\nposition=bottom-right\n");
     all_keys_buf.push_str("pci_dev=0000:01:00.0\nunknown_directive=1\nFPS_LIMIT=30\n");
     let all_kept = extract_preserved_mangohud_overrides(&all_keys_buf);
-    assert_eq!(all_kept.len(), ALL_PRESERVED_OVERRIDE_KEYS.len());
+    assert_eq!(all_kept.len(), MAX_MANGOHUD_OVERRIDES);
     assert!(all_kept.iter().any(|l| l == "fps_limit=60,120"));
     assert!(!all_kept.iter().any(|l| l.starts_with("FPS_LIMIT=")));
     assert!(!all_kept.iter().any(|l| l.starts_with("gpu_stats=")));

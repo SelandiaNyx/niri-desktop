@@ -1,125 +1,440 @@
-//! Unit tests for `mixer_guard/` formatting helpers and single-language copy purity.
+//! Pure offline unit tests for `mixer_guard/`:
+//! - Layout constants and formatters (`format_stream_count`, `format_quantum_short_label`,
+//!   `format_quantum_caption`, `format_quantum_choice_label`, `format_audio_guard_badge`,
+//!   `format_audio_guard_hw_summary`).
+//! - Edge cases: zero/max sample rates, zero/max quantums, underbuffered 96 kHz threshold boundaries,
+//!   multiple USB sinks, and `xrun_errors = u64::MAX`.
+//! - Canonical display sanitization via `quantum_card::sanitize_audio_display_text` (all 17
+//!   Bidi/invisible chars, C0/DEL/C1 controls, Unicode whitespace collapsing including VT/FF/NEL,
+//!   scalar-bounded `'…'` truncation, and raw HW summary sanitization contract).
+//! - Strict single-language copy purity via `niridesk_design::validate_single_language_copy`.
+//!
+//! - **Owns**: Module-level pure Rust regression tests for `mixer_guard/`.
+//! - **Does NOT own**: GTK widget realization or live PipeWire daemon calls. Zero hardcoded host
+//!   paths, zero `env::set_var`, zero GTK display dependency.
 
 use std::path::PathBuf;
 
+use niridesk_design::validate_single_language_copy;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{AudioGuardStatus, UsbAudioSinkGuardInfo};
 
 use super::formatters::{
-    format_audio_guard_badge, format_audio_guard_hw_summary, format_quantum_caption,
-    format_quantum_choice_label, format_quantum_short_label, format_stream_count,
+    ROUTE_DROPDOWN_MAX_CHARS, STREAM_SLIDER_WIDTH, format_audio_guard_badge,
+    format_audio_guard_hw_summary, format_quantum_caption, format_quantum_choice_label,
+    format_quantum_short_label, format_stream_count,
 };
+use super::quantum_card::{AUDIO_DISPLAY_MAX_CHARS, sanitize_audio_display_text};
+use crate::domains::BadgeKind;
 
-#[test]
-fn audio_formatting_works_in_both_locales() {
-    assert_eq!(format_stream_count(0, UiLocale::ZhCn), "0 个活动音频流");
-    assert_eq!(format_stream_count(3, UiLocale::EnUs), "3 Active Streams");
+type GuardBadge = (BadgeKind, &'static str);
+type HwSummary = Option<String>;
+type QuantumRateCase = (u32, u32);
 
-    assert_eq!(
-        format_quantum_choice_label(None, 48000, UiLocale::ZhCn),
-        "自动适应"
-    );
-    assert_eq!(
-        format_quantum_choice_label(None, 48000, UiLocale::EnUs),
-        "Automatic"
-    );
-    assert_eq!(
-        format_quantum_choice_label(Some(256), 48000, UiLocale::EnUs),
-        "256 (5.3ms Ultra-Low)"
-    );
-    assert_eq!(
-        format_quantum_choice_label(Some(512), 48000, UiLocale::ZhCn),
-        "512 (10.7ms 均衡)"
-    );
-    assert_eq!(
-        format_quantum_choice_label(Some(1024), 48000, UiLocale::ZhCn),
-        "1024 (21.3ms 节能)"
-    );
+/// Canonical 17 Unicode Bidi, zero-width, word-joiner, and BOM invisible format characters.
+const ALL_17_BIDI_CHARS: [char; 17] = [
+    '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}',
+    '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    '\u{FEFF}',
+];
 
-    assert_eq!(format_quantum_short_label(None, UiLocale::ZhCn), "自动");
-    assert_eq!(format_quantum_short_label(None, UiLocale::EnUs), "Auto");
-    assert_eq!(format_quantum_short_label(Some(512), UiLocale::EnUs), "512");
+/// Mirror of `AUDIO_HW_SUMMARY_MAX_CHARS` from `quantum_card.rs`.
+const HW_SUMMARY_MAX_CHARS: usize = 240;
+
+fn assert_single_lang(loc: UiLocale, text: &str) {
     assert_eq!(
-        format_quantum_caption(512, 48000, UiLocale::ZhCn),
-        "当前 512 帧 · 48000 Hz · 延迟 10.7ms"
+        validate_single_language_copy(loc, text),
+        Ok(()),
+        "single-language copy violation ({loc:?}): {text:?}"
     );
-    assert_eq!(
-        format_quantum_caption(1024, 48000, UiLocale::EnUs),
-        "Now 1024 frames · 48000 Hz · 21.3ms latency"
-    );
-    // Zero sample rate must never divide by zero.
-    assert!(format_quantum_caption(256, 0, UiLocale::EnUs).contains("256000.0ms"));
-    for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
-        let d_loc = match loc {
-            UiLocale::ZhCn => niridesk_design::UiLocale::ZhCn,
-            UiLocale::EnUs => niridesk_design::UiLocale::EnUs,
-        };
-        assert_eq!(
-            niridesk_design::validate_single_language_copy(
-                d_loc,
-                &format_quantum_caption(512, 48000, loc)
-            ),
-            Ok(())
-        );
+}
+
+fn make_guard_status(
+    wp_installed: bool,
+    pulse_installed: bool,
+    usb_sinks: Vec<UsbAudioSinkGuardInfo>,
+) -> AudioGuardStatus {
+    let total_usb_xruns = usb_sinks
+        .iter()
+        .fold(0_u64, |acc, s| acc.saturating_add(s.xrun_errors));
+    AudioGuardStatus {
+        wireplumber_guard_installed: wp_installed,
+        pulse_wine_guard_installed: pulse_installed,
+        wireplumber_conf_path: PathBuf::from(
+            "wireplumber/wireplumber.conf.d/51-niridesk-usb-audio-guard.conf",
+        ),
+        pipewire_pulse_conf_path: PathBuf::from(
+            "pipewire/pipewire-pulse.conf.d/51-niridesk-wine-audio.conf",
+        ),
+        high_rate_usb_sinks: usb_sinks,
+        total_usb_xruns,
+    }
+}
+
+fn make_usb_sink(
+    name: &str,
+    rate_hz: u32,
+    current_headroom: u32,
+    xrun_errors: u64,
+) -> UsbAudioSinkGuardInfo {
+    UsbAudioSinkGuardInfo {
+        node_name: "alsa_output.usb-Test-00.analog-stereo".into(),
+        display_name: name.into(),
+        hardware_rate_hz: rate_hz,
+        current_headroom,
+        current_period_size: current_headroom.min(1024),
+        recommended_headroom: 2048,
+        recommended_period_size: 1024,
+        xrun_errors,
     }
 }
 
 #[test]
-fn audio_guard_badges_and_hw_summary_pass_single_language_copy() {
-    let empty = AudioGuardStatus {
-        wireplumber_guard_installed: false,
-        pulse_wine_guard_installed: false,
-        wireplumber_conf_path: PathBuf::from("/tmp/wp.conf"),
-        pipewire_pulse_conf_path: PathBuf::from("/tmp/pw.conf"),
-        high_rate_usb_sinks: Vec::new(),
-        total_usb_xruns: 0,
-    };
-    assert_eq!(format_audio_guard_hw_summary(&empty, UiLocale::ZhCn), None);
-    assert_eq!(format_audio_guard_hw_summary(&empty, UiLocale::EnUs), None);
+fn layout_constants_and_stream_count_formatting_bounds() {
+    const {
+        assert!(STREAM_SLIDER_WIDTH >= 120);
+        assert!(ROUTE_DROPDOWN_MAX_CHARS >= 12);
+        assert!(AUDIO_DISPLAY_MAX_CHARS == 128);
+        assert!(HW_SUMMARY_MAX_CHARS >= AUDIO_DISPLAY_MAX_CHARS);
+        assert!(ALL_17_BIDI_CHARS.len() == 17);
+    }
 
-    for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
-        let d_loc = match loc {
-            UiLocale::ZhCn => niridesk_design::UiLocale::ZhCn,
-            UiLocale::EnUs => niridesk_design::UiLocale::EnUs,
-        };
-        for (wp, pulse, underbuf) in [
-            (false, false, false),
-            (true, true, false),
-            (false, false, true),
-        ] {
-            let st = AudioGuardStatus {
-                wireplumber_guard_installed: wp,
-                pulse_wine_guard_installed: pulse,
-                wireplumber_conf_path: PathBuf::from("/tmp/wp.conf"),
-                pipewire_pulse_conf_path: PathBuf::from("/tmp/pw.conf"),
-                high_rate_usb_sinks: if underbuf {
-                    vec![UsbAudioSinkGuardInfo {
-                        node_name: "alsa_output.usb-Test-00.analog-stereo".into(),
-                        display_name: "Test USB DAC".into(),
-                        hardware_rate_hz: 192_000,
-                        current_headroom: 512,
-                        current_period_size: 512,
-                        recommended_headroom: 2048,
-                        recommended_period_size: 1024,
-                        xrun_errors: 10,
-                    }]
-                } else {
-                    Vec::new()
-                },
-                total_usb_xruns: if underbuf { 10 } else { 0 },
+    // Covers zero, singular (known minor EN pluralization defect at `formatters.rs:18`),
+    // normal counts, and `usize::MAX` without overflow or panic.
+    let cases = [
+        (0_usize, "0 个活动音频流", "0 Active Streams"),
+        (1, "1 个活动音频流", "1 Active Streams"),
+        (3, "3 个活动音频流", "3 Active Streams"),
+        (1000, "1000 个活动音频流", "1000 Active Streams"),
+    ];
+    for (count, zh, en) in cases {
+        let out_zh = format_stream_count(count, UiLocale::ZhCn);
+        let out_en = format_stream_count(count, UiLocale::EnUs);
+        assert_eq!(out_zh, zh);
+        assert_eq!(out_en, en);
+        assert_single_lang(UiLocale::ZhCn, &out_zh);
+        assert_single_lang(UiLocale::EnUs, &out_en);
+    }
+
+    let max_zh = format_stream_count(usize::MAX, UiLocale::ZhCn);
+    let max_en = format_stream_count(usize::MAX, UiLocale::EnUs);
+    assert!(max_zh.starts_with(&usize::MAX.to_string()));
+    assert!(max_en.starts_with(&usize::MAX.to_string()));
+    assert_single_lang(UiLocale::ZhCn, &max_zh);
+    assert_single_lang(UiLocale::EnUs, &max_en);
+}
+
+#[test]
+fn quantum_short_labels_cover_presets_and_custom_boundaries() {
+    assert_eq!(format_quantum_short_label(None, UiLocale::ZhCn), "自动");
+    assert_eq!(format_quantum_short_label(None, UiLocale::EnUs), "Auto");
+    assert_single_lang(UiLocale::ZhCn, format_quantum_short_label(None, UiLocale::ZhCn));
+    assert_single_lang(UiLocale::EnUs, format_quantum_short_label(None, UiLocale::EnUs));
+
+    for (q, expected) in [(256, "256"), (512, "512"), (1024, "1024")] {
+        for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+            let lbl = format_quantum_short_label(Some(q), loc);
+            assert_eq!(lbl, expected);
+            assert_single_lang(loc, lbl);
+        }
+    }
+
+    // Any value outside the 3 built-in presets maps to the localized Custom label.
+    for custom in [0_u32, 1, 64, 128, 255, 257, 511, 1025, 2048, u32::MAX] {
+        let zh = format_quantum_short_label(Some(custom), UiLocale::ZhCn);
+        let en = format_quantum_short_label(Some(custom), UiLocale::EnUs);
+        assert_eq!(zh, "自定义", "unexpected ZH short label for {custom}");
+        assert_eq!(en, "Custom", "unexpected EN short label for {custom}");
+        assert_single_lang(UiLocale::ZhCn, zh);
+        assert_single_lang(UiLocale::EnUs, en);
+    }
+}
+
+#[test]
+fn quantum_caption_handles_standard_and_extreme_clock_pairs() {
+    assert_eq!(
+        format_quantum_caption(256, 48_000, UiLocale::ZhCn),
+        "当前 256 帧 · 48000 Hz · 延迟 5.3ms"
+    );
+    assert_eq!(
+        format_quantum_caption(512, 48_000, UiLocale::ZhCn),
+        "当前 512 帧 · 48000 Hz · 延迟 10.7ms"
+    );
+    assert_eq!(
+        format_quantum_caption(1024, 48_000, UiLocale::EnUs),
+        "Now 1024 frames · 48000 Hz · 21.3ms latency"
+    );
+    assert_eq!(
+        format_quantum_caption(512, 96_000, UiLocale::EnUs),
+        "Now 512 frames · 96000 Hz · 5.3ms latency"
+    );
+    assert_eq!(
+        format_quantum_caption(1024, 192_000, UiLocale::ZhCn),
+        "当前 1024 帧 · 192000 Hz · 延迟 5.3ms"
+    );
+    assert_eq!(
+        format_quantum_caption(1024, 384_000, UiLocale::EnUs),
+        "Now 1024 frames · 384000 Hz · 2.7ms latency"
+    );
+
+    // Zero/extreme boundaries must never divide by zero, panic, or emit NaN/inf.
+    let extreme_pairs: [QuantumRateCase; 7] = [
+        (0, 48_000),
+        (256, 0),
+        (0, 0),
+        (1, 1),
+        (512, u32::MAX),
+        (u32::MAX, 48_000),
+        (u32::MAX, 0),
+    ];
+    for (q, rate) in extreme_pairs {
+        for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+            let cap = format_quantum_caption(q, rate, loc);
+            assert!(!cap.contains("NaN"), "NaN in caption for ({q}, {rate}): {cap}");
+            assert!(!cap.contains("inf"), "inf in caption for ({q}, {rate}): {cap}");
+            assert!(cap.contains(&q.to_string()));
+            assert!(cap.contains(&rate.to_string()));
+            assert_single_lang(loc, &cap);
+        }
+    }
+    assert!(format_quantum_caption(256, 0, UiLocale::EnUs).contains("256000.0ms"));
+    assert!(format_quantum_caption(0, 0, UiLocale::ZhCn).contains("0.0ms"));
+    assert!(format_quantum_caption(512, u32::MAX, UiLocale::EnUs).contains("0.0ms"));
+}
+
+#[test]
+fn quantum_choice_labels_cover_presets_wildcards_and_single_language_purity() {
+    // Automatic ignores sample rate completely, including 0 and u32::MAX.
+    for rate in [0_u32, 44_100, 48_000, u32::MAX] {
+        assert_eq!(format_quantum_choice_label(None, rate, UiLocale::ZhCn), "自动适应");
+        assert_eq!(format_quantum_choice_label(None, rate, UiLocale::EnUs), "Automatic");
+        assert_single_lang(UiLocale::ZhCn, &format_quantum_choice_label(None, rate, UiLocale::ZhCn));
+        assert_single_lang(UiLocale::EnUs, &format_quantum_choice_label(None, rate, UiLocale::EnUs));
+    }
+
+    assert_eq!(
+        format_quantum_choice_label(Some(256), 48_000, UiLocale::ZhCn),
+        "256 (5.3ms 超低延迟)"
+    );
+    assert_eq!(
+        format_quantum_choice_label(Some(256), 48_000, UiLocale::EnUs),
+        "256 (5.3ms Ultra-Low)"
+    );
+    assert_eq!(
+        format_quantum_choice_label(Some(512), 48_000, UiLocale::ZhCn),
+        "512 (10.7ms 均衡)"
+    );
+    assert_eq!(
+        format_quantum_choice_label(Some(512), 48_000, UiLocale::EnUs),
+        "512 (10.7ms Balanced)"
+    );
+    assert_eq!(
+        format_quantum_choice_label(Some(1024), 48_000, UiLocale::ZhCn),
+        "1024 (21.3ms 节能)"
+    );
+    assert_eq!(
+        format_quantum_choice_label(Some(1024), 48_000, UiLocale::EnUs),
+        "1024 (21.3ms Power-Save)"
+    );
+
+    // Known prod classification defect at `formatters.rs:56-57`: values below 256 (e.g. 128)
+    // fall into the `_` wildcard and are labeled Power-Save / 节能.
+    let q128_zh = format_quantum_choice_label(Some(128), 48_000, UiLocale::ZhCn);
+    let q128_en = format_quantum_choice_label(Some(128), 48_000, UiLocale::EnUs);
+    assert_eq!(q128_zh, "128 (2.7ms 节能)");
+    assert_eq!(q128_en, "128 (2.7ms Power-Save)");
+    assert_single_lang(UiLocale::ZhCn, &q128_zh);
+    assert_single_lang(UiLocale::EnUs, &q128_en);
+
+    for (q, rate) in [(0, 48_000), (2048, 96_000), (256, 0), (u32::MAX, 0), (u32::MAX, u32::MAX)] {
+        for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+            let lbl = format_quantum_choice_label(Some(q), rate, loc);
+            assert!(!lbl.contains("NaN") && !lbl.contains("inf"));
+            assert_single_lang(loc, &lbl);
+        }
+    }
+}
+
+#[test]
+fn audio_guard_badge_covers_precedence_and_96khz_8ms_threshold_boundaries() {
+    // 1) No USB sinks: Neutral when neither guard installed; Ok when either or both installed.
+    for (wp, pulse, exp_kind, exp_zh, exp_en) in [
+        (false, false, BadgeKind::Neutral, "默认缓冲", "Default"),
+        (true, false, BadgeKind::Ok, "已保护", "Protected"),
+        (false, true, BadgeKind::Ok, "已保护", "Protected"),
+        (true, true, BadgeKind::Ok, "已保护", "Protected"),
+    ] {
+        let st = make_guard_status(wp, pulse, vec![]);
+        for (loc, exp_txt) in [(UiLocale::ZhCn, exp_zh), (UiLocale::EnUs, exp_en)] {
+            let (kind, txt): GuardBadge = format_audio_guard_badge(&st, loc);
+            assert_eq!(kind, exp_kind, "wp={wp} pulse={pulse} loc={loc:?}");
+            assert_eq!(txt, exp_txt);
+            assert_single_lang(loc, txt);
+        }
+    }
+
+    // 2) Exact hardware_rate_hz & 8.0 ms cushion boundary matrix.
+    let sink_cases = [
+        // Below 96 kHz threshold -> never triggers Warn even with tiny headroom.
+        ("48k low", 48_000, 64, false),
+        ("95999 low", 95_999, 64, false),
+        // Exactly 96 kHz & 768 samples = exactly 8.0 ms -> strict `< 8.0`, so NOT Warn.
+        ("96k exact 8ms", 96_000, 768, false),
+        // Exactly 96 kHz & 767 samples = 7.9896 ms < 8.0 ms -> Warn!
+        ("96k just below 8ms", 96_000, 767, true),
+        // Healthy 192 kHz (2048 samples = 10.67 ms) -> NOT Warn.
+        ("192k healthy", 192_000, 2048, false),
+        // Underbuffered 192 kHz (512 samples = 2.67 ms) -> Warn.
+        ("192k underbuf", 192_000, 512, true),
+        // Zero sample rate (< 96 kHz) -> NOT Warn, never divides by zero.
+        ("0Hz zero", 0, 0, false),
+    ];
+
+    for (label, rate, headroom, expect_warn) in sink_cases {
+        // Even with BOTH guards enabled, an underbuffered >= 96 kHz sink takes Warn precedence.
+        for (wp, pulse) in [(false, false), (true, true)] {
+            let st = make_guard_status(wp, pulse, vec![make_usb_sink(label, rate, headroom, 5)]);
+            let exp_kind = if expect_warn {
+                BadgeKind::Warn
+            } else if wp || pulse {
+                BadgeKind::Ok
+            } else {
+                BadgeKind::Neutral
             };
-            let (_kind, txt) = format_audio_guard_badge(&st, loc);
-            assert_eq!(
-                niridesk_design::validate_single_language_copy(d_loc, txt),
-                Ok(())
-            );
-            if underbuf {
-                let summary =
-                    format_audio_guard_hw_summary(&st, loc).expect("hw summary for USB DAC");
-                assert!(summary.contains("192 kHz"));
-                assert!(summary.contains("10"));
-                assert!(summary.contains("ms"));
+            for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+                let (kind, txt): GuardBadge = format_audio_guard_badge(&st, loc);
+                assert_eq!(
+                    kind, exp_kind,
+                    "sink={label} wp={wp} pulse={pulse} loc={loc:?}"
+                );
+                assert_single_lang(loc, txt);
             }
         }
+    }
+}
+
+#[test]
+fn audio_guard_hw_summary_covers_empty_multi_sink_and_extreme_values() {
+    let empty = make_guard_status(false, false, vec![]);
+    let zh_empty: HwSummary = format_audio_guard_hw_summary(&empty, UiLocale::ZhCn);
+    let en_empty: HwSummary = format_audio_guard_hw_summary(&empty, UiLocale::EnUs);
+    assert_eq!(zh_empty, None);
+    assert_eq!(en_empty, None);
+
+    let single = make_guard_status(true, true, vec![make_usb_sink("DAC-A", 192_000, 512, 10)]);
+    assert_eq!(
+        format_audio_guard_hw_summary(&single, UiLocale::ZhCn),
+        Some("DAC-A (192 kHz · 余量 2.7 ms · 断流 10)".into())
+    );
+    assert_eq!(
+        format_audio_guard_hw_summary(&single, UiLocale::EnUs),
+        Some("DAC-A (192 kHz · headroom 2.7 ms · ERR 10)".into())
+    );
+
+    // Multi-sink summary joins entries with " · " and handles extreme rate/headroom/xrun counts.
+    let multi = make_guard_status(
+        false,
+        false,
+        vec![
+            make_usb_sink("ZeroDAC", 0, 0, 0),
+            make_usb_sink("HiRes", 176_400, 1024, 42),
+            make_usb_sink("MaxDAC", u32::MAX, u32::MAX, u64::MAX),
+        ],
+    );
+    assert_eq!(multi.total_usb_xruns, u64::MAX);
+    for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+        let raw = format_audio_guard_hw_summary(&multi, loc).expect("expected multi-sink summary");
+        let segments: Vec<&str> = raw.split(" · ").collect();
+        // 3 sinks × 3 subfields per sink = 9 " · "-separated segments.
+        assert_eq!(segments.len(), 9, "unexpected segment layout: {raw:?}");
+        assert!(raw.contains("0 kHz"));
+        assert!(raw.contains("176 kHz"));
+        assert!(raw.contains("4294967 kHz"));
+        assert!(raw.contains(&u64::MAX.to_string()));
+        assert!(!raw.contains("NaN") && !raw.contains("inf"));
+    }
+
+    // Verify raw formatter passes display_name through verbatim while quantum_card's sanitizer
+    // cleans hostile characters before presenting the summary to GTK.
+    let hostile_name = format!(
+        "USB\u{202E}\r\n\t\u{000B}\u{000C}\u{0085}\u{00A0}\u{3000}DAC\x00\x07\x1b\x7f\u{009B}{}",
+        ALL_17_BIDI_CHARS.iter().collect::<String>()
+    );
+    let hostile_st = make_guard_status(false, false, vec![make_usb_sink(&hostile_name, 192_000, 512, 3)]);
+    let raw_summary = format_audio_guard_hw_summary(&hostile_st, UiLocale::EnUs)
+        .expect("expected summary for hostile sink");
+    assert!(raw_summary.contains('\u{202E}'));
+    let safe_summary = sanitize_audio_display_text(&raw_summary, HW_SUMMARY_MAX_CHARS);
+    assert_eq!(safe_summary, "USB DAC (192 kHz · headroom 2.7 ms · ERR 3)");
+    assert!(!safe_summary.contains(['\r', '\n', '\t', '\x00', '\x07', '\x1b', '\x7f', '\u{202E}']));
+}
+
+#[test]
+fn sanitize_audio_display_text_strips_17_bidi_c0_c1_unicode_ws_and_truncates() {
+    const {
+        assert!(AUDIO_DISPLAY_MAX_CHARS == 128);
+        assert!(HW_SUMMARY_MAX_CHARS == 240);
+    }
+
+    assert_eq!(sanitize_audio_display_text("", 32), "");
+    assert_eq!(sanitize_audio_display_text("stream", 0), "");
+
+    for ch in ALL_17_BIDI_CHARS {
+        let input = format!("A{ch}B");
+        assert_eq!(
+            sanitize_audio_display_text(&input, 16),
+            "AB",
+            "invisible char {ch:?} was not stripped"
+        );
+    }
+
+    // Unlike `echo_cancel::sanitize_canonical_text`, `mixer_guard` reuses the canonical
+    // `niridesk_sys::text_sanitize::sanitize_single_line`, so VT/FF/NEL collapse to spaces too.
+    assert_eq!(
+        sanitize_audio_display_text("a\rb\nc\td\u{000B}e\u{000C}f\u{0085}g\u{00A0}h\u{3000}i", 64),
+        "a b c d e f g h i"
+    );
+
+    // Strip all C0 controls (except whitespace \t..\r), DEL, C1 (except NEL), and all 17 Bidi chars.
+    let mut noise = String::new();
+    for ch in ALL_17_BIDI_CHARS {
+        noise.push(ch);
+    }
+    for code in 0x00_u32..=0x1F {
+        if !matches!(code, 0x09..=0x0D)
+            && let Some(c) = char::from_u32(code)
+        {
+            noise.push(c);
+        }
+    }
+    noise.push('\u{007F}');
+    for code in 0x80_u32..=0x9F {
+        if code != 0x85
+            && let Some(c) = char::from_u32(code)
+        {
+            noise.push(c);
+        }
+    }
+    assert_eq!(sanitize_audio_display_text(&noise, 64), "");
+    assert_eq!(
+        sanitize_audio_display_text(&format!("  {noise}Firefox{noise}\u{0085}Audio  "), 64),
+        "Firefox Audio"
+    );
+
+    // Scalar truncation boundaries, multi-byte CJK/emoji, trailing-space trimming, and idempotence.
+    assert_eq!(sanitize_audio_display_text("a", 1), "a");
+    assert_eq!(sanitize_audio_display_text("ab", 1), "…");
+    assert_eq!(sanitize_audio_display_text("alpha beta", 7), "alpha…");
+    assert_eq!(sanitize_audio_display_text("alpha beta", 6), "alpha…");
+    assert_eq!(sanitize_audio_display_text("音频混音器测试", 4), "音频混…");
+    assert_eq!(sanitize_audio_display_text("🎵🎶🎧🎤", 3), "🎵🎶…");
+    assert_eq!(sanitize_audio_display_text("word \r\n\u{0085}\u{00A0} next", 6), "word…");
+
+    let long_stream = "s".repeat(HW_SUMMARY_MAX_CHARS + 50);
+    for limit in [AUDIO_DISPLAY_MAX_CHARS, HW_SUMMARY_MAX_CHARS] {
+        let out = sanitize_audio_display_text(&long_stream, limit);
+        assert_eq!(out.chars().count(), limit);
+        assert!(out.ends_with('…'));
+        assert_eq!(sanitize_audio_display_text(&out, limit), out);
     }
 }

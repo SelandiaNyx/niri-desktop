@@ -327,6 +327,11 @@ pub(super) fn load_icon_theme_as_rgba8(
     if !is_safe_icon_lookup_name(icon_name) {
         return None;
     }
+    // Gate on `is_initialized_main_thread()` so concurrent test threads or background callers
+    // never touch GTK `Display`/`IconTheme` off the GTK main thread (which panics).
+    if !gtk4::is_initialized_main_thread() {
+        return None;
+    }
     let dim = clamp_square_icon_dim(target_px);
     let display = gdk4::Display::default()?;
     let theme = gtk4::IconTheme::for_display(&display);

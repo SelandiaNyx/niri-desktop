@@ -30,23 +30,53 @@ pub(super) fn estimate_text_span_px(text: &str, ascii_px: i32, wide_px: i32) -> 
         })
 }
 
-/// Strip control and Unicode invisible/BOM/Bidi formatting chars, trim, and truncate to `max_chars` with `…`.
+/// Collapse whitespace (including CR/LF/TAB/VT/FF/NEL) to single ASCII spaces before stripping
+/// remaining control and Unicode invisible/BOM/Bidi formatting chars, trim, and cap strictly to
+/// `<= max_chars` Unicode scalars (returning `None` for `max_chars == 0` or empty text, reserving
+/// 1 scalar for `'…'` when truncating for `max_chars >= 1`).
 pub(super) fn truncate_media_title(raw: &str, max_chars: usize) -> Option<String> {
-    let clean: String = raw
-        .chars()
-        .filter(|&c| !c.is_control() && !is_bidi_or_invisible_format(c))
-        .collect();
-    let trimmed = clean.trim();
-    if trimmed.is_empty() {
+    if max_chars == 0 {
         return None;
     }
-    let mut chars = trimmed.chars();
-    let head: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        Some(format!("{head}…"))
-    } else {
-        Some(head)
+    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
+    let (mut out_len, mut pending_space, mut truncated) = (0_usize, false, false);
+    for c in raw.chars() {
+        // Collapse whitespace BEFORE is_control() so CR/LF/TAB/VT/FF/NEL separate tokens cleanly.
+        if c.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if c.is_control() || is_bidi_or_invisible_format(c) {
+            continue;
+        }
+        let need = usize::from(pending_space) + 1;
+        if out_len.saturating_add(need) > max_chars {
+            truncated = true;
+            break;
+        }
+        if pending_space {
+            out.push(' ');
+            out_len += 1;
+            pending_space = false;
+        }
+        out.push(c);
+        out_len += 1;
     }
+    if out.is_empty() && !truncated {
+        return None;
+    }
+    if truncated {
+        while out_len >= max_chars && out.pop().is_some() {
+            out_len -= 1;
+        }
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        out.push('…');
+    }
+    Some(out)
 }
 
 pub(super) struct RailMetrics {
@@ -207,7 +237,11 @@ pub(super) fn measure_rail_metrics(
         _ => state.clock_primary.clone(),
     };
     let clock_main_span = if vertical {
-        if state.clock_secondary.is_some() { 56 } else { 46 }
+        if state.clock_secondary.as_deref().is_some_and(|s| !s.is_empty()) {
+            56
+        } else {
+            46
+        }
     } else {
         let est_w = estimate_text_span_px(&clock_inline_text, 8, 12);
         est_w.saturating_add(20).clamp(82, 212)
@@ -324,7 +358,12 @@ pub(super) fn measure_rail_metrics(
     } else {
         left_floor_no_apps
     };
-    let end_pos = (major_len - pad_ends - end_len).max(left_floor + 40);
+    // Clamp `end_pos` within `[0, major_len - end_len]` so large padding on ultra-narrow outputs
+    // never pushes the end island past `major_len`.
+    let end_max = (major_len - end_len).max(0);
+    let end_pos = (major_len - pad_ends - end_len)
+        .max(left_floor + 40)
+        .clamp(0, end_max);
 
     // Zone 4: Telemetry Instrument Strip + SNI System Tray Island
     let tray_visible_n = if state.show_tray {

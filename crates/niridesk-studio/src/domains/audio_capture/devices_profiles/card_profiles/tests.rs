@@ -157,17 +157,15 @@ fn display_sanitization_strips_all_17_bidi_c0_c1_and_collapses_unicode_whitespac
     hostile.push_str("DAC\u{00A0}\u{2003}\u{3000}Pro  ");
     assert_eq!(sanitize_display_text(&hostile, 64), "USB DAC Pro");
 
-    // Non-control whitespace and \r/\n/\t collapse to single ASCII spaces BEFORE is_control().
-    // Note: VT (\u{000B}), FF (\u{000C}), and NEL (\u{0085}) are currently dropped instead of
-    // collapsed because `labels_sanitize.rs:53` gates `is_whitespace()` behind `!c.is_control()`,
-    // fusing adjacent tokens across those three breaks.
+    // ALL Unicode whitespace (incl. \r, \n, \t, VT \u{000B}, FF \u{000C}, NEL \u{0085}, and
+    // non-control spaces) collapses to single ASCII spaces BEFORE is_control() so tokens never fuse.
     assert_eq!(
         sanitize_display_text("a\rb\nc\td\u{00A0}e\u{2003}f\u{3000}g", 64),
         "a b c d e f g"
     );
     assert_eq!(
         sanitize_display_text("d\u{000B}e\u{000C}f\u{0085}g", 64),
-        "defg"
+        "d e f g"
     );
 
     // Controls/Bidi/whitespace-only inputs collapse strictly to empty.
@@ -323,7 +321,7 @@ fn format_card_count_badge_covers_all_states_and_single_language_purity() {
     );
     let usb_card = make_card("usb_card.1", "DAC", AudioCardBus::Usb, None, None, vec![]);
 
-    let cases: [(AudioCardsProbe, UiLocale, BadgeKind, &str); 8] = [
+    let cases: [(AudioCardsProbe, UiLocale, BadgeKind, &str); 10] = [
         // Missing pactl takes precedence over offline PipeWire and populated card list.
         (
             AudioCardsProbe {
@@ -384,12 +382,34 @@ fn format_card_count_badge_covers_all_states_and_single_language_purity() {
             AudioCardsProbe {
                 pactl_available: true,
                 pipewire_online: true,
+                cards: vec![],
+                error: None,
+            },
+            UiLocale::EnUs,
+            BadgeKind::Accent,
+            "0 Cards",
+        ),
+        (
+            AudioCardsProbe {
+                pactl_available: true,
+                pipewire_online: true,
                 cards: vec![usb_card.clone()],
                 error: None,
             },
             UiLocale::EnUs,
             BadgeKind::Accent,
-            "1 Cards",
+            "1 Card",
+        ),
+        (
+            AudioCardsProbe {
+                pactl_available: true,
+                pipewire_online: true,
+                cards: vec![bt_card.clone()],
+                error: None,
+            },
+            UiLocale::EnUs,
+            BadgeKind::Accent,
+            "1 Card · 1 BT",
         ),
         (
             AudioCardsProbe {
@@ -464,8 +484,8 @@ fn localize_card_profile_label_covers_codecs_buses_fallback_and_dropdown() {
         }
     }
 
-    // HDMI/DP matrix including extra port numbering (0-based -> 1-based) and non-numeric extra.
-    // Note: `extra4294967295` overflows `n + 1` in debug builds at `labels_sanitize.rs:205`.
+    // HDMI/DP matrix including extra port numbering (0-based -> 1-based), u32::MAX overflow guard,
+    // and non-numeric extra.
     let hdmi_cases = [
         ("output:hdmi-stereo", "HDMI/DP 数字立体声输出", "HDMI/DP Digital Stereo"),
         ("output:hdmi-stereo+input:analog-stereo", "HDMI/DP 数字立体声 + 麦克风", "HDMI/DP Digital Stereo + Input"),
@@ -475,6 +495,9 @@ fn localize_card_profile_label_covers_codecs_buses_fallback_and_dropdown() {
         ("output:hdmi-surround-71+input:analog-stereo", "HDMI/DP 7.1 环绕输出 + 麦克风", "HDMI/DP Surround 7.1 + Input"),
         ("output:hdmi-stereo-extra0", "HDMI/DP 数字立体声输出 #1", "HDMI/DP Digital Stereo #1"),
         ("output:hdmi-stereo-extra2+input:analog-stereo", "HDMI/DP 数字立体声 + 麦克风 #3", "HDMI/DP Digital Stereo + Input #3"),
+        ("output:hdmi-stereo-extra4294967294", "HDMI/DP 数字立体声输出 #4294967295", "HDMI/DP Digital Stereo #4294967295"),
+        ("output:hdmi-stereo-extra4294967295", "HDMI/DP 数字立体声输出", "HDMI/DP Digital Stereo"),
+        ("output:hdmi-stereo-extra4294967295+input:analog-stereo", "HDMI/DP 数字立体声 + 麦克风", "HDMI/DP Digital Stereo + Input"),
         ("output:hdmi-stereo-extraabc", "HDMI/DP 数字立体声输出", "HDMI/DP Digital Stereo"),
         ("output:hdmi-stereo-extra", "HDMI/DP 数字立体声输出", "HDMI/DP Digital Stereo"),
     ];
@@ -494,6 +517,8 @@ fn localize_card_profile_label_covers_codecs_buses_fallback_and_dropdown() {
         ("output:analog-stereo+input:analog-stereo", "模拟立体声双工 (输出 + 麦克风)", "Analog Stereo Duplex"),
         ("output:analog-stereo", "模拟立体声输出", "Analog Stereo Output"),
         ("input:analog-stereo", "模拟立体声麦克风输入", "Analog Stereo Input"),
+        ("output:analog-surround-71", "模拟 7.1 环绕声输出", "Analog Surround 7.1"),
+        ("output:analog-surround-71+input:analog-stereo", "模拟 7.1 环绕输出 + 麦克风", "Analog Surround 7.1 + Input"),
         ("output:analog-surround-51", "模拟 5.1 环绕声输出", "Analog Surround 5.1"),
         ("output:analog-surround-41+input:analog-stereo", "模拟 4.1 环绕输出 + 麦克风", "Analog Surround 4.1 + Input"),
         ("output:analog-surround-40", "模拟 4.0 环绕声输出", "Analog Surround 4.0"),

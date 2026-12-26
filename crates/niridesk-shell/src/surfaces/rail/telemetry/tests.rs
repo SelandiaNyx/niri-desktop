@@ -20,8 +20,8 @@ use niridesk_sys::{
 };
 
 use super::render::{
-    build_metric_tooltip, format_tooltip_rate, format_vertical_ipv4, round_temp_c,
-    sanitize_pct_f32,
+    build_metric_tooltip, format_net_ip_label, format_tooltip_rate, format_vertical_ipv4,
+    round_temp_c, sanitize_pct_f32,
 };
 use super::{MonitorKind, TelemetryPalette};
 
@@ -225,12 +225,20 @@ fn sanitize_pct_f32_handles_non_finite_negative_zero_and_bounds() {
         assert!(rounded_u8 <= 100, "rounded overflow for {input:?}");
     }
 
-    // PROD BUG (render.rs:24): `(-0.0_f32).clamp(0.0, 100.0)` preserves negative zero sign bit,
-    // so `format!("{pct:.0}%")` can display `"-0%"` in tooltips and labels.
+    // Negative zero must normalize to `+0.0` so `format!("{pct:.0}%")` never renders `"-0%"`.
     let neg_zero = sanitize_pct_f32(-0.0);
     assert_eq!(neg_zero, 0.0);
-    assert!(neg_zero.is_sign_negative());
-    assert_eq!(format!("{neg_zero:.0}%"), "-0%");
+    assert!(neg_zero.is_sign_positive());
+    assert_eq!(format!("{neg_zero:.0}%"), "0%");
+
+    let neg_zero_tele = make_telemetry(-0.0, Some(45.0), vec![make_gpu(-0.0, Some(50.0))], -0.0, 0, 1024, Vec::new());
+    for kind in [MonitorKind::Cpu, MonitorKind::Gpu, MonitorKind::Mem] {
+        for loc in UiLocale::ALL {
+            let tip = build_metric_tooltip(kind, Some(&neg_zero_tele), loc);
+            assert!(!tip.contains("-0%"), "negative zero leaked into {kind:?}/{loc:?}: {tip}");
+            assert!(tip.contains("0%"), "expected 0% in {kind:?}/{loc:?}: {tip}");
+        }
+    }
 }
 
 #[test]
@@ -281,9 +289,10 @@ fn format_tooltip_rate_scales_all_si_tiers_and_large_values() {
         (1_000_000, "1.0MB/s"),
         (2_500_000, "2.5MB/s"),
         (999_949_999, "999.9MB/s"),
-        // PROD BUG (render.rs:33-34): rounds up to "1000.0MB/s" below 1_000_000_000 instead of
-        // promoting to "1.00GB/s".
-        (999_999_999, "1000.0MB/s"),
+        // Promote before `{:.1}MB/s` would round up to `"1000.0MB/s"` below 1 GB/s.
+        (999_950_000, "1.00GB/s"),
+        (999_950_001, "1.00GB/s"),
+        (999_999_999, "1.00GB/s"),
         (1_000_000_000, "1.00GB/s"),
         (1_250_000_000, "1.25GB/s"),
         (10_000_000_000_000, "10000.00GB/s"),
@@ -317,8 +326,13 @@ fn format_vertical_ipv4_splits_valid_quads_and_rejects_malformed_shapes() {
         ("...", "..."),
         ("::1", "::1"),
         ("fe80::1", "fe80::1"),
-        // Non-numeric 4-dot token currently splits like IPv4 (no octet digit validation).
-        ("a.b.c.d", "a.b\n.c.d"),
+        // Non-IPv4 dotted text and out-of-range / leading-zero quads must not split.
+        ("a.b.c.d", "a.b.c.d"),
+        ("999.999.999.999", "999.999.999.999"),
+        ("01.02.03.04", "01.02.03.04"),
+        ("+1.2.3.4", "+1.2.3.4"),
+        ("1234.5.6.7", "1234.5.6.7"),
+        ("1 9.168.1.42", "1 9.168.1.42"),
     ];
 
     for &(input, expected) in cases {
@@ -352,16 +366,77 @@ fn format_vertical_ipv4_strips_all_17_bidi_c0_c1_and_handles_unicode_whitespace(
     );
     assert_eq!(format_vertical_ipv4(&bidi_plus_ctrl), "10.0\n.1.2");
 
-    // Leading/trailing Unicode whitespace is trimmed by `.trim()` before splitting.
+    // Leading/trailing Unicode whitespace is trimmed and internal runs collapse to single ASCII `' '`,
+    // never surviving verbatim or fusing digits into a forged IPv4 quad.
     for ws in UNICODE_WHITESPACE {
         let padded = format!("{ws}192.168.1.42{ws}");
         assert_eq!(format_vertical_ipv4(&padded), "192.168\n.1.42", "ws pad {ws:?}");
         assert_eq!(format_vertical_ipv4(&ws.to_string()), "", "ws solo {ws:?}");
 
-        // Internal non-ASCII whitespace is NOT stripped by `strip_bidi_and_controls` (render.rs:43).
         let internal = format!("192.168.1.{ws}42");
-        let expected = format!("192.168\n.1.{ws}42");
-        assert_eq!(format_vertical_ipv4(&internal), expected, "ws internal {ws:?}");
+        let got = format_vertical_ipv4(&internal);
+        assert_eq!(got, "192.168.1. 42", "ws internal {ws:?}");
+        assert!(!got.contains(ws), "unicode whitespace leaked: {got:?}");
+    }
+
+    // Tight 64-scalar cap ignores leading invisible padding and truncates oversized inputs.
+    let padded_long = format!("{}10.0.0.1", "\u{200B}".repeat(128));
+    assert_eq!(format_vertical_ipv4(&padded_long), "10.0\n.0.1");
+    let oversized = "x".repeat(200);
+    assert_eq!(format_vertical_ipv4(&oversized).chars().count(), 64);
+    let oversized_ws = format!("a{}b{}", " ".repeat(20), "c".repeat(100));
+    let capped = format_vertical_ipv4(&oversized_ws);
+    assert_eq!(capped.chars().count(), 64);
+    assert!(capped.starts_with("a bccc"));
+}
+
+#[test]
+fn net_ip_label_falls_back_when_bidi_control_or_whitespace_only() {
+    let invisible_inputs: Vec<String> = std::iter::once(String::new())
+        .chain(std::iter::once("   \t\r\n  ".to_string()))
+        .chain(CANONICAL_17_BIDI.iter().map(char::to_string))
+        .chain(C0_C1_CONTROLS.iter().map(char::to_string))
+        .chain(UNICODE_WHITESPACE.iter().map(char::to_string))
+        .chain(std::iter::once(format!(
+            "{}{}",
+            CANONICAL_17_BIDI.iter().collect::<String>(),
+            C0_C1_CONTROLS.iter().collect::<String>()
+        )))
+        .collect();
+
+    for loc in UiLocale::ALL {
+        let expected_empty = match loc {
+            UiLocale::ZhCn => "未分配",
+            UiLocale::EnUs => "N/A",
+        };
+        for horizontal in [false, true] {
+            assert_eq!(format_net_ip_label(None, horizontal, loc), expected_empty);
+            for raw in &invisible_inputs {
+                assert_eq!(
+                    format_net_ip_label(Some(raw), horizontal, loc),
+                    expected_empty,
+                    "raw={raw:?} horizontal={horizontal} loc={loc:?}"
+                );
+            }
+            assert_eq!(
+                validate_single_language_copy(loc, expected_empty),
+                Ok(())
+            );
+        }
+        assert_eq!(
+            format_net_ip_label(Some("\u{202E}192.168.1.42\x1B"), true, loc),
+            "192.168.1.42"
+        );
+        assert_eq!(
+            format_net_ip_label(Some("\u{202E}192.168.1.42\x1B"), false, loc),
+            "192.168\n.1.42"
+        );
+        assert_eq!(
+            format_net_ip_label(Some(&"a".repeat(200)), true, loc)
+                .chars()
+                .count(),
+            64
+        );
     }
 }
 

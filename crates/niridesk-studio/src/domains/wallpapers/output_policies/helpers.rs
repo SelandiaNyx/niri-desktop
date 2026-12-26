@@ -5,7 +5,8 @@
 //!   `format_output_hardware_summary`, `format_outputs_count_badge`, `format_topology_notice`,
 //!   `multi_monitor_sync_tooltip`, `multi_monitor_shuffle_tooltip`,
 //!   `build_dropdown_wallpaper_choices`, `push_unique_output_choice`, and `sync_policy_status_badge`,
-//!   plus local Bidi/invisible/control sanitization for untrusted hardware and wallpaper labels.
+//!   plus re-exported single-line Bidi/invisible/control sanitization for untrusted hardware and
+//!   wallpaper labels.
 //! - **Explicitly does NOT own**: Async IPC/wallpaperd writes or GTK card assembly.
 
 use std::collections::{BTreeMap, HashSet};
@@ -19,6 +20,7 @@ use niridesk_sys::{
 };
 
 use crate::domains::sanitize::is_bidi_or_invisible_format;
+pub(super) use crate::domains::sanitize::sanitize_single_line as sanitize_output_display_text;
 use crate::domains::{BadgeKind, set_badge_state};
 use crate::i18n_helpers::localize_wallpaper_title;
 
@@ -30,61 +32,6 @@ const OUTPUT_FIELD_MAX_CHARS: usize = 96;
 const DROPDOWN_TITLE_MAX_CHARS: usize = 160;
 
 pub(super) type DropdownChoice = (Option<String>, String, Option<WallpaperSelectionEntry>);
-
-/// Whitespace-first bounded sanitizer for untrusted hardware descriptors and wallpaper titles.
-///
-/// - Collapses `\r`, `\n`, `\t`, and non-control whitespace runs into a single ASCII space
-///   **before** stripping `is_control()` so line breaks never glue adjacent tokens together.
-/// - Strips Unicode Bidi/zero-width/BOM formatters and remaining C0/C1 controls (incl. `\0`,
-///   `\x1b`, `\x7f`, `\u{0085}`).
-/// - Bounds output to `max_chars` scalar values ending with `'…'`, trimming any space directly
-///   before `'…'`, without scanning or allocating beyond `max_chars`.
-pub(super) fn sanitize_output_display_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    let mut out_chars = 0usize;
-    let mut pending_space = false;
-    let mut truncated = false;
-
-    for c in raw.chars() {
-        if matches!(c, '\r' | '\n' | '\t') || (!c.is_control() && c.is_whitespace()) {
-            if out_chars > 0 {
-                pending_space = true;
-            }
-            continue;
-        }
-        if is_bidi_or_invisible_format(c) || c.is_control() {
-            continue;
-        }
-        let needed = 1 + usize::from(pending_space);
-        if out_chars + needed > max_chars {
-            truncated = true;
-            break;
-        }
-        if pending_space {
-            out.push(' ');
-            out_chars += 1;
-            pending_space = false;
-        }
-        out.push(c);
-        out_chars += 1;
-    }
-
-    if !truncated {
-        return out;
-    }
-    let keep = max_chars.saturating_sub(1);
-    while out_chars > keep && out.pop().is_some() {
-        out_chars -= 1;
-    }
-    while out.ends_with(' ') {
-        out.pop();
-    }
-    out.push('…');
-    out
-}
 
 pub(super) fn to_wd_fit(mode: WallpaperFitMode) -> WallpaperdFitMode {
     match mode {
@@ -106,7 +53,7 @@ pub(super) fn resolve_playable_path_for_selection(
         if matches!(it.kind, WallpaperKind::Image | WallpaperKind::Video) && it.media_path.is_file() {
             return Some(it.media_path.to_string_lossy().into_owned());
         }
-        if let Some(prev) = it.effective_preview_image() {
+        if let Some(prev) = it.effective_preview_image().filter(|p| p.is_file()) {
             return Some(prev.to_string_lossy().into_owned());
         }
     }
@@ -310,7 +257,19 @@ pub(super) fn push_unique_output_choice(
     if !seen_keys.insert(it.canonical_key.clone()) {
         return;
     }
-    let raw_title = localize_wallpaper_title(it, idx, locale);
+    let title_only_invisible = it
+        .title
+        .chars()
+        .all(|c| c.is_whitespace() || c.is_control() || is_bidi_or_invisible_format(c));
+    let raw_title = if title_only_invisible && !it.title.is_empty() {
+        // Clear Bidi/control/whitespace-only titles so `localize_wallpaper_title` consistently
+        // falls through to filename stem, workshop ID, or numbered placeholder.
+        let mut fallback_item = it.clone();
+        fallback_item.title.clear();
+        localize_wallpaper_title(&fallback_item, idx, locale)
+    } else {
+        localize_wallpaper_title(it, idx, locale)
+    };
     let safe_title = sanitize_output_display_text(&raw_title, DROPDOWN_TITLE_MAX_CHARS);
     let title = if safe_title.is_empty() {
         tr(locale, "未命名壁纸", "Untitled Wallpaper").to_string()

@@ -13,7 +13,10 @@ use super::super::has_control_or_bidi;
 use super::render::sanitize_pci_dev;
 use super::types::{MangoHudPosition, MangoHudPreset};
 
-const MAX_MANGOHUD_OVERRIDES: usize = 64;
+/// Hard ceiling matching the 23 unique keys accepted by `is_preserved_mangohud_override_key`.
+/// Because `seen` deduplicates case-insensitively, `kept.len()` cannot exceed this allowlist size;
+/// stopping at 23 lets the parser exit early once every allowed override has been collected.
+pub(super) const MAX_MANGOHUD_OVERRIDES: usize = 23;
 const MAX_MANGOHUD_OVERRIDE_BYTES: usize = 512;
 
 /// Parse active preset, HUD corner position, and `pci_dev=` from an existing `MangoHud.conf`.
