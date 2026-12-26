@@ -15,9 +15,6 @@
 //!   characters in executable names and forwarded env vars; never falls back to relative `PATH`
 //!   segments or CWD; trusts `crate::fs_safe` for `HOME`; zero `unsafe` blocks and zero panics.
 
-// Consumed by Wave 24 niridesk-sys subprocess migration.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -47,6 +44,7 @@ pub(crate) enum SessionEnvScope {
     /// `UserBus` plus validated `WAYLAND_DISPLAY` and `XDG_SESSION_TYPE`.
     WaylandSession,
     /// `WaylandSession` plus validated `NIRI_SOCKET`.
+    #[cfg(test)]
     NiriSession,
 }
 
@@ -161,10 +159,13 @@ fn collect_sanitized_env(
         vars.push(("HOME", home.to_os_string()));
     }
 
-    if matches!(
-        scope,
-        SessionEnvScope::UserBus | SessionEnvScope::WaylandSession | SessionEnvScope::NiriSession
-    ) {
+    let needs_user_bus = match scope {
+        SessionEnvScope::UserBus | SessionEnvScope::WaylandSession => true,
+        #[cfg(test)]
+        SessionEnvScope::NiriSession => true,
+        SessionEnvScope::Minimal => false,
+    };
+    if needs_user_bus {
         if let Some(val) = lookup("XDG_RUNTIME_DIR").filter(|v| is_valid_abs_env_path(v)) {
             vars.push(("XDG_RUNTIME_DIR", val));
         }
@@ -173,10 +174,13 @@ fn collect_sanitized_env(
         }
     }
 
-    if matches!(
-        scope,
-        SessionEnvScope::WaylandSession | SessionEnvScope::NiriSession
-    ) {
+    let needs_wayland = match scope {
+        SessionEnvScope::WaylandSession => true,
+        #[cfg(test)]
+        SessionEnvScope::NiriSession => true,
+        SessionEnvScope::Minimal | SessionEnvScope::UserBus => false,
+    };
+    if needs_wayland {
         if let Some(val) = lookup("WAYLAND_DISPLAY").filter(|v| is_valid_wayland_display(v)) {
             vars.push(("WAYLAND_DISPLAY", val));
         }
@@ -185,6 +189,7 @@ fn collect_sanitized_env(
         }
     }
 
+    #[cfg(test)]
     if matches!(scope, SessionEnvScope::NiriSession)
         && let Some(val) = lookup("NIRI_SOCKET").filter(|v| is_valid_abs_env_path(v))
     {

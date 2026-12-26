@@ -6,7 +6,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
-use tokio::process::Command;
+use crate::cmd_env::{SessionEnvScope, sanitized_tokio_command};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
@@ -115,10 +115,10 @@ async fn search_official_repo_for_stem(stem: &str) -> Vec<RepoSearchResult> {
     if stem.is_empty() || stem.starts_with('-') || !command_in_path("pacman") {
         return Vec::new();
     }
-    let mut cmd = Command::new("pacman");
-    cmd.args(["-Ss", "--color", "never", "--", stem])
-        .env("LC_ALL", "C")
-        .env("NO_COLOR", "1");
+    let Ok(mut cmd) = sanitized_tokio_command("pacman", SessionEnvScope::Minimal) else {
+        return Vec::new();
+    };
+    cmd.args(["-Ss", "--color", "never", "--", stem]);
     let Ok(out) = run_command_output_bounded_async(
         cmd,
         PACMAN_CMD_TIMEOUT,
@@ -164,16 +164,6 @@ pub async fn audit_foreign_packages_and_replacements() -> DeprecatedPackagesAudi
         };
     }
 
-    let mut qm_cmd = Command::new("pacman");
-    qm_cmd.arg("-Qm").env("LC_ALL", "C");
-    let qm_out = run_command_output_bounded_async(
-        qm_cmd,
-        PACMAN_CMD_TIMEOUT,
-        MAX_PACMAN_QM_BYTES,
-        "pacman -Qm",
-    )
-    .await;
-
     let empty_report = |warning: String| DeprecatedPackagesAuditReport {
         total_foreign: 0,
         flagged: Vec::new(),
@@ -181,6 +171,18 @@ pub async fn audit_foreign_packages_and_replacements() -> DeprecatedPackagesAudi
         aur_reachable: false,
         warning: Some(warning),
     };
+    let mut qm_cmd = match sanitized_tokio_command("pacman", SessionEnvScope::Minimal) {
+        Ok(cmd) => cmd,
+        Err(e) => return empty_report(e.to_string()),
+    };
+    qm_cmd.arg("-Qm");
+    let qm_out = run_command_output_bounded_async(
+        qm_cmd,
+        PACMAN_CMD_TIMEOUT,
+        MAX_PACMAN_QM_BYTES,
+        "pacman -Qm",
+    )
+    .await;
     let mut foreign_pkgs = match qm_out {
         Ok(out) if out.status.success() => {
             parse_pacman_qm_output(&String::from_utf8_lossy(&out.stdout))

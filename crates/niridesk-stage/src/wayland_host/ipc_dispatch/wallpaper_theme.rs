@@ -19,6 +19,7 @@ use crate::ffi::image_io::load_static_image_rgba;
 use crate::rail::{rail_cross_thickness_px, rail_edge_margin_px};
 
 use super::super::RAIL_SHADOW_PAD_PX;
+use super::super::multi_output::safe_u32_size;
 use super::super::theme_resolve::resolve_stage_theme_request;
 use super::DaemonIpcCtx;
 
@@ -174,9 +175,9 @@ pub(super) fn handle_set_theme(
                     );
                     *ctx.layout = scene.geometry.clone();
                     if ctx.active_edge.is_vertical() {
-                        rail_layer.set_size(ctx.layout.surface_width as u32, 0);
+                        rail_layer.set_size(safe_u32_size(ctx.layout.surface_width), 0);
                     } else {
-                        rail_layer.set_size(0, ctx.layout.surface_height as u32);
+                        rail_layer.set_size(0, safe_u32_size(ctx.layout.surface_height));
                     }
                     if ctx.rail_ctrl.rail_visible() {
                         rail_layer.set_exclusive_zone(ctx.layout.exclusive_zone);

@@ -14,11 +14,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::process::Command;
 use tokio::task::JoinSet;
 
+use crate::cmd_env::{SessionEnvScope, resolve_abs_bin_in_path, sanitized_tokio_command};
 use crate::polkit::{PkexecError, run_command_output_bounded_async};
-use crate::system_ops::{SystemOpsError, command_in_path};
+use crate::system_ops::SystemOpsError;
 
 use super::proc_input::{MAX_TEXT_FILE_BYTES, SUBPROCESS_TIMEOUT, read_bounded_utf8};
 
@@ -110,7 +110,7 @@ pub fn build_xdg_mime_set_args(
 /// Query current default `.desktop` IDs concurrently across all 5 [`ExtendedMimeRole`]s via `xdg-mime`.
 pub async fn query_extended_default_apps() -> HashMap<ExtendedMimeRole, Option<String>> {
     let mut out = HashMap::new();
-    if !command_in_path("xdg-mime") {
+    if resolve_abs_bin_in_path("xdg-mime").is_none() {
         for role in ExtendedMimeRole::ALL {
             out.insert(role, None);
         }
@@ -121,7 +121,9 @@ pub async fn query_extended_default_apps() -> HashMap<ExtendedMimeRole, Option<S
     for role in ExtendedMimeRole::ALL {
         let primary_mime = role.primary_mime();
         set.spawn(async move {
-            let mut cmd = Command::new("xdg-mime");
+            let Ok(mut cmd) = sanitized_tokio_command("xdg-mime", SessionEnvScope::UserBus) else {
+                return (role, None);
+            };
             cmd.args(["query", "default", primary_mime]);
             let val = run_command_output_bounded_async(
                 cmd,
@@ -151,12 +153,12 @@ pub async fn set_extended_default_app(
     desktop_id: &str,
 ) -> Result<(), SystemOpsError> {
     let args = build_xdg_mime_set_args(role, desktop_id)?;
-    if !command_in_path("xdg-mime") {
+    if resolve_abs_bin_in_path("xdg-mime").is_none() {
         return Err(SystemOpsError::CommandFailed(
             "xdg-mime is not installed".into(),
         ));
     }
-    let mut cmd = Command::new("xdg-mime");
+    let mut cmd = sanitized_tokio_command("xdg-mime", SessionEnvScope::UserBus)?;
     cmd.args(&args);
     let res = run_command_output_bounded_async(
         cmd,

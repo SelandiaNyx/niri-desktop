@@ -9,10 +9,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tokio::process::Command;
-
 use super::models::{ConfigSnapshotMeta, DisplayOutputConfig};
 use super::{NiriError, default_niri_config_path};
+use crate::cmd_env::{SessionEnvScope, sanitized_tokio_command};
 use crate::system_ops::{TempStageDir, create_unique_stage_dir};
 
 /// Render `conf/display-settings.kdl` from typed `DisplayOutputConfig` entries.
@@ -58,7 +57,7 @@ pub fn render_display_settings_kdl(outputs: &[DisplayOutputConfig]) -> String {
 /// Validate a Niri KDL configuration file using the host `niri validate -c <path>` binary.
 pub async fn validate_niri_config(config_path: impl AsRef<Path>) -> Result<(), NiriError> {
     let path = config_path.as_ref();
-    let mut cmd = Command::new("niri");
+    let mut cmd = sanitized_tokio_command("niri", SessionEnvScope::Minimal)?;
     cmd.arg("validate").arg("-c").arg(path);
     let output = crate::polkit::run_command_output_bounded_async(
         cmd,

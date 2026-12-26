@@ -97,8 +97,11 @@ impl DaemonRuntime {
                 if let Some(cf_path) = self.pending_color_field_path.take() {
                     let seeds_hex = frame.seeds.iter().map(|c| c.to_hex()).collect();
                     let edge_luma_p95_permille = self.pipeline.edge_luma_p95_ubo_permille();
-                    let mean_luma_permille =
-                        (frame.mean_luma.clamp(0.0, 1.0) * 1000.0).round() as u16;
+                    let mean_luma_permille = if frame.mean_luma.is_finite() {
+                        (frame.mean_luma.clamp(0.0, 1.0) * 1000.0).round() as u16
+                    } else {
+                        0
+                    };
                     let scene_cut = self.pipeline.last_color_field_scene_cut();
                     self.ipc_server
                         .broadcast_event(&StageEvent::ColorFieldUpdated {
@@ -170,8 +173,16 @@ impl DaemonRuntime {
         );
         let cursor_xy = if self.session.state.pointer_on_rail {
             [
-                self.session.state.cursor_x as f32,
-                self.session.state.cursor_y as f32,
+                if self.session.state.cursor_x.is_finite() {
+                    self.session.state.cursor_x as f32
+                } else {
+                    0.0
+                },
+                if self.session.state.cursor_y.is_finite() {
+                    self.session.state.cursor_y as f32
+                } else {
+                    0.0
+                },
             ]
         } else {
             [

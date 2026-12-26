@@ -18,7 +18,9 @@
 
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -49,6 +51,38 @@ use super::super::{
     runtime_renderer_pid_path, write_runtime_renderer_pid,
 };
 
+const HAZARDOUS_DAEMON_ENV_VARS: &[&str] = &["LD_PRELOAD", "LD_AUDIT", "BASH_ENV", "ENV", "CDPATH"];
+
+/// Strictly validate a resolved daemon executable path before spawning without `env_clear()`.
+fn validate_daemon_exec_path(path: &Path) -> Result<(), WallpaperError> {
+    let raw = path.as_os_str();
+    let bytes = raw.as_bytes();
+    if bytes.is_empty()
+        || !path.is_absolute()
+        || bytes.iter().any(|&b| b < 0x20 || b == 0x7f)
+        || raw
+            .to_str()
+            .is_some_and(|s| s.chars().any(char::is_control))
+        || path.components().any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(WallpaperError::InvalidConfig(format!(
+            "invalid niridesk-wallpaperd executable path: {}",
+            path.display()
+        )));
+    }
+    let meta = fs::metadata(path).map_err(WallpaperError::Io)?;
+    if !meta.is_file() || (meta.permissions().mode() & 0o111) == 0 {
+        return Err(WallpaperError::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "niridesk-wallpaperd executable is not an executable regular file: {}",
+                path.display()
+            ),
+        )));
+    }
+    Ok(())
+}
+
 impl WallpaperdSession {
     pub(crate) async fn ensure_running(
         &mut self,
@@ -69,10 +103,13 @@ impl WallpaperdSession {
                 "niridesk-wallpaperd binary not found in sibling dir or $PATH",
             )));
         };
+        validate_daemon_exec_path(&bin)?;
 
         let clamped_fade = clamp_crossfade_ms(crossfade_ms);
         let safe_hwdec = sanitize_hwdec_token(hwdec);
 
+        // Do NOT blind-`env_clear()`: `niridesk-wallpaperd` needs Mesa/Vulkan/DRM/Wayland/DBus/
+        // XDG/locale env vars for EGL/GLES rendering. Strip hazardous linker/shell vars instead.
         let mut cmd = std::process::Command::new(&bin);
         cmd.arg("--socket")
             .arg(&self.socket)
@@ -85,6 +122,9 @@ impl WallpaperdSession {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        for var in HAZARDOUS_DAEMON_ENV_VARS {
+            cmd.env_remove(var);
+        }
         // SAFETY: `setsid()`, `close_range()`, and `fcntl()` are async-signal-safe. Setting
         // `CLOSE_RANGE_CLOEXEC` keeps Rust std's internal exec-error pipe alive if `execvp` fails,
         // while closing inherited parent FDs `>= 3` the instant `execvp` succeeds.

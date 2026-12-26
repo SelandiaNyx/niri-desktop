@@ -8,13 +8,14 @@
 //! - **Explicitly does NOT own**: DRM/sysfs GPU topology probing (`hardware.rs`), per-app affinity
 //!   persistence (`system_ops`), or `AppLaunchProfile` persistence (`device_tree.rs`).
 //! - **Safety & degradation invariants**: Gracefully treats `Auto`, single-GPU, or unmatched
-//!   topologies as no-ops; filters invalid `custom_env` keys/values; wraps `std::process::Command`
-//!   with async-signal-safe `setsid()` + `sched_setaffinity()` inside `pre_exec` so callers on the
-//!   GTK4 main loop outside Tokio never panic.
+//!   topologies as no-ops; filters invalid `custom_env` keys/values; validates resolved executable
+//!   paths; strips `LD_AUDIT`/`BASH_ENV`/`ENV`/`CDPATH` (preserving `LD_PRELOAD` for Steam/GameMode/
+//!   MangoHud); wraps `std::process::Command` with async-signal-safe `setsid()` +
+//!   `sched_setaffinity()` inside `pre_exec` so callers on the GTK4 main loop never panic.
 
 use std::env;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
@@ -27,7 +28,7 @@ use crate::hardware::{
     GpuDeviceInfo, GpuKind, classify_gpu_kind, discover_gpus, format_dri_prime_pci_tag,
 };
 
-use super::{AppsStoreError, DesktopAppEntry, executable_in_path};
+use super::{AppsStoreError, DesktopAppEntry, executable_in_path, is_executable_regular_file};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -68,6 +69,23 @@ const MAX_EXEC_ARGS: usize = 1024;
 const MAX_EXEC_ARG_BYTES: usize = 131_072; // Linux MAX_ARG_STRLEN (128 KiB)
 const MAX_EXEC_TOTAL_BYTES: usize = 262_144;
 const MAX_CUSTOM_ENV_OVERRIDES: usize = 128;
+/// Hazardous linker/shell-startup vars stripped from GUI launches while preserving the full
+/// desktop/GPU/game env (intentionally keeps `LD_PRELOAD` for Steam/GameMode/MangoHud hooks).
+const HAZARDOUS_LAUNCH_ENV_REMOVALS: &[&str] = &["LD_AUDIT", "BASH_ENV", "ENV", "CDPATH"];
+
+fn resolve_launch_program(program: &str) -> Option<PathBuf> {
+    if program.is_empty() || program.contains('\\') || program.chars().any(char::is_control) {
+        return None;
+    }
+    if !program.contains('/') {
+        return crate::cmd_env::resolve_abs_bin_in_path(program);
+    }
+    let path = Path::new(program);
+    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return None;
+    }
+    is_executable_regular_file(path).then(|| path.to_path_buf())
+}
 
 fn is_safe_custom_env_override(key: &str, value: &str) -> bool {
     !matches!(key, "SHELLOPTS" | "BASHOPTS" | "PS4")
@@ -401,11 +419,21 @@ pub fn launch_desktop_app_with_profile(
         .filter(|list| !list.is_empty())
         .and_then(|list| crate::system_ops::build_libc_cpu_set(list).ok());
 
-    let mut cmd = Command::new(&spec.program);
-    cmd.args(&spec.args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    let resolved_prog = resolve_launch_program(&spec.program)
+        .ok_or_else(|| AppsStoreError::InvalidExec(app.desktop_id.clone()))?;
+    let mut cmd = Command::new(resolved_prog);
+    if spec.use_systemd_scope {
+        // s_args[0..6] = ["--user", "--scope", "--slice=app.slice", "--quiet", "--collect", "--"]
+        let (Some(head), Some(target), Some(tail)) =
+            (spec.args.get(..6), spec.args.get(6), spec.args.get(7..))
+        else { return Err(AppsStoreError::InvalidExec(app.desktop_id.clone())); };
+        let resolved_target = resolve_launch_program(target)
+            .ok_or_else(|| AppsStoreError::InvalidExec(app.desktop_id.clone()))?;
+        cmd.args(head).arg(resolved_target).args(tail);
+    } else {
+        cmd.args(&spec.args);
+    }
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
 
     if let Some(ref cwd) = app.working_dir
         && cwd.is_dir()
@@ -413,7 +441,7 @@ pub fn launch_desktop_app_with_profile(
         cmd.current_dir(cwd);
     }
 
-    for k in spec.env_removals {
+    for k in HAZARDOUS_LAUNCH_ENV_REMOVALS.iter().copied().chain(spec.env_removals) {
         cmd.env_remove(k);
     }
     for (k, v) in spec.env_overrides {

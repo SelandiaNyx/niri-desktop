@@ -11,9 +11,8 @@ use std::fs;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use tokio::process::Command;
-
-use crate::system_ops::{SystemOpsError, command_in_path};
+use crate::cmd_env::{SessionEnvScope, sanitized_tokio_command};
+use crate::system_ops::SystemOpsError;
 
 use super::WG_PROBE_TIMEOUT;
 
@@ -471,11 +470,10 @@ pub fn merge_wireguard_probes(
 /// Probe live WireGuard interfaces & peers via `wg show all dump` with `/sys/class/net` fallback.
 pub async fn probe_wireguard_interfaces() -> Vec<WireGuardInterfaceInfo> {
     let wg_fut = async {
-        if !command_in_path("wg") {
+        let Ok(mut cmd) = sanitized_tokio_command("wg", SessionEnvScope::Minimal) else {
             return Vec::new();
-        }
-        let mut cmd = Command::new("wg");
-        cmd.args(["show", "all", "dump"]).env("LC_ALL", "C");
+        };
+        cmd.args(["show", "all", "dump"]);
         let Ok(out) = crate::polkit::run_command_output_bounded_async(
             cmd,
             WG_PROBE_TIMEOUT,

@@ -6,19 +6,21 @@
 //! - **Explicitly does NOT own**: Extended MIME roles (`input_devices::mime_roles`), `.desktop`
 //!   file parsing, or JSON appearance/language preferences.
 //! - **Safety invariants**: Rejects empty, option-like (`-`), path-containing (`/`), or
-//!   non-`.desktop` entry IDs before spawning `xdg-mime`; bounds every subprocess via
-//!   `polkit::run_command_output_bounded_async` (hard timeout, `Stdio::null()`, `kill_on_drop(true)`,
+//!   non-`.desktop` entry IDs before spawning `xdg-mime`; launches via `cmd_env::sanitized_tokio_command`
+//!   (`SessionEnvScope::UserBus`, absolute binary resolution, cleared env) and bounds every subprocess
+//!   via `polkit::run_command_output_bounded_async` (hard timeout, `Stdio::null()`, `kill_on_drop(true)`,
 //!   and 256 KiB stdout/stderr pipe cap).
 
 use std::collections::HashMap;
+use std::io;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::process::Command;
 use tokio::task::JoinSet;
 
+use crate::cmd_env::{SessionEnvScope, resolve_abs_bin_in_path, sanitized_tokio_command};
 use crate::polkit::{PkexecError, run_command_output_bounded_async};
-use crate::system_ops::{SystemOpsError, command_in_path};
+use crate::system_ops::SystemOpsError;
 
 /// Maximum stdout/stderr bytes captured from each `xdg-mime` invocation.
 const MAX_XDG_MIME_OUTPUT_BYTES: usize = 256 * 1024;
@@ -64,7 +66,7 @@ impl DefaultAppRole {
 /// Query current default `.desktop` IDs for all 6 `DefaultAppRole`s concurrently via `xdg-mime`.
 pub async fn query_default_apps() -> HashMap<DefaultAppRole, Option<String>> {
     let mut out = HashMap::new();
-    if !command_in_path("xdg-mime") {
+    if resolve_abs_bin_in_path("xdg-mime").is_none() {
         for role in DefaultAppRole::ALL {
             out.insert(role, None);
         }
@@ -75,19 +77,23 @@ pub async fn query_default_apps() -> HashMap<DefaultAppRole, Option<String>> {
     for role in DefaultAppRole::ALL {
         let primary_mime = role.mime_types()[0];
         set.spawn(async move {
-            let mut cmd = Command::new("xdg-mime");
-            cmd.args(["query", "default", primary_mime]);
-            let val = run_command_output_bounded_async(
-                cmd,
-                Duration::from_secs(2),
-                MAX_XDG_MIME_OUTPUT_BYTES,
-                "xdg-mime query default",
-            )
-            .await
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .filter(|s| !s.is_empty());
+            let val = match sanitized_tokio_command("xdg-mime", SessionEnvScope::UserBus) {
+                Ok(mut cmd) => {
+                    cmd.args(["query", "default", primary_mime]);
+                    run_command_output_bounded_async(
+                        cmd,
+                        Duration::from_secs(2),
+                        MAX_XDG_MIME_OUTPUT_BYTES,
+                        "xdg-mime query default",
+                    )
+                    .await
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .filter(|s| !s.is_empty())
+                }
+                Err(_) => None,
+            };
             (role, val)
         });
     }
@@ -114,12 +120,13 @@ pub async fn set_default_app(
             "invalid desktop entry ID: {trimmed}"
         )));
     }
-    if !command_in_path("xdg-mime") {
-        return Err(SystemOpsError::CommandFailed(
-            "xdg-mime is not installed".into(),
-        ));
-    }
-    let mut cmd = Command::new("xdg-mime");
+    let mut cmd = sanitized_tokio_command("xdg-mime", SessionEnvScope::UserBus).map_err(|err| {
+        if err.kind() == io::ErrorKind::NotFound {
+            SystemOpsError::CommandFailed("xdg-mime is not installed".into())
+        } else {
+            SystemOpsError::Io(err)
+        }
+    })?;
     cmd.arg("default").arg(trimmed).args(role.mime_types());
     let res = run_command_output_bounded_async(
         cmd,

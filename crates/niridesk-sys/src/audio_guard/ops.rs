@@ -1,16 +1,10 @@
 //! Bounded subprocess probes, symlink-safe drop-in removal, and PipeWire reload orchestration.
 
-use std::env;
-use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::ErrorKind;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
-
-use tokio::process::Command;
 
 use super::parse_render::{
     parse_pw_dump_high_rate_usb_sinks, parse_pw_top_xrun_errors,
@@ -20,123 +14,13 @@ use super::{
     AudioGuardApplyOutcome, AudioGuardStatus, PIPEWIRE_PULSE_WINE_GUARD_REL,
     UsbAudioSinkGuardInfo, WIREPLUMBER_USB_GUARD_REL, xdg_config_home,
 };
-use crate::fs_safe::{effective_uid, lookup_effective_user_passwd};
-use crate::polkit::{SANITIZED_PKEXEC_PATH, read_async_stream_bounded};
+use crate::cmd_env::{SessionEnvScope, sanitized_tokio_command};
+use crate::polkit::read_async_stream_bounded;
 use crate::system_ops::SystemOpsError;
 
 const MAX_PW_DUMP_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PW_TEXT_BYTES: usize = 512 * 1024;
 const REAP_GRACE_TIMEOUT: Duration = Duration::from_millis(200);
-
-fn is_safe_abs_path(val: &OsStr) -> bool {
-    let bytes = val.as_bytes();
-    bytes.starts_with(b"/")
-        && !bytes.iter().any(|&b| b < 0x20 || b == 0x7f)
-        && !Path::new(val)
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-}
-
-fn is_safe_dbus_addr(val: &OsStr) -> bool {
-    let bytes = val.as_bytes();
-    !bytes.is_empty()
-        && !bytes.iter().all(u8::is_ascii_whitespace)
-        && !bytes.iter().any(|&b| b < 0x20 || b == 0x7f)
-}
-
-fn resolve_bin_in_path_var(bin: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
-    if bin.is_empty() || bin == "." || bin == ".." || bin.contains('/') || bin.contains('\0') {
-        return None;
-    }
-    let path_var = path_var?;
-    env::split_paths(path_var).find_map(|dir| {
-        if dir.as_os_str().is_empty()
-            || !dir.is_absolute()
-            || dir.as_os_str().as_bytes().contains(&0)
-            || dir
-                .components()
-                .any(|c| matches!(c, Component::ParentDir))
-        {
-            return None;
-        }
-        let candidate = dir.join(bin);
-        fs::metadata(&candidate)
-            .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
-            .then_some(candidate)
-    })
-}
-
-fn resolve_bin_in_path(bin: &str) -> Option<PathBuf> {
-    resolve_bin_in_path_var(bin, env::var_os("PATH").as_deref())
-}
-
-fn validated_runtime_dir() -> Option<OsString> {
-    env::var_os("XDG_RUNTIME_DIR")
-        .filter(|v| is_safe_abs_path(v))
-        .or_else(|| {
-            let cand = format!("/run/user/{}", effective_uid());
-            Path::new(&cand).is_dir().then_some(OsString::from(cand))
-        })
-}
-
-fn validated_home_dir() -> Option<OsString> {
-    env::var_os("HOME")
-        .filter(|v| is_safe_abs_path(v))
-        .or_else(|| {
-            lookup_effective_user_passwd()
-                .ok()
-                .map(|info| info.home_dir.into_os_string())
-                .filter(|v| is_safe_abs_path(v))
-        })
-}
-
-fn validated_dbus_addr() -> Option<OsString> {
-    env::var_os("DBUS_SESSION_BUS_ADDRESS").filter(|v| is_safe_dbus_addr(v))
-}
-
-fn build_sanitized_session_cmd_with(
-    bin: &Path,
-    args: &[&str],
-    xdg_runtime_dir: Option<&OsStr>,
-    dbus_addr: Option<&OsStr>,
-    home_dir: Option<&OsStr>,
-) -> Command {
-    let mut cmd = Command::new(bin);
-    cmd.args(args)
-        .env_clear()
-        .env("PATH", SANITIZED_PKEXEC_PATH)
-        .env("LC_ALL", "C")
-        .env("NO_COLOR", "1");
-    if let Some(dir) = xdg_runtime_dir.filter(|v| is_safe_abs_path(v)) {
-        cmd.env("XDG_RUNTIME_DIR", dir);
-    }
-    if let Some(addr) = dbus_addr.filter(|v| is_safe_dbus_addr(v)) {
-        cmd.env("DBUS_SESSION_BUS_ADDRESS", addr);
-    }
-    if let Some(home) = home_dir.filter(|v| is_safe_abs_path(v)) {
-        cmd.env("HOME", home);
-    }
-    cmd
-}
-
-fn build_sanitized_session_cmd(
-    program: &str,
-    args: &[&str],
-    include_dbus: bool,
-    include_home: bool,
-) -> Option<Command> {
-    let bin = resolve_bin_in_path(program)?;
-    let xdg_runtime_dir = validated_runtime_dir();
-    let dbus_addr = include_dbus.then(validated_dbus_addr).flatten();
-    let home_dir = include_home.then(validated_home_dir).flatten();
-    Some(build_sanitized_session_cmd_with(
-        &bin,
-        args,
-        xdg_runtime_dir.as_deref(),
-        dbus_addr.as_deref(),
-        home_dir.as_deref(),
-    ))
-}
 
 fn atomic_write_conf(path: &Path, content: &str) -> Result<(), SystemOpsError> {
     crate::fs_safe::atomic_write_bytes_strict(path, content.as_bytes(), 0o644, true)?;
@@ -172,8 +56,9 @@ async fn run_cmd_stdout_bounded(
     timeout_secs: u64,
     max_bytes: usize,
 ) -> Option<String> {
-    let mut cmd = build_sanitized_session_cmd(program, args, false, true)?;
+    let mut cmd = sanitized_tokio_command(program, SessionEnvScope::UserBus).ok()?;
     let mut child = cmd
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -203,18 +88,12 @@ async fn run_cmd_stdout_bounded(
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
-async fn run_cmd_status_bounded(
-    program: &str,
-    args: &[&str],
-    timeout_secs: u64,
-    include_dbus: bool,
-    include_home: bool,
-) -> bool {
-    let Some(mut cmd) = build_sanitized_session_cmd(program, args, include_dbus, include_home)
-    else {
+async fn run_cmd_status_bounded(program: &str, args: &[&str], timeout_secs: u64) -> bool {
+    let Ok(mut cmd) = sanitized_tokio_command(program, SessionEnvScope::UserBus) else {
         return false;
     };
     let Ok(mut child) = cmd
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -326,8 +205,6 @@ pub async fn apply_audio_xrun_guard(enable: bool) -> Result<AudioGuardApplyOutco
             "pw-metadata",
             &["-n", "settings", "0", "clock.force-quantum", "512"],
             3,
-            false,
-            true,
         )
         .await;
     }
@@ -342,8 +219,6 @@ pub async fn apply_audio_xrun_guard(enable: bool) -> Result<AudioGuardApplyOutco
             "pipewire-pulse.service",
         ],
         8,
-        true,
-        false,
     )
     .await;
 
@@ -363,8 +238,80 @@ pub async fn apply_audio_xrun_guard(enable: bool) -> Result<AudioGuardApplyOutco
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::collections::BTreeMap;
+    use std::env;
+    use std::ffi::OsStr;
+    use std::fs;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Component, Path, PathBuf};
+
+    use tokio::process::Command;
+
+    use crate::polkit::SANITIZED_PKEXEC_PATH;
+
+    fn is_safe_abs_path(val: &OsStr) -> bool {
+        let bytes = val.as_bytes();
+        bytes.starts_with(b"/")
+            && !bytes.iter().any(|&b| b < 0x20 || b == 0x7f)
+            && !Path::new(val)
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+    }
+
+    fn is_safe_dbus_addr(val: &OsStr) -> bool {
+        let bytes = val.as_bytes();
+        !bytes.is_empty()
+            && !bytes.iter().all(u8::is_ascii_whitespace)
+            && !bytes.iter().any(|&b| b < 0x20 || b == 0x7f)
+    }
+
+    fn resolve_bin_in_path_var(bin: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
+        if bin.is_empty() || bin == "." || bin == ".." || bin.contains('/') || bin.contains('\0') {
+            return None;
+        }
+        let path_var = path_var?;
+        env::split_paths(path_var).find_map(|dir| {
+            if dir.as_os_str().is_empty()
+                || !dir.is_absolute()
+                || dir.as_os_str().as_bytes().contains(&0)
+                || dir
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir))
+            {
+                return None;
+            }
+            let candidate = dir.join(bin);
+            fs::metadata(&candidate)
+                .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+                .then_some(candidate)
+        })
+    }
+
+    fn build_sanitized_session_cmd_with(
+        bin: &Path,
+        args: &[&str],
+        xdg_runtime_dir: Option<&OsStr>,
+        dbus_addr: Option<&OsStr>,
+        home_dir: Option<&OsStr>,
+    ) -> Command {
+        let mut cmd = Command::new(bin);
+        cmd.args(args)
+            .env_clear()
+            .env("PATH", SANITIZED_PKEXEC_PATH)
+            .env("LC_ALL", "C")
+            .env("NO_COLOR", "1");
+        if let Some(dir) = xdg_runtime_dir.filter(|v| is_safe_abs_path(v)) {
+            cmd.env("XDG_RUNTIME_DIR", dir);
+        }
+        if let Some(addr) = dbus_addr.filter(|v| is_safe_dbus_addr(v)) {
+            cmd.env("DBUS_SESSION_BUS_ADDRESS", addr);
+        }
+        if let Some(home) = home_dir.filter(|v| is_safe_abs_path(v)) {
+            cmd.env("HOME", home);
+        }
+        cmd
+    }
 
     #[test]
     fn session_cmd_sanitizes_env_and_rejects_unsafe_values() {

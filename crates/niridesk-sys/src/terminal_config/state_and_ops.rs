@@ -28,6 +28,7 @@ use super::other_codecs::{
     render_foot_overrides_ini, render_ghostty_overrides_conf, render_kitty_overrides_conf,
 };
 use crate::app_store_and_netsec::{parse_etc_passwd_for_uid, parse_etc_shells};
+use crate::cmd_env::{SessionEnvScope, sanitized_std_command};
 use crate::db::state_root_dir;
 use crate::fs_safe::resolve_xdg_dir_private_fallback;
 use crate::system_ops::{
@@ -91,10 +92,7 @@ fn read_components_terminal_pref(state_root: &Path) -> Option<String> {
 }
 
 fn query_xdg_default_terminal() -> Option<String> {
-    if !command_in_path("xdg-mime") {
-        return None;
-    }
-    let mut cmd = std::process::Command::new("xdg-mime");
+    let mut cmd = sanitized_std_command("xdg-mime", SessionEnvScope::UserBus).ok()?;
     cmd.args(["query", "default", "x-scheme-handler/terminal"]);
     let out = crate::polkit::run_command_output_bounded_sync(
         cmd,
@@ -418,15 +416,14 @@ pub fn reset_terminal_overrides(kind: TerminalKind) -> Result<(), SystemOpsError
 /// Spawn a detached test window for `kind` in its own POSIX session.
 pub fn launch_test_terminal(kind: TerminalKind) -> Result<(), SystemOpsError> {
     let bin = kind.binary_name();
-    if !command_in_path(bin) {
-        return Err(SystemOpsError::CommandFailed(format!(
-            "terminal emulator '{bin}' is not installed"
-        )));
-    }
-    let mut cmd = std::process::Command::new(bin);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    let mut cmd = sanitized_std_command(bin, SessionEnvScope::WaylandSession).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            SystemOpsError::CommandFailed(format!("terminal emulator '{bin}' is not installed"))
+        } else {
+            SystemOpsError::Io(err)
+        }
+    })?;
+    cmd.stdout(Stdio::null()).stderr(Stdio::null());
     // SAFETY: `pre_exec` runs post-fork pre-exec and invokes only async-signal-safe `libc::setsid()`.
     unsafe {
         cmd.pre_exec(|| {

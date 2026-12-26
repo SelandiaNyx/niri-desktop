@@ -8,11 +8,9 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::process::Command;
 
+use crate::cmd_env::{SessionEnvScope, sanitized_tokio_command};
 use crate::polkit::run_command_output_bounded_async;
-
-use super::units::command_in_path;
 
 /// Cap stdout/stderr captured from `systemd-analyze` and `snapper` probes to 2 MiB.
 const MAX_PROBE_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
@@ -193,12 +191,11 @@ pub fn parse_systemd_analyze_blame(raw: &str, limit: usize) -> Vec<BootBlameEntr
 /// Probe boot duration breakdown and slowest units via `systemd-analyze` (`4s` timeout).
 /// Degrades gracefully inside containers/VMs or when `systemd-analyze` is unavailable.
 pub async fn probe_boot_performance(limit: usize) -> BootPerformanceReport {
-    if !command_in_path("systemd-analyze") {
+    let Ok(mut time_cmd) = sanitized_tokio_command("systemd-analyze", SessionEnvScope::Minimal)
+    else {
         return BootPerformanceReport::default();
-    }
-
-    let mut time_cmd = Command::new("systemd-analyze");
-    time_cmd.arg("time").env("LC_ALL", "C");
+    };
+    time_cmd.arg("time");
     let time_fut = run_command_output_bounded_async(
         time_cmd,
         Duration::from_secs(4),
@@ -206,8 +203,11 @@ pub async fn probe_boot_performance(limit: usize) -> BootPerformanceReport {
         "systemd-analyze time",
     );
 
-    let mut blame_cmd = Command::new("systemd-analyze");
-    blame_cmd.arg("blame").env("LC_ALL", "C");
+    let Ok(mut blame_cmd) = sanitized_tokio_command("systemd-analyze", SessionEnvScope::Minimal)
+    else {
+        return BootPerformanceReport::default();
+    };
+    blame_cmd.arg("blame");
     let blame_fut = run_command_output_bounded_async(
         blame_cmd,
         Duration::from_secs(4),
@@ -349,15 +349,17 @@ pub fn parse_snapper_json(raw: &str, limit: usize) -> Vec<SnapperSnapshotEntry> 
 /// Returns an empty list cleanly on ext4/non-Btrfs setups, missing `snapper`, or when
 /// snapshot listing requires elevated privileges.
 pub async fn probe_snapper_snapshots(limit: usize) -> Vec<SnapperSnapshotEntry> {
-    if limit == 0 || !command_in_path("snapper") {
+    if limit == 0 {
         return Vec::new();
     }
 
+    let Ok(mut list_configs_cmd) = sanitized_tokio_command("snapper", SessionEnvScope::Minimal)
+    else {
+        return Vec::new();
+    };
+    list_configs_cmd.args(["--jsonout", "list-configs"]);
+
     let mut configs = Vec::new();
-    let mut list_configs_cmd = Command::new("snapper");
-    list_configs_cmd
-        .args(["--jsonout", "list-configs"])
-        .env("LC_ALL", "C");
     if let Ok(out) = run_command_output_bounded_async(
         list_configs_cmd,
         Duration::from_secs(2),
@@ -389,25 +391,27 @@ pub async fn probe_snapper_snapshots(limit: usize) -> Vec<SnapperSnapshotEntry> 
 
     let mut all_entries = Vec::new();
     if configs.is_empty() {
-        let mut list_cmd = Command::new("snapper");
-        list_cmd.args(["--jsonout", "list"]).env("LC_ALL", "C");
-        if let Ok(out) = run_command_output_bounded_async(
-            list_cmd,
-            Duration::from_secs(3),
-            MAX_PROBE_OUTPUT_BYTES,
-            "snapper list",
-        )
-        .await
-            && out.status.success()
-        {
-            all_entries.extend(parse_snapper_json(&String::from_utf8_lossy(&out.stdout), limit));
+        if let Ok(mut list_cmd) = sanitized_tokio_command("snapper", SessionEnvScope::Minimal) {
+            list_cmd.args(["--jsonout", "list"]);
+            if let Ok(out) = run_command_output_bounded_async(
+                list_cmd,
+                Duration::from_secs(3),
+                MAX_PROBE_OUTPUT_BYTES,
+                "snapper list",
+            )
+            .await
+                && out.status.success()
+            {
+                all_entries.extend(parse_snapper_json(&String::from_utf8_lossy(&out.stdout), limit));
+            }
         }
     } else {
         for cfg in configs.into_iter().take(4) {
-            let mut list_cfg_cmd = Command::new("snapper");
-            list_cfg_cmd
-                .args(["--jsonout", "-c", &cfg, "list"])
-                .env("LC_ALL", "C");
+            let Ok(mut list_cfg_cmd) = sanitized_tokio_command("snapper", SessionEnvScope::Minimal)
+            else {
+                break;
+            };
+            list_cfg_cmd.args(["--jsonout", "-c", &cfg, "list"]);
             if let Ok(out) = run_command_output_bounded_async(
                 list_cfg_cmd,
                 Duration::from_secs(3),

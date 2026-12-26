@@ -6,16 +6,15 @@
 //!   for an interactive user terminal.
 //! - **Safety boundaries**: Strictly rejects flag-injection package names and inserts `--` before
 //!   package arguments. Generates `-S --needed --` (never `-Sy <pkg>` partial upgrades) and
-//!   `-Rn --` (never blind `-Rns` cascade removals). All read-only subprocesses use `LC_ALL=C`
-//!   and execute via `run_command_output_bounded_async` (null stdin, `kill_on_drop(true)`, bounded
-//!   timeouts and output caps).
+//!   `-Rn --` (never blind `-Rns` cascade removals). All read-only subprocesses run via
+//!   `crate::cmd_env::sanitized_tokio_command` (`Minimal`: cleared env, `LC_ALL=C`, null stdin,
+//!   `kill_on_drop(true)`) and `run_command_output_bounded_async` (bounded timeouts and output caps).
 
 use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
 
-use tokio::process::Command;
-
+use crate::cmd_env::{SessionEnvScope, sanitized_tokio_command};
 use crate::polkit::run_command_output_bounded_async;
 use crate::system_ops::{SystemOpsError, command_in_path, resolve_installed_terminal_exec_argv};
 
@@ -109,11 +108,10 @@ pub fn build_terminal_uninstall_command(packages: &[&str]) -> Result<Vec<String>
 /// `checkupdates`) executed concurrently with bounded timeouts and output caps.
 pub async fn probe_arch_packages(run_checkupdates: bool) -> ArchPackageReport {
     let orphan_fut = async {
-        if !command_in_path("pacman") {
+        let Ok(mut cmd) = sanitized_tokio_command("pacman", SessionEnvScope::Minimal) else {
             return Vec::new();
-        }
-        let mut cmd = Command::new("pacman");
-        cmd.arg("-Qtdq").env("LC_ALL", "C");
+        };
+        cmd.arg("-Qtdq");
         // Timeout, I/O error, and non-zero exit (e.g. no orphans) all degrade to an empty list.
         match run_command_output_bounded_async(
             cmd,
@@ -134,11 +132,10 @@ pub async fn probe_arch_packages(run_checkupdates: bool) -> ArchPackageReport {
     };
 
     let foreign_fut = async {
-        if !command_in_path("pacman") {
+        let Ok(mut cmd) = sanitized_tokio_command("pacman", SessionEnvScope::Minimal) else {
             return HashSet::new();
-        }
-        let mut cmd = Command::new("pacman");
-        cmd.arg("-Qmq").env("LC_ALL", "C");
+        };
+        cmd.arg("-Qmq");
         // Timeout, I/O error, and non-zero exit degrade to an empty set.
         match run_command_output_bounded_async(
             cmd,
@@ -159,11 +156,12 @@ pub async fn probe_arch_packages(run_checkupdates: bool) -> ArchPackageReport {
     };
 
     let updates_fut = async {
-        if !run_checkupdates || !command_in_path("checkupdates") {
+        if !run_checkupdates {
             return Vec::new();
         }
-        let mut cmd = Command::new("checkupdates");
-        cmd.env("LC_ALL", "C");
+        let Ok(cmd) = sanitized_tokio_command("checkupdates", SessionEnvScope::Minimal) else {
+            return Vec::new();
+        };
         // Timeout, I/O error, and non-zero exit (e.g. exit 2 = up to date) degrade to empty.
         match run_command_output_bounded_async(
             cmd,

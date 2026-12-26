@@ -12,11 +12,11 @@
 
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::cmd_env::{SessionEnvScope, resolve_abs_bin_in_path, sanitized_std_command};
 use crate::polkit::{run_command_output_bounded_sync, run_pkexec_sync};
 use crate::system_ops::SystemOpsError;
 
@@ -203,10 +203,7 @@ pub fn parse_snapper_status_diff(stdout: &str) -> Vec<SnapperFileChange> {
 }
 
 fn snapper_installed() -> bool {
-    std::env::var_os("PATH").is_some_and(|paths| {
-        std::env::split_paths(&paths)
-            .any(|d| !d.as_os_str().is_empty() && d.is_absolute() && d.join("snapper").is_file())
-    })
+    resolve_abs_bin_in_path("snapper").is_some()
 }
 
 /// Probe Snapper configs and snapshots for `config` (defaults to first config when empty).
@@ -234,9 +231,18 @@ pub fn probe_snapper_inventory(config: &str) -> SnapperInventory {
             error: Some("invalid snapper config name".into()),
         };
     }
-    let mut cmd = Command::new("snapper");
-    cmd.args(["-c", chosen, "--csvout", "list"])
-        .env("LC_ALL", "C");
+    let mut cmd = match sanitized_std_command("snapper", SessionEnvScope::Minimal) {
+        Ok(cmd) => cmd,
+        Err(e) => {
+            return SnapperInventory {
+                snapper_installed: true,
+                configs,
+                snapshots: Vec::new(),
+                error: Some(e.to_string()),
+            };
+        }
+    };
+    cmd.args(["-c", chosen, "--csvout", "list"]);
     match run_command_output_bounded_sync(cmd, Duration::from_secs(5), 256 * 1024, "snapper list") {
         Ok(out) if out.status.success() => SnapperInventory {
             snapper_installed: true,
@@ -266,9 +272,8 @@ pub fn query_snapper_diff(
     post_id: u32,
 ) -> Result<Vec<SnapperFileChange>, SystemOpsError> {
     let cfg = validate_snapper_config_name(config)?;
-    let mut cmd = Command::new("snapper");
-    cmd.args(["-c", cfg, "status", &format!("{pre_id}..{post_id}")])
-        .env("LC_ALL", "C");
+    let mut cmd = sanitized_std_command("snapper", SessionEnvScope::Minimal)?;
+    cmd.args(["-c", cfg, "status", &format!("{pre_id}..{post_id}")]);
     let out = run_command_output_bounded_sync(
         cmd,
         Duration::from_secs(10),
@@ -445,9 +450,8 @@ fn redact_home_paths(raw: &str) -> String {
 
 /// Query sanitized crash summary for `pid` via bounded `coredumpctl --no-pager info`.
 pub fn query_sanitized_coredump_info(pid: u32) -> Result<String, SystemOpsError> {
-    let mut cmd = Command::new("coredumpctl");
-    cmd.args(["--no-pager", "info", &pid.to_string()])
-        .env("LC_ALL", "C");
+    let mut cmd = sanitized_std_command("coredumpctl", SessionEnvScope::Minimal)?;
+    cmd.args(["--no-pager", "info", &pid.to_string()]);
     let out = run_command_output_bounded_sync(
         cmd,
         Duration::from_secs(6),

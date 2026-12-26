@@ -10,7 +10,7 @@ use std::env;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::Command;
+use crate::cmd_env::{SessionEnvScope, sanitized_std_command};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -63,8 +63,10 @@ fn systemd_unit_active_sync(unit: &str) -> bool {
     if !command_in_path("systemctl") {
         return false;
     }
-    let mut cmd = Command::new("systemctl");
-    cmd.args(["is-active", "--quiet", unit]).env("LC_ALL", "C");
+    let Ok(mut cmd) = sanitized_std_command("systemctl", SessionEnvScope::Minimal) else {
+        return false;
+    };
+    cmd.args(["is-active", "--quiet", unit]);
     crate::polkit::run_command_output_bounded_sync(
         cmd,
         Duration::from_secs(2),

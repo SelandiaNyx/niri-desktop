@@ -3,7 +3,9 @@
 
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Component, Path};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,6 +18,37 @@ use super::helpers::{runtime_stage_pid_path, write_runtime_stage_pid};
 use super::session::{ActiveStageState, StageSession};
 
 const STAGE_READY_TIMEOUT: Duration = Duration::from_millis(2500);
+const HAZARDOUS_DAEMON_ENV_VARS: &[&str] = &["LD_PRELOAD", "LD_AUDIT", "BASH_ENV", "ENV", "CDPATH"];
+
+/// Strictly validate a resolved daemon executable path before spawning without `env_clear()`.
+fn validate_daemon_exec_path(path: &Path) -> Result<(), WallpaperError> {
+    let raw = path.as_os_str();
+    let bytes = raw.as_bytes();
+    if bytes.is_empty()
+        || !path.is_absolute()
+        || bytes.iter().any(|&b| b < 0x20 || b == 0x7f)
+        || raw
+            .to_str()
+            .is_some_and(|s| s.chars().any(char::is_control))
+        || path.components().any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(WallpaperError::InvalidConfig(format!(
+            "invalid niridesk-stage executable path: {}",
+            path.display()
+        )));
+    }
+    let meta = fs::metadata(path).map_err(WallpaperError::Io)?;
+    if !meta.is_file() || (meta.permissions().mode() & 0o111) == 0 {
+        return Err(WallpaperError::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "niridesk-stage executable is not an executable regular file: {}",
+                path.display()
+            ),
+        )));
+    }
+    Ok(())
+}
 
 impl StageSession {
     /// Probe for an already-running `niridesk-stage` on `self.socket`, or spawn a detached
@@ -41,7 +74,10 @@ impl StageSession {
                 "niridesk-stage binary not found in NIRIDESK_STAGE_BIN, sibling dir, or $PATH",
             )));
         };
+        validate_daemon_exec_path(&bin)?;
 
+        // Do NOT blind-`env_clear()`: `niridesk-stage` needs Mesa/Vulkan/DRM/Wayland/DBus/XDG/
+        // locale env vars for EGL/GLES rendering. Strip hazardous linker/shell vars instead.
         let mut cmd = std::process::Command::new(&bin);
         cmd.arg("--role")
             .arg(self.desired_role.as_str())
@@ -52,6 +88,9 @@ impl StageSession {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        for var in HAZARDOUS_DAEMON_ENV_VARS {
+            cmd.env_remove(var);
+        }
         // SAFETY: `setsid()`, `close_range()`, and `fcntl()` are async-signal-safe. Setting
         // `CLOSE_RANGE_CLOEXEC` (never immediate close!) keeps Rust std's internal exec-error pipe
         // alive if `execvp` fails, while atomically closing every inherited parent FD `>= 3`

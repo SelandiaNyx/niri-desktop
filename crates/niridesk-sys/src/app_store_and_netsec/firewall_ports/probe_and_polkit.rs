@@ -14,13 +14,12 @@
 
 use std::path::Path;
 
-use tokio::process::Command;
-
 use crate::app_store_and_netsec::{
     POLKIT_SHORT_TIMEOUT, SHORT_PROBE_TIMEOUT, command_in_path, run_pkexec_strict,
 };
+use crate::cmd_env::{SessionEnvScope, sanitized_tokio_command};
 use crate::fs_safe::read_string_bounded_strict;
-use crate::polkit::{SANITIZED_PKEXEC_PATH, run_command_output_bounded_async};
+use crate::polkit::run_command_output_bounded_async;
 use crate::system_ops::{SystemOpsError, parse_ufw_conf_enabled, systemctl_is_active};
 
 use super::rules_parse::{
@@ -35,12 +34,8 @@ const MAX_FIREWALL_PROBE_OUTPUT_BYTES: usize = 256 * 1024;
 pub(super) const MAX_UFW_RULES_BYTES: usize = 512 * 1024;
 
 async fn run_firewall_probe_cmd(bin: &str, args: &[&str], label: &str) -> Option<String> {
-    let mut cmd = Command::new(bin);
-    cmd.args(args)
-        .env_clear()
-        .env("PATH", SANITIZED_PKEXEC_PATH)
-        .env("LC_ALL", "C")
-        .env("NO_COLOR", "1");
+    let mut cmd = sanitized_tokio_command(bin, SessionEnvScope::Minimal).ok()?;
+    cmd.args(args);
     let out = run_command_output_bounded_async(
         cmd,
         SHORT_PROBE_TIMEOUT,

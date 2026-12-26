@@ -27,6 +27,7 @@ use crate::cli::StageEdge;
 use crate::layout::{StageSurfaceGeometry, compute_rail_layout};
 
 use super::dispatch::{FeedbackSource, ScaleTarget, StageWaylandState, SurfaceKind};
+use super::multi_output::safe_u32_size;
 use super::{RAIL_NAMESPACE, SQUIRCLE_P, WALLPAPER_NAMESPACE};
 
 pub(super) fn edge_anchor(edge: StageEdge) -> Anchor {
@@ -210,9 +211,9 @@ pub(super) fn setup_stage_session(
         );
         rail_layer_surface.set_anchor(edge_anchor(edge));
         if edge.is_vertical() {
-            rail_layer_surface.set_size(thickness as u32, 0);
+            rail_layer_surface.set_size(safe_u32_size(thickness), 0);
         } else {
-            rail_layer_surface.set_size(0, thickness as u32);
+            rail_layer_surface.set_size(0, safe_u32_size(thickness));
         }
         rail_layer_surface.set_exclusive_zone(initial_ez);
         rail_layer_surface.set_keyboard_interactivity(KeyboardInteractivity::None);
@@ -297,9 +298,9 @@ pub(super) fn setup_stage_session(
     if let Some(rail_layer_surface) = rail_layer_surface.as_ref() {
         rail_layer_surface.set_exclusive_zone(effective_ez);
         if edge.is_vertical() {
-            rail_layer_surface.set_size(layout.surface_width as u32, 0);
+            rail_layer_surface.set_size(safe_u32_size(layout.surface_width), 0);
         } else {
-            rail_layer_surface.set_size(0, layout.surface_height as u32);
+            rail_layer_surface.set_size(0, safe_u32_size(layout.surface_height));
         }
         state.layout = Some(layout.clone());
     }

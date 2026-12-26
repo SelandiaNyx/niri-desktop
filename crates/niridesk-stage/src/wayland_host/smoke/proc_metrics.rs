@@ -74,6 +74,7 @@ pub(super) fn parse_smaps_rollup(text: &str) -> ProcMemMetrics {
                 line.strip_prefix(key)
                     .and_then(|rest| rest.split_whitespace().next())
                     .and_then(|num| num.parse::<f64>().ok())
+                    .filter(|v| v.is_finite() && *v >= 0.0)
             })
             .unwrap_or(0.0)
             / 1024.0
@@ -256,6 +257,12 @@ Private_Dirty:      1536 kB
         assert!(malformed.rss_mib.abs() < 1e-9);
         assert!(malformed.pss_mib.abs() < 1e-9);
         assert!(malformed.private_dirty_mib.abs() < 1e-9);
+
+        let non_finite =
+            parse_smaps_rollup("Rss: NaN kB\nPss: inf kB\nPrivate_Dirty: -5 kB\n");
+        assert_eq!(non_finite.rss_mib, 0.0);
+        assert_eq!(non_finite.pss_mib, 0.0);
+        assert_eq!(non_finite.private_dirty_mib, 0.0);
     }
 
     #[test]

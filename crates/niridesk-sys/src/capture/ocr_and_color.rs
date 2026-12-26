@@ -13,17 +13,18 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use crate::apps_and_store::{ColorSwatchInfo, eval_omni_expression};
+use crate::cmd_env::{SessionEnvScope, sanitized_tokio_command};
 use crate::db::{ColorSwatchRow, MAX_COLOR_SWATCHES, StateStore, state_root_dir};
 use crate::niri::NiriClient;
 use crate::polkit::{PkexecError, read_async_stream_bounded, run_command_output_bounded_async};
 
 use super::screenshot::{
-    build_niridesk_capture_ocr_args, parse_niridesk_capture_ocr_output,
-    resolve_niridesk_capture_binary,
+    build_niridesk_capture_ocr_args, is_valid_abs_no_parent_env_path,
+    parse_niridesk_capture_ocr_output, sanitized_niridesk_capture_tokio_command,
 };
 use super::{
     CAPTURE_INTERACTIVE_TIMEOUT, CAPTURE_OCR_TIMEOUT, CAPTURE_TOOL_TIMEOUT, CaptureError,
-    command_in_path, current_unix_ms,
+    current_unix_ms,
 };
 
 const MAX_TESSERACT_LIST_LANGS_BYTES: usize = 512 * 1024;
@@ -81,12 +82,25 @@ pub fn parse_tesseract_list_langs(stdout: &str) -> Vec<String> {
     langs
 }
 
+fn build_tesseract_command() -> Result<Command, CaptureError> {
+    let mut cmd = match sanitized_tokio_command("tesseract", SessionEnvScope::Minimal) {
+        Ok(cmd) => cmd,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(CaptureError::MissingTool("tesseract".into()));
+        }
+        Err(err) => return Err(CaptureError::Io(err)),
+    };
+    if let Some(prefix) = std::env::var_os("TESSDATA_PREFIX")
+        && is_valid_abs_no_parent_env_path(&prefix)
+    {
+        cmd.env("TESSDATA_PREFIX", prefix);
+    }
+    Ok(cmd)
+}
+
 /// Query installed Tesseract language packs on the system.
 pub async fn list_installed_tesseract_langs() -> Result<Vec<String>, CaptureError> {
-    if !command_in_path("tesseract") {
-        return Err(CaptureError::MissingTool("tesseract".into()));
-    }
-    let mut cmd = Command::new("tesseract");
+    let mut cmd = build_tesseract_command()?;
     cmd.arg("--list-langs");
     let out = run_command_output_bounded_async(
         cmd,
@@ -180,7 +194,8 @@ pub async fn run_png_bytes_ocr(
         "eng".to_string()
     };
 
-    let mut child = Command::new("tesseract")
+    let mut cmd = build_tesseract_command()?;
+    let mut child = cmd
         .args(["stdin", "stdout", "-l", &lang_spec])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -259,10 +274,8 @@ pub async fn run_screen_ocr(
     preferred_lang: Option<&str>,
     _copy_to_clipboard: bool,
 ) -> Result<OcrOutcome, CaptureError> {
-    let bin = resolve_niridesk_capture_binary()
-        .ok_or_else(|| CaptureError::MissingTool("niridesk-capture".into()))?;
+    let mut cmd = sanitized_niridesk_capture_tokio_command()?;
     let args = build_niridesk_capture_ocr_args(preferred_lang);
-    let mut cmd = Command::new(&bin);
     cmd.args(&args);
     let out = run_command_output_bounded_async(
         cmd,

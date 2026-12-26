@@ -11,10 +11,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use tokio::process::Command;
-
+use crate::cmd_env::{SessionEnvScope, sanitized_tokio_command};
 use crate::polkit::run_command_output_bounded_async;
-use crate::system_ops::command_in_path;
 
 use super::types_and_validation::{
     CursorThemeInfo, FontCatalogSnapshot, IconThemeInfo, default_icon_search_dirs,
@@ -180,12 +178,10 @@ const MAX_COMMAND_OUTPUT_BYTES: usize = 1024 * 1024;
 pub(super) async fn run_bounded_stdout(
     bin: &str,
     args: &[&str],
+    scope: SessionEnvScope,
     timeout: Duration,
 ) -> Option<String> {
-    if !command_in_path(bin) {
-        return None;
-    }
-    let mut cmd = Command::new(bin);
+    let mut cmd = sanitized_tokio_command(bin, scope).ok()?;
     cmd.args(args);
     let out = run_command_output_bounded_async(cmd, timeout, MAX_COMMAND_OUTPUT_BYTES, bin)
         .await
@@ -199,12 +195,23 @@ pub(super) async fn run_bounded_stdout(
 /// Probe installed UI & monospace font families via bounded `fc-list : family`.
 /// Gracefully returns `fontconfig_available = false` when `fc-list` is absent.
 pub async fn probe_font_catalog() -> FontCatalogSnapshot {
-    let Some(all_stdout) = run_bounded_stdout("fc-list", &[":", "family"], FC_LIST_TIMEOUT).await
+    let Some(all_stdout) = run_bounded_stdout(
+        "fc-list",
+        &[":", "family"],
+        SessionEnvScope::Minimal,
+        FC_LIST_TIMEOUT,
+    )
+    .await
     else {
         return FontCatalogSnapshot::default();
     };
-    let mono_stdout =
-        run_bounded_stdout("fc-list", &[":spacing=mono:", "family"], FC_LIST_TIMEOUT).await;
+    let mono_stdout = run_bounded_stdout(
+        "fc-list",
+        &[":spacing=mono:", "family"],
+        SessionEnvScope::Minimal,
+        FC_LIST_TIMEOUT,
+    )
+    .await;
     parse_fc_list_fonts(&all_stdout, mono_stdout.as_deref())
 }
 

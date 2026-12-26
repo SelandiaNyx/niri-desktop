@@ -55,14 +55,17 @@ pub(in crate::hardware) fn query_nvidia_smi_fallback(pci_bdf: &str) -> Option<Nv
     {
         return None;
     }
-    let mut cmd = std::process::Command::new("nvidia-smi");
+    let mut cmd = crate::cmd_env::sanitized_std_command(
+        "nvidia-smi",
+        crate::cmd_env::SessionEnvScope::Minimal,
+    )
+    .ok()?;
     cmd.args([
         "--query-gpu=utilization.gpu,memory.total,memory.used,clocks.gr,clocks.max.gr,power.draw,power.limit,temperature.gpu",
         "--format=csv,noheader,nounits",
         "-i",
         pci_bdf,
-    ])
-    .env("LC_ALL", "C");
+    ]);
     let out = crate::polkit::run_command_output_bounded_sync(
         cmd,
         std::time::Duration::from_millis(800),

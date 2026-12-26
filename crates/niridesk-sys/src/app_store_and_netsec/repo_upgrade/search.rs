@@ -16,13 +16,16 @@
 //!   or deadlock the child pipe.
 
 use std::env;
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::process::Command;
 
 use crate::app_store_and_netsec::command_in_path;
-use crate::polkit::{SANITIZED_PKEXEC_PATH, run_command_output_bounded_async};
+use crate::cmd_env::{SessionEnvScope, sanitized_tokio_command};
+use crate::polkit::run_command_output_bounded_async;
 use crate::system_ops::SystemOpsError;
 
 use super::guard::{build_search_args, validate_arch_package_name, validate_arch_search_query};
@@ -135,23 +138,28 @@ pub fn parse_pacman_ss_output(raw: &str) -> Vec<RepoSearchResult> {
     results
 }
 
+fn is_valid_abs_xdg_path(val: &OsStr) -> bool {
+    let bytes = val.as_bytes();
+    !bytes.is_empty()
+        && !bytes.iter().any(|&b| b < 0x20 || b == 0x7f)
+        && val.to_str().is_none_or(|s| !s.chars().any(char::is_control))
+        && Path::new(val).is_absolute()
+}
+
 async fn run_search_tool(
     bin: &str,
     terms: &[String],
 ) -> Result<(bool, i32, String, String), SystemOpsError> {
     let args = build_search_args(terms);
-    let mut cmd = Command::new(bin);
-    cmd.args(&args)
-        .env_clear()
-        .env("PATH", SANITIZED_PKEXEC_PATH)
-        .env("LC_ALL", "C")
-        .env("NO_COLOR", "1");
+    let mut cmd = sanitized_tokio_command(bin, SessionEnvScope::Minimal)
+        .map_err(|err| SystemOpsError::CommandFailed(err.to_string()))?;
+    cmd.args(&args);
 
-    // AUR helpers may read user config/cache paths; forward only minimal XDG/HOME vars without
-    // passing LD_*, BASH_ENV, locale overrides, or arbitrary environment secrets.
+    // `sanitized_tokio_command` already provides trusted `HOME`. AUR helpers may also read
+    // custom XDG config/cache paths; forward only validated absolute paths free of control chars.
     if bin != "pacman" {
-        for key in ["HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"] {
-            if let Some(val) = env::var_os(key) {
+        for key in ["XDG_CONFIG_HOME", "XDG_CACHE_HOME"] {
+            if let Some(val) = env::var_os(key).filter(|v| is_valid_abs_xdg_path(v)) {
                 cmd.env(key, val);
             }
         }

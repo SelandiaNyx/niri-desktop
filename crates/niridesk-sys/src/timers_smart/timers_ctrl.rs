@@ -11,8 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use tokio::process::Command;
-
+use crate::cmd_env::{SessionEnvScope, sanitized_tokio_command};
 use crate::polkit::{PkexecError, run_command_output_bounded_async};
 use crate::system_ops::SystemOpsError;
 use crate::systemd_ctrl::{list_systemd_unit_enablement, lookup_unit_enablement};
@@ -38,20 +37,19 @@ pub async fn list_systemd_timers(scope: TimerScope) -> Vec<SystemdTimerInfo> {
     }
 
     let user_scope = scope.is_user();
+    let env_scope = if user_scope {
+        SessionEnvScope::UserBus
+    } else {
+        SessionEnvScope::Minimal
+    };
     let now_usec = current_unix_usec();
 
     let timers_json_fut = async {
-        let mut cmd = Command::new("systemctl");
+        let mut cmd = sanitized_tokio_command("systemctl", env_scope).map_err(PkexecError::Io)?;
         if user_scope {
             cmd.arg("--user");
         }
-        cmd.args([
-            "list-timers",
-            "--all",
-            "--no-pager",
-            "--output=json",
-        ])
-        .env("LC_ALL", "C");
+        cmd.args(["list-timers", "--all", "--no-pager", "--output=json"]);
         run_command_output_bounded_async(
             cmd,
             SUBPROCESS_PROBE_TIMEOUT,
@@ -62,7 +60,7 @@ pub async fn list_systemd_timers(scope: TimerScope) -> Vec<SystemdTimerInfo> {
     };
 
     let units_json_fut = async {
-        let mut cmd = Command::new("systemctl");
+        let mut cmd = sanitized_tokio_command("systemctl", env_scope).map_err(PkexecError::Io)?;
         if user_scope {
             cmd.arg("--user");
         }
@@ -72,8 +70,7 @@ pub async fn list_systemd_timers(scope: TimerScope) -> Vec<SystemdTimerInfo> {
             "--all",
             "--no-pager",
             "--output=json",
-        ])
-        .env("LC_ALL", "C");
+        ]);
         run_command_output_bounded_async(
             cmd,
             SUBPROCESS_PROBE_TIMEOUT,
@@ -167,12 +164,18 @@ pub async fn list_systemd_timers(scope: TimerScope) -> Vec<SystemdTimerInfo> {
 }
 
 async fn list_timers_text_fallback(user_scope: bool, scope: TimerScope) -> Vec<SystemdTimerInfo> {
-    let mut cmd = Command::new("systemctl");
+    let env_scope = if user_scope {
+        SessionEnvScope::UserBus
+    } else {
+        SessionEnvScope::Minimal
+    };
+    let Ok(mut cmd) = sanitized_tokio_command("systemctl", env_scope) else {
+        return Vec::new();
+    };
     if user_scope {
         cmd.arg("--user");
     }
-    cmd.args(["list-timers", "--all", "--no-pager"])
-        .env("LC_ALL", "C");
+    cmd.args(["list-timers", "--all", "--no-pager"]);
     let Ok(out) = run_command_output_bounded_async(
         cmd,
         SUBPROCESS_PROBE_TIMEOUT,
@@ -302,8 +305,9 @@ async fn run_systemctl_invocation(
             });
     }
 
-    let mut cmd = Command::new(program);
-    cmd.args(&args).env("LC_ALL", "C");
+    let mut cmd = sanitized_tokio_command(program, SessionEnvScope::UserBus)
+        .map_err(SystemOpsError::Io)?;
+    cmd.args(&args);
 
     let out = run_command_output_bounded_async(cmd, timeout, MAX_TIMER_OUTPUT_BYTES, desc)
         .await

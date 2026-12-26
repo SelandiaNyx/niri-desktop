@@ -10,10 +10,10 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::process::Command;
 
+use crate::cmd_env::{SessionEnvScope, sanitized_tokio_command};
 use crate::polkit::{PkexecError, run_command_output_bounded_async};
-use crate::system_ops::{SystemOpsError, command_in_path, is_safe_systemd_unit_name};
+use crate::system_ops::{SystemOpsError, is_safe_systemd_unit_name};
 
 fn map_bounded_err(err: PkexecError, timeout_msg: impl FnOnce() -> String) -> SystemOpsError {
     match err {
@@ -56,14 +56,21 @@ pub struct SystemdServiceInfo {
 }
 
 pub async fn systemctl_is_active(unit: &str, user_scope: bool) -> bool {
-    if !command_in_path("systemctl") || !is_safe_systemd_unit_name(unit) {
+    if !is_safe_systemd_unit_name(unit) {
         return false;
     }
-    let mut cmd = Command::new("systemctl");
+    let scope = if user_scope {
+        SessionEnvScope::UserBus
+    } else {
+        SessionEnvScope::Minimal
+    };
+    let Ok(mut cmd) = sanitized_tokio_command("systemctl", scope) else {
+        return false;
+    };
     if user_scope {
         cmd.arg("--user");
     }
-    cmd.args(["is-active", unit]).env("LC_ALL", "C");
+    cmd.args(["is-active", unit]);
     let Ok(out) = run_command_output_bounded_async(
         cmd,
         Duration::from_secs(4),
@@ -82,10 +89,16 @@ pub async fn list_systemd_services(
     user_scope: bool,
     keyword_filter: Option<&str>,
 ) -> Result<Vec<SystemdServiceInfo>, SystemOpsError> {
-    if !command_in_path("systemctl") {
-        return Ok(Vec::new());
-    }
-    let mut cmd = Command::new("systemctl");
+    let scope = if user_scope {
+        SessionEnvScope::UserBus
+    } else {
+        SessionEnvScope::Minimal
+    };
+    let mut cmd = match sanitized_tokio_command("systemctl", scope) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(SystemOpsError::Io(e)),
+    };
     if user_scope {
         cmd.arg("--user");
     }
@@ -95,8 +108,7 @@ pub async fn list_systemd_services(
         "--all",
         "--no-pager",
         "--output=json",
-    ])
-    .env("LC_ALL", "C");
+    ]);
     let out = run_command_output_bounded_async(
         cmd,
         Duration::from_secs(8),
@@ -166,9 +178,8 @@ pub async fn control_systemd_user_unit(
             "invalid systemd unit identifier: {unit}"
         )));
     }
-    let mut cmd = Command::new("systemctl");
-    cmd.args(["--user", action.as_cli_verb(), unit])
-        .env("LC_ALL", "C");
+    let mut cmd = sanitized_tokio_command("systemctl", SessionEnvScope::UserBus)?;
+    cmd.args(["--user", action.as_cli_verb(), unit]);
     let out = run_command_output_bounded_async(
         cmd,
         Duration::from_secs(15),
@@ -358,11 +369,17 @@ pub fn parse_journalctl_json_lines(ndjson: &str, keyword_filter: &str) -> Vec<Jo
 pub async fn query_journalctl_logs(
     filter: &JournalLogFilter,
 ) -> Result<Vec<JournalLogEntry>, SystemOpsError> {
-    if !command_in_path("journalctl") {
-        return Ok(Vec::new());
-    }
     let limit = filter.limit.clamp(1, 500);
-    let mut cmd = Command::new("journalctl");
+    let scope = if filter.user_scope {
+        SessionEnvScope::UserBus
+    } else {
+        SessionEnvScope::Minimal
+    };
+    let mut cmd = match sanitized_tokio_command("journalctl", scope) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(SystemOpsError::Io(e)),
+    };
     if filter.user_scope {
         cmd.arg("--user");
     }
@@ -375,8 +392,6 @@ pub async fn query_journalctl_logs(
     if let Some(prio) = filter.max_priority {
         cmd.args(["-p", &prio.min(7).to_string()]);
     }
-
-    cmd.env("LC_ALL", "C");
     let out = run_command_output_bounded_async(
         cmd,
         Duration::from_secs(8),

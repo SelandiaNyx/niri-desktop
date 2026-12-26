@@ -12,8 +12,10 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 use std::time::Duration;
+
+use crate::cmd_env::{SessionEnvScope, sanitized_std_command};
 
 use crate::db::state_root_dir;
 use crate::system_ops::{SystemOpsError, create_config_backup_bytes};
@@ -95,8 +97,9 @@ pub(crate) fn run_command_timeout(
     args: &[&str],
     timeout: Duration,
 ) -> Result<Output, SystemOpsError> {
-    let mut cmd = Command::new(program);
-    cmd.args(args).env("LC_ALL", "C");
+    let mut cmd = sanitized_std_command(program, SessionEnvScope::Minimal)
+        .map_err(|err| SystemOpsError::CommandFailed(err.to_string()))?;
+    cmd.args(args);
     crate::polkit::run_command_output_bounded_sync(
         cmd,
         timeout,

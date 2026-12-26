@@ -6,12 +6,13 @@
 use std::collections::HashMap;
 use std::env;
 use std::fs;
+use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
 use serde_json::Value;
-use tokio::process::Command;
 
+use crate::cmd_env::{SessionEnvScope, sanitized_tokio_command};
 use crate::polkit::{PkexecError, run_command_output_bounded_async};
 use crate::system_ops::{SystemOpsError, SystemdUnitAction};
 
@@ -151,7 +152,7 @@ pub async fn control_systemd_unit(
 ) -> Result<(), SystemOpsError> {
     let (program, args) = build_systemd_control_invocation(unit, user_scope, action)?;
 
-    if !command_in_path("systemctl") {
+    if !user_scope && !command_in_path("systemctl") {
         return Err(SystemOpsError::CommandFailed(
             "systemctl is not available in PATH".into(),
         ));
@@ -182,8 +183,14 @@ pub async fn control_systemd_unit(
         };
     }
 
-    let mut cmd = Command::new(program);
-    cmd.args(&args).env("LC_ALL", "C");
+    let mut cmd = sanitized_tokio_command(program, SessionEnvScope::UserBus).map_err(|err| {
+        if err.kind() == io::ErrorKind::NotFound {
+            SystemOpsError::CommandFailed("systemctl is not available in PATH".into())
+        } else {
+            SystemOpsError::Io(err)
+        }
+    })?;
+    cmd.args(&args);
 
     let label = format!("{program} {} {unit}", action.as_cli_verb());
     let out = run_command_output_bounded_async(
@@ -271,10 +278,14 @@ pub fn lookup_unit_enablement<'a>(
 /// Query systemd boot enablement states (`enabled`, `disabled`, `static`, `masked`, etc.)
 /// for user or system `.service`/`.timer` units with a 5s timeout and graceful empty fallback.
 pub async fn list_systemd_unit_enablement(user_scope: bool) -> HashMap<String, String> {
-    if !command_in_path("systemctl") {
+    let scope = if user_scope {
+        SessionEnvScope::UserBus
+    } else {
+        SessionEnvScope::Minimal
+    };
+    let Ok(mut cmd) = sanitized_tokio_command("systemctl", scope) else {
         return HashMap::new();
-    }
-    let mut cmd = Command::new("systemctl");
+    };
     if user_scope {
         cmd.arg("--user");
     }
@@ -283,8 +294,7 @@ pub async fn list_systemd_unit_enablement(user_scope: bool) -> HashMap<String, S
         "--type=service,timer",
         "--no-pager",
         "--output=json",
-    ])
-    .env("LC_ALL", "C");
+    ]);
 
     let label = if user_scope {
         "systemctl --user list-unit-files"
@@ -335,17 +345,22 @@ pub async fn inspect_systemd_unit_definition(
             "invalid systemd unit identifier: {unit}"
         )));
     }
-    if !command_in_path("systemctl") {
-        return Err(SystemOpsError::CommandFailed(
-            "systemctl is not available in PATH".into(),
-        ));
-    }
-
-    let mut cmd = Command::new("systemctl");
+    let scope = if user_scope {
+        SessionEnvScope::UserBus
+    } else {
+        SessionEnvScope::Minimal
+    };
+    let mut cmd = sanitized_tokio_command("systemctl", scope).map_err(|err| {
+        if err.kind() == io::ErrorKind::NotFound {
+            SystemOpsError::CommandFailed("systemctl is not available in PATH".into())
+        } else {
+            SystemOpsError::Io(err)
+        }
+    })?;
     if user_scope {
         cmd.arg("--user");
     }
-    cmd.args(["cat", "--no-pager", unit]).env("LC_ALL", "C");
+    cmd.args(["cat", "--no-pager", unit]);
 
     let label = if user_scope {
         format!("systemctl --user cat {unit}")

@@ -8,7 +8,8 @@
 //! - **Explicitly does NOT own**: `AudioController` state (`mod.rs`), `libpulse` mixer operations
 //!   (`mixer.rs`), or persistent WirePlumber/PipeWire drop-in configs (`audio_guard.rs`).
 //! - **Safety & degradation invariants**:
-//!   - Every `pw-metadata` subprocess runs via `crate::polkit::run_command_output_bounded_async`
+//!   - Every `pw-metadata` subprocess runs via `crate::cmd_env::sanitized_tokio_command`
+//!     (`SessionEnvScope::UserBus`) and `crate::polkit::run_command_output_bounded_async`
 //!     with `LC_ALL=C`, `Stdio::null()` stdin, `kill_on_drop(true)`, a `256 KiB` output cap,
 //!     and a `4 s` timeout.
 //!   - Failed queries degrade silently to `PipeWireClockSettings::default()`; forced values of `0`
@@ -17,9 +18,8 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use tokio::process::Command;
-
 use crate::audio::{AudioError, PipeWireClockSettings};
+use crate::cmd_env::{SessionEnvScope, sanitized_tokio_command};
 use crate::polkit::{PkexecError, run_command_output_bounded_async};
 
 const PW_METADATA_TIMEOUT: Duration = Duration::from_secs(4);
@@ -39,8 +39,10 @@ pub fn is_relevant_pactl_event(line: &str) -> bool {
 
 /// Read PipeWire runtime clock settings via `pw-metadata -n settings 0`.
 pub async fn query_pipewire_clock_settings() -> PipeWireClockSettings {
-    let mut cmd = Command::new("pw-metadata");
-    cmd.args(["-n", "settings", "0"]).env("LC_ALL", "C");
+    let Ok(mut cmd) = sanitized_tokio_command("pw-metadata", SessionEnvScope::UserBus) else {
+        return PipeWireClockSettings::default();
+    };
+    cmd.args(["-n", "settings", "0"]);
     let Ok(output) = run_command_output_bounded_async(
         cmd,
         PW_METADATA_TIMEOUT,
@@ -92,9 +94,9 @@ pub fn parse_pw_metadata_settings(stdout: &str) -> PipeWireClockSettings {
 }
 
 pub(super) async fn run_pw_metadata_set(key: &str, value: &str) -> Result<(), AudioError> {
-    let mut cmd = Command::new("pw-metadata");
-    cmd.args(["-n", "settings", "0", key, value])
-        .env("LC_ALL", "C");
+    let mut cmd = sanitized_tokio_command("pw-metadata", SessionEnvScope::UserBus)
+        .map_err(AudioError::Io)?;
+    cmd.args(["-n", "settings", "0", key, value]);
     let output = run_command_output_bounded_async(
         cmd,
         PW_METADATA_TIMEOUT,

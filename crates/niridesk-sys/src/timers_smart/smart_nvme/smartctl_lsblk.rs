@@ -15,9 +15,9 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use serde_json::Value;
-use tokio::process::Command;
 
-use crate::polkit::{SANITIZED_PKEXEC_PATH, run_command_output_bounded_async};
+use crate::cmd_env::{SessionEnvScope, sanitized_tokio_command};
+use crate::polkit::run_command_output_bounded_async;
 use crate::timers_smart::{SUBPROCESS_PROBE_TIMEOUT, command_in_path};
 
 use super::sanitize::{
@@ -249,12 +249,10 @@ pub(super) async fn probe_single_smartctl_readonly(dev_path: &str) -> SmartCtlPa
     }
 
     // Strictly read-only unprivileged invocation: never auto-invoke `sudo` or `pkexec`.
-    let mut cmd = Command::new("smartctl");
-    cmd.args(["-j", "-H", "-A", "--", dev_path])
-        .env_clear()
-        .env("PATH", SANITIZED_PKEXEC_PATH)
-        .env("LC_ALL", "C")
-        .env("NO_COLOR", "1");
+    let Ok(mut cmd) = sanitized_tokio_command("smartctl", SessionEnvScope::Minimal) else {
+        return empty_smartctl_parsed(SmartHealthStatus::Unsupported, None);
+    };
+    cmd.args(["-j", "-H", "-A", "--", dev_path]);
 
     let Ok(out) = run_command_output_bounded_async(
         cmd,

@@ -11,9 +11,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::process::Command;
 
 use crate::audio::AudioError;
+use crate::cmd_env::{SessionEnvScope, sanitized_tokio_command};
 
 use super::cards::command_exists_in_path;
 use super::{
@@ -383,36 +383,40 @@ pub async fn apply_echo_cancel_guard(
     .await
     .map_err(|e| AudioError::Io(std::io::Error::other(e.to_string())))??;
 
-    let mut cmd = Command::new("systemctl");
-    cmd.args(["--user", "try-restart", "pipewire.service"])
-        .env("LC_ALL", "C");
-    let (service_restarted, restart_notice) = match crate::polkit::run_command_output_bounded_async(
-        cmd,
-        Duration::from_secs(SYSTEMCTL_TIMEOUT_SECS),
-        1024 * 1024,
-        "systemctl --user try-restart pipewire.service",
-    )
-    .await
-    {
-        Ok(out) if out.status.success() => (true, None),
-        Ok(out) => {
-            let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            (
-                false,
-                Some(if err_txt.is_empty() {
-                    format!("systemctl exited with {}", out.status)
-                } else {
-                    err_txt
-                }),
-            )
-        }
-        Err(crate::polkit::PkexecError::TimedOut { .. }) => (
-            false,
-            Some("systemctl --user try-restart pipewire.service timed out".to_string()),
-        ),
-        Err(crate::polkit::PkexecError::Io(err)) => (false, Some(err.to_string())),
-        Err(err) => (false, Some(err.to_string())),
-    };
+    let (service_restarted, restart_notice) =
+        match sanitized_tokio_command("systemctl", SessionEnvScope::UserBus) {
+            Err(err) => (false, Some(err.to_string())),
+            Ok(mut cmd) => {
+                cmd.args(["--user", "try-restart", "pipewire.service"]);
+                match crate::polkit::run_command_output_bounded_async(
+                    cmd,
+                    Duration::from_secs(SYSTEMCTL_TIMEOUT_SECS),
+                    1024 * 1024,
+                    "systemctl --user try-restart pipewire.service",
+                )
+                .await
+                {
+                    Ok(out) if out.status.success() => (true, None),
+                    Ok(out) => {
+                        let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        (
+                            false,
+                            Some(if err_txt.is_empty() {
+                                format!("systemctl exited with {}", out.status)
+                            } else {
+                                err_txt
+                            }),
+                        )
+                    }
+                    Err(crate::polkit::PkexecError::TimedOut { .. }) => (
+                        false,
+                        Some("systemctl --user try-restart pipewire.service timed out".to_string()),
+                    ),
+                    Err(crate::polkit::PkexecError::Io(err)) => (false, Some(err.to_string())),
+                    Err(err) => (false, Some(err.to_string())),
+                }
+            }
+        };
 
     Ok(EchoCancelApplyOutcome {
         enabled: enable,

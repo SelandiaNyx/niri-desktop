@@ -19,7 +19,9 @@ use crate::cli::StageEdge;
 use crate::rail::rail_edge_margin_px;
 
 use super::super::RAIL_SHADOW_PAD_PX;
+use super::super::multi_output::safe_u32_size;
 use super::super::surfaces::edge_anchor;
+use super::super::theme_resolve::sanitize_error_token;
 use super::DaemonIpcCtx;
 
 /// Move the optical rail to a validated screen edge and reconfigure its layer-shell anchor/size.
@@ -42,9 +44,9 @@ pub(super) fn handle_set_rail_edge(ctx: &mut DaemonIpcCtx<'_>, client_id: usize,
                 *ctx.layout = scene.geometry.clone();
                 rail_layer.set_anchor(edge_anchor(*ctx.active_edge));
                 if ctx.active_edge.is_vertical() {
-                    rail_layer.set_size(ctx.layout.surface_width as u32, 0);
+                    rail_layer.set_size(safe_u32_size(ctx.layout.surface_width), 0);
                 } else {
-                    rail_layer.set_size(0, ctx.layout.surface_height as u32);
+                    rail_layer.set_size(0, safe_u32_size(ctx.layout.surface_height));
                 }
                 rail_layer.set_exclusive_zone(if ctx.rail_ctrl.rail_visible() {
                     ctx.layout.exclusive_zone
@@ -69,7 +71,8 @@ pub(super) fn handle_set_rail_edge(ctx: &mut DaemonIpcCtx<'_>, client_id: usize,
                 client_id,
                 &StageResponse::Error {
                     message: format!(
-                        "invalid rail edge '{edge}' (expected left|right|top|bottom)"
+                        "invalid rail edge '{}' (expected left|right|top|bottom)",
+                        sanitize_error_token(&edge)
                     ),
                 },
             );
@@ -107,9 +110,9 @@ pub(super) fn handle_sync_rail_state(
                 *ctx.layout = scene.geometry.clone();
                 rail_layer.set_anchor(edge_anchor(*ctx.active_edge));
                 if ctx.active_edge.is_vertical() {
-                    rail_layer.set_size(ctx.layout.surface_width as u32, 0);
+                    rail_layer.set_size(safe_u32_size(ctx.layout.surface_width), 0);
                 } else {
-                    rail_layer.set_size(0, ctx.layout.surface_height as u32);
+                    rail_layer.set_size(0, safe_u32_size(ctx.layout.surface_height));
                 }
                 if ctx.rail_ctrl.rail_visible() {
                     *ctx.rail_hidden_committed = false;

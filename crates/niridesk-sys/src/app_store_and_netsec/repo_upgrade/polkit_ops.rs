@@ -18,13 +18,13 @@ use std::fs;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::process::Command;
 
 use crate::app_store_and_netsec::{
     POLKIT_SHORT_TIMEOUT, SHORT_PROBE_TIMEOUT, command_in_path, run_pkexec_captured,
     run_pkexec_strict,
 };
-use crate::polkit::{SANITIZED_PKEXEC_PATH, run_command_output_bounded_async};
+use crate::cmd_env::{SessionEnvScope, sanitized_tokio_command};
+use crate::polkit::run_command_output_bounded_async;
 use crate::system_ops::SystemOpsError;
 use crate::systemd_ctrl::parse_snapper_configs_json;
 
@@ -112,25 +112,22 @@ async fn snapper_has_root_config() -> bool {
     if !command_in_path("snapper") {
         return false;
     }
-    let mut cmd = Command::new("snapper");
-    cmd.args(["--jsonout", "list-configs"])
-        .env_clear()
-        .env("PATH", SANITIZED_PKEXEC_PATH)
-        .env("LC_ALL", "C")
-        .env("NO_COLOR", "1");
+    if let Ok(mut cmd) = sanitized_tokio_command("snapper", SessionEnvScope::Minimal) {
+        cmd.args(["--jsonout", "list-configs"]);
 
-    if let Ok(out) = run_command_output_bounded_async(
-        cmd,
-        SHORT_PROBE_TIMEOUT,
-        MAX_SNAPPER_PROBE_BYTES,
-        "snapper list-configs",
-    )
-    .await
-        && out.status.success()
-    {
-        let configs = parse_snapper_configs_json(&String::from_utf8_lossy(&out.stdout));
-        if configs.iter().any(|c| c == "root") {
-            return true;
+        if let Ok(out) = run_command_output_bounded_async(
+            cmd,
+            SHORT_PROBE_TIMEOUT,
+            MAX_SNAPPER_PROBE_BYTES,
+            "snapper list-configs",
+        )
+        .await
+            && out.status.success()
+        {
+            let configs = parse_snapper_configs_json(&String::from_utf8_lossy(&out.stdout));
+            if configs.iter().any(|c| c == "root") {
+                return true;
+            }
         }
     }
     // Fallback if `/etc/snapper/configs` requires root to read config contents but the node exists.

@@ -3,17 +3,22 @@
 //! - **What this file owns**: `rgb_args_for_desktop_mode`, `find_rgb_binary_in`, isolated bounded
 //!   subprocess runner `run_rgb_cli_bounded`, and `sync_rgb_for_desktop_mode_best_effort`.
 //! - **Explicitly does NOT own**: Direct `hidraw` USB protocol encoding or mode snapshot I/O.
-//! - **Safety boundaries**: Scrubs env (`env_clear()`), isolates process group (`process_group(0)`),
-//!   enforces a 2s hard timeout, rejects relative `PATH` entries and directories, and silently
-//!   degrades to `Ok(())` when `niridesk-rgb` or HID hardware is absent.
+//! - **Safety boundaries**: Validates absolute executable path (no `..` or control bytes), scrubs
+//!   env (`env_clear()` + `LC_ALL=C`, `NO_COLOR=1`, trusted `HOME`, validated absolute `XDG_*`, and
+//!   intentionally NO `PATH`), isolates process group (`process_group(0)`), enforces a 2s hard
+//!   timeout, rejects relative `PATH` entries and directories, and silently degrades to `Ok(())`
+//!   when `niridesk-rgb` or HID hardware is absent.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+
+use crate::fs_safe;
 
 /// Hard timeout for optional out-of-process `niridesk-rgb` hardware lighting sync.
 pub(super) const RGB_SYNC_TIMEOUT: Duration = Duration::from_secs(2);
@@ -90,30 +95,73 @@ fn kill_rgb_process_group_and_reap(child: &mut Child) {
     let _ = child.wait();
 }
 
-/// Run `bin` with a scrubbed environment (`env_clear()` + minimal `HOME`/`XDG_*`), isolated process
-/// group, and strict bounded timeout.
+fn has_no_control_bytes(val: &OsStr) -> bool {
+    let bytes = val.as_bytes();
+    !bytes.is_empty()
+        && !bytes.iter().any(|&b| b < 0x20 || b == 0x7f)
+        && val.to_str().is_none_or(|s| !s.chars().any(char::is_control))
+}
+
+fn is_valid_abs_env_path(val: &OsStr) -> bool {
+    has_no_control_bytes(val) && Path::new(val).is_absolute()
+}
+
+fn is_valid_rgb_binary_path(bin: &Path) -> bool {
+    has_no_control_bytes(bin.as_os_str())
+        && bin.is_absolute()
+        && !bin.components().any(|c| matches!(c, Component::ParentDir))
+        && is_executable_file(bin)
+}
+
+fn resolve_trusted_home_dir() -> Option<OsString> {
+    if let Ok(home) = fs_safe::resolve_home_dir_trusted()
+        && is_valid_abs_env_path(home.as_os_str())
+    {
+        return Some(home.into_os_string());
+    }
+    fs_safe::lookup_effective_user_passwd()
+        .ok()
+        .map(|info| info.home_dir)
+        .filter(|p| is_valid_abs_env_path(p.as_os_str()))
+        .map(PathBuf::into_os_string)
+}
+
+/// Run validated absolute sibling/resolved `bin` with a scrubbed environment (`env_clear()`,
+/// `LC_ALL=C`, `NO_COLOR=1`, trusted `HOME`, validated absolute `XDG_*`, no `PATH`), isolated
+/// process group, and strict bounded timeout.
+///
+/// Uses `Command::new(bin)` directly instead of `crate::cmd_env::sanitized_std_command` because
+/// `bin` is an already-resolved absolute sibling/local path and `PATH` must remain stripped.
 pub(super) fn run_rgb_cli_bounded(
     bin: &Path,
     args: &[&str],
     timeout: Duration,
 ) -> Result<(), String> {
+    if !is_valid_rgb_binary_path(bin) {
+        return Err(format!("rejected invalid rgb binary path: {}", bin.display()));
+    }
+
     let mut cmd = Command::new(bin);
     cmd.args(args)
         .env_clear()
+        .env("LC_ALL", "C")
+        .env("NO_COLOR", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0);
 
+    if let Some(home) = resolve_trusted_home_dir() {
+        cmd.env("HOME", home);
+    }
     for key in [
-        "HOME",
         "XDG_CONFIG_HOME",
         "XDG_STATE_HOME",
         "XDG_DATA_HOME",
         "XDG_CACHE_HOME",
         "XDG_RUNTIME_DIR",
     ] {
-        if let Some(val) = std::env::var_os(key) {
+        if let Some(val) = std::env::var_os(key).filter(|v| is_valid_abs_env_path(v)) {
             cmd.env(key, val);
         }
     }
@@ -179,7 +227,7 @@ pub fn sync_rgb_for_desktop_mode_best_effort(action: &str) -> Result<(), String>
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));
-    let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+    let home_dir = fs_safe::resolve_home_dir_trusted().ok();
     let path_env = std::env::var_os("PATH");
     sync_rgb_for_desktop_mode_in(
         exe_dir.as_deref(),

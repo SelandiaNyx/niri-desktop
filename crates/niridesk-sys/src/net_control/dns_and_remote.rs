@@ -17,8 +17,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
 
-use tokio::process::Command;
-
+use crate::cmd_env::{SessionEnvScope, sanitized_tokio_command};
 use crate::system_ops::SystemOpsError;
 
 use super::{ALLOWED_REMOTE_SERVICE_UNITS, DnsPreset, RemoteServiceKind};
@@ -246,15 +245,12 @@ pub async fn control_remote_service_via_polkit(
 /// Restart the current user's `xdg-desktop-portal.service` (`systemctl --user restart ...`,
 /// 10-second timeout) to recover Wayland screen sharing / remote desktop portals safely.
 pub async fn restart_xdg_portal_user() -> Result<(), SystemOpsError> {
-    if !command_in_path("systemctl") {
-        return Err(SystemOpsError::CommandFailed(
+    let mut cmd = sanitized_tokio_command("systemctl", SessionEnvScope::UserBus).map_err(|_| {
+        SystemOpsError::CommandFailed(
             "systemctl is unavailable to restart xdg-desktop-portal.service".into(),
-        ));
-    }
-
-    let mut cmd = Command::new("systemctl");
-    cmd.args(["--user", "restart", "xdg-desktop-portal.service"])
-        .env("LC_ALL", "C");
+        )
+    })?;
+    cmd.args(["--user", "restart", "xdg-desktop-portal.service"]);
 
     let out = crate::polkit::run_command_output_bounded_async(
         cmd,

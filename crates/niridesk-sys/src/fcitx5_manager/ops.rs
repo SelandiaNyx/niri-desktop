@@ -11,8 +11,7 @@
 use std::env;
 use std::path::Path;
 
-use tokio::process::Command;
-
+use crate::cmd_env::{SessionEnvScope, sanitized_tokio_command};
 use crate::db::state_root_dir;
 use crate::fs_safe::resolve_xdg_dir_private_fallback;
 use crate::input_devices::{probe_fcitx5_diagnostics_in, probe_fcitx5_pid_in, restart_fcitx5};
@@ -331,11 +330,14 @@ pub async fn reload_or_restart_fcitx5() -> Result<Option<u32>, SystemOpsError> {
     let euid = unsafe { libc::geteuid() };
     let running_pid = probe_fcitx5_pid_in(Path::new(PROC_ROOT_PATH), Some(euid));
 
-    if running_pid.is_some() && command_in_path("fcitx5-remote") {
-        let mut remote_cmd = Command::new("fcitx5-remote");
+    if running_pid.is_some()
+        && let Ok(mut remote_cmd) =
+            sanitized_tokio_command("fcitx5-remote", SessionEnvScope::UserBus)
+    {
         remote_cmd.arg("-r");
-        // Preserve session environment (DBUS_SESSION_BUS_ADDRESS / WAYLAND_DISPLAY / XDG_RUNTIME_DIR)
-        // so `fcitx5-remote` reaches the running user daemon; bounded runner handles stdio + kill_on_drop + timeout.
+        // `sanitized_tokio_command` clears env and forwards only validated `UserBus` variables
+        // (`DBUS_SESSION_BUS_ADDRESS`, `XDG_RUNTIME_DIR`) so `fcitx5-remote` reaches the running
+        // user daemon; bounded runner handles stdio + kill_on_drop + timeout.
         let out = run_command_output_bounded_async(
             remote_cmd,
             FCITX5_REMOTE_TIMEOUT,

@@ -10,9 +10,9 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 
-use super::screenshot::resolve_niridesk_capture_binary;
+use super::screenshot::{resolve_niridesk_capture_binary, sanitized_niridesk_capture_tokio_command};
 use super::{CaptureError, command_in_path, default_recordings_dir, unique_capture_path};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -256,8 +256,7 @@ impl ScreenRecorderController {
         if self.active.is_some() {
             return Ok(self.status());
         }
-        let bin = resolve_niridesk_capture_binary()
-            .ok_or_else(|| CaptureError::MissingTool("niridesk-capture".into()))?;
+        let mut cmd = sanitized_niridesk_capture_tokio_command()?;
         if !command_in_path("ffmpeg") {
             return Err(CaptureError::MissingTool("ffmpeg".into()));
         }
@@ -266,9 +265,8 @@ impl ScreenRecorderController {
         let output_path = unique_capture_path(&cfg.output_dir, "Recording", "mp4");
         let args = build_native_recorder_args(cfg, &output_path);
 
-        let child = Command::new(&bin)
+        let child = cmd
             .args(&args)
-            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;

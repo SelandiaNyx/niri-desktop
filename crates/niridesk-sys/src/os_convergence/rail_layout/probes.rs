@@ -3,10 +3,11 @@
 //!
 //! - **Does NOT own**: Config persistence (`config.rs`) or clock formatting (`clock_format.rs`).
 //! - **Safety invariants**:
-//!   - `SystemdUnit` invokes `/usr/bin/systemctl` directly with `env_clear()`, `--`, `1200ms`
+//!   - `SystemdUnit` invokes `systemctl` via `crate::cmd_env::sanitized_std_command` (absolute
+//!     resolution, `env_clear()`, `SAFE_SYSTEM_PATH`, `stdin(Stdio::null())`), `--`, `1200ms`
 //!     timeout + kill-on-timeout, and `128 B` stdout cap; when `user_bus` is true, allowlisted
-//!     `XDG_RUNTIME_DIR` (absolute path, no control bytes) and `DBUS_SESSION_BUS_ADDRESS` (no
-//!     control bytes) are selectively forwarded after `env_clear()` so user-scope D-Bus connects.
+//!     `XDG_RUNTIME_DIR` (absolute, no control chars) and `DBUS_SESSION_BUS_ADDRESS` (non-blank,
+//!     no control chars) are selectively forwarded after `env_clear()`.
 //!   - `FileText` rejects relative paths, `..`, symlinks (`O_NOFOLLOW`), and paths outside
 //!     allowlisted runtime/state/sysfs directories.
 //!   - `LocalTcpPort` connects strictly to loopback `127.0.0.1` with a `200ms` timeout.
@@ -19,6 +20,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+use crate::cmd_env::{SessionEnvScope, sanitized_std_command};
 use crate::fs_safe;
 
 use super::config::{
@@ -105,7 +107,9 @@ fn is_loopback_self_connect(local: SocketAddr, peer: SocketAddr) -> bool {
 }
 
 fn is_safe_runtime_dir(dir: &str) -> bool {
-    dir.starts_with('/') && !dir.bytes().any(|b| b < 0x20 || b == 0x7f)
+    dir.starts_with('/')
+        && !dir.bytes().any(|b| b < 0x20 || b == 0x7f)
+        && !dir.chars().any(char::is_control)
 }
 
 fn build_systemctl_probe_command(
@@ -113,11 +117,9 @@ fn build_systemctl_probe_command(
     user_bus: bool,
     xdg_runtime_dir: Option<&str>,
     dbus_session_addr: Option<&str>,
-) -> Command {
-    let mut cmd = Command::new("/usr/bin/systemctl");
-    cmd.env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("LC_ALL", "C");
+) -> std::io::Result<Command> {
+    // Use Minimal so caller-supplied (or test-injected) bus env is never shadowed by host env.
+    let mut cmd = sanitized_std_command("systemctl", SessionEnvScope::Minimal)?;
     if user_bus {
         cmd.arg("--user");
         if let Some(dir) = xdg_runtime_dir
@@ -128,12 +130,13 @@ fn build_systemctl_probe_command(
         if let Some(addr) = dbus_session_addr
             && !addr.trim().is_empty()
             && !addr.bytes().any(|b| b < 0x20 || b == 0x7f)
+            && !addr.chars().any(char::is_control)
         {
             cmd.env("DBUS_SESSION_BUS_ADDRESS", addr);
         }
     }
     cmd.args(["is-active", "--", unit.trim()]);
-    cmd
+    Ok(cmd)
 }
 
 fn probe_systemd_unit(unit: &str, user_bus: bool) -> (bool, String) {
@@ -158,12 +161,14 @@ fn probe_systemd_unit(unit: &str, user_bus: bool) -> (bool, String) {
     } else {
         None
     };
-    let cmd = build_systemctl_probe_command(
+    let Ok(cmd) = build_systemctl_probe_command(
         unit,
         user_bus,
         xdg_runtime_dir.as_deref(),
         dbus_session_addr.as_deref(),
-    );
+    ) else {
+        return (false, "systemctl unavailable".to_string());
+    };
 
     let out = match crate::polkit::run_command_output_bounded_sync(
         cmd,
@@ -377,6 +382,7 @@ pub fn evaluate_enabled_capsules(cfg: &RailLayoutConfig) -> Vec<EvaluatedRailCap
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cmd_env::SAFE_SYSTEM_PATH;
     use std::collections::HashMap;
     use std::ffi::OsStr;
 
@@ -398,11 +404,12 @@ mod tests {
             false,
             Some("/run/user/1000"),
             Some("unix:path=/run/user/1000/bus"),
-        );
+        )
+        .unwrap();
         let sys_args: Vec<&OsStr> = sys_cmd.get_args().collect();
         assert_eq!(sys_args, vec!["is-active", "--", "sshd.service"]);
         let sys_envs = env_map(&sys_cmd);
-        assert_eq!(sys_envs.get("PATH"), Some(&Some("/usr/bin:/bin".into())));
+        assert_eq!(sys_envs.get("PATH"), Some(&Some(SAFE_SYSTEM_PATH.into())));
         assert_eq!(sys_envs.get("LC_ALL"), Some(&Some("C".into())));
         assert!(!sys_envs.contains_key("XDG_RUNTIME_DIR"));
         assert!(!sys_envs.contains_key("DBUS_SESSION_BUS_ADDRESS"));
@@ -412,7 +419,8 @@ mod tests {
             true,
             Some("/run/user/1000"),
             Some("unix:path=/run/user/1000/bus"),
-        );
+        )
+        .unwrap();
         let user_args: Vec<&OsStr> = user_cmd.get_args().collect();
         assert_eq!(user_args, vec!["--user", "is-active", "--", "pipewire.service"]);
         let user_envs = env_map(&user_cmd);
@@ -439,7 +447,8 @@ mod tests {
                     true,
                     Some(bad_rt),
                     Some(bad_bus),
-                );
+                )
+                .unwrap();
                 let envs = env_map(&cmd);
                 assert!(
                     !envs.contains_key("XDG_RUNTIME_DIR"),

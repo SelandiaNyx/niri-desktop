@@ -7,15 +7,15 @@
 //! - **Does NOT own**: `/proc/bus/input/devices` parsing (`proc_input.rs`), extended MIME roles
 //!   (`mime_roles.rs`), or profile mutation/addon management (`fcitx5_manager/`).
 //! - **Safety boundaries**: Caps profile reads and subprocess output at `256 KiB` (via
-//!   `run_command_output_bounded_async`), resolves absolute binaries, runs `systemctl --user` with
-//!   `env_clear()` + validated `XDG_RUNTIME_DIR`/`DBUS_SESSION_BUS_ADDRESS` + `Stdio::null()`,
-//!   enforces `FCITX5_RESTART_TIMEOUT` / `SUBPROCESS_TIMEOUT`, `kill_on_drop(true)`, and bounded
-//!   reap, and executes only async-signal-safe `libc::setsid()` in `pre_exec`.
+//!   `run_command_output_bounded_async`), resolves absolute binaries via `crate::cmd_env`, runs
+//!   `systemctl --user` under `SessionEnvScope::UserBus` and `fcitx5`/`fcitx5-configtool` under
+//!   `SessionEnvScope::WaylandSession`, enforces `FCITX5_RESTART_TIMEOUT` / `SUBPROCESS_TIMEOUT`,
+//!   `kill_on_drop(true)`, and bounded reap, and executes only async-signal-safe `libc::setsid()`
+//!   in `pre_exec`.
 
 use std::collections::BTreeMap;
-use std::ffi::{OsStr, OsString};
-use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt, process::CommandExt};
-use std::path::{Component, Path, PathBuf};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use std::{env, fs};
@@ -23,8 +23,11 @@ use std::{env, fs};
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
+use crate::cmd_env::{
+    SessionEnvScope, resolve_abs_bin_in_path, sanitized_std_command, sanitized_tokio_command,
+};
 use crate::fs_safe::{effective_uid, resolve_xdg_dir_private_fallback};
-use crate::polkit::{PkexecError, SANITIZED_PKEXEC_PATH, run_command_output_bounded_async};
+use crate::polkit::{PkexecError, run_command_output_bounded_async};
 use crate::system_ops::{SystemOpsError, command_in_path};
 
 use super::proc_input::{MAX_TEXT_FILE_BYTES, SUBPROCESS_TIMEOUT, read_bounded_utf8};
@@ -325,10 +328,8 @@ pub fn open_fcitx5_config() -> Result<(), SystemOpsError> {
             "fcitx5-configtool is not installed".into(),
         ));
     };
-    let mut cmd = std::process::Command::new(bin);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    let mut cmd = sanitized_std_command(bin, SessionEnvScope::WaylandSession)?;
+    cmd.stdout(Stdio::null()).stderr(Stdio::null());
     // SAFETY: `pre_exec` runs in the forked child before `exec` and invokes only async-signal-safe `libc::setsid()`.
     unsafe {
         cmd.pre_exec(|| {
@@ -372,68 +373,25 @@ pub fn open_fcitx5_config() -> Result<(), SystemOpsError> {
     Ok(())
 }
 
-fn resolve_bin_in_path(bin: &str) -> Option<PathBuf> {
-    if bin.is_empty() || bin == "." || bin == ".." || bin.contains('/') || bin.contains('\0') {
-        return None;
-    }
-    env::split_paths(&env::var_os("PATH")?).find_map(|dir| {
-        if !dir.is_absolute()
-            || dir.as_os_str().as_bytes().contains(&0)
-            || dir.components().any(|c| matches!(c, Component::ParentDir))
-        {
-            return None;
+fn build_sanitized_systemctl_cmd(args: &[&str]) -> std::io::Result<Command> {
+    let mut cmd = sanitized_tokio_command("systemctl", SessionEnvScope::UserBus)?;
+    if env::var_os("XDG_RUNTIME_DIR").is_none() {
+        let fallback = format!("/run/user/{}", effective_uid());
+        if Path::new(&fallback).is_dir() {
+            cmd.env("XDG_RUNTIME_DIR", fallback);
         }
-        let cand = dir.join(bin);
-        fs::metadata(&cand)
-            .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
-            .then_some(cand)
-    })
+    }
+    cmd.args(args);
+    Ok(cmd)
 }
 
-fn build_sanitized_systemctl_cmd(bin: &Path, args: &[&str]) -> Command {
-    let no_ctrl = |v: &OsStr| !v.as_bytes().iter().any(|&b| b < 0x20 || b == 0x7f);
-    let safe_rt = |v: &OsStr| {
-        v.as_bytes().starts_with(b"/")
-            && no_ctrl(v)
-            && !Path::new(v)
-                .components()
-                .any(|c| matches!(c, Component::ParentDir))
-    };
-    let mut cmd = Command::new(bin);
-    cmd.args(args)
-        .env_clear()
-        .env("PATH", SANITIZED_PKEXEC_PATH)
-        .env("LC_ALL", "C")
-        .env("NO_COLOR", "1");
-    if let Some(dir) = env::var_os("XDG_RUNTIME_DIR")
-        .filter(|v| safe_rt(v))
-        .or_else(|| {
-            let p = format!("/run/user/{}", effective_uid());
-            Path::new(&p).is_dir().then_some(OsString::from(p))
-        })
-    {
-        cmd.env("XDG_RUNTIME_DIR", dir);
-    }
-    if let Some(addr) = env::var_os("DBUS_SESSION_BUS_ADDRESS")
-        .filter(|v| !v.as_bytes().iter().all(u8::is_ascii_whitespace) && no_ctrl(v))
-    {
-        cmd.env("DBUS_SESSION_BUS_ADDRESS", addr);
-    }
-    cmd
-}
-
-async fn is_fcitx5_unit_active(systemctl_bin: &Path) -> bool {
-    let mut cmd = build_sanitized_systemctl_cmd(
-        systemctl_bin,
-        &["--user", "is-active", "--quiet", "fcitx5.service"],
-    );
-    let Ok(mut child) = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
+async fn is_fcitx5_unit_active() -> bool {
+    let Ok(mut cmd) =
+        build_sanitized_systemctl_cmd(&["--user", "is-active", "--quiet", "fcitx5.service"])
     else {
+        return false;
+    };
+    let Ok(mut child) = cmd.stdout(Stdio::null()).stderr(Stdio::null()).spawn() else {
         return false;
     };
     let Ok(wait_res) = tokio::time::timeout(SUBPROCESS_TIMEOUT, child.wait()).await else {
@@ -453,20 +411,18 @@ async fn is_fcitx5_unit_active(systemctl_bin: &Path) -> bool {
 
 /// Safely restart or launch the user's `fcitx5` daemon and return its updated PID if running.
 pub async fn restart_fcitx5() -> Result<Option<u32>, SystemOpsError> {
-    let Some(fcitx5_bin) = resolve_bin_in_path("fcitx5") else {
+    if resolve_abs_bin_in_path("fcitx5").is_none() {
         return Err(SystemOpsError::CommandFailed("fcitx5 is not installed".into()));
-    };
+    }
     // Honor systemd user supervision if active (some desktop setups run `fcitx5.service`).
-    let systemd_bin = match resolve_bin_in_path("systemctl") {
-        Some(bin) if is_fcitx5_unit_active(&bin).await => Some(bin),
-        _ => None,
-    };
-    let (cmd, label) = if let Some(bin) = systemd_bin {
-        let args = ["--user", "restart", "fcitx5.service"];
-        (build_sanitized_systemctl_cmd(&bin, &args), "systemctl restart fcitx5")
+    let (cmd, label) = if is_fcitx5_unit_active().await {
+        (
+            build_sanitized_systemctl_cmd(&["--user", "restart", "fcitx5.service"])?,
+            "systemctl restart fcitx5",
+        )
     } else {
-        // Preserve session env (WAYLAND_DISPLAY/DISPLAY/DBUS/XDG_*/LANG) for the GUI IME daemon.
-        let mut cmd = Command::new(fcitx5_bin);
+        // Forward validated Wayland/D-Bus session env via `cmd_env` for the GUI IME daemon.
+        let mut cmd = sanitized_tokio_command("fcitx5", SessionEnvScope::WaylandSession)?;
         cmd.args(["-d", "-r"]);
         // SAFETY: `pre_exec` runs post-fork pre-exec and calls only async-signal-safe `libc::setsid()`.
         unsafe {

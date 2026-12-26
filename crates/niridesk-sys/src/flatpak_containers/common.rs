@@ -7,10 +7,13 @@
 //!   `spawn_detached_with_reaper`.
 //! - **Does NOT own**: Flatpak/Docker/Podman/Waydroid domain parsers (`flatpak.rs`,
 //!   `containers.rs`, `waydroid.rs`).
-//! - **Safety & degradation boundaries**: All subprocesses use `LC_ALL=C`, `NO_COLOR=1`,
-//!   `Stdio::null()`, `kill_on_drop(true)`, bounded stdout/stderr (4 MiB per stream), and bounded
-//!   timeouts via `crate::polkit::run_command_output_bounded_async`; `pre_exec` calls only
-//!   async-signal-safe `libc::setsid()`.
+//! - **Safety & degradation boundaries**: All subprocesses resolve via `crate::cmd_env` with
+//!   `env_clear()`, `LC_ALL=C`, `NO_COLOR=1`, `Stdio::null()`, and scoped session vars (`UserBus`
+//!   for `flatpak`/`podman`/`waydroid`, `Minimal` for `docker`/default, `WaylandSession` for
+//!   detached GUI app launches); captured commands also enforce `kill_on_drop(true)`, bounded
+//!   stdout/stderr (4 MiB per stream), and bounded timeouts via
+//!   `crate::polkit::run_command_output_bounded_async`; `pre_exec` calls only async-signal-safe
+//!   `libc::setsid()`.
 
 use std::env;
 use std::ffi::OsStr;
@@ -21,8 +24,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
-use tokio::process::Command;
-
+use crate::cmd_env::{SessionEnvScope, sanitized_std_command, sanitized_tokio_command};
 use crate::polkit::PkexecError;
 use crate::system_ops::SystemOpsError;
 
@@ -149,14 +151,21 @@ pub(super) struct CapturedOutput {
     pub(super) stderr: String,
 }
 
+fn scope_for_program(program: &str) -> SessionEnvScope {
+    match program {
+        "flatpak" | "podman" | "waydroid" => SessionEnvScope::UserBus,
+        _ => SessionEnvScope::Minimal,
+    }
+}
+
 pub(super) async fn run_cmd_captured(
     program: &str,
     args: &[String],
     timeout: Duration,
     label: &str,
 ) -> Result<CapturedOutput, SystemOpsError> {
-    let mut cmd = Command::new(program);
-    cmd.args(args).env("LC_ALL", "C").env("NO_COLOR", "1");
+    let mut cmd = sanitized_tokio_command(program, scope_for_program(program))?;
+    cmd.args(args);
 
     // Bound stdout/stderr at 4 MiB per stream while draining surplus bytes so children never stall
     // on full pipes or exhaust memory; `run_command_output_bounded_async` also enforces
@@ -308,9 +317,8 @@ pub(super) fn build_scoped_launch_spec(
 }
 
 pub(super) fn spawn_detached_with_reaper(spec: &DetachedLaunchSpec) -> Result<u32, SystemOpsError> {
-    let mut cmd = std::process::Command::new(&spec.program);
+    let mut cmd = sanitized_std_command(&spec.program, SessionEnvScope::WaylandSession)?;
     cmd.args(&spec.args)
-        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 

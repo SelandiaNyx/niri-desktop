@@ -6,20 +6,14 @@
 //! - **Explicitly does NOT touch**: Never panics when `gsettings` or `niri` is absent; reports
 //!   warnings cleanly and degrades gracefully.
 
-use std::env;
-use std::ffi::{OsStr, OsString};
-use std::fs;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
 use tokio::process::Command;
 
-use crate::fs_safe::{effective_uid, lookup_effective_user_passwd};
+use crate::cmd_env::{SessionEnvScope, sanitized_tokio_command};
 use crate::niri::{NiriAction, NiriClient, atomic_write_kdl_validated};
-use crate::polkit::SANITIZED_PKEXEC_PATH;
 use crate::system_ops::{
     AppearanceConfigFile, InputSettingsKdl, SystemOpsError, command_in_path,
 };
@@ -39,117 +33,22 @@ use super::types_and_validation::{
 
 const REAP_GRACE_TIMEOUT: Duration = Duration::from_millis(200);
 
-fn is_safe_abs_path(val: &OsStr) -> bool {
-    let bytes = val.as_bytes();
-    bytes.starts_with(b"/")
-        && !bytes.iter().any(|&b| b < 0x20 || b == 0x7f)
-        && !Path::new(val)
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-}
-
-fn is_safe_dbus_addr(val: &OsStr) -> bool {
-    let bytes = val.as_bytes();
-    !bytes.is_empty()
-        && !bytes.iter().all(u8::is_ascii_whitespace)
-        && !bytes.iter().any(|&b| b < 0x20 || b == 0x7f)
-}
-
-fn resolve_bin_in_path_var(bin: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
-    if bin.is_empty() || bin == "." || bin == ".." || bin.contains('/') || bin.contains('\0') {
-        return None;
-    }
-    let path_var = path_var?;
-    env::split_paths(path_var).find_map(|dir| {
-        if dir.as_os_str().is_empty()
-            || !dir.is_absolute()
-            || dir.as_os_str().as_bytes().contains(&0)
-            || dir
-                .components()
-                .any(|c| matches!(c, Component::ParentDir))
-        {
-            return None;
-        }
-        let candidate = dir.join(bin);
-        fs::metadata(&candidate)
-            .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
-            .then_some(candidate)
-    })
-}
-
-fn resolve_bin_in_path(bin: &str) -> Option<PathBuf> {
-    resolve_bin_in_path_var(bin, env::var_os("PATH").as_deref())
-}
-
-fn validated_runtime_dir() -> Option<OsString> {
-    env::var_os("XDG_RUNTIME_DIR")
-        .filter(|v| is_safe_abs_path(v))
-        .or_else(|| {
-            let cand = format!("/run/user/{}", effective_uid());
-            Path::new(&cand).is_dir().then_some(OsString::from(cand))
-        })
-}
-
-fn validated_dbus_addr() -> Option<OsString> {
-    env::var_os("DBUS_SESSION_BUS_ADDRESS").filter(|v| is_safe_dbus_addr(v))
-}
-
-fn validated_home_dir() -> Option<OsString> {
-    env::var_os("HOME")
-        .filter(|v| is_safe_abs_path(v))
-        .or_else(|| {
-            lookup_effective_user_passwd()
-                .ok()
-                .map(|info| info.home_dir.into_os_string())
-                .filter(|v| is_safe_abs_path(v))
-        })
-}
-
-fn build_gsettings_set_cmd_with(
-    bin: &Path,
-    key: &str,
-    value: &str,
-    xdg_runtime_dir: Option<&OsStr>,
-    dbus_addr: Option<&OsStr>,
-    home_dir: Option<&OsStr>,
-) -> Command {
-    let mut cmd = Command::new(bin);
+fn configure_gsettings_set_cmd(cmd: &mut Command, key: &str, value: &str) {
     cmd.args(["set", "org.gnome.desktop.interface", key, value])
-        .env_clear()
-        .env("PATH", SANITIZED_PKEXEC_PATH)
-        .env("LC_ALL", "C")
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    if let Some(dir) = xdg_runtime_dir.filter(|v| is_safe_abs_path(v)) {
-        cmd.env("XDG_RUNTIME_DIR", dir);
-    }
-    if let Some(addr) = dbus_addr.filter(|v| is_safe_dbus_addr(v)) {
-        cmd.env("DBUS_SESSION_BUS_ADDRESS", addr);
-    }
-    if let Some(home) = home_dir.filter(|v| is_safe_abs_path(v)) {
-        cmd.env("HOME", home);
-    }
-    cmd
+        .stderr(Stdio::null());
+}
+
+fn build_gsettings_set_cmd(key: &str, value: &str) -> Option<Command> {
+    let mut cmd = sanitized_tokio_command("gsettings", SessionEnvScope::UserBus).ok()?;
+    configure_gsettings_set_cmd(&mut cmd, key, value);
+    Some(cmd)
 }
 
 async fn set_gnome_interface_gsetting(key: &str, value: &str) -> bool {
-    let Some(bin) = resolve_bin_in_path("gsettings") else {
+    let Some(mut cmd) = build_gsettings_set_cmd(key, value) else {
         return false;
     };
-    let xdg_runtime_dir = validated_runtime_dir();
-    let dbus_addr = validated_dbus_addr();
-    let home_dir = validated_home_dir();
-    let mut cmd = build_gsettings_set_cmd_with(
-        &bin,
-        key,
-        value,
-        xdg_runtime_dir.as_deref(),
-        dbus_addr.as_deref(),
-        home_dir.as_deref(),
-    );
     let Ok(mut child) = cmd.spawn() else {
         return false;
     };
@@ -168,6 +67,7 @@ async fn get_gnome_interface_gsetting(key: &str) -> Option<String> {
     let raw = run_bounded_stdout(
         "gsettings",
         &["get", "org.gnome.desktop.interface", key],
+        SessionEnvScope::UserBus,
         GSETTINGS_TIMEOUT,
     )
     .await?;
@@ -458,32 +358,52 @@ pub async fn apply_cursor_theme_and_size(
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    use std::ffi::OsStr;
+
+    use crate::cmd_env::{SAFE_SYSTEM_PATH, resolve_abs_bin_in_path};
 
     #[test]
     fn gsettings_cmd_sanitizes_env_and_rejects_unsafe_values() {
-        let bin = Path::new("/usr/bin/gsettings");
-        let cmd = build_gsettings_set_cmd_with(
-            bin,
-            "icon-theme",
-            "Papirus",
-            Some(OsStr::new("/run/user/1000")),
-            Some(OsStr::new("unix:path=/run/user/1000/bus\nEVIL=1")),
-            Some(OsStr::new("/home/alice")),
+        let mut cmd = sanitized_tokio_command("sh", SessionEnvScope::UserBus).unwrap();
+        configure_gsettings_set_cmd(&mut cmd, "icon-theme", "Papirus");
+        let args: Vec<_> = cmd.as_std().get_args().collect();
+        assert_eq!(
+            args,
+            vec![
+                OsStr::new("set"),
+                OsStr::new("org.gnome.desktop.interface"),
+                OsStr::new("icon-theme"),
+                OsStr::new("Papirus"),
+            ]
         );
         let envs: BTreeMap<_, _> = cmd
             .as_std()
             .get_envs()
             .map(|(k, v)| (k.to_os_string(), v.map(OsStr::to_os_string)))
             .collect();
-        assert_eq!(cmd.as_std().get_program(), bin.as_os_str());
+        assert!(Path::new(cmd.as_std().get_program()).is_absolute());
         let get_env = |k: &str| envs.get(OsStr::new(k)).and_then(|v| v.as_deref());
-        assert_eq!(get_env("PATH"), Some(OsStr::new(SANITIZED_PKEXEC_PATH)));
+        assert_eq!(get_env("PATH"), Some(OsStr::new(SAFE_SYSTEM_PATH)));
         assert_eq!(get_env("LC_ALL"), Some(OsStr::new("C")));
         assert_eq!(get_env("NO_COLOR"), Some(OsStr::new("1")));
-        assert_eq!(get_env("XDG_RUNTIME_DIR"), Some(OsStr::new("/run/user/1000")));
-        assert_eq!(get_env("HOME"), Some(OsStr::new("/home/alice")));
-        assert_eq!(get_env("DBUS_SESSION_BUS_ADDRESS"), None);
-        assert_eq!(resolve_bin_in_path_var("a/b", Some(OsStr::new("/usr/bin"))), None);
-        assert_eq!(resolve_bin_in_path_var("gsettings", Some(OsStr::new(":./bin:/usr/../bin"))), None);
+        for k in envs.keys() {
+            assert!(
+                matches!(
+                    k.to_str(),
+                    Some(
+                        "PATH"
+                            | "LC_ALL"
+                            | "NO_COLOR"
+                            | "HOME"
+                            | "XDG_RUNTIME_DIR"
+                            | "DBUS_SESSION_BUS_ADDRESS"
+                    )
+                ),
+                "unexpected env key {k:?}"
+            );
+        }
+        assert_eq!(resolve_abs_bin_in_path("a/b"), None);
+        assert_eq!(resolve_abs_bin_in_path("../gsettings"), None);
+        assert_eq!(resolve_abs_bin_in_path("gsettings\0evil"), None);
     }
 }

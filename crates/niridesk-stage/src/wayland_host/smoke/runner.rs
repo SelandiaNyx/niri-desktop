@@ -63,7 +63,7 @@ pub fn run_smoke_nested(opts: &SmokeNestedOptions) -> Result<StageSmokeReport, S
         .clone()
         .ok_or_else(|| "full stage session missing rail surface".to_string())?;
 
-    // SAFETY: `wl_surface` handles live in `session` and outlive both EGL surfaces.
+    // SAFETY: `bg_wl_surface` lives in `session` and outlives `bg_surface`.
     let bg_surface = unsafe {
         egl.create_window_surface(
             session.bg_wl_surface.id().as_ptr().cast(),
@@ -71,6 +71,7 @@ pub fn run_smoke_nested(opts: &SmokeNestedOptions) -> Result<StageSmokeReport, S
             bg_phys_h,
         )?
     };
+    // SAFETY: `rail_wl_surface` shares ownership with `session` and outlives `rail_surface`.
     let mut rail_surface = unsafe {
         egl.create_window_surface(rail_wl_surface.id().as_ptr().cast(), rail_phys_w, rail_phys_h)?
     };
@@ -169,7 +170,18 @@ pub fn run_smoke_nested(opts: &SmokeNestedOptions) -> Result<StageSmokeReport, S
         }
 
         let cursor_xy = if session.state.pointer_on_rail {
-            [session.state.cursor_x as f32, session.state.cursor_y as f32]
+            [
+                if session.state.cursor_x.is_finite() {
+                    session.state.cursor_x as f32
+                } else {
+                    0.0
+                },
+                if session.state.cursor_y.is_finite() {
+                    session.state.cursor_y as f32
+                } else {
+                    0.0
+                },
+            ]
         } else {
             let sweep = (frame_idx as f32 / opts.frames.max(1) as f32)
                 * layout.surface_height as f32;
@@ -268,8 +280,8 @@ fn load_smoke_wallpaper(
 ) -> DecodedRgbaImage {
     let fallback = || {
         generate_procedural_wallpaper_rgba(
-            bg_phys_w.min(1920) as u32,
-            bg_phys_h.min(1080) as u32,
+            bg_phys_w.clamp(1, 1920) as u32,
+            bg_phys_h.clamp(1, 1080) as u32,
             theme,
         )
     };

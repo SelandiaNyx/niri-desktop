@@ -3,13 +3,19 @@
 //!
 //! Does NOT own screen recording ([`super::recorder`]) or OCR/color swatches ([`super::ocr_and_color`]).
 
+use std::env;
+use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
+use crate::cmd_env::{SAFE_SYSTEM_PATH, resolve_abs_bin_in_path};
+use crate::fs_safe;
 use crate::niri::{NiriAction, NiriClient};
 use crate::polkit::{PkexecError, run_command_output_bounded_async};
 
@@ -18,9 +24,151 @@ use super::{
     CAPTURE_INTERACTIVE_TIMEOUT, CaptureError, default_screenshots_dir, unique_capture_path,
 };
 
-/// Resolve the native `niridesk-capture` binary (sibling to `current_exe()` first, then `$PATH`).
+/// Resolve the native `niridesk-capture` binary (sibling to `current_exe()` first, then `$PATH`
+/// and `SAFE_SYSTEM_PATH`).
 pub fn resolve_niridesk_capture_binary() -> Option<PathBuf> {
     crate::wallpaper_engine::resolve_suite_binary("niridesk-capture")
+        .or_else(|| resolve_abs_bin_in_path("niridesk-capture"))
+}
+
+/// Validated absolute path keys forwarded to `niridesk-capture` (and its child `ffmpeg`/`tesseract`).
+const CAPTURE_ABS_PATH_ENV_KEYS: &[&str] = &[
+    "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME",
+    "XDG_PICTURES_DIR", "XDG_VIDEOS_DIR", "TMPDIR", "TESSDATA_PREFIX",
+    "PIPEWIRE_RUNTIME_DIR", "LIBVA_DRIVERS_PATH", "XAUTHORITY",
+];
+
+/// Validated non-path runtime/GPU/locale/media keys forwarded to `niridesk-capture`.
+const CAPTURE_SESSION_ENV_KEYS: &[&str] = &[
+    "XDG_DATA_DIRS", "XDG_CONFIG_DIRS", "LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES",
+    "PULSE_SERVER", "PULSE_COOKIE", "PIPEWIRE_REMOTE",
+    "LIBVA_DRIVER_NAME", "VDPAU_DRIVER", "NVIDIA_DRIVER_CAPABILITIES", "DISPLAY",
+    "GSK_RENDERER", "GDK_BACKEND", "GTK_THEME", "GTK_ICON_THEME",
+    "XCURSOR_THEME", "XCURSOR_SIZE", "DRI_PRIME", "MESA_LOADER_DRIVER_OVERRIDE",
+    "__GLX_VENDOR_LIBRARY_NAME", "__NV_PRIME_RENDER_OFFLOAD", "__VK_LAYER_NV_optimus",
+];
+
+// Mirrors `cmd_env.rs` private validators (kept local until `cmd_env` exposes an abs-path helper).
+fn has_no_control_bytes(val: &OsStr) -> bool {
+    let bytes = val.as_bytes();
+    !bytes.is_empty()
+        && !bytes.iter().any(|&b| b < 0x20 || b == 0x7f)
+        && val.to_str().is_none_or(|s| !s.chars().any(char::is_control))
+}
+
+fn is_valid_abs_env_path(val: &OsStr) -> bool {
+    has_no_control_bytes(val) && Path::new(val).is_absolute()
+}
+
+pub(super) fn is_valid_abs_no_parent_env_path(val: &OsStr) -> bool {
+    is_valid_abs_env_path(val)
+        && !Path::new(val)
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+}
+
+fn is_valid_wayland_display(val: &OsStr) -> bool {
+    let bytes = val.as_bytes();
+    has_no_control_bytes(val)
+        && !bytes.contains(&b'/')
+        && !bytes.contains(&b'\\')
+        && bytes != b"."
+        && !bytes.windows(2).any(|w| w == b"..")
+}
+
+fn is_valid_session_type(val: &OsStr) -> bool {
+    matches!(
+        val.as_bytes(),
+        b"wayland" | b"x11" | b"tty" | b"mir" | b"unspecified"
+    )
+}
+
+fn resolve_trusted_home_dir() -> Option<OsString> {
+    if let Ok(home) = fs_safe::resolve_home_dir_trusted()
+        && is_valid_abs_env_path(home.as_os_str())
+    {
+        return Some(home.into_os_string());
+    }
+    fs_safe::lookup_effective_user_passwd()
+        .ok()
+        .map(|info| info.home_dir)
+        .filter(|p| is_valid_abs_env_path(p.as_os_str()))
+        .map(PathBuf::into_os_string)
+}
+
+fn validated_niridesk_capture_bin() -> Result<PathBuf, CaptureError> {
+    let bin = resolve_niridesk_capture_binary()
+        .ok_or_else(|| CaptureError::MissingTool("niridesk-capture".into()))?;
+    let valid_path = is_valid_abs_no_parent_env_path(bin.as_os_str());
+    let executable =
+        fs::metadata(&bin).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0);
+    if !valid_path || !executable {
+        return Err(CaptureError::CommandFailed(
+            "rejected unsafe niridesk-capture binary path".into(),
+        ));
+    }
+    Ok(bin)
+}
+
+fn collect_niridesk_capture_env() -> Vec<(&'static str, OsString)> {
+    // Allowlist after `env_clear()` drops `LD_*`/`BASH_ENV`/`ENV`/`FFREPORT` and leaked secrets
+    // while keeping Wayland, Niri IPC, DBus, XDG, locale, audio, and GPU encoder vars working.
+    let mut vars = vec![
+        ("PATH", OsString::from(SAFE_SYSTEM_PATH)),
+        ("NO_COLOR", OsString::from("1")),
+    ];
+    if let Some(home) = resolve_trusted_home_dir() {
+        vars.push(("HOME", home));
+    }
+    if let Some(val) = env::var_os("XDG_RUNTIME_DIR").filter(|v| is_valid_abs_env_path(v)) {
+        vars.push(("XDG_RUNTIME_DIR", val));
+    }
+    if let Some(val) = env::var_os("DBUS_SESSION_BUS_ADDRESS").filter(|v| has_no_control_bytes(v)) {
+        vars.push(("DBUS_SESSION_BUS_ADDRESS", val));
+    }
+    if let Some(val) = env::var_os("WAYLAND_DISPLAY").filter(|v| is_valid_wayland_display(v)) {
+        vars.push(("WAYLAND_DISPLAY", val));
+    }
+    if let Some(val) = env::var_os("XDG_SESSION_TYPE").filter(|v| is_valid_session_type(v)) {
+        vars.push(("XDG_SESSION_TYPE", val));
+    }
+    if let Some(val) = env::var_os("NIRI_SOCKET").filter(|v| is_valid_abs_env_path(v)) {
+        vars.push(("NIRI_SOCKET", val));
+    }
+    for &key in CAPTURE_ABS_PATH_ENV_KEYS {
+        if let Some(val) = env::var_os(key).filter(|v| is_valid_abs_no_parent_env_path(v)) {
+            vars.push((key, val));
+        }
+    }
+    for &key in CAPTURE_SESSION_ENV_KEYS {
+        if let Some(val) = env::var_os(key).filter(|v| has_no_control_bytes(v)) {
+            vars.push((key, val));
+        }
+    }
+    vars
+}
+
+/// Build a sanitized Tokio `Command` for `niridesk-capture` preserving sibling-first resolution.
+pub(super) fn sanitized_niridesk_capture_tokio_command() -> Result<Command, CaptureError> {
+    let bin = validated_niridesk_capture_bin()?;
+    let mut cmd = Command::new(bin);
+    cmd.env_clear().stdin(Stdio::null()).kill_on_drop(true);
+    for (key, val) in collect_niridesk_capture_env() {
+        cmd.env(key, val);
+    }
+    Ok(cmd)
+}
+
+/// Build a sanitized `std::process::Command` for `niridesk-capture` preserving sibling-first lookup.
+pub(super) fn sanitized_niridesk_capture_std_command()
+-> Result<std::process::Command, CaptureError> {
+    let bin = validated_niridesk_capture_bin()?;
+    let mut cmd = std::process::Command::new(bin);
+    cmd.env_clear().stdin(Stdio::null());
+    for (key, val) in collect_niridesk_capture_env() {
+        cmd.env(key, val);
+    }
+    Ok(cmd)
 }
 
 /// Return `true` when the native `niridesk-capture` binary is installed or built alongside `current_exe()`.
@@ -279,12 +427,10 @@ pub async fn capture_region_screenshot(
         .map(Path::to_path_buf)
         .unwrap_or_else(default_screenshots_dir);
 
-    let bin = resolve_niridesk_capture_binary()
-        .ok_or_else(|| CaptureError::MissingTool("niridesk-capture".into()))?;
+    let mut cmd = sanitized_niridesk_capture_tokio_command()?;
     fs::create_dir_all(&target_dir)?;
     let planned_path = unique_capture_path(&target_dir, "Screenshot", "png");
     let args = build_niridesk_capture_region_args(&planned_path, open_in_satty);
-    let mut cmd = Command::new(&bin);
     cmd.args(&args);
     let out = run_command_output_bounded_async(
         cmd,
@@ -311,12 +457,9 @@ pub async fn capture_region_screenshot(
 
 /// Open an existing image file in native `niridesk-capture edit <path>` (detached, reaps child).
 pub fn open_image_in_satty(image_path: &Path, output_path: Option<&Path>) -> Result<u32, CaptureError> {
-    let bin = resolve_niridesk_capture_binary()
-        .ok_or_else(|| CaptureError::MissingTool("niridesk-capture".into()))?;
+    let mut cmd = sanitized_niridesk_capture_std_command()?;
     let args = build_niridesk_capture_edit_args(image_path, output_path);
-    let mut cmd = std::process::Command::new(&bin);
     cmd.args(&args)
-        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let mut child = cmd.spawn()?;

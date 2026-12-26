@@ -15,18 +15,17 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::cmd_env::{SessionEnvScope, sanitized_std_command};
 use crate::desktop_appearance::{
     default_gtk_settings_paths, patch_input_kdl_cursor, write_gtk_settings_ini_at,
 };
 use crate::fs_safe;
-use crate::system_ops::{
-    DesktopSettingsKdl, InputSettingsKdl, SystemOpsError, command_in_path,
-};
+use crate::system_ops::{DesktopSettingsKdl, InputSettingsKdl, SystemOpsError};
 
 const GSETTINGS_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -225,12 +224,11 @@ pub fn probe_accessibility_state(niri_dir: &Path) -> AccessibilityState {
 }
 
 fn run_gsettings_best_effort(schema: &str, key: &str, value: &str) {
-    if !command_in_path("gsettings") {
+    let Ok(mut cmd) = sanitized_std_command("gsettings", SessionEnvScope::UserBus) else {
         return;
-    }
-    let Ok(mut child) = Command::new("gsettings")
+    };
+    let Ok(mut child) = cmd
         .args(["set", schema, key, value])
-        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -259,12 +257,11 @@ fn write_kdl_file_safe(path: &Path, content: &str, validate_root: Option<&Path>)
     }
     if let Some(root) = validate_root
         && root.join("config.kdl").is_file()
-        && command_in_path("niri")
+        && let Ok(mut cmd) = sanitized_std_command("niri", SessionEnvScope::Minimal)
     {
         let prev = fs_safe::read_string_bounded_strict(path, 512 * 1024, false).ok();
         fs_safe::atomic_write_bytes_strict(path, content.as_bytes(), 0o644, true)?;
         let cfg_str = root.join("config.kdl");
-        let mut cmd = Command::new("niri");
         cmd.args(["validate", "-c"]).arg(&cfg_str);
         let ok = crate::polkit::run_command_output_bounded_sync(
             cmd,
