@@ -165,20 +165,18 @@ thread_local! {
     static APPLYING_SOLAR_TICK: Cell<bool> = const { Cell::new(false) };
 }
 
-fn arm_or_cancel_solar_timer_locked(slot: &mut SolarSchedulerSlot) {
+fn arm_or_cancel_solar_timer_locked(slot: &mut SolarSchedulerSlot) -> Option<glib::SourceId> {
     if slot.ephemeral || !slot.state.is_active() {
-        if let Some(src) = slot.timer.take() {
-            src.remove();
-        }
-        return;
+        return slot.timer.take();
     }
     if slot.timer.is_some() {
-        return;
+        return None;
     }
     let src = glib::timeout_add_local(Duration::from_secs(60), move || {
         run_day_night_scheduler_tick()
     });
     slot.timer = Some(src);
+    None
 }
 
 fn apply_solar_target_dark(weak_coord: &Weak<RefCell<ShellCoordinator>>, target_dark: bool) {
@@ -208,10 +206,16 @@ fn run_day_night_scheduler_tick() -> glib::ControlFlow {
             slot.timer = None;
             return (None, None, false);
         }
-        let current_dark = slot
-            .coord
-            .upgrade()
-            .is_some_and(|c| c.borrow().model.snapshot.dark_mode);
+        let Some(strong) = slot.coord.upgrade() else {
+            slot.timer = None;
+            return (None, None, false);
+        };
+        let Ok(coord_ref) = strong.try_borrow() else {
+            return (None, None, true);
+        };
+        let current_dark = coord_ref.model.snapshot.dark_mode;
+        drop(coord_ref);
+        drop(strong);
         let (now_min, now_doy) = current_local_minute_and_doy();
         let next = slot.state.evaluate(now_min, now_doy, current_dark);
         (Some(slot.coord.clone()), next, true)
@@ -236,7 +240,7 @@ pub(crate) fn install_day_night_scheduler(rc_coord: &Rc<RefCell<ShellCoordinator
         return;
     }
     let current_dark = rc_coord.borrow().model.snapshot.dark_mode;
-    let initial_target = SOLAR_SCHEDULER.with(|cell| {
+    let (initial_target, canceled_new, prev_slot) = SOLAR_SCHEDULER.with(|cell| {
         let mut slot = SolarSchedulerSlot {
             state: DayNightSchedulerState::default(),
             timer: None,
@@ -252,40 +256,47 @@ pub(crate) fn install_day_night_scheduler(rc_coord: &Rc<RefCell<ShellCoordinator
         } else {
             None
         };
-        arm_or_cancel_solar_timer_locked(&mut slot);
-        if let Some(mut prev) = cell.borrow_mut().replace(slot)
-            && let Some(src) = prev.timer.take()
-        {
-            src.remove();
-        }
-        target
+        let canceled_new = arm_or_cancel_solar_timer_locked(&mut slot);
+        let prev = cell.borrow_mut().replace(slot);
+        (target, canceled_new, prev)
     });
+    if let Some(src) = canceled_new {
+        src.remove();
+    }
+    if let Some(mut prev) = prev_slot
+        && let Some(src) = prev.timer.take()
+    {
+        src.remove();
+    }
     if let Some(dark) = initial_target {
         apply_solar_target_dark(&Rc::downgrade(rc_coord), dark);
     }
 }
 
 pub(super) fn sync_day_night_scheduler_from_disk_deferred(current_dark: bool) {
-    let (weak_opt, pending_dark) = SOLAR_SCHEDULER.with(|cell| {
+    let (weak_opt, pending_dark, canceled_timer) = SOLAR_SCHEDULER.with(|cell| {
         let mut opt = cell.borrow_mut();
         let Some(slot) = opt.as_mut() else {
-            return (None, None);
+            return (None, None, None);
         };
         if slot.ephemeral {
-            return (None, None);
+            return (None, None, None);
         }
         if let Some(path) = default_schedule_path() {
             slot.state.sync_from_disk(&path);
         }
-        arm_or_cancel_solar_timer_locked(slot);
+        let canceled_timer = arm_or_cancel_solar_timer_locked(slot);
         let next = if slot.state.is_active() {
             let (now_min, now_doy) = current_local_minute_and_doy();
             slot.state.evaluate(now_min, now_doy, current_dark)
         } else {
             None
         };
-        (Some(slot.coord.clone()), next)
+        (Some(slot.coord.clone()), next, canceled_timer)
     });
+    if let Some(src) = canceled_timer {
+        src.remove();
+    }
 
     if let (Some(weak), Some(dark)) = (weak_opt, pending_dark) {
         // Defer applying because we may currently be inside `apply_theme_and_settings_live`.
@@ -298,13 +309,12 @@ pub(super) fn sync_day_night_scheduler_from_disk_deferred(current_dark: bool) {
 /// Cancel and clear the thread-local Day/Night polarity scheduler timer (used on
 /// `ShellCoordinator` teardown).
 pub(in crate::daemon) fn cancel_day_night_scheduler() {
-    SOLAR_SCHEDULER.with(|cell| {
-        if let Some(mut slot) = cell.borrow_mut().take()
-            && let Some(src) = slot.timer.take()
-        {
-            src.remove();
-        }
-    });
+    let prev = SOLAR_SCHEDULER.with(|cell| cell.borrow_mut().take());
+    if let Some(mut slot) = prev
+        && let Some(src) = slot.timer.take()
+    {
+        src.remove();
+    }
 }
 
 pub(super) fn notify_manual_polarity_change(new_dark: bool) {

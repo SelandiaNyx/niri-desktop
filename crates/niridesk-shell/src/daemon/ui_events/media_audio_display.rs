@@ -256,121 +256,131 @@ pub(super) fn handle_media_audio_display_event(
             }
         }
         UiEvent::DynamicIslandRailHover(entered) => {
-            let mut guard = rc_coord.borrow_mut();
-            guard.island_rail_hovered = entered;
-            if entered {
-                if let Some(src) = guard.island_hover_close_timer.take() {
-                    src.remove();
+            let canceled = {
+                let mut guard = rc_coord.borrow_mut();
+                guard.island_rail_hovered = entered;
+                if entered {
+                    let prev_close = guard.island_hover_close_timer.take();
+                    let can_hover_open = !guard.is_dynamic_island_open()
+                        && guard.open_interactive.is_empty()
+                        && guard.model.mpris.is_some()
+                        && guard.island_hover_open_timer.is_none();
+                    if can_hover_open {
+                        let weak = Rc::downgrade(rc_coord);
+                        let src =
+                            glib::timeout_add_local_once(Duration::from_millis(180), move || {
+                                let Some(strong) = weak.upgrade() else {
+                                    return;
+                                };
+                                let should_open = {
+                                    let mut g = strong.borrow_mut();
+                                    g.island_hover_open_timer = None;
+                                    let ok = g.island_rail_hovered
+                                        && !g.is_dynamic_island_open()
+                                        && g.open_interactive.is_empty()
+                                        && g.model.mpris.is_some();
+                                    if ok {
+                                        g.island_open_trigger = Some(IslandOpenTrigger::Hover);
+                                    }
+                                    ok
+                                };
+                                if should_open {
+                                    let _ = ShellCoordinator::set_surface_visibility(
+                                        &strong,
+                                        &ShellSurface::DynamicIsland,
+                                        SurfaceAction::Open,
+                                        false,
+                                    );
+                                }
+                            });
+                        guard.island_hover_open_timer = Some(src);
+                    }
+                    prev_close
+                } else {
+                    let prev_open = guard.island_hover_open_timer.take();
+                    let should_schedule_close = guard.is_dynamic_island_open()
+                        && guard.island_open_trigger == Some(IslandOpenTrigger::Hover)
+                        && !guard.dynamic_island.is_pointer_inside()
+                        && !guard.dynamic_island.is_scrubbing()
+                        && guard.island_hover_close_timer.is_none();
+                    if should_schedule_close {
+                        let weak = Rc::downgrade(rc_coord);
+                        let src =
+                            glib::timeout_add_local_once(Duration::from_millis(320), move || {
+                                let Some(strong) = weak.upgrade() else {
+                                    return;
+                                };
+                                let still_close = {
+                                    let mut g = strong.borrow_mut();
+                                    g.island_hover_close_timer = None;
+                                    g.is_dynamic_island_open()
+                                        && g.island_open_trigger == Some(IslandOpenTrigger::Hover)
+                                        && !g.island_rail_hovered
+                                        && !g.dynamic_island.is_pointer_inside()
+                                        && !g.dynamic_island.is_scrubbing()
+                                };
+                                if still_close {
+                                    let _ = ShellCoordinator::set_surface_visibility(
+                                        &strong,
+                                        &ShellSurface::DynamicIsland,
+                                        SurfaceAction::Close,
+                                        false,
+                                    );
+                                }
+                            });
+                        guard.island_hover_close_timer = Some(src);
+                    }
+                    prev_open
                 }
-                let can_hover_open = !guard.is_dynamic_island_open()
-                    && guard.open_interactive.is_empty()
-                    && guard.model.mpris.is_some()
-                    && guard.island_hover_open_timer.is_none();
-                if can_hover_open {
-                    let weak = Rc::downgrade(rc_coord);
-                    let src = glib::timeout_add_local_once(Duration::from_millis(180), move || {
-                        let Some(strong) = weak.upgrade() else {
-                            return;
-                        };
-                        let should_open = {
-                            let mut g = strong.borrow_mut();
-                            g.island_hover_open_timer = None;
-                            let ok = g.island_rail_hovered
-                                && !g.is_dynamic_island_open()
-                                && g.open_interactive.is_empty()
-                                && g.model.mpris.is_some();
-                            if ok {
-                                g.island_open_trigger = Some(IslandOpenTrigger::Hover);
-                            }
-                            ok
-                        };
-                        if should_open {
-                            let _ = ShellCoordinator::set_surface_visibility(
-                                &strong,
-                                &ShellSurface::DynamicIsland,
-                                SurfaceAction::Open,
-                                false,
-                            );
-                        }
-                    });
-                    guard.island_hover_open_timer = Some(src);
-                }
-            } else {
-                if let Some(src) = guard.island_hover_open_timer.take() {
-                    src.remove();
-                }
-                let should_schedule_close = guard.is_dynamic_island_open()
-                    && guard.island_open_trigger == Some(IslandOpenTrigger::Hover)
-                    && !guard.dynamic_island.is_pointer_inside()
-                    && !guard.dynamic_island.is_scrubbing()
-                    && guard.island_hover_close_timer.is_none();
-                if should_schedule_close {
-                    let weak = Rc::downgrade(rc_coord);
-                    let src = glib::timeout_add_local_once(Duration::from_millis(320), move || {
-                        let Some(strong) = weak.upgrade() else {
-                            return;
-                        };
-                        let still_close = {
-                            let mut g = strong.borrow_mut();
-                            g.island_hover_close_timer = None;
-                            g.is_dynamic_island_open()
-                                && g.island_open_trigger == Some(IslandOpenTrigger::Hover)
-                                && !g.island_rail_hovered
-                                && !g.dynamic_island.is_pointer_inside()
-                                && !g.dynamic_island.is_scrubbing()
-                        };
-                        if still_close {
-                            let _ = ShellCoordinator::set_surface_visibility(
-                                &strong,
-                                &ShellSurface::DynamicIsland,
-                                SurfaceAction::Close,
-                                false,
-                            );
-                        }
-                    });
-                    guard.island_hover_close_timer = Some(src);
-                }
+            };
+            if let Some(src) = canceled {
+                src.remove();
             }
         }
         UiEvent::DynamicIslandSurfaceHover(entered) => {
-            let mut guard = rc_coord.borrow_mut();
-            if entered {
-                if let Some(src) = guard.island_hover_close_timer.take() {
-                    src.remove();
+            let canceled = {
+                let mut guard = rc_coord.borrow_mut();
+                if entered {
+                    guard.island_hover_close_timer.take()
+                } else {
+                    let should_schedule_close = guard.is_dynamic_island_open()
+                        && guard.island_open_trigger == Some(IslandOpenTrigger::Hover)
+                        && !guard.island_rail_hovered
+                        && !guard.dynamic_island.is_pointer_inside()
+                        && !guard.dynamic_island.is_scrubbing()
+                        && guard.island_hover_close_timer.is_none();
+                    if should_schedule_close {
+                        let weak = Rc::downgrade(rc_coord);
+                        let src =
+                            glib::timeout_add_local_once(Duration::from_millis(280), move || {
+                                let Some(strong) = weak.upgrade() else {
+                                    return;
+                                };
+                                let still_close = {
+                                    let mut g = strong.borrow_mut();
+                                    g.island_hover_close_timer = None;
+                                    g.is_dynamic_island_open()
+                                        && g.island_open_trigger == Some(IslandOpenTrigger::Hover)
+                                        && !g.island_rail_hovered
+                                        && !g.dynamic_island.is_pointer_inside()
+                                        && !g.dynamic_island.is_scrubbing()
+                                };
+                                if still_close {
+                                    let _ = ShellCoordinator::set_surface_visibility(
+                                        &strong,
+                                        &ShellSurface::DynamicIsland,
+                                        SurfaceAction::Close,
+                                        false,
+                                    );
+                                }
+                            });
+                        guard.island_hover_close_timer = Some(src);
+                    }
+                    None
                 }
-            } else {
-                let should_schedule_close = guard.is_dynamic_island_open()
-                    && guard.island_open_trigger == Some(IslandOpenTrigger::Hover)
-                    && !guard.island_rail_hovered
-                    && !guard.dynamic_island.is_pointer_inside()
-                    && !guard.dynamic_island.is_scrubbing()
-                    && guard.island_hover_close_timer.is_none();
-                if should_schedule_close {
-                    let weak = Rc::downgrade(rc_coord);
-                    let src = glib::timeout_add_local_once(Duration::from_millis(280), move || {
-                        let Some(strong) = weak.upgrade() else {
-                            return;
-                        };
-                        let still_close = {
-                            let mut g = strong.borrow_mut();
-                            g.island_hover_close_timer = None;
-                            g.is_dynamic_island_open()
-                                && g.island_open_trigger == Some(IslandOpenTrigger::Hover)
-                                && !g.island_rail_hovered
-                                && !g.dynamic_island.is_pointer_inside()
-                                && !g.dynamic_island.is_scrubbing()
-                        };
-                        if still_close {
-                            let _ = ShellCoordinator::set_surface_visibility(
-                                &strong,
-                                &ShellSurface::DynamicIsland,
-                                SurfaceAction::Close,
-                                false,
-                            );
-                        }
-                    });
-                    guard.island_hover_close_timer = Some(src);
-                }
+            };
+            if let Some(src) = canceled {
+                src.remove();
             }
         }
         UiEvent::DynamicIslandPromotePin => {

@@ -20,6 +20,42 @@ use super::super::{ImageOcrCallback, ProcessSignalCallback};
 use super::OmniCallbackWiring;
 use crate::state::UiEvent;
 
+/// Strip the canonical 17 Unicode Bidi/BOM/ZWSP format characters and ASCII/C1 controls from
+/// external process names before displaying them inside OSD labels, collapsing whitespace first
+/// so `\t`/`\n`/`\r` separate tokens cleanly instead of fusing them.
+fn sanitize_process_label(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut pending_space = false;
+    for ch in raw.chars() {
+        if matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        ) {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 pub(super) fn build_process_signal_callback(
     w: &OmniCallbackWiring<'_>,
     on_snippet_copy: &Rc<dyn Fn(String, String)>,
@@ -175,21 +211,30 @@ pub(super) fn build_process_signal_callback(
             })
             .await;
             let ok = matches!(res, Ok(Ok(())));
+            let clean_name = sanitize_process_label(&name_c);
+            let display_name = if clean_name.is_empty() {
+                match l {
+                    UiLocale::ZhCn => "进程",
+                    UiLocale::EnUs => "process",
+                }
+            } else {
+                clean_name.as_str()
+            };
             let label = match (ok, force_sigkill, l) {
                 (true, false, UiLocale::ZhCn) => {
-                    format!("已发送终止信号至 {name_c} ({pid})")
+                    format!("已发送终止信号至 {display_name} ({pid})")
                 }
                 (true, true, UiLocale::ZhCn) => {
-                    format!("已强制终止 {name_c} ({pid})")
+                    format!("已强制终止 {display_name} ({pid})")
                 }
                 (false, _, UiLocale::ZhCn) => {
                     format!("无法终止受保护或无权限进程 ({pid})")
                 }
                 (true, false, UiLocale::EnUs) => {
-                    format!("Sent SIGTERM to {name_c} ({pid})")
+                    format!("Sent SIGTERM to {display_name} ({pid})")
                 }
                 (true, true, UiLocale::EnUs) => {
-                    format!("Sent SIGKILL to {name_c} ({pid})")
+                    format!("Sent SIGKILL to {display_name} ({pid})")
                 }
                 (false, _, UiLocale::EnUs) => {
                     format!("Refused or failed to signal PID {pid}")
@@ -207,5 +252,14 @@ pub(super) fn build_process_signal_callback(
         });
     });
     *self_proc_sig_slot.borrow_mut() = Some(Rc::clone(&cb));
+    let timer_destroy = Rc::clone(w.sigkill_arm_timer);
+    let armed_destroy = Rc::clone(w.sigkill_armed_pid);
+    w.listbox.connect_destroy(move |_| {
+        let prev = timer_destroy.borrow_mut().take();
+        if let Some(src) = prev {
+            src.remove();
+        }
+        armed_destroy.set(None);
+    });
     (self_proc_sig_slot, cb)
 }

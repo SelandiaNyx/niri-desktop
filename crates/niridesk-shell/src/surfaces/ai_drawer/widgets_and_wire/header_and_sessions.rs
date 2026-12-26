@@ -71,6 +71,17 @@ pub(in super::super) fn build_header_row(
     delete_chat_btn.set_tooltip_text(Some(delete_tip));
     delete_chat_btn.update_property(&[gtk4::accessible::Property::Label(delete_tip)]);
     {
+        let armed_destroy = Rc::clone(delete_armed);
+        let timer_destroy = Rc::clone(delete_arm_timer);
+        delete_chat_btn.connect_destroy(move |_| {
+            armed_destroy.set(false);
+            let pending = timer_destroy.borrow_mut().take();
+            if let Some(src) = pending {
+                src.remove();
+            }
+        });
+    }
+    {
         let tx = ui_tx.clone();
         let active_conv = Rc::clone(active_conversation_id);
         let armed = Rc::clone(delete_armed);
@@ -82,7 +93,8 @@ pub(in super::super) fn build_header_row(
                 return;
             };
             if armed.get() {
-                if let Some(src) = arm_timer.borrow_mut().take() {
+                let prev = arm_timer.borrow_mut().take();
+                if let Some(src) = prev {
                     src.remove();
                 }
                 armed.set(false);
@@ -92,7 +104,8 @@ pub(in super::super) fn build_header_row(
                 btn.update_property(&[gtk4::accessible::Property::Label(tip)]);
                 let _ = tx.send(UiEvent::AiDeleteConversation(cid));
             } else {
-                if let Some(src) = arm_timer.borrow_mut().take() {
+                let prev = arm_timer.borrow_mut().take();
+                if let Some(src) = prev {
                     src.remove();
                 }
                 armed.set(true);
@@ -155,6 +168,51 @@ pub(in super::super) fn build_header_row(
     }
 }
 
+/// Return `true` for the canonical 17 Unicode Bidi/BOM/ZWSP formatters, deliberately keeping
+/// `U+200D` (ZWJ) so emoji ZWJ sequences in conversation titles render intact.
+#[inline]
+const fn is_bidi_or_zw_format_except_zwj(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200B}'
+            | '\u{200C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Sanitize persisted/external conversation titles for single-line dropdown display, collapsing
+/// whitespace *before* stripping remaining controls and Bidi/BOM/ZWSP formatters (preserving ZWJ).
+fn sanitize_session_title(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut pending_space = false;
+    for ch in raw.chars() {
+        if is_bidi_or_zw_format_except_zwj(ch) {
+            continue;
+        }
+        if matches!(ch, '\r' | '\n' | '\t') || (!ch.is_control() && ch.is_whitespace()) {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 pub(in super::super) fn build_session_dropdown(
     loc: UiLocale,
     suppress_session_signal: &Rc<Cell<bool>>,
@@ -181,7 +239,8 @@ pub(in super::super) fn build_session_dropdown(
                 && let Some(str_obj) = item.item().and_downcast::<gtk4::StringObject>()
                 && let Some(lbl) = item.child().and_downcast::<gtk4::Label>()
             {
-                lbl.set_text(&str_obj.string());
+                let clean_title = sanitize_session_title(&str_obj.string());
+                lbl.set_text(&clean_title);
             }
         });
         session_dropdown.set_factory(Some(&factory));

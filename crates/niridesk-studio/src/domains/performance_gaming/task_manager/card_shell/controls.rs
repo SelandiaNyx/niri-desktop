@@ -8,14 +8,14 @@
 //!   and `ProcRefreshWeakSlot` for render/refresh callbacks, preventing strong GTK cycles and
 //!   guaranteeing post-destroy callbacks become safe no-ops.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
 use gtk4::prelude::*;
 
 use super::super::{ProcScopeFilter, ProcSortMode, ProcViewMode};
-use super::state::{TaskCardState, clear_source_id, invoke_weak_slot};
+use super::state::{TaskCardState, invoke_weak_slot};
 use crate::domains::{DomainCoordinator, set_pill_active};
 
 /// Borrowed handles to the toolbar widgets wired by [`wire_controls`].
@@ -65,6 +65,14 @@ fn wire_pill_group<T: Copy + 'static>(
     }
 }
 
+/// Take and remove a pending `glib::SourceId`, dropping the `RefMut` borrow before `remove()`.
+fn cancel_timer_slot(slot: &RefCell<Option<glib::SourceId>>) {
+    let pending = slot.try_borrow_mut().ok().and_then(|mut g| g.take());
+    if let Some(id) = pending {
+        id.remove();
+    }
+}
+
 /// Connect debounced search, sort/scope/view pills, expand-all, and manual refresh signals.
 pub(super) fn wire_controls(
     coord: &DomainCoordinator,
@@ -77,18 +85,34 @@ pub(super) fn wire_controls(
         let coord_c = coord.clone();
         let expected_gen = coord.generation();
         btns.search.connect_search_changed(move |_| {
-            clear_source_id(&timer_slot);
+            cancel_timer_slot(&timer_slot);
             let ren_cb = render_weak.clone();
             let slot_cb = Rc::clone(&timer_slot);
             let coord_cb = coord_c.clone();
             let source_id = glib::timeout_add_local_once(Duration::from_millis(120), move || {
-                *slot_cb.borrow_mut() = None;
+                if let Ok(mut slot) = slot_cb.try_borrow_mut() {
+                    *slot = None;
+                }
                 if coord_cb.generation() != expected_gen {
                     return;
                 }
                 invoke_weak_slot(&ren_cb);
             });
-            *timer_slot.borrow_mut() = Some(source_id);
+            if let Ok(mut slot) = timer_slot.try_borrow_mut() {
+                *slot = Some(source_id);
+            }
+        });
+    }
+    {
+        let timer_unmap = Rc::clone(&state.search_debounce);
+        btns.search.connect_unmap(move |_| {
+            cancel_timer_slot(&timer_unmap);
+        });
+    }
+    {
+        let timer_destroy = Rc::clone(&state.search_debounce);
+        btns.search.connect_destroy(move |_| {
+            cancel_timer_slot(&timer_destroy);
         });
     }
 

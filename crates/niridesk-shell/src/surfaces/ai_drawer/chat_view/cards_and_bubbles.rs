@@ -4,8 +4,12 @@
 //!   `build_error_retry_card`, `build_inline_copy_pill`, and `build_message_bubble`.
 //! - **Does NOT own**: Live flush scheduling (`mod.rs`) or Markdown parsing (`markdown_format`).
 //! - **Lifecycle safety**: Downgrades `err_card` inside `retry_btn.connect_clicked` and button
-//!   handles inside copy-pill feedback timers to prevent strong parent-child GTK cycles.
+//!   handles inside copy-pill feedback timers, and cancels pending copy-pill timers on destroy.
+//! - **Display sanitization**: Strips the canonical 17 Unicode Bidi/BOM/ZWSP formatters and
+//!   non-layout controls from external error/chat/code labels (preserving emoji ZWJ `U+200D` on
+//!   chat/code display while keeping raw clipboard copy payloads intact).
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
@@ -20,6 +24,30 @@ use super::markdown_format::{
     ContentSegment, extract_first_code_block, format_reply_telemetry, split_content_segments,
 };
 use crate::state::UiEvent;
+
+/// Return `true` for the canonical 17 Unicode Bidi/BOM/ZWSP formatters. When `preserve_zwj` is
+/// `true`, `U+200D` (ZWJ) is kept so emoji ZWJ sequences in chat labels render intact.
+#[inline]
+const fn is_bidi_or_zw_format(ch: char, preserve_zwj: bool) -> bool {
+    !(preserve_zwj && ch == '\u{200D}')
+        && matches!(
+            ch,
+            '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+                | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+        )
+}
+
+/// Strip Unicode Bidi/BOM/ZWSP formatters and C0/C1 controls (keeping `\n` and `\t`) for
+/// multi-line GTK labels. Borrows without allocation when `raw` is already clean.
+pub(super) fn sanitize_multiline_display(raw: &str, preserve_zwj: bool) -> Cow<'_, str> {
+    let strip = |ch: char| {
+        is_bidi_or_zw_format(ch, preserve_zwj) || (ch.is_control() && !matches!(ch, '\n' | '\t'))
+    };
+    if !raw.chars().any(strip) {
+        return Cow::Borrowed(raw);
+    }
+    Cow::Owned(raw.chars().filter(|&ch| !strip(ch)).collect())
+}
 
 /// Grouped parameters for [`build_message_bubble`].
 pub(super) struct BubbleParams<'a> {
@@ -146,7 +174,9 @@ pub(super) fn build_error_retry_card(
     hdr_row.append(&hdr);
     hdr_row.append(&retry_btn);
 
-    let body = gtk4::Label::new(Some(err_text));
+    let err_clean = sanitize_multiline_display(err_text, false);
+    let body = gtk4::Label::new(Some(err_clean.as_ref()));
+    body.set_use_markup(false);
     body.add_css_class("nd-caption");
     body.set_selectable(true);
     body.set_wrap(true);
@@ -182,6 +212,18 @@ fn build_inline_copy_pill(
     btn.update_property(&[gtk4::accessible::Property::Label(label_text)]);
 
     let feedback_gen = Rc::new(Cell::new(0u64));
+    let feedback_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+    {
+        let timer_destroy = Rc::clone(&feedback_timer);
+        let gen_destroy = Rc::clone(&feedback_gen);
+        btn.connect_destroy(move |_| {
+            gen_destroy.set(gen_destroy.get().wrapping_add(1));
+            let pending = timer_destroy.borrow_mut().take();
+            if let Some(src) = pending {
+                src.remove();
+            }
+        });
+    }
     let tx_c = tx.clone();
     btn.connect_clicked(move |b| {
         if let Some(display) = gdk4::Display::default() {
@@ -192,6 +234,10 @@ fn build_inline_copy_pill(
             toast_label: Some(toast_msg.clone()),
         });
 
+        let prev = feedback_timer.borrow_mut().take();
+        if let Some(src) = prev {
+            src.remove();
+        }
         let cur_gen = feedback_gen.get().wrapping_add(1);
         feedback_gen.set(cur_gen);
         b.set_label(copied_label);
@@ -199,7 +245,9 @@ fn build_inline_copy_pill(
 
         let weak_btn = b.downgrade();
         let gen_ref = Rc::clone(&feedback_gen);
-        glib::timeout_add_local_once(Duration::from_millis(1400), move || {
+        let timer_cb = Rc::clone(&feedback_timer);
+        let src = glib::timeout_add_local_once(Duration::from_millis(1400), move || {
+            *timer_cb.borrow_mut() = None;
             if gen_ref.get() != cur_gen {
                 return;
             }
@@ -208,6 +256,7 @@ fn build_inline_copy_pill(
                 btn_live.remove_css_class("active");
             }
         });
+        *feedback_timer.borrow_mut() = Some(src);
     });
 
     btn
@@ -272,7 +321,9 @@ pub(super) fn build_message_bubble(
         think_scroll.set_max_content_height(160);
         think_scroll.set_propagate_natural_height(true);
 
-        let think_lbl = gtk4::Label::new(Some(think.trim()));
+        let think_clean = sanitize_multiline_display(think.trim(), true);
+        let think_lbl = gtk4::Label::new(Some(think_clean.as_ref()));
+        think_lbl.set_use_markup(false);
         think_lbl.add_css_class("nd-caption");
         think_lbl.set_wrap(true);
         think_lbl.set_wrap_mode(pango::WrapMode::WordChar);
@@ -280,9 +331,11 @@ pub(super) fn build_message_bubble(
         think_scroll.set_child(Some(&think_lbl));
         exp.set_child(Some(&think_scroll));
 
-        let has_think = !think.trim().is_empty();
+        let has_think = !think_clean.is_empty();
         exp.set_visible(has_think);
-        exp.set_expanded(p.is_live && has_think && p.content.trim().is_empty());
+        exp.set_expanded(
+            p.is_live && has_think && sanitize_multiline_display(p.content, true).trim().is_empty(),
+        );
         card.append(&exp);
 
         if p.is_live {
@@ -294,7 +347,8 @@ pub(super) fn build_message_bubble(
     if p.is_user {
         let (prompt_body, hw_diag_opt) = split_user_hw_diagnostics_context(p.content);
         if !prompt_body.is_empty() || hw_diag_opt.is_none() {
-            let body_lbl = gtk4::Label::new(Some(prompt_body));
+            let prompt_clean = sanitize_multiline_display(prompt_body, true);
+            let body_lbl = gtk4::Label::new(Some(prompt_clean.as_ref()));
             body_lbl.set_use_markup(false);
             body_lbl.set_selectable(true);
             body_lbl.set_wrap(true);
@@ -314,7 +368,8 @@ pub(super) fn build_message_bubble(
             diag_scroll.set_max_content_height(180);
             diag_scroll.set_propagate_natural_height(true);
 
-            let diag_lbl = gtk4::Label::new(Some(diag_md));
+            let diag_clean = sanitize_multiline_display(diag_md, true);
+            let diag_lbl = gtk4::Label::new(Some(diag_clean.as_ref()));
             diag_lbl.add_css_class("nd-caption");
             diag_lbl.add_css_class("nd-user-content");
             diag_lbl.set_use_markup(false);
@@ -330,7 +385,8 @@ pub(super) fn build_message_bubble(
     }
 
     if p.is_live {
-        let body_lbl = gtk4::Label::new(Some(p.content));
+        let live_clean = sanitize_multiline_display(p.content, true);
+        let body_lbl = gtk4::Label::new(Some(live_clean.as_ref()));
         body_lbl.set_use_markup(false);
         body_lbl.set_selectable(true);
         body_lbl.set_wrap(true);
@@ -342,7 +398,8 @@ pub(super) fn build_message_bubble(
 
     let segments = split_content_segments(p.content);
     if segments.is_empty() {
-        let body_lbl = gtk4::Label::new(Some(p.content));
+        let body_clean = sanitize_multiline_display(p.content, true);
+        let body_lbl = gtk4::Label::new(Some(body_clean.as_ref()));
         body_lbl.set_use_markup(false);
         body_lbl.set_selectable(true);
         body_lbl.set_wrap(true);
@@ -353,7 +410,8 @@ pub(super) fn build_message_bubble(
         for seg in segments {
             match seg {
                 ContentSegment::Text(txt) => {
-                    let lbl = gtk4::Label::new(Some(&txt));
+                    let txt_clean = sanitize_multiline_display(&txt, true);
+                    let lbl = gtk4::Label::new(Some(txt_clean.as_ref()));
                     lbl.set_use_markup(false);
                     lbl.set_selectable(true);
                     lbl.set_wrap(true);
@@ -364,7 +422,11 @@ pub(super) fn build_message_bubble(
                 ContentSegment::Code(code) => {
                     let code_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
                     code_box.add_css_class("nd-code-preview");
-                    let code_lbl = gtk4::Label::new(Some(&code));
+                    // Drop the borrowed `Cow` before `code` is moved into the copy button closure.
+                    let code_lbl = {
+                        let code_clean = sanitize_multiline_display(&code, true);
+                        gtk4::Label::new(Some(code_clean.as_ref()))
+                    };
                     code_lbl.set_use_markup(false);
                     code_lbl.set_selectable(true);
                     code_lbl.set_wrap(true);

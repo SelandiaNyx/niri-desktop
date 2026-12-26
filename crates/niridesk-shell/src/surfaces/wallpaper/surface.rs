@@ -367,6 +367,14 @@ impl WallpaperSurface {
     }
 }
 
+impl Drop for WallpaperSurface {
+    fn drop(&mut self) {
+        // Cancel any in-flight async decode or pending crossfade slot cleanup so a dropped
+        // surface never mutates an orphaned ApplicationWindow still registered on the app.
+        self.load_seq.set(self.load_seq.get().wrapping_add(1));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn commit_paintable_swap(
     stack: &gtk4::Stack,

@@ -28,6 +28,14 @@ use crate::runtime::StudioRuntime;
 const DEFAULT_VISIBLE_LIMIT: usize = 72;
 const SEARCH_DEBOUNCE_MS: u64 = 180;
 
+/// Take and remove a pending `glib::SourceId`, dropping the `RefMut` borrow before `remove()`.
+fn clear_source_id(slot: &RefCell<Option<glib::SourceId>>) {
+    let pending = slot.try_borrow_mut().ok().and_then(|mut t| t.take());
+    if let Some(src) = pending {
+        src.remove();
+    }
+}
+
 pub(super) fn wire_filter_controls(
     ui: &GalleryUi,
     grid: &GridHandles,
@@ -222,11 +230,7 @@ pub(super) fn wire_filter_controls(
         let timer_slot = Rc::clone(&search_timer);
         ui.search_entry.connect_search_changed(move |_| {
             limit_ref.set(DEFAULT_VISIBLE_LIMIT);
-            if let Ok(mut t) = timer_slot.try_borrow_mut()
-                && let Some(prev) = t.take()
-            {
-                prev.remove();
-            }
+            clear_source_id(&timer_slot);
             let seq = search_seq.get().wrapping_add(1);
             search_seq.set(seq);
             let seq_check = Rc::clone(&search_seq);
@@ -252,11 +256,7 @@ pub(super) fn wire_filter_controls(
     {
         let timer_unmap = Rc::clone(&search_timer);
         ui.search_entry.connect_unmap(move |_| {
-            if let Ok(mut t) = timer_unmap.try_borrow_mut()
-                && let Some(src) = t.take()
-            {
-                src.remove();
-            }
+            clear_source_id(&timer_unmap);
         });
     }
     {
@@ -266,20 +266,22 @@ pub(super) fn wire_filter_controls(
         let load_more_sig_opt = Rc::new(RefCell::new(Some(load_more_sig)));
         let search_sig_opt = Rc::new(RefCell::new(Some(search_sig)));
         ui.card.connect_destroy(move |_| {
-            if let Ok(mut t) = timer_destroy.try_borrow_mut()
-                && let Some(src) = t.take()
-            {
-                src.remove();
-            }
-            if let Some(btn) = load_more_w.upgrade()
-                && let Ok(mut sig) = load_more_sig_opt.try_borrow_mut()
-                && let Some(id) = sig.take()
+            clear_source_id(&timer_destroy);
+            let load_more_id = load_more_sig_opt
+                .try_borrow_mut()
+                .ok()
+                .and_then(|mut sig| sig.take());
+            if let Some(id) = load_more_id
+                && let Some(btn) = load_more_w.upgrade()
             {
                 btn.disconnect(id);
             }
-            if let Some(entry) = search_w.upgrade()
-                && let Ok(mut sig) = search_sig_opt.try_borrow_mut()
-                && let Some(id) = sig.take()
+            let search_id = search_sig_opt
+                .try_borrow_mut()
+                .ok()
+                .and_then(|mut sig| sig.take());
+            if let Some(id) = search_id
+                && let Some(entry) = search_w.upgrade()
             {
                 entry.disconnect(id);
             }

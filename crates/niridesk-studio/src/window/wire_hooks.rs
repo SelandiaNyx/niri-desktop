@@ -36,6 +36,67 @@ pub(super) struct WireHooksCtx<'a> {
     pub(super) hdr_loc_btn: &'a gtk4::Button,
 }
 
+const MAX_NIRI_VERSION_CHARS: usize = 64;
+
+/// Returns `true` for the canonical 17 Unicode Bidi override/isolate/mark and zero-width
+/// format characters that can reorder or conceal glyphs in single-line GTK labels.
+fn is_bidi_or_invisible_format(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Normalize external `niri --version` output before badge formatting: collapse whitespace
+/// (including `\r`, `\n`, `\t`, NBSP) to single ASCII `' '` *before* stripping control and
+/// Bidi/zero-width format characters, bounded to `MAX_NIRI_VERSION_CHARS`.
+fn sanitize_niri_version_badge_input(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_NIRI_VERSION_CHARS.saturating_mul(4)));
+    let mut out_len = 0_usize;
+    let mut pending_space = false;
+    let mut truncated = false;
+
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if ch.is_control() || is_bidi_or_invisible_format(ch) {
+            continue;
+        }
+        let need = usize::from(pending_space) + 1;
+        if out_len.saturating_add(need) > MAX_NIRI_VERSION_CHARS {
+            truncated = true;
+            break;
+        }
+        if pending_space {
+            out.push(' ');
+            out_len += 1;
+            pending_space = false;
+        }
+        out.push(ch);
+        out_len += 1;
+    }
+
+    if truncated {
+        while out_len >= MAX_NIRI_VERSION_CHARS && out.pop().is_some() {
+            out_len -= 1;
+        }
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        out.push('…');
+    }
+    out
+}
+
 pub(super) struct WiredHooks {
     pub(super) set_locale_fn: Rc<dyn Fn(UiLocale)>,
     pub(super) apply_hydrated_fn: Rc<dyn Fn(StudioInitialData)>,
@@ -89,17 +150,35 @@ pub(super) fn wire_studio_hooks(ctx: WireHooksCtx<'_>) -> WiredHooks {
         })
     };
 
-    // Wire `coord.locale_switch_hook` (invoked from Domain 1 `Appearance` language buttons;
-    // deferred via `idle_add_local_once` so child button signal emission unwinds cleanly first!)
-    {
+    // Coalesce deferred locale switches and cancel any queued idle on window destroy so rapid
+    // clicks do not stack duplicate rebuilds and destroyed windows are never rebuilt.
+    let pending_locale_sid: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+    let schedule_locale_switch: Rc<dyn Fn(UiLocale)> = {
         let set_loc = Rc::clone(&set_locale_fn);
-        *coord.locale_switch_hook.borrow_mut() = Some(Rc::new(move |target_locale: UiLocale| {
+        let sid_slot = Rc::clone(&pending_locale_sid);
+        let win_w = window.downgrade();
+        Rc::new(move |target_locale: UiLocale| {
+            let prev = sid_slot.borrow_mut().take();
+            if let Some(sid) = prev {
+                sid.remove();
+            }
             let sl = Rc::clone(&set_loc);
-            glib::idle_add_local_once(move || {
+            let slot_cb = Rc::clone(&sid_slot);
+            let win_cb = win_w.clone();
+            let sid = glib::idle_add_local_once(move || {
+                *slot_cb.borrow_mut() = None;
+                if win_cb.upgrade().is_none() {
+                    return;
+                }
                 sl(target_locale);
             });
-        }));
-    }
+            *sid_slot.borrow_mut() = Some(sid);
+        })
+    };
+
+    // Wire `coord.locale_switch_hook` (invoked from Domain 1 `Appearance` language buttons;
+    // deferred via `idle_add_local_once` so child button signal emission unwinds cleanly first!)
+    *coord.locale_switch_hook.borrow_mut() = Some(Rc::clone(&schedule_locale_switch));
 
     // Wire Header Dark/Light & Locale quick toggles
     {
@@ -121,16 +200,13 @@ pub(super) fn wire_studio_hooks(ctx: WireHooksCtx<'_>) -> WiredHooks {
     }
     {
         let rt_loc = runtime.clone();
-        let set_loc = Rc::clone(&set_locale_fn);
+        let sched = Rc::clone(&schedule_locale_switch);
         hdr_loc_m.connect_clicked(move |_| {
             let next_loc = match rt_loc.theme_state.borrow().locale {
                 UiLocale::ZhCn => UiLocale::EnUs,
                 UiLocale::EnUs => UiLocale::ZhCn,
             };
-            let sl = Rc::clone(&set_loc);
-            glib::idle_add_local_once(move || {
-                sl(next_loc);
-            });
+            sched(next_loc);
         });
     }
 
@@ -197,10 +273,11 @@ pub(super) fn wire_studio_hooks(ctx: WireHooksCtx<'_>) -> WiredHooks {
             let data_snap = data_h.borrow().clone();
             let loc = rt_h.theme_state.borrow().locale;
             if let Some(nb) = niri_badge_h.upgrade() {
-                nb.set_text(&format_niri_version_badge(
-                    data_snap.niri_version.as_deref(),
-                    loc,
-                ));
+                let clean_ver = data_snap
+                    .niri_version
+                    .as_deref()
+                    .map(sanitize_niri_version_badge_input);
+                nb.set_text(&format_niri_version_badge(clean_ver.as_deref(), loc));
             }
             if let Some(dot) = footer_ipc_dot_h.upgrade() {
                 if data_snap.daemon_online {
@@ -316,8 +393,14 @@ pub(super) fn wire_studio_hooks(ctx: WireHooksCtx<'_>) -> WiredHooks {
         let coord_d = coord.clone();
         let close_d = Rc::clone(close_jump_slot);
         let hb_destroy = Rc::clone(&heartbeat_src);
+        let loc_destroy = Rc::clone(&pending_locale_sid);
         window.connect_destroy(move |_| {
-            if let Some(sid) = hb_destroy.borrow_mut().take() {
+            let hb_sid = hb_destroy.borrow_mut().take();
+            if let Some(sid) = hb_sid {
+                sid.remove();
+            }
+            let loc_sid = loc_destroy.borrow_mut().take();
+            if let Some(sid) = loc_sid {
                 sid.remove();
             }
             coord_d.clear_for_rebuild();

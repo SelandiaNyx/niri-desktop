@@ -10,8 +10,11 @@
 //! - **Does NOT own**: Widget construction, sub-tab layout, or persistence I/O (delegated to
 //!   `StudioRuntime`).
 //! - **Synchronization invariants**: `notifying` prevents recursive `on_theme_changed` feedback
-//!   loops when Domain 1 itself triggers a theme update, while callback snapshots avoid holding
-//!   a `RefCell` borrow across arbitrary UI closures.
+//!   loops when Domain 1 itself triggers a theme update (restored via an RAII drop guard even on
+//!   unwind), while callback snapshots avoid holding a `RefCell` borrow across arbitrary UI closures.
+//! - **Display hygiene**: [`format_wcag_contrast_badge`] clamps non-finite or negative ratios to
+//!   `0.0`, and [`compact_theme_badge_label`] strips the canonical 17-char Bidi/invisible format
+//!   set and control characters before displaying theme labels in GTK.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -35,11 +38,70 @@ pub(in crate::domains) struct AppearanceSyncHooks {
     notifying: Rc<Cell<bool>>,
 }
 
+/// RAII guard restoring `notifying` to its previous value when a broadcast finishes or unwinds.
+struct NotifyGuard<'a> {
+    flag: &'a Cell<bool>,
+    prev: bool,
+}
+
+impl<'a> NotifyGuard<'a> {
+    fn enter(flag: &'a Cell<bool>) -> Self {
+        let prev = flag.replace(true);
+        Self { flag, prev }
+    }
+}
+
+impl Drop for NotifyGuard<'_> {
+    fn drop(&mut self) {
+        self.flag.set(self.prev);
+    }
+}
+
+/// Returns `true` for the canonical 17 Unicode Bidi, invisible-format, and BOM code points.
+const fn is_bidi_or_invisible_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Strip Bidi/invisible format and control chars while collapsing whitespace runs to single spaces.
+fn sanitize_theme_label(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if matches!(ch, '\r' | '\n' | '\t') || (!ch.is_control() && ch.is_whitespace()) {
+            prev_space = true;
+            continue;
+        }
+        if is_bidi_or_invisible_format(ch) || ch.is_control() {
+            continue;
+        }
+        if prev_space && !out.is_empty() {
+            out.push(' ');
+        }
+        out.push(ch);
+        prev_space = false;
+    }
+    out
+}
+
 /// Compute WCAG contrast compliance tier label (`AAA` >= 7.0, `AA` >= 4.5, otherwise low).
+/// Non-finite (`NaN`, `±inf`) and negative ratios normalize to `0.0` so labels never display `NaN`/`inf`.
 pub(in crate::domains) fn format_wcag_contrast_badge(
     ratio: f64,
     locale: UiLocale,
 ) -> String {
+    let ratio = if ratio.is_finite() && ratio > 0.0 {
+        ratio
+    } else {
+        0.0
+    };
     match locale {
         UiLocale::ZhCn => {
             if ratio >= 7.0 {
@@ -64,10 +126,10 @@ pub(in crate::domains) fn format_wcag_contrast_badge(
 
 /// Format the compact hero badge combining the active theme label and ink-on-card WCAG ratio.
 pub(super) fn compact_theme_badge_label(resolved: &ResolvedTheme, locale: UiLocale) -> String {
-    let raw = resolved.label(locale);
+    let clean = sanitize_theme_label(resolved.label(locale));
     let short = match locale {
-        UiLocale::ZhCn => raw,
-        UiLocale::EnUs => raw.strip_prefix("NiriDesk ").unwrap_or(raw),
+        UiLocale::ZhCn => clean.as_str(),
+        UiLocale::EnUs => clean.strip_prefix("NiriDesk ").unwrap_or(clean.as_str()),
     };
     let ratio = resolved.roles.ink.contrast_ratio(resolved.roles.surface_card);
     format!("{short} · {}", format_wcag_contrast_badge(ratio, locale))
@@ -127,10 +189,11 @@ impl AppearanceSyncHooks {
             guard.recompute();
             guard.clone()
         };
-        self.notifying.set(true);
-        self.apply_ui_updates(&cfg);
-        coord.notify_theme_changed(&cfg);
-        self.notifying.set(false);
+        {
+            let _guard = NotifyGuard::enter(&self.notifying);
+            self.apply_ui_updates(&cfg);
+            coord.notify_theme_changed(&cfg);
+        }
 
         if edge_changed {
             runtime.persist_and_broadcast_dock_edge(&cfg);
@@ -150,10 +213,11 @@ impl AppearanceSyncHooks {
             guard.recompute();
             guard.clone()
         };
-        self.notifying.set(true);
-        self.apply_ui_updates(&cfg);
-        coord.notify_theme_changed(&cfg);
-        self.notifying.set(false);
+        {
+            let _guard = NotifyGuard::enter(&self.notifying);
+            self.apply_ui_updates(&cfg);
+            coord.notify_theme_changed(&cfg);
+        }
         runtime.persist_and_broadcast_rail_style(&cfg);
     }
 }

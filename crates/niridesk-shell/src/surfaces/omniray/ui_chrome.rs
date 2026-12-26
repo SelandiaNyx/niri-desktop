@@ -168,13 +168,16 @@ pub(super) fn build_omniray_chrome(
                 );
                 btn.set_tooltip_text(Some(arm_tip));
                 btn.update_property(&[gtk4::accessible::Property::Label(arm_tip)]);
-                let btn_c = btn.clone();
+                let btn_weak = btn.downgrade();
                 let armed_c = Rc::clone(&armed);
                 let timer_c = Rc::clone(&timer_ref);
                 let loc_c = Rc::clone(&loc_r);
                 let src = glib::timeout_add_local_once(Duration::from_secs(3), move || {
                     *timer_c.borrow_mut() = None;
                     armed_c.set(false);
+                    let Some(btn_c) = btn_weak.upgrade() else {
+                        return;
+                    };
                     btn_c.remove_css_class("destructive");
                     let l = loc_c.get();
                     btn_c.set_label(tr(l, "清理未置顶", "Clear Unpinned"));
@@ -188,6 +191,17 @@ pub(super) fn build_omniray_chrome(
                 });
                 *timer_ref.borrow_mut() = Some(src);
             }
+        });
+    }
+    {
+        let armed_d = Rc::clone(&clear_clip_armed);
+        let timer_d = Rc::clone(&clear_clip_timer);
+        clear_clip_btn.connect_destroy(move |_| {
+            let prev = timer_d.borrow_mut().take();
+            if let Some(src) = prev {
+                src.remove();
+            }
+            armed_d.set(false);
         });
     }
     top_bar.append(&clear_clip_btn);

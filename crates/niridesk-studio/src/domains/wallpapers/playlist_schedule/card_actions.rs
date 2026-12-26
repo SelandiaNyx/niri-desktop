@@ -6,7 +6,7 @@
 //! - **Explicitly does NOT own**: Card widget construction (`card.rs`), queue rows (`queue_list.rs`),
 //!   or pure badge formatters (`helpers.rs`).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,7 +15,7 @@ use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::{DaemonRequest, IpcClient, UiLocale};
 use niridesk_sys::wallpaper_engine::pick_next_anti_repeat;
-use niridesk_sys::{PlaylistOrder, WallpaperLibraryFilter};
+use niridesk_sys::{PlaylistOrder, WallpaperLibraryFilter, WallpaperStateFile};
 
 use crate::domains::{DomainCoordinator, confirm_destructive};
 use crate::runtime::StudioRuntime;
@@ -289,48 +289,73 @@ pub(super) fn wire_playlist_card_actions(
         });
     }
 
-    // Wire synchronized Audio Volume & Mute strip
+    // Wire synchronized Audio Volume & Mute strip with tracked, cancellable debounce timer.
     let audio_debounce_seq = Rc::new(Cell::new(0_u64));
+    let audio_debounce_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
     let persist_audio_debounced: Rc<dyn Fn(u64)> = {
         let rt = runtime.clone();
         let st_ref = Rc::clone(&shared.wp_state);
         let seq_ref = Rc::clone(&audio_debounce_seq);
+        let timer_ref = Rc::clone(&audio_debounce_timer);
+        let scale_weak = audio_scale.downgrade();
 
         Rc::new(move |delay_ms: u64| {
+            cancel_timer_slot(&timer_ref);
+            if rt.read_only_mode {
+                return;
+            }
             let next_seq = seq_ref.get().wrapping_add(1);
             seq_ref.set(next_seq);
             let seq_check = Rc::clone(&seq_ref);
+            let timer_done = Rc::clone(&timer_ref);
+            let scale_check = scale_weak.clone();
             let rt_c = rt.clone();
             let st_c = Rc::clone(&st_ref);
-            glib::timeout_add_local_once(Duration::from_millis(delay_ms), move || {
-                if seq_check.get() != next_seq || rt_c.read_only_mode {
+            let src = glib::timeout_add_local_once(Duration::from_millis(delay_ms), move || {
+                // Clear the slot before checking or spawning so destroy/reschedule cannot
+                // double-remove this firing one-shot SourceId.
+                let _ = timer_done.try_borrow_mut().ok().and_then(|mut t| t.take());
+                if seq_check.get() != next_seq
+                    || rt_c.read_only_mode
+                    || scale_check.upgrade().is_none()
+                {
                     return;
                 }
-                let audio_snap = st_c.borrow().audio.clone();
-                let ctrl = Arc::clone(&rt_c.wallpaper_ctrl);
-                let sock = rt_c.socket_path.clone();
-                rt_c.tokio_rt.spawn(async move {
-                    {
-                        let mut guard = ctrl.lock().await;
-                        guard.state_mut().audio = audio_snap;
-                        if let Err(err) = guard.save_state() {
-                            tracing::warn!(%err, "failed saving playlist audio state");
-                        }
-                    }
-                    if let Err(err) = tokio::time::timeout(
-                        Duration::from_millis(800),
-                        IpcClient::send_oneshot(&sock, DaemonRequest::WallpaperReloadDisplay),
-                    )
-                    .await
-                    .map_err(|_| "timeout".to_string())
-                    .and_then(|r| r.map_err(|e| e.to_string()))
-                    {
-                        tracing::debug!(%err, "WallpaperReloadDisplay IPC after audio save failed");
-                    }
-                });
+                spawn_audio_persist(&rt_c, &st_c);
             });
+            if let Ok(mut pending) = timer_ref.try_borrow_mut() {
+                *pending = Some(src);
+            }
         })
     };
+    {
+        let rt_unmap = runtime.clone();
+        let st_unmap = Rc::clone(&shared.wp_state);
+        let seq_unmap = Rc::clone(&audio_debounce_seq);
+        let timer_unmap = Rc::clone(&audio_debounce_timer);
+        audio_scale.connect_unmap(move |_| {
+            if cancel_timer_slot(&timer_unmap) {
+                seq_unmap.set(seq_unmap.get().wrapping_add(1));
+                spawn_audio_persist(&rt_unmap, &st_unmap);
+            }
+        });
+    }
+    {
+        let seq_destroy = Rc::clone(&audio_debounce_seq);
+        let timer_destroy = Rc::clone(&audio_debounce_timer);
+        audio_scale.connect_destroy(move |_| {
+            seq_destroy.set(seq_destroy.get().wrapping_add(1));
+            cancel_timer_slot(&timer_destroy);
+        });
+    }
+    {
+        let seq_destroy = audio_debounce_seq;
+        let timer_destroy = audio_debounce_timer;
+        audio_mute_sw.connect_destroy(move |_| {
+            seq_destroy.set(seq_destroy.get().wrapping_add(1));
+            cancel_timer_slot(&timer_destroy);
+        });
+    }
     {
         let sh = shared.clone();
         let lbl = audio_vol_lbl.downgrade();
@@ -391,4 +416,45 @@ pub(super) fn wire_playlist_card_actions(
             sync_audio_mute_visual(&scale, &label, muted);
         }));
     }
+}
+
+/// Take and remove a pending `glib::SourceId`, dropping the `RefMut` borrow before `remove()`.
+/// Returns `true` when an active timer was cancelled.
+fn cancel_timer_slot(slot: &RefCell<Option<glib::SourceId>>) -> bool {
+    let pending = slot.try_borrow_mut().ok().and_then(|mut t| t.take());
+    if let Some(src) = pending {
+        src.remove();
+        true
+    } else {
+        false
+    }
+}
+
+/// Persist the current wallpaper audio config and nudge the shell daemon asynchronously.
+fn spawn_audio_persist(rt: &StudioRuntime, st_ref: &RefCell<WallpaperStateFile>) {
+    if rt.read_only_mode {
+        return;
+    }
+    let audio_snap = st_ref.borrow().audio.clone();
+    let ctrl = Arc::clone(&rt.wallpaper_ctrl);
+    let sock = rt.socket_path.clone();
+    rt.tokio_rt.spawn(async move {
+        {
+            let mut guard = ctrl.lock().await;
+            guard.state_mut().audio = audio_snap;
+            if let Err(err) = guard.save_state() {
+                tracing::warn!(%err, "failed saving playlist audio state");
+            }
+        }
+        if let Err(err) = tokio::time::timeout(
+            Duration::from_millis(800),
+            IpcClient::send_oneshot(&sock, DaemonRequest::WallpaperReloadDisplay),
+        )
+        .await
+        .map_err(|_| "timeout".to_string())
+        .and_then(|r| r.map_err(|e| e.to_string()))
+        {
+            tracing::debug!(%err, "WallpaperReloadDisplay IPC after audio save failed");
+        }
+    });
 }

@@ -144,6 +144,16 @@ pub(super) fn wire_panel_signals(ctx: PanelWireCtx<'_>) {
         toggle_icon: ui.config_toggle_icon.downgrade(),
         prompt_view: ctx.prompt_view.downgrade(),
     };
+    let status_restore_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+    {
+        let timer_destroy = Rc::clone(&status_restore_timer);
+        ui.provider_status_label.connect_destroy(move |_| {
+            let pending = timer_destroy.borrow_mut().take();
+            if let Some(src) = pending {
+                src.remove();
+            }
+        });
+    }
     let sel_ref = Rc::clone(ctx.selected_preset);
     let fb_state = Rc::clone(ctx.cfg_feedback_state);
     let save_until_ref = Rc::clone(ctx.save_notice_until);
@@ -182,7 +192,13 @@ pub(super) fn wire_panel_signals(ctx: PanelWireCtx<'_>) {
                 "Endpoint configuration saved",
             ));
         }
-        schedule_status_restore(&weak.status_label, &save_until_ref, &ws_cache, &loc_ref);
+        schedule_status_restore(
+            &weak.status_label,
+            &save_until_ref,
+            &ws_cache,
+            &loc_ref,
+            &status_restore_timer,
+        );
         if let (Some(rev), Some(toggle_btn), Some(toggle_icon)) = (
             weak.revealer.upgrade(),
             weak.toggle_btn.upgrade(),
@@ -202,12 +218,19 @@ fn schedule_status_restore(
     save_notice_until: &Rc<Cell<Option<Instant>>>,
     ws_cache: &Rc<RefCell<AiWorkspaceConfig>>,
     locale: &Rc<Cell<UiLocale>>,
+    restore_timer: &Rc<RefCell<Option<glib::SourceId>>>,
 ) {
+    let prev = restore_timer.borrow_mut().take();
+    if let Some(src) = prev {
+        src.remove();
+    }
     let status_restore = status_weak.clone();
     let until_restore = Rc::clone(save_notice_until);
     let ws_r = Rc::clone(ws_cache);
     let loc_r = Rc::clone(locale);
-    glib::timeout_add_local_once(Duration::from_millis(2600), move || {
+    let timer_cb = Rc::clone(restore_timer);
+    let src = glib::timeout_add_local_once(Duration::from_millis(2600), move || {
+        *timer_cb.borrow_mut() = None;
         if until_restore
             .get()
             .is_some_and(|t| Instant::now() < t)
@@ -229,4 +252,5 @@ fn schedule_status_restore(
             status_lbl.set_text(&text);
         }
     });
+    *restore_timer.borrow_mut() = Some(src);
 }

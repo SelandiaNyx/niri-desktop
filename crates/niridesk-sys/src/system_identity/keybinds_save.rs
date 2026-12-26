@@ -123,18 +123,22 @@ pub async fn save_custom_keybinds_validated(
 
         let staged_custom = stage_root.join(CUSTOM_BINDS_REL_PATH);
         if let Some((ref content, _)) = write_custom {
-            if let Some(parent) = staged_custom.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&staged_custom, content.as_bytes())?;
+            crate::fs_safe::atomic_write_bytes_strict(
+                &staged_custom,
+                content.as_bytes(),
+                0o600,
+                true,
+            )?;
         }
 
         let staged_local = stage_root.join(LEGACY_LOCAL_REL_PATH);
         if let Some((ref local_content, _)) = strip_legacy_local {
-            if let Some(parent) = staged_local.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&staged_local, local_content.as_bytes())?;
+            crate::fs_safe::atomic_write_bytes_strict(
+                &staged_local,
+                local_content.as_bytes(),
+                0o600,
+                true,
+            )?;
         }
 
         let staged_root_cfg = stage_root.join("config.kdl");

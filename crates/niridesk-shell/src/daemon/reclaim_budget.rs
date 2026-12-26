@@ -41,21 +41,22 @@ pub(crate) fn trim_allocator_memory() {
 /// Schedule a single coalesced `LOW`-priority `malloc_trim(0)` after `90ms` of quiet.
 /// Cancels any previously armed timer so burst retirements pay at most one heap trim.
 pub(crate) fn schedule_coalesced_allocator_trim() {
+    let prev = ALLOCATOR_TRIM_TIMER.with(|slot| slot.borrow_mut().take());
+    if let Some(prev) = prev {
+        prev.remove();
+    }
+    let src = glib::source::timeout_add_local_full(
+        ALLOCATOR_TRIM_COALESCE_DELAY,
+        glib::Priority::LOW,
+        || {
+            ALLOCATOR_TRIM_TIMER.with(|inner| {
+                let _ = inner.borrow_mut().take();
+            });
+            trim_allocator_memory();
+            glib::ControlFlow::Break
+        },
+    );
     ALLOCATOR_TRIM_TIMER.with(|slot| {
-        if let Some(prev) = slot.borrow_mut().take() {
-            prev.remove();
-        }
-        let src = glib::source::timeout_add_local_full(
-            ALLOCATOR_TRIM_COALESCE_DELAY,
-            glib::Priority::LOW,
-            || {
-                ALLOCATOR_TRIM_TIMER.with(|inner| {
-                    let _ = inner.borrow_mut().take();
-                });
-                trim_allocator_memory();
-                glib::ControlFlow::Break
-            },
-        );
         *slot.borrow_mut() = Some(src);
     });
 }
@@ -63,15 +64,9 @@ pub(crate) fn schedule_coalesced_allocator_trim() {
 /// Cancel any pending coalesced trim timer and flush `malloc_trim(0)` synchronously.
 /// Intended for deterministic RSS accounting inside `MonkeyAction::HealthMetrics`.
 pub(crate) fn cancel_and_flush_allocator_trim() {
-    let had_pending = ALLOCATOR_TRIM_TIMER.with(|slot| {
-        if let Some(prev) = slot.borrow_mut().take() {
-            prev.remove();
-            true
-        } else {
-            false
-        }
-    });
-    if had_pending {
+    let prev = ALLOCATOR_TRIM_TIMER.with(|slot| slot.borrow_mut().take());
+    if let Some(prev) = prev {
+        prev.remove();
         trim_allocator_memory();
     }
 }

@@ -19,6 +19,8 @@ mod scoring;
 mod tests;
 #[cfg(test)]
 mod tests_v7;
+#[cfg(test)]
+mod tests_v8;
 
 use std::cmp::Ordering;
 

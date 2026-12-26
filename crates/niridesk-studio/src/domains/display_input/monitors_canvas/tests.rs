@@ -120,3 +120,48 @@ output "eDP-1" { variable-refresh-rate on-demand=true }
     assert_eq!(parsed.get("HDMI-A-1"), Some(&false));
     assert_eq!(parsed.get("eDP-1"), Some(&true));
 }
+
+#[test]
+fn sanitize_output_scale_and_refresh_clamp_non_finite_values() {
+    use super::apply_revert::{sanitize_output_scale, sanitize_refresh_hz};
+
+    assert!((sanitize_output_scale(f64::NAN) - 1.0).abs() < f64::EPSILON);
+    assert!((sanitize_output_scale(f64::INFINITY) - 1.0).abs() < f64::EPSILON);
+    assert!((sanitize_output_scale(f64::NEG_INFINITY) - 1.0).abs() < f64::EPSILON);
+    assert!((sanitize_output_scale(0.1) - 0.5).abs() < f64::EPSILON);
+    assert!((sanitize_output_scale(9.0) - 4.0).abs() < f64::EPSILON);
+    assert!((sanitize_output_scale(1.25) - 1.25).abs() < f64::EPSILON);
+
+    assert_eq!(sanitize_refresh_hz(f64::NAN), None);
+    assert_eq!(sanitize_refresh_hz(f64::INFINITY), None);
+    assert_eq!(sanitize_refresh_hz(0.0), None);
+    assert_eq!(sanitize_refresh_hz(-60.0), None);
+    assert_eq!(sanitize_refresh_hz(144.0), Some(144.0));
+}
+
+#[test]
+fn sanitize_error_text_strips_canonical_17_bidi_and_collapses_controls() {
+    use super::apply_revert::{format_ipc_err, sanitize_error_text};
+
+    let all_17 = concat!(
+        "\u{061C}",
+        "\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}",
+        "\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}",
+        "\u{2060}",
+        "\u{2066}\u{2067}\u{2068}\u{2069}",
+        "\u{FEFF}",
+    );
+    assert_eq!(all_17.chars().count(), 17);
+    assert_eq!(sanitize_error_text(&format!("a{all_17}b"), 64), "ab");
+    assert_eq!(
+        format_ipc_err(format!("{all_17}\r\n\x07\x00")),
+        "compositor IPC error"
+    );
+    assert_eq!(
+        sanitize_error_text("  \u{202E}err\r\n\tline\u{0085}ok\x07\x1B\u{FEFF}  ", 64),
+        "err line ok"
+    );
+    assert_eq!(sanitize_error_text("ab cd", 4), "ab…");
+    assert_eq!(sanitize_error_text("ab", 1), "…");
+    assert_eq!(sanitize_error_text("ab", 0), "");
+}

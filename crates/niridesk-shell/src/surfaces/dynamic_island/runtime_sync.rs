@@ -37,14 +37,16 @@ impl DynamicIslandSurface {
             let scrub_ref = Rc::clone(&self.is_scrubbing);
             let sup_ref = Rc::clone(&self.suppress_seek_signals);
             let tick_slot = Rc::clone(&self.playback_tick_id);
-            let scale = self.seek_scale.clone();
-            let el_lbl = self.elapsed_label.clone();
+            let scale_weak = self.seek_scale.downgrade();
+            let el_lbl_weak = self.elapsed_label.downgrade();
             self.window.connect_map(move |_| {
                 mapped.set(true);
                 let _ = tx_map.send(UiEvent::RefreshMprisPlayers);
                 if playing_ref.get()
                     && len_ref.get().is_some_and(|l| l > 0)
                     && tick_slot.borrow().is_none()
+                    && let (Some(scale), Some(el_lbl)) =
+                        (scale_weak.upgrade(), el_lbl_weak.upgrade())
                 {
                     spawn_island_progress_ticker(
                         &pos_ref,
@@ -73,10 +75,12 @@ impl DynamicIslandSurface {
                 inside.set(false);
                 scrub.set(false);
                 had_focus.set(false);
-                if let Some(src) = tick_slot.borrow_mut().take() {
+                let tick_src = tick_slot.borrow_mut().take();
+                if let Some(src) = tick_src {
                     src.remove();
                 }
-                if let Some(src) = deb_slot.borrow_mut().take() {
+                let deb_src = deb_slot.borrow_mut().take();
+                if let Some(src) = deb_src {
                     src.remove();
                 }
             });
@@ -91,22 +95,26 @@ impl DynamicIslandSurface {
             let art_gen = Rc::clone(&self.art_gen);
             let art_cache = Rc::clone(&self.art_cache);
             let art_url = Rc::clone(&self.art_url_loaded);
-            let art_img = self.art_image.clone();
+            let art_img_weak = self.art_image.downgrade();
             self.window.connect_unrealize(move |_| {
                 mapped.set(false);
                 inside.set(false);
                 scrub.set(false);
                 had_focus.set(false);
-                if let Some(src) = tick_slot.borrow_mut().take() {
+                let tick_src = tick_slot.borrow_mut().take();
+                if let Some(src) = tick_src {
                     src.remove();
                 }
-                if let Some(src) = deb_slot.borrow_mut().take() {
+                let deb_src = deb_slot.borrow_mut().take();
+                if let Some(src) = deb_src {
                     src.remove();
                 }
                 art_gen.set(art_gen.get().wrapping_add(1));
                 art_cache.borrow_mut().clear();
                 art_url.borrow_mut().take();
-                art_img.set_icon_name(Some("audio-x-generic-symbolic"));
+                if let Some(art_img) = art_img_weak.upgrade() {
+                    art_img.set_icon_name(Some("audio-x-generic-symbolic"));
+                }
             });
         }
     }
@@ -149,7 +157,8 @@ impl DynamicIslandSurface {
     }
 
     fn stop_playback_timer(&self) {
-        if let Some(src) = self.playback_tick_id.borrow_mut().take() {
+        let src = self.playback_tick_id.borrow_mut().take();
+        if let Some(src) = src {
             src.remove();
         }
     }
@@ -211,7 +220,7 @@ impl DynamicIslandSurface {
 
         let gen_ref = Rc::clone(&self.art_gen);
         let cache_ref = Rc::clone(&self.art_cache);
-        let img_ref = self.art_image.clone();
+        let img_weak = self.art_image.downgrade();
         let path_for_decode = path.clone();
 
         glib::MainContext::default().spawn_local(async move {
@@ -223,6 +232,9 @@ impl DynamicIslandSurface {
             if gen_ref.get() != my_gen {
                 return;
             }
+            let Some(img_ref) = img_weak.upgrade() else {
+                return;
+            };
             if let Some((rgba, w, h)) = decoded {
                 let bytes = glib::Bytes::from_owned(rgba);
                 let tex = gdk4::MemoryTexture::new(
@@ -429,15 +441,19 @@ fn spawn_island_progress_ticker(
     let sc_r = Rc::clone(scrub_ref);
     let sup_r = Rc::clone(sup_ref);
     let slot_r = Rc::clone(tick_slot);
-    let scale_c = scale.clone();
-    let el_c = el_lbl.clone();
+    let scale_w = scale.downgrade();
+    let el_w = el_lbl.downgrade();
 
     let src = glib::timeout_add_local(Duration::from_secs(1), move || {
         if !map_r.get() || !play_r.get() {
             slot_r.borrow_mut().take();
             return glib::ControlFlow::Break;
         }
-        let Some(len_us) = len_r.get().filter(|&l| l > 0) else {
+        let (Some(len_us), Some(scale_c), Some(el_c)) = (
+            len_r.get().filter(|&l| l > 0),
+            scale_w.upgrade(),
+            el_w.upgrade(),
+        ) else {
             slot_r.borrow_mut().take();
             return glib::ControlFlow::Break;
         };

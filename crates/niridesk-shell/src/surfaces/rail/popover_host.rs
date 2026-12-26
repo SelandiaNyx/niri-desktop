@@ -44,8 +44,12 @@ pub(in crate::surfaces) fn retire_existing_popover(slot: &ActiveRailPopoverSlot)
         old.popdown();
         // Defer `unparent()` out of synchronous hide/crossing dispatch to prevent GTK4
         // `GDK_IS_SURFACE` assertions on closing layer-shell popovers (GTK issue #5844).
+        let old_weak = old.downgrade();
         glib::idle_add_local_once(move || {
-            if old.parent().is_some() && !old.is_visible() {
+            if let Some(old) = old_weak.upgrade()
+                && old.parent().is_some()
+                && !old.is_visible()
+            {
                 old.unparent();
             }
         });
@@ -61,24 +65,31 @@ pub(in crate::surfaces) fn present_rail_popover(
     slot: &ActiveRailPopoverSlot,
 ) {
     popover.set_parent(anchor_widget);
-    let slot_cleanup = Rc::clone(slot);
-    let win_cleanup = rail_window.clone();
+    let slot_weak = Rc::downgrade(slot);
+    let win_weak = rail_window.downgrade();
     popover.connect_closed(move |pop| {
-        let matches_self = slot_cleanup
-            .borrow()
-            .as_ref()
-            .is_some_and(|(cur, _)| cur == pop);
-        if matches_self {
-            let _ = slot_cleanup.borrow_mut().take();
-            if gtk4_layer_shell::is_supported() && win_cleanup.keyboard_mode() != KeyboardMode::None
-            {
-                win_cleanup.set_keyboard_mode(KeyboardMode::None);
+        if let Some(slot_cleanup) = slot_weak.upgrade() {
+            let matches_self = slot_cleanup
+                .borrow()
+                .as_ref()
+                .is_some_and(|(cur, _)| cur == pop);
+            if matches_self {
+                let _prev = slot_cleanup.borrow_mut().take();
+                if gtk4_layer_shell::is_supported()
+                    && let Some(win) = win_weak.upgrade()
+                    && win.keyboard_mode() != KeyboardMode::None
+                {
+                    win.set_keyboard_mode(KeyboardMode::None);
+                }
             }
         }
-        let pop_unparent = pop.clone();
+        let pop_weak = pop.downgrade();
         glib::idle_add_local_once(move || {
-            if pop_unparent.parent().is_some() && !pop_unparent.is_visible() {
-                pop_unparent.unparent();
+            if let Some(pop) = pop_weak.upgrade()
+                && pop.parent().is_some()
+                && !pop.is_visible()
+            {
+                pop.unparent();
             }
         });
     });

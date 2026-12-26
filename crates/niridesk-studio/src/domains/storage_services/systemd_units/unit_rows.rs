@@ -5,7 +5,8 @@
 //! - **Does NOT own**: Card header/search wiring (`units_card.rs`), enablement badge helpers
 //!   (`inspector_and_badges.rs`), or boot timing profiler (`boot_profile.rs`).
 //! - **Safety boundaries**: Enforces critical-unit stop/disable protection, session-fatal restart
-//!   blocking, `read_only_mode`, and `confirm_destructive` for system-scope or stop/disable actions.
+//!   blocking, `read_only_mode`, `confirm_destructive`, `WeakRef` badge/button captures, and
+//!   Bidi/control sanitization on display/error text while keeping raw `svc.unit` for RPC calls.
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -27,6 +28,34 @@ use crate::runtime::StudioRuntime;
 
 use super::super::{LogJumpFn, RefreshWeakSlot};
 use super::inspector_and_badges::{build_unit_inspector_button, enablement_badge_spec};
+
+const MAX_UNIT_CHARS: usize = 128;
+const MAX_ERR_CHARS: usize = 160;
+
+/// Canonical 17-char Unicode Bidi/ZWSP/WJ/BOM + whitespace-first control sanitizer.
+fn sanitize_text(raw: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
+    let (mut len, mut sp, mut trunc) = (0_usize, false, false);
+    for ch in raw.chars() {
+        let bidi = matches!(
+            ch,
+            '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+                | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+        );
+        if ch.is_whitespace() { sp |= !out.is_empty(); }
+        else if !ch.is_control() && !bidi {
+            if len.saturating_add(usize::from(sp) + 1) > max_chars { trunc = true; break; }
+            if std::mem::take(&mut sp) { out.push(' '); len += 1; }
+            out.push(ch); len += 1;
+        }
+    }
+    if trunc {
+        while len >= max_chars && out.pop().is_some() { len -= 1; }
+        out.truncate(out.trim_end().len());
+        out.push('…');
+    }
+    out
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn populate_systemd_rows(
@@ -64,12 +93,14 @@ pub(super) fn populate_systemd_rows(
         col.set_hexpand(true);
 
         let hdr_line = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        let unit_disp = localize_systemd_unit_label(&svc.unit, locale);
+        let unit_raw_clean = sanitize_text(&svc.unit, MAX_UNIT_CHARS);
+        let unit_disp = sanitize_text(&localize_systemd_unit_label(&unit_raw_clean, locale), MAX_UNIT_CHARS);
+        let unit_disp = if unit_disp.is_empty() { tr(locale, "服务单元", "Service unit").to_string() } else { unit_disp };
         let u_lbl = gtk4::Label::new(Some(&unit_disp));
         u_lbl.add_css_class("nd-row-title");
         u_lbl.add_css_class("nd-user-content");
         u_lbl.set_halign(gtk4::Align::Start);
-        u_lbl.set_tooltip_text(Some(&svc.unit));
+        if !unit_raw_clean.is_empty() { u_lbl.set_tooltip_text(Some(&unit_raw_clean)); }
         configure_ellipsize(&u_lbl, 28);
         hdr_line.append(&u_lbl);
 
@@ -111,9 +142,11 @@ pub(super) fn populate_systemd_rows(
             hdr_line.append(&prot_badge);
         }
 
-        let desc_txt = localize_systemd_description(&svc.unit, &svc.description, locale);
+        let desc_raw_clean = sanitize_text(&svc.description, MAX_ERR_CHARS);
+        let desc_txt = sanitize_text(&localize_systemd_description(&unit_raw_clean, &desc_raw_clean, locale), MAX_ERR_CHARS);
         let d_lbl = gtk4::Label::new(Some(&desc_txt));
         d_lbl.add_css_class("nd-caption");
+        d_lbl.add_css_class("nd-user-content");
         d_lbl.set_halign(gtk4::Align::Start);
         configure_ellipsize(&d_lbl, 44);
 
@@ -132,45 +165,17 @@ pub(super) fn populate_systemd_rows(
 
         for &action in runtime_actions {
             let btn = make_systemd_action_button(
-                svc,
-                action,
-                is_protected,
-                None,
-                rt,
-                &state_badge,
-                &enable_badge,
-                coord,
-                reload_slot,
-                locale,
+                svc, &unit_disp, action, is_protected, None, rt, &state_badge, &enable_badge, coord, reload_slot, locale,
             );
             actions_strip.append(&btn);
         }
 
-        let enable_action = if is_enabled_state {
-            SystemdUnitAction::Disable
-        } else {
-            SystemdUnitAction::Enable
-        };
-        let can_toggle_enablement = matches!(
-            raw_enable_state,
-            Some("enabled" | "enabled-runtime" | "disabled")
-        );
-        let disable_reason = if !can_toggle_enablement {
-            non_toggle_reason
-        } else {
-            None
-        };
+        let enable_action = if is_enabled_state { SystemdUnitAction::Disable } else { SystemdUnitAction::Enable };
+        let disable_reason = (!matches!(raw_enable_state, Some("enabled" | "enabled-runtime" | "disabled")))
+            .then_some(non_toggle_reason)
+            .flatten();
         let toggle_btn = make_systemd_action_button(
-            svc,
-            enable_action,
-            is_protected,
-            disable_reason,
-            rt,
-            &state_badge,
-            &enable_badge,
-            coord,
-            reload_slot,
-            locale,
+            svc, &unit_disp, enable_action, is_protected, disable_reason, rt, &state_badge, &enable_badge, coord, reload_slot, locale,
         );
         actions_strip.append(&toggle_btn);
 
@@ -224,6 +229,7 @@ pub(super) fn populate_systemd_rows(
 #[allow(clippy::too_many_arguments)]
 fn make_systemd_action_button(
     svc: &SystemdServiceInfo,
+    unit_disp: &str,
     action: SystemdUnitAction,
     is_protected: bool,
     static_block_reason: Option<&'static str>,
@@ -285,11 +291,11 @@ fn make_systemd_action_button(
 
     let unit_name = svc.unit.clone();
     let user_scope = svc.user_scope;
-    let unit_disp = localize_systemd_unit_label(&svc.unit, locale);
+    let unit_disp = unit_disp.to_string();
     let rt_c = rt.clone();
     let rt_click = rt.clone();
-    let state_b = state_badge.clone();
-    let enable_b = enable_badge.clone();
+    let state_b_w = state_badge.downgrade();
+    let enable_b_w = enable_badge.downgrade();
     let coord_c = coord.clone();
     let slot_c = reload_slot.clone();
 
@@ -299,71 +305,49 @@ fn make_systemd_action_button(
             if let Some(b) = &btn_opt { b.set_sensitive(false); }
             let u = unit_name.clone();
             let ul = u_label.clone();
-            let state_done = state_b.clone();
-            let enable_done = enable_b.clone();
+            let state_w = state_b_w.clone();
+            let enable_w = enable_b_w.clone();
             let btn_done_w = btn_opt.as_ref().map(ObjectExt::downgrade);
             let coord_done = coord_c.clone();
             let slot_done = slot_c.clone();
             coord_c.spawn_scoped(
                 &rt_c,
-                async move {
-                    control_systemd_unit(&u, user_scope, action)
-                        .await
-                        .map_err(|e| e.to_string())
-                },
+                async move { control_systemd_unit(&u, user_scope, action).await.map_err(|e| e.to_string()) },
                 move |res| {
                     if let Some(b) = btn_done_w.as_ref().and_then(glib::WeakRef::upgrade) { b.set_sensitive(true); }
                     match res {
                         Ok(()) => {
                             match action {
-                                SystemdUnitAction::Stop => set_badge_state(
-                                    &state_done,
-                                    BadgeKind::Neutral,
-                                    tr(locale, "已停止", "Stopped"),
-                                ),
-                                SystemdUnitAction::Start | SystemdUnitAction::Restart => {
-                                    set_badge_state(
-                                        &state_done,
-                                        BadgeKind::Ok,
-                                        tr(locale, "运行中", "Active"),
-                                    );
-                                }
-                                SystemdUnitAction::Enable => set_badge_state(
-                                    &enable_done,
-                                    BadgeKind::Accent,
-                                    tr(locale, "开机自启", "Enabled"),
-                                ),
-                                SystemdUnitAction::Disable => set_badge_state(
-                                    &enable_done,
-                                    BadgeKind::Neutral,
-                                    tr(locale, "已禁用", "Disabled"),
-                                ),
+                                SystemdUnitAction::Stop => if let Some(sb) = state_w.upgrade() {
+                                    set_badge_state(&sb, BadgeKind::Neutral, tr(locale, "已停止", "Stopped"));
+                                },
+                                SystemdUnitAction::Start | SystemdUnitAction::Restart => if let Some(sb) = state_w.upgrade() {
+                                    set_badge_state(&sb, BadgeKind::Ok, tr(locale, "运行中", "Active"));
+                                },
+                                SystemdUnitAction::Enable => if let Some(eb) = enable_w.upgrade() {
+                                    set_badge_state(&eb, BadgeKind::Accent, tr(locale, "开机自启", "Enabled"));
+                                },
+                                SystemdUnitAction::Disable => if let Some(eb) = enable_w.upgrade() {
+                                    set_badge_state(&eb, BadgeKind::Neutral, tr(locale, "已禁用", "Disabled"));
+                                },
                             }
                             coord_done.toast(&format_unit_action_toast(action, &ul, locale));
-                            if let Some(slot) = slot_done.upgrade()
-                                && let Some(ref f) = *slot.borrow()
-                            {
-                                f();
-                            }
+                            if let Some(slot) = slot_done.upgrade() && let Some(ref f) = *slot.borrow() { f(); }
                         }
                         Err(err) => {
+                            let err_clean = sanitize_text(&err, MAX_ERR_CHARS);
+                            let tip = (!err_clean.is_empty()).then_some(err_clean.as_str());
+                            let err_disp = tip.unwrap_or(tr(locale, "未知错误", "Unknown error"));
                             // Do NOT overwrite runtime `state_badge` when an enable/disable call fails.
-                            if matches!(
-                                action,
-                                SystemdUnitAction::Enable | SystemdUnitAction::Disable
-                            ) {
-                                enable_done.set_tooltip_text(Some(&err));
-                            } else {
-                                set_badge_state(
-                                    &state_done,
-                                    BadgeKind::Err,
-                                    tr(locale, "失败", "Failed"),
-                                );
-                                state_done.set_tooltip_text(Some(&err));
+                            if matches!(action, SystemdUnitAction::Enable | SystemdUnitAction::Disable) {
+                                if let Some(eb) = enable_w.upgrade() { eb.set_tooltip_text(tip); }
+                            } else if let Some(sb) = state_w.upgrade() {
+                                set_badge_state(&sb, BadgeKind::Err, tr(locale, "失败", "Failed"));
+                                sb.set_tooltip_text(tip);
                             }
                             coord_done.toast(&match locale {
-                                UiLocale::ZhCn => format!("服务控制失败 ({ul})：{err}"),
-                                UiLocale::EnUs => format!("Service control failed ({ul}): {err}"),
+                                UiLocale::ZhCn => format!("服务控制失败 ({ul})：{err_disp}"),
+                                UiLocale::EnUs => format!("Service control failed ({ul}): {err_disp}"),
                             });
                         }
                     }
@@ -425,40 +409,20 @@ pub(super) fn build_systemd_confirm_copy(
 ) -> (String, &'static str, &'static str) {
     let heading = match (user_scope, action, locale) {
         (true, SystemdUnitAction::Stop, UiLocale::ZhCn) => format!("停止用户服务 {unit_label}？"),
-        (true, SystemdUnitAction::Disable, UiLocale::ZhCn) => {
-            format!("禁用用户服务自启 {unit_label}？")
-        }
+        (true, SystemdUnitAction::Disable, UiLocale::ZhCn) => format!("禁用用户服务自启 {unit_label}？"),
         (false, SystemdUnitAction::Start, UiLocale::ZhCn) => format!("启动系统服务 {unit_label}？"),
-        (false, SystemdUnitAction::Restart, UiLocale::ZhCn) => {
-            format!("重启系统服务 {unit_label}？")
-        }
+        (false, SystemdUnitAction::Restart, UiLocale::ZhCn) => format!("重启系统服务 {unit_label}？"),
         (false, SystemdUnitAction::Stop, UiLocale::ZhCn) => format!("停止系统服务 {unit_label}？"),
-        (false, SystemdUnitAction::Enable, UiLocale::ZhCn) => {
-            format!("开启系统服务自启 {unit_label}？")
-        }
-        (false, SystemdUnitAction::Disable, UiLocale::ZhCn) => {
-            format!("禁用系统服务自启 {unit_label}？")
-        }
+        (false, SystemdUnitAction::Enable, UiLocale::ZhCn) => format!("开启系统服务自启 {unit_label}？"),
+        (false, SystemdUnitAction::Disable, UiLocale::ZhCn) => format!("禁用系统服务自启 {unit_label}？"),
         (_, _, UiLocale::ZhCn) => format!("修改服务 {unit_label}？"),
         (true, SystemdUnitAction::Stop, UiLocale::EnUs) => format!("Stop User Service {unit_label}?"),
-        (true, SystemdUnitAction::Disable, UiLocale::EnUs) => {
-            format!("Disable User Service {unit_label}?")
-        }
-        (false, SystemdUnitAction::Start, UiLocale::EnUs) => {
-            format!("Start System Service {unit_label}?")
-        }
-        (false, SystemdUnitAction::Restart, UiLocale::EnUs) => {
-            format!("Restart System Service {unit_label}?")
-        }
-        (false, SystemdUnitAction::Stop, UiLocale::EnUs) => {
-            format!("Stop System Service {unit_label}?")
-        }
-        (false, SystemdUnitAction::Enable, UiLocale::EnUs) => {
-            format!("Enable System Service {unit_label}?")
-        }
-        (false, SystemdUnitAction::Disable, UiLocale::EnUs) => {
-            format!("Disable System Service {unit_label}?")
-        }
+        (true, SystemdUnitAction::Disable, UiLocale::EnUs) => format!("Disable User Service {unit_label}?"),
+        (false, SystemdUnitAction::Start, UiLocale::EnUs) => format!("Start System Service {unit_label}?"),
+        (false, SystemdUnitAction::Restart, UiLocale::EnUs) => format!("Restart System Service {unit_label}?"),
+        (false, SystemdUnitAction::Stop, UiLocale::EnUs) => format!("Stop System Service {unit_label}?"),
+        (false, SystemdUnitAction::Enable, UiLocale::EnUs) => format!("Enable System Service {unit_label}?"),
+        (false, SystemdUnitAction::Disable, UiLocale::EnUs) => format!("Disable System Service {unit_label}?"),
         (_, _, UiLocale::EnUs) => format!("Modify Service {unit_label}?"),
     };
 

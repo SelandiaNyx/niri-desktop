@@ -30,6 +30,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use cards_and_bubbles::{
     BubbleParams, build_empty_welcome_card, build_error_retry_card, build_message_bubble,
+    sanitize_multiline_display,
 };
 #[cfg(test)]
 pub(super) use markdown_format::clamp_scroll_target;
@@ -70,18 +71,47 @@ pub(crate) struct ChatRenderParams<'a> {
 pub(crate) struct AiChatView {
     scroller: gtk4::ScrolledWindow,
     messages_box: gtk4::Box,
-    live_body: Rc<RefCell<Option<gtk4::Label>>>,
-    live_think: Rc<RefCell<Option<gtk4::Label>>>,
-    live_think_expander: Rc<RefCell<Option<gtk4::Expander>>>,
+    live_body: Rc<RefCell<Option<glib::WeakRef<gtk4::Label>>>>,
+    live_think: Rc<RefCell<Option<glib::WeakRef<gtk4::Label>>>>,
+    live_think_expander: Rc<RefCell<Option<glib::WeakRef<gtk4::Expander>>>>,
     live_flush_scheduled: Rc<Cell<bool>>,
     live_flush_timer: Rc<RefCell<Option<glib::SourceId>>>,
+    pending_scroll_idle: Rc<RefCell<Option<glib::SourceId>>>,
+}
+
+fn cancel_source_slot(slot: &Rc<RefCell<Option<glib::SourceId>>>) {
+    let src = slot.borrow_mut().take();
+    if let Some(id) = src {
+        id.remove();
+    }
+}
+
+fn schedule_scroll_idle(
+    slot: &Rc<RefCell<Option<glib::SourceId>>>,
+    scroller: &gtk4::ScrolledWindow,
+    target: Option<f64>,
+) {
+    cancel_source_slot(slot);
+    let sc_weak = scroller.downgrade();
+    let slot_cb = Rc::clone(slot);
+    let src = glib::idle_add_local_once(move || {
+        *slot_cb.borrow_mut() = None;
+        if let Some(sc) = sc_weak.upgrade() {
+            let adj = sc.vadjustment();
+            let (lower, upper, page) = (adj.lower(), adj.upper(), adj.page_size());
+            let desired = target.unwrap_or(upper - page);
+            adj.set_value(markdown_format::clamp_scroll_target(
+                desired, lower, upper, page,
+            ));
+        }
+    });
+    *slot.borrow_mut() = Some(src);
 }
 
 impl Drop for AiChatView {
     fn drop(&mut self) {
-        if let Some(src) = self.live_flush_timer.borrow_mut().take() {
-            src.remove();
-        }
+        cancel_source_slot(&self.live_flush_timer);
+        cancel_source_slot(&self.pending_scroll_idle);
     }
 }
 
@@ -97,14 +127,29 @@ impl AiChatView {
         messages_box.set_margin_end(8);
         scroller.set_child(Some(&messages_box));
 
+        let live_flush_scheduled = Rc::new(Cell::new(false));
+        let live_flush_timer = Rc::new(RefCell::new(None));
+        let pending_scroll_idle = Rc::new(RefCell::new(None));
+        {
+            let flush_flag_d = Rc::clone(&live_flush_scheduled);
+            let flush_timer_d = Rc::clone(&live_flush_timer);
+            let scroll_idle_d = Rc::clone(&pending_scroll_idle);
+            scroller.connect_destroy(move |_| {
+                flush_flag_d.set(false);
+                cancel_source_slot(&flush_timer_d);
+                cancel_source_slot(&scroll_idle_d);
+            });
+        }
+
         Self {
             scroller,
             messages_box,
             live_body: Rc::new(RefCell::new(None)),
             live_think: Rc::new(RefCell::new(None)),
             live_think_expander: Rc::new(RefCell::new(None)),
-            live_flush_scheduled: Rc::new(Cell::new(false)),
-            live_flush_timer: Rc::new(RefCell::new(None)),
+            live_flush_scheduled,
+            live_flush_timer,
+            pending_scroll_idle,
         }
     }
 
@@ -113,9 +158,7 @@ impl AiChatView {
     }
 
     pub(crate) fn clear_live_widgets(&self) {
-        if let Some(src) = self.live_flush_timer.borrow_mut().take() {
-            src.remove();
-        }
+        cancel_source_slot(&self.live_flush_timer);
         self.live_flush_scheduled.set(false);
         *self.live_body.borrow_mut() = None;
         *self.live_think.borrow_mut() = None;
@@ -132,6 +175,7 @@ impl AiChatView {
         }
         let flush_flag = Rc::clone(&self.live_flush_scheduled);
         let timer_slot = Rc::clone(&self.live_flush_timer);
+        let scroll_idle_ref = Rc::clone(&self.pending_scroll_idle);
         let live_body_ref = Rc::clone(&self.live_body);
         let live_think_ref = Rc::clone(&self.live_think);
         let live_exp_ref = Rc::clone(&self.live_think_expander);
@@ -153,34 +197,41 @@ impl AiChatView {
             let stick = is_near_bottom(&scroller);
             let reasoning = reasoning_ref.borrow().clone();
             let content = content_ref.borrow().clone();
-            let think_trimmed = reasoning.trim();
+            let think_clean = sanitize_multiline_display(reasoning.trim(), true);
+            let content_clean = sanitize_multiline_display(&content, true);
 
-            if let Some(ref exp) = *live_exp_ref.borrow() {
-                let has_think = !think_trimmed.is_empty();
+            let exp_opt = live_exp_ref
+                .borrow()
+                .as_ref()
+                .and_then(glib::WeakRef::upgrade);
+            if let Some(exp) = exp_opt {
+                let has_think = !think_clean.is_empty();
                 exp.set_visible(has_think);
                 if has_think {
-                    exp.set_expanded(content.trim().is_empty());
+                    exp.set_expanded(content_clean.trim().is_empty());
                 }
             }
-            if let Some(ref tl) = *live_think_ref.borrow() {
-                tl.set_text(think_trimmed);
+            let tl_opt = live_think_ref
+                .borrow()
+                .as_ref()
+                .and_then(glib::WeakRef::upgrade);
+            if let Some(tl) = tl_opt {
+                tl.set_text(think_clean.as_ref());
             }
-            if let Some(ref bl) = *live_body_ref.borrow() {
+            let bl_opt = live_body_ref
+                .borrow()
+                .as_ref()
+                .and_then(glib::WeakRef::upgrade);
+            if let Some(bl) = bl_opt {
                 let loc = loc_ref.get();
-                if content.is_empty() && think_trimmed.is_empty() {
+                if content_clean.is_empty() && think_clean.is_empty() {
                     bl.set_text(tr(loc, "正在思考并生成回复…", "Generating response…"));
                 } else {
-                    bl.set_text(&content);
+                    bl.set_text(content_clean.as_ref());
                 }
             }
             if stick {
-                let sc_weak = scroller.downgrade();
-                glib::idle_add_local_once(move || {
-                    if let Some(sc) = sc_weak.upgrade() {
-                        let a = sc.vadjustment();
-                        a.set_value((a.upper() - a.page_size()).max(a.lower()));
-                    }
-                });
+                schedule_scroll_idle(&scroll_idle_ref, &scroller, None);
             }
         });
         *self.live_flush_timer.borrow_mut() = Some(src);
@@ -267,9 +318,9 @@ impl AiChatView {
                 locale: loc,
                 tx: params.ui_tx,
             });
-            *self.live_body.borrow_mut() = body_lbl;
-            *self.live_think.borrow_mut() = think_lbl;
-            *self.live_think_expander.borrow_mut() = think_exp;
+            *self.live_body.borrow_mut() = body_lbl.as_ref().map(|w| w.downgrade());
+            *self.live_think.borrow_mut() = think_lbl.as_ref().map(|w| w.downgrade());
+            *self.live_think_expander.borrow_mut() = think_exp.as_ref().map(|w| w.downgrade());
             self.messages_box.append(&bubble);
         }
 
@@ -285,18 +336,7 @@ impl AiChatView {
         }
 
         // Preserve user scroll position across history rebuilds; active sends explicitly scroll to bottom.
-        let sc_weak = self.scroller.downgrade();
-        glib::idle_add_local_once(move || {
-            if let Some(sc) = sc_weak.upgrade() {
-                let adj = sc.vadjustment();
-                adj.set_value(markdown_format::clamp_scroll_target(
-                    saved_v,
-                    adj.lower(),
-                    adj.upper(),
-                    adj.page_size(),
-                ));
-            }
-        });
+        schedule_scroll_idle(&self.pending_scroll_idle, &self.scroller, Some(saved_v));
     }
 
     pub(crate) fn is_near_bottom(&self) -> bool {
@@ -304,13 +344,7 @@ impl AiChatView {
     }
 
     pub(crate) fn scroll_to_bottom(&self) {
-        let sc_weak = self.scroller.downgrade();
-        glib::idle_add_local_once(move || {
-            if let Some(scroller) = sc_weak.upgrade() {
-                let adj = scroller.vadjustment();
-                adj.set_value((adj.upper() - adj.page_size()).max(adj.lower()));
-            }
-        });
+        schedule_scroll_idle(&self.pending_scroll_idle, &self.scroller, None);
     }
 
     pub(crate) fn scroll_by(&self, dy: f64) {
@@ -329,5 +363,10 @@ impl AiChatView {
 
 fn is_near_bottom(scroller: &gtk4::ScrolledWindow) -> bool {
     let adj = scroller.vadjustment();
-    adj.value() >= adj.upper() - adj.page_size() - 24.0
+    let (val, upper, page) = (adj.value(), adj.upper(), adj.page_size());
+    if !val.is_finite() || !upper.is_finite() || !page.is_finite() {
+        return false;
+    }
+    let threshold = upper - page - 24.0;
+    threshold.is_finite() && val >= threshold
 }

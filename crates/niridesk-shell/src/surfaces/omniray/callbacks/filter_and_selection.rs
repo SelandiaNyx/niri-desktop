@@ -248,4 +248,11 @@ pub(super) fn wire_row_selection_preview(
         });
         *timer_slot.borrow_mut() = Some(src);
     });
+    let timer_destroy = Rc::clone(w.preview_debounce_timer);
+    w.listbox.connect_destroy(move |_| {
+        let prev = timer_destroy.borrow_mut().take();
+        if let Some(src) = prev {
+            src.remove();
+        }
+    });
 }

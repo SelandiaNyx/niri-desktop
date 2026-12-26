@@ -184,11 +184,11 @@ impl RailTooltipSurface {
         let next_gen = self.hover_gen.get().wrapping_add(1);
         self.hover_gen.set(next_gen);
 
-        let win = self.window.clone();
-        let pill = self.pill.clone();
-        let primary_lbl = self.primary_label.clone();
-        let tech_lbl = self.tech_id_badge.clone();
-        let secondary_lbl = self.secondary_label.clone();
+        let win_weak = self.window.downgrade();
+        let pill_weak = self.pill.downgrade();
+        let primary_weak = self.primary_label.downgrade();
+        let tech_weak = self.tech_id_badge.downgrade();
+        let secondary_weak = self.secondary_label.downgrade();
         let gen_ref = Rc::clone(&self.hover_gen);
         let vis_ref = Rc::clone(&self.visible_now);
         let active_at_ref = Rc::clone(&self.last_active_at);
@@ -208,6 +208,22 @@ impl RailTooltipSurface {
                         &copy, edge, anchor_x, anchor_y,
                     ))));
                 } else {
+                    let (
+                        Some(win),
+                        Some(pill),
+                        Some(primary_lbl),
+                        Some(tech_lbl),
+                        Some(secondary_lbl),
+                    ) = (
+                        win_weak.upgrade(),
+                        pill_weak.upgrade(),
+                        primary_weak.upgrade(),
+                        tech_weak.upgrade(),
+                        secondary_weak.upgrade(),
+                    )
+                    else {
+                        return;
+                    };
                     apply_tooltip_presentation(
                         &win,
                         &pill,

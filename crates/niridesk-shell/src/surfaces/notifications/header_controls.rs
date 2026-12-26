@@ -116,12 +116,22 @@ pub(super) fn build_header_controls(
     clear_btn.add_css_class("nd-action-btn");
     clear_btn.set_cursor_from_name(Some("pointer"));
     {
+        let timer_destroy = Rc::clone(&clear_arm_timer);
+        clear_btn.connect_destroy(move |_| {
+            let pending = timer_destroy.borrow_mut().take();
+            if let Some(src) = pending {
+                src.remove();
+            }
+        });
+    }
+    {
         let tx = ui_tx.clone();
         let armed = Rc::clone(&clear_armed);
         let timer_ref = Rc::clone(&clear_arm_timer);
         let loc_ref = Rc::clone(locale);
         clear_btn.connect_clicked(move |btn| {
-            if let Some(src) = timer_ref.borrow_mut().take() {
+            let prev = timer_ref.borrow_mut().take();
+            if let Some(src) = prev {
                 src.remove();
             }
             if armed.get() {
@@ -131,14 +141,18 @@ pub(super) fn build_header_controls(
             } else {
                 armed.set(true);
                 apply_clear_button_state(btn, loc_ref.get(), true);
-                let btn_c = btn.clone();
+                let btn_weak = btn.downgrade();
                 let armed_c = Rc::clone(&armed);
-                let timer_c = Rc::clone(&timer_ref);
+                let timer_weak = Rc::downgrade(&timer_ref);
                 let loc_c = Rc::clone(&loc_ref);
                 let src = glib::timeout_add_local_once(CLEAR_CONFIRM_TIMEOUT, move || {
-                    *timer_c.borrow_mut() = None;
+                    if let Some(timer_c) = timer_weak.upgrade() {
+                        timer_c.borrow_mut().take();
+                    }
                     armed_c.set(false);
-                    apply_clear_button_state(&btn_c, loc_c.get(), false);
+                    if let Some(btn_c) = btn_weak.upgrade() {
+                        apply_clear_button_state(&btn_c, loc_c.get(), false);
+                    }
                 });
                 *timer_ref.borrow_mut() = Some(src);
             }
@@ -159,16 +173,17 @@ pub(super) fn build_header_controls(
     snooze_row.append(&snooze_label);
 
     let mut snooze_buttons = Vec::with_capacity(DndSnoozePreset::ALL.len());
-    let snooze_btn_group: Rc<RefCell<Vec<(DndSnoozePreset, gtk4::Button)>>> =
-        Rc::new(RefCell::new(Vec::new()));
+    let mut snooze_weak_group: Vec<(DndSnoozePreset, glib::WeakRef<gtk4::Button>)> =
+        Vec::with_capacity(DndSnoozePreset::ALL.len());
     for preset in DndSnoozePreset::ALL {
         let b = gtk4::Button::with_label(preset.label(loc));
         b.add_css_class("nd-chip");
         b.set_cursor_from_name(Some("pointer"));
         snooze_row.append(&b);
-        snooze_buttons.push((preset, b.clone()));
-        snooze_btn_group.borrow_mut().push((preset, b));
+        snooze_weak_group.push((preset, b.downgrade()));
+        snooze_buttons.push((preset, b));
     }
+    let snooze_btn_group = Rc::new(snooze_weak_group);
     for (preset, btn) in &snooze_buttons {
         let sched = Rc::clone(dnd_schedule);
         let dnd_flag = Rc::clone(last_dnd_enabled);
@@ -177,7 +192,11 @@ pub(super) fn build_header_controls(
         let p = *preset;
         btn.connect_clicked(move |_| {
             sched.apply_snooze(p, &dnd_flag, &tx);
-            refresh_snooze_button_classes(&grp.borrow(), sched.active_preset.get());
+            let live: Vec<(DndSnoozePreset, gtk4::Button)> = grp
+                .iter()
+                .filter_map(|(pr, w)| w.upgrade().map(|b| (*pr, b)))
+                .collect();
+            refresh_snooze_button_classes(&live, sched.active_preset.get());
         });
     }
 
@@ -203,10 +222,12 @@ pub(super) fn build_header_controls(
         let dnd_flag = Rc::clone(last_dnd_enabled);
         let tx = ui_tx.clone();
         let loc_r = Rc::clone(locale);
-        let win_btn = quiet_window_btn.clone();
+        let win_btn_weak = quiet_window_btn.downgrade();
         quiet_toggle_btn.connect_clicked(move |btn| {
             sched.toggle_quiet_hours(&dnd_flag, &tx);
-            sync_quiet_buttons(btn, &win_btn, &sched.config.borrow(), loc_r.get());
+            if let Some(win_btn) = win_btn_weak.upgrade() {
+                sync_quiet_buttons(btn, &win_btn, &sched.config.borrow(), loc_r.get());
+            }
         });
     }
     {
@@ -214,10 +235,12 @@ pub(super) fn build_header_controls(
         let dnd_flag = Rc::clone(last_dnd_enabled);
         let tx = ui_tx.clone();
         let loc_r = Rc::clone(locale);
-        let tog_btn = quiet_toggle_btn.clone();
+        let tog_btn_weak = quiet_toggle_btn.downgrade();
         quiet_window_btn.connect_clicked(move |btn| {
             sched.cycle_quiet_window(&dnd_flag, &tx);
-            sync_quiet_buttons(&tog_btn, btn, &sched.config.borrow(), loc_r.get());
+            if let Some(tog_btn) = tog_btn_weak.upgrade() {
+                sync_quiet_buttons(&tog_btn, btn, &sched.config.borrow(), loc_r.get());
+            }
         });
     }
 

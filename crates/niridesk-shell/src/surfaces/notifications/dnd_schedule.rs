@@ -95,7 +95,8 @@ impl DndScheduleController {
 
     /// Cancel any active snooze timer (zero residual timers when idle).
     pub(crate) fn cancel_snooze(&self) {
-        if let Some(src) = self.snooze_timer.borrow_mut().take() {
+        let src = self.snooze_timer.borrow_mut().take();
+        if let Some(src) = src {
             src.remove();
         }
         self.active_preset.set(None);
@@ -104,7 +105,8 @@ impl DndScheduleController {
     /// Cancel both snooze and quiet-hours timers on controller or drawer teardown.
     pub(super) fn cancel_timers(&self) {
         self.cancel_snooze();
-        if let Some(src) = self.quiet_timer.borrow_mut().take() {
+        let src = self.quiet_timer.borrow_mut().take();
+        if let Some(src) = src {
             src.remove();
         }
     }
@@ -215,7 +217,8 @@ impl DndScheduleController {
     ) {
         let enabled = self.config.borrow().quiet_hours_enabled;
         if !enabled {
-            if let Some(src) = self.quiet_timer.borrow_mut().take() {
+            let src = self.quiet_timer.borrow_mut().take();
+            if let Some(src) = src {
                 src.remove();
             }
             return;

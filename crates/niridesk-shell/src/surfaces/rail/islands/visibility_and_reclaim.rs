@@ -68,8 +68,12 @@ impl RailIslandHost {
         let hide_id = self.bump_hide_gen(idx);
         let gen_ref = Rc::clone(self.island_hide_gen(idx));
         let gen_reclaim = Rc::clone(&gen_ref);
-        let win_reclaim = win.clone();
-        let host_reclaim = self.clone();
+        let win_reclaim = win.downgrade();
+        let stage_ref = Rc::clone(&self.stage_suspended);
+        let vis_ref = Rc::clone(&self.rail_visible);
+        let style_ref = Rc::clone(&self.active_style);
+        let apps_ref = Rc::clone(&self.has_running_apps);
+        let tele_ref = Rc::clone(&self.has_telemetry_or_tray);
         unmap_window_when_frame_idle(
             win.clone(),
             move || gen_ref.get() == hide_id,
@@ -82,7 +86,15 @@ impl RailIslandHost {
                     glib::Priority::LOW,
                     move || {
                         if gen_reclaim.get() == hide_id
-                            && !host_reclaim.island_should_be_visible(idx)
+                            && (stage_ref.get()
+                                || !compute_island_should_be_visible(
+                                    vis_ref.get(),
+                                    style_ref.get(),
+                                    apps_ref.get(),
+                                    tele_ref.get(),
+                                    idx,
+                                ))
+                            && let Some(win_reclaim) = win_reclaim.upgrade()
                             && !win_reclaim.is_visible()
                             && !win_reclaim.is_mapped()
                             && win_reclaim.is_realized()

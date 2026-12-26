@@ -6,9 +6,10 @@
 //! - **Does NOT own**: Timezone pill/dropdown selectors (`selectors.rs`), signal wiring
 //!   (`wiring.rs`), or Polkit/IPC dispatch.
 //! - **Fault-isolation & safety boundaries**: Both the 1-second GLib timer and the refresh
-//!   closure hold only `WeakRef`s to widgets; the timer clears its `SourceId` slot and returns
-//!   `ControlFlow::Break` if `tz_card` is gone, and `connect_destroy` eagerly removes the source
-//!   when the card is torn down. Hidden pages skip preview updates via `is_mapped()`.
+//!   closure hold only `WeakRef`s to widgets; the timer starts on `connect_map` (or immediately
+//!   if already mapped), clears its `SourceId` slot before returning `ControlFlow::Break` if
+//!   `tz_card` is gone or unmapped, and eagerly removes the source (dropping `RefMut` before
+//!   `SourceId::remove()`) on both `connect_unmap` and `connect_destroy`.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -150,27 +151,78 @@ pub(super) fn build_refresh_previews_cb(
     })
 }
 
-/// Start the 1-second `is_mapped()`-guarded preview timer with eager `SourceId` cleanup on both
-/// `ControlFlow::Break` and `tz_card` destruction.
+/// Cancel and remove any active `SourceId`, dropping the `RefCell` borrow before `remove()`.
+fn cancel_timer_slot(slot: &RefCell<Option<gtk4::glib::SourceId>>) {
+    let id = slot.try_borrow_mut().ok().and_then(|mut g| g.take());
+    if let Some(id) = id {
+        id.remove();
+    }
+}
+
+/// Start the 1-second `is_mapped()`-guarded preview timer with eager `SourceId` cleanup on
+/// `ControlFlow::Break`, `unmap`, and `tz_card` destruction (zero 1Hz wake-ups while hidden).
 pub(super) fn attach_live_refresh_timer(tz_card: &gtk4::Box, refresh: Rc<dyn Fn()>) {
     let card_weak = tz_card.downgrade();
     let timer_slot: Rc<RefCell<Option<gtk4::glib::SourceId>>> = Rc::new(RefCell::new(None));
-    let timer_cb = Rc::clone(&timer_slot);
-    let sid = gtk4::glib::timeout_add_seconds_local(1, move || {
-        let Some(card) = card_weak.upgrade() else {
-            *timer_cb.borrow_mut() = None;
-            return gtk4::glib::ControlFlow::Break;
-        };
-        if card.is_mapped() {
+
+    let start_timer: Rc<dyn Fn()> = {
+        let timer_slot = Rc::clone(&timer_slot);
+        Rc::new(move || {
+            let Some(card) = card_weak.upgrade() else {
+                cancel_timer_slot(&timer_slot);
+                return;
+            };
+            let already_armed = match timer_slot.try_borrow() {
+                Ok(guard) => guard.is_some(),
+                Err(_) => true,
+            };
+            if !card.is_mapped() || already_armed {
+                return;
+            }
             refresh();
-        }
-        gtk4::glib::ControlFlow::Continue
-    });
-    *timer_slot.borrow_mut() = Some(sid);
-    let timer_destroy = Rc::clone(&timer_slot);
-    tz_card.connect_destroy(move |_| {
-        if let Some(id) = timer_destroy.borrow_mut().take() {
-            id.remove();
-        }
-    });
+            // Re-verify mapping and slot state after `refresh()` in case a handler unmapped or destroyed `card`.
+            let still_armed = match timer_slot.try_borrow() {
+                Ok(guard) => guard.is_some(),
+                Err(_) => true,
+            };
+            if !card.is_mapped() || still_armed {
+                return;
+            }
+            let card_t = card_weak.clone();
+            let slot_t = Rc::clone(&timer_slot);
+            let refresh_t = Rc::clone(&refresh);
+            let sid = gtk4::glib::timeout_add_seconds_local(1, move || {
+                let Some(card) = card_t.upgrade() else {
+                    if let Ok(mut slot) = slot_t.try_borrow_mut() {
+                        *slot = None;
+                    }
+                    return gtk4::glib::ControlFlow::Break;
+                };
+                if !card.is_mapped() {
+                    if let Ok(mut slot) = slot_t.try_borrow_mut() {
+                        *slot = None;
+                    }
+                    return gtk4::glib::ControlFlow::Break;
+                }
+                refresh_t();
+                gtk4::glib::ControlFlow::Continue
+            });
+            if let Ok(mut slot) = timer_slot.try_borrow_mut() {
+                *slot = Some(sid);
+            } else {
+                sid.remove();
+            }
+        })
+    };
+
+    if tz_card.is_mapped() {
+        start_timer();
+    }
+    tz_card.connect_map(move |_| start_timer());
+
+    let timer_unmap = Rc::clone(&timer_slot);
+    tz_card.connect_unmap(move |_| cancel_timer_slot(&timer_unmap));
+
+    let timer_destroy = timer_slot;
+    tz_card.connect_destroy(move |_| cancel_timer_slot(&timer_destroy));
 }

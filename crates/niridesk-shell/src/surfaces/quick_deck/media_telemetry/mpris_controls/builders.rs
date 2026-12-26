@@ -172,9 +172,10 @@ fn build_scrubber_row(
         let deb_clear = Rc::downgrade(&deb);
         let src =
             glib::timeout_add_local_once(Duration::from_millis(SEEK_DEBOUNCE_MS), move || {
-                if let Some(d) = deb_clear.upgrade()
-                    && let Ok(mut slot) = d.try_borrow_mut()
-                {
+                let Some(d) = deb_clear.upgrade() else {
+                    return;
+                };
+                if let Ok(mut slot) = d.try_borrow_mut() {
                     slot.take();
                 }
                 let _ = tx_d.send(UiEvent::MprisSeek {

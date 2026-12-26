@@ -30,6 +30,16 @@ pub struct SubtabPane {
     pub switch_to: SubtabSwitchFn,
 }
 
+fn cancel_pill_sources(slot: &RefCell<[Option<glib::SourceId>; 2]>) {
+    let pending = {
+        let mut g = slot.borrow_mut();
+        [g[0].take(), g[1].take()]
+    };
+    for src in pending.into_iter().flatten() {
+        src.remove();
+    }
+}
+
 /// Build a segmented pill-tab bar (`.nd-subtab-bar` / `.nd-subtab-btn`) driving `stack`,
 /// wrapped in a non-width-propagating horizontal `GtkScrolledWindow` so long `en_US` 5-tab
 /// labels never force the `1120px` Studio window wider.
@@ -74,12 +84,15 @@ pub fn build_subtab_bar(
         .build();
 
     let pill_scroll_gen = Rc::new(Cell::new(0_u64));
+    let pill_scroll_sources: Rc<RefCell<[Option<glib::SourceId>; 2]>> =
+        Rc::new(RefCell::new([None, None]));
     let switch_to: SubtabSwitchFn = {
         let st_weak = stack.downgrade();
         let btns = Rc::clone(&buttons);
         let sc_weak = scroller.downgrade();
         let bar_weak = bar.downgrade();
         let pgen = Rc::clone(&pill_scroll_gen);
+        let sources = Rc::clone(&pill_scroll_sources);
         Rc::new(move |slug: &str| {
             let Some(st) = st_weak.upgrade() else {
                 return;
@@ -101,6 +114,7 @@ pub fn build_subtab_bar(
                     b.remove_css_class("active");
                 }
             }
+            cancel_pill_sources(&sources);
             if let Some(btn) = active_btn {
                 let next_gen = pgen.get().wrapping_add(1);
                 pgen.set(next_gen);
@@ -109,12 +123,16 @@ pub fn build_subtab_bar(
                 if let (Some(sc), Some(bar_root)) = (sc_weak.upgrade(), bar_weak.upgrade()) {
                     scroll_pill_horizontally_into_view(&sc, btn.upcast_ref(), bar_root.upcast_ref());
                 }
-                let schedule_pill_pass = || {
+                let make_pill_pass = |slot_idx: usize| {
                     let sc_w = sc_weak.clone();
                     let b_w = btn_weak.clone();
                     let root_w = bar_weak.clone();
                     let gen_ref = Rc::clone(&pgen);
+                    let src_ref = Rc::clone(&sources);
                     move || {
+                        if let Some(slot) = src_ref.borrow_mut().get_mut(slot_idx) {
+                            *slot = None;
+                        }
                         if gen_ref.get() != next_gen {
                             return;
                         }
@@ -129,11 +147,22 @@ pub fn build_subtab_bar(
                         }
                     }
                 };
-                glib::idle_add_local_once(schedule_pill_pass());
-                glib::timeout_add_local_once(Duration::from_millis(90), schedule_pill_pass());
+                let idle_id = glib::idle_add_local_once(make_pill_pass(0));
+                let delay_id =
+                    glib::timeout_add_local_once(Duration::from_millis(90), make_pill_pass(1));
+                *sources.borrow_mut() = [Some(idle_id), Some(delay_id)];
             }
         })
     };
+
+    {
+        let src_unmap = Rc::clone(&pill_scroll_sources);
+        bar.connect_unmap(move |_| cancel_pill_sources(&src_unmap));
+    }
+    {
+        let src_destroy = Rc::clone(&pill_scroll_sources);
+        bar.connect_destroy(move |_| cancel_pill_sources(&src_destroy));
+    }
 
     for (slug, btn) in &created_btns {
         let sw = Rc::clone(&switch_to);

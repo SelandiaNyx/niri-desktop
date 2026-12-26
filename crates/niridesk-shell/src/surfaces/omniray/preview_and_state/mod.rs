@@ -48,6 +48,10 @@ impl OmniRaySurface {
 
     pub fn clear_transient_caches(&self) {
         self.disarm_sigkill();
+        let prev_debounce = self.preview_debounce_timer.borrow_mut().take();
+        if let Some(src) = prev_debounce {
+            src.remove();
+        }
         self.ocr_gen.set(self.ocr_gen.get().wrapping_add(1));
         self.ocr_busy_clip_id.set(None);
         *self.selected_image_bytes.borrow_mut() = None;

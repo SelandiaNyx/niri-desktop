@@ -5,7 +5,8 @@
 //! - **Does NOT own**: Card container/search/scope controls (`mod.rs`) or duration formatters
 //!   (`formatters.rs`).
 //! - **Lifecycle safety**: Downgrades button handles inside async `spawn_scoped` completion
-//!   callbacks to prevent strong GTK reference cycles.
+//!   callbacks to prevent strong GTK reference cycles; sanitizes untrusted unit/schedule/error
+//!   text for display while preserving raw unit names for backend RPC calls.
 
 use std::rc::Rc;
 
@@ -23,7 +24,9 @@ use crate::runtime::StudioRuntime;
 
 use super::super::systemd_units::{build_unit_inspector_button, enablement_badge_spec};
 use super::super::{LogJumpFn, RefreshWeakSlot};
-use super::formatters::format_timer_schedule_lines;
+use super::formatters::{
+    MAX_TIMER_ERROR_CHARS, MAX_TIMER_UNIT_CHARS, format_timer_schedule_lines, sanitize_timer_text,
+};
 
 pub(super) struct TimerRowRenderCtx<'a> {
     pub rt: &'a StudioRuntime,
@@ -70,12 +73,23 @@ pub(super) fn populate_timer_rows(
         info_col.set_hexpand(true);
 
         let hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        let unit_disp = localize_systemd_unit_label(&timer.unit, locale);
+        let unit_raw_clean = sanitize_timer_text(&timer.unit, MAX_TIMER_UNIT_CHARS);
+        let unit_disp = {
+            let localized = localize_systemd_unit_label(&unit_raw_clean, locale);
+            let cleaned = sanitize_timer_text(&localized, MAX_TIMER_UNIT_CHARS);
+            if cleaned.is_empty() {
+                tr(locale, "定时任务", "Timer").to_string()
+            } else {
+                cleaned
+            }
+        };
         let u_lbl = gtk4::Label::new(Some(&unit_disp));
         u_lbl.add_css_class("nd-row-title");
         u_lbl.add_css_class("nd-user-content");
         u_lbl.set_halign(gtk4::Align::Start);
-        u_lbl.set_tooltip_text(Some(&timer.unit));
+        if !unit_raw_clean.is_empty() {
+            u_lbl.set_tooltip_text(Some(&unit_raw_clean));
+        }
         configure_ellipsize(&u_lbl, 28);
         hdr.append(&u_lbl);
 
@@ -119,7 +133,15 @@ pub(super) fn populate_timer_rows(
         let target_line = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         let act_prefix = gtk4::Label::new(Some(tr(locale, "触发单元：", "Activates:")));
         act_prefix.add_css_class("nd-caption");
-        let act_lbl = gtk4::Label::new(Some(&timer.activates));
+        let act_disp = {
+            let cleaned = sanitize_timer_text(&timer.activates, MAX_TIMER_UNIT_CHARS);
+            if cleaned.is_empty() {
+                tr(locale, "未指定", "Unspecified").to_string()
+            } else {
+                cleaned
+            }
+        };
+        let act_lbl = gtk4::Label::new(Some(&act_disp));
         act_lbl.add_css_class("nd-caption");
         act_lbl.add_css_class("nd-user-content");
         act_lbl.set_halign(gtk4::Align::Start);
@@ -167,19 +189,20 @@ pub(super) fn populate_timer_rows(
                 )
             }));
             let scope = timer.scope;
-            let activates = timer.activates.clone();
+            let act_label = act_disp;
             let rt_c = rt.clone();
             let coord_c = coord.clone();
             let slot_c = reload_slot.clone();
 
             let do_trigger: Rc<dyn Fn(Option<gtk4::Button>)> = {
-                let act_unit = activates.clone();
+                let act_unit = timer.activates.clone();
+                let act_lbl = act_label.clone();
                 Rc::new(move |btn_opt: Option<gtk4::Button>| {
                     if let Some(btn_w) = &btn_opt {
                         btn_w.set_sensitive(false);
                     }
-                    let u = act_unit.clone();
-                    let u_async = u.clone();
+                    let u_async = act_unit.clone();
+                    let u_disp = act_lbl.clone();
                     let btn_done_w = btn_opt.as_ref().map(ObjectExt::downgrade);
                     let coord_done = coord_c.clone();
                     let slot_done = slot_c.clone();
@@ -199,8 +222,8 @@ pub(super) fn populate_timer_rows(
                             match res {
                                 Ok(()) => {
                                     coord_done.toast(&match locale {
-                                        UiLocale::ZhCn => format!("已触发执行：{u}"),
-                                        UiLocale::EnUs => format!("Triggered {u}"),
+                                        UiLocale::ZhCn => format!("已触发执行：{u_disp}"),
+                                        UiLocale::EnUs => format!("Triggered {u_disp}"),
                                     });
                                     if let Some(slot) = slot_done.upgrade()
                                         && let Some(ref f) = *slot.borrow()
@@ -216,9 +239,15 @@ pub(super) fn populate_timer_rows(
                                     ));
                                 }
                                 Err((false, err)) => {
+                                    let err_clean = sanitize_timer_text(&err, MAX_TIMER_ERROR_CHARS);
+                                    let err_disp = if err_clean.is_empty() {
+                                        tr(locale, "未知错误", "Unknown error")
+                                    } else {
+                                        err_clean.as_str()
+                                    };
                                     coord_done.toast(&match locale {
-                                        UiLocale::ZhCn => format!("触发定时任务失败：{err}"),
-                                        UiLocale::EnUs => format!("Failed triggering task: {err}"),
+                                        UiLocale::ZhCn => format!("触发定时任务失败：{err_disp}"),
+                                        UiLocale::EnUs => format!("Failed triggering task: {err_disp}"),
                                     });
                                 }
                             }
@@ -234,8 +263,8 @@ pub(super) fn populate_timer_rows(
                     let btn_w = btn.downgrade();
                     let trig = Rc::clone(&do_trigger);
                     let heading = match locale {
-                        UiLocale::ZhCn => format!("立即运行 {}？", activates),
-                        UiLocale::EnUs => format!("Run {} Now?", activates),
+                        UiLocale::ZhCn => format!("立即运行 {act_label}？"),
+                        UiLocale::EnUs => format!("Run {act_label} Now?"),
                     };
                     confirm_destructive(
                         Some(btn),
@@ -288,19 +317,20 @@ pub(super) fn populate_timer_rows(
             }
         } else {
             let scope = timer.scope;
-            let unit = timer.unit.clone();
+            let unit_label = unit_disp;
             let rt_c = rt.clone();
             let coord_c = coord.clone();
             let slot_c = reload_slot.clone();
 
             let do_toggle: Rc<dyn Fn(Option<gtk4::Button>)> = {
-                let u_name = unit.clone();
+                let u_name = timer.unit.clone();
+                let u_lbl_c = unit_label.clone();
                 Rc::new(move |btn_opt: Option<gtk4::Button>| {
                     if let Some(btn_w) = &btn_opt {
                         btn_w.set_sensitive(false);
                     }
-                    let u = u_name.clone();
-                    let u_async = u.clone();
+                    let u_async = u_name.clone();
+                    let u_disp = u_lbl_c.clone();
                     let btn_done_w = btn_opt.as_ref().map(ObjectExt::downgrade);
                     let coord_done = coord_c.clone();
                     let slot_done = slot_c.clone();
@@ -325,10 +355,10 @@ pub(super) fn populate_timer_rows(
                             match res {
                                 Ok(()) => {
                                     coord_done.toast(&match (want_enable, locale) {
-                                        (true, UiLocale::ZhCn) => format!("已启用定时器：{u}"),
-                                        (false, UiLocale::ZhCn) => format!("已禁用定时器：{u}"),
-                                        (true, UiLocale::EnUs) => format!("Enabled timer {u}"),
-                                        (false, UiLocale::EnUs) => format!("Disabled timer {u}"),
+                                        (true, UiLocale::ZhCn) => format!("已启用定时器：{u_disp}"),
+                                        (false, UiLocale::ZhCn) => format!("已禁用定时器：{u_disp}"),
+                                        (true, UiLocale::EnUs) => format!("Enabled timer {u_disp}"),
+                                        (false, UiLocale::EnUs) => format!("Disabled timer {u_disp}"),
                                     });
                                     if let Some(slot) = slot_done.upgrade()
                                         && let Some(ref f) = *slot.borrow()
@@ -344,9 +374,15 @@ pub(super) fn populate_timer_rows(
                                     ));
                                 }
                                 Err((false, err)) => {
+                                    let err_clean = sanitize_timer_text(&err, MAX_TIMER_ERROR_CHARS);
+                                    let err_disp = if err_clean.is_empty() {
+                                        tr(locale, "未知错误", "Unknown error")
+                                    } else {
+                                        err_clean.as_str()
+                                    };
                                     coord_done.toast(&match locale {
-                                        UiLocale::ZhCn => format!("切换定时器失败：{err}"),
-                                        UiLocale::EnUs => format!("Failed toggling timer: {err}"),
+                                        UiLocale::ZhCn => format!("切换定时器失败：{err_disp}"),
+                                        UiLocale::EnUs => format!("Failed toggling timer: {err_disp}"),
                                     });
                                 }
                             }
@@ -362,10 +398,10 @@ pub(super) fn populate_timer_rows(
                     let btn_w = btn.downgrade();
                     let tog = Rc::clone(&do_toggle);
                     let heading = match (want_enable, locale) {
-                        (true, UiLocale::ZhCn) => format!("启用定时器 {unit}？"),
-                        (false, UiLocale::ZhCn) => format!("禁用定时器 {unit}？"),
-                        (true, UiLocale::EnUs) => format!("Enable Timer {unit}?"),
-                        (false, UiLocale::EnUs) => format!("Disable Timer {unit}?"),
+                        (true, UiLocale::ZhCn) => format!("启用定时器 {unit_label}？"),
+                        (false, UiLocale::ZhCn) => format!("禁用定时器 {unit_label}？"),
+                        (true, UiLocale::EnUs) => format!("Enable Timer {unit_label}?"),
+                        (false, UiLocale::EnUs) => format!("Disable Timer {unit_label}?"),
                     };
                     let body = if scope.is_user() {
                         tr(

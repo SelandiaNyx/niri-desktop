@@ -397,6 +397,9 @@ impl ToastOverlaySurface {
                     });
                 }
                 if items_ref.borrow().is_empty() {
+                    // Clear the slot before unmap/cleanup callbacks and returning Break so
+                    // re-entrant callers never observe a dead SourceId.
+                    *tick_slot.borrow_mut() = None;
                     hovered_ref.set(false);
                     cards_ref.borrow_mut().clear();
                     clear_box_children(&stack_box);
@@ -408,7 +411,6 @@ impl ToastOverlaySurface {
                         tx.clone(),
                         if eph || rm_ref.get() { 0 } else { 120 },
                     );
-                    *tick_slot.borrow_mut() = None;
                     return glib::ControlFlow::Break;
                 }
                 render_toast_cards(

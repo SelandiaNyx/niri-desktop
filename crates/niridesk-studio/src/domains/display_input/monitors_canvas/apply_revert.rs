@@ -20,6 +20,99 @@ use super::model::EditableMonitor;
 use crate::domains::set_pointer;
 use crate::runtime::StudioRuntime;
 
+const MAX_ERROR_DISPLAY_CHARS: usize = 240;
+
+/// Returns `true` for the canonical 17 Unicode Bidi overrides, isolates, directional marks,
+/// zero-width format controls, and BOM (`U+FEFF`).
+const fn is_bidi_or_invisible_format(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Sanitize untrusted external error strings before logging or returning them to UI toasts/labels:
+/// collapse whitespace (incl. `\r`, `\n`, `\t`, `\u{0085}`) before filtering `is_control()`, strip
+/// the canonical 17 Bidi/zero-width/BOM characters, trim edges, and bound scalar length with `'…'`.
+pub(super) fn sanitize_error_text(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
+    let (mut out_len, mut pending_space, mut truncated) = (0_usize, false, false);
+    for ch in raw.chars() {
+        if matches!(ch, '\r' | '\n' | '\t') || ch.is_whitespace() {
+            if out_len > 0 {
+                pending_space = true;
+            }
+            continue;
+        }
+        if ch.is_control() || is_bidi_or_invisible_format(ch) {
+            continue;
+        }
+        let need = usize::from(pending_space) + 1;
+        if out_len.saturating_add(need) > max_chars {
+            truncated = true;
+            break;
+        }
+        if pending_space {
+            out.push(' ');
+            out_len += 1;
+            pending_space = false;
+        }
+        out.push(ch);
+        out_len += 1;
+    }
+    if truncated {
+        if max_chars == 1 {
+            out.clear();
+        } else {
+            while out_len >= max_chars && out.pop().is_some() {
+                out_len -= 1;
+            }
+            while out.ends_with(' ') {
+                out.pop();
+            }
+        }
+        out.push('…');
+    }
+    out
+}
+
+pub(super) fn format_ipc_err(err: impl std::fmt::Display) -> String {
+    let cleaned = sanitize_error_text(&err.to_string(), MAX_ERROR_DISPLAY_CHARS);
+    if cleaned.is_empty() {
+        "compositor IPC error".to_string()
+    } else {
+        cleaned
+    }
+}
+
+pub(super) fn sanitize_output_scale(scale: f64) -> f64 {
+    if scale.is_finite() {
+        scale.clamp(0.5, 4.0)
+    } else {
+        1.0
+    }
+}
+
+pub(super) fn sanitize_refresh_hz(hz: f64) -> Option<f64> {
+    (hz.is_finite() && hz > 0.0).then_some(hz)
+}
+
+/// Take and remove any pending `SourceId`, dropping the `RefMut` borrow before `remove()`.
+fn cancel_timer(slot: &RefCell<Option<glib::SourceId>>) {
+    let sid = slot.borrow_mut().take();
+    if let Some(sid) = sid {
+        sid.remove();
+    }
+}
+
 pub(super) async fn dispatch_niri_output_configs(
     read_only_mode: bool,
     niri: Option<NiriClient>,
@@ -39,20 +132,23 @@ pub(super) async fn dispatch_niri_output_configs(
                     NiriOutputAction::Mode {
                         width: mode.width,
                         height: mode.height,
-                        refresh: Some(mode.refresh_hz()),
+                        refresh: sanitize_refresh_hz(mode.refresh_hz()),
                     },
                 )
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(format_ipc_err)?;
         }
         client_c
-            .output_action(&m.raw.name, NiriOutputAction::Scale(m.scale))
+            .output_action(
+                &m.raw.name,
+                NiriOutputAction::Scale(sanitize_output_scale(m.scale)),
+            )
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(format_ipc_err)?;
         client_c
             .output_action(&m.raw.name, NiriOutputAction::Transform(m.transform.clone()))
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(format_ipc_err)?;
         client_c
             .output_action(
                 &m.raw.name,
@@ -62,12 +158,12 @@ pub(super) async fn dispatch_niri_output_configs(
                 },
             )
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(format_ipc_err)?;
         if m.raw.vrr_supported {
             client_c
                 .set_output_vrr(&m.raw.name, m.vrr_enabled, m.vrr_on_demand)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(format_ipc_err)?;
         }
     }
     Ok(())
@@ -149,11 +245,13 @@ pub(super) fn show_10s_auto_revert_dialog(
     overlay.add_overlay(&scrim);
 
     let resolved_flag = Rc::new(Cell::new(false));
+    let scrim_destroying = Rc::new(Cell::new(false));
     let remaining_secs = Rc::new(Cell::new(10_u8));
     let timer_slot: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
 
     let do_revert: Rc<dyn Fn()> = {
         let flag = Rc::clone(&resolved_flag);
+        let destroying_c = Rc::clone(&scrim_destroying);
         let timer_c = Rc::clone(&timer_slot);
         let overlay_weak = overlay.downgrade();
         let scrim_weak = scrim.downgrade();
@@ -169,10 +267,9 @@ pub(super) fn show_10s_auto_revert_dialog(
             if flag.replace(true) {
                 return;
             }
-            if let Some(sid) = timer_c.borrow_mut().take() {
-                sid.remove();
-            }
-            if let (Some(ov), Some(sc)) = (overlay_weak.upgrade(), scrim_weak.upgrade())
+            cancel_timer(&timer_c);
+            if !destroying_c.get()
+                && let (Some(ov), Some(sc)) = (overlay_weak.upgrade(), scrim_weak.upgrade())
                 && sc.parent().is_some()
             {
                 ov.remove_overlay(&sc);
@@ -221,12 +318,12 @@ pub(super) fn show_10s_auto_revert_dialog(
 
     {
         let flag = Rc::clone(&resolved_flag);
+        let destroying_c = Rc::clone(&scrim_destroying);
         let timer_c = Rc::clone(&timer_slot);
         let rev = Rc::clone(&do_revert);
         scrim.connect_destroy(move |_| {
-            if let Some(sid) = timer_c.borrow_mut().take() {
-                sid.remove();
-            }
+            destroying_c.set(true);
+            cancel_timer(&timer_c);
             if !flag.get() {
                 rev();
             }
@@ -252,9 +349,7 @@ pub(super) fn show_10s_auto_revert_dialog(
             if flag.replace(true) {
                 return;
             }
-            if let Some(sid) = timer_c.borrow_mut().take() {
-                sid.remove();
-            }
+            cancel_timer(&timer_c);
             if let (Some(ov), Some(sc)) = (overlay_weak.upgrade(), scrim_weak.upgrade())
                 && sc.parent().is_some()
             {
@@ -268,7 +363,11 @@ pub(super) fn show_10s_auto_revert_dialog(
             let peer_outputs: Vec<&NiriOutput> = prop_c.iter().map(|m| &m.raw).collect();
             let typed_cfgs: Vec<DisplayOutputConfig> = prop_c
                 .iter()
-                .map(|m| m.to_display_config(&peer_outputs))
+                .map(|m| {
+                    let mut cfg = m.to_display_config(&peer_outputs);
+                    cfg.scale = sanitize_output_scale(cfg.scale);
+                    cfg
+                })
                 .collect();
             let kdl_text = render_display_settings_kdl(&typed_cfgs);
 
@@ -305,7 +404,9 @@ pub(super) fn show_10s_auto_revert_dialog(
                             ));
                         }
                     }
-                    Err(_) => {
+                    Err(err) => {
+                        let safe_err = format_ipc_err(err);
+                        tracing::warn!(err = %safe_err, "failed saving validated display-settings.kdl");
                         if let Some(status_c) = status_done.upgrade() {
                             status_c.set_text(tr(
                                 loc,

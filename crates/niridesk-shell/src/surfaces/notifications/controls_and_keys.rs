@@ -1,6 +1,8 @@
 //! OTP copy pill, DND snooze/quiet-hours button sync, app-silence trigger, and keyboard
 //! navigation dispatcher for [`NotificationDrawerSurface`].
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gtk4::prelude::*;
@@ -58,6 +60,14 @@ pub(crate) fn build_otp_copy_button(code: &str, loc: UiLocale, focusable: bool) 
     let secret = code.to_string();
     let verb_weak = verb_lbl.downgrade();
     let btn_weak = btn.downgrade();
+    let revert_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+    let timer_on_destroy = Rc::clone(&revert_timer);
+    btn.connect_destroy(move |_| {
+        let pending = timer_on_destroy.borrow_mut().take();
+        if let Some(src) = pending {
+            src.remove();
+        }
+    });
     btn.connect_clicked(move |_| {
         if let Some(display) = gdk4::Display::default() {
             let text_provider = gdk4::ContentProvider::for_bytes(
@@ -73,6 +83,10 @@ pub(crate) fn build_otp_copy_button(code: &str, loc: UiLocale, focusable: bool) 
                 display.clipboard().set_text(&secret);
             }
         }
+        let prev = revert_timer.borrow_mut().take();
+        if let Some(src) = prev {
+            src.remove();
+        }
         if let Some(b) = btn_weak.upgrade() {
             b.add_css_class("active");
         }
@@ -81,7 +95,11 @@ pub(crate) fn build_otp_copy_button(code: &str, loc: UiLocale, focusable: bool) 
         }
         let bw = btn_weak.clone();
         let vw = verb_weak.clone();
-        glib::timeout_add_local_once(Duration::from_millis(1800), move || {
+        let tw = Rc::downgrade(&revert_timer);
+        let src = glib::timeout_add_local_once(Duration::from_millis(1800), move || {
+            if let Some(slot) = tw.upgrade() {
+                slot.borrow_mut().take();
+            }
             if let Some(b) = bw.upgrade() {
                 b.remove_css_class("active");
             }
@@ -89,6 +107,7 @@ pub(crate) fn build_otp_copy_button(code: &str, loc: UiLocale, focusable: bool) 
                 v.set_text(tr(loc, "复制", "Copy"));
             }
         });
+        *revert_timer.borrow_mut() = Some(src);
     });
 
     btn
@@ -389,24 +408,41 @@ pub(super) fn scroll_selected_card_into_view(
     total: usize,
 ) {
     let adj = scroller.vadjustment();
+    let lower = adj.lower();
+    let upper = adj.upper();
     let page = adj.page_size();
-    let max_v = (adj.upper() - page).max(adj.lower());
+    if !lower.is_finite() || !upper.is_finite() || !page.is_finite() {
+        return;
+    }
+    let max_v = (upper - page).max(lower);
+    if !max_v.is_finite() || max_v < lower {
+        return;
+    }
     if let Some(card) = card_opt
         && let Some(bounds) = card.compute_bounds(cards_box)
     {
         let top = f64::from(bounds.y());
         let bottom = top + f64::from(bounds.height());
         let cur = adj.value();
+        if !top.is_finite() || !bottom.is_finite() || !cur.is_finite() {
+            return;
+        }
         if top < cur {
-            adj.set_value(top.clamp(adj.lower(), max_v));
+            adj.set_value(top.clamp(lower, max_v));
         } else if bottom > cur + page && page > 0.0 {
-            adj.set_value((bottom - page + 8.0).clamp(adj.lower(), max_v));
+            let target = bottom - page + 8.0;
+            if target.is_finite() {
+                adj.set_value(target.clamp(lower, max_v));
+            }
         }
         return;
     }
     if total > 1 {
         let ratio = (idx as f64) / ((total - 1) as f64);
-        adj.set_value((adj.lower() + ratio * (max_v - adj.lower())).clamp(adj.lower(), max_v));
+        let target = lower + ratio * (max_v - lower);
+        if target.is_finite() {
+            adj.set_value(target.clamp(lower, max_v));
+        }
     }
 }
 

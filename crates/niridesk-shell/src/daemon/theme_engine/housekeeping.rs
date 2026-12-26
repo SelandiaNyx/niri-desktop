@@ -184,11 +184,12 @@ pub(in crate::daemon) fn schedule_deferred_theme_housekeeping(
     rc_coord: &Rc<RefCell<ShellCoordinator>>,
 ) {
     super::super::stage_rail_bridge::schedule_or_cancel_eco_idle_trim(rc_coord);
+    let prev = rc_coord.borrow_mut().css_apply_timer.take();
+    if let Some(prev) = prev {
+        prev.remove();
+    }
     if !rc_coord.borrow().has_pending_theme_housekeeping() {
         return;
-    }
-    if let Some(prev) = rc_coord.borrow_mut().css_apply_timer.take() {
-        prev.remove();
     }
     let weak = Rc::downgrade(rc_coord);
     let src = glib::source::timeout_add_local_full(

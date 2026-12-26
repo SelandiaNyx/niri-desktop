@@ -24,7 +24,7 @@ pub(crate) fn compute_osd_bottom_margin(monitor_height_px: i32) -> i32 {
 }
 
 fn schedule_osd_reclaim(
-    win: gtk4::ApplicationWindow,
+    win_weak: glib::WeakRef<gtk4::ApplicationWindow>,
     active: Rc<Cell<bool>>,
     unmap_seq: Rc<Cell<u64>>,
     seq: u64,
@@ -34,7 +34,8 @@ fn schedule_osd_reclaim(
         Duration::from_millis(reclaim_delay_ms),
         glib::Priority::LOW,
         move || {
-            if !active.get()
+            if let Some(win) = win_weak.upgrade()
+                && !active.get()
                 && unmap_seq.get() == seq
                 && !win.is_visible()
                 && !win.is_mapped()
@@ -64,33 +65,53 @@ pub(super) fn schedule_osd_unmap(
     let seq = unmap_seq.get().wrapping_add(1);
     unmap_seq.set(seq);
     if fade_ms == 0 {
-        let win_done = win.clone();
+        let win_weak = win.downgrade();
         let active_done = Rc::clone(&active);
         let seq_done = Rc::clone(&unmap_seq);
         crate::surfaces::unmap_window_when_frame_idle(
             win,
             move || !active.get() && unmap_seq.get() == seq,
             move || {
-                win_done.set_opacity(1.0);
-                let _ = ui_tx.send(UiEvent::SyncCompositorBlur);
-                schedule_osd_reclaim(win_done, active_done, seq_done, seq, reclaim_delay_ms);
+                if let Some(win_done) = win_weak.upgrade() {
+                    win_done.set_opacity(1.0);
+                    let _ = ui_tx.send(UiEvent::SyncCompositorBlur);
+                    schedule_osd_reclaim(
+                        win_done.downgrade(),
+                        active_done,
+                        seq_done,
+                        seq,
+                        reclaim_delay_ms,
+                    );
+                }
             },
         );
         return;
     }
     win.set_opacity(0.0);
+    let win_weak = win.downgrade();
     glib::timeout_add_local_once(Duration::from_millis(fade_ms), move || {
+        let Some(win) = win_weak.upgrade() else {
+            return;
+        };
         if !active.get() && unmap_seq.get() == seq {
-            let win_done = win.clone();
+            let win_done_weak = win.downgrade();
             let active_done = Rc::clone(&active);
             let seq_done = Rc::clone(&unmap_seq);
             crate::surfaces::unmap_window_when_frame_idle(
                 win,
                 move || !active.get() && unmap_seq.get() == seq,
                 move || {
-                    win_done.set_opacity(1.0);
-                    let _ = ui_tx.send(UiEvent::SyncCompositorBlur);
-                    schedule_osd_reclaim(win_done, active_done, seq_done, seq, reclaim_delay_ms);
+                    if let Some(win_done) = win_done_weak.upgrade() {
+                        win_done.set_opacity(1.0);
+                        let _ = ui_tx.send(UiEvent::SyncCompositorBlur);
+                        schedule_osd_reclaim(
+                            win_done.downgrade(),
+                            active_done,
+                            seq_done,
+                            seq,
+                            reclaim_delay_ms,
+                        );
+                    }
                 },
             );
         }

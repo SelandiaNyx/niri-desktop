@@ -109,6 +109,18 @@ pub async fn atomic_write_kdl_validated(
             && let Some(root_dir) = root.parent()
             && let Ok(rel_target) = target_for_stage.strip_prefix(root_dir)
         {
+            if rel_target
+                .components()
+                .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+            {
+                return Err(NiriError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing unsafe staged KDL path: {}",
+                        target_for_stage.display()
+                    ),
+                )));
+            }
             copy_kdl_tree_nosymlink(root_dir, &staged_root_dir)?;
             let st = staged_root_dir.join(rel_target);
             let root_name = root.file_name().unwrap_or_else(|| std::ffi::OsStr::new("config.kdl"));
@@ -121,10 +133,7 @@ pub async fn atomic_write_kdl_validated(
             (st.clone(), st)
         };
 
-        if let Some(p) = staged_target.parent() {
-            fs::create_dir_all(p)?;
-        }
-        fs::write(&staged_target, &content_bytes)?;
+        crate::fs_safe::atomic_write_bytes_strict(&staged_target, &content_bytes, 0o600, true)?;
         Ok((stage, check_target))
     })
     .await

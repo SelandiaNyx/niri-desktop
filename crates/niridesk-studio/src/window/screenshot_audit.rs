@@ -1,7 +1,7 @@
 //! Offscreen `WidgetPaintable` + GSK `render_texture` PNG capture and multi-domain
 //! screenshot audit sequencer.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
@@ -206,8 +206,34 @@ pub fn schedule_screenshot_capture_sequence(
     let app_c = app.clone();
     let shell_c = shell.clone();
     let rt_c = runtime.clone();
+    let startup_sid: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+    let tick_sid: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+    let destroyed = Rc::new(Cell::new(false));
+    {
+        let destroyed_d = Rc::clone(&destroyed);
+        let startup_d = Rc::clone(&startup_sid);
+        let tick_d = Rc::clone(&tick_sid);
+        shell.window.connect_destroy(move |_| {
+            destroyed_d.set(true);
+            let s_sid = startup_d.borrow_mut().take();
+            if let Some(sid) = s_sid {
+                sid.remove();
+            }
+            let t_sid = tick_d.borrow_mut().take();
+            if let Some(sid) = t_sid {
+                sid.remove();
+            }
+        });
+    }
 
-    glib::timeout_add_local_once(Duration::from_millis(320), move || {
+    let startup_cb = Rc::clone(&startup_sid);
+    let tick_cb = Rc::clone(&tick_sid);
+    let destroyed_cb = Rc::clone(&destroyed);
+    let sid = glib::timeout_add_local_once(Duration::from_millis(320), move || {
+        *startup_cb.borrow_mut() = None;
+        if destroyed_cb.get() {
+            return;
+        }
         if let Some((_, prep)) = steps_rc.first() {
             contents_dirty.set(false);
             settle_ticks.set(0);
@@ -227,10 +253,19 @@ pub fn schedule_screenshot_capture_sequence(
         let rt_loop = rt_c.clone();
         let dir_loop = out_dir.clone();
         let paintable_loop = paintable.clone();
+        let tick_loop = Rc::clone(&tick_cb);
+        let destroyed_loop = Rc::clone(&destroyed_cb);
 
-        glib::timeout_add_local(Duration::from_millis(85), move || {
+        let t_sid = glib::timeout_add_local(Duration::from_millis(85), move || {
+            if destroyed_loop.get() {
+                *tick_loop.borrow_mut() = None;
+                return glib::ControlFlow::Break;
+            }
             let cur = idx_loop.get();
             let Some((filename, _)) = steps_loop.get(cur) else {
+                // Clear the slot before `window.close()` so a synchronous `destroy` signal
+                // cannot call `SourceId::remove()` on the currently firing callback.
+                *tick_loop.borrow_mut() = None;
                 shell_loop.window.close();
                 app_loop.quit();
                 return glib::ControlFlow::Break;
@@ -279,11 +314,16 @@ pub fn schedule_screenshot_capture_sequence(
                 shell_loop.window.queue_draw();
                 glib::ControlFlow::Continue
             } else {
+                // Clear the slot before `window.close()` so a synchronous `destroy` signal
+                // cannot call `SourceId::remove()` on the currently firing callback.
+                *tick_loop.borrow_mut() = None;
                 shell_loop.window.close();
                 app_loop.quit();
                 glib::ControlFlow::Break
             }
         });
+        *tick_cb.borrow_mut() = Some(t_sid);
     });
+    *startup_sid.borrow_mut() = Some(sid);
 }
 

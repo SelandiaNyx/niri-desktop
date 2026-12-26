@@ -170,16 +170,32 @@ impl ConfigFilesManager {
                     let entry_path = entry.path.clone();
                     let proposed_bytes = proposed_text.as_bytes().to_vec();
                     let (stage_guard, check_root) = tokio::task::spawn_blocking(move || {
-                        let stage = create_unique_stage_dir("niridesk-kdl-stage")?;
-                        copy_kdl_tree(&niri_dir, &stage.0)?;
                         let rel = entry_path
                             .strip_prefix(&niri_dir)
                             .unwrap_or_else(|_| Path::new("staged.kdl"));
-                        let staged_target = stage.0.join(rel);
-                        if let Some(p) = staged_target.parent() {
-                            fs::create_dir_all(p)?;
+                        if rel.components().any(|c| {
+                            !matches!(
+                                c,
+                                std::path::Component::Normal(_) | std::path::Component::CurDir
+                            )
+                        }) {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                format!(
+                                    "refusing unsafe staged KDL path: {}",
+                                    entry_path.display()
+                                ),
+                            ));
                         }
-                        fs::write(&staged_target, &proposed_bytes)?;
+                        let stage = create_unique_stage_dir("niridesk-kdl-stage")?;
+                        copy_kdl_tree(&niri_dir, &stage.0)?;
+                        let staged_target = stage.0.join(rel);
+                        crate::fs_safe::atomic_write_bytes_strict(
+                            &staged_target,
+                            &proposed_bytes,
+                            0o600,
+                            true,
+                        )?;
                         let check_root = if stage.0.join("config.kdl").is_file() {
                             stage.0.join("config.kdl")
                         } else {

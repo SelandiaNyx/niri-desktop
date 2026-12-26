@@ -31,8 +31,12 @@ pub(super) struct ScrubberWidgets {
 /// when the active track has no valid positive duration.
 pub(super) fn compute_scrub_target_us(scale_value_secs: f64, length_us: Option<i64>) -> Option<i64> {
     let len_us = length_us.filter(|&l| l > 0)?;
-    if !scale_value_secs.is_finite() {
+    if !scale_value_secs.is_finite() || scale_value_secs <= 0.0 {
         return Some(0);
+    }
+    let max_secs = (len_us as f64) / 1_000_000.0;
+    if scale_value_secs >= max_secs {
+        return Some(len_us);
     }
     let raw_us = (scale_value_secs * 1_000_000.0).round() as i64;
     Some(clamp_mpris_seek_position_us(raw_us, Some(len_us)))
@@ -135,7 +139,8 @@ fn install_seek_debounce(
             el.set_text(&format_mpris_time_us(target_us));
         }
 
-        if let Some(prev) = deb.borrow_mut().take() {
+        let prev = deb.borrow_mut().take();
+        if let Some(prev) = prev {
             prev.remove();
         }
         let tx_d = tx.clone();

@@ -120,10 +120,12 @@ pub async fn save_custom_window_rules_validated(
             copy_kdl_tree(&niri_dir_owned, &stage_root)?;
 
             let staged_target = stage_root.join(CUSTOM_WINDOW_RULES_REL_PATH);
-            if let Some(parent) = staged_target.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&staged_target, next_raw.as_bytes())?;
+            crate::fs_safe::atomic_write_bytes_strict(
+                &staged_target,
+                next_raw.as_bytes(),
+                0o600,
+                true,
+            )?;
 
             let staged_root_cfg = stage_root.join("config.kdl");
             let check_target = if staged_root_cfg.is_file() {

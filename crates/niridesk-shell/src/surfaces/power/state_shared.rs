@@ -24,6 +24,7 @@ use niridesk_ipc::{ShellSurface, SurfaceAction, UiLocale};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::state::UiEvent;
+use crate::surfaces::mpris_shared::{sanitize_mpris_text, set_user_content_class};
 
 use super::inhibitors::{
     CountdownState, CountdownTick, PROC_UPTIME_PATH, PowerInhibitor, fetch_inhibitors_bounded,
@@ -34,6 +35,12 @@ use super::{DESTRUCTIVE_COUNTDOWN_SECS, LOGOUT_DISARM_SECS, MAX_CARDS, PowerEntr
 
 /// Hard byte ceiling for reading `/proc/uptime` (real Linux output is ~25 bytes).
 const MAX_PROC_UPTIME_BYTES: u64 = 256;
+
+/// Maximum Unicode scalars kept per untrusted `systemd-inhibit` field (`who` / `comm` / `why`).
+const MAX_INHIBITOR_FIELD_CHARS: usize = 64;
+
+/// Maximum Unicode scalars rendered in the combined inhibitor warning detail label.
+const MAX_INHIBITOR_DETAIL_CHARS: usize = 160;
 
 /// Read `/proc/uptime` with a strict byte cap without `O_NOFOLLOW` so procfs virtual files
 /// (which report zero size and may traverse kernel-managed links) work safely without unbounded
@@ -113,11 +120,40 @@ impl PowerShared {
             self.inhibitor_banner.set_visible(false);
             self.inhibitor_prefix.set_text("");
             self.inhibitor_detail.set_text("");
+            set_user_content_class(&self.inhibitor_detail, false);
             return;
         }
-        let (prefix, detail) = format_inhibitor_banner(&list, loc);
+        // Sanitize untrusted D-Bus `systemd-inhibit` strings (17-char Bidi/BOM/ZWSP + C0/C1
+        // controls + whitespace collapsing + length cap) so spoofing controls cannot poison the
+        // Power Overlay banner, and empty fields fall back cleanly (`who` -> `comm`, omit `why`).
+        let clean_list: Vec<PowerInhibitor> = list
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| {
+                if idx < 3 {
+                    PowerInhibitor {
+                        who: sanitize_mpris_text(&item.who, MAX_INHIBITOR_FIELD_CHARS),
+                        comm: sanitize_mpris_text(&item.comm, MAX_INHIBITOR_FIELD_CHARS),
+                        what: item.what.clone(),
+                        why: sanitize_mpris_text(&item.why, MAX_INHIBITOR_FIELD_CHARS),
+                        mode: item.mode.clone(),
+                    }
+                } else {
+                    item.clone()
+                }
+            })
+            .collect();
+        let (prefix, raw_detail) = format_inhibitor_banner(&clean_list, loc);
+        let detail = sanitize_mpris_text(&raw_detail, MAX_INHIBITOR_DETAIL_CHARS);
+        let has_visible_detail =
+            !detail.is_empty() && !detail.chars().all(|c| c == ',' || c == ' ');
+        set_user_content_class(&self.inhibitor_detail, has_visible_detail);
         self.inhibitor_prefix.set_text(&prefix);
-        self.inhibitor_detail.set_text(&detail);
+        self.inhibitor_detail.set_text(if has_visible_detail {
+            &detail
+        } else {
+            tr(loc, "未知进程", "Unknown process")
+        });
         self.inhibitor_banner.set_visible(true);
     }
 
