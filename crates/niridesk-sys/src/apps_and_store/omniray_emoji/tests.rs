@@ -190,9 +190,18 @@ fn omniray_emoji_catalog_fields_respect_hygiene_and_locale_boundaries() {
             entry.glyph,
             entry.name_en
         );
-        // Note: `catalog_symbols.rs:126` currently holds `"wink眨眼"` in `name_zh`
-        // (reported as a prod locale-purity defect; not asserting zero ASCII letters here).
+        assert!(
+            !entry.name_zh.chars().any(|c| c.is_ascii_alphabetic()),
+            "name_zh leaked ASCII letters for {:?}: {:?}",
+            entry.glyph,
+            entry.name_zh
+        );
     }
+
+    let wink = find_entry("(｡•̀ᴗ-)✧");
+    assert_eq!(wink.name_zh, "眨眼");
+    assert!(wink.name_en.to_lowercase().contains("wink"));
+    assert!(wink.keywords.to_lowercase().contains("wink"));
 }
 
 #[test]
@@ -353,8 +362,32 @@ fn omniray_emoji_search_survives_bidi_control_case_expansion_and_long_queries() 
     let poisoned_tail = format!("{} no_such_token", vec!["fire"; 32].join(" "));
     assert!(search_emojis(&poisoned_tail, 10).is_empty());
 
-    // Exact kaomoji containing internal spaces cannot hit exact-glyph match (1000) because
-    // `search_emojis` splits on whitespace before scoring (`search.rs:24-28`).
-    assert!(search_emojis("(－_－) zzZ", 5).is_empty());
-    assert!(search_emojis("(╯°□°）╯︵ ┻━┻", 5).is_empty());
+    // Exact kaomoji containing internal spaces must hit exact-glyph score 1000 (case-insensitive)
+    // and rank first even when whitespace splitting would otherwise break the token.
+    let space_kaomoji: Vec<&'static str> = EMOJI_TABLE
+        .iter()
+        .filter(|entry| entry.glyph.chars().any(char::is_whitespace))
+        .map(|entry| entry.glyph)
+        .collect();
+    assert_eq!(space_kaomoji.len(), 6);
+    for glyph in space_kaomoji {
+        let entry = find_entry(glyph);
+        assert_eq!(score_entry_token(&entry, &glyph.to_lowercase()), 1000);
+        let res = search_emojis(glyph, 5);
+        assert_eq!(
+            res.first().map(|e| e.glyph),
+            Some(glyph),
+            "space-containing glyph {glyph:?} did not rank first"
+        );
+        let padded_lower = format!("  {}  ", glyph.to_lowercase());
+        assert_eq!(
+            search_emojis(&padded_lower, 5).first().map(|e| e.glyph),
+            Some(glyph),
+            "trimmed lowercase glyph {padded_lower:?} did not rank first"
+        );
+    }
+    assert_eq!(
+        search_emojis("(－_－) ZZZ", 5).first().map(|e| e.glyph),
+        Some("(－_－) zzZ")
+    );
 }

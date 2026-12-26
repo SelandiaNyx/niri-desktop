@@ -18,7 +18,8 @@ use niridesk_sys::{
 };
 
 use super::{
-    BootStatusCallback, localize_snapper_type, sanitize_error_text, sanitize_snapshot_description,
+    BootStatusCallback, MAX_SNAPSHOT_DESC_CHARS, localize_snapper_type, sanitize_error_text,
+    sanitize_snapper_display_field, sanitize_snapshot_description,
 };
 use crate::domains::{
     BadgeKind, DomainCoordinator, build_list, build_section_card, clear_box_children,
@@ -377,18 +378,15 @@ fn populate_snapper_ui(
         id_lbl.add_css_class("nd-tabular");
         id_lbl.add_css_class("nd-user-content");
 
-        let cfg_lbl = gtk4::Label::new(Some(&snap.config));
+        let cfg_disp = sanitize_snapper_display_field(&snap.config, 64);
+        let cfg_lbl = gtk4::Label::new(Some(&cfg_disp));
         cfg_lbl.add_css_class("nd-badge");
         cfg_lbl.add_css_class("nd-user-content");
 
         let type_lbl = gtk4::Label::new(Some(localize_snapper_type(&snap.snap_type, locale)));
         type_lbl.add_css_class("nd-badge");
 
-        let desc_txt = if snap.description.is_empty() {
-            "-".to_string()
-        } else {
-            snap.description.clone()
-        };
+        let desc_txt = sanitize_snapper_display_field(&snap.description, MAX_SNAPSHOT_DESC_CHARS);
         let desc_lbl = gtk4::Label::new(Some(&desc_txt));
         desc_lbl.add_css_class("nd-row-title");
         desc_lbl.add_css_class("nd-user-content");
@@ -397,7 +395,8 @@ fn populate_snapper_ui(
         desc_lbl.set_tooltip_text(Some(&desc_txt));
         configure_ellipsize(&desc_lbl, 44);
 
-        let date_lbl = gtk4::Label::new(Some(&snap.date));
+        let date_disp = sanitize_snapper_display_field(&snap.date, 64);
+        let date_lbl = gtk4::Label::new(Some(&date_disp));
         date_lbl.add_css_class("nd-metric-sm");
         date_lbl.add_css_class("nd-user-content");
 

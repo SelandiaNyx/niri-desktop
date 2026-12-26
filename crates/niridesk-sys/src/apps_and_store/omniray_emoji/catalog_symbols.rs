@@ -123,7 +123,7 @@ pub(super) const ENTRIES: [EmojiEntry; 128] = [
     e("(´；ω；`)", "委屈哭哭", "Teary Sad", EmojiCategory::Kaomoji, "cry sad sorry 呜呜 委屈"),
     e("(づ￣ ³￣)づ", "抱抱亲亲", "Hug Kiss", EmojiCategory::Kaomoji, "hug love 抱抱 贴贴"),
     e("ヽ(•‿•)ノ", "张手欢迎", "Open Welcome", EmojiCategory::Kaomoji, "hi welcome yay 欢迎"),
-    e("(｡•̀ᴗ-)✧", "wink眨眼", "Cute Wink", EmojiCategory::Kaomoji, "wink ok 眨眼"),
+    e("(｡•̀ᴗ-)✧", "眨眼", "Cute Wink", EmojiCategory::Kaomoji, "wink ok 眨眼"),
     e("(・ω・)", "歪头卖萌", "Curious Cat", EmojiCategory::Kaomoji, "cat huh look 好奇"),
     e("(/ω＼)", "害羞捂脸", "Shy Cover Face", EmojiCategory::Kaomoji, "shy blush 害羞 捂脸"),
     e("(°ー°〃)", "擦汗懵圈", "Sweat Drop", EmojiCategory::Kaomoji, "awkward sweat 汗"),

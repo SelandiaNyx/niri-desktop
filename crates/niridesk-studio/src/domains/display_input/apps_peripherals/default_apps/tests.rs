@@ -243,7 +243,7 @@ fn feedback_formatters_bound_payloads_and_preserve_locale_purity() {
         }
     }
 
-    // Core vs extended wording diverges for ZhCn ok/err and EnUs ok.
+    // Core vs extended wording diverges across both locales for ok and err toasts.
     let (_, zh_ok_core) = format_default_app_ok_feedback("a.desktop", UiLocale::ZhCn, false);
     let (_, zh_ok_ext) = format_default_app_ok_feedback("a.desktop", UiLocale::ZhCn, true);
     assert_ne!(zh_ok_core, zh_ok_ext);
@@ -253,11 +253,15 @@ fn feedback_formatters_bound_payloads_and_preserve_locale_purity() {
     let (_, en_ok_core) = format_default_app_ok_feedback("a.desktop", UiLocale::EnUs, false);
     let (_, en_ok_ext) = format_default_app_ok_feedback("a.desktop", UiLocale::EnUs, true);
     assert_ne!(en_ok_core, en_ok_ext);
-
-    // Note: `sanitize.rs:58` currently reuses "Failed updating default app:" for EnUs extended.
     let (_, en_err_core) = format_default_app_err_feedback("boom", UiLocale::EnUs, false);
     let (_, en_err_ext) = format_default_app_err_feedback("boom", UiLocale::EnUs, true);
-    assert_eq!(en_err_core, en_err_ext);
+    assert_ne!(en_err_core, en_err_ext);
+    assert_eq!(en_err_core, "Failed updating default app: boom");
+    assert_eq!(en_err_ext, "Failed updating default association: boom");
+    assert_eq!(
+        validate_single_language_copy(DesignLocale::EnUs, &en_err_ext),
+        Ok(())
+    );
 }
 
 #[test]
@@ -280,6 +284,12 @@ fn extended_mime_role_copy_has_unique_symbolic_icons_and_valid_mimes() {
             assert_eq!(role.primary_mime(), role.mime_types()[0]);
             for mime in role.mime_types() {
                 assert!(mime.contains('/'), "invalid mime {mime}");
+                if loc == UiLocale::EnUs {
+                    assert!(
+                        sub.contains(mime),
+                        "EnUs caption for {role:?} missing mime {mime}: {sub:?}"
+                    );
+                }
             }
         }
     }
@@ -380,24 +390,63 @@ fn core_role_filtering_matches_all_roles_dedups_and_caps_at_12() {
 }
 
 #[test]
-fn core_role_current_id_rejects_missing_suffix_and_sanitizes_hostile_display() {
+fn current_id_uses_strict_desktop_entry_id_validation_in_both_builders() {
     let apps = vec![mock_app("alpha.desktop", "Alpha", &["WebBrowser"])];
+    let matched = vec!["alpha.desktop".to_string()];
+    let overlong = format!("{}.desktop", "a".repeat(250));
 
-    for bad_cur in ["", "plain-name", "alpha.desktop.bak", "alpha.DESKTOP"] {
-        let out = filter_apps_for_core_role(&apps, DefaultAppRole::Browser, Some(bad_cur), UiLocale::EnUs);
-        assert_eq!(out.len(), 1, "bad_cur={bad_cur:?}");
-        assert_eq!(out[0].0, "alpha.desktop");
+    let mut rejected = vec![
+        "",
+        "   ",
+        "plain-name",
+        "alpha.desktop.bak",
+        "alpha.DESKTOP",
+        ".desktop",
+        "-evil.desktop",
+        "../evil.desktop",
+        "sub/app.desktop",
+        "sub\\app.desktop",
+        "bad\0.desktop",
+        "bad\n\t\x07.desktop",
+        "bad\u{0085}.desktop",
+        "bad\u{009B}.desktop",
+        overlong.as_str(),
+    ];
+    let bidi_ids: Vec<String> = ALL_17_BIDI_CHARS
+        .iter()
+        .map(|ch| format!("bad{ch}.desktop"))
+        .collect();
+    rejected.extend(bidi_ids.iter().map(String::as_str));
+
+    for bad_cur in rejected {
+        let core =
+            filter_apps_for_core_role(&apps, DefaultAppRole::Browser, Some(bad_cur), UiLocale::EnUs);
+        assert_eq!(core.len(), 1, "core leaked bad_cur={bad_cur:?}");
+        assert_eq!(core[0].0, "alpha.desktop");
+
+        let ext = assemble_extended_candidate_labels(&apps, &matched, Some(bad_cur), UiLocale::EnUs);
+        assert_eq!(ext.len(), 1, "extended leaked bad_cur={bad_cur:?}");
+        assert_eq!(ext[0].0, "alpha.desktop");
     }
 
-    // Current `candidates.rs:101-106` only checks non-empty + `.desktop` suffix, so raw `.0`
-    // is preserved verbatim while display `.1` has control/Bidi chars stripped.
-    let hostile_cur = "bad\u{202E}\n\t\x07.desktop";
-    let out =
-        filter_apps_for_core_role(&apps, DefaultAppRole::Browser, Some(hostile_cur), UiLocale::EnUs);
-    assert_eq!(out.len(), 2);
-    assert_eq!(out[0].0, hostile_cur);
-    assert_eq!(out[0].1, "bad .desktop");
-    assert!(!contains_bidi_or_control(&out[0].1));
+    // Valid IDs with surrounding whitespace are trimmed cleanly into `.0`.
+    let core_trimmed = filter_apps_for_core_role(
+        &apps,
+        DefaultAppRole::Browser,
+        Some("  custom.app.desktop \t"),
+        UiLocale::EnUs,
+    );
+    assert_eq!(core_trimmed[0].0, "custom.app.desktop");
+    assert_eq!(core_trimmed[0].1, "custom.app.desktop");
+
+    let ext_trimmed = assemble_extended_candidate_labels(
+        &apps,
+        &matched,
+        Some("  custom.app.desktop \t"),
+        UiLocale::EnUs,
+    );
+    assert_eq!(ext_trimmed[0].0, "custom.app.desktop");
+    assert_eq!(ext_trimmed[0].1, "custom.app.desktop");
 }
 
 #[test]

@@ -46,8 +46,10 @@ fn sanitize_output_text(raw: &str, max_chars: usize) -> Option<String> {
     let mut count = 0_usize;
 
     for c in raw.chars() {
-        // Collapse whitespace (including NEL `U+0085`) BEFORE `is_control()` drops it.
-        if matches!(c, '\r' | '\n' | '\t' | '\u{0085}') || (!c.is_control() && c.is_whitespace()) {
+        // Collapse whitespace (including VT/FF/NEL `U+000B`/`U+000C`/`U+0085`) BEFORE `is_control()` drops it.
+        if matches!(c, '\r' | '\n' | '\t' | '\u{000B}' | '\u{000C}' | '\u{0085}')
+            || (!c.is_control() && c.is_whitespace())
+        {
             if has_content {
                 pending_space = true;
             }
@@ -480,9 +482,15 @@ mod tests {
         assert_eq!(desc.phys_size(i32::MAX, -50), (MAX_PHYS_DIM, 4));
         mgr.set_policy(
             StageRailOutputPolicy::Focused,
-            Some("\u{202E}\u{FEFF}\t\u{0085}".to_string()),
+            Some("\u{202E}\u{FEFF}\t\u{000B}\u{000C}\u{0085}".to_string()),
             Some("dp 1\u{2066}".to_string()),
         );
         assert_eq!(mgr.resolve_rail_target_outputs(), vec![1]);
+        mgr.update_name(1, "A\x0BB".to_string());
+        assert_eq!(mgr.get(1).unwrap().connector_name.as_deref(), Some("A B"));
+        mgr.update_name(1, "A\x0CB".to_string());
+        assert_eq!(mgr.get(1).unwrap().connector_name.as_deref(), Some("A B"));
+        mgr.update_description(1, "Panel\x0B\x0CPro\u{0085}2".to_string());
+        assert_eq!(mgr.get(1).unwrap().description.as_deref(), Some("Panel Pro 2"));
     }
 }

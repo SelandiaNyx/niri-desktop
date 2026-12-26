@@ -225,7 +225,7 @@ pub fn split_command_args(raw: &str) -> Result<Vec<String>, SystemOpsError> {
     if in_token {
         push_bounded_arg(&mut args, current)?;
     }
-    if args.is_empty() || args[0].is_empty() {
+    if args.is_empty() || args[0].trim().is_empty() {
         return Err(SystemOpsError::Validation(
             "command executable must not be empty".into(),
         ));

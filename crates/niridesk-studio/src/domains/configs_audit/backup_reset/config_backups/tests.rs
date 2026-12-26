@@ -188,6 +188,12 @@ fn backup_error_formatters_strip_bidi_controls_unicode_ws_and_cap_length() {
             let empty_msg = fmt_fn("", loc);
             let noise_msg = fmt_fn(&noise_only, loc);
             assert_eq!(empty_msg, noise_msg);
+            assert!(
+                !empty_msg.ends_with('：')
+                    && !empty_msg.ends_with(": ")
+                    && !empty_msg.ends_with(':'),
+                "trailing colon leaked on empty/invisible error: {empty_msg:?}"
+            );
             assert_no_control_or_bidi(&empty_msg);
             validate_single_language_copy(loc, &empty_msg).unwrap();
 

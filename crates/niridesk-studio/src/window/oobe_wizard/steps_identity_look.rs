@@ -344,14 +344,21 @@ pub(super) fn build_step_appearance(
 }
 
 pub(super) fn parse_hex_rgb(hex: &str) -> (f64, f64, f64) {
-    let clean = hex.trim().trim_start_matches('#');
-    // Guard `is_ascii()` before fixed byte-offset slicing (`0..2`, `2..4`, `4..6`) so
-    // 6-byte multi-byte UTF-8 inputs (e.g. `"中中"`, `"#3ébbb"`) never panic on char boundaries.
-    if clean.len() != 6 || !clean.is_ascii() {
-        return (0.22, 0.77, 0.73);
+    const FALLBACK: (f64, f64, f64) = (0.22, 0.77, 0.73);
+    let raw = hex.trim();
+    let clean = raw.strip_prefix('#').unwrap_or(raw);
+    // Guard ASCII hex digits before fixed byte-offset slicing (`0..2`, `2..4`, `4..6`) so
+    // multi-byte UTF-8, repeated `#`, whitespace, signs (`+`/`-`), and partial-invalid inputs
+    // fall back uniformly without panicking on char boundaries or partially parsing channels.
+    if clean.len() != 6 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return FALLBACK;
     }
-    let r = u8::from_str_radix(&clean[0..2], 16).unwrap_or(57);
-    let g = u8::from_str_radix(&clean[2..4], 16).unwrap_or(197);
-    let b = u8::from_str_radix(&clean[4..6], 16).unwrap_or(187);
+    let (Ok(r), Ok(g), Ok(b)) = (
+        u8::from_str_radix(&clean[0..2], 16),
+        u8::from_str_radix(&clean[2..4], 16),
+        u8::from_str_radix(&clean[4..6], 16),
+    ) else {
+        return FALLBACK;
+    };
     (f64::from(r) / 255.0, f64::from(g) / 255.0, f64::from(b) / 255.0)
 }

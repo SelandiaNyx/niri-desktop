@@ -219,7 +219,16 @@ fn run_overlay_ui(
     attach_overlay_controllers(&win, &state, &capture_theme, &main_loop, &ui);
 
     win.set_child(Some(&root_overlay));
-    win.present();
+    win.set_visible(true);
+    // Layer-shell `KeyboardMode::Exclusive` + `wl_surface.commit` grants focus directly;
+    // `win.present()` must never be called on a layer-shell surface because it triggers GTK4's
+    // synchronous `xdg_activation_v1` `wl_display_dispatch_queue()` roundtrip (`serial=0`),
+    // which can deadlock waiting on `xdg_activation_token_v1.done` (GTK 4.24.2 + Niri 26.04).
+    // Note: temporary `state.borrow()` ends before `win.present()`, `canvas.grab_focus()`, and `main_loop.run()`.
+    if state.borrow().is_standalone_edit || !gtk4_layer_shell::is_supported() {
+        win.present();
+    }
+    win.queue_draw();
     canvas.grab_focus();
     main_loop.run();
 

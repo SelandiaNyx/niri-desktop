@@ -9,7 +9,7 @@
 //!   outputs (`DP-*`, `HDMI-*`, `eDP-*`) or malformed/oversized responses.
 
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
@@ -66,9 +66,30 @@ pub(super) fn verify_nested_niri_outputs_json(line: &str) -> bool {
         })
 }
 
+fn is_unreachable_io_error(err: &io::Error) -> bool {
+    // Only `ConnectionRefused` / `NotFound` unambiguously mean no listening endpoint exists.
+    // `ConnectionReset`, `BrokenPipe`, `TimedOut`, `WouldBlock`, and EOF stay fail-closed
+    // (`HasPhysicalOrInvalid`) so a live physical compositor dropping or resetting our probe
+    // cannot be skipped in favor of a later nested socket candidate.
+    matches!(
+        err.kind(),
+        io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+    )
+}
+
 pub(super) fn probe_niri_outputs_on_socket(niri_sock: &Path) -> SocketProbeResult {
-    let Ok(stream) = StdUnixStream::connect(niri_sock) else {
-        return SocketProbeResult::Unreachable;
+    let stream = match StdUnixStream::connect(niri_sock) {
+        Ok(stream) => stream,
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) =>
+        {
+            // A live listener with a saturated backlog or timed-out handshake must fail closed.
+            return SocketProbeResult::HasPhysicalOrInvalid;
+        }
+        Err(_) => return SocketProbeResult::Unreachable,
     };
     if stream
         .set_read_timeout(Some(Duration::from_millis(120)))
@@ -80,14 +101,28 @@ pub(super) fn probe_niri_outputs_on_socket(niri_sock: &Path) -> SocketProbeResul
         return SocketProbeResult::HasPhysicalOrInvalid;
     }
     let mut stream = stream;
-    if stream.write_all(b"\"Outputs\"\n").is_err() || stream.flush().is_err() {
-        return SocketProbeResult::HasPhysicalOrInvalid;
+    if let Err(err) = stream
+        .write_all(b"\"Outputs\"\n")
+        .and_then(|()| stream.flush())
+    {
+        return if is_unreachable_io_error(&err) {
+            SocketProbeResult::Unreachable
+        } else {
+            SocketProbeResult::HasPhysicalOrInvalid
+        };
     }
 
     let mut reader = BufReader::new(stream).take(MAX_NIRI_OUTPUTS_RESPONSE_BYTES + 1);
     let mut line = String::new();
-    let Ok(read_len) = reader.read_line(&mut line) else {
-        return SocketProbeResult::HasPhysicalOrInvalid;
+    let read_len = match reader.read_line(&mut line) {
+        Ok(len) => len,
+        Err(err) => {
+            return if is_unreachable_io_error(&err) {
+                SocketProbeResult::Unreachable
+            } else {
+                SocketProbeResult::HasPhysicalOrInvalid
+            };
+        }
     };
     if read_len == 0 || line.len() as u64 > MAX_NIRI_OUTPUTS_RESPONSE_BYTES {
         return SocketProbeResult::HasPhysicalOrInvalid;

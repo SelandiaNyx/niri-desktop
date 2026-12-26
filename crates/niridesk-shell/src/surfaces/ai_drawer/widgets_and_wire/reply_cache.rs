@@ -21,7 +21,7 @@ pub(in super::super) fn record_reply_duration(
     message_id: i64,
     elapsed_ms: u64,
 ) {
-    if map.len() >= MAX_REPLY_DURATIONS_CACHE
+    while map.len() >= MAX_REPLY_DURATIONS_CACHE
         && !map.contains_key(&message_id)
         && let Some(&oldest_id) = map.keys().min()
     {

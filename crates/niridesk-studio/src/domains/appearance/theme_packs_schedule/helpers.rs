@@ -15,7 +15,7 @@ use niridesk_design::{
 use niridesk_ipc::UiLocale;
 
 use crate::domains::DomainCoordinator;
-use crate::domains::sanitize::is_bidi_or_invisible_format;
+use crate::domains::sanitize::sanitize_single_line;
 use crate::runtime::ActiveThemeConfig;
 
 pub(super) fn clamp_finite(val: f64, lo: f64, hi: f64, fallback: f64) -> f64 {
@@ -56,55 +56,30 @@ pub(super) fn compute_fixed_clock_minutes(
     (dh * 60 + dm, nh * 60 + nm)
 }
 
-const MAX_TOAST_CHARS: usize = 240;
-
-fn sanitize_single_line(raw: &str, max_chars: Option<usize>) -> String {
-    if max_chars == Some(0) {
-        return String::new();
+/// Returns `Ok((day_min, night_min))` when day and night switch minutes differ, or
+/// `Err((prev_day, prev_night))` on collision so spin buttons revert to the stored schedule.
+pub(super) fn resolve_fixed_clock_update(
+    prev_day: u16,
+    prev_night: u16,
+    day_h: f64,
+    day_m: f64,
+    night_h: f64,
+    night_m: f64,
+) -> Result<(u16, u16), (u16, u16)> {
+    let (ds, ns) = compute_fixed_clock_minutes(day_h, day_m, night_h, night_m);
+    if ds != ns {
+        Ok((ds, ns))
+    } else {
+        Err((prev_day, prev_night))
     }
-    let cap = max_chars.map_or(raw.len(), |m| raw.len().min(m.saturating_mul(4)));
-    let mut out = String::with_capacity(cap);
-    let mut out_len = 0_usize;
-    let mut pending_space = false;
-    let mut truncated = false;
-    for ch in raw.chars() {
-        // Collapse CR/LF/TAB and Unicode whitespace before `is_control()` so words never fuse.
-        if ch.is_whitespace() {
-            if out_len > 0 {
-                pending_space = true;
-            }
-            continue;
-        }
-        if ch.is_control() || is_bidi_or_invisible_format(ch) {
-            continue;
-        }
-        let need = usize::from(pending_space) + 1;
-        if max_chars.is_some_and(|m| out_len.saturating_add(need) > m) {
-            truncated = true;
-            break;
-        }
-        if pending_space {
-            out.push(' ');
-            out_len += 1;
-            pending_space = false;
-        }
-        out.push(ch);
-        out_len += 1;
-    }
-    if let (true, Some(max_c)) = (truncated, max_chars) {
-        while out_len >= max_c && out.pop().is_some() {
-            out_len -= 1;
-        }
-        while out.ends_with(' ') {
-            out.pop();
-        }
-        out.push('…');
-    }
-    out
 }
 
+const MAX_TOAST_CHARS: usize = 240;
+
 pub(super) fn sanitize_pack_display_name(raw: &str) -> String {
-    sanitize_single_line(raw, None)
+    // Reuses `niridesk_sys::text_sanitize::sanitize_single_line` verbatim (`usize::MAX` disables
+    // truncation since `raw.len() <= usize::MAX`).
+    sanitize_single_line(raw, usize::MAX)
 }
 
 pub(super) fn pack_from_active_cfg(cfg: &ActiveThemeConfig) -> ThemePack {
@@ -211,7 +186,7 @@ pub(super) fn format_schedule_preview(schedule: &DayNightSchedule, loc: UiLocale
 }
 
 pub(super) fn toast_msg(coord: &DomainCoordinator, msg: String, timeout: u32) {
-    let clean = sanitize_single_line(&msg, Some(MAX_TOAST_CHARS));
+    let clean = sanitize_single_line(&msg, MAX_TOAST_CHARS);
     let toast = libadwaita::Toast::builder()
         .title(&clean)
         .use_markup(false)

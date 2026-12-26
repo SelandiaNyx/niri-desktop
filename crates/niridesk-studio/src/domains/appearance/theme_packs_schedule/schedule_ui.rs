@@ -17,9 +17,10 @@ use niridesk_ipc::UiLocale;
 
 use super::super::AppearanceSyncHooks;
 use super::helpers::{
-    clamp_finite, compute_fixed_clock_minutes, format_schedule_preview, toast_msg,
+    clamp_finite, compute_fixed_clock_minutes, format_schedule_preview,
+    resolve_fixed_clock_update, toast_msg,
 };
-use crate::domains::sanitize::is_bidi_or_invisible_format;
+use crate::domains::sanitize::sanitize_error_text;
 use crate::domains::{
     DomainCoordinator, build_list, build_list_row, build_segmented, make_pill_button,
 };
@@ -35,43 +36,18 @@ enum SchedMode {
 /// Maximum normalized diagnostic error characters displayed in schedule save toasts.
 const MAX_ERROR_TOAST_CHARS: usize = 240;
 
-/// Whitespace-first Bidi/control sanitization for diagnostic error text passed to `toast_msg`.
-fn sanitize_error_text(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len().min(MAX_ERROR_TOAST_CHARS.saturating_mul(4)));
-    let mut out_len = 0_usize;
-    let mut pending_space = false;
-    let mut truncated = false;
-    for ch in raw.chars() {
-        if ch.is_whitespace() {
-            pending_space = !out.is_empty();
-            continue;
-        }
-        if ch.is_control() || is_bidi_or_invisible_format(ch) {
-            continue;
-        }
-        let need = usize::from(pending_space && ch != '…') + 1;
-        if out_len.saturating_add(need) > MAX_ERROR_TOAST_CHARS {
-            truncated = true;
-            break;
-        }
-        if pending_space && ch != '…' {
-            out.push(' ');
-            out_len += 1;
-        }
-        pending_space = false;
-        out.push(ch);
-        out_len += 1;
-    }
-    if truncated {
-        while out_len >= MAX_ERROR_TOAST_CHARS && out.pop().is_some() {
-            out_len -= 1;
-        }
-        while out.ends_with(' ') {
-            out.pop();
-        }
-        out.push('…');
-    }
-    out
+fn apply_fixed_clock_spins(
+    dh: &gtk4::SpinButton,
+    dm: &gtk4::SpinButton,
+    nh: &gtk4::SpinButton,
+    nm: &gtk4::SpinButton,
+    day_start_min: u16,
+    night_start_min: u16,
+) {
+    dh.set_value(f64::from((day_start_min / 60).min(23)));
+    dm.set_value(f64::from((day_start_min % 60).min(59)));
+    nh.set_value(f64::from((night_start_min / 60).min(23)));
+    nm.set_value(f64::from((night_start_min % 60).min(59)));
 }
 
 pub(super) fn build_schedule_section(
@@ -191,7 +167,7 @@ pub(super) fn build_schedule_section(
                     },
                     move |res| {
                         if let Err(err) = res {
-                            let clean_err = sanitize_error_text(&err);
+                            let clean_err = sanitize_error_text(&err, MAX_ERROR_TOAST_CHARS);
                             toast_msg(
                                 &coord_err,
                                 format!(
@@ -306,22 +282,50 @@ pub(super) fn build_schedule_section(
         let nh = night_h_spin.downgrade();
         let nm = night_m_spin.downgrade();
         let sched_ref = Rc::clone(&current_sched);
+        let coord_err = coord.clone();
         Rc::new(move || {
-            if guard.get() || !matches!(*sched_ref.borrow(), DayNightSchedule::FixedClock { .. }) {
+            if guard.get() {
                 return;
             }
+            let DayNightSchedule::FixedClock {
+                day_start_min: prev_day,
+                night_start_min: prev_night,
+            } = *sched_ref.borrow()
+            else {
+                return;
+            };
             let (Some(dh), Some(dm), Some(nh), Some(nm)) =
                 (dh.upgrade(), dm.upgrade(), nh.upgrade(), nm.upgrade())
             else {
                 return;
             };
-            let (ds, ns) =
-                compute_fixed_clock_minutes(dh.value(), dm.value(), nh.value(), nm.value());
-            if ds != ns {
-                c(DayNightSchedule::FixedClock {
+            match resolve_fixed_clock_update(
+                prev_day,
+                prev_night,
+                dh.value(),
+                dm.value(),
+                nh.value(),
+                nm.value(),
+            ) {
+                Ok((ds, ns)) => c(DayNightSchedule::FixedClock {
                     day_start_min: ds,
                     night_start_min: ns,
-                });
+                }),
+                Err((restore_day, restore_night)) => {
+                    guard.set(true);
+                    apply_fixed_clock_spins(&dh, &dm, &nh, &nm, restore_day, restore_night);
+                    guard.set(false);
+                    toast_msg(
+                        &coord_err,
+                        tr(
+                            loc,
+                            "浅色与深色开始时间不能相同，已恢复原设置",
+                            "Day and night start times must differ; reverted to previous time",
+                        )
+                        .to_string(),
+                        3,
+                    );
+                }
             }
         })
     };
@@ -434,17 +438,10 @@ pub(super) fn build_schedule_section(
                         day_start_min,
                         night_start_min,
                     } => {
-                        if let Some(dh) = dh_w.upgrade() {
-                            dh.set_value(f64::from((day_start_min / 60).min(23)));
-                        }
-                        if let Some(dm) = dm_w.upgrade() {
-                            dm.set_value(f64::from((day_start_min % 60).min(59)));
-                        }
-                        if let Some(nh) = nh_w.upgrade() {
-                            nh.set_value(f64::from((night_start_min / 60).min(23)));
-                        }
-                        if let Some(nm) = nm_w.upgrade() {
-                            nm.set_value(f64::from((night_start_min % 60).min(59)));
+                        if let (Some(dh), Some(dm), Some(nh), Some(nm)) =
+                            (dh_w.upgrade(), dm_w.upgrade(), nh_w.upgrade(), nm_w.upgrade())
+                        {
+                            apply_fixed_clock_spins(&dh, &dm, &nh, &nm, day_start_min, night_start_min);
                         }
                     }
                     DayNightSchedule::SolarLatitude { latitude_deg } => {

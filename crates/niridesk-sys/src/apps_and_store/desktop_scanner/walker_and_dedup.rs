@@ -53,7 +53,6 @@ fn normalize_exec_bin(cmd: &str, search_path: Option<&str>) -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ExactExecDupKey {
     name_en: String,
-    name_zh: Option<String>,
     exec_norm: Vec<String>,
     terminal: bool,
     working_dir: Option<PathBuf>,
@@ -108,11 +107,6 @@ fn exact_exec_dup_key(entry: &DesktopAppEntry, search_path: Option<&str>) -> Exa
     }
     ExactExecDupKey {
         name_en: entry.name_en.trim().to_ascii_lowercase(),
-        name_zh: entry
-            .name_zh
-            .as_deref()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty()),
         exec_norm,
         terminal: entry.terminal,
         working_dir: entry.working_dir.clone(),

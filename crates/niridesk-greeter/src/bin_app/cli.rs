@@ -2,7 +2,11 @@
 //!
 //! # Safety & Invariants
 //! - Rejects embedded NUL bytes on all option values.
-//! - Rejects path separators, whitespace, and control chars in `--user`, and control chars in `--prompt`.
+//! - Rejects path separators (`/` and `\`), `.`/`..`, `:`, whitespace, control chars, and the
+//!   canonical 17 Unicode Bidi/invisible format chars in `--user`.
+//! - Rejects control chars and the canonical 17 Unicode Bidi/invisible format chars in `--prompt`.
+//! - Requires strict unsigned ASCII digits (`--battery`, `--width`, `--height`) or unsigned
+//!   decimal syntax (`--scale`) so leading `+` signs are rejected.
 //! - Caps resolved offscreen preview dimensions at `MAX_PREVIEW_PIXELS = 64 MP` to prevent OOM.
 
 use std::env;
@@ -10,6 +14,7 @@ use std::path::PathBuf;
 
 use niridesk_design::{ColorMode, CornerProfile};
 use niridesk_ipc::UiLocale;
+use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
 
 pub(super) const MAX_PREVIEW_PIXELS: u64 = 64 * 1024 * 1024;
 
@@ -35,6 +40,32 @@ pub(super) struct CliOptions {
     pub(super) caps_lock: bool,
     pub(super) demo_battery: Option<u8>,
     pub(super) demo_battery_charging: bool,
+}
+
+fn is_valid_cli_username(user: &str) -> bool {
+    !matches!(user, "." | "..")
+        && !user.chars().any(|c| {
+            matches!(c, '/' | '\\' | ':')
+                || c.is_control()
+                || c.is_whitespace()
+                || is_bidi_or_invisible_format(c)
+        })
+}
+
+fn is_ascii_digits(raw: &str) -> bool {
+    !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_unsigned_decimal(raw: &str) -> bool {
+    let mut parts = raw.split('.');
+    let Some(int_part) = parts.next() else {
+        return false;
+    };
+    let frac_part = parts.next();
+    if parts.next().is_some() {
+        return false;
+    }
+    is_ascii_digits(int_part) && frac_part.is_none_or(is_ascii_digits)
 }
 
 fn take_opt_value<I: Iterator<Item = String>>(
@@ -74,6 +105,9 @@ where
             "--battery-charging" => opts.demo_battery_charging = true,
             "--battery" => {
                 let raw = take_opt_value(&mut args, "--battery", "<0..=100>")?;
+                if !is_ascii_digits(&raw) {
+                    return Err(format!("invalid --battery '{raw}' (expected 0..=100)"));
+                }
                 let pct = raw
                     .parse::<u8>()
                     .map_err(|_| format!("invalid --battery '{raw}' (expected 0..=100)"))?;
@@ -86,10 +120,11 @@ where
             "--light" => opts.mode = Some(ColorMode::Light),
             "--user" => {
                 let user = take_opt_value(&mut args, "--user", "a Unix username")?;
-                if user.contains('/') || user.chars().any(|c| c.is_control() || c.is_whitespace()) {
-                    return Err(format!(
-                        "invalid --user '{user}' (must not contain '/', whitespace, or control characters)"
-                    ));
+                if !is_valid_cli_username(&user) {
+                    return Err(
+                        "invalid --user (must not be '.' or '..', nor contain '/', '\\', ':', whitespace, control, or Bidi/invisible characters)"
+                            .to_string(),
+                    );
                 }
                 opts.user = Some(user);
             }
@@ -110,6 +145,9 @@ where
             }
             "--width" => {
                 let raw = take_opt_value(&mut args, "--width", "an integer pixel width")?;
+                if !is_ascii_digits(&raw) {
+                    return Err(format!("invalid --width '{raw}'"));
+                }
                 let w = raw
                     .parse::<i32>()
                     .map_err(|_| format!("invalid --width '{raw}'"))?;
@@ -120,6 +158,9 @@ where
             }
             "--height" => {
                 let raw = take_opt_value(&mut args, "--height", "an integer pixel height")?;
+                if !is_ascii_digits(&raw) {
+                    return Err(format!("invalid --height '{raw}'"));
+                }
                 let h = raw
                     .parse::<i32>()
                     .map_err(|_| format!("invalid --height '{raw}'"))?;
@@ -130,6 +171,9 @@ where
             }
             "--scale" => {
                 let raw = take_opt_value(&mut args, "--scale", "a float scale factor")?;
+                if !is_unsigned_decimal(&raw) {
+                    return Err(format!("invalid --scale '{raw}'"));
+                }
                 let s = raw
                     .parse::<f64>()
                     .map_err(|_| format!("invalid --scale '{raw}'"))?;
@@ -162,8 +206,14 @@ where
             }
             "--prompt" => {
                 let prompt = take_opt_value(&mut args, "--prompt", "a PAM banner string")?;
-                if prompt.chars().any(char::is_control) {
-                    return Err("--prompt must not contain control characters".to_string());
+                if prompt
+                    .chars()
+                    .any(|c| c.is_control() || is_bidi_or_invisible_format(c))
+                {
+                    return Err(
+                        "--prompt must not contain control or Bidi/invisible characters"
+                            .to_string(),
+                    );
                 }
                 opts.demo_prompt = Some(prompt);
             }

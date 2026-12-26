@@ -55,7 +55,7 @@ pub(super) fn format_default_app_err_feedback(
         (UiLocale::ZhCn, false) => format!("更新默认应用失败：{safe_err}"),
         (UiLocale::EnUs, false) => format!("Failed updating default app: {safe_err}"),
         (UiLocale::ZhCn, true) => format!("更新默认关联失败：{safe_err}"),
-        (UiLocale::EnUs, true) => format!("Failed updating default app: {safe_err}"),
+        (UiLocale::EnUs, true) => format!("Failed updating default association: {safe_err}"),
     };
     (safe_err, toast)
 }

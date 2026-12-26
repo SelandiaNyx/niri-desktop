@@ -81,12 +81,19 @@ fn find_binds_block_open(section: &str) -> Option<usize> {
             continue;
         }
         if let Some(after) = rest.strip_prefix("binds") {
-            let next_ok = after
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_whitespace() || c == '{');
+            let mut scan = i + "binds".len();
+            // Reuse the bounded, non-recursive comment skipper so inline `binds/* ... */{`
+            // (including nested block comments) and `binds// ...\n{` are accepted.
+            let comment_end = skip_kdl_comment_at(section, scan);
+            let next_ok = comment_end.is_some()
+                || after
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_whitespace() || c == '{');
             if next_ok {
-                let mut scan = i + "binds".len();
+                if let Some(next_s) = comment_end {
+                    scan = next_s;
+                }
                 while scan < section.len() {
                     if let Some(next_s) = skip_kdl_comment_at(section, scan) {
                         scan = next_s;
@@ -157,8 +164,10 @@ fn parse_entry_header_props(props: &str) -> (bool, String) {
             .find(|c: char| c.is_whitespace() || matches!(c, '"' | '#' | '/'))
             .unwrap_or(rest.len());
         let token = &rest[..tok_end];
-        if token == "allow-when-locked=true" {
-            allow_when_locked = true;
+        match token {
+            "allow-when-locked=true" => allow_when_locked = true,
+            "allow-when-locked=false" => allow_when_locked = false,
+            _ => {}
         }
         i += tok_end.max(ch.len_utf8());
     }

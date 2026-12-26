@@ -68,36 +68,50 @@ pub(super) fn format_backup_meta(created_at_ms: u64, byte_len: u64) -> String {
     }
 }
 
-pub(super) fn format_backup_load_error(err_msg: &str, loc: UiLocale) -> String {
-    let safe = sanitize_snapshot_display(err_msg, MAX_SNAPSHOT_ERROR_CHARS);
-    match loc {
-        UiLocale::ZhCn => format!("读取本地配置备份目录失败：{safe}"),
-        UiLocale::EnUs => format!("Failed loading config backup archive: {safe}"),
+fn format_backup_error(loc: UiLocale, zh_prefix: &str, en_prefix: &str, err: &str) -> String {
+    let safe = sanitize_snapshot_display(err, MAX_SNAPSHOT_ERROR_CHARS);
+    match (safe.is_empty(), loc) {
+        (true, UiLocale::ZhCn) => zh_prefix.to_string(),
+        (true, UiLocale::EnUs) => en_prefix.to_string(),
+        (false, UiLocale::ZhCn) => format!("{zh_prefix}：{safe}"),
+        (false, UiLocale::EnUs) => format!("{en_prefix}: {safe}"),
     }
+}
+
+pub(super) fn format_backup_load_error(err_msg: &str, loc: UiLocale) -> String {
+    format_backup_error(
+        loc,
+        "读取本地配置备份目录失败",
+        "Failed loading config backup archive",
+        err_msg,
+    )
 }
 
 pub(super) fn format_backup_refresh_error(err: &str, loc: UiLocale) -> String {
-    let safe = sanitize_snapshot_display(err, MAX_SNAPSHOT_ERROR_CHARS);
-    match loc {
-        UiLocale::ZhCn => format!("刷新本地配置备份失败：{safe}"),
-        UiLocale::EnUs => format!("Failed refreshing backup archive: {safe}"),
-    }
+    format_backup_error(
+        loc,
+        "刷新本地配置备份失败",
+        "Failed refreshing backup archive",
+        err,
+    )
 }
 
 pub(super) fn format_backup_preview_error(err: &str, loc: UiLocale) -> String {
-    let safe = sanitize_snapshot_display(err, MAX_SNAPSHOT_ERROR_CHARS);
-    match loc {
-        UiLocale::ZhCn => format!("无法读取该备份文件内容：{safe}"),
-        UiLocale::EnUs => format!("Unable to preview backup file: {safe}"),
-    }
+    format_backup_error(
+        loc,
+        "无法读取该备份文件内容",
+        "Unable to preview backup file",
+        err,
+    )
 }
 
 pub(super) fn format_backup_delete_error(err: &str, loc: UiLocale) -> String {
-    let safe = sanitize_snapshot_display(err, MAX_SNAPSHOT_ERROR_CHARS);
-    match loc {
-        UiLocale::ZhCn => format!("删除配置备份失败：{safe}"),
-        UiLocale::EnUs => format!("Failed deleting config backup: {safe}"),
-    }
+    format_backup_error(
+        loc,
+        "删除配置备份失败",
+        "Failed deleting config backup",
+        err,
+    )
 }
 
 pub(super) fn format_backup_delete_confirm_body(

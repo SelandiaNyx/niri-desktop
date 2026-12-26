@@ -81,13 +81,18 @@ pub fn kelvin_to_srgb_multipliers(kelvin: u32) -> (f64, f64, f64) {
         (0.543_206_789_11 * x.ln() - 1.196_254_089_14).clamp(0.0, 1.0)
     };
 
-    // Normalize seamlessly so 6500K sits strictly at (1.0, 1.0, 1.0) and cool temperatures
-    // >6500K blend continuously without a step discontinuity at 6501K.
+    // Normalize seamlessly so 6500K..=6600K sits strictly at (1.0, 1.0, 1.0) and cool temperatures
+    // >6600K descend continuously from 1.0 without a step discontinuity at the 6600K/6601K seam.
     let ref_t = 65.0_f64;
     let ref_g = (0.390_081_578_769 * ref_t.ln() - 0.631_841_443_788).clamp(0.001, 1.0);
+    let cool_ref_g = (1.129_890_860_895 * 6.0_f64.powf(-0.075_514_849_2)).clamp(0.001, 1.0);
     let ref_b = (0.543_206_789_11 * (ref_t - 10.0).ln() - 1.196_254_089_14).clamp(0.001, 1.0);
 
-    let g_norm = (green / ref_g).clamp(0.0, 1.0);
+    let g_norm = if temp <= 66.0 {
+        (green / ref_g).clamp(0.0, 1.0)
+    } else {
+        (green / cool_ref_g).clamp(0.0, 1.0)
+    };
     let b_norm = if clamped <= 6500.0 {
         (blue / ref_b).clamp(0.0, 1.0)
     } else {

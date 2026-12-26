@@ -13,7 +13,8 @@ use std::path::PathBuf;
 use niridesk_design::validate_single_language_copy;
 use niridesk_ipc::UiLocale;
 use niridesk_rgb::{
-    AccessStatus, DevicePermissions, HidrawDeviceInfo, KnownDriver, PollingRate, RAZER_MAX_DPI,
+    AccessStatus, BatteryStatus, DevicePermissions, DpiPair, DpiStages, HidrawDeviceInfo,
+    KnownDriver, LowBatteryThreshold, MouseStatus, PollingRate, RAZER_MAX_DPI,
     RAZER_MAX_IDLE_SECS, RAZER_MIN_DPI, RAZER_MIN_IDLE_SECS,
 };
 
@@ -21,6 +22,7 @@ use super::super::rgb_helpers::{
     RAZER_DPI_PRESETS, format_idle_sleep_label, format_razer_status_badge,
     razer_udev_permission_hint,
 };
+use super::actions::format_razer_read_status_feedback;
 use super::copy_and_math::{
     DEFAULT_RAZER_DPI, DEFAULT_RAZER_IDLE_SECS, DEFAULT_RAZER_POLLING, IDLE_SLEEP_STEP_SECS,
     clamp_dpi_f64, clamp_dpi_i32, clamp_dpi_u16, clamp_idle_sleep_u16,
@@ -440,11 +442,16 @@ fn razer_tooltips_full_matrix_and_feedback_boundary_values() {
                 Ok(())
             );
 
-            // Note: `copy_and_math.rs:94-96` currently falls through to the udev permission hint
-            // even for `None` and `Some(AccessStatus::MissingNode)` when `read_only_mode == false`.
-            if !ro && matches!(acc, None | Some(AccessStatus::MissingNode)) {
+            // When writable mode is off and no node is detected/probed, tooltips must NOT claim
+            // a udev permission error (matching `needs_udev_hint(acc) == false`).
+            if !ro && needs_udev_hint(acc) {
                 assert_eq!(zh_r, razer_udev_permission_hint(UiLocale::ZhCn));
                 assert_eq!(en_r, razer_udev_permission_hint(UiLocale::EnUs));
+            } else if !ro && matches!(acc, None | Some(AccessStatus::MissingNode)) {
+                assert_ne!(zh_r, razer_udev_permission_hint(UiLocale::ZhCn));
+                assert_ne!(en_r, razer_udev_permission_hint(UiLocale::EnUs));
+                assert_eq!(zh_r, "未检测到 Razer 鼠标控制接口");
+                assert_eq!(en_r, "Razer mouse control interface not detected");
             }
         }
     }
@@ -476,6 +483,49 @@ fn razer_tooltips_full_matrix_and_feedback_boundary_values() {
                     assert_eq!(validate_single_language_copy(design_locale(loc), msg), Ok(()));
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn razer_read_status_feedback_clamps_out_of_range_dpi_like_ui_projection() {
+    for (raw_dpi, expected_dpi) in [
+        (0_u16, RAZER_MIN_DPI),
+        (50_u16, RAZER_MIN_DPI),
+        (RAZER_MIN_DPI, RAZER_MIN_DPI),
+        (DEFAULT_RAZER_DPI, DEFAULT_RAZER_DPI),
+        (RAZER_MAX_DPI, RAZER_MAX_DPI),
+        (RAZER_MAX_DPI + 1, RAZER_MAX_DPI),
+        (u16::MAX, RAZER_MAX_DPI),
+    ] {
+        let status = MouseStatus {
+            device_path: PathBuf::from("/dev/hidraw0"),
+            model: "Razer DeathAdder V3 HyperSpeed".to_string(),
+            battery: BatteryStatus {
+                raw_level: 204,
+                percent: 80,
+                charging: false,
+            },
+            dpi: DpiPair {
+                x: raw_dpi,
+                y: raw_dpi,
+            },
+            dpi_stages: DpiStages {
+                active_stage: 1,
+                stages: vec![DpiPair {
+                    x: raw_dpi,
+                    y: raw_dpi,
+                }],
+            },
+            polling_rate_hz: PollingRate::Hz1000.as_hz(),
+            idle_sleep_seconds: DEFAULT_RAZER_IDLE_SECS,
+            low_battery_threshold: LowBatteryThreshold::from_raw(0x14),
+        };
+        for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+            let msg = format_razer_read_status_feedback(&status, loc);
+            let expected = format_razer_read_success_copy(expected_dpi, 1000, 80, loc);
+            assert_eq!(msg, expected, "raw_dpi={raw_dpi} loc={loc:?}");
+            assert_eq!(validate_single_language_copy(design_locale(loc), &msg), Ok(()));
         }
     }
 }

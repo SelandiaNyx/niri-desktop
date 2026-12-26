@@ -13,6 +13,7 @@ use super::formatters::{
     MAX_TIMER_ERROR_CHARS, MAX_TIMER_UNIT_CHARS, format_timer_count_badge,
     format_timer_duration_localized, format_timer_schedule_lines, sanitize_timer_text,
 };
+use super::rows::has_target_unit;
 use crate::domains::sanitize::is_bidi_or_invisible_format;
 
 type DurationCase = (u64, &'static str, &'static str);
@@ -342,8 +343,8 @@ fn format_timer_schedule_lines_handles_unix_timestamps_deterministically() {
     assert_clean_single_line_copy(UiLocale::EnUs, &next_en);
     assert_clean_single_line_copy(UiLocale::EnUs, &last_en);
 
-    // Timestamp without `rel_usec` omits parenthetical suffix; current match logic also drops
-    // `left_text` / `passed_text` whenever `unix_usec.is_some()`.
+    // Timestamp without `rel_usec` preserves sanitized `left_text` / `passed_text` even when
+    // `unix_usec.is_some()`.
     let no_rel = SystemdTimerInfo {
         left_usec: None,
         passed_usec: None,
@@ -352,15 +353,47 @@ fn format_timer_schedule_lines_handles_unix_timestamps_deterministically() {
         ..timer
     };
     let (nr_next_en, nr_last_en) = format_timer_schedule_lines(&no_rel, UiLocale::EnUs);
-    let nr_next_dt = nr_next_en.strip_prefix("Next: ").expect("EnUs next");
-    let nr_last_dt = nr_last_en.strip_prefix("Last: ").expect("EnUs last");
+    let nr_next_dt = nr_next_en
+        .strip_prefix("Next: ")
+        .and_then(|s| s.strip_suffix(" (in 5m)"))
+        .expect("EnUs next with raw_rel");
+    let nr_last_dt = nr_last_en
+        .strip_prefix("Last: ")
+        .and_then(|s| s.strip_suffix(" (2h ago)"))
+        .expect("EnUs last with raw_rel");
     assert!(is_formatted_local_datetime(nr_next_dt));
     assert!(is_formatted_local_datetime(nr_last_dt));
-    assert!(!nr_next_en.contains("in 5m"));
-    assert!(!nr_last_en.contains("2h ago"));
 
-    // Huge `unix_usec` out of GLib DateTime range falls back to `next_text` without panicking,
-    // and currently drops `left_text` because `unix_usec.is_some()` is `true`.
+    let (nr_next_zh, nr_last_zh) = format_timer_schedule_lines(&no_rel, UiLocale::ZhCn);
+    let nr_next_zh_dt = nr_next_zh
+        .strip_prefix("下次运行：")
+        .and_then(|s| s.strip_suffix("（in 5m）"))
+        .expect("ZhCn next with raw_rel");
+    let nr_last_zh_dt = nr_last_zh
+        .strip_prefix("上次触发：")
+        .and_then(|s| s.strip_suffix("（2h ago）"))
+        .expect("ZhCn last with raw_rel");
+    assert!(is_formatted_local_datetime(nr_next_zh_dt));
+    assert!(is_formatted_local_datetime(nr_last_zh_dt));
+
+    // Timestamp with neither `rel_usec` nor visible `raw_rel` omits parenthetical suffix.
+    let no_rel_at_all = SystemdTimerInfo {
+        left_usec: None,
+        passed_usec: None,
+        left_text: Some("  \u{202E}\x07\n  ".into()),
+        passed_text: None,
+        ..no_rel
+    };
+    let (nra_next_en, nra_last_en) = format_timer_schedule_lines(&no_rel_at_all, UiLocale::EnUs);
+    assert!(is_formatted_local_datetime(
+        nra_next_en.strip_prefix("Next: ").expect("EnUs next")
+    ));
+    assert!(is_formatted_local_datetime(
+        nra_last_en.strip_prefix("Last: ").expect("EnUs last")
+    ));
+
+    // Huge `unix_usec` out of GLib DateTime range falls back to `next_text` without panicking
+    // and preserves sanitized `left_text`.
     let overflow_ts = SystemdTimerInfo {
         next_unix_usec: Some(u64::MAX),
         left_usec: None,
@@ -371,10 +404,27 @@ fn format_timer_schedule_lines_handles_unix_timestamps_deterministically() {
         ..make_timer(TimerScope::User)
     };
     let (ov_next_en, ov_last_en) = format_timer_schedule_lines(&overflow_ts, UiLocale::EnUs);
-    assert_eq!(ov_next_en, "Next: Mon 2026-12-28 00:00:00");
+    assert_eq!(ov_next_en, "Next: Mon 2026-12-28 00:00:00 (3 days left)");
     assert_no_control_or_bidi(&ov_next_en);
     assert_no_control_or_bidi(&ov_last_en);
     assert!(ov_last_en.starts_with("Last: "));
+}
+
+#[test]
+fn has_target_unit_rejects_empty_whitespace_and_invisible_only() {
+    let all_17: String = ALL_17_BIDI_CHARS.iter().collect();
+    for blank in [
+        "",
+        "   ",
+        "\t\r\n\u{000B}\u{000C}\u{0085}\u{00A0}\u{3000}",
+        "\0\x07\x1b\x7f",
+        all_17.as_str(),
+        " \u{202E}\u{200B}\x07\n ",
+    ] {
+        assert!(!has_target_unit(blank), "expected false for {blank:?}");
+    }
+    assert!(has_target_unit("fstrim.service"));
+    assert!(has_target_unit("  fstrim.service  "));
 }
 
 #[test]

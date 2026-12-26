@@ -234,9 +234,13 @@ fn read_envelope(path: &Path) -> Result<PasskeyVaultEnvelope, PasskeyError> {
     let raw = match fs_safe::read_bytes_bounded_strict(path, MAX_VAULT_FILE_BYTES as usize, true) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-            return Err(PasskeyError::Validation(
-                "refusing to open symlinked passkey vault".into(),
-            ));
+            // `fs_safe` maps `ELOOP` to `PermissionDenied` without preserving `raw_os_error`.
+            if err.raw_os_error() == Some(libc::ELOOP)
+                || std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+            {
+                return Err(PasskeyError::Validation("refusing to open symlinked passkey vault".into()));
+            }
+            return Err(err.into());
         }
         Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
             return Err(PasskeyError::TamperedVault);

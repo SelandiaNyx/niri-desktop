@@ -5,13 +5,15 @@
 //!   [`filter_apps_for_core_role`], [`build_initial_extended_candidates`], and
 //!   [`assemble_extended_candidate_labels`].
 //! - **Does NOT own**: GTK widgets, `xdg-mime` execution, or mutation state.
-//! - **Safety**: Returned `(desktop_id, display_label)` tuples ALWAYS preserve the untouched raw
-//!   `desktop_id` in `.0` for `xdg-mime` while passing `.1` through [`sanitize_display_text`].
+//! - **Safety**: `current_id` is validated (and trimmed) via [`validate_desktop_entry_id`] before
+//!   entering `.0`; matched app `desktop_id` values remain untouched in `.0` for `xdg-mime`, while
+//!   every `.1` display label passes through [`sanitize_display_text`].
 
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{
     DefaultAppRole, DesktopAppEntry, ExtendedMimeRole, categories_match_extended_role,
+    validate_desktop_entry_id,
 };
 
 use super::sanitize::{DISPLAY_LABEL_MAX_CHARS, sanitize_display_text};
@@ -36,7 +38,7 @@ pub(in crate::domains::display_input::apps_peripherals) fn extended_mime_role_co
             tr(
                 loc,
                 "PNG / JPEG / WEBP 图片",
-                "image/png · image/jpeg · image/webp",
+                "image/png · image/jpeg · image/webp · image/gif",
             ),
             "image-x-generic-symbolic",
         ),
@@ -51,7 +53,11 @@ pub(in crate::domains::display_input::apps_peripherals) fn extended_mime_role_co
         ),
         ExtendedMimeRole::AudioPlayer => (
             tr(loc, "音频播放器", "Audio Player"),
-            tr(loc, "FLAC 无损与常见音频", "audio/mpeg · audio/flac · audio/ogg"),
+            tr(
+                loc,
+                "FLAC 无损与常见音频",
+                "audio/mpeg · audio/flac · audio/ogg · audio/wav",
+            ),
             "audio-x-generic-symbolic",
         ),
         ExtendedMimeRole::PdfViewer => (
@@ -61,7 +67,11 @@ pub(in crate::domains::display_input::apps_peripherals) fn extended_mime_role_co
         ),
         ExtendedMimeRole::ArchiveManager => (
             tr(loc, "压缩归档管理", "Archive Manager"),
-            tr(loc, "ZIP 压缩归档包", "application/zip · .tar · .7z"),
+            tr(
+                loc,
+                "ZIP 压缩归档包",
+                "application/zip · application/x-tar · application/x-7z-compressed · application/gzip",
+            ),
             "package-x-generic-symbolic",
         ),
     }
@@ -98,11 +108,9 @@ pub(in crate::domains::display_input::apps_peripherals) fn filter_apps_for_core_
     };
 
     let mut out: Vec<(String, String)> = Vec::new();
-    if let Some(cur) = current_id
-        && !cur.is_empty()
-        && cur.ends_with(".desktop")
-    {
-        out.push((cur.to_string(), display_label_for_id(all_apps, cur, locale)));
+    if let Some(valid_id) = current_id.and_then(|cur| validate_desktop_entry_id(cur).ok()) {
+        let label = display_label_for_id(all_apps, &valid_id, locale);
+        out.push((valid_id, label));
     }
 
     for app in all_apps {
@@ -148,11 +156,9 @@ pub(in crate::domains::display_input::apps_peripherals) fn assemble_extended_can
     locale: UiLocale,
 ) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    if let Some(cur) = current_id
-        && !cur.is_empty()
-        && cur.ends_with(".desktop")
-    {
-        out.push((cur.to_string(), display_label_for_id(all_apps, cur, locale)));
+    if let Some(valid_id) = current_id.and_then(|cur| validate_desktop_entry_id(cur).ok()) {
+        let label = display_label_for_id(all_apps, &valid_id, locale);
+        out.push((valid_id, label));
     }
     for id in matched_ids {
         if !out.iter().any(|(existing, _)| existing == id) {

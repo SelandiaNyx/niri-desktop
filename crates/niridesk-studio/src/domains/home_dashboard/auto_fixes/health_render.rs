@@ -88,6 +88,10 @@ pub(in crate::domains::home_dashboard) type WirelessChipSyncFn =
 /// Swap a `gtk4::Image` icon only to names the active icon theme can actually resolve, so a
 /// sparse icon theme never shows a missing-glyph box (mirrors `safe_icon`).
 pub(super) fn set_icon_safe(img: &gtk4::Image, preferred: &str, fallback: &str) {
+    // Gate on `is_initialized_main_thread()` because GTK panics on worker/non-main test threads.
+    if !gtk4::is_initialized_main_thread() {
+        return;
+    }
     let Some(display) = gdk4::Display::default() else {
         return;
     };

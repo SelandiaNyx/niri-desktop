@@ -549,7 +549,7 @@ fn scan_desktop_apps_in_handles_shadowing_symlinks_depth_and_dedup() {
     symlink(&root_sys, root_sys.join("loop")).expect("create dir symlink loop");
 
     // Exact-exec semantic dedup across distinct desktop_ids (user sparse vs sys rich, user wins).
-    // Note: `ExactExecDupKey` includes `name_zh`, so both share `Name[zh_CN]=阿尔法` to test folding.
+    // Note: `ExactExecDupKey` omits `name_zh` so sparse user overrides still fold onto system entries.
     write_file(
         &root_user.join("alpha-user.desktop"),
         &format!(

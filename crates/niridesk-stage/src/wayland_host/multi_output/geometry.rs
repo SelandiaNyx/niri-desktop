@@ -214,10 +214,11 @@ pub(in crate::wayland_host) fn safe_u32_size(value: i32) -> u32 {
 
 /// Sanitize untrusted Wayland connector/output strings for structured logs and diagnostics.
 ///
-/// Collapses `\r`, `\n`, `\t`, `\u{0085}`, and non-control whitespace runs to a single ASCII
-/// space **before** filtering `is_control()` so tokens across line breaks do not fuse together,
-/// then strips Unicode Bidi controls and remaining C0/C1 control chars, trims outer spaces, and
-/// truncates inside the loop to `max_chars` Unicode scalar values ending with `'…'`.
+/// Collapses `\r`, `\n`, `\t`, `\u{000B}`, `\u{000C}`, `\u{0085}`, and non-control whitespace
+/// runs to a single ASCII space **before** filtering `is_control()` so tokens across line breaks
+/// do not fuse together, then strips Unicode Bidi controls and remaining C0/C1 control chars,
+/// trims outer spaces, and truncates inside the loop to `max_chars` Unicode scalar values ending
+/// with `'…'`.
 pub(super) fn sanitize_output_label(raw: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
@@ -229,7 +230,9 @@ pub(super) fn sanitize_output_label(raw: &str, max_chars: usize) -> String {
     let mut truncated = false;
 
     for c in raw.chars() {
-        if matches!(c, '\r' | '\n' | '\t' | '\u{0085}') || (!c.is_control() && c.is_whitespace()) {
+        if matches!(c, '\r' | '\n' | '\t' | '\u{000B}' | '\u{000C}' | '\u{0085}')
+            || (!c.is_control() && c.is_whitespace())
+        {
             if has_content {
                 pending_space = true;
             }

@@ -14,7 +14,8 @@ use niridesk_sys::{AppearanceConfigFile, LanguageConfigFile, UserDesktopState};
 
 use super::helpers::{
     apply_imported_pack_to_theme_state, clamp_finite, compute_fixed_clock_minutes,
-    format_schedule_preview, pack_from_active_cfg, sanitize_pack_display_name,
+    format_schedule_preview, pack_from_active_cfg, resolve_fixed_clock_update,
+    sanitize_pack_display_name,
 };
 use crate::runtime::ActiveThemeConfig;
 
@@ -106,6 +107,11 @@ fn theme_packs_and_schedule_ui_copy_passes_strict_single_language_audit() {
             tr(loc, "保存昼夜计划失败", "Failed to save schedule"),
             tr(
                 loc,
+                "浅色与深色开始时间不能相同，已恢复原设置",
+                "Day and night start times must differ; reverted to previous time",
+            ),
+            tr(
+                loc,
                 "请先选择定时或太阳高度角模式",
                 "Select Fixed Clock or Solar mode first",
             ),
@@ -185,6 +191,10 @@ fn compute_fixed_clock_minutes_covers_rounding_bounds_and_non_finite() {
         assert!(ds < 1440 && ns < 1440);
         assert_eq!((ds, ns), expected, "mismatch for ({dh}, {dm}, {nh}, {nm})");
     }
+
+    assert_eq!(resolve_fixed_clock_update(420, 1140, 8.0, 30.0, 20.0, 0.0), Ok((510, 1200)));
+    assert_eq!(resolve_fixed_clock_update(420, 1140, 19.0, 0.0, 19.0, 0.0), Err((420, 1140)));
+    assert_eq!(resolve_fixed_clock_update(420, 1140, 0.0, 0.0, 0.0, 0.0), Err((420, 1140)));
 }
 
 #[test]

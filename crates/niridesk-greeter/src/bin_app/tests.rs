@@ -271,15 +271,17 @@ fn cli_parser_enforces_numeric_bounds_and_enum_rejections() {
         }
     }
 
-    let bad_cases: [ArgSlice<'_>; 33] = [
+    let bad_cases: [ArgSlice<'_>; 43] = [
         &["--width", "0"],
         &["--width", "-1"],
+        &["--width", "+1920"],
         &["--width", "16385"],
         &["--width", "2147483647"],
         &["--width", "-2147483648"],
         &["--width", "1.5"],
         &["--width", "1920px"],
         &["--height", "0"],
+        &["--height", "+1080"],
         &["--height", "16385"],
         &["--height", "99999"],
         &["--height", "abc"],
@@ -289,10 +291,18 @@ fn cli_parser_enforces_numeric_bounds_and_enum_rejections() {
         &["--scale", "0.0"],
         &["--scale", "-0.0"],
         &["--scale", "-1.0"],
+        &["--scale", "+1.25"],
+        &["--scale", "+1"],
+        &["--scale", "1e0"],
+        &["--scale", "1."],
+        &["--scale", ".5"],
+        &["--scale", "1.2.3"],
+        &["--scale", " 1.0"],
         &["--scale", "0.2499"],
         &["--scale", "8.0001"],
         &["--scale", "1.5x"],
         &["--battery", "-1"],
+        &["--battery", "+50"],
         &["--battery", "101"],
         &["--battery", "255"],
         &["--battery", "256"],
@@ -367,11 +377,19 @@ fn cli_parser_rejects_nul_bytes_across_every_value_flag() {
 }
 
 #[test]
-fn cli_parser_rejects_unsafe_username_and_prompt_control_chars() {
-    // Note: `cli.rs:89` checks `/`, `is_control`, and `is_whitespace`; `cli.rs:165` checks
-    // `is_control` only. Any Bidi/backslash/traversal gaps in prod are reported separately.
+fn cli_parser_rejects_unsafe_username_and_prompt_control_or_bidi_chars() {
+    const ALL_17_INVISIBLE_CHARS: [char; 17] = [
+        '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
+        '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}',
+        '\u{2068}', '\u{2069}', '\u{FEFF}',
+    ];
+
     for bad_user in [
         "root/evil",
+        "root\\evil",
+        ".",
+        "..",
+        "alice:root",
         "a b",
         "a\tb",
         "a\nb",
@@ -394,6 +412,12 @@ fn cli_parser_rejects_unsafe_username_and_prompt_control_chars() {
         );
     }
 
+    // Legitimate dotted/hyphenated Unix usernames remain accepted.
+    for ok_user in ["alice.smith", "systemd-user", "svc_01"] {
+        let parsed = parse_args_from(["--user", ok_user]).expect("valid username");
+        assert_eq!(parsed.user.as_deref(), Some(ok_user));
+    }
+
     for bad_prompt in [
         "hi\x07",
         "hi\x08",
@@ -408,6 +432,21 @@ fn cli_parser_rejects_unsafe_username_and_prompt_control_chars() {
         assert!(
             parse_args_from(["--prompt", bad_prompt]).is_err(),
             "expected --prompt error for {bad_prompt:?}"
+        );
+    }
+
+    for ch in ALL_17_INVISIBLE_CHARS {
+        let bad_user = format!("alice{ch}bob");
+        let bad_prompt = format!("OTP{ch}:");
+        assert!(
+            parse_args_from(["--user", &bad_user]).is_err(),
+            "expected --user error for invisible/bidi U+{:04X}",
+            ch as u32
+        );
+        assert!(
+            parse_args_from(["--prompt", &bad_prompt]).is_err(),
+            "expected --prompt error for invisible/bidi U+{:04X}",
+            ch as u32
         );
     }
 

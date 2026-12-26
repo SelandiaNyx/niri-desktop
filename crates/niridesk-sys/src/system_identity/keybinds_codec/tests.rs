@@ -265,7 +265,7 @@ fn validate_chord_enforces_charset_token_caps_length_caps_and_bidi() {
 
 #[test]
 fn split_command_args_handles_quoting_escaping_controls_and_bounds() {
-    let cases: [SplitArgCase; 16] = [
+    let cases: [SplitArgCase; 17] = [
         ("alacritty --title \"My Term\"", Some(&["alacritty", "--title", "My Term"])),
         (r#"echo "a\"b\\c" 'd\"e'"#, Some(&["echo", r#"a"b\c"#, r#"d\"e"#])),
         (r#"echo "a"'b'c"#, Some(&["echo", "abc"])),
@@ -273,10 +273,10 @@ fn split_command_args_handles_quoting_escaping_controls_and_bounds() {
         ("echo\t'a\tb'", Some(&["echo", "a\tb"])),
         (r#"echo '\'"#, Some(&["echo", r#"\"#])),
         (r#"echo a\ b\t"#, Some(&["echo", "a bt"])),
-        // Note: `validate.rs:228` currently checks `args[0].is_empty()`, not `.trim().is_empty()`,
-        // so a quoted whitespace-only executable passes `split_command_args` (rejected later by
-        // `validate_custom_entry` and `parse_spawn_args`).
-        (r#""   ""#, Some(&["   "])),
+        // Quoted whitespace-only executables must be rejected just like `validate_custom_entry`
+        // and `parse_spawn_args`.
+        (r#""   ""#, None),
+        ("'\t  '", None),
         ("", None),
         ("   \t  ", None),
         (r#""""#, None),
@@ -423,6 +423,35 @@ fn kdl_parser_resists_comments_raw_strings_spoofing_and_bounds() {
     let oversized = "a".repeat(MAX_CUSTOM_BINDS_BYTES + 1);
     assert!(parse_custom_keybinds_from_local_kdl(&oversized).is_empty());
     assert!(parse_custom_keybinds_from_local_kdl(&format!("{CUSTOM_BINDS_BEGIN_MARKER}\nbinds {{}}\n")).is_empty());
+}
+
+#[test]
+fn kdl_parser_handles_inline_block_comment_before_brace_and_allow_when_locked_reset() {
+    let inline = wrap_managed(
+        "binds/* inline /* nested */ comment */{\n\
+             Mod+A allow-when-locked=true allow-when-locked=false { spawn \"true\"; }\n\
+             Mod+B allow-when-locked=false allow-when-locked=true { spawn \"true\"; }\n\
+             Mod+C allow-when-locked=true allow-when-locked=false/*c*/ { spawn \"true\"; }\n\
+             Mod+D allow-when-locked=true hotkey-overlay-title=\"allow-when-locked=false\" { spawn \"true\"; }\n\
+         }",
+    );
+    let parsed = parse_custom_keybinds_from_local_kdl(&inline);
+    assert_eq!(parsed.len(), 4);
+    assert_eq!(parsed[0], entry("Mod+A", &["true"], false, ""));
+    assert_eq!(parsed[1], entry("Mod+B", &["true"], true, ""));
+    assert_eq!(parsed[2], entry("Mod+C", &["true"], false, ""));
+    assert_eq!(parsed[3], entry("Mod+D", &["true"], true, "allow-when-locked=false"));
+
+    // Line comment directly adjacent to `binds` keyword also parses cleanly.
+    let line_comment = wrap_managed("binds// adjacent\n{ Mod+E { spawn \"true\"; } }");
+    assert_eq!(
+        parse_custom_keybinds_from_local_kdl(&line_comment),
+        vec![entry("Mod+E", &["true"], false, "")]
+    );
+
+    // Unclosed block comment between `binds` and `{` yields empty without panicking.
+    let unclosed = wrap_managed("binds/* unclosed { Mod+F { spawn \"true\"; } }");
+    assert!(parse_custom_keybinds_from_local_kdl(&unclosed).is_empty());
 }
 
 #[test]

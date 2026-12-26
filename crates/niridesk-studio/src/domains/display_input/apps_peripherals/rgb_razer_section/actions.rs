@@ -128,6 +128,16 @@ fn build_apply_status_to_ui(
     })
 }
 
+/// Format the read-success toast/feedback copy using the same clamped DPI projected to the UI.
+pub(super) fn format_razer_read_status_feedback(status: &MouseStatus, loc: UiLocale) -> String {
+    format_razer_read_success_copy(
+        clamp_dpi_u16(status.dpi.x),
+        status.polling_rate_hz,
+        status.battery.percent,
+        loc,
+    )
+}
+
 fn build_razer_read_trigger(
     runtime: &StudioRuntime,
     coord: &DomainCoordinator,
@@ -183,12 +193,7 @@ fn build_razer_read_trigger(
                 match res {
                     Ok(status) => {
                         apply_ui_done(&status);
-                        let msg = format_razer_read_success_copy(
-                            status.dpi.x,
-                            status.polling_rate_hz,
-                            status.battery.percent,
-                            loc,
-                        );
+                        let msg = format_razer_read_status_feedback(&status, loc);
                         if let Some(fb) = fb_done_w.upgrade() {
                             fb.set_text(&msg);
                         }

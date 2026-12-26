@@ -2,7 +2,11 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt};
 use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::driver::{now_ms, sanitize_scroll_dy};
 use super::keymap::{
@@ -15,6 +19,75 @@ use super::safety_gate::{
     find_niri_sockets_for_wayland_display, is_probe_authorized_with, probe_niri_outputs_on_socket,
     verify_nested_niri_outputs_json, verify_nested_niri_outputs_on_socket,
 };
+
+static NEXT_TEMP_DIR_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Unique private temp directory with RAII cleanup on drop (including test panics).
+struct TempSockDir {
+    path: PathBuf,
+}
+
+impl TempSockDir {
+    fn new(label: &str) -> Self {
+        let pid = std::process::id();
+        let base = std::env::temp_dir();
+        loop {
+            let seq = NEXT_TEMP_DIR_ID.fetch_add(1, Ordering::Relaxed);
+            let path = base.join(format!("niridesk-ctl-wli-{label}-{pid}-{seq}"));
+            match fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => return Self { path },
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("create temp sock dir {}: {err}", path.display()),
+            }
+        }
+    }
+
+    fn join(&self, name: &str) -> PathBuf {
+        self.path.join(name)
+    }
+}
+
+impl Drop for TempSockDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Bind and immediately shut down a Unix listener without unlinking, leaving a genuine stale
+/// socket file on disk.
+///
+/// Calling `shutdown(SHUT_RDWR)` before dropping transitions the listening socket out of
+/// `TCP_LISTEN` immediately so a concurrent `Command::spawn()` (`vfork`/`clone` inheriting
+/// `SOCK_CLOEXEC` FDs until `execve`) in another test thread cannot keep the listener alive
+/// after `drop(listener)`.
+fn bind_stale_socket(path: &Path) -> UnixListener {
+    let listener = UnixListener::bind(path).expect("bind temporary stale socket");
+    let raw_fd = listener.as_raw_fd();
+    // SAFETY: `raw_fd` is borrowed from the live `UnixListener` `listener`; `shutdown` operates
+    // on a valid socket FD with `SHUT_RDWR` and retains no references after return.
+    let rc = unsafe { libc::shutdown(raw_fd, libc::SHUT_RDWR) };
+    assert_eq!(
+        rc,
+        0,
+        "shutdown temporary stale socket {}: {}",
+        path.display(),
+        std::io::Error::last_os_error()
+    );
+    listener
+}
+
+fn spawn_nested_reply_server(sock_path: &Path) -> std::thread::JoinHandle<()> {
+    let listener = UnixListener::bind(sock_path).unwrap();
+    std::thread::spawn(move || {
+        if let Ok((stream, _)) = listener.accept() {
+            let mut reader = BufReader::new(&stream);
+            let mut req = String::new();
+            let _ = reader.read_line(&mut req);
+            let mut w = &stream;
+            let _ = w.write_all(b"{\"Ok\":{\"Outputs\":{\"headless-0\":{}}}}\n");
+        }
+    })
+}
 
 #[test]
 fn safety_gate_authorizes_explicit_env_and_nested_outputs_but_blocks_physical_outputs() {
@@ -37,13 +110,7 @@ fn safety_gate_authorizes_explicit_env_and_nested_outputs_but_blocks_physical_ou
     assert!(!verify_nested_niri_outputs_json(r#"{"Err":"nope"}"#));
 
     // Live Unix socket handshake verification
-    let sock_dir = std::env::temp_dir().join(format!(
-        "niridesk-ctl-wli-{}-{}",
-        std::process::id(),
-        now_ms()
-    ));
-    let _ = fs::remove_dir_all(&sock_dir);
-    fs::create_dir_all(&sock_dir).unwrap();
+    let sock_dir = TempSockDir::new("auth");
     let sock_path = sock_dir.join("niri-mock.sock");
     let listener = UnixListener::bind(&sock_path).unwrap();
 
@@ -69,36 +136,25 @@ fn safety_gate_authorizes_explicit_env_and_nested_outputs_but_blocks_physical_ou
     assert!(!verify_nested_niri_outputs_on_socket(
         &sock_dir.join("missing.sock")
     ));
-    let _ = fs::remove_dir_all(&sock_dir);
 }
 
 #[test]
 fn safety_gate_skips_stale_socket_and_caps_oversized_response() {
-    let sock_dir = std::env::temp_dir().join(format!(
-        "niridesk-ctl-wli-stale-{}-{}",
-        std::process::id(),
-        now_ms()
-    ));
-    let _ = fs::remove_dir_all(&sock_dir);
-    fs::create_dir_all(&sock_dir).unwrap();
+    let sock_dir = TempSockDir::new("stale");
 
-    // Create a stale socket path (never listening)
+    // Create a stale socket path (shut down and dropped without unlinking).
     let stale_sock = sock_dir.join("niri.wl-test.stale.sock");
-    {
-        let _tmp_listener = UnixListener::bind(&stale_sock).unwrap();
-    }
-    // Note: UnixListener drops without unlinking the socket file, leaving a genuine stale socket.
+    drop(bind_stale_socket(&stale_sock));
+    assert!(
+        fs::symlink_metadata(&stale_sock)
+            .unwrap()
+            .file_type()
+            .is_socket(),
+        "stale socket file must remain on disk for probe verification"
+    );
+
     let live_sock = sock_dir.join("niri.wl-test.live.sock");
-    let live_listener = UnixListener::bind(&live_sock).unwrap();
-    let live_srv = std::thread::spawn(move || {
-        if let Ok((stream, _)) = live_listener.accept() {
-            let mut reader = BufReader::new(&stream);
-            let mut req = String::new();
-            let _ = reader.read_line(&mut req);
-            let mut w = &stream;
-            let _ = w.write_all(b"{\"Ok\":{\"Outputs\":{\"headless-0\":{}}}}\n");
-        }
-    });
+    let live_srv = spawn_nested_reply_server(&live_sock);
 
     assert_eq!(
         probe_niri_outputs_on_socket(&stale_sock),
@@ -106,6 +162,24 @@ fn safety_gate_skips_stale_socket_and_caps_oversized_response() {
     );
     assert!(check_socket_candidates(&[stale_sock.clone(), live_sock.clone()]));
     let _ = live_srv.join();
+
+    // Simulate a concurrent `fork`/`vfork` child still holding a duplicated FD to the shut-down
+    // listener before `execve` closes `SOCK_CLOEXEC` FDs: the stale socket must stay unreachable.
+    let dup_stale_sock = sock_dir.join("niri.wl-test.dup-stale.sock");
+    let dup_fd = {
+        let listener = bind_stale_socket(&dup_stale_sock);
+        // SAFETY: `listener.as_raw_fd()` is a live socket FD; `dup` returns either a new owned FD
+        // or `-1` on error.
+        let fd = unsafe { libc::dup(listener.as_raw_fd()) };
+        assert!(fd >= 0, "dup listener fd: {}", std::io::Error::last_os_error());
+        // SAFETY: `fd` was just freshly returned by `libc::dup` with unique ownership.
+        unsafe { OwnedFd::from_raw_fd(fd) }
+    };
+    assert_eq!(
+        probe_niri_outputs_on_socket(&dup_stale_sock),
+        SocketProbeResult::Unreachable
+    );
+    drop(dup_fd);
 
     // Oversized response without newline must be bounded and rejected fail-closed.
     let big_sock = sock_dir.join("niri.wl-test.big.sock");
@@ -124,7 +198,61 @@ fn safety_gate_skips_stale_socket_and_caps_oversized_response() {
         SocketProbeResult::HasPhysicalOrInvalid
     );
     let _ = big_srv.join();
-    let _ = fs::remove_dir_all(&sock_dir);
+}
+
+#[test]
+fn safety_gate_fails_closed_on_live_eof_and_reset_without_skipping_to_nested() {
+    let sock_dir = TempSockDir::new("failclosed");
+
+    // Live server reads request and immediately closes with EOF.
+    let eof_sock = sock_dir.join("niri.wl-test.eof.sock");
+    let eof_listener = UnixListener::bind(&eof_sock).unwrap();
+    let eof_srv = std::thread::spawn(move || {
+        if let Ok((stream, _)) = eof_listener.accept() {
+            let mut reader = BufReader::new(&stream);
+            let mut req = String::new();
+            let _ = reader.read_line(&mut req);
+        }
+    });
+    assert_eq!(
+        probe_niri_outputs_on_socket(&eof_sock),
+        SocketProbeResult::HasPhysicalOrInvalid
+    );
+    let _ = eof_srv.join();
+
+    // Live server accepts and drops without reading (triggers ECONNRESET / EPIPE on client).
+    let rst_sock = sock_dir.join("niri.wl-test.rst.sock");
+    let rst_listener = UnixListener::bind(&rst_sock).unwrap();
+    let rst_srv = std::thread::spawn(move || {
+        let _ = rst_listener.accept();
+    });
+    assert_eq!(
+        probe_niri_outputs_on_socket(&rst_sock),
+        SocketProbeResult::HasPhysicalOrInvalid
+    );
+    let _ = rst_srv.join();
+
+    // Fail-closed candidate must block fallback to a subsequent nested socket.
+    let eof_sock2 = sock_dir.join("niri.wl-test.eof2.sock");
+    let eof_listener2 = UnixListener::bind(&eof_sock2).unwrap();
+    let eof_srv2 = std::thread::spawn(move || {
+        if let Ok((stream, _)) = eof_listener2.accept() {
+            let mut reader = BufReader::new(&stream);
+            let mut req = String::new();
+            let _ = reader.read_line(&mut req);
+        }
+    });
+    let nested_sock = sock_dir.join("niri.wl-test.nested.sock");
+    let nested_listener = UnixListener::bind(&nested_sock).unwrap();
+    nested_listener
+        .set_nonblocking(true)
+        .expect("set nested listener nonblocking");
+    assert!(!check_socket_candidates(&[eof_sock2, nested_sock]));
+    assert!(
+        matches!(nested_listener.accept(), Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock),
+        "fallback nested socket must never be contacted after a fail-closed candidate"
+    );
+    let _ = eof_srv2.join();
 }
 
 #[test]

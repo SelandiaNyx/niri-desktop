@@ -243,7 +243,7 @@ fn compute_tooltip_margins_saturates_extremes_and_isolates_axes() {
     for edge in ALL_EDGES {
         for &anchor in &extreme_vals {
             for &mon in &[i32::MIN, -1, 0, 16, 1080, i32::MAX] {
-                for &pill in &[0, 1, 44, 520, i32::MAX] {
+                for &pill in &[i32::MIN, -500, -1, 0, 1, 44, 520, i32::MAX] {
                     let (cross, major) =
                         compute_tooltip_margins(edge, anchor, anchor, mon, mon, pill, pill);
                     assert_eq!(cross, TOOLTIP_RAIL_GAP_PX);
@@ -251,8 +251,31 @@ fn compute_tooltip_margins_saturates_extremes_and_isolates_axes() {
                         major >= TOOLTIP_EDGE_CLAMP_PX,
                         "major={major} fell below clamp for edge={edge:?} anchor={anchor} mon={mon} pill={pill}"
                     );
+                    if mon >= TOOLTIP_EDGE_CLAMP_PX * 2 {
+                        let max_valid = mon - TOOLTIP_EDGE_CLAMP_PX;
+                        assert!(
+                            major <= max_valid,
+                            "major={major} exceeded max_valid={max_valid} for edge={edge:?} anchor={anchor} mon={mon} pill={pill}"
+                        );
+                    }
                 }
             }
+        }
+    }
+
+    // Negative pill dimensions clamp to 0 so anchors never shift and bounds never inflate.
+    for edge in ALL_EDGES {
+        for &neg in &[-1, -500, i32::MIN] {
+            assert_eq!(
+                compute_tooltip_margins(edge, 400, 400, 1920, 1080, neg, neg),
+                compute_tooltip_margins(edge, 400, 400, 1920, 1080, 0, 0),
+                "edge={edge:?} neg={neg}"
+            );
+            assert_eq!(
+                compute_tooltip_margins(edge, 10_000, 10_000, 1920, 1080, neg, neg),
+                compute_tooltip_margins(edge, 10_000, 10_000, 1920, 1080, 0, 0),
+                "edge={edge:?} neg={neg} right/bottom edge"
+            );
         }
     }
 
@@ -449,6 +472,12 @@ fn format_gtk4_fallback_tooltip_handles_optional_fields_and_locale_purity() {
     let bare = RailTooltipCopy::new("Deck", None, None);
     assert_eq!(format_gtk4_fallback_tooltip(&bare), "Deck");
 
+    // Empty primary with tech_id omits leading space.
+    let empty_primary_tech = RailTooltipCopy::new("", Some("tid".into()), None);
+    assert_eq!(format_gtk4_fallback_tooltip(&empty_primary_tech), "(tid)");
+    let ws_primary_tech = RailTooltipCopy::new(" \u{202E}\t\n", Some("tid".into()), Some("Info".into()));
+    assert_eq!(format_gtk4_fallback_tooltip(&ws_primary_tech), "(tid)\nInfo");
+
     // Duplicate tech_id is suppressed so fallback never emits `"Steam (steam)"`.
     let dedup = RailTooltipCopy::new("Steam", Some("steam".into()), Some("Online".into()));
     assert_eq!(format_gtk4_fallback_tooltip(&dedup), "Steam\nOnline");
@@ -489,9 +518,13 @@ fn format_rate_short_scales_units_cleanly() {
         (1_000, "1 KB/s"),
         (1_500, "1 KB/s"),
         (250_500, "250 KB/s"),
+        (999_500, "999 KB/s"),
         (999_999, "999 KB/s"),
         (1_000_000, "1.0 MB/s"),
         (1_500_000, "1.5 MB/s"),
+        (999_949_999, "999.9 MB/s"),
+        (999_950_000, "1.00 GB/s"),
+        (999_999_999, "1.00 GB/s"),
         (1_000_000_000, "1.00 GB/s"),
         (2_500_000_000, "2.50 GB/s"),
         (u64::MAX, "18446744073.71 GB/s"),
@@ -502,8 +535,8 @@ fn format_rate_short_scales_units_cleanly() {
         assert!(out.is_ascii());
     }
 
-    // Just below the 1 GB/s threshold stays finite and properly unit-tagged (no NaN/Inf/panic).
+    // Just below the 1 GB/s threshold promotes cleanly to GB/s instead of emitting "1000.0 MB/s".
     let edge_mb = format_rate_short(999_999_999);
-    assert!(edge_mb.ends_with(" MB/s"), "got {edge_mb}");
+    assert_eq!(edge_mb, "1.00 GB/s");
     assert!(!edge_mb.contains("NaN") && !edge_mb.contains("inf"));
 }

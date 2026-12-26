@@ -24,11 +24,11 @@ type RgbTriple = (f64, f64, f64);
 /// Bilingual `(zh_CN, en_US)` copy pair from wizard chrome / readiness rows.
 type CopyPair = (&'static str, &'static str);
 
-/// Canonical fallback color returned when `parse_hex_rgb` rejects length or non-ASCII inputs.
+/// Canonical fallback color returned when `parse_hex_rgb` rejects invalid inputs.
 const FALLBACK_RGB: RgbTriple = (0.22, 0.77, 0.73);
 
-/// Per-channel fallback color returned when 6-byte ASCII `parse_hex_rgb` fails radix-16 parsing.
-const CHANNEL_FALLBACK_RGB: RgbTriple = (57.0 / 255.0, 197.0 / 255.0, 187.0 / 255.0);
+/// Exact normalized RGB triple for valid `#39c5bb` (Miku teal) test cases.
+const MIKU_TEAL_RGB: RgbTriple = (57.0 / 255.0, 197.0 / 255.0, 187.0 / 255.0);
 
 /// Floating-point tolerance for normalized 8-bit channel comparisons.
 const RGB_EPS: f64 = 1e-12;
@@ -299,9 +299,15 @@ fn step_badge_and_next_label_handle_all_steps_and_out_of_range_clamping() {
             assert_eq!(next_button_label(step, loc), expected_label);
         }
 
-        // Out-of-range steps clamp badge to the final step and show the completion label.
-        // Avoid `usize::MAX` here because `overlay.rs` currently computes `step + 1` unchecked.
-        for clamped in [OOBE_STEP_COUNT, OOBE_STEP_COUNT + 1, 99, usize::MAX - 1] {
+        // Out-of-range steps clamp badge to the final step and show the completion label
+        // without overflowing on `usize::MAX`.
+        for clamped in [
+            OOBE_STEP_COUNT,
+            OOBE_STEP_COUNT + 1,
+            99,
+            usize::MAX - 1,
+            usize::MAX,
+        ] {
             let badge = step_badge_text(clamped, loc);
             match loc {
                 UiLocale::ZhCn => {
@@ -321,9 +327,9 @@ fn step_badge_and_next_label_handle_all_steps_and_out_of_range_clamping() {
 
 #[test]
 fn parse_hex_rgb_handles_valid_whitespace_and_case_variants() {
-    assert_rgb_close(parse_hex_rgb("#39c5bb"), CHANNEL_FALLBACK_RGB, "#39c5bb");
-    assert_rgb_close(parse_hex_rgb("#39C5BB"), CHANNEL_FALLBACK_RGB, "#39C5BB");
-    assert_rgb_close(parse_hex_rgb("39c5bb"), CHANNEL_FALLBACK_RGB, "39c5bb");
+    assert_rgb_close(parse_hex_rgb("#39c5bb"), MIKU_TEAL_RGB, "#39c5bb");
+    assert_rgb_close(parse_hex_rgb("#39C5BB"), MIKU_TEAL_RGB, "#39C5BB");
+    assert_rgb_close(parse_hex_rgb("39c5bb"), MIKU_TEAL_RGB, "39c5bb");
     assert_rgb_close(parse_hex_rgb("#000000"), (0.0, 0.0, 0.0), "#000000");
     assert_rgb_close(parse_hex_rgb("#ffffff"), (1.0, 1.0, 1.0), "#ffffff");
     assert_rgb_close(parse_hex_rgb("#FFFFFF"), (1.0, 1.0, 1.0), "#FFFFFF");
@@ -347,13 +353,6 @@ fn parse_hex_rgb_handles_valid_whitespace_and_case_variants() {
             &format!("unicode ws U+{:04X}", ws as u32),
         );
     }
-
-    // Current `trim_start_matches('#')` accepts multiple leading `#` characters.
-    assert_rgb_close(
-        parse_hex_rgb("###ff0080"),
-        (1.0, 0.0, 128.0 / 255.0),
-        "repeated hash",
-    );
 }
 
 #[test]
@@ -375,9 +374,10 @@ fn parse_hex_rgb_rejects_malformed_multibyte_control_and_all_17_bidi_inputs() {
         assert_rgb_close(parse_hex_rgb(bad_len), FALLBACK_RGB, bad_len);
     }
 
-    // All 6-byte multi-byte UTF-8 inputs used to panic on `&clean[0..2]` / `[2..4]` / `[4..6]`.
+    // All 6-byte multi-byte UTF-8 inputs must fall back cleanly without char-boundary panics.
     for hostile in ["#中中", "中中", "ééé", "#3ébbb", "39ébb", "#😀ab", "😀ab"] {
-        assert_eq!(hostile.trim().trim_start_matches('#').len(), 6);
+        let trimmed = hostile.trim();
+        assert_eq!(trimmed.strip_prefix('#').unwrap_or(trimmed).len(), 6);
         assert_rgb_close(parse_hex_rgb(hostile), FALLBACK_RGB, hostile);
     }
 
@@ -428,36 +428,25 @@ fn parse_hex_rgb_rejects_malformed_multibyte_control_and_all_17_bidi_inputs() {
         );
     }
 
-    // Non-hex ASCII 6-byte inputs hit per-channel fallback.
-    for non_hex in ["ZZZZZZ", "gggggg", "!@#$%^"] {
-        let parsed = parse_hex_rgb(non_hex);
-        assert_rgb_close(parsed, CHANNEL_FALLBACK_RGB, non_hex);
-    }
-
-    // Partial-invalid 6-byte ASCII applies per-channel fallback only to failing channels.
-    assert_rgb_close(
-        parse_hex_rgb("ZZ00FF"),
-        (57.0 / 255.0, 0.0, 1.0),
+    // Repeated leading `#`, non-hex ASCII, partial-invalid, embedded whitespace, and leading
+    // or embedded `+`/`-` signs must all reject uniformly to `FALLBACK_RGB`.
+    for invalid in [
+        "##ff0080",
+        "###ff0080",
+        "ZZZZZZ",
+        "gggggg",
+        "!@#$%^",
         "ZZ00FF",
-    );
-    assert_rgb_close(
-        parse_hex_rgb("00ZZFF"),
-        (0.0, 197.0 / 255.0, 1.0),
         "00ZZFF",
-    );
-    assert_rgb_close(
-        parse_hex_rgb("00FFZZ"),
-        (0.0, 1.0, 187.0 / 255.0),
         "00FFZZ",
-    );
-    assert_rgb_close(
-        parse_hex_rgb("00 000"),
-        (0.0, 197.0 / 255.0, 0.0),
         "00 000",
-    );
-    assert_rgb_close(
-        parse_hex_rgb("#   fff"),
-        (57.0 / 255.0, 197.0 / 255.0, 1.0),
         "#   fff",
-    );
+        "+000FF",
+        "+12345",
+        "#+12345",
+        "-12345",
+        "#00+00",
+    ] {
+        assert_rgb_close(parse_hex_rgb(invalid), FALLBACK_RGB, invalid);
+    }
 }

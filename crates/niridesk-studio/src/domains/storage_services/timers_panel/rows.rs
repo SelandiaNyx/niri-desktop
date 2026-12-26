@@ -15,6 +15,7 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{SystemOpsError, SystemdTimerInfo, toggle_timer_enabled, trigger_timer_now};
 
+use crate::domains::sanitize::is_bidi_or_invisible_format;
 use crate::domains::{
     BadgeKind, DomainCoordinator, build_list, clear_box_children, confirm_destructive,
     configure_ellipsize, make_pill_button, set_badge_state, set_pointer,
@@ -34,6 +35,14 @@ pub(super) struct TimerRowRenderCtx<'a> {
     pub reload_slot: &'a RefreshWeakSlot,
     pub jump_to_logs: &'a LogJumpFn,
     pub locale: UiLocale,
+}
+
+/// Returns `true` when `activates` names a non-blank, visible systemd target unit.
+pub(super) fn has_target_unit(activates: &str) -> bool {
+    !activates.trim().is_empty()
+        && activates
+            .chars()
+            .any(|c| !c.is_whitespace() && !c.is_control() && !is_bidi_or_invisible_format(c))
 }
 
 pub(super) fn populate_timer_rows(
@@ -172,7 +181,7 @@ pub(super) fn populate_timer_rows(
         if rt.read_only_mode {
             run_btn.set_sensitive(false);
             run_btn.set_tooltip_text(Some(tr(locale, "只读预览模式", "Read-only preview")));
-        } else if timer.activates.is_empty() {
+        } else if !has_target_unit(&timer.activates) {
             run_btn.set_sensitive(false);
         } else {
             run_btn.set_tooltip_text(Some(if timer.scope.is_user() {
@@ -432,7 +441,7 @@ pub(super) fn populate_timer_rows(
         actions_strip.append(&toggle_btn);
 
         // 3. Jump to Logs button
-        let logs_target = if !timer.activates.is_empty() {
+        let logs_target = if has_target_unit(&timer.activates) {
             timer.activates.clone()
         } else {
             timer.unit.clone()

@@ -21,6 +21,12 @@ pub fn search_emojis(query: &str, limit: usize) -> Vec<&'static EmojiEntry> {
         return EMOJI_TABLE.iter().take(limit).collect();
     }
 
+    let trimmed_lower = trimmed.to_lowercase();
+    let exact_match = EMOJI_TABLE
+        .iter()
+        .enumerate()
+        .find(|(_, entry)| entry.glyph.to_lowercase() == trimmed_lower);
+
     let tokens: Vec<String> = trimmed
         .split_whitespace()
         .map(str::to_lowercase)
@@ -31,7 +37,13 @@ pub fn search_emojis(query: &str, limit: usize) -> Vec<&'static EmojiEntry> {
     }
 
     let mut scored: Vec<(u32, usize, &'static EmojiEntry)> = Vec::new();
+    if let Some((exact_idx, exact_entry)) = exact_match {
+        scored.push((1000, exact_idx, exact_entry));
+    }
     for (idx, entry) in EMOJI_TABLE.iter().enumerate() {
+        if exact_match.is_some_and(|(exact_idx, _)| exact_idx == idx) {
+            continue;
+        }
         let mut total = 0_u32;
         let mut matched_all = true;
         for tok in &tokens {
@@ -56,7 +68,7 @@ pub fn search_emojis(query: &str, limit: usize) -> Vec<&'static EmojiEntry> {
 }
 
 pub(super) fn score_entry_token(entry: &EmojiEntry, tok_lower: &str) -> u32 {
-    if entry.glyph == tok_lower {
+    if entry.glyph.to_lowercase() == tok_lower {
         return 1000;
     }
     let zh_score = score_field(entry.name_zh, tok_lower, 320);

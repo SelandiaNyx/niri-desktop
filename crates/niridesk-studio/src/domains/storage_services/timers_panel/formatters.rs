@@ -91,8 +91,8 @@ fn format_schedule_entry(
         .map(|s| sanitize_timer_text(s, MAX_TIMER_SCHEDULE_CHARS))
         .filter(|s| !s.is_empty());
 
-    match (unix_usec.is_some(), dt_opt, rel_usec, rel_clean) {
-        (true, Some(dt), Some(ru), _) => {
+    match (dt_opt, rel_usec, rel_clean) {
+        (Some(dt), Some(ru), _) => {
             let dur = format_timer_duration_localized(ru, locale);
             match (is_next, locale) {
                 (true, UiLocale::ZhCn) => format!("下次运行：{dt}（{dur}后）"),
@@ -101,22 +101,22 @@ fn format_schedule_entry(
                 (false, UiLocale::EnUs) => format!("Last: {dt} ({dur} ago)"),
             }
         }
-        (false, Some(dt), _, Some(rt)) => match (is_next, locale) {
+        (Some(dt), None, Some(rt)) => match (is_next, locale) {
             (true, UiLocale::ZhCn) => format!("下次运行：{dt}（{rt}）"),
             (true, UiLocale::EnUs) => format!("Next: {dt} ({rt})"),
             (false, UiLocale::ZhCn) => format!("上次触发：{dt}（{rt}）"),
             (false, UiLocale::EnUs) => format!("Last: {dt} ({rt})"),
         },
-        (_, Some(dt), _, _) => match (is_next, locale) {
+        (Some(dt), None, None) => match (is_next, locale) {
             (true, UiLocale::ZhCn) => format!("下次运行：{dt}"),
             (true, UiLocale::EnUs) => format!("Next: {dt}"),
             (false, UiLocale::ZhCn) => format!("上次触发：{dt}"),
             (false, UiLocale::EnUs) => format!("Last: {dt}"),
         },
-        (_, None, _, _) if is_next => {
+        (None, _, _) if is_next => {
             tr(locale, "下次运行：未排程", "Next: Not scheduled").to_string()
         }
-        (_, None, _, _) => tr(locale, "上次触发：尚无记录", "Last: Never").to_string(),
+        (None, _, _) => tr(locale, "上次触发：尚无记录", "Last: Never").to_string(),
     }
 }
 

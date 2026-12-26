@@ -32,7 +32,7 @@ pub(in crate::window) struct OobeHandles {
 }
 
 pub(super) fn step_badge_text(step: usize, loc: UiLocale) -> String {
-    let display_step = (step + 1).min(OOBE_STEP_COUNT);
+    let display_step = step.saturating_add(1).min(OOBE_STEP_COUNT);
     match loc {
         UiLocale::ZhCn => format!("步骤 {display_step} / {OOBE_STEP_COUNT}"),
         UiLocale::EnUs => format!("Step {display_step} of {OOBE_STEP_COUNT}"),
@@ -40,7 +40,7 @@ pub(super) fn step_badge_text(step: usize, loc: UiLocale) -> String {
 }
 
 pub(super) fn next_button_label(step: usize, loc: UiLocale) -> &'static str {
-    if step + 1 >= OOBE_STEP_COUNT {
+    if step.saturating_add(1) >= OOBE_STEP_COUNT {
         tr(loc, "开始使用 NiriDesk", "Get Started")
     } else {
         tr(loc, "下一步", "Next")
@@ -339,7 +339,7 @@ pub(in crate::window) fn install_oobe_wizard_overlay(
             ) else {
                 return;
             };
-            let target_step = step.min(OOBE_STEP_COUNT - 1);
+            let target_step = step.min(OOBE_STEP_COUNT.saturating_sub(1));
             step_c.set(target_step);
             let loc = rt_c.theme_state.borrow().locale;
             let live_dots: Vec<gtk4::Box> = dots_w.iter().filter_map(|w| w.upgrade()).collect();
@@ -440,11 +440,11 @@ pub(in crate::window) fn install_oobe_wizard_overlay(
         let next_w = next_btn.downgrade();
         next_btn.connect_clicked(move |_| {
             let cur = step_c.get();
-            if cur + 1 >= OOBE_STEP_COUNT {
+            if cur.saturating_add(1) >= OOBE_STEP_COUNT {
                 dismiss_c(false, true);
                 return;
             }
-            let next = cur + 1;
+            let next = cur.saturating_add(1);
             step_c.set(next);
             let loc = rt_c.theme_state.borrow().locale;
             if let (Some(st), Some(bdg), Some(bk), Some(nx)) = (

@@ -32,7 +32,8 @@
 //! - `fs_codec_tools`: Castagnoli CRC-32C checksum (`crc32c`), Base62 `u128` codec (`b62`), and ZeroMQ RFC 32 Z85 binary-to-text codec (`z85`).
 //! - `hash_radix_tools`: CRC-64/XZ checksum (`crc64`), unsigned 7-bit big-endian MIDI VLQ codec (`vlq`), and Base36 `u128` codec (`b36`).
 //! - `wire_geo_tools`: Consistent Overhead Byte Stuffing (`cobs`), base32 Geohash (`geohash`), and basE91 binary-to-text codec (`b91`).
-//! - `tests`, `tests_v5`, `tests_v6`, `tests_v7`, `tests_v8`, `tests_v9`, `tests_v10`, `tests_v11`, `tests_v12`, `tests_v13`, `tests_v14`, `tests_v15`, `tests_v16`, `tests_v17`, `tests_v18`, `tests_v19`, `tests_v20`, `tests_v21`, `tests_v22`, `tests_v23`, `tests_v24`, `tests_v25`, `tests_v26`, `tests_v27`, `tests_v28`, `tests_v29`, & `tests_v30`: Unit tests covering century leap cron, Bidi labels, `errno` aliases, ports, aspects, `vercmp`, exit codes, `OnCalendar=`, v6 engineering calculators, v7 MIME/ASCII/SemVer tools, v8 MAC/JWT/HTML tools, v9 IP/bits/hex tools, v10 SHA-512/CRC-32/case tools, v11 slug/glob/IEEE-754 tools, v12 `wc`/`rot13`/`dur` tools, v13 `b32`/`json`/`roman` tools, v14 `gcd`/`prime`/`entropy` tools, v15 `lev`/`morse`/`url` tools, v16 `contrast`/`subnet`/`puny` tools, v17 `uuid5`/`b58`/`comb` tools, v18 `ip6`/`b85`/`ham` tools, v19 `cidr6`/`ulid`/`fnv` tools, v20 `uuid7`/`crc16`/`endian` tools, v21 `b64u`/`varint`/`ipint` tools, v22 `adler`/`ieee64`/`mask6` tools, v23 `fletcher`/`ieee16`/`q16` tools, v24 `crc8`/`gray`/`xxh32` tools, v25 `siphash`/`bcd`/`luhn` tools, v26 `damm`/`isbn`/`ean` tools, v27 `verhoeff`/`iban`/`vin` tools, v28 `crc32c`/`b62`/`z85` tools, v29 `crc64`/`vlq`/`b36` tools, and v30 `cobs`/`geohash`/`b91` tools plus Unicode whitespace split safety.
+//! - `rfc_codec_tools`: OpenPGP RFC 4880 §6.1 CRC-24 (`crc24`), RFC 9285 Base45 (`b45`), and unpadded Crockford Base32 (`b32c`).
+//! - `tests`, `tests_v5`, `tests_v6`, `tests_v7`, `tests_v8`, `tests_v9`, `tests_v10`, `tests_v11`, `tests_v12`, `tests_v13`, `tests_v14`, `tests_v15`, `tests_v16`, `tests_v17`, `tests_v18`, `tests_v19`, `tests_v20`, `tests_v21`, `tests_v22`, `tests_v23`, `tests_v24`, `tests_v25`, `tests_v26`, `tests_v27`, `tests_v28`, `tests_v29`, `tests_v30`, & `tests_v31`: Unit tests covering century leap cron, Bidi labels, `errno` aliases, ports, aspects, `vercmp`, exit codes, `OnCalendar=`, v6 engineering calculators, v7 MIME/ASCII/SemVer tools, v8 MAC/JWT/HTML tools, v9 IP/bits/hex tools, v10 SHA-512/CRC-32/case tools, v11 slug/glob/IEEE-754 tools, v12 `wc`/`rot13`/`dur` tools, v13 `b32`/`json`/`roman` tools, v14 `gcd`/`prime`/`entropy` tools, v15 `lev`/`morse`/`url` tools, v16 `contrast`/`subnet`/`puny` tools, v17 `uuid5`/`b58`/`comb` tools, v18 `ip6`/`b85`/`ham` tools, v19 `cidr6`/`ulid`/`fnv` tools, v20 `uuid7`/`crc16`/`endian` tools, v21 `b64u`/`varint`/`ipint` tools, v22 `adler`/`ieee64`/`mask6` tools, v23 `fletcher`/`ieee16`/`q16` tools, v24 `crc8`/`gray`/`xxh32` tools, v25 `siphash`/`bcd`/`luhn` tools, v26 `damm`/`isbn`/`ean` tools, v27 `verhoeff`/`iban`/`vin` tools, v28 `crc32c`/`b62`/`z85` tools, v29 `crc64`/`vlq`/`b36` tools, v30 `cobs`/`geohash`/`b91` tools, and v31 `crc24`/`b45`/`b32c` tools plus Unicode whitespace split safety.
 //!
 //! - **Explicitly does NOT own**: Core crypto/encoding/CIDR tools (`core_tools.rs`) or launcher UI.
 
@@ -58,6 +59,7 @@ mod net_math_tools;
 mod net_port_fixed_tools;
 mod ports_and_display;
 mod ref_tools;
+mod rfc_codec_tools;
 mod sip_bcd_luhn_tools;
 mod sys_codec_tools;
 mod systemd_tools;
@@ -122,6 +124,8 @@ mod tests_v28;
 mod tests_v29;
 #[cfg(test)]
 mod tests_v30;
+#[cfg(test)]
+mod tests_v31;
 
 pub(super) use arch_vercmp::eval_arch_vercmp;
 pub(super) use binary_proto_tools::{eval_crc16, eval_endian, eval_uuid7, eval_uuid7_new};
@@ -147,6 +151,7 @@ pub(super) use net_math_tools::{eval_cidr6, eval_fnv, eval_ulid};
 pub(super) use net_port_fixed_tools::{eval_fletcher, eval_ieee16, eval_q16};
 pub(super) use ports_and_display::{eval_display_aspect, eval_port_lookup};
 pub(super) use ref_tools::{eval_ascii, eval_mime, eval_semver};
+pub(super) use rfc_codec_tools::{eval_b32c, eval_b45, eval_crc24};
 pub(super) use sip_bcd_luhn_tools::{eval_bcd, eval_luhn, eval_siphash};
 pub(super) use sys_codec_tools::{eval_b85, eval_ham, eval_ip6};
 pub(super) use systemd_tools::{eval_exit_status, eval_oncalendar};

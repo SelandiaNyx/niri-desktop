@@ -12,8 +12,9 @@ use niridesk_ipc::UiLocale;
 use niridesk_sys::{BootKernelStatus, BootloaderKind, InstalledKernelEntry};
 
 use super::{
-    bootloader_label, default_snapshot_description, localize_snapper_type,
-    resolve_default_kernel_display, sanitize_error_text, sanitize_snapshot_description,
+    MAX_SNAPSHOT_DESC_BYTES, MAX_SNAPSHOT_DESC_CHARS, bootloader_label,
+    default_snapshot_description, localize_snapper_type, resolve_default_kernel_display,
+    sanitize_error_text, sanitize_snapper_display_field, sanitize_snapshot_description,
 };
 use crate::domains::sanitize::is_bidi_or_invisible_format;
 
@@ -29,8 +30,6 @@ const ALL_17_BIDI_CHARS: [char; 17] = [
 
 /// Matches `sanitize_error_text` cap in `boot_kernels/mod.rs`.
 const MAX_BOOT_ERROR_CHARS: usize = 160;
-/// Backend scalar limit enforced by `niridesk_sys::build_snapper_create_polkit_args`.
-const BACKEND_SNAPPER_DESC_MAX_CHARS: usize = 200;
 
 fn make_kernel_entry(
     id: &str,
@@ -93,7 +92,9 @@ fn boot_kernels_constants_satisfy_compile_time_invariants() {
     const { assert!(ALL_17_BIDI_CHARS.len() == 17) };
     const { assert!(MAX_BOOT_ERROR_CHARS >= 80) };
     const { assert!(MAX_BOOT_ERROR_CHARS <= 512) };
-    const { assert!(BACKEND_SNAPPER_DESC_MAX_CHARS == 200) };
+    const { assert!(MAX_SNAPSHOT_DESC_CHARS == 200) };
+    const { assert!(MAX_SNAPSHOT_DESC_BYTES == 800) };
+    const { assert!(MAX_SNAPSHOT_DESC_CHARS * 4 <= MAX_SNAPSHOT_DESC_BYTES) };
 }
 
 #[test]
@@ -287,10 +288,15 @@ fn sanitize_snapshot_description_strips_controls_all_17_bidi_and_whitespace() {
         );
     }
 
-    // Current behavior: strips control characters directly without collapsing `\n`/`\t` to `' '`.
+    // Whitespace (including CR/LF/TAB/VT/FF/NEL and Unicode spaces) collapses to `' '` before
+    // control stripping, preventing adjacent words from fusing.
     assert_eq!(
         sanitize_snapshot_description("  pre\nupgrade\tcheck\0 ", UiLocale::EnUs),
-        "preupgradecheck"
+        "pre upgrade check"
+    );
+    assert_eq!(
+        sanitize_snapshot_description("a\rb\u{000B}c\u{000C}d\u{0085}e\u{00A0}f", UiLocale::EnUs),
+        "a b c d e f"
     );
     assert_eq!(
         sanitize_snapshot_description("\u{3000}更新前 备份\u{00A0}", UiLocale::ZhCn),
@@ -301,14 +307,59 @@ fn sanitize_snapshot_description_strips_controls_all_17_bidi_and_whitespace() {
         "v1.2 🎉 快照"
     );
 
-    // Current behavior has no length cap matching backend's 200-char Polkit validation limit.
-    let overlong = "a".repeat(BACKEND_SNAPPER_DESC_MAX_CHARS + 50);
-    let sanitized_overlong = sanitize_snapshot_description(&overlong, UiLocale::EnUs);
+    // Exact 200-char / 800-byte backend Polkit caps are respected without truncation.
+    let exact_ascii = "a".repeat(MAX_SNAPSHOT_DESC_CHARS);
     assert_eq!(
-        sanitized_overlong.chars().count(),
-        BACKEND_SNAPPER_DESC_MAX_CHARS + 50
+        sanitize_snapshot_description(&exact_ascii, UiLocale::EnUs),
+        exact_ascii
     );
+    let exact_emoji = "🎉".repeat(MAX_SNAPSHOT_DESC_CHARS);
+    let sanitized_emoji = sanitize_snapshot_description(&exact_emoji, UiLocale::ZhCn);
+    assert_eq!(sanitized_emoji.chars().count(), MAX_SNAPSHOT_DESC_CHARS);
+    assert_eq!(sanitized_emoji.len(), MAX_SNAPSHOT_DESC_BYTES);
+    assert_no_control_or_bidi(&sanitized_emoji);
+
+    // Overlong ASCII and 4-byte emoji inputs truncate to <= 200 chars and <= 800 UTF-8 bytes.
+    let overlong = "a".repeat(MAX_SNAPSHOT_DESC_CHARS + 50);
+    let sanitized_overlong = sanitize_snapshot_description(&overlong, UiLocale::EnUs);
+    assert_eq!(sanitized_overlong.chars().count(), MAX_SNAPSHOT_DESC_CHARS);
+    assert!(sanitized_overlong.len() <= MAX_SNAPSHOT_DESC_BYTES);
+    assert!(sanitized_overlong.ends_with('…'));
     assert_no_control_or_bidi(&sanitized_overlong);
+
+    let overlong_emoji = "🎉".repeat(MAX_SNAPSHOT_DESC_CHARS + 25);
+    let sanitized_overlong_emoji = sanitize_snapshot_description(&overlong_emoji, UiLocale::ZhCn);
+    assert_eq!(
+        sanitized_overlong_emoji.chars().count(),
+        MAX_SNAPSHOT_DESC_CHARS
+    );
+    assert!(sanitized_overlong_emoji.len() <= MAX_SNAPSHOT_DESC_BYTES);
+    assert!(sanitized_overlong_emoji.ends_with('…'));
+    assert_no_control_or_bidi(&sanitized_overlong_emoji);
+}
+
+#[test]
+fn sanitize_snapper_display_field_handles_hostile_noise_and_caps() {
+    let all_17: String = ALL_17_BIDI_CHARS.iter().collect();
+
+    assert_eq!(sanitize_snapper_display_field("", 64), "-");
+    assert_eq!(
+        sanitize_snapper_display_field(&format!(" \r\n\t{all_17}\0\x07\x1b "), 64),
+        "-"
+    );
+    assert_eq!(
+        sanitize_snapper_display_field(&format!("  \u{202E}42\n\t{all_17}\x07  "), 64),
+        "42"
+    );
+    assert_eq!(
+        sanitize_snapper_display_field("root\r\nextra\u{0085}note", 64),
+        "root extra note"
+    );
+    let over = "x".repeat(80);
+    let trunc = sanitize_snapper_display_field(&over, 64);
+    assert_eq!(trunc.chars().count(), 64);
+    assert!(trunc.ends_with('…'));
+    assert_no_control_or_bidi(&trunc);
 }
 
 #[test]
@@ -406,15 +457,39 @@ fn resolve_default_kernel_display_follows_priority_and_fallback_rules() {
         }
     }
 
-    // Current behavior: an `is_default` entry with empty `display_name` returns `""`
-    // rather than falling back to `grub_default_entry` or `"Unspecified"`.
-    let blank_default_name = make_boot_status(
-        BootloaderKind::Grub,
-        vec![make_kernel_entry("linux-blank", "", false, true)],
-        Some("saved-entry"),
+    // Empty/invisible-only `display_name` on the first `is_default` entry falls back to
+    // sanitized `grub_default_entry`, or localized `"Unspecified"` when that is also blank/noise.
+    for blank in ["", "   \t\n  ", "\u{202E}\u{200B}\x07\u{FEFF}"] {
+        let blank_default_name = make_boot_status(
+            BootloaderKind::Grub,
+            vec![make_kernel_entry("linux-blank", blank, false, true)],
+            Some("  \u{202E}saved-entry\n  "),
+        );
+        assert_eq!(
+            resolve_default_kernel_display(&blank_default_name, UiLocale::EnUs),
+            "saved-entry"
+        );
+
+        let all_blank = make_boot_status(
+            BootloaderKind::Grub,
+            vec![make_kernel_entry("linux-blank", blank, false, true)],
+            Some(" \u{200B}\x07 "),
+        );
+        for loc in UiLocale::ALL {
+            let resolved = resolve_default_kernel_display(&all_blank, loc);
+            assert_eq!(resolved, tr(loc, "未指定", "Unspecified"));
+            assert_clean_single_line_copy(loc, resolved);
+        }
+    }
+
+    // Outer controls/Bidi/whitespace are trimmed from a valid `display_name`.
+    let noisy_default = make_boot_status(
+        BootloaderKind::SystemdBoot,
+        vec![make_kernel_entry("linux", " \u{202E}Linux LTS\x07\n ", false, true)],
+        Some("fallback"),
     );
     assert_eq!(
-        resolve_default_kernel_display(&blank_default_name, UiLocale::EnUs),
-        ""
+        resolve_default_kernel_display(&noisy_default, UiLocale::EnUs),
+        "Linux LTS"
     );
 }

@@ -91,9 +91,16 @@ pub(super) fn razer_action_tooltips(
     if read_only_mode {
         let ro = tr(loc, "只读预览模式", "Read-only preview");
         (ro, ro)
-    } else if access != Some(AccessStatus::ReadWrite) {
+    } else if needs_udev_hint(access) {
         let udev_tip = razer_udev_permission_hint(loc);
         (udev_tip, udev_tip)
+    } else if access != Some(AccessStatus::ReadWrite) {
+        let missing = tr(
+            loc,
+            "未检测到 Razer 鼠标控制接口",
+            "Razer mouse control interface not detected",
+        );
+        (missing, missing)
     } else {
         (
             tr(

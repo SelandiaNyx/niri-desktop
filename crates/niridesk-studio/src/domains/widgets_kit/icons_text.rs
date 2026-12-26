@@ -83,7 +83,11 @@ pub fn set_pointer(widget: &impl IsA<gtk4::Widget>) {
 
 /// Create a `gtk4::Image` guaranteed to resolve in the active `GtkIconTheme` (zero missing-glyph boxes).
 pub fn safe_icon(preferred: Option<&str>, fallback: &str) -> gtk4::Image {
-    let name = if let Some(display) = gdk4::Display::default() {
+    // Gate on `is_initialized_main_thread()` because GTK panics if queried from worker or
+    // non-main test threads.
+    let name = if gtk4::is_initialized_main_thread()
+        && let Some(display) = gdk4::Display::default()
+    {
         let theme = gtk4::IconTheme::for_display(&display);
         resolve_safe_icon_name(preferred, fallback, |n| theme.has_icon(n))
     } else {
@@ -104,6 +108,9 @@ pub fn app_icon_widget(preferred: Option<&str>, fallback: &str, pixel_size: i32)
             if path.is_file() {
                 return Some(gtk4::Image::from_file(path));
             }
+        }
+        if !gtk4::is_initialized_main_thread() {
+            return None;
         }
         let display = gdk4::Display::default()?;
         let theme = gtk4::IconTheme::for_display(&display);
