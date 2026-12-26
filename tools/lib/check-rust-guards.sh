@@ -2,7 +2,7 @@
 # Static Rust safety, Zero-GTK isolation, ABI floor, and CSS dialect audit helpers for `check.sh`.
 # Runs `check_rust_production_guards` against `Cargo.toml` and `crates/*/src` (workspace lints,
 # zero-GTK boundaries, GTK 4.12 / Adw 1.5 ABI floors, flattened CSS, bounded/atomic I/O, safe
-# thread/command spawning, Bidi parity, and forbidden unsafe APIs).
+# thread/command spawning, Bidi parity, unsafe APIs, and non-main env mutations).
 # Boundaries: sourced library only; reports via caller's `step_ok` and `step_fail`.
 # shellcheck disable=SC2154
 
@@ -181,7 +181,7 @@ check_rust_production_guards() {
     local cand_file=""
     while IFS= read -r -d '' cand_file; do
         [[ -n "${cand_file}" ]] && candidate_rs+=("${cand_file}")
-    done < <({ printf '%s\0' "${prod_rs[@]}" | xargs -0 grep -lZE 'todo|unimplemented|pci-0000_00_02_0|pci-0000_03_00_0|0000:00:02\.0|0000:03:00\.0|/home/SelandiaNyx|"(DP-6|HDMI-A-1|eDP-1)"|(^|[^A-Za-z0-9_])(tokio::|std::)?fs::read(_to_string)?\(|(^|[^A-Za-z0-9_])(tokio::|std::)?fs::write[[:space:]]*\(|(^|[^A-Za-z0-9_])(tokio::|std::)?fs::copy[[:space:]]*\(|(^|[^A-Za-z0-9_])(tokio::fs::|std::fs::|fs::)?File::create[[:space:]]*\(|(^|[^A-Za-z0-9_])(std::)?thread::spawn[[:space:]]*\(|\.(wait_with_)?output[[:space:]]*\(\)|(^|[^A-Za-z0-9_])(Std|Tokio)?Command::new[[:space:]]*\([[:space:]]*"|(^|[^A-Za-z0-9_])(from_utf8_unchecked|mem::(forget|uninitialized)|fs::(hard_link|soft_link)|unix::fs::symlink)[[:space:]]*\(|202[AaEe]' 2>/dev/null || true; })
+    done < <({ printf '%s\0' "${prod_rs[@]}" | xargs -0 grep -lZE 'todo|unimplemented|pci-0000_00_02_0|pci-0000_03_00_0|0000:00:02\.0|0000:03:00\.0|/home/SelandiaNyx|"(DP-6|HDMI-A-1|eDP-1)"|(^|[^A-Za-z0-9_])(tokio::|std::)?fs::read(_to_string)?\(|(^|[^A-Za-z0-9_])(tokio::|std::)?fs::write[[:space:]]*\(|(^|[^A-Za-z0-9_])(tokio::|std::)?fs::copy[[:space:]]*\(|(^|[^A-Za-z0-9_])(tokio::fs::|std::fs::|fs::)?File::create[[:space:]]*\(|(^|[^A-Za-z0-9_])(std::)?thread::spawn[[:space:]]*\(|\.(wait_with_)?output[[:space:]]*\(\)|(^|[^A-Za-z0-9_])(Std|Tokio)?Command::new[[:space:]]*\([[:space:]]*"|(^|[^A-Za-z0-9_])(from_utf8_unchecked|mem::(forget|uninitialized)|fs::(hard_link|soft_link)|unix::fs::symlink)[[:space:]]*\(|(^|[^A-Za-z0-9_])(std::)?env::(set_var|remove_var)[[:space:]]*\(|202[AaEe]' 2>/dev/null || true; })
 
     local stub_hits=()
     local hardcode_hits=()
@@ -195,6 +195,7 @@ check_rust_production_guards() {
     local bare_cmd_hits=()
     local bidi_parity_hits=()
     local unsafe_api_hits=()
+    local env_mut_hits=()
     local bidi_audited_count=0
     if (( ${#candidate_rs[@]} > 0 )) && command -v awk >/dev/null 2>&1; then
         local tag="" hit_file="" hit_line="" hit_text=""
@@ -214,6 +215,7 @@ check_rust_production_guards() {
                 BARE_CMD) bare_cmd_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
                 BIDI_PARITY) bidi_parity_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
                 UNSAFE_API) unsafe_api_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
+                ENV_MUT) env_mut_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
                 BIDI_COUNT) bidi_audited_count="${hit_file}" ;;
             esac
         done < <(LC_ALL=C awk '
@@ -495,6 +497,10 @@ check_rust_production_guards() {
                     code_no_str ~ /(^|[^A-Za-z0-9_])(from_utf8_unchecked|mem::(forget|uninitialized)|fs::(hard_link|soft_link)|unix::fs::symlink)[[:space:]]*\(/) {
                     printf "UNSAFE_API\t%s\t%d\t%s\n", FILENAME, FNR, $0
                 }
+                if (!skip_unbounded_io && FILENAME !~ /(^|\/)(main|tests[^\/]*)\.rs$/ &&
+                    code_no_str ~ /(^|[^A-Za-z0-9_])(std::)?env::(set_var|remove_var)[[:space:]]*\(/) {
+                    printf "ENV_MUT\t%s\t%d\t%s\n", FILENAME, FNR, $0
+                }
                 if (!skip_unbounded_io && code_with_str != "") {
                     u_code = toupper(code_with_str)
                     if (u_code ~ /202[AE]/) {
@@ -630,6 +636,16 @@ check_rust_production_guards() {
         local uah=""
         for uah in "${unsafe_api_hits[@]}"; do
             step_fail "Forbidden unsafe API in production Rust code (use checked UTF-8, ManuallyDrop, MaybeUninit, or niridesk_sys::fs_safe): ${uah}"
+        done
+    fi
+
+    # Env-Mut Gate: forbid `env::(set_var|remove_var)(` outside `*/main.rs` (process-global UB across threads).
+    if (( ${#env_mut_hits[@]} == 0 )); then
+        step_ok "Zero non-main env::set_var()/env::remove_var() calls in production Rust code (${bounded_io_count} files)"
+    else
+        local emh=""
+        for emh in "${env_mut_hits[@]}"; do
+            step_fail "Forbidden non-main env::set_var()/env::remove_var() in production Rust code (pass env via Command::env instead): ${emh}"
         done
     fi
 

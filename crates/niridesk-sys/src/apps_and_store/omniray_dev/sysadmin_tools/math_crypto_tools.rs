@@ -22,6 +22,7 @@
 
 use crate::apps_and_store::omniray_dev::MAX_DEV_INPUT_BYTES;
 use crate::apps_and_store::omniray_eval::OmniEvalResult;
+use crate::text_sanitize::is_bidi_or_invisible_format;
 
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 const B58_ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
@@ -41,21 +42,8 @@ const NS_X500: [u8; 16] = [
     0x6b, 0xa7, 0xb8, 0x14, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8,
 ];
 
-/// Canonical 17 Unicode Bidi/BOM/ZWSP format characters rejected from untrusted inputs/outputs.
-fn is_bidi_or_invisible(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
 fn has_control_or_bidi(s: &str) -> bool {
-    s.chars().any(|c| c.is_control() || is_bidi_or_invisible(c))
+    s.chars().any(|c| c.is_control() || is_bidi_or_invisible_format(c))
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {

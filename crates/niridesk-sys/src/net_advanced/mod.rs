@@ -37,17 +37,7 @@ pub(super) const PROXY_ALLOWED_SCHEMES: &[&str] =
     &["http", "https", "socks4", "socks4a", "socks5", "socks5h"];
 
 /// Match the canonical 17 invisible Unicode Bidi/ZWSP/BOM format characters.
-pub(super) const fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
+pub(super) use crate::text_sanitize::is_bidi_or_invisible_format as is_bidi_format_char;
 
 /// Reject empty, slash-bearing, whitespace, or control-character interface names.
 pub(super) fn is_valid_wg_iface(name: &str) -> bool {

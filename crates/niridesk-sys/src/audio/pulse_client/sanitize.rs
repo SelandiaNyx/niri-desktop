@@ -15,20 +15,6 @@ pub(in crate::audio) const MAX_AUDIO_DESC_CHARS: usize = 256;
 /// Maximum character length for short audio metadata (`binary_name`, `icon_name`, `driver`, `bus_raw`, version).
 pub(in crate::audio) const MAX_AUDIO_META_CHARS: usize = 128;
 
-/// Return `true` for the canonical 17 Unicode Bidi control/isolate marks and zero-width format chars
-/// (`U+061C`, `U+200B..=U+200F`, `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`, `U+FEFF`).
-fn is_bidi_or_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
 /// Strip Bidi/format and control characters, collapse whitespace into single ASCII spaces,
 /// trim edges, and truncate to `max_chars` Unicode scalar values. Returns `None` if empty.
 pub(in crate::audio) fn sanitize_audio_text(raw: &str, max_chars: usize) -> Option<String> {
@@ -40,7 +26,7 @@ pub(in crate::audio) fn sanitize_audio_text(raw: &str, max_chars: usize) -> Opti
     let mut count = 0_usize;
 
     for ch in raw.chars() {
-        if is_bidi_or_format_char(ch) {
+        if crate::text_sanitize::is_bidi_or_invisible_format(ch) {
             continue;
         }
         // Check whitespace BEFORE `is_control()` because `\t`, `\n`, `\r`, `\x0B`, `\x0C` match both.

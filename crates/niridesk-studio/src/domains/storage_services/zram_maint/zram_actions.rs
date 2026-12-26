@@ -19,7 +19,7 @@ use niridesk_sys::{
 };
 
 use crate::domains::DomainCoordinator;
-use crate::domains::sanitize::sanitize_single_line as sanitize_display_text;
+use niridesk_sys::text_sanitize::sanitize_single_line as sanitize_display_text;
 use crate::runtime::StudioRuntime;
 
 use super::super::{confirm_destructive_with_cancel, confirm_suggested};

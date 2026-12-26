@@ -25,18 +25,8 @@ pub(super) const MAX_TAG_CHARS: usize = 64;
 pub(super) const MAX_TAGS: usize = 64;
 pub(super) const MAX_CONTENT_RATING_CHARS: usize = 32;
 
-/// Return `true` for Unicode Bidi override/isolate marks and invisible zero-width format chars.
-pub(in crate::wallpaper_engine::scanner) fn is_bidi_or_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
+/// Re-export of the canonical 17 Unicode Bidi override/isolate and invisible format predicate.
+pub(in crate::wallpaper_engine::scanner) use crate::text_sanitize::is_bidi_or_invisible_format as is_bidi_or_format_char;
 
 /// Strip Bidi/format and control characters, collapse whitespace runs into single spaces
 /// (checked BEFORE `is_control()` so `\t`/`\n`/`\r` do not glue tokens), trim, and cap length.

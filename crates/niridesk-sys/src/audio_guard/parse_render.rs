@@ -9,36 +9,11 @@ use super::{UsbAudioSinkGuardInfo, compute_usb_headroom_for_rate};
 /// Return `true` for control chars, Unicode Bidi control/isolate marks, and invisible zero-width
 /// format chars (`U+061C`, `U+200B..=U+200F`, `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`, `U+FEFF`).
 fn is_bidi_or_control(ch: char) -> bool {
-    ch.is_control()
-        || matches!(
-            ch,
-            '\u{061C}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2060}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{FEFF}'
-        )
+    ch.is_control() || crate::text_sanitize::is_bidi_or_invisible_format(ch)
 }
 
 fn sanitize_display_name(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut prev_ws = false;
-    for ch in raw.chars() {
-        if ch.is_whitespace() {
-            if !out.is_empty() && !prev_ws {
-                out.push(' ');
-                prev_ws = true;
-            }
-            continue;
-        }
-        if is_bidi_or_control(ch) {
-            continue;
-        }
-        out.push(ch);
-        prev_ws = false;
-    }
-    out.trim().to_string()
+    crate::text_sanitize::sanitize_single_line(raw, usize::MAX)
 }
 
 fn parse_rate_value(val: &Value) -> Option<u32> {

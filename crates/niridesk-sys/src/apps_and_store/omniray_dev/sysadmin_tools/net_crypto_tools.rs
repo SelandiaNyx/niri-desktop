@@ -29,6 +29,7 @@ use serde_json::{Map, Value};
 
 use crate::apps_and_store::omniray_eval::OmniEvalResult;
 use crate::apps_and_store::omniray_snippets::unix_secs_to_ymd_hms;
+use crate::text_sanitize::is_bidi_or_invisible_format;
 
 const MAX_MAC_INPUT_BYTES: usize = 32;
 const MAX_JWT_INPUT_BYTES: usize = 4096;
@@ -41,24 +42,11 @@ const MAX_HTML_ENTITY_BODY_BYTES: usize = 12;
 const MIN_ISO_UNIX_SECS: i64 = -62_135_596_800; // 0000-01-01T00:00:00Z
 const MAX_ISO_UNIX_SECS: i64 = 253_402_300_799; // 9999-12-31T23:59:59Z
 
-/// Canonical 17 Unicode Bidi/BOM/ZWSP format characters stripped from untrusted display strings.
-fn is_bidi_or_invisible(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
 fn sanitize_display(raw: &str, max_chars: usize) -> String {
     let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
     let mut count = 0usize;
     for ch in raw.chars() {
-        if is_bidi_or_invisible(ch) || ch.is_control() {
+        if is_bidi_or_invisible_format(ch) || ch.is_control() {
             continue;
         }
         if count >= max_chars {
@@ -327,7 +315,7 @@ fn decode_numeric_entity(body: &str) -> Option<char> {
         digits.parse::<u32>().ok()?
     };
     let ch = char::from_u32(cp)?;
-    if ch.is_control() || is_bidi_or_invisible(ch) {
+    if ch.is_control() || is_bidi_or_invisible_format(ch) {
         return None;
     }
     Some(ch)

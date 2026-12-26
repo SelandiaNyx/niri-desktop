@@ -27,7 +27,7 @@ const MAX_STATUS_PATH_CHARS: usize = 240;
 /// Maximum scalar count (including trailing `'…'`) for sanitized status/toast error strings.
 const MAX_STATUS_ERROR_CHARS: usize = 240;
 
-use crate::domains::sanitize::sanitize_single_line as sanitize_status_text;
+use niridesk_sys::text_sanitize::sanitize_single_line as sanitize_status_text;
 
 fn format_greeter_synced_msg(target: &Path, loc: UiLocale) -> String {
     let raw = target.to_string_lossy();

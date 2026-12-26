@@ -26,6 +26,7 @@
 
 use crate::apps_and_store::omniray_dev::MAX_DEV_INPUT_BYTES;
 use crate::apps_and_store::omniray_eval::OmniEvalResult;
+use crate::text_sanitize::is_bidi_or_invisible_format;
 
 const MAX_DUR_INPUT_BYTES: usize = 128;
 
@@ -35,19 +36,6 @@ const MS_PER_MIN: u128 = 60 * MS_PER_SEC;
 const MS_PER_HOUR: u128 = 60 * MS_PER_MIN;
 const MS_PER_DAY: u128 = 24 * MS_PER_HOUR;
 const MS_PER_WEEK: u128 = 7 * MS_PER_DAY;
-
-/// Canonical 17 Unicode Bidi/BOM/ZWSP format characters stripped from untrusted text.
-fn is_bidi_or_invisible(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
 
 /// Evaluate `wc <text>` returning char/byte/word counts plus ASCII, non-ASCII, and UTF-16 counts.
 pub(in crate::apps_and_store::omniray_dev) fn eval_wc(arg: &str) -> Option<OmniEvalResult> {
@@ -94,7 +82,7 @@ pub(in crate::apps_and_store::omniray_dev) fn eval_rot13(arg: &str) -> Option<Om
 
     let mut out = String::with_capacity(arg.len());
     for ch in arg.chars() {
-        if ch.is_control() || is_bidi_or_invisible(ch) {
+        if ch.is_control() || is_bidi_or_invisible_format(ch) {
             continue;
         }
         out.push(rot13_char(ch));

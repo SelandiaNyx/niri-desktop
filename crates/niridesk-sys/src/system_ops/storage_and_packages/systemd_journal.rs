@@ -14,29 +14,17 @@ use serde_json::Value;
 use crate::cmd_env::{SessionEnvScope, sanitized_tokio_command};
 use crate::polkit::{PkexecError, run_command_output_bounded_async};
 use crate::system_ops::{SystemOpsError, is_safe_systemd_unit_name};
+use crate::text_sanitize::is_bidi_or_invisible_format;
 
 const MAX_JOURNAL_ENTRIES: usize = 2000;
 const MAX_JOURNAL_ARRAY_BYTES: usize = 64 * 1024;
 const MAX_SYSTEMD_UNITS: usize = 4096;
 
-/// Canonical 17-character Bidi / invisible format character predicate.
-pub(super) fn is_bidi_or_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
 /// Strip control and canonical 17-char Bidi/format characters and cap UTF-8 byte length.
 pub(super) fn sanitize_single_line_text(raw: &str, max_bytes: usize) -> String {
     let mut out = String::with_capacity(raw.len().min(max_bytes));
     for ch in raw.chars() {
-        if ch.is_control() || is_bidi_or_format_char(ch) {
+        if ch.is_control() || is_bidi_or_invisible_format(ch) {
             continue;
         }
         if out.len().saturating_add(ch.len_utf8()) > max_bytes {
@@ -333,7 +321,7 @@ pub fn sanitize_journal_message(raw: &str) -> String {
     let decoded = String::from_utf8_lossy(&cleaned);
     let mut out = String::with_capacity(decoded.len());
     for ch in decoded.chars() {
-        if is_bidi_or_format_char(ch) || ('\u{0080}'..='\u{009F}').contains(&ch) {
+        if is_bidi_or_invisible_format(ch) || ('\u{0080}'..='\u{009F}').contains(&ch) {
             continue;
         }
         out.push(ch);

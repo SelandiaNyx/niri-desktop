@@ -70,18 +70,8 @@ pub struct CustomWindowRule {
     pub enabled: bool,
 }
 
-/// Return `true` for the canonical 17 Unicode Bidi override/isolate and zero-width format chars.
-pub(crate) fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
+/// Canonical 17 Unicode Bidi override/isolate and zero-width format chars.
+pub(crate) use crate::text_sanitize::is_bidi_or_invisible_format as is_bidi_format_char;
 
 /// Escape an arbitrary string for safe placement inside a double-quoted KDL literal `"..."`.
 /// Strips NUL, remaining ASCII control chars, and canonical 17-char Unicode Bidi format controls.

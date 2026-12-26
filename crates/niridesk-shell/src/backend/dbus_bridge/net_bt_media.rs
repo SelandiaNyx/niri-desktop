@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
 use niridesk_sys::{BluetoothSnapshot, BluezClient, NetworkManagerClient};
 use tokio::sync::mpsc;
 
@@ -11,25 +12,13 @@ use crate::state::UiEvent;
 
 const MAX_OSD_MEDIA_CHARS: usize = 96;
 
-fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
 /// Strip control and Unicode Bidi chars, collapse whitespace runs, trim, and cap length.
 pub(super) fn sanitize_osd_text(raw: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut prev_ws = true;
     let mut count = 0_usize;
     for ch in raw.chars() {
-        if ch.is_control() || is_bidi_format_char(ch) {
+        if ch.is_control() || is_bidi_or_invisible_format(ch) {
             continue;
         }
         if ch.is_whitespace() {

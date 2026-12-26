@@ -8,6 +8,8 @@
 //! - **Explicitly does NOT touch**: Regex AST compilation (`regex_vm/`), SQLite queries, or
 //!   quiet-hours DND scheduling (`dnd_schedule.rs`).
 
+use crate::text_sanitize::is_bidi_or_invisible_format;
+
 /// Maximum notification rules compiled, imported, loaded, or persisted (aligned with SQLite).
 pub(super) const MAX_NOTIFICATION_RULES: usize = 512;
 /// Maximum byte length of any notification rule ID (aligned with SQLite).
@@ -21,19 +23,6 @@ const MAX_RULE_ID_SLUG_CHARS: usize = 96;
 /// Maximum cumulative regex VM evaluation steps across all rules for a single notification.
 pub(super) const MAX_EVAL_TOTAL_STEPS: usize = 262_144;
 
-/// Return `true` for the canonical 17 Unicode Bidi override/isolate and invisible format chars.
-pub(super) fn is_bidi_or_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
 /// Sanitize rule display text: strip canonical 17 Bidi/format chars, collapse whitespace BEFORE
 /// `is_control()` (so `\t`/`\n`/`\r` turn into single spaces instead of gluing adjacent tokens),
 /// strip remaining control characters, trim, and cap at `max_chars`.
@@ -46,7 +35,7 @@ pub(super) fn sanitize_notification_rule_label(raw: &str, max_chars: usize) -> S
     let mut count = 0_usize;
 
     for ch in raw.chars() {
-        if is_bidi_or_format_char(ch) {
+        if is_bidi_or_invisible_format(ch) {
             continue;
         }
         // Check whitespace BEFORE `is_control()` so `\t`/`\n`/`\r` become spaces, not token glue.
@@ -122,7 +111,7 @@ pub(super) fn sanitize_swaync_rule_id(raw_key: &str) -> String {
         && raw_key.len() <= MAX_NOTIFICATION_RULE_ID_BYTES
         && !raw_key
             .chars()
-            .any(|c| c.is_control() || is_bidi_or_format_char(c));
+            .any(|c| c.is_control() || is_bidi_or_invisible_format(c));
     if is_safe {
         return raw_key.to_string();
     }

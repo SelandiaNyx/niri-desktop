@@ -229,27 +229,16 @@ const fn default_true() -> bool {
 
 const MAX_PPD_PROFILE_BYTES: usize = 64;
 
-/// Canonical 17 Unicode Bidi override/isolate marks and invisible zero-width format characters.
-pub(super) fn is_bidi_or_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
 /// Validate and normalize an optional PPD profile slug (rejecting control/whitespace/Bidi).
 pub(super) fn sanitize_power_profile(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.len() > MAX_PPD_PROFILE_BYTES
-        || trimmed
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || is_bidi_or_format_char(c))
+        || trimmed.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || crate::text_sanitize::is_bidi_or_invisible_format(c)
+        })
     {
         return None;
     }

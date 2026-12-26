@@ -61,15 +61,7 @@ pub(super) fn command_in_path(bin: &str) -> bool {
 /// Return `true` for the canonical 17 Unicode Bidi control/isolate marks and invisible zero-width
 /// format chars (`U+061C`, `U+200B..=200F`, `U+202A..=202E`, `U+2060`, `U+2066..=2069`, `U+FEFF`).
 pub(super) const fn is_bidi_or_format_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
+    crate::text_sanitize::is_bidi_or_invisible_format(ch)
 }
 
 /// Strip ANSI OSC (`\x1b]...\x07` or `\x1b]...\x1b\\`) and CSI (`\x1b[...[@-~]`) escape sequences,

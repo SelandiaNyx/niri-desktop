@@ -46,15 +46,7 @@ pub fn default_user_autostart_dir() -> Result<PathBuf, SystemOpsError> {
 /// Return `true` for Unicode Bidi override/isolate marks and invisible zero-width format chars
 /// that are not classified as `char::is_control()`.
 pub(super) fn is_bidi_or_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
+    crate::text_sanitize::is_bidi_or_invisible_format(c)
 }
 
 /// Strictly validate an XDG desktop entry filename (`<name>.desktop`, no path separators,
@@ -91,9 +83,7 @@ pub fn validate_desktop_id(desktop_id: &str) -> Result<(), SystemOpsError> {
 /// Preserves interior spaces and valid Unicode/CJK text so `Exec=` arguments and localized
 /// display names remain faithful while blocking INI key injection and Bidi spoofing.
 pub(super) fn sanitize_desktop_value(raw: &str) -> String {
-    raw.chars()
-        .filter(|&c| !c.is_control() && !is_bidi_or_format_char(c))
-        .collect::<String>()
+    crate::text_sanitize::strip_bidi_and_controls(raw, usize::MAX)
         .trim()
         .to_string()
 }

@@ -112,15 +112,7 @@ where
 /// Canonical 17-character Unicode Bidi override/isolate and invisible zero-width format filter.
 #[inline]
 pub(super) fn is_bidi_or_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
+    crate::text_sanitize::is_bidi_or_invisible_format(c)
 }
 
 /// Sanitize untrusted single-line D-Bus display text with whitespace-first ordering.
@@ -130,58 +122,7 @@ pub(super) fn is_bidi_or_format_char(c: char) -> bool {
 /// Strips all 17 canonical Bidi/format marks and remaining control chars, truncating to at most
 /// `max_chars` Unicode scalar values (reserving one slot for `'…'` when truncated).
 pub(super) fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-
-    let mut cleaned = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    let mut pending_space = false;
-    let mut char_count = 0_usize;
-    let mut truncated = false;
-
-    for ch in raw.chars() {
-        if is_bidi_or_format_char(ch) {
-            continue;
-        }
-        // Check whitespace BEFORE `is_control()` because `\t`, `\n`, `\r`, `\x0B`, `\x0C` match both.
-        if matches!(ch, '\r' | '\n' | '\t') || ch.is_whitespace() {
-            if !cleaned.is_empty() {
-                pending_space = true;
-            }
-            continue;
-        }
-        if ch.is_control() {
-            continue;
-        }
-        if pending_space {
-            if char_count >= max_chars {
-                truncated = true;
-                break;
-            }
-            cleaned.push(' ');
-            char_count += 1;
-            pending_space = false;
-        }
-        if char_count >= max_chars {
-            truncated = true;
-            break;
-        }
-        cleaned.push(ch);
-        char_count += 1;
-    }
-
-    if !truncated {
-        return cleaned;
-    }
-
-    while char_count >= max_chars && cleaned.pop().is_some() {
-        char_count -= 1;
-    }
-    while cleaned.ends_with(' ') {
-        cleaned.pop();
-    }
-    cleaned.push('…');
-    cleaned
+    crate::text_sanitize::sanitize_single_line(raw, max_chars)
 }
 
 /// Validate and bound an untrusted media artwork URL (`https://`, `http://`, or `file://` only).

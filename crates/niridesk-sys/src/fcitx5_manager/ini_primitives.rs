@@ -9,19 +9,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use crate::system_ops::{SystemOpsError, create_config_backup_bytes};
-
-/// Match the canonical 17 invisible Unicode Bidi/ZWSP/BOM format characters.
-pub(super) const fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
+use crate::text_sanitize::is_bidi_or_invisible_format as is_bidi_format_char;
 
 /// Strip ASCII/C1 control characters and canonical 17 Bidi/ZWSP/BOM chars within `max_bytes`.
 pub(super) fn strip_bidi_and_control(raw: &str, max_bytes: usize) -> String {

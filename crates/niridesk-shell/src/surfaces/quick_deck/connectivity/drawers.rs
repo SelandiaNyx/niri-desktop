@@ -13,6 +13,7 @@ use std::hash::{Hash, Hasher};
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::{StudioTab, UiLocale};
+use niridesk_sys::text_sanitize::sanitize_single_line;
 use niridesk_sys::{BluetoothDeviceInfo, NetworkStatus};
 
 use super::ConnectivitySection;
@@ -22,37 +23,8 @@ use crate::surfaces::quick_deck::{
     make_ellipsized_list_row, send_open_studio_card, set_accessible_tooltip, set_active_class,
 };
 
-fn is_bidi_or_control(ch: char) -> bool {
-    ch.is_control()
-        || matches!(
-            ch,
-            '\u{061C}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2060}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{FEFF}'
-        )
-}
-
 pub(super) fn sanitize_device_display_name(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut last_was_space = true;
-    for ch in raw.chars() {
-        if ch.is_whitespace() {
-            if !last_was_space {
-                out.push(' ');
-                last_was_space = true;
-            }
-        } else if !is_bidi_or_control(ch) {
-            out.push(ch);
-            last_was_space = false;
-        }
-    }
-    if out.ends_with(' ') {
-        out.pop();
-    }
-    out
+    sanitize_single_line(raw, usize::MAX)
 }
 
 fn set_user_content_class(widget: &impl IsA<gtk4::Widget>, is_user_content: bool) {

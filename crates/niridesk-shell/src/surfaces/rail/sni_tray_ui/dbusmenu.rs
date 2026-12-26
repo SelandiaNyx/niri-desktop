@@ -22,19 +22,7 @@ use super::super::{ActiveRailPopoverSlot, present_rail_popover, retire_existing_
 use super::icon_resolve::is_safe_icon_lookup_name;
 use crate::state::UiEvent;
 
-/// Return `true` for Unicode Bidi isolate/embedding/override/mark format characters that could
-/// spoof menu or tray label ordering from untrusted D-Bus peers.
-pub(super) const fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
+pub(super) use niridesk_sys::text_sanitize::is_bidi_or_invisible_format as is_bidi_format_char;
 
 const MAX_TRAY_TEXT_CHARS: usize = 256;
 

@@ -29,7 +29,7 @@ const TILE_TOOLTIP_MAX_CHARS: usize = 160;
 const EMPTY_RAW_FALLBACK: &str = "—";
 
 /// Re-export the shared single-line sanitizer for tile labels and tooltips.
-pub(super) use crate::domains::sanitize::sanitize_single_line as sanitize_tile_display_text;
+pub(super) use niridesk_sys::text_sanitize::sanitize_single_line as sanitize_tile_display_text;
 
 #[derive(Clone)]
 pub(super) struct QuickTileWidgets {
@@ -293,7 +293,7 @@ mod tests {
     use niridesk_design::validate_single_language_copy;
     use niridesk_ipc::{StudioTab, UiLocale};
 
-    use crate::domains::sanitize::is_bidi_or_invisible_format;
+    use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
 
     use super::{
         TILE_LABEL_MAX_CHARS, TILE_TOOLTIP_MAX_CHARS, format_health_tile_tooltip,

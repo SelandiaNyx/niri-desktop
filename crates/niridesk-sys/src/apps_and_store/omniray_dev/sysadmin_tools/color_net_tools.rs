@@ -23,6 +23,7 @@ use std::net::Ipv4Addr;
 
 use crate::apps_and_store::omniray_dev::MAX_DEV_INPUT_BYTES;
 use crate::apps_and_store::omniray_eval::OmniEvalResult;
+use crate::text_sanitize::is_bidi_or_invisible_format;
 
 const MAX_DOMAIN_LEN: usize = 253;
 const MAX_LABEL_LEN: usize = 63;
@@ -39,21 +40,8 @@ const PUNY_INITIAL_BIAS: u32 = 72;
 const PUNY_INITIAL_N: u32 = 0x80;
 const PUNY_DELIMITER: char = '-';
 
-/// Canonical 17 Unicode Bidi/BOM/ZWSP format characters rejected from untrusted inputs/outputs.
-fn is_bidi_or_invisible(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
 fn has_control_or_bidi(s: &str) -> bool {
-    s.chars().any(|c| c.is_control() || is_bidi_or_invisible(c))
+    s.chars().any(|c| c.is_control() || is_bidi_or_invisible_format(c))
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {
@@ -382,7 +370,7 @@ fn punycode_decode(encoded: &str) -> Option<String> {
         n = n.checked_add(i / next_len)?;
         i %= next_len;
         let ch = char::from_u32(n)?;
-        if ch.is_control() || is_bidi_or_invisible(ch) {
+        if ch.is_control() || is_bidi_or_invisible_format(ch) {
             return None;
         }
         let insert_pos = usize::try_from(i).ok()?;

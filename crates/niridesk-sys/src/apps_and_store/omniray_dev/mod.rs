@@ -19,7 +19,8 @@
 //!       code (`morse`), & offline RFC 3986 URL decomposer (`url`), and WCAG 2.1 contrast ratio
 //!       (`contrast`), IPv4 CIDR subnet splitter (`subnet`), & RFC 3492 Punycode IDN (`puny`), and
 //!       deterministic RFC 4122/9562 UUID v5 (`uuid5`), Bitcoin/IPFS Base58 (`b58`), & exact checked
-//!       `u128` combinatorics (`comb`).
+//!       `u128` combinatorics (`comb`), and RFC 5952 IPv6 inspector (`ip6`), Adobe Ascii85 (`b85`),
+//!       & bitwise/scalar Hamming distance (`ham`).
 //! - **Explicitly does NOT own**: Math/unit/timestamp evaluation (`omniray_eval/`), CSS color
 //!   parsing (`omniray_colors.rs`), or GTK4 launcher rendering (`niridesk-shell`).
 //! - **Safety & anti-hijack invariants**:
@@ -31,7 +32,7 @@
 //!     `"mime"`, `"ascii"`, `"semver"`, `"mac"`, `"jwt"`, `"html"`, `"ip"`, `"bits"`, `"hex"`,
 //!     `"sha512"`, `"crc32"`, `"case"`, `"slug"`, `"glob"`, `"ieee"`, `"wc"`, `"rot13"`, `"dur"`,
 //!     `"b32"`, `"json"`, `"roman"`, `"gcd"`, `"prime"`, `"entropy"`, `"lev"`, `"morse"`, `"url"`,
-//!     `"contrast"`, `"subnet"`, `"puny"`, `"uuid5"`, `"b58"`, `"comb"`)
+//!     `"contrast"`, `"subnet"`, `"puny"`, `"uuid5"`, `"b58"`, `"comb"`, `"ip6"`, `"b85"`, `"ham"`)
 //!     never hijack desktop app search.
 //!   - Bounded input sizes (`MAX_DEV_INPUT_BYTES = 4096`) and strict non-panicking parsing.
 
@@ -117,6 +118,9 @@ pub fn try_eval_dev_tool(trimmed: &str) -> Option<OmniEvalResult> {
             "uuid5" => return sysadmin_tools::eval_uuid5(arg.trim()),
             "b58" => return sysadmin_tools::eval_b58(arg),
             "comb" => return sysadmin_tools::eval_comb(arg.trim()),
+            "ip6" => return sysadmin_tools::eval_ip6(arg.trim()),
+            "b85" => return sysadmin_tools::eval_b85(arg),
+            "ham" => return sysadmin_tools::eval_ham(arg.trim()),
             _ => {}
         }
     }

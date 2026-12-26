@@ -3,27 +3,6 @@
 
 use crate::system_ops::SystemOpsError;
 
-/// Return `true` for Unicode Bidi control/isolate marks and invisible zero-width format chars
-/// (`U+061C`, `U+200B..=U+200F`, `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`, `U+FEFF`).
-fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
-fn sanitize_error_token(raw: &str, max_chars: usize) -> String {
-    raw.chars()
-        .filter(|&c| !c.is_control() && !is_bidi_format_char(c))
-        .take(max_chars)
-        .collect()
-}
-
 /// Validate a Transparent Huge Pages policy string (`"madvise"`, `"always"`, or `"never"`).
 pub fn validate_thp_mode(mode: &str) -> Result<&'static str, SystemOpsError> {
     match mode.trim() {
@@ -32,7 +11,7 @@ pub fn validate_thp_mode(mode: &str) -> Result<&'static str, SystemOpsError> {
         "never" => Ok("never"),
         other => Err(SystemOpsError::Validation(format!(
             "invalid THP mode '{}' (expected madvise, always, or never)",
-            sanitize_error_token(other, 32)
+            crate::text_sanitize::strip_bidi_and_controls(other, 32)
         ))),
     }
 }

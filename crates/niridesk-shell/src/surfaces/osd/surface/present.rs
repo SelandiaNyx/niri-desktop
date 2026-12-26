@@ -14,6 +14,7 @@ use std::path::Path;
 use gtk4::prelude::*;
 use niridesk_design::{Rgb, tr};
 use niridesk_ipc::{OsdPayload, UiLocale};
+use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
 
 use super::MicroOsdSurface;
 use crate::surfaces::osd::stage_projection::{
@@ -56,21 +57,6 @@ pub(super) fn resolve_desktop_mode_view_model(mode_key: &str, locale: UiLocale) 
     }
 }
 
-/// Canonical 17 invisible Unicode Bidi/format controls (`U+061C`, `U+200B..=U+200F`,
-/// `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`, `U+FEFF`).
-#[inline]
-const fn is_bidi_format_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
 /// Sanitize an untrusted OSD title identically to `StageOsdState::sanitized()`:
 /// whitespace-first collapse, canonical 17-char Bidi/control strip, and 48-scalar hard cap.
 pub(super) fn sanitize_osd_title(raw: &str) -> String {
@@ -90,7 +76,7 @@ pub(super) fn sanitize_osd_title(raw: &str) -> String {
             }
             continue;
         }
-        if is_bidi_format_char(ch) || ch.is_control() {
+        if is_bidi_or_invisible_format(ch) || ch.is_control() {
             continue;
         }
         if count >= MAX_OSD_TITLE_CHARS {

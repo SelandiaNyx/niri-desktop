@@ -21,7 +21,7 @@ use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::{
     AiConnectionSettings, AiProfile, AiProviderPreset, AiWorkspaceConfig, redact_ai_secrets,
-    validate_and_classify_endpoint,
+    text_sanitize::is_bidi_or_invisible_format, validate_and_classify_endpoint,
 };
 
 use super::CfgFeedback;
@@ -59,23 +59,9 @@ pub(super) const fn preset_profile_id(preset: AiProviderPreset) -> &'static str 
     }
 }
 
-/// Returns `true` for Unicode Bidi override, isolate, and directional mark code points.
-#[inline]
-fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
 /// Sanitize untrusted text strictly for single-line GTK label display.
 ///
-/// Whitespace (`\r`, `\n`, `\t`, and Unicode whitespace) is collapsed BEFORE checking
+/// Whitespace (`\r`, `\n`, `\t`, and non-control Unicode whitespace) is collapsed BEFORE checking
 /// `ch.is_control()` so control whitespace separates words instead of gluing them together.
 /// Trailing spaces are trimmed before appending `'…'`, keeping output `<= max_chars` scalars.
 #[cfg(test)]
@@ -92,7 +78,7 @@ fn strip_bidi_controls_and_collapse_ws(raw: &str) -> String {
     let mut pending_space = false;
 
     for ch in raw.chars() {
-        if is_bidi_format_char(ch) {
+        if is_bidi_or_invisible_format(ch) {
             continue;
         }
         // Collapse `\r`, `\n`, `\t`, and Unicode spaces BEFORE skipping remaining controls.

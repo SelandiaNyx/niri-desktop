@@ -1,6 +1,8 @@
 //! Home-path, username/hostname word, PEM private-key block, SSH key blob, and labeled
 //! header/secret (tab & quote-safe) redaction passes for `doctor::redact`.
 
+use super::token_prefixes::{is_bidi_invisible, match_ascii_prefix_ignoring_bidi};
+
 pub(super) const SENSITIVE_HEADER_LABELS: &[&str] = &[
     "authorization:",
     "proxy-authorization:",
@@ -339,7 +341,17 @@ fn scan_quoted_value_end(bytes: &[u8], quote_idx: usize, quote: u8) -> usize {
     j
 }
 
-/// Match `lbl` at `i` (including JSON-style `"key":` / `'key':` for colon-terminated labels).
+fn skip_bidi(text: &str, mut cur: usize) -> usize {
+    while let Some(ch) = text[cur..].chars().next()
+        && is_bidi_invisible(ch)
+    {
+        cur += ch.len_utf8();
+    }
+    cur
+}
+
+/// Match `lbl` at `i` (including JSON-style `"key":` / `'key':` for colon-terminated labels),
+/// ignoring interior Bidi/invisible format characters within label names, schemes, and quotes.
 /// Returns `(val_start, is_quoted_key)`.
 fn match_label_at(lower: &str, bytes: &[u8], i: usize, labels: &[&str]) -> Option<(usize, bool)> {
     let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
@@ -348,17 +360,25 @@ fn match_label_at(lower: &str, bytes: &[u8], i: usize, labels: &[&str]) -> Optio
     }
     let open_quote = (i > 0 && matches!(bytes[i - 1], b'"' | b'\'')).then(|| bytes[i - 1]);
     for &lbl in labels {
-        if lower[i..].starts_with(lbl) {
-            return Some((i + lbl.len(), false));
+        if let Some(len) = match_ascii_prefix_ignoring_bidi(&lower[i..], lbl) {
+            return Some((i + len, false));
         }
         if let (Some(q), Some(stem)) = (open_quote, lbl.strip_suffix(':'))
-            && lower[i..].starts_with(stem)
+            && let Some(stem_len) = match_ascii_prefix_ignoring_bidi(&lower[i..], stem)
         {
-            let mut cur = i + stem.len();
+            let mut cur = skip_bidi(lower, i + stem_len);
             if cur < bytes.len() && bytes[cur] == q {
                 cur += 1;
-                while cur < bytes.len() && matches!(bytes[cur], b' ' | b'\t') {
-                    cur += 1;
+                while cur < bytes.len() {
+                    if matches!(bytes[cur], b' ' | b'\t') {
+                        cur += 1;
+                    } else {
+                        let next = skip_bidi(lower, cur);
+                        if next == cur {
+                            break;
+                        }
+                        cur = next;
+                    }
                 }
                 if cur < bytes.len() && bytes[cur] == b':' {
                     return Some((cur + 1, true));

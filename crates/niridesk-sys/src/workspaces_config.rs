@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::niri::atomic_write_kdl_validated;
 use crate::system_ops::SystemOpsError;
-use crate::window_rules::{escape_kdl_string, is_bidi_format_char};
+use crate::text_sanitize::is_bidi_or_invisible_format;
+use crate::window_rules::escape_kdl_string;
 
 /// Relative path under `niri_dir` for persistent named workspace declarations.
 pub const NAMED_WORKSPACES_REL_PATH: &str = "conf/workspaces.kdl";
@@ -69,7 +70,10 @@ pub fn validate_named_workspaces(specs: &[NamedWorkspaceSpec]) -> Result<(), Sys
                 "workspace name '{name}' exceeds {MAX_WORKSPACE_NAME_CHARS} characters"
             )));
         }
-        if name.chars().any(|c| c.is_control() || is_bidi_format_char(c)) {
+        if name
+            .chars()
+            .any(|c| c.is_control() || is_bidi_or_invisible_format(c))
+        {
             return Err(SystemOpsError::Validation(
                 "workspace name must not contain control, Bidi, or newline characters".into(),
             ));
@@ -87,7 +91,10 @@ pub fn validate_named_workspaces(specs: &[NamedWorkspaceSpec]) -> Result<(), Sys
                         "output selector for workspace '{name}' exceeds 128 bytes"
                     )));
                 }
-                if trimmed.chars().any(|c| c.is_control() || is_bidi_format_char(c)) {
+                if trimmed
+                    .chars()
+                    .any(|c| c.is_control() || is_bidi_or_invisible_format(c))
+                {
                     return Err(SystemOpsError::Validation(
                         "output selector must not contain control, Bidi, or newline characters"
                             .into(),

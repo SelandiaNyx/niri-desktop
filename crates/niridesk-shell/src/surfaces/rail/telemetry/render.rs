@@ -15,6 +15,7 @@ use niridesk_design::telemetry_policy::{
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
 use niridesk_sys::SystemTelemetrySnapshot;
+use niridesk_sys::text_sanitize::strip_bidi_and_controls;
 
 use super::{MonitorCell, MonitorKind};
 
@@ -24,23 +25,6 @@ pub(super) fn sanitize_pct_f32(v: f32) -> f32 {
     } else {
         0.0
     }
-}
-
-fn strip_control_and_bidi(raw: &str) -> String {
-    raw.chars()
-        .filter(|&c| {
-            !c.is_control()
-                && !matches!(
-                    c,
-                    '\u{061C}'
-                        | '\u{200B}'..='\u{200F}'
-                        | '\u{202A}'..='\u{202E}'
-                        | '\u{2060}'
-                        | '\u{2066}'..='\u{2069}'
-                        | '\u{FEFF}'
-                )
-        })
-        .collect()
 }
 
 pub(super) fn format_tooltip_rate(bytes_per_sec: u64) -> String {
@@ -56,7 +40,7 @@ pub(super) fn format_tooltip_rate(bytes_per_sec: u64) -> String {
 }
 
 pub(super) fn format_vertical_ipv4(ip: &str) -> String {
-    let clean = strip_control_and_bidi(ip.trim());
+    let clean = strip_bidi_and_controls(ip.trim(), usize::MAX);
     let mut parts = clean.split('.');
     if let (Some(a), Some(b), Some(c), Some(d), None) = (
         parts.next(),
@@ -266,7 +250,7 @@ pub(super) fn render_monitor_cell(
                 .and_then(|t| t.network.ipv4.as_deref())
                 .map(|addr| {
                     if horizontal {
-                        strip_control_and_bidi(addr.trim())
+                        strip_bidi_and_controls(addr.trim(), usize::MAX)
                     } else {
                         format_vertical_ipv4(addr)
                     }
@@ -327,7 +311,7 @@ pub(super) fn render_monitor_cell(
                 .network
                 .ipv4
                 .as_deref()
-                .map(|s| strip_control_and_bidi(s.trim()))
+                .map(|s| strip_bidi_and_controls(s.trim(), usize::MAX))
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| tr(loc, "未分配", "Unassigned").to_string());
             let tip = match loc {

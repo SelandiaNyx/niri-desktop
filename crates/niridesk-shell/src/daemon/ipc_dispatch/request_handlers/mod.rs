@@ -30,6 +30,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use niridesk_ipc::{DaemonRequest, DaemonResponse, ShellSurface};
+use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
 use tokio::sync::oneshot;
 
 use super::monkey_probe::execute_monkey_probe;
@@ -49,18 +50,6 @@ pub(in crate::daemon) struct MainLoopIpcCall {
     pub reply_tx: oneshot::Sender<DaemonResponse>,
 }
 
-pub(super) fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
 pub(super) fn validate_workspace_name(raw: &str) -> Result<String, &'static str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -71,7 +60,7 @@ pub(super) fn validate_workspace_name(raw: &str) -> Result<String, &'static str>
     }
     if trimmed
         .chars()
-        .any(|c| c.is_control() || is_bidi_format_char(c))
+        .any(|c| c.is_control() || is_bidi_or_invisible_format(c))
     {
         return Err("workspace name must contain no control or bidi formatting characters");
     }
@@ -93,7 +82,7 @@ pub(super) fn validate_cast_output_name(
     }
     if trimmed
         .chars()
-        .any(|c| c.is_control() || is_bidi_format_char(c))
+        .any(|c| c.is_control() || is_bidi_or_invisible_format(c))
     {
         return Err("cast output name must contain no control or bidi formatting characters");
     }
@@ -110,7 +99,7 @@ pub(super) fn validate_wallpaper_ipc_path(raw: &str) -> Result<String, &'static 
     }
     if trimmed
         .chars()
-        .any(|c| c == '\0' || c.is_control() || is_bidi_format_char(c))
+        .any(|c| c == '\0' || c.is_control() || is_bidi_or_invisible_format(c))
     {
         return Err("wallpaper path must contain no control, NUL, or bidi formatting characters");
     }
@@ -123,7 +112,7 @@ pub(super) fn sanitize_error_snippet(raw: &str, max_chars: usize) -> String {
     let mut count = 0_usize;
     let mut truncated = false;
     for ch in raw.chars() {
-        if ch.is_control() || is_bidi_format_char(ch) {
+        if ch.is_control() || is_bidi_or_invisible_format(ch) {
             continue;
         }
         if count >= max_chars {

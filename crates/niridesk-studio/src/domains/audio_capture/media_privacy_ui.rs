@@ -25,10 +25,12 @@ use niridesk_sys::os_convergence::{
     set_camera_privacy_shield_via_polkit,
 };
 
+use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
+
 use crate::domains::{
     BadgeKind, DomainCoordinator, append_tile_to_grid, build_empty_state, build_list,
     build_list_row, build_section_card, build_tile_grid, clear_box_children, confirm_destructive,
-    make_pill_button, sanitize::is_bidi_or_invisible_format, set_badge_state, set_pointer,
+    make_pill_button, set_badge_state, set_pointer,
 };
 use crate::runtime::StudioRuntime;
 
@@ -37,6 +39,9 @@ const MAX_ERROR_TOAST_CHARS: usize = 200;
 
 /// Collapse `\r`, `\n`, `\t`, and Unicode whitespace before stripping C0/C1/DEL controls and the
 /// canonical 17 invisible/Bidi/BOM/ZWSP characters, bounded to `max_chars` scalar values.
+///
+/// Kept local (delegating the canonical 17-char Bidi predicate to `niridesk_sys::text_sanitize`)
+/// because whitespace immediately before a literal `'…'` is suppressed (`pending_space && ch != '…'`).
 fn sanitize_privacy_text(raw: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();

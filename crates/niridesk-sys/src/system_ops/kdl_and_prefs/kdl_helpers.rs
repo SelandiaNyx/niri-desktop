@@ -7,27 +7,17 @@
 
 use std::fmt::Write;
 
-/// Canonical 17-character Bidi / invisible format character predicate.
-pub(super) fn is_bidi_or_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
+use crate::text_sanitize::is_bidi_or_invisible_format;
 
 pub(super) fn has_control_or_bidi(s: &str) -> bool {
-    s.chars().any(|c| c.is_control() || is_bidi_or_format_char(c))
+    s.chars()
+        .any(|c| c.is_control() || is_bidi_or_invisible_format(c))
 }
 
 pub(super) fn strip_control_and_bidi(s: &str, max_bytes: usize) -> String {
     let mut out = String::with_capacity(s.len().min(max_bytes));
     for c in s.chars() {
-        if c.is_control() || is_bidi_or_format_char(c) {
+        if c.is_control() || is_bidi_or_invisible_format(c) {
             continue;
         }
         if out.len().saturating_add(c.len_utf8()) > max_bytes {
@@ -47,7 +37,7 @@ pub(super) fn escape_kdl_str(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if c.is_control() || is_bidi_or_format_char(c) => {
+            c if c.is_control() || is_bidi_or_invisible_format(c) => {
                 let _ = write!(out, "\\u{{{:x}}}", c as u32);
             }
             _ => out.push(ch),

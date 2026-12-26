@@ -103,7 +103,9 @@ pub fn parse_scene_properties(project_dir: &Path) -> Vec<ScenePropertyDef> {
         };
         if key.trim().is_empty()
             || key.contains('=')
-            || key.chars().any(|c| c.is_control() || is_bidi_format_char(c))
+            || key
+                .chars()
+                .any(|c| c.is_control() || crate::text_sanitize::is_bidi_or_invisible_format(c))
         {
             continue;
         }
@@ -266,19 +268,6 @@ fn json_scalar_to_string(v: Option<&Value>) -> String {
     }
 }
 
-/// Canonical 17-char Unicode Bidi, zero-width, and BOM format filter matching workspace parity.
-fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
 fn clean_scene_prop_label(
     raw_text: &str,
     key: &str,
@@ -308,7 +297,9 @@ fn clean_scene_prop_label(
         .split_whitespace()
         .map(|tok| {
             tok.chars()
-                .filter(|&c| !c.is_control() && !is_bidi_format_char(c))
+                .filter(|&c| {
+                    !c.is_control() && !crate::text_sanitize::is_bidi_or_invisible_format(c)
+                })
                 .collect::<String>()
         })
         .filter(|tok| !tok.is_empty())

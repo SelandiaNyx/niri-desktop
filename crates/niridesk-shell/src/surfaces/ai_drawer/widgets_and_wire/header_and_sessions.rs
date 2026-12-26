@@ -21,6 +21,7 @@ use std::time::Duration;
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::{ShellSurface, SurfaceAction, UiLocale};
+use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::state::UiEvent;
@@ -168,29 +169,13 @@ pub(in super::super) fn build_header_row(
     }
 }
 
-/// Return `true` for the canonical 17 Unicode Bidi/BOM/ZWSP formatters (`U+061C`,
-/// `U+200B..=U+200F`, `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`, `U+FEFF`), including
-/// `U+200D` (ZWJ), for workspace-canonical parity.
-#[inline]
-const fn is_bidi_or_zw_format(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
 /// Sanitize persisted/external conversation titles for single-line dropdown display, collapsing
 /// whitespace *before* stripping remaining controls and the canonical 17 Bidi/BOM/ZWSP formatters.
 fn sanitize_session_title(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut pending_space = false;
     for ch in raw.chars() {
-        if is_bidi_or_zw_format(ch) {
+        if is_bidi_or_invisible_format(ch) {
             continue;
         }
         if matches!(ch, '\r' | '\n' | '\t') || (!ch.is_control() && ch.is_whitespace()) {

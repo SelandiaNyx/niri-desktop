@@ -12,15 +12,7 @@
 
 /// Return `true` for Unicode Bidi control/isolate marks and invisible zero-width format chars.
 pub(super) fn is_bidi_or_format_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
+    crate::text_sanitize::is_bidi_or_invisible_format(ch)
 }
 
 /// Sanitize a single-line relative config path for UI labels and diff headers.

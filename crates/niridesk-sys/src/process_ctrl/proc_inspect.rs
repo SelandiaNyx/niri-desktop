@@ -23,18 +23,8 @@ const MAX_CMDLINE_BYTES: usize = 4096;
 const MAX_CGROUP_PATH_BYTES: usize = 4096;
 const MAX_PROC_META_BYTES: usize = 64 * 1024;
 
-/// Canonical 17-character Unicode Bidi/zero-width/BOM format character predicate.
-pub(crate) const fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
+/// Re-export of the canonical 17-character Unicode Bidi/zero-width/BOM format character predicate.
+pub(crate) use crate::text_sanitize::is_bidi_or_invisible_format as is_bidi_format_char;
 
 /// Strip canonical 17-char Bidi format characters and control characters from single-line
 /// untrusted metadata, turning `\t`/`\n`/`\r` into spaces and trimming outer ASCII spaces.

@@ -102,19 +102,6 @@ pub(super) fn parse_btrfs_async_discard(mounts_raw: &str) -> bool {
         .any(|opts| opts.split(',').any(|opt| opt == "discard=async"))
 }
 
-/// Return `true` for Unicode Bidi override/isolate marks and invisible zero-width format chars.
-fn is_bidi_or_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
 /// Sanitize audit display text: strip Bidi/format chars, collapse whitespace BEFORE `is_control()`
 /// (so `\t`/`\n`/`\r` turn into single spaces instead of gluing adjacent tokens), strip remaining
 /// control chars, trim, and cap length at `max_chars`.
@@ -127,7 +114,7 @@ pub(super) fn sanitize_audit_text(raw: &str, max_chars: usize) -> String {
     let mut count = 0_usize;
 
     for ch in raw.chars() {
-        if is_bidi_or_format_char(ch) {
+        if crate::text_sanitize::is_bidi_or_invisible_format(ch) {
             continue;
         }
         // Check whitespace BEFORE `is_control()` because `\t`, `\n`, `\r`, `\x0B`, `\x0C` match both.

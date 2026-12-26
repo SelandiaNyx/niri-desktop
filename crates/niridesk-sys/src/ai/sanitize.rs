@@ -13,15 +13,7 @@ const MAX_ERROR_TEXT_CHARS: usize = 512;
 /// Canonical 17-character Unicode Bidi / invisible format code-point predicate.
 #[inline]
 pub(super) fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
+    crate::text_sanitize::is_bidi_or_invisible_format(c)
 }
 
 /// Strip canonical Bidi/invisible format chars and control chars, collapse whitespace runs to a

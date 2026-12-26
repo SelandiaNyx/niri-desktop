@@ -12,6 +12,52 @@
 
 const REDACTED_SECRET_MARKER: &str = "<redacted-secret>";
 
+/// Returns `true` for the canonical 17 Unicode Bidi/invisible format characters used in
+/// visual-spoofing / smuggling bypasses (`U+061C`, `U+200B..=U+200F`, `U+202A..=U+202E`,
+/// `U+2060`, `U+2066..=U+2069`, `U+FEFF`).
+pub(super) fn is_bidi_invisible(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Match a non-empty ASCII `prefix` at byte offset 0 of `text`, skipping interior canonical 17
+/// Bidi/invisible format characters between characters of `prefix` (never before the first byte).
+/// Returns the byte length in `text` consumed through the final character of `prefix`.
+pub(super) fn match_ascii_prefix_ignoring_bidi(text: &str, prefix: &str) -> Option<usize> {
+    let mut prefix_bytes = prefix.bytes();
+    let first = prefix_bytes.next()?;
+    if text.as_bytes().first().copied() != Some(first) {
+        return None;
+    }
+    let mut chars = text[1..].char_indices();
+    let mut consumed = 1_usize;
+    for expected in prefix_bytes {
+        let mut matched = false;
+        for (rel, ch) in chars.by_ref() {
+            if is_bidi_invisible(ch) {
+                continue;
+            }
+            if ch.is_ascii() && ch as u8 == expected {
+                consumed = 1 + rel + 1;
+                matched = true;
+                break;
+            }
+            return None;
+        }
+        if !matched {
+            return None;
+        }
+    }
+    Some(consumed)
+}
+
 #[derive(Clone, Copy)]
 enum TailAlphabet {
     /// AWS access key IDs: `[0-9A-Z]`.
@@ -171,30 +217,52 @@ const TOKEN_PREFIX_RULES: &[TokenPrefixRule] = &[
     },
 ];
 
-/// Match the highest-priority token prefix rule at UTF-8 byte boundary `i`.
+struct PrefixMatch {
+    rule: TokenPrefixRule,
+    tail_start: usize,
+    valid_tail: usize,
+    end: usize,
+}
+
+/// Match the highest-priority token prefix rule at UTF-8 byte boundary `i`, skipping interior
+/// canonical 17 Bidi/invisible format characters inside prefixes and in the tail before
+/// `rule.min_tail` valid characters have been seen (so trailing Bidi separators after a complete
+/// token still terminate the match).
 ///
 /// All prefixes and accepted tail bytes are strictly ASCII, so `tail_start` and the returned
 /// `end` offset are always valid UTF-8 character boundaries.
-fn match_rule_at(text: &str, bytes: &[u8], i: usize) -> Option<(TokenPrefixRule, usize)> {
-    let rule = TOKEN_PREFIX_RULES.iter().copied().find(|rule| {
-        if !text[i..].starts_with(rule.prefix) {
-            return false;
+fn match_rule_at(text: &str, bytes: &[u8], i: usize) -> Option<PrefixMatch> {
+    let (rule, tail_start) = TOKEN_PREFIX_RULES.iter().copied().find_map(|rule| {
+        let prefix_len = match_ascii_prefix_ignoring_bidi(&text[i..], rule.prefix)?;
+        if i > 0 {
+            let prev = bytes[i - 1];
+            if prev.is_ascii_alphanumeric() || prev == b'_' {
+                return None;
+            }
+            if !rule.allow_prev_hyphen && prev == b'-' {
+                return None;
+            }
         }
-        if i == 0 {
-            return true;
-        }
-        let prev = bytes[i - 1];
-        if prev.is_ascii_alphanumeric() || prev == b'_' {
-            return false;
-        }
-        rule.allow_prev_hyphen || prev != b'-'
+        Some((rule, i + prefix_len))
     })?;
-    let tail_start = i + rule.prefix.len();
-    let tail_len = bytes[tail_start..]
-        .iter()
-        .take_while(|b| rule.alphabet.contains(**b))
-        .count();
-    Some((rule, tail_start + tail_len))
+    let mut valid_tail = 0_usize;
+    let mut end = tail_start;
+    for (rel, ch) in text[tail_start..].char_indices() {
+        if ch.is_ascii() && rule.alphabet.contains(ch as u8) {
+            valid_tail += 1;
+            end = tail_start + rel + 1;
+        } else if is_bidi_invisible(ch) && valid_tail < rule.min_tail {
+            continue;
+        } else {
+            break;
+        }
+    }
+    Some(PrefixMatch {
+        rule,
+        tail_start,
+        valid_tail,
+        end,
+    })
 }
 
 /// Replace all matching known secret token prefixes and their valid tails with `<redacted-secret>`.
@@ -205,16 +273,15 @@ pub(super) fn redact_known_token_prefixes(text: &str) -> (String, usize) {
     let mut i = 0_usize;
     let mut last = 0_usize;
     while i < bytes.len() {
-        if let Some((rule, end)) = match_rule_at(text, bytes, i) {
-            let tail_start = i + rule.prefix.len();
-            if end - tail_start >= rule.min_tail {
+        if let Some(m) = match_rule_at(text, bytes, i) {
+            if m.valid_tail >= m.rule.min_tail {
                 out.push_str(&text[last..i]);
                 out.push_str(REDACTED_SECRET_MARKER);
                 count += 1;
-                last = end;
-                i = end;
+                last = m.end;
+                i = m.end;
             } else {
-                i = tail_start;
+                i = m.tail_start;
             }
         } else {
             let step = text[i..].chars().next().map_or(1, char::len_utf8);
@@ -231,15 +298,14 @@ pub(super) fn find_leaked_token_prefixes(text: &str) -> Vec<&'static str> {
     let mut found: Vec<&'static str> = Vec::new();
     let mut i = 0_usize;
     while i < bytes.len() {
-        if let Some((rule, end)) = match_rule_at(text, bytes, i) {
-            let tail_start = i + rule.prefix.len();
-            if end - tail_start >= rule.min_tail {
-                if !found.contains(&rule.prefix) {
-                    found.push(rule.prefix);
+        if let Some(m) = match_rule_at(text, bytes, i) {
+            if m.valid_tail >= m.rule.min_tail {
+                if !found.contains(&m.rule.prefix) {
+                    found.push(m.rule.prefix);
                 }
-                i = end;
+                i = m.end;
             } else {
-                i = tail_start;
+                i = m.tail_start;
             }
         } else {
             let step = text[i..].chars().next().map_or(1, char::len_utf8);

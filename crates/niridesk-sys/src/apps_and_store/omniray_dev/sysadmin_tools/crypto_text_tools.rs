@@ -28,21 +28,9 @@ use ring::digest::{SHA512, digest};
 
 use crate::apps_and_store::omniray_dev::MAX_DEV_INPUT_BYTES;
 use crate::apps_and_store::omniray_eval::OmniEvalResult;
+use crate::text_sanitize::strip_bidi_and_controls;
 
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
-
-/// Canonical 17 Unicode Bidi/BOM/ZWSP format characters stripped from untrusted display strings.
-fn is_bidi_or_invisible(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
 
 fn encode_hex_lower(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().saturating_mul(2));
@@ -85,17 +73,6 @@ pub(in crate::apps_and_store::omniray_dev) fn eval_crc32(arg: &str) -> Option<Om
         ),
         color: None,
     })
-}
-
-fn sanitize_case_input(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        if ch.is_control() || is_bidi_or_invisible(ch) {
-            continue;
-        }
-        out.push(ch);
-    }
-    out
 }
 
 fn push_lowercase(buf: &mut String, ch: char) {
@@ -167,7 +144,7 @@ pub(in crate::apps_and_store::omniray_dev) fn eval_case(arg: &str) -> Option<Omn
     if arg.is_empty() || arg.len() > MAX_DEV_INPUT_BYTES {
         return None;
     }
-    let sanitized = sanitize_case_input(arg);
+    let sanitized = strip_bidi_and_controls(arg, MAX_DEV_INPUT_BYTES);
     let words = tokenize_words(&sanitized);
     if words.is_empty() {
         return None;

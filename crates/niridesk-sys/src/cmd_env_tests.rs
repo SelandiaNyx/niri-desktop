@@ -311,3 +311,6 @@ fn sanitized_command_constructors_resolve_abs_bin_and_enforce_not_found() {
         );
     }
 }
+
+#[path = "tests/cmd_env_extra.rs"]
+mod extra;

@@ -24,18 +24,8 @@ enum ActiveQuote {
     Double,
 }
 
-/// Return `true` for Unicode Bidi override/isolate marks and invisible zero-width format chars.
-pub(in crate::system_identity) fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
+/// Canonical 17 Unicode Bidi override/isolate marks and invisible zero-width format chars.
+pub(in crate::system_identity) use crate::text_sanitize::is_bidi_or_invisible_format as is_bidi_format_char;
 
 /// Return `true` for characters forbidden inside argv strings (NUL, newlines, Bidi, and
 /// non-tab control characters).

@@ -27,31 +27,19 @@
 
 use crate::apps_and_store::omniray_dev::MAX_DEV_INPUT_BYTES;
 use crate::apps_and_store::omniray_eval::OmniEvalResult;
+use crate::text_sanitize::is_bidi_or_invisible_format;
 
 const MAX_GLOB_PATTERN_CHARS: usize = 256;
 const MAX_GLOB_TEXT_CHARS: usize = 1024;
 const MAX_GLOB_DISPLAY_CHARS: usize = 64;
 const MAX_IEEE_INPUT_BYTES: usize = 128;
 
-/// Canonical 17 Unicode Bidi/BOM/ZWSP format characters stripped from untrusted strings.
-fn is_bidi_or_invisible(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
 /// Strip control and canonical 17 Bidi/invisible characters, truncating at `max_chars`.
 fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut count = 0usize;
     for ch in raw.chars() {
-        if ch.is_control() || is_bidi_or_invisible(ch) {
+        if ch.is_control() || is_bidi_or_invisible_format(ch) {
             continue;
         }
         if count >= max_chars {
@@ -74,7 +62,7 @@ pub(in crate::apps_and_store::omniray_dev) fn eval_slug(arg: &str) -> Option<Omn
     let mut pending_dash = false;
 
     for ch in arg.chars() {
-        if ch.is_control() || is_bidi_or_invisible(ch) {
+        if ch.is_control() || is_bidi_or_invisible_format(ch) {
             continue;
         }
         if ch.is_ascii_alphanumeric() {

@@ -29,17 +29,7 @@ pub(super) const MAX_SYSFS_ATTR_BYTES: usize = 64 * 1024;
 pub(super) const MAX_HW_TEXT_CHARS: usize = 256;
 
 /// Canonical 17-char Unicode Bidi control/isolate and invisible zero-width format predicate.
-pub(super) fn is_bidi_or_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
+pub(super) use crate::text_sanitize::is_bidi_or_invisible_format as is_bidi_or_format_char;
 
 /// Strip canonical 17-char Bidi/format chars, collapse whitespace BEFORE `is_control()`, strip
 /// remaining control chars, trim, and cap to `max_chars`.

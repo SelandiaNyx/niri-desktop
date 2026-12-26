@@ -102,19 +102,8 @@ pub(super) async fn next_stream_item<S: Stream + Unpin>(stream: &mut S) -> Optio
     std::future::poll_fn(|cx| Pin::new(&mut *stream).poll_next(cx)).await
 }
 
-/// Canonical 17-character Unicode Bidi override/isolate and invisible zero-width format set.
-#[inline]
-pub(super) const fn is_bidi_or_format_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
+/// Re-export of the canonical 17-character Unicode Bidi override/isolate and invisible format predicate.
+pub(super) use crate::text_sanitize::is_bidi_or_invisible_format as is_bidi_or_format_char;
 
 #[inline]
 pub(super) fn is_disallowed_control_or_bidi(ch: char) -> bool {

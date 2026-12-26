@@ -229,13 +229,44 @@ fn mpris_truncation_handles_multibyte_utf8_and_control_chars_safely() {
 
 #[test]
 fn sanitize_and_truncate_strips_unicode_bidi_overrides_and_isolates() {
-    let poisoned = "Track\u{202E}gpj.exe\u{202A}\u{202B}\u{202C}\u{202D}\u{2066}\u{2067}\u{2068}\u{2069}\u{200E}\u{200F} 中文";
+    const CANONICAL_17_BIDI: [char; 17] = [
+        '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
+        '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}',
+        '\u{2068}', '\u{2069}', '\u{FEFF}',
+    ];
+
+    let poisoned = concat!(
+        "Track\u{202E}gpj.exe",
+        "\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}",
+        "\u{202A}\u{202B}\u{202C}\u{202D}",
+        "\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}",
+        " 中文"
+    );
     let clean = sanitize_and_truncate(poisoned, 64);
     assert_eq!(clean, "Trackgpj.exe 中文");
-    assert!(!clean.chars().any(|c| matches!(
-        c,
-        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}'
-    )));
+    assert!(!clean.chars().any(|c| CANONICAL_17_BIDI.contains(&c)));
+
+    for ch in CANONICAL_17_BIDI {
+        let wrapped = format!("A{ch}B");
+        assert_eq!(
+            sanitize_and_truncate(&wrapped, 16),
+            "AB",
+            "expected U+{:04X} to be stripped",
+            ch as u32
+        );
+    }
+
+    // `NowPlayingSnapshot::from_mpris_track` must strip all 17 code points across metadata fields.
+    let track = sample_track(
+        "org.mpris.MediaPlayer2.spotify",
+        "\u{061C}Spot\u{200B}ify\u{FEFF}",
+        poisoned,
+        "\u{2060}Artist\u{200D} Name\u{200C}",
+    );
+    let snap = NowPlayingSnapshot::from_mpris_track(&track).expect("valid track");
+    assert_eq!(snap.player_identity, "Spotify");
+    assert_eq!(snap.title, "Trackgpj.exe 中文");
+    assert_eq!(snap.artist, "Artist Name");
 }
 
 #[test]

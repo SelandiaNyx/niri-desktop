@@ -22,24 +22,12 @@ use super::secret::secure_zero_slice;
 const MAX_PAM_MESSAGES: usize = 32;
 const MAX_PAM_MSG_BYTES: usize = 1024;
 
-fn is_bidi_format(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
 fn sanitize_pam_message(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         if ch == '\n' || ch == '\r' || ch == '\t' {
             out.push(' ');
-        } else if ch.is_control() || is_bidi_format(ch) {
+        } else if ch.is_control() || crate::text_sanitize::is_bidi_or_invisible_format(ch) {
             continue;
         } else {
             out.push(ch);

@@ -40,7 +40,7 @@ pub(super) const LEGACY_LOCAL_REL_PATH: &str = "conf/local.kdl";
 pub(super) const CUSTOM_BINDS_FILE_HEADER: &str = "\
 // NiriDesk · Studio-Managed Custom Keybinds\n\
 // Responsibility: Exclusively stores custom keybinds created, validated (`niri validate`), and\n\
-//   persisted by NiriDesk Studio (`crates/niridesk-sys/src/system_identity.rs`).\n\
+//   persisted by NiriDesk Studio (`crates/niridesk-sys/src/system_identity/keybinds_codec`).\n\
 // Does NOT touch: Core modular keybinds (`conf/binds/*.kdl`), GPU render guard\n\
 //   (`conf/render-guard.kdl`), or user manual overrides (`conf/local.kdl`).\n\
 // Fault-isolation boundary: Safe to delete, clear, or reset independently without affecting\n\

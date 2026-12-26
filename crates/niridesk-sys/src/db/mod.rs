@@ -58,15 +58,7 @@ pub(super) const MAX_TEXT_PREVIEW_CHARS: usize = 512;
 
 /// Canonical 17 Unicode Bidi/BOM/ZWSP format characters stripped from untrusted metadata strings.
 pub(super) fn is_bidi_or_invisible(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
+    crate::text_sanitize::is_bidi_or_invisible_format(c)
 }
 
 /// Return `true` if `s` contains any control character or canonical 17-char Bidi/invisible char.

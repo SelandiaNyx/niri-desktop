@@ -30,19 +30,6 @@ const FWUPD_UPDATES_TIMEOUT: Duration = Duration::from_millis(450);
 const MAX_FWUPD_DEVICES: usize = 256;
 const MAX_BUS_TRUST_DEVICES: usize = 512;
 
-/// Return `true` for the canonical 17 Unicode Bidi control/isolate and zero-width format chars.
-fn is_bidi_or_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
 /// Strip canonical Bidi/format chars, collapse whitespace BEFORE `is_control()`, strip remaining
 /// control chars, trim, and cap length at `max_chars`.
 pub(super) fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
@@ -54,7 +41,7 @@ pub(super) fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
     let mut count = 0_usize;
 
     for ch in raw.chars() {
-        if is_bidi_or_format_char(ch) {
+        if crate::text_sanitize::is_bidi_or_invisible_format(ch) {
             continue;
         }
         // Check whitespace BEFORE `is_control()` so `\t`/`\n`/`\r` collapse to spaces.

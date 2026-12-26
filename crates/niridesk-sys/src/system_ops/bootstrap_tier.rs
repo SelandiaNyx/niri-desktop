@@ -22,19 +22,6 @@ const MAX_TIER_TOKEN_BYTES: usize = 16;
 /// Maximum accepted `recorded_at` timestamp string byte length.
 const MAX_RECORDED_AT_BYTES: usize = 64;
 
-/// Return `true` for the canonical 17 Unicode Bidi override/isolate and invisible format chars.
-fn is_bidi_or_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
 /// Strictly nested 3-tier Arch official-repository bootstrap suites (`lite ⊂ standard ⊂ full`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -128,7 +115,7 @@ pub fn load_bootstrap_profile(state_dir: &Path) -> Option<BootstrapProfileRecord
                 && s.len() <= MAX_RECORDED_AT_BYTES
                 && !s
                     .chars()
-                    .any(|c| c.is_control() || is_bidi_or_format_char(c))
+                    .any(|c| c.is_control() || crate::text_sanitize::is_bidi_or_invisible_format(c))
         });
     Some(BootstrapProfileRecord {
         profile,

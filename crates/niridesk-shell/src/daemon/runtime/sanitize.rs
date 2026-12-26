@@ -16,17 +16,10 @@
 
 use std::any::Any;
 
+use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
+
 /// Maximum UTF-8 byte length retained for recovered panic messages in logs and IPC errors.
 pub(super) const MAX_PANIC_MSG_BYTES: usize = 512;
-
-/// Return `true` for Unicode bidirectional mark, embedding, override, or isolate characters
-/// that can spoof rendered diagnostics or terminal logs (Trojan Source class).
-const fn is_bidi_format_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
-    )
-}
 
 /// Sanitize a raw diagnostic/panic string for safe logging and IPC reporting.
 ///
@@ -48,7 +41,7 @@ pub(super) fn sanitize_panic_message(raw: &str, max_bytes: usize) -> String {
             }
             continue;
         }
-        if ch == '\0' || ch.is_control() || is_bidi_format_char(ch) {
+        if ch == '\0' || ch.is_control() || is_bidi_or_invisible_format(ch) {
             continue;
         }
         let ch_len = ch.len_utf8();

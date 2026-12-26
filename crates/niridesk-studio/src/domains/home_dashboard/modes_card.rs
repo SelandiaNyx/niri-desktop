@@ -84,7 +84,7 @@ pub fn format_mode_restored_toast(outcome: &DesktopModeOutcome, loc: UiLocale) -
 /// Maximum displayed Unicode scalar count (including trailing `'…'`) for error toast payloads.
 const MODE_ERROR_MAX_CHARS: usize = 200;
 
-use crate::domains::sanitize::sanitize_error_text as sanitize_mode_error_text;
+use niridesk_sys::text_sanitize::sanitize_single_line as sanitize_mode_error_text;
 
 /// Format an error toast in strict single-language copy with sanitized external error text.
 pub fn format_mode_error_toast(err: &str, loc: UiLocale) -> String {

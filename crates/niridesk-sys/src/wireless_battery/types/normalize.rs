@@ -111,18 +111,8 @@ pub(in crate::wireless_battery) const MAX_BATTERY_NAME_CHARS: usize = 128;
 /// Character cap for sanitized device/object paths stored on battery records.
 pub(in crate::wireless_battery) const MAX_BATTERY_PATH_CHARS: usize = 512;
 
-/// Canonical 17-char Unicode Bidi control/isolate and invisible zero-width format predicate.
-pub(in crate::wireless_battery) fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
+/// Re-export of the canonical 17-char Unicode Bidi control/isolate and invisible format predicate.
+pub(in crate::wireless_battery) use crate::text_sanitize::is_bidi_or_invisible_format as is_bidi_format_char;
 
 /// Strip canonical 17-char Bidi/format chars, collapse whitespace BEFORE `is_control()`, strip
 /// remaining control chars, trim, and cap length to `max_chars`.

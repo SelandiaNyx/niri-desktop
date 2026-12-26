@@ -11,7 +11,7 @@
 
 use niridesk_ipc::UiLocale;
 
-use crate::domains::sanitize::is_bidi_or_invisible_format;
+use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
 
 /// Maximum displayed character count (including trailing `'…'`) for a Wi-Fi SSID badge.
 pub(super) const WIFI_SSID_MAX_CHARS: usize = 64;

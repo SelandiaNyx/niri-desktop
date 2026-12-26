@@ -16,6 +16,7 @@ use niridesk_design::{
     resolve_opacity_override,
 };
 use niridesk_ipc::UiLocale;
+use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
 use niridesk_sys::{AppearanceConfigFile, LanguageConfigFile, load_user_desktop_state};
 
 use super::super::super::ShellCoordinator;
@@ -26,19 +27,6 @@ use super::{DiskFontOverrides, ResolvedThemeUpdate};
 use crate::state::{BackendCommand, set_clock_timezone_override};
 
 const MAX_THEME_ERR_TOKEN_CHARS: usize = 64;
-
-#[inline]
-fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
 
 fn truncate_with_ellipsis(out: String) -> String {
     let mut capped: String = out.chars().take(MAX_THEME_ERR_TOKEN_CHARS - 1).collect();
@@ -55,7 +43,7 @@ pub(super) fn sanitize_theme_err_token(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len().min(MAX_THEME_ERR_TOKEN_CHARS * 4));
     let (mut pending_space, mut count) = (false, 0usize);
     for ch in raw.chars() {
-        if is_bidi_format_char(ch) {
+        if is_bidi_or_invisible_format(ch) {
             continue;
         }
         if matches!(ch, '\r' | '\n' | '\t') || (!ch.is_control() && ch.is_whitespace()) {

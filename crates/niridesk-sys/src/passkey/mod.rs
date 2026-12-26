@@ -110,19 +110,8 @@ pub enum PasskeyError {
     Validation(String),
 }
 
-/// Return `true` for the canonical 17 Unicode Bidi control/isolate marks and invisible format chars
-/// (`U+061C`, `U+200B..=U+200F`, `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`, `U+FEFF`).
-pub(crate) fn is_bidi_or_format_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
+/// Re-export of the canonical 17 Unicode Bidi control/isolate marks and invisible format predicate.
+pub(crate) use crate::text_sanitize::is_bidi_or_invisible_format as is_bidi_or_format_char;
 
 /// Return `true` if `s` contains any control char (C0/C1/DEL) or canonical 17 Bidi/format char.
 pub(crate) fn has_control_or_bidi(s: &str) -> bool {

@@ -19,6 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::fs_safe::{atomic_write_bytes_strict, resolve_xdg_dir_private_fallback};
+use crate::text_sanitize::is_bidi_or_invisible_format;
 
 /// Maximum JSON file size accepted when loading `snippets.json` (`128 KiB`).
 pub const MAX_SNIPPETS_FILE_BYTES: usize = 128 * 1024;
@@ -186,20 +187,6 @@ pub fn remove_snippet_in(path: &Path, key: &str) -> std::io::Result<(Vec<Snippet
     Ok((list, removed))
 }
 
-/// Canonical 17-character Unicode Bidi override/isolate and invisible zero-width format set.
-#[inline]
-fn is_bidi_or_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
 /// Validate a snippet key (non-empty, `<= 64` chars, no whitespace, control, canonical 17-char
 /// Bidi/BOM/ZWSP format characters, or `=`).
 pub fn is_valid_snippet_key(key: &str) -> bool {
@@ -207,7 +194,7 @@ pub fn is_valid_snippet_key(key: &str) -> bool {
     len > 0
         && len <= MAX_SNIPPET_KEY_CHARS
         && !key.chars().any(|c| {
-            c.is_whitespace() || c.is_control() || is_bidi_or_format_char(c) || c == '='
+            c.is_whitespace() || c.is_control() || is_bidi_or_invisible_format(c) || c == '='
         })
 }
 

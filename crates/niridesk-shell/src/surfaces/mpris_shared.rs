@@ -44,87 +44,14 @@ pub(crate) struct SanitizedMprisLabels {
     pub(crate) player_is_user_content: bool,
 }
 
-/// Returns `true` for Unicode Bidi override/isolate/mark controls (`U+061C`, `U+200E..=U+200F`,
-/// `U+202A..=U+202E`, `U+2066..=U+2069`), zero-width format chars (`U+200B..=U+200D`, `U+2060`),
-/// and BOM/ZWNBSP (`U+FEFF`).
-#[inline]
-const fn is_bidi_or_bom_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
 /// Sanitize an untrusted MPRIS display string for single-line GTK label rendering.
 ///
-/// Uses `O(max_chars)` memory even on oversized adversarial payloads:
-/// - Collapses ASCII/Unicode whitespace (`\r`, `\n`, `\t`, `\x0B`, `\x0C`, `\u{0085}`, NBSP,
-///   ideographic space) into a single ASCII `' '` **before** `char::is_control()` so embedded
-///   newlines/tabs separate tokens instead of gluing them together.
-/// - Strips Unicode Bidi override/isolate/mark controls, zero-width format chars
-///   (`U+200B..=U+200D`, `U+2060`), BOM (`U+FEFF`), and remaining C0/C1 controls (`\0`, `\x07`,
-///   `\x1B`, `\x7F`, etc.).
-/// - Trims leading/trailing whitespace and truncates cleanly on Unicode scalar boundaries to at
-///   most `max_chars` characters, appending `'…'` (after trimming trailing space) if truncated.
+/// Delegates to [`niridesk_sys::text_sanitize::sanitize_single_line`]: collapses ASCII/Unicode
+/// whitespace into single ASCII spaces before `char::is_control()`, strips the canonical 17
+/// Bidi/BOM/zero-width format chars and remaining C0/C1 controls, trims leading/trailing
+/// whitespace, and truncates cleanly to at most `max_chars` scalars with `'…'`.
 pub(crate) fn sanitize_mpris_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 || raw.is_empty() {
-        return String::new();
-    }
-
-    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    let mut char_count = 0_usize;
-    let mut pending_space = false;
-    let mut has_more = false;
-
-    for ch in raw.chars() {
-        // Check whitespace BEFORE `is_control()` because `\r`, `\n`, `\t`, `\x0B`, `\x0C`,
-        // and `\u{0085}` match both predicates; collapsing first preserves word boundaries.
-        if ch.is_whitespace() {
-            if char_count > 0 {
-                pending_space = true;
-            }
-            continue;
-        }
-        if is_bidi_or_bom_char(ch) || ch.is_control() {
-            continue;
-        }
-
-        if pending_space {
-            if char_count >= max_chars {
-                has_more = true;
-                break;
-            }
-            out.push(' ');
-            char_count += 1;
-            pending_space = false;
-        }
-
-        if char_count >= max_chars {
-            has_more = true;
-            break;
-        }
-        out.push(ch);
-        char_count += 1;
-    }
-
-    if !has_more {
-        return out;
-    }
-    if max_chars == 1 {
-        return "…".to_string();
-    }
-    // Reserve one scalar slot for `'…'`, and drop any trailing space so we never emit `"foo …"`.
-    out.pop();
-    while out.ends_with(' ') {
-        out.pop();
-    }
-    out.push('…');
-    out
+    niridesk_sys::text_sanitize::sanitize_single_line(raw, max_chars)
 }
 
 /// Sanitize `player_identity`, `title`, `artist`, and `album`, falling back to `player_identity`

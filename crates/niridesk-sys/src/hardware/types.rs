@@ -215,19 +215,6 @@ pub(super) fn read_u64_sysfs(path: &Path) -> Option<u64> {
     read_trimmed_sysfs(path)?.parse().ok()
 }
 
-/// Canonical 17-character Unicode Bidi override/isolate and invisible format character matcher.
-pub(super) fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
 /// Sanitize kernel/firmware-provided display names (GPU models, NVMe/hwmon labels, cpufreq tokens).
 /// Collapses whitespace BEFORE checking `is_control()` so tabs/newlines become spaces instead of
 /// concatenating adjacent words, and strips canonical Bidi/format and non-whitespace control chars.
@@ -235,7 +222,7 @@ pub(super) fn sanitize_display_name(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut prev_ws = true;
     for ch in raw.chars() {
-        if is_bidi_format_char(ch) {
+        if crate::text_sanitize::is_bidi_or_invisible_format(ch) {
             continue;
         }
         if ch.is_whitespace() {

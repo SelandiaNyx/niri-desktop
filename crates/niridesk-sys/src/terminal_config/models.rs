@@ -12,24 +12,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::system_ops::SystemOpsError;
 
-/// Canonical 17 Unicode Bidi override/isolate marks and invisible zero-width format characters.
-pub(super) fn is_bidi_or_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
+/// Re-export of the canonical 17 Unicode Bidi override/isolate and invisible format predicate.
+pub(super) use crate::text_sanitize::is_bidi_or_invisible_format as is_bidi_or_format_char;
 
 /// Strip ASCII/Unicode control chars and the canonical 17 Unicode Bidi/format chars, then trim.
 pub(super) fn sanitize_terminal_text(raw: &str) -> String {
-    raw.chars()
-        .filter(|&c| !c.is_control() && !is_bidi_or_format_char(c))
-        .collect::<String>()
+    crate::text_sanitize::strip_bidi_and_controls(raw, usize::MAX)
         .trim()
         .to_string()
 }

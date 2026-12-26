@@ -613,3 +613,111 @@ path={ch}/home/alice{ch}\n"
         }
     }
 }
+
+#[test]
+fn redact_and_audit_handle_interior_bidi_in_headers_labels_schemes_and_prefixes() {
+    const CANONICAL_BIDI_17: [char; 17] = [
+        '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
+        '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}',
+        '\u{2068}', '\u{2069}', '\u{FEFF}',
+    ];
+    let ctx = RedactionContext {
+        username: Some("alice".to_string()),
+        home_dir: Some("/home/alice".to_string()),
+        hostname: Some("workstation".to_string()),
+    };
+    for ch in CANONICAL_BIDI_17 {
+        let sample = format!(
+            concat!(
+                "Authori{ch}zation: Bearer hdr_tok\r\n",
+                "Proxy-Authori{ch}zation: Bearer px_tok\r\n",
+                "Cook{ch}ie: sid=ck_raw\r\n",
+                "Set-Cook{ch}ie: sid=sc_raw; HttpOnly\r\n",
+                "X-API{ch}-Key: xak_raw\r\n",
+                "X-Auth{ch}-Token=xat_raw\r\n",
+                "{{\"Cook{ch}ie\"{ch}:{ch} \"sid=jck_raw\", \"ok\": true}}\n",
+                "Authori{ch}zation:\n",
+                "  Bearer{ch} folded_tok\n",
+                "Bearer{ch} scheme_tok\n",
+                "tok{ch}en=kv_tok safe=ok\n",
+                "pass{ch}word='kv pw'\n",
+                "gh{ch}p_0123456789abcdefghij\n",
+                "ghp_{ch}0123456789abcdefghij\n",
+                "ghp_0123{ch}456789abcdefghij\n",
+                "sk-{ch}0123456789abcdefghij\n",
+                "sk{ch}-proj-{ch}0123456789_abcdef-GHIJ\n",
+                "AK{ch}IA{ch}IOSFODNN7EXAMPLE\n",
+                "path=dead::beef::cafe uuid=550e8400-e29b-41d4-a716-446655440000\n",
+                "my-sk-{ch}configuration-manager-service ghp_{ch}short\n",
+            ),
+            ch = ch
+        );
+        let (redacted, count) = redact_text(&sample, &ctx);
+        assert_eq!(
+            count, 17,
+            "expected exactly 17 redactions for U+{:04X}, got {count}:\n{redacted}",
+            ch as u32
+        );
+        for leaked in [
+            "hdr_tok",
+            "px_tok",
+            "ck_raw",
+            "sc_raw",
+            "HttpOnly",
+            "xak_raw",
+            "xat_raw",
+            "jck_raw",
+            "folded_tok",
+            "scheme_tok",
+            "kv_tok",
+            "kv pw",
+            "0123456789abcdefghij",
+            "456789abcdefghij",
+            "0123456789_abcdef-GHIJ",
+            "IOSFODNN7EXAMPLE",
+        ] {
+            assert!(
+                !redacted.contains(leaked),
+                "leaked '{leaked}' for U+{:04X} in:\n{redacted}",
+                ch as u32
+            );
+        }
+        for kept in [
+            format!("Authori{ch}zation: <redacted-secret>\r\n"),
+            format!("Cook{ch}ie: <redacted-secret>\r\n"),
+            format!("{{\"Cook{ch}ie\"{ch}:<redacted-secret>\n"),
+            format!("Authori{ch}zation:\n  Bearer{ch} <redacted-secret>\n"),
+            format!("Bearer{ch} <redacted-secret>\n"),
+            format!("tok{ch}en=<redacted-secret> safe=ok\n"),
+            "path=dead::beef::cafe uuid=550e8400-e29b-41d4-a716-446655440000\n".to_string(),
+            format!("my-sk-{ch}configuration-manager-service ghp_{ch}short\n"),
+        ] {
+            assert!(
+                redacted.contains(&kept),
+                "expected '{kept}' preserved for U+{:04X} in:\n{redacted}",
+                ch as u32
+            );
+        }
+        let (rescan, rescan_count) = redact_text(&redacted, &ctx);
+        assert_eq!(rescan, redacted);
+        assert_eq!(rescan_count, 0, "interior Bidi redaction must be idempotent for U+{:04X}", ch as u32);
+        assert!(
+            audit_no_pii_leaks(&redacted, &ctx).is_ok(),
+            "audit rejected redacted output for U+{:04X}:\n{redacted}",
+            ch as u32
+        );
+        for raw in [
+            format!("Bearer{ch} secret"),
+            format!("Authori{ch}zation: Bearer tok"),
+            format!("Cook{ch}ie: sid=raw"),
+            format!("ghp_{ch}0123456789abcdefghij"),
+            format!("sk-{ch}0123456789abcdefghij"),
+        ] {
+            assert!(
+                audit_no_pii_leaks(&raw, &ctx).is_err(),
+                "audit missed interior Bidi '{raw}' (U+{:04X})",
+                ch as u32
+            );
+        }
+    }
+}

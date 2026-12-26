@@ -27,6 +27,7 @@ use std::time::Duration;
 use crate::cmd_env::{SessionEnvScope, sanitized_std_command, sanitized_tokio_command};
 use crate::polkit::PkexecError;
 use crate::system_ops::SystemOpsError;
+use crate::text_sanitize::is_bidi_or_invisible_format as is_bidi_or_format_char;
 
 pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
 pub(super) const OVERRIDE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -207,19 +208,6 @@ pub(super) fn is_polkit_auth_denial(code: i32, stderr: &str) -> bool {
         || lower.contains("not authorized")
         || lower.contains("dismissed")
         || lower.contains("interactive authentication required")
-}
-
-/// Return `true` for the canonical 17 Unicode Bidi override/isolate and zero-width format chars.
-pub(super) fn is_bidi_or_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
 }
 
 /// Strip ANSI CSI/OSC/DCS/APC/PM/SOS escape sequences, canonical 17-char Unicode Bidi format

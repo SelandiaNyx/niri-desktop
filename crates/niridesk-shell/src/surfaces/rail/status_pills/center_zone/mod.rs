@@ -19,21 +19,10 @@ use std::rc::Rc;
 
 use niridesk_ipc::UiLocale;
 use niridesk_sys::EvaluatedRailCapsule;
+use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
 
 pub(in crate::surfaces::rail) use self::build::build_center_zone;
 use crate::surfaces::quick_deck::focus_timer::FocusTimerRailBadge;
-
-fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
 
 /// Strip control and Unicode Bidi formatting chars, collapse whitespace runs, and cap length.
 pub(super) fn sanitize_center_text(raw: &str, max_chars: usize) -> String {
@@ -50,7 +39,7 @@ pub(super) fn sanitize_center_text(raw: &str, max_chars: usize) -> String {
             }
             continue;
         }
-        if ch.is_control() || is_bidi_format_char(ch) {
+        if ch.is_control() || is_bidi_or_invisible_format(ch) {
             continue;
         }
         if count >= max_chars {

@@ -206,25 +206,13 @@ pub struct ScreenRecorderController {
     active: Option<ActiveRecording>,
 }
 
-fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
 fn is_safe_record_output_name(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with('-')
         && !name.contains('/')
         && !name
             .chars()
-            .any(|c| c.is_control() || is_bidi_format_char(c))
+            .any(|c| c.is_control() || crate::text_sanitize::is_bidi_or_invisible_format(c))
 }
 
 impl ScreenRecorderController {

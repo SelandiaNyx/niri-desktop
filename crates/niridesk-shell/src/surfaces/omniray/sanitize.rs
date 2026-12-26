@@ -8,50 +8,19 @@
 //!   Whitespace is collapsed *before* `char::is_control()` so `\t`/`\n`/`\r` separate tokens
 //!   cleanly instead of gluing adjacent words together.
 
-/// Return `true` for the canonical 17 Unicode Bidi/ZWSP/BOM format characters that can spoof
-/// or corrupt rendered UI labels.
-#[inline]
-pub(super) const fn is_bidi_format_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
+/// Re-export of the canonical 17 Unicode Bidi/ZWSP/BOM format predicate shared by sibling
+/// `omniray/` modules.
+pub(super) use niridesk_sys::text_sanitize::is_bidi_or_invisible_format as is_bidi_format_char;
 
 /// Sanitize untrusted text for single-line labels and tooltips: strips the canonical 17 Bidi
 /// format characters and ASCII/C1 controls while collapsing whitespace runs to single spaces.
 pub(super) fn sanitize_single_line(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut pending_space = false;
-    for ch in raw.chars() {
-        if is_bidi_format_char(ch) {
-            continue;
-        }
-        if ch.is_whitespace() {
-            if !out.is_empty() {
-                pending_space = true;
-            }
-            continue;
-        }
-        if ch.is_control() {
-            continue;
-        }
-        if pending_space {
-            out.push(' ');
-            pending_space = false;
-        }
-        out.push(ch);
-    }
-    out
+    niridesk_sys::text_sanitize::sanitize_single_line(raw, usize::MAX)
 }
 
 /// Sanitize untrusted text for multi-line preview labels: strips the canonical 17 Bidi format
-/// characters and dangerous ASCII/C1 control characters while preserving `\n` and `\t`.
+/// characters and dangerous ASCII/C1 control characters (including `\r`) while preserving `\n`
+/// and `\t`.
 pub(super) fn sanitize_multiline(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {

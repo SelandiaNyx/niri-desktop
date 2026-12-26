@@ -21,6 +21,7 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 use niridesk_ipc::UiLocale;
+use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
 
 use super::{ShellCoordinator, stage_rail_bridge, surfaces_lifecycle};
 use crate::notifications_dbus::IncomingDbusNotification;
@@ -33,19 +34,10 @@ pub(super) fn format_calendar_tick_keys(y: i32, m: i32, d: i32, hh: i32, mm: i32
 }
 
 /// Return `true` for Unicode Bidi override/isolate and zero-width invisible characters that can
-/// spoof or corrupt desktop notification summaries.
+/// spoof or corrupt desktop notification summaries (canonical 17 plus soft hyphen & invisible math ops).
 #[inline]
 const fn is_bidi_or_zero_width(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{00AD}' // soft hyphen
-            | '\u{061C}' // Arabic letter mark
-            | '\u{200B}'..='\u{200F}' // ZWSP, ZWNJ, ZWJ, LRM, RLM
-            | '\u{202A}'..='\u{202E}' // LRE, RLE, PDF, LRO, RLO
-            | '\u{2060}'..='\u{2064}' // word joiner & invisible math operators
-            | '\u{2066}'..='\u{2069}' // LRI, RLI, FSI, PDI
-            | '\u{FEFF}' // BOM / ZWNBSP
-    )
+    is_bidi_or_invisible_format(ch) || matches!(ch, '\u{00AD}' | '\u{2061}'..='\u{2064}')
 }
 
 /// Sanitize a calendar reminder title before creating a desktop notification.

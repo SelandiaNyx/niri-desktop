@@ -17,6 +17,7 @@ use std::time::Duration;
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
+use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::super::context_chips::{LastUserPrompt, split_user_hw_diagnostics_context};
@@ -25,24 +26,12 @@ use super::markdown_format::{
 };
 use crate::state::UiEvent;
 
-/// Return `true` for the canonical 17 Unicode Bidi/BOM/ZWSP formatters (`U+061C`,
-/// `U+200B..=U+200F`, `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`, `U+FEFF`). Strips `U+200D`
-/// (ZWJ) for full workspace-canonical parity; no `ai_drawer` test asserts emoji ZWJ preservation.
-#[inline]
-const fn is_bidi_or_zw_format(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
-            | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
-    )
-}
-
 /// Strip the canonical 17 Unicode Bidi/BOM/ZWSP formatters (including `U+200D`) and C0/C1 controls
-/// (keeping `\n` and `\t`) for multi-line GTK labels. Borrows without allocation when `raw` is
-/// already clean.
+/// (keeping `\n` and `\t`, dropping `\r`) for multi-line GTK labels. Borrows without allocation
+/// when `raw` is already clean.
 pub(super) fn sanitize_multiline_display(raw: &str) -> Cow<'_, str> {
     let strip = |ch: char| {
-        is_bidi_or_zw_format(ch) || (ch.is_control() && !matches!(ch, '\n' | '\t'))
+        is_bidi_or_invisible_format(ch) || (ch.is_control() && !matches!(ch, '\n' | '\t'))
     };
     if !raw.chars().any(strip) {
         return Cow::Borrowed(raw);

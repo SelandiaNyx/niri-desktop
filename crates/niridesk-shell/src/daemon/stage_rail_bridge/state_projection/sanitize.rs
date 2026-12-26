@@ -7,21 +7,13 @@
 //! - Guards float-to-integer and theme-override projections against `NaN`/`±inf` and out-of-range values.
 
 use niridesk_design::{MAX_OPACITY_OVERRIDE, MIN_OPACITY_OVERRIDE};
+use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
 
 /// Return `true` for Unicode Bidi override/isolate and zero-width invisible characters that can
-/// spoof or corrupt single-line rail labels.
+/// spoof or corrupt single-line rail labels (canonical 17 plus soft hyphen & invisible math ops).
 #[inline]
 pub(super) fn is_bidi_or_zero_width(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{00AD}' // soft hyphen
-            | '\u{061C}' // Arabic letter mark
-            | '\u{200B}'..='\u{200F}' // ZWSP, ZWNJ, ZWJ, LRM, RLM
-            | '\u{202A}'..='\u{202E}' // LRE, RLE, PDF, LRO, RLO
-            | '\u{2060}'..='\u{2064}' // word joiner & invisible math operators
-            | '\u{2066}'..='\u{2069}' // LRI, RLI, FSI, PDI
-            | '\u{FEFF}' // BOM / ZWNBSP
-    )
+    is_bidi_or_invisible_format(ch) || matches!(ch, '\u{00AD}' | '\u{2061}'..='\u{2064}')
 }
 
 /// Sanitize a single-line display label using `O(max_chars)` memory:

@@ -16,27 +16,12 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
+use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::ToastItem;
 use crate::notifications_dbus::NotificationCloseReason;
 use crate::state::UiEvent;
-
-/// Return `true` for the canonical 17 invisible Unicode Bidi/BOM/ZWSP formatters (`U+061C`,
-/// `U+200B..=U+200F`, `U+202A..=U+202E`, `U+2060`, `U+2066..=U+2069`, `U+FEFF`) that can spoof
-/// notification text. Strips `U+200D` (ZWJ) for full workspace-canonical parity with upstream
-/// `notifications_dbus::sanitize`; no toast test asserts emoji ZWJ preservation.
-const fn is_bidi_control(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
 
 /// Strip Unicode Bidi spoofing marks and control chars from untrusted D-Bus notification text and
 /// truncate to `max_chars` Unicode scalar values.
@@ -47,7 +32,7 @@ pub(super) fn sanitize_toast_text(s: &str, max_chars: usize, single_line: bool) 
         if count >= max_chars {
             break;
         }
-        if is_bidi_control(ch) {
+        if is_bidi_or_invisible_format(ch) {
             continue;
         }
         if single_line {

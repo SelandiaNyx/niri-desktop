@@ -8,6 +8,7 @@
 //!   `NotificationClosed` fires at most once per notification lifecycle.
 
 use niridesk_ipc::DaemonEvent;
+use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
 use niridesk_sys::{NewNotification, NotificationEvalInput};
 use niridesk_wayland::{MAX_CLIPBOARD_BYTES, is_secret_selection};
 
@@ -17,20 +18,6 @@ use crate::state::{OmniMode, SecretBytes, now_epoch_ms};
 use crate::surfaces::toast::ToastItem;
 
 const MAX_ACTIVE_DBUS_EXT_IDS: usize = 512;
-
-/// Canonical 17-character Unicode Bidi formatting filter (Trojan Source class).
-#[inline]
-const fn is_bidi_format_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
 
 fn sanitize_clipboard_preview(payload: &[u8]) -> String {
     let raw = String::from_utf8_lossy(&payload[..payload.len().min(256)]);
@@ -44,7 +31,7 @@ fn sanitize_clipboard_preview(payload: &[u8]) -> String {
             }
             continue;
         }
-        if ch == '\0' || ch.is_control() || is_bidi_format_char(ch) {
+        if ch == '\0' || ch.is_control() || is_bidi_or_invisible_format(ch) {
             continue;
         }
         if pending_space {

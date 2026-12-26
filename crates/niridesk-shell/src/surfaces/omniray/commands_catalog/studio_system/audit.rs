@@ -17,6 +17,7 @@ use std::collections::HashSet;
 
 use niridesk_design::validate_single_language_copy;
 use niridesk_ipc::{UiLocale, is_valid_studio_card_id};
+use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
 
 use super::super::STUDIO_SETTINGS;
 use super::super::actions::OS_ACTIONS;
@@ -25,20 +26,6 @@ use super::super::actions::OS_ACTIONS;
 pub(super) const MAX_CATALOG_ID_BYTES: usize = 128;
 pub(super) const MAX_CATALOG_COPY_BYTES: usize = 512;
 pub(super) const MAX_CATALOG_KEYWORDS_BYTES: usize = 1024;
-
-/// Return `true` for Unicode Bidi override, embedding, mark, or isolate format characters
-/// that can spoof displayed labels in Omni-Ray search results (Trojan Source class).
-pub(super) const fn is_bidi_format_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
 
 /// Validate a catalog metadata string for emptiness (when required), byte bounds, NUL,
 /// ASCII/C1 control characters, and Unicode Bidi format characters.
@@ -61,7 +48,7 @@ pub(super) fn validate_catalog_field_safety(
         if ch == '\0' {
             return Err(format!("{label}: contains forbidden NUL byte"));
         }
-        if is_bidi_format_char(ch) {
+        if is_bidi_or_invisible_format(ch) {
             return Err(format!(
                 "{label}: contains forbidden Unicode Bidi char U+{:04X}",
                 ch as u32
@@ -93,7 +80,7 @@ pub(super) fn sanitize_catalog_text(raw: &str, max_bytes: usize) -> String {
             }
             continue;
         }
-        if ch == '\0' || is_bidi_format_char(ch) || ch.is_control() {
+        if ch == '\0' || is_bidi_or_invisible_format(ch) || ch.is_control() {
             continue;
         }
         let needed = ch.len_utf8() + usize::from(pending_space);

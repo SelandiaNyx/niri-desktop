@@ -25,6 +25,7 @@ use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::apps_and_store::omniray_eval::OmniEvalResult;
+use crate::text_sanitize::is_bidi_or_invisible_format;
 
 const MAX_IP_INPUT_BYTES: usize = 64;
 const MAX_BITS_INPUT_BYTES: usize = 96;
@@ -33,19 +34,6 @@ const MAX_HEX_PREVIEW_BYTES: usize = 32;
 const MAX_HEX_DISPLAY_CHARS: usize = 256;
 const MAX_LISTED_SET_BITS: u32 = 16;
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
-
-/// Canonical 17 Unicode Bidi/BOM/ZWSP format characters stripped from untrusted display strings.
-fn is_bidi_or_invisible(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
 
 fn hex_nibble(b: u8) -> Option<u8> {
     match b {
@@ -298,7 +286,7 @@ fn sanitize_utf8_preview(raw: &str) -> (String, usize) {
     let mut stripped = 0usize;
     let mut shown = 0usize;
     for ch in raw.chars() {
-        if ch.is_control() || is_bidi_or_invisible(ch) {
+        if ch.is_control() || is_bidi_or_invisible_format(ch) {
             stripped += 1;
             continue;
         }

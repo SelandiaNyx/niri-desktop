@@ -13,7 +13,7 @@
 
 use niridesk_ipc::UiLocale;
 
-use crate::domains::sanitize::is_bidi_or_invisible_format;
+use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
 
 /// Maximum displayed character count (including trailing `'…'`) per `.pacnew`/`.pacsave` path.
 pub(super) const PACNEW_PATH_MAX_CHARS: usize = 96;

@@ -8,26 +8,14 @@
 //!   `char::is_control()`; strips Unicode Bidi format codepoints (including `U+061C`) and
 //!   remaining control chars; trims trailing space immediately before `'…'`; zero `unsafe`.
 
+use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
+
 use super::limits::{
     MAX_ACTION_FALLBACK_LABEL_CHARS, MAX_ACTION_KEY_CHARS, MAX_ACTION_LABEL_CHARS,
     MAX_ACTION_PAIRS, MAX_RAW_ACTION_ELEMENTS, MAX_RAW_BODY_BYTES, MAX_RAW_HINT_STR_BYTES,
     truncate_str_to_bytes,
 };
 use super::markup::strip_markup_and_normalize;
-
-/// Returns `true` for the canonical 17 Unicode Bidi overrides, isolates, directional marks,
-/// zero-width format characters, and BOM that can spoof text or wire identifiers.
-pub(super) const fn is_bidi_format_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
 
 /// Returns `true` for tabs and non-control horizontal whitespace (excluding `'\n'`).
 pub(super) fn is_horizontal_whitespace(ch: char) -> bool {
@@ -36,7 +24,7 @@ pub(super) fn is_horizontal_whitespace(ch: char) -> bool {
 
 /// Returns `true` for NUL, Unicode Bidi format chars, and non-newline/non-tab control chars.
 pub(super) fn is_forbidden_control_or_bidi(ch: char) -> bool {
-    if ch == '\0' || is_bidi_format_char(ch) {
+    if ch == '\0' || is_bidi_or_invisible_format(ch) {
         return true;
     }
     ch.is_control() && !matches!(ch, '\n' | '\t')
@@ -66,7 +54,7 @@ pub(super) fn sanitize_single_line_text(raw: &str, max_chars: usize) -> String {
             }
             continue;
         }
-        if is_bidi_format_char(ch) || ch.is_control() {
+        if is_bidi_or_invisible_format(ch) || ch.is_control() {
             continue;
         }
         cleaned.push(ch);
@@ -127,7 +115,7 @@ pub(super) fn validate_wire_key_exact(raw: &str, max_chars: usize) -> Option<Str
     }
     if trimmed
         .chars()
-        .any(|ch| ch == '\0' || is_bidi_format_char(ch) || ch.is_control())
+        .any(|ch| ch == '\0' || is_bidi_or_invisible_format(ch) || ch.is_control())
     {
         return None;
     }
@@ -144,7 +132,7 @@ pub(super) fn sanitize_raw_wire_id(raw: &str, max_raw_bytes: usize, max_chars: u
     let bounded = truncate_str_to_bytes(raw, max_raw_bytes);
     bounded
         .chars()
-        .filter(|ch| *ch != '\0' && !is_bidi_format_char(*ch) && !ch.is_control())
+        .filter(|ch| *ch != '\0' && !is_bidi_or_invisible_format(*ch) && !ch.is_control())
         .take(max_chars)
         .collect()
 }

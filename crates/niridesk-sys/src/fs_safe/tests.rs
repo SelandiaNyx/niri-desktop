@@ -10,7 +10,7 @@
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::Path;
 
 use super::{
@@ -265,6 +265,306 @@ fn bounded_read_with_metadata_returns_fstat_and_rejects_symlinks_and_oversize() 
             .kind(),
         io::ErrorKind::InvalidData
     );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn bounded_read_checks_zero_and_exact_limits_utf8_boundaries_and_symlink_modes() {
+    let base = private_runtime_or_temp_dir("fs-safe-read-edges").unwrap();
+    let empty = base.join("empty.txt");
+    let one_byte = base.join("one.bin");
+    let multibyte = base.join("euro.txt");
+    let trunc_utf8 = base.join("trunc_utf8.bin");
+    let lone_cont = base.join("lone_cont.bin");
+    let big = base.join("big.txt");
+    let link_big = base.join("link_big.txt");
+    let link_utf8 = base.join("link_utf8.bin");
+    let link_dir = base.join("link_dir");
+    let link_dev_null = base.join("link_dev_null");
+    let link_dangling = base.join("link_dangling");
+    let missing = base.join("does_not_exist.txt");
+
+    fs::write(&empty, b"").unwrap();
+    fs::write(&one_byte, b"x").unwrap();
+    fs::write(&multibyte, "é").unwrap(); // 2 UTF-8 bytes: [0xC3, 0xA9]
+    fs::write(&trunc_utf8, [0xE2_u8, 0x82_u8]).unwrap(); // truncated 3-byte '€'
+    fs::write(&lone_cont, [0x80_u8]).unwrap();
+    fs::write(&big, vec![b'b'; 17]).unwrap();
+
+    symlink(&big, &link_big).unwrap();
+    symlink(&trunc_utf8, &link_utf8).unwrap();
+    symlink(&base, &link_dir).unwrap();
+    symlink(Path::new("/dev/null"), &link_dev_null).unwrap();
+    symlink(base.join("missing-target"), &link_dangling).unwrap();
+
+    // Zero-byte limit: empty file succeeds, 1-byte file fails with InvalidData.
+    assert!(read_bytes_bounded_strict(&empty, 0, true).unwrap().is_empty());
+    assert!(read_string_bounded_strict(&empty, 0, true).unwrap().is_empty());
+    let (empty_meta, empty_text) = read_string_with_metadata_bounded_strict(&empty, 0, true).unwrap();
+    assert_eq!(empty_meta.len(), 0);
+    assert!(empty_text.is_empty());
+    assert_eq!(
+        read_bytes_bounded_strict(&one_byte, 0, true).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_eq!(
+        read_string_bounded_strict(&one_byte, 0, true).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+
+    // Exact byte limit vs limit + 1 on multibyte UTF-8.
+    assert_eq!(read_string_bounded_strict(&multibyte, 2, true).unwrap(), "é");
+    assert_eq!(
+        read_string_bounded_strict(&multibyte, 1, true).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_eq!(
+        read_string_with_metadata_bounded_strict(&big, 16, true).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_eq!(read_string_bounded_strict(&big, 17, true).unwrap().len(), 17);
+
+    // Truncated / lone continuation UTF-8 succeeds as raw bytes but fails as UTF-8 string.
+    assert_eq!(read_bytes_bounded_strict(&trunc_utf8, 8, true).unwrap(), [0xE2, 0x82]);
+    assert_eq!(
+        read_string_bounded_strict(&trunc_utf8, 8, true).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_eq!(
+        read_string_with_metadata_bounded_strict(&lone_cont, 8, true).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+
+    // Symlink handling: reject_symlink=true fails with PermissionDenied at open time;
+    // reject_symlink=false follows link and still enforces regular-file, size, and UTF-8 checks.
+    assert_eq!(
+        read_bytes_bounded_strict(&link_utf8, 8, true).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        read_string_bounded_strict(&link_utf8, 8, false).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_eq!(
+        read_bytes_bounded_strict(&link_big, 16, false).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    let (link_meta, link_text) = read_string_with_metadata_bounded_strict(&link_big, 17, false).unwrap();
+    assert!(link_meta.is_file());
+    assert_eq!(link_meta.len(), 17);
+    assert_eq!(link_text.len(), 17);
+
+    // Symlink to directory or /dev/null is rejected under both reject_symlink settings.
+    for reject in [true, false] {
+        assert_eq!(
+            read_bytes_bounded_strict(&link_dir, 64, reject).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            read_string_bounded_strict(&link_dir, 64, reject).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            read_bytes_with_metadata_bounded_strict(&base, 64, reject).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            read_string_with_metadata_bounded_strict(&base, 64, reject).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            read_bytes_bounded_strict(&link_dev_null, 64, reject).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    // Dangling symlink: ELOOP -> PermissionDenied when rejected, NotFound when followed.
+    assert_eq!(
+        read_bytes_bounded_strict(&link_dangling, 64, true).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        read_bytes_bounded_strict(&link_dangling, 64, false).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    assert_eq!(
+        read_bytes_bounded_strict(&missing, 64, true).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn atomic_write_handles_inode_swap_empty_dangling_symlink_dir_target_and_special_names() {
+    let base = private_runtime_or_temp_dir("fs-safe-atomic-edges").unwrap();
+    let target = base.join("config with spaces & $ 'quote' %.conf");
+
+    atomic_write_bytes_strict(&target, b"alpha", 0o600, true).unwrap();
+    let meta1 = fs::symlink_metadata(&target).unwrap();
+    assert_eq!(meta1.permissions().mode() & 0o777, 0o600);
+    assert_eq!(fs::read(&target).unwrap(), b"alpha");
+
+    // Atomic rename must swap in a fresh inode rather than truncating in place.
+    atomic_write_bytes_strict(&target, b"", 0o640, true).unwrap();
+    let meta2 = fs::symlink_metadata(&target).unwrap();
+    assert_ne!(meta1.ino(), meta2.ino());
+    assert_eq!(meta2.permissions().mode() & 0o777, 0o640);
+    assert!(fs::read(&target).unwrap().is_empty());
+
+    // Tighten an existing wider mode back down to 0o600.
+    atomic_write_bytes_strict(&target, b"secret", 0o600, true).unwrap();
+    assert_eq!(fs::symlink_metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
+
+    // Reject dangling symlink when reject_symlink_target=true without creating the missing target.
+    let missing_dest = base.join("should-not-exist");
+    let dangling = base.join("dangling.conf");
+    symlink(&missing_dest, &dangling).unwrap();
+    let err = atomic_write_bytes_strict(&dangling, b"nope", 0o600, true).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    assert!(fs::symlink_metadata(&dangling).unwrap().file_type().is_symlink());
+    assert!(!missing_dest.exists());
+
+    // Replacing a dangling symlink with reject_symlink_target=false leaves target untouched.
+    atomic_write_bytes_strict(&dangling, b"now-regular", 0o600, false).unwrap();
+    assert!(!fs::symlink_metadata(&dangling).unwrap().file_type().is_symlink());
+    assert_eq!(fs::symlink_metadata(&dangling).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(fs::read(&dangling).unwrap(), b"now-regular");
+    assert!(!missing_dest.exists());
+
+    // Renaming over an existing directory fails with EISDIR and cleans up the sibling temp file.
+    let dir_target = base.join("existing-dir");
+    fs::create_dir_all(&dir_target).unwrap();
+    let dir_err = atomic_write_bytes_strict(&dir_target, b"data", 0o600, true).unwrap_err();
+    assert_eq!(dir_err.raw_os_error(), Some(libc::EISDIR));
+    assert!(dir_target.is_dir());
+
+    for entry in fs::read_dir(&base).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.contains(".niridesk-tmp-"),
+            "leftover atomic temp file found: {name}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn private_dir_helpers_handle_empty_trimmed_nested_loosened_and_collision_paths() {
+    let root = private_runtime_or_temp_dir("").unwrap();
+    assert!(root.is_absolute());
+    let root_meta = fs::symlink_metadata(&root).unwrap();
+    assert!(!root_meta.file_type().is_symlink());
+    assert!(root_meta.is_dir());
+    assert_eq!(root_meta.permissions().mode() & 0o777, 0o700);
+
+    // Leading/trailing slashes trim cleanly and resolve to the exact same private subdir.
+    let sub_a = private_runtime_or_temp_dir("fs-safe-trim-test").unwrap();
+    let sub_b = private_runtime_or_temp_dir("/fs-safe-trim-test/").unwrap();
+    assert_eq!(sub_a, sub_b);
+    assert_eq!(private_runtime_or_temp_dir("///").unwrap(), root);
+
+    // Loosened permissions are tightened back to 0o700 on subsequent calls.
+    fs::set_permissions(&sub_a, fs::Permissions::from_mode(0o777)).unwrap();
+    let _ = private_runtime_or_temp_dir("fs-safe-trim-test").unwrap();
+    assert_eq!(fs::symlink_metadata(&sub_a).unwrap().permissions().mode() & 0o777, 0o700);
+
+    // Nested private dirs are created with 0o700 at both parent and leaf levels.
+    let nested = sub_a.join("level1/level2");
+    ensure_owned_private_dir(&nested).unwrap();
+    assert_eq!(
+        fs::symlink_metadata(sub_a.join("level1")).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(fs::symlink_metadata(&nested).unwrap().permissions().mode() & 0o777, 0o700);
+
+    // Dangling symlink is rejected with PermissionDenied.
+    let dangling = sub_a.join("dangling-dir");
+    symlink(sub_a.join("nonexistent-target"), &dangling).unwrap();
+    assert_eq!(
+        ensure_owned_private_dir(&dangling).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+
+    // Traversal and NUL variants across boundary positions are rejected.
+    for bad in ["../escape", "/../", "a/../b", "foo..bar", "a/\0b", "\0"] {
+        assert_eq!(
+            private_runtime_or_temp_dir(bad).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput,
+            "expected InvalidInput for {bad:?}"
+        );
+    }
+
+    // Existing regular file or symlink at subdir path fails closed.
+    let file_sub = sub_a.join("file-slot");
+    fs::write(&file_sub, b"x").unwrap();
+    assert_eq!(
+        private_runtime_or_temp_dir("fs-safe-trim-test/file-slot")
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    let sym_sub = sub_a.join("sym-slot");
+    symlink(&nested, &sym_sub).unwrap();
+    assert_eq!(
+        private_runtime_or_temp_dir("fs-safe-trim-test/sym-slot")
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+
+    let _ = fs::remove_dir_all(&sub_a);
+}
+
+#[test]
+fn image_magic_handles_exact_headers_truncations_corruptions_and_mismatched_extensions() {
+    let base = private_runtime_or_temp_dir("fs-safe-magic-ext").unwrap();
+
+    // Exact minimum valid headers.
+    let valid_cases: &[(&str, &[u8])] = &[
+        ("misnamed.jpg", b"\x89PNG\r\n\x1a\n"),
+        ("misnamed.png", b"\xFF\xD8\xFF"),
+        ("misnamed.txt", b"RIFF\x00\x00\x00\x00WEBP"),
+        ("exif.webp", b"\xFF\xD8\xFF\xE1\x00\x10Exif"),
+        ("big-chunk.bin", b"RIFF\xFF\xEE\xDD\xCCWEBPtrailing"),
+    ];
+    for (name, content) in valid_cases {
+        let p = base.join(name);
+        fs::write(&p, content).unwrap();
+        let bytes = read_bytes_bounded_strict(&p, 64, true).unwrap();
+        assert!(has_valid_image_magic(&bytes), "expected valid magic for {name}");
+    }
+
+    // Truncated headers, single-byte corruptions, case mismatches, and spoofed extensions.
+    let invalid_cases: &[(&str, &[u8])] = &[
+        ("trunc-png.png", b"\x89PNG\r\n\x1a"),
+        ("trunc-jpg-2.jpg", b"\xFF\xD8"),
+        ("trunc-jpg-1.jpg", b"\xFF"),
+        ("trunc-webp-11.webp", b"RIFF\x12\x34\x56\x78WEB"),
+        ("trunc-webp-8.webp", b"RIFF\x12\x34\x56\x78"),
+        ("trunc-webp-4.webp", b"RIFF"),
+        ("empty.png", b""),
+        ("bad-png-lead.png", b"\x88PNG\r\n\x1a\n"),
+        ("bad-png-crlf.png", b"\x89PNG\n\x1a\n\x00"),
+        ("bad-png-sub.png", b"\x89PNG\r\n\x1b\n"),
+        ("bad-jpg-byte2.jpg", b"\xFF\xD8\xFE"),
+        ("lower-riff.webp", b"riff\x00\x00\x00\x00WEBP"),
+        ("lower-webp.webp", b"RIFF\x00\x00\x00\x00webp"),
+        ("avi.webp", b"RIFF\x00\x00\x00\x00AVI "),
+        ("gif.png", b"GIF89a\x01\x00\x01\x00"),
+        ("bmp.jpg", b"BM\x36\x00\x00\x00"),
+        ("svg.webp", b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>"),
+        ("elf.png", b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00"),
+        ("pdf.jpg", b"%PDF-1.7\n"),
+    ];
+    for (name, content) in invalid_cases {
+        let p = base.join(name);
+        fs::write(&p, content).unwrap();
+        let bytes = read_bytes_bounded_strict(&p, 64, true).unwrap();
+        assert!(!has_valid_image_magic(&bytes), "expected invalid magic for {name}");
+    }
 
     let _ = fs::remove_dir_all(&base);
 }

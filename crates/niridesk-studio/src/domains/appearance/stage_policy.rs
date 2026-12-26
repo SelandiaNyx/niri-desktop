@@ -33,7 +33,7 @@ use crate::runtime::{ActiveThemeConfig, StudioRuntime};
 /// Maximum scalar count (including trailing `'…'`) for sanitized restart error strings.
 const MAX_STATUS_ERROR_CHARS: usize = 240;
 
-use crate::domains::sanitize::sanitize_single_line as sanitize_status_text;
+use niridesk_sys::text_sanitize::sanitize_single_line as sanitize_status_text;
 
 fn format_restart_failed_msg(err: &str, loc: UiLocale) -> String {
     let safe_err = sanitize_status_text(err, MAX_STATUS_ERROR_CHARS);

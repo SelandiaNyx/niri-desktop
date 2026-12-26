@@ -19,7 +19,7 @@ use niridesk_sys::{
     sanitize_terminal_text,
 };
 
-use crate::domains::sanitize::is_bidi_or_invisible_format;
+use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
 use crate::domains::{
     BadgeKind, DomainCoordinator, confirm_destructive, configure_ellipsize, make_pill_button,
     set_badge_state,

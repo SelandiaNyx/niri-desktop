@@ -69,18 +69,8 @@ pub enum NiriError {
     SnapshotNotFound(String),
 }
 
-/// Return `true` for the canonical 17 Unicode Bidi override/isolate and zero-width format chars.
-pub(super) fn is_bidi_or_format_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
+/// Re-export of the canonical 17 Unicode Bidi override/isolate and zero-width format predicate.
+pub(super) use crate::text_sanitize::is_bidi_or_invisible_format as is_bidi_or_format_char;
 
 /// Require non-empty bytes free of ASCII control bytes (`< 0x20`, `0x7f`) and, when valid UTF-8,
 /// free of Unicode control chars and the canonical 17 Bidi/zero-width format characters.

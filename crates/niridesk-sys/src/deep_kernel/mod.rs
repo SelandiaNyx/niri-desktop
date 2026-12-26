@@ -131,33 +131,19 @@ pub(crate) fn run_pkexec_sync(args: &[String]) -> Result<String, SystemOpsError>
 }
 
 pub(crate) fn is_bidi_or_control(ch: char) -> bool {
-    ch.is_control()
-        || matches!(
-            ch,
-            '\u{061C}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2060}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{FEFF}'
-        )
+    ch.is_control() || crate::text_sanitize::is_bidi_or_invisible_format(ch)
 }
 
 /// Strip control and canonical 17-char Unicode Bidi/invisible format chars, trimming whitespace.
 pub(crate) fn strip_bidi_and_control(raw: &str) -> String {
-    raw.chars()
-        .filter(|&c| !is_bidi_or_control(c))
-        .collect::<String>()
+    crate::text_sanitize::strip_bidi_and_controls(raw, usize::MAX)
         .trim()
         .to_string()
 }
 
 /// Sanitize untrusted input before embedding it in validation or error messages.
 pub(crate) fn sanitize_error_token(raw: &str, max_chars: usize) -> String {
-    raw.chars()
-        .filter(|&c| !is_bidi_or_control(c))
-        .take(max_chars)
-        .collect()
+    crate::text_sanitize::strip_bidi_and_controls(raw, max_chars)
 }
 
 pub(crate) fn backup_etc_file_if_readable(

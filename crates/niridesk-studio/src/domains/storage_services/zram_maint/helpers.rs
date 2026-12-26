@@ -16,7 +16,7 @@ use std::path::Path;
 use gtk4::prelude::*;
 use niridesk_sys::fs_safe::read_string_bounded_strict;
 
-use crate::domains::sanitize::is_bidi_or_invisible_format;
+use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
 use crate::domains::set_pointer;
 
 const PROC_SWAPS_PATH: &str = "/proc/swaps";

@@ -32,6 +32,7 @@ use serde_json::Value;
 
 use crate::apps_and_store::omniray_dev::MAX_DEV_INPUT_BYTES;
 use crate::apps_and_store::omniray_eval::OmniEvalResult;
+use crate::text_sanitize::is_bidi_or_invisible_format;
 
 const B32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
@@ -48,19 +49,6 @@ const ROMAN_TABLE: &[(u16, &str)] = &[
     (10, "X"),   (9, "IX"),   (5, "V"),   (4, "IV"),
     (1, "I"),
 ];
-
-/// Canonical 17 Unicode Bidi/BOM/ZWSP format characters stripped or escaped in untrusted output.
-fn is_bidi_or_invisible(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
 
 fn format_hex_summary(bytes: &[u8]) -> String {
     let take = bytes.len().min(MAX_HEX_PREVIEW_BYTES);
@@ -79,7 +67,7 @@ fn sanitize_utf8_preview(raw: &str) -> (String, usize) {
     let mut out = String::with_capacity(raw.len().min(MAX_DISPLAY_CHARS.saturating_mul(4)));
     let (mut stripped, mut shown) = (0usize, 0usize);
     for ch in raw.chars() {
-        if ch.is_control() || is_bidi_or_invisible(ch) {
+        if ch.is_control() || is_bidi_or_invisible_format(ch) {
             stripped += 1;
             continue;
         }
@@ -280,12 +268,12 @@ fn json_root_desc(root: &Value) -> String {
 }
 
 fn escape_json_unsafe_chars(raw: &str) -> String {
-    if !raw.chars().any(|c| c.is_control() || is_bidi_or_invisible(c)) {
+    if !raw.chars().any(|c| c.is_control() || is_bidi_or_invisible_format(c)) {
         return raw.to_string();
     }
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
-        if ch.is_control() || is_bidi_or_invisible(ch) {
+        if ch.is_control() || is_bidi_or_invisible_format(ch) {
             // `serde_json` already escapes C0; DEL/C1 and all 17 Bidi/BOM/ZWSP chars are in BMP.
             let _ = write!(out, "\\u{:04x}", u32::from(ch));
         } else {
