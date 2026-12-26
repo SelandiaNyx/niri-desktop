@@ -115,6 +115,7 @@ impl<'a> RailDrawCtx<'a> {
         });
     }
 
+    // Explicit split output vecs and per-button geometry/icon/target/color args for hot island builders.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::rail::layout) fn push_icon_button_sized(
         &self,
@@ -172,6 +173,7 @@ impl<'a> RailDrawCtx<'a> {
         });
     }
 
+    // Square-icon convenience wrapper forwarding to `push_icon_button_sized`.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::rail::layout) fn push_icon_button(
         &self,

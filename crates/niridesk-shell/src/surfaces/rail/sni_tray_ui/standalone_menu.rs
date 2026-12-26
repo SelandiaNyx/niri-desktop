@@ -29,6 +29,7 @@ use crate::surfaces::{
 };
 
 /// Open a lightweight transient Layer-Shell popup window for `com.canonical.dbusmenu`.
+// Flat menu state, anchor geometry, and dbusmenu tree params (8 args) avoid a single-use struct.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn present_standalone_menu(
     standalone_menu: &Rc<RefCell<Option<gtk4::Window>>>,

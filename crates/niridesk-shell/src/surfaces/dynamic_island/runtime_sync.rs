@@ -420,6 +420,7 @@ impl DynamicIslandSurface {
     }
 }
 
+// Flat Rc/Weak handles for the 1 Hz GLib timer closure (10 args) avoid a transient wrapper struct.
 #[allow(clippy::too_many_arguments)]
 fn spawn_island_progress_ticker(
     pos_ref: &Rc<Cell<i64>>,

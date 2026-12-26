@@ -121,6 +121,7 @@ pub(super) fn build_upgrade_strip(
     upgrade_strip
 }
 
+// Single internal call site (`upgrade_strip.rs`); wires 8 distinct widget/runtime/hook handles into the upgrade click handler.
 #[allow(clippy::too_many_arguments)]
 fn wire_upgrade_button(
     upgrade_btn: &gtk4::Button,

@@ -25,6 +25,7 @@ use crate::state::UiEvent;
 
 impl DbusBridge {
     /// Connect session/system D-Bus bridges respecting `ephemeral` and `host_safe_dbus` isolation.
+    // One-shot startup wiring passes explicit isolation flags, handles, and task vec (8 args).
     #[allow(clippy::too_many_arguments)]
     pub(in crate::backend) async fn start(
         ephemeral: bool,

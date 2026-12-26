@@ -218,6 +218,7 @@ pub(super) fn wire_cache_cleanup(
     });
 }
 
+// Single internal call site (`inventory_card::mod`); wires 8 distinct widget/guard/runtime/hook handles into the check button.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn wire_check_updates(
     check_upd_btn: &gtk4::Button,

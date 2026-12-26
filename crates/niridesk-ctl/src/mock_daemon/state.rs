@@ -224,6 +224,7 @@ impl MockDaemonState {
         Some(item)
     }
 
+    // Retained: mirrors flat optional theme overrides dispatched from `request_handler.rs`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_theme_v2(
         &mut self,

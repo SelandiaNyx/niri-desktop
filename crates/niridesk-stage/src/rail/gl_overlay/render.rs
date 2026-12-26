@@ -34,7 +34,6 @@ impl RailUiOverlayPass {
     ///
     /// # Safety
     /// Caller must have the rail EGL surface current and `vao` valid.
-    #[allow(clippy::too_many_arguments)]
     pub unsafe fn render_overlay(
         &mut self,
         vao: GLuint,

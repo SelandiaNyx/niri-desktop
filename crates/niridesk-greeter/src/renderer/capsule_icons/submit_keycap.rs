@@ -22,7 +22,7 @@ use super::guards::{
     safe_font_px, safe_font_scale, safe_hit_rect, safe_radius, safe_scale, safe_stroke_width,
 };
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Cairo keycap helper takes capsule geometry, scale, theme, font, and hover (8 > 7).
 pub(super) fn draw_submit_keycap(
     cr: &Context,
     capsule_x: f64,

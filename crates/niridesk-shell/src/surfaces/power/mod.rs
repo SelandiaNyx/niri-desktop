@@ -268,12 +268,12 @@ pub(crate) fn power_entry_for_key(
     }
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn power_card_badge(idx: usize, kind: PowerActionKind, locale: UiLocale) -> String {
     power_entry_badge(idx, PowerEntry::Standard(kind), locale)
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn power_action_for_key(keyval: gdk4::Key) -> Option<(usize, PowerActionKind)> {
     match power_entry_for_key(keyval, false) {
         Some((idx, PowerEntry::Standard(kind))) => Some((idx, kind)),

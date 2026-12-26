@@ -32,6 +32,7 @@ use crate::domains::{
 use crate::i18n_helpers::format_bytes_compact;
 use crate::runtime::StudioRuntime;
 
+// Single internal call site (`browser_card.rs`); mirrors the sibling tab builder signature with 10 direct handles.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::domains::packages_security::installed_autostart) fn populate_arch_packages_tab(
     container: &gtk4::Box,

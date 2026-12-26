@@ -26,7 +26,7 @@ use super::super::types_copy::{
 use super::guards::{finite_phase, finite_scale, is_finite_rect};
 use super::indicators::{draw_typing_dots_and_keycap, draw_vector_padlock, draw_verifying_spinner};
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Cairo draw primitive takes explicit rect, theme, auth, and font stacks (11 > 7).
 pub(in super::super) fn draw_password_capsule(
     cr: &Context,
     x: f64,
@@ -155,7 +155,7 @@ pub(in super::super) fn draw_password_capsule(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Internal Cairo helper takes precomputed rect, radius, theme, and auth state (9 > 7).
 fn draw_capsule_shell(
     cr: &Context,
     x: f64,
@@ -223,7 +223,7 @@ fn draw_capsule_shell(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Internal Cairo helper takes precomputed rect, radius, theme, and auth state (9 > 7).
 fn draw_capsule_state_ring(
     cr: &Context,
     x: f64,

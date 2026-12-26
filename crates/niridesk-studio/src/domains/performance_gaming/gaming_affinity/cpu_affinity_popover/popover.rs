@@ -37,6 +37,7 @@ use crate::domains::{
 };
 use crate::runtime::StudioRuntime;
 
+// Single internal call site (`gpu_routing::app_row`); wires 9 distinct app/topology/runtime handles into the popover.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::domains::performance_gaming::gaming_affinity) fn build_cpu_affinity_popover(
     menu_btn: &gtk4::MenuButton,

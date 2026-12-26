@@ -161,6 +161,7 @@ pub(super) fn create_secondary_bg_slot(
 }
 
 /// Allocate a secondary `Layer::Top` optical rail slot bound to `wl_out`.
+// Explicit Wayland handles, output registry id, edge geometry, and EGL context for slot creation.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn create_secondary_rail_slot(
     state: &StageWaylandState,

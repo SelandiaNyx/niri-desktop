@@ -19,6 +19,7 @@ use super::snapshots_card::{
 use crate::domains::{DomainCoordinator, confirm_destructive};
 use crate::runtime::{ActiveThemeConfig, StudioRuntime};
 
+// Single internal call site (`snapshots_card::card_build`); wires 10 distinct runtime/widget/state handles without a throwaway context struct.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn append_factory_reset_section(
     runtime: &StudioRuntime,

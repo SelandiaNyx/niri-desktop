@@ -2,7 +2,7 @@
 //! standalone local media descriptor for `wallpaper_engine::scanner::library_scan`.
 //!
 //! - **What this file owns**: `parse_workshop_project_dir`, `describe_standalone_media_file`,
-//!   and canonical child-path resolution helpers (`resolve_safe_child_file*`).
+//!   and canonical child-path resolution helper (`resolve_safe_child_file_canonical`).
 //! - **Explicitly does NOT touch**: Directory traversal (`scan_roots.rs`), Steam VDF discovery
 //!   (`dedup_and_import.rs`), or dimension/aspect/Bidi internals (`metadata.rs`).
 //! - **Security boundaries**:
@@ -238,12 +238,6 @@ fn resolve_safe_child_file_canonical(
     } else {
         None
     }
-}
-
-#[allow(dead_code)]
-fn resolve_safe_child_file(base_dir: &Path, rel_raw: &str) -> Option<PathBuf> {
-    let base_resolved = fs::canonicalize(base_dir).ok()?;
-    resolve_safe_child_file_canonical(&base_resolved, base_dir, rel_raw)
 }
 
 /// Build a [`WallpaperItem`] descriptor for a standalone local image or video file.

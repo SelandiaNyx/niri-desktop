@@ -60,6 +60,7 @@ const fn month_en_short_local(month: i32) -> &'static str {
 }
 
 /// Format Gregorian date/time into stacked/inline/stage-ready pure single-language clock strings.
+// Public stateless formatter taking explicit calendar/time fields; called across `niridesk-shell`.
 #[allow(clippy::too_many_arguments)]
 pub fn format_rail_clock(
     year: i32,

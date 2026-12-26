@@ -19,6 +19,8 @@
 //! - [`gpu_pipeline`]: Single-context Dual-Kawase blur pyramid, async PBO color-field, rail renderer.
 //! - [`ipc_server`]: Pure non-blocking Unix-domain NDJSON IPC server polled inside `libc::poll()`.
 //! - [`wayland_host`]: Pure `wayland-client` event loop, `--smoke-nested` harness, and daemon mode.
+//! - [`rail`]: 5-island spatial rail layout, telemetry cells, and GL overlay pass.
+//! - [`sanitize`]: Shared canonical 17-char Unicode Bidi / invisible format predicate.
 //! - [`self_test`]: Headless-safe 10-check architectural invariant verifier.
 
 pub mod cli;
@@ -31,6 +33,7 @@ pub mod output_manager;
 pub mod overlay_layout;
 pub mod physics;
 pub mod rail;
+pub(crate) mod sanitize;
 pub mod self_test;
 pub mod shaders;
 pub mod wayland_host;

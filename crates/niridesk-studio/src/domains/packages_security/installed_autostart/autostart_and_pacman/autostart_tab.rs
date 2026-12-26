@@ -32,6 +32,7 @@ use crate::domains::{
 };
 use crate::runtime::StudioRuntime;
 
+// Single internal call site (`browser_card.rs`); mirrors the 9-arg sibling tab builder signature without a wrapper struct.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::domains::packages_security::installed_autostart) fn populate_autostart_tab(
     container: &gtk4::Box,

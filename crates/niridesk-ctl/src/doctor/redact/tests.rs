@@ -470,3 +470,146 @@ rust=foo::dead ipv6=::1 bad_v6=1234::5678:90ab:cdef:1111:2222:3333:4444
     assert!(audit_no_pii_leaks(&redacted, &ctx).is_ok());
     assert!(audit_no_pii_leaks("{\"Cookie\": \"sid=raw\"}", &ctx).is_err());
 }
+
+#[test]
+fn redact_multiline_bearer_cookie_and_token_preserves_crlf_and_safe_neighbors() {
+    let ctx = RedactionContext {
+        username: Some("alice".to_string()),
+        home_dir: Some("/home/alice".to_string()),
+        hostname: Some("workstation".to_string()),
+    };
+    let sample = concat!(
+        "Authorization: Bearer MultiLineTok1\r\n",
+        "Proxy-Authorization: Bearer MultiLineTok2\r\n",
+        "Authorization:\n",
+        "  Bearer FoldedLineTok3\n",
+        "Cookie: a=1; session=MultiLineCookie4\r\n",
+        "Set-Cookie: sid=MultiLineSetCookie5; HttpOnly\r\n",
+        "token:\n",
+        "  ghp_0123456789abcdefghij\n",
+        "token=MultiLineTok6\n",
+        "access_token: MultiLineAccess7\n",
+        "refresh_token=\"MultiLineRefresh8\"\n",
+        "safe_after_multiline=ok\n",
+    );
+    let (redacted, count) = redact_text(sample, &ctx);
+    assert_eq!(count, 9, "expected exactly 9 redactions, got {count}:\n{redacted}");
+    for leaked in [
+        "MultiLineTok1",
+        "MultiLineTok2",
+        "FoldedLineTok3",
+        "MultiLineCookie4",
+        "MultiLineSetCookie5",
+        "HttpOnly",
+        "ghp_0123456789abcdefghij",
+        "MultiLineTok6",
+        "MultiLineAccess7",
+        "MultiLineRefresh8",
+    ] {
+        assert!(!redacted.contains(leaked), "leaked '{leaked}' in:\n{redacted}");
+    }
+    for kept in [
+        "Authorization: <redacted-secret>\r\n",
+        "Proxy-Authorization: <redacted-secret>\r\n",
+        "Authorization:\n  Bearer <redacted-secret>\n",
+        "Cookie: <redacted-secret>\r\n",
+        "Set-Cookie: <redacted-secret>\r\n",
+        "token:\n  <redacted-secret>\n",
+        "token=<redacted-secret>\n",
+        "access_token: <redacted-secret>\n",
+        "refresh_token=<redacted-secret>\n",
+        "safe_after_multiline=ok\n",
+    ] {
+        assert!(redacted.contains(kept), "expected '{kept}' preserved in:\n{redacted}");
+    }
+    let (rescan, rescan_count) = redact_text(&redacted, &ctx);
+    assert_eq!(rescan, redacted);
+    assert_eq!(rescan_count, 0, "multi-line redaction must be idempotent");
+    assert!(audit_no_pii_leaks(&redacted, &ctx).is_ok());
+    assert!(audit_no_pii_leaks("Authorization:\n  Bearer RawFoldedTok\n", &ctx).is_err());
+}
+
+#[test]
+fn redact_and_audit_handle_canonical_17_bidi_smuggling_without_leaks() {
+    const CANONICAL_BIDI_17: [char; 17] = [
+        '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
+        '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}',
+        '\u{2068}', '\u{2069}', '\u{FEFF}',
+    ];
+    let ctx = RedactionContext {
+        username: Some("alice".to_string()),
+        home_dir: Some("/home/alice".to_string()),
+        hostname: Some("workstation".to_string()),
+    };
+    for ch in CANONICAL_BIDI_17 {
+        let sample = format!(
+            "Authorization:{ch}Bearer BidiHdrSecret{ch}End\n\
+Cookie: {ch}sid=BidiCookieSecret; flag=1\r\n\
+{ch}Bearer BidiStandaloneSecret\n\
+token={ch}BidiKvSecret{ch}Tail safe=ok\n\
+{ch}ghp_0123456789abcdefghij{ch}after\n\
+path={ch}/home/alice{ch}\n"
+        );
+        let (redacted, count) = redact_text(&sample, &ctx);
+        assert_eq!(
+            count, 6,
+            "expected exactly 6 redactions for U+{:04X}, got {count}:\n{redacted}",
+            ch as u32
+        );
+        for leaked in [
+            "BidiHdrSecret",
+            "BidiCookieSecret",
+            "flag=1",
+            "BidiStandaloneSecret",
+            "BidiKvSecret",
+            "Tail",
+            "ghp_0123456789abcdefghij",
+            "/home/alice",
+            "alice",
+        ] {
+            assert!(
+                !redacted.contains(leaked),
+                "leaked '{leaked}' for U+{:04X} in:\n{redacted}",
+                ch as u32
+            );
+        }
+        for kept in [
+            "Authorization:<redacted-secret>\n",
+            "Cookie: <redacted-secret>\r\n",
+            "Bearer <redacted-secret>\n",
+            "token=<redacted-secret> safe=ok\n",
+            "after\n",
+        ] {
+            assert!(
+                redacted.contains(kept),
+                "expected '{kept}' preserved for U+{:04X} in:\n{redacted}",
+                ch as u32
+            );
+        }
+        let (rescan, rescan_count) = redact_text(&redacted, &ctx);
+        assert_eq!(rescan, redacted);
+        assert_eq!(rescan_count, 0, "redaction must be idempotent for U+{:04X}", ch as u32);
+        assert!(
+            audit_no_pii_leaks(&sample, &ctx).is_err(),
+            "audit must reject raw Bidi-smuggled sample for U+{:04X}",
+            ch as u32
+        );
+        assert!(
+            audit_no_pii_leaks(&redacted, &ctx).is_ok(),
+            "audit rejected redacted output for U+{:04X}:\n{redacted}",
+            ch as u32
+        );
+        for raw in [
+            format!("Authorization:{ch}Bearer Raw"),
+            format!("Cookie: {ch}sid=raw"),
+            format!("{ch}Bearer Raw"),
+            format!("{ch}ghp_0123456789abcdefghij"),
+        ] {
+            assert!(
+                audit_no_pii_leaks(&raw, &ctx).is_err(),
+                "audit missed Bidi-smuggled '{raw}' (U+{:04X})",
+                ch as u32
+            );
+        }
+    }
+}

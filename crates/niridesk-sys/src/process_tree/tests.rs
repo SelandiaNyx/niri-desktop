@@ -14,6 +14,7 @@ use super::models_and_classify::{
     extract_cgroup_grouping_unit,
 };
 
+// Test-only fixture builder keeping in-memory `ProcessEntry` test cases compact.
 #[allow(clippy::too_many_arguments)]
 fn mk_proc(
     pid: i32,

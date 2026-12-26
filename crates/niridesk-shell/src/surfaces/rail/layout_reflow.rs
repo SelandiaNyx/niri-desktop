@@ -238,6 +238,7 @@ impl Drop for LayoutReflowController {
 }
 
 impl RailReflowTargets {
+    // Flat rail layout metrics and style flags (9 args + &self) committed atomically.
     #[allow(clippy::too_many_arguments)]
     fn commit(
         &self,

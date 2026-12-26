@@ -93,25 +93,13 @@ pub(super) fn parse_phys_input_index(phys: Option<&str>) -> Option<u8> {
     idx.parse::<u8>().ok()
 }
 
-fn is_bidi_or_format_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
 /// Collapse whitespace (including `\r`/`\n`/`\t`/`\u{0085}`) BEFORE filtering `is_control()`,
 /// strip Bidi/format and control characters, and trim outer whitespace.
 pub(super) fn sanitize_sysfs_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len().min(MAX_SYSFS_ATTR_BYTES as usize));
     let mut prev_ws = true;
     for ch in raw.chars() {
-        if is_bidi_or_format_char(ch) {
+        if crate::sanitize::is_bidi_or_invisible_format(ch) {
             continue;
         }
         if ch.is_whitespace() {

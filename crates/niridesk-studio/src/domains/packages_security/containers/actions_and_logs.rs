@@ -116,6 +116,7 @@ fn sanitize_container_logs_for_display(raw: &str, max_lines: usize) -> (String, 
     (joined, line_cnt)
 }
 
+// 3 internal call sites (`live_containers_card::container_row`); wires 10 distinct container/runtime/slot handles directly.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn wire_container_action_button(
     btn: &gtk4::Button,

@@ -16,6 +16,8 @@
 use niridesk_design::ResolvedTheme;
 use niridesk_design::telemetry_policy::{TelemKind, TempTone, temp_tone};
 
+use crate::sanitize::is_bidi_or_invisible_format;
+
 /// Gap (in logical px) separating adjacent telemetry cells (`CPU`, `GPU`, `MEM`, `NET`).
 pub(super) const TELEM_GAP: i32 = 2;
 
@@ -143,21 +145,6 @@ pub(super) fn meter_fill_fraction(pct: u8) -> f32 {
     (f32::from(pct.min(100)) / 100.0).clamp(0.0, 1.0)
 }
 
-/// Return `true` for Unicode invisible/format, BOM, and Bidirectional formatting characters that
-/// could spoof displayed telemetry units or readings (Trojan Source / RLO-style injection).
-#[inline]
-pub(super) const fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
 /// Collapse whitespace runs BEFORE stripping control and Unicode Bidi formatting chars,
 /// trim outer spaces, and cap output to `max_chars` without letting leading spaces eat the budget.
 pub(super) fn sanitize_telem_label(raw: &str, max_chars: usize) -> String {
@@ -176,7 +163,7 @@ pub(super) fn sanitize_telem_label(raw: &str, max_chars: usize) -> String {
             }
             continue;
         }
-        if ch.is_control() || is_bidi_format_char(ch) {
+        if ch.is_control() || is_bidi_or_invisible_format(ch) {
             continue;
         }
         if count >= max_chars {

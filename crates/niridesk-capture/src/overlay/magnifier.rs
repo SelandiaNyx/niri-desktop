@@ -18,7 +18,6 @@ use super::canvas_render::{
     capture_mono_font_stack, draw_liquid_glass_specular_rim, hud_glass_fill_alpha,
 };
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn draw_magnifier_loupe(
     cr: &Context,
     frame: &CapturedFrame,

@@ -32,6 +32,7 @@ type RefreshSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 type RunWirelessFixFn = Rc<dyn Fn(WirelessHomeFix, gtk4::Button)>;
 
 /// Append a single wireless battery readiness remediation row into `rows_w`.
+// Two local call sites (udev + BlueZ rows); passes 10 row copy and fix-dispatch parameters directly.
 #[allow(clippy::too_many_arguments)]
 fn append_wireless_fix_row(
     rows_w: &gtk4::Box,

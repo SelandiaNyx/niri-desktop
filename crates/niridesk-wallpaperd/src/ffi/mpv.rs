@@ -1,6 +1,7 @@
 //! Direct C FFI bindings for `libmpv` (`mpv/client.h`, `mpv/render.h`, `mpv/render_gl.h`, API 2.6).
 
-#![allow(non_camel_case_types, dead_code)]
+// Matches libmpv C ABI struct and callback typedef names (`mpv_*`); `pub mod ffi` makes `dead_code` unused.
+#![allow(non_camel_case_types)]
 
 use std::ffi::{CStr, c_char, c_double, c_int, c_ulong, c_void};
 

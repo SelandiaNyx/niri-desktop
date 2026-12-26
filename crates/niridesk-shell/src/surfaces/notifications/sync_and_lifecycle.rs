@@ -378,6 +378,7 @@ impl NotificationDrawerSurface {
     }
 
     /// Expose a reference to the notification `ui_tx` for completeness without breaking callers.
+    // Intentionally retained pub(crate) accessor for ui_tx completeness; no current in-crate callers.
     #[allow(dead_code)]
     pub(crate) fn ui_sender(&self) -> &UnboundedSender<UiEvent> {
         &self.ui_tx

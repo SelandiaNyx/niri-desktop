@@ -73,6 +73,7 @@ impl NotificationsDbusObject {
         )
     }
 
+    // Required by the org.freedesktop.Notifications.Notify D-Bus signature (8 wire args + &self).
     #[allow(clippy::too_many_arguments)]
     async fn notify(
         &self,

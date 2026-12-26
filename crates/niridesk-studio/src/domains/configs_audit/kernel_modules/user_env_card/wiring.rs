@@ -25,6 +25,7 @@ use super::widgets::{UserEnvWidgets, WeakUserEnvWidgets};
 use crate::domains::DomainCoordinator;
 use crate::runtime::StudioRuntime;
 
+// Single internal call site (`user_env_card::mod`); wires 9 distinct widget/runtime/callback handles directly.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn wire_user_env_actions(
     card: &gtk4::Box,

@@ -35,7 +35,7 @@ const MAX_VISIBLE_PROMPT_CHARS: usize = 128;
 const MAX_VISIBLE_INPUT_CHARS: usize = 256;
 use super::submit_keycap::draw_submit_keycap;
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Cairo draw primitive takes explicit rect, theme, focus, auth, and font args (10 > 7).
 pub(in super::super) fn draw_password_capsule(
     cr: &Context,
     rect: HitRect,
@@ -169,7 +169,7 @@ pub(in super::super) fn draw_password_capsule(
     Ok(submit_rect)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Internal Cairo helper takes rect, scale, theme, fonts, prompt, and input (11 > 7).
 fn draw_typing_visible_content(
     cr: &Context,
     rect: HitRect,
@@ -243,7 +243,7 @@ fn draw_typing_visible_content(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Internal Cairo helper takes rect, scale, theme, font, and dot count (8 > 7).
 fn draw_typing_secret_content(
     cr: &Context,
     rect: HitRect,

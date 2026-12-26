@@ -73,6 +73,7 @@ pub mod system_ops;
 pub mod systemd_ctrl;
 pub mod telemetry;
 pub mod terminal_config;
+pub mod text_sanitize;
 pub mod timers_smart;
 pub mod wallpaper_engine;
 pub mod window_rules;

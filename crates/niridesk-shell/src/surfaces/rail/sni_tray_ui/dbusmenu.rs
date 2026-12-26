@@ -182,6 +182,7 @@ pub(super) fn append_dbusmenu_children(
 }
 
 /// Open a styled GTK4 `Popover` menu for a fetched `com.canonical.dbusmenu` tree.
+// Flat popover anchor, styling, and dbusmenu tree params (8 args) avoid a single-use struct.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn present_popover_menu(
     ui_tx: &UnboundedSender<UiEvent>,

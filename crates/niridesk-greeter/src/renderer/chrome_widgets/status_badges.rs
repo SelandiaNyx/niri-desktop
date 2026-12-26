@@ -26,7 +26,7 @@ use super::guards::{
     safe_scale, sanitize_preserving_spacing,
 };
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Cairo badge helper takes position, scale, theme, locale, focus, and auth (9 > 7).
 pub(in super::super) fn draw_status_overline_badge(
     cr: &Context,
     center_x: f64,
@@ -103,7 +103,7 @@ pub(in super::super) fn draw_status_overline_badge(
     show_pango_layout(cr, &layout);
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Shared Cairo badge helper parameterizes geometry, typography, and tint (13 > 7).
 pub(in super::super) fn draw_frosted_status_badge(
     cr: &Context,
     center_x: f64,

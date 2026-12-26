@@ -26,6 +26,7 @@ pub(super) struct Stage5Coverage {
 }
 
 /// Evaluate all Stage 5 coverage, warning, RSS, and FD acceptance gates (fail-closed).
+// Retained: pure Stage 5 gate evaluator taking health reports, thresholds, coverage, and outputs.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn evaluate_stage5_gates(
     cycles: usize,

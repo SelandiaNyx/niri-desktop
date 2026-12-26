@@ -29,12 +29,8 @@ pub(super) use fdinfo::parse_single_drm_fdinfo;
 pub(super) use nvidia_smi::query_nvidia_smi_fallback;
 #[cfg(test)]
 pub(super) use nvidia_smi::parse_nvidia_smi_csv_line;
-#[allow(unused_imports)]
-pub(super) use nvidia_smi::NvidiaSmiSample;
 #[cfg(test)]
 pub(super) use xe_ioctl::parse_xe_mem_regions;
-#[allow(unused_imports)]
-pub(super) use xe_ioctl::{DrmXeDeviceQuery, DrmXeMemRegion};
 pub use xe_ioctl::{
     DRM_IOCTL_XE_DEVICE_QUERY, DRM_XE_DEVICE_QUERY_MEM_REGIONS, DRM_XE_MEM_REGION_CLASS_SYSMEM,
     DRM_XE_MEM_REGION_CLASS_VRAM, query_xe_vram_ioctl,

@@ -340,6 +340,7 @@ pub(in crate::domains::packages_security) fn build_installed_browser_card(
     browser_card
 }
 
+// Single internal call site (`browser_card.rs`); dispatches 10 shared widget/runtime/hook handles to the active tab builder.
 #[allow(clippy::too_many_arguments)]
 fn populate_software_browser(
     container: &gtk4::Box,

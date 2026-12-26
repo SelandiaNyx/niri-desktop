@@ -65,6 +65,7 @@ pub(super) fn empty_state_text(mode: OmniMode, query_empty: bool, locale: UiLoca
 }
 
 /// Rebuild the right-hand Omni-Ray live preview pane for the currently selected item.
+// Flat preview container, selection, cache, and dispatch params (11 args) avoid a single-use struct.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_preview_pane(
     preview_box: &gtk4::Box,

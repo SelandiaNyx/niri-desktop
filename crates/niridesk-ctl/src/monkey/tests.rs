@@ -19,8 +19,10 @@ use std::time::Duration;
 
 use niridesk_design::validate_single_language_copy;
 use niridesk_ipc::{
-    DaemonRequest, DaemonResponse, DockEdge, IpcClient, MonkeyAction, PROTOCOL_VERSION, RailStyle,
-    RpcRequestEnvelope, RpcResponseEnvelope, UiLocale, WireCodec, bind_unix_listener, write_frame,
+    DaemonRequest, DaemonResponse, DockEdge, ErrorCode, FRAME_HEADER_LEN, FRAME_MAGIC, IpcClient,
+    IpcError, MAX_FRAME_BYTES, MonkeyAction, PROTOCOL_VERSION, RailStyle, RpcRequestEnvelope,
+    RpcResponseEnvelope, UiLocale, WireCodec, bind_unix_listener, decode_frame_from_slice,
+    encode_frame_to_vec, read_frame, write_frame,
 };
 use tokio::io::AsyncReadExt;
 
@@ -501,4 +503,178 @@ async fn desktop_mode_validation_fuzz_rejects_invalid_actions_and_keeps_ping_hea
     );
     assert_eq!(out.probes_executed, out.probes_passed);
     assert!(out.probes_passed >= 8);
+}
+
+#[test]
+fn decode_frame_from_slice_enforces_exact_header_and_size_bounds() {
+    let make_header =
+        |magic: [u8; 2], version: u8, codec: u8, len: u32| -> [u8; FRAME_HEADER_LEN] {
+            let le = len.to_le_bytes();
+            [magic[0], magic[1], version, codec, le[0], le[1], le[2], le[3]]
+        };
+
+    // Sub-header lengths (0..FRAME_HEADER_LEN) always fail with UnexpectedEof.
+    for trunc_len in [0usize, 1, 2, FRAME_HEADER_LEN - 1] {
+        let buf = vec![0u8; trunc_len];
+        assert!(matches!(
+            decode_frame_from_slice::<RpcRequestEnvelope>(&buf),
+            Err(IpcError::UnexpectedEof)
+        ));
+    }
+
+    // Invalid magic, unsupported protocol version, and unknown codec tags fail closed.
+    let bad_magic = make_header(*b"XX", PROTOCOL_VERSION, WireCodec::Bincode as u8, 0);
+    assert!(matches!(
+        decode_frame_from_slice::<RpcRequestEnvelope>(&bad_magic),
+        Err(IpcError::InvalidMagic([b'X', b'X']))
+    ));
+    let bad_ver = make_header(
+        FRAME_MAGIC,
+        PROTOCOL_VERSION.wrapping_add(1),
+        WireCodec::Json as u8,
+        0,
+    );
+    assert!(matches!(
+        decode_frame_from_slice::<RpcRequestEnvelope>(&bad_ver),
+        Err(IpcError::UnsupportedVersion { .. })
+    ));
+    for bad_codec in [0u8, 3u8, 255u8] {
+        let hdr = make_header(FRAME_MAGIC, PROTOCOL_VERSION, bad_codec, 0);
+        assert!(matches!(
+            decode_frame_from_slice::<RpcRequestEnvelope>(&hdr),
+            Err(IpcError::UnknownCodec(c)) if c == bad_codec
+        ));
+    }
+
+    // Exact MAX_FRAME_BYTES passes the header bound check (yields UnexpectedEof without body);
+    // MAX_FRAME_BYTES + 1 and u32::MAX fail immediately with FrameTooLarge.
+    let exact_max = make_header(
+        FRAME_MAGIC,
+        PROTOCOL_VERSION,
+        WireCodec::Bincode as u8,
+        MAX_FRAME_BYTES as u32,
+    );
+    assert!(matches!(
+        decode_frame_from_slice::<RpcRequestEnvelope>(&exact_max),
+        Err(IpcError::UnexpectedEof)
+    ));
+    for over in [(MAX_FRAME_BYTES as u32).saturating_add(1), u32::MAX] {
+        let hdr = make_header(FRAME_MAGIC, PROTOCOL_VERSION, WireCodec::Json as u8, over);
+        assert!(matches!(
+            decode_frame_from_slice::<RpcRequestEnvelope>(&hdr),
+            Err(IpcError::FrameTooLarge { size }) if size == over as usize
+        ));
+    }
+
+    // Valid header claiming 0 payload bytes rejects empty Bincode and JSON payloads.
+    let empty_bin = make_header(FRAME_MAGIC, PROTOCOL_VERSION, WireCodec::Bincode as u8, 0);
+    assert!(matches!(
+        decode_frame_from_slice::<RpcRequestEnvelope>(&empty_bin),
+        Err(IpcError::Bincode(_))
+    ));
+    let empty_json = make_header(FRAME_MAGIC, PROTOCOL_VERSION, WireCodec::Json as u8, 0);
+    assert!(matches!(
+        decode_frame_from_slice::<RpcRequestEnvelope>(&empty_json),
+        Err(IpcError::Json(_))
+    ));
+
+    // Valid Ping round-trips cleanly; bumping header length to include 1 trailing byte rejects.
+    let env = RpcRequestEnvelope {
+        request_id: 77,
+        request: DaemonRequest::Ping,
+    };
+    for codec in [WireCodec::Bincode, WireCodec::Json] {
+        let mut frame = encode_frame_to_vec(codec, &env).expect("encode Ping frame");
+        let (decoded, got_codec, consumed) =
+            decode_frame_from_slice::<RpcRequestEnvelope>(&frame).expect("decode exact frame");
+        assert_eq!(decoded.request_id, 77);
+        assert_eq!(got_codec, codec);
+        assert_eq!(consumed, frame.len());
+
+        let bumped_len = ((frame.len() - FRAME_HEADER_LEN) + 1) as u32;
+        frame[4..8].copy_from_slice(&bumped_len.to_le_bytes());
+        frame.push(0xAA);
+        assert!(
+            decode_frame_from_slice::<RpcRequestEnvelope>(&frame).is_err(),
+            "trailing payload byte must fail closed for {codec:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn malformed_ipc_fuzz_flags_silent_eof_on_oversized_header() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "niridesk-ctl-silent-eof-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(&temp_dir).unwrap();
+    let sock_path = temp_dir.join("silent.sock");
+    let listener = bind_unix_listener(&sock_path).await.unwrap();
+
+    let srv = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                loop {
+                    match read_frame::<_, RpcRequestEnvelope>(&mut stream).await {
+                        Ok(Some((env, codec))) => {
+                            let reply = RpcResponseEnvelope {
+                                request_id: env.request_id,
+                                response: DaemonResponse::Pong {
+                                    pid: std::process::id(),
+                                    protocol_version: PROTOCOL_VERSION,
+                                    timestamp_ns: 0,
+                                },
+                            };
+                            if write_frame(&mut stream, codec, &reply).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(None) => break,
+                        // Deliberate defect: silently close on MAX_FRAME_BYTES + 1 instead of
+                        // returning Error(InvalidArgument).
+                        Err(IpcError::FrameTooLarge { size })
+                            if size == MAX_FRAME_BYTES.saturating_add(1) =>
+                        {
+                            break;
+                        }
+                        Err(_) => {
+                            let reply = RpcResponseEnvelope {
+                                request_id: 0,
+                                response: DaemonResponse::Error {
+                                    code: ErrorCode::InvalidArgument,
+                                    message: "rejected".to_string(),
+                                },
+                            };
+                            let _ = write_frame(&mut stream, WireCodec::Json, &reply).await;
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let cfg = test_config(&sock_path);
+    let mut client = connect_client(&cfg.socket_path, WireCodec::Bincode)
+        .await
+        .expect("connect silent-eof server");
+    let mut latency = LatencyTracker::default();
+    let out = run_malformed_ipc_fuzz(&cfg, &mut client, &mut latency)
+        .await
+        .expect("fuzz completes");
+
+    srv.abort();
+    let _ = fs::remove_dir_all(&temp_dir);
+
+    assert!(
+        !out.failures.is_empty(),
+        "malformed IPC fuzz MUST fail when server silently closes on oversized header"
+    );
+    let joined = out.failures.join(" | ");
+    assert!(
+        joined.contains("oversized_len_max_plus_1")
+            && joined.contains("closed silently with EOF"),
+        "expected silent EOF failure on oversized_len_max_plus_1, got: {joined}"
+    );
 }

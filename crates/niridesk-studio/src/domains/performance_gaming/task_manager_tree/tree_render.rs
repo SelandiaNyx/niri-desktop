@@ -31,6 +31,7 @@ struct FilteredGroup {
 }
 
 /// Populate `container` with Windows-style expandable application process groups.
+// Single internal call site (`task_manager::card_shell::lifecycle`); passes 11 distinct list/filter/context handles directly.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::domains::performance_gaming) fn populate_grouped_process_tree(
     container: &gtk4::Box,

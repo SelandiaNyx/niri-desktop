@@ -133,6 +133,7 @@ pub(super) struct TelemetryState {
 impl TelemetryState {
     /// Initialize Niri event streams, `PerfOrchestrator`, Wayland clipboard/idle daemons, and
     /// initial `.desktop` directory snapshot.
+    // One-shot worker startup passes explicit isolation flags, clients, and task vec (9 args).
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn start(
         ephemeral: bool,

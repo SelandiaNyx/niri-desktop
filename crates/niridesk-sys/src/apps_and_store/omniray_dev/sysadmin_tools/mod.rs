@@ -18,7 +18,8 @@
 //! - `math_bit_tools`: Euclidean GCD & checked `u128` LCM (`gcd`), bounded deterministic primality test & factorization (`prime`), and non-echoing Shannon entropy analyzer (`entropy`).
 //! - `web_text_tools`: Exact Unicode-scalar Levenshtein distance (`lev`), bidirectional ITU-R M.1677 Morse code (`morse`), and offline RFC 3986 URL decomposer with password redaction (`url`).
 //! - `color_net_tools`: Exact WCAG 2.1 color contrast calculator (`contrast`), equal IPv4 CIDR subnet splitter (`subnet`), and offline RFC 3492 Punycode IDN converter (`puny`).
-//! - `tests`, `tests_v5`, `tests_v6`, `tests_v7`, `tests_v8`, `tests_v9`, `tests_v10`, `tests_v11`, `tests_v12`, `tests_v13`, `tests_v14`, `tests_v15`, & `tests_v16`: Unit tests covering century leap cron, Bidi labels, `errno` aliases, ports, aspects, `vercmp`, exit codes, `OnCalendar=`, v6 engineering calculators, v7 MIME/ASCII/SemVer tools, v8 MAC/JWT/HTML tools, v9 IP/bits/hex tools, v10 SHA-512/CRC-32/case tools, v11 slug/glob/IEEE-754 tools, v12 `wc`/`rot13`/`dur` tools, v13 `b32`/`json`/`roman` tools, v14 `gcd`/`prime`/`entropy` tools, v15 `lev`/`morse`/`url` tools, and v16 `contrast`/`subnet`/`puny` tools.
+//! - `math_crypto_tools`: Deterministic RFC 4122/9562 UUID v5 (`uuid5`), Bitcoin/IPFS Base58 (`b58`), and exact checked `u128` combinatorics (`comb`).
+//! - `tests`, `tests_v5`, `tests_v6`, `tests_v7`, `tests_v8`, `tests_v9`, `tests_v10`, `tests_v11`, `tests_v12`, `tests_v13`, `tests_v14`, `tests_v15`, `tests_v16`, & `tests_v17`: Unit tests covering century leap cron, Bidi labels, `errno` aliases, ports, aspects, `vercmp`, exit codes, `OnCalendar=`, v6 engineering calculators, v7 MIME/ASCII/SemVer tools, v8 MAC/JWT/HTML tools, v9 IP/bits/hex tools, v10 SHA-512/CRC-32/case tools, v11 slug/glob/IEEE-754 tools, v12 `wc`/`rot13`/`dur` tools, v13 `b32`/`json`/`roman` tools, v14 `gcd`/`prime`/`entropy` tools, v15 `lev`/`morse`/`url` tools, v16 `contrast`/`subnet`/`puny` tools, and v17 `uuid5`/`b58`/`comb` tools.
 //!
 //! - **Explicitly does NOT own**: Core crypto/encoding/CIDR tools (`core_tools.rs`) or launcher UI.
 
@@ -31,6 +32,7 @@ mod dev_calc;
 mod dev_formats;
 mod encoding_tools;
 mod math_bit_tools;
+mod math_crypto_tools;
 mod net_crypto_tools;
 mod ports_and_display;
 mod ref_tools;
@@ -66,6 +68,8 @@ mod tests_v14;
 mod tests_v15;
 #[cfg(test)]
 mod tests_v16;
+#[cfg(test)]
+mod tests_v17;
 
 pub(super) use arch_vercmp::eval_arch_vercmp;
 pub(super) use color_net_tools::{eval_contrast, eval_puny, eval_subnet};
@@ -78,6 +82,7 @@ pub(super) use dev_calc::{eval_base, eval_freq, eval_netmask, eval_period, eval_
 pub(super) use dev_formats::{eval_glob, eval_ieee, eval_slug};
 pub(super) use encoding_tools::{eval_b32, eval_json, eval_roman};
 pub(super) use math_bit_tools::{eval_entropy, eval_gcd, eval_prime};
+pub(super) use math_crypto_tools::{eval_b58, eval_comb, eval_uuid5};
 pub(super) use net_crypto_tools::{eval_html, eval_jwt, eval_mac};
 pub(super) use ports_and_display::{eval_display_aspect, eval_port_lookup};
 pub(super) use ref_tools::{eval_ascii, eval_mime, eval_semver};

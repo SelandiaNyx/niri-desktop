@@ -30,6 +30,7 @@ fn find_selected_wallpaper<'a>(items: &'a [WallpaperItem], key: &str) -> Option<
         .find(|(_, it)| it.canonical_key == key || it.media_path.to_string_lossy() == key)
 }
 
+// Single internal call site (`scene_engine_card::mod`); wires 8 runtime/control/persistence handles directly.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn wire_scene_engine_controls(
     runtime: &StudioRuntime,

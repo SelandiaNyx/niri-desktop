@@ -42,8 +42,8 @@ use slots::{
     release_wl_output_if_supported,
 };
 
-#[cfg_attr(not(test), allow(unused_imports))]
-pub(super) use geometry::{initial_secondary_rail_phys_size, should_render_secondary_surface};
+#[cfg(test)]
+use geometry::{initial_secondary_rail_phys_size, should_render_secondary_surface};
 pub(in crate::wayland_host) use geometry::{clamp_scale_120, safe_phys_size, safe_u32_size};
 
 /// Manages secondary per-output `Layer::Background` and `Layer::Top` surfaces beyond primary.
@@ -66,6 +66,7 @@ impl SecondaryOutputHost {
 
     /// Reconcile secondary surfaces against `state.output_manager`. Returns `true` if any surface
     /// was added or removed.
+    // Explicit borrow-split across Wayland state, compositor, EGL, and rail config avoids bundling refs.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn reconcile(
         &mut self,
@@ -238,6 +239,7 @@ impl SecondaryOutputHost {
     }
 
     /// Re-render active secondary optical rail surfaces using each output's own scale & dimensions.
+    // Explicit borrow-split across renderer/controller/theme/per-frame FFT state mirrors `render_secondary_rails`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render_rails(
         &mut self,

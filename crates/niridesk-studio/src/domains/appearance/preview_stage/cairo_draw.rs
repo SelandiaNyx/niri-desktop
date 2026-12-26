@@ -265,6 +265,7 @@ pub(super) fn draw_desktop_preview(
     let _ = cr.stroke();
 }
 
+// Two local call sites (Top + Bottom edges); direct Cairo draw signature taking 9 geometry/style arguments.
 #[allow(clippy::too_many_arguments)]
 fn draw_mini_horizontal_rail(
     cr: &cairo::Context,
@@ -319,6 +320,7 @@ fn draw_mini_horizontal_rail(
     let _ = cr.fill();
 }
 
+// Two local call sites (Left + Right edges); direct Cairo draw signature taking 9 geometry/style arguments.
 #[allow(clippy::too_many_arguments)]
 fn draw_mini_vertical_rail(
     cr: &cairo::Context,

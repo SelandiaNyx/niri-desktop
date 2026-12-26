@@ -21,6 +21,7 @@ use crate::domains::{
 };
 use crate::runtime::StudioRuntime;
 
+// Single internal call site (`browser_card.rs`); mirrors the 9-arg sibling tab builder signature without a wrapper struct.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn populate_desktop_apps_tab(
     container: &gtk4::Box,
@@ -286,6 +287,7 @@ pub(super) fn populate_desktop_apps_tab(
     container.append(&apps_list);
 }
 
+// 2 internal call sites (`desktop_apps_tab.rs`, `app_popover::mod`); refreshes 8 row status/badge/affinity handles directly.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn refresh_desktop_row_status(
     status_box: &gtk4::Box,

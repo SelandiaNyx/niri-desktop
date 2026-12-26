@@ -1,7 +1,5 @@
 //! Direct C FFI bindings for OpenGL ES 3.2 (`libGLESv2.so.2`).
 
-#![allow(non_camel_case_types, dead_code)]
-
 use std::ffi::{c_char, c_float, c_int, c_uchar, c_uint, c_void};
 
 pub type GLenum = c_uint;

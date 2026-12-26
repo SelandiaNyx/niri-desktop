@@ -115,6 +115,7 @@ pub(super) struct WeakInterfaceWidgets {
     pub(super) dns_seg: WeakSegmentedControl<DnsPreset>,
 }
 
+// Single internal call site (`wifi_card::mod`); passes 9 distinct widget/status/runtime/hook handles directly.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_net_state(
     w: &WeakWifiWidgets,
@@ -225,6 +226,7 @@ pub(super) fn render_net_state(
     );
 }
 
+// Single internal call site (`wifi_card::dns_section`); passes 8 distinct widget/state/coord handles directly.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_interfaces_state(
     w: &WeakInterfaceWidgets,

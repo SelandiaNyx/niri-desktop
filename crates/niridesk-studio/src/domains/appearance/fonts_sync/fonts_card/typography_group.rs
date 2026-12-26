@@ -98,6 +98,7 @@ pub(super) fn build_typography_group(
     }
 }
 
+// Two local call sites (UI + monospace rows); passes 10 label/style/read-only parameters to build one font row.
 #[allow(clippy::too_many_arguments)]
 fn build_font_row(
     title: &str,

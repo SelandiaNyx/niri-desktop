@@ -11,6 +11,7 @@
 //! - Does NOT initialize GTK4, GDK4, `tokio`, or create playback streams.
 //! - Does NOT force `node.latency`, `node.force-quantum`, `node.rate`, or `node.force-rate`.
 
+// C ABI PipeWire/SPA structs and constants mirror system headers for runtime `dlopen` loading.
 #![allow(non_camel_case_types, dead_code)]
 
 mod abi;

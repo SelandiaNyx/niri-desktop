@@ -101,6 +101,7 @@ fn variant_f64(props: &HashMap<String, OwnedVariant>, key: &str) -> Option<f64> 
 /// Convert raw UPower `org.freedesktop.UPower.Device` property values into a [`WirelessBatteryDevice`],
 /// returning `None` for non-present devices, `LinePower` (`Type == 1`), or primary laptop batteries
 /// (`PowerSupply == true && Type == 2`).
+// Public pure mapper mirroring raw UPower D-Bus device properties for direct unit testing.
 #[allow(clippy::too_many_arguments)]
 pub fn upower_properties_to_device(
     object_path: &str,

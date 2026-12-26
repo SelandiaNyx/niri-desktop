@@ -95,6 +95,7 @@ pub(super) async fn run_locale_cycle(
 }
 
 /// Run sub-stage 5C: all 19 presets × Dark/Light (`38` swaps + extra rounds if `rounds > 1`).
+// Retained: internal Stage 5C helper passing borrowed storm loop state and accumulators.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_theme_preset_storm(
     config: &MonkeyConfig,

@@ -1,8 +1,8 @@
 //! Canonical Bidi/control text sanitizer and bounded unsigned-integer token checks for
 //! `niridesk-rgb` CLI parsing and human-readable output formatting.
 //!
-//! - **What this file owns**: The canonical 17-char Unicode Bidi/format predicate,
-//!   [`sanitize_cli_text`], [`is_bounded_ascii_uint`], and shared CLI length limits.
+//! - **What this file owns**: [`sanitize_cli_text`] (delegating Bidi filtering to
+//!   [`crate::sanitize::is_bidi_or_invisible_format`]), [`is_bounded_ascii_uint`], and shared CLI length limits.
 //! - **Does NOT own**: Argument dispatch (`parse`), device probing (`probe`), or formatting
 //!   layouts (`execute::format`).
 //! - **Safety boundaries**: Pure, allocation-bounded helpers with zero I/O or panics.
@@ -13,19 +13,6 @@ pub(super) const MAX_CLI_ERR_ECHO_CHARS: usize = 64;
 pub(super) const MAX_DISPLAY_TEXT_CHARS: usize = 512;
 /// Maximum byte length accepted for unsigned ASCII integer CLI arguments (`u8`/`u16`).
 pub(super) const MAX_UINT_TOKEN_BYTES: usize = 10;
-
-/// Returns `true` for the canonical 17 invisible Unicode format/Bidi spoofing scalars.
-const fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
 
 /// Strip ANSI CSI escapes, canonical 17-char Unicode Bidi/format scalars, and control characters
 /// from single-line CLI display/error strings, collapsing whitespace runs and capping length to
@@ -51,7 +38,7 @@ pub(super) fn sanitize_cli_text(raw: &str, max_chars: usize) -> String {
             }
             continue;
         }
-        if is_bidi_format_char(ch) {
+        if crate::sanitize::is_bidi_or_invisible_format(ch) {
             continue;
         }
         if ch.is_whitespace() {

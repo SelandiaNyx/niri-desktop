@@ -232,6 +232,7 @@ impl WallpaperdSession {
     ///
     /// Returns the uncommitted [`ActiveWallpaperdState`] so the caller can tear down any legacy
     /// child renderer only AFTER `Load` succeeds before recording `wallpaperd` as active.
+    // Explicit per-load parameters mirroring `wallpaperd` `Load` request fields without wrapper struct churn.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn send_load(
         &mut self,

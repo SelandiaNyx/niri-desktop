@@ -62,6 +62,7 @@ impl TzControlsState {
 
 /// Attach dual live clock preview grid, OS & status-bar timezone controls, and status label
 /// to `tz_body`. Returns the shared status label for hostname/NTP feedback.
+// Single internal call site (`timezone_card::mod`); passes 9 widget/initial-state handles to mount the dual-clock section.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn attach_dual_timezone_section(
     runtime: &StudioRuntime,

@@ -22,6 +22,7 @@ use crate::domains::{
 };
 use crate::runtime::StudioRuntime;
 
+// Single internal call site (`repo_search::search_section`); passes 9 distinct item/runtime/hook/state handles directly.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_repo_result_row(
     item: &RepoSearchResult,

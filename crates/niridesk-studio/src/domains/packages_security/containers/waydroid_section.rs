@@ -26,6 +26,7 @@ const MAX_WAYDROID_NAME_CHARS: usize = 128;
 const MAX_WAYDROID_PKG_CHARS: usize = 160;
 const MAX_WAYDROID_ERR_CHARS: usize = 240;
 
+// Single internal call site (`live_containers_card::mod`); captures 8 distinct runtime/state/widget handles in the renderer closure.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_render_waydroid_ui(
     runtime: &StudioRuntime,

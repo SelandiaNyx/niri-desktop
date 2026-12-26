@@ -82,6 +82,7 @@ pub(super) fn sanitize_queue_display_text(raw: &str, max_chars: usize) -> String
     out
 }
 
+// Single internal call site (`playlist_schedule::card`); captures 9 weak widget/runtime/callback handles into the rebuilder closure.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_queue_list_rebuilder(
     runtime: &StudioRuntime,

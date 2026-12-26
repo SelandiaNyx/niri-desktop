@@ -49,6 +49,7 @@ pub(super) struct RoutingWidgets {
 }
 
 impl WeakRoutingWidgets {
+    // Single internal call site (`routing_card::mod`); downgrades 11 routing widgets into `WeakRoutingWidgets` fields.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         overamp_switch: &gtk4::Switch,

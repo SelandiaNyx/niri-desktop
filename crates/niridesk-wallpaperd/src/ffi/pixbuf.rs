@@ -2,8 +2,6 @@
 //! for decoding PNG/JPEG/WebP/BMP/GIF/SVG static wallpaper images directly into RGBA8 pixels
 //! without initializing GTK4 or requiring a display server.
 
-#![allow(non_camel_case_types, dead_code)]
-
 use std::ffi::{c_char, c_int, c_uchar, c_void};
 
 #[repr(C)]

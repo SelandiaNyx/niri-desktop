@@ -94,6 +94,7 @@ pub fn text_shadow_style(dark: bool, shadow_alpha: f64, px_size: f64) -> Option<
     }
 }
 
+// Public typography helper keeps explicit Cairo/Pango style parameters for lock/greeter callers.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_centered_text(
     cr: &Context,
@@ -130,6 +131,7 @@ pub fn draw_centered_text(
     )
 }
 
+// Public typography helper keeps explicit Cairo/Pango style parameters for lock/greeter callers.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_vertically_centered_text(
     cr: &Context,
@@ -167,6 +169,7 @@ pub fn draw_vertically_centered_text(
     )
 }
 
+// Core Pango text renderer takes explicit layout, OpenType feature, and halo parameters.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_centered_text_inner(
     cr: &Context,

@@ -281,6 +281,7 @@ pub enum StudioTab {
     ConfigsAudit,
 }
 
+// Legacy PascalCase `StudioTab` aliases kept for backwards compatibility with existing IPC callers/tests.
 #[allow(non_upper_case_globals)]
 impl StudioTab {
     /// Legacy alias mapping `VisualThemes` -> `StudioTab::Appearance`.

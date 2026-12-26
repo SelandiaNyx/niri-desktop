@@ -5,7 +5,7 @@
 
 // Optional machine-local monitor override (omitted by default so any x86_64 Arch host
 // auto-negotiates native resolution, refresh rate, and scale out of the box):
-// output "DP-1" {
+// output "<CONNECTOR>" {
 //     mode "2560x1440@144"
 //     scale 1.0
 //     transform "normal"

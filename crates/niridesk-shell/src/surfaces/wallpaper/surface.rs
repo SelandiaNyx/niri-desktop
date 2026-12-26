@@ -375,6 +375,7 @@ impl Drop for WallpaperSurface {
     }
 }
 
+// Flat GTK stack/picture refs + sequence guard (8 args) avoid a single-use swap struct.
 #[allow(clippy::too_many_arguments)]
 fn commit_paintable_swap(
     stack: &gtk4::Stack,

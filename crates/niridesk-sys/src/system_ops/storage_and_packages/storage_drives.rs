@@ -13,7 +13,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use zbus::{Connection, Proxy, Variant};
 
 use super::systemd_journal::sanitize_single_line_text;
@@ -330,67 +329,6 @@ fn probe_removable_drives_sysfs_fallback() -> Vec<RemovableDriveInfo> {
         });
     }
     out
-}
-
-#[allow(dead_code)]
-fn collect_lsblk_removable(nodes: &[Value], out: &mut Vec<RemovableDriveInfo>) {
-    for node in nodes {
-        if let Some(children) = node.get("children").and_then(Value::as_array) {
-            collect_lsblk_removable(children, out);
-        }
-        let dev_type = node.get("type").and_then(Value::as_str).unwrap_or("");
-        let fstype = node
-            .get("fstype")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        if fstype.is_empty()
-            || fstype == "swap"
-            || (dev_type == "disk" && node.get("children").is_some())
-        {
-            continue;
-        }
-        let rm = node.get("rm").and_then(Value::as_bool).unwrap_or(false)
-            || node.get("hotplug").and_then(Value::as_bool).unwrap_or(false);
-        let mp = node
-            .get("mountpoint")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
-        if let Some(ref m) = mp
-            && PROTECTED_SYSTEM_MOUNTPOINTS.contains(&m.as_str())
-        {
-            continue;
-        }
-        if !rm && mp.as_deref().is_none_or(|m| !m.starts_with("/run/media/")) {
-            continue;
-        }
-        let Some(path) = node.get("path").and_then(Value::as_str) else {
-            continue;
-        };
-        let label = node
-            .get("label")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(path)
-            .to_string();
-        let size_bytes = node
-            .get("size")
-            .and_then(|v| {
-                v.as_u64()
-                    .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
-            })
-            .unwrap_or(0);
-
-        out.push(RemovableDriveInfo {
-            block_device: path.to_string(),
-            label,
-            fstype,
-            size_bytes,
-            mountpoint: mp,
-            removable: true,
-        });
-    }
 }
 
 fn validate_removable_block_dev(block_dev: &str) -> Result<&str, SystemOpsError> {

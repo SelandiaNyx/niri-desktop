@@ -16,29 +16,18 @@ mod nav_island;
 #[cfg(test)]
 mod tests;
 
+use crate::sanitize::is_bidi_or_invisible_format;
+
 use super::builder::{RailDrawCtx, RailDrawOut};
 
 const MAX_CAPSULE_MEASURE_CHARS: usize = 64;
-
-/// Return `true` for Unicode invisible/format, BOM, and Bidi controls that can spoof visual order.
-pub(super) fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
 
 /// Strip control and Unicode invisible/BOM/Bidi formatting chars, trim outer whitespace, and cap length.
 pub(in crate::rail::layout) fn sanitize_rail_text(raw: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut count = 0_usize;
     for ch in raw.chars() {
-        if ch.is_control() || is_bidi_format_char(ch) {
+        if ch.is_control() || is_bidi_or_invisible_format(ch) {
             continue;
         }
         if count >= max_chars {
@@ -57,7 +46,7 @@ pub(super) fn measure_capsule_span(text: &str, vertical: bool) -> i32 {
     }
     let mut text_w = 0_i32;
     for ch in text.chars().take(MAX_CAPSULE_MEASURE_CHARS) {
-        if ch.is_control() || is_bidi_format_char(ch) {
+        if ch.is_control() || is_bidi_or_invisible_format(ch) {
             continue;
         }
         let glyph_w = if ch.is_ascii() { 7 } else { 11 };

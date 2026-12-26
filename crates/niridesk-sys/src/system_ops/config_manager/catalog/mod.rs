@@ -17,6 +17,7 @@ mod system_etc;
 #[cfg(test)]
 mod tests;
 
+// Declarative builder keeping catalog definitions compact across `niri_and_apps` and `system_etc`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn mk_entry(
     id: &str,

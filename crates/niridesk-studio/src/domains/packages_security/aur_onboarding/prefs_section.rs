@@ -21,6 +21,7 @@ use crate::domains::{
 };
 use crate::runtime::StudioRuntime;
 
+// Single internal call site (`aur_onboarding::card`); passes 10 distinct widget/runtime/state handles directly.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_helper_prefs_section(
     status: &AurEnvironmentStatus,

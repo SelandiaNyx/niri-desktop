@@ -167,19 +167,6 @@ pub(super) fn validate_feature_report_len(len: usize) -> Result<(), RgbError> {
     Ok(())
 }
 
-/// Match invisible Unicode format/Bidi override and isolate characters used in spoofing.
-fn is_bidi_format_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
 /// Strip Unicode control and Bidi characters from untrusted device metadata strings, collapse
 /// whitespace runs, trim, and cap length. Returns `None` when nothing printable remains.
 pub(super) fn sanitize_hid_string(raw: &str) -> Option<String> {
@@ -187,7 +174,7 @@ pub(super) fn sanitize_hid_string(raw: &str) -> Option<String> {
     let mut prev_ws = true;
     let mut count = 0_usize;
     for ch in raw.chars() {
-        if is_bidi_format_char(ch) {
+        if crate::sanitize::is_bidi_or_invisible_format(ch) {
             continue;
         }
         if ch.is_whitespace() {

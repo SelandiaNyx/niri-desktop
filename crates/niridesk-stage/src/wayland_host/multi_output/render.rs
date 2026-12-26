@@ -83,6 +83,7 @@ pub(super) fn render_secondary_backgrounds(
 }
 
 /// Re-render active secondary optical rail surfaces using each output's own scale & dimensions.
+// Explicit borrow-split across Wayland/EGL/pipeline/controller/atlas/frame inputs.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_secondary_rails(
     rails: &mut HashMap<u32, SecondarySlot>,

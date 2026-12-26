@@ -166,6 +166,7 @@ pub(super) fn build_polkit_dialog_surface(
     }
 }
 
+// One-shot Polkit widget signal wiring (9 args) avoids a single-use builder bundle.
 #[allow(clippy::too_many_arguments)]
 fn wire_polkit_signals(
     window: &gtk4::ApplicationWindow,

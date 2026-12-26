@@ -92,6 +92,7 @@ impl StageGpuPipeline {
     /// Uploads the exact 256-byte `std140` [`ThemeUniformBlock`] (with mandatory `adaptive_fade`
     /// applied to both Snell refraction and Fresnel strength) and aligns corner radius to match
     /// `layout`'s stepped scanline squircle blur region.
+    // Explicit per-frame physical dims, layout, theme, optics, cursor, and 32-band FFT inputs.
     #[allow(clippy::too_many_arguments)]
     pub fn render_rail_surface(
         &mut self,

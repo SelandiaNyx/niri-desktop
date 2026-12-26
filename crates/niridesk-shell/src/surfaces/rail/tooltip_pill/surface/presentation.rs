@@ -49,6 +49,7 @@ pub(crate) fn build_stage_tooltip_state(
     .sanitized()
 }
 
+// Flat GTK widget refs and anchor geometry (10 args) keep the presentation helper allocation-free.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::surfaces::rail::tooltip_pill) fn apply_tooltip_presentation(
     win: &gtk4::ApplicationWindow,

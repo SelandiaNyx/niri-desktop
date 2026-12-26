@@ -113,6 +113,7 @@ pub(super) fn format_mirror_preset_loaded_toast(
     }
 }
 
+// Single internal call site (`mirrorlist_card::mod`); captures 8 distinct widget/state/slot handles in the renderer closure.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_mirrorlist_render_fn(
     list_box: &gtk4::Box,

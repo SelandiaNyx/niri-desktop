@@ -158,7 +158,7 @@ fn mouse_subcommands_parse_and_validate_bounds() {
 
 #[test]
 fn rejects_signed_oversized_hex_numeric_and_bidi_spoofing() {
-    let bidi_all = "\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}";
+    let bidi_all = crate::sanitize::BIDI_ALL_17;
 
     assert!(parse_cli(&args(&["rgb", "set", "+1+2+3"])).is_err());
     assert!(parse_cli(&args(&["rgb", "set", &format!("#{}", "f".repeat(128))])).is_err());

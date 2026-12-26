@@ -64,6 +64,7 @@ fn report_action_outcome(
 }
 
 /// Wire the Apply ZRAM Config button with a confirmation dialog and background Polkit call.
+// Single internal call site (`zram_maint::card`); wires 8 distinct button/state/runtime/applier handles directly.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn wire_apply_zram_button(
     apply_zram_btn: &gtk4::Button,
@@ -211,6 +212,7 @@ pub(super) fn wire_apply_zram_button(
 }
 
 /// Wire Maintenance Guard switches (`systemd-oomd.service`, `fstrim.timer`) with confirmation.
+// Single internal call site (`zram_maint::card`); wires 8 distinct switch/state/runtime/applier handles directly.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn wire_maintenance_switches(
     oomd_switch: gtk4::Switch,

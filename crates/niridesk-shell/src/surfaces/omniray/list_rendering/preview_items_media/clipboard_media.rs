@@ -57,6 +57,7 @@ pub(super) fn format_clipboard_meta_text(
 }
 
 /// Render the right-pane live preview for a clipboard history entry (image or text).
+// Flat preview container, clipboard summary, cache, and dispatch params (8 args).
 #[allow(clippy::too_many_arguments)]
 pub(in crate::surfaces::omniray::list_rendering) fn render_clipboard_preview(
     preview_box: &gtk4::Box,
@@ -135,6 +136,7 @@ pub(in crate::surfaces::omniray::list_rendering) fn render_clipboard_preview(
     preview_box.append(&action_footer(&paste_btn, Some(&pin_btn)));
 }
 
+// Mirrors render_clipboard_preview refs (8 args) for the image-preview sub-branch.
 #[allow(clippy::too_many_arguments)]
 fn render_clipboard_image_section(
     preview_box: &gtk4::Box,

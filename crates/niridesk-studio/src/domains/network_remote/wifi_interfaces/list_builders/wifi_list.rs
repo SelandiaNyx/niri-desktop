@@ -25,6 +25,7 @@ use crate::domains::network_remote::wifi_interfaces::helpers::{
 use crate::domains::{DomainCoordinator, configure_ellipsize, set_pointer};
 use crate::runtime::StudioRuntime;
 
+// Single internal call site (`wifi_card::weak_widgets`); passes 8 distinct list/runtime/hook handles directly.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::domains::network_remote::wifi_interfaces) fn rebuild_wifi_list(
     container: &gtk4::Box,

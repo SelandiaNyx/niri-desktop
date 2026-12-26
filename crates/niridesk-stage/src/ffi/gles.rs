@@ -13,6 +13,7 @@
 //! - Callers must hold a current EGL/GLES 3.2 context on the calling thread before invoking any
 //!   foreign function in this module.
 
+// C ABI GLES 3.2 type/constant names match `/usr/include/GLES3/gl32.h`; unused entries stay for completeness.
 #![allow(non_camel_case_types, dead_code)]
 
 use std::ffi::{c_char, c_float, c_int, c_uchar, c_uint, c_void};

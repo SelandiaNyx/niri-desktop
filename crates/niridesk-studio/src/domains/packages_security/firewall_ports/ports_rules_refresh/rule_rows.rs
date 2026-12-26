@@ -18,6 +18,7 @@ use super::empty_and_install::sanitize_rule_display_text;
 use crate::domains::{DomainCoordinator, build_list, configure_ellipsize, confirm_destructive, set_pointer};
 use crate::runtime::StudioRuntime;
 
+// Single internal call site (`ports_rules_refresh::mod`); passes 10 distinct widget/backend/runtime/state handles directly.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn append_active_rule_rows(
     rules_w: &gtk4::Box,

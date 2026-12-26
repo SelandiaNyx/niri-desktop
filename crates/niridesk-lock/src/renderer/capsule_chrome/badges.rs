@@ -24,7 +24,7 @@ use super::guards::{
     finite_alpha, finite_or, finite_scale, is_finite_point, safe_font_px, safe_letter_spacing,
 };
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Cairo draw primitive takes explicit layout/theme/text args (8 > 7).
 pub(in super::super) fn draw_footer_pill(
     cr: &Context,
     center_x: f64,
@@ -87,7 +87,7 @@ pub(in super::super) fn draw_footer_pill(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Cairo draw primitive takes explicit layout/theme/auth args (8 > 7).
 pub(in super::super) fn draw_status_overline_badge(
     cr: &Context,
     center_x: f64,
@@ -166,7 +166,7 @@ pub(in super::super) fn draw_status_overline_badge(
     show_pango_layout(cr, &layout);
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Shared Cairo badge helper parameterizes geometry, typography, and tint (13 > 7).
 pub(super) fn draw_frosted_status_badge(
     cr: &Context,
     center_x: f64,

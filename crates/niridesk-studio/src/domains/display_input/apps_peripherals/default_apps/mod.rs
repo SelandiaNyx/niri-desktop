@@ -22,10 +22,7 @@ mod sanitize;
 #[cfg(test)]
 mod tests;
 
-#[allow(unused_imports)]
-pub(super) use candidates::{
-    CORE_DEFAULT_APP_ROLES, assemble_extended_candidate_labels, extended_mime_role_copy,
-    filter_apps_for_core_role,
-};
+#[cfg(test)]
+pub(super) use candidates::extended_mime_role_copy;
 pub(in crate::domains::display_input) use core_card::build_core_default_apps_card;
 pub(in crate::domains::display_input) use extended_card::build_extended_default_apps_card;

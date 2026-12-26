@@ -30,7 +30,6 @@ use super::super::repo_result_row::build_repo_result_row;
 use crate::domains::{DomainCoordinator, build_list, clear_box_children, make_pill_button, set_pointer};
 use crate::runtime::StudioRuntime;
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn build_search_section(
     repo_body: &gtk4::Box,
     aur_badge: &gtk4::Label,

@@ -26,7 +26,7 @@ use super::guards::{
     sanitize_display_text,
 };
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Cairo selector pill takes rect, theme, fonts, label, keycap, and flags (11 > 7).
 pub(in super::super) fn draw_selector_pill(
     cr: &Context,
     rect: HitRect,

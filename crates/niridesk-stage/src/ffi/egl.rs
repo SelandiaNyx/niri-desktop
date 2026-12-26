@@ -16,6 +16,7 @@
 //! - Never calls `eglSwapInterval(1)`.
 //! - Every `unsafe` block includes a `// SAFETY:` justification.
 
+// C ABI EGL 1.5 / GBM type and constant names mirror system headers; unused entries stay for completeness.
 #![allow(non_camel_case_types, dead_code)]
 
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};

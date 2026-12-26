@@ -24,7 +24,7 @@ use super::guards::{
 };
 use crate::power::PowerAction;
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Cairo pill helper takes explicit position, scale, theme, font, and text (8 > 7).
 pub(in super::super) fn draw_footer_hint_pill(
     cr: &Context,
     center_x: f64,
@@ -87,7 +87,7 @@ pub(in super::super) fn draw_footer_hint_pill(
     Ok(box_h)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Cairo power pill takes geometry, theme, action, hover, and arm state (11 > 7).
 pub(in super::super) fn draw_power_action_pill(
     cr: &Context,
     right_edge: f64,

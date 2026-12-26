@@ -203,6 +203,7 @@ impl WallpaperdSession {
         self.active = Some(state);
     }
 
+    // Explicit per-request parameters mirroring `wallpaperd` live display/audio/speed IPC payloads.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn apply_display_live(
         &mut self,

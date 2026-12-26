@@ -208,6 +208,7 @@ impl PolkitDialogSurface {
     }
 }
 
+// Flat Polkit widget refs (9 args) mirror the fields reset together on prompt dismissal.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn clear_polkit_prompt_widgets(
     active_prompt: &Rc<RefCell<Option<PolkitAuthPrompt>>>,

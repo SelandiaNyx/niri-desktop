@@ -145,6 +145,7 @@ pub(super) fn populate_pending_updates_expander(
     exp.set_visible(true);
 }
 
+// 3 internal call sites (`inventory_card::mod`, `inventory_card::actions`); passes 9 distinct report/runtime/hook handles directly.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn populate_optional_tools(
     container: &gtk4::Box,

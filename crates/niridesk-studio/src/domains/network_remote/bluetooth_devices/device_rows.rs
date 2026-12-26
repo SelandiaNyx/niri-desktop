@@ -17,6 +17,7 @@ use crate::domains::{
 };
 use crate::runtime::StudioRuntime;
 
+// Single internal call site (`bluetooth_devices::mod`); passes 8 distinct list/runtime/badge/slot handles directly.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn rebuild_bt_devices(
     container: &gtk4::Box,

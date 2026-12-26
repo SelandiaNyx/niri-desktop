@@ -60,6 +60,7 @@ pub(super) fn build_toxic_notification_body() -> String {
 /// types) interleaved with `CloseNotification`, DND toggles, and a mid-burst scroll probe.
 ///
 /// Returns `(dbus_sent, dbus_closed)`.
+// Retained: internal Stage 3 helper threading live D-Bus, IPC, RNG, latency, and report state.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_dbus_notification_flood(
     conn: &Connection,

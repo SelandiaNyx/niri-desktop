@@ -45,6 +45,8 @@
 ./control.sh install
 ```
 
+> 兼容入口 `./install.sh` 会自动透传至 `./control.sh`（默认 `install`，亦支持 `bootstrap`、`doctor`、`print-cutover`、`repair`、`status`、`check`、`clean-cache`、`print-sudo-cleanup`、`--no-packages` 与 `--uninstall` 等动作与参数）。
+
 ### `control.sh` 完整动作流程
 1. **只读依赖核查 (`packages.txt`)**：使用 `pacman -Q` 检查官方仓库依赖。若存在未安装的包，脚本仅打印精确的 `sudo pacman -Syu --needed -- ...` 命令并安全退出（严格遵循 Arch 防部分升级铁律，绝不使用 `pacman -Sy`，也绝不擅自自动运行 `sudo`）。
 2. **Niri KDL 预校验**：执行 `niri validate -c niri/config.kdl` 与 `niri validate -c niri/preview.kdl`。

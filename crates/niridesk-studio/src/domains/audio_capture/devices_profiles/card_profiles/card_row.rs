@@ -141,6 +141,7 @@ pub(super) fn build_single_card_profile_row(
 }
 
 /// Build the indented Bluetooth codec segmented switcher if the card is Bluetooth with >=1 codec.
+// Single local call site (`build_single_card_profile_row`); wires 8 card/state/weak-slot handles into the codec bar.
 #[allow(clippy::too_many_arguments)]
 fn build_bluetooth_codec_bar(
     card_info: &AudioCardInfo,
@@ -289,6 +290,7 @@ fn build_bluetooth_codec_bar(
 }
 
 /// Build the compact ellipsizing full card profile `DropDown` for the headline trailing slot.
+// Single local call site (`build_single_card_profile_row`); wires 8 card/state/weak-slot handles into the profile dropdown.
 #[allow(clippy::too_many_arguments)]
 fn build_profile_dropdown(
     card_info: &AudioCardInfo,

@@ -1,15 +1,9 @@
 #!/usr/bin/env bash
-# Static Rust production safety, Zero-GTK isolation, ABI floor, and CSS dialect audit helpers
-# sourced by `check.sh`.
-#
-# Responsibility:
-#   - Runs `check_rust_production_guards` against `Cargo.toml` and `crates/*/src` to enforce
-#     workspace lints, zero-GTK boundaries, GTK 4.12 / Adw 1.5 ABI floors, flattened CSS, and
-#     absence of forbidden runtime shortcuts (including unbounded `.output()`/`.wait_with_output()`,
-#     unbounded `fs::read*()`, unatomic `fs::write()`, unbounded `fs::copy()`, symlink-following
-#     `File::create()`, bare `Command::new("literal")`, and incomplete Bidi/BOM/ZWSP filters).
-# Boundaries:
-#   - Sourced library only; reports via caller's `step_ok` and `step_fail`.
+# Static Rust safety, Zero-GTK isolation, ABI floor, and CSS dialect audit helpers for `check.sh`.
+# Runs `check_rust_production_guards` against `Cargo.toml` and `crates/*/src` (workspace lints,
+# zero-GTK boundaries, GTK 4.12 / Adw 1.5 ABI floors, flattened CSS, bounded/atomic I/O, safe
+# thread/command spawning, Bidi parity, and forbidden unsafe APIs).
+# Boundaries: sourced library only; reports via caller's `step_ok` and `step_fail`.
 # shellcheck disable=SC2154
 
 check_rust_production_guards() {
@@ -33,8 +27,7 @@ check_rust_production_guards() {
         if [[ ! -s "${rs_file}" ]]; then
             empty_rs+=("${rel_rs}")
         fi
-        # External test modules (`tests.rs`, `tests/**`, `mock_daemon.rs`, `mock_daemon/*`, `self_test.rs`, `monkey.rs`)
-        # are allowed to contain mock hardware IDs, connectors, or fixture passwd lines.
+        # External test/harness modules may contain mock hardware IDs, connectors, or fixtures.
         case "${rel_rs}" in
             */tests.rs|*/tests/*|*/mock_daemon.rs|*/mock_daemon/*|*/self_test.rs|*/monkey.rs|*/monkey/*) ;;
             *) prod_rs+=("${rs_file}") ;;
@@ -52,9 +45,7 @@ check_rust_production_guards() {
         step_fail "Empty (0-byte) Rust file(s) found: ${empty_rs[*]}"
     fi
 
-    # Rule 3 Permanent Regression Gate:
-    # Keep every Rust source file under `crates/*/src` at or below 800 lines (pure LC_ALL=C awk
-    # avoids locale-specific `wc -l` summary lines such as localized "total").
+    # Rule 3 Gate: keep every `crates/*/src` `.rs` file <= 800 LoC (LC_ALL=C awk avoids locale wc totals).
     local max_rs_lines=0
     local oversize_rs=()
     if command -v awk >/dev/null 2>&1; then
@@ -97,8 +88,7 @@ check_rust_production_guards() {
         return 0
     fi
 
-    # Rule 3 Permanent Regression Gate:
-    # Keep every non-test production Rust module under `crates/*/src` at or below 500 lines.
+    # Rule 3 Gate: keep every non-test production `.rs` module <= 500 LoC.
     local max_prod_lines=0
     local oversize_prod_rs=()
     if command -v awk >/dev/null 2>&1; then
@@ -175,11 +165,8 @@ check_rust_production_guards() {
         done
     fi
 
-    # Pre-filter candidates before the lexical/`#[cfg(test)]` awk pass (ms runtime, 0 FPs).
-    # Enforces bounded `fs::read*`, atomic `fs::write`, non-symlink `File::create`, safe
-    # `thread::Builder::spawn`, bounded command output, non-literal `Command::new`, and
-    # Bidi/BOM/ZWSP parity (`200B`/`2060`/`FEFF` with `202A`/`202E`). Excludes test harnesses
-    # in `prod_rs` plus `lib_tests`/`self_test/`/`*_tests.rs`/`tests_*.rs` via `skip_unbounded_io`.
+    # Pre-filter candidates before the lexical/`#[cfg(test)]` awk pass (ms runtime, 0 FPs);
+    # excludes test/harness modules via `skip_unbounded_io`.
     local bounded_io_count=0
     local bio_file="" bio_rel=""
     for bio_file in "${prod_rs[@]}"; do
@@ -194,7 +181,7 @@ check_rust_production_guards() {
     local cand_file=""
     while IFS= read -r -d '' cand_file; do
         [[ -n "${cand_file}" ]] && candidate_rs+=("${cand_file}")
-    done < <({ printf '%s\0' "${prod_rs[@]}" | xargs -0 grep -lZE 'todo|unimplemented|pci-0000_00_02_0|pci-0000_03_00_0|0000:00:02\.0|0000:03:00\.0|/home/SelandiaNyx|"(DP-6|HDMI-A-1|eDP-1)"|(^|[^A-Za-z0-9_])(tokio::|std::)?fs::read(_to_string)?\(|(^|[^A-Za-z0-9_])(tokio::|std::)?fs::write[[:space:]]*\(|(^|[^A-Za-z0-9_])(tokio::|std::)?fs::copy[[:space:]]*\(|(^|[^A-Za-z0-9_])(tokio::fs::|std::fs::|fs::)?File::create[[:space:]]*\(|(^|[^A-Za-z0-9_])(std::)?thread::spawn[[:space:]]*\(|\.(wait_with_)?output[[:space:]]*\(\)|(^|[^A-Za-z0-9_])(Std|Tokio)?Command::new[[:space:]]*\([[:space:]]*"|202[AaEe]' 2>/dev/null || true; })
+    done < <({ printf '%s\0' "${prod_rs[@]}" | xargs -0 grep -lZE 'todo|unimplemented|pci-0000_00_02_0|pci-0000_03_00_0|0000:00:02\.0|0000:03:00\.0|/home/SelandiaNyx|"(DP-6|HDMI-A-1|eDP-1)"|(^|[^A-Za-z0-9_])(tokio::|std::)?fs::read(_to_string)?\(|(^|[^A-Za-z0-9_])(tokio::|std::)?fs::write[[:space:]]*\(|(^|[^A-Za-z0-9_])(tokio::|std::)?fs::copy[[:space:]]*\(|(^|[^A-Za-z0-9_])(tokio::fs::|std::fs::|fs::)?File::create[[:space:]]*\(|(^|[^A-Za-z0-9_])(std::)?thread::spawn[[:space:]]*\(|\.(wait_with_)?output[[:space:]]*\(\)|(^|[^A-Za-z0-9_])(Std|Tokio)?Command::new[[:space:]]*\([[:space:]]*"|(^|[^A-Za-z0-9_])(from_utf8_unchecked|mem::(forget|uninitialized)|fs::(hard_link|soft_link)|unix::fs::symlink)[[:space:]]*\(|202[AaEe]' 2>/dev/null || true; })
 
     local stub_hits=()
     local hardcode_hits=()
@@ -207,6 +194,7 @@ check_rust_production_guards() {
     local cmd_output_hits=()
     local bare_cmd_hits=()
     local bidi_parity_hits=()
+    local unsafe_api_hits=()
     local bidi_audited_count=0
     if (( ${#candidate_rs[@]} > 0 )) && command -v awk >/dev/null 2>&1; then
         local tag="" hit_file="" hit_line="" hit_text=""
@@ -225,6 +213,7 @@ check_rust_production_guards() {
                 CMD_OUTPUT) cmd_output_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
                 BARE_CMD) bare_cmd_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
                 BIDI_PARITY) bidi_parity_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
+                UNSAFE_API) unsafe_api_hits+=("${rel_hit}:${hit_line}: ${hit_text}") ;;
                 BIDI_COUNT) bidi_audited_count="${hit_file}" ;;
             esac
         done < <(LC_ALL=C awk '
@@ -502,6 +491,10 @@ check_rust_production_guards() {
                 if (bare_cmd_hit) {
                     printf "BARE_CMD\t%s\t%d\t%s\n", FILENAME, FNR, $0
                 }
+                if (!skip_unbounded_io &&
+                    code_no_str ~ /(^|[^A-Za-z0-9_])(from_utf8_unchecked|mem::(forget|uninitialized)|fs::(hard_link|soft_link)|unix::fs::symlink)[[:space:]]*\(/) {
+                    printf "UNSAFE_API\t%s\t%d\t%s\n", FILENAME, FNR, $0
+                }
                 if (!skip_unbounded_io && code_with_str != "") {
                     u_code = toupper(code_with_str)
                     if (u_code ~ /202[AE]/) {
@@ -550,10 +543,7 @@ check_rust_production_guards() {
         printf '  [INFO] Non-blocking self-test harness connector literals pending neutralization: %s\n' "${harness_notes[*]}"
     fi
 
-    # Bounded-I/O Permanent Regression Gate:
-    # Forbid unbounded `fs::read(` / `fs::read_to_string(` (incl. `std::` and `tokio::`) in non-test
-    # production code. Use bounded readers (`niridesk_sys::fs_safe::read_*_bounded*` or
-    # `File::open` + `Read::take(limit + 1)`) so huge or special files cannot exhaust memory.
+    # Bounded-I/O Gate: forbid unbounded `fs::read*(`; use `fs_safe::read_*_bounded*` or `Read::take`.
     if (( ${#unbounded_io_hits[@]} == 0 )); then
         step_ok "Zero unbounded fs::read()/fs::read_to_string() calls in production Rust code (${bounded_io_count} files)"
     else
@@ -593,10 +583,7 @@ check_rust_production_guards() {
         done
     fi
 
-    # Thread-Spawn Permanent Regression Gate:
-    # Forbid bare panicking `thread::spawn(` (incl. `std::thread::spawn(`) in non-test production
-    # code. Use `std::thread::Builder::new().name(...).spawn(...)` and handle the `Result` so
-    # OS thread exhaustion cannot abort the process.
+    # Thread-Spawn Gate: forbid bare `thread::spawn(`; use `thread::Builder::new().spawn(...)`.
     if (( ${#thread_spawn_hits[@]} == 0 )); then
         step_ok "Zero bare thread::spawn()/std::thread::spawn() calls in production Rust code (${bounded_io_count} files)"
     else
@@ -606,10 +593,7 @@ check_rust_production_guards() {
         done
     fi
 
-    # Command-Output Permanent Regression Gate:
-    # Forbid unbounded `.output()` / `.wait_with_output()` in non-test production code. Use bounded
-    # child runners (`niridesk_sys::polkit` or timeout + stdout/stderr byte caps with
-    # `kill_on_drop(true)`) so stalled or noisy subprocesses cannot hang or exhaust memory.
+    # Command-Output Gate: forbid unbounded `.output()`/`.wait_with_output()`; use bounded runners.
     if (( ${#cmd_output_hits[@]} == 0 )); then
         step_ok "Zero unbounded .output()/.wait_with_output() calls in production Rust code (${bounded_io_count} files)"
     else
@@ -619,10 +603,7 @@ check_rust_production_guards() {
         done
     fi
 
-    # Bare-Command Permanent Regression Gate:
-    # Forbid literal-string `(Std|Tokio)?Command::new("...")` in non-test production code. Resolve
-    # absolute executables through validated helpers (`niridesk_sys::cmd_env` / `polkit`) so PATH
-    # hijacking and missing environment sanitization cannot slip into production code.
+    # Bare-Command Gate: forbid literal `Command::new("...")`; resolve via `cmd_env`/`polkit`.
     if (( ${#bare_cmd_hits[@]} == 0 )); then
         step_ok "Zero bare Command::new(\"literal\") calls in production Rust code (${bounded_io_count} files)"
     else
@@ -632,10 +613,7 @@ check_rust_production_guards() {
         done
     fi
 
-    # Bidi/BOM/ZWSP Parity Permanent Regression Gate:
-    # Any non-test production code section containing Unicode Bidi controls (`202A` or `202E`,
-    # case-insensitive) must also filter zero-width space (`200B`), word joiner (`2060`), and
-    # BOM/ZWNBSP (`FEFF`) so incomplete sanitizers cannot leave invisible spoofing characters.
+    # Bidi/BOM/ZWSP Parity Gate: `202A`/`202E` filters must also cover `200B`, `2060`, and `FEFF`.
     if (( ${#bidi_parity_hits[@]} == 0 )); then
         step_ok "Zero incomplete Bidi/BOM/ZWSP filters in production Rust code (${bounded_io_count} files, ${bidi_audited_count} Bidi files audited)"
     else
@@ -645,10 +623,17 @@ check_rust_production_guards() {
         done
     fi
 
-    # Rule 5.1 Permanent Regression Gate:
-    # Every `unsafe` block/fn/impl/trait/extern item across `crates/*/src` (excluding C function
-    # pointer types such as `unsafe extern "C" fn(`) must carry a `SAFETY:` or `# Safety` proof
-    # within the preceding 12 lines.
+    # Unsafe-API Gate: forbid unchecked UTF-8, `mem::forget`/`uninitialized`, and direct link APIs.
+    if (( ${#unsafe_api_hits[@]} == 0 )); then
+        step_ok "Zero forbidden unsafe API calls in production Rust code (${bounded_io_count} files)"
+    else
+        local uah=""
+        for uah in "${unsafe_api_hits[@]}"; do
+            step_fail "Forbidden unsafe API in production Rust code (use checked UTF-8, ManuallyDrop, MaybeUninit, or niridesk_sys::fs_safe): ${uah}"
+        done
+    fi
+
+    # Rule 5.1 Gate: `unsafe` items (except `unsafe extern "C" fn(`) require `SAFETY:`/`# Safety` within 12 lines.
     local unsafe_cand_rs=()
     local ucand=""
     while IFS= read -r -d '' ucand; do

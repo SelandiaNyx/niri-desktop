@@ -42,8 +42,8 @@ use button::{build_tray_button, compute_tray_signature};
 pub(crate) use icon_resolve::{
     is_safe_absolute_icon_file, is_safe_icon_lookup_name, should_register_icon_theme_path,
 };
-#[allow(unused_imports)]
-pub(crate) use placement::{StandaloneTrayMenuPlacement, compute_standalone_tray_menu_placement};
+#[cfg(test)]
+pub(crate) use placement::compute_standalone_tray_menu_placement;
 
 /// Native SNI system tray pod and dynamic icon search path cache.
 pub(super) struct TraySection {
@@ -169,6 +169,7 @@ impl TraySection {
 
     /// Open a lightweight transient Layer-Shell popup window for `com.canonical.dbusmenu` when
     /// `niridesk-stage --role full` owns the optical rail (so GTK4 rail islands remain unrealized).
+    // Flat forwarding wrapper (7 args + &self) matching the standalone menu layer-shell helper.
     #[allow(clippy::too_many_arguments)]
     pub fn present_standalone_menu(
         &self,

@@ -167,6 +167,7 @@ pub fn control_corner_radius(theme: &ResolvedTheme, box_h: f64, s: f64) -> f64 {
 
 /// Draw a Liquid Glass v2 1px inset top specular highlight arc inside a rounded surface
 /// (`alpha 0.14` in Dark mode / `0.55` in Light mode).
+// Explicit geometry/scale/polarity parameters mirror the shared lock/greeter draw call API.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_liquid_glass_specular_rim(
     cr: &Context,

@@ -13,6 +13,7 @@ use crate::rail::layout::islands_telem_end::emit_islands_telem_and_end;
 use crate::rail::layout::types::{RailHitTarget, RailSceneLayout, rgb_to_f32, rgb_to_u8};
 
 /// Build the complete 4-edge Spatial Glass v2 optical rail geometry, hit-boxes, and UI draw lists.
+// Public scene-builder entry point taking explicit layout, padding, hover, and spring-slide inputs.
 #[allow(clippy::too_many_arguments)]
 pub fn build_rail_scene_layout(
     state: &StageRailState,

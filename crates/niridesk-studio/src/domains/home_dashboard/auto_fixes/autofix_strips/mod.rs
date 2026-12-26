@@ -28,6 +28,7 @@ use crate::runtime::{StudioInitialData, StudioRuntime};
 /// 1. 7-Layer Health & One-Click Auto-Fix banner (`"home-autofix"`).
 /// 2. Bounded `.pacnew`/`.pacsave` attention banner (gracefully hidden when 0 pending).
 /// 3. Wireless battery readiness strip (gracefully hidden when no permissions/BlueZ needed).
+// Single internal call site (`home_dashboard::mod`); forwards 10 runtime/widget/callback handles to the 3 strip builders without a throwaway struct.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::domains::home_dashboard) fn attach_autofix_strips(
     runtime: &StudioRuntime,

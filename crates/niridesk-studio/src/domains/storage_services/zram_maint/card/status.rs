@@ -49,6 +49,7 @@ pub(super) struct ZramCardWeakWidgets {
 }
 
 impl ZramCardWeakWidgets {
+    // Single internal call site (`zram_maint::card`); downgrades 11 distinct widget handles directly into weak refs.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn from_widgets(
         zram_badge: &gtk4::Label,

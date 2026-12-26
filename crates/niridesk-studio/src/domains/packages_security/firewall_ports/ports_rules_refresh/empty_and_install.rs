@@ -95,6 +95,7 @@ pub(super) fn empty_rules_message(
     }
 }
 
+// Single internal call site (`ports_rules_refresh::mod`); passes 10 distinct widget/runtime/hook/state handles directly.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn append_missing_backend_section(
     rules_w: &gtk4::Box,

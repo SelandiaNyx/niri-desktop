@@ -159,7 +159,7 @@ fn non_finite_fields_steps_and_bidi_sanitization_are_guarded() {
     assert_eq!(normal.step_opacity(f64::NAN), 0.6);
     assert_eq!(normal.step_scale(f64::INFINITY), 1.5);
 
-    let bidi_all = "\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}";
+    let bidi_all = crate::sanitize::BIDI_ALL_17;
     let dirty = format!("foo\x1b[31m{bidi_all}\nbar\x00  baz");
     assert_eq!(sanitize_pin_text(&dirty, 32), "foo bar baz");
     assert_eq!(sanitize_pin_text("abcdefghij", 4), "abcd");

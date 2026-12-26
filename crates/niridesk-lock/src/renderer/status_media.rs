@@ -96,7 +96,7 @@ pub(super) fn draw_battery_badge(
 
 /// Draw the centered Caps-Lock warning and/or XKB layout micro-pill row directly above the
 /// password capsule so users always catch active Caps Lock or non-primary layouts before typing.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Cairo row helper takes explicit layout, theme, locale, and indicator args (9 > 7).
 pub(super) fn draw_input_status_row(
     cr: &Context,
     center_x: f64,
@@ -228,7 +228,7 @@ pub(super) fn draw_input_status_row(
 
 /// Paint the frosted Now-Playing MPRIS pill and return exact physical-pixel hit boxes for
 /// `Previous`, `PlayPause`, and `Next` controls.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Cairo media pill takes explicit layout, theme, track, and hover args (10 > 7).
 pub(super) fn draw_now_playing_pill(
     cr: &Context,
     center_x: f64,

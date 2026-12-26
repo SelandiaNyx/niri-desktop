@@ -42,6 +42,7 @@ struct HwCellSpec<'a> {
 /// Emit `CPU`, `GPU`, and `MEM` cells starting at `start_major`.
 ///
 /// Returns the ending major-axis cursor (including trailing [`TELEM_GAP`] before `NET`).
+// Explicit geometry cursor, orientation, compact mode, corner radius, and hover state from rail builder.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_hw_cells(
     out: &mut TelemOut<'_>,
@@ -178,6 +179,7 @@ pub(super) fn emit_hw_cells(
     cur
 }
 
+// Internal per-cell layout emitter receiving resolved colors, label, gauge fill, and axis coords.
 #[allow(clippy::too_many_arguments)]
 fn emit_hw_vertical(
     out: &mut TelemOut<'_>,
@@ -250,6 +252,7 @@ fn emit_hw_vertical(
     });
 }
 
+// Internal per-cell layout emitter receiving resolved colors, label, gauge fill, and axis coords.
 #[allow(clippy::too_many_arguments)]
 fn emit_hw_horizontal(
     out: &mut TelemOut<'_>,

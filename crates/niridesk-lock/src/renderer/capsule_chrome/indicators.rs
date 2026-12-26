@@ -52,7 +52,7 @@ pub(super) fn draw_verifying_spinner(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Internal Cairo helper takes precomputed rect, scale, theme, and dot state (11 > 7).
 pub(super) fn draw_typing_dots_and_keycap(
     cr: &Context,
     x: f64,

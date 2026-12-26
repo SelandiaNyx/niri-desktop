@@ -18,19 +18,6 @@ pub(super) struct ToastAndScanHandles {
     pub set_scan_buttons_sensitive: Rc<dyn Fn(bool)>,
 }
 
-/// Returns `true` for invisible Unicode format/Bidi scalars that can spoof terminal or UI text.
-const fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
 /// Strip control and invisible Unicode format/Bidi chars, collapse whitespace runs, trim, and cap
 /// length.
 pub(super) fn sanitize_inline_annotation_text(raw: &str) -> String {
@@ -38,7 +25,7 @@ pub(super) fn sanitize_inline_annotation_text(raw: &str) -> String {
     let mut prev_ws = true;
     let mut count = 0_usize;
     for ch in raw.chars() {
-        if ch.is_control() || is_bidi_format_char(ch) {
+        if ch.is_control() || crate::sanitize::is_bidi_or_invisible_format(ch) {
             continue;
         }
         if ch.is_whitespace() {

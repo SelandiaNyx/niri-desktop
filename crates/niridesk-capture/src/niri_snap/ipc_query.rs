@@ -107,19 +107,6 @@ fn resolve_niri_program(program: &str, safe_prog: &str) -> Result<PathBuf, Strin
     resolve_bin_in_abs_path(program).ok_or_else(|| format!("{safe_prog} not found in safe PATH"))
 }
 
-/// Returns `true` for invisible Unicode format/Bidi scalars that can spoof terminal or UI text.
-const fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
 /// Strip ANSI CSI escapes, invisible Unicode format/Bidi chars, and control characters from
 /// single-line IPC/CLI diagnostic strings, collapsing whitespace runs and capping length to
 /// `max_chars`.
@@ -144,7 +131,7 @@ pub(super) fn sanitize_ipc_text(raw: &str, max_chars: usize) -> String {
             }
             continue;
         }
-        if is_bidi_format_char(ch) {
+        if crate::sanitize::is_bidi_or_invisible_format(ch) {
             continue;
         }
         if ch.is_whitespace() {

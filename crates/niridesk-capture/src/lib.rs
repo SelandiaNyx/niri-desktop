@@ -10,6 +10,7 @@ pub mod overlay;
 pub mod pin_window;
 pub mod qr_scan;
 pub mod recorder;
+pub mod sanitize;
 pub mod self_test;
 pub mod theme;
 
@@ -57,6 +58,7 @@ pub use recorder::{
     probe_screencast_portal_available, request_screencast_session, run_record_check,
     select_encoder_backend, verify_synthetic_encode_mp4,
 };
+pub use sanitize::is_bidi_or_invisible_format;
 pub use self_test::{SelfTestCheck, SelfTestReport, run_self_test};
 pub use theme::CaptureTheme;
 

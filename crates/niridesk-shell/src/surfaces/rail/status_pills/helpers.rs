@@ -113,6 +113,7 @@ pub(in crate::surfaces::rail) fn resolve_brightness_scroll_step(
 
 /// Compute a deterministic hash covering every visible state input of the Center Activity Capsule
 /// so unchanged ticks perform zero GTK property/tooltip mutations or relayouts.
+// All 9 visible capsule inputs hashed flat to avoid an intermediate snapshot struct.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::surfaces::rail) fn compute_activity_capsule_sig(
     loc: UiLocale,
@@ -213,6 +214,7 @@ pub(in crate::surfaces::rail) fn format_focus_timer_rail_tooltip(
     }
 }
 
+// Flat focus-timer widget refs and presentation inputs (15 args) avoid a single-use struct.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_focus_timer_badge_widgets(
     badge: Option<&FocusTimerRailBadge>,

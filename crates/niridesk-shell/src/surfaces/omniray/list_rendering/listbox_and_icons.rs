@@ -42,6 +42,7 @@ pub(super) const MAX_CODE_PREVIEW_CHARS: usize = 3072;
 const APP_ICON_CACHE_SIZE: i32 = 48;
 
 /// Populate `listbox` with row widgets matching `items` in strict single-language `locale`.
+// Flat listbox widget, item slice, locale, cache, and mode params (8 args) avoid a single-use struct.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn populate_omni_listbox(
     listbox: &gtk4::ListBox,

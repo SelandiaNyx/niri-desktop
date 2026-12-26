@@ -29,6 +29,7 @@ use crate::runtime::StudioRuntime;
 const MAX_RULE_TITLE_DISPLAY_CHARS: usize = 96;
 const MAX_RULE_PATTERN_DISPLAY_CHARS: usize = 128;
 
+// Single internal call site (`rules_list::mod`); passes 15 distinct rule/editor/runtime/callback handles directly.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_rule_row(
     rule: &CustomWindowRule,

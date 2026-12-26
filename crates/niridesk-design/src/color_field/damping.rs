@@ -262,4 +262,73 @@ mod tests {
         assert_eq!(lerp_hue_shortest_deg(30.0, f64::INFINITY, 0.5), 0.0);
         assert!((lerp_hue_shortest_deg(30.0, 120.0, f64::NAN) - 30.0).abs() < 1e-9);
     }
+
+    #[test]
+    fn damper_dt_extreme_negative_nan_inf_stays_finite_and_stable() {
+        let hist = [1.0 / 16.0; 16];
+        let base_seed = Rgb::hex("#39c5bb");
+        let drift_seed = Rgb::hex("#2a9d96"); // ΔE ≈ 0.117 (above deadzone 0.025, below cut 0.22).
+        let cut_seed = Rgb::hex("#e05a47"); // ΔE ≈ 0.304 (above scene_cut 0.22).
+
+        // Initial frame with non-finite, negative, or huge dt stays finite and emits immediately.
+        for bad_dt in [-100.0, 0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX] {
+            let mut damper = ColorFieldDamper::new(ColorFieldDampingConfig::default());
+            let first = damper.step(&frame_with(base_seed, hist), bad_dt);
+            assert!(first.changed && first.scene_cut);
+            assert!(first.delta_e.is_finite() && first.bhattacharyya.is_finite());
+        }
+
+        // Continuous non-scene-cut frames sanitize negative/NaN/Inf dt to 0.0 (hold previous seed).
+        let mut damper = ColorFieldDamper::new(ColorFieldDampingConfig::default());
+        let anchor = damper.step(&frame_with(base_seed, hist), 0.0).seed;
+        for bad_dt in [-10.0, -1e-6, 0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let out = damper.step(&frame_with(drift_seed, hist), bad_dt);
+            assert!(!out.scene_cut, "drift must not trip scene cut for dt={bad_dt}");
+            assert!(!out.changed, "sanitized dt=0 must hold previous color for dt={bad_dt}");
+            assert_eq!(out.seed, anchor);
+            assert!(out.delta_e.is_finite() && out.bhattacharyya.is_finite());
+        }
+
+        // Extreme positive dt saturates alpha to 1.0 and lands cleanly on the target color.
+        let snapped = damper.step(&frame_with(drift_seed, hist), f64::MAX);
+        assert!(!snapped.scene_cut);
+        assert!(snapped.changed);
+        assert!(snapped.delta_e.is_finite() && snapped.bhattacharyya.is_finite());
+        assert!(snapped.seed.delta_e_oklab(drift_seed) <= 0.015);
+
+        // Scene-cut with negative/NaN/Inf dt snaps immediately (alpha = 1.0) without NaN/Inf.
+        for bad_dt in [-5.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut cut_damper = ColorFieldDamper::new(ColorFieldDampingConfig::default());
+            cut_damper.step(&frame_with(base_seed, hist), 0.0);
+            let cut = cut_damper.step(&frame_with(cut_seed, hist), bad_dt);
+            assert!(cut.scene_cut && cut.changed);
+            assert!(cut.delta_e.is_finite() && cut.bhattacharyya.is_finite());
+            assert!(cut.seed.delta_e_oklab(cut_seed) <= 0.015);
+        }
+    }
+
+    #[test]
+    fn damper_extreme_tau_and_hue_lerp_t_guards_remain_bounded() {
+        let hist = [1.0 / 16.0; 16];
+        let seed_a = Rgb::hex("#39c5bb");
+        let seed_b = Rgb::hex("#2a9d96");
+
+        for bad_tau in [0.0, -5.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let cfg = ColorFieldDampingConfig {
+                tau_secs: bad_tau,
+                scene_cut_tau_secs: bad_tau,
+                ..ColorFieldDampingConfig::default()
+            };
+            let mut damper = ColorFieldDamper::new(cfg);
+            damper.step(&frame_with(seed_a, hist), 0.0);
+            let out = damper.step(&frame_with(seed_b, hist), 0.5);
+            assert!(out.delta_e.is_finite() && out.bhattacharyya.is_finite());
+        }
+
+        // Clamped/non-finite interpolation factor `t` stays strictly inside `[0.0, 360.0)`.
+        assert!((lerp_hue_shortest_deg(30.0, 120.0, -5.0) - 30.0).abs() < 1e-9);
+        assert!((lerp_hue_shortest_deg(30.0, 120.0, 5.0) - 120.0).abs() < 1e-9);
+        assert!((lerp_hue_shortest_deg(-10.0, 20.0, f64::INFINITY) - 350.0).abs() < 1e-9);
+        assert!((lerp_hue_shortest_deg(30.0, 120.0, f64::NEG_INFINITY) - 30.0).abs() < 1e-9);
+    }
 }

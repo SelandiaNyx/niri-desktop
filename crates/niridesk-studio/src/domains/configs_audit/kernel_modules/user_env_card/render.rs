@@ -104,6 +104,7 @@ pub(super) fn build_render_fn(
     })
 }
 
+// Single internal call site (`render.rs`); borrows 9 row/state/tooltip handles directly to avoid a one-off parameter struct.
 #[allow(clippy::too_many_arguments)]
 fn build_env_row(
     item: &UserEnvEntry,

@@ -121,6 +121,7 @@ pub(super) struct WeakPolkitWidgets {
 }
 
 impl WeakPolkitWidgets {
+    // Explicit widget refs (8 args) downgrade directly into WeakPolkitWidgets.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn from_widgets(
         user_dropdown: &gtk4::DropDown,

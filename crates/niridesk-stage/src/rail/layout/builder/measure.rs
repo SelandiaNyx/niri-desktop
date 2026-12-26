@@ -7,6 +7,7 @@ use niridesk_ipc::stage::StageRailState;
 use crate::cli::StageEdge;
 use crate::rail::layout::types::rail_cross_thickness_px;
 use crate::rail::telemetry_cells::{choose_compact, telem_core_span};
+use crate::sanitize::is_bidi_or_invisible_format;
 
 pub(super) const MAX_RAIL_OUTPUT_DIM: i32 = 16_384;
 pub(super) const MAX_RAIL_PAD: i32 = 64;
@@ -22,31 +23,18 @@ pub(super) fn sanitize_ws_slide_offset(offset: f32) -> f32 {
 
 pub(super) fn estimate_text_span_px(text: &str, ascii_px: i32, wide_px: i32) -> i32 {
     text.chars()
-        .filter(|&c| !c.is_control() && !is_bidi_format_char(c))
+        .filter(|&c| !c.is_control() && !is_bidi_or_invisible_format(c))
         .take(MAX_TEXT_MEASURE_CHARS)
         .fold(0_i32, |acc, c| {
             acc.saturating_add(if c.is_ascii() { ascii_px } else { wide_px })
         })
 }
 
-/// Return `true` for Unicode invisible/format, BOM, and Bidi controls that can spoof visual order.
-fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
 /// Strip control and Unicode invisible/BOM/Bidi formatting chars, trim, and truncate to `max_chars` with `…`.
 pub(super) fn truncate_media_title(raw: &str, max_chars: usize) -> Option<String> {
     let clean: String = raw
         .chars()
-        .filter(|&c| !c.is_control() && !is_bidi_format_char(c))
+        .filter(|&c| !c.is_control() && !is_bidi_or_invisible_format(c))
         .collect();
     let trimmed = clean.trim();
     if trimmed.is_empty() {
@@ -112,7 +100,6 @@ pub(super) struct RailMetrics {
     pub end_len: i32,
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn measure_rail_metrics(
     state: &StageRailState,
     theme: &ResolvedTheme,

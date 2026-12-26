@@ -7,4 +7,5 @@ use std::sync::Mutex;
 pub(super) static GTK_CSS_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 mod presets_and_css;
+mod tests;
 mod writers_and_glass;

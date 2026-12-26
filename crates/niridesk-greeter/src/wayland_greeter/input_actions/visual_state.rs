@@ -16,7 +16,7 @@ use super::super::shm_surface::{ActivePamChallenge, ERROR_BANNER_DURATION, SHAKE
 use crate::ipc::AuthMessageType;
 use crate::renderer::{GreeterAuthVisualState, PamBanner, compute_error_shake_px};
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Pure state projection taking explicit borrowed auth/session fields (12 > 7).
 pub(in crate::wayland_greeter) fn compute_auth_visual_state<'a>(
     now: Instant,
     theme: &ResolvedTheme,

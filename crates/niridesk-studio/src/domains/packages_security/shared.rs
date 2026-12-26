@@ -332,6 +332,7 @@ fn resolve_term_bin(bin: &str) -> Option<PathBuf> {
     std::env::split_paths(&path_var).find_map(|d| is_safe_abs_path(d.as_os_str()).then(|| d.join(bin)).filter(|c| is_exec(c)))
 }
 
+// Shared helper across 7 `packages_security` submodules (8 call sites); keeps 10 explicit command/message/runtime args flat at callsites.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_terminal_command_with_refresh(
     argv_res: Result<Vec<String>, SystemOpsError>,

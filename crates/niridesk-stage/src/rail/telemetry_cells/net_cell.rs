@@ -44,6 +44,7 @@ fn sanitize_rate_or_zero(primary: Option<&str>, fallback: Option<&str>) -> Strin
 }
 
 /// Emit the 4th (`NET`) telemetry cell starting at `cur`, returning the ending major cursor.
+// Explicit geometry cursor, orientation, corner radius, and hover state matching `emit_hw_cells`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_net_cell(
     out: &mut TelemOut<'_>,

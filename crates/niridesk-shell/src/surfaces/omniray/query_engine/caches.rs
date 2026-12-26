@@ -64,6 +64,7 @@ impl<T> BoundedIconCache<T> {
         self.entries.len()
     }
 
+    // Paired with len() to satisfy clippy::len_without_is_empty.
     #[allow(dead_code)]
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()

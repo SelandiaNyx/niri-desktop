@@ -18,6 +18,7 @@ pub mod error;
 pub mod hidraw;
 pub mod probe;
 pub mod razer;
+pub mod sanitize;
 pub mod theme_sync;
 
 #[cfg(test)]
@@ -60,6 +61,7 @@ pub use razer::{
     cmd_set_polling_rate, parse_battery_level, parse_charging_status, parse_dpi, parse_dpi_stages,
     parse_idle_time, parse_low_battery_threshold, parse_polling_rate,
 };
+pub use sanitize::is_bidi_or_invisible_format;
 pub use theme_sync::{
     DesktopLightingMode, DesktopModeLightingPreset, ThemeRgbColors,
     default_appearance_state_path, load_active_theme_colors, load_theme_colors_from_path,

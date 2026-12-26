@@ -43,6 +43,7 @@ fn cancel_timer_slot(slot: &Rc<RefCell<Option<glib::SourceId>>>) {
 
 /// Wire manual refresh, discovery polling timer (`SourceId` cleaned on unmap/destroy),
 /// adapter power switch, and scan toggle button for `"net-bluetooth"`.
+// Single internal call site (`bluetooth_devices::mod`); wires 11 distinct adapter widget/state/runtime handles directly.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn wire_adapter_controls(
     bt_card: &gtk4::Box,

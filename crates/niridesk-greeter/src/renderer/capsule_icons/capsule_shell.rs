@@ -24,7 +24,7 @@ use super::vector_icons::{draw_vector_key_prompt_icon, draw_vector_padlock};
 
 /// Paint the capsule's shadow stack, translucent glass card, specular rim, optional accent spine,
 /// and state-reactive focus/glow ring.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Cairo shell helper takes rect, radius, scale, theme, focus, and auth state (8 > 7).
 pub(super) fn draw_capsule_shell(
     cr: &Context,
     rect: HitRect,

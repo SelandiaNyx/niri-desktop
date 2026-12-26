@@ -1,6 +1,6 @@
 // NiriDesk · Studio-Managed Custom Window Rules
 // Responsibility: Exclusively stores per-application window rules created, validated (`niri validate`),
-//   and persisted by NiriDesk Studio (`crates/niridesk-sys/src/window_rules.rs`).
+//   and persisted by NiriDesk Studio (`crates/niridesk-sys/src/window_rules/`).
 // Does NOT touch: Native desktop/privacy rules (`conf/windows.kdl`), universal game rules
 //   (`conf/window-rules-games.kdl`), GPU render guard (`conf/render-guard.kdl`), or user overrides (`conf/local.kdl`).
 // Fault-isolation boundary: Safe to delete, clear, or reset independently without affecting

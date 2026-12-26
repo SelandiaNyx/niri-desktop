@@ -20,6 +20,7 @@ use crate::overlay::state::CaptureSessionState;
 
 type SwatchButtonsRef = Rc<RefCell<Vec<(Rgba, glib::WeakRef<gtk4::Button>)>>>;
 
+// Eight explicit widget/state handles keep toolbar wiring flat without a single-use args struct.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn populate_palette_controls(
     toolbar: &gtk4::Box,
@@ -87,6 +88,8 @@ pub(super) fn populate_palette_controls(
             "button.nd-capture-swatch {{ background-color: {}; }}",
             swatch_rgba.to_hex()
         ));
+        // GTK 4.12 ABI floor: per-swatch hex colors need an inline widget CssProvider;
+        // StyleContext::add_provider stays supported across the locked v4_12 target.
         #[allow(deprecated)]
         btn.style_context()
             .add_provider(&swatch_css, gtk4::STYLE_PROVIDER_PRIORITY_USER);

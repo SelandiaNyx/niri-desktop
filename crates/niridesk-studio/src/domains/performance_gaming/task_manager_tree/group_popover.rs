@@ -35,6 +35,7 @@ fn format_group_err(
     match loc { UiLocale::ZhCn => format!("{prefix_zh}：{safe}"), UiLocale::EnUs => format!("{prefix_en}: {safe}") }
 }
 
+// Single internal call site (`group_row.rs`); wires 11 distinct group/topology/runtime/slot handles into the popover.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_group_manage_popover(
     anchor: &gtk4::MenuButton,

@@ -215,16 +215,7 @@ impl QrScanResult {
 /// Return `true` for ASCII/Unicode control characters and invisible Unicode format/Bidi
 /// override or isolate marks that can spoof toast previews or terminal output.
 pub(super) fn is_bidi_or_control(ch: char) -> bool {
-    ch.is_control()
-        || matches!(
-            ch,
-            '\u{061C}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2060}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{FEFF}'
-        )
+    ch.is_control() || crate::sanitize::is_bidi_or_invisible_format(ch)
 }
 
 /// Strip control and Unicode Bidi spoofing characters for safe single-line UI display previews,

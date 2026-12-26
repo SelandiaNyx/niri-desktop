@@ -168,6 +168,7 @@ pub(super) fn render_snapper_section(
     }
 }
 
+// Single internal call site (`snapper_list.rs`); captures 8 distinct snapshot/runtime/weak-widget handles in the diff handler.
 #[allow(clippy::too_many_arguments)]
 fn bind_diff_button(
     diff_btn: &gtk4::Button,
@@ -236,6 +237,7 @@ fn bind_diff_button(
     });
 }
 
+// Single internal call site (`snapper_list.rs`); builds a diff row from 8 explicit path/snapshot/runtime args.
 #[allow(clippy::too_many_arguments)]
 fn build_diff_row(
     raw_path: &str,

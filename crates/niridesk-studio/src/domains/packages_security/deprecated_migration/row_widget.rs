@@ -37,6 +37,7 @@ pub(super) fn format_open_aur_error_toast(loc: UiLocale) -> &'static str {
     )
 }
 
+// Single internal call site (`deprecated_migration::card`); passes 8 distinct item/runtime/hook/slot handles directly.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_migration_row(
     item: &FlaggedPackageAuditItem,

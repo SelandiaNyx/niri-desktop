@@ -45,6 +45,7 @@ impl MockNotificationsDbus {
         )
     }
 
+    // Retained: matches the fixed `org.freedesktop.Notifications.Notify` D-Bus interface signature.
     #[allow(clippy::too_many_arguments)]
     async fn notify(
         &self,

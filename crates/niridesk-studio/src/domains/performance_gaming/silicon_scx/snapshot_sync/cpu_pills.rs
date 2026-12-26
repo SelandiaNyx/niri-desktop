@@ -18,6 +18,7 @@ use crate::domains::performance_gaming::silicon_scx::scx_card_widgets::RefreshSl
 use crate::domains::{DomainCoordinator, make_pill_button};
 use crate::runtime::StudioRuntime;
 
+// Single internal call site (`snapshot_sync::mod`); passes 8 distinct widget/cpu/runtime/slot handles directly.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn rebuild_governor_pills(
     rt_c: &StudioRuntime,
@@ -180,6 +181,7 @@ pub(super) fn rebuild_governor_pills(
     }
 }
 
+// Single internal call site (`snapshot_sync::mod`); passes 9 distinct widget/cpu/runtime/slot handles directly.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn rebuild_epp_pills(
     rt_c: &StudioRuntime,

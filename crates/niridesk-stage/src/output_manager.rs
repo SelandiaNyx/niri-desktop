@@ -17,6 +17,8 @@ use std::collections::BTreeMap;
 
 use niridesk_ipc::stage::{StageOutputInfo, StageRailOutputPolicy};
 
+use crate::sanitize::is_bidi_or_invisible_format;
+
 /// Minimum supported `wp_fractional_scale_v1` denominator value (`0.5x`).
 const MIN_SCALE_120: u32 = 60;
 /// Maximum supported `wp_fractional_scale_v1` denominator value (`4.0x`).
@@ -31,19 +33,6 @@ const MAX_REFRESH_MHZ: i32 = 2_000_000;
 const MAX_CONNECTOR_CHARS: usize = 64;
 /// Maximum Unicode scalar values retained for human-readable output descriptions.
 const MAX_DESCRIPTION_CHARS: usize = 128;
-
-/// Returns `true` for canonical 17-char invisible Unicode format, BOM, and Bidi controls.
-const fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
 
 /// Sanitize untrusted Wayland/IPC output identifiers with whitespace-first control & Bidi
 /// stripping and a hard character cap (no `'…'` appended so connector matching stays exact).
@@ -64,7 +53,7 @@ fn sanitize_output_text(raw: &str, max_chars: usize) -> Option<String> {
             }
             continue;
         }
-        if is_bidi_format_char(c) || c.is_control() {
+        if is_bidi_or_invisible_format(c) || c.is_control() {
             continue;
         }
         let needed = if pending_space { 2 } else { 1 };

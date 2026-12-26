@@ -128,6 +128,7 @@ impl StageOverlayHost {
     }
 
     /// Present or update the click-through optical `Micro-OSD` pill with 1 swap (no frame callback).
+    // Explicit borrow-split across Wayland queue/compositor, EGL, pipeline, text atlas, and icon cache.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn show_osd(
         &mut self,
@@ -199,6 +200,7 @@ impl StageOverlayHost {
     }
 
     /// Present or glide-update the click-through optical `Rail Tooltip` pill with 1 swap.
+    // Explicit borrow-split across Wayland queue/compositor, EGL, pipeline, text atlas, and icon cache.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn show_tooltip(
         &mut self,
@@ -296,6 +298,7 @@ impl StageOverlayHost {
     }
 }
 
+// Explicit Wayland/layer-shell placement parameters and EGL context for overlay surface creation.
 #[allow(clippy::too_many_arguments)]
 fn create_overlay_slot(
     state: &mut StageWaylandState,
@@ -402,6 +405,7 @@ fn create_overlay_slot(
     }
 }
 
+// Explicit borrow-split across overlay slot, scene, Wayland/EGL handles, pipeline, atlas, and icon cache.
 #[allow(clippy::too_many_arguments)]
 fn render_overlay_once(
     slot: &mut OverlaySurfaceSlot,

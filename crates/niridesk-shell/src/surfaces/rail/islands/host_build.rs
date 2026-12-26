@@ -391,6 +391,7 @@ impl RailIslandHost {
 
     /// Mount the 5 functional section groups into either the 5 floating glass island windows
     /// (`FloatingIslands`) or the classic 3-zone `root_center` inside `nav_window` (`UnifiedSpine`).
+    // Mounts all 5 rail section widget groups in one call (13 args + &self) to keep ownership clear.
     #[allow(clippy::too_many_arguments)]
     pub fn mount_sections(
         &self,

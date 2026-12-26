@@ -90,3 +90,75 @@ fn token_name_blocks_comments_and_bidi_and_font_scale_guards_non_finite() {
     assert!(updated.mono_size_pt.is_finite());
     assert_eq!(updated.mono_size_pt, 12.0);
 }
+
+#[test]
+fn canonical_17_bidi_and_css_metacharacters_are_blocked_in_tokens() {
+    const CANONICAL_17_BIDI: [char; 17] = [
+        '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
+        '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}',
+        '\u{2068}', '\u{2069}', '\u{FEFF}',
+    ];
+
+    for ch in CANONICAL_17_BIDI {
+        assert!(is_bidi_format_char(ch), "missing Bidi guard for U+{:04X}", ch as u32);
+        let payload = format!("Inter{ch}Regular");
+        assert!(!is_safe_token_name(&payload), "token accepted Bidi U+{:04X}", ch as u32);
+    }
+
+    for bad in [
+        "Inter\n} body { color: red; }",
+        "Inter\r\nfont-size: 99px",
+        "Inter; color: red",
+        "Inter } .evil { }",
+        "Inter { color: red }",
+        "Inter /* breakout */",
+        "Inter */ breakout",
+        "Inter // comment",
+        "Inter\0Null",
+        "Inter\"Quote",
+        "Inter'Single",
+        "Inter\\Slash",
+        "",
+    ] {
+        assert!(!is_safe_token_name(bad), "expected rejection for {bad:?}");
+    }
+    assert!(!is_safe_token_name(&"a".repeat(129)));
+    assert!(is_safe_token_name("Noto Sans CJK SC, Inter"));
+}
+
+#[test]
+fn gtk_css_generators_neutralize_injected_preset_and_font_tokens() {
+    use crate::gtk_css::{
+        GtkVersion, generate_app_gtk_css, generate_clean_gtk3_user_css, generate_shell_gtk4_css,
+    };
+
+    let mut theme = default_preset().resolve(ColorMode::Dark, EyeCareMode::Standard, false);
+    theme.preset_id = "bad*/\n} .nd-injected { color: #ff00ff; } /*\u{202E}\u{2066}\u{FEFF}".to_string();
+    theme.ui_sans_family = "Sans\n} .nd-injected-font { font-size: 99px; }; /*".to_string();
+    theme.cjk_fallback_family = "Cjk;\u{202E}}".to_string();
+    theme.display_family = "Disp/*x*/".to_string();
+    theme.mono_family = "Mono\r\n; } /*\u{200B}".to_string();
+
+    let shell_css = generate_shell_gtk4_css(&theme);
+    assert!(shell_css.contains("font-family: \"sans-serif\", \"sans-serif\", sans-serif;"));
+    assert!(shell_css.contains("font-family: \"monospace\", \"sans-serif\", monospace;"));
+    assert!(!shell_css.contains("nd-injected-font"));
+
+    for css in [
+        shell_css,
+        generate_app_gtk_css(&theme, GtkVersion::Gtk4),
+        generate_app_gtk_css(&theme, GtkVersion::Gtk3),
+        generate_clean_gtk3_user_css(&theme),
+    ] {
+        let header = css.lines().next().unwrap_or("");
+        assert!(header.starts_with("/* ") && header.ends_with(" */"));
+        assert_eq!(header.matches("/*").count(), 1);
+        assert_eq!(header.matches("*/").count(), 1);
+        assert!(!header.chars().any(is_bidi_format_char));
+        assert!(!header.chars().any(|c| c == '\r' || c == '\n'));
+        assert!(
+            css.lines().skip(1).all(|line| !line.contains(".nd-injected")),
+            "injected preset_id escaped line-1 CSS comment"
+        );
+    }
+}

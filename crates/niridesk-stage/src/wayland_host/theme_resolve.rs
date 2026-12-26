@@ -9,6 +9,8 @@ use niridesk_design::{
     parse_dynamic_preset_id, resolve_dynamic_theme,
 };
 
+use crate::sanitize::is_bidi_or_invisible_format;
+
 /// Maximum Unicode scalar values echoed from untrusted IPC tokens inside error strings.
 const MAX_ERROR_TOKEN_CHARS: usize = 64;
 
@@ -22,16 +24,7 @@ pub(super) fn sanitize_error_token(raw: &str) -> String {
     let mut count = 0usize;
     let mut pending_space = false;
     for c in raw.chars() {
-        let is_bidi = matches!(
-            c,
-            '\u{061C}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2060}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{FEFF}'
-        );
-        if is_bidi {
+        if is_bidi_or_invisible_format(c) {
             continue;
         }
         if matches!(c, '\r' | '\n' | '\t' | '\u{0085}') || c.is_whitespace() {
@@ -88,6 +81,7 @@ fn apply_tuned_overrides(
 }
 
 /// Resolve a `StageRequest::SetTheme` payload against static presets or dynamic OKLCH seeds.
+// Mirrors the 11 flat IPC wire fields of `StageRequest::SetTheme` without an intermediate struct.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn resolve_stage_theme_request(
     preset_id: &str,

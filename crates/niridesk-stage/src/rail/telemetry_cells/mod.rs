@@ -51,6 +51,7 @@ pub(super) struct TelemOut<'a> {
 /// Emit all 4 Instrument Strip cells (`CPU`, `GPU`, `MEM`, `NET`) starting at `start_major`.
 ///
 /// Returns the ending cursor along the major axis (excluding any trailing divider/gap).
+// Explicit geometry cursor, orientation, compact mode, corner radius, and hover state from rail builder.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_telemetry_cells(
     mut out: TelemOut<'_>,

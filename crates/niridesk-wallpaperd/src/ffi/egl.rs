@@ -1,6 +1,6 @@
 //! Direct C FFI bindings for `libEGL` (`EGL 1.5`) and `libwayland-egl`.
 
-#![allow(non_camel_case_types, dead_code)]
+// `pub mod ffi` exports all items publicly (`dead_code` unused); `non_camel_case_types` scoped to `wl_egl_window`.
 
 use std::ffi::{c_char, c_int, c_uint, c_void};
 
@@ -49,6 +49,7 @@ pub const EGL_CONTEXT_MINOR_VERSION: EGLint = 0x30FB;
 pub const EGL_PLATFORM_WAYLAND_KHR: EGLenum = 0x31D8;
 
 /// Opaque `wl_egl_window` from `libwayland-egl`.
+#[allow(non_camel_case_types)] // Matches `libwayland-egl` C ABI struct name.
 #[repr(C)]
 pub struct wl_egl_window {
     _private: [u8; 0],

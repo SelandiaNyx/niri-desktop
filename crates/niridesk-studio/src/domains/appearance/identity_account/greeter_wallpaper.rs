@@ -154,6 +154,7 @@ pub(super) fn clear_box_children_flow(flow: &gtk4::FlowBox) {
 }
 
 /// Wire the "Sync Current Wallpaper" and "Choose Image" buttons to Polkit greeter sync.
+// Single internal call site (`user_account_card::mod`); wires 8 runtime/widget/callback handles for Polkit greeter sync.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn wire_greeter_wallpaper_sync(
     runtime: &StudioRuntime,

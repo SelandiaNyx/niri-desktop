@@ -18,6 +18,7 @@ use crate::domains::{BadgeKind, DomainCoordinator, app_icon_widget, build_list, 
 use crate::i18n_helpers::{format_bytes_compact, localize_process_label};
 use crate::runtime::StudioRuntime;
 
+// Single internal call site (`process_rows.rs`); wires 14 distinct process/topology/runtime/slot handles into the popover.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_process_manage_popover(
     menu_btn: &gtk4::MenuButton,

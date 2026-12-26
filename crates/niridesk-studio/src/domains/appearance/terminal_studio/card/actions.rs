@@ -100,6 +100,7 @@ pub(super) fn format_reset_error_toast(loc: UiLocale, err: &str) -> String {
 }
 
 /// Wire probe, Apply, and Reset buttons together and return the initial probe trigger closure.
+// Single internal call site (`terminal_studio::card::mod`); fans 13 widget/state handles out to probe, Apply, and Reset wiring.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn wire_card_actions(
     runtime: &StudioRuntime,
@@ -265,6 +266,7 @@ fn wire_apply_action(
 }
 
 /// Wire the Reset Terminal Overrides button click handler with confirmation dialog.
+// Single local call site (`wire_card_actions`); passes 8 runtime/state/callback handles into the reset confirmation closure.
 #[allow(clippy::too_many_arguments)]
 fn wire_reset_action(
     runtime: &StudioRuntime,

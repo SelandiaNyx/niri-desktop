@@ -18,6 +18,7 @@ use std::collections::HashMap;
 
 use crate::cli::StageEdge;
 use crate::output_manager::OutputDescriptor;
+use crate::sanitize::is_bidi_or_invisible_format;
 
 use super::super::dispatch::StageWaylandState;
 
@@ -211,19 +212,6 @@ pub(in crate::wayland_host) fn safe_u32_size(value: i32) -> u32 {
     value.clamp(0, MAX_PHYS_DIM) as u32
 }
 
-/// Return `true` for Unicode invisible/format, BOM, and Bidi controls that can spoof visual order.
-pub(super) const fn is_bidi_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
 /// Sanitize untrusted Wayland connector/output strings for structured logs and diagnostics.
 ///
 /// Collapses `\r`, `\n`, `\t`, `\u{0085}`, and non-control whitespace runs to a single ASCII
@@ -247,7 +235,7 @@ pub(super) fn sanitize_output_label(raw: &str, max_chars: usize) -> String {
             }
             continue;
         }
-        if is_bidi_format_char(c) || c.is_control() {
+        if is_bidi_or_invisible_format(c) || c.is_control() {
             continue;
         }
         let needed = if pending_space { 2 } else { 1 };

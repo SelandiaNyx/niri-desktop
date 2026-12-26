@@ -94,6 +94,7 @@ pub(super) fn build_sliders_row(
     }
 }
 
+// 2 internal call sites (`sliders_actions.rs`); takes 9 scalar label/range/read-only params to avoid a one-off spec struct.
 #[allow(clippy::too_many_arguments)]
 fn build_ratio_slider_group(
     switch_label: &str,

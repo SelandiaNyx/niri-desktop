@@ -95,12 +95,6 @@ fn resolve_program(program: &str) -> Result<PathBuf, CaptureError> {
     resolve_bin_in_abs_path(program).ok_or_else(|| CaptureError::MissingTool(program.into()))
 }
 
-/// Returns `true` for invisible Unicode format/Bidi scalars that can spoof terminal or UI text.
-const fn is_bidi_format_char(c: char) -> bool {
-    matches!(c, '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
-        | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
-}
-
 /// Strip ANSI CSI escapes, Unicode Bidi format chars, and control characters from single-line
 /// error/status strings, collapsing whitespace runs and capping length to `max_chars`.
 pub(super) fn sanitize_status_text(raw: &str, max_chars: usize) -> String {
@@ -116,7 +110,7 @@ pub(super) fn sanitize_status_text(raw: &str, max_chars: usize) -> String {
             }
             continue;
         }
-        if is_bidi_format_char(ch) { continue; }
+        if crate::sanitize::is_bidi_or_invisible_format(ch) { continue; }
         if ch.is_whitespace() { pending_space = !out.is_empty(); continue; }
         if ch.is_control() { continue; }
         if pending_space {
@@ -137,7 +131,10 @@ pub(super) fn sanitize_status_text(raw: &str, max_chars: usize) -> String {
 pub(super) fn sanitize_ocr_text(raw: &str) -> String {
     let out: String = raw
         .chars()
-        .filter(|&ch| !is_bidi_format_char(ch) && (!ch.is_control() || matches!(ch, '\n' | '\t')))
+        .filter(|&ch| {
+            !crate::sanitize::is_bidi_or_invisible_format(ch)
+                && (!ch.is_control() || matches!(ch, '\n' | '\t'))
+        })
         .collect();
     out.trim().to_string()
 }

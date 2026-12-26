@@ -78,6 +78,7 @@ pub(in crate::overlay) fn draw_centered_top_pill(
     draw_glass_pill_with_layout(cr, x, 16.0, w, h, &layout, pad_x, theme)
 }
 
+// Eight explicit geometry/layout parameters avoid wrapping Cairo frame coordinates in a single-use struct.
 #[allow(clippy::too_many_arguments)]
 fn draw_glass_pill_with_layout(
     cr: &Context,

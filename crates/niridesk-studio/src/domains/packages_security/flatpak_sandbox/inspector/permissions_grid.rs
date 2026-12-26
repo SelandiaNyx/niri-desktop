@@ -57,6 +57,7 @@ pub(super) fn build_raw_overrides_expander(
     (raw_exp, raw_lbl)
 }
 
+// Single internal call site (`inspector::mod`); passes 8 distinct state/app/widget handles to build the permission toggle grid.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_permissions_grid(
     state: &FlatpakSandboxState,

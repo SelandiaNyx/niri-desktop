@@ -92,6 +92,7 @@ pub(super) fn build_health_banner(
 
 /// Wire navigation triggers, initial audit rendering, and the async re-check button for the
 /// 7-layer health banner once `refresh_pacnew` has been constructed.
+// Single internal call site (`autofix_strips::mod`); passes 9 runtime/widget/callback handles to assemble `HealthCtx`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn wire_health_banner(
     runtime: &StudioRuntime,

@@ -50,6 +50,7 @@ pub(super) fn collect_rotation_candidate_keys(
         .collect()
 }
 
+// Three internal call sites (`card.rs` x2, `queue_list.rs`); updates both playlist badges from 8 primitive/label inputs.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sync_playlist_badges(
     queue_badge: &gtk4::Label,

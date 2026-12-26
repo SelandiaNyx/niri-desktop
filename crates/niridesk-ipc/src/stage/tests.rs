@@ -595,7 +595,9 @@ fn sanitize_label_collapses_whitespace_before_controls_and_strips_bidi() {
     assert_eq!(sanitize_label(raw, 64), "Alpha Beta!");
 
     for bidi in [
-        '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202E}', '\u{2066}', '\u{2069}',
+        '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
+        '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2066}', '\u{2067}',
+        '\u{2068}', '\u{2069}', '\u{FEFF}',
     ] {
         let s = format!("a{bidi}b");
         assert_eq!(sanitize_label(&s, 8), "ab");

@@ -21,6 +21,7 @@
 //! - Always releases codec allocations (`png_image_free` / `tjDestroy` / `WebPFree`) via RAII
 //!   drop guards on every return path.
 
+// C ABI libpng/libturbojpeg/libwebp structs and constants mirror system headers for runtime `dlopen`.
 #![allow(non_camel_case_types, dead_code)]
 
 mod jpeg_webp;

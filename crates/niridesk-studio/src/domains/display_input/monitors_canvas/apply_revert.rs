@@ -108,6 +108,7 @@ pub(super) async fn dispatch_niri_output_configs(
     Ok(())
 }
 
+// Single internal call site (`monitors_canvas::card_wire`); captures 11 overlay/state/widget handles for the 10s revert flow.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn show_10s_auto_revert_dialog(
     overlay: &gtk4::Overlay,

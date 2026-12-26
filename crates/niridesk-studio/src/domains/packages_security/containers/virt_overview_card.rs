@@ -144,6 +144,7 @@ pub(in crate::domains::packages_security) fn build_containers_card(
     virt_card
 }
 
+// 2 internal call sites (`virt_overview_card.rs`); passes 11 distinct report/runtime/state/hook handles directly.
 #[allow(clippy::too_many_arguments)]
 fn populate_virt_grid(
     grid: &gtk4::Grid,

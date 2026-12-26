@@ -26,7 +26,7 @@ use super::guards::{
 };
 use crate::power_badge::BatteryStatus;
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Shared Cairo/Pango text helper parameterizes box, font, tracking, and color (13 > 7).
 pub(in super::super) fn draw_vertically_centered_text(
     cr: &Context,
     center_x: f64,
@@ -150,7 +150,6 @@ pub(in super::super) fn draw_battery_badge(
     Ok((finite_or(left_x, 0.0), finite_or(center_y, 0.0)))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(in super::super) fn draw_layout_short_pill(
     cr: &Context,
     right_edge: f64,

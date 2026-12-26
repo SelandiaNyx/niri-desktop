@@ -9,6 +9,7 @@ use crate::system_ops::ProcessEntry;
 use super::build_process_groups;
 use super::super::models_and_classify::{ProcessAppIdentity, ProcessGroupSort};
 
+// Test-only fixture builder keeping in-memory `ProcessEntry` test cases compact.
 #[allow(clippy::too_many_arguments)]
 fn mk_proc(
     pid: i32,

@@ -137,6 +137,7 @@ pub(super) fn wire_edit_button(
     });
 }
 
+// 2 internal call sites (`actions.rs`); threads 17 state/callback/localized message args without a throwaway context struct.
 #[allow(clippy::too_many_arguments)]
 fn persist_rules_and_reload(
     next_rules: Vec<CustomWindowRule>,
@@ -218,6 +219,7 @@ fn persist_rules_and_reload(
     );
 }
 
+// Single internal call site (`row_build.rs`); wires 11 distinct rule/runtime/reload handles into the toggle closure.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn wire_toggle_switch(
     sw: &gtk4::Switch,
@@ -290,6 +292,7 @@ pub(super) fn wire_toggle_switch(
     });
 }
 
+// Single internal call site (`row_build.rs`); wires 14 distinct rule/editor/runtime/reload handles into the delete dialog.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn wire_delete_button(
     del_btn: &gtk4::Button,

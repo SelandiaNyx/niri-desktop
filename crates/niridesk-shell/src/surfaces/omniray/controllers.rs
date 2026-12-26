@@ -23,6 +23,7 @@ use super::query_engine::OmniItem;
 use crate::state::{OmniMode, UiEvent};
 use crate::surfaces::install_reliable_focus_grab;
 
+// One-shot GTK signal wiring takes explicit widget/state refs (16 args) without adding a struct.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn wire_omniray_controllers(
     window: &gtk4::ApplicationWindow,

@@ -58,6 +58,7 @@ impl WeakLiveFormTargets {
     }
 }
 
+// Single internal call site (`live_windows.rs`); passes 10 distinct window/form/runtime handles directly.
 #[allow(clippy::too_many_arguments)]
 fn build_live_window_row(
     win: NiriWindow,

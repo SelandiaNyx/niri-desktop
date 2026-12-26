@@ -33,6 +33,7 @@ use super::inspector_and_badges::{build_unit_inspector_button, enablement_badge_
 const MAX_UNIT_CHARS: usize = 128;
 const MAX_ERR_CHARS: usize = 160;
 
+// 3 internal call sites (`units_card.rs`); passes 9 distinct unit/enablement/runtime/callback handles directly.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn populate_systemd_rows(
     container: &gtk4::Box,
@@ -202,6 +203,7 @@ pub(super) fn populate_systemd_rows(
     }
 }
 
+// 2 internal call sites (`unit_rows.rs`); wires 11 distinct unit/action/badge/runtime handles into the action button.
 #[allow(clippy::too_many_arguments)]
 fn make_systemd_action_button(
     svc: &SystemdServiceInfo,

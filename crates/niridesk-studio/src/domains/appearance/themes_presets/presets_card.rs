@@ -111,6 +111,7 @@ fn cancel_timer_slot(slot: &RefCell<Option<glib::SourceId>>) {
     }
 }
 
+// Two local call sites (opacity + font-scale sliders); binds 10 widget/timer/sync parameters directly.
 #[allow(clippy::too_many_arguments)]
 fn wire_theme_pct_slider(
     scale: &gtk4::Scale,
