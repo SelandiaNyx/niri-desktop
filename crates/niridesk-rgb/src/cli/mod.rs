@@ -10,6 +10,7 @@
 
 mod execute;
 mod parse;
+mod sanitize;
 mod self_test;
 mod types;
 

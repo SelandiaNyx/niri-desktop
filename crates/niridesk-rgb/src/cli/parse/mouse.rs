@@ -11,7 +11,20 @@
 use crate::error::RgbError;
 use crate::razer::{DpiPair, DpiStages, LowBatteryThreshold, PollingRate, cmd_set_idle_time};
 
+use super::super::sanitize::{MAX_CLI_ERR_ECHO_CHARS, is_bounded_ascii_uint, sanitize_cli_text};
 use super::super::types::CliCommand;
+
+fn echo(raw: &str) -> String {
+    sanitize_cli_text(raw, MAX_CLI_ERR_ECHO_CHARS)
+}
+
+fn parse_ascii_u8(raw: &str) -> Option<u8> {
+    is_bounded_ascii_uint(raw).then(|| raw.parse::<u8>().ok()).flatten()
+}
+
+fn parse_ascii_u16(raw: &str) -> Option<u16> {
+    is_bounded_ascii_uint(raw).then(|| raw.parse::<u16>().ok()).flatten()
+}
 
 pub(super) fn parse_mouse_cli(args: &[String]) -> Result<CliCommand, RgbError> {
     let Some(sub) = args.first().map(String::as_str) else {
@@ -29,7 +42,8 @@ pub(super) fn parse_mouse_cli(args: &[String]) -> Result<CliCommand, RgbError> {
         "sleep" => parse_mouse_sleep(rest),
         "low-power" => parse_mouse_low_power(rest),
         other => Err(RgbError::Cli(format!(
-            "unknown mouse subcommand '{other}' (expected status, dpi, stages, polling, sleep, or low-power)"
+            "unknown mouse subcommand '{}' (expected status, dpi, stages, polling, sleep, or low-power)",
+            echo(other)
         ))),
     }
 }
@@ -41,7 +55,8 @@ fn parse_mouse_status(rest: &[String]) -> Result<CliCommand, RgbError> {
             "--json" => json = true,
             other => {
                 return Err(RgbError::Cli(format!(
-                    "unknown argument '{other}' for mouse status"
+                    "unknown argument '{}' for mouse status",
+                    echo(other)
                 )));
             }
         }
@@ -58,11 +73,22 @@ fn parse_mouse_dpi(rest: &[String]) -> Result<CliCommand, RgbError> {
             "--dry-run" => dry_run = true,
             "--json" => json = true,
             flag if flag.starts_with('-') => {
-                return Err(RgbError::Cli(format!("unknown flag '{flag}' for mouse dpi")));
+                return Err(RgbError::Cli(format!(
+                    "unknown flag '{}' for mouse dpi",
+                    echo(flag)
+                )));
             }
             raw => {
-                let v = raw.parse::<u16>().map_err(|_| {
-                    RgbError::Cli(format!("invalid DPI value '{raw}' (expected 100..26000)"))
+                if nums.len() >= 2 {
+                    return Err(RgbError::Cli(
+                        "too many DPI arguments (usage: mouse dpi <X> [Y])".into(),
+                    ));
+                }
+                let v = parse_ascii_u16(raw).ok_or_else(|| {
+                    RgbError::Cli(format!(
+                        "invalid DPI value '{}' (expected 100..26000)",
+                        echo(raw)
+                    ))
                 })?;
                 nums.push(v);
             }
@@ -95,10 +121,18 @@ fn parse_mouse_stages(rest: &[String]) -> Result<CliCommand, RgbError> {
             "--json" => json = true,
             flag if flag.starts_with('-') => {
                 return Err(RgbError::Cli(format!(
-                    "unknown flag '{flag}' for mouse stages"
+                    "unknown flag '{}' for mouse stages",
+                    echo(flag)
                 )));
             }
-            raw => positionals.push(raw),
+            raw => {
+                if positionals.len() >= 6 {
+                    return Err(RgbError::Cli(
+                        "too many stage arguments (expected 1..=5 stages)".into(),
+                    ));
+                }
+                positionals.push(raw);
+            }
         }
     }
     if positionals.len() < 2 {
@@ -107,26 +141,23 @@ fn parse_mouse_stages(rest: &[String]) -> Result<CliCommand, RgbError> {
                 .into(),
         ));
     }
-    let active_stage = positionals[0].parse::<u8>().map_err(|_| {
+    let active_stage = parse_ascii_u8(positionals[0]).ok_or_else(|| {
         RgbError::Cli(format!(
             "invalid active stage '{}' (expected 1..5)",
-            positionals[0]
+            echo(positionals[0])
         ))
     })?;
     let mut stage_pairs = Vec::new();
     for spec in &positionals[1..] {
         let pair = if let Some((xs, ys)) = spec.split_once(':').or_else(|| spec.split_once('x')) {
-            let x = xs
-                .parse::<u16>()
-                .map_err(|_| RgbError::Cli(format!("invalid stage DPI X '{xs}'")))?;
-            let y = ys
-                .parse::<u16>()
-                .map_err(|_| RgbError::Cli(format!("invalid stage DPI Y '{ys}'")))?;
+            let x = parse_ascii_u16(xs)
+                .ok_or_else(|| RgbError::Cli(format!("invalid stage DPI X '{}'", echo(xs))))?;
+            let y = parse_ascii_u16(ys)
+                .ok_or_else(|| RgbError::Cli(format!("invalid stage DPI Y '{}'", echo(ys))))?;
             DpiPair::new(x, y)?
         } else {
-            let v = spec
-                .parse::<u16>()
-                .map_err(|_| RgbError::Cli(format!("invalid stage DPI '{spec}'")))?;
+            let v = parse_ascii_u16(spec)
+                .ok_or_else(|| RgbError::Cli(format!("invalid stage DPI '{}'", echo(spec))))?;
             DpiPair::uniform(v)?
         };
         stage_pairs.push(pair);
@@ -149,18 +180,21 @@ fn parse_mouse_polling(rest: &[String]) -> Result<CliCommand, RgbError> {
             "--json" => json = true,
             flag if flag.starts_with('-') => {
                 return Err(RgbError::Cli(format!(
-                    "unknown flag '{flag}' for mouse polling"
+                    "unknown flag '{}' for mouse polling",
+                    echo(flag)
                 )));
             }
             raw => {
                 if hz_arg.is_some() {
                     return Err(RgbError::Cli(format!(
-                        "unexpected extra argument '{raw}' for mouse polling"
+                        "unexpected extra argument '{}' for mouse polling",
+                        echo(raw)
                     )));
                 }
-                let v = raw.parse::<u16>().map_err(|_| {
+                let v = parse_ascii_u16(raw).ok_or_else(|| {
                     RgbError::Cli(format!(
-                        "invalid polling rate '{raw}' (expected 125, 500, or 1000)"
+                        "invalid polling rate '{}' (expected 125, 500, or 1000)",
+                        echo(raw)
                     ))
                 })?;
                 hz_arg = Some(v);
@@ -188,18 +222,21 @@ fn parse_mouse_sleep(rest: &[String]) -> Result<CliCommand, RgbError> {
             "--json" => json = true,
             flag if flag.starts_with('-') => {
                 return Err(RgbError::Cli(format!(
-                    "unknown flag '{flag}' for mouse sleep"
+                    "unknown flag '{}' for mouse sleep",
+                    echo(flag)
                 )));
             }
             raw => {
                 if secs_arg.is_some() {
                     return Err(RgbError::Cli(format!(
-                        "unexpected extra argument '{raw}' for mouse sleep"
+                        "unexpected extra argument '{}' for mouse sleep",
+                        echo(raw)
                     )));
                 }
-                let v = raw.parse::<u16>().map_err(|_| {
+                let v = parse_ascii_u16(raw).ok_or_else(|| {
                     RgbError::Cli(format!(
-                        "invalid sleep timeout '{raw}' (expected 60..900 seconds)"
+                        "invalid sleep timeout '{}' (expected 60..900 seconds)",
+                        echo(raw)
                     ))
                 })?;
                 secs_arg = Some(v);
@@ -228,18 +265,21 @@ fn parse_mouse_low_power(rest: &[String]) -> Result<CliCommand, RgbError> {
             "--json" => json = true,
             flag if flag.starts_with('-') => {
                 return Err(RgbError::Cli(format!(
-                    "unknown flag '{flag}' for mouse low-power"
+                    "unknown flag '{}' for mouse low-power",
+                    echo(flag)
                 )));
             }
             raw => {
                 if pct_arg.is_some() {
                     return Err(RgbError::Cli(format!(
-                        "unexpected extra argument '{raw}' for mouse low-power"
+                        "unexpected extra argument '{}' for mouse low-power",
+                        echo(raw)
                     )));
                 }
-                let v = raw.parse::<u8>().map_err(|_| {
+                let v = parse_ascii_u8(raw).ok_or_else(|| {
                     RgbError::Cli(format!(
-                        "invalid low-power percentage '{raw}' (expected 5..25)"
+                        "invalid low-power percentage '{}' (expected 5..25)",
+                        echo(raw)
                     ))
                 })?;
                 pct_arg = Some(v);

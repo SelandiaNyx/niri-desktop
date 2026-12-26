@@ -31,6 +31,53 @@ use crate::runtime::{StudioInitialData, StudioRuntime};
 use crate::search_jump::{JumpItem, build_jump_catalog};
 use crate::style::{archetype_css_class, generate_studio_css};
 
+const MAX_NIRI_VERSION_CHARS: usize = 64;
+
+/// Canonical 17-character set of Unicode Bidi controls, word joiner, zero-width marks, and BOM.
+const fn is_bidi_or_invisible_format(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Normalize external `niri --version` output before badge formatting (matching
+/// `window_build/sanitize.rs` and `wire_hooks.rs`): collapse whitespace to single ASCII `' '`
+/// before stripping control and Bidi/zero-width format characters, bounded to 64 chars.
+fn sanitize_niri_version_input(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_NIRI_VERSION_CHARS.saturating_mul(4)));
+    let (mut len, mut pending_space, mut truncated) = (0_usize, false, false);
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            pending_space |= !out.is_empty();
+        } else if !ch.is_control() && !is_bidi_or_invisible_format(ch) {
+            if len.saturating_add(usize::from(pending_space) + 1) > MAX_NIRI_VERSION_CHARS {
+                truncated = true;
+                break;
+            }
+            if std::mem::take(&mut pending_space) {
+                out.push(' ');
+                len += 1;
+            }
+            out.push(ch);
+            len += 1;
+        }
+    }
+    if truncated {
+        while len >= MAX_NIRI_VERSION_CHARS && out.pop().is_some() {
+            len -= 1;
+        }
+        out.truncate(out.trim_end().len());
+        out.push('…');
+    }
+    out
+}
+
 pub(super) fn build_domain_page(
     tab: StudioTab,
     rt: &StudioRuntime,
@@ -126,10 +173,11 @@ pub(super) fn build_rebuild_all_fn(ctx: RebuildUiCtx<'_>) -> Rc<dyn Fn()> {
                 w.set_text("NiriDesk Studio");
             }
             if let Some(w) = niri_badge_w.upgrade() {
-                w.set_text(&format_niri_version_badge(
-                    data.niri_version.as_deref(),
-                    loc,
-                ));
+                let clean_ver = data
+                    .niri_version
+                    .as_deref()
+                    .map(sanitize_niri_version_input);
+                w.set_text(&format_niri_version_badge(clean_ver.as_deref(), loc));
             }
             let mode_t = hdr_mode_tip(cfg.mode, loc);
             if let Some(w) = hdr_mode_icon_w.upgrade() {
@@ -325,9 +373,11 @@ pub(super) fn build_rebuild_all_fn(ctx: RebuildUiCtx<'_>) -> Rc<dyn Fn()> {
                 let mode_btn_weak = hdr_mode_w.clone();
                 let mode_icon_weak = hdr_mode_icon_w.clone();
 
-                let coord_theme = coord_r.clone();
+                let reduced_motion_w = Rc::downgrade(&coord_r.reduced_motion);
                 coord_r.on_theme_changed(move |new_cfg| {
-                    coord_theme.set_reduced_motion(new_cfg.reduced_motion);
+                    if let Some(rm) = reduced_motion_w.upgrade() {
+                        rm.set(new_cfg.reduced_motion);
+                    }
                     prov_c.load_from_string(&generate_studio_css(&new_cfg.resolved));
                     if let Some(mb) = mode_btn_weak.upgrade() {
                         let tip = hdr_mode_tip(new_cfg.mode, new_cfg.locale);

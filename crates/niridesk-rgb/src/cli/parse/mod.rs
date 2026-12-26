@@ -16,6 +16,7 @@ mod tests;
 
 use crate::error::RgbError;
 
+use super::sanitize::{MAX_CLI_ERR_ECHO_CHARS, sanitize_cli_text};
 use super::types::CliCommand;
 
 /// Parse CLI arguments (excluding argv[0]) into a typed [`CliCommand`].
@@ -36,7 +37,8 @@ pub fn parse_cli(args: &[String]) -> Result<CliCommand, RgbError> {
         "rgb" => rgb::parse_rgb_cli(&args[1..]),
         "mouse" => mouse::parse_mouse_cli(&args[1..]),
         other => Err(RgbError::Cli(format!(
-            "unknown subcommand '{other}' (expected probe, rgb, mouse, or --self-test)"
+            "unknown subcommand '{}' (expected probe, rgb, mouse, or --self-test)",
+            sanitize_cli_text(other, MAX_CLI_ERR_ECHO_CHARS)
         ))),
     }
 }
@@ -49,7 +51,8 @@ fn parse_json_only(args: &[String], command: &str) -> Result<bool, RgbError> {
             "--json" => json = true,
             other => {
                 return Err(RgbError::Cli(format!(
-                    "unknown flag '{other}' for {command}"
+                    "unknown flag '{}' for {command}",
+                    sanitize_cli_text(other, MAX_CLI_ERR_ECHO_CHARS)
                 )));
             }
         }

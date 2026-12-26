@@ -69,7 +69,7 @@ pub(super) const fn should_release_wl_output(version: u32) -> bool {
 }
 
 /// Clamp a `wp_fractional_scale_v1` numerator (`scale * 120`) to `[0.5x, 4.0x]`.
-pub(super) fn clamp_scale_120(raw: u32) -> u32 {
+pub(in crate::wayland_host) fn clamp_scale_120(raw: u32) -> u32 {
     raw.clamp(MIN_SCALE_120, MAX_SCALE_120)
 }
 
@@ -89,7 +89,7 @@ pub(super) fn clamp_logical_size(logical_w: i32, logical_h: i32) -> (i32, i32) {
 /// Compute a saturating, clamped physical buffer size from logical dimensions and `scale_120`.
 ///
 /// Guards against non-finite floats, zero/negative dimensions, and `i32` overflow.
-pub(super) fn safe_phys_size(logical_w: i32, logical_h: i32, scale_120: u32) -> (i32, i32) {
+pub(in crate::wayland_host) fn safe_phys_size(logical_w: i32, logical_h: i32, scale_120: u32) -> (i32, i32) {
     let (lw, lh) = clamp_logical_size(logical_w, logical_h);
     let scale = f64::from(clamp_scale_120(scale_120)) / 120.0;
     if !scale.is_finite() || scale <= 0.0 {
@@ -207,7 +207,7 @@ pub(super) fn sanitize_fft_bins(raw: &[f32; 32]) -> [f32; 32] {
 }
 
 /// Convert a signed dimension into a non-negative clamped `u32` suitable for `set_size`.
-pub(super) fn safe_u32_size(value: i32) -> u32 {
+pub(in crate::wayland_host) fn safe_u32_size(value: i32) -> u32 {
     value.clamp(0, MAX_PHYS_DIM) as u32
 }
 
@@ -226,45 +226,56 @@ pub(super) const fn is_bidi_format_char(c: char) -> bool {
 
 /// Sanitize untrusted Wayland connector/output strings for structured logs and diagnostics.
 ///
-/// Collapses `\r`, `\n`, `\t`, and non-control whitespace runs to a single ASCII space **before**
-/// filtering `is_control()` so tokens across line breaks do not fuse together, then strips
-/// Unicode Bidi controls and remaining C0/C1 control chars, trims outer spaces, and truncates to
-/// `max_chars` Unicode scalar values ending with `'…'`.
+/// Collapses `\r`, `\n`, `\t`, `\u{0085}`, and non-control whitespace runs to a single ASCII
+/// space **before** filtering `is_control()` so tokens across line breaks do not fuse together,
+/// then strips Unicode Bidi controls and remaining C0/C1 control chars, trims outer spaces, and
+/// truncates inside the loop to `max_chars` Unicode scalar values ending with `'…'`.
 pub(super) fn sanitize_output_label(raw: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }
     let mut cleaned = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    let mut prev_space = true;
+    let mut pending_space = false;
+    let mut has_content = false;
+    let mut count = 0_usize;
+    let mut truncated = false;
 
     for c in raw.chars() {
-        if matches!(c, '\r' | '\n' | '\t') || (!c.is_control() && c.is_whitespace()) {
-            if !prev_space {
-                cleaned.push(' ');
-                prev_space = true;
+        if matches!(c, '\r' | '\n' | '\t' | '\u{0085}') || (!c.is_control() && c.is_whitespace()) {
+            if has_content {
+                pending_space = true;
             }
             continue;
         }
         if is_bidi_format_char(c) || c.is_control() {
             continue;
         }
+        let needed = if pending_space { 2 } else { 1 };
+        if count.saturating_add(needed) > max_chars {
+            truncated = true;
+            break;
+        }
+        if pending_space {
+            cleaned.push(' ');
+            count += 1;
+            pending_space = false;
+        }
         cleaned.push(c);
-        prev_space = false;
+        count += 1;
+        has_content = true;
     }
 
-    while cleaned.ends_with(' ') {
-        cleaned.pop();
+    if truncated {
+        let keep = max_chars.saturating_sub(1);
+        while count > keep && cleaned.pop().is_some() {
+            count -= 1;
+        }
+        while cleaned.ends_with(' ') {
+            cleaned.pop();
+        }
+        cleaned.push('…');
     }
-    if cleaned.chars().count() <= max_chars {
-        return cleaned;
-    }
-    let keep = max_chars.saturating_sub(1);
-    let mut truncated: String = cleaned.chars().take(keep).collect();
-    while truncated.ends_with(' ') {
-        truncated.pop();
-    }
-    truncated.push('…');
-    truncated
+    cleaned
 }
 
 /// Return a sanitized human-readable output label for logging (falling back to `"unknown"`).

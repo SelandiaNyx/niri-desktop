@@ -17,6 +17,73 @@ use std::collections::BTreeMap;
 
 use niridesk_ipc::stage::{StageOutputInfo, StageRailOutputPolicy};
 
+/// Minimum supported `wp_fractional_scale_v1` denominator value (`0.5x`).
+const MIN_SCALE_120: u32 = 60;
+/// Maximum supported `wp_fractional_scale_v1` denominator value (`4.0x`).
+const MAX_SCALE_120: u32 = 480;
+/// Maximum logical surface dimension accepted from compositor events.
+const MAX_LOGICAL_DIM: i32 = 16_384;
+/// Maximum physical framebuffer dimension returned by [`OutputDescriptor::phys_size`].
+const MAX_PHYS_DIM: i32 = 16_384;
+/// Maximum plausible monitor refresh rate (`2000 Hz` in millihertz).
+const MAX_REFRESH_MHZ: i32 = 2_000_000;
+/// Maximum Unicode scalar values retained for connector/policy names.
+const MAX_CONNECTOR_CHARS: usize = 64;
+/// Maximum Unicode scalar values retained for human-readable output descriptions.
+const MAX_DESCRIPTION_CHARS: usize = 128;
+
+/// Returns `true` for canonical 17-char invisible Unicode format, BOM, and Bidi controls.
+const fn is_bidi_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Sanitize untrusted Wayland/IPC output identifiers with whitespace-first control & Bidi
+/// stripping and a hard character cap (no `'…'` appended so connector matching stays exact).
+fn sanitize_output_text(raw: &str, max_chars: usize) -> Option<String> {
+    if max_chars == 0 {
+        return None;
+    }
+    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
+    let mut pending_space = false;
+    let mut has_content = false;
+    let mut count = 0_usize;
+
+    for c in raw.chars() {
+        // Collapse whitespace (including NEL `U+0085`) BEFORE `is_control()` drops it.
+        if matches!(c, '\r' | '\n' | '\t' | '\u{0085}') || (!c.is_control() && c.is_whitespace()) {
+            if has_content {
+                pending_space = true;
+            }
+            continue;
+        }
+        if is_bidi_format_char(c) || c.is_control() {
+            continue;
+        }
+        let needed = if pending_space { 2 } else { 1 };
+        if count.saturating_add(needed) > max_chars {
+            break;
+        }
+        if pending_space {
+            out.push(' ');
+            count += 1;
+            pending_space = false;
+        }
+        out.push(c);
+        count += 1;
+        has_content = true;
+    }
+
+    (!out.is_empty()).then_some(out)
+}
+
 /// Per-output metadata discovered via `wl_output` v4 and `wp_fractional_scale_v1`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputDescriptor {
@@ -47,11 +114,24 @@ impl OutputDescriptor {
     }
 
     /// Physical pixel dimensions scaled by this output's fractional scale (`scale / 120`).
+    ///
+    /// Clamps dimensions and scale bounds and guards against non-finite floats or `i32` overflow.
     pub fn phys_size(&self, logical_w: i32, logical_h: i32) -> (i32, i32) {
-        let scale = f64::from(self.fractional_scale_120.max(60)) / 120.0;
-        let pw = (f64::from(logical_w.max(1)) * scale).round().max(1.0) as i32;
-        let ph = (f64::from(logical_h.max(1)) * scale).round().max(1.0) as i32;
-        (pw, ph)
+        let lw = logical_w.clamp(1, MAX_LOGICAL_DIM);
+        let lh = logical_h.clamp(1, MAX_LOGICAL_DIM);
+        let scale = f64::from(self.fractional_scale_120.clamp(MIN_SCALE_120, MAX_SCALE_120)) / 120.0;
+        if !scale.is_finite() || scale <= 0.0 {
+            return (lw, lh);
+        }
+        let scale_dim = |d: i32| -> i32 {
+            let scaled = (f64::from(d) * scale).round();
+            if scaled.is_finite() {
+                scaled.clamp(1.0, f64::from(MAX_PHYS_DIM)) as i32
+            } else {
+                d
+            }
+        };
+        (scale_dim(lw), scale_dim(lh))
     }
 
     pub fn to_ipc_info(&self) -> StageOutputInfo {
@@ -113,8 +193,7 @@ impl OutputManager {
             .outputs
             .entry(registry_name)
             .or_insert_with(|| OutputDescriptor::new(registry_name));
-        let clean = name.trim();
-        entry.connector_name = (!clean.is_empty()).then(|| clean.to_string());
+        entry.connector_name = sanitize_output_text(&name, MAX_CONNECTOR_CHARS);
     }
 
     pub fn update_description(&mut self, registry_name: u32, description: String) {
@@ -122,8 +201,7 @@ impl OutputManager {
             .outputs
             .entry(registry_name)
             .or_insert_with(|| OutputDescriptor::new(registry_name));
-        let clean = description.trim();
-        entry.description = (!clean.is_empty()).then(|| clean.to_string());
+        entry.description = sanitize_output_text(&description, MAX_DESCRIPTION_CHARS);
     }
 
     pub fn update_mode(&mut self, registry_name: u32, width: i32, height: i32, refresh_mhz: i32) {
@@ -132,13 +210,13 @@ impl OutputManager {
             .entry(registry_name)
             .or_insert_with(|| OutputDescriptor::new(registry_name));
         if width > 0 {
-            entry.logical_w = width;
+            entry.logical_w = width.min(MAX_LOGICAL_DIM);
         }
         if height > 0 {
-            entry.logical_h = height;
+            entry.logical_h = height.min(MAX_LOGICAL_DIM);
         }
         if refresh_mhz > 0 {
-            entry.refresh_mhz = refresh_mhz;
+            entry.refresh_mhz = refresh_mhz.min(MAX_REFRESH_MHZ);
         }
     }
 
@@ -150,7 +228,7 @@ impl OutputManager {
         let clamped = factor.clamp(1, 4);
         entry.integer_scale = clamped;
         if !has_fractional_mgr {
-            entry.fractional_scale_120 = (clamped as u32) * 120;
+            entry.fractional_scale_120 = (clamped as u32).saturating_mul(120);
         }
     }
 
@@ -158,14 +236,15 @@ impl OutputManager {
         if scale_120 == 0 {
             return false;
         }
+        let clamped = scale_120.clamp(MIN_SCALE_120, MAX_SCALE_120);
         let entry = self
             .outputs
             .entry(registry_name)
             .or_insert_with(|| OutputDescriptor::new(registry_name));
-        if entry.fractional_scale_120 == scale_120 {
+        if entry.fractional_scale_120 == clamped {
             return false;
         }
-        entry.fractional_scale_120 = scale_120;
+        entry.fractional_scale_120 = clamped;
         true
     }
 
@@ -182,14 +261,10 @@ impl OutputManager {
         focused_output: Option<String>,
     ) {
         self.policy = policy;
-        self.primary_output_name = primary_output.and_then(|s| {
-            let t = s.trim();
-            (!t.is_empty()).then(|| t.to_string())
-        });
-        self.focused_output_name = focused_output.and_then(|s| {
-            let t = s.trim();
-            (!t.is_empty()).then(|| t.to_string())
-        });
+        self.primary_output_name =
+            primary_output.and_then(|s| sanitize_output_text(&s, MAX_CONNECTOR_CHARS));
+        self.focused_output_name =
+            focused_output.and_then(|s| sanitize_output_text(&s, MAX_CONNECTOR_CHARS));
     }
 
     pub fn policy(&self) -> StageRailOutputPolicy {
@@ -392,5 +467,33 @@ mod tests {
         let p_after_unplug = mgr.reconcile_secondary_surfaces(Some(20), &[20, 30], &[20, 30]);
         assert_eq!(p_after_unplug.bg_to_remove, vec![20]);
         assert_eq!(p_after_unplug.rail_to_remove, vec![20]);
+    }
+
+    #[test]
+    fn sanitizes_bidi_bounds_strings_and_clamps_extreme_geometry() {
+        let mut mgr = OutputManager::new();
+        mgr.register_output(1);
+        mgr.update_name(
+            1,
+            "  \u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}DP\u{0085}1\x07  ".to_string(),
+        );
+        mgr.update_description(1, "A".repeat(400));
+        mgr.update_mode(1, i32::MAX, i32::MAX, i32::MAX);
+        assert!(mgr.update_fractional_scale(1, u32::MAX));
+        assert!(!mgr.update_fractional_scale(1, 0));
+        let desc = mgr.get(1).unwrap();
+        assert_eq!(desc.connector_name.as_deref(), Some("DP 1"));
+        assert_eq!(desc.description.as_deref().map(|s| s.chars().count()), Some(MAX_DESCRIPTION_CHARS));
+        assert_eq!(desc.logical_w, MAX_LOGICAL_DIM);
+        assert_eq!(desc.logical_h, MAX_LOGICAL_DIM);
+        assert_eq!(desc.refresh_mhz, MAX_REFRESH_MHZ);
+        assert_eq!(desc.fractional_scale_120, MAX_SCALE_120);
+        assert_eq!(desc.phys_size(i32::MAX, -50), (MAX_PHYS_DIM, 4));
+        mgr.set_policy(
+            StageRailOutputPolicy::Focused,
+            Some("\u{202E}\u{FEFF}\t\u{0085}".to_string()),
+            Some("dp 1\u{2066}".to_string()),
+        );
+        assert_eq!(mgr.resolve_rail_target_outputs(), vec![1]);
     }
 }

@@ -47,19 +47,27 @@ const OOBE_PRESENT_DELAY_MS: u64 = 1500;
 const WAL_CHECKPOINT_INTERVAL_SECS: u64 = 300;
 const BACKEND_SHUTDOWN_TIMEOUT_MS: u64 = 1200;
 
-/// Install persistent-mode background schedulers and return `(wal_timer, oobe_timer)` source IDs.
+type TimerSlot = Rc<RefCell<Option<glib::SourceId>>>;
+
+/// Install persistent-mode background schedulers into `(wal_slot, oobe_slot)`.
 fn install_background_timers(
     coord: &Rc<RefCell<ShellCoordinator>>,
-) -> (Option<glib::SourceId>, Option<glib::SourceId>) {
+    wal_slot: &TimerSlot,
+    oobe_slot: &TimerSlot,
+) {
     if coord.borrow().model.ephemeral {
-        return (None, None);
+        return;
     }
     install_day_night_scheduler(coord);
-    let oobe_sid = if niridesk_sys::should_auto_present_oobe() {
+    if niridesk_sys::should_auto_present_oobe() {
         let coord_oobe = Rc::downgrade(coord);
-        Some(glib::timeout_add_local_once(
+        let oobe_slot_cb = Rc::downgrade(oobe_slot);
+        let sid = glib::timeout_add_local_once(
             Duration::from_millis(OOBE_PRESENT_DELAY_MS),
             move || {
+                if let Some(slot) = oobe_slot_cb.upgrade() {
+                    let _ = slot.borrow_mut().take();
+                }
                 if let Some(strong) = coord_oobe.upgrade() {
                     strong
                         .borrow()
@@ -67,15 +75,18 @@ fn install_background_timers(
                         .send(BackendCommand::OpenStudioWelcome);
                 }
             },
-        ))
-    } else {
-        None
-    };
+        );
+        *oobe_slot.borrow_mut() = Some(sid);
+    }
     let coord_wal = Rc::downgrade(coord);
-    let wal_sid = Some(glib::timeout_add_local(
+    let wal_slot_cb = Rc::downgrade(wal_slot);
+    let wal_sid = glib::timeout_add_local(
         Duration::from_secs(WAL_CHECKPOINT_INTERVAL_SECS),
         move || {
             let Some(strong) = coord_wal.upgrade() else {
+                if let Some(slot) = wal_slot_cb.upgrade() {
+                    let _ = slot.borrow_mut().take();
+                }
                 return glib::ControlFlow::Break;
             };
             if let Err(e) = strong.borrow().model.store.checkpoint_wal_passive() {
@@ -83,8 +94,8 @@ fn install_background_timers(
             }
             glib::ControlFlow::Continue
         },
-    ));
-    (wal_sid, oobe_sid)
+    );
+    *wal_slot.borrow_mut() = Some(wal_sid);
 }
 
 /// Launch the production `niridesk-shell` single-process GTK4 + Tokio spatial desktop daemon.
@@ -181,6 +192,8 @@ pub fn run_shell_daemon(args: ShellCliArgs) -> Result<(), String> {
     let ipc_rx_cell = Rc::new(RefCell::new(Some(ipc_rx)));
     let quit_rx_cell = Rc::new(RefCell::new(Some(quit_rx)));
     let hold_slot: Rc<RefCell<Option<gio::ApplicationHoldGuard>>> = Rc::new(RefCell::new(None));
+    let wal_timer_slot: TimerSlot = Rc::new(RefCell::new(None));
+    let oobe_timer_slot: TimerSlot = Rc::new(RefCell::new(None));
 
     {
         let model_cell = Rc::clone(&model_slot);
@@ -188,6 +201,8 @@ pub fn run_shell_daemon(args: ShellCliArgs) -> Result<(), String> {
         let ipc_rx_c = Rc::clone(&ipc_rx_cell);
         let quit_rx_c = Rc::clone(&quit_rx_cell);
         let hold_c = Rc::clone(&hold_slot);
+        let wal_timer_activate = Rc::clone(&wal_timer_slot);
+        let oobe_timer_activate = Rc::clone(&oobe_timer_slot);
 
         app.connect_activate(move |app_ref| {
             let Some(model) = model_cell.borrow_mut().take() else {
@@ -209,16 +224,14 @@ pub fn run_shell_daemon(args: ShellCliArgs) -> Result<(), String> {
             if let Some(rx_ipc) = ipc_rx_c.borrow_mut().take() {
                 spawn_ipc_call_pump(&coord, rx_ipc);
             }
-            let (wal_sid, oobe_sid) = install_background_timers(&coord);
-            let wal_timer_slot = Rc::new(RefCell::new(wal_sid));
-            let oobe_timer_slot = Rc::new(RefCell::new(oobe_sid));
+            install_background_timers(&coord, &wal_timer_activate, &oobe_timer_activate);
 
             if let Some(mut rx_quit) = quit_rx_c.borrow_mut().take() {
                 let app_quit = app_ref.clone();
                 let hold_release = Rc::clone(&hold_c);
                 let coord_quit = Rc::clone(&coord);
-                let wal_timer_quit = Rc::clone(&wal_timer_slot);
-                let oobe_timer_quit = Rc::clone(&oobe_timer_slot);
+                let wal_timer_quit = Rc::clone(&wal_timer_activate);
+                let oobe_timer_quit = Rc::clone(&oobe_timer_activate);
                 glib::MainContext::default().spawn_local(async move {
                     if rx_quit.recv().await.is_some() {
                         crate::daemon::theme_engine::cancel_day_night_scheduler();
@@ -233,10 +246,20 @@ pub fn run_shell_daemon(args: ShellCliArgs) -> Result<(), String> {
                             }
                         }
                         for slot in [wal_timer_quit, oobe_timer_quit] {
-                            remove_source_if_live(&mut slot.borrow_mut());
+                            let mut sid = slot.borrow_mut().take();
+                            remove_source_if_live(&mut sid);
                         }
-                        if let Err(e) = coord_quit.borrow().model.store.checkpoint_wal_passive() {
-                            tracing::warn!(error = %e, "shutdown passive SQLite WAL checkpoint failed");
+                        match coord_quit.try_borrow() {
+                            Ok(guard) => {
+                                if let Err(e) = guard.model.store.checkpoint_wal_passive() {
+                                    tracing::warn!(error = %e, "shutdown passive SQLite WAL checkpoint failed");
+                                }
+                            }
+                            Err(_) => {
+                                tracing::warn!(
+                                    "ShellCoordinator busy during shutdown; skipping final passive WAL checkpoint"
+                                );
+                            }
                         }
                         let _ = hold_release.borrow_mut().take();
                         app_quit.quit();
@@ -247,6 +270,11 @@ pub fn run_shell_daemon(args: ShellCliArgs) -> Result<(), String> {
     }
 
     let exit_code = app.run_with_args::<&str>(&[]);
+    crate::daemon::theme_engine::cancel_day_night_scheduler();
+    for slot in [&wal_timer_slot, &oobe_timer_slot] {
+        let mut sid = slot.borrow_mut().take();
+        remove_source_if_live(&mut sid);
+    }
     rt.block_on(async {
         ipc_handle.shutdown().await;
     });

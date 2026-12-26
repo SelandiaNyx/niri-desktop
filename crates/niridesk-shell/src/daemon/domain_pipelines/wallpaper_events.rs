@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use gtk4::prelude::*;
 use niridesk_ipc::OsdPayload;
 
-use super::super::ShellCoordinator;
+use super::super::{ShellCoordinator, remove_source_if_live};
 use super::super::theme_engine::{ThemeUpdateParams, schedule_deferred_theme_housekeeping};
 use super::wallpaper_color::{
     MAX_DAMPER_DT_SECS, bump_wallpaper_seq, is_stale_wallpaper_color_result,
@@ -22,10 +22,22 @@ use super::wallpaper_color::{
 };
 use crate::state::{BackendCommand, UiEvent};
 
+thread_local! {
+    /// Active 650ms static->external backdrop handoff timer on the GTK main loop thread.
+    static WALLPAPER_HIDE_TIMER: RefCell<Option<glib::SourceId>> = const { RefCell::new(None) };
+}
+
+/// Cancel any pending 650ms static->external wallpaper handoff timer, dropping `RefMut` before removal.
+fn cancel_wallpaper_hide_timer() {
+    let mut prev = WALLPAPER_HIDE_TIMER.with(|slot| slot.borrow_mut().take());
+    remove_source_if_live(&mut prev);
+}
+
 /// Handle wallpaper selection, display preference sync, and static<->external backdrop handoffs.
 pub(in crate::daemon) fn handle_wallpaper_ui_event(rc_coord: &Rc<RefCell<ShellCoordinator>>, ev: UiEvent) {
     match ev {
         UiEvent::CycleWallpaper => {
+            cancel_wallpaper_hide_timer();
             let mut guard = rc_coord.borrow_mut();
             bump_wallpaper_seq(&mut guard);
             if !guard.model.wallpaper_catalog.is_empty() {
@@ -58,6 +70,7 @@ pub(in crate::daemon) fn handle_wallpaper_ui_event(rc_coord: &Rc<RefCell<ShellCo
             }
         }
         UiEvent::SetWallpaper(path) => {
+            cancel_wallpaper_hide_timer();
             let mut guard = rc_coord.borrow_mut();
             bump_wallpaper_seq(&mut guard);
             guard.model.snapshot.wallpaper_path = Some(path.clone());
@@ -122,6 +135,7 @@ pub(in crate::daemon) fn handle_wallpaper_ui_event(rc_coord: &Rc<RefCell<ShellCo
             external_active,
             fallback_notice,
         } => {
+            cancel_wallpaper_hide_timer();
             let hide_seq = {
                 let mut guard = rc_coord.borrow_mut();
                 guard.wallpaper_external_active = external_active;
@@ -194,7 +208,10 @@ pub(in crate::daemon) fn handle_wallpaper_ui_event(rc_coord: &Rc<RefCell<ShellCo
             };
             if let Some(seq) = hide_seq {
                 let weak = Rc::downgrade(rc_coord);
-                glib::timeout_add_local_once(Duration::from_millis(650), move || {
+                let sid = glib::timeout_add_local_once(Duration::from_millis(650), move || {
+                    WALLPAPER_HIDE_TIMER.with(|slot| {
+                        let _ = slot.borrow_mut().take();
+                    });
                     let Some(strong) = weak.upgrade() else {
                         return;
                     };
@@ -210,6 +227,9 @@ pub(in crate::daemon) fn handle_wallpaper_ui_event(rc_coord: &Rc<RefCell<ShellCo
                     if should_suspend {
                         strong.borrow_mut().wallpaper.suspend_for_external();
                     }
+                });
+                WALLPAPER_HIDE_TIMER.with(|slot| {
+                    *slot.borrow_mut() = Some(sid);
                 });
             }
         }

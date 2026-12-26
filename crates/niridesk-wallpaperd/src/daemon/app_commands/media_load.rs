@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use super::DaemonApp;
 use super::controls::apply_sanitized_display_options;
-use crate::daemon::apply_layer_to_output;
+use crate::daemon::{apply_layer_to_output, is_bidi_format_char};
 use crate::fit::{WallpaperFitMode, resolve_effective_fit_mode};
 use crate::image_decode::{MediaKind, classify_media_path, decode_static_image};
 use crate::ipc::{IpcResponse, LoadRequest, WallpaperEvent, normalize_output_target};
@@ -16,15 +16,17 @@ pub(super) const MAX_MEDIA_PATH_BYTES: usize = 4096;
 pub(super) const MAX_CROSSFADE_MS: u64 = 5_000;
 
 pub(super) fn validate_wallpaper_media_path(raw: &str) -> Result<(), &'static str> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("wallpaper path must be non-empty");
-    }
-    if trimmed.len() > MAX_MEDIA_PATH_BYTES {
+    if raw.len() > MAX_MEDIA_PATH_BYTES {
         return Err("wallpaper path exceeds 4096 bytes");
     }
-    if trimmed.chars().any(|c| c == '\0' || c.is_control()) {
-        return Err("wallpaper path must contain no NUL or control characters");
+    if raw
+        .chars()
+        .any(|c| c == '\0' || c.is_control() || is_bidi_format_char(c))
+    {
+        return Err("wallpaper path must contain no NUL, control, or Bidi format characters");
+    }
+    if raw.trim().is_empty() {
+        return Err("wallpaper path must be non-empty");
     }
     Ok(())
 }
@@ -51,6 +53,13 @@ pub(super) fn clamp_crossfade_ms(ms: u64) -> u64 {
 impl DaemonApp {
     pub(super) fn handle_load(&mut self, load: LoadRequest) -> IpcResponse {
         if let Err(msg) = validate_wallpaper_media_path(&load.path) {
+            return IpcResponse::Error {
+                message: msg.to_string(),
+            };
+        }
+        if let Some(ref fb) = load.fallback_image
+            && let Err(msg) = validate_wallpaper_media_path(fb)
+        {
             return IpcResponse::Error {
                 message: msg.to_string(),
             };
@@ -153,7 +162,11 @@ impl DaemonApp {
         if let Some(layer) = load.layer {
             apply_layer_to_output(out, layer);
         }
-        out.fallback_image = load.fallback_image.clone();
+        out.fallback_image = load
+            .fallback_image
+            .as_deref()
+            .filter(|fb| validate_wallpaper_media_path(fb).is_ok())
+            .map(ToOwned::to_owned);
 
         let crossfade_ms = clamp_crossfade_ms(
             load.crossfade_ms
@@ -189,6 +202,9 @@ impl DaemonApp {
                     drop(mpv);
                 }
                 let Some(img) = decoded_image else {
+                    if let Some(ref mut rend) = out.renderer {
+                        rend.rollback_snapshot_on_error();
+                    }
                     return Err("missing decoded image payload".to_string());
                 };
                 out.media_dims = Some((img.width, img.height));
@@ -198,10 +214,14 @@ impl DaemonApp {
                     Some((pw, ph)),
                 );
                 if let Some(ref mut rend) = out.renderer {
-                    rend.upload_static_image(&mut self.egl, img)
-                        .map_err(|e| e.to_string())?;
-                    rend.render_static_into_curr(&mut self.egl, &out.display)
-                        .map_err(|e| e.to_string())?;
+                    if let Err(err) = rend.upload_static_image(&mut self.egl, img) {
+                        rend.rollback_snapshot_on_error();
+                        return Err(err.to_string());
+                    }
+                    if let Err(err) = rend.render_static_into_curr(&mut self.egl, &out.display) {
+                        rend.rollback_snapshot_on_error();
+                        return Err(err.to_string());
+                    }
                 }
                 if had_prev && crossfade_ms > 0 {
                     out.crossfade.begin_blend(Instant::now(), crossfade_ms);
@@ -246,17 +266,22 @@ impl DaemonApp {
                     };
                     let mut mpv = MpvPlayer::new(&init_cfg, Some(self.wakeup_write_fd))
                         .map_err(|e| e.to_string())?;
-                    if let Some(ref rend) = out.renderer {
-                        // SAFETY: `rend.egl_surface()` is a valid live EGLSurface owned by `out`.
-                        unsafe { self.egl.make_current(rend.egl_surface()) }
-                            .map_err(|e| e.to_string())?;
+                    if let Some(ref mut rend) = out.renderer {
+                        let egl_surface = rend.egl_surface();
+                        // SAFETY: `egl_surface` is a valid live EGLSurface owned by `out`.
+                        if let Err(err) = unsafe { self.egl.make_current(egl_surface) } {
+                            rend.rollback_snapshot_on_error();
+                            return Err(err.to_string());
+                        }
                         // SAFETY: EGL context is current and `wl_display_ptr` lives for daemon lifetime.
-                        unsafe {
+                        if let Err(err) = unsafe {
                             mpv.init_opengl_render_context(
                                 self.egl.wl_display_ptr(),
                                 self.egl.gles_dl_handle(),
                             )
-                            .map_err(|e| e.to_string())?;
+                        } {
+                            rend.rollback_snapshot_on_error();
+                            return Err(err.to_string());
                         }
                     }
                     out.mpv = Some(mpv);
@@ -271,7 +296,12 @@ impl DaemonApp {
                     out.effective_fit_mode = mpv
                         .apply_display_options(&out.display, Some((pw, ph)))
                         .unwrap_or(WallpaperFitMode::Contain);
-                    mpv.load_file(&load.path).map_err(|e| e.to_string())?;
+                    if let Err(err) = mpv.load_file(&load.path) {
+                        if let Some(ref mut rend) = out.renderer {
+                            rend.rollback_snapshot_on_error();
+                        }
+                        return Err(err.to_string());
+                    }
                 }
 
                 out.media_dims = None;

@@ -1,8 +1,9 @@
 //! Shared Pin-to-Screen user actions (copy PNG, save PNG, async off-thread OCR & QR scan)
 //! and hover-HUD button helper.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::Duration;
 
 use gtk4::prelude::*;
 use niridesk_design::{UiLocale, tr};
@@ -14,7 +15,77 @@ use crate::output::{
 };
 use crate::qr_scan::{format_qr_error_toast, format_qr_result_toast, scan_png_bytes_for_qr};
 
-use super::state::{PinSessionCounters, ScanInFlightGuard};
+use super::state::{MAX_PIN_BADGE_CHARS, PinSessionCounters, ScanInFlightGuard, sanitize_pin_text};
+
+pub(super) struct BadgeHandlers {
+    pub(super) show: Rc<dyn Fn(&str)>,
+    pub(super) show_sticky: Rc<dyn Fn(&str)>,
+    pub(super) cancel: Rc<dyn Fn()>,
+}
+
+fn cancel_badge_timer(timer: &RefCell<Option<glib::SourceId>>) {
+    let prev = timer.borrow_mut().take();
+    if let Some(src) = prev {
+        src.remove();
+    }
+}
+
+/// Build weak-ref-backed transient/sticky status badge handlers with leak-free `SourceId` cleanup.
+pub(super) fn build_badge_handlers(badge_label: &gtk4::Label) -> BadgeHandlers {
+    let seq = Rc::new(Cell::new(0_u64));
+    let timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+    let show_sticky: Rc<dyn Fn(&str)> = {
+        let lbl = badge_label.downgrade();
+        let seq = Rc::clone(&seq);
+        let timer = Rc::clone(&timer);
+        Rc::new(move |msg: &str| {
+            cancel_badge_timer(&timer);
+            seq.set(seq.get().wrapping_add(1));
+            if let Some(lbl) = lbl.upgrade() {
+                lbl.set_text(&sanitize_pin_text(msg, MAX_PIN_BADGE_CHARS));
+                lbl.set_visible(true);
+            }
+        })
+    };
+    let show: Rc<dyn Fn(&str)> = {
+        let lbl = badge_label.downgrade();
+        let seq = Rc::clone(&seq);
+        let timer = Rc::clone(&timer);
+        Rc::new(move |msg: &str| {
+            cancel_badge_timer(&timer);
+            let ticket = seq.get().wrapping_add(1);
+            seq.set(ticket);
+            if let Some(lbl) = lbl.upgrade() {
+                lbl.set_text(&sanitize_pin_text(msg, MAX_PIN_BADGE_CHARS));
+                lbl.set_visible(true);
+            }
+            let lbl_hide = lbl.clone();
+            let seq_hide = Rc::clone(&seq);
+            let timer_hide = Rc::clone(&timer);
+            let src = glib::timeout_add_local_once(Duration::from_millis(1600), move || {
+                *timer_hide.borrow_mut() = None;
+                if seq_hide.get() == ticket
+                    && let Some(lbl_hide) = lbl_hide.upgrade()
+                {
+                    lbl_hide.set_visible(false);
+                }
+            });
+            let old = timer.borrow_mut().replace(src);
+            if let Some(old) = old {
+                old.remove();
+            }
+        })
+    };
+    let cancel: Rc<dyn Fn()> = Rc::new(move || {
+        seq.set(seq.get().wrapping_add(1));
+        cancel_badge_timer(&timer);
+    });
+    BadgeHandlers {
+        show,
+        show_sticky,
+        cancel,
+    }
+}
 
 pub(super) struct PinActions {
     pub(super) do_copy: Rc<dyn Fn()>,

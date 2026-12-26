@@ -244,7 +244,9 @@ impl LockerState {
         out.media_hit_targets = targets;
 
         if let Some(vp) = &out.viewport {
-            vp.set_destination(out.logical_width as i32, out.logical_height as i32);
+            let dst_w = out.logical_width.clamp(1, i32::MAX as u32) as i32;
+            let dst_h = out.logical_height.clamp(1, i32::MAX as u32) as i32;
+            vp.set_destination(dst_w, dst_h);
             out.wl_surface.set_buffer_scale(1);
         } else {
             out.wl_surface.set_buffer_scale(out.buffer_scale_int.clamp(1, 4));

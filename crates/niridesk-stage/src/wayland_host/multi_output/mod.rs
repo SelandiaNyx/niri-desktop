@@ -44,6 +44,7 @@ use slots::{
 
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(super) use geometry::{initial_secondary_rail_phys_size, should_render_secondary_surface};
+pub(in crate::wayland_host) use geometry::{clamp_scale_120, safe_phys_size, safe_u32_size};
 
 /// Manages secondary per-output `Layer::Background` and `Layer::Top` surfaces beyond primary.
 #[derive(Default)]

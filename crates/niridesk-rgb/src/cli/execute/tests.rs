@@ -315,3 +315,30 @@ fn mouse_dry_run_commands_emit_expected_actions() {
     .unwrap();
     assert!(rgb_human.contains("[DRY-RUN] ENE MS-ARGB"));
 }
+
+#[test]
+fn human_formatters_strip_canonical_bidi_ansi_and_control_chars() {
+    let bidi_all = "\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}";
+    let dirty = format!("ENE\x1b[31m{bidi_all}\nARGB\x00");
+
+    let mut dev = sample_hidraw_info("/dev/hidraw5", AccessStatus::ReadWrite, true, true);
+    dev.hid_name = Some(dirty.clone());
+    dev.notes = Some(dirty.clone());
+    let probe_text = format_probe_human(&[dev]);
+    assert!(probe_text.contains("name=\"ENE ARGB\""));
+    assert!(probe_text.contains("note: ENE ARGB"));
+    assert!(!probe_text.contains('\u{202E}') && !probe_text.contains('\x1b'));
+
+    let report = SelfTestReport {
+        passed: false,
+        total: 1,
+        checks: vec![SelfTestCheck {
+            name: dirty.clone(),
+            passed: false,
+            detail: dirty,
+        }],
+    };
+    let st_text = format_self_test_human(&report);
+    assert!(st_text.contains("[FAIL] ENE ARGB: ENE ARGB"));
+    assert!(!st_text.contains('\u{202E}') && !st_text.contains('\x1b'));
+}

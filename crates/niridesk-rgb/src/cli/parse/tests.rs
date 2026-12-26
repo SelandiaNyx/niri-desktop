@@ -155,3 +155,27 @@ fn mouse_subcommands_parse_and_validate_bounds() {
         "CLI usage error: missing low-power percentage (expected 5..25)"
     );
 }
+
+#[test]
+fn rejects_signed_oversized_hex_numeric_and_bidi_spoofing() {
+    let bidi_all = "\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}";
+
+    assert!(parse_cli(&args(&["rgb", "set", "+1+2+3"])).is_err());
+    assert!(parse_cli(&args(&["rgb", "set", &format!("#{}", "f".repeat(128))])).is_err());
+    assert!(parse_cli(&args(&["rgb", "set", "--brightness", "+50", "#39c5bb"])).is_err());
+    assert!(parse_cli(&args(&["mouse", "dpi", "+800"])).is_err());
+    assert!(parse_cli(&args(&["mouse", "dpi", "800", "1600", "3200"])).is_err());
+    assert!(parse_cli(&args(&[
+        "mouse", "stages", "1", "400", "800", "1200", "1600", "3200", "6400",
+    ]))
+    .is_err());
+
+    let bad_hex = parse_cli(&args(&["rgb", "set", &format!("#bad{bidi_all}\x1b[31m")])).unwrap_err();
+    let bad_hex_msg = bad_hex.to_string();
+    assert!(!bad_hex_msg.contains('\u{202E}') && !bad_hex_msg.contains('\x1b'));
+
+    let bad_sub = parse_cli(&args(&[&format!("bad{bidi_all}\n{}" , "x".repeat(120))])).unwrap_err();
+    let bad_sub_msg = bad_sub.to_string();
+    assert!(!bad_sub_msg.contains('\u{202E}') && !bad_sub_msg.contains('\n'));
+    assert!(bad_sub_msg.len() < 160);
+}

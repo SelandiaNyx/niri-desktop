@@ -64,11 +64,10 @@ pub fn register_gl_reclaim_surface(window: &impl IsA<gtk4::Window>) {
 
 /// Cancel any pending delayed GL DMA-BUF reclamation timer so active storms stay stall-free.
 pub fn cancel_pending_gl_dmabuf_reclaim() {
-    GL_RECLAIM_TIMER.with(|slot| {
-        if let Some(src) = slot.borrow_mut().take() {
-            src.remove();
-        }
-    });
+    let pending = GL_RECLAIM_TIMER.with(|slot| slot.borrow_mut().take());
+    if let Some(src) = pending {
+        src.remove();
+    }
 }
 
 fn cycle_transient_gl_context() {

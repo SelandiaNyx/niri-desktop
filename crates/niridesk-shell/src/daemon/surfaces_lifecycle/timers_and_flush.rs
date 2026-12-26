@@ -101,7 +101,9 @@ impl ShellCoordinator {
     pub(in crate::daemon) fn sync_deck_telemetry_timer(rc_self: &Rc<RefCell<Self>>, active: bool) {
         let mut this = rc_self.borrow_mut();
         if !active || this.model.ephemeral {
-            if let Some(src) = this.deck_telemetry_timer.take() {
+            let old_src = this.deck_telemetry_timer.take();
+            drop(this);
+            if let Some(src) = old_src {
                 src.remove();
             }
             return;
@@ -137,7 +139,9 @@ impl ShellCoordinator {
     ) {
         let mut this = rc_self.borrow_mut();
         if !active || this.model.ephemeral {
-            if let Some(src) = this.island_rail_progress_timer.take() {
+            let old_src = this.island_rail_progress_timer.take();
+            drop(this);
+            if let Some(src) = old_src {
                 src.remove();
             }
             return;

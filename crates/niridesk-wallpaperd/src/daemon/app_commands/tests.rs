@@ -41,6 +41,12 @@ fn media_path_and_hwdec_validators_reject_nul_controls_and_injection() {
     assert!(validate_wallpaper_media_path("   ").is_err());
     assert!(validate_wallpaper_media_path("/tmp/a\0b.png").is_err());
     assert!(validate_wallpaper_media_path("/tmp/a\nb.png").is_err());
+    for ch in [
+        '\u{061C}', '\u{200B}', '\u{200F}', '\u{202A}', '\u{202E}', '\u{2060}', '\u{2066}',
+        '\u{2069}', '\u{FEFF}',
+    ] {
+        assert!(validate_wallpaper_media_path(&format!("/tmp/a{ch}b.png")).is_err());
+    }
     assert!(
         validate_wallpaper_media_path(&format!("/{}", "a".repeat(MAX_MEDIA_PATH_BYTES))).is_err()
     );

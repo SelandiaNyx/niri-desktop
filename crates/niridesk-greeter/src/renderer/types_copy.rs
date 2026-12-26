@@ -47,7 +47,13 @@ pub struct HitRect {
 
 impl HitRect {
     pub fn contains(self, px: f64, py: f64) -> bool {
-        self.w > 0.0
+        self.x.is_finite()
+            && self.y.is_finite()
+            && self.w.is_finite()
+            && self.h.is_finite()
+            && px.is_finite()
+            && py.is_finite()
+            && self.w > 0.0
             && self.h > 0.0
             && px >= self.x
             && px <= self.x + self.w
@@ -237,14 +243,20 @@ pub(super) fn capsule_error_label(locale: UiLocale) -> &'static str {
     tr(locale, "密码错误，请重新输入", "Incorrect password, try again")
 }
 
+/// Maximum characters rendered for an untrusted PAM error detail banner.
+const MAX_ERROR_DETAIL_CHARS: usize = 200;
+
 pub(super) fn error_feedback_message(locale: UiLocale, failed_attempts: u32, detail: Option<&str>) -> String {
-    if let Some(raw) = detail.map(str::trim).filter(|s| !s.is_empty()) {
-        let lower = raw.to_ascii_lowercase();
-        let is_generic = lower == "authentication failure"
-            || lower == "authentication error"
-            || lower == "auth_error";
-        if !is_generic {
-            return raw.to_string();
+    if let Some(raw) = detail {
+        let clean = super::chrome_widgets::sanitize_display_text(raw, MAX_ERROR_DETAIL_CHARS);
+        if !clean.is_empty() {
+            let lower = clean.to_ascii_lowercase();
+            let is_generic = lower == "authentication failure"
+                || lower == "authentication error"
+                || lower == "auth_error";
+            if !is_generic {
+                return clean;
+            }
         }
     }
     let attempts = failed_attempts.max(1);

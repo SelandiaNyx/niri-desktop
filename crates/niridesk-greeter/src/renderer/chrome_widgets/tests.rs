@@ -32,20 +32,26 @@ fn sanitize_display_text_collapses_whitespace_before_controls_strips_bidi_and_tr
     // Non-whitespace controls between spaces never leave double spaces.
     assert_eq!(sanitize_display_text("foo  \x07  bar", 64), "foo bar");
 
-    // All Bidi override/isolate/mark codepoints are stripped.
-    let bidi = "\u{061C}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2066}\u{2067}\u{2068}\u{2069}Niri";
+    // All 17 canonical Bidi/invisible format codepoints are stripped.
+    let bidi = "\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}Niri";
     assert_eq!(sanitize_display_text(bidi, 32), "Niri");
 
-    // Trailing whitespace immediately before the ellipsis is trimmed.
+    // Trailing whitespace immediately before the ellipsis is trimmed, and trailing whitespace
+    // after exactly `max_chars` printable chars does NOT trigger spurious truncation.
     assert_eq!(sanitize_display_text("hello world", 7), "hello…");
     assert_eq!(sanitize_display_text("hello\t  world", 7), "hello…");
+    assert_eq!(sanitize_display_text("hello world", 6), "hello…");
+    assert_eq!(sanitize_display_text("hello   ", 5), "hello");
     assert_eq!(sanitize_display_text("hello", 1), "…");
     assert_eq!(sanitize_display_text("hello", 0), "");
 
     // Preserving-spacing sanitizer keeps intentional multi-space separators in static UI copy
-    // while removing Bidi/control bytes and normalizing line breaks/tabs to spaces.
-    let static_copy = "⇪  大写\u{202E}\x07\n锁定   ·   Esc";
+    // while removing Bidi/control bytes, normalizing line breaks/tabs, and bounding length.
+    let static_copy = "⇪  大写\u{202E}\u{200B}\u{FEFF}\x07\n锁定   ·   Esc";
     assert_eq!(sanitize_preserving_spacing(static_copy), "⇪  大写 锁定   ·   Esc");
+    let huge = "x".repeat(2048);
+    assert_eq!(sanitize_preserving_spacing(&huge).chars().count(), 512);
+    assert_eq!(sanitize_display_text(&huge, 16).chars().count(), 16);
 }
 
 #[test]

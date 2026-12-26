@@ -5,12 +5,18 @@
 //!   `execute_color_pick`, `format_picked_color_osd_label`, and `dispatch_picked_color_to_shell`.
 //! - **Does NOT own**: CLI routing (`dispatch.rs`) or launcher resolution (`launcher.rs`).
 //! - **Safety invariants**: Rejects non-finite RGB channels, skips symlinks when reading
-//!   `omni_frontend_state.json`, reads `niri msg --json pick-color` through concurrent `64 KiB`
-//!   draining pipes with a generous 180s interactive timeout (kill+reap on expiry), and bounds
-//!   `wl-copy` subprocess writes to 2s with `kill_on_drop(true)`.
+//!   `omni_frontend_state.json`, resolves `niri` and `wl-copy` strictly from absolute `PATH`
+//!   segments (clearing child env to a minimal validated allowlist), reads `niri msg --json
+//!   pick-color` through concurrent `64 KiB` draining pipes with a generous 180s interactive
+//!   timeout (kill+reap on expiry), and bounds `wl-copy` writes/wait to 2s with `kill_on_drop(true)`
+//!   plus kill+reap on timeout or wait error.
 
 use std::env;
-use std::path::{Path, PathBuf};
+use std::ffi::OsStr;
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -19,13 +25,79 @@ use niridesk_ipc::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-use super::launcher::find_executable_in_path;
 use super::{CtlError, PickedColor, resolve_active_cli_locale};
 use crate::cli::{ColorFormat, OutputFormat};
 
 const MAX_PICK_COLOR_STREAM_BYTES: usize = 64 * 1024;
 const PICK_COLOR_TIMEOUT: Duration = Duration::from_secs(180);
 const PICK_COLOR_REAP_GRACE: Duration = Duration::from_millis(200);
+const WL_COPY_TIMEOUT: Duration = Duration::from_secs(2);
+const SANITIZED_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin:/bin";
+
+fn is_safe_abs_path(val: &OsStr) -> bool {
+    let bytes = val.as_bytes();
+    bytes.starts_with(b"/")
+        && !bytes.iter().any(|&b| b < 0x20 || b == 0x7f)
+        && !Path::new(val)
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+}
+
+fn is_safe_wayland_display(val: &OsStr) -> bool {
+    let bytes = val.as_bytes();
+    if bytes.is_empty() || bytes.iter().any(|&b| b < 0x20 || b == 0x7f) {
+        return false;
+    }
+    if bytes.starts_with(b"/") {
+        return is_safe_abs_path(val);
+    }
+    bytes != b"." && bytes != b".." && !bytes.contains(&b'/')
+}
+
+fn resolve_strict_bin_in_path(bin: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
+    if bin.is_empty()
+        || bin == "."
+        || bin == ".."
+        || bin.starts_with('-')
+        || bin.contains(['/', '\0'])
+    {
+        return None;
+    }
+    let path_var = path_var?;
+    env::split_paths(path_var).find_map(|dir| {
+        if dir.as_os_str().is_empty()
+            || !dir.is_absolute()
+            || dir.as_os_str().as_bytes().contains(&0)
+            || dir
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+        {
+            return None;
+        }
+        let candidate = dir.join(bin);
+        fs::metadata(&candidate)
+            .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+            .then_some(candidate)
+    })
+}
+
+fn apply_ipc_env(cmd: &mut tokio::process::Command, include_niri_socket: bool) {
+    cmd.env_clear()
+        .env("PATH", SANITIZED_PATH)
+        .env("LC_ALL", "C")
+        .env("NO_COLOR", "1");
+    if let Some(dir) = env::var_os("XDG_RUNTIME_DIR").filter(|v| is_safe_abs_path(v)) {
+        cmd.env("XDG_RUNTIME_DIR", dir);
+    }
+    if let Some(disp) = env::var_os("WAYLAND_DISPLAY").filter(|v| is_safe_wayland_display(v)) {
+        cmd.env("WAYLAND_DISPLAY", disp);
+    }
+    if include_niri_socket
+        && let Some(sock) = env::var_os("NIRI_SOCKET").filter(|v| is_safe_abs_path(v))
+    {
+        cmd.env("NIRI_SOCKET", sock);
+    }
+}
 
 /// Read up to `cap` bytes from an async pipe while draining any surplus bytes into a small
 /// stack scratch buffer until EOF so `niri` never hits premature `SIGPIPE` and memory stays capped.
@@ -193,8 +265,15 @@ pub(super) async fn execute_color_pick(
     explicit_fmt: Option<ColorFormat>,
     output_format: OutputFormat,
 ) -> Result<(), CtlError> {
-    let mut child = tokio::process::Command::new("niri")
-        .args(["msg", "--json", "pick-color"])
+    let Some(niri_bin) = resolve_strict_bin_in_path("niri", env::var_os("PATH").as_deref()) else {
+        return Err(CtlError::ColorPick(
+            "'niri' executable not found in absolute PATH".to_string(),
+        ));
+    };
+    let mut cmd = tokio::process::Command::new(niri_bin);
+    cmd.args(["msg", "--json", "pick-color"]);
+    apply_ipc_env(&mut cmd, true);
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -263,25 +342,33 @@ pub(super) async fn execute_color_pick(
     dispatch_picked_color_to_shell(sock, color, &formatted).await;
 
     // Best-effort `wl-copy` sync offloaded to async process with timeout so Tokio reactor stays unblocked.
-    if let Some(wl_copy) = find_executable_in_path("wl-copy", None)
-        && let Ok(mut child) = tokio::process::Command::new(wl_copy)
-            .args(["--type", "text/plain;charset=utf-8"])
+    if let Some(wl_copy) = resolve_strict_bin_in_path("wl-copy", env::var_os("PATH").as_deref()) {
+        let mut cmd = tokio::process::Command::new(wl_copy);
+        cmd.args(["--type", "text/plain;charset=utf-8"]);
+        apply_ipc_env(&mut cmd, false);
+        if let Ok(mut child) = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
-    {
-        use tokio::io::AsyncWriteExt;
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = tokio::time::timeout(
-                Duration::from_secs(2),
-                stdin.write_all(formatted.as_bytes()),
-            )
-            .await;
-            let _ = stdin.shutdown().await;
+        {
+            use tokio::io::AsyncWriteExt;
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = tokio::time::timeout(WL_COPY_TIMEOUT, async {
+                    let _ = stdin.write_all(formatted.as_bytes()).await;
+                    let _ = stdin.shutdown().await;
+                })
+                .await;
+            }
+            if !matches!(
+                tokio::time::timeout(WL_COPY_TIMEOUT, child.wait()).await,
+                Ok(Ok(_))
+            ) {
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(PICK_COLOR_REAP_GRACE, child.wait()).await;
+            }
         }
-        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
     }
 
     if output_format == OutputFormat::Json {

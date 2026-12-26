@@ -225,7 +225,7 @@ unsafe fn compile_shader(stage_type: gles::GLenum, stage: &'static str, src: &st
         if ok == 0 {
             let mut log_len = 0_i32;
             gles::glGetShaderiv(shader, gles::GL_INFO_LOG_LENGTH, &mut log_len);
-            let mut buf = vec![0_u8; log_len.max(1) as usize];
+            let mut buf = vec![0_u8; log_len.clamp(1, 65_536) as usize];
             let mut written = 0_i32;
             gles::glGetShaderInfoLog(
                 shader,
@@ -279,7 +279,7 @@ unsafe fn link_program(vs_src: &str, fs_src: &str) -> Result<GLuint, RenderError
         if ok == 0 {
             let mut log_len = 0_i32;
             gles::glGetProgramiv(prog, gles::GL_INFO_LOG_LENGTH, &mut log_len);
-            let mut buf = vec![0_u8; log_len.max(1) as usize];
+            let mut buf = vec![0_u8; log_len.clamp(1, 65_536) as usize];
             let mut written = 0_i32;
             gles::glGetProgramInfoLog(
                 prog,

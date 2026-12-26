@@ -98,4 +98,15 @@ fn sanitize_output_label_normalizes_whitespace_before_stripping_bidi() {
     );
     assert_eq!(sanitize_output_label("HDMI-A-1 Primary Display", 10), "HDMI-A-1…");
     assert_eq!(sanitize_output_label("DP-2", 0), "");
+    assert_eq!(sanitize_output_label("1234567890   ", 10), "1234567890");
+    assert_eq!(sanitize_output_label("A\u{0085}B", 10), "A B");
+    assert_eq!(sanitize_output_label("ab", 1), "…");
+    assert_eq!(
+        sanitize_output_label(
+            "\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}OK",
+            10,
+        ),
+        "OK"
+    );
+    assert_eq!(sanitize_output_label(&"X".repeat(10_000), 6).chars().count(), 6);
 }

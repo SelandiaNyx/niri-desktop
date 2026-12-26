@@ -33,6 +33,7 @@ use crate::razer::{
 use crate::theme_sync::resolve_theme_colors;
 
 use super::parse::parse_cli;
+use super::sanitize::{MAX_DISPLAY_TEXT_CHARS, sanitize_cli_text};
 use super::types::{SelfTestCheck, SelfTestReport};
 
 /// Run the full pure-Rust headless self-test suite (strictly zero live hardware writes).
@@ -328,7 +329,13 @@ pub fn run_self_test() -> SelfTestReport {
                 ),
             )
         }
-        Err(err) => (false, format!("probe failed: {err}")),
+        Err(err) => (
+            false,
+            format!(
+                "probe failed: {}",
+                sanitize_cli_text(&err.to_string(), MAX_DISPLAY_TEXT_CHARS)
+            ),
+        ),
     };
     checks.push(SelfTestCheck {
         name: "readonly_sysfs_probe".into(),

@@ -272,7 +272,8 @@ pub fn run_wayland_session_locker_with_locale(
         }
 
         if (pfds[1].revents & libc::POLLIN) != 0 {
-            // SAFETY: Drain wakeup pipe bytes.
+            // SAFETY: `pam_wakeup_read` is a valid non-blocking owned pipe fd, and `drain_buf`
+            // is a valid writable stack slice of `drain_buf.len()` bytes.
             unsafe {
                 while libc::read(
                     pam_wakeup_read.as_raw_fd(),

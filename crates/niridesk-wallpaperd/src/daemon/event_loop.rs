@@ -137,7 +137,12 @@ pub fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
     let mut app = DaemonApp::new(config, egl, wakeup_write_raw, event_tx);
 
     // Initial roundtrip discovers compositor, layer-shell, viewporter, fractional-scale, and outputs.
-    event_queue.roundtrip(&mut app)?;
+    if let Err(err) = event_queue.roundtrip(&mut app) {
+        app.teardown_all();
+        let _ = shutdown_tx.send(true);
+        let _ = ipc_thread.join();
+        return Err(err.into());
+    }
     if app.compositor.is_none() {
         app.teardown_all();
         let _ = shutdown_tx.send(true);
@@ -154,7 +159,12 @@ pub fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
     // bind all startup `wl_output`s into layer surfaces before the second roundtrip.
     app.flush_pending_outputs(&qh);
     // Second roundtrip receives initial wl_output names & zwlr_layer_surface_v1 configures.
-    event_queue.roundtrip(&mut app)?;
+    if let Err(err) = event_queue.roundtrip(&mut app) {
+        app.teardown_all();
+        let _ = shutdown_tx.send(true);
+        let _ = ipc_thread.join();
+        return Err(err.into());
+    }
 
     let wl_fd = conn.as_fd().as_raw_fd();
     let wake_fd = wakeup_read.as_raw_fd();

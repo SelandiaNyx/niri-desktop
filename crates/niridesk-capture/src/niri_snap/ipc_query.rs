@@ -11,10 +11,15 @@
 //! - Diagnostic error strings are stripped of ANSI CSI, invisible/Bidi format chars, and control
 //!   characters.
 
+use std::env;
+use std::ffi::OsStr;
+use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -25,6 +30,82 @@ pub(super) const NIRI_IPC_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) const MAX_NIRI_JSON_BYTES: usize = 4 * 1024 * 1024;
 const CLI_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_IPC_ERROR_CHARS: usize = 256;
+const SANITIZED_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin:/bin";
+
+fn is_safe_env_value(val: &OsStr) -> bool {
+    let bytes = val.as_bytes();
+    !bytes.is_empty() && !bytes.iter().any(u8::is_ascii_control)
+}
+
+fn is_safe_abs_env_path(val: &OsStr) -> bool {
+    if !is_safe_env_value(val) {
+        return false;
+    }
+    let p = Path::new(val);
+    p.is_absolute() && !p.components().any(|c| matches!(c, Component::ParentDir))
+}
+
+fn is_safe_wayland_display(val: &OsStr) -> bool {
+    if !is_safe_env_value(val) {
+        return false;
+    }
+    let bytes = val.as_bytes();
+    if bytes.starts_with(b"/") {
+        !Path::new(val)
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    } else {
+        bytes != b"." && bytes != b".." && !bytes.contains(&b'/')
+    }
+}
+
+/// Strictly resolve a bare executable name in absolute, traversal-free, control-free `$PATH`
+/// segments so subprocess launches never consult CWD or parent `PATH` after `env_clear()`.
+fn resolve_bin_in_abs_path(bin: &str) -> Option<PathBuf> {
+    if bin.is_empty()
+        || bin == "."
+        || bin == ".."
+        || bin.starts_with('-')
+        || bin.contains(['/', '\0'])
+    {
+        return None;
+    }
+    let path_var = env::var_os("PATH")?;
+    env::split_paths(&path_var).find_map(|dir| {
+        let bytes = dir.as_os_str().as_bytes();
+        if bytes.is_empty()
+            || bytes.iter().any(u8::is_ascii_control)
+            || !dir.is_absolute()
+            || dir.components().any(|c| matches!(c, Component::ParentDir))
+        {
+            return None;
+        }
+        let cand = dir.join(bin);
+        fs::metadata(&cand)
+            .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+            .then_some(cand)
+    })
+}
+
+#[cfg(test)]
+fn resolve_niri_program(program: &str, safe_prog: &str) -> Result<PathBuf, String> {
+    if program.is_empty() || program.starts_with('-') || program.contains('\0') {
+        return Err(format!("rejected unsafe command name: {safe_prog}"));
+    }
+    #[cfg(test)]
+    if program.starts_with('/') {
+        let p = Path::new(program);
+        return if p.components().any(|c| matches!(c, Component::ParentDir)) {
+            Err(format!("rejected unsafe command name: {safe_prog}"))
+        } else {
+            Ok(p.to_path_buf())
+        };
+    }
+    if program.contains('/') {
+        return Err(format!("rejected unsafe command name: {safe_prog}"));
+    }
+    resolve_bin_in_abs_path(program).ok_or_else(|| format!("{safe_prog} not found in safe PATH"))
+}
 
 /// Returns `true` for invisible Unicode format/Bidi scalars that can spoof terminal or UI text.
 const fn is_bidi_format_char(c: char) -> bool {
@@ -152,9 +233,9 @@ pub(super) fn query_niri_socket_variant(socket_path: &Path, variant: &str) -> Op
 /// Fetch live `(outputs, workspaces, windows)` JSON payloads preferring direct `$NIRI_SOCKET`
 /// IPC (zero process forks) and falling back per-variant to bounded `niri msg -j`.
 pub(super) fn fetch_live_niri_jsons() -> (Option<String>, Option<String>, Option<String>) {
-    let sock_path = std::env::var_os("NIRI_SOCKET")
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from);
+    let sock_path = env::var_os("NIRI_SOCKET")
+        .filter(|v| is_safe_abs_env_path(v))
+        .map(PathBuf::from);
 
     let fetch = |variant: &str, cli_subcmd: &str| -> Option<String> {
         if let Some(ref sock) = sock_path
@@ -216,9 +297,11 @@ impl Drop for ChildReapGuard {
 }
 
 fn run_niri_msg_json(subcmd: &str) -> Option<String> {
-    run_niri_cli_bounded("niri", subcmd, CLI_TIMEOUT, MAX_NIRI_JSON_BYTES).ok()
+    let niri_bin = resolve_bin_in_abs_path("niri")?;
+    run_niri_cli_path_bounded(&niri_bin, "niri", subcmd, CLI_TIMEOUT, MAX_NIRI_JSON_BYTES).ok()
 }
 
+#[cfg(test)]
 pub(super) fn run_niri_cli_bounded(
     program: &str,
     subcmd: &str,
@@ -226,7 +309,30 @@ pub(super) fn run_niri_cli_bounded(
     max_bytes: usize,
 ) -> Result<String, String> {
     let safe_prog = sanitize_ipc_text(program, 64);
-    if program.is_empty() || program.starts_with('-') {
+    if program.is_empty() || program.starts_with('-') || program.contains('\0') {
+        return Err(format!("rejected unsafe command name: {safe_prog}"));
+    }
+    if !is_safe_niri_subcmd(subcmd) {
+        return Err(format!(
+            "rejected unsafe subcommand: {}",
+            sanitize_ipc_text(subcmd, 64)
+        ));
+    }
+    let exe = resolve_niri_program(program, &safe_prog)?;
+    run_niri_cli_path_bounded(&exe, &safe_prog, subcmd, timeout, max_bytes)
+}
+
+fn run_niri_cli_path_bounded(
+    exe: &Path,
+    safe_prog: &str,
+    subcmd: &str,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<String, String> {
+    if !exe.is_absolute()
+        || exe.as_os_str().as_bytes().contains(&0)
+        || exe.components().any(|c| matches!(c, Component::ParentDir))
+    {
         return Err(format!("rejected unsafe command name: {safe_prog}"));
     }
     if !is_safe_niri_subcmd(subcmd) {
@@ -236,19 +342,36 @@ pub(super) fn run_niri_cli_bounded(
         ));
     }
 
-    let child = Command::new(program)
-        .args(["msg", "-j", subcmd])
+    let mut cmd = Command::new(exe);
+    cmd.args(["msg", "-j", subcmd])
+        .env_clear()
+        .env("PATH", SANITIZED_PATH)
+        .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .map_err(|err| {
-            sanitize_ipc_text(
-                &format!("failed to spawn {safe_prog}: {err}"),
-                MAX_IPC_ERROR_CHARS,
-            )
-        })?;
+        .process_group(0);
+    if let Some(sock) = env::var_os("NIRI_SOCKET")
+        && is_safe_abs_env_path(&sock)
+    {
+        cmd.env("NIRI_SOCKET", sock);
+    }
+    if let Some(rt) = env::var_os("XDG_RUNTIME_DIR")
+        && is_safe_abs_env_path(&rt)
+    {
+        cmd.env("XDG_RUNTIME_DIR", rt);
+    }
+    if let Some(wd) = env::var_os("WAYLAND_DISPLAY")
+        && is_safe_wayland_display(&wd)
+    {
+        cmd.env("WAYLAND_DISPLAY", wd);
+    }
+    let child = cmd.spawn().map_err(|err| {
+        sanitize_ipc_text(
+            &format!("failed to spawn {safe_prog}: {err}"),
+            MAX_IPC_ERROR_CHARS,
+        )
+    })?;
     let mut guard = ChildReapGuard::new(child);
     let stdout = guard
         .as_mut()

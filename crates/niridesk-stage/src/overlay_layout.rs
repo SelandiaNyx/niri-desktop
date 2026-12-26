@@ -39,6 +39,9 @@ pub struct TooltipPlacement {
 }
 
 fn estimate_text_px(text: &str, char_px: f32) -> f32 {
+    if !char_px.is_finite() || char_px <= 0.0 {
+        return 0.0;
+    }
     let mut w = 0.0_f32;
     for ch in text.chars() {
         if ch.is_ascii() {
@@ -47,7 +50,14 @@ fn estimate_text_px(text: &str, char_px: f32) -> f32 {
             w += char_px * 1.06;
         }
     }
-    w
+    if w.is_finite() { w } else { 0.0 }
+}
+
+fn ceil_px_i32(px: f32, min: i32, max: i32) -> i32 {
+    if !px.is_finite() {
+        return min;
+    }
+    px.ceil().clamp(min as f32, max as f32) as i32
 }
 
 fn color_u8(r: u8, g: u8, b: u8, a: u8) -> [u8; 4] {
@@ -55,11 +65,12 @@ fn color_u8(r: u8, g: u8, b: u8, a: u8) -> [u8; 4] {
 }
 
 fn color_f32(r: u8, g: u8, b: u8, a: f32) -> [f32; 4] {
+    let alpha = if a.is_finite() { a.clamp(0.0, 1.0) } else { 0.0 };
     [
         f32::from(r) / 255.0,
         f32::from(g) / 255.0,
         f32::from(b) / 255.0,
-        a,
+        alpha,
     ]
 }
 
@@ -72,10 +83,13 @@ pub fn build_osd_scene(state: &StageOsdState, theme: &ResolvedTheme) -> RailScen
     let val_w = if val_text.is_empty() {
         0
     } else {
-        (estimate_text_px(val_text, 12.5).ceil() as i32).clamp(36, 92)
+        ceil_px_i32(estimate_text_px(val_text, 12.5), 36, 92)
     };
-    let title_est = estimate_text_px(&clean.title, 11.5).ceil() as i32;
-    let pill_w = (44 + title_est.clamp(120, 224) + if val_w > 0 { val_w + 12 } else { 0 } + 16)
+    let title_est = ceil_px_i32(estimate_text_px(&clean.title, 11.5), 120, 224);
+    let pill_w = 44_i32
+        .saturating_add(title_est)
+        .saturating_add(if val_w > 0 { val_w.saturating_add(12) } else { 0 })
+        .saturating_add(16)
         .clamp(256, 360);
     let pill_h = 48;
     let surface_w = pill_w + pad * 2;
@@ -170,7 +184,10 @@ pub fn build_osd_scene(state: &StageOsdState, theme: &ResolvedTheme) -> RailScen
             color_rgba: text_primary,
             align: RailTextAlign::Left,
         });
-        let frac = clean.progress.unwrap_or(0.0).clamp(0.0, 1.0);
+        let frac = clean
+            .progress
+            .filter(|v| v.is_finite())
+            .map_or(0.0, |v| v.clamp(0.0, 1.0));
         meters.push(RailMeterBar {
             track_rect: IntRect::new(mid_x, pad + 31, mid_w, 6),
             fill_fraction: frac,
@@ -220,26 +237,39 @@ pub fn compute_stage_tooltip_placement(
     shadow_pad: i32,
 ) -> TooltipPlacement {
     let edge = StageEdge::from_slug(&state.edge).unwrap_or(StageEdge::Left);
-    let mon_w = state.monitor_w.max(640);
-    let mon_h = state.monitor_h.max(480);
+    let mon_w = state.monitor_w.clamp(640, 16_384);
+    let mon_h = state.monitor_h.clamp(480, 16_384);
+    let pad = shadow_pad.clamp(0, 128);
+    let pw = pill_w.clamp(1, 16_384);
+    let ph = pill_h.clamp(1, 16_384);
     let cross_margin = TOOLTIP_RAIL_GAP_PX;
-    let surface_w = pill_w + shadow_pad * 2;
-    let surface_h = pill_h + shadow_pad * 2;
+    let surface_w = pw.saturating_add(pad.saturating_mul(2));
+    let surface_h = ph.saturating_add(pad.saturating_mul(2));
 
     let major_margin = match edge {
         StageEdge::Top | StageEdge::Bottom => {
-            let max_left = (mon_w - pill_w - TOOLTIP_EDGE_CLAMP_PX).max(TOOLTIP_EDGE_CLAMP_PX);
-            (state.anchor_x - pill_w / 2).clamp(TOOLTIP_EDGE_CLAMP_PX, max_left)
+            let max_left = mon_w
+                .saturating_sub(pw)
+                .saturating_sub(TOOLTIP_EDGE_CLAMP_PX)
+                .max(TOOLTIP_EDGE_CLAMP_PX);
+            let ax = state.anchor_x.clamp(-256, mon_w.saturating_add(256));
+            ax.saturating_sub(pw / 2)
+                .clamp(TOOLTIP_EDGE_CLAMP_PX, max_left)
         }
         StageEdge::Left | StageEdge::Right => {
-            let max_top = (mon_h - pill_h - TOOLTIP_EDGE_CLAMP_PX).max(TOOLTIP_EDGE_CLAMP_PX);
-            (state.anchor_y - pill_h / 2).clamp(TOOLTIP_EDGE_CLAMP_PX, max_top)
+            let max_top = mon_h
+                .saturating_sub(ph)
+                .saturating_sub(TOOLTIP_EDGE_CLAMP_PX)
+                .max(TOOLTIP_EDGE_CLAMP_PX);
+            let ay = state.anchor_y.clamp(-256, mon_h.saturating_add(256));
+            ay.saturating_sub(ph / 2)
+                .clamp(TOOLTIP_EDGE_CLAMP_PX, max_top)
         }
     };
 
     // Compensate for transparent outer shadow pad so the visible glass pill aligns cleanly.
-    let cross_eff = (cross_margin - shadow_pad).max(-shadow_pad);
-    let major_eff = (major_margin - shadow_pad).max(-shadow_pad);
+    let cross_eff = cross_margin.saturating_sub(pad).max(-pad);
+    let major_eff = major_margin.saturating_sub(pad).max(-pad);
     let margins = match edge {
         StageEdge::Top => [cross_eff, 0, 0, major_eff],
         StageEdge::Bottom => [0, 0, cross_eff, major_eff],
@@ -263,21 +293,28 @@ pub fn build_tooltip_scene(
 ) -> (RailSceneLayout, TooltipPlacement) {
     let clean = state.sanitized();
     let pad = OVERLAY_SHADOW_PAD_PX;
-    let primary_w = estimate_text_px(&clean.primary, 11.5).ceil() as i32;
+    let primary_w = ceil_px_i32(estimate_text_px(&clean.primary, 11.5), 0, 1024);
     let tech_w = clean
         .tech_id
         .as_deref()
-        .map(|s| (estimate_text_px(s, 10.0).ceil() as i32 + 12).clamp(28, 168))
+        .map(|s| {
+            ceil_px_i32(estimate_text_px(s, 10.0), 0, 168)
+                .saturating_add(12)
+                .clamp(28, 168)
+        })
         .unwrap_or(0);
-    let row1_w = primary_w + if tech_w > 0 { 6 + tech_w } else { 0 };
+    let row1_w = primary_w.saturating_add(if tech_w > 0 { 6_i32.saturating_add(tech_w) } else { 0 });
     let sec_w = clean
         .secondary
         .as_deref()
-        .map(|s| estimate_text_px(s, 10.5).ceil() as i32)
+        .map(|s| ceil_px_i32(estimate_text_px(s, 10.5), 0, 1024))
         .unwrap_or(0);
 
-    let max_pill_w = (clean.monitor_w - 2 * TOOLTIP_EDGE_CLAMP_PX).clamp(84, 460);
-    let pill_w = (row1_w.max(sec_w) + 24).clamp(84, max_pill_w);
+    let max_pill_w = clean
+        .monitor_w
+        .saturating_sub(2 * TOOLTIP_EDGE_CLAMP_PX)
+        .clamp(84, 460);
+    let pill_w = row1_w.max(sec_w).saturating_add(24).clamp(84, max_pill_w);
     let has_sec = clean.secondary.is_some();
     let pill_h = if has_sec { 54 } else { 34 };
     let radius = f32::from(theme.geometry.island_radius_px).clamp(10.0, 18.0);
@@ -370,81 +407,5 @@ pub fn build_tooltip_scene(
 }
 
 #[cfg(test)]
-mod tests {
-    use niridesk_design::{ColorMode, EyeCareMode, all_presets};
-
-    use super::*;
-
-    #[test]
-    fn osd_scene_renders_cleanly_across_all_19_presets_and_tones() {
-        for preset in all_presets() {
-            for mode in [ColorMode::Dark, ColorMode::Light] {
-                let theme = preset.resolve(mode, EyeCareMode::Comfort, false);
-                for (tone, progress, swatch) in [
-                    (StageOsdTone::Normal, Some(0.65), None),
-                    (StageOsdTone::Warn, Some(1.25), None),
-                    (StageOsdTone::Muted, None, Some([57, 197, 187])),
-                ] {
-                    let scene = build_osd_scene(
-                        &StageOsdState {
-                            title: "音量调节".to_string(),
-                            value_label: Some("125%".to_string()),
-                            progress,
-                            swatch_rgb: swatch,
-                            tone,
-                            ..StageOsdState::default()
-                        },
-                        &theme,
-                    );
-                    assert_eq!(scene.geometry.exclusive_zone, 0);
-                    assert_eq!(scene.geometry.pills.len(), 1);
-                    assert!(!scene.geometry.build_squircle_blur_rects(4.0).is_empty());
-                    assert_eq!(scene.meters.len(), usize::from(progress.is_some()));
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn tooltip_scene_clamps_cleanly_across_all_four_edges() {
-        let theme = niridesk_design::default_preset().resolve(ColorMode::Dark, EyeCareMode::Comfort, false);
-        for (edge, ax, ay) in [
-            ("left", 24, -100),
-            ("left", 24, 5000),
-            ("right", 1900, 500),
-            ("top", -50, 24),
-            ("bottom", 5000, 1060),
-        ] {
-            let (scene, placement) = build_tooltip_scene(
-                &StageTooltipState {
-                    primary: "输入法 Fcitx5".to_string(),
-                    tech_id: Some("fcitx5".to_string()),
-                    secondary: Some("当前状态：拼音".to_string()),
-                    edge: edge.to_string(),
-                    anchor_x: ax,
-                    anchor_y: ay,
-                    monitor_w: 1920,
-                    monitor_h: 1080,
-                },
-                &theme,
-            );
-            assert_eq!(scene.geometry.exclusive_zone, 0);
-            assert_eq!(scene.geometry.pills.len(), 1);
-            assert!(scene.geometry.surface_width <= 460 + OVERLAY_SHADOW_PAD_PX * 2);
-            assert_eq!(scene.geometry.surface_height, 54 + OVERLAY_SHADOW_PAD_PX * 2);
-            assert_eq!(scene.texts.len(), 3);
-            assert!(placement.surface_w == scene.geometry.surface_width);
-            assert!(placement.surface_h == scene.geometry.surface_height);
-            match placement.edge {
-                StageEdge::Left | StageEdge::Right => {
-                    assert!(placement.margins[0] >= TOOLTIP_EDGE_CLAMP_PX - OVERLAY_SHADOW_PAD_PX);
-                    assert!(placement.margins[0] + scene.geometry.surface_height <= 1080 + OVERLAY_SHADOW_PAD_PX);
-                }
-                StageEdge::Top | StageEdge::Bottom => {
-                    assert!(placement.margins[3] >= TOOLTIP_EDGE_CLAMP_PX - OVERLAY_SHADOW_PAD_PX);
-                    assert!(placement.margins[3] + scene.geometry.surface_width <= 1920 + OVERLAY_SHADOW_PAD_PX);
-                }
-            }
-        }
-    }
-}
+#[path = "overlay_layout_tests.rs"]
+mod tests;

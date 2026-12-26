@@ -14,7 +14,9 @@ use niridesk_wayland::official::ext_session_lock_v1::ext_session_lock_manager_v1
 use niridesk_wayland::official::wp_viewporter::wp_viewporter::WpViewporter;
 use wayland_client::protocol::{wl_compositor, wl_output};
 
-use super::shm_surface::{PamResultMsg, select_free_slot_from_flags};
+use super::shm_surface::{
+    PamResultMsg, checked_shm_layout, compute_physical_dimensions, select_free_slot_from_flags,
+};
 use super::state::LockerState;
 use crate::media_status::{
     LockStatusSnapshot, MediaControlAction, MediaHitTargets,
@@ -353,5 +355,31 @@ use crate::xkb::XkbKeyboardState;
         assert_eq!(state.hit_test_pointer_media_button(), None);
 
         drop(state);
+    }
+
+    #[test]
+    fn checked_shm_layout_and_physical_dimensions_reject_invalid_and_saturate_overflow() {
+        assert!(checked_shm_layout(0, 1080).is_err());
+        assert!(checked_shm_layout(1920, 0).is_err());
+        assert!(checked_shm_layout(-4, 1080).is_err());
+        assert!(checked_shm_layout(1920, -4).is_err());
+        assert!(checked_shm_layout(i32::MAX, 1).is_err()); // stride overflow
+        assert!(checked_shm_layout(32_768, 32_768).is_err()); // 4 GiB > i32::MAX pool size
+        let ok = checked_shm_layout(1920, 1080);
+        assert!(ok.is_ok());
+        assert_eq!(ok.ok(), Some((7680, 1920 * 1080 * 4, (1920 * 1080 * 4))));
+
+        assert_eq!(
+            compute_physical_dimensions(1920, 1080, 1, Some(150), true),
+            (2400, 1350, 1.25)
+        );
+        assert_eq!(
+            compute_physical_dimensions(u32::MAX, u32::MAX, 1, Some(u32::MAX), true),
+            (i32::MAX, i32::MAX, f64::from(u32::MAX) / 120.0)
+        );
+        assert_eq!(
+            compute_physical_dimensions(u32::MAX, 0x4000_0000, 4, None, false),
+            (i32::MAX, i32::MAX, 4.0)
+        );
     }
 

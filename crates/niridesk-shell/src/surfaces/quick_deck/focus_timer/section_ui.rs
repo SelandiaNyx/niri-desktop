@@ -23,7 +23,7 @@ pub(crate) struct FocusTimerSection {
     pub preset_btns: [gtk4::Button; 3],
     pub skip_btn: gtk4::Button,
     pub reset_btn: gtk4::Button,
-    rt: FocusTimerRuntime,
+    rt: Rc<FocusTimerRuntime>,
 }
 
 impl FocusTimerSection {
@@ -141,7 +141,7 @@ impl FocusTimerSection {
         controls_revealer.set_child(Some(&drawer));
         card.append(&controls_revealer);
 
-        let rt = FocusTimerRuntime {
+        let rt = Rc::new(FocusTimerRuntime {
             state,
             locale: Rc::new(Cell::new(loc)),
             is_mapped: Rc::new(Cell::new(false)),
@@ -149,33 +149,43 @@ impl FocusTimerSection {
             bg_oneshot_id: Rc::new(RefCell::new(None)),
             last_rail_badge: Rc::new(RefCell::new(None)),
             ui_tx: ui_tx.clone(),
-            icon,
-            title_lbl,
-            status_lbl,
-            countdown_lbl,
-            progress_bar,
-            preset_cycle_btn: preset_cycle_btn.clone(),
-            preset_cycle_lbl,
-            play_pause_btn: play_pause_btn.clone(),
-            expand_btn: expand_btn.clone(),
-            preset_btns: preset_btns.clone(),
-            skip_btn: skip_btn.clone(),
-            reset_btn: reset_btn.clone(),
-            sessions_lbl,
-        };
+            icon: icon.downgrade(),
+            title_lbl: title_lbl.downgrade(),
+            status_lbl: status_lbl.downgrade(),
+            countdown_lbl: countdown_lbl.downgrade(),
+            progress_bar: progress_bar.downgrade(),
+            preset_cycle_btn: preset_cycle_btn.downgrade(),
+            preset_cycle_lbl: preset_cycle_lbl.downgrade(),
+            play_pause_btn: play_pause_btn.downgrade(),
+            expand_btn: expand_btn.downgrade(),
+            preset_btns: [
+                preset_btns[0].downgrade(),
+                preset_btns[1].downgrade(),
+                preset_btns[2].downgrade(),
+            ],
+            skip_btn: skip_btn.downgrade(),
+            reset_btn: reset_btn.downgrade(),
+            sessions_lbl: sessions_lbl.downgrade(),
+        });
 
-        // Wire interactive buttons
+        // Wire interactive buttons using weak runtime refs to avoid GTK<->Rust cycles.
         {
-            let r = rt.clone();
+            let rt_weak = Rc::downgrade(&rt);
             preset_cycle_btn.connect_clicked(move |_| {
+                let Some(r) = rt_weak.upgrade() else {
+                    return;
+                };
                 r.state.borrow_mut().cycle_preset();
                 r.render_at(Instant::now());
                 r.reconcile_timers();
             });
         }
         {
-            let r = rt.clone();
+            let rt_weak = Rc::downgrade(&rt);
             play_pause_btn.connect_clicked(move |_| {
+                let Some(r) = rt_weak.upgrade() else {
+                    return;
+                };
                 let now = Instant::now();
                 r.state.borrow_mut().toggle_start_pause_at(now);
                 r.render_at(now);
@@ -183,16 +193,22 @@ impl FocusTimerSection {
             });
         }
         for preset in FocusPreset::ALL {
-            let r = rt.clone();
+            let rt_weak = Rc::downgrade(&rt);
             preset_btns[preset.index()].connect_clicked(move |_| {
+                let Some(r) = rt_weak.upgrade() else {
+                    return;
+                };
                 r.state.borrow_mut().set_preset(preset);
                 r.render_at(Instant::now());
                 r.reconcile_timers();
             });
         }
         {
-            let r = rt.clone();
+            let rt_weak = Rc::downgrade(&rt);
             skip_btn.connect_clicked(move |_| {
+                let Some(r) = rt_weak.upgrade() else {
+                    return;
+                };
                 let now = Instant::now();
                 r.state.borrow_mut().skip_phase_at(now);
                 r.render_at(now);
@@ -200,8 +216,11 @@ impl FocusTimerSection {
             });
         }
         {
-            let r = rt.clone();
+            let rt_weak = Rc::downgrade(&rt);
             reset_btn.connect_clicked(move |_| {
+                let Some(r) = rt_weak.upgrade() else {
+                    return;
+                };
                 r.state.borrow_mut().reset();
                 r.render_at(Instant::now());
                 r.reconcile_timers();
@@ -228,23 +247,32 @@ impl FocusTimerSection {
         window: &gtk4::ApplicationWindow,
     ) {
         {
-            let r = self.rt.clone();
+            let rt_weak = Rc::downgrade(&self.rt);
             window.connect_map(move |_| {
+                let Some(r) = rt_weak.upgrade() else {
+                    return;
+                };
                 r.is_mapped.set(true);
                 r.reconcile_timers();
                 r.render_at(Instant::now());
             });
         }
         {
-            let r = self.rt.clone();
+            let rt_weak = Rc::downgrade(&self.rt);
             window.connect_unmap(move |_| {
+                let Some(r) = rt_weak.upgrade() else {
+                    return;
+                };
                 r.is_mapped.set(false);
                 r.reconcile_timers();
             });
         }
         {
-            let r = self.rt.clone();
+            let rt_weak = Rc::downgrade(&self.rt);
             window.connect_unrealize(move |_| {
+                let Some(r) = rt_weak.upgrade() else {
+                    return;
+                };
                 // `Instant` state MUST remain untouched across `unrealize`; swap the 1 Hz UI tick
                 // for a single one-shot background timeout only if a session is actively running.
                 r.is_mapped.set(false);
@@ -281,17 +309,29 @@ impl FocusTimerSection {
 
     #[cfg(test)]
     pub(in crate::surfaces::quick_deck) fn countdown_text(&self) -> String {
-        self.rt.countdown_lbl.text().to_string()
+        self.rt
+            .countdown_lbl
+            .upgrade()
+            .map(|lbl| lbl.text().to_string())
+            .unwrap_or_default()
     }
 
     #[cfg(test)]
     pub(in crate::surfaces::quick_deck) fn status_text(&self) -> String {
-        self.rt.status_lbl.text().to_string()
+        self.rt
+            .status_lbl
+            .upgrade()
+            .map(|lbl| lbl.text().to_string())
+            .unwrap_or_default()
     }
 
     #[cfg(test)]
     pub(in crate::surfaces::quick_deck) fn sessions_text(&self) -> String {
-        self.rt.sessions_lbl.text().to_string()
+        self.rt
+            .sessions_lbl
+            .upgrade()
+            .map(|lbl| lbl.text().to_string())
+            .unwrap_or_default()
     }
 
     #[cfg(test)]
@@ -311,7 +351,8 @@ impl Drop for FocusTimerSection {
     fn drop(&mut self) {
         self.rt.stop_ui_tick();
         self.rt.stop_bg_oneshot();
-        if self.rt.last_rail_badge.borrow_mut().take().is_some() {
+        let had_badge = self.rt.last_rail_badge.borrow_mut().take().is_some();
+        if had_badge {
             notify_rail_badge_listeners(None);
         }
     }

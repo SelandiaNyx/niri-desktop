@@ -97,11 +97,11 @@ impl WeakCardWidgets {
 }
 
 /// Idempotently take and remove a `glib::SourceId` from `slot`.
-/// Taking before calling `remove()` ensures re-entrant callbacks never double-remove the source.
+/// Drops the `RefMut` borrow before calling `remove()` so re-entrant callbacks never panic or
+/// double-remove the source.
 pub(super) fn clear_source_id(slot: &RefCell<Option<glib::SourceId>>) {
-    if let Ok(mut g) = slot.try_borrow_mut()
-        && let Some(id) = g.take()
-    {
+    let pending = slot.try_borrow_mut().ok().and_then(|mut g| g.take());
+    if let Some(id) = pending {
         id.remove();
     }
 }

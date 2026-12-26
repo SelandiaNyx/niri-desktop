@@ -24,8 +24,8 @@ use gtk4::prelude::*;
 use gtk4_layer_shell::{KeyboardMode, LayerShell};
 use tokio::sync::oneshot;
 
-use crate::daemon::ShellCoordinator;
 use crate::daemon::reclaim_budget::trim_allocator_memory;
+use crate::daemon::{ShellCoordinator, remove_source_if_live};
 use crate::surfaces::{
     surface_has_incomplete_frame, surface_is_frame_preparing, unmap_window_when_frame_idle,
 };
@@ -40,15 +40,6 @@ pub(super) fn clamp_prewarm_timeout_ms(timeout_ms: u64) -> u64 {
     timeout_ms.clamp(MIN_PREWARM_WAIT_MS, MAX_PREWARM_WAIT_MS)
 }
 
-/// Remove a GLib timeout source only if it is still registered in the default `MainContext`.
-fn remove_source_if_live(source_id: &mut Option<glib::SourceId>) {
-    if let Some(id) = source_id.take()
-        && glib::MainContext::default().find_source_by_id(&id).is_some()
-    {
-        id.remove();
-    }
-}
-
 struct ArmedSurfacePaint {
     fc: glib::WeakRef<gdk4::FrameClock>,
     sig_slot: Rc<RefCell<Option<glib::SignalHandlerId>>>,
@@ -59,7 +50,8 @@ struct ArmedSurfacePaint {
 
 impl Drop for ArmedSurfacePaint {
     fn drop(&mut self) {
-        if let (Some(sid), Some(fc)) = (self.sig_slot.borrow_mut().take(), self.fc.upgrade()) {
+        let sid = self.sig_slot.borrow_mut().take();
+        if let (Some(sid), Some(fc)) = (sid, self.fc.upgrade()) {
             fc.disconnect(sid);
         }
         remove_source_if_live(&mut self.timeout_src);
@@ -73,7 +65,8 @@ impl ArmedSurfacePaint {
         self.timeout_src = Some(glib::timeout_add_local_once(
             Duration::from_millis(clamped_ms),
             move || {
-                if let Some(tx) = tx_cell.borrow_mut().take() {
+                let tx = tx_cell.borrow_mut().take();
+                if let Some(tx) = tx {
                     let _ = tx.send(());
                 }
             },
@@ -95,10 +88,12 @@ fn arm_surface_after_paint(win: &gtk4::ApplicationWindow) -> Option<ArmedSurface
     let sig_slot_cb = Rc::clone(&sig_slot);
     let fc_cb = fc.downgrade();
     let id = fc.connect_after_paint(move |_| {
-        if let Some(tx) = tx_cb.borrow_mut().take() {
+        let tx = tx_cb.borrow_mut().take();
+        if let Some(tx) = tx {
             let _ = tx.send(());
         }
-        if let (Some(sid), Some(strong_fc)) = (sig_slot_cb.borrow_mut().take(), fc_cb.upgrade()) {
+        let sid = sig_slot_cb.borrow_mut().take();
+        if let (Some(sid), Some(strong_fc)) = (sid, fc_cb.upgrade()) {
             strong_fc.disconnect(sid);
         }
     });

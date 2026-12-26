@@ -2,13 +2,20 @@
 //! off-thread readiness probes (zero main-thread I/O or blocking AUR RPC).
 
 use std::cell::{Cell, RefCell};
+use std::ffi::OsStr;
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Component, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
 use gtk4::prelude::*;
 use niridesk_design::tr;
 use niridesk_ipc::UiLocale;
-use niridesk_sys::polkit::{DEFAULT_MAX_OUTPUT_BYTES, run_command_output_bounded_async};
+use niridesk_sys::polkit::{
+    DEFAULT_MAX_OUTPUT_BYTES, SANITIZED_PKEXEC_PATH, run_command_output_bounded_async,
+};
 use niridesk_sys::{
     DeprecatedPackagesAuditReport, audit_foreign_packages_and_replacements, load_bootstrap_profile,
     parse_pacman_qm_output, probe_aur_environment, probe_fcitx5_full_state,
@@ -30,9 +37,51 @@ use crate::runtime::StudioRuntime;
 const FOREIGN_AUDIT_TIMEOUT: Duration = Duration::from_secs(5);
 const LOCAL_QM_TIMEOUT: Duration = Duration::from_secs(2);
 
+fn resolve_strict_bin_in_path(bin: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
+    if bin.is_empty()
+        || bin == "."
+        || bin == ".."
+        || bin.starts_with('-')
+        || bin.contains(['/', '\0'])
+    {
+        return None;
+    }
+    let path_var = path_var?;
+    std::env::split_paths(path_var).find_map(|dir| {
+        if dir.as_os_str().is_empty()
+            || !dir.is_absolute()
+            || dir.as_os_str().as_bytes().contains(&0)
+            || dir
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+        {
+            return None;
+        }
+        let candidate = dir.join(bin);
+        fs::metadata(&candidate)
+            .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+            .then_some(candidate)
+    })
+}
+
 async fn probe_local_foreign_packages_offline_safe() -> DeprecatedPackagesAuditReport {
-    let mut cmd = tokio::process::Command::new("pacman");
-    cmd.arg("-Qm").env("LC_ALL", "C");
+    let Some(pacman_bin) =
+        resolve_strict_bin_in_path("pacman", std::env::var_os("PATH").as_deref())
+    else {
+        return DeprecatedPackagesAuditReport {
+            total_foreign: 0,
+            flagged: Vec::new(),
+            healthy_count: 0,
+            aur_reachable: false,
+            warning: Some("pacman executable not found in absolute PATH".to_string()),
+        };
+    };
+    let mut cmd = tokio::process::Command::new(pacman_bin);
+    cmd.arg("-Qm")
+        .env_clear()
+        .env("PATH", SANITIZED_PKEXEC_PATH)
+        .env("LC_ALL", "C")
+        .env("NO_COLOR", "1");
     let qm_res = run_command_output_bounded_async(
         cmd,
         LOCAL_QM_TIMEOUT,

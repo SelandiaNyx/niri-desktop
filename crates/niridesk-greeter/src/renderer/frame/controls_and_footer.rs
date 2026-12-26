@@ -21,6 +21,7 @@ use pango::Weight;
 use super::super::capsule_icons::draw_password_capsule;
 use super::super::chrome_widgets::{
     draw_footer_hint_pill, draw_frosted_status_badge, draw_power_action_pill, draw_selector_pill,
+    sanitize_display_text,
 };
 use super::super::types_copy::{
     GreeterAuthVisualState, GreeterBackdropCache, GreeterFocus, GreeterFrameParams,
@@ -34,6 +35,8 @@ use super::header_and_clock::{
 use crate::ipc::AuthMessageType;
 use crate::power::PowerAction;
 use crate::session::SessionKind;
+
+const MAX_PAM_BANNER_CHARS: usize = 256;
 
 /// Paint a complete 4K frosted-glass greeter frame onto `cr` using pre-built `backdrop`,
 /// returning exact physical-pixel hit regions for pointer interaction.
@@ -100,7 +103,7 @@ fn paint_selector_and_capsule(
     let dark = theme.mode.is_dark();
 
     // 3. Lower-Center Identity / Session Selector Row + Input Capsule.
-    let capsule_w = (456.0 * s).round().min(w - (64.0 * s).round());
+    let capsule_w = (456.0 * s).round().min((w - (64.0 * s).round()).max(0.0));
     let capsule_h = (58.0 * s * fs.clamp(0.95, 1.18)).round();
     let shake_dx = match params.auth_state {
         GreeterAuthVisualState::Error {
@@ -206,31 +209,32 @@ fn paint_selector_and_capsule(
         banner_bottom -= bh + (8.0 * s).round();
     }
 
-    if let Some(banner) = &params.pam_banner
-        && !banner.message.trim().is_empty()
-    {
-        let tint = match banner.kind {
-            AuthMessageType::Error => r.error,
-            AuthMessageType::Info => r.accent,
-            AuthMessageType::Visible | AuthMessageType::Secret => r.secondary,
-        };
-        let est_h = (30.0 * s * fs.clamp(0.95, 1.18)).round();
-        let top_y = (banner_bottom - est_h).max(base_selector_y + selector_h + (6.0 * s).round());
-        draw_frosted_status_badge(
-            cr,
-            center_x,
-            top_y,
-            s,
-            theme,
-            &stacks.sans,
-            banner.message.trim(),
-            (12.5 * s * fs).round(),
-            Weight::Semibold,
-            tint,
-            if dark { 0.18 } else { 0.12 },
-            1.1 * s,
-            if dark { 0.88 } else { 0.80 },
-        )?;
+    if let Some(banner) = &params.pam_banner {
+        let clean_banner = sanitize_display_text(banner.message, MAX_PAM_BANNER_CHARS);
+        if !clean_banner.is_empty() {
+            let tint = match banner.kind {
+                AuthMessageType::Error => r.error,
+                AuthMessageType::Info => r.accent,
+                AuthMessageType::Visible | AuthMessageType::Secret => r.secondary,
+            };
+            let est_h = (30.0 * s * fs.clamp(0.95, 1.18)).round();
+            let top_y = (banner_bottom - est_h).max(base_selector_y + selector_h + (6.0 * s).round());
+            draw_frosted_status_badge(
+                cr,
+                center_x,
+                top_y,
+                s,
+                theme,
+                &stacks.sans,
+                &clean_banner,
+                (12.5 * s * fs).round(),
+                Weight::Semibold,
+                tint,
+                if dark { 0.18 } else { 0.12 },
+                1.1 * s,
+                if dark { 0.88 } else { 0.80 },
+            )?;
+        }
     }
 
     let submit_rect = draw_password_capsule(

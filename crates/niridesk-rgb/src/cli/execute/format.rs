@@ -11,7 +11,12 @@ use crate::ene_argb::EneArgbPlan;
 use crate::probe::{AccessStatus, HidrawDeviceInfo};
 use crate::razer::MouseStatus;
 
+use super::super::sanitize::{MAX_DISPLAY_TEXT_CHARS, sanitize_cli_text};
 use super::super::types::{DesktopModeOutput, MouseWriteOutput, SelfTestReport, ThemeSyncOutput};
+
+fn disp(raw: &str) -> String {
+    sanitize_cli_text(raw, MAX_DISPLAY_TEXT_CHARS)
+}
 
 /// Format `probe` results as a human-readable device inventory.
 pub(super) fn format_probe_human(devices: &[HidrawDeviceInfo]) -> String {
@@ -48,13 +53,13 @@ pub(super) fn format_probe_human(devices: &[HidrawDeviceInfo]) -> String {
         };
         lines.push(format!(
             "{}  {}  {}  driver={}{}  access={}  name=\"{}\"",
-            d.dev_path.display(),
-            d.vid_pid,
+            disp(&d.dev_path.display().to_string()),
+            disp(&d.vid_pid),
             iface,
             d.driver.as_str(),
             ctrl_tag,
             access,
-            name,
+            disp(name),
         ));
         if let Some(ref desc) = d.report_descriptor {
             let summaries: Vec<String> = desc
@@ -77,7 +82,7 @@ pub(super) fn format_probe_human(devices: &[HidrawDeviceInfo]) -> String {
             ));
         }
         if let Some(ref note) = d.notes {
-            lines.push(format!("  note: {note}"));
+            lines.push(format!("  note: {}", disp(note)));
         }
     }
     lines.join("\n")
@@ -89,7 +94,7 @@ pub(super) fn format_ene_plan_human(plan: &EneArgbPlan) -> String {
     let path = plan
         .device_path
         .as_ref()
-        .map(|p| p.display().to_string())
+        .map(|p| disp(&p.display().to_string()))
         .unwrap_or_else(|| "<not detected>".into());
     let mut out = format!(
         "{tag}ENE MS-ARGB channel={} mode={} color={} -> effective={} (brightness {}%, leds={})\n  Device: {path}",
@@ -104,11 +109,11 @@ pub(super) fn format_ene_plan_human(plan: &EneArgbPlan) -> String {
         out.push_str(&format!(
             "\n  Packet #{}: {} ({}B, id=0x{:02x}, cmd=0x{:02x})\n    {}",
             idx + 1,
-            pkt.description,
+            disp(&pkt.description),
             pkt.len,
             pkt.report_id,
             pkt.command,
-            pkt.hex
+            disp(&pkt.hex)
         ));
     }
     out
@@ -118,12 +123,12 @@ pub(super) fn format_ene_plan_human(plan: &EneArgbPlan) -> String {
 pub(super) fn format_theme_sync_human(out: &ThemeSyncOutput) -> String {
     let mut text = format!(
         "Theme Sync: preset={} ({} / {}) mode={} accent={} secondary={}",
-        out.theme.preset_id,
-        out.theme.label_en,
-        out.theme.label_zh,
+        disp(&out.theme.preset_id),
+        disp(&out.theme.label_en),
+        disp(&out.theme.label_zh),
         out.theme.color_mode.as_str(),
-        out.theme.accent_hex,
-        out.theme.secondary_hex
+        disp(&out.theme.accent_hex),
+        disp(&out.theme.secondary_hex)
     );
     for plan in &out.plans {
         text.push('\n');
@@ -137,18 +142,18 @@ pub(super) fn format_desktop_mode_human(out: &DesktopModeOutput) -> String {
     let status = if out.applied {
         "applied".to_string()
     } else if let Some(ref reason) = out.skipped_reason {
-        format!("skipped ({reason})")
+        format!("skipped ({})", disp(reason))
     } else {
         "skipped".to_string()
     };
     format!(
         "Desktop Mode Lighting: {} ({}) [{}]\n  Preset: {} (accent={}, secondary={})\n{}",
         out.desktop_mode.as_str(),
-        out.lighting.description,
+        disp(&out.lighting.description),
         status,
-        out.theme.preset_id,
-        out.theme.accent_hex,
-        out.theme.secondary_hex,
+        disp(&out.theme.preset_id),
+        disp(&out.theme.accent_hex),
+        disp(&out.theme.secondary_hex),
         format_ene_plan_human(&out.plan),
     )
 }
@@ -157,7 +162,7 @@ pub(super) fn format_desktop_mode_human(out: &DesktopModeOutput) -> String {
 pub(super) fn format_mouse_status_human(status: &MouseStatus) -> String {
     format!(
         "Razer DeathAdder V3 HyperSpeed ({})\n  Battery:    {}% (raw {}/255, {})\n  DPI:        {} x {}\n  DPI Stages: active #{} of {} ({})\n  Polling:    {} Hz\n  Sleep:      {} s\n  Low-Power:  {}% (raw 0x{:02x})",
-        status.device_path.display(),
+        disp(&status.device_path.display().to_string()),
         status.battery.percent,
         status.battery.raw_level,
         if status.battery.charging {
@@ -189,19 +194,19 @@ pub(super) fn format_mouse_write_human(output: &MouseWriteOutput) -> String {
     let path_str = output
         .device_path
         .as_ref()
-        .map(|p| p.display().to_string())
+        .map(|p| disp(&p.display().to_string()))
         .unwrap_or_else(|| "<not detected>".into());
     format!(
         "{mode_tag}{}\n  Device: {path_str}\n  Report: tx=0x{:02x} class=0x{:02x} cmd=0x{:02x} len={} crc=0x{:02x} hidraw_buf={}B\n  Args:   {}\n  Wire90: {}",
-        output.summary,
+        disp(&output.summary),
         output.report.tx_id,
         output.report.command_class,
         output.report.command_id,
         output.report.data_size,
         output.report.crc,
         output.report.hidraw_buf_len,
-        output.report.args_hex,
-        output.report.report_hex,
+        disp(&output.report.args_hex),
+        disp(&output.report.report_hex),
     )
 }
 
@@ -210,7 +215,7 @@ pub(super) fn format_self_test_human(report: &SelfTestReport) -> String {
     let mut lines = Vec::with_capacity(report.checks.len() + 1);
     for c in &report.checks {
         let icon = if c.passed { "PASS" } else { "FAIL" };
-        lines.push(format!("[{icon}] {}: {}", c.name, c.detail));
+        lines.push(format!("[{icon}] {}: {}", disp(&c.name), disp(&c.detail)));
     }
     lines.push(format!(
         "Self-test summary: {}/{} checks passed (0 bytes written to live hardware)",

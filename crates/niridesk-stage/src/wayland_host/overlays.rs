@@ -35,6 +35,7 @@ use crate::rail::TrayIconCache;
 
 use super::SQUIRCLE_P;
 use super::dispatch::{ScaleTarget, StageWaylandState, SurfaceKind};
+use super::multi_output::{clamp_scale_120, safe_phys_size, safe_u32_size};
 
 pub(super) const OSD_NAMESPACE: &str = "niridesk-stage-osd";
 pub(super) const TOOLTIP_NAMESPACE: &str = "niridesk-stage-tooltip";
@@ -145,13 +146,16 @@ impl StageOverlayHost {
         let scene = build_osd_scene(&clean, theme);
         let sw = scene.geometry.surface_width;
         let sh = scene.geometry.surface_height;
-        let bottom_margin = (clean.bottom_margin_px - OVERLAY_SHADOW_PAD_PX).max(-OVERLAY_SHADOW_PAD_PX);
+        let bottom_margin = clean
+            .bottom_margin_px
+            .saturating_sub(OVERLAY_SHADOW_PAD_PX)
+            .max(-OVERLAY_SHADOW_PAD_PX);
 
         if self.osd.is_none() || state.osd_closed {
             self.hide_osd();
             state.osd_closed = false;
             state.osd_configured = false;
-            state.osd_scale_120 = state.fractional_scale_120;
+            state.osd_scale_120 = clamp_scale_120(state.fractional_scale_120);
             let slot = create_overlay_slot(
                 state,
                 eq,
@@ -170,11 +174,12 @@ impl StageOverlayHost {
         } else if let Some(slot) = self.osd.as_ref() {
             slot.layer_surface.set_anchor(Anchor::Bottom);
             slot.layer_surface.set_margin(0, 0, bottom_margin, 0);
-            slot.layer_surface.set_size(sw as u32, sh as u32);
+            slot.layer_surface
+                .set_size(safe_u32_size(sw.max(16)), safe_u32_size(sh.max(16)));
         }
 
         if let Some(slot) = self.osd.as_mut() {
-            let scale_120 = state.osd_scale_120.max(60);
+            let scale_120 = clamp_scale_120(state.osd_scale_120);
             render_overlay_once(
                 slot,
                 &scene,
@@ -220,7 +225,7 @@ impl StageOverlayHost {
             self.hide_tooltip();
             state.tooltip_closed = false;
             state.tooltip_configured = false;
-            state.tooltip_scale_120 = state.fractional_scale_120;
+            state.tooltip_scale_120 = clamp_scale_120(state.fractional_scale_120);
             let slot = create_overlay_slot(
                 state,
                 eq,
@@ -244,12 +249,14 @@ impl StageOverlayHost {
                 placement.margins[2],
                 placement.margins[3],
             );
-            slot.layer_surface
-                .set_size(placement.surface_w as u32, placement.surface_h as u32);
+            slot.layer_surface.set_size(
+                safe_u32_size(placement.surface_w.max(16)),
+                safe_u32_size(placement.surface_h.max(16)),
+            );
         }
 
         if let Some(slot) = self.tooltip.as_mut() {
-            let scale_120 = state.tooltip_scale_120.max(60);
+            let scale_120 = clamp_scale_120(state.tooltip_scale_120);
             render_overlay_once(
                 slot,
                 &scene,
@@ -323,7 +330,10 @@ fn create_overlay_slot(
     );
     layer_surface.set_anchor(anchor);
     layer_surface.set_margin(margins[0], margins[1], margins[2], margins[3]);
-    layer_surface.set_size(logical_w.max(16) as u32, logical_h.max(16) as u32);
+    layer_surface.set_size(
+        safe_u32_size(logical_w.max(16)),
+        safe_u32_size(logical_h.max(16)),
+    );
     layer_surface.set_exclusive_zone(0);
     layer_surface.set_keyboard_interactivity(KeyboardInteractivity::None);
 
@@ -373,13 +383,11 @@ fn create_overlay_slot(
     }
 
     let scale_120 = match kind {
-        SurfaceKind::Osd => state.osd_scale_120.max(60),
-        SurfaceKind::Tooltip => state.tooltip_scale_120.max(60),
-        _ => state.fractional_scale_120.max(60),
+        SurfaceKind::Osd => clamp_scale_120(state.osd_scale_120),
+        SurfaceKind::Tooltip => clamp_scale_120(state.tooltip_scale_120),
+        _ => clamp_scale_120(state.fractional_scale_120),
     };
-    let s = f64::from(scale_120) / 120.0;
-    let pw = (f64::from(logical_w.max(1)) * s).round().max(1.0) as i32;
-    let ph = (f64::from(logical_h.max(1)) * s).round().max(1.0) as i32;
+    let (pw, ph) = safe_phys_size(logical_w, logical_h, scale_120);
     // SAFETY: `wl_surface` is owned by `slot` and outlives `egl_surface`; on error
     // `slot.destroy_wayland()` releases all Wayland proxies before returning.
     match unsafe { egl.create_window_surface(slot.wl_surface.id().as_ptr().cast(), pw, ph) } {
@@ -411,11 +419,10 @@ fn render_overlay_once(
     let Some(egl_surf) = slot.egl_surface.as_mut() else {
         return Ok(());
     };
-    let log_w = scene.geometry.surface_width.max(1);
-    let log_h = scene.geometry.surface_height.max(1);
-    let s = f64::from(scale_120.max(60)) / 120.0;
-    let pw = (f64::from(log_w) * s).round().max(1.0) as i32;
-    let ph = (f64::from(log_h) * s).round().max(1.0) as i32;
+    let scale_120 = clamp_scale_120(scale_120);
+    let log_w = scene.geometry.surface_width.clamp(1, 16_384);
+    let log_h = scene.geometry.surface_height.clamp(1, 16_384);
+    let (pw, ph) = safe_phys_size(log_w, log_h, scale_120);
 
     egl.make_current(egl_surf)?;
     if pw != egl_surf.width() || ph != egl_surf.height() {
@@ -424,7 +431,7 @@ fn render_overlay_once(
     if let Some(vp) = slot.viewport.as_ref() {
         vp.set_destination(log_w, log_h);
     } else {
-        let int_scale = ((scale_120 + 60) / 120).clamp(1, 4) as i32;
+        let int_scale = (scale_120.saturating_add(60) / 120).clamp(1, 4) as i32;
         slot.wl_surface.set_buffer_scale(int_scale);
     }
     if let Some(effect) = slot.blur_effect.as_ref()

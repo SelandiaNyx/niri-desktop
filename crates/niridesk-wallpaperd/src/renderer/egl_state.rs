@@ -171,6 +171,7 @@ impl EglState {
             egl::eglCreateContext(display, config, egl::EGL_NO_CONTEXT, ctx_32.as_ptr())
         };
         if context == egl::EGL_NO_CONTEXT {
+            // SAFETY: Valid `display` and `config`.
             context = unsafe {
                 egl::eglCreateContext(display, config, egl::EGL_NO_CONTEXT, ctx_30.as_ptr())
             };

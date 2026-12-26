@@ -10,7 +10,7 @@
 //! # Safety & Invariants
 //! - Timer callbacks capture `Rc::downgrade(rc_coord)` so tearing down the coordinator cancels
 //!   reclaim safely without retaining a reference cycle.
-//! - Replacing a pending timer always calls `prev.remove()` before installing the new source.
+//! - Replacing a pending timer drops the coordinator borrow before calling `remove_source_if_live`.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -19,7 +19,7 @@ use std::time::Duration;
 use gtk4::prelude::*;
 use niridesk_design::StageUiResidencePolicy;
 
-use super::super::super::ShellCoordinator;
+use super::super::super::{ShellCoordinator, remove_source_if_live};
 use super::super::super::reclaim_budget::trim_allocator_memory;
 use super::super::super::theme_engine::CssCacheKey;
 
@@ -143,17 +143,17 @@ impl ShellCoordinator {
 
 /// Arm or cancel the 30 s `EcoOnDemand` deep-reclaim timer based on current policy & open overlays.
 pub(crate) fn schedule_or_cancel_eco_idle_trim(rc_coord: &Rc<RefCell<ShellCoordinator>>) {
-    let should_arm = {
+    let (mut prev, should_arm) = {
         let mut guard = rc_coord.borrow_mut();
-        if let Some(prev) = guard.eco_idle_trim_timer.take() {
-            prev.remove();
-        }
-        should_arm_eco_idle_trim(
+        let prev = guard.eco_idle_trim_timer.take();
+        let should_arm = should_arm_eco_idle_trim(
             guard.model.ephemeral,
             guard.residence_policy,
             guard.open_interactive.is_empty(),
-        )
+        );
+        (prev, should_arm)
     };
+    remove_source_if_live(&mut prev);
     if !should_arm {
         return;
     }

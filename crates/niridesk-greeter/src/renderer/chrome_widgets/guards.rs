@@ -125,27 +125,37 @@ pub(super) const fn is_bidi_format_char(c: char) -> bool {
     )
 }
 
+/// Hard upper bound on characters retained by [`sanitize_preserving_spacing`].
+const MAX_PRESERVED_TEXT_CHARS: usize = 512;
+
 /// Sanitize untrusted single-line display text (user/session/layout strings):
 /// 1. Drop invisible Unicode format/Bidi override/isolate/mark codepoints.
 /// 2. Collapse whitespace runs (`is_whitespace()`, including `\t`/`\n`/`\r`) into a single `' '`
 ///    **before** checking `is_control()`, so line breaks/tabs separate tokens while non-whitespace
 ///    controls (`\0`, `\x07`, `\x1b`, `\x7f`, C1) are removed without adding spurious spaces.
 /// 3. Trim leading/trailing spaces and truncate to `max_chars` with `'…'` (trimming any trailing
-///    space immediately before `'…'`).
+///    space immediately before `'…'`) in `O(max_chars)` time and memory.
 pub(in crate::renderer) fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }
 
-    let mut out = String::with_capacity(raw.len());
+    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
+    let mut count = 0_usize;
     let mut prev_space = true;
+    let mut truncated = false;
     for c in raw.chars() {
         if is_bidi_format_char(c) {
             continue;
         }
         if c.is_whitespace() {
             if !prev_space {
+                if count >= max_chars {
+                    prev_space = true;
+                    continue;
+                }
                 out.push(' ');
+                count += 1;
                 prev_space = true;
             }
             continue;
@@ -153,44 +163,58 @@ pub(in crate::renderer) fn sanitize_display_text(raw: &str, max_chars: usize) ->
         if c.is_control() {
             continue;
         }
+        if count >= max_chars {
+            truncated = true;
+            break;
+        }
         out.push(c);
+        count += 1;
         prev_space = false;
     }
     while out.ends_with(' ') {
         out.pop();
+        count = count.saturating_sub(1);
     }
 
-    if out.chars().count() <= max_chars {
+    if !truncated {
         return out;
     }
     if max_chars == 1 {
         return "…".to_string();
     }
-    let mut truncated: String = out.chars().take(max_chars - 1).collect();
-    while truncated.ends_with(' ') {
-        truncated.pop();
+    while count >= max_chars && out.pop().is_some() {
+        count = count.saturating_sub(1);
     }
-    truncated.push('…');
-    truncated
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out.push('…');
+    out
 }
 
 /// Strip invisible Unicode format/Bidi and non-space control characters while preserving
 /// intentional multi-space visual separators in static localized UI strings (e.g., `"   ·   "`
-/// or `"⇪  "`).
+/// or `"⇪  "`), bounded to `MAX_PRESERVED_TEXT_CHARS`.
 pub(super) fn sanitize_preserving_spacing(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
+    let mut out = String::with_capacity(raw.len().min(MAX_PRESERVED_TEXT_CHARS.saturating_mul(4)));
+    let mut count = 0_usize;
     for c in raw.chars() {
+        if count >= MAX_PRESERVED_TEXT_CHARS {
+            break;
+        }
         if is_bidi_format_char(c) {
             continue;
         }
         if c != ' ' && c.is_whitespace() {
             out.push(' ');
+            count += 1;
             continue;
         }
         if c.is_control() {
             continue;
         }
         out.push(c);
+        count += 1;
     }
     out
 }

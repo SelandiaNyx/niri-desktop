@@ -13,8 +13,13 @@ use crate::ene_argb::{RgbColor, RgbMode};
 use crate::error::RgbError;
 use crate::theme_sync::DesktopLightingMode;
 
+use super::super::sanitize::{MAX_CLI_ERR_ECHO_CHARS, is_bounded_ascii_uint, sanitize_cli_text};
 use super::super::types::CliCommand;
 use super::next_value;
+
+fn echo(raw: &str) -> String {
+    sanitize_cli_text(raw, MAX_CLI_ERR_ECHO_CHARS)
+}
 
 pub(super) fn parse_rgb_cli(args: &[String]) -> Result<CliCommand, RgbError> {
     let Some(sub) = args.first().map(String::as_str) else {
@@ -28,7 +33,8 @@ pub(super) fn parse_rgb_cli(args: &[String]) -> Result<CliCommand, RgbError> {
         "sync-theme" => parse_rgb_sync_theme(rest),
         "mode" => parse_rgb_mode(rest),
         other => Err(RgbError::Cli(format!(
-            "unknown rgb subcommand '{other}' (expected 'set', 'sync-theme', or 'mode')"
+            "unknown rgb subcommand '{}' (expected 'set', 'sync-theme', or 'mode')",
+            echo(other)
         ))),
     }
 }
@@ -64,12 +70,16 @@ fn parse_rgb_set(rest: &[String]) -> Result<CliCommand, RgbError> {
             "--dry-run" => dry_run = true,
             "--json" => json = true,
             arg if arg.starts_with('-') => {
-                return Err(RgbError::Cli(format!("unknown flag '{arg}' for rgb set")));
+                return Err(RgbError::Cli(format!(
+                    "unknown flag '{}' for rgb set",
+                    echo(arg)
+                )));
             }
             positional => {
                 if hex_arg.is_some() {
                     return Err(RgbError::Cli(format!(
-                        "unexpected extra argument '{positional}' for rgb set"
+                        "unexpected extra argument '{}' for rgb set",
+                        echo(positional)
                     )));
                 }
                 hex_arg = Some(positional.to_string());
@@ -79,7 +89,7 @@ fn parse_rgb_set(rest: &[String]) -> Result<CliCommand, RgbError> {
     }
 
     let color = match (hex_arg, mode) {
-        (Some(hex), _) => RgbColor::from_hex(&hex)?,
+        (Some(hex), _) => parse_hex_color(&hex)?,
         (None, RgbMode::Off) => RgbColor::OFF,
         (None, _) => {
             return Err(RgbError::Cli(
@@ -126,7 +136,8 @@ fn parse_rgb_sync_theme(rest: &[String]) -> Result<CliCommand, RgbError> {
             "--json" => json = true,
             other => {
                 return Err(RgbError::Cli(format!(
-                    "unknown argument '{other}' for rgb sync-theme"
+                    "unknown argument '{}' for rgb sync-theme",
+                    echo(other)
                 )));
             }
         }
@@ -168,17 +179,22 @@ fn parse_rgb_mode(rest: &[String]) -> Result<CliCommand, RgbError> {
             "--dry-run" => dry_run = true,
             "--json" => json = true,
             flag if flag.starts_with('-') => {
-                return Err(RgbError::Cli(format!("unknown flag '{flag}' for rgb mode")));
+                return Err(RgbError::Cli(format!(
+                    "unknown flag '{}' for rgb mode",
+                    echo(flag)
+                )));
             }
             positional => {
                 if mode_arg.is_some() {
                     return Err(RgbError::Cli(format!(
-                        "unexpected extra argument '{positional}' for rgb mode"
+                        "unexpected extra argument '{}' for rgb mode",
+                        echo(positional)
                     )));
                 }
                 let parsed = DesktopLightingMode::from_slug(positional).ok_or_else(|| {
                     RgbError::Cli(format!(
-                        "invalid desktop mode '{positional}' (expected focus, gaming, presentation, eco, or off)"
+                        "invalid desktop mode '{}' (expected focus, gaming, presentation, eco, or off)",
+                        echo(positional)
                     ))
                 })?;
                 mode_arg = Some(parsed);
@@ -207,7 +223,8 @@ fn parse_rgb_mode(rest: &[String]) -> Result<CliCommand, RgbError> {
 fn parse_rgb_mode_flag(val: &str, subcommand: &str) -> Result<RgbMode, RgbError> {
     let mode = RgbMode::from_slug(val).ok_or_else(|| {
         RgbError::Cli(format!(
-            "invalid --mode '{val}' (expected static, breath, or off)"
+            "invalid --mode '{}' (expected static, breath, or off)",
+            echo(val)
         ))
     })?;
     // Direct mode needs per-LED frame payloads that single-color CLI subcommands do not carry.
@@ -219,6 +236,17 @@ fn parse_rgb_mode_flag(val: &str, subcommand: &str) -> Result<RgbMode, RgbError>
     Ok(mode)
 }
 
+/// Strictly validate `#RRGGBB` / `RRGGBB` ASCII hex digits (rejecting `+` signs and oversized
+/// tokens) and sanitize invalid input echoed inside [`RgbError::InvalidColor`].
+fn parse_hex_color(raw: &str) -> Result<RgbColor, RgbError> {
+    let trimmed = raw.trim();
+    let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(RgbError::InvalidColor(echo(raw)));
+    }
+    RgbColor::from_hex(trimmed).map_err(|_| RgbError::InvalidColor(echo(raw)))
+}
+
 fn parse_bounded_u8(
     val: &str,
     flag: &str,
@@ -226,9 +254,15 @@ fn parse_bounded_u8(
     min: u8,
     max: u8,
 ) -> Result<u8, RgbError> {
-    let parsed = val
-        .parse::<u8>()
-        .map_err(|_| RgbError::Cli(format!("invalid {flag} '{val}' (expected {min}..{max})")))?;
+    let parsed = is_bounded_ascii_uint(val)
+        .then(|| val.parse::<u8>().ok())
+        .flatten()
+        .ok_or_else(|| {
+            RgbError::Cli(format!(
+                "invalid {flag} '{}' (expected {min}..{max})",
+                echo(val)
+            ))
+        })?;
     if parsed < min || parsed > max {
         return Err(RgbError::OutOfRange {
             name,

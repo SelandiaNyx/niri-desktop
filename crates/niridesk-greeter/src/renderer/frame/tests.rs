@@ -15,6 +15,7 @@ use super::guards::{
 use super::output::{compute_error_shake_px, render_greeter_into_shm_buffer};
 use super::super::types_copy::{
     GreeterAuthVisualState, GreeterBackdropCache, GreeterFocus, GreeterFrameParams, HitRect,
+    error_feedback_message,
 };
 use crate::session::SessionKind;
 
@@ -182,4 +183,33 @@ fn compute_error_shake_px_respects_reduced_motion_and_bounds() {
     assert_eq!(compute_error_shake_px(0.5, 0.45, false), 0.0);
     let mid = compute_error_shake_px(0.05, 0.45, false);
     assert!(mid.is_finite());
+}
+
+#[test]
+fn hit_rect_rejects_non_finite_and_error_feedback_sanitizes_and_bounds_detail() {
+    let inf_rect = HitRect {
+        x: 0.0,
+        y: 0.0,
+        w: f64::INFINITY,
+        h: 40.0,
+    };
+    assert!(!inf_rect.contains(10.0, 10.0));
+    let finite_rect = HitRect {
+        x: 10.0,
+        y: 10.0,
+        w: 50.0,
+        h: 20.0,
+    };
+    assert!(finite_rect.contains(20.0, 20.0));
+    assert!(!finite_rect.contains(f64::NAN, 20.0));
+
+    // Bidi-obfuscated generic failure falls back to localized message, as does Bidi-only detail.
+    let generic = error_feedback_message(UiLocale::EnUs, 2, Some("Authentication \u{202E}failure"));
+    assert!(generic.contains("attempt 2"));
+    let blank = error_feedback_message(UiLocale::EnUs, 3, Some("\u{202E}\u{200B}\x07"));
+    assert!(blank.contains("attempt 3"));
+    let long_detail = format!("\u{202E}{}", "e".repeat(400));
+    let sanitized = error_feedback_message(UiLocale::EnUs, 1, Some(&long_detail));
+    assert_eq!(sanitized.chars().count(), 200);
+    assert!(!sanitized.contains('\u{202E}'));
 }

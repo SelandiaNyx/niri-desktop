@@ -18,6 +18,7 @@ use crate::theme_sync::{
     DesktopLightingMode, ThemeRgbColors, load_active_theme_colors, resolve_theme_colors,
 };
 
+use super::super::sanitize::{MAX_DISPLAY_TEXT_CHARS, sanitize_cli_text};
 use super::super::types::{DesktopModeOutput, ThemeSyncOutput};
 use super::OutputOpts;
 use super::format::{format_desktop_mode_human, format_ene_plan_human, format_theme_sync_human};
@@ -147,7 +148,14 @@ pub(super) fn execute_rgb_mode_preset(
                     led_count,
                     None,
                 )?;
-                (false, Some(format!("hardware unavailable: {msg}")), plan)
+                (
+                    false,
+                    Some(format!(
+                        "hardware unavailable: {}",
+                        sanitize_cli_text(&msg, MAX_DISPLAY_TEXT_CHARS)
+                    )),
+                    plan,
+                )
             }
             Err(err) => return Err(err),
         }

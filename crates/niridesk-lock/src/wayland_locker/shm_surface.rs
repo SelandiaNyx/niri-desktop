@@ -66,12 +66,7 @@ impl ShmBufferSlot {
         width: i32,
         height: i32,
     ) -> io::Result<Self> {
-        let stride = width
-            .checked_mul(4)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "SHM stride overflow"))?;
-        let byte_len = (stride as usize)
-            .checked_mul(height as usize)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "SHM size overflow"))?;
+        let (stride, byte_len, pool_size) = checked_shm_layout(width, height)?;
 
         // SAFETY: `memfd_create` creates an anonymous RAM-backed file with `MFD_CLOEXEC` and
         // `MFD_ALLOW_SEALING` so we can lock down buffer resizing (`SIGBUS` defense).
@@ -87,8 +82,11 @@ impl ShmBufferSlot {
         // SAFETY: `raw_fd` is a fresh owned descriptor.
         let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
 
-        // SAFETY: Size the anonymous SHM file to exact `byte_len`.
-        if unsafe { libc::ftruncate(fd.as_raw_fd(), byte_len as libc::off_t) } < 0 {
+        let file_len = libc::off_t::try_from(byte_len).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "SHM buffer length exceeds off_t")
+        })?;
+        // SAFETY: `fd` is a valid owned memfd created above and `file_len` fits in `off_t` (> 0).
+        if unsafe { libc::ftruncate(fd.as_raw_fd(), file_len) } < 0 {
             return Err(io::Error::last_os_error());
         }
         // Seal against shrink/grow (never `F_SEAL_WRITE` because we re-render frames into this
@@ -105,7 +103,8 @@ impl ShmBufferSlot {
             return Err(io::Error::last_os_error());
         }
 
-        // SAFETY: Map writable shared memory for zero-copy Cairo ARGB8888 rendering.
+        // SAFETY: `fd` is valid and sealed at `byte_len > 0` bytes; `ptr::null_mut()` lets the
+        // kernel select an aligned mapping address for zero-copy Cairo ARGB8888 rendering.
         let ptr = unsafe {
             libc::mmap(
                 ptr::null_mut(),
@@ -120,7 +119,7 @@ impl ShmBufferSlot {
             return Err(io::Error::last_os_error());
         }
 
-        let pool = shm.create_pool(fd.as_fd(), byte_len as i32, qh, ());
+        let pool = shm.create_pool(fd.as_fd(), pool_size, qh, ());
         let buffer = pool.create_buffer(
             0,
             width,
@@ -184,20 +183,13 @@ pub(super) struct LockedOutputSurface {
 
 impl LockedOutputSurface {
     pub(super) fn physical_dimensions(&self) -> (i32, i32, f64) {
-        let lw = self.logical_width.max(1);
-        let lh = self.logical_height.max(1);
-
-        if let (Some(scale_120), Some(_)) = (self.preferred_scale_120, &self.viewport)
-            && scale_120 > 0
-        {
-            let pw = ((u64::from(lw) * u64::from(scale_120) + 60) / 120).max(1) as i32;
-            let ph = ((u64::from(lh) * u64::from(scale_120) + 60) / 120).max(1) as i32;
-            let factor = f64::from(scale_120) / 120.0;
-            return (pw, ph, factor);
-        }
-
-        let s = self.buffer_scale_int.clamp(1, 4);
-        ((lw as i32) * s, (lh as i32) * s, f64::from(s))
+        compute_physical_dimensions(
+            self.logical_width,
+            self.logical_height,
+            self.buffer_scale_int,
+            self.preferred_scale_120,
+            self.viewport.is_some(),
+        )
     }
 
     pub(super) fn logical_to_physical_point(&self, lx: f64, ly: f64) -> (f64, f64) {
@@ -260,6 +252,73 @@ pub(super) fn select_free_buffer_slot(slots: &[Option<ShmBufferSlot>; 3]) -> Opt
         slots[2].as_ref().is_some_and(|b| b.busy),
     ];
     select_free_slot_from_flags(&flags)
+}
+
+/// Validate SHM buffer dimensions and compute `(stride, byte_len, pool_size_i32)` without
+/// overflow or negative casts.
+pub(super) fn checked_shm_layout(width: i32, height: i32) -> io::Result<(i32, usize, i32)> {
+    if width <= 0 || height <= 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "SHM dimensions must be positive",
+        ));
+    }
+    let stride = width
+        .checked_mul(4)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "SHM stride overflow"))?;
+    let stride_usize = usize::try_from(stride)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "SHM stride negative"))?;
+    let height_usize = usize::try_from(height)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "SHM height negative"))?;
+    let byte_len = stride_usize
+        .checked_mul(height_usize)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "SHM size overflow"))?;
+    if byte_len == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "SHM buffer length must be positive",
+        ));
+    }
+    let pool_size = i32::try_from(byte_len).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidInput, "SHM pool size exceeds i32::MAX")
+    })?;
+    Ok((stride, byte_len, pool_size))
+}
+
+/// Compute clamped physical `(width, height, scale_factor)` without integer overflow or
+/// negative `i32` casts even for hostile compositor `configure` / `preferred_scale` events.
+pub(super) fn compute_physical_dimensions(
+    logical_width: u32,
+    logical_height: u32,
+    buffer_scale_int: i32,
+    preferred_scale_120: Option<u32>,
+    has_viewport: bool,
+) -> (i32, i32, f64) {
+    let lw = logical_width.max(1);
+    let lh = logical_height.max(1);
+
+    if has_viewport
+        && let Some(scale_120) = preferred_scale_120
+        && scale_120 > 0
+    {
+        let pw = (u64::from(lw)
+            .saturating_mul(u64::from(scale_120))
+            .saturating_add(60)
+            / 120)
+            .clamp(1, i32::MAX as u64) as i32;
+        let ph = (u64::from(lh)
+            .saturating_mul(u64::from(scale_120))
+            .saturating_add(60)
+            / 120)
+            .clamp(1, i32::MAX as u64) as i32;
+        let factor = f64::from(scale_120) / 120.0;
+        return (pw, ph, factor);
+    }
+
+    let s = buffer_scale_int.clamp(1, 4);
+    let pw = i32::try_from(lw).unwrap_or(i32::MAX).saturating_mul(s).max(1);
+    let ph = i32::try_from(lh).unwrap_or(i32::MAX).saturating_mul(s).max(1);
+    (pw, ph, f64::from(s))
 }
 
 pub(super) fn select_free_slot_from_flags(busy_flags: &[bool]) -> Option<usize> {

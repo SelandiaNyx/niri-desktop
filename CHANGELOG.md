@@ -5,6 +5,23 @@ Versioning follows Semantic Versioning (`v0.2.0 → v1.0.0` roadmap in [docs/ROA
 
 ## [Unreleased]
 
+### Wave 22 Batch I101: Omni-Ray v9 (`ip`/`bits`/`hex`), `FocusTimer` Cycle Fix & Cross-Crate Daemon/CLI/Renderer Hardening (`2,339` `.rs` / `2,208` Tests!)
+- **Omni-Ray Offline Toolkit v9 (`niridesk-sys` + `niridesk-shell`)**:
+  - Added `apps_and_store/omniray_dev/sysadmin_tools/{data_tools,tests_v9}.rs`: IPv4/IPv6 scope classifier & PTR lookup (`ip`), `u64` bitfield inspector (`bits`), and UTF-8 <-> lowercase hex encoder/decoder (`hex`, rejecting unsafe control/Bidi/invalid sequences); wired in `omniray_dev/mod.rs` and `sysadmin_tools/mod.rs`.
+  - Added `niridesk-shell/src/surfaces/omniray/query_engine/tests_v9.rs` (wired in `mod.rs`) covering end-to-end queries, bare-word anti-hijack, unsafe hex rejection, and mode isolation.
+- **Shell & Studio cycle/timer/shutdown hardening**:
+  - Broke 13-widget `FocusTimer` GTK<->Rust strong cycle (`surfaces/quick_deck/focus_timer/{runtime,section_ui}.rs`).
+  - Tracked 650ms wallpaper hide timer (`daemon/domain_pipelines/wallpaper_events.rs`) and hardened shutdown timer cancellation across `daemon_loop.rs`, `prewarm.rs`, `policy.rs`, `timers_and_flush.rs`, and `gl_reclaim.rs`.
+  - Broke `coord -> theme_listeners -> coord` self-cycle & sanitized `niri_version` (`window/rebuild_ui.rs`), downgraded `tv_c` + canonical 17-char Bidi (`systemd_units/inspector_and_badges.rs`), and dropped `RefMut` before `id.remove()` (`task_manager/card_shell/state.rs`).
+- **Subprocess environment & daemon/CLI hardening**:
+  - Hardened `Command::new` (`env_clear()`, strict absolute `PATH`, `Stdio::null()`, bounded timeout/reap) across `niridesk-ctl/src/actions/color_picker.rs`, `niridesk-studio/.../onboarding_strip/card.rs`, `niridesk-design/.../gtk_portal.rs`, `niridesk-capture/.../clipboard_ocr.rs`, and `niridesk-capture/.../ipc_query.rs`.
+  - `niridesk-stage`: checked `scale_120`/size/offset math, finite floats & 17-char Bidi across `output_manager.rs`, `overlay_layout.rs`, `wayland_host/overlays.rs`, and `multi_output/geometry.rs`; extracted inline tests to `crates/niridesk-stage/src/overlay_layout_tests.rs` so `overlay_layout.rs` stays `<= 500` LoC.
+  - `niridesk-lock` & `niridesk-greeter`: fixed `wl_shm.create_pool` `i32` overflow wrap (`shm_surface.rs`), `HitRect::contains` infinite-width bypass, and PAM banner/detail Bidi sanitization.
+  - `niridesk-capture` & `niridesk-rgb`: fixed `pin_window` widget cycles, badge `SourceId`, non-finite steps/fields, and added `crates/niridesk-rgb/src/cli/sanitize.rs` (strict 6-digit hex, bounded args, 17-char Bidi).
+  - `niridesk-wallpaperd`: fixed FD UAF on initial `roundtrip` error path (`event_loop.rs`), validated `fallback_image` + snapshot rollback (`media_load.rs`), clamped `GL_INFO_LOG_LENGTH` (`gl_programs.rs`), and checked `u32 -> i32` viewport math (`output_state.rs`).
+- **Doc sync**: Synced `docs/FILE_MAP.md`, `docs/ARCHITECTURE.md`, `README.md`, `VALIDATION.md`, `HANDOVER.md`, and `CHANGELOG.md`.
+- **Verified**: `cargo clippy --workspace --all-targets --offline -- -D warnings` (0w, 0.48s), full release build (`cargo build --release --bins --offline`, 2m 44s; `niridesk-stage` 15.72s post-split), `./check.sh --config && ./check.sh --tests` exit 0 (**10 permanent gates green**, `10 docs, 0 broken links, 0 stale .rs refs`, `2,339` `.rs` / `1,892` prod / max `796` / max prod `500` / `307` `unsafe` 0 missing / `1,870` strict prod 0 unwrap/expect / `1,873` prod `150` Bidi files 0 incomplete / `SUITES=39 / 2,208 passed / 0 failed / 0 ignored` [+21 tests] / 8/8 `--self-test` green, `fast_init_ms=5`). Isolated 240 Hz headless Chaos Monkey (**both modes 5/5 zero warnings first try!**): **`CAIRO_SOLO` `ACTUAL_MRC=0`** (`p50=111 us`, `p95=4,898 us`, `p99=10,637 us`, `max=17,392 us`, `rss_delta_kib=2,724`, `fd_delta=0`, `SHELL_ISSUES=0`, `NIRI_ISSUES=0`) and **`VULKAN_FIRST` `ACTUAL_MRC=0`** (`p50=107 us`, `p95=5,801 us`, `p99=8,716 us`, `max=18,070 us`, `rss_delta_kib=212`, `fd_delta=0`, `SHELL_ISSUES=0`, `NIRI_ISSUES=0`).
+
 ### Wave 21 Batch I100 (Century Milestone): 10th Permanent `BIDI_PARITY` Gate, Omni-Ray v8 (`mac`/`jwt`/`html`), Atomic Staged Writes & Shell/Studio Timer/Cycle Sweep (`2,334` `.rs` / `2,187` Tests!)
 - **10th permanent regression gate (`tools/lib/check-rust-guards.sh`, `706` LoC)**:
   - Added pure-`awk` `BIDI_PARITY` gate reusing the full Rust lexical & `#[cfg(test)]` parser so any production Rust file containing `202A` or `202E` must also contain `200B`, `2060`, and `FEFF` (6/6 TP, 4/4 FP synthetic suite; **`1,871` files, `143` Bidi files audited, `0` failures**).

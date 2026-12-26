@@ -1,7 +1,12 @@
 //! GTK 3/4 `settings.ini` synchronization, `org.gnome.desktop.interface` portal mapping,
-//! and bounded live `gsettings` sync guarded by `PORTAL_SYNC_LOCK`.
+//! and bounded live `gsettings` sync (strict absolute-`PATH` lookup + sanitized env allowlist)
+//! guarded by `PORTAL_SYNC_LOCK`.
 
-use std::path::Path;
+use std::ffi::OsStr;
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::contrast::Rgb;
@@ -10,7 +15,68 @@ use crate::tokens::ResolvedTheme;
 
 use super::super::atomic_io::{live_user_config_home, sanitize_ini_unquoted};
 
+const SANITIZED_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin:/bin";
 static PORTAL_SYNC_LOCK: Mutex<()> = Mutex::new(());
+
+fn is_safe_abs_path(val: &OsStr) -> bool {
+    let bytes = val.as_bytes();
+    bytes.starts_with(b"/")
+        && !bytes.iter().any(|&b| b < 0x20 || b == 0x7f)
+        && !Path::new(val)
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+}
+
+fn is_safe_dbus_addr(val: &OsStr) -> bool {
+    let bytes = val.as_bytes();
+    !bytes.is_empty()
+        && !bytes.iter().all(u8::is_ascii_whitespace)
+        && !bytes.iter().any(|&b| b < 0x20 || b == 0x7f)
+}
+
+fn resolve_strict_bin_in_path(bin: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
+    if bin.is_empty()
+        || bin == "."
+        || bin == ".."
+        || bin.starts_with('-')
+        || bin.contains(['/', '\0'])
+    {
+        return None;
+    }
+    let path_var = path_var?;
+    std::env::split_paths(path_var).find_map(|dir| {
+        if dir.as_os_str().is_empty()
+            || !dir.is_absolute()
+            || dir.as_os_str().as_bytes().contains(&0)
+            || dir
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+        {
+            return None;
+        }
+        let candidate = dir.join(bin);
+        fs::metadata(&candidate)
+            .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+            .then_some(candidate)
+    })
+}
+
+fn apply_gsettings_env(cmd: &mut std::process::Command) {
+    cmd.env_clear()
+        .env("PATH", SANITIZED_PATH)
+        .env("LC_ALL", "C")
+        .env("NO_COLOR", "1");
+    if let Some(home) = std::env::var_os("HOME").filter(|v| is_safe_abs_path(v)) {
+        cmd.env("HOME", home);
+    }
+    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| is_safe_abs_path(v)) {
+        cmd.env("XDG_RUNTIME_DIR", dir);
+    }
+    if let Some(addr) = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").filter(|v| is_safe_dbus_addr(v))
+    {
+        cmd.env("DBUS_SESSION_BUS_ADDRESS", addr);
+    }
+}
 
 /// Canonical `org.gnome.desktop.interface` values synchronized with `xdg-desktop-portal`
 /// (`org.freedesktop.appearance` `color-scheme` / `accent-color`) so Wayland browsers
@@ -203,6 +269,11 @@ pub fn sync_gtk_settings_ini(
 ///
 /// Serialized by a process-wide mutex and never fails if `gsettings` or an optional key is absent.
 pub fn sync_gnome_desktop_portal_settings(theme: &ResolvedTheme) {
+    let Some(gsettings_bin) =
+        resolve_strict_bin_in_path("gsettings", std::env::var_os("PATH").as_deref())
+    else {
+        return;
+    };
     let settings = resolve_gnome_portal_settings(theme);
     let anim = if settings.enable_animations {
         "true"
@@ -217,8 +288,9 @@ pub fn sync_gnome_desktop_portal_settings(theme: &ResolvedTheme) {
         ("accent-color", settings.accent_color),
         ("enable-animations", anim),
     ] {
-        let mut cmd = std::process::Command::new("gsettings");
+        let mut cmd = std::process::Command::new(&gsettings_bin);
         cmd.args(["set", "org.gnome.desktop.interface", key, val]);
+        apply_gsettings_env(&mut cmd);
         match super::super::atomic_io::run_command_status_bounded(
             &mut cmd,
             std::time::Duration::from_millis(1500),

@@ -1,10 +1,9 @@
 //! Borderless GTK4 floating Pin-to-Screen sticker window runtime, Cairo canvas rendering,
 //! hover HUD, gestures, and keyboard shortcuts.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
-use std::time::Duration;
 
 use cairo::{Filter, ImageSurface};
 use gtk4::prelude::*;
@@ -15,7 +14,7 @@ use crate::error::CaptureError;
 use crate::output::{load_image_file_to_surface, surface_to_png_bytes};
 use crate::theme::CaptureTheme;
 
-use super::actions::{build_pin_actions, make_pin_btn};
+use super::actions::{build_badge_handlers, build_pin_actions, make_pin_btn};
 use super::state::{
     PIN_SCALE_STEP, PinSessionCounters, PinViewState, ScanInFlightGuard, clamp_pin_scale,
     ensure_capture_prgname, pin_window_title,
@@ -89,7 +88,7 @@ pub fn run_pin_window(
             let draw_h = f64::from(height.max(1));
             let sw = f64::from(surf.width().max(1));
             let sh = f64::from(surf.height().max(1));
-            let scale = view_c.borrow().scale;
+            let scale = clamp_pin_scale(view_c.borrow().scale);
 
             let _ = cr.save();
             cr.scale(draw_w / sw, draw_h / sh);
@@ -117,65 +116,30 @@ pub fn run_pin_window(
     badge_label.set_visible(false);
     overlay.add_overlay(&badge_label);
 
-    let toast_gen = Rc::new(Cell::new(0_u64));
-    let badge_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
-    let show_badge_sticky: Rc<dyn Fn(&str)> = {
-        let lbl = badge_label.clone();
-        let seq = Rc::clone(&toast_gen);
-        let timer = Rc::clone(&badge_timer);
-        Rc::new(move |msg: &str| {
-            if let Some(src) = timer.borrow_mut().take() {
-                src.remove();
-            }
-            // Bump generation so any earlier auto-hide timer cannot clear the sticky status badge.
-            let ticket = seq.get().wrapping_add(1);
-            seq.set(ticket);
-            lbl.set_text(msg);
-            lbl.set_visible(true);
-        })
-    };
-    let show_badge: Rc<dyn Fn(&str)> = {
-        let lbl = badge_label;
-        let seq = toast_gen;
-        let timer = Rc::clone(&badge_timer);
-        Rc::new(move |msg: &str| {
-            if let Some(src) = timer.borrow_mut().take() {
-                src.remove();
-            }
-            let ticket = seq.get().wrapping_add(1);
-            seq.set(ticket);
-            lbl.set_text(msg);
-            lbl.set_visible(true);
-            let lbl_hide = lbl.clone();
-            let seq_hide = Rc::clone(&seq);
-            let timer_hide = Rc::clone(&timer);
-            let src = glib::timeout_add_local_once(Duration::from_millis(1600), move || {
-                *timer_hide.borrow_mut() = None;
-                if seq_hide.get() == ticket {
-                    lbl_hide.set_visible(false);
-                }
-            });
-            *timer.borrow_mut() = Some(src);
-        })
-    };
-    {
-        let timer_destroy = Rc::clone(&badge_timer);
-        win.connect_destroy(move |_| {
-            if let Some(src) = timer_destroy.borrow_mut().take() {
-                src.remove();
-            }
-        });
-    }
+    let badge_handlers = build_badge_handlers(&badge_label);
+    let show_badge = badge_handlers.show;
+    let show_badge_sticky = badge_handlers.show_sticky;
     let scan_guard = ScanInFlightGuard::new();
-    let scan_buttons: Rc<RefCell<Vec<gtk4::Button>>> = Rc::new(RefCell::new(Vec::new()));
+    let scan_buttons: Rc<RefCell<Vec<glib::WeakRef<gtk4::Button>>>> =
+        Rc::new(RefCell::new(Vec::new()));
     let set_scan_buttons_sensitive: Rc<dyn Fn(bool)> = {
         let btns = Rc::clone(&scan_buttons);
         Rc::new(move |sensitive: bool| {
-            for b in btns.borrow().iter() {
-                b.set_sensitive(sensitive);
+            for weak in btns.borrow().iter() {
+                if let Some(b) = weak.upgrade() {
+                    b.set_sensitive(sensitive);
+                }
             }
         })
     };
+    {
+        let cancel_badge = badge_handlers.cancel;
+        let btns_destroy = Rc::clone(&scan_buttons);
+        win.connect_destroy(move |_| {
+            cancel_badge();
+            btns_destroy.borrow_mut().clear();
+        });
+    }
 
     // Subtle hover-only control bar (bottom-center).
     let hud_revealer = gtk4::Revealer::new();
@@ -212,10 +176,10 @@ pub fn run_pin_window(
     )));
 
     let apply_scale = {
-        let win_c = win.clone();
-        let canvas_c = canvas.clone();
+        let win_c = win.downgrade();
+        let canvas_c = canvas.downgrade();
         let view_c = Rc::clone(&view);
-        let scale_btn_c = scale_btn.clone();
+        let scale_btn_c = scale_btn.downgrade();
         let badge = Rc::clone(&show_badge);
         Rc::new(move |new_scale: f64| {
             let (w, h, label) = {
@@ -224,11 +188,17 @@ pub fn run_pin_window(
                 let (nw, nh) = v.window_dimensions(base_w, base_h);
                 (nw, nh, v.scale_label())
             };
-            canvas_c.set_content_width(w);
-            canvas_c.set_content_height(h);
-            win_c.set_default_size(w, h);
-            scale_btn_c.set_label(&label);
-            canvas_c.queue_draw();
+            if let Some(canvas_c) = canvas_c.upgrade() {
+                canvas_c.set_content_width(w);
+                canvas_c.set_content_height(h);
+                canvas_c.queue_draw();
+            }
+            if let Some(win_c) = win_c.upgrade() {
+                win_c.set_default_size(w, h);
+            }
+            if let Some(scale_btn_c) = scale_btn_c.upgrade() {
+                scale_btn_c.set_label(&label);
+            }
             badge(&label);
         })
     };
@@ -239,10 +209,12 @@ pub fn run_pin_window(
     }
 
     let do_close = {
-        let win_c = win.clone();
+        let win_c = win.downgrade();
         let loop_c = main_loop.clone();
         Rc::new(move || {
-            win_c.close();
+            if let Some(win_c) = win_c.upgrade() {
+                win_c.close();
+            }
             loop_c.quit();
         })
     };
@@ -282,8 +254,8 @@ pub fn run_pin_window(
         let f = Rc::clone(&actions.do_qr);
         qr_btn.connect_clicked(move |_| f());
     }
-    scan_buttons.borrow_mut().push(ocr_btn.clone());
-    scan_buttons.borrow_mut().push(qr_btn.clone());
+    scan_buttons.borrow_mut().push(ocr_btn.downgrade());
+    scan_buttons.borrow_mut().push(qr_btn.downgrade());
 
     let close_btn = make_pin_btn(
         "✕",
@@ -307,12 +279,20 @@ pub fn run_pin_window(
     // Reveal hover control bar smoothly when pointer enters the sticker; hide on leave.
     let motion = gtk4::EventControllerMotion::new();
     {
-        let rev = hud_revealer.clone();
-        motion.connect_enter(move |_, _, _| rev.set_reveal_child(true));
+        let rev = hud_revealer.downgrade();
+        motion.connect_enter(move |_, _, _| {
+            if let Some(rev) = rev.upgrade() {
+                rev.set_reveal_child(true);
+            }
+        });
     }
     {
-        let rev = hud_revealer.clone();
-        motion.connect_leave(move |_| rev.set_reveal_child(false));
+        let rev = hud_revealer.downgrade();
+        motion.connect_leave(move |_| {
+            if let Some(rev) = rev.upgrade() {
+                rev.set_reveal_child(false);
+            }
+        });
     }
     overlay.add_controller(motion);
 
@@ -320,19 +300,26 @@ pub fn run_pin_window(
     let drag = gtk4::GestureDrag::new();
     drag.set_button(1);
     {
-        let win_c = win.clone();
-        let canvas_c = canvas.clone();
+        let win_c = win.downgrade();
+        let canvas_c = canvas.downgrade();
         drag.connect_drag_begin(move |gesture, sx, sy| {
+            if !sx.is_finite() || !sy.is_finite() {
+                return;
+            }
+            let (Some(win_c), Some(canvas_c)) = (win_c.upgrade(), canvas_c.upgrade()) else {
+                return;
+            };
             let Some(surface) = win_c.surface() else {
                 return;
             };
             let Ok(toplevel) = surface.downcast::<gdk4::Toplevel>() else {
                 return;
             };
-            let pt = canvas_c
+            let (win_x, win_y) = canvas_c
                 .compute_point(&win_c, &gtk4::graphene::Point::new(sx as f32, sy as f32))
-                .map_or((sx, sy), |p| (f64::from(p.x()), f64::from(p.y())));
-            let (win_x, win_y) = pt;
+                .map(|p| (f64::from(p.x()), f64::from(p.y())))
+                .filter(|(x, y)| x.is_finite() && y.is_finite())
+                .unwrap_or((sx, sy));
             let timestamp = gesture.current_event_time();
             let device = gesture.current_event_device().or_else(|| {
                 gdk4::Display::default()
@@ -362,12 +349,12 @@ pub fn run_pin_window(
     // Scroll wheel adjusts opacity (`0.25..=1.00`); `Ctrl+Scroll` adjusts zoom scale (`0.25..=4.00`).
     let scroll = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
     {
-        let win_c = win.clone();
+        let win_c = win.downgrade();
         let view_c = Rc::clone(&view);
         let apply_c = Rc::clone(&apply_scale);
         let badge = Rc::clone(&show_badge);
         scroll.connect_scroll(move |ctrl, _dx, dy| {
-            if dy.abs() < f64::EPSILON {
+            if !dy.is_finite() || dy.abs() < f64::EPSILON {
                 return glib::Propagation::Proceed;
             }
             let step = if dy < 0.0 { 1.0 } else { -1.0 };
@@ -381,7 +368,9 @@ pub fn run_pin_window(
                     let op = v.step_opacity(step);
                     (op, v.opacity_label())
                 };
-                win_c.set_opacity(next_opacity);
+                if let Some(win_c) = win_c.upgrade() {
+                    win_c.set_opacity(next_opacity);
+                }
                 badge(&label);
             }
             glib::Propagation::Stop

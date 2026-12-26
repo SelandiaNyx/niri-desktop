@@ -83,6 +83,79 @@ pub const PIN_SCALE_STEP: f64 = 0.10;
 pub(super) const PIN_MIN_WINDOW_PX: i32 = 96;
 /// Maximum initial logical window edge length before clamping (prevents covering full 4K screen).
 const PIN_MAX_WINDOW_PX: i32 = 3840;
+/// Maximum character count retained for sanitized window title source names.
+pub(super) const MAX_PIN_TITLE_NAME_CHARS: usize = 128;
+/// Maximum character count retained for transient Pin status badge messages.
+pub(super) const MAX_PIN_BADGE_CHARS: usize = 160;
+/// Maximum byte length accepted for CLI `--opacity` / `--scale` numeric tokens.
+const MAX_NUMERIC_TOKEN_BYTES: usize = 64;
+/// Maximum character count echoed for invalid CLI numeric tokens in error messages.
+const MAX_CLI_ERR_ECHO_CHARS: usize = 64;
+
+/// Returns `true` for the canonical 17 invisible Unicode format/Bidi spoofing scalars.
+const fn is_bidi_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Strip ANSI CSI escapes, canonical 17-char Unicode Bidi/format scalars, and control characters
+/// from single-line Pin UI/error text, collapsing whitespace runs and capping length to `max_chars`.
+pub(super) fn sanitize_pin_text(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(raw.len().min(max_chars));
+    let mut chars = raw.chars().peekable();
+    let mut pending_space = false;
+    let mut count = 0_usize;
+
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                let _ = chars.next();
+                for seq_ch in chars.by_ref() {
+                    if ('@'..='~').contains(&seq_ch) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if is_bidi_format_char(ch) {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        if pending_space {
+            if count.saturating_add(1) >= max_chars {
+                break;
+            }
+            out.push(' ');
+            count += 1;
+            pending_space = false;
+        }
+        if count >= max_chars {
+            break;
+        }
+        out.push(ch);
+        count += 1;
+    }
+    out
+}
 
 /// Pure, unit-testable state model for Pin-to-Screen opacity and zoom scale.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -119,13 +192,23 @@ impl PinViewState {
     }
 
     /// Adjust opacity by `delta_steps` notches (positive raises opacity toward `1.00`).
+    /// Non-finite step counts are ignored so state is never reset unexpectedly.
     pub fn step_opacity(&mut self, delta_steps: f64) -> f64 {
+        if !delta_steps.is_finite() {
+            self.opacity = clamp_pin_opacity(self.opacity);
+            return self.opacity;
+        }
         self.opacity = clamp_pin_opacity(self.opacity + delta_steps * PIN_OPACITY_STEP);
         self.opacity
     }
 
     /// Adjust zoom scale by `delta_steps` ticks (positive zooms in toward `4.00×`).
+    /// Non-finite step counts are ignored so state is never reset unexpectedly.
     pub fn step_scale(&mut self, delta_steps: f64) -> f64 {
+        if !delta_steps.is_finite() {
+            self.scale = clamp_pin_scale(self.scale);
+            return self.scale;
+        }
         self.scale = clamp_pin_scale(self.scale + delta_steps * PIN_SCALE_STEP);
         self.scale
     }
@@ -138,10 +221,11 @@ impl PinViewState {
 
     /// Compute clamped GTK window dimensions `(width, height)` for a base image size.
     pub fn window_dimensions(&self, base_w: i32, base_h: i32) -> (i32, i32) {
-        let w = (f64::from(base_w.max(1)) * self.scale)
+        let scale = clamp_pin_scale(self.scale);
+        let w = (f64::from(base_w.max(1)) * scale)
             .round()
             .clamp(f64::from(PIN_MIN_WINDOW_PX), f64::from(PIN_MAX_WINDOW_PX)) as i32;
-        let h = (f64::from(base_h.max(1)) * self.scale)
+        let h = (f64::from(base_h.max(1)) * scale)
             .round()
             .clamp(f64::from(PIN_MIN_WINDOW_PX), f64::from(PIN_MAX_WINDOW_PX)) as i32;
         (w, h)
@@ -149,12 +233,12 @@ impl PinViewState {
 
     /// Formatted tabular opacity readout (e.g. `"85%"`).
     pub fn opacity_label(&self) -> String {
-        format!("{}%", (self.opacity * 100.0).round() as i32)
+        format!("{}%", (clamp_pin_opacity(self.opacity) * 100.0).round() as i32)
     }
 
     /// Formatted tabular scale readout (e.g. `"1.25×"` or `"1.0×"`).
     pub fn scale_label(&self) -> String {
-        let pct = (self.scale * 100.0).round() as i32;
+        let pct = (clamp_pin_scale(self.scale) * 100.0).round() as i32;
         if pct % 10 == 0 {
             format!("{:.1}×", f64::from(pct) / 100.0)
         } else {
@@ -181,38 +265,46 @@ pub fn clamp_pin_scale(value: f64) -> f64 {
 
 /// Parse a CLI opacity argument such as `"0.75"` or `"75%"` into clamped permille (`250..=1000`).
 pub fn parse_opacity_milli(raw: &str) -> Result<u16, CaptureError> {
+    let invalid = || {
+        CaptureError::Cli(format!(
+            "invalid --opacity value '{}'",
+            sanitize_pin_text(raw, MAX_CLI_ERR_ECHO_CHARS)
+        ))
+    };
     let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_NUMERIC_TOKEN_BYTES {
+        return Err(invalid());
+    }
     let parsed = if let Some(pct) = trimmed.strip_suffix('%') {
-        pct.trim()
-            .parse::<f64>()
-            .map(|v| v / 100.0)
-            .map_err(|_| CaptureError::Cli(format!("invalid --opacity value '{raw}'")))?
+        pct.trim().parse::<f64>().map(|v| v / 100.0).map_err(|_| invalid())?
     } else {
-        trimmed
-            .parse::<f64>()
-            .map_err(|_| CaptureError::Cli(format!("invalid --opacity value '{raw}'")))?
+        trimmed.parse::<f64>().map_err(|_| invalid())?
     };
     if !parsed.is_finite() {
-        return Err(CaptureError::Cli(format!("invalid --opacity value '{raw}'")));
+        return Err(invalid());
     }
     Ok((clamp_pin_opacity(parsed) * 1000.0).round() as u16)
 }
 
 /// Parse a CLI scale argument such as `"1.5"` or `"150%"` into clamped permille (`250..=4000`).
 pub fn parse_scale_milli(raw: &str) -> Result<u16, CaptureError> {
+    let invalid = || {
+        CaptureError::Cli(format!(
+            "invalid --scale value '{}'",
+            sanitize_pin_text(raw, MAX_CLI_ERR_ECHO_CHARS)
+        ))
+    };
     let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_NUMERIC_TOKEN_BYTES {
+        return Err(invalid());
+    }
     let parsed = if let Some(pct) = trimmed.strip_suffix('%') {
-        pct.trim()
-            .parse::<f64>()
-            .map(|v| v / 100.0)
-            .map_err(|_| CaptureError::Cli(format!("invalid --scale value '{raw}'")))?
+        pct.trim().parse::<f64>().map(|v| v / 100.0).map_err(|_| invalid())?
     } else {
-        trimmed
-            .parse::<f64>()
-            .map_err(|_| CaptureError::Cli(format!("invalid --scale value '{raw}'")))?
+        trimmed.parse::<f64>().map_err(|_| invalid())?
     };
     if !parsed.is_finite() {
-        return Err(CaptureError::Cli(format!("invalid --scale value '{raw}'")));
+        return Err(invalid());
     }
     Ok((clamp_pin_scale(parsed) * 1000.0).round() as u16)
 }
@@ -231,7 +323,10 @@ pub(super) struct PinSessionCounters {
 }
 
 pub(super) fn pin_window_title(locale: UiLocale, source_name: Option<&str>) -> String {
-    match (locale, source_name.filter(|s| !s.trim().is_empty())) {
+    let clean = source_name
+        .map(|s| sanitize_pin_text(s, MAX_PIN_TITLE_NAME_CHARS))
+        .filter(|s| !s.is_empty());
+    match (locale, clean) {
         (UiLocale::ZhCn, Some(name)) => format!("NiriDesk 贴图 — {name}"),
         (UiLocale::ZhCn, None) => "NiriDesk 贴图".to_string(),
         (UiLocale::EnUs, Some(name)) => format!("NiriDesk Pin — {name}"),

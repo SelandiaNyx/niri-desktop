@@ -81,7 +81,7 @@ impl WaylandOutputState {
             return (pw, ph, scale_120);
         }
         let s = self.integer_scale.clamp(1, 4) as u32;
-        (lw * s, lh * s, s * 120)
+        (lw.saturating_mul(s), lh.saturating_mul(s), s * 120)
     }
 
     pub(super) fn apply_surface_scale_state(&self) {
@@ -91,7 +91,10 @@ impl WaylandOutputState {
             && self.logical_height > 0
         {
             self.wl_surface.set_buffer_scale(1);
-            vp.set_destination(self.logical_width as i32, self.logical_height as i32);
+            vp.set_destination(
+                u32_to_i32_clamped(self.logical_width),
+                u32_to_i32_clamped(self.logical_height),
+            );
         } else {
             self.wl_surface
                 .set_buffer_scale(self.integer_scale.clamp(1, 4));
@@ -157,6 +160,11 @@ impl WaylandOutputState {
             self.wl_output.release();
         }
     }
+}
+
+/// Clamp a Wayland `u32` pixel dimension to non-negative `i32` without wrap-around.
+fn u32_to_i32_clamped(v: u32) -> i32 {
+    v.min(i32::MAX as u32) as i32
 }
 
 pub(super) fn apply_layer_to_output(out: &mut WaylandOutputState, layer: WallpaperLayer) {
@@ -245,8 +253,14 @@ impl Dispatch<wl_output::WlOutput, u32> for DaemonApp {
         };
         match event {
             wl_output::Event::Name { name } => {
-                if !name.trim().is_empty() {
-                    out.output_name = name;
+                let clean: String = name
+                    .chars()
+                    .filter(|&c| !c.is_control() && !super::is_bidi_format_char(c))
+                    .take(128)
+                    .collect();
+                let trimmed = clean.trim();
+                if !trimmed.is_empty() {
+                    out.output_name = trimmed.to_string();
                 }
             }
             wl_output::Event::Scale { factor } => {
@@ -256,7 +270,11 @@ impl Dispatch<wl_output::WlOutput, u32> for DaemonApp {
                     if out.configured {
                         let (pw, ph, _) = out.physical_geometry();
                         if let Some(ref mut rend) = out.renderer {
-                            let _ = rend.resize(&mut state.egl, pw as i32, ph as i32);
+                            let _ = rend.resize(
+                                &mut state.egl,
+                                u32_to_i32_clamped(pw),
+                                u32_to_i32_clamped(ph),
+                            );
                             if out.media_kind == Some(MediaKind::Image) {
                                 let _ = rend.render_static_into_curr(&mut state.egl, &out.display);
                             }
@@ -288,7 +306,11 @@ impl Dispatch<WpFractionalScaleV1, u32> for DaemonApp {
             if out.configured {
                 let (pw, ph, _) = out.physical_geometry();
                 if let Some(ref mut rend) = out.renderer {
-                    let _ = rend.resize(&mut state.egl, pw as i32, ph as i32);
+                    let _ = rend.resize(
+                        &mut state.egl,
+                        u32_to_i32_clamped(pw),
+                        u32_to_i32_clamped(ph),
+                    );
                     if out.media_kind == Some(MediaKind::Image) {
                         let _ = rend.render_static_into_curr(&mut state.egl, &out.display);
                     }
@@ -334,8 +356,8 @@ impl Dispatch<ZwlrLayerSurfaceV1, u32> for DaemonApp {
                         OutputSurfaceRenderer::new(
                             &mut state.egl,
                             surface_ptr,
-                            pw as i32,
-                            ph as i32,
+                            u32_to_i32_clamped(pw),
+                            u32_to_i32_clamped(ph),
                         )
                     } {
                         Ok(rend) => out.renderer = Some(rend),
@@ -348,7 +370,11 @@ impl Dispatch<ZwlrLayerSurfaceV1, u32> for DaemonApp {
                         }
                     }
                 } else if let Some(ref mut rend) = out.renderer {
-                    let _ = rend.resize(&mut state.egl, pw as i32, ph as i32);
+                    let _ = rend.resize(
+                        &mut state.egl,
+                        u32_to_i32_clamped(pw),
+                        u32_to_i32_clamped(ph),
+                    );
                     if out.media_kind == Some(MediaKind::Image) {
                         let _ = rend.render_static_into_curr(&mut state.egl, &out.display);
                     }
