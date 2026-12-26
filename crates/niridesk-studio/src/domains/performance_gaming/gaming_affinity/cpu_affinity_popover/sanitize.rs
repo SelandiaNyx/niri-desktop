@@ -34,21 +34,20 @@ pub(super) fn sorted_unique_ids(ids: &[u32]) -> Vec<u32> {
 ///
 /// Stale/offline IDs (e.g., after CPU hot-unplug or moving preferences across machines with
 /// different core counts) are dropped so the selection badge can never exceed online cores.
-/// If no saved IDs remain online (or no preference is saved), falls back to `all_online_ids`.
+/// When `online_set` is empty (degraded sysfs enumeration), returns an empty set so the badge
+/// stays `0 / 0` and unverified IDs cannot be applied against an empty topology.
+/// If no saved IDs remain online (or no preference is saved) on a non-empty host, falls back to
+/// `all_online_ids`.
 pub(super) fn initial_online_selection(
     saved_pref: Option<&[u32]>,
     online_set: &HashSet<u32>,
     all_online_ids: &[u32],
 ) -> HashSet<u32> {
+    if online_set.is_empty() {
+        return HashSet::new();
+    }
     if let Some(ids) = saved_pref.filter(|v| !v.is_empty()) {
-        let filtered: HashSet<u32> = if online_set.is_empty() {
-            ids.iter().copied().collect()
-        } else {
-            ids.iter()
-                .copied()
-                .filter(|id| online_set.contains(id))
-                .collect()
-        };
+        let filtered = filter_online_selection(ids, online_set);
         if !filtered.is_empty() {
             return filtered;
         }
@@ -58,15 +57,17 @@ pub(super) fn initial_online_selection(
 
 /// Filter a preset/target CPU ID slice to currently online cores (keeping an empty slice empty
 /// so explicit "Clear" stays cleared).
+///
+/// When `online_set` is empty (degraded sysfs enumeration), returns an empty set so callers
+/// never display or apply unverified CPU IDs exceeding online core count (`selected <= online`).
 pub(super) fn filter_online_selection(ids: &[u32], online_set: &HashSet<u32>) -> HashSet<u32> {
     if online_set.is_empty() {
-        ids.iter().copied().collect()
-    } else {
-        ids.iter()
-            .copied()
-            .filter(|id| online_set.contains(id))
-            .collect()
+        return HashSet::new();
     }
+    ids.iter()
+        .copied()
+        .filter(|id| online_set.contains(id))
+        .collect()
 }
 
 /// Compute overflow-safe `(col, row)` GTK grid coordinates for a linear CPU index.

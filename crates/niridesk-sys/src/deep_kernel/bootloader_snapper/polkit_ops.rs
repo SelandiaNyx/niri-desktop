@@ -174,7 +174,8 @@ pub fn build_snapper_create_polkit_args(
     }
     let clean_desc = description.trim();
     if clean_desc.is_empty()
-        || clean_desc.len() > 200
+        || clean_desc.len() > 800
+        || clean_desc.chars().count() > 200
         || clean_desc.chars().any(is_bidi_or_control)
     {
         return Err(SystemOpsError::Validation(

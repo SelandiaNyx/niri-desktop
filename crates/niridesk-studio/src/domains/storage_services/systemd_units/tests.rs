@@ -200,7 +200,10 @@ fn systemd_units_and_boot_profiler_copy_pass_single_language_audit() {
             let badge = format_boot_total_badge(ms, loc);
             assert_eq!(validate_single_language_copy(loc, &badge), Ok(()));
         }
-        for raw_ms in [0, 518, 999, 1_000, 2_733, 59_994, 60_000, 643_108] {
+        for raw_ms in [
+            0, 518, 999, 1_000, 2_733, 59_994, 59_995, 59_999, 60_000, 119_949, 119_950, 119_999,
+            643_108,
+        ] {
             let dur = format_duration_compact(raw_ms, loc);
             assert_eq!(validate_single_language_copy(loc, &dur), Ok(()));
         }
@@ -264,16 +267,21 @@ fn enablement_badge_spec_classifies_all_states_and_toggle_guards() {
 
 #[test]
 fn duration_boot_total_and_count_formatters_cover_exact_boundaries() {
-    let cases: [DurationCase; 10] = [
+    let cases: [DurationCase; 15] = [
         (0, "0毫秒", "0ms"),
         (1, "1毫秒", "1ms"),
         (999, "999毫秒", "999ms"),
         (1_000, "1.00秒", "1.00s"),
         (2_733, "2.73秒", "2.73s"),
         (59_994, "59.99秒", "59.99s"),
+        (59_995, "1分 0.0秒", "1m 0.0s"),
+        (59_999, "1分 0.0秒", "1m 0.0s"),
         (60_000, "1分 0.0秒", "1m 0.0s"),
         (61_500, "1分 1.5秒", "1m 1.5s"),
         (119_940, "1分 59.9秒", "1m 59.9s"),
+        (119_949, "1分 59.9秒", "1m 59.9s"),
+        (119_950, "2分 0.0秒", "2m 0.0s"),
+        (119_999, "2分 0.0秒", "2m 0.0s"),
         (643_108, "10分 43.1秒", "10m 43.1s"),
     ];
     for (ms, zh, en) in cases {
@@ -281,13 +289,15 @@ fn duration_boot_total_and_count_formatters_cover_exact_boundaries() {
         assert_eq!(format_duration_compact(ms, UiLocale::EnUs), en, "ms={ms}");
     }
 
-    // Current rounding behavior right below 60s boundaries (reported as prod bug in review):
-    // `59_999` rounds to `60.00s` and `119_999` rounds to `1m 60.0s` without carrying.
-    assert_eq!(format_duration_compact(59_999, UiLocale::EnUs), "60.00s");
-    assert_eq!(format_duration_compact(119_999, UiLocale::EnUs), "1m 60.0s");
-    // Ensure extreme values never panic or overflow.
-    assert!(!format_duration_compact(u64::MAX, UiLocale::EnUs).is_empty());
-    assert!(!format_duration_compact(u64::MAX, UiLocale::ZhCn).is_empty());
+    // Extreme values stay overflow-safe and exact in integer arithmetic (never `60.0s`).
+    assert_eq!(
+        format_duration_compact(u64::MAX, UiLocale::EnUs),
+        "307445734561825m 51.6s"
+    );
+    assert_eq!(
+        format_duration_compact(u64::MAX, UiLocale::ZhCn),
+        "307445734561825分 51.6秒"
+    );
 
     assert_eq!(format_boot_total_badge(Some(518), UiLocale::ZhCn), "总计 518毫秒");
     assert_eq!(format_boot_total_badge(Some(518), UiLocale::EnUs), "Total 518ms");
@@ -432,16 +442,22 @@ fn unit_display_and_error_sanitization_strip_all_17_bidi_controls_and_bound_leng
         }
     }
 
-    // Invisible-only unit name falls back to localized placeholder.
-    // Note: `localize_systemd_unit_label("", EnUs)` returns `"systemd.service"` directly,
-    // making `unit_rows.rs:75`'s `"Service unit"` fallback unreachable for `EnUs`, while `ZhCn`
-    // passes `validate_single_language_copy(ZhCn, "")` and hits `"服务单元"`.
+    // Empty and invisible-only unit names return `""` from `localize_systemd_unit_label` in both
+    // locales so callers' localized placeholders (`"服务单元"` / `"Service unit"`) trigger cleanly.
     let mut invisible_only = String::new();
     invisible_only.extend(ALL_17_BIDI_CHARS);
     invisible_only.extend(CONTROL_AND_WHITESPACE_CHARS);
+    assert_eq!(localize_systemd_unit_label("", UiLocale::ZhCn), "");
+    assert_eq!(localize_systemd_unit_label("", UiLocale::EnUs), "");
+    assert_eq!(localize_systemd_unit_label(&invisible_only, UiLocale::ZhCn), "");
+    assert_eq!(localize_systemd_unit_label(&invisible_only, UiLocale::EnUs), "");
+    assert_eq!(render_unit_display_label("", UiLocale::ZhCn), "服务单元");
+    assert_eq!(render_unit_display_label("", UiLocale::EnUs), "Service unit");
     assert_eq!(render_unit_display_label(&invisible_only, UiLocale::ZhCn), "服务单元");
-    assert_eq!(render_unit_display_label(&invisible_only, UiLocale::EnUs), "systemd.service");
+    assert_eq!(render_unit_display_label(&invisible_only, UiLocale::EnUs), "Service unit");
     assert_eq!(sanitize_single_line_optional(&invisible_only, TEST_UNIT_DISPLAY_CAP), None);
+    // Non-empty CJK unit name in `EnUs` still normalizes to `"systemd.service"` for single-language copy.
+    assert_eq!(localize_systemd_unit_label("中文服务.service", UiLocale::EnUs), "systemd.service");
 
     // Exact cap & scalar-safe truncation for multi-byte CJK unit/error strings.
     let long_unit = format!("{}.service", "a".repeat(200));

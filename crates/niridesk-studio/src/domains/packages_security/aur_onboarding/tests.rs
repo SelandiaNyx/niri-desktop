@@ -284,14 +284,17 @@ fn aur_url_input_validation_accepts_blank_or_https_and_rejects_malformed() {
         validate_aur_url_input("https://[2001:db8::1]:443/aur/", UiLocale::EnUs),
         Ok(Some("https://[2001:db8::1]:443/aur".to_string()))
     );
-    // IPv4 loopback stays allowed per `http_client` policy for local tests and LAN Arch caches.
+    // Both IPv4 and canonical IPv6 loopback stay allowed per `http_client` policy.
     assert_eq!(
         validate_aur_url_input("https://127.0.0.1/aur", UiLocale::EnUs),
         Ok(Some("https://127.0.0.1/aur".to_string()))
     );
-    // Current contract (bug in `niridesk-sys/src/http_client.rs:159-163`): `::1` matches
-    // `is_v4_compat` (`segs[..6] == [0; 6]`) -> `0.0.0.1` -> `octets()[0] == 0` and is rejected.
-    assert!(validate_aur_url_input("https://[::1]/aur", UiLocale::EnUs).is_err());
+    assert_eq!(
+        validate_aur_url_input("https://[::1]/aur", UiLocale::EnUs),
+        Ok(Some("https://[::1]/aur".to_string()))
+    );
+    // Unspecified IPv6 `::` stays blocked.
+    assert!(validate_aur_url_input("https://[::]/aur", UiLocale::EnUs).is_err());
 
     // Exact 256-byte ceiling passes; 257 bytes fails.
     let prefix = "https://aur.example.org/";

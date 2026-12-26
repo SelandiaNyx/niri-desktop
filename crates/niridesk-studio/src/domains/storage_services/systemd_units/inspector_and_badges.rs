@@ -68,17 +68,28 @@ pub(super) fn format_duration_compact(ms: u64, locale: UiLocale) -> String {
         };
     }
     if ms < 60_000 {
-        let secs = ms as f64 / 1000.0;
-        return match locale {
-            UiLocale::ZhCn => format!("{secs:.2}秒"),
-            UiLocale::EnUs => format!("{secs:.2}s"),
-        };
+        // Round to centiseconds in integer arithmetic first so values in 59_995–59_999ms
+        // promote cleanly to the minutes branch (`1m 0.0s`) instead of formatting as `60.00s`.
+        let centis = (ms / 10).saturating_add(u64::from((ms % 10) >= 5));
+        if centis < 6_000 {
+            let secs = centis / 100;
+            let frac = centis % 100;
+            return match locale {
+                UiLocale::ZhCn => format!("{secs}.{frac:02}秒"),
+                UiLocale::EnUs => format!("{secs}.{frac:02}s"),
+            };
+        }
     }
-    let mins = ms / 60_000;
-    let rem_s = (ms % 60_000) as f64 / 1000.0;
+    // Round to deciseconds with saturating integer arithmetic (exact up to `u64::MAX`, no float
+    // precision drift) so values in 119_950–119_999ms carry cleanly to `2m 0.0s`.
+    let decis = (ms / 100).saturating_add(u64::from((ms % 100) >= 50));
+    let mins = decis / 600;
+    let rem_ds = decis % 600;
+    let rem_secs = rem_ds / 10;
+    let rem_frac = rem_ds % 10;
     match locale {
-        UiLocale::ZhCn => format!("{mins}分 {rem_s:.1}秒"),
-        UiLocale::EnUs => format!("{mins}m {rem_s:.1}s"),
+        UiLocale::ZhCn => format!("{mins}分 {rem_secs}.{rem_frac}秒"),
+        UiLocale::EnUs => format!("{mins}m {rem_secs}.{rem_frac}s"),
     }
 }
 

@@ -4,7 +4,7 @@
 //! - Bounded `LRU(4)` CPU `gdk4::MemoryTexture` album art cache (`AlbumArtCache`) cleared on
 //!   surface `unrealize` so zero DMA-BUF textures linger while hidden.
 //! - Strict local `file://` album art path validator (`validate_local_art_path`) rejecting remote
-//!   URLs, `..` traversal, non-image extensions, directories, and oversized (`> 8 MiB`) files.
+//!   URLs, `..` traversal, non-image extensions, symlinks, directories, and oversized (`> 8 MiB`) files.
 //! - Bounded synchronous RGBA8 pixbuf decoder (`decode_album_art_rgba`) meant for `gio::spawn_blocking`.
 //! - Tabular microsecond time formatters (`format_mpris_time_us`, `format_mpris_elapsed_total`).
 //! - Whitespace-first bounded Unicode Bidi/BOM/control sanitizer (`sanitize_mpris_text`) and
@@ -193,7 +193,7 @@ pub(crate) fn format_mpris_elapsed_total(pos_us: i64, len_us: Option<i64>) -> St
 
 /// Strictly validate a local `file://` MPRIS `mpris:artUrl` against safe path rules.
 /// Rejects remote URLs (`http://`, `https://`, `data:`), remote hosts, NUL bytes, non-image
-/// extensions, directories, and oversized files (`> 8 MiB`).
+/// extensions, symlinks, directories, and oversized files (`> 8 MiB`).
 pub(crate) fn validate_local_art_path(art_url: &str) -> Option<PathBuf> {
     let rest = art_url.trim().strip_prefix("file://")?;
     let raw_path = if rest.starts_with('/') {
@@ -224,7 +224,8 @@ fn validate_decoded_art_path(raw_path: &str) -> Option<PathBuf> {
     ) {
         return None;
     }
-    let meta = std::fs::metadata(&path).ok()?;
+    // Use symlink_metadata so symlinks are never followed (regular files only, never S_IFLNK).
+    let meta = std::fs::symlink_metadata(&path).ok()?;
     if !meta.is_file() || meta.len() > MAX_ALBUM_ART_FILE_BYTES {
         return None;
     }
@@ -267,4 +268,34 @@ pub(crate) fn decode_album_art_rgba(path: &Path, max_px: i32) -> Option<(Vec<u8>
         return None;
     }
     Some((rgba, w_i, h_i))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_local_art_path;
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_local_art_path_rejects_symlinks_and_accepts_regular_files() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "niridesk-mpris-symlink-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let target = dir.join("real.png");
+        let link = dir.join("link.png");
+        std::fs::write(&target, b"stub-png").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let target_url = format!("file://{}", target.display());
+        let link_url = format!("file://{}", link.display());
+        assert_eq!(validate_local_art_path(&target_url), Some(target));
+        assert_eq!(validate_local_art_path(&link_url), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

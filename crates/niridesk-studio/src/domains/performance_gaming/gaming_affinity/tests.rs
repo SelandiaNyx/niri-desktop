@@ -248,7 +248,7 @@ fn cpu_topology_badge_covers_all_four_architecture_modes_and_extremes() {
         (hybrid_no_ht_topo(), "4 P 核 · 4 E 核", "4 P-Cores · 4 E-Cores"),
         (homogeneous_smt_topo(), "4 物理核 · 4 超线程", "4 Physical · 4 HT"),
         (homogeneous_no_smt_topo(), "6 物理核", "6 Cores"),
-        (single_core, "1 物理核", "1 Cores"),
+        (single_core, "1 物理核", "1 Core"),
         (empty_topo, "0 物理核", "0 Cores"),
         (many_core, "64 P 核 · 64 E 核 · 64 超线程", "64 P · 64 E · 64 HT"),
     ];

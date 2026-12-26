@@ -64,10 +64,10 @@ pub(super) fn normalize_token(
         && b.bytes().all(|c| c.is_ascii_digit())
         && ((a.len() == 3 && b.len() == 3) || (a.len() == 4 && b.len() == 4))
     {
-        // Reject calendar-like `YYYY-MM` or phone tails attached to another hyphen/plus.
+        // Reject calendar-like `YYYY-MMDD` dates or phone tails attached to another hyphen/plus.
         let before = text[..start].chars().next_back();
         let after = text[end..].chars().next();
-        if before == Some('+') || after == Some('-') {
+        if before == Some('+') || after == Some('-') || (a.len() == 4 && is_year_mmdd(a, b)) {
             return None;
         }
         let mut combined = String::with_capacity(a.len() + b.len());
@@ -106,7 +106,8 @@ pub(super) fn normalize_token(
     // Reject tokens that look like `123px`, `100mb`, `2026q1`, `1999usd`, `50fps`, `v2026` etc.
     let lower = raw.to_ascii_lowercase();
     if [
-        "px", "rem", "em", "kb", "mb", "gb", "tb", "hz", "ms", "usd", "cny", "rmb", "eur", "gbp",
+        "px", "rem", "em", "kb", "mb", "gb", "tb", "hz", "ms", "fps", "q1", "q2", "q3", "q4",
+        "usd", "cny", "rmb", "eur", "gbp",
     ]
     .iter()
     .any(|suf| lower.ends_with(suf))
@@ -118,4 +119,25 @@ pub(super) fn normalize_token(
         return None;
     }
     Some((raw.to_string(), false))
+}
+
+/// Return `true` when two 4-digit ASCII slices form a calendar `YYYY-MMDD` date (`1900..=2099`,
+/// valid month `01..=12`, and valid day within that month).
+fn is_year_mmdd(year_str: &str, mmdd: &str) -> bool {
+    let Ok(year) = year_str.parse::<u16>() else {
+        return false;
+    };
+    if !(1900..=2099).contains(&year) {
+        return false;
+    }
+    let (Ok(month), Ok(day)) = (mmdd[..2].parse::<u8>(), mmdd[2..].parse::<u8>()) else {
+        return false;
+    };
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => 29,
+        _ => return false,
+    };
+    (1..=max_day).contains(&day)
 }

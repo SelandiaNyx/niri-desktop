@@ -8,7 +8,10 @@
 //!   payloads stay linear `O(N)` and never panic on char boundaries.
 //! - **Explicitly does NOT do**: Cue discovery, tokenization, or final candidate ranking.
 
-use super::cues::{CURRENCY_SUFFIXES, EN_STRONG_CUES, NON_OTP_ID_MARKERS, ZH_STRONG_CUES};
+use super::cues::{
+    CURRENCY_SUFFIXES, EN_STRONG_CUES, NON_OTP_ID_MARKERS, ZH_STRONG_CUES, ends_with_valid_otp_cue,
+    is_bidi_or_invisible, is_ignorable_separator, rfind_in_window_bounded,
+};
 use super::{ceil_char_boundary, floor_char_boundary};
 
 /// Return `true` when immediate neighbors or the local 28-byte prefix disqualify the token.
@@ -22,8 +25,12 @@ pub(super) fn is_rejected_by_neighbors(
 ) -> bool {
     let before = &text[..start];
     let after = &text[end..];
-    let prev_char = before.chars().next_back();
-    let next_char = after.chars().next();
+    // Strip canonical Bidi/invisible format chars when inspecting immediate neighbors so injected
+    // zero-width characters cannot bypass currency, punctuation, `0x`, or colon guards.
+    let before_no_bidi = before.trim_end_matches(is_bidi_or_invisible);
+    let after_no_bidi = after.trim_start_matches(is_bidi_or_invisible);
+    let prev_char = before_no_bidi.chars().next_back();
+    let next_char = after_no_bidi.chars().next();
 
     // Reject URLs, file paths, emails, query strings, and hex prefixes (`0x...`).
     if matches!(
@@ -33,7 +40,7 @@ pub(super) fn is_rejected_by_neighbors(
         return true;
     }
     if prev_char == Some('.')
-        && before
+        && before_no_bidi
             .trim_end_matches(|c: char| c.is_ascii_digit())
             .ends_with('.')
     {
@@ -42,7 +49,9 @@ pub(super) fn is_rejected_by_neighbors(
     }
     if let Some(prev_ch) = prev_char
         && (prev_ch == 'x' || prev_ch == 'X')
-        && before[..before.len() - prev_ch.len_utf8()].ends_with('0')
+        && before_no_bidi[..before_no_bidi.len() - prev_ch.len_utf8()]
+            .trim_end_matches(is_bidi_or_invisible)
+            .ends_with('0')
     {
         return true;
     }
@@ -53,9 +62,16 @@ pub(super) fn is_rejected_by_neighbors(
         return true;
     }
     if prev_char == Some(':') {
-        // Time `14:3000` or port `:8080`
-        let before_colon = before[..before.len() - 1].chars().next_back();
-        if before_colon.is_some_and(|c| c.is_ascii_alphanumeric()) {
+        // Reject time `14:3000`, port `localhost:8080`, and URL scheme `http:482913`, while
+        // allowing no-space English cue forms such as `OTP:482913`, `code:482913`, and `PIN:8420`.
+        let colon_start = before_no_bidi.len() - 1;
+        let before_colon = before_no_bidi[..colon_start]
+            .trim_end_matches(is_bidi_or_invisible)
+            .chars()
+            .next_back();
+        if before_colon.is_some_and(|c| c.is_ascii_alphanumeric())
+            && !ends_with_valid_otp_cue(lower, colon_start)
+        {
             return true;
         }
     }
@@ -65,7 +81,7 @@ pub(super) fn is_rejected_by_neighbors(
     }
 
     // Reject prices: currency symbol before or decimal cents / currency unit after.
-    let before_trim = before.trim_end();
+    let before_trim = before.trim_end_matches(is_ignorable_separator);
     if before_trim
         .chars()
         .next_back()
@@ -73,14 +89,16 @@ pub(super) fn is_rejected_by_neighbors(
     {
         return true;
     }
-    if after.starts_with('.')
-        && after
-            .get(1..3)
-            .is_some_and(|s| s.bytes().all(|b| b.is_ascii_digit()))
+    if after_no_bidi.starts_with('.')
+        && after_no_bidi[1..]
+            .trim_start_matches(is_bidi_or_invisible)
+            .as_bytes()
+            .get(..2)
+            .is_some_and(|b| b.iter().all(u8::is_ascii_digit))
     {
         return true;
     }
-    let after_lower_trim = lower[end..].trim_start();
+    let after_lower_trim = lower[end..].trim_start_matches(is_ignorable_separator);
     if CURRENCY_SUFFIXES
         .iter()
         .any(|suf| after_lower_trim.starts_with(suf))
@@ -106,43 +124,79 @@ pub(super) fn is_rejected_by_neighbors(
         return true;
     }
 
-    // Reject space-separated Chinese/international phone numbers (`138 0013 8000`).
+    // Reject space-separated Chinese/international phone numbers (`138 0013 8000`) by walking all
+    // adjacent digit groups left and right so trailing groups (`8000`) cannot evade the 10-digit cap.
     if is_numeric_only {
-        let prev_digits = before
-            .trim_end()
-            .chars()
-            .rev()
-            .take_while(char::is_ascii_digit)
-            .count();
-        let next_digits = after
-            .trim_start()
-            .chars()
-            .take_while(char::is_ascii_digit)
-            .count();
-        if prev_digits + normalized.len() + next_digits >= 10 {
+        let needed = 10usize.saturating_sub(normalized.len());
+        let prev_digits = count_adjacent_digits_left(before, needed);
+        let remaining = needed.saturating_sub(prev_digits);
+        if remaining == 0 || count_adjacent_digits_right(after, remaining) >= remaining {
             return true;
         }
     }
 
     // Reject numbers immediately tagged as order/tracking/phone IDs unless an OTP cue sits even
-    // closer right before the token (e.g. "订单已发出，登录验证码 482913").
+    // closer right before the token (e.g. "订单已发出，登录验证码 482913"). ASCII markers and cues
+    // enforce word boundaries against the full `lower` string (`"tel"` != `"hotel"`, `"pin"` != `"spin"`).
     let window_start = floor_char_boundary(lower, start.saturating_sub(28));
-    let prefix_window = &lower[window_start..start];
-    let has_local_non_otp = NON_OTP_ID_MARKERS.iter().any(|m| prefix_window.contains(m));
-    if has_local_non_otp {
+    let local_bad_pos = NON_OTP_ID_MARKERS
+        .iter()
+        .filter_map(|m| rfind_in_window_bounded(lower, window_start, start, m))
+        .max();
+    if let Some(bp) = local_bad_pos {
         let local_otp_pos = ZH_STRONG_CUES
             .iter()
-            .filter_map(|c| prefix_window.rfind(c))
-            .chain(EN_STRONG_CUES.iter().filter_map(|c| prefix_window.rfind(c)))
+            .filter_map(|c| rfind_in_window_bounded(lower, window_start, start, c))
+            .chain(
+                EN_STRONG_CUES
+                    .iter()
+                    .filter_map(|c| rfind_in_window_bounded(lower, window_start, start, c)),
+            )
             .max();
-        let local_bad_pos = NON_OTP_ID_MARKERS
-            .iter()
-            .filter_map(|m| prefix_window.rfind(m))
-            .max();
-        if local_bad_pos.is_some_and(|bp| local_otp_pos.is_none_or(|op| op < bp)) {
+        if local_otp_pos.is_none_or(|op| op < bp) {
             return true;
         }
     }
 
     false
+}
+
+/// Count consecutive ASCII digits in whitespace/Bidi-separated groups immediately before the end
+/// of `s`, stopping early once `total >= limit`.
+fn count_adjacent_digits_left(mut s: &str, limit: usize) -> usize {
+    let mut total = 0;
+    while total < limit {
+        s = s.trim_end_matches(is_ignorable_separator);
+        let group_len = s.chars().rev().take_while(char::is_ascii_digit).count();
+        if group_len == 0 {
+            break;
+        }
+        total += group_len;
+        // ASCII digits are 1 byte each, so `s.len() - group_len` is always a UTF-8 char boundary.
+        s = &s[..s.len() - group_len];
+        if !s.chars().next_back().is_some_and(is_ignorable_separator) {
+            break;
+        }
+    }
+    total
+}
+
+/// Count consecutive ASCII digits in whitespace/Bidi-separated groups immediately after the start
+/// of `s`, stopping early once `total >= limit`.
+fn count_adjacent_digits_right(mut s: &str, limit: usize) -> usize {
+    let mut total = 0;
+    while total < limit {
+        s = s.trim_start_matches(is_ignorable_separator);
+        let group_len = s.chars().take_while(char::is_ascii_digit).count();
+        if group_len == 0 {
+            break;
+        }
+        total += group_len;
+        // ASCII digits are 1 byte each, so `group_len` is always a UTF-8 char boundary.
+        s = &s[group_len..];
+        if !s.chars().next().is_some_and(is_ignorable_separator) {
+            break;
+        }
+    }
+    total
 }

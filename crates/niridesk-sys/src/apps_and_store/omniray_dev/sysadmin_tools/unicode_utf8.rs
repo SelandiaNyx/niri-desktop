@@ -26,21 +26,38 @@ fn invisible_or_bidi_char_label(ch: char) -> Option<&'static str> {
         '\u{00A0}' => Some("NBSP"),
         '\u{00AD}' => Some("SHY"),
         '\u{061C}' => Some("ALM"),
+        '\u{1680}' => Some("OGHAM SPACE"),
+        '\u{2000}' => Some("EN QUAD"),
+        '\u{2001}' => Some("EM QUAD"),
+        '\u{2002}' => Some("EN SPACE"),
+        '\u{2003}' => Some("EM SPACE"),
+        '\u{2004}' => Some("3/EM SPACE"),
+        '\u{2005}' => Some("4/EM SPACE"),
+        '\u{2006}' => Some("6/EM SPACE"),
+        '\u{2007}' => Some("FIG SPACE"),
+        '\u{2008}' => Some("PUNCT SPACE"),
+        '\u{2009}' => Some("THIN SPACE"),
+        '\u{200A}' => Some("HAIR SPACE"),
         '\u{200B}' => Some("ZWSP"),
         '\u{200C}' => Some("ZWNJ"),
         '\u{200D}' => Some("ZWJ"),
         '\u{200E}' => Some("LRM"),
         '\u{200F}' => Some("RLM"),
+        '\u{2028}' => Some("LS"),
+        '\u{2029}' => Some("PS"),
         '\u{202A}' => Some("LRE"),
         '\u{202B}' => Some("RLE"),
         '\u{202C}' => Some("PDF"),
         '\u{202D}' => Some("LRO"),
         '\u{202E}' => Some("RLO"),
+        '\u{202F}' => Some("NNBSP"),
+        '\u{205F}' => Some("MMSP"),
         '\u{2060}' => Some("WJ"),
         '\u{2066}' => Some("LRI"),
         '\u{2067}' => Some("RLI"),
         '\u{2068}' => Some("FSI"),
         '\u{2069}' => Some("PDI"),
+        '\u{3000}' => Some("IDEO SPACE"),
         '\u{FEFF}' => Some("BOM"),
         _ => None,
     }
@@ -79,6 +96,8 @@ pub(in crate::apps_and_store::omniray_dev) fn eval_unicode_char(arg: &str) -> Op
         lbl.to_string()
     } else if ch == ' ' {
         "SPACE".to_string()
+    } else if ch.is_whitespace() {
+        "WS".to_string()
     } else {
         ch.to_string()
     };

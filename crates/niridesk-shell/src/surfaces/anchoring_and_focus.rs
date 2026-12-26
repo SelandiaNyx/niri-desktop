@@ -354,9 +354,10 @@ where
                 && win.is_visible()
                 && !win.is_active()
             {
-                if gtk4_layer_shell::is_supported()
-                    && win.keyboard_mode() == KeyboardMode::Exclusive
-                {
+                // Never call `win.present()` on a layer-shell surface: GTK4 requests an
+                // `xdg_activation_v1` token synchronously (`wl_display_dispatch_queue()`),
+                // risking an indefinite hang while `KeyboardMode::Exclusive` already grants focus.
+                if !gtk4_layer_shell::is_supported() {
                     win.present();
                 }
                 let _ = t.grab_focus();

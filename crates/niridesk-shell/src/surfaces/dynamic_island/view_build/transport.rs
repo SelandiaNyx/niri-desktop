@@ -46,7 +46,8 @@ pub(super) fn compute_optimistic_seek_us(
     offset_us: i64,
     length_us: Option<i64>,
 ) -> i64 {
-    let elapsed_us = elapsed_since.map_or(0_i64, |d| i64::try_from(d.as_micros()).unwrap_or(0));
+    let elapsed_us =
+        elapsed_since.map_or(0_i64, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX));
     let cur_est = base_pos_us.saturating_add(elapsed_us);
     clamp_mpris_seek_position_us(cur_est.saturating_add(offset_us), length_us)
 }

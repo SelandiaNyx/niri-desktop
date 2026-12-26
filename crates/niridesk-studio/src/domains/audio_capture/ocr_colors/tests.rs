@@ -24,13 +24,12 @@ use super::swatch_detail::{
     OCR_COLUMN_MIN_WIDTH, OCR_TEXT_MIN_HEIGHT, SWATCH_CHIP_PX, SWATCH_GRID_MAX_COLS,
     SWATCH_GRID_MIN_COLS, SWATCH_WELL_PX,
 };
+use super::{SWATCH_RING_CAPACITY, format_clamped_swatch_count_badge};
 use crate::domains::BadgeKind;
 
 type DesignLocale = niridesk_design::UiLocale;
 type BadgeMatrixRow = (bool, bool, bool, BadgeKind, &'static str, &'static str);
 type SanitizeCase = (&'static str, usize, &'static str);
-
-const SWATCH_RING_CAPACITY: usize = 24;
 
 /// Canonical 17 Unicode Bidi override/isolate/mark and invisible format code points.
 const ALL_17_BIDI_CHARS: [char; 17] = [
@@ -189,8 +188,8 @@ fn ocr_tooltip_swatch_badges_and_cancel_error_obey_single_language_copy() {
             assert!(tip.contains(expected_engine));
         }
 
-        // Formatter itself does not clamp >24; callers (`wiring.rs:273`) clamp, while `mod.rs:75`
-        // passes raw `initial.color_swatches.len()`.
+        // Raw formatter reflects its input; production callers (`mod.rs` via
+        // `format_clamped_swatch_count_badge`, and `wiring.rs`) clamp to `SWATCH_RING_CAPACITY`.
         for n in [0, 1, 5, SWATCH_RING_CAPACITY, 25, usize::MAX] {
             let stxt = format_swatch_count_badge(n, loc);
             assert_eq!(
@@ -199,6 +198,16 @@ fn ocr_tooltip_swatch_badges_and_cancel_error_obey_single_language_copy() {
             );
             assert!(stxt.contains(&n.to_string()));
             assert!(stxt.contains("/ 24"));
+
+            let clamped = format_clamped_swatch_count_badge(n, loc);
+            assert_eq!(
+                niridesk_design::validate_single_language_copy(d_loc, &clamped),
+                Ok(())
+            );
+            assert_eq!(
+                clamped,
+                format_swatch_count_badge(n.min(SWATCH_RING_CAPACITY), loc)
+            );
         }
 
         let cancelled = format_pick_color_error(&PickColorErr::Cancelled, loc);
@@ -214,6 +223,14 @@ fn ocr_tooltip_swatch_badges_and_cancel_error_obey_single_language_copy() {
     );
     assert_eq!(
         format_swatch_count_badge(24, UiLocale::EnUs),
+        "24 / 24 Swatches"
+    );
+    assert_eq!(
+        format_clamped_swatch_count_badge(25, UiLocale::ZhCn),
+        "已存 24 / 24 色"
+    );
+    assert_eq!(
+        format_clamped_swatch_count_badge(usize::MAX, UiLocale::EnUs),
         "24 / 24 Swatches"
     );
     assert_eq!(

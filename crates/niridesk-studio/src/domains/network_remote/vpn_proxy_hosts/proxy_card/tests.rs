@@ -286,27 +286,49 @@ fn mask_proxy_credentials_redacts_real_validate_proxy_url_debug_errors() {
 }
 
 #[test]
-fn mask_proxy_credentials_known_edge_cases_do_not_panic_and_document_current_boundaries() {
-    // Known prod bug (reported, not edited here): `find_authority_end` (`sanitize.rs:39`) stops
-    // at '/', '?', and '#' even when followed by '@host:port', and `sanitize.rs:42` stops at a
-    // nested "://" before the real '@' in a password. Verify non-panicking current output so
-    // any future fix can flip these assertions directly.
-    for (url, expected_fragment) in [
+fn mask_proxy_credentials_redacts_delimiters_nested_schemes_and_sibling_edges() {
+    // Real `validate_proxy_url` Debug errors containing '/', '?', '#', or nested "://" inside
+    // passwords MUST redact all credentials while keeping host:port intact (zero secret leak).
+    for (url, leaked_parts, expected_fragment) in [
         (
             "http://alice:pa/ss@127.0.0.1:7890",
-            "http://alice:pa/ss@127.0.0.1:7890",
+            &["alice", "pa/ss"][..],
+            "http://***@127.0.0.1:7890",
         ),
         (
             "http://alice:pa?ss@127.0.0.1:7890",
-            "http://alice:pa?ss@127.0.0.1:7890",
+            &["alice", "pa?ss"][..],
+            "http://***@127.0.0.1:7890",
         ),
         (
             "http://alice:pa#ss@127.0.0.1:7890",
-            "http://alice:pa#ss@127.0.0.1:7890",
+            &["alice", "pa#ss"][..],
+            "http://***@127.0.0.1:7890",
         ),
         (
             "http://alice:http://pass@127.0.0.1:7890",
-            "http://alice:http://pass@127.0.0.1:7890",
+            &["alice", "http://pass"][..],
+            "http://***@127.0.0.1:7890",
+        ),
+        (
+            "http://alice:1234/56@127.0.0.1:7890/leak",
+            &["alice", "1234/56"][..],
+            "http://***@127.0.0.1:7890/leak",
+        ),
+        (
+            "http://alice:pa/ss@127.0.0.1:7890/sub?email=a@b.com",
+            &["alice", "pa/ss"][..],
+            "http://***@127.0.0.1:7890/sub?email=a@b.com",
+        ),
+        (
+            "http://alice:pa/ss@[::1]:1080/leak",
+            &["alice", "pa/ss"][..],
+            "http://***@[::1]:1080/leak",
+        ),
+        (
+            "http://alice:pa/ss@proxy.local",
+            &["alice", "pa/ss"][..],
+            "http://***@proxy.local",
         ),
     ] {
         let raw_err = validate_proxy_url(url)
@@ -315,26 +337,83 @@ fn mask_proxy_credentials_known_edge_cases_do_not_panic_and_document_current_bou
             .unwrap_or_default();
         assert!(!raw_err.is_empty(), "expected validation error for {url}");
         let out = mask_proxy_credentials(&raw_err);
-        assert!(out.contains(expected_fragment), "unexpected output: {out}");
+        for leaked in leaked_parts {
+            assert!(!out.contains(leaked), "leaked {leaked:?} in {out}");
+        }
+        assert!(out.contains(expected_fragment), "missing {expected_fragment:?} in {out}");
+
+        let ui_zh = format_proxy_validation_error(&raw_err, UiLocale::ZhCn);
+        for leaked in leaked_parts {
+            assert!(!ui_zh.contains(leaked), "leaked {leaked:?} in {ui_zh}");
+        }
+        assert!(ui_zh.contains(expected_fragment), "missing {expected_fragment:?} in {ui_zh}");
     }
 
-    // Known prod edge cases (reported, not edited here):
-    // - `sanitize.rs:47` terminates unquoted URLs on ',', ';', ')', '>'.
+    // Sibling edges:
+    // - Unquoted delimiters ',', ';', ')', '>' inside passwords before '@host:port'.
     assert_eq!(
         mask_proxy_credentials("http://alice:pa,ss@127.0.0.1:7890"),
-        "http://alice:pa,ss@127.0.0.1:7890"
+        "http://***@127.0.0.1:7890"
     );
-    // - `sanitize.rs:34` only skips backslash escapes when `q == '"'`, not single quotes.
+    assert_eq!(
+        mask_proxy_credentials("http://alice:pa;ss@127.0.0.1:7890"),
+        "http://***@127.0.0.1:7890"
+    );
+    assert_eq!(
+        mask_proxy_credentials("http://alice:pa)ss@127.0.0.1:7890"),
+        "http://***@127.0.0.1:7890"
+    );
+    assert_eq!(
+        mask_proxy_credentials("http://alice:pa>ss@127.0.0.1:7890"),
+        "http://***@127.0.0.1:7890"
+    );
+    // - Unquoted sibling URLs separated by delimiters must NOT swallow the earlier URL.
+    assert_eq!(
+        mask_proxy_credentials("http://127.0.0.1:7890,http://alice:pw@127.0.0.1:8080"),
+        "http://127.0.0.1:7890,http://***@127.0.0.1:8080"
+    );
+    assert_eq!(
+        mask_proxy_credentials("http://alice:pw@127.0.0.1:7890,foo,http://bob:pw2@127.0.0.1:8080"),
+        "http://***@127.0.0.1:7890,foo,http://***@127.0.0.1:8080"
+    );
+    assert_eq!(
+        mask_proxy_credentials("http://alice:pa,ss@127.0.0.1:7890,http://bob:pw2@127.0.0.1:8080"),
+        "http://***@127.0.0.1:7890,http://***@127.0.0.1:8080"
+    );
+    // - Unquoted delimiters '/', '?', '#', and nested '://' before '@host:port'.
+    assert_eq!(
+        mask_proxy_credentials("http://alice:pa/ss@127.0.0.1:7890"),
+        "http://***@127.0.0.1:7890"
+    );
+    assert_eq!(
+        mask_proxy_credentials("http://alice:http://pass@127.0.0.1:7890"),
+        "http://***@127.0.0.1:7890"
+    );
+    // - Quoted URL without credentials carrying query email must remain untouched.
+    assert_eq!(
+        mask_proxy_credentials("\"http://127.0.0.1:7890/sub?email=a@b.com\""),
+        "\"http://127.0.0.1:7890/sub?email=a@b.com\""
+    );
+    // - Single-quoted backslash escape (`\'` and `\\`) must not end the quoted span early.
     assert_eq!(
         mask_proxy_credentials("'http://alice:p\\'ss@127.0.0.1:7890'"),
-        "'http://alice:p\\'ss@127.0.0.1:7890'"
+        "'http://***@127.0.0.1:7890'"
     );
-    // - `sanitize.rs:69-72` walks backward across leading digits into `is_scheme_byte` and rejects.
+    assert_eq!(
+        mask_proxy_credentials("'http://alice:back\\\\slash@127.0.0.1:7890'"),
+        "'http://***@127.0.0.1:7890'"
+    );
+    // - Leading digit before RFC 3986 scheme trims to `http://` instead of leaking creds.
     assert_eq!(
         mask_proxy_credentials("1http://alice:pass@127.0.0.1:7890"),
-        "1http://alice:pass@127.0.0.1:7890"
+        "1http://***@127.0.0.1:7890"
     );
-    // - Unquoted raw newline / NBSP terminate authority before '@'.
+    assert_eq!(
+        mask_proxy_credentials("123://alice:pass@127.0.0.1:7890"),
+        "123://alice:pass@127.0.0.1:7890"
+    );
+    // - Unquoted raw newline / NBSP stay token boundaries so prose/multi-line errors are safe,
+    //   while quoted NBSP and Debug-escaped `\n` redact cleanly.
     assert_eq!(
         mask_proxy_credentials("http://alice:p\nss@127.0.0.1:7890"),
         "http://alice:p\nss@127.0.0.1:7890"
@@ -342,5 +421,13 @@ fn mask_proxy_credentials_known_edge_cases_do_not_panic_and_document_current_bou
     assert_eq!(
         mask_proxy_credentials("http://alice:p\u{00A0}ss@127.0.0.1:7890"),
         "http://alice:p\u{00A0}ss@127.0.0.1:7890"
+    );
+    assert_eq!(
+        mask_proxy_credentials("http://127.0.0.1:7890\nowner: ops@example.com"),
+        "http://127.0.0.1:7890\nowner: ops@example.com"
+    );
+    assert_eq!(
+        mask_proxy_credentials("\"http://alice:p\u{00A0}ss@127.0.0.1:7890\""),
+        "\"http://***@127.0.0.1:7890\""
     );
 }

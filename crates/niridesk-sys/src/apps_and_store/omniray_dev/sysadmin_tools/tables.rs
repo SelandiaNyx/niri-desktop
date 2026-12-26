@@ -75,11 +75,13 @@ pub(in crate::apps_and_store::omniray_dev) fn eval_http_status(query: &str) -> O
     let found = if query.len() == 3 && query.bytes().all(|b| b.is_ascii_digit()) {
         let code: u16 = query.parse().ok()?;
         HTTP_STATUS_TABLE.iter().find(|(c, _, _)| *c == code)
-    } else {
+    } else if query.len() >= 2 {
         let needle = query.to_ascii_lowercase();
         HTTP_STATUS_TABLE
             .iter()
             .find(|(_, phrase, _)| phrase.to_ascii_lowercase().contains(&needle))
+    } else {
+        None
     }?;
     let (code, phrase, desc) = *found;
     let class = match code / 100 {
@@ -195,9 +197,13 @@ pub(in crate::apps_and_store::omniray_dev) fn eval_linux_errno(query: &str) -> O
             .iter()
             .find(|(_, name, _)| *name == canonical || *name == with_e)
             .or_else(|| {
-                LINUX_ERRNO_TABLE
-                    .iter()
-                    .find(|(_, name, _)| name.contains(canonical))
+                if query.len() >= 2 {
+                    LINUX_ERRNO_TABLE
+                        .iter()
+                        .find(|(_, name, _)| name.contains(canonical))
+                } else {
+                    None
+                }
             })
     }?;
     let (num, name, desc) = *found;

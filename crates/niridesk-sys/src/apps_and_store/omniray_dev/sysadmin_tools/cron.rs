@@ -262,6 +262,19 @@ fn format_dow_human(raw: &str, dow_f: &CronField) -> String {
     raw.to_string()
 }
 
+/// Match a standalone `*/<digits>` minute step, rejecting list expressions such as `*/15,30`.
+fn plain_minute_step(raw: &str) -> Option<&str> {
+    if raw.contains(',') {
+        return None;
+    }
+    let step = raw.strip_prefix("*/")?;
+    if !step.is_empty() && step.bytes().all(|b| b.is_ascii_digit()) {
+        Some(step)
+    } else {
+        None
+    }
+}
+
 fn describe_cron(
     min_f: &CronField,
     hr_f: &CronField,
@@ -275,7 +288,7 @@ fn describe_cron(
         parts.push(format!("At {h:02}:{m:02}"));
     } else if !min_f.restricted && !hr_f.restricted {
         parts.push("Every minute".to_string());
-    } else if let Some(step) = min_f.raw.strip_prefix("*/")
+    } else if let Some(step) = plain_minute_step(&min_f.raw)
         && !hr_f.restricted
     {
         parts.push(format!("Every {step} min"));
@@ -284,7 +297,7 @@ fn describe_cron(
     {
         parts.push(format!("Every hour at :{m:02}"));
     } else {
-        if let Some(step) = min_f.raw.strip_prefix("*/") {
+        if let Some(step) = plain_minute_step(&min_f.raw) {
             parts.push(format!("Every {step} min"));
         } else {
             parts.push(format!("min {}", min_f.raw));

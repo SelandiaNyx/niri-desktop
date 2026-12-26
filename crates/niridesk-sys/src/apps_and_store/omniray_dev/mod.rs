@@ -36,7 +36,7 @@
 //!       check-digit calculator (`ean`), canonical Verhoeff D5 validator/generator (`verhoeff`),
 //!       ISO 13616 / MOD-97-10 IBAN validator (`iban`), & ISO 3779 17-character VIN validator
 //!       (`vin`), Castagnoli CRC-32C (`crc32c`), Base62 `u128` codec (`b62`), & ZeroMQ RFC 32 Z85
-//!       codec (`z85`).
+//!       codec (`z85`), CRC-64/XZ (`crc64`), MIDI 7-bit VLQ (`vlq`), & Base36 `u128` codec (`b36`).
 //! - **Explicitly does NOT own**: Math/unit/timestamp evaluation (`omniray_eval/`), CSS color
 //!   parsing (`omniray_colors.rs`), or GTK4 launcher rendering (`niridesk-shell`).
 //! - **Safety & anti-hijack invariants**:
@@ -53,7 +53,7 @@
 //!     `"cidr6"`, `"ulid"`, `"fnv"`, `"crc16"`, `"endian"`, `"b64u"`, `"varint"`, `"ipint"`,
 //!     `"adler"`, `"ieee64"`, `"mask6"`, `"fletcher"`, `"ieee16"`, `"q16"`, `"crc8"`, `"gray"`,
 //!     `"xxh32"`, `"siphash"`, `"bcd"`, `"luhn"`, `"damm"`, `"isbn"`, `"ean"`, `"verhoeff"`,
-//!     `"iban"`, `"vin"`, `"crc32c"`, `"b62"`, `"z85"`)
+//!     `"iban"`, `"vin"`, `"crc32c"`, `"b62"`, `"z85"`, `"crc64"`, `"vlq"`, `"b36"`)
 //!     never hijack desktop app search.
 //!   - Bounded input sizes (`MAX_DEV_INPUT_BYTES = 4096`) and strict non-panicking parsing.
 
@@ -175,6 +175,9 @@ pub fn try_eval_dev_tool(trimmed: &str) -> Option<OmniEvalResult> {
             "crc32c" => return sysadmin_tools::eval_crc32c(arg),
             "b62" => return sysadmin_tools::eval_b62(arg.trim()),
             "z85" => return sysadmin_tools::eval_z85(arg),
+            "crc64" => return sysadmin_tools::eval_crc64(arg),
+            "vlq" => return sysadmin_tools::eval_vlq(arg.trim()),
+            "b36" => return sysadmin_tools::eval_b36(arg.trim()),
             _ => {}
         }
     }

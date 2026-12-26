@@ -28,11 +28,15 @@ pub(super) struct ScrubberWidgets {
 }
 
 /// Converts a slider value (in seconds) into a clamped microsecond seek position, returning `None`
-/// when the active track has no valid positive duration.
+/// when the active track has no valid positive duration. `NaN` and negative values (including
+/// `-∞`) clamp to `0`; `+∞` and values beyond the track duration clamp to `len_us`.
 pub(super) fn compute_scrub_target_us(scale_value_secs: f64, length_us: Option<i64>) -> Option<i64> {
     let len_us = length_us.filter(|&l| l > 0)?;
-    if !scale_value_secs.is_finite() || scale_value_secs <= 0.0 {
+    if scale_value_secs.is_nan() || scale_value_secs <= 0.0 {
         return Some(0);
+    }
+    if !scale_value_secs.is_finite() {
+        return Some(len_us);
     }
     let max_secs = (len_us as f64) / 1_000_000.0;
     if scale_value_secs >= max_secs {

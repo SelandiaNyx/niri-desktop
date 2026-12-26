@@ -147,6 +147,12 @@ fn is_blocked_ip(ip: IpAddr) -> bool {
     match normalized {
         IpAddr::V4(v4) => is_blocked_ipv4(v4),
         IpAddr::V6(v6) => {
+            // Check canonical IPv6 loopback (`::1`) before the deprecated IPv4-compatible
+            // `::/96` branch below; otherwise `::1` decodes as `0.0.0.1` and is falsely
+            // rejected by `v4.octets()[0] == 0`, contradicting the loopback policy above.
+            if v6.is_loopback() {
+                return false;
+            }
             let segs = v6.segments();
             let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
             if v6 == Ipv6Addr::UNSPECIFIED
@@ -350,5 +356,57 @@ mod tests {
 
         let bidi_all = "\u{061C}\u{200B}\u{200C}\u{200D}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2060}\u{2066}\u{2067}\u{2068}\u{2069}\u{FEFF}";
         assert_eq!(sanitize_single_line(&format!("a\t{bidi_all}b\n\x1bc"), 16), "a b c");
+    }
+
+    #[test]
+    fn allows_canonical_loopback_while_blocking_ssrf_and_unspecified_wrappers() {
+        // Loopback (`127.0.0.1`, `[::1]`, `[::ffff:127.0.0.1]`) is allowed by this client
+        // policy (scheme pinning and HTTPS downgrade checks still apply).
+        for ok_host in ["127.0.0.1", "[::1]", "::1", "[::ffff:127.0.0.1]"] {
+            assert!(
+                !is_blocked_metadata_host(ok_host),
+                "expected loopback host {ok_host} to be allowed"
+            );
+        }
+        assert!(validate_http_url_scheme("http://127.0.0.1:8080/core.db", false).is_ok());
+        assert!(validate_http_url_scheme("http://[::1]:8080/core.db", false).is_ok());
+        assert!(validate_http_url_scheme("https://[::1]:8443/core.db", true).is_ok());
+        assert!(validate_http_url_scheme("http://[::1]:8080/core.db", true).is_err());
+        assert!(validate_http_url_scheme("https://[::ffff:127.0.0.1]/core.db", true).is_ok());
+        assert!(validate_http_url_scheme("http://[::ffff:127.0.0.1]:8080/core.db", false).is_ok());
+
+        // Unspecified, non-loopback `0.0.0.0/8`, link-local, metadata, and IPv4-in-IPv6
+        // wrappers targeting them must stay blocked.
+        for blocked_host in [
+            "0.0.0.0",
+            "0.0.0.1",
+            "::",
+            "[::]",
+            "[::0.0.0.2]",
+            "[::ffff:0.0.0.1]",
+            "[::ffff:169.254.169.254]",
+            "[::169.254.169.254]",
+            "[64:ff9b::169.254.169.254]",
+            "[64:ff9b::0.0.0.1]",
+            "[fe80::1]",
+            "[fd00:ec2::254]",
+        ] {
+            assert!(
+                is_blocked_metadata_host(blocked_host),
+                "expected SSRF/unspecified host {blocked_host} to be blocked"
+            );
+        }
+        assert!(validate_http_url_scheme("https://[::]/", true).is_err());
+        assert!(validate_http_url_scheme("http://[::]:8080/", false).is_err());
+        assert!(validate_http_url_scheme("https://[::0.0.0.2]/", true).is_err());
+        assert!(validate_http_url_scheme("https://[::ffff:169.254.169.254]/", true).is_err());
+        assert!(validate_http_url_scheme("https://[::169.254.169.254]/", true).is_err());
+        assert!(validate_http_url_scheme("https://[64:ff9b::169.254.169.254]/", true).is_err());
+        assert!(validate_http_url_scheme("https://[64:ff9b::0.0.0.1]/", true).is_err());
+
+        // Redirect from HTTPS to loopback HTTP is still rejected as a downgrade.
+        let https_prev = vec![Url::parse("https://mirror.example.org/core.db").unwrap()];
+        let http_lo6 = Url::parse("http://[::1]:8080/core.db").unwrap();
+        assert!(check_redirect_url(&http_lo6, &https_prev, false).is_err());
     }
 }

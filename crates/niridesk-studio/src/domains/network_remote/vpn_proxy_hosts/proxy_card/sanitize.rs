@@ -9,6 +9,8 @@
 //!   sanitization and credential masking apply strictly at the display/feedback boundary.
 //! - **Safety**: Pure, side-effect-free, zero `unsafe`, zero panicking paths, bounded outputs.
 
+use std::net::{Ipv4Addr, Ipv6Addr};
+
 use niridesk_ipc::UiLocale;
 
 /// Maximum displayed character count (including trailing `'…'`) for proxy error messages.
@@ -20,36 +22,210 @@ const fn is_scheme_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')
 }
 
-/// Find the byte offset where the authority ends for a URL starting at `auth_start`.
+const fn is_unquoted_delim(ch: char) -> bool {
+    matches!(ch, ',' | ';' | ')' | '>')
+}
+
+fn is_valid_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.len() <= 5
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+fn is_valid_host_label(host: &str) -> bool {
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return false;
+    }
+    if host.parse::<Ipv4Addr>().is_ok() {
+        return true;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+fn is_valid_host_no_port(host: &str) -> bool {
+    if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return inner.parse::<Ipv6Addr>().is_ok();
+    }
+    is_valid_host_label(host)
+}
+
+fn is_valid_host_or_host_port(seg: &str) -> bool {
+    if seg.is_empty() {
+        return false;
+    }
+    if let Some(after_open) = seg.strip_prefix('[') {
+        let Some((v6, tail)) = after_open.split_once(']') else {
+            return false;
+        };
+        if v6.parse::<Ipv6Addr>().is_err() {
+            return false;
+        }
+        return tail.is_empty() || tail.strip_prefix(':').is_some_and(is_valid_port);
+    }
+    match seg.rsplit_once(':') {
+        Some((h, p)) => is_valid_host_label(h) && is_valid_port(p),
+        None => is_valid_host_label(seg),
+    }
+}
+
+/// If `s` (positioned immediately after `'@'`) begins with a valid `host:port` followed by
+/// end-of-span or a host terminator, return the byte length of that `host:port`.
+fn extract_host_port_len(s: &str, quote_char: Option<char>) -> Option<usize> {
+    let end = s
+        .char_indices()
+        .find_map(|(off, ch)| {
+            let stop = matches!(ch, '/' | '?' | '#')
+                || ch.is_control()
+                || (quote_char.is_none() && (ch.is_whitespace() || is_unquoted_delim(ch)));
+            stop.then_some(off)
+        })
+        .unwrap_or(s.len());
+    let candidate = &s[..end];
+    let valid = if let Some(after_open) = candidate.strip_prefix('[') {
+        after_open
+            .split_once(']')
+            .and_then(|(v6, tail)| {
+                v6.parse::<Ipv6Addr>()
+                    .ok()
+                    .and(tail.strip_prefix(':'))
+                    .map(is_valid_port)
+            })
+            .unwrap_or(false)
+    } else {
+        candidate
+            .rsplit_once(':')
+            .is_some_and(|(h, p)| is_valid_host_label(h) && is_valid_port(p))
+    };
+    valid.then_some(end)
+}
+
+/// Find the end byte offset of the outer quoted literal (skipping `\"`, `\'`, `\\` escapes)
+/// or unquoted token (stopping at control chars, whitespace, or quotes).
 ///
-/// When the URL is immediately preceded by a quote (`"` or `'`), such as Rust `{trimmed:?}`
-/// formatting inside `niridesk_sys::validate_proxy_url`, whitespace is allowed inside the
-/// authority so passwords containing spaces (e.g. `"http://alice:my pass@host:7890"`) are still
-/// masked; escaped sequences like `\"` and `\\` are skipped inside double-quoted strings.
-fn find_authority_end(raw: &str, auth_start: usize, quote_char: Option<char>) -> usize {
+/// Unquoted raw `\n` and NBSP intentionally terminate the token so multi-line or prose errors
+/// (e.g. `"http://127.0.0.1:7890\nowner: ops@example.com"`) never swallow subsequent tokens.
+fn find_span_end(raw: &str, auth_start: usize, quote_char: Option<char>) -> usize {
     let tail = &raw[auth_start..];
     let mut chars = tail.char_indices();
     while let Some((off, ch)) = chars.next() {
         if let Some(q) = quote_char {
-            if q == '"' && ch == '\\' {
-                // Skip the escaped character (e.g. `\"` or `\\`) emitted by Debug formatting.
+            if ch == '\\' {
+                // Skip escaped characters (e.g. `\"`, `\'`, `\\`) inside quoted strings.
                 let _ = chars.next();
                 continue;
             }
-            if ch == q || ch.is_control() || matches!(ch, '/' | '?' | '#') {
+            if ch == q || ch.is_control() {
                 return auth_start + off;
             }
-            if tail[off..].starts_with("://") {
-                return auth_start + off;
-            }
-        } else if ch.is_control()
-            || ch.is_whitespace()
-            || matches!(ch, '/' | '?' | '#' | '"' | '\'' | ',' | ';' | ')' | '>')
-        {
+        } else if ch.is_control() || ch.is_whitespace() || matches!(ch, '"' | '\'') {
             return auth_start + off;
         }
     }
     raw.len()
+}
+
+/// Find the classic authority end inside `span` (first `/`, `?`, `#`, `://`, or unquoted
+/// `,`/`;`/`)`/`>` delimiter).
+fn find_basic_authority_end(span: &str, quote_char: Option<char>) -> usize {
+    for (off, ch) in span.char_indices() {
+        if matches!(ch, '/' | '?' | '#')
+            || (quote_char.is_none() && is_unquoted_delim(ch))
+            || span[off..].starts_with("://")
+        {
+            return off;
+        }
+    }
+    span.len()
+}
+
+/// In unquoted spans containing a sibling URL (`... ,http://bob:pw@...`), cap the extended
+/// `@` search before the delimiter preceding the next `://` so sibling URLs stay separated.
+/// When no delimiter precedes `://` (e.g. `http://alice:http://pass@127.0.0.1:7890`), allow
+/// scanning past the nested `://` to the real `@host:port`.
+fn unquoted_scan_limit(span: &str) -> usize {
+    let Some(next_sep) = span.find("://") else {
+        return span.len();
+    };
+    span[..next_sep]
+        .char_indices()
+        .rev()
+        .find_map(|(off, ch)| is_unquoted_delim(ch).then_some(off))
+        .unwrap_or(span.len())
+}
+
+/// Find the byte offset where the authority ends for a URL starting at `auth_start`.
+///
+/// Passwords in `validate_proxy_url` Debug errors (and raw strings) may contain `/`, `?`, `#`,
+/// nested `://`, or unquoted `,`/`;`/`)`/`>` before the real `@host:port`. We anchor on the
+/// rightmost `@` followed by a valid `host:port` within the safe token span so credentials are
+/// redacted completely without corrupting query emails (`?email=a@b.com`) or sibling URLs.
+fn find_authority_end(raw: &str, auth_start: usize, quote_char: Option<char>) -> usize {
+    let span_end = find_span_end(raw, auth_start, quote_char);
+    let span = &raw[auth_start..span_end];
+    let basic_end = find_basic_authority_end(span, quote_char);
+
+    if basic_end == span.len() {
+        return span_end;
+    }
+
+    let scan_limit = if quote_char.is_some() {
+        span.len()
+    } else {
+        unquoted_scan_limit(span)
+    };
+    let search_span = &span[..scan_limit];
+
+    // Step 1: Prefer the rightmost `@` followed by a valid `host:port` (handles `/`, `?`, `#`,
+    // nested `://`, unquoted `,`/`;`/`)`/`>`, and multiple `@` inside passwords while preserving
+    // trailing `/path?email=a@b.com`).
+    let mut best_hp_end = None;
+    for (rel_at, ch) in search_span.char_indices() {
+        if ch == '@' {
+            let after_at = rel_at + 1;
+            if let Some(hp_len) = extract_host_port_len(&search_span[after_at..], quote_char) {
+                best_hp_end = Some(after_at + hp_len);
+            }
+        }
+    }
+    if let Some(end) = best_hp_end {
+        return auth_start + end;
+    }
+
+    // Step 2: If the basic authority already carries `@` (e.g. portless `http://u:p@host/path`),
+    // keep the classic boundary so the trailing path stays untouched.
+    let basic_span = &span[..basic_end];
+    if basic_span.contains('@') {
+        return auth_start + basic_end;
+    }
+
+    // Step 3: Fail-closed fallback for portless hosts with delimiters inside passwords (e.g.
+    // `"http://alice:pa/ss@proxy.local"`). Only fire when `basic_span` is NOT itself a valid
+    // host/host:port so `"http://127.0.0.1:7890/sub?email=a@b.com"` stays untouched.
+    if !is_valid_host_or_host_port(basic_span)
+        && let Some(last_at) = search_span.rfind('@')
+    {
+        let tail = &search_span[last_at + 1..];
+        let host_end = tail
+            .char_indices()
+            .find_map(|(off, ch)| {
+                let stop = matches!(ch, '/' | '?' | '#')
+                    || ch.is_control()
+                    || (quote_char.is_none() && (ch.is_whitespace() || is_unquoted_delim(ch)));
+                stop.then_some(off)
+            })
+            .unwrap_or(tail.len());
+        if is_valid_host_no_port(&tail[..host_end]) {
+            return auth_start + last_at + 1 + host_end;
+        }
+    }
+
+    auth_start + basic_end
 }
 
 /// Mask `userinfo@` credentials inside every `scheme://...` URL occurrence in `raw` while
@@ -69,7 +245,12 @@ pub(super) fn mask_proxy_credentials(raw: &str) -> String {
         while scheme_start > cursor && is_scheme_byte(bytes[scheme_start - 1]) {
             scheme_start -= 1;
         }
-        let valid_scheme = scheme_start < sep && bytes[scheme_start].is_ascii_alphabetic();
+        // RFC 3986 §3.1: schemes begin with an ASCII letter, so trim leading digits or
+        // punctuation (e.g. `1http://user:pass@host:7890`) rather than rejecting the URL.
+        while scheme_start < sep && !bytes[scheme_start].is_ascii_alphabetic() {
+            scheme_start += 1;
+        }
+        let valid_scheme = scheme_start < sep;
         let auth_start = sep + 3;
         if !valid_scheme {
             search_from = auth_start;

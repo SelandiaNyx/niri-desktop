@@ -59,7 +59,11 @@ impl ShellCoordinator {
         }
         if !was_visible {
             win.set_visible(true);
-            if kb_mode == KeyboardMode::Exclusive {
+            // Layer-shell `KeyboardMode::Exclusive` + `wl_surface.commit` grants focus directly;
+            // calling `win.present()` on a layer-shell surface triggers GTK4's synchronous
+            // `xdg_activation_v1` `wl_display_dispatch_queue()` roundtrip (`serial=0`), which can
+            // deadlock indefinitely waiting on `xdg_activation_token_v1.done` (GTK 4.24 + Niri 26.04).
+            if kb_mode == KeyboardMode::Exclusive && !gtk4_layer_shell::is_supported() {
                 win.present();
             }
         }
@@ -79,7 +83,10 @@ impl ShellCoordinator {
             if win.keyboard_mode() != mode {
                 win.set_keyboard_mode(mode);
                 if win.is_visible() {
-                    if mode == KeyboardMode::Exclusive && !win.is_active() {
+                    if mode == KeyboardMode::Exclusive
+                        && !win.is_active()
+                        && !gtk4_layer_shell::is_supported()
+                    {
                         win.present();
                     }
                     win.queue_draw();

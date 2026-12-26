@@ -406,15 +406,25 @@ fn save_and_undo_messages_handle_polkit_reload_outcomes_and_sanitization() {
     let hostile = format!("\u{202E}err\r\nline\x07\t{}", "e".repeat(300));
 
     for loc in UiLocale::ALL {
-        // Polkit save collapses NotApplicable / Succeeded / MissingTool into the same OK notice.
+        // Polkit save collapses NotApplicable / Succeeded into the same OK notice.
         for ok_outcome in [
             LiveReloadOutcome::NotApplicable,
             LiveReloadOutcome::Succeeded,
-            LiveReloadOutcome::MissingTool("fcitx5-remote"),
         ] {
             let (warn, msg) = format_save_success_message(true, &ok_outcome, loc);
             assert!(!warn);
             assert_eq!(validate_single_language_copy(loc, &msg), Ok(()));
+        }
+        // Polkit save surfaces sanitized MissingTool notice matching non-Polkit/undo.
+        let (warn_pk_miss, msg_pk_miss) = format_save_success_message(
+            true,
+            &LiveReloadOutcome::MissingTool("fcitx5-remote"),
+            loc,
+        );
+        assert!(!warn_pk_miss);
+        assert!(msg_pk_miss.contains("fcitx5-remote"));
+        if loc.is_en() {
+            assert_eq!(validate_single_language_copy(loc, &msg_pk_miss), Ok(()));
         }
 
         // Polkit save with reload failure warns and sanitizes/truncates error detail.

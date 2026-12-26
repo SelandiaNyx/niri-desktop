@@ -352,6 +352,7 @@ fn save_and_undo_messages_cover_full_matrix_and_sanitize_hostile_errors() {
         LiveReloadOutcome::NotApplicable,
         LiveReloadOutcome::Succeeded,
         LiveReloadOutcome::MissingTool("fcitx5-remote"),
+        LiveReloadOutcome::MissingTool("fcitx5\u{202E}\r\n\x1b[31m-remote"),
         LiveReloadOutcome::Failed("ipc down".into()),
         LiveReloadOutcome::Failed(hostile_err),
         LiveReloadOutcome::Failed(all_bidi.clone()),
@@ -379,10 +380,21 @@ fn save_and_undo_messages_cover_full_matrix_and_sanitize_hostile_errors() {
                         assert!(msg.chars().count() <= EDITOR_ERROR_MAX_CHARS + 80);
                     }
                     LiveReloadOutcome::MissingTool(tool) => {
-                        if !is_polkit {
+                        if *tool == "fcitx5-remote" {
                             assert!(msg.contains(tool));
+                            if is_polkit {
+                                match loc {
+                                    UiLocale::ZhCn => assert!(msg.contains("管理员鉴权")),
+                                    UiLocale::EnUs => assert!(msg.contains("Polkit")),
+                                }
+                            }
                         } else {
-                            validate_single_language_copy(loc, &msg).unwrap();
+                            assert!(msg.contains("fcitx5 [31m-remote"));
+                        }
+                        if loc == UiLocale::EnUs {
+                            assert!(!contains_han(&msg), "Han leak in EnUs msg: {msg:?}");
+                        } else {
+                            assert!(msg.contains("未检测到"));
                         }
                     }
                     LiveReloadOutcome::Succeeded | LiveReloadOutcome::NotApplicable => {
@@ -413,7 +425,16 @@ fn save_and_undo_messages_cover_full_matrix_and_sanitize_hostile_errors() {
                     assert!(msg.chars().count() <= EDITOR_ERROR_MAX_CHARS + 80);
                 }
                 LiveReloadOutcome::MissingTool(tool) => {
-                    assert!(msg.contains(tool));
+                    if *tool == "fcitx5-remote" {
+                        assert!(msg.contains(tool));
+                    } else {
+                        assert!(msg.contains("fcitx5 [31m-remote"));
+                    }
+                    if loc == UiLocale::EnUs {
+                        assert!(!contains_han(&msg), "Han leak in EnUs msg: {msg:?}");
+                    } else {
+                        assert!(msg.contains("未检测到"));
+                    }
                 }
                 LiveReloadOutcome::Succeeded | LiveReloadOutcome::NotApplicable => {
                     validate_single_language_copy(loc, &msg).unwrap();

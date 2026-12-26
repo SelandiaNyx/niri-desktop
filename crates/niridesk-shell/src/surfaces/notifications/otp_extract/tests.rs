@@ -7,7 +7,7 @@
 
 use super::cues::{
     CURRENCY_SUFFIXES, EN_STRONG_CUES, NON_OTP_ID_MARKERS, ZH_STRONG_CUES,
-    collect_cue_positions, has_any_strong_cue, has_valid_generic_code_cue,
+    collect_cue_positions, has_any_strong_cue, has_valid_generic_code_cue, is_bidi_or_invisible,
 };
 use super::filters::is_rejected_by_neighbors;
 use super::scoring::{MAX_OTP_SCAN_BYTES, OTP_HEAD_WINDOW_BYTES, OTP_TAIL_WINDOW_BYTES};
@@ -387,12 +387,33 @@ fn tokenizer_spans_and_token_normalization_cover_valid_and_rejected_shapes() {
     assert_eq!(norm("AB123456"), Some(("AB123456".into(), false)));
     assert_eq!(norm("AB1234567"), None);
 
-    // Unit/currency suffixes rejected regardless of digits.
+    // Unit/currency/quarter/framerate suffixes rejected regardless of digits.
     for suf in [
-        "PX", "REM", "EM", "KB", "MB", "GB", "TB", "HZ", "MS", "USD", "CNY", "RMB", "EUR", "GBP",
+        "PX", "REM", "EM", "KB", "MB", "GB", "TB", "HZ", "MS", "FPS", "Q1", "Q2", "Q3", "Q4",
+        "USD", "CNY", "RMB", "EUR", "GBP",
     ] {
         let tok = format!("1234{suf}");
         assert_eq!(norm(&tok), None, "unit suffix leaked: {tok}");
+    }
+    assert_eq!(norm("120FPS"), None);
+    assert_eq!(norm("2026Q1"), None);
+    assert_eq!(norm("2026Q4"), None);
+
+    // Calendar YYYY-MMDD grouped dates rejected; non-date 4-4 groups preserved.
+    for date in ["2026-0412", "2024-0229", "2025-1231", "1900-0101", "2099-1231"] {
+        assert_eq!(norm(date), None, "date leaked: {date}");
+        assert_eq!(extract_otp_code("", &format!("OTP {date}")), None);
+    }
+    for valid in [
+        ("1234-5678", "12345678"),
+        ("1899-0412", "18990412"),
+        ("2100-0412", "21000412"),
+        ("2026-1301", "20261301"),
+        ("2026-0400", "20260400"),
+        ("2026-0431", "20260431"),
+        ("2026-0230", "20260230"),
+    ] {
+        assert_eq!(norm(valid.0), Some((valid.1.into(), true)));
     }
 }
 
@@ -526,4 +547,122 @@ fn distance_cutoff_scoring_and_adversarial_no_whitespace_payloads() {
     // Adversarial oversized no-whitespace payload with embedded URL returns None without hanging.
     let huge_url = format!("https://example.com/{}/OTP482913", "a".repeat(20_000));
     assert_eq!(extract_otp_code("", &huge_url), None);
+}
+
+#[test]
+fn wave42_fixes_generic_code_separators_phones_boundaries_colons_and_bidi_guards() {
+    // Sync check: helper covers the exact canonical 17 Bidi/invisible code points.
+    for ch in ALL_17_BIDI_CHARS {
+        assert!(is_bidi_or_invisible(ch), "missing Bidi char {ch:?}");
+        assert_eq!(extract_otp_code("", &format!("OTP ${ch}1999")), None);
+        assert_eq!(extract_otp_code("", &format!("OTP 4829{ch}元")), None);
+        assert_eq!(extract_otp_code("", &format!("OTP 4829{ch}%")), None);
+    }
+
+    // Bug 1: separators / Bidi chars before "code" still trigger EN_REJECT_CODE_PREFIXES.
+    for rejected in [
+        "promo-code 558899",
+        "error-code 4829",
+        "error: code 4829",
+        "error:code 4829",
+        "error_code 4829",
+        "error：code 4829",
+        "error\u{200B}code 4829",
+        "promo\u{200B}-\u{FEFF}code 558899",
+    ] {
+        assert!(!has_valid_generic_code_cue(rejected), "cue leaked: {rejected:?}");
+        assert_eq!(extract_otp_code("", rejected), None, "extracted: {rejected:?}");
+    }
+    assert_eq!(
+        extract_otp_code("", "No error. Code 482913"),
+        Some("482913".to_string())
+    );
+
+    // Bug 2: multi-group space-separated phone numbers reject trailing groups too.
+    for phone in [
+        "OTP 138 0013 8000",
+        "OTP 123 456 7890",
+        "OTP 1234 5678 90",
+        "OTP 138\u{200B} 0013\u{00A0}8000",
+    ] {
+        assert_eq!(extract_otp_code("", phone), None, "phone leaked: {phone:?}");
+    }
+    let phone = "OTP 138 0013 8000";
+    let phone_lower = phone.to_ascii_lowercase();
+    assert!(is_rejected_by_neighbors(phone, &phone_lower, 13, 17, "8000", true));
+    assert_eq!(
+        extract_otp_code("", "OTP 482913. Call 138 0013 8000"),
+        Some("482913".to_string())
+    );
+    assert_eq!(extract_otp_code("", "OTP 123 4567"), Some("4567".to_string()));
+
+    // Bug 3: word boundaries for NON_OTP_ID_MARKERS and EN_STRONG_CUES in prefix_window.
+    let boundary_cases: &[OtpCase] = &[
+        ("", "OTP hotel room 4829", Some("4829")),
+        ("", "OTP intel alert 482913", Some("482913")),
+        ("", "OTP border check 482913", Some("482913")),
+        ("", "OTP recall notice 482913", Some("482913")),
+        ("", "OTP tel 482913", None),
+        ("", "OTP order 123 spin 482913", None),
+        ("", "OTP order 123 myotp 482913", None),
+        ("", "OTP order 123 pin 482913", Some("482913")),
+    ];
+    for &(s, b, exp) in boundary_cases {
+        assert_eq!(extract_otp_code(s, b).as_deref(), exp, "boundary: {b:?}");
+    }
+    // Truncated 28-byte prefix landing inside "hotel" (window starts at "tel ") must not spoof "tel".
+    let trunc_hotel = "hotel ....................... 482913";
+    let trunc_lower = trunc_hotel.to_ascii_lowercase();
+    let tok_start = trunc_hotel.find("482913").unwrap();
+    assert!(trunc_lower[tok_start - 28..tok_start].starts_with("tel "));
+    assert!(!is_rejected_by_neighbors(
+        trunc_hotel,
+        &trunc_lower,
+        tok_start,
+        tok_start + 6,
+        "482913",
+        true
+    ));
+
+    // Bug 4: no-space CUE:<otp> accepted while URL/port/time/rejected-code colons stay blocked.
+    let colon_cases: &[OtpCase] = &[
+        ("", "OTP:482913", Some("482913")),
+        ("", "code:482913", Some("482913")),
+        ("", "PIN:8420", Some("8420")),
+        ("", "2FA:482913", Some("482913")),
+        ("", "MFA:B4X9T2", Some("B4X9T2")),
+        ("", "passcode:123456", Some("123456")),
+        ("", "verification code:482913", Some("482913")),
+        ("", "OTP\u{200B}:\u{200B}482913", Some("482913")),
+        ("", "OTP:1234-5678", Some("12345678")),
+        ("", "验证码:482913", Some("482913")),
+        ("", "OTP http:482913", None),
+        ("", "OTP localhost:8080", None),
+        ("", "OTP localhost:\u{200B}8080", None),
+        ("", "OTP auth.otp:8080", None),
+        ("", "OTP myotp:482913", None),
+        ("", "OTP error-code:4829", None),
+        ("", "OTP 12:3456", None),
+        ("", "Verify at 14:3000", None),
+    ];
+    for &(s, b, exp) in colon_cases {
+        assert_eq!(extract_otp_code(s, b).as_deref(), exp, "colon: {b:?}");
+    }
+
+    // Bug 5: Bidi/invisible separators between currency/discount/percent/prefix chars and digits.
+    for msg in [
+        "OTP $\u{200B}1999",
+        "OTP ¥\u{FEFF}2990",
+        "OTP €\u{200E}1234",
+        "OTP 4829\u{200B}元",
+        "OTP 4829\u{200D}USD",
+        "OTP 4829\u{200C}折",
+        "OTP 4829\u{2060}%",
+        "OTP 4829.\u{200B}99",
+        "OTP 0x\u{200B}482913",
+        "OTP +\u{200B}861380013",
+        "OTP #\u{200B}482913",
+    ] {
+        assert_eq!(extract_otp_code("", msg), None, "bidi guard leaked: {msg:?}");
+    }
 }

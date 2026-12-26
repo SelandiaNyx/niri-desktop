@@ -115,7 +115,11 @@ fn mirrorlist_url_validation_ipv6_ports_length_and_probe_url_variants() {
         validate_mirror_url("  HTTPS://Mirrors.Example.Org/arch/$repo/os/$arch  ").unwrap(),
         "https://Mirrors.Example.Org/arch/$repo/os/$arch"
     );
-    assert!(validate_mirror_url("https://[::1]:8443/arch/$repo/os/$arch").is_err());
+    assert_eq!(
+        validate_mirror_url("https://[::1]:8443/arch/$repo/os/$arch").unwrap(),
+        "https://[::1]:8443/arch/$repo/os/$arch"
+    );
+    assert!(validate_mirror_url("https://[::]:8443/arch/$repo/os/$arch").is_err());
     assert_eq!(
         validate_mirror_url("https://mirrors.example.org:8080/arch/$repo/os/$arch").unwrap(),
         "https://mirrors.example.org:8080/arch/$repo/os/$arch"

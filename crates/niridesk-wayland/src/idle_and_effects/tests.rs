@@ -352,8 +352,8 @@ fn idle_power_schedule_expands_three_tiers_cleanly() {
                 (IdleStage::Suspend, false),
             ],
         ),
-        // Sub-millisecond non-zero duration bypasses `is_zero()` in `to_configs()`,
-        // then truncates to `0 ms` in `IdleWatcher::set_timeouts` (idle_watcher.rs:336).
+        // Sub-millisecond non-zero durations round up to 1 ms (never truncate to 0 ms),
+        // and Duration::MAX saturates cleanly to u32::MAX ms.
         (
             Some(Duration::from_nanos(1)),
             None,
@@ -393,6 +393,44 @@ fn idle_power_schedule_expands_three_tiers_cleanly() {
         let actual: Vec<(IdleStage, bool)> =
             cfgs.iter().map(|c| (c.stage, c.ignore_inhibitors)).collect();
         assert_eq!(actual.as_slice(), expected);
+    }
+
+    // Verify `to_configs()` normalizes sub-ms, fractional-ms, exact-ms, and saturating durations.
+    let sub_ms_sched = IdlePowerSchedule {
+        lock_timeout: Some(Duration::from_nanos(1)),
+        dpms_off_timeout: Some(Duration::from_micros(1_500)),
+        suspend_timeout: Some(Duration::MAX),
+        lock_ignores_inhibitors: true,
+    };
+    let cfgs = sub_ms_sched.to_configs();
+    assert_eq!(cfgs.len(), 3);
+    assert_eq!(cfgs[0].timeout, Duration::from_millis(1));
+    assert_eq!(cfgs[1].timeout, Duration::from_millis(2));
+    assert_eq!(cfgs[2].timeout, Duration::from_millis(u64::from(u32::MAX)));
+}
+
+#[test]
+fn duration_to_idle_timeout_ms_rounds_up_sub_ms_and_saturates() {
+    let cases = [
+        (Duration::ZERO, None),
+        (Duration::from_nanos(1), Some(1)),
+        (Duration::from_nanos(999_999), Some(1)),
+        (Duration::from_millis(1), Some(1)),
+        (Duration::from_nanos(1_000_001), Some(2)),
+        (Duration::from_secs(600), Some(600_000)),
+        (Duration::from_millis(u64::from(u32::MAX)), Some(u32::MAX)),
+        (
+            Duration::from_millis(u64::from(u32::MAX)).saturating_add(Duration::from_nanos(1)),
+            Some(u32::MAX),
+        ),
+        (Duration::MAX, Some(u32::MAX)),
+    ];
+    for (input, expected) in cases {
+        assert_eq!(
+            idle_watcher::duration_to_idle_timeout_ms(input),
+            expected,
+            "mismatch for {input:?}"
+        );
     }
 }
 

@@ -41,6 +41,15 @@ use swatch_detail::{
 };
 use wiring::{OcrCapabilities, OcrColorsWidgets, wire_ocr_colors_widgets};
 
+/// Capacity of the persisted color swatch ring buffer mirrored in SQLite WAL and JSON.
+pub(super) const SWATCH_RING_CAPACITY: usize = 24;
+
+/// Format the swatch counter badge clamped to [`SWATCH_RING_CAPACITY`] so oversized persisted
+/// snapshots never display values above `24 / 24`.
+pub(super) fn format_clamped_swatch_count_badge(count: usize, loc: UiLocale) -> String {
+    format_swatch_count_badge(count.min(SWATCH_RING_CAPACITY), loc)
+}
+
 /// Build and wire the `"capture-ocr-swatches"` card for Domain 4 sub-tab `"ocr-colors"`.
 pub(super) fn build_ocr_colors_card(
     runtime: &StudioRuntime,
@@ -71,7 +80,7 @@ pub(super) fn build_ocr_colors_card(
     let ocr_lang_badge = gtk4::Label::new(None);
     set_badge_state(&ocr_lang_badge, ocr_badge_kind, ocr_badge_txt);
 
-    let swatch_count_badge = gtk4::Label::new(Some(&format_swatch_count_badge(
+    let swatch_count_badge = gtk4::Label::new(Some(&format_clamped_swatch_count_badge(
         initial.color_swatches.len(),
         loc,
     )));

@@ -40,6 +40,7 @@ pub(super) struct WeakCpuPopoverState {
     sel_badge: glib::WeakRef<gtk4::Label>,
     online_set: Rc<HashSet<u32>>,
     total_online: usize,
+    is_hybrid: bool,
     loc: UiLocale,
 }
 
@@ -48,6 +49,7 @@ impl WeakCpuPopoverState {
         initial_selected: HashSet<u32>,
         online_set: HashSet<u32>,
         total_online: usize,
+        is_hybrid: bool,
         sel_badge: &gtk4::Label,
         loc: UiLocale,
     ) -> Self {
@@ -58,6 +60,7 @@ impl WeakCpuPopoverState {
             sel_badge: sel_badge.downgrade(),
             online_set: Rc::new(online_set),
             total_online,
+            is_hybrid,
             loc,
         }
     }
@@ -166,13 +169,15 @@ pub(super) fn build_quick_presets_flow(
         tr(loc, "全选（自动）", "All (Auto)"),
         topo.all_online_ids.clone(),
     );
-    if !topo.p_core_ids.is_empty() {
+    // Only emit P/E quick presets on genuinely hybrid CPUs so homogeneous+SMT hosts rely on
+    // "Physical Only" / "HT Only" / "All (Auto)" instead of duplicate or misleading P-Core buttons.
+    if topo.is_hybrid && !topo.p_core_ids.is_empty() {
         add_quick_btn(tr(loc, "仅 P 核", "P-Cores Only"), topo.p_core_ids.clone());
     }
     if !topo.e_core_ids.is_empty() {
         add_quick_btn(tr(loc, "仅 E 核", "E-Cores Only"), topo.e_core_ids.clone());
     }
-    if topo.has_smt && !topo.p_core_ids.is_empty() {
+    if topo.is_hybrid && topo.has_smt && !topo.p_core_ids.is_empty() {
         add_quick_btn(
             tr(loc, "P 核 + 超线程", "P + HT"),
             topo.p_cores_with_ht_ids(),
@@ -246,12 +251,12 @@ pub(super) fn build_core_group(
         let Some((col, row)) = grid_position(idx, CORE_GRID_COLS) else {
             continue;
         };
-        let tb = gtk4::ToggleButton::with_label(&format_core_chip_label(info));
+        let tb = gtk4::ToggleButton::with_label(&format_core_chip_label(info, state.is_hybrid));
         tb.add_css_class("nd-pill-btn");
         tb.add_css_class("nd-tabular");
         tb.set_active(state.contains(info.cpu_id));
         set_pointer(&tb);
-        tb.set_tooltip_text(Some(&format_core_chip_tooltip(info, loc)));
+        tb.set_tooltip_text(Some(&format_core_chip_tooltip(info, state.is_hybrid, loc)));
 
         state.register_toggle(info.cpu_id, &tb);
         grid.attach(&tb, col, row, 1, 1);

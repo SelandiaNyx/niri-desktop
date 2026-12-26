@@ -18,20 +18,99 @@ use super::MAX_EFIVAR_BYTES;
 use crate::deep_kernel::strip_bidi_and_control;
 use crate::fs_safe::read_bytes_bounded_strict;
 
+/// Strip an unquoted shell-style `#` comment starting at a word boundary, while preserving `#`
+/// inside single quotes, double quotes, or after an unquoted backslash escape.
+fn strip_shell_comment(line: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double {
+            match ch {
+                '\\' => escaped = true,
+                '"' => in_double = false,
+                _ => {}
+            }
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            '#' => {
+                // POSIX `/bin/sh` only starts comments at the beginning of a word.
+                let at_word_start = idx == 0
+                    || line[..idx]
+                        .chars()
+                        .next_back()
+                        .is_some_and(char::is_whitespace);
+                if at_word_start {
+                    return &line[..idx];
+                }
+            }
+            _ => {}
+        }
+    }
+    line
+}
+
 fn unquote_shell_var(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.len() >= 2
-        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
-            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    if let Some(inner) = trimmed
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        && !inner.contains('\'')
     {
-        return trimmed[1..trimmed.len() - 1].to_string();
+        // Single-quoted shell strings are strictly literal (no backslash unescaping).
+        return inner.to_string();
+    }
+    if let Some(inner) = trimmed.strip_prefix('"') {
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        let mut closed_at_end = false;
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\\' => match chars.next() {
+                    // POSIX double-quote escaping matching `grub_patch::format_grub_value`.
+                    Some(esc @ ('\\' | '"' | '$' | '`')) => out.push(esc),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                },
+                '"' => {
+                    if chars.next().is_none() {
+                        closed_at_end = true;
+                    }
+                    break;
+                }
+                other => out.push(other),
+            }
+        }
+        if closed_at_end {
+            return out;
+        }
     }
     trimmed.to_string()
 }
 
-pub(in crate::deep_kernel::bootloader_snapper) fn parse_grub_var(grub_conf: &str, target_key: &str) -> Option<String> {
+pub(in crate::deep_kernel::bootloader_snapper) fn parse_grub_var(
+    grub_conf: &str,
+    target_key: &str,
+) -> Option<String> {
     for line in grub_conf.lines() {
-        let uncommented = line.split('#').next().unwrap_or("").trim();
+        let uncommented = strip_shell_comment(line).trim();
         if let Some((k, v)) = uncommented.split_once('=')
             && k.trim() == target_key
         {

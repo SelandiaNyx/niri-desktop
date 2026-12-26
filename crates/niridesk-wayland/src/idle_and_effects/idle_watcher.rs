@@ -68,30 +68,42 @@ impl Default for IdlePowerSchedule {
     }
 }
 
+/// Convert a [`Duration`] to an `ext_idle_notifier_v1` timeout in milliseconds.
+///
+/// Returns `None` for `Duration::ZERO` (disabled). Non-zero durations round up via ceiling
+/// division and clamp to `[1, u32::MAX]` so sub-millisecond values (e.g. `Duration::from_nanos(1)`)
+/// never truncate to `0 ms` and fire immediately, and extreme durations (e.g. `Duration::MAX`)
+/// saturate cleanly instead of overflowing `u32`.
+pub(super) fn duration_to_idle_timeout_ms(d: Duration) -> Option<u32> {
+    if d.is_zero() {
+        return None;
+    }
+    let ms = d.as_nanos().div_ceil(1_000_000).clamp(1, u32::MAX as u128);
+    Some(ms as u32)
+}
+
 impl IdlePowerSchedule {
-    /// Expand into concrete `IdleTimeoutConfig` entries (skipping disabled/`0s` tiers).
+    /// Expand into concrete `IdleTimeoutConfig` entries (skipping disabled/`0s` tiers and
+    /// normalizing non-zero durations to ceiling milliseconds in `[1, u32::MAX]`).
     pub fn to_configs(self) -> Vec<IdleTimeoutConfig> {
         let mut out = Vec::with_capacity(3);
-        if let Some(d) = self.lock_timeout.filter(|d| !d.is_zero()) {
-            out.push(IdleTimeoutConfig {
-                stage: IdleStage::Lock,
-                timeout: d,
-                ignore_inhibitors: self.lock_ignores_inhibitors,
-            });
-        }
-        if let Some(d) = self.dpms_off_timeout.filter(|d| !d.is_zero()) {
-            out.push(IdleTimeoutConfig {
-                stage: IdleStage::DpmsOff,
-                timeout: d,
-                ignore_inhibitors: false,
-            });
-        }
-        if let Some(d) = self.suspend_timeout.filter(|d| !d.is_zero()) {
-            out.push(IdleTimeoutConfig {
-                stage: IdleStage::Suspend,
-                timeout: d,
-                ignore_inhibitors: false,
-            });
+        let tiers = [
+            (
+                IdleStage::Lock,
+                self.lock_timeout,
+                self.lock_ignores_inhibitors,
+            ),
+            (IdleStage::DpmsOff, self.dpms_off_timeout, false),
+            (IdleStage::Suspend, self.suspend_timeout, false),
+        ];
+        for (stage, timeout, ignore_inhibitors) in tiers {
+            if let Some(ms) = timeout.and_then(duration_to_idle_timeout_ms) {
+                out.push(IdleTimeoutConfig {
+                    stage,
+                    timeout: Duration::from_millis(u64::from(ms)),
+                    ignore_inhibitors,
+                });
+            }
         }
         out
     }
@@ -333,7 +345,9 @@ impl IdleWatcher {
             .ok_or(EffectsError::MissingGlobal("ext_idle_notifier_v1"))?;
 
         for cfg in configs {
-            let ms = cfg.timeout.as_millis().min(u32::MAX as u128) as u32;
+            let Some(ms) = duration_to_idle_timeout_ms(cfg.timeout) else {
+                continue;
+            };
             let notif = if cfg.ignore_inhibitors && self.notifier_version >= 2 {
                 notifier.get_input_idle_notification(ms, seat, &self.qh, cfg.stage)
             } else {

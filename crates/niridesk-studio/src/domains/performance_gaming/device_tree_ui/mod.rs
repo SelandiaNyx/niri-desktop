@@ -81,8 +81,13 @@ pub fn pcie_matches_filter(dev: &PcieDeviceInfo, query: &str, filter: DeviceTree
     if filter == DeviceTreeFilter::IommuGrouped && dev.iommu_group.is_none() {
         return false;
     }
-    let vid_did = format!("{}:{}", dev.vendor_id, dev.device_id);
+    let vid_did = if dev.vendor_id.is_empty() && dev.device_id.is_empty() {
+        String::new()
+    } else {
+        format!("{}:{}", dev.vendor_id, dev.device_id)
+    };
     let drv = dev.driver.as_deref().unwrap_or("");
+    let runtime_status = dev.runtime_status.as_deref().unwrap_or("");
     let iommu_str = dev
         .iommu_group
         .map_or_else(String::new, |g| format!("iommu {g} #{g}"));
@@ -90,7 +95,14 @@ pub fn pcie_matches_filter(dev: &PcieDeviceInfo, query: &str, filter: DeviceTree
     score_search_match(
         query,
         &[&dev.device_name, &dev.vendor_name, &dev.bdf, &vid_did],
-        &[&dev.class_name, &dev.class_code, drv, &iommu_str, &link_str],
+        &[
+            &dev.class_name,
+            &dev.class_code,
+            drv,
+            &iommu_str,
+            &link_str,
+            runtime_status,
+        ],
     )
     .is_some()
 }
@@ -100,16 +112,25 @@ pub fn usb_matches_filter(dev: &UsbDeviceNode, query: &str, filter: DeviceTreeFi
     if !filter.includes_usb() {
         return false;
     }
-    let vid_pid = format!("{}:{}", dev.vendor_id, dev.product_id);
+    let vid_pid = if dev.vendor_id.is_empty() && dev.product_id.is_empty() {
+        String::new()
+    } else {
+        format!("{}:{}", dev.vendor_id, dev.product_id)
+    };
     let drivers_joined = dev.interface_drivers.join(" ");
     let speed_str = dev
         .speed_mbps
         .as_deref()
         .map_or_else(String::new, |s| format!("{s} mbps"));
+    let root_hub_str = if dev.is_root_hub {
+        "root hub 根集线器"
+    } else {
+        ""
+    };
     score_search_match(
         query,
         &[&dev.product_name, &dev.manufacturer, &dev.sysfs_id, &vid_pid],
-        &[&drivers_joined, &speed_str, &dev.power_control],
+        &[&drivers_joined, &speed_str, &dev.power_control, root_hub_str],
     )
     .is_some()
 }

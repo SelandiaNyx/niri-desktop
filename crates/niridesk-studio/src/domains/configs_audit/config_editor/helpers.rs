@@ -248,6 +248,22 @@ pub(super) fn format_save_success_message(
 ) -> (bool, String) {
     if is_polkit {
         return match reload {
+            LiveReloadOutcome::MissingTool(tool) => {
+                let safe = sanitize_editor_display_text(tool, EDITOR_ERROR_MAX_CHARS);
+                (
+                    false,
+                    match loc {
+                        UiLocale::ZhCn => {
+                            format!("已通过管理员鉴权写入系统配置；未检测到 {safe}，请手动重载。")
+                        }
+                        UiLocale::EnUs => {
+                            format!(
+                                "Committed system config via Polkit; {safe} not found, reload manually."
+                            )
+                        }
+                    },
+                )
+            }
             LiveReloadOutcome::Failed(err) => {
                 let safe = sanitize_editor_display_text(err, EDITOR_ERROR_MAX_CHARS);
                 (
@@ -262,7 +278,7 @@ pub(super) fn format_save_success_message(
                     },
                 )
             }
-            _ => (
+            LiveReloadOutcome::Succeeded | LiveReloadOutcome::NotApplicable => (
                 false,
                 tr(
                     loc,
@@ -284,17 +300,20 @@ pub(super) fn format_save_success_message(
             )
             .to_string(),
         ),
-        LiveReloadOutcome::MissingTool(tool) => (
-            false,
-            match loc {
-                UiLocale::ZhCn => {
-                    format!("已创建备份并保存配置；未检测到 {tool}，请手动重载或重启输入法。")
-                }
-                UiLocale::EnUs => {
-                    format!("Saved configuration with backup; {tool} not found, reload manually.")
-                }
-            },
-        ),
+        LiveReloadOutcome::MissingTool(tool) => {
+            let safe = sanitize_editor_display_text(tool, EDITOR_ERROR_MAX_CHARS);
+            (
+                false,
+                match loc {
+                    UiLocale::ZhCn => {
+                        format!("已创建备份并保存配置；未检测到 {safe}，请手动重载或重启输入法。")
+                    }
+                    UiLocale::EnUs => {
+                        format!("Saved configuration with backup; {safe} not found, reload manually.")
+                    }
+                },
+            )
+        }
         LiveReloadOutcome::Failed(err) => {
             let safe = sanitize_editor_display_text(err, EDITOR_ERROR_MAX_CHARS);
             (
@@ -330,17 +349,20 @@ pub(super) fn format_undo_success_message(reload: &LiveReloadOutcome, loc: UiLoc
             )
             .to_string(),
         ),
-        LiveReloadOutcome::MissingTool(tool) => (
-            false,
-            match loc {
-                UiLocale::ZhCn => {
-                    format!("已恢复最近一次备份；未检测到 {tool}，请手动重载或重启输入法。")
-                }
-                UiLocale::EnUs => {
-                    format!("Restored most recent backup; {tool} not found, reload manually.")
-                }
-            },
-        ),
+        LiveReloadOutcome::MissingTool(tool) => {
+            let safe = sanitize_editor_display_text(tool, EDITOR_ERROR_MAX_CHARS);
+            (
+                false,
+                match loc {
+                    UiLocale::ZhCn => {
+                        format!("已恢复最近一次备份；未检测到 {safe}，请手动重载或重启输入法。")
+                    }
+                    UiLocale::EnUs => {
+                        format!("Restored most recent backup; {safe} not found, reload manually.")
+                    }
+                },
+            )
+        }
         LiveReloadOutcome::Failed(err) => {
             let safe = sanitize_editor_display_text(err, EDITOR_ERROR_MAX_CHARS);
             (

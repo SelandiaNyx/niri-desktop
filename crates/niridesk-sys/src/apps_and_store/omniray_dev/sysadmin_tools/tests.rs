@@ -112,9 +112,15 @@ fn cron_handles_century_leap_macros_tz_offsets_and_bounds() {
     assert_eq!(sun_range.primary_output, "At 12:00 on Fri-Sun");
     assert!(sun_range.subtitle.contains("Next: 2025-01-04 12:00"));
 
-    // Current quirk documented (reported in review): `*/15,30` matches `strip_prefix("*/")`.
+    // Mixed step/list expressions must NOT render as "Every 15,30 min" in either branch.
     let mixed_step = eval_cron_at("*/15,30 * * * *", base_utc, 0).expect("mixed step list");
-    assert_eq!(mixed_step.primary_output, "Every 15,30 min");
+    assert_eq!(mixed_step.primary_output, "min */15,30");
+    let mixed_step_hr = eval_cron_at("*/15,30 9-17 * * *", base_utc, 0).expect("mixed step + hour");
+    assert_eq!(mixed_step_hr.primary_output, "min */15,30, 09:00-17:59");
+    let pure_step = eval_cron_at("*/15 * * * *", base_utc, 0).expect("pure step");
+    assert_eq!(pure_step.primary_output, "Every 15 min");
+    let pure_step_hr = eval_cron_at("*/15 9-17 * * *", base_utc, 0).expect("pure step + hour");
+    assert_eq!(pure_step_hr.primary_output, "Every 15 min, 09:00-17:59");
 
     // Exact byte-length bound and malformed/control/Bidi rejections.
     let exact_cap = format!("* * * * *{}", " ".repeat(TEST_MAX_CRON_BYTES - 9));
@@ -184,9 +190,36 @@ fn unicode_inspector_labels_all_17_bidi_and_controls_safely() {
     assert_eq!(eval_unicode_char("U+0085").expect("NEL").primary_output, "U+0085 · CTRL");
     assert_eq!(eval_unicode_char("U+009B").expect("CSI").primary_output, "U+009B · CTRL");
 
-    // Current quirk documented (reported in review): LS/PS (`U+2028`/`U+2029`) are not labeled.
-    assert_eq!(eval_unicode_char("U+2028").expect("LS").primary_output, "U+2028 · \u{2028}");
-    assert_eq!(eval_unicode_char("U+2029").expect("PS").primary_output, "U+2029 · \u{2029}");
+    // Line/paragraph separators and all Unicode whitespace beyond U+00A0 must be labeled safely.
+    for (ch, cp, want_label) in [
+        ('\u{1680}', 0x1680, "OGHAM SPACE"),
+        ('\u{2000}', 0x2000, "EN QUAD"),
+        ('\u{2001}', 0x2001, "EM QUAD"),
+        ('\u{2002}', 0x2002, "EN SPACE"),
+        ('\u{2003}', 0x2003, "EM SPACE"),
+        ('\u{2004}', 0x2004, "3/EM SPACE"),
+        ('\u{2005}', 0x2005, "4/EM SPACE"),
+        ('\u{2006}', 0x2006, "6/EM SPACE"),
+        ('\u{2007}', 0x2007, "FIG SPACE"),
+        ('\u{2008}', 0x2008, "PUNCT SPACE"),
+        ('\u{2009}', 0x2009, "THIN SPACE"),
+        ('\u{200A}', 0x200A, "HAIR SPACE"),
+        ('\u{2028}', 0x2028, "LS"),
+        ('\u{2029}', 0x2029, "PS"),
+        ('\u{202F}', 0x202F, "NNBSP"),
+        ('\u{205F}', 0x205F, "MMSP"),
+        ('\u{3000}', 0x3000, "IDEO SPACE"),
+    ] {
+        let want_primary = format!("U+{cp:04X} · {want_label}");
+        let by_raw = eval_unicode_char(&ch.to_string()).expect("raw unicode separator");
+        assert_eq!(by_raw.primary_output, want_primary);
+        assert!(!by_raw.primary_output.contains(ch), "leaked raw {cp:04X}");
+        assert!(!by_raw.subtitle.contains(ch), "leaked raw {cp:04X} in subtitle");
+
+        let by_hex = eval_unicode_char(&format!("U+{cp:04X}")).expect("hex unicode separator");
+        assert_eq!(by_hex.primary_output, want_primary);
+        assert!(!by_hex.primary_output.contains(ch));
+    }
 
     // Highest valid scalar and invalid/surrogate/oversized rejections.
     let max_scalar = eval_unicode_char("U+10FFFF").expect("char::MAX");
@@ -251,12 +284,9 @@ fn tables_cover_http_status_errno_aliases_and_signals_with_bounds() {
         eval_http_status("forbidden").expect("reverse 403").primary_output,
         "403 Forbidden"
     );
-    // Current quirk documented (reported in review): 1-char substring fallback matches 103.
-    assert_eq!(
-        eval_http_status("a").expect("single-letter http").primary_output,
-        "103 Early Hints"
-    );
-    for bad in ["", "20", "0200", "999", "notfoundxyz", "200\u{202E}"] {
+    // Single-letter queries must not trigger substring fallback; 2+ chars still match.
+    assert_eq!(eval_http_status("ok").expect("2-char exact ok").primary_output, "200 OK");
+    for bad in ["", "a", "e", "20", "0200", "999", "notfoundxyz", "200\u{202E}"] {
         assert!(eval_http_status(bad).is_none(), "http bad={bad:?}");
     }
     assert!(eval_http_status(&"x".repeat(TEST_MAX_TABLE_BYTES + 1)).is_none());
@@ -268,9 +298,10 @@ fn tables_cover_http_status_errno_aliases_and_signals_with_bounds() {
     assert_eq!(eval_linux_errno("notsup").expect("notsup").primary_output, "EOPNOTSUPP (95)");
     assert_eq!(eval_linux_errno("noent").expect("noent").primary_output, "ENOENT (2)");
     assert_eq!(eval_linux_errno("110").expect("110").primary_output, "ETIMEDOUT (110)");
-    // Current quirk documented (reported in review): 1-char substring fallback matches EPERM (1).
-    assert_eq!(eval_linux_errno("e").expect("single-letter errno").primary_output, "EPERM (1)");
-    for bad in ["", "0", "15", "999", "ENOEXISTSXYZ", "11\x07"] {
+    // Single-letter non-numeric queries must not match via substring; valid exact tokens remain allowed.
+    assert_eq!(eval_linux_errno("1").expect("exact 1").primary_output, "EPERM (1)");
+    assert_eq!(eval_linux_errno("io").expect("exact EIO").primary_output, "EIO (5)");
+    for bad in ["", "a", "e", "E", "0", "15", "999", "ENOEXISTSXYZ", "11\x07"] {
         assert!(eval_linux_errno(bad).is_none(), "errno bad={bad:?}");
     }
     assert!(eval_linux_errno(&"E".repeat(TEST_MAX_TABLE_BYTES + 1)).is_none());

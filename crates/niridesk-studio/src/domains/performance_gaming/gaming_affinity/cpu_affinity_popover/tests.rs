@@ -239,17 +239,12 @@ fn sorted_unique_online_selection_and_overflow_safe_grid_bounds() {
         HashSet::from([0, 12])
     );
 
-    // Empty online_set edge behavior (degraded sysfs): keeps supplied IDs or returns empty.
+    // Empty online_set edge behavior (degraded sysfs): drops unverified IDs so selected <= online.
     let empty_online = HashSet::new();
     assert!(initial_online_selection(None, &empty_online, &[]).is_empty());
-    assert_eq!(
-        initial_online_selection(Some(&[0, 1]), &empty_online, &[]),
-        HashSet::from([0, 1])
-    );
-    assert_eq!(
-        filter_online_selection(&[0, 1], &empty_online),
-        HashSet::from([0, 1])
-    );
+    assert!(initial_online_selection(Some(&[0, 1]), &empty_online, &[]).is_empty());
+    assert!(initial_online_selection(Some(&[0, 1]), &empty_online, &[0, 1]).is_empty());
+    assert!(filter_online_selection(&[0, 1], &empty_online).is_empty());
 
     // Checked GTK grid coordinate mapping across normal and extreme usize/i32 bounds.
     for (idx, cols, expected) in GRID_CASES {
@@ -290,7 +285,7 @@ fn topology_badges_and_binding_labels_cover_hybrid_and_homogeneous_architectures
     assert_eq!(format_cpu_topology_badge(&homo_no_smt, UiLocale::EnUs), "4 Cores");
     assert_eq!(format_cpu_topology_badge(&empty_topo, UiLocale::ZhCn), "0 物理核");
     assert_eq!(format_cpu_topology_badge(&empty_topo, UiLocale::EnUs), "0 Cores");
-    assert_eq!(format_cpu_topology_badge(&single_core, UiLocale::EnUs), "1 Cores");
+    assert_eq!(format_cpu_topology_badge(&single_core, UiLocale::EnUs), "1 Core");
 
     // Rule 1 check: homogeneous+SMT MUST label `p_core_ids` as Physical, NEVER P-Cores!
     assert_eq!(
@@ -425,17 +420,29 @@ fn freq_chips_tooltips_badges_and_waydroid_notes_are_locale_pure_and_well_formed
     let ht_p = make_cpu(1, 0, 0, CpuCoreClass::HyperThread, false, Some(0));
     let ht_e = make_cpu(9, 4, 8, CpuCoreClass::HyperThread, true, Some(3_900_000));
 
-    assert_eq!(format_core_chip_label(&p_cpu), "CPU 0");
-    assert_eq!(format_core_chip_label(&e_cpu), "CPU 8");
-    assert_eq!(format_core_chip_label(&ht_p), "CPU 1 (P0)");
-    assert_eq!(format_core_chip_label(&ht_e), "CPU 9 (E8)");
+    assert_eq!(format_core_chip_label(&p_cpu, true), "CPU 0");
+    assert_eq!(format_core_chip_label(&e_cpu, true), "CPU 8");
+    assert_eq!(format_core_chip_label(&ht_p, true), "CPU 1 (P0)");
+    assert_eq!(format_core_chip_label(&ht_e, true), "CPU 9 (E8)");
+    // Rule 1: homogeneous+SMT chips MUST use HT labels without P/E prefixes.
+    assert_eq!(format_core_chip_label(&p_cpu, false), "CPU 0");
+    assert_eq!(format_core_chip_label(&ht_p, false), "CPU 1 (HT0)");
 
-    for cpu in [&p_cpu, &e_cpu, &ht_p, &ht_e] {
-        for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
-            let tip = format_core_chip_tooltip(cpu, loc);
-            assert!(!tip.ends_with(' '), "trailing whitespace in tooltip: {tip:?}");
-            assert!(!tip.starts_with(' '), "leading whitespace in tooltip: {tip:?}");
-            assert_pure(loc, &tip);
+    assert!(format_core_chip_tooltip(&p_cpu, false, UiLocale::ZhCn).starts_with("物理核主线程"));
+    assert!(format_core_chip_tooltip(&p_cpu, false, UiLocale::EnUs).starts_with("Core primary"));
+    assert!(format_core_chip_tooltip(&p_cpu, true, UiLocale::ZhCn).starts_with("P 核主线程"));
+    assert!(format_core_chip_tooltip(&p_cpu, true, UiLocale::EnUs).starts_with("P-Core primary"));
+    assert!(!format_core_chip_tooltip(&p_cpu, false, UiLocale::EnUs).contains("P-Core"));
+    assert!(!format_core_chip_tooltip(&p_cpu, false, UiLocale::ZhCn).contains("P 核"));
+
+    for is_hybrid in [true, false] {
+        for cpu in [&p_cpu, &e_cpu, &ht_p, &ht_e] {
+            for loc in [UiLocale::ZhCn, UiLocale::EnUs] {
+                let tip = format_core_chip_tooltip(cpu, is_hybrid, loc);
+                assert!(!tip.ends_with(' '), "trailing whitespace in tooltip: {tip:?}");
+                assert!(!tip.starts_with(' '), "leading whitespace in tooltip: {tip:?}");
+                assert_pure(loc, &tip);
+            }
         }
     }
 
@@ -450,10 +457,20 @@ fn freq_chips_tooltips_badges_and_waydroid_notes_are_locale_pure_and_well_formed
             format_ht_group_badge(1, loc),
             format_ht_group_badge(16, loc),
             format_waydroid_container_note(Some("0-3,8"), loc),
+            format_waydroid_container_note(Some(""), loc),
+            format_waydroid_container_note(Some("   "), loc),
             format_waydroid_container_note(None, loc),
         ] {
             assert_pure(loc, &lbl);
         }
+        // Empty or whitespace-only live_eff falls back identically to None (no empty parens).
+        let none_note = format_waydroid_container_note(None, loc);
+        assert_eq!(format_waydroid_container_note(Some(""), loc), none_note);
+        assert_eq!(format_waydroid_container_note(Some("   "), loc), none_note);
+        assert_eq!(
+            format_waydroid_container_note(Some(" 0-3 "), loc),
+            format_waydroid_container_note(Some("0-3"), loc)
+        );
     }
 
     assert_eq!(

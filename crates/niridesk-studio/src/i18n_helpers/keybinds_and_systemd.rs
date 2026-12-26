@@ -4,6 +4,7 @@
 use niridesk_design::{UiLocale as DesignLocale, contains_cjk, validate_single_language_copy};
 use niridesk_ipc::UiLocale;
 use niridesk_sys::NiriKeybind;
+use niridesk_sys::text_sanitize::is_bidi_or_invisible_format;
 
 /// Localize a Niri keybind category slug (`apps`, `windows`, `workspaces`, `media-system`, `layout`, `shell`).
 pub fn localize_keybind_category(cat: &str, locale: UiLocale) -> String {
@@ -236,9 +237,17 @@ pub fn localize_process_label(name: &str, cmdline: &str, pid: i32, locale: UiLoc
 pub fn localize_systemd_unit_label(unit: &str, locale: UiLocale) -> String {
     let trimmed = unit.trim();
     let readable = trimmed.replace("\\x2d", "-");
+    // Return empty for empty or invisible-only unit names in both locales so callers'
+    // localized fallbacks (`"Service unit"` / `"服务单元"`, `"Timer"` / `"定时任务"`) stay reachable.
+    if readable
+        .chars()
+        .all(|ch| ch.is_whitespace() || ch.is_control() || is_bidi_or_invisible_format(ch))
+    {
+        return String::new();
+    }
     match locale {
         UiLocale::EnUs => {
-            if !readable.is_empty() && !contains_cjk(&readable) {
+            if !contains_cjk(&readable) {
                 readable
             } else {
                 "systemd.service".to_string()

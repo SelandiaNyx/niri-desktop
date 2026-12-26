@@ -129,8 +129,9 @@ fn scrub_target_clamps_and_ignores_invalid_track_length() {
         // Non-finite and non-positive slider values.
         (f64::NAN, Some(60_000_000), Some(0)),
         (f64::NEG_INFINITY, Some(60_000_000), Some(0)),
-        // Current contract: `!is_finite()` clamps `+INFINITY` to 0 instead of `len_us`.
-        (f64::INFINITY, Some(60_000_000), Some(0)),
+        // `+INFINITY` clamps to end of track, matching `f64::MAX`.
+        (f64::INFINITY, Some(60_000_000), Some(60_000_000)),
+        (f64::INFINITY, Some(i64::MAX), Some(i64::MAX)),
         (-0.0, Some(60_000_000), Some(0)),
         (0.0, Some(60_000_000), Some(0)),
         (-0.000_001, Some(60_000_000), Some(0)),
@@ -220,17 +221,17 @@ fn optimistic_seek_adds_elapsed_time_and_clamps_bounds() {
         ),
         (i64::MIN, None, 15_000_000, len, 0),
         (i64::MIN, Some(Duration::from_secs(1)), i64::MIN, len, 0),
-        // Exact i64::MAX microsecond boundary succeeds; +1 us overflows try_from -> drops to 0.
+        // Exact i64::MAX microsecond boundary succeeds; +1 us and Duration::MAX saturate to i64::MAX.
         (0, Some(Duration::from_micros(i64::MAX as u64)), 0, None, i64::MAX),
         (
             10_000_000,
             Some(Duration::from_micros((i64::MAX as u64) + 1)),
             5_000_000,
             len,
-            15_000_000,
+            90_000_000,
         ),
-        // Current contract: `Duration::MAX` falls back to 0 elapsed via `.unwrap_or(0)`.
-        (10_000_000, Some(Duration::MAX), 5_000_000, len, 15_000_000),
+        (10_000_000, Some(Duration::MAX), 5_000_000, len, 90_000_000),
+        (10_000_000, Some(Duration::MAX), 5_000_000, None, i64::MAX),
     ];
 
     for &(base_us, elapsed, offset_us, length_us, expected) in cases {

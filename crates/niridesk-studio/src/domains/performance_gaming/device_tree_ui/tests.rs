@@ -220,7 +220,7 @@ fn pcie_and_usb_filter_matchers_filter_by_iommu_driver_and_query() {
 #[test]
 fn pcie_matcher_covers_all_indexed_fields_links_and_group_zero() {
     let gpu = sample_pcie_gpu();
-    let cases: [MatchCase; 17] = [
+    let cases: [MatchCase; 18] = [
         ("", DeviceTreeFilter::All, true),
         ("Arc", DeviceTreeFilter::Pcie, true),
         ("INTEL", DeviceTreeFilter::Pcie, true),
@@ -237,8 +237,9 @@ fn pcie_matcher_covers_all_indexed_fields_links_and_group_zero() {
         ("Gen4 x8", DeviceTreeFilter::All, true),
         ("intel arc 14 xe gen4", DeviceTreeFilter::All, true),
         ("intel nonexistent", DeviceTreeFilter::All, false),
-        // `runtime_status` is rendered in rows.rs but intentionally not indexed in pcie_matches_filter.
-        ("active", DeviceTreeFilter::All, false),
+        // `runtime_status` is rendered in rows.rs and indexed in pcie_matches_filter.
+        ("active", DeviceTreeFilter::All, true),
+        ("suspended", DeviceTreeFilter::All, false),
     ];
     for (q, filter, expect) in cases {
         assert_eq!(
@@ -277,6 +278,24 @@ fn pcie_matcher_covers_all_indexed_fields_links_and_group_zero() {
         "unbound",
         DeviceTreeFilter::All
     ));
+    assert!(!pcie_matches_filter(
+        &group_zero,
+        "active",
+        DeviceTreeFilter::All
+    ));
+
+    // Empty PCIe vendor_id + device_id must not falsely match query ":".
+    let mut empty_ids = sample_pcie_ungrouped();
+    empty_ids.vendor_id.clear();
+    empty_ids.device_id.clear();
+    empty_ids.bdf.clear();
+    assert!(!pcie_matches_filter(&empty_ids, ":", DeviceTreeFilter::Pcie));
+    empty_ids.vendor_id = "8086".into();
+    assert!(pcie_matches_filter(
+        &empty_ids,
+        "8086:",
+        DeviceTreeFilter::Pcie
+    ));
 
     // Speed without width and non-standard speed fallback strings.
     let mut speed_only = sample_pcie_ungrouped();
@@ -297,7 +316,7 @@ fn pcie_matcher_covers_all_indexed_fields_links_and_group_zero() {
 #[test]
 fn usb_matcher_covers_multi_drivers_speed_power_and_empty_device() {
     let usb = sample_usb_device();
-    let cases: [MatchCase; 13] = [
+    let cases: [MatchCase; 16] = [
         ("", DeviceTreeFilter::All, true),
         ("", DeviceTreeFilter::Usb, true),
         ("", DeviceTreeFilter::Pcie, false),
@@ -310,6 +329,9 @@ fn usb_matcher_covers_multi_drivers_speed_power_and_empty_device() {
         ("usbhid snd-usb-audio", DeviceTreeFilter::Usb, true),
         ("1000 mbps", DeviceTreeFilter::Usb, true),
         ("on", DeviceTreeFilter::Usb, true),
+        ("root", DeviceTreeFilter::Usb, false),
+        ("root hub", DeviceTreeFilter::Usb, false),
+        ("根集线器", DeviceTreeFilter::Usb, false),
         ("razer missing", DeviceTreeFilter::Usb, false),
     ];
     for (q, filter, expect) in cases {
@@ -320,14 +342,27 @@ fn usb_matcher_covers_multi_drivers_speed_power_and_empty_device() {
         );
     }
 
-    let empty = sample_usb_empty_fields();
+    let mut empty = sample_usb_empty_fields();
     assert!(usb_matches_filter(&empty, "", DeviceTreeFilter::Usb));
     assert!(!usb_matches_filter(&empty, "", DeviceTreeFilter::Pcie));
     assert!(!usb_matches_filter(&empty, "mbps", DeviceTreeFilter::Usb));
     assert!(!usb_matches_filter(&empty, "usbhid", DeviceTreeFilter::Usb));
-    assert!(!usb_matches_filter(&empty, "root", DeviceTreeFilter::Usb));
-    // `vid_pid` formats as `:` when both vendor_id and product_id are empty.
-    assert!(usb_matches_filter(&empty, ":", DeviceTreeFilter::Usb));
+    // `is_root_hub == true` matches both English and Chinese Root Hub badges rendered by rows.rs.
+    assert!(usb_matches_filter(&empty, "root", DeviceTreeFilter::Usb));
+    assert!(usb_matches_filter(
+        &empty,
+        "Root Hub",
+        DeviceTreeFilter::Usb
+    ));
+    assert!(usb_matches_filter(
+        &empty,
+        "根集线器",
+        DeviceTreeFilter::Usb
+    ));
+    // Empty vendor_id + product_id must skip `":"` so query `":"` never falsely matches.
+    assert!(!usb_matches_filter(&empty, ":", DeviceTreeFilter::Usb));
+    empty.vendor_id = "1d6b".into();
+    assert!(usb_matches_filter(&empty, "1d6b:", DeviceTreeFilter::Usb));
 }
 
 #[test]

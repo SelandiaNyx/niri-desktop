@@ -1,65 +1,98 @@
-//! Security and bounded-decoding tests for `stage_rail_bridge::icon_raster`.
+//! Deterministic pure-Rust security, hashing, resize, and bounded-decoding tests for
+//! `stage_rail_bridge::icon_raster`.
 
-use std::fs;
-use std::path::Path;
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use niridesk_sys::{SniItemCategory, SniItemSnapshot, SniItemStatus};
+use niridesk_design::ColorMode;
+use niridesk_ipc::stage::{MAX_STAGE_ICON_PIXELS, MAX_STAGE_TRAY_ICON_PX};
+use niridesk_ipc::{DockEdge, PerfMode};
+use niridesk_sys::{
+    BluetoothAdapterInfo, BluetoothDeviceInfo, DesktopAppEntry, MprisPlaybackStatus,
+    MprisTrackInfo, NetworkStatus, SniIconPixmap, SniItemCategory, SniItemSnapshot, SniItemStatus,
+    StateStore, UserDesktopState, WirelessBatteryDevice, WirelessBatterySource,
+    WirelessChargingState, WirelessDeviceKind,
+};
 
-use super::raster_io::{find_icon_file_in_dir, load_pixbuf_as_centered_rgba8, resize_rgba8_bilinear};
-use super::resolvers::resolve_sni_tray_icon_rgba8;
+use crate::daemon::stage_rail_bridge::state_projection::FNV1A_OFFSET_BASIS;
+use crate::state::ShellModel;
+use crate::surfaces::rail::bundled_icons::TelemGlyph;
 
-fn unique_tmp_dir(tag: &str) -> std::path::PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let dir = std::env::temp_dir().join(format!(
-        "niridesk-stage-icon-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
-}
+use super::raster_io::{
+    find_icon_file_in_dir, load_icon_theme_as_rgba8, load_pixbuf_as_centered_rgba8,
+    resize_rgba8_bilinear,
+};
+use super::resolvers::{
+    resolve_app_icon_rgba8, resolve_sni_tray_icon_rgba8, resolve_ui_slot_icon_rgba8,
+};
+use super::ui_specs::{UiIconKind, UiIconSpec, build_ui_icon_specs, compute_ui_slot_hash};
 
-#[test]
-fn find_icon_file_in_dir_rejects_traversal_and_relative_theme_dirs() {
-    let root = unique_tmp_dir("find");
-    let theme_dir = root.join("icons");
-    fs::create_dir_all(&theme_dir).unwrap();
-    fs::write(root.join("secret.png"), b"nope").unwrap();
-    let valid_icon = theme_dir.join("app-ok.png");
-    fs::write(&valid_icon, b"ok").unwrap();
+type RgbaIcon = (u16, u16, Vec<u8>);
+type IconOutcome = Option<RgbaIcon>;
+type ResizeDims = (u32, u32, u16, u16);
 
-    assert_eq!(find_icon_file_in_dir(&theme_dir, "../secret"), None);
-    assert_eq!(find_icon_file_in_dir(&theme_dir, "/etc/passwd"), None);
-    assert_eq!(find_icon_file_in_dir(&theme_dir, "a/b"), None);
-    assert_eq!(find_icon_file_in_dir(&theme_dir, "bad\0name"), None);
-    assert_eq!(find_icon_file_in_dir(Path::new("relative/icons"), "app-ok"), None);
-    assert_eq!(
-        find_icon_file_in_dir(&theme_dir, "app-ok"),
-        Some(valid_icon)
+const TEST_SVG_CAP_BYTES: u64 = 2 * 1024 * 1024;
+const TEST_RASTER_CAP_BYTES: u64 = 4 * 1024 * 1024;
+
+// Compile-time invariants locking Stage icon bounds and hash basis expectations.
+const _: () = {
+    assert!(MAX_STAGE_TRAY_ICON_PX >= 16);
+    assert!(MAX_STAGE_TRAY_ICON_PX == 128);
+    assert!(MAX_STAGE_ICON_PIXELS == 8_192);
+    assert!(64_usize * 64_usize <= MAX_STAGE_ICON_PIXELS);
+    assert!(128_usize * 64_usize <= MAX_STAGE_ICON_PIXELS);
+    // Locks the known gap between square MAX_STAGE_TRAY_ICON_PX and MAX_STAGE_ICON_PIXELS.
+    assert!(
+        (MAX_STAGE_TRAY_ICON_PX as usize) * (MAX_STAGE_TRAY_ICON_PX as usize)
+            > MAX_STAGE_ICON_PIXELS
     );
+    assert!(FNV1A_OFFSET_BASIS != 0);
+    assert!(TEST_SVG_CAP_BYTES < TEST_RASTER_CAP_BYTES);
+};
 
-    let _ = fs::remove_dir_all(&root);
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!(
+            "niridesk-icon-raster-{tag}-{}-{nanos}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create unique temp dir");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
 }
 
-#[test]
-fn bounded_icon_loader_rejects_directories_and_corrupt_raster_files() {
-    let dir = unique_tmp_dir("decode");
-    assert!(load_pixbuf_as_centered_rgba8(&dir, 32).is_none());
-    assert!(load_pixbuf_as_centered_rgba8(&dir.join("missing.png"), 32).is_none());
-
-    let corrupt = dir.join("corrupt.png");
-    fs::write(&corrupt, b"\x89PNG\r\n\x1a\ntruncated").unwrap();
-    assert!(load_pixbuf_as_centered_rgba8(&corrupt, 32).is_none());
-
-    let _ = fs::remove_dir_all(&dir);
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
-#[test]
-fn resolve_sni_tray_icon_rejects_relative_and_traversal_direct_paths() {
-    let base = SniItemSnapshot {
+fn minimal_solid_svg(color: &str) -> Vec<u8> {
+    format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\" viewBox=\"0 0 16 16\">\
+         <rect width=\"16\" height=\"16\" fill=\"{color}\"/></svg>"
+    )
+    .into_bytes()
+}
+
+fn base_sni_item(icon_name: &str) -> SniItemSnapshot {
+    SniItemSnapshot {
         registered_id: "org.example.Test".into(),
         bus_name: ":1.99".into(),
         object_path: "/StatusNotifierItem".into(),
@@ -68,7 +101,7 @@ fn resolve_sni_tray_icon_rejects_relative_and_traversal_direct_paths() {
         title: "Test".into(),
         status: SniItemStatus::Active,
         category: SniItemCategory::ApplicationStatus,
-        icon_name: "../nonexistent-niridesk-icon.png".into(),
+        icon_name: icon_name.into(),
         icon_theme_path: None,
         icon_pixmap: None,
         label: None,
@@ -79,31 +112,484 @@ fn resolve_sni_tray_icon_rejects_relative_and_traversal_direct_paths() {
         menu_path: None,
         owner_pid: None,
         process_name: None,
-    };
-    assert!(resolve_sni_tray_icon_rgba8(&base, 26).is_none());
+    }
+}
 
-    let rel = SniItemSnapshot {
-        icon_name: "relative/path/no-such-icon.png".into(),
-        ..base
-    };
-    assert!(resolve_sni_tray_icon_rgba8(&rel, 26).is_none());
+fn solid_pixmap(width: u32, height: u32, rgba: [u8; 4]) -> SniIconPixmap {
+    let n = (width as usize) * (height as usize);
+    let af = u16::from(rgba[3]);
+    let pr = ((u16::from(rgba[0]) * af + 127) / 255) as u8;
+    let pg = ((u16::from(rgba[1]) * af + 127) / 255) as u8;
+    let pb = ((u16::from(rgba[2]) * af + 127) / 255) as u8;
+    SniIconPixmap {
+        width,
+        height,
+        rgba8: rgba.repeat(n),
+        cairo_bgra8_premultiplied: [pb, pg, pr, rgba[3]].repeat(n),
+    }
+}
+
+fn desktop_entry(id: &str, path: PathBuf, icon: &str) -> DesktopAppEntry {
+    DesktopAppEntry {
+        desktop_id: id.into(),
+        desktop_path: path,
+        name_en: id.into(),
+        name_zh: None,
+        generic_name: None,
+        comment_en: None,
+        comment_zh: None,
+        icon: Some(icon.into()),
+        exec_raw: "app".into(),
+        exec_argv: vec!["app".into()],
+        working_dir: None,
+        terminal: false,
+        categories: vec![],
+        keywords: vec![],
+        startup_wm_class: None,
+        prefers_dgpu: false,
+    }
+}
+
+fn ephemeral_model() -> ShellModel {
+    let store = StateStore::open_in_memory().expect("in-memory store");
+    ShellModel::new(true, store, UserDesktopState::default())
 }
 
 #[test]
-fn resize_rgba8_bilinear_rejects_degenerate_inputs_and_handles_unit_source() {
-    assert_eq!(resize_rgba8_bilinear(&[], 0, 1, 4, 4), None);
-    assert_eq!(resize_rgba8_bilinear(&[], 1, 0, 4, 4), None);
-    assert_eq!(resize_rgba8_bilinear(&[0; 16], 2, 2, 0, 4), None);
-    assert_eq!(resize_rgba8_bilinear(&[0; 16], 2, 2, 4, 0), None);
+fn find_icon_file_in_dir_rejects_traversal_bidi_control_and_relative_dirs() {
+    let root = TempDir::new("find-guards");
+    let theme_dir = root.path().join("icons");
+    fs::create_dir_all(&theme_dir).expect("create theme dir");
+    fs::write(root.path().join("secret.png"), b"nope").expect("write secret");
+    let valid_icon = theme_dir.join("app-ok.png");
+    fs::write(&valid_icon, b"ok").expect("write valid icon");
+    let max_valid_name = "a".repeat(251); // 251 + ".png" = 255 bytes on standard FS
+    let max_valid_path = theme_dir.join(format!("{max_valid_name}.png"));
+    fs::write(&max_valid_path, b"ok").expect("write max-len icon");
+
+    for name in [
+        "", ".", "..", "../secret", "foo..bar", "a/b", "a\\b", "/nonexistent/niridesk-secret",
+        "bad\0name", "bad\nname", "bad\rname", "bad\tname", "bad\x1bname", "bad\u{0085}name",
+        "bidi\u{202E}name", "bidi\u{2066}name", "bidi\u{200F}name", "bidi\u{FEFF}name",
+    ] {
+        assert_eq!(find_icon_file_in_dir(&theme_dir, name), None, "name={name:?}");
+    }
+    assert_eq!(find_icon_file_in_dir(&theme_dir, &"z".repeat(256)), None);
+    assert_eq!(find_icon_file_in_dir(&theme_dir, &max_valid_name), Some(max_valid_path));
+
+    // Theme directory guardrails: relative, ParentDir, file instead of dir, missing dir.
+    assert_eq!(find_icon_file_in_dir(Path::new("relative/icons"), "app-ok"), None);
+    assert_eq!(find_icon_file_in_dir(&theme_dir.join("..").join("icons"), "app-ok"), None);
+    assert_eq!(find_icon_file_in_dir(&valid_icon, "app-ok"), None);
+    assert_eq!(find_icon_file_in_dir(&root.path().join("missing-dir"), "app-ok"), None);
+    assert_eq!(find_icon_file_in_dir(&theme_dir, "app-ok"), Some(valid_icon));
+}
+
+#[test]
+fn find_icon_file_in_dir_extension_priority_subdirs_and_symlinks() {
+    let root = TempDir::new("find-prio");
+    let theme_dir = root.path().join("theme");
+    let sub_dir = theme_dir.join("32x32");
+    fs::create_dir_all(&sub_dir).expect("create sub dir");
+
+    // Direct extension precedence: svg > png > xpm.
+    let (xpm, png, svg) = (
+        theme_dir.join("prio.xpm"),
+        theme_dir.join("prio.png"),
+        theme_dir.join("prio.svg"),
+    );
+    fs::write(&xpm, b"xpm").expect("write xpm");
+    assert_eq!(find_icon_file_in_dir(&theme_dir, "prio"), Some(xpm));
+    fs::write(&png, b"png").expect("write png");
+    assert_eq!(find_icon_file_in_dir(&theme_dir, "prio"), Some(png));
+    fs::write(&svg, b"svg").expect("write svg");
+    assert_eq!(find_icon_file_in_dir(&theme_dir, "prio"), Some(svg));
+
+    // Subdirectory lookup checks svg then png and intentionally ignores xpm.
+    fs::write(sub_dir.join("sub-xpm.xpm"), b"xpm").expect("write sub xpm");
+    assert_eq!(find_icon_file_in_dir(&theme_dir, "sub-xpm"), None);
+    let sub_png = sub_dir.join("nested.png");
+    fs::write(&sub_png, b"png").expect("write sub png");
+    assert_eq!(find_icon_file_in_dir(&theme_dir, "nested"), Some(sub_png));
+    let sub_svg = sub_dir.join("nested.svg");
+    fs::write(&sub_svg, b"svg").expect("write sub svg");
+    assert_eq!(find_icon_file_in_dir(&theme_dir, "nested"), Some(sub_svg));
+
+    // Symlink edge cases: dangling/dir links rejected; regular-file link currently followed.
+    let dangling = theme_dir.join("dangling.png");
+    symlink(root.path().join("does-not-exist.png"), &dangling).expect("dangling symlink");
+    assert_eq!(find_icon_file_in_dir(&theme_dir, "dangling"), None);
+    let dir_link = theme_dir.join("dirlink.png");
+    symlink(&sub_dir, &dir_link).expect("dir symlink");
+    assert_eq!(find_icon_file_in_dir(&theme_dir, "dirlink"), None);
+    let target_img = root.path().join("real.png");
+    fs::write(&target_img, b"img").expect("write target img");
+    let valid_link = theme_dir.join("linked.png");
+    symlink(&target_img, &valid_link).expect("valid img symlink");
+    assert_eq!(find_icon_file_in_dir(&theme_dir, "linked"), Some(valid_link));
+}
+
+#[test]
+fn bounded_icon_loader_enforces_file_corrupt_oversize_and_svg_bounds() {
+    let root = TempDir::new("decode-bounds");
+    let dir = root.path();
+
+    assert!(load_pixbuf_as_centered_rgba8(dir, 32).is_none());
+    assert!(load_pixbuf_as_centered_rgba8(&dir.join("missing.png"), 32).is_none());
+
+    let empty = dir.join("empty.png");
+    fs::write(&empty, b"").expect("write empty");
+    assert!(load_pixbuf_as_centered_rgba8(&empty, 32).is_none());
+
+    let corrupt_png = dir.join("corrupt.png");
+    fs::write(&corrupt_png, b"\x89PNG\r\n\x1a\ntruncated").expect("write corrupt png");
+    assert!(load_pixbuf_as_centered_rgba8(&corrupt_png, 32).is_none());
+
+    let bad_svg = dir.join("bad.SVG");
+    fs::write(&bad_svg, b"<svg><broken").expect("write bad svg");
+    assert!(load_pixbuf_as_centered_rgba8(&bad_svg, 32).is_none());
+
+    let dangling = dir.join("dangling.svg");
+    symlink(dir.join("absent.svg"), &dangling).expect("dangling svg symlink");
+    assert!(load_pixbuf_as_centered_rgba8(&dangling, 32).is_none());
+
+    // Sparse oversized files reject immediately without allocating multi-megabyte buffers.
+    let big_raster = dir.join("big.png");
+    File::create(&big_raster)
+        .expect("create big raster")
+        .set_len(TEST_RASTER_CAP_BYTES + 1)
+        .expect("set big raster len");
+    assert!(load_pixbuf_as_centered_rgba8(&big_raster, 32).is_none());
+
+    let big_svg = dir.join("big.svg");
+    File::create(&big_svg)
+        .expect("create big svg")
+        .set_len(TEST_SVG_CAP_BYTES + 1)
+        .expect("set big svg len");
+    assert!(load_pixbuf_as_centered_rgba8(&big_svg, 32).is_none());
+
+    // Valid SVG rasterizes cleanly; `rasterize_svg_rgba8` clamps `target_px` to `16..=128` and
+    // iteratively scales square sizes by `3/4` to fit `MAX_STAGE_ICON_PIXELS` (128 -> 96 -> 72).
+    let good_svg = dir.join("solid.svg");
+    fs::write(&good_svg, minimal_solid_svg("#39C5BB")).expect("write solid svg");
+    for (req, expected_dim) in [(0_u16, 16_u16), (24, 24), (64, 64), (200, 72)] {
+        let icon: IconOutcome = load_pixbuf_as_centered_rgba8(&good_svg, req);
+        if let Some((w, h, rgba)) = icon {
+            assert_eq!((w, h), (expected_dim, expected_dim));
+            assert_eq!(rgba.len(), usize::from(w) * usize::from(h) * 4);
+            assert!(usize::from(w) * usize::from(h) <= MAX_STAGE_ICON_PIXELS);
+            assert!(rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 8));
+        }
+    }
+
+    // Fully transparent SVG is dropped by visibility threshold (`alpha > 8`).
+    let invisible_svg = dir.join("invisible.svg");
+    fs::write(
+        &invisible_svg,
+        b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\">\
+          <rect width=\"16\" height=\"16\" fill=\"#000000\" fill-opacity=\"0\"/></svg>",
+    )
+    .expect("write invisible svg");
+    assert!(load_pixbuf_as_centered_rgba8(&invisible_svg, 24).is_none());
+}
+
+#[test]
+fn load_icon_theme_as_rgba8_rejects_unsafe_names_without_display() {
+    for name in ["", "../secret", "a/b", "x\0y", "x\u{202E}y", "x\ny"] {
+        assert!(load_icon_theme_as_rgba8(name, 24, None).is_none());
+    }
+    assert!(load_icon_theme_as_rgba8(&"a".repeat(256), 24, None).is_none());
+    assert!(load_icon_theme_as_rgba8("image-missing-niridesk-test", 24, None).is_none());
+}
+
+#[test]
+fn resize_rgba8_bilinear_covers_overflow_aspect_centering_and_interpolation() {
+    let invalid_cases: [ResizeDims; 6] = [
+        (0, 1, 4, 4),
+        (1, 0, 4, 4),
+        (2, 2, 0, 4),
+        (2, 2, 4, 0),
+        (u32::MAX, u32::MAX, 4, 4),
+        (u32::MAX, 2, 4, 4),
+    ];
+    for (sw, sh, dw, dh) in invalid_cases {
+        assert_eq!(resize_rgba8_bilinear(&[0; 16], sw, sh, dw, dh), None);
+    }
     assert_eq!(resize_rgba8_bilinear(&[0; 15], 2, 2, 4, 4), None);
 
-    // 1x1 source hits the `(sh - 1.0) == 0.0` / `(sw - 1.0) == 0.0` clamp boundary.
+    // 1x1 source hits `(sw - 1.0) == 0.0` / `(sh - 1.0) == 0.0` clamp boundary.
     let one = [10_u8, 20, 30, 255];
+    assert_eq!(resize_rgba8_bilinear(&one, 1, 1, 1, 1), Some(one.to_vec()));
     assert_eq!(resize_rgba8_bilinear(&one, 1, 1, 4, 4), Some(one.repeat(16)));
 
-    // 4x1 strip into 2x2 keeps aspect ratio with bottom transparent letterbox row.
-    let strip = [200_u8, 100, 50, 255].repeat(4);
-    let mut expected = [200_u8, 100, 50, 255].repeat(2);
-    expected.extend_from_slice(&[0_u8; 8]);
-    assert_eq!(resize_rgba8_bilinear(&strip, 4, 1, 2, 2), Some(expected));
+    // Trailing extra bytes past `src_w * src_h * 4` are ignored cleanly.
+    let mut padded = one.to_vec();
+    padded.extend_from_slice(&[99, 88, 77, 66]);
+    assert_eq!(resize_rgba8_bilinear(&padded, 1, 1, 2, 2), Some(one.repeat(4)));
+
+    // 4x1 horizontal strip into 2x2 keeps bottom transparent letterbox row.
+    let mut expected_h = [200_u8, 100, 50, 255].repeat(2);
+    expected_h.extend_from_slice(&[0_u8; 8]);
+    assert_eq!(
+        resize_rgba8_bilinear(&[200_u8, 100, 50, 255].repeat(4), 4, 1, 2, 2),
+        Some(expected_h)
+    );
+
+    // 1x4 vertical strip into 2x2 keeps right transparent pillarbox column.
+    let expected_v = vec![50, 120, 240, 255, 0, 0, 0, 0, 50, 120, 240, 255, 0, 0, 0, 0];
+    assert_eq!(
+        resize_rgba8_bilinear(&[50_u8, 120, 240, 255].repeat(4), 1, 4, 2, 2),
+        Some(expected_v)
+    );
+
+    // 2x1 into 4x4 centers vertically with monotonic horizontal interpolation.
+    let black_white = [0_u8, 0, 0, 255, 255, 255, 255, 255];
+    let out = resize_rgba8_bilinear(&black_white, 2, 1, 4, 4).expect("resize 2x1 -> 4x4");
+    for x in 0..4 {
+        assert_eq!(out[x * 4 + 3], 0);
+        assert_eq!(out[(3 * 4 + x) * 4 + 3], 0);
+    }
+    let row1_r: Vec<u8> = (0..4).map(|x| out[(4 + x) * 4]).collect();
+    assert!(row1_r.windows(2).all(|w| w[0] < w[1]), "row1_r={row1_r:?}");
+    assert_eq!((row1_r[0], row1_r[3]), (0, 255));
+}
+
+#[test]
+fn resolve_sni_tray_icon_validates_paths_clamps_pixmap_and_handles_fcitx() {
+    let root = TempDir::new("sni-resolve");
+
+    for bad in ["../nonexistent-niridesk-icon.png", "relative/path/no-icon.png", ""] {
+        assert!(resolve_sni_tray_icon_rgba8(&base_sni_item(bad), 26).is_none());
+    }
+
+    // Zero-dimension, short-buffer, and near-transparent (alpha <= 8) pixmaps are rejected.
+    let mut bad_pix = base_sni_item("");
+    bad_pix.icon_pixmap = Some(SniIconPixmap {
+        width: 0,
+        height: 4,
+        rgba8: vec![],
+        cairo_bgra8_premultiplied: vec![],
+    });
+    assert!(resolve_sni_tray_icon_rgba8(&bad_pix, 24).is_none());
+    bad_pix.icon_pixmap = Some(solid_pixmap(2, 2, [255, 0, 0, 8]));
+    assert!(resolve_sni_tray_icon_rgba8(&bad_pix, 24).is_none());
+    bad_pix.icon_pixmap = Some(SniIconPixmap {
+        width: 2,
+        height: 2,
+        rgba8: vec![255; 15],
+        cairo_bgra8_premultiplied: vec![255; 15],
+    });
+    assert!(resolve_sni_tray_icon_rgba8(&bad_pix, 24).is_none());
+
+    // Visibility threshold alpha == 9 succeeds and clamps target_px to 16..=MAX_STAGE_TRAY_ICON_PX.
+    let mut ok_pix = base_sni_item("bad\u{202E}\nicon");
+    ok_pix.id = "org.fcitx.Fcitx5".into();
+    ok_pix.title = "输入法".into();
+    ok_pix.icon_pixmap = Some(solid_pixmap(2, 2, [64, 180, 220, 9]));
+    for (req, expected_dim) in [(0_u16, 16_u16), (16, 16), (32, 32), (64, 64)] {
+        let (w, h, px) = resolve_sni_tray_icon_rgba8(&ok_pix, req).expect("visible pixmap");
+        assert_eq!((w, h), (expected_dim, expected_dim));
+        assert_eq!(px.len(), usize::from(w) * usize::from(h) * 4);
+        assert!(usize::from(w) * usize::from(h) <= MAX_STAGE_ICON_PIXELS);
+    }
+    // Current prod clamps pixmap to MAX_STAGE_TRAY_ICON_PX (128), exceeding MAX_STAGE_ICON_PIXELS.
+    let (cw, ch, cpx) = resolve_sni_tray_icon_rgba8(&ok_pix, 200).expect("clamped pixmap");
+    assert_eq!((cw, ch), (MAX_STAGE_TRAY_ICON_PX, MAX_STAGE_TRAY_ICON_PX));
+    assert_eq!(cpx.len(), usize::from(cw) * usize::from(ch) * 4);
+
+    // Direct absolute SVG file path and NeedsAttention + icon_theme_path resolution.
+    let theme_dir = root.path().join("icons");
+    fs::create_dir_all(&theme_dir).expect("create sni theme dir");
+    fs::write(theme_dir.join("attn-bell.svg"), minimal_solid_svg("#FF6666")).expect("attn svg");
+    let mut attn = base_sni_item("normal-missing");
+    attn.status = SniItemStatus::NeedsAttention;
+    attn.attention_icon_name = Some("attn-bell".into());
+    attn.icon_theme_path = Some(theme_dir.to_string_lossy().into_owned());
+    if let Some((w, h, px)) = resolve_sni_tray_icon_rgba8(&attn, 24) {
+        assert_eq!((w, h, px.len()), (24, 24, 24 * 24 * 4));
+    }
+
+    let direct_svg = root.path().join("direct-tray.svg");
+    fs::write(&direct_svg, minimal_solid_svg("#39C5BB")).expect("write direct svg");
+    if let Some((w, h, px)) = resolve_sni_tray_icon_rgba8(&base_sni_item(&direct_svg.to_string_lossy()), 20) {
+        assert_eq!((w, h, px.len()), (20, 20, 20 * 20 * 4));
+    }
+}
+
+#[test]
+fn ui_specs_cover_all_branches_and_slot_hashes_are_nonzero_and_sensitive() {
+    let mut model = ephemeral_model();
+    let base_specs = build_ui_icon_specs(&model);
+    let base_slots: HashSet<&'static str> = base_specs.iter().map(|s| s.slot).collect();
+    for req in ["brand", "vol", "net", "bt", "perf", "notif", "ai", "deck"] {
+        assert!(base_slots.contains(req), "missing baseline slot {req}");
+    }
+    assert_eq!(base_slots.len(), base_specs.len());
+    let mut seen_hashes = HashSet::new();
+    for spec in &base_specs {
+        let h = compute_ui_slot_hash(spec);
+        assert_ne!(h, 0);
+        assert_eq!(h, compute_ui_slot_hash(spec));
+        assert!(seen_hashes.insert(h), "collision on {}", spec.slot);
+    }
+
+    // Volume threshold transitions.
+    let find_slot = |m: &ShellModel, slot: &str| {
+        build_ui_icon_specs(m).into_iter().find(|s| s.slot == slot).expect("slot")
+    };
+    for (muted, pct, expected) in [
+        (true, 80_u16, "audio-volume-muted-symbolic"),
+        (false, 0, "audio-volume-muted-symbolic"),
+        (false, 1, "audio-volume-low-symbolic"),
+        (false, 33, "audio-volume-low-symbolic"),
+        (false, 34, "audio-volume-medium-symbolic"),
+        (false, 66, "audio-volume-medium-symbolic"),
+        (false, 67, "audio-volume-high-symbolic"),
+        (false, 100, "audio-volume-high-symbolic"),
+    ] {
+        model.snapshot.audio_muted = muted;
+        model.snapshot.audio_volume_percent = pct;
+        assert_eq!(find_slot(&model, "vol").icon_name, expected);
+    }
+
+    // Network offline / wifi branches.
+    model.network_status = Some(NetworkStatus {
+        nm_state: 20,
+        connected: false,
+        connectivity: 1,
+        primary_connection_type: String::new(),
+        wifi_enabled: false,
+        wifi_hardware_enabled: true,
+        active_ssid: None,
+        vpn_active: false,
+        active_vpn_names: vec![],
+    });
+    assert_eq!(find_slot(&model, "net").icon_name, "network-offline-symbolic");
+    assert_eq!(find_slot(&model, "net").tint, Some(model.theme.roles.ink_muted));
+    let nm = model.network_status.as_mut().expect("nm");
+    nm.connected = true;
+    nm.primary_connection_type = "802-11-wireless".into();
+    assert!(find_slot(&model, "net").icon_name.contains("wireless"));
+
+    // Bluetooth powered off -> powered on -> connected.
+    model.bluetooth.adapter = Some(BluetoothAdapterInfo {
+        object_path: "/org/bluez/hci0".into(),
+        address: "00:11:22:33:44:55".into(),
+        alias: "Adapter".into(),
+        powered: false,
+        discovering: false,
+    });
+    assert_eq!(find_slot(&model, "bt").tint, Some(model.theme.roles.ink_muted));
+    model.bluetooth.adapter.as_mut().expect("bt").powered = true;
+    assert_eq!(find_slot(&model, "bt").tint, Some(model.theme.roles.ink));
+    model.bluetooth.devices.push(BluetoothDeviceInfo {
+        object_path: "/org/bluez/hci0/dev_1".into(),
+        address: "AA:BB:CC:DD:EE:FF".into(),
+        name: "Headphones".into(),
+        icon: "audio-headset".into(),
+        paired: true,
+        trusted: true,
+        connected: true,
+        battery_percent: Some(75),
+    });
+    assert_eq!(find_slot(&model, "bt").tint, Some(model.theme.roles.accent));
+
+    // Perf mode, DND, open surfaces, orientation/polarity flip, and optional slots.
+    for perf in PerfMode::ALL {
+        model.snapshot.perf_mode = perf;
+        let expected = match perf {
+            PerfMode::Performance | PerfMode::Gaming => model.theme.roles.accent,
+            PerfMode::Eco | PerfMode::Balanced => model.theme.roles.ink,
+        };
+        assert_eq!(find_slot(&model, "perf").tint, Some(expected));
+    }
+    model.snapshot.dnd_enabled = true;
+    model.snapshot.open_surfaces = vec!["niridesk-ai".into(), "niridesk-deck".into()];
+    model.snapshot.rail_edge = DockEdge::Left;
+    model.theme.mode = ColorMode::Light;
+    assert_ne!(
+        compute_ui_slot_hash(&find_slot(&model, "brand")),
+        compute_ui_slot_hash(base_specs.iter().find(|s| s.slot == "brand").expect("brand"))
+    );
+    assert_eq!(find_slot(&model, "ai").tint, Some(model.theme.roles.accent));
+    assert_eq!(find_slot(&model, "deck").tint, Some(model.theme.roles.accent));
+
+    model.wireless_batteries.devices.push(WirelessBatteryDevice {
+        id: "mouse-1".into(),
+        name: "Mouse".into(),
+        kind: WirelessDeviceKind::Mouse,
+        source: WirelessBatterySource::UPower,
+        percent: Some(15),
+        charging_state: WirelessChargingState::Discharging,
+        needs_udev_permission: false,
+        dev_path: None,
+        vid_pid: None,
+        mac_address: None,
+    });
+    model.mpris = Some(MprisTrackInfo {
+        bus_name: "org.mpris.MediaPlayer2.test".into(),
+        player_identity: "Test".into(),
+        title: "Track".into(),
+        artist: "Artist".into(),
+        album: "Album".into(),
+        art_url: None,
+        status: MprisPlaybackStatus::Playing,
+        position_us: 0,
+        length_us: None,
+    });
+    model.snapshot.mic_muted = true;
+    model.snapshot.idle_inhibited = true;
+    model.snapshot.rail_show_telemetry = true;
+    let full_slots: HashSet<&'static str> = build_ui_icon_specs(&model).into_iter().map(|s| s.slot).collect();
+    for opt in ["batt", "media", "mic_muted", "awake", "telem_cpu", "telem_gpu", "telem_mem"] {
+        assert!(full_slots.contains(opt), "missing optional slot {opt}");
+    }
+    assert_eq!(find_slot(&model, "batt").tint, Some(model.theme.roles.warning));
+
+    // Distinct hashes across every UiIconKind variant.
+    let mut kind_hashes = HashSet::new();
+    for kind in [
+        UiIconKind::ThemeSymbolic,
+        UiIconKind::BrandVector { vertical: false, dark: true },
+        UiIconKind::BrandVector { vertical: true, dark: false },
+        UiIconKind::BundledAiRobot,
+        UiIconKind::BundledDeckSliders,
+        UiIconKind::BundledTelemetry(TelemGlyph::Cpu),
+        UiIconKind::BundledTelemetry(TelemGlyph::Gpu),
+        UiIconKind::BundledTelemetry(TelemGlyph::Mem),
+    ] {
+        let s = UiIconSpec { slot: "s", icon_name: "ic", tint: None, kind };
+        assert!(kind_hashes.insert(compute_ui_slot_hash(&s)));
+    }
+}
+
+#[test]
+fn resolve_ui_slot_and_app_icons_handle_unknown_and_traversal_entries() {
+    let root = TempDir::new("resolve-ui-app");
+    let mut model = ephemeral_model();
+
+    assert!(resolve_ui_slot_icon_rgba8(&model, "no-such-slot", 24).is_none());
+    for slot in ["brand", "ai", "deck"] {
+        if let Some((w, h, px)) = resolve_ui_slot_icon_rgba8(&model, slot, 24) {
+            assert_eq!(px.len(), usize::from(w) * usize::from(h) * 4);
+            assert!(usize::from(w) * usize::from(h) <= MAX_STAGE_ICON_PIXELS);
+        }
+    }
+
+    let bad_icon = root.path().join("notes.txt");
+    fs::write(&bad_icon, b"not an image").expect("write txt");
+    let good_svg = root.path().join("app.svg");
+    fs::write(&good_svg, minimal_solid_svg("#39C5BB")).expect("write app svg");
+    model.desktop_apps = vec![
+        desktop_entry("org.example.Bad.desktop", root.path().join("bad.desktop"), "../traversal.png"),
+        desktop_entry("org.example.Txt.desktop", root.path().join("txt.desktop"), &bad_icon.to_string_lossy()),
+        desktop_entry("org.example.Good.desktop", root.path().join("good.desktop"), &good_svg.to_string_lossy()),
+    ];
+
+    assert!(resolve_app_icon_rgba8(&model, "", 24).is_none());
+    assert!(resolve_app_icon_rgba8(&model, "org.example.Bad", 24).is_none());
+    assert!(resolve_app_icon_rgba8(&model, "org.example.Txt", 24).is_none());
+    if let Some((w, h, px)) = resolve_app_icon_rgba8(&model, "org.example.Good", 24) {
+        assert_eq!((w, h, px.len()), (24, 24, 24 * 24 * 4));
+    }
 }

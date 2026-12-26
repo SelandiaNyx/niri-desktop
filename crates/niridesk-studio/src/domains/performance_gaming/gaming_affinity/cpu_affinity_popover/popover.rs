@@ -119,6 +119,7 @@ pub(in crate::domains::performance_gaming::gaming_affinity) fn build_cpu_affinit
         initial_selected,
         online_set,
         total_online,
+        topo.is_hybrid,
         &sel_badge,
         loc,
     );

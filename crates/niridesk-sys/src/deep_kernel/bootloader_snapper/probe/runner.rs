@@ -22,12 +22,21 @@ use crate::deep_kernel::{
 use crate::fs_safe::read_string_bounded_strict;
 use crate::system_ops::ensure_command_available;
 
+/// Match `read_string_bounded_strict(..., reject_symlinks = true)` so symlinks are not misclassified
+/// as valid bootloader config files.
+fn is_regular_non_symlink_file(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_file())
+}
+
 /// Testable bootloader, kernel inventory, and Snapper probe against explicit filesystem roots.
 pub fn probe_boot_and_kernels_in(
     paths: &BootProbePaths<'_>,
     snapper_bin_present: bool,
 ) -> BootKernelStatus {
-    let running_kernel = read_trimmed_file(paths.osrelease_path).unwrap_or_default();
+    let running_kernel = read_trimmed_file(paths.osrelease_path)
+        .map(|s| strip_bidi_and_control(&s))
+        .unwrap_or_default();
     let cmdline = read_trimmed_file(paths.cmdline_path)
         .map(|s| strip_bidi_and_control(&s))
         .unwrap_or_default();
@@ -38,16 +47,17 @@ pub fn probe_boot_and_kernels_in(
         .and_then(|raw| parse_grub_var(raw, "GRUB_DEFAULT"));
 
     let efi_loader = paths.efi_loader_info_path.and_then(parse_efi_loader_info);
-    let has_systemd_boot_files = paths.boot_dir.join("loader/loader.conf").is_file()
-        || paths.boot_dir.join("loader/entries").is_dir()
-        || efi_loader
-            .as_deref()
-            .is_some_and(|s| s.to_ascii_lowercase().contains("systemd-boot"));
-    let has_grub_files = paths.boot_dir.join("grub/grub.cfg").is_file()
+    let has_systemd_boot_files =
+        is_regular_non_symlink_file(&paths.boot_dir.join("loader/loader.conf"))
+            || paths.boot_dir.join("loader/entries").is_dir()
+            || efi_loader
+                .as_deref()
+                .is_some_and(|s| s.to_ascii_lowercase().contains("systemd-boot"));
+    let has_grub_files = is_regular_non_symlink_file(&paths.boot_dir.join("grub/grub.cfg"))
         || efi_loader
             .as_deref()
             .is_some_and(|s| s.to_ascii_lowercase().contains("grub"))
-        || paths.etc_default_grub.is_file();
+        || is_regular_non_symlink_file(paths.etc_default_grub);
 
     let bootloader = if has_systemd_boot_files {
         BootloaderKind::SystemdBoot

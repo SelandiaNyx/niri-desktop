@@ -36,7 +36,9 @@ pub(crate) fn format_cpu_topology_badge(topo: &CpuTopologyInfo, locale: UiLocale
             } else if topo.has_smt {
                 format!("{p} Physical · {ht} HT")
             } else {
-                format!("{} Cores", topo.all_online_ids.len())
+                let n = topo.all_online_ids.len();
+                let unit = if n == 1 { "Core" } else { "Cores" };
+                format!("{n} {unit}")
             }
         }
     }
@@ -143,42 +145,58 @@ pub(super) fn format_ht_group_badge(count: usize, loc: UiLocale) -> String {
     }
 }
 
-pub(super) fn format_core_chip_label(info: &LogicalCpuInfo) -> String {
+pub(super) fn format_core_chip_label(info: &LogicalCpuInfo, is_hybrid: bool) -> String {
     match info.class {
         CpuCoreClass::Performance | CpuCoreClass::Efficiency => {
             format!("CPU {}", info.cpu_id)
         }
         CpuCoreClass::HyperThread => {
-            let parent_tag = if info.parent_is_efficiency { "E" } else { "P" };
-            format!("CPU {} ({}{})", info.cpu_id, parent_tag, info.sibling_primary_cpu)
+            if is_hybrid {
+                let parent_tag = if info.parent_is_efficiency { "E" } else { "P" };
+                format!("CPU {} ({}{})", info.cpu_id, parent_tag, info.sibling_primary_cpu)
+            } else {
+                format!("CPU {} (HT{})", info.cpu_id, info.sibling_primary_cpu)
+            }
         }
     }
 }
 
-pub(super) fn format_core_chip_tooltip(info: &LogicalCpuInfo, loc: UiLocale) -> String {
+pub(super) fn format_core_chip_tooltip(
+    info: &LogicalCpuInfo,
+    is_hybrid: bool,
+    loc: UiLocale,
+) -> String {
     let freq_tip = format_freq_ghz(info.max_freq_khz).unwrap_or_default();
-    let tip = match (info.class, loc) {
-        (CpuCoreClass::Performance, UiLocale::ZhCn) => format!(
+    let tip = match (info.class, is_hybrid, loc) {
+        (CpuCoreClass::Performance, true, UiLocale::ZhCn) => format!(
             "P 核主线程 · 逻辑核 CPU {} · 物理核 #{} {}",
             info.cpu_id, info.physical_core_id, freq_tip
         ),
-        (CpuCoreClass::Performance, UiLocale::EnUs) => format!(
+        (CpuCoreClass::Performance, true, UiLocale::EnUs) => format!(
             "P-Core primary · Logical CPU {} · Core #{} {}",
             info.cpu_id, info.physical_core_id, freq_tip
         ),
-        (CpuCoreClass::Efficiency, UiLocale::ZhCn) => format!(
+        (CpuCoreClass::Performance, false, UiLocale::ZhCn) => format!(
+            "物理核主线程 · 逻辑核 CPU {} · 物理核 #{} {}",
+            info.cpu_id, info.physical_core_id, freq_tip
+        ),
+        (CpuCoreClass::Performance, false, UiLocale::EnUs) => format!(
+            "Core primary · Logical CPU {} · Core #{} {}",
+            info.cpu_id, info.physical_core_id, freq_tip
+        ),
+        (CpuCoreClass::Efficiency, _, UiLocale::ZhCn) => format!(
             "E 核主线程 · 逻辑核 CPU {} · 物理核 #{} {}",
             info.cpu_id, info.physical_core_id, freq_tip
         ),
-        (CpuCoreClass::Efficiency, UiLocale::EnUs) => format!(
+        (CpuCoreClass::Efficiency, _, UiLocale::EnUs) => format!(
             "E-Core primary · Logical CPU {} · Core #{} {}",
             info.cpu_id, info.physical_core_id, freq_tip
         ),
-        (CpuCoreClass::HyperThread, UiLocale::ZhCn) => format!(
+        (CpuCoreClass::HyperThread, _, UiLocale::ZhCn) => format!(
             "超线程 SMT 逻辑核 · CPU {}（共享 CPU {} 物理核）{}",
             info.cpu_id, info.sibling_primary_cpu, freq_tip
         ),
-        (CpuCoreClass::HyperThread, UiLocale::EnUs) => format!(
+        (CpuCoreClass::HyperThread, _, UiLocale::EnUs) => format!(
             "Hyper-Threading SMT · CPU {} (sibling of CPU {}) {}",
             info.cpu_id, info.sibling_primary_cpu, freq_tip
         ),
@@ -187,7 +205,8 @@ pub(super) fn format_core_chip_tooltip(info: &LogicalCpuInfo, loc: UiLocale) -> 
 }
 
 pub(super) fn format_waydroid_container_note(live_eff: Option<&str>, loc: UiLocale) -> String {
-    match (loc, live_eff) {
+    let eff = live_eff.map(str::trim).filter(|s| !s.is_empty());
+    match (loc, eff) {
         (UiLocale::ZhCn, Some(eff)) => format!(
             "Waydroid 容器通过 Polkit 实时写入 cgroup cpuset（当前内核生效：{eff}）并持久化到 LXC 配置，覆盖容器内全部安卓进程。"
         ),

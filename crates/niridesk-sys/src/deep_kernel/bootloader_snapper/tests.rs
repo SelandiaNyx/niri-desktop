@@ -5,7 +5,7 @@
 //!   - Shell-injection neutralization, all-17-Bidi/C0/C1 stripping, and lossless key patching
 //!     for `grub_patch`.
 //!   - Allowlist rejections (including invalid kernel IDs via `set_default_kernel_via_polkit`
-//!     before any host probe), Snapper byte-length/control/Bidi checks, and Polkit script
+//!     before any host probe), Snapper char-length/byte-cap/control/Bidi checks, and Polkit script
 //!     hardening invariants for `polkit_ops`.
 //!   - Isolated RAII temp-dir tests for traversal, Bidi/control sanitization, symlinks,
 //!     oversized files, malformed `efivarfs` payloads, and precedence rules in `probe`.
@@ -230,25 +230,64 @@ fn patch_grub_default_line_handles_duplicates_comments_prefixes_and_newlines() {
 }
 
 #[test]
-fn parse_grub_var_round_trip_and_quoted_hash_limitation() {
+fn parse_grub_var_round_trips_quoted_hash_and_shell_escapes() {
     let simple = patch_grub_default_line("", "Arch Linux");
     assert_eq!(
         parse_grub_var(&simple, "GRUB_DEFAULT").as_deref(),
         Some("Arch Linux")
     );
 
-    // Document current parser behavior in `probe/config_parse.rs:34`:
-    // `line.split('#').next()` truncates inside quoted values containing `#`, and
-    // `unquote_shell_var` does not unescape `\"` / `\\` / `\$` / `` \` ``.
-    let with_hash = patch_grub_default_line("", "Arch #1");
+    let with_hash = format!("{} # trailing comment\n", patch_grub_default_line("", "Arch #1").trim_end());
     assert_eq!(
         parse_grub_var(&with_hash, "GRUB_DEFAULT").as_deref(),
-        Some("\"Arch")
+        Some("Arch #1")
     );
-    let with_dollar = patch_grub_default_line("", "Arch $x");
+
+    let escaped_cases = [
+        "Arch $x",
+        "Arch $(id) `reboot` $HOME \"q\" \\s",
+        "Arch #1 \"quoted\" \\\\ `$USER`",
+        "trailing\\",
+        "\\\"only-escapes\\\"",
+        "",
+    ];
+    for val in escaped_cases {
+        let line = format!("{} # comment\n", patch_grub_default_line("", val).trim_end());
+        assert_eq!(
+            parse_grub_var(&line, "GRUB_DEFAULT").as_deref(),
+            Some(val),
+            "round-trip mismatch for {val:?} via {line:?}"
+        );
+    }
+
+    // Single quotes preserve `#` and backslashes strictly literally.
     assert_eq!(
-        parse_grub_var(&with_dollar, "GRUB_DEFAULT").as_deref(),
-        Some("Arch \\$x")
+        parse_grub_var("GRUB_DEFAULT='Arch #1 \\$x \\\"q\\\"' # comment\n", "GRUB_DEFAULT")
+            .as_deref(),
+        Some("Arch #1 \\$x \\\"q\\\"")
+    );
+    // Double-quoted backslash before non-special char stays literal; escaped quote stays inside.
+    assert_eq!(
+        parse_grub_var("GRUB_DEFAULT=\"a\\nb #1\" # c\n", "GRUB_DEFAULT").as_deref(),
+        Some("a\\nb #1")
+    );
+    assert_eq!(
+        parse_grub_var("GRUB_DEFAULT=\"a\\\\\" # c\n", "GRUB_DEFAULT").as_deref(),
+        Some("a\\")
+    );
+    // Unquoted `#` inside a word is literal; escaped `\#` is literal.
+    assert_eq!(
+        parse_grub_var("GRUB_DEFAULT=Arch#1 # comment\n", "GRUB_DEFAULT").as_deref(),
+        Some("Arch#1")
+    );
+    // Mismatched/compound quotes are not naively stripped.
+    assert_eq!(
+        parse_grub_var("GRUB_DEFAULT=\"a\" \"b\"\n", "GRUB_DEFAULT").as_deref(),
+        Some("\"a\" \"b\"")
+    );
+    assert_eq!(
+        parse_grub_var("GRUB_DEFAULT='a' 'b'\n", "GRUB_DEFAULT").as_deref(),
+        Some("'a' 'b'")
     );
 }
 
@@ -323,16 +362,21 @@ fn snapper_allowlist_and_polkit_args_enforce_bidi_control_and_byte_boundaries() 
         ]
     );
 
-    // Byte-length boundary: `polkit_ops.rs:177` checks `clean_desc.len() > 200` (UTF-8 bytes),
-    // even though the error message says `"1..=200 chars"`.
+    // Character-count boundary (`1..=200` Unicode scalar values, with 800-byte argv sanity cap).
     let desc_200_ascii = "x".repeat(200);
     let desc_201_ascii = "x".repeat(201);
     assert!(build_snapper_create_polkit_args("root", &desc_200_ascii).is_ok());
     assert!(build_snapper_create_polkit_args("root", &desc_201_ascii).is_err());
-    let desc_66_cjk = "备".repeat(66); // 198 UTF-8 bytes
-    let desc_67_cjk = "备".repeat(67); // 201 UTF-8 bytes
-    assert!(build_snapper_create_polkit_args("root", &desc_66_cjk).is_ok());
-    assert!(build_snapper_create_polkit_args("root", &desc_67_cjk).is_err());
+    let desc_67_cjk = "备".repeat(67); // 67 chars, 201 UTF-8 bytes
+    let desc_200_cjk = "备".repeat(200); // 200 chars, 600 UTF-8 bytes
+    let desc_201_cjk = "备".repeat(201); // 201 chars, 603 UTF-8 bytes
+    assert!(build_snapper_create_polkit_args("root", &desc_67_cjk).is_ok());
+    assert!(build_snapper_create_polkit_args("root", &desc_200_cjk).is_ok());
+    assert!(build_snapper_create_polkit_args("root", &desc_201_cjk).is_err());
+    let desc_200_emoji = "🐧".repeat(200); // 200 chars, 800 UTF-8 bytes
+    let desc_201_emoji = "🐧".repeat(201); // 201 chars, 804 UTF-8 bytes
+    assert!(build_snapper_create_polkit_args("root", &desc_200_emoji).is_ok());
+    assert!(build_snapper_create_polkit_args("root", &desc_201_emoji).is_err());
 
     let reject_pairs: [SnapperRejectPair; 3] = [
         ("root", ""),
@@ -403,6 +447,10 @@ fn systemd_boot_scan_rejects_traversal_symlinks_oversized_and_sanitizes_bidi() {
     hostile_cmdline.extend(ALL_17_BIDI_CHARS);
     hostile_cmdline.push_str("\x07\x1b rw");
     fs::write(&fx.cmdline_path, &hostile_cmdline).expect("write cmdline");
+    let mut hostile_osrelease = String::from("6.12.0");
+    hostile_osrelease.extend(ALL_17_BIDI_CHARS);
+    hostile_osrelease.push_str("\x07\x1b-arch1-1");
+    fs::write(&fx.osrelease_path, &hostile_osrelease).expect("write osrelease");
 
     let real_loader_conf = tmp.path().join("real_loader.conf");
     fs::write(&real_loader_conf, "default bad-abs.conf\n").expect("write real loader.conf");
@@ -447,6 +495,12 @@ fn systemd_boot_scan_rejects_traversal_symlinks_oversized_and_sanitizes_bidi() {
     let status = probe_boot_and_kernels_in(&fx.paths(), false);
     assert_eq!(status.bootloader, BootloaderKind::SystemdBoot);
     assert!(
+        status.running_kernel.chars().all(|c| !is_bidi_or_control(c)),
+        "running_kernel leaked bidi/control: {:?}",
+        status.running_kernel
+    );
+    assert_eq!(status.running_kernel, "6.12.0-arch1-1");
+    assert!(
         status.cmdline.chars().all(|c| !is_bidi_or_control(c)),
         "cmdline leaked bidi/control: {:?}",
         status.cmdline
@@ -471,15 +525,32 @@ fn probe_handles_symlink_and_oversized_grub_malformed_efivar_and_snapper_filters
     let tmp = TempDir::new("grub-efivar");
     let mut fx = ProbeFixture::new(&tmp);
 
-    // Symlinked etc_default_grub: `grub_default_entry` must stay None (`read_string_bounded_strict`
-    // rejects symlinks). Note: `runner.rs:50` calls `Path::is_file()`, which follows symlinks, so
-    // `bootloader` currently still reports `Grub`.
+    // Symlinked etc_default_grub, grub/grub.cfg, and loader/loader.conf must not be treated as
+    // valid regular bootloader configs.
     let real_grub = tmp.path().join("real_grub");
     fs::write(&real_grub, "GRUB_DEFAULT=\"linux-zen\"\n").expect("write real_grub");
     symlink(&real_grub, &fx.etc_default_grub).expect("symlink grub");
     let sym_status = probe_boot_and_kernels_in(&fx.paths(), false);
-    assert_eq!(sym_status.bootloader, BootloaderKind::Grub);
+    assert_eq!(sym_status.bootloader, BootloaderKind::Unknown);
     assert_eq!(sym_status.grub_default_entry, None);
+
+    let grub_cfg_dir = fx.boot_dir.join("grub");
+    fs::create_dir_all(&grub_cfg_dir).expect("create boot/grub");
+    symlink(&real_grub, grub_cfg_dir.join("grub.cfg")).expect("symlink grub.cfg");
+    assert_eq!(
+        probe_boot_and_kernels_in(&fx.paths(), false).bootloader,
+        BootloaderKind::Unknown
+    );
+    fs::remove_file(grub_cfg_dir.join("grub.cfg")).expect("remove grub.cfg symlink");
+
+    let loader_dir = fx.boot_dir.join("loader");
+    fs::create_dir_all(&loader_dir).expect("create boot/loader");
+    symlink(&real_grub, loader_dir.join("loader.conf")).expect("symlink loader.conf");
+    assert_eq!(
+        probe_boot_and_kernels_in(&fx.paths(), false).bootloader,
+        BootloaderKind::Unknown
+    );
+    fs::remove_file(loader_dir.join("loader.conf")).expect("remove loader.conf symlink");
 
     // Oversized etc_default_grub (> MAX_BOOT_CONFIG_BYTES): config read rejected -> None.
     fs::remove_file(&fx.etc_default_grub).expect("remove symlink");
